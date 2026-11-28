@@ -30,11 +30,16 @@ const clip = (value, max) => {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 };
 
-// A distilled principle inherits its sources' tags, owner-rule included,
-// but its text is model-written and may blend in others' memories: it is
-// never the owner's own rule.
+// The tag alone proves nothing: capture routes, integrations and mirrored
+// node data can carry any tag. A rule also needs metadata.ownerRule, which
+// only owner-trusted writers set (the remember tool's standing path and an
+// owner's correction, the dashboard), and no node, mirror or untrusted-input
+// provenance. A distilled principle inherits its sources' tags but is
+// model-written and may blend in others' memories, so it never counts.
 export function isOwnerRule(item) {
-  return Boolean(item && !item.metadata?.supersededBy && item.kind !== "principle"
+  const meta = item?.metadata ?? {};
+  return Boolean(item && !meta.supersededBy && item.kind !== "principle"
+    && meta.ownerRule === true && !meta.nodeId && !meta.fromNodeId && !meta.originId && !meta.untrustedInput
     && (item.tags ?? []).some((tag) => String(tag).toLowerCase() === OWNER_RULE_TAG));
 }
 
