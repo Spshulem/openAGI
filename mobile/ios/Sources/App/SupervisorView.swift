@@ -568,7 +568,8 @@ struct SupervisorView: View {
             Text("Archiving hides “\(chatTitle)” from your active Paseo coding sessions. To only clear this notification message, choose Just Dismiss Notification.")
         }
         .sheet(item: $reviewItemsStart) { start in
-            QuestionWalkthroughSheet(card: start.card, startItemID: start.itemID)
+            QuestionWalkthroughSheet(card: start.card, startItemID: start.itemID,
+                                     liveItems: (cards + updateCards).first { $0.id == start.card.id }?.questionItems)
         }
         // Item answers sent from any walkthrough or list come back here, so
         // the deck, the decision screen and the Thread sheet update at once.

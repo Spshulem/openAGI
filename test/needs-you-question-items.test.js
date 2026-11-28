@@ -383,3 +383,54 @@ test("review: a free-text headline decision is asked as its own question", () =>
   assert.equal(main.freeText, true);
   assert.equal(card.questionItems.length, 3);
 });
+
+test("review: a background-resumed send settles items only when its turn is confirmed", async (t) => {
+  const { sup, q, items } = await itemsSupervisor(t);
+  const [a, b] = items();
+  let finish;
+  sup.sendOwnerMessage = async () => ({ delivery: { status: "sent", done: new Promise((r) => { finish = r; }) } });
+  const res = await sup.actCard(q.id, { op: "answer_items", items: [{ itemId: a.itemId, answer: "one" }, { itemId: b.itemId, answer: "two" }] });
+  assert.equal(res.status, "queued", "not delivered until the background turn confirms");
+  assert.equal(items().find((i) => i.itemId === a.itemId).state.status, "queued");
+  finish(false);
+  await new Promise((r) => setImmediate(r));
+  const after = items().find((i) => i.itemId === a.itemId);
+  assert.equal(after.state.status, "failed");
+  assert.equal(after.state.answer, "one", "kept to retry");
+  assert.equal(sup.store.question(q.id).status, "open");
+});
+
+test("review: an ask with more questions than shown never closes from the shown ones", async (t) => {
+  const many = Array.from({ length: 21 }, (_, i) => `${i + 1}. **Q${i + 1}:** should we do thing ${i + 1}?`).join("\n");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "items-many-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sup = new FleetSupervisor({ dataDir: dir, config: resolveFleetConfig({}, { enabled: true, mode: "propose" }), deps: { now: () => NOW } });
+  sup.sendOwnerMessage = async () => ({ delivery: { status: "sent" } });
+  const q = sup.store.upsertQuestion({ dedupeKey: "ask:many", kind: "agent-ask", threadKey: "paseo:s.many", title: "Many questions", body: many, askContext: many, options: ["Answer all questions"],
+    contextSnapshot: { agentSummary: many, recentMessages: [{ role: "assistant", text: many }] } });
+  const card = sup.getState().cards.find((c) => c.questionId === q.id);
+  assert.equal(card.questionItems.length, 20);
+  assert.equal(card.questionItemsSummary.truncated, true);
+  assert.equal(card.questionItemsSummary.totalQuestions, 21);
+  assert.match(card.decisionView.decision.question, /21 separate questions.*first 20/);
+  await sup.actCard(q.id, { op: "answer_items", items: card.questionItems.map((i) => ({ itemId: i.itemId, answer: "Yes" })) });
+  assert.equal(sup.store.question(q.id).status, "open", "question 21 was never shown or answered");
+});
+
+test("review: an unconfirmed send is never resent and settles when confirmed", async (t) => {
+  const { sup, sent, q, items } = await itemsSupervisor(t);
+  const [a, b] = items();
+  sup.sendOwnerMessage = async (threadKey, text, opts) => { sent.push({ text, opts }); return { delivery: { status: "blocked", unconfirmed: true } }; };
+  const res = await sup.actCard(q.id, { op: "answer_items", items: [{ itemId: a.itemId, answer: "one" }] });
+  assert.equal(res.status, "queued");
+  assert.match(sent[0].opts.idempotencyKey, /^items:/);
+  const state = items().find((i) => i.itemId === a.itemId).state;
+  assert.equal(state.status, "queued", "read-only, not an ordinary failure");
+  assert.match(state.detail, /not confirmed/);
+  // A retry together with another answer cannot resend it.
+  await sup.actCard(q.id, { op: "answer_items", items: [{ itemId: a.itemId, answer: "one" }, { itemId: b.itemId, answer: "two" }] });
+  assert.ok(!/1\. Reviewers: one/.test(sent[1]?.text ?? ""), "the unconfirmed answer is not sent again");
+  // The handoff is confirmed later: the item is delivered.
+  sup.settleItemsForHandoff(sent[0].opts.idempotencyKey);
+  assert.equal(items().find((i) => i.itemId === a.itemId).state.status, "delivered");
+});

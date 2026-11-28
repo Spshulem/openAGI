@@ -595,7 +595,8 @@ export class FleetStore {
         fields.meta = {
           ...(fields.meta ?? {}),
           itemAnswers: existing.meta.itemAnswers,
-          ...(existing.meta.questionItemDefs ? { questionItemDefs: existing.meta.questionItemDefs } : {})
+          ...(existing.meta.questionItemDefs ? { questionItemDefs: existing.meta.questionItemDefs } : {}),
+          ...(existing.meta.questionItemsTotal ? { questionItemsTotal: existing.meta.questionItemsTotal } : {})
         };
       }
       const changed = Object.keys(fields).some((name) => JSON.stringify(existing[name]) !== JSON.stringify(fields[name]));
@@ -883,7 +884,7 @@ export class FleetStore {
   // re-posts the outreach item nor re-pushes the phone.
   // Per-question answer state for an ask with several questions:
   // { itemId: { status, answer, at, detail } }. Unanswered items stay open.
-  recordQuestionItemAnswers(id, updates = {}, { now = this.now(), defs = null } = {}) {
+  recordQuestionItemAnswers(id, updates = {}, { now = this.now(), defs = null, total = null } = {}) {
     const question = this._findQuestion(id);
     if (!question || question.status !== "open") return null;
     const at = iso(toMs(now, this.now()));
@@ -897,7 +898,8 @@ export class FleetStore {
         // same answer.
         answer: typeof update.answer === "string" ? ownerAnswerText(update.answer, 1200) : (current[itemId]?.answer ?? null),
         at,
-        detail: typeof update.detail === "string" ? clampText(update.detail, 240) : null
+        detail: typeof update.detail === "string" ? clampText(update.detail, 240) : null,
+        ...(typeof update.handoffKey === "string" ? { handoffKey: update.handoffKey.slice(0, 160) } : {})
       };
     }
     // The questions themselves are kept with the ask once answering starts:
@@ -905,7 +907,8 @@ export class FleetStore {
     const keepDefs = Array.isArray(meta.questionItemDefs) && meta.questionItemDefs.length >= 2
       ? meta.questionItemDefs
       : (Array.isArray(defs) && defs.length >= 2 ? defs.slice(0, 25) : null);
-    question.meta = { ...meta, itemAnswers: current, ...(keepDefs ? { questionItemDefs: keepDefs } : {}) };
+    const keepTotal = Number.isFinite(meta.questionItemsTotal) ? meta.questionItemsTotal : (Number.isFinite(total) && total > 0 ? total : null);
+    question.meta = { ...meta, itemAnswers: current, ...(keepDefs ? { questionItemDefs: keepDefs } : {}), ...(keepTotal ? { questionItemsTotal: keepTotal } : {}) };
     this._save();
     return { ...question };
   }

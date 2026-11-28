@@ -296,6 +296,21 @@ final class QuestionWalkthroughModel {
         items.indices.contains(pageIndex) ? items[pageIndex] : nil
     }
 
+    /// Newer item states from the hub (a queued answer delivered or failed
+    /// in the background) replace the sheet's copy; the owner's unsent
+    /// drafts stay unless that question is now sent.
+    func reconcile(_ fresh: [SupervisorQuestionItem]) {
+        guard !fresh.isEmpty else { return }
+        let byID = Dictionary(fresh.map { ($0.itemId, $0) }, uniquingKeysWith: { first, _ in first })
+        let updated = items.map { byID[$0.itemId] ?? $0 }
+        guard updated != items else { return }
+        items = updated
+        for item in updated where item.state.isSent && drafts[item.itemId] != nil {
+            drafts[item.itemId] = nil
+            store.save(nil, questionID: questionID, itemID: item.itemId)
+        }
+    }
+
     var payload: QuestionItemsPayload { QuestionItemsPayload.build(items: items, drafts: drafts) }
 
     var counts: SupervisorQuestionItemsSummary { SupervisorQuestionItemsSummary(items: items) }
@@ -594,8 +609,25 @@ struct QuestionItemsSection: View {
     @State private var retryingItemID: String?
     @State private var retryNote: SupervisorFormat.Note?
     @State private var draftsVersion = 0
+    /// Item states from results this section received itself, shown until
+    /// the hub's refreshed card carries them.
+    @State private var latest: [String: SupervisorQuestionItem] = [:]
+
+    /// The card with the newest known item states.
+    private var shownCard: SupervisorCard {
+        guard !latest.isEmpty else { return card }
+        var shown = card
+        shown.questionItems = card.questionItems.map { item in
+            guard let newer = latest[item.itemId], newer.state != item.state else { return item }
+            // The hub's copy wins once it has moved past what this section saw.
+            return item.state.isSent ? item : newer
+        }
+        shown.questionItemsSummary = SupervisorQuestionItemsSummary(items: shown.questionItems)
+        return shown
+    }
 
     var body: some View {
+        let card = shownCard
         let questionID = card.questionId ?? card.id
         let _ = draftsVersion
         let drafts = QuestionItemsDraftStore.shared.drafts(questionID: questionID, items: card.questionItems)
@@ -623,7 +655,13 @@ struct QuestionItemsSection: View {
             }
         }
         .sheet(item: $walkthrough, onDismiss: { draftsVersion += 1 }) { start in
-            QuestionWalkthroughSheet(card: start.card, startItemID: start.itemID)
+            QuestionWalkthroughSheet(card: start.card, startItemID: start.itemID, liveItems: shownCard.questionItems)
+                // Results from this sheet update this list directly, then
+                // go on to the Supervisor as before.
+                .environment(\.questionItemsResultHandler, QuestionItemsResultHandler { result in
+                    for item in result.items { latest[item.itemId] = item }
+                    resultHandler.handle(result)
+                })
         }
         QuestionItemsFullList(
             card: card,
@@ -635,6 +673,8 @@ struct QuestionItemsSection: View {
             onRetry: { item in walkthrough = QuestionWalkthroughStart(card: card, itemID: item.itemId) },
             retryingItemID: retryingItemID
         )
+        // The hub's refreshed card is the source of truth once it arrives.
+        .onChange(of: self.card.questionItems) { _, _ in latest = [:] }
     }
 }
 
@@ -660,9 +700,15 @@ struct QuestionWalkthroughSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var model: QuestionWalkthroughModel
 
-    init(card: SupervisorCard, startItemID: String? = nil, store: QuestionItemsDraftStore? = nil) {
+    /// The card's current items as the hub reports them while the sheet is
+    /// open (nil: only the sheet's own sends update it).
+    private let liveItems: [SupervisorQuestionItem]?
+
+    init(card: SupervisorCard, startItemID: String? = nil, store: QuestionItemsDraftStore? = nil,
+         liveItems: [SupervisorQuestionItem]? = nil) {
         _model = State(initialValue: QuestionWalkthroughModel(card: card, startItemID: startItemID,
                                                               store: store ?? .shared))
+        self.liveItems = liveItems
     }
 
     var body: some View {
@@ -687,6 +733,7 @@ struct QuestionWalkthroughSheet: View {
             }
         }
         .accessibilityIdentifier("question-walkthrough")
+        .onChange(of: liveItems ?? []) { _, fresh in model.reconcile(fresh) }
     }
 
     private var sender: QuestionWalkthroughModel.Sender {

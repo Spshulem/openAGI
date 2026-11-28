@@ -95,7 +95,10 @@ export function extractQuestionItems(text) {
   const asking = lists.filter((list) => list.length >= 2 && list.filter((it) => /\?/.test(it.body)).length >= 2);
   const list = asking.at(-1);
   if (!list) return [];
-  return list.slice(0, MAX_QUESTION_ITEMS).map((it) => {
+  // More than the walkthrough can show: the list is marked truncated so
+  // answering the shown questions never closes the ask.
+  const truncated = list.length > MAX_QUESTION_ITEMS;
+  const out = list.slice(0, MAX_QUESTION_ITEMS).map((it) => {
     const raw = it.body.trim();
     // A bold prefix is a label only when question text follows it; a fully
     // bolded question ("**Should we add Redis?**") is the question itself.
@@ -121,6 +124,8 @@ export function extractQuestionItems(text) {
       unblocks
     };
   });
+  if (truncated) Object.defineProperty(out, "truncated", { value: list.length, enumerable: false });
+  return out;
 }
 
 // The fullest numbered list among the agent's own texts (a saved excerpt is
@@ -130,7 +135,7 @@ export function questionItemsFor(texts = []) {
   for (const text of texts) {
     if (typeof text !== "string" || !text) continue;
     const items = extractQuestionItems(text);
-    if (items.length > best.length) best = items;
+    if (items.length > best.length || (items.length === best.length && items.truncated && !best.truncated)) best = items;
   }
   return best;
 }
@@ -162,7 +167,7 @@ export function mainDecisionItem(ctx, items = []) {
 export const ITEM_STATUSES = new Set(["unanswered", "skipped", "queued", "delivered", "failed"]);
 
 // Items with their saved answer state, and a summary for the card.
-export function withItemState(items, itemAnswers = {}) {
+export function withItemState(items, itemAnswers = {}, { totalQuestions = null } = {}) {
   const out = items.map((item) => {
     const saved = itemAnswers?.[item.itemId] ?? null;
     const status = saved && ITEM_STATUSES.has(saved.status) ? saved.status : "unanswered";
@@ -186,6 +191,10 @@ export function withItemState(items, itemAnswers = {}) {
     failed: count("failed")
   };
   summary.open = summary.unanswered + summary.skipped + summary.failed;
+  if (Number.isFinite(totalQuestions) && totalQuestions > out.length) {
+    summary.truncated = true;
+    summary.totalQuestions = totalQuestions;
+  }
   return { items: out, summary };
 }
 

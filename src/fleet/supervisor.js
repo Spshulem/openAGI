@@ -2726,7 +2726,7 @@ export class FleetSupervisor {
     if (!composed) return { ok: false, kind: "answer_items", status: "blocked", detail: "Answer or skip at least one question." };
     const skipUpdates = Object.fromEntries(composed.skipped.map((itemId) => [itemId, { status: "skipped" }]));
     if (!composed.answered.length) {
-      this.store.recordQuestionItemAnswers(question.id, skipUpdates, { defs: all.map(({ state: _state, ...item }) => item) });
+      this.store.recordQuestionItemAnswers(question.id, skipUpdates, { defs: all.map(({ state: _state, ...item }) => item), total: card?.questionItemsSummary?.totalQuestions ?? null });
       this.emitFleet("card-items-skipped");
       return { ok: true, kind: "answer_items", status: "skipped", detail: "Skipped questions stay open.", items: this.questionItemStates(question.id, all) };
     }
@@ -2734,15 +2734,33 @@ export class FleetSupervisor {
     if (!targetKey) return { ok: false, kind: "answer_items", status: "blocked", detail: "No coding session is linked to this card." };
     // Linked to the question and its items, so a queued reply settles them
     // when it is sent or fails (never assumed delivered).
-    const sent = await this.sendOwnerMessage(targetKey, composed.text, { deadlineAt, questionId: question.id, questionAnswer: composed.text, questionItemIds: composed.answered });
-    const status = sent?.delivery?.status === "sent" ? "delivered" : sent?.delivery?.status === "queued" ? "queued" : "failed";
+    // An idempotency key ties an unconfirmed send to its handoff, so it is
+    // never sent again and settles when its turn is confirmed.
+    const handoffKey = `items:${question.id}:${shortHash(composed.text)}`;
+    const sent = await this.sendOwnerMessage(targetKey, composed.text, { deadlineAt, idempotencyKey: handoffKey, questionId: question.id, questionAnswer: composed.text, questionItemIds: composed.answered });
+    const delivery = sent?.delivery ?? null;
+    // "sent" with a background turn still starting (delivery.done), or
+    // accepted but unconfirmed: not delivered yet, and never resent.
+    const pendingBackground = delivery?.status === "sent" && typeof delivery?.done?.then === "function";
+    const unconfirmed = delivery?.unconfirmed === true;
+    const status = unconfirmed || pendingBackground || delivery?.status === "queued"
+      ? "queued"
+      : delivery?.status === "sent" ? "delivered" : "failed";
+    const statusDetail = unconfirmed
+      ? "Accepted but not confirmed yet; not sent again so it can't arrive twice."
+      : pendingBackground ? "Sent; waiting for the agent's turn to start." : (delivery?.detail ?? null);
     const answerById = new Map(answers.map((it) => [it.itemId, it.answer.trim()]));
     const updates = { ...skipUpdates };
     for (const itemId of composed.answered) {
-      updates[itemId] = { status, answer: answerById.get(itemId) ?? null, detail: sent?.delivery?.detail ?? null };
+      updates[itemId] = { status, answer: answerById.get(itemId) ?? null, detail: statusDetail, ...(unconfirmed ? { handoffKey } : {}) };
     }
-    this.store.recordQuestionItemAnswers(question.id, updates, { defs: all.map(({ state: _state, ...item }) => item) });
+    this.store.recordQuestionItemAnswers(question.id, updates, { defs: all.map(({ state: _state, ...item }) => item), total: card?.questionItemsSummary?.totalQuestions ?? null });
     if (status !== "failed") this.recordOwnerActivity();
+    if (pendingBackground) {
+      const link = { questionId: question.id, itemIds: composed.answered, questionAnswer: composed.text };
+      delivery.done.then((reached) => this.settleQuestionItems(link, reached ? "delivered" : "failed", reached ? null : "The agent's turn did not start; nothing reached it. The answer is kept to retry."))
+        .catch(() => this.settleQuestionItems(link, "failed", "The agent's turn did not start; the answer is kept to retry."));
+    }
     this.closeQuestionIfAllItemsDelivered(question.id, composed.text);
     const states = this.questionItemStates(question.id, all);
     this.emitFleet("card-items-answered");
@@ -2774,6 +2792,16 @@ export class FleetSupervisor {
     this.emitFleet(status === "delivered" ? "card-items-delivered" : "card-items-undelivered");
   }
 
+  // An unconfirmed item reply was later confirmed delivered.
+  settleItemsForHandoff(handoffKey) {
+    if (!String(handoffKey ?? "").startsWith("items:")) return;
+    for (const question of this.store.openQuestions()) {
+      const saved = question.meta?.itemAnswers ?? {};
+      const itemIds = Object.entries(saved).filter(([, v]) => v?.handoffKey === handoffKey).map(([k]) => k);
+      if (itemIds.length) this.settleQuestionItems({ questionId: question.id, itemIds }, "delivered");
+    }
+  }
+
   // Closes a multi-question ask only once every item's answer was delivered
   // (not merely queued). Marked so it never becomes an owner precedent.
   closeQuestionIfAllItemsDelivered(questionId, answerText) {
@@ -2782,6 +2810,9 @@ export class FleetSupervisor {
     const card = (this.getState().cards ?? []).find((c) => c.questionId === questionId) ?? null;
     const items = Array.isArray(card?.questionItems) ? card.questionItems : [];
     if (items.length < 2 || !items.every((it) => it.state?.status === "delivered")) return false;
+    // More questions than the walkthrough shows: answering those shown does
+    // not answer the rest.
+    if (card?.questionItemsSummary?.truncated) return false;
     this.store.markQuestionNoPrecedent(questionId);
     this.store.answerQuestion(questionId, answerText || `${items.length} questions answered`);
     this.resolveOutreach(question, "reply", "acted");
@@ -3237,6 +3268,7 @@ export class FleetSupervisor {
         : "delivered: its turn started after the send was reported unconfirmed; not sent again";
       const action = this.store.recordAction({ threadKey: entry.threadKey, playbook: "owner-message", status: "done", route: "paseo-send", detail: `handoff ${entry.key} ${detail}` });
       this.handoffs.update(entry.key, { status: "delivered", deliveredAt: new Date(now).toISOString(), deliveredActionId: action?.id ?? null, detail });
+      this.settleItemsForHandoff(entry.key);
       settled.push(entry.key);
     }
     return settled;

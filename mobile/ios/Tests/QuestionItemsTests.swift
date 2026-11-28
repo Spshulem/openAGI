@@ -335,4 +335,27 @@ final class QuestionItemsTests: XCTestCase {
         XCTAssertEqual(body["items"] as? [[String: String]], [["itemId": "q1-b1dbd1d7", "answer": "Alex"]])
         XCTAssertEqual(body["skip"] as? [String], ["q2-1102b412"])
     }
+
+    /// A queued answer that later fails (or is delivered) in the background
+    /// reaches an open walkthrough; the owner's unsent drafts stay.
+    @MainActor
+    func testWalkthroughTakesBackgroundStatesAndKeepsDrafts() throws {
+        let card = try XCTUnwrap(try cards()["fq_release"])
+        let model = QuestionWalkthroughModel(card: card, store: QuestionItemsDraftStore(defaults: freshDefaults()))
+        let first = card.questionItems[0].itemId
+        let second = card.questionItems[1].itemId
+        model.setText("Alex", for: first)
+        model.setText("Clean host", for: second)
+        var fresh = card.questionItems
+        fresh[0].state.status = "failed"
+        fresh[0].state.answer = "Earlier answer"
+        fresh[1].state.status = "delivered"
+        fresh[1].state.answer = "Clean host"
+        model.reconcile(fresh)
+        XCTAssertEqual(model.items[0].state.status, "failed", "the background failure is shown, with Retry")
+        XCTAssertEqual(model.draft(for: first)?.answer, "Alex", "an unsent draft is kept")
+        XCTAssertEqual(model.items[1].state.status, "delivered")
+        XCTAssertNil(model.draft(for: second), "a draft for a question now sent is cleared")
+    }
+
 }

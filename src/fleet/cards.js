@@ -1190,7 +1190,8 @@ export function buildSupervisorCard(
   let questionItems = null;
   if (itemsEligible && parsedItems.length >= 2) {
     const main = savedDefs ? null : mainDecisionItem(decisionContext, parsedItems);
-    const { items, summary } = withItemState(main ? [main, ...parsedItems] : parsedItems, question.meta?.itemAnswers ?? {});
+    const totalQuestions = savedDefs ? (question.meta?.questionItemsTotal ?? null) : (parsedItems.truncated ?? null);
+    const { items, summary } = withItemState(main ? [main, ...parsedItems] : parsedItems, question.meta?.itemAnswers ?? {}, { totalQuestions: totalQuestions ? totalQuestions + (main ? 1 : 0) : null });
     redactStringsInPlace(items);
     questionItems = { items, summary };
     const review = { op: "review_items", label: `Review ${summary.open || summary.total} question${(summary.open || summary.total) === 1 ? "" : "s"}`, value: question.id, destructive: false };
@@ -1198,7 +1199,9 @@ export function buildSupervisorCard(
     aligned = { primaryAction: review, secondaryAction: later, extraActions: [] };
     suggestedReplies = [];
     decisionView.decision = {
-      question: `${summary.total} separate questions need your answers${main ? ", starting with the agent's main decision" : ""}. Answer them one at a time; any you skip stay open.`,
+      question: summary.truncated
+        ? `${summary.totalQuestions} separate questions need your answers; the first ${summary.total} are here. Answer them one at a time, then reply in the chat for the rest.`
+        : `${summary.total} separate questions need your answers${main ? ", starting with the agent's main decision" : ""}. Answer them one at a time; any you skip stay open.`,
       options: [],
       unknown: false
     };
