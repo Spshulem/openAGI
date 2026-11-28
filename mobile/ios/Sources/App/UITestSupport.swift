@@ -100,6 +100,7 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
     // interceptor. The hub's address and the phone's test-only credential
     // come from the launch environment. The chat cache lives in Caches, so a
     // relaunch reopens the same conversation; `--ui-hub-reset` starts empty.
+    @MainActor
     private static func hubModel() -> AppModel? {
         let env = ProcessInfo.processInfo.environment
         guard ProcessInfo.processInfo.arguments.contains("--ui-hub"),
