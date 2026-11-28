@@ -102,6 +102,8 @@ function emptyState() {
     lastOwnerAckAt: null,
     surfacedDecisions: {},
     providerFailovers: {},
+    failoverIntents: {},
+    continuationBudgets: {},
     contextRequestLog: {}
   };
 }
@@ -1590,6 +1592,8 @@ export class FleetStore {
         ? normalizeSurfacedDecisions(raw.surfacedDecisions, this.now())
         : seedSurfacedDecisionsFromExisting(raw.questions, raw.supervisorChatNotices, this.now()),
       providerFailovers: isObject(raw.providerFailovers) ? raw.providerFailovers : {},
+      failoverIntents: isObject(raw.failoverIntents) ? raw.failoverIntents : {},
+      continuationBudgets: isObject(raw.continuationBudgets) ? raw.continuationBudgets : {},
       contextRequestLog: isObject(raw.contextRequestLog) ? raw.contextRequestLog : {}
     };
   }
@@ -2095,6 +2099,87 @@ export class FleetStore {
   providerFailoverFor(oldKey) {
     const entry = this.state.providerFailovers?.[String(oldKey ?? "")];
     return entry && isObject(entry) ? { ...entry } : null;
+  }
+
+  // A continuation create that was started for a failed session. Written
+  // before Paseo is asked to create it and cleared once the answer is known,
+  // so a create whose outcome never came back (a timeout, a crash, a
+  // restart mid-call) is "pending" on the next attempt: unconfirmed, never
+  // a reason to create another. "owner-approved" is the owner's go-ahead
+  // to create one despite an ambiguous lookup.
+  failoverIntent(oldKey) {
+    const entry = this.state.failoverIntents?.[String(oldKey ?? "")];
+    return entry && isObject(entry) ? { ...entry } : null;
+  }
+
+  setFailoverIntent(oldKey, { status = "pending", detail = null } = {}) {
+    const key = String(oldKey ?? "").trim();
+    if (!key || !["pending", "owner-approved"].includes(status)) return null;
+    this.state.failoverIntents ??= {};
+    const entry = { status, at: iso(this.now()), ...(detail ? { detail: clampText(detail, 200) } : {}) };
+    this.state.failoverIntents[key] = entry;
+    const keys = Object.keys(this.state.failoverIntents);
+    if (keys.length > 300) delete this.state.failoverIntents[keys[0]];
+    this._save();
+    return { ...entry };
+  }
+
+  clearFailoverIntent(oldKey) {
+    const key = String(oldKey ?? "");
+    if (!this.state.failoverIntents?.[key]) return false;
+    delete this.state.failoverIntents[key];
+    this._save();
+    return true;
+  }
+
+  // How often one automatic message (a goal continuation, a precedent
+  // directive: key = thread|playbook-or-goal|messageHash) was sent while the
+  // evidence it is about stayed the same. Separate from the nudge ledger's
+  // attemptsWithoutProgress, which any other playbook's send resets, and
+  // from its 20-entry nudge ring. A new evidenceKey starts a new count.
+  continuationBudget(key) {
+    const entry = this.state.continuationBudgets?.[String(key ?? "")];
+    return entry && isObject(entry) ? structuredClone(entry) : null;
+  }
+
+  noteContinuationSent(key, { evidenceKey, evidence = null, threadKey = null } = {}) {
+    const cleanKey = String(key ?? "").trim();
+    if (!cleanKey || !evidenceKey) return null;
+    this.state.continuationBudgets ??= {};
+    const prev = this.state.continuationBudgets[cleanKey];
+    const same = isObject(prev) && prev.evidenceKey === evidenceKey;
+    const nowIso = iso(this.now());
+    const entry = {
+      threadKey: threadKey ?? prev?.threadKey ?? null,
+      evidenceKey: String(evidenceKey),
+      ...(isObject(evidence) ? { evidence: structuredClone(evidence) } : (isObject(prev?.evidence) && same ? { evidence: prev.evidence } : {})),
+      sends: (same ? Number(prev.sends) || 0 : 0) + 1,
+      round: Number(prev?.round) || 0,
+      firstAt: same ? prev.firstAt ?? nowIso : nowIso,
+      lastAt: nowIso
+    };
+    // Re-inserted last, so the oldest budgets are the ones pruned.
+    delete this.state.continuationBudgets[cleanKey];
+    this.state.continuationBudgets[cleanKey] = entry;
+    const keys = Object.keys(this.state.continuationBudgets);
+    if (keys.length > 500) for (const old of keys.slice(0, keys.length - 500)) delete this.state.continuationBudgets[old];
+    this._save();
+    return structuredClone(entry);
+  }
+
+  // The owner's "keep going": every budget of this thread starts again, in a
+  // new round (so the next stop asks a new question, not the answered one).
+  resetContinuationBudgets(threadKey) {
+    const key = String(threadKey ?? "");
+    let changed = 0;
+    for (const entry of Object.values(this.state.continuationBudgets ?? {})) {
+      if (!isObject(entry) || entry.threadKey !== key) continue;
+      entry.sends = 0;
+      entry.round = (Number(entry.round) || 0) + 1;
+      changed += 1;
+    }
+    if (changed) this._save();
+    return changed;
   }
 
   _save() {

@@ -1,0 +1,282 @@
+{
+ "source": "buildbot3 ~/.openagi/fleet/actions.jsonl and state.json, read-only slice taken 2026-11-28",
+ "providerFailovers": [
+  {
+   "at": "2026-11-24T02:57:03.896Z",
+   "playbook": "provider-failover",
+   "route": "paseo-create",
+   "status": "sent",
+   "threadKey": "paseo:srv_4x2crHynU7yi.49578e76-b435-4235-9920-08f6918eddaf",
+   "detail": "Continued from paseo:srv_4x2crHynU7yi.12e1fee0-a663-4f39-9d36-52d1fd59f7cf in paseo:srv_4x2crHynU7yi.49578e76-b435-4235-9920-08f6918eddaf"
+  },
+  {
+   "at": "2026-11-24T03:01:16.985Z",
+   "playbook": "provider-failover",
+   "route": "paseo-create",
+   "status": "sent",
+   "threadKey": "paseo:srv_4x2crHynU7yi.6051cbaa-3b46-429d-806a-d6ae5afde074",
+   "detail": "Continued from paseo:srv_4x2crHynU7yi.e8dab13d-09de-45cc-a508-a50c748495ae in paseo:srv_4x2crHynU7yi.6051cbaa-3b46-429d-806a-d6ae5afde074"
+  },
+  {
+   "at": "2026-11-24T03:04:02.133Z",
+   "playbook": "provider-failover",
+   "route": "paseo-create",
+   "status": "sent",
+   "threadKey": "paseo:srv_4x2crHynU7yi.56a50982-42f2-4213-80d3-ab9879d82953",
+   "detail": "Continued from paseo:srv_4x2crHynU7yi.32d45a4c-58f2-4648-b1fc-f14f1063630b in paseo:srv_4x2crHynU7yi.56a50982-42f2-4213-80d3-ab9879d82953"
+  },
+  {
+   "at": "2026-11-24T03:20:55.552Z",
+   "playbook": "provider-failover",
+   "route": "paseo-create",
+   "status": "sent",
+   "threadKey": "paseo:srv_4x2crHynU7yi.e7e5221e-c04c-4260-9a22-0e8a4c882e08",
+   "detail": "Continued from paseo:srv_4x2crHynU7yi.6416f5da-6f80-4339-bdfa-16dd4e0f09ab in paseo:srv_4x2crHynU7yi.e7e5221e-c04c-4260-9a22-0e8a4c882e08"
+  },
+  {
+   "at": "2026-11-24T14:59:03.643Z",
+   "playbook": "provider-failover",
+   "route": "paseo-create",
+   "status": "sent",
+   "threadKey": "paseo:srv_4x2crHynU7yi.6fc638d6-7746-45c1-a003-5ad4e1e30e20",
+   "detail": "Continued from paseo:srv_4x2crHynU7yi.12e1fee0-a663-4f39-9d36-52d1fd59f7cf in paseo:srv_4x2crHynU7yi.6fc638d6-7746-45c1-a003-5ad4e1e30e20"
+  },
+  {
+   "at": "2026-11-24T15:06:03.406Z",
+   "playbook": "provider-failover",
+   "route": "paseo-create",
+   "status": "sent",
+   "threadKey": "paseo:srv_4x2crHynU7yi.e320ef0c-23a6-4a09-902f-a1db63c8f1fe",
+   "detail": "Continued from paseo:srv_4x2crHynU7yi.e8dab13d-09de-45cc-a508-a50c748495ae in paseo:srv_4x2crHynU7yi.e320ef0c-23a6-4a09-902f-a1db63c8f1fe"
+  },
+  {
+   "at": "2026-11-24T15:06:06.475Z",
+   "playbook": "provider-failover",
+   "route": "paseo-create",
+   "status": "sent",
+   "threadKey": "paseo:srv_4x2crHynU7yi.5ed4a273-2148-46bc-8cce-98d657c2819a",
+   "detail": "Continued from paseo:srv_4x2crHynU7yi.32d45a4c-58f2-4648-b1fc-f14f1063630b in paseo:srv_4x2crHynU7yi.5ed4a273-2148-46bc-8cce-98d657c2819a"
+  },
+  {
+   "at": "2026-11-24T15:30:58.946Z",
+   "playbook": "provider-failover",
+   "route": "paseo-create",
+   "status": "sent",
+   "threadKey": "paseo:srv_4x2crHynU7yi.b909e693-b790-419d-8351-dc9230a6239a",
+   "detail": "Continued from paseo:srv_4x2crHynU7yi.6416f5da-6f80-4339-bdfa-16dd4e0f09ab in paseo:srv_4x2crHynU7yi.b909e693-b790-419d-8351-dc9230a6239a"
+  }
+ ],
+ "fd938468": {
+  "threadKey": "paseo:srv_4x2crHynU7yi.fd938468-c615-4aa5-821a-29d50ec616db",
+  "goalContinuationSends": [
+   {
+    "at": "2026-11-24T03:20:21.791Z",
+    "playbook": "goal-continuation",
+    "status": "sent",
+    "messageHash": "769fae4fe24f1474",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T03:33:01.319Z",
+    "playbook": "goal-continuation",
+    "status": "sent",
+    "messageHash": "769fae4fe24f1474",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T03:47:56.528Z",
+    "playbook": "goal-continuation",
+    "status": "sent",
+    "messageHash": "769fae4fe24f1474",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T04:01:02.227Z",
+    "playbook": "goal-continuation",
+    "status": "sent",
+    "messageHash": "769fae4fe24f1474",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T04:14:29.316Z",
+    "playbook": "goal-continuation",
+    "status": "sent",
+    "messageHash": "769fae4fe24f1474",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T04:26:55.736Z",
+    "playbook": "goal-continuation",
+    "status": "sent",
+    "messageHash": "769fae4fe24f1474",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T04:59:47.304Z",
+    "playbook": "goal-continuation",
+    "status": "sent",
+    "messageHash": "769fae4fe24f1474",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T05:17:56.307Z",
+    "playbook": "goal-continuation",
+    "status": "sent",
+    "messageHash": "769fae4fe24f1474",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T05:31:00.680Z",
+    "playbook": "goal-continuation",
+    "status": "sent",
+    "messageHash": "769fae4fe24f1474",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T05:43:57.162Z",
+    "playbook": "goal-continuation",
+    "status": "sent",
+    "messageHash": "769fae4fe24f1474",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T06:04:02.982Z",
+    "playbook": "goal-continuation",
+    "status": "sent",
+    "messageHash": "769fae4fe24f1474",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T06:22:00.800Z",
+    "playbook": "goal-continuation",
+    "status": "sent",
+    "messageHash": "769fae4fe24f1474",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T06:40:29.457Z",
+    "playbook": "goal-continuation",
+    "status": "sent",
+    "messageHash": "769fae4fe24f1474",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T06:52:44.943Z",
+    "playbook": "goal-continuation",
+    "status": "sent",
+    "messageHash": "769fae4fe24f1474",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T07:05:55.662Z",
+    "playbook": "goal-continuation",
+    "status": "sent",
+    "messageHash": "769fae4fe24f1474",
+    "detail": "Paseo message and turn confirmed"
+   }
+  ],
+  "precedentSends": [
+   {
+    "at": "2026-11-24T03:03:21.990Z",
+    "playbook": "precedent:prec_appfolio_staging_mcp",
+    "status": "sent",
+    "messageHash": "aea2725c0226ed18",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T04:39:57.324Z",
+    "playbook": "precedent:prec_appfolio_staging_mcp",
+    "status": "blocked",
+    "messageHash": "aea2725c0226ed18",
+    "detail": "Paseo chat changed; scan again before sending"
+   },
+   {
+    "at": "2026-11-24T07:29:35.577Z",
+    "playbook": "precedent:prec_appfolio_staging_mcp",
+    "status": "sent",
+    "messageHash": "aea2725c0226ed18",
+    "detail": "Paseo message and turn confirmed"
+   },
+   {
+    "at": "2026-11-24T07:48:43.903Z",
+    "playbook": "precedent:prec_appfolio_staging_mcp",
+    "status": "sent",
+    "messageHash": "aea2725c0226ed18",
+    "detail": "Paseo message and turn confirmed"
+   }
+  ],
+  "ledgerAfter": {
+   "attemptsWithoutProgress": 20,
+   "lastProgressMark": null,
+   "nudgeMessageHashes": [
+    null
+   ]
+  }
+ },
+ "providerFailoversStateKeysInInsertionOrder": [
+  [
+   "paseo:srv_4x2crHynU7yi.a3901f2e-8195-430b-99c6-32c1a6cc9915",
+   "2026-11-24T08:20:07.889Z"
+  ],
+  [
+   "paseo:srv_4x2crHynU7yi.ede49b09-13aa-4a6a-a0ba-e0c9db50b08d",
+   "2026-11-24T08:20:10.450Z"
+  ],
+  [
+   "paseo:srv_4x2crHynU7yi.116bcd09-e939-45f7-aaf7-ed1a69496f15",
+   "2026-11-24T14:14:03.448Z"
+  ],
+  [
+   "paseo:srv_4x2crHynU7yi.fc357088-8be0-4db8-8032-a83e2622446d",
+   "2026-11-24T14:21:02.620Z"
+  ],
+  [
+   "paseo:srv_4x2crHynU7yi.5e12f1c0-b1c4-41fb-94e9-40cffa3bcbe9",
+   "2026-11-24T14:28:02.943Z"
+  ],
+  [
+   "paseo:srv_4x2crHynU7yi.89e9f699-7245-4433-bda2-d56a03bcff2d",
+   "2026-11-24T14:48:02.779Z"
+  ],
+  [
+   "paseo:srv_4x2crHynU7yi.ea506dbc-3866-41ec-9319-ea45facb91c0",
+   "2026-11-24T14:50:59.921Z"
+  ],
+  [
+   "paseo:srv_4x2crHynU7yi.ffd236e1-c950-4037-ab21-933b46b8d2f1",
+   "2026-11-24T14:54:02.270Z"
+  ],
+  [
+   "paseo:srv_4x2crHynU7yi.12e1fee0-a663-4f39-9d36-52d1fd59f7cf",
+   "2026-11-24T14:59:03.623Z"
+  ],
+  [
+   "paseo:srv_4x2crHynU7yi.e8dab13d-09de-45cc-a508-a50c748495ae",
+   "2026-11-24T15:06:03.386Z"
+  ],
+  [
+   "paseo:srv_4x2crHynU7yi.32d45a4c-58f2-4648-b1fc-f14f1063630b",
+   "2026-11-24T15:06:06.437Z"
+  ],
+  [
+   "paseo:srv_4x2crHynU7yi.2b9ac849-16c4-488d-8534-9905b42fc9d1",
+   "2026-11-24T15:09:02.544Z"
+  ],
+  [
+   "paseo:srv_4x2crHynU7yi.13717af1-4703-406b-b1aa-9f702d27d1c6",
+   "2026-11-24T15:10:56.957Z"
+  ],
+  [
+   "paseo:srv_4x2crHynU7yi.6416f5da-6f80-4339-bdfa-16dd4e0f09ab",
+   "2026-11-24T15:30:58.925Z"
+  ],
+  [
+   "paseo:srv_4x2crHynU7yi.cf03d91d-8a7e-44ad-9742-01715a11cf42",
+   "2026-11-24T17:41:17.424Z"
+  ],
+  [
+   "paseo:srv_4x2crHynU7yi.5e1ae4af-efc2-4230-b298-8ff1144f60ed",
+   "2026-11-24T17:42:42.676Z"
+  ]
+ ]
+}

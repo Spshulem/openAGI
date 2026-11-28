@@ -308,6 +308,19 @@ function normalizeFailoverTitle(raw) {
     .trim();
 }
 
+// A Paseo session's state as the failover reads it: busy (a turn is open),
+// sleeping (its process closed, still unarchived), error, idle, archived.
+export function paseoAgentState(agent) {
+  if (!agent) return "unknown";
+  if (agent.archivedAt) return "archived";
+  const status = String(agent.status ?? "").toLowerCase();
+  if (agent.activeTurn || ["running", "initializing"].includes(status)) return "busy";
+  if (status === "closed") return "sleeping";
+  if (status === "error") return "error";
+  if (status === "idle") return "idle";
+  return "unknown";
+}
+
 export function titlesMatchForFailover(sourceTitle, candidateTitle) {
   const src = normalizeFailoverTitle(sourceTitle);
   const cand = normalizeFailoverTitle(candidateTitle);
@@ -323,9 +336,72 @@ export function titlesMatchForFailover(sourceTitle, candidateTitle) {
   return false;
 }
 
+// Reads one Paseo session by id, whatever its age or place in a list.
+// ok:false means its state is unknown (host offline, read failed, no such
+// session returned): the caller must not treat that as "gone".
+export async function readPaseoAgent({ config, serverId, agentId, factory } = {}) {
+  if (!config?.paseo?.enabled || !serverId || !agentId) return { ok: false, detail: "Paseo is not enabled for this session." };
+  try {
+    return await withPaseo(config, async (client, signal) => {
+      const api = await hostApi(client, serverId);
+      if (typeof api?.agents?.ref !== "function") return { ok: false, detail: "Paseo host cannot read a session by id." };
+      const ref = api.agents.ref(agentId);
+      await ref.refresh();
+      signal.throwIfAborted();
+      const agent = typeof ref.current === "function" ? ref.current() : null;
+      if (!agent || String(agent.id ?? "") !== String(agentId)) return { ok: false, detail: "Paseo returned no record for this session." };
+      return { ok: true, agent };
+    }, factory);
+  } catch (err) {
+    return { ok: false, detail: clampText(redactSecrets(String(err?.message ?? "Paseo read failed")), 160) };
+  }
+}
+
+const FAILOVER_LIST_PAGES = 20;
+
+// Every unarchived session on the host, or why the list is not complete.
+// A failover may only conclude "no continuation exists" from a full list.
+async function listAllPaseoAgents(api, signal) {
+  if (typeof api?.agents?.list !== "function") return { ok: false, detail: "Paseo host cannot list sessions." };
+  const all = [];
+  const seen = new Set();
+  let cursor = null;
+  for (let page = 0; page < FAILOVER_LIST_PAGES; page += 1) {
+    let listed;
+    try {
+      listed = await api.agents.list({
+        filter: { includeArchived: false, includeBackground: true },
+        sort: [{ key: "updated_at", direction: "desc" }],
+        page: { limit: 100, ...(cursor ? { cursor } : {}) }
+      });
+    } catch (err) {
+      return { ok: false, detail: `Paseo session list failed: ${clampText(redactSecrets(String(err?.message ?? "error")), 120)}` };
+    }
+    signal?.throwIfAborted?.();
+    if (listed?.error) return { ok: false, detail: `Paseo session list failed: ${clampText(redactSecrets(String(listed.error?.message ?? listed.error)), 120)}` };
+    const entries = Array.isArray(listed?.entries)
+      ? listed.entries.map((entry) => entry?.agent ?? entry).filter(Boolean)
+      : (Array.isArray(listed) ? listed : null);
+    if (!entries) return { ok: false, detail: "Paseo session list returned no entries field." };
+    all.push(...entries);
+    if (!listed?.pageInfo?.hasMore) return { ok: true, agents: all };
+    cursor = listed.pageInfo.nextCursor ?? null;
+    if (!cursor || seen.has(cursor)) return { ok: false, detail: "Paseo session list is partial (no next page)." };
+    seen.add(cursor);
+  }
+  return { ok: false, detail: `Paseo session list is partial (more than ${FAILOVER_LIST_PAGES} pages).` };
+}
+
 // Automatically switches a quota-exhausted or auth-blocked Paseo coding session
 // onto another healthy provider (e.g. Codex -> Claude or Antigravity) in the
 // exact same host & working directory, preserving bounded transcript + goal context.
+//
+// allowCreate:false only adopts a matching continuation, never creates one
+// (an earlier create is unconfirmed). ownerApproved: the owner said create
+// one even though the list could not be read in full. beforeCreate runs
+// (and is awaited) right before Paseo is asked to create the session, so
+// the caller can record the attempt durably first; if it throws, nothing
+// is created.
 export async function failoverPaseoSessionProvider({
   config,
   thread,
@@ -333,7 +409,10 @@ export async function failoverPaseoSessionProvider({
   goalContext = null,
   preferredProviders = ["claude", "antigravity", "codex"],
   factory,
-  permissionMode = "bypass"
+  permissionMode = "bypass",
+  allowCreate = true,
+  ownerApproved = false,
+  beforeCreate = null
 } = {}) {
   if (!config?.paseo?.enabled || thread?.kind !== "paseo") {
     return { ok: false, detail: "Paseo is not enabled for this thread." };
@@ -412,52 +491,50 @@ export async function failoverPaseoSessionProvider({
 
     const baseTitle = clampText(redactSecrets(String(agent?.title ?? thread?.title ?? path.basename(cwd))), 72) || path.basename(cwd);
 
-    // Cross-host / restart guard: if Paseo already has an active unarchived
+    // Cross-host / restart guard: if Paseo already has an unarchived
     // alternate-provider continuation in the same cwd with a matching title
-    // created around or after this failure, adopt it instead of cloning again.
-    if (typeof api?.agents?.list === "function") {
-      try {
-        const listed = await api.agents.list({
-          filter: { includeArchived: false, includeBackground: true },
-          sort: [{ key: "updated_at", direction: "desc" }],
-          page: { limit: 100 }
-        });
-        signal.throwIfAborted();
-        const existingEntries = Array.isArray(listed?.entries)
-          ? listed.entries.map((entry) => entry?.agent ?? entry).filter(Boolean)
-          : (Array.isArray(listed) ? listed : []);
-        const errorAtMs = Date.parse(thread?.error?.at ?? thread?.lastAgentAt ?? "") || 0;
-        const sourceCreatedMs = Date.parse(agent?.createdAt ?? "") || 0;
-        const minCreatedMs = errorAtMs > 0 ? errorAtMs - 5 * 60_000 : sourceCreatedMs;
-        const existing = existingEntries.find((cand) => {
-          if (!cand?.id || cand.id === agentId || cand.archivedAt) return false;
-          if (String(cand.status ?? "").toLowerCase() === "error") return false;
-          if (String(cand.cwd ?? "").trim() !== cwd) return false;
-          const candProv = String(cand.provider ?? "").trim().toLowerCase().split("/")[0];
-          if (!candProv || candProv === exhaustedProvider) return false;
-          if (!titlesMatchForFailover(baseTitle, cand.title)) return false;
-          const candCreatedMs = Date.parse(cand.createdAt ?? cand.updatedAt ?? "") || 0;
-          if (minCreatedMs > 0 && candCreatedMs > 0 && candCreatedMs < minCreatedMs) return false;
-          return true;
-        });
-        if (existing) {
-          const existingProvider = existing.model && !String(existing.provider ?? "").includes("/")
-            ? `${existing.provider}/${existing.model}`
-            : String(existing.provider || `${chosen.provider}/${chosenModel.id}`);
-          return {
-            ok: true,
-            reused: true,
-            oldKey: thread.key,
-            newKey: `paseo:${serverId}.${existing.id}`,
-            serverId,
-            agentId: existing.id,
-            exhaustedProvider,
-            provider: existingProvider,
-            cwd,
-            title: clampText(redactSecrets(String(existing.title ?? baseTitle)), 72) || baseTitle
-          };
-        }
-      } catch { /* list check is best-effort; proceed with create if unavailable */ }
+    // created around or after this failure, adopt it instead of cloning
+    // again, whatever it is doing (busy, sleeping, or stopped on its own
+    // limit: it owns the work either way). Only a complete list can prove
+    // there is none: a list error or a partial list creates nothing.
+    const listedAll = await listAllPaseoAgents(api, signal);
+    if (!listedAll.ok && !ownerApproved) {
+      return { ok: false, ambiguous: true, status: "ambiguous", exhaustedProvider, detail: listedAll.detail };
+    }
+    const existingEntries = listedAll.ok ? listedAll.agents : [];
+    const errorAtMs = Date.parse(thread?.error?.at ?? thread?.lastAgentAt ?? "") || 0;
+    const sourceCreatedMs = Date.parse(agent?.createdAt ?? "") || 0;
+    const minCreatedMs = errorAtMs > 0 ? errorAtMs - 5 * 60_000 : sourceCreatedMs;
+    const existing = existingEntries.find((cand) => {
+      if (!cand?.id || cand.id === agentId || cand.archivedAt) return false;
+      if (String(cand.cwd ?? "").trim() !== cwd) return false;
+      const candProv = String(cand.provider ?? "").trim().toLowerCase().split("/")[0];
+      if (!candProv || candProv === exhaustedProvider) return false;
+      if (!titlesMatchForFailover(baseTitle, cand.title)) return false;
+      const candCreatedMs = Date.parse(cand.createdAt ?? cand.updatedAt ?? "") || 0;
+      if (minCreatedMs > 0 && candCreatedMs > 0 && candCreatedMs < minCreatedMs) return false;
+      return true;
+    });
+    if (existing) {
+      const existingProvider = existing.model && !String(existing.provider ?? "").includes("/")
+        ? `${existing.provider}/${existing.model}`
+        : String(existing.provider || `${chosen.provider}/${chosenModel.id}`);
+      return {
+        ok: true,
+        reused: true,
+        oldKey: thread.key,
+        newKey: `paseo:${serverId}.${existing.id}`,
+        serverId,
+        agentId: existing.id,
+        exhaustedProvider,
+        provider: existingProvider,
+        continuationStatus: paseoAgentState(existing),
+        cwd,
+        title: clampText(redactSecrets(String(existing.title ?? baseTitle)), 72) || baseTitle
+      };
+    }
+    if (!allowCreate) {
+      return { ok: false, ambiguous: true, status: "unconfirmed", exhaustedProvider, detail: "an earlier create was never confirmed and Paseo lists no match" };
     }
 
     const prLine = thread?.prRefs?.length ? `Linked PR(s): ${thread.prRefs.slice(0, 3).join(", ")}\n` : "";
@@ -472,6 +549,7 @@ export async function failoverPaseoSessionProvider({
     ].filter(Boolean).join("\n\n");
 
     const executionModeId = selectExecutionModeId(chosen, agent, permissionMode);
+    if (typeof beforeCreate === "function") await beforeCreate();
     const created = await api.agents.create({
       config: {
         provider: `${chosen.provider}/${chosenModel.id}`,
