@@ -623,6 +623,14 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
         const value = typeof body.value === "string" ? body.value.trim() : null;
         const maxLen = op.toLowerCase() === "reply" ? REPLY_MAX : ANSWER_MAX;
         if (value && value.length > maxLen) return fail(400, "Option value is too long.");
+        // An item answer is never cut short: too long is refused, with the
+        // limit, so the owner's full text stays in their draft.
+        const longItem = Array.isArray(body.items)
+          ? body.items.find((it) => typeof it?.answer === "string" && it.answer.length > ANSWER_ITEM_MAX)
+          : null;
+        if (longItem) {
+          return fail(400, `An answer is too long (${longItem.answer.length} characters; the limit is ${ANSWER_ITEM_MAX}). Shorten it or send the details in the chat.`);
+        }
         const outcome = await supervisor.actCard(cardId, {
           op,
           value,
@@ -635,7 +643,7 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
           ...(Array.isArray(body.items) ? {
             items: body.items.slice(0, 20)
               .filter((it) => it && typeof it.itemId === "string" && typeof it.answer === "string")
-              .map((it) => ({ itemId: it.itemId.slice(0, 80), answer: it.answer.slice(0, ANSWER_ITEM_MAX) }))
+              .map((it) => ({ itemId: it.itemId.slice(0, 80), answer: it.answer }))
           } : {}),
           ...(Array.isArray(body.skip) ? { skip: body.skip.filter((id) => typeof id === "string").slice(0, 20).map((id) => id.slice(0, 80)) } : {}),
           ...sendOptions

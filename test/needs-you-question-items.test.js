@@ -476,3 +476,13 @@ test("review: a retry after a confirmed non-delivery is a new attempt", async (t
   assert.equal(sent.length, 2);
   assert.notEqual(sent[1].opts.idempotencyKey, firstKey, "the retry gets its own handoff identity");
 });
+
+test("review: an over-long item answer is refused, never cut short", async (t) => {
+  const { sup, sent, q, items } = await itemsSupervisor(t);
+  const [a] = items();
+  const res = await sup.actCard(q.id, { op: "answer_items", items: [{ itemId: a.itemId, answer: "x".repeat(1201) }] });
+  assert.equal(res.ok, false);
+  assert.match(res.detail, /too long \(1201 characters; the limit is 1200\)/);
+  assert.equal(sent.length, 0);
+  assert.equal(items().find((i) => i.itemId === a.itemId).state.status, "unanswered");
+});

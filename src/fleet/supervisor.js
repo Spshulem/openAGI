@@ -325,6 +325,9 @@ function notReadyBlocker(pr) {
 // or answered it itself.
 // prMissing: GitHub answered and has no such PR. notReady: a blocker this
 // scan read on the PR (notReadyBlocker).
+// The longest item answer accepted; longer is refused, never truncated.
+const ITEM_ANSWER_MAX = 1200;
+
 // An ask carrying several questions (saved or parsed from the agent's text).
 function isMultiQuestionAsk(question) {
   if (Array.isArray(question?.meta?.questionItemDefs) && question.meta.questionItemDefs.length >= 2) return true;
@@ -2721,6 +2724,11 @@ export class FleetSupervisor {
     // queued item.
     const saved = this.store.question(question.id)?.meta?.itemAnswers ?? {};
     const isOpen = (itemId) => !["delivered", "queued"].includes(saved?.[itemId]?.status);
+    const tooLong = (Array.isArray(items) ? items : []).find((it) => typeof it?.answer === "string" && it.answer.length > ITEM_ANSWER_MAX);
+    if (tooLong) {
+      return { ok: false, kind: "answer_items", status: "blocked",
+        detail: `An answer is too long (${tooLong.answer.length} characters; the limit is ${ITEM_ANSWER_MAX}). Shorten it or send the details in the chat; nothing was sent.` };
+    }
     const answers = (Array.isArray(items) ? items : []).filter((it) => it && typeof it.answer === "string" && it.answer.trim() && isOpen(it.itemId));
     const skipped = (Array.isArray(skip) ? skip : []).filter((itemId) => isOpen(itemId));
     const composed = composeItemsReply(all, { answers, skipped });
