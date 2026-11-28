@@ -4400,12 +4400,17 @@ export class FleetSupervisor {
     const intent = this.store.failoverIntent(sourceKey);
     const approved = intent?.status === "owner-approved";
     const unconfirmed = intent?.status === "pending";
-    const link = this.store.providerFailoverFor(sourceKey);
-    // A link back to a session that handed its work to this one (a cycle)
-    // is not a continuation.
-    const parsed = link?.newKey && link.newKey !== sourceKey && !this.store.failoverAncestors(sourceKey).has(link.newKey)
-      ? parsePaseoThreadKey(link.newKey)
-      : null;
+    // The work's current owner: the recorded link, followed down the chain
+    // (A -> B -> C when B failed over too). A link back to a session that
+    // handed its work to this one (a cycle) is not a continuation.
+    const ancestors = this.store.failoverAncestors(sourceKey);
+    let currentKey = null;
+    const seen = new Set([sourceKey]);
+    for (let next = this.store.providerFailoverFor(sourceKey)?.newKey; next && !seen.has(next) && !ancestors.has(next); next = this.store.providerFailoverFor(next)?.newKey) {
+      currentKey = next;
+      seen.add(next);
+    }
+    const parsed = currentKey ? parsePaseoThreadKey(currentKey) : null;
     if (!parsed) return { status: "none", approved, unconfirmed };
     const read = await (this.deps.readPaseoAgent ?? readPaseoAgent)({
       config: this.config,
@@ -4418,14 +4423,14 @@ export class FleetSupervisor {
       return {
         status: "blocked",
         reason: "unknown",
-        newKey: link.newKey,
-        detail: `the continuation it already has (${link.newKey}) could not be read: ${read?.detail ?? "unknown state"}`
+        newKey: currentKey,
+        detail: `the continuation it already has (${currentKey}) could not be read: ${read?.detail ?? "unknown state"}`
       };
     }
     const state = paseoAgentState(read.agent);
-    if (state === "archived") return { status: "none", approved, unconfirmed, archivedKey: link.newKey };
+    if (state === "archived") return { status: "none", approved, unconfirmed, archivedKey: currentKey };
     if (state === "unknown" && !approved) {
-      return { status: "blocked", reason: "unknown", newKey: link.newKey, detail: `the continuation it already has (${link.newKey}) reports status "${clampText(String(read.agent?.status ?? "none"), 30)}"` };
+      return { status: "blocked", reason: "unknown", newKey: currentKey, detail: `the continuation it already has (${currentKey}) reports status "${clampText(String(read.agent?.status ?? "none"), 30)}"` };
     }
     const agent = read.agent;
     const provider = agent.model && !String(agent.provider ?? "").includes("/")
@@ -4433,7 +4438,7 @@ export class FleetSupervisor {
       : String(agent.provider ?? "alternate");
     return {
       status: "reuse",
-      newKey: link.newKey,
+      newKey: currentKey,
       state,
       provider,
       title: clampText(redactSecrets(String(agent.title ?? "")), 72) || null
@@ -4482,7 +4487,9 @@ export class FleetSupervisor {
     if (queueNote && !continuationMuted) {
       const label = clampText(redactSecrets(sourceThread.title || cleanKey), 72);
       const why = clampText(redactSecrets(String(reason || sourceThread.error?.text || "a provider limit")), 140);
-      const since = previousLink?.newKey === newKey ? previousLink.at : null;
+      // When the work last moved off the original chat (to this continuation
+      // or to an earlier one in its chain).
+      const since = previousLink?.at ?? null;
       const news = failoverNewsSince(sourceThread, since);
       const message = [
         `${SUPERVISOR_PREFIX} The original chat "${label}" (${cleanKey}) hit ${why} again. You already continue its work here: do not start a second copy of it.`,

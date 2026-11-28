@@ -632,3 +632,29 @@ test("a continuation accepted by Paseo with its turn unconfirmed still counts to
   assert.equal(sends.filter((d) => d.playbook === "goal-continuation").length, 2, "two accepted sends, then it stops");
   assert.equal(sup.store.openQuestions().filter((q) => String(q.dedupeKey).startsWith("goal-stalled:")).length, 1);
 });
+
+test("a chain of failovers is followed to the current continuation", async (t) => {
+  const dir = tempDir(t);
+  const failure = "2026-11-24T14:58:30.000Z";
+  let nowMs = Date.parse("2026-11-24T03:00:00.000Z");
+  const source = sourceAgent(failure);
+  // A -> B (B then hit its own limit) -> C, the chat doing the work now.
+  const b = { ...continuationAgent("error"), updatedAt: "2026-11-24T09:00:00.000Z" };
+  const c = { ...continuationAgent("idle"), id: "c-continuation", provider: "codex", model: "gpt-6.2-sol", createdAt: "2026-11-24T09:01:00.000Z" };
+  const cKey = `paseo:${SERVER}.c-continuation`;
+  const host = paseoHost({ agents: () => [source, b, c] });
+  const sup = supervisor(dir, { now: () => nowMs, threads: () => [localThread(source, sourceEntries(failure, "Only process tenant 42 from now on."))], factory: host.factory });
+  sup.store.recordProviderFailover(SOURCE_KEY, { newKey: CONTINUATION_KEY, failureSig: "02:57-failure" });
+  sup.store.recordProviderFailover(CONTINUATION_KEY, { newKey: cKey, failureSig: "09:00-failure" });
+  const goal = sup.trackWork({ project: "buildbetter", goal: "Ship the unified Bob chat", doneCriteria: "PR green", threadKey: SOURCE_KEY });
+  nowMs = Date.parse("2026-11-24T14:59:00.000Z");
+
+  await sup._tick("timer");
+  assert.equal(host.created.length, 0);
+  assert.equal(sup.store.providerFailoverFor(SOURCE_KEY)?.newKey, cKey, "linked to the current continuation, not the failed middle one");
+  const queued = sup.store.queuedOwnerMessages(cKey);
+  assert.equal(queued.length, 1, "the note goes to the chat doing the work");
+  assert.match(queued[0].message, /Owner: Only process tenant 42/);
+  assert.equal(sup.store.queuedOwnerMessages(CONTINUATION_KEY).length, 0);
+  assert.equal(sup.activeWork.findActiveGoalForThread(cKey)?.id, goal.item.id, "the goal moves to the current continuation");
+});
