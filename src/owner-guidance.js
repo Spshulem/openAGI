@@ -25,6 +25,7 @@ const SKILL_BODY_CHARS = 2_500;
 const SKILL_BODIES_TOTAL_CHARS = 6_000;
 
 const clip = (value, max) => {
+  if (!(max > 0)) return "";
   const text = String(value ?? "").replace(/\s+\n/g, "\n").trim();
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 };

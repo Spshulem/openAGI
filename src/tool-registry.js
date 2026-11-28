@@ -800,15 +800,18 @@ export function registerCoreTools(registry, runtime) {
       // Correcting a standing rule rewrites how every later Supervisor turn
       // works, so only the owner may do it; anyone else's correction leaves
       // the owner's rules alone.
+      // The same guard as saving one: on an owner turn that read untrusted
+      // text, the owner's own words must say it is a rule change.
       const owner = isOwnerPrincipal(context?.__owner);
+      const ruleOwner = ownerStatesRule(context);
       const result = runtime.memory.correct({
         id: args.id ?? null,
         query: args.query ?? null,
         content: String(args.correction ?? "").trim(),
-        tags: owner ? (args.tags ?? []) : withoutRuleTag(args.tags),
+        tags: ruleOwner ? (args.tags ?? []) : withoutRuleTag(args.tags),
         scope,
         source: "correct-memory-tool",
-        ...(owner ? {} : { protectedTags: [OWNER_RULE_TAG] }),
+        ...(ruleOwner ? {} : { protectedTags: [OWNER_RULE_TAG] }),
         metadata: { agentId: context.agentId, sessionId: context.sessionId, ...(owner ? { userAuthored: true } : {}) }
       });
       return {
