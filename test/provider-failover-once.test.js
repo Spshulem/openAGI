@@ -17,12 +17,19 @@ test("auto-failover runs once per failure, not again after the mute expires", as
     { timestamp: "2026-11-22T03:00:00.000Z", item: { type: "assistant_message", text: "[System Error] You've hit your usage limit." } }
   ];
   const created = [];
+  const replacements = [];
   const factory = () => ({
     connect: async () => {}, close: async () => {},
     hosts: { list: async () => ({ self: { serverId: "srv_x" }, hosts: [] }) },
     agents: {
-      ref: () => ({ refresh: async () => {}, current: () => agent, timeline: { refetch: async () => ({ entries }) } }),
-      create: async (spec) => { created.push(spec); return { id: `replacement-${created.length}` }; }
+      list: async () => ({ entries: [{ agent }, ...replacements.map((r) => ({ agent: r }))], pageInfo: { hasMore: false } }),
+      ref: (id) => ({ refresh: async () => {}, current: () => (id === agent.id ? agent : replacements.find((r) => r.id === id) ?? null), timeline: { refetch: async () => ({ entries }) } }),
+      create: async (spec) => {
+        created.push(spec);
+        const replacement = { id: `replacement-${created.length}`, title: spec.title, status: "idle", provider: "claude", cwd: spec.cwd, createdAt: new Date(nowMs).toISOString(), updatedAt: new Date(nowMs).toISOString() };
+        replacements.push(replacement);
+        return { id: replacement.id };
+      }
     },
     providers: { waitForReady: async () => ({ entries: [
       { provider: "codex", status: "ready", models: [{ id: "gpt-5.4", isDefault: true }] },
@@ -54,10 +61,14 @@ test("auto-failover runs once per failure, not again after the mute expires", as
   await sup._tick("timer");
   assert.equal(created.length, 1, "the same failure is not failed over a second time");
 
-  // A genuinely new failure on the old session may fail over again.
+  // A genuinely new failure on the old session is handled by the
+  // continuation it already has (2026-11-24: four sources got a second
+  // continuation this way): reused, not a second create.
   entries = [...entries, { timestamp: new Date(nowMs - 60_000).toISOString(), item: { type: "assistant_message", text: "[System Error] You've hit your usage limit." } }];
   agent.updatedAt = new Date(nowMs - 60_000).toISOString();
   nowMs += 60_000;
   await sup._tick("timer");
-  assert.equal(created.length, 2, "a new failure is handled");
+  assert.equal(created.length, 1, "a new failure reuses the existing continuation");
+  assert.equal(sup.store.providerFailoverFor("paseo:srv_x.quota-agent-1")?.newKey, "paseo:srv_x.replacement-1");
+  assert.ok(sup.store.actions(50).some((a) => a.playbook === "provider-failover" && a.route === "paseo-reuse"), "the reuse is journaled");
 });

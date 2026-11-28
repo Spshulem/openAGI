@@ -42,8 +42,8 @@ import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISION
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
 import { buildBugDispatchMessage, collectArchiveThreads, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
-import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
-import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoImagesHash, titlesMatchForFailover } from "./paseo-delivery.js";
+import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
+import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
 // How long an unconfirmed handoff is still checked for a late-starting turn.
 const HANDOFF_SETTLE_MS = 24 * 60 * 60 * 1000;
 import { applyPaseoSessionSettings, parsePaseoSettingsTarget, readPaseoSessionSettings } from "./paseo-settings.js";
@@ -621,7 +621,7 @@ function agentReportedGoalComplete(thread) {
   return !indicatesRemaining;
 }
 
-function findExistingFailoverContinuation(sourceThread, items = []) {
+function findExistingFailoverContinuation(sourceThread, items = [], ancestors = new Set()) {
   const serverId = sourceThread?.meta?.serverId;
   const cwd = String(sourceThread?.meta?.paseoCwd ?? "").trim();
   const sourceProvider = String(sourceThread?.meta?.provider ?? "").trim().toLowerCase().split("/")[0];
@@ -632,6 +632,8 @@ function findExistingFailoverContinuation(sourceThread, items = []) {
   for (const entry of items) {
     const cand = entry?.thread;
     if (!cand || cand.key === sourceThread.key || cand.kind !== "paseo" || cand.archived) continue;
+    // A session that handed its work to this one is never its continuation.
+    if (ancestors.has(cand.key)) continue;
     if (cand.agentStatus === "error" || cand.error) continue;
     if (cand.meta?.serverId !== serverId) continue;
     if (String(cand.meta?.paseoCwd ?? "").trim() !== cwd) continue;
@@ -652,6 +654,95 @@ function nudgeProgressMark(itemPr, activeGoal) {
     processed: activeGoal?.cursor?.processed ?? null,
     remaining: activeGoal?.cursor?.remaining ?? activeGoal?.remainingCount ?? null
   };
+}
+
+// The same goal continuation (same goal, same words) goes out at most this
+// many times while the goal's verified state, its PR and its cursor stay
+// the same; then the owner is asked once. A precedent directive goes out
+// once per owner turn and evidence state. Neither budget is the ledger's
+// attemptsWithoutProgress, which any other playbook's send resets (its
+// progress marks differ in shape), and neither lives in the 20-entry nudge
+// ring an older send falls out of. On 2026-11-24 fd938468 got one goal
+// continuation 15 times (the cap then read a ledger field that never
+// existed) and one precedent directive 3 times.
+const GOAL_CONTINUATION_MAX_SENDS = 2;
+const PRECEDENT_MAX_SENDS = 1;
+
+const laterIso = (a, b) => ((Date.parse(b ?? "") || 0) > (Date.parse(a ?? "") || 0) ? b : a) ?? null;
+
+// The owner's own latest message in a thread, never the Supervisor's: a
+// Paseo chat's lastUserAt falls back to Paseo's lastUserMessageAt, which
+// every Supervisor send moves. The conversation leaves Supervisor messages
+// out.
+function ownerTurnAt(thread) {
+  const conversation = thread?.meta?.conversation;
+  if (thread?.kind === "paseo" || Array.isArray(conversation)) {
+    return (Array.isArray(conversation) ? conversation : []).findLast((m) => m?.role === "user")?.at ?? null;
+  }
+  return thread?.lastUserText ? thread?.lastUserAt ?? null : null;
+}
+
+// What a repeated message is about: the goal's verified state, its cursor
+// and the thread's PR (state, head, CI, open threads), plus (for a
+// precedent) the owner's latest turn. Never the agent's reply or its
+// timestamps: an agent that answers without moving any of these made no
+// progress. A PR this scan could not read keeps its last read, and an
+// owner turn only moves forward (one that left the bounded history is not
+// a change), so an unreadable read never looks like progress.
+function continuationEvidence(activeGoal, itemPr, { prUnreadable = false, previous = null, ownerTurn = undefined } = {}) {
+  const prev = previous?.evidence ?? null;
+  const pr = itemPr
+    ? { ref: itemPr.ref ?? null, state: itemPr.state ?? null, head: itemPr.headOid ?? null, ci: itemPr.ci?.state ?? null, unresolved: itemPr.unresolvedThreads ?? null }
+    : (prUnreadable && prev && "pr" in prev ? prev.pr : null);
+  const evidence = {
+    goalId: activeGoal?.id ?? null,
+    state: activeGoal?.state ?? null,
+    verified: activeGoal?.outcomeVerified === true,
+    verifiedAt: activeGoal?.verifiedAt ?? null,
+    awaitingFollowup: activeGoal?.awaitingFollowup === true,
+    cursor: activeGoal?.cursor
+      ? { processed: activeGoal.cursor.processed ?? null, remaining: activeGoal.cursor.remaining ?? null, total: activeGoal.cursor.total ?? null }
+      : null,
+    remainingCount: Number.isInteger(activeGoal?.remainingCount) ? activeGoal.remainingCount : null,
+    pr,
+    ...(ownerTurn !== undefined ? { ownerTurnAt: laterIso(prev?.ownerTurnAt ?? null, ownerTurn) } : {})
+  };
+  return { evidence, key: shortHash(JSON.stringify(evidence)) };
+}
+
+// What the original chat said after its work moved to a continuation: the
+// owner's messages (and the replies around them) newer than that move,
+// newest last, bounded. Supervisor messages and provider errors are left
+// out. Without a known move time nothing is claimed as news.
+function failoverNewsSince(thread, sinceIso) {
+  const sinceMs = Date.parse(sinceIso ?? "") || 0;
+  if (!sinceMs) return [];
+  const rows = (Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [])
+    .filter((m) => m && ["user", "assistant"].includes(m.role) && (Date.parse(m.at ?? "") || 0) > sinceMs)
+    .filter((m) => !/^\[System Error\]/i.test(String(m.text ?? "").trim()) && !providerLimitNotice(m.text))
+    .filter((m) => !String(m.text ?? "").startsWith(SUPERVISOR_PREFIX));
+  const ownerAt = Date.parse(thread?.lastUserAt ?? "") || 0;
+  if (thread?.lastUserText && ownerAt > sinceMs && !rows.some((m) => m.role === "user" && m.text === thread.lastUserText)) {
+    rows.push({ role: "user", text: thread.lastUserText, at: thread.lastUserAt });
+  }
+  return rows.slice(-6).map((m) => `${m.role === "user" ? "Owner" : "Assistant (original chat)"}: ${clampText(redactSecrets(stripAgentInternalMarkup(String(m.text ?? ""))), 700)}`);
+}
+
+// A send that reached Paseo but whose turn was not confirmed: blocked, yet
+// possibly delivered (a late turn start settles it later). It counts toward
+// a repeat cap; a send refused before dispatch (chat busy or changed, host
+// down) does not.
+function dispatchedUnconfirmed(delivery) {
+  if (delivery?.status === "sent") return false;
+  // A status check went out in its place: the proposed words never did.
+  if (delivery?.statusCheck) return false;
+  if (delivery?.unconfirmed === true) return true;
+  return /\bmessage accepted\b|turn start unconfirmed|turn confirmation timed out|delivery unavailable or uncertain; no provider fallback/i.test(String(delivery?.detail ?? ""));
+}
+
+// Sends of one budget at this evidence (0 when the evidence moved on).
+function budgetSends(budget, evidenceKey) {
+  return budget && budget.evidenceKey === evidenceKey ? Number(budget.sends) || 0 : 0;
 }
 
 // A goal the owner snoozed or paused, or whose last batch is done and waits
@@ -3507,6 +3598,10 @@ export class FleetSupervisor {
         ?? this.knownThreads.get(effectiveKey)
         ?? this.syntheticPaseoThread(effectiveKey, null);
       if (!thread) continue;
+      // A Supervisor handoff note (not the owner's words) waits while its
+      // target is muted or watch-only, like any automatic nudge.
+      if (entry.source === "provider-failover"
+        && (this.store.mutedUntil(effectiveKey) || this.store.mutedUntil(thread.key) || thread.watchOnly || isWatchOnlyThread(thread, this.config))) continue;
       const approvalKeys = [...new Set([entry.idempotencyKey, ...(Array.isArray(entry.idempotencyKeys) ? entry.idempotencyKeys : [])].filter(Boolean))];
       if (thread.archived) {
         this.store.removeQueuedOwnerMessage(entry.id);
@@ -4493,7 +4588,214 @@ export class FleetSupervisor {
     return result;
   }
 
-  async switchPaseoProvider(threadKey, { preferredProviders = ["claude", "antigravity"], reason = null } = {}) {
+  // What the persisted source -> continuation link says about failing this
+  // session over again. The link outlives restarts (store state), and the
+  // continuation is read by id, not found in a recent-first list or this
+  // scan's shortlist, so an old, sleeping or busy continuation is still
+  // seen. { status: "none" } there is no usable link (none recorded, or the
+  // owner archived the continuation); { status: "reuse", ... } it owns the
+  // work; { status: "blocked", ... } its state is unknown: nothing may be
+  // created. unconfirmed: an earlier create never came back; approved: the
+  // owner said create one anyway.
+  async linkedFailoverContinuation(sourceKey) {
+    const intent = this.store.failoverIntent(sourceKey);
+    const approved = intent?.status === "owner-approved";
+    const unconfirmed = intent?.status === "pending";
+    // The work's current owner: the recorded link, followed down the chain
+    // (A -> B -> C when B failed over too). A link back to a session that
+    // handed its work to this one (a cycle) is not a continuation.
+    const ancestors = this.store.failoverAncestors(sourceKey);
+    let currentKey = null;
+    const seen = new Set([sourceKey]);
+    for (let next = this.store.providerFailoverFor(sourceKey)?.newKey; next && !seen.has(next) && !ancestors.has(next); next = this.store.providerFailoverFor(next)?.newKey) {
+      currentKey = next;
+      seen.add(next);
+    }
+    const parsed = currentKey ? parsePaseoThreadKey(currentKey) : null;
+    if (!parsed) return { status: "none", approved, unconfirmed };
+    const read = await (this.deps.readPaseoAgent ?? readPaseoAgent)({
+      config: this.config,
+      serverId: parsed.serverId,
+      agentId: parsed.agentId,
+      factory: this.deps.paseoFactory
+    });
+    if (!read?.ok) {
+      if (approved) return { status: "none", approved, unconfirmed };
+      return {
+        status: "blocked",
+        reason: "unknown",
+        newKey: currentKey,
+        detail: `the continuation it already has (${currentKey}) could not be read: ${read?.detail ?? "unknown state"}`
+      };
+    }
+    const state = paseoAgentState(read.agent);
+    if (state === "archived") return { status: "none", approved, unconfirmed, archivedKey: currentKey };
+    if (state === "unknown" && !approved) {
+      return { status: "blocked", reason: "unknown", newKey: currentKey, detail: `the continuation it already has (${currentKey}) reports status "${clampText(String(read.agent?.status ?? "none"), 30)}"` };
+    }
+    const agent = read.agent;
+    const provider = agent.model && !String(agent.provider ?? "").includes("/")
+      ? `${agent.provider}/${agent.model}`
+      : String(agent.provider ?? "alternate");
+    return {
+      status: "reuse",
+      newKey: currentKey,
+      state,
+      provider,
+      title: clampText(redactSecrets(String(agent.title ?? "")), 72) || null
+    };
+  }
+
+  // The failed session's work stays with a continuation it already has: its
+  // goals, assignment and open limit/error asks move there, the source is
+  // muted, and (for a new failure) a short handoff note is queued for the
+  // continuation. The note goes through the owner-message queue, which waits
+  // behind a running turn and wakes a sleeping chat; it is never typed into
+  // a turn in progress.
+  adoptFailoverContinuation(sourceThread, { newKey, provider = null, title = null, state = "idle", sig = null, reason = null, exhaustedProvider = null, queueNote = false, via = "link" } = {}) {
+    const cleanKey = sourceThread.key;
+    const nowMs = this.now();
+    const prevAssign = this.store.threadAssignment?.(cleanKey) ?? null;
+    if (prevAssign && !this.store.threadAssignment?.(newKey)) this.store.assignThread(newKey, prevAssign);
+    const reassignedGoalIds = this.activeWork.reassignSessionOwner(cleanKey, newKey, {
+      label: title || sourceThread.title || null,
+      note: `Adopted existing continuation (${provider || "alternate"})`
+    });
+    const resetMs = Date.parse(sourceThread.error?.resetAt ?? "");
+    const muteHours = Number.isFinite(resetMs) && resetMs > nowMs
+      ? Math.min(72, Math.max(1, Math.ceil((resetMs - nowMs) / (60 * MIN))))
+      : 12;
+    const failureSig = sig ?? failoverSignature(sourceThread);
+    // When the work last moved to this continuation: what the original chat
+    // said after that is news the continuation has not seen.
+    const previousLink = this.store.providerFailoverFor(cleanKey);
+    this.store.markCompletionReviewed(cleanKey, nowMs);
+    this.store.mute(cleanKey, nowMs + muteHours * 60 * MIN);
+    this.store.recordProviderFailover(cleanKey, { newKey, failureSig });
+    this.store.clearFailoverIntent(cleanKey);
+    for (const q of this.store.openQuestions()) {
+      const coversSingle = q.threadKey === cleanKey
+        || (Array.isArray(q.threadKeys) && q.threadKeys.length === 1 && q.threadKeys[0] === cleanKey);
+      if (coversSingle && ["limit", "session-error", "stuck"].includes(q.kind)) {
+        this.store.resolveQuestion(q.id, `provider failover already continued in ${newKey}`);
+        this.resolveOutreach(q, "failover", "acted");
+      }
+    }
+    let queued = null;
+    // A continuation the owner muted gets no automatic work: the reuse
+    // still stands, but no note is queued for it.
+    // Nor does a watch-only one (watched, never messaged by the Supervisor).
+    const continuationThread = this.lastThreads.get(newKey) ?? this.knownThreads.get(newKey)
+      ?? { key: newKey, id: parsePaseoThreadKey(newKey)?.agentId ?? null, kind: "paseo" };
+    const continuationMuted = Boolean(this.store.mutedUntil(newKey))
+      || Boolean(continuationThread.watchOnly) || isWatchOnlyThread(continuationThread, this.config);
+    if (queueNote && !continuationMuted) {
+      const label = clampText(redactSecrets(sourceThread.title || cleanKey), 72);
+      const why = clampText(redactSecrets(String(reason || sourceThread.error?.text || "a provider limit")), 140);
+      // When the work last moved off the original chat (to this continuation
+      // or to an earlier one in its chain).
+      const since = previousLink?.at ?? null;
+      const news = failoverNewsSince(sourceThread, since);
+      const message = [
+        `${SUPERVISOR_PREFIX} The original chat "${label}" (${cleanKey}) hit ${why} again. You already continue its work here: do not start a second copy of it.`,
+        news.length
+          ? `It got these messages after the work moved to you; they may change what to do, so read them first and follow the newest owner instruction:\n${news.join("\n")}`
+          : "Nothing new was said there since the work moved to you: keep going from where you are.",
+        "The same red lines hold (no merges, production deploys, external customer messages or spend without the owner)."
+      ].join("\n\n");
+      queued = this.store.enqueueOwnerMessage({
+        threadKey: newKey,
+        message,
+        source: "provider-failover",
+        idempotencyKey: `failover:${cleanKey}:${failureSig}`
+      });
+    }
+    const action = this.store.recordAction({
+      kind: "nudge",
+      playbook: "provider-failover",
+      threadKey: newKey,
+      route: "paseo-reuse",
+      status: "done",
+      reason: clampText(
+        `Adopted existing continuation "${title || sourceThread.title || cleanKey}" (${provider || "alternate"}, ${state}) instead of duplicating ${cleanKey}${exhaustedProvider ? ` (${exhaustedProvider} blocked)` : ""}`,
+        240
+      ),
+      detail: clampText(`Continued from ${cleanKey} in ${newKey} (${via})${queued ? `; handoff note queued${state === "busy" ? " behind its turn" : ""}` : ""}${queueNote && continuationMuted ? "; no note: the continuation is muted or watch-only" : ""}`, 240)
+    });
+    this.emitFleet("provider-failover");
+    return { reassignedGoalIds, queued, actionId: action?.id ?? null };
+  }
+
+  // A failover that may not create a session (its lookup is ambiguous, the
+  // continuation's state is unknown, or an earlier create is unconfirmed):
+  // one owner question per source, the same dedupe key while it lasts.
+  // Question bodies are short (bodyMax); the detail rides in meta too.
+  failoverBlockedAsk(sourceThread, detail) {
+    const label = clampText(redactSecrets(sourceThread.title || sourceThread.workspace || sourceThread.key), 72);
+    const why = clampText(redactSecrets(String(detail ?? "the lookup was ambiguous").replace(/^Not creating a continuation:\s*/i, "").replace(/\.+$/, "")), 140);
+    return {
+      threadKey: sourceThread.key,
+      action: "ask-user",
+      playbook: null,
+      question: {
+        kind: "stuck",
+        dedupeKey: `failover-blocked:${sourceThread.key}:${this.store.failoverHoldRound(sourceThread.key)}`,
+        threadKey: sourceThread.key,
+        prRef: sourceThread.prRefs?.[0] ?? null,
+        title: `${label}: provider failover held`,
+        body: `It needs a continuation; the Supervisor will not create one: ${why}. Check Paseo first. "keep going" creates one; "stop" mutes it.`,
+        options: ["keep going", "stop"],
+        meta: { failoverHeld: why, error: clampText(redactSecrets(String(sourceThread.error?.text ?? sourceThread.error?.kind ?? "")), 120) }
+      }
+    };
+  }
+
+  // A goal continuation that hit its repeat cap: one owner question with the
+  // goal's current evidence (verified state, cursor, PR; the agent's reply
+  // rides in the question's context snapshot). Its dedupe key names the
+  // goal, the evidence and the budget round, so it is asked once, and again
+  // only after "keep going".
+  goalStalledAsk(thread, goal, { budget = null, evidence, pr = null, sends = 0 } = {}) {
+    const label = clampText(redactSecrets(thread.title || thread.workspace || thread.key), 60);
+    const cursor = goal.cursor
+      ? `${goal.cursor.processed ?? "?"} done, ${goal.cursor.remaining ?? "?"} left`
+      : (Number.isInteger(goal.remainingCount) ? `${goal.remainingCount} left` : "no cursor");
+    const prRef = pr?.ref ?? goal.prRef ?? thread.prRefs?.[0] ?? null;
+    const lastPr = evidence?.evidence?.pr ?? null;
+    const prLine = pr
+      ? `${prRef ?? "PR"} ${String(pr.state ?? "?").toLowerCase()}${pr.headOid ? ` @${String(pr.headOid).slice(0, 7)}` : ""}${pr.ci?.state ? ` CI ${String(pr.ci.state).toLowerCase()}` : ""}`
+      : (lastPr ? `${lastPr.ref ?? "PR"} ${String(lastPr.state ?? "?").toLowerCase()} (last read)` : (prRef ? `${prRef} unread` : "no PR"));
+    const since = budget?.firstAt ? ` since ${String(budget.firstAt).slice(11, 16)}Z` : "";
+    const verified = goal.outcomeVerified ? "verified" : "unverified";
+    const said = clampText(redactSecrets(stripAgentInternalMarkup(thread.lastAgentText || thread.lastAgentFull || "")), 120);
+    return {
+      threadKey: thread.key,
+      action: "ask-user",
+      playbook: null,
+      question: {
+        kind: "stuck",
+        dedupeKey: `goal-stalled:${goal.id}:${evidence?.key ?? "none"}:${Number(budget?.round) || 0}`,
+        threadKey: thread.key,
+        prRef,
+        title: `${label}: goal continuation sent ${sends}× with no progress`,
+        // Evidence first: the goal text is what gets cut at bodyMax.
+        body: `Sent ${sends}×${since}; still ${verified}, ${cursor}, ${prLine}. Replies moved none of it. Goal: "${clampText(redactSecrets(goal.goal), 200)}"`,
+        options: ["keep going", "stop"],
+        meta: {
+          goalId: String(goal.id),
+          goal: clampText(redactSecrets(goal.goal), 120),
+          doneCriteria: clampText(redactSecrets(goal.doneCriteria || ""), 120),
+          goalState: `${goal.state ?? "active"} / ${verified}`,
+          cursor,
+          pr: prLine,
+          sends: String(sends),
+          ...(said ? { agentReply: said } : {})
+        }
+      }
+    };
+  }
+
+  async switchPaseoProvider(threadKey, { preferredProviders = ["claude", "antigravity"], reason = null, linked = null } = {}) {
     const cleanKey = typeof threadKey === "string" ? threadKey.trim() : "";
     const parsed = parsePaseoThreadKey(cleanKey);
     if (!parsed) {
@@ -4506,8 +4808,40 @@ export class FleetSupervisor {
     if (!thread) {
       return { ok: false, status: "not_found", detail: "No Paseo session found with that key." };
     }
-    const goalContext = this.activeWork.findActiveGoalForThread(cleanKey, thread.prRefs?.[0] ?? null);
     const failoverReason = String(reason || thread.error?.text || "provider usage limit reached").trim();
+    const sig = failoverSignature(thread);
+    // A continuation this session already has owns its work, busy, sleeping
+    // or stopped on its own limit: reused, never duplicated.
+    const owned = linked ?? await this.linkedFailoverContinuation(cleanKey);
+    // A hold the owner was already asked about is not journaled every scan.
+    const heldBefore = this.store.openQuestions().some((q) => q.dedupeKey === `failover-blocked:${cleanKey}:${this.store.failoverHoldRound(cleanKey)}`);
+    if (owned.status === "blocked") {
+      if (!heldBefore) this.store.recordAction({ kind: "nudge", playbook: "provider-failover", threadKey: cleanKey, route: "paseo-create", status: "blocked", reason: clampText(`Failover held: ${owned.detail}`, 240) });
+      return { ok: false, status: "blocked", ambiguous: true, detail: `Not creating a continuation: ${owned.detail}.` };
+    }
+    if (owned.status === "reuse") {
+      const sameFailure = this.store.providerFailoverFor(cleanKey)?.failureSig === sig;
+      const adopted = this.adoptFailoverContinuation(thread, {
+        newKey: owned.newKey, provider: owned.provider, title: owned.title, state: owned.state, sig,
+        reason: failoverReason, queueNote: !sameFailure && owned.state !== "error", via: "recorded link"
+      });
+      return {
+        ok: true,
+        status: "switched",
+        reused: true,
+        oldKey: cleanKey,
+        newKey: owned.newKey,
+        provider: owned.provider,
+        continuationStatus: owned.state,
+        title: owned.title,
+        reassignedGoalIds: adopted.reassignedGoalIds,
+        queuedMessageId: adopted.queued?.id ?? null,
+        actionId: adopted.actionId,
+        detail: `Reused existing continuation ${owned.newKey} (${owned.state})${adopted.queued ? "; handoff note queued" : ""}.`
+      };
+    }
+    const goalContext = this.activeWork.findActiveGoalForThread(cleanKey, thread.prRefs?.[0] ?? null);
+    let createAttempted = false;
     let switched;
     try {
       switched = await failoverPaseoSessionProvider({
@@ -4519,13 +4853,37 @@ export class FleetSupervisor {
           ? preferredProviders
           : ["claude", "antigravity"],
         factory: this.deps.paseoFactory,
-        permissionMode: this.store.preferences()?.defaultPermissionMode ?? "bypass"
+        permissionMode: this.store.preferences()?.defaultPermissionMode ?? "bypass",
+        // An earlier create whose answer never came back may have made a
+        // session: only adopt one, unless the owner said create.
+        allowCreate: !owned.unconfirmed || owned.approved === true,
+        excludeAgentIds: [...this.store.failoverAncestors(cleanKey)].map((key) => parsePaseoThreadKey(key)?.agentId).filter(Boolean),
+        ownerApproved: owned.approved === true,
+        beforeCreate: () => {
+          createAttempted = true;
+          this.store.setFailoverIntent(cleanKey, { status: "pending", detail: `creating a continuation for ${cleanKey}` });
+          if (this.store.lastWriteError) throw new Error("could not record the failover attempt; not creating a session");
+        }
       });
     } catch (err) {
-      return { ok: false, status: "failed", detail: clampText(err?.message ?? "Provider failover failed.", 220) };
+      // Paseo may have created the session before the error: the pending
+      // intent stays, so the next attempt only adopts.
+      return { ok: false, status: "failed", ...(createAttempted ? { unconfirmed: true } : {}), detail: clampText(err?.message ?? "Provider failover failed.", 220) };
     }
     if (!switched?.ok || !switched.newKey) {
-      return { ok: false, status: "blocked", detail: switched?.detail ?? "No healthy alternate Paseo provider available." };
+      if (switched?.ambiguous && !heldBefore) {
+        this.store.recordAction({ kind: "nudge", playbook: "provider-failover", threadKey: cleanKey, route: "paseo-create", status: "blocked", reason: clampText(`Failover held: ${switched.detail}`, 240) });
+      }
+      // A create that answered without an id may still have made one: its
+      // pending intent stays.
+      return { ok: false, status: "blocked", ...(switched?.ambiguous ? { ambiguous: true } : {}), ...(createAttempted ? { unconfirmed: true } : {}), detail: switched?.detail ?? "No healthy alternate Paseo provider available." };
+    }
+    if (switched.reused) {
+      const adopted = this.adoptFailoverContinuation(thread, {
+        newKey: switched.newKey, provider: switched.provider, title: switched.title, state: switched.continuationStatus ?? "idle", sig,
+        reason: failoverReason, exhaustedProvider: switched.exhaustedProvider, queueNote: false, via: "Paseo list"
+      });
+      return { ok: true, status: "switched", ...switched, reassignedGoalIds: adopted.reassignedGoalIds, actionId: adopted.actionId, detail: `Reused existing continuation ${switched.newKey}.` };
     }
 
     const prevAssign = this.store.threadAssignment?.(cleanKey) ?? null;
@@ -4544,7 +4902,11 @@ export class FleetSupervisor {
       : 12;
     this.store.markCompletionReviewed(cleanKey, nowMs);
     this.store.mute(cleanKey, nowMs + muteHours * 60 * MIN);
-    this.store.recordProviderFailover(cleanKey, { newKey: switched.newKey, failureSig: failoverSignature(thread) });
+    // The link is the durable owner of this work. It is written before the
+    // create's intent is cleared, so a crash between the two leaves a link
+    // the next attempt reuses, never a second create.
+    this.store.recordProviderFailover(cleanKey, { newKey: switched.newKey, failureSig: sig });
+    this.store.clearFailoverIntent(cleanKey);
 
     for (const q of this.store.openQuestions()) {
       const coversSingle = q.threadKey === cleanKey
@@ -4559,14 +4921,9 @@ export class FleetSupervisor {
       kind: "nudge",
       playbook: "provider-failover",
       threadKey: switched.newKey,
-      route: switched.reused ? "paseo-reuse" : "paseo-create",
+      route: "paseo-create",
       status: "sent",
-      reason: clampText(
-        switched.reused
-          ? `Adopted existing continuation "${switched.title || cleanKey}" (${switched.provider}) instead of duplicating ${cleanKey}`
-          : `Switched "${switched.title || cleanKey}" from ${switched.exhaustedProvider} to ${switched.provider} (${failoverReason})`,
-        240
-      ),
+      reason: clampText(`Switched "${switched.title || cleanKey}" from ${switched.exhaustedProvider} to ${switched.provider} (${failoverReason})`, 240),
       detail: `Continued from ${cleanKey} in ${switched.newKey}`
     });
     this.emitFleet("provider-failover");
@@ -5459,7 +5816,18 @@ export class FleetSupervisor {
   applyOverride(question, answer) {
     const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
     for (const key of keys) {
-      if (question.kind === "stuck" && answer === "keep going") this.store.resetAttempts(key);
+      if (question.kind === "stuck" && answer === "keep going") {
+        this.store.resetAttempts(key);
+        // A goal continuation or precedent that hit its repeat cap may go
+        // out again, in a new round that asks anew at its next cap.
+        this.store.resetContinuationBudgets(key);
+        // A held failover may create one continuation now.
+        if (String(question.dedupeKey ?? "").startsWith("failover-blocked:")) this.store.setFailoverIntent(key, { status: "owner-approved" });
+      }
+      // Any answer to a held failover closes its round: the next hold (an
+      // approved create that also went unconfirmed, a hold after a mute)
+      // is a new question, not the answered one.
+      if (String(question.dedupeKey ?? "").startsWith("failover-blocked:")) this.store.bumpFailoverHoldRound(key);
       if (question.kind === "deliver") this.store.ackUndelivered(key);
       if ((question.kind === "stuck" && answer === "stop") || (question.kind === "open" && answer === "skip")) {
         this.store.mute(key, this.now() + MUTE_MS);
@@ -5513,13 +5881,23 @@ export class FleetSupervisor {
     // The policy's hash and facts, so the next decision can tell a repeat.
     const said = { sentAt, messageHash: action.messageHash ?? null, factsKey: action.factsKey ?? null, facts: action.facts ?? null };
     const recorded = this.store.recordNudge(action.threadKey, { at, playbook: action.playbook, route: delivery.route ?? action.route, status, detail: delivery.detail ?? null, threadActivityAt, ...said }, action.progressMark);
+    // A repeat-capped message (goal continuation, precedent) counts every
+    // send that reached Paseo, confirmed or not: an unconfirmed one may
+    // still have arrived, so it is never a free retry.
+    if (action.budget?.key && (status === "sent" || dispatchedUnconfirmed(delivery))) this.store.noteContinuationSent(action.budget.key, action.budget);
     // A counted nudge whose background child never reached the agent gives
     // back that one attempt, and its entry (with its message hash) is failed.
     // Owner answers and escalations counted none.
     if (status === "sent" && delivery.done) {
       const entry = recorded?.nudges.at(-1) ?? null;
       const sent = entry ? { at: entry.at, messageHash: entry.messageHash } : null;
-      delivery.done.then((reached) => { if (!reached) this.store.undoAttempt(action.threadKey, sent); }).catch(() => { /* best-effort */ });
+      const budget = action.budget?.key ? action.budget : null;
+      delivery.done.then((reached) => {
+        if (reached) return;
+        this.store.undoAttempt(action.threadKey, sent);
+        // Confirmed never delivered: not a repeat of the continuation.
+        if (budget) this.store.refundContinuationSend(budget.key, budget.evidenceKey);
+      }).catch(() => { /* best-effort */ });
     }
   }
 
@@ -6379,6 +6757,7 @@ export class FleetSupervisor {
     // Auto-failover quota-exhausted or logged-out Paseo sessions onto a ready
     // alternate provider (Claude / Antigravity) in the exact same workspace cwd.
     const failedOverKeys = new Set();
+    const failoverAsks = [];
     if (this.mode === "auto") {
       let failoversThisTick = 0;
       for (const { thread, classified, pr: itemPr } of items) {
@@ -6405,38 +6784,51 @@ export class FleetSupervisor {
         if (activeGoal && (activeGoal.state === "done" || activeGoal.outcomeVerified === true)) continue;
         const errorAtMs = Date.parse(thread.error?.at ?? thread.lastAgentAt ?? thread.lastActivityAt ?? "") || 0;
         if (errorAtMs > 0 && started - errorAtMs > AUTO_FAILOVER_MAX_AGE_MS && !goalAcceptsAutoContinuation(activeGoal, started)) continue;
-        // If a live continuation session on an alternate provider already exists
-        // in Paseo (e.g. from another host or before a state reset), adopt it
-        // instead of creating a duplicate "Continue ..." session.
-        const existingContinuation = findExistingFailoverContinuation(thread, items);
-        if (existingContinuation) {
-          this.activeWork.reassignSessionOwner(thread.key, existingContinuation.key, {
-            label: existingContinuation.title || thread.title || null,
-            note: `Adopted existing continuation (${existingContinuation.meta?.provider || "alternate"})`
-          });
-          store.markCompletionReviewed(thread.key, started);
-          store.mute(thread.key, started + 12 * 60 * MIN);
-          store.recordProviderFailover(thread.key, { newKey: existingContinuation.key, failureSig: sig });
-          for (const q of store.openQuestions()) {
-            const coversSingle = q.threadKey === thread.key
-              || (Array.isArray(q.threadKeys) && q.threadKeys.length === 1 && q.threadKeys[0] === thread.key);
-            if (coversSingle && ["limit", "session-error", "stuck"].includes(q.kind)) {
-              store.resolveQuestion(q.id, `provider failover already continued in ${existingContinuation.key}`);
-              this.resolveOutreach(q, "failover", "acted");
-            }
-          }
+        // The continuation this session already has (the persisted link,
+        // read by id) owns its work: reused when busy, sleeping or itself
+        // limited; when its state is unknown nothing is created and the
+        // owner is asked once.
+        const failoverReason = classified.reason || thread.error?.text || "usage limit reached";
+        const linked = await this.linkedFailoverContinuation(thread.key);
+        if (linked.status !== "none") {
+          const kept = await this.switchPaseoProvider(thread.key, { reason: failoverReason, linked });
+          if (!kept?.ok) failoverAsks.push(this.failoverBlockedAsk(thread, kept?.detail));
           failedOverKeys.add(thread.key);
           autoAnsweredThreads.add(thread.key);
           continue;
         }
-        const switched = await this.switchPaseoProvider(thread.key, {
-          reason: classified.reason || thread.error?.text || "usage limit reached"
-        });
-        if (switched?.ok) {
-          failoversThisTick += 1;
-          sends += 1;
+        // If a live continuation session on an alternate provider already exists
+        // in this scan (e.g. from another host or before a state reset), adopt it
+        // instead of creating a duplicate "Continue ..." session.
+        const existingContinuation = findExistingFailoverContinuation(thread, items, store.failoverAncestors(thread.key));
+        if (existingContinuation) {
+          this.adoptFailoverContinuation(thread, {
+            newKey: existingContinuation.key,
+            provider: existingContinuation.meta?.provider || null,
+            title: existingContinuation.title || null,
+            state: existingContinuation.agentStatus === "running" ? "busy" : (existingContinuation.meta?.paseoClosed ? "sleeping" : "idle"),
+            sig,
+            reason: failoverReason,
+            via: "this scan"
+          });
           failedOverKeys.add(thread.key);
           autoAnsweredThreads.add(thread.key);
+          continue;
+        }
+        const switched = await this.switchPaseoProvider(thread.key, { reason: failoverReason, linked });
+        if (switched?.ok) {
+          if (!switched.reused) {
+            failoversThisTick += 1;
+            sends += 1;
+          }
+          failedOverKeys.add(thread.key);
+          autoAnsweredThreads.add(thread.key);
+        } else if (switched?.ambiguous || switched?.unconfirmed) {
+          // Paseo could not prove there is no continuation (a list error, a
+          // partial list, an unconfirmed earlier create): nothing is
+          // created, and the owner hears it once.
+          failoverAsks.push(this.failoverBlockedAsk(thread, switched.detail));
+          failedOverKeys.add(thread.key);
         }
       }
     }
@@ -6448,6 +6840,7 @@ export class FleetSupervisor {
         ...(decision.action === "ask-user" && decision.question ? [decision] : []),
         ...(decision.cardQuestion ? [{ ...decision, action: "ask-user", question: decision.cardQuestion, playbook: null }] : [])
       ]);
+    asks.push(...failoverAsks);
     // Surface unreviewed session completions and errors ("a chat isn't done
     // until marked done or archived") whenever Paseo flags requiresAttention
     // ("finished" / "error") or completionCards is explicitly enabled.
@@ -6455,7 +6848,7 @@ export class FleetSupervisor {
       ...failedOverKeys,
       ...asks.flatMap((a) => [a.threadKey, ...(a.question?.threadKeys ?? [])]).filter(Boolean)
     ]);
-    for (const { thread, classified, pr: itemPr } of items) {
+    for (const { thread, classified, pr: itemPr, prUnreadable } of items) {
       if (!thread?.key || thread.excluded || thread.archived) continue;
       if (askedThreadKeys.has(thread.key) || store.mutedUntil(thread.key)) continue;
       if (!classified || classified.state === "running" || classified.state === "waiting-ci") continue;
@@ -6497,7 +6890,14 @@ export class FleetSupervisor {
               && (Date.parse(entry.sentAt ?? entry.at ?? "") || 0) >= lastOwnerMs
             )
           );
-          if (precNudge?.matched && precNudge.action === "nudge" && precNudge.directive && !alreadySentPrecedent) {
+          const precHash = precNudge?.directive ? shortHash(precNudge.directive) : null;
+          const precBudgetKey = precPlaybook && precHash ? `${thread.key}|${precPlaybook}|${precHash}` : null;
+          const precBudget = precBudgetKey ? store.continuationBudget(precBudgetKey) : null;
+          const precEvidence = precBudgetKey
+            ? continuationEvidence(activeGoal, itemPr, { prUnreadable, previous: precBudget, ownerTurn: ownerTurnAt(thread) })
+            : null;
+          const precedentSpent = Boolean(precEvidence && budgetSends(precBudget, precEvidence.key) >= PRECEDENT_MAX_SENDS);
+          if (precNudge?.matched && precNudge.action === "nudge" && precNudge.directive && !alreadySentPrecedent && !precedentSpent) {
             decisions.push({
               threadKey: thread.key,
               state: classified.state,
@@ -6507,8 +6907,9 @@ export class FleetSupervisor {
               judged: true,
               reason: precNudge.summary,
               message: precNudge.directive,
-              messageHash: shortHash(precNudge.directive),
+              messageHash: precHash,
               progressMark: nudgeProgressMark(itemPr, activeGoal),
+              budget: { key: precBudgetKey, evidenceKey: precEvidence.key, evidence: precEvidence.evidence, threadKey: thread.key },
               precedentMeta: {
                 precedentId: precNudge.precedentId,
                 summary: precNudge.summary,
@@ -6545,14 +6946,26 @@ export class FleetSupervisor {
             Date.parse(ledger.lastNudgeAt ?? "") || 0,
             Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0
           );
+          const cursorNote = activeGoal.cursor?.remaining != null
+            ? ` (${activeGoal.cursor.remaining} remaining)`
+            : (Number.isInteger(activeGoal.remainingCount) && activeGoal.remainingCount > 0 ? ` (${activeGoal.remainingCount} remaining)` : "");
+          const continuationMsg = `Active goal continuation${cursorNote}: "${clampText(activeGoal.goal, 260)}". Definition of Done: "${clampText(activeGoal.doneCriteria || "Verify all in-scope items are complete", 260)}". Continue the next batch or remaining verification steps until Done Criteria is met (do not merge PRs, deploy to production, send external customer messages, or spend money without owner approval). If blocked on the owner, state the exact decision needed.`;
+          const continuationHash = shortHash(continuationMsg);
+          const budgetKey = `${thread.key}|goal:${activeGoal.id}|${continuationHash}`;
+          const budget = store.continuationBudget(budgetKey);
+          const goalEvidence = continuationEvidence(activeGoal, itemPr, { prUnreadable, previous: budget });
+          const sentSame = budgetSends(budget, goalEvidence.key);
+          if (sentSame >= GOAL_CONTINUATION_MAX_SENDS) {
+            // The same continuation went out that often and nothing it is
+            // about moved: stop, and ask the owner once with the evidence.
+            asks.push(this.goalStalledAsk(thread, activeGoal, { budget, evidence: goalEvidence, pr: itemPr, sends: sentSame }));
+            askedThreadKeys.add(thread.key);
+            continue;
+          }
           const cooldownOk = started - lastNudgeMs >= config.limits.nudgeCooldownMs
             && (ledger.attemptsWithoutProgress ?? 0) < config.limits.maxNudgesWithoutProgress;
           const route = cooldownOk ? chooseRoute(thread, "auto", this.lastDelivery) : null;
           if (route) {
-            const cursorNote = activeGoal.cursor?.remaining != null
-              ? ` (${activeGoal.cursor.remaining} remaining)`
-              : (Number.isInteger(activeGoal.remainingCount) && activeGoal.remainingCount > 0 ? ` (${activeGoal.remainingCount} remaining)` : "");
-            const continuationMsg = `Active goal continuation${cursorNote}: "${clampText(activeGoal.goal, 260)}". Definition of Done: "${clampText(activeGoal.doneCriteria || "Verify all in-scope items are complete", 260)}". Continue the next batch or remaining verification steps until Done Criteria is met (do not merge PRs, deploy to production, send external customer messages, or spend money without owner approval). If blocked on the owner, state the exact decision needed.`;
             decisions.push({
               threadKey: thread.key,
               state: classified.state,
@@ -6562,8 +6975,9 @@ export class FleetSupervisor {
               judged: true,
               reason: `active goal unverified${cursorNote}: ${clampText(activeGoal.goal, 120)}`,
               message: continuationMsg,
-              messageHash: shortHash(continuationMsg),
-              progressMark: nudgeProgressMark(itemPr, activeGoal)
+              messageHash: continuationHash,
+              progressMark: nudgeProgressMark(itemPr, activeGoal),
+              budget: { key: budgetKey, evidenceKey: goalEvidence.key, evidence: goalEvidence.evidence, threadKey: thread.key }
             });
           }
         }
@@ -6909,7 +7323,8 @@ export class FleetSupervisor {
         threadFacts: threadFacts.get(decision.threadKey) ?? null,
         ...(decision.judged ? { judged: true } : {}),
         ...(decision.requiresJudge ? { requiresJudge: true } : {}),
-        ...(decision.messageHash ? { messageHash: decision.messageHash, factsKey: decision.factsKey ?? null, facts: decision.facts ?? null } : {})
+        ...(decision.messageHash ? { messageHash: decision.messageHash, factsKey: decision.factsKey ?? null, facts: decision.facts ?? null } : {}),
+        ...(decision.budget?.key ? { budget: decision.budget } : {})
       };
       const existing = openActions.find((action) => action.threadKey === record.threadKey && action.playbook === record.playbook);
       if (existing) seenActions.add(existing.id);
