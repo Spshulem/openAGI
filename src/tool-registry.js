@@ -10,6 +10,7 @@ import {
   spokenRequestNamesTarget
 } from "./owner-authority.js";
 import { evaluateOwnerIntentClarityWithDecisions } from "./fleet/decisions-gate.js";
+import { OWNER_RULE_TAG } from "./owner-guidance.js";
 import { argsDigest } from "./pending-actions.js";
 import { applySessionReasoningEffort, describeSessionReasoningEffort, normalizeReasoningEffort } from "./session-reasoning-effort.js";
 
@@ -671,7 +672,7 @@ export function registerCoreTools(registry, runtime) {
 
   registry.register({
     name: "remember",
-    description: "Save a piece of information to long-lived memory so it can be recalled in future turns. Use when the user says 'remember', 'save', or shares a durable fact.",
+    description: "Save a piece of information to long-lived memory so it can be recalled in future turns. Use when the user says 'remember', 'save', or shares a durable fact. Set standing=true when the owner gives a standing rule for how you should work from now on ('from now on', 'always', 'never', 'stop doing X'): it is read into every later Supervisor chat and review, not just recalled by similarity. To change an existing rule use correct_memory, not a second rule. A multi-step reusable procedure belongs in a skill (create_skill / update_skill) instead.",
     parameters: {
       type: "object",
       properties: {
@@ -685,12 +686,42 @@ export function registerCoreTools(registry, runtime) {
           type: "string",
           enum: ["low", "normal", "high"],
           description: "Higher importance items resist decay and may promote to long-term memory."
+        },
+        standing: {
+          type: "boolean",
+          description: "True for the owner's standing rule about how to work in future chats. Only the authenticated owner's own instruction can set one."
         }
       },
       required: ["content"],
       additionalProperties: false
     },
     handler: async (args, context) => {
+      if (args.standing === true) {
+        // A rule is applied to every later Supervisor turn, so only the
+        // owner's own words may create one: never text a tool read, a
+        // message from someone else, or a background run.
+        if (!ownerStatesRule(context)) throw new Error("Only the owner's own instruction can save a standing rule.");
+        const scope = context.agentId && context.agentId !== "main" ? `specialist:${context.agentId}` : "main";
+        if (scope !== "main") throw new Error("Standing rules are saved by the main agent.");
+        const item = runtime.memory.remember(
+          {
+            source: context.channel ?? "tool",
+            scope,
+            content: String(args.content ?? "").trim(),
+            tags: ["tool:remember", OWNER_RULE_TAG, ...(args.tags ?? [])],
+            risk: 0.8,
+            specificity: 0.85,
+            repetition: 0.4,
+            novelty: 0.55,
+            // Locked like a correction: a standing rule neither decays nor is
+            // evicted; it lasts until the owner corrects it.
+            locked: true,
+            metadata: { agentId: context.agentId, sessionId: context.sessionId, userAuthored: true, ownerVia: context.__owner.via ?? null }
+          },
+          { source: "remember-tool", strength: 1 }
+        );
+        return { id: item.id, tier: item.tier, content: item.content, standing: true };
+      }
       const importance = args.importance ?? "normal";
       const risk = importance === "high" ? 0.8 : importance === "low" ? 0.2 : 0.45;
       const scope = context.agentId && context.agentId !== "main" ? `specialist:${context.agentId}` : "main";
@@ -699,7 +730,8 @@ export function registerCoreTools(registry, runtime) {
           source: context.channel ?? "tool",
           scope,
           content: String(args.content ?? "").trim(),
-          tags: ["tool:remember", ...(args.tags ?? [])],
+          // The rule tag comes only from standing=true on the owner's turn.
+          tags: ["tool:remember", ...withoutRuleTag(args.tags)],
           risk,
           repetition: 0.4,
           novelty: 0.55,
@@ -757,7 +789,7 @@ export function registerCoreTools(registry, runtime) {
         correction: { type: "string", description: "The corrected fact, stated fully and standalone (e.g. 'The Acme review meeting is at 4pm, not 3pm')." },
         query: { type: "string", description: "The specific topic and subject of the stale fact (e.g. 'Acme review meeting time'). Prefer its exact id from recall; do not target a general transcript summary." },
         id: { type: "string", description: "Exact memory id to supersede, when known (from a recall result). Takes precedence over query." },
-        tags: { type: "array", items: { type: "string" }, description: "Optional extra tags for the correction." }
+        tags: { type: "array", items: { type: "string" }, description: "Optional extra tags for the correction. On the owner's instruction, tags ['owner-rule'] turns a memory saved earlier into a standing rule (or keep a rule's tag when restating it)." }
       },
       required: ["correction"],
       additionalProperties: false
@@ -765,19 +797,25 @@ export function registerCoreTools(registry, runtime) {
     handler: async (args, context) => {
       if (!runtime.memory?.correct) return { error: "memory system does not support corrections" };
       const scope = context?.agentId && context.agentId !== "main" ? `specialist:${context.agentId}` : "main";
+      // Correcting a standing rule rewrites how every later Supervisor turn
+      // works, so only the owner may do it; anyone else's correction leaves
+      // the owner's rules alone.
+      const owner = isOwnerPrincipal(context?.__owner);
       const result = runtime.memory.correct({
         id: args.id ?? null,
         query: args.query ?? null,
         content: String(args.correction ?? "").trim(),
-        tags: args.tags ?? [],
+        tags: owner ? (args.tags ?? []) : withoutRuleTag(args.tags),
         scope,
         source: "correct-memory-tool",
-        metadata: { agentId: context.agentId, sessionId: context.sessionId }
+        ...(owner ? {} : { protectedTags: [OWNER_RULE_TAG] }),
+        metadata: { agentId: context.agentId, sessionId: context.sessionId, ...(owner ? { userAuthored: true } : {}) }
       });
       return {
         id: result.item.id,
         tier: result.item.tier,
         content: result.item.content,
+        standing: (result.item.tags ?? []).includes(OWNER_RULE_TAG),
         supersededCount: result.superseded.length,
         superseded: result.superseded.map((item) => ({ id: item.id, content: item.content.slice(0, 120) }))
       };
@@ -2317,6 +2355,19 @@ function retireGoalContinuations(tasks, link) {
     if (done) retired.push(task.id);
   }
   return retired;
+}
+
+// A standing rule needs the owner's own turn. When that turn also carried
+// text someone else wrote (memory hits, a read transcript), the owner's own
+// words must say it is a rule, so injected text cannot plant one.
+const RULE_WORDS = /\b(?:rule|from now on|going forward|always|never|remember|stop|no longer|don'?t|do not|instead)\b/i;
+function withoutRuleTag(tags) {
+  return (Array.isArray(tags) ? tags : []).filter((tag) => String(tag).toLowerCase() !== OWNER_RULE_TAG);
+}
+function ownerStatesRule(context) {
+  if (!isOwnerPrincipal(context?.__owner)) return false;
+  if (context?.__turn?.untrusted !== true) return true;
+  return RULE_WORDS.test(String(context.__turn.intent ?? ""));
 }
 
 // Schedules hold the owner's routines, prompts and recipients. Only the

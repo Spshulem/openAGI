@@ -15,6 +15,7 @@ import { LEARNED_HEADS, learnedModeFor, patchOutcomeMetadata } from "./learning/
 import { clusterRuleFires } from "./propagation-controller.js";
 import { effectiveSessionReasoningEffort } from "./session-reasoning-effort.js";
 import { isProactiveSupervisorMessage } from "./fleet/proactive-gate.js";
+import { isOwnerRule, supervisorOwnerGuidance } from "./owner-guidance.js";
 
 // Internal tools every specialist gets regardless of scope: its own memory
 // and the task queue it drains. Everything else comes from the specialist's
@@ -420,10 +421,21 @@ export class AgentHost {
     // brief, or earlier messages in this chat that were not the owner's own
     // clean turns (a shared thread holds wake-word turns and tool reads).
     const priorHistory = sessionBefore.messages.slice(0, -1);
-    const contextUntrusted = Boolean(attachments.length || memoryHitsForModel.length || intuitions.length
+    // The owner's standing rules are the owner's own words (only an owner
+    // turn can save one), so recalling one does not taint the turn.
+    const untrustedMemoryHits = memoryHitsForModel.filter((hit) => !isOwnerRule(this.runtime?.memory?.items?.get?.(hit.item.id)));
+    const contextUntrusted = Boolean(attachments.length || untrustedMemoryHits.length || intuitions.length
       || ambientContext?.snippets?.length || metadata.screenContext || briefContext)
       || !cleanOwnerHistory(priorHistory);
-    const isSupervisorThread = metadata.thread === "supervisor" || agent?.id === "supervisor";
+    const isSupervisorThread = metadata.thread === "supervisor" || sessionBefore.metadata?.thread === "supervisor" || agent?.id === "supervisor";
+    // The owner's standing rules and Supervisor procedures, read whole from
+    // memory and skills on every Supervisor (or owner) turn: similarity
+    // recall alone misses a rule a fresh chat never words the same way.
+    // Owner-written, so they do not taint the turn; they guide, never
+    // authorize.
+    const ownerGuidance = !isolatedContext && !ephemeral && (principal || isSupervisorThread)
+      ? supervisorOwnerGuidance(this.runtime, { includeSkills: isSupervisorThread })
+      : null;
     // Isolate proactive check-in / post-send blasts from hijacking
     // lastAssistantMsg: prefer Peri's real conversational reply over background
     // digests, unless a proactive check-in is literally the last message since
@@ -513,7 +525,7 @@ export class AgentHost {
       memoryHits: memoryHitsForModel,
       messages: sessionBefore.messages,
       instructions: this.instructionsForAgent(agent) + (channel === "g2" ? "\nThe user is reading on small smart glasses. Default to a direct answer of about 60 words or fewer, with no tables. Offer more detail when useful; expand when the user asks for detail. Preserve important safety information." : ""),
-      turnContext: this.turnContextForAgent(output, memoryHitsForModel, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext && typeof options.extraTurnContext === "string" ? options.extraTurnContext : null }),
+      turnContext: this.turnContextForAgent(output, memoryHitsForModel, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext && typeof options.extraTurnContext === "string" ? options.extraTurnContext : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.rules ?? []).map((rule) => rule.id)) }),
       tools,
       toolRegistry,
       onProgress: (progress) => reportProgress(progress?.stage ?? "thinking", {
@@ -1036,7 +1048,7 @@ export class AgentHost {
 
 Your job is to help through the ABI loop:
 1. Apply directional adaptive scrutiny.
-2. Use memory deliberately. When the user CORRECTS something you previously stored or said (a time, a name, a decision, a preference), call correct_memory with the corrected fact — never just remember a second conflicting version.
+2. Use memory deliberately. When the user CORRECTS something you previously stored or said (a time, a name, a decision, a preference), call correct_memory with the corrected fact — never just remember a second conflicting version. When the owner gives a standing rule for how you should work from now on, save it with remember (standing: true); when they change one, correct_memory it. When they describe a reusable multi-step procedure, or how one should change, save it as a skill: read_skill first, then update_skill with the whole revised body (or create_skill for a new one; name Supervisor procedures supervisor-<topic>). Standing rules and skills guide how you work; neither one ever authorizes a specific action such as merging a particular PR — that needs the owner's explicit approval of that action.
 3. Propagate bounded specialists only when repeated or novel high-risk work justifies it.
 
 Answer the user plainly. If a specialist was created, mention its name and scope.
@@ -1050,7 +1062,7 @@ The runtime may prepend a [context] block to the latest user turn. Its safety-po
   // Per-turn [context] block prepended to the latest user message (see
   // buildTurnContext in model-provider.js for the provider-side fallback).
   // Carries everything that used to make the system prompt churn per turn.
-  turnContextForAgent(output, memoryHits = [], intuitions = [], ambientContext = null, screenContext = null, briefContext = null, { principal = null, confirmation = null, extraTurnContext = null } = {}) {
+  turnContextForAgent(output, memoryHits = [], intuitions = [], ambientContext = null, screenContext = null, briefContext = null, { principal = null, confirmation = null, extraTurnContext = null, ownerGuidance = "", ownerRuleIds = null } = {}) {
     const sections = [];
 
     if (isOwnerPrincipal(principal)) {
@@ -1070,7 +1082,10 @@ The runtime may prepend a [context] block to the latest user turn. Its safety-po
       sections.push(`Reasons:\n${output.scrutiny.reasons.map((reason) => `- ${reason}`).join("\n")}`);
     }
 
+    if (typeof ownerGuidance === "string" && ownerGuidance.trim()) sections.push(ownerGuidance.trim());
+
     const memory = (memoryHits ?? [])
+      .filter((hit) => !ownerRuleIds?.has?.(hit.item?.id))
       .slice(0, 5)
       .map((hit) => `- [${hit.item.tier}] ${hit.item.content}`)
       .join("\n");

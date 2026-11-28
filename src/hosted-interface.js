@@ -36,6 +36,7 @@ import { resolveDataDir } from "./data-dir.js";
 import { readJsonFile, writeJsonAtomic, writeTextAtomic } from "./file-utils.js";
 import { applyPersona, personaPath } from "./persona.js";
 import { deleteSkill, listSkills, readSkill, writeSkill } from "./skill-files.js";
+import { OWNER_RULE_TAG } from "./owner-guidance.js";
 import { handleChatGPTAuthRoute, onChatGPTSignedOut, status as chatgptStatus } from "./chatgpt-auth.js";
 import { claudeCliStatus, codexCliStatus } from "./cli-subscription-providers.js";
 import { createRequire } from "node:module";
@@ -1418,20 +1419,24 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const content = String(body?.content ?? "").trim();
         if (!content) return sendJson(res, 400, { error: "content required" });
         const importance = body.importance ?? "normal";
+        // standing: the owner's standing rule for the Supervisor (see
+        // owner-guidance.js), locked like a correction until corrected.
+        const standing = body.standing === true && (body.scope ?? "main") === "main";
         const item = runtime.memory.remember(
           {
             source: body.source ?? "import",
             scope: body.scope ?? "main",
             content,
-            tags: ["import", ...(Array.isArray(body.tags) ? body.tags : [])],
-            risk: importance === "high" ? 0.8 : importance === "low" ? 0.2 : 0.45,
-            specificity: 0.7,
+            tags: ["import", ...(standing ? [OWNER_RULE_TAG] : []), ...(Array.isArray(body.tags) ? body.tags : [])],
+            risk: standing || importance === "high" ? 0.8 : importance === "low" ? 0.2 : 0.45,
+            specificity: standing ? 0.85 : 0.7,
             repetition: 0.4,
-            novelty: 0.5
+            novelty: 0.5,
+            ...(standing ? { locked: true, metadata: { userAuthored: true, channel: "dashboard" } } : {})
           },
-          { source: "memory-import", strength: importance === "high" ? 0.85 : 0.6 }
+          { source: "memory-import", strength: standing ? 1 : importance === "high" ? 0.85 : 0.6 }
         );
-        return sendJson(res, 200, { id: item.id, tier: item.tier });
+        return sendJson(res, 200, { id: item.id, tier: item.tier, ...(standing ? { standing: true } : {}) });
       }
       if (method === "POST" && /^\/memory\/[^/]+\/correct$/.test(pathname)) {
         const id = decodeURIComponent(pathname.slice("/memory/".length, -"/correct".length));
