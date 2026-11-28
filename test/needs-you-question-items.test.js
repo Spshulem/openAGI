@@ -434,3 +434,31 @@ test("review: an unconfirmed send is never resent and settles when confirmed", a
   sup.settleItemsForHandoff(sent[0].opts.idempotencyKey);
   assert.equal(items().find((i) => i.itemId === a.itemId).state.status, "delivered");
 });
+
+test("review: answers held for an offline host settle when that handoff does", async (t) => {
+  const { sup, sent, q, items } = await itemsSupervisor(t);
+  const [a, b] = items();
+  sup.sendOwnerMessage = async (threadKey, text, opts) => { sent.push({ opts }); return { delivery: { status: "queued", handoffKey: opts.idempotencyKey } }; };
+  await sup.actCard(q.id, { op: "answer_items", items: [{ itemId: a.itemId, answer: "one" }] });
+  await sup.actCard(q.id, { op: "answer_items", items: [{ itemId: b.itemId, answer: "two" }] });
+  const [k1, k2] = sent.map((s) => s.opts.idempotencyKey);
+  const status = new Map([[k1, { status: "waiting" }], [k2, { status: "waiting" }]]);
+  sup.handoffs.get = (key) => status.get(key) ?? null;
+  sup.reconcileItemHandoffs();
+  assert.equal(items().find((i) => i.itemId === a.itemId).state.status, "queued", "still waiting");
+  status.set(k1, { status: "delivered" });
+  status.set(k2, { status: "superseded", detail: "a newer message replaced it" });
+  sup.reconcileItemHandoffs();
+  assert.equal(items().find((i) => i.itemId === a.itemId).state.status, "delivered");
+  const failed = items().find((i) => i.itemId === b.itemId).state;
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.answer, "two");
+  assert.match(failed.detail, /superseded/);
+});
+
+test("review: three alternatives are three choices, never one choice naming two", () => {
+  const [db] = extractQuestionItems("1. **Database:** Should we use PostgreSQL, MySQL, or SQLite?\n2. **Cache:** should we add Redis?");
+  assert.deepEqual(db.choices, ["PostgreSQL", "MySQL", "SQLite"]);
+  const [long] = extractQuestionItems("1. **Plan:** ship the full migration with backfill and rollback scripts, the partial migration that skips archived tenants entirely, or nothing?\n2. **Cache:** should we add Redis?");
+  assert.ok(long.choices.every((c) => !c.includes(",")), JSON.stringify(long.choices));
+});

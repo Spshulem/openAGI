@@ -55,7 +55,15 @@ function inferChoices(question) {
     // whole clause when short).
     const marker = /(?:^|\s)(?:be|is|are|to|whether|either|use|keep|choose)\s+(?!.*\s(?:be|is|are|to|whether|either|use|keep|choose)\s)(.+)$/i.exec(before);
     let a = (marker ? marker[1] : before).replace(/^(?:should\s+(?:i|we|they|it)\s+|do\s+(?:i|we)\s+)/i, "").replace(/[,;]\s*$/, "").trim();
-    if (a.split(/\s+/).length > 8) a = "";
+    if (a.split(/\s+/).length > 8 && !a.includes(",")) a = "";
+    // "PostgreSQL, MySQL, or SQLite": each alternative is its own choice;
+    // a list that doesn't split cleanly is answered in words.
+    const alternatives = [...a.split(/\s*,\s*/), b].map((x) => x.trim()).filter(Boolean);
+    if (alternatives.length > 2) {
+      const short = alternatives.every((x) => x.split(/\s+/).length <= 6);
+      const distinct = new Set(alternatives.map((x) => x.toLowerCase())).size === alternatives.length;
+      return short && distinct && alternatives.length <= 4 ? alternatives.map(sentenceCase) : [];
+    }
     if (a && b && a.toLowerCase() !== b.toLowerCase() && b.split(/\s+/).length <= 8) return [sentenceCase(a), sentenceCase(b)];
   }
   if (asks.length && asks.every((s) => YES_NO_RE.test(s.replace(/^.*?:\s*/, "")) && !/,?\s+or\s+/i.test(s))) return ["Yes", "No"];

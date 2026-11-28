@@ -1267,6 +1267,7 @@ export class FleetSupervisor {
         this.lastError = null;
         await this.resumeHandoffs(snapshot).catch(() => {});
         await this.settleUnconfirmedHandoffs(snapshot).catch(() => {});
+        try { this.reconcileItemHandoffs(); } catch { /* never breaks a tick */ }
         return snapshot;
       })
       .catch((error) => {
@@ -2752,7 +2753,9 @@ export class FleetSupervisor {
     const answerById = new Map(answers.map((it) => [it.itemId, it.answer.trim()]));
     const updates = { ...skipUpdates };
     for (const itemId of composed.answered) {
-      updates[itemId] = { status, answer: answerById.get(itemId) ?? null, detail: statusDetail, ...(unconfirmed ? { handoffKey } : {}) };
+      // Every queued answer keeps its handoff link (unconfirmed, or held for
+      // an offline host), so it settles when that handoff does.
+      updates[itemId] = { status, answer: answerById.get(itemId) ?? null, detail: statusDetail, ...(status === "queued" ? { handoffKey } : {}) };
     }
     this.store.recordQuestionItemAnswers(question.id, updates, { defs: all.map(({ state: _state, ...item }) => item), total: card?.questionItemsSummary?.totalQuestions ?? null });
     if (status !== "failed") this.recordOwnerActivity();
@@ -2790,6 +2793,31 @@ export class FleetSupervisor {
     this.store.recordQuestionItemAnswers(question.id, updates);
     this.closeQuestionIfAllItemsDelivered(question.id, link.questionAnswer ?? null);
     this.emitFleet(status === "delivered" ? "card-items-delivered" : "card-items-undelivered");
+  }
+
+  // Queued item answers held in a handoff (offline host, unconfirmed send)
+  // follow that handoff: delivered when it is, failed (answer kept) when it
+  // ends any other way; still waiting stays queued.
+  reconcileItemHandoffs() {
+    const pending = new Set(["waiting", "queued", "unconfirmed"]);
+    for (const question of this.store.openQuestions()) {
+      const saved = question.meta?.itemAnswers ?? {};
+      const byKey = new Map();
+      for (const [itemId, entry] of Object.entries(saved)) {
+        if (entry?.status !== "queued" || typeof entry.handoffKey !== "string") continue;
+        byKey.set(entry.handoffKey, [...(byKey.get(entry.handoffKey) ?? []), itemId]);
+      }
+      for (const [key, itemIds] of byKey) {
+        const handoff = this.handoffs.get(key);
+        if (!handoff || pending.has(handoff.status)) continue;
+        if (handoff.status === "delivered") {
+          this.settleQuestionItems({ questionId: question.id, itemIds }, "delivered");
+        } else {
+          this.settleQuestionItems({ questionId: question.id, itemIds }, "failed",
+            clampText(`Not delivered (${handoff.status}${handoff.detail ? `: ${handoff.detail}` : ""}). The answer is kept to retry.`, 240));
+        }
+      }
+    }
   }
 
   // An unconfirmed item reply was later confirmed delivered.
