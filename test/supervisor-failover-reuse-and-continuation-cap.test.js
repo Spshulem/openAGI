@@ -658,3 +658,39 @@ test("a chain of failovers is followed to the current continuation", async (t) =
   assert.equal(sup.store.queuedOwnerMessages(CONTINUATION_KEY).length, 0);
   assert.equal(sup.activeWork.findActiveGoalForThread(cKey)?.id, goal.item.id, "the goal moves to the current continuation");
 });
+
+test("a watch-only continuation is reused but never gets the automatic note", async (t) => {
+  const dir = tempDir(t);
+  const failure = "2026-11-24T14:58:30.000Z";
+  let nowMs = Date.parse("2026-11-24T03:00:00.000Z");
+  const continuation = continuationAgent("idle");
+  const source = sourceAgent(failure);
+  const host = paseoHost({ agents: () => [source, continuation] });
+  const delivered = [];
+  const sup = supervisor(dir, { now: () => nowMs, threads: () => [localThread(source, sourceEntries(failure))], factory: host.factory, delivered });
+  sup.config.watchOnlySessionIds = [continuation.id];
+  sup.store.recordProviderFailover(SOURCE_KEY, { newKey: CONTINUATION_KEY, failureSig: "02:57-failure" });
+  nowMs = Date.parse("2026-11-24T14:59:00.000Z");
+  await sup._tick("timer");
+  assert.equal(host.created.length, 0);
+  assert.equal(sup.store.queuedOwnerMessages(CONTINUATION_KEY).length, 0, "no automatic work for a watch-only chat");
+
+  // A note that was already waiting holds too.
+  sup.store.enqueueOwnerMessage({ threadKey: CONTINUATION_KEY, message: "[OpenAGI supervisor] handoff", source: "provider-failover", idempotencyKey: "failover:test" });
+  await sup.drainQueuedOwnerMessages({ byKey: new Map([[CONTINUATION_KEY, localThread(continuation)]]), started: nowMs });
+  assert.equal(delivered.filter((d) => d.thread?.key === CONTINUATION_KEY).length, 0);
+});
+
+test("a status check sent in place of a continuation is not charged to the continuation's budget", (t) => {
+  const dir = tempDir(t);
+  const sup = supervisor(dir, { now: () => Date.parse("2026-11-24T03:20:00.000Z"), threads: () => [], factory: () => { throw new Error("no Paseo calls expected"); } });
+  const budget = { key: "t|precedent:p|h", evidenceKey: "e1", threadKey: "t" };
+  const action = { threadKey: "t", playbook: "precedent:p", route: "paseo-send", budget, messageHash: "h" };
+  const unconfirmed = "Message accepted; turn start unconfirmed. No automatic resend.";
+  sup.recordSend(action, { status: "blocked", route: "paseo-send", statusCheck: true, detail: unconfirmed });
+  assert.equal(sup.store.continuationBudget(budget.key), null, "only the status check went out");
+  sup.recordSend(action, { status: "blocked", route: "paseo-send", detail: unconfirmed });
+  assert.equal(sup.store.continuationBudget(budget.key)?.sends, 1, "the proposed words, accepted but unconfirmed, count");
+  sup.recordSend(action, { status: "blocked", route: "paseo-send", detail: "Paseo chat is active, closed, or unavailable" });
+  assert.equal(sup.store.continuationBudget(budget.key)?.sends, 1, "a send refused before dispatch does not");
+});

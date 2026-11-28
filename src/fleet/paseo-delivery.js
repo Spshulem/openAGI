@@ -1045,6 +1045,10 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
   let sentMessageId = null;
   const markPromptDispatched = () => { dispatched = answeringPrompt = true; };
   let sawOwnBeforeAbort = false;
+  // The words sent were a status check standing in for the proposed
+  // message: an unconfirmed outcome says so, so the proposal (never sent)
+  // is not charged for it.
+  let substitutedStatusCheck = false;
   try {
     return await withPaseo(config, async (client, signal) => {
       const api = await hostApi(client, thread.meta.serverId);
@@ -1227,7 +1231,10 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
       // or an unavailable baseline cannot be hidden by the other snapshot.
       const changed = ineligibleAgent(baseline.agent, thread, eligibility) || ineligibleAgent(ref.current(), thread, eligibility);
       if (changed) return statusCheckFor ? holdForCheck(changed) : blocked(changed);
-      if (statusCheckFor) text = PASEO_STATUS_CHECK_TEXT;
+      if (statusCheckFor) {
+        text = PASEO_STATUS_CHECK_TEXT;
+        substitutedStatusCheck = true;
+      }
       const messageId = randomUUID();
       sentMessageId = messageId;
       const cursor = timelineCursor(baseline);
@@ -1340,12 +1347,13 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
             route: "paseo-send",
             actionId,
             messageId,
+            ...(statusCheckFor ? { statusCheck: true } : {}),
             detail: turnOutcome.sawOwn
               ? "Message accepted by Paseo and visible in timeline; agent turn has not started yet. No automatic resend."
               : "Message accepted by Paseo; turn start unconfirmed. No automatic resend."
           };
         }
-        return blocked("Message accepted; turn start unconfirmed. No automatic resend.");
+        return { ...blocked("Message accepted; turn start unconfirmed. No automatic resend."), ...(statusCheckFor ? { statusCheck: true } : {}) };
       }
       writeJsonAtomic(file, { ...correlated, pending: false });
       if (statusCheckFor) {
@@ -1375,6 +1383,7 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
         unconfirmed: true,
         route: "paseo-send",
         actionId,
+        ...(substitutedStatusCheck ? { statusCheck: true } : {}),
         ...(sentMessageId && !answeringPrompt ? { messageId: sentMessageId } : {}),
         detail: answeringPrompt
           ? `The prompt's answer went to Paseo but was not confirmed${errMsg}. No automatic resend.`
@@ -1383,7 +1392,7 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
             : `Paseo delivery unavailable or uncertain${errMsg}; no provider fallback or automatic resend`
       };
     }
-    return blocked(`Paseo delivery unavailable or uncertain${errMsg}; no provider fallback or automatic resend`);
+    return { ...blocked(`Paseo delivery unavailable or uncertain${errMsg}; no provider fallback or automatic resend`), ...(substitutedStatusCheck ? { statusCheck: true } : {}) };
   }
   finally { active.delete(activeKey); }
 }

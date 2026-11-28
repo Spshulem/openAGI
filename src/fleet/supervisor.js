@@ -718,6 +718,8 @@ function failoverNewsSince(thread, sinceIso) {
 // down) does not.
 function dispatchedUnconfirmed(delivery) {
   if (delivery?.status === "sent") return false;
+  // A status check went out in its place: the proposed words never did.
+  if (delivery?.statusCheck) return false;
   if (delivery?.unconfirmed === true) return true;
   return /\bmessage accepted\b|turn start unconfirmed|turn confirmation timed out|delivery unavailable or uncertain; no provider fallback/i.test(String(delivery?.detail ?? ""));
 }
@@ -3402,8 +3404,9 @@ export class FleetSupervisor {
         ?? this.syntheticPaseoThread(effectiveKey, null);
       if (!thread) continue;
       // A Supervisor handoff note (not the owner's words) waits while its
-      // target is muted, like any automatic nudge.
-      if (entry.source === "provider-failover" && (this.store.mutedUntil(effectiveKey) || this.store.mutedUntil(thread.key))) continue;
+      // target is muted or watch-only, like any automatic nudge.
+      if (entry.source === "provider-failover"
+        && (this.store.mutedUntil(effectiveKey) || this.store.mutedUntil(thread.key) || thread.watchOnly || isWatchOnlyThread(thread, this.config))) continue;
       const approvalKeys = [...new Set([entry.idempotencyKey, ...(Array.isArray(entry.idempotencyKeys) ? entry.idempotencyKeys : [])].filter(Boolean))];
       if (thread.archived) {
         this.store.removeQueuedOwnerMessage(entry.id);
@@ -4483,7 +4486,11 @@ export class FleetSupervisor {
     let queued = null;
     // A continuation the owner muted gets no automatic work: the reuse
     // still stands, but no note is queued for it.
-    const continuationMuted = Boolean(this.store.mutedUntil(newKey));
+    // Nor does a watch-only one (watched, never messaged by the Supervisor).
+    const continuationThread = this.lastThreads.get(newKey) ?? this.knownThreads.get(newKey)
+      ?? { key: newKey, id: parsePaseoThreadKey(newKey)?.agentId ?? null, kind: "paseo" };
+    const continuationMuted = Boolean(this.store.mutedUntil(newKey))
+      || Boolean(continuationThread.watchOnly) || isWatchOnlyThread(continuationThread, this.config);
     if (queueNote && !continuationMuted) {
       const label = clampText(redactSecrets(sourceThread.title || cleanKey), 72);
       const why = clampText(redactSecrets(String(reason || sourceThread.error?.text || "a provider limit")), 140);
@@ -4515,7 +4522,7 @@ export class FleetSupervisor {
         `Adopted existing continuation "${title || sourceThread.title || cleanKey}" (${provider || "alternate"}, ${state}) instead of duplicating ${cleanKey}${exhaustedProvider ? ` (${exhaustedProvider} blocked)` : ""}`,
         240
       ),
-      detail: clampText(`Continued from ${cleanKey} in ${newKey} (${via})${queued ? `; handoff note queued${state === "busy" ? " behind its turn" : ""}` : ""}${queueNote && continuationMuted ? "; no note: the continuation is muted" : ""}`, 240)
+      detail: clampText(`Continued from ${cleanKey} in ${newKey} (${via})${queued ? `; handoff note queued${state === "busy" ? " behind its turn" : ""}` : ""}${queueNote && continuationMuted ? "; no note: the continuation is muted or watch-only" : ""}`, 240)
     });
     this.emitFleet("provider-failover");
     return { reassignedGoalIds, queued, actionId: action?.id ?? null };
