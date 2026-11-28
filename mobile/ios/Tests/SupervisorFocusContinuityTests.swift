@@ -58,6 +58,7 @@ final class SupervisorFocusContinuityTests: XCTestCase {
         Self.requests.filter { $0.url?.path == "/message" }.map(Self.body(of:))
     }
 
+    @MainActor
     private func conversation(_ store: ChatHistoryStore? = nil) -> ChatConversation {
         ChatConversation(thread: .supervisor, client: makeClient(),
                          store: store ?? ChatHistoryStore(thread: "supervisor", directory: directory), nodeID: "mobile:focus")
