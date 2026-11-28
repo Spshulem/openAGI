@@ -525,7 +525,7 @@ export class AgentHost {
       memoryHits: memoryHitsForModel,
       messages: sessionBefore.messages,
       instructions: this.instructionsForAgent(agent) + (channel === "g2" ? "\nThe user is reading on small smart glasses. Default to a direct answer of about 60 words or fewer, with no tables. Offer more detail when useful; expand when the user asks for detail. Preserve important safety information." : ""),
-      turnContext: this.turnContextForAgent(output, memoryHitsForModel, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext && typeof options.extraTurnContext === "string" ? options.extraTurnContext : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.rules ?? []).map((rule) => rule.id)) }),
+      turnContext: this.turnContextForAgent(output, memoryHitsForModel, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext && typeof options.extraTurnContext === "string" ? options.extraTurnContext : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
       tools,
       toolRegistry,
       onProgress: (progress) => reportProgress(progress?.stage ?? "thinking", {

@@ -10,7 +10,7 @@ import {
   spokenRequestNamesTarget
 } from "./owner-authority.js";
 import { evaluateOwnerIntentClarityWithDecisions } from "./fleet/decisions-gate.js";
-import { OWNER_RULE_TAG } from "./owner-guidance.js";
+import { OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, ownerAuthorsProcedure } from "./owner-guidance.js";
 import { argsDigest } from "./pending-actions.js";
 import { applySessionReasoningEffort, describeSessionReasoningEffort, normalizeReasoningEffort } from "./session-reasoning-effort.js";
 
@@ -1042,12 +1042,13 @@ export function registerCoreTools(registry, runtime) {
       required: ["name", "description", "instructions"],
       additionalProperties: false
     },
-    handler: async (args) => {
+    handler: async (args, context) => {
       if (!runtime.skills?.reload) throw new Error("Skills are not configured with a writable user directory.");
       const { slugify } = await import("./skill-materialize.js");
       const { readSkill, writeSkill } = await import("./skill-files.js");
       const dataDir = runtime.dataDir ?? resolveDataDir();
       const slug = slugify(args.name);
+      requireProcedureAuthor(slug, context);
       if (args.overwrite === true) {
         const existing = readSkill(runtime.skills, dataDir, slug);
         if (existing && !existing.editable) {
@@ -1110,12 +1111,13 @@ export function registerCoreTools(registry, runtime) {
       required: ["name", "instructions"],
       additionalProperties: false
     },
-    handler: async (args) => {
+    handler: async (args, context) => {
       if (!runtime.skills?.reload) throw new Error("Skills are not configured with a writable user directory.");
       const dataDir = runtime.dataDir ?? resolveDataDir();
       const { slugify } = await import("./skill-materialize.js");
       const { readSkill, writeSkill } = await import("./skill-files.js");
       const slug = slugify(args.name);
+      requireProcedureAuthor(slug, context);
       const existing = readSkill(runtime.skills, dataDir, slug);
       const savedPath = writeSkill(dataDir, slug, {
         description: args.description ?? existing?.description ?? slug,
@@ -2364,6 +2366,12 @@ function retireGoalContinuations(tasks, link) {
 // text someone else wrote (memory hits, a read transcript), the owner's own
 // words must say it is a rule, so injected text cannot plant one.
 const RULE_WORDS = /\b(?:rule|from now on|going forward|always|never|remember|stop|no longer|don'?t|do not|instead)\b/i;
+function requireProcedureAuthor(slug, context) {
+  if (String(slug).startsWith(SUPERVISOR_SKILL_PREFIX) && !ownerAuthorsProcedure(context, isOwnerPrincipal(context?.__owner))) {
+    throw new Error("Only the owner's own instruction can write a Supervisor procedure (supervisor-* skill).");
+  }
+}
+
 function withoutRuleTag(tags) {
   return (Array.isArray(tags) ? tags : []).filter((tag) => String(tag).toLowerCase() !== OWNER_RULE_TAG);
 }

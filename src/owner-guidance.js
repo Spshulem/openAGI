@@ -30,8 +30,11 @@ const clip = (value, max) => {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 };
 
+// A distilled principle inherits its sources' tags, owner-rule included,
+// but its text is model-written and may blend in others' memories: it is
+// never the owner's own rule.
 export function isOwnerRule(item) {
-  return Boolean(item && !item.metadata?.supersededBy
+  return Boolean(item && !item.metadata?.supersededBy && item.kind !== "principle"
     && (item.tags ?? []).some((tag) => String(tag).toLowerCase() === OWNER_RULE_TAG));
 }
 
@@ -41,7 +44,7 @@ export function isOwnerRule(item) {
 export function ownerStandingRules(memory, { limit = RULES_MAX } = {}) {
   const items = memory?.items instanceof Map ? [...memory.items.values()] : [];
   return items
-    .filter((item) => isOwnerRule(item) && item.kind !== "principle" && (item.scope ?? "main") === "main")
+    .filter((item) => isOwnerRule(item) && (item.scope ?? "main") === "main")
     .sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")))
     .slice(0, limit);
 }
@@ -65,16 +68,22 @@ export function supervisorSkills(skills, dataDir = null) {
   };
 }
 
-function rulesBlock(rules) {
-  const lines = [];
+/// The rules that fit the guidance budget, newest first: the only ones a
+/// turn actually shows (older ones stay reachable by ordinary recall).
+export function renderedRules(rules) {
+  const shown = [];
   let used = 0;
-  for (const rule of rules) {
-    const line = `- ${clip(rule.content, RULE_CHARS)}`;
-    if (used + line.length > RULES_TOTAL_CHARS) break;
-    lines.push(line);
-    used += line.length;
+  for (const rule of rules ?? []) {
+    const length = clip(rule.content, RULE_CHARS).length + 2;
+    if (used + length > RULES_TOTAL_CHARS) break;
+    shown.push(rule);
+    used += length;
   }
-  return lines;
+  return shown;
+}
+
+function rulesBlock(rules) {
+  return renderedRules(rules).map((rule) => `- ${clip(rule.content, RULE_CHARS)}`);
 }
 
 /// The text block for a Supervisor turn or review. "" when there is nothing.
@@ -116,6 +125,24 @@ export function formatOwnerGuidance({ rules = [], procedures = [], index = [] } 
   return sections.join("\n");
 }
 
+// Supervisor procedures are read into every later Supervisor turn and the
+// background review as the owner's own guidance, so writing one needs the
+// owner's say-so. On a live turn (__turn present, including the owner's
+// auto-approved Supervisor path, which also sets __confirmed) that is a
+// clean owner turn, or one that read others' text but whose own words ask
+// for the skill change. Without a turn it is a card the owner approved
+// (stored cards keep no __turn).
+const PROCEDURE_WORDS = /\b(?:skills?|procedures?|playbooks?|steps|workflow|from now on|going forward|always|never|rule)\b/i;
+export function ownerAuthorsProcedure(context, isOwner) {
+  const turn = context?.__turn;
+  if (turn && typeof turn === "object") {
+    if (!isOwner) return false;
+    if (turn.untrusted !== true) return true;
+    return PROCEDURE_WORDS.test(String(turn.intent ?? ""));
+  }
+  return context?.__confirmed === true || isOwner;
+}
+
 /// Everything a Supervisor turn or review needs, read live from the runtime.
 /// includeSkills: false gives only the rules (an ordinary owner chat).
 export function supervisorOwnerGuidance(runtime, { includeSkills = true, includeIndex = true, dataDir = null } = {}) {
@@ -125,5 +152,5 @@ export function supervisorOwnerGuidance(runtime, { includeSkills = true, include
   if (includeSkills) {
     try { skills = supervisorSkills(runtime?.skills, runtime?.dataDir ?? dataDir ?? resolveDataDir()); } catch { /* no skills */ }
   }
-  return { rules, ...skills, text: formatOwnerGuidance({ rules, ...skills }, { includeIndex }) };
+  return { rules, shownRules: renderedRules(rules), ...skills, text: formatOwnerGuidance({ rules, ...skills }, { includeIndex }) };
 }
