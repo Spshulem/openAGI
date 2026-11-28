@@ -81,6 +81,7 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
     @MainActor
     static func makeModel() -> AppModel {
         if StoreScreenshotProtocol.isEnabled { return StoreScreenshotProtocol.makeModel() }
+        if let hub = hubModel() { return hub }
         let directory = FileManager.default.temporaryDirectory.appending(path: "ui-test-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let credentials = Credentials(server: URL(string: "https://daemon.example.com")!,
@@ -89,6 +90,27 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
         configuration.protocolClasses = [UITestProtocol.self]
         let client = DaemonClient(server: credentials.server, nodeID: credentials.nodeID,
                                   token: credentials.token, session: URLSession(configuration: configuration))
+        return AppModel(credentials: credentials, client: client,
+                        store: SnapshotStore(directory: directory), queue: OutboundQueue(directory: directory),
+                        chatDirectory: directory)
+    }
+
+    // App-to-hub smoke (qa/supervisor-continuity): the real app and transport
+    // against an isolated QA hub with synthetic fixtures, instead of this
+    // interceptor. The hub's address and the phone's test-only credential
+    // come from the launch environment. The chat cache lives in Caches, so a
+    // relaunch reopens the same conversation; `--ui-hub-reset` starts empty.
+    private static func hubModel() -> AppModel? {
+        let env = ProcessInfo.processInfo.environment
+        guard ProcessInfo.processInfo.arguments.contains("--ui-hub"),
+              let server = env["OPENAGI_UI_HUB_URL"].flatMap(URL.init(string:)),
+              let nodeID = env["OPENAGI_UI_HUB_NODE"], let token = env["OPENAGI_UI_HUB_TOKEN"] else { return nil }
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
+        let directory = base.appending(path: "ui-hub-smoke")
+        if ProcessInfo.processInfo.arguments.contains("--ui-hub-reset") { try? FileManager.default.removeItem(at: directory) }
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let credentials = Credentials(server: server, nodeID: nodeID, token: token)
+        let client = DaemonClient(server: server, nodeID: nodeID, token: token, session: URLSession(configuration: .ephemeral))
         return AppModel(credentials: credentials, client: client,
                         store: SnapshotStore(directory: directory), queue: OutboundQueue(directory: directory),
                         chatDirectory: directory)

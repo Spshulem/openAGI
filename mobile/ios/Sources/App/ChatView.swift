@@ -667,7 +667,10 @@ struct ChatConversationView: View {
             // or has something to say, such as an error or setup note.
             if supportsVoice, showsVoiceBar {
                 SupervisorVoiceBar(status: voice?.status ?? VoiceStatus(), note: voiceNote,
-                                   start: startVoice, stop: { stopVoice() })
+                                   onDismiss: {
+                                       voiceNote = nil
+                                       voice?.dismissMessage()
+                                   })
             }
             if conversation.isReadOnly {
                 Text("Web conversation · Continue in a new chat with its latest 50 messages.")
@@ -703,8 +706,8 @@ struct ChatConversationView: View {
             composerField
             dictationButton.buttonStyle(.plain).foregroundStyle(dictation.isListening ? Theme.alert : Theme.muted)
                 .frame(width: 44, height: 44)
-            if supportsVoice && !showsVoiceBar {
-                voiceStartButton.buttonStyle(.plain).foregroundStyle(Theme.live).frame(width: 44, height: 44)
+            if supportsVoice {
+                voiceButton.buttonStyle(.plain).frame(width: 44, height: 44)
             }
             sendButton.buttonStyle(.plain).frame(width: 44, height: 44)
         }
@@ -742,6 +745,7 @@ struct ChatConversationView: View {
 
     private func startVoice() {
         voiceNote = nil
+        voice?.dismissMessage()
         dictation.stop()
         composerFocused = false
         let attempt = UUID()
@@ -766,13 +770,29 @@ struct ChatConversationView: View {
     }
 
     private var voiceActive: Bool { (voice?.status.phase ?? .idle) != .idle || pendingVoiceStart != nil }
-    private var showsVoiceBar: Bool { voiceActive || voice?.status.message != nil || voiceNote != nil }
+    private var showsVoiceBar: Bool {
+        pendingVoiceStart != nil || SupervisorVoiceBar.shows(status: voice?.status ?? VoiceStatus(), note: voiceNote)
+    }
 
-    private var voiceStartButton: some View {
-        Button(action: startVoice) { composerIcon("waveform") }
-            .accessibilityLabel("Talk with Supervisor")
-            .accessibilityHint("Starts a spoken conversation. Your words and replies are saved in this chat.")
-            .accessibilityIdentifier("supervisor-voice-start")
+    // One composer icon starts and stops voice, so voice never costs the
+    // chat a full-width row. Live, it turns into a filled Stop in the alert
+    // colour, and VoiceOver hears the state ("Listening").
+    private var voiceButton: some View {
+        Button {
+            if voiceActive { stopVoice() } else { startVoice() }
+        } label: {
+            composerIcon(voiceActive ? "stop.fill" : "waveform")
+                .background {
+                    if voiceActive { Circle().fill(Theme.alert.opacity(0.16)).frame(width: 34, height: 34) }
+                }
+        }
+        .foregroundStyle(voiceActive ? Theme.alert : Theme.live)
+        .accessibilityLabel(voiceActive ? "Stop voice" : "Talk with Supervisor")
+        .accessibilityValue(SupervisorVoiceBar.stateLabel(voice?.status ?? VoiceStatus()) ?? (pendingVoiceStart != nil ? "Starting" : ""))
+        .accessibilityHint(voiceActive
+            ? "Ends the spoken conversation with Supervisor."
+            : "Starts a spoken conversation with Supervisor. Your words and replies are saved in this chat.")
+        .accessibilityIdentifier(voiceActive ? "supervisor-voice-stop" : "supervisor-voice-start")
     }
 
     private var dictationButton: some View {

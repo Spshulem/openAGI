@@ -18,6 +18,15 @@ import SupervisorChannelsKit
 struct ChatQueuedPayload: Equatable, Sendable {
     var attachments: [ChatAttachment]
     var focusedCardID: String?
+    // A coding thread asked about from its detail view (no decision card).
+    var focusedThreadKey: String? = nil
+}
+
+// What one sent turn was about. A retry resends it about the same item, never
+// about whatever is selected by the time Retry is tapped.
+struct ChatTurnFocus: Equatable, Sendable {
+    var cardID: String?
+    var threadKey: String?
 }
 
 typealias QueuedChatSubmission = QueuedTurn<ChatQueuedPayload>
@@ -84,7 +93,15 @@ final class ChatConversation {
     // Shared by compact and expanded presentations of this conversation.
     var draft = ""
     var draftAttachments: [ChatAttachment] = []
+    // What the next message is about (Supervisor chat). SupervisorView owns
+    // the rules (SupervisorComposerFocus); these carry its result to sends
+    // and keep it, with the draft, across an app relaunch.
     var focusedCardID: String?
+    var focusedThreadKey: String?
+    var selectedCardID: String?
+    // Recent turns' focus, by turn id, for Retry and resends (kept across
+    // relaunch with the draft; bounded).
+    private var turnFocus: [ChatComposerState.TurnFocus] = []
     private(set) var composerFocusRequest = 0
     private(set) var composerRevision = 0
     private(set) var historyStatus: HistoryStatus = .unknown
@@ -141,6 +158,32 @@ final class ChatConversation {
         let restored = ChatConversation.restoredQueue(isReadOnly ? [] : store.loadQueued(nodeID: nodeID))
         self.queue = restored
         self.savedQueued = ChatConversation.pendingQueue(restored, hubQueueAvailable: false)
+        // The unsent draft and reply target, as the app left them.
+        if !isReadOnly, let saved = ChatComposerState.decode(store.loadComposer(nodeID: nodeID)) {
+            self.draft = saved.draft
+            self.focusedCardID = saved.focusedCardID
+            self.focusedThreadKey = saved.focusedCardID == nil ? saved.focusedThreadKey : nil
+            self.selectedCardID = saved.selectedCardID
+            self.turnFocus = saved.turns ?? []
+        }
+    }
+
+    private func recordFocus(_ focus: ChatTurnFocus, for requestID: String) {
+        turnFocus = ChatComposerState.recording(.init(requestID: requestID, cardID: focus.cardID, threadKey: focus.threadKey), in: turnFocus)
+    }
+
+    private func focus(of requestID: String?) -> ChatTurnFocus? {
+        guard let requestID, let turn = turnFocus.last(where: { $0.requestID == requestID }) else { return nil }
+        return ChatTurnFocus(cardID: turn.cardID, threadKey: turn.threadKey)
+    }
+
+    // Writes the unsent draft and the reply target (text only: images stay
+    // in memory, as before). Called on every persist and when backgrounded.
+    func saveComposerState() {
+        guard !isReadOnly, !forgotten else { return }
+        store.saveComposer(nodeID: nodeID, state: ChatComposerState(
+            draft: draft, focusedCardID: focusedCardID, focusedThreadKey: focusedThreadKey, selectedCardID: selectedCardID,
+            turns: turnFocus.isEmpty ? nil : turnFocus).encoded())
     }
 
     // The queue's messages only this phone has. Without a hub queue that is
@@ -152,14 +195,16 @@ final class ChatConversation {
             return SavedQueuedMessage(requestID: item.requestID, text: item.text, attachments: item.payload.attachments,
                                       focusedCardID: item.payload.focusedCardID, pendingUpload: item.origin?.pendingUpload == true,
                                       uploadAttempted: item.origin?.uploadAttempted == true, error: item.origin?.error,
-                                      sendNext: item.origin?.sendNext == true ? true : nil)
+                                      sendNext: item.origin?.sendNext == true ? true : nil,
+                                      focusedThreadKey: item.payload.focusedThreadKey)
         }
     }
 
     nonisolated static func restoredQueue(_ saved: [SavedQueuedMessage]) -> QueuedTurnQueue<ChatQueuedPayload> {
         var queue = QueuedTurnQueue<ChatQueuedPayload>()
         for message in saved where queue.item(requestID: message.requestID) == nil {
-            queue.enqueue(text: message.text, payload: ChatQueuedPayload(attachments: message.attachments, focusedCardID: message.focusedCardID),
+            queue.enqueue(text: message.text, payload: ChatQueuedPayload(attachments: message.attachments, focusedCardID: message.focusedCardID,
+                                                                         focusedThreadKey: message.focusedThreadKey),
                           requestID: message.requestID,
                           origin: message.pendingUpload
                             ? QueuedOrigin(mine: true, pendingUpload: true, error: message.error, sendNext: message.sendNext == true,
@@ -494,7 +539,8 @@ final class ChatConversation {
                 do {
                     let (snapshot, interrupt) = try await self.client.enqueueMessage(
                         thread: self.thread, text: next.text, attachments: next.attachments,
-                        focusedCardId: next.payload.focusedCardID, requestId: next.requestID,
+                        focusedCardId: next.payload.focusedCardID, focusedThreadKey: next.payload.focusedThreadKey,
+                        requestId: next.requestID,
                         conversationId: self.conversationID, next: next.origin?.sendNext == true)
                     if next.origin?.sendNext == true {
                         // What the hub confirmed; it ran at once when nothing was running.
@@ -561,9 +607,10 @@ final class ChatConversation {
 
     private func drainQueue() async {
         while !hubQueueAvailable, !forgotten, !hasDetachedTurn, let next = queue.takeNext() {
-            appendTurn(text: next.text, attachments: next.attachments, requestID: next.requestID)
+            appendTurn(text: next.text, attachments: next.attachments, requestID: next.requestID,
+                       focus: ChatTurnFocus(cardID: next.payload.focusedCardID, threadKey: next.payload.focusedThreadKey))
             await streamReply(text: next.text, attachments: next.attachments, replyID: messages[messages.count - 1].id,
-                              focusedCardID: next.payload.focusedCardID)
+                              focus: ChatTurnFocus(cardID: next.payload.focusedCardID, threadKey: next.payload.focusedThreadKey))
         }
     }
 
@@ -587,7 +634,8 @@ final class ChatConversation {
             draft = ""
             draftAttachments = []
             composerRevision += 1
-            let id = queue.enqueue(text: effective, payload: ChatQueuedPayload(attachments: attachments, focusedCardID: focusedCardID),
+            saveComposerState()
+            let id = queue.enqueue(text: effective, payload: ChatQueuedPayload(attachments: attachments, focusedCardID: focusedCardID, focusedThreadKey: focusedThreadKey),
                                    requestID: Self.newRequestID(),
                                    origin: hubQueueAvailable ? QueuedOrigin(mine: true, pendingUpload: true, sendNext: true) : nil)
             persistQueue()
@@ -609,14 +657,16 @@ final class ChatConversation {
             draft = ""
             draftAttachments = []
             composerRevision += 1
+            saveComposerState()
             return true
         }
         guard let turn = beginSend(text, attachments: attachments) else { return false }
         draft = ""
         draftAttachments = []
         composerRevision += 1
-        let capturedFocus = focusedCardID
-        Task { await finishSend(text: turn.text, attachments: attachments, replyID: turn.replyID, focusedCardID: capturedFocus) }
+        saveComposerState()
+        let capturedFocus = currentFocus
+        Task { await finishSend(text: turn.text, attachments: attachments, replyID: turn.replyID, focus: capturedFocus) }
         return true
     }
 
@@ -631,7 +681,7 @@ final class ChatConversation {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !isReadOnly, !forgotten, !trimmed.isEmpty || !attachments.isEmpty else { return false }
         let effective = trimmed.isEmpty ? "Please describe the attached images." : trimmed
-        queue.enqueue(text: effective, payload: ChatQueuedPayload(attachments: attachments, focusedCardID: focusedCardID),
+        queue.enqueue(text: effective, payload: ChatQueuedPayload(attachments: attachments, focusedCardID: focusedCardID, focusedThreadKey: focusedThreadKey),
                       requestID: Self.newRequestID(),
                       origin: hubQueueAvailable ? QueuedOrigin(mine: true, pendingUpload: true) : nil)
         persistQueue()
@@ -645,8 +695,10 @@ final class ChatConversation {
             return
         }
         guard let turn = beginSend(rawText, attachments: attachments) else { return }
-        await finishSend(text: turn.text, attachments: attachments, replyID: turn.replyID, focusedCardID: focusedCardID)
+        await finishSend(text: turn.text, attachments: attachments, replyID: turn.replyID, focus: currentFocus)
     }
+
+    private var currentFocus: ChatTurnFocus { ChatTurnFocus(cardID: focusedCardID, threadKey: focusedThreadKey) }
 
     private func beginSend(_ rawText: String, attachments: [ChatAttachment]) -> (text: String, replyID: UUID)? {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -654,13 +706,15 @@ final class ChatConversation {
               attachments.allSatisfy({ $0.data != nil }) else { return nil }
         let text = trimmed.isEmpty ? "Please describe the attached images." : trimmed
         isSending = true
-        appendTurn(text: text, attachments: attachments)
+        appendTurn(text: text, attachments: attachments, focus: currentFocus)
         return (text, messages[messages.count - 1].id)
     }
 
     // The user line and its reply placeholder, both named with the turn id
     // (a queued message keeps the one it was given when queued).
-    private func appendTurn(text: String, attachments: [ChatAttachment], requestID: String = ChatConversation.newRequestID()) {
+    private func appendTurn(text: String, attachments: [ChatAttachment], requestID: String = ChatConversation.newRequestID(),
+                            focus: ChatTurnFocus = ChatTurnFocus()) {
+        recordFocus(focus, for: requestID)
         var user = ChatMessage(role: .user, text: text, attachments: attachments)
         user.requestID = requestID
         var reply = ChatMessage(role: .assistant, text: "", isStreaming: true)
@@ -676,9 +730,9 @@ final class ChatConversation {
 
     static func newRequestID() -> String { "ios-" + UUID().uuidString.lowercased() }
 
-    private func finishSend(text: String, attachments: [ChatAttachment], replyID: UUID, focusedCardID: String?) async {
+    private func finishSend(text: String, attachments: [ChatAttachment], replyID: UUID, focus: ChatTurnFocus) async {
         defer { isSending = false }
-        await streamReply(text: text, attachments: attachments, replyID: replyID, focusedCardID: focusedCardID)
+        await streamReply(text: text, attachments: attachments, replyID: replyID, focus: focus)
         await drainQueue()
     }
 
@@ -693,6 +747,9 @@ final class ChatConversation {
         // The same id: if main did get the first try, it replays or follows
         // that turn instead of running it again. A turn main lost is new.
         let failed = messages[target.index]
+        // About what it was about when first sent (kept across relaunch).
+        // Unknown: about nothing in particular, never the item selected now.
+        let turnTarget = focus(of: failed.requestID) ?? ChatTurnFocus()
         var fresh = ChatMessage(role: .assistant, text: "", isStreaming: true)
         fresh.requestID = failed.newRequestOnRetry || failed.requestID == nil ? Self.newRequestID() : failed.requestID
         if fresh.requestID != failed.requestID,
@@ -700,8 +757,9 @@ final class ChatConversation {
             messages[userIndex].requestID = fresh.requestID
         }
         messages[target.index] = fresh
+        if let id = fresh.requestID { recordFocus(turnTarget, for: id) }
         persist()
-        await streamReply(text: target.userText, attachments: target.attachments, replyID: fresh.id, focusedCardID: focusedCardID)
+        await streamReply(text: target.userText, attachments: target.attachments, replyID: fresh.id, focus: turnTarget)
         await drainQueue()
     }
 
@@ -709,7 +767,7 @@ final class ChatConversation {
         composerFocusRequest += 1
     }
 
-    private func streamReply(text: String, attachments: [ChatAttachment], replyID: UUID, focusedCardID: String? = nil) async {
+    private func streamReply(text: String, attachments: [ChatAttachment], replyID: UUID, focus: ChatTurnFocus = ChatTurnFocus()) async {
         var sawTerminalFrame = false
         var openedStream = false
         let requestID = messages.first(where: { $0.id == replyID })?.requestID
@@ -726,8 +784,8 @@ final class ChatConversation {
         do {
             let stream = try await client.sendMessageStreaming(
                 text: text, thread: thread, from: legacyConversationKey, sessionId: legacyConversationKey,
-                attachments: attachments, conversationId: conversationID, focusedCardId: focusedCardID,
-                requestId: requestID
+                attachments: attachments, conversationId: conversationID, focusedCardId: focus.cardID,
+                focusedThreadKey: focus.threadKey, requestId: requestID
             )
             openedStream = true
             // Relayed so `enterBackground` can end this loop: a socket iOS
@@ -874,6 +932,7 @@ final class ChatConversation {
     // the background grace period exists to finish handing it over.
     func enterBackground() {
         isAway = true
+        saveComposerState()
         pauseRecovery()
         guard let open = openStream,
               messages.first(where: { $0.id == open.replyID })?.accepted == true else { return }
@@ -1010,6 +1069,7 @@ final class ChatConversation {
         guard !forgotten else { return }
         store.save(nodeID: nodeID, entries: messages.map(ChatHistoryCodec.saved))
         persistQueue()
+        saveComposerState()
     }
 
     // Stop late replies/history refreshes from writing while setup is open,
@@ -1036,6 +1096,9 @@ final class ChatConversation {
         savedSending = []
         queuedEditDraft = ""
         focusedCardID = nil
+        focusedThreadKey = nil
+        selectedCardID = nil
+        turnFocus = []
         composerRevision += 1
         pauseRecovery()
         forgotten = true

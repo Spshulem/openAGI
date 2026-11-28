@@ -15,6 +15,7 @@ import { LEARNED_HEADS, learnedModeFor, patchOutcomeMetadata } from "./learning/
 import { clusterRuleFires } from "./propagation-controller.js";
 import { effectiveSessionReasoningEffort } from "./session-reasoning-effort.js";
 import { isProactiveSupervisorMessage } from "./fleet/proactive-gate.js";
+import { isThreadKey } from "./fleet/contracts.js";
 
 // Internal tools every specialist gets regardless of scope: its own memory
 // and the task queue it drains. Everything else comes from the specialist's
@@ -112,15 +113,21 @@ export class AgentHost {
     // it against the live store before it reaches the model, and persist only
     // the normalized form so the dashboard handoff keeps the same context.
     const focusedCardId = boundedText(input.metadata?.focusedCardId, 120);
+    // The coding thread the owner asked about (Ask Supervisor from a thread
+    // with no decision card): a reference resolved against the live fleet
+    // state, like a card id, never prompt text from the client.
+    const focusedThreadKey = isThreadKey(input.metadata?.focusedThreadKey) ? input.metadata.focusedThreadKey : "";
     const briefContext = isolatedContext
       ? null
       : (resolveBriefContext(this.runtime, input.metadata?.briefContext)
-        ?? (input.metadata?.thread === "supervisor" ? resolveFleetContext(this.runtime, focusedCardId) : null));
+        ?? (input.metadata?.thread === "supervisor" ? resolveFleetContext(this.runtime, focusedCardId, focusedThreadKey) : null));
     const metadata = { ...(input.metadata ?? {}) };
     delete metadata.attachments;
     if (isolatedContext) delete metadata.screenContext;
     if (focusedCardId) metadata.focusedCardId = focusedCardId;
     else delete metadata.focusedCardId;
+    if (focusedThreadKey) metadata.focusedThreadKey = focusedThreadKey;
+    else delete metadata.focusedThreadKey;
     // A request id is transport correlation data, not arbitrary conversation
     // metadata. Bound and normalize it once so the user and terminal assistant
     // records carry the same safe value even when two clients use one session.
@@ -1320,7 +1327,7 @@ const FLEET_OVERVIEW_QUESTIONS = 12;
 /// The supervisor's live state as chat context: one open question when the
 /// id names one, else an overview of what is open. Null when the supervisor
 /// is missing, fails, or is off with nothing open.
-function resolveFleetContext(runtime, id) {
+function resolveFleetContext(runtime, id, threadKey = "") {
   let state = null;
   try {
     state = runtime?.fleetSupervisor?.getState?.() ?? null;
@@ -1333,10 +1340,14 @@ function resolveFleetContext(runtime, id) {
     : [];
   if (state.enabled === false && questions.length === 0) return null;
 
-  const question = id ? questions.find((q) => q.id === id) : null;
-  const questionTitle = question ? boundedText(question.title, 500) : "";
   const cards = Array.isArray(state.cards) ? state.cards : [];
   const matchedCard = id ? cards.find((c) => c && (c.id === id || c.questionId === id)) ?? null : null;
+  // A card id names its question too: the decision's body and options come
+  // with it whichever of the two ids the client sent.
+  const question = id
+    ? questions.find((q) => q.id === id) ?? (matchedCard?.questionId ? questions.find((q) => q.id === matchedCard.questionId) : null) ?? null
+    : null;
+  const questionTitle = question ? boundedText(question.title, 500) : "";
   if (question && questionTitle) {
     return {
       kind: "fleet",
@@ -1385,6 +1396,45 @@ function resolveFleetContext(runtime, id) {
       }), 6_000),
       resolvedFromStore: true
     };
+  }
+
+  // A coding thread: its decision card when it has one (the same context a
+  // card tap gives), otherwise the thread's own row. Only a key still in the
+  // live scan resolves; anything else falls through to the overview.
+  if (threadKey && !id) {
+    const threadCard = cards.find((c) => c && (c.threadKey === threadKey || (Array.isArray(c.threadKeys) && c.threadKeys.includes(threadKey))));
+    if (threadCard?.id) {
+      const viaCard = resolveFleetContext(runtime, threadCard.id);
+      if (viaCard?.entityRef) return viaCard;
+    }
+    const row = (Array.isArray(state.snapshot?.threads) ? state.snapshot.threads : [])
+      .find((r) => r && typeof r === "object" && r.key === threadKey);
+    if (row) {
+      const title = boundedText(row.title, 500) || threadKey;
+      return {
+        kind: "fleet",
+        entityRef: { kind: "fleet", id: threadKey },
+        title,
+        summary: boundedText([row.state ?? row.agentStatus, row.reason].filter((v) => typeof v === "string" && v).join(" · "), 1_000),
+        content: boundedText(JSON.stringify({
+          thread: {
+            key: threadKey,
+            kind: typeof row.kind === "string" ? row.kind : null,
+            title,
+            repo: typeof row.repo === "string" ? row.repo : null,
+            branch: typeof row.branch === "string" ? row.branch : null,
+            state: typeof row.state === "string" ? row.state : null,
+            health: typeof row.health === "string" ? row.health : null,
+            reason: boundedText(row.reason, 240) || null,
+            prRef: typeof row.pr?.ref === "string" ? row.pr.ref : null,
+            lastAgentText: boundedText(row.lastAgentText, 600) || null,
+            lastActivityAt: typeof row.lastActivityAt === "string" ? row.lastActivityAt : null
+          },
+          guidance: "The owner is asking about this coding thread. Read it with fleet_read_chat before answering detail questions; message it only when the owner asks you to."
+        }), 6_000),
+        resolvedFromStore: true
+      };
+    }
   }
 
   // No id, or one that is no longer open: the overview, never the client text.

@@ -70,9 +70,12 @@ public struct SavedQueuedMessage: Codable, Sendable, Equatable {
     // "Send anyway": when the hub takes it, it goes next and the running
     // reply is stopped. Optional, so files written before it decode.
     public var sendNext: Bool?
+    // A coding thread the message is about (no card). Optional, as above.
+    public var focusedThreadKey: String?
 
     public init(requestID: String, text: String, attachments: [ChatAttachment], focusedCardID: String?,
-                pendingUpload: Bool, uploadAttempted: Bool, error: String? = nil, sendNext: Bool? = nil) {
+                pendingUpload: Bool, uploadAttempted: Bool, error: String? = nil, sendNext: Bool? = nil,
+                focusedThreadKey: String? = nil) {
         self.requestID = requestID
         self.text = text
         self.attachments = attachments
@@ -81,6 +84,7 @@ public struct SavedQueuedMessage: Codable, Sendable, Equatable {
         self.uploadAttempted = uploadAttempted
         self.error = error
         self.sendNext = sendNext
+        self.focusedThreadKey = focusedThreadKey
     }
 }
 
@@ -95,6 +99,13 @@ public struct SavedSendingImages: Codable, Sendable, Equatable {
         self.userID = userID
         self.attachments = attachments
     }
+}
+
+// The unsent draft and reply target, opaque here (SupervisorChannelsKit's
+// ChatComposerState encodes it), bound to the pairing like the history.
+private struct SavedComposer: Codable {
+    var nodeID: String
+    var state: Data
 }
 
 private struct SavedQueue: Codable {
@@ -120,10 +131,33 @@ public struct ChatHistoryStore: Sendable {
     // the same way. A separate file: the history is rewritten often and must
     // not carry image data.
     private let queueFile: URL
+    // The unsent draft and reply target, so reopening the app continues.
+    private let composerFile: URL
 
     public init(thread: String, directory: URL = ChatHistoryStore.defaultDirectory) {
         self.file = directory.appending(path: "chat-\(thread).json")
         self.queueFile = directory.appending(path: "chat-\(thread).queued.json")
+        self.composerFile = directory.appending(path: "chat-\(thread).composer.json")
+    }
+
+    public func loadComposer(nodeID: String) -> Data? {
+        guard let data = try? Data(contentsOf: composerFile),
+              let saved = try? ProtocolDecoder.json.decode(SavedComposer.self, from: data),
+              saved.nodeID == nodeID
+        else { return nil }
+        return saved.state
+    }
+
+    // nil removes it. Unchanged state is not rewritten.
+    public func saveComposer(nodeID: String, state: Data?) {
+        guard let state else {
+            try? FileManager.default.removeItem(at: composerFile)
+            return
+        }
+        if loadComposer(nodeID: nodeID) == state { return }
+        guard let data = try? ProtocolDecoder.jsonEncoder.encode(SavedComposer(nodeID: nodeID, state: state)) else { return }
+        try? FileManager.default.createDirectory(at: composerFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: composerFile, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     // Application Support, not the App Group container: the widget never
@@ -183,5 +217,6 @@ public struct ChatHistoryStore: Sendable {
     public func delete() {
         try? FileManager.default.removeItem(at: file)
         try? FileManager.default.removeItem(at: queueFile)
+        try? FileManager.default.removeItem(at: composerFile)
     }
 }

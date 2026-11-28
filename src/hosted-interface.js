@@ -29,7 +29,7 @@ import { vocaleoUi } from "./vocaleo-ui.js";
 import { createFleetRoute } from "./fleet/routes.js";
 import { createFleetCapability } from "./fleet/remote.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
-import { DEFAULTS as FLEET_DEFAULTS } from "./fleet/contracts.js";
+import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { resolveQuietTimeZone } from "./fleet/notify.js";
 import { fleetPage } from "./fleet/page.js";
 import { resolveDataDir } from "./data-dir.js";
@@ -2701,13 +2701,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           }
         } catch (error) { return sendJson(res, 400, { error: "invalid_images", message: error.message }); }
         if (requestNodeId) {
-          const allowed = new Set(["text", "from", "sessionId", "thread", "conversationId", "attachments", "focusedCardId", "requestId"]);
+          const allowed = new Set(["text", "from", "sessionId", "thread", "conversationId", "attachments", "focusedCardId", "focusedThreadKey", "requestId"]);
           if (!body || typeof body !== "object" || Array.isArray(body)
               || Object.keys(body).some((key) => !allowed.has(key))) {
             return sendJson(res, 400, { error: "node message contains unsupported fields" });
           }
           if (body.focusedCardId !== undefined && (typeof body.focusedCardId !== "string" || !/^[A-Za-z0-9:_-]{1,120}$/.test(body.focusedCardId))) {
             return sendJson(res, 400, { error: "focusedCardId must be a valid card id" });
+          }
+          if (body.focusedThreadKey !== undefined && !isThreadKey(body.focusedThreadKey)) {
+            return sendJson(res, 400, { error: "focusedThreadKey must be a coding thread key" });
           }
           // The client's own name for this turn: sending it again (after a
           // dropped stream) attaches to or replays the turn, never reruns it.
@@ -2767,14 +2770,17 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             const safeFocusedCardId = typeof body.focusedCardId === "string" && /^[A-Za-z0-9:_-]{1,120}$/.test(body.focusedCardId)
               ? body.focusedCardId
               : undefined;
+            const safeFocusedThreadKey = isThreadKey(body.focusedThreadKey) ? body.focusedThreadKey : undefined;
             const ownerBody = { ...body };
             delete ownerBody.requestId;
+            delete ownerBody.focusedThreadKey;
             body = {
               ...ownerBody,
               sessionId: sharedSessionId(body.thread, body.conversationId ?? "main"),
               metadata: {
                 ...body.metadata, thread: body.thread,
                 ...(safeFocusedCardId ? { focusedCardId: safeFocusedCardId } : {}),
+                ...(safeFocusedThreadKey ? { focusedThreadKey: safeFocusedThreadKey } : {}),
                 ...(ownerTurnId ? { requestId: ownerTurnId } : {})
               }
             };
@@ -2819,7 +2825,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           const sessionId = body.sessionId;
           // Shared device threads queue on the hub (conversation-queue.js).
           const shared = sharedThreadForSession(sessionId) !== null;
-          const digest = shared ? submissionDigest({ text: body.text, attachments: body.attachments, focusedCardId: body.metadata?.focusedCardId ?? null }) : null;
+          const digest = shared ? submissionDigest({ text: body.text, attachments: body.attachments, focusedCardId: body.metadata?.focusedCardId ?? null, focusedThreadKey: body.metadata?.focusedThreadKey ?? null }) : null;
           const queued = shared ? conversationQueue.find(sessionId, clientTurnId) : null;
           if (queued && queued.digest !== digest) {
             return sendJson(res, 409, { error: "request_conflict", message: "This message id already belongs to a different message." });
@@ -5001,6 +5007,7 @@ function bindSharedThreadMessage(body, requestNodeId, sourceName) {
   const focusedCardId = typeof body.focusedCardId === "string" && /^[A-Za-z0-9:_-]{1,120}$/.test(body.focusedCardId)
     ? body.focusedCardId
     : undefined;
+  const focusedThreadKey = isThreadKey(body.focusedThreadKey) ? body.focusedThreadKey : undefined;
   return {
     text: body.text,
     ...(body.attachments?.length ? { attachments: body.attachments } : {}),
@@ -5011,6 +5018,7 @@ function bindSharedThreadMessage(body, requestNodeId, sourceName) {
     metadata: {
       sourceNodeId: requestNodeId, sourceName, thread: body.thread,
       ...(focusedCardId ? { focusedCardId } : {}),
+      ...(focusedThreadKey ? { focusedThreadKey } : {}),
       ...(typeof body.requestId === "string" ? { requestId: body.requestId } : {})
     }
   };

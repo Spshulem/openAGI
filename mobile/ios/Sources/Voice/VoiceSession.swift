@@ -311,6 +311,12 @@ final class VoiceSession {
         status.recording = machine.recording
     }
 
+    // The owner dismissed the last note; the next start clears it anyway.
+    func dismissMessage() {
+        guard machine.phase == .idle else { return }
+        status.message = nil
+    }
+
     private func finish(_ message: String?, graceful: Bool = false) {
         let wasActive = machine.phase != .idle || transport != nil
         playbackGeneration += 1
