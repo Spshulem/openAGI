@@ -899,7 +899,9 @@ export class FleetStore {
         answer: typeof update.answer === "string" ? ownerAnswerText(update.answer, 1200) : (current[itemId]?.answer ?? null),
         at,
         detail: typeof update.detail === "string" ? clampText(update.detail, 240) : null,
-        ...(typeof update.handoffKey === "string" ? { handoffKey: update.handoffKey.slice(0, 160) } : {})
+        ...(typeof update.handoffKey === "string" ? { handoffKey: update.handoffKey.slice(0, 160) } : {}),
+        // Confirmed non-deliveries so far: a retry after one is a new attempt.
+        attempts: (Number(current[itemId]?.attempts) || 0) + (update.status === "failed" ? 1 : 0)
       };
     }
     // The questions themselves are kept with the ask once answering starts:

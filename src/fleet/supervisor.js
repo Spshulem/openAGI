@@ -2737,7 +2737,10 @@ export class FleetSupervisor {
     // when it is sent or fails (never assumed delivered).
     // An idempotency key ties an unconfirmed send to its handoff, so it is
     // never sent again and settles when its turn is confirmed.
-    const handoffKey = `items:${question.id}:${shortHash(composed.text)}`;
+    // A retry after a confirmed non-delivery is a new attempt with its own
+    // handoff; the same attempt (queued, unconfirmed) keeps one identity.
+    const attempt = Math.max(0, ...composed.answered.map((itemId) => Number(saved?.[itemId]?.attempts) || 0));
+    const handoffKey = `items:${question.id}:${shortHash(composed.text)}:${attempt}`;
     const sent = await this.sendOwnerMessage(targetKey, composed.text, { deadlineAt, idempotencyKey: handoffKey, questionId: question.id, questionAnswer: composed.text, questionItemIds: composed.answered });
     const delivery = sent?.delivery ?? null;
     // "sent" with a background turn still starting (delivery.done), or

@@ -462,3 +462,17 @@ test("review: three alternatives are three choices, never one choice naming two"
   const [long] = extractQuestionItems("1. **Plan:** ship the full migration with backfill and rollback scripts, the partial migration that skips archived tenants entirely, or nothing?\n2. **Cache:** should we add Redis?");
   assert.ok(long.choices.every((c) => !c.includes(",")), JSON.stringify(long.choices));
 });
+
+test("review: a retry after a confirmed non-delivery is a new attempt", async (t) => {
+  const { sup, sent, q, items } = await itemsSupervisor(t);
+  const [a] = items();
+  sup.sendOwnerMessage = async (threadKey, text, opts) => { sent.push({ opts }); return { delivery: { status: "queued" } }; };
+  await sup.actCard(q.id, { op: "answer_items", items: [{ itemId: a.itemId, answer: "one" }] });
+  const firstKey = sent[0].opts.idempotencyKey;
+  sup.handoffs.get = (key) => (key === firstKey ? { status: "stale", detail: "approved handoff stale" } : null);
+  sup.reconcileItemHandoffs();
+  assert.equal(items().find((i) => i.itemId === a.itemId).state.status, "failed");
+  await sup.actCard(q.id, { op: "answer_items", items: [{ itemId: a.itemId, answer: "one" }] });
+  assert.equal(sent.length, 2);
+  assert.notEqual(sent[1].opts.idempotencyKey, firstKey, "the retry gets its own handoff identity");
+});
