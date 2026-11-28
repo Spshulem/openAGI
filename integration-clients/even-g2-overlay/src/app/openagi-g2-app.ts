@@ -11,7 +11,7 @@ import { LiveSpeech, SpeechStreamError, type SpeechModel, type SpeechCallbacks }
 import type { ConversationThread, HomeMode, OpenAGIStore } from '../openagi/store'
 import type { OpenAGIGlassesRenderer, LifelogHomeState } from '../ui/openagi-glasses-renderer'
 import type { OpenAGIPhoneCompanion } from '../ui/openagi-phone-companion'
-import { G2ProactiveClient, type InboxItem, type MainConsent, type SupervisorWalkthrough } from '../openagi/proactive'
+import { G2ProactiveClient, type AnswerResult, type InboxItem, type MainConsent, type SupervisorWalkthrough } from '../openagi/proactive'
 import type { SharedThreadMessage } from '../openagi/experience-client'
 import { G2VoiceSession, supervisorVoiceFocus, type VoiceCallbacks } from '../openagi/voice-session'
 
@@ -84,7 +84,29 @@ export class OpenAGIG2App {
   private lastPingedSupervisor: InboxItem | null = null
   private supervisorWalkthrough: SupervisorWalkthrough | null = null
   private clearNotice(): void { if (this.noticeTimer) clearTimeout(this.noticeTimer); this.noticeTimer = null; this.lastPingedSupervisor = null }
+  // The quiet display wakes only for a new actionable Supervisor item: not
+  // for one that was already there when it went quiet, or one seen before.
+  private wakesQuietDisplay(item?: InboxItem): boolean {
+    if (!item?.supervisor || this.quietSeen.has(this.walkthroughIdentity(item))) return false
+    return Boolean(item.cardId || item.questionId || item.options?.length || ['act-fleet-card', 'answer-fleet'].includes(item.action))
+  }
+  private quietSeen = new Set<string>()
+  private answerRequests = new Map<string, string>()
+  // The phone's answer buttons share the glasses' request ids and wording.
+  async answerQuestion(id: string, value: string): Promise<{ ok: boolean; detail: string }> {
+    const key = `${id}\u0000${value}`
+    const requestId = this.answerRequests.get(key) ?? crypto.randomUUID()
+    this.answerRequests.set(key, requestId)
+    const result = await this.proactive.answer(id, value, requestId)
+    if (!result.retry) this.answerRequests.delete(key)
+    const [title, body] = answerReport(value, result)
+    return { ok: result.ok, detail: `${title}. ${body}` }
+  }
   private showNotice(item: InboxItem): void {
+    if (this.displaySleeping) {
+      if (!this.wakesQuietDisplay(item)) return
+      this.quietSeen.add(this.walkthroughIdentity(item)); this.toggleDisplay()
+    }
     this.clearNotice()
     const isMergeNotice = item.cardKind === 'merge_ready' || item.cardKind === 'pr_ready'
     const isBlockedNotice = item.cardKind === 'blocker' || item.cardKind === 'blocked'
@@ -191,7 +213,9 @@ export class OpenAGIG2App {
   }
   private stopAudioWatch(): void { if (this.audioWatch) clearInterval(this.audioWatch); this.audioWatch = null }
   private async suspendForAudioGap(): Promise<void> {
-    const detail = 'No microphone audio for 10 seconds while the phone was locked. Even may have paused audio. Lifelog resumes on your next glasses gesture or when you unlock.'
+    // No background capture: Lifelog stays off (and says so) until the phone
+    // is unlocked or the glasses are used again.
+    const detail = 'No microphone audio for 10 seconds while the phone was locked. Even paused audio, so Lifelog is off. It resumes when you unlock or use the glasses.'
     this.memoryRequest++; this.cancelSpeechRecovery()
     await this.stopAmbient(detail)
     this.phone.activity?.(detail); this.setLifelog('waiting', detail)
@@ -294,7 +318,8 @@ export class OpenAGIG2App {
         if (this.mode === 'walkthrough') this.showSupervisorWalkthrough()
       },
     },
-    () => (this.mode === 'home' || (this.mode === 'ambient' && !this.ambientProcessing && Date.now() - this.lastAmbientSpeechAt > 15_000)) && !this.noticeTimer && !this.exited && !this.navigationBusy && !this.microphoneOpening && !this.displaySleeping && !this.requestController,
+    item => (this.mode === 'home' || (this.mode === 'ambient' && !this.ambientProcessing && Date.now() - this.lastAmbientSpeechAt > 15_000)) && !this.noticeTimer && !this.exited && !this.navigationBusy && !this.microphoneOpening && !this.requestController
+      && (!this.displaySleeping || this.wakesQuietDisplay(item)),
     item => this.showNotice(item))
   }
   openInbox(id?: string, supervisorOnly = false): void {
@@ -379,15 +404,30 @@ export class OpenAGIG2App {
     this.renderer.inbox?.(this.pages[this.page] ?? '', this.inboxIndex + 1, this.inboxItems.length, this.page + 1, this.pages.length)
   }
   private openLifelogControls(): void {
-    this.actionTarget = { id: '', title: 'Lifelog', summary: '', category: '', important: false, seen: true, action: '' }
+    this.actionTarget = this.lifelogControlsTarget()
     this.actionIndex = 0; this.mode = 'inbox-action'; this.showInboxAction()
   }
-  private inboxActions(): { label: string; op: 'talk' | 'dismiss' | 'snooze' | 'accept-task' | 'complete-task' | 'mark' | 'pause' | 'resume' | 'recent' | 'answer' | 'act-card'; value?: string; cardOp?: 'primary' | 'fix_ci' | 'defer' }[] {
+  private lifelogControlsTarget(): InboxItem {
+    const title = this.store.snapshot().recordingConsent ? 'Lifelog'
+      : 'Lifelog records speech near you and keeps the text on your main. Confirm everyone present agrees. Stays on until you stop it.'
+    return { id: '', title, summary: '', category: '', important: false, seen: true, action: '' }
+  }
+  private get lifelogControlsOpen(): boolean { return ['inbox-action', 'inbox-confirm'].includes(this.mode) && this.actionTarget !== null && !this.actionTarget.id }
+  // Consent can change from the phone while the controls are open: never
+  // leave a stale list (the old "Resume listening" over a live microphone).
+  private refreshLifelogControls(): void {
+    if (!this.lifelogControlsOpen) return
+    this.actionTarget = this.lifelogControlsTarget(); this.mode = 'inbox-action'
+    this.actionIndex = Math.max(0, Math.min(this.actionIndex, this.inboxActions().length - 1)); this.showInboxAction()
+  }
+  private inboxActions(): { label: string; op: 'talk' | 'dismiss' | 'snooze' | 'accept-task' | 'complete-task' | 'mark' | 'pause' | 'resume' | 'recent' | 'answer' | 'act-card' | 'consent' | 'stop'; value?: string; cardOp?: 'primary' | 'fix_ci' | 'defer' }[] {
     const item = this.actionTarget
     // An empty target is the Lifelog controls list (swipe down in Lifelog).
     if (item && !item.id) {
+      if (!this.store.snapshot().recordingConsent) return [{ label: 'Give recording consent', op: 'consent' }, { label: 'Recent answers', op: 'recent' }]
       return [...(this.proactive.capturing ? [{ label: 'Mark this moment', op: 'mark' as const }] : []),
         this.ambientRunning && !this.lifelogUserPaused ? { label: 'Pause listening', op: 'pause' as const } : { label: 'Resume listening', op: 'resume' as const },
+        { label: 'Stop Lifelog · withdraw consent', op: 'stop' },
         { label: 'Recent answers', op: 'recent' }]
     }
     const isMergeCard = item?.cardKind === 'merge_ready' || item?.cardKind === 'pr_ready'
@@ -425,6 +465,9 @@ export class OpenAGIG2App {
     if (action.op === 'talk') { this.voiceTarget = target.id ? { ...target } : null; this.showHome(); await this.startAsk(); return }
     if (action.op === 'mark') { await this.markMoment(); return }
     if (this.mode !== 'inbox-confirm') { this.mode = 'inbox-confirm'; this.showInboxAction(); return }
+    // Consent is given or withdrawn only on an explicit confirm.
+    if (action.op === 'consent') { this.showHome(); await this.configureRecordingConsent(true); return }
+    if (action.op === 'stop') { this.showHome(); await this.configureRecordingConsent(false); return }
     this.navigationBusy = true
     if (action.op === 'act-card') {
       try {
@@ -435,10 +478,24 @@ export class OpenAGIG2App {
       return
     }
     if (action.op === 'answer') {
+      const value = action.value ?? ''
+      // One request id per item and choice: a retry of the same tap is the
+      // same request, so the hub never delivers it twice.
+      const key = `${target.id}\u0000${value}`
+      const requestId = this.answerRequests.get(key) ?? crypto.randomUUID()
+      this.answerRequests.set(key, requestId)
       try {
-        const result = await this.proactive.answer(target.id, action.value ?? '')
+        const result = await this.proactive.answer(target.id, value, requestId)
         if (this.exited || !this.foregroundActive) return
-        this.mode = 'message'; this.renderer.message(result.ok ? 'Answered' : 'Not sent yet', result.ok ? `${action.value}. ${result.detail}` : `${result.detail || 'The question stays open.'} Try again later.`)
+        if (!result.retry) this.answerRequests.delete(key)
+        const [title, body] = answerReport(value, result)
+        if (result.retry) {
+          // Keep the item and the chosen answer on screen: tap confirms again.
+          this.mode = 'inbox-confirm'; this.showInboxAction(); this.flash(title, body)
+          this.phone.set(title, body)
+          return
+        }
+        this.mode = 'message'; this.renderer.message(title, body); this.phone.set(title, body)
       } finally { this.navigationBusy = false }
       return
     }
@@ -495,6 +552,7 @@ export class OpenAGIG2App {
       return
     }
     if (this.homeMode === 'lifelog') { this.lifelogFailures = 0; await this.startLifelog() }
+    this.refreshLifelogControls()
   }
   async pauseLifelog(): Promise<void> {
     if (this.homeMode !== 'lifelog') return
@@ -540,7 +598,9 @@ export class OpenAGIG2App {
   private setLifelog(state: LifelogHomeState, detail = ''): void {
     this.lifelogState = state; this.lifelogDetail = detail
     this.phone.lifelogState?.(state, detail)
-    if (this.mode === 'home' && this.homeMode === 'lifelog' && !this.noticeTimer && !this.exited && this.store.snapshot().nodeToken) this.renderHome()
+    if (this.exited || !this.store.snapshot().nodeToken) return
+    if (this.mode === 'home' && this.homeMode === 'lifelog' && !this.noticeTimer) this.renderHome()
+    else this.refreshLifelogControls()
   }
   private kickLifelog(delay = 400): void {
     if (this.exited || this.homeMode !== 'lifelog' || this.lifelogUserPaused) return
@@ -755,7 +815,9 @@ export class OpenAGIG2App {
   scrollUp(): void { this.movePage(-1) }
   scrollDown(): void { this.movePage(1) }
   private movePage(direction: number): void {
-    if (this.exited || this.displaySleeping) return
+    if (this.exited) return
+    // Quiet display: any swipe wakes it; swipe up also opens the inbox to browse.
+    if (this.displaySleeping) { this.toggleDisplay(); if (direction < 0 && ['home', 'ambient'].includes(this.mode)) this.openInbox(undefined, this.homeMode === 'supervisor'); return }
     if (this.navigationBusy) { this.flash('One moment', 'Finishing the last action…'); return }
     this.clearNotice()
     if (this.mode === 'cue') { this.page = Math.max(0, Math.min(this.pages.length - 1, this.page + direction)); this.showCuePage() }
@@ -771,6 +833,7 @@ export class OpenAGIG2App {
       this.renderActiveProgress?.()
     }
     else if (this.mode === 'answer') this.showAnswer(Math.max(0, Math.min(this.pages.length - 1, this.page + direction)))
+    else if (this.mode === 'status' && direction > 0 && this.page >= this.pages.length - 1) { this.showHome(); this.toggleDisplay() }
     else if (this.mode === 'status') { this.page = Math.max(0, Math.min(this.pages.length - 1, this.page + direction)); this.renderer.fleetStatus(this.pages[this.page] ?? '', this.page, this.pages.length) }
     else if (this.mode === 'home' || this.mode === 'ambient') {
       // Swipe up: Inbox. Swipe down: Recent (Talk), controls (Lifelog) or thread status (Supervisor).
@@ -847,6 +910,7 @@ export class OpenAGIG2App {
   }
   toggleDisplay(): void {
     if (this.exited) return
+    if (!this.displaySleeping) { this.clearNotice(); this.quietSeen = new Set([...this.quietSeen, ...this.proactive.items.map(item => this.walkthroughIdentity(item))].slice(-500)) }
     this.displaySleeping = !this.displaySleeping
     this.renderer.sleep?.(this.displaySleeping)
     this.phone.displaySleeping?.(this.displaySleeping)
@@ -1105,11 +1169,33 @@ export class OpenAGIG2App {
     const text = 'Voice is off on your hub. Set OPENAGI_VOICE=1.'
     this.renderer.message('Supervisor voice unavailable', text); this.phone.set('Supervisor voice unavailable', text)
   }
+  // A saved earlier question blocks a new one only while main is still
+  // running it. Finished, cancelled, unconfirmed or unknown requests are
+  // settled (kept in Recent) instead of leaving a dead end.
+  private async settleSavedRequest(): Promise<boolean> {
+    let settled: Awaited<ReturnType<NonNullable<OpenAGIApiClient['settlePending']>>> | null
+    try { settled = await this.api.settlePending?.(AbortSignal.timeout(6000)) ?? null } catch { settled = null }
+    if (!settled) {
+      this.phone.pendingQuestion?.('Your hub could not be reached to check your saved question. It will not be sent twice.')
+      this.flash('Saved question waiting', 'Hub not reached to check it. Check it on the phone, or try again.'); return false
+    }
+    if (settled.state === 'working') {
+      this.phone.pendingQuestion?.('Your earlier question is still running on main. Wait for its answer, or cancel it here.')
+      this.flash('Earlier question still running', 'Wait for its answer, or cancel it on the phone.'); return false
+    }
+    const thread = settled.thread ?? 'agent'
+    if (settled.result) await this.store.remember(settled.text ?? settled.result.question, settled.result.reply, thread).catch(() => undefined)
+    else if (settled.unconfirmed && settled.text) await this.store.remember(settled.text, 'Not confirmed by main. Check History before asking it again.', thread).catch(() => undefined)
+    this.phone.pendingQuestion?.(null); this.phone.history?.(this.store.snapshot().history)
+    return true
+  }
   private async beginAsk(): Promise<void> {
     // A lifelog microphone that is opening finishes first, then hands over.
     if (this.lifelogStart) await this.lifelogStart.catch(() => undefined)
     const state = this.store.snapshot()
-    if (state.pendingRequest) { this.phone.pendingQuestion?.('Check your saved question before asking another. Reconnecting will not submit it twice.'); this.flash('Saved question waiting', 'Check it on the phone before asking again.'); return }
+    // Supervisor voice never uses the saved-request slot, so an earlier
+    // question (or a decision on screen) must not block push-to-talk there.
+    if (state.pendingRequest && this.homeMode !== 'supervisor' && !await this.settleSavedRequest()) return
     if (this.mode !== 'review' && state.savedDraft) { this.reviewDraft(state.savedDraft, 'speech'); return }
     if (this.exited) return
     if (this.navigationBusy || this.microphoneOpening || this.requestController) { this.flash('Busy', 'Finish the current question first.'); return }
@@ -1671,4 +1757,20 @@ function createNodeToken(): string {
   let binary = ''
   for (const byte of bytes) binary += String.fromCharCode(byte)
   return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
+}
+
+// What happened to an answer tap, in plain words, with the next step.
+export function answerReport(value: string, result: AnswerResult): [string, string] {
+  const said = `"${value}"`
+  switch (result.outcome) {
+    case 'delivered': return ['Answered', `${said} was delivered${result.detail ? ` (${result.detail.replace(/[.\s]+$/, '')})` : ' to the agent'}.`]
+    case 'queued': return ['Answer queued', `${said} will send when the agent's thread is free. Don't answer again.`]
+    case 'ambiguous': return ['Delivery not confirmed', `${said} may have reached the agent. Check the Supervisor chat on your phone before answering again.`]
+    case 'closed': return ['Already closed', 'This question was answered or closed elsewhere.']
+    case 'unconfirmed': return ['Not confirmed', `${said} may be queued behind the agent's messages. Check the Supervisor chat on your phone before answering again.`]
+    case 'unreachable': return result.retry
+      ? ['Hub not reached', `${said} is kept. Tap: try again (it will not send twice). Or answer on your phone.`]
+      : ['Hub not reached', `${said} may not have arrived. Check the Supervisor chat on your phone before answering again.`]
+    default: return ['Not sent', `${result.detail || 'Nothing was sent.'} ${said} is kept. Tap: try again. Or answer on your phone.`]
+  }
 }
