@@ -50,9 +50,9 @@ function sourceAgent(failedAt) {
   };
 }
 
-function sourceEntries(failedAt) {
+function sourceEntries(failedAt, ownerText = "Ship the unified Bob chat.") {
   return [
-    { timestamp: new Date(Date.parse(failedAt) - MIN).toISOString(), item: { type: "user_message", text: "Ship the unified Bob chat." } },
+    { timestamp: new Date(Date.parse(failedAt) - MIN).toISOString(), item: { type: "user_message", text: ownerText } },
     { timestamp: failedAt, item: { type: "assistant_message", text: "[System Error] You've hit your usage limit." } }
   ];
 }
@@ -201,7 +201,7 @@ test("a second failover after a restart reuses the first continuation, even slee
   nowMs = Date.parse("2026-11-24T14:59:00.000Z");
   const secondFailure = "2026-11-24T14:58:30.000Z";
   source = sourceAgent(secondFailure);
-  entries = sourceEntries(secondFailure);
+  entries = sourceEntries(secondFailure, "Only process tenant 42 from now on.");
   const delivered = [];
   const second = supervisor(dir, { now: () => nowMs, threads: () => [localThread(source, entries), localThread(continuation)], factory: host.factory, delivered });
   await second._tick("timer");
@@ -215,6 +215,8 @@ test("a second failover after a restart reuses the first continuation, even slee
   assert.equal(queued.length, 1, "a handoff note is queued for the continuation");
   assert.equal(queued[0].source, "provider-failover");
   assert.match(queued[0].message, /^\[OpenAGI supervisor\]/);
+  assert.match(queued[0].message, /Owner: Only process tenant 42 from now on\./, "the owner's new instruction travels with the note");
+  assert.doesNotMatch(queued[0].message, /hit your usage limit\.\n/, "the provider error itself is not forwarded as news");
   assert.ok(second.store.mutedUntil(SOURCE_KEY), "the source is muted again");
 
   // The next scans deliver the note once (it wakes the sleeping chat), and
@@ -289,7 +291,7 @@ test("an ambiguous lookup never creates a session: list error, partial list, unr
     await sup._tick("timer");
 
     assert.equal(host.created.length, 0, `${scenario.name}: nothing created`);
-    const held = sup.store.openQuestions().filter((q) => q.dedupeKey === `failover-blocked:${SOURCE_KEY}`);
+    const held = sup.store.openQuestions().filter((q) => String(q.dedupeKey).startsWith(`failover-blocked:${SOURCE_KEY}:`));
     assert.equal(held.length, 1, `${scenario.name}: one owner-visible question`);
     assert.equal(held[0].kind, "stuck");
     assert.match(held[0].body, /will not create one/);
@@ -315,7 +317,7 @@ test("an unconfirmed earlier create never creates another, across a restart, unt
   await second._tick("timer");
   assert.equal(healthy.created.length, 0, "an unconfirmed create is never repeated on its own");
   assert.equal(second.store.failoverIntent(SOURCE_KEY)?.status, "pending", "the attempt was recorded before Paseo was asked");
-  const held = second.store.openQuestions().find((q) => q.dedupeKey === `failover-blocked:${SOURCE_KEY}`);
+  const held = second.store.openQuestions().find((q) => String(q.dedupeKey).startsWith(`failover-blocked:${SOURCE_KEY}:`));
   assert.ok(held, "the owner is asked");
   assert.match(held.body, /never confirmed/);
 
@@ -328,6 +330,56 @@ test("an unconfirmed earlier create never creates another, across a restart, unt
   nowMs += 6 * MIN;
   await second._tick("timer");
   assert.equal(healthy.created.length, 1);
+});
+
+test("an approved create that also goes unconfirmed asks the owner again", async (t) => {
+  const dir = tempDir(t);
+  const failure = "2026-11-24T02:56:17.661Z";
+  let nowMs = Date.parse("2026-11-24T02:57:00.000Z");
+  const source = sourceAgent(failure);
+  const host = paseoHost({ agents: () => [source], createFails: true });
+  const sup = supervisor(dir, { now: () => nowMs, threads: () => [localThread(source, sourceEntries(failure))], factory: host.factory });
+  await sup._tick("timer");
+  nowMs += 6 * MIN;
+  await sup._tick("timer");
+  const first = sup.store.openQuestions().find((q) => String(q.dedupeKey).startsWith(`failover-blocked:${SOURCE_KEY}:`));
+  assert.ok(first);
+  await sup.answerQuestion(first.id, "keep going");
+  nowMs += 6 * MIN;
+  await sup._tick("timer");
+  assert.equal(host.created.length, 2, "the approved create was tried, and timed out too");
+  nowMs += 6 * MIN;
+  await sup._tick("timer");
+  assert.equal(host.created.length, 2, "still no third create on its own");
+  const again = sup.store.openQuestions().filter((q) => String(q.dedupeKey).startsWith(`failover-blocked:${SOURCE_KEY}:`));
+  assert.equal(again.length, 1, "a new hold question, not suppressed as the answered one");
+  assert.notEqual(again[0].id, first.id);
+});
+
+test("a muted continuation is reused but gets no automatic note, and a waiting note holds while it is muted", async (t) => {
+  const dir = tempDir(t);
+  const failure = "2026-11-24T14:58:30.000Z";
+  const nowMs = Date.parse("2026-11-24T14:59:00.000Z");
+  const continuation = continuationAgent("idle");
+  const source = sourceAgent(failure);
+  const host = paseoHost({ agents: () => [source, continuation] });
+  const delivered = [];
+  const sup = supervisor(dir, { now: () => nowMs, threads: () => [localThread(source, sourceEntries(failure))], factory: host.factory, delivered });
+  sup.store.recordProviderFailover(SOURCE_KEY, { newKey: CONTINUATION_KEY, failureSig: "02:57-failure" });
+  sup.store.mute(CONTINUATION_KEY, nowMs + 24 * HOUR);
+  await sup._tick("timer");
+  assert.equal(host.created.length, 0);
+  assert.equal(sup.store.providerFailoverFor(SOURCE_KEY)?.newKey, CONTINUATION_KEY);
+  assert.equal(sup.store.queuedOwnerMessages(CONTINUATION_KEY).length, 0, "no automatic work for a muted chat");
+
+  // A note queued before the mute waits until the mute ends.
+  sup.store.enqueueOwnerMessage({ threadKey: CONTINUATION_KEY, message: "[OpenAGI supervisor] handoff", source: "provider-failover", idempotencyKey: "failover:test" });
+  const byKey = new Map([[CONTINUATION_KEY, localThread(continuation)]]);
+  await sup.drainQueuedOwnerMessages({ byKey, started: nowMs });
+  assert.equal(delivered.filter((d) => d.thread?.key === CONTINUATION_KEY).length, 0);
+  sup.store.unmute(CONTINUATION_KEY);
+  await sup.drainQueuedOwnerMessages({ byKey, started: nowMs });
+  assert.equal(delivered.filter((d) => d.thread?.key === CONTINUATION_KEY).length, 1);
 });
 
 function goalThread({ lastAgentAt, lastAgentText }) {
@@ -409,6 +461,40 @@ test("the same goal continuation goes out at most twice while the goal's evidenc
   nowMs += 15 * MIN;
   await sup._tick("timer");
   assert.equal(delivered.filter((d) => d.playbook === "goal-continuation").length, 3);
+});
+
+test("a continuation whose background delivery never reached the agent does not spend its budget", async (t) => {
+  const dir = tempDir(t);
+  let nowMs = Date.parse("2026-11-24T03:20:00.000Z");
+  let thread = goalThread({ lastAgentAt: "2026-11-24T03:00:00.000Z", lastAgentText: "Working on the report." });
+  const sends = [];
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    runtime: { events: { emit() {} } },
+    config: { enabled: true, mode: "auto", paseo: { enabled: true, only: true }, review: { enabled: false }, decisions: { enabled: false }, limits: { maxNudgesWithoutProgress: 10 } },
+    deps: {
+      now: () => nowMs,
+      listPaseoThreads: async () => [thread],
+      fetchPrStates: async () => new Map(),
+      executor: {
+        // Accepted for a background route, then confirmed never delivered.
+        deliver: async (args) => { sends.push(args); return { status: "sent", route: args.route, detail: "started", done: Promise.resolve(false) }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  sup.diagnoseTick = async () => {};
+  sup.knownThreads.set(thread.key, thread);
+  sup.trackWork({ project: "buildbetter", goal: "Verify the AppFolio report", doneCriteria: "Zero gaps", threadKey: thread.key, permittedNudges: "resume_owner" });
+  for (let i = 0; i < 4; i += 1) {
+    await sup._tick("timer");
+    await new Promise((resolve) => setImmediate(resolve));
+    nowMs += 15 * MIN;
+    thread = goalThread({ lastAgentAt: new Date(nowMs - 3 * MIN).toISOString(), lastAgentText: "Still checking." });
+  }
+  assert.equal(sends.filter((d) => d.playbook === "goal-continuation").length, 4, "undelivered sends are retried");
+  assert.equal(sup.store.openQuestions().filter((q) => String(q.dedupeKey).startsWith("goal-stalled:")).length, 0, "no stalled question for sends that never arrived");
 });
 
 test("the owner's keep going on a stalled continuation allows a new round that asks again at its cap", async (t) => {

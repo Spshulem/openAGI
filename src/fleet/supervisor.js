@@ -41,7 +41,7 @@ import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISION
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
 import { buildBugDispatchMessage, collectArchiveThreads, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
-import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
+import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
 // How long an unconfirmed handoff is still checked for a late-starting turn.
 const HANDOFF_SETTLE_MS = 24 * 60 * 60 * 1000;
@@ -690,6 +690,24 @@ function continuationEvidence(activeGoal, itemPr, { prUnreadable = false, previo
     ...(ownerTurn !== undefined ? { ownerTurnAt: laterIso(prev?.ownerTurnAt ?? null, ownerTurn) } : {})
   };
   return { evidence, key: shortHash(JSON.stringify(evidence)) };
+}
+
+// What the original chat said after its work moved to a continuation: the
+// owner's messages (and the replies around them) newer than that move,
+// newest last, bounded. Supervisor messages and provider errors are left
+// out. Without a known move time nothing is claimed as news.
+function failoverNewsSince(thread, sinceIso) {
+  const sinceMs = Date.parse(sinceIso ?? "") || 0;
+  if (!sinceMs) return [];
+  const rows = (Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [])
+    .filter((m) => m && ["user", "assistant"].includes(m.role) && (Date.parse(m.at ?? "") || 0) > sinceMs)
+    .filter((m) => !/^\[System Error\]/i.test(String(m.text ?? "").trim()) && !providerLimitNotice(m.text))
+    .filter((m) => !String(m.text ?? "").startsWith(SUPERVISOR_PREFIX));
+  const ownerAt = Date.parse(thread?.lastUserAt ?? "") || 0;
+  if (thread?.lastUserText && ownerAt > sinceMs && !rows.some((m) => m.role === "user" && m.text === thread.lastUserText)) {
+    rows.push({ role: "user", text: thread.lastUserText, at: thread.lastUserAt });
+  }
+  return rows.slice(-6).map((m) => `${m.role === "user" ? "Owner" : "Assistant (original chat)"}: ${clampText(redactSecrets(stripAgentInternalMarkup(String(m.text ?? ""))), 700)}`);
 }
 
 // Sends of one budget at this evidence (0 when the evidence moved on).
@@ -3371,6 +3389,9 @@ export class FleetSupervisor {
         ?? this.knownThreads.get(effectiveKey)
         ?? this.syntheticPaseoThread(effectiveKey, null);
       if (!thread) continue;
+      // A Supervisor handoff note (not the owner's words) waits while its
+      // target is muted, like any automatic nudge.
+      if (entry.source === "provider-failover" && (this.store.mutedUntil(effectiveKey) || this.store.mutedUntil(thread.key))) continue;
       const approvalKeys = [...new Set([entry.idempotencyKey, ...(Array.isArray(entry.idempotencyKeys) ? entry.idempotencyKeys : [])].filter(Boolean))];
       if (thread.archived) {
         this.store.removeQueuedOwnerMessage(entry.id);
@@ -4423,6 +4444,9 @@ export class FleetSupervisor {
       ? Math.min(72, Math.max(1, Math.ceil((resetMs - nowMs) / (60 * MIN))))
       : 12;
     const failureSig = sig ?? failoverSignature(sourceThread);
+    // When the work last moved to this continuation: what the original chat
+    // said after that is news the continuation has not seen.
+    const previousLink = this.store.providerFailoverFor(cleanKey);
     this.store.markCompletionReviewed(cleanKey, nowMs);
     this.store.mute(cleanKey, nowMs + muteHours * 60 * MIN);
     this.store.recordProviderFailover(cleanKey, { newKey, failureSig });
@@ -4436,12 +4460,24 @@ export class FleetSupervisor {
       }
     }
     let queued = null;
-    if (queueNote) {
+    // A continuation the owner muted gets no automatic work: the reuse
+    // still stands, but no note is queued for it.
+    const continuationMuted = Boolean(this.store.mutedUntil(newKey));
+    if (queueNote && !continuationMuted) {
       const label = clampText(redactSecrets(sourceThread.title || cleanKey), 72);
       const why = clampText(redactSecrets(String(reason || sourceThread.error?.text || "a provider limit")), 140);
+      const since = previousLink?.newKey === newKey ? previousLink.at : null;
+      const news = failoverNewsSince(sourceThread, since);
+      const message = [
+        `${SUPERVISOR_PREFIX} The original chat "${label}" (${cleanKey}) hit ${why} again. You already continue its work here: do not start a second copy of it.`,
+        news.length
+          ? `It got these messages after the work moved to you; they may change what to do, so read them first and follow the newest owner instruction:\n${news.join("\n")}`
+          : "Nothing new was said there since the work moved to you: keep going from where you are.",
+        "The same red lines hold (no merges, production deploys, external customer messages or spend without the owner)."
+      ].join("\n\n");
       queued = this.store.enqueueOwnerMessage({
         threadKey: newKey,
-        message: `${SUPERVISOR_PREFIX} The original chat "${label}" (${cleanKey}) hit ${why} again. You already continue its work here: keep going from where you are, and do not start a second copy of it. The same red lines hold (no merges, production deploys, external customer messages or spend without the owner).`,
+        message,
         source: "provider-failover",
         idempotencyKey: `failover:${cleanKey}:${failureSig}`
       });
@@ -4456,7 +4492,7 @@ export class FleetSupervisor {
         `Adopted existing continuation "${title || sourceThread.title || cleanKey}" (${provider || "alternate"}, ${state}) instead of duplicating ${cleanKey}${exhaustedProvider ? ` (${exhaustedProvider} blocked)` : ""}`,
         240
       ),
-      detail: clampText(`Continued from ${cleanKey} in ${newKey} (${via})${queued ? `; handoff note queued${state === "busy" ? " behind its turn" : ""}` : ""}`, 240)
+      detail: clampText(`Continued from ${cleanKey} in ${newKey} (${via})${queued ? `; handoff note queued${state === "busy" ? " behind its turn" : ""}` : ""}${queueNote && continuationMuted ? "; no note: the continuation is muted" : ""}`, 240)
     });
     this.emitFleet("provider-failover");
     return { reassignedGoalIds, queued, actionId: action?.id ?? null };
@@ -4475,7 +4511,7 @@ export class FleetSupervisor {
       playbook: null,
       question: {
         kind: "stuck",
-        dedupeKey: `failover-blocked:${sourceThread.key}`,
+        dedupeKey: `failover-blocked:${sourceThread.key}:${this.store.failoverHoldRound(sourceThread.key)}`,
         threadKey: sourceThread.key,
         prRef: sourceThread.prRefs?.[0] ?? null,
         title: `${label}: provider failover held`,
@@ -4550,7 +4586,7 @@ export class FleetSupervisor {
     // or stopped on its own limit: reused, never duplicated.
     const owned = linked ?? await this.linkedFailoverContinuation(cleanKey);
     // A hold the owner was already asked about is not journaled every scan.
-    const heldBefore = this.store.openQuestions().some((q) => q.dedupeKey === `failover-blocked:${cleanKey}`);
+    const heldBefore = this.store.openQuestions().some((q) => q.dedupeKey === `failover-blocked:${cleanKey}:${this.store.failoverHoldRound(cleanKey)}`);
     if (owned.status === "blocked") {
       if (!heldBefore) this.store.recordAction({ kind: "nudge", playbook: "provider-failover", threadKey: cleanKey, route: "paseo-create", status: "blocked", reason: clampText(`Failover held: ${owned.detail}`, 240) });
       return { ok: false, status: "blocked", ambiguous: true, detail: `Not creating a continuation: ${owned.detail}.` };
@@ -5541,6 +5577,10 @@ export class FleetSupervisor {
         // A held failover may create one continuation now.
         if (String(question.dedupeKey ?? "").startsWith("failover-blocked:")) this.store.setFailoverIntent(key, { status: "owner-approved" });
       }
+      // Any answer to a held failover closes its round: the next hold (an
+      // approved create that also went unconfirmed, a hold after a mute)
+      // is a new question, not the answered one.
+      if (String(question.dedupeKey ?? "").startsWith("failover-blocked:")) this.store.bumpFailoverHoldRound(key);
       if (question.kind === "deliver") this.store.ackUndelivered(key);
       if ((question.kind === "stuck" && answer === "stop") || (question.kind === "open" && answer === "skip")) {
         this.store.mute(key, this.now() + MUTE_MS);
@@ -5604,7 +5644,13 @@ export class FleetSupervisor {
     if (status === "sent" && delivery.done) {
       const entry = recorded?.nudges.at(-1) ?? null;
       const sent = entry ? { at: entry.at, messageHash: entry.messageHash } : null;
-      delivery.done.then((reached) => { if (!reached) this.store.undoAttempt(action.threadKey, sent); }).catch(() => { /* best-effort */ });
+      const budget = action.budget?.key ? action.budget : null;
+      delivery.done.then((reached) => {
+        if (reached) return;
+        this.store.undoAttempt(action.threadKey, sent);
+        // Confirmed never delivered: not a repeat of the continuation.
+        if (budget) this.store.refundContinuationSend(budget.key, budget.evidenceKey);
+      }).catch(() => { /* best-effort */ });
     }
   }
 

@@ -103,6 +103,7 @@ function emptyState() {
     surfacedDecisions: {},
     providerFailovers: {},
     failoverIntents: {},
+    failoverHoldRounds: {},
     continuationBudgets: {},
     contextRequestLog: {}
   };
@@ -1593,6 +1594,7 @@ export class FleetStore {
         : seedSurfacedDecisionsFromExisting(raw.questions, raw.supervisorChatNotices, this.now()),
       providerFailovers: isObject(raw.providerFailovers) ? raw.providerFailovers : {},
       failoverIntents: isObject(raw.failoverIntents) ? raw.failoverIntents : {},
+      failoverHoldRounds: isObject(raw.failoverHoldRounds) ? raw.failoverHoldRounds : {},
       continuationBudgets: isObject(raw.continuationBudgets) ? raw.continuationBudgets : {},
       contextRequestLog: isObject(raw.contextRequestLog) ? raw.contextRequestLog : {}
     };
@@ -2132,6 +2134,27 @@ export class FleetStore {
     return true;
   }
 
+  // Which "provider failover held" question a source is on. It moves on
+  // each time the owner answers one, so a later hold (an approved create
+  // that also went unconfirmed, a hold after a mute) asks again instead of
+  // being suppressed as the answered one.
+  failoverHoldRound(oldKey) {
+    return Number(this.state.failoverHoldRounds?.[String(oldKey ?? "")]) || 0;
+  }
+
+  bumpFailoverHoldRound(oldKey) {
+    const key = String(oldKey ?? "").trim();
+    if (!key) return 0;
+    this.state.failoverHoldRounds ??= {};
+    const next = (Number(this.state.failoverHoldRounds[key]) || 0) + 1;
+    delete this.state.failoverHoldRounds[key];
+    this.state.failoverHoldRounds[key] = next;
+    const keys = Object.keys(this.state.failoverHoldRounds);
+    if (keys.length > 300) delete this.state.failoverHoldRounds[keys[0]];
+    this._save();
+    return next;
+  }
+
   // How often one automatic message (a goal continuation, a precedent
   // directive: key = thread|playbook-or-goal|messageHash) was sent while the
   // evidence it is about stayed the same. Separate from the nudge ledger's
@@ -2163,6 +2186,16 @@ export class FleetStore {
     this.state.continuationBudgets[cleanKey] = entry;
     const keys = Object.keys(this.state.continuationBudgets);
     if (keys.length > 500) for (const old of keys.slice(0, keys.length - 500)) delete this.state.continuationBudgets[old];
+    this._save();
+    return structuredClone(entry);
+  }
+
+  // A counted send whose background delivery confirmed it never reached
+  // the agent gives its count back (only while the evidence is the same).
+  refundContinuationSend(key, evidenceKey) {
+    const entry = this.state.continuationBudgets?.[String(key ?? "")];
+    if (!isObject(entry) || entry.evidenceKey !== evidenceKey || !(Number(entry.sends) > 0)) return null;
+    entry.sends = Number(entry.sends) - 1;
     this._save();
     return structuredClone(entry);
   }
