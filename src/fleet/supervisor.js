@@ -605,7 +605,7 @@ function agentReportedGoalComplete(thread) {
   return !indicatesRemaining;
 }
 
-function findExistingFailoverContinuation(sourceThread, items = []) {
+function findExistingFailoverContinuation(sourceThread, items = [], ancestors = new Set()) {
   const serverId = sourceThread?.meta?.serverId;
   const cwd = String(sourceThread?.meta?.paseoCwd ?? "").trim();
   const sourceProvider = String(sourceThread?.meta?.provider ?? "").trim().toLowerCase().split("/")[0];
@@ -616,6 +616,8 @@ function findExistingFailoverContinuation(sourceThread, items = []) {
   for (const entry of items) {
     const cand = entry?.thread;
     if (!cand || cand.key === sourceThread.key || cand.kind !== "paseo" || cand.archived) continue;
+    // A session that handed its work to this one is never its continuation.
+    if (ancestors.has(cand.key)) continue;
     if (cand.agentStatus === "error" || cand.error) continue;
     if (cand.meta?.serverId !== serverId) continue;
     if (String(cand.meta?.paseoCwd ?? "").trim() !== cwd) continue;
@@ -708,6 +710,16 @@ function failoverNewsSince(thread, sinceIso) {
     rows.push({ role: "user", text: thread.lastUserText, at: thread.lastUserAt });
   }
   return rows.slice(-6).map((m) => `${m.role === "user" ? "Owner" : "Assistant (original chat)"}: ${clampText(redactSecrets(stripAgentInternalMarkup(String(m.text ?? ""))), 700)}`);
+}
+
+// A send that reached Paseo but whose turn was not confirmed: blocked, yet
+// possibly delivered (a late turn start settles it later). It counts toward
+// a repeat cap; a send refused before dispatch (chat busy or changed, host
+// down) does not.
+function dispatchedUnconfirmed(delivery) {
+  if (delivery?.status === "sent") return false;
+  if (delivery?.unconfirmed === true) return true;
+  return /\bmessage accepted\b|turn start unconfirmed|turn confirmation timed out|delivery unavailable or uncertain; no provider fallback/i.test(String(delivery?.detail ?? ""));
 }
 
 // Sends of one budget at this evidence (0 when the evidence moved on).
@@ -4389,7 +4401,11 @@ export class FleetSupervisor {
     const approved = intent?.status === "owner-approved";
     const unconfirmed = intent?.status === "pending";
     const link = this.store.providerFailoverFor(sourceKey);
-    const parsed = link?.newKey && link.newKey !== sourceKey ? parsePaseoThreadKey(link.newKey) : null;
+    // A link back to a session that handed its work to this one (a cycle)
+    // is not a continuation.
+    const parsed = link?.newKey && link.newKey !== sourceKey && !this.store.failoverAncestors(sourceKey).has(link.newKey)
+      ? parsePaseoThreadKey(link.newKey)
+      : null;
     if (!parsed) return { status: "none", approved, unconfirmed };
     const read = await (this.deps.readPaseoAgent ?? readPaseoAgent)({
       config: this.config,
@@ -4629,6 +4645,7 @@ export class FleetSupervisor {
         // An earlier create whose answer never came back may have made a
         // session: only adopt one, unless the owner said create.
         allowCreate: !owned.unconfirmed || owned.approved === true,
+        excludeAgentIds: [...this.store.failoverAncestors(cleanKey)].map((key) => parsePaseoThreadKey(key)?.agentId).filter(Boolean),
         ownerApproved: owned.approved === true,
         beforeCreate: () => {
           createAttempted = true;
@@ -5637,7 +5654,7 @@ export class FleetSupervisor {
     // A repeat-capped message (goal continuation, precedent) counts every
     // send that reached Paseo, confirmed or not: an unconfirmed one may
     // still have arrived, so it is never a free retry.
-    if (action.budget?.key && status === "sent") this.store.noteContinuationSent(action.budget.key, action.budget);
+    if (action.budget?.key && (status === "sent" || dispatchedUnconfirmed(delivery))) this.store.noteContinuationSent(action.budget.key, action.budget);
     // A counted nudge whose background child never reached the agent gives
     // back that one attempt, and its entry (with its message hash) is failed.
     // Owner answers and escalations counted none.
@@ -6553,7 +6570,7 @@ export class FleetSupervisor {
         // If a live continuation session on an alternate provider already exists
         // in this scan (e.g. from another host or before a state reset), adopt it
         // instead of creating a duplicate "Continue ..." session.
-        const existingContinuation = findExistingFailoverContinuation(thread, items);
+        const existingContinuation = findExistingFailoverContinuation(thread, items, store.failoverAncestors(thread.key));
         if (existingContinuation) {
           this.adoptFailoverContinuation(thread, {
             newKey: existingContinuation.key,

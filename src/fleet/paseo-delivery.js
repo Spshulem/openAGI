@@ -401,7 +401,8 @@ async function listAllPaseoAgents(api, signal) {
 // one even though the list could not be read in full. beforeCreate runs
 // (and is awaited) right before Paseo is asked to create the session, so
 // the caller can record the attempt durably first; if it throws, nothing
-// is created.
+// is created. excludeAgentIds: sessions that must not be adopted (the
+// source's own failover ancestors).
 export async function failoverPaseoSessionProvider({
   config,
   thread,
@@ -412,7 +413,8 @@ export async function failoverPaseoSessionProvider({
   permissionMode = "bypass",
   allowCreate = true,
   ownerApproved = false,
-  beforeCreate = null
+  beforeCreate = null,
+  excludeAgentIds = []
 } = {}) {
   if (!config?.paseo?.enabled || thread?.kind !== "paseo") {
     return { ok: false, detail: "Paseo is not enabled for this thread." };
@@ -505,8 +507,10 @@ export async function failoverPaseoSessionProvider({
     const errorAtMs = Date.parse(thread?.error?.at ?? thread?.lastAgentAt ?? "") || 0;
     const sourceCreatedMs = Date.parse(agent?.createdAt ?? "") || 0;
     const minCreatedMs = errorAtMs > 0 ? errorAtMs - 5 * 60_000 : sourceCreatedMs;
+    // Sessions that handed their work to this one are never its continuation.
+    const excluded = new Set((Array.isArray(excludeAgentIds) ? excludeAgentIds : []).map(String));
     const existing = existingEntries.find((cand) => {
-      if (!cand?.id || cand.id === agentId || cand.archivedAt) return false;
+      if (!cand?.id || cand.id === agentId || cand.archivedAt || excluded.has(String(cand.id))) return false;
       if (String(cand.cwd ?? "").trim() !== cwd) return false;
       const candProv = String(cand.provider ?? "").trim().toLowerCase().split("/")[0];
       if (!candProv || candProv === exhaustedProvider) return false;

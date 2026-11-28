@@ -567,3 +567,68 @@ test("a precedent directive goes out once per owner turn even when Paseo's lastU
   await sup._tick("timer");
   assert.equal(precedent().length, 2);
 });
+
+test("a continuation that fails too is never handed back to the session it continued", async (t) => {
+  const dir = tempDir(t);
+  // A (codex) was created minutes ago and fails; its continuation B (claude)
+  // fails within five minutes of A's creation, so A matches B's lookup
+  // window, title, cwd and alternate provider.
+  const aFailedAt = "2026-11-24T03:01:00.000Z";
+  let nowMs = Date.parse("2026-11-24T03:01:30.000Z");
+  const a = { ...sourceAgent(aFailedAt), createdAt: "2026-11-24T02:59:00.000Z" };
+  const agents = [a];
+  const host = paseoHost({ agents: () => agents });
+  let threads = [localThread(a, sourceEntries(aFailedAt))];
+  const sup = supervisor(dir, { now: () => nowMs, threads: () => threads, factory: host.factory });
+  await sup._tick("timer");
+  assert.equal(host.created.length, 1);
+  const bKey = `paseo:${SERVER}.new-continuation-1`;
+  assert.equal(sup.store.providerFailoverFor(SOURCE_KEY)?.newKey, bKey);
+
+  const bFailedAt = "2026-11-24T03:02:30.000Z";
+  nowMs = Date.parse("2026-11-24T03:03:00.000Z");
+  const b = { id: "new-continuation-1", title: a.title, status: "error", provider: "claude", model: "claude-opus-5-5", cwd: a.cwd, createdAt: "2026-11-24T03:01:31.000Z", updatedAt: bFailedAt, lastUserMessageAt: "2026-11-24T03:01:31.000Z" };
+  agents.push(b);
+  threads = [localThread(a, sourceEntries(aFailedAt)), localThread(b, [
+    { timestamp: "2026-11-24T03:01:31.000Z", item: { type: "user_message", text: "[OpenAGI supervisor] Automatic provider failover..." } },
+    { timestamp: bFailedAt, item: { type: "assistant_message", text: "[System Error] You've hit your usage limit." } }
+  ])];
+  await sup._tick("timer");
+  const bLink = sup.store.providerFailoverFor(bKey);
+  assert.notEqual(bLink?.newKey, SOURCE_KEY, "B is not linked back to A");
+  assert.equal(host.created.length, 2, "B gets a working continuation of its own");
+  assert.equal(bLink?.newKey, `paseo:${SERVER}.new-continuation-2`);
+});
+
+test("a continuation accepted by Paseo with its turn unconfirmed still counts toward the cap", async (t) => {
+  const dir = tempDir(t);
+  let nowMs = Date.parse("2026-11-24T03:20:00.000Z");
+  let thread = goalThread({ lastAgentAt: "2026-11-24T03:00:00.000Z", lastAgentText: "Working on the report." });
+  const sends = [];
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    runtime: { events: { emit() {} } },
+    config: { enabled: true, mode: "auto", paseo: { enabled: true, only: true }, review: { enabled: false }, decisions: { enabled: false } },
+    deps: {
+      now: () => nowMs,
+      listPaseoThreads: async () => [thread],
+      fetchPrStates: async () => new Map(),
+      executor: {
+        // The turn starts late: Paseo took the message, the send reads blocked.
+        deliver: async (args) => { sends.push(args); return { status: "blocked", route: args.route, detail: "Message accepted; turn start unconfirmed. No automatic resend." }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  sup.diagnoseTick = async () => {};
+  sup.knownThreads.set(thread.key, thread);
+  sup.trackWork({ project: "buildbetter", goal: "Verify the AppFolio report", doneCriteria: "Zero gaps", threadKey: thread.key, permittedNudges: "resume_owner" });
+  for (let i = 0; i < 6; i += 1) {
+    await sup._tick("timer");
+    nowMs += 15 * MIN;
+    thread = goalThread({ lastAgentAt: new Date(nowMs - 3 * MIN).toISOString(), lastAgentText: "Still checking." });
+  }
+  assert.equal(sends.filter((d) => d.playbook === "goal-continuation").length, 2, "two accepted sends, then it stops");
+  assert.equal(sup.store.openQuestions().filter((q) => String(q.dedupeKey).startsWith("goal-stalled:")).length, 1);
+});

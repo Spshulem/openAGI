@@ -2103,6 +2103,26 @@ export class FleetStore {
     return entry && isObject(entry) ? { ...entry } : null;
   }
 
+  // Every session whose work moved, directly or through a chain, to this
+  // one. None of them may be adopted as its continuation: that would link
+  // A -> B and B -> A with no working session left.
+  failoverAncestors(key) {
+    const target = String(key ?? "");
+    const links = Object.entries(this.state.providerFailovers ?? {});
+    const found = new Set();
+    const queue = [target];
+    while (queue.length) {
+      const next = queue.shift();
+      for (const [oldKey, entry] of links) {
+        if (entry?.newKey === next && !found.has(oldKey) && oldKey !== target) {
+          found.add(oldKey);
+          queue.push(oldKey);
+        }
+      }
+    }
+    return found;
+  }
+
   // A continuation create that was started for a failed session. Written
   // before Paseo is asked to create it and cleared once the answer is known,
   // so a create whose outcome never came back (a timeout, a crash, a
