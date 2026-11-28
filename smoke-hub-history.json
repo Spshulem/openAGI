@@ -1,0 +1,34 @@
+[
+ {
+  "role": "user",
+  "text": "What is this decision about?"
+ },
+ {
+  "role": "assistant",
+  "text": "QA reply 1. About \u201cRename the QA staging bucket to qa-assets?\u201d (fq-qa-bucket). Unblocks the QA asset upload. Read-only fixture: answering does nothing. Earlier turns I can see: 0."
+ },
+ {
+  "role": "user",
+  "text": "What does that unblock?"
+ },
+ {
+  "role": "assistant",
+  "text": "QA reply 2. About \u201cRename the QA staging bucket to qa-assets?\u201d (fq-qa-bucket). Unblocks the QA asset upload. Read-only fixture: answering does nothing. Earlier turns I can see: 2."
+ },
+ {
+  "role": "user",
+  "text": "Is that still blocked?"
+ },
+ {
+  "role": "assistant",
+  "text": "QA reply 3. About \u201cRename the QA staging bucket to qa-assets?\u201d (fq-qa-bucket). Unblocks the QA asset upload. Read-only fixture: answering does nothing. Earlier turns I can see: 4."
+ },
+ {
+  "role": "user",
+  "text": "And what does this one unblock?"
+ },
+ {
+  "role": "assistant",
+  "text": "QA reply 4. About \u201cPin the QA docs build to Node 22?\u201d (fq-qa-docs). Unblocks the QA docs deploy. Read-only fixture: answering does nothing. Earlier turns I can see: 6."
+ }
+]
