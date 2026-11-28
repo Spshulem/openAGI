@@ -67,6 +67,30 @@ final class SupervisorContinuityHubTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 10), .completed, "\(message): \(recipient(app))")
     }
 
+    // UI tests start with the deck expanded; the decision card then covers
+    // the conversation. Fold it so replies are on screen.
+    // While typing, the deck is hidden: put the keyboard away first by
+    // tapping a message already on screen (as NativeNavigationTests does).
+    private func collapseDeck(_ app: XCUIApplication, after sent: String? = nil) {
+        if let sent, app.keyboards.firstMatch.exists {
+            let line = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", sent)).firstMatch
+            if line.waitForExistence(timeout: 5) { dismissKeyboard(tapping: line, app) }
+        }
+        let hide = element(app, "supervisor-collapse-deck")
+        if hide.waitForExistence(timeout: 3), hide.isHittable { hide.tap() }
+        if !app.keyboards.firstMatch.exists {
+            XCTAssertTrue(element(app, "supervisor-collapsed-deck-bar").waitForExistence(timeout: 5), "the deck folds to one line")
+        }
+    }
+
+    private func dismissKeyboard(tapping message: XCUIElement, _ app: XCUIApplication) {
+        let keyboard = app.keyboards.firstMatch
+        guard keyboard.exists else { return }
+        message.tap()
+        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: keyboard)
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
+    }
+
     private func send(_ text: String, _ app: XCUIApplication) {
         let field = element(app, "chat-composer")
         XCTAssertTrue(field.waitForExistence(timeout: 10))
@@ -105,6 +129,7 @@ final class SupervisorContinuityHubTests: XCTestCase {
         waitForRecipient(app, containing: first.title, "the composer names the selected decision")
         capture("continuity-1-recipient-before-ask", app)
         send("What is this decision about?", app)
+        collapseDeck(app, after: "What is this decision about?")
         reply(app, containing: [first.id, "Earlier turns I can see: 0"])
 
         // 2. Follow up without restating the subject.
@@ -118,6 +143,7 @@ final class SupervisorContinuityHubTests: XCTestCase {
         app.terminate()
         app = launch(hub, reset: false)
         openSupervisorChat(app)
+        collapseDeck(app)
         reply(app, containing: [first.id, "Earlier turns I can see: 2"])
         waitForRecipient(app, containing: first.title, "reopening keeps the decision being discussed")
         capture("continuity-3-reopened", app)
@@ -126,19 +152,17 @@ final class SupervisorContinuityHubTests: XCTestCase {
 
         // 4. Switch decisions: the next message is about the new one only.
         // The deck folds away while typing; tapping a message puts the
-        // keyboard away (as in NativeNavigationTests).
-        let keyboard = app.keyboards.firstMatch
-        if keyboard.exists {
-            afterReopen.tap()
-            let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: keyboard)
-            XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
-        }
+        // keyboard away (as in NativeNavigationTests), then open the deck.
+        dismissKeyboard(tapping: afterReopen, app)
+        let expand = element(app, "supervisor-expand-deck")
+        if expand.waitForExistence(timeout: 5) { expand.tap() }
         let next = app.buttons["Next decision"].firstMatch
         let previous = app.buttons["Previous decision"].firstMatch
         XCTAssertTrue(next.waitForExistence(timeout: 10) || previous.exists, "the deck pages between the two decisions")
         if next.exists && next.isEnabled { next.tap() } else { previous.tap() }
         waitForRecipient(app, containing: second.title, "while replying, the target follows the card shown")
         send("And what does this one unblock?", app)
+        collapseDeck(app, after: "And what does this one unblock?")
         reply(app, containing: [second.id, second.unblocks, "Earlier turns I can see: 6"])
         capture("continuity-4-switched-decision", app)
     }
