@@ -55,9 +55,20 @@ final class WatchSupervisorE2ETests: XCTestCase {
         row.tap()
     }
 
+    /// The Watch screen is small: rows below the fold are not in the
+    /// accessibility tree until scrolled into view.
+    private func scrollTo(_ element: XCUIElement, in app: XCUIApplication, swipes: Int = 8) -> Bool {
+        if element.waitForExistence(timeout: 5) && element.isHittable { return true }
+        for _ in 0..<swipes {
+            app.swipeUp()
+            if element.exists && element.isHittable { return true }
+        }
+        return element.exists
+    }
+
     private func tapFirstChoice(_ app: XCUIApplication) -> String {
         let choice = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'watch-choice-'")).firstMatch
-        XCTAssertTrue(choice.waitForExistence(timeout: 20), "the card offers its exact choices")
+        XCTAssertTrue(scrollTo(choice, in: app), "the card offers its exact choices")
         let label = choice.label
         choice.tap()
         return label
@@ -76,7 +87,9 @@ final class WatchSupervisorE2ETests: XCTestCase {
             _ = tapFirstChoice(app)
             XCTAssertTrue(element(app, "watch-confirm").waitForExistence(timeout: 10), "confirm before sending")
             capture("watch-e2e-2-confirm", app)
-            element(app, "watch-confirm-send").tap()
+            let send = element(app, "watch-confirm-send")
+            XCTAssertTrue(scrollTo(send, in: app))
+            send.tap()
             XCTAssertTrue(waitForLabel(app, "watch-confirm-status", containing: "Sent", timeout: 180),
                           "sent once the hub accepted it (after the retry)")
             capture("watch-e2e-3-sent", app)
@@ -95,7 +108,9 @@ final class WatchSupervisorE2ETests: XCTestCase {
         let status = try await answerElsewhere(hub, cardId: "fq-qa-docs")
         XCTAssertEqual(status, 200, "the other device's answer went through")
         do {
-            element(app, "watch-confirm-send").tap()
+            let send = element(app, "watch-confirm-send")
+            XCTAssertTrue(scrollTo(send, in: app))
+            send.tap()
             XCTAssertTrue(waitForLabel(app, "watch-confirm-status", containing: "Nothing was sent", timeout: 120),
                           "a decision answered elsewhere is refused at send time")
             capture("watch-e2e-4-stale-not-sent", app)
@@ -110,7 +125,9 @@ final class WatchSupervisorE2ETests: XCTestCase {
             app.launch()
             XCTAssertTrue(element(app, "watch-confirm").waitForExistence(timeout: 20))
             capture("watch-e2e-5-chat-confirm", app)
-            element(app, "watch-confirm-send").tap()
+            let send = element(app, "watch-confirm-send")
+            XCTAssertTrue(scrollTo(send, in: app))
+            send.tap()
             XCTAssertTrue(waitForLabel(app, "watch-confirm-status", containing: "Sent to Supervisor", timeout: 120))
             capture("watch-e2e-6-chat-sent", app)
         }
