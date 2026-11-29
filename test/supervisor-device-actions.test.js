@@ -327,3 +327,16 @@ test("more outcomes and actions than one look shows are paged, never skipped", (
   const third = look(2);
   assert.equal(third.outcomes.length + third.actions.length, 0, "nothing repeated");
 });
+
+test("a catch-up taken while Active Work cannot be read keeps the outcome cursor", async (t) => {
+  const h = harness(t);
+  h.supervisor.getActiveWork = async () => { throw new Error("fleet computer unreachable"); };
+  const offline = await h.call("GET", "/fleet/api/catch-up");
+  assert.equal(offline.body.outcomesUnavailable, true);
+  assert.equal(offline.body.outcomes.length, 0);
+  await h.call("POST", "/fleet/api/catch-up/seen", offline.body.seenToken);
+  h.supervisor.getActiveWork = async () => ({ items: h.state.activeWork });
+  const back = await h.call("GET", "/fleet/api/catch-up");
+  assert.deepEqual(back.body.outcomes.map((o) => o.id), ["aw_done"], "the outcome verified meanwhile still shows");
+  assert.equal(back.body.outcomesUnavailable, undefined);
+});

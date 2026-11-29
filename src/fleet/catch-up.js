@@ -88,7 +88,9 @@ function decisionOf(card, question) {
 }
 
 /// Builds the catch-up from live state, Active Work items and what the owner
-/// last saw ({ at, revisions: { cardId: revision } } or null).
+/// last saw ({ at, revisions: { cardId: revision } } or null). `activeWork`
+/// null means it could not be read: no outcomes, and the outcome cursor
+/// stays where it was, so nothing verified meanwhile is skipped.
 export function buildCatchUp({ state = null, activeWork = [], seen = null, now = Date.now() } = {}) {
   const since = toMs(seen?.at);
   const floor = since ?? (now - FIRST_LOOK_MS);
@@ -103,7 +105,8 @@ export function buildCatchUp({ state = null, activeWork = [], seen = null, now =
     .filter((c) => c && c.id && c.needsYou !== false && c.kind !== "preference" && c.kind !== "completed");
   const all = open.map((c) => decisionOf(c, questions.get(c.questionId ?? c.id) ?? null));
   const changed = all.filter((d) => revisions[d.cardId] !== d.revision);
-  const allOutcomes = (Array.isArray(activeWork) ? activeWork : []).map(outcomeOf).filter(Boolean)
+  const outcomesRead = Array.isArray(activeWork);
+  const allOutcomes = (outcomesRead ? activeWork : []).map(outcomeOf).filter(Boolean)
     .filter((o) => (toMs(o.verifiedAt) ?? 0) > outcomesFloor)
     .sort((a, b) => (toMs(a.verifiedAt) ?? 0) - (toMs(b.verifiedAt) ?? 0));
   const allActions = (Array.isArray(state?.actions) ? state.actions : []).map(ownAction).filter(Boolean)
@@ -112,7 +115,9 @@ export function buildCatchUp({ state = null, activeWork = [], seen = null, now =
   const outcomes = allOutcomes.slice(0, OUTCOMES_MAX);
   const actions = allActions.slice(0, ACTIONS_MAX);
   const nowIso = new Date(now).toISOString();
-  const outcomesAt = allOutcomes.length > outcomes.length ? outcomes.at(-1).verifiedAt : nowIso;
+  const outcomesAt = !outcomesRead
+    ? new Date(outcomesFloor).toISOString()
+    : (allOutcomes.length > outcomes.length ? outcomes.at(-1).verifiedAt : nowIso);
   const actionsAt = allActions.length > actions.length ? actions.at(-1).at : nowIso;
   const decisions = changed.slice(0, DECISIONS_MAX);
   const parts = [];
@@ -134,6 +139,8 @@ export function buildCatchUp({ state = null, activeWork = [], seen = null, now =
     openDecisions: all.length,
     // Not shown this time for want of room; listed on the next look.
     moreOutcomes: allOutcomes.length - outcomes.length,
+    // Active Work could not be read this time: outcomes come next look.
+    ...(outcomesRead ? {} : { outcomesUnavailable: true }),
     moreActions: allActions.length - actions.length,
     // What a "seen" call records: the decisions this catch-up showed, and
     // those already seen at the same revision. Decisions cut off by the
