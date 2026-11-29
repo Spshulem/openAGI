@@ -174,7 +174,12 @@ final class WatchLinkTests: XCTestCase {
         let client = client()
         relaunched.clientFactory = { client }
         relaunched.drain()
-        let state = try await settle(relaunched, action.id)
+        // Restored as "interrupted, will retry"; wait for the resend's answer.
+        var state = SupervisorActionState.queued
+        for _ in 0..<200 {
+            if let s = relaunched.state(of: action.id), s.hubHasIt || s.isFinal { state = s; break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
         XCTAssertTrue(state.hubHasIt, "resent with the same key; the hub answers with the first outcome")
         XCTAssertEqual(Self.json(try XCTUnwrap(Self.requests.last))["idempotencyKey"] as? String, action.id)
     }
