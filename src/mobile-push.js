@@ -261,6 +261,7 @@ export class MobilePush {
     }
     this.clearTimer("debounceTimer");
     this.clearTimer("wakeTimer");
+    this.clearTimer("outcomesTimer");
   }
 
   /// Something the phone shows may have changed. One pass runs debounceMs
@@ -368,10 +369,7 @@ export class MobilePush {
     if (state?.questionsAuthoritative === false) fleet = false;
     const approvals = this.readApprovals();
     if (!fleet && !approvals) return;
-    const outcomes = fleet ? await this.readOutcomes(registrations) : null;
-    // Served from the cache: an outcome verified since the last read is not
-    // in it yet. Look again when the cache runs out, whatever else happens.
-    const outcomesRecheckAt = outcomes && this.outcomesFromCache ? this.outcomesRead.at + OUTCOMES_READ_MS : null;
+
     const now = this.now();
     const activity = buildActivity(state, new Date(now));
     const questions = Array.isArray(state?.questions)
@@ -400,13 +398,13 @@ export class MobilePush {
       const alerts = await this.sendAlerts(registration, questions, isCurrent);
       if (alerts.backlog) wakeBy(now + ALERT_BACKLOG_MS);
       if (alerts.stop) continue;
-      const done = await this.sendOutcomes(registration, outcomes, isCurrent);
-      if (done.backlog) wakeBy(now + ALERT_BACKLOG_MS);
-      if (done.stop) continue;
       wakeBy(await this.syncActivity(registration, activity, now, isCurrent));
     }
-    wakeBy(outcomesRecheckAt);
     this.scheduleWake(wakeAt);
+    // Verified outcomes on their own: reading them can mean a slow request
+    // to the fleet computer, which must never hold up approvals or
+    // question alerts (sent above).
+    if (fleet) this.kickOutcomes();
   }
 
   // stop: the registration is gone or needs a new pass. backlog: open
@@ -441,6 +439,47 @@ export class MobilePush {
       sent += 1;
     }
     return { stop: false, backlog: unsent.length > sent };
+  }
+
+  /// Reads verified outcomes and sends their alerts, apart from the pass.
+  /// One run at a time; `outcomesTask` is its promise.
+  kickOutcomes() {
+    if (this.outcomesTask || this.stopped) return this.outcomesTask;
+    this.outcomesTask = (async () => {
+      try {
+        const registrations = this.store.list();
+        const outcomes = await this.readOutcomes(registrations);
+        if (!outcomes) return;
+        let backlog = false;
+        for (const registration of registrations) {
+          if (this.stopped) return;
+          const generation = this.generations.get(registration.nodeId) ?? 0;
+          const isCurrent = () => {
+            const current = this.store.get(registration.nodeId);
+            return !this.stopped && generation === (this.generations.get(registration.nodeId) ?? 0)
+              && current?.pass === registration.pass && current?.key === registration.key && !current?.renew;
+          };
+          const result = await this.sendOutcomes(registration, outcomes, isCurrent);
+          backlog ||= result.backlog;
+        }
+        // Served from the cache: an outcome verified since the last read is
+        // not in it. Look again when the cache runs out; a backlog sooner.
+        const recheckAt = backlog ? this.now() + ALERT_BACKLOG_MS
+          : (this.outcomesFromCache ? this.outcomesRead.at + OUTCOMES_READ_MS : null);
+        if (recheckAt !== null && !this.stopped) {
+          this.clearTimer("outcomesTimer");
+          this.outcomesTimer = this.setTimer(() => {
+            this.outcomesTimer = null;
+            void this.kickOutcomes();
+          }, Math.max(0, recheckAt - this.now()));
+        }
+      } catch (error) {
+        this.report(`outcome alerts failed: ${error?.message ?? error}`);
+      } finally {
+        this.outcomesTask = null;
+      }
+    })();
+    return this.outcomesTask;
   }
 
   // Verified outcomes, read only when some phone takes them. Null when they

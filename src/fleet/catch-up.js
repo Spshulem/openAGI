@@ -17,6 +17,18 @@ const FIRST_LOOK_MS = 24 * 60 * 60 * 1000;
 const SEEN_MAX = 200;
 const clean = (value, max = 240) => (typeof value === "string" ? value.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max) : "");
 const toMs = (value) => { const ms = Date.parse(value ?? ""); return Number.isFinite(ms) ? ms : null; };
+// A page cursor: "<ISO time>#<id>" (or a bare time). Entries are ordered by
+// time, then id, so entries sharing a time at a page boundary are neither
+// skipped nor repeated.
+const cursorOf = (value) => {
+  if (typeof value !== "string" || !value) return null;
+  const cut = value.indexOf("#");
+  const ms = toMs(cut < 0 ? value : value.slice(0, cut));
+  return ms === null ? null : { ms, id: cut < 0 ? "" : value.slice(cut + 1) };
+};
+const cursorText = ({ ms, id }) => `${new Date(ms).toISOString()}${id ? `#${id}` : ""}`;
+const compareCursor = (a, b) => (a.ms - b.ms) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+const entryCursor = (time, id) => ({ ms: toMs(time) ?? 0, id: String(id ?? "") });
 
 // Things the Supervisor did on its own that changed something, worth a line.
 // Its reviews, idle reports and status checks are bookkeeping, and the
@@ -35,6 +47,9 @@ const DID_SOMETHING = new Set(["sent", "done", "merged", "queued"]);
 function ownAction(action) {
   if (!action || typeof action !== "object") return null;
   if (action.by === "owner" || String(action.playbook ?? "").startsWith("owner-")) return null;
+  // The judge's own verdict record (including "wait" and "ask the owner")
+  // is bookkeeping, not something done; the execution has its own record.
+  if (action.kind === "judge" || action.kind === "review") return null;
   if (!DID_SOMETHING.has(String(action.status ?? ""))) return null;
   const playbook = String(action.playbook ?? action.kind ?? "");
   const match = OWN_ACTIONS.find(([re]) => re.test(playbook));
@@ -43,7 +58,9 @@ function ownAction(action) {
   if (playbook === "merge-ready" && action.status !== "sent") return null;
   return {
     id: clean(action.id, 80),
-    at: clean(action.at ?? action.finishedAt, 40) || null,
+    // When it was done: a proposal executed later keeps its id and `at`
+    // but gets `finishedAt`.
+    at: clean(action.finishedAt ?? action.at, 40) || null,
     kind: playbook.split(":")[0].slice(0, 40),
     summary: clean(action.detail ?? action.reason, 200) || match[1],
     label: match[1],
@@ -97,8 +114,8 @@ export function buildCatchUp({ state = null, activeWork = [], seen = null, now =
   // Outcomes and actions each keep their own cursor: when more happened
   // than one look shows, the oldest unseen come first and the cursor stops
   // at the last one shown, so the rest come next time. Nothing is skipped.
-  const outcomesFloor = toMs(seen?.outcomesAt) ?? floor;
-  const actionsFloor = toMs(seen?.actionsAt) ?? floor;
+  const outcomesFloor = cursorOf(seen?.outcomesAt) ?? { ms: floor, id: "" };
+  const actionsFloor = cursorOf(seen?.actionsAt) ?? { ms: floor, id: "" };
   const revisions = seen?.revisions && typeof seen.revisions === "object" ? seen.revisions : {};
   const questions = new Map((Array.isArray(state?.questions) ? state.questions : []).filter((q) => q?.id).map((q) => [q.id, q]));
   const open = (Array.isArray(state?.cards) ? state.cards : [])
@@ -106,19 +123,21 @@ export function buildCatchUp({ state = null, activeWork = [], seen = null, now =
   const all = open.map((c) => decisionOf(c, questions.get(c.questionId ?? c.id) ?? null));
   const changed = all.filter((d) => revisions[d.cardId] !== d.revision);
   const outcomesRead = Array.isArray(activeWork);
+  const outcomeKey = (o) => entryCursor(o.verifiedAt, o.id);
+  const actionKey = (a) => entryCursor(a.at, a.id);
   const allOutcomes = (outcomesRead ? activeWork : []).map(outcomeOf).filter(Boolean)
-    .filter((o) => (toMs(o.verifiedAt) ?? 0) > outcomesFloor)
-    .sort((a, b) => (toMs(a.verifiedAt) ?? 0) - (toMs(b.verifiedAt) ?? 0));
+    .filter((o) => compareCursor(outcomeKey(o), outcomesFloor) > 0)
+    .sort((a, b) => compareCursor(outcomeKey(a), outcomeKey(b)));
   const allActions = (Array.isArray(state?.actions) ? state.actions : []).map(ownAction).filter(Boolean)
-    .filter((a) => (toMs(a.at) ?? 0) > actionsFloor)
-    .sort((a, b) => (toMs(a.at) ?? 0) - (toMs(b.at) ?? 0));
+    .filter((a) => compareCursor(actionKey(a), actionsFloor) > 0)
+    .sort((a, b) => compareCursor(actionKey(a), actionKey(b)));
   const outcomes = allOutcomes.slice(0, OUTCOMES_MAX);
   const actions = allActions.slice(0, ACTIONS_MAX);
   const nowIso = new Date(now).toISOString();
   const outcomesAt = !outcomesRead
-    ? new Date(outcomesFloor).toISOString()
-    : (allOutcomes.length > outcomes.length ? outcomes.at(-1).verifiedAt : nowIso);
-  const actionsAt = allActions.length > actions.length ? actions.at(-1).at : nowIso;
+    ? cursorText(outcomesFloor)
+    : (allOutcomes.length > outcomes.length ? cursorText(outcomeKey(outcomes.at(-1))) : nowIso);
+  const actionsAt = allActions.length > actions.length ? cursorText(actionKey(actions.at(-1))) : nowIso;
   const decisions = changed.slice(0, DECISIONS_MAX);
   const parts = [];
   if (outcomes.length) parts.push(`${outcomes.length} verified finished`);
@@ -166,8 +185,8 @@ export class CatchUpCursor {
     if (!raw || typeof raw !== "object" || typeof raw.at !== "string") return null;
     return {
       at: raw.at,
-      outcomesAt: typeof raw.outcomesAt === "string" ? raw.outcomesAt : raw.at,
-      actionsAt: typeof raw.actionsAt === "string" ? raw.actionsAt : raw.at,
+      outcomesAt: cursorOf(raw.outcomesAt) ? raw.outcomesAt : raw.at,
+      actionsAt: cursorOf(raw.actionsAt) ? raw.actionsAt : raw.at,
       revisions: raw.revisions && typeof raw.revisions === "object" ? raw.revisions : {}
     };
   }
@@ -187,9 +206,9 @@ export class CatchUpCursor {
     // out; it already carries those seen before at the same revision). Each
     // list's cursor only moves forward.
     const later = (given, previous) => {
-      const g = toMs(given) ?? ms;
-      const p = toMs(previous);
-      return new Date(p !== null && p > g ? p : g).toISOString();
+      const g = cursorOf(given) ?? { ms, id: "" };
+      const p = cursorOf(previous);
+      return cursorText(p && compareCursor(p, g) > 0 ? p : g);
     };
     const next = {
       at: new Date(ms).toISOString(),

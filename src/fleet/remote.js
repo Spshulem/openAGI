@@ -1124,7 +1124,12 @@ export class RemoteFleetSupervisor {
         const toAgent = kind === 'answer' || kind === 'reply';
         const shown = (typeof input?.value === 'string' && input.value.trim()) || action?.value || kind;
         const { question, delivery } = this.answerNotTaken(card?.questionId ?? qid, shown, error, kind === 'reply' ? 'reply' : 'answer', { note: toAgent });
-        return { ok: false, kind, status: 'blocked', detail: delivery.detail, question, ...(toAgent ? { outcome: delivery.outcome, delivery } : {}) };
+        // A merge, archive or other action the computer may have run (it
+        // acknowledged the request, or the request timed out after reaching
+        // it) is ambiguous: never treated as not done.
+        const mayHaveRun = error?.nodeAcknowledged === true || error?.uncertain === true || error?.timedOut === true;
+        const outcome = toAgent ? delivery.outcome : (mayHaveRun ? 'ambiguous' : 'refused');
+        return { ok: false, kind, status: 'blocked', detail: delivery.detail, question, outcome, ...(toAgent ? { delivery } : {}) };
       }
       if (!this.questionsAuthoritative) await this.request('GET', '/fleet/api/state').catch(() => {});
       if (this.questionsAuthoritative) this.state.lastError = null;
