@@ -941,6 +941,9 @@ export class FleetSupervisor {
     this.runtime = runtime;
     this.deps = deps ?? {};
     this.skip = { bb3: false, github: false, ...skip };
+    // Background item sends from before this time belong to an earlier
+    // process, whose settlement callbacks are gone.
+    this._processStartedAtMs = typeof this.deps.now === "function" ? this.deps.now() : Date.now();
     this.proactiveSupervisorChat = config?.proactiveSupervisorChat === true;
     this.proactiveRespectQuietHours = config?.proactiveRespectQuietHours !== false;
     this.proactiveQuietHoursExplicit = config?.proactiveRespectQuietHours === true || config?.notify?.quietHours !== undefined;
@@ -2821,7 +2824,14 @@ export class FleetSupervisor {
       return { ok: false, kind: "answer_items", status: "blocked",
         detail: `An answer is too long (${tooLong.answer.length} characters; the limit is ${ITEM_ANSWER_MAX}). Shorten it or send the details in the chat; nothing was sent.` };
     }
-    const answers = (Array.isArray(items) ? items : []).filter((it) => it && typeof it.answer === "string" && it.answer.trim() && isOpen(it.itemId));
+    // The card shows answers redacted. An unchanged retry of a kept answer
+    // (its redacted display text) resends the stored original, never the
+    // redacted text.
+    const canonical = (it) => {
+      const kept = saved?.[it.itemId]?.answer;
+      return typeof kept === "string" && kept !== it.answer && redactSecrets(kept) === it.answer ? { ...it, answer: kept } : it;
+    };
+    const answers = (Array.isArray(items) ? items : []).filter((it) => it && typeof it.answer === "string" && it.answer.trim() && isOpen(it.itemId)).map(canonical);
     const skipped = (Array.isArray(skip) ? skip : []).filter((itemId) => isOpen(itemId));
     const composed = composeItemsReply(all, { answers, skipped });
     if (!composed) return { ok: false, kind: "answer_items", status: "blocked", detail: "Answer or skip at least one question." };
@@ -2858,7 +2868,7 @@ export class FleetSupervisor {
     for (const itemId of composed.answered) {
       // Every queued answer keeps its handoff link (unconfirmed, or held for
       // an offline host), so it settles when that handoff does.
-      updates[itemId] = { status, answer: answerById.get(itemId) ?? null, detail: statusDetail, ...(status === "queued" ? { handoffKey } : {}) };
+      updates[itemId] = { status, answer: answerById.get(itemId) ?? null, detail: statusDetail, ...(status === "queued" ? { handoffKey } : {}), ...(pendingBackground ? { background: true } : {}) };
     }
     this.store.recordQuestionItemAnswers(question.id, updates, { defs: all.map(({ state: _state, ...item }) => item), total: card?.questionItemsSummary?.totalQuestions ?? null });
     if (status !== "failed") this.recordOwnerActivity();
@@ -2905,6 +2915,16 @@ export class FleetSupervisor {
     const pending = new Set(["waiting", "queued", "unconfirmed"]);
     for (const question of this.store.openQuestions()) {
       const saved = question.meta?.itemAnswers ?? {};
+      // A background send whose settlement callback died with an earlier
+      // process can't be confirmed: it becomes actionable again, flagged as
+      // possibly delivered so the owner checks before resending.
+      const orphaned = Object.entries(saved)
+        .filter(([, entry]) => entry?.status === "queued" && entry.background === true && (Date.parse(entry.at ?? "") || 0) < this._processStartedAtMs)
+        .map(([itemId]) => itemId);
+      if (orphaned.length) {
+        this.settleQuestionItems({ questionId: question.id, itemIds: orphaned }, "failed",
+          "Delivery couldn't be confirmed after OpenAGI restarted; it may have reached the agent. Check the chat before sending it again.");
+      }
       const byKey = new Map();
       for (const [itemId, entry] of Object.entries(saved)) {
         if (entry?.status !== "queued" || typeof entry.handoffKey !== "string") continue;

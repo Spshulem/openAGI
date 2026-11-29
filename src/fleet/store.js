@@ -4,7 +4,7 @@
 // Ordinary writes retain disk errors in lastWriteError. Mode changes throw
 // and roll back on failure: an unsaved Auto choice must never be acknowledged.
 
-import { ownerAnswerText } from "./decision-items.js";
+import { ownerAnswerText, questionItemsFor } from "./decision-items.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -903,6 +903,7 @@ export class FleetStore {
         at,
         detail: typeof update.detail === "string" ? clampText(update.detail, 240) : null,
         ...(typeof update.handoffKey === "string" ? { handoffKey: update.handoffKey.slice(0, 160) } : {}),
+        ...(update.background === true ? { background: true } : {}),
         // Confirmed non-deliveries so far: a retry after one is a new attempt.
         attempts: (Number(current[itemId]?.attempts) || 0) + (update.status === "failed" ? 1 : 0)
       };
@@ -1443,6 +1444,22 @@ export class FleetStore {
       supersededAt: iso(now), updatedAt: iso(now), lastAskedAt: iso(now), scanAskedAt: iso(now), ...(head ? { askedHead: head } : {}),
       ...(restated ? {} : { liveSince: iso(now), expiresAt: iso(now + QUESTION_TTL_MS), pushedAt: null })
     });
+    // A genuinely different ask doesn't inherit the old one's questions and
+    // answers; they stay only when it asks the same numbered questions.
+    if (!restated && older.meta && (older.meta.itemAnswers || older.meta.questionItemDefs)) {
+      const savedIds = (older.meta.questionItemDefs ?? []).map((d) => d?.itemId).filter((id) => typeof id === "string" && !id.startsWith("main-"));
+      const newIds = new Set(questionItemsFor([fields.body, origin?.askContext, contextSnapshot?.agentSummary].filter((t) => typeof t === "string")).map((i) => i.itemId));
+      const sameQuestions = savedIds.length >= 2 && savedIds.every((id) => newIds.has(id));
+      if (!sameQuestions) {
+        const { itemAnswers: _a, questionItemDefs: _d, questionItemsTotal: _t, ...rest } = older.meta;
+        older.meta = rest;
+        // The old ask's agent summary describes the old ask: it must not
+        // rebuild the old questions on the new one.
+        if (older.contextSnapshot && older.contextSnapshot.agentSummary && !contextSnapshot?.agentSummary) {
+          older.contextSnapshot = { ...older.contextSnapshot, agentSummary: null };
+        }
+      }
+    }
     this._save();
     return { ...older, superseded: true };
   }

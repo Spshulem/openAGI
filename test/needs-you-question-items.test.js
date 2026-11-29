@@ -486,3 +486,44 @@ test("review: an over-long item answer is refused, never cut short", async (t) =
   assert.equal(sent.length, 0);
   assert.equal(items().find((i) => i.itemId === a.itemId).state.status, "unanswered");
 });
+
+test("review: a different ask on the same thread doesn't inherit the old questions", async (t) => {
+  const { sup, q, items } = await itemsSupervisor(t);
+  const [a] = items();
+  await sup.actCard(q.id, { op: "answer_items", items: [{ itemId: a.itemId, answer: "Nikhil" }] });
+  sup.store.state.questions.find((x) => x.id === q.id).agentAskedAt = "2026-11-27T17:00:00Z";
+  const later = new Date(NOW + 60_000).toISOString();
+  sup.store.upsertQuestion({ dedupeKey: "ask:other", kind: "agent-ask", threadKey: groupedQuestion().threadKey, title: "Deploy or hold?", body: "CI is green. Deploy or hold?", options: ["deploy", "hold"],
+    askContext: "CI is green. Deploy or hold?", agentAskedAt: later, contextSnapshot: { recentMessages: [{ role: "assistant", text: "CI is green. Deploy or hold?" }] } });
+  const card = sup.getState().cards.find((c) => c.threadKey === groupedQuestion().threadKey);
+  assert.equal(card.questionItems, undefined, "the new single question keeps its own answers");
+  assert.equal(card.primaryAction.op, "answer");
+});
+
+test("review: an unchanged retry of a redacted answer resends the original", async (t) => {
+  const { sup, sent, box, q, items } = await itemsSupervisor(t, { delivery: "failed" });
+  const [a] = items();
+  const secret = "Set SERVICE_TOKEN=sample-token-for-local-test";
+  await sup.actCard(q.id, { op: "answer_items", items: [{ itemId: a.itemId, answer: secret }] });
+  const shown = items().find((i) => i.itemId === a.itemId).state.answer;
+  assert.notEqual(shown, secret, "the card shows it redacted");
+  box.delivery = "sent";
+  await sup.actCard(q.id, { op: "answer_items", items: [{ itemId: a.itemId, answer: shown }] });
+  assert.ok(sent.at(-1).text.includes(secret), "the retry sends the stored original, not the redacted text");
+});
+
+test("review: a background send orphaned by a restart becomes actionable again", async (t) => {
+  const { dir, sup, q, items } = await itemsSupervisor(t);
+  const [a] = items();
+  sup.sendOwnerMessage = async () => ({ delivery: { status: "sent", done: new Promise(() => {}) } });
+  await sup.actCard(q.id, { op: "answer_items", items: [{ itemId: a.itemId, answer: "one" }] });
+  assert.equal(items().find((i) => i.itemId === a.itemId).state.status, "queued");
+  // A new process: the done callback is gone.
+  const later = NOW + 5 * 60_000;
+  const restarted = new FleetSupervisor({ dataDir: dir, config: resolveFleetConfig({}, { enabled: true, mode: "propose" }), deps: { now: () => later } });
+  restarted.reconcileItemHandoffs();
+  const state = restarted.getState().cards.find((c) => c.questionId === q.id).questionItems.find((i) => i.itemId === a.itemId).state;
+  assert.equal(state.status, "failed");
+  assert.equal(state.answer, "one");
+  assert.match(state.detail, /may have reached the agent/);
+});
