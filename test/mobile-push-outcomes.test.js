@@ -1,0 +1,95 @@
+// Verified-outcome alerts: one per finished-and-verified Active Work goal per
+// phone, only to phones whose app registered outcomes: true, only for goals
+// verified after it opted in, never for claimed-but-unverified work, and
+// never twice. Same relay, same envelope kind as question alerts.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { MobilePush, buildOutcomeAlert, verifiedOutcomes } from "../src/mobile-push.js";
+import { MobilePushStore, validatePushRegistration } from "../src/mobile-push-store.js";
+import { openPushEnvelope } from "../src/mobile-push-envelope.js";
+
+const T0 = Date.parse("2026-11-29T12:00:00.000Z");
+const at = (min) => new Date(T0 + min * 60_000).toISOString();
+
+function harness(t, { outcomes = true, previews = "full" } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-push-outcomes-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let now = T0;
+  const key = crypto.randomBytes(32).toString("base64url");
+  const store = new MobilePushStore({ dir, now: () => new Date(now) });
+  store.put("mobile:phone", { pass: "p1.pass", key, env: "sandbox", previews, outcomes, activities: false });
+  const work = { items: [] };
+  const supervisor = { getState: () => ({ questions: [], snapshot: { threads: [] } }), getActiveWork: async () => structuredClone(work) };
+  const sent = [];
+  const fetch = async (url, init) => { sent.push(JSON.parse(init.body)); return { ok: true, status: 200, json: async () => ({ ok: true }) }; };
+  const timers = { setTimeout: () => 0, clearTimeout() {} };
+  const push = new MobilePush({ store, supervisor, relayUrl: "https://relay.test/", fetch, now: () => now, timers, log: () => {} });
+  return {
+    store, work, sent, push, key,
+    set now(v) { now = v; },
+    alerts: () => sent.filter((s) => s.type === "alert").map((s) => JSON.parse(openPushEnvelope(key, "alert", s.sealed)))
+  };
+}
+
+const done = (id, min, extra = {}) => ({ id, goal: `Goal ${id}`, state: "done", outcomeVerified: true, verifiedAt: at(min), verifiedBy: "owner", prRef: `fixture/repo#${id.length}`, ...extra });
+
+test("a goal verified after the phone opted in alerts once; older, unverified and repeat ones never do", async (t) => {
+  const h = harness(t);
+  h.work.items = [
+    done("before", -30),
+    { id: "claimed", goal: "Said done, not verified", state: "done", outcomeVerified: false, verifiedAt: at(5) },
+    { id: "active", goal: "Still going", state: "active", outcomeVerified: false }
+  ];
+  h.now = T0 + 10 * 60_000;
+  await h.push.flush();
+  assert.equal(h.alerts().length, 0, "nothing verified since opting in");
+
+  h.work.items.push(done("shipped", 12));
+  h.now = T0 + 15 * 60_000;
+  await h.push.flush();
+  const alerts = h.alerts();
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].questionId, "outcome:shipped");
+  assert.equal(alerts[0].outcome, true);
+  assert.equal(alerts[0].title, "Done: Goal shipped");
+  assert.match(alerts[0].body, /^Confirmed by you · fixture\/repo#7$/);
+  assert.deepEqual(alerts[0].options, [], "no buttons: an outcome needs no decision");
+  assert.equal(h.sent[0].collapseId, "outcome:shipped");
+
+  // Later passes (unchanged Active Work) send nothing more.
+  await h.push.flush();
+  await h.push.flush();
+  assert.equal(h.alerts().length, 1);
+  // Survives a restart.
+  const again = new MobilePush({ store: new MobilePushStore({ dir: path.dirname(h.store.file) }), supervisor: h.push.supervisor,
+    relayUrl: "https://relay.test/", fetch: async (u, i) => { h.sent.push(JSON.parse(i.body)); return { ok: true, status: 200, json: async () => ({ ok: true }) }; },
+    now: () => T0 + 20 * 60_000, timers: { setTimeout: () => 0, clearTimeout() {} }, log: () => {} });
+  await again.flush();
+  assert.equal(h.alerts().length, 1);
+});
+
+test("phones that did not opt in, or have alerts off, get no outcome alerts", async (t) => {
+  const h = harness(t, { outcomes: false });
+  h.work.items = [done("shipped", 5)];
+  h.now = T0 + 10 * 60_000;
+  await h.push.flush();
+  assert.equal(h.alerts().length, 0);
+  assert.equal(validatePushRegistration({ pass: "p1.x", key: crypto.randomBytes(32).toString("base64url"), env: "sandbox", outcomes: "yes" }).ok, false);
+});
+
+test("private previews keep the goal off the lock screen", () => {
+  const plain = buildOutcomeAlert(done("secret", 1, { goal: "Ship the private thing" }), { previews: "private" });
+  assert.equal(plain.title, "Finished and verified");
+  assert.doesNotMatch(JSON.stringify(plain), /private thing/);
+  assert.equal(plain.questionId, "outcome:secret");
+});
+
+test("only verified done items count, newest first", () => {
+  const items = verifiedOutcomes([done("a", 1), done("b", 3), { id: "c", state: "done", outcomeVerified: false, verifiedAt: at(4) },
+    { id: "d", followThroughState: "done", outcomeVerified: true, verifiedAt: at(2) }, { id: "e", state: "done", outcomeVerified: true }]);
+  assert.deepEqual(items.map((i) => i.id), ["b", "d", "a"]);
+});

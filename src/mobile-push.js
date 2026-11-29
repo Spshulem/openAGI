@@ -47,6 +47,7 @@ const APPROVAL_SUMMARY_MAX = 220;
 // A backlog over the cap drains on a follow-up pass this long after.
 const ALERT_BACKLOG_MS = 30_000;
 const RETRY_MS = 30_000;
+const OUTCOMES_READ_MS = 60_000;
 // The relay will not take this pass again; the phone must mint a new one.
 const RENEW_ERRORS = new Set(["bad_pass", "pass_expired", "pass_revoked"]);
 const SEALED_MAX = 3000;
@@ -128,6 +129,37 @@ export function acceptsReply(question) {
 /// through untouched: the answer route accepts only an exact option string.
 /// canReply asks the phone for a Reply text field.
 export const PRIVATE_ALERT = Object.freeze({ title: "Supervisor needs you", body: "Open OpenAGI to review it." });
+export const PRIVATE_OUTCOME = Object.freeze({ title: "Finished and verified", body: "Open OpenAGI to see what finished." });
+export const OUTCOME_PREFIX = "outcome:";
+
+/// Active Work items whose outcome is verified done, newest first.
+export function verifiedOutcomes(items) {
+  return (Array.isArray(items) ? items : [])
+    .filter((it) => it && typeof it.id === "string" && it.id && it.outcomeVerified === true
+      && (it.state === "done" || it.followThroughState === "done") && Number.isFinite(Date.parse(it.verifiedAt ?? "")))
+    .sort((a, b) => Date.parse(b.verifiedAt) - Date.parse(a.verifiedAt));
+}
+
+/// A verified outcome as an alert plaintext (envelope kind "alert", so the
+/// relay is unchanged). `outcome: true` and the "outcome:" id tell a new app
+/// to show it with no buttons and open the catch-up; an older app would show
+/// a plain alert, but older apps never register outcomes: true.
+export function buildOutcomeAlert(item, { previews = "private" } = {}) {
+  const questionId = `${OUTCOME_PREFIX}${item.id}`;
+  if (previews !== "full") return { questionId, ...PRIVATE_OUTCOME, options: [], threadKey: null, canReply: false, private: true, outcome: true };
+  const goal = typeof item.goal === "string" ? item.goal.trim() : "";
+  const evidence = (Array.isArray(item.evidenceLinks) ? item.evidenceLinks : []).find((e) => e?.ref || e?.url);
+  const by = item.verifiedBy === "owner" ? "Confirmed by you" : "Verified";
+  return {
+    questionId,
+    title: capText(goal ? `Done: ${goal}` : "Finished and verified", ALERT_TITLE_MAX),
+    body: capText([by, item.prRef ?? evidence?.ref ?? null].filter(Boolean).join(" · "), ALERT_BODY_MAX),
+    options: [],
+    threadKey: null,
+    canReply: false,
+    outcome: true
+  };
+}
 export const PRIVATE_APPROVAL = "An action is waiting for your approval. Open OpenAGI to review it.";
 
 /// previews "private" (the default) sends no card text, options or thread:
@@ -336,6 +368,7 @@ export class MobilePush {
     if (state?.questionsAuthoritative === false) fleet = false;
     const approvals = this.readApprovals();
     if (!fleet && !approvals) return;
+    const outcomes = fleet ? await this.readOutcomes(registrations) : null;
     const now = this.now();
     const activity = buildActivity(state, new Date(now));
     const questions = Array.isArray(state?.questions)
@@ -364,6 +397,9 @@ export class MobilePush {
       const alerts = await this.sendAlerts(registration, questions, isCurrent);
       if (alerts.backlog) wakeBy(now + ALERT_BACKLOG_MS);
       if (alerts.stop) continue;
+      const done = await this.sendOutcomes(registration, outcomes, isCurrent);
+      if (done.backlog) wakeBy(now + ALERT_BACKLOG_MS);
+      if (done.stop) continue;
       wakeBy(await this.syncActivity(registration, activity, now, isCurrent));
     }
     this.scheduleWake(wakeAt);
@@ -398,6 +434,50 @@ export class MobilePush {
       if (latest?.questions?.some((q) => q.id === question.id && (q.status ?? "open") === "open")) {
         this.store.setNotified(registration.nodeId, [...new Set([...current, question.id])]);
       }
+      sent += 1;
+    }
+    return { stop: false, backlog: unsent.length > sent };
+  }
+
+  // Verified outcomes, read only when some phone takes them. Null when they
+  // cannot be read (that says nothing about what finished).
+  async readOutcomes(registrations) {
+    if (!registrations.some((r) => r.outcomes === true && r.alerts !== false)) return null;
+    if (typeof this.supervisor?.getActiveWork !== "function") return null;
+    // On a main, Active Work is a request to the fleet computer; passes can
+    // come every few seconds, outcomes need not.
+    const now = this.now();
+    if (this.outcomesRead && now - this.outcomesRead.at < OUTCOMES_READ_MS) return this.outcomesRead.value;
+    try {
+      const work = await this.supervisor.getActiveWork({ limit: 60, includeDone: true });
+      const value = verifiedOutcomes(work?.items);
+      this.outcomesRead = { at: now, value };
+      return value;
+    } catch (error) {
+      this.report(`could not read verified outcomes: ${error?.message ?? error}`);
+      return null;
+    }
+  }
+
+  // One alert per verified outcome per phone, only for outcomes verified
+  // after the phone opted in. The same per-pass cap as questions.
+  async sendOutcomes(registration, outcomes, isCurrent) {
+    if (!isCurrent()) return { stop: true, backlog: false };
+    if (!outcomes || registration.outcomes !== true || registration.alerts === false) return { stop: false, backlog: false };
+    const since = Date.parse(registration.outcomesSince ?? "");
+    if (!Number.isFinite(since)) return { stop: false, backlog: false };
+    const notified = new Set(this.store.get(registration.nodeId)?.outcomesNotified ?? []);
+    const unsent = outcomes.filter((it) => Date.parse(it.verifiedAt) > since && !notified.has(it.id)).reverse();
+    const fresh = unsent.slice(0, ALERTS_PER_PASS);
+    let sent = 0;
+    for (const item of fresh) {
+      const plain = buildOutcomeAlert(item, { previews: registration.previews });
+      const result = await this.send(registration, { type: "alert", sealed: sealPushEnvelope(registration.key, "alert", plain), collapseId: plain.questionId });
+      if (!isCurrent()) return { stop: true, backlog: false };
+      if (result === "gone" || result === "renew") return { stop: true, backlog: false };
+      if (result !== "ok") break;
+      const current = this.store.get(registration.nodeId)?.outcomesNotified ?? [];
+      this.store.setOutcomesNotified(registration.nodeId, [...current, item.id]);
       sent += 1;
     }
     return { stop: false, backlog: unsent.length > sent };
