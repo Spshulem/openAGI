@@ -910,6 +910,10 @@ final class FleetConsumer: ObservableObject {
       itemNotes[qid] = FleetNote(text: "Answer or skip at least one question first.", isError: true)
       return
     }
+    if let long = FleetQuestionItemsLogic.tooLongAnswer(payload) {
+      itemNotes[qid] = FleetNote(text: "An answer is too long (\(long.length) characters; the limit is \(FleetQuestionItemsLogic.answerMax)). Shorten it or send the details in the chat; nothing was sent.", isError: true)
+      return
+    }
     itemsInFlight.insert(qid)
     defer { itemsInFlight.remove(qid) }
     itemNotes[qid] = nil

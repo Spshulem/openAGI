@@ -388,8 +388,15 @@ final class QuestionWalkthroughModel {
                              using: sender)
     }
 
+    /// The longest answer the hub accepts; longer is refused, never cut.
+    static let answerMax = 1200
+
     private func deliver(_ payload: QuestionItemsPayload, using sender: Sender) async -> FleetCardActResult? {
         guard !payload.isEmpty, !sending else { return nil }
+        if let long = payload.answers.first(where: { $0.answer.count > Self.answerMax }) {
+            note = .init(text: "An answer is too long (\(long.answer.count) characters; the limit is \(Self.answerMax)). Shorten it or send the details in the chat; nothing was sent.", isAlert: true)
+            return nil
+        }
         sending = true
         note = nil
         defer { sending = false }

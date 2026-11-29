@@ -141,7 +141,7 @@ enum FleetQuestionItemsLogic {
   /// reply to the whole group, never an answer to one question. Mirrors the
   /// hub's GROUP_OPTION_RE.
   static func isGroupAnswer(_ text: String) -> Bool {
-    let pattern = #"^\s*(?:answer\s+(?:all|every|each)(?:\s+(?:the|of\s+the))?\s+questions?|approve\s+(?:all\s+)?(?:the\s+)?recommend(?:ed|ations?)(?:\s+(?:choices|options|answers))?|accept\s+(?:all\s+)?(?:the\s+)?recommend(?:ed|ations?)(?:\s+choices)?|approve\s+all|answer\s+questions?|resolve\s+(?:all\s+)?(?:release\s+)?decisions)\s*$"#
+    let pattern = #"^\s*(?:answer\s+(?:all|every|each)(?:\s+(?:the|of\s+the))?\s+questions?|approve\s+(?:all\s+)?(?:the\s+)?recommend(?:ed|ations?)(?:\s+(?:choices|options|answers))?|accept\s+(?:all\s+)?(?:the\s+)?recommend(?:ed|ations?)(?:\s+choices)?|approve\s+all|resolve\s+all\s+(?:release\s+)?decisions)\s*$"#
     return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
   }
 
@@ -153,12 +153,20 @@ enum FleetQuestionItemsLogic {
     for item in items where isEditable(item) && (only?.contains(item.itemId) ?? true) {
       let draft = drafts[item.itemId]
       if let answer = pendingAnswer(item, draft: draft), !isGroupAnswer(answer) {
-        out.answers.append(.init(itemId: item.itemId, answer: String(answer.prefix(answerMax))))
+        // Sent whole: an over-long answer is refused before sending
+        // (tooLongAnswer), never cut short.
+        out.answers.append(.init(itemId: item.itemId, answer: answer))
       } else if draft?.skipped == true, item.state.status != .skipped {
         out.skip.append(item.itemId)
       }
     }
     return out
+  }
+
+  /// The first answer longer than the hub accepts, with its length: the
+  /// owner is told the limit and keeps the whole draft.
+  static func tooLongAnswer(_ request: FleetAnswerItemsRequest) -> (itemId: String, length: Int)? {
+    request.answers.first { $0.answer.count > answerMax }.map { ($0.itemId, $0.answer.count) }
   }
 
   static func badge(_ item: FleetQuestionItem, draft: FleetQuestionItemDraft?) -> FleetQuestionItemBadge {

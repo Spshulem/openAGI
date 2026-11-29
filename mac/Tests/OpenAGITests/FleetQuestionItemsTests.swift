@@ -387,4 +387,15 @@ final class FleetQuestionItemsTests: XCTestCase {
     raw["cards"] = cards
     return try JSONSerialization.data(withJSONObject: raw)
   }
+
+  /// An over-long answer is sent whole to the check, never cut short.
+  func testOverLongAnswerIsFlaggedNotTruncated() {
+    let long = String(repeating: "x", count: FleetQuestionItemsLogic.answerMax + 1)
+    var req = FleetAnswerItemsRequest()
+    req.answers.append(.init(itemId: "q1-a", answer: long))
+    XCTAssertEqual(FleetQuestionItemsLogic.tooLongAnswer(req)?.length, FleetQuestionItemsLogic.answerMax + 1)
+    XCTAssertFalse(FleetQuestionItemsLogic.isGroupAnswer("Answer question"), "a suggestion's own option is not a blanket answer")
+    XCTAssertTrue(FleetQuestionItemsLogic.isGroupAnswer("Approve recommended choices"))
+  }
+
 }
