@@ -259,7 +259,7 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
         if (method !== "GET") return fail(405, "Use GET.");
         let activeWork = [];
         if (typeof supervisor.getActiveWork === "function") {
-          try { activeWork = (await supervisor.getActiveWork({ limit: 60, includeDone: true }))?.items ?? []; }
+          try { activeWork = (await supervisor.getActiveWork({ limit: 60, includeDone: true, verifiedOnly: true }))?.items ?? []; }
           catch { activeWork = []; }
         }
         return ok(buildCatchUp({ state: supervisor.getState(), activeWork, seen: catchUpCursor.read() }));
@@ -302,6 +302,7 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
           const theme = url?.searchParams?.get("theme") ?? "";
           const includeSnoozed = ["true", "1"].includes(url?.searchParams?.get("includeSnoozed") ?? "");
           const includeDone = ["true", "1"].includes(url?.searchParams?.get("includeDone") ?? "");
+          const verifiedOnly = ["true", "1"].includes(url?.searchParams?.get("verifiedOnly") ?? "");
           const limit = Number(url?.searchParams?.get("limit") ?? 50);
           if (project.length > 160 || theme.length > 120 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
             return fail(400, "Pass project up to 160 chars, theme up to 120 chars, and limit of 1-100.");
@@ -311,6 +312,7 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
             theme: theme.trim() || null,
             includeSnoozed,
             includeDone,
+            ...(verifiedOnly ? { verifiedOnly } : {}),
             limit
           }));
         }
@@ -685,8 +687,15 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
                 .map((it) => ({ itemId: it.itemId.slice(0, 80), answer: it.answer }))
             } : {}),
             ...(Array.isArray(body.skip) ? { skip: body.skip.filter((id) => typeof id === "string").slice(0, 20).map((id) => id.slice(0, 80)) } : {}),
+            // A main checks against its copy above; the fleet computer, which
+            // owns the decision, checks again against its own (remote.js).
+            ...(expected ? { expected } : {}),
             ...sendOptions
           });
+          if (outcome?.kind === "stale") {
+            return fail(409, outcome.detail ?? "This decision changed or was already answered. Nothing was sent.",
+              { code: "stale", reason: outcome.reason ?? "resolved", sent: false, state: state() });
+          }
           if (!outcome) return fail(404, "Card or question is no longer open.", { state: state() });
           return ok({ result: outcome, state: state() });
         };

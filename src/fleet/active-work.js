@@ -1679,6 +1679,10 @@ export class ActiveWorkManager {
     theme = null,
     includeSnoozed = false,
     includeDone = false,
+    // Verified finished goals only, newest verification first (the phone's
+    // catch-up and outcome alerts). Not ranked with unfinished work, where
+    // done items (rank 0) can fall outside the limit.
+    verifiedOnly = false,
     limit = 50
   } = {}) {
     const nowMs = this.now();
@@ -1711,14 +1715,19 @@ export class ActiveWorkManager {
       .sort(sortRanked)
       .slice(0, maxItems);
 
-    const visibleItems = scoped
-      .filter((it) => {
-        if (!includeSnoozed && it.followThroughState === "snoozed") return false;
-        if (!includeDone && it.followThroughState === "done") return false;
-        return true;
-      })
-      .sort(sortRanked)
-      .slice(0, maxItems);
+    const visibleItems = verifiedOnly
+      ? scoped
+        .filter((it) => it.outcomeVerified === true && (it.state === "done" || it.followThroughState === "done"))
+        .sort((a, b) => (Date.parse(b.verifiedAt ?? "") || 0) - (Date.parse(a.verifiedAt ?? "") || 0))
+        .slice(0, maxItems)
+      : scoped
+        .filter((it) => {
+          if (!includeSnoozed && it.followThroughState === "snoozed") return false;
+          if (!includeDone && it.followThroughState === "done") return false;
+          return true;
+        })
+        .sort(sortRanked)
+        .slice(0, maxItems);
 
     // Only mirror prompts that were actually emitted on this computer. This
     // preserves the per-pass prompt cap when a hosted hub renders the same

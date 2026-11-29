@@ -122,8 +122,13 @@ export function buildCatchUp({ state = null, activeWork = [], seen = null, now =
     decisions,
     unchangedDecisions: unchanged,
     openDecisions: all.length,
-    // What a "seen" call should record: every open decision's revision.
-    seenToken: { at: new Date(now).toISOString(), revisions: Object.fromEntries(all.map((d) => [d.cardId, d.revision])) }
+    // What a "seen" call records: the decisions this catch-up showed, and
+    // those already seen at the same revision. Decisions cut off by the
+    // limit are left out, so the next look still lists them.
+    seenToken: {
+      at: new Date(now).toISOString(),
+      revisions: Object.fromEntries([...all.filter((d) => revisions[d.cardId] === d.revision), ...decisions].map((d) => [d.cardId, d.revision]))
+    }
   };
 }
 

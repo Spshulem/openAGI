@@ -60,6 +60,7 @@ export function createFleetCapability(supervisor) {
         if (typeof payload.body?.theme === 'string') url.searchParams.set('theme', payload.body.theme);
         if (payload.body?.includeSnoozed !== undefined) url.searchParams.set('includeSnoozed', String(Boolean(payload.body.includeSnoozed)));
         if (payload.body?.includeDone !== undefined) url.searchParams.set('includeDone', String(Boolean(payload.body.includeDone)));
+        if (payload.body?.verifiedOnly !== undefined) url.searchParams.set('verifiedOnly', String(Boolean(payload.body.verifiedOnly)));
         if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
       }
       if (payload.path === '/fleet/api/repo-status') {
@@ -375,6 +376,7 @@ export class RemoteFleetSupervisor {
     const sequence = ++this.requestSequence;
     let reached = false;
     let status = null;
+    let responseBody = null;
     try {
       const isDelivering = method === 'POST' && (DELIVERING.test(path) || /^\/fleet\/api\/active-work\/[^/]+\/act$/.test(path));
       const result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request', { method, path, body }, { timeoutMs: isDelivering ? DELIVERY_TIMEOUT_MS : REQUEST_TIMEOUT_MS });
@@ -396,6 +398,7 @@ export class RemoteFleetSupervisor {
         this.emitIfChanged();
       }
       status = result.response?.status ?? null;
+      responseBody = result.response?.body ?? null;
       if (status !== 200) throw new Error(result.response?.body?.error || 'Fleet request failed');
       return result.response.body;
     } catch (error) {
@@ -419,7 +422,12 @@ export class RemoteFleetSupervisor {
       const timedOut = !reached && /timed out|timeout|aborted/i.test(rawMsg);
       throw Object.assign(new Error(failure.message), {
         reached, status, unsupportedRoute, timedOut, kind: failure.kind, retryable: failure.retryable, uncertain: failure.uncertain,
-        nodeAcknowledged: error?.nodeAcknowledged === true
+        nodeAcknowledged: error?.nodeAcknowledged === true,
+        // The computer's own refusal (for example a stale decision), so it
+        // reaches the device as given.
+        responseCode: reached && typeof responseBody?.code === 'string' ? responseBody.code : null,
+        responseReason: reached && typeof responseBody?.reason === 'string' ? responseBody.reason : null,
+        responseError: reached && typeof responseBody?.error === 'string' ? responseBody.error : null
       });
     }
   }
@@ -1098,6 +1106,11 @@ export class RemoteFleetSupervisor {
       const delivery = withDeliveryOutcome(res.delivery);
       return { ...res, delivery, ...(res.outcome ? {} : { outcome: deliveryOutcome(delivery) }) };
     } catch (error) {
+      // The fleet computer, which owns the decision, found it answered,
+      // resolved or replaced since the device showed it: nothing ran there.
+      if (error.status === 409 && error.responseCode === 'stale') {
+        return { ok: false, kind: 'stale', status: 'stale', reason: error.responseReason ?? 'resolved', detail: error.responseError ?? String(error.message ?? '') };
+      }
       const legacyRouteMissing = Boolean(error.unsupportedRoute) || /unknown fleet route|unsupported fleet request/i.test(String(error?.message ?? ''));
       if (error.status === 404 && !legacyRouteMissing) return null;
       if (!legacyRouteMissing) {
