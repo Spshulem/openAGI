@@ -3,6 +3,11 @@ import Foundation
 import Observation
 import SupervisorChannelsKit
 import WatchConnectivity
+import os
+
+/// What the WatchConnectivity link does, for diagnosing the paired
+/// simulators and devices (Console: subsystem sh.openagi.link).
+let watchLinkLog = Logger(subsystem: "sh.openagi.link", category: "watch")
 
 /// Carries a value the compiler cannot prove Sendable (a WatchConnectivity
 /// payload of plist types) into a closure that only reads it.
@@ -95,10 +100,14 @@ final class WatchStore: NSObject {
             }
             if session.isReachable {
                 let id = entry.id
-                session.sendMessage(payload, replyHandler: { reply in
+                // @Sendable: WatchConnectivity calls these on its own queue,
+                // never the main actor.
+                session.sendMessage(payload, replyHandler: { @Sendable reply in
                     let report = SupervisorWatchLink.decode(SupervisorPhoneReport.self, from: reply)
                     Task { @MainActor in if report != nil { WatchStore.shared.apply(.received(actionId: id)) } }
-                }, errorHandler: nil)
+                }, errorHandler: { @Sendable error in
+                    watchLinkLog.error("act \(id, privacy: .public) not delivered now: \(error.localizedDescription, privacy: .public); queued with the system")
+                })
             }
         }
         save()
@@ -135,7 +144,7 @@ final class WatchStore: NSObject {
         let payload = SupervisorWatchLink.encode(command)
         if WCSession.default.isReachable {
             let box = WatchSendableBox(value: payload)
-            WCSession.default.sendMessage(payload, replyHandler: nil) { _ in WCSession.default.transferUserInfo(box.value) }
+            WCSession.default.sendMessage(payload, replyHandler: nil) { @Sendable _ in WCSession.default.transferUserInfo(box.value) }
         } else {
             WCSession.default.transferUserInfo(payload)
         }
@@ -224,6 +233,7 @@ extension WatchStore: WCSessionDelegate {
     nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
         let snapshot = SupervisorWatchLink.decode(SupervisorWatchSnapshot.self, from: session.receivedApplicationContext)
         let reachable = session.isReachable
+        watchLinkLog.notice("activated state=\(activationState.rawValue) reachable=\(reachable) companionInstalled=\(session.isCompanionAppInstalled) snapshot=\(snapshot != nil) error=\(error?.localizedDescription ?? "none", privacy: .public)")
         Task { @MainActor in
             if let snapshot { self.accept(snapshot) }
             self.setReachable(reachable)
@@ -234,16 +244,19 @@ extension WatchStore: WCSessionDelegate {
 
     nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
         let reachable = session.isReachable
+        watchLinkLog.notice("reachable=\(reachable)")
         Task { @MainActor in self.setReachable(reachable) }
     }
 
     nonisolated func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
         guard let snapshot = SupervisorWatchLink.decode(SupervisorWatchSnapshot.self, from: applicationContext) else { return }
+        watchLinkLog.notice("snapshot cards=\(snapshot.cards.count) hub=\(snapshot.hubReachable)")
         Task { @MainActor in self.accept(snapshot) }
     }
 
     nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
         guard let report = SupervisorWatchLink.decode(SupervisorPhoneReport.self, from: message) else { return }
+        watchLinkLog.notice("report \(String(describing: report), privacy: .public)")
         Task { @MainActor in self.apply(report) }
     }
 

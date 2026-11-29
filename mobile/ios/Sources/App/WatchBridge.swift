@@ -2,6 +2,9 @@ import Foundation
 import Speech
 import SupervisorChannelsKit
 import WatchConnectivity
+import os
+
+private let phoneLinkLog = Logger(subsystem: "sh.openagi.link", category: "phone")
 
 /// The iPhone side of the Apple Watch link. The Watch holds no hub credential:
 /// this bridge sends its confirmed actions through `SupervisorActionCenter`
@@ -42,7 +45,10 @@ final class WatchBridge: NSObject, WCSessionDelegate {
     }
 
     func sendSnapshot() async {
-        guard let session, session.activationState == .activated, session.isPaired, session.isWatchAppInstalled else { return }
+        guard let session, session.activationState == .activated, session.isPaired, session.isWatchAppInstalled else {
+            phoneLinkLog.notice("no snapshot: activated=\(self.session?.activationState == .activated) paired=\(self.session?.isPaired ?? false) installed=\(self.session?.isWatchAppInstalled ?? false)")
+            return
+        }
         var snapshot = SupervisorWatchSnapshot(hubReachable: false, cards: [])
         if let client = SupervisorActionCenter.shared.clientFactory() {
             if let state = try? await client.fleetState() {
@@ -54,7 +60,12 @@ final class WatchBridge: NSObject, WCSessionDelegate {
         for entry in SupervisorActionCenter.shared.outbox.entries where entry.action.origin == .watch {
             snapshot.actionStates[entry.id] = entry.state
         }
-        try? session.updateApplicationContext(SupervisorWatchLink.encode(snapshot))
+        do {
+            try session.updateApplicationContext(SupervisorWatchLink.encode(snapshot))
+            phoneLinkLog.notice("snapshot sent cards=\(snapshot.cards.count) hub=\(snapshot.hubReachable)")
+        } catch {
+            phoneLinkLog.error("snapshot not sent: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private func report(_ report: SupervisorPhoneReport) {
@@ -66,7 +77,7 @@ final class WatchBridge: NSObject, WCSessionDelegate {
         let payload = SupervisorWatchLink.encode(report)
         if session.isReachable {
             let box = UncheckedSendableBox(value: payload)
-            session.sendMessage(payload, replyHandler: nil) { _ in WCSession.default.transferUserInfo(box.value) }
+            session.sendMessage(payload, replyHandler: nil) { @Sendable _ in WCSession.default.transferUserInfo(box.value) }
         } else {
             // Queued by the system and delivered when the Watch is in reach.
             session.transferUserInfo(payload)
@@ -74,6 +85,7 @@ final class WatchBridge: NSObject, WCSessionDelegate {
     }
 
     private func handle(_ command: SupervisorWatchCommand) {
+        phoneLinkLog.notice("command \(String(describing: command), privacy: .public)")
         switch command {
         case let .act(action):
             report(.received(actionId: action.id))
@@ -113,10 +125,23 @@ final class WatchBridge: NSObject, WCSessionDelegate {
 
     struct TranscriptError: Error { let message: String }
 
+    /// The recognizer can call back more than once; only the first answer
+    /// resumes the continuation.
+    final class TranscriptOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        func claim() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if done { return false }
+            done = true
+            return true
+        }
+    }
+
     /// On-device speech recognition of a short recording.
-    static func transcript(of file: URL) async -> Result<String, TranscriptError> {
+    nonisolated static func transcript(of file: URL) async -> Result<String, TranscriptError> {
         let status = await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+            SFSpeechRecognizer.requestAuthorization { @Sendable in continuation.resume(returning: $0) }
         }
         guard status == .authorized else {
             return .failure(TranscriptError(message: "Allow Speech Recognition for OpenAGI on your iPhone."))
@@ -132,18 +157,18 @@ final class WatchBridge: NSObject, WCSessionDelegate {
         let request = SFSpeechURLRecognitionRequest(url: file)
         request.shouldReportPartialResults = false
         request.requiresOnDeviceRecognition = true
+        let once = TranscriptOnce()
         return await withCheckedContinuation { continuation in
-            var finished = false
-            recognizer.recognitionTask(with: request) { result, error in
-                guard !finished else { return }
+            // @Sendable: Speech calls back on its own queue.
+            recognizer.recognitionTask(with: request) { @Sendable result, error in
                 if let result, result.isFinal {
-                    finished = true
+                    guard once.claim() else { return }
                     let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
                     continuation.resume(returning: text.isEmpty
                         ? .failure(TranscriptError(message: "Nothing was heard. Try again."))
                         : .success(text))
                 } else if error != nil {
-                    finished = true
+                    guard once.claim() else { return }
                     continuation.resume(returning: .failure(TranscriptError(message: "Could not understand that recording. Try again.")))
                 }
             }
@@ -153,6 +178,7 @@ final class WatchBridge: NSObject, WCSessionDelegate {
     // MARK: WCSessionDelegate
 
     nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+        phoneLinkLog.notice("activated state=\(activationState.rawValue) paired=\(session.isPaired) installed=\(session.isWatchAppInstalled) reachable=\(session.isReachable) error=\(error?.localizedDescription ?? "none", privacy: .public)")
         Task { @MainActor in
             SupervisorActionCenter.shared.drain()
             await self.sendSnapshot()
