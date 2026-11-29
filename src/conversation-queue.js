@@ -49,9 +49,13 @@ const fileName = (sessionId) => `${crypto.createHash("sha256").update(sessionId)
 
 // What makes two submissions "the same message": a retry of the same id with
 // this digest attaches to it; the same id with another digest is refused.
-export function submissionDigest({ text, attachments = [], focusedCardId = null }) {
+// A focused coding thread joins the digest only when present, so a message
+// queued before threads could be focused keeps the digest it was stored with.
+export function submissionDigest({ text, attachments = [], focusedCardId = null, focusedThreadKey = null }) {
   const pictures = (attachments ?? []).map((image) => crypto.createHash("sha256").update(String(image?.data ?? "")).digest("hex"));
-  return crypto.createHash("sha256").update(JSON.stringify([String(text ?? ""), pictures, focusedCardId ?? null])).digest("hex");
+  const parts = [String(text ?? ""), pictures, focusedCardId ?? null];
+  if (focusedThreadKey) parts.push(focusedThreadKey);
+  return crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
 export class ConversationQueue {

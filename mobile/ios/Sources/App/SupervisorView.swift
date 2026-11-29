@@ -44,12 +44,15 @@ struct SupervisorView: View {
     @State private var busyActionID: String?
     @State private var actionNote: (id: String, note: SupervisorFormat.Note)?
     @State private var actionNoteThread: String?
-    @State private var selectedCardIndex = 0
+    // The deck's card and the chat's reply target, tracked by card id (see
+    // SupervisorComposerFocus): a refresh that reorders cards never moves a
+    // reply onto a card the owner did not pick.
+    @State private var deckFocus = SupervisorComposerFocus()
+    @State private var didRestoreFocus = false
     @State private var selectedProjectChannel: String? = nil
     @State private var selectedSubchannel: String? = nil
     @State private var activeLabelFilters: Set<String> = []
     @State private var initialBrowseMode: BoardBrowseMode = .themes
-    @State private var clearedFocusCardID: String?
     @State private var selectedMessage: UUID?
     @State private var browserThread: ConversationThread = .supervisor
     // UI tests start expanded so card actions are reachable; pass
@@ -62,6 +65,7 @@ struct SupervisorView: View {
     @State private var toastDismissTask: Task<Void, Never>? = nil
     @State private var pendingArchiveConfirmation: ArchiveConfirmationRequest? = nil
     @State private var retriedContextOpenKey: String? = nil
+    @State private var droppedTitles: [String: String] = [:]
     @State private var showingQuickTaskBar = false
     @State private var quickTaskTitle = ""
     @State private var creatingQuickTask = false
@@ -306,8 +310,7 @@ struct SupervisorView: View {
     }
 
     private var clampedCardIndex: Int {
-        guard !displayedCards.isEmpty else { return 0 }
-        return min(max(0, selectedCardIndex), displayedCards.count - 1)
+        deckFocus.index(in: displayedCards.map(\.id))
     }
 
     private var currentCard: SupervisorCard? {
@@ -407,15 +410,15 @@ struct SupervisorView: View {
                 await refresh()
             }
         }
-        .onChange(of: displayedCards.map(\.id)) { _, ids in
-            if selectedCardIndex >= ids.count {
-                selectedCardIndex = max(0, ids.count - 1)
-            }
-            syncFocusedCard()
+        .onChange(of: displayedCards.map(\.id)) { previous, _ in
+            reconcileFocus(previousIDs: previous)
         }
-        .onChange(of: selectedCardIndex) { _, _ in
-            clearedFocusCardID = nil
-            syncFocusedCard()
+        .onAppear { restoreFocusIfNeeded() }
+        // Another Supervisor conversation was picked (this view stays): its
+        // own saved target, never the previous conversation's.
+        .onChange(of: conversation.identity) { _, _ in
+            didRestoreFocus = false
+            restoreFocusIfNeeded()
         }
         .onChange(of: conversation.isSending) { _, sending in
             if !sending { Task { await refresh() } }
@@ -469,7 +472,8 @@ struct SupervisorView: View {
                 },
                 onCardReply: { targetCard, text, attachments in
                     await act(targetCard, action: SupervisorCardAction(op: "reply", label: "Reply", value: text), images: attachments)
-                }
+                },
+                onAskSupervisor: showsInlineChat ? { askSupervisor(about: thread, card: card) } : nil
             )
         }
         .sheet(item: $activeSheet) { sheet in
@@ -618,9 +622,9 @@ struct SupervisorView: View {
                     onMergeGreen: { Task { await batchAct(op: "merge_green", filter: "green_prs") } },
                     onOpenContext: { card in openContext(for: card) },
                     onReplyInChat: { card in
-                        model.workspaceChannel = .general
-                        clearedFocusCardID = nil
-                        conversation.focusedCardID = card.id
+                        // The chosen card stays the target after the next
+                        // refresh, wherever it sits in the deck.
+                        focusCard(card.id)
                         conversation.requestComposerFocus()
                     },
                     onAct: { card, action in
@@ -766,37 +770,98 @@ struct SupervisorView: View {
         case .general:
             selectedProjectChannel = nil
             selectedSubchannel = nil
-            selectedCardIndex = 0
         case .project(let name):
             selectedProjectChannel = name
             selectedSubchannel = nil
-            selectedCardIndex = 0
         case .subchannel(let project, let sub):
             selectedProjectChannel = project
             selectedSubchannel = sub
-            selectedCardIndex = 0
         case .needsYou, .tasks, .sessions, .activity:
             break
         }
     }
 
     private var focusedPlaceholder: String {
-        if let card = currentCard, conversation.focusedCardID == card.id {
-            return "Reply to decision or ask Supervisor…"
+        switch recipient.kind {
+        case .general: return "Ask Supervisor or route a bug…"
+        case .card: return "Reply about this decision…"
+        case .thread: return "Ask about this coding thread…"
         }
-        return "Ask Supervisor or route a bug…"
     }
 
-    private func syncFocusedCard() {
-        guard let card = currentCard else {
-            conversation.focusedCardID = nil
-            return
-        }
-        if clearedFocusCardID == card.id {
-            conversation.focusedCardID = nil
+    // Who gets the next message and what it is about, for the composer.
+    private var recipient: SupervisorRecipient {
+        deckFocus.recipient(
+            cardTitle: { id in
+                cards.first(where: { $0.id == id }).map { $0.decisionHeadline ?? $0.headline }
+            },
+            threadTitle: { key in
+                state?.snapshot?.threads.first(where: { $0.key == key }).map(SupervisorFormat.name)
+            }
+        )
+    }
+
+    private var droppedCardTitle: String? {
+        guard let id = deckFocus.droppedCardID else { return nil }
+        return droppedTitles[id] ?? "That decision"
+    }
+
+    // The reply target the conversation last kept (it survives relaunch);
+    // read once per view so the deck opens on the card being discussed.
+    private func restoreFocusIfNeeded() {
+        guard !didRestoreFocus else { return }
+        didRestoreFocus = true
+        deckFocus = SupervisorComposerFocus(selectedCardID: conversation.selectedCardID,
+                                            focusedCardID: conversation.focusedCardID,
+                                            focusedThreadKey: conversation.focusedThreadKey)
+        if state != nil { reconcileFocus(previousIDs: []) }
+    }
+
+    // A fresh card list: keep the target by id, drop it if it closed.
+    private func reconcileFocus(previousIDs: [String]) {
+        guard state != nil else { return }
+        restoreFocusIfNeeded()
+        // Titles of open cards, so a card that closes can still be named.
+        var titles = Dictionary(activeCards.map { ($0.id, $0.decisionHeadline ?? $0.headline) }, uniquingKeysWith: { first, _ in first })
+        if let dropped = deckFocus.droppedCardID, let title = droppedTitles[dropped] { titles[dropped] = title }
+        if let focused = deckFocus.focusedCardID, let title = droppedTitles[focused], titles[focused] == nil { titles[focused] = title }
+        droppedTitles = titles
+        deckFocus.reconcile(liveIDs: displayedCards.map(\.id), previousIDs: previousIDs,
+                            openIDs: Set(activeCards.map(\.id)),
+                            liveThreadKeys: state?.snapshot.map { Set($0.threads.map(\.key)) })
+        applyFocus()
+    }
+
+    // Owner actions and refreshes change `deckFocus`; this hands the result
+    // to the conversation, which sends it and keeps it across relaunch.
+    private func applyFocus() {
+        conversation.focusedCardID = deckFocus.focusedCardID
+        conversation.focusedThreadKey = deckFocus.focusedThreadKey
+        conversation.selectedCardID = deckFocus.selectedCardID
+    }
+
+    private func focusCard(_ id: String) {
+        model.workspaceChannel = .general
+        selectedProjectChannel = nil
+        selectedSubchannel = nil
+        isDeckExpanded = true
+        deckFocus.focus(cardID: id)
+        applyFocus()
+    }
+
+    // Ask Supervisor from a coding thread: its open card when it has one,
+    // otherwise the thread itself. The chat opens with the composer ready.
+    private func askSupervisor(about thread: FleetThread, card: SupervisorCard?) {
+        openThread = nil
+        activeSheet = nil
+        if let card, activeCards.contains(where: { $0.id == card.id }) {
+            focusCard(card.id)
         } else {
-            conversation.focusedCardID = card.id
+            model.workspaceChannel = .general
+            deckFocus.focus(threadKey: thread.key)
+            applyFocus()
         }
+        conversation.requestComposerFocus()
     }
 
     // MARK: - Toolbar
@@ -1355,35 +1420,10 @@ struct SupervisorView: View {
                 quickTaskComposerBar
                     .padding(.horizontal, 12)
             }
-            if let card = currentCard {
-                if composerFocused {
-                    // Collapse deck into a sleek 1-line focus bar while typing so
-                    // history and composer stay comfortable above the keyboard.
-                    if conversation.focusedCardID == card.id {
-                        HStack(spacing: 8) {
-                            Image(systemName: "arrowshape.turn.up.left.fill")
-                                .font(.caption2)
-                                .foregroundStyle(Theme.live)
-                            Text("Replying to: \(card.headline)")
-                                .font(Theme.Typography.caption.weight(.medium))
-                                .foregroundStyle(Theme.ink)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Button {
-                                clearedFocusCardID = card.id
-                                conversation.focusedCardID = nil
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(Theme.muted)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Clear card focus")
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                    }
-                } else if isDeckExpanded {
+            // While typing the deck folds away; the recipient line below
+            // still says what the message is about.
+            if let card = currentCard, !composerFocused {
+                if isDeckExpanded {
                     SupervisorCardDeckView(
                         cards: displayedCards,
                         index: clampedCardIndex,
@@ -1391,7 +1431,10 @@ struct SupervisorView: View {
                         busyCardID: busyCardID ?? busyQuestionID,
                         threads: state?.snapshot?.threads ?? [],
                         onSelectIndex: { newIndex in
-                            selectedCardIndex = min(max(0, newIndex), max(0, displayedCards.count - 1))
+                            let ids = displayedCards.map(\.id)
+                            guard !ids.isEmpty else { return }
+                            deckFocus.select(ids[min(max(0, newIndex), ids.count - 1)])
+                            applyFocus()
                         },
                         onCollapse: {
                             withAnimation(.spring(duration: 0.22)) {
@@ -1403,13 +1446,13 @@ struct SupervisorView: View {
                         },
                         onOpenContext: { target in openContext(for: target) },
                         onReplyInChat: { target in
-                            clearedFocusCardID = nil
-                            conversation.focusedCardID = target.id
+                            deckFocus.focus(cardID: target.id)
+                            applyFocus()
                             conversation.requestComposerFocus()
                         },
-                        onClearFocus: { target in
-                            clearedFocusCardID = target.id
-                            conversation.focusedCardID = nil
+                        onClearFocus: { _ in
+                            deckFocus.clearFocus()
+                            applyFocus()
                         },
                         onAct: { target, action in
                             handleOrConfirmCardAction(target, action: action)
@@ -1422,6 +1465,17 @@ struct SupervisorView: View {
                         .padding(.horizontal, 12)
                 }
             }
+            SupervisorRecipientLine(
+                recipient: recipient,
+                droppedTitle: droppedCardTitle,
+                showsGeneral: currentCard != nil,
+                onClear: {
+                    deckFocus.clearFocus()
+                    applyFocus()
+                },
+                onDismissDropped: { deckFocus.acknowledgeDropped() }
+            )
+            .padding(.horizontal, 12)
         }
         .animation(.spring(duration: 0.22), value: isDeckExpanded)
     }
@@ -1606,13 +1660,14 @@ struct SupervisorView: View {
     private func accept(_ sequence: Int, _ fresh: FleetState) {
         guard sequence >= applied else { return }
         applied = sequence
+        let previousDeck = displayedCards.map(\.id)
         state = fresh
         model.latestFleetState = fresh
         let liveIDs = Set(SupervisorFormat.resolvedCards(fresh).map(\.id))
         optimisticallyDismissedCardIDs = optimisticallyDismissedCardIDs.filter { liveIDs.contains($0) || inFlightCardIDs.contains($0) }
         loadError = nil
         lastLoadFailed = false
-        syncFocusedCard()
+        reconcileFocus(previousIDs: previousDeck)
         applyRequestedFocus(model.requestedFocusCardID)
         applyRequestedContextOpen(cardID: model.requestedOpenContextCardID, threadKey: model.requestedOpenThreadKey)
     }
@@ -1621,13 +1676,7 @@ struct SupervisorView: View {
         guard let cardID, !cardID.isEmpty else { return }
         optimisticallyDismissedCardIDs.remove(cardID)
         guard let idx = displayedCards.firstIndex(where: { $0.id == cardID || $0.questionId == cardID }) else { return }
-        model.workspaceChannel = .general
-        selectedProjectChannel = nil
-        selectedSubchannel = nil
-        selectedCardIndex = idx
-        isDeckExpanded = true
-        clearedFocusCardID = nil
-        conversation.focusedCardID = displayedCards[idx].id
+        focusCard(displayedCards[idx].id)
         model.requestedFocusCardID = nil
     }
 
@@ -1895,9 +1944,6 @@ struct SupervisorView: View {
         inFlightCardIDs.insert(card.id)
         withAnimation(.spring(duration: 0.22)) {
             optimisticallyDismissedCardIDs.insert(card.id)
-            if selectedCardIndex >= displayedCards.count {
-                selectedCardIndex = max(0, displayedCards.count - 1)
-            }
         }
         showToast(optimisticToastText(for: card, action: action))
         statusNote = nil
@@ -4120,6 +4166,8 @@ private struct ThreadDetailSheet: View {
     var onCardPrimary: (SupervisorCard, SupervisorCardAction) -> Void = { _, _ in }
     var onCardConfirmedArchive: (SupervisorCard, SupervisorCardAction) -> Void = { _, _ in }
     var onCardReply: ((SupervisorCard, String, [ChatAttachment]) async -> Bool)? = nil
+    // Opens the Supervisor chat about this thread (its card when it has one).
+    var onAskSupervisor: (() -> Void)? = nil
 
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -4277,6 +4325,16 @@ private struct ThreadDetailSheet: View {
                                 .font(.footnote.weight(.semibold))
                                 .foregroundStyle(Theme.live)
                         }
+                    }
+                    if let onAskSupervisor {
+                        Button(action: onAskSupervisor) {
+                            Label("Ask Supervisor about this", systemImage: "binoculars")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(Theme.live)
+                                .frame(minHeight: 44, alignment: .leading)
+                        }
+                        .accessibilityHint("Opens the Supervisor chat with this thread selected. Follow-ups stay about it.")
+                        .accessibilityIdentifier("thread-ask-supervisor")
                     }
                 }
 
