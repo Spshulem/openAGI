@@ -139,3 +139,15 @@ test("a burst of outcomes past the per-pass cap and the read window is alerted i
   assert.equal(new Set(ids).size, 70);
   assert.equal(ids[0], "outcome:b00");
 });
+
+test("a phone waiting for a new pass never holds back another phone's outcome alerts", async (t) => {
+  const h = harness(t);
+  h.store.put("mobile:stale", { pass: "p1.stale", key: h.key, env: "sandbox", previews: "full", outcomes: true, activities: false });
+  h.store.records.get("mobile:stale").renew = true;
+  h.work.items = Array.from({ length: 61 }, (_, i) => done(`g${String(i).padStart(2, "0")}`, 1 + i / 100));
+  for (let step = 0; step < 40; step += 1) {
+    h.now = T0 + (5 + step * 2) * 60_000;
+    await h.push.flush(); await h.push.outcomesTask;
+  }
+  assert.equal(h.alerts().length, 61, "the healthy phone gets every outcome");
+});

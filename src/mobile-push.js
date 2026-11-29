@@ -491,7 +491,9 @@ export class MobilePush {
   // cannot be read (that says nothing about what finished).
   async readOutcomes(registrations) {
     this.outcomesFromCache = false;
-    const opted = registrations.filter((r) => r.outcomes === true && r.alerts !== false);
+    // Phones waiting for a new pass are sent nothing, so their position
+    // never moves; they must not hold the others back.
+    const opted = registrations.filter((r) => r.outcomes === true && r.alerts !== false && !r.renew);
     if (!opted.length) return null;
     if (typeof this.supervisor?.getActiveWork !== "function") return null;
     // From the earliest point any phone still needs (its last alerted

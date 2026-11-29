@@ -266,6 +266,7 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
         let activeWork = null;
         let outcomesComplete = true;
         const seen = catchUpCursor.read();
+        const outcomesReadAt = Date.now();
         if (typeof supervisor.getActiveWork === "function") {
           try {
             const verifiedSince = catchUpOutcomesSince(seen);
@@ -274,7 +275,7 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
             outcomesComplete = !activeWork || activeWork.length < CATCH_UP_OUTCOME_WINDOW;
           } catch { activeWork = null; }
         }
-        return ok(buildCatchUp({ state: supervisor.getState(), activeWork, outcomesComplete, seen }));
+        return ok(buildCatchUp({ state: supervisor.getState(), activeWork, outcomesComplete, outcomesReadAt, seen }));
       }
       if (parts.length === 2 && parts[0] === "catch-up" && parts[1] === "seen") {
         if (method !== "POST") return fail(405, "Use POST.");

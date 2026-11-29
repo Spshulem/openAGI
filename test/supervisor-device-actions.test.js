@@ -443,3 +443,21 @@ test("more verified outcomes than one window are all shown across looks", async 
   }
   assert.equal(shown.size, 61, "none skipped");
 });
+
+test("a goal verified while the outcome read was on its way is shown next time", async (t) => {
+  const h = harness(t);
+  const items = [];
+  h.supervisor.getActiveWork = async () => {
+    const answer = structuredClone(items);
+    // Verified on the computer after it answered, before the answer arrived.
+    items.push({ id: "aw_late", goal: "Verified during the read", state: "done", outcomeVerified: true, verifiedAt: new Date(Date.now() - 1000).toISOString() });
+    await new Promise((r) => setTimeout(r, 30));
+    return { items: answer };
+  };
+  const first = await h.call("GET", "/fleet/api/catch-up");
+  assert.equal(first.body.outcomes.length, 0);
+  await h.call("POST", "/fleet/api/catch-up/seen", first.body.seenToken);
+  h.supervisor.getActiveWork = async () => ({ items });
+  const next = await h.call("GET", "/fleet/api/catch-up");
+  assert.deepEqual(next.body.outcomes.map((o) => o.id), ["aw_late"]);
+});
