@@ -293,6 +293,34 @@ listed path are refused with `401`. Shapes are the daemon's
   `404` when the id is unknown.
 - Question and action ids are checked again by the route (`[A-Za-z0-9_-]{1,80}`)
   and a longer id is `400`.
+- Every card in a fleet response carries `revision`: a 16-hex name for the
+  decision it asks. It changes when the decision does (a new ask, other
+  options, a new PR head), not when the card is reworded.
+- `POST /fleet/api/cards/:id/act` (phone and Watch use this one route) takes
+  two optional guards. With both, a double tap or a retry is one action,
+  and an outdated decision is never acted on:
+  - `idempotencyKey` (8-160 of `A-Z a-z 0-9 _ . : -`): the first request
+    acts; a repeat with the same key and the same action gets the first
+    outcome back with `duplicate: true`, or waits for it while it runs, and
+    never acts again (also after a hub restart). The same key with a
+    different action is `409 {code: "idempotency_conflict", sent: false}`.
+  - `expected: {revision?, headSha?, itemIds?}`: what the device showed.
+    When the decision was answered (`itemIds` already delivered or queued),
+    resolved (closed) or superseded (another revision, another PR head), the
+    reply is `409 {code: "stale", reason: "answered" | "resolved" |
+    "superseded", sent: false, state}` and nothing is sent. A replay of a key
+    that already acted returns that outcome, not `stale`.
+  Without them the route behaves as before (`404` for a closed card).
+- `GET /fleet/api/catch-up` → `{generatedAt, since, summary, outcomes,
+  actions, decisions, unchangedDecisions, openDecisions, seenToken}`:
+  verified finished Active Work (`outcomeVerified`), what the Supervisor did
+  on its own, and decisions new or changed since the owner last looked
+  (`since`; the last 24 h on a first look). Decisions at the revision the
+  owner already saw are counted in `unchangedDecisions`, not listed.
+- `POST /fleet/api/catch-up/seen` with the `seenToken` (`{at, revisions}`)
+  records that look for every device. It never moves backwards.
+- `GET /mobile/capabilities` reports `catchUp`, `cardActGuards` and
+  `outcomeAlerts` when the hub has them.
 
 Supervisor chat is the ordinary `POST /message` with `"thread": "supervisor"`
 (§3.1). The agent has two read-only tools for it, `fleet_status` and
@@ -868,6 +896,10 @@ X-OpenAGI-Node-ID: <nodeId>
 - `key`: the phone's envelope key, base64url without padding, exactly 32
   bytes. Never sent to the relay.
 - `env`: `sandbox` or `production`.
+- `outcomes` (optional boolean, default `false`): the app can show a
+  verified-outcome alert. Then each Active Work goal verified done after the
+  phone opted in alerts once (envelope kind `alert`, `questionId`
+  `outcome:<id>`, `outcome: true`, no options). Older apps never send it.
 - `activities` (optional boolean, default `true`): `false` means alerts only;
   the daemon never sends a Live Activity start, update or end for this phone.
   A relay `400 no_live_activity` (a pass registered without a push-to-start

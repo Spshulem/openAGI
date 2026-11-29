@@ -2167,7 +2167,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "GET" && pathname === "/mobile/capabilities") {
         res.setHeader("Cache-Control", "no-store");
-        return sendJson(res, 200, { protocol: 1, imageAttachments: true, conversationCatalog: true });
+        // catchUp: GET /fleet/api/catch-up; cardActGuards: card acts take an
+        // idempotencyKey and the `expected` decision revision; outcomeAlerts:
+        // a phone may register outcomes: true for verified-outcome alerts.
+        return sendJson(res, 200, { protocol: 1, imageAttachments: true, conversationCatalog: true, catchUp: true, cardActGuards: true, outcomeAlerts: true });
       }
       if (method === "GET" && pathname === "/brief/today") {
         const rawLimit = Number.parseInt(url.searchParams.get("limit") ?? "5", 10);

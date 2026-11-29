@@ -1,0 +1,181 @@
+// One owner action, once. A phone or Watch names each card action with an
+// idempotency key; a double tap, a retry after a dropped connection, or a
+// queued send replayed after reconnecting all carry the same key, and only
+// the first one acts. Later ones get the first one's outcome back (marked
+// duplicate) or, while it still runs, wait for it. The same key with a
+// different action is refused, never run.
+//
+// Also: the card revision a device shows, so the hub can tell at send time
+// whether the decision on screen is still the one open here.
+import { createHash } from "node:crypto";
+import path from "node:path";
+import { readJsonFile, writeJsonAtomic, ensureDir } from "../file-utils.js";
+
+export const IDEMPOTENCY_KEY = /^[A-Za-z0-9_.:-]{8,160}$/;
+const KEEP_MS = 48 * 60 * 60 * 1000;
+const KEEP_MAX = 500;
+
+export class ActIdempotencyError extends Error {
+  constructor(code, status, message) {
+    super(message);
+    this.name = "ActIdempotencyError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+const digest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+/// What makes two requests "the same action": the card, the operation, the
+/// value, per-question answers and skips. Images count by content.
+export function actFingerprint(cardId, body = {}) {
+  const items = Array.isArray(body.items)
+    ? body.items.map((it) => [String(it?.itemId ?? ""), String(it?.answer ?? "")]).sort((a, b) => a[0].localeCompare(b[0]))
+    : null;
+  const skip = Array.isArray(body.skip) ? body.skip.map(String).sort() : null;
+  const images = Array.isArray(body.images) ? body.images.map((img) => digest(String(img?.data ?? img ?? ""))) : null;
+  return digest([String(cardId), String(body.op ?? "primary").toLowerCase(), body.value ?? null, items, skip, images,
+    body.confirmed === true, body.clarification ?? null, body.instructions ?? null]);
+}
+
+/// A stable name for the decision a card asks for. It changes when the
+/// decision does (a new ask, other options, another PR head), not when the
+/// card's wording is refreshed or its delivery state moves.
+export function cardRevision(card, question = null) {
+  if (!card || typeof card !== "object") return null;
+  const action = (a) => (a && typeof a === "object" ? [String(a.op ?? ""), a.value ?? null] : null);
+  return digest([
+    String(card.id ?? ""),
+    card.questionId ?? null,
+    question?.lastAskedAt ?? question?.createdAt ?? null,
+    card.prRef ?? null,
+    card.headSha ?? null,
+    Array.isArray(card.options) ? card.options.map(String) : [],
+    action(card.primaryAction),
+    action(card.secondaryAction),
+    Array.isArray(card.questionItems) ? card.questionItems.map((it) => String(it?.itemId ?? it?.id ?? "")) : []
+  ]).slice(0, 16);
+}
+
+/// `state` with each card's `revision`. Returns a shallow copy; never mutates.
+export function withCardRevisions(state) {
+  if (!state || typeof state !== "object" || !Array.isArray(state.cards)) return state;
+  const questions = new Map((Array.isArray(state.questions) ? state.questions : []).filter((q) => q?.id).map((q) => [q.id, q]));
+  return {
+    ...state,
+    cards: state.cards.map((card) => (card && typeof card === "object"
+      ? { ...card, revision: cardRevision(card, questions.get(card.questionId ?? card.id) ?? null) }
+      : card))
+  };
+}
+
+/// Whether the decision a device showed (`expected`) is still the one open.
+/// Returns null when it is, else { reason, detail }:
+///   - resolved: no open card or question by that id any more;
+///   - answered: the per-question items sent are already delivered;
+///   - superseded: the card asks something else now (a new ask, other
+///     options, a new PR head).
+export function staleReason(state, cardId, expected = null) {
+  if (!expected || typeof expected !== "object") return null;
+  const cards = Array.isArray(state?.cards) ? state.cards : [];
+  const card = cards.find((c) => c && (c.id === cardId || c.questionId === cardId)) ?? null;
+  if (!card) {
+    return { reason: "resolved", detail: "This decision was already answered or resolved. Nothing was sent." };
+  }
+  const questions = Array.isArray(state?.questions) ? state.questions : [];
+  const question = questions.find((q) => q?.id === (card.questionId ?? card.id)) ?? null;
+  if (question && question.status && question.status !== "open") {
+    return { reason: "resolved", detail: "This decision was already answered or resolved. Nothing was sent." };
+  }
+  if (typeof expected.revision === "string" && expected.revision && expected.revision !== cardRevision(card, question)) {
+    return { reason: "superseded", detail: "This decision changed since it was shown. Nothing was sent; review the current one." };
+  }
+  if (typeof expected.headSha === "string" && expected.headSha && card.headSha
+      && !String(card.headSha).startsWith(expected.headSha.slice(0, 7)) && !expected.headSha.startsWith(String(card.headSha).slice(0, 7))) {
+    return { reason: "superseded", detail: `The pull request moved to a new head (${String(card.headSha).slice(0, 7)}). Nothing was sent; review it again.` };
+  }
+  if (Array.isArray(expected.itemIds) && expected.itemIds.length && Array.isArray(card.questionItems)) {
+    // Delivered, or queued for an agent that is busy: either way the answer
+    // is already on its way and must not be sent twice.
+    const done = new Set(card.questionItems.filter((it) => ["delivered", "queued"].includes(String(it?.state?.status ?? "")))
+      .map((it) => String(it?.itemId ?? it?.id ?? "")));
+    const already = expected.itemIds.map(String).filter((id) => done.has(id));
+    if (already.length && already.length === expected.itemIds.length) {
+      return { reason: "answered", detail: "Those questions were already answered. Nothing was sent." };
+    }
+  }
+  return null;
+}
+
+/// Remembers each keyed card action and its outcome on disk, so a retry
+/// after a hub restart is still one action.
+export class ActIdempotency {
+  constructor({ dataDir = null, now = () => Date.now() } = {}) {
+    this.file = dataDir ? path.join(dataDir, "fleet", "card-act-idempotency.json") : null;
+    this.now = now;
+    this.entries = new Map();
+    this.running = new Map();
+    this.loaded = false;
+  }
+
+  load() {
+    if (this.loaded) return;
+    this.loaded = true;
+    if (!this.file) return;
+    const raw = readJsonFile(this.file, null);
+    for (const entry of Array.isArray(raw?.entries) ? raw.entries : []) {
+      if (entry && typeof entry.key === "string" && typeof entry.fingerprint === "string") this.entries.set(entry.key, entry);
+    }
+    this.prune();
+  }
+
+  prune() {
+    const cutoff = this.now() - KEEP_MS;
+    for (const [key, entry] of this.entries) if (!(Date.parse(entry.at) >= cutoff)) this.entries.delete(key);
+    while (this.entries.size > KEEP_MAX) this.entries.delete(this.entries.keys().next().value);
+  }
+
+  save() {
+    if (!this.file) return;
+    try {
+      ensureDir(path.dirname(this.file));
+      writeJsonAtomic(this.file, { version: 1, entries: [...this.entries.values()] });
+    } catch { /* the in-memory record still dedupes this process */ }
+  }
+
+  /// Runs `act` once per key. `act` returns { status, body }.
+  async run(key, fingerprint, act) {
+    this.load();
+    const known = this.entries.get(key);
+    if (known) {
+      if (known.fingerprint !== fingerprint) {
+        throw new ActIdempotencyError("idempotency_conflict", 409, "This action id already belongs to a different action. Nothing was sent.");
+      }
+      return { status: known.status, body: { ...known.body, duplicate: true } };
+    }
+    const inFlight = this.running.get(key);
+    if (inFlight) {
+      if (inFlight.fingerprint !== fingerprint) {
+        throw new ActIdempotencyError("idempotency_conflict", 409, "This action id already belongs to a different action. Nothing was sent.");
+      }
+      const response = await inFlight.promise;
+      return { status: response.status, body: { ...response.body, duplicate: true } };
+    }
+    const promise = (async () => act())();
+    this.running.set(key, { fingerprint, promise });
+    try {
+      const response = await promise;
+      // Only answers the hub gave are kept: a refusal before acting (stale,
+      // bad input) may be retried with the same key once fixed.
+      if (response && response.status === 200) {
+        const { state: _state, ...body } = response.body ?? {};
+        this.entries.set(key, { key, fingerprint, at: new Date(this.now()).toISOString(), status: response.status, body });
+        this.prune();
+        this.save();
+      }
+      return response;
+    } finally {
+      this.running.delete(key);
+    }
+  }
+}

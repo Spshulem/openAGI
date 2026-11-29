@@ -7,6 +7,8 @@ import { MODES, THREAD_KEY_PATTERN, clampText, redactSecrets, withDeliveryOutcom
 import { FIX_AREAS } from "./feedback.js";
 import { DEADLINE_MARGIN_MS } from "./ui-delivery.js";
 import { SupervisorWalkthrough, WalkthroughError } from "./walkthrough.js";
+import { CatchUpCursor, buildCatchUp } from "./catch-up.js";
+import { ActIdempotency, ActIdempotencyError, IDEMPOTENCY_KEY, actFingerprint, staleReason, withCardRevisions } from "./act-idempotency.js";
 
 const ANSWER_ITEM_MAX = 1200;
 const PREFIX = "/fleet/api/";
@@ -91,7 +93,11 @@ async function readObject(readBody) {
 
 export function createFleetRoute({ supervisor, dataDir } = {}) {
   const walkthrough = supervisor ? new SupervisorWalkthrough({ dataDir: dataDir ?? supervisor.dataDir }) : null;
-  const state = () => supervisor.getState();
+  const acts = new ActIdempotency({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
+  const catchUpCursor = new CatchUpCursor({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
+  // Every card carries its `revision`, so a device can say which decision it
+  // showed and the hub can tell at send time whether it is still that one.
+  const state = () => withCardRevisions(supervisor.getState());
 
   async function handleQuestion(id, readBody, sendOptions) {
     const body = await readObject(readBody);
@@ -245,6 +251,25 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
           return fail(400, "Pass project up to 160 characters and limit of 1-60.");
         }
         return ok(await supervisor.getHierarchy({ project: project.trim() || null, includeArchived, limit }));
+      }
+      // Catch-up on open (phone and Watch): verified outcomes, what the
+      // Supervisor did, and decisions new or changed since the owner last
+      // looked. `seen` records that look, for every device.
+      if (parts.length === 1 && parts[0] === "catch-up") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        let activeWork = [];
+        if (typeof supervisor.getActiveWork === "function") {
+          try { activeWork = (await supervisor.getActiveWork({ limit: 60, includeDone: true }))?.items ?? []; }
+          catch { activeWork = []; }
+        }
+        return ok(buildCatchUp({ state: supervisor.getState(), activeWork, seen: catchUpCursor.read() }));
+      }
+      if (parts.length === 2 && parts[0] === "catch-up" && parts[1] === "seen") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        const body = await readObject(readBody);
+        if (!body || typeof body.at !== "string") return fail(400, "Send the catch-up's seenToken: { at, revisions }.");
+        try { return ok({ seen: catchUpCursor.markSeen(body) }); }
+        catch (error) { return fail(error?.status ?? 400, String(error?.message ?? "Could not record that.").slice(0, 200)); }
       }
       if (parts.length === 1 && parts[0] === "ask-supervisor") {
         if (method !== "GET") return fail(405, "Use GET.");
@@ -631,25 +656,48 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
         if (longItem) {
           return fail(400, `An answer is too long (${longItem.answer.length} characters; the limit is ${ANSWER_ITEM_MAX}). Shorten it or send the details in the chat.`);
         }
-        const outcome = await supervisor.actCard(cardId, {
-          op,
-          value,
-          confirmed: body.confirmed === true,
-          clarification: typeof body.clarification === "string" ? body.clarification : null,
-          instructions: typeof body.instructions === "string" ? body.instructions : null,
-          ...(Array.isArray(body.images) ? { images: body.images } : {}),
-          // Answers for an ask with several questions: [{ itemId, answer }]
-          // and the itemIds the owner skipped for now.
-          ...(Array.isArray(body.items) ? {
-            items: body.items.slice(0, 20)
-              .filter((it) => it && typeof it.itemId === "string" && typeof it.answer === "string")
-              .map((it) => ({ itemId: it.itemId.slice(0, 80), answer: it.answer }))
-          } : {}),
-          ...(Array.isArray(body.skip) ? { skip: body.skip.filter((id) => typeof id === "string").slice(0, 20).map((id) => id.slice(0, 80)) } : {}),
-          ...sendOptions
-        });
-        if (!outcome) return fail(404, "Card or question is no longer open.", { state: state() });
-        return ok({ result: outcome, state: state() });
+        // The decision the device showed must still be the one open here:
+        // answered elsewhere, resolved, or replaced by a new ask means
+        // nothing is sent, and the device is told which.
+        // Checked inside the once-per-key run: a retry of an action that
+        // already went through gets that outcome back, not "resolved".
+        const expected = body.expected && typeof body.expected === "object" && !Array.isArray(body.expected) ? body.expected : null;
+        if (body.idempotencyKey !== undefined && (typeof body.idempotencyKey !== "string" || !IDEMPOTENCY_KEY.test(body.idempotencyKey))) {
+          return fail(400, "idempotencyKey must be 8-160 letters, digits, _ . : or -.");
+        }
+        const runAct = async () => {
+          if (expected) {
+            const stale = staleReason(state(), cardId, expected);
+            if (stale) return fail(409, stale.detail, { code: "stale", reason: stale.reason, sent: false, state: state() });
+          }
+          const outcome = await supervisor.actCard(cardId, {
+            op,
+            value,
+            confirmed: body.confirmed === true,
+            clarification: typeof body.clarification === "string" ? body.clarification : null,
+            instructions: typeof body.instructions === "string" ? body.instructions : null,
+            ...(Array.isArray(body.images) ? { images: body.images } : {}),
+            // Answers for an ask with several questions: [{ itemId, answer }]
+            // and the itemIds the owner skipped for now.
+            ...(Array.isArray(body.items) ? {
+              items: body.items.slice(0, 20)
+                .filter((it) => it && typeof it.itemId === "string" && typeof it.answer === "string")
+                .map((it) => ({ itemId: it.itemId.slice(0, 80), answer: it.answer }))
+            } : {}),
+            ...(Array.isArray(body.skip) ? { skip: body.skip.filter((id) => typeof id === "string").slice(0, 20).map((id) => id.slice(0, 80)) } : {}),
+            ...sendOptions
+          });
+          if (!outcome) return fail(404, "Card or question is no longer open.", { state: state() });
+          return ok({ result: outcome, state: state() });
+        };
+        if (typeof body.idempotencyKey !== "string") return runAct();
+        try {
+          const response = await acts.run(body.idempotencyKey, actFingerprint(cardId, body), runAct);
+          return response.body?.state ? response : { ...response, body: { ...response.body, state: state() } };
+        } catch (error) {
+          if (error instanceof ActIdempotencyError) return fail(error.status, error.message, { code: error.code, sent: false });
+          throw error;
+        }
       }
       // The owner's Admin Merge: { preview: true } shows exactly what would
       // be waived and returns a single-use consent; { consent } confirms that
