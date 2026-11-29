@@ -1683,6 +1683,9 @@ export class ActiveWorkManager {
     // catch-up and outcome alerts). Not ranked with unfinished work, where
     // done items (rank 0) can fall outside the limit.
     verifiedOnly = false,
+    // With verifiedOnly: only goals verified at or after this time, oldest
+    // first, so a reader can page through all of them from its cursor.
+    verifiedSince = null,
     limit = 50
   } = {}) {
     const nowMs = this.now();
@@ -1715,10 +1718,14 @@ export class ActiveWorkManager {
       .sort(sortRanked)
       .slice(0, maxItems);
 
+    const sinceMs = Date.parse(verifiedSince ?? "");
     const visibleItems = verifiedOnly
       ? scoped
         .filter((it) => it.outcomeVerified === true && (it.state === "done" || it.followThroughState === "done"))
-        .sort((a, b) => (Date.parse(b.verifiedAt ?? "") || 0) - (Date.parse(a.verifiedAt ?? "") || 0))
+        .filter((it) => !Number.isFinite(sinceMs) || (Date.parse(it.verifiedAt ?? "") || 0) >= sinceMs)
+        .sort(Number.isFinite(sinceMs)
+          ? (a, b) => ((Date.parse(a.verifiedAt ?? "") || 0) - (Date.parse(b.verifiedAt ?? "") || 0)) || String(a.id).localeCompare(String(b.id))
+          : (a, b) => (Date.parse(b.verifiedAt ?? "") || 0) - (Date.parse(a.verifiedAt ?? "") || 0))
         .slice(0, maxItems)
       : scoped
         .filter((it) => {

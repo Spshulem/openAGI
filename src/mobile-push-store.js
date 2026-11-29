@@ -81,6 +81,7 @@ export class MobilePushStore {
         outcomes: record.outcomes === true,
         outcomesSince: Number.isFinite(Date.parse(record.outcomesSince ?? "")) ? record.outcomesSince : null,
         outcomesNotified: Array.isArray(record.outcomesNotified) ? record.outcomesNotified.filter((id) => typeof id === "string") : [],
+        outcomesThrough: Number.isFinite(Date.parse(record.outcomesThrough ?? "")) ? record.outcomesThrough : null,
         renew: record.renew === true,
         noLiveActivity: record.noLiveActivity === true,
         activity: Number.isFinite(Date.parse(record.activity?.startedAt ?? "")) ? { startedAt: record.activity.startedAt } : null
@@ -113,6 +114,7 @@ export class MobilePushStore {
       // Set when the phone first opts in; kept while it stays opted in.
       outcomesSince: outcomes === true ? (prior?.outcomes === true && prior?.outcomesSince ? prior.outcomesSince : this.now().toISOString()) : null,
       outcomesNotified: outcomes === true ? (prior?.outcomesNotified ?? []) : [],
+      outcomesThrough: outcomes === true ? (prior?.outcomesThrough ?? null) : null,
       activities: activities !== false,
       alerts: alerts !== false,
       approvals: approvals === true,
@@ -188,13 +190,18 @@ export class MobilePushStore {
     this.save();
   }
 
-  /// Active Work ids already alerted as verified outcomes, newest kept.
-  setOutcomesNotified(nodeId, ids) {
+  /// Active Work ids already alerted as verified outcomes, newest kept, and
+  /// `through`: the verification time of the last one (alerts go oldest
+  /// first, so it only moves forward).
+  setOutcomesNotified(nodeId, ids, through = null) {
     const record = this.records.get(nodeId);
     if (!record) return;
     const next = [...new Set(ids)].slice(-200);
-    if (next.length === record.outcomesNotified.length && next.every((id, i) => id === record.outcomesNotified[i])) return;
+    const moved = typeof through === "string" && Number.isFinite(Date.parse(through))
+      && !(Date.parse(record.outcomesThrough ?? "") >= Date.parse(through));
+    if (!moved && next.length === record.outcomesNotified.length && next.every((id, i) => id === record.outcomesNotified[i])) return;
     record.outcomesNotified = next;
+    if (moved) record.outcomesThrough = through;
     this.save();
   }
 

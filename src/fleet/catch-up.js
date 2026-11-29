@@ -108,7 +108,17 @@ function decisionOf(card, question) {
 /// last saw ({ at, revisions: { cardId: revision } } or null). `activeWork`
 /// null means it could not be read: no outcomes, and the outcome cursor
 /// stays where it was, so nothing verified meanwhile is skipped.
-export function buildCatchUp({ state = null, activeWork = [], seen = null, now = Date.now() } = {}) {
+/// Where to start reading verified outcomes for the next catch-up: the
+/// outcome cursor's time (inclusive; the cursor's id breaks ties), or the
+/// first-look window.
+export function catchUpOutcomesSince(seen, now = Date.now()) {
+  const cursor = cursorOf(seen?.outcomesAt) ?? cursorOf(seen?.at);
+  return new Date(cursor ? cursor.ms : now - FIRST_LOOK_MS).toISOString();
+}
+
+/// `outcomesComplete` false: `activeWork` is one full window of a longer
+/// list, so the outcome cursor stops at the last one shown.
+export function buildCatchUp({ state = null, activeWork = [], seen = null, now = Date.now(), outcomesComplete = true } = {}) {
   const since = toMs(seen?.at);
   const floor = since ?? (now - FIRST_LOOK_MS);
   // Outcomes and actions each keep their own cursor: when more happened
@@ -136,7 +146,9 @@ export function buildCatchUp({ state = null, activeWork = [], seen = null, now =
   const nowIso = new Date(now).toISOString();
   const outcomesAt = !outcomesRead
     ? cursorText(outcomesFloor)
-    : (allOutcomes.length > outcomes.length ? cursorText(outcomeKey(outcomes.at(-1))) : nowIso);
+    : ((allOutcomes.length > outcomes.length || (!outcomesComplete && outcomes.length))
+      ? cursorText(outcomeKey(outcomes.at(-1)))
+      : (outcomesComplete ? nowIso : cursorText(outcomesFloor)));
   const actionsAt = allActions.length > actions.length ? cursorText(actionKey(actions.at(-1))) : nowIso;
   const decisions = changed.slice(0, DECISIONS_MAX);
   const parts = [];

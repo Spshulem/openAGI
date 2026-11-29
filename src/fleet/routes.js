@@ -7,7 +7,9 @@ import { MODES, THREAD_KEY_PATTERN, clampText, redactSecrets, withDeliveryOutcom
 import { FIX_AREAS } from "./feedback.js";
 import { DEADLINE_MARGIN_MS } from "./ui-delivery.js";
 import { SupervisorWalkthrough, WalkthroughError } from "./walkthrough.js";
-import { CatchUpCursor, buildCatchUp } from "./catch-up.js";
+import { CatchUpCursor, buildCatchUp, catchUpOutcomesSince } from "./catch-up.js";
+
+const CATCH_UP_OUTCOME_WINDOW = 60;
 import { ActIdempotency, ActIdempotencyError, IDEMPOTENCY_KEY, actFingerprint, staleReason, withCardRevisions } from "./act-idempotency.js";
 
 const ANSWER_ITEM_MAX = 1200;
@@ -259,14 +261,20 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
         if (method !== "GET") return fail(405, "Use GET.");
         // null: not read (no Active Work here, or the fleet computer is out
         // of reach). The catch-up then keeps its outcome cursor.
+        // Read from the outcome cursor, oldest first: a window that comes
+        // back full is not the end, so the cursor stops at its last shown.
         let activeWork = null;
+        let outcomesComplete = true;
+        const seen = catchUpCursor.read();
         if (typeof supervisor.getActiveWork === "function") {
           try {
-            const items = (await supervisor.getActiveWork({ limit: 60, includeDone: true, verifiedOnly: true }))?.items;
+            const verifiedSince = catchUpOutcomesSince(seen);
+            const items = (await supervisor.getActiveWork({ limit: CATCH_UP_OUTCOME_WINDOW, includeDone: true, verifiedOnly: true, verifiedSince }))?.items;
             activeWork = Array.isArray(items) ? items : null;
+            outcomesComplete = !activeWork || activeWork.length < CATCH_UP_OUTCOME_WINDOW;
           } catch { activeWork = null; }
         }
-        return ok(buildCatchUp({ state: supervisor.getState(), activeWork, seen: catchUpCursor.read() }));
+        return ok(buildCatchUp({ state: supervisor.getState(), activeWork, outcomesComplete, seen }));
       }
       if (parts.length === 2 && parts[0] === "catch-up" && parts[1] === "seen") {
         if (method !== "POST") return fail(405, "Use POST.");
@@ -307,6 +315,7 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
           const includeSnoozed = ["true", "1"].includes(url?.searchParams?.get("includeSnoozed") ?? "");
           const includeDone = ["true", "1"].includes(url?.searchParams?.get("includeDone") ?? "");
           const verifiedOnly = ["true", "1"].includes(url?.searchParams?.get("verifiedOnly") ?? "");
+          const verifiedSince = url?.searchParams?.get("verifiedSince") ?? "";
           const limit = Number(url?.searchParams?.get("limit") ?? 50);
           if (project.length > 160 || theme.length > 120 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
             return fail(400, "Pass project up to 160 chars, theme up to 120 chars, and limit of 1-100.");
@@ -317,6 +326,7 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
             includeSnoozed,
             includeDone,
             ...(verifiedOnly ? { verifiedOnly } : {}),
+            ...(verifiedOnly && Number.isFinite(Date.parse(verifiedSince)) ? { verifiedSince } : {}),
             limit
           }));
         }
@@ -692,8 +702,10 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
             } : {}),
             ...(Array.isArray(body.skip) ? { skip: body.skip.filter((id) => typeof id === "string").slice(0, 20).map((id) => id.slice(0, 80)) } : {}),
             // A main checks against its copy above; the fleet computer, which
-            // owns the decision, checks again against its own (remote.js).
+            // owns the decision, checks again against its own (remote.js),
+            // and keeps the key too.
             ...(expected ? { expected } : {}),
+            ...(typeof body.idempotencyKey === "string" ? { idempotencyKey: body.idempotencyKey } : {}),
             ...sendOptions
           });
           if (outcome?.kind === "stale") {

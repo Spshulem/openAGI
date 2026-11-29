@@ -114,6 +114,14 @@ export function staleReason(state, cardId, expected = null) {
   return null;
 }
 
+/// What a key replays as when its send was cut off by a hub restart.
+export const PENDING_BODY = Object.freeze({
+  result: {
+    ok: false, kind: "unconfirmed", status: "unconfirmed", outcome: "ambiguous",
+    detail: "This was sent, but OpenAGI restarted before it answered. It may have gone through; check before sending it again."
+  }
+});
+
 /// A card-act result that is known not to have acted: refused, or blocked
 /// with nothing sent. An error whose effect is unknown, or an ambiguous or
 /// queued delivery, may have acted and is never in this set.
@@ -163,37 +171,46 @@ export class ActIdempotency {
   /// Runs `act` once per key. `act` returns { status, body }.
   async run(key, fingerprint, act) {
     this.load();
-    const known = this.entries.get(key);
-    if (known) {
-      if (known.fingerprint !== fingerprint) {
-        throw new ActIdempotencyError("idempotency_conflict", 409, "This action id already belongs to a different action. Nothing was sent.");
-      }
-      return { status: known.status, body: { ...known.body, duplicate: true } };
-    }
+    const conflict = () => new ActIdempotencyError("idempotency_conflict", 409, "This action id already belongs to a different action. Nothing was sent.");
     const inFlight = this.running.get(key);
     if (inFlight) {
-      if (inFlight.fingerprint !== fingerprint) {
-        throw new ActIdempotencyError("idempotency_conflict", 409, "This action id already belongs to a different action. Nothing was sent.");
-      }
+      if (inFlight.fingerprint !== fingerprint) throw conflict();
       const response = await inFlight.promise;
       return { status: response.status, body: { ...response.body, duplicate: true } };
     }
+    const known = this.entries.get(key);
+    if (known) {
+      if (known.fingerprint !== fingerprint) throw conflict();
+      // A pending record no run owns: the hub stopped after sending it and
+      // before the answer. It may have gone through, so it is never re-run.
+      return { status: known.status, body: { ...(known.pending ? PENDING_BODY : known.body), duplicate: true } };
+    }
+    // On disk before anything is sent, so a restart mid-send cannot run it
+    // a second time.
+    this.entries.set(key, { key, fingerprint, at: new Date(this.now()).toISOString(), status: 200, pending: true });
+    this.prune();
+    this.save();
     const promise = (async () => act())();
     this.running.set(key, { fingerprint, promise });
+    let settled = false;
     try {
       const response = await promise;
-      // Kept: what acted, or may have. Not kept: a refusal before acting
-      // (stale, bad input) or a result known not to have acted (refused,
-      // blocked before anything was sent), so the same key can try again.
+      settled = true;
+      // Kept: what acted, or may have. Dropped: a refusal before acting
+      // (stale, bad input) or a result known not to have acted, so the same
+      // key can try again.
       if (response && response.status === 200 && !definitelyNotActed(response.body?.result)) {
         const { state: _state, ...body } = response.body ?? {};
         this.entries.set(key, { key, fingerprint, at: new Date(this.now()).toISOString(), status: response.status, body });
-        this.prune();
-        this.save();
+      } else {
+        this.entries.delete(key);
       }
+      this.save();
       return response;
     } finally {
+      // A throw (effect unknown) leaves the pending record: never re-run.
       this.running.delete(key);
+      if (!settled) this.save();
     }
   }
 }

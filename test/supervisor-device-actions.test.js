@@ -395,3 +395,51 @@ test("judge verdicts are not reported as actions, and executions are dated when 
   const catchUp = buildCatchUp({ state: { cards: [], questions: [], actions }, seen: seenBeforeRun, now: NOW });
   assert.deepEqual(catchUp.actions.map((a) => a.id), ["fa_exec"], "proposed before the look, run after it: listed; the judge record is not");
 });
+
+test("a hub restart in the middle of an act never runs it again", async (t) => {
+  const h = harness(t);
+  let calls = 0;
+  h.supervisor.actCard = async () => { calls += 1; return new Promise(() => {}); };
+  const body = { op: "primary", idempotencyKey: "watch-act-restart-001" };
+  void h.call("POST", "/fleet/api/cards/fq_merge/act", body);
+  await new Promise((r) => setTimeout(r, 20));
+  // The hub restarts: a new route over the same data dir.
+  const after = await createFleetRoute({ supervisor: h.supervisor, dataDir: h.dataDir })("POST", "/fleet/api/cards/fq_merge/act", new URL("http://localhost/x"), async () => body);
+  assert.equal(after.status, 200);
+  assert.equal(after.body.duplicate, true);
+  assert.equal(after.body.result.outcome, "ambiguous", "unconfirmed, never re-run");
+  assert.equal(calls, 1);
+});
+
+test("on a main the key travels to the fleet computer with the act", async (t) => {
+  const computer = harness(t);
+  const capability = createFleetCapability(computer.supervisor);
+  const forwarded = [];
+  const runtime = { nodeCapabilities: { dispatch: async (nodeId, cap, op, payload) => {
+    if (payload?.method === "POST") forwarded.push(payload.body);
+    return capability.invoke(op, payload);
+  } } };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "fleet-computer" });
+  const main = createFleetRoute({ supervisor: remote, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "openagi-main-key-")) });
+  await remote.refresh();
+  await main("POST", "/fleet/api/cards/fq_merge/act", new URL("http://localhost/x"), async () => ({ op: "primary", idempotencyKey: "phone-act-forward-01" }));
+  assert.equal(forwarded.at(-1).idempotencyKey, "phone-act-forward-01");
+});
+
+test("more verified outcomes than one window are all shown across looks", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-aw-many-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let clock = Date.now() - 60 * 60_000;
+  const work = new ActiveWorkManager({ dir, now: () => clock });
+  for (let i = 0; i < 61; i += 1) { clock += 1000; work.trackWork({ project: "fixture", goal: `Verified ${i}`, confirmDone: true }); }
+  const h = harness(t);
+  h.supervisor.getActiveWork = async (options) => work.getActiveWork(options);
+  const shown = new Set();
+  for (let look = 0; look < 10; look += 1) {
+    const res = await h.call("GET", "/fleet/api/catch-up");
+    for (const o of res.body.outcomes) shown.add(o.goal);
+    await h.call("POST", "/fleet/api/catch-up/seen", res.body.seenToken);
+    if (!res.body.outcomes.length) break;
+  }
+  assert.equal(shown.size, 61, "none skipped");
+});
