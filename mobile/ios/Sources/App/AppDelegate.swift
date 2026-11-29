@@ -72,9 +72,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             }
             switch action {
             case .open?:
-                PushRouter.shared.openSupervisor(questionID: questionID, threadKey: threadKey)
+                // A verified-outcome alert opens the catch-up, not a card.
+                if let questionID, questionID.hasPrefix(SupervisorPushContent.outcomePrefix) {
+                    PushRouter.shared.wantsCatchUp = true
+                    PushRouter.shared.wantsSupervisor = true
+                } else {
+                    PushRouter.shared.openSupervisor(questionID: questionID, threadKey: threadKey)
+                }
             case let action?:
-                await SupervisorAnswerSender.send(action, notificationID: notificationID)
+                // Confirmed in the app against the live card, then sent once.
+                PushRouter.shared.pendingNotificationAction = action
+                PushRouter.shared.wantsSupervisor = true
+                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [notificationID])
             case nil:
                 break
             }
@@ -92,6 +101,11 @@ final class PushRouter {
     static let shared = PushRouter()
     var wantsSupervisor = false
     var pendingQuestionID: String?
+    // A notification button or reply waiting for the owner to confirm it
+    // against the live card (SupervisorActionConfirmSheet).
+    var pendingNotificationAction: SupervisorAnswerAction?
+    // A verified-outcome alert asks for the catch-up.
+    var wantsCatchUp = false
     var pendingThreadKey: String?
     // Any other tab a notification tap asks for.
     var wantsTab: AppTab?

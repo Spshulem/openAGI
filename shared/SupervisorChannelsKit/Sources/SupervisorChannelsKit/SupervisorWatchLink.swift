@@ -1,0 +1,236 @@
+import Foundation
+
+/// What the iPhone and the Apple Watch say to each other over
+/// WatchConnectivity. The Watch has no hub credential: the phone is its only
+/// path to the hub, so every action goes out through the phone's one card
+/// route with the Watch's own idempotency key.
+///
+/// Every message is one JSON payload under `payloadKey`, so both sides decode
+/// exactly one version of each type.
+public enum SupervisorWatchLink {
+    public static let payloadKey = "openagi.watch.v1"
+
+    public static func encode<T: Encodable>(_ value: T) -> [String: Any] {
+        guard let data = try? JSONEncoder.watch.encode(value) else { return [:] }
+        return [payloadKey: data]
+    }
+
+    public static func decode<T: Decodable>(_ type: T.Type, from message: [String: Any]) -> T? {
+        guard let data = message[payloadKey] as? Data else { return nil }
+        return try? JSONDecoder.watch.decode(type, from: data)
+    }
+}
+
+/// The phone's picture for the Watch, sent as the application context (the
+/// latest replaces older ones; the Watch shows it offline with its age).
+public struct SupervisorWatchSnapshot: Codable, Equatable, Sendable {
+    public var generatedAt: Date
+    /// The phone reached the hub for this snapshot.
+    public var hubReachable: Bool
+    public var cards: [SupervisorWatchCard]
+    public var catchUp: SupervisorCatchUp?
+    /// The phone's last word on Watch actions, so a Watch that missed a
+    /// report still learns how each one ended.
+    public var actionStates: [String: SupervisorActionState]
+
+    public init(generatedAt: Date = Date(), hubReachable: Bool, cards: [SupervisorWatchCard],
+                catchUp: SupervisorCatchUp? = nil, actionStates: [String: SupervisorActionState] = [:]) {
+        self.generatedAt = generatedAt
+        self.hubReachable = hubReachable
+        self.cards = cards
+        self.catchUp = catchUp
+        self.actionStates = actionStates
+    }
+}
+
+/// One Needs You card, as much as a Watch needs to decide on it.
+public struct SupervisorWatchCard: Codable, Equatable, Sendable, Identifiable {
+    public struct Choice: Codable, Equatable, Sendable, Identifiable {
+        public var label: String
+        public var op: String
+        public var value: String?
+        public var destructive: Bool
+        public var recommended: Bool
+        public var id: String { "\(op):\(value ?? ""):\(label)" }
+
+        public init(label: String, op: String, value: String? = nil, destructive: Bool = false, recommended: Bool = false) {
+            self.label = label
+            self.op = op
+            self.value = value
+            self.destructive = destructive
+            self.recommended = recommended
+        }
+    }
+
+    public struct Item: Codable, Equatable, Sendable, Identifiable {
+        public var itemId: String
+        public var question: String
+        public var choices: [String]
+        public var recommendation: String?
+        /// unanswered, skipped, queued, delivered or failed (the hub's words).
+        public var status: String
+        public var id: String { itemId }
+
+        public init(itemId: String, question: String, choices: [String] = [], recommendation: String? = nil, status: String = "unanswered") {
+            self.itemId = itemId
+            self.question = question
+            self.choices = choices
+            self.recommendation = recommendation
+            self.status = status
+        }
+
+        public var isOpen: Bool { !["delivered", "queued"].contains(status) }
+    }
+
+    public var id: String
+    public var revision: String?
+    public var headline: String
+    public var detail: String?
+    public var project: String?
+    public var prRef: String?
+    public var headSha: String?
+    public var recommendation: String?
+    public var recipient: String
+    public var choices: [Choice]
+    public var items: [Item]
+    public var canReply: Bool
+    public var risky: Bool
+
+    public init(id: String, revision: String? = nil, headline: String, detail: String? = nil, project: String? = nil,
+                prRef: String? = nil, headSha: String? = nil, recommendation: String? = nil, recipient: String = "Supervisor",
+                choices: [Choice] = [], items: [Item] = [], canReply: Bool = false, risky: Bool = false) {
+        self.id = id
+        self.revision = revision
+        self.headline = headline
+        self.detail = detail
+        self.project = project
+        self.prRef = prRef
+        self.headSha = headSha
+        self.recommendation = recommendation
+        self.recipient = recipient
+        self.choices = choices
+        self.items = items
+        self.canReply = canReply
+        self.risky = risky
+    }
+
+    /// A card with several questions is answered question by question on
+    /// the Watch, or opened in the phone's walkthrough. It has no
+    /// approve-all.
+    public var hasItems: Bool { items.count >= 2 }
+
+    public func target(itemIds: [String] = []) -> SupervisorActionTarget {
+        SupervisorActionTarget(cardId: id, revision: revision, headline: headline, prRef: prRef, headSha: headSha,
+                               itemIds: itemIds, recipient: recipient)
+    }
+
+    /// The action for one of the card's choices, ready to confirm.
+    public func action(for choice: Choice, origin: SupervisorDeviceAction.Origin) -> SupervisorDeviceAction {
+        SupervisorDeviceAction(id: SupervisorDeviceAction.newID(prefix: origin.rawValue), kind: .card(op: choice.op, value: choice.value),
+                               target: target(), label: choice.label, origin: origin)
+    }
+
+    /// The action answering one question of a multi-question card.
+    public func action(answering item: Item, with answer: String, origin: SupervisorDeviceAction.Origin) -> SupervisorDeviceAction {
+        SupervisorDeviceAction(id: SupervisorDeviceAction.newID(prefix: origin.rawValue),
+                               kind: .items(answers: [.init(itemId: item.itemId, answer: answer)], skip: []),
+                               target: target(itemIds: [item.itemId]), label: "Answer: \(answer)", origin: origin)
+    }
+
+    /// A typed or dictated reply on the card.
+    public func replyAction(_ text: String, origin: SupervisorDeviceAction.Origin) -> SupervisorDeviceAction {
+        SupervisorDeviceAction(id: SupervisorDeviceAction.newID(prefix: origin.rawValue), kind: .card(op: "reply", value: text),
+                               target: target(), label: "Reply", origin: origin)
+    }
+}
+
+/// Watch → phone.
+public enum SupervisorWatchCommand: Codable, Equatable, Sendable {
+    /// Send this confirmed action (card or chat) through the phone.
+    case act(SupervisorDeviceAction)
+    /// Transcribe the recording sent with this id (WCSession file transfer).
+    case transcribe(recordingId: String)
+    /// The owner looked at this catch-up on the Watch.
+    case catchUpSeen(SupervisorCatchUp.SeenToken)
+    /// Open this card's question walkthrough on the iPhone.
+    case openOnPhone(cardId: String)
+    /// Send a fresh snapshot.
+    case refresh
+}
+
+/// Phone → Watch.
+public enum SupervisorPhoneReport: Codable, Equatable, Sendable {
+    /// The phone has the action (before or while sending it).
+    case received(actionId: String)
+    /// What the hub said, or why it is not sent yet.
+    case action(actionId: String, state: SupervisorActionState)
+    /// The transcript of a hold-to-talk recording, for the owner to confirm.
+    case transcript(recordingId: String, text: String)
+    case transcriptFailed(recordingId: String, reason: String)
+}
+
+/// The hub's `GET /fleet/api/catch-up`.
+public struct SupervisorCatchUp: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { generatedAt }
+    public struct Outcome: Codable, Equatable, Sendable, Identifiable {
+        public var id: String
+        public var goal: String
+        public var project: String?
+        public var prRef: String?
+        public var verifiedAt: String?
+        public var verifiedBy: String?
+    }
+
+    public struct Action: Codable, Equatable, Sendable, Identifiable {
+        public var id: String
+        public var at: String?
+        public var summary: String
+        public var label: String?
+        public var prRef: String?
+    }
+
+    public struct Decision: Codable, Equatable, Sendable, Identifiable {
+        public var cardId: String
+        public var revision: String?
+        public var headline: String
+        public var project: String?
+        public var prRef: String?
+        public var recommendation: String?
+        public var choices: [String]
+        public var openItems: Int?
+        public var id: String { cardId }
+    }
+
+    public struct SeenToken: Codable, Equatable, Sendable {
+        public var at: String
+        public var revisions: [String: String]
+    }
+
+    public var generatedAt: String
+    public var since: String?
+    public var summary: String
+    public var outcomes: [Outcome]
+    public var actions: [Action]
+    public var decisions: [Decision]
+    public var unchangedDecisions: Int
+    public var openDecisions: Int
+    public var seenToken: SeenToken
+
+    public var isEmpty: Bool { outcomes.isEmpty && actions.isEmpty && decisions.isEmpty }
+}
+
+extension JSONEncoder {
+    static var watch: JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .millisecondsSince1970
+        return encoder
+    }
+}
+
+extension JSONDecoder {
+    static var watch: JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        return decoder
+    }
+}

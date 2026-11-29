@@ -26,22 +26,25 @@ enum SupervisorCategories {
     }
 
     // One button per option, a Reply field when the question takes typed
-    // text, then Dismiss. All need an unlocked phone: a tap relays text to a
-    // live coding agent (Android does the same).
+    // text, then Dismiss. All need an unlocked phone, and each opens the app
+    // to confirm the exact action on the decision as it stands now: nothing
+    // is sent from the notification itself (the decision may have changed
+    // or been answered since it arrived).
     static func category(for alert: SupervisorPushContent.Alert) -> UNNotificationCategory {
+        if alert.isOutcome { return base() }
         var actions = alert.actionTitles.enumerated().map { index, title in
             UNNotificationAction(identifier: SupervisorPushContent.answerActionPrefix + String(index),
-                                 title: title, options: [.authenticationRequired])
+                                 title: title, options: [.authenticationRequired, .foreground])
         }
         if alert.canReply {
             actions.append(UNTextInputNotificationAction(identifier: SupervisorPushContent.replyAction,
                                                          title: SupervisorPushContent.replyTitle,
-                                                         options: [.authenticationRequired],
+                                                         options: [.authenticationRequired, .foreground],
                                                          textInputButtonTitle: SupervisorPushContent.replyButtonTitle,
                                                          textInputPlaceholder: SupervisorPushContent.replyPlaceholder))
         }
         actions.append(UNNotificationAction(identifier: SupervisorPushContent.dismissAction,
-                                            title: SupervisorPushContent.dismissTitle, options: [.authenticationRequired]))
+                                            title: SupervisorPushContent.dismissTitle, options: [.authenticationRequired, .foreground]))
         return UNNotificationCategory(identifier: alert.categoryIdentifier, actions: actions, intentIdentifiers: [])
     }
 

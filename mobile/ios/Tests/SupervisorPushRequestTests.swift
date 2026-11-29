@@ -304,7 +304,8 @@ final class SupervisorPushRequestTests: XCTestCase {
         XCTAssertEqual(sent["activities"] as? Bool, false)
         XCTAssertEqual(sent["alerts"] as? Bool, false)
         XCTAssertEqual(sent["approvals"] as? Bool, true, "this build acts on approval alerts")
-        XCTAssertEqual(sent.count, 6)
+        XCTAssertEqual(sent["outcomes"] as? Bool, true, "this build shows verified-outcome alerts")
+        XCTAssertEqual(sent.count, 7)
 
         respond(200, #"{"ok":true,"renew":true}"#)
         let renew = try await client.registerPush(pass: "p1.x.y", key: "k", env: "sandbox", activities: true, alerts: true)

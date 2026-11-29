@@ -246,6 +246,11 @@ enum SupervisorFormat {
     }
 
     static func deliveryNote(_ delivery: FleetDelivery?, fallback: String) -> Note {
+        // Held behind a permission prompt: the hub keeps it and sends it by
+        // itself once the prompt is answered. Not a failure.
+        if delivery?.permissionRequired == true {
+            return Note(text: "Held: waiting on a permission prompt in the agent's chat. It goes out by itself once that is answered.", isAlert: false)
+        }
         if let note = outcomeNote(delivery?.outcome, detail: delivery?.detail) { return note }
         let detail = nonBlank(delivery?.detail?.trimmingCharacters(in: .whitespacesAndNewlines))
         switch delivery?.status {
@@ -283,7 +288,7 @@ enum SupervisorFormat {
         case .unauthorized:
             return ("Supervisor isn't open to this phone.", "Update OpenAGI on your main. If the other tabs fail too, re-pair in Settings.")
         case .conflict:
-            return ("That's already been handled.", "Someone or something else got there first — refresh to see the current state.")
+            return ("Already answered or changed. Nothing was sent.", "It was answered, resolved or replaced before this went out. Review the current decision.")
         case .mainConnection(let issue):
             return ("Main connection needs attention.", issue.message)
         default:

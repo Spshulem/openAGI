@@ -113,6 +113,9 @@ targets:
         embed: true
       - target: OpenAGINotify
         embed: true
+      # The Apple Watch companion, embedded in the iPhone app (Watch folder).
+      - target: OpenAGIWatch
+        embed: true
     # Phone-only mode: the embedded Node runtime and the daemon's JavaScript.
     # A no-op when scripts/fetch-node-runtime.sh hasn't been run (CI).
     postBuildScripts:
@@ -177,6 +180,35 @@ targets:
       properties:
         com.apple.security.application-groups: [$(OPENAGI_APP_GROUP)]
         keychain-access-groups: [$(AppIdentifierPrefix)sh.openagi.mobile]
+  # Apple Watch companion: Needs You decisions, confirm-before-send quick
+  # replies and approve/deny, hold-to-talk to the Supervisor, catch-up. It
+  # holds no hub credential: everything goes through the iPhone
+  # (WatchConnectivity) and the hub's one card route.
+  OpenAGIWatch:
+    type: application
+    platform: watchOS
+    deploymentTarget: "10.0"
+    sources:
+      - path: Watch
+      - path: Sources/Protocol/PushEnvelope.swift
+      - path: Sources/Protocol/SupervisorPushContent.swift
+    info:
+      path: Watch/Info.plist
+      properties:
+        CFBundleDisplayName: OpenAGI
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        WKApplication: true
+        WKCompanionAppBundleIdentifier: $(OPENAGI_BUNDLE_ID)
+        NSMicrophoneUsageDescription: Hold to talk records what you say to your Supervisor. The recording goes to your paired iPhone, which turns it into text on the iPhone; nothing is sent until you confirm the text.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(OPENAGI_BUNDLE_ID).watchkitapp
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "4"
+        SKIP_INSTALL: "YES"
+    dependencies:
+      - package: SupervisorChannelsKit
   OpenAGITests:
     type: bundle.unit-test
     platform: iOS

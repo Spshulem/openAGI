@@ -1,0 +1,146 @@
+import XCTest
+@testable import SupervisorChannelsKit
+
+// The phone and Watch share these: the action and its idempotency key, the
+// confirmation text, the outbox that never claims "sent" before the hub does,
+// and the Watch <-> phone messages.
+final class SupervisorDeviceActionTests: XCTestCase {
+    private let card = SupervisorWatchCard(
+        id: "fq_merge", revision: "0123456789abcdef", headline: "Merge PR #12?", project: "fixture",
+        prRef: "fixture/repo#12", headSha: "abc1234def", recommendation: "Merge: CI is green", recipient: "docs session",
+        choices: [.init(label: "Merge", op: "merge", value: "merge", recommended: true), .init(label: "Hold", op: "defer", value: "hold")])
+
+    private let itemsCard = SupervisorWatchCard(
+        id: "fq_items", revision: "fedcba9876543210", headline: "Two questions",
+        items: [.init(itemId: "q1", question: "Use staging?", choices: ["Yes", "No"], status: "delivered"),
+                .init(itemId: "q2", question: "Ship today?", choices: ["Yes", "No"])])
+
+    func testACardActionCarriesItsKeyAndWhatTheOwnerSaw() throws {
+        let action = card.action(for: card.choices[0], origin: .watch)
+        XCTAssertTrue(action.id.hasPrefix("watch-act-"))
+        XCTAssertNotNil(action.id.range(of: #"^[A-Za-z0-9_.:-]{8,160}$"#, options: .regularExpression), "the hub's key format")
+        let body = try XCTUnwrap(action.cardActBody())
+        XCTAssertEqual(body["idempotencyKey"] as? String, action.id)
+        XCTAssertEqual(body["op"] as? String, "merge")
+        XCTAssertEqual(body["value"] as? String, "merge")
+        let expected = try XCTUnwrap(body["expected"] as? [String: Any])
+        XCTAssertEqual(expected["revision"] as? String, "0123456789abcdef")
+        XCTAssertEqual(expected["headSha"] as? String, "abc1234def")
+    }
+
+    func testAnItemAnswerNamesOnlyThatQuestionAndNeverApprovesAll() throws {
+        XCTAssertTrue(itemsCard.hasItems)
+        XCTAssertEqual(itemsCard.items.filter(\.isOpen).map(\.itemId), ["q2"])
+        let action = itemsCard.action(answering: itemsCard.items[1], with: "No", origin: .watch)
+        let body = try XCTUnwrap(action.cardActBody())
+        XCTAssertEqual(body["op"] as? String, "answer_items")
+        XCTAssertEqual((body["items"] as? [[String: String]])?.map { $0["itemId"] }, ["q2"])
+        XCTAssertEqual((body["expected"] as? [String: Any])?["itemIds"] as? [String], ["q2"])
+    }
+
+    func testTheConfirmationNamesTheExactActionAndTarget() {
+        let text = SupervisorActionConfirmation.text(for: card.action(for: card.choices[0], origin: .watch))
+        XCTAssertEqual(text.title, "Merge?")
+        XCTAssertTrue(text.lines.contains("Decision: Merge PR #12?"))
+        XCTAssertTrue(text.lines.contains("Pull request: fixture/repo#12 at abc1234"))
+        XCTAssertTrue(text.lines.contains("Goes to: docs session"))
+        XCTAssertEqual(text.confirmLabel, "Merge")
+        let chat = SupervisorDeviceAction(kind: .chat(text: "What does that unblock?"), target: .init(headline: "Supervisor chat"),
+                                          label: "Send", origin: .watch)
+        let chatText = SupervisorActionConfirmation.text(for: chat)
+        XCTAssertEqual(chatText.title, "Send to Supervisor?")
+        XCTAssertEqual(chatText.confirmLabel, "Send")
+        XCTAssertNil(chat.cardActBody())
+    }
+
+    func testHubAnswersMapToTruthfulStates() {
+        XCTAssertEqual(SupervisorActionResult.state(httpStatus: 200, body: ["result": ["ok": true, "delivery": ["status": "sent"]]]), .delivered("Sent."))
+        XCTAssertEqual(SupervisorActionResult.state(httpStatus: 200, body: ["result": ["delivery": ["status": "queued", "permissionRequired": true]]]),
+                       .held("Held: waiting on a permission prompt in the agent's chat. It goes out by itself once that is answered."))
+        if case .accepted = SupervisorActionResult.state(httpStatus: 200, body: ["result": ["outcome": "queued", "delivery": ["status": "queued"]]]) {} else { XCTFail("queued is accepted, not delivered") }
+        if case .unconfirmed = SupervisorActionResult.state(httpStatus: 200, body: ["result": ["outcome": "ambiguous"]]) {} else { XCTFail("ambiguous stays unconfirmed") }
+        XCTAssertEqual(SupervisorActionResult.state(httpStatus: 200, body: ["result": ["ok": false, "status": "blocked", "detail": "Agent is gone"]]),
+                       .failed("Agent is gone", retryable: false))
+        XCTAssertEqual(SupervisorActionResult.state(httpStatus: 409, body: ["code": "stale", "reason": "superseded", "error": "This decision changed since it was shown. Nothing was sent; review the current one."]),
+                       .notSent(reason: "superseded", detail: "This decision changed since it was shown. Nothing was sent; review the current one."))
+        if case .notSent(let reason, _) = SupervisorActionResult.state(httpStatus: 404, body: nil) { XCTAssertEqual(reason, "resolved") } else { XCTFail() }
+        XCTAssertEqual(SupervisorActionResult.state(httpStatus: 503, body: ["error": "Supervisor isn't running"]), .failed("Supervisor isn't running", retryable: true))
+        XCTAssertEqual(SupervisorActionResult.transportFailure(""), .failed("no connection to OpenAGI", retryable: true))
+    }
+
+    func testTheOutboxNeverSaysSentBeforeTheHubDoes() {
+        var outbox = SupervisorActionOutbox()
+        let action = card.action(for: card.choices[0], origin: .watch)
+        XCTAssertTrue(outbox.enqueue(action))
+        XCTAssertFalse(outbox.enqueue(action), "a double tap is one entry")
+        XCTAssertEqual(outbox.entry(action.id)?.state, .queued)
+        XCTAssertEqual(outbox.entry(action.id)?.state.statusText, "Queued on this device. Not sent yet.")
+        XCTAssertEqual(outbox.pending(forCard: "fq_merge").count, 1)
+
+        outbox.markSending(action.id)
+        outbox.apply(action.id, state: SupervisorActionResult.transportFailure("offline"))
+        XCTAssertEqual(outbox.nextToSend()?.id, action.id, "offline: retried later with the same key")
+        outbox.markSending(action.id)
+        outbox.apply(action.id, state: .delivered("Sent."))
+        XCTAssertNil(outbox.nextToSend())
+        XCTAssertTrue(outbox.pending(forCard: "fq_merge").isEmpty)
+        // A late, duplicate report of the earlier failure cannot undo "sent".
+        outbox.apply(action.id, state: .failed("offline", retryable: true))
+        XCTAssertEqual(outbox.entry(action.id)?.state, .delivered("Sent."))
+    }
+
+    func testAnInterruptedSendIsRetriedWithTheSameKeyAndRetriesStop() {
+        var outbox = SupervisorActionOutbox()
+        let action = card.action(for: card.choices[1], origin: .phone)
+        outbox.enqueue(action)
+        outbox.markSending(action.id)
+        let restored = SupervisorActionOutbox.decode(outbox.encoded())
+        var relaunched = restored
+        relaunched.recoverInterrupted()
+        XCTAssertEqual(relaunched.nextToSend()?.action.id, action.id)
+        for _ in 0..<SupervisorActionOutbox.attemptsMax {
+            relaunched.markSending(action.id)
+            relaunched.apply(action.id, state: .failed("timeout", retryable: true))
+        }
+        XCTAssertNil(relaunched.nextToSend(), "stops retrying by itself; the owner can retry")
+        relaunched.retry(action.id)
+        XCTAssertEqual(relaunched.nextToSend()?.action.id, action.id)
+    }
+
+    func testAStaleDecisionIsSettledAsNotSent() {
+        var outbox = SupervisorActionOutbox()
+        let action = card.action(for: card.choices[0], origin: .watch)
+        outbox.enqueue(action)
+        outbox.apply(action.id, state: .notSent(reason: "resolved", detail: "Already answered or resolved. Nothing was sent."))
+        XCTAssertNil(outbox.nextToSend())
+        XCTAssertFalse(outbox.entry(action.id)!.state.hubHasIt)
+    }
+
+    func testWatchMessagesRoundTrip() throws {
+        let action = card.action(for: card.choices[0], origin: .watch)
+        let command = SupervisorWatchCommand.act(action)
+        XCTAssertEqual(SupervisorWatchLink.decode(SupervisorWatchCommand.self, from: SupervisorWatchLink.encode(command)), command)
+        let report = SupervisorPhoneReport.action(actionId: action.id, state: .held("Held."))
+        XCTAssertEqual(SupervisorWatchLink.decode(SupervisorPhoneReport.self, from: SupervisorWatchLink.encode(report)), report)
+        let snapshot = SupervisorWatchSnapshot(generatedAt: Date(timeIntervalSince1970: 1_800_000_000), hubReachable: true,
+                                               cards: [card, itemsCard], actionStates: [action.id: .delivered("Sent.")])
+        XCTAssertEqual(SupervisorWatchLink.decode(SupervisorWatchSnapshot.self, from: SupervisorWatchLink.encode(snapshot)), snapshot)
+        XCTAssertNil(SupervisorWatchLink.decode(SupervisorWatchCommand.self, from: ["other": 1]))
+    }
+
+    func testTheHubsCatchUpDecodes() throws {
+        let json = """
+        {"generatedAt":"2026-11-29T20:00:00.000Z","since":null,"summary":"1 verified finished · 2 decisions need you.",
+         "outcomes":[{"id":"aw_done","goal":"Ship the docs","project":null,"prRef":"fixture/repo#9","verifiedAt":"2026-11-29T19:45:00.000Z","verifiedBy":"owner","evidence":{"kind":"pr","ref":"fixture/repo#9","url":null}}],
+         "actions":[{"id":"fa_4","at":"2026-11-29T19:55:00.000Z","kind":"resume","summary":"Resumed the docs session","label":"Resumed a stalled session","threadKey":null,"prRef":null}],
+         "decisions":[{"cardId":"fq_merge","questionId":"fq_merge","revision":"0123456789abcdef","headline":"Merge PR #12?","project":"fixture","kind":"merge_ready","prRef":"fixture/repo#12","headSha":"abc1234def","recommendation":null,"choices":["Merge","Hold"],"openItems":null,"risky":false}],
+         "unchangedDecisions":1,"openDecisions":2,"seenToken":{"at":"2026-11-29T20:00:00.000Z","revisions":{"fq_merge":"0123456789abcdef"}}}
+        """
+        let catchUp = try JSONDecoder().decode(SupervisorCatchUp.self, from: Data(json.utf8))
+        XCTAssertEqual(catchUp.outcomes.first?.goal, "Ship the docs")
+        XCTAssertEqual(catchUp.actions.first?.summary, "Resumed the docs session")
+        XCTAssertEqual(catchUp.decisions.first?.choices, ["Merge", "Hold"])
+        XCTAssertEqual(catchUp.seenToken.revisions["fq_merge"], "0123456789abcdef")
+        XCTAssertFalse(catchUp.isEmpty)
+    }
+}
