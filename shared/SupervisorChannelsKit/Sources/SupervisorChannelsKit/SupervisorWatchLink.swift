@@ -203,6 +203,10 @@ public struct SupervisorCatchUp: Codable, Equatable, Sendable, Identifiable {
 
     public struct SeenToken: Codable, Equatable, Sendable {
         public var at: String
+        /// How far outcomes and actions were shown (they are paged); nil
+        /// from an older hub, where `at` covers both.
+        public var outcomesAt: String?
+        public var actionsAt: String?
         public var revisions: [String: String]
     }
 
@@ -214,6 +218,9 @@ public struct SupervisorCatchUp: Codable, Equatable, Sendable, Identifiable {
     public var decisions: [Decision]
     public var unchangedDecisions: Int
     public var openDecisions: Int
+    /// Not shown this time for want of room; listed on the next look.
+    public var moreOutcomes: Int?
+    public var moreActions: Int?
     public var seenToken: SeenToken
 
     public var isEmpty: Bool { outcomes.isEmpty && actions.isEmpty && decisions.isEmpty }

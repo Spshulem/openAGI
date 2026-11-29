@@ -857,7 +857,10 @@ public actor DaemonClient {
     /// Records that the owner looked at this catch-up (shared by every device).
     public func fleetCatchUpSeen(_ token: SupervisorCatchUp.SeenToken) async throws {
         var request = try authorizedRequest(path: "/fleet/api/catch-up/seen", method: "POST")
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["at": token.at, "revisions": token.revisions])
+        var body: [String: Any] = ["at": token.at, "revisions": token.revisions]
+        if let outcomesAt = token.outcomesAt { body["outcomesAt"] = outcomesAt }
+        if let actionsAt = token.actionsAt { body["actionsAt"] = actionsAt }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         _ = try await perform(request)
     }
