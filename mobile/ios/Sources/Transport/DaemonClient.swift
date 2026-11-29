@@ -779,10 +779,15 @@ public actor DaemonClient {
     public func fleetActCard(id: String, op: String, value: String? = nil,
                              confirmed: Bool = false,
                              clarification: String? = nil, instructions: String? = nil,
-                             images: [ChatAttachment] = []) async throws -> FleetCardActResult {
+                             images: [ChatAttachment] = [],
+                             idempotencyKey: String? = nil, expected: [String: Any] = [:]) async throws -> FleetCardActResult {
         guard !id.isEmpty, !id.contains("/") else { throw DaemonError.malformedResponse }
         var request = try authorizedRequest(path: "/fleet/api/cards/\(id)/act", method: "POST")
         var body: [String: Any] = ["op": op]
+        // The once-only key and the decision the owner saw (a stale one is
+        // a 409 here and nothing is sent). An older hub ignores both.
+        if let idempotencyKey { body["idempotencyKey"] = idempotencyKey }
+        if !expected.isEmpty { body["expected"] = expected }
         if let value { body["value"] = value }
         if confirmed { body["confirmed"] = true }
         if let clarification { body["clarification"] = clarification }
@@ -800,14 +805,75 @@ public actor DaemonClient {
     /// only the given items, each with its own answer, plus the ids the
     /// owner skipped. Never a group reply or a recommendation applied in bulk.
     public func fleetAnswerCardItems(id: String, answers: [SupervisorQuestionItemAnswer],
-                                     skip: [String] = []) async throws -> FleetCardActResult {
+                                     skip: [String] = [], idempotencyKey: String? = nil) async throws -> FleetCardActResult {
         guard !id.isEmpty, !id.contains("/") else { throw DaemonError.malformedResponse }
         var request = try authorizedRequest(path: "/fleet/api/cards/\(id)/act", method: "POST")
-        request.httpBody = try JSONSerialization.data(withJSONObject: Self.answerItemsBody(answers: answers, skip: skip))
+        var body = Self.answerItemsBody(answers: answers, skip: skip)
+        // Once only, and refused (nothing sent) when every answered item
+        // already went out from another device.
+        if let idempotencyKey { body["idempotencyKey"] = idempotencyKey }
+        if !answers.isEmpty { body["expected"] = ["itemIds": answers.map(\.itemId)] }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 200
         let (data, _) = try await perform(request)
         return try Self.decodeJSON(FleetCardActResult.self, from: data)
+    }
+
+    /// A confirmed owner action on a card (phone, Watch or notification), with
+    /// both guards. Its idempotency key makes a retry the same action. Its
+    /// `expected` decision means a stale one is refused and nothing is sent.
+    /// Never throws: the result is what the owner is told. A send that got no
+    /// answer is retryable, because the key keeps the hub from acting twice.
+    public func actOnCard(_ action: SupervisorDeviceAction) async -> SupervisorActionState {
+        guard let cardId = action.target.cardId, !cardId.isEmpty, !cardId.contains("/"), let body = action.cardActBody() else {
+            return .failed("this action has no card to act on", retryable: false)
+        }
+        do {
+            var request = try authorizedRequest(path: "/fleet/api/cards/\(cardId)/act", method: "POST")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.timeoutInterval = 200
+            let (data, response) = try await Self.networkCall(request, session: session)
+            guard let http = response as? HTTPURLResponse else {
+                return SupervisorActionResult.transportFailure("no answer from OpenAGI")
+            }
+            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            return SupervisorActionResult.state(httpStatus: http.statusCode, body: json)
+        } catch {
+            return SupervisorActionResult.transportFailure(Self.connectionProblem(error))
+        }
+    }
+
+    /// `GET /fleet/api/catch-up`: verified outcomes, what the Supervisor did,
+    /// and decisions new or changed since the owner last looked.
+    public func fleetCatchUp() async throws -> SupervisorCatchUp {
+        let request = try authorizedRequest(path: "/fleet/api/catch-up", method: "GET")
+        let (data, _) = try await perform(request)
+        do { return try JSONDecoder().decode(SupervisorCatchUp.self, from: data) }
+        catch { throw DaemonError.malformedResponse }
+    }
+
+    /// Records that the owner looked at this catch-up (shared by every device).
+    public func fleetCatchUpSeen(_ token: SupervisorCatchUp.SeenToken) async throws {
+        var request = try authorizedRequest(path: "/fleet/api/catch-up/seen", method: "POST")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["at": token.at, "revisions": token.revisions])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        _ = try await perform(request)
+    }
+
+    static func connectionProblem(_ error: Error) -> String {
+        switch error {
+        case let daemon as DaemonError:
+            switch daemon {
+            case .unreachableHost: return "OpenAGI's address is not reachable from here"
+            case .unauthorized: return "this device is no longer paired"
+            default: return "no connection to OpenAGI"
+            }
+        case let url as URLError where url.code == .notConnectedToInternet: return "offline"
+        case let url as URLError where url.code == .timedOut: return "OpenAGI did not answer in time"
+        default: return "no connection to OpenAGI"
+        }
     }
 
     static func answerItemsBody(answers: [SupervisorQuestionItemAnswer], skip: [String]) -> [String: Any] {
@@ -986,14 +1052,15 @@ public actor DaemonClient {
     // phone has no push-to-start token; `alerts: false` that notifications
     // are not allowed. `renew` in the answer means the relay refused this
     // pass (expired, revoked, unknown) and the phone should mint a new one.
-    // `approvals: true` says this build shows Approve/Deny approval alerts;
-    // an older daemon ignores it.
+    // `approvals: true` says this build shows Approve/Deny approval alerts,
+    // and `outcomes: true` that it shows verified-outcome alerts (opening the
+    // catch-up); an older daemon ignores both.
     // Keys sorted so a test can assert the body byte for byte.
     public func registerPush(pass: String, key: String, env: String, activities: Bool,
                              alerts: Bool) async throws -> PushRegistrationResult {
         var request = try authorizedRequest(path: "/mobile/push", method: "POST")
         let body: [String: Any] = ["pass": pass, "key": key, "env": env, "activities": activities, "alerts": alerts,
-                                   "approvals": true]
+                                   "approvals": true, "outcomes": true]
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let (data, _) = try await perform(request)

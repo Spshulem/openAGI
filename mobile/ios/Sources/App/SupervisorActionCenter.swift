@@ -1,0 +1,180 @@
+import Foundation
+import Network
+import Observation
+import SupervisorChannelsKit
+
+/// Sends confirmed owner actions from this iPhone, its notifications and the
+/// paired Apple Watch through the hub's one API: card actions to
+/// `POST /fleet/api/cards/:id/act` with the action's idempotency key and the
+/// decision the owner saw; Supervisor chat messages to the shared Supervisor
+/// conversation's durable queue with the same id as their turn id.
+///
+/// Actions wait in an outbox on disk until the hub answers. Offline they stay
+/// "queued", and they are sent when the hub is reachable again, still under
+/// their original key, so the hub acts at most once. Nothing is reported as
+/// sent before the hub says so.
+@MainActor
+@Observable
+final class SupervisorActionCenter {
+    static let shared = SupervisorActionCenter()
+
+    private(set) var outbox: SupervisorActionOutbox
+    /// Every state change, for the Watch bridge and notifications.
+    @ObservationIgnored var onChange: (@MainActor (SupervisorDeviceAction, SupervisorActionState) -> Void)?
+
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let storeKey = "supervisor.actionOutbox.v1"
+    @ObservationIgnored private var draining = false
+    @ObservationIgnored private var retryTask: Task<Void, Never>?
+    @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    @ObservationIgnored var clientFactory: () -> DaemonClient? = {
+        Credentials.load().map { DaemonClient(server: $0.server, nodeID: $0.nodeID, token: $0.token) }
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        var restored = SupervisorActionOutbox.decode(defaults.data(forKey: "supervisor.actionOutbox.v1"))
+        // A send cut off by the app being killed goes again, same key.
+        restored.recoverInterrupted()
+        self.outbox = restored
+    }
+
+    /// Watch for the network coming back so queued actions go out.
+    func start() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            Task { @MainActor in self?.drain() }
+        }
+        monitor.start(queue: DispatchQueue(label: "openagi.action-center.path"))
+        pathMonitor = monitor
+        drain()
+    }
+
+    /// Queue a confirmed action and try to send it now. Returns false when
+    /// the same action (same id) is already queued.
+    @discardableResult
+    func submit(_ action: SupervisorDeviceAction) -> Bool {
+        let added = outbox.enqueue(action)
+        save()
+        if added { onChange?(action, .queued) }
+        drain()
+        return added
+    }
+
+    func state(of id: String) -> SupervisorActionState? { outbox.entry(id)?.state }
+
+    func retry(_ id: String) {
+        outbox.retry(id)
+        save()
+        drain()
+    }
+
+    /// Sends queued actions one at a time, oldest first.
+    func drain() {
+        guard !draining else { return }
+        draining = true
+        Task { @MainActor in
+            defer { draining = false }
+            while let entry = outbox.nextToSend() {
+                guard let client = clientFactory() else {
+                    // Unpaired: nothing can send it; it stays queued.
+                    report(entry.action, .failed("this iPhone is not paired with OpenAGI", retryable: true))
+                    break
+                }
+                outbox.markSending(entry.id)
+                save()
+                onChange?(entry.action, .sending)
+                let state = await send(entry.action, client: client)
+                report(entry.action, state)
+                if case .failed(_, true) = state {
+                    scheduleRetry(after: entry.attempts)
+                    break
+                }
+            }
+        }
+    }
+
+    private func send(_ action: SupervisorDeviceAction, client: DaemonClient) async -> SupervisorActionState {
+        switch action.kind {
+        case .card, .items:
+            return await client.actOnCard(action)
+        case let .chat(text):
+            // The shared Supervisor conversation's queue: the same
+            // conversation as typed text, and the action id as the turn id,
+            // so a resend is one message.
+            do {
+                _ = try await client.enqueueMessage(thread: .supervisor, text: text, requestId: Self.turnID(action.id))
+                return .accepted("Sent to Supervisor. The reply appears in the Supervisor chat.")
+            } catch let refused as HubQueueRefused {
+                return .failed(refused.displayMessage, retryable: false)
+            } catch {
+                return SupervisorActionResult.transportFailure(DaemonClient.connectionProblem(error))
+            }
+        }
+    }
+
+    /// The hub's turn ids are `[A-Za-z0-9_-]{8,128}`.
+    static func turnID(_ actionID: String) -> String {
+        String(actionID.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "-" }.prefix(128))
+    }
+
+    private func report(_ action: SupervisorDeviceAction, _ state: SupervisorActionState) {
+        outbox.apply(action.id, state: state)
+        save()
+        onChange?(action, outbox.entry(action.id)?.state ?? state)
+    }
+
+    private func scheduleRetry(after attempts: Int) {
+        retryTask?.cancel()
+        let seconds = min(300, 15 * (1 << min(attempts, 4)))
+        retryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled else { return }
+            self?.drain()
+        }
+    }
+
+    private func save() {
+        if let data = outbox.encoded() { defaults.set(data, forKey: storeKey) }
+    }
+}
+
+/// A live Needs You card as the Watch shows it: the decision, its exact
+/// choices (no admin bypass, no "open the chat", no approve-all), and its
+/// questions when it asks several.
+enum SupervisorWatchCards {
+    private static let excludedOps: Set<String> = ["open_chat", "review_items", "admin_merge", "archive_session", "open", "view"]
+
+    static func cards(from state: FleetState) -> [SupervisorWatchCard] {
+        SupervisorFormat.resolvedCards(state).prefix(20).map(card)
+    }
+
+    static func card(_ card: SupervisorCard) -> SupervisorWatchCard {
+        let contract = DecisionContract.choices(for: card).filter { !$0.adminBypass }
+        var choices: [SupervisorWatchCard.Choice]
+        if !contract.isEmpty {
+            choices = contract.map {
+                .init(label: $0.label, op: $0.action.op, value: $0.action.value, destructive: $0.action.destructive, recommended: $0.recommended)
+            }
+        } else {
+            let actions = [card.primaryAction, card.secondaryAction].compactMap { $0 } + card.extraActions
+            choices = actions
+                .filter { !excludedOps.contains($0.op.lowercased()) && !$0.label.localizedCaseInsensitiveContains("admin") }
+                .map { .init(label: $0.label, op: $0.op, value: $0.value, destructive: $0.destructive) }
+        }
+        var seen = Set<String>()
+        choices = choices.filter { seen.insert($0.label.lowercased()).inserted }
+        let items = card.questionItems.count >= 2 ? card.questionItems.map { item in
+            SupervisorWatchCard.Item(itemId: item.itemId, question: item.question, choices: item.choices,
+                                     recommendation: item.recommendation, status: item.state.status)
+        } : []
+        return SupervisorWatchCard(
+            id: card.id, revision: card.revision, headline: card.decisionHeadline ?? card.headline,
+            detail: card.decisionFact ?? card.summary, project: card.project, prRef: card.prRef, headSha: card.headSha,
+            recommendation: card.recommendation, recipient: card.sessionTitle ?? card.actorLabel ?? "Supervisor",
+            choices: items.isEmpty ? Array(choices.prefix(4)) : [], items: items,
+            canReply: card.canReply && items.isEmpty, risky: card.risky)
+    }
+}

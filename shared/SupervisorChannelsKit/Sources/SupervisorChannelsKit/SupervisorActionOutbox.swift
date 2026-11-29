@@ -1,0 +1,126 @@
+import Foundation
+
+/// Confirmed actions not yet settled, kept on the device (and on disk) so an
+/// action confirmed offline is still sent later, with its original
+/// idempotency key, and the owner always sees where it is.
+///
+/// The outbox never invents success: an entry leaves `queued`/`sending` only
+/// for what the hub (or, for the Watch, the phone) reported.
+public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
+    public struct Entry: Codable, Equatable, Sendable, Identifiable {
+        public var action: SupervisorDeviceAction
+        public var state: SupervisorActionState
+        public var attempts: Int
+        public var updatedAt: Date
+        public var id: String { action.id }
+    }
+
+    public private(set) var entries: [Entry] = []
+    /// Settled entries kept for display; older ones drop off.
+    public static let historyMax = 20
+    /// After this many failed tries a retryable failure stops retrying by
+    /// itself and waits for the owner.
+    public static let attemptsMax = 8
+
+    public init() {}
+
+    /// Adds a confirmed action. The same id twice (a double tap that got past
+    /// the UI) is one entry.
+    @discardableResult
+    public mutating func enqueue(_ action: SupervisorDeviceAction, now: Date = Date()) -> Bool {
+        guard !entries.contains(where: { $0.action.id == action.id }) else { return false }
+        entries.append(Entry(action: action, state: .queued, attempts: 0, updatedAt: now))
+        trim()
+        return true
+    }
+
+    /// The next action to send: oldest first, queued or retryable, and not
+    /// over the attempt limit.
+    public func nextToSend() -> Entry? {
+        entries.first { entry in
+            switch entry.state {
+            case .queued, .withPhone: return true
+            case .failed(_, let retryable): return retryable && entry.attempts < Self.attemptsMax
+            default: return false
+            }
+        }
+    }
+
+    public mutating func markSending(_ id: String, now: Date = Date()) {
+        update(id, now: now) { entry in
+            entry.state = .sending
+            entry.attempts += 1
+        }
+    }
+
+    /// The Watch's view: the phone acknowledged it has the action.
+    public mutating func markWithPhone(_ id: String, now: Date = Date()) {
+        update(id, now: now) { entry in
+            if case .queued = entry.state { entry.state = .withPhone }
+        }
+    }
+
+    /// Applies what the hub (or the phone, relaying it) reported. A settled
+    /// state is never moved back to a pending one by a late duplicate report.
+    public mutating func apply(_ id: String, state: SupervisorActionState, now: Date = Date()) {
+        update(id, now: now) { entry in
+            if entry.state.hubHasIt, !state.hubHasIt, case .failed = state { return }
+            entry.state = state
+        }
+        trim()
+    }
+
+    /// An interrupted send (app killed while `sending`) goes back to the
+    /// queue on launch; its key makes the resend safe.
+    public mutating func recoverInterrupted(now: Date = Date()) {
+        for index in entries.indices {
+            if case .sending = entries[index].state {
+                entries[index].state = .failed("interrupted before the hub answered", retryable: true)
+                entries[index].updatedAt = now
+            }
+        }
+    }
+
+    /// The owner chose to try a non-retryable failure again (same key).
+    public mutating func retry(_ id: String, now: Date = Date()) {
+        update(id, now: now) { entry in
+            if case .failed = entry.state { entry.state = .queued; entry.attempts = 0 }
+        }
+    }
+
+    public mutating func remove(_ id: String) {
+        entries.removeAll { $0.action.id == id }
+    }
+
+    public func entry(_ id: String) -> Entry? {
+        entries.first { $0.action.id == id }
+    }
+
+    /// Pending (not settled) entries for a card: the card shows "sending" or
+    /// "queued" instead of offering the same action again.
+    public func pending(forCard cardId: String) -> [Entry] {
+        entries.filter { $0.action.target.cardId == cardId && !$0.state.isFinal }
+    }
+
+    private mutating func update(_ id: String, now: Date, _ change: (inout Entry) -> Void) {
+        guard let index = entries.firstIndex(where: { $0.action.id == id }) else { return }
+        change(&entries[index])
+        entries[index].updatedAt = now
+    }
+
+    private mutating func trim() {
+        let settled = entries.filter { $0.state.isFinal }
+        guard settled.count > Self.historyMax else { return }
+        let drop = Set(settled.sorted { $0.updatedAt < $1.updatedAt }.prefix(settled.count - Self.historyMax).map(\.id))
+        entries.removeAll { drop.contains($0.id) }
+    }
+
+    // MARK: Persistence
+
+    public func encoded() -> Data? { try? JSONEncoder().encode(self) }
+
+    public static func decode(_ data: Data?) -> SupervisorActionOutbox {
+        guard let data, let outbox = try? JSONDecoder().decode(SupervisorActionOutbox.self, from: data) else { return SupervisorActionOutbox() }
+        return outbox
+    }
+}

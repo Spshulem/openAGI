@@ -1,0 +1,254 @@
+import AVFoundation
+import Foundation
+import Observation
+import SupervisorChannelsKit
+import WatchConnectivity
+
+/// Carries a value the compiler cannot prove Sendable (a WatchConnectivity
+/// payload of plist types) into a closure that only reads it.
+struct WatchSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+/// The Watch's state: the phone's latest picture (cards, catch-up), the
+/// actions the owner confirmed here and where each one is, and hold-to-talk
+/// recordings waiting for their transcript.
+///
+/// The Watch has no hub credential. Every confirmed action goes to the
+/// iPhone (immediately when it is in reach, otherwise queued by the system
+/// until it is), keeps its idempotency key, and shows "queued" until the
+/// phone reports what the hub said.
+@MainActor
+@Observable
+final class WatchStore: NSObject {
+    static let shared = WatchStore()
+
+    enum Transcript: Equatable {
+        case recording
+        case waiting
+        case ready(String)
+        case failed(String)
+    }
+
+    private(set) var snapshot: SupervisorWatchSnapshot?
+    private(set) var outbox = SupervisorActionOutbox()
+    private(set) var transcripts: [String: Transcript] = [:]
+    private(set) var phoneReachable = false
+    /// A notification button tapped on the Watch, waiting for confirmation.
+    var pendingNotificationAction: SupervisorAnswerAction?
+
+    @ObservationIgnored private let defaults = UserDefaults.standard
+    @ObservationIgnored private var handedOff: Set<String> = []
+    @ObservationIgnored private var recorder: AVAudioRecorder?
+    @ObservationIgnored private var recordingId: String?
+    @ObservationIgnored let isFixture = ProcessInfo.processInfo.arguments.contains("--ui-watch-fixture")
+
+    override init() {
+        super.init()
+        snapshot = SupervisorWatchLink.decode(SupervisorWatchSnapshot.self, from: defaults.dictionary(forKey: "watch.snapshot") ?? [:])
+        outbox = SupervisorActionOutbox.decode(defaults.data(forKey: "watch.outbox"))
+        handedOff = Set(defaults.stringArray(forKey: "watch.handedOff") ?? [])
+        if isFixture { WatchFixture.load(into: self) }
+    }
+
+    func start() {
+        guard !isFixture, WCSession.isSupported() else { return }
+        WCSession.default.delegate = self
+        WCSession.default.activate()
+    }
+
+    // MARK: Actions
+
+    /// The owner confirmed this action on the Watch.
+    func submit(_ action: SupervisorDeviceAction) {
+        guard outbox.enqueue(action) else { return }
+        save()
+        deliver()
+    }
+
+    func retry(_ id: String) {
+        outbox.retry(id)
+        handedOff.remove(id)
+        save()
+        deliver()
+    }
+
+    func state(of id: String) -> SupervisorActionState? { outbox.entry(id)?.state }
+
+    func pending(forCard id: String) -> [SupervisorActionOutbox.Entry] { outbox.pending(forCard: id) }
+
+    /// Hands queued actions to the phone. Each goes once through the
+    /// system's queue (delivered when the phone is in reach, also after a
+    /// relaunch); when the phone is reachable it is also sent at once.
+    func deliver() {
+        guard !isFixture, WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+        let session = WCSession.default
+        for entry in outbox.entries where !entry.state.isFinal {
+            switch entry.state {
+            case .queued, .failed(_, true): break
+            default: continue
+            }
+            let payload = SupervisorWatchLink.encode(SupervisorWatchCommand.act(entry.action))
+            if !handedOff.contains(entry.id) {
+                session.transferUserInfo(payload)
+                handedOff.insert(entry.id)
+            }
+            if session.isReachable {
+                let id = entry.id
+                session.sendMessage(payload, replyHandler: { reply in
+                    let report = SupervisorWatchLink.decode(SupervisorPhoneReport.self, from: reply)
+                    Task { @MainActor in if report != nil { WatchStore.shared.apply(.received(actionId: id)) } }
+                }, errorHandler: nil)
+            }
+        }
+        save()
+    }
+
+    func apply(_ report: SupervisorPhoneReport) {
+        switch report {
+        case let .received(id):
+            outbox.markWithPhone(id)
+        case let .action(id, state):
+            outbox.apply(id, state: state)
+        case let .transcript(id, text):
+            transcripts[id] = .ready(text)
+        case let .transcriptFailed(id, reason):
+            transcripts[id] = .failed(reason)
+        }
+        save()
+    }
+
+    func markCatchUpSeen() {
+        guard let token = snapshot?.catchUp?.seenToken else { return }
+        send(.catchUpSeen(token))
+        // Locally too, so it does not show again before the next snapshot.
+        snapshot?.catchUp = nil
+        saveSnapshot()
+    }
+
+    func openOnPhone(cardId: String) { send(.openOnPhone(cardId: cardId)) }
+
+    func refresh() { send(.refresh) }
+
+    private func send(_ command: SupervisorWatchCommand) {
+        guard !isFixture, WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+        let payload = SupervisorWatchLink.encode(command)
+        if WCSession.default.isReachable {
+            let box = WatchSendableBox(value: payload)
+            WCSession.default.sendMessage(payload, replyHandler: nil) { _ in WCSession.default.transferUserInfo(box.value) }
+        } else {
+            WCSession.default.transferUserInfo(payload)
+        }
+    }
+
+    // MARK: Hold to talk
+
+    /// Starts recording while the owner holds the button. Returns the
+    /// recording's id, or nil when the microphone is not allowed.
+    func startRecording() async -> String? {
+        guard await AVAudioApplication.requestRecordPermission() else { return nil }
+        do {
+            let audio = AVAudioSession.sharedInstance()
+            try audio.setCategory(.record, mode: .default)
+            try audio.setActive(true)
+            let id = "rec-\(UUID().uuidString.lowercased())"
+            let url = FileManager.default.temporaryDirectory.appending(path: "\(id).m4a")
+            let recorder = try AVAudioRecorder(url: url, settings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 16_000,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue
+            ])
+            guard recorder.record(forDuration: 60) else { return nil }
+            self.recorder = recorder
+            recordingId = id
+            transcripts[id] = .recording
+            return id
+        } catch {
+            return nil
+        }
+    }
+
+    /// Released: send the recording to the phone to be turned into text.
+    /// Nothing is sent to the Supervisor until the owner confirms the text.
+    func stopRecording() {
+        guard let recorder, let id = recordingId else { return }
+        recorder.stop()
+        self.recorder = nil
+        recordingId = nil
+        try? AVAudioSession.sharedInstance().setActive(false)
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated else {
+            transcripts[id] = .failed("Your iPhone isn't connected. Nothing was sent.")
+            return
+        }
+        WCSession.default.transferFile(recorder.url, metadata: ["recordingId": id])
+        transcripts[id] = .waiting
+    }
+
+    func discardTranscript(_ id: String) { transcripts[id] = nil }
+
+    // MARK: Persistence
+
+    private func save() {
+        if let data = outbox.encoded() { defaults.set(data, forKey: "watch.outbox") }
+        defaults.set(Array(handedOff.filter { outbox.entry($0) != nil }), forKey: "watch.handedOff")
+    }
+
+    private func saveSnapshot() {
+        if let snapshot { defaults.set(SupervisorWatchLink.encode(snapshot), forKey: "watch.snapshot") }
+    }
+
+    fileprivate func accept(_ fresh: SupervisorWatchSnapshot) {
+        snapshot = fresh
+        // The phone's last word on each Watch action, in case a report was
+        // missed while out of reach.
+        for (id, state) in fresh.actionStates where outbox.entry(id) != nil { outbox.apply(id, state: state) }
+        saveSnapshot()
+        save()
+    }
+
+    fileprivate func setReachable(_ reachable: Bool) {
+        phoneReachable = reachable
+        if reachable { deliver() }
+    }
+
+    /// UI-test and screenshot fixtures only.
+    func loadFixture(snapshot: SupervisorWatchSnapshot, outbox: SupervisorActionOutbox, transcripts: [String: Transcript]) {
+        self.snapshot = snapshot
+        self.outbox = outbox
+        self.transcripts = transcripts
+    }
+}
+
+extension WatchStore: WCSessionDelegate {
+    nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+        let snapshot = SupervisorWatchLink.decode(SupervisorWatchSnapshot.self, from: session.receivedApplicationContext)
+        let reachable = session.isReachable
+        Task { @MainActor in
+            if let snapshot { self.accept(snapshot) }
+            self.setReachable(reachable)
+            self.deliver()
+            self.refresh()
+        }
+    }
+
+    nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
+        let reachable = session.isReachable
+        Task { @MainActor in self.setReachable(reachable) }
+    }
+
+    nonisolated func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
+        guard let snapshot = SupervisorWatchLink.decode(SupervisorWatchSnapshot.self, from: applicationContext) else { return }
+        Task { @MainActor in self.accept(snapshot) }
+    }
+
+    nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
+        guard let report = SupervisorWatchLink.decode(SupervisorPhoneReport.self, from: message) else { return }
+        Task { @MainActor in self.apply(report) }
+    }
+
+    nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
+        guard let report = SupervisorWatchLink.decode(SupervisorPhoneReport.self, from: userInfo) else { return }
+        Task { @MainActor in self.apply(report) }
+    }
+}

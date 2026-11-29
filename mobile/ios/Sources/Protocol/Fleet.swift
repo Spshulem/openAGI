@@ -748,15 +748,19 @@ public struct FleetDelivery: Decodable, Sendable, Equatable {
     // have landed, not confirmed, never re-sent) or refused. Nil from an
     // older hub, where status decides.
     public var outcome: String?
+    // Queued behind a permission prompt in the agent's chat; the hub sends it
+    // by itself once that is answered. Held, not failed.
+    public var permissionRequired: Bool = false
 
-    public init(status: String? = nil, route: String? = nil, detail: String? = nil, outcome: String? = nil) {
+    public init(status: String? = nil, route: String? = nil, detail: String? = nil, outcome: String? = nil, permissionRequired: Bool = false) {
         self.status = status
         self.route = route
         self.detail = detail
         self.outcome = outcome
+        self.permissionRequired = permissionRequired
     }
 
-    private enum CodingKeys: String, CodingKey { case status, route, detail, outcome }
+    private enum CodingKeys: String, CodingKey { case status, route, detail, outcome, permissionRequired }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -764,6 +768,7 @@ public struct FleetDelivery: Decodable, Sendable, Equatable {
         route = c.lenient(String.self, .route)
         detail = c.lenient(String.self, .detail)
         outcome = c.lenient(String.self, .outcome)
+        permissionRequired = c.lenient(Bool.self, .permissionRequired) ?? false
     }
 }
 
@@ -1466,6 +1471,10 @@ public struct SupervisorQuestionItemAnswer: Sendable, Equatable {
 
 public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
     public var id: String
+    // The hub's name for the decision this card asks (it changes with a new
+    // ask, other options or a new PR head). Sent back as `expected` so a
+    // stale decision is never acted on. Nil from an older hub.
+    public var revision: String? = nil
     public var questionId: String?
     public var kind: String?
     public var kindLabel: String?
@@ -1617,11 +1626,13 @@ public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
         case prContext, recentMessages, timeline, resources, openChat, project, plan
         case blockingCount, blockingSummary, actorLabel, subchannel, labels, decisionView
         case askType, questionItems, questionItemsSummary
+        case revision
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.lenient(String.self, .id) ?? ""
+        revision = c.lenient(String.self, .revision)
         questionId = c.lenient(String.self, .questionId)
         kind = c.lenient(String.self, .kind)
         kindLabel = c.lenient(String.self, .kindLabel)

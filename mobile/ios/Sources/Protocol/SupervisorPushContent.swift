@@ -15,6 +15,8 @@ public enum SupervisorPushContent {
     // Decrypted alerts move to `sq.<n>`, one category per distinct option
     // list, because a category's buttons carry fixed titles.
     public static let categoryPrefix = "sq."
+    // A verified-outcome alert's questionId prefix (the hub's OUTCOME_PREFIX).
+    public static let outcomePrefix = "outcome:"
     public static let answerActionPrefix = "answer."
     public static let dismissAction = "dismiss"
     public static let dismissTitle = "Dismiss"
@@ -51,7 +53,11 @@ public enum SupervisorPushContent {
         // Adds the Reply text field (POST /fleet/api/questions/:id { reply }).
         public var canReply: Bool = false
 
-        public var categoryIdentifier: String { SupervisorPushContent.categoryIdentifier(for: options, canReply: canReply) }
+        // A verified outcome needs no decision: the button-less base category.
+        public var isOutcome: Bool { questionId.hasPrefix(SupervisorPushContent.outcomePrefix) }
+        public var categoryIdentifier: String {
+            isOutcome ? SupervisorPushContent.baseCategory : SupervisorPushContent.categoryIdentifier(for: options, canReply: canReply)
+        }
         public var actionTitles: [String] { options.map { SupervisorPushContent.cap($0.trimmingCharacters(in: .whitespacesAndNewlines), actionLabelMax) } }
 
         // Merged into the delivered notification's userInfo.

@@ -79,7 +79,7 @@ final class SupervisorFormatTests: XCTestCase {
                        .init(text: "Not sent. Couldn't reach the agent: offline", isAlert: true))
         XCTAssertEqual(SupervisorFormat.deliveryNote(nil, fallback: "Answered."), .init(text: "Answered.", isAlert: false))
         XCTAssertFalse(SupervisorFormat.failureNote(.transport(URLError(.timedOut))).isAlert)
-        XCTAssertEqual(SupervisorFormat.failureNote(.conflict).text, "That's already been handled.")
+        XCTAssertEqual(SupervisorFormat.failureNote(.conflict).text, "Already answered or changed. Nothing was sent.")
         XCTAssertEqual(SupervisorFormat.errorCopy(.unauthorized).headline, "Supervisor isn't open to this phone.")
     }
 
