@@ -44,21 +44,28 @@ struct SupervisorView: View {
     @State private var busyActionID: String?
     @State private var actionNote: (id: String, note: SupervisorFormat.Note)?
     @State private var actionNoteThread: String?
-    @State private var selectedCardIndex = 0
+    // The deck's card and the chat's reply target, tracked by card id (see
+    // SupervisorComposerFocus): a refresh that reorders cards never moves a
+    // reply onto a card the owner did not pick.
+    @State private var deckFocus = SupervisorComposerFocus()
+    @State private var didRestoreFocus = false
     @State private var selectedProjectChannel: String? = nil
     @State private var selectedSubchannel: String? = nil
     @State private var activeLabelFilters: Set<String> = []
     @State private var initialBrowseMode: BoardBrowseMode = .themes
-    @State private var clearedFocusCardID: String?
     @State private var selectedMessage: UUID?
     @State private var browserThread: ConversationThread = .supervisor
+    // UI tests start expanded so card actions are reachable; pass
+    // --ui-deck-collapsed to start from the collapsed bar a person sees first.
     @State private var isDeckExpanded: Bool = ProcessInfo.processInfo.arguments.contains("--ui-testing")
+        && !ProcessInfo.processInfo.arguments.contains("--ui-deck-collapsed")
     @State private var optimisticallyDismissedCardIDs: Set<String> = []
     @State private var inFlightCardIDs: Set<String> = []
     @State private var toastBanner: SupervisorToast? = nil
     @State private var toastDismissTask: Task<Void, Never>? = nil
     @State private var pendingArchiveConfirmation: ArchiveConfirmationRequest? = nil
     @State private var retriedContextOpenKey: String? = nil
+    @State private var droppedTitles: [String: String] = [:]
     @State private var showingQuickTaskBar = false
     @State private var quickTaskTitle = ""
     @State private var creatingQuickTask = false
@@ -95,6 +102,9 @@ struct SupervisorView: View {
     }
 
     @State private var openThread: ThreadPresentation?
+    /// "Review N questions" reached the shared action path: the walkthrough
+    /// opens here instead of the action being sent.
+    @State private var reviewItemsStart: QuestionWalkthroughStart?
     @State private var activeSheet: SupervisorSheet?
     @State private var budgetStatus: BudgetStatus?
     @State private var budgetBusy = false
@@ -300,8 +310,7 @@ struct SupervisorView: View {
     }
 
     private var clampedCardIndex: Int {
-        guard !displayedCards.isEmpty else { return 0 }
-        return min(max(0, selectedCardIndex), displayedCards.count - 1)
+        deckFocus.index(in: displayedCards.map(\.id))
     }
 
     private var currentCard: SupervisorCard? {
@@ -401,15 +410,15 @@ struct SupervisorView: View {
                 await refresh()
             }
         }
-        .onChange(of: displayedCards.map(\.id)) { _, ids in
-            if selectedCardIndex >= ids.count {
-                selectedCardIndex = max(0, ids.count - 1)
-            }
-            syncFocusedCard()
+        .onChange(of: displayedCards.map(\.id)) { previous, _ in
+            reconcileFocus(previousIDs: previous)
         }
-        .onChange(of: selectedCardIndex) { _, _ in
-            clearedFocusCardID = nil
-            syncFocusedCard()
+        .onAppear { restoreFocusIfNeeded() }
+        // Another Supervisor conversation was picked (this view stays): its
+        // own saved target, never the previous conversation's.
+        .onChange(of: conversation.identity) { _, _ in
+            didRestoreFocus = false
+            restoreFocusIfNeeded()
         }
         .onChange(of: conversation.isSending) { _, sending in
             if !sending { Task { await refresh() } }
@@ -463,7 +472,8 @@ struct SupervisorView: View {
                 },
                 onCardReply: { targetCard, text, attachments in
                     await act(targetCard, action: SupervisorCardAction(op: "reply", label: "Reply", value: text), images: attachments)
-                }
+                },
+                onAskSupervisor: showsInlineChat ? { askSupervisor(about: thread, card: card) } : nil
             )
         }
         .sheet(item: $activeSheet) { sheet in
@@ -561,6 +571,23 @@ struct SupervisorView: View {
             let chatTitle = req.card.sessionTitle ?? req.card.headline
             Text("Archiving hides “\(chatTitle)” from your active Paseo coding sessions. To only clear this notification message, choose Just Dismiss Notification.")
         }
+        .sheet(item: $reviewItemsStart) { start in
+            QuestionWalkthroughSheet(card: start.card, startItemID: start.itemID,
+                                     liveItems: (cards + updateCards).first { $0.id == start.card.id }?.questionItems)
+        }
+        // Item answers sent from any walkthrough or list come back here, so
+        // the deck, the decision screen and the Thread sheet update at once.
+        .environment(\.questionItemsResultHandler, QuestionItemsResultHandler { result in
+            acceptQuestionItemsResult(result)
+        })
+    }
+
+    private func acceptQuestionItemsResult(_ result: FleetCardActResult) {
+        if let fresh = result.state {
+            accept(nextSequence(), fresh)
+        } else {
+            Task { await refresh() }
+        }
     }
 
     @ViewBuilder
@@ -595,9 +622,9 @@ struct SupervisorView: View {
                     onMergeGreen: { Task { await batchAct(op: "merge_green", filter: "green_prs") } },
                     onOpenContext: { card in openContext(for: card) },
                     onReplyInChat: { card in
-                        model.workspaceChannel = .general
-                        clearedFocusCardID = nil
-                        conversation.focusedCardID = card.id
+                        // The chosen card stays the target after the next
+                        // refresh, wherever it sits in the deck.
+                        focusCard(card.id)
                         conversation.requestComposerFocus()
                     },
                     onAct: { card, action in
@@ -699,6 +726,11 @@ struct SupervisorView: View {
     private func handleOrConfirmCardAction(_ card: SupervisorCard, action: SupervisorCardAction) {
         let lowerOp = action.op.lowercased()
         let lowerVal = (action.value ?? "").lowercased()
+        if DecisionContract.walkthroughOps.contains(lowerOp) {
+            // Opens the questions one at a time; nothing is sent.
+            if card.hasQuestionWalkthrough { reviewItemsStart = QuestionWalkthroughStart(card: card) }
+            return
+        }
         if lowerOp == "open_chat" || lowerVal == "open thread" {
             openContext(for: card)
             return
@@ -738,37 +770,98 @@ struct SupervisorView: View {
         case .general:
             selectedProjectChannel = nil
             selectedSubchannel = nil
-            selectedCardIndex = 0
         case .project(let name):
             selectedProjectChannel = name
             selectedSubchannel = nil
-            selectedCardIndex = 0
         case .subchannel(let project, let sub):
             selectedProjectChannel = project
             selectedSubchannel = sub
-            selectedCardIndex = 0
         case .needsYou, .tasks, .sessions, .activity:
             break
         }
     }
 
     private var focusedPlaceholder: String {
-        if let card = currentCard, conversation.focusedCardID == card.id {
-            return "Reply to decision or ask Supervisor…"
+        switch recipient.kind {
+        case .general: return "Ask Supervisor or route a bug…"
+        case .card: return "Reply about this decision…"
+        case .thread: return "Ask about this coding thread…"
         }
-        return "Ask Supervisor or route a bug…"
     }
 
-    private func syncFocusedCard() {
-        guard let card = currentCard else {
-            conversation.focusedCardID = nil
-            return
-        }
-        if clearedFocusCardID == card.id {
-            conversation.focusedCardID = nil
+    // Who gets the next message and what it is about, for the composer.
+    private var recipient: SupervisorRecipient {
+        deckFocus.recipient(
+            cardTitle: { id in
+                cards.first(where: { $0.id == id }).map { $0.decisionHeadline ?? $0.headline }
+            },
+            threadTitle: { key in
+                state?.snapshot?.threads.first(where: { $0.key == key }).map(SupervisorFormat.name)
+            }
+        )
+    }
+
+    private var droppedCardTitle: String? {
+        guard let id = deckFocus.droppedCardID else { return nil }
+        return droppedTitles[id] ?? "That decision"
+    }
+
+    // The reply target the conversation last kept (it survives relaunch);
+    // read once per view so the deck opens on the card being discussed.
+    private func restoreFocusIfNeeded() {
+        guard !didRestoreFocus else { return }
+        didRestoreFocus = true
+        deckFocus = SupervisorComposerFocus(selectedCardID: conversation.selectedCardID,
+                                            focusedCardID: conversation.focusedCardID,
+                                            focusedThreadKey: conversation.focusedThreadKey)
+        if state != nil { reconcileFocus(previousIDs: []) }
+    }
+
+    // A fresh card list: keep the target by id, drop it if it closed.
+    private func reconcileFocus(previousIDs: [String]) {
+        guard state != nil else { return }
+        restoreFocusIfNeeded()
+        // Titles of open cards, so a card that closes can still be named.
+        var titles = Dictionary(activeCards.map { ($0.id, $0.decisionHeadline ?? $0.headline) }, uniquingKeysWith: { first, _ in first })
+        if let dropped = deckFocus.droppedCardID, let title = droppedTitles[dropped] { titles[dropped] = title }
+        if let focused = deckFocus.focusedCardID, let title = droppedTitles[focused], titles[focused] == nil { titles[focused] = title }
+        droppedTitles = titles
+        deckFocus.reconcile(liveIDs: displayedCards.map(\.id), previousIDs: previousIDs,
+                            openIDs: Set(activeCards.map(\.id)),
+                            liveThreadKeys: state?.snapshot.map { Set($0.threads.map(\.key)) })
+        applyFocus()
+    }
+
+    // Owner actions and refreshes change `deckFocus`; this hands the result
+    // to the conversation, which sends it and keeps it across relaunch.
+    private func applyFocus() {
+        conversation.focusedCardID = deckFocus.focusedCardID
+        conversation.focusedThreadKey = deckFocus.focusedThreadKey
+        conversation.selectedCardID = deckFocus.selectedCardID
+    }
+
+    private func focusCard(_ id: String) {
+        model.workspaceChannel = .general
+        selectedProjectChannel = nil
+        selectedSubchannel = nil
+        isDeckExpanded = true
+        deckFocus.focus(cardID: id)
+        applyFocus()
+    }
+
+    // Ask Supervisor from a coding thread: its open card when it has one,
+    // otherwise the thread itself. The chat opens with the composer ready.
+    private func askSupervisor(about thread: FleetThread, card: SupervisorCard?) {
+        openThread = nil
+        activeSheet = nil
+        if let card, activeCards.contains(where: { $0.id == card.id }) {
+            focusCard(card.id)
         } else {
-            conversation.focusedCardID = card.id
+            model.workspaceChannel = .general
+            deckFocus.focus(threadKey: thread.key)
+            applyFocus()
         }
+        conversation.requestComposerFocus()
     }
 
     // MARK: - Toolbar
@@ -1327,35 +1420,10 @@ struct SupervisorView: View {
                 quickTaskComposerBar
                     .padding(.horizontal, 12)
             }
-            if let card = currentCard {
-                if composerFocused {
-                    // Collapse deck into a sleek 1-line focus bar while typing so
-                    // history and composer stay comfortable above the keyboard.
-                    if conversation.focusedCardID == card.id {
-                        HStack(spacing: 8) {
-                            Image(systemName: "arrowshape.turn.up.left.fill")
-                                .font(.caption2)
-                                .foregroundStyle(Theme.live)
-                            Text("Replying to: \(card.headline)")
-                                .font(Theme.Typography.caption.weight(.medium))
-                                .foregroundStyle(Theme.ink)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Button {
-                                clearedFocusCardID = card.id
-                                conversation.focusedCardID = nil
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(Theme.muted)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Clear card focus")
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                    }
-                } else if isDeckExpanded {
+            // While typing the deck folds away; the recipient line below
+            // still says what the message is about.
+            if let card = currentCard, !composerFocused {
+                if isDeckExpanded {
                     SupervisorCardDeckView(
                         cards: displayedCards,
                         index: clampedCardIndex,
@@ -1363,7 +1431,10 @@ struct SupervisorView: View {
                         busyCardID: busyCardID ?? busyQuestionID,
                         threads: state?.snapshot?.threads ?? [],
                         onSelectIndex: { newIndex in
-                            selectedCardIndex = min(max(0, newIndex), max(0, displayedCards.count - 1))
+                            let ids = displayedCards.map(\.id)
+                            guard !ids.isEmpty else { return }
+                            deckFocus.select(ids[min(max(0, newIndex), ids.count - 1)])
+                            applyFocus()
                         },
                         onCollapse: {
                             withAnimation(.spring(duration: 0.22)) {
@@ -1375,13 +1446,13 @@ struct SupervisorView: View {
                         },
                         onOpenContext: { target in openContext(for: target) },
                         onReplyInChat: { target in
-                            clearedFocusCardID = nil
-                            conversation.focusedCardID = target.id
+                            deckFocus.focus(cardID: target.id)
+                            applyFocus()
                             conversation.requestComposerFocus()
                         },
-                        onClearFocus: { target in
-                            clearedFocusCardID = target.id
-                            conversation.focusedCardID = nil
+                        onClearFocus: { _ in
+                            deckFocus.clearFocus()
+                            applyFocus()
                         },
                         onAct: { target, action in
                             handleOrConfirmCardAction(target, action: action)
@@ -1394,6 +1465,17 @@ struct SupervisorView: View {
                         .padding(.horizontal, 12)
                 }
             }
+            SupervisorRecipientLine(
+                recipient: recipient,
+                droppedTitle: droppedCardTitle,
+                showsGeneral: currentCard != nil,
+                onClear: {
+                    deckFocus.clearFocus()
+                    applyFocus()
+                },
+                onDismissDropped: { deckFocus.acknowledgeDropped() }
+            )
+            .padding(.horizontal, 12)
         }
         .animation(.spring(duration: 0.22), value: isDeckExpanded)
     }
@@ -1460,6 +1542,9 @@ struct SupervisorView: View {
         .frame(maxWidth: 720)
         .background(Theme.surface, in: Capsule())
         .overlay(Capsule().strokeBorder(Theme.edge.opacity(0.6), lineWidth: 1))
+        // Contain the children: an identifier on a plain stack is copied onto
+        // every child, which hid the Review button's own identifier.
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("supervisor-collapsed-deck-bar")
     }
 
@@ -1575,13 +1660,14 @@ struct SupervisorView: View {
     private func accept(_ sequence: Int, _ fresh: FleetState) {
         guard sequence >= applied else { return }
         applied = sequence
+        let previousDeck = displayedCards.map(\.id)
         state = fresh
         model.latestFleetState = fresh
         let liveIDs = Set(SupervisorFormat.resolvedCards(fresh).map(\.id))
         optimisticallyDismissedCardIDs = optimisticallyDismissedCardIDs.filter { liveIDs.contains($0) || inFlightCardIDs.contains($0) }
         loadError = nil
         lastLoadFailed = false
-        syncFocusedCard()
+        reconcileFocus(previousIDs: previousDeck)
         applyRequestedFocus(model.requestedFocusCardID)
         applyRequestedContextOpen(cardID: model.requestedOpenContextCardID, threadKey: model.requestedOpenThreadKey)
     }
@@ -1590,13 +1676,7 @@ struct SupervisorView: View {
         guard let cardID, !cardID.isEmpty else { return }
         optimisticallyDismissedCardIDs.remove(cardID)
         guard let idx = displayedCards.firstIndex(where: { $0.id == cardID || $0.questionId == cardID }) else { return }
-        model.workspaceChannel = .general
-        selectedProjectChannel = nil
-        selectedSubchannel = nil
-        selectedCardIndex = idx
-        isDeckExpanded = true
-        clearedFocusCardID = nil
-        conversation.focusedCardID = displayedCards[idx].id
+        focusCard(displayedCards[idx].id)
         model.requestedFocusCardID = nil
     }
 
@@ -1858,12 +1938,12 @@ struct SupervisorView: View {
     @discardableResult
     private func act(_ card: SupervisorCard, action: SupervisorCardAction, confirmed: Bool = false, images: [ChatAttachment] = []) async -> Bool {
         guard !inFlightCardIDs.contains(card.id) else { return false }
+        // "Review N questions" is a local walkthrough, never a POST; item
+        // answers go through fleetAnswerCardItems.
+        guard !DecisionContract.walkthroughOps.contains(action.op.lowercased()) else { return false }
         inFlightCardIDs.insert(card.id)
         withAnimation(.spring(duration: 0.22)) {
             optimisticallyDismissedCardIDs.insert(card.id)
-            if selectedCardIndex >= displayedCards.count {
-                selectedCardIndex = max(0, displayedCards.count - 1)
-            }
         }
         showToast(optimisticToastText(for: card, action: action))
         statusNote = nil
@@ -2040,6 +2120,8 @@ private struct SupervisorCardDeckView: View {
 
     @State private var revealedPlanCardIDs: Set<String> = []
     @State private var detailsContentHeight: CGFloat = 0
+    @State private var walkthrough: QuestionWalkthroughStart?
+    @State private var draftsVersion = 0
 
     private var card: SupervisorCard { cards[index] }
     private var isBusy: Bool { busyCardID == card.id }
@@ -2222,10 +2304,13 @@ private struct SupervisorCardDeckView: View {
                    idealHeight: min(max(detailsContentHeight, 145), 235),
                    maxHeight: min(max(detailsContentHeight, 145), 235))
 
-            if card.canReply, !card.suggestedReplies.isEmpty, card.kind != "preference", card.kind != "merge_ready", card.kind != "pr_ready" {
+            // An option is offered once, as its button: quick replies that
+            // copy an option, or carry bypass text, are dropped.
+            let quickReplies = DecisionContract.quickReplies(for: card)
+            if card.canReply, !quickReplies.isEmpty, !card.hasQuestionWalkthrough, card.kind != "preference", card.kind != "merge_ready", card.kind != "pr_ready" {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(Array(card.suggestedReplies.prefix(3).enumerated()), id: \.offset) { _, quickReply in
+                        ForEach(Array(quickReplies.prefix(3).enumerated()), id: \.offset) { _, quickReply in
                             Button {
                                 onAct(card, SupervisorCardAction(op: "reply", label: quickReply, value: quickReply))
                             } label: {
@@ -2270,6 +2355,9 @@ private struct SupervisorCardDeckView: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("supervisor-card-deck")
+        .sheet(item: $walkthrough, onDismiss: { draftsVersion += 1 }) { start in
+            QuestionWalkthroughSheet(card: start.card, startItemID: start.itemID)
+        }
     }
 
     private func headlineRow(showsChevron: Bool) -> some View {
@@ -2340,108 +2428,225 @@ private struct SupervisorCardDeckView: View {
                     }
                 }
             }
-            if let ctx = card.brief?.context?.trimmingCharacters(in: .whitespacesAndNewlines), !ctx.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("GOAL")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(Theme.muted)
-                    Text(ctx)
-                        .font(Theme.Typography.caption)
-                        .foregroundStyle(Theme.ink.opacity(0.9))
-                        .lineLimit(3)
-                        .multilineTextAlignment(.leading)
-                }
-            }
-            if let stateNow = card.brief?.currentState?.trimmingCharacters(in: .whitespacesAndNewlines), !stateNow.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("WHERE IT IS")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(Theme.muted)
-                    Text(stateNow)
-                        .font(Theme.Typography.caption.weight(.medium))
-                        .foregroundStyle(Theme.ink)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
-            }
-            let mainSummary = (card.brief?.whatChanged?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                ?? (card.summary?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-            if let summary = mainSummary {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("WHAT TO KNOW")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(Theme.muted)
-                    if summary.contains("\n") || summary.contains("|") {
-                        MarkdownContent(blocks: MarkdownParser.parse(summary))
-                            .lineLimit(nil)
-                    } else {
-                        Text(MarkdownParser.inline(summary))
-                            .font(Theme.Typography.secondary)
-                            .foregroundStyle(Theme.ink.opacity(0.92))
-                            .lineLimit(6)
-                            .multilineTextAlignment(.leading)
-                    }
-                }
-            }
-            if let decision = card.brief?.decision?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !decision.isEmpty,
-               decision.caseInsensitiveCompare(card.headline) != .orderedSame {
-                Text("Decision: \(decision)")
-                    .font(Theme.Typography.caption.weight(.medium))
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(4)
-                    .multilineTextAlignment(.leading)
-            } else if let nextAction = card.plan?.nextAction?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !nextAction.isEmpty {
-                Text("Question: \(nextAction)")
-                    .font(Theme.Typography.caption.weight(.medium))
-                    .foregroundStyle(Theme.live)
-                    .lineLimit(3)
-                    .multilineTextAlignment(.leading)
+            if card.hasQuestionWalkthrough {
+                // Each question on its own line with its state; answered in
+                // the walkthrough, never through a group option.
+                let _ = draftsVersion
+                QuestionItemsCompactList(
+                    card: card,
+                    drafts: QuestionItemsDraftStore.shared.drafts(questionID: card.questionId ?? card.id, items: card.questionItems)
+                )
+            } else if let decisionView = card.decisionView {
+                DecisionContractView(view: decisionView, choices: DecisionContract.choices(for: card), style: .compact)
+            } else {
+                legacyBriefContent
             }
             if revealedPlanCardIDs.contains(card.id), let plan = card.plan {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(plan.label ?? "Fix Plan")
-                        .font(Theme.Typography.caption.weight(.semibold))
-                        .foregroundStyle(Theme.ink)
-                    if let next = plan.nextAction?.trimmingCharacters(in: .whitespacesAndNewlines), !next.isEmpty {
-                        Text(next)
-                            .font(Theme.Typography.caption)
-                            .foregroundStyle(Theme.ink)
-                    }
-                    if let acc = plan.acceptance?.trimmingCharacters(in: .whitespacesAndNewlines), !acc.isEmpty {
-                        Text("Acceptance: \(acc)")
-                            .font(Theme.Typography.caption)
-                            .foregroundStyle(Theme.muted)
-                    }
-                }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                planReveal(plan)
             }
-            if let rec = card.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines), !rec.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("RECOMMENDATION")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(Theme.live)
-                    Text(rec)
-                        .font(Theme.Typography.caption.weight(.semibold))
-                        .foregroundStyle(Theme.ink)
-                        .lineLimit(3)
-                        .multilineTextAlignment(.leading)
-                }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.live.opacity(0.35), lineWidth: 1))
+            if card.decisionView == nil && !card.hasQuestionWalkthrough {
+                legacyRecommendation
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
     }
 
+    /// The card's brief from hubs without the decision contract, unchanged.
+    @ViewBuilder
+    private var legacyBriefContent: some View {
+        if let ctx = card.brief?.context?.trimmingCharacters(in: .whitespacesAndNewlines), !ctx.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("GOAL")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Theme.muted)
+                Text(ctx)
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(Theme.ink.opacity(0.9))
+                    .lineLimit(3)
+                    .multilineTextAlignment(.leading)
+            }
+        }
+        if let stateNow = card.brief?.currentState?.trimmingCharacters(in: .whitespacesAndNewlines), !stateNow.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("WHERE IT IS")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Theme.muted)
+                Text(stateNow)
+                    .font(Theme.Typography.caption.weight(.medium))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+        }
+        let mainSummary = (card.brief?.whatChanged?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (card.summary?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+        if let summary = mainSummary {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("WHAT TO KNOW")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Theme.muted)
+                if summary.contains("\n") || summary.contains("|") {
+                    MarkdownContent(blocks: MarkdownParser.parse(summary))
+                        .lineLimit(nil)
+                } else {
+                    Text(MarkdownParser.inline(summary))
+                        .font(Theme.Typography.secondary)
+                        .foregroundStyle(Theme.ink.opacity(0.92))
+                        .lineLimit(6)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+        }
+        if let decision = card.brief?.decision?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !decision.isEmpty,
+           decision.caseInsensitiveCompare(card.headline) != .orderedSame {
+            Text("Decision: \(decision)")
+                .font(Theme.Typography.caption.weight(.medium))
+                .foregroundStyle(Theme.ink)
+                .lineLimit(4)
+                .multilineTextAlignment(.leading)
+        } else if let nextAction = card.plan?.nextAction?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !nextAction.isEmpty {
+            Text("Question: \(nextAction)")
+                .font(Theme.Typography.caption.weight(.medium))
+                .foregroundStyle(Theme.live)
+                .lineLimit(3)
+                .multilineTextAlignment(.leading)
+        }
+    }
+
+    private func planReveal(_ plan: SupervisorSuggestionPlan) -> some View {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(plan.label ?? "Fix Plan")
+                    .font(Theme.Typography.caption.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                if let next = plan.nextAction?.trimmingCharacters(in: .whitespacesAndNewlines), !next.isEmpty {
+                    Text(next)
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(Theme.ink)
+                }
+                if let acc = plan.acceptance?.trimmingCharacters(in: .whitespacesAndNewlines), !acc.isEmpty {
+                    Text("Acceptance: \(acc)")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(Theme.muted)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var legacyRecommendation: some View {
+        if let rec = card.recommendation?.trimmingCharacters(in: .whitespacesAndNewlines), !rec.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("RECOMMENDATION")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Theme.live)
+                Text(rec)
+                    .font(Theme.Typography.caption.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(3)
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.live.opacity(0.35), lineWidth: 1))
+        }
+    }
+
     @ViewBuilder
     private var cardActions: some View {
+        let isCompletionOrOpenCard = card.kind == "completed" || card.primaryAction?.op == "open_chat"
+        if card.hasQuestionWalkthrough {
+            questionItemsCardActions
+        } else if DecisionContract.ownsActions(card) && !isCompletionOrOpenCard {
+            contractCardActions
+        } else {
+            legacyCardActions
+        }
+    }
+
+    /// An ask with several questions: "Review N questions" opens the
+    /// walkthrough (it sends nothing), then Details and Later. No group
+    /// answer, and no button that applies the recommendations.
+    private var questionItemsCardActions: some View {
+        let later = card.secondaryAction.flatMap { ["defer", "dismiss"].contains($0.op.lowercased()) && !$0.label.isEmpty ? $0 : nil }
+            ?? SupervisorCardAction(op: "defer", label: "Later", value: "dismiss")
+        return HStack(spacing: 8) {
+            DeckPillButton(title: QuestionItemsText.reviewLabel(card.questionItemsCounts), filled: true, enabled: !isBusy) {
+                walkthrough = QuestionWalkthroughStart(card: card)
+            }
+            .accessibilityIdentifier("supervisor-card-review-items-\(card.id)")
+            if hasThreadContext {
+                DeckPillButton(title: "Details", filled: false, enabled: true) {
+                    onOpenContext(card)
+                }
+                .accessibilityIdentifier("supervisor-card-review-\(card.id)")
+            }
+            Spacer(minLength: 0)
+            Button(later.label) {
+                onAct(card, later)
+            }
+            .font(Theme.Typography.caption.weight(.medium))
+            .foregroundStyle(Theme.muted)
+            .frame(minHeight: 36)
+            .padding(.horizontal, 6)
+            .disabled(isBusy)
+            .accessibilityIdentifier("supervisor-card-secondary-\(card.id)")
+        }
+    }
+
+    /// Buttons under the decision contract: each option once (the
+    /// recommended one filled and tagged, a bypass captioned), then Reply,
+    /// Details and Dismiss. Reply opens the Supervisor composer empty.
+    private var contractCardActions: some View {
+        let choices = DecisionContract.choices(for: card)
+        let dismissAction = card.extraActions.first { $0.op == "defer" || $0.op == "dismiss" }
+            .map { SupervisorCardAction(op: $0.op, label: "Dismiss", value: $0.value, destructive: $0.destructive) }
+            ?? SupervisorCardAction(op: "defer", label: "Dismiss", value: "dismiss")
+        return VStack(alignment: .leading, spacing: 8) {
+            if !choices.isEmpty {
+                FlowLayout(spacing: 8) {
+                    ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
+                        DecisionChoiceButton(choice: choice, enabled: !isBusy) {
+                            onAct(card, choice.action)
+                        }
+                        .accessibilityIdentifier("supervisor-card-choice-\(index)")
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                if card.canReply || hasThreadContext {
+                    DeckPillButton(title: "Reply", filled: false, enabled: !isBusy) {
+                        onReplyInChat(card)
+                    }
+                    .accessibilityIdentifier("supervisor-card-reply-\(card.id)")
+                }
+                if hasThreadContext {
+                    DeckPillButton(title: "Details", filled: false, enabled: true) {
+                        onOpenContext(card)
+                    }
+                    .accessibilityIdentifier("supervisor-card-review-\(card.id)")
+                }
+                Spacer(minLength: 0)
+                Button(dismissAction.label) {
+                    onAct(card, dismissAction)
+                }
+                .font(Theme.Typography.caption.weight(.medium))
+                .foregroundStyle(Theme.muted)
+                .frame(minHeight: 36)
+                .padding(.horizontal, 6)
+                .disabled(isBusy)
+                .accessibilityIdentifier("supervisor-card-secondary-\(card.id)")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var legacyCardActions: some View {
         let isCompletionOrOpenCard = card.kind == "completed" || card.primaryAction?.op == "open_chat"
         let isExplicitActionCard = card.kind == "merge_ready" || card.kind == "pr_ready"
             || card.kind == "ci_failed" || card.kind == "preference"
@@ -3961,6 +4166,8 @@ private struct ThreadDetailSheet: View {
     var onCardPrimary: (SupervisorCard, SupervisorCardAction) -> Void = { _, _ in }
     var onCardConfirmedArchive: (SupervisorCard, SupervisorCardAction) -> Void = { _, _ in }
     var onCardReply: ((SupervisorCard, String, [ChatAttachment]) async -> Bool)? = nil
+    // Opens the Supervisor chat about this thread (its card when it has one).
+    var onAskSupervisor: (() -> Void)? = nil
 
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -4119,44 +4326,74 @@ private struct ThreadDetailSheet: View {
                                 .foregroundStyle(Theme.live)
                         }
                     }
+                    if let onAskSupervisor {
+                        Button(action: onAskSupervisor) {
+                            Label("Ask Supervisor about this", systemImage: "binoculars")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(Theme.live)
+                                .frame(minHeight: 44, alignment: .leading)
+                        }
+                        .accessibilityHint("Opens the Supervisor chat with this thread selected. Follow-ups stay about it.")
+                        .accessibilityIdentifier("thread-ask-supervisor")
+                    }
                 }
 
                 if question != nil || card != nil {
                     Section("Needs your decision") {
                         let decisionTitle = trimmedNonEmpty(card?.headline) ?? trimmedNonEmpty(question?.title) ?? "Decision"
                         Text(decisionTitle).font(.headline)
-                        if let ctx = trimmedNonEmpty(card?.brief?.context) {
-                            Text("Goal: \(ctx)").font(.footnote.weight(.medium)).foregroundStyle(.secondary)
-                        }
-                        if let stateNow = trimmedNonEmpty(card?.brief?.currentState) {
-                            Text("Where it is: \(stateNow)").font(.footnote.weight(.medium)).foregroundStyle(Theme.ink)
-                        }
-                        let preferredSummary: String? = {
-                            if let briefBody = trimmedNonEmpty(card?.brief?.whatChanged) { return briefBody }
-                            let qBody = trimmedNonEmpty(question?.body)
-                            let cSum = trimmedNonEmpty(card?.summary)
-                            if let cSum, (cSum.count) > (qBody?.count ?? 0) { return cSum }
-                            return qBody ?? cSum
-                        }()
-                        if let text = preferredSummary {
-                            MarkdownContent(blocks: MarkdownParser.parse(text))
-                        }
-                        if let decisionCall = trimmedNonEmpty(card?.brief?.decision),
-                           decisionCall.caseInsensitiveCompare(decisionTitle) != .orderedSame {
-                            Text("Decision needed: \(decisionCall)")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(Theme.ink)
-                        }
-                        if let rec = trimmedNonEmpty(card?.recommendation) {
-                            Text(rec)
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(Theme.live)
+                        if let card, card.hasQuestionWalkthrough {
+                            // Several questions: the contract's goal and
+                            // status, then every question in full.
+                            if let decisionView = card.decisionView {
+                                DecisionContractView(view: decisionView, choices: [], style: .full)
+                            }
+                            if questionIsOpen {
+                                QuestionItemsSection(card: card, idPrefix: "thread")
+                            }
+                        } else if let card, let decisionView = card.decisionView {
+                            // The decision contract replaces the free-form
+                            // brief: Goal, Status, Decision, Recommendation.
+                            DecisionContractView(view: decisionView, choices: DecisionContract.choices(for: card), style: .full)
+                        } else {
+                            if let ctx = trimmedNonEmpty(card?.brief?.context) {
+                                Text("Goal: \(ctx)").font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+                            }
+                            if let stateNow = trimmedNonEmpty(card?.brief?.currentState) {
+                                Text("Where it is: \(stateNow)").font(.footnote.weight(.medium)).foregroundStyle(Theme.ink)
+                            }
+                            let preferredSummary: String? = {
+                                if let briefBody = trimmedNonEmpty(card?.brief?.whatChanged) { return briefBody }
+                                let qBody = trimmedNonEmpty(question?.body)
+                                let cSum = trimmedNonEmpty(card?.summary)
+                                if let cSum, (cSum.count) > (qBody?.count ?? 0) { return cSum }
+                                return qBody ?? cSum
+                            }()
+                            if let text = preferredSummary {
+                                MarkdownContent(blocks: MarkdownParser.parse(text))
+                            }
+                            if let decisionCall = trimmedNonEmpty(card?.brief?.decision),
+                               decisionCall.caseInsensitiveCompare(decisionTitle) != .orderedSame {
+                                Text("Decision needed: \(decisionCall)")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(Theme.ink)
+                            }
+                            if let rec = trimmedNonEmpty(card?.recommendation) {
+                                Text(rec)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(Theme.live)
+                            }
                         }
 
-                        if let card, card.canReply, !card.suggestedReplies.isEmpty, questionIsOpen {
+                        // Quick replies prefill the composer, so a decision-
+                        // contract card offers none: its options are buttons
+                        // and the composer opens empty. Elsewhere, copies of
+                        // an option and bypass text are dropped.
+                        let quickReplies = card.map { DecisionContract.quickReplies(for: $0) } ?? []
+                        if let card, card.decisionView == nil, card.canReply, !quickReplies.isEmpty, questionIsOpen {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
-                                    ForEach(Array(card.suggestedReplies.prefix(4).enumerated()), id: \.offset) { _, quick in
+                                    ForEach(Array(quickReplies.prefix(4).enumerated()), id: \.offset) { _, quick in
                                         Button {
                                             replyText = quick
                                             replyOpen = true
@@ -4176,7 +4413,13 @@ private struct ThreadDetailSheet: View {
                         }
 
                         if questionIsOpen {
-                            decisionActionBar
+                            if let card, card.hasQuestionWalkthrough {
+                                questionItemsActionBar
+                            } else if let card, DecisionContract.ownsActions(card) {
+                                contractActionBar(card)
+                            } else {
+                                decisionActionBar
+                            }
                         } else {
                             Text("This question has been handled.").font(.footnote).foregroundStyle(.secondary)
                         }
@@ -4186,6 +4429,7 @@ private struct ThreadDetailSheet: View {
                                 TextField("Send instructions or screenshots to this coding session…", text: $replyText, axis: .vertical)
                                     .lineLimit(2...5)
                                     .textFieldStyle(.roundedBorder)
+                                    .accessibilityIdentifier("thread-reply-field")
                                 replyAttachmentSection(disabled: questionBusy || preparingReplyImages)
                                 HStack(spacing: 10) {
                                     let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4222,6 +4466,12 @@ private struct ThreadDetailSheet: View {
                         }
 
                         if let questionNote { NoteLine(note: questionNote) }
+                    }
+                }
+
+                if let evidence = card?.decisionView?.evidence, !evidence.isEmpty {
+                    Section("Evidence") {
+                        DecisionEvidenceLinks(evidence: evidence)
                     }
                 }
 
@@ -4634,6 +4884,56 @@ private struct ThreadDetailSheet: View {
             }
             if options.isEmpty && !isMergeOrCiCard && !isCompletionOrError {
                 Label("Respond in the original app on your Mac. Reading this thread does not send an answer.", systemImage: "macbook")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    /// Reply and Later for an ask with several questions; the questions are
+    /// answered through "Review N questions" above.
+    private var questionItemsActionBar: some View {
+        FlowLayout(spacing: 8) {
+            DeckPillButton(title: replyOpen ? "Close reply" : "Reply", filled: false, enabled: !questionBusy) {
+                if !replyOpen { replyText = "" }
+                replyOpen.toggle()
+            }
+            .accessibilityIdentifier("thread-decision-reply")
+            DeckPillButton(title: "Later", filled: false, enabled: !questionBusy) {
+                onDefer()
+            }
+            .accessibilityIdentifier("thread-decision-later")
+        }
+        .padding(.top, 4)
+    }
+
+    /// Options from the decision contract, each once: the recommended one
+    /// filled and tagged, a bypass captioned. Reply opens an empty composer.
+    private func contractActionBar(_ card: SupervisorCard) -> some View {
+        let choices = DecisionContract.choices(for: card)
+        return VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
+                DecisionChoiceButton(choice: choice, enabled: !questionBusy, fullWidth: true) {
+                    if choice.action.op == "answer" {
+                        onAnswer(choice.action.value ?? choice.label)
+                    } else {
+                        onCardPrimary(card, choice.action)
+                    }
+                }
+                .accessibilityIdentifier("thread-decision-choice-\(index)")
+            }
+            FlowLayout(spacing: 8) {
+                DeckPillButton(title: replyOpen ? "Close reply" : "Reply", filled: false, enabled: !questionBusy) {
+                    if !replyOpen { replyText = "" }
+                    replyOpen.toggle()
+                }
+                .accessibilityIdentifier("thread-decision-reply")
+                DeckPillButton(title: "Dismiss", filled: false, enabled: !questionBusy) {
+                    onDefer()
+                }
+            }
+            if choices.isEmpty {
+                Text("No options were offered. Reply with your call, or dismiss.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }

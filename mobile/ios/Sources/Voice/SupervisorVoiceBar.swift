@@ -1,13 +1,14 @@
 import SwiftUI
 
-// Voice Mode's control in the Supervisor chat: one tap starts a continuous
-// spoken conversation, the state is always visible (Connecting, Listening,
-// Speaking), and Stop is always one tap away while the mic can be live.
+// Voice Mode's status line in the Supervisor chat. Start and Stop are one
+// composer icon (ChatView's `voiceButton`), so this never adds a full-width
+// button: while voice runs it says what is happening and to whom
+// ("Listening · Supervisor"); afterwards it shows the last note ("Voice
+// ended…", a setup or error message) until dismissed or voice starts again.
 struct SupervisorVoiceBar: View {
     let status: VoiceStatus
     let note: String?
-    let start: () -> Void
-    let stop: () -> Void
+    let onDismiss: () -> Void
 
     nonisolated static func stateLabel(_ status: VoiceStatus) -> String? {
         switch status.phase {
@@ -20,42 +21,51 @@ struct SupervisorVoiceBar: View {
         }
     }
 
+    /// The idle note only shows until dismissed; while voice runs, the
+    /// session's own message (a readback, a tool step) shows with the state.
+    nonisolated static func shows(status: VoiceStatus, note: String?) -> Bool {
+        status.isActive || status.message != nil || note != nil
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 2) {
             if let label = Self.stateLabel(status) {
-                HStack(spacing: 10) {
+                HStack(spacing: 6) {
                     Image(systemName: status.speaking ? "speaker.wave.2.fill" : (status.recording ? "mic.fill" : "waveform"))
+                        .font(.footnote)
                         .foregroundStyle(status.recording && !status.speaking ? Theme.alert : Theme.live)
                         .accessibilityHidden(true)
-                    Text(label)
-                        .font(.subheadline.weight(.semibold))
+                    Text("\(label) · Supervisor")
+                        .font(.footnote.weight(.semibold))
                         .accessibilityIdentifier("supervisor-voice-state")
-                    Spacer(minLength: 0)
-                    Button(role: .destructive, action: stop) {
-                        Label("Stop", systemImage: "stop.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.alert)
-                    .accessibilityLabel("Stop voice")
-                    .accessibilityIdentifier("supervisor-voice-stop")
                 }
-                .accessibilityElement(children: .contain)
-            } else {
-                Button(action: start) {
-                    Label("Talk with Supervisor", systemImage: "waveform")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .accessibilityHint("Starts a spoken conversation. Your words and replies are saved in this chat.")
-                .accessibilityIdentifier("supervisor-voice-start")
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Voice with Supervisor: \(label)")
             }
             if let message = status.message ?? note {
-                Text(message)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("supervisor-voice-message")
+                HStack(alignment: .center, spacing: 4) {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                        .accessibilityIdentifier("supervisor-voice-message")
+                    Spacer(minLength: 0)
+                    if !status.isActive {
+                        Button(action: onDismiss) {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.muted)
+                                .frame(width: 44, height: 44)
+                                .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss voice note")
+                        .accessibilityIdentifier("supervisor-voice-dismiss")
+                    }
+                }
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

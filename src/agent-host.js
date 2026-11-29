@@ -15,6 +15,8 @@ import { LEARNED_HEADS, learnedModeFor, patchOutcomeMetadata } from "./learning/
 import { clusterRuleFires } from "./propagation-controller.js";
 import { effectiveSessionReasoningEffort } from "./session-reasoning-effort.js";
 import { isProactiveSupervisorMessage } from "./fleet/proactive-gate.js";
+import { isThreadKey } from "./fleet/contracts.js";
+import { isOwnerRule, supervisorOwnerGuidance } from "./owner-guidance.js";
 
 // Internal tools every specialist gets regardless of scope: its own memory
 // and the task queue it drains. Everything else comes from the specialist's
@@ -112,15 +114,21 @@ export class AgentHost {
     // it against the live store before it reaches the model, and persist only
     // the normalized form so the dashboard handoff keeps the same context.
     const focusedCardId = boundedText(input.metadata?.focusedCardId, 120);
+    // The coding thread the owner asked about (Ask Supervisor from a thread
+    // with no decision card): a reference resolved against the live fleet
+    // state, like a card id, never prompt text from the client.
+    const focusedThreadKey = isThreadKey(input.metadata?.focusedThreadKey) ? input.metadata.focusedThreadKey : "";
     const briefContext = isolatedContext
       ? null
       : (resolveBriefContext(this.runtime, input.metadata?.briefContext)
-        ?? (input.metadata?.thread === "supervisor" ? resolveFleetContext(this.runtime, focusedCardId) : null));
+        ?? (input.metadata?.thread === "supervisor" ? resolveFleetContext(this.runtime, focusedCardId, focusedThreadKey) : null));
     const metadata = { ...(input.metadata ?? {}) };
     delete metadata.attachments;
     if (isolatedContext) delete metadata.screenContext;
     if (focusedCardId) metadata.focusedCardId = focusedCardId;
     else delete metadata.focusedCardId;
+    if (focusedThreadKey) metadata.focusedThreadKey = focusedThreadKey;
+    else delete metadata.focusedThreadKey;
     // A request id is transport correlation data, not arbitrary conversation
     // metadata. Bound and normalize it once so the user and terminal assistant
     // records carry the same safe value even when two clients use one session.
@@ -420,10 +428,21 @@ export class AgentHost {
     // brief, or earlier messages in this chat that were not the owner's own
     // clean turns (a shared thread holds wake-word turns and tool reads).
     const priorHistory = sessionBefore.messages.slice(0, -1);
-    const contextUntrusted = Boolean(attachments.length || memoryHitsForModel.length || intuitions.length
+    // The owner's standing rules are the owner's own words (only an owner
+    // turn can save one), so recalling one does not taint the turn.
+    const untrustedMemoryHits = memoryHitsForModel.filter((hit) => !isOwnerRule(this.runtime?.memory?.items?.get?.(hit.item.id)));
+    const contextUntrusted = Boolean(attachments.length || untrustedMemoryHits.length || intuitions.length
       || ambientContext?.snippets?.length || metadata.screenContext || briefContext)
       || !cleanOwnerHistory(priorHistory);
-    const isSupervisorThread = metadata.thread === "supervisor" || agent?.id === "supervisor";
+    const isSupervisorThread = metadata.thread === "supervisor" || sessionBefore.metadata?.thread === "supervisor" || agent?.id === "supervisor";
+    // The owner's standing rules and Supervisor procedures, read whole from
+    // memory and skills on every Supervisor (or owner) turn: similarity
+    // recall alone misses a rule a fresh chat never words the same way.
+    // Owner-written, so they do not taint the turn; they guide, never
+    // authorize.
+    const ownerGuidance = !isolatedContext && !ephemeral && (principal || isSupervisorThread)
+      ? supervisorOwnerGuidance(this.runtime, { includeSkills: isSupervisorThread })
+      : null;
     // Isolate proactive check-in / post-send blasts from hijacking
     // lastAssistantMsg: prefer Peri's real conversational reply over background
     // digests, unless a proactive check-in is literally the last message since
@@ -513,7 +532,7 @@ export class AgentHost {
       memoryHits: memoryHitsForModel,
       messages: sessionBefore.messages,
       instructions: this.instructionsForAgent(agent) + (channel === "g2" ? "\nThe user is reading on small smart glasses. Default to a direct answer of about 60 words or fewer, with no tables. Offer more detail when useful; expand when the user asks for detail. Preserve important safety information." : ""),
-      turnContext: this.turnContextForAgent(output, memoryHitsForModel, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext && typeof options.extraTurnContext === "string" ? options.extraTurnContext : null }),
+      turnContext: this.turnContextForAgent(output, memoryHitsForModel, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext && typeof options.extraTurnContext === "string" ? options.extraTurnContext : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
       tools,
       toolRegistry,
       onProgress: (progress) => reportProgress(progress?.stage ?? "thinking", {
@@ -1036,7 +1055,7 @@ export class AgentHost {
 
 Your job is to help through the ABI loop:
 1. Apply directional adaptive scrutiny.
-2. Use memory deliberately. When the user CORRECTS something you previously stored or said (a time, a name, a decision, a preference), call correct_memory with the corrected fact — never just remember a second conflicting version.
+2. Use memory deliberately. When the user CORRECTS something you previously stored or said (a time, a name, a decision, a preference), call correct_memory with the corrected fact — never just remember a second conflicting version. When the owner gives a standing rule for how you should work from now on, save it with remember (standing: true); when they change one, correct_memory it. When they describe a reusable multi-step procedure, or how one should change, save it as a skill: read_skill first, then update_skill with the whole revised body (or create_skill for a new one; name Supervisor procedures supervisor-<topic>). Standing rules and skills guide how you work; neither one ever authorizes a specific action such as merging a particular PR — that needs the owner's explicit approval of that action.
 3. Propagate bounded specialists only when repeated or novel high-risk work justifies it.
 
 Answer the user plainly. If a specialist was created, mention its name and scope.
@@ -1050,7 +1069,7 @@ The runtime may prepend a [context] block to the latest user turn. Its safety-po
   // Per-turn [context] block prepended to the latest user message (see
   // buildTurnContext in model-provider.js for the provider-side fallback).
   // Carries everything that used to make the system prompt churn per turn.
-  turnContextForAgent(output, memoryHits = [], intuitions = [], ambientContext = null, screenContext = null, briefContext = null, { principal = null, confirmation = null, extraTurnContext = null } = {}) {
+  turnContextForAgent(output, memoryHits = [], intuitions = [], ambientContext = null, screenContext = null, briefContext = null, { principal = null, confirmation = null, extraTurnContext = null, ownerGuidance = "", ownerRuleIds = null } = {}) {
     const sections = [];
 
     if (isOwnerPrincipal(principal)) {
@@ -1070,7 +1089,10 @@ The runtime may prepend a [context] block to the latest user turn. Its safety-po
       sections.push(`Reasons:\n${output.scrutiny.reasons.map((reason) => `- ${reason}`).join("\n")}`);
     }
 
+    if (typeof ownerGuidance === "string" && ownerGuidance.trim()) sections.push(ownerGuidance.trim());
+
     const memory = (memoryHits ?? [])
+      .filter((hit) => !ownerRuleIds?.has?.(hit.item?.id))
       .slice(0, 5)
       .map((hit) => `- [${hit.item.tier}] ${hit.item.content}`)
       .join("\n");
@@ -1320,7 +1342,7 @@ const FLEET_OVERVIEW_QUESTIONS = 12;
 /// The supervisor's live state as chat context: one open question when the
 /// id names one, else an overview of what is open. Null when the supervisor
 /// is missing, fails, or is off with nothing open.
-function resolveFleetContext(runtime, id) {
+function resolveFleetContext(runtime, id, threadKey = "") {
   let state = null;
   try {
     state = runtime?.fleetSupervisor?.getState?.() ?? null;
@@ -1333,10 +1355,14 @@ function resolveFleetContext(runtime, id) {
     : [];
   if (state.enabled === false && questions.length === 0) return null;
 
-  const question = id ? questions.find((q) => q.id === id) : null;
-  const questionTitle = question ? boundedText(question.title, 500) : "";
   const cards = Array.isArray(state.cards) ? state.cards : [];
   const matchedCard = id ? cards.find((c) => c && (c.id === id || c.questionId === id)) ?? null : null;
+  // A card id names its question too: the decision's body and options come
+  // with it whichever of the two ids the client sent.
+  const question = id
+    ? questions.find((q) => q.id === id) ?? (matchedCard?.questionId ? questions.find((q) => q.id === matchedCard.questionId) : null) ?? null
+    : null;
+  const questionTitle = question ? boundedText(question.title, 500) : "";
   if (question && questionTitle) {
     return {
       kind: "fleet",
@@ -1385,6 +1411,45 @@ function resolveFleetContext(runtime, id) {
       }), 6_000),
       resolvedFromStore: true
     };
+  }
+
+  // A coding thread: its decision card when it has one (the same context a
+  // card tap gives), otherwise the thread's own row. Only a key still in the
+  // live scan resolves; anything else falls through to the overview.
+  if (threadKey && !id) {
+    const threadCard = cards.find((c) => c && (c.threadKey === threadKey || (Array.isArray(c.threadKeys) && c.threadKeys.includes(threadKey))));
+    if (threadCard?.id) {
+      const viaCard = resolveFleetContext(runtime, threadCard.id);
+      if (viaCard?.entityRef) return viaCard;
+    }
+    const row = (Array.isArray(state.snapshot?.threads) ? state.snapshot.threads : [])
+      .find((r) => r && typeof r === "object" && r.key === threadKey);
+    if (row) {
+      const title = boundedText(row.title, 500) || threadKey;
+      return {
+        kind: "fleet",
+        entityRef: { kind: "fleet", id: threadKey },
+        title,
+        summary: boundedText([row.state ?? row.agentStatus, row.reason].filter((v) => typeof v === "string" && v).join(" · "), 1_000),
+        content: boundedText(JSON.stringify({
+          thread: {
+            key: threadKey,
+            kind: typeof row.kind === "string" ? row.kind : null,
+            title,
+            repo: typeof row.repo === "string" ? row.repo : null,
+            branch: typeof row.branch === "string" ? row.branch : null,
+            state: typeof row.state === "string" ? row.state : null,
+            health: typeof row.health === "string" ? row.health : null,
+            reason: boundedText(row.reason, 240) || null,
+            prRef: typeof row.pr?.ref === "string" ? row.pr.ref : null,
+            lastAgentText: boundedText(row.lastAgentText, 600) || null,
+            lastActivityAt: typeof row.lastActivityAt === "string" ? row.lastActivityAt : null
+          },
+          guidance: "The owner is asking about this coding thread. Read it with fleet_read_chat before answering detail questions; message it only when the owner asks you to."
+        }), 6_000),
+        resolvedFromStore: true
+      };
+    }
   }
 
   // No id, or one that is no longer open: the overview, never the client text.

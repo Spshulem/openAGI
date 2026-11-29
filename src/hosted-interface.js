@@ -29,13 +29,14 @@ import { vocaleoUi } from "./vocaleo-ui.js";
 import { createFleetRoute } from "./fleet/routes.js";
 import { createFleetCapability } from "./fleet/remote.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
-import { DEFAULTS as FLEET_DEFAULTS } from "./fleet/contracts.js";
+import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { resolveQuietTimeZone } from "./fleet/notify.js";
 import { fleetPage } from "./fleet/page.js";
 import { resolveDataDir } from "./data-dir.js";
 import { readJsonFile, writeJsonAtomic, writeTextAtomic } from "./file-utils.js";
 import { applyPersona, personaPath } from "./persona.js";
 import { deleteSkill, listSkills, readSkill, writeSkill } from "./skill-files.js";
+import { OWNER_RULE_TAG } from "./owner-guidance.js";
 import { handleChatGPTAuthRoute, onChatGPTSignedOut, status as chatgptStatus } from "./chatgpt-auth.js";
 import { claudeCliStatus, codexCliStatus } from "./cli-subscription-providers.js";
 import { createRequire } from "node:module";
@@ -326,7 +327,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   runtime.hubProactiveGuard = hubProactiveGuard;
   const g2Proactive = new G2Proactive({ dir: path.join(dataDir, "g2-proactive"), dataDir, runtime });
   const evenAIAgent = channels?.g2 ? new EvenAIAgent(channels.g2) : null;
-  const g2LiveCues = channels?.g2 ? new G2LiveCues({ channel: channels.g2, runtime }) : null;
+  const g2LiveCues = channels?.g2 ? new G2LiveCues({ channel: channels.g2, runtime, history: (nodeId, consentId, windowMs) => g2Proactive.recentHistory(nodeId, consentId, windowMs) }) : null;
   let g2Requests = null;
   try { g2Requests = channels?.g2 ? new G2Requests({ channel: channels.g2, dir: path.join(dataDir, "g2-requests"),
     onCancel: async record => {
@@ -1418,20 +1419,24 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const content = String(body?.content ?? "").trim();
         if (!content) return sendJson(res, 400, { error: "content required" });
         const importance = body.importance ?? "normal";
+        // standing: the owner's standing rule for the Supervisor (see
+        // owner-guidance.js), locked like a correction until corrected.
+        const standing = body.standing === true && (body.scope ?? "main") === "main";
         const item = runtime.memory.remember(
           {
             source: body.source ?? "import",
             scope: body.scope ?? "main",
             content,
-            tags: ["import", ...(Array.isArray(body.tags) ? body.tags : [])],
-            risk: importance === "high" ? 0.8 : importance === "low" ? 0.2 : 0.45,
-            specificity: 0.7,
+            tags: ["import", ...(standing ? [OWNER_RULE_TAG] : []), ...(Array.isArray(body.tags) ? body.tags : [])],
+            risk: standing || importance === "high" ? 0.8 : importance === "low" ? 0.2 : 0.45,
+            specificity: standing ? 0.85 : 0.7,
             repetition: 0.4,
-            novelty: 0.5
+            novelty: 0.5,
+            ...(standing ? { locked: true, metadata: { userAuthored: true, ownerRule: true, ownerRuleAt: new Date().toISOString(), channel: "dashboard" } } : {})
           },
-          { source: "memory-import", strength: importance === "high" ? 0.85 : 0.6 }
+          { source: "memory-import", strength: standing ? 1 : importance === "high" ? 0.85 : 0.6 }
         );
-        return sendJson(res, 200, { id: item.id, tier: item.tier });
+        return sendJson(res, 200, { id: item.id, tier: item.tier, ...(standing ? { standing: true } : {}) });
       }
       if (method === "POST" && /^\/memory\/[^/]+\/correct$/.test(pathname)) {
         const id = decodeURIComponent(pathname.slice("/memory/".length, -"/correct".length));
@@ -1453,7 +1458,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           content: correction,
           scope: current.scope ?? "main",
           source: "dashboard-correction",
-          metadata: { userAuthored: true, channel: "dashboard" }
+          // The owner's own correction: if it inherits the rule tag, it is
+          // still the owner's rule (see isOwnerRule).
+          metadata: { userAuthored: true, ownerRule: true, ownerRuleAt: new Date().toISOString(), channel: "dashboard" }
         });
         return sendJson(res, 200, {
           id: result.item.id,
@@ -2701,13 +2708,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           }
         } catch (error) { return sendJson(res, 400, { error: "invalid_images", message: error.message }); }
         if (requestNodeId) {
-          const allowed = new Set(["text", "from", "sessionId", "thread", "conversationId", "attachments", "focusedCardId", "requestId"]);
+          const allowed = new Set(["text", "from", "sessionId", "thread", "conversationId", "attachments", "focusedCardId", "focusedThreadKey", "requestId"]);
           if (!body || typeof body !== "object" || Array.isArray(body)
               || Object.keys(body).some((key) => !allowed.has(key))) {
             return sendJson(res, 400, { error: "node message contains unsupported fields" });
           }
           if (body.focusedCardId !== undefined && (typeof body.focusedCardId !== "string" || !/^[A-Za-z0-9:_-]{1,120}$/.test(body.focusedCardId))) {
             return sendJson(res, 400, { error: "focusedCardId must be a valid card id" });
+          }
+          if (body.focusedThreadKey !== undefined && !isThreadKey(body.focusedThreadKey)) {
+            return sendJson(res, 400, { error: "focusedThreadKey must be a coding thread key" });
           }
           // The client's own name for this turn: sending it again (after a
           // dropped stream) attaches to or replays the turn, never reruns it.
@@ -2767,14 +2777,17 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             const safeFocusedCardId = typeof body.focusedCardId === "string" && /^[A-Za-z0-9:_-]{1,120}$/.test(body.focusedCardId)
               ? body.focusedCardId
               : undefined;
+            const safeFocusedThreadKey = isThreadKey(body.focusedThreadKey) ? body.focusedThreadKey : undefined;
             const ownerBody = { ...body };
             delete ownerBody.requestId;
+            delete ownerBody.focusedThreadKey;
             body = {
               ...ownerBody,
               sessionId: sharedSessionId(body.thread, body.conversationId ?? "main"),
               metadata: {
                 ...body.metadata, thread: body.thread,
                 ...(safeFocusedCardId ? { focusedCardId: safeFocusedCardId } : {}),
+                ...(safeFocusedThreadKey ? { focusedThreadKey: safeFocusedThreadKey } : {}),
                 ...(ownerTurnId ? { requestId: ownerTurnId } : {})
               }
             };
@@ -2819,7 +2832,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           const sessionId = body.sessionId;
           // Shared device threads queue on the hub (conversation-queue.js).
           const shared = sharedThreadForSession(sessionId) !== null;
-          const digest = shared ? submissionDigest({ text: body.text, attachments: body.attachments, focusedCardId: body.metadata?.focusedCardId ?? null }) : null;
+          const digest = shared ? submissionDigest({ text: body.text, attachments: body.attachments, focusedCardId: body.metadata?.focusedCardId ?? null, focusedThreadKey: body.metadata?.focusedThreadKey ?? null }) : null;
           const queued = shared ? conversationQueue.find(sessionId, clientTurnId) : null;
           if (queued && queued.digest !== digest) {
             return sendJson(res, 409, { error: "request_conflict", message: "This message id already belongs to a different message." });
@@ -5001,6 +5014,7 @@ function bindSharedThreadMessage(body, requestNodeId, sourceName) {
   const focusedCardId = typeof body.focusedCardId === "string" && /^[A-Za-z0-9:_-]{1,120}$/.test(body.focusedCardId)
     ? body.focusedCardId
     : undefined;
+  const focusedThreadKey = isThreadKey(body.focusedThreadKey) ? body.focusedThreadKey : undefined;
   return {
     text: body.text,
     ...(body.attachments?.length ? { attachments: body.attachments } : {}),
@@ -5011,6 +5025,7 @@ function bindSharedThreadMessage(body, requestNodeId, sourceName) {
     metadata: {
       sourceNodeId: requestNodeId, sourceName, thread: body.thread,
       ...(focusedCardId ? { focusedCardId } : {}),
+      ...(focusedThreadKey ? { focusedThreadKey } : {}),
       ...(typeof body.requestId === "string" ? { requestId: body.requestId } : {})
     }
   };
@@ -5466,7 +5481,7 @@ async function applyOutreachAction(runtime, item, action, note) {
       if (r.nonResolving && r.plan) return { nonResolving: true, plan: r.plan };
       // Blocked, failed, or "open thread": the agent has no answer yet, so
       // the item stays actionable.
-      if (r.question?.status === "open") throw outreachActionConflict(r.delivery?.detail ?? "fleet answer not delivered; the question is still open");
+      if (r.question?.status === "open" || ["refused", "ambiguous"].includes(r.delivery?.outcome)) throw outreachActionConflict(r.delivery?.detail ?? "fleet answer not delivered; the question is still open");
       return;
     }
     case "skill-candidate": {

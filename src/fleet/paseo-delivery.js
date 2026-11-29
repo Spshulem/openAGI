@@ -53,11 +53,23 @@ export function confirmedPaseoTurn(history, receipt) {
   const ownTurn = nonEmpty(receiptMessage(history, receipt)?.turnId);
   const acceptedTurn = nonEmpty(receipt?.turnId);
   if (acceptedTurn && ownTurn && acceptedTurn !== ownTurn) return false;
-  const turnId = acceptedTurn ?? ownTurn;
-  if (!turnId) return false;
+  const turnIds = receiptTurnIds(receipt, acceptedTurn ?? ownTurn);
+  if (!turnIds.size) return false;
   const activeTurn = history.agent?.activeTurn;
-  return (activeTurn?.turnId === turnId && history.agent?.status === "running")
-    || entries.some(e => e.item?.type === "assistant_message" && e.turnId === turnId);
+  return (turnIds.has(activeTurn?.turnId) && (history.agent?.status === "running" || Boolean(activeTurn)))
+    || entries.some(e => e.item?.type === "assistant_message" && turnIds.has(e.turnId));
+}
+
+// The turns that are this receipt's own: the accepted or timeline turn ID,
+// and the turn an ACP host (Antigravity through Paseo) names after the
+// message that started it, "acp:<our message ID>". That name is derived from
+// our own ID, so it is exact evidence, unlike timing or text. Such a host
+// queues the message and may start its turn a minute later, never tagging
+// the message entry with the turn.
+function receiptTurnIds(receipt, turnId = null) {
+  const ids = new Set(turnId ? [turnId] : []);
+  for (const id of receiptIds(receipt)) ids.add(`acp:${id}`);
+  return ids;
 }
 
 const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
@@ -296,6 +308,19 @@ function normalizeFailoverTitle(raw) {
     .trim();
 }
 
+// A Paseo session's state as the failover reads it: busy (a turn is open),
+// sleeping (its process closed, still unarchived), error, idle, archived.
+export function paseoAgentState(agent) {
+  if (!agent) return "unknown";
+  if (agent.archivedAt) return "archived";
+  const status = String(agent.status ?? "").toLowerCase();
+  if (agent.activeTurn || ["running", "initializing"].includes(status)) return "busy";
+  if (status === "closed") return "sleeping";
+  if (status === "error") return "error";
+  if (status === "idle") return "idle";
+  return "unknown";
+}
+
 export function titlesMatchForFailover(sourceTitle, candidateTitle) {
   const src = normalizeFailoverTitle(sourceTitle);
   const cand = normalizeFailoverTitle(candidateTitle);
@@ -311,9 +336,73 @@ export function titlesMatchForFailover(sourceTitle, candidateTitle) {
   return false;
 }
 
+// Reads one Paseo session by id, whatever its age or place in a list.
+// ok:false means its state is unknown (host offline, read failed, no such
+// session returned): the caller must not treat that as "gone".
+export async function readPaseoAgent({ config, serverId, agentId, factory } = {}) {
+  if (!config?.paseo?.enabled || !serverId || !agentId) return { ok: false, detail: "Paseo is not enabled for this session." };
+  try {
+    return await withPaseo(config, async (client, signal) => {
+      const api = await hostApi(client, serverId);
+      if (typeof api?.agents?.ref !== "function") return { ok: false, detail: "Paseo host cannot read a session by id." };
+      const ref = api.agents.ref(agentId);
+      await ref.refresh();
+      signal.throwIfAborted();
+      const agent = typeof ref.current === "function" ? ref.current() : null;
+      if (!agent || String(agent.id ?? "") !== String(agentId)) return { ok: false, detail: "Paseo returned no record for this session." };
+      return { ok: true, agent };
+    }, factory);
+  } catch (err) {
+    return { ok: false, detail: clampText(redactSecrets(String(err?.message ?? "Paseo read failed")), 160) };
+  }
+}
+
+const FAILOVER_LIST_PAGES = 20;
+
+// Every unarchived session on the host, or why the list is not complete.
+// A failover may only conclude "no continuation exists" from a full list.
+async function listAllPaseoAgents(api, signal) {
+  if (typeof api?.agents?.list !== "function") return { ok: false, detail: "Paseo host cannot list sessions." };
+  const all = [];
+  const seen = new Set();
+  let cursor = null;
+  for (let page = 0; page < FAILOVER_LIST_PAGES; page += 1) {
+    let listed;
+    try {
+      listed = await api.agents.list({
+        filter: { includeArchived: false, includeBackground: true },
+        sort: [{ key: "updated_at", direction: "desc" }],
+        page: { limit: 100, ...(cursor ? { cursor } : {}) }
+      });
+    } catch (err) {
+      return { ok: false, detail: `Paseo session list failed: ${clampText(redactSecrets(String(err?.message ?? "error")), 120)}` };
+    }
+    signal?.throwIfAborted?.();
+    if (listed?.error) return { ok: false, detail: `Paseo session list failed: ${clampText(redactSecrets(String(listed.error?.message ?? listed.error)), 120)}` };
+    const entries = Array.isArray(listed?.entries)
+      ? listed.entries.map((entry) => entry?.agent ?? entry).filter(Boolean)
+      : (Array.isArray(listed) ? listed : null);
+    if (!entries) return { ok: false, detail: "Paseo session list returned no entries field." };
+    all.push(...entries);
+    if (!listed?.pageInfo?.hasMore) return { ok: true, agents: all };
+    cursor = listed.pageInfo.nextCursor ?? null;
+    if (!cursor || seen.has(cursor)) return { ok: false, detail: "Paseo session list is partial (no next page)." };
+    seen.add(cursor);
+  }
+  return { ok: false, detail: `Paseo session list is partial (more than ${FAILOVER_LIST_PAGES} pages).` };
+}
+
 // Automatically switches a quota-exhausted or auth-blocked Paseo coding session
 // onto another healthy provider (e.g. Codex -> Claude or Antigravity) in the
 // exact same host & working directory, preserving bounded transcript + goal context.
+//
+// allowCreate:false only adopts a matching continuation, never creates one
+// (an earlier create is unconfirmed). ownerApproved: the owner said create
+// one even though the list could not be read in full. beforeCreate runs
+// (and is awaited) right before Paseo is asked to create the session, so
+// the caller can record the attempt durably first; if it throws, nothing
+// is created. excludeAgentIds: sessions that must not be adopted (the
+// source's own failover ancestors).
 export async function failoverPaseoSessionProvider({
   config,
   thread,
@@ -321,7 +410,11 @@ export async function failoverPaseoSessionProvider({
   goalContext = null,
   preferredProviders = ["claude", "antigravity", "codex"],
   factory,
-  permissionMode = "bypass"
+  permissionMode = "bypass",
+  allowCreate = true,
+  ownerApproved = false,
+  beforeCreate = null,
+  excludeAgentIds = []
 } = {}) {
   if (!config?.paseo?.enabled || thread?.kind !== "paseo") {
     return { ok: false, detail: "Paseo is not enabled for this thread." };
@@ -400,52 +493,52 @@ export async function failoverPaseoSessionProvider({
 
     const baseTitle = clampText(redactSecrets(String(agent?.title ?? thread?.title ?? path.basename(cwd))), 72) || path.basename(cwd);
 
-    // Cross-host / restart guard: if Paseo already has an active unarchived
+    // Cross-host / restart guard: if Paseo already has an unarchived
     // alternate-provider continuation in the same cwd with a matching title
-    // created around or after this failure, adopt it instead of cloning again.
-    if (typeof api?.agents?.list === "function") {
-      try {
-        const listed = await api.agents.list({
-          filter: { includeArchived: false, includeBackground: true },
-          sort: [{ key: "updated_at", direction: "desc" }],
-          page: { limit: 100 }
-        });
-        signal.throwIfAborted();
-        const existingEntries = Array.isArray(listed?.entries)
-          ? listed.entries.map((entry) => entry?.agent ?? entry).filter(Boolean)
-          : (Array.isArray(listed) ? listed : []);
-        const errorAtMs = Date.parse(thread?.error?.at ?? thread?.lastAgentAt ?? "") || 0;
-        const sourceCreatedMs = Date.parse(agent?.createdAt ?? "") || 0;
-        const minCreatedMs = errorAtMs > 0 ? errorAtMs - 5 * 60_000 : sourceCreatedMs;
-        const existing = existingEntries.find((cand) => {
-          if (!cand?.id || cand.id === agentId || cand.archivedAt) return false;
-          if (String(cand.status ?? "").toLowerCase() === "error") return false;
-          if (String(cand.cwd ?? "").trim() !== cwd) return false;
-          const candProv = String(cand.provider ?? "").trim().toLowerCase().split("/")[0];
-          if (!candProv || candProv === exhaustedProvider) return false;
-          if (!titlesMatchForFailover(baseTitle, cand.title)) return false;
-          const candCreatedMs = Date.parse(cand.createdAt ?? cand.updatedAt ?? "") || 0;
-          if (minCreatedMs > 0 && candCreatedMs > 0 && candCreatedMs < minCreatedMs) return false;
-          return true;
-        });
-        if (existing) {
-          const existingProvider = existing.model && !String(existing.provider ?? "").includes("/")
-            ? `${existing.provider}/${existing.model}`
-            : String(existing.provider || `${chosen.provider}/${chosenModel.id}`);
-          return {
-            ok: true,
-            reused: true,
-            oldKey: thread.key,
-            newKey: `paseo:${serverId}.${existing.id}`,
-            serverId,
-            agentId: existing.id,
-            exhaustedProvider,
-            provider: existingProvider,
-            cwd,
-            title: clampText(redactSecrets(String(existing.title ?? baseTitle)), 72) || baseTitle
-          };
-        }
-      } catch { /* list check is best-effort; proceed with create if unavailable */ }
+    // created around or after this failure, adopt it instead of cloning
+    // again, whatever it is doing (busy, sleeping, or stopped on its own
+    // limit: it owns the work either way). Only a complete list can prove
+    // there is none: a list error or a partial list creates nothing.
+    const listedAll = await listAllPaseoAgents(api, signal);
+    if (!listedAll.ok && !ownerApproved) {
+      return { ok: false, ambiguous: true, status: "ambiguous", exhaustedProvider, detail: listedAll.detail };
+    }
+    const existingEntries = listedAll.ok ? listedAll.agents : [];
+    const errorAtMs = Date.parse(thread?.error?.at ?? thread?.lastAgentAt ?? "") || 0;
+    const sourceCreatedMs = Date.parse(agent?.createdAt ?? "") || 0;
+    const minCreatedMs = errorAtMs > 0 ? errorAtMs - 5 * 60_000 : sourceCreatedMs;
+    // Sessions that handed their work to this one are never its continuation.
+    const excluded = new Set((Array.isArray(excludeAgentIds) ? excludeAgentIds : []).map(String));
+    const existing = existingEntries.find((cand) => {
+      if (!cand?.id || cand.id === agentId || cand.archivedAt || excluded.has(String(cand.id))) return false;
+      if (String(cand.cwd ?? "").trim() !== cwd) return false;
+      const candProv = String(cand.provider ?? "").trim().toLowerCase().split("/")[0];
+      if (!candProv || candProv === exhaustedProvider) return false;
+      if (!titlesMatchForFailover(baseTitle, cand.title)) return false;
+      const candCreatedMs = Date.parse(cand.createdAt ?? cand.updatedAt ?? "") || 0;
+      if (minCreatedMs > 0 && candCreatedMs > 0 && candCreatedMs < minCreatedMs) return false;
+      return true;
+    });
+    if (existing) {
+      const existingProvider = existing.model && !String(existing.provider ?? "").includes("/")
+        ? `${existing.provider}/${existing.model}`
+        : String(existing.provider || `${chosen.provider}/${chosenModel.id}`);
+      return {
+        ok: true,
+        reused: true,
+        oldKey: thread.key,
+        newKey: `paseo:${serverId}.${existing.id}`,
+        serverId,
+        agentId: existing.id,
+        exhaustedProvider,
+        provider: existingProvider,
+        continuationStatus: paseoAgentState(existing),
+        cwd,
+        title: clampText(redactSecrets(String(existing.title ?? baseTitle)), 72) || baseTitle
+      };
+    }
+    if (!allowCreate) {
+      return { ok: false, ambiguous: true, status: "unconfirmed", exhaustedProvider, detail: "an earlier create was never confirmed and Paseo lists no match" };
     }
 
     const prLine = thread?.prRefs?.length ? `Linked PR(s): ${thread.prRefs.slice(0, 3).join(", ")}\n` : "";
@@ -460,6 +553,7 @@ export async function failoverPaseoSessionProvider({
     ].filter(Boolean).join("\n\n");
 
     const executionModeId = selectExecutionModeId(chosen, agent, permissionMode);
+    if (typeof beforeCreate === "function") await beforeCreate();
     const created = await api.agents.create({
       config: {
         provider: `${chosen.provider}/${chosenModel.id}`,
@@ -640,6 +734,8 @@ const RECONCILE_MAX_PAGES = 30;
 const RECONCILE_BUDGET_MS = 12_000;
 // The one status check an unconfirmable delivery may get, never a replay.
 export const PASEO_STATUS_CHECK_TEXT = "[OpenAGI supervisor] Status check: where did you stop? Reply briefly; do not redo earlier steps.";
+// The longest a background receipt check may hold a chat's send guard.
+const RECEIPT_CHECK_MS = 12_000;
 // A receipt this young may still be waiting for its turn to start.
 const STATUS_CHECK_MIN_AGE_MS = 30 * 60_000;
 
@@ -702,8 +798,9 @@ export async function reconcilePaseoReceipt(ref, receipt, signal, { deadline = I
         const systemError = failedTurnText(next.item.text);
         return { outcome: "delivered", evidence: { ...evidence, replied: true }, ...(systemError ? { systemError } : {}) };
       }
-      // Nothing newer than our message: a turn running now is its turn.
-      if (!next && (agent?.status === "running" || agent?.activeTurn)) {
+      // Nothing newer than our message: a turn running now is its turn. So is
+      // a turn named after our own message ID (an ACP host's late start).
+      if ((!next && (agent?.status === "running" || agent?.activeTurn)) || (byId && receiptTurnIds(receipt).has(agent?.activeTurn?.turnId))) {
         return { outcome: "running", evidence: { ...evidence, replied: false } };
       }
       return { outcome: "unanswered", evidence: { ...evidence, replied: false } };
@@ -765,16 +862,21 @@ function buildQuestionPermissionAnswers(perm, replyText, ownerChoice = null) {
   return { answers };
 }
 
-async function respondPaseoPermission(api, ref, agentId, requestId, response) {
+// onDispatch: called as the answer is handed to Paseo (from then on a
+// failure may still have answered the prompt).
+async function respondPaseoPermission(api, ref, agentId, requestId, response, onDispatch = () => {}) {
   if (typeof api?.respondToPermissionAndWait === "function") {
+    onDispatch();
     await api.respondToPermissionAndWait(agentId, requestId, response, 10000);
     return;
   }
   if (typeof api?.respondToPermission === "function") {
+    onDispatch();
     await api.respondToPermission(agentId, requestId, response);
     return;
   }
   if (typeof ref?.respondToPermission === "function") {
+    onDispatch();
     await ref.respondToPermission({ requestId, response });
     return;
   }
@@ -822,6 +924,57 @@ function ineligibleAgent(agent, thread, { ownerInitiated = false, silentStuckRec
   if ((thread.meta.paseoCwd != null && agent.cwd !== thread.meta.paseoCwd) || (thread.meta.workspaceId !== undefined && agent.workspaceId !== thread.meta.workspaceId)) return "Paseo chat changed; scan again before sending";
   if (!ownerInitiated && agent.updatedAt !== thread.meta.updatedAt) return "Paseo chat changed; scan again before sending";
   return null;
+}
+
+// Read-only: settles this chat's pending receipt for `messageHash` (the
+// journaled hash of what was sent) once its turn is confirmed, so a send
+// whose turn started late (an ACP host) ends delivered. Never sends.
+// Returns { confirmed, systemError } or { confirmed: false, detail }.
+// messageId: the exact send being settled (the same words sent again under
+// another approval are another send, never evidence for this one).
+// timeoutMs bounds the whole check (connection, host lookup, reads): it
+// holds this chat's send guard, so an owner send waits at most that long.
+export async function checkPaseoReceipt({ config, thread, store, messageHash, messageId, factory, timeoutMs = RECEIPT_CHECK_MS } = {}) {
+  if (!config?.paseo?.enabled || thread?.kind !== "paseo" || !store?.dir || !messageHash || !messageId) return { confirmed: false, detail: "not a Paseo receipt" };
+  const file = path.join(store.dir, "paseo-deliveries", `${createHash("sha256").update(thread.key).digest("hex")}.json`);
+  // Serialized with sends to this chat (deliverPaseo holds the same guard):
+  // a send in progress owns the receipt, and its new one must not be
+  // overwritten with this older one.
+  if (active.has(file)) return { confirmed: false, detail: "a send to this chat is in progress" };
+  let receipt;
+  try { receipt = JSON.parse(fs.readFileSync(file, "utf8")); } catch { return { confirmed: false, detail: "no receipt" }; }
+  if (receipt?.messageHash !== messageHash || receipt?.messageId !== messageId) return { confirmed: false, detail: "a later send replaced the receipt" };
+  if (!receipt.pending) return { confirmed: receipt.delivered !== false && !receipt.sendError, detail: "already settled" };
+  // Writes only while the journal still holds this receipt.
+  const saveIfCurrent = (next) => {
+    try {
+      const now = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (now?.messageId !== receipt.messageId || now?.messageHash !== receipt.messageHash) return false;
+    } catch { return false; }
+    writeJsonAtomic(file, next);
+    return true;
+  };
+  const bounded = Math.max(1, Math.min(Number(timeoutMs) || RECEIPT_CHECK_MS, config.paseo.timeoutMs ?? RECEIPT_CHECK_MS));
+  const checkConfig = { ...config, paseo: { ...config.paseo, timeoutMs: bounded } };
+  active.add(file);
+  try {
+    return await withPaseo(checkConfig, async (client, signal) => {
+      const api = await hostApi(client, thread.meta.serverId);
+      const ref = api.agents.ref(thread.id);
+      const check = await readPaseoConfirmation(ref, receipt, signal, saveIfCurrent, performance.now() + bounded, { ownerInitiated: true });
+      if (check.confirmed || check.systemError) {
+        if (!saveIfCurrent({ ...receipt, pending: false, settledLate: true, ...(check.systemError ? { executionError: check.systemError } : {}) })) {
+          return { confirmed: false, detail: "a later send replaced the receipt" };
+        }
+        return { confirmed: true, ...(check.systemError ? { systemError: check.systemError } : {}) };
+      }
+      return { confirmed: false, detail: check.sawOwn ? "in the chat; its turn has not started" : "not confirmed yet" };
+    }, factory);
+  } catch (error) {
+    return { confirmed: false, detail: clampText(redactSecrets(String(error?.message ?? error)), 120) };
+  } finally {
+    active.delete(file);
+  }
 }
 
 // Never imports, reloads, archives or changes settings. Paseo owns the session.
@@ -885,7 +1038,17 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
   if (active.has(activeKey)) return blocked("A send to this Paseo chat is already in progress");
   active.add(activeKey);
   let dispatched = false;
+  // A prompt's answer was handed to Paseo: a throw now may have answered it.
+  let answeringPrompt = false;
+  // The ID of the message this call handed to Paseo: an unconfirmed result
+  // carries it, so a later check settles exactly this send.
+  let sentMessageId = null;
+  const markPromptDispatched = () => { dispatched = answeringPrompt = true; };
   let sawOwnBeforeAbort = false;
+  // The words sent were a status check standing in for the proposed
+  // message: an unconfirmed outcome says so, so the proposal (never sent)
+  // is not charged for it.
+  let substitutedStatusCheck = false;
   try {
     return await withPaseo(config, async (client, signal) => {
       const api = await hostApi(client, thread.meta.serverId);
@@ -1005,7 +1168,7 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
           await respondPaseoPermission(api, ref, thread.id, String(targetPerm.id), {
             behavior: "allow",
             updatedInput: { answers: parsedAnswers.answers }
-          });
+          }, markPromptDispatched);
           return { status: "sent", route: "paseo-send", actionId, detail: "Answered Paseo question directly" };
         }
         if (!/^(?:opened|open thread)$/i.test(cleanReply)) {
@@ -1024,7 +1187,7 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
             await respondPaseoPermission(api, ref, thread.id, String(targetPerm.id), {
               behavior: "allow",
               ...(allowAction?.id ? { selectedActionId: String(allowAction.id) } : {})
-            });
+            }, markPromptDispatched);
             return { status: "sent", route: "paseo-send", actionId, detail: "Approved Paseo permission prompt" };
           }
           const denyAction = exactAction ?? actions.find((a) => a?.behavior === "deny");
@@ -1032,7 +1195,7 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
             behavior: "deny",
             ...(denyAction?.id ? { selectedActionId: String(denyAction.id) } : {}),
             message: cleanReply
-          });
+          }, markPromptDispatched);
           return { status: "sent", route: "paseo-send", actionId, detail: "Sent response to Paseo permission prompt" };
         }
       }
@@ -1068,8 +1231,12 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
       // or an unavailable baseline cannot be hidden by the other snapshot.
       const changed = ineligibleAgent(baseline.agent, thread, eligibility) || ineligibleAgent(ref.current(), thread, eligibility);
       if (changed) return statusCheckFor ? holdForCheck(changed) : blocked(changed);
-      if (statusCheckFor) text = PASEO_STATUS_CHECK_TEXT;
+      if (statusCheckFor) {
+        text = PASEO_STATUS_CHECK_TEXT;
+        substitutedStatusCheck = true;
+      }
       const messageId = randomUUID();
+      sentMessageId = messageId;
       const cursor = timelineCursor(baseline);
       const intent = {
         messageId,
@@ -1179,12 +1346,14 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
             unconfirmed: true,
             route: "paseo-send",
             actionId,
+            messageId,
+            ...(statusCheckFor ? { statusCheck: true } : {}),
             detail: turnOutcome.sawOwn
               ? "Message accepted by Paseo and visible in timeline; agent turn has not started yet. No automatic resend."
               : "Message accepted by Paseo; turn start unconfirmed. No automatic resend."
           };
         }
-        return blocked("Message accepted; turn start unconfirmed. No automatic resend.");
+        return { ...blocked("Message accepted; turn start unconfirmed. No automatic resend."), ...(statusCheckFor ? { statusCheck: true } : {}) };
       }
       writeJsonAtomic(file, { ...correlated, pending: false });
       if (statusCheckFor) {
@@ -1214,12 +1383,16 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
         unconfirmed: true,
         route: "paseo-send",
         actionId,
-        detail: sawOwnBeforeAbort
-          ? `Message accepted by Paseo and visible in timeline; turn confirmation timed out${errMsg}. No automatic resend.`
-          : `Paseo delivery unavailable or uncertain${errMsg}; no provider fallback or automatic resend`
+        ...(substitutedStatusCheck ? { statusCheck: true } : {}),
+        ...(sentMessageId && !answeringPrompt ? { messageId: sentMessageId } : {}),
+        detail: answeringPrompt
+          ? `The prompt's answer went to Paseo but was not confirmed${errMsg}. No automatic resend.`
+          : sawOwnBeforeAbort
+            ? `Message accepted by Paseo and visible in timeline; turn confirmation timed out${errMsg}. No automatic resend.`
+            : `Paseo delivery unavailable or uncertain${errMsg}; no provider fallback or automatic resend`
       };
     }
-    return blocked(`Paseo delivery unavailable or uncertain${errMsg}; no provider fallback or automatic resend`);
+    return { ...blocked(`Paseo delivery unavailable or uncertain${errMsg}; no provider fallback or automatic resend`), ...(substitutedStatusCheck ? { statusCheck: true } : {}) };
   }
   finally { active.delete(activeKey); }
 }

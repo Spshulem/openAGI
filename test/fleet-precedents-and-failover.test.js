@@ -193,6 +193,9 @@ test("paseoThread detects [System Error] usage-limit on running sessions and swi
     close: async () => {},
     hosts: { list: async () => ({ self: { serverId: "srv_bb3" }, hosts: [] }) },
     agents: {
+      // A failover may only create once a complete list shows no
+      // continuation exists (a host that cannot list holds it instead).
+      list: async () => ({ entries: [{ agent: runningQuotaAgent }], pageInfo: { hasMore: false } }),
       ref: () => ({
         refresh: async () => {},
         current: () => runningQuotaAgent,

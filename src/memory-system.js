@@ -343,9 +343,14 @@ export class MemorySystem {
    * are superseded, so a fuzzy query can't bury unrelated memories.
    * Returns { item, superseded } where `item` is the new locked correction.
    */
-  correct({ id = null, query = null, content, tags = [], scope = "main", source = "correction", metadata = {} } = {}) {
+  correct({ id = null, query = null, content, tags = [], scope = "main", source = "correction", metadata = {}, protectedTags = [] } = {}) {
     const text = String(content ?? "").trim();
     if (!text) throw new Error("correct() requires the corrected content.");
+    // protectedTags: rows this caller may not supersede (the owner's
+    // standing rules, for a correction the owner did not make). An exact id
+    // refuses; a query simply never selects them.
+    const guarded = new Set((protectedTags ?? []).map((tag) => String(tag).toLowerCase()));
+    const isGuarded = (item) => guarded.size > 0 && (item?.tags ?? []).some((tag) => guarded.has(String(tag).toLowerCase()));
 
     // Shared recall grants read access, not permission to supersede another
     // scope's evidence. Resolve legacy unscoped rows as shared main memory.
@@ -356,6 +361,7 @@ export class MemorySystem {
       if (item && (item.scope ?? "main") !== scope) {
         throw new Error("Cannot correct a memory outside the current scope.");
       }
+      if (isGuarded(item)) throw new Error("Only the owner can correct this memory.");
       // A prior correction CAN be re-corrected (9:00 → 9:30 → 10:00): supersede
       // even locked items, just not one already superseded.
       if (item && !item.metadata?.supersededBy) targets.push(item);
@@ -364,7 +370,7 @@ export class MemorySystem {
       // A correction must find the saved fact itself, even if five newer logs
       // quote it. Match text without reinforcing memories just by searching.
       const matches = [...this.items.values()]
-        .filter(item => !item.metadata?.supersededBy && (item.scope ?? "main") === scope)
+        .filter(item => !item.metadata?.supersededBy && (item.scope ?? "main") === scope && !isGuarded(item))
         .map(item => ({ item, score: tokenOverlapScore(correctionText(query), correctionText(`${item.content} ${(item.tags ?? []).join(" ")}`)) }))
         .filter(hit => hit.score > 0).sort((a, b) => b.score - a.score);
       const strongest = matches[0];

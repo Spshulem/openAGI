@@ -283,7 +283,10 @@ struct SupervisorSection: View {
       .buttonStyle(.plain)
       .help("Open context and reply")
 
-      if !question.body.isEmpty {
+      if let decision = question.decisionPresentation(card: fleet.cardBriefs[question.id]) {
+        // Goal, Status, Decision, Recommendation before any button.
+        NeedsYouDecisionSections(presentation: decision, style: .compact)
+      } else if !question.body.isEmpty {
         Button {
           fleet.openQuestion(question)
         } label: {
@@ -300,12 +303,17 @@ struct SupervisorSection: View {
         .help("Open context and reply")
       }
 
+      if let itemsCard = fleet.questionItemsCard(for: question) {
+        // Each question inline; "Review N questions" opens them one by one.
+        NeedsYouQuestionList(question: question, card: itemsCard, style: .compact, maxRows: 3)
+      }
+
       if let note = fleet.notes[question.id] {
         FleetNoteRow(note: note) { fleet.clearNote(question.id) }
       }
 
       HStack(spacing: 6) {
-        if !options.isEmpty {
+        if !options.isEmpty || fleet.questionItemsCard(for: question) != nil {
           FleetOptionButtons(question: question, options: options)
             .disabled(busy || offline)
         }

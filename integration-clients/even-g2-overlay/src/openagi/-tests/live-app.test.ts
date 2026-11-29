@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { OpenAGIG2App } from '../../app/openagi-g2-app'
 import { OpenAGIStore, type OpenAGIState } from '../store'
 import type { LiveSpeech, SpeechCallbacks } from '../live-speech'
@@ -563,7 +563,7 @@ it('supervisor home opens the supervisor questions and answers with a fixed choi
   vi.useFakeTimers()
   const f = await fixture()
   try {
-    const answer = vi.spyOn(f.app.proactive, 'answer').mockResolvedValue({ ok: true, detail: 'typed into Conductor' })
+    const answer = vi.spyOn(f.app.proactive, 'answer').mockResolvedValue({ ok: true, outcome: 'delivered', retry: false, detail: 'typed into Conductor' })
     const configure = vi.spyOn(f.app.proactive, 'configure').mockResolvedValue()
     Object.assign(f.renderer, { supervisorHome: vi.fn() })
     const question = { id: 'o-fleet', title: '#7 ready. Merge?', summary: 'CI green', category: 'approvals', action: 'answer-fleet', seen: false, important: true, supervisor: true, options: ['merged', 'later'] }
@@ -588,8 +588,8 @@ it('supervisor home opens the supervisor questions and answers with a fixed choi
     // Confirm, then send.
     await tap(); expect(f.renderer.inboxAction).toHaveBeenLastCalledWith('Answer: merged', '#7 ready. Merge?', true)
     await tap()
-    expect(answer).toHaveBeenCalledWith('o-fleet', 'merged')
-    expect(f.renderer.message).toHaveBeenLastCalledWith('Answered', 'merged. typed into Conductor')
+    expect(answer).toHaveBeenCalledWith('o-fleet', 'merged', expect.any(String))
+    expect(f.renderer.message).toHaveBeenLastCalledWith('Answered', '"merged" was delivered (typed into Conductor).')
   } finally { await f.app.systemExit(); vi.useRealTimers() }
 })
 
@@ -619,7 +619,7 @@ it('routes outreach-backed merge_ready cards through preflight actCard instead o
   const f = await fixture()
   try {
     const actCard = vi.spyOn(f.app.proactive, 'actCard').mockResolvedValue({ ok: true, status: 'merged', detail: 'Merged acme/api#88 via squash' })
-    const answer = vi.spyOn(f.app.proactive, 'answer').mockResolvedValue({ ok: true, detail: 'typed' })
+    const answer = vi.spyOn(f.app.proactive, 'answer').mockResolvedValue({ ok: true, outcome: 'delivered', retry: false, detail: 'typed' })
     vi.spyOn(f.app.proactive, 'configure').mockResolvedValue()
     Object.assign(f.renderer, { supervisorHome: vi.fn() })
     f.app.proactive.items = [{
@@ -915,4 +915,209 @@ it('drops an in-flight cue when the glasses leave the foreground', async () => {
     expect(cue).not.toHaveBeenCalled()
     expect(liveCue.mock.calls[0]).toHaveLength(3)
   } finally { await f.app.systemExit() }
+})
+
+// Spencer's repro: "Lifelog needs consent" on the glasses had no glasses
+// action; its controls offered "Resume listening", which only flashed "use the
+// phone", and consent given on the phone left that stale list over a live mic.
+it('Lifelog consent is actionable on the glasses, confirmed explicitly, and nothing records before it', async () => {
+  vi.useFakeTimers()
+  const main = mainConsent()
+  const f = await fixture({ homeMode: 'lifelog', recordingConsent: false }, { proactive: main.proactive })
+  try {
+    expect(f.renderer.lifelogHome).toHaveBeenLastCalledWith('consent', '')
+    expect(f.audio.start).not.toHaveBeenCalled(); expect(consentOps(main)).toHaveLength(0)
+    f.app.scrollDown()
+    expect(f.renderer.inboxAction).toHaveBeenLastCalledWith('Give recording consent', expect.stringContaining('Confirm everyone present agrees'), false)
+    f.app.tap(); await vi.advanceTimersByTimeAsync(1)
+    // One tap only asks; nothing is granted or recorded yet.
+    expect(f.renderer.inboxAction).toHaveBeenLastCalledWith('Give recording consent', expect.any(String), true)
+    expect(f.audio.start).not.toHaveBeenCalled(); expect(consentOps(main)).toHaveLength(0)
+    f.app.doubleTap(); await vi.advanceTimersByTimeAsync(1)
+    expect(f.renderer.inboxAction).toHaveBeenLastCalledWith('Give recording consent', expect.any(String), false)
+    await vi.advanceTimersByTimeAsync(500); f.app.tap(); await vi.advanceTimersByTimeAsync(500); f.app.tap(); await vi.advanceTimersByTimeAsync(1)
+    expect(consentOps(main)).toHaveLength(1); expect(main.state.consent?.id).toBe('grant-1')
+    expect(f.store.snapshot().recordingConsent).toBe(true); expect(f.phone.recordingConsent).toHaveBeenLastCalledWith(true)
+    expect(f.audio.start).toHaveBeenCalledOnce(); expect(f.app.proactive.capturing).toBe(true)
+    expect(f.renderer.passive).toHaveBeenCalled()
+  } finally { await f.app.systemExit(); vi.useRealTimers() }
+})
+
+it('consent given on the phone while the glasses show Lifelog controls never leaves a stale list', async () => {
+  const main = mainConsent()
+  const f = await fixture({ homeMode: 'lifelog', recordingConsent: false }, { proactive: main.proactive })
+  try {
+    f.app.scrollDown()
+    expect(f.renderer.inboxAction).toHaveBeenLastCalledWith('Give recording consent', expect.any(String), false)
+    await f.app.configureRecordingConsent(true)
+    expect(f.audio.start).toHaveBeenCalledOnce()
+    const label = String(f.renderer.inboxAction.mock.calls.at(-1)![0])
+    expect(['Mark this moment', 'Pause listening']).toContain(label)
+    expect(f.renderer.inboxAction.mock.calls.at(-1)![1]).toBe('Lifelog')
+  } finally { await f.app.systemExit() }
+})
+
+it('Stop Lifelog on the glasses withdraws consent on main and turns the microphone off', async () => {
+  vi.useFakeTimers()
+  const f = await lifelogFixture()
+  try {
+    expect(f.app.proactive.capturing).toBe(true)
+    f.app.scrollDown()
+    const labels = () => (f.app as unknown as { inboxActions(): { label: string }[] }).inboxActions().map(a => a.label)
+    expect(labels()).toContain('Stop Lifelog · withdraw consent')
+    while (f.renderer.inboxAction.mock.calls.at(-1)![0] !== 'Stop Lifelog · withdraw consent') f.app.scrollUp()
+    f.app.tap(); await vi.advanceTimersByTimeAsync(500)
+    expect(f.main.state.revokes).toBe(0)
+    f.app.tap(); await vi.advanceTimersByTimeAsync(1)
+    expect(f.main.state.revokes).toBe(1); expect(f.main.state.consent).toBeNull()
+    expect(f.store.snapshot().recordingConsent).toBe(false); expect(f.app.proactive.capturing).toBe(false)
+    expect(f.audio.stop).toHaveBeenCalled()
+    expect(f.renderer.lifelogHome).toHaveBeenLastCalledWith('consent', '')
+  } finally { await f.app.systemExit(); vi.useRealTimers() }
+})
+
+it('after a locked-phone audio gap, Lifelog stays off and says so until unlock, then resumes with the same consent', async () => {
+  vi.useFakeTimers()
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+  const f = await lifelogFixture()
+  try {
+    visibility.mockReturnValue('hidden'); document.dispatchEvent(new Event('visibilitychange'))
+    f.receive(new Uint8Array(640))
+    await vi.advanceTimersByTimeAsync(12_000)
+    expect(f.app.proactive.capturing).toBe(false)
+    expect(f.renderer.lifelogHome).toHaveBeenLastCalledWith('waiting', expect.stringContaining('Lifelog is off'))
+    const starts = f.audio.start.mock.calls.length
+    // No background capture: nothing reopens the microphone while locked.
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(f.audio.start.mock.calls.length).toBe(starts)
+    visibility.mockReturnValue('visible'); document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(500)
+    expect(f.audio.start.mock.calls.length).toBe(starts + 1)
+    f.receive(new Uint8Array(640))
+    expect(f.app.proactive.capturing).toBe(true); expect(f.main.state.grants).toBe(1)
+  } finally { visibility.mockRestore(); await f.app.systemExit(); vi.useRealTimers() }
+})
+
+it('quiet Supervisor display wakes only for a new actionable item, and swipes browse instead of exiting', async () => {
+  vi.useFakeTimers()
+  const f = await fixture({ homeMode: 'supervisor' })
+  try {
+    const app = f.app as unknown as { showNotice(item: object): void }
+    const canNotify = (f.app.proactive as unknown as { canNotify: (item?: object) => boolean }).canNotify
+    const old = { id: 'card:old', cardId: 'old', title: 'Old card', summary: '', category: 'approvals', action: 'act-fleet-card', important: true, seen: false, supervisor: true }
+    f.app.proactive.items = [old]
+    f.app.toggleDisplay()
+    expect(f.renderer.sleep).toHaveBeenLastCalledWith(true)
+    // Stale (already there when it went quiet), non-actionable, or non-supervisor: stay quiet.
+    expect(canNotify(old)).toBe(false)
+    expect(canNotify({ ...old, id: 'info', cardId: undefined, action: '' })).toBe(false)
+    expect(canNotify({ id: 'task', title: 'Task', summary: '', category: 'tasks', action: 'accept-task', important: true, seen: false })).toBe(false)
+    app.showNotice(old); expect(f.renderer.notice).not.toHaveBeenCalled()
+    const fresh = { ...old, id: 'card:new', cardId: 'new', title: 'Merge #42?' }
+    expect(canNotify(fresh)).toBe(true)
+    app.showNotice(fresh)
+    expect(f.renderer.sleep).toHaveBeenLastCalledWith(false)
+    expect(f.renderer.notice).toHaveBeenLastCalledWith('Supervisor question', 'Merge #42?')
+    // The same item cannot wake it twice.
+    await vi.advanceTimersByTimeAsync(5000); f.app.toggleDisplay()
+    expect(canNotify(fresh)).toBe(false)
+    // Swipe up while quiet wakes and opens the Supervisor items to browse; no exit.
+    f.app.proactive.items = [old, fresh]
+    f.app.scrollUp()
+    expect(f.renderer.sleep).toHaveBeenLastCalledWith(false)
+    expect(f.renderer.inboxList).toHaveBeenCalled()
+    expect(f.renderer.requestExit).not.toHaveBeenCalled()
+  } finally { await f.app.systemExit(); vi.useRealTimers() }
+})
+
+it('swiping past the last Supervisor status page enters the quiet display without exiting', async () => {
+  const f = await fixture({ homeMode: 'supervisor' })
+  try {
+    vi.spyOn(f.app.proactive, 'fleetStatus').mockResolvedValueOnce({ counts: { red: 0, yellow: 0, green: 1 }, needsYou: 0, threads: [{ name: 'repo', health: 'green', state: 'ok', reason: '' }] } as never)
+    f.app.scrollDown(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+    expect(f.renderer.fleetStatus).toHaveBeenCalled()
+    f.app.scrollDown()
+    expect(f.renderer.sleep).toHaveBeenLastCalledWith(true)
+    expect(f.renderer.requestExit).not.toHaveBeenCalled()
+    f.app.tap()
+    expect(f.renderer.sleep).toHaveBeenLastCalledWith(false)
+    expect(f.renderer.supervisorHome).toHaveBeenCalled()
+  } finally { await f.app.systemExit() }
+})
+
+describe('a saved earlier question in Talk', () => {
+  const saved = (f: Awaited<ReturnType<typeof fixture>>) => f.store.update({ pendingRequest: { id: 'old_request', conversationId: f.store.snapshot().conversationId!, continuation: null, text: 'Old question', origin: 'https://main.example.com', thread: 'agent' } })
+  it('is settled instead of blocking when main never confirmed it, and stays in Recent', async () => {
+    vi.useFakeTimers()
+    const f = await fixture(); await saved(f)
+    try {
+      Object.assign(f.api, { settlePending: vi.fn(async () => { await f.store.update({ pendingRequest: null }); return { state: 'clear', unconfirmed: true, text: 'Old question', thread: 'agent' } }) })
+      f.app.tap(); await vi.advanceTimersByTimeAsync(1)
+      expect(f.renderer.flash).not.toHaveBeenCalled()
+      expect(f.audio.start).toHaveBeenCalledOnce()
+      expect(f.store.snapshot().history.at(-1)).toMatchObject({ question: 'Old question', reply: expect.stringContaining('Not confirmed') as unknown })
+    } finally { await f.app.systemExit(); vi.useRealTimers() }
+  })
+  it('still blocks, with the true reason, while main is running it or cannot be reached', async () => {
+    vi.useFakeTimers()
+    const f = await fixture(); await saved(f)
+    try {
+      Object.assign(f.api, { settlePending: vi.fn(() => Promise.resolve({ state: 'working' })) })
+      f.app.tap(); await vi.advanceTimersByTimeAsync(1)
+      expect(f.renderer.flash).toHaveBeenLastCalledWith('Earlier question still running', expect.any(String))
+      expect(f.audio.start).not.toHaveBeenCalled()
+      Object.assign(f.api, { settlePending: vi.fn(() => Promise.reject(new Error('offline'))) })
+      await vi.advanceTimersByTimeAsync(500); f.app.tap(); await vi.advanceTimersByTimeAsync(1)
+      expect(f.renderer.flash).toHaveBeenLastCalledWith('Saved question waiting', expect.stringContaining('Hub not reached'))
+      expect(f.audio.start).not.toHaveBeenCalled()
+      expect(f.store.snapshot().pendingRequest?.id).toBe('old_request')
+    } finally { await f.app.systemExit(); vi.useRealTimers() }
+  })
+})
+
+// Owner report: an answer tap said "Not sent yet. The question stays open. Try
+// again later." for an answer the hub had queued. Disposable mock decision.
+describe('answering a Supervisor decision from the glasses', () => {
+  async function onConfirm() {
+    const f = await fixture()
+    vi.spyOn(f.app.proactive, 'configure').mockResolvedValue()
+    Object.assign(f.renderer, { supervisorHome: vi.fn() })
+    f.app.proactive.items = [{ id: 'question:mock_2', questionId: 'mock_2', title: 'Mock decision?', summary: 'Disposable', category: 'approvals', action: 'answer-fleet', seen: false, important: true, supervisor: true, options: ['Yes', 'No'] }]
+    await f.app.configureHomeMode('supervisor')
+    const tap = async () => { f.app.tap(); await vi.advanceTimersByTimeAsync(500) }
+    f.app.scrollUp(); await tap(); await tap()
+    expect(f.renderer.inboxAction).toHaveBeenLastCalledWith('Answer: Yes', 'Mock decision?', false)
+    await tap()
+    expect(f.renderer.inboxAction).toHaveBeenLastCalledWith('Answer: Yes', 'Mock decision?', true)
+    return { f, tap }
+  }
+  it('keeps the item and choice when nothing was sent, and a retry reuses the same request', async () => {
+    vi.useFakeTimers()
+    const { f, tap } = await onConfirm()
+    try {
+      const answer = vi.spyOn(f.app.proactive, 'answer')
+        .mockResolvedValueOnce({ ok: false, outcome: 'refused', retry: true, detail: 'Agent offline.' })
+        .mockResolvedValueOnce({ ok: false, outcome: 'unreachable', retry: true, detail: 'Network error' })
+        .mockResolvedValueOnce({ ok: true, outcome: 'queued', retry: false, detail: '' })
+      await tap()
+      expect(f.renderer.flash).toHaveBeenLastCalledWith('Not sent', expect.stringContaining('"Yes" is kept'))
+      expect(f.renderer.inboxAction).toHaveBeenLastCalledWith('Answer: Yes', 'Mock decision?', true)
+      await tap()
+      expect(f.renderer.flash).toHaveBeenLastCalledWith('Hub not reached', expect.stringContaining('will not send twice'))
+      await tap()
+      const ids = answer.mock.calls.map(call => call[2])
+      expect(new Set(ids).size).toBe(1)
+      expect(answer.mock.calls.every(call => call[0] === 'question:mock_2' && call[1] === 'Yes')).toBe(true)
+      expect(f.renderer.message).toHaveBeenLastCalledWith('Answer queued', expect.stringContaining("Don't answer again"))
+    } finally { await f.app.systemExit(); vi.useRealTimers() }
+  })
+  it('an unconfirmed delivery never offers a blind retry and points to the phone', async () => {
+    vi.useFakeTimers()
+    const { f, tap } = await onConfirm()
+    try {
+      vi.spyOn(f.app.proactive, 'answer').mockResolvedValueOnce({ ok: false, outcome: 'ambiguous', retry: false, detail: 'turn not confirmed' })
+      await tap()
+      expect(f.renderer.message).toHaveBeenLastCalledWith('Delivery not confirmed', expect.stringContaining('Check the Supervisor chat on your phone'))
+    } finally { await f.app.systemExit(); vi.useRealTimers() }
+  })
 })

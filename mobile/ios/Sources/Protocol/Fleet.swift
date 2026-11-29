@@ -744,20 +744,26 @@ public struct FleetDelivery: Decodable, Sendable, Equatable {
     public var status: String?
     public var route: String?
     public var detail: String?
+    // What became of an answer or reply: delivered, queued, ambiguous (may
+    // have landed, not confirmed, never re-sent) or refused. Nil from an
+    // older hub, where status decides.
+    public var outcome: String?
 
-    public init(status: String? = nil, route: String? = nil, detail: String? = nil) {
+    public init(status: String? = nil, route: String? = nil, detail: String? = nil, outcome: String? = nil) {
         self.status = status
         self.route = route
         self.detail = detail
+        self.outcome = outcome
     }
 
-    private enum CodingKeys: String, CodingKey { case status, route, detail }
+    private enum CodingKeys: String, CodingKey { case status, route, detail, outcome }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         status = c.lenient(String.self, .status)
         route = c.lenient(String.self, .route)
         detail = c.lenient(String.self, .detail)
+        outcome = c.lenient(String.self, .outcome)
     }
 }
 
@@ -837,15 +843,23 @@ public struct SupervisorCardAction: Decodable, Sendable, Equatable {
     public var label: String
     public var value: String?
     public var destructive: Bool
+    /// The hub's recommended option (src/fleet/decision-view.js). The hub
+    /// orders it first; it is styled the same way everywhere.
+    public var recommended: Bool
+    /// Choosing this skips a required review using admin rights.
+    public var adminBypass: Bool
 
-    public init(op: String, label: String, value: String? = nil, destructive: Bool = false) {
+    public init(op: String, label: String, value: String? = nil, destructive: Bool = false,
+                recommended: Bool = false, adminBypass: Bool = false) {
         self.op = op
         self.label = label
         self.value = value
         self.destructive = destructive
+        self.recommended = recommended
+        self.adminBypass = adminBypass
     }
 
-    private enum CodingKeys: String, CodingKey { case op, label, value, destructive }
+    private enum CodingKeys: String, CodingKey { case op, label, value, destructive, recommended, adminBypass }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -853,6 +867,220 @@ public struct SupervisorCardAction: Decodable, Sendable, Equatable {
         label = c.lenient(String.self, .label) ?? ""
         value = c.lenient(String.self, .value)
         destructive = c.lenient(Bool.self, .destructive) ?? false
+        recommended = c.lenient(Bool.self, .recommended) ?? false
+        adminBypass = c.lenient(Bool.self, .adminBypass) ?? false
+    }
+}
+
+// MARK: - Decision contract (card.decisionView, src/fleet/decision-view.js)
+
+/// Goal, status, decision, recommendation: what every decision card shows
+/// before its buttons. Each section says when the source did not state it
+/// (`unknown`) so the phone labels the gap instead of hiding or inventing it.
+/// Absent on older hubs; cards then keep their previous rendering.
+public struct SupervisorDecisionView: Decodable, Sendable, Equatable {
+    public struct Goal: Decodable, Sendable, Equatable {
+        public var title: String?
+        public var text: String?
+        public var unknown: Bool
+
+        public init(title: String? = nil, text: String? = nil, unknown: Bool = false) {
+            self.title = title
+            self.text = text
+            self.unknown = unknown
+        }
+
+        private enum CodingKeys: String, CodingKey { case title, text, unknown }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            title = c.lenient(String.self, .title)
+            text = c.lenient(String.self, .text)
+            unknown = c.lenient(Bool.self, .unknown) ?? (title == nil && text == nil)
+        }
+    }
+
+    public struct PullRequest: Decodable, Sendable, Equatable, Identifiable {
+        public var ref: String
+        public var title: String?
+        public var facts: [String]
+
+        public var id: String { ref + (title ?? "") }
+
+        public init(ref: String, title: String? = nil, facts: [String] = []) {
+            self.ref = ref
+            self.title = title
+            self.facts = facts
+        }
+
+        private enum CodingKeys: String, CodingKey { case ref, title, facts }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            ref = c.lenient(String.self, .ref) ?? ""
+            title = c.lenient(String.self, .title)
+            facts = c.lenientList(String.self, .facts)
+        }
+    }
+
+    public struct Status: Decodable, Sendable, Equatable {
+        public var done: [String]
+        public var blocked: [String]
+        public var unverified: [String]
+        public var prs: [PullRequest]
+        public var unknown: Bool
+
+        public init(done: [String] = [], blocked: [String] = [], unverified: [String] = [],
+                    prs: [PullRequest] = [], unknown: Bool = false) {
+            self.done = done
+            self.blocked = blocked
+            self.unverified = unverified
+            self.prs = prs
+            self.unknown = unknown
+        }
+
+        private enum CodingKeys: String, CodingKey { case done, blocked, unverified, prs, unknown }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            done = c.lenientList(String.self, .done)
+            blocked = c.lenientList(String.self, .blocked)
+            unverified = c.lenientList(String.self, .unverified)
+            prs = c.lenientList(PullRequest.self, .prs).filter { !$0.ref.isEmpty }
+            unknown = c.lenient(Bool.self, .unknown)
+                ?? (done.isEmpty && blocked.isEmpty && unverified.isEmpty && prs.isEmpty)
+        }
+    }
+
+    public struct Option: Decodable, Sendable, Equatable, Identifiable {
+        public var value: String
+        public var label: String
+        public var consequence: String?
+        public var adminBypass: Bool
+        public var recommended: Bool
+
+        public var id: String { value.isEmpty ? label : value }
+
+        public init(value: String, label: String, consequence: String? = nil,
+                    adminBypass: Bool = false, recommended: Bool = false) {
+            self.value = value
+            self.label = label
+            self.consequence = consequence
+            self.adminBypass = adminBypass
+            self.recommended = recommended
+        }
+
+        private enum CodingKeys: String, CodingKey { case value, label, consequence, adminBypass, recommended }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let rawLabel = c.lenient(String.self, .label)
+            let rawValue = c.lenient(String.self, .value)
+            label = rawLabel ?? rawValue ?? ""
+            value = rawValue ?? rawLabel ?? ""
+            consequence = c.lenient(String.self, .consequence)
+            adminBypass = c.lenient(Bool.self, .adminBypass) ?? false
+            recommended = c.lenient(Bool.self, .recommended) ?? false
+        }
+    }
+
+    public struct Decision: Decodable, Sendable, Equatable {
+        public var question: String?
+        public var options: [Option]
+        public var unknown: Bool
+
+        public init(question: String? = nil, options: [Option] = [], unknown: Bool = false) {
+            self.question = question
+            self.options = options
+            self.unknown = unknown
+        }
+
+        private enum CodingKeys: String, CodingKey { case question, options, unknown }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            question = c.lenient(String.self, .question)
+            options = c.lenientList(Option.self, .options).filter { !$0.label.isEmpty }
+            unknown = c.lenient(Bool.self, .unknown) ?? (question == nil && options.isEmpty)
+        }
+    }
+
+    public struct Recommendation: Decodable, Sendable, Equatable {
+        public var option: String?
+        public var label: String?
+        public var why: String?
+        public var unknown: Bool
+
+        public init(option: String? = nil, label: String? = nil, why: String? = nil, unknown: Bool = false) {
+            self.option = option
+            self.label = label
+            self.why = why
+            self.unknown = unknown
+        }
+
+        private enum CodingKeys: String, CodingKey { case option, label, why, unknown }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            option = c.lenient(String.self, .option)
+            label = c.lenient(String.self, .label)
+            why = c.lenient(String.self, .why)
+            unknown = c.lenient(Bool.self, .unknown) ?? (option == nil && label == nil && why == nil)
+        }
+    }
+
+    public struct Evidence: Decodable, Sendable, Equatable, Identifiable {
+        public var label: String
+        public var url: String
+
+        public var id: String { url }
+
+        public init(label: String, url: String) {
+            self.label = label
+            self.url = url
+        }
+
+        private enum CodingKeys: String, CodingKey { case label, url }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            url = c.lenient(String.self, .url) ?? ""
+            label = c.lenient(String.self, .label) ?? url
+        }
+    }
+
+    public var version: Int
+    public var goal: Goal
+    public var status: Status
+    public var decision: Decision
+    public var recommendation: Recommendation
+    public var unknowns: [String]
+    public var evidence: [Evidence]
+
+    public init(version: Int = 1, goal: Goal = Goal(unknown: true), status: Status = Status(unknown: true),
+                decision: Decision = Decision(unknown: true), recommendation: Recommendation = Recommendation(unknown: true),
+                unknowns: [String] = [], evidence: [Evidence] = []) {
+        self.version = version
+        self.goal = goal
+        self.status = status
+        self.decision = decision
+        self.recommendation = recommendation
+        self.unknowns = unknowns
+        self.evidence = evidence
+    }
+
+    private enum CodingKeys: String, CodingKey { case version, goal, status, decision, recommendation, unknowns, evidence }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = c.lenient(Int.self, .version) ?? 1
+        // A missing section is an unknown one: labelled, never dropped.
+        goal = c.lenient(Goal.self, .goal) ?? Goal(unknown: true)
+        status = c.lenient(Status.self, .status) ?? Status(unknown: true)
+        decision = c.lenient(Decision.self, .decision) ?? Decision(unknown: true)
+        recommendation = c.lenient(Recommendation.self, .recommendation) ?? Recommendation(unknown: true)
+        unknowns = c.lenientList(String.self, .unknowns)
+        evidence = c.lenientList(Evidence.self, .evidence).filter { !$0.url.isEmpty }
     }
 }
 
@@ -1089,6 +1317,153 @@ public struct SupervisorSuggestionPlan: Decodable, Sendable, Equatable {
     }
 }
 
+// MARK: - Asks with several questions (card.questionItems, src/fleet/decision-items.js)
+
+/// One of several independent questions in a single ask. Present only when
+/// an ask carries two or more; each is answered, skipped or retried on its
+/// own and never folded into a group reply.
+public struct SupervisorQuestionItem: Decodable, Sendable, Equatable, Identifiable {
+    public struct State: Decodable, Sendable, Equatable {
+        /// "unanswered" | "skipped" | "queued" | "delivered" | "failed".
+        public var status: String
+        public var answer: String?
+        public var at: String?
+        public var detail: String?
+
+        public init(status: String = "unanswered", answer: String? = nil, at: String? = nil, detail: String? = nil) {
+            self.status = status
+            self.answer = answer
+            self.at = at
+            self.detail = detail
+        }
+
+        private enum CodingKeys: String, CodingKey { case status, answer, at, detail }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let raw = (c.lenient(String.self, .status) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            status = Self.known.contains(raw) ? raw : "unanswered"
+            answer = c.lenient(String.self, .answer)
+            at = c.lenient(String.self, .at)
+            detail = c.lenient(String.self, .detail)
+        }
+
+        static let known: Set<String> = ["unanswered", "skipped", "queued", "delivered", "failed"]
+
+        /// Sent to the agent (queued or confirmed): read-only on the phone.
+        public var isSent: Bool { status == "queued" || status == "delivered" }
+        /// Still needs the owner: unanswered, skipped, or failed to send.
+        public var isOpen: Bool { !isSent }
+    }
+
+    public var itemId: String
+    public var index: Int
+    public var label: String?
+    public var question: String
+    public var context: String?
+    public var choices: [String]
+    public var freeText: Bool
+    public var recommendation: String?
+    public var unblocks: String?
+    public var state: State
+
+    public var id: String { itemId }
+
+    public init(itemId: String, index: Int, label: String? = nil, question: String, context: String? = nil,
+                choices: [String] = [], freeText: Bool = true, recommendation: String? = nil,
+                unblocks: String? = nil, state: State = State()) {
+        self.itemId = itemId
+        self.index = index
+        self.label = label
+        self.question = question
+        self.context = context
+        self.choices = choices
+        self.freeText = freeText
+        self.recommendation = recommendation
+        self.unblocks = unblocks
+        self.state = state
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case itemId, index, label, question, context, choices, freeText, recommendation, unblocks, state
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        itemId = c.lenient(String.self, .itemId) ?? ""
+        index = c.lenient(Int.self, .index) ?? 0
+        label = c.lenient(String.self, .label)
+        question = c.lenient(String.self, .question) ?? ""
+        context = c.lenient(String.self, .context)
+        choices = c.lenientList(String.self, .choices).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        // No choices means the answer has to be typed.
+        freeText = (c.lenient(Bool.self, .freeText) ?? true) || choices.isEmpty
+        recommendation = c.lenient(String.self, .recommendation)
+        unblocks = c.lenient(String.self, .unblocks)
+        state = c.lenient(State.self, .state) ?? State()
+    }
+
+    /// "Main decision" for index 0, else the agent's label, else "Question N".
+    public var displayLabel: String {
+        if let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty { return label }
+        return index == 0 ? "Main decision" : "Question \(index)"
+    }
+}
+
+public struct SupervisorQuestionItemsSummary: Decodable, Sendable, Equatable {
+    public var total: Int
+    public var unanswered: Int
+    public var skipped: Int
+    public var queued: Int
+    public var delivered: Int
+    public var failed: Int
+    /// unanswered + skipped + failed.
+    public var open: Int
+
+    public init(total: Int = 0, unanswered: Int = 0, skipped: Int = 0, queued: Int = 0,
+                delivered: Int = 0, failed: Int = 0, open: Int? = nil) {
+        self.total = total
+        self.unanswered = unanswered
+        self.skipped = skipped
+        self.queued = queued
+        self.delivered = delivered
+        self.failed = failed
+        self.open = open ?? (unanswered + skipped + failed)
+    }
+
+    /// Counted from the items themselves (after a send, before the hub's
+    /// next state arrives).
+    public init(items: [SupervisorQuestionItem]) {
+        func count(_ status: String) -> Int { items.filter { $0.state.status == status }.count }
+        self.init(total: items.count, unanswered: count("unanswered"), skipped: count("skipped"),
+                  queued: count("queued"), delivered: count("delivered"), failed: count("failed"))
+    }
+
+    private enum CodingKeys: String, CodingKey { case total, unanswered, skipped, queued, delivered, failed, open }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let unanswered = c.lenient(Int.self, .unanswered) ?? 0
+        let skipped = c.lenient(Int.self, .skipped) ?? 0
+        let failed = c.lenient(Int.self, .failed) ?? 0
+        self.init(total: c.lenient(Int.self, .total) ?? 0, unanswered: unanswered, skipped: skipped,
+                  queued: c.lenient(Int.self, .queued) ?? 0, delivered: c.lenient(Int.self, .delivered) ?? 0,
+                  failed: failed, open: c.lenient(Int.self, .open))
+    }
+}
+
+/// One answer in an `answer_items` request: the chosen choice's text or the
+/// owner's typed words, for one item.
+public struct SupervisorQuestionItemAnswer: Sendable, Equatable {
+    public var itemId: String
+    public var answer: String
+
+    public init(itemId: String, answer: String) {
+        self.itemId = itemId
+        self.answer = answer
+    }
+}
+
 public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
     public var id: String
     public var questionId: String?
@@ -1139,6 +1514,27 @@ public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
     public var actorLabel: String?
     public var subchannel: String?
     public var labels: [String]
+    /// The four-section decision contract; nil from hubs that predate it.
+    public var decisionView: SupervisorDecisionView?
+    /// "decision" | "fyi" | ...: an FYI is never an owner ask.
+    public var askType: String?
+    /// Two or more independent questions in this ask; empty otherwise.
+    public var questionItems: [SupervisorQuestionItem]
+    public var questionItemsSummary: SupervisorQuestionItemsSummary?
+
+    /// Whether this card is answered question by question. Completions and
+    /// FYIs never are, whatever they carry.
+    public var hasQuestionWalkthrough: Bool {
+        guard questionItems.count >= 2 else { return false }
+        if (kind ?? "").lowercased() == "completed" { return false }
+        if (askType ?? "").lowercased() == "fyi" { return false }
+        return true
+    }
+
+    /// The hub's counts, else counted from the items.
+    public var questionItemsCounts: SupervisorQuestionItemsSummary {
+        questionItemsSummary ?? SupervisorQuestionItemsSummary(items: questionItems)
+    }
 
     public init(id: String, questionId: String? = nil, kind: String? = nil, kindLabel: String? = nil,
                 slice: String? = nil, headline: String, needsYou: Bool = true, decisionHeadline: String? = nil,
@@ -1155,7 +1551,10 @@ public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
                 timeline: [SupervisorTimelineItem] = [], resources: [SupervisorResource] = [],
                 openChat: FleetOpenChat? = nil, project: String? = nil, plan: SupervisorSuggestionPlan? = nil,
                 blockingCount: Int = 0, blockingSummary: String? = nil, actorLabel: String? = nil,
-                subchannel: String? = nil, labels: [String] = []) {
+                subchannel: String? = nil, labels: [String] = [],
+                decisionView: SupervisorDecisionView? = nil, askType: String? = nil,
+                questionItems: [SupervisorQuestionItem] = [],
+                questionItemsSummary: SupervisorQuestionItemsSummary? = nil) {
         self.id = id
         self.questionId = questionId
         self.kind = kind
@@ -1205,6 +1604,10 @@ public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
         self.actorLabel = actorLabel
         self.subchannel = subchannel
         self.labels = labels
+        self.decisionView = decisionView
+        self.askType = askType
+        self.questionItems = questionItems
+        self.questionItemsSummary = questionItemsSummary
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1212,7 +1615,8 @@ public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
         case threadKey, threadKeys, repo, branch, workspace, prRef, prUrl, prNumber, headSha
         case ciState, mergeState, noticedAt, risky, options, primaryAction, secondaryAction, extraActions
         case prContext, recentMessages, timeline, resources, openChat, project, plan
-        case blockingCount, blockingSummary, actorLabel, subchannel, labels
+        case blockingCount, blockingSummary, actorLabel, subchannel, labels, decisionView
+        case askType, questionItems, questionItemsSummary
     }
 
     public init(from decoder: Decoder) throws {
@@ -1266,6 +1670,12 @@ public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
         actorLabel = c.lenient(String.self, .actorLabel)
         subchannel = c.lenient(String.self, .subchannel)
         labels = c.lenientList(String.self, .labels)
+        decisionView = c.lenient(SupervisorDecisionView.self, .decisionView)
+        askType = c.lenient(String.self, .askType)
+        questionItems = c.lenientList(SupervisorQuestionItem.self, .questionItems)
+            .filter { !$0.itemId.isEmpty && !$0.question.isEmpty }
+            .sorted { $0.index < $1.index }
+        questionItemsSummary = c.lenient(SupervisorQuestionItemsSummary.self, .questionItemsSummary)
     }
 }
 
@@ -1394,22 +1804,32 @@ public struct FleetCardActResult: Decodable, Sendable, Equatable {
     public var message: String?
     public var delivery: FleetDelivery?
     public var state: FleetState?
+    /// "answer_items" | "review_items" | "answer" | ...
+    public var kind: String?
+    /// `answer_items`: every item of the ask with its updated state.
+    public var items: [SupervisorQuestionItem]
+    // An answer's or reply's outcome (see FleetDelivery.outcome).
+    public var outcome: String?
 
     public init(ok: Bool = false, status: String? = nil, reason: String? = nil, message: String? = nil,
-                delivery: FleetDelivery? = nil, state: FleetState? = nil) {
+                delivery: FleetDelivery? = nil, state: FleetState? = nil, kind: String? = nil,
+                items: [SupervisorQuestionItem] = [], outcome: String? = nil) {
         self.ok = ok
         self.status = status
         self.reason = reason
         self.message = message
         self.delivery = delivery
         self.state = state
+        self.kind = kind
+        self.items = items
+        self.outcome = outcome
     }
 
     private static let failureStatuses: Set<String> = [
         "halted", "merge_blocked", "ci_failed", "sha_changed", "not_mergeable", "blocked", "failed", "closed"
     ]
 
-    private enum CodingKeys: String, CodingKey { case result, ok, status, reason, detail, message, delivery, state }
+    private enum CodingKeys: String, CodingKey { case result, ok, status, reason, detail, message, delivery, state, kind, items, outcome }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1424,6 +1844,11 @@ public struct FleetCardActResult: Decodable, Sendable, Equatable {
             ?? c.lenient(String.self, .message)
         delivery = inner?.lenient(FleetDelivery.self, .delivery) ?? c.lenient(FleetDelivery.self, .delivery)
         state = c.lenient(FleetState.self, .state) ?? inner?.lenient(FleetState.self, .state)
+        kind = inner?.lenient(String.self, .kind) ?? c.lenient(String.self, .kind)
+        let innerItems = inner?.lenientList(SupervisorQuestionItem.self, .items) ?? []
+        items = (innerItems.isEmpty ? c.lenientList(SupervisorQuestionItem.self, .items) : innerItems)
+            .filter { !$0.itemId.isEmpty }
+        outcome = inner?.lenient(String.self, .outcome) ?? c.lenient(String.self, .outcome) ?? delivery?.outcome
         ok = decodedOk ?? !(decodedStatus.map { Self.failureStatuses.contains($0) } ?? false)
     }
 }

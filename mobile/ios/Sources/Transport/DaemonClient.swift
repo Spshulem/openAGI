@@ -107,6 +107,10 @@ public actor DaemonClient {
     // an updated main is picked up.
     private var sharedThreadsUnsupported = false
     private var focusedCardUnsupported = false
+    // A hub from before coding-thread focus refuses `focusedThreadKey` as an
+    // unsupported field; the message then goes without it (the thread is
+    // only context, never a target), once per client.
+    private var focusedThreadUnsupported = false
     // A main older than turn recovery rejects `requestId` (400, before the
     // turn runs). Remembered until relaunch; such a main cannot replay or
     // attach to a turn, so the chat falls back to "check before resending".
@@ -291,6 +295,7 @@ public actor DaemonClient {
     public func sendMessageStreaming(text: String, thread: ConversationThread? = nil,
                                      from: String? = nil, sessionId: String? = nil, attachments: [ChatAttachment] = [],
                                      conversationId: String = "main", focusedCardId: String? = nil,
+                                     focusedThreadKey: String? = nil,
                                      requestId: String? = nil) async throws -> AsyncThrowingStream<ChatEvent, Error> {
         // Check before uploading pixels. Older mains can reject a large body
         // before returning a useful error; that is not a dropped agent turn.
@@ -310,9 +315,17 @@ public actor DaemonClient {
             threaded["thread"] = thread.rawValue
             if let focusedCardId, !focusedCardId.isEmpty, !focusedCardUnsupported {
                 threaded["focusedCardId"] = focusedCardId
+            } else if let focusedThreadKey, !focusedThreadKey.isEmpty, !focusedThreadUnsupported, !focusedCardUnsupported {
+                threaded["focusedThreadKey"] = focusedThreadKey
             }
             do {
-                bytes = try await openMessageStream(body: threaded)
+                do {
+                    bytes = try await openMessageStream(body: threaded)
+                } catch is FocusedThreadRejected {
+                    focusedThreadUnsupported = true
+                    threaded.removeValue(forKey: "focusedThreadKey")
+                    bytes = try await openMessageStream(body: threaded)
+                }
             } catch is FocusedCardRejected {
                 focusedCardUnsupported = true
                 var fallbackThreaded = body
@@ -360,6 +373,7 @@ public actor DaemonClient {
     private struct SharedThreadsRejected: Error {}
     private struct TurnIdRejected: Error {}
     private struct FocusedCardRejected: Error {}
+    private struct FocusedThreadRejected: Error {}
 
     private struct MessageCapabilities: Decodable { let imageAttachments: Bool }
 
@@ -441,6 +455,7 @@ public actor DaemonClient {
                 if text.contains("unsupported fields") {
                     // Newest field first: blaming the attachments here would
                     // tell an image-capable main that it cannot take images.
+                    if body["focusedThreadKey"] != nil { throw FocusedThreadRejected() }
                     if body["requestId"] != nil { throw TurnIdRejected() }
                     if body["attachments"] != nil { throw DaemonError.imagesUnsupported }
                     if body["focusedCardId"] != nil { throw FocusedCardRejected() }
@@ -542,7 +557,8 @@ public actor DaemonClient {
     // `next`: "Send anyway" -- the hub puts it next and stops what runs now
     // in the same request; the outcome is only what the hub confirmed.
     public func enqueueMessage(thread: ConversationThread, text: String, attachments: [ChatAttachment] = [],
-                               focusedCardId: String? = nil, requestId: String, conversationId: String = "main",
+                               focusedCardId: String? = nil, focusedThreadKey: String? = nil,
+                               requestId: String, conversationId: String = "main",
                                next: Bool = false) async throws -> (HubQueueSnapshot?, TurnInterruptOutcome?) {
         var body: [String: Any] = ["text": text, "requestId": requestId]
         if next { body["next"] = true }
@@ -551,8 +567,18 @@ public actor DaemonClient {
             body["attachments"] = try JSONSerialization.jsonObject(with: ProtocolDecoder.jsonEncoder.encode(attachments))
         }
         if let focusedCardId, !focusedCardId.isEmpty { body["focusedCardId"] = focusedCardId }
+        else if let focusedThreadKey, !focusedThreadKey.isEmpty, !focusedThreadUnsupported { body["focusedThreadKey"] = focusedThreadKey }
         if conversationId != "main" { body["conversationId"] = conversationId }
-        let data = try await queueCall("/conversations/\(thread.rawValue)/queue", method: "POST", body: body)
+        let data: Data
+        do {
+            data = try await queueCall("/conversations/\(thread.rawValue)/queue", method: "POST", body: body)
+        } catch let refused as HubQueueRefused where body["focusedThreadKey"] != nil
+                    && "\(refused.code) \(refused.message ?? "")".contains("unsupported fields") {
+            // Refused during validation, before anything was queued.
+            focusedThreadUnsupported = true
+            body.removeValue(forKey: "focusedThreadKey")
+            data = try await queueCall("/conversations/\(thread.rawValue)/queue", method: "POST", body: body)
+        }
         let envelope = try? ProtocolDecoder.json.decode(QueueEnvelope.self, from: data)
         return (envelope?.queue, envelope?.sendNow.map { TurnInterruptOutcome.fromServer(status: $0.status, tool: $0.tool) })
     }
@@ -768,6 +794,28 @@ public actor DaemonClient {
         request.timeoutInterval = 200
         let (data, _) = try await perform(request)
         return try Self.decodeJSON(FleetCardActResult.self, from: data)
+    }
+
+    /// Partial answers to an ask with several questions (`answer_items`):
+    /// only the given items, each with its own answer, plus the ids the
+    /// owner skipped. Never a group reply or a recommendation applied in bulk.
+    public func fleetAnswerCardItems(id: String, answers: [SupervisorQuestionItemAnswer],
+                                     skip: [String] = []) async throws -> FleetCardActResult {
+        guard !id.isEmpty, !id.contains("/") else { throw DaemonError.malformedResponse }
+        var request = try authorizedRequest(path: "/fleet/api/cards/\(id)/act", method: "POST")
+        request.httpBody = try JSONSerialization.data(withJSONObject: Self.answerItemsBody(answers: answers, skip: skip))
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 200
+        let (data, _) = try await perform(request)
+        return try Self.decodeJSON(FleetCardActResult.self, from: data)
+    }
+
+    static func answerItemsBody(answers: [SupervisorQuestionItemAnswer], skip: [String]) -> [String: Any] {
+        [
+            "op": "answer_items",
+            "items": answers.map { ["itemId": $0.itemId, "answer": $0.answer] },
+            "skip": skip
+        ]
     }
 
     public func fleetUnarchiveThread(key: String) async throws -> FleetCardActResult {

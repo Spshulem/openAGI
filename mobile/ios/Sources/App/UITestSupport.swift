@@ -81,6 +81,7 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
     @MainActor
     static func makeModel() -> AppModel {
         if StoreScreenshotProtocol.isEnabled { return StoreScreenshotProtocol.makeModel() }
+        if let hub = hubModel() { return hub }
         let directory = FileManager.default.temporaryDirectory.appending(path: "ui-test-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let credentials = Credentials(server: URL(string: "https://daemon.example.com")!,
@@ -89,6 +90,28 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
         configuration.protocolClasses = [UITestProtocol.self]
         let client = DaemonClient(server: credentials.server, nodeID: credentials.nodeID,
                                   token: credentials.token, session: URLSession(configuration: configuration))
+        return AppModel(credentials: credentials, client: client,
+                        store: SnapshotStore(directory: directory), queue: OutboundQueue(directory: directory),
+                        chatDirectory: directory)
+    }
+
+    // App-to-hub smoke (qa/supervisor-continuity): the real app and transport
+    // against an isolated QA hub with synthetic fixtures, instead of this
+    // interceptor. The hub's address and the phone's test-only credential
+    // come from the launch environment. The chat cache lives in Caches, so a
+    // relaunch reopens the same conversation; `--ui-hub-reset` starts empty.
+    @MainActor
+    private static func hubModel() -> AppModel? {
+        let env = ProcessInfo.processInfo.environment
+        guard ProcessInfo.processInfo.arguments.contains("--ui-hub"),
+              let server = env["OPENAGI_UI_HUB_URL"].flatMap(URL.init(string:)),
+              let nodeID = env["OPENAGI_UI_HUB_NODE"], let token = env["OPENAGI_UI_HUB_TOKEN"] else { return nil }
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
+        let directory = base.appending(path: "ui-hub-smoke")
+        if ProcessInfo.processInfo.arguments.contains("--ui-hub-reset") { try? FileManager.default.removeItem(at: directory) }
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let credentials = Credentials(server: server, nodeID: nodeID, token: token)
+        let client = DaemonClient(server: server, nodeID: nodeID, token: token, session: URLSession(configuration: .ephemeral))
         return AppModel(credentials: credentials, client: client,
                         store: SnapshotStore(directory: directory), queue: OutboundQueue(directory: directory),
                         chatDirectory: directory)
@@ -254,6 +277,22 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
                                                "configured": saved, "apiKeySaved": saved]]])
         case "/workspace/integrations/linear/sync":
             finish(object: ["ok": true, "created": 1, "updated": 0, "completed": 0])
+        case "/fleet/api/state" where ProcessInfo.processInfo.arguments.contains("--ui-question-items-fixture"):
+            finish(object: UITestQuestionItemsFixture.state())
+        case let path where path.hasPrefix("/fleet/api/threads/") && ProcessInfo.processInfo.arguments.contains("--ui-question-items-fixture"):
+            // Not in the latest scan: the Thread sheet shows the card's saved context.
+            finish(status: 404, object: ["error": "Thread not found"])
+        case let path where path.hasPrefix("/fleet/api/cards/") && path.hasSuffix("/act")
+            && ProcessInfo.processInfo.arguments.contains("--ui-question-items-fixture"):
+            let cardID = path.dropFirst("/fleet/api/cards/".count).dropLast("/act".count)
+            let body = Self.body(request).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            let reply = UITestQuestionItemsFixture.act(cardID: String(cardID), body: body)
+            finish(status: reply.status, object: reply.object)
+        case "/fleet/api/state" where ProcessInfo.processInfo.arguments.contains("--ui-decision-view-fixture"):
+            deliver(status: 200, data: Data(UITestNeedsYouFixture.decisionViewStateJSON.utf8), contentType: "application/json")
+        case let path where path.hasPrefix("/fleet/api/threads/") && ProcessInfo.processInfo.arguments.contains("--ui-decision-view-fixture"):
+            // Not in the latest scan: the Thread sheet shows the card's saved context.
+            finish(status: 404, object: ["error": "Thread not found"])
         case "/fleet/api/state" where ProcessInfo.processInfo.arguments.contains("--ui-needs-you-fixture"):
             deliver(status: 200, data: Data(UITestNeedsYouFixture.stateJSON.utf8), contentType: "application/json")
         case "/fleet/api/state":

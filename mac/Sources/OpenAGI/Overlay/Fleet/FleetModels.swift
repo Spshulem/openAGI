@@ -166,13 +166,31 @@ struct FleetCardAction: Decodable, Equatable {
   let op: String?
   let label: String?
   let value: String?
+  /// The option the card recommends. False from a hub before it.
+  var recommended: Bool = false
+  /// Merges over a required review with admin rights. False from a hub before it.
+  var adminBypass: Bool = false
+  var destructive: Bool = false
 
-  enum CodingKeys: String, CodingKey { case op, label, value }
+  enum CodingKeys: String, CodingKey { case op, label, value, recommended, adminBypass, destructive }
+
+  init(op: String?, label: String?, value: String?, recommended: Bool = false, adminBypass: Bool = false, destructive: Bool = false) {
+    self.op = op
+    self.label = label
+    self.value = value
+    self.recommended = recommended
+    self.adminBypass = adminBypass
+    self.destructive = destructive
+  }
+
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     op = try? c.decodeIfPresent(String.self, forKey: .op)
     label = try? c.decodeIfPresent(String.self, forKey: .label)
     value = try? c.decodeIfPresent(String.self, forKey: .value)
+    recommended = (try? c.decodeIfPresent(Bool.self, forKey: .recommended)) ?? false
+    adminBypass = (try? c.decodeIfPresent(Bool.self, forKey: .adminBypass)) ?? false
+    destructive = (try? c.decodeIfPresent(Bool.self, forKey: .destructive)) ?? false
   }
 }
 
@@ -566,18 +584,51 @@ struct FleetCardBrief: Decodable, Equatable {
   let prRef: String?
   let prUrl: String?
   let ciState: String?
+  /// Goal / Status / Decision / Recommendation (src/fleet/decision-view.js).
+  /// Nil from a hub before it: the card keeps the older brief rendering.
+  var decisionView: FleetDecisionView? = nil
+  var primaryAction: FleetCardAction? = nil
+  var secondaryAction: FleetCardAction? = nil
+  var extraActions: [FleetCardAction] = []
+  var suggestedReplies: [String] = []
+  /// An ask with several independent questions (src/fleet/decision-items.js),
+  /// each answered on its own. Empty from a hub before it, and for an ask
+  /// with one question (that keeps the single decision contract).
+  var questionItems: [FleetQuestionItem] = []
+  var questionItemsSummary: FleetQuestionItemsSummary? = nil
 
   /// The question this card is about.
   var questionKey: String { questionId ?? id }
 
+  /// primary, secondary, then the extras, in the hub's order.
+  var allActions: [FleetCardAction] { [primaryAction, secondaryAction].compactMap { $0 } + extraActions }
+
+  /// Two or more questions: the card is answered question by question.
+  var hasQuestionItems: Bool { questionItems.count >= 2 }
+
+  /// Kinds that only report: a completed or FYI card never shows the
+  /// question walkthrough, even if it lists questions.
+  static let updateKinds: Set<String> = ["completed", "fyi", "update", "info"]
+
+  /// The owner is asked these questions now: an open Needs You card with
+  /// two or more of them. Completed acknowledgments never qualify.
+  var asksQuestionItems: Bool {
+    needsYou && hasQuestionItems && !Self.updateKinds.contains((kind ?? "").lowercased())
+  }
+
   enum CodingKeys: String, CodingKey {
     case id, questionId, needsYou, kind, brief, recommendation, prRef, prUrl, ciState
+    case decisionView, primaryAction, secondaryAction, extraActions, suggestedReplies
+    case questionItems, questionItemsSummary
   }
   private enum BriefKeys: String, CodingKey { case context, currentState, whatChanged, decision }
 
   init(id: String, questionId: String? = nil, needsYou: Bool = true, kind: String? = nil,
        context: String? = nil, currentState: String? = nil, whatChanged: String? = nil, decision: String? = nil,
-       recommendation: String? = nil, prRef: String? = nil, prUrl: String? = nil, ciState: String? = nil) {
+       recommendation: String? = nil, prRef: String? = nil, prUrl: String? = nil, ciState: String? = nil,
+       decisionView: FleetDecisionView? = nil, primaryAction: FleetCardAction? = nil, secondaryAction: FleetCardAction? = nil,
+       extraActions: [FleetCardAction] = [], suggestedReplies: [String] = [],
+       questionItems: [FleetQuestionItem] = [], questionItemsSummary: FleetQuestionItemsSummary? = nil) {
     self.id = id
     self.questionId = questionId
     self.needsYou = needsYou
@@ -590,6 +641,13 @@ struct FleetCardBrief: Decodable, Equatable {
     self.prRef = prRef
     self.prUrl = prUrl
     self.ciState = ciState
+    self.decisionView = decisionView
+    self.primaryAction = primaryAction
+    self.secondaryAction = secondaryAction
+    self.extraActions = extraActions
+    self.suggestedReplies = suggestedReplies
+    self.questionItems = questionItems
+    self.questionItemsSummary = questionItemsSummary
   }
 
   init(from decoder: Decoder) throws {
@@ -613,24 +671,475 @@ struct FleetCardBrief: Decodable, Equatable {
     prRef = try? c.decodeIfPresent(String.self, forKey: .prRef)
     prUrl = try? c.decodeIfPresent(String.self, forKey: .prUrl)
     ciState = try? c.decodeIfPresent(String.self, forKey: .ciState)
+    decisionView = try? c.decodeIfPresent(FleetDecisionView.self, forKey: .decisionView)
+    primaryAction = try? c.decodeIfPresent(FleetCardAction.self, forKey: .primaryAction)
+    secondaryAction = try? c.decodeIfPresent(FleetCardAction.self, forKey: .secondaryAction)
+    extraActions = ((try? c.decodeIfPresent([Lossy<FleetCardAction>].self, forKey: .extraActions)) ?? []).compactMap(\.value)
+    suggestedReplies = ((try? c.decodeIfPresent([Lossy<String>].self, forKey: .suggestedReplies)) ?? []).compactMap(\.value)
+    // One item this build cannot read costs that item; the rest still show.
+    var seenItems = Set<String>()
+    questionItems = ((try? c.decodeIfPresent([Lossy<FleetQuestionItem>].self, forKey: .questionItems)) ?? [])
+      .compactMap(\.value)
+      .filter { seenItems.insert($0.itemId).inserted }
+    questionItemsSummary = try? c.decodeIfPresent(FleetQuestionItemsSummary.self, forKey: .questionItemsSummary)
+  }
+}
+
+/// Where one question of a several-question ask stands, as the hub recorded
+/// it. The hub owns this: the app shows it and never advances it itself.
+struct FleetQuestionItemState: Decodable, Equatable {
+  enum Status: String, Equatable {
+    case unanswered, skipped, queued, delivered, failed
+    /// A status this build does not know: shown, never answered over.
+    case unknown
+  }
+
+  var status: Status = .unanswered
+  var answer: String? = nil
+  var at: String? = nil
+  var detail: String? = nil
+
+  enum CodingKeys: String, CodingKey { case status, answer, at, detail }
+
+  init(status: Status = .unanswered, answer: String? = nil, at: String? = nil, detail: String? = nil) {
+    self.status = status
+    self.answer = answer
+    self.at = at
+    self.detail = detail
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let raw = ((try? c.decodeIfPresent(String.self, forKey: .status)) ?? nil)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    status = raw.map { Status(rawValue: $0) ?? .unknown } ?? .unanswered
+    answer = FleetQuestionItem.text(c, .answer)
+    at = FleetQuestionItem.text(c, .at)
+    detail = FleetQuestionItem.text(c, .detail)
+  }
+}
+
+/// One question of an ask that carries several: its own words, its choices
+/// (or free text), the agent's recommendation and what answering unblocks.
+/// The recommendation is text only: it is never a preselected answer.
+struct FleetQuestionItem: Decodable, Equatable, Identifiable {
+  let itemId: String
+  /// 0 is the agent's own headline decision ("Main decision").
+  var index: Int = 0
+  var label: String? = nil
+  let question: String
+  var context: String? = nil
+  var choices: [String] = []
+  var freeText: Bool = true
+  var recommendation: String? = nil
+  var unblocks: String? = nil
+  var state = FleetQuestionItemState()
+
+  var id: String { itemId }
+
+  enum CodingKeys: String, CodingKey { case itemId, index, label, question, context, choices, freeText, recommendation, unblocks, state }
+
+  init(itemId: String, index: Int = 0, label: String? = nil, question: String, context: String? = nil,
+       choices: [String] = [], freeText: Bool = true, recommendation: String? = nil, unblocks: String? = nil,
+       state: FleetQuestionItemState = FleetQuestionItemState()) {
+    self.itemId = itemId
+    self.index = index
+    self.label = label
+    self.question = question
+    self.context = context
+    self.choices = choices
+    self.freeText = freeText
+    self.recommendation = recommendation
+    self.unblocks = unblocks
+    self.state = state
+  }
+
+  /// `itemId` and `question` are required: an answer must name its item,
+  /// and a question with no words cannot be answered.
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    guard let itemId = Self.text(c, .itemId) else {
+      throw DecodingError.dataCorruptedError(forKey: .itemId, in: c, debugDescription: "item with no id")
+    }
+    guard let question = Self.text(c, .question) else {
+      throw DecodingError.dataCorruptedError(forKey: .question, in: c, debugDescription: "item with no question")
+    }
+    self.itemId = itemId
+    self.question = question
+    index = ((try? c.decodeIfPresent(Int.self, forKey: .index)) ?? nil) ?? 0
+    label = Self.text(c, .label)
+    context = Self.text(c, .context)
+    var seen = Set<String>()
+    choices = ((try? c.decodeIfPresent([Lossy<String>].self, forKey: .choices)) ?? [])
+      .compactMap { $0.value?.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty && seen.insert($0).inserted }
+    // With no choices the only way to answer is typing.
+    freeText = (((try? c.decodeIfPresent(Bool.self, forKey: .freeText)) ?? nil) ?? true) || choices.isEmpty
+    recommendation = Self.text(c, .recommendation)
+    unblocks = Self.text(c, .unblocks)
+    state = ((try? c.decodeIfPresent(FleetQuestionItemState.self, forKey: .state)) ?? nil) ?? FleetQuestionItemState()
+  }
+
+  /// "Main decision" for the agent's headline decision, else "3. Canvas pages".
+  var title: String {
+    if index == 0 { return label.map { "Main decision · \($0)" } ?? "Main decision" }
+    return label.map { "\(index). \($0)" } ?? "Question \(index)"
+  }
+
+  /// The choice the recommendation names exactly, if any. A recommendation
+  /// sentence ("The owner recommends separate documents.") names none: it
+  /// stays text, and no choice is tagged, preselected or sent for it.
+  var recommendedChoice: String? {
+    guard let rec = recommendation else { return nil }
+    let key = FleetDecisionPresentation.identity(rec).lowercased()
+    return choices.first { FleetDecisionPresentation.identity($0).lowercased() == key }
+  }
+
+  fileprivate static func text<K: CodingKey>(_ c: KeyedDecodingContainer<K>, _ key: K) -> String? {
+    guard let raw = (try? c.decodeIfPresent(String.self, forKey: key)) ?? nil else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+  }
+}
+
+/// Counts over a card's questions, as the hub sent them.
+struct FleetQuestionItemsSummary: Decodable, Equatable {
+  var total = 0
+  var unanswered = 0
+  var skipped = 0
+  var queued = 0
+  var delivered = 0
+  var failed = 0
+  var open = 0
+
+  enum CodingKeys: String, CodingKey { case total, unanswered, skipped, queued, delivered, failed, open }
+
+  init(total: Int = 0, unanswered: Int = 0, skipped: Int = 0, queued: Int = 0, delivered: Int = 0, failed: Int = 0, open: Int = 0) {
+    self.total = total
+    self.unanswered = unanswered
+    self.skipped = skipped
+    self.queued = queued
+    self.delivered = delivered
+    self.failed = failed
+    self.open = open
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    func int(_ key: CodingKeys) -> Int { max(0, ((try? c.decodeIfPresent(Int.self, forKey: key)) ?? nil) ?? 0) }
+    total = int(.total)
+    unanswered = int(.unanswered)
+    skipped = int(.skipped)
+    queued = int(.queued)
+    delivered = int(.delivered)
+    failed = int(.failed)
+    open = int(.open)
+  }
+}
+
+/// POST /fleet/api/cards/:id/act -> { result, state }. Only the parts the
+/// question walkthrough reads: what happened to the answers, and each item.
+struct FleetCardActResponse: Decodable {
+  struct Result: Decodable, Equatable {
+    var ok = false
+    var kind: String? = nil
+    var status: String? = nil
+    var detail: String? = nil
+    var items: [FleetQuestionItem] = []
+
+    enum CodingKeys: String, CodingKey { case ok, kind, status, detail, items }
+
+    init(ok: Bool = false, kind: String? = nil, status: String? = nil, detail: String? = nil, items: [FleetQuestionItem] = []) {
+      self.ok = ok
+      self.kind = kind
+      self.status = status
+      self.detail = detail
+      self.items = items
+    }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      ok = ((try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? nil) ?? false
+      kind = FleetQuestionItem.text(c, .kind)
+      status = FleetQuestionItem.text(c, .status)
+      detail = FleetQuestionItem.text(c, .detail)
+      items = ((try? c.decodeIfPresent([Lossy<FleetQuestionItem>].self, forKey: .items)) ?? []).compactMap(\.value)
+    }
+  }
+
+  let result: Result?
+  let state: FleetState?
+
+  enum CodingKeys: String, CodingKey { case result, state }
+
+  init(result: Result?, state: FleetState?) {
+    self.result = result
+    self.state = state
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    result = try? c.decodeIfPresent(Result.self, forKey: .result)
+    state = try? c.decodeIfPresent(FleetState.self, forKey: .state)
+  }
+}
+
+/// A card's decision in four parts, in this order: the goal, where it
+/// stands, the exact choice with each option's consequence, and which option
+/// the agent recommends and why. Every part carries `unknown` when the
+/// source never said it: the app labels it "Not stated", never invents it.
+struct FleetDecisionView: Decodable, Equatable {
+  struct Goal: Decodable, Equatable {
+    var title: String? = nil
+    var text: String? = nil
+    var unknown: Bool = true
+
+    enum CodingKeys: String, CodingKey { case title, text, unknown }
+    init(title: String? = nil, text: String? = nil, unknown: Bool = true) {
+      self.title = title
+      self.text = text
+      self.unknown = unknown
+    }
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      title = FleetDecisionView.text(c, .title)
+      text = FleetDecisionView.text(c, .text)
+      unknown = (try? c.decodeIfPresent(Bool.self, forKey: .unknown)) ?? (title == nil && text == nil)
+    }
+  }
+
+  struct PullRequest: Decodable, Equatable, Identifiable {
+    let ref: String
+    var title: String? = nil
+    var facts: [String] = []
+    var id: String { ref }
+
+    enum CodingKeys: String, CodingKey { case ref, title, facts }
+    init(ref: String, title: String? = nil, facts: [String] = []) {
+      self.ref = ref
+      self.title = title
+      self.facts = facts
+    }
+    /// `ref` is required: a PR this build cannot name is not listed.
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      guard let ref = FleetDecisionView.text(c, .ref) else {
+        throw DecodingError.dataCorruptedError(forKey: .ref, in: c, debugDescription: "missing ref")
+      }
+      self.ref = ref
+      title = FleetDecisionView.text(c, .title)
+      facts = FleetDecisionView.strings(c, .facts)
+    }
+  }
+
+  struct Status: Decodable, Equatable {
+    var done: [String] = []
+    var blocked: [String] = []
+    var unverified: [String] = []
+    var prs: [PullRequest] = []
+    var unknown: Bool = true
+
+    var isEmpty: Bool { done.isEmpty && blocked.isEmpty && unverified.isEmpty && prs.isEmpty }
+
+    enum CodingKeys: String, CodingKey { case done, blocked, unverified, prs, unknown }
+    init(done: [String] = [], blocked: [String] = [], unverified: [String] = [], prs: [PullRequest] = [], unknown: Bool = true) {
+      self.done = done
+      self.blocked = blocked
+      self.unverified = unverified
+      self.prs = prs
+      self.unknown = unknown
+    }
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      done = FleetDecisionView.strings(c, .done)
+      blocked = FleetDecisionView.strings(c, .blocked)
+      unverified = FleetDecisionView.strings(c, .unverified)
+      prs = ((try? c.decodeIfPresent([Lossy<PullRequest>].self, forKey: .prs)) ?? []).compactMap(\.value)
+      let empty = done.isEmpty && blocked.isEmpty && unverified.isEmpty && prs.isEmpty
+      unknown = (try? c.decodeIfPresent(Bool.self, forKey: .unknown)) ?? empty
+    }
+  }
+
+  struct Option: Decodable, Equatable {
+    let value: String
+    let label: String
+    var consequence: String? = nil
+    var adminBypass: Bool = false
+    var recommended: Bool = false
+
+    enum CodingKeys: String, CodingKey { case value, label, consequence, adminBypass, recommended }
+    init(value: String, label: String, consequence: String? = nil, adminBypass: Bool = false, recommended: Bool = false) {
+      self.value = value
+      self.label = label
+      self.consequence = consequence
+      self.adminBypass = adminBypass
+      self.recommended = recommended
+    }
+    /// Needs a value or a label; each stands in for the other.
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      let value = FleetDecisionView.text(c, .value)
+      let label = FleetDecisionView.text(c, .label)
+      guard let v = value ?? label, let l = label ?? value else {
+        throw DecodingError.dataCorruptedError(forKey: .value, in: c, debugDescription: "option with no value or label")
+      }
+      self.value = v
+      self.label = l
+      consequence = FleetDecisionView.text(c, .consequence)
+      adminBypass = (try? c.decodeIfPresent(Bool.self, forKey: .adminBypass)) ?? false
+      recommended = (try? c.decodeIfPresent(Bool.self, forKey: .recommended)) ?? false
+    }
+  }
+
+  struct Decision: Decodable, Equatable {
+    var question: String? = nil
+    var options: [Option] = []
+    var unknown: Bool = true
+
+    enum CodingKeys: String, CodingKey { case question, options, unknown }
+    init(question: String? = nil, options: [Option] = [], unknown: Bool = true) {
+      self.question = question
+      self.options = options
+      self.unknown = unknown
+    }
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      question = FleetDecisionView.text(c, .question)
+      options = ((try? c.decodeIfPresent([Lossy<Option>].self, forKey: .options)) ?? []).compactMap(\.value)
+      unknown = (try? c.decodeIfPresent(Bool.self, forKey: .unknown)) ?? (question == nil && options.isEmpty)
+    }
+  }
+
+  struct Recommendation: Decodable, Equatable {
+    var option: String? = nil
+    var label: String? = nil
+    var why: String? = nil
+    var unknown: Bool = true
+
+    enum CodingKeys: String, CodingKey { case option, label, why, unknown }
+    init(option: String? = nil, label: String? = nil, why: String? = nil, unknown: Bool = true) {
+      self.option = option
+      self.label = label
+      self.why = why
+      self.unknown = unknown
+    }
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      option = FleetDecisionView.text(c, .option)
+      label = FleetDecisionView.text(c, .label)
+      why = FleetDecisionView.text(c, .why)
+      unknown = (try? c.decodeIfPresent(Bool.self, forKey: .unknown)) ?? (option == nil && label == nil && why == nil)
+    }
+  }
+
+  struct Evidence: Decodable, Equatable {
+    let label: String
+    let url: String
+
+    enum CodingKeys: String, CodingKey { case label, url }
+    init(label: String, url: String) {
+      self.label = label
+      self.url = url
+    }
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      guard let url = FleetDecisionView.text(c, .url) else {
+        throw DecodingError.dataCorruptedError(forKey: .url, in: c, debugDescription: "evidence with no url")
+      }
+      self.url = url
+      label = FleetDecisionView.text(c, .label) ?? url
+    }
+
+    /// Only web links open from a card.
+    var link: URL? {
+      guard let parsed = URL(string: url), let scheme = parsed.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+        return nil
+      }
+      return parsed
+    }
+  }
+
+  var version: Int = 1
+  var goal = Goal()
+  var status = Status()
+  var decision = Decision()
+  var recommendation = Recommendation()
+  var unknowns: [String] = []
+  var evidence: [Evidence] = []
+
+  enum CodingKeys: String, CodingKey { case version, goal, status, decision, recommendation, unknowns, evidence }
+
+  init(goal: Goal = Goal(), status: Status = Status(), decision: Decision = Decision(),
+       recommendation: Recommendation = Recommendation(), unknowns: [String] = [], evidence: [Evidence] = []) {
+    self.goal = goal
+    self.status = status
+    self.decision = decision
+    self.recommendation = recommendation
+    self.unknowns = unknowns
+    self.evidence = evidence
+  }
+
+  /// A part this build cannot read is an unknown part, never a lost card.
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    version = (try? c.decodeIfPresent(Int.self, forKey: .version)) ?? 1
+    goal = ((try? c.decodeIfPresent(Goal.self, forKey: .goal)) ?? nil) ?? Goal()
+    status = ((try? c.decodeIfPresent(Status.self, forKey: .status)) ?? nil) ?? Status()
+    decision = ((try? c.decodeIfPresent(Decision.self, forKey: .decision)) ?? nil) ?? Decision()
+    recommendation = ((try? c.decodeIfPresent(Recommendation.self, forKey: .recommendation)) ?? nil) ?? Recommendation()
+    unknowns = Self.strings(c, .unknowns)
+    evidence = ((try? c.decodeIfPresent([Lossy<Evidence>].self, forKey: .evidence)) ?? []).compactMap(\.value)
+  }
+
+  /// A trimmed, non-empty string, else nil.
+  fileprivate static func text<K: CodingKey>(_ c: KeyedDecodingContainer<K>, _ key: K) -> String? {
+    guard let raw = (try? c.decodeIfPresent(String.self, forKey: key)) ?? nil else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+  }
+
+  /// The readable, non-empty strings of an array; anything else is skipped.
+  fileprivate static func strings<K: CodingKey>(_ c: KeyedDecodingContainer<K>, _ key: K) -> [String] {
+    ((try? c.decodeIfPresent([Lossy<String>].self, forKey: key)) ?? [])
+      .compactMap { $0.value?.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
   }
 }
 
 struct FleetDelivery: Decodable, Equatable {
   let status: String?
   let detail: String?
+  /// What became of an answer or reply, from the hub: delivered, queued,
+  /// ambiguous (may have landed, not confirmed, never re-sent) or refused.
+  let outcome: String?
 
-  enum CodingKeys: String, CodingKey { case status, detail }
+  enum CodingKeys: String, CodingKey { case status, detail, outcome }
 
-  init(status: String?, detail: String?) {
+  init(status: String?, detail: String?, outcome: String? = nil) {
     self.status = status
     self.detail = detail
+    self.outcome = outcome
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     status = try? c.decodeIfPresent(String.self, forKey: .status)
     detail = try? c.decodeIfPresent(String.self, forKey: .detail)
+    outcome = try? c.decodeIfPresent(String.self, forKey: .outcome)
+  }
+
+  /// The line for a hub-stated outcome, or nil (an older hub: status decides).
+  var outcomeNote: FleetNote? {
+    let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let shown = trimmed.isEmpty ? nil : String(trimmed.prefix(300))
+    switch outcome {
+    case "delivered": return FleetNote(text: "Sent to the agent.", isError: false)
+    // The hub says why it waits (a running turn, the Mac unable to type).
+    case "queued": return FleetNote(text: shown ?? "Queued. It goes to the agent as soon as it can take it.", isError: false)
+    case "ambiguous":
+      return FleetNote(text: "May have reached the agent; not confirmed yet. Not sent again: check the chat before answering again.", isError: true)
+    case "refused": return FleetNote(text: "Not sent: \(shown ?? "refused")", isError: true)
+    default: return nil
+    }
   }
 }
 

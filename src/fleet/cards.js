@@ -4,6 +4,8 @@
 // so Android, push extensions, and older clients stay 100% compatible.
 
 import { clampTailLines, clampText, clampTextLines, parsePaseoThreadKey, parsePrRef, redactSecrets } from "./contracts.js";
+import { buildDecisionView, alignActionsWithDecisionView, cleanSuggestedReplies, cleanDecisionProse } from "./decision-view.js";
+import { questionItemsFor, withItemState, mainDecisionItem, GROUP_OPTION_RE } from "./decision-items.js";
 import { asksToMergePr } from "./policy.js";
 import { buildDecisionContext, groupItemName, isGenericAsk, renderDecisionContext, shouldHoldForContext } from "./decision-context.js";
 import { buildProgressivePreferenceCards, isSuppressedByQuietCadence, normalizePreferences, SAFE_SLICES } from "./preferences.js";
@@ -909,6 +911,23 @@ function enrichBriefWithDecisionContext(brief, ctx) {
   return brief;
 }
 
+// Every string in an owner-facing structure, redacted (decision context
+// fields come from transcripts too).
+function redactStringsInPlace(value) {
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      if (typeof value[i] === "string") value[i] = redactSecrets(value[i]);
+      else redactStringsInPlace(value[i]);
+    }
+  } else if (value && typeof value === "object") {
+    for (const [k, v] of Object.entries(value)) {
+      if (typeof v === "string") value[k] = redactSecrets(v);
+      else redactStringsInPlace(v);
+    }
+  }
+  return value;
+}
+
 export function buildSupervisorCard(
   question,
   { rowsByKey = new Map(), threadsByKey = new Map(), prsByKey = new Map(), actions = [], prefs = normalizePreferences(null), blockingResolver = null, activeGoalResolver = null, now = Date.now() } = {}
@@ -1135,6 +1154,80 @@ export function buildSupervisorCard(
     suggestedReplies = buildSuggestedReplies(question, { kind, canReply, recommendation });
   }
   const heldForContext = shouldHoldForContext(question, decisionContext, Number(now) || Date.now());
+  // The Needs You contract (goal, status, decision, recommendation), with
+  // actions and replies made consistent with it for every client.
+  const decisionView = buildDecisionView({
+    ctx: decisionContext,
+    options: Array.isArray(question.options) ? question.options : [],
+    recommendation: decisionContext.recommendation || recommendation,
+    prContext,
+    prRef,
+    // Redacted like every other owner-facing field: transcript text never
+    // reaches the decision view with credentials in it.
+    // Oldest to newest (saved snapshot, ask, live message), so newer facts
+    // win. A grouped question is not about any one member: no member's
+    // transcript is used, as for its decision context.
+    agentTexts: groupedQuestion ? [] : [snap?.agentSummary, question.askContext, thread?.lastAgentFull].filter((t) => typeof t === "string").map((t) => redactSecrets(t)),
+    itemName: decisionContext.itemName ?? sessionTitle
+  });
+  redactStringsInPlace(decisionView);
+  let aligned = alignActionsWithDecisionView(decisionView, { primaryAction, secondaryAction, extraActions });
+
+  // An ask carrying several independent questions is shown as those
+  // questions (each with choices or free text, recommendation and what it
+  // unblocks), answered one at a time in a walkthrough. A blanket "Answer all
+  // questions" / "Approve recommended choices" is never an answer.
+  const itemsEligible = !groupedQuestion && ["agent-ask", "stuck"].includes(String(question.kind ?? ""));
+  // Questions saved with the ask (once answering started) win over a
+  // re-parse of excerpts that may no longer hold the whole list.
+  const savedDefs = Array.isArray(question.meta?.questionItemDefs) && question.meta.questionItemDefs.length >= 2
+    ? question.meta.questionItemDefs
+    : null;
+  const parsedItems = savedDefs ?? (itemsEligible
+    ? questionItemsFor([thread?.lastAgentFull, snap?.agentSummary, question.askContext, question.body]
+      .filter((t) => typeof t === "string").map((t) => redactSecrets(t)))
+    : []);
+  let questionItems = null;
+  if (itemsEligible && parsedItems.length >= 2) {
+    const main = savedDefs ? null : mainDecisionItem(decisionContext, parsedItems);
+    const totalQuestions = savedDefs ? (question.meta?.questionItemsTotal ?? null) : (parsedItems.truncated ?? null);
+    const { items, summary } = withItemState(main ? [main, ...parsedItems] : parsedItems, question.meta?.itemAnswers ?? {}, { totalQuestions: totalQuestions ? totalQuestions + (main ? 1 : 0) : null });
+    redactStringsInPlace(items);
+    questionItems = { items, summary };
+    const review = { op: "review_items", label: `Review ${summary.open || summary.total} question${(summary.open || summary.total) === 1 ? "" : "s"}`, value: question.id, destructive: false };
+    const later = { op: "defer", label: "Later", value: "dismiss", destructive: false };
+    aligned = { primaryAction: review, secondaryAction: later, extraActions: [] };
+    suggestedReplies = [];
+    decisionView.decision = {
+      question: summary.truncated
+        ? `${summary.totalQuestions} separate questions need your answers; the first ${summary.total} are here. Answer them one at a time, then reply in the chat for the rest.`
+        : `${summary.total} separate questions need your answers${main ? ", starting with the agent's main decision" : ""}. Answer them one at a time; any you skip stay open.`,
+      options: [],
+      unknown: false
+    };
+    // Recommendations belong to each question; a card-level "approve the
+    // recommended choices" is never an option or an answer.
+    const recText = decisionView.recommendation?.why ?? "";
+    const bulk = !recText || GROUP_OPTION_RE.test(recText) || /recommend(?:ed|ations?)\s+(?:choices|options)|where\s+stated|approve\s+(?:all|the)/i.test(recText);
+    decisionView.recommendation = {
+      option: null,
+      label: null,
+      why: bulk ? "Each question shows the agent's recommendation where it gave one. Nothing is approved in bulk." : recText,
+      unknown: false
+    };
+    decisionView.unknowns = (decisionView.unknowns ?? []).filter((u) => !/^(?:Decision|Consequences|Recommendation):/.test(u));
+  }
+  const cardOptions = Array.isArray(question.options)
+    ? question.options.filter((o) => !(questionItems && GROUP_OPTION_RE.test(String(o))))
+    : [];
+  suggestedReplies = cleanSuggestedReplies(suggestedReplies, decisionView);
+  for (const field of ["context", "goal", "whatChanged", "whereItStands", "currentState", "decision", "details", "verified", "blocked"]) {
+    if (typeof brief[field] === "string" && brief[field]) brief[field] = cleanDecisionProse(brief[field], { max: field === "details" ? 2400 : 1100, keepLines: true }) ?? brief[field];
+  }
+  if (recommendation) recommendation = cleanDecisionProse(recommendation, { max: 240 }) ?? recommendation;
+  // Boilerplate that would steer the owner to an admin bypass is not shown
+  // as the recommendation.
+  if (decisionView.recommendation.unknown && decisionView.decision.options.some((o) => o.adminBypass)) recommendation = null;
 
   return {
     id: question.id,
@@ -1144,12 +1237,16 @@ export function buildSupervisorCard(
     rank,
     headline,
     ...ownerDecision,
+    // The decision's default action is the aligned (recommended) one.
+    ...(aligned.primaryAction && ownerDecision.decisionAction ? { decisionAction: buildOwnerDecision(question, { kind, primaryAction: aligned.primaryAction }).decisionAction } : {}),
     // Held for context, or Supervisor delivery recovery ("N stopped. Nudges
     // can't get through"): neither waits on the owner, so no Done is needed.
     ...(heldForContext || (question.kind === "deliver" && decisionContext.askType === "session_error") ? { needsYou: false } : {}),
     askType: decisionContext.askType,
     contextStatus: decisionContext.complete ? "complete" : (heldForContext ? "requested" : "incomplete"),
     decisionContext: { ...decisionContext, text: renderDecisionContext(decisionContext, { markdown: true }) },
+    decisionView,
+    ...(questionItems ? { questionItems: questionItems.items, questionItemsSummary: questionItems.summary } : {}),
     sessionTitle,
     // A reply that never reached the agent says so first, so the owner does
     // not re-answer blind (an unconfirmed one may already have landed).
@@ -1179,10 +1276,10 @@ export function buildSupervisorCard(
     noticedAt: question.askedAt ?? question.createdAt ?? null,
     answerIn: question.answerIn ?? "here",
     risky: Boolean(question.risky),
-    options: Array.isArray(question.options) ? [...question.options] : [],
-    primaryAction,
-    secondaryAction,
-    extraActions,
+    options: cardOptions,
+    primaryAction: aligned.primaryAction,
+    secondaryAction: aligned.secondaryAction,
+    extraActions: aligned.extraActions,
     timeline: buildTimeline(question, row, actions, prMeta),
     resources: buildResources(question, row, prRef, { openChat, sessionTitle, prUrlOverride: prUrl }),
     openChat,
@@ -1599,7 +1696,7 @@ export function computeBlockingImpact({
 
 export function buildSupervisorDeck(
   state,
-  { preferences = null, now = Date.now(), threadsByKey = new Map(), prsByKey = new Map(), knownRows = new Map(), blockingResolver = null, projectAliases = null, activeGoalResolver = null } = {}
+  { preferences = null, now = Date.now(), threadsByKey = new Map(), prsByKey = new Map(), knownRows = new Map(), blockingResolver = null, projectAliases = null, activeGoalResolver = null, onCardError = null } = {}
 ) {
   const prefs = normalizePreferences(preferences ?? state?.preferences);
   const snapshot = state?.snapshot ?? null;
@@ -1612,7 +1709,17 @@ export function buildSupervisorDeck(
 
   const allQuestionCards = questions
     .filter((q) => isQuestionLiveForDeck(q, q.threadKey ? rowsByKey.get(q.threadKey) : null, prefs))
-    .map((q) => buildSupervisorCard(q, { rowsByKey, threadsByKey, prsByKey, actions, prefs, blockingResolver, activeGoalResolver, now }))
+    // One card that cannot be built is left out (onCardError hears why);
+    // it never takes the whole deck, and the state route, down with it.
+    .flatMap((q) => {
+      try {
+        return [buildSupervisorCard(q, { rowsByKey, threadsByKey, prsByKey, actions, prefs, blockingResolver, activeGoalResolver, now })];
+      } catch (error) {
+        if (!onCardError) throw error;
+        onCardError(q, error);
+        return [];
+      }
+    })
     .sort((a, b) => a.rank - b.rank || String(b.noticedAt ?? "").localeCompare(String(a.noticedAt ?? "")));
   const questionCards = allQuestionCards.filter((card) => card.needsYou !== false);
 

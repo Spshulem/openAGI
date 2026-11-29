@@ -4,6 +4,7 @@
 // Ordinary writes retain disk errors in lastWriteError. Mode changes throw
 // and roll back on failure: an unsaved Auto choice must never be acknowledged.
 
+import { ownerAnswerText, questionItemsFor } from "./decision-items.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -102,6 +103,9 @@ function emptyState() {
     lastOwnerAckAt: null,
     surfacedDecisions: {},
     providerFailovers: {},
+    failoverIntents: {},
+    failoverHoldRounds: {},
+    continuationBudgets: {},
     contextRequestLog: {}
   };
 }
@@ -588,6 +592,16 @@ export class FleetStore {
       // Asked again at a new head: the ask stands at that head.
       if (head) existing.askedHead = head;
       keepReviewWording(existing, fields);
+      // A rescan refreshes scan metadata but never the owner's progress on a
+      // multi-question ask.
+      if (existing.meta?.itemAnswers) {
+        fields.meta = {
+          ...(fields.meta ?? {}),
+          itemAnswers: existing.meta.itemAnswers,
+          ...(existing.meta.questionItemDefs ? { questionItemDefs: existing.meta.questionItemDefs } : {}),
+          ...(existing.meta.questionItemsTotal ? { questionItemsTotal: existing.meta.questionItemsTotal } : {})
+        };
+      }
       const changed = Object.keys(fields).some((name) => JSON.stringify(existing[name]) !== JSON.stringify(fields[name]));
       if (changed) {
         Object.assign(existing, fields, { updatedAt: iso(now) });
@@ -749,6 +763,18 @@ export class FleetStore {
     return live ? { ...live } : reopened;
   }
 
+  // An open card whose answer did not reach the agent says so (the same
+  // note a reopened one carries): refused, or sent with no confirmation.
+  // A new answer clears it (answerQuestion).
+  noteQuestionDelivery(id, note) {
+    const question = this._findQuestion(id);
+    if (!question || question.status !== "open" || !note) return null;
+    question.deliveryNote = clampText(note, 240);
+    question.deliveryNoteAt = iso(this.now());
+    this._save();
+    return { ...question };
+  }
+
   reopenQuestion(id, undeliveredKeys = [], { answer = null, asked = false } = {}) {
     const question = this._findQuestion(id);
     if (!question || !["open", "answered"].includes(question.status)) return null;
@@ -859,6 +885,49 @@ export class FleetStore {
 
   // Records how the notifier reached the owner so a later tick neither
   // re-posts the outreach item nor re-pushes the phone.
+  // Per-question answer state for an ask with several questions:
+  // { itemId: { status, answer, at, detail } }. Unanswered items stay open.
+  recordQuestionItemAnswers(id, updates = {}, { now = this.now(), defs = null, total = null } = {}) {
+    const question = this._findQuestion(id);
+    if (!question || question.status !== "open") return null;
+    const at = iso(toMs(now, this.now()));
+    const meta = question.meta && typeof question.meta === "object" ? question.meta : {};
+    const current = meta.itemAnswers && typeof meta.itemAnswers === "object" ? { ...meta.itemAnswers } : {};
+    for (const [itemId, update] of Object.entries(updates ?? {})) {
+      if (typeof itemId !== "string" || !itemId || itemId.length > 80 || !update || typeof update !== "object") continue;
+      current[itemId] = {
+        status: String(update.status ?? "unanswered").slice(0, 20),
+        // As typed (line breaks and indentation kept), so a retry sends the
+        // same answer.
+        answer: typeof update.answer === "string" ? ownerAnswerText(update.answer, 1200) : (current[itemId]?.answer ?? null),
+        at,
+        detail: typeof update.detail === "string" ? clampText(update.detail, 240) : null,
+        ...(typeof update.handoffKey === "string" ? { handoffKey: update.handoffKey.slice(0, 160) } : {}),
+        ...(update.background === true ? { background: true } : {}),
+        // Confirmed non-deliveries so far: a retry after one is a new attempt.
+        attempts: (Number(current[itemId]?.attempts) || 0) + (update.status === "failed" ? 1 : 0)
+      };
+    }
+    // The questions themselves are kept with the ask once answering starts:
+    // the agent's full message may later be gone from the excerpts.
+    const keepDefs = Array.isArray(meta.questionItemDefs) && meta.questionItemDefs.length >= 2
+      ? meta.questionItemDefs
+      : (Array.isArray(defs) && defs.length >= 2 ? defs.slice(0, 25) : null);
+    const keepTotal = Number.isFinite(meta.questionItemsTotal) ? meta.questionItemsTotal : (Number.isFinite(total) && total > 0 ? total : null);
+    question.meta = { ...meta, itemAnswers: current, ...(keepDefs ? { questionItemDefs: keepDefs } : {}), ...(keepTotal ? { questionItemsTotal: keepTotal } : {}) };
+    this._save();
+    return { ...question };
+  }
+
+  // Answers composed for a multi-question ask are never owner precedents.
+  markQuestionNoPrecedent(id) {
+    const question = this._findQuestion(id);
+    if (!question) return null;
+    question.noPrecedent = true;
+    this._save();
+    return { ...question };
+  }
+
   markQuestionNotified(id, { outreachId, pushedAt } = {}) {
     const question = this._findQuestion(id);
     if (!question) return null;
@@ -1375,6 +1444,22 @@ export class FleetStore {
       supersededAt: iso(now), updatedAt: iso(now), lastAskedAt: iso(now), scanAskedAt: iso(now), ...(head ? { askedHead: head } : {}),
       ...(restated ? {} : { liveSince: iso(now), expiresAt: iso(now + QUESTION_TTL_MS), pushedAt: null })
     });
+    // A genuinely different ask doesn't inherit the old one's questions and
+    // answers; they stay only when it asks the same numbered questions.
+    if (!restated && older.meta && (older.meta.itemAnswers || older.meta.questionItemDefs)) {
+      const savedIds = (older.meta.questionItemDefs ?? []).map((d) => d?.itemId).filter((id) => typeof id === "string" && !id.startsWith("main-"));
+      const newIds = new Set(questionItemsFor([fields.body, origin?.askContext, contextSnapshot?.agentSummary].filter((t) => typeof t === "string")).map((i) => i.itemId));
+      const sameQuestions = savedIds.length >= 2 && savedIds.every((id) => newIds.has(id));
+      if (!sameQuestions) {
+        const { itemAnswers: _a, questionItemDefs: _d, questionItemsTotal: _t, ...rest } = older.meta;
+        older.meta = rest;
+        // The old ask's agent summary describes the old ask: it must not
+        // rebuild the old questions on the new one.
+        if (older.contextSnapshot && older.contextSnapshot.agentSummary && !contextSnapshot?.agentSummary) {
+          older.contextSnapshot = { ...older.contextSnapshot, agentSummary: null };
+        }
+      }
+    }
     this._save();
     return { ...older, superseded: true };
   }
@@ -1578,6 +1663,9 @@ export class FleetStore {
         ? normalizeSurfacedDecisions(raw.surfacedDecisions, this.now())
         : seedSurfacedDecisionsFromExisting(raw.questions, raw.supervisorChatNotices, this.now()),
       providerFailovers: isObject(raw.providerFailovers) ? raw.providerFailovers : {},
+      failoverIntents: isObject(raw.failoverIntents) ? raw.failoverIntents : {},
+      failoverHoldRounds: isObject(raw.failoverHoldRounds) ? raw.failoverHoldRounds : {},
+      continuationBudgets: isObject(raw.continuationBudgets) ? raw.continuationBudgets : {},
       contextRequestLog: isObject(raw.contextRequestLog) ? raw.contextRequestLog : {}
     };
   }
@@ -1818,7 +1906,10 @@ export class FleetStore {
     return resolvedKeys;
   }
 
-  enqueueOwnerMessage({ threadKey, message, images = null, goalId = null, ownerChoice = null, source = "owner-message", idempotencyKey = null, questionId = null, questionAnswer = null } = {}) {
+  enqueueOwnerMessage({ threadKey, message, images = null, goalId = null, ownerChoice = null, source = "owner-message", idempotencyKey = null, questionId = null, questionAnswer = null, questionItemIds = null } = {}) {
+    // Items of a multi-question ask this message answers: settled to
+    // delivered or failed when the queued message is (see settleQuestionItems).
+    const itemIds = Array.isArray(questionItemIds) && questionItemIds.length ? questionItemIds.map((i) => String(i).slice(0, 80)).slice(0, 25) : null;
     const cleanKey = String(threadKey ?? "").trim();
     const cleanMsg = String(message ?? "").trim();
     // Preserve full owner directives (ActiveWork follow-ups can reach 6,000+
@@ -1848,7 +1939,7 @@ export class FleetStore {
       // The same words to the same chat from another card: one message, but
       // every card it answers stays linked, so each comes back if it fails.
       if (questionId) {
-        const link = { questionId: String(questionId).slice(0, 80), questionAnswer: clampText(questionAnswer ?? cleanMsg, this.limits.bodyMax) };
+        const link = { questionId: String(questionId).slice(0, 80), questionAnswer: clampText(questionAnswer ?? cleanMsg, this.limits.bodyMax), ...(itemIds ? { itemIds } : {}) };
         const links = questionLinksOf(existing);
         if (!links.some((l) => l.questionId === link.questionId)) {
           existing.questionLinks = [...links, link].slice(-20);
@@ -1876,7 +1967,7 @@ export class FleetStore {
       // The owner's card this message answers: if it never reaches the agent,
       // the card is put back instead of staying closed as answered.
       ...(questionId ? (() => {
-        const link = { questionId: String(questionId).slice(0, 80), questionAnswer: clampText(questionAnswer ?? cleanMsg, this.limits.bodyMax) };
+        const link = { questionId: String(questionId).slice(0, 80), questionAnswer: clampText(questionAnswer ?? cleanMsg, this.limits.bodyMax), ...(itemIds ? { itemIds } : {}) };
         return { questionId: link.questionId, questionAnswer: link.questionAnswer, questionLinks: [link] };
       })() : {}),
       ...(ownerChoice != null ? { ownerChoice: String(ownerChoice).slice(0, 200) } : {}),
@@ -2083,6 +2174,138 @@ export class FleetStore {
   providerFailoverFor(oldKey) {
     const entry = this.state.providerFailovers?.[String(oldKey ?? "")];
     return entry && isObject(entry) ? { ...entry } : null;
+  }
+
+  // Every session whose work moved, directly or through a chain, to this
+  // one. None of them may be adopted as its continuation: that would link
+  // A -> B and B -> A with no working session left.
+  failoverAncestors(key) {
+    const target = String(key ?? "");
+    const links = Object.entries(this.state.providerFailovers ?? {});
+    const found = new Set();
+    const queue = [target];
+    while (queue.length) {
+      const next = queue.shift();
+      for (const [oldKey, entry] of links) {
+        if (entry?.newKey === next && !found.has(oldKey) && oldKey !== target) {
+          found.add(oldKey);
+          queue.push(oldKey);
+        }
+      }
+    }
+    return found;
+  }
+
+  // A continuation create that was started for a failed session. Written
+  // before Paseo is asked to create it and cleared once the answer is known,
+  // so a create whose outcome never came back (a timeout, a crash, a
+  // restart mid-call) is "pending" on the next attempt: unconfirmed, never
+  // a reason to create another. "owner-approved" is the owner's go-ahead
+  // to create one despite an ambiguous lookup.
+  failoverIntent(oldKey) {
+    const entry = this.state.failoverIntents?.[String(oldKey ?? "")];
+    return entry && isObject(entry) ? { ...entry } : null;
+  }
+
+  setFailoverIntent(oldKey, { status = "pending", detail = null } = {}) {
+    const key = String(oldKey ?? "").trim();
+    if (!key || !["pending", "owner-approved"].includes(status)) return null;
+    this.state.failoverIntents ??= {};
+    const entry = { status, at: iso(this.now()), ...(detail ? { detail: clampText(detail, 200) } : {}) };
+    this.state.failoverIntents[key] = entry;
+    const keys = Object.keys(this.state.failoverIntents);
+    if (keys.length > 300) delete this.state.failoverIntents[keys[0]];
+    this._save();
+    return { ...entry };
+  }
+
+  clearFailoverIntent(oldKey) {
+    const key = String(oldKey ?? "");
+    if (!this.state.failoverIntents?.[key]) return false;
+    delete this.state.failoverIntents[key];
+    this._save();
+    return true;
+  }
+
+  // Which "provider failover held" question a source is on. It moves on
+  // each time the owner answers one, so a later hold (an approved create
+  // that also went unconfirmed, a hold after a mute) asks again instead of
+  // being suppressed as the answered one.
+  failoverHoldRound(oldKey) {
+    return Number(this.state.failoverHoldRounds?.[String(oldKey ?? "")]) || 0;
+  }
+
+  bumpFailoverHoldRound(oldKey) {
+    const key = String(oldKey ?? "").trim();
+    if (!key) return 0;
+    this.state.failoverHoldRounds ??= {};
+    const next = (Number(this.state.failoverHoldRounds[key]) || 0) + 1;
+    delete this.state.failoverHoldRounds[key];
+    this.state.failoverHoldRounds[key] = next;
+    const keys = Object.keys(this.state.failoverHoldRounds);
+    if (keys.length > 300) delete this.state.failoverHoldRounds[keys[0]];
+    this._save();
+    return next;
+  }
+
+  // How often one automatic message (a goal continuation, a precedent
+  // directive: key = thread|playbook-or-goal|messageHash) was sent while the
+  // evidence it is about stayed the same. Separate from the nudge ledger's
+  // attemptsWithoutProgress, which any other playbook's send resets, and
+  // from its 20-entry nudge ring. A new evidenceKey starts a new count.
+  continuationBudget(key) {
+    const entry = this.state.continuationBudgets?.[String(key ?? "")];
+    return entry && isObject(entry) ? structuredClone(entry) : null;
+  }
+
+  noteContinuationSent(key, { evidenceKey, evidence = null, threadKey = null } = {}) {
+    const cleanKey = String(key ?? "").trim();
+    if (!cleanKey || !evidenceKey) return null;
+    this.state.continuationBudgets ??= {};
+    const prev = this.state.continuationBudgets[cleanKey];
+    const same = isObject(prev) && prev.evidenceKey === evidenceKey;
+    const nowIso = iso(this.now());
+    const entry = {
+      threadKey: threadKey ?? prev?.threadKey ?? null,
+      evidenceKey: String(evidenceKey),
+      ...(isObject(evidence) ? { evidence: structuredClone(evidence) } : (isObject(prev?.evidence) && same ? { evidence: prev.evidence } : {})),
+      sends: (same ? Number(prev.sends) || 0 : 0) + 1,
+      round: Number(prev?.round) || 0,
+      firstAt: same ? prev.firstAt ?? nowIso : nowIso,
+      lastAt: nowIso
+    };
+    // Re-inserted last, so the oldest budgets are the ones pruned.
+    delete this.state.continuationBudgets[cleanKey];
+    this.state.continuationBudgets[cleanKey] = entry;
+    const keys = Object.keys(this.state.continuationBudgets);
+    if (keys.length > 500) for (const old of keys.slice(0, keys.length - 500)) delete this.state.continuationBudgets[old];
+    this._save();
+    return structuredClone(entry);
+  }
+
+  // A counted send whose background delivery confirmed it never reached
+  // the agent gives its count back (only while the evidence is the same).
+  refundContinuationSend(key, evidenceKey) {
+    const entry = this.state.continuationBudgets?.[String(key ?? "")];
+    if (!isObject(entry) || entry.evidenceKey !== evidenceKey || !(Number(entry.sends) > 0)) return null;
+    entry.sends = Number(entry.sends) - 1;
+    this._save();
+    return structuredClone(entry);
+  }
+
+  // The owner's "keep going": every budget of this thread starts again, in a
+  // new round (so the next stop asks a new question, not the answered one).
+  resetContinuationBudgets(threadKey) {
+    const key = String(threadKey ?? "");
+    let changed = 0;
+    for (const entry of Object.values(this.state.continuationBudgets ?? {})) {
+      if (!isObject(entry) || entry.threadKey !== key) continue;
+      entry.sends = 0;
+      entry.round = (Number(entry.round) || 0) + 1;
+      changed += 1;
+    }
+    if (changed) this._save();
+    return changed;
   }
 
   _save() {
