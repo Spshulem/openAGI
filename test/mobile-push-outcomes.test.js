@@ -26,10 +26,11 @@ function harness(t, { outcomes = true, previews = "full" } = {}) {
   const supervisor = { getState: () => ({ questions: [], snapshot: { threads: [] } }), getActiveWork: async () => structuredClone(work) };
   const sent = [];
   const fetch = async (url, init) => { sent.push(JSON.parse(init.body)); return { ok: true, status: 200, json: async () => ({ ok: true }) }; };
-  const timers = { setTimeout: () => 0, clearTimeout() {} };
+  const pending = [];
+  const timers = { setTimeout: (fn, ms) => { pending.push({ at: now + ms, fn }); return pending.length; }, clearTimeout() {} };
   const push = new MobilePush({ store, supervisor, relayUrl: "https://relay.test/", fetch, now: () => now, timers, log: () => {} });
   return {
-    store, work, sent, push, key,
+    store, work, sent, push, key, pending,
     set now(v) { now = v; },
     alerts: () => sent.filter((s) => s.type === "alert").map((s) => JSON.parse(openPushEnvelope(key, "alert", s.sealed)))
   };
@@ -92,4 +93,20 @@ test("only verified done items count, newest first", () => {
   const items = verifiedOutcomes([done("a", 1), done("b", 3), { id: "c", state: "done", outcomeVerified: false, verifiedAt: at(4) },
     { id: "d", followThroughState: "done", outcomeVerified: true, verifiedAt: at(2) }, { id: "e", state: "done", outcomeVerified: true }]);
   assert.deepEqual(items.map((i) => i.id), ["b", "d", "a"]);
+});
+
+test("an outcome verified while the read was cached still alerts when the cache runs out", async (t) => {
+  const h = harness(t);
+  h.now = T0 + 10 * 60_000;
+  await h.push.flush();
+  h.work.items = [done("late", 10.2)];
+  h.now = T0 + 10 * 60_000 + 20_000;
+  await h.push.flush();
+  assert.equal(h.alerts().length, 0, "served from the cache: not seen yet");
+  const wake = h.pending.filter((p) => p.at === T0 + 11 * 60_000);
+  assert.equal(wake.length, 1, "a re-read is scheduled for when the cache runs out");
+  h.now = T0 + 11 * 60_000;
+  wake[0].fn();
+  await h.push.flushing;
+  assert.deepEqual(h.alerts().map((a) => a.questionId), ["outcome:late"]);
 });
