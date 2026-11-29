@@ -866,6 +866,7 @@ public actor DaemonClient {
         switch error {
         case let daemon as DaemonError:
             switch daemon {
+            case let .transport(underlying): return connectionProblem(underlying)
             case .unreachableHost: return "OpenAGI's address is not reachable from here"
             case .unauthorized: return "this device is no longer paired"
             default: return "no connection to OpenAGI"
