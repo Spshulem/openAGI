@@ -796,7 +796,7 @@ test("unavailable chat history keeps held handoff waiting until history is known
 // Review fix (#361, Codex P2 round 6): a newer owner instruction arriving while
 // a permission prompt is pending still supersedes an earlier waiting offline
 // handoff, while refusing to send prose into the open permission prompt.
-test("owner cancellation blocked by pending permission still supersedes waiting handoff", async (t) => {
+test("owner cancellation held behind a pending permission still supersedes waiting handoff", async (t) => {
   const f = fixture(t);
   await f.supervisor.tick({ reason: "test" });
   await f.supervisor.sendOwnerMessage(KEY, "Submit old build.", { idempotencyKey: "act_old_perm" });
@@ -806,13 +806,18 @@ test("owner cancellation blocked by pending permission still supersedes waiting 
   f.now.value += MIN;
   await f.supervisor.tick({ reason: "test" });
   const cancel = await f.supervisor.sendOwnerMessage(KEY, "Cancel that — do not submit.");
-  assert.equal(cancel.delivery.status, "blocked");
+  // The cancellation is held behind the prompt (never its answer), not dropped.
+  assert.equal(cancel.delivery.status, "queued");
   assert.equal(cancel.delivery.permissionRequired, true);
   assert.equal(f.supervisor.handoffs.get("act_old_perm").status, "superseded");
-  // Clearing the permission prompt must NOT send the superseded handoff.
+  const before = sends(f.delivered).length;
+  // Clearing the permission prompt must NOT send the superseded handoff;
+  // the held cancellation is what goes out.
   delete f.list[0].meta.pendingPermission;
   f.now.value += 2 * MIN;
   await f.supervisor.tick({ reason: "test" });
   assert.equal(f.supervisor.handoffs.get("act_old_perm").status, "superseded");
-  assert.equal(sends(f.delivered).length, 1, "superseded handoff never sends after permission clears");
+  const after = sends(f.delivered).slice(before);
+  assert.equal(after.some((d) => /Submit old build/.test(String(d.message ?? d.text ?? ""))), false, "superseded handoff never sends after permission clears");
+  assert.equal(after.filter((d) => /Cancel that/.test(String(d.message ?? d.text ?? ""))).length, 1, "the held cancellation is delivered once");
 });
