@@ -110,6 +110,18 @@ export function staleReason(state, cardId, expected = null) {
   return null;
 }
 
+/// A card-act result that is known not to have acted: refused, or blocked
+/// with nothing sent. An error whose effect is unknown, or an ambiguous or
+/// queued delivery, may have acted and is never in this set.
+export function definitelyNotActed(result) {
+  if (!result || typeof result !== "object") return false;
+  const outcome = result.outcome ?? result.delivery?.outcome ?? null;
+  if (outcome === "ambiguous" || outcome === "queued" || outcome === "delivered") return false;
+  if (outcome === "refused") return true;
+  if (result.kind === "error") return false;
+  return result.ok === false && ["blocked", "unsupported", "owner_required", "refused"].includes(String(result.status ?? ""));
+}
+
 /// Remembers each keyed card action and its outcome on disk, so a retry
 /// after a hub restart is still one action.
 export class ActIdempotency {
@@ -168,9 +180,10 @@ export class ActIdempotency {
     this.running.set(key, { fingerprint, promise });
     try {
       const response = await promise;
-      // Only answers the hub gave are kept: a refusal before acting (stale,
-      // bad input) may be retried with the same key once fixed.
-      if (response && response.status === 200) {
+      // Kept: what acted, or may have. Not kept: a refusal before acting
+      // (stale, bad input) or a result known not to have acted (refused,
+      // blocked before anything was sent), so the same key can try again.
+      if (response && response.status === 200 && !definitelyNotActed(response.body?.result)) {
         const { state: _state, ...body } = response.body ?? {};
         this.entries.set(key, { key, fingerprint, at: new Date(this.now()).toISOString(), status: response.status, body });
         this.prune();

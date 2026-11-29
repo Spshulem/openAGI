@@ -172,7 +172,7 @@ test("catch-up lists verified outcomes, Supervisor actions and new decisions, an
   const first = buildCatchUp({ state: h.state, activeWork: h.state.activeWork, seen: null, now: NOW });
   assert.deepEqual(first.outcomes.map((o) => o.id), ["aw_done"], "only verified finished outcomes, recent");
   assert.equal(first.outcomes[0].evidence.ref, "fixture/repo#9");
-  assert.deepEqual(first.actions.map((a) => a.id), ["fa_4", "fa_1"], "own actions only: no reviews, no owner actions, nothing stale");
+  assert.deepEqual(first.actions.map((a) => a.id), ["fa_1", "fa_4"], "own actions only, oldest first: no reviews, no owner actions, nothing stale");
   assert.deepEqual(first.decisions.map((d) => d.cardId).sort(), ["fq_items", "fq_merge"]);
   assert.equal(first.decisions.find((d) => d.cardId === "fq_items").openItems, 1);
   assert.match(first.summary, /1 verified finished · 2 handled by Supervisor · 2 decisions need you/);
@@ -283,4 +283,47 @@ test("on a main, the decision guard is checked by the fleet computer, which owns
   assert.equal(res.body.sent, false);
   assert.deepEqual(forwarded.at(-1).expected, { revision: shown.revision }, "the guard went to the computer");
   assert.equal(computer.sent.length, 0, "nothing ran on the fleet computer");
+});
+
+test("an action refused before anything was sent can be retried with the same key", async (t) => {
+  const h = harness(t);
+  let refuse = true;
+  const real = h.supervisor.actCard;
+  h.supervisor.actCard = async (cardId, input) => {
+    if (refuse) return { ok: false, kind: "reply", status: "blocked", outcome: "refused", detail: "Fleet computer unreachable; nothing was sent." };
+    return real(cardId, input);
+  };
+  const body = { op: "primary", idempotencyKey: "watch-act-refused-0001" };
+  const first = await h.call("POST", "/fleet/api/cards/fq_merge/act", body);
+  assert.equal(first.status, 200);
+  assert.equal(first.body.result.outcome, "refused");
+  refuse = false;
+  const again = await h.call("POST", "/fleet/api/cards/fq_merge/act", body);
+  assert.notEqual(again.body.duplicate, true, "a refusal is not replayed");
+  assert.equal(again.body.result.status, "sent");
+  assert.equal(h.sent.length, 1);
+  // An error whose effect is unknown is kept: never run twice.
+  h.supervisor.actCard = async () => ({ ok: false, kind: "error", status: "blocked", detail: "It may or may not have taken effect." });
+  const unsure = { op: "primary", idempotencyKey: "watch-act-unsure-0001" };
+  await h.call("POST", "/fleet/api/cards/fq_items/act", unsure);
+  assert.equal((await h.call("POST", "/fleet/api/cards/fq_items/act", unsure)).body.duplicate, true);
+});
+
+test("more outcomes and actions than one look shows are paged, never skipped", () => {
+  const activeWork = Array.from({ length: 13 }, (_, i) => ({ id: `aw_${i}`, goal: `Goal ${i}`, state: "done", outcomeVerified: true, verifiedAt: iso(60 - i) }));
+  const actions = Array.from({ length: 12 }, (_, i) => ({ id: `fa_${i}`, playbook: "resume", status: "done", detail: `Resumed ${i}`, at: iso(50 - i) }));
+  const cursor = new CatchUpCursor();
+  const look = (n) => buildCatchUp({ state: { cards: [], questions: [], actions }, activeWork, seen: cursor.read(), now: NOW + n * 60_000 });
+  const first = look(0);
+  assert.deepEqual(first.outcomes.map((o) => o.id), Array.from({ length: 10 }, (_, i) => `aw_${i}`), "oldest unseen first");
+  assert.equal(first.moreOutcomes, 3);
+  assert.equal(first.moreActions, 2);
+  cursor.markSeen(first.seenToken);
+  const second = look(1);
+  assert.deepEqual(second.outcomes.map((o) => o.id), ["aw_10", "aw_11", "aw_12"]);
+  assert.deepEqual(second.actions.map((a) => a.id), ["fa_10", "fa_11"]);
+  assert.equal(second.moreOutcomes, 0);
+  cursor.markSeen(second.seenToken);
+  const third = look(2);
+  assert.equal(third.outcomes.length + third.actions.length, 0, "nothing repeated");
 });

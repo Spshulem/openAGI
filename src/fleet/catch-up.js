@@ -92,18 +92,28 @@ function decisionOf(card, question) {
 export function buildCatchUp({ state = null, activeWork = [], seen = null, now = Date.now() } = {}) {
   const since = toMs(seen?.at);
   const floor = since ?? (now - FIRST_LOOK_MS);
+  // Outcomes and actions each keep their own cursor: when more happened
+  // than one look shows, the oldest unseen come first and the cursor stops
+  // at the last one shown, so the rest come next time. Nothing is skipped.
+  const outcomesFloor = toMs(seen?.outcomesAt) ?? floor;
+  const actionsFloor = toMs(seen?.actionsAt) ?? floor;
   const revisions = seen?.revisions && typeof seen.revisions === "object" ? seen.revisions : {};
   const questions = new Map((Array.isArray(state?.questions) ? state.questions : []).filter((q) => q?.id).map((q) => [q.id, q]));
   const open = (Array.isArray(state?.cards) ? state.cards : [])
     .filter((c) => c && c.id && c.needsYou !== false && c.kind !== "preference" && c.kind !== "completed");
   const all = open.map((c) => decisionOf(c, questions.get(c.questionId ?? c.id) ?? null));
   const changed = all.filter((d) => revisions[d.cardId] !== d.revision);
-  const outcomes = (Array.isArray(activeWork) ? activeWork : []).map(outcomeOf).filter(Boolean)
-    .filter((o) => (toMs(o.verifiedAt) ?? 0) > floor)
-    .sort((a, b) => (toMs(b.verifiedAt) ?? 0) - (toMs(a.verifiedAt) ?? 0)).slice(0, OUTCOMES_MAX);
-  const actions = (Array.isArray(state?.actions) ? state.actions : []).map(ownAction).filter(Boolean)
-    .filter((a) => (toMs(a.at) ?? 0) > floor)
-    .sort((a, b) => (toMs(b.at) ?? 0) - (toMs(a.at) ?? 0)).slice(0, ACTIONS_MAX);
+  const allOutcomes = (Array.isArray(activeWork) ? activeWork : []).map(outcomeOf).filter(Boolean)
+    .filter((o) => (toMs(o.verifiedAt) ?? 0) > outcomesFloor)
+    .sort((a, b) => (toMs(a.verifiedAt) ?? 0) - (toMs(b.verifiedAt) ?? 0));
+  const allActions = (Array.isArray(state?.actions) ? state.actions : []).map(ownAction).filter(Boolean)
+    .filter((a) => (toMs(a.at) ?? 0) > actionsFloor)
+    .sort((a, b) => (toMs(a.at) ?? 0) - (toMs(b.at) ?? 0));
+  const outcomes = allOutcomes.slice(0, OUTCOMES_MAX);
+  const actions = allActions.slice(0, ACTIONS_MAX);
+  const nowIso = new Date(now).toISOString();
+  const outcomesAt = allOutcomes.length > outcomes.length ? outcomes.at(-1).verifiedAt : nowIso;
+  const actionsAt = allActions.length > actions.length ? actions.at(-1).at : nowIso;
   const decisions = changed.slice(0, DECISIONS_MAX);
   const parts = [];
   if (outcomes.length) parts.push(`${outcomes.length} verified finished`);
@@ -122,11 +132,16 @@ export function buildCatchUp({ state = null, activeWork = [], seen = null, now =
     decisions,
     unchangedDecisions: unchanged,
     openDecisions: all.length,
+    // Not shown this time for want of room; listed on the next look.
+    moreOutcomes: allOutcomes.length - outcomes.length,
+    moreActions: allActions.length - actions.length,
     // What a "seen" call records: the decisions this catch-up showed, and
     // those already seen at the same revision. Decisions cut off by the
     // limit are left out, so the next look still lists them.
     seenToken: {
-      at: new Date(now).toISOString(),
+      at: nowIso,
+      outcomesAt,
+      actionsAt,
       revisions: Object.fromEntries([...all.filter((d) => revisions[d.cardId] === d.revision), ...decisions].map((d) => [d.cardId, d.revision]))
     }
   };
@@ -142,12 +157,17 @@ export class CatchUpCursor {
     if (!this.file) return this.memory;
     const raw = readJsonFile(this.file, null);
     if (!raw || typeof raw !== "object" || typeof raw.at !== "string") return null;
-    return { at: raw.at, revisions: raw.revisions && typeof raw.revisions === "object" ? raw.revisions : {} };
+    return {
+      at: raw.at,
+      outcomesAt: typeof raw.outcomesAt === "string" ? raw.outcomesAt : raw.at,
+      actionsAt: typeof raw.actionsAt === "string" ? raw.actionsAt : raw.at,
+      revisions: raw.revisions && typeof raw.revisions === "object" ? raw.revisions : {}
+    };
   }
 
   /// Records what the owner saw. Never moves backwards: a slower device
   /// reporting an older look does not resurface what a newer one saw.
-  markSeen({ at, revisions } = {}) {
+  markSeen({ at, outcomesAt = null, actionsAt = null, revisions } = {}) {
     const ms = toMs(at);
     if (ms === null) throw Object.assign(new Error("Pass the catch-up's seenToken.at."), { status: 400 });
     const current = this.read();
@@ -156,9 +176,20 @@ export class CatchUpCursor {
     for (const [id, rev] of Object.entries(revisions && typeof revisions === "object" ? revisions : {}).slice(0, SEEN_MAX)) {
       if (typeof id === "string" && id.length <= 120 && typeof rev === "string" && /^[0-9a-f]{1,64}$/.test(rev)) kept[id] = rev;
     }
-    // The token lists every decision open when it was built, so it replaces
-    // the old record: closed decisions drop out.
-    const next = { at: new Date(ms).toISOString(), revisions: kept };
+    // The token's revisions replace the old record (closed decisions drop
+    // out; it already carries those seen before at the same revision). Each
+    // list's cursor only moves forward.
+    const later = (given, previous) => {
+      const g = toMs(given) ?? ms;
+      const p = toMs(previous);
+      return new Date(p !== null && p > g ? p : g).toISOString();
+    };
+    const next = {
+      at: new Date(ms).toISOString(),
+      outcomesAt: later(outcomesAt, current?.outcomesAt),
+      actionsAt: later(actionsAt, current?.actionsAt),
+      revisions: kept
+    };
     if (!this.file) { this.memory = next; return next; }
     ensureDir(path.dirname(this.file));
     writeJsonAtomic(this.file, { version: 1, ...next });

@@ -369,6 +369,9 @@ export class MobilePush {
     const approvals = this.readApprovals();
     if (!fleet && !approvals) return;
     const outcomes = fleet ? await this.readOutcomes(registrations) : null;
+    // Served from the cache: an outcome verified since the last read is not
+    // in it yet. Look again when the cache runs out, whatever else happens.
+    const outcomesRecheckAt = outcomes && this.outcomesFromCache ? this.outcomesRead.at + OUTCOMES_READ_MS : null;
     const now = this.now();
     const activity = buildActivity(state, new Date(now));
     const questions = Array.isArray(state?.questions)
@@ -402,6 +405,7 @@ export class MobilePush {
       if (done.stop) continue;
       wakeBy(await this.syncActivity(registration, activity, now, isCurrent));
     }
+    wakeBy(outcomesRecheckAt);
     this.scheduleWake(wakeAt);
   }
 
@@ -442,12 +446,16 @@ export class MobilePush {
   // Verified outcomes, read only when some phone takes them. Null when they
   // cannot be read (that says nothing about what finished).
   async readOutcomes(registrations) {
+    this.outcomesFromCache = false;
     if (!registrations.some((r) => r.outcomes === true && r.alerts !== false)) return null;
     if (typeof this.supervisor?.getActiveWork !== "function") return null;
     // On a main, Active Work is a request to the fleet computer; passes can
     // come every few seconds, outcomes need not.
     const now = this.now();
-    if (this.outcomesRead && now - this.outcomesRead.at < OUTCOMES_READ_MS) return this.outcomesRead.value;
+    if (this.outcomesRead && now - this.outcomesRead.at < OUTCOMES_READ_MS) {
+      this.outcomesFromCache = true;
+      return this.outcomesRead.value;
+    }
     try {
       const work = await this.supervisor.getActiveWork({ limit: 60, includeDone: true, verifiedOnly: true });
       const value = verifiedOutcomes(work?.items);
