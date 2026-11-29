@@ -14,6 +14,11 @@ const OUTCOMES_MAX = 10;
 const ACTIONS_MAX = 10;
 const DECISIONS_MAX = 20;
 const FIRST_LOOK_MS = 24 * 60 * 60 * 1000;
+// A complete outcome page moves the cursor no later than when the read
+// began, less this margin for clock difference between the main and the
+// fleet computer, so a goal verified while the answer was on its way is
+// read next time.
+const OUTCOME_READ_MARGIN_MS = 2 * 60 * 1000;
 const SEEN_MAX = 200;
 const clean = (value, max = 240) => (typeof value === "string" ? value.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max) : "");
 const toMs = (value) => { const ms = Date.parse(value ?? ""); return Number.isFinite(ms) ? ms : null; };
@@ -118,7 +123,7 @@ export function catchUpOutcomesSince(seen, now = Date.now()) {
 
 /// `outcomesComplete` false: `activeWork` is one full window of a longer
 /// list, so the outcome cursor stops at the last one shown.
-export function buildCatchUp({ state = null, activeWork = [], seen = null, now = Date.now(), outcomesComplete = true } = {}) {
+export function buildCatchUp({ state = null, activeWork = [], seen = null, now = Date.now(), outcomesComplete = true, outcomesReadAt = null } = {}) {
   const since = toMs(seen?.at);
   const floor = since ?? (now - FIRST_LOOK_MS);
   // Outcomes and actions each keep their own cursor: when more happened
@@ -144,11 +149,15 @@ export function buildCatchUp({ state = null, activeWork = [], seen = null, now =
   const outcomes = allOutcomes.slice(0, OUTCOMES_MAX);
   const actions = allActions.slice(0, ACTIONS_MAX);
   const nowIso = new Date(now).toISOString();
+  const bound = { ms: (Number.isFinite(outcomesReadAt) ? outcomesReadAt : now) - OUTCOME_READ_MARGIN_MS, id: "" };
+  const laterOf = (a, b) => (compareCursor(a, b) >= 0 ? a : b);
   const outcomesAt = !outcomesRead
     ? cursorText(outcomesFloor)
     : ((allOutcomes.length > outcomes.length || (!outcomesComplete && outcomes.length))
       ? cursorText(outcomeKey(outcomes.at(-1)))
-      : (outcomesComplete ? nowIso : cursorText(outcomesFloor)));
+      : (outcomesComplete
+        ? cursorText(laterOf(outcomes.length ? outcomeKey(outcomes.at(-1)) : outcomesFloor, bound))
+        : cursorText(outcomesFloor)));
   const actionsAt = allActions.length > actions.length ? cursorText(actionKey(actions.at(-1))) : nowIso;
   const decisions = changed.slice(0, DECISIONS_MAX);
   const parts = [];
