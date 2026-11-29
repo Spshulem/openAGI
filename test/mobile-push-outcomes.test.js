@@ -23,7 +23,14 @@ function harness(t, { outcomes = true, previews = "full" } = {}) {
   const store = new MobilePushStore({ dir, now: () => new Date(now) });
   store.put("mobile:phone", { pass: "p1.pass", key, env: "sandbox", previews, outcomes, activities: false });
   const work = { items: [] };
-  const supervisor = { getState: () => ({ questions: [], snapshot: { threads: [] } }), getActiveWork: async () => structuredClone(work) };
+  const supervisor = { getState: () => ({ questions: [], snapshot: { threads: [] } }), getActiveWork: async (options = {}) => {
+    // Like ActiveWorkManager: verifiedSince filters and orders oldest first.
+    const since = Date.parse(options.verifiedSince ?? "");
+    let items = structuredClone(work.items);
+    if (Number.isFinite(since)) items = items.filter((it) => Date.parse(it.verifiedAt ?? "") >= since)
+      .sort((a, b) => Date.parse(a.verifiedAt) - Date.parse(b.verifiedAt));
+    return { items: items.slice(0, options.limit ?? 60) };
+  } };
   const sent = [];
   const fetch = async (url, init) => { sent.push(JSON.parse(init.body)); return { ok: true, status: 200, json: async () => ({ ok: true }) }; };
   const pending = [];
@@ -92,7 +99,7 @@ test("private previews keep the goal off the lock screen", () => {
 test("only verified done items count, newest first", () => {
   const items = verifiedOutcomes([done("a", 1), done("b", 3), { id: "c", state: "done", outcomeVerified: false, verifiedAt: at(4) },
     { id: "d", followThroughState: "done", outcomeVerified: true, verifiedAt: at(2) }, { id: "e", state: "done", outcomeVerified: true }]);
-  assert.deepEqual(items.map((i) => i.id), ["b", "d", "a"]);
+  assert.deepEqual(items.map((i) => i.id), ["a", "d", "b"], "oldest first, the order alerts go out in");
 });
 
 test("an outcome verified while the read was cached still alerts when the cache runs out", async (t) => {
@@ -118,4 +125,17 @@ test("a slow outcome read never holds up question alerts", async (t) => {
   h.now = T0 + 10 * 60_000;
   await h.push.flush();
   assert.deepEqual(h.alerts().map((a) => a.questionId), ["fq_now"], "the question alert went out while outcomes were still loading");
+});
+
+test("a burst of outcomes past the per-pass cap and the read window is alerted in full, oldest first", async (t) => {
+  const h = harness(t);
+  h.work.items = Array.from({ length: 70 }, (_, i) => done(`b${String(i).padStart(2, "0")}`, 1 + i / 100));
+  for (let step = 0; step < 40; step += 1) {
+    h.now = T0 + (5 + step * 2) * 60_000;
+    await h.push.flush(); await h.push.outcomesTask;
+  }
+  const ids = h.alerts().map((a) => a.questionId);
+  assert.equal(ids.length, 70, "every outcome alerted once");
+  assert.equal(new Set(ids).size, 70);
+  assert.equal(ids[0], "outcome:b00");
 });

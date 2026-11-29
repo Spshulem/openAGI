@@ -304,8 +304,9 @@ listed path are refused with `401`. Shapes are the daemon's
     outcome back with `duplicate: true`, or waits for it while it runs, and
     never acts again (also after a hub restart). The same key with a
     different action is `409 {code: "idempotency_conflict", sent: false}`.
-    A result known not to have acted (`outcome: "refused"`, or blocked with
-    nothing sent) is not kept: the same key can try again.
+    Only an explicit `outcome: "refused"` releases the key. A send cut off by
+    a hub restart replays as `outcome: "ambiguous"` (unconfirmed), never
+    re-run. On a main the key also goes to the fleet computer.
   - `expected: {revision?, headSha?, itemIds?}`: what the device showed.
     When the decision was answered (`itemIds` already delivered or queued),
     resolved (closed) or superseded (another revision, another PR head), the
