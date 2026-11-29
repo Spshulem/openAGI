@@ -106,6 +106,12 @@ const INCIDENT_KEYS = Object.freeze({ "manager-bb3": "infra:bb3", "manager-lb": 
 // not be retried every tick (same rule as the nudge ledger).
 const ESCALATION_STATUSES = new Set(["sent", "failed"]);
 // The snapshot row shows the decision that acts when a thread got two.
+// Owner words a Paseo chat cannot take yet: queued, never dropped or resent.
+const QUEUED_BEHIND_TURN = "Paseo session is mid-turn; queued behind the active turn and will deliver automatically once it finishes (no duplicate agent created).";
+const HELD_BEHIND_PERMISSION = "Paseo session is paused at a permission prompt; your message is held and delivers automatically once that prompt is answered (it is never sent as the prompt's answer).";
+// How long a follow-through watch waits behind a routine tool prompt before
+// it reports the directive as blocked.
+const FOLLOW_THROUGH_PROMPT_GRACE_MS = 2 * 60 * 60_000;
 const DECISION_RANK = Object.freeze({ nudge: 3, "escalate-manager": 3, "ask-user": 2, wait: 1, none: 0 });
 // A changed or due question waits this long after the last review (new ones
 // never wait); a failed review is not retried sooner than REVIEW_RETRY_MS.
@@ -3162,9 +3168,23 @@ export class FleetSupervisor {
       || (thread?.meta?.pendingCard?.requestId && !paseoFreeTextQuestion)
       || (!refreshedPermissionState && ((matchingOpen?.meta?.paseoPermissionId && !paseoFreeTextQuestion) || String(matchingOpen?.meta?.cardId ?? "").startsWith("permission-")))
     );
-    // A free-form handoff is not a permission answer. If a permission prompt
-    // is pending, refuse with a durable action receipt so prose cannot be
-    // interpreted as Allow/Deny and the caller can retry after fleet_click.
+    // A free-form handoff is not a permission answer: prose is never sent
+    // into a pending prompt, where it could read as Allow/Deny. A Paseo chat
+    // holds it durably behind the prompt instead (drainQueuedOwnerMessages
+    // skips a chat with a pending prompt and sends once it is answered), so
+    // the owner's words are never dropped while the caller is told to retry
+    // with a tool that cannot resend them. Other routes, and a resumed
+    // handoff (the handoff queue holds and retries it), refuse as before.
+    const paseoChat = Boolean(thread && !thread.archived && (thread.kind === "paseo" || effectiveKey.startsWith("paseo:")));
+    if (permissionPending && ownerChoice == null && paseoChat && !resume) {
+      const already = sameRecentOwnerText(thread, text, this.now());
+      if (already) {
+        const detail = `already in this chat as your message at ${already}; not sent again`;
+        const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "paseo-queue", detail });
+        return { delivery: { status: "blocked", route: "paseo-queue", detail, actionId: action.id, duplicate: true } };
+      }
+      return this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, detail: HELD_BEHIND_PERMISSION, permissionRequired: true });
+    }
     if (permissionPending && ownerChoice == null) {
       const detail = "permission prompt pending; message was not sent. Answer the prompt first, then retry the handoff";
       const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: null, detail });
@@ -3191,70 +3211,7 @@ export class FleetSupervisor {
     // explicitly asks to steer/interrupt immediately) so we never interrupt mid-turn
     // work or spawn duplicate Continue/Resume agents.
     const effectiveQueue = isPaseoSend ? (queue !== false) : (queue === true);
-    const enqueueBusyPaseo = () => {
-      const queued = this.store.enqueueOwnerMessage({
-        threadKey: effectiveKey,
-        message: text,
-        images,
-        goalId,
-        ownerChoice,
-        source: "owner-message",
-        ...(key ? { idempotencyKey: key } : {}),
-        ...(questionId ? { questionId, questionAnswer, ...(questionItemIds ? { questionItemIds } : {}) } : {})
-      });
-      if (!queued) {
-        const detail = "Could not durably queue message (queue full, disk write failed, or message exceeds 24,000 characters); not sent while the Paseo session is mid-turn.";
-        const action = this.store.recordAction({
-          threadKey: effectiveKey,
-          playbook: "owner-message",
-          status: "blocked",
-          route: "paseo-queue",
-          detail
-        });
-        return {
-          delivery: {
-            status: "blocked",
-            route: "paseo-queue",
-            actionId: action?.id ?? null,
-            detail
-          }
-        };
-      }
-      const detail = "Paseo session is mid-turn; queued behind the active turn and will deliver automatically once it finishes (no duplicate agent created).";
-      if (key && !resume && thread.kind === "paseo") {
-        this.handoffs.enqueue({
-          key,
-          threadKey: effectiveKey,
-          serverId: thread.meta?.serverId ?? null,
-          message: text,
-          images,
-          reason: detail,
-          createdAt: approvalStartedAt,
-          supersedeExisting: false,
-          status: "queued"
-        });
-      }
-      const action = this.store.recordAction({
-        threadKey: effectiveKey,
-        playbook: "owner-message",
-        status: "queued",
-        route: "paseo-queue",
-        detail
-      });
-      this.scheduleQueuedOwnerMessageDrain();
-      return {
-        delivery: {
-          status: "queued",
-          queued: true,
-          queueId: queued?.id ?? null,
-          ...(key ? { handoffKey: key } : {}),
-          route: "paseo-queue",
-          actionId: action?.id ?? null,
-          detail,
-          ...(redirectedFrom ? { redirectedFrom } : {})
-        }
-      };
-    };
+    const enqueueBusyPaseo = () => this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, detail: QUEUED_BEHIND_TURN });
     const pausedForHuman = Boolean(
       thread.state === "needs-human"
       || thread.requiresAttention === true
@@ -3289,9 +3246,15 @@ export class FleetSupervisor {
       recoverDisconnected: resume ? false : recoverDisconnected,
       ...(risky ? { typedOnly: true } : {}),
       ...(ownerChoice != null ? { ownerChoice } : {}),
+      // A prompt that opened after the last scan: the live check holds the
+      // words (status busy, permissionRequired) instead of refusing them.
+      ...(isPaseoSend && !resume && ownerChoice == null ? { holdOnPermission: "tool" } : {}),
       ...(resume ? { noPermissionReply: true } : {})
     }).catch((error) => ({ status: "blocked", unconfirmed: true, route,
       detail: `the send stopped before it was confirmed (${clampText(redactSecrets(String(error?.message ?? error ?? "unknown error")), 120)}); it may have reached the agent. Not sent again so it cannot arrive twice` }));
+    if (isPaseoSend && !resume && ownerChoice == null && delivery?.status === "busy" && delivery?.permissionRequired === true) {
+      return this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, detail: HELD_BEHIND_PERMISSION, permissionRequired: true });
+    }
     if (isPaseoSend && effectiveQueue && delivery?.status === "busy") {
       if (resume) {
         return { delivery: { status: "busy", busy: true, route: "paseo-send", detail: delivery?.detail || "Paseo session is mid-turn; held handoff waits until idle." } };
@@ -3539,6 +3502,59 @@ export class FleetSupervisor {
       return { status: "unconfirmed", detail: "an earlier attempt is unconfirmed; not sent again" };
     }
     return null;
+  }
+
+  // The owner's words to a Paseo chat that cannot take them yet (mid-turn,
+  // or paused on a permission prompt), queued durably: the queue dedupes by
+  // text and approval key, and drainQueuedOwnerMessages sends them in order
+  // once the chat can take them. Never sent twice, never silently dropped.
+  holdOwnerMessageForPaseo({ effectiveKey, thread, text, images = null, goalId = null, ownerChoice = null, key = null, questionId = null, questionAnswer = null, questionItemIds = null, approvalStartedAt, redirectedFrom = null, detail, permissionRequired = false }) {
+    const queued = this.store.enqueueOwnerMessage({
+      threadKey: effectiveKey,
+      message: text,
+      images,
+      goalId,
+      ownerChoice,
+      source: "owner-message",
+      ...(key ? { idempotencyKey: key } : {}),
+      ...(questionId ? { questionId, questionAnswer, ...(questionItemIds ? { questionItemIds } : {}) } : {})
+    });
+    if (!queued) {
+      const failed = `Could not durably queue message (queue full, disk write failed, or message exceeds 24,000 characters); not sent while the Paseo session ${permissionRequired ? "waits on a permission prompt" : "is mid-turn"}.`;
+      const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "paseo-queue", detail: failed });
+      return { delivery: { status: "blocked", route: "paseo-queue", actionId: action?.id ?? null, detail: failed, ...(permissionRequired ? { permissionRequired: true } : {}) } };
+    }
+    if (key && thread?.kind === "paseo") {
+      this.handoffs.enqueue({
+        key,
+        threadKey: effectiveKey,
+        serverId: thread.meta?.serverId ?? null,
+        message: text,
+        images,
+        reason: detail,
+        createdAt: approvalStartedAt,
+        supersedeExisting: false,
+        status: "queued"
+      });
+    }
+    // A repeat of words already held merges into that entry (deduped): one
+    // queued message, one send.
+    const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "queued", route: "paseo-queue", detail });
+    this.scheduleQueuedOwnerMessageDrain();
+    return {
+      delivery: {
+        status: "queued",
+        queued: true,
+        queueId: queued.id ?? null,
+        ...(queued.deduped ? { deduped: true } : {}),
+        ...(key ? { handoffKey: key } : {}),
+        route: "paseo-queue",
+        actionId: action?.id ?? null,
+        detail,
+        ...(permissionRequired ? { permissionRequired: true } : {}),
+        ...(redirectedFrom ? { redirectedFrom } : {})
+      }
+    };
   }
 
   scheduleQueuedOwnerMessageDrain(delayMs = 15_000) {
@@ -4015,6 +4031,14 @@ export class FleetSupervisor {
         (q) => q.threadKey === thread.key && q.status === "open" && q.kind !== "completed" && classifyAsk(q) === "decision"
       ) ?? null;
       const errText = thread.error?.text ?? null;
+      // A tool permission prompt mid-turn is routine: the Supervisor allows a
+      // read-only one itself, or its own prompt card asks the owner. Neither
+      // ends the directive, so the watch stays open until the turn after the
+      // prompt shows the real outcome (bounded, then reported as blocked).
+      const toolPromptOnly = !errText
+        && !(openQ && openQ.kind !== "prompt")
+        && Boolean(thread.meta?.pendingPermission || (thread.meta?.blockedOnOwner === true && !thread.meta?.pendingCard));
+      if (toolPromptOnly && elapsedMs < FOLLOW_THROUGH_PROMPT_GRACE_MS) continue;
       const blockedAsk = item?.classified?.state === "needs-human"
         ? (item.classified.ask?.text || item.classified.reason)
         : null;

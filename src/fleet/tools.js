@@ -1255,8 +1255,14 @@ function deliveryReceipt(result) {
       ...(delivery?.queueId ? { queueId: delivery.queueId } : {}),
       ...(delivery?.actionId ? { actionId: delivery.actionId } : {}),
       ...(delivery?.redirectedFrom ? { redirectedFrom: delivery.redirectedFrom } : {}),
+      ...(delivery?.permissionRequired ? { permissionRequired: true } : {}),
       outcomeVerified: false,
-      verificationNote: "Message is durably queued for this exact session and will be sent automatically as soon as its current turn ends (no duplicate agent was created)."
+      // Held behind a prompt: the Supervisor's own prompt handling (read-only
+      // auto-allow, or the owner's card) clears it, and the queue sends it
+      // then. No resend and no recheck are needed to deliver it.
+      verificationNote: delivery?.permissionRequired
+        ? "Message is durably held for this exact session behind its pending permission prompt and is sent automatically once that prompt is answered. Do not resend it or schedule a recheck to deliver it; answer the prompt (fleet_click) only if the owner's call is needed."
+        : "Message is durably queued for this exact session and will be sent automatically as soon as its current turn ends (no duplicate agent was created)."
     };
   }
   if ((status !== "sent" || delivery?.unconfirmed === true) && !result?.question) {

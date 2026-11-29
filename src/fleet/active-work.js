@@ -3020,12 +3020,15 @@ export class ActiveWorkManager {
         item.updatedAt = nowIso;
         this._resolveItemOutreach(item, "resume_owner", "acted");
       }
+      // Held durably for this session (mid-turn, or behind a permission
+      // prompt): accepted, and the queue delivers it; not a failure to retry.
+      const held = delivery.status === "queued";
       this._recordAudit({ op: "resume_owner", itemId: item.id, targetKey, deliveryStatus: delivery.status });
       this._save();
       return {
-        ok: delivery.status === "sent",
+        ok: delivery.status === "sent" || held,
         op,
-        status: delivery.status === "sent" ? "resumed_owner" : "delivery_blocked",
+        status: delivery.status === "sent" ? "resumed_owner" : held ? "resume_queued" : "delivery_blocked",
         targetKey,
         delivery,
         item: this._projectItem(item, { nowMs, sessionsByKey, prsByRef })

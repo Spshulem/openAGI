@@ -78,18 +78,108 @@ test("a due recheck proactively emits one verified outcome or one actionable blo
   assert.equal(supervisor.listActiveWorkRechecks({ status: "checked" }).length, 1);
 });
 
-test("prose handoff is blocked while a permission prompt is pending", async () => {
+// Morning Brief #10604 (2026-11-29): the owner's staging-only authorization
+// reached a chat paused on a read-only tool prompt. It was refused ("retry the
+// handoff"), nothing kept it, and the recheck the Supervisor reached for
+// cannot resend a message. Now prose waits durably behind the prompt.
+function promptThread(supervisor, threadKey, meta = {}) {
+  const thread = {
+    key: threadKey, kind: "paseo", id: threadKey.split(".").at(-1), title: "[Handoff] Morning Brief opt-in", agentStatus: "waiting",
+    state: "needs-human", lastAgentAt: "2026-11-22T11:59:30.000Z",
+    meta: { serverId: "bb", blockedOnOwner: true, pendingPermission: { id: "perm-1", kind: "tool", name: "CodexBash" }, ...meta }, prRefs: []
+  };
+  supervisor.knownThreads.set(threadKey, thread);
+  supervisor.store.upsertQuestion({ kind: "prompt", dedupeKey: `prompt:${threadKey}:perm-1`, title: "Morning Brief: allow CodexBash?", options: ["Allow", "Deny"], threadKey, meta: { app: "paseo", paseoPermissionId: "perm-1" } });
+  return thread;
+}
+
+test("an owner handoff to a Paseo chat paused on a tool prompt is held, never sent as the prompt's answer", async () => {
   const { supervisor } = fixture();
-  const threadKey = "paseo:bb:permission";
+  const threadKey = "paseo:bb.permission";
+  promptThread(supervisor, threadKey);
+  const delivered = [];
+  supervisor.executor.deliver = async (input) => { delivered.push(input); return { status: "sent", route: "paseo-send" }; };
+  const result = await supervisor.sendOwnerMessage(threadKey, "Spencer authorizes the main merge after gates; staging only.");
+  assert.equal(result.delivery.status, "queued");
+  assert.equal(result.delivery.permissionRequired, true);
+  assert.match(result.delivery.detail, /held and delivers automatically once that prompt is answered/);
+  assert.equal(delivered.length, 0, "prose never goes into a pending prompt");
+  assert.equal(supervisor.store.queuedOwnerMessages(threadKey).length, 1);
+  const receipt = supervisor.store.recentActions?.(20)?.find?.((a) => a.threadKey === threadKey && a.playbook === "owner-message");
+  if (receipt) assert.equal(receipt.status, "queued");
+});
+
+test("a held handoff survives the prompt, is delivered exactly once after it clears, and a repeat is not a second nudge", async () => {
+  const { supervisor } = fixture();
+  const threadKey = "paseo:bb.morning";
+  const thread = promptThread(supervisor, threadKey);
+  const delivered = [];
+  supervisor.executor.deliver = async (input) => { delivered.push(input); return { status: "sent", route: "paseo-send", actionId: "fa_sent" }; };
+  const text = "Spencer authorizes the main merge after gates; staging only.";
+  await supervisor.sendOwnerMessage(threadKey, text, { idempotencyKey: "act_first" });
+  // The Supervisor's retry of the same words five minutes later merges.
+  const again = await supervisor.sendOwnerMessage(threadKey, text, { idempotencyKey: "act_retry" });
+  assert.equal(again.delivery.status, "queued");
+  assert.equal(supervisor.store.queuedOwnerMessages(threadKey).length, 1, "one held message, not two");
+
+  // Still pending: a drain keeps it and sends nothing.
+  const byKeyPending = new Map([[threadKey, thread]]);
+  assert.deepEqual((await supervisor.drainQueuedOwnerMessages({ byKey: byKeyPending })).length, 0);
+  assert.equal(delivered.length, 0);
+
+  // The read-only prompt was allowed and the turn ended: it goes out once.
+  const cleared = { ...thread, agentStatus: "idle", state: "idle", meta: { serverId: "bb" } };
+  supervisor.store.resolveQuestion?.(supervisor.store.openQuestions().find((q) => q.threadKey === threadKey)?.id, "allowed");
+  const byKey = new Map([[threadKey, cleared]]);
+  const sent = await supervisor.drainQueuedOwnerMessages({ byKey });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].status, "sent");
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].message, text);
+  assert.equal(delivered[0].holdOnPermission, true, "a prompt opening again at send time holds it again");
+  assert.equal(supervisor.store.queuedOwnerMessages(threadKey).length, 0);
+  // Both approvals settle as delivered, so neither is ever sent again.
+  assert.equal(supervisor.handoffs.get("act_first")?.status, "delivered");
+  assert.equal(supervisor.handoffs.get("act_retry")?.status, "delivered");
+  const repeat = await supervisor.sendOwnerMessage(threadKey, text, { idempotencyKey: "act_first" });
+  assert.equal(repeat.delivery.status, "sent", "the settled approval answers from its receipt");
+  assert.equal((await supervisor.drainQueuedOwnerMessages({ byKey })).length, 0);
+  assert.equal(delivered.length, 1, "no duplicate nudge");
+});
+
+test("a prompt that opens between the scan and the send holds the handoff instead of refusing it", async () => {
+  const { supervisor } = fixture();
+  const threadKey = "paseo:bb.race";
+  // The last scan saw an idle chat with no prompt.
   supervisor.knownThreads.set(threadKey, {
-    key: threadKey, kind: "paseo", id: "permission", title: "Permission chat", agentStatus: "idle",
-    meta: { serverId: "bb", blockedOnOwner: true, pendingPermission: { id: "perm-1" } }, prRefs: []
+    key: threadKey, kind: "paseo", id: "race", title: "Race chat", agentStatus: "idle", meta: { serverId: "bb" }, prRefs: []
   });
-  supervisor.store.upsertQuestion({ kind: "prompt", dedupeKey: "permission:perm-1", title: "Permission required", options: ["Allow", "Deny"], threadKey, meta: { app: "paseo", paseoPermissionId: "perm-1" } });
+  const calls = [];
+  supervisor.executor.deliver = async (input) => {
+    calls.push(input);
+    return { status: "busy", busy: true, permissionRequired: true, route: "paseo-send", detail: "Paseo session paused at a permission prompt; holding queued message until resolved." };
+  };
+  const result = await supervisor.sendOwnerMessage(threadKey, "Resume the Morning Brief fix.");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].holdOnPermission, "tool", "a direct send holds only behind a tool prompt");
+  assert.equal(result.delivery.status, "queued");
+  assert.equal(result.delivery.permissionRequired, true);
+  assert.equal(supervisor.store.queuedOwnerMessages(threadKey).length, 1);
+});
+
+test("prose to a non-Paseo chat on a permission prompt is still refused", async () => {
+  const { supervisor } = fixture();
+  const threadKey = "codex:local:perm";
+  supervisor.knownThreads.set(threadKey, {
+    key: threadKey, kind: "codex", id: "perm", title: "Codex chat", agentStatus: "idle",
+    meta: { blockedOnOwner: true, pendingPermission: { id: "perm-2" } }, prRefs: []
+  });
+  supervisor.refreshThread = async () => null;
   const result = await supervisor.sendOwnerMessage(threadKey, "Continue the release handoff and verify the feed.");
   assert.equal(result.delivery.status, "blocked");
   assert.equal(result.delivery.permissionRequired, true);
   assert.match(result.delivery.detail, /permission prompt pending/);
+  assert.equal(supervisor.store.queuedOwnerMessages(threadKey).length, 0);
 });
 
 test("a free-text Paseo question accepts the owner's prose answer", async () => {
@@ -140,14 +230,14 @@ test("a surfaced free-text Paseo question card still accepts the owner's prose a
   assert.equal(delivered[0].message, "Use /work/project.");
 });
 
-test("a surfaced Paseo permission card still blocks prose", async () => {
+test("a surfaced Paseo permission card never takes prose; the words are held behind it", async () => {
   const { supervisor } = fixture();
   const threadKey = "paseo:bb:permcard";
   freeTextQuestionThread(supervisor, threadKey, { cardId: "permission-9" });
   const delivered = [];
   supervisor.executor.deliver = async (input) => { delivered.push(input); return { status: "sent", route: "paseo-send" }; };
   const result = await supervisor.sendOwnerMessage(threadKey, "Go ahead.");
-  assert.equal(result.delivery.status, "blocked");
+  assert.equal(result.delivery.status, "queued");
   assert.equal(result.delivery.permissionRequired, true);
   assert.equal(delivered.length, 0);
 });
@@ -372,4 +462,90 @@ test("a due recheck waits for its repo's PR evidence instead of reporting cached
   assert.equal(supervisor.listActiveWorkRechecks({ status: "pending" }).length, 0);
   for (const pass of [first, second]) assert.notEqual(pass.recheckNotification?.type, "actionable_blocker");
   assert.equal(outreach.some((entry) => entry.type === "fleet-active-work-recheck"), false);
+});
+
+function fakePaseo(agent, calls) {
+  return () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "bb" }, hosts: [] }) },
+    agents: {
+      ref: () => ({
+        refresh: async () => {},
+        current: () => agent,
+        respondPermission: async (...args) => { calls.push(["respond", ...args]); },
+        sendMessage: async (...args) => { calls.push(["send", ...args]); return {}; },
+        timeline: { refetch: async () => ({ agent, entries: [] }) }
+      })
+    }
+  });
+}
+
+test("a direct send holds only behind a tool prompt; a question prompt still gets its answer path", async () => {
+  const { deliverPaseo } = await import("../src/fleet/paseo-delivery.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bb-hold-"));
+  const thread = { key: "paseo:bb.a1", kind: "paseo", id: "a1", agentStatus: "idle", meta: { serverId: "bb", paseoCwd: "/work/app", workspaceId: "wks_1", updatedAt: "2026-11-29T20:44:33.000Z" } };
+  const toolAgent = { id: "a1", status: "idle", cwd: "/work/app", workspaceId: "wks_1", updatedAt: "2026-11-29T20:44:33.000Z",
+    pendingPermissions: [{ id: "permission-exec-1", kind: "tool", name: "CodexBash", actions: [{ id: "allow", behavior: "allow", label: "Allow" }] }] };
+  const calls = [];
+  const held = await deliverPaseo({ config: { paseo: { enabled: true } }, thread, text: "Resume the Morning Brief fix.", store: { dir }, actionId: "act-1",
+    base: { playbook: "owner-message", messageHash: "h1" }, factory: fakePaseo(toolAgent, calls), queue: true, holdOnPermission: "tool" });
+  assert.equal(held.status, "busy");
+  assert.equal(held.permissionRequired, true);
+  assert.equal(calls.length, 0, "nothing answered, nothing sent");
+
+  const questionAgent = { ...toolAgent, pendingPermissions: [{ id: "question-1", kind: "question", input: { questions: [{ question: "Which directory?", options: [] }] } }] };
+  const answered = await deliverPaseo({ config: { paseo: { enabled: true } }, thread: { ...thread, meta: { ...thread.meta, pendingCard: { requestId: "question-1", items: [{ freeText: true, question: "Which directory?" }] } } },
+    text: "Use /work/app.", store: { dir }, actionId: "act-2", base: { playbook: "owner-message", messageHash: "h2" }, factory: fakePaseo(questionAgent, calls), queue: true, holdOnPermission: "tool" });
+  assert.notEqual(answered.permissionRequired, true, "a question card is not held behind");
+});
+
+test("a follow-through watch is not closed as blocked by a routine tool prompt", async () => {
+  const { supervisor, advance } = fixture();
+  const threadKey = "paseo:bb.watch";
+  const base = { key: threadKey, kind: "paseo", id: "watch", title: "Morning Brief", workspace: "buildbetter", lastAgentAt: "2026-11-22T11:59:00.000Z", prRefs: [], meta: { serverId: "bb" } };
+  supervisor.knownThreads.set(threadKey, { ...base, agentStatus: "idle" });
+  const watch = supervisor.registerFollowThroughWatch(supervisor.knownThreads.get(threadKey), "Resume the Morning Brief fix.");
+  assert.ok(watch?.id);
+  advance(60);
+  // The agent replied, then paused on a read-only CodexBash prompt.
+  const prompted = { ...base, agentStatus: "waiting", lastAgentAt: "2026-11-22T12:00:30.000Z", lastAgentText: "I'll fix the manual-run status bug.",
+    meta: { serverId: "bb", blockedOnOwner: true, pendingPermission: { id: "perm-1", kind: "tool", name: "CodexBash" } } };
+  const items = [{ thread: prompted, classified: { state: "needs-human", reason: "blocked on a permission prompt", ask: { topic: "approval", text: "Blocked on a permission prompt or dialog." } } }];
+  const first = await supervisor.reconcileFollowThroughWatches({ byKey: new Map([[threadKey, prompted]]), items, started: supervisor.now() });
+  assert.equal(first.length, 0);
+  assert.equal(supervisor.store.openFollowThroughWatches().some((w) => w.id === watch.id), true, "still watching the directive");
+
+  // The prompt was allowed; the turn that follows settles the watch on its real outcome.
+  advance(600);
+  const finished = { ...base, agentStatus: "idle", lastAgentAt: "2026-11-22T12:11:00.000Z", lastAgentText: "Fixed and regression-tested the Run now status.", meta: { serverId: "bb" } };
+  const settled = await supervisor.reconcileFollowThroughWatches({ byKey: new Map([[threadKey, finished]]), items: [{ thread: finished, classified: { state: "idle" } }], started: supervisor.now() });
+  assert.equal(settled.length, 1);
+  assert.notEqual(settled[0].outcome, "blocked");
+});
+
+test("a prompt left unanswered past the grace is reported as blocked, once", async () => {
+  const { supervisor, advance } = fixture();
+  const threadKey = "paseo:bb.stale";
+  const thread = { key: threadKey, kind: "paseo", id: "stale", title: "Stale prompt", lastAgentAt: "2026-11-22T12:00:30.000Z", agentStatus: "waiting", prRefs: [],
+    meta: { serverId: "bb", blockedOnOwner: true, pendingPermission: { id: "perm-9", kind: "tool" } } };
+  supervisor.registerFollowThroughWatch({ ...thread, lastAgentAt: "2026-11-22T11:59:00.000Z" }, "Ship it.");
+  advance(2 * 3600 + 60);
+  const items = [{ thread, classified: { state: "needs-human", reason: "blocked on a permission prompt" } }];
+  const out = await supervisor.reconcileFollowThroughWatches({ byKey: new Map([[threadKey, thread]]), items, started: supervisor.now() });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].outcome, "blocked");
+  assert.equal(supervisor.store.openFollowThroughWatches().length, 0);
+});
+
+test("resume_owner reports a handoff held for the session as accepted, not a failed delivery to retry", async () => {
+  const { supervisor } = fixture();
+  const threadKey = "paseo:bb.resume";
+  promptThread(supervisor, threadKey);
+  const tracked = supervisor.trackWork({ project: "BuildBetter", theme: "Morning Brief", threadKey, goal: "Finish Morning Brief #10604", doneCriteria: "Staging smoke verified", permittedNudges: "resume_owner" });
+  const result = await supervisor.actActiveWork(tracked.item.id, { op: "resume_owner", confirmed: true, message: "Spencer authorizes the main merge after gates; staging only." });
+  assert.equal(result.status, "resume_queued");
+  assert.equal(result.ok, true);
+  assert.equal(result.delivery.permissionRequired, true);
+  assert.equal(supervisor.store.queuedOwnerMessages(threadKey).length, 1);
 });
