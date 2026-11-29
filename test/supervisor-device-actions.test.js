@@ -14,6 +14,8 @@ import { createFleetRoute } from "../src/fleet/routes.js";
 import { buildCatchUp, CatchUpCursor } from "../src/fleet/catch-up.js";
 import { actFingerprint, cardRevision, staleReason } from "../src/fleet/act-idempotency.js";
 import { isMobileRouteAllowed } from "../src/mobile-node.js";
+import { createFleetCapability, RemoteFleetSupervisor } from "../src/fleet/remote.js";
+import { ActiveWorkManager } from "../src/fleet/active-work.js";
 
 const NOW = Date.parse("2026-11-29T20:00:00.000Z");
 const iso = (minutesAgo) => new Date(NOW - minutesAgo * 60_000).toISOString();
@@ -82,7 +84,10 @@ test("every card in state carries a revision, and it ignores wording-only refres
   const reworded = { ...h.state.cards[0], headline: "Merge PR #12 now?", decisionHeadline: "Merge it?" };
   assert.equal(cardRevision(reworded, h.state.questions[0]), merge.revision);
   assert.notEqual(cardRevision({ ...h.state.cards[0], headSha: "fff0000aaa" }, h.state.questions[0]), merge.revision, "a new PR head is a new decision");
-  assert.notEqual(cardRevision(h.state.cards[0], { ...h.state.questions[0], lastAskedAt: iso(1) }), merge.revision, "a new ask is a new decision");
+  assert.equal(cardRevision(h.state.cards[0], { ...h.state.questions[0], lastAskedAt: iso(1), scanAskedAt: iso(1) }), merge.revision,
+    "a routine rescan of the same ask is the same decision");
+  assert.notEqual(cardRevision(h.state.cards[0], { ...h.state.questions[0], askedHead: "fff0000" }), merge.revision, "re-asked at a new head");
+  assert.notEqual(cardRevision(h.state.cards[0], { ...h.state.questions[0], createdAt: iso(1) }), merge.revision, "a new ask is a new decision");
 });
 
 test("a double tap and a retry after reconnecting are one action", async (t) => {
@@ -216,4 +221,66 @@ test("fingerprints and stale reasons are pure", () => {
     actFingerprint("c", { op: "answer_items", items: [{ itemId: "a", answer: "1" }, { itemId: "b", answer: "2" }] })
   );
   assert.equal(staleReason({ cards: [] }, "x", null), null, "no expectation, no check");
+});
+
+test("a catch-up cut off at its limit marks only what it showed as seen", () => {
+  const cards = Array.from({ length: 25 }, (_, i) => ({ id: `fq_${i}`, questionId: `fq_${i}`, kind: "decision", needsYou: true, headline: `Decision ${i}` }));
+  const questions = cards.map((c) => ({ id: c.id, status: "open", createdAt: iso(5) }));
+  const first = buildCatchUp({ state: { cards, questions }, seen: null, now: NOW });
+  assert.equal(first.decisions.length, 20);
+  assert.equal(Object.keys(first.seenToken.revisions).length, 20, "only the 20 shown");
+  const second = buildCatchUp({ state: { cards, questions }, seen: first.seenToken, now: NOW + 60_000 });
+  assert.deepEqual(second.decisions.map((d) => d.cardId).sort(), ["fq_20", "fq_21", "fq_22", "fq_23", "fq_24"], "the rest are still listed");
+  assert.equal(second.unchangedDecisions, 20);
+  const third = buildCatchUp({ state: { cards, questions }, seen: second.seenToken, now: NOW + 120_000 });
+  assert.equal(third.decisions.length, 0);
+  assert.equal(third.unchangedDecisions, 25, "what was seen before stays seen");
+});
+
+test("verified outcomes are found even behind many unfinished goals", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-aw-verified-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const work = new ActiveWorkManager({ dir, now: () => NOW });
+  for (let i = 0; i < 70; i += 1) work.trackWork({ project: "fixture", goal: `Unfinished goal ${i}`, nextAction: "keep going" });
+  work.trackWork({ project: "fixture", goal: "Ship the verified fixture", confirmDone: true });
+  const ranked = work.getActiveWork({ limit: 60, includeDone: true }).items;
+  assert.ok(!ranked.some((it) => it.goal === "Ship the verified fixture"), "the ranked window can miss done work (the bug)");
+  const verified = work.getActiveWork({ limit: 60, includeDone: true, verifiedOnly: true }).items;
+  assert.deepEqual(verified.map((it) => it.goal), ["Ship the verified fixture"]);
+  assert.equal(verified[0].outcomeVerified, true);
+});
+
+test("catch-up and outcome alerts ask for verified outcomes directly", async (t) => {
+  const h = harness(t);
+  const asked = [];
+  h.supervisor.getActiveWork = async (options) => { asked.push(options); return { items: h.state.activeWork }; };
+  await h.call("GET", "/fleet/api/catch-up");
+  assert.equal(asked[0].verifiedOnly, true);
+});
+
+test("on a main, the decision guard is checked by the fleet computer, which owns the decision", async (t) => {
+  // The fleet computer: the stub supervisor behind the real capability.
+  const computer = harness(t);
+  const capability = createFleetCapability(computer.supervisor);
+  const forwarded = [];
+  const runtime = { nodeCapabilities: { dispatch: async (nodeId, cap, op, payload) => {
+    if (payload?.method === "POST") forwarded.push(payload.body);
+    return capability.invoke(op, payload);
+  } } };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "fleet-computer" });
+  const main = createFleetRoute({ supervisor: remote, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "openagi-main-")) });
+  const post = (p, body) => main("POST", p, new URL(`http://localhost${p}`), async () => body);
+  await remote.refresh();
+  const shown = (await main("GET", "/fleet/api/state", new URL("http://localhost/fleet/api/state"), async () => null)).body.cards.find((c) => c.id === "fq_merge");
+
+  // The computer changes the decision after the main's last refresh: the
+  // main's copy still has the old revision.
+  computer.state.cards = computer.state.cards.map((c) => (c.id === "fq_merge" ? { ...c, primaryAction: { op: "merge", label: "Merge to prod", value: "merge-prod" } } : c));
+  const res = await post("/fleet/api/cards/fq_merge/act", { op: "primary", idempotencyKey: "phone-act-remote-0001", expected: { revision: shown.revision } });
+  assert.equal(res.status, 409, JSON.stringify(res.body));
+  assert.equal(res.body.code, "stale");
+  assert.equal(res.body.reason, "superseded");
+  assert.equal(res.body.sent, false);
+  assert.deepEqual(forwarded.at(-1).expected, { revision: shown.revision }, "the guard went to the computer");
+  assert.equal(computer.sent.length, 0, "nothing ran on the fleet computer");
 });

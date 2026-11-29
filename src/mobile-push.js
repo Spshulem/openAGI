@@ -449,7 +449,7 @@ export class MobilePush {
     const now = this.now();
     if (this.outcomesRead && now - this.outcomesRead.at < OUTCOMES_READ_MS) return this.outcomesRead.value;
     try {
-      const work = await this.supervisor.getActiveWork({ limit: 60, includeDone: true });
+      const work = await this.supervisor.getActiveWork({ limit: 60, includeDone: true, verifiedOnly: true });
       const value = verifiedOutcomes(work?.items);
       this.outcomesRead = { at: now, value };
       return value;

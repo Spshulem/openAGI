@@ -47,7 +47,10 @@ export function cardRevision(card, question = null) {
   return digest([
     String(card.id ?? ""),
     card.questionId ?? null,
-    question?.lastAskedAt ?? question?.createdAt ?? null,
+    // When the ask was first made, and the PR head it was re-asked at. Not
+    // lastAskedAt: every routine scan of an unchanged ask refreshes it.
+    question?.createdAt ?? null,
+    question?.askedHead ?? null,
     card.prRef ?? null,
     card.headSha ?? null,
     Array.isArray(card.options) ? card.options.map(String) : [],
