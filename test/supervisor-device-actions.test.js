@@ -340,3 +340,58 @@ test("a catch-up taken while Active Work cannot be read keeps the outcome cursor
   assert.deepEqual(back.body.outcomes.map((o) => o.id), ["aw_done"], "the outcome verified meanwhile still shows");
   assert.equal(back.body.outcomesUnavailable, undefined);
 });
+
+test("a remote merge the computer may have run keeps its key: a retry never runs it twice", async (t) => {
+  const computer = harness(t);
+  const capability = createFleetCapability(computer.supervisor);
+  let posts = 0;
+  const runtime = { nodeCapabilities: { dispatch: async (nodeId, cap, op, payload) => {
+    if (payload?.method === "POST") {
+      posts += 1;
+      throw Object.assign(new Error("fleet request timed out"), { nodeAcknowledged: true });
+    }
+    return capability.invoke(op, payload);
+  } } };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "fleet-computer" });
+  const main = createFleetRoute({ supervisor: remote, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "openagi-main-amb-")) });
+  await remote.refresh();
+  const body = { op: "primary", idempotencyKey: "phone-act-ambiguous-01" };
+  const first = await main("POST", "/fleet/api/cards/fq_merge/act", new URL("http://localhost/x"), async () => body);
+  assert.equal(first.body.result.outcome, "ambiguous");
+  const again = await main("POST", "/fleet/api/cards/fq_merge/act", new URL("http://localhost/x"), async () => body);
+  assert.equal(again.body.duplicate, true);
+  assert.equal(posts, 1, "dispatched once");
+});
+
+test("a question reworded or given other choices is a new decision", () => {
+  const card = { id: "fq_q", questionId: "fq_q", kind: "decision", questionItems: [
+    { itemId: "database", question: "**Database:** Should we use PostgreSQL, or MySQL?", choices: ["PostgreSQL", "MySQL"], state: { status: "unanswered" } }] };
+  const changed = { ...card, questionItems: [{ ...card.questionItems[0], question: "**Database:** Should we use Redis, or SQLite?", choices: ["Redis", "SQLite"] }] };
+  const answered = { ...card, questionItems: [{ ...card.questionItems[0], state: { status: "delivered", answer: "MySQL" } }] };
+  assert.notEqual(cardRevision(changed), cardRevision(card));
+  assert.equal(cardRevision(answered), cardRevision(card), "answering is not a new decision");
+});
+
+test("paging never skips entries that share a time at the boundary", () => {
+  const same = iso(30);
+  const activeWork = Array.from({ length: 11 }, (_, i) => ({ id: `aw_${String(i).padStart(2, "0")}`, goal: `G${i}`, state: "done", outcomeVerified: true, verifiedAt: same }));
+  const cursor = new CatchUpCursor();
+  const first = buildCatchUp({ state: { cards: [], questions: [], actions: [] }, activeWork, seen: cursor.read(), now: NOW });
+  assert.equal(first.outcomes.length, 10);
+  assert.equal(first.moreOutcomes, 1);
+  cursor.markSeen(first.seenToken);
+  const second = buildCatchUp({ state: { cards: [], questions: [], actions: [] }, activeWork, seen: cursor.read(), now: NOW + 60_000 });
+  assert.deepEqual(second.outcomes.map((o) => o.id), ["aw_10"]);
+  cursor.markSeen(second.seenToken);
+  assert.equal(buildCatchUp({ state: { cards: [], questions: [], actions: [] }, activeWork, seen: cursor.read(), now: NOW + 120_000 }).outcomes.length, 0);
+});
+
+test("judge verdicts are not reported as actions, and executions are dated when they ran", () => {
+  const actions = [
+    { id: "fa_judge", kind: "judge", playbook: "resume", status: "done", reason: "wait: agent is busy", at: iso(20) },
+    { id: "fa_exec", playbook: "precedent:prec_1", status: "sent", detail: "Approved, as you did before", at: iso(60 * 3), finishedAt: iso(10) }
+  ];
+  const seenBeforeRun = { at: iso(60), outcomesAt: iso(60), actionsAt: iso(60), revisions: {} };
+  const catchUp = buildCatchUp({ state: { cards: [], questions: [], actions }, seen: seenBeforeRun, now: NOW });
+  assert.deepEqual(catchUp.actions.map((a) => a.id), ["fa_exec"], "proposed before the look, run after it: listed; the judge record is not");
+});

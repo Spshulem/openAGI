@@ -46,12 +46,12 @@ test("a goal verified after the phone opted in alerts once; older, unverified an
     { id: "active", goal: "Still going", state: "active", outcomeVerified: false }
   ];
   h.now = T0 + 10 * 60_000;
-  await h.push.flush();
+  await h.push.flush(); await h.push.outcomesTask;
   assert.equal(h.alerts().length, 0, "nothing verified since opting in");
 
   h.work.items.push(done("shipped", 12));
   h.now = T0 + 15 * 60_000;
-  await h.push.flush();
+  await h.push.flush(); await h.push.outcomesTask;
   const alerts = h.alerts();
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0].questionId, "outcome:shipped");
@@ -62,14 +62,14 @@ test("a goal verified after the phone opted in alerts once; older, unverified an
   assert.equal(h.sent[0].collapseId, "outcome:shipped");
 
   // Later passes (unchanged Active Work) send nothing more.
-  await h.push.flush();
-  await h.push.flush();
+  await h.push.flush(); await h.push.outcomesTask;
+  await h.push.flush(); await h.push.outcomesTask;
   assert.equal(h.alerts().length, 1);
   // Survives a restart.
   const again = new MobilePush({ store: new MobilePushStore({ dir: path.dirname(h.store.file) }), supervisor: h.push.supervisor,
     relayUrl: "https://relay.test/", fetch: async (u, i) => { h.sent.push(JSON.parse(i.body)); return { ok: true, status: 200, json: async () => ({ ok: true }) }; },
     now: () => T0 + 20 * 60_000, timers: { setTimeout: () => 0, clearTimeout() {} }, log: () => {} });
-  await again.flush();
+  await again.flush(); await again.outcomesTask;
   assert.equal(h.alerts().length, 1);
 });
 
@@ -77,7 +77,7 @@ test("phones that did not opt in, or have alerts off, get no outcome alerts", as
   const h = harness(t, { outcomes: false });
   h.work.items = [done("shipped", 5)];
   h.now = T0 + 10 * 60_000;
-  await h.push.flush();
+  await h.push.flush(); await h.push.outcomesTask;
   assert.equal(h.alerts().length, 0);
   assert.equal(validatePushRegistration({ pass: "p1.x", key: crypto.randomBytes(32).toString("base64url"), env: "sandbox", outcomes: "yes" }).ok, false);
 });
@@ -98,15 +98,24 @@ test("only verified done items count, newest first", () => {
 test("an outcome verified while the read was cached still alerts when the cache runs out", async (t) => {
   const h = harness(t);
   h.now = T0 + 10 * 60_000;
-  await h.push.flush();
+  await h.push.flush(); await h.push.outcomesTask;
   h.work.items = [done("late", 10.2)];
   h.now = T0 + 10 * 60_000 + 20_000;
-  await h.push.flush();
+  await h.push.flush(); await h.push.outcomesTask;
   assert.equal(h.alerts().length, 0, "served from the cache: not seen yet");
   const wake = h.pending.filter((p) => p.at === T0 + 11 * 60_000);
   assert.equal(wake.length, 1, "a re-read is scheduled for when the cache runs out");
   h.now = T0 + 11 * 60_000;
   wake[0].fn();
-  await h.push.flushing;
+  await h.push.outcomesTask;
   assert.deepEqual(h.alerts().map((a) => a.questionId), ["outcome:late"]);
+});
+
+test("a slow outcome read never holds up question alerts", async (t) => {
+  const h = harness(t);
+  h.push.supervisor.getState = () => ({ questions: [{ id: "fq_now", status: "open", title: "Needs you now", body: "", options: ["Yes", "No"], threadKey: "codex:a" }], snapshot: { threads: [] } });
+  h.push.supervisor.getActiveWork = () => new Promise(() => {});
+  h.now = T0 + 10 * 60_000;
+  await h.push.flush();
+  assert.deepEqual(h.alerts().map((a) => a.questionId), ["fq_now"], "the question alert went out while outcomes were still loading");
 });

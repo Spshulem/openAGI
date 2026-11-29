@@ -56,7 +56,11 @@ export function cardRevision(card, question = null) {
     Array.isArray(card.options) ? card.options.map(String) : [],
     action(card.primaryAction),
     action(card.secondaryAction),
-    Array.isArray(card.questionItems) ? card.questionItems.map((it) => String(it?.itemId ?? it?.id ?? "")) : []
+    // Each question's id, wording and choices; never its answer state.
+    Array.isArray(card.questionItems)
+      ? card.questionItems.map((it) => [String(it?.itemId ?? it?.id ?? ""), String(it?.question ?? ""),
+        Array.isArray(it?.choices) ? it.choices.map(String) : []])
+      : []
   ]).slice(0, 16);
 }
 
@@ -115,11 +119,9 @@ export function staleReason(state, cardId, expected = null) {
 /// queued delivery, may have acted and is never in this set.
 export function definitelyNotActed(result) {
   if (!result || typeof result !== "object") return false;
-  const outcome = result.outcome ?? result.delivery?.outcome ?? null;
-  if (outcome === "ambiguous" || outcome === "queued" || outcome === "delivered") return false;
-  if (outcome === "refused") return true;
-  if (result.kind === "error") return false;
-  return result.ok === false && ["blocked", "unsupported", "owner_required", "refused"].includes(String(result.status ?? ""));
+  // Only an explicit refusal: anything else that failed (a blocked merge, a
+  // timeout the computer acknowledged) may have acted and keeps its key.
+  return (result.outcome ?? result.delivery?.outcome ?? null) === "refused";
 }
 
 /// Remembers each keyed card action and its outcome on disk, so a retry
