@@ -411,6 +411,12 @@ struct SupervisorView: View {
             reconcileFocus(previousIDs: previous)
         }
         .onAppear { restoreFocusIfNeeded() }
+        // Another Supervisor conversation was picked (this view stays): its
+        // own saved target, never the previous conversation's.
+        .onChange(of: conversation.identity) { _, _ in
+            didRestoreFocus = false
+            restoreFocusIfNeeded()
+        }
         .onChange(of: conversation.isSending) { _, sending in
             if !sending { Task { await refresh() } }
         }

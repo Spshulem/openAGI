@@ -41,11 +41,20 @@ public struct ChatComposerState: Codable, Equatable, Sendable {
     }
 
     /// `turns` with this turn's focus recorded (replacing an earlier entry
-    /// for the same id), bounded to `maxTurns`.
-    public static func recording(_ turn: TurnFocus, in turns: [TurnFocus]) -> [TurnFocus] {
+    /// for the same id). Keeps the newest `maxTurns`, plus every turn in
+    /// `retryable` however old: a failed or unconfirmed turn can still be
+    /// retried, and must go out about the same item.
+    public static func recording(_ turn: TurnFocus, in turns: [TurnFocus], retryable: Set<String> = []) -> [TurnFocus] {
         var next = turns.filter { $0.requestID != turn.requestID }
         next.append(turn)
-        return Array(next.suffix(maxTurns))
+        return pruned(next, retryable: retryable)
+    }
+
+    /// Drops what no retry can need: beyond the newest `maxTurns`, only
+    /// turns in `retryable` stay.
+    public static func pruned(_ turns: [TurnFocus], retryable: Set<String>) -> [TurnFocus] {
+        let recent = Set(turns.suffix(maxTurns).map(\.requestID))
+        return turns.filter { recent.contains($0.requestID) || retryable.contains($0.requestID) }
     }
 
     /// Drafts beyond this are cut when saved (the hub takes 64 KiB).

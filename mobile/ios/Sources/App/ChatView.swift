@@ -267,7 +267,8 @@ struct ChatConversationView: View {
         .onDisappear { dictation.stop(); stopVoice() }
         .onChange(of: conversation.identity) { _, _ in dictation.stop(); stopVoice() }
         // "This" means the card on screen now, not the one voice started on.
-        .onChange(of: conversation.focusedCardID) { _, id in voice?.setFocus(VoiceFocus(questionId: id)) }
+        .onChange(of: conversation.focusedCardID) { _, _ in voice?.setFocus(voiceFocus) }
+        .onChange(of: conversation.focusedThreadKey) { _, _ in voice?.setFocus(voiceFocus) }
         .onChange(of: conversation.composerFocusRequest) { _, _ in composerFocused = true }
         .onChange(of: conversation.isSending) { _, sending in
             if !sending {
@@ -763,10 +764,17 @@ struct ChatConversationView: View {
             }
             let session = voice ?? VoiceSession(server: model.credentials.server, token: model.credentials.token, audio: VoiceAudio())
             session.onTurnSaved = { [conversation] in Task { await conversation.refresh() } }
-            session.setFocus(VoiceFocus(questionId: conversation.focusedCardID))
+            session.setFocus(voiceFocus)
             voice = session
             session.handsFree(true)
         }
+    }
+
+    // The item the composer names: a decision, or a coding thread asked
+    // about from its detail view. Voice hears "this" the same way.
+    private var voiceFocus: VoiceFocus {
+        VoiceFocus(threadKey: conversation.focusedCardID == nil ? conversation.focusedThreadKey : nil,
+                   questionId: conversation.focusedCardID)
     }
 
     private var voiceActive: Bool { (voice?.status.phase ?? .idle) != .idle || pendingVoiceStart != nil }

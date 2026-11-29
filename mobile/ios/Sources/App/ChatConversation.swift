@@ -169,7 +169,20 @@ final class ChatConversation {
     }
 
     private func recordFocus(_ focus: ChatTurnFocus, for requestID: String) {
-        turnFocus = ChatComposerState.recording(.init(requestID: requestID, cardID: focus.cardID, threadKey: focus.threadKey), in: turnFocus)
+        turnFocus = ChatComposerState.recording(.init(requestID: requestID, cardID: focus.cardID, threadKey: focus.threadKey),
+                                                in: turnFocus, retryable: retryableTurnIDs)
+    }
+
+    // Turns that can still be sent again: failed (Try again), never
+    // confirmed by main, or queued. Their focus is never aged out.
+    private var retryableTurnIDs: Set<String> {
+        var ids = Set(messages.compactMap { message -> String? in
+            guard message.role == .assistant, message.isFailed || message.autoRetry || (message.isStreaming && !message.accepted)
+            else { return nil }
+            return message.requestID
+        })
+        ids.formUnion(queue.items.map(\.requestID))
+        return ids
     }
 
     private func focus(of requestID: String?) -> ChatTurnFocus? {

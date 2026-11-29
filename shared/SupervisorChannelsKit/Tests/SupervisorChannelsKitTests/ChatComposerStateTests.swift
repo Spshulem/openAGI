@@ -30,6 +30,22 @@ final class ChatComposerStateTests: XCTestCase {
         XCTAssertNotNil(state.encoded(), "turns alone are worth keeping")
     }
 
+    func testARetryableTurnKeepsItsFocusHoweverManyTurnsFollow() {
+        var turns: [ChatComposerState.TurnFocus] = []
+        turns = ChatComposerState.recording(.init(requestID: "ios-failed", cardID: "fq_a", threadKey: nil), in: turns)
+        for n in 0..<50 {
+            turns = ChatComposerState.recording(.init(requestID: "ios-\(n)", cardID: nil, threadKey: nil), in: turns,
+                                                retryable: ["ios-failed"])
+        }
+        XCTAssertEqual(turns.first(where: { $0.requestID == "ios-failed" })?.cardID, "fq_a",
+                       "a failed turn still offered Try again keeps its decision")
+        XCTAssertEqual(turns.count, ChatComposerState.maxTurns + 1)
+        // Once it is no longer retryable, it ages out with the rest.
+        turns = ChatComposerState.pruned(turns, retryable: [])
+        XCTAssertNil(turns.first(where: { $0.requestID == "ios-failed" }))
+        XCTAssertEqual(turns.count, ChatComposerState.maxTurns)
+    }
+
     func testAFileFromBeforeTurnsDecodes() {
         let old = Data(#"{"draft":"hi","focusedCardID":"fq_a"}"#.utf8)
         XCTAssertEqual(ChatComposerState.decode(old), ChatComposerState(draft: "hi", focusedCardID: "fq_a"))

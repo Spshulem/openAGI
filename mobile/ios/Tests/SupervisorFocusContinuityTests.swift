@@ -126,6 +126,24 @@ final class SupervisorFocusContinuityTests: XCTestCase {
     }
 
     @MainActor
+    func testAFailedTurnKeepsItsItemEvenAfterManyLaterTurns() async throws {
+        var calls = 0
+        stub { _ in
+            calls += 1
+            return calls == 1 ? (503, #"{"error":"agent-host-disabled"}"#) : (200, self.replyStream)
+        }
+        let chat = conversation()
+        chat.focusedCardID = "fq_fixture_a"
+        await chat.send("Approve the read-only preview?")
+        let failed = try XCTUnwrap(chat.messages.last(where: { $0.isFailed }))
+        chat.focusedCardID = nil
+        for n in 0..<35 { await chat.send("Later general message \(n)") }
+        await chat.retry(failed)
+        XCTAssertEqual(sentBodies.last?["focusedCardId"] as? String, "fq_fixture_a",
+                       "Try again still goes out about the decision it was written about")
+    }
+
+    @MainActor
     func testTheDraftAndReplyTargetSurviveARelaunchAndForgettingClearsThem() async {
         stub { _ in (200, self.replyStream) }
         let store = ChatHistoryStore(thread: "supervisor", directory: directory)
