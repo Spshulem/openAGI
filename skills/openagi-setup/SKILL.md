@@ -118,9 +118,10 @@ says not ready, see **Recovery: CLI not seen**.
 - Dashboard login: until a dashboard login exists, `OA doctor` keeps showing
   `setup … first-run` and every dashboard page sends you to `/setup`. Docker
   installs already have one. Otherwise the person opens
-  `http://127.0.0.1:43210/setup` on this machine and saves the login there. A
-  model chosen above shows as already connected. Don't create, print, or copy
-  that login yourself.
+  `http://127.0.0.1:43210/setup` on this machine. The CLI provider chosen above
+  is preselected (Claude Code or Codex). **Continue**, then **Connect & verify**,
+  re-checks it with one short prompt and saves the dashboard login without
+  changing the provider. Don't create, print, or copy that login yourself.
 - Browser choices: tell the person to open `http://127.0.0.1:43210/setup` on
   the OpenAGI machine and do the model step there. For Docker or another
   machine on the LAN, the installer already gave them a sign-in URL; don't ask

@@ -117,6 +117,10 @@ message and requires a model answer before handing off to chat.
 - **Anthropic / OpenAI:** enter your API key. Existing keys stay private and are
   kept when a field is blank. The model can be changed in Model options.
 - **ChatGPT plan:** sign in to an eligible account, then verify the connection.
+- **Claude Code / Codex subscription:** run `claude auth login` or `codex login`
+  on this computer, as the user OpenAGI runs as, then verify. No API key is
+  needed. If you chose one with `openagi provider use`, it is preselected
+  here, and verifying also saves your dashboard login.
 - **Ollama / LM Studio:** start the server, enter its URL ending in `/v1`, and
   the exact installed model name. Ollama defaults to
   `http://localhost:11434/v1`; for example, run `ollama pull llama3.2` and enter

@@ -46,6 +46,9 @@ function sandbox(t, { agents = ["claude", "codex"] } = {}) {
         OPENAGI_AUTH_TOKEN: SECRET,
         ANTHROPIC_API_KEY: `sk-ant-${SECRET}`,
         OPENAI_API_KEY: `sk-${SECRET}`,
+        // Root CI/dev containers: the root guard is tested separately below
+        // with a fake `id`, so the flows here run under any UID.
+        OPENAGI_SETUP_ALLOW_ROOT: "1",
         ...extraEnv
       }
     });
@@ -289,4 +292,16 @@ test("the manual path tells the person how to come back later", (t) => {
   assert.match(local.out, new RegExp(`sh ${SCRIPT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
   const downloaded = s.run(["--from-download"]);
   assert.match(downloaded.out, /curl -fsSL https:\/\/raw\.githubusercontent\.com\/Spshulem\/openAGI\/main\/scripts\/setup-agent\.sh -o setup-agent\.sh && sh setup-agent\.sh/);
+});
+
+test("as root it installs nothing and prints the command to run as the normal user", (t) => {
+  const s = sandbox(t);
+  // A fake `id` reports UID 0, so this runs the real guard without being root.
+  fs.writeFileSync(path.join(s.root, "bin", "id"), '#!/bin/sh\n[ "$1" = "-u" ] && { echo 0; exit 0; }\nexec /usr/bin/id "$@"\n', { mode: 0o755 });
+  const r = s.run(["--agent", "claude", "--launch"], { answers: "y\ny\n", extraEnv: { OPENAGI_SETUP_ALLOW_ROOT: "" } });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /Running as root, so no agent skill was installed/);
+  assert.match(r.out, /As your normal user, run: +sh .*setup-agent\.sh/);
+  assert.equal(r.launches, "");
+  assert.ok(!fs.existsSync(s.claudeSkill) && !fs.existsSync(s.handoff));
 });
