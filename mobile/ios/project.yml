@@ -209,6 +209,19 @@ targets:
         SKIP_INSTALL: "YES"
     dependencies:
       - package: SupervisorChannelsKit
+  # Paired iPhone + Watch smoke against a QA hub (skipped without one).
+  OpenAGIWatchUITests:
+    type: bundle.ui-testing
+    platform: watchOS
+    deploymentTarget: "10.0"
+    sources:
+      - path: WatchUITests
+    dependencies:
+      - target: OpenAGIWatch
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: OpenAGIWatch
   OpenAGITests:
     type: bundle.unit-test
     platform: iOS
@@ -240,3 +253,9 @@ schemes:
         OpenAGI: all
     test:
       targets: [OpenAGITests, OpenAGIUITests]
+  OpenAGIWatch:
+    build:
+      targets:
+        OpenAGIWatch: all
+    test:
+      targets: [OpenAGIWatchUITests]

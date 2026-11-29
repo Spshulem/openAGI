@@ -30,6 +30,13 @@ const args = Object.fromEntries(process.argv.slice(2).reduce((pairs, value, inde
 const out = path.resolve(args.out ?? "/tmp/openagi-supervisor-continuity-qa");
 const host = args.host ?? "127.0.0.1";
 const port = Number(args.port ?? 47812);
+// "record": card acts are recorded (acts.jsonl) and answered "sent", and the
+// decision closes, as a real answer would. Synthetic: nothing is acted on.
+// Default "refuse": every card act is refused.
+const actsMode = args.acts === "record" ? "record" : "refuse";
+// The first N acts fail with a hub error (503), to show a retry with the
+// same idempotency key reaches the hub once.
+let failFirstActs = Number(args["fail-first-acts"] ?? 0);
 fs.mkdirSync(out, { recursive: true });
 const dataDir = fs.mkdtempSync(path.join(out, "data-"));
 const ownerToken = crypto.randomBytes(24).toString("base64url");
@@ -56,18 +63,34 @@ const questions = [
     options: ["Pin to Node 22", "Hold"] }
 ];
 const rowsByKey = new Map(rows.map((row) => [row.key, row]));
-const cards = questions.map((question) => buildSupervisorCard(question, { rowsByKey }));
+let cards = questions.map((question) => buildSupervisorCard(question, { rowsByKey }));
 
 const runtime = createDurableRuntime({ dataDir });
 runtime.fleetSupervisor = {
   dataDir,
   getState: () => ({
     enabled: true, running: false, mode: "suggest", lastTickAt: now, nextTickAt: null,
-    questions, cards, actions: [], preferences: null,
+    questions: questions.filter((q) => q.status === "open"), cards, actions: [], preferences: null,
     snapshot: { at: now, threads: rows, sourceErrors: {} }
   }),
-  // Read-only fixture: every action is refused and nothing is recorded.
-  actCard: async () => { throw Object.assign(new Error("QA fixture cards are read-only."), { status: 409 }); },
+  // Synthetic acts only. "refuse": every action is refused. "record": the
+  // action is written to acts.jsonl, answered "sent", and the card closes.
+  actCard: async (cardId, input) => {
+    if (actsMode !== "record") throw Object.assign(new Error("QA fixture cards are read-only."), { status: 409 });
+    if (failFirstActs > 0) {
+      failFirstActs -= 1;
+      append("acts.jsonl", { cardId, failed: "simulated hub failure (--fail-first-acts)" });
+      throw new Error("QA fixture: simulated hub failure");
+    }
+    const question = questions.find((q) => q.id === cardId);
+    if (!question || question.status !== "open") return null;
+    append("acts.jsonl", { cardId, op: input?.op ?? null, value: input?.value ?? null, items: input?.items ?? null });
+    question.status = "answered";
+    cards = cards.filter((c) => c.id !== cardId);
+    return { ok: true, kind: "answer", status: "sent", delivery: { status: "sent", detail: "QA fixture: recorded, nothing acted on." } };
+  },
+  getActiveWork: async () => ({ items: [{ id: "aw_qa", goal: "QA fixture: docs shipped", state: "done", outcomeVerified: true,
+    verifiedAt: new Date(Date.now() - 60_000).toISOString(), verifiedBy: "owner", prRef: "qa/fixture#9" }] }),
   answerQuestion: async () => { throw Object.assign(new Error("QA fixture questions are read-only."), { status: 409 }); }
 };
 
