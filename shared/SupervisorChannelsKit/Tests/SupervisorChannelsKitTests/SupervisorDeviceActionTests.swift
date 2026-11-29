@@ -59,6 +59,8 @@ final class SupervisorDeviceActionTests: XCTestCase {
                        .held("Held: waiting on a permission prompt in the agent's chat. It goes out by itself once that is answered."))
         if case .accepted = SupervisorActionResult.state(httpStatus: 200, body: ["result": ["outcome": "queued", "delivery": ["status": "queued"]]]) {} else { XCTFail("queued is accepted, not delivered") }
         if case .unconfirmed = SupervisorActionResult.state(httpStatus: 200, body: ["result": ["outcome": "ambiguous"]]) {} else { XCTFail("ambiguous stays unconfirmed") }
+        if case .unconfirmed = SupervisorActionResult.state(httpStatus: 200, body: ["duplicate": true, "result": ["ok": false, "status": "unconfirmed", "outcome": "ambiguous",
+            "detail": "This was sent, but OpenAGI restarted before it answered."]]) {} else { XCTFail("a send cut off by a hub restart is unconfirmed, not failed") }
         XCTAssertEqual(SupervisorActionResult.state(httpStatus: 200, body: ["result": ["ok": false, "status": "blocked", "detail": "Agent is gone"]]),
                        .failed("Agent is gone", retryable: false))
         XCTAssertEqual(SupervisorActionResult.state(httpStatus: 409, body: ["code": "stale", "reason": "superseded", "error": "This decision changed since it was shown. Nothing was sent; review the current one."]),

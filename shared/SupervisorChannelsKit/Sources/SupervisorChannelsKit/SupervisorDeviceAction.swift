@@ -184,6 +184,11 @@ public enum SupervisorActionResult {
             if delivery?["permissionRequired"] as? Bool == true || result?["permissionRequired"] as? Bool == true {
                 return .held("Held: waiting on a permission prompt in the agent's chat. It goes out by itself once that is answered.")
             }
+            // May have gone through (a merge the hub could not confirm, a
+            // send cut off by a hub restart): never "failed", never resent.
+            if outcome == "ambiguous" {
+                return .unconfirmed(detail.isEmpty ? "" : "Not confirmed: \(detail)")
+            }
             if result?["ok"] as? Bool == false || status == "blocked" || outcome == "refused" {
                 return .failed(detail.isEmpty ? "the hub refused it" : detail, retryable: false)
             }
