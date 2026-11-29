@@ -141,6 +141,12 @@ final class SupervisorDeviceActionTests: XCTestCase {
         XCTAssertEqual(catchUp.actions.first?.summary, "Resumed the docs session")
         XCTAssertEqual(catchUp.decisions.first?.choices, ["Merge", "Hold"])
         XCTAssertEqual(catchUp.seenToken.revisions["fq_merge"], "0123456789abcdef")
+        XCTAssertNil(catchUp.seenToken.outcomesAt, "an older hub's token decodes")
+        let paged = json.replacingOccurrences(of: #""seenToken":{"at":"2026-11-29T20:00:00.000Z","#,
+                                              with: #""moreOutcomes":3,"seenToken":{"at":"2026-11-29T20:00:00.000Z","outcomesAt":"2026-11-29T19:45:00.000Z","actionsAt":"2026-11-29T20:00:00.000Z","#)
+        let next = try JSONDecoder().decode(SupervisorCatchUp.self, from: Data(paged.utf8))
+        XCTAssertEqual(next.moreOutcomes, 3)
+        XCTAssertEqual(next.seenToken.outcomesAt, "2026-11-29T19:45:00.000Z")
         XCTAssertFalse(catchUp.isEmpty)
     }
 }
