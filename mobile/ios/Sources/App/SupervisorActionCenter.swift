@@ -43,7 +43,8 @@ final class SupervisorActionCenter {
     func start() {
         guard pathMonitor == nil else { return }
         let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] path in
+        // @Sendable: called on the monitor's queue, not the main actor.
+        monitor.pathUpdateHandler = { @Sendable [weak self] path in
             guard path.status == .satisfied else { return }
             Task { @MainActor in self?.drain() }
         }
