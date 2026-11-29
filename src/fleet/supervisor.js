@@ -47,6 +47,7 @@ import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseo
 const HANDOFF_SETTLE_MS = 24 * 60 * 60 * 1000;
 import { applyPaseoSessionSettings, parsePaseoSettingsTarget, readPaseoSessionSettings } from "./paseo-settings.js";
 import { OwnerPrecedentStore } from "./precedent-memory.js";
+import { supervisorOwnerGuidance } from "../owner-guidance.js";
 import * as antigravity from "./sources/antigravity.js";
 import * as buildbot3 from "./sources/buildbot3.js";
 import * as claude from "./sources/claude.js";
@@ -4338,6 +4339,17 @@ export class FleetSupervisor {
     });
   }
 
+  // What the background review reads as the owner's own words: the
+  // fleet-supervisor SKILL.md notes, then the owner's standing rules and
+  // supervisor-* procedures from memory and skills, so a rule saved in one
+  // chat shapes later reviews too.
+  reviewOwnerNotes() {
+    const notes = loadOwnerNotes(this.dataDir);
+    let guidance = "";
+    try { guidance = supervisorOwnerGuidance(this.runtime, { dataDir: this.dataDir, includeIndex: false }).text; } catch { guidance = ""; }
+    return [notes, guidance].filter((part) => part && part.trim()).join("\n\n");
+  }
+
   get precedentMemory() {
     if (!this._precedentMemory) {
       this._precedentMemory = new OwnerPrecedentStore({
@@ -7302,7 +7314,7 @@ export class FleetSupervisor {
       let verdicts;
       try {
         const rest = [...others, ...ordered.filter((question) => !remaining.includes(question))];
-        verdicts = await reviewQuestions({ questions: remaining, others: rest, contextFor: (question) => reviewContext(question, scope), runModel: this.reviewRunner, now, ownerNotes: loadOwnerNotes(this.dataDir) });
+        verdicts = await reviewQuestions({ questions: remaining, others: rest, contextFor: (question) => reviewContext(question, scope), runModel: this.reviewRunner, now, ownerNotes: this.reviewOwnerNotes() });
       } catch (error) {
         const detail = clampText(redactSecrets(error?.message ?? String(error)), 200);
         this.lastReview = { ...this.lastReview, failedAt: now, error: detail, ran: this.reviewRunner?.lastRun ?? null };
