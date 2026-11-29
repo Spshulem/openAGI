@@ -11,7 +11,7 @@ struct OpenAGIWatchApp: App {
     var body: some Scene {
         WindowGroup {
             NavigationStack {
-                WatchFixture.screen ?? AnyView(WatchHomeView())
+                WatchFixture.screen ?? WatchFixture.chatConfirm ?? AnyView(WatchHomeView())
             }
             .environment(store)
             .sheet(isPresented: Binding(

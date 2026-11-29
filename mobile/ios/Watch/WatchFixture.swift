@@ -43,6 +43,16 @@ enum WatchFixture {
             transcripts: ["rec-fixture": .ready("What does that unblock?")])
     }
 
+    /// `--ui-watch-chat=<text>` (end-to-end smoke only): open the real
+    /// confirmation for a Supervisor message, as after hold-to-talk.
+    static var chatConfirm: AnyView? {
+        guard let arg = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--ui-watch-chat=") }) else { return nil }
+        let text = String(arg.dropFirst("--ui-watch-chat=".count))
+        let action = SupervisorDeviceAction(id: SupervisorDeviceAction.newID(prefix: "watch"), kind: .chat(text: text),
+                                            target: SupervisorActionTarget(headline: "Supervisor chat"), label: "Send", origin: .watch)
+        return AnyView(WatchConfirmView(action: action, onClose: {}))
+    }
+
     static var screen: AnyView? {
         guard ProcessInfo.processInfo.arguments.contains("--ui-watch-fixture"),
               let arg = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--ui-watch-screen=") }) else { return nil }

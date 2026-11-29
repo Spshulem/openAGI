@@ -167,3 +167,75 @@ final class SupervisorContinuityHubTests: XCTestCase {
         capture("continuity-4-switched-decision", app)
     }
 }
+
+// The iPhone's catch-up and confirm-before-send, against the QA hub in
+// --acts record mode (synthetic; acts are recorded, nothing is acted on).
+@MainActor
+final class SupervisorDeviceActionsHubTests: XCTestCase {
+    private func hubEnv() throws -> [String: String] {
+        let env = ProcessInfo.processInfo.environment
+        guard let url = env["OPENAGI_UI_HUB_URL"], let node = env["OPENAGI_UI_HUB_NODE"], let token = env["OPENAGI_UI_HUB_TOKEN"],
+              env["OPENAGI_UI_HUB_ACTS"] == "record" else {
+            throw XCTSkip("Runs only against a QA hub recording acts")
+        }
+        return ["OPENAGI_UI_HUB_URL": url, "OPENAGI_UI_HUB_NODE": node, "OPENAGI_UI_HUB_TOKEN": token]
+    }
+
+    private func capture(_ name: String, _ app: XCUIApplication) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private func element(_ app: XCUIApplication, _ id: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: id).firstMatch
+    }
+
+    func testANotificationAnswerIsConfirmedAgainstTheLiveCardThenSentOnce() throws {
+        let env = try hubEnv()
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--ui-hub", "--ui-hub-reset", "--ui-pending-answer=fq-qa-bucket|Keep the name"]
+        app.launchEnvironment = env
+        app.launch()
+        let summary = element(app, "confirm-summary")
+        XCTAssertTrue(summary.waitForExistence(timeout: 30), "the answer is confirmed first, against the live card")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Rename the QA staging bucket")).firstMatch.exists)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Goes to:")).firstMatch.exists)
+        capture("iphone-1-confirm-notification-answer", app)
+        element(app, "confirm-send").tap()
+        let status = element(app, "confirm-status")
+        let sent = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Sent"), object: status)
+        XCTAssertEqual(XCTWaiter.wait(for: [sent], timeout: 120), .completed, "shows sent only once the hub accepted it")
+        capture("iphone-2-confirm-sent", app)
+        element(app, "confirm-close").tap()
+
+        // The same notification answer again: the card is closed now.
+        app.terminate()
+        app.launch()
+        let nothing = element(app, "confirm-nothing-to-send")
+        XCTAssertTrue(nothing.waitForExistence(timeout: 30), "an answered decision sends nothing")
+        capture("iphone-3-already-answered", app)
+    }
+
+    func testTheCatchUpShowsWhatChangedAndClearsOnceSeen() throws {
+        let env = try hubEnv()
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--ui-hub", "--ui-hub-reset"]
+        app.launchEnvironment = env
+        app.launch()
+        app.tabBars.buttons["Chat"].firstMatch.tap()
+        app.buttons["chat-conversations"].firstMatch.tap()
+        element(app, "conversation-supervisor").tap()
+        let banner = element(app, "supervisor-catch-up-banner")
+        XCTAssertTrue(banner.waitForExistence(timeout: 30), "a catch-up with something new shows on open")
+        capture("iphone-4-catch-up-banner", app)
+        banner.tap()
+        XCTAssertTrue(element(app, "supervisor-catch-up").waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["QA fixture: docs shipped"].exists, "the verified outcome")
+        capture("iphone-5-catch-up", app)
+        element(app, "catch-up-done").tap()
+        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: banner)
+        XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 30), .completed, "seen: not shown again")
+    }
+}

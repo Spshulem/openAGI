@@ -127,7 +127,9 @@ struct RootTabView: View {
             let client = model.client
             SupervisorActionCenter.shared.clientFactory = { client }
             SupervisorActionCenter.shared.start()
-            if runsBackgroundServices { WatchBridge.shared.start() }
+            // Also in the app-to-hub smoke (--ui-hub), so the paired Watch
+            // simulator reaches the QA hub through this phone.
+            if runsBackgroundServices || ProcessInfo.processInfo.arguments.contains("--ui-hub") { WatchBridge.shared.start() }
         }
         .sheet(isPresented: Binding(
             get: { PushRouter.shared.pendingNotificationAction != nil },
