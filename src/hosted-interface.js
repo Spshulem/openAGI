@@ -1432,7 +1432,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             specificity: standing ? 0.85 : 0.7,
             repetition: 0.4,
             novelty: 0.5,
-            ...(standing ? { locked: true, metadata: { userAuthored: true, ownerRule: true, channel: "dashboard" } } : {})
+            ...(standing ? { locked: true, metadata: { userAuthored: true, ownerRule: true, ownerRuleAt: new Date().toISOString(), channel: "dashboard" } } : {})
           },
           { source: "memory-import", strength: standing ? 1 : importance === "high" ? 0.85 : 0.6 }
         );
@@ -1460,7 +1460,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           source: "dashboard-correction",
           // The owner's own correction: if it inherits the rule tag, it is
           // still the owner's rule (see isOwnerRule).
-          metadata: { userAuthored: true, ownerRule: true, channel: "dashboard" }
+          metadata: { userAuthored: true, ownerRule: true, ownerRuleAt: new Date().toISOString(), channel: "dashboard" }
         });
         return sendJson(res, 200, {
           id: result.item.id,

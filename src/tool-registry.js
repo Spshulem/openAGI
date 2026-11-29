@@ -716,7 +716,7 @@ export function registerCoreTools(registry, runtime) {
             // Locked like a correction: a standing rule neither decays nor is
             // evicted; it lasts until the owner corrects it.
             locked: true,
-            metadata: { agentId: context.agentId, sessionId: context.sessionId, userAuthored: true, ownerRule: true, ownerVia: context.__owner.via ?? null }
+            metadata: { agentId: context.agentId, sessionId: context.sessionId, userAuthored: true, ownerRule: true, ownerRuleAt: nowIso(), ownerVia: context.__owner.via ?? null }
           },
           { source: "remember-tool", strength: 1 }
         );
@@ -814,7 +814,7 @@ export function registerCoreTools(registry, runtime) {
         ...(ruleOwner ? {} : { protectedTags: [OWNER_RULE_TAG] }),
         // ownerRule: provenance for a correction that is (or keeps) a rule;
         // isOwnerRule also needs the tag, so it means nothing on other facts.
-        metadata: { agentId: context.agentId, sessionId: context.sessionId, ...(owner ? { userAuthored: true } : {}), ...(ruleOwner ? { ownerRule: true } : {}) }
+        metadata: { agentId: context.agentId, sessionId: context.sessionId, ...(owner ? { userAuthored: true } : {}), ...(ruleOwner ? { ownerRule: true, ownerRuleAt: nowIso() } : {}) }
       });
       return {
         id: result.item.id,
