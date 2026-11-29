@@ -136,7 +136,13 @@ struct SupervisorCatchUpView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section { Text(catchUp.summary).font(.subheadline) }
+                Section {
+                    Text(catchUp.summary).font(.subheadline)
+                    if catchUp.outcomesUnavailable == true {
+                        Text("Finished work couldn't be checked just now; it will show next time.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
                 if !catchUp.outcomes.isEmpty {
                     Section("Finished and verified") {
                         ForEach(catchUp.outcomes) { outcome in
