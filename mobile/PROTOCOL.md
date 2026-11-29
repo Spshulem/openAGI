@@ -304,6 +304,8 @@ listed path are refused with `401`. Shapes are the daemon's
     outcome back with `duplicate: true`, or waits for it while it runs, and
     never acts again (also after a hub restart). The same key with a
     different action is `409 {code: "idempotency_conflict", sent: false}`.
+    A result known not to have acted (`outcome: "refused"`, or blocked with
+    nothing sent) is not kept: the same key can try again.
   - `expected: {revision?, headSha?, itemIds?}`: what the device showed.
     When the decision was answered (`itemIds` already delivered or queued),
     resolved (closed) or superseded (another revision, another PR head), the
@@ -317,8 +319,12 @@ listed path are refused with `401`. Shapes are the daemon's
   on its own, and decisions new or changed since the owner last looked
   (`since`; the last 24 h on a first look). Decisions at the revision the
   owner already saw are counted in `unchangedDecisions`, not listed.
-- `POST /fleet/api/catch-up/seen` with the `seenToken` (`{at, revisions}`)
-  records that look for every device. It never moves backwards.
+  Outcomes and actions come oldest unseen first, at most 10 each; more are
+  counted in `moreOutcomes` / `moreActions` and listed on the next look.
+- `POST /fleet/api/catch-up/seen` with the `seenToken` (`{at, outcomesAt,
+  actionsAt, revisions}`) records that look for every device: the
+  decisions it showed and how far each list was shown. It never moves
+  backwards.
 - `GET /mobile/capabilities` reports `catchUp`, `cardActGuards` and
   `outcomeAlerts` when the hub has them.
 
