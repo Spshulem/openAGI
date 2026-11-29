@@ -257,10 +257,14 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
       // looked. `seen` records that look, for every device.
       if (parts.length === 1 && parts[0] === "catch-up") {
         if (method !== "GET") return fail(405, "Use GET.");
-        let activeWork = [];
+        // null: not read (no Active Work here, or the fleet computer is out
+        // of reach). The catch-up then keeps its outcome cursor.
+        let activeWork = null;
         if (typeof supervisor.getActiveWork === "function") {
-          try { activeWork = (await supervisor.getActiveWork({ limit: 60, includeDone: true, verifiedOnly: true }))?.items ?? []; }
-          catch { activeWork = []; }
+          try {
+            const items = (await supervisor.getActiveWork({ limit: 60, includeDone: true, verifiedOnly: true }))?.items;
+            activeWork = Array.isArray(items) ? items : null;
+          } catch { activeWork = null; }
         }
         return ok(buildCatchUp({ state: supervisor.getState(), activeWork, seen: catchUpCursor.read() }));
       }
