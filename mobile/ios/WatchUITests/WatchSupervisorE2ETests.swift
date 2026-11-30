@@ -31,6 +31,16 @@ final class WatchSupervisorE2ETests: XCTestCase {
         app.descendants(matching: .any).matching(identifier: id).firstMatch
     }
 
+    /// The settled status still reads the same a few seconds later, after
+    /// any late report from the phone has landed.
+    private func staysSettled(_ app: XCUIApplication, beginsWith prefix: String? = nil, containing text: String? = nil) -> Bool {
+        Thread.sleep(forTimeInterval: 6)
+        let label = element(app, "watch-confirm-status").label
+        if let prefix { return label.hasPrefix(prefix) }
+        if let text { return label.range(of: text, options: .caseInsensitive) != nil }
+        return true
+    }
+
     private func waitForLabel(_ app: XCUIApplication, _ id: String, containing text: String, timeout: TimeInterval) -> Bool {
         waitForLabel(app, id, matching: NSPredicate(format: "label CONTAINS[c] %@", text), timeout: timeout)
     }
@@ -97,6 +107,7 @@ final class WatchSupervisorE2ETests: XCTestCase {
             // "Not sent yet" of a queued or failed attempt.
             XCTAssertTrue(waitForLabel(app, "watch-confirm-status", matching: NSPredicate(format: "label BEGINSWITH %@", "Sent"), timeout: 180),
                           "sent once the hub accepted it (after the retry)")
+            XCTAssertTrue(staysSettled(app, beginsWith: "Sent"), "a late report never undoes it")
             capture("watch-e2e-3-sent", app)
         }
 
@@ -123,6 +134,7 @@ final class WatchSupervisorE2ETests: XCTestCase {
             }
             XCTAssertTrue(waitForLabel(app, "watch-confirm-status", containing: "Nothing was sent", timeout: 120),
                           "a decision answered elsewhere sends nothing")
+            XCTAssertTrue(staysSettled(app, containing: "Nothing was sent"), "a late report never undoes it")
             capture("watch-e2e-4-stale-not-sent", app)
         }
     }
