@@ -136,8 +136,8 @@ final class SupervisorActionCenter {
             // conversation as typed text, and the action id as the turn id,
             // so a resend is one message.
             do {
-                _ = try await client.enqueueMessage(thread: .supervisor, text: text, requestId: Self.turnID(action.id))
-                return .accepted("Sent to Supervisor. The reply appears in the Supervisor chat.")
+                let reply = try await client.enqueueQueuedMessage(thread: .supervisor, text: text, requestId: Self.turnID(action.id))
+                return SupervisorActionResult.queued(duplicate: reply.duplicate, outcome: reply.outcome)
             } catch let refused as HubQueueRefused {
                 return .failed(refused.displayMessage, retryable: false)
             } catch {

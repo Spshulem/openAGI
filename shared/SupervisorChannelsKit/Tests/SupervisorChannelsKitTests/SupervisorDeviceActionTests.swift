@@ -197,6 +197,19 @@ final class SupervisorDeviceActionTests: XCTestCase {
         XCTAssertEqual(items?.first?.keys.sorted(), ["answer", "itemId"], "the wording is not sent")
     }
 
+    func testAQueuedChatMessageRemovedElsewhereNeverReadsAsSent() {
+        guard case .accepted = SupervisorActionResult.queued(duplicate: false, outcome: nil) else { return XCTFail() }
+        guard case .accepted = SupervisorActionResult.queued(duplicate: true, outcome: nil) else { return XCTFail("still queued: accepted") }
+        guard case .delivered = SupervisorActionResult.queued(duplicate: true, outcome: "complete") else { return XCTFail() }
+        for outcome in ["removed", "stopped", "not_run"] {
+            let state = SupervisorActionResult.queued(duplicate: true, outcome: outcome)
+            guard case let .notSent(reason, _) = state else { return XCTFail("\(outcome): \(state)") }
+            XCTAssertEqual(reason, outcome)
+            XCTAssertFalse(state.hubHasIt, "it never runs")
+        }
+        guard case .failed(_, false) = SupervisorActionResult.queued(duplicate: true, outcome: "failed") else { return XCTFail() }
+    }
+
     func testOutOfAutomaticTriesItWaitsForTheOwner() {
         var outbox = SupervisorActionOutbox()
         let action = card.action(for: card.choices[0], origin: .watch)

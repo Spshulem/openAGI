@@ -561,6 +561,17 @@ public actor DaemonClient {
     // to repeat with the same requestId: the hub keeps one.
     // `next`: "Send anyway" -- the hub puts it next and stops what runs now
     // in the same request; the outcome is only what the hub confirmed.
+    private struct EnqueueOutcome: Decodable { let duplicate: Bool?; let outcome: String? }
+
+    /// A plain-text message into the shared conversation's queue (the Watch's
+    /// path), returning what the hub says about it: a resend of the same id
+    /// carries how that turn already ended (complete, removed, stopped...).
+    public func enqueueQueuedMessage(thread: ConversationThread, text: String, requestId: String) async throws -> (duplicate: Bool, outcome: String?) {
+        let data = try await queueCall("/conversations/\(thread.rawValue)/queue", method: "POST", body: ["text": text, "requestId": requestId])
+        let decoded = try? ProtocolDecoder.json.decode(EnqueueOutcome.self, from: data)
+        return (decoded?.duplicate == true, decoded?.outcome)
+    }
+
     public func enqueueMessage(thread: ConversationThread, text: String, attachments: [ChatAttachment] = [],
                                focusedCardId: String? = nil, focusedThreadKey: String? = nil,
                                requestId: String, conversationId: String = "main",

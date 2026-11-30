@@ -245,6 +245,29 @@ public enum SupervisorActionResult {
         }
     }
 
+    /// A chat message put in the Supervisor conversation's queue. A resend of
+    /// the same id (`duplicate`) carries how that turn already ended: a
+    /// message removed or stopped there never runs, and must not read as sent.
+    public static func queued(duplicate: Bool, outcome: String?) -> SupervisorActionState {
+        guard duplicate, let outcome, !outcome.isEmpty else {
+            return .accepted("Sent to Supervisor. The reply appears in the Supervisor chat.")
+        }
+        switch outcome {
+        case "complete":
+            return .delivered("Sent to Supervisor. Its reply is in the Supervisor chat.")
+        case "removed":
+            return .notSent(reason: "removed", detail: "Removed from the Supervisor queue on another device. It won't run.")
+        case "stopped":
+            return .notSent(reason: "stopped", detail: "Stopped before it ran. Nothing reached the Supervisor.")
+        case "not_run":
+            return .notSent(reason: "not_run", detail: "It didn't run: the device that sent it was unpaired.")
+        case "interrupted":
+            return .failed("OpenAGI restarted before the reply. Send it again as a new message", retryable: false)
+        default:
+            return .failed("Supervisor couldn't finish it. Check the Supervisor chat", retryable: false)
+        }
+    }
+
     /// No answer at all (offline, timed out, connection dropped). With an
     /// idempotency key the hub acts at most once, so sending again is safe.
     public static func transportFailure(_ message: String) -> SupervisorActionState {

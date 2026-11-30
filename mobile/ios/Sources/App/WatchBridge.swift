@@ -26,6 +26,8 @@ final class WatchBridge: NSObject, WCSessionDelegate {
     /// Watch keeps them (marked unreachable) instead of losing them.
     private var lastCards: [SupervisorWatchCard] = []
     private var lastCardsAt: Date?
+    // The pairing those cards came from: kept only for that same pairing.
+    private var lastCardsPairing: String?
 
     private func fromWatch(_ action: SupervisorDeviceAction) -> Bool {
         action.origin == .watch || bridgedIDs.contains(action.id)
@@ -73,16 +75,21 @@ final class WatchBridge: NSObject, WCSessionDelegate {
         }
         // Unreachable hub: the last cards read, with their time, so the Watch
         // still shows them (as of then) and nothing reads as answered.
-        var snapshot = SupervisorWatchSnapshot(hubReachable: false, cards: lastCards)
-        snapshot.cardsAt = lastCardsAt
+        var snapshot = SupervisorWatchSnapshot(hubReachable: false, cards: [])
         if let client = SupervisorActionCenter.shared.clientFactory() {
             snapshot.pairing = client.pairingID
+            // Another OpenAGI's cached cards never show under this pairing.
+            if lastCardsPairing == client.pairingID {
+                snapshot.cards = lastCards
+                snapshot.cardsAt = lastCardsAt
+            }
             if let state = try? await client.fleetState() {
                 snapshot.hubReachable = true
                 snapshot.cards = SupervisorWatchCards.cards(from: state)
                 snapshot.openCardIds = SupervisorFormat.resolvedCards(state).prefix(500).map(\.id)
                 lastCards = snapshot.cards
                 lastCardsAt = Date()
+                lastCardsPairing = client.pairingID
                 snapshot.cardsAt = lastCardsAt
             }
             snapshot.catchUp = try? await client.fleetCatchUp()
