@@ -240,9 +240,17 @@ final class WatchLinkTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         var outbox = SupervisorActionOutbox()
         let action = SupervisorWatchCards.card(mergeCard).action(for: .init(label: "Merge", op: "merge", value: "merge"), origin: .watch)
-        outbox.enqueue(action)
+        // Confirmed for a pairing whose OpenAGI keeps one card action per key:
+        // resending after a relaunch cannot run it twice.
+        outbox.enqueue(action, pairing: self.client().pairingID)
         outbox.markSending(action.id)
+        // And one on an OpenAGI not known to: it may have gone through, so
+        // it is unconfirmed and never resent on its own.
+        let unguarded = SupervisorWatchCards.card(mergeCard).action(for: .init(label: "Merge", op: "merge", value: "merge"), origin: .watch)
+        outbox.enqueue(unguarded, pairing: "http://older-host.tail1234.ts.net:43210#mobile:old")
+        outbox.markSending(unguarded.id)
         defaults.set(outbox.encoded(), forKey: "supervisor.actionOutbox.v1")
+        defaults.set([self.client().pairingID: true], forKey: "supervisor.cardActGuards")
         stub(status: 200, body: #"{"result":{"ok":true,"delivery":{"status":"sent"}},"duplicate":true}"#)
         let relaunched = SupervisorActionCenter(defaults: defaults)
         let client = client()
@@ -255,6 +263,10 @@ final class WatchLinkTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertTrue(state.hubHasIt, "resent with the same key; the hub answers with the first outcome")
-        XCTAssertEqual(Self.json(try XCTUnwrap(Self.requests.last))["idempotencyKey"] as? String, action.id)
+        let acts = Self.requests.filter { $0.url?.path == "/fleet/api/cards/fq_merge/act" }
+        XCTAssertEqual(acts.compactMap { Self.json($0)["idempotencyKey"] as? String }, [action.id], "only the replay-safe one went again")
+        guard case .unconfirmed = relaunched.state(of: unguarded.id) else {
+            return XCTFail("may have run: unconfirmed, not resent: \(String(describing: relaunched.state(of: unguarded.id)))")
+        }
     }
 }
