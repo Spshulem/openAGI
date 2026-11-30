@@ -1801,6 +1801,7 @@ final class SharedSupervisorClient: ObservableObject {
     if let token = tokenOverride ?? AppState.shared.authToken(), !token.isEmpty {
       req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     }
+    req.setValue("openagi-mac", forHTTPHeaderField: "X-OpenAGI-Client")
     req.setValue(TimeZone.current.identifier, forHTTPHeaderField: "X-OpenAGI-Timezone")
   }
 }

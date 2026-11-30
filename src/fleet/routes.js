@@ -59,6 +59,77 @@ function pathThreadKey(segment) {
 
 const ok = (body) => ({ status: 200, body });
 
+function sanitizeActorSegment(raw, maxLen = 64) {
+  const clean = String(raw ?? "")
+    .trim()
+    .replace(/[^A-Za-z0-9._:@/-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return clean ? clean.slice(0, maxLen) : null;
+}
+
+const NATIVE_OWNER_CLIENTS = new Set(["openagi-mac", "openagi-ios"]);
+
+// Resolve who initiated an HTTP /fleet/api/* request from server-verified auth
+// context and client headers.
+// Returns { by, via } where:
+// - "owner" is granted ONLY to:
+//   (a) the owner's own cookie-authenticated browser UI (or same-origin
+//       unauthenticated loopback UI) without bearer/query-token auth;
+//   (b) a cryptographically authenticated owner-proxy or mobile-owner node
+//       request (recorded as { by: "owner", via: "node:<id>" });
+//   (c) the native Mac or iOS app sending X-OpenAGI-Client: openagi-mac or
+//       openagi-ios alongside a verified owner bearer token
+//       (recorded as { by: "owner", via: "client:openagi-mac" | "client:openagi-ios" }).
+// - Explicit agent/session headers and plain bearer-token / curl / script API
+//   calls with no native app header are NEVER labelled "owner".
+export function resolveFleetRequestActor(req, {
+  cookieAuthenticated = false,
+  ownerTokenAuthenticated = false,
+  mobileOwnerAuthenticated = false,
+  ownerProxyAuthenticated = false,
+  hasQueryToken = false,
+  requestNodeId = null,
+  authEnabled = true
+} = {}) {
+  const headers = req?.headers ?? {};
+  const agentId = sanitizeActorSegment(headers["x-openagi-agent-id"]);
+  if (agentId) return { by: `agent:${agentId}`, via: null };
+  const sessionId = sanitizeActorSegment(headers["x-openagi-session"]);
+  if (sessionId) return { by: `session:${sessionId}`, via: null };
+
+  const verifiedNodeId = sanitizeActorSegment(requestNodeId);
+  if ((ownerProxyAuthenticated || mobileOwnerAuthenticated) && verifiedNodeId) {
+    return { by: "owner", via: `node:${verifiedNodeId}` };
+  }
+
+  const clientHeader = sanitizeActorSegment(headers["x-openagi-client"]);
+  const clientHeaderLower = clientHeader ? clientHeader.toLowerCase() : null;
+  if (clientHeaderLower && NATIVE_OWNER_CLIENTS.has(clientHeaderLower) && ownerTokenAuthenticated && !hasQueryToken) {
+    return { by: "owner", via: `client:${clientHeaderLower}` };
+  }
+  if (clientHeader) return { by: `client:${clientHeader}`, via: null };
+
+  const nodeId = sanitizeActorSegment(requestNodeId ?? headers["x-openagi-node-id"]);
+  if (nodeId) return { by: `node:${nodeId}`, via: null };
+
+  const hasBearer = typeof headers.authorization === "string" && /^\s*Bearer\s+\S/i.test(headers.authorization);
+  const hasTokenAuth = hasBearer || Boolean(hasQueryToken);
+  const sameOriginBrowser = Boolean(
+    (typeof headers.origin === "string" && headers.origin.trim())
+    || String(headers["sec-fetch-site"] ?? "").toLowerCase() === "same-origin"
+  );
+  if (authEnabled) {
+    if (cookieAuthenticated && !hasTokenAuth) return { by: "owner", via: "ui" };
+  } else if (sameOriginBrowser && !hasTokenAuth) {
+    return { by: "owner", via: "ui" };
+  }
+
+  const uaRaw = typeof headers["user-agent"] === "string" ? headers["user-agent"].trim() : "";
+  const uaFirst = sanitizeActorSegment(uaRaw.split(/\s+/)[0] ?? "", 48);
+  if (uaFirst) return { by: `client:${uaFirst}`, via: null };
+  return { by: hasTokenAuth ? "api-token" : "api-client", via: null };
+}
+
 // Something threw inside a fleet route. The daemon log gets the whole
 // error, redacted, with its stack, under one event name (fleet.route_error)
 // and a ref; the reply gets that ref, the error's class and whether anything
@@ -187,7 +258,14 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
 
   // deadlineAt: when a remote caller stops waiting (ms, this clock); app
   // sends end before it. remote: the request came through the node broker.
-  return async function fleetRoute(method, pathname, url, readBody, { deadlineAt = null, remote = false } = {}) {
+  // actor/actorVia: server-verified initiator ("owner", "session:<id>", "agent:<id>", "client:<name>", "api-token") and optional device/surface ("node:<id>", "client:openagi-mac", "ui").
+  return async function fleetRoute(method, pathname, url, readBody, { deadlineAt = null, remote = false, actor = null, actorVia = null } = {}) {
+    const resolvedActor = typeof actor === "object" && actor !== null
+      ? (actor.by || (remote ? "remote-node" : "api-client"))
+      : (actor || (remote ? "remote-node" : "api-client"));
+    const resolvedActorVia = typeof actor === "object" && actor !== null
+      ? (actor.via ?? actorVia ?? null)
+      : (actorVia ?? null);
     const sendOptions = { deadlineAt };
     if (!pathname.startsWith(PREFIX)) return null;
     if (!supervisor) return fail(503, "Fleet supervisor is not available.");
@@ -682,7 +760,11 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         const value = typeof body.value === "string" ? body.value.trim() : null;
         if (value && value.length > REPLY_MAX) return fail(400, "Option value is too long.");
         try {
-          const result = await supervisor.batchActCards({ op, filter, cardIds, value, ...sendOptions });
+          const result = await supervisor.batchActCards({
+            op, filter, cardIds, value, ...sendOptions,
+            actor: resolvedActor,
+            ...(resolvedActorVia ? { actorVia: resolvedActorVia } : {})
+          });
           return ok({ result, state: state() });
         } catch (err) {
           return fail(400, String(err?.message ?? "Batch card action failed.").slice(0, 220));
@@ -695,7 +777,10 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         }
         const body = await readObject(readBody);
         if (!body) return fail(400, "Send a JSON object of preference updates.");
-        const preferences = await supervisor.updatePreferences(body);
+        const preferences = await supervisor.updatePreferences(body, {
+          by: resolvedActor,
+          ...(resolvedActorVia ? { via: resolvedActorVia } : {})
+        });
         return ok({ preferences, state: state() });
       }
       if (parts.length === 1 && parts[0] === "route") {
@@ -770,7 +855,9 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
             // and keeps the key too.
             ...(expected ? { expected } : {}),
             ...(typeof body.idempotencyKey === "string" ? { idempotencyKey: body.idempotencyKey } : {}),
-            ...sendOptions
+            ...sendOptions,
+            actor: resolvedActor,
+            ...(resolvedActorVia ? { actorVia: resolvedActorVia } : {})
           });
           if (outcome?.kind === "stale") {
             return fail(409, outcome.detail ?? "This decision changed or was already answered. Nothing was sent.",
