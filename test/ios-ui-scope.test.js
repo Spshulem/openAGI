@@ -70,3 +70,38 @@ test("the iOS workflow gates only the UI suites on the scope, never the build or
   // A manual run never skips.
   assert.match(step("Decide which iOS suites this change needs"), /not a pull request merge; running every suite/);
 });
+
+test("only the UI invocations retry a failed test, and a pass on retry is reported", () => {
+  const workflow = fs.readFileSync(new URL("../.github/workflows/mobile-ios.yml", import.meta.url), "utf8");
+  // Every xcodebuild invocation, keyed by its result bundle (or "device build").
+  const invocations = workflow.split(/\n\s*xcodebuild (?:test|build) \\\n/).slice(1).map((rest) => {
+    const lines = [];
+    for (const line of rest.split("\n")) {
+      lines.push(line);
+      if (!line.trimEnd().endsWith("\\")) break;
+    }
+    const text = lines.join("\n");
+    return { bundle: text.match(/-resultBundlePath "\$RUNNER_TEMP\/([^"]+)"/)?.[1] ?? "device build", text };
+  });
+  const retries = (text) => /-retry-tests-on-failure \\\n\s*-test-iterations 2 \\/.test(text);
+  const ui = ["OpenAGI-expanded-UI.xcresult", "OpenAGI-Duo-scroll-UI.xcresult", "OpenAGI-tests.xcresult", "OpenAGI-iPhone-UI.xcresult"];
+  assert.deepEqual(invocations.map((i) => i.bundle).sort(), [...ui, "OpenAGI-unit-tests.xcresult", "device build"].sort());
+  for (const invocation of invocations) {
+    if (ui.includes(invocation.bundle)) {
+      assert.ok(retries(invocation.text), `${invocation.bundle} retries a failed UI test once`);
+      assert.match(invocation.text, /-only-testing:OpenAGIUITests/, invocation.bundle);
+    } else {
+      // Unit tests and the device build stay hard failures: no retry at all.
+      assert.doesNotMatch(invocation.text, /-retry-tests-on-failure|-test-iterations|-test-repetition/, invocation.bundle);
+    }
+  }
+  assert.match(invocations.find((i) => i.bundle === "OpenAGI-unit-tests.xcresult").text, /-only-testing:OpenAGITests \\/);
+  assert.equal((workflow.match(/^\s*-retry-tests-on-failure \\$/gm) ?? []).length, ui.length);
+  // The retried tests are reported from every UI result bundle, even when a
+  // UI step failed, and only when the UI suites ran.
+  const report = workflow.slice(workflow.indexOf("- name: Report UI tests that passed only on retry"));
+  assert.match(report, /if: \$\{\{ always\(\) && steps\.scope\.outputs\.ui == 'true' \}\}/);
+  assert.match(report, /for suite in expanded-UI Duo-scroll-UI tests iPhone-UI; do\n\s*result="\$RUNNER_TEMP\/OpenAGI-\$suite\.xcresult"/);
+  assert.match(report, /xcrun xcresulttool get test-results tests --path "\$result"/);
+  assert.match(report, /node scripts\/ios-retried-tests\.mjs "\$@"/);
+});

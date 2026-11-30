@@ -19,6 +19,7 @@ on:
       - ".github/workflows/mobile-*.yml"
       - ".github/workflows/push-relay.yml"
       - "scripts/ios-ui-scope.mjs"
+      - "scripts/ios-retried-tests.mjs"
       - "!mobile/android/**"
       - "!.github/workflows/mobile-android.yml"
       - "!mobile/*.md"
@@ -139,6 +140,8 @@ jobs:
             -only-testing:OpenAGIUITests/NativeNavigationTests/testLongLiveDictationStaysInBoundedEditorWithAccessibleControls \
             -only-testing:OpenAGIUITests/NativeNavigationTests/testHistoryOpensAtBottomAndJumpToLatestDisappearsAfterUseAndSend \
             -only-testing:OpenAGIUITests/NativeNavigationTests/testSelectingVisibleHistoryDoesNotOfferJumpToLatest \
+            -retry-tests-on-failure \
+            -test-iterations 2 \
             -parallel-testing-enabled NO \
             -collect-test-diagnostics never \
             CODE_SIGN_IDENTITY=- \
@@ -179,6 +182,8 @@ jobs:
               -derivedDataPath "$RUNNER_TEMP/openagi-ios-simulator" \
               -resultBundlePath "$RUNNER_TEMP/OpenAGI-Duo-scroll-UI.xcresult" \
               -only-testing:OpenAGIUITests/NativeNavigationTests/testHistoryOpensAtBottomAndJumpToLatestDisappearsAfterUseAndSend \
+              -retry-tests-on-failure \
+              -test-iterations 2 \
               -parallel-testing-enabled NO \
               -collect-test-diagnostics never \
               CODE_SIGN_IDENTITY=- \
@@ -208,6 +213,8 @@ jobs:
               -resultBundlePath "$RUNNER_TEMP/OpenAGI-tests.xcresult" \
               -only-testing:OpenAGIUITests \
               -skip-testing:OpenAGIUITests/NativeNavigationTests/testHistoryOpensAtBottomAndJumpToLatestDisappearsAfterUseAndSend \
+              -retry-tests-on-failure \
+              -test-iterations 2 \
               -parallel-testing-enabled NO \
               -collect-test-diagnostics never \
               CODE_SIGN_IDENTITY=- \
@@ -245,10 +252,31 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/openagi-ios-simulator" \
             -resultBundlePath "$RUNNER_TEMP/OpenAGI-iPhone-UI.xcresult" \
             -only-testing:OpenAGIUITests \
+            -retry-tests-on-failure \
+            -test-iterations 2 \
             -parallel-testing-enabled NO \
             -collect-test-diagnostics never \
             CODE_SIGN_IDENTITY=- \
             CODE_SIGNING_ALLOWED=YES
+      # The UI suites retry a failed test once (-retry-tests-on-failure), so a
+      # runner hiccup such as "Failed to terminate" does not fail the job. A
+      # test that passed only on its retry is still a flake: list each one as
+      # a warning annotation and in the job summary so it is never hidden.
+      - name: Report UI tests that passed only on retry
+        if: ${{ always() && steps.scope.outputs.ui == 'true' }}
+        run: |
+          set --
+          for suite in expanded-UI Duo-scroll-UI tests iPhone-UI; do
+            result="$RUNNER_TEMP/OpenAGI-$suite.xcresult"
+            if [ -f "$result/Info.plist" ]; then
+              if xcrun xcresulttool get test-results tests --path "$result" > "$RUNNER_TEMP/openagi-$suite-tests.json"; then
+                set -- "$@" "$suite=$RUNNER_TEMP/openagi-$suite-tests.json"
+              else
+                echo "::warning title=Retry report incomplete::could not read $suite results; check its xcresult for retried tests"
+              fi
+            fi
+          done
+          node scripts/ios-retried-tests.mjs "$@"
       - name: Verify simulator runtime was bundled
         run: test -f "$RUNNER_TEMP/openagi-ios-simulator/Build/Products/Debug-iphonesimulator/OpenAGI.app/Frameworks/NodeMobile.framework/NodeMobile"
       - name: Package simulator app

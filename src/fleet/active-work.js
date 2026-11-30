@@ -1684,6 +1684,16 @@ export class ActiveWorkManager {
     theme = null,
     includeSnoozed = false,
     includeDone = false,
+    // Verified finished goals only, newest verification first (the phone's
+    // catch-up and outcome alerts). Not ranked with unfinished work, where
+    // done items (rank 0) can fall outside the limit.
+    verifiedOnly = false,
+    // With verifiedOnly: only goals verified after this cursor, oldest first
+    // (by verification time, then id), so a reader can page through all of
+    // them, including goals that share a verification time across a page
+    // boundary. Without verifiedAfterId the time itself is included.
+    verifiedSince = null,
+    verifiedAfterId = null,
     limit = 50
   } = {}) {
     const nowMs = this.now();
@@ -1716,14 +1726,31 @@ export class ActiveWorkManager {
       .sort(sortRanked)
       .slice(0, maxItems);
 
-    const visibleItems = scoped
-      .filter((it) => {
-        if (!includeSnoozed && it.followThroughState === "snoozed") return false;
-        if (!includeDone && it.followThroughState === "done") return false;
-        return true;
-      })
-      .sort(sortRanked)
-      .slice(0, maxItems);
+    const sinceMs = Date.parse(verifiedSince ?? "");
+    const afterId = typeof verifiedAfterId === "string" ? verifiedAfterId : "";
+    // Code-point order, the same order the catch-up and alert cursors use.
+    const byVerification = (a, b) => ((Date.parse(a.verifiedAt ?? "") || 0) - (Date.parse(b.verifiedAt ?? "") || 0))
+      || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
+    const afterCursor = (it) => {
+      const ms = Date.parse(it.verifiedAt ?? "") || 0;
+      return ms > sinceMs || (ms === sinceMs && (!afterId || String(it.id) > afterId));
+    };
+    const visibleItems = verifiedOnly
+      ? scoped
+        .filter((it) => it.outcomeVerified === true && (it.state === "done" || it.followThroughState === "done"))
+        .filter((it) => !Number.isFinite(sinceMs) || afterCursor(it))
+        .sort(Number.isFinite(sinceMs)
+          ? byVerification
+          : (a, b) => (Date.parse(b.verifiedAt ?? "") || 0) - (Date.parse(a.verifiedAt ?? "") || 0))
+        .slice(0, maxItems)
+      : scoped
+        .filter((it) => {
+          if (!includeSnoozed && it.followThroughState === "snoozed") return false;
+          if (!includeDone && it.followThroughState === "done") return false;
+          return true;
+        })
+        .sort(sortRanked)
+        .slice(0, maxItems);
 
     // Only mirror prompts that were actually emitted on this computer. This
     // preserves the per-pass prompt cap when a hosted hub renders the same
