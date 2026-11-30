@@ -364,6 +364,12 @@ function cleanVerdict(raw, entry, ids) {
   if (close && raw.category === "done-elsewhere" && !relatedNamesPr(entry)) {
     return { id: entry.id, decision: "keep", category: "live", reason: text(`no related thread names this PR; review said: ${reason}`, REASON_MAX) };
   }
+  // Guard against closing a live post-merge ask (e.g., staging/production
+  // release cut, QA, or follow-up PR) just because an earlier PR attached to
+  // the session already merged.
+  if (close && raw.category === "stale" && askedAfterAttachedPrClosed(entry, reason)) {
+    return { id: entry.id, decision: "keep", category: "live", reason: text(`guarded: agent asked after attached PR merged/closed; review said: ${reason}`, REASON_MAX) };
+  }
   if (close) {
     const duplicateOf = raw.category === "duplicate" && ids.has(raw.duplicateOf) && raw.duplicateOf !== entry.id ? raw.duplicateOf : null;
     // A duplicate of nothing it can name is a guess: keep.
@@ -393,6 +399,31 @@ function cleanVerdict(raw, entry, ids) {
   const options = cleanOptions(raw.options);
   if (options) verdict.options = options;
   return verdict;
+}
+
+// True when an active agent-ask/card/prompt was posted strictly AFTER an
+// attached PR merged/closed, the owner has not replied since that agent ask,
+// and the review's close reason cites the PR being merged/closed rather than an
+// owner reply. Prevents long-lived sessions (e.g., release cutting or QA after
+// an earlier PR merged) from being silently dropped.
+function askedAfterAttachedPrClosed(entry, reason) {
+  if (!["agent-ask", "agent-card", "prompt"].includes(entry?.kind)) return false;
+  if (!/\b(?:merged|closed)\b/i.test(String(reason ?? ""))) return false;
+  if (/\b(?:owner|user)\s+(?:replied|answered|already\s+answered|chose|approved|decided|confirmed)\b/i.test(String(reason ?? ""))) return false;
+  const closedPrTimes = (entry.prs ?? [])
+    .filter((pr) => pr && (pr.state === "MERGED" || pr.state === "CLOSED"))
+    .map((pr) => Date.parse(pr.mergedAt || pr.closedAt || ""))
+    .filter((ms) => Number.isFinite(ms));
+  if (!closedPrTimes.length) return false;
+  const latestPrClosedMs = Math.max(...closedPrTimes);
+  const questionAskMs = Date.parse(entry.askedAt || "");
+  return (entry.threads ?? []).some((thread) => {
+    const askMs = Number.isFinite(questionAskMs) ? questionAskMs : Date.parse(thread?.lastAgentAt || "");
+    if (!Number.isFinite(askMs) || askMs <= latestPrClosedMs) return false;
+    const userMs = Date.parse(thread?.lastUser?.at || "");
+    if (Number.isFinite(userMs) && userMs > askMs) return false;
+    return true;
+  });
 }
 
 // A related thread's own text (owner or agent) names this question's PR:

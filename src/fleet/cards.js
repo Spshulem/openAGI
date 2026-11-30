@@ -1742,7 +1742,9 @@ export function buildSupervisorDeck(
     // the explicit archive flow; clients filter them from Needs You by needsYou.
     cards: allCards,
     preferences: {
+      autoApprove: prefs.autoApprove !== false,
       mergePolicy: prefs.mergePolicy,
+      allowAdminMergeOnOwnerApproval: prefs.allowAdminMergeOnOwnerApproval === true,
       cadence: prefs.cadence,
       checkinCooldownMinutes: prefs.checkinCooldownMinutes,
       checkinFormat: prefs.checkinFormat,
