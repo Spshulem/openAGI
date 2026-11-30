@@ -285,6 +285,10 @@ final class SupervisorDeviceActionTests: XCTestCase {
         guard case let .act(sent)? = SupervisorWatchLink.decode(SupervisorWatchCommand.self, from: SupervisorWatchLink.encode(SupervisorWatchCommand.act(stamped))) else { return XCTFail() }
         XCTAssertEqual(sent.pairing, "https://a.example#mobile:a")
         XCTAssertNil(stamped.cardActBody()?["pairing"])
+        // A catch-up acknowledgment names the OpenAGI whose catch-up was shown.
+        let token = SupervisorCatchUp.SeenToken(at: "2026-11-30T12:00:00.000Z", revisions: [:])
+        let seen = SupervisorWatchCommand.catchUpSeen(token, pairing: "https://a.example#mobile:a")
+        XCTAssertEqual(SupervisorWatchLink.decode(SupervisorWatchCommand.self, from: SupervisorWatchLink.encode(seen)), seen)
     }
 
     func testWatchMessagesRoundTrip() throws {

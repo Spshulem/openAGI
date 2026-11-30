@@ -88,7 +88,7 @@ struct WatchNotificationConfirmView: View {
 
     private func resolveOnce() {
         guard action == nil else { return }
-        action = resolved
+        action = resolved.map(store.prepared)
         tried = true
     }
 

@@ -138,9 +138,15 @@ final class WatchBridge: NSObject, WCSessionDelegate {
             } else {
                 SupervisorActionCenter.shared.submit(action, fromWatch: true)
             }
-        case let .catchUpSeen(token):
+        case let .catchUpSeen(token, pairing):
             Task {
-                try? await SupervisorActionCenter.shared.clientFactory()?.fleetCatchUpSeen(token)
+                // Only through the OpenAGI whose catch-up the Watch showed:
+                // never advance another server's shared cursors.
+                if let client = SupervisorActionCenter.shared.clientFactory(), let pairing, pairing == client.pairingID {
+                    try? await client.fleetCatchUpSeen(token)
+                } else {
+                    phoneLinkLog.notice("catch-up seen dropped: shown for another pairing")
+                }
                 await sendSnapshot()
             }
         case let .openOnPhone(cardId):

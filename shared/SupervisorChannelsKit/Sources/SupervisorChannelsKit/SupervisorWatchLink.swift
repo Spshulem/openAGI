@@ -170,7 +170,9 @@ public enum SupervisorWatchCommand: Codable, Equatable, Sendable {
     /// Transcribe the recording sent with this id (WCSession file transfer).
     case transcribe(recordingId: String)
     /// The owner looked at this catch-up on the Watch.
-    case catchUpSeen(SupervisorCatchUp.SeenToken)
+    /// `pairing`: the OpenAGI whose catch-up was displayed; the phone records
+    /// it only through that pairing.
+    case catchUpSeen(SupervisorCatchUp.SeenToken, pairing: String? = nil)
     /// Open this card's question walkthrough on the iPhone.
     case openOnPhone(cardId: String)
     /// Send a fresh snapshot.

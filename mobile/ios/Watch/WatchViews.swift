@@ -10,7 +10,7 @@ struct WatchHomeView: View {
         List {
             if let catchUp = store.snapshot?.catchUp, !catchUp.isEmpty {
                 NavigationLink {
-                    WatchCatchUpView(catchUp: catchUp)
+                    WatchCatchUpView(catchUp: catchUp, pairing: store.snapshot?.pairing)
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Since you last looked").font(.footnote.weight(.semibold))
@@ -124,7 +124,7 @@ struct WatchCardView: View {
                     Section {
                         ForEach(card.choices) { choice in
                             Button(choice.recommended ? "\(choice.label) (recommended)" : choice.label) {
-                                confirming = card.action(for: choice, origin: .watch)
+                                confirming = store.prepared(card.action(for: choice, origin: .watch))
                             }
                             .tint(choice.destructive ? Color.red : (choice.recommended ? Color.green : nil))
                             .accessibilityIdentifier("watch-choice-\(choice.label)")
@@ -134,7 +134,7 @@ struct WatchCardView: View {
                                 .onSubmit {
                                     let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
                                     guard !text.isEmpty else { return }
-                                    confirming = card.replyAction(text, origin: .watch)
+                                    confirming = store.prepared(card.replyAction(text, origin: .watch))
                                     reply = ""
                                 }
                                 .accessibilityIdentifier("watch-reply")
@@ -176,12 +176,12 @@ struct WatchItemView: View {
                     Text("Recommended: \(recommendation)").font(.caption2).foregroundStyle(.green)
                 }
                 ForEach(item.choices, id: \.self) { choice in
-                    Button(choice) { confirming = card.action(answering: item, with: choice, origin: .watch) }
+                    Button(choice) { confirming = store.prepared(card.action(answering: item, with: choice, origin: .watch)) }
                 }
                 TextField("Answer", text: $typed).onSubmit {
                     let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty else { return }
-                    confirming = card.action(answering: item, with: text, origin: .watch)
+                    confirming = store.prepared(card.action(answering: item, with: text, origin: .watch))
                     typed = ""
                 }
             }
@@ -280,7 +280,7 @@ struct WatchTalkView: View {
                     case .waiting?: ProgressView("Turning it into text on your iPhone…").font(.caption2)
                     case let .ready(text)?:
                         Text("“\(text)”").font(.footnote).accessibilityIdentifier("watch-transcript")
-                        Button("Review and send") { confirming = chat(text) }
+                        Button("Review and send") { confirming = store.prepared(chat(text)) }
                             .accessibilityIdentifier("watch-transcript-send")
                         Button("Discard", role: .destructive) { store.discardTranscript(id); recordingId = nil }
                     case let .failed(reason)?:
@@ -292,7 +292,7 @@ struct WatchTalkView: View {
                     .onSubmit {
                         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !text.isEmpty else { return }
-                        confirming = chat(text)
+                        confirming = store.prepared(chat(text))
                         typed = ""
                     }
                     .accessibilityIdentifier("watch-type")
@@ -337,6 +337,8 @@ struct WatchOutboxView: View {
 /// decisions new or changed. Done marks it seen for every device.
 struct WatchCatchUpView: View {
     let catchUp: SupervisorCatchUp
+    /// The OpenAGI this catch-up came from: Done is recorded only there.
+    var pairing: String? = nil
     @Environment(WatchStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
@@ -363,7 +365,7 @@ struct WatchCatchUpView: View {
                 }
             }
             Button("Done") {
-                store.markCatchUpSeen(catchUp)
+                store.markCatchUpSeen(catchUp, pairing: pairing)
                 dismiss()
             }
             .accessibilityIdentifier("watch-catch-up-done")
