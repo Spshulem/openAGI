@@ -177,7 +177,8 @@ final class ChatConversation {
     // confirmed by main, or queued. Their focus is never aged out.
     private var retryableTurnIDs: Set<String> {
         var ids = Set(messages.compactMap { message -> String? in
-            guard message.role == .assistant, message.isFailed || message.autoRetry || (message.isStreaming && !message.accepted)
+            guard message.role == .assistant,
+                  message.isFailed || message.autoRetry || message.deliveryUnknown || (message.isStreaming && !message.accepted)
             else { return nil }
             return message.requestID
         })
@@ -243,7 +244,10 @@ final class ChatConversation {
     private func awaitsConfirmation(userID: UUID) -> Bool {
         guard let user = messages.firstIndex(where: { $0.id == userID }),
               let reply = messages[(user + 1)...].first(where: { $0.role == .assistant }) else { return false }
-        return !reply.accepted && (reply.isStreaming || reply.deliveryUnknown || (reply.isFailed && reply.autoRetry))
+        // Kept while it can still be sent again: on the wire, delivery unknown,
+        // or failed with Retry offered (whether or not its automatic resend
+        // was used), until main accepts it or the owner discards it.
+        return !reply.accepted && (reply.isStreaming || reply.deliveryUnknown || (reply.isFailed && reply.retrySafe))
     }
 
     // Writes the messages main has not taken yet whenever they change, so a

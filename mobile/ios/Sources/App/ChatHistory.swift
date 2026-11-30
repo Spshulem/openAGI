@@ -167,7 +167,7 @@ enum ChatHistoryMerge {
         for item in server {
             guard seen.insert(item.id).inserted else { continue }
             if let index = result.firstIndex(where: {
-                $0.serverID == nil && !$0.isStreaming && !$0.isFailed
+                $0.serverID == nil && !$0.isStreaming && !$0.isFailed && !$0.deliveryUnknown
                     && $0.role == role(item.role) && normalized($0.text) == normalized(item.text)
                     && $0.attachments.map(\.id) == (item.attachments ?? []).map(\.id)
                     && abs(item.at.timeIntervalSince($0.timestamp)) <= clockSlack
@@ -207,7 +207,7 @@ enum ChatHistoryMerge {
         // Match local-only lines to unclaimed server lines by role and text.
         var claimed = Set(uuidForServerID.keys)
         var matchedServerIndex: [UUID: Int] = [:]
-        for message in local where message.serverID == nil && !message.isStreaming && !message.isFailed {
+        for message in local where message.serverID == nil && !message.isStreaming && !message.isFailed && !message.deliveryUnknown {
             let text = normalized(message.text)
             // The turn's own id when both sides have it; otherwise role and text.
             let byID = message.requestID.flatMap { id in
@@ -232,7 +232,7 @@ enum ChatHistoryMerge {
         var result: [(message: ChatMessage, sortKey: Date)] = []
 
         // Older than the page: the daemon said nothing about these.
-        for message in local where message.timestamp < oldest && !message.isStreaming && !message.isFailed {
+        for message in local where message.timestamp < oldest && !message.isStreaming && !message.isFailed && !message.deliveryUnknown {
             if let serverID = message.serverID, serverIDs.contains(serverID) { continue }
             if matchedServerIndex[message.id] != nil { continue }
             result.append((message, message.timestamp))
@@ -260,7 +260,7 @@ enum ChatHistoryMerge {
         // Streaming and failed lines are always decided here, whatever their
         // time: a failed reply's clock can read earlier than the page.
         for (position, message) in local.enumerated()
-        where message.timestamp >= oldest || message.isStreaming || message.isFailed {
+        where message.timestamp >= oldest || message.isStreaming || message.isFailed || message.deliveryUnknown {
             if message.serverID != nil || matchedServerIndex[message.id] != nil { continue }
             // The user line this one answers, if it is on the daemon's page:
             // matched just now, or already server-backed (a refresh that
@@ -274,12 +274,16 @@ enum ChatHistoryMerge {
                 if message.role == .assistant, let id = message.requestID,
                    server.contains(where: { $0.role == .assistant && $0.requestId == id }) { continue }
                 result.append((message, .distantFuture))
-            } else if message.isFailed {
+            } else if message.isFailed || message.deliveryUnknown {
+                // Unknown delivery is pending, like a failure: kept until main's
+                // reply to that very turn is on the page (recovery then decides).
+                if message.role == .assistant, let id = message.requestID,
+                   server.contains(where: { $0.role == .assistant && $0.requestId == id }) { continue }
                 if message.role == .assistant, let asked = askedAt, hasReply(after: asked, in: server) { continue }
                 let anchor = askedAt.map { max(server[$0].at, message.timestamp) } ?? message.timestamp
                 result.append((message, anchor))
             } else if message.role == .user, let next = local[safe: position + 1], next.role == .assistant,
-                      next.isStreaming || next.isFailed, next.serverID == nil {
+                      next.isStreaming || next.isFailed || next.deliveryUnknown, next.serverID == nil {
                 // Asked, and its reply is still streaming or failed, and the
                 // daemon has not stored the question: keep it beside its reply.
                 result.append((message, next.isStreaming ? .distantFuture : message.timestamp))
@@ -418,9 +422,20 @@ enum ChatTurnRecovery {
             guard message.deliveryUnknown || (message.isFailed && message.autoRetry), let id = message.requestID,
                   let state = states.state(of: id) else { result.append(message); continue }
             switch state {
-            case "done", "failed":
-                // Its reply or failure record is in history: that shows.
+            case "done":
+                // Its reply is in history: that shows.
                 continue
+            case "failed":
+                let code = states.turns.first { $0.requestId == id }?.code
+                if let text = queueEndText(code) {
+                    // Left the hub's queue without running: no history record
+                    // will replace this line, so it says what happened. A retry
+                    // is a new turn, and only by the owner.
+                    result.append(failed(message, text: text, newRequest: true))
+                } else {
+                    // A failure record is in history: that shows.
+                    continue
+                }
             case "running", "queued":
                 var working = message
                 working.deliveryUnknown = false
@@ -446,6 +461,17 @@ enum ChatTurnRecovery {
         return result
     }
 
+    /// What a turn that left the hub's queue without running says (it has no
+    /// history record). Nil for a failure main stored in history.
+    static func queueEndText(_ code: String?) -> String? {
+        switch code {
+        case "removed": return "Not sent: removed from the queue on another device."
+        case "stopped": return "Not sent: stopped before it ran."
+        case "not_run": return "Not sent: the device that queued it was unpaired."
+        default: return nil
+        }
+    }
+
     private static func failed(_ message: ChatMessage, text: String, newRequest: Bool) -> ChatMessage {
         var failed = message
         failed.isStreaming = false
@@ -456,6 +482,9 @@ enum ChatTurnRecovery {
         failed.text = text
         failed.newRequestOnRetry = newRequest
         failed.deliveryUnknown = false
+        // Only a send main never got is resent automatically (callers set it);
+        // an interrupted turn (a new id) needs the owner's explicit Retry.
+        failed.autoRetry = false
         return failed
     }
 }

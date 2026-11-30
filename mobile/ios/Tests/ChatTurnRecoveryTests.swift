@@ -97,6 +97,52 @@ final class ChatTurnRecoveryTests: XCTestCase {
         XCTAssertEqual(restored.text, ChatHistoryCodec.unknownDeliveryText)
     }
 
+    func testTheHistoryMergeKeepsAnUnknownDeliveryTurnAndItsQuestion() {
+        // Another device posted after this send; the page spans the send.
+        let local = unknown("ios-1", at: -10)
+        let other = ConversationMessage(id: "m9", role: .user, text: "from the Mac", at: now.addingTimeInterval(-5), requestId: "mac-1")
+        let merged = ChatHistoryMerge.merge(local: local, server: [older("m0"), other])
+        XCTAssertTrue(merged.contains { $0.deliveryUnknown && $0.requestID == "ios-1" }, "the placeholder survives the merge")
+        XCTAssertTrue(merged.contains { $0.role == .user && $0.text == "onboarding question" }, "and so does the question")
+        // Once main's reply to that turn is on the page, the placeholder goes.
+        let answered = ChatHistoryMerge.merge(local: local, server: [older("m0"),
+            line("m1", .user, "onboarding question", turn: "ios-1"), line("m2", .assistant, "Answer.", turn: "ios-1")])
+        XCTAssertFalse(answered.contains { $0.deliveryUnknown })
+    }
+
+    func testATurnThatLeftTheHubQueueWithoutRunningSaysSo() {
+        let removed = TurnStates(turns: [.init(requestId: "ios-1", state: "failed", code: "removed")])
+        let reply = try! XCTUnwrap(ChatTurnRecovery.apply(removed, to: unknown("ios-1")).last)
+        XCTAssertTrue(reply.isFailed)
+        XCTAssertEqual(reply.text, ChatTurnRecovery.queueEndText("removed"))
+        XCTAssertTrue(reply.newRequestOnRetry, "a retry is a new turn")
+        XCTAssertFalse(reply.autoRetry, "and only by the owner")
+        // A failure main stored in history: that record shows instead.
+        let stored = TurnStates(turns: [.init(requestId: "ios-1", state: "failed", code: "provider_error")])
+        XCTAssertEqual(ChatTurnRecovery.apply(stored, to: unknown("ios-1")).map(\.role), [.user])
+        // Done: the reply in history shows.
+        let done = TurnStates(turns: [.init(requestId: "ios-1", state: "done")])
+        XCTAssertEqual(ChatTurnRecovery.apply(done, to: unknown("ios-1")).map(\.role), [.user])
+    }
+
+    func testAnInterruptedTurnIsNeverResentAutomatically() {
+        var local = unknown("ios-1")
+        local[1].deliveryUnknown = false
+        local[1].isFailed = true
+        local[1].autoRetry = true   // had been marked never received
+        let interrupted = TurnStates(turns: [.init(requestId: "ios-1", state: "interrupted")])
+        let reply = try! XCTUnwrap(ChatTurnRecovery.apply(interrupted, to: local).last)
+        XCTAssertTrue(reply.isFailed && reply.newRequestOnRetry)
+        XCTAssertFalse(reply.autoRetry, "a new id needs the owner's Retry")
+        // Never received, nothing running: the one automatic resend (same id).
+        let unknownState = TurnStates(active: [], turns: [.init(requestId: "ios-1", state: "unknown")])
+        let notSent = try! XCTUnwrap(ChatTurnRecovery.apply(unknownState, to: unknown("ios-1")).last)
+        XCTAssertTrue(notSent.isFailed && notSent.autoRetry && !notSent.newRequestOnRetry)
+        // Something still running in the thread: wait, don't resend yet.
+        let busy = TurnStates(active: [InFlightTurn(requestId: "ios-other")], turns: [.init(requestId: "ios-1", state: "unknown")])
+        XCTAssertTrue(try! XCTUnwrap(ChatTurnRecovery.apply(busy, to: unknown("ios-1")).last).deliveryUnknown)
+    }
+
     func testAStillRunningTurnKeepsWorking() {
         let local = detached("ios-1")
         let result = ChatTurnRecovery.resolve(local, page: page([line("m1", .user, "plan my day", turn: "ios-1")], inFlight: ["ios-1"]), now: now)
