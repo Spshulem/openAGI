@@ -98,7 +98,7 @@ export async function executeSafePrMerge({
   prRef,
   expectedHeadSha = null,
   mergePolicy = "manual_confirm",
-  allowAdminMerge = false,
+  allowAdminMerge = undefined,
   config = null,
   ghBin = "gh",
   run: rawRun = runCommand,
@@ -266,7 +266,9 @@ export async function executeSafePrMerge({
   // full adminMergePreflight runs first so failing CI, conflicts, behind-base,
   // drafts, unsigned commits, or unresolved threads are NEVER bypassed.
   if (mergeState === "BLOCKED" && mergeable === "MERGEABLE" && reviewDecision === "REVIEW_REQUIRED") {
-    const canAutoAdminWaiveReview = allowAdminMerge === true || mergePolicy === "admin_when_owner_approves";
+    const canAutoAdminWaiveReview = typeof allowAdminMerge === "boolean"
+      ? allowAdminMerge
+      : mergePolicy === "admin_when_owner_approves";
     if (!canAutoAdminWaiveReview) {
       return {
         status: "halted",
@@ -279,21 +281,24 @@ export async function executeSafePrMerge({
         detail: `${prRef} still needs the approving review its branch rules require. Merge never bypasses that; use Admin Merge if you deliberately want to waive the required review.`
       };
     }
-    const preflight = await adminMergePreflight({
+    const preflight = await preflightAdminMerge({
       prRef,
       expectedHeadSha: liveSha || expectedHeadSha,
       config,
       ghBin,
-      run: adminMergeRun(rawRun, throttle)
+      run: rawRun,
+      throttle
     });
     if (!preflight.ok) {
       return {
         status: "halted",
         reason: preflight.reason ?? "admin_preflight_failed",
-        haltClass: preflight.haltClass ?? "policy",
+        haltClass: preflight.haltClass ?? (preflight.reason === "github_rate_limited" ? "transient" : "policy"),
         mergeConfirmed: false,
         prRef,
         headRefOid: liveSha || null,
+        ...(preflight.retryAt !== undefined ? { retryAt: preflight.retryAt } : {}),
+        ...(preflight.throttleKind !== undefined ? { throttleKind: preflight.throttleKind } : {}),
         ...(preflight.canFixCi ? { canFixCi: true } : {}),
         detail: preflight.detail ?? `${prRef} failed admin-merge safety preflight; nothing was merged.`
       };

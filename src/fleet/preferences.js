@@ -346,12 +346,15 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
   if (MERGE_POLICIES.includes(patch.mergePolicy)) {
     prefs.mergePolicy = patch.mergePolicy;
     prefs.ciMergeWatchPrompt = null;
-    if (patch.mergePolicy === "admin_when_owner_approves" && typeof patch.allowAdminMergeOnOwnerApproval !== "boolean") {
-      prefs.allowAdminMergeOnOwnerApproval = true;
+    if (typeof patch.allowAdminMergeOnOwnerApproval !== "boolean") {
+      prefs.allowAdminMergeOnOwnerApproval = patch.mergePolicy === "admin_when_owner_approves";
     }
   }
   if (typeof patch.allowAdminMergeOnOwnerApproval === "boolean") {
     prefs.allowAdminMergeOnOwnerApproval = patch.allowAdminMergeOnOwnerApproval;
+    if (!patch.allowAdminMergeOnOwnerApproval && prefs.mergePolicy === "admin_when_owner_approves") {
+      prefs.mergePolicy = "manual_confirm";
+    }
   }
   if (CADENCE_MODES.includes(patch.cadence)) {
     prefs.cadence = patch.cadence;

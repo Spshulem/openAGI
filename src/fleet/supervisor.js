@@ -5516,8 +5516,7 @@ export class FleetSupervisor {
     if (effectiveOp === "merge" || effectiveOp === "ship" || effectiveOp === "merge_and_deploy") {
       const prRef = card?.prRef ?? question.prRef ?? effectiveValue;
       const prefs = this.store.preferences();
-      const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true
-        || prefs.mergePolicy === "admin_when_owner_approves";
+      const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true;
       const mergeOutcome = await executeSafePrMerge({
         throttle: this.githubThrottle,
         prRef,

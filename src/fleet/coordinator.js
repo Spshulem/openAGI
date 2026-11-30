@@ -404,48 +404,68 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
     hostLabels.set(serverId, label);
   }
   const sourceErrors = {};
+  const WORKSPACE_INVENTORY_TTL_MS = 10 * 60_000;
+  const cachedInv = supervisor?._cachedWorkspaceInventory ?? null;
+  const invStale = !cachedInv || (Date.now() - Number(cachedInv.at ?? 0)) > WORKSPACE_INVENTORY_TTL_MS;
+  const runLiveInventoryFetch = async () => {
+    const fetchPromise = fetchPaseoHostInventory(supervisor.config, { includeArchived, factory });
+    let liveData;
+    if (Number.isFinite(liveTimeoutMs) && liveTimeoutMs > 0) {
+      let timer = null;
+      try {
+        liveData = await Promise.race([
+          fetchPromise,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("Paseo workspace inventory timed out")), liveTimeoutMs);
+            timer.unref?.();
+          })
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      fetchPromise.catch(() => {});
+    } else {
+      liveData = await fetchPromise;
+    }
+    const nextEmpty = liveData.emptyWorkspaces ?? [];
+    const nextLabels = new Map();
+    for (const h of liveData.hosts ?? []) nextLabels.set(h.serverId, h.label);
+    if (supervisor && typeof supervisor === "object") {
+      supervisor._cachedWorkspaceInventory = {
+        at: Date.now(),
+        emptyWorkspaces: [...nextEmpty],
+        hostLabels: [...nextLabels.entries()]
+      };
+    }
+    for (const fresh of liveData.threads ?? []) {
+      const merged = mergeDiscoveredIntoKnown(supervisor, fresh);
+      byKey.set(fresh.key, merged);
+    }
+    return { emptyWorkspaces: nextEmpty, hostLabels: nextLabels };
+  };
+
   const shouldFetchLive = live === true || (live !== false && (!preferCache || byKey.size === 0));
   if (supervisor?.config?.paseo?.enabled && shouldFetchLive) {
     try {
-      const fetchPromise = fetchPaseoHostInventory(supervisor.config, { includeArchived, factory });
-      let liveData;
-      if (Number.isFinite(liveTimeoutMs) && liveTimeoutMs > 0) {
-        let timer = null;
-        try {
-          liveData = await Promise.race([
-            fetchPromise,
-            new Promise((_, reject) => {
-              timer = setTimeout(() => reject(new Error("Paseo workspace inventory timed out")), liveTimeoutMs);
-              timer.unref?.();
-            })
-          ]);
-        } finally {
-          if (timer) clearTimeout(timer);
-        }
-        // Prevent unhandled rejection if fetch settles after timeout.
-        fetchPromise.catch(() => {});
-      } else {
-        liveData = await fetchPromise;
-      }
-      emptyWorkspaces = liveData.emptyWorkspaces ?? [];
-      for (const h of liveData.hosts ?? []) hostLabels.set(h.serverId, h.label);
-      if (supervisor && typeof supervisor === "object") {
-        supervisor._cachedWorkspaceInventory = {
-          at: Date.now(),
-          emptyWorkspaces: [...emptyWorkspaces],
-          hostLabels: [...hostLabels.entries()]
-        };
-      }
-      for (const fresh of liveData.threads ?? []) {
-        const merged = mergeDiscoveredIntoKnown(supervisor, fresh);
-        byKey.set(fresh.key, merged);
-      }
+      const refreshed = await runLiveInventoryFetch();
+      emptyWorkspaces = refreshed.emptyWorkspaces;
+      for (const [sid, lbl] of refreshed.hostLabels) hostLabels.set(sid, lbl);
     } catch (error) {
       // Degrade to the cached scan threads when Paseo is unreachable or
       // answers badly, and say so (the reply and the daemon log).
       sourceErrors.paseo = clampText(redactSecrets(String(error?.message ?? error ?? "Paseo unavailable")), 200);
       supervisor?.noteSourceError?.("paseo", error, "workspaces");
     }
+  } else if (supervisor?.config?.paseo?.enabled && live !== false && preferCache && invStale && !supervisor._workspaceInventoryRefreshPromise) {
+    // Non-blocking background refresh so 0-agent workspaces populate without ever stalling UI reads.
+    const bgPromise = runLiveInventoryFetch()
+      .catch(() => {})
+      .finally(() => {
+        if (supervisor._workspaceInventoryRefreshPromise === bgPromise) {
+          supervisor._workspaceInventoryRefreshPromise = null;
+        }
+      });
+    supervisor._workspaceInventoryRefreshPromise = bgPromise;
   }
 
   const state = supervisor?.getState?.() ?? {};

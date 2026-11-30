@@ -121,15 +121,27 @@ test("Phase A.1: buildFleetHierarchy uses cached threads without blocking on liv
   const slowFactory = () => {
     liveRpcCalls += 1;
     return {
-      connect: () => new Promise(() => {}),
+      connect: () => new Promise((_, reject) => {
+        const t = setTimeout(() => reject(new Error("simulated slow paseo")), 120);
+        t.unref?.();
+      }),
       close: () => {}
     };
   };
 
+  // Cold workspace inventory: returns immediately from warm threads while kicking off 1 non-blocking bg refresh
+  const started = Date.now();
   const hierarchy = await buildFleetHierarchy(supervisor, { limit: 40, factory: slowFactory });
-  assert.equal(liveRpcCalls, 0, "default hierarchy read must not trigger a slow live Paseo inventory RPC when cache is warm");
+  assert.ok(Date.now() - started < 1000, "hierarchy must return immediately without waiting on hanging Paseo RPC");
   assert.equal(hierarchy.projects.length, 1, "BuildBetter and buildbetter should collapse into one project");
   assert.equal(hierarchy.projects[0].counts.total, 2);
+
+  // Warm workspace inventory: does not start another live RPC
+  supervisor._cachedWorkspaceInventory = { at: Date.now(), emptyWorkspaces: [], hostLabels: [] };
+  supervisor._workspaceInventoryRefreshPromise = null;
+  const beforeWarmCalls = liveRpcCalls;
+  await buildFleetHierarchy(supervisor, { limit: 40, factory: slowFactory });
+  assert.equal(liveRpcCalls, beforeWarmCalls, "warm workspace inventory must not trigger another live RPC");
 });
 
 test("Phase A.2: opt-in allowAdminMergeOnOwnerApproval lets Merge waive REVIEW_REQUIRED after strict preflight while keeping default safe", async () => {
@@ -175,6 +187,53 @@ test("Phase A.2b: preferences and fleet_preferences tool expose mergePolicy and 
   const patched = applyPreferencePatch(base, { mergePolicy: "admin_when_owner_approves" });
   assert.equal(patched.mergePolicy, "admin_when_owner_approves");
   assert.equal(patched.allowAdminMergeOnOwnerApproval, true);
+
+  // Explicit opt-out via boolean resets admin_when_owner_approves cleanly
+  const optedOutBool = applyPreferencePatch(patched, { allowAdminMergeOnOwnerApproval: false });
+  assert.equal(optedOutBool.allowAdminMergeOnOwnerApproval, false);
+  assert.equal(optedOutBool.mergePolicy, "manual_confirm");
+
+  // Switching mergePolicy back to manual_confirm disables allowAdminMergeOnOwnerApproval
+  const optedOutPolicy = applyPreferencePatch(patched, { mergePolicy: "manual_confirm" });
+  assert.equal(optedOutPolicy.allowAdminMergeOnOwnerApproval, false);
+  assert.equal(optedOutPolicy.mergePolicy, "manual_confirm");
+
+  // Explicit allowAdminMerge=false in executeSafePrMerge overrides mergePolicy
+  const optOutRun = fakeAdminGh();
+  const haltedOptOut = await executeSafePrMerge({
+    prRef: optOutRun.prRef,
+    expectedHeadSha: optOutRun.sha,
+    mergePolicy: "admin_when_owner_approves",
+    allowAdminMerge: false,
+    run: optOutRun.run
+  });
+  assert.equal(haltedOptOut.status, "halted");
+  assert.equal(haltedOptOut.reason, "review_required");
+  assert.equal(optOutRun.calls.some((c) => c.includes("--admin")), false);
+
+  // Secondary rate limit during admin preflight returns a structured rate-limited halt (never throws)
+  let viewCount = 0;
+  const baseGh = fakeAdminGh();
+  const rateLimitedRun = async (bin, args) => {
+    if (args[0] === "pr" && args[1] === "view") {
+      viewCount += 1;
+      if (viewCount >= 2) {
+        return { code: 1, stdout: "", stderr: "GraphQL: API rate limit already exceeded for user ID 1." };
+      }
+    }
+    return baseGh.run(bin, args);
+  };
+  const { GithubThrottle } = await import("../src/fleet/github-throttle.js");
+  const rlOutcome = await executeSafePrMerge({
+    prRef: baseGh.prRef,
+    expectedHeadSha: baseGh.sha,
+    allowAdminMerge: true,
+    throttle: new GithubThrottle(),
+    run: rateLimitedRun
+  });
+  assert.equal(rlOutcome.status, "halted");
+  assert.equal(rlOutcome.reason, "github_rate_limited");
+  assert.ok(rlOutcome.retryAt);
 
   const normalized = normalizePreferences({ mergePolicy: "queue_when_green", allowAdminMergeOnOwnerApproval: true });
   assert.equal(normalized.allowAdminMergeOnOwnerApproval, true);
