@@ -331,20 +331,45 @@ export async function executeSafePrMerge({
       };
     }
     const afterAdmin = await readPr();
-    if (!afterAdmin.halt && String(afterAdmin.view?.state ?? "").toUpperCase() === "MERGED") {
+    if (afterAdmin.halt) {
       return {
-        status: "merged",
-        adminMerged: true,
+        status: "halted",
+        reason: "merge_unconfirmed",
+        haltClass: "unknown",
+        mergeConfirmed: false,
         prRef,
         headRefOid: preflight.plan?.headSha ?? (liveSha || null),
-        url: afterAdmin.view.url ?? view.url ?? null,
-        detail: `Admin-merged ${prRef} via squash.`
+        detail: clampText(`gh reported the admin merge as failed, and GitHub could not be read back to confirm it (${redactSecrets(afterAdmin.halt.detail ?? afterAdmin.halt.reason ?? "no detail")}). ${prRef} may have merged: check it on GitHub before trying again.`, 320)
+      };
+    }
+    if (afterAdmin.view && String(afterAdmin.view.state ?? "").toUpperCase() === "MERGED") {
+      const expectedAdminHead = preflight.plan?.headSha || liveSha || "";
+      const mergedHead = String(afterAdmin.view.headRefOid ?? "").trim();
+      if (!expectedAdminHead || !mergedHead || mergedHead === expectedAdminHead) {
+        return {
+          status: "merged",
+          adminMerged: true,
+          reconciled: true,
+          prRef,
+          headRefOid: mergedHead || expectedAdminHead || null,
+          url: afterAdmin.view.url ?? view.url ?? null,
+          detail: `Admin-merged ${prRef} (GitHub shows it merged at the reviewed head although gh reported an error).`
+        };
+      }
+      return {
+        status: "halted",
+        reason: "head_changed",
+        haltClass: "unknown",
+        mergeConfirmed: false,
+        prRef,
+        headRefOid: mergedHead,
+        detail: `${prRef} shows as merged on GitHub, but at ${mergedHead.slice(0, 7)}, not the reviewed head ${expectedAdminHead.slice(0, 7)}. Check it on GitHub.`
       };
     }
     return {
       status: "halted",
       reason: "admin_merge_failed",
-      haltClass: afterAdmin.halt ? "unknown" : "refused",
+      haltClass: "refused",
       mergeConfirmed: false,
       prRef,
       headRefOid: liveSha || null,

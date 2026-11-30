@@ -329,6 +329,47 @@ test("Phase A.2b: preferences and fleet_preferences tool expose mergePolicy and 
   });
   assert.equal(alreadyMergedOutcome.status, "already_merged");
 
+  // If gh pr merge --admin fails and read-back shows MERGED at a DIFFERENT head SHA,
+  // halt with head_changed instead of falsely reporting admin-merge success.
+  const driftBase = fakeAdminGh();
+  let driftViewCount = 0;
+  const OTHER_SHA = "fedcba9876543210fedcba9876543210fedcba98";
+  const driftRun = async (bin, args) => {
+    if (args[0] === "pr" && args[1] === "merge") {
+      return { code: 1, stdout: "", stderr: "Head branch was modified" };
+    }
+    if (args[0] === "pr" && args[1] === "view") {
+      driftViewCount += 1;
+      if (driftViewCount >= 3) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            state: "MERGED",
+            isDraft: false,
+            mergeStateStatus: "CLEAN",
+            mergeable: "UNKNOWN",
+            reviewDecision: "APPROVED",
+            headRefOid: OTHER_SHA,
+            baseRefName: "main",
+            url: "https://github.com/acme/webapp/pull/42"
+          }),
+          stderr: ""
+        };
+      }
+    }
+    return driftBase.run(bin, args);
+  };
+  const driftOutcome = await executeSafePrMerge({
+    prRef: driftBase.prRef,
+    expectedHeadSha: driftBase.sha,
+    allowAdminMerge: true,
+    throttle: new GithubThrottle(),
+    run: driftRun
+  });
+  assert.equal(driftOutcome.status, "halted");
+  assert.equal(driftOutcome.reason, "head_changed");
+  assert.equal(driftOutcome.headRefOid, OTHER_SHA);
+
   const normalized = normalizePreferences({ mergePolicy: "queue_when_green", allowAdminMergeOnOwnerApproval: true });
   assert.equal(normalized.allowAdminMergeOnOwnerApproval, true);
 
