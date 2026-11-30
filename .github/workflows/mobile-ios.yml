@@ -113,6 +113,19 @@ jobs:
             xcrun simctl launch --terminate-running-process "$PHONE_SIM" com.spencershulem.openagi --ui-testing --ui-hub --ui-hub-reset
           sleep 25
           xcrun simctl io "$PHONE_SIM" screenshot "$RUNNER_TEMP/shots/e2e-phone-running.png" || true
+          # The simulated Watch link must be up, or nothing can cross it:
+          # wait for this pair to be (active, connected), re-activating it.
+          pair_state() { xcrun simctl list pairs -j | python3 -c 'import json,sys; w,p=sys.argv[1:3]; print(next((v.get("state","") for v in json.load(sys.stdin)["pairs"].values() if v.get("watch",{}).get("udid")==w and v.get("phone",{}).get("udid")==p), "none"))' "$WATCH_SIM" "$PHONE_SIM"; }
+          pair_id() { xcrun simctl list pairs -j | python3 -c 'import json,sys; w,p=sys.argv[1:3]; print(next((k for k,v in json.load(sys.stdin)["pairs"].items() if v.get("watch",{}).get("udid")==w and v.get("phone",{}).get("udid")==p), ""))' "$WATCH_SIM" "$PHONE_SIM"; }
+          for i in $(seq 1 36); do
+            state=$(pair_state); echo "pair: $state"
+            case "$state" in *"active, connected"*) break;; esac
+            [ $((i % 6)) -eq 0 ] && xcrun simctl pair_activate "$(pair_id)" || true
+            sleep 5
+          done
+          xcrun simctl launch "$WATCH_SIM" com.spencershulem.openagi.watchkitapp || true
+          sleep 10
+          xcrun simctl terminate "$WATCH_SIM" com.spencershulem.openagi.watchkitapp || true
           cd mobile/ios
           TEST_RUNNER_OPENAGI_WATCH_E2E_HUB=$URL TEST_RUNNER_OPENAGI_WATCH_E2E_NODE=$NODEID TEST_RUNNER_OPENAGI_WATCH_E2E_TOKEN=$TOKEN \
             xcodebuild test-without-building -project OpenAGI.xcodeproj -scheme OpenAGIWatch -destination "id=$WATCH_SIM" -derivedDataPath "$RUNNER_TEMP/ddw" \
