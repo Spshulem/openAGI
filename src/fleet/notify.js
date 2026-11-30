@@ -180,10 +180,14 @@ export function createNotifier({
     try { outreach.update(outreachId, shown(question)); } catch { /* best-effort */ }
   };
 
-  const push = async (question, at) => {
+  const push = async (question, at, { isFollowupReminder = false } = {}) => {
     if (config?.push !== "buzzkit") return skip("push-off");
     if (question.kind === "completed") return skip("passive-completion");
-    if (question.pushedAt || store?.hasPriorUnansweredPush?.(question, at.getTime())) return skip("already-pushed");
+    if (isFollowupReminder) {
+      if (question.followupRemindedAt) return skip("already-reminded");
+    } else if (question.pushedAt || store?.hasPriorUnansweredPush?.(question, at.getTime())) {
+      return skip("already-pushed");
+    }
     if (isQuietHours(at)) return skip("quiet-hours");
     if ((store?.pushesSince?.(HOUR_MS, at.getTime()) ?? 0) >= limits.pushPerHour) return skip("hourly-cap");
     const endpoint = readEndpoint();
@@ -197,8 +201,9 @@ export function createNotifier({
       PUSH_BODY_MAX
     );
     const url = deepLink(config?.publicUrl, question.id);
+    const rawTitle = isFollowupReminder ? `Follow-up: ${question.title}` : question.title;
     const message = {
-      title: clampText(question.title, limits.titleMax),
+      title: clampText(rawTitle, limits.titleMax),
       ...(body ? { body } : {}),
       agent: "openagi-fleet",
       important: true,
@@ -224,7 +229,7 @@ export function createNotifier({
     return { pushed: true, skipped: null };
   };
 
-  async function notifyQuestion(question, { allowPush = true } = {}) {
+  async function notifyQuestion(question, { allowPush = true, isFollowupReminder = false } = {}) {
     if (!question?.id) return { outreachId: null, pushed: false, skipped: "no-question" };
     // The stored copy knows what earlier ticks already sent.
     const latest = store?.question?.(question.id) ?? question;
@@ -243,9 +248,13 @@ export function createNotifier({
       }
       refreshOutreach(outreachId, latest);
     }
-    const result = !isDecision ? skip("not-a-decision") : (allowPush ? await push(latest, at) : skip("suggestion-cap"));
+    const result = !isDecision ? skip("not-a-decision") : (allowPush ? await push(latest, at, { isFollowupReminder }) : skip("suggestion-cap"));
     if (store && ((outreachId && outreachId !== latest.outreachId) || result.pushed)) {
-      store.markQuestionNotified?.(latest.id, { outreachId, pushedAt: result.pushed ? at.toISOString() : undefined });
+      store.markQuestionNotified?.(latest.id, {
+        outreachId,
+        pushedAt: result.pushed ? at.toISOString() : undefined,
+        ...(isFollowupReminder && result.pushed ? { followupRemindedAt: at.toISOString() } : {})
+      });
     }
     return { outreachId: outreachId ?? null, pushed: result.pushed, skipped: result.skipped };
   }

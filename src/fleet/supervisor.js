@@ -41,6 +41,7 @@ import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveU
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
+import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
 import { buildBugDispatchMessage, collectArchiveThreads, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
@@ -809,6 +810,8 @@ function buildQuestionContextSnapshot(thread, pr) {
       title: clampText(redactSecrets(pr.title ?? ""), 180) || null,
       bodySummary: pr.bodySummary ?? null,
       state: pr.state ?? null,
+      mergedAt: pr.mergedAt ?? null,
+      closedAt: pr.closedAt ?? null,
       isDraft: Boolean(pr.isDraft),
       head: String(pr.headOid ?? "").slice(0, 10) || null,
       mergeState: pr.mergeState ?? null,
@@ -2093,7 +2096,8 @@ export class FleetSupervisor {
       // The judge does not read a thread whose answer waits (judgeNudges),
       // so its ask is not asked again: it stands until the agent speaks.
       const judgeAsk = question.askedBy === "judge";
-      const stale = (question.kind === "agent-ask" || question.kind === "agent-card") && !judgeAsk ? !asked.has(question.dedupeKey) : agentSince;
+      const reconciledAsk = question.playbook === "portfolio-reconcile" || String(question.dedupeKey ?? "").startsWith("reconcile:");
+      const stale = (question.kind === "agent-ask" || question.kind === "agent-card") && !judgeAsk && !reconciledAsk ? !asked.has(question.dedupeKey) : agentSince;
       if (ownerSince || stale) { this.store.settleQueuedAnswer(question.id, "superseded"); continue; }
       const route = chooseRoute(thread, this.mode === "auto" ? "auto" : "propose", deliveryState);
       if (!route) continue;
@@ -4495,6 +4499,106 @@ export class FleetSupervisor {
     return buildFleetHierarchy(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
   }
 
+  getPortfolio(options = {}) {
+    const snap = this.store?.state?.snapshot ?? null;
+    const snapThreads = Array.isArray(snap?.threads) ? snap.threads : [];
+    const byKey = new Map(snapThreads.filter((t) => t?.key).map((t) => [t.key, t]));
+    const discovered = this.lastThreads?.size ? this.lastThreads : this.knownThreads;
+    if (discovered instanceof Map) {
+      for (const [key, t] of discovered.entries()) {
+        if (!key || byKey.has(key) || t?.archived || t?.excluded) continue;
+        const cachedRow = this.knownRows?.get?.(key) ?? null;
+        if (cachedRow && !cachedRow.excluded) {
+          byKey.set(key, cachedRow);
+          continue;
+        }
+        const derivedState = t.agentStatus === "running"
+          ? "running"
+          : (t.agentStatus === "waiting" || t.agentStatus === "needs-human" ? "needs-human" : "idle");
+        byKey.set(key, {
+          key,
+          title: t.title ?? key,
+          workspace: t.workspace ?? null,
+          repo: t.repo ?? null,
+          cwd: t.cwd ?? null,
+          state: t.state ?? derivedState,
+          reason: t.reason ?? null,
+          prRefs: t.prRefs ?? [],
+          lastActivityAt: t.lastActivityAt ?? t.lastAgentAt ?? null,
+          lastAgentAt: t.lastAgentAt ?? null,
+          lastOwnerAt: t.lastOwnerAt ?? t.lastUserAt ?? null,
+          lastAgentText: t.lastAgentText ?? null
+        });
+      }
+    }
+    const mergedSnapshot = snap
+      ? { ...snap, threads: [...byKey.values()] }
+      : (byKey.size ? { at: null, threads: [...byKey.values()] } : null);
+    const openQuestions = this.store?.openQuestions?.() ?? [];
+    const allQuestions = Array.isArray(this.store?.state?.questions) ? this.store.state.questions : openQuestions;
+    const activeWorkItems = this.activeWork?.state?.items ?? [];
+    const organization = this.store?.organization?.() ?? null;
+    const muted = this.store?.state?.muted ?? {};
+    const followupReminderHours = this.store?.preferences?.()?.followupReminderHours ?? null;
+    return buildCanonicalPortfolio({
+      snapshot: mergedSnapshot,
+      openQuestions,
+      allQuestions,
+      awaitingReviewIds: this.awaitingReview,
+      followupReminderHours,
+      activeWorkItems,
+      organization,
+      muted,
+      now: this.now(),
+      projectFilter: options.project ?? null,
+      limit: options.limit ?? 60
+    });
+  }
+
+  async reconcileOrphanedDecisions({ notify = false, now = this.now() } = {}) {
+    const rec = reconcileOrphanedDecisions(this, { now });
+    const reminded = [];
+    if (notify) {
+      const notifyPrefs = this.store?.preferences?.() ?? {};
+      const allOpen = this.store?.openQuestions?.() ?? [];
+      // Notify newly recovered questions AND retry any previously recovered open
+      // question whose initial push was held (quiet hours, hourly cap, or error).
+      const recoveredIds = new Set((rec?.surfaced ?? []).map((item) => item.questionId));
+      for (const q of allOpen) {
+        if (!q || q.status !== "open" || this.awaitingReview?.has?.(q.id)) continue;
+        const isRecovered = recoveredIds.has(q.id)
+          || q.playbook === "portfolio-reconcile"
+          || String(q.dedupeKey ?? "").startsWith("reconcile:");
+        if (!isRecovered || q.pushedAt) continue;
+        if (isSuppressedByQuietCadence(q, notifyPrefs)) continue;
+        if (q.threadKey && this.store?.mutedUntil?.(q.threadKey)) continue;
+        try { await this.notifier?.notifyQuestion?.(q); } catch { /* notification is best-effort */ }
+      }
+      // Bounded once-per-question follow-up reminder when owner opted into followupReminderHours.
+      const reminderHours = Number(notifyPrefs.followupReminderHours);
+      if (Number.isFinite(reminderHours) && reminderHours > 0) {
+        const reminderMs = reminderHours * 3_600_000;
+        const maxRemindersPerTick = 2;
+        for (const q of this.store?.openQuestions?.() ?? []) {
+          if (reminded.length >= maxRemindersPerTick) break;
+          if (!q || q.status !== "open" || q.followupRemindedAt || this.awaitingReview?.has?.(q.id) || !needsOwnerDecision(q)) continue;
+          if (isSuppressedByQuietCadence(q, notifyPrefs)) continue;
+          const keys = Array.isArray(q.threadKeys) && q.threadKeys.length ? q.threadKeys : (q.threadKey ? [q.threadKey] : []);
+          if (keys.length && keys.every((k) => this.store?.mutedUntil?.(k))) continue;
+          const baseMs = Date.parse(String(q.pushedAt ?? q.createdAt ?? ""));
+          if (!Number.isFinite(baseMs) || (now - baseMs) < reminderMs) continue;
+          try {
+            const res = await this.notifier?.notifyQuestion?.(q, { allowPush: true, isFollowupReminder: true });
+            if (res?.pushed) {
+              reminded.push({ questionId: q.id, threadKey: q.threadKey ?? null });
+            }
+          } catch { /* reminder is best-effort */ }
+        }
+      }
+    }
+    return { ...rec, reminded };
+  }
+
   getOrganization() {
     return this.store.organization();
   }
@@ -6211,6 +6315,11 @@ export class FleetSupervisor {
     const snapshot = this.buildSnapshot({ reason, started, finished, mode, threads, inScope, items, decisions, infra, sourceErrors, unknownPrefixes, manager, delivery, storage: storageOn ? this.storage.summary() : null, previous });
     store.recordSnapshot(snapshot);
     this.lastTickAt = snapshot.at;
+    if (this.timer || reason === "interval" || reason === "reconcile" || reason === "manual") {
+      try {
+        await this.reconcileOrphanedDecisions({ notify: true, now: finished });
+      } catch { /* orphan reconciliation never breaks a tick */ }
+    }
     try {
       await this.reconcileFollowThroughWatches({ byKey, items, started });
       await this.maybePostProactiveSupervisorDigest({
@@ -6223,9 +6332,18 @@ export class FleetSupervisor {
       store.saveDiagnosis({ error: clampText(redactSecrets(error?.message), 200) });
     }
     try { this.runtime?.events?.emit?.("fleet", { at: snapshot.at, reason, counts: snapshot.counts }); } catch { /* listeners never break a tick */ }
-    // Due one-shot rechecks run from the background loop; a failed pass
-    // leaves them pending for the next tick and never breaks this one.
-    if (this.activeWork?.hasDueRechecks?.(this.now())) {
+    // Due one-shot rechecks and periodic 15-minute inventory sweeps are
+    // serialized through the single awaited Active Work pass so two scans never
+    // overlap on the same goal or write stale marks out of order.
+    const dueRechecks = Boolean(this.activeWork?.hasDueRechecks?.(this.now()));
+    const periodicInventoryDue = Boolean(
+      this.timer
+      && this.activeWork
+      && typeof this.activeWork.scanInventory === "function"
+      && (finished - Number(this._lastInventoryScanAt ?? 0)) >= 15 * 60_000
+    );
+    if (dueRechecks || periodicInventoryDue) {
+      this._lastInventoryScanAt = finished;
       try {
         await this.scanActiveWork({ pageSize: 12, maxRepoChecks: 2, maxDecisionItems: 4, maxPromptsPerPass: 1 });
       } catch (error) {

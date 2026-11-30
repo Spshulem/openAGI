@@ -262,11 +262,24 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         }
         const project = url?.searchParams?.get("project") ?? "";
         const includeArchived = url?.searchParams?.get("includeArchived") === "true";
+        const refresh = url?.searchParams?.get("refresh") === "true";
         const limit = Number(url?.searchParams?.get("limit") ?? 40);
         if (project.length > 160 || !Number.isInteger(limit) || limit < 1 || limit > 60) {
           return fail(400, "Pass project up to 160 characters and limit of 1-60.");
         }
-        return ok(await supervisor.getHierarchy({ project: project.trim() || null, includeArchived, limit }));
+        return ok(await supervisor.getHierarchy({ project: project.trim() || null, includeArchived, refresh, limit }));
+      }
+      if (parts.length === 1 && parts[0] === "portfolio") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (typeof supervisor.getPortfolio !== "function") {
+          return fail(503, "Canonical portfolio view is not available.");
+        }
+        const project = url?.searchParams?.get("project") ?? "";
+        const limit = Number(url?.searchParams?.get("limit") ?? 60);
+        if (project.length > 160 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+          return fail(400, "Pass project up to 160 characters and limit of 1-100.");
+        }
+        return ok(await supervisor.getPortfolio({ project: project.trim() || null, limit }));
       }
       // Catch-up on open (phone and Watch): verified outcomes, what the
       // Supervisor did, and decisions new or changed since the owner last
