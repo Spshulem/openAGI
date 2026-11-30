@@ -42,10 +42,17 @@ final class SupervisorActionCenter {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         var restored = SupervisorActionOutbox.decode(defaults.data(forKey: "supervisor.actionOutbox.v1"))
-        // A send cut off by the app being killed goes again, same key.
-        restored.recoverInterrupted()
+        let guards = defaults.dictionary(forKey: "supervisor.cardActGuards") as? [String: Bool] ?? [:]
+        // A send cut off by the app being killed goes again under its key, but
+        // only where that cannot run it twice: a chat message (the hub's queue
+        // keeps one per turn id) or a card action on an OpenAGI known to keep
+        // one per key. Otherwise it may have gone through: unconfirmed.
+        restored.recoverInterrupted { entry in
+            if case .chat = entry.action.kind { return true }
+            return entry.pairing.flatMap { guards[$0] } == true
+        }
         self.outbox = restored
-        self.guardsByPairing = defaults.dictionary(forKey: "supervisor.cardActGuards") as? [String: Bool] ?? [:]
+        self.guardsByPairing = guards
     }
 
     /// Watch for the network coming back so queued actions go out.
@@ -137,6 +144,11 @@ final class SupervisorActionCenter {
             // so a resend is one message.
             do {
                 let reply = try await client.enqueueQueuedMessage(thread: .supervisor, text: text, requestId: Self.turnID(action.id))
+                // A reply that does not name this message proves nothing: not
+                // settled, retried under the same turn id (the queue keeps one).
+                guard reply.acknowledged else {
+                    return SupervisorActionResult.transportFailure("OpenAGI's answer didn't confirm it got the message")
+                }
                 return SupervisorActionResult.queued(duplicate: reply.duplicate, outcome: reply.outcome)
             } catch let refused as HubQueueRefused {
                 return .failed(refused.displayMessage, retryable: false)

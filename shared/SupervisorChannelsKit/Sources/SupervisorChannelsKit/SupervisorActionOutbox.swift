@@ -93,10 +93,15 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
 
     /// An interrupted send (app killed while `sending`) goes back to the
     /// queue on launch; its key makes the resend safe.
-    public mutating func recoverInterrupted(now: Date = Date()) {
+    /// `replaySafe`: whether sending that entry again cannot run it twice
+    /// (the hub keeps one action per key). One that is not is never resent
+    /// on its own: it may have gone through, so it is unconfirmed.
+    public mutating func recoverInterrupted(now: Date = Date(), replaySafe: (Entry) -> Bool = { _ in true }) {
         for index in entries.indices {
             if case .sending = entries[index].state {
-                entries[index].state = .failed("interrupted before the hub answered", retryable: true)
+                entries[index].state = replaySafe(entries[index])
+                    ? .failed("interrupted before the hub answered", retryable: true)
+                    : .unconfirmed("The app closed before OpenAGI answered. It may have gone through: check before sending it again.")
                 entries[index].updatedAt = now
             }
         }

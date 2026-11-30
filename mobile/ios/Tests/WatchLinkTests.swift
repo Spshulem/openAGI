@@ -156,7 +156,7 @@ final class WatchLinkTests: XCTestCase {
 
     @MainActor
     func testAWatchMessageGoesToTheSupervisorConversationQueueWithItsIdAsTheTurnId() async throws {
-        stub(status: 202, body: #"{"requestId":"x","duplicate":false,"queue":{"revision":1,"items":[]}}"#)
+        stub(status: 202, body: #"{"requestId":"watch-act-0f1e2d3c","duplicate":false,"queue":{"revision":1,"items":[]}}"#)
         let center = center()
         let action = SupervisorDeviceAction(id: "watch-act-0f1e2d3c", kind: .chat(text: "What does that unblock?"),
                                             target: SupervisorActionTarget(headline: "Supervisor chat"), label: "Send", origin: .watch)
@@ -168,6 +168,18 @@ final class WatchLinkTests: XCTestCase {
         XCTAssertEqual(body["text"] as? String, "What does that unblock?")
         XCTAssertEqual(body["requestId"] as? String, "watch-act-0f1e2d3c")
         XCTAssertEqual(SupervisorActionCenter.turnID("watch-act-a.b:c"), "watch-act-a-b-c")
+    }
+
+    @MainActor
+    func testAQueueReplyThatDoesNotNameTheMessageIsNotSettledAsSent() async throws {
+        stub(status: 202, body: "{}")
+        let center = center()
+        let action = SupervisorDeviceAction(id: "watch-act-1a2b3c4d", kind: .chat(text: "Synthetic: is the docs build green?"),
+                                            target: SupervisorActionTarget(headline: "Supervisor chat"), label: "Send", origin: .watch)
+        center.submit(action)
+        let state = try await settle(center, action.id)
+        XCTAssertFalse(state.hubHasIt, "an empty acknowledgment proves nothing")
+        if case .failed(_, true) = state {} else { XCTFail("retried under the same turn id: \(state)") }
     }
 
     @MainActor

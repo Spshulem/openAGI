@@ -210,6 +210,20 @@ final class SupervisorDeviceActionTests: XCTestCase {
         guard case .failed(_, false) = SupervisorActionResult.queued(duplicate: true, outcome: "failed") else { return XCTFail() }
     }
 
+    func testAnInterruptedSendIsResentAfterRelaunchOnlyWhereThatCannotRunItTwice() {
+        var outbox = SupervisorActionOutbox()
+        let safe = card.action(for: card.choices[0], origin: .watch)
+        let unsafe = card.action(for: card.choices[0], origin: .watch)
+        outbox.enqueue(safe, pairing: "https://keys.example#mobile:a")
+        outbox.enqueue(unsafe, pairing: "https://old.example#mobile:a")
+        outbox.markSending(safe.id)
+        outbox.markSending(unsafe.id)
+        outbox.recoverInterrupted { $0.pairing == "https://keys.example#mobile:a" }
+        guard case .failed(_, true) = outbox.entry(safe.id)!.state else { return XCTFail("resent under its key") }
+        guard case .unconfirmed = outbox.entry(unsafe.id)!.state else { return XCTFail("may have run: never resent") }
+        XCTAssertEqual(outbox.nextToSend()?.id, safe.id)
+    }
+
     func testOutOfAutomaticTriesItWaitsForTheOwner() {
         var outbox = SupervisorActionOutbox()
         let action = card.action(for: card.choices[0], origin: .watch)
