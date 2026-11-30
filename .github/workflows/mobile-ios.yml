@@ -126,9 +126,23 @@ jobs:
             [ $((i % 6)) -eq 0 ] && xcrun simctl pair_activate "$(pair_id)" || true
             sleep 5
           done
-          xcrun simctl launch "$WATCH_SIM" com.spencershulem.openagi.watchkitapp || true
-          sleep 10
-          xcrun simctl terminate "$WATCH_SIM" com.spencershulem.openagi.watchkitapp || true
+          # The simulated link must actually carry messages: the Watch app's
+          # launch asks the phone for a refresh. If the phone never hears it,
+          # relaunch both apps (up to 3 times) before running the tests.
+          link_ok=no
+          for attempt in 1 2 3; do
+            xcrun simctl launch "$WATCH_SIM" com.spencershulem.openagi.watchkitapp || true
+            for _ in $(seq 1 12); do
+              sleep 5
+              if xcrun simctl spawn "$PHONE_SIM" log show --last 2m --style compact --predicate 'subsystem == "sh.openagi.link" AND eventMessage CONTAINS "command refresh"' 2>/dev/null | grep -q "command refresh"; then link_ok=yes; break; fi
+            done
+            xcrun simctl terminate "$WATCH_SIM" com.spencershulem.openagi.watchkitapp || true
+            echo "link attempt $attempt: $link_ok"
+            [ "$link_ok" = yes ] && break
+            SIMCTL_CHILD_OPENAGI_UI_HUB_URL=$URL SIMCTL_CHILD_OPENAGI_UI_HUB_NODE=$NODEID SIMCTL_CHILD_OPENAGI_UI_HUB_TOKEN=$TOKEN \
+              xcrun simctl launch --terminate-running-process "$PHONE_SIM" com.spencershulem.openagi --ui-testing --ui-hub --ui-hub-reset
+            sleep 15
+          done
           cd mobile/ios
           TEST_RUNNER_OPENAGI_WATCH_E2E_HUB=$URL TEST_RUNNER_OPENAGI_WATCH_E2E_NODE=$NODEID TEST_RUNNER_OPENAGI_WATCH_E2E_TOKEN=$TOKEN \
             xcodebuild test-without-building -project OpenAGI.xcodeproj -scheme OpenAGIWatch -destination "id=$WATCH_SIM" -derivedDataPath "$RUNNER_TEMP/ddw" \
