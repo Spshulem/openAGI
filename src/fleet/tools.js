@@ -90,11 +90,11 @@ function compactRow(row) {
 }
 
 export function fleetStatus(supervisor, { now = Date.now() } = {}) {
-  return statusFrom(readState(supervisor), now);
+  return statusFrom(readState(supervisor), now, { supervisor });
 }
 
 // The view for one read of the state, with ages as of `now`.
-function statusFrom(state, now, { midScan = false } = {}) {
+function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
   const snapshot = state.snapshot ?? null;
   const rows = (snapshot?.threads ?? []).filter((row) => row?.key).map(compactRow);
   rows.sort((a, b) => (HEALTH_ORDER[a.health] ?? 4) - (HEALTH_ORDER[b.health] ?? 4) || activityMs(b) - activityMs(a));
@@ -152,6 +152,8 @@ function statusFrom(state, now, { midScan = false } = {}) {
         autoApprove: state.preferences.autoApprove !== false,
         mergePolicy: state.preferences.mergePolicy ?? "manual_confirm",
         allowAdminMergeOnOwnerApproval: state.preferences.allowAdminMergeOnOwnerApproval === true,
+        defaultPermittedNudges: state.preferences.defaultPermittedNudges ?? "propose_only",
+        followupReminderHours: state.preferences.followupReminderHours ?? null,
         cadence: state.preferences.cadence ?? "balanced",
         checkinCooldownMinutes: state.preferences.checkinCooldownMinutes ?? null,
         checkinFormat: state.preferences.checkinFormat ?? null,
@@ -161,6 +163,34 @@ function statusFrom(state, now, { midScan = false } = {}) {
         autoSlices: state.preferences.autoSlices ?? {}
       }
     } : {}),
+    ...(typeof supervisor?.getPortfolio === "function" ? (() => {
+      try {
+        const p = supervisor.getPortfolio({ limit: 25 });
+        return p ? {
+          portfolioSummary: {
+            totals: p.totals,
+            projects: (p.projects ?? []).slice(0, 15).map((proj) => ({
+              name: proj.name,
+              running: proj.counts.running,
+              waitingCi: proj.counts.waitingCi,
+              needsYou: proj.counts.needsYou,
+              orphanedNeedsHuman: proj.counts.orphanedNeedsHuman,
+              stalled: proj.counts.stalled,
+              activeWork: proj.counts.activeWork
+            })),
+            orphanedDecisions: (p.orphanedDecisions ?? []).slice(0, 10).map((o) => ({
+              threadKey: o.threadKey,
+              project: o.project,
+              title: o.title,
+              reason: o.reason,
+              prRef: o.prRef
+            }))
+          }
+        } : {};
+      } catch {
+        return {};
+      }
+    })() : {}),
     ...(state.catchUpSummary ? { catchUpSummary: clip(state.catchUpSummary, 240) } : {}),
     threads: rows.slice(0, MAX_THREADS),
     ...(rows.length > MAX_THREADS ? { truncated: rows.length - MAX_THREADS } : {}),
@@ -353,6 +383,8 @@ export function registerFleetTools(registry, supervisor) {
         autoApprove: { type: "boolean" },
         mergePolicy: { type: "string", enum: ["manual_confirm", "queue_when_green", "admin_when_owner_approves"], description: "Merge policy when the owner approves a PR ('admin_when_owner_approves' lets Merge and Merge & Deploy waive GitHub's required-review gate via --admin after verifying CI green, no conflicts, and up-to-date)." },
         allowAdminMergeOnOwnerApproval: { type: "boolean", description: "When true, owner Merge / Merge & Deploy approvals may run --admin merge if the ONLY remaining branch-rule block is required review (never bypasses failing CI, conflicts, drafts, or behind-base)." },
+        defaultPermittedNudges: { type: "string", enum: ["none", "propose_only", "resume_owner"], description: "Default follow-through nudge permission for newly tracked Active Work goals ('resume_owner' lets Supervisor nudge stalled existing sessions automatically)." },
+        followupReminderHours: { type: ["integer", "null"], minimum: 1, maximum: 168, description: "Optional hours before sending one polite follow-up reminder on an unanswered critical decision (null disables)." },
         cadence: { type: "string", enum: ["off", "quiet_until_ready", "balanced", "detailed"] },
         checkinCooldownMinutes: { type: ["integer", "null"], minimum: 0, maximum: 1440, description: "Minimum minutes between proactive Supervisor check-ins (null resets to cadence default)." },
         checkinFormat: { type: ["string", "null"], maxLength: 600, description: "Owner's preferred format/instructions for proactive status updates (empty/null clears)." },
@@ -374,6 +406,20 @@ export function registerFleetTools(registry, supervisor) {
       const preferences = await supervisor.updatePreferences(args.patch);
       return { status: "updated", preferences };
     } });
+  if (typeof supervisor.getPortfolio === "function") registry.register({ name: "fleet_portfolio", source: SOURCE, sideEffects: false, untrustedOutput: true,
+    description: "Read the single canonical Supervisor portfolio view across ALL active projects, unifying live Paseo sessions, open Needs You questions, orphaned needs-human threads, and Active Work goals with case-normalized project buckets. Always call this when the owner asks for status across projects or what needs attention.",
+    parameters: {
+      type: "object",
+      properties: {
+        project: { type: "string", maxLength: 160, description: "Optional project name filter." },
+        limit: { type: "integer", minimum: 1, maximum: 100 }
+      },
+      additionalProperties: false
+    },
+    handler: async (args) => supervisor.getPortfolio({
+      project: typeof args?.project === "string" && args.project.trim() ? args.project.trim() : null,
+      limit: Number.isInteger(args?.limit) ? args.limit : 60
+    }) });
   if (typeof supervisor.listWorkspaces === "function") registry.register({ name: "fleet_workspaces", source: SOURCE, sideEffects: false, untrustedOutput: true,
     description: "List all workspaces/projects across all Paseo hosts (local and remote Macs/servers) and local coding sources: active/idle/sleeping chat counts, default host & directory target, referenced PRs, overlapping sessions (multiple chats touching the same PR or directory), and recent chats per workspace. Pass `query` (e.g. 'bb-recorder') to focus on one workspace and see up to 25 of its sessions.",
     parameters: {
@@ -1097,6 +1143,17 @@ function fleetPreferenceTarget(args = {}) {
   if (typeof args?.allowAdminMergeOnOwnerApproval === "boolean") {
     patch.allowAdminMergeOnOwnerApproval = args.allowAdminMergeOnOwnerApproval;
     labels.push(`allowAdminMergeOnOwnerApproval=${args.allowAdminMergeOnOwnerApproval}`);
+  }
+  if (typeof args?.defaultPermittedNudges === "string" && args.defaultPermittedNudges.trim()) {
+    patch.defaultPermittedNudges = args.defaultPermittedNudges.trim();
+    labels.push(`defaultPermittedNudges=${patch.defaultPermittedNudges}`);
+  }
+  if (args?.followupReminderHours === null || args?.followupReminderHours === 0) {
+    patch.followupReminderHours = null;
+    labels.push("followupReminderHours=off");
+  } else if (args?.followupReminderHours !== undefined && Number.isFinite(Number(args.followupReminderHours))) {
+    patch.followupReminderHours = Math.max(1, Math.min(168, Math.round(Number(args.followupReminderHours))));
+    labels.push(`followupReminderHours=${patch.followupReminderHours}`);
   }
   if (typeof args?.cadence === "string") {
     patch.cadence = args.cadence;

@@ -1745,6 +1745,8 @@ export function buildSupervisorDeck(
       autoApprove: prefs.autoApprove !== false,
       mergePolicy: prefs.mergePolicy,
       allowAdminMergeOnOwnerApproval: prefs.allowAdminMergeOnOwnerApproval === true,
+      defaultPermittedNudges: prefs.defaultPermittedNudges ?? "propose_only",
+      followupReminderHours: prefs.followupReminderHours ?? null,
       cadence: prefs.cadence,
       checkinCooldownMinutes: prefs.checkinCooldownMinutes,
       checkinFormat: prefs.checkinFormat,

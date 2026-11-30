@@ -40,6 +40,7 @@ import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveU
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
+import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
 import { buildBugDispatchMessage, collectArchiveThreads, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
@@ -4494,6 +4495,28 @@ export class FleetSupervisor {
     return buildFleetHierarchy(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
   }
 
+  getPortfolio(options = {}) {
+    const snap = this.store?.state?.snapshot ?? null;
+    const openQuestions = this.store?.openQuestions?.() ?? [];
+    const activeWorkItems = this.activeWork?.state?.items ?? [];
+    const organization = this.store?.organization?.() ?? null;
+    const muted = this.store?.state?.muted ?? {};
+    return buildCanonicalPortfolio({
+      snapshot: snap,
+      openQuestions,
+      activeWorkItems,
+      organization,
+      muted,
+      now: this.now(),
+      projectFilter: options.project ?? null,
+      limit: options.limit ?? 60
+    });
+  }
+
+  reconcileOrphanedDecisions() {
+    return reconcileOrphanedDecisions(this, { now: this.now() });
+  }
+
   getOrganization() {
     return this.store.organization();
   }
@@ -6204,6 +6227,18 @@ export class FleetSupervisor {
     const snapshot = this.buildSnapshot({ reason, started, finished, mode, threads, inScope, items, decisions, infra, sourceErrors, unknownPrefixes, manager, delivery, storage: storageOn ? this.storage.summary() : null, previous });
     store.recordSnapshot(snapshot);
     this.lastTickAt = snapshot.at;
+    if (this.timer || reason === "interval" || reason === "reconcile" || reason === "manual") {
+      try {
+        reconcileOrphanedDecisions(this, { now: finished });
+      } catch { /* orphan reconciliation never breaks a tick */ }
+    }
+    if (this.timer && this.activeWork && typeof this.activeWork.scanInventory === "function") {
+      const lastInv = Number(this._lastInventoryScanAt ?? 0);
+      if (finished - lastInv >= 15 * 60_000) {
+        this._lastInventoryScanAt = finished;
+        this.activeWork.scanInventory({ maxSessionsPerPass: 30 }).catch(() => {});
+      }
+    }
     try {
       await this.reconcileFollowThroughWatches({ byKey, items, started });
       await this.maybePostProactiveSupervisorDigest({
