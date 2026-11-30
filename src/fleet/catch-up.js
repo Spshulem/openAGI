@@ -116,9 +116,14 @@ function decisionOf(card, question) {
 /// Where to start reading verified outcomes for the next catch-up: the
 /// outcome cursor's time (inclusive; the cursor's id breaks ties), or the
 /// first-look window.
-export function catchUpOutcomesSince(seen, now = Date.now()) {
+export function catchUpOutcomesFrom(seen, now = Date.now()) {
   const cursor = cursorOf(seen?.outcomesAt) ?? cursorOf(seen?.at);
-  return new Date(cursor ? cursor.ms : now - FIRST_LOOK_MS).toISOString();
+  // Time and id: goals verified at the same moment as the last one shown
+  // but ordered after it are still read (Active Work's verifiedAfterId).
+  return {
+    verifiedSince: new Date(cursor ? cursor.ms : now - FIRST_LOOK_MS).toISOString(),
+    verifiedAfterId: cursor?.id || null
+  };
 }
 
 /// `outcomesComplete` false: `activeWork` is one full window of a longer

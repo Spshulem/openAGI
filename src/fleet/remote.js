@@ -62,6 +62,7 @@ export function createFleetCapability(supervisor) {
         if (payload.body?.includeDone !== undefined) url.searchParams.set('includeDone', String(Boolean(payload.body.includeDone)));
         if (payload.body?.verifiedOnly !== undefined) url.searchParams.set('verifiedOnly', String(Boolean(payload.body.verifiedOnly)));
         if (typeof payload.body?.verifiedSince === 'string') url.searchParams.set('verifiedSince', payload.body.verifiedSince);
+        if (typeof payload.body?.verifiedAfterId === 'string') url.searchParams.set('verifiedAfterId', payload.body.verifiedAfterId);
         if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
       }
       if (payload.path === '/fleet/api/repo-status') {

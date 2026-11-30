@@ -7,7 +7,7 @@ import { MODES, THREAD_KEY_PATTERN, clampText, redactSecrets, withDeliveryOutcom
 import { FIX_AREAS } from "./feedback.js";
 import { DEADLINE_MARGIN_MS } from "./ui-delivery.js";
 import { SupervisorWalkthrough, WalkthroughError } from "./walkthrough.js";
-import { CatchUpCursor, buildCatchUp, catchUpOutcomesSince } from "./catch-up.js";
+import { CatchUpCursor, buildCatchUp, catchUpOutcomesFrom } from "./catch-up.js";
 
 const CATCH_UP_OUTCOME_WINDOW = 60;
 import { ActIdempotency, ActIdempotencyError, IDEMPOTENCY_KEY, actFingerprint, staleReason, withCardRevisions } from "./act-idempotency.js";
@@ -269,8 +269,11 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
         const outcomesReadAt = Date.now();
         if (typeof supervisor.getActiveWork === "function") {
           try {
-            const verifiedSince = catchUpOutcomesSince(seen);
-            const items = (await supervisor.getActiveWork({ limit: CATCH_UP_OUTCOME_WINDOW, includeDone: true, verifiedOnly: true, verifiedSince }))?.items;
+            const { verifiedSince, verifiedAfterId } = catchUpOutcomesFrom(seen);
+            const items = (await supervisor.getActiveWork({
+              limit: CATCH_UP_OUTCOME_WINDOW, includeDone: true, verifiedOnly: true, verifiedSince,
+              ...(verifiedAfterId ? { verifiedAfterId } : {})
+            }))?.items;
             activeWork = Array.isArray(items) ? items : null;
             outcomesComplete = !activeWork || activeWork.length < CATCH_UP_OUTCOME_WINDOW;
           } catch { activeWork = null; }
@@ -317,6 +320,7 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
           const includeDone = ["true", "1"].includes(url?.searchParams?.get("includeDone") ?? "");
           const verifiedOnly = ["true", "1"].includes(url?.searchParams?.get("verifiedOnly") ?? "");
           const verifiedSince = url?.searchParams?.get("verifiedSince") ?? "";
+          const verifiedAfterId = String(url?.searchParams?.get("verifiedAfterId") ?? "").slice(0, 200);
           const limit = Number(url?.searchParams?.get("limit") ?? 50);
           if (project.length > 160 || theme.length > 120 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
             return fail(400, "Pass project up to 160 chars, theme up to 120 chars, and limit of 1-100.");
@@ -327,7 +331,7 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
             includeSnoozed,
             includeDone,
             ...(verifiedOnly ? { verifiedOnly } : {}),
-            ...(verifiedOnly && Number.isFinite(Date.parse(verifiedSince)) ? { verifiedSince } : {}),
+            ...(verifiedOnly && Number.isFinite(Date.parse(verifiedSince)) ? { verifiedSince, ...(verifiedAfterId ? { verifiedAfterId } : {}) } : {}),
             limit
           }));
         }

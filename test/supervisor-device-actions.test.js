@@ -461,3 +461,53 @@ test("a goal verified while the outcome read was on its way is shown next time",
   const next = await h.call("GET", "/fleet/api/catch-up");
   assert.deepEqual(next.body.outcomes.map((o) => o.id), ["aw_late"]);
 });
+
+test("more verified outcomes than one window, all verified at the same moment, are all shown", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-aw-tied-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const clock = Date.now() - 30 * 60_000;
+  const work = new ActiveWorkManager({ dir, now: () => clock });
+  for (let i = 0; i < 61; i += 1) work.trackWork({ project: "fixture", goal: `Tied ${i}`, confirmDone: true });
+  const verifiedAt = new Set(work.getActiveWork({ includeDone: true, verifiedOnly: true, limit: 100 }).items.map((it) => it.verifiedAt));
+  assert.equal(verifiedAt.size, 1, "all share one verification time");
+  const h = harness(t);
+  h.supervisor.getActiveWork = async (options) => work.getActiveWork(options);
+  const shown = [];
+  for (let look = 0; look < 12; look += 1) {
+    const res = await h.call("GET", "/fleet/api/catch-up");
+    shown.push(...res.body.outcomes.map((o) => o.goal));
+    await h.call("POST", "/fleet/api/catch-up/seen", res.body.seenToken);
+    if (!res.body.outcomes.length) break;
+  }
+  assert.equal(new Set(shown).size, 61, "none skipped");
+  assert.equal(shown.length, 61, "none repeated");
+});
+
+test("Active Work pages verified outcomes by time, then id", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-aw-after-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const clock = Date.now() - 30 * 60_000;
+  const work = new ActiveWorkManager({ dir, now: () => clock });
+  for (let i = 0; i < 5; i += 1) work.trackWork({ project: "fixture", goal: `Same time ${i}`, confirmDone: true });
+  const since = new Date(clock).toISOString();
+  const all = work.getActiveWork({ includeDone: true, verifiedOnly: true, verifiedSince: since, limit: 10 }).items;
+  assert.equal(all.length, 5, "without an id the time itself is included");
+  const ids = all.map((it) => it.id);
+  assert.deepEqual(ids, [...ids].sort(), "oldest first, then by id");
+  const rest = work.getActiveWork({ includeDone: true, verifiedOnly: true, verifiedSince: since, verifiedAfterId: ids[1], limit: 10 }).items;
+  assert.deepEqual(rest.map((it) => it.id), ids.slice(2));
+});
+
+test("on a main the outcome cursor (time and id) reaches the fleet computer's Active Work", async (t) => {
+  const computer = harness(t);
+  const asked = [];
+  computer.supervisor.getActiveWork = async (options) => { asked.push(options); return { items: [] }; };
+  const capability = createFleetCapability(computer.supervisor);
+  const runtime = { nodeCapabilities: { dispatch: async (nodeId, cap, op, payload) => capability.invoke(op, payload) } };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "fleet-computer" });
+  await remote.getActiveWork({ includeDone: true, verifiedOnly: true, verifiedSince: "2026-11-29T12:00:00.000Z", verifiedAfterId: "aw_tied_10", limit: 60 });
+  // (The capability also reads the full Active Work for its mirror.)
+  const read = asked.find((options) => options?.verifiedOnly);
+  assert.equal(read?.verifiedSince, "2026-11-29T12:00:00.000Z");
+  assert.equal(read?.verifiedAfterId, "aw_tied_10");
+});

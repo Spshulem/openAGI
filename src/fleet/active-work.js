@@ -1683,9 +1683,12 @@ export class ActiveWorkManager {
     // catch-up and outcome alerts). Not ranked with unfinished work, where
     // done items (rank 0) can fall outside the limit.
     verifiedOnly = false,
-    // With verifiedOnly: only goals verified at or after this time, oldest
-    // first, so a reader can page through all of them from its cursor.
+    // With verifiedOnly: only goals verified after this cursor, oldest first
+    // (by verification time, then id), so a reader can page through all of
+    // them, including goals that share a verification time across a page
+    // boundary. Without verifiedAfterId the time itself is included.
     verifiedSince = null,
+    verifiedAfterId = null,
     limit = 50
   } = {}) {
     const nowMs = this.now();
@@ -1719,12 +1722,20 @@ export class ActiveWorkManager {
       .slice(0, maxItems);
 
     const sinceMs = Date.parse(verifiedSince ?? "");
+    const afterId = typeof verifiedAfterId === "string" ? verifiedAfterId : "";
+    // Code-point order, the same order the catch-up and alert cursors use.
+    const byVerification = (a, b) => ((Date.parse(a.verifiedAt ?? "") || 0) - (Date.parse(b.verifiedAt ?? "") || 0))
+      || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
+    const afterCursor = (it) => {
+      const ms = Date.parse(it.verifiedAt ?? "") || 0;
+      return ms > sinceMs || (ms === sinceMs && (!afterId || String(it.id) > afterId));
+    };
     const visibleItems = verifiedOnly
       ? scoped
         .filter((it) => it.outcomeVerified === true && (it.state === "done" || it.followThroughState === "done"))
-        .filter((it) => !Number.isFinite(sinceMs) || (Date.parse(it.verifiedAt ?? "") || 0) >= sinceMs)
+        .filter((it) => !Number.isFinite(sinceMs) || afterCursor(it))
         .sort(Number.isFinite(sinceMs)
-          ? (a, b) => ((Date.parse(a.verifiedAt ?? "") || 0) - (Date.parse(b.verifiedAt ?? "") || 0)) || String(a.id).localeCompare(String(b.id))
+          ? byVerification
           : (a, b) => (Date.parse(b.verifiedAt ?? "") || 0) - (Date.parse(a.verifiedAt ?? "") || 0))
         .slice(0, maxItems)
       : scoped

@@ -24,11 +24,15 @@ function harness(t, { outcomes = true, previews = "full" } = {}) {
   store.put("mobile:phone", { pass: "p1.pass", key, env: "sandbox", previews, outcomes, activities: false });
   const work = { items: [] };
   const supervisor = { getState: () => ({ questions: [], snapshot: { threads: [] } }), getActiveWork: async (options = {}) => {
-    // Like ActiveWorkManager: verifiedSince filters and orders oldest first.
+    // Like ActiveWorkManager: verifiedSince (and verifiedAfterId, for ties)
+    // filters, and orders oldest first by time then id.
     const since = Date.parse(options.verifiedSince ?? "");
+    const afterId = options.verifiedAfterId ?? "";
     let items = structuredClone(work.items);
-    if (Number.isFinite(since)) items = items.filter((it) => Date.parse(it.verifiedAt ?? "") >= since)
-      .sort((a, b) => Date.parse(a.verifiedAt) - Date.parse(b.verifiedAt));
+    if (Number.isFinite(since)) items = items.filter((it) => {
+      const ms = Date.parse(it.verifiedAt ?? "");
+      return ms > since || (ms === since && (!afterId || it.id > afterId));
+    }).sort((a, b) => (Date.parse(a.verifiedAt) - Date.parse(b.verifiedAt)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     return { items: items.slice(0, options.limit ?? 60) };
   } };
   const sent = [];
@@ -150,4 +154,50 @@ test("a phone waiting for a new pass never holds back another phone's outcome al
     await h.push.flush(); await h.push.outcomesTask;
   }
   assert.equal(h.alerts().length, 61, "the healthy phone gets every outcome");
+});
+
+test("outcomes verified at the same moment, more than one read window, are all alerted", async (t) => {
+  const h = harness(t);
+  h.work.items = Array.from({ length: 61 }, (_, i) => done(`t${String(i).padStart(2, "0")}`, 1));
+  for (let step = 0; step < 40; step += 1) {
+    h.now = T0 + (5 + step * 2) * 60_000;
+    await h.push.flush(); await h.push.outcomesTask;
+  }
+  const ids = h.alerts().map((a) => a.questionId);
+  assert.equal(new Set(ids).size, 61, "the 61st tied outcome is reached");
+  assert.equal(ids.length, 61, "and none twice");
+  const record = h.store.get("mobile:phone");
+  assert.equal(record.outcomesThrough, at(1));
+  assert.equal(record.outcomesThroughId, "t60");
+});
+
+test("a goal verified while an outcome read is in flight is alerted without another event", async (t) => {
+  const h = harness(t);
+  const real = h.push.supervisor.getActiveWork;
+  let release = null;
+  // The computer answers from what it has when asked; the answer arrives later.
+  h.push.supervisor.getActiveWork = (options) => {
+    const answer = real(options);
+    return new Promise((resolve) => { release = () => resolve(answer); });
+  };
+  h.now = T0 + 10 * 60_000;
+  await h.push.flush();
+  assert.ok(release, "a read is in flight");
+  // Verified after that read was answered; its event starts another pass
+  // while the read is still on its way.
+  h.work.items = [done("during", 10.1)];
+  await h.push.flush();
+  release();
+  while (h.push.outcomesTask) await h.push.outcomesTask;
+  assert.equal(h.alerts().length, 0, "the in-flight answer predates it");
+  // No further event: the follow-up read the rerun scheduled finds it.
+  h.push.supervisor.getActiveWork = real;
+  const due = h.pending.splice(0).sort((a, b) => a.at - b.at);
+  assert.ok(due.length, "a follow-up read is scheduled");
+  for (const timer of due) {
+    h.now = Math.max(T0 + 10 * 60_000, timer.at);
+    timer.fn();
+    while (h.push.outcomesTask) await h.push.outcomesTask;
+  }
+  assert.deepEqual(h.alerts().map((a) => a.questionId), ["outcome:during"]);
 });

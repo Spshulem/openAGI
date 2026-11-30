@@ -138,7 +138,7 @@ export function verifiedOutcomes(items) {
   return (Array.isArray(items) ? items : [])
     .filter((it) => it && typeof it.id === "string" && it.id && it.outcomeVerified === true
       && (it.state === "done" || it.followThroughState === "done") && Number.isFinite(Date.parse(it.verifiedAt ?? "")))
-    .sort((a, b) => (Date.parse(a.verifiedAt) - Date.parse(b.verifiedAt)) || String(a.id).localeCompare(String(b.id)));
+    .sort((a, b) => (Date.parse(a.verifiedAt) - Date.parse(b.verifiedAt)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
 const OUTCOMES_WINDOW = 60;
@@ -447,7 +447,14 @@ export class MobilePush {
   /// Reads verified outcomes and sends their alerts, apart from the pass.
   /// One run at a time; `outcomesTask` is its promise.
   kickOutcomes() {
-    if (this.outcomesTask || this.stopped) return this.outcomesTask;
+    if (this.stopped) return this.outcomesTask;
+    if (this.outcomesTask) {
+      // A read is in flight and may have been answered before whatever
+      // prompted this call: read again once it is done.
+      this.outcomesRerun = true;
+      return this.outcomesTask;
+    }
+    this.outcomesRerun = false;
     this.outcomesTask = (async () => {
       try {
         const registrations = this.store.list();
@@ -482,6 +489,9 @@ export class MobilePush {
         this.report(`outcome alerts failed: ${error?.message ?? error}`);
       } finally {
         this.outcomesTask = null;
+        // A rerun read within the cache's life is served from the cache, and
+        // that schedules a fresh read when the cache runs out.
+        if (this.outcomesRerun && !this.stopped) void this.kickOutcomes();
       }
     })();
     return this.outcomesTask;
@@ -499,20 +509,30 @@ export class MobilePush {
     // From the earliest point any phone still needs (its last alerted
     // outcome, or when it opted in), oldest first: a window never drops
     // outcomes not alerted yet.
-    const starts = opted.map((r) => Date.parse(r.outcomesThrough ?? r.outcomesSince ?? "")).filter(Number.isFinite);
+    // Each phone's position is its last alerted outcome's time and id, so
+    // outcomes sharing a verification time are never skipped or re-read.
+    const starts = opted.map((r) => (r.outcomesThrough
+      ? { ms: Date.parse(r.outcomesThrough), id: r.outcomesThroughId ?? "" }
+      : { ms: Date.parse(r.outcomesSince ?? ""), id: "" })).filter((c) => Number.isFinite(c.ms));
     if (!starts.length) return null;
-    const verifiedSince = new Date(Math.min(...starts)).toISOString();
+    const earliest = starts.reduce((a, b) => ((b.ms < a.ms || (b.ms === a.ms && b.id < a.id)) ? b : a));
+    const verifiedSince = new Date(earliest.ms).toISOString();
+    const verifiedAfterId = earliest.id;
+    const cacheKey = `${verifiedSince}#${verifiedAfterId}`;
     // On a main, Active Work is a request to the fleet computer; passes can
     // come every few seconds, outcomes need not.
     const now = this.now();
-    if (this.outcomesRead && this.outcomesRead.since === verifiedSince && now - this.outcomesRead.at < OUTCOMES_READ_MS) {
+    if (this.outcomesRead && this.outcomesRead.since === cacheKey && now - this.outcomesRead.at < OUTCOMES_READ_MS) {
       this.outcomesFromCache = true;
       return this.outcomesRead.value;
     }
     try {
-      const work = await this.supervisor.getActiveWork({ limit: OUTCOMES_WINDOW, includeDone: true, verifiedOnly: true, verifiedSince });
+      const work = await this.supervisor.getActiveWork({
+        limit: OUTCOMES_WINDOW, includeDone: true, verifiedOnly: true, verifiedSince,
+        ...(verifiedAfterId ? { verifiedAfterId } : {})
+      });
       const value = verifiedOutcomes(work?.items);
-      this.outcomesRead = { at: now, since: verifiedSince, value, full: value.length >= OUTCOMES_WINDOW };
+      this.outcomesRead = { at: now, since: cacheKey, value, full: value.length >= OUTCOMES_WINDOW };
       return value;
     } catch (error) {
       this.report(`could not read verified outcomes: ${error?.message ?? error}`);
@@ -539,7 +559,7 @@ export class MobilePush {
       if (result !== "ok") break;
       const current = this.store.get(registration.nodeId)?.outcomesNotified ?? [];
       // Sent oldest first, so this phone's read position only moves forward.
-      this.store.setOutcomesNotified(registration.nodeId, [...current, item.id], item.verifiedAt);
+      this.store.setOutcomesNotified(registration.nodeId, [...current, item.id], item.verifiedAt, item.id);
       sent += 1;
     }
     return { stop: false, backlog: unsent.length > sent };

@@ -82,6 +82,7 @@ export class MobilePushStore {
         outcomesSince: Number.isFinite(Date.parse(record.outcomesSince ?? "")) ? record.outcomesSince : null,
         outcomesNotified: Array.isArray(record.outcomesNotified) ? record.outcomesNotified.filter((id) => typeof id === "string") : [],
         outcomesThrough: Number.isFinite(Date.parse(record.outcomesThrough ?? "")) ? record.outcomesThrough : null,
+        outcomesThroughId: Number.isFinite(Date.parse(record.outcomesThrough ?? "")) && typeof record.outcomesThroughId === "string" ? record.outcomesThroughId : "",
         renew: record.renew === true,
         noLiveActivity: record.noLiveActivity === true,
         activity: Number.isFinite(Date.parse(record.activity?.startedAt ?? "")) ? { startedAt: record.activity.startedAt } : null
@@ -115,6 +116,7 @@ export class MobilePushStore {
       outcomesSince: outcomes === true ? (prior?.outcomes === true && prior?.outcomesSince ? prior.outcomesSince : this.now().toISOString()) : null,
       outcomesNotified: outcomes === true ? (prior?.outcomesNotified ?? []) : [],
       outcomesThrough: outcomes === true ? (prior?.outcomesThrough ?? null) : null,
+      outcomesThroughId: outcomes === true ? (prior?.outcomesThroughId ?? "") : "",
       activities: activities !== false,
       alerts: alerts !== false,
       approvals: approvals === true,
@@ -193,15 +195,23 @@ export class MobilePushStore {
   /// Active Work ids already alerted as verified outcomes, newest kept, and
   /// `through`: the verification time of the last one (alerts go oldest
   /// first, so it only moves forward).
-  setOutcomesNotified(nodeId, ids, through = null) {
+  /// `through` / `throughId`: the last outcome alerted (its verification
+  /// time and id). The read position moves only forward, by time then id.
+  setOutcomesNotified(nodeId, ids, through = null, throughId = "") {
     const record = this.records.get(nodeId);
     if (!record) return;
     const next = [...new Set(ids)].slice(-200);
-    const moved = typeof through === "string" && Number.isFinite(Date.parse(through))
-      && !(Date.parse(record.outcomesThrough ?? "") >= Date.parse(through));
-    if (!moved && next.length === record.outcomesNotified.length && next.every((id, i) => id === record.outcomesNotified[i])) return;
+    const id = typeof throughId === "string" ? throughId : "";
+    const priorMs = Date.parse(record.outcomesThrough ?? "");
+    const throughMs = typeof through === "string" ? Date.parse(through) : NaN;
+    const moved = Number.isFinite(throughMs)
+      && (!Number.isFinite(priorMs) || throughMs > priorMs || (throughMs === priorMs && id > (record.outcomesThroughId ?? "")));
+    if (!moved && next.length === record.outcomesNotified.length && next.every((v, i) => v === record.outcomesNotified[i])) return;
     record.outcomesNotified = next;
-    if (moved) record.outcomesThrough = through;
+    if (moved) {
+      record.outcomesThrough = through;
+      record.outcomesThroughId = id;
+    }
     this.save();
   }
 
