@@ -95,7 +95,10 @@ final class WatchStore: NSObject {
         // Cards kept from before the hub became unreachable say nothing
         // about what was answered since.
         guard snapshot.hubReachable else { return false }
-        guard let card = snapshot.cards.first(where: { $0.id == cardId }) else { return true }
+        // Past the 20 cards shown is not closed: only a card missing from the
+        // full list of open decisions is.
+        if let open = snapshot.openCardIds, !open.contains(cardId) { return true }
+        guard let card = snapshot.cards.first(where: { $0.id == cardId }) else { return snapshot.openCardIds == nil }
         let itemIds = action.target.itemIds
         guard !itemIds.isEmpty else { return false }
         let open = Set(card.items.filter(\.isOpen).map(\.itemId))

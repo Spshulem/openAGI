@@ -38,8 +38,12 @@ final class WatchBridge: NSObject, WCSessionDelegate {
         UserDefaults.standard.set(Array(bridgedIDs), forKey: "watch.bridgedActions")
     }
 
+    private var started = false
+
+    /// Once per process (app launch, and the root view for UI tests).
     func start() {
-        guard let session else { return }
+        guard !started, let session else { return }
+        started = true
         session.delegate = self
         session.activate()
         let previous = SupervisorActionCenter.shared.onChange
@@ -75,6 +79,7 @@ final class WatchBridge: NSObject, WCSessionDelegate {
             if let state = try? await client.fleetState() {
                 snapshot.hubReachable = true
                 snapshot.cards = SupervisorWatchCards.cards(from: state)
+                snapshot.openCardIds = SupervisorFormat.resolvedCards(state).prefix(500).map(\.id)
                 lastCards = snapshot.cards
                 lastCardsAt = Date()
                 snapshot.cardsAt = lastCardsAt

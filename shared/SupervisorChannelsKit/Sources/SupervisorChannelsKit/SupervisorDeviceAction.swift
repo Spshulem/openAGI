@@ -249,8 +249,11 @@ public enum SupervisorActionConfirmation {
         let t = action.target
         var lines: [String] = []
         switch action.kind {
-        case .card:
+        case let .card(op, value):
             lines.append("Decision: \(t.headline)")
+            // The exact text that will be sent, so a dictated reply can be
+            // checked before it goes.
+            if op.lowercased() == "reply", let value, !value.isEmpty { lines.append("Reply: \(value)") }
         case let .items(answers, skip):
             lines.append("Decision: \(t.headline)")
             for answer in answers.prefix(3) { lines.append("Answer: \(answer.answer)") }

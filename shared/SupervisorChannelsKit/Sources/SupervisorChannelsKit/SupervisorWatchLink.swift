@@ -31,6 +31,10 @@ public struct SupervisorWatchSnapshot: Codable, Equatable, Sendable {
     /// When `cards` were read from the hub. With `hubReachable` false these
     /// are the last ones read: shown as of then, never taken as answered.
     public var cardsAt: Date?
+    /// Every open decision's card id, also those past the cards shown (the
+    /// Watch shows at most 20): a card missing from `cards` is not closed
+    /// unless it is missing here too.
+    public var openCardIds: [String]?
     public var catchUp: SupervisorCatchUp?
     /// The phone's last word on Watch actions, so a Watch that missed a
     /// report still learns how each one ended.

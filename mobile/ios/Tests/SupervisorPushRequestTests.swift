@@ -161,9 +161,10 @@ final class SupervisorPushRequestTests: XCTestCase {
 
     func testStaleAlertsAreOnlyThoseForClosedQuestions() {
         let stale = SupervisorAnswerSender.staleNotificationIDs(
-            delivered: [(id: "n1", questionID: "open"), (id: "n2", questionID: "closed"), (id: "n3", questionID: nil)],
+            delivered: [(id: "n1", questionID: "open"), (id: "n2", questionID: "closed"), (id: "n3", questionID: nil),
+                        (id: "n4", questionID: "outcome:aw_done")],
             open: ["open"])
-        XCTAssertEqual(stale, ["n2"])
+        XCTAssertEqual(stale, ["n2"], "an outcome alert is not a closed question")
     }
 
     // MARK: - Registration

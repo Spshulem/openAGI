@@ -15,6 +15,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // A paired phone refreshes its token every launch (Apple's advice:
         // tokens can change). Permission is asked later, by PushRegistrar.
         if Credentials.load() != nil { application.registerForRemoteNotifications() }
+        // The Watch link and the outbox start with the process, not with a
+        // screen: iOS may launch this app in the background just to deliver
+        // a Watch action or recording, and no view appears then.
+        MainActor.assumeIsolated {
+            SupervisorActionCenter.shared.start()
+            WatchBridge.shared.start()
+        }
         return true
     }
 

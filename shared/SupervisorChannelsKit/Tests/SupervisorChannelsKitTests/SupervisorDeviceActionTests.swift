@@ -211,6 +211,16 @@ final class SupervisorDeviceActionTests: XCTestCase {
         XCTAssertEqual(retried.entry(action.id)?.state, .delivered("Sent."))
     }
 
+    func testAReplyIsConfirmedWithItsExactText() {
+        let reply = card.replyAction("Ship it after the docs build passes", origin: .watch)
+        let text = SupervisorActionConfirmation.text(for: reply)
+        XCTAssertTrue(text.lines.contains("Reply: Ship it after the docs build passes"), "\(text.lines)")
+        var snapshot = SupervisorWatchSnapshot(hubReachable: true, cards: [card])
+        snapshot.openCardIds = [card.id, "fq_past_the_first_20"]
+        XCTAssertEqual(SupervisorWatchLink.decode(SupervisorWatchSnapshot.self, from: SupervisorWatchLink.encode(snapshot))?.openCardIds,
+                       [card.id, "fq_past_the_first_20"])
+    }
+
     func testWatchMessagesRoundTrip() throws {
         let action = card.action(for: card.choices[0], origin: .watch)
         let command = SupervisorWatchCommand.act(action)
