@@ -137,6 +137,12 @@ final class SupervisorDeviceActionTests: XCTestCase {
             "ok": false, "kind": "answer_items",
             "delivery": ["status": "blocked", "unconfirmed": true, "detail": "The send was interrupted after it may have started."]]])
         guard case .unconfirmed = cutOff else { return XCTFail("\(cutOff)") }
+        // The hub threw partway through an action: it may or may not have
+        // taken effect.
+        let threw = SupervisorActionResult.state(httpStatus: 200, body: ["result": [
+            "ok": false, "kind": "error", "status": "blocked",
+            "detail": "Supervisor error while acting on this card (Error). It may or may not have taken effect; check before trying again."]])
+        guard case .unconfirmed = threw else { return XCTFail("\(threw)") }
         // A policy halt is a refusal (nothing merged).
         let blocked = SupervisorActionResult.state(httpStatus: 200, body: ["result": [
             "ok": false, "kind": "merge", "status": "halted", "reason": "blocked", "haltClass": "policy", "detail": "Not merged: blocked."]])

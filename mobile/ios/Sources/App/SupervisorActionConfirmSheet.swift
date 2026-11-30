@@ -106,8 +106,11 @@ struct SupervisorActionConfirmSheet: View {
         let watchCard = SupervisorWatchCards.card(card)
         switch pending {
         case let .answer(_, answer):
+            // Exact value or label first (two answers may differ only in
+            // case); the looser match only when it names one choice.
             let wanted = DecisionContract.normalized(answer)
-            if let choice = watchCard.choices.first(where: { DecisionContract.normalized($0.label) == wanted || DecisionContract.normalized($0.value) == wanted }) {
+            let loose = watchCard.choices.filter { DecisionContract.normalized($0.label) == wanted || DecisionContract.normalized($0.value) == wanted }
+            if let choice = watchCard.choice(forAnswer: answer) ?? (loose.count == 1 ? loose[0] : nil) {
                 phase = .ready(watchCard.action(for: choice, origin: .notification))
             } else if card.questionItems.count >= 2 {
                 phase = .nothingToSend("This decision has several questions now. Open it to answer them one at a time.")

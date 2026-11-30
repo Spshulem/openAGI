@@ -190,8 +190,11 @@ public enum SupervisorActionResult {
             // "failed", never resent.
             // (A per-question answer whose send was cut off after delivery
             // may have started comes back blocked with `unconfirmed: true`.)
+            // (And the hub's catch-all `kind: "error"`: it threw partway and
+            // does not know whether the action took effect.)
             if outcome == "ambiguous" || result["haltClass"] as? String == "unknown"
-                || delivery?["unconfirmed"] as? Bool == true || result["unconfirmed"] as? Bool == true {
+                || delivery?["unconfirmed"] as? Bool == true || result["unconfirmed"] as? Bool == true
+                || result["kind"] as? String == "error" {
                 return .unconfirmed(detail.isEmpty ? "" : "Not confirmed: \(detail)")
             }
             // Refused or blocked before a permission hold is believed: the
