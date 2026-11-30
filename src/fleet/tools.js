@@ -149,7 +149,9 @@ function statusFrom(state, now, { midScan = false } = {}) {
     ...(state.precedentsSummary ? { precedentsSummary: state.precedentsSummary } : {}),
     ...(state.preferences ? {
       preferences: {
+        autoApprove: state.preferences.autoApprove !== false,
         mergePolicy: state.preferences.mergePolicy ?? "manual_confirm",
+        allowAdminMergeOnOwnerApproval: state.preferences.allowAdminMergeOnOwnerApproval === true,
         cadence: state.preferences.cadence ?? "balanced",
         checkinCooldownMinutes: state.preferences.checkinCooldownMinutes ?? null,
         checkinFormat: state.preferences.checkinFormat ?? null,
@@ -349,6 +351,8 @@ export function registerFleetTools(registry, supervisor) {
       type: "object",
       properties: {
         autoApprove: { type: "boolean" },
+        mergePolicy: { type: "string", enum: ["manual_confirm", "queue_when_green", "admin_when_owner_approves"], description: "Merge policy when the owner approves a PR ('admin_when_owner_approves' lets Merge and Merge & Deploy waive GitHub's required-review gate via --admin after verifying CI green, no conflicts, and up-to-date)." },
+        allowAdminMergeOnOwnerApproval: { type: "boolean", description: "When true, owner Merge / Merge & Deploy approvals may run --admin merge if the ONLY remaining branch-rule block is required review (never bypasses failing CI, conflicts, drafts, or behind-base)." },
         cadence: { type: "string", enum: ["off", "quiet_until_ready", "balanced", "detailed"] },
         checkinCooldownMinutes: { type: ["integer", "null"], minimum: 0, maximum: 1440, description: "Minimum minutes between proactive Supervisor check-ins (null resets to cadence default)." },
         checkinFormat: { type: ["string", "null"], maxLength: 600, description: "Owner's preferred format/instructions for proactive status updates (empty/null clears)." },
@@ -1085,6 +1089,14 @@ function fleetPreferenceTarget(args = {}) {
   if (typeof args?.autoApprove === "boolean") {
     patch.autoApprove = args.autoApprove;
     labels.push(`autoApprove=${args.autoApprove}`);
+  }
+  if (typeof args?.mergePolicy === "string" && args.mergePolicy.trim()) {
+    patch.mergePolicy = args.mergePolicy.trim();
+    labels.push(`mergePolicy=${patch.mergePolicy}`);
+  }
+  if (typeof args?.allowAdminMergeOnOwnerApproval === "boolean") {
+    patch.allowAdminMergeOnOwnerApproval = args.allowAdminMergeOnOwnerApproval;
+    labels.push(`allowAdminMergeOnOwnerApproval=${args.allowAdminMergeOnOwnerApproval}`);
   }
   if (typeof args?.cadence === "string") {
     patch.cadence = args.cadence;

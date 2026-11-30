@@ -5516,11 +5516,13 @@ export class FleetSupervisor {
     if (effectiveOp === "merge" || effectiveOp === "ship" || effectiveOp === "merge_and_deploy") {
       const prRef = card?.prRef ?? question.prRef ?? effectiveValue;
       const prefs = this.store.preferences();
+      const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true;
       const mergeOutcome = await executeSafePrMerge({
         throttle: this.githubThrottle,
         prRef,
         expectedHeadSha: card?.headSha ?? question.askedHead ?? null,
         mergePolicy: prefs.mergePolicy,
+        allowAdminMerge,
         config: this.config,
         ghBin: this.config.bins?.gh ?? "gh",
         run: this.deps.run ?? runCommand
@@ -5531,13 +5533,15 @@ export class FleetSupervisor {
         if (markOption) {
           this.store.answerQuestion(question.id, markOption);
         } else {
-          this.store.resolveQuestion(question.id, `merged ${prRef}`);
+          this.store.resolveQuestion(question.id, mergeOutcome.adminMerged ? `admin merged ${prRef}` : `merged ${prRef}`);
         }
         this.resolveOutreach(question, "merged", "acted");
         this.recordOwnerActivity();
         this.store.recordAction({
-          kind: "pr-merge",
-          playbook: effectiveOp === "merge_and_deploy" ? "owner-merge-deploy" : "owner-merge",
+          kind: mergeOutcome.adminMerged ? "pr-admin-merge" : "pr-merge",
+          playbook: mergeOutcome.adminMerged
+            ? (effectiveOp === "merge_and_deploy" ? "owner-admin-merge-deploy" : "owner-admin-merge")
+            : (effectiveOp === "merge_and_deploy" ? "owner-merge-deploy" : "owner-merge"),
           threadKey: question.threadKey ?? null,
           status: "done",
           by: "owner",

@@ -385,7 +385,7 @@ async function fetchPaseoHostInventory(config, { includeArchived = false, factor
   }, factory);
 }
 
-export async function listWorkspaces(supervisor, { query = "", includeArchived = false, limit = 30, maxSessionsPerWorkspace = null, factory } = {}) {
+export async function listWorkspaces(supervisor, { query = "", includeArchived = false, limit = 30, maxSessionsPerWorkspace = null, preferCache = false, live = null, liveTimeoutMs = 8000, factory } = {}) {
   const maxWorkspaces = Math.min(60, Math.max(1, Number(limit) || 30));
   const byKey = new Map();
   const hostLabels = new Map();
@@ -397,22 +397,81 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
     if (k && t && (includeArchived || !isThreadArchived(t))) byKey.set(k, t);
   }
 
-  let emptyWorkspaces = [];
+  const scopeKey = includeArchived ? "archived" : "active";
+  const cachedByScope = supervisor?._cachedWorkspaceInventoryByScope ?? null;
+  const cachedInv = cachedByScope?.[scopeKey] ?? null;
+  let emptyWorkspaces = Array.isArray(cachedInv?.emptyWorkspaces)
+    ? [...cachedInv.emptyWorkspaces]
+    : [];
+  for (const [serverId, label] of cachedInv?.hostLabels ?? []) {
+    hostLabels.set(serverId, label);
+  }
   const sourceErrors = {};
-  if (supervisor?.config?.paseo?.enabled) {
-    try {
-      const live = await fetchPaseoHostInventory(supervisor.config, { includeArchived, factory });
-      emptyWorkspaces = live.emptyWorkspaces ?? [];
-      for (const h of live.hosts ?? []) hostLabels.set(h.serverId, h.label);
-      for (const fresh of live.threads ?? []) {
-        const merged = mergeDiscoveredIntoKnown(supervisor, fresh);
-        byKey.set(fresh.key, merged);
+  const WORKSPACE_INVENTORY_TTL_MS = 10 * 60_000;
+  const invStale = !cachedInv || (Date.now() - Number(cachedInv.at ?? 0)) > WORKSPACE_INVENTORY_TTL_MS;
+  const runLiveInventoryFetch = async () => {
+    const fetchPromise = fetchPaseoHostInventory(supervisor.config, { includeArchived, factory });
+    let liveData;
+    if (Number.isFinite(liveTimeoutMs) && liveTimeoutMs > 0) {
+      let timer = null;
+      try {
+        liveData = await Promise.race([
+          fetchPromise,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("Paseo workspace inventory timed out")), liveTimeoutMs);
+            timer.unref?.();
+          })
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
       }
+      fetchPromise.catch(() => {});
+    } else {
+      liveData = await fetchPromise;
+    }
+    const nextEmpty = liveData.emptyWorkspaces ?? [];
+    const nextLabels = new Map();
+    for (const h of liveData.hosts ?? []) nextLabels.set(h.serverId, h.label);
+    if (supervisor && typeof supervisor === "object") {
+      supervisor._cachedWorkspaceInventoryByScope ??= {};
+      supervisor._cachedWorkspaceInventoryByScope[scopeKey] = {
+        at: Date.now(),
+        emptyWorkspaces: [...nextEmpty],
+        hostLabels: [...nextLabels.entries()]
+      };
+    }
+    for (const fresh of liveData.threads ?? []) {
+      const merged = mergeDiscoveredIntoKnown(supervisor, fresh);
+      byKey.set(fresh.key, merged);
+    }
+    return { emptyWorkspaces: nextEmpty, hostLabels: nextLabels };
+  };
+
+  const shouldFetchLive = live === true || (live !== false && (!preferCache || byKey.size === 0));
+  if (supervisor?.config?.paseo?.enabled && shouldFetchLive) {
+    try {
+      const refreshed = await runLiveInventoryFetch();
+      emptyWorkspaces = refreshed.emptyWorkspaces;
+      for (const [sid, lbl] of refreshed.hostLabels) hostLabels.set(sid, lbl);
     } catch (error) {
       // Degrade to the cached scan threads when Paseo is unreachable or
       // answers badly, and say so (the reply and the daemon log).
       sourceErrors.paseo = clampText(redactSecrets(String(error?.message ?? error ?? "Paseo unavailable")), 200);
       supervisor?.noteSourceError?.("paseo", error, "workspaces");
+    }
+  } else if (supervisor?.config?.paseo?.enabled && live !== false && preferCache && invStale) {
+    supervisor._workspaceInventoryRefreshPromises ??= {};
+    if (!supervisor._workspaceInventoryRefreshPromises[scopeKey]) {
+      // Non-blocking background refresh scoped by includeArchived so 0-agent
+      // workspaces populate without stalling UI reads or leaking archived entries.
+      const bgPromise = runLiveInventoryFetch()
+        .catch(() => {})
+        .finally(() => {
+          if (supervisor._workspaceInventoryRefreshPromises?.[scopeKey] === bgPromise) {
+            supervisor._workspaceInventoryRefreshPromises[scopeKey] = null;
+          }
+        });
+      supervisor._workspaceInventoryRefreshPromises[scopeKey] = bgPromise;
     }
   }
 
@@ -424,10 +483,11 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
 
   const groups = new Map();
   const ensureGroup = (info) => {
-    let group = groups.get(info.key);
+    const normalizedKey = String(info.key ?? "").trim().toLowerCase() || "general";
+    let group = groups.get(normalizedKey);
     if (!group) {
       group = {
-        id: info.key,
+        id: normalizedKey,
         name: info.name,
         repo: info.repo ?? null,
         counts: { running: 0, idle: 0, sleeping: 0, archived: 0, total: 0 },
@@ -437,7 +497,7 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
         candidates: [],
         sessions: []
       };
-      groups.set(info.key, group);
+      groups.set(normalizedKey, group);
     } else if (!group.repo && info.repo) {
       group.repo = info.repo;
     }
