@@ -79,6 +79,18 @@ struct WatchCardView: View {
     @State private var reply = ""
 
     var body: some View {
+        // The confirm sheet hangs off the Group, not the card: when another
+        // device closes this decision mid-confirm, the sheet stays and says
+        // nothing was sent instead of silently disappearing.
+        Group {
+            content
+        }
+        .sheet(item: $confirming) { action in
+            WatchConfirmView(action: action) { confirming = nil }
+        }
+    }
+
+    @ViewBuilder private var content: some View {
         if let card = store.snapshot?.cards.first(where: { $0.id == cardId }) {
             List {
                 Section {
@@ -131,9 +143,6 @@ struct WatchCardView: View {
                 }
             }
             .navigationTitle(card.project ?? "Decision")
-            .sheet(item: $confirming) { action in
-                WatchConfirmView(action: action) { confirming = nil }
-            }
         } else {
             Text("This decision is no longer open.").font(.footnote).accessibilityIdentifier("watch-card-gone")
         }
@@ -150,6 +159,15 @@ struct WatchItemView: View {
     @State private var typed = ""
 
     var body: some View {
+        Group {
+            content
+        }
+        .sheet(item: $confirming) { action in
+            WatchConfirmView(action: action) { confirming = nil }
+        }
+    }
+
+    @ViewBuilder private var content: some View {
         if let card = store.snapshot?.cards.first(where: { $0.id == cardId }),
            let item = card.items.first(where: { $0.itemId == itemId }) {
             List {
@@ -166,9 +184,6 @@ struct WatchItemView: View {
                     confirming = card.action(answering: item, with: text, origin: .watch)
                     typed = ""
                 }
-            }
-            .sheet(item: $confirming) { action in
-                WatchConfirmView(action: action) { confirming = nil }
             }
         } else {
             Text("This question is no longer open.").font(.footnote)
@@ -190,7 +205,14 @@ struct WatchConfirmView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(text.title).font(.headline)
                 ForEach(text.lines, id: \.self) { Text($0).font(.caption2) }
-                if submitted, let state = store.state(of: action.id) {
+                if !submitted, store.closedElsewhere(action) {
+                    // Answered or closed on another device while this was
+                    // open here: there is nothing to confirm any more.
+                    Text("Answered or closed elsewhere. Nothing was sent.").font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("watch-confirm-status")
+                    Button("Done", action: onClose)
+                } else if submitted, let state = store.state(of: action.id) {
                     Text(state.statusText).font(.footnote)
                         .foregroundStyle(state.hubHasIt ? .green : (state.isFinal ? .red : .orange))
                         .accessibilityIdentifier("watch-confirm-status")

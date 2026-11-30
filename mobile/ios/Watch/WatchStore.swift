@@ -82,6 +82,19 @@ final class WatchStore: NSObject {
 
     func pending(forCard id: String) -> [SupervisorActionOutbox.Entry] { outbox.pending(forCard: id) }
 
+    /// True when the latest snapshot from the iPhone no longer offers this
+    /// action's decision (its card, or for per-question answers each of
+    /// its questions): another device answered or it was resolved. Without a
+    /// snapshot nothing is known, so it is not treated as closed.
+    func closedElsewhere(_ action: SupervisorDeviceAction) -> Bool {
+        guard let snapshot, let cardId = action.target.cardId else { return false }
+        guard let card = snapshot.cards.first(where: { $0.id == cardId }) else { return true }
+        let itemIds = action.target.itemIds
+        guard !itemIds.isEmpty else { return false }
+        let open = Set(card.items.filter(\.isOpen).map(\.itemId))
+        return !itemIds.contains(where: open.contains)
+    }
+
     /// Hands queued actions to the phone. Each goes once through the
     /// system's queue (delivered when the phone is in reach, also after a
     /// relaunch); when the phone is reachable it is also sent at once.
