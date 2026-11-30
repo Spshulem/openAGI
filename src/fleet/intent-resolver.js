@@ -98,6 +98,7 @@ export async function executeSafePrMerge({
   prRef,
   expectedHeadSha = null,
   mergePolicy = "manual_confirm",
+  allowAdminMerge = false,
   config = null,
   ghBin = "gh",
   run: rawRun = runCommand,
@@ -259,18 +260,82 @@ export async function executeSafePrMerge({
       detail: `Not merged: ${prRef}. GitHub had not finished working out whether it can merge (still UNKNOWN after ${reads} live reads); this usually happens for a few seconds after another merge into its base branch. No branch rule or check failure was reported, and nothing was sent to merge. Tap Merge again; it re-checks live state first.`
     };
   }
-  // Ordinary Merge never bypasses anything. A PR held only by its required
-  // review halts here and names the separate, owner-only Admin Merge path.
+  // Ordinary Merge never bypasses anything unless the owner has explicitly
+  // opted into waiving the required-review rule on their own Merge approval
+  // (allowAdminMerge / mergePolicy === "admin_when_owner_approves"). Even then,
+  // full adminMergePreflight runs first so failing CI, conflicts, behind-base,
+  // drafts, unsigned commits, or unresolved threads are NEVER bypassed.
   if (mergeState === "BLOCKED" && mergeable === "MERGEABLE" && reviewDecision === "REVIEW_REQUIRED") {
+    const canAutoAdminWaiveReview = allowAdminMerge === true || mergePolicy === "admin_when_owner_approves";
+    if (!canAutoAdminWaiveReview) {
+      return {
+        status: "halted",
+        reason: "review_required",
+        haltClass: "policy",
+        mergeConfirmed: false,
+        prRef,
+        headRefOid: liveSha || null,
+        adminMergeOffered: true,
+        detail: `${prRef} still needs the approving review its branch rules require. Merge never bypasses that; use Admin Merge if you deliberately want to waive the required review.`
+      };
+    }
+    const preflight = await adminMergePreflight({
+      prRef,
+      expectedHeadSha: liveSha || expectedHeadSha,
+      config,
+      ghBin,
+      run: adminMergeRun(rawRun, throttle)
+    });
+    if (!preflight.ok) {
+      return {
+        status: "halted",
+        reason: preflight.reason ?? "admin_preflight_failed",
+        haltClass: preflight.haltClass ?? "policy",
+        mergeConfirmed: false,
+        prRef,
+        headRefOid: liveSha || null,
+        ...(preflight.canFixCi ? { canFixCi: true } : {}),
+        detail: preflight.detail ?? `${prRef} failed admin-merge safety preflight; nothing was merged.`
+      };
+    }
+    const adminHeadArgs = preflight.plan?.headSha
+      ? ["--match-head-commit", preflight.plan.headSha]
+      : headArgs;
+    const adminRes = await run(
+      ghBin,
+      ["pr", "merge", String(parsed.number), "--repo", parsed.repo, "--squash", "--admin", ...adminHeadArgs],
+      { timeoutMs: 30_000 }
+    );
+    if (adminRes.throttled) return rateLimitedHalt(prRef, adminRes.cooldown ?? throttle.blocking({ background: false }), { step: "admin_merge" });
+    if (adminRes.code === 0) {
+      return {
+        status: "merged",
+        adminMerged: true,
+        prRef,
+        headRefOid: preflight.plan?.headSha ?? (liveSha || null),
+        url: view.url ?? null,
+        detail: `Admin-merged ${prRef} via squash (waived required review per owner preference).`
+      };
+    }
+    const afterAdmin = await readPr();
+    if (!afterAdmin.halt && String(afterAdmin.view?.state ?? "").toUpperCase() === "MERGED") {
+      return {
+        status: "merged",
+        adminMerged: true,
+        prRef,
+        headRefOid: preflight.plan?.headSha ?? (liveSha || null),
+        url: afterAdmin.view.url ?? view.url ?? null,
+        detail: `Admin-merged ${prRef} via squash.`
+      };
+    }
     return {
       status: "halted",
-      reason: "review_required",
-      haltClass: "policy",
+      reason: "admin_merge_failed",
+      haltClass: afterAdmin.halt ? "unknown" : "refused",
       mergeConfirmed: false,
       prRef,
       headRefOid: liveSha || null,
-      adminMergeOffered: true,
-      detail: `${prRef} still needs the approving review its branch rules require. Merge never bypasses that; use Admin Merge if you deliberately want to waive the required review.`
+      detail: clampText(redactSecrets(adminRes.stderr || adminRes.error || `Admin merge of ${prRef} did not succeed.`), 220)
     };
   }
   if (mergeState === "BLOCKED") {

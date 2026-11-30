@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { toolSignal } from "./message-turns.js";
 import { createId, nowIso } from "./utils.js";
 import { resolveDataDir } from "./data-dir.js";
@@ -296,6 +297,8 @@ export class ToolRegistry {
         ok: true,
         result: {
           status: "awaiting_confirmation",
+          executed: false,
+          saved: false,
           actionId: action.id,
           ...(code ? { code } : {}),
           summary: action.summary,
@@ -433,6 +436,8 @@ export class ToolRegistry {
         ok: true,
         result: {
           status: "awaiting_owner_confirmation",
+          executed: false,
+          saved: false,
           actionId: action.id,
           code: action.confirmCode,
           summary: action.summary,
@@ -1061,11 +1066,14 @@ export function registerCoreTools(registry, runtime) {
           instructions: args.instructions
         });
         runtime.skills.reload();
+        const verified = fs.existsSync(savedPath) && (!runtime.skills?.skills || Boolean(readSkill(runtime.skills, dataDir, slug)));
+        if (!verified) throw new Error(`Skill '${slug}' was written to ${savedPath} but could not be verified after reload.`);
         return {
           name: slug,
           path: savedPath,
           updated: Boolean(existing),
-          note: "Skill saved in ~/.openagi/skills and reloaded immediately."
+          verified: true,
+          note: "Skill saved in ~/.openagi/skills, verified on disk, and reloaded immediately."
         };
       }
       const { createSkillFromPrompt, pickUserSkillsDir } = await import("./skill-materialize.js");
@@ -1075,10 +1083,13 @@ export function registerCoreTools(registry, runtime) {
           instructions: args.instructions
         });
         runtime.skills.reload();
+        const verified = fs.existsSync(savedPath) && (!runtime.skills?.skills || Boolean(readSkill(runtime.skills, dataDir, slug)));
+        if (!verified) throw new Error(`Skill '${slug}' was written to ${savedPath} but could not be verified after reload.`);
         return {
           name: slug,
           path: savedPath,
-          note: "Skill created and loaded. It can now be run with run_skill, edited with update_skill, or scheduled with schedule_message."
+          verified: true,
+          note: "Skill created, verified on disk, and loaded. It can now be run with run_skill, edited with update_skill, or scheduled with schedule_message."
         };
       }
       const result = createSkillFromPrompt({
@@ -1088,10 +1099,13 @@ export function registerCoreTools(registry, runtime) {
         instructions: args.instructions
       });
       runtime.skills.reload();
+      const verified = fs.existsSync(result.path) && (!runtime.skills?.skills || Boolean(readSkill(runtime.skills, dataDir, result.slug)));
+      if (!verified) throw new Error(`Skill '${result.slug}' was written to ${result.path} but could not be verified after reload.`);
       return {
         name: result.slug,
         path: result.path,
-        note: "Skill created and loaded. It can now be run with run_skill, edited with update_skill, or scheduled with schedule_message."
+        verified: true,
+        note: "Skill created, verified on disk, and loaded. It can now be run with run_skill, edited with update_skill, or scheduled with schedule_message."
       };
     }
   });
@@ -1126,11 +1140,14 @@ export function registerCoreTools(registry, runtime) {
         instructions: args.instructions
       });
       runtime.skills.reload();
+      const verified = fs.existsSync(savedPath) && (!runtime.skills?.skills || Boolean(readSkill(runtime.skills, dataDir, slug)));
+      if (!verified) throw new Error(`Skill '${slug}' was written to ${savedPath} but could not be verified after reload.`);
       return {
         name: slug,
         path: savedPath,
         updated: Boolean(existing),
-        note: `Skill '${slug}' updated at ${savedPath} and reloaded.`
+        verified: true,
+        note: `Skill '${slug}' updated at ${savedPath}, verified on disk, and reloaded.`
       };
     }
   });

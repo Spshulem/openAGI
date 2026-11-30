@@ -8,7 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { clampText, redactSecrets } from "./contracts.js";
 
-export const MERGE_POLICIES = Object.freeze(["manual_confirm", "queue_when_green"]);
+export const MERGE_POLICIES = Object.freeze(["manual_confirm", "queue_when_green", "admin_when_owner_approves"]);
 export const CADENCE_MODES = Object.freeze(["off", "quiet_until_ready", "balanced", "detailed"]);
 export const PASEO_PROVIDERS = Object.freeze(["claude", "codex", "antigravity", "auto"]);
 export const PASEO_PERMISSION_MODES = Object.freeze(["bypass", "auto", "ask"]);
@@ -63,6 +63,7 @@ export function defaultPreferences() {
   return {
     autoApprove: true,
     mergePolicy: "manual_confirm",
+    allowAdminMergeOnOwnerApproval: false,
     cadence: "balanced",
     checkinCooldownMinutes: null,
     checkinFormat: null,
@@ -85,6 +86,9 @@ export function normalizePreferences(raw) {
   if (!isObject(raw)) return base;
   const autoApprove = typeof raw.autoApprove === "boolean" ? raw.autoApprove : base.autoApprove;
   const mergePolicy = MERGE_POLICIES.includes(raw.mergePolicy) ? raw.mergePolicy : base.mergePolicy;
+  const allowAdminMergeOnOwnerApproval = typeof raw.allowAdminMergeOnOwnerApproval === "boolean"
+    ? raw.allowAdminMergeOnOwnerApproval
+    : mergePolicy === "admin_when_owner_approves";
   const cadence = CADENCE_MODES.includes(raw.cadence) ? raw.cadence : base.cadence;
   const rawCooldown = raw.checkinCooldownMinutes;
   const checkinCooldownMinutes = rawCooldown !== null && rawCooldown !== undefined && Number.isFinite(Number(rawCooldown))
@@ -152,6 +156,7 @@ export function normalizePreferences(raw) {
   return {
     autoApprove,
     mergePolicy,
+    allowAdminMergeOnOwnerApproval,
     cadence,
     checkinCooldownMinutes,
     checkinFormat,
@@ -341,6 +346,12 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
   if (MERGE_POLICIES.includes(patch.mergePolicy)) {
     prefs.mergePolicy = patch.mergePolicy;
     prefs.ciMergeWatchPrompt = null;
+    if (patch.mergePolicy === "admin_when_owner_approves" && typeof patch.allowAdminMergeOnOwnerApproval !== "boolean") {
+      prefs.allowAdminMergeOnOwnerApproval = true;
+    }
+  }
+  if (typeof patch.allowAdminMergeOnOwnerApproval === "boolean") {
+    prefs.allowAdminMergeOnOwnerApproval = patch.allowAdminMergeOnOwnerApproval;
   }
   if (CADENCE_MODES.includes(patch.cadence)) {
     prefs.cadence = patch.cadence;
