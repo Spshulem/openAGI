@@ -1897,12 +1897,19 @@ public struct FleetCardActRefusal: Error, Sendable, Equatable {
     public let reason: String?
     /// The hub refused before acting: a 4xx, or `sent: false` / `ran: "no"`.
     public let nothingSent: Bool
+    /// The hub's refusal code, e.g. "stale" (the decision changed first).
+    public let code: String?
 
-    public init(status: Int, reason: String?, nothingSent: Bool) {
+    public init(status: Int, reason: String?, nothingSent: Bool, code: String? = nil) {
         self.status = status
         self.reason = reason
         self.nothingSent = nothingSent
+        self.code = code
     }
+
+    /// What the owner is told when the decision they confirmed changed or
+    /// was answered before their action reached OpenAGI (409 `stale`).
+    public static let staleText = "This decision changed before it was sent. Nothing was sent. Review it again."
 
     public init(status: Int, body: Data) {
         let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
@@ -1910,13 +1917,18 @@ public struct FleetCardActRefusal: Error, Sendable, Equatable {
         self.status = status
         self.reason = raw.flatMap { $0.isEmpty ? nil : String($0.prefix(300)) }
         self.nothingSent = (400..<500).contains(status) || json?["sent"] as? Bool == false || json?["ran"] as? String == "no"
+        self.code = json?["code"] as? String
     }
+
+    /// A 409 `stale`: the decision changed before the action was sent.
+    public var stale: Bool { status == 409 && code == "stale" }
 
     public var unreadable: Bool { (200..<300).contains(status) }
 
     /// `merging`: the action was a merge, so "nothing was merged" is said
     /// when (and only when) nothing was sent.
     public func message(merging: Bool = false) -> String {
+        if stale { return Self.staleText }
         if unreadable {
             return "OpenAGI answered (HTTP \(status)), but this app couldn't read the reply. It may have gone through: check the card before trying again."
         }

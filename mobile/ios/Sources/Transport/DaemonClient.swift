@@ -812,7 +812,12 @@ public actor DaemonClient {
         case 200...299:
             do { return try Self.decodeJSON(FleetCardActResult.self, from: data) }
             catch { throw FleetCardActRefusal(status: http.statusCode, reason: nil, nothingSent: false) }
-        case 401, 403, 404, 409:
+        case 409:
+            // A stale decision says so; any other 409 is "already handled".
+            let refusal = FleetCardActRefusal(status: http.statusCode, body: data)
+            if refusal.stale { throw refusal }
+            _ = try validate(http, data: data)
+        case 401, 403, 404:
             _ = try validate(http, data: data)
         case 502, 508:
             if let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
