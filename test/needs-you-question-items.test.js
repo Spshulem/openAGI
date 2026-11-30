@@ -556,3 +556,27 @@ test("a value with a shared unit splits evenly; plain alternatives are unchanged
   assert.deepEqual(rate.choices, ["$520 per month", "$630 per month"]);
   assert.deepEqual(theme.choices, ["The dark theme", "The light theme"]);
 });
+
+test("review (#403): a distinct headline on the same topic is kept", () => {
+  const ask = [
+    "DECISION CONTEXT",
+    "Goal: Ship the release.",
+    "Blocked: The deploy needs the owner.",
+    "Decision: Should we deploy the production release today?",
+    "Options:",
+    "- Deploy today — users get the fix tonight",
+    "- Wait for Monday — more soak time",
+    "",
+    "Original questions:",
+    "1. Who should review the release?",
+    "2. Which tests must pass before the release?"
+  ].join("\n");
+  const card = buildSupervisorCard(groupedQuestion({ askContext: ask, contextSnapshot: { agentSummary: ask, recentMessages: [{ role: "assistant", text: ask }] } }), { now: NOW });
+  assert.equal(card.questionItems[0].label, "Main decision");
+  assert.match(card.questionItems[0].question, /deploy the production release today/);
+});
+
+test("review (#403): ordinary action alternatives are not rewritten as units", () => {
+  const [day] = extractQuestionItems("1. Should we deploy on Monday or postpone until Friday?\n2. Should we add Redis?");
+  assert.deepEqual(day.choices, ["Deploy on Monday", "Postpone until Friday"]);
+});

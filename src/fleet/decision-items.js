@@ -69,7 +69,7 @@ function inferChoices(question) {
     // ("per hour") belongs to both.
     const shared = /^(?:.*\s)?(?:at|to|for|in|by|on|from|of|with|around|about)\s+(\S+)$/i.exec(a);
     const bParts = /^(\S+)\s+(.+)$/.exec(b);
-    if (shared && bParts && sameKind(shared[1], bParts[1]) && bParts[2].split(/\s+/).length <= 4) {
+    if (shared && bParts && isValue(shared[1]) && isValue(bParts[1]) && bParts[2].split(/\s+/).length <= 4) {
       return [sentenceCase(`${shared[1]} ${bParts[2]}`), sentenceCase(b)];
     }
     if (a && b && a.toLowerCase() !== b.toLowerCase() && b.split(/\s+/).length <= 8) return [sentenceCase(a), sentenceCase(b)];
@@ -78,10 +78,10 @@ function inferChoices(question) {
   return [];
 }
 
-// Two values of the same kind: both numbers (520, $630, 1.5k) or both words.
-function sameKind(x, y) {
-  const num = (t) => /^[$€£]?\d[\d.,]*[kKmM%]?$/.test(t);
-  return num(x) === num(y);
+// A numeric value (520, $630, 1.5k, 20%): only parallel values share a
+// unit; ordinary words ("on Monday or postpone until Friday") never do.
+function isValue(t) {
+  return /^[$€£]?\d[\d.,]*[kKmM%]?$/.test(String(t ?? ""));
 }
 
 function sentenceCase(s) {
@@ -171,17 +171,20 @@ function distinctive(text) {
   return new Set(String(text ?? "").toLowerCase().match(/[a-z]{4,}|\d[\d.,]*/g)?.filter((w) => !FILLER.has(w)).map((w) => w.replace(/(?:ed|es|s)$/, "")) ?? []);
 }
 
-// Every numbered question (at least two) is covered by the headline: most
-// of its choices share a distinctive term with the headline's text.
+// The headline is only a combination of the numbered questions: at least
+// two of its options each combine choices from two or more questions, and
+// every question is covered by some option. Sharing a topic is not enough.
 function combinesItems(question, options, items) {
   if (!Array.isArray(items) || items.length < 2) return false;
-  const headline = distinctive(`${question} ${(Array.isArray(options) ? options : []).map((o) => o?.label ?? o).join(" ")}`);
-  if (!headline.size) return false;
-  return items.every((it) => {
-    const choices = Array.isArray(it.choices) && it.choices.length ? it.choices : [it.question];
-    const covered = choices.filter((c) => [...distinctive(c)].some((w) => headline.has(w))).length;
-    return covered >= Math.ceil(choices.length / 2) && choices.length > 0 && [...distinctive(it.question)].some((w) => headline.has(w));
-  });
+  const optionTerms = (Array.isArray(options) ? options : []).map((o) => distinctive(o?.label ?? o)).filter((t) => t.size);
+  if (optionTerms.length < 2) return false;
+  const itemTerms = items.map((it) => (Array.isArray(it.choices) ? it.choices : []).map((c) => distinctive(c)).filter((t) => t.size));
+  if (itemTerms.some((choices) => !choices.length)) return false;
+  const matches = (opt, choice) => [...choice].some((w) => opt.has(w));
+  const itemsInOption = (opt) => itemTerms.filter((choices) => choices.some((c) => matches(opt, c))).length;
+  const combined = optionTerms.filter((opt) => itemsInOption(opt) >= 2).length;
+  const everyItemCovered = itemTerms.every((choices) => optionTerms.some((opt) => choices.some((c) => matches(opt, c))));
+  return combined >= 2 && everyItemCovered;
 }
 
 export function mainDecisionItem(ctx, items = []) {
