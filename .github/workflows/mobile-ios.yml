@@ -53,6 +53,9 @@ jobs:
             CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES 2>&1 | tee "$RUNNER_TEMP/build-watch.log" | grep -E "error:|TEST BUILD" || true
           grep -q "TEST BUILD SUCCEEDED" "$RUNNER_TEMP/build-watch.log"
           ls "$RUNNER_TEMP/dd/Build/Products/Debug-iphonesimulator/OpenAGI.app/Watch"
+      - name: Shared Supervisor package tests
+        continue-on-error: true
+        run: swift test --package-path shared/SupervisorChannelsKit 2>&1 | tee "$RUNNER_TEMP/kit.log" | grep -E "Test Case .*(passed|failed)|error:|Executed" | tail -80
       - name: Focused unit tests (iPhone)
         continue-on-error: true
         working-directory: mobile/ios
