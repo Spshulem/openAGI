@@ -1063,6 +1063,7 @@ export async function dispatchManagerGoal(
     project: project ? String(project).trim() : null,
     includeArchived: false,
     limit: 50,
+    refresh: true,
     factory
   });
   let targetProject = resolveTargetProject(hierarchy.projects, project, cleanGoal);

@@ -136,12 +136,17 @@ test("Phase A.1: buildFleetHierarchy uses cached threads without blocking on liv
   assert.equal(hierarchy.projects.length, 1, "BuildBetter and buildbetter should collapse into one project");
   assert.equal(hierarchy.projects[0].counts.total, 2);
 
-  // Warm workspace inventory: does not start another live RPC
-  supervisor._cachedWorkspaceInventory = { at: Date.now(), emptyWorkspaces: [], hostLabels: [] };
-  supervisor._workspaceInventoryRefreshPromise = null;
+  // Warm workspace inventory for active scope: does not start another live RPC
+  // and does not leak archived-scope empty workspaces.
+  supervisor._cachedWorkspaceInventoryByScope = {
+    active: { at: Date.now(), emptyWorkspaces: [], hostLabels: [] },
+    archived: { at: Date.now(), emptyWorkspaces: [{ name: "archived-only-repo", cwd: "/tmp/archived-only-repo", serverId: "srv_1", hostLabel: "local" }], hostLabels: [] }
+  };
+  supervisor._workspaceInventoryRefreshPromises = {};
   const beforeWarmCalls = liveRpcCalls;
-  await buildFleetHierarchy(supervisor, { limit: 40, factory: slowFactory });
-  assert.equal(liveRpcCalls, beforeWarmCalls, "warm workspace inventory must not trigger another live RPC");
+  const activeHierarchy = await buildFleetHierarchy(supervisor, { limit: 40, includeArchived: false, factory: slowFactory });
+  assert.equal(liveRpcCalls, beforeWarmCalls, "warm active workspace inventory must not trigger another live RPC");
+  assert.equal(activeHierarchy.projects.some((p) => p.name === "archived-only-repo"), false, "archived-scope cache must never leak into active hierarchy");
 });
 
 test("Phase A.2: opt-in allowAdminMergeOnOwnerApproval lets Merge waive REVIEW_REQUIRED after strict preflight while keeping default safe", async () => {
@@ -235,6 +240,40 @@ test("Phase A.2b: preferences and fleet_preferences tool expose mergePolicy and 
   assert.equal(rlOutcome.reason, "github_rate_limited");
   assert.ok(rlOutcome.retryAt);
 
+  // If PR merges between initial read and admin preflight, preserve status: "already_merged"
+  let amViews = 0;
+  const amBase = fakeAdminGh();
+  const alreadyMergedRun = async (bin, args) => {
+    if (args[0] === "pr" && args[1] === "view") {
+      amViews += 1;
+      if (amViews >= 2) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            state: "MERGED",
+            isDraft: false,
+            mergeStateStatus: "CLEAN",
+            mergeable: "UNKNOWN",
+            reviewDecision: "APPROVED",
+            headRefOid: amBase.sha,
+            baseRefName: "main",
+            url: "https://github.com/acme/webapp/pull/42"
+          }),
+          stderr: ""
+        };
+      }
+    }
+    return amBase.run(bin, args);
+  };
+  const alreadyMergedOutcome = await executeSafePrMerge({
+    prRef: amBase.prRef,
+    expectedHeadSha: amBase.sha,
+    allowAdminMerge: true,
+    throttle: new GithubThrottle(),
+    run: alreadyMergedRun
+  });
+  assert.equal(alreadyMergedOutcome.status, "already_merged");
+
   const normalized = normalizePreferences({ mergePolicy: "queue_when_green", allowAdminMergeOnOwnerApproval: true });
   assert.equal(normalized.allowAdminMergeOnOwnerApproval, true);
 
@@ -312,6 +351,51 @@ test("Phase A.3: reviewQuestions refuses to close an agent-ask posted AFTER an e
   assert.equal(verdicts[0].decision, "keep");
   assert.equal(verdicts[0].category, "live");
   assert.match(verdicts[0].reason, /guarded: agent asked after attached PR merged\/closed/i);
+
+  // Conversely, an ask posted BEFORE the PR merged (even if the agent later posted a completion note) MAY close stale
+  const preMergeQ = {
+    ...question,
+    id: "fq_premerge",
+    agentAskedAt: "2026-11-19T10:00:00.000Z"
+  };
+  const preVerdicts = await reviewQuestions({
+    questions: [preMergeQ],
+    contextFor: () => ({
+      threads: [{
+        key: "paseo:srv_1.dc66875d",
+        title: "Earlier PR review",
+        repo: "buildbetter-app/buildbetter",
+        prRefs: ["buildbetter-app/buildbetter#10287"],
+        lastAgentAt: "2026-11-21T00:00:00.000Z",
+        lastAgentText: "Done! PR #10287 merged."
+      }],
+      prs: [{
+        ref: "buildbetter-app/buildbetter#10287",
+        number: 10287,
+        state: "MERGED",
+        mergedAt: "2026-11-20T06:46:58.000Z",
+        title: "Earlier batch PR"
+      }]
+    }),
+    runModel: async () => ({
+      reviews: [{
+        id: "fq_premerge",
+        decision: "close",
+        category: "stale",
+        reason: "PR #10287 merged on Nov 20.",
+        title: null,
+        options: null,
+        duplicateOf: null,
+        briefContext: null,
+        briefSummary: null,
+        briefDecision: null,
+        recommendation: null,
+        suggestedReplies: null
+      }]
+    })
+  });
+  assert.equal(preVerdicts[0].decision, "close");
+  assert.equal(preVerdicts[0].category, "stale");
 });
 
 test("Phase A.3b: store review-close of an older ask never suppresses a newer agent ask on the same dedupeKey/baseKey", () => {

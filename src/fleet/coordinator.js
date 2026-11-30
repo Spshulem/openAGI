@@ -397,15 +397,17 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
     if (k && t && (includeArchived || !isThreadArchived(t))) byKey.set(k, t);
   }
 
-  let emptyWorkspaces = Array.isArray(supervisor?._cachedWorkspaceInventory?.emptyWorkspaces)
-    ? [...supervisor._cachedWorkspaceInventory.emptyWorkspaces]
+  const scopeKey = includeArchived ? "archived" : "active";
+  const cachedByScope = supervisor?._cachedWorkspaceInventoryByScope ?? null;
+  const cachedInv = cachedByScope?.[scopeKey] ?? null;
+  let emptyWorkspaces = Array.isArray(cachedInv?.emptyWorkspaces)
+    ? [...cachedInv.emptyWorkspaces]
     : [];
-  for (const [serverId, label] of supervisor?._cachedWorkspaceInventory?.hostLabels ?? []) {
+  for (const [serverId, label] of cachedInv?.hostLabels ?? []) {
     hostLabels.set(serverId, label);
   }
   const sourceErrors = {};
   const WORKSPACE_INVENTORY_TTL_MS = 10 * 60_000;
-  const cachedInv = supervisor?._cachedWorkspaceInventory ?? null;
   const invStale = !cachedInv || (Date.now() - Number(cachedInv.at ?? 0)) > WORKSPACE_INVENTORY_TTL_MS;
   const runLiveInventoryFetch = async () => {
     const fetchPromise = fetchPaseoHostInventory(supervisor.config, { includeArchived, factory });
@@ -431,7 +433,8 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
     const nextLabels = new Map();
     for (const h of liveData.hosts ?? []) nextLabels.set(h.serverId, h.label);
     if (supervisor && typeof supervisor === "object") {
-      supervisor._cachedWorkspaceInventory = {
+      supervisor._cachedWorkspaceInventoryByScope ??= {};
+      supervisor._cachedWorkspaceInventoryByScope[scopeKey] = {
         at: Date.now(),
         emptyWorkspaces: [...nextEmpty],
         hostLabels: [...nextLabels.entries()]
@@ -456,16 +459,20 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
       sourceErrors.paseo = clampText(redactSecrets(String(error?.message ?? error ?? "Paseo unavailable")), 200);
       supervisor?.noteSourceError?.("paseo", error, "workspaces");
     }
-  } else if (supervisor?.config?.paseo?.enabled && live !== false && preferCache && invStale && !supervisor._workspaceInventoryRefreshPromise) {
-    // Non-blocking background refresh so 0-agent workspaces populate without ever stalling UI reads.
-    const bgPromise = runLiveInventoryFetch()
-      .catch(() => {})
-      .finally(() => {
-        if (supervisor._workspaceInventoryRefreshPromise === bgPromise) {
-          supervisor._workspaceInventoryRefreshPromise = null;
-        }
-      });
-    supervisor._workspaceInventoryRefreshPromise = bgPromise;
+  } else if (supervisor?.config?.paseo?.enabled && live !== false && preferCache && invStale) {
+    supervisor._workspaceInventoryRefreshPromises ??= {};
+    if (!supervisor._workspaceInventoryRefreshPromises[scopeKey]) {
+      // Non-blocking background refresh scoped by includeArchived so 0-agent
+      // workspaces populate without stalling UI reads or leaking archived entries.
+      const bgPromise = runLiveInventoryFetch()
+        .catch(() => {})
+        .finally(() => {
+          if (supervisor._workspaceInventoryRefreshPromises?.[scopeKey] === bgPromise) {
+            supervisor._workspaceInventoryRefreshPromises[scopeKey] = null;
+          }
+        });
+      supervisor._workspaceInventoryRefreshPromises[scopeKey] = bgPromise;
+    }
   }
 
   const state = supervisor?.getState?.() ?? {};

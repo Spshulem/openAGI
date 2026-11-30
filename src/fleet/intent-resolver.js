@@ -290,6 +290,14 @@ export async function executeSafePrMerge({
       throttle
     });
     if (!preflight.ok) {
+      if (preflight.status === "already_merged") {
+        return {
+          status: "already_merged",
+          prRef,
+          url: view.url ?? null,
+          detail: preflight.detail ?? `${prRef} is already merged.`
+        };
+      }
       return {
         status: "halted",
         reason: preflight.reason ?? "admin_preflight_failed",

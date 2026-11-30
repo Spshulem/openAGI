@@ -416,11 +416,12 @@ function askedAfterAttachedPrClosed(entry, reason) {
     .filter((ms) => Number.isFinite(ms));
   if (!closedPrTimes.length) return false;
   const latestPrClosedMs = Math.max(...closedPrTimes);
+  const questionAskMs = Date.parse(entry.askedAt || "");
   return (entry.threads ?? []).some((thread) => {
-    const agentMs = Date.parse(thread?.lastAgentAt || "");
-    if (!Number.isFinite(agentMs) || agentMs <= latestPrClosedMs) return false;
+    const askMs = Number.isFinite(questionAskMs) ? questionAskMs : Date.parse(thread?.lastAgentAt || "");
+    if (!Number.isFinite(askMs) || askMs <= latestPrClosedMs) return false;
     const userMs = Date.parse(thread?.lastUser?.at || "");
-    if (Number.isFinite(userMs) && userMs > agentMs) return false;
+    if (Number.isFinite(userMs) && userMs > askMs) return false;
     return true;
   });
 }
