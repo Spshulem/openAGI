@@ -32,6 +32,52 @@ actual server, vault and permissions without granting write access by default.
 Automated protocol fixtures do not prove compatibility with every Obsidian
 server or plugin version.
 
+## An MCP server shows connected on the Mac, but chats can't find it
+
+Each OpenAGI runtime has its own MCP registry and its own OAuth logins. A Mac
+paired to a main runs a local companion daemon, and its dashboard at
+`127.0.0.1` shows **that Mac's** servers. Chats from the phone (and other
+devices paired to the main) run on the **main**, which uses its own registry.
+A server shown as "live, authorized" on the Mac is not available to those
+chats, and OpenAGI never copies a login from one computer to another.
+
+On a paired Mac, the MCP tab now says "This computer only" and names the main.
+In a chat, an empty `list_mcp_tools { server }` or `{ server, tool }` result
+includes a `diagnosis` covering the runtime role, the server's state on that
+runtime (`not_registered`, `not_authorized`, `authorized_not_connected`,
+`connecting`, `connected_no_tools`, or `connected`), and the next step. A chat
+tool call never starts a browser OAuth. It reconnects silently with a saved
+login or reports why it can't.
+
+To use the server from phone chats, authorize it **on the main**:
+
+1. Open the main's dashboard MCP tab and select the server (register it from
+   the catalog first if it is missing). Click **Connect**.
+2. OAuth returns to a `127.0.0.1` callback on the main. Open the authorization
+   link in a browser on the main's host. On a headless main, set
+   `OPENAGI_OAUTH_CALLBACK_PORT` in its `.env` and forward that port from the
+   computer whose browser you use (`ssh -L <port>:127.0.0.1:<port> <main>`).
+   A phone browser cannot reach the callback, and the attempt times out after
+   five minutes.
+3. Do not copy `mcp/auth/<name>.json` between machines.
+
+### Read-only acceptance check
+
+Run this from the **same chat that failed** (for example the phone chat). It
+uses only discovery and a list call. Never create entries or start timers.
+
+1. Ask: "List the MCP tools for server `<name>`." Expect the server's tools
+   with no `diagnosis` field. If a `diagnosis` comes back, its `state` tells
+   you which step above is missing.
+2. Ask: "Look up the exact tool `<name>` / `<read-only list tool>`." Expect
+   `count: 1`.
+3. Ask: "Call `<read-only list tool>` once for today, and tell me only whether
+   it succeeded and how many entries came back. Don't show the entries."
+   Expect success. The reply must not quote any entry, and no create, start,
+   or stop tool may run. For the time-tracking server in the original report,
+   the read-only tool is `list_my_time_entries`. `create_time_entry` must not
+   be called.
+
 ## Report one reproducible failed attempt
 
 Include the OpenAGI app version, macOS version, MCP server package/version,
