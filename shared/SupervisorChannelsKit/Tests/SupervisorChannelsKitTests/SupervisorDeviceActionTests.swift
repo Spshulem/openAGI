@@ -118,6 +118,35 @@ final class SupervisorDeviceActionTests: XCTestCase {
         XCTAssertFalse(outbox.entry(action.id)!.state.hubHasIt)
     }
 
+    func testALateReportNeverUndoesTheHubsAnswer() {
+        var outbox = SupervisorActionOutbox()
+        let action = card.action(for: card.choices[0], origin: .watch)
+        outbox.enqueue(action)
+        // The hub refused a stale decision; the phone's first "queued"
+        // report, sent by the slower channel, arrives after.
+        outbox.apply(action.id, state: .sending)
+        outbox.apply(action.id, state: .notSent(reason: "resolved", detail: "Nothing was sent."))
+        outbox.apply(action.id, state: .queued)
+        outbox.apply(action.id, state: .sending)
+        outbox.markWithPhone(action.id)
+        XCTAssertEqual(outbox.entry(action.id)?.state, .notSent(reason: "resolved", detail: "Nothing was sent."))
+        // Sent stays sent.
+        var sent = SupervisorActionOutbox()
+        sent.enqueue(action)
+        sent.apply(action.id, state: .delivered("Sent."))
+        sent.apply(action.id, state: .failed("no connection to OpenAGI", retryable: true))
+        sent.apply(action.id, state: .queued)
+        XCTAssertEqual(sent.entry(action.id)?.state, .delivered("Sent."))
+        // A failure that will be retried is not final: the retry shows.
+        var retried = SupervisorActionOutbox()
+        retried.enqueue(action)
+        retried.apply(action.id, state: .failed("OpenAGI is restarting", retryable: true))
+        retried.apply(action.id, state: .sending)
+        XCTAssertEqual(retried.entry(action.id)?.state, .sending)
+        retried.apply(action.id, state: .delivered("Sent."))
+        XCTAssertEqual(retried.entry(action.id)?.state, .delivered("Sent."))
+    }
+
     func testWatchMessagesRoundTrip() throws {
         let action = card.action(for: card.choices[0], origin: .watch)
         let command = SupervisorWatchCommand.act(action)
