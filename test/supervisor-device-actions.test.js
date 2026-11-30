@@ -511,3 +511,91 @@ test("on a main the outcome cursor (time and id) reaches the fleet computer's Ac
   assert.equal(read?.verifiedSince, "2026-11-29T12:00:00.000Z");
   assert.equal(read?.verifiedAfterId, "aw_tied_10");
 });
+
+test("a card act still running when the phone would give up is answered as still running, and is never run twice", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-act-deadline-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  // The route's answer timer is unref'd (a daemon's server keeps it alive).
+  const keepAlive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(keepAlive));
+  const state = fixture();
+  const calls = [];
+  let finish;
+  const supervisor = {
+    dataDir,
+    getState: () => ({ ...state }),
+    async actCard(cardId, input) {
+      calls.push({ cardId, ...input });
+      await new Promise((resolve) => { finish = resolve; });
+      return { ok: true, kind: "merge", status: "merged", message: "Merged pull request." };
+    }
+  };
+  const route = createFleetRoute({ supervisor, dataDir, actAnswerMs: 30 });
+  const post = (body) => route("POST", "/fleet/api/cards/fq_merge/act", new URL("http://localhost/x"), async () => body);
+  const first = await post({ op: "primary", idempotencyKey: "phone-slow-merge-01" });
+  // Before the phone's own timeout: a structured 200, may go through.
+  assert.equal(first.status, 200);
+  assert.equal(first.body.result.outcome, "ambiguous");
+  assert.equal(first.body.result.stillRunning, true);
+  assert.equal(first.body.result.delivery.outcome, "ambiguous");
+  assert.match(first.body.result.detail, /not resent automatically/);
+  assert.equal(calls.length, 1);
+  // The phone asks again with the same key while it still runs: the same
+  // act, not a second merge.
+  const again = post({ op: "primary", idempotencyKey: "phone-slow-merge-01" });
+  finish();
+  const replay = await again;
+  assert.equal(calls.length, 1, "never run twice");
+  assert.equal(replay.body.result.status, "merged");
+  // And after it finished, the real outcome.
+  const later = await post({ op: "primary", idempotencyKey: "phone-slow-merge-01" });
+  assert.equal(later.body.result.status, "merged");
+  assert.equal(later.body.duplicate, true);
+  assert.equal(calls.length, 1);
+});
+
+test("the fleet computer answers its main in full; only the device-facing route answers early", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-act-deadline-remote-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  // The route's answer timer is unref'd (a daemon's server keeps it alive).
+  const keepAlive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(keepAlive));
+  const state = fixture();
+  const supervisor = {
+    dataDir,
+    getState: () => ({ ...state }),
+    async actCard() {
+      await new Promise((r) => setTimeout(r, 80));
+      return { ok: true, kind: "answer", status: "sent", delivery: { status: "sent", outcome: "delivered" } };
+    }
+  };
+  const route = createFleetRoute({ supervisor, dataDir, actAnswerMs: 20 });
+  const res = await route("POST", "/fleet/api/cards/fq_merge/act", new URL("http://localhost/x"), async () => ({ op: "primary" }), { remote: true });
+  assert.equal(res.body.result.status, "sent");
+  assert.equal(res.body.result.stillRunning, undefined);
+});
+
+test("a card act that fails after the early answer is still logged with a ref", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-act-deadline-err-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  // The route's answer timer is unref'd (a daemon's server keeps it alive).
+  const keepAlive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(keepAlive));
+  const state = fixture();
+  let fail;
+  const supervisor = {
+    dataDir,
+    getState: () => ({ ...state }),
+    actCard: () => new Promise((_, reject) => { fail = reject; })
+  };
+  const logged = [];
+  const original = console.error;
+  console.error = (line) => logged.push(String(line));
+  t.after(() => { console.error = original; });
+  const route = createFleetRoute({ supervisor, dataDir, actAnswerMs: 20 });
+  const res = await route("POST", "/fleet/api/cards/fq_merge/act", new URL("http://localhost/x"), async () => ({ op: "primary" }));
+  assert.equal(res.body.result.outcome, "ambiguous");
+  fail(new Error("fleet computer went away"));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(logged.some((line) => line.includes("fleet.route_error") && /fre_[0-9a-f]{8}/.test(line)), "logged under fleet.route_error with a ref");
+});

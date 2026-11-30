@@ -25,6 +25,19 @@ function pathCardId(segment) {
 }
 const SEND_MAX = 2000;
 const REPLY_MAX = 2000;
+// A device waits 200 s for a card act (iOS and Android). On a main the act
+// can take up to 5 minutes on the fleet computer, so the device is answered
+// first: still running, may go through, never resent automatically. The act
+// keeps running; its idempotency key returns the real outcome to a retry.
+export const CARD_ACT_ANSWER_MS = 170_000;
+export const STILL_RUNNING_RESULT = Object.freeze({
+  ok: false, kind: "unconfirmed", status: "unconfirmed", outcome: "ambiguous", stillRunning: true,
+  detail: "OpenAGI is still working on this. It may go through: check the card before sending it again. It is not resent automatically.",
+  delivery: Object.freeze({
+    status: "unconfirmed", outcome: "ambiguous",
+    detail: "OpenAGI is still working on this. It may go through: check the card before sending it again. It is not resent automatically."
+  })
+});
 const LABEL_MAX = 80;
 const THREAD_KEY = THREAD_KEY_PATTERN;
 const APPS = new Set(["conductor", "codex"]);
@@ -93,7 +106,7 @@ async function readObject(readBody) {
   }
 }
 
-export function createFleetRoute({ supervisor, dataDir } = {}) {
+export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS } = {}) {
   const walkthrough = supervisor ? new SupervisorWalkthrough({ dataDir: dataDir ?? supervisor.dataDir }) : null;
   const acts = new ActIdempotency({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
   const catchUpCursor = new CatchUpCursor({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
@@ -720,14 +733,30 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
           if (!outcome) return fail(404, "Card or question is no longer open.", { state: state() });
           return ok({ result: outcome, state: state() });
         };
-        if (typeof body.idempotencyKey !== "string") return runAct();
-        try {
-          const response = await acts.run(body.idempotencyKey, actFingerprint(cardId, body), runAct);
-          return response.body?.state ? response : { ...response, body: { ...response.body, state: state() } };
-        } catch (error) {
-          if (error instanceof ActIdempotencyError) return fail(error.status, error.message, { code: error.code, sent: false });
-          throw error;
-        }
+        const work = (async () => {
+          if (typeof body.idempotencyKey !== "string") return runAct();
+          try {
+            const response = await acts.run(body.idempotencyKey, actFingerprint(cardId, body), runAct);
+            return response.body?.state ? response : { ...response, body: { ...response.body, state: state() } };
+          } catch (error) {
+            if (error instanceof ActIdempotencyError) return fail(error.status, error.message, { code: error.code, sent: false });
+            throw error;
+          }
+        })();
+        // The fleet computer answers its main, which keeps its own deadline.
+        if (remote || !(actAnswerMs > 0)) return await work;
+        let timer = null;
+        const late = new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), actAnswerMs);
+          // Never what keeps a stopping daemon alive.
+          timer.unref?.();
+        });
+        const first = await Promise.race([work, late]);
+        clearTimeout(timer);
+        if (first) return first;
+        // Answered as still running; a failure after this is still logged.
+        work.catch((error) => { routeError(method, pathname, error); });
+        return ok({ result: { ...STILL_RUNNING_RESULT, delivery: { ...STILL_RUNNING_RESULT.delivery } }, state: state() });
       }
       // The owner's Admin Merge: { preview: true } shows exactly what would
       // be waived and returns a single-use consent; { consent } confirms that
