@@ -211,6 +211,7 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
         return p ? {
           portfolioSummary: {
             totals: p.totals,
+            ...(p.freshness ? { freshness: { status: p.freshness.status, banner: p.freshness.banner } } : {}),
             projects: (p.projects ?? []).slice(0, 15).map((proj) => ({
               name: proj.name,
               running: proj.counts.running,

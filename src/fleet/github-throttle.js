@@ -59,7 +59,7 @@ export function readRateLimit(stdout) {
   const rate = body?.data?.rateLimit;
   if (!rate || !Number.isFinite(Number(rate.remaining))) return null;
   const resetAt = Number.isFinite(Date.parse(rate.resetAt ?? "")) ? rate.resetAt : null;
-  return { remaining: Number(rate.remaining), resetAt };
+  return { remaining: Number(rate.remaining), resetAt, ...(Number.isFinite(Number(rate.cost)) ? { cost: Number(rate.cost) } : {}) };
 }
 
 function hhmm(ms) {
@@ -82,6 +82,8 @@ export class GithubThrottle {
     this.primaryStreak = 0;
     this.secondaryStreak = 0;
     this.inflight = new Map();
+    // Optional (usage-meter.js): told of every call, hold and shared read.
+    this.meter = null;
     this.configure({ file });
   }
 
@@ -296,13 +298,29 @@ export const githubThrottle = new GithubThrottle();
 // until when (throttled: true), so every caller's existing "GitHub could not
 // answer" path handles it. coalesce: an identical read already in flight is
 // shared, not repeated (never for a mutation such as a merge).
+function meterGh(throttle, record) {
+  if (typeof throttle?.meter !== "function") return;
+  try { throttle.meter(record); } catch { /* metering never fails a call */ }
+}
+
 export async function throttledGh(run, ghBin, args, options = {}, { throttle = githubThrottle, background = true, coalesce = true } = {}) {
   const held = throttle.blocking({ background });
-  if (held) return { code: 1, stdout: "", stderr: held.message, throttled: true, cooldown: held };
+  if (held) {
+    meterGh(throttle, { held: 1 });
+    return { code: 1, stdout: "", stderr: held.message, throttled: true, cooldown: held };
+  }
   const key = coalesce ? `${ghBin}\u0000${args.join("\u0000")}` : null;
-  if (key && throttle.inflight.has(key)) return throttle.inflight.get(key);
+  if (key && throttle.inflight.has(key)) {
+    meterGh(throttle, { coalesced: 1 });
+    return throttle.inflight.get(key);
+  }
   const call = (async () => {
     const result = await run(ghBin, args, options);
+    const failed = Boolean(result?.error) || result?.code !== 0;
+    // GraphQL reports each query's own cost; a REST call counts as one.
+    const graphql = args[0] === "api" && args[1] === "graphql";
+    const cost = readRateLimit(result?.stdout)?.cost;
+    meterGh(throttle, { calls: 1, points: graphql ? (Number.isFinite(cost) ? cost : 1) : 0, failed: failed ? 1 : 0 });
     const seen = throttle.observe(result);
     if (seen && throttle.needsProbe()) await throttle.probe(run, ghBin);
     return seen ? { ...result, throttled: true, cooldown: throttle.blocking({ background: false }) } : result;

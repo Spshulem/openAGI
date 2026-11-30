@@ -16,6 +16,8 @@ import { buildActiveSummary, buildCatchUpSummary, buildSupervisorCard, buildSupe
 import { batchActCards, normalizeBatchCardsInput } from './coordinator.js';
 import { isSuppressedByQuietCadence, normalizePreferences } from './preferences.js';
 import { rankCombinedSearchResults, searchFleet } from './search.js';
+import { ageFreshness } from './freshness.js';
+import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
 
 const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|screen|click|feedback|diagnose|search|workspaces|hierarchy|portfolio|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|preferences|route|tasks\/claim|sessions\/start|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
 
@@ -233,6 +235,10 @@ export class RemoteFleetSupervisor {
     this.activeWorkSignature = null;
     this.requestSequence = 0;
     this.appliedSequence = 0;
+    // Verified merges (terminal-prs.js), kept here too: a state the fleet
+    // computer answered from before a merge never shows that card again.
+    this.terminalPrsFile = dataDir ? path.join(dataDir, "fleet-terminal-prs.json") : null;
+    this.terminalPrs = (this.terminalPrsFile ? readJsonFile(this.terminalPrsFile, null) : null) ?? {};
     this.attemptsFile = dataDir ? path.join(dataDir, "fleet-remote-attempts.json") : null;
     this.attempts = this.loadAttempts();
     this.sendRetryDelaysMs = sendRetryDelaysMs;
@@ -298,8 +304,45 @@ export class RemoteFleetSupervisor {
     }
     this.runtime?.hubProactiveGuard?.noteOwnerActivity?.(this.lastOwnerAckAtMs);
   }
+  // Folds verified outcomes into the mirror's own ledger (monotonic).
+  noteTerminalPrs(entries, via = 'event') {
+    if (!entries || typeof entries !== 'object') return;
+    let changed = false;
+    for (const [ref, entry] of Object.entries(entries)) {
+      if (entry?.state !== 'MERGED') continue;
+      const folded = foldTerminalOutcome(this.terminalPrs, ref, { ...entry, via });
+      changed = changed || folded.changed;
+    }
+    if (changed && this.terminalPrsFile) {
+      try { writeJsonAtomic(this.terminalPrsFile, this.terminalPrs); } catch { /* memory still holds it */ }
+    }
+  }
+
+  // A merge card or question about a PR verified merged is left out.
+  withoutMergedCards(state) {
+    const blocked = (item) => Boolean(item?.prRef) && Boolean(
+      mergeCardBlocked(this.terminalPrs, { prRef: item.prRef, kind: item.kind === 'merge_ready' ? 'ready' : item.kind, mergeAsk: item.mergeAsk === true })
+      || (item.kind === 'merge_ready' && terminalEntry(this.terminalPrs, item.prRef)?.state === 'MERGED')
+    );
+    if (Array.isArray(state.questions)) state.questions = state.questions.filter((q) => !blocked(q));
+    if (Array.isArray(state.cards)) {
+      const before = state.cards.length;
+      state.cards = state.cards.filter((card) => !blocked(card));
+      if (state.cards.length !== before) {
+        state.activeSummary = buildActiveSummary(state.snapshot, state.cards);
+        state.catchUpSummary = buildCatchUpSummary(state.cards, state.activeSummary);
+      }
+    }
+    return state;
+  }
+
   getState() {
     const state = structuredClone(this.state);
+    this.withoutMergedCards(state);
+    if (state.freshness) {
+      const unreachable = this.questionsAuthoritative === false || /unreach|offline|not connected|timed out|waiting for the fleet computer/i.test(String(state.lastError ?? '')) ? state.lastError : null;
+      state.freshness = ageFreshness(state.freshness, { now: Date.now(), unreachable });
+    }
     this.applyAnswerNotes(state);
     state.questionsAuthoritative = this.questionsAuthoritative;
     state.modeConfirmed = this.questionsAuthoritative;
@@ -405,6 +448,13 @@ export class RemoteFleetSupervisor {
       const result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request', payload, { timeoutMs: isDelivering ? DELIVERY_TIMEOUT_MS : REQUEST_TIMEOUT_MS });
       if (!result?.state || !Array.isArray(result.state.questions) || !Array.isArray(result.state.actions)) throw new Error('Invalid fleet response');
       reached = true;
+      // An owner merge's own answer: verified, whatever state comes next.
+      const merged = result.response?.body?.result ?? result.response?.body ?? null;
+      if (method === 'POST' && /^\/fleet\/api\/cards\/[^/]+\/(?:act|admin-merge)$/.test(path)
+          && (merged?.status === 'merged' || merged?.status === 'already_merged') && merged?.prRef) {
+        this.noteTerminalPrs({ [merged.prRef]: { state: 'MERGED', mergedAt: merged.mergedAt ?? null } }, 'live-action');
+      }
+      this.noteTerminalPrs(result.state.terminalPrs, 'event');
       if (sequence >= this.appliedSequence) {
         this.appliedSequence = sequence;
         this.state = { ...result.state, settings: { ...result.state.settings, remoteNode: this.nodeId } };

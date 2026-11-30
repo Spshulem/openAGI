@@ -14,6 +14,7 @@ import { DEFAULTS, MODES, clampTail, clampText, clampTextLines, redactSecrets, s
 import { feedbackPatch, fixRevision, normalizeFeedback, normalizeFixRequest } from "./feedback.js";
 import { ACTION_LOG_MAX, DAY_MS, foldActions } from "./diagnose.js";
 import { defaultPreferences, normalizePreferences } from "./preferences.js";
+import { foldTerminalOutcome, mergeCardBlocked, terminalEntry, prune as pruneTerminalPrs } from "./terminal-prs.js";
 
 // A question lives this long from when it was first put to the owner, asked
 // again or not; then it expires, and the same ask stays quiet as long again.
@@ -106,7 +107,10 @@ function emptyState() {
     failoverIntents: {},
     failoverHoldRounds: {},
     continuationBudgets: {},
-    contextRequestLog: {}
+    contextRequestLog: {},
+    terminalPrs: {},
+    sourceHealth: {},
+    usage: {}
   };
 }
 
@@ -614,6 +618,12 @@ export class FleetStore {
     // A delivery-failure answer holds on each thread's failure streak (see
     // ackUndelivered), so the group question itself never holds: a thread
     // that starts failing later is asked about, one already answered is not.
+    // A merge card for a PR already verified merged is never opened again,
+    // whatever late read asked for it (terminal-prs.js).
+    const terminal = mergeCardBlocked(this.state.terminalPrs, { ...fields, mergeAsk: Boolean(mergeAsk) || fields.mergeAsk === true });
+    if (terminal) {
+      return { id: null, dedupeKey: key, ...fields, status: "resolved", resolveReason: `${fields.prRef} merged`, suppressed: true, terminal: { ...terminal } };
+    }
     const closed = fields.kind === "deliver" ? null : this._ownerClosed(key, now, fields, origin) ?? (baseKey ? this._ownerClosed(String(baseKey), now, fields, origin) : null);
     if (closed) {
       if (holdsWhileAsked(closed)) closed.lastAskedAt = iso(now);
@@ -1672,7 +1682,10 @@ export class FleetStore {
       failoverIntents: isObject(raw.failoverIntents) ? raw.failoverIntents : {},
       failoverHoldRounds: isObject(raw.failoverHoldRounds) ? raw.failoverHoldRounds : {},
       continuationBudgets: isObject(raw.continuationBudgets) ? raw.continuationBudgets : {},
-      contextRequestLog: isObject(raw.contextRequestLog) ? raw.contextRequestLog : {}
+      contextRequestLog: isObject(raw.contextRequestLog) ? raw.contextRequestLog : {},
+      terminalPrs: isObject(raw.terminalPrs) ? pruneTerminalPrs({ ...raw.terminalPrs }, this.now()) : {},
+      sourceHealth: isObject(raw.sourceHealth) ? raw.sourceHealth : {},
+      usage: isObject(raw.usage) ? raw.usage : {}
     };
   }
 
@@ -2157,6 +2170,40 @@ export class FleetStore {
     if (keys.length > 300) delete this.state.providerFailovers[keys[0]];
     this._save();
     return { ...entry };
+  }
+
+  // A verified terminal PR outcome (see terminal-prs.js): persisted at once,
+  // so a restart, a late poll or a mirrored state cannot undo it.
+  recordTerminalPr(ref, outcome) {
+    this.state.terminalPrs ??= {};
+    const { changed, entry } = foldTerminalOutcome(this.state.terminalPrs, ref, outcome, { now: this.now() });
+    if (changed) this._save();
+    return entry ? { ...entry } : null;
+  }
+
+  terminalPr(ref) {
+    const entry = terminalEntry(this.state.terminalPrs, ref);
+    return entry ? { ...entry } : null;
+  }
+
+  terminalPrs() {
+    return structuredClone(this.state.terminalPrs ?? {});
+  }
+
+  // Per-source freshness and the usage meter are written by the supervisor
+  // (freshness.js, usage-meter.js); the store only keeps them.
+  sourceHealthState() {
+    this.state.sourceHealth ??= {};
+    return this.state.sourceHealth;
+  }
+
+  usageState() {
+    this.state.usage ??= {};
+    return this.state.usage;
+  }
+
+  saveSoon() {
+    this._save();
   }
 
   // When a session was last asked for decision context. An agent that

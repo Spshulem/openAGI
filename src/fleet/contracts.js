@@ -466,6 +466,11 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
       provider: overrides.review?.provider ?? parseReviewProvider(env.OPENAGI_FLEET_REVIEW_PROVIDER),
       model: overrides.review?.model ?? (String(env.OPENAGI_FLEET_REVIEW_MODEL ?? "").trim() || null),
       intervalMs: overrides.review?.intervalMs ?? envNumber(env.OPENAGI_FLEET_REVIEW_MS, DEFAULT_REVIEW_MS),
+      // A question whose ask, thread and PR are unchanged is not sent to the
+      // model again on a timer (zero calls on an unchanged portfolio); the
+      // owner's Scan now still rechecks everything. OPENAGI_FLEET_REVIEW_RECHECK=1
+      // restores the timed recheck every intervalMs (with backoff).
+      recheckUnchanged: overrides.review?.recheckUnchanged ?? ["1", "true", "on", "yes"].includes(String(env.OPENAGI_FLEET_REVIEW_RECHECK ?? "").trim().toLowerCase()),
       timeoutMs: overrides.review?.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS,
       codexTimeoutMs: overrides.review?.codexTimeoutMs ?? DEFAULT_REVIEW_CODEX_TIMEOUT_MS
     },

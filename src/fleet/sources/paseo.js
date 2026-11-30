@@ -693,6 +693,15 @@ export function createPaseoSource({ factory } = {}) {
           value: [...unknownHostIds].map((hid) => `paseo:${hid}.`),
           enumerable: false
         });
+        // Which hosts, as Paseo names them, for the freshness banner.
+        Object.defineProperty(out, "offlineHosts", {
+          value: [...unknownHostIds].map((hid) => {
+            const host = (directory.hosts ?? []).find((h) => h?.serverId === hid) ?? null;
+            const label = host?.label ?? host?.name ?? host?.displayName ?? null;
+            return { serverId: hid, label: typeof label === "string" && label.trim() ? label.trim().slice(0, 60) : null, status: typeof host?.status === "string" ? host.status : null };
+          }),
+          enumerable: false
+        });
       }
       return out;
     }, factory);

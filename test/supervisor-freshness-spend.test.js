@@ -1,0 +1,424 @@
+// Needs You freshness and low-cost portfolio refresh:
+// - GitHub quota pause and recovery, with other sources still updating;
+// - OpenAGI model budget exhaustion pauses model stages (zero calls), with
+//   its own reason, distinct from GitHub quota, offline hosts and errors;
+// - unchanged scans (and scans while GitHub is paused) make no model calls;
+// - verified terminal PR outcomes survive late or out-of-order reads, a
+//   restart, and the main's mirror.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DEFAULTS, resolveFleetConfig } from "../src/fleet/contracts.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { RemoteFleetSupervisor } from "../src/fleet/remote.js";
+import { GithubThrottle, throttledGh } from "../src/fleet/github-throttle.js";
+import { FRESHNESS_REASONS, SourceHealth, ageFreshness, buildFreshness, markCardEvidence, prEvidence } from "../src/fleet/freshness.js";
+import { foldTerminalOutcome, mergeCardBlocked, terminalPrView } from "../src/fleet/terminal-prs.js";
+import { UsageMeter } from "../src/fleet/usage-meter.js";
+import { createDecisionsKeepAliveGate } from "../src/fleet/decisions-gate.js";
+import { FleetStore } from "../src/fleet/store.js";
+
+const MIN = 60_000;
+const NOW = Date.parse("2026-09-26T12:00:00.000Z");
+const HEAD = "b".repeat(40);
+const REF = "acme/app#7";
+
+function makeThread(overrides = {}) {
+  const { meta = {}, ...rest } = overrides;
+  return {
+    key: "codex:t1", kind: "codex", id: "t1", title: "Fix billing", cwd: "/work/t1", repo: "acme/app",
+    branch: "spencer/fix", workspace: null, claudeSessionId: null, agentStatus: "idle",
+    lastActivityAt: new Date(NOW - 60 * MIN).toISOString(), lastAgentText: "Pushed.", lastAgentAt: new Date(NOW - 60 * MIN).toISOString(),
+    lastUserText: "continue", lastUserAt: new Date(NOW - 120 * MIN).toISOString(), error: null, openTasks: [], prRefs: [REF],
+    live: null, writerLocked: false, archived: false, excluded: null, ...rest,
+    meta: { source: "cli", ...meta }
+  };
+}
+
+// Green, approved, clean: the thread is ready and its card is a merge card.
+function readyPr(overrides = {}) {
+  return {
+    ref: REF, repo: "acme/app", number: 7, url: "https://github.com/acme/app/pull/7", title: "Fix",
+    state: "OPEN", isDraft: false, headRef: "spencer/fix", headOid: HEAD, baseRef: "main", mergeState: "CLEAN",
+    mergeable: "MERGEABLE", reviewDecision: "APPROVED", ci: { state: "SUCCESS", failing: [], pending: [] },
+    unresolvedThreads: 0, codexReview: { reviewedHead: true, sha: "bbbbbbb" }, qa: { required: false, freshOnHead: null, sha: null },
+    createdAt: new Date(NOW - 24 * 60 * MIN).toISOString(), updatedAt: new Date(NOW - 30 * MIN).toISOString(), ...overrides
+  };
+}
+
+function fixture(t, { threads = [makeThread()], read, clock, review = undefined, deps = {}, dataDir = null } = {}) {
+  const dir = dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "fleet-fresh-"));
+  if (!dataDir) t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const config = resolveFleetConfig({ OPENAGI_FLEET_STORAGE: "0" }, { home: dir, mode: "observe", limits: { ...DEFAULTS }, managerRef: "none", ...(review ? { review } : {}) });
+  config.enabled = true;
+  const prCalls = [];
+  const throttle = new GithubThrottle({ now: clock });
+  const supervisor = new FleetSupervisor({
+    dataDir: dir,
+    config,
+    deps: {
+      now: clock,
+      githubThrottle: throttle,
+      executor: { deliver: async () => ({ status: "sent" }), inFlight: () => [], whenIdle: async () => {} },
+      notifier: { notifyQuestion: async () => ({ outreachId: null, pushed: false, skipped: "push-off" }) },
+      readLivePeers: () => new Map(),
+      listCodexThreads: async () => threads.filter((th) => th.kind === "codex"),
+      listClaudeThreads: async () => [],
+      listConductorThreads: async () => [],
+      listAntigravityThreads: async () => [],
+      readCodexLbErrors: async () => [],
+      findLocalHeavyVerification: async () => [],
+      readLocalGit: async () => ({ head: HEAD, branch: "spencer/fix", upstream: "origin/spencer/fix", ahead: 0, remote: "acme/app" }),
+      findPrForBranch: async () => null,
+      fetchPrStates: async (refs) => { prCalls.push(refs); return read(); },
+      fetchPrStateLite: async (refs) => new Map(refs.filter((ref) => read().get(ref)).map((ref) => [ref, { state: read().get(ref).state }])),
+      probeBuildBot3: async () => ({ reachable: true, checkedAt: new Date(clock()).toISOString(), gate: { state: "ok", reason: null, since: null }, fullQueue: 0, quickQueue: 0, load: [1, 1, 1], runs: [], timersDead: [], error: null }),
+      checkLb: async () => ({ healthy: true, detail: "200", watchLine: null }),
+      findManagerSession: () => null,
+      ...deps
+    }
+  });
+  return { supervisor, prCalls, throttle, dataDir: dir };
+}
+
+const source = (state, id) => state.freshness.sources.find((s) => s.id === id);
+
+test("GitHub quota pause: PR reads stop with reason github-quota, other sources keep updating, recovery is live again", async (t) => {
+  let now = NOW;
+  const clock = () => now;
+  const { supervisor, prCalls, throttle } = fixture(t, { read: () => new Map([[REF, readyPr()]]), clock });
+  await supervisor.tick();
+  let state = supervisor.getState();
+  const firstGood = source(state, "github").lastSuccessAt;
+  assert.equal(source(state, "github").status, "live");
+  assert.equal(state.freshness.banner, null);
+  const readyCard = state.cards.find((card) => card.prRef === REF);
+  assert.equal(readyCard?.kind, "merge_ready");
+  assert.notEqual(readyCard.readyLive, false);
+
+  // GitHub says the GraphQL budget is used up until 12:35.
+  const reset = new Date(NOW + 35 * MIN).toISOString();
+  throttle.enter("primary", { resetAt: reset, remaining: 0 });
+  now += 5 * MIN;
+  const calls = prCalls.length;
+  await supervisor.tick();
+  assert.equal(prCalls.length, calls, "no GitHub read while the quota is paused");
+  state = supervisor.getState();
+  const gh = source(state, "github");
+  assert.equal(gh.status, "paused");
+  assert.equal(gh.reason, FRESHNESS_REASONS.GITHUB_QUOTA);
+  assert.equal(gh.lastSuccessAt, firstGood, "last good check is the one before the pause");
+  assert.equal(Date.parse(gh.nextRetryAt), Date.parse(reset) + 5_000);
+  // Codex chats kept updating during the pause.
+  assert.equal(source(state, "codex").status, "live");
+  assert.equal(source(state, "codex").lastSuccessAt, new Date(now).toISOString());
+  assert.equal(state.freshness.status, "degraded");
+  assert.match(state.freshness.banner.lines.join("\n"), /GitHub API quota/);
+  assert.deepEqual(state.freshness.banner.reasons, [FRESHNESS_REASONS.GITHUB_QUOTA]);
+  // The merge card says when it was last verified, never that it is ready now.
+  const pausedCard = state.cards.find((card) => card.prRef === REF);
+  assert.equal(pausedCard.readyLive, false);
+  assert.equal(pausedCard.evidence.reason, FRESHNESS_REASONS.GITHUB_QUOTA);
+  assert.match(pausedCard.kindLabel, /^Ready as of \d\d:\d\d UTC$/);
+  assert.equal(state.usage.today.apis.github.held >= 1, true);
+
+  // Past the reset: GitHub is read again and the banner is gone.
+  now = NOW + 40 * MIN;
+  await supervisor.tick();
+  state = supervisor.getState();
+  assert.equal(prCalls.length, calls + 1);
+  assert.equal(source(state, "github").status, "live");
+  assert.equal(state.freshness.banner, null);
+  assert.notEqual(state.cards.find((card) => card.prRef === REF).readyLive, false);
+});
+
+test("model budget exhaustion pauses the review with zero model calls and its own reason; GitHub stays live", async (t) => {
+  let now = NOW;
+  let exceeded = true;
+  const modelCalls = [];
+  const runModel = async (request) => {
+    modelCalls.push(request);
+    const entries = JSON.parse(request.prompt.split("<questions>\n")[1].split("\n</questions>")[0]);
+    return { reviews: entries.map((e) => ({ id: e.id, decision: "keep", category: "live", reason: "still asked" })) };
+  };
+  const threads = [makeThread({ lastAgentText: "Should I email the customer about the outage?", lastAgentAt: new Date(NOW - 5 * MIN).toISOString(), prRefs: [] })];
+  const { supervisor } = fixture(t, {
+    threads, read: () => new Map(), clock: () => now, review: { enabled: true },
+    deps: { runModel, modelBudget: () => ({ exceeded, spentUsd: 5, effectiveLimitUsd: 5, resetsAt: new Date(NOW + 12 * 60 * MIN).toISOString() }) }
+  });
+  await supervisor.tick();
+  assert.equal(modelCalls.length, 0, "no review call while the budget is spent");
+  let state = supervisor.getState();
+  assert.equal(state.questions.length, 1, "the question still reaches the owner (fail open)");
+  const models = source(state, "models");
+  assert.equal(models.status, "paused");
+  assert.equal(models.reason, FRESHNESS_REASONS.MODEL_BUDGET);
+  assert.equal(models.nextRetryAt, new Date(NOW + 12 * 60 * MIN).toISOString());
+  assert.notEqual(models.reason, FRESHNESS_REASONS.GITHUB_QUOTA);
+  assert.equal(source(state, "github").status, "live");
+  assert.match(state.freshness.banner.lines.join("\n"), /OpenAGI model budget is spent/);
+  assert.equal(state.usage.today.models.review.skipped.budget >= 1, true);
+  assert.equal(state.usage.today.models.review.calls, 0);
+
+  // The budget resets: the review runs once, then stays quiet while nothing changes.
+  exceeded = false;
+  now += 5 * MIN;
+  await supervisor.tick();
+  assert.equal(modelCalls.length, 1);
+  state = supervisor.getState();
+  assert.equal(source(state, "models").status, "live");
+  now += 5 * MIN;
+  await supervisor.tick();
+  assert.equal(modelCalls.length, 1, "an unchanged question is not reviewed again");
+});
+
+test("no-op scans and a GitHub pause make zero model calls; spend is metered by stage", async (t) => {
+  let now = NOW;
+  const modelCalls = [];
+  const runModel = async (request) => {
+    modelCalls.push(request);
+    const entries = JSON.parse(request.prompt.split("<questions>\n")[1].split("\n</questions>")[0]);
+    return { reviews: entries.map((e) => ({ id: e.id, decision: "keep", category: "live", reason: "still asked" })) };
+  };
+  // An agent ask about its open PR: the review fingerprint includes the PR.
+  const threads = [makeThread({ lastAgentText: "Should I email the customer about the outage?", lastAgentAt: new Date(NOW - 5 * MIN).toISOString() })];
+  // The timed recheck is on here (opt-in), so its paused-evidence hold is exercised too.
+  const { supervisor, throttle } = fixture(t, { threads, read: () => new Map([[REF, readyPr({ reviewDecision: "REVIEW_REQUIRED" })]]), clock: () => now, review: { enabled: true, recheckUnchanged: true }, deps: { runModel } });
+  await supervisor.tick();
+  assert.equal(modelCalls.length, 1, "a new question is reviewed once");
+  // Same inputs: a no-op scan.
+  now += 5 * MIN;
+  const quiet = await supervisor.tick();
+  assert.equal(modelCalls.length, 1);
+  assert.equal(quiet.usage.modelCalls, 0);
+  assert.equal(quiet.usage.noop, true);
+  // GitHub paused: the PR is unread, which is not a change worth a model call.
+  throttle.enter("primary", { resetAt: new Date(now + 30 * MIN).toISOString(), remaining: 0 });
+  now += 5 * MIN;
+  const paused = await supervisor.tick();
+  assert.equal(modelCalls.length, 1, "an unread PR does not change the fingerprint");
+  assert.equal(paused.usage.modelCalls, 0);
+  // Past the 30-minute recheck while still paused: the due recheck waits for live evidence.
+  now += 26 * MIN;
+  throttle.enter("primary", { resetAt: new Date(now + 30 * MIN).toISOString(), remaining: 0 });
+  await supervisor.tick();
+  assert.equal(modelCalls.length, 1, "a due recheck on paused PR evidence waits");
+  // GitHub back with the same PR: still unchanged.
+  now += 31 * MIN;
+  await supervisor.tick();
+  const usage = supervisor.getState().usage;
+  assert.equal(usage.today.models.review.calls, modelCalls.length);
+  assert.equal(usage.today.models.review.skipped["evidence-paused"] >= 1, true);
+  assert.equal(usage.today.models.review.skipped.unchanged >= 1, true);
+  assert.equal(usage.totals.noopScans >= 1, true);
+  assert.equal(usage.today.apis.github.held >= 1, true, "quota holds are API accounting, not model spend");
+});
+
+test("by default an unchanged question is never re-reviewed on a timer; a real change or Scan now is", async (t) => {
+  let now = NOW;
+  const modelCalls = [];
+  const runModel = async (request) => {
+    modelCalls.push(request);
+    const entries = JSON.parse(request.prompt.split("<questions>\n")[1].split("\n</questions>")[0]);
+    return { reviews: entries.map((e) => ({ id: e.id, decision: "keep", category: "live", reason: "still asked" })) };
+  };
+  const threads = [makeThread({ lastAgentText: "Should I email the customer about the outage?", lastAgentAt: new Date(NOW - 5 * MIN).toISOString(), prRefs: [] })];
+  const { supervisor } = fixture(t, { threads, read: () => new Map(), clock: () => now, review: { enabled: true }, deps: { runModel } });
+  await supervisor.tick();
+  assert.equal(modelCalls.length, 1);
+  for (let i = 0; i < 36; i += 1) { now += 5 * MIN; await supervisor.tick(); }
+  assert.equal(modelCalls.length, 1, "three quiet hours, no second review");
+  await supervisor.tick({ reason: "owner-scan" });
+  assert.equal(modelCalls.length, 2, "the owner's Scan now still rechecks");
+  threads[0].lastActivityAt = threads[0].lastAgentAt = new Date(now).toISOString();
+  now += 5 * MIN;
+  await supervisor.tick();
+  assert.equal(modelCalls.length, 3, "new activity on the thread is a change");
+});
+
+test("a late OPEN read after a live merge never recreates the merge card, before or after a restart", async (t) => {
+  let now = NOW;
+  const { supervisor, dataDir } = fixture(t, { read: () => new Map([[REF, readyPr()]]), clock: () => now });
+  await supervisor.tick();
+  const open = supervisor.getState().questions.find((q) => q.prRef === REF && q.kind === "ready");
+  assert.ok(open, "a ready card is open");
+  // The owner's merge: GitHub's own answer, recorded as a live action.
+  const mergedAt = new Date(now + MIN).toISOString();
+  supervisor.recordPrOutcome(REF, { state: "MERGED", mergedAt, headOid: HEAD }, { via: "live-action" });
+  // A poll fetched before the merge arrives after it, still OPEN.
+  now += 5 * MIN;
+  const snapshot = await supervisor.tick();
+  assert.equal(snapshot.threads[0].state, "done");
+  assert.equal(supervisor.store.question(open.id).status, "resolved");
+  assert.equal(supervisor.getState().cards.filter((card) => card.prRef === REF && card.kind === "merge_ready").length, 0);
+  // The store refuses a new merge card for it from any path.
+  const blocked = supervisor.store.upsertQuestion({ dedupeKey: `ready:${REF}:late`, kind: "ready", prRef: REF, title: "app #7 ready", options: ["merge"] });
+  assert.equal(blocked.suppressed, true);
+  assert.equal(blocked.terminal.state, "MERGED");
+  // A restart: a new supervisor on the same data, GitHub still answering OPEN.
+  const again = fixture(t, { read: () => new Map([[REF, readyPr()]]), clock: () => now + 5 * MIN, dataDir });
+  await again.supervisor.tick();
+  const state = again.supervisor.getState();
+  assert.equal(state.questions.filter((q) => q.prRef === REF && q.kind === "ready").length, 0);
+  assert.equal(again.supervisor.store.terminalPr(REF).state, "MERGED");
+  assert.equal(again.supervisor.store.terminalPr(REF).via, "live-action");
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+test("terminal outcomes are monotonic: MERGED is final; CLOSED lifts only for a read made after the close", () => {
+  const T = NOW;
+  let ledger = {};
+  ({ ledger } = foldTerminalOutcome(ledger, REF, { state: "MERGED", mergedAt: new Date(T).toISOString(), via: "event" }, { now: T }));
+  let r = foldTerminalOutcome(ledger, REF, { state: "OPEN", updatedAt: new Date(T + 60 * MIN).toISOString() }, { now: T });
+  assert.equal(r.entry.state, "MERGED");
+  r = foldTerminalOutcome(ledger, REF, { state: "CLOSED", closedAt: new Date(T).toISOString() }, { now: T });
+  assert.equal(r.entry.state, "MERGED");
+  assert.equal(terminalPrView(REF, ledger["acme/app#7"], { state: "OPEN", updatedAt: new Date(T + MIN).toISOString() }).state, "MERGED");
+  // Case-insensitive repo names share one entry.
+  assert.equal(mergeCardBlocked(ledger, { prRef: "Acme/App#7", kind: "ready" }).state, "MERGED");
+  assert.equal(mergeCardBlocked(ledger, { prRef: REF, kind: "agent-ask" }), null, "only merge cards are refused");
+
+  let closed = {};
+  ({ ledger: closed } = foldTerminalOutcome(closed, REF, { state: "CLOSED", closedAt: new Date(T).toISOString() }, { now: T }));
+  // A read GitHub made before the close (out of order) does not reopen it.
+  r = foldTerminalOutcome(closed, REF, { state: "OPEN", updatedAt: new Date(T - MIN).toISOString() }, { now: T });
+  assert.equal(r.entry.state, "CLOSED");
+  assert.equal(terminalPrView(REF, closed["acme/app#7"], { state: "OPEN", updatedAt: new Date(T - MIN).toISOString() }).state, "CLOSED");
+  // A read after the close is a real reopen.
+  r = foldTerminalOutcome(closed, REF, { state: "OPEN", updatedAt: new Date(T + MIN).toISOString() }, { now: T });
+  assert.equal(r.entry, null);
+  assert.equal(r.changed, true);
+});
+
+test("the store keeps terminal outcomes across a reload", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-terminal-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new FleetStore({ dir, now: () => NOW });
+  store.recordTerminalPr(REF, { state: "MERGED", mergedAt: new Date(NOW).toISOString(), via: "poll" });
+  const reloaded = new FleetStore({ dir, now: () => NOW + MIN });
+  assert.equal(reloaded.terminalPr(REF).state, "MERGED");
+});
+
+test("the main's mirror drops a merge card a late fleet state still shows, once the merge is verified", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-mirror-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let terminalPrs = {};
+  const card = { id: "question:fq_1", questionId: "fq_1", kind: "merge_ready", kindLabel: "PR Ready", prRef: REF, title: "app #7 ready" };
+  const question = { id: "fq_1", kind: "ready", prRef: REF, title: "app #7 ready", status: "open", options: ["merge"] };
+  const runtime = {
+    nodeCapabilities: {
+      dispatch: async () => ({ state: { questions: [question], cards: [card], actions: [], snapshot: null, terminalPrs }, response: { status: 200, body: {} } })
+    },
+    events: { emit: () => {} }
+  };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "fleet-1", dataDir: dir });
+  await remote.request("GET", "/fleet/api/state");
+  assert.equal(remote.getState().cards.filter((c) => c.prRef === REF).length, 1);
+  // The fleet computer verified the merge; a later answer from an older
+  // state (or another copy) still carries the card.
+  terminalPrs = { [REF]: { state: "MERGED", mergedAt: new Date(NOW).toISOString(), verifiedAt: new Date(NOW).toISOString(), via: "live-action" } };
+  await remote.request("GET", "/fleet/api/state");
+  terminalPrs = {};
+  await remote.request("GET", "/fleet/api/state");
+  const state = remote.getState();
+  assert.equal(state.cards.filter((c) => c.prRef === REF).length, 0);
+  assert.equal(state.questions.filter((q) => q.prRef === REF).length, 0);
+  // Kept across a restart of the main.
+  const restarted = new RemoteFleetSupervisor({ runtime, nodeId: "fleet-1", dataDir: dir });
+  await restarted.request("GET", "/fleet/api/state");
+  assert.equal(restarted.getState().cards.filter((c) => c.prRef === REF).length, 0);
+});
+
+test("each pause reason stays distinct, and one source pausing never marks another stale", () => {
+  let now = NOW;
+  const state = {};
+  const health = new SourceHealth({ state, now: () => now });
+  health.ok("codex");
+  health.ok("github");
+  health.ok("models");
+  now += 2 * MIN;
+  health.paused("github", FRESHNESS_REASONS.GITHUB_QUOTA, { detail: "GraphQL budget used up", nextRetryAt: new Date(now + 20 * MIN).toISOString() });
+  health.paused("models", FRESHNESS_REASONS.MODEL_BUDGET, { nextRetryAt: new Date(now + 600 * MIN).toISOString() });
+  health.offline("paseo-host:srv_b", { detail: "mac-mini: host status offline" });
+  health.error("claude", { detail: "Paseo request timed out" });
+  health.ok("codex");
+  const fresh = buildFreshness(state, { now, lastTickAt: new Date(now).toISOString(), scanIntervalMs: MIN });
+  const by = Object.fromEntries(fresh.sources.map((s) => [s.id, s]));
+  assert.equal(by.github.reason, "github-quota");
+  assert.equal(by.models.reason, "model-budget");
+  assert.equal(by["paseo-host:srv_b"].reason, "host-offline");
+  assert.equal(by.claude.reason, "source-error");
+  assert.equal(by.codex.status, "live");
+  assert.equal(by.supervisor.status, "live");
+  assert.equal(new Set(fresh.banner.lines).size, 4);
+  assert.deepEqual(fresh.banner.reasons.sort(), ["github-quota", "host-offline", "model-budget", "source-error"]);
+  assert.match(fresh.banner.lines.find((l) => /Paseo host/.test(l)), /offline/);
+  // Old evidence is not live: with no scan for a while, every source reads stale.
+  const later = buildFreshness(state, { now: now + 30 * MIN, lastTickAt: new Date(now).toISOString(), scanIntervalMs: MIN });
+  assert.equal(later.status, "stale");
+  assert.equal(later.sources.find((s) => s.id === "codex").status, "stale");
+  // The main re-ages a mirrored view and names an unreachable fleet computer.
+  const aged = ageFreshness(fresh, { now: now + 30 * MIN, unreachable: "Fleet computer unreachable" });
+  assert.equal(aged.sources.find((s) => s.id === "fleet-computer").status, "offline");
+  assert.equal(aged.sources.find((s) => s.id === "codex").status, "stale");
+  // A merge card on paused evidence says so; other cards are untouched.
+  const evidence = prEvidence(fresh);
+  assert.equal(markCardEvidence({ kind: "merge_ready", kindLabel: "PR Ready", prRef: REF }, evidence).readyLive, false);
+  assert.equal(markCardEvidence({ kind: "blocker", kindLabel: "Owner blocker", prRef: REF }, evidence).readyLive, undefined);
+});
+
+test("supervisor marks an offline Paseo host and forgets it once it answers again", async (t) => {
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW });
+  supervisor.config.paseo = { enabled: true };
+  supervisor.noteSourceHealth({ paseoOnly: false, storageOn: false, sourceErrors: {}, unknownPrefixes: ["paseo:srv_b."], offlineHosts: [{ serverId: "srv_b", label: "mac-mini", status: "offline" }], at: NOW });
+  let fresh = supervisor.getState().freshness;
+  const host = fresh.sources.find((s) => s.id === "paseo-host:srv_b");
+  assert.equal(host.reason, FRESHNESS_REASONS.HOST_OFFLINE);
+  assert.match(host.detail, /mac-mini/);
+  assert.equal(fresh.sources.find((s) => s.id === "paseo").status, "live", "the local Paseo source stays live");
+  supervisor.noteSourceHealth({ paseoOnly: false, storageOn: false, sourceErrors: {}, unknownPrefixes: [], at: NOW + MIN });
+  fresh = supervisor.getState().freshness;
+  assert.equal(fresh.sources.some((s) => s.id === "paseo-host:srv_b"), false);
+});
+
+test("the Decisions gate keys an unread PR on its last good read: a GitHub pause costs no call", async () => {
+  let fetches = 0;
+  const fetchImpl = async () => {
+    fetches += 1;
+    return { ok: true, json: async () => ({ answers: [{ name: "c0_keep_alive", probability: 0.1 }, { name: "c0_needs_owner", probability: 0.1 }], usage: { input_tokens: 300 }, model: "gpt-6-luna" }) };
+  };
+  const metered = [];
+  const gate = createDecisionsKeepAliveGate({ config: { decisions: { enabled: true, apiKey: "sk-test-xxxxxxxxxxxxxxxxxxxx" } }, fetchImpl, now: () => NOW, meter: (r) => metered.push(r) });
+  const thread = makeThread();
+  const decision = { playbook: "idle-report", message: "Status?" };
+  const pr = readyPr();
+  await gate.evaluateBatch([{ thread, decision, pr, classified: { state: "idle-no-pr" } }], { started: NOW });
+  assert.equal(fetches, 1);
+  const again = await gate.evaluateBatch([{ thread, decision, pr: null, keyPr: pr, classified: { state: "idle-no-pr" } }], { started: NOW + MIN });
+  assert.equal(fetches, 1, "same evidence, no second call");
+  assert.equal(again.get(thread.key).cached, true);
+  assert.deepEqual(metered.map((r) => r.skipped ?? "call"), ["call", "cached"]);
+  assert.equal(metered[0].inputTokens, 300);
+  assert.equal(metered[0].model, "gpt-6-luna");
+});
+
+test("GitHub calls are metered as API quota: points, holds and shared reads, never model spend", async () => {
+  let now = NOW;
+  const throttle = new GithubThrottle({ now: () => now });
+  const records = [];
+  throttle.meter = (r) => records.push(r);
+  const run = async () => ({ code: 0, stdout: JSON.stringify({ data: { rateLimit: { cost: 3, remaining: 4000, resetAt: new Date(now + 30 * MIN).toISOString() } } }), stderr: "" });
+  await Promise.all([throttledGh(run, "gh", ["api", "graphql", "-f", "query=x"], {}, { throttle }), throttledGh(run, "gh", ["api", "graphql", "-f", "query=x"], {}, { throttle })]);
+  throttle.enter("primary", { resetAt: new Date(now + 30 * MIN).toISOString(), remaining: 0 });
+  await throttledGh(run, "gh", ["api", "graphql", "-f", "query=y"], {}, { throttle });
+  const meter = new UsageMeter({ now: () => now });
+  for (const r of records) meter.api("github", r);
+  const summary = meter.summary();
+  assert.equal(summary.today.apis.github.calls, 1);
+  assert.equal(summary.today.apis.github.points, 3);
+  assert.equal(summary.today.apis.github.coalesced, 1);
+  assert.equal(summary.today.apis.github.held, 1);
+  assert.equal(summary.totals.modelCalls, 0);
+});

@@ -156,10 +156,15 @@ enum SupervisorFormat {
         return scanned + (autoScan ? " · Auto-scan on" : " · Auto-scan off")
     }
 
-    // At most one warning line: a failed last scan outranks sources that
-    // could not be read, since it means nothing on screen is current.
+    // At most one warning: a failed last scan outranks sources that could
+    // not be read, since it means nothing on screen is current. Next, the
+    // hub's freshness banner: which sources are paused, offline or failing,
+    // why, their last good check and next try (at most three lines).
     static func warning(_ state: FleetState) -> String? {
         if let error = state.lastErrorText { return "Last scan failed: \(error)" }
+        if let banner = state.freshness?.banner {
+            return ([banner.headline] + banner.lines.prefix(3)).joined(separator: "\n")
+        }
         let failed = (state.snapshot?.sourceErrorTexts.keys).map(Array.init) ?? []
         guard !failed.isEmpty else { return nil }
         return "Couldn't read " + failed.sorted().joined(separator: ", ") + " on the last scan."

@@ -344,7 +344,9 @@ test("review config: on with the supervisor, off with OPENAGI_FLEET_REVIEW=0, mo
   assert.equal(resolveFleetConfig({}, { home: "/h" }).review.enabled, false);
   const on = resolveFleetConfig({ OPENAGI_FLEET_SUPERVISOR: "1" }, { home: "/h" }).review;
   // provider and model null: codex-lb's gpt-6-luna when configured, else Claude (createReviewRunner).
-  assert.deepEqual(on, { enabled: true, provider: null, model: null, intervalMs: 30 * MIN, timeoutMs: 360_000, codexTimeoutMs: 180_000 });
+  // recheckUnchanged off: an unchanged question is not re-reviewed on a timer.
+  assert.deepEqual(on, { enabled: true, provider: null, model: null, intervalMs: 30 * MIN, recheckUnchanged: false, timeoutMs: 360_000, codexTimeoutMs: 180_000 });
+  assert.equal(resolveFleetConfig({ OPENAGI_FLEET_SUPERVISOR: "1", OPENAGI_FLEET_REVIEW_RECHECK: "1" }, { home: "/h" }).review.recheckUnchanged, true);
   assert.equal(resolveFleetConfig({ OPENAGI_FLEET_SUPERVISOR: "1", OPENAGI_FLEET_REVIEW_PROVIDER: " Claude " }, { home: "/h" }).review.provider, "claude");
   assert.equal(resolveFleetConfig({ OPENAGI_FLEET_SUPERVISOR: "1", OPENAGI_FLEET_REVIEW_PROVIDER: "codex" }, { home: "/h" }).review.provider, "codex");
   assert.equal(resolveFleetConfig({ OPENAGI_FLEET_SUPERVISOR: "1", OPENAGI_FLEET_REVIEW_PROVIDER: "gemini" }, { home: "/h" }).review.provider, null);

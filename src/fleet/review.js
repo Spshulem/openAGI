@@ -144,7 +144,7 @@ export function questionKeys(question) {
   return question?.threadKey ? [question.threadKey] : [];
 }
 
-function questionPrRefs(question, threads) {
+export function questionPrRefs(question, threads) {
   const refs = [question?.prRef, ...questionKeys(question).map((key) => threads?.get?.(key)?.prRefs?.[0])];
   return [...new Set(refs.filter((ref) => parsePrRef(ref)))];
 }

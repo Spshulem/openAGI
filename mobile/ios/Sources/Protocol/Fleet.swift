@@ -90,6 +90,53 @@ public struct FleetActivityEvent: Decodable, Sendable, Equatable, Identifiable {
     }
 }
 
+// How current each Supervisor source is (src/fleet/freshness.js). Only the
+// banner is shown: one headline and one line per source that is not live,
+// each naming its own reason (GitHub quota, model budget, offline host,
+// read error), its last good check and its next try.
+public struct SupervisorFreshness: Decodable, Sendable, Equatable {
+    public struct Banner: Decodable, Sendable, Equatable {
+        public var tone: String
+        public var headline: String
+        public var lines: [String]
+        public var reasons: [String]
+
+        public init(tone: String = "notice", headline: String, lines: [String] = [], reasons: [String] = []) {
+            self.tone = tone
+            self.headline = headline
+            self.lines = lines
+            self.reasons = reasons
+        }
+
+        private enum CodingKeys: String, CodingKey { case tone, headline, lines, reasons }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            tone = c.lenient(String.self, .tone) ?? "notice"
+            headline = c.lenient(String.self, .headline) ?? ""
+            lines = c.lenient([String].self, .lines) ?? []
+            reasons = c.lenient([String].self, .reasons) ?? []
+        }
+    }
+
+    /// "live", "degraded" or "stale".
+    public var status: String
+    public var banner: Banner?
+
+    public init(status: String = "live", banner: Banner? = nil) {
+        self.status = status
+        self.banner = banner
+    }
+
+    private enum CodingKeys: String, CodingKey { case status, banner }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        status = c.lenient(String.self, .status) ?? "live"
+        banner = c.lenient(Banner.self, .banner).flatMap { $0.headline.isEmpty ? nil : $0 }
+    }
+}
+
 public struct FleetState: Decodable, Sendable, Equatable {
     public var mode: String?
     public var enabled: Bool
@@ -106,6 +153,8 @@ public struct FleetState: Decodable, Sendable, Equatable {
     public var autonomy: SupervisorAutonomy?
     public var activeSummary: SupervisorActiveSummary?
     public var catchUpSummary: String?
+    /// Nil from a hub before it.
+    public var freshness: SupervisorFreshness?
 
     public var lastErrorText: String? { lastError?.fleetText }
 
@@ -116,7 +165,7 @@ public struct FleetState: Decodable, Sendable, Equatable {
                 cards: [SupervisorCard] = [], activityEvents: [FleetActivityEvent] = [],
                 preferences: SupervisorPreferences? = nil,
                 autonomy: SupervisorAutonomy? = nil, activeSummary: SupervisorActiveSummary? = nil,
-                catchUpSummary: String? = nil) {
+                catchUpSummary: String? = nil, freshness: SupervisorFreshness? = nil) {
         self.mode = mode
         self.enabled = enabled
         self.running = running
@@ -132,11 +181,12 @@ public struct FleetState: Decodable, Sendable, Equatable {
         self.autonomy = autonomy
         self.activeSummary = activeSummary
         self.catchUpSummary = catchUpSummary
+        self.freshness = freshness
     }
 
     private enum CodingKeys: String, CodingKey {
         case mode, enabled, running, lastTickAt, nextTickAt, lastError, snapshot, questions, actions
-        case cards, activityEvents, preferences, autonomy, activeSummary, catchUpSummary
+        case cards, activityEvents, preferences, autonomy, activeSummary, catchUpSummary, freshness
     }
 
     public init(from decoder: Decoder) throws {
@@ -156,6 +206,7 @@ public struct FleetState: Decodable, Sendable, Equatable {
         autonomy = c.lenient(SupervisorAutonomy.self, .autonomy)
         activeSummary = c.lenient(SupervisorActiveSummary.self, .activeSummary)
         catchUpSummary = c.lenient(String.self, .catchUpSummary)
+        freshness = c.lenient(SupervisorFreshness.self, .freshness)
     }
 }
 
