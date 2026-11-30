@@ -11,6 +11,8 @@ import { FleetStore } from "../src/fleet/store.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { createFleetCapability } from "../src/fleet/remote.js";
+import { createNotifier } from "../src/fleet/notify.js";
+import { resolveFleetConfig } from "../src/fleet/contracts.js";
 import { createDurableRuntime } from "../src/abi-runtime.js";
 import { registerFleetTools, fleetStatus } from "../src/fleet/tools.js";
 import { ToolRegistry } from "../src/tool-registry.js";
@@ -537,4 +539,85 @@ test("Phase B.6: remote fleet_status sync fallback, exclude informational comple
   assert.equal(rec2.surfaced.length, 1);
   assert.equal(notified.length, 1);
   assert.equal(notified[0].threadKey, "paseo:s1.orphan");
+
+  // 5. Open informational completed ("Got it") receipt does NOT suppress orphan recovery;
+  //    knownRows preserves waiting-ci for deferred sessions;
+  //    followupReminderHours fires strictly once per open question after the configured interval.
+  const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-phase-b-p7-"));
+  t.after(() => fs.rmSync(dir3, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir3, ".claude", "buzz"), { recursive: true });
+  fs.writeFileSync(path.join(dir3, ".claude", "buzz", "endpoint"), "https://ping.buzzkit.dev/test-ep\n", { mode: 0o600 });
+  // Use midday local time so quiet hours (22:00–08:00) never depend on runner timezone
+  let clock = new Date(2026, 10, 30, 12, 0, 0).getTime();
+  const pushes = [];
+  const sup3 = new FleetSupervisor({
+    dataDir: dir3,
+    now: () => clock,
+    config: resolveFleetConfig({ paseo: { enabled: false } }, { home: dir3, push: "buzzkit" })
+  });
+  const realNotifier = createNotifier({
+    config: sup3.config,
+    store: sup3.store,
+    now: () => new Date(clock),
+    fetchImpl: async (_url, init) => {
+      pushes.push(JSON.parse(init.body));
+      return { ok: true, status: 200 };
+    }
+  });
+  sup3.notifier.notifyQuestion = realNotifier.notifyQuestion;
+  sup3.updatePreferences({ followupReminderHours: 2, cadence: "balanced" });
+  sup3.store.recordSnapshot({
+    at: new Date(clock).toISOString(),
+    threads: [{
+      key: "paseo:s1.after-completed",
+      title: "Session that asked after completion",
+      repo: "Spshulem/openAGI",
+      state: "needs-human",
+      lastAgentAt: new Date(clock - 5 * 60_000).toISOString(),
+      lastAgentText: "Ready for follow-up deploy?"
+    }]
+  });
+  // Existing informational completion receipt on the same thread
+  sup3.store.upsertQuestion({
+    dedupeKey: "completed:paseo:s1.after-completed:1",
+    kind: "completed",
+    threadKey: "paseo:s1.after-completed",
+    title: "Earlier step finished",
+    body: "Completed step 1.",
+    options: ["Got it"]
+  });
+  // Cached classified waiting-ci row for a deferred thread in lastThreads
+  sup3.knownRows.set("paseo:s1.ci-deferred", {
+    key: "paseo:s1.ci-deferred",
+    title: "CI waiting PR",
+    repo: "buildbetter-app/bb-recorder",
+    state: "waiting-ci",
+    lastActivityAt: new Date(clock).toISOString()
+  });
+  sup3.lastThreads = new Map([
+    ["paseo:s1.after-completed", { key: "paseo:s1.after-completed", repo: "Spshulem/openAGI", agentStatus: "idle" }],
+    ["paseo:s1.ci-deferred", { key: "paseo:s1.ci-deferred", repo: "buildbetter-app/bb-recorder", agentStatus: "idle" }]
+  ]);
+  const pWithCi = sup3.getPortfolio();
+  const ciProj = pWithCi.projects.find((p) => p.id === "bb-recorder");
+  assert.equal(ciProj?.counts?.waitingCi, 1, "knownRows waiting-ci classification must be preserved for deferred sessions");
+
+  // Orphan recovery runs despite the open informational completed receipt
+  const rec3 = await sup3.reconcileOrphanedDecisions({ notify: true, now: clock });
+  assert.equal(rec3.surfaced.length, 1, "informational Got it receipt must not suppress orphan recovery");
+  assert.equal(pushes.length, 1, "initial push sent for recovered decision");
+  assert.equal(rec3.reminded.length, 0, "no follow-up reminder before 2h elapses");
+
+  // Advance 3 hours (still daytime: 15:00 local) -> follow-up reminder fires once with 'Follow-up:' prefix
+  clock += 3 * 3_600_000;
+  const rec4 = await sup3.reconcileOrphanedDecisions({ notify: true, now: clock });
+  assert.equal(rec4.reminded.length, 1, "follow-up reminder fires after followupReminderHours");
+  assert.equal(pushes.length, 2);
+  assert.match(pushes[1].title, /^Follow-up:/);
+
+  // Advance another 3 hours (18:00 local) -> strictly once per question, NEVER repeats
+  clock += 3 * 3_600_000;
+  const rec5 = await sup3.reconcileOrphanedDecisions({ notify: true, now: clock });
+  assert.equal(rec5.reminded.length, 0, "follow-up reminder must never fire more than once per question");
+  assert.equal(pushes.length, 2);
 });

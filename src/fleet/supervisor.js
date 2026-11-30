@@ -4506,6 +4506,11 @@ export class FleetSupervisor {
     if (discovered instanceof Map) {
       for (const [key, t] of discovered.entries()) {
         if (!key || byKey.has(key) || t?.archived || t?.excluded) continue;
+        const cachedRow = this.knownRows?.get?.(key) ?? null;
+        if (cachedRow && !cachedRow.excluded) {
+          byKey.set(key, cachedRow);
+          continue;
+        }
         const derivedState = t.agentStatus === "running"
           ? "running"
           : (t.agentStatus === "waiting" || t.agentStatus === "needs-human" ? "needs-human" : "idle");
@@ -4546,17 +4551,39 @@ export class FleetSupervisor {
 
   async reconcileOrphanedDecisions({ notify = false, now = this.now() } = {}) {
     const rec = reconcileOrphanedDecisions(this, { now });
-    if (notify && rec?.surfaced?.length) {
+    const reminded = [];
+    if (notify) {
       const notifyPrefs = this.store?.preferences?.() ?? {};
-      for (const item of rec.surfaced) {
+      for (const item of rec?.surfaced ?? []) {
         const q = this.store?.question?.(item.questionId);
         if (!q || q.status !== "open" || q.outreachId || q.pushedAt) continue;
         if (isSuppressedByQuietCadence(q, notifyPrefs)) continue;
         if (q.threadKey && this.store?.mutedUntil?.(q.threadKey)) continue;
         try { await this.notifier?.notifyQuestion?.(q); } catch { /* notification is best-effort */ }
       }
+      // Bounded once-per-question follow-up reminder when owner opted into followupReminderHours.
+      const reminderHours = Number(notifyPrefs.followupReminderHours);
+      if (Number.isFinite(reminderHours) && reminderHours > 0) {
+        const reminderMs = reminderHours * 3_600_000;
+        const maxRemindersPerTick = 2;
+        for (const q of this.store?.openQuestions?.() ?? []) {
+          if (reminded.length >= maxRemindersPerTick) break;
+          if (!q || q.status !== "open" || q.followupRemindedAt || !needsOwnerDecision(q)) continue;
+          if (isSuppressedByQuietCadence(q, notifyPrefs)) continue;
+          const keys = Array.isArray(q.threadKeys) && q.threadKeys.length ? q.threadKeys : (q.threadKey ? [q.threadKey] : []);
+          if (keys.length && keys.every((k) => this.store?.mutedUntil?.(k))) continue;
+          const baseMs = Date.parse(String(q.pushedAt ?? q.createdAt ?? ""));
+          if (!Number.isFinite(baseMs) || (now - baseMs) < reminderMs) continue;
+          try {
+            const res = await this.notifier?.notifyQuestion?.(q, { allowPush: true, isFollowupReminder: true });
+            if (res?.pushed) {
+              reminded.push({ questionId: q.id, threadKey: q.threadKey ?? null });
+            }
+          } catch { /* reminder is best-effort */ }
+        }
+      }
     }
-    return rec;
+    return { ...rec, reminded };
   }
 
   getOrganization() {

@@ -329,6 +329,7 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
 
   const openThreadKeys = new Set();
   for (const q of openQuestions) {
+    if (!needsOwnerDecision(q)) continue;
     if (q?.threadKey) openThreadKeys.add(q.threadKey);
     for (const k of q?.threadKeys ?? []) openThreadKeys.add(k);
   }
