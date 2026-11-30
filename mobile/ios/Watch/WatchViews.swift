@@ -255,7 +255,16 @@ struct WatchTalkView: View {
                             .onChanged { _ in
                                 guard !holding else { return }
                                 holding = true
-                                Task { recordingId = await store.startRecording(); if recordingId == nil { holding = false; denied = true } }
+                                let hold = store.beginHold()
+                                Task {
+                                    if let id = await store.startRecording(for: hold) {
+                                        recordingId = id
+                                    } else if holding {
+                                        // Still holding: the microphone was refused.
+                                        holding = false
+                                        denied = true
+                                    }
+                                }
                             }
                             .onEnded { _ in
                                 holding = false

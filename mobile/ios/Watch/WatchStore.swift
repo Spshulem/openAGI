@@ -44,6 +44,7 @@ final class WatchStore: NSObject {
 
     @ObservationIgnored private let defaults = UserDefaults.standard
     @ObservationIgnored private var handedOff: Set<String> = []
+    @ObservationIgnored private var currentHold: UUID?
     @ObservationIgnored private var recorder: AVAudioRecorder?
     @ObservationIgnored private var recordingId: String?
     @ObservationIgnored let isFixture = ProcessInfo.processInfo.arguments.contains("--ui-watch-fixture")
@@ -71,10 +72,13 @@ final class WatchStore: NSObject {
         deliver()
     }
 
+    /// The owner's "Try again": the phone resets its own copy (same key) and
+    /// sends it again; a phone that never got it gets it now.
     func retry(_ id: String) {
         outbox.retry(id)
         handedOff.remove(id)
         save()
+        send(.retry(actionId: id))
         deliver()
     }
 
@@ -88,6 +92,9 @@ final class WatchStore: NSObject {
     /// snapshot nothing is known, so it is not treated as closed.
     func closedElsewhere(_ action: SupervisorDeviceAction) -> Bool {
         guard let snapshot, let cardId = action.target.cardId else { return false }
+        // Cards kept from before the hub became unreachable say nothing
+        // about what was answered since.
+        guard snapshot.hubReachable else { return false }
         guard let card = snapshot.cards.first(where: { $0.id == cardId }) else { return true }
         let itemIds = action.target.itemIds
         guard !itemIds.isEmpty else { return false }
@@ -167,8 +174,20 @@ final class WatchStore: NSObject {
 
     /// Starts recording while the owner holds the button. Returns the
     /// recording's id, or nil when the microphone is not allowed.
-    func startRecording() async -> String? {
-        guard await AVAudioApplication.requestRecordPermission() else { return nil }
+    /// Called the moment the press begins (synchronously, before any await),
+    /// so a release that comes first always wins.
+    func beginHold() -> UUID {
+        let hold = UUID()
+        currentHold = hold
+        return hold
+    }
+
+    /// Starts recording for `hold` unless it has already been released (for
+    /// example while the microphone permission was being asked): no
+    /// recording is ever left running with no release to stop it.
+    func startRecording(for hold: UUID) async -> String? {
+        guard currentHold == hold else { return nil }
+        guard await AVAudioApplication.requestRecordPermission(), currentHold == hold else { return nil }
         do {
             let audio = AVAudioSession.sharedInstance()
             try audio.setCategory(.record, mode: .default)
@@ -194,6 +213,7 @@ final class WatchStore: NSObject {
     /// Released: send the recording to the phone to be turned into text.
     /// Nothing is sent to the Supervisor until the owner confirms the text.
     func stopRecording() {
+        currentHold = nil
         guard let recorder, let id = recordingId else { return }
         recorder.stop()
         self.recorder = nil
@@ -247,6 +267,32 @@ final class WatchStore: NSObject {
     }
 }
 
+extension WatchStore {
+    /// For the log: the report's kind, id and state name, never its text.
+    nonisolated static func logLabel(_ report: SupervisorPhoneReport) -> String {
+        switch report {
+        case let .received(id): return "received \(id)"
+        case let .action(id, state): return "action \(id) \(stateName(state))"
+        case let .transcript(id, _): return "transcript \(id)"
+        case let .transcriptFailed(id, _): return "transcript failed \(id)"
+        }
+    }
+
+    nonisolated static func stateName(_ state: SupervisorActionState) -> String {
+        switch state {
+        case .queued: return "queued"
+        case .withPhone: return "withPhone"
+        case .sending: return "sending"
+        case .delivered: return "delivered"
+        case .accepted: return "accepted"
+        case .held: return "held"
+        case .notSent: return "notSent"
+        case let .failed(_, retryable): return retryable ? "failed(retryable)" : "failed"
+        case .unconfirmed: return "unconfirmed"
+        }
+    }
+}
+
 extension WatchStore: WCSessionDelegate {
     nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
         let snapshot = SupervisorWatchLink.decode(SupervisorWatchSnapshot.self, from: session.receivedApplicationContext)
@@ -274,7 +320,8 @@ extension WatchStore: WCSessionDelegate {
 
     nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
         guard let report = SupervisorWatchLink.decode(SupervisorPhoneReport.self, from: message) else { return }
-        watchLinkLog.notice("report \(String(describing: report), privacy: .public)")
+        // The kind and id only: never transcript or message text.
+        watchLinkLog.notice("report \(Self.logLabel(report), privacy: .public)")
         Task { @MainActor in self.apply(report) }
     }
 

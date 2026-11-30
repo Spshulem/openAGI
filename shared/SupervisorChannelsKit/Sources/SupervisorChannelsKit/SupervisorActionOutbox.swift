@@ -12,6 +12,10 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
         public var state: SupervisorActionState
         public var attempts: Int
         public var updatedAt: Date
+        /// The OpenAGI pairing (server and node) this action was confirmed
+        /// for. It is only ever sent through that pairing: after switching
+        /// to another server it waits, never goes to the wrong Supervisor.
+        public var pairing: String?
         public var id: String { action.id }
     }
 
@@ -27,17 +31,19 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
     /// Adds a confirmed action. The same id twice (a double tap that got past
     /// the UI) is one entry.
     @discardableResult
-    public mutating func enqueue(_ action: SupervisorDeviceAction, now: Date = Date()) -> Bool {
+    public mutating func enqueue(_ action: SupervisorDeviceAction, pairing: String? = nil, now: Date = Date()) -> Bool {
         guard !entries.contains(where: { $0.action.id == action.id }) else { return false }
-        entries.append(Entry(action: action, state: .queued, attempts: 0, updatedAt: now))
+        entries.append(Entry(action: action, state: .queued, attempts: 0, updatedAt: now, pairing: pairing))
         trim()
         return true
     }
 
     /// The next action to send: oldest first, queued or retryable, and not
-    /// over the attempt limit.
-    public func nextToSend() -> Entry? {
+    /// over the attempt limit. With `pairing`, only actions confirmed for that
+    /// pairing (an action from before pairings were recorded has none).
+    public func nextToSend(pairing: String? = nil) -> Entry? {
         entries.first { entry in
+            if let pairing, let own = entry.pairing, own != pairing { return false }
             switch entry.state {
             case .queued, .withPhone: return true
             case .failed(_, let retryable): return retryable && entry.attempts < Self.attemptsMax
@@ -71,6 +77,12 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
             // that will be retried is not final, so the retry still shows.)
             if entry.state.isFinal, !state.isFinal { return }
             if entry.state.hubHasIt, !state.hubHasIt, case .failed = state { return }
+            // Out of automatic tries: it no longer says "will retry"; the
+            // owner can try again (same key).
+            if case let .failed(detail, true) = state, entry.attempts >= Self.attemptsMax {
+                entry.state = .failed("\(detail). Stopped after \(Self.attemptsMax) tries", retryable: false)
+                return
+            }
             entry.state = state
         }
         trim()
@@ -87,10 +99,15 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
         }
     }
 
-    /// The owner chose to try a non-retryable failure again (same key).
-    public mutating func retry(_ id: String, now: Date = Date()) {
+    /// The owner chose to try a failure again (same key). An action with no
+    /// pairing yet (confirmed while unpaired) takes `pairing`.
+    public mutating func retry(_ id: String, pairing: String? = nil, now: Date = Date()) {
         update(id, now: now) { entry in
-            if case .failed = entry.state { entry.state = .queued; entry.attempts = 0 }
+            if case .failed = entry.state {
+                entry.state = .queued
+                entry.attempts = 0
+                if entry.pairing == nil { entry.pairing = pairing }
+            }
         }
     }
 

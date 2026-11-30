@@ -61,19 +61,37 @@ struct WatchNotificationConfirmView: View {
     let pending: SupervisorAnswerAction
     let onClose: () -> Void
     @Environment(WatchStore.self) private var store
+    /// Resolved once and kept for this confirmation's lifetime: a new
+    /// snapshot must not swap in a different action (with another id) under
+    /// a confirmation the owner already sent.
+    @State private var action: SupervisorDeviceAction?
+    @State private var tried = false
 
     var body: some View {
-        if let action = resolved {
-            WatchConfirmView(action: action, onClose: onClose)
-        } else {
-            VStack(spacing: 8) {
-                Text("This decision was already answered or resolved, or the iPhone hasn't shown it to this Watch yet. Nothing was sent.")
-                    .font(.footnote)
-                Button("OK", action: onClose)
+        Group {
+            if let action {
+                WatchConfirmView(action: action, onClose: onClose)
+            } else if tried {
+                VStack(spacing: 8) {
+                    Text("This decision was already answered or resolved, or the iPhone hasn't shown it to this Watch yet. Nothing was sent.")
+                        .font(.footnote)
+                    Button("OK", action: onClose)
+                }
+                .accessibilityIdentifier("watch-notification-nothing-to-send")
+            } else {
+                ProgressView()
             }
-            .accessibilityIdentifier("watch-notification-nothing-to-send")
         }
+        .onAppear(perform: resolveOnce)
+        .onChange(of: store.snapshot?.generatedAt) { resolveOnce() }
     }
+
+    private func resolveOnce() {
+        guard action == nil else { return }
+        action = resolved
+        tried = true
+    }
+
 
     private var resolved: SupervisorDeviceAction? {
         let questionId: String
@@ -85,7 +103,7 @@ struct WatchNotificationConfirmView: View {
         switch pending {
         case let .answer(_, answer):
             if card.hasItems { return nil }
-            if let choice = card.choices.first(where: { $0.label.caseInsensitiveCompare(answer) == .orderedSame || ($0.value ?? "").caseInsensitiveCompare(answer) == .orderedSame }) {
+            if let choice = card.choice(forAnswer: answer) {
                 return card.action(for: choice, origin: .notification)
             }
             return SupervisorDeviceAction(id: SupervisorDeviceAction.newID(prefix: "watch"), kind: .card(op: "answer", value: answer),

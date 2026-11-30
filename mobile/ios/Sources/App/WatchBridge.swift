@@ -19,6 +19,24 @@ final class WatchBridge: NSObject, WCSessionDelegate {
     private var session: WCSession? { WCSession.isSupported() ? WCSession.default : nil }
     private var lastStates: [String: SupervisorActionState] = [:]
     private var refreshTask: Task<Void, Never>?
+    /// Actions that came over the Watch link, whatever their origin (a Watch
+    /// notification's action is `.notification`): their results go back.
+    private var bridgedIDs: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "watch.bridgedActions") ?? [])
+    /// The last cards read from the hub, kept when it can't be read so the
+    /// Watch keeps them (marked unreachable) instead of losing them.
+    private var lastCards: [SupervisorWatchCard] = []
+    private var lastCardsAt: Date?
+
+    private func fromWatch(_ action: SupervisorDeviceAction) -> Bool {
+        action.origin == .watch || bridgedIDs.contains(action.id)
+    }
+
+    private func noteBridged(_ id: String) {
+        guard bridgedIDs.insert(id).inserted else { return }
+        let kept = Set(SupervisorActionCenter.shared.outbox.entries.map(\.id))
+        bridgedIDs = bridgedIDs.filter { kept.contains($0) || $0 == id }
+        UserDefaults.standard.set(Array(bridgedIDs), forKey: "watch.bridgedActions")
+    }
 
     func start() {
         guard let session else { return }
@@ -27,9 +45,9 @@ final class WatchBridge: NSObject, WCSessionDelegate {
         let previous = SupervisorActionCenter.shared.onChange
         SupervisorActionCenter.shared.onChange = { [weak self] action, state in
             previous?(action, state)
-            guard action.origin == .watch else { return }
-            self?.report(.action(actionId: action.id, state: state))
-            if state.isFinal { self?.scheduleSnapshot() }
+            guard let self, self.fromWatch(action) else { return }
+            self.report(.action(actionId: action.id, state: state))
+            if state.isFinal { self.scheduleSnapshot() }
         }
     }
 
@@ -49,15 +67,21 @@ final class WatchBridge: NSObject, WCSessionDelegate {
             phoneLinkLog.notice("no snapshot: activated=\(self.session?.activationState == .activated) paired=\(self.session?.isPaired ?? false) installed=\(self.session?.isWatchAppInstalled ?? false)")
             return
         }
-        var snapshot = SupervisorWatchSnapshot(hubReachable: false, cards: [])
+        // Unreachable hub: the last cards read, with their time, so the Watch
+        // still shows them (as of then) and nothing reads as answered.
+        var snapshot = SupervisorWatchSnapshot(hubReachable: false, cards: lastCards)
+        snapshot.cardsAt = lastCardsAt
         if let client = SupervisorActionCenter.shared.clientFactory() {
             if let state = try? await client.fleetState() {
                 snapshot.hubReachable = true
                 snapshot.cards = SupervisorWatchCards.cards(from: state)
+                lastCards = snapshot.cards
+                lastCardsAt = Date()
+                snapshot.cardsAt = lastCardsAt
             }
             snapshot.catchUp = try? await client.fleetCatchUp()
         }
-        for entry in SupervisorActionCenter.shared.outbox.entries where entry.action.origin == .watch {
+        for entry in SupervisorActionCenter.shared.outbox.entries where fromWatch(entry.action) {
             snapshot.actionStates[entry.id] = entry.state
         }
         do {
@@ -85,13 +109,15 @@ final class WatchBridge: NSObject, WCSessionDelegate {
     }
 
     private func handle(_ command: SupervisorWatchCommand) {
-        phoneLinkLog.notice("command \(String(describing: command), privacy: .public)")
+        // The kind and id only: never message, answer or transcript text.
+        phoneLinkLog.notice("command \(Self.logLabel(command), privacy: .public)")
         // Any contact from the Watch may have woken this app in the
         // background, where a scheduled retry never fires: send what is
         // still queued now (under the same keys, so the hub acts once).
         defer { SupervisorActionCenter.shared.drain() }
         switch command {
         case let .act(action):
+            noteBridged(action.id)
             report(.received(actionId: action.id))
             if let state = SupervisorActionCenter.shared.state(of: action.id) {
                 // Already have it (a resend from the Watch): say where it is.
@@ -111,6 +137,26 @@ final class WatchBridge: NSObject, WCSessionDelegate {
             Task { await sendSnapshot() }
         case .transcribe:
             break // The recording arrives as a file transfer.
+        case let .retry(id):
+            // The owner's "Try again" on the Watch: same action, same key.
+            noteBridged(id)
+            SupervisorActionCenter.shared.retry(id)
+        }
+    }
+
+    static func logLabel(_ command: SupervisorWatchCommand) -> String {
+        switch command {
+        case let .act(action):
+            switch action.kind {
+            case .card: return "act card \(action.id)"
+            case .items: return "act items \(action.id)"
+            case .chat: return "act chat \(action.id)"
+            }
+        case let .transcribe(id): return "transcribe \(id)"
+        case .catchUpSeen: return "catch-up seen"
+        case let .openOnPhone(cardId): return "open on phone \(cardId)"
+        case .refresh: return "refresh"
+        case let .retry(id): return "retry \(id)"
         }
     }
 

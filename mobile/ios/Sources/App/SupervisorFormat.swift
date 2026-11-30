@@ -444,13 +444,18 @@ enum SupervisorFormat {
     }
 
     static func cardActNote(_ result: FleetCardActResult) -> Note {
-        // A merge the hub halted (ok false, not ambiguous) did not merge.
+        // A halted merge: "Nothing was merged" only when the hub's halt class
+        // proves it (policy, refused, transient). "unknown" (GitHub could not
+        // confirm, or saw it merged at another head) may have merged: the
+        // hub's own words, with no such claim.
         if mergeOps.contains(result.kind ?? ""), !result.ok, result.outcome != "ambiguous", result.status != "unconfirmed" {
-            let base = nonBlank(result.message) ?? "Merge halted safely. Check the PR."
-            let text = base.range(of: "nothing was merged", options: .caseInsensitive) == nil
-                ? base + (base.hasSuffix(".") ? "" : ".") + " Nothing was merged."
-                : base
-            return Note(text: text, isAlert: true)
+            let base = nonBlank(result.message) ?? "Merge halted. Check the PR on GitHub."
+            let proven = ["policy", "refused", "transient"].contains(result.haltClass ?? "")
+            guard proven, base.range(of: "nothing was merged", options: .caseInsensitive) == nil,
+                  !base.lowercased().hasPrefix("not merged") else {
+                return Note(text: base, isAlert: true)
+            }
+            return Note(text: base + (base.hasSuffix(".") ? "" : ".") + " Nothing was merged.", isAlert: true)
         }
         // Still running on the hub when it answered (or cut off by a hub
         // restart): its own words, which say it is not resent.

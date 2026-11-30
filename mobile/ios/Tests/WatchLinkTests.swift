@@ -91,6 +91,16 @@ final class WatchLinkTests: XCTestCase {
         XCTAssertTrue(watch.items.isEmpty)
     }
 
+    func testAnswersDifferingOnlyInCaseBothReachTheWatch() {
+        let card = SupervisorCard(id: "fq_branch", kind: "decision", headline: "Which branch?",
+                                  primaryAction: SupervisorCardAction(op: "answer", label: "delete Feature", value: "delete Feature"),
+                                  secondaryAction: SupervisorCardAction(op: "answer", label: "delete feature", value: "delete feature"),
+                                  extraActions: [])
+        let watch = SupervisorWatchCards.card(card)
+        XCTAssertTrue(watch.choices.contains { $0.value == "delete Feature" })
+        XCTAssertTrue(watch.choices.contains { $0.value == "delete feature" })
+    }
+
     @MainActor
     func testACardActionGoesOutOnceWithItsKeyAndExpectedDecision() async throws {
         stub(status: 200, body: #"{"result":{"ok":true,"kind":"answer","status":"sent","delivery":{"status":"sent"}}}"#)
@@ -158,6 +168,35 @@ final class WatchLinkTests: XCTestCase {
         XCTAssertEqual(body["text"] as? String, "What does that unblock?")
         XCTAssertEqual(body["requestId"] as? String, "watch-act-0f1e2d3c")
         XCTAssertEqual(SupervisorActionCenter.turnID("watch-act-a.b:c"), "watch-act-a-b-c")
+    }
+
+    @MainActor
+    func testAQueuedActionNeverGoesThroughAnotherPairing() async throws {
+        StubProtocol.failure = URLError(.notConnectedToInternet)
+        StubProtocol.handler = { request in
+            Self.requests.append(request)
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let center = center()
+        let action = SupervisorDeviceAction(kind: .chat(text: "Synthetic: pause the docs deploy"),
+                                            target: SupervisorActionTarget(headline: "Supervisor chat"),
+                                            label: "Send", origin: .watch)
+        center.submit(action)
+        _ = try await settle(center, action.id)
+        // The owner pairs this iPhone with another OpenAGI.
+        StubProtocol.failure = nil
+        stub(status: 200, body: #"{"ok":true}"#)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubProtocol.self]
+        let other = DaemonClient(server: URL(string: "http://other-host.tail1234.ts.net:43210")!, nodeID: "mobile:other",
+                                 token: String(repeating: "o", count: 43), session: URLSession(configuration: config))
+        center.clientFactory = { other }
+        let before = Self.requests.count
+        center.drain()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(Self.requests.dropFirst(before).allSatisfy { $0.url?.host != "other-host.tail1234.ts.net" },
+                      "a message confirmed for one OpenAGI is never sent to another")
+        if case .failed(_, true) = center.state(of: action.id) {} else { XCTFail("it waits: \(String(describing: center.state(of: action.id)))") }
     }
 
     @MainActor

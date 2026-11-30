@@ -28,6 +28,9 @@ public struct SupervisorWatchSnapshot: Codable, Equatable, Sendable {
     /// The phone reached the hub for this snapshot.
     public var hubReachable: Bool
     public var cards: [SupervisorWatchCard]
+    /// When `cards` were read from the hub. With `hubReachable` false these
+    /// are the last ones read: shown as of then, never taken as answered.
+    public var cardsAt: Date?
     public var catchUp: SupervisorCatchUp?
     /// The phone's last word on Watch actions, so a Watch that missed a
     /// report still learns how each one ended.
@@ -119,6 +122,15 @@ public struct SupervisorWatchCard: Codable, Equatable, Sendable, Identifiable {
     /// approve-all.
     public var hasItems: Bool { items.count >= 2 }
 
+    /// The choice a notification's answer names: the exact value, then the
+    /// exact label; ignoring case only when that names a single choice (two
+    /// answers may differ only in case and mean different things).
+    public func choice(forAnswer answer: String) -> Choice? {
+        if let exact = choices.first(where: { $0.value == answer }) ?? choices.first(where: { $0.label == answer }) { return exact }
+        let loose = choices.filter { $0.label.caseInsensitiveCompare(answer) == .orderedSame || ($0.value ?? "").caseInsensitiveCompare(answer) == .orderedSame }
+        return loose.count == 1 ? loose[0] : nil
+    }
+
     public func target(itemIds: [String] = []) -> SupervisorActionTarget {
         SupervisorActionTarget(cardId: id, revision: revision, headline: headline, prRef: prRef, headSha: headSha,
                                itemIds: itemIds, recipient: recipient)
@@ -156,6 +168,8 @@ public enum SupervisorWatchCommand: Codable, Equatable, Sendable {
     case openOnPhone(cardId: String)
     /// Send a fresh snapshot.
     case refresh
+    /// The owner chose "Try again" on the Watch for this action (same key).
+    case retry(actionId: String)
 }
 
 /// Phone → Watch.

@@ -1843,6 +1843,9 @@ public struct FleetCardActResult: Decodable, Sendable, Equatable {
     public var items: [SupervisorQuestionItem]
     // An answer's or reply's outcome (see FleetDelivery.outcome).
     public var outcome: String?
+    /// A halted merge: "policy", "refused" or "transient" (it did not merge),
+    /// or "unknown" (GitHub could not confirm; it may have merged).
+    public var haltClass: String?
 
     public init(ok: Bool = false, status: String? = nil, reason: String? = nil, message: String? = nil,
                 delivery: FleetDelivery? = nil, state: FleetState? = nil, kind: String? = nil,
@@ -1862,7 +1865,7 @@ public struct FleetCardActResult: Decodable, Sendable, Equatable {
         "halted", "merge_blocked", "ci_failed", "sha_changed", "not_mergeable", "blocked", "failed", "closed"
     ]
 
-    private enum CodingKeys: String, CodingKey { case result, ok, status, reason, detail, message, delivery, state, kind, items, outcome }
+    private enum CodingKeys: String, CodingKey { case result, ok, status, reason, detail, message, delivery, state, kind, items, outcome, haltClass }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1882,6 +1885,7 @@ public struct FleetCardActResult: Decodable, Sendable, Equatable {
         items = (innerItems.isEmpty ? c.lenientList(SupervisorQuestionItem.self, .items) : innerItems)
             .filter { !$0.itemId.isEmpty }
         outcome = inner?.lenient(String.self, .outcome) ?? c.lenient(String.self, .outcome) ?? delivery?.outcome
+        haltClass = inner?.lenient(String.self, .haltClass) ?? c.lenient(String.self, .haltClass)
         ok = decodedOk ?? !(decodedStatus.map { Self.failureStatuses.contains($0) } ?? false)
     }
 }

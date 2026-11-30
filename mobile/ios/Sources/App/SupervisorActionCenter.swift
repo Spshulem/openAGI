@@ -62,24 +62,39 @@ final class SupervisorActionCenter {
     /// the same action (same id) is already queued.
     @discardableResult
     func submit(_ action: SupervisorDeviceAction) -> Bool {
-        let added = outbox.enqueue(action)
+        // Bound to the pairing it was confirmed under: after switching to
+        // another server (or the on-phone agent) it waits and is never sent
+        // to the wrong Supervisor.
+        let pairing = clientFactory()?.pairingID
+        let added = outbox.enqueue(action, pairing: pairing)
         save()
-        if added { onChange?(action, .queued) }
+        if added {
+            onChange?(action, .queued)
+            if pairing == nil {
+                // Not paired: nothing can send it. The owner can try again
+                // once paired (that retry sends it through that pairing).
+                report(action, .failed("this iPhone is not paired with OpenAGI", retryable: false))
+            }
+        }
         drain()
         return added
     }
 
     func state(of id: String) -> SupervisorActionState? { outbox.entry(id)?.state }
 
+    /// The owner's "Try again" (same key). An action that never had a
+    /// pairing (confirmed while unpaired) is bound to the current one now.
     func retry(_ id: String) {
-        outbox.retry(id)
+        outbox.retry(id, pairing: clientFactory()?.pairingID)
         save()
+        if let entry = outbox.entry(id) { onChange?(entry.action, entry.state) }
         drain()
     }
 
-    /// Sends queued actions one at a time, oldest first.
+    /// Sends queued actions one at a time, oldest first, each only through
+    /// the pairing it was confirmed for.
     func drain() {
-        guard !draining, outbox.nextToSend() != nil else { return }
+        guard !draining, let client = clientFactory(), outbox.nextToSend(pairing: client.pairingID) != nil else { return }
         draining = true
         sendTime.begin(onExpire: {})
         Task { @MainActor in
@@ -87,12 +102,7 @@ final class SupervisorActionCenter {
                 draining = false
                 sendTime.end()
             }
-            while let entry = outbox.nextToSend() {
-                guard let client = clientFactory() else {
-                    // Unpaired: nothing can send it; it stays queued.
-                    report(entry.action, .failed("this iPhone is not paired with OpenAGI", retryable: true))
-                    break
-                }
+            while let entry = outbox.nextToSend(pairing: client.pairingID) {
                 outbox.markSending(entry.id)
                 save()
                 onChange?(entry.action, .sending)
@@ -177,8 +187,11 @@ enum SupervisorWatchCards {
                 .filter { !excludedOps.contains($0.op.lowercased()) && !$0.label.localizedCaseInsensitiveContains("admin") }
                 .map { .init(label: $0.label, op: $0.op, value: $0.value, destructive: $0.destructive) }
         }
+        // One of each exact label. Case counts: answers that differ only in
+        // case ("delete Feature", "delete feature") can mean different
+        // branches, so both stay.
         var seen = Set<String>()
-        choices = choices.filter { seen.insert($0.label.lowercased()).inserted }
+        choices = choices.filter { seen.insert($0.label).inserted }
         let items = card.questionItems.count >= 2 ? card.questionItems.map { item in
             SupervisorWatchCard.Item(itemId: item.itemId, question: item.question, choices: item.choices,
                                      recommendation: item.recommendation, status: item.state.status)

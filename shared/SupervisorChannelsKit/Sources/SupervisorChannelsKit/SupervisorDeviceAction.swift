@@ -176,21 +176,28 @@ public enum SupervisorActionResult {
         let error = (body?["error"] as? String).flatMap(nonBlank)
         switch httpStatus {
         case 200..<300:
-            let result = body?["result"] as? [String: Any]
-            let delivery = result?["delivery"] as? [String: Any]
-            let status = (delivery?["status"] as? String) ?? (result?["status"] as? String)
-            let outcome = (result?["outcome"] as? String) ?? (delivery?["outcome"] as? String)
-            let detail = ((delivery?["detail"] as? String) ?? (result?["detail"] as? String)).flatMap(nonBlank) ?? ""
-            if delivery?["permissionRequired"] as? Bool == true || result?["permissionRequired"] as? Bool == true {
-                return .held("Held: waiting on a permission prompt in the agent's chat. It goes out by itself once that is answered.")
+            // A reply that does not say what happened (empty, HTML, no
+            // `result`) proves nothing either way: unconfirmed, never "Sent".
+            guard let result = body?["result"] as? [String: Any] else {
+                return .unconfirmed("OpenAGI answered, but the reply didn't say what happened. It may have gone through: check before sending it again.")
             }
-            // May have gone through (a merge the hub could not confirm, a
-            // send cut off by a hub restart): never "failed", never resent.
-            if outcome == "ambiguous" {
+            let delivery = result["delivery"] as? [String: Any]
+            let status = (delivery?["status"] as? String) ?? (result["status"] as? String)
+            let outcome = (result["outcome"] as? String) ?? (delivery?["outcome"] as? String)
+            let detail = ((delivery?["detail"] as? String) ?? (result["detail"] as? String)).flatMap(nonBlank) ?? ""
+            // May have gone through (a send cut off by a hub restart, a merge
+            // the hub could not confirm or saw at another head): never
+            // "failed", never resent.
+            if outcome == "ambiguous" || result["haltClass"] as? String == "unknown" {
                 return .unconfirmed(detail.isEmpty ? "" : "Not confirmed: \(detail)")
             }
-            if result?["ok"] as? Bool == false || status == "blocked" || outcome == "refused" {
+            // Refused or blocked before a permission hold is believed: the
+            // hub may report both when it could not queue the message.
+            if result["ok"] as? Bool == false || status == "blocked" || outcome == "refused" {
                 return .failed(detail.isEmpty ? "the hub refused it" : detail, retryable: false)
+            }
+            if delivery?["permissionRequired"] as? Bool == true || result["permissionRequired"] as? Bool == true {
+                return .held("Held: waiting on a permission prompt in the agent's chat. It goes out by itself once that is answered.")
             }
             switch outcome ?? status {
             case "queued": return .accepted(detail.isEmpty ? "" : "Sent. \(detail)")

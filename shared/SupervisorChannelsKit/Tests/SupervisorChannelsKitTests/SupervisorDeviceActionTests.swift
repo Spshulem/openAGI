@@ -118,6 +118,70 @@ final class SupervisorDeviceActionTests: XCTestCase {
         XCTAssertFalse(outbox.entry(action.id)!.state.hubHasIt)
     }
 
+    func testRepliesThatProveNothingAreNeverSent() {
+        // No result envelope: unconfirmed, never "Sent."
+        for body: [String: Any]? in [nil, [:], ["ok": true]] {
+            guard case .unconfirmed = SupervisorActionResult.state(httpStatus: 200, body: body) else {
+                return XCTFail("a reply without a result must be unconfirmed: \(String(describing: body))")
+            }
+        }
+        // A merge the hub could not confirm (or saw at another head) may have
+        // happened: unconfirmed, not refused.
+        let unconfirmedMerge = SupervisorActionResult.state(httpStatus: 200, body: ["result": [
+            "ok": false, "kind": "merge", "status": "halted", "reason": "merge_unconfirmed", "haltClass": "unknown",
+            "detail": "fixture/repo#12 may have merged: check it on GitHub before trying again."]])
+        guard case .unconfirmed = unconfirmedMerge else { return XCTFail("\(unconfirmedMerge)") }
+        // A policy halt is a refusal (nothing merged).
+        let blocked = SupervisorActionResult.state(httpStatus: 200, body: ["result": [
+            "ok": false, "kind": "merge", "status": "halted", "reason": "blocked", "haltClass": "policy", "detail": "Not merged: blocked."]])
+        XCTAssertEqual(blocked, .failed("Not merged: blocked.", retryable: false))
+        // The hub could not queue the message behind a permission prompt:
+        // a failure, not "held".
+        let notQueued = SupervisorActionResult.state(httpStatus: 200, body: ["result": [
+            "ok": false, "delivery": ["status": "blocked", "permissionRequired": true, "detail": "the queue is full"]]])
+        XCTAssertEqual(notQueued, .failed("the queue is full", retryable: false))
+    }
+
+    func testANotificationAnswerNamesItsExactChoice() {
+        let cased = SupervisorWatchCard(id: "fq_branch", headline: "Which branch?", recipient: "Supervisor", choices: [
+            .init(label: "delete Feature", op: "answer", value: "delete Feature"),
+            .init(label: "delete feature", op: "answer", value: "delete feature"),
+            .init(label: "Keep", op: "answer", value: "Keep")])
+        XCTAssertEqual(cased.choice(forAnswer: "delete feature")?.value, "delete feature")
+        XCTAssertEqual(cased.choice(forAnswer: "delete Feature")?.value, "delete Feature")
+        XCTAssertNil(cased.choice(forAnswer: "DELETE FEATURE"), "ambiguous ignoring case: none, never a guess")
+        XCTAssertEqual(cased.choice(forAnswer: "keep")?.value, "Keep", "case is ignored only when one choice matches")
+    }
+
+    func testOutOfAutomaticTriesItWaitsForTheOwner() {
+        var outbox = SupervisorActionOutbox()
+        let action = card.action(for: card.choices[0], origin: .watch)
+        outbox.enqueue(action)
+        for _ in 0..<SupervisorActionOutbox.attemptsMax {
+            outbox.markSending(action.id)
+            outbox.apply(action.id, state: .failed("no connection to OpenAGI", retryable: true))
+        }
+        guard case let .failed(detail, retryable) = outbox.entry(action.id)!.state else { return XCTFail() }
+        XCTAssertFalse(retryable, "no longer promises a retry")
+        XCTAssertTrue(detail.contains("Stopped after"))
+        XCTAssertNil(outbox.nextToSend())
+        outbox.retry(action.id)
+        XCTAssertEqual(outbox.nextToSend()?.id, action.id, "the owner's Try again sends it again")
+        XCTAssertEqual(outbox.entry(action.id)?.attempts, 0)
+    }
+
+    func testAnActionOnlyGoesThroughThePairingItWasConfirmedFor() {
+        var outbox = SupervisorActionOutbox()
+        let action = card.action(for: card.choices[0], origin: .watch)
+        outbox.enqueue(action, pairing: "https://a.example#mobile:a")
+        XCTAssertNil(outbox.nextToSend(pairing: "https://b.example#mobile:b"), "never through another server")
+        XCTAssertEqual(outbox.nextToSend(pairing: "https://a.example#mobile:a")?.id, action.id)
+        let data = try! XCTUnwrap(outbox.encoded())
+        XCTAssertEqual(SupervisorActionOutbox.decode(data).entry(action.id)?.pairing, "https://a.example#mobile:a")
+        XCTAssertEqual(SupervisorWatchLink.decode(SupervisorWatchCommand.self, from: SupervisorWatchLink.encode(SupervisorWatchCommand.retry(actionId: action.id))),
+                       .retry(actionId: action.id))
+    }
+
     func testALateReportNeverUndoesTheHubsAnswer() {
         var outbox = SupervisorActionOutbox()
         let action = card.action(for: card.choices[0], origin: .watch)

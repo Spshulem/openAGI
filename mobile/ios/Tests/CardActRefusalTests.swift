@@ -92,9 +92,21 @@ final class CardActRefusalTests: XCTestCase {
 
     func testAHaltedMergeSaysNothingWasMerged() throws {
         let halted = try JSONDecoder().decode(FleetCardActResult.self, from: Data(#"""
-        {"result":{"ok":false,"kind":"merge","status":"merge_blocked","detail":"Required review missing"}}
+        {"result":{"ok":false,"kind":"merge","status":"halted","reason":"blocked","haltClass":"policy","detail":"Required review missing"}}
         """#.utf8))
         XCTAssertEqual(SupervisorFormat.cardActNote(halted), .init(text: "Required review missing. Nothing was merged.", isAlert: true))
+        // GitHub could not confirm it (or saw it merged at another head): it
+        // may have merged, so no "nothing was merged".
+        let unconfirmed = try JSONDecoder().decode(FleetCardActResult.self, from: Data(#"""
+        {"result":{"ok":false,"kind":"merge","status":"halted","reason":"merge_unconfirmed","haltClass":"unknown","detail":"fixture/repo#12 may have merged: check it on GitHub before trying again."}}
+        """#.utf8))
+        XCTAssertEqual(SupervisorFormat.cardActNote(unconfirmed),
+                       .init(text: "fixture/repo#12 may have merged: check it on GitHub before trying again.", isAlert: true))
+        // An older hub without a halt class: no claim either way.
+        let legacy = try JSONDecoder().decode(FleetCardActResult.self, from: Data(#"""
+        {"result":{"ok":false,"kind":"merge","status":"merge_blocked","detail":"Required review missing"}}
+        """#.utf8))
+        XCTAssertFalse(SupervisorFormat.cardActNote(legacy).text.contains("Nothing was merged"))
         // Still running when the hub answered: its own words, not "merged".
         let running = try JSONDecoder().decode(FleetCardActResult.self, from: Data(#"""
         {"result":{"ok":false,"kind":"unconfirmed","status":"unconfirmed","outcome":"ambiguous","stillRunning":true,"detail":"OpenAGI is still working on this. It may go through: check the card before sending it again. It is not resent automatically."}}

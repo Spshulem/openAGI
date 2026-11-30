@@ -116,6 +116,11 @@ public actor DaemonClient {
     // attach to a turn, so the chat falls back to "check before resending".
     public private(set) var turnIdsUnsupported = false
 
+    /// Which OpenAGI pairing this client talks to (server and node). A
+    /// queued action is only ever sent through the pairing it was
+    /// confirmed for.
+    public var pairingID: String { "\(server.absoluteString)#\(nodeID)" }
+
     public init(server: URL, nodeID: String, token: String, session: URLSession = .shared) {
         self.server = server
         self.nodeID = nodeID
