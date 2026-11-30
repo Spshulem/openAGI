@@ -64,6 +64,12 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
     /// state is never moved back to a pending one by a late duplicate report.
     public mutating func apply(_ id: String, state: SupervisorActionState, now: Date = Date()) {
         update(id, now: now) { entry in
+            // Reports cross two channels (a message, or a queued user-info
+            // transfer when out of reach) and snapshots, so they can land out
+            // of order: an early "queued" after the hub's "nothing was sent".
+            // A final state is never replaced by a pending one. (A failure
+            // that will be retried is not final, so the retry still shows.)
+            if entry.state.isFinal, !state.isFinal { return }
             if entry.state.hubHasIt, !state.hubHasIt, case .failed = state { return }
             entry.state = state
         }
