@@ -4534,13 +4534,17 @@ export class FleetSupervisor {
       ? { ...snap, threads: [...byKey.values()] }
       : (byKey.size ? { at: null, threads: [...byKey.values()] } : null);
     const openQuestions = this.store?.openQuestions?.() ?? [];
+    const allQuestions = Array.isArray(this.store?.state?.questions) ? this.store.state.questions : openQuestions;
     const activeWorkItems = this.activeWork?.state?.items ?? [];
     const organization = this.store?.organization?.() ?? null;
     const muted = this.store?.state?.muted ?? {};
+    const followupReminderHours = this.store?.preferences?.()?.followupReminderHours ?? null;
     return buildCanonicalPortfolio({
       snapshot: mergedSnapshot,
       openQuestions,
+      allQuestions,
       awaitingReviewIds: this.awaitingReview,
+      followupReminderHours,
       activeWorkItems,
       organization,
       muted,

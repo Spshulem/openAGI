@@ -697,4 +697,34 @@ test("Phase B.6: remote fleet_status sync fallback, exclude informational comple
   assert.equal(retryPushes.length, 1, "recovered question retries push after quiet hours end");
   await sup4.reconcileOrphanedDecisions({ notify: true, now: qClock + 60_000 });
   assert.equal(retryPushes.length, 1, "once pushedAt is set, does not push again");
+
+  // 7. Muted open questions are excluded (while partially-unmuted grouped questions stay visible),
+  //    settled dismissed threads are NOT flagged orphaned in portfolio, and state='stopped' counts as stalled.
+  const r5Portfolio = buildCanonicalPortfolio({
+    now,
+    muted: { "paseo:s1.muted-q": "2026-12-02T00:00:00.000Z" },
+    snapshot: {
+      at: "2026-11-30T02:55:00.000Z",
+      threads: [
+        { key: "paseo:s1.muted-q", title: "Muted thread", repo: "Spshulem/openAGI", state: "needs-human", lastAgentAt: "2026-11-30T01:00:00.000Z" },
+        { key: "paseo:s1.unmuted-grp", title: "Unmuted sibling", repo: "Spshulem/openAGI", state: "needs-human", lastAgentAt: "2026-11-30T01:00:00.000Z" },
+        { key: "paseo:s1.dismissed", title: "Already dismissed", repo: "Spshulem/openAGI", state: "needs-human", lastAgentAt: "2026-11-30T01:00:00.000Z" },
+        { key: "paseo:s1.stopped", title: "Interrupted mid-work", repo: "Spshulem/openAGI", state: "stopped", lastAgentAt: "2026-11-30T01:00:00.000Z" }
+      ]
+    },
+    openQuestions: [
+      { id: "q_muted_only", status: "open", kind: "agent-ask", title: "Muted ask", threadKey: "paseo:s1.muted-q" },
+      { id: "q_partial_grp", status: "open", kind: "agent-ask", title: "Partial group", threadKey: "paseo:s1.muted-q", threadKeys: ["paseo:s1.muted-q", "paseo:s1.unmuted-grp"] }
+    ],
+    allQuestions: [
+      { id: "q_muted_only", status: "open", kind: "agent-ask", title: "Muted ask", threadKey: "paseo:s1.muted-q" },
+      { id: "q_partial_grp", status: "open", kind: "agent-ask", title: "Partial group", threadKey: "paseo:s1.muted-q", threadKeys: ["paseo:s1.muted-q", "paseo:s1.unmuted-grp"] },
+      { id: "q_dismissed_earlier", status: "dismissed", kind: "agent-ask", threadKey: "paseo:s1.dismissed", answeredAt: "2026-11-30T02:00:00.000Z" }
+    ]
+  });
+  const r5Proj = r5Portfolio.projects.find((p) => p.id === "openagi");
+  assert.deepEqual(r5Proj.openQuestions.map((q) => q.id), ["q_partial_grp"], "fully muted question hidden; partially unmuted group preserved");
+  assert.equal(r5Proj.counts.orphanedNeedsHuman, 0, "dismissed thread must not be reported orphaned");
+  assert.equal(r5Proj.counts.stalled, 1, "stopped session must count as stalled");
+  assert.equal(r5Portfolio.totals.stalled, 1);
 });

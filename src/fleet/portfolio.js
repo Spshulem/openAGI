@@ -78,6 +78,72 @@ function needsHumanThread(thread) {
   return thread?.state === "needs-human" || thread?.state === "ready-needs-human";
 }
 
+function isQuestionAllMuted(q, muted, now) {
+  const keys = [q?.threadKey, ...(Array.isArray(q?.threadKeys) ? q.threadKeys : [])].filter(Boolean);
+  return keys.length > 0 && keys.every((k) => isMutedThread(muted, k, now));
+}
+
+function isThreadSettledOrHeld(thread, { allQuestions = [], now = Date.now(), followupReminderHours = null } = {}) {
+  const agentMs = toMs(thread.lastAgentAt) ?? toMs(thread.lastActivityAt);
+  const userMs = toMs(thread.lastOwnerAt) ?? toMs(thread.lastUserAt);
+  // If the owner replied AFTER the latest agent ask, the agent isn't waiting on us.
+  if (agentMs !== null && userMs !== null && userMs > agentMs) return true;
+
+  const coversThread = (q) => q && (q.threadKey === thread.key || (Array.isArray(q.threadKeys) && q.threadKeys.includes(thread.key)));
+
+  // Respect explicit owner answer, dismissal, or non-review supervisor resolution
+  // (e.g. a merged PR that settled the ask) recorded at/after the latest agent ask.
+  const settledAfterAsk = allQuestions.some((q) => {
+    if (!coversThread(q)) return false;
+    if (q.status === "answered" || q.status === "dismissed") {
+      const handledMs = toMs(q.answeredAt) ?? toMs(q.updatedAt);
+      return handledMs !== null && (agentMs === null || handledMs >= agentMs);
+    }
+    if (q.status === "resolved" && q.resolvedBy !== "review") {
+      const resolvedMs = toMs(q.answeredAt) ?? toMs(q.updatedAt) ?? toMs(q.createdAt);
+      return resolvedMs !== null && (agentMs === null || resolvedMs >= agentMs);
+    }
+    return false;
+  });
+  if (settledAfterAsk) return true;
+
+  // Respect an expired-question cooldown when no newer agent message arrived.
+  const reminderHours = Number(followupReminderHours);
+  const expiryCooldownMs = Number.isFinite(reminderHours) && reminderHours > 0
+    ? reminderHours * 3_600_000
+    : 24 * 60 * 60 * 1000;
+  const recentExpiryHold = allQuestions.some((q) => {
+    if (!coversThread(q)) return false;
+    if (q.status !== "expired" && q.resolvedBy !== "expired") return false;
+    const expiredMs = toMs(q.expiredAt) ?? toMs(q.answeredAt) ?? toMs(q.updatedAt);
+    if (expiredMs === null) return false;
+    const effectiveAgentMs = agentMs ?? toMs(q.agentAskedAt);
+    if (effectiveAgentMs !== null && effectiveAgentMs > expiredMs) return false;
+    return (now - expiredMs) < expiryCooldownMs;
+  });
+  if (recentExpiryHold) return true;
+
+  // Respect an intentional review-close ONLY when it did not falsely close a post-merge ask
+  // and no newer agent message arrived after it.
+  const validReviewHold = allQuestions.some((q) => {
+    if (!coversThread(q) || q.resolvedBy !== "review") return false;
+    const reviewedMs = toMs(q.reviewedAt) ?? toMs(q.answeredAt);
+    if (reviewedMs === null) return false;
+    const effectiveAgentMs = agentMs ?? toMs(q.agentAskedAt);
+    if (effectiveAgentMs !== null && effectiveAgentMs > reviewedMs) return false;
+    const reasonText = String(q.reviewReason ?? q.resolveReason ?? "");
+    const closedForMergedPr = /\b(?:merged|closed)\b/i.test(reasonText)
+      && !/\b(?:owner|user)\s+(?:replied|answered|already\s+answered|chose|approved|decided|confirmed)\b/i.test(reasonText);
+    const prIsClosed = thread.pr?.state === "MERGED" || thread.pr?.state === "CLOSED";
+    const prClosedMs = toMs(thread.pr?.mergedAt) ?? toMs(thread.pr?.closedAt);
+    if (closedForMergedPr && prIsClosed && prClosedMs !== null && effectiveAgentMs !== null && effectiveAgentMs > prClosedMs) {
+      return false;
+    }
+    return (now - reviewedMs) < 24 * 60 * 60 * 1000;
+  });
+  return validReviewHold;
+}
+
 /**
  * Build the single canonical portfolio view from cached fleet state.
  * Pure, synchronous, and O(threads + questions + activeWork) (<5ms).
@@ -85,7 +151,9 @@ function needsHumanThread(thread) {
 export function buildCanonicalPortfolio({
   snapshot = null,
   openQuestions = [],
+  allQuestions = null,
   awaitingReviewIds = null,
+  followupReminderHours = null,
   activeWorkItems = [],
   organization = null,
   muted = {},
@@ -95,6 +163,7 @@ export function buildCanonicalPortfolio({
 } = {}) {
   const threads = Array.isArray(snapshot?.threads) ? snapshot.threads : [];
   const questions = Array.isArray(openQuestions) ? openQuestions : [];
+  const historyQuestions = Array.isArray(allQuestions) ? allQuestions : questions;
   const heldIds = awaitingReviewIds instanceof Set
     ? awaitingReviewIds
     : new Set(Array.isArray(awaitingReviewIds) ? awaitingReviewIds : []);
@@ -109,6 +178,7 @@ export function buildCanonicalPortfolio({
   const heldThreadKeys = new Set();
   for (const q of questions) {
     if (!q || q.status !== "open" || !needsOwnerDecision(q)) continue;
+    if (isQuestionAllMuted(q, muted, now)) continue;
     const keys = [q.threadKey, ...(Array.isArray(q.threadKeys) ? q.threadKeys : [])].filter(Boolean);
     if (heldIds.has(q.id)) {
       for (const k of keys) heldThreadKeys.add(k);
@@ -194,7 +264,12 @@ export function buildCanonicalPortfolio({
     else if (t.state === "waiting-ci") bucket.counts.waitingCi += 1;
     else if (t.state === "done") bucket.counts.done += 1;
     else if (needsHumanThread(t)) {
-      if (qList.length === 0 && !heldThreadKeys.has(t.key) && !threadMuted) {
+      if (
+        qList.length === 0
+        && !heldThreadKeys.has(t.key)
+        && !threadMuted
+        && !isThreadSettledOrHeld(t, { allQuestions: historyQuestions, now, followupReminderHours })
+      ) {
         bucket.counts.orphanedNeedsHuman += 1;
         const orphan = {
           threadKey: t.key,
@@ -212,7 +287,7 @@ export function buildCanonicalPortfolio({
         bucket.orphanedDecisions.push(orphan);
         orphanedDecisions.push(orphan);
       }
-    } else if (t.state === "idle-no-pr" || t.state === "pr-not-ready" || t.state === "infra-blocked") {
+    } else if (t.state === "stopped" || t.state === "idle-no-pr" || t.state === "pr-not-ready" || t.state === "infra-blocked") {
       bucket.counts.stalled += 1;
     }
 
@@ -230,7 +305,7 @@ export function buildCanonicalPortfolio({
 
   // Attach any open questions not linked to an in-scope thread
   for (const q of questions) {
-    if (!q || q.status !== "open" || !needsOwnerDecision(q) || heldIds.has(q.id) || attachedOpenQIds.has(q.id)) continue;
+    if (!q || q.status !== "open" || !needsOwnerDecision(q) || heldIds.has(q.id) || isQuestionAllMuted(q, muted, now) || attachedOpenQIds.has(q.id)) continue;
     attachedOpenQIds.add(q.id);
     const prRepo = typeof q.prRef === "string" && q.prRef.includes("/") ? q.prRef.split("#")[0].split("/").pop() : null;
     const bucket = ensureBucket(prRepo || "General");
@@ -346,6 +421,8 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
   const surfaced = [];
   let checked = 0;
 
+  const followupReminderHours = supervisor?.store?.preferences?.()?.followupReminderHours ?? null;
+
   for (const thread of threads) {
     if (!thread?.key || thread.excluded) continue;
     if (!needsHumanThread(thread)) continue;
@@ -353,69 +430,9 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
     checked += 1;
     if (openThreadKeys.has(thread.key)) continue;
 
+    if (isThreadSettledOrHeld(thread, { allQuestions, now, followupReminderHours })) continue;
+
     const agentMs = toMs(thread.lastAgentAt) ?? toMs(thread.lastActivityAt);
-    const userMs = toMs(thread.lastOwnerAt) ?? toMs(thread.lastUserAt);
-    // If the owner replied AFTER the latest agent ask, the agent isn't waiting on us.
-    if (agentMs !== null && userMs !== null && userMs > agentMs) continue;
-
-    const coversThread = (q) => q && (q.threadKey === thread.key || (Array.isArray(q.threadKeys) && q.threadKeys.includes(thread.key)));
-
-    // Respect explicit owner answer, dismissal, or non-review supervisor resolution
-    // (e.g. a merged PR that settled the ask) recorded at/after the latest agent ask.
-    const settledAfterAsk = allQuestions.some((q) => {
-      if (!coversThread(q)) return false;
-      if (q.status === "answered" || q.status === "dismissed") {
-        const handledMs = toMs(q.answeredAt) ?? toMs(q.updatedAt);
-        return handledMs !== null && (agentMs === null || handledMs >= agentMs);
-      }
-      if (q.status === "resolved" && q.resolvedBy !== "review") {
-        const resolvedMs = toMs(q.answeredAt) ?? toMs(q.updatedAt) ?? toMs(q.createdAt);
-        return resolvedMs !== null && (agentMs === null || resolvedMs >= agentMs);
-      }
-      return false;
-    });
-    if (settledAfterAsk) continue;
-
-    // Respect an expired-question cooldown when no newer agent message arrived,
-    // honoring followupReminderHours if configured (default 24h cooldown).
-    const reminderHours = Number(supervisor?.store?.preferences?.()?.followupReminderHours);
-    const expiryCooldownMs = Number.isFinite(reminderHours) && reminderHours > 0
-      ? reminderHours * 3_600_000
-      : 24 * 60 * 60 * 1000;
-    const recentExpiryHold = allQuestions.some((q) => {
-      if (!coversThread(q)) return false;
-      if (q.status !== "expired" && q.resolvedBy !== "expired") return false;
-      const expiredMs = toMs(q.expiredAt) ?? toMs(q.answeredAt) ?? toMs(q.updatedAt);
-      if (expiredMs === null) return false;
-      const effectiveAgentMs = agentMs ?? toMs(q.agentAskedAt);
-      if (effectiveAgentMs !== null && effectiveAgentMs > expiredMs) return false;
-      return (now - expiredMs) < expiryCooldownMs;
-    });
-    if (recentExpiryHold) continue;
-
-    // Respect an intentional review-close ONLY when it did not falsely close a post-merge ask
-    // and no newer agent message arrived after it.
-    const validReviewHold = allQuestions.some((q) => {
-      if (!coversThread(q) || q.resolvedBy !== "review") return false;
-      const reviewedMs = toMs(q.reviewedAt) ?? toMs(q.answeredAt);
-      if (reviewedMs === null) return false;
-      const effectiveAgentMs = agentMs ?? toMs(q.agentAskedAt);
-      if (effectiveAgentMs !== null && effectiveAgentMs > reviewedMs) return false;
-      // If the review closed it citing a merged/closed PR while the thread is still
-      // actively waiting on human approval/decision after that merge, treat that close
-      // as invalid and re-surface the decision.
-      const reasonText = String(q.reviewReason ?? q.resolveReason ?? "");
-      const closedForMergedPr = /\b(?:merged|closed)\b/i.test(reasonText)
-        && !/\b(?:owner|user)\s+(?:replied|answered|already\s+answered|chose|approved|decided|confirmed)\b/i.test(reasonText);
-      const prIsClosed = thread.pr?.state === "MERGED" || thread.pr?.state === "CLOSED";
-      const prClosedMs = toMs(thread.pr?.mergedAt) ?? toMs(thread.pr?.closedAt);
-      if (closedForMergedPr && prIsClosed && prClosedMs !== null && effectiveAgentMs !== null && effectiveAgentMs > prClosedMs) {
-        return false;
-      }
-      return (now - reviewedMs) < 24 * 60 * 60 * 1000;
-    });
-    if (validReviewHold) continue;
-
     const askText = clampText(redactSecrets(thread.lastAgentText ?? thread.lastAgentTail ?? ""), 900);
     const prRef = thread.pr?.ref ?? thread.prRefs?.[0] ?? null;
     const isReady = thread.state === "ready-needs-human";
