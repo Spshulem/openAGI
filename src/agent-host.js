@@ -845,7 +845,7 @@ export class AgentHost {
     const queueContinuation = typeof this.runtime.queueApprovalContinuation === "function" ? this.runtime.queueApprovalContinuation : null;
     let executed;
     try {
-      const options = { decidedBy, ...(signal ? { signal } : {}), ...(!sameChat && queueContinuation ? { continuation: queueContinuation } : {}) };
+      const options = { decidedBy, owner: principal, ...(signal ? { signal } : {}), ...(!sameChat && queueContinuation ? { continuation: queueContinuation } : {}) };
       executed = typeof this.runtime.executeApprovedAction === "function"
         ? await this.runtime.executeApprovedAction(action.id, options)
         : await executeApprovedAction(this.runtime, action.id, options);
