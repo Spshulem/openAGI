@@ -1749,7 +1749,7 @@ export function createDurableRuntime(options = {}) {
   applyPersona(runtime, dataDir);
   if (
     options.skills !== false
-    && options.seedSupervisorSkills !== false
+    && options.seedSupervisorSkills === true
     && runtime.skills
     && (!options.skillsDir || path.resolve(options.skillsDir) === path.resolve(path.join(dataDir, "skills")))
   ) {

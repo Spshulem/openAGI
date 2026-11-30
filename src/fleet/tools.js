@@ -10,6 +10,7 @@ import crypto from "node:crypto";
 import { SUPERVISOR_PREFIX, threadHealth } from "./classify.js";
 import { normalizeBatchCardsInput, selectBatchTargetCards } from "./coordinator.js";
 import { ACTIVE_WORK_TOOL_NAMES, registerActiveWorkTools } from "./active-work.js";
+import { buildCanonicalPortfolio } from "./portfolio.js";
 import { registerVoiceTools } from "./voice-tools.js";
 
 const SOURCE = "integration:fleet-supervisor";
@@ -18,7 +19,7 @@ const TOOL_NAMES = [
   "fleet_answer_question", "fleet_screen", "fleet_click", "fleet_app",
   "fleet_search", "fleet_act_card", "fleet_route_issue", "fleet_preferences",
   "fleet_workspaces", "fleet_read_chat", "fleet_repo_status", "fleet_start_session",
-  "fleet_batch_cards", "fleet_hierarchy", "fleet_dispatch_goal", "fleet_sync_themes", "fleet_organize_project",
+  "fleet_batch_cards", "fleet_hierarchy", "fleet_portfolio", "fleet_dispatch_goal", "fleet_sync_themes", "fleet_organize_project",
   "fleet_switch_provider", "fleet_precedents",
   ...ACTIVE_WORK_TOOL_NAMES
 ];
@@ -163,9 +164,28 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
         autoSlices: state.preferences.autoSlices ?? {}
       }
     } : {}),
-    ...(typeof supervisor?.getPortfolio === "function" ? (() => {
+    ...((() => {
       try {
-        const p = supervisor.getPortfolio({ limit: 25 });
+        let p = null;
+        if (supervisor?.store && typeof supervisor?.getPortfolio === "function") {
+          const candidate = supervisor.getPortfolio({ limit: 25 });
+          if (candidate && typeof candidate.then === "function") {
+            candidate.catch(() => {});
+          } else {
+            p = candidate;
+          }
+        }
+        if (!p && state.snapshot) {
+          p = buildCanonicalPortfolio({
+            snapshot: state.snapshot,
+            openQuestions: state.questions ?? [],
+            activeWorkItems: supervisor?.activeWork?.state?.items ?? [],
+            organization: state.organization ?? null,
+            muted: state.muted ?? {},
+            now,
+            limit: 25
+          });
+        }
         return p ? {
           portfolioSummary: {
             totals: p.totals,
@@ -190,7 +210,7 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
       } catch {
         return {};
       }
-    })() : {}),
+    })()),
     ...(state.catchUpSummary ? { catchUpSummary: clip(state.catchUpSummary, 240) } : {}),
     threads: rows.slice(0, MAX_THREADS),
     ...(rows.length > MAX_THREADS ? { truncated: rows.length - MAX_THREADS } : {}),

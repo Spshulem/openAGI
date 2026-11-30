@@ -809,6 +809,8 @@ function buildQuestionContextSnapshot(thread, pr) {
       title: clampText(redactSecrets(pr.title ?? ""), 180) || null,
       bodySummary: pr.bodySummary ?? null,
       state: pr.state ?? null,
+      mergedAt: pr.mergedAt ?? null,
+      closedAt: pr.closedAt ?? null,
       isDraft: Boolean(pr.isDraft),
       head: String(pr.headOid ?? "").slice(0, 10) || null,
       mergeState: pr.mergeState ?? null,
@@ -4498,12 +4500,40 @@ export class FleetSupervisor {
 
   getPortfolio(options = {}) {
     const snap = this.store?.state?.snapshot ?? null;
+    const snapThreads = Array.isArray(snap?.threads) ? snap.threads : [];
+    const byKey = new Map(snapThreads.filter((t) => t?.key).map((t) => [t.key, t]));
+    const discovered = this.lastThreads?.size ? this.lastThreads : this.knownThreads;
+    if (discovered instanceof Map) {
+      for (const [key, t] of discovered.entries()) {
+        if (!key || byKey.has(key) || t?.archived || t?.excluded) continue;
+        const derivedState = t.agentStatus === "running"
+          ? "running"
+          : (t.agentStatus === "waiting" || t.agentStatus === "needs-human" ? "needs-human" : "idle");
+        byKey.set(key, {
+          key,
+          title: t.title ?? key,
+          workspace: t.workspace ?? null,
+          repo: t.repo ?? null,
+          cwd: t.cwd ?? null,
+          state: t.state ?? derivedState,
+          reason: t.reason ?? null,
+          prRefs: t.prRefs ?? [],
+          lastActivityAt: t.lastActivityAt ?? t.lastAgentAt ?? null,
+          lastAgentAt: t.lastAgentAt ?? null,
+          lastOwnerAt: t.lastOwnerAt ?? t.lastUserAt ?? null,
+          lastAgentText: t.lastAgentText ?? null
+        });
+      }
+    }
+    const mergedSnapshot = snap
+      ? { ...snap, threads: [...byKey.values()] }
+      : (byKey.size ? { at: null, threads: [...byKey.values()] } : null);
     const openQuestions = this.store?.openQuestions?.() ?? [];
     const activeWorkItems = this.activeWork?.state?.items ?? [];
     const organization = this.store?.organization?.() ?? null;
     const muted = this.store?.state?.muted ?? {};
     return buildCanonicalPortfolio({
-      snapshot: snap,
+      snapshot: mergedSnapshot,
       openQuestions,
       activeWorkItems,
       organization,
@@ -4514,8 +4544,19 @@ export class FleetSupervisor {
     });
   }
 
-  reconcileOrphanedDecisions() {
-    return reconcileOrphanedDecisions(this, { now: this.now() });
+  async reconcileOrphanedDecisions({ notify = false, now = this.now() } = {}) {
+    const rec = reconcileOrphanedDecisions(this, { now });
+    if (notify && rec?.surfaced?.length) {
+      const notifyPrefs = this.store?.preferences?.() ?? {};
+      for (const item of rec.surfaced) {
+        const q = this.store?.question?.(item.questionId);
+        if (!q || q.status !== "open" || q.outreachId || q.pushedAt) continue;
+        if (isSuppressedByQuietCadence(q, notifyPrefs)) continue;
+        if (q.threadKey && this.store?.mutedUntil?.(q.threadKey)) continue;
+        try { await this.notifier?.notifyQuestion?.(q); } catch { /* notification is best-effort */ }
+      }
+    }
+    return rec;
   }
 
   getOrganization() {
@@ -6230,7 +6271,7 @@ export class FleetSupervisor {
     this.lastTickAt = snapshot.at;
     if (this.timer || reason === "interval" || reason === "reconcile" || reason === "manual") {
       try {
-        reconcileOrphanedDecisions(this, { now: finished });
+        await this.reconcileOrphanedDecisions({ notify: true, now: finished });
       } catch { /* orphan reconciliation never breaks a tick */ }
     }
     if (this.timer && this.activeWork && typeof this.activeWork.scanInventory === "function") {

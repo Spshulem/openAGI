@@ -12,7 +12,7 @@ import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { createFleetCapability } from "../src/fleet/remote.js";
 import { createDurableRuntime } from "../src/abi-runtime.js";
-import { registerFleetTools } from "../src/fleet/tools.js";
+import { registerFleetTools, fleetStatus } from "../src/fleet/tools.js";
 import { ToolRegistry } from "../src/tool-registry.js";
 import { PendingActionStore } from "../src/pending-actions.js";
 import { ownerPrincipal } from "../src/owner-authority.js";
@@ -405,9 +405,9 @@ test("Phase B.5: mute expiry, lastOwnerAt, projectAliases, multi-project grouped
     assert.equal(capRes.response.body.projects.length, 0);
     assert.equal(capRes.response.body.totals.projects, 0);
 
-    // 4. createDurableRuntime seeds starter Supervisor skills on boot and loads them into runtime.skills
+    // 4. createDurableRuntime({ seedSupervisorSkills: true }) (as called by boot.js) seeds & loads starter skills
     const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-phase-b-rt-"));
-    const rt = createDurableRuntime({ dataDir: runtimeDir, fleet: false });
+    const rt = createDurableRuntime({ dataDir: runtimeDir, fleet: false, seedSupervisorSkills: true });
     await rt.observations?.init?.().catch(() => {});
     t.after(async () => {
       await rt.close?.();
@@ -417,4 +417,124 @@ test("Phase B.5: mute expiry, lastOwnerAt, projectAliases, multi-project grouped
     for (const spec of DEFAULT_SUPERVISOR_SKILLS) {
       assert.ok(rt.skills.skills.has(spec.name), `runtime should auto-seed and load ${spec.name}`);
     }
+});
+
+test("Phase B.6: remote fleet_status sync fallback, exclude informational completions, preserve PR closure timestamps, include deferred threads, and notify recovered questions", async (t) => {
+  const now = Date.parse("2026-11-30T03:00:00.000Z");
+
+  // 1. RemoteFleetSupervisor-shaped async/rejecting getPortfolio() never leaks unhandled rejections
+  //    and fleetStatus still builds portfolioSummary synchronously from cached state.
+  let unhandled = null;
+  const onUnhandled = (err) => { unhandled = err; };
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+
+  const remoteLike = {
+    getState: () => ({
+      mode: "auto",
+      running: false,
+      snapshot: {
+        at: "2026-11-30T02:55:00.000Z",
+        threads: [{ key: "paseo:s1.r1", title: "Remote job", repo: "Spshulem/openAGI", state: "running" }]
+      },
+      questions: []
+    }),
+    getPortfolio: async () => { throw new Error("remote computer offline"); }
+  };
+  const statusRes = fleetStatus(remoteLike);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(unhandled, null, "remote getPortfolio rejection must never become unhandledRejection");
+  assert.equal(statusRes.portfolioSummary?.totals?.projects, 1);
+  assert.equal(statusRes.portfolioSummary?.projects?.[0]?.running, 1);
+
+  // 2. Informational completed questions ("Got it") are excluded from needsYou and openQuestions
+  const completedPortfolio = buildCanonicalPortfolio({
+    now,
+    snapshot: {
+      at: "2026-11-30T02:55:00.000Z",
+      threads: [{ key: "paseo:s1.done1", title: "Finished task", repo: "Spshulem/openAGI", state: "done" }]
+    },
+    openQuestions: [
+      { id: "q_info", status: "open", kind: "completed", title: "Finished task", options: ["Got it"], threadKey: "paseo:s1.done1" },
+      { id: "q_unattached_info", status: "open", kind: "completed", title: "Done PR", options: ["Got it"], prRef: "Spshulem/openAGI#1" }
+    ]
+  });
+  assert.equal(completedPortfolio.totals.needsYou, 0);
+  assert.equal(completedPortfolio.projects[0].counts.needsYou, 0);
+  assert.equal(completedPortfolio.projects[0].openQuestions.length, 0);
+
+  // 3. Deferred sessions in lastThreads are included in getPortfolio() even when snapshot is capped,
+  //    AND pre-merge review holds with mergedAt (or missing mergedAt) are NOT invalidated.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-phase-b-p6-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    now: () => now,
+    config: { paseo: { enabled: false } }
+  });
+  sup.store.recordSnapshot({
+    at: "2026-11-30T02:55:00.000Z",
+    threads: [
+      {
+        key: "paseo:s1.scanned",
+        title: "Scanned PR ask",
+        repo: "buildbetter-app/buildbetter",
+        state: "needs-human",
+        lastAgentAt: "2026-11-30T00:00:00.000Z",
+        pr: { ref: "buildbetter-app/buildbetter#99", state: "MERGED", mergedAt: "2026-11-30T01:00:00.000Z", closedAt: "2026-11-30T01:00:00.000Z" }
+      }
+    ]
+  });
+  // Review correctly closed an 00:00 ask citing the 01:00 merge -> hold MUST remain valid
+  sup.store.state.questions.push({
+    id: "q_valid_close",
+    status: "resolved",
+    resolvedBy: "review",
+    reviewReason: "PR #99 merged at 01:00",
+    reviewedAt: "2026-11-30T01:30:00.000Z",
+    agentAskedAt: "2026-11-30T00:00:00.000Z",
+    threadKey: "paseo:s1.scanned"
+  });
+  const recValid = reconcileOrphanedDecisions(sup, { now });
+  assert.equal(recValid.surfaced.length, 0, "pre-merge ask closed after PR merge must remain held");
+
+  // Deferred thread in another project sitting in lastThreads must still appear in getPortfolio()
+  sup.lastThreads = new Map([
+    ["paseo:s1.scanned", { key: "paseo:s1.scanned", repo: "buildbetter-app/buildbetter", agentStatus: "idle" }],
+    ["paseo:s1.deferred", { key: "paseo:s1.deferred", title: "Deferred Recorder work", repo: "buildbetter-app/bb-recorder", agentStatus: "running" }]
+  ]);
+  const fullPortfolio = sup.getPortfolio();
+  assert.equal(fullPortfolio.totals.projects, 2, "deferred project in lastThreads must appear in portfolio");
+  assert.ok(fullPortfolio.projects.some((p) => p.id === "bb-recorder" && p.counts.running === 1));
+  const filteredDeferred = sup.getPortfolio({ project: "bb-recorder" });
+  assert.equal(filteredDeferred.projects.length, 1);
+
+  // 4. Recovered questions surfaced via reconcileOrphanedDecisions({ notify: true }) trigger notifier.notifyQuestion()
+  const notified = [];
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-phase-b-notify-"));
+  t.after(() => fs.rmSync(dir2, { recursive: true, force: true }));
+  const sup2 = new FleetSupervisor({
+    dataDir: dir2,
+    now: () => now,
+    config: { paseo: { enabled: false } }
+  });
+  sup2.notifier.notifyQuestion = async (q) => {
+    notified.push(q);
+    sup2.store.markQuestionNotified(q.id, { outreachId: `out_${q.id}`, pushedAt: new Date(now).toISOString() });
+  };
+  sup2.store.recordSnapshot({
+    at: "2026-11-30T02:55:00.000Z",
+    threads: [{
+      key: "paseo:s1.orphan",
+      title: "Needs owner choice",
+      repo: "Spshulem/openAGI",
+      state: "needs-human",
+      lastAgentAt: "2026-11-30T02:50:00.000Z",
+      lastAgentText: "Choose A or B."
+    }]
+  });
+  const rec2 = await sup2.reconcileOrphanedDecisions({ notify: true, now });
+  assert.equal(rec2.surfaced.length, 1);
+  assert.equal(notified.length, 1);
+  assert.equal(notified[0].threadKey, "paseo:s1.orphan");
 });

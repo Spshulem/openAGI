@@ -7,6 +7,7 @@
 // thread can silently vanish without an active decision item.
 
 import { clampText, redactSecrets } from "./contracts.js";
+import { needsOwnerDecision } from "./cards.js";
 
 function toMs(value) {
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -102,7 +103,7 @@ export function buildCanonicalPortfolio({
 
   const openQuestionByThread = new Map();
   for (const q of questions) {
-    if (!q || q.status !== "open") continue;
+    if (!q || q.status !== "open" || !needsOwnerDecision(q)) continue;
     const keys = [q.threadKey, ...(Array.isArray(q.threadKeys) ? q.threadKeys : [])].filter(Boolean);
     for (const k of keys) {
       const list = openQuestionByThread.get(k) ?? [];
@@ -220,7 +221,7 @@ export function buildCanonicalPortfolio({
 
   // Attach any open questions not linked to an in-scope thread
   for (const q of questions) {
-    if (!q || q.status !== "open" || attachedOpenQIds.has(q.id)) continue;
+    if (!q || q.status !== "open" || !needsOwnerDecision(q) || attachedOpenQIds.has(q.id)) continue;
     attachedOpenQIds.add(q.id);
     const prRepo = typeof q.prRef === "string" && q.prRef.includes("/") ? q.prRef.split("#")[0].split("/").pop() : null;
     const bucket = ensureBucket(prRepo || "General");
@@ -398,10 +399,8 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
         && !/\b(?:owner|user)\s+(?:replied|answered|already\s+answered|chose|approved|decided|confirmed)\b/i.test(reasonText);
       const prIsClosed = thread.pr?.state === "MERGED" || thread.pr?.state === "CLOSED";
       const prClosedMs = toMs(thread.pr?.mergedAt) ?? toMs(thread.pr?.closedAt);
-      if (closedForMergedPr && prIsClosed) {
-        if (prClosedMs === null || effectiveAgentMs === null || effectiveAgentMs > prClosedMs) {
-          return false;
-        }
+      if (closedForMergedPr && prIsClosed && prClosedMs !== null && effectiveAgentMs !== null && effectiveAgentMs > prClosedMs) {
+        return false;
       }
       return (now - reviewedMs) < 24 * 60 * 60 * 1000;
     });
