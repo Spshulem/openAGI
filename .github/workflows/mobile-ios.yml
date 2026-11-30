@@ -39,8 +39,8 @@ permissions:
 jobs:
   test:
     runs-on: xcode-27
-    # A full run with every UI suite takes about 110-120 minutes (expanded
-    # ~20, build + unit + Duo UI ~55, native iPhone ~40), and each UI suite
+    # A full run with every UI suite takes about 110-135 minutes (expanded
+    # ~20-25, build + unit + Duo UI ~55, native iPhone ~40-52), and each UI suite
     # retries a failed test once (-retry-tests-on-failure), which adds that
     # test's time again. 180 leaves room for those retries; each UI step has
     # its own limit below, so a hung suite still fails fast instead of using
@@ -230,7 +230,7 @@ jobs:
           fi
       - name: Test native iPhone navigation and controls
         if: steps.scope.outputs.ui == 'true'
-        timeout-minutes: 60
+        timeout-minutes: 75
         working-directory: mobile/ios
         run: |
           xcrun simctl shutdown "$OPENAGI_DUO_SIM" || true

@@ -84,7 +84,7 @@ test("the iOS job has room for UI retries, and each UI step fails fast on its ow
   const limits = {
     "Test expanded workspace navigation": 60,
     "Build and test iOS app": 75,
-    "Test native iPhone navigation and controls": 60
+    "Test native iPhone navigation and controls": 75
   };
   for (const [name, minutes] of Object.entries(limits)) {
     assert.match(step(name), new RegExp(`^        timeout-minutes: ${minutes}$`, "m"), name);
