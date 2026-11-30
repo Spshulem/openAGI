@@ -1,0 +1,96 @@
+import XCTest
+@testable import OpenAGI
+
+/// A card action OpenAGI answered but did not accept is said in the hub's
+/// words with its HTTP status, never "Can't reach OpenAGI.". Synthetic data.
+final class CardActRefusalTests: XCTestCase {
+    private func client(status: Int, body: String) -> DaemonClient {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubProtocol.self]
+        StubProtocol.failure = nil
+        StubProtocol.handler = { request in
+            (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        return DaemonClient(server: URL(string: "http://mac.tail1234.ts.net:43210")!, nodeID: "mobile:abc",
+                            token: String(repeating: "b", count: 43), session: URLSession(configuration: config))
+    }
+
+    private func refusal(status: Int, body: String) async throws -> FleetCardActRefusal {
+        do {
+            _ = try await client(status: status, body: body).fleetActCard(id: "fq_merge", op: "merge")
+            XCTFail("expected a refusal")
+            throw DaemonError.malformedResponse
+        } catch let refusal as FleetCardActRefusal {
+            return refusal
+        }
+    }
+
+    func testUnmappedStatusesCarryTheHubsReason() async throws {
+        let server = try await refusal(status: 500, body: #"{"error":"The fleet supervisor failed on POST /fleet/api/cards/fq_merge/act (Error, ref fre_0a1b2c3d). It may have partly run: check the card or chat before trying again; it is not retried automatically.","errorRef":"fre_0a1b2c3d","ran":"unknown"}"#)
+        XCTAssertEqual(server.status, 500)
+        XCTAssertFalse(server.nothingSent, "a 500 may have partly run")
+        let text = SupervisorFormat.refusalNote(server, op: "merge").text
+        XCTAssertTrue(text.hasPrefix("OpenAGI refused (HTTP 500): The fleet supervisor failed"), text)
+        XCTAssertFalse(text.contains("Nothing was merged"), "not proven")
+        XCTAssertFalse(text.contains("Can't reach"))
+
+        let bad = try await refusal(status: 400, body: #"{"error":"Option value is too long."}"#)
+        XCTAssertTrue(bad.nothingSent)
+        XCTAssertEqual(SupervisorFormat.refusalNote(bad, op: "merge").text,
+                       "OpenAGI refused (HTTP 400): Option value is too long. Nothing was merged.")
+        XCTAssertEqual(SupervisorFormat.refusalNote(bad, op: "answer").text,
+                       "OpenAGI refused (HTTP 400): Option value is too long. Nothing was sent.")
+
+        let gateway = try await refusal(status: 502, body: "<html>Bad Gateway</html>")
+        XCTAssertEqual(SupervisorFormat.refusalNote(gateway, op: "merge").text, "OpenAGI refused (HTTP 502): no reason given.")
+    }
+
+    func testAnUnreadableReplyMayHaveGoneThrough() async throws {
+        let unreadable = try await refusal(status: 200, body: "not json")
+        XCTAssertTrue(unreadable.unreadable)
+        let text = SupervisorFormat.refusalNote(unreadable, op: "merge").text
+        XCTAssertTrue(text.contains("couldn't read the reply"), text)
+        XCTAssertTrue(text.contains("may have gone through"), text)
+        XCTAssertFalse(text.contains("Nothing was merged"))
+    }
+
+    func testStatusesTheAppAlreadyExplainsKeepTheirMeaning() async throws {
+        for (status, expected) in [(404, DaemonError.notFound), (409, DaemonError.conflict), (401, DaemonError.unauthorized)] {
+            do {
+                _ = try await client(status: status, body: #"{"error":"x"}"#).fleetActCard(id: "fq_merge", op: "merge")
+                XCTFail("expected \(status) to throw")
+            } catch let error as DaemonError {
+                XCTAssertEqual(error, expected)
+            }
+        }
+    }
+
+    func testTransportFailuresStillSayCantReach() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubProtocol.self]
+        StubProtocol.failure = URLError(.cannotConnectToHost)
+        defer { StubProtocol.failure = nil }
+        let client = DaemonClient(server: URL(string: "http://mac.tail1234.ts.net:43210")!, nodeID: "mobile:abc",
+                                  token: String(repeating: "b", count: 43), session: URLSession(configuration: config))
+        do {
+            _ = try await client.fleetActCard(id: "fq_merge", op: "merge")
+            XCTFail("expected a transport error")
+        } catch let error as DaemonError {
+            XCTAssertEqual(SupervisorFormat.failureNote(error).text, "Can't reach OpenAGI.")
+        }
+    }
+
+    func testAHaltedMergeSaysNothingWasMerged() throws {
+        let halted = try JSONDecoder().decode(FleetCardActResult.self, from: Data(#"""
+        {"result":{"ok":false,"kind":"merge","status":"merge_blocked","detail":"Required review missing"}}
+        """#.utf8))
+        XCTAssertEqual(SupervisorFormat.cardActNote(halted), .init(text: "Required review missing. Nothing was merged.", isAlert: true))
+        // Still running when the hub answered: its own words, not "merged".
+        let running = try JSONDecoder().decode(FleetCardActResult.self, from: Data(#"""
+        {"result":{"ok":false,"kind":"unconfirmed","status":"unconfirmed","outcome":"ambiguous","stillRunning":true,"detail":"OpenAGI is still working on this. It may go through: check the card before sending it again. It is not resent automatically."}}
+        """#.utf8))
+        let note = SupervisorFormat.cardActNote(running)
+        XCTAssertTrue(note.text.hasPrefix("OpenAGI is still working on this."), note.text)
+        XCTAssertFalse(note.text.contains("Nothing was merged"))
+    }
+}

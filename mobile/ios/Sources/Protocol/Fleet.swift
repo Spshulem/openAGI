@@ -1864,6 +1864,53 @@ public struct FleetCardActResult: Decodable, Sendable, Equatable {
     }
 }
 
+/// OpenAGI answered a card action and did not accept it, or answered in a
+/// form this app can't read. Never "can't reach OpenAGI": the hub was
+/// reached. The text says what the hub said, and that nothing was sent (or
+/// merged) only when the answer proves it.
+public struct FleetCardActRefusal: Error, Sendable, Equatable {
+    /// The HTTP status. A 2xx here is a reply this app could not read.
+    public let status: Int
+    /// The hub's own reason (its `error`), if it gave one.
+    public let reason: String?
+    /// The hub refused before acting: a 4xx, or `sent: false` / `ran: "no"`.
+    public let nothingSent: Bool
+
+    public init(status: Int, reason: String?, nothingSent: Bool) {
+        self.status = status
+        self.reason = reason
+        self.nothingSent = nothingSent
+    }
+
+    public init(status: Int, body: Data) {
+        let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        let raw = (json?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.status = status
+        self.reason = raw.flatMap { $0.isEmpty ? nil : String($0.prefix(300)) }
+        self.nothingSent = (400..<500).contains(status) || json?["sent"] as? Bool == false || json?["ran"] as? String == "no"
+    }
+
+    public var unreadable: Bool { (200..<300).contains(status) }
+
+    /// `merging`: the action was a merge, so "nothing was merged" is said
+    /// when (and only when) nothing was sent.
+    public func message(merging: Bool = false) -> String {
+        if unreadable {
+            return "OpenAGI answered (HTTP \(status)), but this app couldn't read the reply. It may have gone through: check the card before trying again."
+        }
+        var text = "OpenAGI refused (HTTP \(status)): \(reason ?? "no reason given")"
+        if !text.hasSuffix(".") && !text.hasSuffix("!") && !text.hasSuffix("?") { text += "." }
+        if nothingSent {
+            if merging {
+                if text.range(of: "nothing was merged", options: .caseInsensitive) == nil { text += " Nothing was merged." }
+            } else if text.range(of: "nothing was sent", options: .caseInsensitive) == nil {
+                text += " Nothing was sent."
+            }
+        }
+        return text
+    }
+}
+
 public struct FleetSearchHit: Decodable, Sendable, Equatable, Identifiable {
     public var key: String
     public var title: String?

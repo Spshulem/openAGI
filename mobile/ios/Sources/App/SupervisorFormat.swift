@@ -434,7 +434,29 @@ enum SupervisorFormat {
         return "Handled \(autonomy.handledCount) routine \(noun) · \(autonomy.autonomousPercent)% autonomous"
     }
 
+    static let mergeOps: Set<String> = ["merge", "merge_and_deploy"]
+
+    /// A card action OpenAGI refused, or answered in a form this app can't
+    /// read. Its HTTP status and reason; "nothing was merged" for a merge
+    /// only when the hub refused before acting.
+    static func refusalNote(_ refusal: FleetCardActRefusal, op: String) -> Note {
+        Note(text: refusal.message(merging: mergeOps.contains(op.lowercased())), isAlert: true)
+    }
+
     static func cardActNote(_ result: FleetCardActResult) -> Note {
+        // A merge the hub halted (ok false, not ambiguous) did not merge.
+        if mergeOps.contains(result.kind ?? ""), !result.ok, result.outcome != "ambiguous", result.status != "unconfirmed" {
+            let base = nonBlank(result.message) ?? "Merge halted safely. Check the PR."
+            let text = base.range(of: "nothing was merged", options: .caseInsensitive) == nil
+                ? base + (base.hasSuffix(".") ? "" : ".") + " Nothing was merged."
+                : base
+            return Note(text: text, isAlert: true)
+        }
+        // Still running on the hub when it answered (or cut off by a hub
+        // restart): its own words, which say it is not resent.
+        if result.kind == "unconfirmed", let detail = nonBlank(result.message) {
+            return Note(text: detail, isAlert: true)
+        }
         if let note = outcomeNote(result.outcome, detail: result.delivery?.detail ?? result.message) { return note }
         let message = nonBlank(result.message)
         switch result.status {

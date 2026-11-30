@@ -405,6 +405,8 @@ final class QuestionWalkthroughModel {
             let result = try await sender(payload.answers, payload.skip)
             apply(result, sent: payload)
             return result
+        } catch let refusal as FleetCardActRefusal {
+            note = .init(text: SupervisorFormat.refusalNote(refusal, op: "answer_items").text + " Your answers are kept on this phone.", isAlert: true)
         } catch let error as DaemonError {
             let failure = SupervisorFormat.failureNote(error)
             note = .init(text: failure.text + " Your answers are kept on this phone.", isAlert: failure.isAlert)
