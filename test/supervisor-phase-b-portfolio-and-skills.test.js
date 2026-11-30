@@ -10,6 +10,8 @@ import { SkillRegistry } from "../src/skills.js";
 import { FleetStore } from "../src/fleet/store.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
+import { createFleetCapability } from "../src/fleet/remote.js";
+import { createDurableRuntime } from "../src/abi-runtime.js";
 import { registerFleetTools } from "../src/fleet/tools.js";
 import { ToolRegistry } from "../src/tool-registry.js";
 import { PendingActionStore } from "../src/pending-actions.js";
@@ -227,4 +229,192 @@ test("Phase B.4: GET /fleet/api/portfolio, fleet_portfolio tool, and defaultPerm
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Phase B.5: mute expiry, lastOwnerAt, projectAliases, multi-project grouped questions, card actions, queued reconcile answers, remote params, and runtime skill seeding", async (t) => {
+  const now = Date.parse("2026-11-30T02:00:00.000Z");
+
+  // 1. Expired mute no longer suppresses orphan; projectAliases unify buckets + filter;
+  //    grouped question attaches to every affected project while totals.needsYou stays deduplicated.
+  const portfolio = buildCanonicalPortfolio({
+    now,
+    organization: {
+      projects: [{ id: "recorder", name: "Recorder" }],
+      projectAliases: { "bb-recorder": "Recorder" },
+      threadAssignments: {}
+    },
+    muted: {
+      "paseo:s1.expired-mute": "2026-11-29T00:00:00.000Z",
+      "paseo:s1.active-mute": "2026-12-01T00:00:00.000Z"
+    },
+    snapshot: {
+      at: "2026-11-30T01:55:00.000Z",
+      threads: [
+        {
+          key: "paseo:s1.expired-mute",
+          title: "Expired mute ask",
+          repo: "buildbetter-app/bb-recorder",
+          state: "needs-human",
+          lastAgentAt: "2026-11-30T01:00:00.000Z"
+        },
+        {
+          key: "paseo:s1.active-mute",
+          title: "Actively muted ask",
+          repo: "buildbetter-app/bb-recorder",
+          state: "needs-human",
+          lastAgentAt: "2026-11-30T01:00:00.000Z"
+        },
+        {
+          key: "paseo:s1.grp-a",
+          title: "Grouped A",
+          repo: "buildbetter-app/buildbetter",
+          state: "needs-human"
+        },
+        {
+          key: "paseo:s1.grp-b",
+          title: "Grouped B",
+          repo: "Spshulem/openAGI",
+          state: "needs-human"
+        }
+      ]
+    },
+    openQuestions: [
+      {
+        id: "q_grouped",
+        status: "open",
+        kind: "agent-ask",
+        title: "Shared rate limit question",
+        threadKey: "paseo:s1.grp-a",
+        threadKeys: ["paseo:s1.grp-a", "paseo:s1.grp-b"]
+      }
+    ],
+    activeWorkItems: [
+      { id: "aw_rec", project: "Recorder", goal: "Ship Recorder release", state: "active", owner: { threadKey: "paseo:s1.expired-mute" } }
+    ]
+  });
+
+  // Recorder alias merges bb-recorder threads + Recorder active work
+  const recBucket = portfolio.projects.find((p) => p.id === "recorder");
+  assert.ok(recBucket, "bb-recorder should collapse into aliased Recorder bucket");
+  assert.equal(recBucket.counts.total, 2);
+  assert.equal(recBucket.counts.activeWork, 1);
+  assert.equal(recBucket.counts.orphanedNeedsHuman, 1, "expired mute must surface while active mute stays hidden");
+  assert.equal(recBucket.orphanedDecisions[0].threadKey, "paseo:s1.expired-mute");
+
+  // Grouped question visible in BOTH buildbetter AND openagi, while global totals.needsYou == 1
+  const bbBucket = portfolio.projects.find((p) => p.id === "buildbetter");
+  const oaBucket = portfolio.projects.find((p) => p.id === "openagi");
+  assert.equal(bbBucket.openQuestions.length, 1);
+  assert.equal(oaBucket.openQuestions.length, 1);
+  assert.equal(portfolio.totals.needsYou, 1);
+
+  // Project filter resolves alias AND retains grouped question in second project
+  const filteredAlias = buildCanonicalPortfolio({
+    now,
+    projectFilter: "bb-recorder",
+    organization: { projectAliases: { "bb-recorder": "Recorder" }, projects: [], threadAssignments: {} },
+    snapshot: { at: "2026-11-30T01:55:00.000Z", threads: [{ key: "paseo:s1.r1", repo: "buildbetter-app/bb-recorder", state: "running" }] }
+  });
+  assert.equal(filteredAlias.projects.length, 1);
+  assert.equal(filteredAlias.projects[0].id, "recorder");
+
+  // 2. reconcileOrphanedDecisions respects snapshot lastOwnerAt, uses open_chat/defer options,
+  //    and queued answers to reconciled asks survive deliverQueuedAnswers.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-phase-b-reconcile2-"));
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const delivered = [];
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    now: () => now,
+    config: { paseo: { enabled: false } }
+  });
+    sup.executor.deliver = async ({ thread, message }) => {
+      delivered.push({ key: thread.key, message });
+      return { status: "sent", route: "paseo-send" };
+    };
+    const store = sup.store;
+    store.state.muted["paseo:s1.expired"] = "2026-11-29T00:00:00.000Z";
+    store.recordSnapshot({
+      at: new Date(now).toISOString(),
+      threads: [
+        {
+          key: "paseo:s1.owner-replied",
+          title: "Owner replied directly",
+          repo: "Spshulem/openAGI",
+          state: "needs-human",
+          lastAgentAt: "2026-11-30T01:00:00.000Z",
+          lastOwnerAt: "2026-11-30T01:15:00.000Z"
+        },
+        {
+          key: "paseo:s1.expired",
+          title: "Expired mute waiting",
+          repo: "Spshulem/openAGI",
+          state: "needs-human",
+          lastAgentAt: "2026-11-30T01:00:00.000Z",
+          lastAgentText: "Please confirm whether to proceed."
+        }
+      ]
+    });
+    const res = reconcileOrphanedDecisions(sup, { now });
+    assert.deepEqual(res.surfaced.map((s) => s.threadKey), ["paseo:s1.expired"]);
+
+    // Verify card actions map cleanly to open_chat + defer (never sending Review in chat/Defer to agent)
+    const cards = sup.getState().cards ?? [];
+    const card = cards.find((c) => c.threadKey === "paseo:s1.expired");
+    assert.ok(card);
+    assert.equal(card.primaryAction?.op, "open_chat");
+    assert.equal(card.secondaryAction?.op, "defer");
+
+    // Queue an owner answer for the reconciled question and verify deliverQueuedAnswers delivers it
+    // even though asked set does not contain reconcile:... keys.
+    const q = store.openQuestions()[0];
+    store.queueAnswer(q.id, "Yes, proceed", "Owner says: Yes, proceed");
+    const byKey = new Map([[
+      "paseo:s1.expired",
+      {
+        key: "paseo:s1.expired",
+        kind: "paseo",
+        serverId: "s1",
+        agentId: "expired",
+        title: "Expired mute waiting",
+        lastAgentAt: "2026-11-30T01:00:00.000Z"
+      }
+    ]]);
+    sup.probeDelivery = async () => ({ paseo: true });
+    await sup.deliverQueuedAnswers({
+      byKey,
+      started: now + 60_000,
+      cappedKinds: new Set(),
+      asked: new Set(),
+      decided: new Set(["paseo:s1.expired"]),
+      sourceUnknown: () => false
+    });
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].key, "paseo:s1.expired");
+
+    // 3. Remote fleet capability forwards project and limit query params for /fleet/api/portfolio
+    const cap = createFleetCapability(sup);
+    const capRes = await cap.invoke("request", {
+      method: "GET",
+      path: "/fleet/api/portfolio",
+      body: { project: "nonexistent-project", limit: 1 }
+    });
+    assert.equal(capRes.response.status, 200);
+    assert.equal(capRes.response.body.projects.length, 0);
+    assert.equal(capRes.response.body.totals.projects, 0);
+
+    // 4. createDurableRuntime seeds starter Supervisor skills on boot and loads them into runtime.skills
+    const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-phase-b-rt-"));
+    const rt = createDurableRuntime({ dataDir: runtimeDir, fleet: false });
+    await rt.observations?.init?.().catch(() => {});
+    t.after(async () => {
+      await rt.close?.();
+      await rt.mcp?.disconnectAll?.();
+      fs.rmSync(runtimeDir, { recursive: true, force: true });
+    });
+    for (const spec of DEFAULT_SUPERVISOR_SKILLS) {
+      assert.ok(rt.skills.skills.has(spec.name), `runtime should auto-seed and load ${spec.name}`);
+    }
 });

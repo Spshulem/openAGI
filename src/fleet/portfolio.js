@@ -23,6 +23,17 @@ export function normalizeProjectKey(raw) {
     .replace(/^-+|-+$/g, "") || "general";
 }
 
+function resolveProjectAlias(raw, aliases = {}) {
+  const clean = String(raw ?? "").trim();
+  if (!clean) return "General";
+  if (!aliases || typeof aliases !== "object") return clean;
+  const lower = clean.toLowerCase();
+  const slug = normalizeProjectKey(clean);
+  const compact = lower.replace(/[^a-z0-9]+/g, "");
+  const mapped = aliases[lower] ?? aliases[slug] ?? aliases[compact];
+  return typeof mapped === "string" && mapped.trim() ? mapped.trim() : clean;
+}
+
 function preferredDisplayName(current, candidate) {
   const cur = String(current ?? "").trim();
   const cand = String(candidate ?? "").trim();
@@ -52,9 +63,14 @@ function projectFromThread(thread, threadAssignments = {}) {
   return "General";
 }
 
-function isMutedThread(muted, threadKey) {
+function isMutedThread(muted, threadKey, now = Date.now()) {
   if (!muted || !threadKey) return false;
-  return Boolean(muted[threadKey]);
+  const entry = muted[threadKey];
+  if (!entry) return false;
+  if (entry === true) return true;
+  const untilMs = toMs(entry);
+  if (untilMs !== null) return untilMs > now;
+  return Boolean(entry);
 }
 
 function needsHumanThread(thread) {
@@ -79,8 +95,10 @@ export function buildCanonicalPortfolio({
   const questions = Array.isArray(openQuestions) ? openQuestions : [];
   const awItems = Array.isArray(activeWorkItems) ? activeWorkItems : [];
   const threadAssignments = organization?.threadAssignments ?? {};
+  const projectAliases = organization?.projectAliases ?? {};
   const customProjects = Array.isArray(organization?.projects) ? organization.projects : [];
-  const filterKey = projectFilter ? normalizeProjectKey(projectFilter) : null;
+  const resolvedFilter = projectFilter ? resolveProjectAlias(projectFilter, projectAliases) : null;
+  const filterKey = resolvedFilter ? normalizeProjectKey(resolvedFilter) : null;
 
   const openQuestionByThread = new Map();
   for (const q of questions) {
@@ -94,13 +112,15 @@ export function buildCanonicalPortfolio({
   }
 
   const buckets = new Map();
+  const seenQuestionIdsByBucket = new Map();
   const ensureBucket = (rawName) => {
-    const id = normalizeProjectKey(rawName);
+    const resolvedName = resolveProjectAlias(rawName, projectAliases);
+    const id = normalizeProjectKey(resolvedName);
     let bucket = buckets.get(id);
     if (!bucket) {
       bucket = {
         id,
-        name: String(rawName ?? "").trim() || id,
+        name: String(resolvedName ?? "").trim() || id,
         counts: {
           running: 0,
           waitingCi: 0,
@@ -118,8 +138,9 @@ export function buildCanonicalPortfolio({
         threads: []
       };
       buckets.set(id, bucket);
+      seenQuestionIdsByBucket.set(id, new Set());
     } else {
-      bucket.name = preferredDisplayName(bucket.name, rawName);
+      bucket.name = preferredDisplayName(bucket.name, resolvedName);
     }
     return bucket;
   };
@@ -129,12 +150,13 @@ export function buildCanonicalPortfolio({
   }
 
   const orphanedDecisions = [];
-  const seenOpenQIds = new Set();
+  const attachedOpenQIds = new Set();
 
   for (const t of threads) {
     if (!t?.key || t.excluded) continue;
     const projName = projectFromThread(t, threadAssignments);
     const bucket = ensureBucket(projName);
+    const bucketSeenQ = seenQuestionIdsByBucket.get(bucket.id);
     bucket.counts.total += 1;
     const actAt = t.lastActivityAt ?? t.lastAgentAt ?? null;
     if (actAt && (!bucket.latestActivityAt || String(actAt) > bucket.latestActivityAt)) {
@@ -143,8 +165,9 @@ export function buildCanonicalPortfolio({
 
     const qList = openQuestionByThread.get(t.key) ?? [];
     for (const q of qList) {
-      if (seenOpenQIds.has(q.id)) continue;
-      seenOpenQIds.add(q.id);
+      attachedOpenQIds.add(q.id);
+      if (bucketSeenQ.has(q.id)) continue;
+      bucketSeenQ.add(q.id);
       bucket.counts.needsYou += 1;
       bucket.openQuestions.push({
         id: q.id,
@@ -156,11 +179,12 @@ export function buildCanonicalPortfolio({
       });
     }
 
+    const threadMuted = isMutedThread(muted, t.key, now);
     if (t.state === "running") bucket.counts.running += 1;
     else if (t.state === "waiting-ci") bucket.counts.waitingCi += 1;
     else if (t.state === "done") bucket.counts.done += 1;
     else if (needsHumanThread(t)) {
-      if (qList.length === 0 && !isMutedThread(muted, t.key)) {
+      if (qList.length === 0 && !threadMuted) {
         bucket.counts.orphanedNeedsHuman += 1;
         const orphan = {
           threadKey: t.key,
@@ -171,7 +195,8 @@ export function buildCanonicalPortfolio({
           reason: clampText(t.reason ?? "needs owner decision", 160),
           prRef: t.pr?.ref ?? t.prRefs?.[0] ?? null,
           lastAgentAt: t.lastAgentAt ?? null,
-          lastUserAt: t.lastUserAt ?? null,
+          lastOwnerAt: t.lastOwnerAt ?? t.lastUserAt ?? null,
+          lastUserAt: t.lastOwnerAt ?? t.lastUserAt ?? null,
           lastAgentText: clampText(redactSecrets(t.lastAgentText ?? t.lastAgentTail ?? ""), 280) || null
         };
         bucket.orphanedDecisions.push(orphan);
@@ -188,17 +213,20 @@ export function buildCanonicalPortfolio({
       reason: clampText(t.reason ?? "", 120) || null,
       prRef: t.pr?.ref ?? t.prRefs?.[0] ?? null,
       hasOpenQuestion: qList.length > 0,
-      muted: isMutedThread(muted, t.key),
+      muted: threadMuted,
       lastActivityAt: actAt
     });
   }
 
   // Attach any open questions not linked to an in-scope thread
   for (const q of questions) {
-    if (!q || q.status !== "open" || seenOpenQIds.has(q.id)) continue;
-    seenOpenQIds.add(q.id);
+    if (!q || q.status !== "open" || attachedOpenQIds.has(q.id)) continue;
+    attachedOpenQIds.add(q.id);
     const prRepo = typeof q.prRef === "string" && q.prRef.includes("/") ? q.prRef.split("#")[0].split("/").pop() : null;
     const bucket = ensureBucket(prRepo || "General");
+    const bucketSeenQ = seenQuestionIdsByBucket.get(bucket.id);
+    if (bucketSeenQ.has(q.id)) continue;
+    bucketSeenQ.add(q.id);
     bucket.counts.needsYou += 1;
     bucket.openQuestions.push({
       id: q.id,
@@ -256,12 +284,17 @@ export function buildCanonicalPortfolio({
     ? matchingProjects.reduce((sum, p) => sum + p.activeWork.filter((a) => !a.ownerThreadKey).length, 0)
     : activeWorkUnowned;
 
+  const uniqueNeedsYouIds = new Set();
+  for (const p of matchingProjects) {
+    for (const q of p.openQuestions) uniqueNeedsYouIds.add(q.id);
+  }
+
   const totals = {
     projects: matchingProjects.length,
     threads: matchingProjects.reduce((sum, p) => sum + p.counts.total, 0),
     running: matchingProjects.reduce((sum, p) => sum + p.counts.running, 0),
     waitingCi: matchingProjects.reduce((sum, p) => sum + p.counts.waitingCi, 0),
-    needsYou: matchingProjects.reduce((sum, p) => sum + p.counts.needsYou, 0),
+    needsYou: uniqueNeedsYouIds.size,
     orphanedNeedsHuman: scopedOrphaned.length,
     stalled: matchingProjects.reduce((sum, p) => sum + p.counts.stalled, 0),
     activeWorkItems: scopedActiveWorkTotal,
@@ -305,25 +338,32 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
   for (const thread of threads) {
     if (!thread?.key || thread.excluded) continue;
     if (!needsHumanThread(thread)) continue;
-    if (isMutedThread(muted, thread.key)) continue;
+    if (isMutedThread(muted, thread.key, now)) continue;
     checked += 1;
     if (openThreadKeys.has(thread.key)) continue;
 
     const agentMs = toMs(thread.lastAgentAt) ?? toMs(thread.lastActivityAt);
-    const userMs = toMs(thread.lastUserAt);
+    const userMs = toMs(thread.lastOwnerAt) ?? toMs(thread.lastUserAt);
     // If the owner replied AFTER the latest agent ask, the agent isn't waiting on us.
     if (agentMs !== null && userMs !== null && userMs > agentMs) continue;
 
     const coversThread = (q) => q && (q.threadKey === thread.key || (Array.isArray(q.threadKeys) && q.threadKeys.includes(thread.key)));
 
-    // Respect explicit owner answer or dismissal made AFTER the agent's latest message.
-    const ownerHandledAfterAsk = allQuestions.some((q) => {
+    // Respect explicit owner answer, dismissal, or non-review supervisor resolution
+    // (e.g. a merged PR that settled the ask) recorded at/after the latest agent ask.
+    const settledAfterAsk = allQuestions.some((q) => {
       if (!coversThread(q)) return false;
-      if (q.status !== "answered" && q.status !== "dismissed") return false;
-      const handledMs = toMs(q.answeredAt) ?? toMs(q.updatedAt);
-      return handledMs !== null && (agentMs === null || handledMs >= agentMs);
+      if (q.status === "answered" || q.status === "dismissed") {
+        const handledMs = toMs(q.answeredAt) ?? toMs(q.updatedAt);
+        return handledMs !== null && (agentMs === null || handledMs >= agentMs);
+      }
+      if (q.status === "resolved" && q.resolvedBy !== "review") {
+        const resolvedMs = toMs(q.answeredAt) ?? toMs(q.updatedAt) ?? toMs(q.createdAt);
+        return resolvedMs !== null && (agentMs === null || resolvedMs >= agentMs);
+      }
+      return false;
     });
-    if (ownerHandledAfterAsk) continue;
+    if (settledAfterAsk) continue;
 
     // Respect an expired-question cooldown when no newer agent message arrived,
     // honoring followupReminderHours if configured (default 24h cooldown).
@@ -377,7 +417,7 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
       140
     );
     const body = askText || `Thread is waiting on your decision (${thread.reason || thread.state}).`;
-    const options = isReady ? ["Merge", "Review in chat", "Defer"] : ["Continue", "Review in chat", "Defer"];
+    const options = isReady ? ["merge", "open thread", "dismiss"] : ["open thread", "dismiss"];
 
     const q = store.upsertQuestion({
       dedupeKey,

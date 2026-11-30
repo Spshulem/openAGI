@@ -2093,7 +2093,8 @@ export class FleetSupervisor {
       // The judge does not read a thread whose answer waits (judgeNudges),
       // so its ask is not asked again: it stands until the agent speaks.
       const judgeAsk = question.askedBy === "judge";
-      const stale = (question.kind === "agent-ask" || question.kind === "agent-card") && !judgeAsk ? !asked.has(question.dedupeKey) : agentSince;
+      const reconciledAsk = question.playbook === "portfolio-reconcile" || String(question.dedupeKey ?? "").startsWith("reconcile:");
+      const stale = (question.kind === "agent-ask" || question.kind === "agent-card") && !judgeAsk && !reconciledAsk ? !asked.has(question.dedupeKey) : agentSince;
       if (ownerSince || stale) { this.store.settleQueuedAnswer(question.id, "superseded"); continue; }
       const route = chooseRoute(thread, this.mode === "auto" ? "auto" : "propose", deliveryState);
       if (!route) continue;

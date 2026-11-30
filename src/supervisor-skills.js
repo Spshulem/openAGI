@@ -6,7 +6,8 @@
 // user-edited skills are never clobbered.
 
 import fs from "node:fs";
-import { readSkill, writeSkill } from "./skill-files.js";
+import path from "node:path";
+import { readSkill, userSkillsDir, writeSkill } from "./skill-files.js";
 
 export const DEFAULT_SUPERVISOR_SKILLS = Object.freeze([
   {
@@ -55,9 +56,11 @@ export const DEFAULT_SUPERVISOR_SKILLS = Object.freeze([
 export function seedSupervisorSkills(dataDir, { skillsRegistry = null, overwrite = false } = {}) {
   const results = [];
   for (const spec of DEFAULT_SUPERVISOR_SKILLS) {
+    const filePath = path.join(userSkillsDir(dataDir), spec.name, "SKILL.md");
     const existing = readSkill(skillsRegistry, dataDir, spec.name);
-    if (existing && !overwrite) {
-      results.push({ name: spec.name, status: "kept", editable: existing.editable });
+    const existsOnDisk = fs.existsSync(filePath);
+    if ((existing || existsOnDisk) && !overwrite) {
+      results.push({ name: spec.name, status: "kept", editable: existing ? existing.editable : true });
       continue;
     }
     const savedPath = writeSkill(dataDir, spec.name, {
@@ -66,7 +69,7 @@ export function seedSupervisorSkills(dataDir, { skillsRegistry = null, overwrite
     });
     results.push({
       name: spec.name,
-      status: existing ? "updated" : "created",
+      status: (existing || existsOnDisk) ? "updated" : "created",
       path: savedPath,
       exists: fs.existsSync(savedPath)
     });
