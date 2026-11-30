@@ -17,7 +17,7 @@ import { batchActCards, normalizeBatchCardsInput } from './coordinator.js';
 import { isSuppressedByQuietCadence, normalizePreferences } from './preferences.js';
 import { rankCombinedSearchResults, searchFleet } from './search.js';
 
-const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|screen|click|feedback|diagnose|search|workspaces|hierarchy|ask-supervisor|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|preferences|route|tasks\/claim|sessions\/start|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
+const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|screen|click|feedback|diagnose|search|workspaces|hierarchy|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|preferences|route|tasks\/claim|sessions\/start|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
 
 export function createFleetCapability(supervisor) {
   const route = createFleetRoute({ supervisor });
@@ -55,11 +55,18 @@ export function createFleetCapability(supervisor) {
         if (typeof payload.body?.project === 'string') url.searchParams.set('project', payload.body.project);
         if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
       }
+      if (payload.path === '/fleet/api/catch-up/actions' && payload.method === 'GET') {
+        if (typeof payload.body?.after === 'string') url.searchParams.set('after', payload.body.after);
+        if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
+      }
       if (payload.path === '/fleet/api/active-work' && payload.method === 'GET') {
         if (typeof payload.body?.project === 'string') url.searchParams.set('project', payload.body.project);
         if (typeof payload.body?.theme === 'string') url.searchParams.set('theme', payload.body.theme);
         if (payload.body?.includeSnoozed !== undefined) url.searchParams.set('includeSnoozed', String(Boolean(payload.body.includeSnoozed)));
         if (payload.body?.includeDone !== undefined) url.searchParams.set('includeDone', String(Boolean(payload.body.includeDone)));
+        if (payload.body?.verifiedOnly !== undefined) url.searchParams.set('verifiedOnly', String(Boolean(payload.body.verifiedOnly)));
+        if (typeof payload.body?.verifiedSince === 'string') url.searchParams.set('verifiedSince', payload.body.verifiedSince);
+        if (typeof payload.body?.verifiedAfterId === 'string') url.searchParams.set('verifiedAfterId', payload.body.verifiedAfterId);
         if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
       }
       if (payload.path === '/fleet/api/repo-status') {
@@ -375,6 +382,7 @@ export class RemoteFleetSupervisor {
     const sequence = ++this.requestSequence;
     let reached = false;
     let status = null;
+    let responseBody = null;
     try {
       const isDelivering = method === 'POST' && (DELIVERING.test(path) || /^\/fleet\/api\/active-work\/[^/]+\/act$/.test(path));
       const result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request', { method, path, body }, { timeoutMs: isDelivering ? DELIVERY_TIMEOUT_MS : REQUEST_TIMEOUT_MS });
@@ -396,6 +404,7 @@ export class RemoteFleetSupervisor {
         this.emitIfChanged();
       }
       status = result.response?.status ?? null;
+      responseBody = result.response?.body ?? null;
       if (status !== 200) throw new Error(result.response?.body?.error || 'Fleet request failed');
       return result.response.body;
     } catch (error) {
@@ -419,7 +428,12 @@ export class RemoteFleetSupervisor {
       const timedOut = !reached && /timed out|timeout|aborted/i.test(rawMsg);
       throw Object.assign(new Error(failure.message), {
         reached, status, unsupportedRoute, timedOut, kind: failure.kind, retryable: failure.retryable, uncertain: failure.uncertain,
-        nodeAcknowledged: error?.nodeAcknowledged === true
+        nodeAcknowledged: error?.nodeAcknowledged === true,
+        // The computer's own refusal (for example a stale decision), so it
+        // reaches the device as given.
+        responseCode: reached && typeof responseBody?.code === 'string' ? responseBody.code : null,
+        responseReason: reached && typeof responseBody?.reason === 'string' ? responseBody.reason : null,
+        responseError: reached && typeof responseBody?.error === 'string' ? responseBody.error : null
       });
     }
   }
@@ -873,6 +887,10 @@ export class RemoteFleetSupervisor {
   async startPaseoSession(input = {}) { return (await this.request('POST', '/fleet/api/sessions/start', input)).session ?? null; }
   async claimTask(input = {}) { return await this.request('POST', '/fleet/api/tasks/claim', input); }
   async getActiveWork(input = {}) { return this.request('GET', '/fleet/api/active-work', input); }
+  async catchUpActions(input = {}) {
+    const { state: _state, ...rest } = await this.request('GET', '/fleet/api/catch-up/actions', input);
+    return rest;
+  }
   async trackWork(input = {}) {
     const { state: _state, activeWork: _aw, ...rest } = await this.request('POST', '/fleet/api/active-work', input);
     return rest;
@@ -1098,6 +1116,11 @@ export class RemoteFleetSupervisor {
       const delivery = withDeliveryOutcome(res.delivery);
       return { ...res, delivery, ...(res.outcome ? {} : { outcome: deliveryOutcome(delivery) }) };
     } catch (error) {
+      // The fleet computer, which owns the decision, found it answered,
+      // resolved or replaced since the device showed it: nothing ran there.
+      if (error.status === 409 && error.responseCode === 'stale') {
+        return { ok: false, kind: 'stale', status: 'stale', reason: error.responseReason ?? 'resolved', detail: error.responseError ?? String(error.message ?? '') };
+      }
       const legacyRouteMissing = Boolean(error.unsupportedRoute) || /unknown fleet route|unsupported fleet request/i.test(String(error?.message ?? ''));
       if (error.status === 404 && !legacyRouteMissing) return null;
       if (!legacyRouteMissing) {
@@ -1111,7 +1134,12 @@ export class RemoteFleetSupervisor {
         const toAgent = kind === 'answer' || kind === 'reply';
         const shown = (typeof input?.value === 'string' && input.value.trim()) || action?.value || kind;
         const { question, delivery } = this.answerNotTaken(card?.questionId ?? qid, shown, error, kind === 'reply' ? 'reply' : 'answer', { note: toAgent });
-        return { ok: false, kind, status: 'blocked', detail: delivery.detail, question, ...(toAgent ? { outcome: delivery.outcome, delivery } : {}) };
+        // A merge, archive or other action the computer may have run (it
+        // acknowledged the request, or the request timed out after reaching
+        // it) is ambiguous: never treated as not done.
+        const mayHaveRun = error?.nodeAcknowledged === true || error?.uncertain === true || error?.timedOut === true;
+        const outcome = toAgent ? delivery.outcome : (mayHaveRun ? 'ambiguous' : 'refused');
+        return { ok: false, kind, status: 'blocked', detail: delivery.detail, question, outcome, ...(toAgent ? { delivery } : {}) };
       }
       if (!this.questionsAuthoritative) await this.request('GET', '/fleet/api/state').catch(() => {});
       if (this.questionsAuthoritative) this.state.lastError = null;
