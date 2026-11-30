@@ -391,6 +391,10 @@ final class SharedConversationClientTests: XCTestCase {
                 if state.turns.count == 1 { return (ok, Data()) }
                 return (ok, Data("event: session\ndata: {\"id\":\"devices:agent:main\",\"messageCount\":1}\n\nevent: final\ndata: {\"reply\":\"Done.\"}\n\n".utf8))
             }
+            if request.url?.path.hasSuffix("/turns") == true {
+                // Main never took it: safe to send again with the same id.
+                return (ok, Data(#"{"active":[],"turns":[{"requestId":"\#(state.turns.first ?? "")","state":"unknown"}]}"#.utf8))
+            }
             return (ok, Data(#"{"thread":"agent","messages":[],"nextBefore":null,"inFlight":[]}"#.utf8))
         }
         let conversation = ChatConversation(thread: .agent, client: makeClient(),
@@ -406,6 +410,116 @@ final class SharedConversationClientTests: XCTestCase {
         XCTAssertEqual(conversation.messages.last?.text, "Done.")
         await conversation.resume()
         XCTAssertEqual(state.turns.count, 2, "resent once, not on every return")
+        conversation.pauseRecovery()
+    }
+
+    // The 09:36 case: main stored and answered the message, but the stream
+    // went before its `session` frame. The phone must not say "Not sent" or
+    // resend; it finds the answer in main's history by the turn id.
+    @MainActor
+    func testALostAcknowledgmentAfterMainAcceptedShowsTheAnswerAndNeverResends() async throws {
+        final class State: @unchecked Sendable { var turn = "" }
+        let state = State()
+        StubProtocol.handler = { [self] request in
+            Self.requests.append(request)
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/message" {
+                state.turn = (try? self.body(of: request)["requestId"] as? String) ?? ""
+                return (ok, Data())   // stored by main; the acknowledgment never arrives
+            }
+            if request.url?.path.hasSuffix("/turns") == true {
+                return (ok, Data(#"{"active":[],"turns":[{"requestId":"\#(state.turn)","state":"done"}]}"#.utf8))
+            }
+            let user = #"{"id":"m1","role":"user","text":"onboarding question","at":"2026-11-30T17:36:24.426Z","requestId":"\#(state.turn)"}"#
+            let reply = #"{"id":"m2","role":"assistant","text":"Here is the onboarding answer.","at":"2026-11-30T17:37:44.787Z","requestId":"\#(state.turn)"}"#
+            return (ok, Data(#"{"thread":"agent","messages":[\#(user),\#(reply)],"nextBefore":null,"inFlight":[]}"#.utf8))
+        }
+        let conversation = ChatConversation(thread: .agent, client: makeClient(),
+                                            store: ChatHistoryStore(thread: "agent", directory: directory), nodeID: "mobile:abc")
+        await conversation.send("onboarding question")
+        XCTAssertEqual(conversation.messages.map(\.text), ["onboarding question", "Here is the onboarding answer."])
+        XCTAssertFalse(conversation.messages.contains { $0.isFailed || $0.deliveryUnknown }, "never shown as not sent")
+        await conversation.resume()
+        XCTAssertEqual(Self.requests.filter { $0.url?.path == "/message" }.count, 1, "never resent")
+        conversation.pauseRecovery()
+    }
+
+    // Main cannot be reached after the stream went: delivery stays unknown
+    // (not failed, nothing resent) until main can be asked; reconnecting
+    // settles it from main's history.
+    @MainActor
+    func testUnknownDeliveryWaitsForMainAndSettlesOnReconnect() async throws {
+        final class State: @unchecked Sendable { var turn = ""; var online = false }
+        let state = State()
+        StubProtocol.handler = { [self] request in
+            Self.requests.append(request)
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/message" {
+                state.turn = (try? self.body(of: request)["requestId"] as? String) ?? ""
+                return (ok, Data())
+            }
+            guard state.online else { return (HTTPURLResponse(url: request.url!, statusCode: 502, httpVersion: nil, headerFields: nil)!, Data()) }
+            if request.url?.path.hasSuffix("/turns") == true {
+                return (ok, Data(#"{"active":[{"requestId":"\#(state.turn)","stage":"model"}],"turns":[{"requestId":"\#(state.turn)","state":"running"}]}"#.utf8))
+            }
+            let user = #"{"id":"m1","role":"user","text":"hello","at":"2026-11-30T17:36:24.426Z","requestId":"\#(state.turn)"}"#
+            return (ok, Data(#"{"thread":"agent","messages":[\#(user)],"nextBefore":null,"inFlight":[{"requestId":"\#(state.turn)","stage":"model"}]}"#.utf8))
+        }
+        let conversation = ChatConversation(thread: .agent, client: makeClient(),
+                                            store: ChatHistoryStore(thread: "agent", directory: directory), nodeID: "mobile:abc")
+        await conversation.send("hello")
+        let waiting = try XCTUnwrap(conversation.messages.last)
+        XCTAssertTrue(waiting.deliveryUnknown, "unknown, not failed, while main can't be asked")
+        XCTAssertFalse(waiting.isFailed)
+        XCTAssertEqual(waiting.text, ChatHistoryCodec.unknownDeliveryText)
+        state.online = true
+        await conversation.refresh()
+        let settled = try XCTUnwrap(conversation.messages.last)
+        XCTAssertTrue(settled.isDetached && settled.accepted, "main has it and is working: followed, not resent")
+        XCTAssertFalse(settled.deliveryUnknown || settled.isFailed)
+        XCTAssertEqual(Self.requests.filter { $0.url?.path == "/message" }.count, 1)
+        conversation.pauseRecovery()
+    }
+
+    // Failure before main accepted it: Retry resends in place under the same
+    // turn id; repeated taps send it once; the next message still works.
+    @MainActor
+    func testRetryAfterAFailedSendIsOneTapSafeOnRepeatedTapsAndTheNextMessageWorks() async throws {
+        final class State: @unchecked Sendable { var turns: [String] = []; var failFirst = true }
+        let state = State()
+        StubProtocol.handler = { [self] request in
+            Self.requests.append(request)
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/message" {
+                state.turns.append((try? self.body(of: request)["requestId"] as? String) ?? "")
+                if state.failFirst && state.turns.count <= 2 { return (ok, Data()) }   // never accepted
+                return (ok, Data("event: session\ndata: {\"id\":\"devices:agent:main\",\"messageCount\":1}\n\nevent: final\ndata: {\"reply\":\"Done.\"}\n\n".utf8))
+            }
+            if request.url?.path.hasSuffix("/turns") == true {
+                return (ok, Data(#"{"active":[],"turns":[{"requestId":"\#(state.turns.first ?? "")","state":"unknown"}]}"#.utf8))
+            }
+            return (ok, Data(#"{"thread":"agent","messages":[],"nextBefore":null,"inFlight":[]}"#.utf8))
+        }
+        let conversation = ChatConversation(thread: .agent, client: makeClient(),
+                                            store: ChatHistoryStore(thread: "agent", directory: directory), nodeID: "mobile:abc")
+        await conversation.send("onboarding question")
+        await conversation.resume()   // the one automatic resend (same id) also fails
+        let failed = try XCTUnwrap(conversation.messages.last)
+        XCTAssertTrue(failed.isFailed && failed.retrySafe, "Not sent, with Retry")
+        XCTAssertEqual(state.turns.count, 2)
+        XCTAssertEqual(conversation.messages.first?.text, "onboarding question", "the text stays in its bubble")
+
+        state.failFirst = false
+        async let first: Void = conversation.retry(failed)
+        async let second: Void = conversation.retry(failed)
+        _ = await (first, second)
+        XCTAssertEqual(state.turns.count, 3, "two taps, one resend")
+        XCTAssertEqual(Set(state.turns).count, 1, "every try carries the original turn id")
+        XCTAssertEqual(conversation.messages.map(\.text), ["onboarding question", "Done."], "resent in place, not a new row")
+
+        await conversation.send("next message")
+        XCTAssertEqual(conversation.messages.suffix(2).map(\.text), ["next message", "Done."])
+        XCTAssertNotEqual(state.turns.last, state.turns.first, "a new message is a new turn")
         conversation.pauseRecovery()
     }
 

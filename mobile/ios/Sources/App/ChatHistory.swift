@@ -33,6 +33,10 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var autoRetry = false
     // Main lost this turn before it finished (restart): a retry is a new turn.
     var newRequestOnRetry = false
+    // Sent, but the connection went before OpenAGI confirmed it: delivery is
+    // unknown until its history (by turn id) says whether it arrived. Not a
+    // failure, and never resent before that check.
+    var deliveryUnknown = false
 
     init(id: UUID = UUID(), role: Role, text: String, isStreaming: Bool = false, isFailed: Bool = false,
          timestamp: Date = Date(), serverID: String? = nil, sourceNodeId: String? = nil, sourceName: String? = nil, attachments: [ChatAttachment] = []) {
@@ -56,7 +60,10 @@ enum ChatHistoryCodec {
     // finish. Android says the same thing.
     static let stoppedText = "Reply stopped when the app closed."
     static let stillWorking = "Still working…"
-    static let unconfirmedText = "Not sent: the connection dropped before OpenAGI confirmed it."
+    // Delivery unknown: the connection went before OpenAGI confirmed the send.
+    static let unknownDeliveryText = "Not confirmed yet. Checking whether OpenAGI got it…"
+    // Confirmed failure: OpenAGI's history shows it never arrived.
+    static let unconfirmedText = "Not sent: OpenAGI didn't get it."
 
     static func saved(_ message: ChatMessage) -> SavedChatEntry {
         // A reply main has accepted is still coming: keep recovering it after
@@ -65,10 +72,12 @@ enum ChatHistoryCodec {
             return SavedChatEntry(id: message.id, serverID: message.serverID, role: "assistant", at: message.timestamp,
                                   text: "", failed: false, retrySafe: false, requestID: message.requestID, detached: true)
         }
-        // A send main never confirmed: offer it again, and retry it once.
-        if message.isStreaming, message.requestID != nil, !message.accepted {
+        // A send main never confirmed (cut off, or the app died mid-send):
+        // delivery unknown, checked against main's history before any resend.
+        if (message.isStreaming || message.deliveryUnknown), message.requestID != nil, !message.accepted {
             return SavedChatEntry(id: message.id, serverID: message.serverID, role: "assistant", at: message.timestamp,
-                                  text: unconfirmedText, failed: true, retrySafe: true, requestID: message.requestID, autoRetry: true)
+                                  text: unknownDeliveryText, failed: false, retrySafe: true, requestID: message.requestID,
+                                  deliveryUnknown: true)
         }
         let stopped = message.isStreaming && !message.isFailed
         return SavedChatEntry(
@@ -104,6 +113,11 @@ enum ChatHistoryCodec {
         message.requestID = entry.requestID
         message.autoRetry = entry.autoRetry ?? false
         message.newRequestOnRetry = entry.newRequestOnRetry ?? false
+        if entry.deliveryUnknown == true, entry.requestID != nil {
+            message.deliveryUnknown = true
+            message.isFailed = false
+            message.retrySafe = entry.retrySafe ?? true
+        }
         if entry.detached == true, entry.requestID != nil {
             message.isStreaming = true
             message.isDetached = true
@@ -321,10 +335,24 @@ enum ChatTurnRecovery {
     static let interruptedText = "This reply stopped before it finished (OpenAGI restarted)."
     static let staleText = "No reply yet. OpenAGI may still be working on it."
 
-    static func resolve(_ messages: [ChatMessage], page: ConversationPage, now: Date = Date()) -> [ChatMessage] {
+    // Phone and hub clocks can differ: a page "covers" a send only when its
+    // oldest line is at least this much older than the send.
+    static let clockMargin: TimeInterval = 60
+
+    /// `concludeNeverReceived`: history may decide a send never arrived (only
+    /// for a main without GET …/turns, which answers that exactly).
+    static func resolve(_ messages: [ChatMessage], page: ConversationPage, now: Date = Date(),
+                        concludeNeverReceived: Bool = true) -> [ChatMessage] {
         let running = Set((page.inFlight ?? []).map(\.requestId))
         var result: [ChatMessage] = []
         for var message in messages {
+            // Delivery unknown, or marked never received and waiting for its
+            // one resend: main's history decides (it may have arrived late).
+            if (message.deliveryUnknown || (message.isFailed && message.autoRetry)), let id = message.requestID {
+                result.append(contentsOf: reconcileUnknown(message, id: id, page: page, running: running,
+                                                           concludeNeverReceived: concludeNeverReceived))
+                continue
+            }
             guard message.isDetached, let id = message.requestID else { result.append(message); continue }
             // Main stored the reply (or its failure record): show that instead.
             if page.messages.contains(where: { $0.role == .assistant && $0.requestId == id }) { continue }
@@ -345,6 +373,79 @@ enum ChatTurnRecovery {
         return result
     }
 
+    // A send whose acknowledgment was lost, checked against main's history by
+    // its turn id. Nothing is resent here; a send main never got is marked
+    // for its one automatic resend under the same id (main runs it once).
+    private static func reconcileUnknown(_ message: ChatMessage, id: String, page: ConversationPage, running: Set<String>,
+                                         concludeNeverReceived: Bool) -> [ChatMessage] {
+        // It went through and main answered: the stored reply shows instead.
+        if page.messages.contains(where: { $0.role == .assistant && $0.requestId == id }) { return [] }
+        var settled = message
+        settled.deliveryUnknown = false
+        // It went through and main is working on it.
+        if running.contains(id) {
+            settled.accepted = true
+            settled.isDetached = true
+            settled.isStreaming = true
+            settled.isFailed = false
+            settled.text = ""
+            settled.activity = ChatHistoryCodec.stillWorking
+            return [settled]
+        }
+        let asked = page.messages.contains { $0.role == .user && $0.requestId == id }
+        // Main stored it but is not running it and never answered: lost.
+        if asked && page.inFlight != nil {
+            return [failed(message, text: interruptedText, newRequest: true)]
+        }
+        // Only a page that reaches back past the send, from a main that lists
+        // its running turns, can show it never arrived.
+        let oldest = page.messages.map(\.at).min()
+        let covers = page.nextBefore == nil || (oldest.map { $0 <= message.timestamp.addingTimeInterval(-clockMargin) } ?? false)
+        if concludeNeverReceived && !asked && page.inFlight != nil && covers {
+            var notSent = failed(message, text: ChatHistoryCodec.unconfirmedText, newRequest: false)
+            notSent.autoRetry = true
+            return [notSent]
+        }
+        return [message]
+    }
+
+    /// Settles sends whose delivery is unknown from main's own answer
+    /// (GET …/turns). Never resends; marks a turn main never took for its one
+    /// resend under the same id, and only while main runs nothing in the thread.
+    static func apply(_ states: TurnStates, to messages: [ChatMessage]) -> [ChatMessage] {
+        var result: [ChatMessage] = []
+        for message in messages {
+            guard message.deliveryUnknown || (message.isFailed && message.autoRetry), let id = message.requestID,
+                  let state = states.state(of: id) else { result.append(message); continue }
+            switch state {
+            case "done", "failed":
+                // Its reply or failure record is in history: that shows.
+                continue
+            case "running", "queued":
+                var working = message
+                working.deliveryUnknown = false
+                working.isFailed = false
+                working.autoRetry = false
+                working.accepted = true
+                working.isDetached = true
+                working.isStreaming = true
+                working.text = ""
+                working.activity = ChatHistoryCodec.stillWorking
+                result.append(working)
+            case "interrupted":
+                result.append(failed(message, text: interruptedText, newRequest: true))
+            case "unknown":
+                guard states.active.isEmpty else { result.append(message); continue }
+                var notSent = failed(message, text: ChatHistoryCodec.unconfirmedText, newRequest: false)
+                notSent.autoRetry = message.deliveryUnknown ? true : message.autoRetry
+                result.append(notSent)
+            default:
+                result.append(message)
+            }
+        }
+        return result
+    }
+
     private static func failed(_ message: ChatMessage, text: String, newRequest: Bool) -> ChatMessage {
         var failed = message
         failed.isStreaming = false
@@ -354,6 +455,7 @@ enum ChatTurnRecovery {
         failed.retrySafe = true
         failed.text = text
         failed.newRequestOnRetry = newRequest
+        failed.deliveryUnknown = false
         return failed
     }
 }
