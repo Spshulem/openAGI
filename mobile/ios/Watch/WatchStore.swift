@@ -230,8 +230,13 @@ final class WatchStore: NSObject {
     }
 
     fileprivate func setReachable(_ reachable: Bool) {
+        let regained = reachable && !phoneReachable
         phoneReachable = reachable
-        if reachable { deliver() }
+        guard reachable else { return }
+        deliver()
+        // Back in reach (wrist raised, Bluetooth back): a refresh asked for
+        // while out of reach may never arrive, so ask for the phone's view now.
+        if regained { refresh() }
     }
 
     /// UI-test and screenshot fixtures only.
