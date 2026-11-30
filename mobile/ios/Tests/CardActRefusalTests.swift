@@ -92,6 +92,20 @@ final class CardActRefusalTests: XCTestCase {
         // Proven never sent: retried either way.
         StubProtocol.failure = URLError(.notConnectedToInternet)
         if case .failed(_, true) = await client.actOnCard(action, deduplicated: false) {} else { XCTFail("offline is retried") }
+        // An answer that is a server error (a proxy's 502 after forwarding)
+        // does not prove it never ran either; a rate limit does.
+        StubProtocol.failure = nil
+        for status in [500, 502, 503, 504] {
+            StubProtocol.handler = { request in
+                (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, Data("<html>Bad Gateway</html>".utf8))
+            }
+            guard case .unconfirmed = await client.actOnCard(action, deduplicated: false) else { return XCTFail("HTTP \(status) may have run: never resent") }
+            if case .failed(_, true) = await client.actOnCard(action, deduplicated: true) {} else { XCTFail("HTTP \(status): a hub with keys retries safely") }
+        }
+        StubProtocol.handler = { request in
+            (HTTPURLResponse(url: request.url!, statusCode: 429, httpVersion: nil, headerFields: nil)!, Data(#"{"error":"Too many requests"}"#.utf8))
+        }
+        if case .failed(_, true) = await client.actOnCard(action, deduplicated: false) {} else { XCTFail("a rate limit is retried") }
     }
 
     func testTransportFailuresStillSayCantReach() async throws {

@@ -141,9 +141,12 @@ final class SupervisorActionCenter {
         case let .chat(text):
             // The shared Supervisor conversation's queue: the same
             // conversation as typed text, and the action id as the turn id,
-            // so a resend is one message.
+            // so a resend is one message. The owner's Try again after the hub
+            // answered how that turn ended (a restart cut it off, it failed)
+            // is a new message: a new round, a new turn id. The same id would
+            // only get the same answer back.
             do {
-                let reply = try await client.enqueueQueuedMessage(thread: .supervisor, text: text, requestId: Self.turnID(action.id))
+                let reply = try await client.enqueueQueuedMessage(thread: .supervisor, text: text, requestId: Self.turnID(action.id, round: keyRound))
                 // A reply that does not name this message proves nothing: not
                 // settled, retried under the same turn id (the queue keeps one).
                 guard reply.acknowledged else {
@@ -169,9 +172,12 @@ final class SupervisorActionCenter {
         return read
     }
 
-    /// The hub's turn ids are `[A-Za-z0-9_-]{8,128}`.
-    static func turnID(_ actionID: String) -> String {
-        String(actionID.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "-" }.prefix(128))
+    /// The hub's turn ids are `[A-Za-z0-9_-]{8,128}`. Round 0 is the action
+    /// id itself; each later round (`keyRound`) is a different turn.
+    static func turnID(_ actionID: String, round: Int = 0) -> String {
+        let suffix = round > 0 ? "-r\(round)" : ""
+        let base = actionID.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "-" }
+        return String(base.prefix(128 - suffix.count)) + suffix
     }
 
     private func report(_ action: SupervisorDeviceAction, _ state: SupervisorActionState) {

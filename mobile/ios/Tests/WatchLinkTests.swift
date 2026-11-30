@@ -171,6 +171,40 @@ final class WatchLinkTests: XCTestCase {
     }
 
     @MainActor
+    func testTryAgainAfterTheHubSaysHowTheMessageEndedSendsANewMessage() async throws {
+        final class Seen: @unchecked Sendable { var ids: [String] = [] }
+        let seen = Seen()
+        StubProtocol.failure = nil
+        StubProtocol.handler = { request in
+            Self.requests.append(request)
+            let id = Self.json(request)["requestId"] as? String ?? ""
+            seen.ids.append(id)
+            // The first turn was cut off by a restart: the hub answers that
+            // id with how it ended, every time.
+            let body = id == "watch-act-5e6f7a8b"
+                ? #"{"requestId":"\#(id)","duplicate":true,"outcome":"interrupted"}"#
+                : #"{"requestId":"\#(id)","duplicate":false,"queue":{"revision":2,"items":[]}}"#
+            return (HTTPURLResponse(url: request.url!, statusCode: 202, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        let center = center()
+        let action = SupervisorDeviceAction(id: "watch-act-5e6f7a8b", kind: .chat(text: "Synthetic: is the docs build green?"),
+                                            target: SupervisorActionTarget(headline: "Supervisor chat"), label: "Send", origin: .watch)
+        center.submit(action)
+        let ended = try await settle(center, action.id)
+        guard case .failed(_, false) = ended else { return XCTFail("ended on the hub: not retried on its own: \(ended)") }
+        center.retry(action.id)
+        var state = ended
+        for _ in 0..<200 {
+            if let s = center.state(of: action.id), s.hubHasIt { state = s; break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(state.hubHasIt, "sent as a new message: \(state)")
+        XCTAssertEqual(seen.ids, ["watch-act-5e6f7a8b", "watch-act-5e6f7a8b-r1"], "a new turn id, not the ended one again")
+        XCTAssertEqual(SupervisorActionCenter.turnID(String(repeating: "a", count: 140), round: 2).count, 128)
+        XCTAssertTrue(SupervisorActionCenter.turnID(String(repeating: "a", count: 140), round: 2).hasSuffix("-r2"))
+    }
+
+    @MainActor
     func testAQueueReplyThatDoesNotNameTheMessageIsNotSettledAsSent() async throws {
         stub(status: 202, body: "{}")
         let center = center()

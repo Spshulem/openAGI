@@ -890,7 +890,14 @@ public actor DaemonClient {
                 return SupervisorActionResult.transportFailure("no answer from OpenAGI")
             }
             let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            return SupervisorActionResult.state(httpStatus: http.statusCode, body: json)
+            let state = SupervisorActionResult.state(httpStatus: http.statusCode, body: json)
+            // A server error can come after the action ran (a proxy's 502
+            // when its upstream dropped after forwarding): without one action
+            // per key, never resent on its own either.
+            if !deduplicated, http.statusCode >= 500, case .failed(_, true) = state {
+                return .unconfirmed("OpenAGI had a problem (HTTP \(http.statusCode)) and it may have gone through. This OpenAGI can't make a resend one action. Not resent: check before sending it again.")
+            }
+            return state
         } catch {
             if !deduplicated && !Self.neverSent(error) {
                 return .unconfirmed("It may have reached OpenAGI, and this OpenAGI can't make a resend one action. Not resent: check before sending it again.")
