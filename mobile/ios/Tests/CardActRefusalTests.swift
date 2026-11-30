@@ -45,6 +45,15 @@ final class CardActRefusalTests: XCTestCase {
         XCTAssertEqual(SupervisorFormat.refusalNote(gateway, op: "merge").text, "OpenAGI refused (HTTP 502): no reason given.")
     }
 
+    func testAStaleDecisionSaysItChangedBeforeItWasSent() async throws {
+        let stale = try await refusal(status: 409, body: #"{"error":"The pull request moved to a new head (def5678). Nothing was sent; review it again.","code":"stale","reason":"superseded","sent":false}"#)
+        XCTAssertTrue(stale.stale)
+        XCTAssertTrue(stale.nothingSent)
+        XCTAssertEqual(SupervisorFormat.refusalNote(stale, op: "merge").text,
+                       "This decision changed before it was sent. Nothing was sent. Review it again.")
+        XCTAssertEqual(SupervisorFormat.refusalNote(stale, op: "answer").text, FleetCardActRefusal.staleText)
+    }
+
     func testAnUnreadableReplyMayHaveGoneThrough() async throws {
         let unreadable = try await refusal(status: 200, body: "not json")
         XCTAssertTrue(unreadable.unreadable)
@@ -56,6 +65,7 @@ final class CardActRefusalTests: XCTestCase {
 
     func testStatusesTheAppAlreadyExplainsKeepTheirMeaning() async throws {
         for (status, expected) in [(404, DaemonError.notFound), (409, DaemonError.conflict), (401, DaemonError.unauthorized)] {
+            // (A 409 without code "stale" is still "already answered".)
             do {
                 _ = try await client(status: status, body: #"{"error":"x"}"#).fleetActCard(id: "fq_merge", op: "merge")
                 XCTFail("expected \(status) to throw")
