@@ -3707,15 +3707,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           : null;
         return sendJson(res, 200, { ok: true, tracked });
       }
-      if (pathname.startsWith("/fleet/api/")) {
-        res.setHeader("Cache-Control", "no-store");
-        const acceptsImages = method === "POST" && (
-          pathname === "/fleet/api/send"
-          || pathname === "/fleet/api/sessions/start"
-          || pathname === "/fleet/api/dispatch"
-          || /^\/fleet\/api\/cards\/[^/]+\/act$/.test(pathname)
-        );
-        const bodyLimit = acceptsImages ? MAX_IMAGE_MESSAGE_BODY : 32 * 1024;
+      const resolveRequestActor = () => {
         const authToken = getAuthToken();
         const hasQueryToken = Boolean(url.searchParams.get("token"));
         const cookieAuthenticated = Boolean(
@@ -3730,7 +3722,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         );
         const ownerProxyAuthenticated = Boolean(ownerProxyRoute && requestNodeId);
         const mobileOwnerAuthenticated = Boolean(mobileNodeRoute && nodeScopedAuth && requestNodeId);
-        const fleetActor = resolveFleetRequestActor(req, {
+        return resolveFleetRequestActor(req, {
           cookieAuthenticated,
           ownerTokenAuthenticated,
           mobileOwnerAuthenticated,
@@ -3739,6 +3731,17 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           requestNodeId,
           authEnabled: Boolean(authToken)
         });
+      };
+      if (pathname.startsWith("/fleet/api/")) {
+        res.setHeader("Cache-Control", "no-store");
+        const acceptsImages = method === "POST" && (
+          pathname === "/fleet/api/send"
+          || pathname === "/fleet/api/sessions/start"
+          || pathname === "/fleet/api/dispatch"
+          || /^\/fleet\/api\/cards\/[^/]+\/act$/.test(pathname)
+        );
+        const bodyLimit = acceptsImages ? MAX_IMAGE_MESSAGE_BODY : 32 * 1024;
+        const fleetActor = resolveRequestActor();
         const result = await fleetRoute(method, pathname, url, () => readJsonLimited(req, bodyLimit), {
           actor: fleetActor.by,
           actorVia: fleetActor.via
@@ -3777,7 +3780,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const fleetDismissId = action === "dismiss" && item.sourceRef?.kind === "fleet" ? item.sourceRef.id : null;
         if (fleetDismissId) runtime.fleetSupervisor?.beginOutreachDecision?.(fleetDismissId);
         try {
-          const applied = await applyOutreachAction(runtime, item, action, body.note);
+          const applied = await applyOutreachAction(runtime, item, action, body.note, { actor: resolveRequestActor() });
           if (applied?.pendingAction) {
             queueApprovalContinuation(applied.pendingAction, applied.invokeResult);
           }
@@ -3839,7 +3842,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "POST" && pathname.startsWith("/pending-actions/") && pathname.endsWith("/approve")) {
         const id = decodeURIComponent(pathname.slice("/pending-actions/".length, -"/approve".length));
-        const executed = await executeApprovedAction(runtime, id, { decidedBy: "user", continuation: queueApprovalContinuation });
+        const executed = await executeApprovedAction(runtime, id, {
+          decidedBy: "user",
+          continuation: queueApprovalContinuation,
+          actor: resolveRequestActor()
+        });
         return sendJson(res, executed.status, executed.body);
       }
       if (method === "POST" && pathname.startsWith("/pending-actions/") && pathname.endsWith("/deny")) {
@@ -5458,7 +5465,7 @@ function recordRetirementOutcome(runtime, task, { draftId, by, reason }) {
 
 // Map an outreach action to the real action on the underlying source. Throws
 // on a failed delegation so the route can mark the item status:"error".
-async function applyOutreachAction(runtime, item, action, note) {
+async function applyOutreachAction(runtime, item, action, note, { actor = null } = {}) {
   if (action === "dismiss") {
     if (item.sourceRef?.kind === "fleet") {
       if (!runtime.fleetSupervisor) throw new Error("Fleet supervisor unavailable");
@@ -5489,7 +5496,7 @@ async function applyOutreachAction(runtime, item, action, note) {
         if (a.status !== "pending") {
           throw outreachActionConflict(`pending action already ${a.status}`);
         }
-        const executed = await executeApprovedAction(runtime, ref.id, { decidedBy: "user" });
+        const executed = await executeApprovedAction(runtime, ref.id, { decidedBy: "user", actor });
         if (!executed.invokeResult) throw outreachActionConflict(`pending ${executed.body?.error ?? "action already claimed"}`);
         a = executed.action;
         const r = executed.invokeResult;

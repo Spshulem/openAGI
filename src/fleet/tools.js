@@ -8,6 +8,7 @@
 
 import crypto from "node:crypto";
 import { isOwnerPrincipal } from "../owner-authority.js";
+import { isVerifiedApprovalActor } from "../approval-executor.js";
 import { SUPERVISOR_PREFIX, threadHealth } from "./classify.js";
 import { normalizeBatchCardsInput, selectBatchTargetCards } from "./coordinator.js";
 import { ACTIVE_WORK_TOOL_NAMES, registerActiveWorkTools } from "./active-work.js";
@@ -77,6 +78,9 @@ function resolveFleetToolActor(context) {
       ? `node:${nodeId}`
       : (viaKind && viaKind !== "owner" ? viaKind : null);
     return { by: "owner", via };
+  }
+  if (isVerifiedApprovalActor(context?.__approvalActor)) {
+    return { by: context.__approvalActor.by, via: context.__approvalActor.via ?? null };
   }
   const sessionSlug = typeof context?.sessionId === "string"
     ? context.sessionId.trim().replace(/[^A-Za-z0-9._:@/-]+/g, "_").slice(0, 64)

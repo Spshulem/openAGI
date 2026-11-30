@@ -16,6 +16,7 @@ import { ownAction, buildCatchUp } from "../src/fleet/catch-up.js";
 import { ToolRegistry } from "../src/tool-registry.js";
 import { PendingActionStore } from "../src/pending-actions.js";
 import { ownerPrincipal } from "../src/owner-authority.js";
+import { executeApprovedAction } from "../src/approval-executor.js";
 import { MOBILE_PLATFORM } from "../src/mobile-node.js";
 
 const AUTH_TOKEN = "test-owner-token-secret";
@@ -329,6 +330,55 @@ test("HTTP preference & card acts attribute phone owner-proxy, Mac app, cookie U
   const actScript = latestPrefAction();
   assert.equal(actScript.by, "client:automation-script");
   assert.notEqual(actScript.by, "owner");
+
+  // 9. Queued fleet_preferences approved via HTTP /pending-actions/:id/approve carries live approving surface identity
+  const queuePrefAction = async (cadence, sessionId) => {
+    const queued = await runtime.tools.invoke("fleet_preferences", { cadence }, { sessionId });
+    assert.equal(queued.ok, true);
+    assert.equal(queued.result?.status, "awaiting_confirmation");
+    return queued.result.actionId;
+  };
+
+  // 9a. Approved from owner cookie UI -> by:"owner", via:"ui"
+  const cookieActionId = await queuePrefAction("detailed", "voice-session-1");
+  const resApproveCookie = await fetch(`${base}/pending-actions/${encodeURIComponent(cookieActionId)}/approve`, {
+    method: "POST",
+    headers: { cookie: `openagi_token=${AUTH_TOKEN}`, "user-agent": "Mozilla/5.0" }
+  });
+  assert.equal(resApproveCookie.status, 200);
+  const actApprovedCookie = latestPrefAction();
+  assert.equal(actApprovedCookie.by, "owner");
+  assert.equal(actApprovedCookie.via, "ui");
+  assert.equal(actApprovedCookie.playbook, "owner-preference");
+
+  // 9b. Approved from paired mobile phone -> by:"owner", via:"node:nd_iphone_1"
+  const phoneActionId = await queuePrefAction("balanced", "voice-session-2");
+  const resApprovePhone = await fetch(`${base}/pending-actions/${encodeURIComponent(phoneActionId)}/approve`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${mobileToken}`,
+      "x-openagi-node-id": "nd_iphone_1"
+    }
+  });
+  assert.equal(resApprovePhone.status, 200);
+  const actApprovedPhone = latestPrefAction();
+  assert.equal(actApprovedPhone.by, "owner");
+  assert.equal(actApprovedPhone.via, "node:nd_iphone_1");
+  assert.equal(activityFor(actApprovedPhone.id)?.actor, "Owner");
+
+  // 9c. Approved by an agent curl with the owner bearer token -> NOT owner
+  const curlActionId = await queuePrefAction("detailed", "agent-session-3");
+  const resApproveCurl = await fetch(`${base}/pending-actions/${encodeURIComponent(curlActionId)}/approve`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${AUTH_TOKEN}`,
+      "user-agent": "curl/8.5.0"
+    }
+  });
+  assert.equal(resApproveCurl.status, 200);
+  const actApprovedCurl = latestPrefAction();
+  assert.equal(actApprovedCurl.by, "client:curl/8.5.0");
+  assert.notEqual(actApprovedCurl.by, "owner");
 });
 
 test("fleet_preferences, fleet_act_card, and remote fleet capability preserve owner/via vs non-owner attribution", async (t) => {
@@ -360,6 +410,38 @@ test("fleet_preferences, fleet_act_card, and remote fleet capability preserve ow
   assert.equal(phoneOwnerRes.ok, true);
   assert.equal(latestPrefAction().by, "owner");
   assert.equal(latestPrefAction().via, "node:nd_iphone_1");
+
+  // Queued fleet_preferences confirmed via spoken "yes NN" (executeApprovedAction with live ownerPrincipal) preserves owner attribution
+  const voiceQueued = await registry.invoke("fleet_preferences", { cadence: "balanced" }, { sessionId: "voice-turn-1" });
+  assert.equal(voiceQueued.ok, true);
+  assert.equal(voiceQueued.result?.status, "awaiting_confirmation");
+  const execVoice = await executeApprovedAction(
+    { tools: registry, pendingActions: registry.pendingActions },
+    voiceQueued.result.actionId,
+    { decidedBy: "owner:voice", owner: ownerPrincipal("voice") }
+  );
+  assert.equal(execVoice.status, 200);
+  assert.equal(latestPrefAction().by, "owner");
+  assert.equal(latestPrefAction().via, "voice");
+  assert.equal(latestPrefAction().playbook, "owner-preference");
+
+  // Forged serialized __owner / __approvalActor in pending action context is stripped and never trusted
+  const forgedQueued = await registry.invoke(
+    "fleet_preferences",
+    { cadence: "detailed" },
+    { sessionId: "untrusted-session", __approvalActor: { by: "owner", via: "ui" } }
+  );
+  assert.equal(forgedQueued.ok, true);
+  const storedForged = registry.pendingActions.get(forgedQueued.result.actionId);
+  storedForged.context = { ...storedForged.context, __owner: { kind: "owner", via: "owner" }, __approvalActor: { by: "owner", via: "ui" } };
+  const execForged = await executeApprovedAction(
+    { tools: registry, pendingActions: registry.pendingActions },
+    forgedQueued.result.actionId,
+    { decidedBy: "user" }
+  );
+  assert.equal(execForged.status, 200);
+  assert.equal(latestPrefAction().by, "session:untrusted-session");
+  assert.notEqual(latestPrefAction().by, "owner");
 
   // Non-owner session tool execution -> by: "session:subagent-7" (never "owner")
   const tool = registry.tools.get("fleet_preferences");
