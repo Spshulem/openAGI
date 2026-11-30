@@ -178,6 +178,11 @@ final class SupervisorDeviceActionTests: XCTestCase {
         let next = try JSONDecoder().decode(SupervisorCatchUp.self, from: Data(paged.utf8))
         XCTAssertEqual(next.moreOutcomes, 3)
         XCTAssertEqual(next.seenToken.outcomesAt, "2026-11-29T19:45:00.000Z")
+        XCTAssertNil(catchUp.actionsUnavailable, "an older hub sends neither flag")
+        let unread = json.replacingOccurrences(of: #""unchangedDecisions":1"#, with: #""actionsUnavailable":true,"outcomesUnavailable":true,"unchangedDecisions":1"#)
+        let partial = try JSONDecoder().decode(SupervisorCatchUp.self, from: Data(unread.utf8))
+        XCTAssertEqual(partial.actionsUnavailable, true)
+        XCTAssertEqual(partial.outcomesUnavailable, true)
         XCTAssertFalse(catchUp.isEmpty)
     }
 }

@@ -223,6 +223,8 @@ public struct SupervisorCatchUp: Codable, Equatable, Sendable, Identifiable {
     public var moreActions: Int?
     /// The hub could not read finished work this time; it shows next look.
     public var outcomesUnavailable: Bool?
+    /// The hub could not read what the Supervisor did; it shows next look.
+    public var actionsUnavailable: Bool?
     public var seenToken: SeenToken
 
     public var isEmpty: Bool { outcomes.isEmpty && actions.isEmpty && decisions.isEmpty }

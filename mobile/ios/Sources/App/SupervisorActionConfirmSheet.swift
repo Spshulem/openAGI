@@ -142,6 +142,10 @@ struct SupervisorCatchUpView: View {
                         Text("Finished work couldn't be checked just now; it will show next time.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
+                    if catchUp.actionsUnavailable == true {
+                        Text("What Supervisor did couldn't be checked just now; it will show next time.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
                 if !catchUp.outcomes.isEmpty {
                     Section("Finished and verified") {
