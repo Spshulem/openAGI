@@ -80,10 +80,14 @@ const EXACT = new Set([
   // other /fleet/api/ path stay owner-only.
   "GET /fleet/api/state",
   "GET /fleet/api/walkthrough",
+  // Catch-up on open (phone and Watch) and the owner's "seen" cursor.
+  "GET /fleet/api/catch-up",
+  "POST /fleet/api/catch-up/seen",
   "GET /fleet/api/diagnose",
   "GET /fleet/api/search",
   "GET /fleet/api/workspaces",
   "GET /fleet/api/hierarchy",
+  "GET /fleet/api/portfolio",
   "GET /fleet/api/ask-supervisor",
   "GET /fleet/api/active-work",
   "POST /fleet/api/active-work",

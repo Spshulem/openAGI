@@ -527,3 +527,56 @@ test("review: a background send orphaned by a restart becomes actionable again",
   assert.equal(state.answer, "one");
   assert.match(state.detail, /may have reached the agent/);
 });
+
+// Follow-ups from the live v0.0.92 check (settlement-terms card).
+test("a headline that only combines the numbered questions isn't repeated as its own question", () => {
+  const ask = [
+    "DECISION CONTEXT",
+    "Goal: Settle the contract terms.",
+    "Blocked: The billing rate needs the owner.",
+    "Decision: Call recordings at 520 or 630 credits/hour; report credits charged or still waived?",
+    "Options:",
+    "- 520/hour, reports charged — matches the quote",
+    "- 630/hour, reports charged — list price",
+    "- 520/hour, reports waived — goodwill",
+    "Recommendation: 520/hour, reports charged.",
+    "",
+    "Original questions:",
+    "1. Should calls be billed at 520 or 630 per hour?",
+    "2. Should report credits be charged or stay waived?"
+  ].join("\n");
+  const card = buildSupervisorCard(groupedQuestion({ askContext: ask, contextSnapshot: { agentSummary: ask, recentMessages: [{ role: "assistant", text: ask }] } }), { now: NOW });
+  assert.deepEqual(card.questionItems.map((i) => i.index), [1, 2], "no combined 'Main decision' duplicating 1 and 2");
+  assert.deepEqual(card.questionItems[0].choices, ["520 per hour", "630 per hour"]);
+  assert.equal(card.primaryAction.label, "Review 2 questions");
+});
+
+test("a value with a shared unit splits evenly; plain alternatives are unchanged", () => {
+  const [rate, theme] = extractQuestionItems("1. Should we bill at $520 or $630 per month?\n2. Should we use the dark theme or the light theme?");
+  assert.deepEqual(rate.choices, ["$520 per month", "$630 per month"]);
+  assert.deepEqual(theme.choices, ["The dark theme", "The light theme"]);
+});
+
+test("review (#403): a distinct headline on the same topic is kept", () => {
+  const ask = [
+    "DECISION CONTEXT",
+    "Goal: Ship the release.",
+    "Blocked: The deploy needs the owner.",
+    "Decision: Should we deploy the production release today?",
+    "Options:",
+    "- Deploy today — users get the fix tonight",
+    "- Wait for Monday — more soak time",
+    "",
+    "Original questions:",
+    "1. Who should review the release?",
+    "2. Which tests must pass before the release?"
+  ].join("\n");
+  const card = buildSupervisorCard(groupedQuestion({ askContext: ask, contextSnapshot: { agentSummary: ask, recentMessages: [{ role: "assistant", text: ask }] } }), { now: NOW });
+  assert.equal(card.questionItems[0].label, "Main decision");
+  assert.match(card.questionItems[0].question, /deploy the production release today/);
+});
+
+test("review (#403): ordinary action alternatives are not rewritten as units", () => {
+  const [day] = extractQuestionItems("1. Should we deploy on Monday or postpone until Friday?\n2. Should we add Redis?");
+  assert.deepEqual(day.choices, ["Deploy on Monday", "Postpone until Friday"]);
+});

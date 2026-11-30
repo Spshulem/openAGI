@@ -76,6 +76,8 @@ test("every route the phone app needs is allowed", () => {
     ["POST", "/nodes/reconnect/requests/123e4567-e89b-12d3-a456-426614174000/deny"],
     ["GET", "/fleet/api/state"],
     ["GET", "/fleet/api/walkthrough"],
+    ["GET", "/fleet/api/catch-up"],
+    ["POST", "/fleet/api/catch-up/seen"],
     ["POST", "/fleet/api/scan"],
     ["POST", "/fleet/api/mode"],
     ["POST", "/fleet/api/walkthrough"],

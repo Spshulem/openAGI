@@ -1140,7 +1140,11 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
         return blocked("Paseo chat has a pending permission prompt; a held handoff is never sent into it");
       }
       if (ownerInitiated && agent && !agent.archivedAt && agent.status !== "closed" && livePerms.length > 0) {
-        if (holdOnPermission === true && ownerChoice == null) {
+        // "tool": hold only behind a tool/permission prompt; a free-text
+        // question card still takes the owner's prose as its answer.
+        const holds = holdOnPermission === true
+          || (holdOnPermission === "tool" && livePerms.some((p) => p && p.kind !== "question"));
+        if (holds && ownerChoice == null) {
           return {
             status: "busy",
             busy: true,

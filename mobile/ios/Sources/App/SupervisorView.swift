@@ -498,8 +498,11 @@ struct SupervisorView: View {
                 SupervisorPreferencesSheet(
                     preferences: state?.preferences ?? SupervisorPreferences(),
                     autonomy: state?.autonomy,
-                    onUpdate: { cadence, mergePolicy, vetoSlice, vetoActionID in
+                    onUpdate: { cadence, mergePolicy, autoApprove, allowAdminMerge, defaultNudges, vetoSlice, vetoActionID in
                         await updatePreferences(cadence: cadence, mergePolicy: mergePolicy,
+                                                autoApprove: autoApprove,
+                                                allowAdminMergeOnOwnerApproval: allowAdminMerge,
+                                                defaultPermittedNudges: defaultNudges,
                                                 vetoSlice: vetoSlice, vetoActionID: vetoActionID)
                     }
                 )
@@ -2084,11 +2087,18 @@ struct SupervisorView: View {
         }
     }
 
-    private func updatePreferences(cadence: String?, mergePolicy: String?, vetoSlice: String?, vetoActionID: String?) async {
+    private func updatePreferences(cadence: String?, mergePolicy: String?,
+                                   autoApprove: Bool? = nil,
+                                   allowAdminMergeOnOwnerApproval: Bool? = nil,
+                                   defaultPermittedNudges: String? = nil,
+                                   vetoSlice: String?, vetoActionID: String?) async {
         do {
             let fresh = try await model.client.fleetUpdatePreferences(
                 cadence: cadence,
                 mergePolicy: mergePolicy,
+                autoApprove: autoApprove,
+                allowAdminMergeOnOwnerApproval: allowAdminMergeOnOwnerApproval,
+                defaultPermittedNudges: defaultPermittedNudges,
                 vetoSlice: vetoSlice,
                 vetoActionID: vetoActionID
             )
@@ -3450,9 +3460,13 @@ private struct ActiveSessionsSheet: View {
             }
         } else {
             Section("Projects & Themes") {
-                Text("Switch to Sessions or tap Scan now to populate project themes.")
+                Text("Switch to Sessions or tap Reload Projects to populate project themes.")
                     .font(.footnote)
                     .foregroundStyle(Theme.muted)
+                Button(loadingHierarchy ? "Loading…" : "Reload Projects") {
+                    Task { await loadHierarchy() }
+                }
+                .disabled(loadingHierarchy)
             }
         }
     }
@@ -3919,20 +3933,26 @@ private struct BoardThreadInspectorPane: View {
 private struct SupervisorPreferencesSheet: View {
     let preferences: SupervisorPreferences
     let autonomy: SupervisorAutonomy?
-    let onUpdate: (String?, String?, String?, String?) async -> Void
+    let onUpdate: (String?, String?, Bool?, Bool?, String?, String?, String?) async -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var cadence: String
     @State private var mergePolicy: String
+    @State private var autoApprove: Bool
+    @State private var allowAdminMerge: Bool
+    @State private var autoNudgeStalled: Bool
     @State private var saving = false
 
     init(preferences: SupervisorPreferences, autonomy: SupervisorAutonomy?,
-         onUpdate: @escaping (String?, String?, String?, String?) async -> Void) {
+         onUpdate: @escaping (String?, String?, Bool?, Bool?, String?, String?, String?) async -> Void) {
         self.preferences = preferences
         self.autonomy = autonomy
         self.onUpdate = onUpdate
         _cadence = State(initialValue: preferences.cadence)
         _mergePolicy = State(initialValue: preferences.mergePolicy)
+        _autoApprove = State(initialValue: preferences.autoApprove)
+        _allowAdminMerge = State(initialValue: preferences.allowAdminMergeOnOwnerApproval)
+        _autoNudgeStalled = State(initialValue: preferences.defaultPermittedNudges == "resume_owner")
     }
 
     var body: some View {
@@ -3946,10 +3966,10 @@ private struct SupervisorPreferencesSheet: View {
                     }
                     .disabled(saving)
                     .onChange(of: cadence) { _, next in
-                        guard next != preferences.cadence else { return }
+                        guard !saving, next != preferences.cadence else { return }
                         Task {
                             saving = true
-                            await onUpdate(next, nil, nil, nil)
+                            await onUpdate(next, nil, nil, nil, nil, nil, nil)
                             saving = false
                         }
                     }
@@ -3963,20 +3983,65 @@ private struct SupervisorPreferencesSheet: View {
                     Picker("When you tap Merge PR", selection: $mergePolicy) {
                         Text("Confirm only when CI is green (Default)").tag("manual_confirm")
                         Text("Queue merge when CI passes").tag("queue_when_green")
+                        Text("Admin merge if only review blocks").tag("admin_when_owner_approves")
                     }
                     .disabled(saving)
                     .onChange(of: mergePolicy) { _, next in
-                        guard next != preferences.mergePolicy else { return }
+                        guard !saving, next != preferences.mergePolicy else { return }
+                        let adminFlag: Bool? = next == "admin_when_owner_approves"
+                            ? true
+                            : (preferences.mergePolicy == "admin_when_owner_approves" ? false : nil)
                         Task {
                             saving = true
-                            await onUpdate(nil, next, nil, nil)
+                            await onUpdate(nil, next, nil, adminFlag, nil, nil, nil)
                             saving = false
                         }
                     }
+
+                    Toggle("Allow --admin merge on my approval", isOn: $allowAdminMerge)
+                        .disabled(saving)
+                        .onChange(of: allowAdminMerge) { _, next in
+                            guard !saving, next != preferences.allowAdminMergeOnOwnerApproval else { return }
+                            let policyUpdate: String? = (!next && mergePolicy == "admin_when_owner_approves") ? "manual_confirm" : nil
+                            Task {
+                                saving = true
+                                await onUpdate(nil, policyUpdate, nil, next, nil, nil, nil)
+                                saving = false
+                            }
+                        }
                 } header: {
                     Text("Pull Request Safety")
                 } footer: {
-                    Text("Supervisor never merges pull requests unprompted. By default, tapping Merge PR while CI is still running watches CI and pings you when checks are green instead of queueing auto-merge.")
+                    Text("Supervisor never merges pull requests unprompted. When admin merge on approval is enabled, Merge and Merge & Deploy can waive GitHub's required-review rule after verifying CI is green, up to date, and conflict-free.")
+                }
+
+                Section {
+                    Toggle("Direct Supervisor chat actions", isOn: $autoApprove)
+                        .disabled(saving)
+                        .onChange(of: autoApprove) { _, next in
+                            guard !saving, next != preferences.autoApprove else { return }
+                            Task {
+                                saving = true
+                                await onUpdate(nil, nil, next, nil, nil, nil, nil)
+                                saving = false
+                            }
+                        }
+
+                    Toggle("Auto-nudge stalled sessions", isOn: $autoNudgeStalled)
+                        .disabled(saving)
+                        .onChange(of: autoNudgeStalled) { _, next in
+                            let mode = next ? "resume_owner" : "propose_only"
+                            guard !saving, mode != preferences.defaultPermittedNudges else { return }
+                            Task {
+                                saving = true
+                                await onUpdate(nil, nil, nil, nil, mode, nil, nil)
+                                saving = false
+                            }
+                        }
+                } header: {
+                    Text("Supervisor Autonomy")
+                } footer: {
+                    Text("Direct chat actions let your own Supervisor instructions run without 2-digit confirmation codes. Auto-nudge lets newly tracked workstreams resume stalled sessions automatically.")
                 }
 
                 Section("Learned Routine Slices") {
@@ -3992,7 +4057,7 @@ private struct SupervisorPreferencesSheet: View {
                                 Button("Turn off", role: .destructive) {
                                     Task {
                                         saving = true
-                                        await onUpdate(nil, nil, slice, nil)
+                                        await onUpdate(nil, nil, nil, nil, nil, slice, nil)
                                         saving = false
                                     }
                                 }
@@ -4009,6 +4074,13 @@ private struct SupervisorPreferencesSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .onChange(of: preferences) { _, updated in
+                cadence = updated.cadence
+                mergePolicy = updated.mergePolicy
+                autoApprove = updated.autoApprove
+                allowAdminMerge = updated.allowAdminMergeOnOwnerApproval
+                autoNudgeStalled = updated.defaultPermittedNudges == "resume_owner"
             }
         }
     }

@@ -614,7 +614,7 @@ export class FleetStore {
     // A delivery-failure answer holds on each thread's failure streak (see
     // ackUndelivered), so the group question itself never holds: a thread
     // that starts failing later is asked about, one already answered is not.
-    const closed = fields.kind === "deliver" ? null : this._ownerClosed(key, now, fields) ?? (baseKey ? this._ownerClosed(String(baseKey), now, fields) : null);
+    const closed = fields.kind === "deliver" ? null : this._ownerClosed(key, now, fields, origin) ?? (baseKey ? this._ownerClosed(String(baseKey), now, fields, origin) : null);
     if (closed) {
       if (holdsWhileAsked(closed)) closed.lastAskedAt = iso(now);
       return { ...closed, suppressed: true };
@@ -928,11 +928,12 @@ export class FleetStore {
     return { ...question };
   }
 
-  markQuestionNotified(id, { outreachId, pushedAt } = {}) {
+  markQuestionNotified(id, { outreachId, pushedAt, followupRemindedAt } = {}) {
     const question = this._findQuestion(id);
     if (!question) return null;
     if (outreachId) question.outreachId = outreachId;
     if (pushedAt) question.pushedAt = iso(toMs(pushedAt, this.now()));
+    if (followupRemindedAt) question.followupRemindedAt = iso(toMs(followupRemindedAt, this.now()));
     this._save();
     return { ...question };
   }
@@ -1388,14 +1389,19 @@ export class FleetStore {
   }
 
   // An owner close, or a review close of the same ask, still holding it back.
-  _ownerClosed(key, now, fields = {}) {
+  _ownerClosed(key, now, fields = {}, origin = null) {
+    const incomingAskedAt = toMs(origin?.agentAskedAt, null);
     let latest = null;
     for (const question of this.state.questions) {
       if (question.dedupeKey !== key) continue;
       // A close covers the threads it named: a group that now names others
       // (widened, or members shifted in) is a new question.
       if (!(OWNER_CLOSED.has(question.status) || isReviewClosed(question)) || widens(question, fields)) continue;
-      if (toMs(question.answeredAt, null) === null || holdEnded(question, now)) continue;
+      const closedAt = toMs(question.answeredAt, null);
+      if (closedAt === null || holdEnded(question, now)) continue;
+      // A review-close of an older ask must never silence a newer agent message
+      // posted strictly after the review closed the previous question.
+      if (isReviewClosed(question) && incomingAskedAt !== null && incomingAskedAt > closedAt) continue;
       if (!latest || heldSinceMs(question) > heldSinceMs(latest)) latest = question;
     }
     return latest;

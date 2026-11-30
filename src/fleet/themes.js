@@ -195,12 +195,14 @@ export function inferSessionTheme(session = {}, projectName = "") {
   };
 }
 
-export async function buildFleetHierarchy(supervisor, { project = null, includeArchived = false, limit = 40, factory = null } = {}) {
+export async function buildFleetHierarchy(supervisor, { project = null, includeArchived = false, limit = 40, refresh = false, factory = null } = {}) {
   const wsResult = await listWorkspaces(supervisor, {
     query: project ? String(project).trim() : "",
     includeArchived: Boolean(includeArchived),
     limit,
     maxSessionsPerWorkspace: 120,
+    preferCache: refresh !== true,
+    live: refresh === true ? true : null,
     factory
   });
 
@@ -590,7 +592,7 @@ export async function syncThemesToPaseoLabels(supervisor, { project = null, dryR
       sampleSessionTitle: item.sampleSessionTitle ? clampText(item.sampleSessionTitle, 120) : null
     }));
   } else {
-    const hierarchy = await buildFleetHierarchy(supervisor, { project, includeArchived: false, limit: 50, factory });
+    const hierarchy = await buildFleetHierarchy(supervisor, { project, includeArchived: false, limit: 50, refresh: true, factory });
     const workspaceVotes = new Map();
 
     for (const prj of hierarchy.projects) {
@@ -1061,11 +1063,12 @@ export async function dispatchManagerGoal(
     project: project ? String(project).trim() : null,
     includeArchived: false,
     limit: 50,
+    refresh: true,
     factory
   });
   let targetProject = resolveTargetProject(hierarchy.projects, project, cleanGoal);
   if (!targetProject && project) {
-    hierarchy = await buildFleetHierarchy(supervisor, { project: null, includeArchived: false, limit: 50, factory });
+    hierarchy = await buildFleetHierarchy(supervisor, { project: null, includeArchived: false, limit: 50, refresh: true, factory });
     targetProject = resolveTargetProject(hierarchy.projects, project, cleanGoal);
   }
   if (!targetProject) {
@@ -1073,6 +1076,7 @@ export async function dispatchManagerGoal(
       project: project ? String(project).trim() : null,
       includeArchived: true,
       limit: 50,
+      refresh: true,
       factory
     });
     targetProject = resolveTargetProject(withArchived.projects, project, cleanGoal);

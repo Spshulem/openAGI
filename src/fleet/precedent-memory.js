@@ -177,6 +177,72 @@ export function isSafeReadOnlyCommand(rawCommand) {
   return sawInspectionCmd;
 }
 
+// Routine local developer steps a coding agent runs on its own feature
+// worktree, which the owner asked the Supervisor to clear without asking him
+// (2026-11-29): the repo's formatter on explicit files and syntax checks,
+// mixed with read-only inspection. Every segment must be read-only, a syntax
+// check, or a formatter over explicit relative paths inside the worktree
+// (optionally through `devbox run --` or `pnpm exec`). No installs, scripts,
+// network, globs outside the tree, or other writes.
+const LOCAL_PATH_ARG = /^(?![-~/])(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9_@.+\/-]+$/;
+function localPathArgs(args) {
+  return args.length > 0 && args.every((a) => LOCAL_PATH_ARG.test(a) && !SENSITIVE_COMMAND_PATHS.test(a));
+}
+function unwrapDevRunner(tokens) {
+  if (tokens[0] === "devbox" && tokens[1] === "run" && tokens[2] === "--") return unwrapDevRunner(tokens.slice(3));
+  if (tokens[0] === "pnpm" && tokens[1] === "exec") return tokens.slice(2);
+  return tokens;
+}
+function isLocalFormatOrCheckSegment(tokens) {
+  const [cmd, ...args] = unwrapDevRunner(tokens);
+  if (!cmd || !isBareExecutable(cmd)) return false;
+  if (cmd === "node") return args[0] === "--check" && args.length === 2 && localPathArgs(args.slice(1));
+  if (cmd === "bash" || cmd === "sh") return args[0] === "-n" && args.length === 2 && localPathArgs(args.slice(1));
+  if (cmd === "swiftc") return args[0] === "-parse" && localPathArgs(args.slice(1));
+  if (cmd === "biome") {
+    if (args[0] !== "format") return false;
+    const rest = args.slice(1);
+    const flags = rest.filter((a) => a.startsWith("-"));
+    if (!flags.every((a) => ["--write", "--no-errors-on-unmatched"].includes(a))) return false;
+    return localPathArgs(rest.filter((a) => !a.startsWith("-")));
+  }
+  if (cmd === "prettier") {
+    const flags = args.filter((a) => a.startsWith("-"));
+    if (!flags.length || !flags.every((a) => ["--write", "--check", "--list-different", "-l", "-w", "-c"].includes(a))) return false;
+    return localPathArgs(args.filter((a) => !a.startsWith("-")));
+  }
+  return false;
+}
+
+export function isSafeLocalFormatCheckCommand(rawCommand, thread = null) {
+  const raw = String(rawCommand ?? "").trim();
+  if (!raw || raw.length > 3000) return false;
+  const unwrapped = stripSafeStderrRedirects(/^Run\s+`([^`]+)`$/i.exec(raw)?.[1]?.trim() ?? raw);
+  if (hasUnquotedShellHazard(unwrapped) || /\$\{[^\s}]*:[-=?+]/.test(unwrapped) || SENSITIVE_COMMAND_PATHS.test(unwrapped)) return false;
+  const branch = String(thread?.branch ?? "").trim();
+  const cwd = String(thread?.meta?.paseoCwd ?? thread?.cwd ?? "").trim();
+  if (branch && /^(?:main|master|prod(?:uction)?|release|HEAD)$/i.test(branch)) return false;
+  const inIsolatedWorktree = Boolean(
+    (branch && !/^(?:main|master|prod(?:uction)?|release|HEAD)$/i.test(branch))
+    || /\/(?:worktrees|\.conductor)\//i.test(cwd)
+  );
+  if (!inIsolatedWorktree) return false;
+  const segments = splitShellSegments(unwrapped);
+  if (!segments.length || segments.length > 24) return false;
+  let sawLocalStep = false;
+  for (const seg of segments) {
+    const tokens = tokenizeSegment(seg);
+    if (!tokens.length) return false;
+    // No leading VAR=value: an environment override can change what runs.
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) return false;
+    if (!isBareExecutable(tokens[0])) return false;
+    if (isAllowedReadOnlySegment(tokens[0], tokens.slice(1))) continue;
+    if (!isLocalFormatOrCheckSegment(tokens)) return false;
+    sawLocalStep = true;
+  }
+  return sawLocalStep;
+}
+
 // Strictly verifies a local feature-branch / isolated-worktree `git add` + `git commit`
 // or non-force feature-branch `git push -u origin <feature-branch>` (never allowing
 // `main`/`master`/`production` pushes, `--force`, `--no-verify`, or history rewrites).
@@ -524,6 +590,20 @@ export const BUILTIN_OWNER_PRECEDENTS = Object.freeze([
     builtIn: true
   },
   {
+    id: "prec_local_format_check",
+    category: "local_format_check",
+    repo: "*",
+    project: "*",
+    patternSummary: "The repo's formatter (`biome format`, `prettier --write`) on explicit files and syntax checks (`node --check`, `bash -n`, `swiftc -parse`) in the agent's own feature worktree, with read-only inspection",
+    ownerRule: "Clear routine, in-scope coding tool approvals instead of asking; keep merge/deploy authorization and live gates separate.",
+    action: "answer",
+    answer: "Allow",
+    directive: null,
+    approvalCount: 1,
+    vetoCount: 0,
+    builtIn: true
+  },
+  {
     id: "prec_local_worktree_commit",
     category: "local_worktree_commit",
     repo: "*",
@@ -796,23 +876,24 @@ export class OwnerPrecedentStore {
       const isReadOnlyMcp = /^mcp__[A-Za-z0-9_-]+__(?:search|list|get|read|fetch|query|inspect)[A-Za-z0-9_-]*$/i.test(permName);
       const isReadOnlyCmd = isSafeReadOnlyCommand(cmdCandidate);
       const isLocalCommitCmd = !isReadOnlyCmd && isSafeLocalWorktreeCommitCommand(cmdCandidate, thread);
-      if (isReadOnlyCmd || isLocalCommitCmd || isStagingMcpTool || isReadOnlyMcp) {
+      const isLocalFormatCmd = !isReadOnlyCmd && !isLocalCommitCmd && isSafeLocalFormatCheckCommand(cmdCandidate, thread);
+      if (isReadOnlyCmd || isLocalCommitCmd || isLocalFormatCmd || isStagingMcpTool || isReadOnlyMcp) {
         const allowOpt = (question.options ?? []).find((opt) => /^(?:allow(?:\s+once|\s+for\s+session|\s+this\s+conversation|\s+always)?|approve(?:\s+once)?|yes)$/i.test(String(opt).trim()));
         const precId = isStagingMcpTool
           ? "prec_appfolio_staging_mcp"
-          : (isLocalCommitCmd ? "prec_local_worktree_commit" : "prec_readonly_bash");
+          : (isLocalCommitCmd ? "prec_local_worktree_commit" : isLocalFormatCmd ? "prec_local_format_check" : "prec_readonly_bash");
         const prec = this.state.precedents.find((p) => p.id === precId);
         if (allowOpt && (!prec || (prec.vetoCount ?? 0) === 0)) {
           return {
             matched: true,
             source: isStagingMcpTool
               ? "deterministic-staging-mcp-tool"
-              : (isLocalCommitCmd ? "deterministic-local-worktree-commit" : "deterministic-readonly-bash"),
+              : (isLocalCommitCmd ? "deterministic-local-worktree-commit" : isLocalFormatCmd ? "deterministic-local-format-check" : "deterministic-readonly-bash"),
             precedentId: precId,
-            confidence: isLocalCommitCmd ? 0.97 : 0.99,
+            confidence: isLocalCommitCmd || isLocalFormatCmd ? 0.97 : 0.99,
             action: "answer",
             answer: allowOpt,
-            summary: `Auto-allowed ${isStagingMcpTool ? `staging MCP tool (${permName || clampText(question.title, 60)})` : (isLocalCommitCmd ? `local worktree commit (${clampText(cmdCandidate, 90)})` : `read-only inspection (${clampText(cmdCandidate || permName, 90)})`)}`
+            summary: `Auto-allowed ${isStagingMcpTool ? `staging MCP tool (${permName || clampText(question.title, 60)})` : (isLocalCommitCmd ? `local worktree commit (${clampText(cmdCandidate, 90)})` : isLocalFormatCmd ? `local format/syntax check (${clampText(cmdCandidate, 90)})` : `read-only inspection (${clampText(cmdCandidate || permName, 90)})`)}`
           };
         }
       }

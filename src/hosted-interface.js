@@ -26,7 +26,7 @@ import { getStartedUi } from "./get-started-ui.js";
 import { VocaleoClient } from "./integrations/vocaleo.js";
 import { createVocaleoRoute } from "./vocaleo-routes.js";
 import { vocaleoUi } from "./vocaleo-ui.js";
-import { createFleetRoute } from "./fleet/routes.js";
+import { createFleetRoute, resolveFleetRequestActor } from "./fleet/routes.js";
 import { createFleetCapability } from "./fleet/remote.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
@@ -2167,7 +2167,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "GET" && pathname === "/mobile/capabilities") {
         res.setHeader("Cache-Control", "no-store");
-        return sendJson(res, 200, { protocol: 1, imageAttachments: true, conversationCatalog: true });
+        // catchUp: GET /fleet/api/catch-up; cardActGuards: card acts take an
+        // idempotencyKey and the `expected` decision revision; outcomeAlerts:
+        // a phone may register outcomes: true for verified-outcome alerts.
+        return sendJson(res, 200, { protocol: 1, imageAttachments: true, conversationCatalog: true, catchUp: true, cardActGuards: true, outcomeAlerts: true });
       }
       if (method === "GET" && pathname === "/brief/today") {
         const rawLimit = Number.parseInt(url.searchParams.get("limit") ?? "5", 10);
@@ -3704,6 +3707,31 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           : null;
         return sendJson(res, 200, { ok: true, tracked });
       }
+      const resolveRequestActor = () => {
+        const authToken = getAuthToken();
+        const hasQueryToken = Boolean(url.searchParams.get("token"));
+        const cookieAuthenticated = Boolean(
+          authToken
+          && req.headers.cookie
+          && checkAuth({ headers: { cookie: req.headers.cookie } }, new URL("/", url), authToken).ok
+        );
+        const ownerTokenAuthenticated = Boolean(
+          authToken
+          && scopedBearer
+          && checkAuth({ headers: { authorization: req.headers.authorization } }, new URL("/", url), authToken).ok
+        );
+        const ownerProxyAuthenticated = Boolean(ownerProxyRoute && requestNodeId);
+        const mobileOwnerAuthenticated = Boolean(mobileNodeRoute && nodeScopedAuth && requestNodeId);
+        return resolveFleetRequestActor(req, {
+          cookieAuthenticated,
+          ownerTokenAuthenticated,
+          mobileOwnerAuthenticated,
+          ownerProxyAuthenticated,
+          hasQueryToken,
+          requestNodeId,
+          authEnabled: Boolean(authToken)
+        });
+      };
       if (pathname.startsWith("/fleet/api/")) {
         res.setHeader("Cache-Control", "no-store");
         const acceptsImages = method === "POST" && (
@@ -3713,7 +3741,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           || /^\/fleet\/api\/cards\/[^/]+\/act$/.test(pathname)
         );
         const bodyLimit = acceptsImages ? MAX_IMAGE_MESSAGE_BODY : 32 * 1024;
-        const result = await fleetRoute(method, pathname, url, () => readJsonLimited(req, bodyLimit));
+        const fleetActor = resolveRequestActor();
+        const result = await fleetRoute(method, pathname, url, () => readJsonLimited(req, bodyLimit), {
+          actor: fleetActor.by,
+          actorVia: fleetActor.via
+        });
         return sendJson(res, result.status, result.body);
       }
       if (pathname.startsWith("/integrations/vocaleo/")) {
@@ -3748,7 +3780,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const fleetDismissId = action === "dismiss" && item.sourceRef?.kind === "fleet" ? item.sourceRef.id : null;
         if (fleetDismissId) runtime.fleetSupervisor?.beginOutreachDecision?.(fleetDismissId);
         try {
-          const applied = await applyOutreachAction(runtime, item, action, body.note);
+          const applied = await applyOutreachAction(runtime, item, action, body.note, { actor: resolveRequestActor() });
           if (applied?.pendingAction) {
             queueApprovalContinuation(applied.pendingAction, applied.invokeResult);
           }
@@ -3810,7 +3842,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "POST" && pathname.startsWith("/pending-actions/") && pathname.endsWith("/approve")) {
         const id = decodeURIComponent(pathname.slice("/pending-actions/".length, -"/approve".length));
-        const executed = await executeApprovedAction(runtime, id, { decidedBy: "user", continuation: queueApprovalContinuation });
+        const executed = await executeApprovedAction(runtime, id, {
+          decidedBy: "user",
+          continuation: queueApprovalContinuation,
+          actor: resolveRequestActor()
+        });
         return sendJson(res, executed.status, executed.body);
       }
       if (method === "POST" && pathname.startsWith("/pending-actions/") && pathname.endsWith("/deny")) {
@@ -5429,7 +5465,7 @@ function recordRetirementOutcome(runtime, task, { draftId, by, reason }) {
 
 // Map an outreach action to the real action on the underlying source. Throws
 // on a failed delegation so the route can mark the item status:"error".
-async function applyOutreachAction(runtime, item, action, note) {
+async function applyOutreachAction(runtime, item, action, note, { actor = null } = {}) {
   if (action === "dismiss") {
     if (item.sourceRef?.kind === "fleet") {
       if (!runtime.fleetSupervisor) throw new Error("Fleet supervisor unavailable");
@@ -5460,7 +5496,7 @@ async function applyOutreachAction(runtime, item, action, note) {
         if (a.status !== "pending") {
           throw outreachActionConflict(`pending action already ${a.status}`);
         }
-        const executed = await executeApprovedAction(runtime, ref.id, { decidedBy: "user" });
+        const executed = await executeApprovedAction(runtime, ref.id, { decidedBy: "user", actor });
         if (!executed.invokeResult) throw outreachActionConflict(`pending ${executed.body?.error ?? "action already claimed"}`);
         a = executed.action;
         const r = executed.invokeResult;

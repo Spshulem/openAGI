@@ -11,6 +11,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { readThreadConversation, unavailableConversation } from "./conversation.js";
+import { catchUpActionsAfter } from "./catch-up.js";
 import os from "node:os";
 import { SelfFixHub } from "./remote.js";
 import { resolveDataDir } from "../data-dir.js";
@@ -40,6 +41,7 @@ import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveU
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
+import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
 import { buildBugDispatchMessage, collectArchiveThreads, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
@@ -106,6 +108,12 @@ const INCIDENT_KEYS = Object.freeze({ "manager-bb3": "infra:bb3", "manager-lb": 
 // not be retried every tick (same rule as the nudge ledger).
 const ESCALATION_STATUSES = new Set(["sent", "failed"]);
 // The snapshot row shows the decision that acts when a thread got two.
+// Owner words a Paseo chat cannot take yet: queued, never dropped or resent.
+const QUEUED_BEHIND_TURN = "Paseo session is mid-turn; queued behind the active turn and will deliver automatically once it finishes (no duplicate agent created).";
+const HELD_BEHIND_PERMISSION = "Paseo session is paused at a permission prompt; your message is held and delivers automatically once that prompt is answered (it is never sent as the prompt's answer).";
+// How long a follow-through watch waits behind a routine tool prompt before
+// it reports the directive as blocked.
+const FOLLOW_THROUGH_PROMPT_GRACE_MS = 2 * 60 * 60_000;
 const DECISION_RANK = Object.freeze({ nudge: 3, "escalate-manager": 3, "ask-user": 2, wait: 1, none: 0 });
 // A changed or due question waits this long after the last review (new ones
 // never wait); a failed review is not retried sooner than REVIEW_RETRY_MS.
@@ -802,6 +810,8 @@ function buildQuestionContextSnapshot(thread, pr) {
       title: clampText(redactSecrets(pr.title ?? ""), 180) || null,
       bodySummary: pr.bodySummary ?? null,
       state: pr.state ?? null,
+      mergedAt: pr.mergedAt ?? null,
+      closedAt: pr.closedAt ?? null,
       isDraft: Boolean(pr.isDraft),
       head: String(pr.headOid ?? "").slice(0, 10) || null,
       mergeState: pr.mergeState ?? null,
@@ -1620,7 +1630,8 @@ export class FleetSupervisor {
       events.push({
         id: `act:${act.id}`,
         kind: act.kind ?? "action",
-        actor: actor || (act.by === "owner" ? "Owner" : "Supervisor"),
+        actor: actor || (act.by === "owner" ? "Owner" : (act.by && act.by !== "supervisor" ? act.by : "Supervisor")),
+        ...(act.via ? { via: act.via } : {}),
         project,
         subchannel,
         title: clampText(redactSecrets(act.playbook ? `${act.kind ?? "action"} · ${act.playbook}` : (act.kind ?? "Supervisor action")), 90),
@@ -2086,7 +2097,8 @@ export class FleetSupervisor {
       // The judge does not read a thread whose answer waits (judgeNudges),
       // so its ask is not asked again: it stands until the agent speaks.
       const judgeAsk = question.askedBy === "judge";
-      const stale = (question.kind === "agent-ask" || question.kind === "agent-card") && !judgeAsk ? !asked.has(question.dedupeKey) : agentSince;
+      const reconciledAsk = question.playbook === "portfolio-reconcile" || String(question.dedupeKey ?? "").startsWith("reconcile:");
+      const stale = (question.kind === "agent-ask" || question.kind === "agent-card") && !judgeAsk && !reconciledAsk ? !asked.has(question.dedupeKey) : agentSince;
       if (ownerSince || stale) { this.store.settleQueuedAnswer(question.id, "superseded"); continue; }
       const route = chooseRoute(thread, this.mode === "auto" ? "auto" : "propose", deliveryState);
       if (!route) continue;
@@ -3162,9 +3174,23 @@ export class FleetSupervisor {
       || (thread?.meta?.pendingCard?.requestId && !paseoFreeTextQuestion)
       || (!refreshedPermissionState && ((matchingOpen?.meta?.paseoPermissionId && !paseoFreeTextQuestion) || String(matchingOpen?.meta?.cardId ?? "").startsWith("permission-")))
     );
-    // A free-form handoff is not a permission answer. If a permission prompt
-    // is pending, refuse with a durable action receipt so prose cannot be
-    // interpreted as Allow/Deny and the caller can retry after fleet_click.
+    // A free-form handoff is not a permission answer: prose is never sent
+    // into a pending prompt, where it could read as Allow/Deny. A Paseo chat
+    // holds it durably behind the prompt instead (drainQueuedOwnerMessages
+    // skips a chat with a pending prompt and sends once it is answered), so
+    // the owner's words are never dropped while the caller is told to retry
+    // with a tool that cannot resend them. Other routes, and a resumed
+    // handoff (the handoff queue holds and retries it), refuse as before.
+    const paseoChat = Boolean(thread && !thread.archived && (thread.kind === "paseo" || effectiveKey.startsWith("paseo:")));
+    if (permissionPending && ownerChoice == null && paseoChat && !resume) {
+      const already = sameRecentOwnerText(thread, text, this.now());
+      if (already) {
+        const detail = `already in this chat as your message at ${already}; not sent again`;
+        const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "paseo-queue", detail });
+        return { delivery: { status: "blocked", route: "paseo-queue", detail, actionId: action.id, duplicate: true } };
+      }
+      return this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, detail: HELD_BEHIND_PERMISSION, permissionRequired: true });
+    }
     if (permissionPending && ownerChoice == null) {
       const detail = "permission prompt pending; message was not sent. Answer the prompt first, then retry the handoff";
       const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: null, detail });
@@ -3191,70 +3217,7 @@ export class FleetSupervisor {
     // explicitly asks to steer/interrupt immediately) so we never interrupt mid-turn
     // work or spawn duplicate Continue/Resume agents.
     const effectiveQueue = isPaseoSend ? (queue !== false) : (queue === true);
-    const enqueueBusyPaseo = () => {
-      const queued = this.store.enqueueOwnerMessage({
-        threadKey: effectiveKey,
-        message: text,
-        images,
-        goalId,
-        ownerChoice,
-        source: "owner-message",
-        ...(key ? { idempotencyKey: key } : {}),
-        ...(questionId ? { questionId, questionAnswer, ...(questionItemIds ? { questionItemIds } : {}) } : {})
-      });
-      if (!queued) {
-        const detail = "Could not durably queue message (queue full, disk write failed, or message exceeds 24,000 characters); not sent while the Paseo session is mid-turn.";
-        const action = this.store.recordAction({
-          threadKey: effectiveKey,
-          playbook: "owner-message",
-          status: "blocked",
-          route: "paseo-queue",
-          detail
-        });
-        return {
-          delivery: {
-            status: "blocked",
-            route: "paseo-queue",
-            actionId: action?.id ?? null,
-            detail
-          }
-        };
-      }
-      const detail = "Paseo session is mid-turn; queued behind the active turn and will deliver automatically once it finishes (no duplicate agent created).";
-      if (key && !resume && thread.kind === "paseo") {
-        this.handoffs.enqueue({
-          key,
-          threadKey: effectiveKey,
-          serverId: thread.meta?.serverId ?? null,
-          message: text,
-          images,
-          reason: detail,
-          createdAt: approvalStartedAt,
-          supersedeExisting: false,
-          status: "queued"
-        });
-      }
-      const action = this.store.recordAction({
-        threadKey: effectiveKey,
-        playbook: "owner-message",
-        status: "queued",
-        route: "paseo-queue",
-        detail
-      });
-      this.scheduleQueuedOwnerMessageDrain();
-      return {
-        delivery: {
-          status: "queued",
-          queued: true,
-          queueId: queued?.id ?? null,
-          ...(key ? { handoffKey: key } : {}),
-          route: "paseo-queue",
-          actionId: action?.id ?? null,
-          detail,
-          ...(redirectedFrom ? { redirectedFrom } : {})
-        }
-      };
-    };
+    const enqueueBusyPaseo = () => this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, detail: QUEUED_BEHIND_TURN });
     const pausedForHuman = Boolean(
       thread.state === "needs-human"
       || thread.requiresAttention === true
@@ -3289,9 +3252,15 @@ export class FleetSupervisor {
       recoverDisconnected: resume ? false : recoverDisconnected,
       ...(risky ? { typedOnly: true } : {}),
       ...(ownerChoice != null ? { ownerChoice } : {}),
+      // A prompt that opened after the last scan: the live check holds the
+      // words (status busy, permissionRequired) instead of refusing them.
+      ...(isPaseoSend && !resume && ownerChoice == null ? { holdOnPermission: "tool" } : {}),
       ...(resume ? { noPermissionReply: true } : {})
     }).catch((error) => ({ status: "blocked", unconfirmed: true, route,
       detail: `the send stopped before it was confirmed (${clampText(redactSecrets(String(error?.message ?? error ?? "unknown error")), 120)}); it may have reached the agent. Not sent again so it cannot arrive twice` }));
+    if (isPaseoSend && !resume && ownerChoice == null && delivery?.status === "busy" && delivery?.permissionRequired === true) {
+      return this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, detail: HELD_BEHIND_PERMISSION, permissionRequired: true });
+    }
     if (isPaseoSend && effectiveQueue && delivery?.status === "busy") {
       if (resume) {
         return { delivery: { status: "busy", busy: true, route: "paseo-send", detail: delivery?.detail || "Paseo session is mid-turn; held handoff waits until idle." } };
@@ -3539,6 +3508,59 @@ export class FleetSupervisor {
       return { status: "unconfirmed", detail: "an earlier attempt is unconfirmed; not sent again" };
     }
     return null;
+  }
+
+  // The owner's words to a Paseo chat that cannot take them yet (mid-turn,
+  // or paused on a permission prompt), queued durably: the queue dedupes by
+  // text and approval key, and drainQueuedOwnerMessages sends them in order
+  // once the chat can take them. Never sent twice, never silently dropped.
+  holdOwnerMessageForPaseo({ effectiveKey, thread, text, images = null, goalId = null, ownerChoice = null, key = null, questionId = null, questionAnswer = null, questionItemIds = null, approvalStartedAt, redirectedFrom = null, detail, permissionRequired = false }) {
+    const queued = this.store.enqueueOwnerMessage({
+      threadKey: effectiveKey,
+      message: text,
+      images,
+      goalId,
+      ownerChoice,
+      source: "owner-message",
+      ...(key ? { idempotencyKey: key } : {}),
+      ...(questionId ? { questionId, questionAnswer, ...(questionItemIds ? { questionItemIds } : {}) } : {})
+    });
+    if (!queued) {
+      const failed = `Could not durably queue message (queue full, disk write failed, or message exceeds 24,000 characters); not sent while the Paseo session ${permissionRequired ? "waits on a permission prompt" : "is mid-turn"}.`;
+      const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "paseo-queue", detail: failed });
+      return { delivery: { status: "blocked", route: "paseo-queue", actionId: action?.id ?? null, detail: failed, ...(permissionRequired ? { permissionRequired: true } : {}) } };
+    }
+    if (key && thread?.kind === "paseo") {
+      this.handoffs.enqueue({
+        key,
+        threadKey: effectiveKey,
+        serverId: thread.meta?.serverId ?? null,
+        message: text,
+        images,
+        reason: detail,
+        createdAt: approvalStartedAt,
+        supersedeExisting: false,
+        status: "queued"
+      });
+    }
+    // A repeat of words already held merges into that entry (deduped): one
+    // queued message, one send.
+    const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "queued", route: "paseo-queue", detail });
+    this.scheduleQueuedOwnerMessageDrain();
+    return {
+      delivery: {
+        status: "queued",
+        queued: true,
+        queueId: queued.id ?? null,
+        ...(queued.deduped ? { deduped: true } : {}),
+        ...(key ? { handoffKey: key } : {}),
+        route: "paseo-queue",
+        actionId: action?.id ?? null,
+        detail,
+        ...(permissionRequired ? { permissionRequired: true } : {}),
+        ...(redirectedFrom ? { redirectedFrom } : {})
+      }
+    };
   }
 
   scheduleQueuedOwnerMessageDrain(delayMs = 15_000) {
@@ -4015,6 +4037,14 @@ export class FleetSupervisor {
         (q) => q.threadKey === thread.key && q.status === "open" && q.kind !== "completed" && classifyAsk(q) === "decision"
       ) ?? null;
       const errText = thread.error?.text ?? null;
+      // A tool permission prompt mid-turn is routine: the Supervisor allows a
+      // read-only one itself, or its own prompt card asks the owner. Neither
+      // ends the directive, so the watch stays open until the turn after the
+      // prompt shows the real outcome (bounded, then reported as blocked).
+      const toolPromptOnly = !errText
+        && !(openQ && openQ.kind !== "prompt")
+        && Boolean(thread.meta?.pendingPermission || (thread.meta?.blockedOnOwner === true && !thread.meta?.pendingCard));
+      if (toolPromptOnly && elapsedMs < FOLLOW_THROUGH_PROMPT_GRACE_MS) continue;
       const blockedAsk = item?.classified?.state === "needs-human"
         ? (item.classified.ask?.text || item.classified.reason)
         : null;
@@ -4470,6 +4500,123 @@ export class FleetSupervisor {
     return buildFleetHierarchy(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
   }
 
+  getPortfolio(options = {}) {
+    const snap = this.store?.state?.snapshot ?? null;
+    const snapThreads = Array.isArray(snap?.threads) ? snap.threads : [];
+    const byKey = new Map(snapThreads.filter((t) => t?.key).map((t) => [t.key, t]));
+    const discovered = this.lastThreads?.size ? this.lastThreads : this.knownThreads;
+    if (discovered instanceof Map) {
+      const newerIso = (a, b) => {
+        const am = Date.parse(String(a ?? ""));
+        const bm = Date.parse(String(b ?? ""));
+        if (Number.isFinite(am) && Number.isFinite(bm)) return bm > am ? b : a;
+        return Number.isFinite(bm) ? b : (a ?? null);
+      };
+      for (const [key, t] of discovered.entries()) {
+        if (!key || byKey.has(key) || t?.archived || t?.excluded) continue;
+        const cachedRow = this.knownRows?.get?.(key) ?? null;
+        if (cachedRow && !cachedRow.excluded) {
+          const mergedOwnerAt = newerIso(cachedRow.lastOwnerAt ?? cachedRow.lastUserAt ?? null, t.lastOwnerAt ?? t.lastUserAt ?? null);
+          const mergedAgentAt = newerIso(cachedRow.lastAgentAt ?? null, t.lastAgentAt ?? null);
+          const mergedActivityAt = newerIso(cachedRow.lastActivityAt ?? null, t.lastActivityAt ?? t.lastAgentAt ?? null);
+          byKey.set(key, {
+            ...cachedRow,
+            ...(t.agentStatus === "running" ? { state: "running" } : {}),
+            lastActivityAt: mergedActivityAt,
+            lastAgentAt: mergedAgentAt,
+            lastOwnerAt: mergedOwnerAt,
+            lastUserAt: mergedOwnerAt,
+            ...(mergedAgentAt && mergedAgentAt !== cachedRow.lastAgentAt && t.lastAgentText ? { lastAgentText: t.lastAgentText } : {})
+          });
+          continue;
+        }
+        const derivedState = t.agentStatus === "running"
+          ? "running"
+          : (t.agentStatus === "waiting" || t.agentStatus === "needs-human" ? "needs-human" : "idle");
+        byKey.set(key, {
+          key,
+          title: t.title ?? key,
+          workspace: t.workspace ?? null,
+          repo: t.repo ?? null,
+          cwd: t.cwd ?? null,
+          state: t.state ?? derivedState,
+          reason: t.reason ?? null,
+          prRefs: t.prRefs ?? [],
+          lastActivityAt: t.lastActivityAt ?? t.lastAgentAt ?? null,
+          lastAgentAt: t.lastAgentAt ?? null,
+          lastOwnerAt: t.lastOwnerAt ?? t.lastUserAt ?? null,
+          lastAgentText: t.lastAgentText ?? null
+        });
+      }
+    }
+    const mergedSnapshot = snap
+      ? { ...snap, threads: [...byKey.values()] }
+      : (byKey.size ? { at: null, threads: [...byKey.values()] } : null);
+    const openQuestions = this.store?.openQuestions?.() ?? [];
+    const allQuestions = Array.isArray(this.store?.state?.questions) ? this.store.state.questions : openQuestions;
+    const activeWorkItems = this.activeWork?.state?.items ?? [];
+    const organization = this.store?.organization?.() ?? null;
+    const muted = this.store?.state?.muted ?? {};
+    const followupReminderHours = this.store?.preferences?.()?.followupReminderHours ?? null;
+    return buildCanonicalPortfolio({
+      snapshot: mergedSnapshot,
+      openQuestions,
+      allQuestions,
+      awaitingReviewIds: this.awaitingReview,
+      followupReminderHours,
+      activeWorkItems,
+      organization,
+      muted,
+      now: this.now(),
+      projectFilter: options.project ?? null,
+      limit: options.limit ?? 60
+    });
+  }
+
+  async reconcileOrphanedDecisions({ notify = false, now = this.now() } = {}) {
+    const rec = reconcileOrphanedDecisions(this, { now });
+    const reminded = [];
+    if (notify) {
+      const notifyPrefs = this.store?.preferences?.() ?? {};
+      const allOpen = this.store?.openQuestions?.() ?? [];
+      // Notify newly recovered questions AND retry any previously recovered open
+      // question whose initial push was held (quiet hours, hourly cap, or error).
+      const recoveredIds = new Set((rec?.surfaced ?? []).map((item) => item.questionId));
+      for (const q of allOpen) {
+        if (!q || q.status !== "open" || this.awaitingReview?.has?.(q.id)) continue;
+        const isRecovered = recoveredIds.has(q.id)
+          || q.playbook === "portfolio-reconcile"
+          || String(q.dedupeKey ?? "").startsWith("reconcile:");
+        if (!isRecovered || q.pushedAt) continue;
+        if (isSuppressedByQuietCadence(q, notifyPrefs)) continue;
+        if (q.threadKey && this.store?.mutedUntil?.(q.threadKey)) continue;
+        try { await this.notifier?.notifyQuestion?.(q); } catch { /* notification is best-effort */ }
+      }
+      // Bounded once-per-question follow-up reminder when owner opted into followupReminderHours.
+      const reminderHours = Number(notifyPrefs.followupReminderHours);
+      if (Number.isFinite(reminderHours) && reminderHours > 0) {
+        const reminderMs = reminderHours * 3_600_000;
+        const maxRemindersPerTick = 2;
+        for (const q of this.store?.openQuestions?.() ?? []) {
+          if (reminded.length >= maxRemindersPerTick) break;
+          if (!q || q.status !== "open" || q.followupRemindedAt || this.awaitingReview?.has?.(q.id) || !needsOwnerDecision(q)) continue;
+          if (isSuppressedByQuietCadence(q, notifyPrefs)) continue;
+          const keys = Array.isArray(q.threadKeys) && q.threadKeys.length ? q.threadKeys : (q.threadKey ? [q.threadKey] : []);
+          if (keys.length && keys.every((k) => this.store?.mutedUntil?.(k))) continue;
+          const baseMs = Date.parse(String(q.pushedAt ?? q.createdAt ?? ""));
+          if (!Number.isFinite(baseMs) || (now - baseMs) < reminderMs) continue;
+          try {
+            const res = await this.notifier?.notifyQuestion?.(q, { allowPush: true, isFollowupReminder: true });
+            if (res?.pushed) {
+              reminded.push({ questionId: q.id, threadKey: q.threadKey ?? null });
+            }
+          } catch { /* reminder is best-effort */ }
+        }
+      }
+    }
+    return { ...rec, reminded };
+  }
+
   getOrganization() {
     return this.store.organization();
   }
@@ -4596,6 +4743,12 @@ export class FleetSupervisor {
 
   getActiveWork(options = {}) {
     return this.activeWork.getActiveWork(options);
+  }
+
+  /// The catch-up's "what the Supervisor did": its own executions after a
+  /// cursor, from every kept action (not the state's latest 50).
+  catchUpActions({ after = null, limit = 50 } = {}) {
+    return catchUpActionsAfter(this.store.actions(this.config.limits.maxActionsKept), { after, limit });
   }
 
   trackWork(input = {}) {
@@ -5147,7 +5300,7 @@ export class FleetSupervisor {
     return { checked: open.length, closed };
   }
 
-  updatePreferences(patch = {}) {
+  updatePreferences(patch = {}, { by = "owner", via = null } = {}) {
     const prev = this.store.preferences();
     const next = applyPreferencePatch(prev, patch, { now: this.now() });
     this.store.savePreferences(next);
@@ -5164,13 +5317,16 @@ export class FleetSupervisor {
         }
       }
     }
+    const actor = String(by ?? "").trim().replace(/[\r\n\t]+/g, " ").slice(0, 80) || "unknown";
+    const actorVia = typeof via === "string" ? via.trim().replace(/[\r\n\t]+/g, " ").slice(0, 80) : "";
     this.store.recordAction({
       kind: "preference",
-      playbook: "owner-preference",
+      playbook: actor === "owner" ? "owner-preference" : "client-preference",
       threadKey: null,
       status: "done",
-      by: "owner",
-      reason: clampText(`owner updated preferences: ${patch?.choice || JSON.stringify(Object.keys(patch ?? {}))}`, 200)
+      by: actor,
+      ...(actorVia ? { via: actorVia } : {}),
+      reason: clampText(`${actor}${actorVia ? ` (${actorVia})` : ""} updated preferences: ${patch?.choice || JSON.stringify(Object.keys(patch ?? {}))}`, 200)
     });
     this.emitFleet("preferences-updated");
     return this.getState().preferences;
@@ -5358,15 +5514,21 @@ export class FleetSupervisor {
     return { ...result, ...(delivery ? { delivery } : {}), ...(outcome ? { outcome } : {}) };
   }
 
-  async _actCard(cardId, { op = "primary", value = null, confirmed = false, clarification = null, instructions = null, images = null, deadlineAt = null, items = null, skip = null } = {}) {
+  async _actCard(cardId, { op = "primary", value = null, confirmed = false, clarification = null, instructions = null, images = null, deadlineAt = null, items = null, skip = null, actor = null, actorVia = null } = {}) {
     const id = String(cardId ?? "").trim();
     if (!id) return null;
+    const cardActorBy = (typeof actor === "object" && actor !== null ? actor.by : actor) || "owner";
+    const cardActorViaRaw = (typeof actor === "object" && actor !== null ? actor.via : null) ?? actorVia ?? null;
+    const cardActorVia = typeof cardActorViaRaw === "string" && cardActorViaRaw.trim()
+      ? cardActorViaRaw.trim().replace(/[\r\n\t]+/g, " ").slice(0, 80)
+      : null;
+    const prefActorOpts = { by: cardActorBy, ...(cardActorVia ? { via: cardActorVia } : {}) };
 
     if (op === "veto") {
       const preferences = this.updatePreferences({
         vetoActionId: typeof value === "string" && value.startsWith("auto_") ? value : null,
         vetoSlice: typeof value === "string" && !value.startsWith("auto_") ? value : (id.startsWith("pref:slice:") ? id.slice("pref:slice:".length) : null)
-      });
+      }, prefActorOpts);
       return { ok: true, kind: "veto", status: "reverted", detail: "Reverted automatic slice back to manual confirmation.", preferences };
     }
 
@@ -5380,7 +5542,7 @@ export class FleetSupervisor {
         : (isDefer
             ? `keep:${id}`
             : (actionObj?.value ?? (normOp === "secondary" ? `keep:${id}` : id.replace(/^pref:/, ""))));
-      const preferences = this.updatePreferences({ choice });
+      const preferences = this.updatePreferences({ choice }, prefActorOpts);
       return { ok: true, kind: "preference", status: "updated", detail: choice.startsWith("keep:") ? "Kept current default." : "Updated Supervisor preference.", preferences };
     }
 
@@ -5492,31 +5654,37 @@ export class FleetSupervisor {
     if (effectiveOp === "merge" || effectiveOp === "ship" || effectiveOp === "merge_and_deploy") {
       const prRef = card?.prRef ?? question.prRef ?? effectiveValue;
       const prefs = this.store.preferences();
+      const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true;
       const mergeOutcome = await executeSafePrMerge({
         throttle: this.githubThrottle,
         prRef,
         expectedHeadSha: card?.headSha ?? question.askedHead ?? null,
         mergePolicy: prefs.mergePolicy,
+        allowAdminMerge,
         config: this.config,
         ghBin: this.config.bins?.gh ?? "gh",
         run: this.deps.run ?? runCommand
       });
 
+      const playbookPrefix = cardActorBy === "owner" ? "owner" : "client";
       if (mergeOutcome.status === "merged" || mergeOutcome.status === "already_merged") {
         const markOption = (question.options ?? []).find((opt) => /^(?:merged|yes|done)$/i.test(opt)) ?? null;
         if (markOption) {
           this.store.answerQuestion(question.id, markOption);
         } else {
-          this.store.resolveQuestion(question.id, `merged ${prRef}`);
+          this.store.resolveQuestion(question.id, mergeOutcome.adminMerged ? `admin merged ${prRef}` : `merged ${prRef}`);
         }
         this.resolveOutreach(question, "merged", "acted");
         this.recordOwnerActivity();
         this.store.recordAction({
-          kind: "pr-merge",
-          playbook: effectiveOp === "merge_and_deploy" ? "owner-merge-deploy" : "owner-merge",
+          kind: mergeOutcome.adminMerged ? "pr-admin-merge" : "pr-merge",
+          playbook: mergeOutcome.adminMerged
+            ? (effectiveOp === "merge_and_deploy" ? `${playbookPrefix}-admin-merge-deploy` : `${playbookPrefix}-admin-merge`)
+            : (effectiveOp === "merge_and_deploy" ? `${playbookPrefix}-merge-deploy` : `${playbookPrefix}-merge`),
           threadKey: question.threadKey ?? null,
           status: "done",
-          by: "owner",
+          by: cardActorBy,
+          ...(cardActorVia ? { via: cardActorVia } : {}),
           reason: mergeOutcome.detail
         });
         let deployDelivery = null;
@@ -5546,10 +5714,11 @@ export class FleetSupervisor {
         this.dismissQuestion(question.id);
         this.store.recordAction({
           kind: "pr-watch",
-          playbook: "owner-merge-watch",
+          playbook: `${playbookPrefix}-merge-watch`,
           threadKey: question.threadKey ?? null,
           status: "done",
-          by: "owner",
+          by: cardActorBy,
+          ...(cardActorVia ? { via: cardActorVia } : {}),
           reason: mergeOutcome.detail
         });
         this.emitFleet("pr-watching-ci");
@@ -5560,10 +5729,11 @@ export class FleetSupervisor {
         this.dismissQuestion(question.id);
         this.store.recordAction({
           kind: "pr-merge-queued",
-          playbook: "owner-merge",
+          playbook: `${playbookPrefix}-merge`,
           threadKey: question.threadKey ?? null,
           status: "done",
-          by: "owner",
+          by: cardActorBy,
+          ...(cardActorVia ? { via: cardActorVia } : {}),
           reason: mergeOutcome.detail
         });
         this.emitFleet("pr-merge-queued");
@@ -5572,10 +5742,11 @@ export class FleetSupervisor {
 
       this.store.recordAction({
         kind: "pr-merge",
-        playbook: "owner-merge",
+        playbook: `${playbookPrefix}-merge`,
         threadKey: question.threadKey ?? null,
         status: "blocked",
-        by: "owner",
+        by: cardActorBy,
+        ...(cardActorVia ? { via: cardActorVia } : {}),
         reason: mergeOutcome.detail,
         // policy (GitHub's rules confirmed a block), transient (GitHub had
         // not decided), refused, or unknown: the card says which.
@@ -6176,6 +6347,11 @@ export class FleetSupervisor {
     const snapshot = this.buildSnapshot({ reason, started, finished, mode, threads, inScope, items, decisions, infra, sourceErrors, unknownPrefixes, manager, delivery, storage: storageOn ? this.storage.summary() : null, previous });
     store.recordSnapshot(snapshot);
     this.lastTickAt = snapshot.at;
+    if (this.timer || reason === "interval" || reason === "reconcile" || reason === "manual") {
+      try {
+        await this.reconcileOrphanedDecisions({ notify: true, now: finished });
+      } catch { /* orphan reconciliation never breaks a tick */ }
+    }
     try {
       await this.reconcileFollowThroughWatches({ byKey, items, started });
       await this.maybePostProactiveSupervisorDigest({
@@ -6188,9 +6364,18 @@ export class FleetSupervisor {
       store.saveDiagnosis({ error: clampText(redactSecrets(error?.message), 200) });
     }
     try { this.runtime?.events?.emit?.("fleet", { at: snapshot.at, reason, counts: snapshot.counts }); } catch { /* listeners never break a tick */ }
-    // Due one-shot rechecks run from the background loop; a failed pass
-    // leaves them pending for the next tick and never breaks this one.
-    if (this.activeWork?.hasDueRechecks?.(this.now())) {
+    // Due one-shot rechecks and periodic 15-minute inventory sweeps are
+    // serialized through the single awaited Active Work pass so two scans never
+    // overlap on the same goal or write stale marks out of order.
+    const dueRechecks = Boolean(this.activeWork?.hasDueRechecks?.(this.now()));
+    const periodicInventoryDue = Boolean(
+      this.timer
+      && this.activeWork
+      && typeof this.activeWork.scanInventory === "function"
+      && (finished - Number(this._lastInventoryScanAt ?? 0)) >= 15 * 60_000
+    );
+    if (dueRechecks || periodicInventoryDue) {
+      this._lastInventoryScanAt = finished;
       try {
         await this.scanActiveWork({ pageSize: 12, maxRepoChecks: 2, maxDecisionItems: 4, maxPromptsPerPass: 1 });
       } catch (error) {

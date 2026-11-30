@@ -7,6 +7,11 @@ import { MODES, THREAD_KEY_PATTERN, clampText, redactSecrets, withDeliveryOutcom
 import { FIX_AREAS } from "./feedback.js";
 import { DEADLINE_MARGIN_MS } from "./ui-delivery.js";
 import { SupervisorWalkthrough, WalkthroughError } from "./walkthrough.js";
+import { CatchUpCursor, buildCatchUp, catchUpActionsFrom, catchUpOutcomesFrom } from "./catch-up.js";
+
+const CATCH_UP_OUTCOME_WINDOW = 60;
+const CATCH_UP_ACTION_WINDOW = 50;
+import { ActIdempotency, ActIdempotencyError, IDEMPOTENCY_KEY, actFingerprint, staleReason, withCardRevisions } from "./act-idempotency.js";
 
 const ANSWER_ITEM_MAX = 1200;
 const PREFIX = "/fleet/api/";
@@ -21,6 +26,19 @@ function pathCardId(segment) {
 }
 const SEND_MAX = 2000;
 const REPLY_MAX = 2000;
+// A device waits 200 s for a card act (iOS and Android). On a main the act
+// can take up to 5 minutes on the fleet computer, so the device is answered
+// first: still running, may go through, never resent automatically. The act
+// keeps running; its idempotency key returns the real outcome to a retry.
+export const CARD_ACT_ANSWER_MS = 170_000;
+export const STILL_RUNNING_RESULT = Object.freeze({
+  ok: false, kind: "unconfirmed", status: "unconfirmed", outcome: "ambiguous", stillRunning: true,
+  detail: "OpenAGI is still working on this. It may go through: check the card before sending it again. It is not resent automatically.",
+  delivery: Object.freeze({
+    status: "unconfirmed", outcome: "ambiguous",
+    detail: "OpenAGI is still working on this. It may go through: check the card before sending it again. It is not resent automatically."
+  })
+});
 const LABEL_MAX = 80;
 const THREAD_KEY = THREAD_KEY_PATTERN;
 const APPS = new Set(["conductor", "codex"]);
@@ -40,6 +58,77 @@ function pathThreadKey(segment) {
 }
 
 const ok = (body) => ({ status: 200, body });
+
+function sanitizeActorSegment(raw, maxLen = 64) {
+  const clean = String(raw ?? "")
+    .trim()
+    .replace(/[^A-Za-z0-9._:@/-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return clean ? clean.slice(0, maxLen) : null;
+}
+
+const NATIVE_OWNER_CLIENTS = new Set(["openagi-mac", "openagi-ios"]);
+
+// Resolve who initiated an HTTP /fleet/api/* request from server-verified auth
+// context and client headers.
+// Returns { by, via } where:
+// - "owner" is granted ONLY to:
+//   (a) the owner's own cookie-authenticated browser UI (or same-origin
+//       unauthenticated loopback UI) without bearer/query-token auth;
+//   (b) a cryptographically authenticated owner-proxy or mobile-owner node
+//       request (recorded as { by: "owner", via: "node:<id>" });
+//   (c) the native Mac or iOS app sending X-OpenAGI-Client: openagi-mac or
+//       openagi-ios alongside a verified owner bearer token
+//       (recorded as { by: "owner", via: "client:openagi-mac" | "client:openagi-ios" }).
+// - Explicit agent/session headers and plain bearer-token / curl / script API
+//   calls with no native app header are NEVER labelled "owner".
+export function resolveFleetRequestActor(req, {
+  cookieAuthenticated = false,
+  ownerTokenAuthenticated = false,
+  mobileOwnerAuthenticated = false,
+  ownerProxyAuthenticated = false,
+  hasQueryToken = false,
+  requestNodeId = null,
+  authEnabled = true
+} = {}) {
+  const headers = req?.headers ?? {};
+  const agentId = sanitizeActorSegment(headers["x-openagi-agent-id"]);
+  if (agentId) return { by: `agent:${agentId}`, via: null };
+  const sessionId = sanitizeActorSegment(headers["x-openagi-session"]);
+  if (sessionId) return { by: `session:${sessionId}`, via: null };
+
+  const verifiedNodeId = sanitizeActorSegment(requestNodeId);
+  if ((ownerProxyAuthenticated || mobileOwnerAuthenticated) && verifiedNodeId) {
+    return { by: "owner", via: `node:${verifiedNodeId}` };
+  }
+
+  const clientHeader = sanitizeActorSegment(headers["x-openagi-client"]);
+  const clientHeaderLower = clientHeader ? clientHeader.toLowerCase() : null;
+  if (clientHeaderLower && NATIVE_OWNER_CLIENTS.has(clientHeaderLower) && ownerTokenAuthenticated && !hasQueryToken) {
+    return { by: "owner", via: `client:${clientHeaderLower}` };
+  }
+  if (clientHeader) return { by: `client:${clientHeader}`, via: null };
+
+  const nodeId = sanitizeActorSegment(requestNodeId ?? headers["x-openagi-node-id"]);
+  if (nodeId) return { by: `node:${nodeId}`, via: null };
+
+  const hasBearer = typeof headers.authorization === "string" && /^\s*Bearer\s+\S/i.test(headers.authorization);
+  const hasTokenAuth = hasBearer || Boolean(hasQueryToken);
+  const sameOriginBrowser = Boolean(
+    (typeof headers.origin === "string" && headers.origin.trim())
+    || String(headers["sec-fetch-site"] ?? "").toLowerCase() === "same-origin"
+  );
+  if (authEnabled) {
+    if (cookieAuthenticated && !hasTokenAuth) return { by: "owner", via: "ui" };
+  } else if (sameOriginBrowser && !hasTokenAuth) {
+    return { by: "owner", via: "ui" };
+  }
+
+  const uaRaw = typeof headers["user-agent"] === "string" ? headers["user-agent"].trim() : "";
+  const uaFirst = sanitizeActorSegment(uaRaw.split(/\s+/)[0] ?? "", 48);
+  if (uaFirst) return { by: `client:${uaFirst}`, via: null };
+  return { by: hasTokenAuth ? "api-token" : "api-client", via: null };
+}
 
 // Something threw inside a fleet route. The daemon log gets the whole
 // error, redacted, with its stack, under one event name (fleet.route_error)
@@ -89,9 +178,13 @@ async function readObject(readBody) {
   }
 }
 
-export function createFleetRoute({ supervisor, dataDir } = {}) {
+export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS } = {}) {
   const walkthrough = supervisor ? new SupervisorWalkthrough({ dataDir: dataDir ?? supervisor.dataDir }) : null;
-  const state = () => supervisor.getState();
+  const acts = new ActIdempotency({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
+  const catchUpCursor = new CatchUpCursor({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
+  // Every card carries its `revision`, so a device can say which decision it
+  // showed and the hub can tell at send time whether it is still that one.
+  const state = () => withCardRevisions(supervisor.getState());
 
   async function handleQuestion(id, readBody, sendOptions) {
     const body = await readObject(readBody);
@@ -165,7 +258,14 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
 
   // deadlineAt: when a remote caller stops waiting (ms, this clock); app
   // sends end before it. remote: the request came through the node broker.
-  return async function fleetRoute(method, pathname, url, readBody, { deadlineAt = null, remote = false } = {}) {
+  // actor/actorVia: server-verified initiator ("owner", "session:<id>", "agent:<id>", "client:<name>", "api-token") and optional device/surface ("node:<id>", "client:openagi-mac", "ui").
+  return async function fleetRoute(method, pathname, url, readBody, { deadlineAt = null, remote = false, actor = null, actorVia = null } = {}) {
+    const resolvedActor = typeof actor === "object" && actor !== null
+      ? (actor.by || (remote ? "remote-node" : "api-client"))
+      : (actor || (remote ? "remote-node" : "api-client"));
+    const resolvedActorVia = typeof actor === "object" && actor !== null
+      ? (actor.via ?? actorVia ?? null)
+      : (actorVia ?? null);
     const sendOptions = { deadlineAt };
     if (!pathname.startsWith(PREFIX)) return null;
     if (!supervisor) return fail(503, "Fleet supervisor is not available.");
@@ -240,11 +340,89 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
         }
         const project = url?.searchParams?.get("project") ?? "";
         const includeArchived = url?.searchParams?.get("includeArchived") === "true";
+        const refresh = url?.searchParams?.get("refresh") === "true";
         const limit = Number(url?.searchParams?.get("limit") ?? 40);
         if (project.length > 160 || !Number.isInteger(limit) || limit < 1 || limit > 60) {
           return fail(400, "Pass project up to 160 characters and limit of 1-60.");
         }
-        return ok(await supervisor.getHierarchy({ project: project.trim() || null, includeArchived, limit }));
+        return ok(await supervisor.getHierarchy({ project: project.trim() || null, includeArchived, refresh, limit }));
+      }
+      if (parts.length === 1 && parts[0] === "portfolio") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (typeof supervisor.getPortfolio !== "function") {
+          return fail(503, "Canonical portfolio view is not available.");
+        }
+        const project = url?.searchParams?.get("project") ?? "";
+        const limit = Number(url?.searchParams?.get("limit") ?? 60);
+        if (project.length > 160 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+          return fail(400, "Pass project up to 160 characters and limit of 1-100.");
+        }
+        return ok(await supervisor.getPortfolio({ project: project.trim() || null, limit }));
+      }
+      // Catch-up on open (phone and Watch): verified outcomes, what the
+      // Supervisor did, and decisions new or changed since the owner last
+      // looked. `seen` records that look, for every device.
+      if (parts.length === 1 && parts[0] === "catch-up") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        // null: not read (no Active Work here, or the fleet computer is out
+        // of reach). The catch-up then keeps its outcome cursor.
+        // Read from the outcome cursor, oldest first: a window that comes
+        // back full is not the end, so the cursor stops at its last shown.
+        let activeWork = null;
+        let outcomesComplete = true;
+        const seen = catchUpCursor.read();
+        const outcomesReadAt = Date.now();
+        if (typeof supervisor.getActiveWork === "function") {
+          try {
+            const { verifiedSince, verifiedAfterId } = catchUpOutcomesFrom(seen);
+            const items = (await supervisor.getActiveWork({
+              limit: CATCH_UP_OUTCOME_WINDOW, includeDone: true, verifiedOnly: true, verifiedSince,
+              ...(verifiedAfterId ? { verifiedAfterId } : {})
+            }))?.items;
+            activeWork = Array.isArray(items) ? items : null;
+            outcomesComplete = !activeWork || activeWork.length < CATCH_UP_OUTCOME_WINDOW;
+          } catch { activeWork = null; }
+        }
+        // What the Supervisor did, from its whole kept history past the
+        // action cursor (the state lists only the latest 50 records, which
+        // its bookkeeping can fill). Null when not available: the state's.
+        // A failed read (the fleet computer out of reach) keeps the action
+        // cursor and shows none this time, like outcomes.
+        let actions = null;
+        let actionsComplete = true;
+        let actionsUnavailable = false;
+        const actionsReadAt = Date.now();
+        if (typeof supervisor.catchUpActions === "function") {
+          try {
+            const read = await supervisor.catchUpActions({ after: catchUpActionsFrom(seen), limit: CATCH_UP_ACTION_WINDOW });
+            if (Array.isArray(read?.actions)) {
+              actions = read.actions;
+              actionsComplete = read.full !== true;
+            } else {
+              actionsUnavailable = true;
+            }
+          } catch { actionsUnavailable = true; }
+        }
+        return ok(buildCatchUp({
+          state: supervisor.getState(), activeWork, outcomesComplete, outcomesReadAt, seen,
+          ...(actions ? { actions, actionsComplete, actionsReadAt } : {}),
+          ...(actionsUnavailable ? { actionsUnavailable: true } : {})
+        }));
+      }
+      if (parts.length === 2 && parts[0] === "catch-up" && parts[1] === "actions") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (typeof supervisor.catchUpActions !== "function") return fail(503, "Catch-up actions are not available.");
+        const after = url?.searchParams?.get("after") ?? "";
+        const limit = Number(url?.searchParams?.get("limit") ?? 50);
+        if (after.length > 260 || !Number.isInteger(limit) || limit < 1 || limit > 200) return fail(400, "Pass after up to 260 characters and a limit of 1-200.");
+        return ok({ ...(await supervisor.catchUpActions({ after: after || null, limit })), state: state() });
+      }
+      if (parts.length === 2 && parts[0] === "catch-up" && parts[1] === "seen") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        const body = await readObject(readBody);
+        if (!body || typeof body.at !== "string") return fail(400, "Send the catch-up's seenToken: { at, revisions }.");
+        try { return ok({ seen: catchUpCursor.markSeen(body) }); }
+        catch (error) { return fail(error?.status ?? 400, String(error?.message ?? "Could not record that.").slice(0, 200)); }
       }
       if (parts.length === 1 && parts[0] === "ask-supervisor") {
         if (method !== "GET") return fail(405, "Use GET.");
@@ -277,6 +455,9 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
           const theme = url?.searchParams?.get("theme") ?? "";
           const includeSnoozed = ["true", "1"].includes(url?.searchParams?.get("includeSnoozed") ?? "");
           const includeDone = ["true", "1"].includes(url?.searchParams?.get("includeDone") ?? "");
+          const verifiedOnly = ["true", "1"].includes(url?.searchParams?.get("verifiedOnly") ?? "");
+          const verifiedSince = url?.searchParams?.get("verifiedSince") ?? "";
+          const verifiedAfterId = String(url?.searchParams?.get("verifiedAfterId") ?? "").slice(0, 200);
           const limit = Number(url?.searchParams?.get("limit") ?? 50);
           if (project.length > 160 || theme.length > 120 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
             return fail(400, "Pass project up to 160 chars, theme up to 120 chars, and limit of 1-100.");
@@ -286,6 +467,8 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
             theme: theme.trim() || null,
             includeSnoozed,
             includeDone,
+            ...(verifiedOnly ? { verifiedOnly } : {}),
+            ...(verifiedOnly && Number.isFinite(Date.parse(verifiedSince)) ? { verifiedSince, ...(verifiedAfterId ? { verifiedAfterId } : {}) } : {}),
             limit
           }));
         }
@@ -577,7 +760,11 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
         const value = typeof body.value === "string" ? body.value.trim() : null;
         if (value && value.length > REPLY_MAX) return fail(400, "Option value is too long.");
         try {
-          const result = await supervisor.batchActCards({ op, filter, cardIds, value, ...sendOptions });
+          const result = await supervisor.batchActCards({
+            op, filter, cardIds, value, ...sendOptions,
+            actor: resolvedActor,
+            ...(resolvedActorVia ? { actorVia: resolvedActorVia } : {})
+          });
           return ok({ result, state: state() });
         } catch (err) {
           return fail(400, String(err?.message ?? "Batch card action failed.").slice(0, 220));
@@ -590,7 +777,10 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
         }
         const body = await readObject(readBody);
         if (!body) return fail(400, "Send a JSON object of preference updates.");
-        const preferences = await supervisor.updatePreferences(body);
+        const preferences = await supervisor.updatePreferences(body, {
+          by: resolvedActor,
+          ...(resolvedActorVia ? { via: resolvedActorVia } : {})
+        });
         return ok({ preferences, state: state() });
       }
       if (parts.length === 1 && parts[0] === "route") {
@@ -631,25 +821,75 @@ export function createFleetRoute({ supervisor, dataDir } = {}) {
         if (longItem) {
           return fail(400, `An answer is too long (${longItem.answer.length} characters; the limit is ${ANSWER_ITEM_MAX}). Shorten it or send the details in the chat.`);
         }
-        const outcome = await supervisor.actCard(cardId, {
-          op,
-          value,
-          confirmed: body.confirmed === true,
-          clarification: typeof body.clarification === "string" ? body.clarification : null,
-          instructions: typeof body.instructions === "string" ? body.instructions : null,
-          ...(Array.isArray(body.images) ? { images: body.images } : {}),
-          // Answers for an ask with several questions: [{ itemId, answer }]
-          // and the itemIds the owner skipped for now.
-          ...(Array.isArray(body.items) ? {
-            items: body.items.slice(0, 20)
-              .filter((it) => it && typeof it.itemId === "string" && typeof it.answer === "string")
-              .map((it) => ({ itemId: it.itemId.slice(0, 80), answer: it.answer }))
-          } : {}),
-          ...(Array.isArray(body.skip) ? { skip: body.skip.filter((id) => typeof id === "string").slice(0, 20).map((id) => id.slice(0, 80)) } : {}),
-          ...sendOptions
+        // The decision the device showed must still be the one open here:
+        // answered elsewhere, resolved, or replaced by a new ask means
+        // nothing is sent, and the device is told which.
+        // Checked inside the once-per-key run: a retry of an action that
+        // already went through gets that outcome back, not "resolved".
+        const expected = body.expected && typeof body.expected === "object" && !Array.isArray(body.expected) ? body.expected : null;
+        if (body.idempotencyKey !== undefined && (typeof body.idempotencyKey !== "string" || !IDEMPOTENCY_KEY.test(body.idempotencyKey))) {
+          return fail(400, "idempotencyKey must be 8-160 letters, digits, _ . : or -.");
+        }
+        const runAct = async () => {
+          if (expected) {
+            const stale = staleReason(state(), cardId, expected);
+            if (stale) return fail(409, stale.detail, { code: "stale", reason: stale.reason, sent: false, state: state() });
+          }
+          const outcome = await supervisor.actCard(cardId, {
+            op,
+            value,
+            confirmed: body.confirmed === true,
+            clarification: typeof body.clarification === "string" ? body.clarification : null,
+            instructions: typeof body.instructions === "string" ? body.instructions : null,
+            ...(Array.isArray(body.images) ? { images: body.images } : {}),
+            // Answers for an ask with several questions: [{ itemId, answer }]
+            // and the itemIds the owner skipped for now.
+            ...(Array.isArray(body.items) ? {
+              items: body.items.slice(0, 20)
+                .filter((it) => it && typeof it.itemId === "string" && typeof it.answer === "string")
+                .map((it) => ({ itemId: it.itemId.slice(0, 80), answer: it.answer }))
+            } : {}),
+            ...(Array.isArray(body.skip) ? { skip: body.skip.filter((id) => typeof id === "string").slice(0, 20).map((id) => id.slice(0, 80)) } : {}),
+            // A main checks against its copy above; the fleet computer, which
+            // owns the decision, checks again against its own (remote.js),
+            // and keeps the key too.
+            ...(expected ? { expected } : {}),
+            ...(typeof body.idempotencyKey === "string" ? { idempotencyKey: body.idempotencyKey } : {}),
+            ...sendOptions,
+            actor: resolvedActor,
+            ...(resolvedActorVia ? { actorVia: resolvedActorVia } : {})
+          });
+          if (outcome?.kind === "stale") {
+            return fail(409, outcome.detail ?? "This decision changed or was already answered. Nothing was sent.",
+              { code: "stale", reason: outcome.reason ?? "resolved", sent: false, state: state() });
+          }
+          if (!outcome) return fail(404, "Card or question is no longer open.", { state: state() });
+          return ok({ result: outcome, state: state() });
+        };
+        const work = (async () => {
+          if (typeof body.idempotencyKey !== "string") return runAct();
+          try {
+            const response = await acts.run(body.idempotencyKey, actFingerprint(cardId, body), runAct);
+            return response.body?.state ? response : { ...response, body: { ...response.body, state: state() } };
+          } catch (error) {
+            if (error instanceof ActIdempotencyError) return fail(error.status, error.message, { code: error.code, sent: false });
+            throw error;
+          }
+        })();
+        // The fleet computer answers its main, which keeps its own deadline.
+        if (remote || !(actAnswerMs > 0)) return await work;
+        let timer = null;
+        const late = new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), actAnswerMs);
+          // Never what keeps a stopping daemon alive.
+          timer.unref?.();
         });
-        if (!outcome) return fail(404, "Card or question is no longer open.", { state: state() });
-        return ok({ result: outcome, state: state() });
+        const first = await Promise.race([work, late]);
+        clearTimeout(timer);
+        if (first) return first;
+        // Answered as still running; a failure after this is still logged.
+        work.catch((error) => { routeError(method, pathname, error); });
+        return ok({ result: { ...STILL_RUNNING_RESULT, delivery: { ...STILL_RUNNING_RESULT.delivery } }, state: state() });
       }
       // The owner's Admin Merge: { preview: true } shows exactly what would
       // be waived and returns a single-use consent; { consent } confirms that

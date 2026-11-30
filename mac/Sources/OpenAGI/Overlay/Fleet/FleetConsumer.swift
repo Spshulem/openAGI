@@ -1177,6 +1177,7 @@ final class FleetConsumer: ObservableObject {
     req.httpMethod = method
     req.timeoutInterval = timeout
     if method != "GET" { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+    req.setValue("openagi-mac", forHTTPHeaderField: "X-OpenAGI-Client")
     if let token = AppState.shared.authToken(), !token.isEmpty {
       req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     }

@@ -19,6 +19,7 @@ on:
       - ".github/workflows/mobile-*.yml"
       - ".github/workflows/push-relay.yml"
       - "scripts/ios-ui-scope.mjs"
+      - "scripts/ios-retried-tests.mjs"
       - "!mobile/android/**"
       - "!.github/workflows/mobile-android.yml"
       - "!mobile/*.md"
@@ -26,7 +27,7 @@ on:
   workflow_dispatch:
 
 # A new push to the same PR replaces the run still testing the old head: one
-# 1-2 h macOS run per head instead of a queue of stale ones. Manual runs
+# 1-3 h macOS run per head instead of a queue of stale ones. Manual runs
 # (workflow_dispatch, release checks) are never cancelled.
 concurrency:
   group: ios-mobile-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
@@ -38,7 +39,13 @@ permissions:
 jobs:
   test:
     runs-on: xcode-27
-    timeout-minutes: 120
+    # A full run with every UI suite takes about 110-135 minutes (expanded
+    # ~20-25, build + unit + Duo UI ~55, native iPhone ~40-52), and each UI suite
+    # retries a failed test once (-retry-tests-on-failure), which adds that
+    # test's time again. 180 leaves room for those retries; each UI step has
+    # its own limit below, so a hung suite still fails fast instead of using
+    # the whole budget.
+    timeout-minutes: 180
     steps:
       # Two commits: a pull request checks out GitHub's merge commit, whose
       # first parent is the base, so HEAD^1..HEAD is exactly the PR's change.
@@ -109,6 +116,7 @@ jobs:
       # Exercise the expanded-pane regression before the longer phone suites.
       - name: Test expanded workspace navigation
         if: steps.scope.outputs.ui == 'true'
+        timeout-minutes: 60
         working-directory: mobile/ios
         run: |
           device_type=$(xcrun simctl list devicetypes -j | python3 -c 'import json,sys; print(next(d["identifier"] for d in json.load(sys.stdin)["devicetypes"] if d["name"].startswith("iPad Pro 13-inch")))')
@@ -139,12 +147,15 @@ jobs:
             -only-testing:OpenAGIUITests/NativeNavigationTests/testLongLiveDictationStaysInBoundedEditorWithAccessibleControls \
             -only-testing:OpenAGIUITests/NativeNavigationTests/testHistoryOpensAtBottomAndJumpToLatestDisappearsAfterUseAndSend \
             -only-testing:OpenAGIUITests/NativeNavigationTests/testSelectingVisibleHistoryDoesNotOfferJumpToLatest \
+            -retry-tests-on-failure \
+            -test-iterations 2 \
             -parallel-testing-enabled NO \
             -collect-test-diagnostics never \
             CODE_SIGN_IDENTITY=- \
             CODE_SIGNING_ALLOWED=YES
           xcrun simctl shutdown "$simulator_id"
       - name: Build and test iOS app
+        timeout-minutes: 75
         working-directory: mobile/ios
         env:
           UI_SUITES: ${{ steps.scope.outputs.ui }}
@@ -179,6 +190,8 @@ jobs:
               -derivedDataPath "$RUNNER_TEMP/openagi-ios-simulator" \
               -resultBundlePath "$RUNNER_TEMP/OpenAGI-Duo-scroll-UI.xcresult" \
               -only-testing:OpenAGIUITests/NativeNavigationTests/testHistoryOpensAtBottomAndJumpToLatestDisappearsAfterUseAndSend \
+              -retry-tests-on-failure \
+              -test-iterations 2 \
               -parallel-testing-enabled NO \
               -collect-test-diagnostics never \
               CODE_SIGN_IDENTITY=- \
@@ -208,6 +221,8 @@ jobs:
               -resultBundlePath "$RUNNER_TEMP/OpenAGI-tests.xcresult" \
               -only-testing:OpenAGIUITests \
               -skip-testing:OpenAGIUITests/NativeNavigationTests/testHistoryOpensAtBottomAndJumpToLatestDisappearsAfterUseAndSend \
+              -retry-tests-on-failure \
+              -test-iterations 2 \
               -parallel-testing-enabled NO \
               -collect-test-diagnostics never \
               CODE_SIGN_IDENTITY=- \
@@ -215,6 +230,7 @@ jobs:
           fi
       - name: Test native iPhone navigation and controls
         if: steps.scope.outputs.ui == 'true'
+        timeout-minutes: 75
         working-directory: mobile/ios
         run: |
           xcrun simctl shutdown "$OPENAGI_DUO_SIM" || true
@@ -245,10 +261,31 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/openagi-ios-simulator" \
             -resultBundlePath "$RUNNER_TEMP/OpenAGI-iPhone-UI.xcresult" \
             -only-testing:OpenAGIUITests \
+            -retry-tests-on-failure \
+            -test-iterations 2 \
             -parallel-testing-enabled NO \
             -collect-test-diagnostics never \
             CODE_SIGN_IDENTITY=- \
             CODE_SIGNING_ALLOWED=YES
+      # The UI suites retry a failed test once (-retry-tests-on-failure), so a
+      # runner hiccup such as "Failed to terminate" does not fail the job. A
+      # test that passed only on its retry is still a flake: list each one as
+      # a warning annotation and in the job summary so it is never hidden.
+      - name: Report UI tests that passed only on retry
+        if: ${{ always() && steps.scope.outputs.ui == 'true' }}
+        run: |
+          set --
+          for suite in expanded-UI Duo-scroll-UI tests iPhone-UI; do
+            result="$RUNNER_TEMP/OpenAGI-$suite.xcresult"
+            if [ -f "$result/Info.plist" ]; then
+              if xcrun xcresulttool get test-results tests --path "$result" > "$RUNNER_TEMP/openagi-$suite-tests.json"; then
+                set -- "$@" "$suite=$RUNNER_TEMP/openagi-$suite-tests.json"
+              else
+                echo "::warning title=Retry report incomplete::could not read $suite results; check its xcresult for retried tests"
+              fi
+            fi
+          done
+          node scripts/ios-retried-tests.mjs "$@"
       - name: Verify simulator runtime was bundled
         run: test -f "$RUNNER_TEMP/openagi-ios-simulator/Build/Products/Debug-iphonesimulator/OpenAGI.app/Frameworks/NodeMobile.framework/NodeMobile"
       - name: Package simulator app

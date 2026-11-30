@@ -860,6 +860,9 @@ public actor DaemonClient {
     }
 
     public func fleetUpdatePreferences(cadence: String? = nil, mergePolicy: String? = nil,
+                                       autoApprove: Bool? = nil,
+                                       allowAdminMergeOnOwnerApproval: Bool? = nil,
+                                       defaultPermittedNudges: String? = nil,
                                        choice: String? = nil, vetoSlice: String? = nil,
                                        vetoActionID: String? = nil) async throws -> FleetState {
         struct Response: Decodable { let state: FleetState? }
@@ -867,6 +870,9 @@ public actor DaemonClient {
         var body: [String: Any] = [:]
         if let cadence { body["cadence"] = cadence }
         if let mergePolicy { body["mergePolicy"] = mergePolicy }
+        if let autoApprove { body["autoApprove"] = autoApprove }
+        if let allowAdminMergeOnOwnerApproval { body["allowAdminMergeOnOwnerApproval"] = allowAdminMergeOnOwnerApproval }
+        if let defaultPermittedNudges { body["defaultPermittedNudges"] = defaultPermittedNudges }
         if let choice { body["choice"] = choice }
         if let vetoSlice { body["vetoSlice"] = vetoSlice }
         if let vetoActionID { body["vetoActionId"] = vetoActionID }
@@ -1101,6 +1107,7 @@ public actor DaemonClient {
         request.httpMethod = method
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue(nodeID, forHTTPHeaderField: "X-OpenAGI-Node-ID")
+        request.setValue("openagi-ios", forHTTPHeaderField: "X-OpenAGI-Client")
         request.setValue(TimeZone.current.identifier, forHTTPHeaderField: "X-OpenAGI-Timezone")
         request.timeoutInterval = 12
         return request

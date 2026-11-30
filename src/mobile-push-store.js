@@ -20,7 +20,10 @@ import { decodePushKey } from "./mobile-push-envelope.js";
 // `approvals: true` means the phone's app can show and act on an approval
 // alert (an older build would only show the relay's generic text), and
 // `approvalsNotified` is the pending-action ids already alerted to it, kept
-// here for the same reason as `notified`.
+// here for the same reason as `notified`. `outcomes: true` means its app can
+// show a verified-outcome alert; `outcomesSince` is when that started (only
+// outcomes verified after it alert, so opting in never replays the past) and
+// `outcomesNotified` the Active Work ids already alerted.
 export const PUSH_PASS_MAX = 2000;
 export const PUSH_ENVS = Object.freeze(["sandbox", "production"]);
 
@@ -30,7 +33,7 @@ const FILE_VERSION = 1;
 /// { ok: false, error }, never throws.
 export function validatePushRegistration(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return { ok: false, error: "body must be an object" };
-  const { pass, key, env, activities, alerts, approvals, previews } = body;
+  const { pass, key, env, activities, alerts, approvals, outcomes, previews } = body;
   if (typeof pass !== "string" || !pass.startsWith("p1.") || pass.length > PUSH_PASS_MAX) {
     return { ok: false, error: `pass must start with "p1." and be at most ${PUSH_PASS_MAX} chars` };
   }
@@ -39,16 +42,18 @@ export function validatePushRegistration(body) {
   if (activities !== undefined && typeof activities !== "boolean") return { ok: false, error: "activities must be a boolean" };
   if (alerts !== undefined && typeof alerts !== "boolean") return { ok: false, error: "alerts must be a boolean" };
   if (approvals !== undefined && typeof approvals !== "boolean") return { ok: false, error: "approvals must be a boolean" };
+  if (outcomes !== undefined && typeof outcomes !== "boolean") return { ok: false, error: "outcomes must be a boolean" };
   if (previews !== undefined && !["private", "full"].includes(previews)) return { ok: false, error: 'previews must be "private" or "full"' };
   // Lock-screen privacy: card text, options and approval summaries leave the
   // main only when the owner chose full previews on that phone.
-  return { ok: true, value: { pass, key, env, activities: activities !== false, alerts: alerts !== false, approvals: approvals === true, previews: previews === "full" ? "full" : "private" } };
+  return { ok: true, value: { pass, key, env, activities: activities !== false, alerts: alerts !== false, approvals: approvals === true, outcomes: outcomes === true, previews: previews === "full" ? "full" : "private" } };
 }
 
 const copy = (record) => ({
   ...record,
   notified: [...record.notified],
   approvalsNotified: [...record.approvalsNotified],
+  outcomesNotified: [...record.outcomesNotified],
   activity: record.activity ? { ...record.activity } : null
 });
 
@@ -73,6 +78,11 @@ export class MobilePushStore {
         approvals: record.approvals === true,
         previews: record.previews === "full" ? "full" : "private",
         approvalsNotified: Array.isArray(record.approvalsNotified) ? record.approvalsNotified.filter((id) => typeof id === "string") : [],
+        outcomes: record.outcomes === true,
+        outcomesSince: Number.isFinite(Date.parse(record.outcomesSince ?? "")) ? record.outcomesSince : null,
+        outcomesNotified: Array.isArray(record.outcomesNotified) ? record.outcomesNotified.filter((id) => typeof id === "string") : [],
+        outcomesThrough: Number.isFinite(Date.parse(record.outcomesThrough ?? "")) ? record.outcomesThrough : null,
+        outcomesThroughId: Number.isFinite(Date.parse(record.outcomesThrough ?? "")) && typeof record.outcomesThroughId === "string" ? record.outcomesThroughId : "",
         renew: record.renew === true,
         noLiveActivity: record.noLiveActivity === true,
         activity: Number.isFinite(Date.parse(record.activity?.startedAt ?? "")) ? { startedAt: record.activity.startedAt } : null
@@ -93,7 +103,7 @@ export class MobilePushStore {
   /// the same pass keeps its activity state, a new pass is a new push-to-start
   /// token whose activity is not ours to update. The notified ids carry over
   /// either way: it is the same phone, which already saw those alerts.
-  put(nodeId, { pass, key, env, activities = true, alerts = true, approvals = false, previews = "private" }) {
+  put(nodeId, { pass, key, env, activities = true, alerts = true, approvals = false, outcomes = false, previews = "private" }) {
     const prior = this.records.get(nodeId);
     const samePass = prior?.pass === pass;
     const record = {
@@ -101,6 +111,12 @@ export class MobilePushStore {
       updatedAt: this.now().toISOString(),
       notified: prior?.notified ?? [],
       approvalsNotified: prior?.approvalsNotified ?? [],
+      outcomes: outcomes === true,
+      // Set when the phone first opts in; kept while it stays opted in.
+      outcomesSince: outcomes === true ? (prior?.outcomes === true && prior?.outcomesSince ? prior.outcomesSince : this.now().toISOString()) : null,
+      outcomesNotified: outcomes === true ? (prior?.outcomesNotified ?? []) : [],
+      outcomesThrough: outcomes === true ? (prior?.outcomesThrough ?? null) : null,
+      outcomesThroughId: outcomes === true ? (prior?.outcomesThroughId ?? "") : "",
       activities: activities !== false,
       alerts: alerts !== false,
       approvals: approvals === true,
@@ -173,6 +189,29 @@ export class MobilePushStore {
     const next = [...new Set(ids)];
     if (next.length === record.approvalsNotified.length && next.every((id, i) => id === record.approvalsNotified[i])) return;
     record.approvalsNotified = next;
+    this.save();
+  }
+
+  /// Active Work ids already alerted as verified outcomes, newest kept, and
+  /// `through`: the verification time of the last one (alerts go oldest
+  /// first, so it only moves forward).
+  /// `through` / `throughId`: the last outcome alerted (its verification
+  /// time and id). The read position moves only forward, by time then id.
+  setOutcomesNotified(nodeId, ids, through = null, throughId = "") {
+    const record = this.records.get(nodeId);
+    if (!record) return;
+    const next = [...new Set(ids)].slice(-200);
+    const id = typeof throughId === "string" ? throughId : "";
+    const priorMs = Date.parse(record.outcomesThrough ?? "");
+    const throughMs = typeof through === "string" ? Date.parse(through) : NaN;
+    const moved = Number.isFinite(throughMs)
+      && (!Number.isFinite(priorMs) || throughMs > priorMs || (throughMs === priorMs && id > (record.outcomesThroughId ?? "")));
+    if (!moved && next.length === record.outcomesNotified.length && next.every((v, i) => v === record.outcomesNotified[i])) return;
+    record.outcomesNotified = next;
+    if (moved) {
+      record.outcomesThrough = through;
+      record.outcomesThroughId = id;
+    }
     this.save();
   }
 

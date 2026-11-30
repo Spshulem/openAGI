@@ -64,10 +64,24 @@ function inferChoices(question) {
       const distinct = new Set(alternatives.map((x) => x.toLowerCase())).size === alternatives.length;
       return short && distinct && alternatives.length <= 4 ? alternatives.map(sentenceCase) : [];
     }
+    // "billed at 520 or 630 per hour": the value after the last preposition
+    // is the parallel of the second value, and a unit after that value
+    // ("per hour") belongs to both.
+    const shared = /^(?:.*\s)?(?:at|to|for|in|by|on|from|of|with|around|about)\s+(\S+)$/i.exec(a);
+    const bParts = /^(\S+)\s+(.+)$/.exec(b);
+    if (shared && bParts && isValue(shared[1]) && isValue(bParts[1]) && bParts[2].split(/\s+/).length <= 4) {
+      return [sentenceCase(`${shared[1]} ${bParts[2]}`), sentenceCase(b)];
+    }
     if (a && b && a.toLowerCase() !== b.toLowerCase() && b.split(/\s+/).length <= 8) return [sentenceCase(a), sentenceCase(b)];
   }
   if (asks.length && asks.every((s) => YES_NO_RE.test(s.replace(/^.*?:\s*/, "")) && !/,?\s+or\s+/i.test(s))) return ["Yes", "No"];
   return [];
+}
+
+// A numeric value (520, $630, 1.5k, 20%): only parallel values share a
+// unit; ordinary words ("on Monday or postpone until Friday") never do.
+function isValue(t) {
+  return /^[$€£]?\d[\d.,]*[kKmM%]?$/.test(String(t ?? ""));
 }
 
 function sentenceCase(s) {
@@ -151,12 +165,38 @@ export function questionItemsFor(texts = []) {
 // The agent's own headline decision (its DECISION CONTEXT block), when it is
 // not one of the numbered questions, is the first item: it must not be
 // hidden behind the list.
+// Distinctive terms: numbers, and words of 4+ letters that aren't filler.
+const FILLER = new Set(["should", "would", "could", "will", "with", "that", "this", "they", "them", "then", "than", "from", "into", "only", "still", "stay", "keep", "make", "have", "been", "being", "were", "what", "which", "when", "where", "while", "your", "ours", "their", "about", "after", "before", "other", "every", "each", "both", "either", "neither", "more", "less", "some", "per", "hour"]);
+function distinctive(text) {
+  return new Set(String(text ?? "").toLowerCase().match(/[a-z]{4,}|\d[\d.,]*/g)?.filter((w) => !FILLER.has(w)).map((w) => w.replace(/(?:ed|es|s)$/, "")) ?? []);
+}
+
+// The headline is only a combination of the numbered questions: at least
+// two of its options each combine choices from two or more questions, and
+// every question is covered by some option. Sharing a topic is not enough.
+function combinesItems(question, options, items) {
+  if (!Array.isArray(items) || items.length < 2) return false;
+  const optionTerms = (Array.isArray(options) ? options : []).map((o) => distinctive(o?.label ?? o)).filter((t) => t.size);
+  if (optionTerms.length < 2) return false;
+  const itemTerms = items.map((it) => (Array.isArray(it.choices) ? it.choices : []).map((c) => distinctive(c)).filter((t) => t.size));
+  if (itemTerms.some((choices) => !choices.length)) return false;
+  const matches = (opt, choice) => [...choice].some((w) => opt.has(w));
+  const itemsInOption = (opt) => itemTerms.filter((choices) => choices.some((c) => matches(opt, c))).length;
+  const combined = optionTerms.filter((opt) => itemsInOption(opt) >= 2).length;
+  const everyItemCovered = itemTerms.every((choices) => optionTerms.some((opt) => choices.some((c) => matches(opt, c))));
+  return combined >= 2 && everyItemCovered;
+}
+
 export function mainDecisionItem(ctx, items = []) {
   const question = clean(ctx?.decision ?? "", 400);
   // A headline decision without listed options is still asked, in words.
   if (!ctx?.agentSupplied || !question) return null;
   const key = (t) => String(t ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().slice(0, 60);
   if (items.some((it) => key(it.question) && (key(it.question).includes(key(question).slice(0, 40)) || key(question).includes(key(it.question).slice(0, 40))))) return null;
+  // A headline that only combines the numbered questions ("520 or 630
+  // credits/hour; report credits charged or waived") repeats them: the
+  // separate questions, each answerable on its own, are what is shown.
+  if (combinesItems(question, ctx.options, items)) return null;
   return {
     itemId: `main-${crypto.createHash("sha1").update(key(question)).digest("hex").slice(0, 8)}`,
     index: 0,

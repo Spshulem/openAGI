@@ -7,9 +7,12 @@
 // supervisor's own delivery (typed into the app on a computer-use Mac).
 
 import crypto from "node:crypto";
+import { isOwnerPrincipal } from "../owner-authority.js";
+import { isVerifiedApprovalActor } from "../approval-executor.js";
 import { SUPERVISOR_PREFIX, threadHealth } from "./classify.js";
 import { normalizeBatchCardsInput, selectBatchTargetCards } from "./coordinator.js";
 import { ACTIVE_WORK_TOOL_NAMES, registerActiveWorkTools } from "./active-work.js";
+import { buildCanonicalPortfolio } from "./portfolio.js";
 import { registerVoiceTools } from "./voice-tools.js";
 
 const SOURCE = "integration:fleet-supervisor";
@@ -18,7 +21,7 @@ const TOOL_NAMES = [
   "fleet_answer_question", "fleet_screen", "fleet_click", "fleet_app",
   "fleet_search", "fleet_act_card", "fleet_route_issue", "fleet_preferences",
   "fleet_workspaces", "fleet_read_chat", "fleet_repo_status", "fleet_start_session",
-  "fleet_batch_cards", "fleet_hierarchy", "fleet_dispatch_goal", "fleet_sync_themes", "fleet_organize_project",
+  "fleet_batch_cards", "fleet_hierarchy", "fleet_portfolio", "fleet_dispatch_goal", "fleet_sync_themes", "fleet_organize_project",
   "fleet_switch_provider", "fleet_precedents",
   ...ACTIVE_WORK_TOOL_NAMES
 ];
@@ -65,6 +68,26 @@ const SUPERVISOR_STAMP_SKEW_MS = 5_000;
 const SUPERVISOR_DELIVERY_WINDOW_MS = 2 * 60_000;
 const SUPERVISOR_WROTE = new Set(["sent", "unknown", "started", "owner-answer"]);
 
+function resolveFleetToolActor(context) {
+  if (isOwnerPrincipal(context?.__owner)) {
+    const viaKind = context.__owner.via;
+    const nodeId = typeof context.__owner.nodeId === "string" && context.__owner.nodeId.trim()
+      ? context.__owner.nodeId.trim().replace(/[^A-Za-z0-9._:@/-]+/g, "_").slice(0, 64)
+      : null;
+    const via = (viaKind === "phone" || viaKind === "g2") && nodeId
+      ? `node:${nodeId}`
+      : (viaKind && viaKind !== "owner" ? viaKind : null);
+    return { by: "owner", via };
+  }
+  if (isVerifiedApprovalActor(context?.__approvalActor)) {
+    return { by: context.__approvalActor.by, via: context.__approvalActor.via ?? null };
+  }
+  const sessionSlug = typeof context?.sessionId === "string"
+    ? context.sessionId.trim().replace(/[^A-Za-z0-9._:@/-]+/g, "_").slice(0, 64)
+    : "";
+  return { by: sessionSlug ? `session:${sessionSlug}` : "agent", via: null };
+}
+
 function readState(supervisor) {
   try {
     return supervisor.getState();
@@ -90,11 +113,11 @@ function compactRow(row) {
 }
 
 export function fleetStatus(supervisor, { now = Date.now() } = {}) {
-  return statusFrom(readState(supervisor), now);
+  return statusFrom(readState(supervisor), now, { supervisor });
 }
 
 // The view for one read of the state, with ages as of `now`.
-function statusFrom(state, now, { midScan = false } = {}) {
+function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
   const snapshot = state.snapshot ?? null;
   const rows = (snapshot?.threads ?? []).filter((row) => row?.key).map(compactRow);
   rows.sort((a, b) => (HEALTH_ORDER[a.health] ?? 4) - (HEALTH_ORDER[b.health] ?? 4) || activityMs(b) - activityMs(a));
@@ -149,7 +172,11 @@ function statusFrom(state, now, { midScan = false } = {}) {
     ...(state.precedentsSummary ? { precedentsSummary: state.precedentsSummary } : {}),
     ...(state.preferences ? {
       preferences: {
+        autoApprove: state.preferences.autoApprove !== false,
         mergePolicy: state.preferences.mergePolicy ?? "manual_confirm",
+        allowAdminMergeOnOwnerApproval: state.preferences.allowAdminMergeOnOwnerApproval === true,
+        defaultPermittedNudges: state.preferences.defaultPermittedNudges ?? "propose_only",
+        followupReminderHours: state.preferences.followupReminderHours ?? null,
         cadence: state.preferences.cadence ?? "balanced",
         checkinCooldownMinutes: state.preferences.checkinCooldownMinutes ?? null,
         checkinFormat: state.preferences.checkinFormat ?? null,
@@ -159,6 +186,53 @@ function statusFrom(state, now, { midScan = false } = {}) {
         autoSlices: state.preferences.autoSlices ?? {}
       }
     } : {}),
+    ...((() => {
+      try {
+        let p = null;
+        if (supervisor?.store && typeof supervisor?.getPortfolio === "function") {
+          const candidate = supervisor.getPortfolio({ limit: 25 });
+          if (candidate && typeof candidate.then === "function") {
+            candidate.catch(() => {});
+          } else {
+            p = candidate;
+          }
+        }
+        if (!p && state.snapshot) {
+          p = buildCanonicalPortfolio({
+            snapshot: state.snapshot,
+            openQuestions: state.questions ?? [],
+            activeWorkItems: supervisor?.activeWork?.state?.items ?? [],
+            organization: state.organization ?? null,
+            muted: state.muted ?? {},
+            now,
+            limit: 25
+          });
+        }
+        return p ? {
+          portfolioSummary: {
+            totals: p.totals,
+            projects: (p.projects ?? []).slice(0, 15).map((proj) => ({
+              name: proj.name,
+              running: proj.counts.running,
+              waitingCi: proj.counts.waitingCi,
+              needsYou: proj.counts.needsYou,
+              orphanedNeedsHuman: proj.counts.orphanedNeedsHuman,
+              stalled: proj.counts.stalled,
+              activeWork: proj.counts.activeWork
+            })),
+            orphanedDecisions: (p.orphanedDecisions ?? []).slice(0, 10).map((o) => ({
+              threadKey: o.threadKey,
+              project: o.project,
+              title: o.title,
+              reason: o.reason,
+              prRef: o.prRef
+            }))
+          }
+        } : {};
+      } catch {
+        return {};
+      }
+    })()),
     ...(state.catchUpSummary ? { catchUpSummary: clip(state.catchUpSummary, 240) } : {}),
     threads: rows.slice(0, MAX_THREADS),
     ...(rows.length > MAX_THREADS ? { truncated: rows.length - MAX_THREADS } : {}),
@@ -331,11 +405,14 @@ export function registerFleetTools(registry, supervisor) {
     summarize: (args) => `${args.actionLabel} on "${args.headline}" (${args.cardId})`,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
+      const actorMeta = resolveFleetToolActor(context);
       const outcome = await supervisor.actCard(args.cardId, {
         op: args.op,
         value: args.value ?? null,
         clarification: args.clarification ?? null,
-        instructions: args.instructions ?? null
+        instructions: args.instructions ?? null,
+        actor: actorMeta.by,
+        ...(actorMeta.via ? { actorVia: actorMeta.via } : {})
       });
       if (!outcome) throw new Error("That decision card is no longer open.");
       if (outcome.ok === false) {
@@ -349,6 +426,10 @@ export function registerFleetTools(registry, supervisor) {
       type: "object",
       properties: {
         autoApprove: { type: "boolean" },
+        mergePolicy: { type: "string", enum: ["manual_confirm", "queue_when_green", "admin_when_owner_approves"], description: "Merge policy when the owner approves a PR ('admin_when_owner_approves' lets Merge and Merge & Deploy waive GitHub's required-review gate via --admin after verifying CI green, no conflicts, and up-to-date)." },
+        allowAdminMergeOnOwnerApproval: { type: "boolean", description: "When true, owner Merge / Merge & Deploy approvals may run --admin merge if the ONLY remaining branch-rule block is required review (never bypasses failing CI, conflicts, drafts, or behind-base)." },
+        defaultPermittedNudges: { type: "string", enum: ["none", "propose_only", "resume_owner"], description: "Default follow-through nudge permission for newly tracked Active Work goals ('resume_owner' lets Supervisor nudge stalled existing sessions automatically)." },
+        followupReminderHours: { type: ["integer", "null"], minimum: 1, maximum: 23, description: "Optional hours (1-23, within the 24h open-question lifetime) before sending one polite follow-up reminder on an unanswered critical decision (null disables)." },
         cadence: { type: "string", enum: ["off", "quiet_until_ready", "balanced", "detailed"] },
         checkinCooldownMinutes: { type: ["integer", "null"], minimum: 0, maximum: 1440, description: "Minimum minutes between proactive Supervisor check-ins (null resets to cadence default)." },
         checkinFormat: { type: ["string", "null"], maxLength: 600, description: "Owner's preferred format/instructions for proactive status updates (empty/null clears)." },
@@ -367,9 +448,27 @@ export function registerFleetTools(registry, supervisor) {
     summarize: (args) => `Update Supervisor preferences (${args.summaryLabel})`,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
-      const preferences = await supervisor.updatePreferences(args.patch);
+      const actorMeta = resolveFleetToolActor(context);
+      const preferences = await supervisor.updatePreferences(args.patch, {
+        by: actorMeta.by,
+        ...(actorMeta.via ? { via: actorMeta.via } : {})
+      });
       return { status: "updated", preferences };
     } });
+  if (typeof supervisor.getPortfolio === "function") registry.register({ name: "fleet_portfolio", source: SOURCE, sideEffects: false, untrustedOutput: true,
+    description: "Read the single canonical Supervisor portfolio view across ALL active projects, unifying live Paseo sessions, open Needs You questions, orphaned needs-human threads, and Active Work goals with case-normalized project buckets. Always call this when the owner asks for status across projects or what needs attention.",
+    parameters: {
+      type: "object",
+      properties: {
+        project: { type: "string", maxLength: 160, description: "Optional project name filter." },
+        limit: { type: "integer", minimum: 1, maximum: 100 }
+      },
+      additionalProperties: false
+    },
+    handler: async (args) => supervisor.getPortfolio({
+      project: typeof args?.project === "string" && args.project.trim() ? args.project.trim() : null,
+      limit: Number.isInteger(args?.limit) ? args.limit : 60
+    }) });
   if (typeof supervisor.listWorkspaces === "function") registry.register({ name: "fleet_workspaces", source: SOURCE, sideEffects: false, untrustedOutput: true,
     description: "List all workspaces/projects across all Paseo hosts (local and remote Macs/servers) and local coding sources: active/idle/sleeping chat counts, default host & directory target, referenced PRs, overlapping sessions (multiple chats touching the same PR or directory), and recent chats per workspace. Pass `query` (e.g. 'bb-recorder') to focus on one workspace and see up to 25 of its sessions.",
     parameters: {
@@ -477,6 +576,7 @@ export function registerFleetTools(registry, supervisor) {
     summarize: (args) => args.summaryLabel,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
+      const actorMeta = resolveFleetToolActor(context);
       if (Array.isArray(args?.pinnedTargets)) {
         const results = [];
         let succeeded = 0;
@@ -484,7 +584,9 @@ export function registerFleetTools(registry, supervisor) {
         for (const target of args.pinnedTargets) {
           const outcome = await supervisor.actCard(target.cardId, {
             op: target.op,
-            ...(target.value != null ? { value: target.value } : {})
+            ...(target.value != null ? { value: target.value } : {}),
+            actor: actorMeta.by,
+            ...(actorMeta.via ? { actorVia: actorMeta.via } : {})
           });
           const itemOk = Boolean(outcome && outcome.ok !== false);
           if (itemOk) succeeded += 1;
@@ -515,7 +617,9 @@ export function registerFleetTools(registry, supervisor) {
         op: args.op,
         filter: args.filter ?? null,
         cardIds: args.cardIds ?? null,
-        value: args.value ?? null
+        value: args.value ?? null,
+        actor: actorMeta.by,
+        ...(actorMeta.via ? { actorVia: actorMeta.via } : {})
       });
     } });
   if (typeof supervisor.getHierarchy === "function") registry.register({ name: "fleet_hierarchy", source: SOURCE, sideEffects: false, untrustedOutput: true,
@@ -1086,6 +1190,25 @@ function fleetPreferenceTarget(args = {}) {
     patch.autoApprove = args.autoApprove;
     labels.push(`autoApprove=${args.autoApprove}`);
   }
+  if (typeof args?.mergePolicy === "string" && args.mergePolicy.trim()) {
+    patch.mergePolicy = args.mergePolicy.trim();
+    labels.push(`mergePolicy=${patch.mergePolicy}`);
+  }
+  if (typeof args?.allowAdminMergeOnOwnerApproval === "boolean") {
+    patch.allowAdminMergeOnOwnerApproval = args.allowAdminMergeOnOwnerApproval;
+    labels.push(`allowAdminMergeOnOwnerApproval=${args.allowAdminMergeOnOwnerApproval}`);
+  }
+  if (typeof args?.defaultPermittedNudges === "string" && args.defaultPermittedNudges.trim()) {
+    patch.defaultPermittedNudges = args.defaultPermittedNudges.trim();
+    labels.push(`defaultPermittedNudges=${patch.defaultPermittedNudges}`);
+  }
+  if (args?.followupReminderHours === null || args?.followupReminderHours === 0) {
+    patch.followupReminderHours = null;
+    labels.push("followupReminderHours=off");
+  } else if (args?.followupReminderHours !== undefined && Number.isFinite(Number(args.followupReminderHours))) {
+    patch.followupReminderHours = Math.max(1, Math.min(23, Math.round(Number(args.followupReminderHours))));
+    labels.push(`followupReminderHours=${patch.followupReminderHours}`);
+  }
   if (typeof args?.cadence === "string") {
     patch.cadence = args.cadence;
     labels.push(`cadence=${args.cadence}`);
@@ -1255,8 +1378,14 @@ function deliveryReceipt(result) {
       ...(delivery?.queueId ? { queueId: delivery.queueId } : {}),
       ...(delivery?.actionId ? { actionId: delivery.actionId } : {}),
       ...(delivery?.redirectedFrom ? { redirectedFrom: delivery.redirectedFrom } : {}),
+      ...(delivery?.permissionRequired ? { permissionRequired: true } : {}),
       outcomeVerified: false,
-      verificationNote: "Message is durably queued for this exact session and will be sent automatically as soon as its current turn ends (no duplicate agent was created)."
+      // Held behind a prompt: the Supervisor's own prompt handling (read-only
+      // auto-allow, or the owner's card) clears it, and the queue sends it
+      // then. No resend and no recheck are needed to deliver it.
+      verificationNote: delivery?.permissionRequired
+        ? "Message is durably held for this exact session behind its pending permission prompt and is sent automatically once that prompt is answered. Do not resend it or schedule a recheck to deliver it; answer the prompt (fleet_click) only if the owner's call is needed."
+        : "Message is durably queued for this exact session and will be sent automatically as soon as its current turn ends (no duplicate agent was created)."
     };
   }
   if ((status !== "sent" || delivery?.unconfirmed === true) && !result?.question) {
