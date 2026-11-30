@@ -771,6 +771,9 @@ final class ChatConversation {
         // did get it, it replays or follows that turn instead of running it again.
         var fresh = ChatMessage(role: .assistant, text: "", isStreaming: true)
         fresh.requestID = failed.newRequestOnRetry || failed.requestID == nil ? Self.newRequestID() : failed.requestID
+        // The same turn main once said it never got: its automatic resend is
+        // spent (this is it, or the owner's), and it is still checked on.
+        fresh.receiptCheck = failed.receiptCheck && fresh.requestID == failed.requestID
         if fresh.requestID != failed.requestID,
            let userIndex = messages[..<target.index].lastIndex(where: { $0.role == .user }) {
             messages[userIndex].requestID = fresh.requestID
@@ -791,7 +794,7 @@ final class ChatConversation {
     // screen. Nothing is resent here.
     private func reconcileUnknownTurns() async {
         guard turnsRouteAvailable != false else { return }
-        let ids = messages.filter { $0.deliveryUnknown || ($0.isFailed && $0.autoRetry) }.compactMap(\.requestID)
+        let ids = messages.filter { ChatTurnRecovery.checksReceipt($0) }.compactMap(\.requestID)
         guard !ids.isEmpty else { return }
         let states: TurnStates?
         do { states = try await client.turnStates(thread: thread, conversationId: conversationID, ids: ids) }
@@ -821,9 +824,14 @@ final class ChatConversation {
         func stored(_ id: String) -> Bool {
             messages.contains { $0.role == .assistant && $0.serverID != nil && $0.requestID == id }
         }
+        // The local line main's record replaces: still unknown, or settled
+        // here with wording that holds until the record says more.
+        func placeholder(_ message: ChatMessage) -> Bool {
+            message.role == .assistant && message.serverID == nil && (message.deliveryUnknown || message.isFailed)
+        }
         await refresh()
         var pages = 0
-        while pages < 10, nextBefore != nil, ids.contains(where: { id in !stored(id) && messages.contains { $0.deliveryUnknown && $0.requestID == id } }) {
+        while pages < 10, nextBefore != nil, ids.contains(where: { id in !stored(id) && messages.contains { placeholder($0) && $0.requestID == id } }) {
             let hadError = olderHistoryError != nil
             await loadOlder()
             pages += 1
@@ -835,7 +843,7 @@ final class ChatConversation {
         }
         let found = ids.filter(stored)
         guard !found.isEmpty else { return }
-        messages.removeAll { $0.deliveryUnknown && $0.role == .assistant && ($0.requestID.map(found.contains) ?? false) }
+        messages.removeAll { placeholder($0) && ($0.requestID.map(found.contains) ?? false) }
         persist()
     }
 
@@ -1035,7 +1043,7 @@ final class ChatConversation {
     // Detached replies to find again, or hub-queued work still waiting or
     // running (in case /events is down): keep checking while active.
     private var needsPolling: Bool {
-        messages.contains(where: { $0.isDetached || $0.deliveryUnknown || ($0.isFailed && $0.autoRetry) }) || (hubQueueAvailable && (!queue.isEmpty || hubRunning != nil || !removeAfterUpload.isEmpty))
+        messages.contains(where: { $0.isDetached || ChatTurnRecovery.checksReceipt($0) }) || (hubQueueAvailable && (!queue.isEmpty || hubRunning != nil || !removeAfterUpload.isEmpty))
     }
 
     private func startRecoveryIfNeeded() {
@@ -1079,6 +1087,8 @@ final class ChatConversation {
         messages[index].activity = nil
         messages[index].isFailed = true
         messages[index].retrySafe = retrySafe
+        // Main's own answer (or no turn ids at all): nothing left to ask.
+        messages[index].receiptCheck = false
     }
 
     // MARK: - Shared history
@@ -1129,6 +1139,9 @@ final class ChatConversation {
                 fail(messages[index].id, text: Self.connectionLostText)
                 messages[index].isDetached = false
                 messages[index].deliveryUnknown = false
+            }
+            for index in messages.indices where messages[index].receiptCheck {
+                messages[index].receiptCheck = false
             }
             persist()
         } catch DaemonError.unauthorized {

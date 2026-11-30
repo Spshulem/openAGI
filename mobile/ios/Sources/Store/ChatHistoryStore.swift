@@ -26,11 +26,14 @@ public struct SavedChatEntry: Codable, Sendable, Equatable {
     // Sent, but OpenAGI has not confirmed it: checked against its history by
     // turn id before anything is resent.
     public var deliveryUnknown: Bool?
+    // OpenAGI once said it never got this turn: its one automatic resend is
+    // used or due, and OpenAGI is still asked about it (a late arrival).
+    public var receiptCheck: Bool?
 
     public init(id: UUID, serverID: String? = nil, role: String, at: Date, text: String, failed: Bool = false, retrySafe: Bool? = nil,
                 sourceNodeId: String? = nil, sourceName: String? = nil, attachments: [ChatAttachment]? = nil,
                 requestID: String? = nil, detached: Bool? = nil, autoRetry: Bool? = nil, newRequestOnRetry: Bool? = nil,
-                deliveryUnknown: Bool? = nil) {
+                deliveryUnknown: Bool? = nil, receiptCheck: Bool? = nil) {
         self.id = id
         self.serverID = serverID
         self.role = role
@@ -46,6 +49,7 @@ public struct SavedChatEntry: Codable, Sendable, Equatable {
         self.autoRetry = autoRetry
         self.newRequestOnRetry = newRequestOnRetry
         self.deliveryUnknown = deliveryUnknown
+        self.receiptCheck = receiptCheck
     }
 }
 

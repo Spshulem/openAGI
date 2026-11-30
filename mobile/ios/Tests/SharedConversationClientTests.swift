@@ -413,6 +413,46 @@ final class SharedConversationClientTests: XCTestCase {
         conversation.pauseRecovery()
     }
 
+    // The one automatic resend loses its acknowledgment too, and main only
+    // takes it later: the line says "Not sent" meanwhile, is never resent a
+    // second time, and still follows the turn once main reports it running.
+    @MainActor
+    func testAfterTheOneResendALateArrivalIsStillFollowed() async throws {
+        final class State: @unchecked Sendable { var turns: [String] = []; var arrived = false }
+        let state = State()
+        StubProtocol.handler = { [self] request in
+            Self.requests.append(request)
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/message" {
+                state.turns.append((try? self.body(of: request)["requestId"] as? String) ?? "")
+                return (ok, Data())   // never acknowledged
+            }
+            let turn = state.turns.first ?? ""
+            if request.url?.path.hasSuffix("/turns") == true {
+                return (ok, Data((state.arrived
+                    ? #"{"active":[{"requestId":"\#(turn)","stage":"model"}],"turns":[{"requestId":"\#(turn)","state":"running"}]}"#
+                    : #"{"active":[],"turns":[{"requestId":"\#(turn)","state":"unknown"}]}"#).utf8))
+            }
+            return (ok, Data(#"{"thread":"agent","messages":[],"nextBefore":null,"inFlight":[]}"#.utf8))
+        }
+        let conversation = ChatConversation(thread: .agent, client: makeClient(),
+                                            store: ChatHistoryStore(thread: "agent", directory: directory), nodeID: "mobile:abc")
+        await conversation.send("hello")
+        await conversation.resume()   // the one automatic resend, also unacknowledged
+        XCTAssertEqual(state.turns.count, 2)
+        let notSent = try XCTUnwrap(conversation.messages.last)
+        XCTAssertTrue(notSent.isFailed && !notSent.autoRetry && notSent.receiptCheck, "Not sent, still checked")
+        await conversation.resume()
+        XCTAssertEqual(state.turns.count, 2, "never resent a second time")
+
+        state.arrived = true
+        await conversation.resume()
+        let working = try XCTUnwrap(conversation.messages.last)
+        XCTAssertTrue(working.isDetached && working.accepted && !working.isFailed, "main has it: followed, not \"Not sent\"")
+        XCTAssertEqual(state.turns.count, 2)
+        conversation.pauseRecovery()
+    }
+
     // The 09:36 case: main stored and answered the message, but the stream
     // went before its `session` frame. The phone must not say "Not sent" or
     // resend; it finds the answer in main's history by the turn id.

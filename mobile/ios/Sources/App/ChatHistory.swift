@@ -37,6 +37,15 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     // unknown until its history (by turn id) says whether it arrived. Not a
     // failure, and never resent before that check.
     var deliveryUnknown = false
+    // OpenAGI once answered that it never got this turn (its id): the one
+    // automatic resend is then used or due. Stays set across that resend and
+    // a relaunch, so the resend never repeats, and OpenAGI is still asked
+    // about the turn: a send that arrives late is shown as working, not as
+    // "Not sent".
+    var receiptCheck = false
+
+    // Still waiting on OpenAGI's word about whether it got this turn.
+    var awaitsReceipt: Bool { deliveryUnknown || (isFailed && (autoRetry || receiptCheck)) }
 
     init(id: UUID = UUID(), role: Role, text: String, isStreaming: Bool = false, isFailed: Bool = false,
          timestamp: Date = Date(), serverID: String? = nil, sourceNodeId: String? = nil, sourceName: String? = nil, attachments: [ChatAttachment] = []) {
@@ -77,7 +86,7 @@ enum ChatHistoryCodec {
         if (message.isStreaming || message.deliveryUnknown), message.requestID != nil, !message.accepted {
             return SavedChatEntry(id: message.id, serverID: message.serverID, role: "assistant", at: message.timestamp,
                                   text: unknownDeliveryText, failed: false, retrySafe: true, requestID: message.requestID,
-                                  deliveryUnknown: true)
+                                  deliveryUnknown: true, receiptCheck: message.receiptCheck ? true : nil)
         }
         let stopped = message.isStreaming && !message.isFailed
         return SavedChatEntry(
@@ -93,7 +102,8 @@ enum ChatHistoryCodec {
             attachments: message.attachments.isEmpty ? nil : message.attachments.map(\.previewOnly),
             requestID: message.requestID,
             autoRetry: message.autoRetry ? true : nil,
-            newRequestOnRetry: message.newRequestOnRetry ? true : nil
+            newRequestOnRetry: message.newRequestOnRetry ? true : nil,
+            receiptCheck: message.receiptCheck ? true : nil
         )
     }
 
@@ -113,6 +123,7 @@ enum ChatHistoryCodec {
         message.requestID = entry.requestID
         message.autoRetry = entry.autoRetry ?? false
         message.newRequestOnRetry = entry.newRequestOnRetry ?? false
+        message.receiptCheck = entry.receiptCheck ?? false
         if entry.deliveryUnknown == true, entry.requestID != nil {
             message.deliveryUnknown = true
             message.isFailed = false
@@ -352,6 +363,16 @@ enum ChatTurnRecovery {
     // oldest line is at least this much older than the send.
     static let clockMargin: TimeInterval = 60
 
+
+    // Lines still asked about by turn id: delivery unknown, a resend due, or
+    // "Not sent" after its one resend (a late arrival still shows as working),
+    // the last only for as long as a turn could plausibly still turn up.
+    static func checksReceipt(_ message: ChatMessage, now: Date = Date()) -> Bool {
+        guard message.awaitsReceipt else { return false }
+        if message.deliveryUnknown || message.autoRetry { return true }
+        return now.timeIntervalSince(message.timestamp) < staleAfter
+    }
+
     /// `concludeNeverReceived`: history may decide a send never arrived (only
     /// for a main without GET …/turns, which answers that exactly).
     static func resolve(_ messages: [ChatMessage], page: ConversationPage, now: Date = Date(),
@@ -359,9 +380,9 @@ enum ChatTurnRecovery {
         let running = Set((page.inFlight ?? []).map(\.requestId))
         var result: [ChatMessage] = []
         for var message in messages {
-            // Delivery unknown, or marked never received and waiting for its
-            // one resend: main's history decides (it may have arrived late).
-            if (message.deliveryUnknown || (message.isFailed && message.autoRetry)), let id = message.requestID {
+            // Delivery unknown, or marked never received (its one resend due
+            // or used): main's history decides (it may have arrived late).
+            if message.awaitsReceipt, let id = message.requestID {
                 result.append(contentsOf: reconcileUnknown(message, id: id, page: page, running: running,
                                                            concludeNeverReceived: concludeNeverReceived))
                 continue
@@ -401,6 +422,8 @@ enum ChatTurnRecovery {
             settled.isDetached = true
             settled.isStreaming = true
             settled.isFailed = false
+            settled.autoRetry = false
+            settled.receiptCheck = false
             settled.text = ""
             settled.activity = ChatHistoryCodec.stillWorking
             return [settled]
@@ -415,9 +438,7 @@ enum ChatTurnRecovery {
         let oldest = page.messages.map(\.at).min()
         let covers = page.nextBefore == nil || (oldest.map { $0 <= message.timestamp.addingTimeInterval(-clockMargin) } ?? false)
         if concludeNeverReceived && !asked && page.inFlight != nil && covers {
-            var notSent = failed(message, text: ChatHistoryCodec.unconfirmedText, newRequest: false)
-            notSent.autoRetry = true
-            return [notSent]
+            return [neverReceived(message)]
         }
         return [message]
     }
@@ -428,7 +449,7 @@ enum ChatTurnRecovery {
     static func apply(_ states: TurnStates, to messages: [ChatMessage]) -> [ChatMessage] {
         var result: [ChatMessage] = []
         for message in messages {
-            guard message.deliveryUnknown || (message.isFailed && message.autoRetry), let id = message.requestID,
+            guard message.awaitsReceipt, let id = message.requestID,
                   let state = states.state(of: id) else { result.append(message); continue }
             switch state {
             case "done":
@@ -443,6 +464,14 @@ enum ChatTurnRecovery {
                     // will replace this line, so it says what happened. A retry
                     // is a new turn, and only by the owner.
                     result.append(failed(message, text: text, newRequest: true))
+                } else if code == "stopped" {
+                    // Stopped from another device: before it ran (a queue
+                    // record only) or while running (stored, with what it
+                    // did). Main's answer doesn't say which, so this never
+                    // claims nothing ran; the stored record, if any, replaces
+                    // it (ChatConversation.fetchFinishedRecords). A retry is
+                    // a new turn (the same id would only replay the stop).
+                    result.append(failed(message, text: stoppedElsewhereText, newRequest: true))
                 } else {
                     // A failure record is in history: kept until it is here.
                     result.append(message)
@@ -452,6 +481,7 @@ enum ChatTurnRecovery {
                 working.deliveryUnknown = false
                 working.isFailed = false
                 working.autoRetry = false
+                working.receiptCheck = false
                 working.accepted = true
                 working.isDetached = true
                 working.isStreaming = true
@@ -462,9 +492,7 @@ enum ChatTurnRecovery {
                 result.append(failed(message, text: interruptedText, newRequest: true))
             case "unknown":
                 guard states.active.isEmpty else { result.append(message); continue }
-                var notSent = failed(message, text: ChatHistoryCodec.unconfirmedText, newRequest: false)
-                notSent.autoRetry = message.deliveryUnknown ? true : message.autoRetry
-                result.append(notSent)
+                result.append(neverReceived(message))
             default:
                 result.append(message)
             }
@@ -473,14 +501,26 @@ enum ChatTurnRecovery {
     }
 
     /// What a turn that left the hub's queue without running says (it has no
-    /// history record). Nil for a failure main stored in history.
+    /// history record). Nil for a failure main may have stored in history,
+    /// including "stopped" (see `stoppedElsewhereText`).
     static func queueEndText(_ code: String?) -> String? {
         switch code {
         case "removed": return "Not sent: removed from the queue on another device."
-        case "stopped": return "Not sent: stopped before it ran."
         case "not_run": return "Not sent: the device that queued it was unpaired."
         default: return nil
         }
+    }
+
+    static let stoppedElsewhereText = "Stopped from another device. Anything already under way may have finished; nothing was undone."
+
+    // Main says it has no trace of this turn: "Not sent". The first time,
+    // its one automatic resend (same id) is due; after that resend (or the
+    // owner's Retry) the line keeps being checked, never resent on its own.
+    private static func neverReceived(_ message: ChatMessage) -> ChatMessage {
+        var notSent = failed(message, text: ChatHistoryCodec.unconfirmedText, newRequest: false)
+        notSent.autoRetry = message.receiptCheck ? (message.isFailed && message.autoRetry) : true
+        notSent.receiptCheck = true
+        return notSent
     }
 
     private static func failed(_ message: ChatMessage, text: String, newRequest: Bool) -> ChatMessage {
@@ -496,6 +536,7 @@ enum ChatTurnRecovery {
         // Only a send main never got is resent automatically (callers set it);
         // an interrupted turn (a new id) needs the owner's explicit Retry.
         failed.autoRetry = false
+        failed.receiptCheck = false
         return failed
     }
 }
