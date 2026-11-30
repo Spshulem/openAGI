@@ -17,6 +17,7 @@
 //   calls.jsonl  one line per model call: input, the selected item it got,
 //                and how many earlier turns of the conversation it saw
 import crypto from "node:crypto";
+import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { createDurableRuntime, createHostedInterface } from "../../src/index.js";
@@ -37,6 +38,7 @@ const actsMode = args.acts === "record" ? "record" : "refuse";
 // The first N acts fail with a hub error (503), to show a retry with the
 // same idempotency key reaches the hub once.
 let failFirstActs = Number(args["fail-first-acts"] ?? 0);
+const OUTCOME_VERIFIED_AT = new Date(Date.now() - 60_000).toISOString();
 fs.mkdirSync(out, { recursive: true });
 const dataDir = fs.mkdtempSync(path.join(out, "data-"));
 const ownerToken = crypto.randomBytes(24).toString("base64url");
@@ -77,11 +79,6 @@ runtime.fleetSupervisor = {
   // action is written to acts.jsonl, answered "sent", and the card closes.
   actCard: async (cardId, input) => {
     if (actsMode !== "record") throw Object.assign(new Error("QA fixture cards are read-only."), { status: 409 });
-    if (failFirstActs > 0) {
-      failFirstActs -= 1;
-      append("acts.jsonl", { cardId, failed: "simulated hub failure (--fail-first-acts)" });
-      throw new Error("QA fixture: simulated hub failure");
-    }
     const question = questions.find((q) => q.id === cardId);
     if (!question || question.status !== "open") return null;
     append("acts.jsonl", { cardId, op: input?.op ?? null, value: input?.value ?? null, items: input?.items ?? null });
@@ -89,8 +86,9 @@ runtime.fleetSupervisor = {
     cards = cards.filter((c) => c.id !== cardId);
     return { ok: true, kind: "answer", status: "sent", delivery: { status: "sent", detail: "QA fixture: recorded, nothing acted on." } };
   },
+  // One outcome, verified once (a minute before the hub started).
   getActiveWork: async () => ({ items: [{ id: "aw_qa", goal: "QA fixture: docs shipped", state: "done", outcomeVerified: true,
-    verifiedAt: new Date(Date.now() - 60_000).toISOString(), verifiedBy: "owner", prRef: "qa/fixture#9" }] }),
+    verifiedAt: OUTCOME_VERIFIED_AT, verifiedBy: "owner", prRef: "qa/fixture#9" }] }),
   answerQuestion: async () => { throw Object.assign(new Error("QA fixture questions are read-only."), { status: 409 }); }
 };
 
@@ -127,6 +125,29 @@ runtime.agentHost.modelProvider = {
 await runtime.agentHost.handleMessage({ text: "qa warm-up", channel: "local", from: "qa", sessionId: "qa:warm-up" });
 callCount = 0;
 fs.rmSync(path.join(out, "calls.jsonl"), { force: true });
+// --fail-first-acts N: the first N card actions are answered 503 before the
+// hub's own route runs (the hub restarting, say). Nothing is recorded or
+// acted on, so the device's retry under the same key is a first attempt.
+// (A failure inside the act is "effect unknown" and is never re-run.)
+if (failFirstActs > 0) {
+  const createServer = http.createServer.bind(http);
+  http.createServer = (...serverArgs) => {
+    const at = serverArgs.findIndex((arg) => typeof arg === "function");
+    const handler = serverArgs[at];
+    serverArgs[at] = (req, res) => {
+      const act = /^\/fleet\/api\/cards\/([^/?]+)\/act(?:\?|$)/.exec(req.url ?? "");
+      if (failFirstActs > 0 && req.method === "POST" && act) {
+        failFirstActs -= 1;
+        append("acts.jsonl", { cardId: decodeURIComponent(act[1]), failed: "simulated 503 before the hub's route (--fail-first-acts)" });
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "QA fixture: OpenAGI is restarting. Nothing was recorded." }));
+        return;
+      }
+      return handler(req, res);
+    };
+    return createServer(...serverArgs);
+  };
+}
 const app = createHostedInterface(runtime, { host, port, authToken: ownerToken, dataDir, nodeRegistry, tickerMs: 60_000 });
 const { url } = await app.listen();
 fs.writeFileSync(path.join(out, "hub.json"), JSON.stringify({ url, ownerToken, phone, dataDir, threads: { THREAD_A, THREAD_B, THREAD_LONE } }, null, 2));
