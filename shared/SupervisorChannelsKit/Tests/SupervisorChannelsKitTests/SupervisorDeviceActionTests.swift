@@ -261,8 +261,17 @@ final class SupervisorDeviceActionTests: XCTestCase {
         XCTAssertTrue(text.lines.contains("Reply: Ship it after the docs build passes"), "\(text.lines)")
         var snapshot = SupervisorWatchSnapshot(hubReachable: true, cards: [card])
         snapshot.openCardIds = [card.id, "fq_past_the_first_20"]
-        XCTAssertEqual(SupervisorWatchLink.decode(SupervisorWatchSnapshot.self, from: SupervisorWatchLink.encode(snapshot))?.openCardIds,
-                       [card.id, "fq_past_the_first_20"])
+        snapshot.pairing = "https://a.example#mobile:a"
+        let decoded = SupervisorWatchLink.decode(SupervisorWatchSnapshot.self, from: SupervisorWatchLink.encode(snapshot))
+        XCTAssertEqual(decoded?.openCardIds, [card.id, "fq_past_the_first_20"])
+        XCTAssertEqual(decoded?.pairing, "https://a.example#mobile:a")
+        // A confirmed Watch action keeps its pairing across the link, and the
+        // hub never sees it.
+        var stamped = reply
+        stamped.pairing = "https://a.example#mobile:a"
+        guard case let .act(sent)? = SupervisorWatchLink.decode(SupervisorWatchCommand.self, from: SupervisorWatchLink.encode(SupervisorWatchCommand.act(stamped))) else { return XCTFail() }
+        XCTAssertEqual(sent.pairing, "https://a.example#mobile:a")
+        XCTAssertNil(stamped.cardActBody()?["pairing"])
     }
 
     func testWatchMessagesRoundTrip() throws {

@@ -65,19 +65,25 @@ final class SupervisorActionCenter {
     /// Queue a confirmed action and try to send it now. Returns false when
     /// the same action (same id) is already queued.
     @discardableResult
-    func submit(_ action: SupervisorDeviceAction) -> Bool {
+    func submit(_ action: SupervisorDeviceAction, fromWatch: Bool = false) -> Bool {
         // Bound to the pairing it was confirmed under: after switching to
         // another server (or the on-phone agent) it waits and is never sent
-        // to the wrong Supervisor.
-        let pairing = clientFactory()?.pairingID
+        // to the wrong Supervisor. A Watch action carries the pairing the
+        // Watch was shown; it is never re-bound to whatever is current now.
+        let current = clientFactory()?.pairingID
+        let pairing = fromWatch ? action.pairing : (action.pairing ?? current)
         let added = outbox.enqueue(action, pairing: pairing)
         save()
         if added {
             onChange?(action, .queued)
             if pairing == nil {
-                // Not paired: nothing can send it. The owner can try again
+                // No pairing: nothing can send it. The owner can try again
                 // once paired (that retry sends it through that pairing).
-                report(action, .failed("this iPhone is not paired with OpenAGI", retryable: false))
+                report(action, .failed(fromWatch
+                    ? "the Watch hadn't been shown which OpenAGI this goes to; nothing was sent"
+                    : "this iPhone is not paired with OpenAGI", retryable: false))
+            } else if let current, pairing != current {
+                report(action, .failed("confirmed for another OpenAGI than this iPhone uses now; it waits until that pairing is back", retryable: true))
             }
         }
         drain()

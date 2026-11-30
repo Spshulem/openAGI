@@ -35,6 +35,9 @@ public struct SupervisorWatchSnapshot: Codable, Equatable, Sendable {
     /// Watch shows at most 20): a card missing from `cards` is not closed
     /// unless it is missing here too.
     public var openCardIds: [String]?
+    /// The phone's current OpenAGI pairing: Watch actions are confirmed for
+    /// it and only ever sent through it.
+    public var pairing: String?
     public var catchUp: SupervisorCatchUp?
     /// The phone's last word on Watch actions, so a Watch that missed a
     /// report still learns how each one ended.

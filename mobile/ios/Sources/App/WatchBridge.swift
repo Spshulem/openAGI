@@ -76,6 +76,7 @@ final class WatchBridge: NSObject, WCSessionDelegate {
         var snapshot = SupervisorWatchSnapshot(hubReachable: false, cards: lastCards)
         snapshot.cardsAt = lastCardsAt
         if let client = SupervisorActionCenter.shared.clientFactory() {
+            snapshot.pairing = client.pairingID
             if let state = try? await client.fleetState() {
                 snapshot.hubReachable = true
                 snapshot.cards = SupervisorWatchCards.cards(from: state)
@@ -128,7 +129,7 @@ final class WatchBridge: NSObject, WCSessionDelegate {
                 // Already have it (a resend from the Watch): say where it is.
                 report(.action(actionId: action.id, state: state))
             } else {
-                SupervisorActionCenter.shared.submit(action)
+                SupervisorActionCenter.shared.submit(action, fromWatch: true)
             }
         case let .catchUpSeen(token):
             Task {

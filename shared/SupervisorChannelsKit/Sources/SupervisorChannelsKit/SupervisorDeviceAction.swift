@@ -44,6 +44,10 @@ public struct SupervisorDeviceAction: Codable, Equatable, Sendable, Identifiable
     public var label: String
     public var origin: Origin
     public var createdAt: Date
+    /// The OpenAGI pairing the owner confirmed it under (the Watch takes it
+    /// from the phone's snapshot). The phone sends it only through that
+    /// pairing. Not sent to the hub.
+    public var pairing: String?
 
     public init(id: String = SupervisorDeviceAction.newID(), kind: Kind, target: SupervisorActionTarget,
                 label: String, origin: Origin, createdAt: Date = Date()) {

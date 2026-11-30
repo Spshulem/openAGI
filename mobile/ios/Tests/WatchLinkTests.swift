@@ -200,6 +200,29 @@ final class WatchLinkTests: XCTestCase {
     }
 
     @MainActor
+    func testAWatchActionIsOnlySentThroughThePairingTheWatchWasShown() async throws {
+        stub(status: 200, body: #"{"result":{"ok":true,"kind":"answer","status":"sent","delivery":{"status":"sent"}}}"#)
+        let center = center()
+        // Confirmed on the Watch for another OpenAGI (the phone switched since).
+        var elsewhere = SupervisorWatchCards.card(mergeCard).action(for: .init(label: "Later", op: "defer", value: "later"), origin: .watch)
+        elsewhere.pairing = "http://other-host.tail1234.ts.net:43210#mobile:other"
+        center.submit(elsewhere, fromWatch: true)
+        // Confirmed before the Watch was shown any OpenAGI.
+        let unknown = SupervisorWatchCards.card(mergeCard).action(for: .init(label: "Later", op: "defer", value: "later"), origin: .watch)
+        center.submit(unknown, fromWatch: true)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(Self.requests.filter { $0.url?.path == "/fleet/api/cards/fq_merge/act" }.isEmpty, "neither goes through this pairing")
+        if case .failed(_, true) = center.state(of: elsewhere.id) {} else { XCTFail("waits for its own pairing: \(String(describing: center.state(of: elsewhere.id)))") }
+        if case .failed(_, false) = center.state(of: unknown.id) {} else { XCTFail("parked until the owner retries: \(String(describing: center.state(of: unknown.id)))") }
+        // The same pairing as now: sent.
+        var here = SupervisorWatchCards.card(mergeCard).action(for: .init(label: "Merge", op: "merge", value: "merge"), origin: .watch)
+        here.pairing = client().pairingID
+        center.submit(here, fromWatch: true)
+        let state = try await settle(center, here.id)
+        XCTAssertTrue(state.hubHasIt, "\(state)")
+    }
+
+    @MainActor
     func testAnInterruptedSendResumesAfterRelaunch() async throws {
         let suite = "watch-link-relaunch-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

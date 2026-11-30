@@ -363,7 +363,7 @@ struct WatchCatchUpView: View {
                 }
             }
             Button("Done") {
-                store.markCatchUpSeen()
+                store.markCatchUpSeen(catchUp)
                 dismiss()
             }
             .accessibilityIdentifier("watch-catch-up-done")

@@ -67,6 +67,10 @@ final class WatchStore: NSObject {
 
     /// The owner confirmed this action on the Watch.
     func submit(_ action: SupervisorDeviceAction) {
+        // Confirmed for the OpenAGI the phone showed: the phone sends it only
+        // through that pairing (none known: the phone parks it).
+        var action = action
+        if action.pairing == nil { action.pairing = snapshot?.pairing }
         guard outbox.enqueue(action) else { return }
         save()
         deliver()
@@ -150,12 +154,15 @@ final class WatchStore: NSObject {
         save()
     }
 
-    func markCatchUpSeen() {
-        guard let token = snapshot?.catchUp?.seenToken else { return }
-        send(.catchUpSeen(token))
+    /// Marks exactly the catch-up that was on screen as seen. A newer one
+    /// that arrived meanwhile (not shown) stays.
+    func markCatchUpSeen(_ shown: SupervisorCatchUp) {
+        send(.catchUpSeen(shown.seenToken))
         // Locally too, so it does not show again before the next snapshot.
-        snapshot?.catchUp = nil
-        saveSnapshot()
+        if snapshot?.catchUp?.seenToken == shown.seenToken {
+            snapshot?.catchUp = nil
+            saveSnapshot()
+        }
     }
 
     func openOnPhone(cardId: String) { send(.openOnPhone(cardId: cardId)) }
