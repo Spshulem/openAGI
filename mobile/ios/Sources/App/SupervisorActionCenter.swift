@@ -27,6 +27,11 @@ final class SupervisorActionCenter {
     @ObservationIgnored private var draining = false
     @ObservationIgnored private var retryTask: Task<Void, Never>?
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    // A Watch action usually arrives with this app in the background. These
+    // ask iOS for the time to finish a send and to make the first retry; if
+    // the time runs out the action stays queued and goes on the next contact.
+    @ObservationIgnored private let sendTime = BackgroundTaskGuard(name: "supervisor-action-send")
+    @ObservationIgnored private let retryTime = BackgroundTaskGuard(name: "supervisor-action-retry")
     @ObservationIgnored var clientFactory: () -> DaemonClient? = {
         Credentials.load().map { DaemonClient(server: $0.server, nodeID: $0.nodeID, token: $0.token) }
     }
@@ -74,10 +79,14 @@ final class SupervisorActionCenter {
 
     /// Sends queued actions one at a time, oldest first.
     func drain() {
-        guard !draining else { return }
+        guard !draining, outbox.nextToSend() != nil else { return }
         draining = true
+        sendTime.begin(onExpire: {})
         Task { @MainActor in
-            defer { draining = false }
+            defer {
+                draining = false
+                sendTime.end()
+            }
             while let entry = outbox.nextToSend() {
                 guard let client = clientFactory() else {
                     // Unpaired: nothing can send it; it stays queued.
@@ -129,11 +138,14 @@ final class SupervisorActionCenter {
 
     private func scheduleRetry(after attempts: Int) {
         retryTask?.cancel()
+        retryTime.end()
         let seconds = min(300, 15 * (1 << min(attempts, 4)))
+        retryTime.begin(onExpire: {})
         retryTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(seconds))
-            guard !Task.isCancelled else { return }
-            self?.drain()
+            guard !Task.isCancelled, let self else { return }
+            self.drain()
+            self.retryTime.end()
         }
     }
 

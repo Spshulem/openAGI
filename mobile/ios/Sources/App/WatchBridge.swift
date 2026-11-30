@@ -86,6 +86,10 @@ final class WatchBridge: NSObject, WCSessionDelegate {
 
     private func handle(_ command: SupervisorWatchCommand) {
         phoneLinkLog.notice("command \(String(describing: command), privacy: .public)")
+        // Any contact from the Watch may have woken this app in the
+        // background, where a scheduled retry never fires: send what is
+        // still queued now (under the same keys, so the hub acts once).
+        defer { SupervisorActionCenter.shared.drain() }
         switch command {
         case let .act(action):
             report(.received(actionId: action.id))

@@ -32,7 +32,10 @@ final class WatchSupervisorE2ETests: XCTestCase {
     }
 
     private func waitForLabel(_ app: XCUIApplication, _ id: String, containing text: String, timeout: TimeInterval) -> Bool {
-        let predicate = NSPredicate(format: "label CONTAINS[c] %@", text)
+        waitForLabel(app, id, matching: NSPredicate(format: "label CONTAINS[c] %@", text), timeout: timeout)
+    }
+
+    private func waitForLabel(_ app: XCUIApplication, _ id: String, matching predicate: NSPredicate, timeout: TimeInterval) -> Bool {
         let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element(app, id))
         return XCTWaiter.wait(for: [expectation], timeout: timeout) == .completed
     }
@@ -90,7 +93,9 @@ final class WatchSupervisorE2ETests: XCTestCase {
             let send = element(app, "watch-confirm-send")
             XCTAssertTrue(scrollTo(send, in: app))
             send.tap()
-            XCTAssertTrue(waitForLabel(app, "watch-confirm-status", containing: "Sent", timeout: 180),
+            // "Sent." exactly as the hub's acceptance reads, never the
+            // "Not sent yet" of a queued or failed attempt.
+            XCTAssertTrue(waitForLabel(app, "watch-confirm-status", matching: NSPredicate(format: "label BEGINSWITH %@", "Sent"), timeout: 180),
                           "sent once the hub accepted it (after the retry)")
             capture("watch-e2e-3-sent", app)
         }
@@ -108,11 +113,16 @@ final class WatchSupervisorE2ETests: XCTestCase {
         let status = try await answerElsewhere(hub, cardId: "fq-qa-docs")
         XCTAssertEqual(status, 200, "the other device's answer went through")
         do {
+            // Either the iPhone's next snapshot already closed it on the
+            // Watch (the confirm screen says so), or the Watch still offers
+            // Send and the hub refuses the stale decision at send time.
+            // Both must end in "Nothing was sent".
             let send = element(app, "watch-confirm-send")
-            XCTAssertTrue(scrollTo(send, in: app))
-            send.tap()
+            if send.waitForExistence(timeout: 2), send.isHittable {
+                send.tap()
+            }
             XCTAssertTrue(waitForLabel(app, "watch-confirm-status", containing: "Nothing was sent", timeout: 120),
-                          "a decision answered elsewhere is refused at send time")
+                          "a decision answered elsewhere sends nothing")
             capture("watch-e2e-4-stale-not-sent", app)
         }
     }
