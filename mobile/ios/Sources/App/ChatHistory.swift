@@ -166,7 +166,13 @@ enum ChatHistoryMerge {
         var result = local
         for item in server {
             guard seen.insert(item.id).inserted else { continue }
-            if let index = result.firstIndex(where: {
+            // The same turn's line by its id first (clocks may differ), then
+            // by role, text and time.
+            let byID = item.requestId.flatMap { id in
+                result.firstIndex { $0.serverID == nil && !$0.isStreaming && !$0.isFailed && !$0.deliveryUnknown
+                    && $0.role == role(item.role) && $0.requestID == id }
+            }
+            if let index = byID ?? result.firstIndex(where: {
                 $0.serverID == nil && !$0.isStreaming && !$0.isFailed && !$0.deliveryUnknown
                     && $0.role == role(item.role) && normalized($0.text) == normalized(item.text)
                     && $0.attachments.map(\.id) == (item.attachments ?? []).map(\.id)
@@ -175,6 +181,7 @@ enum ChatHistoryMerge {
                 result[index] = ChatMessage(id: result[index].id, role: role(item.role), text: item.text,
                                             timestamp: item.at, serverID: item.id,
                                             sourceNodeId: item.sourceNodeId, sourceName: item.sourceName, attachments: item.attachments ?? [])
+                result[index].requestID = item.requestId
                 continue
             }
             // A saved cache can include messages older than this page, with
@@ -182,8 +189,10 @@ enum ChatHistoryMerge {
             // keeping every existing message (including pending replies).
             let boundary = result.firstIndex(where: { $0.serverID == cursor }) ?? result.endIndex
             let index = result[..<boundary].firstIndex(where: { $0.timestamp > item.at }) ?? boundary
-            result.insert(ChatMessage(role: role(item.role), text: item.text, timestamp: item.at,
-                                      serverID: item.id, sourceNodeId: item.sourceNodeId, sourceName: item.sourceName, attachments: item.attachments ?? []), at: index)
+            var older = ChatMessage(role: role(item.role), text: item.text, timestamp: item.at,
+                                    serverID: item.id, sourceNodeId: item.sourceNodeId, sourceName: item.sourceName, attachments: item.attachments ?? [])
+            older.requestID = item.requestId
+            result.insert(older, at: index)
         }
         return result
     }
@@ -423,8 +432,10 @@ enum ChatTurnRecovery {
                   let state = states.state(of: id) else { result.append(message); continue }
             switch state {
             case "done":
-                // Its reply is in history: that shows.
-                continue
+                // Its reply is in main's history, maybe not on this phone yet:
+                // the line stays until that record is here (see
+                // ChatConversation.fetchFinishedRecords), never dropped blind.
+                result.append(message)
             case "failed":
                 let code = states.turns.first { $0.requestId == id }?.code
                 if let text = queueEndText(code) {
@@ -433,8 +444,8 @@ enum ChatTurnRecovery {
                     // is a new turn, and only by the owner.
                     result.append(failed(message, text: text, newRequest: true))
                 } else {
-                    // A failure record is in history: that shows.
-                    continue
+                    // A failure record is in history: kept until it is here.
+                    result.append(message)
                 }
             case "running", "queued":
                 var working = message

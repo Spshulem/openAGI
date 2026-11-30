@@ -117,12 +117,12 @@ final class ChatTurnRecoveryTests: XCTestCase {
         XCTAssertEqual(reply.text, ChatTurnRecovery.queueEndText("removed"))
         XCTAssertTrue(reply.newRequestOnRetry, "a retry is a new turn")
         XCTAssertFalse(reply.autoRetry, "and only by the owner")
-        // A failure main stored in history: that record shows instead.
+        // A failure main stored, or a reply: the line stays until that record
+        // is on the phone (the conversation fetches it), never dropped blind.
         let stored = TurnStates(turns: [.init(requestId: "ios-1", state: "failed", code: "provider_error")])
-        XCTAssertEqual(ChatTurnRecovery.apply(stored, to: unknown("ios-1")).map(\.role), [.user])
-        // Done: the reply in history shows.
+        XCTAssertEqual(ChatTurnRecovery.apply(stored, to: unknown("ios-1")), unknown("ios-1"))
         let done = TurnStates(turns: [.init(requestId: "ios-1", state: "done")])
-        XCTAssertEqual(ChatTurnRecovery.apply(done, to: unknown("ios-1")).map(\.role), [.user])
+        XCTAssertEqual(ChatTurnRecovery.apply(done, to: unknown("ios-1")), unknown("ios-1"))
     }
 
     func testAnInterruptedTurnIsNeverResentAutomatically() {

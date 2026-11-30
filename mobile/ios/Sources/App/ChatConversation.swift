@@ -799,11 +799,44 @@ final class ChatConversation {
         guard let states else { turnsRouteAvailable = false; return }
         turnsRouteAvailable = true
         let settled = ChatTurnRecovery.apply(states, to: messages)
-        guard settled != messages else { return }
-        let answered = ids.contains { ["done", "failed"].contains(states.state(of: $0) ?? "") }
-        messages = settled
+        if settled != messages {
+            messages = settled
+            persist()
+        }
+        // Finished on main (a reply, or a stored failure): bring that record
+        // here before the line goes.
+        let finished = ids.filter { id in
+            let state = states.state(of: id)
+            let code = states.turns.first { $0.requestId == id }?.code
+            return state == "done" || (state == "failed" && ChatTurnRecovery.queueEndText(code) == nil)
+        }
+        if !finished.isEmpty { await fetchFinishedRecords(Set(finished)) }
+    }
+
+    // Main says these turns finished. Their record (reply or failure) may be
+    // past the newest page: refresh, then page back (at most 10 pages) until
+    // it is here. Only then does the unknown-delivery line go; until then it
+    // stays, and recovery keeps checking.
+    private func fetchFinishedRecords(_ ids: Set<String>) async {
+        func stored(_ id: String) -> Bool {
+            messages.contains { $0.role == .assistant && $0.serverID != nil && $0.requestID == id }
+        }
+        await refresh()
+        var pages = 0
+        while pages < 10, nextBefore != nil, ids.contains(where: { id in !stored(id) && messages.contains { $0.deliveryUnknown && $0.requestID == id } }) {
+            let hadError = olderHistoryError != nil
+            await loadOlder()
+            pages += 1
+            if olderHistoryError != nil {
+                // A background look, not one the owner asked for.
+                if !hadError { olderHistoryError = nil }
+                break
+            }
+        }
+        let found = ids.filter(stored)
+        guard !found.isEmpty else { return }
+        messages.removeAll { $0.deliveryUnknown && $0.role == .assistant && ($0.requestID.map(found.contains) ?? false) }
         persist()
-        if answered { await refresh() }
     }
 
     func requestComposerFocus() {

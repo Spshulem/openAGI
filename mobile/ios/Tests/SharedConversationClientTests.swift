@@ -444,6 +444,41 @@ final class SharedConversationClientTests: XCTestCase {
         conversation.pauseRecovery()
     }
 
+    // Main answered, but by the time the phone reconnects the reply is past
+    // the newest page: it pages back for it before the line goes.
+    @MainActor
+    func testAFinishedReplyPastTheNewestPageIsFetchedBeforeThePlaceholderGoes() async throws {
+        final class State: @unchecked Sendable { var turn = "" }
+        let state = State()
+        StubProtocol.handler = { [self] request in
+            Self.requests.append(request)
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let path = request.url?.path ?? ""
+            if path == "/message" {
+                state.turn = (try? self.body(of: request)["requestId"] as? String) ?? ""
+                return (ok, Data())
+            }
+            if path.hasSuffix("/turns") {
+                return (ok, Data(#"{"active":[],"turns":[{"requestId":"\#(state.turn)","state":"done"}]}"#.utf8))
+            }
+            if request.url?.query?.contains("before=") == true {
+                let user = #"{"id":"m1","role":"user","text":"onboarding question","at":"2026-11-30T17:36:24.426Z","requestId":"\#(state.turn)"}"#
+                let reply = #"{"id":"m2","role":"assistant","text":"Here is the onboarding answer.","at":"2026-11-30T17:37:44.787Z","requestId":"\#(state.turn)"}"#
+                return (ok, Data(#"{"thread":"agent","messages":[\#(user),\#(reply)],"nextBefore":null}"#.utf8))
+            }
+            let later = #"{"id":"m90","role":"user","text":"something later from the Mac","at":"2099-01-01T00:00:00.000Z","requestId":"mac-1"}"#
+            return (ok, Data(#"{"thread":"agent","messages":[\#(later)],"nextBefore":"m90","inFlight":[]}"#.utf8))
+        }
+        let conversation = ChatConversation(thread: .agent, client: makeClient(),
+                                            store: ChatHistoryStore(thread: "agent", directory: directory), nodeID: "mobile:abc")
+        await conversation.send("onboarding question")
+        XCTAssertTrue(conversation.messages.contains { $0.text == "Here is the onboarding answer." }, "the reply was fetched from older history")
+        XCTAssertEqual(conversation.messages.filter { $0.text == "onboarding question" }.count, 1, "the question once, matched by its turn id")
+        XCTAssertFalse(conversation.messages.contains { $0.deliveryUnknown || $0.isFailed })
+        XCTAssertEqual(Self.requests.filter { $0.url?.path == "/message" }.count, 1, "never resent")
+        conversation.pauseRecovery()
+    }
+
     // Main cannot be reached after the stream went: delivery stays unknown
     // (not failed, nothing resent) until main can be asked; reconnecting
     // settles it from main's history.
