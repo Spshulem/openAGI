@@ -7,9 +7,10 @@ import { MODES, THREAD_KEY_PATTERN, clampText, redactSecrets, withDeliveryOutcom
 import { FIX_AREAS } from "./feedback.js";
 import { DEADLINE_MARGIN_MS } from "./ui-delivery.js";
 import { SupervisorWalkthrough, WalkthroughError } from "./walkthrough.js";
-import { CatchUpCursor, buildCatchUp, catchUpOutcomesFrom } from "./catch-up.js";
+import { CatchUpCursor, buildCatchUp, catchUpActionsFrom, catchUpOutcomesFrom } from "./catch-up.js";
 
 const CATCH_UP_OUTCOME_WINDOW = 60;
+const CATCH_UP_ACTION_WINDOW = 50;
 import { ActIdempotency, ActIdempotencyError, IDEMPOTENCY_KEY, actFingerprint, staleReason, withCardRevisions } from "./act-idempotency.js";
 
 const ANSWER_ITEM_MAX = 1200;
@@ -291,7 +292,33 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
             outcomesComplete = !activeWork || activeWork.length < CATCH_UP_OUTCOME_WINDOW;
           } catch { activeWork = null; }
         }
-        return ok(buildCatchUp({ state: supervisor.getState(), activeWork, outcomesComplete, outcomesReadAt, seen }));
+        // What the Supervisor did, from its whole kept history past the
+        // action cursor (the state lists only the latest 50 records, which
+        // its bookkeeping can fill). Null when not available: the state's.
+        let actions = null;
+        let actionsComplete = true;
+        const actionsReadAt = Date.now();
+        if (typeof supervisor.catchUpActions === "function") {
+          try {
+            const read = await supervisor.catchUpActions({ after: catchUpActionsFrom(seen), limit: CATCH_UP_ACTION_WINDOW });
+            if (Array.isArray(read?.actions)) {
+              actions = read.actions;
+              actionsComplete = read.full !== true;
+            }
+          } catch { actions = null; }
+        }
+        return ok(buildCatchUp({
+          state: supervisor.getState(), activeWork, outcomesComplete, outcomesReadAt, seen,
+          ...(actions ? { actions, actionsComplete, actionsReadAt } : {})
+        }));
+      }
+      if (parts.length === 2 && parts[0] === "catch-up" && parts[1] === "actions") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (typeof supervisor.catchUpActions !== "function") return fail(503, "Catch-up actions are not available.");
+        const after = url?.searchParams?.get("after") ?? "";
+        const limit = Number(url?.searchParams?.get("limit") ?? 50);
+        if (after.length > 260 || !Number.isInteger(limit) || limit < 1 || limit > 200) return fail(400, "Pass after up to 260 characters and a limit of 1-200.");
+        return ok({ ...(await supervisor.catchUpActions({ after: after || null, limit })), state: state() });
       }
       if (parts.length === 2 && parts[0] === "catch-up" && parts[1] === "seen") {
         if (method !== "POST") return fail(405, "Use POST.");

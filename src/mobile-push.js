@@ -547,8 +547,19 @@ export class MobilePush {
     if (!outcomes || registration.outcomes !== true || registration.alerts === false) return { stop: false, backlog: false };
     const since = Date.parse(registration.outcomesSince ?? "");
     if (!Number.isFinite(since)) return { stop: false, backlog: false };
-    const notified = new Set(this.store.get(registration.nodeId)?.outcomesNotified ?? []);
-    const unsent = outcomes.filter((it) => Date.parse(it.verifiedAt) > since && !notified.has(it.id));
+    const current = this.store.get(registration.nodeId);
+    const notified = new Set(current?.outcomesNotified ?? []);
+    // This phone's own position (last alerted outcome's time and id): a read
+    // that starts further back for another phone never replays its alerts,
+    // even past the last 200 notified ids.
+    const throughMs = Date.parse(current?.outcomesThrough ?? "");
+    const throughId = current?.outcomesThroughId ?? "";
+    const pastCursor = (it) => {
+      if (!Number.isFinite(throughMs)) return true;
+      const ms = Date.parse(it.verifiedAt);
+      return ms > throughMs || (ms === throughMs && it.id > throughId);
+    };
+    const unsent = outcomes.filter((it) => Date.parse(it.verifiedAt) > since && !notified.has(it.id) && pastCursor(it));
     const fresh = unsent.slice(0, ALERTS_PER_PASS);
     let sent = 0;
     for (const item of fresh) {

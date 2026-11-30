@@ -50,6 +50,9 @@ export function cardRevision(card, question = null) {
     // When the ask was first made, and the PR head it was re-asked at. Not
     // lastAskedAt: every routine scan of an unchanged ask refreshes it.
     question?.createdAt ?? null,
+    // A new ask that replaced the open one (same id), or a reopened ask:
+    // the store's liveSince moves only then, never on a routine scan.
+    question?.liveSince ?? null,
     question?.askedHead ?? null,
     card.prRef ?? null,
     card.headSha ?? null,
@@ -140,16 +143,33 @@ export class ActIdempotency {
     this.now = now;
     this.entries = new Map();
     this.running = new Map();
-    this.loaded = false;
+    // Keys this instance set or dropped since its last save. Another route
+    // over the same file (a fleet computer's HTTP route and its capability)
+    // keeps its own instance: each save writes only its own changes over
+    // what is on disk, so neither erases the other's keys.
+    this.changed = new Set();
   }
 
-  load() {
-    if (this.loaded) return;
-    this.loaded = true;
-    if (!this.file) return;
+  readDisk() {
+    const disk = new Map();
+    if (!this.file) return disk;
     const raw = readJsonFile(this.file, null);
     for (const entry of Array.isArray(raw?.entries) ? raw.entries : []) {
-      if (entry && typeof entry.key === "string" && typeof entry.fingerprint === "string") this.entries.set(entry.key, entry);
+      if (entry && typeof entry.key === "string" && typeof entry.fingerprint === "string") disk.set(entry.key, entry);
+    }
+    return disk;
+  }
+
+  /// Takes in what other instances recorded, keeping this one's unsaved
+  /// changes and its runs in flight.
+  load() {
+    if (!this.file) return;
+    const disk = this.readDisk();
+    for (const key of [...this.entries.keys()]) {
+      if (!disk.has(key) && !this.changed.has(key) && !this.running.has(key)) this.entries.delete(key);
+    }
+    for (const [key, entry] of disk) {
+      if (!this.changed.has(key) && !this.running.has(key)) this.entries.set(key, entry);
     }
     this.prune();
   }
@@ -160,11 +180,29 @@ export class ActIdempotency {
     while (this.entries.size > KEEP_MAX) this.entries.delete(this.entries.keys().next().value);
   }
 
+  set(key, entry) {
+    this.entries.set(key, entry);
+    this.changed.add(key);
+  }
+
+  drop(key) {
+    this.entries.delete(key);
+    this.changed.add(key);
+  }
+
   save() {
-    if (!this.file) return;
+    if (!this.file) { this.changed.clear(); return; }
     try {
+      const merged = this.readDisk();
+      for (const key of this.changed) {
+        if (this.entries.has(key)) merged.set(key, this.entries.get(key));
+        else merged.delete(key);
+      }
+      this.entries = merged;
+      this.prune();
       ensureDir(path.dirname(this.file));
       writeJsonAtomic(this.file, { version: 1, entries: [...this.entries.values()] });
+      this.changed.clear();
     } catch { /* the in-memory record still dedupes this process */ }
   }
 
@@ -187,7 +225,7 @@ export class ActIdempotency {
     }
     // On disk before anything is sent, so a restart mid-send cannot run it
     // a second time.
-    this.entries.set(key, { key, fingerprint, at: new Date(this.now()).toISOString(), status: 200, pending: true });
+    this.set(key, { key, fingerprint, at: new Date(this.now()).toISOString(), status: 200, pending: true });
     this.prune();
     this.save();
     const promise = (async () => act())();
@@ -201,9 +239,9 @@ export class ActIdempotency {
       // key can try again.
       if (response && response.status === 200 && !definitelyNotActed(response.body?.result)) {
         const { state: _state, ...body } = response.body ?? {};
-        this.entries.set(key, { key, fingerprint, at: new Date(this.now()).toISOString(), status: response.status, body });
+        this.set(key, { key, fingerprint, at: new Date(this.now()).toISOString(), status: response.status, body });
       } else {
-        this.entries.delete(key);
+        this.drop(key);
       }
       this.save();
       return response;

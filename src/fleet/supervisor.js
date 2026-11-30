@@ -11,6 +11,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { readThreadConversation, unavailableConversation } from "./conversation.js";
+import { catchUpActionsAfter } from "./catch-up.js";
 import os from "node:os";
 import { SelfFixHub } from "./remote.js";
 import { resolveDataDir } from "../data-dir.js";
@@ -4620,6 +4621,12 @@ export class FleetSupervisor {
 
   getActiveWork(options = {}) {
     return this.activeWork.getActiveWork(options);
+  }
+
+  /// The catch-up's "what the Supervisor did": its own executions after a
+  /// cursor, from every kept action (not the state's latest 50).
+  catchUpActions({ after = null, limit = 50 } = {}) {
+    return catchUpActionsAfter(this.store.actions(this.config.limits.maxActionsKept), { after, limit });
   }
 
   trackWork(input = {}) {

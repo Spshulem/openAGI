@@ -49,7 +49,7 @@ const OWN_ACTIONS = [
 ];
 const DID_SOMETHING = new Set(["sent", "done", "merged", "queued"]);
 
-function ownAction(action) {
+export function ownAction(action) {
   if (!action || typeof action !== "object") return null;
   if (action.by === "owner" || String(action.playbook ?? "").startsWith("owner-")) return null;
   // The judge's own verdict record (including "wait" and "ask the owner")
@@ -116,6 +116,25 @@ function decisionOf(card, question) {
 /// Where to start reading verified outcomes for the next catch-up: the
 /// outcome cursor's time (inclusive; the cursor's id breaks ties), or the
 /// first-look window.
+/// The Supervisor's own executions after `after` (an "ISO#id" cursor), oldest
+/// first, at most `limit`: read from the whole kept history, not the latest
+/// state window, which bookkeeping records can fill. `full`: more follow.
+export function catchUpActionsAfter(records, { after = null, limit = 50 } = {}) {
+  const floor = cursorOf(after) ?? { ms: -Infinity, id: "" };
+  const own = (Array.isArray(records) ? records : [])
+    .map((record) => ({ record, shown: ownAction(record) })).filter((r) => r.shown)
+    .filter((r) => compareCursor(entryCursor(r.shown.at, r.shown.id), floor) > 0)
+    .sort((a, b) => compareCursor(entryCursor(a.shown.at, a.shown.id), entryCursor(b.shown.at, b.shown.id)));
+  const max = Math.max(1, Math.min(200, Number(limit) || 50));
+  return { actions: own.slice(0, max).map((r) => r.record), full: own.length > max };
+}
+
+/// Where the catch-up's action read starts.
+export function catchUpActionsFrom(seen, now = Date.now()) {
+  const cursor = cursorOf(seen?.actionsAt) ?? cursorOf(seen?.at);
+  return cursor ? cursorText(cursor) : new Date(now - FIRST_LOOK_MS).toISOString();
+}
+
 export function catchUpOutcomesFrom(seen, now = Date.now()) {
   const cursor = cursorOf(seen?.outcomesAt) ?? cursorOf(seen?.at);
   // Time and id: goals verified at the same moment as the last one shown
@@ -128,7 +147,11 @@ export function catchUpOutcomesFrom(seen, now = Date.now()) {
 
 /// `outcomesComplete` false: `activeWork` is one full window of a longer
 /// list, so the outcome cursor stops at the last one shown.
-export function buildCatchUp({ state = null, activeWork = [], seen = null, now = Date.now(), outcomesComplete = true, outcomesReadAt = null } = {}) {
+/// `actions`: the executions read past the saved cursor (catchUpActionsAfter);
+/// null falls back to the state's latest actions. `actionsComplete` false:
+/// more follow that read, so the action cursor stops at the last one shown.
+export function buildCatchUp({ state = null, activeWork = [], seen = null, now = Date.now(), outcomesComplete = true, outcomesReadAt = null,
+  actions: actionRecords = null, actionsComplete = true, actionsReadAt = null } = {}) {
   const since = toMs(seen?.at);
   const floor = since ?? (now - FIRST_LOOK_MS);
   // Outcomes and actions each keep their own cursor: when more happened
@@ -148,7 +171,7 @@ export function buildCatchUp({ state = null, activeWork = [], seen = null, now =
   const allOutcomes = (outcomesRead ? activeWork : []).map(outcomeOf).filter(Boolean)
     .filter((o) => compareCursor(outcomeKey(o), outcomesFloor) > 0)
     .sort((a, b) => compareCursor(outcomeKey(a), outcomeKey(b)));
-  const allActions = (Array.isArray(state?.actions) ? state.actions : []).map(ownAction).filter(Boolean)
+  const allActions = (Array.isArray(actionRecords) ? actionRecords : (Array.isArray(state?.actions) ? state.actions : [])).map(ownAction).filter(Boolean)
     .filter((a) => compareCursor(actionKey(a), actionsFloor) > 0)
     .sort((a, b) => compareCursor(actionKey(a), actionKey(b)));
   const outcomes = allOutcomes.slice(0, OUTCOMES_MAX);
@@ -163,7 +186,14 @@ export function buildCatchUp({ state = null, activeWork = [], seen = null, now =
       : (outcomesComplete
         ? cursorText(laterOf(outcomes.length ? outcomeKey(outcomes.at(-1)) : outcomesFloor, bound))
         : cursorText(outcomesFloor)));
-  const actionsAt = allActions.length > actions.length ? cursorText(actionKey(actions.at(-1))) : nowIso;
+  // All shown and nothing more past the read: up to when the read began
+  // (less the margin), never past something recorded while it ran.
+  const actionsBound = { ms: (Number.isFinite(actionsReadAt) ? actionsReadAt - OUTCOME_READ_MARGIN_MS : now), id: "" };
+  const actionsAt = (allActions.length > actions.length || (!actionsComplete && actions.length))
+    ? cursorText(actionKey(actions.at(-1)))
+    : (actionsComplete
+      ? (Number.isFinite(actionsReadAt) ? cursorText(laterOf(actions.length ? actionKey(actions.at(-1)) : actionsFloor, actionsBound)) : nowIso)
+      : cursorText(actionsFloor));
   const decisions = changed.slice(0, DECISIONS_MAX);
   const parts = [];
   if (outcomes.length) parts.push(`${outcomes.length} verified finished`);

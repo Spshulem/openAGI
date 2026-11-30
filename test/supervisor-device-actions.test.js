@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createFleetRoute } from "../src/fleet/routes.js";
-import { buildCatchUp, CatchUpCursor } from "../src/fleet/catch-up.js";
+import { buildCatchUp, CatchUpCursor, catchUpActionsAfter } from "../src/fleet/catch-up.js";
 import { actFingerprint, cardRevision, staleReason } from "../src/fleet/act-idempotency.js";
 import { isMobileRouteAllowed } from "../src/mobile-node.js";
 import { createFleetCapability, RemoteFleetSupervisor } from "../src/fleet/remote.js";
@@ -598,4 +598,99 @@ test("a card act that fails after the early answer is still logged with a ref", 
   fail(new Error("fleet computer went away"));
   await new Promise((r) => setTimeout(r, 10));
   assert.ok(logged.some((line) => line.includes("fleet.route_error") && /fre_[0-9a-f]{8}/.test(line)), "logged under fleet.route_error with a ref");
+});
+
+test("catch-up finds a Supervisor execution behind more bookkeeping records than the state window", async (t) => {
+  const h = harness(t);
+  const base = Date.now() - 20 * 60_000;
+  const records = [{ id: "fa_resume_old", playbook: "resume", status: "done", detail: "Resumed the fixture session", at: new Date(base).toISOString() }];
+  for (let i = 0; i < 60; i += 1) records.push({ id: `fa_judge_${i}`, kind: "judge", playbook: "resume", status: "done", at: new Date(base + (i + 1) * 1000).toISOString() });
+  // The state shows only the latest 50, all bookkeeping.
+  h.state.actions = records.slice(-50).reverse();
+  h.supervisor.catchUpActions = async (options) => catchUpActionsAfter(records, options);
+  const res = await h.call("GET", "/fleet/api/catch-up");
+  assert.deepEqual(res.body.actions.map((a) => a.id), ["fa_resume_old"]);
+  await h.call("POST", "/fleet/api/catch-up/seen", res.body.seenToken);
+  const next = await h.call("GET", "/fleet/api/catch-up");
+  assert.equal(next.body.actions.length, 0, "seen once, not again");
+});
+
+test("catch-up pages executions past its window without skipping any", async (t) => {
+  const h = harness(t);
+  const base = Date.now() - 30 * 60_000;
+  const records = Array.from({ length: 75 }, (_, i) => ({ id: `fa_r${String(i).padStart(2, "0")}`, playbook: "resume", status: "done", detail: `Resume ${i}`, at: new Date(base + i * 1000).toISOString() }));
+  h.state.actions = [];
+  h.supervisor.catchUpActions = async (options) => catchUpActionsAfter(records, options);
+  const shown = [];
+  for (let look = 0; look < 12; look += 1) {
+    const res = await h.call("GET", "/fleet/api/catch-up");
+    shown.push(...res.body.actions.map((a) => a.id));
+    await h.call("POST", "/fleet/api/catch-up/seen", res.body.seenToken);
+    if (!res.body.actions.length) break;
+  }
+  assert.equal(new Set(shown).size, 75, "none skipped");
+  assert.equal(shown.length, 75, "none repeated");
+});
+
+test("on a main the catch-up reads executions from the fleet computer past its cursor", async (t) => {
+  const computer = harness(t);
+  const asked = [];
+  computer.supervisor.catchUpActions = async (options) => { asked.push(options); return { actions: [], full: false }; };
+  const capability = createFleetCapability(computer.supervisor);
+  const runtime = { nodeCapabilities: { dispatch: async (nodeId, cap, op, payload) => capability.invoke(op, payload) } };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "fleet-computer" });
+  const read = await remote.catchUpActions({ after: "2026-11-29T12:00:00.000Z#fa_9", limit: 50 });
+  assert.deepEqual(read.actions, []);
+  assert.equal(asked.at(-1).after, "2026-11-29T12:00:00.000Z#fa_9");
+  assert.equal(asked.at(-1).limit, 50);
+});
+
+test("two routes over one data dir (HTTP and the fleet capability) never erase each other's keys", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-act-shared-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const keepAlive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(keepAlive));
+  const state = fixture();
+  const calls = [];
+  let finishRemote;
+  const supervisor = {
+    dataDir,
+    getState: () => ({ ...state }),
+    async actCard(cardId, input) {
+      calls.push(input.idempotencyKey);
+      if (input.idempotencyKey === "capability-act-01") await new Promise((r) => { finishRemote = r; });
+      return { ok: true, kind: "fix_ci", status: "sent", delivery: { status: "sent", outcome: "delivered" } };
+    }
+  };
+  const viaCapability = createFleetRoute({ supervisor, dataDir });
+  const viaHttp = createFleetRoute({ supervisor, dataDir });
+  const post = (route, body, opts) => route("POST", "/fleet/api/cards/fq_merge/act", new URL("http://localhost/x"), async () => body, opts);
+  const remoteAct = post(viaCapability, { op: "fix_ci", idempotencyKey: "capability-act-01" }, { remote: true });
+  await new Promise((r) => setTimeout(r, 10));
+  const local = await post(viaHttp, { op: "fix_ci", idempotencyKey: "http-act-01" });
+  assert.equal(local.body.result.status, "sent");
+  finishRemote();
+  await remoteAct;
+  // A fresh route (a restart) still knows both keys: neither runs again.
+  const restarted = createFleetRoute({ supervisor, dataDir });
+  const again = await post(restarted, { op: "fix_ci", idempotencyKey: "http-act-01" });
+  assert.equal(again.body.duplicate, true);
+  const againRemote = await post(restarted, { op: "fix_ci", idempotencyKey: "capability-act-01" });
+  assert.equal(againRemote.body.duplicate, true);
+  // And a key one route finished is not run again by the other.
+  const crossed = await post(viaCapability, { op: "fix_ci", idempotencyKey: "http-act-01" }, { remote: true });
+  assert.equal(crossed.body.duplicate, true);
+  assert.deepEqual(calls, ["capability-act-01", "http-act-01"]);
+});
+
+test("a new ask that replaced the open one under the same id is a new decision", () => {
+  const card = { id: "fq_deploy", questionId: "fq_deploy", headline: "Approve?", options: ["Yes", "No"], primaryAction: { op: "answer", value: "Yes" } };
+  const first = { id: "fq_deploy", createdAt: "2026-11-29T10:00:00.000Z", liveSince: "2026-11-29T10:00:00.000Z" };
+  const replaced = { ...first, liveSince: "2026-11-29T11:00:00.000Z" };
+  const rescanned = { ...first, lastAskedAt: "2026-11-29T11:30:00.000Z" };
+  const before = cardRevision(card, first);
+  assert.notEqual(cardRevision(card, replaced), before, "the replacement ask gets a new revision");
+  assert.equal(cardRevision(card, rescanned), before, "a routine rescan does not");
+  const state = { questions: [{ ...replaced, status: "open" }], cards: [card] };
+  assert.equal(staleReason(state, "fq_deploy", { revision: before })?.reason, "superseded");
 });

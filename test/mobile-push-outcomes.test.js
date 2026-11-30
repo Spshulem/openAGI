@@ -201,3 +201,25 @@ test("a goal verified while an outcome read is in flight is alerted without anot
   }
   assert.deepEqual(h.alerts().map((a) => a.questionId), ["outcome:during"]);
 });
+
+test("another phone's older backlog never replays alerts this phone already had", async (t) => {
+  const h = harness(t);
+  h.work.items = Array.from({ length: 205 }, (_, i) => done(`r${String(i).padStart(3, "0")}`, 1 + i / 1000));
+  let step = 0;
+  const run = async (passes) => {
+    for (let i = 0; i < passes; i += 1, step += 1) {
+      h.now = T0 + (5 + step * 2) * 60_000;
+      await h.push.flush(); await h.push.outcomesTask;
+    }
+  };
+  await run(60);
+  const toPhone = (pass) => h.sent.filter((s) => s.type === "alert" && s.pass === pass).length;
+  assert.equal(toPhone("p1.pass"), 205, "the first phone has every outcome");
+  // A second phone opted in at the same time, alerts newly enabled: the
+  // shared read starts from its (older) position.
+  h.store.put("mobile:second", { pass: "p2.pass", key: h.key, env: "sandbox", previews: "full", outcomes: true, activities: false });
+  h.store.records.get("mobile:second").outcomesSince = at(0);
+  await run(60);
+  assert.equal(toPhone("p2.pass"), 205, "the second phone gets them all");
+  assert.equal(toPhone("p1.pass"), 205, "the first phone gets none again");
+});
