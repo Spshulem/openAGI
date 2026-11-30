@@ -60,7 +60,8 @@ jobs:
           xcodebuild test-without-building -project OpenAGI.xcodeproj -scheme OpenAGI -destination "id=$PHONE_SIM" -derivedDataPath "$RUNNER_TEMP/dd" \
             -only-testing:OpenAGITests/WatchLinkTests -only-testing:OpenAGITests/SupervisorFocusContinuityTests \
             -only-testing:OpenAGITests/SupervisorPushRequestTests -only-testing:OpenAGITests/SupervisorPushContentTests \
-            -only-testing:OpenAGITests/SupervisorFormatTests -resultBundlePath "$RUNNER_TEMP/unit.xcresult" 2>&1 \
+            -only-testing:OpenAGITests/SupervisorFormatTests -only-testing:OpenAGITests/CardActRefusalTests \
+            -only-testing:OpenAGITests/QuestionItemsTests -only-testing:OpenAGITests/DaemonClientTests -only-testing:OpenAGITests/SupervisorBoardTests -resultBundlePath "$RUNNER_TEMP/unit.xcresult" 2>&1 \
             | tee "$RUNNER_TEMP/unit.log" | grep -E "Test Case .*(passed|failed)|error:|Executed" | tail -60
           grep -q "TEST SUCCEEDED\|Test Suite 'Selected tests' passed" "$RUNNER_TEMP/unit.log"
       - name: Watch screenshots (fixture)
