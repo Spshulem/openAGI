@@ -223,3 +223,32 @@ test("another phone's older backlog never replays alerts this phone already had"
   assert.equal(toPhone("p2.pass"), 205, "the second phone gets them all");
   assert.equal(toPhone("p1.pass"), 205, "the first phone gets none again");
 });
+
+test("a failed outcome read is tried again without another event", async (t) => {
+  const h = harness(t);
+  const real = h.push.supervisor.getActiveWork;
+  let reads = 0;
+  h.push.supervisor.getActiveWork = async () => { reads += 1; throw new Error("fleet computer unreachable"); };
+  h.work.items = [done("after-outage", 9)];
+  h.now = T0 + 10 * 60_000;
+  await h.push.flush(); await h.push.outcomesTask;
+  assert.equal(reads, 1);
+  assert.equal(h.alerts().length, 0);
+  const retry = h.pending.splice(0);
+  assert.ok(retry.length, "a retry is scheduled");
+  h.push.supervisor.getActiveWork = real;
+  for (const timer of retry.sort((a, b) => a.at - b.at)) {
+    h.now = Math.max(T0 + 10 * 60_000, timer.at);
+    timer.fn();
+    while (h.push.outcomesTask) await h.push.outcomesTask;
+  }
+  assert.deepEqual(h.alerts().map((a) => a.questionId), ["outcome:after-outage"]);
+});
+
+test("a phone that did not opt in schedules no outcome retries", async (t) => {
+  const h = harness(t, { outcomes: false });
+  h.push.supervisor.getActiveWork = async () => { throw new Error("never read"); };
+  h.now = T0 + 10 * 60_000;
+  await h.push.flush(); await h.push.outcomesTask;
+  assert.equal(h.push.outcomesTimer ?? null, null, "nothing to retry");
+});

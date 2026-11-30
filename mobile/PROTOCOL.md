@@ -323,7 +323,9 @@ listed path are refused with `401`. Shapes are the daemon's
   Outcomes and actions come oldest unseen first, at most 10 each; more are
   counted in `moreOutcomes` / `moreActions` and listed on the next look.
   `outcomesUnavailable: true` means Active Work could not be read; the
-  outcome cursor then does not move.
+  outcome cursor then does not move. `actionsUnavailable: true` likewise
+  means the Supervisor's history could not be read (no actions are listed
+  and the action cursor does not move).
 - `POST /fleet/api/catch-up/seen` with the `seenToken` (`{at, outcomesAt,
   actionsAt, revisions}`) records that look for every device: the
   decisions it showed and how far each list was shown. It never moves

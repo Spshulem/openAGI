@@ -151,7 +151,7 @@ export function catchUpOutcomesFrom(seen, now = Date.now()) {
 /// null falls back to the state's latest actions. `actionsComplete` false:
 /// more follow that read, so the action cursor stops at the last one shown.
 export function buildCatchUp({ state = null, activeWork = [], seen = null, now = Date.now(), outcomesComplete = true, outcomesReadAt = null,
-  actions: actionRecords = null, actionsComplete = true, actionsReadAt = null } = {}) {
+  actions: actionRecords = null, actionsComplete = true, actionsReadAt = null, actionsUnavailable = false } = {}) {
   const since = toMs(seen?.at);
   const floor = since ?? (now - FIRST_LOOK_MS);
   // Outcomes and actions each keep their own cursor: when more happened
@@ -171,7 +171,8 @@ export function buildCatchUp({ state = null, activeWork = [], seen = null, now =
   const allOutcomes = (outcomesRead ? activeWork : []).map(outcomeOf).filter(Boolean)
     .filter((o) => compareCursor(outcomeKey(o), outcomesFloor) > 0)
     .sort((a, b) => compareCursor(outcomeKey(a), outcomeKey(b)));
-  const allActions = (Array.isArray(actionRecords) ? actionRecords : (Array.isArray(state?.actions) ? state.actions : [])).map(ownAction).filter(Boolean)
+  // Unavailable: the history could not be read; none shown, cursor kept.
+  const allActions = (actionsUnavailable ? [] : (Array.isArray(actionRecords) ? actionRecords : (Array.isArray(state?.actions) ? state.actions : []))).map(ownAction).filter(Boolean)
     .filter((a) => compareCursor(actionKey(a), actionsFloor) > 0)
     .sort((a, b) => compareCursor(actionKey(a), actionKey(b)));
   const outcomes = allOutcomes.slice(0, OUTCOMES_MAX);
@@ -189,7 +190,7 @@ export function buildCatchUp({ state = null, activeWork = [], seen = null, now =
   // All shown and nothing more past the read: up to when the read began
   // (less the margin), never past something recorded while it ran.
   const actionsBound = { ms: (Number.isFinite(actionsReadAt) ? actionsReadAt - OUTCOME_READ_MARGIN_MS : now), id: "" };
-  const actionsAt = (allActions.length > actions.length || (!actionsComplete && actions.length))
+  const actionsAt = actionsUnavailable ? cursorText(actionsFloor) : (allActions.length > actions.length || (!actionsComplete && actions.length))
     ? cursorText(actionKey(actions.at(-1)))
     : (actionsComplete
       ? (Number.isFinite(actionsReadAt) ? cursorText(laterOf(actions.length ? actionKey(actions.at(-1)) : actionsFloor, actionsBound)) : nowIso)
@@ -217,6 +218,8 @@ export function buildCatchUp({ state = null, activeWork = [], seen = null, now =
     // Active Work could not be read this time: outcomes come next look.
     ...(outcomesRead ? {} : { outcomesUnavailable: true }),
     moreActions: allActions.length - actions.length,
+    // The Supervisor's history could not be read this time: next look.
+    ...(actionsUnavailable ? { actionsUnavailable: true } : {}),
     // What a "seen" call records: the decisions this catch-up showed, and
     // those already seen at the same revision. Decisions cut off by the
     // limit are left out, so the next look still lists them.

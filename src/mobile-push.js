@@ -48,6 +48,8 @@ const APPROVAL_SUMMARY_MAX = 220;
 const ALERT_BACKLOG_MS = 30_000;
 const RETRY_MS = 30_000;
 const OUTCOMES_READ_MS = 60_000;
+// After a failed outcome read: try again, backing off to at most this.
+const OUTCOMES_RETRY_MAX_MS = 10 * 60_000;
 // The relay will not take this pass again; the phone must mint a new one.
 const RENEW_ERRORS = new Set(["bad_pass", "pass_expired", "pass_revoked"]);
 const SEALED_MAX = 3000;
@@ -459,7 +461,21 @@ export class MobilePush {
       try {
         const registrations = this.store.list();
         const outcomes = await this.readOutcomes(registrations);
-        if (!outcomes) return;
+        if (!outcomes) {
+          // Not read (the fleet computer out of reach, say): look again, so a
+          // verification is never left unalerted for want of another event.
+          if (this.outcomesReadFailed && !this.stopped) {
+            this.outcomesFailures = (this.outcomesFailures ?? 0) + 1;
+            const delay = Math.min(OUTCOMES_RETRY_MAX_MS, ALERT_BACKLOG_MS * 2 ** Math.min(this.outcomesFailures - 1, 5));
+            this.clearTimer("outcomesTimer");
+            this.outcomesTimer = this.setTimer(() => {
+              this.outcomesTimer = null;
+              void this.kickOutcomes();
+            }, delay);
+          }
+          return;
+        }
+        this.outcomesFailures = 0;
         let backlog = false;
         for (const registration of registrations) {
           if (this.stopped) return;
@@ -501,6 +517,8 @@ export class MobilePush {
   // cannot be read (that says nothing about what finished).
   async readOutcomes(registrations) {
     this.outcomesFromCache = false;
+    // True only when a read was tried and failed (not: no phone wants them).
+    this.outcomesReadFailed = false;
     // Phones waiting for a new pass are sent nothing, so their position
     // never moves; they must not hold the others back.
     const opted = registrations.filter((r) => r.outcomes === true && r.alerts !== false && !r.renew);
@@ -536,6 +554,7 @@ export class MobilePush {
       return value;
     } catch (error) {
       this.report(`could not read verified outcomes: ${error?.message ?? error}`);
+      this.outcomesReadFailed = true;
       return null;
     }
   }

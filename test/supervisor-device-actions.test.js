@@ -694,3 +694,17 @@ test("a new ask that replaced the open one under the same id is a new decision",
   const state = { questions: [{ ...replaced, status: "open" }], cards: [card] };
   assert.equal(staleReason(state, "fq_deploy", { revision: before })?.reason, "superseded");
 });
+
+test("a catch-up taken while the Supervisor's history cannot be read keeps the action cursor", async (t) => {
+  const h = harness(t);
+  const resume = { id: "fa_resume_recent", playbook: "resume", status: "done", detail: "Resumed after the outage", at: new Date(Date.now() - 60_000).toISOString() };
+  h.state.actions = [];
+  h.supervisor.catchUpActions = async () => { throw new Error("fleet computer unreachable"); };
+  const failed = await h.call("GET", "/fleet/api/catch-up");
+  assert.equal(failed.body.actionsUnavailable, true);
+  assert.equal(failed.body.actions.length, 0);
+  await h.call("POST", "/fleet/api/catch-up/seen", failed.body.seenToken);
+  h.supervisor.catchUpActions = async (options) => catchUpActionsAfter([resume], options);
+  const recovered = await h.call("GET", "/fleet/api/catch-up");
+  assert.deepEqual(recovered.body.actions.map((a) => a.id), ["fa_resume_recent"], "shown once the history can be read");
+});

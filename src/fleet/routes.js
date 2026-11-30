@@ -295,8 +295,11 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         // What the Supervisor did, from its whole kept history past the
         // action cursor (the state lists only the latest 50 records, which
         // its bookkeeping can fill). Null when not available: the state's.
+        // A failed read (the fleet computer out of reach) keeps the action
+        // cursor and shows none this time, like outcomes.
         let actions = null;
         let actionsComplete = true;
+        let actionsUnavailable = false;
         const actionsReadAt = Date.now();
         if (typeof supervisor.catchUpActions === "function") {
           try {
@@ -304,12 +307,15 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
             if (Array.isArray(read?.actions)) {
               actions = read.actions;
               actionsComplete = read.full !== true;
+            } else {
+              actionsUnavailable = true;
             }
-          } catch { actions = null; }
+          } catch { actionsUnavailable = true; }
         }
         return ok(buildCatchUp({
           state: supervisor.getState(), activeWork, outcomesComplete, outcomesReadAt, seen,
-          ...(actions ? { actions, actionsComplete, actionsReadAt } : {})
+          ...(actions ? { actions, actionsComplete, actionsReadAt } : {}),
+          ...(actionsUnavailable ? { actionsUnavailable: true } : {})
         }));
       }
       if (parts.length === 2 && parts[0] === "catch-up" && parts[1] === "actions") {
