@@ -149,7 +149,7 @@ public struct SupervisorWatchCard: Codable, Equatable, Sendable, Identifiable {
     /// The action answering one question of a multi-question card.
     public func action(answering item: Item, with answer: String, origin: SupervisorDeviceAction.Origin) -> SupervisorDeviceAction {
         SupervisorDeviceAction(id: SupervisorDeviceAction.newID(prefix: origin.rawValue),
-                               kind: .items(answers: [.init(itemId: item.itemId, answer: answer)], skip: []),
+                               kind: .items(answers: [.init(itemId: item.itemId, answer: answer, question: item.question)], skip: []),
                                target: target(itemIds: [item.itemId]), label: "Answer: \(answer)", origin: origin)
     }
 

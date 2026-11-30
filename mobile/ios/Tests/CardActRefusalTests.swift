@@ -1,3 +1,4 @@
+import SupervisorChannelsKit
 import XCTest
 @testable import OpenAGI
 
@@ -73,6 +74,24 @@ final class CardActRefusalTests: XCTestCase {
                 XCTAssertEqual(error, expected)
             }
         }
+    }
+
+    func testAnOlderOpenAGIWithoutKeysIsNeverResentAutomatically() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubProtocol.self]
+        let client = DaemonClient(server: URL(string: "http://mac.tail1234.ts.net:43210")!, nodeID: "mobile:abc",
+                                  token: String(repeating: "b", count: 43), session: URLSession(configuration: config))
+        let card = SupervisorWatchCard(id: "fq_fix", headline: "Fix CI?", recipient: "Supervisor",
+                                       choices: [.init(label: "Fix CI", op: "fix_ci", value: "fix_ci")])
+        let action = card.action(for: card.choices[0], origin: .watch)
+        defer { StubProtocol.failure = nil }
+        // The response was lost after the request may have gone out.
+        StubProtocol.failure = URLError(.timedOut)
+        guard case .unconfirmed = await client.actOnCard(action, deduplicated: false) else { return XCTFail("may have run: never resent") }
+        if case .failed(_, true) = await client.actOnCard(action, deduplicated: true) {} else { XCTFail("a hub with keys retries safely") }
+        // Proven never sent: retried either way.
+        StubProtocol.failure = URLError(.notConnectedToInternet)
+        if case .failed(_, true) = await client.actOnCard(action, deduplicated: false) {} else { XCTFail("offline is retried") }
     }
 
     func testTransportFailuresStillSayCantReach() async throws {

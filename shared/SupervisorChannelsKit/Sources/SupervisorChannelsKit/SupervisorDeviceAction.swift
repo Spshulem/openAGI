@@ -27,9 +27,13 @@ public struct SupervisorDeviceAction: Codable, Equatable, Sendable, Identifiable
     public struct ItemAnswer: Codable, Equatable, Sendable {
         public var itemId: String
         public var answer: String
-        public init(itemId: String, answer: String) {
+        /// The question's wording as the owner saw it, for the confirmation
+        /// (two questions on one card can take the same answer). Not sent.
+        public var question: String?
+        public init(itemId: String, answer: String, question: String? = nil) {
             self.itemId = itemId
             self.answer = answer
+            self.question = question
         }
     }
 
@@ -52,14 +56,21 @@ public struct SupervisorDeviceAction: Codable, Equatable, Sendable, Identifiable
         self.createdAt = Date(timeIntervalSince1970: (createdAt.timeIntervalSince1970 * 1000).rounded() / 1000)
     }
 
+    public static func idempotencyKey(_ id: String, round: Int) -> String {
+        round > 0 ? "\(id).r\(round)" : id
+    }
+
     /// 8-160 of `A-Z a-z 0-9 _ . : -`, as the hub requires.
     public static func newID(prefix: String = "dev") -> String {
         "\(prefix)-act-\(UUID().uuidString.lowercased())"
     }
 
     /// The card route's JSON body, guards included. Nil for a chat message.
-    public func cardActBody() -> [String: Any]? {
-        var body: [String: Any] = ["idempotencyKey": id]
+    /// The card route's body. `keyRound` > 0: the owner chose to try again
+    /// after the hub refused it (it answered and did nothing), which is a new
+    /// attempt with its own key; the hub keeps the refusal under the first.
+    public func cardActBody(keyRound: Int = 0) -> [String: Any]? {
+        var body: [String: Any] = ["idempotencyKey": Self.idempotencyKey(id, round: keyRound)]
         switch kind {
         case let .card(op, value):
             body["op"] = op
@@ -262,7 +273,11 @@ public enum SupervisorActionConfirmation {
             if op.lowercased() == "reply", let value, !value.isEmpty { lines.append("Reply: \(value)") }
         case let .items(answers, skip):
             lines.append("Decision: \(t.headline)")
-            for answer in answers.prefix(3) { lines.append("Answer: \(answer.answer)") }
+            for answer in answers.prefix(3) {
+                // Which question, so two answers on one card read differently.
+                if let question = answer.question, !question.isEmpty { lines.append("Question: \(question)") }
+                lines.append("Answer: \(answer.answer)")
+            }
             if answers.count > 3 { lines.append("…and \(answers.count - 3) more answers") }
             if !skip.isEmpty { lines.append("Skipped for now: \(skip.count)") }
         case let .chat(text):

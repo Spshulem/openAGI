@@ -165,6 +165,38 @@ final class SupervisorDeviceActionTests: XCTestCase {
         XCTAssertEqual(cased.choice(forAnswer: "keep")?.value, "Keep", "case is ignored only when one choice matches")
     }
 
+    func testTryingAgainAfterARefusalIsAFreshAttempt() {
+        var outbox = SupervisorActionOutbox()
+        let action = card.action(for: card.choices[0], origin: .watch)
+        outbox.enqueue(action)
+        outbox.markSending(action.id)
+        outbox.apply(action.id, state: .failed("Not merged: GitHub has not decided yet.", retryable: false))
+        outbox.retry(action.id)
+        XCTAssertEqual(outbox.entry(action.id)?.keyRound, 1, "the hub keeps its refusal under the old key")
+        XCTAssertEqual(action.cardActBody(keyRound: 1)?["idempotencyKey"] as? String, "\(action.id).r1")
+        XCTAssertEqual(action.cardActBody()?["idempotencyKey"] as? String, action.id)
+        // After transport failures it may have gone through: same key.
+        var lost = SupervisorActionOutbox()
+        lost.enqueue(action)
+        for _ in 0..<SupervisorActionOutbox.attemptsMax {
+            lost.markSending(action.id)
+            lost.apply(action.id, state: .failed("no connection to OpenAGI", retryable: true))
+        }
+        lost.retry(action.id)
+        XCTAssertNil(lost.entry(action.id)?.keyRound)
+    }
+
+    func testEachAnswerIsConfirmedWithItsQuestion() {
+        let staging = itemsCard.action(answering: itemsCard.items[0], with: "Yes", origin: .watch)
+        let other = itemsCard.action(answering: itemsCard.items[1], with: "Yes", origin: .watch)
+        let a = SupervisorActionConfirmation.text(for: staging)
+        let b = SupervisorActionConfirmation.text(for: other)
+        XCTAssertTrue(a.lines.contains("Question: \(itemsCard.items[0].question)"), "\(a.lines)")
+        XCTAssertNotEqual(a, b, "two questions answered the same way read differently")
+        let items = staging.cardActBody()?["items"] as? [[String: String]]
+        XCTAssertEqual(items?.first?.keys.sorted(), ["answer", "itemId"], "the wording is not sent")
+    }
+
     func testOutOfAutomaticTriesItWaitsForTheOwner() {
         var outbox = SupervisorActionOutbox()
         let action = card.action(for: card.choices[0], origin: .watch)

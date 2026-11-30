@@ -16,6 +16,9 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
         /// for. It is only ever sent through that pairing: after switching
         /// to another server it waits, never goes to the wrong Supervisor.
         public var pairing: String?
+        /// Explicit retries after a hub refusal: each is a new attempt with
+        /// its own idempotency key (`<id>.r<n>`). Nil: never.
+        public var keyRound: Int?
         public var id: String { action.id }
     }
 
@@ -103,7 +106,12 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
     /// pairing yet (confirmed while unpaired) takes `pairing`.
     public mutating func retry(_ id: String, pairing: String? = nil, now: Date = Date()) {
         update(id, now: now) { entry in
-            if case .failed = entry.state {
+            if case let .failed(_, retryable) = entry.state {
+                // Refused by the hub (it answered and did nothing): the hub
+                // keeps that answer under the old key, so the owner's retry
+                // is a fresh attempt. After transport failures (it may have
+                // gone through) the same key keeps it at most once.
+                if !retryable && entry.attempts < Self.attemptsMax { entry.keyRound = (entry.keyRound ?? 0) + 1 }
                 entry.state = .queued
                 entry.attempts = 0
                 if entry.pairing == nil { entry.pairing = pairing }

@@ -32,6 +32,9 @@ final class SupervisorActionCenter {
     // the time runs out the action stays queued and goes on the next contact.
     @ObservationIgnored private let sendTime = BackgroundTaskGuard(name: "supervisor-action-send")
     @ObservationIgnored private let retryTime = BackgroundTaskGuard(name: "supervisor-action-retry")
+    /// Per pairing: does that OpenAGI keep one card action per key? Learned
+    /// once from its capabilities and kept on disk.
+    @ObservationIgnored private var guardsByPairing: [String: Bool] = [:]
     @ObservationIgnored var clientFactory: () -> DaemonClient? = {
         Credentials.load().map { DaemonClient(server: $0.server, nodeID: $0.nodeID, token: $0.token) }
     }
@@ -42,6 +45,7 @@ final class SupervisorActionCenter {
         // A send cut off by the app being killed goes again, same key.
         restored.recoverInterrupted()
         self.outbox = restored
+        self.guardsByPairing = defaults.dictionary(forKey: "supervisor.cardActGuards") as? [String: Bool] ?? [:]
     }
 
     /// Watch for the network coming back so queued actions go out.
@@ -106,7 +110,7 @@ final class SupervisorActionCenter {
                 outbox.markSending(entry.id)
                 save()
                 onChange?(entry.action, .sending)
-                let state = await send(entry.action, client: client)
+                let state = await send(entry.action, keyRound: entry.keyRound ?? 0, client: client)
                 report(entry.action, state)
                 if case .failed(_, true) = state {
                     scheduleRetry(after: entry.attempts)
@@ -116,10 +120,11 @@ final class SupervisorActionCenter {
         }
     }
 
-    private func send(_ action: SupervisorDeviceAction, client: DaemonClient) async -> SupervisorActionState {
+    private func send(_ action: SupervisorDeviceAction, keyRound: Int, client: DaemonClient) async -> SupervisorActionState {
         switch action.kind {
         case .card, .items:
-            return await client.actOnCard(action)
+            let deduplicated = await cardActGuards(client)
+            return await client.actOnCard(action, keyRound: keyRound, deduplicated: deduplicated)
         case let .chat(text):
             // The shared Supervisor conversation's queue: the same
             // conversation as typed text, and the action id as the turn id,
@@ -133,6 +138,17 @@ final class SupervisorActionCenter {
                 return SupervisorActionResult.transportFailure(DaemonClient.connectionProblem(error))
             }
         }
+    }
+
+    /// Unknown (not read yet, hub unreachable) counts as no: then only a
+    /// failure that proves nothing was sent is retried automatically.
+    private func cardActGuards(_ client: DaemonClient) async -> Bool {
+        let pairing = client.pairingID
+        if let known = guardsByPairing[pairing] { return known }
+        guard let read = await client.cardActGuards() else { return false }
+        guardsByPairing[pairing] = read
+        defaults.set(guardsByPairing, forKey: "supervisor.cardActGuards")
+        return read
     }
 
     /// The hub's turn ids are `[A-Za-z0-9_-]{8,128}`.
