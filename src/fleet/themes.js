@@ -592,7 +592,7 @@ export async function syncThemesToPaseoLabels(supervisor, { project = null, dryR
       sampleSessionTitle: item.sampleSessionTitle ? clampText(item.sampleSessionTitle, 120) : null
     }));
   } else {
-    const hierarchy = await buildFleetHierarchy(supervisor, { project, includeArchived: false, limit: 50, factory });
+    const hierarchy = await buildFleetHierarchy(supervisor, { project, includeArchived: false, limit: 50, refresh: true, factory });
     const workspaceVotes = new Map();
 
     for (const prj of hierarchy.projects) {

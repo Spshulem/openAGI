@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { buildFleetHierarchy } from "../src/fleet/themes.js";
+import { buildFleetHierarchy, syncThemesToPaseoLabels } from "../src/fleet/themes.js";
 import { executeSafePrMerge } from "../src/fleet/intent-resolver.js";
 import { defaultPreferences, normalizePreferences, applyPreferencePatch } from "../src/fleet/preferences.js";
 import { reviewQuestions } from "../src/fleet/review.js";
@@ -147,6 +147,61 @@ test("Phase A.1: buildFleetHierarchy uses cached threads without blocking on liv
   const activeHierarchy = await buildFleetHierarchy(supervisor, { limit: 40, includeArchived: false, factory: slowFactory });
   assert.equal(liveRpcCalls, beforeWarmCalls, "warm active workspace inventory must not trigger another live RPC");
   assert.equal(activeHierarchy.projects.some((p) => p.name === "archived-only-repo"), false, "archived-scope cache must never leak into active hierarchy");
+
+  // syncThemesToPaseoLabels must refresh live Paseo workspace labels even when the active cache is warm
+  let syncRefreshCalls = 0;
+  const labelSupervisor = {
+    config: { paseo: { enabled: true } },
+    knownThreads: new Map([
+      ["paseo:srv_1.a1", {
+        key: "paseo:srv_1.a1",
+        kind: "paseo",
+        serverId: "srv_1",
+        agentId: "a1",
+        title: "Staging QA verification",
+        workspace: "BuildBetter",
+        repo: "buildbetter-app/buildbetter",
+        cwd: "/home/dev/buildbetter",
+        agentStatus: "running",
+        state: "running",
+        meta: { paseoWorkspaceId: "wks_1234abcd", paseoLabels: [] },
+        lastActivityAt: "2026-11-30T00:00:00.000Z"
+      }]
+    ]),
+    lastThreads: new Map(),
+    _cachedWorkspaceInventoryByScope: {
+      active: { at: Date.now(), emptyWorkspaces: [], hostLabels: [] }
+    },
+    getState: () => ({ cards: [], snapshot: { threads: [] } }),
+    store: { organization: () => ({ projects: [], threadAssignments: {} }) },
+    noteSourceError: () => {}
+  };
+  const liveLabelFactory = () => ({
+    connect: async () => { syncRefreshCalls += 1; },
+    close: async () => {},
+    listHosts: async () => ({ hosts: [{ serverId: "srv_1", label: "buildbot3", isLocal: true }] }),
+    listWorkspaces: async () => ({
+      workspaces: [{
+        id: "wks_1234abcd",
+        name: "BuildBetter",
+        cwd: "/home/dev/buildbetter",
+        labels: [{ name: "BuildBetter / QA" }]
+      }]
+    }),
+    listAgents: async () => ({
+      agents: [{
+        id: "a1",
+        title: "Staging QA verification",
+        cwd: "/home/dev/buildbetter",
+        workspaceId: "wks_1234abcd",
+        status: "running",
+        updatedAt: "2026-11-30T00:10:00.000Z"
+      }]
+    })
+  });
+  const labelPlan = await syncThemesToPaseoLabels(labelSupervisor, { dryRun: true, factory: liveLabelFactory });
+  assert.ok(syncRefreshCalls >= 1, "syncThemesToPaseoLabels must perform a live refresh before planning label updates");
+  assert.equal(labelPlan.plannedCount, 0, "workspace that already received a live Paseo label must not be planned for re-labelling");
 });
 
 test("Phase A.2: opt-in allowAdminMergeOnOwnerApproval lets Merge waive REVIEW_REQUIRED after strict preflight while keeping default safe", async () => {
