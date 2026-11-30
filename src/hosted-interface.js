@@ -26,7 +26,7 @@ import { getStartedUi } from "./get-started-ui.js";
 import { VocaleoClient } from "./integrations/vocaleo.js";
 import { createVocaleoRoute } from "./vocaleo-routes.js";
 import { vocaleoUi } from "./vocaleo-ui.js";
-import { createFleetRoute } from "./fleet/routes.js";
+import { createFleetRoute, resolveFleetRequestActor } from "./fleet/routes.js";
 import { createFleetCapability } from "./fleet/remote.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
@@ -3716,7 +3716,20 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           || /^\/fleet\/api\/cards\/[^/]+\/act$/.test(pathname)
         );
         const bodyLimit = acceptsImages ? MAX_IMAGE_MESSAGE_BODY : 32 * 1024;
-        const result = await fleetRoute(method, pathname, url, () => readJsonLimited(req, bodyLimit));
+        const authToken = getAuthToken();
+        const hasQueryToken = Boolean(url.searchParams.get("token"));
+        const cookieAuthenticated = Boolean(
+          authToken
+          && req.headers.cookie
+          && checkAuth({ headers: { cookie: req.headers.cookie } }, new URL("/", url), authToken).ok
+        );
+        const fleetActor = resolveFleetRequestActor(req, {
+          cookieAuthenticated,
+          hasQueryToken,
+          requestNodeId,
+          authEnabled: Boolean(authToken)
+        });
+        const result = await fleetRoute(method, pathname, url, () => readJsonLimited(req, bodyLimit), { actor: fleetActor });
         return sendJson(res, result.status, result.body);
       }
       if (pathname.startsWith("/integrations/vocaleo/")) {

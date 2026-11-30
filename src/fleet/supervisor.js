@@ -5299,7 +5299,7 @@ export class FleetSupervisor {
     return { checked: open.length, closed };
   }
 
-  updatePreferences(patch = {}) {
+  updatePreferences(patch = {}, { by = "owner" } = {}) {
     const prev = this.store.preferences();
     const next = applyPreferencePatch(prev, patch, { now: this.now() });
     this.store.savePreferences(next);
@@ -5316,13 +5316,14 @@ export class FleetSupervisor {
         }
       }
     }
+    const actor = String(by ?? "").trim().replace(/[\r\n\t]+/g, " ").slice(0, 80) || "unknown";
     this.store.recordAction({
       kind: "preference",
-      playbook: "owner-preference",
+      playbook: actor === "owner" ? "owner-preference" : "client-preference",
       threadKey: null,
       status: "done",
-      by: "owner",
-      reason: clampText(`owner updated preferences: ${patch?.choice || JSON.stringify(Object.keys(patch ?? {}))}`, 200)
+      by: actor,
+      reason: clampText(`${actor} updated preferences: ${patch?.choice || JSON.stringify(Object.keys(patch ?? {}))}`, 200)
     });
     this.emitFleet("preferences-updated");
     return this.getState().preferences;
@@ -5510,7 +5511,7 @@ export class FleetSupervisor {
     return { ...result, ...(delivery ? { delivery } : {}), ...(outcome ? { outcome } : {}) };
   }
 
-  async _actCard(cardId, { op = "primary", value = null, confirmed = false, clarification = null, instructions = null, images = null, deadlineAt = null, items = null, skip = null } = {}) {
+  async _actCard(cardId, { op = "primary", value = null, confirmed = false, clarification = null, instructions = null, images = null, deadlineAt = null, items = null, skip = null, actor = null } = {}) {
     const id = String(cardId ?? "").trim();
     if (!id) return null;
 
@@ -5518,7 +5519,7 @@ export class FleetSupervisor {
       const preferences = this.updatePreferences({
         vetoActionId: typeof value === "string" && value.startsWith("auto_") ? value : null,
         vetoSlice: typeof value === "string" && !value.startsWith("auto_") ? value : (id.startsWith("pref:slice:") ? id.slice("pref:slice:".length) : null)
-      });
+      }, { by: actor || "owner" });
       return { ok: true, kind: "veto", status: "reverted", detail: "Reverted automatic slice back to manual confirmation.", preferences };
     }
 
@@ -5532,7 +5533,7 @@ export class FleetSupervisor {
         : (isDefer
             ? `keep:${id}`
             : (actionObj?.value ?? (normOp === "secondary" ? `keep:${id}` : id.replace(/^pref:/, ""))));
-      const preferences = this.updatePreferences({ choice });
+      const preferences = this.updatePreferences({ choice }, { by: actor || "owner" });
       return { ok: true, kind: "preference", status: "updated", detail: choice.startsWith("keep:") ? "Kept current default." : "Updated Supervisor preference.", preferences };
     }
 

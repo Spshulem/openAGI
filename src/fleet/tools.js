@@ -7,6 +7,7 @@
 // supervisor's own delivery (typed into the app on a computer-use Mac).
 
 import crypto from "node:crypto";
+import { isOwnerPrincipal } from "../owner-authority.js";
 import { SUPERVISOR_PREFIX, threadHealth } from "./classify.js";
 import { normalizeBatchCardsInput, selectBatchTargetCards } from "./coordinator.js";
 import { ACTIVE_WORK_TOOL_NAMES, registerActiveWorkTools } from "./active-work.js";
@@ -65,6 +66,14 @@ const activityMs = (row) => Date.parse(row?.lastActivityAt ?? "") || 0;
 const SUPERVISOR_STAMP_SKEW_MS = 5_000;
 const SUPERVISOR_DELIVERY_WINDOW_MS = 2 * 60_000;
 const SUPERVISOR_WROTE = new Set(["sent", "unknown", "started", "owner-answer"]);
+
+function resolveFleetToolActor(context) {
+  if (isOwnerPrincipal(context?.__owner)) return "owner";
+  const sessionSlug = typeof context?.sessionId === "string"
+    ? context.sessionId.trim().replace(/[^A-Za-z0-9._:@/-]+/g, "_").slice(0, 64)
+    : "";
+  return sessionSlug ? `session:${sessionSlug}` : "agent";
+}
 
 function readState(supervisor) {
   try {
@@ -387,7 +396,8 @@ export function registerFleetTools(registry, supervisor) {
         op: args.op,
         value: args.value ?? null,
         clarification: args.clarification ?? null,
-        instructions: args.instructions ?? null
+        instructions: args.instructions ?? null,
+        actor: resolveFleetToolActor(context)
       });
       if (!outcome) throw new Error("That decision card is no longer open.");
       if (outcome.ok === false) {
@@ -423,7 +433,7 @@ export function registerFleetTools(registry, supervisor) {
     summarize: (args) => `Update Supervisor preferences (${args.summaryLabel})`,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
-      const preferences = await supervisor.updatePreferences(args.patch);
+      const preferences = await supervisor.updatePreferences(args.patch, { by: resolveFleetToolActor(context) });
       return { status: "updated", preferences };
     } });
   if (typeof supervisor.getPortfolio === "function") registry.register({ name: "fleet_portfolio", source: SOURCE, sideEffects: false, untrustedOutput: true,
@@ -547,6 +557,7 @@ export function registerFleetTools(registry, supervisor) {
     summarize: (args) => args.summaryLabel,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
+      const actor = resolveFleetToolActor(context);
       if (Array.isArray(args?.pinnedTargets)) {
         const results = [];
         let succeeded = 0;
@@ -554,7 +565,8 @@ export function registerFleetTools(registry, supervisor) {
         for (const target of args.pinnedTargets) {
           const outcome = await supervisor.actCard(target.cardId, {
             op: target.op,
-            ...(target.value != null ? { value: target.value } : {})
+            ...(target.value != null ? { value: target.value } : {}),
+            actor
           });
           const itemOk = Boolean(outcome && outcome.ok !== false);
           if (itemOk) succeeded += 1;
@@ -585,7 +597,8 @@ export function registerFleetTools(registry, supervisor) {
         op: args.op,
         filter: args.filter ?? null,
         cardIds: args.cardIds ?? null,
-        value: args.value ?? null
+        value: args.value ?? null,
+        actor
       });
     } });
   if (typeof supervisor.getHierarchy === "function") registry.register({ name: "fleet_hierarchy", source: SOURCE, sideEffects: false, untrustedOutput: true,

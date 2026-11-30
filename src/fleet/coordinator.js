@@ -1883,6 +1883,7 @@ export async function batchActCards(supervisor, {
   cardIds = null,
   value = null,
   deadlineAt = null,
+  actor = null,
   maxCards = 25
 } = {}) {
   const openCards = Array.isArray(supervisor?.getState?.()?.cards) ? supervisor.getState().cards : [];
@@ -1907,6 +1908,7 @@ export async function batchActCards(supervisor, {
     const outcome = await supervisor.actCard(card.id, {
       op: cardOp,
       ...(value != null ? { value } : {}),
+      ...(actor ? { actor } : {}),
       deadlineAt
     });
     const itemOk = Boolean(outcome && outcome.ok !== false);

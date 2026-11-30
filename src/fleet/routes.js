@@ -59,6 +59,50 @@ function pathThreadKey(segment) {
 
 const ok = (body) => ({ status: 200, body });
 
+function sanitizeActorSegment(raw, maxLen = 64) {
+  const clean = String(raw ?? "")
+    .trim()
+    .replace(/[^A-Za-z0-9._:@/-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return clean ? clean.slice(0, maxLen) : null;
+}
+
+// Resolve who initiated an HTTP /fleet/api/* request from server-verified auth
+// context and client headers. Never labels a bearer-token / CLI / script /
+// paired-node call as "owner" — "owner" is reserved exclusively for the
+// owner's own cookie-authenticated browser UI (or same-origin no-auth loopback
+// UI without client/node/agent headers).
+export function resolveFleetRequestActor(req, { cookieAuthenticated = false, hasQueryToken = false, requestNodeId = null, authEnabled = true } = {}) {
+  const headers = req?.headers ?? {};
+  const agentId = sanitizeActorSegment(headers["x-openagi-agent-id"]);
+  if (agentId) return `agent:${agentId}`;
+  const sessionId = sanitizeActorSegment(headers["x-openagi-session"]);
+  if (sessionId) return `session:${sessionId}`;
+
+  const nodeId = sanitizeActorSegment(requestNodeId ?? headers["x-openagi-node-id"]);
+  if (nodeId) return `node:${nodeId}`;
+
+  const clientHeader = sanitizeActorSegment(headers["x-openagi-client"]);
+  if (clientHeader) return `client:${clientHeader}`;
+
+  const hasBearer = typeof headers.authorization === "string" && /^\s*Bearer\s+\S/i.test(headers.authorization);
+  const hasTokenAuth = hasBearer || Boolean(hasQueryToken);
+  const sameOriginBrowser = Boolean(
+    (typeof headers.origin === "string" && headers.origin.trim())
+    || String(headers["sec-fetch-site"] ?? "").toLowerCase() === "same-origin"
+  );
+  if (authEnabled) {
+    if (cookieAuthenticated && !hasTokenAuth) return "owner";
+  } else if (sameOriginBrowser && !hasTokenAuth) {
+    return "owner";
+  }
+
+  const uaRaw = typeof headers["user-agent"] === "string" ? headers["user-agent"].trim() : "";
+  const uaFirst = sanitizeActorSegment(uaRaw.split(/\s+/)[0] ?? "", 48);
+  if (uaFirst) return `client:${uaFirst}`;
+  return hasTokenAuth ? "api-token" : "api-client";
+}
+
 // Something threw inside a fleet route. The daemon log gets the whole
 // error, redacted, with its stack, under one event name (fleet.route_error)
 // and a ref; the reply gets that ref, the error's class and whether anything
@@ -187,7 +231,9 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
 
   // deadlineAt: when a remote caller stops waiting (ms, this clock); app
   // sends end before it. remote: the request came through the node broker.
-  return async function fleetRoute(method, pathname, url, readBody, { deadlineAt = null, remote = false } = {}) {
+  // actor: server-verified initiator label ("owner", "node:<id>", "session:<id>", "client:<name>", "api-token").
+  return async function fleetRoute(method, pathname, url, readBody, { deadlineAt = null, remote = false, actor = null } = {}) {
+    const resolvedActor = actor || (remote ? "remote-node" : "api-client");
     const sendOptions = { deadlineAt };
     if (!pathname.startsWith(PREFIX)) return null;
     if (!supervisor) return fail(503, "Fleet supervisor is not available.");
@@ -682,7 +728,7 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         const value = typeof body.value === "string" ? body.value.trim() : null;
         if (value && value.length > REPLY_MAX) return fail(400, "Option value is too long.");
         try {
-          const result = await supervisor.batchActCards({ op, filter, cardIds, value, ...sendOptions });
+          const result = await supervisor.batchActCards({ op, filter, cardIds, value, ...sendOptions, actor: resolvedActor });
           return ok({ result, state: state() });
         } catch (err) {
           return fail(400, String(err?.message ?? "Batch card action failed.").slice(0, 220));
@@ -695,7 +741,7 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         }
         const body = await readObject(readBody);
         if (!body) return fail(400, "Send a JSON object of preference updates.");
-        const preferences = await supervisor.updatePreferences(body);
+        const preferences = await supervisor.updatePreferences(body, { by: resolvedActor });
         return ok({ preferences, state: state() });
       }
       if (parts.length === 1 && parts[0] === "route") {
@@ -770,7 +816,8 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
             // and keeps the key too.
             ...(expected ? { expected } : {}),
             ...(typeof body.idempotencyKey === "string" ? { idempotencyKey: body.idempotencyKey } : {}),
-            ...sendOptions
+            ...sendOptions,
+            actor: resolvedActor
           });
           if (outcome?.kind === "stale") {
             return fail(409, outcome.detail ?? "This decision changed or was already answered. Nothing was sent.",
