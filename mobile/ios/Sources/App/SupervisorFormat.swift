@@ -247,8 +247,10 @@ enum SupervisorFormat {
 
     static func deliveryNote(_ delivery: FleetDelivery?, fallback: String) -> Note {
         // Held behind a permission prompt: the hub keeps it and sends it by
-        // itself once the prompt is answered. Not a failure.
-        if delivery?.permissionRequired == true {
+        // itself once the prompt is answered. Not a failure, but only when
+        // the hub did queue it: blocked (it could not), failed or refused is
+        // still a failure, and the owner's text must not be cleared.
+        if delivery?.permissionRequired == true, !["blocked", "failed"].contains(delivery?.status ?? ""), delivery?.outcome != "refused" {
             return Note(text: "Held: waiting on a permission prompt in the agent's chat. It goes out by itself once that is answered.", isAlert: false)
         }
         if let note = outcomeNote(delivery?.outcome, detail: delivery?.detail) { return note }

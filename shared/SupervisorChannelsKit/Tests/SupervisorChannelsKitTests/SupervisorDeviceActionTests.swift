@@ -269,6 +269,15 @@ final class SupervisorDeviceActionTests: XCTestCase {
         let partial = try JSONDecoder().decode(SupervisorCatchUp.self, from: Data(unread.utf8))
         XCTAssertEqual(partial.actionsUnavailable, true)
         XCTAssertEqual(partial.outcomesUnavailable, true)
+        // Unreadable history with nothing else to report is still shown.
+        var onlyUnavailable = partial
+        onlyUnavailable.outcomes = []
+        onlyUnavailable.actions = []
+        onlyUnavailable.decisions = []
+        XCTAssertFalse(onlyUnavailable.isEmpty)
+        onlyUnavailable.outcomesUnavailable = nil
+        onlyUnavailable.actionsUnavailable = nil
+        XCTAssertTrue(onlyUnavailable.isEmpty)
         XCTAssertFalse(catchUp.isEmpty)
     }
 }

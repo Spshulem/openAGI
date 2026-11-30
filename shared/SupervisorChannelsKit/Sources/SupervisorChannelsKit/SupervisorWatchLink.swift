@@ -245,7 +245,11 @@ public struct SupervisorCatchUp: Codable, Equatable, Sendable, Identifiable {
     public var actionsUnavailable: Bool?
     public var seenToken: SeenToken
 
-    public var isEmpty: Bool { outcomes.isEmpty && actions.isEmpty && decisions.isEmpty }
+    /// Nothing to show. A catch-up that could not read finished work or what
+    /// the Supervisor did is not empty: saying so is the news.
+    public var isEmpty: Bool {
+        outcomes.isEmpty && actions.isEmpty && decisions.isEmpty && outcomesUnavailable != true && actionsUnavailable != true
+    }
 }
 
 extension JSONEncoder {
