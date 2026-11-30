@@ -4504,11 +4504,28 @@ export class FleetSupervisor {
     const byKey = new Map(snapThreads.filter((t) => t?.key).map((t) => [t.key, t]));
     const discovered = this.lastThreads?.size ? this.lastThreads : this.knownThreads;
     if (discovered instanceof Map) {
+      const newerIso = (a, b) => {
+        const am = Date.parse(String(a ?? ""));
+        const bm = Date.parse(String(b ?? ""));
+        if (Number.isFinite(am) && Number.isFinite(bm)) return bm > am ? b : a;
+        return Number.isFinite(bm) ? b : (a ?? null);
+      };
       for (const [key, t] of discovered.entries()) {
         if (!key || byKey.has(key) || t?.archived || t?.excluded) continue;
         const cachedRow = this.knownRows?.get?.(key) ?? null;
         if (cachedRow && !cachedRow.excluded) {
-          byKey.set(key, cachedRow);
+          const mergedOwnerAt = newerIso(cachedRow.lastOwnerAt ?? cachedRow.lastUserAt ?? null, t.lastOwnerAt ?? t.lastUserAt ?? null);
+          const mergedAgentAt = newerIso(cachedRow.lastAgentAt ?? null, t.lastAgentAt ?? null);
+          const mergedActivityAt = newerIso(cachedRow.lastActivityAt ?? null, t.lastActivityAt ?? t.lastAgentAt ?? null);
+          byKey.set(key, {
+            ...cachedRow,
+            ...(t.agentStatus === "running" ? { state: "running" } : {}),
+            lastActivityAt: mergedActivityAt,
+            lastAgentAt: mergedAgentAt,
+            lastOwnerAt: mergedOwnerAt,
+            lastUserAt: mergedOwnerAt,
+            ...(mergedAgentAt && mergedAgentAt !== cachedRow.lastAgentAt && t.lastAgentText ? { lastAgentText: t.lastAgentText } : {})
+          });
           continue;
         }
         const derivedState = t.agentStatus === "running"

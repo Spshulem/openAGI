@@ -727,4 +727,26 @@ test("Phase B.6: remote fleet_status sync fallback, exclude informational comple
   assert.equal(r5Proj.counts.orphanedNeedsHuman, 0, "dismissed thread must not be reported orphaned");
   assert.equal(r5Proj.counts.stalled, 1, "stopped session must count as stalled");
   assert.equal(r5Portfolio.totals.stalled, 1);
+
+  // 8. Deferred cached row merges fresh owner/agent timestamps from lastThreads so a newer direct
+  //    owner reply clears orphan status while keeping cached classification for unchanged rows.
+  sup3.knownRows.set("paseo:s1.replied-deferred", {
+    key: "paseo:s1.replied-deferred",
+    title: "Deferred ask now answered directly",
+    repo: "buildbetter-app/bb-recorder",
+    state: "needs-human",
+    lastAgentAt: new Date(clock - 2 * 3_600_000).toISOString(),
+    lastOwnerAt: new Date(clock - 3 * 3_600_000).toISOString()
+  });
+  sup3.lastThreads.set("paseo:s1.replied-deferred", {
+    key: "paseo:s1.replied-deferred",
+    repo: "buildbetter-app/bb-recorder",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 2 * 3_600_000).toISOString(),
+    lastUserAt: new Date(clock - 30 * 60_000).toISOString()
+  });
+  const pAfterDirectReply = sup3.getPortfolio({ project: "bb-recorder" });
+  const recAfterDirectReply = pAfterDirectReply.projects.find((p) => p.id === "bb-recorder");
+  assert.equal(recAfterDirectReply?.counts?.waitingCi, 1, "cached waiting-ci classification stays intact");
+  assert.equal(recAfterDirectReply?.counts?.orphanedNeedsHuman, 0, "newer direct owner reply in lastThreads clears orphan flag on deferred cached row");
 });
