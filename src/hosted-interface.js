@@ -3723,13 +3723,26 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           && req.headers.cookie
           && checkAuth({ headers: { cookie: req.headers.cookie } }, new URL("/", url), authToken).ok
         );
+        const ownerTokenAuthenticated = Boolean(
+          authToken
+          && scopedBearer
+          && checkAuth({ headers: { authorization: req.headers.authorization } }, new URL("/", url), authToken).ok
+        );
+        const ownerProxyAuthenticated = Boolean(ownerProxyRoute && requestNodeId);
+        const mobileOwnerAuthenticated = Boolean(mobileNodeRoute && nodeScopedAuth && requestNodeId);
         const fleetActor = resolveFleetRequestActor(req, {
           cookieAuthenticated,
+          ownerTokenAuthenticated,
+          mobileOwnerAuthenticated,
+          ownerProxyAuthenticated,
           hasQueryToken,
           requestNodeId,
           authEnabled: Boolean(authToken)
         });
-        const result = await fleetRoute(method, pathname, url, () => readJsonLimited(req, bodyLimit), { actor: fleetActor });
+        const result = await fleetRoute(method, pathname, url, () => readJsonLimited(req, bodyLimit), {
+          actor: fleetActor.by,
+          actorVia: fleetActor.via
+        });
         return sendJson(res, result.status, result.body);
       }
       if (pathname.startsWith("/integrations/vocaleo/")) {

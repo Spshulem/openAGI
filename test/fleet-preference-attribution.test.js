@@ -12,6 +12,7 @@ import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { resolveFleetRequestActor } from "../src/fleet/routes.js";
 import { createFleetCapability } from "../src/fleet/remote.js";
 import { registerFleetTools } from "../src/fleet/tools.js";
+import { ownAction, buildCatchUp } from "../src/fleet/catch-up.js";
 import { ToolRegistry } from "../src/tool-registry.js";
 import { PendingActionStore } from "../src/pending-actions.js";
 import { ownerPrincipal } from "../src/owner-authority.js";
@@ -19,80 +20,130 @@ import { MOBILE_PLATFORM } from "../src/mobile-node.js";
 
 const AUTH_TOKEN = "test-owner-token-secret";
 
-test("resolveFleetRequestActor attributes bearer/agent/node/client calls accurately and reserves 'owner' for owner UI", () => {
-  // Agent token with explicit session / agent / client headers
-  assert.equal(
+test("resolveFleetRequestActor recognizes owner UI, mobile/owner-proxy, and native Mac/iOS apps while rejecting plain bearer curls and spoofed headers", () => {
+  // Explicit agent / session headers are never owner, even alongside owner token + Mac client header
+  assert.deepEqual(
     resolveFleetRequestActor(
-      { headers: { authorization: `Bearer ${AUTH_TOKEN}`, "x-openagi-agent-id": "1fd40334" } },
-      { authEnabled: true }
+      { headers: { authorization: `Bearer ${AUTH_TOKEN}`, "x-openagi-agent-id": "1fd40334", "x-openagi-client": "openagi-mac" } },
+      { ownerTokenAuthenticated: true, authEnabled: true }
     ),
-    "agent:1fd40334"
+    { by: "agent:1fd40334", via: null }
   );
-  assert.equal(
+  assert.deepEqual(
     resolveFleetRequestActor(
-      { headers: { authorization: `Bearer ${AUTH_TOKEN}`, "x-openagi-session": "sess-99" } },
-      { authEnabled: true }
+      { headers: { authorization: `Bearer ${AUTH_TOKEN}`, "x-openagi-session": "sess-99", "x-openagi-client": "openagi-mac" } },
+      { ownerTokenAuthenticated: true, authEnabled: true }
     ),
-    "session:sess-99"
+    { by: "session:sess-99", via: null }
   );
-  // Spoofing X-OpenAGI-Client: owner can never become bare "owner"
-  assert.equal(
+
+  // Authenticated mobile-owner or owner-proxy node -> owner with device in via
+  assert.deepEqual(
+    resolveFleetRequestActor(
+      { headers: { authorization: "Bearer mobile-tok", "x-openagi-node-id": "nd_phone_1", "x-openagi-client": "openagi-ios" } },
+      { mobileOwnerAuthenticated: true, requestNodeId: "nd_phone_1", authEnabled: true }
+    ),
+    { by: "owner", via: "node:nd_phone_1" }
+  );
+  assert.deepEqual(
+    resolveFleetRequestActor(
+      { headers: { authorization: "Bearer proxy-tok", "x-openagi-node-id": "nd_proxy_1" } },
+      { ownerProxyAuthenticated: true, requestNodeId: "nd_proxy_1", authEnabled: true }
+    ),
+    { by: "owner", via: "node:nd_proxy_1" }
+  );
+
+  // Spoofing X-OpenAGI-Node-ID with the owner bearer token (not mobile/owner-proxy authenticated) is NOT owner
+  assert.deepEqual(
+    resolveFleetRequestActor(
+      { headers: { authorization: `Bearer ${AUTH_TOKEN}`, "x-openagi-node-id": "nd_phone_1" } },
+      { ownerTokenAuthenticated: true, requestNodeId: "nd_phone_1", authEnabled: true }
+    ),
+    { by: "node:nd_phone_1", via: null }
+  );
+
+  // Native Mac and iOS app client headers are accepted ONLY alongside a verified owner bearer token
+  assert.deepEqual(
+    resolveFleetRequestActor(
+      { headers: { authorization: `Bearer ${AUTH_TOKEN}`, "x-openagi-client": "openagi-mac" } },
+      { ownerTokenAuthenticated: true, authEnabled: true }
+    ),
+    { by: "owner", via: "client:openagi-mac" }
+  );
+  assert.deepEqual(
+    resolveFleetRequestActor(
+      { headers: { authorization: `Bearer ${AUTH_TOKEN}`, "x-openagi-client": "openagi-ios" } },
+      { ownerTokenAuthenticated: true, authEnabled: true }
+    ),
+    { by: "owner", via: "client:openagi-ios" }
+  );
+  assert.deepEqual(
+    resolveFleetRequestActor(
+      { headers: { "x-openagi-client": "openagi-mac" } },
+      { ownerTokenAuthenticated: false, authEnabled: true }
+    ),
+    { by: "client:openagi-mac", via: null }
+  );
+  assert.deepEqual(
+    resolveFleetRequestActor(
+      { headers: { authorization: `Bearer ${AUTH_TOKEN}`, "x-openagi-client": "openagi-mac" } },
+      { ownerTokenAuthenticated: true, hasQueryToken: true, authEnabled: true }
+    ),
+    { by: "client:openagi-mac", via: null }
+  );
+
+  // Spoofing X-OpenAGI-Client: owner is never bare "owner"
+  assert.deepEqual(
     resolveFleetRequestActor(
       { headers: { authorization: `Bearer ${AUTH_TOKEN}`, "x-openagi-client": "owner" } },
-      { authEnabled: true }
+      { ownerTokenAuthenticated: true, authEnabled: true }
     ),
-    "client:owner"
+    { by: "client:owner", via: null }
   );
-  // Node ID header records node:<id>
-  assert.equal(
+
+  // Plain bearer-token curl / script with no native app header (even with spoofed Origin) is NEVER owner
+  assert.deepEqual(
     resolveFleetRequestActor(
-      { headers: { authorization: "Bearer mobile-tok", "x-openagi-node-id": "nd_phone_1" } },
-      { requestNodeId: "nd_phone_1", authEnabled: true }
+      { headers: { authorization: `Bearer ${AUTH_TOKEN}`, origin: "http://127.0.0.1:43210", "user-agent": "curl/8.5.0" } },
+      { ownerTokenAuthenticated: true, cookieAuthenticated: false, authEnabled: true }
     ),
-    "node:nd_phone_1"
+    { by: "client:curl/8.5.0", via: null }
   );
-  // Bare Bearer token with User-Agent (even with spoofed Origin) is NEVER "owner"
-  assert.equal(
-    resolveFleetRequestActor(
-      { headers: { authorization: `Bearer ${AUTH_TOKEN}`, origin: "http://127.0.0.1:43210", "user-agent": "Python-urllib/3.12" } },
-      { cookieAuthenticated: false, authEnabled: true }
-    ),
-    "client:Python-urllib/3.12"
-  );
-  // Bare Bearer token with no User-Agent falls back to "api-token"
-  assert.equal(
+  assert.deepEqual(
     resolveFleetRequestActor(
       { headers: { authorization: `Bearer ${AUTH_TOKEN}` } },
-      { cookieAuthenticated: false, authEnabled: true }
+      { ownerTokenAuthenticated: true, cookieAuthenticated: false, authEnabled: true }
     ),
-    "api-token"
+    { by: "api-token", via: null }
   );
-  // Cookie-authenticated browser UI with no Bearer/node/agent header IS "owner"
-  assert.equal(
+
+  // Cookie-authenticated browser UI with no bearer/query token IS owner
+  assert.deepEqual(
     resolveFleetRequestActor(
       { headers: { cookie: `openagi_token=${AUTH_TOKEN}`, "user-agent": "Mozilla/5.0" } },
       { cookieAuthenticated: true, authEnabled: true }
     ),
-    "owner"
+    { by: "owner", via: "ui" }
   );
-  // Unauthenticated loopback browser UI (same-origin) IS "owner", while local curl is NOT
-  assert.equal(
+
+  // Unauthenticated loopback browser UI (same-origin) IS owner, while local curl is NOT
+  assert.deepEqual(
     resolveFleetRequestActor(
       { headers: { origin: "http://127.0.0.1:43210", "user-agent": "Mozilla/5.0" } },
       { authEnabled: false }
     ),
-    "owner"
+    { by: "owner", via: "ui" }
   );
-  assert.equal(
+  assert.deepEqual(
     resolveFleetRequestActor(
       { headers: { "user-agent": "curl/8.5.0" } },
       { authEnabled: false }
     ),
-    "client:curl/8.5.0"
+    { by: "client:curl/8.5.0", via: null }
   );
 });
 
-test("HTTP POST /fleet/api/preferences never labels an agent bearer-token write as 'owner' and attributes owner UI / node / session accurately", async (t) => {
+test("HTTP preference & card acts attribute phone owner-proxy, Mac app, cookie UI, and agent curls accurately without breaking catch-up or activity labels", async (t) => {
   const savedDataDir = process.env.OPENAGI_DATA_DIR;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-pref-attr-"));
   process.env.OPENAGI_DATA_DIR = dir;
@@ -122,24 +173,29 @@ test("HTTP POST /fleet/api/preferences never labels an agent bearer-token write 
     const actions = runtime.fleetSupervisor.store.state.actions ?? [];
     return [...actions].reverse().find((a) => a.kind === "preference");
   };
+  const activityFor = (actionId) => {
+    const events = runtime.fleetSupervisor.getState().activityEvents ?? [];
+    return events.find((e) => e.id === `act:${actionId}`) ?? null;
+  };
 
-  // 1. Agent/script using owner bearer token (even trying to pass by:"owner" in body) is NOT labelled "owner"
-  const resAgent = await fetch(`${base}/fleet/api/preferences`, {
+  // 1. Agent curl using owner bearer token (even trying to pass by:"owner" in body) is NOT labelled "owner"
+  const resAgentCurl = await fetch(`${base}/fleet/api/preferences`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${AUTH_TOKEN}`,
       "content-type": "application/json",
-      "user-agent": "Python-urllib/3.12"
+      "user-agent": "curl/8.5.0"
     },
     body: JSON.stringify({ cadence: "balanced", by: "owner" })
   });
-  assert.equal(resAgent.status, 200);
-  const act1 = latestPrefAction();
-  assert.notEqual(act1.by, "owner", "bearer-token agent write must not be labelled owner");
-  assert.equal(act1.by, "client:Python-urllib/3.12");
-  assert.equal(act1.playbook, "client-preference");
+  assert.equal(resAgentCurl.status, 200);
+  const actCurl = latestPrefAction();
+  assert.notEqual(actCurl.by, "owner", "bearer-token curl write must not be labelled owner");
+  assert.equal(actCurl.by, "client:curl/8.5.0");
+  assert.equal(actCurl.playbook, "client-preference");
+  assert.equal(activityFor(actCurl.id)?.actor, "client:curl/8.5.0");
 
-  // 2. Agent sending X-OpenAGI-Session records session:<id>
+  // 2. Agent sending X-OpenAGI-Session records session:<id> (even with owner token)
   const resSession = await fetch(`${base}/fleet/api/preferences`, {
     method: "POST",
     headers: {
@@ -150,42 +206,99 @@ test("HTTP POST /fleet/api/preferences never labels an agent bearer-token write 
     body: JSON.stringify({ cadence: "detailed" })
   });
   assert.equal(resSession.status, 200);
-  const act2 = latestPrefAction();
-  assert.equal(act2.by, "session:antigravity-e8b9db19");
-  assert.equal(act2.playbook, "client-preference");
+  const actSession = latestPrefAction();
+  assert.equal(actSession.by, "session:antigravity-e8b9db19");
+  assert.equal(actSession.playbook, "client-preference");
 
-  // 3. Enrolled mobile node sending X-OpenAGI-Node-ID + node token records node:<id>
-  const mobileToken = crypto.randomBytes(32).toString("base64url");
-  nodeRegistry.enroll("nd_iphone_1", mobileToken, { name: "iPhone", platform: MOBILE_PLATFORM });
-  const resNode = await fetch(`${base}/fleet/api/preferences`, {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${mobileToken}`,
-      "x-openagi-node-id": "nd_iphone_1",
-      "content-type": "application/json"
-    },
-    body: JSON.stringify({ cadence: "balanced" })
-  });
-  assert.equal(resNode.status, 200);
-  const act3 = latestPrefAction();
-  assert.equal(act3.by, "node:nd_iphone_1");
-
-  // 3b. Query-string owner token (even alongside cookie) is NOT labelled "owner"
+  // 3. Query-string owner token (even with cookie + Mac app header) is NOT labelled "owner"
   const resQueryToken = await fetch(`${base}/fleet/api/preferences?token=${encodeURIComponent(AUTH_TOKEN)}`, {
     method: "POST",
     headers: {
       cookie: `openagi_token=${AUTH_TOKEN}`,
+      "x-openagi-client": "openagi-mac",
       "content-type": "application/json",
       "user-agent": "curl/8.5.0"
     },
     body: JSON.stringify({ cadence: "balanced" })
   });
   assert.equal(resQueryToken.status, 200);
-  const act3b = latestPrefAction();
-  assert.equal(act3b.by, "client:curl/8.5.0");
-  assert.notEqual(act3b.by, "owner");
+  const actQuery = latestPrefAction();
+  assert.notEqual(actQuery.by, "owner");
 
-  // 4. Owner's browser UI authenticated via HttpOnly session cookie IS labelled "owner"
+  // 4. Mac-app header (X-OpenAGI-Client: openagi-mac) + owner bearer token -> by:"owner", via:"client:openagi-mac"
+  const resMacApp = await fetch(`${base}/fleet/api/preferences`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${AUTH_TOKEN}`,
+      "x-openagi-client": "openagi-mac",
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({ cadence: "balanced" })
+  });
+  assert.equal(resMacApp.status, 200);
+  const actMac = latestPrefAction();
+  assert.equal(actMac.by, "owner");
+  assert.equal(actMac.via, "client:openagi-mac");
+  assert.equal(actMac.playbook, "owner-preference");
+  assert.equal(activityFor(actMac.id)?.actor, "Owner");
+
+  // 5. Phone owner-proxy card act -> by:"owner", via:"node:<id>", excluded from catch-up, activity shows "Owner"
+  const proxyNodeToken = crypto.randomBytes(32).toString("base64url");
+  nodeRegistry.enroll("nd_proxy_phone", proxyNodeToken, { name: "Spencer iPhone", platform: MOBILE_PLATFORM });
+  const ownerProxyToken = nodeRegistry.grantOwnerProxyToken("nd_proxy_phone");
+  assert.ok(ownerProxyToken);
+  const resPhoneProxyCard = await fetch(`${base}/fleet/api/cards/${encodeURIComponent("pref:cadence")}/act`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${ownerProxyToken}`,
+      "x-openagi-node-id": "nd_proxy_phone",
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({ op: "preference", value: "keep:pref:cadence" })
+  });
+  assert.equal(resPhoneProxyCard.status, 200);
+  const actPhoneProxy = latestPrefAction();
+  assert.equal(actPhoneProxy.by, "owner");
+  assert.equal(actPhoneProxy.via, "node:nd_proxy_phone");
+  assert.equal(actPhoneProxy.playbook, "owner-preference");
+  assert.equal(activityFor(actPhoneProxy.id)?.actor, "Owner");
+  assert.equal(ownAction(actPhoneProxy), null, "catch-up must exclude the owner's phone acts");
+  // Even for a merge/resume-class action performed by the owner via phone proxy, catch-up excludes it
+  assert.equal(
+    ownAction({ id: "fa_phone_merge", kind: "pr-merge", playbook: "merge", status: "merged", by: actPhoneProxy.by, via: actPhoneProxy.via, at: new Date().toISOString() }),
+    null,
+    "catch-up must exclude owner phone merge acts"
+  );
+  const catchUp = buildCatchUp({
+    state: runtime.fleetSupervisor.getState(),
+    actions: [
+      actPhoneProxy,
+      { id: "fa_phone_merge", kind: "pr-merge", playbook: "merge", status: "merged", by: actPhoneProxy.by, via: actPhoneProxy.via, at: new Date().toISOString() }
+    ],
+    seen: {}
+  });
+  assert.equal(catchUp.actions.length, 0, "owner phone acts must not appear in 'since you last looked' catch-up");
+
+  // 6. Enrolled mobile node (mobile token + X-OpenAGI-Node-ID + X-OpenAGI-Client: openagi-ios) -> by:"owner", via:"node:<id>"
+  const mobileToken = crypto.randomBytes(32).toString("base64url");
+  nodeRegistry.enroll("nd_iphone_1", mobileToken, { name: "iPhone", platform: MOBILE_PLATFORM });
+  const resMobile = await fetch(`${base}/fleet/api/preferences`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${mobileToken}`,
+      "x-openagi-node-id": "nd_iphone_1",
+      "x-openagi-client": "openagi-ios",
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({ cadence: "balanced" })
+  });
+  assert.equal(resMobile.status, 200);
+  const actMobile = latestPrefAction();
+  assert.equal(actMobile.by, "owner");
+  assert.equal(actMobile.via, "node:nd_iphone_1");
+  assert.equal(activityFor(actMobile.id)?.actor, "Owner");
+
+  // 7. Owner's browser UI authenticated via HttpOnly session cookie -> by:"owner", via:"ui"
   const resOwnerCookie = await fetch(`${base}/fleet/api/preferences`, {
     method: "POST",
     headers: {
@@ -196,12 +309,14 @@ test("HTTP POST /fleet/api/preferences never labels an agent bearer-token write 
     body: JSON.stringify({ cadence: "balanced" })
   });
   assert.equal(resOwnerCookie.status, 200);
-  const act4 = latestPrefAction();
-  assert.equal(act4.by, "owner");
-  assert.equal(act4.playbook, "owner-preference");
+  const actCookie = latestPrefAction();
+  assert.equal(actCookie.by, "owner");
+  assert.equal(actCookie.via, "ui");
+  assert.equal(actCookie.playbook, "owner-preference");
+  assert.equal(activityFor(actCookie.id)?.actor, "Owner");
 
-  // 5. Preference card act via bearer token is ALSO not labelled "owner"
-  const resCard = await fetch(`${base}/fleet/api/cards/${encodeURIComponent("pref:cadence")}/act`, {
+  // 8. Non-owner automation script card act via bearer token is NOT labelled "owner"
+  const resScriptCard = await fetch(`${base}/fleet/api/cards/${encodeURIComponent("pref:cadence")}/act`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${AUTH_TOKEN}`,
@@ -210,13 +325,13 @@ test("HTTP POST /fleet/api/preferences never labels an agent bearer-token write 
     },
     body: JSON.stringify({ op: "preference", value: "keep:pref:cadence" })
   });
-  assert.equal(resCard.status, 200);
-  const act5 = latestPrefAction();
-  assert.equal(act5.by, "client:automation-script");
-  assert.notEqual(act5.by, "owner");
+  assert.equal(resScriptCard.status, 200);
+  const actScript = latestPrefAction();
+  assert.equal(actScript.by, "client:automation-script");
+  assert.notEqual(actScript.by, "owner");
 });
 
-test("fleet_preferences tool and remote fleet capability preserve acting session vs owner attribution", async (t) => {
+test("fleet_preferences, fleet_act_card, and remote fleet capability preserve owner/via vs non-owner attribution", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-pref-tool-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -236,6 +351,16 @@ test("fleet_preferences tool and remote fleet capability preserve acting session
   assert.equal(ownerRes.ok, true);
   assert.equal(latestPrefAction().by, "owner");
 
+  // Paired phone owner chat tool call -> by: "owner", via: "node:nd_iphone_1"
+  const phoneOwnerRes = await registry.invoke(
+    "fleet_preferences",
+    { cadence: "detailed" },
+    { __owner: ownerPrincipal("phone", "nd_iphone_1"), __turn: { untrusted: false, intent: "set detailed cadence", supervisorAutoApprove: true } }
+  );
+  assert.equal(phoneOwnerRes.ok, true);
+  assert.equal(latestPrefAction().by, "owner");
+  assert.equal(latestPrefAction().via, "node:nd_iphone_1");
+
   // Non-owner session tool execution -> by: "session:subagent-7" (never "owner")
   const tool = registry.tools.get("fleet_preferences");
   const prepared = tool.prepareApprovalArgs({ cadence: "detailed" });
@@ -250,8 +375,19 @@ test("fleet_preferences tool and remote fleet capability preserve acting session
   );
   assert.equal(latestPrefAction().by, "session:subagent-8");
 
-  // Remote broker capability preserves explicit actor and defaults to "remote-node" when absent
+  // Remote broker capability preserves owner + actorVia (e.g. phone tap forwarded from main) and defaults unnamed to "remote-node"
   const cap = createFleetCapability(sup);
+  const capOwnerPhone = await cap.invoke("request", {
+    method: "POST",
+    path: "/fleet/api/preferences",
+    body: { cadence: "balanced" },
+    actor: "owner",
+    actorVia: "node:nd_proxy_phone"
+  });
+  assert.equal(capOwnerPhone.response.status, 200);
+  assert.equal(latestPrefAction().by, "owner");
+  assert.equal(latestPrefAction().via, "node:nd_proxy_phone");
+
   const capNamed = await cap.invoke("request", {
     method: "POST",
     path: "/fleet/api/preferences",

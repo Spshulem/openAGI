@@ -1630,7 +1630,8 @@ export class FleetSupervisor {
       events.push({
         id: `act:${act.id}`,
         kind: act.kind ?? "action",
-        actor: actor || (act.by === "owner" ? "Owner" : "Supervisor"),
+        actor: actor || (act.by === "owner" ? "Owner" : (act.by && act.by !== "supervisor" ? act.by : "Supervisor")),
+        ...(act.via ? { via: act.via } : {}),
         project,
         subchannel,
         title: clampText(redactSecrets(act.playbook ? `${act.kind ?? "action"} · ${act.playbook}` : (act.kind ?? "Supervisor action")), 90),
@@ -5299,7 +5300,7 @@ export class FleetSupervisor {
     return { checked: open.length, closed };
   }
 
-  updatePreferences(patch = {}, { by = "owner" } = {}) {
+  updatePreferences(patch = {}, { by = "owner", via = null } = {}) {
     const prev = this.store.preferences();
     const next = applyPreferencePatch(prev, patch, { now: this.now() });
     this.store.savePreferences(next);
@@ -5317,13 +5318,15 @@ export class FleetSupervisor {
       }
     }
     const actor = String(by ?? "").trim().replace(/[\r\n\t]+/g, " ").slice(0, 80) || "unknown";
+    const actorVia = typeof via === "string" ? via.trim().replace(/[\r\n\t]+/g, " ").slice(0, 80) : "";
     this.store.recordAction({
       kind: "preference",
       playbook: actor === "owner" ? "owner-preference" : "client-preference",
       threadKey: null,
       status: "done",
       by: actor,
-      reason: clampText(`${actor} updated preferences: ${patch?.choice || JSON.stringify(Object.keys(patch ?? {}))}`, 200)
+      ...(actorVia ? { via: actorVia } : {}),
+      reason: clampText(`${actor}${actorVia ? ` (${actorVia})` : ""} updated preferences: ${patch?.choice || JSON.stringify(Object.keys(patch ?? {}))}`, 200)
     });
     this.emitFleet("preferences-updated");
     return this.getState().preferences;
@@ -5511,15 +5514,21 @@ export class FleetSupervisor {
     return { ...result, ...(delivery ? { delivery } : {}), ...(outcome ? { outcome } : {}) };
   }
 
-  async _actCard(cardId, { op = "primary", value = null, confirmed = false, clarification = null, instructions = null, images = null, deadlineAt = null, items = null, skip = null, actor = null } = {}) {
+  async _actCard(cardId, { op = "primary", value = null, confirmed = false, clarification = null, instructions = null, images = null, deadlineAt = null, items = null, skip = null, actor = null, actorVia = null } = {}) {
     const id = String(cardId ?? "").trim();
     if (!id) return null;
+    const cardActorBy = (typeof actor === "object" && actor !== null ? actor.by : actor) || "owner";
+    const cardActorViaRaw = (typeof actor === "object" && actor !== null ? actor.via : null) ?? actorVia ?? null;
+    const cardActorVia = typeof cardActorViaRaw === "string" && cardActorViaRaw.trim()
+      ? cardActorViaRaw.trim().replace(/[\r\n\t]+/g, " ").slice(0, 80)
+      : null;
+    const prefActorOpts = { by: cardActorBy, ...(cardActorVia ? { via: cardActorVia } : {}) };
 
     if (op === "veto") {
       const preferences = this.updatePreferences({
         vetoActionId: typeof value === "string" && value.startsWith("auto_") ? value : null,
         vetoSlice: typeof value === "string" && !value.startsWith("auto_") ? value : (id.startsWith("pref:slice:") ? id.slice("pref:slice:".length) : null)
-      }, { by: actor || "owner" });
+      }, prefActorOpts);
       return { ok: true, kind: "veto", status: "reverted", detail: "Reverted automatic slice back to manual confirmation.", preferences };
     }
 
@@ -5533,7 +5542,7 @@ export class FleetSupervisor {
         : (isDefer
             ? `keep:${id}`
             : (actionObj?.value ?? (normOp === "secondary" ? `keep:${id}` : id.replace(/^pref:/, ""))));
-      const preferences = this.updatePreferences({ choice }, { by: actor || "owner" });
+      const preferences = this.updatePreferences({ choice }, prefActorOpts);
       return { ok: true, kind: "preference", status: "updated", detail: choice.startsWith("keep:") ? "Kept current default." : "Updated Supervisor preference.", preferences };
     }
 
@@ -5657,6 +5666,7 @@ export class FleetSupervisor {
         run: this.deps.run ?? runCommand
       });
 
+      const playbookPrefix = cardActorBy === "owner" ? "owner" : "client";
       if (mergeOutcome.status === "merged" || mergeOutcome.status === "already_merged") {
         const markOption = (question.options ?? []).find((opt) => /^(?:merged|yes|done)$/i.test(opt)) ?? null;
         if (markOption) {
@@ -5669,11 +5679,12 @@ export class FleetSupervisor {
         this.store.recordAction({
           kind: mergeOutcome.adminMerged ? "pr-admin-merge" : "pr-merge",
           playbook: mergeOutcome.adminMerged
-            ? (effectiveOp === "merge_and_deploy" ? "owner-admin-merge-deploy" : "owner-admin-merge")
-            : (effectiveOp === "merge_and_deploy" ? "owner-merge-deploy" : "owner-merge"),
+            ? (effectiveOp === "merge_and_deploy" ? `${playbookPrefix}-admin-merge-deploy` : `${playbookPrefix}-admin-merge`)
+            : (effectiveOp === "merge_and_deploy" ? `${playbookPrefix}-merge-deploy` : `${playbookPrefix}-merge`),
           threadKey: question.threadKey ?? null,
           status: "done",
-          by: "owner",
+          by: cardActorBy,
+          ...(cardActorVia ? { via: cardActorVia } : {}),
           reason: mergeOutcome.detail
         });
         let deployDelivery = null;
@@ -5703,10 +5714,11 @@ export class FleetSupervisor {
         this.dismissQuestion(question.id);
         this.store.recordAction({
           kind: "pr-watch",
-          playbook: "owner-merge-watch",
+          playbook: `${playbookPrefix}-merge-watch`,
           threadKey: question.threadKey ?? null,
           status: "done",
-          by: "owner",
+          by: cardActorBy,
+          ...(cardActorVia ? { via: cardActorVia } : {}),
           reason: mergeOutcome.detail
         });
         this.emitFleet("pr-watching-ci");
@@ -5717,10 +5729,11 @@ export class FleetSupervisor {
         this.dismissQuestion(question.id);
         this.store.recordAction({
           kind: "pr-merge-queued",
-          playbook: "owner-merge",
+          playbook: `${playbookPrefix}-merge`,
           threadKey: question.threadKey ?? null,
           status: "done",
-          by: "owner",
+          by: cardActorBy,
+          ...(cardActorVia ? { via: cardActorVia } : {}),
           reason: mergeOutcome.detail
         });
         this.emitFleet("pr-merge-queued");
@@ -5729,10 +5742,11 @@ export class FleetSupervisor {
 
       this.store.recordAction({
         kind: "pr-merge",
-        playbook: "owner-merge",
+        playbook: `${playbookPrefix}-merge`,
         threadKey: question.threadKey ?? null,
         status: "blocked",
-        by: "owner",
+        by: cardActorBy,
+        ...(cardActorVia ? { via: cardActorVia } : {}),
         reason: mergeOutcome.detail,
         // policy (GitHub's rules confirmed a block), transient (GitHub had
         // not decided), refused, or unknown: the card says which.
