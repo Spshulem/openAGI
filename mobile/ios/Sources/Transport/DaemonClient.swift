@@ -797,8 +797,32 @@ public actor DaemonClient {
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 200
-        let (data, _) = try await perform(request)
-        return try Self.decodeJSON(FleetCardActResult.self, from: data)
+        return try await cardAct(request)
+    }
+
+    /// A card action's answer. The statuses the app already explains keep
+    /// their DaemonError (401/403 unpaired, 404 no longer open or an older
+    /// hub, 409 answered elsewhere, a main-connection 502/508); any other
+    /// status, or a reply this app can't read, is a FleetCardActRefusal with
+    /// the hub's own reason, never "can't reach OpenAGI".
+    private func cardAct(_ request: URLRequest) async throws -> FleetCardActResult {
+        let (data, response) = try await Self.networkCall(request, session: session)
+        guard let http = response as? HTTPURLResponse else { throw DaemonError.malformedResponse }
+        switch http.statusCode {
+        case 200...299:
+            do { return try Self.decodeJSON(FleetCardActResult.self, from: data) }
+            catch { throw FleetCardActRefusal(status: http.statusCode, reason: nil, nothingSent: false) }
+        case 401, 403, 404, 409:
+            _ = try validate(http, data: data)
+        case 502, 508:
+            if let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let code = body["error"] as? String, MainConnectionIssue(rawValue: code) != nil {
+                _ = try validate(http, data: data)
+            }
+        default:
+            break
+        }
+        throw FleetCardActRefusal(status: http.statusCode, body: data)
     }
 
     /// Partial answers to an ask with several questions (`answer_items`):
@@ -816,8 +840,7 @@ public actor DaemonClient {
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 200
-        let (data, _) = try await perform(request)
-        return try Self.decodeJSON(FleetCardActResult.self, from: data)
+        return try await cardAct(request)
     }
 
     /// A confirmed owner action on a card (phone, Watch or notification), with

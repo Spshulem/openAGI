@@ -2052,6 +2052,18 @@ struct SupervisorView: View {
                 optimisticallyDismissedCardIDs.remove(card.id)
             }
             return false
+        } catch let refusal as FleetCardActRefusal {
+            // OpenAGI was reached and said no (or answered unreadably): its
+            // own reason, never "can't reach".
+            withAnimation(.spring(duration: 0.22)) {
+                optimisticallyDismissedCardIDs.remove(card.id)
+            }
+            let note = SupervisorFormat.refusalNote(refusal, op: action.op)
+            statusNote = note
+            questionNote = (noteTargetID, note)
+            showToast(note.text, isError: true)
+            await refresh()
+            return false
         } catch let error as DaemonError {
             withAnimation(.spring(duration: 0.22)) {
                 optimisticallyDismissedCardIDs.remove(card.id)
