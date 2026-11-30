@@ -131,6 +131,12 @@ final class SupervisorDeviceActionTests: XCTestCase {
             "ok": false, "kind": "merge", "status": "halted", "reason": "merge_unconfirmed", "haltClass": "unknown",
             "detail": "fixture/repo#12 may have merged: check it on GitHub before trying again."]])
         guard case .unconfirmed = unconfirmedMerge else { return XCTFail("\(unconfirmedMerge)") }
+        // A per-question answer cut off after delivery may have started:
+        // unconfirmed, never "Not sent" with a Try again.
+        let cutOff = SupervisorActionResult.state(httpStatus: 200, body: ["result": [
+            "ok": false, "kind": "answer_items",
+            "delivery": ["status": "blocked", "unconfirmed": true, "detail": "The send was interrupted after it may have started."]]])
+        guard case .unconfirmed = cutOff else { return XCTFail("\(cutOff)") }
         // A policy halt is a refusal (nothing merged).
         let blocked = SupervisorActionResult.state(httpStatus: 200, body: ["result": [
             "ok": false, "kind": "merge", "status": "halted", "reason": "blocked", "haltClass": "policy", "detail": "Not merged: blocked."]])
