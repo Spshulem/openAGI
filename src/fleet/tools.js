@@ -404,7 +404,7 @@ export function registerFleetTools(registry, supervisor) {
         mergePolicy: { type: "string", enum: ["manual_confirm", "queue_when_green", "admin_when_owner_approves"], description: "Merge policy when the owner approves a PR ('admin_when_owner_approves' lets Merge and Merge & Deploy waive GitHub's required-review gate via --admin after verifying CI green, no conflicts, and up-to-date)." },
         allowAdminMergeOnOwnerApproval: { type: "boolean", description: "When true, owner Merge / Merge & Deploy approvals may run --admin merge if the ONLY remaining branch-rule block is required review (never bypasses failing CI, conflicts, drafts, or behind-base)." },
         defaultPermittedNudges: { type: "string", enum: ["none", "propose_only", "resume_owner"], description: "Default follow-through nudge permission for newly tracked Active Work goals ('resume_owner' lets Supervisor nudge stalled existing sessions automatically)." },
-        followupReminderHours: { type: ["integer", "null"], minimum: 1, maximum: 168, description: "Optional hours before sending one polite follow-up reminder on an unanswered critical decision (null disables)." },
+        followupReminderHours: { type: ["integer", "null"], minimum: 1, maximum: 23, description: "Optional hours (1-23, within the 24h open-question lifetime) before sending one polite follow-up reminder on an unanswered critical decision (null disables)." },
         cadence: { type: "string", enum: ["off", "quiet_until_ready", "balanced", "detailed"] },
         checkinCooldownMinutes: { type: ["integer", "null"], minimum: 0, maximum: 1440, description: "Minimum minutes between proactive Supervisor check-ins (null resets to cadence default)." },
         checkinFormat: { type: ["string", "null"], maxLength: 600, description: "Owner's preferred format/instructions for proactive status updates (empty/null clears)." },
@@ -1172,7 +1172,7 @@ function fleetPreferenceTarget(args = {}) {
     patch.followupReminderHours = null;
     labels.push("followupReminderHours=off");
   } else if (args?.followupReminderHours !== undefined && Number.isFinite(Number(args.followupReminderHours))) {
-    patch.followupReminderHours = Math.max(1, Math.min(168, Math.round(Number(args.followupReminderHours))));
+    patch.followupReminderHours = Math.max(1, Math.min(23, Math.round(Number(args.followupReminderHours))));
     labels.push(`followupReminderHours=${patch.followupReminderHours}`);
   }
   if (typeof args?.cadence === "string") {

@@ -97,7 +97,7 @@ export function normalizePreferences(raw) {
     : base.defaultPermittedNudges;
   const rawReminder = raw.followupReminderHours;
   const followupReminderHours = rawReminder !== null && rawReminder !== undefined && Number.isFinite(Number(rawReminder)) && Number(rawReminder) >= 1
-    ? Math.max(1, Math.min(168, Math.round(Number(rawReminder))))
+    ? Math.max(1, Math.min(23, Math.round(Number(rawReminder))))
     : null;
   const cadence = CADENCE_MODES.includes(raw.cadence) ? raw.cadence : base.cadence;
   const rawCooldown = raw.checkinCooldownMinutes;
@@ -374,7 +374,7 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
   if (patch.followupReminderHours === null || patch.followupReminderHours === 0) {
     prefs.followupReminderHours = null;
   } else if (patch.followupReminderHours !== undefined && Number.isFinite(Number(patch.followupReminderHours)) && Number(patch.followupReminderHours) >= 1) {
-    prefs.followupReminderHours = Math.max(1, Math.min(168, Math.round(Number(patch.followupReminderHours))));
+    prefs.followupReminderHours = Math.max(1, Math.min(23, Math.round(Number(patch.followupReminderHours))));
   }
   if (CADENCE_MODES.includes(patch.cadence)) {
     prefs.cadence = patch.cadence;

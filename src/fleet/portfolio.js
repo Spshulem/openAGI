@@ -85,6 +85,7 @@ function needsHumanThread(thread) {
 export function buildCanonicalPortfolio({
   snapshot = null,
   openQuestions = [],
+  awaitingReviewIds = null,
   activeWorkItems = [],
   organization = null,
   muted = {},
@@ -94,6 +95,9 @@ export function buildCanonicalPortfolio({
 } = {}) {
   const threads = Array.isArray(snapshot?.threads) ? snapshot.threads : [];
   const questions = Array.isArray(openQuestions) ? openQuestions : [];
+  const heldIds = awaitingReviewIds instanceof Set
+    ? awaitingReviewIds
+    : new Set(Array.isArray(awaitingReviewIds) ? awaitingReviewIds : []);
   const awItems = Array.isArray(activeWorkItems) ? activeWorkItems : [];
   const threadAssignments = organization?.threadAssignments ?? {};
   const projectAliases = organization?.projectAliases ?? {};
@@ -102,9 +106,14 @@ export function buildCanonicalPortfolio({
   const filterKey = resolvedFilter ? normalizeProjectKey(resolvedFilter) : null;
 
   const openQuestionByThread = new Map();
+  const heldThreadKeys = new Set();
   for (const q of questions) {
     if (!q || q.status !== "open" || !needsOwnerDecision(q)) continue;
     const keys = [q.threadKey, ...(Array.isArray(q.threadKeys) ? q.threadKeys : [])].filter(Boolean);
+    if (heldIds.has(q.id)) {
+      for (const k of keys) heldThreadKeys.add(k);
+      continue;
+    }
     for (const k of keys) {
       const list = openQuestionByThread.get(k) ?? [];
       list.push(q);
@@ -185,7 +194,7 @@ export function buildCanonicalPortfolio({
     else if (t.state === "waiting-ci") bucket.counts.waitingCi += 1;
     else if (t.state === "done") bucket.counts.done += 1;
     else if (needsHumanThread(t)) {
-      if (qList.length === 0 && !threadMuted) {
+      if (qList.length === 0 && !heldThreadKeys.has(t.key) && !threadMuted) {
         bucket.counts.orphanedNeedsHuman += 1;
         const orphan = {
           threadKey: t.key,
@@ -221,7 +230,7 @@ export function buildCanonicalPortfolio({
 
   // Attach any open questions not linked to an in-scope thread
   for (const q of questions) {
-    if (!q || q.status !== "open" || !needsOwnerDecision(q) || attachedOpenQIds.has(q.id)) continue;
+    if (!q || q.status !== "open" || !needsOwnerDecision(q) || heldIds.has(q.id) || attachedOpenQIds.has(q.id)) continue;
     attachedOpenQIds.add(q.id);
     const prRepo = typeof q.prRef === "string" && q.prRef.includes("/") ? q.prRef.split("#")[0].split("/").pop() : null;
     const bucket = ensureBucket(prRepo || "General");

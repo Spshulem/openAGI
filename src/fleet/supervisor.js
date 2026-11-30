@@ -4540,6 +4540,7 @@ export class FleetSupervisor {
     return buildCanonicalPortfolio({
       snapshot: mergedSnapshot,
       openQuestions,
+      awaitingReviewIds: this.awaitingReview,
       activeWorkItems,
       organization,
       muted,
@@ -4554,9 +4555,16 @@ export class FleetSupervisor {
     const reminded = [];
     if (notify) {
       const notifyPrefs = this.store?.preferences?.() ?? {};
-      for (const item of rec?.surfaced ?? []) {
-        const q = this.store?.question?.(item.questionId);
-        if (!q || q.status !== "open" || q.outreachId || q.pushedAt) continue;
+      const allOpen = this.store?.openQuestions?.() ?? [];
+      // Notify newly recovered questions AND retry any previously recovered open
+      // question whose initial push was held (quiet hours, hourly cap, or error).
+      const recoveredIds = new Set((rec?.surfaced ?? []).map((item) => item.questionId));
+      for (const q of allOpen) {
+        if (!q || q.status !== "open" || this.awaitingReview?.has?.(q.id)) continue;
+        const isRecovered = recoveredIds.has(q.id)
+          || q.playbook === "portfolio-reconcile"
+          || String(q.dedupeKey ?? "").startsWith("reconcile:");
+        if (!isRecovered || q.pushedAt) continue;
         if (isSuppressedByQuietCadence(q, notifyPrefs)) continue;
         if (q.threadKey && this.store?.mutedUntil?.(q.threadKey)) continue;
         try { await this.notifier?.notifyQuestion?.(q); } catch { /* notification is best-effort */ }
@@ -4568,7 +4576,7 @@ export class FleetSupervisor {
         const maxRemindersPerTick = 2;
         for (const q of this.store?.openQuestions?.() ?? []) {
           if (reminded.length >= maxRemindersPerTick) break;
-          if (!q || q.status !== "open" || q.followupRemindedAt || !needsOwnerDecision(q)) continue;
+          if (!q || q.status !== "open" || q.followupRemindedAt || this.awaitingReview?.has?.(q.id) || !needsOwnerDecision(q)) continue;
           if (isSuppressedByQuietCadence(q, notifyPrefs)) continue;
           const keys = Array.isArray(q.threadKeys) && q.threadKeys.length ? q.threadKeys : (q.threadKey ? [q.threadKey] : []);
           if (keys.length && keys.every((k) => this.store?.mutedUntil?.(k))) continue;
@@ -6301,13 +6309,6 @@ export class FleetSupervisor {
         await this.reconcileOrphanedDecisions({ notify: true, now: finished });
       } catch { /* orphan reconciliation never breaks a tick */ }
     }
-    if (this.timer && this.activeWork && typeof this.activeWork.scanInventory === "function") {
-      const lastInv = Number(this._lastInventoryScanAt ?? 0);
-      if (finished - lastInv >= 15 * 60_000) {
-        this._lastInventoryScanAt = finished;
-        this.activeWork.scanInventory({ maxSessionsPerPass: 30 }).catch(() => {});
-      }
-    }
     try {
       await this.reconcileFollowThroughWatches({ byKey, items, started });
       await this.maybePostProactiveSupervisorDigest({
@@ -6320,9 +6321,18 @@ export class FleetSupervisor {
       store.saveDiagnosis({ error: clampText(redactSecrets(error?.message), 200) });
     }
     try { this.runtime?.events?.emit?.("fleet", { at: snapshot.at, reason, counts: snapshot.counts }); } catch { /* listeners never break a tick */ }
-    // Due one-shot rechecks run from the background loop; a failed pass
-    // leaves them pending for the next tick and never breaks this one.
-    if (this.activeWork?.hasDueRechecks?.(this.now())) {
+    // Due one-shot rechecks and periodic 15-minute inventory sweeps are
+    // serialized through the single awaited Active Work pass so two scans never
+    // overlap on the same goal or write stale marks out of order.
+    const dueRechecks = Boolean(this.activeWork?.hasDueRechecks?.(this.now()));
+    const periodicInventoryDue = Boolean(
+      this.timer
+      && this.activeWork
+      && typeof this.activeWork.scanInventory === "function"
+      && (finished - Number(this._lastInventoryScanAt ?? 0)) >= 15 * 60_000
+    );
+    if (dueRechecks || periodicInventoryDue) {
+      this._lastInventoryScanAt = finished;
       try {
         await this.scanActiveWork({ pageSize: 12, maxRepoChecks: 2, maxDecisionItems: 4, maxPromptsPerPass: 1 });
       } catch (error) {

@@ -620,4 +620,81 @@ test("Phase B.6: remote fleet_status sync fallback, exclude informational comple
   const rec5 = await sup3.reconcileOrphanedDecisions({ notify: true, now: clock });
   assert.equal(rec5.reminded.length, 0, "follow-up reminder must never fire more than once per question");
   assert.equal(pushes.length, 2);
+
+  // 6. followupReminderHours clamps to 23h max (within 24h open-question lifetime);
+  //    awaitingReview hides held questions from getPortfolio without flagging thread as orphan;
+  //    recovered question held by quiet hours retries push once daytime arrives.
+  const clamped = sup3.updatePreferences({ followupReminderHours: 72 });
+  assert.equal(clamped.followupReminderHours, 23, "followupReminderHours must clamp to <= 23h within 24h expiry");
+
+  const heldQ = sup3.store.upsertQuestion({
+    dedupeKey: "agent-ask:held-review:1",
+    kind: "agent-ask",
+    threadKey: "paseo:s1.held-thread",
+    title: "Held by review",
+    body: "Should we proceed?",
+    options: ["Yes", "No"]
+  });
+  sup3.store.recordSnapshot({
+    at: new Date(clock).toISOString(),
+    threads: [{
+      key: "paseo:s1.held-thread",
+      title: "Held thread",
+      repo: "Spshulem/openAGI",
+      state: "needs-human",
+      lastAgentAt: new Date(clock).toISOString()
+    }]
+  });
+  sup3.awaitingReview.add(heldQ.id);
+  const heldPortfolio = sup3.getPortfolio({ project: "openagi" });
+  const heldProj = heldPortfolio.projects.find((p) => p.id === "openagi");
+  assert.equal(heldProj?.openQuestions?.some((q) => q.id === heldQ.id), false, "awaitingReview question must not appear in portfolio");
+  assert.equal(heldProj?.orphanedDecisions?.some((o) => o.threadKey === "paseo:s1.held-thread"), false, "thread with awaitingReview question must not be flagged orphaned");
+
+  // Quiet-hours retry test: recover at 23:30 local (push held, outreach created), then retry at 09:00 local -> pushes once
+  const dir4 = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-phase-b-retry-"));
+  t.after(() => fs.rmSync(dir4, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir4, ".claude", "buzz"), { recursive: true });
+  fs.writeFileSync(path.join(dir4, ".claude", "buzz", "endpoint"), "https://ping.buzzkit.dev/test-ep\n", { mode: 0o600 });
+  let qClock = new Date(2026, 10, 30, 23, 30, 0).getTime();
+  const retryPushes = [];
+  const sup4 = new FleetSupervisor({
+    dataDir: dir4,
+    now: () => qClock,
+    config: resolveFleetConfig({ paseo: { enabled: false } }, { home: dir4, push: "buzzkit" })
+  });
+  const retryNotifier = createNotifier({
+    config: sup4.config,
+    store: sup4.store,
+    runtime: { outreach: { append: (item) => ({ id: "out_quiet_1", ...item }), update: () => {}, reopen: () => {} } },
+    now: () => new Date(qClock),
+    fetchImpl: async (_url, init) => {
+      retryPushes.push(JSON.parse(init.body));
+      return { ok: true, status: 200 };
+    }
+  });
+  sup4.notifier.notifyQuestion = retryNotifier.notifyQuestion;
+  sup4.store.recordSnapshot({
+    at: new Date(qClock).toISOString(),
+    threads: [{
+      key: "paseo:s1.quiet-orphan",
+      title: "Late night blocker",
+      repo: "Spshulem/openAGI",
+      state: "needs-human",
+      lastAgentAt: new Date(qClock - 60_000).toISOString(),
+      lastAgentText: "Approve release?"
+    }]
+  });
+  await sup4.reconcileOrphanedDecisions({ notify: true, now: qClock });
+  assert.equal(retryPushes.length, 0, "quiet hours hold initial push");
+  const quietQ = sup4.store.openQuestions()[0];
+  assert.ok(quietQ.outreachId, "outreach copy created during quiet hours");
+  assert.equal(quietQ.pushedAt ?? null, null, "pushedAt stays null until push succeeds");
+
+  // Next morning at 09:00 local -> push retries and lands once
+  qClock = new Date(2026, 11, 1, 9, 0, 0).getTime();
+  await sup4.reconcileOrphanedDecisions({ notify: true, now: qClock });
+  assert.equal(retryPushes.length, 1, "recovered question retries push after quiet hours end");
+  await sup4.reconcileOrphanedDecisions({ notify: true, now: qClock + 60_000 });
+  assert.equal(retryPushes.length, 1, "once pushedAt is set, does not push again");
 });
