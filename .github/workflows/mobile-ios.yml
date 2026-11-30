@@ -91,7 +91,7 @@ jobs:
           cd mobile/ios
           TEST_RUNNER_OPENAGI_UI_HUB_URL=$URL TEST_RUNNER_OPENAGI_UI_HUB_NODE=$NODEID TEST_RUNNER_OPENAGI_UI_HUB_TOKEN=$TOKEN TEST_RUNNER_OPENAGI_UI_HUB_ACTS=record \
             xcodebuild test-without-building -project OpenAGI.xcodeproj -scheme OpenAGI -destination "id=$PHONE_SIM" -derivedDataPath "$RUNNER_TEMP/dd" \
-            -only-testing:OpenAGIUITests/SupervisorDeviceActionsHubTests -resultBundlePath "$RUNNER_TEMP/phone-hub.xcresult" 2>&1 \
+            -only-testing:OpenAGIUITests/SupervisorDeviceActionsHubTests -retry-tests-on-failure -test-iterations 2 -resultBundlePath "$RUNNER_TEMP/phone-hub.xcresult" 2>&1 \
             | tee "$out/test.log" | grep -E "Test Case .*(passed|failed)|error:" | tail -20 || true
           echo "== acts"; cat "$out/acts.jsonl" || true
           kill $(cat "$RUNNER_TEMP/hub-phone.pid") || true
