@@ -71,6 +71,26 @@ test("the iOS workflow gates only the UI suites on the scope, never the build or
   assert.match(step("Decide which iOS suites this change needs"), /not a pull request merge; running every suite/);
 });
 
+test("the iOS job has room for UI retries, and each UI step fails fast on its own", () => {
+  const workflow = fs.readFileSync(new URL("../.github/workflows/mobile-ios.yml", import.meta.url), "utf8");
+  const job = workflow.slice(workflow.indexOf("\n  test:\n"), workflow.indexOf("\n    steps:\n"));
+  assert.match(job, /^    timeout-minutes: 180$/m, "the job: a full run (~120 min) plus retry headroom");
+  const step = (name) => {
+    const start = workflow.indexOf(`- name: ${name}`);
+    assert.notEqual(start, -1, name);
+    const next = workflow.indexOf("\n      - ", start + 1);
+    return workflow.slice(start, next === -1 ? undefined : next);
+  };
+  const limits = {
+    "Test expanded workspace navigation": 60,
+    "Build and test iOS app": 75,
+    "Test native iPhone navigation and controls": 60
+  };
+  for (const [name, minutes] of Object.entries(limits)) {
+    assert.match(step(name), new RegExp(`^        timeout-minutes: ${minutes}$`, "m"), name);
+  }
+});
+
 test("only the UI invocations retry a failed test, and a pass on retry is reported", () => {
   const workflow = fs.readFileSync(new URL("../.github/workflows/mobile-ios.yml", import.meta.url), "utf8");
   // Every xcodebuild invocation, keyed by its result bundle (or "device build").
