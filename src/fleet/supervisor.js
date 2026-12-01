@@ -6576,15 +6576,33 @@ export class FleetSupervisor {
       const evidence = shortHash(JSON.stringify((snapshot.threads ?? []).map((row) => [row?.key, row?.state, row?.reason, row?.pr?.state ?? null, row?.pr?.ci?.state ?? null, row?.pr?.headOid ?? null, row?.lastActivityAt ?? null])));
       const noop = evidence === this._lastEvidenceDigest && !snapshot.counts?.actions;
       this._lastEvidenceDigest = evidence;
+      // Provisional here (the snapshot is saved now); finalUsage() at the
+      // end of the scan counts its follow-through, proactive digest and
+      // Active Work pass too, and saves the snapshot again.
       snapshot.usage = {
         modelCalls: after.modelCalls - (usageBefore?.modelCalls ?? after.modelCalls),
         githubPoints: after.githubPoints - (usageBefore?.githubPoints ?? after.githubPoints),
         githubCalls: after.githubCalls - (usageBefore?.githubCalls ?? after.githubCalls),
         noop
       };
-      this.usage.scan({ noop, reason });
-      this.usage.flush();
     } catch { /* metering never breaks a scan */ }
+    const finalUsage = () => {
+      try {
+        const end = this.usage.counters();
+        const usage = {
+          modelCalls: end.modelCalls - (usageBefore?.modelCalls ?? end.modelCalls),
+          githubPoints: end.githubPoints - (usageBefore?.githubPoints ?? end.githubPoints),
+          githubCalls: end.githubCalls - (usageBefore?.githubCalls ?? end.githubCalls),
+          noop: snapshot.usage?.noop === true
+        };
+        const changed = JSON.stringify(usage) !== JSON.stringify(snapshot.usage ?? null);
+        snapshot.usage = usage;
+        this.usage.scan({ noop: usage.noop, reason });
+        this.usage.flush();
+        // Saved again only while it is still the stored snapshot.
+        if (changed && store.snapshot?.at === snapshot.at) store.recordSnapshot(snapshot);
+      } catch { /* metering never breaks a scan */ }
+    };
     store.recordSnapshot(snapshot);
     this.lastTickAt = snapshot.at;
     if (this.timer || reason === "interval" || reason === "reconcile" || reason === "manual") {
@@ -6622,6 +6640,7 @@ export class FleetSupervisor {
         store.saveDiagnosis({ error: clampText(redactSecrets(`active-work recheck: ${error?.message}`), 200) });
       }
     }
+    finalUsage();
     return snapshot;
   }
 

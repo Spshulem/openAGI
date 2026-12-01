@@ -790,3 +790,21 @@ test("a proactive review whose provider answers with no valid verdict is still m
   proactive = hub.supervisor.usage.summary().today.models.proactive;
   assert.equal(proactive.calls, 1);
 });
+
+test("a scan's usage includes the model calls of its proactive digest and follow-through", async (t) => {
+  let now = NOW;
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => now });
+  let digests = 0;
+  // The digest runs after the snapshot is first saved; its review is spend of this scan.
+  supervisor.maybePostProactiveSupervisorDigest = async () => {
+    digests += 1;
+    if (digests === 1) supervisor.usage.model("proactive", { calls: 1, items: 1 });
+    return null;
+  };
+  const first = await supervisor.tick();
+  assert.equal(first.usage.modelCalls, 1);
+  assert.equal(supervisor.store.snapshot.usage.modelCalls, 1, "the saved snapshot too");
+  now += 5 * MIN;
+  const second = await supervisor.tick();
+  assert.equal(second.usage.modelCalls, 0, "never attributed to the next scan");
+});
