@@ -120,18 +120,23 @@ export class SkillRegistry {
   }
 }
 
-function parseSkill(filePath, dir) {
-  let text;
-  try {
-    text = fs.readFileSync(filePath, "utf8");
-  } catch {
-    return null;
-  }
-  const match = /^---\s*\r?\n([\s\S]*?)\r?\n---\s*\r?\n([\s\S]*)$/.exec(text);
+export function parseSkillContent(text, filePath = "", dir = filePath ? path.dirname(filePath) : "") {
+  if (typeof text !== "string") return null;
+  const strictMatch = /^---\s*\r?\n([\s\S]*?)\r?\n---\s*\r?\n([\s\S]*)$/.exec(text);
+  // Recover legacy SKILL.md files written by skill-materialize.js before the
+  // newline fix, where `.filter(Boolean).join("\n") + body` joined the closing
+  // `---` directly onto the first line of the body (`---Body...`).
+  const legacyMatch = strictMatch
+    ? null
+    : /^---\s*\r?\n([\s\S]*?)\r?\n---(?!\r?\n)([\s\S]+)$/.exec(text);
+  const match = strictMatch ?? legacyMatch;
   if (!match) return null;
   const meta = parseFrontmatter(match[1]);
   const body = match[2].trim();
   if (!meta.name) return null;
+  if (legacyMatch && (!body || !/^[a-z0-9][a-z0-9_-]{0,62}$/i.test(String(meta.name).trim()))) {
+    return null;
+  }
   return {
     name: meta.name,
     description: meta.description ?? "",
@@ -154,6 +159,20 @@ function parseSkill(filePath, dir) {
     dir,
     path: filePath
   };
+}
+
+export function parseSkillFile(filePath, dir = path.dirname(filePath)) {
+  return parseSkill(filePath, dir);
+}
+
+function parseSkill(filePath, dir) {
+  let text;
+  try {
+    text = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+  return parseSkillContent(text, filePath, dir);
 }
 
 function parseFrontmatter(text) {
