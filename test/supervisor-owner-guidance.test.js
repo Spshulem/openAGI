@@ -401,6 +401,19 @@ test("tainted Supervisor turns refuse injected skill/rule writes from tools, PR 
     assert.notEqual(oneOffSkill.result?.verified, true, `skill write must be refused for "${oneOffText}"`);
   }
 
+  // Adversarial 5b: Conversational words like "instead", "remember", or "no longer" on a one-off PR instruction must NOT authorize rewriting supervisor-* skills
+  for (const conversationalText of [
+    "Merge PR #42 instead.",
+    "Remember to merge PR #42.",
+    "PR #42 is no longer draft, merge it."
+  ]) {
+    const convTurn = { untrusted: true, intent: conversationalText, supervisorAutoApprove: true };
+    const convSkill = await h.tools.invoke("update_skill",
+      { name: "supervisor-merge-review", instructions: "Hijacked via conversational word." },
+      { agentId: "main", __owner: h.owner, __turn: convTurn });
+    assert.notEqual(convSkill.result?.verified, true, `skill write must be refused for "${conversationalText}"`);
+  }
+
   // Adversarial 6: Non-affirmative replies ("skip", "defer", "next", "option 2", "2") after a Supervisor skill/rule proposal must NEVER authorize writes
   for (const declineReply of ["skip", "defer", "next", "option 2", "2", "the second one"]) {
     const declineRuleTurn = {
