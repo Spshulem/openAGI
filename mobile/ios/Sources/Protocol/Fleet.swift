@@ -748,15 +748,19 @@ public struct FleetDelivery: Decodable, Sendable, Equatable {
     // have landed, not confirmed, never re-sent) or refused. Nil from an
     // older hub, where status decides.
     public var outcome: String?
+    // Queued behind a permission prompt in the agent's chat; the hub sends it
+    // by itself once that is answered. Held, not failed.
+    public var permissionRequired: Bool = false
 
-    public init(status: String? = nil, route: String? = nil, detail: String? = nil, outcome: String? = nil) {
+    public init(status: String? = nil, route: String? = nil, detail: String? = nil, outcome: String? = nil, permissionRequired: Bool = false) {
         self.status = status
         self.route = route
         self.detail = detail
         self.outcome = outcome
+        self.permissionRequired = permissionRequired
     }
 
-    private enum CodingKeys: String, CodingKey { case status, route, detail, outcome }
+    private enum CodingKeys: String, CodingKey { case status, route, detail, outcome, permissionRequired }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -764,6 +768,7 @@ public struct FleetDelivery: Decodable, Sendable, Equatable {
         route = c.lenient(String.self, .route)
         detail = c.lenient(String.self, .detail)
         outcome = c.lenient(String.self, .outcome)
+        permissionRequired = c.lenient(Bool.self, .permissionRequired) ?? false
     }
 }
 
@@ -1466,6 +1471,10 @@ public struct SupervisorQuestionItemAnswer: Sendable, Equatable {
 
 public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
     public var id: String
+    // The hub's name for the decision this card asks (it changes with a new
+    // ask, other options or a new PR head). Sent back as `expected` so a
+    // stale decision is never acted on. Nil from an older hub.
+    public var revision: String? = nil
     public var questionId: String?
     public var kind: String?
     public var kindLabel: String?
@@ -1617,11 +1626,13 @@ public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
         case prContext, recentMessages, timeline, resources, openChat, project, plan
         case blockingCount, blockingSummary, actorLabel, subchannel, labels, decisionView
         case askType, questionItems, questionItemsSummary
+        case revision
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.lenient(String.self, .id) ?? ""
+        revision = c.lenient(String.self, .revision)
         questionId = c.lenient(String.self, .questionId)
         kind = c.lenient(String.self, .kind)
         kindLabel = c.lenient(String.self, .kindLabel)
@@ -1832,6 +1843,9 @@ public struct FleetCardActResult: Decodable, Sendable, Equatable {
     public var items: [SupervisorQuestionItem]
     // An answer's or reply's outcome (see FleetDelivery.outcome).
     public var outcome: String?
+    /// A halted merge: "policy", "refused" or "transient" (it did not merge),
+    /// or "unknown" (GitHub could not confirm; it may have merged).
+    public var haltClass: String?
 
     public init(ok: Bool = false, status: String? = nil, reason: String? = nil, message: String? = nil,
                 delivery: FleetDelivery? = nil, state: FleetState? = nil, kind: String? = nil,
@@ -1851,7 +1865,7 @@ public struct FleetCardActResult: Decodable, Sendable, Equatable {
         "halted", "merge_blocked", "ci_failed", "sha_changed", "not_mergeable", "blocked", "failed", "closed"
     ]
 
-    private enum CodingKeys: String, CodingKey { case result, ok, status, reason, detail, message, delivery, state, kind, items, outcome }
+    private enum CodingKeys: String, CodingKey { case result, ok, status, reason, detail, message, delivery, state, kind, items, outcome, haltClass }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1871,7 +1885,67 @@ public struct FleetCardActResult: Decodable, Sendable, Equatable {
         items = (innerItems.isEmpty ? c.lenientList(SupervisorQuestionItem.self, .items) : innerItems)
             .filter { !$0.itemId.isEmpty }
         outcome = inner?.lenient(String.self, .outcome) ?? c.lenient(String.self, .outcome) ?? delivery?.outcome
+        haltClass = inner?.lenient(String.self, .haltClass) ?? c.lenient(String.self, .haltClass)
         ok = decodedOk ?? !(decodedStatus.map { Self.failureStatuses.contains($0) } ?? false)
+    }
+}
+
+/// OpenAGI answered a card action and did not accept it, or answered in a
+/// form this app can't read. Never "can't reach OpenAGI": the hub was
+/// reached. The text says what the hub said, and that nothing was sent (or
+/// merged) only when the answer proves it.
+public struct FleetCardActRefusal: Error, Sendable, Equatable {
+    /// The HTTP status. A 2xx here is a reply this app could not read.
+    public let status: Int
+    /// The hub's own reason (its `error`), if it gave one.
+    public let reason: String?
+    /// The hub refused before acting: a 4xx, or `sent: false` / `ran: "no"`.
+    public let nothingSent: Bool
+    /// The hub's refusal code, e.g. "stale" (the decision changed first).
+    public let code: String?
+
+    public init(status: Int, reason: String?, nothingSent: Bool, code: String? = nil) {
+        self.status = status
+        self.reason = reason
+        self.nothingSent = nothingSent
+        self.code = code
+    }
+
+    /// What the owner is told when the decision they confirmed changed or
+    /// was answered before their action reached OpenAGI (409 `stale`).
+    public static let staleText = "This decision changed before it was sent. Nothing was sent. Review it again."
+
+    public init(status: Int, body: Data) {
+        let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        let raw = (json?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.status = status
+        self.reason = raw.flatMap { $0.isEmpty ? nil : String($0.prefix(300)) }
+        self.nothingSent = (400..<500).contains(status) || json?["sent"] as? Bool == false || json?["ran"] as? String == "no"
+        self.code = json?["code"] as? String
+    }
+
+    /// A 409 `stale`: the decision changed before the action was sent.
+    public var stale: Bool { status == 409 && code == "stale" }
+
+    public var unreadable: Bool { (200..<300).contains(status) }
+
+    /// `merging`: the action was a merge, so "nothing was merged" is said
+    /// when (and only when) nothing was sent.
+    public func message(merging: Bool = false) -> String {
+        if stale { return Self.staleText }
+        if unreadable {
+            return "OpenAGI answered (HTTP \(status)), but this app couldn't read the reply. It may have gone through: check the card before trying again."
+        }
+        var text = "OpenAGI refused (HTTP \(status)): \(reason ?? "no reason given")"
+        if !text.hasSuffix(".") && !text.hasSuffix("!") && !text.hasSuffix("?") { text += "." }
+        if nothingSent {
+            if merging {
+                if text.range(of: "nothing was merged", options: .caseInsensitive) == nil { text += " Nothing was merged." }
+            } else if text.range(of: "nothing was sent", options: .caseInsensitive) == nil {
+                text += " Nothing was sent."
+            }
+        }
+        return text
     }
 }
 

@@ -377,6 +377,9 @@ final class AppModel {
     }
 
     func revoke() async {
+        // Nothing queued goes out through this pairing again, even if the
+        // hub's revocation below fails and it comes back into reach.
+        SupervisorActionCenter.shared.release(client)
         invalidateRefresh()
         // Local push state goes first; best-effort relay cleanup runs apart
         // from the credential revocation so a relay outage cannot delay it.
@@ -398,6 +401,7 @@ final class AppModel {
     // completions made while it was unreachable) instead of dropping it;
     // switching back restores it.
     func detach(parkedQueue: OutboundQueue = .parkedForServer()) {
+        SupervisorActionCenter.shared.release(client)
         invalidateRefresh()
         stopEventStream()
         conversations.forget()

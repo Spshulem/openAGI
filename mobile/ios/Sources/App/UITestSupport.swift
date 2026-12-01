@@ -112,6 +112,14 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let credentials = Credentials(server: server, nodeID: nodeID, token: token)
         let client = DaemonClient(server: server, nodeID: nodeID, token: token, session: URLSession(configuration: .ephemeral))
+        // `--ui-pending-answer=<questionId>|<answer>`: as if that answer
+        // button was tapped on a notification (the confirm sheet opens).
+        if let arg = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--ui-pending-answer=") }) {
+            let parts = arg.dropFirst("--ui-pending-answer=".count).split(separator: "|", maxSplits: 1).map(String.init)
+            if parts.count == 2 {
+                PushRouter.shared.pendingNotificationAction = .answer(questionId: parts[0], answer: parts[1])
+            }
+        }
         return AppModel(credentials: credentials, client: client,
                         store: SnapshotStore(directory: directory), queue: OutboundQueue(directory: directory),
                         chatDirectory: directory)
