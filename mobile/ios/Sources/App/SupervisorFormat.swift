@@ -251,6 +251,13 @@ enum SupervisorFormat {
     }
 
     static func deliveryNote(_ delivery: FleetDelivery?, fallback: String) -> Note {
+        // Held behind a permission prompt: the hub keeps it and sends it by
+        // itself once the prompt is answered. Not a failure, but only when
+        // the hub did queue it: blocked (it could not), failed or refused is
+        // still a failure, and the owner's text must not be cleared.
+        if delivery?.permissionRequired == true, !["blocked", "failed"].contains(delivery?.status ?? ""), delivery?.outcome != "refused" {
+            return Note(text: "Held: waiting on a permission prompt in the agent's chat. It goes out by itself once that is answered.", isAlert: false)
+        }
         if let note = outcomeNote(delivery?.outcome, detail: delivery?.detail) { return note }
         let detail = nonBlank(delivery?.detail?.trimmingCharacters(in: .whitespacesAndNewlines))
         switch delivery?.status {
@@ -288,7 +295,7 @@ enum SupervisorFormat {
         case .unauthorized:
             return ("Supervisor isn't open to this phone.", "Update OpenAGI on your main. If the other tabs fail too, re-pair in Settings.")
         case .conflict:
-            return ("That's already been handled.", "Someone or something else got there first — refresh to see the current state.")
+            return ("Already answered or changed. Nothing was sent.", "It was answered, resolved or replaced before this went out. Review the current decision.")
         case .mainConnection(let issue):
             return ("Main connection needs attention.", issue.message)
         default:
@@ -434,7 +441,34 @@ enum SupervisorFormat {
         return "Handled \(autonomy.handledCount) routine \(noun) · \(autonomy.autonomousPercent)% autonomous"
     }
 
+    static let mergeOps: Set<String> = ["merge", "merge_and_deploy"]
+
+    /// A card action OpenAGI refused, or answered in a form this app can't
+    /// read. Its HTTP status and reason; "nothing was merged" for a merge
+    /// only when the hub refused before acting.
+    static func refusalNote(_ refusal: FleetCardActRefusal, op: String) -> Note {
+        Note(text: refusal.message(merging: mergeOps.contains(op.lowercased())), isAlert: true)
+    }
+
     static func cardActNote(_ result: FleetCardActResult) -> Note {
+        // A halted merge: "Nothing was merged" only when the hub's halt class
+        // proves it (policy, refused, transient). "unknown" (GitHub could not
+        // confirm, or saw it merged at another head) may have merged: the
+        // hub's own words, with no such claim.
+        if mergeOps.contains(result.kind ?? ""), !result.ok, result.outcome != "ambiguous", result.status != "unconfirmed" {
+            let base = nonBlank(result.message) ?? "Merge halted. Check the PR on GitHub."
+            let proven = ["policy", "refused", "transient"].contains(result.haltClass ?? "")
+            guard proven, base.range(of: "nothing was merged", options: .caseInsensitive) == nil,
+                  !base.lowercased().hasPrefix("not merged") else {
+                return Note(text: base, isAlert: true)
+            }
+            return Note(text: base + (base.hasSuffix(".") ? "" : ".") + " Nothing was merged.", isAlert: true)
+        }
+        // Still running on the hub when it answered (or cut off by a hub
+        // restart): its own words, which say it is not resent.
+        if result.kind == "unconfirmed", let detail = nonBlank(result.message) {
+            return Note(text: detail, isAlert: true)
+        }
         if let note = outcomeNote(result.outcome, detail: result.delivery?.detail ?? result.message) { return note }
         let message = nonBlank(result.message)
         switch result.status {

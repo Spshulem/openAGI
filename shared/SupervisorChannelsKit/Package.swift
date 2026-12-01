@@ -5,7 +5,8 @@ let package = Package(
     name: "SupervisorChannelsKit",
     platforms: [
         .macOS(.v13),
-        .iOS(.v17)
+        .iOS(.v17),
+        .watchOS(.v10)
     ],
     products: [
         .library(

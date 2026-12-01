@@ -104,8 +104,14 @@ final class SupervisorFormatTests: XCTestCase {
         XCTAssertEqual(SupervisorFormat.deliveryNote(FleetDelivery(status: "blocked", detail: " offline "), fallback: "x"),
                        .init(text: "Not sent. Couldn't reach the agent: offline", isAlert: true))
         XCTAssertEqual(SupervisorFormat.deliveryNote(nil, fallback: "Answered."), .init(text: "Answered.", isAlert: false))
+        // Held behind a permission prompt only when the hub queued it; one it
+        // could not queue is a failure (and the reply text is kept).
+        XCTAssertFalse(SupervisorFormat.deliveryNote(FleetDelivery(status: "queued", permissionRequired: true), fallback: "x").isAlert)
+        let notQueued = SupervisorFormat.deliveryNote(FleetDelivery(status: "blocked", detail: "the queue is full", permissionRequired: true), fallback: "x")
+        XCTAssertTrue(notQueued.isAlert)
+        XCTAssertFalse(notQueued.text.hasPrefix("Held"), notQueued.text)
         XCTAssertFalse(SupervisorFormat.failureNote(.transport(URLError(.timedOut))).isAlert)
-        XCTAssertEqual(SupervisorFormat.failureNote(.conflict).text, "That's already been handled.")
+        XCTAssertEqual(SupervisorFormat.failureNote(.conflict).text, "Already answered or changed. Nothing was sent.")
         XCTAssertEqual(SupervisorFormat.errorCopy(.unauthorized).headline, "Supervisor isn't open to this phone.")
     }
 

@@ -71,7 +71,9 @@ jobs:
           import pathlib, plistlib, sys
           app = pathlib.Path(sys.argv[1])
           expected_build = sys.argv[2]
-          for rel in [".", "PlugIns/OpenAGIWidget.appex", "PlugIns/OpenAGINotify.appex"]:
+          # The embedded Watch app (bundle id ...watchkitapp, its own App Store
+          # profile in the signing kit) ships at the same build number.
+          for rel in [".", "PlugIns/OpenAGIWidget.appex", "PlugIns/OpenAGINotify.appex", "Watch/OpenAGIWatch.app"]:
               info = plistlib.load(open(app / rel / "Info.plist", "rb"))
               assert info.get("CFBundleVersion") == expected_build, f"{rel} CFBundleVersion={info.get('CFBundleVersion')} != {expected_build}"
               assert info.get("DTXcodeBuild") == "27B52", f"{rel} DTXcodeBuild={info.get('DTXcodeBuild')} != 27B52"
