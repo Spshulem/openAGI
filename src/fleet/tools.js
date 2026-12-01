@@ -1157,10 +1157,11 @@ function fleetCardTarget(supervisor, args = {}) {
     const isDefer = rawOp === "defer" || rawOp === "dismiss";
     const actionObj = isDefer ? null : (rawOp === "secondary" ? prefCard?.secondaryAction : prefCard?.primaryAction);
     const resolvedOp = isDefer ? "defer" : "preference";
-    const resolvedValue = explicitValue
-      ?? (isDefer
-        ? `keep:${cardId}`
-        : (actionObj?.value ?? (rawOp === "secondary" ? `keep:${cardId}` : cardId.replace(/^pref:/, ""))));
+    // A preference deferral/dismissal must ALWAYS keep the current setting and
+    // never carry a caller-supplied policy-changing value.
+    const resolvedValue = isDefer
+      ? `keep:${cardId}`
+      : (explicitValue ?? (actionObj?.value ?? (rawOp === "secondary" ? `keep:${cardId}` : cardId.replace(/^pref:/, ""))));
     return {
       cardId,
       op: resolvedOp,

@@ -108,10 +108,13 @@ export function isHardRedLineAction(toolName, args = null) {
     return HARD_RED_LINE_ACTIVE_WORK_OPS.has(String(args?.op ?? "").trim().toLowerCase());
   }
   if (toolName === "fleet_act_card" || toolName === "fleet_batch_cards") {
+    const isPrefCard = (item) => String(item?.cardId ?? "").trim().toLowerCase().startsWith("pref:");
+    if (isPrefCard(args)) return true;
     const op = String(args?.op ?? "").trim().toLowerCase();
     if (!op || HARD_RED_LINE_CARD_OPS.has(op) || !SAFE_CARD_TRIAGE_OPS.has(op)) return true;
     if (Array.isArray(args?.pinnedTargets)) {
       return args.pinnedTargets.some((t) => {
+        if (isPrefCard(t)) return true;
         const targetOp = String(t?.op ?? "").trim().toLowerCase();
         return !targetOp || HARD_RED_LINE_CARD_OPS.has(targetOp) || !SAFE_CARD_TRIAGE_OPS.has(targetOp);
       });

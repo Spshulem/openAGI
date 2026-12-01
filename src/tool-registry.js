@@ -397,7 +397,7 @@ export class ToolRegistry {
     const isPreferenceCardOp = (item) => {
       const op = String(item?.op ?? "").trim().toLowerCase();
       const cardId = String(item?.cardId ?? "").trim().toLowerCase();
-      return op === "preference" || op === "veto" || (cardId.startsWith("pref:") && op !== "defer" && op !== "dismiss");
+      return op === "preference" || op === "veto" || cardId.startsWith("pref:");
     };
     const isPreferenceCardMutation = (tool.name === "fleet_act_card" && isPreferenceCardOp(args))
       || (tool.name === "fleet_batch_cards" && (

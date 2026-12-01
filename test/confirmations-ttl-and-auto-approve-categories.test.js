@@ -646,30 +646,40 @@ test("autoApproveCategories enforces bounded categories, records category in act
   assert.match(dispatchStartNew.result.say, /session_launch is set to always confirm/);
   assert.equal(dispatched, 1);
 
-  // 5c. Codex P1 regression: preference-card mutation via fleet_act_card(cardId='pref:auto_approve_on')
-  //     is strictly blocked on an unrelated directive even with card_triage='auto' or global autoApprove=true!
-  const prefCardBlocked = await registry.invoke(
-    "fleet_act_card",
-    { cardId: "pref:auto_approve_on" },
-    {
-      sessionId: "devices:supervisor:main",
-      runtime,
-      __owner: owner,
-      __turn: {
-        untrusted: true,
-        intent: "Route the handoff to demo",
-        isSupervisorThread: true,
-        supervisorAutoApprove: true,
-        autoApproveCategories: allCats
-      },
-      decisionsFetch: async () => ({
-        ok: true,
-        json: async () => ({ model: "gpt-6-luna", answers: [{ name: "owner_clearly_authorized", probability: 0.99 }] })
-      })
+  // 5c. Codex P1 regressions: preference-card mutations via fleet_act_card (including forged
+  //     op='defer' with value='auto_approve_on') are strictly blocked on unrelated directives,
+  //     and fleetCardTarget forces keep:<cardId> on preference deferrals.
+  for (const [label, prefCardArgs] of [
+    ["primary pref card", { cardId: "pref:auto_approve_on" }],
+    ["forged defer value on pref card", { cardId: "pref:auto_approve_on", op: "defer", value: "auto_approve_on" }]
+  ]) {
+    const prefCardBlocked = await registry.invoke(
+      "fleet_act_card",
+      prefCardArgs,
+      {
+        sessionId: "devices:supervisor:main",
+        runtime,
+        __owner: owner,
+        __turn: {
+          untrusted: true,
+          intent: "Route the handoff to demo",
+          isSupervisorThread: true,
+          supervisorAutoApprove: true,
+          autoApproveCategories: allCats
+        },
+        decisionsFetch: async () => ({
+          ok: true,
+          json: async () => ({ model: "gpt-6-luna", answers: [{ name: "owner_clearly_authorized", probability: 0.99 }] })
+        })
+      }
+    );
+    assert.equal(prefCardBlocked.ok, true, label);
+    assert.equal(prefCardBlocked.result.status, "awaiting_owner_confirmation", `${label} must stay gated on unrelated directive`);
+    if (prefCardArgs.op === "defer") {
+      const storedPref = pendingActions.get(prefCardBlocked.result.actionId);
+      assert.equal(storedPref.args.value, "keep:pref:auto_approve_on", "preference deferral must force non-mutating keep: value");
     }
-  );
-  assert.equal(prefCardBlocked.ok, true);
-  assert.equal(prefCardBlocked.result.status, "awaiting_owner_confirmation", "preference card mutation must stay gated on unrelated directive");
+  }
   assert.equal(cardActs.length, 1);
 
   // 5d. Codex P1 round-2/3 regressions: destructive fleet_answer_question answers (infra restart,
