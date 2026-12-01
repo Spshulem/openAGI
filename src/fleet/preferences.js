@@ -30,12 +30,11 @@ export const AUTO_APPROVE_CATEGORY_MODES = Object.freeze(["default", "auto", "as
 export const AUTO_APPROVE_CATEGORIES = Object.freeze({
   session_messaging: {
     id: "session_messaging",
-    label: "Routing directives, messaging coding sessions, answering routine session questions, and provider failover",
+    label: "Routing directives, messaging coding sessions, answering routine agent questions (never permission clicks/prompts), and provider failover",
     tools: Object.freeze([
       "fleet_dispatch_goal",
       "fleet_send_message",
       "fleet_answer_question",
-      "fleet_click",
       "fleet_switch_provider",
       "reply_to_coding_agent"
     ])
@@ -60,7 +59,7 @@ export const AUTO_APPROVE_CATEGORIES = Object.freeze({
   },
   card_triage: {
     id: "card_triage",
-    label: "Non-merge, non-deploy decision card triage (defer, dismiss, fix CI, answer, reply)",
+    label: "Non-merge, non-deploy decision card triage (defer, dismiss, fix CI)",
     tools: Object.freeze([
       "fleet_act_card",
       "fleet_batch_cards"
@@ -68,9 +67,9 @@ export const AUTO_APPROVE_CATEGORIES = Object.freeze({
   }
 });
 
-const SAFE_CARD_TRIAGE_OPS = new Set(["defer", "dismiss", "fix_ci", "answer", "reply"]);
+const SAFE_CARD_TRIAGE_OPS = new Set(["defer", "dismiss", "fix_ci"]);
 const HARD_RED_LINE_CARD_OPS = new Set(["merge", "merge_and_deploy", "ship", "merge_green", "preference", "veto"]);
-const SAFE_ANSWER_QUESTION_KINDS = new Set(["agent-ask", "prompt", "agent-card"]);
+const SAFE_ANSWER_QUESTION_KINDS = new Set(["agent-ask", "agent-card"]);
 const HARD_RED_LINE_QUESTION_ANSWERS = new Set(["restart", "delete", "clean safe now", "archive", "fix it", "merge", "deploy", "ship"]);
 const HARD_RED_LINE_ACTIVE_WORK_OPS = new Set(["propose_archive", "confirm_done", "delete"]);
 const HARD_RED_LINE_TOOLS = new Set([

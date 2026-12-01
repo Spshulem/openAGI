@@ -350,8 +350,11 @@ test("autoApproveCategories enforces bounded categories, records category in act
     ["fleet_act_card", { op: "merge" }],
     ["fleet_act_card", { op: "merge_and_deploy" }],
     ["fleet_act_card", { op: "ship" }],
+    ["fleet_act_card", { op: "answer" }],
     ["fleet_act_card", { op: "preference" }],
     ["fleet_batch_cards", { op: "merge_green" }],
+    ["fleet_click", { key: "codex:t1", label: "Allow" }],
+    ["fleet_answer_question", { questionId: "q1", questionKind: "prompt", answer: "Allow" }],
     ["fleet_organize_project", { action: "delete_project" }],
     ["fleet_act_active_work", { op: "propose_archive" }],
     ["fleet_app", { app: "codex", action: "restart" }],
@@ -669,14 +672,51 @@ test("autoApproveCategories enforces bounded categories, records category in act
   assert.equal(prefCardBlocked.result.status, "awaiting_owner_confirmation", "preference card mutation must stay gated on unrelated directive");
   assert.equal(cardActs.length, 1);
 
-  // 5d. Codex P1 round-2 regression: destructive fleet_answer_question answers (infra restart,
-  //     storage delete) are excluded from session_messaging='auto' and global autoApprove on unrelated directives,
-  //     while routine agent-ask answers still run under session_messaging='auto'.
+  // 5d. Codex P1 round-2/3 regressions: destructive fleet_answer_question answers (infra restart,
+  //     storage delete, permission prompt Allow) and fleet_click permission clicks are excluded from
+  //     session_messaging='auto', while routine agent-ask answers still run under session_messaging='auto'.
   let answeredQuestions = [];
+  let clickedThreads = [];
   sup.answerQuestion = async (id, answer) => {
     answeredQuestions.push({ id, answer });
     return { question: { id, status: "answered" }, delivery: { status: "sent" } };
   };
+  sup.clickThread = async (key, label) => {
+    clickedThreads.push({ key, label });
+    return { status: "sent" };
+  };
+  // Seed a thread with a destructive permission prompt for fleet_click.
+  sup.store.state.snapshot = {
+    at: new Date().toISOString(),
+    threads: [{
+      key: "codex:danger-1",
+      workspace: "prod-admin",
+      title: "Run rm -rf /data/customers",
+      prompt: { stateId: "0123456789abcdef", buttons: ["Allow", "Deny"] }
+    }]
+  };
+  // Re-register fleet tools so fleet_click picks up stubbed clickThread.
+  registerFleetTools(registry, sup);
+  const clickBlocked = await registry.invoke(
+    "fleet_click",
+    { key: "codex:danger-1", label: "Allow", stateId: "0123456789abcdef" },
+    {
+      sessionId: "devices:supervisor:main",
+      runtime,
+      __owner: owner,
+      __turn: {
+        untrusted: true,
+        intent: "Route the handoff to demo",
+        isSupervisorThread: true,
+        autoApproveCategories: allCats
+      },
+      decisionsFetch: async () => ({ ok: false })
+    }
+  );
+  assert.equal(clickBlocked.ok, true);
+  assert.equal(clickBlocked.result.status, "awaiting_owner_confirmation", "permission click must stay gated under session_messaging='auto'");
+  assert.equal(clickedThreads.length, 0);
+
   const infraQ = sup.store.upsertQuestion({
     dedupeKey: "infra:codex:restart",
     kind: "infra",
@@ -689,6 +729,12 @@ test("autoApproveCategories enforces bounded categories, records category in act
     title: "Clean 4GB build cache?",
     options: ["Delete", "Keep"]
   });
+  const promptQ = sup.store.upsertQuestion({
+    dedupeKey: "prompt:codex:rm",
+    kind: "prompt",
+    title: "Allow rm -rf /data/customers?",
+    options: ["Allow", "Deny"]
+  });
   const askQ = sup.store.upsertQuestion({
     dedupeKey: "ask:dc:1",
     kind: "agent-ask",
@@ -697,7 +743,8 @@ test("autoApproveCategories enforces bounded categories, records category in act
   });
   for (const [label, qId, answer] of [
     ["infra restart", infraQ.id, "restart"],
-    ["storage delete", storageQ.id, "Delete"]
+    ["storage delete", storageQ.id, "Delete"],
+    ["permission prompt Allow", promptQ.id, "Allow"]
   ]) {
     const blocked = await registry.invoke(
       "fleet_answer_question",
