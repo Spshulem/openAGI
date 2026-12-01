@@ -153,11 +153,21 @@ const PROCEDURE_WORDS = /\b(?:skills?|procedures?|playbooks?|steps|workflow|from
 export const OWNER_POLICY_CORRECTION_RE = /\b(?:(?:we|i)\s+(?:don['’]?t|do\s+not)\s+need\b[^.!?\n]{0,60}\b(?:review(?:er)?|third[- ]?(?:person|party)|approval|gate)\b|(?:i\s+can|you\s+can|you\s+may|allowed\s+to|tell\s+you\s+to)\b[^.!?\n]{0,40}\badmin[- ]?merge\b|(?:don['’]?t|do\s+not|stop|never)\s+(?:ask|wait|require|demand)\b[^.!?\n]{0,60}\b(?:review(?:er)?|third[- ]?(?:person|party)|approval|gate)\b)/i;
 const SUPERVISOR_SKILL_PROPOSAL_RE = /\b(?:(?:should\s+i|shall\s+i|may\s+i|want\s+me\s+to|would\s+you\s+like\s+(?:me\s+)?to)\s+(?:create|save|update|edit|revise|rewrite|change)\s+(?:the\s+|your\s+|that\s+|my\s+)?(?:[\w-]+\s+){0,3}(?:skills?|procedures?|playbooks?)|say\s+['"]?yes\s+\d+['"]?\s+to\s+(?:update|save\/update|create)\s+(?:reusable\s+)?skill)\b/i;
 
+const AFFIRMATIVE_PROPOSAL_ASSENT_RE =
+  /^\s*(?:yes|yeah|yep|yup|sure|ok|okay|alright|go ahead|do it|do that|approve|approved|confirm|confirmed|sounds good|looks good|lgtm)(?:\s*[.!])?(?:\s+(?:please|now))?\s*$/i;
+
 export function stripQuotedProposalText(text) {
   return String(text ?? "")
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/^>.*$/gm, " ")
     .replace(/[“"][^”"\n]{1,300}[”"]/g, " ");
+}
+
+export function isExplicitOwnerAssent(intent, previousAssistantText) {
+  const value = String(intent ?? "").trim();
+  if (!value || value.length > 80) return false;
+  if (!isConversationalAssentOrChoice(value, previousAssistantText)) return false;
+  return AFFIRMATIVE_PROPOSAL_ASSENT_RE.test(value);
 }
 
 export function ownerAuthorsProcedure(context, isOwner) {
@@ -172,7 +182,7 @@ export function ownerAuthorsProcedure(context, isOwner) {
     return Boolean(
       unquotedPrev
       && SUPERVISOR_SKILL_PROPOSAL_RE.test(unquotedPrev)
-      && isConversationalAssentOrChoice(intent, unquotedPrev)
+      && isExplicitOwnerAssent(intent, unquotedPrev)
     );
   }
   return context?.__confirmed === true || isOwner;

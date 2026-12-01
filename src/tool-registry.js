@@ -12,7 +12,7 @@ import {
   spokenRequestNamesTarget
 } from "./owner-authority.js";
 import { evaluateOwnerIntentClarityWithDecisions } from "./fleet/decisions-gate.js";
-import { OWNER_POLICY_CORRECTION_RE, OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, ownerAuthorsProcedure, stripQuotedProposalText } from "./owner-guidance.js";
+import { OWNER_POLICY_CORRECTION_RE, OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, isExplicitOwnerAssent, ownerAuthorsProcedure, stripQuotedProposalText } from "./owner-guidance.js";
 import { argsDigest } from "./pending-actions.js";
 import { applySessionReasoningEffort, describeSessionReasoningEffort, normalizeReasoningEffort } from "./session-reasoning-effort.js";
 
@@ -2439,7 +2439,7 @@ function ownerStatesRule(context) {
   return Boolean(
     unquotedPrev
     && SUPERVISOR_RULE_PROPOSAL_RE.test(unquotedPrev)
-    && isConversationalAssentOrChoice(intent, unquotedPrev)
+    && isExplicitOwnerAssent(intent, unquotedPrev)
   );
 }
 
