@@ -368,6 +368,7 @@ test("Phase B.5: mute expiry, lastOwnerAt, projectAliases, multi-project grouped
     assert.ok(card);
     assert.equal(card.primaryAction?.op, "open_chat");
     assert.equal(card.secondaryAction?.op, "defer");
+    assert.equal(card.secondaryAction?.value, null, "Later snoozes; it carries no dismiss value");
 
     // Queue an owner answer for the reconciled question and verify deliverQueuedAnswers delivers it
     // even though asked set does not contain reconcile:... keys.

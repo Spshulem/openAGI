@@ -215,7 +215,10 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
       if (!question) return fail(409, "Only a question the review closed can be reopened.");
       return ok({ question, state: state() });
     }
-    const open = (state().questions ?? []).find((q) => q?.id === id);
+    // A snoozed question (the owner's Later) is off the list but still open:
+    // it can be answered or dismissed by id.
+    const current = state();
+    const open = [...(current.questions ?? []), ...(current.snoozedQuestions ?? [])].find((q) => q?.id === id);
     if (body.dismiss === true) {
       if (!open) return fail(404, "No open question with that id.");
       const question = await supervisor.dismissQuestion(id);
@@ -776,8 +779,10 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         if (!cardIds && !filter && op !== "merge_green" && op !== "fix_ci") {
           return fail(400, "Pass explicit cardIds or filter ('green_prs', 'ci_failed', 'questions', 'all').");
         }
-        const value = typeof body.value === "string" ? body.value.trim() : null;
-        if (value && value.length > REPLY_MAX) return fail(400, "Option value is too long.");
+        // Later's hours may come as a number; every other value is text.
+        const value = typeof body.value === "string" ? body.value.trim()
+          : (op === "defer" && typeof body.value === "number" && Number.isFinite(body.value) ? body.value : null);
+        if (typeof value === "string" && value.length > REPLY_MAX) return fail(400, "Option value is too long.");
         try {
           const result = await supervisor.batchActCards({
             op, filter, cardIds, value, ...sendOptions,
@@ -829,9 +834,11 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         }
         const body = (await readObject(readBody)) ?? {};
         const op = typeof body.op === "string" ? body.op.trim() : "primary";
-        const value = typeof body.value === "string" ? body.value.trim() : null;
+        // Later's hours may come as a number; every other value is text.
+        const value = typeof body.value === "string" ? body.value.trim()
+          : (op.toLowerCase() === "defer" && typeof body.value === "number" && Number.isFinite(body.value) ? body.value : null);
         const maxLen = op.toLowerCase() === "reply" ? REPLY_MAX : ANSWER_MAX;
-        if (value && value.length > maxLen) return fail(400, "Option value is too long.");
+        if (typeof value === "string" && value.length > maxLen) return fail(400, "Option value is too long.");
         // An item answer is never cut short: too long is refused, with the
         // limit, so the owner's full text stays in their draft.
         const longItem = Array.isArray(body.items)
