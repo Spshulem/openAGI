@@ -2,6 +2,7 @@ import http from "node:http";
 import https from "node:https";
 import { pinnedRemoteOrigin } from "./node-control.js";
 import { isMobileRouteAllowed } from "./mobile-node.js";
+import { resolveFleetRequestActor } from "./fleet/routes.js";
 
 // A paired worker has its own stores for its local capabilities. They are
 // never a fallback for the main's workspace. Forward the client's credential
@@ -60,7 +61,7 @@ export function mainDataTimeout(method, pathname, timeoutMs = 15_000) {
 }
 
 export function routeMainData(req, res, url, { pairing, identity, ownerAuthenticated, ownerBearerAuthenticated = false,
-  allowInsecureRemote = false, timeoutMs = 15_000 } = {}) {
+  localActor = null, allowInsecureRemote = false, timeoutMs = 15_000 } = {}) {
   if (!pairing?.remote || !isMainDataRoute(req.method, url.pathname, url.searchParams)) return false;
   if (req.headers["x-openagi-main-hop"]) {
     failure(res, 508, "main-routing-loop", "This worker's main connection loops back to another worker.");
@@ -77,7 +78,8 @@ export function routeMainData(req, res, url, { pairing, identity, ownerAuthentic
   const incomingToken = req.headers.authorization;
   const incomingID = req.headers["x-openagi-node-id"];
   const headers = { "content-type": "application/json", "x-openagi-main-hop": "1" };
-  if (!ownerBearerAuthenticated && typeof incomingToken === "string" && incomingToken.startsWith("Bearer ") && typeof incomingID === "string") {
+  const forwardIncoming = !ownerBearerAuthenticated && typeof incomingToken === "string" && incomingToken.startsWith("Bearer ") && typeof incomingID === "string";
+  if (forwardIncoming) {
     headers.authorization = incomingToken;
     headers["x-openagi-node-id"] = incomingID;
   } else if (ownerAuthenticated && !exchange) {
@@ -95,11 +97,38 @@ export function routeMainData(req, res, url, { pairing, identity, ownerAuthentic
     }
     if (token) headers.authorization = `Bearer ${token}`;
     if (scoped) headers["x-openagi-node-id"] = identity?.nodeId;
+    // Preserve who initiated the local request so main does not silently upgrade
+    // local session/agent/curl calls to "owner" via this worker's ownerProxyToken.
+    const resolvedActor = localActor ?? resolveFleetRequestActor(req, {
+      ownerTokenAuthenticated: Boolean(ownerBearerAuthenticated),
+      cookieAuthenticated: Boolean(
+        ownerAuthenticated
+        && !ownerBearerAuthenticated
+        && !url.searchParams.get("token")
+        && req.headers.cookie
+      ),
+      hasQueryToken: Boolean(url.searchParams.get("token")),
+      authEnabled: true
+    });
+    if (resolvedActor?.by && resolvedActor.by !== "owner") {
+      if (resolvedActor.by.startsWith("agent:") && typeof req.headers["x-openagi-agent-id"] === "string") {
+        headers["x-openagi-agent-id"] = req.headers["x-openagi-agent-id"];
+      } else if (resolvedActor.by.startsWith("session:") && typeof req.headers["x-openagi-session"] === "string") {
+        headers["x-openagi-session"] = req.headers["x-openagi-session"];
+      } else {
+        headers["x-openagi-forwarded-actor"] = resolvedActor.by;
+      }
+    } else if (typeof req.headers["x-openagi-client"] === "string") {
+      headers["x-openagi-client"] = req.headers["x-openagi-client"];
+    }
   } else if (!exchange) {
     failure(res, 401, "unauthorized", "A paired client credential is required.");
     return true;
   }
-  for (const key of ["accept", "if-none-match", "last-event-id", "x-openagi-timezone"]) {
+  const passthroughHeaders = forwardIncoming
+    ? ["accept", "if-none-match", "last-event-id", "x-openagi-timezone", "x-openagi-agent-id", "x-openagi-session", "x-openagi-client"]
+    : ["accept", "if-none-match", "last-event-id", "x-openagi-timezone"];
+  for (const key of passthroughHeaders) {
     if (typeof req.headers[key] === "string") headers[key] = req.headers[key];
   }
   const query = new URLSearchParams(url.searchParams);

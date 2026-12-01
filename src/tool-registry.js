@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { toolSignal } from "./message-turns.js";
 import { createId, nowIso } from "./utils.js";
 import { resolveDataDir } from "./data-dir.js";
+import { explainEmptyMcpLookup, oauthLoginNote } from "./mcp-diagnosis.js";
 import { describeSchedule, parseScheduleDays, scheduledPromptSpec, sameScheduledPrompt } from "./scheduled-prompt.js";
 import {
   intentCovers,
@@ -1212,20 +1213,38 @@ export function registerCoreTools(registry, runtime) {
     },
     handler: async (args) => {
       const all = runtime.mcp?.listTools?.() ?? [];
-      const serverFilter = typeof args?.server === "string" ? args.server.trim().toLowerCase() : "";
-      const toolFilter = typeof args?.tool === "string" ? args.tool.trim().toLowerCase() : "";
+      const serverArg = typeof args?.server === "string" ? args.server.trim() : "";
+      const toolArg = typeof args?.tool === "string" ? args.tool.trim() : "";
+      // "Rize" finds "rize"; "buildbetter_staging" finds "buildbetter staging".
+      const serverFilter = (runtime.mcp?.resolveServerName?.(serverArg) ?? serverArg).toLowerCase();
+      const toolFilter = toolArg.toLowerCase();
       const queryFilter = typeof args?.query === "string" ? args.query.trim().toLowerCase() : "";
       const matched = all.filter((item) => {
         if (serverFilter && String(item?.server ?? "").toLowerCase() !== serverFilter) return false;
-        if (toolFilter && String(item?.name ?? "").toLowerCase() !== toolFilter) return false;
+        // The model sees MCP tools as functions named mcp_<server>_<tool>;
+        // either spelling is an exact lookup.
+        if (toolFilter && String(item?.name ?? "").toLowerCase() !== toolFilter
+          && String(item?.registeredName ?? "").toLowerCase() !== toolFilter) return false;
         if (queryFilter) {
           const hay = `${item?.server ?? ""} ${item?.name ?? ""} ${item?.description ?? ""}`.toLowerCase();
           if (!hay.includes(queryFilter)) return false;
         }
         return true;
       });
+      // An empty answer says why: where this runtime is, and what state the
+      // named server is in here. Without it the agent can only guess, and its
+      // guess was "authorize again".
+      const diagnosis = matched.length === 0 && (serverArg || toolArg)
+        ? explainEmptyMcpLookup({
+          query: serverArg || null,
+          tool: toolArg || null,
+          status: serverArg ? runtime.mcp?.describeServer?.(serverArg) ?? { name: serverArg, registered: false } : null,
+          servers: runtime.mcp?.listServers?.() ?? [],
+          host: runtime.mcp?.hostContext?.() ?? null
+        })
+        : null;
       if (toolFilter) {
-        return { count: matched.length, totalCount: all.length, items: matched };
+        return { count: matched.length, totalCount: all.length, items: matched, ...(diagnosis ? { diagnosis } : {}) };
       }
       const items = matched.slice(0, 80).map((item) => {
         const desc = String(item?.description ?? "").replace(/\s+/g, " ").trim();
@@ -1246,7 +1265,8 @@ export function registerCoreTools(registry, runtime) {
         totalCount: all.length,
         compact: true,
         hint: "Compact summary view. Pass { server, tool } to inspect a tool's full schema and instructions, or invoke with run_mcp_tool.",
-        items
+        items,
+        ...(diagnosis ? { diagnosis } : {})
       };
     }
   });
@@ -1332,9 +1352,21 @@ export function registerCoreTools(registry, runtime) {
     },
     handler: async (args) => {
       if (!runtime.mcp?.connect) throw new Error("MCP registry not available.");
+      const status = runtime.mcp.describeServer?.(args.name) ?? null;
+      if (status && !status.registered) {
+        return { name: args.name, status: "not_registered", ...explainEmptyMcpLookup({ query: args.name, status, servers: runtime.mcp.listServers?.() ?? [], host: runtime.mcp.hostContext?.() ?? null }) };
+      }
+      const name = status?.name ?? args.name;
       // Fire and forget — OAuth can take minutes.
-      runtime.mcp.connect(args.name).catch(() => { /* surfaced via SSE */ });
-      return { name: args.name, status: "connecting", note: "If this server uses OAuth, an auth URL will appear in the dashboard's MCP tab." };
+      runtime.mcp.connect(name).catch(() => { /* surfaced via SSE */ });
+      const needsLogin = status?.auth === "oauth" && status.authenticated === false;
+      return {
+        name,
+        status: "connecting",
+        note: needsLogin
+          ? oauthLoginNote(runtime.mcp.hostContext?.() ?? null)
+          : "Reconnecting with the saved login if there is one. Check list_mcp_tools afterward."
+      };
     }
   });
 
@@ -2290,7 +2322,7 @@ export function registerCoreTools(registry, runtime) {
         name: server.name,
         transport: server.transport,
         note: entry.register.auth === "oauth"
-          ? "OAuth handshake initiated — user should complete it in the dashboard's MCP tab."
+          ? `OAuth handshake initiated. ${oauthLoginNote(runtime.mcp.hostContext?.() ?? null)}`
           : "Registered. Use list_mcp_tools to see what's available."
       };
     }
