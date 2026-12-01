@@ -263,10 +263,13 @@ public enum SupervisorActionResult {
             return .unconfirmed("Stopped from another device. Anything already under way may have finished; nothing was undone. Check the Supervisor chat.")
         case "not_run":
             return .notSent(reason: "not_run", detail: "It didn't run: the device that sent it was unpaired.")
+        // Ended without a reply: it may have done part of the work first
+        // (tools run before a reply is stored), so never "not sent", and no
+        // one-tap resend that could do it again.
         case "interrupted":
-            return .failed("OpenAGI restarted before the reply. Send it again as a new message", retryable: false)
+            return .unconfirmed("OpenAGI restarted before the reply. Anything already under way may have finished: check the Supervisor chat before sending it again.")
         default:
-            return .failed("Supervisor couldn't finish it. Check the Supervisor chat", retryable: false)
+            return .unconfirmed("Supervisor couldn't finish it. Anything already under way may have finished: check the Supervisor chat before sending it again.")
         }
     }
 

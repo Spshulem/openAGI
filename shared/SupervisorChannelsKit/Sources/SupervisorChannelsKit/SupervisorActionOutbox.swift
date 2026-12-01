@@ -23,6 +23,8 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
         /// gone through), as opposed to a hub refusal: the owner's retry then
         /// keeps the key. Nil: not exhausted.
         public var exhausted: Bool?
+        /// When it was first sent (its key first reached for the hub).
+        public var firstSentAt: Date?
         public var id: String { action.id }
     }
 
@@ -63,6 +65,7 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
         update(id, now: now) { entry in
             entry.state = .sending
             entry.attempts += 1
+            if entry.firstSentAt == nil { entry.firstSentAt = now }
         }
     }
 
@@ -121,6 +124,19 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
             default:
                 break
             }
+        }
+    }
+
+    /// Entries first sent longer ago than `window` whose key the hub may no
+    /// longer keep (`keyed`): a resend could run them again, so none goes out
+    /// on its own; they may have gone through, so they are unconfirmed.
+    public mutating func expireReplays(now: Date = Date(), window: TimeInterval, keyed: (Entry) -> Bool) {
+        for index in entries.indices {
+            guard case .failed(_, true) = entries[index].state,
+                  let first = entries[index].firstSentAt, now.timeIntervalSince(first) > window,
+                  keyed(entries[index]) else { continue }
+            entries[index].state = .unconfirmed("First sent too long ago for OpenAGI to recognize a resend as the same action. It may have gone through: check before sending it again.")
+            entries[index].updatedAt = now
         }
     }
 

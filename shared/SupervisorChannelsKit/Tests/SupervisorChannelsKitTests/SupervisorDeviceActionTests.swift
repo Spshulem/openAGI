@@ -207,12 +207,34 @@ final class SupervisorDeviceActionTests: XCTestCase {
             XCTAssertEqual(reason, outcome)
             XCTAssertFalse(state.hubHasIt, "it never runs")
         }
-        guard case .failed(_, false) = SupervisorActionResult.queued(duplicate: true, outcome: "failed") else { return XCTFail() }
-        // Stopped elsewhere may have been mid-run: never "nothing reached it".
-        let stopped = SupervisorActionResult.queued(duplicate: true, outcome: "stopped")
-        guard case let .unconfirmed(detail) = stopped else { return XCTFail("\(stopped)") }
-        XCTAssertTrue(detail.contains("may have finished"), detail)
-        XCTAssertTrue(stopped.hubHasIt)
+        // Stopped elsewhere, cut off by a restart, or failed: it may have
+        // done part of the work. Never "nothing reached it", never resent.
+        for outcome in ["stopped", "interrupted", "failed"] {
+            let ended = SupervisorActionResult.queued(duplicate: true, outcome: outcome)
+            guard case let .unconfirmed(detail) = ended else { return XCTFail("\(outcome): \(ended)") }
+            XCTAssertTrue(detail.contains("may have finished"), detail)
+            XCTAssertTrue(ended.hubHasIt)
+        }
+    }
+
+    func testNoResendOnItsOwnOnceTheHubNoLongerKeepsTheKey() {
+        var outbox = SupervisorActionOutbox()
+        let action = card.action(for: card.choices[0], origin: .watch)
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        outbox.enqueue(action, now: start)
+        outbox.markSending(action.id, now: start)
+        outbox.apply(action.id, state: .failed("no connection to OpenAGI", retryable: true), now: start)
+        outbox.markSending(action.id, now: start.addingTimeInterval(3600))
+        outbox.apply(action.id, state: .failed("no connection to OpenAGI", retryable: true), now: start.addingTimeInterval(3600))
+        XCTAssertEqual(outbox.entry(action.id)?.firstSentAt, start, "the first send, not the latest")
+        outbox.expireReplays(now: start.addingTimeInterval(40 * 3600), window: 46 * 3600) { _ in true }
+        XCTAssertEqual(outbox.nextToSend()?.id, action.id, "inside the window: still resent under its key")
+        var relaunched = SupervisorActionOutbox.decode(outbox.encoded())
+        relaunched.expireReplays(now: start.addingTimeInterval(47 * 3600), window: 46 * 3600) { _ in false }
+        XCTAssertEqual(relaunched.nextToSend()?.id, action.id, "only keyed actions expire")
+        relaunched.expireReplays(now: start.addingTimeInterval(47 * 3600), window: 46 * 3600) { _ in true }
+        guard case .unconfirmed = relaunched.entry(action.id)!.state else { return XCTFail("may have run: never resent") }
+        XCTAssertNil(relaunched.nextToSend())
     }
 
     func testARefusalOnTheLastTryIsRetriedUnderANewKey() {

@@ -35,9 +35,38 @@ final class SupervisorActionCenter {
     /// Per pairing: does that OpenAGI keep one card action per key? Learned
     /// once from its capabilities and kept on disk.
     @ObservationIgnored private var guardsByPairing: [String: Bool] = [:]
-    @ObservationIgnored var clientFactory: () -> DaemonClient? = {
+    @ObservationIgnored var clientFactory: () -> DaemonClient? = SupervisorActionCenter.storedPairing
+    /// What sends once the app's client is released: the stored pairing, if
+    /// any (none after the owner disconnects).
+    @ObservationIgnored var fallbackFactory: () -> DaemonClient? = SupervisorActionCenter.storedPairing
+    @ObservationIgnored private var appClient: DaemonClient?
+
+    nonisolated static func storedPairing() -> DaemonClient? {
         Credentials.load().map { DaemonClient(server: $0.server, nodeID: $0.nodeID, token: $0.token) }
     }
+
+    /// The app's client for its pairing: actions (here, from notifications,
+    /// from the Watch) go out through it while it is the app's pairing.
+    func use(_ client: DaemonClient) {
+        appClient = client
+        clientFactory = { [weak self] in self?.appClient }
+    }
+
+    /// The owner disconnected or left this pairing: nothing more goes out
+    /// through its client, even if the hub comes back into reach.
+    func release(_ client: DaemonClient) {
+        guard appClient?.pairingID == client.pairingID else { return }
+        appClient = nil
+        clientFactory = fallbackFactory
+        retryTask?.cancel()
+        retryTask = nil
+    }
+
+    /// The hub keeps a card action's idempotency key for 48 hours
+    /// (`src/fleet/act-idempotency.js`). After that a resend is no longer
+    /// recognized as the same action, so none goes out on its own (margin
+    /// for clock differences).
+    static let replayWindow: TimeInterval = 46 * 60 * 60
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -111,6 +140,7 @@ final class SupervisorActionCenter {
     /// Sends queued actions one at a time, oldest first, each only through
     /// the pairing it was confirmed for.
     func drain() {
+        expireStaleReplays()
         guard !draining, let client = clientFactory(), outbox.nextToSend(pairing: client.pairingID) != nil else { return }
         draining = true
         sendTime.begin(onExpire: {})
@@ -142,9 +172,8 @@ final class SupervisorActionCenter {
             // The shared Supervisor conversation's queue: the same
             // conversation as typed text, and the action id as the turn id,
             // so a resend is one message. The owner's Try again after the hub
-            // answered how that turn ended (a restart cut it off, it failed)
-            // is a new message: a new round, a new turn id. The same id would
-            // only get the same answer back.
+            // refused it (it ran nothing) is a new message: a new round, a new
+            // turn id. The same id would only get the same refusal back.
             do {
                 let reply = try await client.enqueueQueuedMessage(thread: .supervisor, text: text, requestId: Self.turnID(action.id, round: keyRound))
                 // A reply that does not name this message proves nothing: not
@@ -170,6 +199,21 @@ final class SupervisorActionCenter {
         guardsByPairing[pairing] = read
         defaults.set(guardsByPairing, forKey: "supervisor.cardActGuards")
         return read
+    }
+
+    /// A card action first sent before the hub's key window: no resend on its
+    /// own (the hub would no longer know it). Chat turn ids stay in history.
+    private func expireStaleReplays() {
+        let before = outbox
+        outbox.expireReplays(window: Self.replayWindow) { entry in
+            if case .chat = entry.action.kind { return false }
+            return true
+        }
+        guard outbox != before else { return }
+        save()
+        for entry in outbox.entries where before.entry(entry.id)?.state != entry.state {
+            onChange?(entry.action, entry.state)
+        }
     }
 
     /// The hub's turn ids are `[A-Za-z0-9_-]{8,128}`. Round 0 is the action

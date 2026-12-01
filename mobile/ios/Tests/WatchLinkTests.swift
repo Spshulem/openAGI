@@ -171,7 +171,7 @@ final class WatchLinkTests: XCTestCase {
     }
 
     @MainActor
-    func testTryAgainAfterTheHubSaysHowTheMessageEndedSendsANewMessage() async throws {
+    func testTryAgainAfterTheHubRefusedTheMessageSendsItAsANewOne() async throws {
         final class Seen: @unchecked Sendable { var ids: [String] = [] }
         let seen = Seen()
         StubProtocol.failure = nil
@@ -179,11 +179,13 @@ final class WatchLinkTests: XCTestCase {
             Self.requests.append(request)
             let id = Self.json(request)["requestId"] as? String ?? ""
             seen.ids.append(id)
-            // The first turn was cut off by a restart: the hub answers that
-            // id with how it ended, every time.
-            let body = id == "watch-act-5e6f7a8b"
-                ? #"{"requestId":"\#(id)","duplicate":true,"outcome":"interrupted"}"#
-                : #"{"requestId":"\#(id)","duplicate":false,"queue":{"revision":2,"items":[]}}"#
+            // The hub refused the first id (it ran nothing) and keeps that
+            // answer for it.
+            if id == "watch-act-5e6f7a8b" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 409, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"error":"queue_full","message":"The queue is full."}"#.utf8))
+            }
+            let body = #"{"requestId":"\#(id)","duplicate":false,"queue":{"revision":2,"items":[]}}"#
             return (HTTPURLResponse(url: request.url!, statusCode: 202, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
         }
         let center = center()
@@ -191,7 +193,7 @@ final class WatchLinkTests: XCTestCase {
                                             target: SupervisorActionTarget(headline: "Supervisor chat"), label: "Send", origin: .watch)
         center.submit(action)
         let ended = try await settle(center, action.id)
-        guard case .failed(_, false) = ended else { return XCTFail("ended on the hub: not retried on its own: \(ended)") }
+        guard case .failed(_, false) = ended else { return XCTFail("refused: not retried on its own: \(ended)") }
         center.retry(action.id)
         var state = ended
         for _ in 0..<200 {
@@ -199,9 +201,28 @@ final class WatchLinkTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertTrue(state.hubHasIt, "sent as a new message: \(state)")
-        XCTAssertEqual(seen.ids, ["watch-act-5e6f7a8b", "watch-act-5e6f7a8b-r1"], "a new turn id, not the ended one again")
+        XCTAssertEqual(seen.ids, ["watch-act-5e6f7a8b", "watch-act-5e6f7a8b-r1"], "a new turn id, not the refused one again")
         XCTAssertEqual(SupervisorActionCenter.turnID(String(repeating: "a", count: 140), round: 2).count, 128)
         XCTAssertTrue(SupervisorActionCenter.turnID(String(repeating: "a", count: 140), round: 2).hasSuffix("-r2"))
+    }
+
+    @MainActor
+    func testNothingGoesOutThroughAPairingTheOwnerDisconnected() async throws {
+        stub(status: 200, body: #"{"result":{"ok":true,"delivery":{"status":"sent"}}}"#)
+        let center = SupervisorActionCenter(defaults: UserDefaults(suiteName: "watch-link-release-\(UUID().uuidString)")!)
+        center.fallbackFactory = { nil }   // Disconnect cleared the stored pairing too.
+        let client = client()
+        center.use(client)
+        XCTAssertEqual(center.clientFactory()?.pairingID, client.pairingID)
+        center.release(client)
+        XCTAssertNil(center.clientFactory(), "the disconnected client is let go")
+        var action = SupervisorWatchCards.card(mergeCard).action(for: .init(label: "Merge", op: "merge", value: "merge"), origin: .watch)
+        action.pairing = client.pairingID
+        center.submit(action, fromWatch: true)
+        center.drain()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(Self.requests.filter { $0.url?.path == "/fleet/api/cards/fq_merge/act" }.isEmpty,
+                      "never sent through the pairing the owner disconnected")
     }
 
     @MainActor

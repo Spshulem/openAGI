@@ -124,8 +124,9 @@ struct RootTabView: View {
         // Confirmed actions (here, from notifications, from the Watch) go out
         // with this pairing's client; the Watch link starts with the app.
         .task {
-            let client = model.client
-            SupervisorActionCenter.shared.clientFactory = { client }
+            // Released when the owner disconnects or leaves this pairing
+            // (AppModel.revoke / detach).
+            SupervisorActionCenter.shared.use(model.client)
             SupervisorActionCenter.shared.start()
             // Also in the app-to-hub smoke (--ui-hub), so the paired Watch
             // simulator reaches the QA hub through this phone.
