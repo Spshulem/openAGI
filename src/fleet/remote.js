@@ -344,7 +344,13 @@ export class RemoteFleetSupervisor {
       state.freshness = ageFreshness(state.freshness, { now: Date.now(), unreachable });
       // The re-aged view also governs the cards: a merge card mirrored from
       // evidence that has since gone stale is not "ready now".
-      const evidence = prEvidence(state.freshness);
+      // A fresh partial read (GitHub row "error", scan not stale, last good
+      // check inside the window): the fleet computer already marked the
+      // unread cards; the ones it read stay live until that read expires.
+      const github = state.freshness.sources?.find((s) => s.id === "github") ?? null;
+      const partialStillFresh = github?.status === "error" && state.freshness.status !== "stale"
+        && Date.now() - (Date.parse(github.lastSuccessAt ?? "") || 0) <= (state.freshness.staleAfterMs ?? 0);
+      const evidence = partialStillFresh ? null : prEvidence(state.freshness);
       if (evidence && Array.isArray(state.cards)) {
         let marked = false;
         state.cards = state.cards.map((card) => {

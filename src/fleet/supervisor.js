@@ -1616,7 +1616,9 @@ export class FleetSupervisor {
         // After a partial read (the row's status "error"), a PR GitHub
         // answered at that last good check is current. Paused, offline or
         // stale (no scan since) marks every PR card.
-        const readAtLastGood = github?.status === "error" && Number.isFinite(readAt) && readAt >= (Date.parse(github?.lastSuccessAt ?? "") || Infinity);
+        // Only while that read is itself fresh and the scan is not stale.
+        const readStillFresh = Number.isFinite(readAt) && this.now() - readAt <= (freshness?.staleAfterMs ?? 0) && freshness?.status !== "stale";
+        const readAtLastGood = github?.status === "error" && readStillFresh && readAt >= (Date.parse(github?.lastSuccessAt ?? "") || Infinity);
         if (!unread && (!evidence || readAtLastGood)) return card;
         const own = {
           ...(evidence ?? { live: false, source: "github", status: "error", reason: FRESHNESS_REASONS.SOURCE_ERROR, nextRetryAt: github?.nextRetryAt ?? null, line: github?.detail ?? null }),
@@ -6538,6 +6540,8 @@ export class FleetSupervisor {
     // are idle, before autonomous nudges run.
     try { await this.drainQueuedOwnerMessages({ byKey, started, unknownPrefixes }); } catch { /* never break a tick */ }
     const attempted = await this.act(decisions, { mode, byKey, manager, started, config, items, prs, unreadPrs, unknownKinds, unknownPrefixes, cappedKinds, cardScanned, deferUi, skipReview: reason === "owner-away", storageUnknown, deferred, threadFacts });
+    // The review ran inside act: its outcome (a failure) is known only now.
+    try { this.noteModelHealth(); } catch { /* never breaks a scan */ }
     this.trackInfraBlocked(health, items, blockedKeys, { recovering: infraDecisions, attempted, unknownKinds, unknownPrefixes, mode, now: started, deferred });
 
     const finished = this.now();

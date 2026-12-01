@@ -468,6 +468,12 @@ test("a partial GitHub read: the unread PR's card says its last read, the GitHub
   assert.match(unread.kindLabel, /^Ready as of /);
   assert.match(state.catchUpSummary, /1 PR ready to merge/);
   assert.match(state.catchUpSummary, /1 PR last seen ready, not rechecked/);
+
+  // No scan for an hour: the PR read in the partial scan is old evidence too.
+  now += 60 * MIN;
+  state = supervisor.getState();
+  assert.equal(state.cards.find((card) => card.prRef === REF).readyLive, false);
+  assert.doesNotMatch(state.catchUpSummary, /ready to merge/);
 });
 
 test("with no scan for a while, a merge card is not shown as ready now", async (t) => {
@@ -606,4 +612,56 @@ test("a proactive review through the hosted hub guard is metered as model spend"
   assert.equal(evaluated, 1, "the hub guard ran");
   assert.equal(result.posted, false);
   assert.equal(supervisor.usage.summary().today.models.proactive.calls, 1);
+});
+
+test("a question review that fails shows on the models row after the scan, not only on the next one", async (t) => {
+  let now = NOW;
+  const runModel = async () => { throw new Error("codex: timed out after 180s"); };
+  Object.assign(runModel, { provider: "codex", model: "gpt-6-luna", lastRun: null });
+  const threads = [makeThread({ lastAgentText: "Should I email the customer about the outage?", lastAgentAt: new Date(NOW - 5 * MIN).toISOString(), prRefs: [] })];
+  const { supervisor } = fixture(t, { threads, read: () => new Map(), clock: () => now, review: { enabled: true }, deps: { runModel } });
+  await supervisor.tick();
+  const state = supervisor.getState();
+  assert.match(state.settings.review.lastError, /timed out/);
+  const models = source(state, "models");
+  assert.equal(models.status, "error");
+  assert.equal(models.reason, FRESHNESS_REASONS.SOURCE_ERROR);
+  assert.match(models.detail, /question review failed/);
+  assert.ok(state.freshness.banner);
+});
+
+test("the main's mirror keeps a fresh partial read's per-card result, and marks the read card once its evidence expires", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-mirror-partial-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const at = new Date(Date.now() - MIN).toISOString();
+  let health = {
+    github: { status: "error", reason: FRESHNESS_REASONS.SOURCE_ERROR, lastSuccessAt: at, lastAttemptAt: at, detail: "1 of 2 PRs unread this scan" },
+    codex: { status: "live", lastSuccessAt: at, lastAttemptAt: at }
+  };
+  const cards = () => [
+    { id: "question:fq_1", questionId: "fq_1", kind: "merge_ready", kindLabel: "PR Ready", prRef: REF, title: "app #7 ready" },
+    { id: "question:fq_2", questionId: "fq_2", kind: "merge_ready", kindLabel: "Ready as of 10:00 UTC", readyLive: false, prRef: REF2, title: "app #8 ready" }
+  ];
+  let lastTickAt = at;
+  const runtime = {
+    nodeCapabilities: {
+      dispatch: async () => ({ state: { questions: [], cards: cards(), actions: [], snapshot: null, lastTickAt,
+        freshness: buildFreshness(health, { now: Date.parse(lastTickAt), lastTickAt, scanIntervalMs: MIN }),
+        catchUpSummary: "1 PR ready to merge and 1 PR last seen ready, not rechecked." }, response: { status: 200, body: {} } })
+    },
+    events: { emit: () => {} }
+  };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "fleet-1", dataDir: dir });
+  await remote.request("GET", "/fleet/api/state");
+  let state = remote.getState();
+  assert.notEqual(state.cards.find((card) => card.prRef === REF).readyLive, false, "read this scan: still live");
+  assert.equal(state.cards.find((card) => card.prRef === REF2).readyLive, false);
+  assert.match(state.catchUpSummary, /^1 PR ready to merge/);
+  // The same partial answer, but its scan and read are two hours old now.
+  lastTickAt = new Date(Date.now() - 120 * MIN).toISOString();
+  health = { ...health, github: { ...health.github, lastSuccessAt: lastTickAt, lastAttemptAt: lastTickAt }, codex: { ...health.codex, lastSuccessAt: lastTickAt, lastAttemptAt: lastTickAt } };
+  await remote.request("GET", "/fleet/api/state");
+  state = remote.getState();
+  assert.equal(state.cards.find((card) => card.prRef === REF).readyLive, false);
+  assert.doesNotMatch(state.catchUpSummary, /ready to merge/);
 });
