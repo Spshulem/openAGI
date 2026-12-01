@@ -217,7 +217,8 @@ export class MobilePush {
     events = null,
     relayUrl = PUSH_RELAY_DEFAULT,
     fetch = globalThis.fetch,
-    now = () => Date.now(),
+    // The supervisor's clock when it has one (tests pin it), else the wall clock.
+    now = () => (typeof supervisor?.now === "function" ? supervisor.now() : Date.now()),
     timers = { setTimeout, clearTimeout },
     timing = PUSH_TIMING,
     log = (line) => console.warn(line)
