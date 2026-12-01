@@ -844,7 +844,10 @@ export class OwnerPrecedentStore {
       decisionsConfig = {},
       env = process.env,
       fetchImpl = globalThis.fetch,
-      threshold = DEFAULT_PRECEDENT_CONFIDENCE_THRESHOLD
+      threshold = DEFAULT_PRECEDENT_CONFIDENCE_THRESHOLD,
+      // The Supervisor's usage meter (usage-meter.js): both Decisions
+      // requests here are its model spend.
+      meter = null
     } = {}
   ) {
     const permCommand = thread?.meta?.pendingPermission?.rawCommand
@@ -1055,7 +1058,8 @@ export class OwnerPrecedentStore {
             url,
             model,
             timeoutMs: Number(decisionsConfig.timeoutMs) || DEFAULT_DECISIONS_TIMEOUT_MS,
-            fetchImpl
+            fetchImpl,
+            meter
           });
 
           if (res.ok) {
@@ -1134,7 +1138,8 @@ export class OwnerPrecedentStore {
           url,
           model,
           timeoutMs: Number(decisionsConfig.timeoutMs) || DEFAULT_DECISIONS_TIMEOUT_MS,
-          fetchImpl
+          fetchImpl,
+          meter
         });
         if (hygieneRes.ok) {
           const pNeedsOwner = hygieneRes.probabilities.get("requires_owner_judgment") ?? 1;

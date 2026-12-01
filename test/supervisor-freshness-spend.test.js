@@ -20,6 +20,8 @@ import { UsageMeter } from "../src/fleet/usage-meter.js";
 import { createDecisionsKeepAliveGate } from "../src/fleet/decisions-gate.js";
 import { FleetStore } from "../src/fleet/store.js";
 import { createHubProactiveGuard } from "../src/fleet/proactive-gate.js";
+import { OwnerPrecedentStore } from "../src/fleet/precedent-memory.js";
+import { ActiveWorkManager } from "../src/fleet/active-work.js";
 
 const MIN = 60_000;
 const NOW = Date.parse("2026-09-26T12:00:00.000Z");
@@ -899,4 +901,60 @@ test("the main's mirror drops a merged PR's card whatever its kind says (CI fail
   const state = remote.getState();
   assert.equal(state.questions.length, 0);
   assert.deepEqual(state.cards.map((c) => c.id), ["question:fq_10"], "its card goes with it; an unmerged PR's stays");
+});
+
+test("a precedent evaluation's Decisions request is metered", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-precedent-meter-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new OwnerPrecedentStore({ dir });
+  const records = [];
+  let requests = 0;
+  const result = await store.evaluateCandidate(
+    {
+      question: { id: "fq_hygiene", kind: "agent-ask", title: "buildbetter #7644: CI failed on flaky shard. Re-run?",
+        body: "Only e2e-shard (3) timed out on a known transient runner flake; all code checks passed.", options: ["run CI once more", "later"] },
+      thread: { key: "paseo:srv_mac.999", repo: "buildbetter-app/buildbetter" }
+    },
+    {
+      env: { OPENAI_API_KEY: "sk-test" },
+      fetchImpl: async () => { requests += 1; return { ok: true, status: 200, async json() { return { answers: [{ name: "opt_0_routine_hygiene", probability: 0.95 }, { name: "requires_owner_judgment", probability: 0.03 }], usage: { input_tokens: 420 }, model: "gpt-6-luna" }; } }; },
+      meter: (record) => records.push(record)
+    }
+  );
+  assert.equal(result.matched, true);
+  assert.ok(requests >= 1);
+  assert.equal(records.filter((r) => !r.skipped).length, requests, "every request went to the meter");
+  assert.equal(records[0].inputTokens, 420);
+  // The supervisor routes it to its own stage.
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW });
+  supervisor.usage.model("decisions:precedent", records[0]);
+  assert.equal(supervisor.usage.summary().today.models["decisions:precedent"].calls, 1);
+});
+
+test("an Active Work goal verification's Decisions request is metered", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-aw-meter-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let requests = 0;
+  const fetchImpl = async () => { requests += 1; return { ok: true, status: 200, async json() { return { answers: [{ name: "goal_accomplished", probability: 0.2 }], usage: { input_tokens: 310 }, model: "gpt-6-luna" }; } }; };
+  const usage = new UsageMeter({ now: () => NOW });
+  const manager = new ActiveWorkManager({
+    dir, supervisor: { usage },
+    config: { decisions: { enabled: true, apiKey: "sk-test" } },
+    deps: { decisionsFetch: fetchImpl, env: { OPENAI_API_KEY: "sk-test" } }
+  });
+  const tracked = manager.trackWork({ project: "BuildBetter", goal: "Ship the Q4 launch checklist", doneCriteria: "Every launch item verified" });
+  await manager.verifyGoalProgress({ id: tracked.item.id, evidenceSummary: "First batch done." });
+  assert.equal(requests, 1);
+  const row = usage.summary().today.models["decisions:active-work"];
+  assert.equal(row.calls, 1);
+  assert.equal(row.inputTokens, 310);
+});
+
+test("customer-issue routing through the route model is metered", async (t) => {
+  let routed = 0;
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW, deps: { routeModel: async () => { routed += 1; return "codex:t1"; } } });
+  const before = supervisor.usage.summary().today.models.route?.calls ?? 0;
+  await supervisor.customerIssueRunModel()("which session?");
+  assert.equal(routed, 1);
+  assert.equal(supervisor.usage.summary().today.models.route.calls, before + 1);
 });

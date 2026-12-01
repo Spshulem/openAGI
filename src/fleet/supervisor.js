@@ -1280,6 +1280,16 @@ export class FleetSupervisor {
     };
   }
 
+  // The model customer-issue routing may ask (deps.routeModel), metered:
+  // a routing call is Supervisor model spend too. Null without one.
+  customerIssueRunModel() {
+    if (typeof this.deps.routeModel !== "function") return null;
+    return async (prompt) => {
+      try { return await this.deps.routeModel(prompt); }
+      finally { this.usage.model("route", { calls: 1, items: 1 }); }
+    };
+  }
+
   recordPrOutcome(ref, outcome, { via = "event" } = {}) {
     const entry = this.store.recordTerminalPr(ref, { ...outcome, via });
     // Stands in for a read only with a known time (see withSettledPrs).
@@ -5510,7 +5520,7 @@ export class FleetSupervisor {
       text,
       state: this.getState(),
       cachedThreads: mergeThreadsWithArchives(this.lastThreads, archives, { existingOnly: true }),
-      runModel: this.deps.routeModel ?? null
+      runModel: this.customerIssueRunModel()
     });
     if (autoSend === true && routed.action === "auto_dispatch" && routed.primary?.key) {
       const sent = await this.sendOwnerMessage(routed.primary.key, routed.suggestedMessage, { deadlineAt });
@@ -7432,7 +7442,7 @@ export class FleetSupervisor {
         if (route) {
           const precNudge = await this.precedentMemory.evaluateCandidate(
             { thread, pr: itemPr, classified, activeGoal },
-            { decisionsConfig: this.config.decisions, env: this.deps.env ?? process.env, fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl }
+            { decisionsConfig: this.config.decisions, env: this.deps.env ?? process.env, fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl, meter: (record) => this.usage.model("decisions:precedent", record) }
           );
           const precPlaybook = precNudge?.precedentId ? `precedent:${precNudge.precedentId}` : null;
           const lastOwnerMs = Date.parse(thread.lastUserAt ?? "") || 0;
@@ -7730,7 +7740,8 @@ export class FleetSupervisor {
           {
             decisionsConfig: this.config.decisions,
             env: this.deps.env ?? process.env,
-            fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl
+            fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl,
+            meter: (record) => this.usage.model("decisions:precedent", record)
           }
         );
         if (precMatch?.matched && precMatch.action === "answer" && precMatch.answer) {

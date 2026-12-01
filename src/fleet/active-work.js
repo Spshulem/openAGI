@@ -1342,7 +1342,9 @@ export class ActiveWorkManager {
         url: settings.url ?? env.OPENAGI_DECISIONS_URL ?? DEFAULT_DECISIONS_URL,
         model: settings.model ?? env.OPENAGI_DECISIONS_MODEL ?? DEFAULT_DECISIONS_MODEL,
         timeoutMs: Number(settings.timeoutMs) || DEFAULT_DECISIONS_TIMEOUT_MS,
-        fetchImpl
+        fetchImpl,
+        // The Supervisor's usage meter, when it runs under one.
+        meter: typeof this.supervisor?.usage?.model === "function" ? (record) => this.supervisor.usage.model("decisions:active-work", record) : null
       });
       if (res.ok) pAccomplished = res.probabilities.get("goal_accomplished") ?? 0;
     }
@@ -2080,7 +2082,9 @@ export class ActiveWorkManager {
       url,
       model,
       timeoutMs,
-      fetchImpl
+      fetchImpl,
+      // The Supervisor's usage meter, when it runs under one.
+      meter: typeof this.supervisor?.usage?.model === "function" ? (record) => this.supervisor.usage.model("decisions:active-work", record) : null
     });
 
     if (!res.ok) {
