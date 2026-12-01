@@ -7,7 +7,9 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { quarantineFile } from "./file-utils.js";
 import { readSkill, userSkillsDir, writeSkill } from "./skill-files.js";
+import { parseSkillFile } from "./skills.js";
 
 export const DEFAULT_SUPERVISOR_SKILLS = Object.freeze([
   {
@@ -53,29 +55,165 @@ export const DEFAULT_SUPERVISOR_SKILLS = Object.freeze([
   }
 ]);
 
+function inspectSkillPath(filePath) {
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink()) return { kind: "symlink" };
+    if (stat.isFile()) return { kind: "file" };
+    return { kind: "non_file" };
+  } catch (error) {
+    if (error?.code === "ENOENT") return { kind: "missing" };
+    return { kind: "stat_error", code: error?.code ?? "EIO", message: String(error?.message ?? error) };
+  }
+}
+
 export function seedSupervisorSkills(dataDir, { skillsRegistry = null, overwrite = false } = {}) {
   const results = [];
+  let wroteAny = false;
+
   for (const spec of DEFAULT_SUPERVISOR_SKILLS) {
     const filePath = path.join(userSkillsDir(dataDir), spec.name, "SKILL.md");
-    const existing = readSkill(skillsRegistry, dataDir, spec.name);
-    const existsOnDisk = fs.existsSync(filePath);
-    if ((existing || existsOnDisk) && !overwrite) {
-      results.push({ name: spec.name, status: "kept", editable: existing ? existing.editable : true });
-      continue;
+    try {
+      const existing = readSkill(skillsRegistry, dataDir, spec.name);
+      const disk = inspectSkillPath(filePath);
+
+      if (existing && !overwrite) {
+        results.push({
+          name: spec.name,
+          status: "kept",
+          reason: existing.editable ? "already_loaded" : "already_loaded_builtin",
+          editable: existing.editable,
+          path: filePath,
+          exists: disk.kind === "file",
+          loaded: true
+        });
+        continue;
+      }
+
+      if (!existing && !overwrite && disk.kind === "symlink") {
+        results.push({
+          name: spec.name,
+          status: "kept",
+          reason: "unparseable_symlink",
+          editable: true,
+          path: filePath,
+          exists: true,
+          loaded: false
+        });
+        continue;
+      }
+
+      let quarantinedPath = null;
+      if (!existing && !overwrite && disk.kind === "file") {
+        // Confirm the file is actually readable before deciding it is corrupt;
+        // transient/permission read errors fall through to per-skill failure
+        // without quarantining user data.
+        fs.readFileSync(filePath, "utf8");
+        const parsedOnDisk = parseSkillFile(filePath, path.dirname(filePath));
+        if (parsedOnDisk) {
+          if (parsedOnDisk.name === spec.name) {
+            results.push({
+              name: spec.name,
+              status: "kept",
+              reason: "exists_on_disk",
+              editable: true,
+              path: filePath,
+              exists: true,
+              loaded: false
+            });
+            continue;
+          }
+          results.push({
+            name: spec.name,
+            status: "kept",
+            reason: "frontmatter_name_mismatch",
+            declaredName: parsedOnDisk.name,
+            editable: true,
+            path: filePath,
+            exists: true,
+            loaded: false
+          });
+          continue;
+        }
+        // Truly unparseable / truncated SKILL.md on disk (invisible to SkillRegistry):
+        // preserve every byte via quarantineFile, then seed a valid starter file so
+        // seeding converges idempotently instead of leaving 404 forever.
+        quarantinedPath = quarantineFile(filePath);
+      }
+
+      const savedPath = writeSkill(dataDir, spec.name, {
+        description: spec.description,
+        instructions: spec.instructions
+      });
+      wroteAny = true;
+      const hadExisting = Boolean(existing || (disk.kind === "file" && !quarantinedPath));
+      results.push({
+        name: spec.name,
+        status: hadExisting ? "updated" : "created",
+        reason: quarantinedPath
+          ? "recovered_unparseable_file"
+          : (hadExisting ? "overwritten" : "missing"),
+        path: savedPath,
+        ...(quarantinedPath ? { quarantinedPath } : {}),
+        exists: fs.existsSync(savedPath),
+        loaded: false
+      });
+    } catch (error) {
+      results.push({
+        name: spec.name,
+        status: "failed",
+        reason: typeof error?.code === "string" && error.code ? error.code : "write_failed",
+        error: String(error?.message ?? error).slice(0, 240),
+        path: filePath,
+        exists: fs.existsSync(filePath),
+        loaded: false
+      });
     }
-    const savedPath = writeSkill(dataDir, spec.name, {
-      description: spec.description,
-      instructions: spec.instructions
-    });
-    results.push({
-      name: spec.name,
-      status: (existing || existsOnDisk) ? "updated" : "created",
-      path: savedPath,
-      exists: fs.existsSync(savedPath)
-    });
   }
-  if (typeof skillsRegistry?.reload === "function") {
-    skillsRegistry.reload();
+
+  let reloadError = null;
+  if (typeof skillsRegistry?.reload === "function" && (wroteAny || results.some((r) => r.status === "kept" && !r.loaded))) {
+    try {
+      skillsRegistry.reload();
+    } catch (error) {
+      reloadError = String(error?.message ?? error).slice(0, 240);
+    }
   }
+
+  if (skillsRegistry) {
+    for (const entry of results) {
+      const loaded = Boolean(readSkill(skillsRegistry, dataDir, entry.name));
+      entry.loaded = loaded;
+      if ((entry.status === "created" || entry.status === "updated") && !loaded) {
+        entry.status = "failed";
+        entry.reason = reloadError ? "reload_failed" : "not_loaded_after_reload";
+        if (reloadError) entry.error = reloadError;
+      }
+    }
+  }
+
   return results;
+}
+
+export function formatSupervisorSkillSeedSummary(report = []) {
+  const created = [];
+  const updated = [];
+  const kept = [];
+  const failed = [];
+  for (const r of report) {
+    if (!r?.name) continue;
+    if (r.status === "created") created.push(`${r.name}:${r.reason ?? "created"}`);
+    else if (r.status === "updated") updated.push(`${r.name}:${r.reason ?? "updated"}`);
+    else if (r.status === "failed") failed.push(`${r.name}:${r.reason ?? "failed"}`);
+    else kept.push(`${r.name}:${r.reason ?? "kept"}`);
+  }
+  const parts = report.map((r) => `${r.name}:${r.status}/${r.reason ?? "ok"}`);
+  return {
+    status: failed.length > 0 ? "partial" : "ok",
+    created,
+    updated,
+    kept,
+    failed,
+    reason: parts.join(" ").replace(/[^A-Za-z0-9_./: -]+/g, "_").slice(0, 200)
+  };
 }
