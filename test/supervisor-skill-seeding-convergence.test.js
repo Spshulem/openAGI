@@ -263,4 +263,26 @@ test("seedSupervisorSkills converges idempotently across corrupt files, per-skil
   assert.equal(fs.readFileSync(mismatchPath, "utf8"), mismatchRaw);
   assert.equal(byName(edge, "supervisor-follow-through").status, "kept");
   assert.equal(byName(edge, "supervisor-follow-through").reason, "unparseable_symlink");
+
+  // 4. Directory symlink to an external skill dir with an unparseable SKILL.md is never quarantined or overwritten
+  const dir4 = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-skill-symdir-"));
+  const externalDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-skill-ext-"));
+  t.after(() => {
+    fs.rmSync(dir4, { recursive: true, force: true });
+    fs.rmSync(externalDir, { recursive: true, force: true });
+  });
+  const extSkillFile = path.join(externalDir, "SKILL.md");
+  fs.writeFileSync(extSkillFile, "externally managed unparseable draft", "utf8");
+  fs.mkdirSync(path.join(dir4, "skills"), { recursive: true });
+  fs.symlinkSync(externalDir, path.join(dir4, "skills", "supervisor-merge-review"));
+
+  const skills4 = new SkillRegistry({ dirs: [path.join(dir4, "skills")] });
+  const symRes = seedSupervisorSkills(dir4, { skillsRegistry: skills4 });
+  assert.equal(byName(symRes, "supervisor-merge-review").status, "kept");
+  assert.equal(byName(symRes, "supervisor-merge-review").reason, "symlink_ancestor");
+  assert.equal(byName(symRes, "supervisor-merge-review").loaded, false);
+  assert.equal(fs.readFileSync(extSkillFile, "utf8"), "externally managed unparseable draft");
+  assert.deepEqual(fs.readdirSync(externalDir), ["SKILL.md"], "external symlinked directory must not have quarantine files created");
+  assert.equal(byName(symRes, "supervisor-briefing").status, "created");
+  assert.equal(byName(symRes, "supervisor-follow-through").status, "created");
 });

@@ -55,15 +55,29 @@ export const DEFAULT_SUPERVISOR_SKILLS = Object.freeze([
   }
 ]);
 
-function inspectSkillPath(filePath) {
+function inspectSkillTarget(dataDir, slug) {
+  const skillsRoot = userSkillsDir(dataDir);
+  const skillDir = path.join(skillsRoot, slug);
+  const filePath = path.join(skillDir, "SKILL.md");
+
+  for (const ancestor of [skillsRoot, skillDir]) {
+    try {
+      const stat = fs.lstatSync(ancestor);
+      if (stat.isSymbolicLink()) return { kind: "symlink_ancestor", filePath, symlinkPath: ancestor };
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      return { kind: "stat_error", filePath, code: error?.code ?? "EIO", message: String(error?.message ?? error) };
+    }
+  }
+
   try {
     const stat = fs.lstatSync(filePath);
-    if (stat.isSymbolicLink()) return { kind: "symlink" };
-    if (stat.isFile()) return { kind: "file" };
-    return { kind: "non_file" };
+    if (stat.isSymbolicLink()) return { kind: "symlink", filePath, symlinkPath: filePath };
+    if (stat.isFile()) return { kind: "file", filePath };
+    return { kind: "non_file", filePath };
   } catch (error) {
-    if (error?.code === "ENOENT") return { kind: "missing" };
-    return { kind: "stat_error", code: error?.code ?? "EIO", message: String(error?.message ?? error) };
+    if (error?.code === "ENOENT") return { kind: "missing", filePath };
+    return { kind: "stat_error", filePath, code: error?.code ?? "EIO", message: String(error?.message ?? error) };
   }
 }
 
@@ -75,7 +89,7 @@ export function seedSupervisorSkills(dataDir, { skillsRegistry = null, overwrite
     const filePath = path.join(userSkillsDir(dataDir), spec.name, "SKILL.md");
     try {
       const existing = readSkill(skillsRegistry, dataDir, spec.name);
-      const disk = inspectSkillPath(filePath);
+      const disk = inspectSkillTarget(dataDir, spec.name);
 
       if (existing && !overwrite) {
         results.push({
@@ -90,14 +104,14 @@ export function seedSupervisorSkills(dataDir, { skillsRegistry = null, overwrite
         continue;
       }
 
-      if (!existing && !overwrite && disk.kind === "symlink") {
+      if (!existing && !overwrite && (disk.kind === "symlink" || disk.kind === "symlink_ancestor")) {
         results.push({
           name: spec.name,
           status: "kept",
-          reason: "unparseable_symlink",
+          reason: disk.kind === "symlink_ancestor" ? "symlink_ancestor" : "unparseable_symlink",
           editable: true,
           path: filePath,
-          exists: true,
+          exists: fs.existsSync(filePath),
           loaded: false
         });
         continue;
