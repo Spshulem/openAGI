@@ -533,6 +533,21 @@ public actor DaemonClient {
         return (page, queue)
     }
 
+    /// How each named turn stands on main (GET /conversations/:thread/turns),
+    /// for sends this phone never heard back about. Nil from a main older than
+    /// the route (404, or 401 for a phone): then history alone decides.
+    public func turnStates(thread: ConversationThread, conversationId: String = "main", ids: [String]) async throws -> TurnStates? {
+        guard !ids.isEmpty else { return TurnStates() }
+        var items = [URLQueryItem(name: "ids", value: ids.prefix(50).joined(separator: ","))]
+        if conversationId != "main" { items.append(URLQueryItem(name: "conversationId", value: conversationId)) }
+        let request = try authorizedRequest(path: "/conversations/\(thread.rawValue)/turns", method: "GET", queryItems: items)
+        let (data, response) = try await Self.networkCall(request, session: session)
+        guard let http = response as? HTTPURLResponse else { throw DaemonError.malformedResponse }
+        if http.statusCode == 404 || http.statusCode == 401 { return nil }
+        guard (200...299).contains(http.statusCode) else { throw DaemonError.server(http.statusCode) }
+        return try ProtocolDecoder.json.decode(TurnStates.self, from: data)
+    }
+
     // Sends one queue request. A refusal (held, conflict, already sent, full)
     // is a HubQueueRefused with the hub's own code, never a generic failure.
     private func queueCall(_ path: String, method: String, body: [String: Any]? = nil, query: [URLQueryItem] = []) async throws -> Data {
