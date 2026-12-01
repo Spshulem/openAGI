@@ -399,3 +399,20 @@ test("a handoff with files waits behind a pending question instead of answering 
   assert.equal(f.uploads.length, 0);
   assert.equal(f.sent.length, 0);
 });
+
+test("words already in the chat do not stop a new attachment from being delivered", async (t) => {
+  const { supervisor, delivered } = fixture(t);
+  const text = "Use the attached plan as the single source for the website switching motion work.";
+  const key = paseoChat(supervisor, "paseo:host.dup", { lastUserAt: "2026-11-30T11:59:00.000Z", lastUserText: text });
+  // The same words alone are still recognised as already in the chat.
+  const plain = await supervisor.sendOwnerMessage(key, text);
+  assert.equal(plain.delivery.status, "blocked");
+  assert.equal(plain.delivery.duplicate, true);
+  assert.equal(delivered.length, 0);
+  // The same words with a file the chat has never had go out, once.
+  const blob = supervisor.handoffBlobs.putBytes(Buffer.from("synthetic plan"), { name: "plan.md", mimeType: "text/markdown" });
+  const withFile = await supervisor.sendOwnerMessage(key, text, { files: [{ id: blob.id, name: "plan.md" }], idempotencyKey: "act_dup_file" });
+  assert.equal(withFile.delivery.status, "sent");
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(delivered[0].files, [{ id: blob.id, name: "plan.md" }]);
+});

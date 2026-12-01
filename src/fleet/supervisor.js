@@ -3232,7 +3232,10 @@ export class FleetSupervisor {
     // handoff (the handoff queue holds and retries it), refuse as before.
     const paseoChat = Boolean(thread && !thread.archived && (thread.kind === "paseo" || effectiveKey.startsWith("paseo:")));
     if (permissionPending && ownerChoice == null && paseoChat && !resume) {
-      const already = sameRecentOwnerText(thread, text, this.now());
+      // Text-only evidence: with files attached, the words already being in the
+      // chat says nothing about the files, so the attachment-aware delivery
+      // receipts decide instead.
+      const already = Array.isArray(files) && files.length ? null : sameRecentOwnerText(thread, text, this.now());
       if (already) {
         const detail = `already in this chat as your message at ${already}; not sent again`;
         const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "paseo-queue", detail });
@@ -3255,7 +3258,10 @@ export class FleetSupervisor {
     }
     // Already in the chat: the owner pasted it, or an earlier send that
     // looked lost got through. Sending it again would run it twice.
-    const already = sameRecentOwnerText(thread, text, this.now());
+    // Text-only evidence: with files attached, the words already being in the
+      // chat says nothing about the files, so the attachment-aware delivery
+      // receipts decide instead.
+      const already = Array.isArray(files) && files.length ? null : sameRecentOwnerText(thread, text, this.now());
     if (already) {
       const detail = `already in this chat as your message at ${already}; not sent again`;
       const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route, detail });

@@ -412,16 +412,16 @@ struct FleetReplyBox: View {
           Spacer(minLength: 0)
           if sending { ProgressView().controlSize(.small) }
           Button("Send") {
-            if FleetReplyTarget.message(draft, limit: limit) == nil && !attachedFiles.isEmpty {
-              fleet.setDraft("The owner attached the file(s) below.", for: item)
-            } else if FleetReplyTarget.message(draft, limit: limit) == nil && attachedCount > 0 {
-              fleet.setDraft("Please inspect the attached image(s).", for: item)
+            // A placeholder only stands in for an empty draft: an oversized
+            // one is never replaced (Send is disabled until it is shortened).
+            if let placeholder = FleetReplyTarget.attachmentPlaceholder(draft: draft, files: attachedFiles.count, images: attachedCount) {
+              fleet.setDraft(placeholder, for: item)
             }
             Task { await fleet.sendReply(item) }
           }
             .controlSize(.small)
             .keyboardShortcut(.return, modifiers: .command)
-            .disabled(sending || app.status == .down || (FleetReplyTarget.message(draft, limit: limit) == nil && attachedCount == 0 && attachedFiles.isEmpty))
+            .disabled(sending || app.status == .down || tooLong || (FleetReplyTarget.message(draft, limit: limit) == nil && attachedCount == 0 && attachedFiles.isEmpty))
             .help("Send to the agent (⌘↩)")
         }
       }

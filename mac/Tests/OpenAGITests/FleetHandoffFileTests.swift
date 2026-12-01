@@ -68,4 +68,13 @@ final class FleetHandoffFileTests: XCTestCase {
     XCTAssertNil(FleetReplyTarget.message(long, limit: FleetReplyTarget.limit(for: .question("fq_1"))))
     XCTAssertEqual(FleetReplyTarget.limit(for: .question("fq_1")), 2000)
   }
+
+  func testAPlaceholderNeverReplacesTheOwnersWords() {
+    let oversized = String(repeating: "x", count: FleetReplyTarget.threadMaxLength + 1)
+    XCTAssertNil(FleetReplyTarget.attachmentPlaceholder(draft: oversized, files: 1, images: 0), "an oversized draft is kept, not replaced")
+    XCTAssertNil(FleetReplyTarget.attachmentPlaceholder(draft: "Use the plan.", files: 1, images: 2))
+    XCTAssertEqual(FleetReplyTarget.attachmentPlaceholder(draft: "  \n ", files: 1, images: 0), "The owner attached the file(s) below.")
+    XCTAssertEqual(FleetReplyTarget.attachmentPlaceholder(draft: "", files: 0, images: 1), "Please inspect the attached image(s).")
+    XCTAssertNil(FleetReplyTarget.attachmentPlaceholder(draft: "", files: 0, images: 0))
+  }
 }

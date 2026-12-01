@@ -73,6 +73,15 @@ enum FleetReplyTarget: Equatable {
     return text.isEmpty || length(text) > limit ? nil : text
   }
 
+  /// The stand-in words for a send that has only attachments; nil when the
+  /// owner wrote something (an oversized draft is kept, never replaced).
+  static func attachmentPlaceholder(draft: String, files: Int, images: Int) -> String? {
+    guard draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    if files > 0 { return "The owner attached the file(s) below." }
+    if images > 0 { return "Please inspect the attached image(s)." }
+    return nil
+  }
+
   /// A chat takes the owner's text whole (the hub hands long text to it as
   /// a file); a question card's reply keeps its short cap.
   static func limit(for item: FleetOpenItem) -> Int {
