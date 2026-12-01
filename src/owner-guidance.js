@@ -164,7 +164,7 @@ export function stripQuotedProposalText(text) {
     .replace(/^(?: {4}|\t).*$/gm, " ")
     .replace(/`+[^`]*`+/g, " ")
     .replace(/[“"][^”"]*[”"]/g, " ")
-    .replace(/['‘](?!yes\s+\d+['’])[^'’\n]{1,300}['’]/gi, " ")
+    .replace(/(?<![A-Za-z0-9])['‘](?!yes\s+\d+['’])(?:[^'’\n]|(?<=[A-Za-z])['’](?=[A-Za-z])){1,300}['’](?![A-Za-z0-9])/gi, " ")
     .trim();
 }
 
@@ -194,7 +194,8 @@ export function ownerAuthorsProcedure(context, isOwner) {
     if (!isOwner) return false;
     if (turn.untrusted !== true) return true;
     const intent = String(turn.intent ?? "");
-    if (PROCEDURE_WORDS.test(intent) || OWNER_POLICY_CORRECTION_RE.test(intent)) return true;
+    const unquotedIntent = stripQuotedProposalText(intent);
+    if (PROCEDURE_WORDS.test(unquotedIntent) || OWNER_POLICY_CORRECTION_RE.test(unquotedIntent)) return true;
     const prev = typeof turn.previousAssistantText === "string" ? turn.previousAssistantText : "";
     const proposalTail = extractUnquotedProposalTail(prev);
     return Boolean(

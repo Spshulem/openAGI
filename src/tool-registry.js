@@ -12,7 +12,7 @@ import {
   spokenRequestNamesTarget
 } from "./owner-authority.js";
 import { evaluateOwnerIntentClarityWithDecisions } from "./fleet/decisions-gate.js";
-import { OWNER_POLICY_CORRECTION_RE, OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, extractUnquotedProposalTail, isExplicitOwnerAssent, ownerAuthorsProcedure } from "./owner-guidance.js";
+import { OWNER_POLICY_CORRECTION_RE, OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, extractUnquotedProposalTail, isExplicitOwnerAssent, ownerAuthorsProcedure, stripQuotedProposalText } from "./owner-guidance.js";
 import { argsDigest } from "./pending-actions.js";
 import { applySessionReasoningEffort, describeSessionReasoningEffort, normalizeReasoningEffort } from "./session-reasoning-effort.js";
 
@@ -2433,7 +2433,8 @@ function ownerStatesRule(context) {
   const turn = context?.__turn;
   if (turn?.untrusted !== true) return true;
   const intent = String(turn.intent ?? "");
-  if (RULE_WORDS.test(intent) || OWNER_POLICY_CORRECTION_RE.test(intent)) return true;
+  const unquotedIntent = stripQuotedProposalText(intent);
+  if (RULE_WORDS.test(unquotedIntent) || OWNER_POLICY_CORRECTION_RE.test(unquotedIntent)) return true;
   const prev = typeof turn.previousAssistantText === "string" ? turn.previousAssistantText : "";
   const proposalTail = extractUnquotedProposalTail(prev);
   return Boolean(

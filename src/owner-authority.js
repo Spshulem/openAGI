@@ -209,10 +209,26 @@ export const INTENT_FAMILIES = Object.freeze({
 const FAMILY_PATTERNS = new Map(Object.entries(INTENT_FAMILIES).map(([name, family]) =>
   [name, new RegExp(`${LEAD}${family.pattern ? `(?:${family.pattern})` : `(?:${family.verbs})\\b`}`, "i")]));
 
+function stripQuotedText(text) {
+  return String(text ?? "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/~~~[\s\S]*?~~~/g, " ")
+    .replace(/^\s*>.*$/gm, " ")
+    .replace(/^(?: {4}|\t).*$/gm, " ")
+    .replace(/`+[^`]*`+/g, " ")
+    .replace(/[“"][^”"]*[”"]/g, " ")
+    .replace(/(?<![A-Za-z0-9])['‘](?!yes\s+\d+['’])(?:[^'’\n]|(?<=[A-Za-z])['’](?=[A-Za-z])){1,300}['’](?![A-Za-z0-9])/gi, " ")
+    .trim();
+}
+
 export function intentFamilies(text) {
   const value = String(text ?? "");
+  const unquoted = stripQuotedText(value);
   return Object.entries(INTENT_FAMILIES)
-    .filter(([name, family]) => FAMILY_PATTERNS.get(name).test(value) && (!family.nouns || family.nouns.test(value)))
+    .filter(([name, family]) => {
+      const target = name === "skills" ? unquoted : value;
+      return FAMILY_PATTERNS.get(name).test(target) && (!family.nouns || family.nouns.test(target));
+    })
     .map(([name]) => name);
 }
 
