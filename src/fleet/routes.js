@@ -68,6 +68,13 @@ function sanitizeActorSegment(raw, maxLen = 64) {
 }
 
 const NATIVE_OWNER_CLIENTS = new Set(["openagi-mac", "openagi-ios"]);
+const FORWARDED_ACTOR_RE = /^(?:(?:agent|session|client|node):[A-Za-z0-9._:@/-]{1,64}|api-token|api-client)$/;
+
+function sanitizeForwardedActor(raw) {
+  const clean = String(raw ?? "").trim();
+  if (!clean || clean.toLowerCase() === "owner") return null;
+  return FORWARDED_ACTOR_RE.test(clean) ? clean : null;
+}
 
 // Resolve who initiated an HTTP /fleet/api/* request from server-verified auth
 // context and client headers.
@@ -76,7 +83,9 @@ const NATIVE_OWNER_CLIENTS = new Set(["openagi-mac", "openagi-ios"]);
 //   (a) the owner's own cookie-authenticated browser UI (or same-origin
 //       unauthenticated loopback UI) without bearer/query-token auth;
 //   (b) a cryptographically authenticated owner-proxy or mobile-owner node
-//       request (recorded as { by: "owner", via: "node:<id>" });
+//       request (recorded as { by: "owner", via: "node:<id>" }), unless a
+//       paired owner-proxy worker explicitly downgraded a non-owner local
+//       caller via X-OpenAGI-Forwarded-Actor;
 //   (c) the native Mac or iOS app sending X-OpenAGI-Client: openagi-mac or
 //       openagi-ios alongside a verified owner bearer token
 //       (recorded as { by: "owner", via: "client:openagi-mac" | "client:openagi-ios" }).
@@ -98,9 +107,19 @@ export function resolveFleetRequestActor(req, {
   if (sessionId) return { by: `session:${sessionId}`, via: null };
 
   const verifiedNodeId = sanitizeActorSegment(requestNodeId);
-  if ((ownerProxyAuthenticated || mobileOwnerAuthenticated) && verifiedNodeId) {
+  const forwardedHop = ownerProxyAuthenticated
+    || (ownerTokenAuthenticated && String(headers["x-openagi-main-hop"] ?? "").trim() === "1");
+  const forwardedActor = forwardedHop
+    ? sanitizeForwardedActor(headers["x-openagi-forwarded-actor"])
+    : null;
+  if (ownerProxyAuthenticated && verifiedNodeId) {
+    if (forwardedActor) return { by: forwardedActor, via: `node:${verifiedNodeId}` };
     return { by: "owner", via: `node:${verifiedNodeId}` };
   }
+  if (mobileOwnerAuthenticated && verifiedNodeId) {
+    return { by: "owner", via: `node:${verifiedNodeId}` };
+  }
+  if (forwardedActor) return { by: forwardedActor, via: null };
 
   const clientHeader = sanitizeActorSegment(headers["x-openagi-client"]);
   const clientHeaderLower = clientHeader ? clientHeader.toLowerCase() : null;
