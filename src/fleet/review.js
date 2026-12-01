@@ -19,6 +19,8 @@ export const REVIEW_CATEGORIES = Object.freeze(["live", "stale", "junk", "duplic
 const CLOSE_CATEGORIES = new Set(["stale", "junk", "duplicate", "done-elsewhere"]);
 // One call stays well under the timeout; the rest wait for the next review.
 const MAX_QUESTIONS = 15;
+// The most questions one review call sends (the usage meter reads it).
+export const REVIEW_MAX_QUESTIONS = MAX_QUESTIONS;
 const PROMPT_MAX_CHARS = 150_000;
 // Open questions outside the batch, listed briefly as duplicate targets.
 const OTHERS_MAX = 40;
@@ -551,7 +553,11 @@ export async function reviewQuestions({ questions, others = [], contextFor = nul
   for (const entry of entries) {
     if (!verdicts.has(entry.id)) verdicts.set(entry.id, { id: entry.id, decision: "keep", category: "live", reason: "no verdict from the review" });
   }
-  return capCloses(entries, settleDuplicates(verdicts, otherIds, keysById));
+  const result = capCloses(entries, settleDuplicates(verdicts, otherIds, keysById));
+  // How many questions this call actually sent (the batch cap and the
+  // prompt size can leave some for the next review): for the usage meter.
+  Object.defineProperty(result, "sent", { value: entries.length, enumerable: false });
+  return result;
 }
 
 function parseResult(stdout) {

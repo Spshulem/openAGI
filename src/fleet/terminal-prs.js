@@ -66,7 +66,16 @@ export function foldTerminalOutcome(ledger, ref, outcome, { now = Date.now() } =
   }
   const via = TERMINAL_PR_VIA.has(outcome?.via) ? outcome.via : "poll";
   const settledAt = state === "MERGED" ? outcome?.mergedAt : outcome?.closedAt;
-  if (prev?.state === "CLOSED" && state === "CLOSED") return { ledger: out, changed: false, entry: prev };
+  // A later close (reopened and closed again) moves the closure forward,
+  // so a read from between the two closes cannot lift it; an older one
+  // changes nothing.
+  if (prev?.state === "CLOSED" && state === "CLOSED") {
+    const next = toMs(outcome?.closedAt);
+    const held = toMs(prev.closedAt);
+    if (next === null || (held !== null && next <= held)) return { ledger: out, changed: false, entry: prev };
+    out[key] = { ...prev, closedAt: outcome.closedAt, verifiedAt: new Date(now).toISOString(), via: TERMINAL_PR_VIA.has(outcome?.via) ? outcome.via : prev.via };
+    return { ledger: out, changed: true, entry: out[key] };
+  }
   const entry = {
     state,
     ...(state === "MERGED" ? { mergedAt: settledAt ?? null, ...(outcome?.mergedAtInferred === true ? { mergedAtInferred: true } : {}) } : { closedAt: settledAt ?? null }),

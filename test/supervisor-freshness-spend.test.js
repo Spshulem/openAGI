@@ -665,3 +665,59 @@ test("the main's mirror keeps a fresh partial read's per-card result, and marks 
   assert.equal(state.cards.find((card) => card.prRef === REF).readyLive, false);
   assert.doesNotMatch(state.catchUpSummary, /ready to merge/);
 });
+
+test("the review meter counts the questions actually sent, not the backlog", async (t) => {
+  let now = NOW;
+  const sentPerCall = [];
+  const runModel = async (request) => {
+    const entries = JSON.parse(request.prompt.split("<questions>\n")[1].split("\n</questions>")[0]);
+    sentPerCall.push(entries.length);
+    return { reviews: entries.map((e) => ({ id: e.id, decision: "keep", category: "live", reason: "still asked" })) };
+  };
+  const asks = Array.from({ length: 20 }, (_, i) => makeThread({ key: `codex:q${i}`, id: `q${i}`, cwd: `/work/q${i}`, prRefs: [],
+    lastAgentText: `Should I email customer ${i} about the outage?`, lastAgentAt: new Date(NOW - 5 * MIN).toISOString() }));
+  const { supervisor } = fixture(t, { threads: asks, read: () => new Map(), clock: () => now, review: { enabled: true }, deps: { runModel } });
+  await supervisor.tick();
+  const review = supervisor.getState().usage.today.models.review;
+  assert.ok(sentPerCall.length >= 1);
+  assert.ok(sentPerCall.every((n) => n <= 15), "the batch is capped");
+  assert.equal(review.calls, sentPerCall.length);
+  assert.equal(review.items, sentPerCall.reduce((a, b) => a + b, 0), "items = questions sent");
+});
+
+test("an infra probe that returns its own failure is a failed read, not a live source", async (t) => {
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW });
+  supervisor.noteSourceHealth({ paseoOnly: false, storageOn: false, sourceErrors: {}, unknownPrefixes: [], at: NOW,
+    probes: { bb3: { reachable: false, error: "ssh probe timed out" }, lb: { healthy: false, detail: "unreachable: fetch failed (ECONNREFUSED)" } } });
+  let health = supervisor.store.sourceHealthState();
+  assert.equal(health.bb3.status, "error");
+  assert.match(health.bb3.detail, /timed out/);
+  assert.equal(health.bb3.lastSuccessAt, null, "no answer is no success");
+  assert.equal(health.lb.status, "error");
+  // An HTTP status codex-lb did return is an observed state: live.
+  supervisor.noteSourceHealth({ paseoOnly: false, storageOn: false, sourceErrors: {}, unknownPrefixes: [], at: NOW + MIN,
+    probes: { bb3: { reachable: true }, lb: { healthy: false, detail: "HTTP 503" } } });
+  health = supervisor.store.sourceHealthState();
+  assert.equal(health.bb3.status, "live");
+  assert.equal(health.lb.status, "live");
+  // Not configured: not listed at all.
+  supervisor.noteSourceHealth({ paseoOnly: false, storageOn: false, sourceErrors: {}, unknownPrefixes: [], at: NOW + 2 * MIN,
+    probes: { bb3: { reachable: null, error: "not configured" }, lb: { healthy: null, detail: "not configured" } } });
+  health = supervisor.store.sourceHealthState();
+  assert.equal(health.bb3, undefined);
+  assert.equal(health.lb, undefined);
+});
+
+test("a PR closed, reopened and closed again keeps the newest closure: a read from in between does not lift it", () => {
+  let ledger = {};
+  ({ ledger } = foldTerminalOutcome(ledger, REF, { state: "CLOSED", closedAt: "2026-09-26T10:00:00.000Z" }, { now: NOW }));
+  ({ ledger } = foldTerminalOutcome(ledger, REF, { state: "CLOSED", closedAt: "2026-09-26T12:00:00.000Z" }, { now: NOW }));
+  assert.equal(ledger["acme/app#7"].closedAt, "2026-09-26T12:00:00.000Z");
+  const r = foldTerminalOutcome(ledger, REF, { state: "OPEN", updatedAt: "2026-09-26T11:00:00.000Z" }, { now: NOW });
+  assert.equal(r.entry?.state, "CLOSED", "the 11:00 read is from between the closes");
+  // An older close changes nothing.
+  ({ ledger } = foldTerminalOutcome(ledger, REF, { state: "CLOSED", closedAt: "2026-09-26T09:00:00.000Z" }, { now: NOW }));
+  assert.equal(ledger["acme/app#7"].closedAt, "2026-09-26T12:00:00.000Z");
+  // A read after the newest close is a real reopen.
+  assert.equal(foldTerminalOutcome(ledger, REF, { state: "OPEN", updatedAt: "2026-09-26T12:30:00.000Z" }, { now: NOW }).entry, null);
+});

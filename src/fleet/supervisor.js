@@ -27,7 +27,7 @@ import { createNotifier, isQuietHour, resolveQuietTimeZone } from "./notify.js";
 import { buildContextRequestMessage, classifyAsk, decisionContextFromQuestion, groupItemName, renderDecisionContext, shouldHoldForContext, stripInternalIds } from "./decision-context.js";
 import { BUNDLED_PLAYBOOKS_DIR, loadOwnerNotes, loadPlaybooks, renderTemplate, userPlaybooksDir } from "./playbooks.js";
 import { agentAskKey, asksToMergePr, chooseRoute, decideInfra, decideThread, dedupeDecisions, infraHealth, ownerLabel, repeatsLastSend } from "./policy.js";
-import { createReviewRunner, questionPrRefs, reviewContext, reviewFingerprint, reviewQuestions } from "./review.js";
+import { REVIEW_MAX_QUESTIONS, createReviewRunner, questionPrRefs, reviewContext, reviewFingerprint, reviewQuestions } from "./review.js";
 import { StorageManager } from "./storage.js";
 import { FleetStore, questionLinksOf } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
@@ -6255,7 +6255,7 @@ export class FleetSupervisor {
     }
   }
 
-  noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes = [], offlineHosts = null, at }) {
+  noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes = [], offlineHosts = null, probes = {}, at }) {
     const health = this.sourceHealth;
     const asked = [
       ...(paseoOnly ? [] : ["codex", "claude", "conductor", "antigravity"]),
@@ -6263,8 +6263,24 @@ export class FleetSupervisor {
       ...(paseoOnly || this.skip.bb3 ? [] : ["bb3", "lb"]),
       ...(storageOn ? ["storage"] : [])
     ];
+    // The infra probes catch their own failures and return them: a BB3
+    // probe that did not answer, or a codex-lb that could not be reached,
+    // is a failed read (its last good check stands). An HTTP status
+    // codex-lb did return is an observed state, so the source is live.
+    // "Not configured" leaves the list.
+    const probeFailure = (source) => {
+      const probe = probes?.[source];
+      if (!probe) return null;
+      if (source === "bb3") return probe.reachable === true ? null : (probe.error ?? "BuildBot3 probe did not answer");
+      if (source === "lb") return /^(?:unreachable:|timed out)/.test(String(probe.detail ?? "")) ? probe.detail : null;
+      return null;
+    };
+    const notConfigured = (source) => (source === "bb3" && probes?.bb3?.error === "not configured")
+      || (source === "lb" && probes?.lb?.healthy === null && probes?.lb?.detail === "not configured");
     for (const source of asked) {
-      if (sourceErrors[source]) health.error(source, { detail: sourceErrors[source], nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
+      if (notConfigured(source)) { health.forget(source); continue; }
+      const failed = sourceErrors[source] ?? probeFailure(source);
+      if (failed) health.error(source, { detail: failed, nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
       else health.ok(source, { at });
     }
     // A source this configuration no longer reads (storage off, Paseo-only,
@@ -6344,7 +6360,7 @@ export class FleetSupervisor {
     const isUnknownPrefixKey = (key) => unknownPrefixes.some((prefix) => String(key ?? "").startsWith(prefix));
     // Each source's freshness, on its own: one that failed or paused never
     // holds the others back (freshness.js).
-    try { this.noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes, offlineHosts: paseoThreads?.offlineHosts ?? null, at: started }); } catch { /* never breaks a scan */ }
+    try { this.noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes, offlineHosts: paseoThreads?.offlineHosts ?? null, probes: { bb3, lb }, at: started }); } catch { /* never breaks a scan */ }
     const threads = linkUiHosts(mergeThreads({ codex: codexThreads ?? [], claude: claudeThreads ?? [], conductor: conductorThreads ?? [], antigravity: antigravityThreads ?? [], paseo: paseoThreads ?? [] }));
     const threadFacts = new Map(threads.map((thread) => [thread.key, discoveredFacts(thread)]));
     if (config.paseo?.enabled && config.paseo.only) for (const t of threads) if (t.kind !== "paseo") t.excluded = "paseo-migrated";
@@ -8041,9 +8057,11 @@ export class FleetSupervisor {
       try {
         const rest = [...others, ...ordered.filter((question) => !remaining.includes(question))];
         verdicts = await reviewQuestions({ questions: remaining, others: rest, contextFor: (question) => reviewContext(question, scope), runModel: this.reviewRunner, now, ownerNotes: this.reviewOwnerNotes() });
-        this.usage.model("review", { calls: 1, items: remaining.length, model: this.reviewRunner?.lastRun?.model ?? this.reviewRunner?.model ?? null });
+        // The batch actually sent (capped), not the backlog; no call when none was sent.
+        const sent = Number.isFinite(verdicts?.sent) ? verdicts.sent : Math.min(remaining.length, verdicts?.length ?? remaining.length);
+        if (sent > 0) this.usage.model("review", { calls: 1, items: sent, model: this.reviewRunner?.lastRun?.model ?? this.reviewRunner?.model ?? null });
       } catch (error) {
-        this.usage.model("review", { calls: 1, items: remaining.length, ok: false, model: this.reviewRunner?.lastRun?.model ?? this.reviewRunner?.model ?? null });
+        this.usage.model("review", { calls: 1, items: Math.min(remaining.length, REVIEW_MAX_QUESTIONS), ok: false, model: this.reviewRunner?.lastRun?.model ?? this.reviewRunner?.model ?? null });
         const detail = clampText(redactSecrets(error?.message ?? String(error)), 200);
         this.lastReview = { ...this.lastReview, failedAt: now, error: detail, ran: this.reviewRunner?.lastRun ?? null };
         store.recordAction({ kind: "review", playbook: "review", threadKey: null, status: "failed", reason: "review failed; questions go out unreviewed", detail });
