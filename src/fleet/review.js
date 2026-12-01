@@ -654,17 +654,28 @@ export function createReviewRunner({ config, run = runCommand, env = process.env
 
   async function runModel({ system, prompt, schema }) {
     let fallbackReason = null;
+    // Every provider request this call started, in order, with whether it
+    // gave a usable answer: the usage meter counts each one (a fallback is
+    // two requests).
+    const attempts = [];
+    runModel.lastAttempts = attempts;
     if (codex) {
+      const attempt = { provider: "codex", model: codexModel, ok: false };
+      attempts.push(attempt);
       try {
         const output = codexReviews(await codex({ prompt: `${system}\n\n${prompt}`, schema: REVIEW_SCHEMA_CODEX, model: codexModel, timeoutMs: codexTimeoutMs, stdin: true }));
+        attempt.ok = true;
         runModel.lastRun = { provider: "codex", model: codexModel, fallbackReason: null };
         return output;
       } catch (error) {
         fallbackReason = text(`codex: ${error?.message ?? String(error)}`, 160);
       }
     }
+    const fallback = { provider: "claude", model: claudeModel, ok: false };
+    attempts.push(fallback);
     try {
       const output = await runClaude({ system, prompt, schema });
+      fallback.ok = true;
       runModel.lastRun = { provider: "claude", model: claudeModel, fallbackReason };
       return output;
     } catch (error) {
@@ -677,5 +688,6 @@ export function createReviewRunner({ config, run = runCommand, env = process.env
   runModel.model = codexModel ?? claudeModel;
   runModel.fallbackModel = codexModel ? claudeModel : null;
   runModel.lastRun = null;
+  runModel.lastAttempts = [];
   return runModel;
 }

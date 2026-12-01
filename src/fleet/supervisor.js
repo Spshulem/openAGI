@@ -1280,6 +1280,19 @@ export class FleetSupervisor {
     };
   }
 
+  // Each provider request the review runner started (lastAttempts: a
+  // fallback is two), as its own call; a runner without that report counts
+  // as one call under its model.
+  meterReviewAttempts(items, ok) {
+    const runner = this.reviewRunner;
+    const attempts = Array.isArray(runner?.lastAttempts) && runner.lastAttempts.length ? runner.lastAttempts : null;
+    if (!attempts) {
+      this.usage.model("review", { calls: 1, items, ok, model: runner?.lastRun?.model ?? runner?.model ?? null });
+      return;
+    }
+    for (const attempt of attempts) this.usage.model("review", { calls: 1, items, ok: attempt.ok === true, model: attempt.model ?? null });
+  }
+
   // The model customer-issue routing may ask (deps.routeModel), metered:
   // a routing call is Supervisor model spend too. Null without one.
   customerIssueRunModel() {
@@ -4013,6 +4026,14 @@ export class FleetSupervisor {
     // dedupe/cooldown ONLY after conversation persistence succeeds.
     let agentReviewed = false;
     let deliveredLocal = false;
+    // OpenAGI's model budget is spent: a proactive update that would be
+    // reviewed by a model (hub guard or local review) waits until it resets.
+    const reviewedByModel = proactive && ((!remoteRequired && typeof this.runtime?.hubProactiveGuard?.evaluate === "function")
+      || !remoteRequired || typeof this.deps.judgeProactiveUpdate === "function");
+    if (reviewedByModel && this.modelBudgetPause()) {
+      this.usage.model("proactive", { skipped: "budget" });
+      return { posted: false, deferred: true, reason: "model_budget" };
+    }
     if (proactive && !remoteRequired && typeof this.runtime?.hubProactiveGuard?.evaluate === "function") {
       const verdict = await this.runtime.hubProactiveGuard.evaluate({
         text: cleanContent,
@@ -8122,9 +8143,9 @@ export class FleetSupervisor {
         verdicts = await reviewQuestions({ questions: remaining, others: rest, contextFor: (question) => reviewContext(question, scope), runModel: this.reviewRunner, now, ownerNotes: this.reviewOwnerNotes() });
         // The batch actually sent (capped), not the backlog; no call when none was sent.
         const sent = Number.isFinite(verdicts?.sent) ? verdicts.sent : Math.min(remaining.length, verdicts?.length ?? remaining.length);
-        if (sent > 0) this.usage.model("review", { calls: 1, items: sent, model: this.reviewRunner?.lastRun?.model ?? this.reviewRunner?.model ?? null });
+        if (sent > 0) this.meterReviewAttempts(sent, true);
       } catch (error) {
-        this.usage.model("review", { calls: 1, items: Math.min(remaining.length, REVIEW_MAX_QUESTIONS), ok: false, model: this.reviewRunner?.lastRun?.model ?? this.reviewRunner?.model ?? null });
+        this.meterReviewAttempts(Math.min(remaining.length, REVIEW_MAX_QUESTIONS), false);
         const detail = clampText(redactSecrets(error?.message ?? String(error)), 200);
         this.lastReview = { ...this.lastReview, failedAt: now, error: detail, ran: this.reviewRunner?.lastRun ?? null };
         store.recordAction({ kind: "review", playbook: "review", threadKey: null, status: "failed", reason: "review failed; questions go out unreviewed", detail });

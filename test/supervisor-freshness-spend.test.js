@@ -1007,3 +1007,40 @@ test("a verdict made without a PR the scan did not read is marked and reconsider
   await review(new Map([[REF, readyPr({ reviewDecision: "REVIEW_REQUIRED" })]]));
   assert.equal(prompts.length, 2, "and not again");
 });
+
+test("a review that falls back is metered as both of its provider requests", async (t) => {
+  let now = NOW;
+  const runModel = async (request) => {
+    const entries = JSON.parse(request.prompt.split("<questions>\n")[1].split("\n</questions>")[0]);
+    runModel.lastAttempts = [{ provider: "codex", model: "gpt-6-luna", ok: false }, { provider: "claude", model: "claude-sonnet-5", ok: true }];
+    runModel.lastRun = { provider: "claude", model: "claude-sonnet-5", fallbackReason: "codex: output was not JSON" };
+    return { reviews: entries.map((e) => ({ id: e.id, decision: "keep", category: "live", reason: "still asked" })) };
+  };
+  Object.assign(runModel, { provider: "codex", model: "gpt-6-luna", lastRun: null, lastAttempts: [] });
+  const threads = [makeThread({ lastAgentText: "Should I email the customer about the outage?", lastAgentAt: new Date(NOW - 5 * MIN).toISOString(), prRefs: [] })];
+  const { supervisor } = fixture(t, { threads, read: () => new Map(), clock: () => now, review: { enabled: true }, deps: { runModel } });
+  await supervisor.tick();
+  const review = supervisor.getState().usage.today.models.review;
+  assert.equal(review.calls, 2);
+  assert.equal(review.failed, 1);
+  assert.deepEqual(review.models, { "gpt-6-luna": 1, "claude-sonnet-5": 1 });
+});
+
+test("a spent model budget defers proactive reviews: no provider request through the hub guard or locally", async (t) => {
+  let generated = 0;
+  const provider = { name: "openai", isConfigured: () => true, model: "gpt-6-luna", generate: async () => { generated += 1; return { text: JSON.stringify({ send: true, reason: "ok", message: "A real update worth sending now." }) }; } };
+  const budget = () => ({ exceeded: true, spentUsd: 5, effectiveLimitUsd: 5 });
+  const hub = fixture(t, { read: () => new Map(), clock: () => NOW, deps: { modelBudget: budget } });
+  hub.supervisor.runtime = { agentHost: { modelProvider: provider }, hubProactiveGuard: createHubProactiveGuard({ getModelProvider: () => provider, now: () => NOW }) };
+  const viaHub = await hub.supervisor.postSupervisorChatUpdate("PR #8 needs your approval to merge.", { proactive: true, metadata: { kind: "proactive_supervisor_delta" } });
+  const local = fixture(t, { read: () => new Map(), clock: () => NOW, deps: { modelBudget: budget } });
+  local.supervisor.runtime = { agentHost: { modelProvider: provider } };
+  const viaLocal = await local.supervisor.postSupervisorChatUpdate("PR #7 needs your approval to merge.", { proactive: true, metadata: { kind: "proactive_supervisor_delta" } });
+  assert.equal(generated, 0, "no provider request while the budget is spent");
+  for (const result of [viaHub, viaLocal]) {
+    assert.equal(result.posted, false);
+    assert.equal(result.deferred, true);
+    assert.equal(result.reason, "model_budget");
+  }
+  assert.equal(hub.supervisor.usage.summary().today.models.proactive.skipped.budget, 1);
+});

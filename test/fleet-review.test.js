@@ -470,6 +470,7 @@ test("the review runs on gpt-6-luna through codex-lb, tool-free, when a provider
   assert.deepEqual(output, { reviews: [{ id: "fq_a", decision: "close", category: "stale", reason: "PR merged" }, { id: "fq_b", decision: "keep", category: "live", reason: "blocked", title: "app #7: merge?", options: ["merge now", "wait"] }] });
   assert.equal(claudeCalls.length, 0);
   assert.deepEqual(runModel.lastRun, { provider: "codex", model: "gpt-6-luna", fallbackReason: null });
+  assert.deepEqual(runModel.lastAttempts, [{ provider: "codex", model: "gpt-6-luna", ok: true }]);
   const [{ cmd, args, options, schema }] = codex;
   assert.equal(cmd, "/bin/codex-test");
   assert.deepEqual(args.slice(0, 7), ["exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", "gpt-6-luna"]);
@@ -509,6 +510,8 @@ test("a failed codex call falls back to Claude Sonnet and records which ran", as
     assert.equal(runModel.lastRun.provider, "claude");
     assert.equal(runModel.lastRun.model, "claude-sonnet-5");
     assert.match(runModel.lastRun.fallbackReason, why);
+    // Two requests started: the usage meter counts both.
+    assert.deepEqual(runModel.lastAttempts, [{ provider: "codex", model: "gpt-6-luna", ok: false }, { provider: "claude", model: "claude-sonnet-5", ok: true }]);
   }
   // Both fail: one error naming both.
   const { run } = reviewRun({ codexResult: { ...OK, code: 1, stderr: "ERROR: lb down" }, claude: { ...OK, code: 1, stderr: "You are out of usage credits" } });
