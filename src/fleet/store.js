@@ -807,7 +807,7 @@ export class FleetStore {
   // The review kept an open question. A rewrite changes the same record
   // (same dedupeKey), so its outreach copy updates in place; askedAs keeps
   // the policy's wording so the next tick's ask does not undo it.
-  recordReview(id, { title = null, options = null, fingerprint = null, reason = null, category = null, brief = null, recommendation = null, suggestedReplies = null } = {}) {
+  recordReview(id, { title = null, options = null, fingerprint = null, reason = null, category = null, brief = null, recommendation = null, suggestedReplies = null, prEvidenceMissing = false } = {}) {
     const question = this._findQuestion(id);
     if (!question || question.status !== "open") return null;
     const now = iso(this.now());
@@ -837,6 +837,9 @@ export class FleetStore {
     Object.assign(question, {
       reviewedAt: now, reviewFingerprint: fingerprint, reviewReason: clampText(reason, 160) || null, reviewCategory: category ?? null,
       reviewStreak: streak,
+      // Reviewed while its PR could not be read (the fingerprint holds the
+      // last good read): reviewed again once the PR reads live.
+      reviewPrEvidenceMissing: prEvidenceMissing === true,
       ...(nextBrief ? { reviewBrief: nextBrief } : {})
     });
     this._save();

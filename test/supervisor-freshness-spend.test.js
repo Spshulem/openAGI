@@ -808,3 +808,36 @@ test("a scan's usage includes the model calls of its proactive digest and follow
   const second = await supervisor.tick();
   assert.equal(second.usage.modelCalls, 0, "never attributed to the next scan");
 });
+
+test("a verdict made during a GitHub pause is reconsidered once the PR reads live, then not again", async (t) => {
+  let now = NOW;
+  const seen = [];
+  const runModel = async (request) => {
+    const entries = JSON.parse(request.prompt.split("<questions>\n")[1].split("\n</questions>")[0]);
+    seen.push(entries.map((e) => (e.context?.prs ?? e.prs ?? []).length));
+    return { reviews: entries.map((e) => ({ id: e.id, decision: "keep", category: "live", reason: "still asked" })) };
+  };
+  const thread = makeThread({ lastAgentText: "Should I email the customer about the outage?", lastAgentAt: new Date(NOW - 5 * MIN).toISOString() });
+  const { supervisor, throttle } = fixture(t, { threads: [thread], read: () => new Map([[REF, readyPr({ reviewDecision: "REVIEW_REQUIRED" })]]), clock: () => now, review: { enabled: true }, deps: { runModel } });
+  await supervisor.tick();
+  assert.equal(seen.length, 1, "first review, with its PR");
+  // GitHub paused; the thread moves: reviewed again, without the PR.
+  throttle.enter("primary", { resetAt: new Date(now + 60 * MIN).toISOString(), remaining: 0 });
+  thread.lastActivityAt = thread.lastAgentAt = new Date(now).toISOString();
+  now += 11 * MIN;
+  await supervisor.tick();
+  assert.equal(seen.length, 2, "activity during the pause");
+  const [question] = supervisor.getState().questions;
+  assert.equal(supervisor.store.question(question.id).reviewPrEvidenceMissing, true);
+  now += 11 * MIN;
+  await supervisor.tick();
+  assert.equal(seen.length, 2, "still paused: no call");
+  // GitHub back, same PR: that verdict is reconsidered once, with the PR.
+  now += 45 * MIN;
+  await supervisor.tick();
+  assert.equal(seen.length, 3, "reconsidered with live PR evidence");
+  assert.equal(supervisor.store.question(question.id).reviewPrEvidenceMissing, false);
+  now += 11 * MIN;
+  await supervisor.tick();
+  assert.equal(seen.length, 3, "and not again");
+});

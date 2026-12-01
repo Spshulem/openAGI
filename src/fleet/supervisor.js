@@ -8059,7 +8059,11 @@ export class FleetSupervisor {
     // evidence is paused: the model would judge an old read as live.
     const evidencePaused = (question) => questionPrRefs(question, byKey).some((ref) => unreadPrs.has(ref));
     const unreviewed = (question) => !question.reviewedAt;
-    const changed = (question) => Boolean(question.reviewedAt) && question.reviewFingerprint !== fingerprints.get(question.id);
+    // A verdict made without its PR evidence (GitHub paused at the time) is
+    // reconsidered once that PR reads live again, though the fingerprint
+    // (which holds the last good read) did not change.
+    const changed = (question) => Boolean(question.reviewedAt) && (question.reviewFingerprint !== fingerprints.get(question.id)
+      || (question.reviewPrEvidenceMissing === true && !evidencePaused(question)));
     const backoff = (question) => 2 ** Math.min(question.reviewStreak ?? 0, REVIEW_BACKOFF_MAX);
     // Timed rechecks of an unchanged question only when configured
     // (review.recheckUnchanged): unchanged evidence is not worth a call.
@@ -8104,7 +8108,7 @@ export class FleetSupervisor {
         break;
       }
       this.lastReview = { at: now, failedAt: null, error: null, ran: this.reviewRunner?.lastRun ?? null };
-      this.applyReview(verdicts, fingerprints);
+      this.applyReview(verdicts, fingerprints, new Set(remaining.filter(evidencePaused).map((question) => question.id)));
       const answered = new Set(verdicts.map((verdict) => verdict.id));
       for (const verdict of verdicts) if (!verdict.deferred) settled.add(verdict.id);
       const next = remaining.filter((question) => !answered.has(question.id));
@@ -8117,7 +8121,7 @@ export class FleetSupervisor {
     return unsettled;
   }
 
-  applyReview(verdicts, fingerprints) {
+  applyReview(verdicts, fingerprints, withoutPrEvidence = new Set()) {
     const store = this.store;
     const decisions = [];
     let deferred = 0;
@@ -8152,7 +8156,8 @@ export class FleetSupervisor {
         category: "live",
         brief: verdict.brief ?? null,
         recommendation: verdict.recommendation ?? null,
-        suggestedReplies: verdict.suggestedReplies ?? null
+        suggestedReplies: verdict.suggestedReplies ?? null,
+        prEvidenceMissing: withoutPrEvidence.has(question.id)
       });
       decisions.push({ id: question.id, decision: "keep", category: "live", reason: verdict.reason, title: kept?.title ?? question.title });
     }
