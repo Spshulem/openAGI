@@ -159,8 +159,26 @@ const AFFIRMATIVE_PROPOSAL_ASSENT_RE =
 export function stripQuotedProposalText(text) {
   return String(text ?? "")
     .replace(/```[\s\S]*?```/g, " ")
-    .replace(/^>.*$/gm, " ")
-    .replace(/[“"][^”"\n]{1,300}[”"]/g, " ");
+    .replace(/~~~[\s\S]*?~~~/g, " ")
+    .replace(/^\s*>.*$/gm, " ")
+    .replace(/^(?: {4}|\t).*$/gm, " ")
+    .replace(/`+[^`]*`+/g, " ")
+    .replace(/[“"][^”"]*[”"]/g, " ")
+    .replace(/['‘](?!yes\s+\d+['’])[^'’\n]{1,300}['’]/gi, " ")
+    .trim();
+}
+
+export function extractUnquotedProposalTail(text) {
+  const cleaned = stripQuotedProposalText(text);
+  if (!cleaned) return "";
+  const parts = cleaned
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  while (parts.length > 1 && /^(?:reply|respond|say)\s+(?:yes|no|with)\b/i.test(parts.at(-1)) && !/\?/.test(parts.at(-1))) {
+    parts.pop();
+  }
+  return parts.at(-1) ?? "";
 }
 
 export function isExplicitOwnerAssent(intent, previousAssistantText) {
@@ -178,11 +196,11 @@ export function ownerAuthorsProcedure(context, isOwner) {
     const intent = String(turn.intent ?? "");
     if (PROCEDURE_WORDS.test(intent) || OWNER_POLICY_CORRECTION_RE.test(intent)) return true;
     const prev = typeof turn.previousAssistantText === "string" ? turn.previousAssistantText : "";
-    const unquotedPrev = stripQuotedProposalText(prev);
+    const proposalTail = extractUnquotedProposalTail(prev);
     return Boolean(
-      unquotedPrev
-      && SUPERVISOR_SKILL_PROPOSAL_RE.test(unquotedPrev)
-      && isExplicitOwnerAssent(intent, unquotedPrev)
+      proposalTail
+      && SUPERVISOR_SKILL_PROPOSAL_RE.test(proposalTail)
+      && isExplicitOwnerAssent(intent, proposalTail)
     );
   }
   return context?.__confirmed === true || isOwner;

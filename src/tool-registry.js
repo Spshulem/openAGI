@@ -12,7 +12,7 @@ import {
   spokenRequestNamesTarget
 } from "./owner-authority.js";
 import { evaluateOwnerIntentClarityWithDecisions } from "./fleet/decisions-gate.js";
-import { OWNER_POLICY_CORRECTION_RE, OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, isExplicitOwnerAssent, ownerAuthorsProcedure, stripQuotedProposalText } from "./owner-guidance.js";
+import { OWNER_POLICY_CORRECTION_RE, OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, extractUnquotedProposalTail, isExplicitOwnerAssent, ownerAuthorsProcedure } from "./owner-guidance.js";
 import { argsDigest } from "./pending-actions.js";
 import { applySessionReasoningEffort, describeSessionReasoningEffort, normalizeReasoningEffort } from "./session-reasoning-effort.js";
 
@@ -2435,11 +2435,11 @@ function ownerStatesRule(context) {
   const intent = String(turn.intent ?? "");
   if (RULE_WORDS.test(intent) || OWNER_POLICY_CORRECTION_RE.test(intent)) return true;
   const prev = typeof turn.previousAssistantText === "string" ? turn.previousAssistantText : "";
-  const unquotedPrev = stripQuotedProposalText(prev);
+  const proposalTail = extractUnquotedProposalTail(prev);
   return Boolean(
-    unquotedPrev
-    && SUPERVISOR_RULE_PROPOSAL_RE.test(unquotedPrev)
-    && isExplicitOwnerAssent(intent, unquotedPrev)
+    proposalTail
+    && SUPERVISOR_RULE_PROPOSAL_RE.test(proposalTail)
+    && isExplicitOwnerAssent(intent, proposalTail)
   );
 }
 
