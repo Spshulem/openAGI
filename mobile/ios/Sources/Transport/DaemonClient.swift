@@ -533,6 +533,21 @@ public actor DaemonClient {
         return (page, queue)
     }
 
+    /// How each named turn stands on main (GET /conversations/:thread/turns),
+    /// for sends this phone never heard back about. Nil from a main older than
+    /// the route (404, or 401 for a phone): then history alone decides.
+    public func turnStates(thread: ConversationThread, conversationId: String = "main", ids: [String]) async throws -> TurnStates? {
+        guard !ids.isEmpty else { return TurnStates() }
+        var items = [URLQueryItem(name: "ids", value: ids.prefix(50).joined(separator: ","))]
+        if conversationId != "main" { items.append(URLQueryItem(name: "conversationId", value: conversationId)) }
+        let request = try authorizedRequest(path: "/conversations/\(thread.rawValue)/turns", method: "GET", queryItems: items)
+        let (data, response) = try await Self.networkCall(request, session: session)
+        guard let http = response as? HTTPURLResponse else { throw DaemonError.malformedResponse }
+        if http.statusCode == 404 || http.statusCode == 401 { return nil }
+        guard (200...299).contains(http.statusCode) else { throw DaemonError.server(http.statusCode) }
+        return try ProtocolDecoder.json.decode(TurnStates.self, from: data)
+    }
+
     // Sends one queue request. A refusal (held, conflict, already sent, full)
     // is a HubQueueRefused with the hub's own code, never a generic failure.
     private func queueCall(_ path: String, method: String, body: [String: Any]? = nil, query: [URLQueryItem] = []) async throws -> Data {
@@ -860,6 +875,9 @@ public actor DaemonClient {
     }
 
     public func fleetUpdatePreferences(cadence: String? = nil, mergePolicy: String? = nil,
+                                       autoApprove: Bool? = nil,
+                                       allowAdminMergeOnOwnerApproval: Bool? = nil,
+                                       defaultPermittedNudges: String? = nil,
                                        choice: String? = nil, vetoSlice: String? = nil,
                                        vetoActionID: String? = nil) async throws -> FleetState {
         struct Response: Decodable { let state: FleetState? }
@@ -867,6 +885,9 @@ public actor DaemonClient {
         var body: [String: Any] = [:]
         if let cadence { body["cadence"] = cadence }
         if let mergePolicy { body["mergePolicy"] = mergePolicy }
+        if let autoApprove { body["autoApprove"] = autoApprove }
+        if let allowAdminMergeOnOwnerApproval { body["allowAdminMergeOnOwnerApproval"] = allowAdminMergeOnOwnerApproval }
+        if let defaultPermittedNudges { body["defaultPermittedNudges"] = defaultPermittedNudges }
         if let choice { body["choice"] = choice }
         if let vetoSlice { body["vetoSlice"] = vetoSlice }
         if let vetoActionID { body["vetoActionId"] = vetoActionID }
@@ -1101,6 +1122,7 @@ public actor DaemonClient {
         request.httpMethod = method
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue(nodeID, forHTTPHeaderField: "X-OpenAGI-Node-ID")
+        request.setValue("openagi-ios", forHTTPHeaderField: "X-OpenAGI-Client")
         request.setValue(TimeZone.current.identifier, forHTTPHeaderField: "X-OpenAGI-Timezone")
         request.timeoutInterval = 12
         return request

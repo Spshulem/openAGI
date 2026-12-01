@@ -928,11 +928,12 @@ export class FleetStore {
     return { ...question };
   }
 
-  markQuestionNotified(id, { outreachId, pushedAt } = {}) {
+  markQuestionNotified(id, { outreachId, pushedAt, followupRemindedAt } = {}) {
     const question = this._findQuestion(id);
     if (!question) return null;
     if (outreachId) question.outreachId = outreachId;
     if (pushedAt) question.pushedAt = iso(toMs(pushedAt, this.now()));
+    if (followupRemindedAt) question.followupRemindedAt = iso(toMs(followupRemindedAt, this.now()));
     this._save();
     return { ...question };
   }

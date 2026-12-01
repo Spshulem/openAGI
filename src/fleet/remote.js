@@ -18,7 +18,7 @@ import { isSuppressedByQuietCadence, normalizePreferences } from './preferences.
 import { rankCombinedSearchResults, searchFleet } from './search.js';
 import { INLINE_TEXT_MAX, longTextFileName, longTextPointer, uploadInChunks } from './handoff-blobs.js';
 
-const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|search|workspaces|hierarchy|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|preferences|route|tasks\/claim|sessions\/start|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
+const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|search|workspaces|hierarchy|portfolio|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|preferences|route|tasks\/claim|sessions\/start|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
 
 export function createFleetCapability(supervisor) {
   const route = createFleetRoute({ supervisor });
@@ -50,6 +50,11 @@ export function createFleetCapability(supervisor) {
       if (payload.path === '/fleet/api/hierarchy') {
         if (typeof payload.body?.project === 'string') url.searchParams.set('project', payload.body.project);
         if (payload.body?.includeArchived !== undefined) url.searchParams.set('includeArchived', String(Boolean(payload.body.includeArchived)));
+        if (payload.body?.refresh !== undefined) url.searchParams.set('refresh', String(Boolean(payload.body.refresh)));
+        if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
+      }
+      if (payload.path === '/fleet/api/portfolio') {
+        if (typeof payload.body?.project === 'string') url.searchParams.set('project', payload.body.project);
         if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
       }
       if (payload.path === '/fleet/api/ask-supervisor') {
@@ -79,7 +84,12 @@ export function createFleetCapability(supervisor) {
         url.searchParams.set('limit', String(payload.body.limit));
       }
       const response = await route(payload.method, payload.path, url, async () => payload.body ?? {},
-        { deadlineAt: Number.isFinite(deadlineAt) ? deadlineAt : null, remote: true });
+        {
+          deadlineAt: Number.isFinite(deadlineAt) ? deadlineAt : null,
+          remote: true,
+          actor: typeof payload.actor === 'string' && payload.actor.trim() ? payload.actor.trim() : null,
+          actorVia: typeof payload.actorVia === 'string' && payload.actorVia.trim() ? payload.actorVia.trim() : null
+        });
       return {
         response,
         state: supervisor.getState(),
@@ -379,14 +389,21 @@ export class RemoteFleetSupervisor {
     if (count <= 1) this.pendingOutreachDecisions.delete(id);
     else this.pendingOutreachDecisions.set(id, count - 1);
   }
-  async request(method, path, body) {
+  async request(method, path, body, { actor = null, actorVia = null } = {}) {
     const sequence = ++this.requestSequence;
     let reached = false;
     let status = null;
     let responseBody = null;
     try {
       const isDelivering = method === 'POST' && (DELIVERING.test(path) || /^\/fleet\/api\/active-work\/[^/]+\/act$/.test(path));
-      const result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request', { method, path, body }, { timeoutMs: isDelivering ? DELIVERY_TIMEOUT_MS : REQUEST_TIMEOUT_MS });
+      const payload = {
+        method,
+        path,
+        body,
+        ...(typeof actor === 'string' && actor.trim() ? { actor: actor.trim() } : {}),
+        ...(typeof actorVia === 'string' && actorVia.trim() ? { actorVia: actorVia.trim() } : {})
+      };
+      const result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request', payload, { timeoutMs: isDelivering ? DELIVERY_TIMEOUT_MS : REQUEST_TIMEOUT_MS });
       if (!result?.state || !Array.isArray(result.state.questions) || !Array.isArray(result.state.actions)) throw new Error('Invalid fleet response');
       reached = true;
       if (sequence >= this.appliedSequence) {
@@ -836,9 +853,15 @@ export class RemoteFleetSupervisor {
       ...(primaryError ? { partial: true, primaryError: primaryError.message } : {})
     };
   }
-  async updatePreferences(input = {}) { return (await this.request('POST', '/fleet/api/preferences', input)).preferences; }
+  async updatePreferences(input = {}, options = {}) {
+    return (await this.request('POST', '/fleet/api/preferences', input, {
+      actor: options?.by ?? null,
+      actorVia: options?.via ?? null
+    })).preferences;
+  }
   async listWorkspaces(input = {}) { return this.request('GET', '/fleet/api/workspaces', input); }
   async getHierarchy(input = {}) { return this.request('GET', '/fleet/api/hierarchy', input); }
+  async getPortfolio(input = {}) { return this.request('GET', '/fleet/api/portfolio', input); }
   async getSupervisorWork(input = {}) { return this.request('GET', '/fleet/api/ask-supervisor', input); }
   async getOrganization() { return (await this.request('GET', '/fleet/api/projects')).organization; }
   async upsertProject(input = {}) { return this.request('POST', '/fleet/api/projects', input); }
@@ -925,10 +948,12 @@ export class RemoteFleetSupervisor {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       throw new Error('Pass a JSON object body.');
     }
-    const { cardOp, explicitIds } = normalizeBatchCardsInput(input);
+    const { actor: batchActor, actorVia: batchActorVia, ...batchBody } = input;
+    const actorOpt = { actor: batchActor ?? null, actorVia: batchActorVia ?? null };
+    const { cardOp, explicitIds } = normalizeBatchCardsInput(batchBody);
     const openLocalQuestions = this.selfFixHub ? this.selfFixHub.store.openQuestions() : [];
     if (openLocalQuestions.length === 0) {
-      const res = (await this.request('POST', '/fleet/api/cards/batch', input)).result ?? null;
+      const res = (await this.request('POST', '/fleet/api/cards/batch', batchBody, actorOpt)).result ?? null;
       if (res?.succeeded > 0) this.noteOwnerAck();
       return res;
     }
@@ -1003,7 +1028,7 @@ export class RemoteFleetSupervisor {
         }
       }
       const remoteRes = remoteIds.length > 0
-        ? ((await this.request('POST', '/fleet/api/cards/batch', { ...input, cardIds: remoteIds })).result ?? null)
+        ? ((await this.request('POST', '/fleet/api/cards/batch', { ...batchBody, cardIds: remoteIds }, actorOpt)).result ?? null)
         : null;
       const localCards = buildLocalCards(true);
       const localRes = localIds.length > 0
@@ -1018,7 +1043,7 @@ export class RemoteFleetSupervisor {
       return combined;
     }
 
-    const remoteRes = (await this.request('POST', '/fleet/api/cards/batch', input)).result ?? null;
+    const remoteRes = (await this.request('POST', '/fleet/api/cards/batch', batchBody, actorOpt)).result ?? null;
     const remainingSlots = Math.max(0, 25 - (remoteRes?.total ?? 0));
     let localRes = null;
     if (remainingSlots > 0) {
@@ -1125,7 +1150,11 @@ export class RemoteFleetSupervisor {
       }
     }
     try {
-      const res = (await this.request('POST', `/fleet/api/cards/${encodeURIComponent(cardId)}/act`, input)).result ?? null;
+      const { actor: cardActor, actorVia: cardActorVia, ...cardBody } = input ?? {};
+      const res = (await this.request('POST', `/fleet/api/cards/${encodeURIComponent(cardId)}/act`, cardBody, {
+        actor: cardActor ?? null,
+        actorVia: cardActorVia ?? null
+      })).result ?? null;
       if (res?.ok !== false) this.noteOwnerAck();
       if (res && typeof cardId === 'string') this.answerNotes.delete(cardId.replace(/^question:/, ''));
       if (!res?.delivery) return res;

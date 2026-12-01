@@ -26,6 +26,165 @@ final class ChatTurnRecoveryTests: XCTestCase {
         ConversationMessage(id: id, role: role, text: text, at: now, requestId: turn, status: status)
     }
 
+    // A send whose acknowledgment was lost: delivery unknown, never failed.
+    private func unknown(_ id: String, at offset: TimeInterval = -10) -> [ChatMessage] {
+        var user = ChatMessage(role: .user, text: "onboarding question", timestamp: now.addingTimeInterval(offset))
+        user.requestID = id
+        var reply = ChatMessage(role: .assistant, text: ChatHistoryCodec.unknownDeliveryText, timestamp: now.addingTimeInterval(offset))
+        reply.requestID = id
+        reply.deliveryUnknown = true
+        return [user, reply]
+    }
+
+    private func older(_ id: String) -> ConversationMessage {
+        ConversationMessage(id: id, role: .assistant, text: "earlier", at: now.addingTimeInterval(-3600), requestId: nil)
+    }
+
+    func testALostAcknowledgmentAfterMainAnsweredShowsTheAnswerAndResendsNothing() {
+        let server = page([older("m0"), line("m1", .user, "onboarding question", turn: "ios-1"),
+                           line("m2", .assistant, "Here is the onboarding answer.", turn: "ios-1")])
+        let result = ChatTurnRecovery.resolve(unknown("ios-1"), page: server, now: now)
+        XCTAssertEqual(result.map(\.role), [.user], "the placeholder goes; main's stored reply shows instead")
+        XCTAssertFalse(result.contains { $0.isFailed || $0.autoRetry }, "nothing is resent")
+    }
+
+    func testALostAcknowledgmentWhileMainIsStillWorkingFollowsTheTurn() {
+        let server = page([older("m0"), line("m1", .user, "onboarding question", turn: "ios-1")], inFlight: ["ios-1"])
+        let reply = try! XCTUnwrap(ChatTurnRecovery.resolve(unknown("ios-1"), page: server, now: now).last)
+        XCTAssertTrue(reply.accepted && reply.isDetached && reply.isStreaming)
+        XCTAssertFalse(reply.isFailed || reply.deliveryUnknown || reply.autoRetry)
+        XCTAssertEqual(reply.activity, ChatHistoryCodec.stillWorking)
+    }
+
+    func testASendMainNeverGotIsNotSentAndResentOnceUnderTheSameID() {
+        // The page reaches back past the send and has no line with its id.
+        let server = page([older("m0")])
+        let reply = try! XCTUnwrap(ChatTurnRecovery.resolve(unknown("ios-1"), page: server, now: now).last)
+        XCTAssertTrue(reply.isFailed && reply.retrySafe && reply.autoRetry)
+        XCTAssertFalse(reply.newRequestOnRetry, "the resend keeps its turn id: main runs it at most once")
+        XCTAssertEqual(reply.text, ChatHistoryCodec.unconfirmedText)
+    }
+
+    func testAPageThatDoesNotReachTheSendNeverConcludesItWasLost() {
+        // Only newer lines on the page, and more history behind it.
+        let newer = ConversationMessage(id: "m9", role: .assistant, text: "later", at: now, requestId: nil)
+        let server = ConversationPage(thread: "agent", messages: [newer], nextBefore: "m9", inFlight: [])
+        let local = unknown("ios-1", at: -10)
+        XCTAssertEqual(ChatTurnRecovery.resolve(local, page: server, now: now), local, "still unknown, not failed")
+        // An older main that cannot list running turns cannot say either.
+        XCTAssertEqual(ChatTurnRecovery.resolve(local, page: page([older("m0")], inFlight: nil), now: now), local)
+    }
+
+    func testASendMarkedNotSentThatArrivesLateIsReconciledToo() {
+        var local = unknown("ios-1")
+        local[1].deliveryUnknown = false
+        local[1].isFailed = true
+        local[1].autoRetry = true
+        let server = page([older("m0"), line("m1", .user, "onboarding question", turn: "ios-1"),
+                           line("m2", .assistant, "Answered after all.", turn: "ios-1")])
+        XCTAssertEqual(ChatTurnRecovery.resolve(local, page: server, now: now).map(\.role), [.user])
+    }
+
+    func testUnknownDeliverySurvivesARelaunchUnchangedAndUnfailed() {
+        var streaming = ChatMessage(role: .assistant, text: "", isStreaming: true, timestamp: now)
+        streaming.requestID = "ios-1"
+        let fromStream = ChatHistoryCodec.message(ChatHistoryCodec.saved(streaming))
+        XCTAssertTrue(fromStream.deliveryUnknown)
+        XCTAssertFalse(fromStream.isFailed || fromStream.isStreaming)
+        XCTAssertEqual(fromStream.requestID, "ios-1")
+        let restored = ChatHistoryCodec.message(ChatHistoryCodec.saved(unknown("ios-1")[1]))
+        XCTAssertTrue(restored.deliveryUnknown && restored.retrySafe)
+        XCTAssertEqual(restored.text, ChatHistoryCodec.unknownDeliveryText)
+    }
+
+    func testTheHistoryMergeKeepsAnUnknownDeliveryTurnAndItsQuestion() {
+        // Another device posted after this send; the page spans the send.
+        let local = unknown("ios-1", at: -10)
+        let other = ConversationMessage(id: "m9", role: .user, text: "from the Mac", at: now.addingTimeInterval(-5), requestId: "mac-1")
+        let merged = ChatHistoryMerge.merge(local: local, server: [older("m0"), other])
+        XCTAssertTrue(merged.contains { $0.deliveryUnknown && $0.requestID == "ios-1" }, "the placeholder survives the merge")
+        XCTAssertTrue(merged.contains { $0.role == .user && $0.text == "onboarding question" }, "and so does the question")
+        // Once main's reply to that turn is on the page, the placeholder goes.
+        let answered = ChatHistoryMerge.merge(local: local, server: [older("m0"),
+            line("m1", .user, "onboarding question", turn: "ios-1"), line("m2", .assistant, "Answer.", turn: "ios-1")])
+        XCTAssertFalse(answered.contains { $0.deliveryUnknown })
+    }
+
+    func testATurnThatLeftTheHubQueueWithoutRunningSaysSo() {
+        let removed = TurnStates(turns: [.init(requestId: "ios-1", state: "failed", code: "removed")])
+        let reply = try! XCTUnwrap(ChatTurnRecovery.apply(removed, to: unknown("ios-1")).last)
+        XCTAssertTrue(reply.isFailed)
+        XCTAssertEqual(reply.text, ChatTurnRecovery.queueEndText("removed"))
+        XCTAssertTrue(reply.newRequestOnRetry, "a retry is a new turn")
+        XCTAssertFalse(reply.autoRetry, "and only by the owner")
+        // A failure main stored, or a reply: the line stays until that record
+        // is on the phone (the conversation fetches it), never dropped blind.
+        let waiting = unknown("ios-1")
+        let stored = TurnStates(turns: [.init(requestId: "ios-1", state: "failed", code: "provider_error")])
+        XCTAssertEqual(ChatTurnRecovery.apply(stored, to: waiting), waiting)
+        let done = TurnStates(turns: [.init(requestId: "ios-1", state: "done")])
+        XCTAssertEqual(ChatTurnRecovery.apply(done, to: waiting), waiting)
+    }
+
+    func testAnInterruptedTurnIsNeverResentAutomatically() {
+        var local = unknown("ios-1")
+        local[1].deliveryUnknown = false
+        local[1].isFailed = true
+        local[1].autoRetry = true   // had been marked never received
+        let interrupted = TurnStates(turns: [.init(requestId: "ios-1", state: "interrupted")])
+        let reply = try! XCTUnwrap(ChatTurnRecovery.apply(interrupted, to: local).last)
+        XCTAssertTrue(reply.isFailed && reply.newRequestOnRetry)
+        XCTAssertFalse(reply.autoRetry, "a new id needs the owner's Retry")
+        // Never received, nothing running: the one automatic resend (same id).
+        let unknownState = TurnStates(active: [], turns: [.init(requestId: "ios-1", state: "unknown")])
+        let notSent = try! XCTUnwrap(ChatTurnRecovery.apply(unknownState, to: unknown("ios-1")).last)
+        XCTAssertTrue(notSent.isFailed && notSent.autoRetry && !notSent.newRequestOnRetry)
+        // Something still running in the thread: wait, don't resend yet.
+        let busy = TurnStates(active: [InFlightTurn(requestId: "ios-other")], turns: [.init(requestId: "ios-1", state: "unknown")])
+        XCTAssertTrue(try! XCTUnwrap(ChatTurnRecovery.apply(busy, to: unknown("ios-1")).last).deliveryUnknown)
+    }
+
+    func testAfterItsOneResendANotSentTurnIsStillCheckedAndALateArrivalShowsAsWorking() {
+        let never = TurnStates(active: [], turns: [.init(requestId: "ios-1", state: "unknown")])
+        // Main has no trace of it: "Not sent", its one resend (same id) due.
+        let first = try! XCTUnwrap(ChatTurnRecovery.apply(never, to: unknown("ios-1")).last)
+        XCTAssertTrue(first.isFailed && first.autoRetry && first.receiptCheck)
+        // That resend's acknowledgment was lost too (what retry and a lost
+        // connection leave: the same id, still checked, delivery unknown).
+        var resent = unknown("ios-1")
+        resent[1].receiptCheck = true
+        let after = try! XCTUnwrap(ChatTurnRecovery.apply(never, to: resent).last)
+        XCTAssertEqual(after.text, ChatHistoryCodec.unconfirmedText)
+        XCTAssertFalse(after.autoRetry, "never resent a second time on its own")
+        XCTAssertTrue(after.awaitsReceipt && ChatTurnRecovery.checksReceipt(after, now: now), "still asked about")
+        // Across a relaunch too: no new resend, still checked.
+        let restored = ChatHistoryCodec.message(ChatHistoryCodec.saved(after))
+        XCTAssertTrue(restored.isFailed && restored.receiptCheck && !restored.autoRetry)
+        XCTAssertTrue(ChatHistoryCodec.message(ChatHistoryCodec.saved(resent[1])).receiptCheck)
+        // The delayed send arrives and runs: shown as working, from either answer.
+        let running = TurnStates(turns: [.init(requestId: "ios-1", state: "running")])
+        let working = try! XCTUnwrap(ChatTurnRecovery.apply(running, to: [resent[0], after]).last)
+        XCTAssertTrue(working.isDetached && working.isStreaming && !working.isFailed && !working.receiptCheck)
+        let fromHistory = try! XCTUnwrap(ChatTurnRecovery.resolve([resent[0], after], page: page([older("m0")], inFlight: ["ios-1"]), now: now).last)
+        XCTAssertTrue(fromHistory.isDetached && !fromHistory.isFailed)
+        // Checked only while a send could plausibly still turn up.
+        XCTAssertFalse(ChatTurnRecovery.checksReceipt(after, now: now.addingTimeInterval(ChatTurnRecovery.staleAfter + 1)))
+    }
+
+    func testAStopFromAnotherDeviceNeverClaimsNothingRan() {
+        let stopped = TurnStates(turns: [.init(requestId: "ios-1", state: "failed", code: "stopped")])
+        let reply = try! XCTUnwrap(ChatTurnRecovery.apply(stopped, to: unknown("ios-1")).last)
+        XCTAssertTrue(reply.isFailed && reply.newRequestOnRetry && !reply.autoRetry)
+        XCTAssertEqual(reply.text, ChatTurnRecovery.stoppedElsewhereText)
+        XCTAssertFalse(reply.text.hasPrefix("Not sent"), "it may have stopped while running")
+        XCTAssertNil(ChatTurnRecovery.queueEndText("stopped"), "so its stored record is fetched")
+        // Main stored the stop (it was running): that record replaces the line.
+        let merged = ChatHistoryMerge.merge(local: [unknown("ios-1")[0], reply], server: [older("m0"),
+            line("m1", .user, "onboarding question", turn: "ios-1"),
+            line("m2", .assistant, "Stopped. Nothing was undone.", turn: "ios-1", status: "failed")])
+        XCTAssertFalse(merged.contains { $0.serverID == nil && $0.role == .assistant })
+    }
+
     func testAStillRunningTurnKeepsWorking() {
         let local = detached("ios-1")
         let result = ChatTurnRecovery.resolve(local, page: page([line("m1", .user, "plan my day", turn: "ios-1")], inFlight: ["ios-1"]), now: now)
@@ -70,13 +229,14 @@ final class ChatTurnRecoveryTests: XCTestCase {
         XCTAssertEqual(restored.activity, ChatHistoryCodec.stillWorking)
     }
 
-    func testAnUnconfirmedSendSurvivesARelaunchAsRetrySafeAndRetriedOnce() {
+    func testAnUnconfirmedSendSurvivesARelaunchAsUnknownDeliveryNotFailed() {
         var reply = ChatMessage(role: .assistant, text: "", isStreaming: true)
         reply.requestID = "ios-3"
         let restored = ChatHistoryCodec.message(ChatHistoryCodec.saved(reply))
-        XCTAssertTrue(restored.isFailed && restored.retrySafe && restored.autoRetry)
+        XCTAssertTrue(restored.deliveryUnknown && restored.retrySafe, "checked against main before any resend")
+        XCTAssertFalse(restored.isFailed || restored.autoRetry)
         XCTAssertEqual(restored.requestID, "ios-3")
-        XCTAssertEqual(restored.text, ChatHistoryCodec.unconfirmedText)
+        XCTAssertEqual(restored.text, ChatHistoryCodec.unknownDeliveryText)
     }
 
     func testARepliesWithoutATurnIdStillStopWhenTheAppCloses() {

@@ -733,8 +733,13 @@ export class ActiveWorkManager {
     // creationDefaults apply only when this call creates the goal; an update
     // that omits a setting keeps the saved one (see the existing branch).
     const createDefaults = input.creationDefaults && typeof input.creationDefaults === "object" ? input.creationDefaults : {};
+    const prefNudgeDefault = this.supervisor?.store?.preferences?.()?.defaultPermittedNudges;
     const cadence = normalizeCadence(input.cadence !== undefined ? input.cadence : createDefaults.cadence);
-    const { permittedNudges, rejectedPermissions } = normalizePermittedNudges(input.permittedNudges !== undefined ? input.permittedNudges : createDefaults.permittedNudges);
+    const { permittedNudges, rejectedPermissions } = normalizePermittedNudges(
+      input.permittedNudges !== undefined
+        ? input.permittedNudges
+        : (createDefaults.permittedNudges !== undefined ? createDefaults.permittedNudges : prefNudgeDefault)
+    );
     const owner = normalizeOwner(input.owner, rawThreadKey || null, sessionsByKey);
 
     const prRef = typeof input.prRef === "string" && parsePrRef(input.prRef.trim())
@@ -1803,7 +1808,8 @@ export class ActiveWorkManager {
     };
 
     const projectSummaries = [...scoped.reduce((groups, item) => {
-      const current = groups.get(item.project) ?? {
+      const projKey = String(item.project ?? "general").trim().toLowerCase() || "general";
+      const current = groups.get(projKey) ?? {
         project: item.project,
         total: 0,
         actionable: 0,
@@ -1813,6 +1819,9 @@ export class ActiveWorkManager {
         nextMilestones: [],
         blockers: []
       };
+      if (!/[A-Z]/.test(String(current.project ?? "")) && /[A-Z]/.test(String(item.project ?? ""))) {
+        current.project = item.project;
+      }
       current.total += 1;
       if (item.actionable) current.actionable += 1;
       current.stages[item.workflowStage] = (current.stages[item.workflowStage] ?? 0) + 1;
@@ -1824,7 +1833,7 @@ export class ActiveWorkManager {
       // but their stored milestone and blocker are no longer current.
       if (!item.outcomeVerified && item.nextMilestone) current.nextMilestones.push(item.nextMilestone);
       if (!item.outcomeVerified && item.blocker) current.blockers.push({ blocker: item.blocker, owner: item.nextActionOwner, id: item.id });
-      return groups.set(item.project, current);
+      return groups.set(projKey, current);
     }, new Map()).values()].map((summary) => ({
       ...summary,
       nextMilestones: [...new Set(summary.nextMilestones)].slice(0, 5),

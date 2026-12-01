@@ -66,6 +66,8 @@ import { composeDigest, deliverDigest } from "./outreach-digest.js";
 import { MemorySystem } from "./memory-system.js";
 import { PropagationController } from "./propagation-controller.js";
 import { SkillRegistry } from "./skills.js";
+import { formatSupervisorSkillSeedSummary, seedSupervisorSkills } from "./supervisor-skills.js";
+import { logOperationalEvent } from "./operational-log.js";
 import { installMobileCronFilter, isMobileProfile } from "./mobile-profile.js";
 import { registerCoreTools, ToolRegistry } from "./tool-registry.js";
 import { registerDefaultWorkflows, WorkflowRegistry } from "./workflow-registry.js";
@@ -1746,6 +1748,30 @@ export function createDurableRuntime(options = {}) {
   // Apply persona.md (if present) to the main agent — name + system prompt.
   // Re-applied every boot so editing the file + restarting updates the agent.
   applyPersona(runtime, dataDir);
+  if (
+    options.skills !== false
+    && options.seedSupervisorSkills === true
+    && runtime.skills
+    && (!options.skillsDir || path.resolve(options.skillsDir) === path.resolve(path.join(dataDir, "skills")))
+  ) {
+    try {
+      const report = seedSupervisorSkills(dataDir, { skillsRegistry: runtime.skills });
+      runtime.supervisorSkillSeedReport = report;
+      const summary = formatSupervisorSkillSeedSummary(report);
+      logOperationalEvent(
+        "supervisor-skills-seeded",
+        { component: "supervisor-skills", status: summary.status, reason: summary.reason },
+        summary.failed.length > 0 ? "warn" : "info"
+      );
+    } catch (error) {
+      runtime.supervisorSkillSeedReport = [];
+      logOperationalEvent(
+        "supervisor-skills-seed-failed",
+        { component: "supervisor-skills", status: "error", reason: String(error?.code || "seed_error").slice(0, 80) },
+        "warn"
+      );
+    }
+  }
   runtime.reconcilePrincipleVectors();
   // Reconnect previously-authorized MCP servers on boot, silently — servers
   // with a cached OAuth token / bearer key / stdio command come back "live"

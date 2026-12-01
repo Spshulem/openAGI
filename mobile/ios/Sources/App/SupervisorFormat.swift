@@ -491,6 +491,7 @@ enum SupervisorFormat {
 
     static func mergePolicyLabel(_ policy: String) -> String {
         switch policy {
+        case "admin_when_owner_approves": return "Admin merge if only review blocks (after tap)"
         case "queue_when_green": return "Queue merge when CI passes (after tap)"
         default: return "Confirm only when CI is green"
         }

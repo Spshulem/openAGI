@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import { clampText, redactSecrets } from "./contracts.js";
 
 export const MERGE_POLICIES = Object.freeze(["manual_confirm", "queue_when_green", "admin_when_owner_approves"]);
+export const DEFAULT_NUDGE_MODES = Object.freeze(["none", "propose_only", "resume_owner"]);
 export const CADENCE_MODES = Object.freeze(["off", "quiet_until_ready", "balanced", "detailed"]);
 export const PASEO_PROVIDERS = Object.freeze(["claude", "codex", "antigravity", "auto"]);
 export const PASEO_PERMISSION_MODES = Object.freeze(["bypass", "auto", "ask"]);
@@ -64,6 +65,8 @@ export function defaultPreferences() {
     autoApprove: true,
     mergePolicy: "manual_confirm",
     allowAdminMergeOnOwnerApproval: false,
+    defaultPermittedNudges: "propose_only",
+    followupReminderHours: null,
     cadence: "balanced",
     checkinCooldownMinutes: null,
     checkinFormat: null,
@@ -89,6 +92,13 @@ export function normalizePreferences(raw) {
   const allowAdminMergeOnOwnerApproval = typeof raw.allowAdminMergeOnOwnerApproval === "boolean"
     ? raw.allowAdminMergeOnOwnerApproval
     : mergePolicy === "admin_when_owner_approves";
+  const defaultPermittedNudges = DEFAULT_NUDGE_MODES.includes(raw.defaultPermittedNudges)
+    ? raw.defaultPermittedNudges
+    : base.defaultPermittedNudges;
+  const rawReminder = raw.followupReminderHours;
+  const followupReminderHours = rawReminder !== null && rawReminder !== undefined && Number.isFinite(Number(rawReminder)) && Number(rawReminder) >= 1
+    ? Math.max(1, Math.min(23, Math.round(Number(rawReminder))))
+    : null;
   const cadence = CADENCE_MODES.includes(raw.cadence) ? raw.cadence : base.cadence;
   const rawCooldown = raw.checkinCooldownMinutes;
   const checkinCooldownMinutes = rawCooldown !== null && rawCooldown !== undefined && Number.isFinite(Number(rawCooldown))
@@ -157,6 +167,8 @@ export function normalizePreferences(raw) {
     autoApprove,
     mergePolicy,
     allowAdminMergeOnOwnerApproval,
+    defaultPermittedNudges,
+    followupReminderHours,
     cadence,
     checkinCooldownMinutes,
     checkinFormat,
@@ -355,6 +367,14 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
     if (!patch.allowAdminMergeOnOwnerApproval && prefs.mergePolicy === "admin_when_owner_approves") {
       prefs.mergePolicy = "manual_confirm";
     }
+  }
+  if (DEFAULT_NUDGE_MODES.includes(patch.defaultPermittedNudges)) {
+    prefs.defaultPermittedNudges = patch.defaultPermittedNudges;
+  }
+  if (patch.followupReminderHours === null || patch.followupReminderHours === 0) {
+    prefs.followupReminderHours = null;
+  } else if (patch.followupReminderHours !== undefined && Number.isFinite(Number(patch.followupReminderHours)) && Number(patch.followupReminderHours) >= 1) {
+    prefs.followupReminderHours = Math.max(1, Math.min(23, Math.round(Number(patch.followupReminderHours))));
   }
   if (CADENCE_MODES.includes(patch.cadence)) {
     prefs.cadence = patch.cadence;

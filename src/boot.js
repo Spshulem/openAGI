@@ -210,7 +210,7 @@ export async function startServer({ host, port } = {}) {
 
   // Phone daemon: refuse every child_process launch with a clear error.
   if (isMobileProfile()) installMobileSpawnGuard();
-  const runtime = createDurableRuntime({ dataDir });
+  const runtime = createDurableRuntime({ dataDir, seedSupervisorSkills: true });
   const app = createHostedInterface(runtime, { host: resolvedHost, port: resolvedPort });
   const address = await app.listen();
   const lanOrigin = !["127.0.0.1", "localhost", "::1"].includes(resolvedHost)

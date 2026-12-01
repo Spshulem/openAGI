@@ -1,3 +1,20 @@
+import { isOwnerPrincipal } from "./owner-authority.js";
+
+const VERIFIED_APPROVAL_ACTORS = new WeakSet();
+
+export function isVerifiedApprovalActor(value) {
+  return value !== null && typeof value === "object" && VERIFIED_APPROVAL_ACTORS.has(value);
+}
+
+function mintApprovalActor(by, via = null) {
+  const cleanBy = typeof by === "string" && by.trim() ? by.trim().slice(0, 80) : null;
+  if (!cleanBy) return null;
+  const cleanVia = typeof via === "string" && via.trim() ? via.trim().slice(0, 80) : null;
+  const actor = Object.freeze({ by: cleanBy, via: cleanVia });
+  VERIFIED_APPROVAL_ACTORS.add(actor);
+  return actor;
+}
+
 // Runs one approved pending action: claim it (one-shot across racing
 // surfaces), invoke the tool with the approval bypass, journal the result.
 // Shared by the dashboard approve route, an outreach "do" and the owner's
@@ -11,7 +28,7 @@
 // while the approval is still being validated means nothing runs and the
 // card stays pending (`cancelled`). It is never passed to the tool: a
 // handler that has started finishes.
-export async function executeApprovedAction(runtime, id, { decidedBy = "user", claimedBy = decidedBy, continuation = null, signal = null } = {}) {
+export async function executeApprovedAction(runtime, id, { decidedBy = "user", claimedBy = decidedBy, continuation = null, signal = null, owner = null, actor = null } = {}) {
   let action = runtime.pendingActions?.get?.(id) ?? null;
   if (!action) return { status: 404, body: { error: "unknown pending action" } };
   if (action.status === "expired") return { status: 410, body: { error: "approval expired; request it again" } };
@@ -54,10 +71,19 @@ export async function executeApprovedAction(runtime, id, { decidedBy = "user", c
   action = claim.action;
   // Re-invoke the original tool with the bypass flag so the gate doesn't
   // re-queue the same call. Persist the result on the action.
+  // Never trust persisted authority/actor fields from serialized action.context;
+  // only carry live authenticated owner/actor identity from the approving surface.
+  const { __owner: _dropOwner, __approvalActor: _dropActor, ...safeActionContext } = action.context ?? {};
+  const verifiedOwner = isOwnerPrincipal(owner) ? owner : null;
+  const verifiedActor = !verifiedOwner && actor && typeof actor === "object"
+    ? mintApprovalActor(actor.by, actor.via ?? null)
+    : null;
   const invokeResult = await runtime.tools.invoke(action.toolName, action.args, {
-    ...action.context,
+    ...safeActionContext,
     __confirmed: true,
     __confirmationActionId: action.id,
+    ...(verifiedOwner ? { __owner: verifiedOwner } : {}),
+    ...(verifiedActor ? { __approvalActor: verifiedActor } : {}),
     ...(decidedBy !== "user" ? { __approvedBy: decidedBy } : {})
   });
   const executionError = invokeResult?.ok ? null : invokeResult?.error ?? "approved tool execution failed";

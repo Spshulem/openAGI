@@ -1680,21 +1680,43 @@ public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
 }
 
 public struct SupervisorPreferences: Decodable, Sendable, Equatable {
+    public var autoApprove: Bool
     public var mergePolicy: String
+    public var allowAdminMergeOnOwnerApproval: Bool
+    public var defaultPermittedNudges: String
+    public var followupReminderHours: Int?
     public var cadence: String
     public var autoSlices: [String]
 
-    public init(mergePolicy: String = "manual_confirm", cadence: String = "balanced", autoSlices: [String] = []) {
+    public init(
+        autoApprove: Bool = true,
+        mergePolicy: String = "manual_confirm",
+        allowAdminMergeOnOwnerApproval: Bool = false,
+        defaultPermittedNudges: String = "propose_only",
+        followupReminderHours: Int? = nil,
+        cadence: String = "balanced",
+        autoSlices: [String] = []
+    ) {
+        self.autoApprove = autoApprove
         self.mergePolicy = mergePolicy
+        self.allowAdminMergeOnOwnerApproval = allowAdminMergeOnOwnerApproval
+        self.defaultPermittedNudges = defaultPermittedNudges
+        self.followupReminderHours = followupReminderHours
         self.cadence = cadence
         self.autoSlices = autoSlices
     }
 
-    private enum CodingKeys: String, CodingKey { case mergePolicy, cadence, autoSlices }
+    private enum CodingKeys: String, CodingKey {
+        case autoApprove, mergePolicy, allowAdminMergeOnOwnerApproval, defaultPermittedNudges, followupReminderHours, cadence, autoSlices
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        autoApprove = c.lenient(Bool.self, .autoApprove) ?? true
         mergePolicy = c.lenient(String.self, .mergePolicy) ?? "manual_confirm"
+        allowAdminMergeOnOwnerApproval = c.lenient(Bool.self, .allowAdminMergeOnOwnerApproval) ?? (mergePolicy == "admin_when_owner_approves")
+        defaultPermittedNudges = c.lenient(String.self, .defaultPermittedNudges) ?? "propose_only"
+        followupReminderHours = c.lenient(Int.self, .followupReminderHours)
         cadence = c.lenient(String.self, .cadence) ?? "balanced"
         if let sliceModes = c.lenient([String: String].self, .autoSlices) {
             autoSlices = sliceModes.compactMap { key, mode in mode == "auto" ? key : nil }.sorted()

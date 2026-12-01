@@ -62,6 +62,40 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
 }
 
 // A turn main is still running in this thread with no client attached.
+/// GET /conversations/:thread/turns?ids=… (PROTOCOL.md §3.1): what main knows
+/// about each named turn. `state` is queued or running (still on main), done
+/// (its reply is in history), failed (a failure record), interrupted (a retry
+/// is a new turn), or unknown (never taken: safe to send again with the same
+/// id). `active` is every turn main is running in the thread.
+public struct TurnStates: Decodable, Sendable, Equatable {
+    public struct Turn: Decodable, Sendable, Equatable {
+        public let requestId: String
+        public let state: String
+        public let code: String?
+        public init(requestId: String, state: String, code: String? = nil) {
+            self.requestId = requestId
+            self.state = state
+            self.code = code
+        }
+    }
+    public let active: [InFlightTurn]
+    public let turns: [Turn]
+
+    public init(active: [InFlightTurn] = [], turns: [Turn] = []) {
+        self.active = active
+        self.turns = turns
+    }
+
+    private enum CodingKeys: String, CodingKey { case active, turns }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        active = (try? c.decode([InFlightTurn].self, forKey: .active)) ?? []
+        turns = (try? c.decode([Turn].self, forKey: .turns)) ?? []
+    }
+
+    public func state(of requestID: String) -> String? { turns.first { $0.requestId == requestID }?.state }
+}
+
 public struct InFlightTurn: Codable, Sendable, Equatable {
     public let requestId: String
     public let stage: String?

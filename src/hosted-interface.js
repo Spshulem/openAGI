@@ -26,7 +26,7 @@ import { getStartedUi } from "./get-started-ui.js";
 import { VocaleoClient } from "./integrations/vocaleo.js";
 import { createVocaleoRoute } from "./vocaleo-routes.js";
 import { vocaleoUi } from "./vocaleo-ui.js";
-import { createFleetRoute } from "./fleet/routes.js";
+import { createFleetRoute, resolveFleetRequestActor } from "./fleet/routes.js";
 import { createFleetCapability } from "./fleet/remote.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
@@ -1200,16 +1200,28 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       // Shared workspace requests belong to main, including requests from a
       // phone using this worker as its reachable gateway. Main validates the
       // original scoped credential. Never grant this worker broader scopes.
-      const gatewayOwnerAuthenticated = checkAuth(req, url, getAuthToken()).ok;
+      const gatewayAuthToken = getAuthToken();
+      const gatewayOwnerAuthenticated = checkAuth(req, url, gatewayAuthToken).ok;
+      const gatewayOwnerBearerAuthenticated = Boolean(gatewayAuthToken && scopedBearer && checkAuth(
+        { headers: { authorization: req.headers.authorization } }, new URL("/", url), gatewayAuthToken
+      ).ok);
+      const gatewayCookieAuthenticated = Boolean(gatewayAuthToken && req.headers.cookie && checkAuth(
+        { headers: { cookie: req.headers.cookie } }, new URL("/", url), gatewayAuthToken
+      ).ok);
+      const gatewayLocalActor = resolveFleetRequestActor(req, {
+        cookieAuthenticated: gatewayCookieAuthenticated,
+        ownerTokenAuthenticated: gatewayOwnerBearerAuthenticated,
+        hasQueryToken: Boolean(url.searchParams.get("token")),
+        authEnabled: Boolean(gatewayAuthToken)
+      });
       if (routeMainData(req, res, url, {
         // An embedded phone owns its workspace. Even a migrated data directory
         // with an old worker pairing must never route local tasks or decisions
         // to a remote main. Desktop workers keep forwarding as before.
         pairing: mobileProfile ? null : readNodeConfig(dataDir), identity: localIdentity,
         ownerAuthenticated: gatewayOwnerAuthenticated,
-        ownerBearerAuthenticated: Boolean(getAuthToken() && scopedBearer && checkAuth(
-          { headers: { authorization: req.headers.authorization } }, new URL("/", url), getAuthToken()
-        ).ok),
+        ownerBearerAuthenticated: gatewayOwnerBearerAuthenticated,
+        localActor: gatewayLocalActor,
         allowInsecureRemote: allowInsecureNodeRelay
       })) return;
 
@@ -3707,6 +3719,31 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           : null;
         return sendJson(res, 200, { ok: true, tracked });
       }
+      const resolveRequestActor = () => {
+        const authToken = getAuthToken();
+        const hasQueryToken = Boolean(url.searchParams.get("token"));
+        const cookieAuthenticated = Boolean(
+          authToken
+          && req.headers.cookie
+          && checkAuth({ headers: { cookie: req.headers.cookie } }, new URL("/", url), authToken).ok
+        );
+        const ownerTokenAuthenticated = Boolean(
+          authToken
+          && scopedBearer
+          && checkAuth({ headers: { authorization: req.headers.authorization } }, new URL("/", url), authToken).ok
+        );
+        const ownerProxyAuthenticated = Boolean(ownerProxyRoute && requestNodeId);
+        const mobileOwnerAuthenticated = Boolean(mobileNodeRoute && nodeScopedAuth && requestNodeId);
+        return resolveFleetRequestActor(req, {
+          cookieAuthenticated,
+          ownerTokenAuthenticated,
+          mobileOwnerAuthenticated,
+          ownerProxyAuthenticated,
+          hasQueryToken,
+          requestNodeId,
+          authEnabled: Boolean(authToken)
+        });
+      };
       if (pathname.startsWith("/fleet/api/")) {
         res.setHeader("Cache-Control", "no-store");
         const acceptsImages = method === "POST" && (
@@ -3717,7 +3754,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           || /^\/fleet\/api\/cards\/[^/]+\/act$/.test(pathname)
         );
         const bodyLimit = acceptsImages ? MAX_IMAGE_MESSAGE_BODY : 32 * 1024;
-        const result = await fleetRoute(method, pathname, url, () => readJsonLimited(req, bodyLimit));
+        const fleetActor = resolveRequestActor();
+        const result = await fleetRoute(method, pathname, url, () => readJsonLimited(req, bodyLimit), {
+          actor: fleetActor.by,
+          actorVia: fleetActor.via
+        });
         return sendJson(res, result.status, result.body);
       }
       if (pathname.startsWith("/integrations/vocaleo/")) {
@@ -3752,7 +3793,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const fleetDismissId = action === "dismiss" && item.sourceRef?.kind === "fleet" ? item.sourceRef.id : null;
         if (fleetDismissId) runtime.fleetSupervisor?.beginOutreachDecision?.(fleetDismissId);
         try {
-          const applied = await applyOutreachAction(runtime, item, action, body.note);
+          const applied = await applyOutreachAction(runtime, item, action, body.note, { actor: resolveRequestActor() });
           if (applied?.pendingAction) {
             queueApprovalContinuation(applied.pendingAction, applied.invokeResult);
           }
@@ -3814,7 +3855,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "POST" && pathname.startsWith("/pending-actions/") && pathname.endsWith("/approve")) {
         const id = decodeURIComponent(pathname.slice("/pending-actions/".length, -"/approve".length));
-        const executed = await executeApprovedAction(runtime, id, { decidedBy: "user", continuation: queueApprovalContinuation });
+        const executed = await executeApprovedAction(runtime, id, {
+          decidedBy: "user",
+          continuation: queueApprovalContinuation,
+          actor: resolveRequestActor()
+        });
         return sendJson(res, executed.status, executed.body);
       }
       if (method === "POST" && pathname.startsWith("/pending-actions/") && pathname.endsWith("/deny")) {
@@ -5433,7 +5478,7 @@ function recordRetirementOutcome(runtime, task, { draftId, by, reason }) {
 
 // Map an outreach action to the real action on the underlying source. Throws
 // on a failed delegation so the route can mark the item status:"error".
-async function applyOutreachAction(runtime, item, action, note) {
+async function applyOutreachAction(runtime, item, action, note, { actor = null } = {}) {
   if (action === "dismiss") {
     if (item.sourceRef?.kind === "fleet") {
       if (!runtime.fleetSupervisor) throw new Error("Fleet supervisor unavailable");
@@ -5464,7 +5509,7 @@ async function applyOutreachAction(runtime, item, action, note) {
         if (a.status !== "pending") {
           throw outreachActionConflict(`pending action already ${a.status}`);
         }
-        const executed = await executeApprovedAction(runtime, ref.id, { decidedBy: "user" });
+        const executed = await executeApprovedAction(runtime, ref.id, { decidedBy: "user", actor });
         if (!executed.invokeResult) throw outreachActionConflict(`pending ${executed.body?.error ?? "action already claimed"}`);
         a = executed.action;
         const r = executed.invokeResult;
