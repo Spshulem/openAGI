@@ -46,7 +46,9 @@ for (const zone of ZONES) {
   });
 
   test(`pinned-date proactive check-ins pass with the host's ${zone} zone kept`, () => {
-    const out = spawnSync(process.execPath, ["--test", "--import", HERMETIC, "test/proactive-checkin-dedupe.test.js"], {
+    // TAP explicitly: the default reporter differs across Node versions
+    // (newer ones print "ℹ fail 0"); the exit status is checked first anyway.
+    const out = spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--import", HERMETIC, "test/proactive-checkin-dedupe.test.js"], {
       cwd: root, encoding: "utf8", env: childEnv({ TZ: zone, OPENAGI_TEST_KEEP_TZ: "1" }), timeout: 120_000
     });
     assert.equal(out.status, 0, `${out.stdout.slice(-2000)}\n${out.stderr.slice(-1000)}`);
