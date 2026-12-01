@@ -1200,16 +1200,28 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       // Shared workspace requests belong to main, including requests from a
       // phone using this worker as its reachable gateway. Main validates the
       // original scoped credential. Never grant this worker broader scopes.
-      const gatewayOwnerAuthenticated = checkAuth(req, url, getAuthToken()).ok;
+      const gatewayAuthToken = getAuthToken();
+      const gatewayOwnerAuthenticated = checkAuth(req, url, gatewayAuthToken).ok;
+      const gatewayOwnerBearerAuthenticated = Boolean(gatewayAuthToken && scopedBearer && checkAuth(
+        { headers: { authorization: req.headers.authorization } }, new URL("/", url), gatewayAuthToken
+      ).ok);
+      const gatewayCookieAuthenticated = Boolean(gatewayAuthToken && req.headers.cookie && checkAuth(
+        { headers: { cookie: req.headers.cookie } }, new URL("/", url), gatewayAuthToken
+      ).ok);
+      const gatewayLocalActor = resolveFleetRequestActor(req, {
+        cookieAuthenticated: gatewayCookieAuthenticated,
+        ownerTokenAuthenticated: gatewayOwnerBearerAuthenticated,
+        hasQueryToken: Boolean(url.searchParams.get("token")),
+        authEnabled: Boolean(gatewayAuthToken)
+      });
       if (routeMainData(req, res, url, {
         // An embedded phone owns its workspace. Even a migrated data directory
         // with an old worker pairing must never route local tasks or decisions
         // to a remote main. Desktop workers keep forwarding as before.
         pairing: mobileProfile ? null : readNodeConfig(dataDir), identity: localIdentity,
         ownerAuthenticated: gatewayOwnerAuthenticated,
-        ownerBearerAuthenticated: Boolean(getAuthToken() && scopedBearer && checkAuth(
-          { headers: { authorization: req.headers.authorization } }, new URL("/", url), getAuthToken()
-        ).ok),
+        ownerBearerAuthenticated: gatewayOwnerBearerAuthenticated,
+        localActor: gatewayLocalActor,
         allowInsecureRemote: allowInsecureNodeRelay
       })) return;
 
