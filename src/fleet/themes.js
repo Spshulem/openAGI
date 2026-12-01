@@ -1161,7 +1161,9 @@ export async function dispatchManagerGoal(
       url: decisionsCfg.url || DEFAULT_DECISIONS_URL,
       model: decisionsCfg.model || DEFAULT_DECISIONS_MODEL,
       timeoutMs: decisionsCfg.timeoutMs || DEFAULT_DECISIONS_TIMEOUT_MS,
-      fetchImpl: decisionsFetch ?? supervisor?.deps?.decisionsFetch ?? globalThis.fetch
+      fetchImpl: decisionsFetch ?? supervisor?.deps?.decisionsFetch ?? globalThis.fetch,
+      // The Supervisor's usage meter (usage-meter.js), when there is one.
+      meter: typeof supervisor?.usage?.model === "function" ? (record) => supervisor.usage.model("decisions:goal-match", record) : null
     });
     if (decisionRes.ok) {
       usedDecisionsModel = true;

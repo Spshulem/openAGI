@@ -6268,7 +6268,10 @@ export class FleetSupervisor {
     const asked = [
       ...(paseoOnly ? [] : ["codex", "claude", "conductor", "antigravity"]),
       ...(this.config.paseo?.enabled ? ["paseo"] : []),
-      ...(paseoOnly || this.skip.bb3 ? [] : ["bb3", "lb"]),
+      // As the scan reads them: codex-lb whenever not Paseo-only; BuildBot3
+      // unless it is skipped as well.
+      ...(paseoOnly || this.skip.bb3 ? [] : ["bb3"]),
+      ...(paseoOnly ? [] : ["lb"]),
       ...(storageOn ? ["storage"] : [])
     ];
     // The infra probes catch their own failures and return them: a BB3

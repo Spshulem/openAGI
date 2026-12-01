@@ -324,10 +324,19 @@ export class RemoteFleetSupervisor {
       mergeCardBlocked(this.terminalPrs, { prRef: item.prRef, kind: item.kind === 'merge_ready' ? 'ready' : item.kind, mergeAsk: item.mergeAsk === true })
       || (item.kind === 'merge_ready' && terminalEntry(this.terminalPrs, item.prRef)?.state === 'MERGED')
     );
-    if (Array.isArray(state.questions)) state.questions = state.questions.filter((q) => !blocked(q));
+    // A card goes with its question: a merge question shown as "CI failed"
+    // or "Needs rebase" has a card kind that does not say it is a merge.
+    const dropped = new Set();
+    if (Array.isArray(state.questions)) {
+      state.questions = state.questions.filter((q) => {
+        if (!blocked(q)) return true;
+        if (q?.id) dropped.add(q.id);
+        return false;
+      });
+    }
     if (Array.isArray(state.cards)) {
       const before = state.cards.length;
-      state.cards = state.cards.filter((card) => !blocked(card));
+      state.cards = state.cards.filter((card) => !blocked(card) && !dropped.has(card?.questionId) && !dropped.has(card?.id));
       if (state.cards.length !== before) {
         state.activeSummary = buildActiveSummary(state.snapshot, state.cards);
         state.catchUpSummary = buildCatchUpSummary(state.cards, state.activeSummary);

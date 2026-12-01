@@ -872,3 +872,31 @@ test("a scan that sees a new PR commit is not a no-op", async (t) => {
   assert.equal(moved.threads[0].pr.head, "cccccccccc");
   assert.equal(moved.usage.noop, false, "a new commit is a change");
 });
+
+test("codex-lb health is recorded while only BuildBot3 is skipped", async (t) => {
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW });
+  supervisor.skip.bb3 = true;
+  supervisor.noteSourceHealth({ paseoOnly: false, storageOn: false, sourceErrors: {}, unknownPrefixes: [], at: NOW,
+    probes: { bb3: null, lb: { healthy: false, detail: "unreachable: fetch failed (ECONNREFUSED)" } } });
+  const health = supervisor.store.sourceHealthState();
+  assert.equal(health.lb?.status, "error", "the load balancer was read and failed");
+  assert.equal(health.bb3, undefined, "BuildBot3 was not read");
+});
+
+test("the main's mirror drops a merged PR's card whatever its kind says (CI failed, needs rebase)", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-mirror-kind-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const question = { id: "fq_9", kind: "ready", prRef: REF, title: "app #7 ready", status: "open", options: ["merge"] };
+  const card = { id: "question:fq_9", questionId: "fq_9", kind: "ci_failed", kindLabel: "CI Failed", prRef: REF, title: "app #7: checks failed" };
+  const other = { id: "question:fq_10", questionId: "fq_10", kind: "ci_failed", kindLabel: "CI Failed", prRef: "acme/app#11", title: "app #11: checks failed" };
+  const runtime = {
+    nodeCapabilities: { dispatch: async () => ({ state: { questions: [question], cards: [card, other], actions: [], snapshot: null,
+      terminalPrs: { [REF]: { state: "MERGED", mergedAt: new Date(NOW).toISOString(), verifiedAt: new Date(NOW).toISOString(), via: "live-action" } } }, response: { status: 200, body: {} } }) },
+    events: { emit: () => {} }
+  };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "fleet-1", dataDir: dir });
+  await remote.request("GET", "/fleet/api/state");
+  const state = remote.getState();
+  assert.equal(state.questions.length, 0);
+  assert.deepEqual(state.cards.map((c) => c.id), ["question:fq_10"], "its card goes with it; an unmerged PR's stays");
+});

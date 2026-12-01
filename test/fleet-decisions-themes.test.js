@@ -512,6 +512,8 @@ test("hierarchy, Paseo label sync, and manager goal dispatch unify multi-host pr
   assert.equal(previewExisting.matchedSession.key, "paseo:mac-laptop.seo-sleep-1");
   assert.equal(previewExisting.matchedSession.decisionProbability, 0.91);
   assert.equal(sentToExisting.length, 0, "preview mode never mutates");
+  // The Decisions goal match is Supervisor model spend like the keep-alive gate.
+  assert.ok(supervisor.usage.summary().today.models["decisions:goal-match"]?.calls >= 1, "goal matching is metered");
 
   const executedExisting = await supervisor.dispatchGoal({
     project: "AI-SEO",
