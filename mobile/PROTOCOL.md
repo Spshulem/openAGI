@@ -327,9 +327,15 @@ listed path are refused with `401`. Shapes are the daemon's
   new push or alert. `{op: "dismiss"}` (or an answer of `"dismiss"`) closes
   it for good: `{ok: true, kind: "defer", status: "dismissed"}`. Hub cards
   carry Later as `{op: "defer", label: "Later", value: null}` and Dismiss as
-  `{op: "dismiss", label: "Dismiss", value: "dismiss"}`. A fleet computer too
-  old to snooze refuses Later with `status: "unsupported"` and changes
-  nothing.
+  `{op: "dismiss", label: "Dismiss", value: "dismiss"}`. The hours may be a
+  JSON number (`{op: "defer", value: 2}`), on `cards/:id/act` and on
+  `cards/batch`. A fleet computer that can snooze says so in its state:
+  `capabilities: {snooze: true}`. A main forwards Later, single or batch,
+  only to such a computer; to an older one (which would dismiss op
+  `"defer"` for good) it answers `{ok: false, status: "unsupported", detail:
+  "That computer runs an older OpenAGI; update it to use Later."}` and sends
+  nothing. An older computer's own "Dismiss" button (op `"defer"`) is sent
+  as `"dismiss"`.
 - `GET /fleet/api/catch-up` → `{generatedAt, since, summary, outcomes,
   actions, decisions, unchangedDecisions, openDecisions, seenToken}`:
   verified finished Active Work (`outcomeVerified`), what the Supervisor did

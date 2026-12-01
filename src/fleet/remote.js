@@ -112,8 +112,11 @@ const DELIVERY_TIMEOUT_MS = 5 * 60 * 1000;
 const DELIVERING = /^\/fleet\/api\/(send|click|route|dispatch|themes\/sync|tasks\/claim|sessions\/start|cards\/batch|cards\/[^/]+\/act|apps\/[^/]+\/[^/]+|questions\/[^/]+|actions\/[^/]+\/send|threads\/[^/]+\/(?:push|archive|unarchive|failover))$/;
 
 const FEEDBACK_OUTBOX_MAX = 200;
-// Later on a fleet computer too old to snooze: refused, never a dismissal.
-const LEGACY_NO_SNOOZE = 'The fleet computer runs an older OpenAGI that cannot snooze (Later). Nothing changed. Update it to use Later, or use Dismiss to close this for good.';
+// Later on a fleet computer that does not say it can snooze (an older
+// OpenAGI, whose card route dismisses op "defer" for good): refused here, and
+// nothing is sent.
+const OLD_COMPUTER_LATER = 'That computer runs an older OpenAGI; update it to use Later.';
+const UNREACHED_LATER = 'Could not reach the fleet computer to check it can snooze; Later was not sent.';
 const ATTEMPTS_MAX = 100;
 // The node-control broker's per-command ceiling (MAX_COMMAND_BYTES in
 // src/node-control.js), named here so a refused screenshot says why.
@@ -945,8 +948,24 @@ export class RemoteFleetSupervisor {
     const { cardOp, explicitIds } = normalizeBatchCardsInput(batchBody);
     // Snoozed (Later) ones are off the deck, so no batch reaches them.
     const openLocalQuestions = this.selfFixHub ? this.selfFixHub.store.openQuestions().filter((q) => !isQuestionSnoozed(q, Date.now())) : [];
+    // A batch that may carry Later (defer, or a card's own buttons) goes to a
+    // computer that cannot snooze one card at a time through actCard, which
+    // refuses each Later and sends everything else.
+    const canSnooze = ['defer', 'primary', 'secondary'].includes(cardOp) ? await this.computerCanSnooze() : true;
+    const localIdSet = new Set(openLocalQuestions.map((q) => q.id));
+    const remoteBatch = async (body) => {
+      if (canSnooze === true) return (await this.request('POST', '/fleet/api/cards/batch', body, actorOpt)).result ?? null;
+      const remoteCards = (this.getState().cards ?? []).filter((c) => !localIdSet.has(c?.questionId ?? c?.id));
+      return batchActCards({ getState: () => ({ cards: remoteCards }), actCard: (id, act) => this.actCard(id, act) },
+        { ...input, ...(Array.isArray(body.cardIds) ? { cardIds: body.cardIds } : {}) });
+    };
+    const refusedLater = (res) => {
+      if (canSnooze === true || cardOp !== 'defer' || !res?.halted) return res;
+      const detail = canSnooze === null ? UNREACHED_LATER : OLD_COMPUTER_LATER;
+      return { ...res, ok: false, status: canSnooze === null ? 'blocked' : 'unsupported', detail: res.succeeded ? `${res.detail} ${detail}` : detail };
+    };
     if (openLocalQuestions.length === 0) {
-      const res = (await this.request('POST', '/fleet/api/cards/batch', batchBody, actorOpt)).result ?? null;
+      const res = refusedLater(await remoteBatch(batchBody));
       if (res?.succeeded > 0) this.noteOwnerAck();
       return res;
     }
@@ -1020,9 +1039,7 @@ export class RemoteFleetSupervisor {
           remoteIds.push(rawId);
         }
       }
-      const remoteRes = remoteIds.length > 0
-        ? ((await this.request('POST', '/fleet/api/cards/batch', { ...batchBody, cardIds: remoteIds }, actorOpt)).result ?? null)
-        : null;
+      const remoteRes = remoteIds.length > 0 ? await remoteBatch({ ...batchBody, cardIds: remoteIds }) : null;
       const localCards = buildLocalCards(true);
       const localRes = localIds.length > 0
         ? await batchActCards(
@@ -1031,12 +1048,12 @@ export class RemoteFleetSupervisor {
           )
         : null;
       if (localRes?.total > 0) this.emitIfChanged();
-      const combined = combineBatchResults(remoteRes, localRes, explicitIds);
+      const combined = refusedLater(combineBatchResults(remoteRes, localRes, explicitIds));
       if (combined?.succeeded > 0) this.noteOwnerAck();
       return combined;
     }
 
-    const remoteRes = (await this.request('POST', '/fleet/api/cards/batch', batchBody, actorOpt)).result ?? null;
+    const remoteRes = await remoteBatch(batchBody);
     const remainingSlots = Math.max(0, 25 - (remoteRes?.total ?? 0));
     let localRes = null;
     if (remainingSlots > 0) {
@@ -1049,7 +1066,7 @@ export class RemoteFleetSupervisor {
       }
     }
     if (localRes?.total > 0) this.emitIfChanged();
-    const combined = combineBatchResults(remoteRes, localRes);
+    const combined = refusedLater(combineBatchResults(remoteRes, localRes));
     if (combined?.succeeded > 0) this.noteOwnerAck();
     return combined;
   }
@@ -1104,6 +1121,24 @@ export class RemoteFleetSupervisor {
       throw error;
     }
   }
+  // Whether the fleet computer snoozes Later: its state says
+  // capabilities.snooze. Read once when this main has no state from it yet;
+  // null when it could not be reached, so it is not known.
+  async computerCanSnooze() {
+    if (!this.questionsAuthoritative) await this.request('GET', '/fleet/api/state').catch(() => {});
+    if (!this.questionsAuthoritative) return null;
+    return this.state?.capabilities?.snooze === true;
+  }
+  // What a card act asks the computer to do, from the card as this main last
+  // saw it: "primary" and "secondary" are that button's own op and label.
+  remoteCardIntent(cardId, input = {}) {
+    const op = String(input?.op ?? 'primary').toLowerCase();
+    if (op !== 'primary' && op !== 'secondary') return { op, label: null };
+    const qid = String(cardId ?? '').replace(/^question:/, '');
+    const card = (this.getState().cards ?? []).find((c) => c?.id === cardId || c?.id === qid || c?.questionId === qid) ?? null;
+    const action = op === 'secondary' ? card?.secondaryAction : card?.primaryAction;
+    return { op: String(action?.op ?? op).toLowerCase(), label: action?.label ?? null };
+  }
   async actCard(cardId, input = {}) {
     if (this.selfFixHub && typeof cardId === 'string') {
       const qid = cardId.replace(/^question:/, '');
@@ -1129,7 +1164,9 @@ export class RemoteFleetSupervisor {
         // Later snoozes (whatever value an older client sends); only op
         // "dismiss", or an answer of "dismiss", closes it for good.
         if (effectiveOp === 'defer') {
-          const snoozed = this.selfFixHub.store.snoozeQuestion(qid, snoozeUntilFor(effectiveValue, Date.now()));
+          // Hours may come as a number (explicitValue keeps strings only).
+          const snoozeValue = typeof input?.value === 'number' ? input.value : effectiveValue;
+          const snoozed = this.selfFixHub.store.snoozeQuestion(qid, snoozeUntilFor(snoozeValue, Date.now()));
           if (!snoozed) return { ok: false, kind: 'defer', status: 'blocked', detail: 'Could not snooze this question; it is unchanged.' };
           this.noteOwnerAck();
           this.emitIfChanged();
@@ -1150,6 +1187,18 @@ export class RemoteFleetSupervisor {
         const res = await this.selfFixHub.answer(qid, answer);
         if (res) this.noteOwnerAck();
         return res ? { ok: true, kind: 'answer', status: res.delivery?.status ?? 'done', ...res } : null;
+      }
+    }
+    // Later goes to the computer only when it says it can snooze: an older
+    // one would dismiss it for good. Its own "Dismiss" button was op "defer"
+    // too; that one is sent as the Dismiss it says.
+    const intent = this.remoteCardIntent(cardId, input);
+    if (intent.op === 'defer' && intent.label === 'Dismiss') {
+      input = { ...input, op: 'dismiss' };
+    } else if (intent.op === 'defer') {
+      const canSnooze = await this.computerCanSnooze();
+      if (canSnooze !== true) {
+        return { ok: false, kind: 'defer', status: canSnooze === null ? 'blocked' : 'unsupported', detail: canSnooze === null ? UNREACHED_LATER : OLD_COMPUTER_LATER };
       }
     }
     try {
@@ -1203,7 +1252,7 @@ export class RemoteFleetSupervisor {
       // An older computer has no snooze: Later is refused with the reason,
       // never turned into a dismissal for good.
       if (actionOp === 'defer') {
-        return { ok: false, kind: 'defer', status: 'unsupported', detail: LEGACY_NO_SNOOZE };
+        return { ok: false, kind: 'defer', status: 'unsupported', detail: OLD_COMPUTER_LATER };
       }
       if (actionOp === 'dismiss') {
         const question = await this.dismissQuestion(qid);

@@ -972,3 +972,133 @@ test('an image send the computer took but did not answer is reconciled, never re
   assert.equal(result.delivery.unconfirmed, true);
   assert.equal(sends(), 1);
 });
+
+// ─── Later on a remote fleet computer (PR #423 review) ───────────────────
+// How this breaks: a main forwards op "defer" to a computer on an older
+// OpenAGI, whose card route still dismisses it for good; a batch Later does
+// the same; the card's own Later button (secondary) slips past a check that
+// only looks at op "defer"; an older computer's "Dismiss"-labelled defer
+// button stops dismissing; numeric hours are dropped on the way.
+const OLD_COMPUTER = 'That computer runs an older OpenAGI; update it to use Later.';
+
+function oldComputerFixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-remote-old-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // A computer on the parent revision: no capabilities in its state, and a
+  // card route on which op "defer" dismisses for good.
+  const question = (id, title) => ({ id, status: 'open', kind: 'agent-ask', threadKey: `paseo:old.${id}`, title, body: title, options: ['yes', 'no'] });
+  const state = {
+    mode: 'observe', enabled: true, lastError: null, snapshot: { threads: [] }, actions: [],
+    questions: [question('fq_later', 'Email the customer?'), question('fq_empty', 'Nothing to pick')],
+    cards: [
+      { id: 'fq_later', questionId: 'fq_later', kind: 'decision', headline: 'Email the customer?',
+        primaryAction: { op: 'answer', label: 'Approve', value: 'yes' }, secondaryAction: { op: 'defer', label: 'Later', value: 'dismiss' }, extraActions: [] },
+      { id: 'fq_empty', questionId: 'fq_empty', kind: 'decision', headline: 'Nothing to pick',
+        primaryAction: { op: 'defer', label: 'Dismiss', value: 'dismiss' }, secondaryAction: { op: 'defer', label: 'Later', value: 'dismiss' }, extraActions: [] }
+    ]
+  };
+  const acted = [];
+  const drop = (id) => {
+    state.questions = state.questions.filter((q) => q.id !== id);
+    state.cards = state.cards.filter((c) => c.id !== id);
+  };
+  const supervisor = {
+    getState: () => structuredClone(state),
+    actCard: async (id, input) => { acted.push([id, input.op, input.value ?? null]); drop(id); return { ok: true, kind: 'defer', status: 'dismissed', delivery: null }; },
+    batchActCards: async (input) => { acted.push(['batch', input.op]); for (const c of [...state.cards]) drop(c.id); return { ok: true, op: input.op, total: 2, succeeded: 2, halted: 0, results: [] }; }
+  };
+  const capability = createFleetCapability(supervisor);
+  const posts = [];
+  const runtime = { nodeCapabilities: { dispatch: async (nodeId, capId, op, payload) => {
+    if (payload.method === 'POST') posts.push(payload.path);
+    return capability.invoke(op, payload);
+  } } };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: 'old-mac', dataDir: dir });
+  return { remote, state, acted, posts };
+}
+
+test('Later is refused and nothing is sent when the fleet computer cannot snooze; Dismiss still goes through', async t => {
+  const { remote, acted, posts } = oldComputerFixture(t);
+  await remote.refresh();
+  assert.equal(remote.getState().capabilities?.snooze, undefined, 'an older computer does not say it can snooze');
+  const refused = (res) => {
+    assert.equal(res?.ok, false);
+    assert.equal(res?.status, 'unsupported');
+    assert.equal(res?.detail, OLD_COMPUTER);
+  };
+  refused(await remote.actCard('fq_later', { op: 'defer' }));
+  refused(await remote.actCard('fq_later', { op: 'defer', value: 'dismiss' }), 'an older iPhone\'s Later');
+  refused(await remote.actCard('fq_later', { op: 'defer', value: 2 }));
+  refused(await remote.actCard('fq_later', { op: 'secondary' }), 'the card\'s own Later button');
+  const batch = await remote.batchActCards({ op: 'defer', filter: 'questions' });
+  refused(batch);
+  assert.equal(batch.succeeded, 0);
+  const batchByButton = await remote.batchActCards({ op: 'secondary', cardIds: ['fq_later'] });
+  assert.equal(batchByButton.ok, false);
+  assert.equal(batchByButton.results[0].status, 'unsupported');
+  assert.deepEqual(acted, [], 'the old computer never saw a Later');
+  assert.deepEqual(posts.filter((p) => p.startsWith('/fleet/api/cards/')), []);
+  assert.equal(remote.getState().questions.length, 2, 'both questions stay open');
+
+  // Its "Dismiss"-labelled defer button still dismisses, sent as Dismiss.
+  const dismissButton = await remote.actCard('fq_empty', { op: 'primary' });
+  assert.equal(dismissButton.status, 'dismissed');
+  const dismissed = await remote.actCard('fq_later', { op: 'dismiss' });
+  assert.equal(dismissed.status, 'dismissed');
+  assert.deepEqual(acted, [['fq_empty', 'dismiss', null], ['fq_later', 'dismiss', null]]);
+});
+
+test('a fleet computer that can snooze gets Later forwarded, single and batch, with numeric hours kept', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-remote-snooze-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const NOW = Date.parse('2026-12-01T12:00:00.000Z');
+  const config = resolveFleetConfig({ OPENAGI_FLEET_STORAGE: '0' }, { home: dir, mode: 'observe', managerRef: 'none' });
+  const computer = new FleetSupervisor({ dataDir: path.join(dir, 'computer'), config, deps: { now: () => NOW, notifier: { notifyQuestion: async () => ({}) } } });
+  assert.equal(computer.getState().capabilities.snooze, true, 'this build says it can snooze');
+  const ask = (n) => computer.store.upsertQuestion({ kind: 'agent-ask', dedupeKey: `ask:${n}`, threadKey: `codex:t${n}`, title: `Q${n}?`, body: `Question ${n}?`, options: ['yes', 'no'] });
+  const [a, b, c] = [1, 2, 3].map(ask);
+  const capability = createFleetCapability(computer);
+  const runtime = { nodeCapabilities: { dispatch: async (nodeId, capId, op, payload) => capability.invoke(op, payload) } };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: 'new-mac', dataDir: path.join(dir, 'main') });
+  await remote.refresh();
+  assert.equal(remote.getState().capabilities?.snooze, true);
+
+  const hours = await remote.actCard(a.id, { op: 'defer', value: 2 });
+  assert.equal(hours.status, 'snoozed');
+  assert.equal(hours.snoozedUntil, new Date(NOW + 2 * 3600_000).toISOString(), 'numeric hours reach the computer');
+  const byString = await remote.actCard(b.id, { op: 'defer', value: '3' });
+  assert.equal(byString.snoozedUntil, new Date(NOW + 3 * 3600_000).toISOString());
+  const batch = await remote.batchActCards({ op: 'defer', filter: 'questions', value: 1 });
+  assert.equal(batch.ok, true);
+  assert.equal(batch.total, 1);
+  assert.equal(computer.store.question(c.id).snoozedUntil, new Date(NOW + 3600_000).toISOString());
+  for (const q of [a, b, c]) assert.equal(computer.store.question(q.id).status, 'open');
+
+  // The main's own self-fix cards: numeric hours are kept there too.
+  const local = remote.selfFixHub.store.upsertQuestion({ dedupeKey: 'self-fix:n', kind: 'suggestion', title: 'Apply fix?', body: 'Apply?', options: ['Fix it', 'dismiss'] });
+  const before = Date.now();
+  const localHour = await remote.actCard(local.id, { op: 'defer', value: 1 });
+  assert.equal(localHour.status, 'snoozed');
+  const until = Date.parse(localHour.snoozedUntil);
+  assert.ok(until >= before + 3600_000 && until <= Date.now() + 3600_000, 'one hour, not the 4 h default');
+  const local2 = remote.selfFixHub.store.upsertQuestion({ dedupeKey: 'self-fix:m', kind: 'suggestion', title: 'Apply fix 2?', body: 'Apply 2?', options: ['Fix it', 'dismiss'] });
+  const localString = await remote.actCard(local2.id, { op: 'defer', value: '5' });
+  assert.ok(Math.abs(Date.parse(localString.snoozedUntil) - (Date.now() + 5 * 3600_000)) < 60_000);
+});
+
+test('the card and batch routes keep a numeric Later value as hours', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-route-hours-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const NOW = Date.parse('2026-12-01T12:00:00.000Z');
+  const config = resolveFleetConfig({ OPENAGI_FLEET_STORAGE: '0' }, { home: dir, mode: 'observe', managerRef: 'none' });
+  const sup = new FleetSupervisor({ dataDir: dir, config, deps: { now: () => NOW, notifier: { notifyQuestion: async () => ({}) } } });
+  const a = sup.store.upsertQuestion({ kind: 'agent-ask', dedupeKey: 'ask:a', threadKey: 'codex:a', title: 'A?', body: 'A?', options: ['yes', 'no'] });
+  const route = createFleetRoute({ supervisor: sup, dataDir: dir });
+  const single = await route('POST', `/fleet/api/cards/${a.id}/act`, new URL('http://localhost/x'), async () => ({ op: 'defer', value: 6 }));
+  assert.equal(single.status, 200);
+  assert.equal(single.body.result.snoozedUntil, new Date(NOW + 6 * 3600_000).toISOString());
+  const b = sup.store.upsertQuestion({ kind: 'agent-ask', dedupeKey: 'ask:b', threadKey: 'codex:b', title: 'B?', body: 'B?', options: ['yes', 'no'] });
+  const batch = await route('POST', '/fleet/api/cards/batch', new URL('http://localhost/x'), async () => ({ op: 'defer', cardIds: [b.id], value: 12 }));
+  assert.equal(batch.status, 200);
+  assert.equal(sup.store.question(b.id).snoozedUntil, new Date(NOW + 12 * 3600_000).toISOString());
+});

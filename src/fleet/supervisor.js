@@ -1457,6 +1457,10 @@ export class FleetSupervisor {
       // Open but snoozed by the owner's Later, each with its snoozedUntil: not
       // in Needs You or any count; still answerable or dismissable by id.
       snoozedQuestions: snoozed.map(viewOf),
+      // What this build does that an older one does not. A main forwards
+      // Later (op "defer") only when snooze is true: an older computer
+      // dismisses op "defer" for good.
+      capabilities: { snooze: true },
       fixes: store.fixes(),
       // So the owner can reopen a wrong close.
       reviewClosed: store.reviewClosed(),
@@ -3017,12 +3021,22 @@ export class FleetSupervisor {
   closeQuestionIfAllItemsDelivered(questionId, answerText) {
     const question = this.store.question(questionId);
     if (!question || question.status !== "open") return false;
-    const card = (this.getState().cards ?? []).find((c) => c.questionId === questionId) ?? null;
-    const items = Array.isArray(card?.questionItems) ? card.questionItems : [];
+    // Read from the ask's own questions and answers, saved once answering
+    // starts, never from the deck: a card snoozed by Later is off the deck
+    // while the answers queued before it still settle. (The deck's card uses
+    // the same saved questions.)
+    const savedDefs = Array.isArray(question.meta?.questionItemDefs) && question.meta.questionItemDefs.length >= 2
+      ? question.meta.questionItemDefs
+      : null;
+    const card = savedDefs ? null : (this.getState().cards ?? []).find((c) => c.questionId === questionId) ?? null;
+    const saved = savedDefs
+      ? withItemState(savedDefs, question.meta?.itemAnswers ?? {}, { totalQuestions: question.meta?.questionItemsTotal ?? null })
+      : { items: Array.isArray(card?.questionItems) ? card.questionItems : [], summary: card?.questionItemsSummary ?? null };
+    const items = saved.items;
     if (items.length < 2 || !items.every((it) => it.state?.status === "delivered")) return false;
     // More questions than the walkthrough shows: answering those shown does
     // not answer the rest.
-    if (card?.questionItemsSummary?.truncated) return false;
+    if (saved.summary?.truncated) return false;
     this.store.markQuestionNoPrecedent(questionId);
     this.store.answerQuestion(questionId, answerText || `${items.length} questions answered`);
     this.resolveOutreach(question, "reply", "acted");

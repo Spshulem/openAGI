@@ -210,10 +210,10 @@ test("the agent's own headline decision leads the questions and is never hidden"
 });
 
 // PR #394 review findings.
-async function itemsSupervisor(t, { delivery = "sent" } = {}) {
+async function itemsSupervisor(t, { delivery = "sent", now = () => NOW } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "items-rev-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const sup = new FleetSupervisor({ dataDir: dir, config: resolveFleetConfig({}, { enabled: true, mode: "propose" }), deps: { now: () => NOW } });
+  const sup = new FleetSupervisor({ dataDir: dir, config: resolveFleetConfig({}, { enabled: true, mode: "propose" }), deps: { now } });
   const sent = [];
   const box = { delivery };
   sup.sendOwnerMessage = async (threadKey, text, opts) => { sent.push({ threadKey, text, opts }); return { delivery: { status: box.delivery } }; };
@@ -242,6 +242,32 @@ test("review: queued item answers settle on real delivery and never close the ca
   // The store keeps the item linkage on a queued entry.
   const entry = sup.store.enqueueOwnerMessage({ threadKey: "paseo:s.x", message: "hi", questionId: q.id, questionItemIds: ["q1-a"] });
   assert.deepEqual(entry.questionLinks[0].itemIds, ["q1-a"]);
+});
+
+// PR #423 review: Later hides the card from the deck, but answers queued
+// before it still settle. Completion is read from the ask's own saved
+// questions and answers, so the ask closes and never comes back with no
+// open questions after the snooze.
+test("review (#423): answers queued before Later settle while snoozed, close the ask, and it never comes back", async (t) => {
+  let clock = NOW;
+  const { sup, q, items } = await itemsSupervisor(t, { delivery: "queued", now: () => clock });
+  const all = items();
+  const res = await sup.actCard(q.id, { op: "answer_items", items: all.map((i) => ({ itemId: i.itemId, answer: i.choices[0] ?? "ok" })) });
+  assert.equal(res.status, "queued");
+  const later = await sup.actCard(q.id, { op: "defer" });
+  assert.equal(later.status, "snoozed");
+  assert.equal(sup.getState().cards.some((c) => c.questionId === q.id), false, "off the deck while snoozed");
+  // A partial settle leaves it open (and snoozed).
+  sup.settleQuestionItems({ questionId: q.id, itemIds: all.slice(0, 4).map((i) => i.itemId) }, "delivered");
+  assert.equal(sup.store.question(q.id).status, "open");
+  // The rest are delivered from the queue while it is snoozed: the ask closes.
+  sup.settleQuestionItems({ questionId: q.id, itemIds: all.slice(4).map((i) => i.itemId) }, "delivered");
+  assert.equal(sup.store.question(q.id).status, "answered", "every answer delivered: closed, snoozed or not");
+  clock = NOW + 5 * 60 * 60 * 1000;
+  const back = sup.getState();
+  assert.equal(back.cards.some((c) => c.questionId === q.id), false, "it does not come back after the snooze");
+  assert.equal(back.questions.some((x) => x.id === q.id), false);
+  assert.deepEqual(back.snoozedQuestions, []);
 });
 
 test("review: a closed multi-question reply is never backfilled as an owner precedent", async (t) => {
