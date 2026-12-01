@@ -186,6 +186,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const nodeRegistry = options.nodeRegistry ?? new NodeRegistry({ dir: options.nodesDir ?? path.join(dataDir, "nodes") });
   const nodeEnrollment = options.nodeEnrollment
     ?? new NodeEnrollmentCodes({ platforms: [EVEN_G2_PLATFORM, MOBILE_PLATFORM] });
+  // Which runtime owns this MCP registry. A paired Mac's companion keeps its
+  // own registry and logins; chats from the phone run on the main. Diagnostics
+  // and the dashboard say so instead of implying one shared connection list.
+  runtime.mcp?.setHostContext?.(() => mcpHostContext({ pairing: readNodeConfig(dataDir), nodeRegistry }));
   let channels =
     options.channels ??
     (runtime.agentHost
@@ -4739,6 +4743,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         return sendJson(res, 200, servers);
       }
       if (method === "GET" && pathname === "/mcp/tools") return sendJson(res, 200, runtime.mcp.listTools());
+      if (method === "GET" && pathname === "/mcp/scope") {
+        return sendJson(res, 200, runtime.mcp.hostContext?.() ?? { role: "standalone" });
+      }
       if (method === "POST" && pathname.match(/^\/mcp\/connect\/[^/]+$/)) {
         const name = decodeURIComponent(pathname.split("/")[3]);
         // Fire-and-forget so the OAuth dance doesn't block the HTTP response.
@@ -5112,6 +5119,19 @@ function bindScopedNodeMessage(body, requestNodeId) {
 // A "<namespace>:<id>" sender is a relay of someone else's words (the iMessage
 // bridge, Telegram, outreach, a node). Owner clients send plain names
 // ("user", "cli", "browser", "mobile-supervisor") or none.
+/// Where this runtime's MCP registry sits. Host and counts only: never a
+/// token, node id, or the main's credentials.
+export function mcpHostContext({ pairing = null, nodeRegistry = null } = {}) {
+  if (pairing?.remote) {
+    let main = null;
+    try { main = new URL(pairing.remote).host; } catch { main = null; }
+    return { role: "node", main };
+  }
+  let pairedNodes = 0;
+  try { pairedNodes = nodeRegistry?.list?.().length ?? 0; } catch { pairedNodes = 0; }
+  return pairedNodes > 0 ? { role: "main", pairedNodes } : { role: "standalone" };
+}
+
 export function relayedSender(from) {
   return typeof from === "string" && /^[a-z][a-z0-9_-]*:/i.test(from.trim());
 }
@@ -8018,8 +8038,18 @@ function renderSkillDetail(skill) {
 }
 
 let selectedMcpName = null;
+let mcpScope = { role: "standalone" };
+// On a paired node these connections are this computer's alone. Say so where
+// the owner looks, so "connected here" isn't read as "available to my chats".
+function mcpNodeNotice(serverName) {
+  if (mcpScope.role !== "node") return "";
+  const main = escapeHtml(mcpScope.main || "your main");
+  const subject = serverName ? "The connection and login for " + escapeHtml(serverName) + " on this page belong to this computer only" : "MCP connections on this page belong to this computer only";
+  return \`<div class="card warn-banner"><div class="name">This computer only</div><div class="desc">\${subject}. Chats from your phone and other devices run on your main (\${main}) and can't use them. To use a server in those chats, connect it in the main's dashboard. Logins are not copied between computers.</div></div>\`;
+}
 async function refreshMcp() {
-  const servers = await fetchJson("/mcp");
+  const [servers, scope] = await Promise.all([fetchJson("/mcp"), fetchJson("/mcp/scope").catch(() => null)]);
+  if (scope && typeof scope.role === "string") mcpScope = scope;
   // Preserve scroll position across the full rebuild below — otherwise every
   // SSE "mcp" event (e.g. a connect finishing) snaps the list back to the top.
   const mcpScroller = sidebarList.scrollHeight > sidebarList.clientHeight ? sidebarList : sidebarList.parentElement;
@@ -8046,6 +8076,13 @@ async function refreshMcp() {
     }
   });
   sidebarList.appendChild(addItem);
+  if (mcpScope.role === "node") {
+    const scopeItem = document.createElement("li");
+    scopeItem.className = "empty";
+    scopeItem.style.cssText = "cursor:default;";
+    scopeItem.textContent = "This computer only. Chats from your phone use the MCP servers on your main (" + (mcpScope.main || "your main") + ").";
+    sidebarList.appendChild(scopeItem);
+  }
 
   if (servers.length === 0) {
     const empty = document.createElement("li");
@@ -8119,6 +8156,7 @@ function renderMcpDetail(server) {
         \${server.auth === "oauth" ? \`<span class="badge \${server.authenticated ? 'ok' : ''}">\${server.authenticated ? "authorized" : "not authorized"}</span>\` : ""}
         \${server.pendingAuthUrl ? '<span class="badge warn">awaiting auth</span>' : ""}
       </div>
+      \${mcpNodeNotice(server.name)}
       \${oauthBanner}
       \${connectingBanner}
       \${errorBanner}

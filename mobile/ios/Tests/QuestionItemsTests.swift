@@ -330,7 +330,11 @@ final class QuestionItemsTests: XCTestCase {
             return out
         })
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        XCTAssertEqual(Set(body.keys), ["op", "items", "skip"], "no group answer value")
+        // No group answer value; the decision guard names only the answered
+        // items, so the hub refuses (nothing sent) when they already went out.
+        XCTAssertEqual(Set(body.keys), ["op", "items", "skip", "expected"], "no group answer value")
+        XCTAssertNil(body["value"])
+        XCTAssertEqual((body["expected"] as? [String: Any])?["itemIds"] as? [String], ["q1-b1dbd1d7"])
         XCTAssertEqual(body["op"] as? String, "answer_items")
         XCTAssertEqual(body["items"] as? [[String: String]], [["itemId": "q1-b1dbd1d7", "answer": "Alex"]])
         XCTAssertEqual(body["skip"] as? [String], ["q2-1102b412"])

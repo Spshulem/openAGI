@@ -1588,3 +1588,43 @@ test("completion & Proceed plan cards, oai-mem-citation cleanup, and junk-folder
   assert.equal(undoRemote.ok, true);
   assert.deepEqual(archivedIds, []);
 });
+
+test("repeatsLastSend and liveSnapshot do not throw when a snapshot row has no live thread record", async (t) => {
+  const { repeatsLastSend } = await import("../src/fleet/policy.js");
+  const ledger = {
+    nudges: [{ status: "sent", sentAt: "2026-12-01T14:00:00.000Z", messageHash: "hash-abc" }]
+  };
+  // Missing thread (undefined) must not throw TypeError reading 'agentStatus'
+  const repeated = repeatsLastSend(undefined, ledger, "hash-abc");
+  assert.ok(repeated && repeated.messageHash === "hash-abc");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-missing-thread-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const sup = new FleetSupervisor({
+    dataDir: tmpDir,
+    config: { enabled: true, mode: "observe", paseo: { enabled: false }, github: { enabled: false } }
+  });
+  const orphanKey = "paseo:srv_bb3.orphan-row-1";
+  sup.store.state.snapshot = {
+    at: "2026-12-01T14:52:00.000Z",
+    mode: "observe",
+    counts: {},
+    threads: [{
+      key: orphanKey,
+      kind: "paseo",
+      state: "idle",
+      agentStatus: "idle",
+      lastAgentAt: "2026-12-01T14:50:00.000Z",
+      lastAgentText: "done"
+    }]
+  };
+  sup.lastItems.set(orphanKey, {
+    pushPreview: { action: "nudge", playbook: "idle-report", reason: "idle", message: "Ping", messageHash: "hash-abc" }
+  });
+  // Neither lastThreads nor knownThreads contains orphanKey — liveSnapshot must still succeed with 0 errors
+  const rowErrors = [];
+  const snap = sup.liveSnapshot(sup.store.state.snapshot, [], { onRowError: (_row, err) => rowErrors.push(err) });
+  assert.equal(rowErrors.length, 0, `unexpected row errors: ${rowErrors.map((e) => e.message).join(", ")}`);
+  assert.equal(snap.threads.length, 1);
+  assert.equal(snap.threads[0].key, orphanKey);
+});
