@@ -44,13 +44,11 @@ enum WatchFixture {
     }
 
     /// `--ui-watch-chat=<text>` (end-to-end smoke only): open the real
-    /// confirmation for a Supervisor message, as after hold-to-talk.
+    /// confirmation for a Supervisor message, as after hold-to-talk, bound
+    /// to the pairing the phone showed this Watch (as the Talk screen does).
     static var chatConfirm: AnyView? {
         guard let arg = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--ui-watch-chat=") }) else { return nil }
-        let text = String(arg.dropFirst("--ui-watch-chat=".count))
-        let action = SupervisorDeviceAction(id: SupervisorDeviceAction.newID(prefix: "watch"), kind: .chat(text: text),
-                                            target: SupervisorActionTarget(headline: "Supervisor chat"), label: "Send", origin: .watch)
-        return AnyView(WatchConfirmView(action: action, onClose: {}))
+        return AnyView(WatchChatSmokeView(text: String(arg.dropFirst("--ui-watch-chat=".count))))
     }
 
     static var screen: AnyView? {
@@ -67,5 +65,31 @@ enum WatchFixture {
             return AnyView(WatchCatchUpView(catchUp: catchUp))
         default: return nil
         }
+    }
+}
+
+/// Waits for the phone's snapshot (its pairing), then opens the confirmation
+/// once, with the action stamped like any Watch action.
+private struct WatchChatSmokeView: View {
+    let text: String
+    @Environment(WatchStore.self) private var store
+    @State private var action: SupervisorDeviceAction?
+
+    var body: some View {
+        Group {
+            if let action {
+                WatchConfirmView(action: action, onClose: {})
+            } else {
+                ProgressView("Waiting for your iPhone…")
+            }
+        }
+        .onAppear(perform: prepare)
+        .onChange(of: store.snapshot?.pairing) { prepare() }
+    }
+
+    private func prepare() {
+        guard action == nil, store.snapshot?.pairing != nil else { return }
+        action = store.prepared(SupervisorDeviceAction(id: SupervisorDeviceAction.newID(prefix: "watch"), kind: .chat(text: text),
+                                                       target: SupervisorActionTarget(headline: "Supervisor chat"), label: "Send", origin: .watch))
     }
 }

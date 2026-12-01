@@ -188,8 +188,13 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
         entries[index].updatedAt = now
     }
 
+    /// Only settled outcomes leave: a failure waits for the owner (the Watch
+    /// or phone can still offer Try again), however many others settle.
     private mutating func trim() {
-        let settled = entries.filter { $0.state.isFinal }
+        let settled = entries.filter { entry in
+            if case .failed = entry.state { return false }
+            return entry.state.isFinal
+        }
         guard settled.count > Self.historyMax else { return }
         let drop = Set(settled.sorted { $0.updatedAt < $1.updatedAt }.prefix(settled.count - Self.historyMax).map(\.id))
         entries.removeAll { drop.contains($0.id) }

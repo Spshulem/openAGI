@@ -242,6 +242,23 @@ final class SupervisorDeviceActionTests: XCTestCase {
         XCTAssertNil(later.nextToSend())
     }
 
+    func testAFailureWaitingForTheOwnerOutlastsTheDisplayHistory() {
+        var outbox = SupervisorActionOutbox()
+        let refused = card.action(for: card.choices[0], origin: .watch)
+        outbox.enqueue(refused)
+        outbox.markSending(refused.id)
+        outbox.apply(refused.id, state: .failed("merge halted: CI is still running", retryable: false))
+        for _ in 0..<(SupervisorActionOutbox.historyMax + 5) {
+            let other = card.action(for: card.choices[0], origin: .watch)
+            outbox.enqueue(other)
+            outbox.apply(other.id, state: .delivered("Sent."))
+        }
+        XCTAssertNotNil(outbox.entry(refused.id), "still there for the Watch's Try again")
+        outbox.retry(refused.id)
+        XCTAssertEqual(outbox.nextToSend()?.id, refused.id)
+        XCTAssertEqual(outbox.entries.filter { $0.state.isFinal }.count, SupervisorActionOutbox.historyMax)
+    }
+
     func testARefusalOnTheLastTryIsRetriedUnderANewKey() {
         var outbox = SupervisorActionOutbox()
         let action = card.action(for: card.choices[0], origin: .watch)

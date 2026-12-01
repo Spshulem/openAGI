@@ -38,6 +38,7 @@ const actsMode = args.acts === "record" ? "record" : "refuse";
 // The first N acts fail with a hub error (503), to show a retry with the
 // same idempotency key reaches the hub once.
 let failFirstActs = Number(args["fail-first-acts"] ?? 0);
+let rateLimitFirstActs = Number(args["rate-limit-first-acts"] ?? 0);
 const OUTCOME_VERIFIED_AT = new Date(Date.now() - 60_000).toISOString();
 fs.mkdirSync(out, { recursive: true });
 const dataDir = fs.mkdtempSync(path.join(out, "data-"));
@@ -126,16 +127,25 @@ await runtime.agentHost.handleMessage({ text: "qa warm-up", channel: "local", fr
 callCount = 0;
 fs.rmSync(path.join(out, "calls.jsonl"), { force: true });
 // --fail-first-acts N: the first N card actions are answered 503 before the
-// hub's own route runs (the hub restarting, say). Nothing is recorded or
-// acted on, so the device's retry under the same key is a first attempt.
-// (A failure inside the act is "effect unknown" and is never re-run.)
-if (failFirstActs > 0) {
+// hub's own route runs (the hub restarting, say). Nothing is acted on here,
+// but a device cannot tell a 503 from one sent after acting (a proxy's), so
+// it shows the action as unconfirmed and never resends it on its own.
+// --rate-limit-first-acts N: the first N are answered 429 (refused before
+// acting): the device retries under the same key and the next one acts.
+if (failFirstActs > 0 || rateLimitFirstActs > 0) {
   const createServer = http.createServer.bind(http);
   http.createServer = (...serverArgs) => {
     const at = serverArgs.findIndex((arg) => typeof arg === "function");
     const handler = serverArgs[at];
     serverArgs[at] = (req, res) => {
       const act = /^\/fleet\/api\/cards\/([^/?]+)\/act(?:\?|$)/.exec(req.url ?? "");
+      if (rateLimitFirstActs > 0 && req.method === "POST" && act) {
+        rateLimitFirstActs -= 1;
+        append("acts.jsonl", { cardId: decodeURIComponent(act[1]), failed: "simulated 429 before the hub's route (--rate-limit-first-acts)" });
+        res.writeHead(429, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "QA fixture: too many requests. Nothing was recorded." }));
+        return;
+      }
       if (failFirstActs > 0 && req.method === "POST" && act) {
         failFirstActs -= 1;
         append("acts.jsonl", { cardId: decodeURIComponent(act[1]), failed: "simulated 503 before the hub's route (--fail-first-acts)" });

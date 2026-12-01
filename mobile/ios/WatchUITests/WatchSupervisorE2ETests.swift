@@ -92,8 +92,11 @@ final class WatchSupervisorE2ETests: XCTestCase {
         let app = XCUIApplication()
         app.launch()
 
-        // 1. Decide on the first fixture decision; the hub's first answer is a
-        //    (simulated) failure: the Watch says not sent yet, then sent.
+        // 1. Decide on the first fixture decision. With the QA hub's
+        //    --rate-limit-first-acts 1, its first answer is a 429 (refused
+        //    before acting): the Watch says not sent yet, then sent after the
+        //    automatic retry. (Its --fail-first-acts 503 would instead leave
+        //    it unconfirmed and never resent: a 503 may come after acting.)
         do {
             capture("watch-e2e-1-home", app)
             openCard(app, "fq-qa-bucket")
