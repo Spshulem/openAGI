@@ -27,6 +27,14 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
     }
 
     public private(set) var entries: [Entry] = []
+    /// Every action id taken in, with when, for `relayWindow`: kept apart
+    /// from the display history, so a copy that arrives late (the Watch sends
+    /// each action two ways) is never taken as new after its entry is gone.
+    /// Optional: older saved outboxes decode unchanged.
+    public private(set) var seen: [String: Date]?
+    /// How long an action id is remembered. An action confirmed longer ago
+    /// than this is never sent: its earlier copy may have been.
+    public static let relayWindow: TimeInterval = 7 * 24 * 60 * 60
     /// Settled entries kept for display; older ones drop off.
     public static let historyMax = 20
     /// After this many failed tries a retryable failure stops retrying by
@@ -39,8 +47,19 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
     /// the UI) is one entry.
     @discardableResult
     public mutating func enqueue(_ action: SupervisorDeviceAction, pairing: String? = nil, now: Date = Date()) -> Bool {
-        guard !entries.contains(where: { $0.action.id == action.id }) else { return false }
-        entries.append(Entry(action: action, state: .queued, attempts: 0, updatedAt: now, pairing: pairing))
+        // (A day's margin past the window for the Watch's clock.)
+        var seen = (self.seen ?? [:]).filter { now.timeIntervalSince($0.value) <= Self.relayWindow + 86_400 }
+        defer { self.seen = seen }
+        guard !entries.contains(where: { $0.action.id == action.id }), seen[action.id] == nil else { return false }
+        seen[action.id] = now
+        if now.timeIntervalSince(action.createdAt) > Self.relayWindow {
+            // Older than anything remembered: an earlier copy may have gone
+            // out and been forgotten. Shown, never sent.
+            entries.append(Entry(action: action, state: .unconfirmed("Confirmed more than a week ago, so it is too old to send now. If an earlier copy went out, it stands: check before sending it again."),
+                                 attempts: 0, updatedAt: now, pairing: pairing))
+        } else {
+            entries.append(Entry(action: action, state: .queued, attempts: 0, updatedAt: now, pairing: pairing))
+        }
         trim()
         return true
     }

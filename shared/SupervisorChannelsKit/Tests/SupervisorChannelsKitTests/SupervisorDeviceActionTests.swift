@@ -217,6 +217,31 @@ final class SupervisorDeviceActionTests: XCTestCase {
         }
     }
 
+    func testALateCopyOfAnActionIsNeverTakenAsNewAfterItsHistoryEntryIsGone() {
+        var outbox = SupervisorActionOutbox()
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let first = card.action(for: card.choices[0], origin: .watch)
+        XCTAssertTrue(outbox.enqueue(first, now: start))
+        outbox.apply(first.id, state: .delivered("Sent."), now: start)
+        // Twenty more settle: the first leaves the display history.
+        for index in 0..<SupervisorActionOutbox.historyMax {
+            let other = card.action(for: card.choices[0], origin: .watch)
+            outbox.enqueue(other, now: start.addingTimeInterval(Double(index + 1)))
+            outbox.apply(other.id, state: .delivered("Sent."), now: start.addingTimeInterval(Double(index + 1)))
+        }
+        XCTAssertNil(outbox.entry(first.id))
+        // Its queued second copy arrives late, and after a relaunch.
+        var relaunched = SupervisorActionOutbox.decode(outbox.encoded())
+        XCTAssertFalse(relaunched.enqueue(first, now: start.addingTimeInterval(3600)), "already taken in once")
+        XCTAssertNil(relaunched.nextToSend())
+        // A copy older than anything remembered is shown, never sent.
+        var later = SupervisorActionOutbox()
+        let old = SupervisorDeviceAction(kind: first.kind, target: first.target, label: first.label, origin: .watch, createdAt: start)
+        XCTAssertTrue(later.enqueue(old, now: start.addingTimeInterval(SupervisorActionOutbox.relayWindow + 60)))
+        guard case .unconfirmed = later.entry(old.id)!.state else { return XCTFail("\(later.entry(old.id)!.state)") }
+        XCTAssertNil(later.nextToSend())
+    }
+
     func testARefusalOnTheLastTryIsRetriedUnderANewKey() {
         var outbox = SupervisorActionOutbox()
         let action = card.action(for: card.choices[0], origin: .watch)

@@ -28,7 +28,7 @@ struct WatchSendableBox<Value>: @unchecked Sendable {
 final class WatchStore: NSObject {
     static let shared = WatchStore()
 
-    enum Transcript: Equatable {
+    enum Transcript: Equatable, Codable {
         case recording
         case waiting
         case ready(String)
@@ -57,6 +57,7 @@ final class WatchStore: NSObject {
         snapshot = SupervisorWatchLink.decode(SupervisorWatchSnapshot.self, from: defaults.dictionary(forKey: "watch.snapshot") ?? [:])
         outbox = SupervisorActionOutbox.decode(defaults.data(forKey: "watch.outbox"))
         handedOff = Set(defaults.stringArray(forKey: "watch.handedOff") ?? [])
+        restoreRecording()
         if isFixture { WatchFixture.load(into: self) }
     }
 
@@ -158,9 +159,12 @@ final class WatchStore: NSObject {
         case let .action(id, state):
             outbox.apply(id, state: state)
         case let .transcript(id, text):
-            transcripts[id] = .ready(text)
+            // Only for a recording still kept (not discarded or replaced).
+            if transcripts[id] != nil { transcripts[id] = .ready(text) }
+            saveRecording()
         case let .transcriptFailed(id, reason):
-            transcripts[id] = .failed(reason)
+            if transcripts[id] != nil { transcripts[id] = .failed(reason) }
+            saveRecording()
         }
         save()
     }
@@ -224,8 +228,11 @@ final class WatchStore: NSObject {
             guard recorder.record(forDuration: 60) else { return nil }
             self.recorder = recorder
             recordingId = id
-            transcripts[id] = .recording
+            // Only the latest recording is shown: an older one's text is
+            // no longer reachable, so it is not kept.
+            transcripts = [id: .recording]
             lastRecording = id
+            saveRecording()
             return id
         } catch {
             return nil
@@ -243,15 +250,37 @@ final class WatchStore: NSObject {
         try? AVAudioSession.sharedInstance().setActive(false)
         guard WCSession.isSupported(), WCSession.default.activationState == .activated else {
             transcripts[id] = .failed("Your iPhone isn't connected. Nothing was sent.")
+            saveRecording()
             return
         }
         WCSession.default.transferFile(recorder.url, metadata: ["recordingId": id])
         transcripts[id] = .waiting
+        saveRecording()
     }
 
     func discardTranscript(_ id: String) {
         transcripts[id] = nil
         if lastRecording == id { lastRecording = nil }
+        saveRecording()
+    }
+
+    // The latest recording and its text survive the Watch app being ended
+    // while the phone turns it into text (the file transfer still completes).
+    private struct SavedRecording: Codable { var id: String; var transcript: Transcript }
+
+    private func saveRecording() {
+        guard !isFixture else { return }
+        let saved = lastRecording.flatMap { id in transcripts[id].map { SavedRecording(id: id, transcript: $0) } }
+        defaults.set(saved.flatMap { try? JSONEncoder().encode($0) }, forKey: "watch.lastRecording")
+    }
+
+    private func restoreRecording() {
+        guard !isFixture, let data = defaults.data(forKey: "watch.lastRecording"),
+              var saved = try? JSONDecoder().decode(SavedRecording.self, from: data) else { return }
+        // Recording when the app ended: it never reached the phone.
+        if saved.transcript == .recording { saved.transcript = .failed("The recording stopped when the app closed. Nothing was sent.") }
+        transcripts = [saved.id: saved.transcript]
+        lastRecording = saved.id
     }
 
     // MARK: Persistence
