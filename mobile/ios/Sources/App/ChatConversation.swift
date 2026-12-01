@@ -177,7 +177,8 @@ final class ChatConversation {
     // confirmed by main, or queued. Their focus is never aged out.
     private var retryableTurnIDs: Set<String> {
         var ids = Set(messages.compactMap { message -> String? in
-            guard message.role == .assistant, message.isFailed || message.autoRetry || (message.isStreaming && !message.accepted)
+            guard message.role == .assistant,
+                  message.isFailed || message.autoRetry || message.deliveryUnknown || (message.isStreaming && !message.accepted)
             else { return nil }
             return message.requestID
         })
@@ -243,7 +244,10 @@ final class ChatConversation {
     private func awaitsConfirmation(userID: UUID) -> Bool {
         guard let user = messages.firstIndex(where: { $0.id == userID }),
               let reply = messages[(user + 1)...].first(where: { $0.role == .assistant }) else { return false }
-        return !reply.accepted && (reply.isStreaming || (reply.isFailed && reply.autoRetry))
+        // Kept while it can still be sent again: on the wire, delivery unknown,
+        // or failed with Retry offered (whether or not its automatic resend
+        // was used), until main accepts it or the owner discards it.
+        return !reply.accepted && (reply.isStreaming || reply.deliveryUnknown || (reply.isFailed && reply.retrySafe))
     }
 
     // Writes the messages main has not taken yet whenever they change, so a
@@ -763,8 +767,13 @@ final class ChatConversation {
         // About what it was about when first sent (kept across relaunch).
         // Unknown: about nothing in particular, never the item selected now.
         let turnTarget = focus(of: failed.requestID) ?? ChatTurnFocus()
+        // Retrying a send whose delivery is unknown keeps its turn id: if main
+        // did get it, it replays or follows that turn instead of running it again.
         var fresh = ChatMessage(role: .assistant, text: "", isStreaming: true)
         fresh.requestID = failed.newRequestOnRetry || failed.requestID == nil ? Self.newRequestID() : failed.requestID
+        // The same turn main once said it never got: its automatic resend is
+        // spent (this is it, or the owner's), and it is still checked on.
+        fresh.receiptCheck = failed.receiptCheck && fresh.requestID == failed.requestID
         if fresh.requestID != failed.requestID,
            let userIndex = messages[..<target.index].lastIndex(where: { $0.role == .user }) {
             messages[userIndex].requestID = fresh.requestID
@@ -774,6 +783,68 @@ final class ChatConversation {
         persist()
         await streamReply(text: target.userText, attachments: target.attachments, replyID: fresh.id, focus: turnTarget)
         await drainQueue()
+    }
+
+    // Turn ids already resent automatically once (this launch).
+    @ObservationIgnored private var autoResent: Set<String> = []
+    // Whether main answers GET …/turns (nil: not asked yet).
+    @ObservationIgnored private var turnsRouteAvailable: Bool?
+
+    // Asks main how each send it never confirmed stands and settles it on
+    // screen. Nothing is resent here.
+    private func reconcileUnknownTurns() async {
+        guard turnsRouteAvailable != false else { return }
+        let ids = messages.filter { ChatTurnRecovery.checksReceipt($0) }.compactMap(\.requestID)
+        guard !ids.isEmpty else { return }
+        let states: TurnStates?
+        do { states = try await client.turnStates(thread: thread, conversationId: conversationID, ids: ids) }
+        catch { return }   // unreachable: still unknown, asked again on the next check
+        guard let states else { turnsRouteAvailable = false; return }
+        turnsRouteAvailable = true
+        let settled = ChatTurnRecovery.apply(states, to: messages)
+        if settled != messages {
+            messages = settled
+            persist()
+        }
+        // Finished on main (a reply, or a stored failure): bring that record
+        // here before the line goes.
+        let finished = ids.filter { id in
+            let state = states.state(of: id)
+            let code = states.turns.first { $0.requestId == id }?.code
+            return state == "done" || (state == "failed" && ChatTurnRecovery.queueEndText(code) == nil)
+        }
+        if !finished.isEmpty { await fetchFinishedRecords(Set(finished)) }
+    }
+
+    // Main says these turns finished. Their record (reply or failure) may be
+    // past the newest page: refresh, then page back (at most 10 pages) until
+    // it is here. Only then does the unknown-delivery line go; until then it
+    // stays, and recovery keeps checking.
+    private func fetchFinishedRecords(_ ids: Set<String>) async {
+        func stored(_ id: String) -> Bool {
+            messages.contains { $0.role == .assistant && $0.serverID != nil && $0.requestID == id }
+        }
+        // The local line main's record replaces: still unknown, or settled
+        // here with wording that holds until the record says more.
+        func placeholder(_ message: ChatMessage) -> Bool {
+            message.role == .assistant && message.serverID == nil && (message.deliveryUnknown || message.isFailed)
+        }
+        await refresh()
+        var pages = 0
+        while pages < 10, nextBefore != nil, ids.contains(where: { id in !stored(id) && messages.contains { placeholder($0) && $0.requestID == id } }) {
+            let hadError = olderHistoryError != nil
+            await loadOlder()
+            pages += 1
+            if olderHistoryError != nil {
+                // A background look, not one the owner asked for.
+                if !hadError { olderHistoryError = nil }
+                break
+            }
+        }
+        let found = ids.filter(stored)
+        guard !found.isEmpty else { return }
+        messages.removeAll { placeholder($0) && ($0.requestID.map(found.contains) ?? false) }
+        persist()
     }
 
     func requestComposerFocus() {
@@ -884,6 +955,7 @@ final class ChatConversation {
         persist()
         // Away, nothing polls: `resume` catches up on return.
         guard !isAway else { return }
+        await reconcileUnknownTurns()
         await refresh()
         startRecoveryIfNeeded()
     }
@@ -904,9 +976,16 @@ final class ChatConversation {
                 messages[index].isDetached = true
                 messages[index].activity = ChatHistoryCodec.stillWorking
             } else {
+                // Not "not sent": main may have it and only the answer was
+                // lost. Delivery is unknown until main's history (by this
+                // turn id) says; nothing is resent before that check.
                 let images = messages[..<index].last(where: { $0.role == .user })?.attachments ?? []
-                fail(replyID, text: ChatHistoryCodec.unconfirmedText, retrySafe: images.allSatisfy { $0.data != nil })
-                messages[index].autoRetry = true
+                messages[index].text = ChatHistoryCodec.unknownDeliveryText
+                messages[index].isStreaming = false
+                messages[index].activity = nil
+                messages[index].isFailed = false
+                messages[index].deliveryUnknown = true
+                messages[index].retrySafe = images.allSatisfy { $0.data != nil }
             }
         } else {
             fail(replyID, text: Self.connectionLostText)
@@ -921,15 +1000,24 @@ final class ChatConversation {
     func resume() async {
         isAway = false
         await refresh()
+        await reconcileUnknownTurns()
         startRecoveryIfNeeded()
-        if historyStatus == .synced, !isSending,
-           let pending = messages.first(where: { $0.isFailed && $0.autoRetry && $0.retrySafe }) {
-            if let index = messages.firstIndex(where: { $0.id == pending.id }) {
-                messages[index].autoRetry = false
-            }
-            await retry(pending)
-        }
+        await resendNeverReceivedOnce()
         drainIfIdle()
+    }
+
+    // A send main's history shows it never got: resend it once, under the
+    // same turn id (main runs a turn id at most once), as soon as main is
+    // reachable. A second failure stays on screen with Retry.
+    private func resendNeverReceivedOnce() async {
+        guard historyStatus == .synced, !isSending,
+              let pending = messages.first(where: { $0.isFailed && $0.autoRetry && $0.retrySafe }) else { return }
+        if let index = messages.firstIndex(where: { $0.id == pending.id }) {
+            messages[index].autoRetry = false
+        }
+        // Once per turn id: a flaky connection must not resend in a loop.
+        if let id = pending.requestID, !autoResent.insert(id).inserted { persist(); return }
+        await retry(pending)
     }
 
     // Stops polling when the app leaves the foreground; `resume` restarts it.
@@ -955,7 +1043,7 @@ final class ChatConversation {
     // Detached replies to find again, or hub-queued work still waiting or
     // running (in case /events is down): keep checking while active.
     private var needsPolling: Bool {
-        messages.contains(where: \.isDetached) || (hubQueueAvailable && (!queue.isEmpty || hubRunning != nil || !removeAfterUpload.isEmpty))
+        messages.contains(where: { $0.isDetached || ChatTurnRecovery.checksReceipt($0) }) || (hubQueueAvailable && (!queue.isEmpty || hubRunning != nil || !removeAfterUpload.isEmpty))
     }
 
     private func startRecoveryIfNeeded() {
@@ -970,6 +1058,10 @@ final class ChatConversation {
                 // (another refresh, an /events update), or the chat was closed.
                 guard let self, !Task.isCancelled, !self.forgotten, self.needsPolling else { break }
                 await self.refresh()
+                // Reconnected: ask main about unconfirmed sends; one it never
+                // got goes again (same id).
+                await self.reconcileUnknownTurns()
+                await self.resendNeverReceivedOnce()
                 delay = min(delay * 2, 15)
             }
             if self?.recoveryToken == token { self?.recoveryTask = nil }
@@ -995,6 +1087,8 @@ final class ChatConversation {
         messages[index].activity = nil
         messages[index].isFailed = true
         messages[index].retrySafe = retrySafe
+        // Main's own answer (or no turn ids at all): nothing left to ask.
+        messages[index].receiptCheck = false
     }
 
     // MARK: - Shared history
@@ -1019,7 +1113,8 @@ final class ChatConversation {
                 message.serverID.map(pageIDs.contains) ?? false
             }
             lastPage = page
-            let merged = ChatTurnRecovery.resolve(ChatHistoryMerge.merge(local: messages, server: page.messages), page: page)
+            let merged = ChatTurnRecovery.resolve(ChatHistoryMerge.merge(local: messages, server: page.messages), page: page,
+                                                  concludeNeverReceived: turnsRouteAvailable == false)
             if merged != messages {
                 messages = merged
                 persist()
@@ -1040,9 +1135,13 @@ final class ChatConversation {
             historyStatus = .needsUpdate
             // No shared history on this main, so a lost reply can't be found
             // again: say so plainly, and don't offer a blind resend.
-            for index in messages.indices where messages[index].isDetached {
+            for index in messages.indices where messages[index].isDetached || messages[index].deliveryUnknown {
                 fail(messages[index].id, text: Self.connectionLostText)
                 messages[index].isDetached = false
+                messages[index].deliveryUnknown = false
+            }
+            for index in messages.indices where messages[index].receiptCheck {
+                messages[index].receiptCheck = false
             }
             persist()
         } catch DaemonError.unauthorized {

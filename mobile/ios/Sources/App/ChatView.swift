@@ -565,16 +565,25 @@ struct ChatConversationView: View {
                     onOpenBudgetSettings: { showingBudgetSheet = true }
                 )
             }
-            // Offer a resend only when it cannot run a turn twice: main
-            // rejected it before it ran, or main never confirmed it and the
-            // resend carries the same turn id (main replays or follows it).
-            if item.message.isFailed && item.message.retrySafe {
-                Button("Try again") {
+            // One tap resends it in place, only when that cannot run a turn
+            // twice: main rejected it before it ran, main never got it, or
+            // delivery is unknown -- the resend keeps the same turn id, so
+            // main replays or follows a turn it already has.
+            if (item.message.isFailed || item.message.deliveryUnknown) && item.message.retrySafe {
+                Button {
                     Task { await conversation.retry(item.message) }
+                } label: {
+                    Label("Retry", systemImage: "arrow.clockwise")
+                        .font(Theme.Typography.secondary.weight(.semibold))
+                        .frame(minHeight: 44)
+                        .contentShape(.rect)
                 }
+                .buttonStyle(.borderless)
                 .disabled(conversation.isSending)
-                .font(Theme.Typography.secondary)
-                .foregroundStyle(Theme.alert)
+                .foregroundStyle(item.message.isFailed ? Theme.alert : Theme.live)
+                .accessibilityLabel("Retry sending")
+                .accessibilityHint("Sends your message again. OpenAGI acts on it at most once.")
+                .accessibilityIdentifier("chat-retry")
             }
         }
         .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
@@ -1202,7 +1211,7 @@ enum ChatRetry {
     static func target(failedID: UUID, in messages: [ChatMessage], isSending: Bool) -> (index: Int, userText: String, attachments: [ChatAttachment])? {
         guard !isSending,
               let index = messages.firstIndex(where: { $0.id == failedID }),
-              messages[index].isFailed && messages[index].retrySafe,
+              (messages[index].isFailed || messages[index].deliveryUnknown) && messages[index].retrySafe,
               let user = messages[..<index].last(where: { $0.role == .user }),
               user.attachments.allSatisfy({ $0.data != nil })
         else { return nil }
@@ -1353,6 +1362,13 @@ private struct MessageBubbleRow: View {
                 Text(message.text)
                     .font(chatFont)
                     .foregroundStyle(Theme.alert)
+                    .accessibilityIdentifier("chat-send-failed")
+            } else if message.deliveryUnknown {
+                // Not a failure: sent, and being checked against OpenAGI.
+                Label(message.text, systemImage: "clock.arrow.circlepath")
+                    .font(Theme.Typography.secondary)
+                    .foregroundStyle(Theme.muted)
+                    .accessibilityIdentifier("chat-delivery-unknown")
             } else if !message.text.isEmpty {
                 MarkdownContent(blocks: MarkdownParser.parse(message.text))
             }
