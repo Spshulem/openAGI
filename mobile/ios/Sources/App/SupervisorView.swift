@@ -462,7 +462,16 @@ struct SupervisorView: View {
                 },
                 onDefer: {
                     if let card {
-                        Task { await act(card, action: SupervisorCardAction(op: "defer", label: "Later")) }
+                        Task { await act(card, action: CardFollowUp.later) }
+                    } else if let question {
+                        Task { await decide(question, answer: nil) }
+                    }
+                },
+                // Clears a notice (completion, error) or, from the archive
+                // dialog, the notification; both are already explicit.
+                onDismiss: {
+                    if let card {
+                        Task { await act(card, action: SupervisorCardAction(op: "dismiss", label: "Done", value: "dismiss")) }
                     } else if let question {
                         Task { await decide(question, answer: nil) }
                     }
@@ -1035,7 +1044,6 @@ struct SupervisorView: View {
 
     // MARK: - Top Banners (Warnings, Scrutinizer Autonomy & Catch-Up)
 
-    @ViewBuilder
     /// Banners above the chat, most urgent first. Only the first is shown
     /// until the owner asks for the rest.
     private enum TopBanner: Int, Comparable {
@@ -1064,6 +1072,7 @@ struct SupervisorView: View {
         showsAllBanners || activeBanners.first == banner
     }
 
+    @ViewBuilder
     private var topBannerStack: some View {
         VStack(alignment: .leading, spacing: 6) {
             if showsBanner(.catchUp), let catchUp, !catchUp.isEmpty {
@@ -3125,10 +3134,18 @@ private struct BoardNeedsYouStage: View {
             }
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button("Dismiss") {
-                onAct(card, NeedsYouActions(card: card).dismiss)
+            let actions = NeedsYouActions(card: card)
+            // Dismiss is confirmed by the Supervisor before it is sent.
+            Button(actions.dismiss.label, role: actions.dismiss.destructive ? .destructive : nil) {
+                onAct(card, actions.dismiss)
             }
-            .tint(.gray)
+            .tint(actions.dismiss.destructive ? .red : .gray)
+            if let later = actions.later {
+                Button(later.label) {
+                    onAct(card, later)
+                }
+                .tint(.orange)
+            }
         }
         .accessibilityIdentifier("needs-you-row-\(card.id)")
         .accessibilityHint("Opens the decision")
@@ -4361,6 +4378,7 @@ private struct ThreadDetailSheet: View {
     var questionNote: SupervisorFormat.Note? = nil
     var onAnswer: (String) -> Void = { _ in }
     var onDefer: () -> Void = {}
+    var onDismiss: () -> Void = {}
     var card: SupervisorCard? = nil
     var onCardPrimary: (SupervisorCard, SupervisorCardAction) -> Void = { _, _ in }
     var onCardConfirmedArchive: (SupervisorCard, SupervisorCardAction) -> Void = { _, _ in }
@@ -4905,7 +4923,7 @@ private struct ThreadDetailSheet: View {
                 }
                 Button("Just Dismiss Notification") {
                     confirmArchiveSheetAction = nil
-                    onDefer()
+                    onDismiss()
                     dismiss()
                 }
                 Button("Cancel", role: .cancel) {
@@ -5031,8 +5049,8 @@ private struct ThreadDetailSheet: View {
         VStack(alignment: .leading, spacing: 8) {
             FlowLayout(spacing: 8) {
                 if isCompletionOrError {
-                    DeckPillButton(title: questionBusy ? "Working…" : "Dismiss Notification", filled: true, enabled: !questionBusy) {
-                        onDefer()
+                    DeckPillButton(title: questionBusy ? "Working…" : "Done", filled: true, enabled: !questionBusy) {
+                        onDismiss()
                         dismiss()
                     }
                     if card != nil {
@@ -5076,7 +5094,8 @@ private struct ThreadDetailSheet: View {
                             replyOpen.toggle()
                         }
                     }
-                    DeckPillButton(title: "Dismiss", filled: false, enabled: !questionBusy) {
+                    // A snooze: say Later. Dismiss is in the card's More menu.
+                    DeckPillButton(title: "Later", filled: false, enabled: !questionBusy) {
                         onDefer()
                     }
                 }
@@ -5127,12 +5146,12 @@ private struct ThreadDetailSheet: View {
                     replyOpen.toggle()
                 }
                 .accessibilityIdentifier("thread-decision-reply")
-                DeckPillButton(title: "Dismiss", filled: false, enabled: !questionBusy) {
+                DeckPillButton(title: "Later", filled: false, enabled: !questionBusy) {
                     onDefer()
                 }
             }
             if choices.isEmpty {
-                Text("No options were offered. Reply with your call, or dismiss.")
+                Text("No options were offered. Reply with your call, or choose Later.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }
