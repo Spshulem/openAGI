@@ -417,7 +417,7 @@ export class ToolRegistry {
     );
     const unquotedProposalTail = extractUnquotedProposalTail(prevAssistant);
     const prefProposalAssent = isAutonomyPreferenceMutation
-      && isExplicitOwnerAssent(turn.intent ?? "")
+      && isExplicitOwnerAssent(turn.intent ?? "", unquotedProposalTail)
       && /\b(?:auto[- ]?approve|categor(?:y|ies)|preferences?|always\s+ask|don['’]?t\s+ask|stop\s+asking|confirm(?:ation)?|merge\s+policy|admin[- ]?merge|permission\s+mode|auto[- ]?slices?)\b/i.test(unquotedProposalTail);
     const conversationalCover = !categoryAlwaysAsk && (
       prefProposalAssent
@@ -431,7 +431,7 @@ export class ToolRegistry {
     );
     const categoryDirectiveAllowed = !categoryAlwaysAsk && !isAutonomyPreferenceMutation && (
       categoryAutoApprove
-      || (turn.supervisorAutoApprove === true && tool.supervisorAutoApprove === true)
+      || (turn.supervisorAutoApprove === true && tool.supervisorAutoApprove === true && !(hardRedLine && tool.name.startsWith("fleet_")))
     );
     const directiveMatch = categoryDirectiveAllowed
       && isSupervisorActionableDirective(turn.intent ?? "", { previousAssistantText: prevAssistant });

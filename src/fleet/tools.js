@@ -1354,7 +1354,14 @@ function fleetAnswerTarget(supervisor, args = {}) {
   if (!question) throw new Error("No open supervisor question with that id. Call fleet_status for the current ones.");
   const options = (question.options ?? []).filter((option) => option !== "dismiss");
   if (!options.includes(args?.answer)) throw new Error(`Answer with one of: ${options.join(", ")}.`);
-  return { questionId: id, answer: args.answer, title: clip(question.title, 120) };
+  return {
+    questionId: id,
+    answer: args.answer,
+    title: clip(question.title, 120),
+    questionKind: typeof question.kind === "string" ? question.kind : null,
+    ...(question.mergeAsk ? { mergeAsk: true } : {}),
+    ...(question.risky ? { risky: true } : {})
+  };
 }
 
 const IMAGE_INTENT_RE = /\b(attach(?:ed|ing|ment|ments)?|screenshot|screenshots|screen\s*shot|screen\s*grab|image|images|photo|photos|pic|pics|picture|pictures)\b/i;

@@ -669,6 +669,97 @@ test("autoApproveCategories enforces bounded categories, records category in act
   assert.equal(prefCardBlocked.result.status, "awaiting_owner_confirmation", "preference card mutation must stay gated on unrelated directive");
   assert.equal(cardActs.length, 1);
 
+  // 5d. Codex P1 round-2 regression: destructive fleet_answer_question answers (infra restart,
+  //     storage delete) are excluded from session_messaging='auto' and global autoApprove on unrelated directives,
+  //     while routine agent-ask answers still run under session_messaging='auto'.
+  let answeredQuestions = [];
+  sup.answerQuestion = async (id, answer) => {
+    answeredQuestions.push({ id, answer });
+    return { question: { id, status: "answered" }, delivery: { status: "sent" } };
+  };
+  const infraQ = sup.store.upsertQuestion({
+    dedupeKey: "infra:codex:restart",
+    kind: "infra",
+    title: "Codex app unreadable",
+    options: ["restart", "retry"]
+  });
+  const storageQ = sup.store.upsertQuestion({
+    dedupeKey: "storage:disk:clean",
+    kind: "storage",
+    title: "Clean 4GB build cache?",
+    options: ["Delete", "Keep"]
+  });
+  const askQ = sup.store.upsertQuestion({
+    dedupeKey: "ask:dc:1",
+    kind: "agent-ask",
+    title: "Continue with map audit?",
+    options: ["continue", "later"]
+  });
+  for (const [label, qId, answer] of [
+    ["infra restart", infraQ.id, "restart"],
+    ["storage delete", storageQ.id, "Delete"]
+  ]) {
+    const blocked = await registry.invoke(
+      "fleet_answer_question",
+      { questionId: qId, answer },
+      {
+        sessionId: "devices:supervisor:main",
+        runtime,
+        __owner: owner,
+        __turn: {
+          untrusted: true,
+          intent: "Route the handoff to demo",
+          isSupervisorThread: true,
+          autoApproveCategories: allCats
+        },
+        decisionsFetch: async () => ({ ok: false })
+      }
+    );
+    assert.equal(blocked.ok, true, label);
+    assert.equal(blocked.result.status, "awaiting_owner_confirmation", `${label} must stay gated under session_messaging='auto'`);
+  }
+  assert.equal(answeredQuestions.length, 0);
+
+  const routineAsk = await registry.invoke(
+    "fleet_answer_question",
+    { questionId: askQ.id, answer: "continue" },
+    {
+      sessionId: "devices:supervisor:main",
+      runtime,
+      __owner: owner,
+      __turn: {
+        untrusted: true,
+        intent: "Tell the agent to continue with the map audit",
+        isSupervisorThread: true,
+        autoApproveCategories: allCats
+      }
+    }
+  );
+  assert.equal(routineAsk.ok, true);
+  assert.notEqual(routineAsk.result?.status, "awaiting_owner_confirmation");
+  assert.equal(answeredQuestions.length, 1);
+
+  // 5e. Codex P2 round-2 regression: bare "yes" to an explicit unquoted preference proposal
+  //     on a tainted turn executes fleet_preferences without raising a second confirmation!
+  const explicitPrefYes = await registry.invoke(
+    "fleet_preferences",
+    { autoApprove: false },
+    {
+      sessionId: "devices:supervisor:main",
+      runtime,
+      __owner: owner,
+      __turn: {
+        untrusted: true,
+        intent: "yes",
+        isSupervisorThread: true,
+        previousAssistantText: "Would you like me to turn auto-approve off?"
+      }
+    }
+  );
+  assert.equal(explicitPrefYes.ok, true);
+  assert.equal(explicitPrefYes.result.status, "updated");
+  assert.equal(explicitPrefYes.result.preferences.autoApprove, false);
+
   // 6. ADVERSARIAL: Relayed agent setting a category (both non-owner chat turn AND non-owner HTTP POST) -> REFUSED!
   const relayedChat = await registry.invoke(
     "fleet_preferences",

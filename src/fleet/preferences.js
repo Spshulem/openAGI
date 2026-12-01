@@ -70,6 +70,8 @@ export const AUTO_APPROVE_CATEGORIES = Object.freeze({
 
 const SAFE_CARD_TRIAGE_OPS = new Set(["defer", "dismiss", "fix_ci", "answer", "reply"]);
 const HARD_RED_LINE_CARD_OPS = new Set(["merge", "merge_and_deploy", "ship", "merge_green", "preference", "veto"]);
+const SAFE_ANSWER_QUESTION_KINDS = new Set(["agent-ask", "prompt", "agent-card"]);
+const HARD_RED_LINE_QUESTION_ANSWERS = new Set(["restart", "delete", "clean safe now", "archive", "fix it", "merge", "deploy", "ship"]);
 const HARD_RED_LINE_ACTIVE_WORK_OPS = new Set(["propose_archive", "confirm_done", "delete"]);
 const HARD_RED_LINE_TOOLS = new Set([
   "fleet_preferences",
@@ -90,6 +92,16 @@ const HARD_RED_LINE_TOOLS = new Set([
 export function isHardRedLineAction(toolName, args = null) {
   if (typeof toolName !== "string" || !toolName) return true;
   if (HARD_RED_LINE_TOOLS.has(toolName)) return true;
+  if (toolName === "fleet_answer_question" && args && typeof args === "object") {
+    if (args.mergeAsk === true || args.risky === true) return true;
+    const answer = String(args.answer ?? "").trim().toLowerCase();
+    if (HARD_RED_LINE_QUESTION_ANSWERS.has(answer)) return true;
+    if (Object.hasOwn(args, "questionKind")) {
+      const kind = typeof args.questionKind === "string" ? args.questionKind.trim().toLowerCase() : "";
+      if (!kind || !SAFE_ANSWER_QUESTION_KINDS.has(kind)) return true;
+    }
+    return false;
+  }
   if (toolName === "fleet_organize_project") {
     return String(args?.action ?? "").trim().toLowerCase() === "delete_project";
   }
