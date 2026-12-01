@@ -459,16 +459,27 @@ export class AgentHost {
     const lastAssistantMsg = tailProactiveAsksQuestion
       ? tailMsg
       : (lastNonProactiveAssistant ?? tailMsg ?? null);
+    const fleetPrefs = this.runtime?.fleetSupervisor?.getState?.()?.preferences ?? null;
     const supervisorAutoApprove = Boolean(
       principal
       && isSupervisorThread
-      && this.runtime?.fleetSupervisor?.getState?.()?.preferences?.autoApprove !== false
+      && fleetPrefs?.autoApprove !== false
     );
+    const autoApproveCategories = (
+      principal
+      && isSupervisorThread
+      && fleetPrefs?.autoApproveCategories
+      && typeof fleetPrefs.autoApproveCategories === "object"
+    )
+      ? { ...fleetPrefs.autoApproveCategories }
+      : null;
     const turnState = principal
       ? {
           untrusted: contextUntrusted,
           intent: ownerIntentText(text),
+          ...(isSupervisorThread ? { isSupervisorThread: true } : {}),
           ...(supervisorAutoApprove ? { supervisorAutoApprove: true } : {}),
+          ...(autoApproveCategories ? { autoApproveCategories } : {}),
         }
       : null;
     if (turnState) {
@@ -819,7 +830,37 @@ export class AgentHost {
     let action = null;
     if (spoken.code) {
       action = store.findByCode(spoken.code);
-      if (!action) return { code: spoken.code, decision: spoken.decision, status: "no pending action has that code" };
+      if (!action) {
+        const recent = typeof store.findRecentByCode === "function" ? store.findRecentByCode(spoken.code) : null;
+        if (recent && recent.status === "expired") {
+          const expiredMs = Date.parse(recent.expiresAt ?? recent.decidedAt ?? "");
+          const nowMs = typeof store.now === "function" ? store.now() : Date.now();
+          const ageMin = Number.isFinite(expiredMs) ? Math.max(1, Math.round((nowMs - expiredMs) / 60_000)) : null;
+          return {
+            code: spoken.code,
+            decision: spoken.decision,
+            actionId: recent.id,
+            tool: recent.toolName,
+            summary: String(recent.summary ?? "").slice(0, 300),
+            status: `expired${ageMin ? ` ${ageMin}m ago` : ""}; nothing was run`,
+            expired: true,
+            expiredAt: recent.expiresAt ?? recent.decidedAt ?? null,
+            delivered: false
+          };
+        }
+        if (recent && recent.status !== "pending") {
+          return {
+            code: spoken.code,
+            decision: spoken.decision,
+            actionId: recent.id,
+            tool: recent.toolName,
+            summary: String(recent.summary ?? "").slice(0, 300),
+            status: `already ${recent.status}; nothing was run`,
+            delivered: false
+          };
+        }
+        return { code: spoken.code, decision: spoken.decision, status: "no pending action has that code" };
+      }
     } else {
       const candidates = store.chatCandidates(sessionId, sinceIso);
       if (candidates.length !== 1) return null;
@@ -1082,7 +1123,14 @@ The runtime may prepend a [context] block to the latest user turn. Its safety-po
     }
     if (confirmation) {
       const { untrusted, instruction, ...shown } = confirmation;
-      sections.push(`Owner confirmation, already handled by OpenAGI before this reply (report it plainly; do not call the tool again): ${JSON.stringify(shown)}`);
+      if (shown.expired === true) {
+        const guidance = shown.decision === "deny"
+          ? "Owner confirmation code already expired before use (report plainly what expired and when; nothing was run)"
+          : "Owner confirmation code expired before use (report plainly what expired and when; nothing was run — offer to re-run or re-prepare if the owner wants to proceed)";
+        sections.push(`${guidance}: ${JSON.stringify(shown)}`);
+      } else {
+        sections.push(`Owner confirmation, already handled by OpenAGI before this reply (report it plainly; do not call the tool again): ${JSON.stringify(shown)}`);
+      }
       if (instruction && shown.status === "done") sections.push(`It was one step of the owner's instruction: ${JSON.stringify(instruction)}. Carry on with the steps of it still left.`);
     }
     if (output.scrutiny.reasons?.length) {
@@ -1482,6 +1530,8 @@ function resolveFleetContext(runtime, id, threadKey = "") {
       ...(state.catchUpSummary ? { catchUpSummary: boundedText(state.catchUpSummary, 240) } : {}),
       ...(state.preferences ? {
         preferences: {
+          autoApprove: state.preferences.autoApprove !== false,
+          autoApproveCategories: state.preferences.autoApproveCategories ?? {},
           mergePolicy: state.preferences.mergePolicy ?? "manual_confirm",
           allowAdminMergeOnOwnerApproval: state.preferences.allowAdminMergeOnOwnerApproval === true,
           cadence: state.preferences.cadence ?? "balanced",

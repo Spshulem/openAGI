@@ -1743,6 +1743,7 @@ export function buildSupervisorDeck(
     cards: allCards,
     preferences: {
       autoApprove: prefs.autoApprove !== false,
+      autoApproveCategories: { ...prefs.autoApproveCategories },
       mergePolicy: prefs.mergePolicy,
       allowAdminMergeOnOwnerApproval: prefs.allowAdminMergeOnOwnerApproval === true,
       defaultPermittedNudges: prefs.defaultPermittedNudges ?? "propose_only",

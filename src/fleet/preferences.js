@@ -19,6 +19,78 @@ export const DEFAULT_PASEO_MODELS = Object.freeze({
   antigravity: "gemini-4-carbon-high"
 });
 
+export const AUTO_APPROVE_CATEGORY_MODES = Object.freeze(["default", "auto", "ask"]);
+
+// Bounded non-red-line action categories that the owner can configure with
+// standing "don't ask me again for X" ("auto") or "always ask before X" ("ask")
+// preferences. Hard Red Lines (production deploys, external customer messages,
+// spend, credentials, app restarts, self-fixes, preference/policy mutations,
+// computer use, skill/standing-rule edits) are intentionally excluded.
+export const AUTO_APPROVE_CATEGORIES = Object.freeze({
+  session_messaging: {
+    id: "session_messaging",
+    label: "Routing directives, messaging coding sessions, answering routine session questions, and provider failover",
+    tools: Object.freeze([
+      "fleet_dispatch_goal",
+      "fleet_send_message",
+      "fleet_answer_question",
+      "fleet_click",
+      "fleet_switch_provider",
+      "reply_to_coding_agent"
+    ])
+  },
+  session_launch: {
+    id: "session_launch",
+    label: "Starting new coding sessions in configured project workspaces",
+    tools: Object.freeze([
+      "fleet_start_session",
+      "start_coding_agent"
+    ])
+  },
+  active_work: {
+    id: "active_work",
+    label: "Tracking and updating Active Work goals, project organization, and theme sync",
+    tools: Object.freeze([
+      "fleet_track_work",
+      "fleet_act_active_work",
+      "fleet_organize_project",
+      "fleet_sync_themes"
+    ])
+  },
+  card_actions: {
+    id: "card_actions",
+    label: "Acting on open Supervisor decision cards (defer, fix CI, reply, merge within mergePolicy)",
+    tools: Object.freeze([
+      "fleet_act_card",
+      "fleet_batch_cards"
+    ])
+  }
+});
+
+const TOOL_TO_AUTO_APPROVE_CATEGORY = Object.freeze(
+  Object.fromEntries(
+    Object.values(AUTO_APPROVE_CATEGORIES).flatMap((spec) => spec.tools.map((toolName) => [toolName, spec.id]))
+  )
+);
+
+export function autoApproveCategoryForTool(toolName) {
+  if (typeof toolName !== "string" || !toolName) return null;
+  return Object.hasOwn(TOOL_TO_AUTO_APPROVE_CATEGORY, toolName)
+    ? TOOL_TO_AUTO_APPROVE_CATEGORY[toolName]
+    : null;
+}
+
+function normalizeCategoryMode(value) {
+  if (value === true) return "auto";
+  if (value === false) return "ask";
+  if (value === null) return "default";
+  if (typeof value === "string") {
+    const clean = value.trim().toLowerCase();
+    if (AUTO_APPROVE_CATEGORY_MODES.includes(clean)) return clean;
+  }
+  return null;
+}
+
 export const SAFE_SLICES = Object.freeze({
   in_scope_test_fix: {
     id: "in_scope_test_fix",
@@ -63,6 +135,7 @@ function iso(ms) {
 export function defaultPreferences() {
   return {
     autoApprove: true,
+    autoApproveCategories: Object.fromEntries(Object.keys(AUTO_APPROVE_CATEGORIES).map((key) => [key, "default"])),
     mergePolicy: "manual_confirm",
     allowAdminMergeOnOwnerApproval: false,
     defaultPermittedNudges: "propose_only",
@@ -88,6 +161,13 @@ export function normalizePreferences(raw) {
   const base = defaultPreferences();
   if (!isObject(raw)) return base;
   const autoApprove = typeof raw.autoApprove === "boolean" ? raw.autoApprove : base.autoApprove;
+  const autoApproveCategories = { ...base.autoApproveCategories };
+  if (isObject(raw.autoApproveCategories)) {
+    for (const key of Object.keys(AUTO_APPROVE_CATEGORIES)) {
+      const normalizedMode = normalizeCategoryMode(raw.autoApproveCategories[key]);
+      if (normalizedMode) autoApproveCategories[key] = normalizedMode;
+    }
+  }
   const mergePolicy = MERGE_POLICIES.includes(raw.mergePolicy) ? raw.mergePolicy : base.mergePolicy;
   const allowAdminMergeOnOwnerApproval = typeof raw.allowAdminMergeOnOwnerApproval === "boolean"
     ? raw.allowAdminMergeOnOwnerApproval
@@ -165,6 +245,7 @@ export function normalizePreferences(raw) {
     : [];
   return {
     autoApprove,
+    autoApproveCategories,
     mergePolicy,
     allowAdminMergeOnOwnerApproval,
     defaultPermittedNudges,
@@ -337,6 +418,14 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
       }
       return prefs;
     }
+    if (choice.startsWith("category:")) {
+      const [, category, mode] = choice.split(":");
+      const normalizedMode = normalizeCategoryMode(mode);
+      if (Object.hasOwn(AUTO_APPROVE_CATEGORIES, category) && normalizedMode) {
+        prefs.autoApproveCategories[category] = normalizedMode;
+      }
+      return prefs;
+    }
     if (choice.startsWith("mergePolicy:")) {
       const next = choice.slice("mergePolicy:".length);
       if (MERGE_POLICIES.includes(next)) {
@@ -349,6 +438,14 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
 
   if (typeof patch.autoApprove === "boolean") {
     prefs.autoApprove = patch.autoApprove;
+  }
+  if (isObject(patch.autoApproveCategories)) {
+    for (const [category, mode] of Object.entries(patch.autoApproveCategories)) {
+      const normalizedMode = normalizeCategoryMode(mode);
+      if (Object.hasOwn(AUTO_APPROVE_CATEGORIES, category) && normalizedMode) {
+        prefs.autoApproveCategories[category] = normalizedMode;
+      }
+    }
   }
   if (patch.choice === "auto_approve_on") {
     prefs.autoApprove = true;

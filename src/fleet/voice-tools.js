@@ -201,7 +201,7 @@ export function registerVoiceTools(registry, supervisor) {
       const fix = normalizeFixRequest({ ...args, source: voiceOf(context)?.source ?? "text" });
       return { title: fix.title, problem: fix.problem, area: fix.area, acceptance: fix.acceptance, evidence: fix.evidence, source: fix.source };
     },
-    approvalTtlMs: 10 * 60_000,
+    approvalTtlMs: 2 * 60 * 60_000,
     summarize: (args) => `Start a self-fix "${args.title}" in ${args.area}: ${FIX_CAPS}. I'll open a PR, you merge`,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
@@ -219,7 +219,7 @@ export function registerVoiceTools(registry, supervisor) {
       if (!instructions) throw new Error("Say what to change.");
       return { fixId: fix.id, title: clip(fix.title, 100), instructions };
     },
-    approvalTtlMs: 10 * 60_000,
+    approvalTtlMs: 2 * 60 * 60_000,
     summarize: (args) => `Send fix "${args.title}" these changes: ${args.instructions}`,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");

@@ -184,6 +184,20 @@ export const INTENT_FAMILIES = Object.freeze({
     ].join("|"),
     tools: ["create_skill", "update_skill", "read_skill"]
   },
+  // Standing confirmation/autonomy preferences: "don't ask me again for routing
+  // sessions", "always ask me before starting new sessions", "turn auto-approve
+  // back on". Evaluated on unquoted owner text only (stripQuotedText) so quoted
+  // PR/transcript text can never authorize preference mutations on tainted turns.
+  preferences: {
+    pattern: [
+      String.raw`(?:don['’]?t|do\s+not|never|stop)\s+(?:ask(?:ing)?|confirm(?:ing)?|prompt(?:ing)?)\s+(?:me\s+)?(?:again\s+)?(?:for|to|about|before|on|when)\b`,
+      String.raw`(?:always|auto[- ]?approve|automatically\s+approve)\b[^.!?\n]{0,80}?\b(?:routing|messaging|sending|dispatch(?:ing)?|sessions?|chats?|active\s+work|cards?|prs?|approvals?)\b`,
+      String.raw`(?:always\s+ask|require\s+confirmation)\b[^.!?\n]{0,80}?\b(?:for|before|on|to|when)\b`,
+      String.raw`(?:turn|switch|set|enable|disable|restore|allow|update|change|revert|veto)\b[^.!?\n]{0,60}?\b(?:auto[- ]?approve|auto[- ]?slices?|admin[- ]?merge|merge\s+policy|permission\s+mode|default\s+(?:model|provider|nudges?|permission)|reminder\s+hours?|preferences?)\b`,
+      String.raw`(?:make\s+(?:this|that|it)\s+(?:my\s+)?(?:default|automatic)|keep\s+current|ping\s+me\s+less)\b`
+    ].join("|"),
+    tools: ["fleet_preferences"]
+  },
   // Persistent goals, preferences & provider failover: "track this goal",
   // "switch that chat to Claude/Antigravity", "stop spamming status updates".
   goals: {
@@ -226,7 +240,7 @@ export function intentFamilies(text) {
   const unquoted = stripQuotedText(value);
   return Object.entries(INTENT_FAMILIES)
     .filter(([name, family]) => {
-      const target = name === "skills" ? unquoted : value;
+      const target = (name === "skills" || name === "preferences") ? unquoted : value;
       return FAMILY_PATTERNS.get(name).test(target) && (!family.nouns || family.nouns.test(target));
     })
     .map(([name]) => name);
@@ -253,7 +267,7 @@ const SUPERVISOR_DIRECTIVE_RE = new RegExp(
 );
 
 const PROPOSED_ACTION_RE =
-  /\?|\b(?:my recommendation|recommended|want me to|would you like|should i|shall i|continue,\s*inspect|or skip|reply with|choose one|option\s*[1-4a-d]|pending confirmation|delivery is pending|dropped before|no new chat was created|brief (?:has not been|was not) sent|timed out|could not|couldn['’]t)\b/i;
+  /\?|\b(?:recommendation|options|reply)\s*:|\b(?:my recommendation|recommended|want me to|would you like|should i|shall i|continue,\s*inspect|or skip|reply with|choose one|option\s*[1-4a-d]|pending confirmation|delivery is pending|dropped before|no new chat was created|brief (?:has not been|was not) sent|drafted\s+but\s+(?:hasn['’]t|has\s+not|not)\b|(?:hasn['’]t|has\s+not|wasn['’]t|was\s+not)\s+been\s+(?:sent|run|dispatched|merged|started|submitted)\b|say\s+['"“]?yes\s+\d{2,3}\b|timed out|could not|couldn['’]t)\b/i;
 
 const CONVERSATIONAL_ASSENT_RE =
   /^\s*(?:yes|yeah|yep|yup|sure|ok|okay|alright|continue|proceed|go ahead|do it|do that|do it again|run it again|try again|retry|sounds good|looks good|lgtm|skip(?:\s+it)?|defer(?:\s+it)?|next(?:\s+one)?|(?:the\s+)?(?:first|second|third)(?:\s+one)?|option\s*[1-4a-d]|[1-4])(?:\s*[.!])?(?:\s+(?:please|now|and\s+(?:continue|move\s+on|next)))?\s*$/i;
@@ -329,8 +343,9 @@ export function ownerIntentText(text) {
 const YES_PHRASES = [
   "click approve", "click allow", "click yes", "click it", "press approve", "tap approve",
   "fine with me", "fine by me", "works for me",
-  "go for it", "ship it", "merge it", "looks good", "looks fine", "sounds good", "sounds fine",
-  "go ahead", "do it", "do that", "send it", "run it", "yes please",
+  "go for it", "ship it", "ship that", "merge it", "merge that", "route it", "route that",
+  "looks good", "looks fine", "sounds good", "sounds fine",
+  "go ahead", "do it", "do that", "send it", "send that", "run it", "run that", "yes please",
   "yes", "yeah", "yep", "yup", "ok", "okay", "sure", "approve", "approved", "confirm", "confirmed", "proceed", "allow", "lgtm"
 ].map((phrase) => phrase.split(" "));
 const NO_PHRASES = [

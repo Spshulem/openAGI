@@ -188,6 +188,20 @@ export class PendingActionStore {
     return this.list({ status: "pending" }).find((action) => action.confirmCode === want) ?? null;
   }
 
+  // Most recent card that held this spoken code within the retirement window
+  // (including expired/approved/denied cards), so confirmSpoken can tell the
+  // owner a code expired N minutes ago instead of claiming it never existed.
+  findRecentByCode(code, { withinMs = CODE_RETIRE_MS } = {}) {
+    const want = String(code ?? "").trim();
+    if (!/^\d{2,3}$/.test(want)) return null;
+    this._expirePending();
+    const cutoff = this.now() - withinMs;
+    return this.list().find((action) =>
+      action.confirmCode === want
+      && (action.status === "pending" || Date.parse(action.createdAt ?? "") >= cutoff)
+    ) ?? null;
+  }
+
   // Chat-mode cards this session raised since sinceIso: the ones a bare "yes"
   // can mean.
   chatCandidates(sessionId, sinceIso = null) {
