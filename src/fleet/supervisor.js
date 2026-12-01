@@ -6573,7 +6573,7 @@ export class FleetSupervisor {
     // What this scan spent, and whether it changed anything (usage-meter.js).
     try {
       const after = this.usage.counters();
-      const evidence = shortHash(JSON.stringify((snapshot.threads ?? []).map((row) => [row?.key, row?.state, row?.reason, row?.pr?.state ?? null, row?.pr?.ci?.state ?? null, row?.pr?.headOid ?? null, row?.lastActivityAt ?? null])));
+      const evidence = shortHash(JSON.stringify((snapshot.threads ?? []).map((row) => [row?.key, row?.state, row?.reason, row?.pr?.state ?? null, row?.pr?.ci?.state ?? null, row?.pr?.head ?? row?.pr?.headOid ?? null, row?.lastActivityAt ?? null])));
       const noop = evidence === this._lastEvidenceDigest && !snapshot.counts?.actions;
       this._lastEvidenceDigest = evidence;
       // Provisional here (the snapshot is saved now); finalUsage() at the

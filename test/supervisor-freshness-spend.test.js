@@ -841,3 +841,34 @@ test("a verdict made during a GitHub pause is reconsidered once the PR reads liv
   await supervisor.tick();
   assert.equal(seen.length, 3, "and not again");
 });
+
+test("a call the meter cannot price is counted as unpriced, tokens or not", () => {
+  const meter = new UsageMeter({ now: () => NOW });
+  meter.model("decisions:keep-alive", { calls: 1, inputTokens: 1000, model: "custom-model" });
+  meter.model("review", { calls: 1, model: "gpt-6-luna" });
+  meter.model("decisions:relevance", { calls: 1, inputTokens: 1000, model: "gpt-6-luna" });
+  const day = meter.summary().today.models;
+  assert.equal(day["decisions:keep-alive"].unpricedCalls, 1, "unknown price");
+  assert.equal(day["decisions:keep-alive"].usd, 0);
+  assert.equal(day.review.unpricedCalls, 1, "no tokens reported");
+  assert.equal(day["decisions:relevance"].unpricedCalls, 0);
+  assert.ok(day["decisions:relevance"].usd > 0);
+});
+
+test("a scan that sees a new PR commit is not a no-op", async (t) => {
+  let now = NOW;
+  let head = HEAD;
+  const { supervisor } = fixture(t, {
+    read: () => new Map([[REF, readyPr({ headOid: head })]]), clock: () => now,
+    deps: { readLocalGit: async () => ({ head, branch: "spencer/fix", upstream: "origin/spencer/fix", ahead: 0, remote: "acme/app" }) }
+  });
+  await supervisor.tick();
+  now += 5 * MIN;
+  assert.equal((await supervisor.tick()).usage.noop, true, "nothing changed");
+  // The PR and the checkout move together; activity, state and CI do not.
+  head = "c".repeat(40);
+  now += 5 * MIN;
+  const moved = await supervisor.tick();
+  assert.equal(moved.threads[0].pr.head, "cccccccccc");
+  assert.equal(moved.usage.noop, false, "a new commit is a change");
+});

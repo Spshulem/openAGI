@@ -79,9 +79,11 @@ export class UsageMeter {
       row.inputTokens += Number(inputTokens) || 0;
       row.outputTokens += Number(outputTokens) || 0;
       if (model) row.models[model] = (row.models[model] ?? 0) + calls;
+      // Priced only with both a known price and reported tokens; any call
+      // without an estimate (unknown model, or no tokens) is unpriced.
       const price = priceFor(model);
       if (price !== null && inputTokens) row.usd = Number((row.usd + (inputTokens / 1e6) * price).toFixed(6));
-      else if (!inputTokens) row.unpricedCalls += calls;
+      else row.unpricedCalls += calls;
     }
     this.dirty = true;
   }
