@@ -60,6 +60,13 @@ function fakeGh(over = {}) {
       const rules = over.rules ?? [{ type: "pull_request", parameters: { required_approving_review_count: 1 } }, { type: "required_status_checks", parameters: { required_status_checks: [{ context: "test", integration_id: 15368 }] } }, { type: "deletion" }];
       return { code: 0, stdout: JSON.stringify(page === 1 ? rules : []), stderr: "" };
     }
+    if (a === "api" && /\/rulesets\/(\d+)$/.test(b)) {
+      const id = Number(/\/rulesets\/(\d+)$/.exec(b)[1]);
+      const rs = over.rulesets?.[id];
+      if (rs === "error") return { code: 1, stdout: "", stderr: "gh: Forbidden (HTTP 403)" };
+      if (rs) return { code: 0, stdout: JSON.stringify(rs), stderr: "" };
+      return { code: 0, stdout: JSON.stringify({ id, name: `ruleset-${id}`, bypass_actors: [{ actor_type: "OrganizationAdmin", bypass_mode: "pull_request" }] }), stderr: "" };
+    }
     if (a === "api" && /\/compare\//.test(b)) {
       if (over.compare === "error") return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
       return { code: 0, stdout: JSON.stringify({ status: "ahead", ahead_by: 1, behind_by: 0, ...(over.compare ?? {}) }), stderr: "" };
@@ -365,6 +372,62 @@ test("Admin Merge only waives a required review: every other blocker halts with 
   // Resolved conversations and classic review-only protection are fine.
   const ok = fakeGh({ protection: { required_pull_request_reviews: {}, required_status_checks: { contexts: ["test"] }, enforce_admins: { enabled: false }, required_conversation_resolution: { enabled: true } } });
   assert.equal((await executeAdminMerge({ prRef: PR, consent: consentFor(), run: ok.run })).status, "merged");
+
+  // (a) Classic enforce_admins: true with required_pull_request_reviews: null + ruleset with OrganizationAdmin bypass -> NOT blocked
+  const rulesetWithBypass = fakeGh({
+    protection: {
+      required_pull_request_reviews: null,
+      required_status_checks: null,
+      enforce_admins: { enabled: true },
+      allow_deletions: { enabled: false },
+      lock_branch: { enabled: false },
+      restrictions: null
+    },
+    rules: [
+      { type: "pull_request", ruleset_id: 24536620, ruleset_source_type: "Repository", parameters: { required_approving_review_count: 1 } },
+      { type: "required_status_checks", parameters: { required_status_checks: [{ context: "test", integration_id: 15368 }] } },
+      { type: "non_fast_forward" }
+    ],
+    rulesets: {
+      24536620: {
+        id: 24536620,
+        name: "main: merge via pull request (review skippable)",
+        bypass_actors: [{ actor_id: null, actor_type: "OrganizationAdmin", bypass_mode: "pull_request" }]
+      }
+    }
+  });
+  const mergedWithRulesetBypass = await executeAdminMerge({ prRef: PR, consent: consentFor(), run: rulesetWithBypass.run });
+  assert.equal(mergedWithRulesetBypass.status, "merged");
+  assert.equal(rulesetWithBypass.merges().length, 1);
+
+  // (b) Classic enforce_admins: true WITH required_pull_request_reviews -> still blocked
+  const classicEnforceWithReviews = fakeGh({
+    protection: {
+      required_pull_request_reviews: { required_approving_review_count: 1 },
+      enforce_admins: { enabled: true }
+    }
+  });
+  const blockedClassic = await executeAdminMerge({ prRef: PR, consent: consentFor(), run: classicEnforceWithReviews.run });
+  assert.equal(blockedClassic.status, "halted");
+  assert.equal(blockedClassic.reason, "other_rule");
+  assert.match(blockedClassic.detail, /enforce_admins/);
+  assert.equal(classicEnforceWithReviews.merges().length, 0);
+
+  // (c) Ruleset without any bypass actors (or without pull_request/always bypass mode) -> blocked
+  for (const bypassActors of [[], [{ actor_type: "OrganizationAdmin", bypass_mode: "exempt" }]]) {
+    const noBypass = fakeGh({
+      protection: { required_pull_request_reviews: null, enforce_admins: { enabled: true } },
+      rules: [{ type: "pull_request", ruleset_id: 99999, ruleset_source_type: "Repository", parameters: { required_approving_review_count: 1 } }],
+      rulesets: {
+        99999: { id: 99999, name: "strict-no-bypass", bypass_actors: bypassActors }
+      }
+    });
+    const blockedRuleset = await executeAdminMerge({ prRef: PR, consent: consentFor(), run: noBypass.run });
+    assert.equal(blockedRuleset.status, "halted");
+    assert.equal(blockedRuleset.reason, "other_rule");
+    assert.match(blockedRuleset.detail, /no bypass actors/);
+    assert.equal(noBypass.merges().length, 0);
+  }
 });
 
 test("Admin Merge surfaces GitHub's exact refusal and never retries or falls back", async () => {
