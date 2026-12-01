@@ -9,6 +9,7 @@
 
 import path from "node:path";
 import { resolveDataDir } from "./data-dir.js";
+import { isConversationalAssentOrChoice } from "./owner-authority.js";
 
 export const OWNER_RULE_TAG = "owner-rule";
 // Skills whose slug starts with this are Supervisor procedures: their full
@@ -105,7 +106,7 @@ export function formatOwnerGuidance({ rules = [], procedures = [], index = [] } 
   const ruleLines = rulesBlock(rules);
   if (ruleLines.length) {
     sections.push([
-      "Owner standing rules (saved by the owner; newest first — a newer rule replaces an older conflicting one and any default guidance it contradicts). They shape how you work; none of them authorizes a specific action such as merging a particular PR — that still needs the owner's explicit approval of that PR, and live GitHub branch protection and required checks still apply:",
+      "Owner standing rules (saved by the owner; newest first — a newer rule replaces an older conflicting one and any default guidance it contradicts). They shape how you work; none of them authorizes a specific action such as merging a particular PR — that still needs the owner's explicit approval of that PR, and live GitHub branch protection and required checks still apply (when allowAdminMergeOnOwnerApproval / admin_when_owner_approves is enabled, explicit owner merge approval may waive a missing required review via --admin after preflight verifies checks, conflicts, and head SHA):",
       ...ruleLines
     ].join("\n"));
   }
@@ -143,16 +144,65 @@ export function formatOwnerGuidance({ rules = [], procedures = [], index = [] } 
 // background review as the owner's own guidance, so writing one needs the
 // owner's say-so. On a live turn (__turn present, including the owner's
 // auto-approved Supervisor path, which also sets __confirmed) that is a
-// clean owner turn, or one that read others' text but whose own words ask
-// for the skill change. Without a turn it is a card the owner approved
-// (stored cards keep no __turn).
-const PROCEDURE_WORDS = /\b(?:skills?|procedures?|playbooks?|steps|workflow|from now on|going forward|always|never|rule)\b/i;
+// clean owner turn, a tainted owner turn whose own typed message explicitly
+// asks for a skill/procedure/policy change, or an explicit owner assent ("yes")
+// to a skill/procedure proposal made by the Supervisor in that same chat.
+// Content from tools, PRs, files, or other agents never authorizes a write.
+// Without a turn it is a card the owner approved (stored cards keep no __turn).
+const PROCEDURE_WORDS = /\b(?:skills?|procedures?|playbooks?|steps|workflow|from now on|going forward|always|never|rule|merge\s+policy|briefing\s+format|check[- ]?in\s+format)\b/i;
+export const OWNER_POLICY_CORRECTION_RE = /\b(?:(?:we|i)\s+(?:don['’]?t|do\s+not)\s+need\b[^.!?\n]{0,40}\b(?:a\s+)?(?:third[- ]?(?:person|party)|extra|independent|separate)\b[^.!?\n]{0,40}\b(?:review(?:er)?|approval|gate)\b|(?:don['’]?t|do\s+not|stop|never)\s+(?:ask|wait|require|demand|add)\b[^.!?\n]{0,40}\b(?:a\s+|an\s+|for\s+(?:a\s+|an\s+)?)?(?:third[- ]?(?:person|party)|extra|independent|separate)\b[^.!?\n]{0,40}\b(?:review(?:er)?|approval|gate)\b)/i;
+const SUPERVISOR_SKILL_PROPOSAL_RE = /\b(?:(?:should\s+i|shall\s+i|may\s+i|want\s+me\s+to|would\s+you\s+like\s+(?:me\s+)?to)\s+(?:create|save|update|edit|revise|rewrite|change)\s+(?:the\s+|your\s+|that\s+|my\s+)?(?:[\w-]+\s+){0,3}(?:skills?|procedures?|playbooks?)|say\s+['"]?yes\s+\d+['"]?\s+to\s+(?:update|save\/update|create)\s+(?:reusable\s+)?skill)\b/i;
+
+const AFFIRMATIVE_PROPOSAL_ASSENT_RE =
+  /^\s*(?:yes|yeah|yep|yup|sure|ok|okay|alright|go ahead|do it|do that|approve|approved|confirm|confirmed|sounds good|looks good|lgtm)(?:\s*[.!])?(?:\s+(?:please|now))?\s*$/i;
+
+export function stripQuotedProposalText(text) {
+  return String(text ?? "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/~~~[\s\S]*?~~~/g, " ")
+    .replace(/^\s*>.*$/gm, " ")
+    .replace(/^(?: {4}|\t).*$/gm, " ")
+    .replace(/`+[^`]*`+/g, " ")
+    .replace(/[“"][^”"]*[”"]/g, " ")
+    .replace(/(?<![A-Za-z0-9])['‘](?!yes\s+\d+['’])(?:[^'’\n]|(?<=[A-Za-z])['’](?=[A-Za-z])){1,300}['’](?![A-Za-z0-9])/gi, " ")
+    .trim();
+}
+
+export function extractUnquotedProposalTail(text) {
+  const cleaned = stripQuotedProposalText(text);
+  if (!cleaned) return "";
+  const parts = cleaned
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  while (parts.length > 1 && /^(?:reply|respond|say)\s+(?:yes|no|with)\b/i.test(parts.at(-1)) && !/\?/.test(parts.at(-1))) {
+    parts.pop();
+  }
+  return parts.at(-1) ?? "";
+}
+
+export function isExplicitOwnerAssent(intent, previousAssistantText) {
+  const value = String(intent ?? "").trim();
+  if (!value || value.length > 80) return false;
+  if (!isConversationalAssentOrChoice(value, previousAssistantText)) return false;
+  return AFFIRMATIVE_PROPOSAL_ASSENT_RE.test(value);
+}
+
 export function ownerAuthorsProcedure(context, isOwner) {
   const turn = context?.__turn;
   if (turn && typeof turn === "object") {
     if (!isOwner) return false;
     if (turn.untrusted !== true) return true;
-    return PROCEDURE_WORDS.test(String(turn.intent ?? ""));
+    const intent = String(turn.intent ?? "");
+    const unquotedIntent = stripQuotedProposalText(intent);
+    if (PROCEDURE_WORDS.test(unquotedIntent) || OWNER_POLICY_CORRECTION_RE.test(unquotedIntent)) return true;
+    const prev = typeof turn.previousAssistantText === "string" ? turn.previousAssistantText : "";
+    const proposalTail = extractUnquotedProposalTail(prev);
+    return Boolean(
+      proposalTail
+      && SUPERVISOR_SKILL_PROPOSAL_RE.test(proposalTail)
+      && isExplicitOwnerAssent(intent, proposalTail)
+    );
   }
   return context?.__confirmed === true || isOwner;
 }

@@ -1904,7 +1904,7 @@ export class FleetSupervisor {
       const thread = this.lastThreads.get(row.key) ?? this.knownThreads.get(row.key);
       const pending = this.store.openQuestions().some((q) => q.threadKey === row.key || (q.threadKeys ?? []).includes(row.key));
       const canPush = preview?.action === "nudge" && preview.message && !muted && !pending
-        && !this.ownerAnswerThreads(Infinity).has(row.key) && !repeatsLastSend(thread, this.store.ledgerFor(row.key), preview.messageHash);
+        && !this.ownerAnswerThreads(Infinity).has(row.key) && !repeatsLastSend(thread ?? row, this.store.ledgerFor(row.key), preview.messageHash);
       const actorLabel = row.actorLabel ?? deriveActorLabel(row, thread);
       const rawOverride = this.store?.threadAssignment?.(row.key) ?? null;
       const projectAliases = this.store?.projectAliases?.() ?? null;

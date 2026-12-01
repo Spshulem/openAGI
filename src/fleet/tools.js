@@ -387,7 +387,7 @@ export function registerFleetTools(registry, supervisor) {
       return supervisor.routeIssue({ text, autoSend: false });
     } });
   if (typeof supervisor.actCard === "function") registry.register({ name: "fleet_act_card", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Act on an open Supervisor decision card (from fleet_status cards or the owner's focused card) when the owner approves, ships, defers, asks to fix failing CI, or responds to a progressive preference card—including natural owner phrases like 'yeah, go for it', 'looks good, ship it', or 'hold off'. Safe PR preflight runs live (verifies open, non-draft, expected head SHA, conflict-free, and green CI; never force-acts on drifted or failing PRs).",
+    description: "Act on an open Supervisor decision card (from fleet_status cards or the owner's focused card) when the owner approves, ships, defers, asks to fix failing CI, or responds to a progressive preference card—including natural owner phrases like 'yeah, go for it', 'looks good, ship it', or 'hold off'. Safe PR preflight runs live (verifies open, non-draft, expected head SHA, conflict-free, and green CI; never force-acts on drifted or failing PRs; when preferences.allowAdminMergeOnOwnerApproval is true, owner merge approvals automatically run safe --admin preflight to waive REVIEW_REQUIRED).",
     parameters: {
       type: "object",
       properties: {
@@ -422,7 +422,7 @@ export function registerFleetTools(registry, supervisor) {
       return outcome;
     } });
   if (typeof supervisor.updatePreferences === "function") registry.register({ name: "fleet_preferences", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Update the owner's Supervisor & Paseo session preferences: notification cadence ('off' = mute all proactive check-in blasts, 'quiet_until_ready' = merge-ready PRs/permissions/hard blockers only, 'balanced', 'detailed'), minimum gap between check-ins (`checkinCooldownMinutes`, 0-1440), custom status-update format (`checkinFormat`), default Paseo model/provider/permission mode, autoApprove mode, or routine slice autonomy.",
+    description: "Update the owner's Supervisor & Paseo session preferences: notification cadence ('off' = mute all proactive check-in blasts, 'quiet_until_ready' = merge-ready PRs/permissions/hard blockers only, 'balanced', 'detailed'), minimum gap between check-ins (`checkinCooldownMinutes`, 0-1440), custom status-update format (`checkinFormat`), default Paseo model/provider/permission mode, autoApprove mode, or routine slice autonomy. Only pass the specific fields the owner asked to change — omit unchanged fields like mergePolicy, allowAdminMergeOnOwnerApproval, and autoApprove so you never overwrite existing owner policy.",
     parameters: {
       type: "object",
       properties: {
