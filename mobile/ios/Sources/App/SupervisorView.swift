@@ -2454,6 +2454,16 @@ private struct SupervisorCardDeckView: View {
             // Collapsed, the body is a fixed three-line preview: a scrolling
             // body claims horizontal drags and the card would stop swiping.
             .scrollDisabled(!detailsExpanded)
+            .overlay(alignment: .bottom) {
+                // A collapsed preview fades out instead of cutting a line.
+                if !detailsExpanded && detailsContentHeight > collapsedDetailsHeight + 2 {
+                    LinearGradient(colors: [Theme.surface.opacity(0), Theme.surface],
+                                   startPoint: .top, endPoint: .bottom)
+                        .frame(height: 18)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
             .overlay(alignment: .bottomTrailing) {
                 if detailsContentHeight > collapsedDetailsHeight + 2 {
                     Button(detailsExpanded ? "Less" : "More") {
