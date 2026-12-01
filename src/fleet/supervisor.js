@@ -7815,7 +7815,7 @@ export class FleetSupervisor {
     try {
       // A scan the idle watcher started is for sends: the review waits for
       // the next scheduled one, and new questions stay held until then.
-      unsettled = skipReview ? new Set(this.awaitingReview) : await this.reviewOpenQuestions({ asked, byKey, items, unreadPrs });
+      unsettled = skipReview ? new Set(this.awaitingReview) : await this.reviewOpenQuestions({ asked, byKey, items, unreadPrs, fetchedPrs: prs });
     } finally {
       // A new one the review did not get to (the batch cap, a deferred
       // close) waits for the next review; a failed review lets all out.
@@ -8042,7 +8042,7 @@ export class FleetSupervisor {
   // and outreach copies, never a thread. A failure fails open: the
   // questions go out as they would have without it. Returns the ids of
   // questions never reviewed that this review did not settle either.
-  async reviewOpenQuestions({ asked, byKey, items = [], unreadPrs = new Set() }) {
+  async reviewOpenQuestions({ asked, byKey, items = [], unreadPrs = new Set(), fetchedPrs = new Map() }) {
     const unsettled = new Set();
     const review = this.config.review;
     if (!review?.enabled) return unsettled;
@@ -8061,7 +8061,12 @@ export class FleetSupervisor {
       this.usage.model("review", { skipped: "budget", skippedItems: open.length });
       return unsettled;
     }
-    const prs = new Map(items.filter((item) => item.pr?.ref).map((item) => [item.pr.ref, item.pr]));
+    // Every PR this scan read (an off-scope question's PR too, via its
+    // askedPrs), so the review sees the PR its fingerprint holds.
+    const prs = new Map([
+      ...[...(fetchedPrs instanceof Map ? fetchedPrs : new Map())].filter(([ref, pr]) => ref && pr && !unreadPrs.has(ref)),
+      ...items.filter((item) => item.pr?.ref).map((item) => [item.pr.ref, item.pr])
+    ]);
     const states = new Map(items.map((item) => [item.thread.key, item.classified]));
     const scope = { threads: byKey, prs, states, limits: this.config.limits };
     // The fingerprint reads a PR this scan could not read (GitHub paused, or
@@ -8072,12 +8077,16 @@ export class FleetSupervisor {
     // A recheck that is only due (nothing changed) waits while its PR
     // evidence is paused: the model would judge an old read as live.
     const evidencePaused = (question) => questionPrRefs(question, byKey).some((ref) => unreadPrs.has(ref));
+    // A PR the fingerprint holds that the review's context does not (paused,
+    // or not read this scan): such a verdict is marked, and reconsidered once
+    // the review can see that PR.
+    const evidenceMissing = (question) => questionPrRefs(question, byKey).some((ref) => !prs.has(ref));
     const unreviewed = (question) => !question.reviewedAt;
     // A verdict made without its PR evidence (GitHub paused at the time) is
     // reconsidered once that PR reads live again, though the fingerprint
     // (which holds the last good read) did not change.
     const changed = (question) => Boolean(question.reviewedAt) && (question.reviewFingerprint !== fingerprints.get(question.id)
-      || (question.reviewPrEvidenceMissing === true && !evidencePaused(question)));
+      || (question.reviewPrEvidenceMissing === true && !evidenceMissing(question)));
     const backoff = (question) => 2 ** Math.min(question.reviewStreak ?? 0, REVIEW_BACKOFF_MAX);
     // Timed rechecks of an unchanged question only when configured
     // (review.recheckUnchanged): unchanged evidence is not worth a call.
@@ -8122,7 +8131,7 @@ export class FleetSupervisor {
         break;
       }
       this.lastReview = { at: now, failedAt: null, error: null, ran: this.reviewRunner?.lastRun ?? null };
-      this.applyReview(verdicts, fingerprints, new Set(remaining.filter(evidencePaused).map((question) => question.id)));
+      this.applyReview(verdicts, fingerprints, new Set(remaining.filter(evidenceMissing).map((question) => question.id)));
       const answered = new Set(verdicts.map((verdict) => verdict.id));
       for (const verdict of verdicts) if (!verdict.deferred) settled.add(verdict.id);
       const next = remaining.filter((question) => !answered.has(question.id));

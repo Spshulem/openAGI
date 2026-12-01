@@ -958,3 +958,52 @@ test("customer-issue routing through the route model is metered", async (t) => {
   assert.equal(routed, 1);
   assert.equal(supervisor.usage.summary().today.models.route.calls, before + 1);
 });
+
+test("an off-scope question is reviewed with the PR the scan fetched for it", async (t) => {
+  let now = NOW;
+  const prompts = [];
+  const runModel = async (request) => {
+    prompts.push(request.prompt);
+    const entries = JSON.parse(request.prompt.split("<questions>\n")[1].split("\n</questions>")[0]);
+    return { reviews: entries.map((e) => ({ id: e.id, decision: "keep", category: "live", reason: "still asked" })) };
+  };
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => now, review: { enabled: true }, deps: { runModel } });
+  const question = supervisor.store.upsertQuestion({ dedupeKey: "ask:codex:t9:x", kind: "agent-ask", threadKey: "codex:t9", prRef: REF, title: "Ship the billing fix?", options: ["yes", "no"] });
+  const pr = readyPr({ reviewDecision: "REVIEW_REQUIRED" });
+  // The thread is outside this scan's items (capped scope); its PR was fetched through askedPrs.
+  const byKey = new Map([["codex:t9", makeThread({ key: "codex:t9", id: "t9", prRefs: [REF] })]]);
+  await supervisor.reviewOpenQuestions({ asked: new Set([question.dedupeKey]), byKey, items: [], unreadPrs: new Set(), fetchedPrs: new Map([[REF, pr]]) });
+  assert.equal(prompts.length, 1);
+  const [entry] = JSON.parse(prompts[0].split("<questions>\n")[1].split("\n</questions>")[0]);
+  assert.equal(entry.prs?.length, 1, "the review's PR evidence holds the fetched PR");
+  assert.equal(supervisor.store.question(question.id).reviewPrEvidenceMissing, false);
+});
+
+test("a verdict made without a PR the scan did not read is marked and reconsidered once that PR is read", async (t) => {
+  let now = NOW;
+  const prompts = [];
+  const runModel = async (request) => {
+    prompts.push(request.prompt);
+    const entries = JSON.parse(request.prompt.split("<questions>\n")[1].split("\n</questions>")[0]);
+    return { reviews: entries.map((e) => ({ id: e.id, decision: "keep", category: "live", reason: "still asked" })) };
+  };
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => now, review: { enabled: true }, deps: { runModel } });
+  // The fingerprint knows this PR from an earlier read; this scan did not read it.
+  supervisor.lastPrReads.set(REF, readyPr({ reviewDecision: "REVIEW_REQUIRED" }));
+  const question = supervisor.store.upsertQuestion({ dedupeKey: "ask:codex:t8:x", kind: "agent-ask", threadKey: "codex:t8", title: "Ship the billing fix?", options: ["yes", "no"] });
+  const byKey = new Map([["codex:t8", makeThread({ key: "codex:t8", id: "t8", prRefs: [REF] })]]);
+  const review = (fetchedPrs) => supervisor.reviewOpenQuestions({ asked: new Set([question.dedupeKey]), byKey, items: [], unreadPrs: new Set(), fetchedPrs });
+  await review(new Map());
+  assert.equal(prompts.length, 1);
+  assert.equal(supervisor.store.question(question.id).reviewPrEvidenceMissing, true);
+  now += 11 * MIN;
+  await review(new Map());
+  assert.equal(prompts.length, 1, "still not read: no call");
+  now += 11 * MIN;
+  await review(new Map([[REF, readyPr({ reviewDecision: "REVIEW_REQUIRED" })]]));
+  assert.equal(prompts.length, 2, "read now: reconsidered with it");
+  assert.equal(supervisor.store.question(question.id).reviewPrEvidenceMissing, false);
+  now += 11 * MIN;
+  await review(new Map([[REF, readyPr({ reviewDecision: "REVIEW_REQUIRED" })]]));
+  assert.equal(prompts.length, 2, "and not again");
+});
