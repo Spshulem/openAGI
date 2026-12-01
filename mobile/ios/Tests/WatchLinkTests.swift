@@ -236,6 +236,25 @@ final class WatchLinkTests: XCTestCase {
     }
 
     @MainActor
+    func testActionsWaitingForAPairingGoWhenItIsUsedAgain() async throws {
+        stub(status: 200, body: #"{"result":{"ok":true,"delivery":{"status":"sent"}}}"#)
+        let center = SupervisorActionCenter(defaults: UserDefaults(suiteName: "watch-link-reuse-\(UUID().uuidString)")!)
+        // On the on-phone agent: the server pairing's action waits.
+        center.clientFactory = { nil }
+        center.fallbackFactory = { nil }
+        let client = client()
+        var action = SupervisorWatchCards.card(mergeCard).action(for: .init(label: "Merge", op: "merge", value: "merge"), origin: .watch)
+        action.pairing = client.pairingID
+        center.submit(action, fromWatch: true)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(Self.requests.isEmpty, "nothing to send it through yet")
+        // The owner switches back to that server, app still in front.
+        center.use(client)
+        let state = try await settle(center, action.id)
+        XCTAssertTrue(state.hubHasIt, "sent as soon as its pairing is the app's again: \(state)")
+    }
+
+    @MainActor
     func testAQueueAlreadySendingStopsWhenTheOwnerDisconnects() async throws {
         StubProtocol.failure = nil
         StubProtocol.handler = { request in

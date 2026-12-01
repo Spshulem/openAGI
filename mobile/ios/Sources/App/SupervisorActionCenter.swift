@@ -47,6 +47,9 @@ final class SupervisorActionCenter {
     func use(_ client: DaemonClient) {
         appClient = client
         clientFactory = { [weak self] in self?.appClient }
+        // Actions waiting for this pairing (switching back to it, say) go
+        // now, not on the next network change or foreground.
+        drain()
     }
 
     /// The owner disconnected or left this pairing: nothing more goes out
@@ -136,6 +139,9 @@ final class SupervisorActionCenter {
             defer {
                 draining = false
                 sendTime.end()
+                // The pairing changed mid-queue: what waits for the new one
+                // goes now that this run is done.
+                if clientFactory()?.pairingID != client.pairingID { drain() }
             }
             // Rechecked before every send: if the owner disconnected or
             // switched pairings while one was in flight, the rest wait.
