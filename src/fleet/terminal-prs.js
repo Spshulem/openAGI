@@ -129,6 +129,20 @@ export function terminalPrView(ref, entry, read = null) {
   };
 }
 
+// A terminal read squared with the ledger after folding it in: a verified
+// merge beats a CLOSED read, and a later closure beats an earlier CLOSED
+// read that arrived out of order. Otherwise the read stands.
+export function reconcileTerminalRead(ref, entry, read) {
+  if (!entry || !read || !TERMINAL_PR_STATES.has(read.state)) return read;
+  if (entry.state === "MERGED" && read.state !== "MERGED") return terminalPrView(ref, entry, { ...read, state: "OPEN" });
+  if (entry.state === "CLOSED" && read.state === "CLOSED") {
+    const held = toMs(entry.closedAt);
+    const got = toMs(read.closedAt);
+    if (held !== null && (got === null || held > got)) return { ...read, closedAt: entry.closedAt };
+  }
+  return read;
+}
+
 // A merge card (a "ready" card or an agent's merge ask) about a PR already
 // verified merged: never opened again.
 export function mergeCardBlocked(ledger, fields) {

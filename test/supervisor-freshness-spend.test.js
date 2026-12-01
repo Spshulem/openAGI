@@ -721,3 +721,41 @@ test("a PR closed, reopened and closed again keeps the newest closure: a read fr
   // A read after the newest close is a real reopen.
   assert.equal(foldTerminalOutcome(ledger, REF, { state: "OPEN", updatedAt: "2026-09-26T12:30:00.000Z" }, { now: NOW }).entry, null);
 });
+
+test("a review decision, draft or mergeable change is new evidence for the review", async (t) => {
+  let now = NOW;
+  let decision = "CHANGES_REQUESTED";
+  const calls = [];
+  const runModel = async (request) => {
+    calls.push(request);
+    const entries = JSON.parse(request.prompt.split("<questions>\n")[1].split("\n</questions>")[0]);
+    return { reviews: entries.map((e) => ({ id: e.id, decision: "keep", category: "live", reason: "still asked" })) };
+  };
+  const threads = [makeThread({ lastAgentText: "Should I address the requested changes or argue them?", lastAgentAt: new Date(NOW - 5 * MIN).toISOString() })];
+  const { supervisor } = fixture(t, { threads, read: () => new Map([[REF, readyPr({ reviewDecision: decision })]]), clock: () => now, review: { enabled: true }, deps: { runModel } });
+  await supervisor.tick();
+  assert.equal(calls.length, 1);
+  now += 11 * MIN;
+  await supervisor.tick();
+  assert.equal(calls.length, 1, "unchanged");
+  decision = "APPROVED";
+  now += 11 * MIN;
+  await supervisor.tick();
+  assert.equal(calls.length, 2, "the review decision changed");
+});
+
+test("a CLOSED read older than the verified outcome never wins the scan's view", async (t) => {
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW });
+  const closed = (closedAt) => ({ ref: REF, state: "CLOSED", closedAt, updatedAt: closedAt });
+  supervisor.withSettledPrs(new Map([[REF, closed("2026-09-26T12:00:00.000Z")]]), new Set());
+  let out = supervisor.withSettledPrs(new Map([[REF, closed("2026-09-26T10:00:00.000Z")]]), new Set());
+  assert.equal(out.get(REF).closedAt, "2026-09-26T12:00:00.000Z", "the newer closure");
+  out = supervisor.withSettledPrs(new Map(), new Set([REF]));
+  assert.equal(out.get(REF).closedAt, "2026-09-26T12:00:00.000Z", "and it is what an unread scan keeps");
+  // A verified merge beats a stale CLOSED read.
+  const REF4 = "acme/app#10";
+  supervisor.recordPrOutcome(REF4, { state: "MERGED", mergedAt: "2026-09-26T11:00:00.000Z" }, { via: "live-action" });
+  out = supervisor.withSettledPrs(new Map([[REF4, { ref: REF4, state: "CLOSED", closedAt: "2026-09-26T10:00:00.000Z" }]]), new Set());
+  assert.equal(out.get(REF4).state, "MERGED");
+  assert.equal(out.get(REF4).mergedAt, "2026-09-26T11:00:00.000Z");
+});

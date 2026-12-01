@@ -4133,6 +4133,8 @@ test("each judge call gets only the scan's time left; one the cap cuts off is no
   assert.equal(rows.filter((row) => /time cap/.test(row.decision?.reason ?? "")).length, 3);
   assert.equal(supervisor.getState().actions.filter((a) => a.kind === "judge" && a.verdict === "failed").length, 0);
   assert.equal(supervisor.judgeDownUntil, 0, "cut-off calls never pause the judge");
+  // Every call that went out is spend, the cut-off ones too; the one never started is not.
+  assert.equal(supervisor.getState().usage.today.models.judge.calls, judge.calls.length);
 });
 
 test("a new judge question under an answered title is asked, not hidden", async (t) => {

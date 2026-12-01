@@ -174,7 +174,9 @@ export function reviewFingerprint(question, { threads = new Map(), prs = new Map
   related.sort();
   const prStates = questionPrRefs(question, threads).map((ref) => {
     const pr = prs.get(ref);
-    return `${ref}:${pr?.state ?? "?"}:${pr?.ci?.state ?? ""}:${pr?.mergeState ?? ""}:${String(pr?.headOid ?? "").slice(0, 10)}`;
+    // Every PR fact the review sees (prView) that can change on its own:
+    // a review decision, draft or mergeable change is new evidence.
+    return `${ref}:${pr?.state ?? "?"}:${pr?.ci?.state ?? ""}:${pr?.mergeState ?? ""}:${String(pr?.headOid ?? "").slice(0, 10)}:${pr?.reviewDecision ?? ""}:${pr?.isDraft === true ? "draft" : ""}:${pr?.mergeable ?? ""}`;
   });
   return shortHash(JSON.stringify([asked.title ?? "", question?.body ?? "", asked.options ?? [], activity, prStates, ...(related.length ? [related.slice(0, RELATED_MAX * 2)] : [])]));
 }

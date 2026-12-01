@@ -44,7 +44,7 @@ import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } fro
 import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
 import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEvidence } from "./freshness.js";
 import { UsageMeter } from "./usage-meter.js";
-import { terminalPrView } from "./terminal-prs.js";
+import { reconcileTerminalRead, terminalPrView } from "./terminal-prs.js";
 import { buildBugDispatchMessage, collectArchiveThreads, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
@@ -6815,7 +6815,8 @@ export class FleetSupervisor {
         return { verdict };
       } catch (error) {
         const message = error?.message ?? String(error);
-        if (capMs < fullMs && /timed out/i.test(message)) return { later: true };
+        // The call went out: a time cap that defers its answer still spent it.
+        if (capMs < fullMs && /timed out/i.test(message)) return { later: true, started: true };
         return { error: clampText(redactSecrets(message), 120) || "failed" };
       }
     });
@@ -6827,7 +6828,11 @@ export class FleetSupervisor {
     now.forEach(({ item, key }, index) => {
       const result = results[index] ?? { error: "failed" };
       const { decision, thread } = item;
-      if (result.later) { item.decision = judgeWait(decision, "judge: read next scan (time cap)"); return; }
+      if (result.later) {
+        if (result.started) this.usage.model("judge", { calls: 1, items: 1, ok: false, model: this.config.judge?.model ?? null });
+        item.decision = judgeWait(decision, "judge: read next scan (time cap)");
+        return;
+      }
       ran += 1;
       this.usage.model("judge", { calls: 1, items: 1, ok: !result.error, model: this.config.judge?.model ?? null });
       this.judgeTriedAt.set(thread.key, started);
@@ -7216,8 +7221,12 @@ export class FleetSupervisor {
     const kept = new Map();
     for (const [ref, pr] of prs) {
       if (SETTLED_PR_STATES.has(pr?.state)) {
-        kept.set(ref, pr);
         this.store.recordTerminalPr(ref, { state: pr.state, mergedAt: pr.mergedAt ?? null, closedAt: pr.closedAt ?? null, headOid: pr.headOid ?? null, createdAt: pr.createdAt ?? null, via: "poll" });
+        // The read as the folded ledger has it (an out-of-order CLOSED read
+        // never undoes a merge or a later closure).
+        const settled = reconcileTerminalRead(ref, this.store.terminalPr(ref), pr);
+        kept.set(ref, settled);
+        out.set(ref, settled);
         continue;
       }
       // An OPEN read: only a reopen after a close lifts that close; a merge stands.
