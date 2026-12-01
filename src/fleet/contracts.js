@@ -457,6 +457,10 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
       enabled: overrides.idleDrain?.enabled ?? !envOff(env.OPENAGI_FLEET_IDLE_DRAIN),
       pollMs: overrides.idleDrain?.pollMs ?? envNumber(env.OPENAGI_FLEET_IDLE_POLL_MS, 15_000)
     },
+    // Push quiet hours and their time zone, when given: the notifier reads
+    // config.notify (resolveQuietTimeZone). Dropped here before, so a
+    // configured zone never reached it and quiet hours used the host's.
+    ...(overrides.notify && typeof overrides.notify === "object" && !Array.isArray(overrides.notify) ? { notify: { ...overrides.notify } } : {}),
     // The supervisor's review of its own needs-you list: on with the
     // supervisor unless OPENAGI_FLEET_REVIEW=0.
     review: {

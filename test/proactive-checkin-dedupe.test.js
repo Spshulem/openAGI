@@ -112,6 +112,9 @@ test("proactive Supervisor check-ins: silent on unchanged blockers, count/reorde
         enabled: true,
         mode: "auto",
         proactiveSupervisorChat: true,
+        // The fixture's times are UTC; quiet hours are judged in UTC too, on
+        // any host (unset, they used the host's zone: 18:00Z is 03:00 in Tokyo).
+        notify: { timeZone: "UTC" },
         push: "buzzkit",
         paths: {
           home: path.join(dir, "home"),
@@ -358,7 +361,7 @@ test("legacy state.json upgrade seeds surfacedDecisions from already-notified op
     const makeNodeSupervisor = (subDir) => new FleetSupervisor({
       dataDir: path.join(dir, subDir),
       runtime: sharedRuntime,
-      config: { enabled: true, mode: "auto", proactiveSupervisorChat: true, paseo: { enabled: true, only: true }, review: { enabled: false } },
+      config: { enabled: true, mode: "auto", proactiveSupervisorChat: true, notify: { timeZone: "UTC" }, paseo: { enabled: true, only: true }, review: { enabled: false } },
       deps: {
         now: () => Date.parse("2026-11-22T18:15:00.000Z"),
         listPaseoThreads: async () => [
