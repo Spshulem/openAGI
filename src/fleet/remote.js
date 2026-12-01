@@ -16,7 +16,7 @@ import { buildActiveSummary, buildCatchUpSummary, buildSupervisorCard, buildSupe
 import { batchActCards, normalizeBatchCardsInput } from './coordinator.js';
 import { isSuppressedByQuietCadence, normalizePreferences } from './preferences.js';
 import { rankCombinedSearchResults, searchFleet } from './search.js';
-import { INLINE_TEXT_MAX, longTextFileName, longTextPointer, uploadInChunks } from './handoff-blobs.js';
+import { INLINE_TEXT_MAX, filesFingerprint, longTextFileName, longTextPointer, uploadInChunks } from './handoff-blobs.js';
 
 const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|search|workspaces|hierarchy|portfolio|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|preferences|route|tasks\/claim|sessions\/start|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
 
@@ -491,7 +491,7 @@ export class RemoteFleetSupervisor {
   // known: receipt ids that already existed when this request started. They
   // belong to earlier sends (the same short text can be sent twice on
   // purpose) and never count as this one's.
-  async findSendReceipt(threadKey, message, startedAt, known = new Set(), images = null, idempotencyKey = null) {
+  async findSendReceipt(threadKey, message, startedAt, known = new Set(), images = null, idempotencyKey = null, files = null) {
     try { await this.refresh(); } catch { /* still unreachable: judge on what is here */ }
     // When an approval key was sent, reconcile against its persisted handoff
     // outcome first: a held offline handoff sits in `handoffs` even when the
@@ -542,11 +542,15 @@ export class RemoteFleetSupervisor {
     // The executor journals the prefixed text it sent (flattened for
     // computer-use): either form of this exact message counts.
     const hashes = ownerMessageHashes(message, images);
+    // The same words with other files (or none) are another handoff: only a
+    // receipt for exactly these files settles this one.
+    const wantFiles = filesFingerprint(files);
     const actions = Array.isArray(this.state.actions) ? this.state.actions : [];
     return actions.findLast((action) => action?.threadKey === threadKey
       && !known.has(action.id)
       && action.playbook === 'owner-message'
       && hashes.has(action.messageHash)
+      && (action.filesHash ?? null) === wantFiles
       && (Date.parse(action.finishedAt ?? action.at ?? '') || 0) >= startedAt - RECEIPT_SKEW_MS) ?? null;
   }
   refresh() {
@@ -682,7 +686,7 @@ export class RemoteFleetSupervisor {
       } catch (error) {
         attempts.push(attemptSummary(attempt, error));
         if (error.uncertain) {
-          const receipt = await this.findSendReceipt(threadKey, message, startedAt, known, images, idempotencyKey);
+          const receipt = await this.findSendReceipt(threadKey, message, startedAt, known, images, idempotencyKey, fileRefs);
           if (receipt) return fromReceipt(receipt, attempts, `${clampText(receipt.detail ?? '', 220)} (the fleet computer's receipt; its reply to this request was lost)`);
           return { delivery: { status: 'unknown', unconfirmed: true, route: null,
             detail: 'the fleet computer took the message but did not answer in time and has no receipt for it yet; not sent again so it cannot arrive twice. Check fleet_thread receipts before resending.',
@@ -700,7 +704,7 @@ export class RemoteFleetSupervisor {
         // It never reached the computer, so nothing went out; but if an
         // earlier reply was lost, its receipt says so before sending again.
         await sleep(this.sendRetryDelaysMs[attempt - 1] ?? this.sendRetryDelaysMs.at(-1) ?? 0);
-        const receipt = await this.findSendReceipt(threadKey, message, startedAt, known, images, idempotencyKey);
+        const receipt = await this.findSendReceipt(threadKey, message, startedAt, known, images, idempotencyKey, fileRefs);
         // A send that may have landed (or was persisted as a held handoff) is not sent again either.
         if (receipt && (receipt.status === 'sent' || receipt.status === 'queued' || receipt.unconfirmed === true)) {
           return fromReceipt(receipt, attempts, clampText(receipt.detail ?? '', 220));

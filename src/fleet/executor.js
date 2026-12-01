@@ -14,6 +14,7 @@ import { runStatusOf, findLanguageServer as findAntigravityServer } from "./sour
 import { readWriterLocks } from "./sources/codex.js";
 import { classifyErrorText } from "./errors.js";
 import { DEADLINE_MARGIN_MS, UI_LOCK, flattenMessage, uiIdentity } from "./ui-delivery.js";
+import { filesFingerprint } from "./handoff-blobs.js";
 
 export const MESSAGE_PREFIX = `${SUPERVISOR_PREFIX} `;
 
@@ -766,7 +767,7 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, stor
     if (dryRun) return { status: "dry-run", route, detail: step.ui ? `would ${step.describe}` : `would run ${step.describe}`, actionId };
 
     const imagesHash = step.paseo ? paseoImagesHash(images) : null;
-    const filesHash = handoffFiles ? shortHash(handoffFiles.map((f) => `${f.id}:${f.name}`).join("\n")) : null;
+    const filesHash = filesFingerprint(handoffFiles);
     const base = { threadKey: thread.key, route, playbook, messageHash: shortHash(text), ...(imagesHash ? { imagesHash } : {}), ...(filesHash ? { filesHash } : {}), ...(fallbackFrom ? { fallbackFrom } : {}) };
     if (step.paseo) {
       if (Number.isFinite(deadlineAt) && deadlineAt - Date.now() < 25000) return blocked("Not enough time to confirm Paseo delivery");

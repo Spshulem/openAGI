@@ -77,4 +77,13 @@ final class FleetHandoffFileTests: XCTestCase {
     XCTAssertEqual(FleetReplyTarget.attachmentPlaceholder(draft: "", files: 0, images: 1), "Please inspect the attached image(s).")
     XCTAssertNil(FleetReplyTarget.attachmentPlaceholder(draft: "", files: 0, images: 0))
   }
+
+  func testReplacingAnImageMakesANewHandoffButAnUnchangedRetryDoesNot() {
+    let first: [[String: Any]] = [["id": "a", "mimeType": "image/png", "data": "AAAA"]]
+    let replaced: [[String: Any]] = [["id": "a", "mimeType": "image/png", "data": "BBBB"]]
+    let key = FleetHandoffFile.idempotencyKey(nonce: "n", threadKey: "paseo:host.chat", message: "See this.", files: [], images: first)
+    XCTAssertEqual(key, FleetHandoffFile.idempotencyKey(nonce: "n", threadKey: "paseo:host.chat", message: "See this.", files: [], images: first))
+    XCTAssertNotEqual(key, FleetHandoffFile.idempotencyKey(nonce: "n", threadKey: "paseo:host.chat", message: "See this.", files: [], images: replaced))
+    XCTAssertNotEqual(key, FleetHandoffFile.idempotencyKey(nonce: "n", threadKey: "paseo:host.chat", message: "See this.", files: [], images: []))
+  }
 }

@@ -1295,6 +1295,30 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
       if (handoffFiles.length) {
         const uploaded = await uploadHandoffFiles({ api, serverId: thread.meta.serverId, files: handoffFiles, blobs });
         if (uploaded.error) return blocked(uploaded.error);
+        // Uploads take time: the chat may have opened a prompt or started a
+        // turn meanwhile. Look again before anything is sent; the uploads
+        // are kept (receipts), so holding costs nothing.
+        await ref.refresh();
+        signal.throwIfAborted();
+        const afterUpload = ref.current();
+        const promptsNow = Array.isArray(afterUpload?.pendingPermissions) ? afterUpload.pendingPermissions : [];
+        if (promptsNow.length > 0) {
+          if (ownerChoice == null && (holdOnPermission === true || holdOnPermission === "tool")) {
+            return { status: "busy", busy: true, permissionRequired: true, route: "paseo-send", actionId,
+              detail: "Paseo session paused at a permission prompt while its files uploaded; holding the handoff until resolved (the uploads are kept)." };
+          }
+          return blocked("A permission prompt opened while the files uploaded; nothing was sent (the uploads are kept for the retry)");
+        }
+        const changedDuringUpload = ineligibleAgent(afterUpload, thread, eligibility);
+        if (changedDuringUpload) return blocked(changedDuringUpload);
+        const pausedNow = Boolean(afterUpload?.requiresAttention === true
+          && ["async_question", "permission", "input"].includes(String(afterUpload?.attentionReason ?? "").toLowerCase()));
+        const busyNow = Boolean(afterUpload && !afterUpload.archivedAt && !pausedNow
+          && (["running", "initializing"].includes(afterUpload.status) || Boolean(afterUpload.activeTurn)));
+        if (ownerInitiated && queue === true && busyNow) {
+          return { status: "busy", busy: true, route: "paseo-send", actionId,
+            detail: "Paseo session started a turn while its files uploaded; queue behind it instead of interrupting (the uploads are kept)." };
+        }
         text = `${text}${attachmentManifest(uploaded.files)}`;
       }
       const messageId = randomUUID();

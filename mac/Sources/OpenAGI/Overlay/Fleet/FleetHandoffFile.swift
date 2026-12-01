@@ -76,8 +76,14 @@ struct FleetHandoffFile: Identifiable, Equatable {
 
   /// One handoff per draft: the same draft retried after a lost reply is the
   /// same handoff on the hub, never a second send.
-  static func idempotencyKey(nonce: String, threadKey: String, message: String, files: [FleetHandoffFile]) -> String {
-    let material = ([nonce, threadKey, message] + files.map { "\($0.id):\($0.name)" }).joined(separator: "\u{1f}")
+  static func idempotencyKey(nonce: String, threadKey: String, message: String, files: [FleetHandoffFile], images: [[String: Any]] = []) -> String {
+    // Images count by content: replacing one on a retried draft is a new
+    // handoff; an unchanged retry keeps the same key.
+    let imageIds = images.map { image -> String in
+      let data = (image["data"] as? String) ?? ""
+      return "img:" + SHA256.hash(data: Data(data.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+    let material = ([nonce, threadKey, message] + files.map { "\($0.id):\($0.name)" } + imageIds).joined(separator: "\u{1f}")
     let hex = SHA256.hash(data: Data(material.utf8)).map { String(format: "%02x", $0) }.joined()
     return "mac-" + String(hex.prefix(40))
   }

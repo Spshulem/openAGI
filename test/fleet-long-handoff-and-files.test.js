@@ -416,3 +416,50 @@ test("words already in the chat do not stop a new attachment from being delivere
   assert.equal(delivered.length, 1);
   assert.deepEqual(delivered[0].files, [{ id: blob.id, name: "plan.md" }]);
 });
+
+// Codex review of #418 (head 3ce4a6d4).
+
+test("a lost reply on the main never borrows another handoff's receipt with different files", async () => {
+  const { RemoteFleetSupervisor } = await import("../src/fleet/remote.js");
+  const { SUPERVISOR_PREFIX, shortHash } = await import("../src/fleet/contracts.js");
+  const { filesFingerprint } = await import("../src/fleet/handoff-blobs.js");
+  const remote = new RemoteFleetSupervisor({ runtime: { nodeCapabilities: { dispatch: async () => { throw new Error("unreachable"); } } }, nodeId: "fleet-computer" });
+  remote.refresh = async () => {};
+  const words = "Use the attached plan.";
+  const other = [{ id: "b".repeat(64), name: "other.md" }];
+  const mine = [{ id: "a".repeat(64), name: "plan.md" }];
+  const now = Date.now();
+  remote.state = { ...remote.state, questions: [], actions: [{ id: "fa_other", threadKey: "paseo:host.chat", playbook: "owner-message", status: "sent", messageHash: shortHash(`${SUPERVISOR_PREFIX} ${words}`), filesHash: filesFingerprint(other), at: new Date(now).toISOString() }] };
+  assert.equal(await remote.findSendReceipt("paseo:host.chat", words, now, new Set(), null, null, mine), null, "another attachment's send is not this one");
+  assert.equal(await remote.findSendReceipt("paseo:host.chat", words, now, new Set(), null, null, null), null, "nor is it a plain-text send");
+  const own = await remote.findSendReceipt("paseo:host.chat", words, now, new Set(), null, null, other);
+  assert.equal(own?.id, "fa_other");
+});
+
+test("a prompt or a turn that starts while files upload holds the handoff instead of sending into it", async (t) => {
+  const f = paseoSetup(t);
+  const blob = f.blobs.putBytes(Buffer.from("the plan"), { name: "plan.md", mimeType: "text/markdown" });
+  const agent = f.args.factory().agents.ref().current();
+  const clientUpload = f.args.factory().uploadFile;
+  // The upload itself is slow; during it the chat asks a tool permission.
+  const promptDuring = { ...f.args, factory: () => ({ ...f.args.factory(), uploadFile: async (input) => { const r = await clientUpload(input); agent.pendingPermissions = [{ id: "permission-exec-1", kind: "tool", name: "CodexBash" }]; return r; } }) };
+  const held = await deliverPaseo({ ...promptDuring, holdOnPermission: "tool", files: [{ id: blob.id, name: "plan.md" }] });
+  assert.equal(held.status, "busy");
+  assert.equal(held.permissionRequired, true);
+  assert.equal(f.sent.length, 0, "nothing sent into the prompt");
+  assert.equal(f.uploads.length, 1);
+
+  // The prompt is answered; meanwhile a new turn starts during a re-upload check.
+  delete agent.pendingPermissions;
+  const turnDuring = { ...f.args, actionId: "action-turn", factory: () => ({ ...f.args.factory(), uploadFile: async () => { throw new Error("should reuse the earlier upload"); } }) };
+  const realRefresh = f.args.factory().agents.ref().refresh;
+  agent.status = "idle";
+  let refreshed = 0;
+  const ref = f.args.factory().agents.ref();
+  ref.refresh = async () => { refreshed += 1; if (refreshed === 2) agent.status = "running"; return realRefresh(); };
+  const queued = await deliverPaseo({ ...turnDuring, queue: true, files: [{ id: blob.id, name: "plan.md" }] });
+  assert.equal(queued.status, "busy");
+  assert.match(queued.detail, /started a turn while its files uploaded/);
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.uploads.length, 1, "the earlier upload was reused, not repeated");
+});

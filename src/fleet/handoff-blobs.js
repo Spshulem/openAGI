@@ -240,6 +240,13 @@ export function longTextFileName(bytes) {
   return `owner-message-${sha256Hex(bytes).slice(0, 12)}.md`;
 }
 
+// Which files ride with a send, by content only, in order: the same on the
+// main and on the fleet computer, whatever names each side filled in.
+export function filesFingerprint(files) {
+  if (!Array.isArray(files) || !files.length) return null;
+  return sha256Hex(Buffer.from(files.map((f) => String(f?.id ?? "")).join("\n"))).slice(0, 16);
+}
+
 // The file a long owner text became: its name is derived from its own bytes,
 // so it cannot be confused with a file the owner picked.
 export function isLongTextRef(ref) {

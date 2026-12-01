@@ -554,7 +554,7 @@ final class FleetConsumer: ObservableObject {
       if !attachedFiles.isEmpty { body["files"] = attachedFiles.map(\.reference) }
       let nonce = replyNonces[slot] ?? UUID().uuidString
       replyNonces[slot] = nonce
-      body["idempotencyKey"] = FleetHandoffFile.idempotencyKey(nonce: nonce, threadKey: key, message: message, files: attachedFiles)
+      body["idempotencyKey"] = FleetHandoffFile.idempotencyKey(nonce: nonce, threadKey: key, message: message, files: attachedFiles, images: attachedImages)
     case let .none(why):
       replyNotes[slot] = FleetNote(text: why, isError: true)
       return
