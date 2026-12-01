@@ -2511,11 +2511,13 @@ private struct SupervisorCardDeckView: View {
                 .strokeBorder(Theme.edge.opacity(0.6), lineWidth: 1)
         )
         .contentShape(Rectangle())
-        // Exclusive, so a swipe cancels the buttons under it (a simultaneous
-        // gesture let the headline's tap open the thread on every swipe).
-        // The collapsed body does not scroll (see scrollDisabled), so it
-        // never claims the drag.
-        .gesture(
+        // The swipe takes priority over the card's buttons and body once a
+        // finger moves 24 pt, so it works from anywhere on the card (the
+        // headline is a button). A tap never starts a drag, so buttons still
+        // tap; a simultaneous gesture let the headline's tap fire on every
+        // swipe and open the thread. While the body is expanded (More) and
+        // scrolls, the swipe is off and the arrows move between cards.
+        .highPriorityGesture(
             DragGesture(minimumDistance: 24, coordinateSpace: .local)
                 .onEnded { value in
                     guard cards.count > 1, abs(value.translation.width) > abs(value.translation.height) * 1.2 else { return }
@@ -2524,7 +2526,8 @@ private struct SupervisorCardDeckView: View {
                     } else if value.translation.width > 28, index > 0 {
                         onSelectIndex(index - 1)
                     }
-                }
+                },
+            including: detailsExpanded ? .subviews : .all
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("supervisor-card-deck")
