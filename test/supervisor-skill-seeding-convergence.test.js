@@ -285,4 +285,31 @@ test("seedSupervisorSkills converges idempotently across corrupt files, per-skil
   assert.deepEqual(fs.readdirSync(externalDir), ["SKILL.md"], "external symlinked directory must not have quarantine files created");
   assert.equal(byName(symRes, "supervisor-briefing").status, "created");
   assert.equal(byName(symRes, "supervisor-follow-through").status, "created");
+
+  // 5. Transient filesystem read error (EIO) never quarantines or replaces a valid owner skill, and parses from a single read
+  const dir5 = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-skill-eio-"));
+  t.after(() => fs.rmSync(dir5, { recursive: true, force: true }));
+  const validMergePath = path.join(dir5, "skills", "supervisor-merge-review", "SKILL.md");
+  fs.mkdirSync(path.dirname(validMergePath), { recursive: true });
+  const ownerMergeBody = '---\nname: supervisor-merge-review\ndescription: "Owner policy"\n---\n\nOwner merge instructions.\n';
+  fs.writeFileSync(validMergePath, ownerMergeBody, "utf8");
+
+  let mergeReadCalls = 0;
+  const eioRes = seedSupervisorSkills(dir5, {
+    skillsRegistry: null,
+    readFileSync: (p, enc) => {
+      if (p === validMergePath) {
+        mergeReadCalls += 1;
+        throw Object.assign(new Error("transient I/O error"), { code: "EIO" });
+      }
+      return fs.readFileSync(p, enc);
+    }
+  });
+  assert.equal(mergeReadCalls, 1, "must read skill file once and never double-read");
+  assert.equal(byName(eioRes, "supervisor-merge-review").status, "failed");
+  assert.equal(byName(eioRes, "supervisor-merge-review").reason, "EIO");
+  assert.equal(fs.readFileSync(validMergePath, "utf8"), ownerMergeBody, "EIO must never quarantine or overwrite valid skill");
+  assert.deepEqual(fs.readdirSync(path.dirname(validMergePath)), ["SKILL.md"]);
+  assert.equal(byName(eioRes, "supervisor-briefing").status, "created");
+  assert.equal(byName(eioRes, "supervisor-follow-through").status, "created");
 });

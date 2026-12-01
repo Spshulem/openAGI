@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { quarantineFile } from "./file-utils.js";
 import { readSkill, userSkillsDir, writeSkill } from "./skill-files.js";
-import { parseSkillFile } from "./skills.js";
+import { parseSkillContent } from "./skills.js";
 
 export const DEFAULT_SUPERVISOR_SKILLS = Object.freeze([
   {
@@ -81,7 +81,7 @@ function inspectSkillTarget(dataDir, slug) {
   }
 }
 
-export function seedSupervisorSkills(dataDir, { skillsRegistry = null, overwrite = false } = {}) {
+export function seedSupervisorSkills(dataDir, { skillsRegistry = null, overwrite = false, readFileSync = fs.readFileSync } = {}) {
   const results = [];
   let wroteAny = false;
 
@@ -119,11 +119,11 @@ export function seedSupervisorSkills(dataDir, { skillsRegistry = null, overwrite
 
       let quarantinedPath = null;
       if (!existing && !overwrite && disk.kind === "file") {
-        // Confirm the file is actually readable before deciding it is corrupt;
-        // transient/permission read errors fall through to per-skill failure
-        // without quarantining user data.
-        fs.readFileSync(filePath, "utf8");
-        const parsedOnDisk = parseSkillFile(filePath, path.dirname(filePath));
+        // Read once and parse the exact bytes we read; any transient/permission
+        // read error propagates to the per-skill catch block without ever
+        // quarantining or replacing user data.
+        const rawText = readFileSync(filePath, "utf8");
+        const parsedOnDisk = parseSkillContent(rawText, filePath, path.dirname(filePath));
         if (parsedOnDisk) {
           if (parsedOnDisk.name === spec.name) {
             results.push({

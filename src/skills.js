@@ -120,17 +120,8 @@ export class SkillRegistry {
   }
 }
 
-export function parseSkillFile(filePath, dir = path.dirname(filePath)) {
-  return parseSkill(filePath, dir);
-}
-
-function parseSkill(filePath, dir) {
-  let text;
-  try {
-    text = fs.readFileSync(filePath, "utf8");
-  } catch {
-    return null;
-  }
+export function parseSkillContent(text, filePath = "", dir = filePath ? path.dirname(filePath) : "") {
+  if (typeof text !== "string") return null;
   const strictMatch = /^---\s*\r?\n([\s\S]*?)\r?\n---\s*\r?\n([\s\S]*)$/.exec(text);
   // Recover legacy SKILL.md files written by skill-materialize.js before the
   // newline fix, where `.filter(Boolean).join("\n") + body` joined the closing
@@ -168,6 +159,20 @@ function parseSkill(filePath, dir) {
     dir,
     path: filePath
   };
+}
+
+export function parseSkillFile(filePath, dir = path.dirname(filePath)) {
+  return parseSkill(filePath, dir);
+}
+
+function parseSkill(filePath, dir) {
+  let text;
+  try {
+    text = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+  return parseSkillContent(text, filePath, dir);
 }
 
 function parseFrontmatter(text) {
