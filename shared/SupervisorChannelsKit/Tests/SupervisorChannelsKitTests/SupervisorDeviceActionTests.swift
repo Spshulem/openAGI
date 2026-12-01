@@ -201,13 +201,53 @@ final class SupervisorDeviceActionTests: XCTestCase {
         guard case .accepted = SupervisorActionResult.queued(duplicate: false, outcome: nil) else { return XCTFail() }
         guard case .accepted = SupervisorActionResult.queued(duplicate: true, outcome: nil) else { return XCTFail("still queued: accepted") }
         guard case .delivered = SupervisorActionResult.queued(duplicate: true, outcome: "complete") else { return XCTFail() }
-        for outcome in ["removed", "stopped", "not_run"] {
+        for outcome in ["removed", "not_run"] {
             let state = SupervisorActionResult.queued(duplicate: true, outcome: outcome)
             guard case let .notSent(reason, _) = state else { return XCTFail("\(outcome): \(state)") }
             XCTAssertEqual(reason, outcome)
             XCTAssertFalse(state.hubHasIt, "it never runs")
         }
         guard case .failed(_, false) = SupervisorActionResult.queued(duplicate: true, outcome: "failed") else { return XCTFail() }
+        // Stopped elsewhere may have been mid-run: never "nothing reached it".
+        let stopped = SupervisorActionResult.queued(duplicate: true, outcome: "stopped")
+        guard case let .unconfirmed(detail) = stopped else { return XCTFail("\(stopped)") }
+        XCTAssertTrue(detail.contains("may have finished"), detail)
+        XCTAssertTrue(stopped.hubHasIt)
+    }
+
+    func testARefusalOnTheLastTryIsRetriedUnderANewKey() {
+        var outbox = SupervisorActionOutbox()
+        let action = card.action(for: card.choices[0], origin: .watch)
+        outbox.enqueue(action)
+        for _ in 0..<(SupervisorActionOutbox.attemptsMax - 1) {
+            outbox.markSending(action.id)
+            outbox.apply(action.id, state: .failed("no connection to OpenAGI", retryable: true))
+        }
+        outbox.markSending(action.id)
+        outbox.apply(action.id, state: .failed("merge halted: CI is still running", retryable: false))
+        XCTAssertEqual(outbox.entry(action.id)?.attempts, SupervisorActionOutbox.attemptsMax)
+        outbox.retry(action.id)
+        XCTAssertEqual(outbox.entry(action.id)?.keyRound, 1, "a refusal is kept under its key: a new key asks again")
+    }
+
+    func testALastTryCutOffByARelaunchWaitsForTheOwnerUnderItsKey() {
+        var outbox = SupervisorActionOutbox()
+        let action = card.action(for: card.choices[0], origin: .watch)
+        outbox.enqueue(action)
+        for _ in 0..<(SupervisorActionOutbox.attemptsMax - 1) {
+            outbox.markSending(action.id)
+            outbox.apply(action.id, state: .failed("no connection to OpenAGI", retryable: true))
+        }
+        outbox.markSending(action.id)   // the eighth, cut off
+        var relaunched = SupervisorActionOutbox.decode(outbox.encoded())
+        relaunched.recoverInterrupted()
+        guard case let .failed(detail, false) = relaunched.entry(action.id)!.state else {
+            return XCTFail("not \"will retry\" forever: \(relaunched.entry(action.id)!.state)")
+        }
+        XCTAssertTrue(detail.contains("Stopped after"), detail)
+        relaunched.retry(action.id)
+        XCTAssertEqual(relaunched.nextToSend()?.id, action.id, "the owner's Try again sends it")
+        XCTAssertNil(relaunched.entry(action.id)?.keyRound, "it may have gone through: the same key")
     }
 
     func testAnInterruptedSendIsResentAfterRelaunchOnlyWhereThatCannotRunItTwice() {

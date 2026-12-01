@@ -19,6 +19,10 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
         /// Explicit retries after a hub refusal: each is a new attempt with
         /// its own idempotency key (`<id>.r<n>`). Nil: never.
         public var keyRound: Int?
+        /// Stopped after `attemptsMax` tries that got no answer (it may have
+        /// gone through), as opposed to a hub refusal: the owner's retry then
+        /// keeps the key. Nil: not exhausted.
+        public var exhausted: Bool?
         public var id: String { action.id }
     }
 
@@ -83,10 +87,11 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
             // Out of automatic tries: it no longer says "will retry"; the
             // owner can try again (same key).
             if case let .failed(detail, true) = state, entry.attempts >= Self.attemptsMax {
-                entry.state = .failed("\(detail). Stopped after \(Self.attemptsMax) tries", retryable: false)
+                Self.exhaust(&entry, detail)
                 return
             }
             entry.state = state
+            entry.exhausted = nil
         }
         trim()
     }
@@ -96,15 +101,32 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
     /// `replaySafe`: whether sending that entry again cannot run it twice
     /// (the hub keeps one action per key). One that is not is never resent
     /// on its own: it may have gone through, so it is unconfirmed.
+    /// One already out of tries (cut off on its last) waits for the owner,
+    /// like any exhausted entry, instead of claiming it will retry.
     public mutating func recoverInterrupted(now: Date = Date(), replaySafe: (Entry) -> Bool = { _ in true }) {
         for index in entries.indices {
-            if case .sending = entries[index].state {
-                entries[index].state = replaySafe(entries[index])
-                    ? .failed("interrupted before the hub answered", retryable: true)
-                    : .unconfirmed("The app closed before OpenAGI answered. It may have gone through: check before sending it again.")
+            switch entries[index].state {
+            case .sending:
+                if replaySafe(entries[index]) {
+                    entries[index].state = .failed("interrupted before the hub answered", retryable: true)
+                    if entries[index].attempts >= Self.attemptsMax { Self.exhaust(&entries[index], "interrupted before the hub answered") }
+                } else {
+                    entries[index].state = .unconfirmed("The app closed before OpenAGI answered. It may have gone through: check before sending it again.")
+                }
                 entries[index].updatedAt = now
+            case let .failed(detail, true) where entries[index].attempts >= Self.attemptsMax:
+                // Saved by an older build in this state: nothing would send it.
+                Self.exhaust(&entries[index], detail)
+                entries[index].updatedAt = now
+            default:
+                break
             }
         }
+    }
+
+    private static func exhaust(_ entry: inout Entry, _ detail: String) {
+        entry.state = .failed("\(detail). Stopped after \(attemptsMax) tries", retryable: false)
+        entry.exhausted = true
     }
 
     /// The owner chose to try a failure again (same key). An action with no
@@ -116,7 +138,10 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
                 // keeps that answer under the old key, so the owner's retry
                 // is a fresh attempt. After transport failures (it may have
                 // gone through) the same key keeps it at most once.
-                if !retryable && entry.attempts < Self.attemptsMax { entry.keyRound = (entry.keyRound ?? 0) + 1 }
+                // (Whether it was refused or ran out of tries is recorded,
+                // not inferred: the eighth try can be a refusal.)
+                if !retryable && entry.exhausted != true { entry.keyRound = (entry.keyRound ?? 0) + 1 }
+                entry.exhausted = nil
                 entry.state = .queued
                 entry.attempts = 0
                 if entry.pairing == nil { entry.pairing = pairing }

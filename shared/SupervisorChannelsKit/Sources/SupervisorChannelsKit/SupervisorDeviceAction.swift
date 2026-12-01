@@ -258,7 +258,9 @@ public enum SupervisorActionResult {
         case "removed":
             return .notSent(reason: "removed", detail: "Removed from the Supervisor queue on another device. It won't run.")
         case "stopped":
-            return .notSent(reason: "stopped", detail: "Stopped before it ran. Nothing reached the Supervisor.")
+            // Stopped from another device: before it ran, or while it ran
+            // (the hub answers both alike). Never "nothing reached it".
+            return .unconfirmed("Stopped from another device. Anything already under way may have finished; nothing was undone. Check the Supervisor chat.")
         case "not_run":
             return .notSent(reason: "not_run", detail: "It didn't run: the device that sent it was unpaired.")
         case "interrupted":
