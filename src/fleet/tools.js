@@ -406,7 +406,7 @@ export function registerFleetTools(registry, supervisor) {
       additionalProperties: false
     },
     prepareApprovalArgs: (args) => fleetCardTarget(supervisor, args),
-    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+    approvalTtlMs: 10 * 60_000,
     approvalDedupeKey: (args, context) => `fleet-card:${digest([context?.sessionId ?? null, args.cardId, args.op, args.value ?? null])}`,
     summarize: (args) => `${args.actionLabel} on "${args.headline}" (${args.cardId})`,
     handler: async (args, context) => {
@@ -427,14 +427,14 @@ export function registerFleetTools(registry, supervisor) {
       return outcome;
     } });
   if (typeof supervisor.updatePreferences === "function") registry.register({ name: "fleet_preferences", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Update the owner's Supervisor & Paseo session preferences: notification cadence ('off' = mute all proactive check-in blasts, 'quiet_until_ready' = merge-ready PRs/permissions/hard blockers only, 'balanced', 'detailed'), minimum gap between check-ins (`checkinCooldownMinutes`, 0-1440), custom status-update format (`checkinFormat`), default Paseo model/provider/permission mode, autoApprove mode, per-category standing confirmation rules (`autoApproveCategories`: set `session_messaging`, `session_launch`, `active_work`, or `card_actions` to `'auto'` when the owner says 'don't ask me again for X', `'ask'` for 'always ask me before X', or `'default'`; Hard Red Lines like production deploys, external messages, spend, credentials, app restarts, and self-fixes are never auto-approved), or routine slice autonomy. Only pass the specific fields the owner asked to change — omit unchanged fields like mergePolicy, allowAdminMergeOnOwnerApproval, autoApprove, and autoApproveCategories so you never overwrite existing owner policy.",
+    description: "Update the owner's Supervisor & Paseo session preferences: notification cadence ('off' = mute all proactive check-in blasts, 'quiet_until_ready' = merge-ready PRs/permissions/hard blockers only, 'balanced', 'detailed'), minimum gap between check-ins (`checkinCooldownMinutes`, 0-1440), custom status-update format (`checkinFormat`), default Paseo model/provider/permission mode, autoApprove mode, per-category standing confirmation rules (`autoApproveCategories`: set `session_messaging`, `session_launch`, `active_work`, or `card_triage` to `'auto'` when the owner says 'don't ask me again for X', `'ask'` for 'always ask me before X', or `'default'`; Hard Red Lines — merges, deploys, external customer sends, spend, deleting data, credentials, app restarts, self-fixes, and preference/category changes — are never auto-approvable), or routine slice autonomy. Only pass the specific fields the owner asked to change — omit unchanged fields like mergePolicy, allowAdminMergeOnOwnerApproval, autoApprove, and autoApproveCategories so you never overwrite existing owner policy.",
     parameters: {
       type: "object",
       properties: {
         autoApprove: { type: "boolean" },
         autoApproveCategories: {
           type: "object",
-          description: "Per-category standing confirmation overrides ('auto' = don't ask again on owner directives, 'ask' = always ask, 'default' = follow global autoApprove). Keys: session_messaging, session_launch, active_work, card_actions.",
+          description: "Per-category standing confirmation overrides ('auto' = don't ask again on owner directives, 'ask' = always ask, 'default' = follow global autoApprove). Keys: session_messaging, session_launch, active_work, card_triage (never merges, deploys, external sends, spend, deletes, credentials, or preference changes).",
           properties: Object.fromEntries(
             Object.entries(AUTO_APPROVE_CATEGORIES).map(([id, spec]) => [
               id,
@@ -588,7 +588,7 @@ export function registerFleetTools(registry, supervisor) {
       additionalProperties: false
     },
     prepareApprovalArgs: (args) => fleetBatchCardsTarget(supervisor, args),
-    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+    approvalTtlMs: 10 * 60_000,
     approvalDedupeKey: (args, context) => `fleet-batch:${digest([context?.sessionId ?? null, args.op, args.pinnedTargets ?? args.cardIds ?? null, args.value ?? null])}`,
     summarize: (args) => args.summaryLabel,
     handler: async (args, context) => {
@@ -874,7 +874,7 @@ async function fleetDispatchGoalTarget(supervisor, args = {}) {
       targetKey: validated.key,
       ...(project ? { project } : {}),
       goal,
-      summaryLabel: `Route directive to session "${validated.name}":\n${clip(goal, 220)}`
+      summaryLabel: `Route directive to session "${validated.name}" (${validated.key}):\n${clip(goal, 220)}`
     };
   }
 
@@ -896,7 +896,7 @@ async function fleetDispatchGoalTarget(supervisor, args = {}) {
       targetKey: ms.key,
       project: resolvedProject,
       goal,
-      summaryLabel: `Route directive in ${resolvedProject} to existing session "${clip(ms.title || ms.key, 70)}":\n${clip(goal, 220)}`
+      summaryLabel: `Route directive in ${resolvedProject} to existing session "${clip(ms.title || ms.key, 70)}" (${ms.key}):\n${clip(goal, 220)}`
     };
   }
 

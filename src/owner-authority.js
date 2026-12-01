@@ -276,7 +276,7 @@ const CONVERSATIONAL_REFUSAL_RE =
   /\b(?:no|nope|don['’]?t|do not|wait|hold off|stop|cancel)\b/i;
 
 export function assistantProposedActionOrQuestion(previousAssistantText) {
-  const prev = String(previousAssistantText ?? "").trim();
+  const prev = stripQuotedText(String(previousAssistantText ?? "")).trim();
   if (!prev) return false;
   return PROPOSED_ACTION_RE.test(prev);
 }

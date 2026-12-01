@@ -23,9 +23,10 @@ export const AUTO_APPROVE_CATEGORY_MODES = Object.freeze(["default", "auto", "as
 
 // Bounded non-red-line action categories that the owner can configure with
 // standing "don't ask me again for X" ("auto") or "always ask before X" ("ask")
-// preferences. Hard Red Lines (production deploys, external customer messages,
-// spend, credentials, app restarts, self-fixes, preference/policy mutations,
-// computer use, skill/standing-rule edits) are intentionally excluded.
+// preferences. Hard Red Lines (merge, deploy, external customer sends, spend,
+// deleting data, credentials, app restarts, self-fixes, computer use,
+// skill/standing-rule edits, and changing preferences or categories themselves)
+// are strictly excluded and never auto-approvable, even if named.
 export const AUTO_APPROVE_CATEGORIES = Object.freeze({
   session_messaging: {
     id: "session_messaging",
@@ -49,7 +50,7 @@ export const AUTO_APPROVE_CATEGORIES = Object.freeze({
   },
   active_work: {
     id: "active_work",
-    label: "Tracking and updating Active Work goals, project organization, and theme sync",
+    label: "Tracking and updating non-destructive Active Work goals, project organization, and theme sync",
     tools: Object.freeze([
       "fleet_track_work",
       "fleet_act_active_work",
@@ -57,9 +58,9 @@ export const AUTO_APPROVE_CATEGORIES = Object.freeze({
       "fleet_sync_themes"
     ])
   },
-  card_actions: {
-    id: "card_actions",
-    label: "Acting on open Supervisor decision cards (defer, fix CI, reply, merge within mergePolicy)",
+  card_triage: {
+    id: "card_triage",
+    label: "Non-merge, non-deploy decision card triage (defer, dismiss, fix CI, answer, reply)",
     tools: Object.freeze([
       "fleet_act_card",
       "fleet_batch_cards"
@@ -67,14 +68,57 @@ export const AUTO_APPROVE_CATEGORIES = Object.freeze({
   }
 });
 
+const SAFE_CARD_TRIAGE_OPS = new Set(["defer", "dismiss", "fix_ci", "answer", "reply"]);
+const HARD_RED_LINE_CARD_OPS = new Set(["merge", "merge_and_deploy", "ship", "merge_green", "preference", "veto"]);
+const HARD_RED_LINE_ACTIVE_WORK_OPS = new Set(["propose_archive", "confirm_done", "delete"]);
+const HARD_RED_LINE_TOOLS = new Set([
+  "fleet_preferences",
+  "fleet_app",
+  "self_fix_start",
+  "self_fix_revise",
+  "start_computer_use_session",
+  "update_budget",
+  "update_skill",
+  "create_skill",
+  "remember",
+  "register_mcp_server",
+  "send_email",
+  "send_imessage",
+  "send_message"
+]);
+
+export function isHardRedLineAction(toolName, args = null) {
+  if (typeof toolName !== "string" || !toolName) return true;
+  if (HARD_RED_LINE_TOOLS.has(toolName)) return true;
+  if (toolName === "fleet_organize_project") {
+    return String(args?.action ?? "").trim().toLowerCase() === "delete_project";
+  }
+  if (toolName === "fleet_act_active_work") {
+    return HARD_RED_LINE_ACTIVE_WORK_OPS.has(String(args?.op ?? "").trim().toLowerCase());
+  }
+  if (toolName === "fleet_act_card" || toolName === "fleet_batch_cards") {
+    const op = String(args?.op ?? "").trim().toLowerCase();
+    if (!op || HARD_RED_LINE_CARD_OPS.has(op) || !SAFE_CARD_TRIAGE_OPS.has(op)) return true;
+    if (Array.isArray(args?.pinnedTargets)) {
+      return args.pinnedTargets.some((t) => {
+        const targetOp = String(t?.op ?? "").trim().toLowerCase();
+        return !targetOp || HARD_RED_LINE_CARD_OPS.has(targetOp) || !SAFE_CARD_TRIAGE_OPS.has(targetOp);
+      });
+    }
+    return false;
+  }
+  return false;
+}
+
 const TOOL_TO_AUTO_APPROVE_CATEGORY = Object.freeze(
   Object.fromEntries(
     Object.values(AUTO_APPROVE_CATEGORIES).flatMap((spec) => spec.tools.map((toolName) => [toolName, spec.id]))
   )
 );
 
-export function autoApproveCategoryForTool(toolName) {
+export function autoApproveCategoryForTool(toolName, args = null) {
   if (typeof toolName !== "string" || !toolName) return null;
+  if (isHardRedLineAction(toolName, args)) return null;
   return Object.hasOwn(TOOL_TO_AUTO_APPROVE_CATEGORY, toolName)
     ? TOOL_TO_AUTO_APPROVE_CATEGORY[toolName]
     : null;

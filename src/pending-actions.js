@@ -82,7 +82,7 @@ export class PendingActionStore {
   // mode: "queue" waits for an approval surface; "chat" waits for the owner
   // to say "yes NN" in an OpenAGI chat; "owner" is a record of a call the
   // owner's own instruction ran. Every card gets a short spoken code.
-  enqueue({ toolName, args, context, summary, reason, dedupeKey, ttlMs = null, announce = true, mode = "queue", confirmCode = true, ownerIntent = null, _reuse = true }) {
+  enqueue({ toolName, args, context, summary, reason, dedupeKey, ttlMs = null, announce = true, mode = "queue", confirmCode = true, ownerIntent = null, autoApproveCategory = null, _reuse = true }) {
     const cardMode = ["queue", "chat", "owner"].includes(mode) ? mode : "queue";
     const defaultChatTtlMs = 2 * 60 * 60 * 1000;
     const effectiveTtlMs = (ttlMs === null || ttlMs === undefined) && cardMode === "chat"
@@ -130,6 +130,7 @@ export class PendingActionStore {
       context: serializableContext(context),
       summary: summary ?? `Run ${toolName}`,
       reason: reason ?? null,
+      ...(typeof autoApproveCategory === "string" && autoApproveCategory ? { autoApproveCategory: autoApproveCategory.slice(0, 60) } : {}),
       dedupeKey: boundedDedupeKey,
       mode: cardMode,
       confirmCode: confirmCode === false ? null : this._newCode(typeof confirmCode === "string" ? confirmCode : null),
@@ -165,8 +166,8 @@ export class PendingActionStore {
   // A call the authenticated owner's own instruction ran: journaled like any
   // approval (so the dashboard history shows it), never announced, and
   // claimed at once so no other surface can approve it again.
-  recordOwnerApproved({ toolName, args, context, summary, reason, dedupeKey, approvedBy }) {
-    const action = this.enqueue({ toolName, args, context, summary, reason, dedupeKey, announce: false, mode: "owner", confirmCode: false, _reuse: false });
+  recordOwnerApproved({ toolName, args, context, summary, reason, dedupeKey, approvedBy, autoApproveCategory = null }) {
+    const action = this.enqueue({ toolName, args, context, summary, reason, dedupeKey, announce: false, mode: "owner", confirmCode: false, autoApproveCategory, _reuse: false });
     return this.claimForExecution(action.id, { claimedBy: approvedBy ?? "owner" });
   }
 

@@ -10,6 +10,7 @@ import { classifyAgentFailure, logAgentFailure } from "./agent-failure.js";
 import { agentTurnTask } from "./model-router.js";
 import { authorityRecord, isOwnerPrincipal, matchConfirmation, matchConfirmations, ownerIntentText, parseDirectBudgetCommand } from "./owner-authority.js";
 import { executeApprovedAction } from "./approval-executor.js";
+import { spokenSummary } from "./tool-registry.js";
 import { GET_STARTED_GUIDANCE } from "./get-started.js";
 import { LEARNED_HEADS, learnedModeFor, patchOutcomeMetadata } from "./learning/learned-scores.js";
 import { clusterRuleFires } from "./propagation-controller.js";
@@ -836,13 +837,14 @@ export class AgentHost {
           const expiredMs = Date.parse(recent.expiresAt ?? recent.decidedAt ?? "");
           const nowMs = typeof store.now === "function" ? store.now() : Date.now();
           const ageMin = Number.isFinite(expiredMs) ? Math.max(1, Math.round((nowMs - expiredMs) / 60_000)) : null;
+          const displaySummary = spokenSummary(recent.summary ?? recent.toolName);
           return {
             code: spoken.code,
             decision: spoken.decision,
             actionId: recent.id,
             tool: recent.toolName,
-            summary: String(recent.summary ?? "").slice(0, 300),
-            status: `expired${ageMin ? ` ${ageMin}m ago` : ""}; nothing was run`,
+            summary: displaySummary,
+            status: `Code ${spoken.code} expired${ageMin ? ` ${ageMin}m ago` : ""}: ${displaySummary} (nothing was run; re-propose to proceed)`,
             expired: true,
             expiredAt: recent.expiresAt ?? recent.decidedAt ?? null,
             delivered: false
@@ -854,7 +856,7 @@ export class AgentHost {
             decision: spoken.decision,
             actionId: recent.id,
             tool: recent.toolName,
-            summary: String(recent.summary ?? "").slice(0, 300),
+            summary: spokenSummary(recent.summary ?? recent.toolName),
             status: `already ${recent.status}; nothing was run`,
             delivered: false
           };
@@ -862,6 +864,11 @@ export class AgentHost {
         return { code: spoken.code, decision: spoken.decision, status: "no pending action has that code" };
       }
     } else {
+      // Bare "yes" / "go ahead" / "do that" resolves ONLY when there is a single
+      // live pending proposal in this same chat (and it was raised since the
+      // owner's previous message). If more than one proposal is pending here,
+      // do not guess — fall through so the assistant asks which one.
+      if (store.chatCandidates(sessionId, null).length > 1) return null;
       const candidates = store.chatCandidates(sessionId, sinceIso);
       if (candidates.length !== 1) return null;
       action = candidates[0];
