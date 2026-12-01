@@ -156,11 +156,10 @@ function writeSkillFile({ runtime, title, description, body, lineage = {} }) {
     `description: ${jsonInlineString(desc)}`,
     ...lineageLines,
     `createdAt: ${new Date().toISOString()}`,
-    "---",
-    ""
+    "---"
   ].filter(Boolean).join("\n");
 
-  writeTextAtomic(skillPath, frontmatter + bodyText + "\n");
+  writeTextAtomic(skillPath, `${frontmatter}\n\n${bodyText}\n`);
   return { slug, path: skillPath };
 }
 
