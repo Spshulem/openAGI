@@ -882,16 +882,17 @@ public actor DaemonClient {
     }
 
     /// A confirmed owner action on a card (phone, Watch or notification), with
-    /// both guards. Its idempotency key makes a retry the same action. Its
-    /// `expected` decision means a stale one is refused and nothing is sent.
-    /// Never throws: the result is what the owner is told. A send that got no
-    /// answer is retryable, because the key keeps the hub from acting twice.
+    /// both guards. Its idempotency key makes a double tap or a relayed copy
+    /// one action. Its `expected` decision means a stale one is refused and
+    /// nothing is sent. Never throws: the result is what the owner is told.
     ///
-    /// `deduplicated`: this OpenAGI keeps one action per idempotency key
-    /// (`cardActGuards`). Without it, a request that may have reached the hub
-    /// is never resent automatically: it is unconfirmed. A failure that
-    /// proves nothing was sent (offline, no route to the host) still retries.
-    public func actOnCard(_ action: SupervisorDeviceAction, keyRound: Int = 0, deduplicated: Bool = true) async -> SupervisorActionState {
+    /// Only a failure that proves nothing reached OpenAGI (offline, no route
+    /// to the host, a rate limit) is retried on its own. One that may have
+    /// reached it (a timeout, a dropped connection, a server error, possibly
+    /// from a proxy after forwarding) is unconfirmed and never resent
+    /// automatically: the hub forgets keys (by age and by count), so a late
+    /// resend could act twice.
+    public func actOnCard(_ action: SupervisorDeviceAction, keyRound: Int = 0) async -> SupervisorActionState {
         guard let cardId = action.target.cardId, !cardId.isEmpty, !cardId.contains("/"), let body = action.cardActBody(keyRound: keyRound) else {
             return .failed("this action has no card to act on", retryable: false)
         }
@@ -902,24 +903,21 @@ public actor DaemonClient {
             request.timeoutInterval = 200
             let (data, response) = try await Self.networkCall(request, session: session)
             guard let http = response as? HTTPURLResponse else {
-                return SupervisorActionResult.transportFailure("no answer from OpenAGI")
+                return .unconfirmed(Self.mayHaveReachedText)
             }
             let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             let state = SupervisorActionResult.state(httpStatus: http.statusCode, body: json)
-            // A server error can come after the action ran (a proxy's 502
-            // when its upstream dropped after forwarding): without one action
-            // per key, never resent on its own either.
-            if !deduplicated, http.statusCode >= 500, case .failed(_, true) = state {
-                return .unconfirmed("OpenAGI had a problem (HTTP \(http.statusCode)) and it may have gone through. This OpenAGI can't make a resend one action. Not resent: check before sending it again.")
+            if http.statusCode >= 500, case .failed = state {
+                return .unconfirmed("OpenAGI had a problem (HTTP \(http.statusCode)) and it may have gone through. Not resent: check before sending it again.")
             }
             return state
         } catch {
-            if !deduplicated && !Self.neverSent(error) {
-                return .unconfirmed("It may have reached OpenAGI, and this OpenAGI can't make a resend one action. Not resent: check before sending it again.")
-            }
-            return SupervisorActionResult.transportFailure(Self.connectionProblem(error))
+            if Self.neverSent(error) { return SupervisorActionResult.transportFailure(Self.connectionProblem(error)) }
+            return .unconfirmed(Self.mayHaveReachedText)
         }
     }
+
+    static let mayHaveReachedText = "The connection went before OpenAGI answered. It may have gone through: not resent, check before sending it again."
 
     /// Failures that prove the request never left this phone.
     static func neverSent(_ error: Error) -> Bool {
@@ -928,20 +926,6 @@ public actor DaemonClient {
         guard let url = error as? URLError else { return false }
         return [.notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
                 .internationalRoamingOff, .dataNotAllowed, .secureConnectionFailed].contains(url.code)
-    }
-
-    private struct CardActCapabilities: Decodable { let cardActGuards: Bool? }
-
-    /// Whether this OpenAGI keeps one card action per idempotency key
-    /// (`/mobile/capabilities` `cardActGuards`). Nil: could not be read now.
-    public func cardActGuards() async -> Bool? {
-        guard let request = try? authorizedRequest(path: "/mobile/capabilities", method: "GET"),
-              let reply = try? await Self.networkCall(request, session: session),
-              let http = reply.1 as? HTTPURLResponse else { return nil }
-        let data = reply.0
-        if http.statusCode == 404 { return false }
-        guard (200...299).contains(http.statusCode) else { return nil }
-        return ((try? JSONDecoder().decode(CardActCapabilities.self, from: data))?.cardActGuards) == true
     }
 
     /// `GET /fleet/api/catch-up`: verified outcomes, what the Supervisor did,

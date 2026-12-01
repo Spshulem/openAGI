@@ -38,6 +38,9 @@ final class WatchStore: NSObject {
     private(set) var snapshot: SupervisorWatchSnapshot?
     private(set) var outbox = SupervisorActionOutbox()
     private(set) var transcripts: [String: Transcript] = [:]
+    /// The latest recording not discarded: the Talk screen shows its
+    /// transcript whenever it opens, even after leaving it mid-transcription.
+    private(set) var lastRecording: String?
     private(set) var phoneReachable = false
     /// A notification button tapped on the Watch, waiting for confirmation.
     var pendingNotificationAction: SupervisorAnswerAction?
@@ -222,6 +225,7 @@ final class WatchStore: NSObject {
             self.recorder = recorder
             recordingId = id
             transcripts[id] = .recording
+            lastRecording = id
             return id
         } catch {
             return nil
@@ -245,7 +249,10 @@ final class WatchStore: NSObject {
         transcripts[id] = .waiting
     }
 
-    func discardTranscript(_ id: String) { transcripts[id] = nil }
+    func discardTranscript(_ id: String) {
+        transcripts[id] = nil
+        if lastRecording == id { lastRecording = nil }
+    }
 
     // MARK: Persistence
 
@@ -282,6 +289,7 @@ final class WatchStore: NSObject {
         self.snapshot = snapshot
         self.outbox = outbox
         self.transcripts = transcripts
+        lastRecording = transcripts.keys.sorted().last
     }
 }
 

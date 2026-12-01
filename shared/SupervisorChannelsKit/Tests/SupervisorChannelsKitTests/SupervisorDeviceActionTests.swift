@@ -217,51 +217,6 @@ final class SupervisorDeviceActionTests: XCTestCase {
         }
     }
 
-    func testNoResendOnItsOwnOnceTheHubNoLongerKeepsTheKey() {
-        var outbox = SupervisorActionOutbox()
-        let action = card.action(for: card.choices[0], origin: .watch)
-        let start = Date(timeIntervalSince1970: 1_000_000)
-        outbox.enqueue(action, now: start)
-        outbox.markSending(action.id, now: start)
-        outbox.apply(action.id, state: .failed("no connection to OpenAGI", retryable: true), now: start)
-        outbox.markSending(action.id, now: start.addingTimeInterval(3600))
-        outbox.apply(action.id, state: .failed("no connection to OpenAGI", retryable: true), now: start.addingTimeInterval(3600))
-        XCTAssertEqual(outbox.entry(action.id)?.firstSentAt, start, "the first send, not the latest")
-        outbox.expireReplays(now: start.addingTimeInterval(40 * 3600), window: 46 * 3600) { _ in true }
-        XCTAssertEqual(outbox.nextToSend()?.id, action.id, "inside the window: still resent under its key")
-        var relaunched = SupervisorActionOutbox.decode(outbox.encoded())
-        relaunched.expireReplays(now: start.addingTimeInterval(47 * 3600), window: 46 * 3600) { _ in false }
-        XCTAssertEqual(relaunched.nextToSend()?.id, action.id, "only keyed actions expire")
-        relaunched.expireReplays(now: start.addingTimeInterval(47 * 3600), window: 46 * 3600) { _ in true }
-        guard case .unconfirmed = relaunched.entry(action.id)!.state else { return XCTFail("may have run: never resent") }
-        XCTAssertNil(relaunched.nextToSend())
-    }
-
-    func testTryAgainAfterTheKeyWindowNeverResendsTheOldKey() {
-        let start = Date(timeIntervalSince1970: 1_000_000)
-        let action = card.action(for: card.choices[0], origin: .watch)
-        // Out of tries (no answer each time), Try again two days later.
-        var exhausted = SupervisorActionOutbox()
-        exhausted.enqueue(action, now: start)
-        for _ in 0..<SupervisorActionOutbox.attemptsMax {
-            exhausted.markSending(action.id, now: start)
-            exhausted.apply(action.id, state: .failed("no connection to OpenAGI", retryable: true), now: start)
-        }
-        exhausted.retry(action.id, now: start.addingTimeInterval(49 * 3600))
-        exhausted.expireReplays(now: start.addingTimeInterval(49 * 3600), window: 46 * 3600) { _ in true }
-        guard case .unconfirmed = exhausted.entry(action.id)!.state else { return XCTFail("\(exhausted.entry(action.id)!.state)") }
-        XCTAssertNil(exhausted.nextToSend(), "the old key is not sent again")
-        // Refused (it ran nothing): Try again is a new key with its own window.
-        var refused = SupervisorActionOutbox()
-        refused.enqueue(action, now: start)
-        refused.markSending(action.id, now: start)
-        refused.apply(action.id, state: .failed("merge halted: CI is still running", retryable: false), now: start)
-        refused.retry(action.id, now: start.addingTimeInterval(49 * 3600))
-        refused.expireReplays(now: start.addingTimeInterval(49 * 3600), window: 46 * 3600) { _ in true }
-        XCTAssertEqual(refused.nextToSend()?.keyRound, 1, "a new key goes out")
-        XCTAssertNil(refused.entry(action.id)?.firstSentAt)
-    }
-
     func testARefusalOnTheLastTryIsRetriedUnderANewKey() {
         var outbox = SupervisorActionOutbox()
         let action = card.action(for: card.choices[0], origin: .watch)

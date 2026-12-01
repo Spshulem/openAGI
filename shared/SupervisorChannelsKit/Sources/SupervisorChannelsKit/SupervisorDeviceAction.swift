@@ -273,8 +273,8 @@ public enum SupervisorActionResult {
         }
     }
 
-    /// No answer at all (offline, timed out, connection dropped). With an
-    /// idempotency key the hub acts at most once, so sending again is safe.
+    /// Proven not to have reached the hub (offline, no route to it): sending
+    /// again is safe. (A send that may have reached it is unconfirmed.)
     public static func transportFailure(_ message: String) -> SupervisorActionState {
         .failed(message.isEmpty ? "no connection to OpenAGI" : message, retryable: true)
     }

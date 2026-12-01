@@ -76,7 +76,7 @@ final class CardActRefusalTests: XCTestCase {
         }
     }
 
-    func testAnOlderOpenAGIWithoutKeysIsNeverResentAutomatically() async throws {
+    func testASendThatMayHaveReachedOpenAGIIsNeverResentAutomatically() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubProtocol.self]
         let client = DaemonClient(server: URL(string: "http://mac.tail1234.ts.net:43210")!, nodeID: "mobile:abc",
@@ -85,27 +85,26 @@ final class CardActRefusalTests: XCTestCase {
                                        choices: [.init(label: "Fix CI", op: "fix_ci", value: "fix_ci")])
         let action = card.action(for: card.choices[0], origin: .watch)
         defer { StubProtocol.failure = nil }
-        // The response was lost after the request may have gone out.
+        // The response was lost after the request may have gone out: the hub
+        // forgets keys (by age and by count), so a late resend could act twice.
         StubProtocol.failure = URLError(.timedOut)
-        guard case .unconfirmed = await client.actOnCard(action, deduplicated: false) else { return XCTFail("may have run: never resent") }
-        if case .failed(_, true) = await client.actOnCard(action, deduplicated: true) {} else { XCTFail("a hub with keys retries safely") }
-        // Proven never sent: retried either way.
+        guard case .unconfirmed = await client.actOnCard(action) else { return XCTFail("may have run: never resent") }
+        // Proven never sent: retried.
         StubProtocol.failure = URLError(.notConnectedToInternet)
-        if case .failed(_, true) = await client.actOnCard(action, deduplicated: false) {} else { XCTFail("offline is retried") }
-        // An answer that is a server error (a proxy's 502 after forwarding)
-        // does not prove it never ran either; a rate limit does.
+        if case .failed(_, true) = await client.actOnCard(action) {} else { XCTFail("offline is retried") }
+        // A server error (a proxy's 502 after forwarding) does not prove it
+        // never ran either; a rate limit does.
         StubProtocol.failure = nil
         for status in [500, 502, 503, 504] {
             StubProtocol.handler = { request in
                 (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, Data("<html>Bad Gateway</html>".utf8))
             }
-            guard case .unconfirmed = await client.actOnCard(action, deduplicated: false) else { return XCTFail("HTTP \(status) may have run: never resent") }
-            if case .failed(_, true) = await client.actOnCard(action, deduplicated: true) {} else { XCTFail("HTTP \(status): a hub with keys retries safely") }
+            guard case .unconfirmed = await client.actOnCard(action) else { return XCTFail("HTTP \(status) may have run: never resent") }
         }
         StubProtocol.handler = { request in
             (HTTPURLResponse(url: request.url!, statusCode: 429, httpVersion: nil, headerFields: nil)!, Data(#"{"error":"Too many requests"}"#.utf8))
         }
-        if case .failed(_, true) = await client.actOnCard(action, deduplicated: false) {} else { XCTFail("a rate limit is retried") }
+        if case .failed(_, true) = await client.actOnCard(action) {} else { XCTFail("a rate limit is retried") }
     }
 
     func testTransportFailuresStillSayCantReach() async throws {

@@ -91,6 +91,15 @@ final class WatchLinkTests: XCTestCase {
         XCTAssertTrue(watch.items.isEmpty)
     }
 
+    func testSuggestionChoicesThatNeedTheIPhoneAreNotOneTapAnswersOnTheWatch() {
+        let card = SupervisorCard(id: "fq_suggest", kind: "suggestion", headline: "Tighten the docs build?",
+                                  primaryAction: SupervisorCardAction(op: "answer", label: "Answer question", value: "answer question"),
+                                  secondaryAction: SupervisorCardAction(op: "answer", label: "Review plan", value: "Review plan"),
+                                  extraActions: [SupervisorCardAction(op: "answer", label: "Do it", value: "do it")])
+        let watch = SupervisorWatchCards.card(card)
+        XCTAssertEqual(watch.choices.map(\.label), ["Do it"], "a clarification to write or a plan to read stays on the iPhone")
+    }
+
     func testAnswersDifferingOnlyInCaseBothReachTheWatch() {
         let card = SupervisorCard(id: "fq_branch", kind: "decision", headline: "Which branch?",
                                   primaryAction: SupervisorCardAction(op: "answer", label: "delete Feature", value: "delete Feature"),
@@ -210,8 +219,9 @@ final class WatchLinkTests: XCTestCase {
     func testNothingGoesOutThroughAPairingTheOwnerDisconnected() async throws {
         stub(status: 200, body: #"{"result":{"ok":true,"delivery":{"status":"sent"}}}"#)
         let center = SupervisorActionCenter(defaults: UserDefaults(suiteName: "watch-link-release-\(UUID().uuidString)")!)
-        center.fallbackFactory = { nil }   // Disconnect cleared the stored pairing too.
         let client = client()
+        // Its credentials are still stored while the hub is asked to revoke.
+        center.fallbackFactory = { client }
         center.use(client)
         XCTAssertEqual(center.clientFactory()?.pairingID, client.pairingID)
         center.release(client)
@@ -236,8 +246,8 @@ final class WatchLinkTests: XCTestCase {
                     Data(#"{"result":{"ok":true,"delivery":{"status":"sent"}}}"#.utf8))
         }
         let center = SupervisorActionCenter(defaults: UserDefaults(suiteName: "watch-link-midqueue-\(UUID().uuidString)")!)
-        center.fallbackFactory = { nil }
         let client = client()
+        center.fallbackFactory = { client }   // still stored while revoking
         center.use(client)
         for _ in 0..<2 {
             var action = SupervisorWatchCards.card(mergeCard).action(for: .init(label: "Merge", op: "merge", value: "merge"), origin: .watch)
@@ -260,8 +270,35 @@ final class WatchLinkTests: XCTestCase {
                                             target: SupervisorActionTarget(headline: "Supervisor chat"), label: "Send", origin: .watch)
         center.submit(action)
         let state = try await settle(center, action.id)
-        XCTAssertFalse(state.hubHasIt, "an empty acknowledgment proves nothing")
-        if case .failed(_, true) = state {} else { XCTFail("retried under the same turn id: \(state)") }
+        guard case .unconfirmed = state else { return XCTFail("an empty acknowledgment proves nothing either way: \(state)") }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(Self.requests.filter { $0.url?.path == "/conversations/supervisor/queue" }.count, 1, "never resent on its own")
+    }
+
+    @MainActor
+    func testASendThatMayHaveReachedOpenAGIIsNeverResentOnItsOwn() async throws {
+        // A timeout: the request may have gone out. Card and chat alike.
+        StubProtocol.failure = URLError(.timedOut)
+        StubProtocol.handler = { request in
+            Self.requests.append(request)
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { StubProtocol.failure = nil }
+        let center = center()
+        let card = SupervisorWatchCards.card(mergeCard).action(for: .init(label: "Merge", op: "merge", value: "merge"), origin: .watch)
+        let chat = SupervisorDeviceAction(id: "watch-act-2b3c4d5e", kind: .chat(text: "Synthetic: pause the docs deploy"),
+                                          target: SupervisorActionTarget(headline: "Supervisor chat"), label: "Send", origin: .watch)
+        center.submit(card)
+        center.submit(chat)
+        for id in [card.id, chat.id] {
+            let state = try await settle(center, id)
+            guard case .unconfirmed = state else { return XCTFail("\(id): may have run, so unconfirmed: \(state)") }
+        }
+        StubProtocol.failure = nil
+        center.drain()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(Self.requests.filter { $0.url?.path == "/fleet/api/cards/fq_merge/act" }.count, 1)
+        XCTAssertEqual(Self.requests.filter { $0.url?.path == "/conversations/supervisor/queue" }.count, 1)
     }
 
     @MainActor
@@ -317,38 +354,30 @@ final class WatchLinkTests: XCTestCase {
     }
 
     @MainActor
-    func testAnInterruptedSendResumesAfterRelaunch() async throws {
+    func testASendCutOffByARelaunchIsUnconfirmedNotResent() async throws {
         let suite = "watch-link-relaunch-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         var outbox = SupervisorActionOutbox()
-        let action = SupervisorWatchCards.card(mergeCard).action(for: .init(label: "Merge", op: "merge", value: "merge"), origin: .watch)
-        // Confirmed for a pairing whose OpenAGI keeps one card action per key:
-        // resending after a relaunch cannot run it twice.
-        outbox.enqueue(action, pairing: self.client().pairingID)
-        outbox.markSending(action.id)
-        // And one on an OpenAGI not known to: it may have gone through, so
-        // it is unconfirmed and never resent on its own.
-        let unguarded = SupervisorWatchCards.card(mergeCard).action(for: .init(label: "Merge", op: "merge", value: "merge"), origin: .watch)
-        outbox.enqueue(unguarded, pairing: "http://older-host.tail1234.ts.net:43210#mobile:old")
-        outbox.markSending(unguarded.id)
+        let card = SupervisorWatchCards.card(mergeCard).action(for: .init(label: "Merge", op: "merge", value: "merge"), origin: .watch)
+        let chat = SupervisorDeviceAction(id: "watch-act-3c4d5e6f", kind: .chat(text: "Synthetic: is the docs build green?"),
+                                          target: SupervisorActionTarget(headline: "Supervisor chat"), label: "Send", origin: .watch)
+        let pairing = self.client().pairingID
+        for action in [card, chat] {
+            outbox.enqueue(action, pairing: pairing)
+            outbox.markSending(action.id)
+        }
         defaults.set(outbox.encoded(), forKey: "supervisor.actionOutbox.v1")
-        defaults.set([self.client().pairingID: true], forKey: "supervisor.cardActGuards")
         stub(status: 200, body: #"{"result":{"ok":true,"delivery":{"status":"sent"}},"duplicate":true}"#)
         let relaunched = SupervisorActionCenter(defaults: defaults)
         let client = client()
         relaunched.clientFactory = { client }
         relaunched.drain()
-        // Restored as "interrupted, will retry"; wait for the resend's answer.
-        var state = SupervisorActionState.queued
-        for _ in 0..<200 {
-            if let s = relaunched.state(of: action.id), s.hubHasIt || s.isFinal { state = s; break }
-            try await Task.sleep(for: .milliseconds(20))
+        try await Task.sleep(for: .milliseconds(300))
+        for action in [card, chat] {
+            guard case .unconfirmed = relaunched.state(of: action.id) else {
+                return XCTFail("may have gone through: unconfirmed, not resent: \(String(describing: relaunched.state(of: action.id)))")
+            }
         }
-        XCTAssertTrue(state.hubHasIt, "resent with the same key; the hub answers with the first outcome")
-        let acts = Self.requests.filter { $0.url?.path == "/fleet/api/cards/fq_merge/act" }
-        XCTAssertEqual(acts.compactMap { Self.json($0)["idempotencyKey"] as? String }, [action.id], "only the replay-safe one went again")
-        guard case .unconfirmed = relaunched.state(of: unguarded.id) else {
-            return XCTFail("may have run: unconfirmed, not resent: \(String(describing: relaunched.state(of: unguarded.id)))")
-        }
+        XCTAssertTrue(Self.requests.isEmpty, "nothing resent on its own")
     }
 }

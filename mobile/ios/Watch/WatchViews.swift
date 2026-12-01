@@ -237,7 +237,6 @@ struct WatchConfirmView: View {
 /// goes to the Supervisor chat (the same conversation as typed text).
 struct WatchTalkView: View {
     @Environment(WatchStore.self) private var store
-    @State private var recordingId: String?
     @State private var holding = false
     @State private var typed = ""
     @State private var confirming: SupervisorDeviceAction?
@@ -257,9 +256,7 @@ struct WatchTalkView: View {
                                 holding = true
                                 let hold = store.beginHold()
                                 Task {
-                                    if let id = await store.startRecording(for: hold) {
-                                        recordingId = id
-                                    } else if holding {
+                                    if await store.startRecording(for: hold) == nil, holding {
                                         // Still holding: the microphone was refused.
                                         holding = false
                                         denied = true
@@ -275,14 +272,14 @@ struct WatchTalkView: View {
                     .accessibilityIdentifier("watch-hold-to-talk")
                 Text(holding ? "Release to stop" : "Hold to talk").font(.caption2)
                 if denied { Text("Allow the microphone for OpenAGI in Settings.").font(.caption2).foregroundStyle(.red) }
-                if let id = recordingId {
+                if let id = store.lastRecording {
                     switch store.transcripts[id] {
                     case .waiting?: ProgressView("Turning it into text on your iPhone…").font(.caption2)
                     case let .ready(text)?:
                         Text("“\(text)”").font(.footnote).accessibilityIdentifier("watch-transcript")
                         Button("Review and send") { confirming = store.prepared(chat(text)) }
                             .accessibilityIdentifier("watch-transcript-send")
-                        Button("Discard", role: .destructive) { store.discardTranscript(id); recordingId = nil }
+                        Button("Discard", role: .destructive) { store.discardTranscript(id) }
                     case let .failed(reason)?:
                         Text(reason).font(.caption2).foregroundStyle(.red)
                     default: EmptyView()

@@ -32,12 +32,9 @@ final class SupervisorActionCenter {
     // the time runs out the action stays queued and goes on the next contact.
     @ObservationIgnored private let sendTime = BackgroundTaskGuard(name: "supervisor-action-send")
     @ObservationIgnored private let retryTime = BackgroundTaskGuard(name: "supervisor-action-retry")
-    /// Per pairing: does that OpenAGI keep one card action per key? Learned
-    /// once from its capabilities and kept on disk.
-    @ObservationIgnored private var guardsByPairing: [String: Bool] = [:]
     @ObservationIgnored var clientFactory: () -> DaemonClient? = SupervisorActionCenter.storedPairing
     /// What sends once the app's client is released: the stored pairing, if
-    /// any (none after the owner disconnects).
+    /// it is another one (see `release`).
     @ObservationIgnored var fallbackFactory: () -> DaemonClient? = SupervisorActionCenter.storedPairing
     @ObservationIgnored private var appClient: DaemonClient?
 
@@ -53,35 +50,27 @@ final class SupervisorActionCenter {
     }
 
     /// The owner disconnected or left this pairing: nothing more goes out
-    /// through its client, even if the hub comes back into reach.
+    /// through it, even if the hub comes back into reach. Its credentials can
+    /// still be stored for a moment (disconnecting clears them after asking
+    /// the hub to revoke them), so the stored pairing is used only if it is
+    /// another one, until `use` makes a pairing the app's again.
     func release(_ client: DaemonClient) {
         guard appClient?.pairingID == client.pairingID else { return }
         appClient = nil
-        clientFactory = fallbackFactory
+        let released = client.pairingID
+        let fallback = fallbackFactory
+        clientFactory = { fallback().flatMap { $0.pairingID == released ? nil : $0 } }
         retryTask?.cancel()
         retryTask = nil
     }
 
-    /// The hub keeps a card action's idempotency key for 48 hours
-    /// (`src/fleet/act-idempotency.js`). After that a resend is no longer
-    /// recognized as the same action, so none goes out on its own (margin
-    /// for clock differences).
-    static let replayWindow: TimeInterval = 46 * 60 * 60
-
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         var restored = SupervisorActionOutbox.decode(defaults.data(forKey: "supervisor.actionOutbox.v1"))
-        let guards = defaults.dictionary(forKey: "supervisor.cardActGuards") as? [String: Bool] ?? [:]
-        // A send cut off by the app being killed goes again under its key, but
-        // only where that cannot run it twice: a chat message (the hub's queue
-        // keeps one per turn id) or a card action on an OpenAGI known to keep
-        // one per key. Otherwise it may have gone through: unconfirmed.
-        restored.recoverInterrupted { entry in
-            if case .chat = entry.action.kind { return true }
-            return entry.pairing.flatMap { guards[$0] } == true
-        }
+        // A send cut off by the app being killed may have reached OpenAGI:
+        // unconfirmed, never resent on its own (see `send`).
+        restored.recoverInterrupted { _ in false }
         self.outbox = restored
-        self.guardsByPairing = guards
     }
 
     /// Watch for the network coming back so queued actions go out.
@@ -132,8 +121,6 @@ final class SupervisorActionCenter {
     /// pairing (confirmed while unpaired) is bound to the current one now.
     func retry(_ id: String) {
         outbox.retry(id, pairing: clientFactory()?.pairingID)
-        // Its key may be past the hub's window by now: then not resent.
-        expireStaleReplays()
         save()
         if let entry = outbox.entry(id) { onChange?(entry.action, entry.state) }
         drain()
@@ -142,7 +129,6 @@ final class SupervisorActionCenter {
     /// Sends queued actions one at a time, oldest first, each only through
     /// the pairing it was confirmed for.
     func drain() {
-        expireStaleReplays()
         guard !draining, let client = clientFactory(), outbox.nextToSend(pairing: client.pairingID) != nil else { return }
         draining = true
         sendTime.begin(onExpire: {})
@@ -154,7 +140,6 @@ final class SupervisorActionCenter {
             // Rechecked before every send: if the owner disconnected or
             // switched pairings while one was in flight, the rest wait.
             while clientFactory()?.pairingID == client.pairingID {
-                expireStaleReplays()
                 guard let entry = outbox.nextToSend(pairing: client.pairingID) else { break }
                 outbox.markSending(entry.id)
                 save()
@@ -172,55 +157,31 @@ final class SupervisorActionCenter {
     private func send(_ action: SupervisorDeviceAction, keyRound: Int, client: DaemonClient) async -> SupervisorActionState {
         switch action.kind {
         case .card, .items:
-            let deduplicated = await cardActGuards(client)
-            return await client.actOnCard(action, keyRound: keyRound, deduplicated: deduplicated)
+            return await client.actOnCard(action, keyRound: keyRound)
         case let .chat(text):
             // The shared Supervisor conversation's queue: the same
             // conversation as typed text, and the action id as the turn id,
-            // so a resend is one message. The owner's Try again after the hub
-            // refused it (it ran nothing) is a new message: a new round, a new
-            // turn id. The same id would only get the same refusal back.
+            // so a relayed copy is one message. Like a card action, a send
+            // that may have reached it is never resent on its own (the queue
+            // forgets removals after a day or past its limit, so a late
+            // resend could run a message removed elsewhere). The owner's Try
+            // again after the hub refused it (it ran nothing) is a new
+            // message: a new round, a new turn id.
             do {
                 let reply = try await client.enqueueQueuedMessage(thread: .supervisor, text: text, requestId: Self.turnID(action.id, round: keyRound))
-                // A reply that does not name this message proves nothing: not
-                // settled, retried under the same turn id (the queue keeps one).
-                guard reply.acknowledged else {
-                    return SupervisorActionResult.transportFailure("OpenAGI's answer didn't confirm it got the message")
-                }
+                // A reply that does not name this message proves nothing.
+                guard reply.acknowledged else { return .unconfirmed(Self.chatMayHaveReachedText) }
                 return SupervisorActionResult.queued(duplicate: reply.duplicate, outcome: reply.outcome)
             } catch let refused as HubQueueRefused {
                 return .failed(refused.displayMessage, retryable: false)
             } catch {
-                return SupervisorActionResult.transportFailure(DaemonClient.connectionProblem(error))
+                if DaemonClient.neverSent(error) { return SupervisorActionResult.transportFailure(DaemonClient.connectionProblem(error)) }
+                return .unconfirmed(Self.chatMayHaveReachedText)
             }
         }
     }
 
-    /// Unknown (not read yet, hub unreachable) counts as no: then only a
-    /// failure that proves nothing was sent is retried automatically.
-    private func cardActGuards(_ client: DaemonClient) async -> Bool {
-        let pairing = client.pairingID
-        if let known = guardsByPairing[pairing] { return known }
-        guard let read = await client.cardActGuards() else { return false }
-        guardsByPairing[pairing] = read
-        defaults.set(guardsByPairing, forKey: "supervisor.cardActGuards")
-        return read
-    }
-
-    /// A card action first sent before the hub's key window: no resend on its
-    /// own (the hub would no longer know it). Chat turn ids stay in history.
-    private func expireStaleReplays() {
-        let before = outbox
-        outbox.expireReplays(window: Self.replayWindow) { entry in
-            if case .chat = entry.action.kind { return false }
-            return true
-        }
-        guard outbox != before else { return }
-        save()
-        for entry in outbox.entries where before.entry(entry.id)?.state != entry.state {
-            onChange?(entry.action, entry.state)
-        }
-    }
+    static let chatMayHaveReachedText = "It may have reached the Supervisor before the connection went. Not resent: check the Supervisor chat before sending it again."
 
     /// The hub's turn ids are `[A-Za-z0-9_-]{8,128}`. Round 0 is the action
     /// id itself; each later round (`keyRound`) is a different turn.
@@ -260,6 +221,11 @@ final class SupervisorActionCenter {
 enum SupervisorWatchCards {
     private static let excludedOps: Set<String> = ["open_chat", "review_items", "admin_merge", "archive_session", "open", "view"]
 
+    private static func isLocalOption(_ action: SupervisorCardAction) -> Bool {
+        let keys = [action.label, action.value ?? ""].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        return keys.contains { DecisionContract.localOptions.contains($0) }
+    }
+
     static func cards(from state: FleetState) -> [SupervisorWatchCard] {
         SupervisorFormat.resolvedCards(state).prefix(20).map(card)
     }
@@ -273,8 +239,12 @@ enum SupervisorWatchCards {
             }
         } else {
             let actions = [card.primaryAction, card.secondaryAction].compactMap { $0 } + card.extraActions
+            // "Answer question" and "Review plan" need the iPhone's own
+            // screens (a clarification to write, a plan to read): never a
+            // one-tap answer here.
             choices = actions
                 .filter { !excludedOps.contains($0.op.lowercased()) && !$0.label.localizedCaseInsensitiveContains("admin") }
+                .filter { !isLocalOption($0) }
                 .map { .init(label: $0.label, op: $0.op, value: $0.value, destructive: $0.destructive) }
         }
         // One of each exact label. Case counts: answers that differ only in
