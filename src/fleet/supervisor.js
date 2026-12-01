@@ -6,7 +6,7 @@
 // Needs-you questions are raised in every mode. The constructor has no side
 // effects; hosted-interface calls start() on listen and stop() on close.
 
-import { HandoffBlobStore, INLINE_TEXT_MAX, MAX_HANDOFF_FILES, MAX_OWNER_TEXT, isBlobId, longTextArtifact } from "./handoff-blobs.js";
+import { HandoffBlobStore, INLINE_TEXT_MAX, MAX_HANDOFF_FILES, MAX_HANDOFF_REFS, MAX_OWNER_TEXT, isBlobId, isLongTextRef, longTextArtifact } from "./handoff-blobs.js";
 import { composeItemsReply, withItemState, questionItemsFor, GROUP_OPTION_RE } from "./decision-items.js";
 import path from "node:path";
 import fs from "node:fs";
@@ -3083,7 +3083,10 @@ export class FleetSupervisor {
   prepareHandoffPayload(raw, files) {
     const refs = [];
     if (files !== undefined && files !== null) {
-      if (!Array.isArray(files) || files.length > MAX_HANDOFF_FILES) return { error: `Hand off at most ${MAX_HANDOFF_FILES} files at once; nothing was sent.` };
+      // The owner's files count against the limit; the file a long text
+      // already became (from the main) does not.
+      if (!Array.isArray(files) || files.length > MAX_HANDOFF_REFS
+        || files.filter((f) => !isLongTextRef(f)).length > MAX_HANDOFF_FILES) return { error: `Hand off at most ${MAX_HANDOFF_FILES} files at once; nothing was sent.` };
       for (const f of files) {
         if (!f || typeof f !== "object" || !isBlobId(f.id)) return { error: "A handed-off file reference is malformed; nothing was sent." };
         const meta = this.handoffBlobs.describe(f.id);

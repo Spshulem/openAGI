@@ -1068,6 +1068,11 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
   if (heldUntil) return blocked(`Provider ${thread.error.kind} until ${heldUntil}; Supervisor resumes after the reset`);
   const normalizedImages = normalizePaseoImages(images);
   const imagesHash = paseoImagesHash(normalizedImages);
+  // Which files ride with this text: a pending receipt for the same words
+  // with other files is a different handoff, never reconciled as this one.
+  const filesHash = Array.isArray(files) && files.length
+    ? createHash("sha256").update(files.map((f) => `${f?.id ?? ""}:${f?.name ?? ""}`).join("\n")).digest("hex").slice(0, 16)
+    : null;
   const blockedExclusion = ownerInitiated
     ? Boolean(thread?.archived || (thread?.excluded && !["closed", "history-unavailable"].includes(thread.excluded)))
     : Boolean(thread?.excluded);
@@ -1106,7 +1111,7 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
         // The same owner text was already dispatched to this chat and its
         // outcome is pending: a lost reply, not a lost message. Its own
         // receipt decides; it is never sent a second time.
-        if (ownerInitiated && previous.messageHash && previous.messageHash === base?.messageHash && (previous.imagesHash ?? null) === imagesHash) {
+        if (ownerInitiated && previous.messageHash && previous.messageHash === base?.messageHash && (previous.imagesHash ?? null) === imagesHash && (previous.filesHash ?? null) === filesHash) {
           if (priorCheck.confirmed || priorCheck.systemError) {
             writeJsonAtomic(file, { ...previous, pending: false });
             return { status: "sent", route: "paseo-send", actionId, reconciled: true, messageId: previous.clientMessageId ?? previous.messageId ?? null,
@@ -1163,7 +1168,7 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
           if (!ownerInitiated) return blocked("Previous Paseo turn confirmed; reassess the conversation before another send");
         }
       }
-      if (!statusCheckFor && !ownerInitiated && previous?.messageHash === base?.messageHash && previous?.activityAt === thread.meta.updatedAt) {
+      if (!statusCheckFor && !ownerInitiated && previous?.messageHash === base?.messageHash && (previous?.filesHash ?? null) === filesHash && previous?.activityAt === thread.meta.updatedAt) {
         return blocked("This nudge was already delivered for this chat revision");
       }
       await ref.refresh();
@@ -1183,8 +1188,11 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
       if (ownerInitiated && agent && !agent.archivedAt && agent.status !== "closed" && livePerms.length > 0) {
         // "tool": hold only behind a tool/permission prompt; a free-text
         // question card still takes the owner's prose as its answer.
+        // A handoff carrying files is never a question's answer: the answer
+        // path submits text only, so the files (or a long text's own file)
+        // would be lost. It waits behind the question like a tool prompt.
         const holds = holdOnPermission === true
-          || (holdOnPermission === "tool" && livePerms.some((p) => p && p.kind !== "question"));
+          || (holdOnPermission === "tool" && (livePerms.some((p) => p && p.kind !== "question") || Boolean(filesHash)));
         if (holds && ownerChoice == null) {
           return {
             status: "busy",
@@ -1297,6 +1305,7 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
         clientMessageId: messageId,
         messageHash: statusCheckFor ? shortHash(PASEO_STATUS_CHECK_TEXT) : base.messageHash,
         ...(imagesHash && !statusCheckFor ? { imagesHash } : {}),
+        ...(filesHash && !statusCheckFor ? { filesHash } : {}),
         activityAt: agent.updatedAt,
         sentAt: new Date().toISOString(),
         ...(cursor ? { cursor } : {}),

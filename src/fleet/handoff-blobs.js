@@ -10,6 +10,9 @@ import path from "node:path";
 
 export const MAX_HANDOFF_FILE_BYTES = 25 * 1024 * 1024;
 export const MAX_HANDOFF_FILES = 8;
+// What one handoff carries at most: the owner's files plus the file a long
+// text becomes (which is not one of the owner's eight).
+export const MAX_HANDOFF_REFS = MAX_HANDOFF_FILES + 1;
 // Raw bytes per chunk: base64 of this stays well under the 256 KB link
 // between the main and the fleet computer.
 export const MAX_HANDOFF_CHUNK_BYTES = 160 * 1024;
@@ -49,10 +52,11 @@ export function isBlobId(value) {
 }
 
 export class HandoffBlobStore {
-  constructor({ dir, now = () => Date.now() } = {}) {
+  constructor({ dir, now = () => Date.now(), maxBytes = MAX_STORE_BYTES } = {}) {
     if (!dir) throw new Error("HandoffBlobStore needs a directory.");
     this.dir = dir;
     this.now = now;
+    this.maxBytes = maxBytes;
     this.blobDir = path.join(dir, "blobs");
     this.partDir = path.join(dir, "partial");
     this.uploadDir = path.join(dir, "uploads");
@@ -82,9 +86,14 @@ export class HandoffBlobStore {
     if (chunk.length > MAX_HANDOFF_CHUNK_BYTES) throw new Error(`Send chunks of at most ${MAX_HANDOFF_CHUNK_BYTES} bytes.`);
     if (at + chunk.length > total) throw new Error("Chunk runs past the declared file size.");
     this._ensure();
-    if (at === 0 && !this.has(sha256) && this.usedBytes() + total > MAX_STORE_BYTES) {
-      this.prune();
-      if (this.usedBytes() + total > MAX_STORE_BYTES) throw new Error("The fleet computer's handoff store is full (1 GB of files from the last two weeks); nothing was kept. Try again later or send a smaller file.");
+    // A new upload reserves its whole declared size before its first byte,
+    // so uploads in flight together can never pass the store's ceiling.
+    const reservation = path.join(this.partDir, `${sha256}.size`);
+    if (!this.has(sha256) && !fs.existsSync(reservation)) {
+      this._reserve(total);
+      fs.writeFileSync(reservation, String(total), { mode: 0o600 });
+    } else if (fs.existsSync(reservation) && Number(fs.readFileSync(reservation, "utf8")) !== total) {
+      throw new Error("This file's declared size changed mid-upload; restart the upload.");
     }
     if (this.has(sha256)) {
       return { status: "complete", id: sha256, received: total, ...this.describe(sha256) };
@@ -114,10 +123,13 @@ export class HandoffBlobStore {
     const actual = sha256Hex(bytes);
     if (actual !== sha256) {
       fs.rmSync(part, { force: true });
+      fs.rmSync(reservation, { force: true });
       throw new Error("The received bytes do not match the declared sha256; nothing was kept. Upload the file again.");
     }
-    this._commit(sha256, bytes, { name: fileName, mimeType: cleanMimeType(mimeType) });
+    // The reservation becomes the blob itself: release it as the blob lands.
     fs.rmSync(part, { force: true });
+    fs.rmSync(reservation, { force: true });
+    this._commit(sha256, bytes, { name: fileName, mimeType: cleanMimeType(mimeType) });
     return { status: "complete", id: sha256, received: total, ...this.describe(sha256) };
   }
 
@@ -128,7 +140,11 @@ export class HandoffBlobStore {
     if (buf.length > MAX_HANDOFF_FILE_BYTES) throw new Error("Too large to hand off.");
     const id = sha256Hex(buf);
     this._ensure();
-    if (!this.has(id)) this._commit(id, buf, { name: cleanHandoffFileName(name), mimeType: cleanMimeType(mimeType) });
+    if (!this.has(id)) {
+      const meta = { name: cleanHandoffFileName(name), mimeType: cleanMimeType(mimeType) };
+      this._reserve(buf.length);
+      this._commit(id, buf, meta);
+    }
     return { id, ...this.describe(id) };
   }
 
@@ -142,14 +158,30 @@ export class HandoffBlobStore {
     this.prune();
   }
 
+  // Stored blobs plus the full declared size of every upload in flight (a
+  // partial file counts at its reserved size, not at what has arrived).
   usedBytes() {
     let sum = 0;
-    for (const d of [this.blobDir, this.partDir]) {
-      let names = [];
-      try { names = fs.readdirSync(d); } catch { continue; }
-      for (const n of names) { try { sum += fs.statSync(path.join(d, n)).size; } catch { /* gone */ } }
+    let names = [];
+    try { names = fs.readdirSync(this.blobDir); } catch { names = []; }
+    for (const n of names) { if (!n.endsWith(".json")) { try { sum += fs.statSync(path.join(this.blobDir, n)).size; } catch { /* gone */ } } }
+    try { names = fs.readdirSync(this.partDir); } catch { names = []; }
+    for (const n of names) {
+      if (!n.endsWith(".size")) continue;
+      const declared = Number(fs.readFileSync(path.join(this.partDir, n), "utf8"));
+      if (Number.isFinite(declared) && declared > 0) sum += declared;
     }
     return sum;
+  }
+
+  // Room for `bytes` more, after dropping expired files; refused, never
+  // evicting anything still in use.
+  _reserve(bytes) {
+    if (this.usedBytes() + bytes <= this.maxBytes) return;
+    this.prune();
+    if (this.usedBytes() + bytes > this.maxBytes) {
+      throw new Error("The fleet computer's handoff store is full (1 GB of files from the last two weeks); nothing was kept. Try again later or send a smaller file.");
+    }
   }
 
   has(id) {
@@ -206,6 +238,13 @@ export class HandoffBlobStore {
 // as a Markdown file, byte for byte, and the message says exactly that.
 export function longTextFileName(bytes) {
   return `owner-message-${sha256Hex(bytes).slice(0, 12)}.md`;
+}
+
+// The file a long owner text became: its name is derived from its own bytes,
+// so it cannot be confused with a file the owner picked.
+export function isLongTextRef(ref) {
+  const m = /^owner-message-([0-9a-f]{12})\.md$/.exec(String(ref?.name ?? ""));
+  return Boolean(m && isBlobId(ref?.id) && ref.id.startsWith(m[1]));
 }
 
 export function longTextPointer(text, id) {

@@ -12,7 +12,7 @@ import { CatchUpCursor, buildCatchUp, catchUpActionsFrom, catchUpOutcomesFrom } 
 const CATCH_UP_OUTCOME_WINDOW = 60;
 const CATCH_UP_ACTION_WINDOW = 50;
 import { ActIdempotency, ActIdempotencyError, IDEMPOTENCY_KEY, actFingerprint, staleReason, withCardRevisions } from "./act-idempotency.js";
-import { MAX_HANDOFF_FILES, MAX_OWNER_TEXT, isBlobId } from "./handoff-blobs.js";
+import { MAX_HANDOFF_FILES, MAX_HANDOFF_REFS, MAX_OWNER_TEXT, isBlobId, isLongTextRef } from "./handoff-blobs.js";
 
 const ANSWER_ITEM_MAX = 1200;
 const PREFIX = "/fleet/api/";
@@ -1025,7 +1025,8 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         // sha256: sent with the words as one handoff.
         let files = null;
         if (body?.files !== undefined && body?.files !== null) {
-          if (!Array.isArray(body.files) || body.files.length > MAX_HANDOFF_FILES
+          if (!Array.isArray(body.files) || body.files.length > MAX_HANDOFF_REFS
+            || body.files.filter((f) => !isLongTextRef(f)).length > MAX_HANDOFF_FILES
             || body.files.some((f) => !f || typeof f !== "object" || !isBlobId(f.id) || (f.name !== undefined && (typeof f.name !== "string" || f.name.length > 160)))) {
             return fail(400, `files must be up to ${MAX_HANDOFF_FILES} { id: sha256, name } references from handoff-files.`);
           }

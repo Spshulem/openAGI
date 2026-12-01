@@ -1939,9 +1939,13 @@ export class FleetStore {
     const nextImgSig = imageSig(normalizedImages);
     // Handed-off files travel as references (sha256 + name); the same words
     // with different files are a different message.
+    // Never cut a handoff's files: a list longer than a handoff carries (the
+    // owner's eight plus a long text's own file) is refused whole.
+    if (Array.isArray(files) && files.length > 9) return null;
     const normalizedFiles = Array.isArray(files) && files.length
-      ? files.slice(0, 8).map((f) => ({ id: String(f?.id ?? ""), name: String(f?.name ?? "").slice(0, 160) })).filter((f) => /^[0-9a-f]{64}$/.test(f.id))
+      ? files.map((f) => ({ id: String(f?.id ?? ""), name: String(f?.name ?? "").slice(0, 160) }))
       : null;
+    if (normalizedFiles && normalizedFiles.some((f) => !/^[0-9a-f]{64}$/.test(f.id))) return null;
     const fileSig = (list) => (Array.isArray(list) && list.length ? list.map((f) => `${f.id}:${f.name}`).join("|") : "");
     const nextFileSig = fileSig(normalizedFiles);
     const existing = this.state.queuedOwnerMessages.find(

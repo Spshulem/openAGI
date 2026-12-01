@@ -223,16 +223,19 @@ test("a busy session holds words and files together, then sends them once", asyn
 // Paseo delivery: the file goes to the chat's own host, is checked, and the
 // one message names it. Retrying reuses the upload; a host that cannot take
 // files, or takes them wrong, gets nothing at all.
-function paseoSetup(t, { uploadFile } = {}) {
+function paseoSetup(t, { uploadFile, agent: agentExtra = {} } = {}) {
   const dir = tmp(t, "paseo-files-");
   const blobs = new HandoffBlobStore({ dir: path.join(dir, "blobs") });
-  const initial = { id: "chat", status: "idle", updatedAt: "2026-11-30T00:00:00Z", cwd: "/home/dev/repos/site", workspaceId: "workspace" };
+  const initial = { id: "chat", status: "idle", updatedAt: "2026-11-30T00:00:00Z", cwd: "/home/dev/repos/site", workspaceId: "workspace", ...agentExtra };
   const sent = [];
   const uploads = [];
+  const responded = [];
+  let confirmed = true;
   const ref = {
     refresh: async () => {}, current: () => initial,
     send: async (text, options) => { sent.push({ text, options }); },
-    timeline: { refetch: async () => ({ agent: initial, entries: sent.length ? [{ item: { type: "user_message", messageId: sent.at(-1).options.messageId }, turnId: "turn-1", timestamp: initial.updatedAt, seqEnd: 1 }, { item: { type: "assistant_message", text: "reading" }, turnId: "turn-1", seqStart: 2 }] : [] }) }
+    respondPermission: async (...args) => { responded.push(args); },
+    timeline: { refetch: async () => ({ agent: initial, entries: confirmed && sent.length ? [{ item: { type: "user_message", messageId: sent.at(-1).options.messageId }, turnId: "turn-1", timestamp: initial.updatedAt, seqEnd: 1 }, { item: { type: "assistant_message", text: "reading" }, turnId: "turn-1", seqStart: 2 }] : [] }) }
   };
   const client = {
     connect: async () => {}, close: async () => {},
@@ -246,7 +249,7 @@ function paseoSetup(t, { uploadFile } = {}) {
     })
   };
   const args = { config: { paseo: { enabled: true } }, thread: paseoThread(initial, "host"), text: "Use the attached plan.", store: { dir }, actionId: "action", base: { messageHash: "hash", playbook: "owner-message" }, factory: () => client, blobs };
-  return { args, sent, uploads, blobs, dir };
+  return { args, sent, uploads, blobs, dir, responded, setConfirmed: (v) => { confirmed = v; } };
 }
 
 test("Paseo delivery uploads the file to the chat's host, verifies it, and names it in the one message", async (t) => {
@@ -320,4 +323,79 @@ test("from the main: a long brief crosses the link in bounded chunks and arrives
   assert.equal(delivered.length, 1);
   assert.match(delivered[0].message, /attached as a file instead of being split or shortened/);
   assert.equal(supervisor.handoffBlobs.read(delivered[0].files[0].id).bytes.toString("utf8"), brief);
+});
+
+// Codex review of #418 (head ed169bd6): four ways a handoff could lose or
+// misattribute files.
+
+test("a pending receipt for the same words never absorbs a handoff with different files", async (t) => {
+  const f = paseoSetup(t);
+  const a = f.blobs.putBytes(Buffer.from("first attachment"), { name: "a.md", mimeType: "text/markdown" });
+  const b = f.blobs.putBytes(Buffer.from("second attachment"), { name: "b.md", mimeType: "text/markdown" });
+  // The first handoff went out but its turn was never confirmed: pending.
+  f.setConfirmed(false);
+  const first = await deliverPaseo({ ...f.args, files: [{ id: a.id, name: "a.md" }] });
+  assert.equal(first.status, "blocked");
+  assert.equal(f.sent.length, 1);
+  // Same words, a different file: not "the earlier send", so it is not
+  // reported as delivered without uploading or sending anything.
+  f.setConfirmed(true);
+  const second = await deliverPaseo({ ...f.args, actionId: "action-b", files: [{ id: b.id, name: "b.md" }] });
+  assert.notEqual(second.reconciled, true);
+  assert.ok(f.uploads.some((u) => u.fileName === "b.md"), "the new file was uploaded");
+  assert.equal(f.sent.length, 2);
+  assert.match(f.sent[1].text, /b\.md/);
+});
+
+test("eight selected files plus a long text keep all nine references through a busy queue", async (t) => {
+  const { supervisor, delivered } = fixture(t);
+  const key = paseoChat(supervisor, "paseo:host.eight", { agentStatus: "running" });
+  const picked = Array.from({ length: 8 }, (_, i) => supervisor.handoffBlobs.putBytes(Buffer.from(`file ${i}`), { name: `f${i}.txt`, mimeType: "text/plain" }));
+  const refs = picked.map((b, i) => ({ id: b.id, name: `f${i}.txt` }));
+  const result = await supervisor.sendOwnerMessage(key, syntheticBrief(200), { files: refs });
+  assert.equal(result.delivery.status, "queued");
+  const queued = supervisor.store.queuedOwnerMessages(key)[0];
+  assert.equal(queued.files.length, 9);
+  assert.match(queued.files[0].name, /^owner-message-/);
+  assert.deepEqual(queued.files.slice(1), refs, "every selected file, in order");
+  // Nine of the owner's own files is still too many, and says so.
+  const ninth = supervisor.handoffBlobs.putBytes(Buffer.from("file 8"), { name: "f8.txt", mimeType: "text/plain" });
+  const tooMany = await supervisor.sendOwnerMessage(key, "x", { files: [...refs, { id: ninth.id, name: "f8.txt" }] });
+  assert.equal(tooMany.delivery.status, "blocked");
+  assert.match(tooMany.delivery.detail, /at most 8 files/);
+  assert.equal(delivered.length, 0);
+});
+
+test("the store ceiling holds across uploads in flight together and for long texts", (t) => {
+  const store = new HandoffBlobStore({ dir: tmp(t, "blobs-cap-"), maxBytes: 1_000_000 });
+  const declare = (seed, size) => {
+    const bytes = Buffer.alloc(size, seed);
+    return { bytes, sha256: sha256Hex(bytes) };
+  };
+  const one = declare(1, 600_000);
+  const two = declare(2, 600_000);
+  const chunk = (d, offset) => ({ sha256: d.sha256, name: `f${d.bytes[0]}.bin`, size: d.bytes.length, offset, data: d.bytes.subarray(offset, offset + MAX_HANDOFF_CHUNK_BYTES).toString("base64") });
+  assert.equal(store.putChunk(chunk(one, 0)).status, "partial");
+  // The second upload reserves its full size up front: refused before a byte.
+  assert.throws(() => store.putChunk(chunk(two, 0)), /store is full/);
+  // A long owner text goes through the same ceiling.
+  assert.throws(() => store.putBytes(Buffer.alloc(500_000, 3), { name: "owner-message-x.md", mimeType: "text/markdown" }), /store is full/);
+  // The first upload still completes.
+  let offset = MAX_HANDOFF_CHUNK_BYTES;
+  let res;
+  while (offset < one.bytes.length) { res = store.putChunk(chunk(one, offset)); offset = res.received ?? one.bytes.length; }
+  assert.equal(res.status, "complete");
+  assert.ok(store.usedBytes() <= 1_000_000);
+});
+
+test("a handoff with files waits behind a pending question instead of answering it", async (t) => {
+  const f = paseoSetup(t, { agent: { pendingPermissions: [{ id: "question-1", kind: "question", input: { questions: [{ question: "Which directory?", options: [] }] } }] } });
+  const blob = f.blobs.putBytes(Buffer.from("the brief"), { name: "brief.md", mimeType: "text/markdown" });
+  const thread = { ...f.args.thread, meta: { ...f.args.thread.meta, pendingCard: { requestId: "question-1", items: [{ freeText: true, question: "Which directory?" }] } } };
+  const result = await deliverPaseo({ ...f.args, thread, holdOnPermission: "tool", files: [{ id: blob.id, name: "brief.md" }] });
+  assert.equal(result.status, "busy");
+  assert.equal(result.permissionRequired, true);
+  assert.equal(f.responded.length, 0, "the question is not answered with a pointer");
+  assert.equal(f.uploads.length, 0);
+  assert.equal(f.sent.length, 0);
 });
