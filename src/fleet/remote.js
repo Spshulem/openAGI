@@ -16,7 +16,7 @@ import { buildActiveSummary, buildCatchUpSummary, buildSupervisorCard, buildSupe
 import { batchActCards, normalizeBatchCardsInput } from './coordinator.js';
 import { isSuppressedByQuietCadence, normalizePreferences } from './preferences.js';
 import { rankCombinedSearchResults, searchFleet } from './search.js';
-import { ageFreshness } from './freshness.js';
+import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
 
 const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|screen|click|feedback|diagnose|search|workspaces|hierarchy|portfolio|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|preferences|route|tasks\/claim|sessions\/start|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
@@ -342,6 +342,19 @@ export class RemoteFleetSupervisor {
     if (state.freshness) {
       const unreachable = this.questionsAuthoritative === false || /unreach|offline|not connected|timed out|waiting for the fleet computer/i.test(String(state.lastError ?? '')) ? state.lastError : null;
       state.freshness = ageFreshness(state.freshness, { now: Date.now(), unreachable });
+      // The re-aged view also governs the cards: a merge card mirrored from
+      // evidence that has since gone stale is not "ready now".
+      const evidence = prEvidence(state.freshness);
+      if (evidence && Array.isArray(state.cards)) {
+        let marked = false;
+        state.cards = state.cards.map((card) => {
+          if (card?.readyLive === false) return card;
+          const next = markCardEvidence(card, { ...evidence, asOf: card?.evidence?.asOf ?? evidence.asOf });
+          if (next !== card) marked = true;
+          return next;
+        });
+        if (marked) state.catchUpSummary = buildCatchUpSummary(state.cards, state.activeSummary ?? null);
+      }
     }
     this.applyAnswerNotes(state);
     state.questionsAuthoritative = this.questionsAuthoritative;

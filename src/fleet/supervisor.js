@@ -4014,6 +4014,7 @@ export class FleetSupervisor {
         }
       });
       agentReviewed = verdict.agentReviewed === true;
+      if (agentReviewed) this.usage.model("proactive", { calls: 1, items: 1, model: this.runtime?.agentHost?.modelProvider?.model ?? null });
       if (!verdict.send) {
         const isDeferred = Boolean(verdict.deferred === true || verdict.reason === "hub_cooldown" || verdict.reason === "persist_failed");
         if (dedupeKey && !isDeferred) this.store.recordSupervisorChatNotice(dedupeKey, `suppressed: ${verdict.reason}`);
@@ -6263,6 +6264,15 @@ export class FleetSupervisor {
     for (const source of asked) {
       if (sourceErrors[source]) health.error(source, { detail: sourceErrors[source], nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
       else health.ok(source, { at });
+    }
+    // A source this configuration no longer reads (storage off, Paseo-only,
+    // GitHub skipped, Paseo off) leaves the list: a deliberate change is
+    // not a stale source.
+    const scanned = new Set(asked);
+    for (const key of health.keys()) {
+      const scanSource = ["codex", "claude", "conductor", "antigravity", "paseo", "bb3", "lb", "storage"].includes(key);
+      if ((scanSource && !scanned.has(key)) || (key === "github" && this.skip.github)
+          || (key.startsWith("paseo-host:") && !this.config.paseo?.enabled)) health.forget(key);
     }
     // A Paseo host the scan could not reach: offline, its chats kept as last read.
     const offline = new Map();

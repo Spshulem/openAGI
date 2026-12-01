@@ -559,3 +559,51 @@ test("a merge's recorded time is GitHub's, never the time the card was acted on"
   // A merge card for either PR is still refused.
   assert.equal(supervisor.store.upsertQuestion({ dedupeKey: "ready:x", kind: "ready", prRef: REF, title: "ready", options: ["merge"] }).suppressed, true);
 });
+
+test("the main's mirror: once the fleet computer's evidence goes stale, its merge cards and catch-up line stop saying ready", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-mirror-age-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const at = new Date(Date.now() - 2 * 60 * MIN).toISOString();
+  const freshness = buildFreshness({ github: { status: "live", lastSuccessAt: at, lastAttemptAt: at }, codex: { status: "live", lastSuccessAt: at, lastAttemptAt: at } },
+    { now: Date.parse(at), lastTickAt: at, scanIntervalMs: MIN });
+  assert.equal(freshness.status, "live", "live when the fleet computer answered");
+  const card = { id: "question:fq_1", questionId: "fq_1", kind: "merge_ready", kindLabel: "PR Ready", prRef: REF, title: "app #7 ready" };
+  const runtime = {
+    nodeCapabilities: { dispatch: async () => ({ state: { questions: [], cards: [card], actions: [], snapshot: null, freshness, lastTickAt: at, catchUpSummary: "1 PR ready to merge." }, response: { status: 200, body: {} } }) },
+    events: { emit: () => {} }
+  };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "fleet-1", dataDir: dir });
+  await remote.request("GET", "/fleet/api/state");
+  const state = remote.getState();
+  assert.equal(state.freshness.status, "stale");
+  assert.equal(state.cards[0].readyLive, false);
+  assert.notEqual(state.cards[0].kindLabel, "PR Ready");
+  assert.doesNotMatch(state.catchUpSummary, /ready to merge/);
+});
+
+test("a source this configuration no longer reads leaves the freshness list", async (t) => {
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW });
+  supervisor.noteSourceHealth({ paseoOnly: false, storageOn: true, sourceErrors: {}, unknownPrefixes: [], at: NOW });
+  assert.ok(supervisor.store.sourceHealthState().storage, "storage was read");
+  // Restarted with storage off and Paseo-only.
+  supervisor.config.paseo = { enabled: true, only: true };
+  supervisor.noteSourceHealth({ paseoOnly: true, storageOn: false, sourceErrors: {}, unknownPrefixes: [], at: NOW + MIN });
+  const ids = Object.keys(supervisor.store.sourceHealthState());
+  for (const gone of ["storage", "codex", "claude", "conductor", "antigravity", "bb3", "lb"]) assert.equal(ids.includes(gone), false, gone);
+  assert.ok(ids.includes("paseo"));
+  // Hours later nothing reads stale on account of the removed sources.
+  const fresh = buildFreshness(supervisor.store.sourceHealthState(), { now: NOW + MIN, lastTickAt: new Date(NOW + MIN).toISOString(), scanIntervalMs: MIN });
+  assert.equal(fresh.banner, null);
+});
+
+test("a proactive review through the hosted hub guard is metered as model spend", async (t) => {
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW });
+  let evaluated = 0;
+  supervisor.runtime = {
+    hubProactiveGuard: { evaluate: async () => { evaluated += 1; return { send: false, agentReviewed: true, reason: "suppressed_by_agent" }; } }
+  };
+  const result = await supervisor.postSupervisorChatUpdate("Two PRs merged overnight.", { proactive: true, metadata: { kind: "proactive_supervisor_delta" } });
+  assert.equal(evaluated, 1, "the hub guard ran");
+  assert.equal(result.posted, false);
+  assert.equal(supervisor.usage.summary().today.models.proactive.calls, 1);
+});
