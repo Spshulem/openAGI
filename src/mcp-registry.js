@@ -9,6 +9,7 @@ import { assertSafePublicUrl } from "./url-guard.js";
 import { safeJoinOrNull, LABEL_SEGMENT } from "./path-guard.js";
 import { migrateCatalogRegistration } from "./mcp-catalog.js";
 import { isMobileProfile } from "./mobile-profile.js";
+import { boundedError, unavailableCallMessage } from "./mcp-diagnosis.js";
 
 // Whitelist of executables permitted as the `command` for stdio MCP servers.
 // Anything not in this set is rejected at registerServer().
@@ -231,6 +232,76 @@ export class McpRegistry {
     // skips writing (the file is the source of truth, not the destination).
     this.configPath = options.configPath ?? null;
     this._suppressPersist = false;
+    // Which runtime this registry belongs to (standalone, main, or a node
+    // paired to a main). hosted-interface supplies it; diagnostics use it to
+    // say where a connection lives. Never contains credentials.
+    this._hostContext = typeof options.hostContext === "function" ? options.hostContext : null;
+  }
+
+  setHostContext(fn) {
+    this._hostContext = typeof fn === "function" ? fn : null;
+  }
+
+  hostContext() {
+    try {
+      const value = this._hostContext?.();
+      if (value && typeof value === "object" && typeof value.role === "string") return value;
+    } catch { /* fall through */ }
+    return { role: "standalone" };
+  }
+
+  /// The registered name a caller meant. Exact wins; otherwise one unique
+  /// case-insensitive or sanitized match ("Rize" → "rize",
+  /// "buildbetter_staging" → "buildbetter staging"). Ambiguous → null.
+  resolveServerName(input) {
+    const raw = typeof input === "string" ? input.trim() : "";
+    if (!raw) return null;
+    if (this.servers.has(raw)) return raw;
+    const lower = raw.toLowerCase();
+    const seg = mcpSeg(raw).toLowerCase();
+    const matches = [...this.servers.keys()].filter((name) => (
+      name.toLowerCase() === lower || mcpSeg(name).toLowerCase() === seg
+    ));
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  /// The server's own tool name for what the caller passed: the raw name, or
+  /// the registered function name (mcp_<server>_<tool>) the model sees.
+  resolveToolName(serverName, input) {
+    const raw = typeof input === "string" ? input.trim() : "";
+    const tools = (this.clients.get(serverName)?.tools ?? []).map((tool) => tool?.name).filter(Boolean);
+    if (!raw || tools.includes(raw)) return raw;
+    const lower = raw.toLowerCase();
+    const prefix = mcpToolPrefix(serverName).toLowerCase();
+    const bare = lower.startsWith(prefix) ? lower.slice(prefix.length) : lower;
+    const matches = tools.filter((name) => name.toLowerCase() === bare || mcpSeg(name).toLowerCase() === mcpSeg(bare).toLowerCase());
+    return matches.length === 1 ? matches[0] : raw;
+  }
+
+  /// Read-only state of one server on this runtime, for diagnostics. Names,
+  /// states, endpoint host and the dashboard's error text only.
+  describeServer(input) {
+    const name = this.resolveServerName(input);
+    if (!name) return { name: typeof input === "string" ? input.trim() : null, registered: false };
+    const server = this.servers.get(name);
+    const client = this.clients.get(name);
+    const tools = client?.tools ?? server.tools ?? [];
+    let endpointHost = null;
+    try { endpointHost = server.url ? new URL(server.url).host : null; } catch { endpointHost = null; }
+    return {
+      name,
+      registered: true,
+      enabled: server.enabled !== false,
+      transport: server.transport,
+      auth: server.auth,
+      endpointHost,
+      connected: Boolean(client?.connected),
+      connecting: this.isConnecting(name),
+      authenticated: server.auth === "oauth" ? this.hasOAuthToken(name) : null,
+      toolCount: tools.length,
+      toolNames: tools.map((tool) => tool?.name ?? tool).filter((value) => typeof value === "string"),
+      lastError: boundedError(client?.lastError)
+    };
   }
 
   /// Allow runtime to whitelist a new env-var name (e.g. when a wizard
@@ -683,10 +754,38 @@ export class McpRegistry {
     }
   }
 
+  /// Call one tool. A server that isn't connected gets one SILENT reconnect
+  /// (saved login only). A chat tool call never starts a browser OAuth: on a
+  /// main reached from a phone that flow can't finish, and it used to block
+  /// the call until the callback timed out. Interactive authorization stays
+  /// an explicit connect (dashboard Connect or connect_mcp_server).
   async callTool(serverName, toolName, args) {
-    const client = this.clients.get(serverName);
-    if (!client) throw new Error(`MCP server ${serverName} is not connected. Call /mcp/connect first.`);
-    return client.callTool(toolName, args);
+    const name = this.resolveServerName(serverName) ?? serverName;
+    let client = this.clients.get(name);
+    if (!client?.connected) {
+      const status = this.describeServer(name);
+      if (!status.registered) {
+        throw mcpUnavailable(unavailableCallMessage({ status: { ...status, name: serverName }, host: this.hostContext() }), "MCP_SERVER_NOT_REGISTERED");
+      }
+      // A silent reconnect already in flight (boot, or a concurrent call) is
+      // shared: connect() coalesces silent callers. Only an interactive
+      // attempt is refused, because it may be waiting minutes on a browser
+      // authorization that never finishes from this device.
+      const inflight = this.connecting.get(name);
+      if (inflight && !inflight.silent) {
+        throw mcpUnavailable(`MCP server "${name}" is still connecting on ${this.hostContext().role === "node" ? "this computer" : "this runtime"}; try again when it finishes.`, "MCP_CONNECTING");
+      }
+      try {
+        await this.connect(name, { silent: true });
+      } catch (error) {
+        const after = this.describeServer(name);
+        const code = after.auth === "oauth" && after.authenticated === false ? "MCP_NOT_AUTHORIZED" : "MCP_NOT_CONNECTED";
+        throw mcpUnavailable(unavailableCallMessage({ status: after, host: this.hostContext(), error }), code);
+      }
+      client = this.clients.get(name);
+      if (!client) throw mcpUnavailable(`MCP server "${name}" is not connected.`, "MCP_NOT_CONNECTED");
+    }
+    return client.callTool(this.resolveToolName(name, toolName), args);
   }
 
   exposeAsTools(serverName) {
@@ -707,11 +806,19 @@ export class McpRegistry {
           properties: {},
           additionalProperties: true
         },
-        handler: (args) => client.callTool(tool.name, args ?? {}),
+        // Through callTool so a dropped connection reconnects silently
+        // instead of opening a browser from inside a chat turn.
+        handler: (args) => this.callTool(serverName, tool.name, args ?? {}),
         metadata: { server: serverName, originalName: tool.name }
       });
     }
   }
+}
+
+function mcpUnavailable(message, code) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
 }
 
 // Resolve "${ENV_VAR}" placeholders so config can reference secrets without
