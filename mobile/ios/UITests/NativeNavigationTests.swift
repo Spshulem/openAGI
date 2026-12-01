@@ -298,7 +298,7 @@ final class NativeNavigationTests: XCTestCase {
         readConversation.tap()
         // One title: the workspace (it was "Conversation" over a repeated name).
         XCTAssertTrue(app.navigationBars["Demo workspace"].waitForExistence(timeout: 5))
-        XCTAssertTrue(element(app, "conversation-reply-recipient").exists, "The reply field says it goes to the agent")
+        XCTAssertTrue(app.staticTexts["To agent"].waitForExistence(timeout: 5), "The reply field says it goes to the agent")
         XCTAssertTrue(app.staticTexts["Show the earlier synthetic request."].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["Here is the earlier synthetic explanation."].exists)
         capture("native-thread-conversation", app: app)
@@ -353,6 +353,15 @@ final class NativeNavigationTests: XCTestCase {
         capture("deck-swiped-left", app: app)
         deck.swipeRight()
         XCTAssertTrue(position(1).waitForExistence(timeout: 5), "Swiping right must show the previous card")
+
+        // A swipe that starts inside the card's scrolling body (it holds more
+        // than three lines) must move the card too, not just scroll the text.
+        let body = deck.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.55))
+        body.press(forDuration: 0.05, thenDragTo: deck.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.55)))
+        XCTAssertTrue(position(2).waitForExistence(timeout: 5), "A swipe on the card body must show the next card")
+        deck.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.55))
+            .press(forDuration: 0.05, thenDragTo: deck.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.55)))
+        XCTAssertTrue(position(1).waitForExistence(timeout: 5), "A swipe right on the card body must show the previous card")
 
         let next = app.buttons["Next decision"].firstMatch
         let previous = app.buttons["Previous decision"].firstMatch

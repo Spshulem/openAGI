@@ -2508,7 +2508,12 @@ private struct SupervisorCardDeckView: View {
                 .strokeBorder(Theme.edge.opacity(0.6), lineWidth: 1)
         )
         .contentShape(Rectangle())
-        .gesture(
+        // The card's body is a vertical ScrollView, and once it holds more
+        // than three lines it scrolls and claims a drag that starts inside
+        // it: an exclusive .gesture then never saw the swipe. Recognize the
+        // swipe alongside the scroll view; the guard below still ignores
+        // mostly vertical drags, so scrolling is unaffected.
+        .simultaneousGesture(
             DragGesture(minimumDistance: 24, coordinateSpace: .local)
                 .onEnded { value in
                     guard cards.count > 1, abs(value.translation.width) > abs(value.translation.height) * 1.2 else { return }
