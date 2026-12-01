@@ -394,7 +394,18 @@ export class ToolRegistry {
       && prefFields && typeof prefFields === "object"
       && Object.keys(prefFields).length > 0
       && Object.keys(prefFields).every((k) => SAFE_PREFERENCE_BOOKKEEPING_KEYS.has(k));
-    const isAutonomyPreferenceMutation = tool.name === "fleet_preferences" && !isSafePreferenceBookkeeping;
+    const isPreferenceCardOp = (item) => {
+      const op = String(item?.op ?? "").trim().toLowerCase();
+      const cardId = String(item?.cardId ?? "").trim().toLowerCase();
+      return op === "preference" || op === "veto" || (cardId.startsWith("pref:") && op !== "defer" && op !== "dismiss");
+    };
+    const isPreferenceCardMutation = (tool.name === "fleet_act_card" && isPreferenceCardOp(args))
+      || (tool.name === "fleet_batch_cards" && (
+        isPreferenceCardOp(args)
+        || (Array.isArray(args?.pinnedTargets) && args.pinnedTargets.some(isPreferenceCardOp))
+      ));
+    const isAutonomyPreferenceMutation = (tool.name === "fleet_preferences" && !isSafePreferenceBookkeeping)
+      || isPreferenceCardMutation;
     const isSafeActiveWorkBookkeeping = tool.name === "fleet_act_active_work"
       && SAFE_ACTIVE_WORK_BOOKKEEPING_OPS.has(String(args?.op ?? "").trim().toLowerCase());
     const isNonDestructiveOwnerBookkeeping = isOwnerNonVoiceSupervisor && !categoryAlwaysAsk && (

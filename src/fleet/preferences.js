@@ -119,6 +119,14 @@ const TOOL_TO_AUTO_APPROVE_CATEGORY = Object.freeze(
 export function autoApproveCategoryForTool(toolName, args = null) {
   if (typeof toolName !== "string" || !toolName) return null;
   if (isHardRedLineAction(toolName, args)) return null;
+  if (toolName === "fleet_dispatch_goal") {
+    const pinnedAction = String(args?.pinnedAction ?? "").trim().toLowerCase();
+    const mode = String(args?.mode ?? "").trim().toLowerCase();
+    if (pinnedAction === "start_new" || (!pinnedAction && mode === "force_new")) {
+      return "session_launch";
+    }
+    return "session_messaging";
+  }
   return Object.hasOwn(TOOL_TO_AUTO_APPROVE_CATEGORY, toolName)
     ? TOOL_TO_AUTO_APPROVE_CATEGORY[toolName]
     : null;

@@ -367,6 +367,9 @@ test("autoApproveCategories enforces bounded categories, records category in act
     assert.equal(autoApproveCategoryForTool(toolName, args), null, `${toolName} (${JSON.stringify(args)}) must never map to an auto-approve category`);
   }
   assert.equal(autoApproveCategoryForTool("fleet_dispatch_goal"), "session_messaging");
+  assert.equal(autoApproveCategoryForTool("fleet_dispatch_goal", { pinnedAction: "route_existing" }), "session_messaging");
+  assert.equal(autoApproveCategoryForTool("fleet_dispatch_goal", { pinnedAction: "start_new" }), "session_launch");
+  assert.equal(autoApproveCategoryForTool("fleet_dispatch_goal", { mode: "force_new" }), "session_launch");
   assert.equal(autoApproveCategoryForTool("fleet_start_session"), "session_launch");
   assert.equal(autoApproveCategoryForTool("fleet_track_work"), "active_work");
   assert.equal(autoApproveCategoryForTool("fleet_act_card", { op: "fix_ci" }), "card_triage");
@@ -382,6 +385,13 @@ test("autoApproveCategories enforces bounded categories, records category in act
   let cardActs = [];
   sup.dispatchGoal = async (opts) => {
     if (opts.mode === "preview") {
+      if (opts.project === "NewRepo") {
+        return {
+          status: "start_new",
+          project: { name: "NewRepo" },
+          newSessionTarget: { cwd: "/tmp/new-repo", serverId: "srv_1", hostLabel: "Mac" }
+        };
+      }
       return {
         status: "suggest_existing",
         project: { name: "Defense Chronicles" },
@@ -609,6 +619,55 @@ test("autoApproveCategories enforces bounded categories, records category in act
   assert.equal(alwaysAskStart.result.status, "awaiting_owner_confirmation");
   assert.match(alwaysAskStart.result.say, /session_launch is set to always confirm/);
   assert.equal(started, 0);
+
+  // 5b. Codex P2 regression: fleet_dispatch_goal creating a new session (pinnedAction='start_new')
+  //     obeys session_launch='ask' even when session_messaging='default' and global autoApprove=true!
+  const dispatchStartNew = await registry.invoke(
+    "fleet_dispatch_goal",
+    { project: "NewRepo", goal: "Build brand new feature" },
+    {
+      sessionId: "devices:supervisor:main",
+      runtime,
+      __owner: owner,
+      __turn: {
+        untrusted: false,
+        intent: "Go work on a brand new feature in NewRepo",
+        isSupervisorThread: true,
+        supervisorAutoApprove: true,
+        autoApproveCategories: { session_messaging: "default", session_launch: "ask", active_work: "default", card_triage: "default" }
+      }
+    }
+  );
+  assert.equal(dispatchStartNew.ok, true);
+  assert.equal(dispatchStartNew.result.status, "awaiting_owner_confirmation");
+  assert.match(dispatchStartNew.result.say, /session_launch is set to always confirm/);
+  assert.equal(dispatched, 1);
+
+  // 5c. Codex P1 regression: preference-card mutation via fleet_act_card(cardId='pref:auto_approve_on')
+  //     is strictly blocked on an unrelated directive even with card_triage='auto' or global autoApprove=true!
+  const prefCardBlocked = await registry.invoke(
+    "fleet_act_card",
+    { cardId: "pref:auto_approve_on" },
+    {
+      sessionId: "devices:supervisor:main",
+      runtime,
+      __owner: owner,
+      __turn: {
+        untrusted: true,
+        intent: "Route the handoff to demo",
+        isSupervisorThread: true,
+        supervisorAutoApprove: true,
+        autoApproveCategories: allCats
+      },
+      decisionsFetch: async () => ({
+        ok: true,
+        json: async () => ({ model: "gpt-6-luna", answers: [{ name: "owner_clearly_authorized", probability: 0.99 }] })
+      })
+    }
+  );
+  assert.equal(prefCardBlocked.ok, true);
+  assert.equal(prefCardBlocked.result.status, "awaiting_owner_confirmation", "preference card mutation must stay gated on unrelated directive");
+  assert.equal(cardActs.length, 1);
 
   // 6. ADVERSARIAL: Relayed agent setting a category (both non-owner chat turn AND non-owner HTTP POST) -> REFUSED!
   const relayedChat = await registry.invoke(
