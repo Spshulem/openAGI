@@ -312,4 +312,27 @@ test("seedSupervisorSkills converges idempotently across corrupt files, per-skil
   assert.deepEqual(fs.readdirSync(path.dirname(validMergePath)), ["SKILL.md"]);
   assert.equal(byName(eioRes, "supervisor-briefing").status, "created");
   assert.equal(byName(eioRes, "supervisor-follow-through").status, "created");
+
+  // 6. Transient lstatSync failure (stat_error) stops seeding that skill and never overwrites an existing owner file
+  const dir6 = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-skill-lstat-"));
+  t.after(() => fs.rmSync(dir6, { recursive: true, force: true }));
+  const statMergePath = path.join(dir6, "skills", "supervisor-merge-review", "SKILL.md");
+  fs.mkdirSync(path.dirname(statMergePath), { recursive: true });
+  fs.writeFileSync(statMergePath, ownerMergeBody, "utf8");
+
+  const lstatRes = seedSupervisorSkills(dir6, {
+    skillsRegistry: null,
+    lstatSync: (p) => {
+      if (p === statMergePath) {
+        throw Object.assign(new Error("transient lstat error"), { code: "EIO" });
+      }
+      return fs.lstatSync(p);
+    }
+  });
+  assert.equal(byName(lstatRes, "supervisor-merge-review").status, "failed");
+  assert.equal(byName(lstatRes, "supervisor-merge-review").reason, "EIO");
+  assert.equal(fs.readFileSync(statMergePath, "utf8"), ownerMergeBody, "stat_error must never overwrite existing skill");
+  assert.deepEqual(fs.readdirSync(path.dirname(statMergePath)), ["SKILL.md"]);
+  assert.equal(byName(lstatRes, "supervisor-briefing").status, "created");
+  assert.equal(byName(lstatRes, "supervisor-follow-through").status, "created");
 });

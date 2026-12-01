@@ -55,15 +55,18 @@ export const DEFAULT_SUPERVISOR_SKILLS = Object.freeze([
   }
 ]);
 
-function inspectSkillTarget(dataDir, slug) {
+function inspectSkillTarget(dataDir, slug, lstatSync = fs.lstatSync) {
   const skillsRoot = userSkillsDir(dataDir);
   const skillDir = path.join(skillsRoot, slug);
   const filePath = path.join(skillDir, "SKILL.md");
 
   for (const ancestor of [skillsRoot, skillDir]) {
     try {
-      const stat = fs.lstatSync(ancestor);
+      const stat = lstatSync(ancestor);
       if (stat.isSymbolicLink()) return { kind: "symlink_ancestor", filePath, symlinkPath: ancestor };
+      if (!stat.isDirectory()) {
+        return { kind: "stat_error", filePath, code: "ENOTDIR", message: `${ancestor} is not a directory` };
+      }
     } catch (error) {
       if (error?.code === "ENOENT") continue;
       return { kind: "stat_error", filePath, code: error?.code ?? "EIO", message: String(error?.message ?? error) };
@@ -71,7 +74,7 @@ function inspectSkillTarget(dataDir, slug) {
   }
 
   try {
-    const stat = fs.lstatSync(filePath);
+    const stat = lstatSync(filePath);
     if (stat.isSymbolicLink()) return { kind: "symlink", filePath, symlinkPath: filePath };
     if (stat.isFile()) return { kind: "file", filePath };
     return { kind: "non_file", filePath };
@@ -81,7 +84,7 @@ function inspectSkillTarget(dataDir, slug) {
   }
 }
 
-export function seedSupervisorSkills(dataDir, { skillsRegistry = null, overwrite = false, readFileSync = fs.readFileSync } = {}) {
+export function seedSupervisorSkills(dataDir, { skillsRegistry = null, overwrite = false, readFileSync = fs.readFileSync, lstatSync = fs.lstatSync } = {}) {
   const results = [];
   let wroteAny = false;
 
@@ -89,7 +92,7 @@ export function seedSupervisorSkills(dataDir, { skillsRegistry = null, overwrite
     const filePath = path.join(userSkillsDir(dataDir), spec.name, "SKILL.md");
     try {
       const existing = readSkill(skillsRegistry, dataDir, spec.name);
-      const disk = inspectSkillTarget(dataDir, spec.name);
+      const disk = inspectSkillTarget(dataDir, spec.name, lstatSync);
 
       if (existing && !overwrite) {
         results.push({
@@ -100,6 +103,32 @@ export function seedSupervisorSkills(dataDir, { skillsRegistry = null, overwrite
           path: filePath,
           exists: disk.kind === "file",
           loaded: true
+        });
+        continue;
+      }
+
+      if (disk.kind === "stat_error") {
+        results.push({
+          name: spec.name,
+          status: "failed",
+          reason: disk.code || "stat_failed",
+          error: String(disk.message ?? "could not inspect skill path").slice(0, 240),
+          path: filePath,
+          exists: false,
+          loaded: false
+        });
+        continue;
+      }
+
+      if (!existing && !overwrite && disk.kind === "non_file") {
+        results.push({
+          name: spec.name,
+          status: "failed",
+          reason: "non_file_target",
+          error: `Expected a regular file at ${filePath}.`,
+          path: filePath,
+          exists: true,
+          loaded: false
         });
         continue;
       }
