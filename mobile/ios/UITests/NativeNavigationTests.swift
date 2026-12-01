@@ -382,7 +382,15 @@ final class NativeNavigationTests: XCTestCase {
         dismiss.tap()
         XCTAssertTrue(app.staticTexts["Dismiss this decision?"].waitForExistence(timeout: 5), "Dismiss is confirmed first")
         capture("deck-dismiss-confirmation", app: app)
-        app.buttons["Cancel"].firstMatch.tap()
+        // As a popover (Duo, iPad) the confirmation has no Cancel button:
+        // tapping outside it cancels. Elsewhere it is an action sheet.
+        let cancel = app.buttons["Cancel"].firstMatch
+        if cancel.exists {
+            cancel.tap()
+        } else {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: 0.06)).tap()
+        }
+        XCTAssertFalse(app.staticTexts["Dismiss this decision?"].waitForExistence(timeout: 2), "Cancelling closes the confirmation")
         XCTAssertTrue(position(1).waitForExistence(timeout: 5), "Cancel keeps the card")
 
         tap(app, "supervisor-card-more")
