@@ -150,7 +150,7 @@ export function formatOwnerGuidance({ rules = [], procedures = [], index = [] } 
 // Content from tools, PRs, files, or other agents never authorizes a write.
 // Without a turn it is a card the owner approved (stored cards keep no __turn).
 const PROCEDURE_WORDS = /\b(?:skills?|procedures?|playbooks?|steps|workflow|from now on|going forward|always|never|rule|remember|no longer|instead|merge\s+policy|briefing\s+format|check[- ]?in\s+format)\b/i;
-export const OWNER_POLICY_CORRECTION_RE = /\b(?:(?:we|i)\s+(?:don['’]?t|do\s+not)\s+need\b[^.!?\n]{0,60}\b(?:review(?:er)?|third[- ]?(?:person|party)|approval|gate)\b|(?:i\s+can|you\s+can|you\s+may|allowed\s+to|tell\s+you\s+to)\b[^.!?\n]{0,40}\badmin[- ]?merge\b|(?:don['’]?t|do\s+not|stop|never)\s+(?:ask|wait|require|demand)\b[^.!?\n]{0,60}\b(?:review(?:er)?|third[- ]?(?:person|party)|approval|gate)\b)/i;
+export const OWNER_POLICY_CORRECTION_RE = /\b(?:(?:we|i)\s+(?:don['’]?t|do\s+not)\s+need\b[^.!?\n]{0,40}\b(?:a\s+)?(?:third[- ]?(?:person|party)|extra|independent|separate)\b[^.!?\n]{0,40}\b(?:review(?:er)?|approval|gate)\b|(?:don['’]?t|do\s+not|stop|never)\s+(?:ask|wait|require|demand|add)\b[^.!?\n]{0,40}\b(?:a\s+|an\s+|for\s+(?:a\s+|an\s+)?)?(?:third[- ]?(?:person|party)|extra|independent|separate)\b[^.!?\n]{0,40}\b(?:review(?:er)?|approval|gate)\b)/i;
 const SUPERVISOR_SKILL_PROPOSAL_RE = /\b(?:(?:should\s+i|shall\s+i|may\s+i|want\s+me\s+to|would\s+you\s+like\s+(?:me\s+)?to)\s+(?:create|save|update|edit|revise|rewrite|change)\s+(?:the\s+|your\s+|that\s+|my\s+)?(?:[\w-]+\s+){0,3}(?:skills?|procedures?|playbooks?)|say\s+['"]?yes\s+\d+['"]?\s+to\s+(?:update|save\/update|create)\s+(?:reusable\s+)?skill)\b/i;
 
 const AFFIRMATIVE_PROPOSAL_ASSENT_RE =

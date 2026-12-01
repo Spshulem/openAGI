@@ -178,9 +178,8 @@ export const INTENT_FAMILIES = Object.freeze({
     pattern: [
       String.raw`(?:create|make|build|write|save|author|update|edit|modify|revise|improve|install|change)\b[^.!?\n]{0,90}?\b(?:skills?|procedures?|playbooks?|workflows?)\b`,
       String.raw`(?:turn|save)\s+(?:this|that|it)\s+into\s+a\s+(?:skill|procedure|playbook)\b`,
-      String.raw`(?:we|i)\s+(?:don['’]?t|do\s+not)\s+need\b[^.!?\n]{0,60}?\b(?:review(?:er)?|third[- ]?(?:person|party)|approval|gate)\b`,
-      String.raw`(?:don['’]?t|do\s+not|stop|never)\s+(?:ask|wait|require|demand)\b[^.!?\n]{0,60}?\b(?:review(?:er)?|third[- ]?(?:person|party)|approval|gate)\b`,
-      String.raw`(?:i\s+can|you\s+can|you\s+may|allowed\s+to|tell\s+you\s+to)\b[^.!?\n]{0,40}?\badmin[- ]?merge\b`,
+      String.raw`(?:we|i)\s+(?:don['’]?t|do\s+not)\s+need\b[^.!?\n]{0,40}?\b(?:a\s+)?(?:third[- ]?(?:person|party)|extra|independent|separate)\b[^.!?\n]{0,40}?\b(?:review(?:er)?|approval|gate)\b`,
+      String.raw`(?:don['’]?t|do\s+not|stop|never)\s+(?:ask|wait|require|demand|add)\b[^.!?\n]{0,40}?\b(?:a\s+|an\s+|for\s+(?:a\s+|an\s+)?)?(?:third[- ]?(?:person|party)|extra|independent|separate)\b[^.!?\n]{0,40}?\b(?:review(?:er)?|approval|gate)\b`,
       String.raw`(?:remember(?:\s+that)?|from\s+now\s+on|going\s+forward)\b[^.!?\n]{0,90}?\b(?:review(?:er)?|third[- ]?(?:person|party)|admin[- ]?merge|merge\s+policy|skills?|procedures?|playbooks?)\b`
     ].join("|"),
     tools: ["create_skill", "update_skill", "read_skill"]
