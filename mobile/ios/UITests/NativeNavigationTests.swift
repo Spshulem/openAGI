@@ -350,6 +350,7 @@ final class NativeNavigationTests: XCTestCase {
 
         deck.swipeLeft()
         XCTAssertTrue(position(2).waitForExistence(timeout: 5), "Swiping left must show the next card")
+        XCTAssertFalse(app.navigationBars["Thread"].exists, "A swipe must not also open the thread")
         capture("deck-swiped-left", app: app)
         deck.swipeRight()
         XCTAssertTrue(position(1).waitForExistence(timeout: 5), "Swiping right must show the previous card")
@@ -359,6 +360,7 @@ final class NativeNavigationTests: XCTestCase {
         let body = deck.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.55))
         body.press(forDuration: 0.05, thenDragTo: deck.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.55)))
         XCTAssertTrue(position(2).waitForExistence(timeout: 5), "A swipe on the card body must show the next card")
+        XCTAssertFalse(app.navigationBars["Thread"].exists, "A swipe on the body must not also open the thread")
         deck.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.55))
             .press(forDuration: 0.05, thenDragTo: deck.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.55)))
         XCTAssertTrue(position(1).waitForExistence(timeout: 5), "A swipe right on the card body must show the previous card")

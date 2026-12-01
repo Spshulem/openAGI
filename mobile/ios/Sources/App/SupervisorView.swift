@@ -2451,6 +2451,9 @@ private struct SupervisorCardDeckView: View {
             .frame(minHeight: min(44, detailsHeight),
                    idealHeight: detailsHeight,
                    maxHeight: detailsHeight)
+            // Collapsed, the body is a fixed three-line preview: a scrolling
+            // body claims horizontal drags and the card would stop swiping.
+            .scrollDisabled(!detailsExpanded)
             .overlay(alignment: .bottomTrailing) {
                 if detailsContentHeight > collapsedDetailsHeight + 2 {
                     Button(detailsExpanded ? "Less" : "More") {
@@ -2508,12 +2511,11 @@ private struct SupervisorCardDeckView: View {
                 .strokeBorder(Theme.edge.opacity(0.6), lineWidth: 1)
         )
         .contentShape(Rectangle())
-        // The card's body is a vertical ScrollView, and once it holds more
-        // than three lines it scrolls and claims a drag that starts inside
-        // it: an exclusive .gesture then never saw the swipe. Recognize the
-        // swipe alongside the scroll view; the guard below still ignores
-        // mostly vertical drags, so scrolling is unaffected.
-        .simultaneousGesture(
+        // Exclusive, so a swipe cancels the buttons under it (a simultaneous
+        // gesture let the headline's tap open the thread on every swipe).
+        // The collapsed body does not scroll (see scrollDisabled), so it
+        // never claims the drag.
+        .gesture(
             DragGesture(minimumDistance: 24, coordinateSpace: .local)
                 .onEnded { value in
                     guard cards.count > 1, abs(value.translation.width) > abs(value.translation.height) * 1.2 else { return }
