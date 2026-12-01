@@ -128,11 +128,19 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
     }
 
     /// Entries first sent longer ago than `window` whose key the hub may no
-    /// longer keep (`keyed`): a resend could run them again, so none goes out
-    /// on its own; they may have gone through, so they are unconfirmed.
+    /// longer keep (`keyed`): a resend could run them again, so none goes out,
+    /// on its own or by the owner's Try again (waiting to retry, out of tries,
+    /// or queued again under that key); they may have gone through, so they
+    /// are unconfirmed.
     public mutating func expireReplays(now: Date = Date(), window: TimeInterval, keyed: (Entry) -> Bool) {
         for index in entries.indices {
-            guard case .failed(_, true) = entries[index].state,
+            let resendsKey: Bool
+            switch entries[index].state {
+            case .failed(_, true), .queued: resendsKey = true
+            case .failed(_, false): resendsKey = entries[index].exhausted == true
+            default: resendsKey = false
+            }
+            guard resendsKey,
                   let first = entries[index].firstSentAt, now.timeIntervalSince(first) > window,
                   keyed(entries[index]) else { continue }
             entries[index].state = .unconfirmed("First sent too long ago for OpenAGI to recognize a resend as the same action. It may have gone through: check before sending it again.")
@@ -156,7 +164,10 @@ public struct SupervisorActionOutbox: Codable, Equatable, Sendable {
                 // gone through) the same key keeps it at most once.
                 // (Whether it was refused or ran out of tries is recorded,
                 // not inferred: the eighth try can be a refusal.)
-                if !retryable && entry.exhausted != true { entry.keyRound = (entry.keyRound ?? 0) + 1 }
+                if !retryable && entry.exhausted != true {
+                    entry.keyRound = (entry.keyRound ?? 0) + 1
+                    entry.firstSentAt = nil   // a new key: its own window
+                }
                 entry.exhausted = nil
                 entry.state = .queued
                 entry.attempts = 0

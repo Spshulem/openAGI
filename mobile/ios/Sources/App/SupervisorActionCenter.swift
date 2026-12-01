@@ -132,6 +132,8 @@ final class SupervisorActionCenter {
     /// pairing (confirmed while unpaired) is bound to the current one now.
     func retry(_ id: String) {
         outbox.retry(id, pairing: clientFactory()?.pairingID)
+        // Its key may be past the hub's window by now: then not resent.
+        expireStaleReplays()
         save()
         if let entry = outbox.entry(id) { onChange?(entry.action, entry.state) }
         drain()
@@ -149,7 +151,11 @@ final class SupervisorActionCenter {
                 draining = false
                 sendTime.end()
             }
-            while let entry = outbox.nextToSend(pairing: client.pairingID) {
+            // Rechecked before every send: if the owner disconnected or
+            // switched pairings while one was in flight, the rest wait.
+            while clientFactory()?.pairingID == client.pairingID {
+                expireStaleReplays()
+                guard let entry = outbox.nextToSend(pairing: client.pairingID) else { break }
                 outbox.markSending(entry.id)
                 save()
                 onChange?(entry.action, .sending)

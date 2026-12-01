@@ -226,6 +226,33 @@ final class WatchLinkTests: XCTestCase {
     }
 
     @MainActor
+    func testAQueueAlreadySendingStopsWhenTheOwnerDisconnects() async throws {
+        StubProtocol.failure = nil
+        StubProtocol.handler = { request in
+            Self.requests.append(request)
+            // Each card action takes a moment to answer.
+            if request.url?.path.hasSuffix("/act") == true { Thread.sleep(forTimeInterval: 0.3) }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                    Data(#"{"result":{"ok":true,"delivery":{"status":"sent"}}}"#.utf8))
+        }
+        let center = SupervisorActionCenter(defaults: UserDefaults(suiteName: "watch-link-midqueue-\(UUID().uuidString)")!)
+        center.fallbackFactory = { nil }
+        let client = client()
+        center.use(client)
+        for _ in 0..<2 {
+            var action = SupervisorWatchCards.card(mergeCard).action(for: .init(label: "Merge", op: "merge", value: "merge"), origin: .watch)
+            action.pairing = client.pairingID
+            center.submit(action, fromWatch: true)
+        }
+        // The owner disconnects while the first is in flight.
+        try await Task.sleep(for: .milliseconds(100))
+        center.release(client)
+        try await Task.sleep(for: .milliseconds(900))
+        XCTAssertEqual(Self.requests.filter { $0.url?.path == "/fleet/api/cards/fq_merge/act" }.count, 1,
+                       "the one already sent finishes; the next is never sent to the disconnected hub")
+    }
+
+    @MainActor
     func testAQueueReplyThatDoesNotNameTheMessageIsNotSettledAsSent() async throws {
         stub(status: 202, body: "{}")
         let center = center()
