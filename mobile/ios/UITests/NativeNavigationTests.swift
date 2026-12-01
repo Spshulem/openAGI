@@ -296,11 +296,13 @@ final class NativeNavigationTests: XCTestCase {
         }
         XCTAssertTrue(readConversation.exists && readConversation.isHittable)
         readConversation.tap()
-        XCTAssertTrue(app.navigationBars["Conversation"].waitForExistence(timeout: 5))
+        // One title: the workspace (it was "Conversation" over a repeated name).
+        XCTAssertTrue(app.navigationBars["Demo workspace"].waitForExistence(timeout: 5))
+        XCTAssertTrue(element(app, "conversation-reply-recipient").exists, "The reply field says it goes to the agent")
         XCTAssertTrue(app.staticTexts["Show the earlier synthetic request."].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["Here is the earlier synthetic explanation."].exists)
         capture("native-thread-conversation", app: app)
-        back(app, from: "Conversation", to: "Thread")
+        back(app, from: "Demo workspace", to: "Thread")
         XCTAssertTrue(question.exists, "Reading conversation history must retain the decision")
         let yes = app.buttons["yes"].firstMatch
         for _ in 0..<6 {
@@ -361,7 +363,21 @@ final class NativeNavigationTests: XCTestCase {
         previous.tap()
         XCTAssertTrue(position(1).waitForExistence(timeout: 5), "Previous must show the previous card")
 
-        tap(app, "supervisor-collapse-deck")
+        // Hide, Later and Dismiss live in one More menu (44 pt); Dismiss asks first.
+        tap(app, "supervisor-card-more")
+        XCTAssertTrue(app.buttons["Later"].waitForExistence(timeout: 5), "More offers Later")
+        let dismiss = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Dismiss")).firstMatch
+        XCTAssertTrue(dismiss.exists, "More offers Dismiss")
+        dismiss.tap()
+        XCTAssertTrue(app.staticTexts["Dismiss this decision?"].waitForExistence(timeout: 5), "Dismiss is confirmed first")
+        capture("deck-dismiss-confirmation", app: app)
+        app.buttons["Cancel"].firstMatch.tap()
+        XCTAssertTrue(position(1).waitForExistence(timeout: 5), "Cancel keeps the card")
+
+        tap(app, "supervisor-card-more")
+        let hide = app.buttons["supervisor-collapse-deck"].firstMatch
+        XCTAssertTrue(hide.waitForExistence(timeout: 5), "More offers Hide cards")
+        hide.tap()
         XCTAssertTrue(element(app, "supervisor-collapsed-deck-bar").waitForExistence(timeout: 5),
                       "Hide must collapse the deck")
     }
@@ -373,7 +389,11 @@ final class NativeNavigationTests: XCTestCase {
         tap(app, "conversation-supervisor")
         XCTAssertTrue(app.navigationBars["Supervisor chat"].waitForExistence(timeout: 10))
 
-        tap(app, "supervisor-board-button")
+        // Board lives in the Supervisor's More menu.
+        tap(app, "supervisor-options-menu")
+        let board = app.buttons["supervisor-board-button"].firstMatch
+        XCTAssertTrue(board.waitForExistence(timeout: 5))
+        board.tap()
         XCTAssertTrue(app.navigationBars["Supervisor Board"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5))
 
@@ -744,7 +764,11 @@ final class NativeNavigationTests: XCTestCase {
         let app = launch()
         tab(app, "Chat")
         XCTAssertTrue(app.staticTexts["Earlier synthetic answer"].waitForExistence(timeout: 10))
-        tap(app, "chat-model")
+        // Model lives in the conversation's More menu.
+        tap(app, "chat-options")
+        let modelItem = app.buttons["chat-model"].firstMatch
+        XCTAssertTrue(modelItem.waitForExistence(timeout: 5))
+        modelItem.tap()
         XCTAssertTrue(app.navigationBars["Model"].waitForExistence(timeout: 5))
         app.buttons["Done"].tap()
         XCTAssertTrue(app.navigationBars["Chat"].waitForExistence(timeout: 5))

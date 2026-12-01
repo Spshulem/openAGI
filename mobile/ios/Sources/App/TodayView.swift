@@ -13,8 +13,12 @@ struct TodayView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    AgentConnectionRow()
+                // The connection shows only when it needs attention;
+                // Settings always shows it.
+                if !model.isSynced {
+                    Section {
+                        AgentConnectionRow()
+                    }
                 }
                 if !model.isOnPhone && !isUITesting {
                     Section("OpenAGI Workspace") {
@@ -49,7 +53,7 @@ struct TodayView: View {
                                         .font(.caption.weight(.medium))
                                     Spacer()
                                     Image(systemName: "chevron.right")
-                                        .font(.caption2)
+                                        .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
                             }
@@ -107,8 +111,17 @@ struct TodayView: View {
                         Button {
                             model.selectedTab = .inbox
                         } label: {
-                            Label("\(model.inboxBadgeCount) waiting on you", systemImage: "tray")
+                            // It opens the Inbox: show that it navigates.
+                            HStack {
+                                Label("\(model.inboxBadgeCount) waiting on you", systemImage: "tray")
+                                Spacer(minLength: 8)
+                                Image(systemName: "chevron.right")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .contentShape(.rect)
                         }
+                        .accessibilityHint("Opens the Inbox")
                         .accessibilityIdentifier("today-open-inbox")
                     }
                 }
