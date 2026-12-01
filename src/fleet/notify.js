@@ -7,6 +7,7 @@ import { DEFAULTS, clampText } from "./contracts.js";
 import { isSuppressedByQuietCadence } from "./preferences.js";
 import { classifyAsk, decisionSummary, isGenericAsk, stripInternalIds } from "./decision-context.js";
 import { resolveBudgetTimeZone } from "../budget-guard.js";
+import { isQuestionSnoozed } from "./store.js";
 
 const HOUR_MS = 60 * 60 * 1000;
 const PUSH_TIMEOUT_MS = 5_000;
@@ -183,6 +184,9 @@ export function createNotifier({
   const push = async (question, at, { isFollowupReminder = false } = {}) => {
     if (config?.push !== "buzzkit") return skip("push-off");
     if (question.kind === "completed") return skip("passive-completion");
+    // The owner saw it and chose Later: when it comes back it simply
+    // reappears, never with a push (a first one or a follow-up reminder).
+    if (question.snoozedAt) return skip("snoozed");
     if (isFollowupReminder) {
       if (question.followupRemindedAt) return skip("already-reminded");
     } else if (question.pushedAt || store?.hasPriorUnansweredPush?.(question, at.getTime())) {
@@ -238,6 +242,9 @@ export function createNotifier({
       return { outreachId: null, pushed: false, skipped: "quiet-cadence" };
     }
     const at = current();
+    // Snoozed: nothing is posted, and the outreach copy the snooze took down
+    // stays down until the snooze ends.
+    if (isQuestionSnoozed(latest, at.getTime())) return { outreachId: latest.outreachId ?? null, pushed: false, skipped: "snoozed" };
     // FYIs and session errors are visible in Fleet but are not decisions:
     // they never ping the phone.
     const isDecision = classifyAsk(latest) === "decision";

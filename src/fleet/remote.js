@@ -6,11 +6,11 @@ import { readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import { MODES, SUPERVISOR_PREFIX, clampText, deliveryOutcome, redactSecrets, resolveFleetConfig, shortHash, withDeliveryOutcome } from "./contracts.js";
 import { flattenMessage } from "./ui-delivery.js";
 import { fixRevision } from "./feedback.js";
-import { FleetStore } from "./store.js";
+import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, snoozeUntilFor } from "./store.js";
 import { THREAD_KIND_PATTERN } from './contracts.js';
 import { createFleetRoute } from './routes.js';
 import { assertFixAllowed, suggestionFix } from './suggestions.js';
-import { outreachActions } from './notify.js';
+import { outreachActions, resolveQuietTimeZone } from './notify.js';
 import { classifyAsk, decisionContextFromQuestion, decisionSummary, shouldHoldForContext } from './decision-context.js';
 import { buildActiveSummary, buildCatchUpSummary, buildSupervisorCard, buildSupervisorDeck } from './cards.js';
 import { batchActCards, normalizeBatchCardsInput } from './coordinator.js';
@@ -112,6 +112,8 @@ const DELIVERY_TIMEOUT_MS = 5 * 60 * 1000;
 const DELIVERING = /^\/fleet\/api\/(send|click|route|dispatch|themes\/sync|tasks\/claim|sessions\/start|cards\/batch|cards\/[^/]+\/act|apps\/[^/]+\/[^/]+|questions\/[^/]+|actions\/[^/]+\/send|threads\/[^/]+\/(?:push|archive|unarchive|failover))$/;
 
 const FEEDBACK_OUTBOX_MAX = 200;
+// Later on a fleet computer too old to snooze: refused, never a dismissal.
+const LEGACY_NO_SNOOZE = 'The fleet computer runs an older OpenAGI that cannot snooze (Later). Nothing changed. Update it to use Later, or use Dismiss to close this for good.';
 const ATTEMPTS_MAX = 100;
 // The node-control broker's per-command ceiling (MAX_COMMAND_BYTES in
 // src/node-control.js), named here so a refused screenshot says why.
@@ -303,10 +305,16 @@ export class RemoteFleetSupervisor {
     this.applyAnswerNotes(state);
     state.questionsAuthoritative = this.questionsAuthoritative;
     state.modeConfirmed = this.questionsAuthoritative;
-    const localFixQuestions = this.selfFixHub ? this.selfFixHub.store.openQuestions() : [];
+    // This main's own self-fix questions, less the ones the owner snoozed
+    // (Later), listed apart as the fleet computer lists its own.
+    const nowMs = Date.now();
+    const localOpen = this.selfFixHub ? this.selfFixHub.store.openQuestions() : [];
+    const localFixQuestions = localOpen.filter((q) => !isQuestionSnoozed(q, nowMs));
     if (this.selfFixHub) {
       state.fixes = this.selfFixHub.store.fixes();
       state.questions = [...state.questions, ...localFixQuestions];
+      const localSnoozed = localOpen.filter((q) => isQuestionSnoozed(q, nowMs));
+      if (localSnoozed.length) state.snoozedQuestions = [...(Array.isArray(state.snoozedQuestions) ? state.snoozedQuestions : []), ...localSnoozed];
     }
     if (!Array.isArray(state.cards)) {
       const remoteAutonomy = state.autonomy ?? null;
@@ -935,7 +943,8 @@ export class RemoteFleetSupervisor {
     const { actor: batchActor, actorVia: batchActorVia, ...batchBody } = input;
     const actorOpt = { actor: batchActor ?? null, actorVia: batchActorVia ?? null };
     const { cardOp, explicitIds } = normalizeBatchCardsInput(batchBody);
-    const openLocalQuestions = this.selfFixHub ? this.selfFixHub.store.openQuestions() : [];
+    // Snoozed (Later) ones are off the deck, so no batch reaches them.
+    const openLocalQuestions = this.selfFixHub ? this.selfFixHub.store.openQuestions().filter((q) => !isQuestionSnoozed(q, Date.now())) : [];
     if (openLocalQuestions.length === 0) {
       const res = (await this.request('POST', '/fleet/api/cards/batch', batchBody, actorOpt)).result ?? null;
       if (res?.succeeded > 0) this.noteOwnerAck();
@@ -1117,7 +1126,17 @@ export class RemoteFleetSupervisor {
           : normalizedOp;
         const effectiveValue = explicitValue ?? resolvedAction?.value ?? null;
 
-        if (effectiveOp === 'defer' || effectiveOp === 'dismiss' || effectiveValue === 'dismiss') {
+        // Later snoozes (whatever value an older client sends); only op
+        // "dismiss", or an answer of "dismiss", closes it for good.
+        if (effectiveOp === 'defer') {
+          const snoozed = this.selfFixHub.store.snoozeQuestion(qid, snoozeUntilFor(effectiveValue, Date.now()));
+          if (!snoozed) return { ok: false, kind: 'defer', status: 'blocked', detail: 'Could not snooze this question; it is unchanged.' };
+          this.noteOwnerAck();
+          this.emitIfChanged();
+          const message = `Snoozed until ${formatSnoozeEnd(snoozed.snoozedUntil, resolveQuietTimeZone(this.runtime))}.`;
+          return { ok: true, kind: 'defer', status: 'snoozed', snoozedUntil: snoozed.snoozedUntil, message, detail: message, question: snoozed, delivery: null };
+        }
+        if (effectiveOp === 'dismiss' || effectiveValue === 'dismiss') {
           const dismissed = this.selfFixHub.store.dismissQuestion(qid);
           this.noteOwnerAck();
           return { ok: true, kind: 'defer', status: 'dismissed', question: dismissed, delivery: null };
@@ -1178,7 +1197,15 @@ export class RemoteFleetSupervisor {
       const openQ = (curState.questions ?? []).find((q) => q.id === qid) ?? null;
       if (!openQ) return null;
       const op = String(input?.op ?? 'primary').toLowerCase();
-      if (op === 'defer' || op === 'dismiss') {
+      // What the button the owner pressed does, as the card describes it.
+      const shownAction = op === 'secondary' ? card?.secondaryAction : op === 'primary' ? card?.primaryAction : null;
+      const actionOp = String(shownAction?.op ?? op).toLowerCase();
+      // An older computer has no snooze: Later is refused with the reason,
+      // never turned into a dismissal for good.
+      if (actionOp === 'defer') {
+        return { ok: false, kind: 'defer', status: 'unsupported', detail: LEGACY_NO_SNOOZE };
+      }
+      if (actionOp === 'dismiss') {
         const question = await this.dismissQuestion(qid);
         return { ok: true, kind: 'defer', status: 'dismissed', question, delivery: null };
       }
@@ -1332,8 +1359,9 @@ export class RemoteFleetSupervisor {
         ? { title: q.title, summary: 'Storage cleanup can permanently delete files. Review the full warning and choose in the main app.', actions: ['dismiss'] }
         : { title: q.title, summary: decisionSummary(ctx, q.card || q.body, { maxChars: 1400 }), actions: outreachActions(q.options) };
       // A question the computer closed on a blip and reopened keeps its id:
-      // its old copy comes back, so the glasses do not ping for it again.
-      const last = q.reopenedAt ? items.find(item => item.sourceRef?.kind === 'fleet' && item.sourceRef.id === q.id && item.sourceRef.nodeId === this.nodeId) : null;
+      // its old copy comes back, so the glasses do not ping for it again. So
+      // does one back from the owner's Later (snoozedAt).
+      const last = (q.reopenedAt || q.snoozedAt) ? items.find(item => item.sourceRef?.kind === 'fleet' && item.sourceRef.id === q.id && item.sourceRef.nodeId === this.nodeId) : null;
       const item = (last && outreach.reopen?.(last.id))
         || outreach.append({ type: 'fleet-question', sourceRef: { kind: 'fleet', id: q.id, nodeId: this.nodeId },
           ...shown, needsDecision: classifyAsk(q) === 'decision', dedupeOpen: true });

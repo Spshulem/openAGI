@@ -2159,3 +2159,34 @@ test("automatic routine slices never answer a watch-only session", async () => {
     cleanup();
   }
 });
+
+// Later is a reversible snooze (op "defer", no value); Dismiss closes for
+// good (op "dismiss"). A card labelled one way must never send the other.
+test("card actions: every Later is { op: defer, value: null } and every Dismiss is { op: dismiss }", () => {
+  const base = { id: "fq_1", status: "open", title: "Pick one?", body: "Pick one.", createdAt: new Date().toISOString() };
+  const later = { op: "defer", label: "Later", value: null, destructive: false };
+  const dismiss = { op: "dismiss", label: "Dismiss", value: "dismiss", destructive: false };
+  const cardFor = (question) => buildSupervisorCard({ ...base, ...question });
+  const actionsOf = (card) => [card.primaryAction, card.secondaryAction, ...(card.extraActions ?? [])];
+
+  const two = cardFor({ kind: "infra", options: ["retry", "later"] });
+  assert.deepEqual(two.secondaryAction, later);
+  const three = cardFor({ kind: "agent-ask", threadKey: "codex:t1", options: ["Staging", "Production", "later"] });
+  assert.deepEqual(three.extraActions.at(-1), later);
+  const noLater = cardFor({ kind: "agent-ask", threadKey: "codex:t1", options: ["yes"] });
+  assert.deepEqual(noLater.secondaryAction, later);
+  const none = cardFor({ kind: "infra", options: [] });
+  assert.deepEqual(none.primaryAction, dismiss, "a card with nothing to choose offers Dismiss, and it dismisses");
+  const done = cardFor({ kind: "completed", threadKey: "codex:t1", options: ["got it"] });
+  assert.deepEqual(done.secondaryAction, dismiss);
+  const appOnly = cardFor({ kind: "agent-card", threadKey: "codex:t1", options: ["opened"] });
+  assert.deepEqual(appOnly.secondaryAction, later);
+
+  for (const card of [two, three, noLater, none, done, appOnly]) {
+    for (const action of actionsOf(card).filter(Boolean)) {
+      if (action.label === "Later") assert.deepEqual([action.op, action.value], ["defer", null], JSON.stringify(action));
+      if (action.label === "Dismiss") assert.equal(action.op, "dismiss", JSON.stringify(action));
+      if (action.op === "defer") assert.equal(action.label, "Later", JSON.stringify(action));
+    }
+  }
+});

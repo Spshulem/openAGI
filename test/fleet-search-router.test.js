@@ -266,7 +266,7 @@ test("collectArchiveThreads searches Antigravity FTS5 + brain docs and links nat
   }
 });
 
-test("RemoteFleetSupervisor falls back on legacy 0.0.72 nodes for actCard (Later/answer) and fans out searchThreads across peer fleet nodes", async () => {
+test("RemoteFleetSupervisor falls back on legacy 0.0.72 nodes for actCard (Later refused, Dismiss/answer) and fans out searchThreads across peer fleet nodes", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-remote-legacy-"));
   try {
     const dismissed = [];
@@ -343,8 +343,22 @@ test("RemoteFleetSupervisor falls back on legacy 0.0.72 nodes for actCard (Later
 
     const remote = new RemoteFleetSupervisor({ runtime, nodeId: "node-bb3", dataDir: dir });
     await remote.refresh();
+    // A legacy node cannot snooze: Later is refused with the reason, and the
+    // question is left open (never silently dismissed for good).
     const deferRes = await remote.actCard("q_legacy_1", { op: "defer" });
-    assert.equal(deferRes?.ok, true);
+    assert.equal(deferRes?.ok, false);
+    assert.equal(deferRes?.kind, "defer");
+    assert.equal(deferRes?.status, "unsupported");
+    assert.match(deferRes?.detail ?? "", /older OpenAGI/);
+    assert.deepEqual(dismissed, []);
+    // So is an older iPhone's Later, which carries value "dismiss".
+    const legacyLater = await remote.actCard("q_legacy_1", { op: "defer", value: "dismiss" });
+    assert.equal(legacyLater?.status, "unsupported");
+    assert.deepEqual(dismissed, []);
+    // Dismiss still dismisses there.
+    const dismissRes = await remote.actCard("q_legacy_1", { op: "dismiss" });
+    assert.equal(dismissRes?.ok, true);
+    assert.equal(dismissRes?.status, "dismissed");
     assert.deepEqual(dismissed, ["q_legacy_1"]);
 
     const searchRes = await remote.searchThreads({ query: "buildbetter growth workspace", limit: 1 });

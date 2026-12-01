@@ -29,7 +29,7 @@ import { BUNDLED_PLAYBOOKS_DIR, loadOwnerNotes, loadPlaybooks, renderTemplate, u
 import { agentAskKey, asksToMergePr, chooseRoute, decideInfra, decideThread, dedupeDecisions, infraHealth, ownerLabel, repeatsLastSend } from "./policy.js";
 import { createReviewRunner, reviewContext, reviewFingerprint, reviewQuestions } from "./review.js";
 import { StorageManager } from "./storage.js";
-import { FleetStore, questionLinksOf } from "./store.js";
+import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
 import { buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, needsOwnerDecision } from "./cards.js";
@@ -1399,14 +1399,20 @@ export class FleetSupervisor {
 
   getState() {
     const store = this.store;
-    const open = store.openQuestions().filter((question) => {
-      if (this.awaitingReview.has(question.id)) return false;
+    const now = this.now();
+    const allOpen = store.openQuestions();
+    // Snoozed (the owner's Later): off the questions, cards and every count
+    // built from them below, and back on the first read after the snooze.
+    const open = allOpen.filter((question) => {
+      if (this.awaitingReview.has(question.id) || isQuestionSnoozed(question, now)) return false;
       const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
       return !keys.length || keys.some((key) => !store.mutedUntil(key));
     });
+    const snoozed = allOpen.filter((question) => !this.awaitingReview.has(question.id) && isQuestionSnoozed(question, now));
     // A read can expire a question too (the /fleet page, the main's refresh)
     // while no tick runs.
     this.closeExpired();
+    this.wakeSnoozed(allOpen, now);
     const lastTickIso = this.lastTickAt ?? store.snapshot?.at ?? null;
     const baseTickMs = Number.isFinite(Date.parse(lastTickIso ?? "")) ? Date.parse(lastTickIso) : this.now();
     const nextTickAt = this.config?.enabled ? new Date(baseTickMs + this.scanIntervalMs).toISOString() : null;
@@ -1427,13 +1433,14 @@ export class FleetSupervisor {
         return { count: 0, blockingTaskIds: [], blockingTitles: [] };
       }
     };
-    const questions = open.map((question) => {
+    const viewOf = (question) => {
       try { return this.enrichQuestionView(this.questionView(question, rows), rows, blockingResolver); }
       catch (error) {
         degrade("question", error, question.id);
         return { ...question, inApp: false, risky: riskyQuestion(question), canReply: canReplyTo(question) };
       }
-    });
+    };
+    const questions = open.map(viewOf);
     const actions = store.actions(50);
     let activityEvents = [];
     try { activityEvents = this.buildActivityEvents({ open, actions, rows, fixes: store.fixes() }); }
@@ -1447,6 +1454,9 @@ export class FleetSupervisor {
       lastError: this.lastError,
       snapshot,
       questions,
+      // Open but snoozed by the owner's Later, each with its snoozedUntil: not
+      // in Needs You or any count; still answerable or dismissable by id.
+      snoozedQuestions: snoozed.map(viewOf),
       fixes: store.fixes(),
       // So the owner can reopen a wrong close.
       reviewClosed: store.reviewClosed(),
@@ -1901,6 +1911,43 @@ export class FleetSupervisor {
     this.recordOwnerActivity();
     this.emitFleet("question-dismissed");
     return dismissed;
+  }
+
+  // The owner's Later: the question stays open (same id, outreach copy and
+  // push record) and leaves every list, count and push until the snooze
+  // ends; then it simply comes back, with no new push. value: none for the
+  // default, or an ISO time or hours (snoozeUntilFor). Dismiss stays apart.
+  snoozeQuestion(id, value = null) {
+    const question = this.store.question(id);
+    if (!question || question.status !== "open") return null;
+    const snoozed = this.store.snoozeQuestion(id, snoozeUntilFor(value, this.now()));
+    if (!snoozed) return null;
+    // Its outreach copy leaves the Mac and the glasses; wakeSnoozed (or the
+    // next notify of the same ask) puts the same copy back, so no new ping.
+    this.resolveOutreach(snoozed, "resolved", "dismissed");
+    this._snoozeWoken?.delete(id);
+    // A Later still counts as a deferral for the dismissal streak, as it
+    // did when it dismissed.
+    this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "defer", question, answer: "later", now: this.now() }));
+    this.recordOwnerActivity();
+    this.emitFleet("question-snoozed");
+    return snoozed;
+  }
+
+  // A snooze that ended puts its question's outreach copy back (same id), on
+  // a read like closeExpired. Each once per process; a second call after a
+  // restart is a no-op on a copy already back.
+  wakeSnoozed(openQuestions = this.store.openQuestions(), now = this.now()) {
+    this._snoozeWoken ??= new Set();
+    let prefs = null;
+    for (const question of openQuestions) {
+      if (!question.snoozedUntil || !question.outreachId || isQuestionSnoozed(question, now) || this._snoozeWoken.has(question.id)) continue;
+      this._snoozeWoken.add(question.id);
+      // A quiet cadence keeps its copy down; leaving the cadence puts it back.
+      prefs ??= this.store.preferences();
+      if (isSuppressedByQuietCadence(question, prefs)) continue;
+      this.reopenOutreach(question);
+    }
   }
 
   // The owner's feedback and the self-fix requests it leads to: stored here,
@@ -4177,6 +4224,9 @@ export class FleetSupervisor {
     const openActionable = openQs.filter((q) => {
       if (!q || q.status !== "open" || classifyAsk(q) !== "decision") return false;
       if (this.awaitingReview.has(q.id)) return false;
+      // The owner chose Later on it (snoozed now, or back from a snooze): it is
+      // no news for a check-in; when it comes back it simply reappears.
+      if (q.snoozedAt) return false;
       if (isSuppressedFromProactiveChat(q, notifyPrefs)) return false;
       const keys = q.threadKeys ?? (q.threadKey ? [q.threadKey] : []);
       if (keys.length && keys.every((key) => this.store.mutedUntil(key))) return false;
@@ -4558,11 +4608,15 @@ export class FleetSupervisor {
     const organization = this.store?.organization?.() ?? null;
     const muted = this.store?.state?.muted ?? {};
     const followupReminderHours = this.store?.preferences?.()?.followupReminderHours ?? null;
+    // Held like a question awaiting review: not a needs-you count, and its
+    // thread is not an orphan either.
+    const nowMs = this.now();
+    const heldIds = new Set([...this.awaitingReview, ...openQuestions.filter((q) => isQuestionSnoozed(q, nowMs)).map((q) => q.id)]);
     return buildCanonicalPortfolio({
       snapshot: mergedSnapshot,
       openQuestions,
       allQuestions,
-      awaitingReviewIds: this.awaitingReview,
+      awaitingReviewIds: heldIds,
       followupReminderHours,
       activeWorkItems,
       organization,
@@ -4583,7 +4637,7 @@ export class FleetSupervisor {
       // question whose initial push was held (quiet hours, hourly cap, or error).
       const recoveredIds = new Set((rec?.surfaced ?? []).map((item) => item.questionId));
       for (const q of allOpen) {
-        if (!q || q.status !== "open" || this.awaitingReview?.has?.(q.id)) continue;
+        if (!q || q.status !== "open" || this.awaitingReview?.has?.(q.id) || isQuestionSnoozed(q, now)) continue;
         const isRecovered = recoveredIds.has(q.id)
           || q.playbook === "portfolio-reconcile"
           || String(q.dedupeKey ?? "").startsWith("reconcile:");
@@ -4599,7 +4653,8 @@ export class FleetSupervisor {
         const maxRemindersPerTick = 2;
         for (const q of this.store?.openQuestions?.() ?? []) {
           if (reminded.length >= maxRemindersPerTick) break;
-          if (!q || q.status !== "open" || q.followupRemindedAt || this.awaitingReview?.has?.(q.id) || !needsOwnerDecision(q)) continue;
+          // Never a reminder for one the owner snoozed (Later), now or after.
+          if (!q || q.status !== "open" || q.followupRemindedAt || q.snoozedAt || this.awaitingReview?.has?.(q.id) || !needsOwnerDecision(q)) continue;
           if (isSuppressedByQuietCadence(q, notifyPrefs)) continue;
           const keys = Array.isArray(q.threadKeys) && q.threadKeys.length ? q.threadKeys : (q.threadKey ? [q.threadKey] : []);
           if (keys.length && keys.every((k) => this.store?.mutedUntil?.(k))) continue;
@@ -5312,7 +5367,7 @@ export class FleetSupervisor {
       }
     } else if (prev.cadence === "quiet_until_ready") {
       for (const q of this.store.openQuestions()) {
-        if (q.outreachId && !isSuppressedByQuietCadence(q, next)) {
+        if (q.outreachId && !isSuppressedByQuietCadence(q, next) && !isQuestionSnoozed(q, this.now())) {
           this.reopenOutreach(q);
         }
       }
@@ -5587,7 +5642,16 @@ export class FleetSupervisor {
       return { ok: false, kind: effectiveOp, status: "blocked", detail: "This card has a single question." };
     }
 
-    if (effectiveOp === "defer" || effectiveOp === "dismiss" || effectiveValue === "dismiss") {
+    // Later (op "defer", whatever its value: older clients send "dismiss" or
+    // "later") snoozes; it never dismisses. Only op "dismiss", or an answer
+    // of "dismiss" on another op, closes the question for good.
+    if (effectiveOp === "defer") {
+      const snoozed = this.snoozeQuestion(question.id, effectiveValue);
+      if (!snoozed) return { ok: false, kind: "defer", status: "blocked", detail: "Could not snooze this question; it is unchanged.", question: this.store.question(question.id), delivery: null };
+      const message = `Snoozed until ${formatSnoozeEnd(snoozed.snoozedUntil, this.proactiveTimeZone ?? resolveQuietTimeZone(this.runtime, this.config))}.`;
+      return { ok: true, kind: "defer", status: "snoozed", snoozedUntil: snoozed.snoozedUntil, message, detail: message, question: snoozed, delivery: null };
+    }
+    if (effectiveOp === "dismiss" || effectiveValue === "dismiss") {
       const dismissed = this.dismissQuestion(question.id);
       return { ok: Boolean(dismissed), kind: "defer", status: "dismissed", message: "Dismissed notification.", question: dismissed, delivery: null };
     }
@@ -7478,6 +7542,9 @@ export class FleetSupervisor {
     for (const { id, reopened } of toNotify) {
       const question = store.question(id);
       if (question?.status !== "open" || this.awaitingReview.has(id)) continue;
+      // Asked again while the owner's Later holds: nothing is announced, and
+      // its outreach copy stays down (it comes back when the snooze ends).
+      if (isQuestionSnoozed(question, this.now())) continue;
       if (isSuppressedByQuietCadence(question, notifyPrefs)) continue;
       const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
       if (keys.length && keys.every((key) => store.mutedUntil(key))) continue;
@@ -7869,8 +7936,9 @@ export class FleetSupervisor {
     const byState = {};
     const byWatch = Object.fromEntries(WATCH_GROUPS.map((group) => [group, 0]));
     const decisionFor = effectiveDecisions(decisions);
-    // Only questions the owner can see (getState hides ones held for review).
-    const askedAt = askTimes(this.store.openQuestions().filter((q) => !this.awaitingReview.has(q.id)));
+    // Only questions the owner can see (getState hides ones held for review
+    // or snoozed).
+    const askedAt = askTimes(this.store.openQuestions().filter((q) => !this.awaitingReview.has(q.id) && !isQuestionSnoozed(q, finished)));
     const seen = new Set();
     const rows = items.map(({ thread, classified, pr }) => {
       byState[classified.state] = (byState[classified.state] ?? 0) + 1;
@@ -7991,7 +8059,7 @@ export class FleetSupervisor {
         byState,
         byWatch,
         // Only genuine owner decisions count toward Needs You (excludes completion "Got it" receipts).
-        needsYou: this.store.openQuestions().filter((q) => !this.awaitingReview.has(q.id) && needsOwnerDecision(q)).length,
+        needsYou: this.store.openQuestions().filter((q) => !this.awaitingReview.has(q.id) && !isQuestionSnoozed(q, finished) && needsOwnerDecision(q)).length,
         actions: decisions.filter((decision) => SENDING.has(decision.action)).length
       },
       manager: manager ? { key: manager.key, title: clampText(manager.title, 80), live: Boolean(manager.live), agentStatus: manager.agentStatus, error: manager.error?.kind ?? null } : null,
