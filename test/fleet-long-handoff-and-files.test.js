@@ -1,0 +1,323 @@
+// Spencer (2026-11-30): a long verbatim brief and a file from his Mac must
+// reach an existing Paseo chat on Linux as ONE handoff. The 2,000-character
+// send cap forced nine manual chunks, nine approvals, a cut bullet and no way
+// to attach the Mac file. All fixtures here are synthetic.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { createFleetRoute } from "../src/fleet/routes.js";
+import { deliverPaseo } from "../src/fleet/paseo-delivery.js";
+import { paseoThread } from "../src/fleet/sources/paseo.js";
+import { ToolRegistry } from "../src/tool-registry.js";
+import { registerFleetTools, resolveVerbatim } from "../src/fleet/tools.js";
+import {
+  HandoffBlobStore, INLINE_TEXT_MAX, MAX_HANDOFF_CHUNK_BYTES, sha256Hex, uploadInChunks
+} from "../src/fleet/handoff-blobs.js";
+
+function tmp(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+// A long, structured Markdown brief: headings, tables, nested bullets,
+// non-ASCII, and a final bullet that a 2,000-character cut would break.
+function syntheticBrief(sections = 60) {
+  const parts = ["# Synthetic switching brief — fixture only\n\nOwner: test fixture · Nov 1, 2026\n"];
+  for (let i = 1; i <= sections; i += 1) {
+    parts.push(`\n## ${i}. Section ${i} — “quoted” and ünïcödé ✓\n\n| Field ${i} | Value |\n|---|---|\n| Accounts | ${i * 7} |\n| Pipeline | $${i * 3}K |\n\n- Point ${i}.a: keep the wording exactly as written, including trailing spaces and \`code\`.\n  - Nested ${i}.a.1 → arrow, em dash — and tab\there.\n- Point ${i}.b: do not paraphrase.\n`);
+  }
+  parts.push("\n- Final bullet: Do not invent testimonials, statistics, logos, customer counts or migration claims. END-OF-BRIEF-MARKER");
+  return parts.join("");
+}
+
+function fixture(t) {
+  const dataDir = tmp(t, "bb-long-handoff-");
+  const delivered = [];
+  const supervisor = new FleetSupervisor({
+    dataDir,
+    runtime: { events: { emit() {} } },
+    config: { enabled: false, mode: "propose", paseo: { enabled: false } },
+    deps: { now: () => Date.parse("2026-11-30T12:00:00.000Z"), executor: { deliver: async (input) => { delivered.push(input); return { status: "sent", route: "paseo-send", actionId: `fa_${delivered.length}` }; } } }
+  });
+  return { supervisor, delivered };
+}
+
+function paseoChat(supervisor, key = "paseo:host.motion", extra = {}) {
+  supervisor.knownThreads.set(key, {
+    key, kind: "paseo", id: key.split(".").at(-1), title: "Website switching motion (fixture)", agentStatus: "idle",
+    meta: { serverId: "host" }, prRefs: [], ...extra
+  });
+  return key;
+}
+
+test("chunked handoff files: in order, a resent chunk is idempotent, gaps and wrong bytes are refused", (t) => {
+  const store = new HandoffBlobStore({ dir: tmp(t, "blobs-") });
+  const bytes = Buffer.from(Array.from({ length: MAX_HANDOFF_CHUNK_BYTES * 2 + 123 }, (_, i) => i % 251));
+  const sha256 = sha256Hex(bytes);
+  const chunk = (offset) => ({ sha256, name: "mock-plan.pdf", mimeType: "application/pdf", size: bytes.length, offset, data: bytes.subarray(offset, offset + MAX_HANDOFF_CHUNK_BYTES).toString("base64") });
+  assert.equal(store.putChunk(chunk(0)).status, "partial");
+  // The reply to the first chunk was lost: the same chunk again changes nothing.
+  assert.equal(store.putChunk(chunk(0)).received, MAX_HANDOFF_CHUNK_BYTES);
+  assert.throws(() => store.putChunk(chunk(MAX_HANDOFF_CHUNK_BYTES * 2)), /resume from/);
+  assert.equal(store.putChunk(chunk(MAX_HANDOFF_CHUNK_BYTES)).status, "partial");
+  const done = store.putChunk(chunk(MAX_HANDOFF_CHUNK_BYTES * 2));
+  assert.equal(done.status, "complete");
+  assert.deepEqual(store.read(sha256).bytes, bytes, "every byte kept");
+  assert.equal(store.describe(sha256).name, "mock-plan.pdf");
+
+  // Bytes that do not match the declared sha256 are never kept.
+  const liar = Buffer.from("not what was declared");
+  assert.throws(() => store.putChunk({ sha256: sha256Hex(Buffer.from("other")), name: "x.txt", size: liar.length, offset: 0, data: liar.toString("base64") }), /do not match/);
+  assert.equal(store.has(sha256Hex(Buffer.from("other"))), false);
+  // A name is a basename, never a path.
+  for (const name of ["../etc/passwd", "a/b.txt", "C:\\x.txt", ".env", ""]) {
+    assert.throws(() => store.putChunk({ sha256, name, size: 1, offset: 0, data: "" }), /name/i, name);
+  }
+});
+
+test("uploadInChunks crosses the link in bounded chunks and resumes after a lost reply", async (t) => {
+  const store = new HandoffBlobStore({ dir: tmp(t, "blobs-") });
+  const bytes = Buffer.from(syntheticBrief(1200), "utf8");
+  assert.ok(bytes.length > MAX_HANDOFF_CHUNK_BYTES * 2);
+  let calls = 0;
+  let dropped = false;
+  const putChunk = async (input) => {
+    calls += 1;
+    assert.ok(Buffer.from(input.data, "base64").length <= MAX_HANDOFF_CHUNK_BYTES);
+    const res = store.putChunk(input);
+    // The second chunk is stored, but its reply is lost once.
+    if (input.offset > 0 && !dropped) { dropped = true; throw new Error("link reply lost"); }
+    return res;
+  };
+  await assert.rejects(uploadInChunks(putChunk, bytes, { name: "brief.md", mimeType: "text/markdown" }), /lost/);
+  const ref = await uploadInChunks(putChunk, bytes, { name: "brief.md", mimeType: "text/markdown" });
+  assert.equal(ref.id, sha256Hex(bytes));
+  assert.deepEqual(store.read(ref.id).bytes, bytes);
+  assert.ok(calls >= 4);
+});
+
+test("verbatim takes the owner's exact span, refuses a missing or ambiguous one", () => {
+  const brief = syntheticBrief(5);
+  const owner = `Please send this to the motion chat, all of it:\n\n${brief}\n\nThanks.`;
+  assert.equal(resolveVerbatim(owner, { whole: true }), owner);
+  assert.equal(resolveVerbatim(owner, { from: "# Synthetic switching brief", to: "END-OF-BRIEF-MARKER" }), brief);
+  assert.throws(() => resolveVerbatim(owner, { from: "# Not in the message", to: "END-OF-BRIEF-MARKER" }), /not found/);
+  assert.throws(() => resolveVerbatim(owner, { from: "- Point 1.a: keep", to: "do not paraphrase." }), /more than once/);
+  assert.throws(() => resolveVerbatim("", { whole: true }), /no/);
+});
+
+test("fleet_send_message: one approval pins the owner's whole brief, with no 2,000-character cap", async () => {
+  const brief = syntheticBrief(120);
+  assert.ok(brief.length > 20_000);
+  const sent = [];
+  const supervisor = {
+    getState: () => ({ mode: "propose", enabled: true, running: false, questions: [], actions: [], settings: {},
+      snapshot: { at: "2026-11-30T12:00:00.000Z", counts: {}, threads: [{ key: "paseo:host.motion", kind: "paseo", workspace: "bb-website", title: "Motion" }], infra: {}, sourceErrors: {} } }),
+    sendOwnerMessage: async (key, message, opts) => { sent.push({ key, message, opts }); return { delivery: { status: "sent", route: "paseo-send", detail: "Paseo message and turn confirmed" } }; }
+  };
+  const tools = new ToolRegistry();
+  registerFleetTools(tools, supervisor);
+  const send = tools.get("fleet_send_message");
+  const ownerTurn = { __turn: { intent: `Send the full brief to the motion chat:\n\n${brief}` } };
+  const pinned = await send.prepareApprovalArgs({ key: "paseo:host.motion", verbatim: { from: "# Synthetic switching brief", to: "END-OF-BRIEF-MARKER" }, note: "Spencer's brief, verbatim." }, ownerTurn);
+  assert.equal(pinned.message, `Spencer's brief, verbatim.\n\n${brief}`, "exact bytes, pinned in the approval");
+  // The card stays readable: size, checksum, head and tail, not 20k characters.
+  const card = send.summarize(pinned);
+  assert.ok(card.length < 2_000);
+  assert.match(card, /characters, sha256 [0-9a-f]{16}, sent whole as one handoff/);
+  assert.match(card, /END-OF-BRIEF-MARKER/);
+  await send.handler(pinned, { __confirmed: true });
+  assert.equal(sent.length, 1, "one logical send");
+  assert.equal(sent[0].message, pinned.message);
+});
+
+test("an oversized verbatim brief becomes one lossless Markdown file and one pointer send", async (t) => {
+  const { supervisor, delivered } = fixture(t);
+  const key = paseoChat(supervisor);
+  const brief = syntheticBrief(200);
+  assert.ok(brief.length > INLINE_TEXT_MAX);
+  const result = await supervisor.sendOwnerMessage(key, brief, { idempotencyKey: "act_brief" });
+  assert.equal(result.delivery.status, "sent");
+  assert.equal(delivered.length, 1, "one send, not nine chunks");
+  const sent = delivered[0];
+  assert.match(sent.message, /attached as a file instead of being split or shortened/);
+  assert.equal(sent.files.length, 1);
+  const blob = supervisor.handoffBlobs.read(sent.files[0].id);
+  assert.equal(blob.bytes.toString("utf8"), brief, "byte for byte, the final bullet included");
+  assert.match(blob.name, /^owner-message-[0-9a-f]{12}\.md$/);
+  assert.equal(blob.mimeType, "text/markdown");
+  // The same approval again is never a second send.
+  const again = await supervisor.sendOwnerMessage(key, brief, { idempotencyKey: "act_brief" });
+  assert.notEqual(again.delivery.status, "blocked");
+  assert.equal(delivered.length, 1);
+});
+
+test("a Mac file uploaded in chunks goes with the words as one handoff, through the route", async (t) => {
+  const { supervisor, delivered } = fixture(t);
+  const key = paseoChat(supervisor);
+  const route = createFleetRoute({ supervisor });
+  const file = Buffer.from("%PDF-1.7 synthetic fixture\n" + "x".repeat(MAX_HANDOFF_CHUNK_BYTES + 10), "utf8");
+  const sha256 = sha256Hex(file);
+  const post = (p, body) => route("POST", p, new URL(`http://127.0.0.1${p}`), async () => body);
+  let offset = 0;
+  let res;
+  while (offset < file.length) {
+    res = await post("/fleet/api/handoff-files", { sha256, name: "GTM plan (fixture).pdf", mimeType: "application/pdf", size: file.length, offset, data: file.subarray(offset, offset + MAX_HANDOFF_CHUNK_BYTES).toString("base64") });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    offset = res.body.file.received;
+  }
+  assert.equal(res.body.file.status, "complete");
+  const sent = await post("/fleet/api/send", { threadKey: key, message: "Use the attached plan as the source.", files: [{ id: sha256, name: "GTM plan (fixture).pdf" }], idempotencyKey: "act_mac_file" });
+  assert.equal(sent.status, 200);
+  assert.equal(sent.body.delivery.status, "sent");
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(delivered[0].files, [{ id: sha256, name: "GTM plan (fixture).pdf" }]);
+  assert.equal(delivered[0].message, "Use the attached plan as the source.");
+  // A path or a malformed reference is refused before anything happens.
+  const bad = await post("/fleet/api/send", { threadKey: key, message: "x", files: [{ id: "/Users/spencer/Desktop/plan.pdf" }] });
+  assert.equal(bad.status, 400);
+});
+
+test("an unavailable source file blocks the whole handoff: nothing is sent", async (t) => {
+  const { supervisor, delivered } = fixture(t);
+  const key = paseoChat(supervisor);
+  const missing = sha256Hex(Buffer.from("never uploaded"));
+  const result = await supervisor.sendOwnerMessage(key, "Here is the plan.", { files: [{ id: missing, name: "plan.pdf" }] });
+  assert.equal(result.delivery.status, "blocked");
+  assert.match(result.delivery.detail, /never finished uploading.*nothing was sent/i);
+  assert.equal(delivered.length, 0);
+});
+
+test("a busy session holds words and files together, then sends them once", async (t) => {
+  const { supervisor, delivered } = fixture(t);
+  const key = paseoChat(supervisor, "paseo:host.busy", { agentStatus: "running" });
+  const blob = supervisor.handoffBlobs.putBytes(Buffer.from("synthetic attachment"), { name: "notes.txt", mimeType: "text/plain" });
+  const first = await supervisor.sendOwnerMessage(key, "Read the attached notes.", { files: [{ id: blob.id, name: "notes.txt" }], idempotencyKey: "act_busy" });
+  assert.equal(first.delivery.status, "queued");
+  // A retry of the same approval while it waits is the same queued handoff.
+  await supervisor.sendOwnerMessage(key, "Read the attached notes.", { files: [{ id: blob.id, name: "notes.txt" }], idempotencyKey: "act_busy" });
+  const queued = supervisor.store.queuedOwnerMessages(key);
+  assert.equal(queued.length, 1);
+  assert.deepEqual(queued[0].files, [{ id: blob.id, name: "notes.txt" }]);
+  assert.equal(delivered.length, 0);
+  // The same words with a different file are a different message.
+  const other = supervisor.handoffBlobs.putBytes(Buffer.from("other attachment"), { name: "other.txt", mimeType: "text/plain" });
+  await supervisor.sendOwnerMessage(key, "Read the attached notes.", { files: [{ id: other.id, name: "other.txt" }] });
+  assert.equal(supervisor.store.queuedOwnerMessages(key).length, 2);
+
+  const idle = { ...supervisor.knownThreads.get(key), agentStatus: "idle" };
+  await supervisor.drainQueuedOwnerMessages({ byKey: new Map([[key, idle]]) });
+  assert.equal(delivered.length, 1, "FIFO: one per drain");
+  assert.deepEqual(delivered[0].files, [{ id: blob.id, name: "notes.txt" }]);
+  await supervisor.drainQueuedOwnerMessages({ byKey: new Map([[key, idle]]) });
+  assert.equal(delivered.length, 2);
+  assert.deepEqual(delivered[1].files, [{ id: other.id, name: "other.txt" }]);
+  await supervisor.drainQueuedOwnerMessages({ byKey: new Map([[key, idle]]) });
+  assert.equal(delivered.length, 2, "nothing sent twice");
+});
+
+// Paseo delivery: the file goes to the chat's own host, is checked, and the
+// one message names it. Retrying reuses the upload; a host that cannot take
+// files, or takes them wrong, gets nothing at all.
+function paseoSetup(t, { uploadFile } = {}) {
+  const dir = tmp(t, "paseo-files-");
+  const blobs = new HandoffBlobStore({ dir: path.join(dir, "blobs") });
+  const initial = { id: "chat", status: "idle", updatedAt: "2026-11-30T00:00:00Z", cwd: "/home/dev/repos/site", workspaceId: "workspace" };
+  const sent = [];
+  const uploads = [];
+  const ref = {
+    refresh: async () => {}, current: () => initial,
+    send: async (text, options) => { sent.push({ text, options }); },
+    timeline: { refetch: async () => ({ agent: initial, entries: sent.length ? [{ item: { type: "user_message", messageId: sent.at(-1).options.messageId }, turnId: "turn-1", timestamp: initial.updatedAt, seqEnd: 1 }, { item: { type: "assistant_message", text: "reading" }, turnId: "turn-1", seqStart: 2 }] : [] }) }
+  };
+  const client = {
+    connect: async () => {}, close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "host" }, hosts: [] }) },
+    agents: { ref: () => ref },
+    ...(uploadFile === null ? {} : {
+      uploadFile: uploadFile ?? (async (input) => {
+        uploads.push(input);
+        return { requestId: "r", error: null, file: { type: "uploaded_file", id: `upload_${uploads.length}`, fileName: input.fileName, mimeType: input.mimeType, size: input.bytes.byteLength, path: `/home/dev/.paseo/uploads/upload_${uploads.length}/${input.fileName}` } };
+      })
+    })
+  };
+  const args = { config: { paseo: { enabled: true } }, thread: paseoThread(initial, "host"), text: "Use the attached plan.", store: { dir }, actionId: "action", base: { messageHash: "hash", playbook: "owner-message" }, factory: () => client, blobs };
+  return { args, sent, uploads, blobs, dir };
+}
+
+test("Paseo delivery uploads the file to the chat's host, verifies it, and names it in the one message", async (t) => {
+  const f = paseoSetup(t);
+  const bytes = Buffer.from("synthetic Mac file\n");
+  const blob = f.blobs.putBytes(bytes, { name: "plan.md", mimeType: "text/markdown" });
+  const result = await deliverPaseo({ ...f.args, files: [{ id: blob.id, name: "plan.md" }] });
+  assert.equal(result.status, "sent");
+  assert.equal(f.uploads.length, 1);
+  assert.deepEqual(Buffer.from(f.uploads[0].bytes), bytes);
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /^Use the attached plan\.\n\n---\nAttached by the owner/);
+  assert.match(f.sent[0].text, new RegExp(`plan\\.md: ${bytes.length} bytes, sha256 ${blob.id}\\n  /home/dev/\\.paseo/uploads/upload_1/plan\\.md`));
+  // A later handoff of the same file to the same host reuses that upload.
+  const second = await deliverPaseo({ ...f.args, actionId: "action-2", base: { messageHash: "hash-2", playbook: "owner-message" }, files: [{ id: blob.id, name: "plan.md" }] });
+  assert.equal(f.uploads.length, 1, "uploaded once");
+  assert.ok(["sent", "blocked"].includes(second.status));
+});
+
+test("a host that cannot take files, or takes them wrong, receives nothing", async (t) => {
+  const noUpload = paseoSetup(t, { uploadFile: null });
+  const blob = noUpload.blobs.putBytes(Buffer.from("x"), { name: "a.txt", mimeType: "text/plain" });
+  const refused = await deliverPaseo({ ...noUpload.args, files: [{ id: blob.id, name: "a.txt" }] });
+  assert.equal(refused.status, "blocked");
+  assert.match(refused.detail, /can't receive files.*nothing was sent/);
+  assert.equal(noUpload.sent.length, 0);
+
+  const truncating = paseoSetup(t, { uploadFile: async (input) => ({ requestId: "r", error: null, file: { type: "uploaded_file", id: "u", fileName: input.fileName, mimeType: input.mimeType, size: input.bytes.byteLength - 1, path: "/tmp/u" } }) });
+  const blob2 = truncating.blobs.putBytes(Buffer.from("abcdef"), { name: "b.txt", mimeType: "text/plain" });
+  const short = await deliverPaseo({ ...truncating.args, files: [{ id: blob2.id, name: "b.txt" }] });
+  assert.equal(short.status, "blocked");
+  assert.match(short.detail, /arrived as 5 bytes instead of 6; nothing was sent/);
+  assert.equal(truncating.sent.length, 0);
+
+  const failing = paseoSetup(t, { uploadFile: async () => ({ requestId: "r", error: "disk full", file: null }) });
+  const blob3 = failing.blobs.putBytes(Buffer.from("abc"), { name: "c.txt", mimeType: "text/plain" });
+  const full = await deliverPaseo({ ...failing.args, files: [{ id: blob3.id, name: "c.txt" }] });
+  assert.equal(full.status, "blocked");
+  assert.match(full.detail, /refused "c\.txt" \(disk full\); nothing was sent/);
+  assert.equal(failing.sent.length, 0);
+});
+
+test("files never go by a non-Paseo route: the handoff is refused whole", async () => {
+  const { createExecutor } = await import("../src/fleet/executor.js");
+  const ran = [];
+  const executor = createExecutor({ config: { paths: {}, bins: {}, limits: {} }, run: async (...args) => { ran.push(args); return { code: 0, stdout: "", stderr: "" }; } });
+  const thread = { key: "codex:local:t1", kind: "codex", id: "t1", agentStatus: "idle", meta: {}, prRefs: [] };
+  const result = await executor.deliver({ thread, message: "Read the file.", route: "codex-exec", playbook: "owner-message", files: [{ id: "a".repeat(64), name: "f.txt" }] });
+  assert.equal(result.status, "blocked");
+  assert.equal(ran.length, 0);
+});
+
+test("from the main: a long brief crosses the link in bounded chunks and arrives as one pointer send", async (t) => {
+  const { createFleetCapability, RemoteFleetSupervisor } = await import("../src/fleet/remote.js");
+  const { supervisor, delivered } = fixture(t);
+  const key = paseoChat(supervisor);
+  const capability = createFleetCapability(supervisor);
+  const bodies = [];
+  const runtime = { nodeCapabilities: { dispatch: async (...args) => {
+    bodies.push({ path: args[3]?.path, bytes: Buffer.byteLength(JSON.stringify(args[3]?.body ?? {})) });
+    return capability.invoke(args[2], args[3]);
+  } } };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "fleet-computer" });
+  const brief = syntheticBrief(1500);
+  assert.ok(Buffer.byteLength(brief) > 256 * 1024, "larger than one link request");
+  const result = await remote.sendOwnerMessage(key, brief, { idempotencyKey: "act_remote_brief" });
+  assert.equal(result.delivery.status, "sent");
+  const chunks = bodies.filter((b) => b.path === "/fleet/api/handoff-files");
+  assert.ok(chunks.length >= 3);
+  assert.ok(bodies.every((b) => b.bytes < 256 * 1024), "every request fits the link");
+  assert.equal(delivered.length, 1);
+  assert.match(delivered[0].message, /attached as a file instead of being split or shortened/);
+  assert.equal(supervisor.handoffBlobs.read(delivered[0].files[0].id).bytes.toString("utf8"), brief);
+});

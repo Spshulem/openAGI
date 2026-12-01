@@ -694,6 +694,10 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
 
   var CHAT_MAX = 12;
   var REPLY_MAX = 2000;
+  // A message to a chat ('t:' target): the hub carries long text whole, as a
+  // file when it is longer than a chat message. A card reply keeps REPLY_MAX.
+  var THREAD_SEND_MAX = 400000;
+  function replyLimit(target) { return String(target && target.id || '').indexOf('t:') === 0 ? THREAD_SEND_MAX : REPLY_MAX; }
   // Unsent words by reply target ('q:' + question id, 't:' + thread key),
   // kept across repaints; open question chats; sends in flight.
   var drafts = new Map();
@@ -861,7 +865,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
       return;
     }
     var area = el('textarea', 'reply', null, parent);
-    area.maxLength = REPLY_MAX;
+    area.maxLength = replyLimit(target);
     area.rows = 3;
     area.placeholder = target.hint;
     area.value = drafts.get(target.id) || '';
@@ -889,7 +893,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   async function sendReply(target, area, b, key) {
     var text = String(area.value || '').trim();
     if (!text) { say('Type a reply first.', true); return; }
-    if (text.length > REPLY_MAX) { say('Keep it within ' + REPLY_MAX + ' characters.', true); return; }
+    if (text.length > replyLimit(target)) { say('Keep it within ' + replyLimit(target) + ' characters.', true); return; }
     if (replying.has(target.id)) return;
     replying.add(target.id);
     b.disabled = true;

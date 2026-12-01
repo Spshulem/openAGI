@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { writeJsonAtomic } from "../file-utils.js";
 import { clampText, redactSecrets, shortHash } from "./contracts.js";
 import { withPaseo, hostApi, providerLimitNotice } from "./sources/paseo.js";
+import { attachmentManifest } from "./handoff-blobs.js";
 
 const active = new Set();
 
@@ -1008,7 +1009,47 @@ export function paseoImagesHash(images) {
 // the chat existed (a held handoff resuming), so it must never be read as an
 // answer to one: with a prompt open it is refused before anything is sent,
 // and it never spawns a replacement session.
-export async function deliverPaseo({ config, thread, text, store, actionId, base, factory, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, queue = false, holdOnPermission = false, noPermissionReply = false } = {}) {
+// Each file is uploaded through the chat's own Paseo host (the bytes land on
+// the machine the agent runs on) and checked against what was sent. A file
+// already uploaded there for this chat is reused, so a retry neither uploads
+// nor announces it twice.
+export async function uploadHandoffFiles({ api, serverId, files, blobs }) {
+  if (!blobs) return { error: "Files can't be handed off from this fleet computer; nothing was sent" };
+  if (typeof api?.uploadFile !== "function") {
+    return { error: "This chat's Paseo host can't receive files (its daemon has no file upload); nothing was sent. Update Paseo on that host or send the text without files" };
+  }
+  const out = [];
+  for (const ref of files) {
+    const meta = blobs.describe(ref?.id);
+    if (!meta) return { error: `The file "${clampText(String(ref?.name ?? ref?.id ?? ""), 80)}" is not on the fleet computer (upload incomplete or expired); nothing was sent. Attach it again` };
+    const name = ref.name || meta.name;
+    const earlier = blobs.uploadReceipt(serverId, ref.id, name);
+    if (earlier?.path && earlier.size === meta.size) {
+      out.push({ id: ref.id, name, size: meta.size, path: earlier.path });
+      continue;
+    }
+    const blob = blobs.read(ref.id);
+    if (!blob) return { error: `The file "${clampText(name, 80)}" failed its integrity check on the fleet computer; nothing was sent. Attach it again` };
+    let res;
+    try {
+      res = await api.uploadFile({ fileName: name, mimeType: blob.mimeType, bytes: blob.bytes });
+    } catch (error) {
+      return { error: `Could not upload "${clampText(name, 80)}" to this chat's host (${clampText(redactSecrets(String(error?.message ?? error)), 120)}); nothing was sent` };
+    }
+    const file = res?.file ?? null;
+    if (res?.error || !file?.path) {
+      return { error: `This chat's host refused "${clampText(name, 80)}" (${clampText(redactSecrets(String(res?.error ?? "no file path returned")), 120)}); nothing was sent` };
+    }
+    if (Number(file.size) !== blob.bytes.length) {
+      return { error: `"${clampText(name, 80)}" arrived as ${file.size} bytes instead of ${blob.bytes.length}; nothing was sent` };
+    }
+    blobs.recordUpload(serverId, ref.id, name, { path: file.path, size: blob.bytes.length, uploadId: file.id ?? null });
+    out.push({ id: ref.id, name, size: blob.bytes.length, path: file.path });
+  }
+  return { files: out };
+}
+
+export async function deliverPaseo({ config, thread, text, store, actionId, base, factory, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, queue = false, holdOnPermission = false, noPermissionReply = false, files = null, blobs = null } = {}) {
   const blocked = detail => ({ status: "blocked", route: "paseo-send", actionId, detail });
   const ownerInitiated = OWNER_PLAYBOOKS.has(base?.playbook);
   const silentStuckRecovery = !ownerInitiated
@@ -1238,6 +1279,15 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
       if (statusCheckFor) {
         text = PASEO_STATUS_CHECK_TEXT;
         substitutedStatusCheck = true;
+      }
+      // The owner's files go to this chat's own Paseo host first, then the
+      // one message names them. The handoff is one unit: if any file cannot
+      // reach the host intact, nothing is sent.
+      const handoffFiles = Array.isArray(files) && !statusCheckFor ? files : [];
+      if (handoffFiles.length) {
+        const uploaded = await uploadHandoffFiles({ api, serverId: thread.meta.serverId, files: handoffFiles, blobs });
+        if (uploaded.error) return blocked(uploaded.error);
+        text = `${text}${attachmentManifest(uploaded.files)}`;
       }
       const messageId = randomUUID();
       sentMessageId = messageId;

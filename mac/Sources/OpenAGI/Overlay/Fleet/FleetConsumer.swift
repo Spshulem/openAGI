@@ -48,6 +48,10 @@ final class FleetConsumer: ObservableObject {
   @Published private(set) var drafts: [String: String] = [:]
   /// Optional image payloads attached to a workspace reply, keyed by FleetOpenItem.key.
   @Published var pendingReplyImages: [String: [[String: Any]]] = [:]
+  /// Files the owner picked for a chat reply, by reply slot.
+  @Published var pendingReplyFiles: [String: [FleetHandoffFile]] = [:]
+  /// One idempotency nonce per draft until the hub takes it.
+  private var replyNonces: [String: String] = [:]
   /// FleetOpenItem keys with a reply in flight.
   @Published private(set) var replyInFlight: Set<String> = []
   /// Each item's last reply result, under its reply box.
@@ -493,7 +497,7 @@ final class FleetConsumer: ObservableObject {
     }
     let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
     let effective = trimmed.isEmpty && !images.isEmpty ? "Please inspect the attached image(s)." : trimmed
-    guard FleetReplyTarget.message(effective) != nil else {
+    guard FleetReplyTarget.message(effective, limit: FleetReplyTarget.limit(for: targetItem)) != nil else {
       return FleetNote(text: "Enter a message or attach a photo first.", isError: true)
     }
     let slot = targetItem.key
@@ -511,12 +515,18 @@ final class FleetConsumer: ObservableObject {
     replyNotes[item.key] = nil
   }
 
+  /// A line under an item's reply box (a file that could not be attached).
+  func noteReply(_ text: String, isError: Bool, for item: FleetOpenItem) {
+    replyNotes[item.key] = FleetNote(text: text, isError: isError)
+  }
+
   /// Sends the item's draft. The draft stays until the hub takes it (sent
   /// or queued): a refusal, an older hub's 400, or no answer keeps it.
   func sendReply(_ item: FleetOpenItem) async {
     let slot = item.key
-    guard !replyInFlight.contains(slot), let submitted = drafts[slot], let message = FleetReplyTarget.message(submitted) else { return }
+    guard !replyInFlight.contains(slot), let submitted = drafts[slot], let message = FleetReplyTarget.message(submitted, limit: FleetReplyTarget.limit(for: item)) else { return }
     let attachedImages = pendingReplyImages[slot] ?? []
+    let attachedFiles = pendingReplyFiles[slot] ?? []
     var target = replyTarget(item)
     if case let .question(id) = item, !attachedImages.isEmpty {
       if let tk = question(id)?.threadKey {
@@ -541,6 +551,10 @@ final class FleetConsumer: ObservableObject {
       path = "/fleet/api/send"
       body = ["threadKey": key, "message": message]
       if !attachedImages.isEmpty { body["images"] = attachedImages }
+      if !attachedFiles.isEmpty { body["files"] = attachedFiles.map(\.reference) }
+      let nonce = replyNonces[slot] ?? UUID().uuidString
+      replyNonces[slot] = nonce
+      body["idempotencyKey"] = FleetHandoffFile.idempotencyKey(nonce: nonce, threadKey: key, message: message, files: attachedFiles)
     case let .none(why):
       replyNotes[slot] = FleetNote(text: why, isError: true)
       return
@@ -552,6 +566,14 @@ final class FleetConsumer: ObservableObject {
     replyInFlight.insert(slot)
     defer { replyInFlight.remove(slot) }
     replyNotes[slot] = nil
+    // Files first, each whole on the fleet computer; any failure sends
+    // nothing and keeps the draft and the files to try again.
+    for file in attachedFiles {
+      if let problem = await uploadHandoffFile(file) {
+        replyNotes[slot] = FleetNote(text: "Couldn't hand off \(file.name): \(problem). Nothing was sent.", isError: true)
+        return
+      }
+    }
     var req = request(path: path, method: "POST", timeout: 150)
     req.httpBody = try? JSONSerialization.data(withJSONObject: body)
     do {
@@ -561,6 +583,8 @@ final class FleetConsumer: ObservableObject {
       if note.taken {
         drafts[slot] = Self.unsentRest(drafts[slot], submitted: submitted)
         pendingReplyImages[slot] = nil
+        pendingReplyFiles[slot] = nil
+        replyNonces[slot] = nil
       }
       replyNotes[slot] = note.note
       if (200..<300).contains(code) {
@@ -1170,6 +1194,36 @@ final class FleetConsumer: ObservableObject {
   private func setActionError(_ message: String) {
     lastError = message
     refreshOwnsError = false
+  }
+
+  /// One picked file to the fleet computer, chunk by chunk, resuming from
+  /// what it reports; a resent chunk is harmless. nil when the whole file is
+  /// there and matched its sha256, else why not.
+  private func uploadHandoffFile(_ file: FleetHandoffFile) async -> String? {
+    var offset = 0
+    var failures = 0
+    while true {
+      var req = request(path: "/fleet/api/handoff-files", method: "POST", timeout: 60)
+      req.httpBody = try? JSONSerialization.data(withJSONObject: file.chunkBody(offset: offset))
+      do {
+        let (data, response) = try await send(req)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        guard (200..<300).contains(code), let result = json?["file"] as? [String: Any] else {
+          if code == 404 || code == 503 { return "this supervisor can't take files yet; update OpenAGI on the fleet computer" }
+          return (json?["error"] as? String) ?? "the fleet computer refused it (HTTP \(code))"
+        }
+        if (result["status"] as? String) == "complete" { return nil }
+        guard let received = (result["received"] as? NSNumber)?.intValue, received > offset else {
+          return "the upload stopped making progress"
+        }
+        offset = received
+        failures = 0
+      } catch {
+        failures += 1
+        if failures > 3 { return "couldn't reach the supervisor" }
+      }
+    }
   }
 
   private func request(path: String, method: String, timeout: TimeInterval) -> URLRequest {

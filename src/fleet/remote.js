@@ -16,8 +16,9 @@ import { buildActiveSummary, buildCatchUpSummary, buildSupervisorCard, buildSupe
 import { batchActCards, normalizeBatchCardsInput } from './coordinator.js';
 import { isSuppressedByQuietCadence, normalizePreferences } from './preferences.js';
 import { rankCombinedSearchResults, searchFleet } from './search.js';
+import { INLINE_TEXT_MAX, longTextFileName, longTextPointer, uploadInChunks } from './handoff-blobs.js';
 
-const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|screen|click|feedback|diagnose|search|workspaces|hierarchy|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|preferences|route|tasks\/claim|sessions\/start|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
+const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|search|workspaces|hierarchy|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|preferences|route|tasks\/claim|sessions\/start|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
 
 export function createFleetCapability(supervisor) {
   const route = createFleetRoute({ supervisor });
@@ -631,12 +632,27 @@ export class RemoteFleetSupervisor {
   // all; one it received but did not answer may have gone out, so its own
   // receipt decides, and with none it is reported unconfirmed, never sent
   // and never sent twice. Every attempt is in the result.
-  async sendOwnerMessage(threadKey, message, { queue = undefined, images = null, idempotencyKey = null } = {}) {
+  async putHandoffFileChunk(input = {}) {
+    return (await this.request('POST', '/fleet/api/handoff-files', input))?.file ?? null;
+  }
+
+  async sendOwnerMessage(threadKey, message, { queue = undefined, images = null, idempotencyKey = null, files = null } = {}) {
+    // Text longer than a chat message crosses the link as a file, in chunks,
+    // and the message becomes the same pointer the fleet computer would
+    // write; nothing is cut or split.
+    let fileRefs = Array.isArray(files) && files.length ? files.map((f) => ({ id: f.id, ...(f.name ? { name: f.name } : {}) })) : null;
+    const raw = String(message ?? '').trim();
+    if (raw.length > INLINE_TEXT_MAX) {
+      const bytes = Buffer.from(raw, 'utf8');
+      const ref = await uploadInChunks((input) => this.putHandoffFileChunk(input), bytes, { name: longTextFileName(bytes), mimeType: 'text/markdown' });
+      fileRefs = [ref, ...(fileRefs ?? []).filter((f) => f.id !== ref.id)];
+      message = longTextPointer(raw, ref.id);
+    }
     const hasImages = Array.isArray(images) && images.length > 0;
     // The approval's key travels with every attempt: the fleet computer
     // never carries out the same approval twice, and holds it while the
     // chat's host is offline.
-    const body = { threadKey, message, ...(typeof queue === 'boolean' ? { queue } : {}), ...(hasImages ? { images } : {}), ...(idempotencyKey ? { idempotencyKey } : {}) };
+    const body = { threadKey, message, ...(typeof queue === 'boolean' ? { queue } : {}), ...(hasImages ? { images } : {}), ...(fileRefs ? { files: fileRefs } : {}), ...(idempotencyKey ? { idempotencyKey } : {}) };
     const startedAt = Date.now();
     const known = new Set((Array.isArray(this.state.actions) ? this.state.actions : []).map((action) => action?.id).filter(Boolean));
     const attempts = [];

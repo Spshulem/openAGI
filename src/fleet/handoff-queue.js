@@ -38,7 +38,7 @@ export class HandoffQueue {
   // A newer approved handoff to the same chat replaces one still waiting
   // there: the owner approved again, and the latest instruction wins, so
   // the chat never receives both.
-  enqueue({ key, threadKey, serverId = null, message, images = null, reason, createdAt = null, supersedeExisting = true, status = "waiting" }) {
+  enqueue({ key, threadKey, serverId = null, message, images = null, files = null, reason, createdAt = null, supersedeExisting = true, status = "waiting" }) {
     const existing = this.get(key);
     if (existing) return { entry: existing, created: false };
     const at = new Date(this.now()).toISOString();
@@ -55,6 +55,7 @@ export class HandoffQueue {
     const entry = {
       key, threadKey, serverId, message,
       ...(Array.isArray(images) && images.length ? { images } : {}),
+      ...(Array.isArray(files) && files.length ? { files } : {}),
       status, createdAt: created, updatedAt: at, attempts: 0, nextTryAt: at,
       detail: reason
     };

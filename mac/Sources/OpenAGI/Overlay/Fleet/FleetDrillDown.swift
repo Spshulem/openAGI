@@ -68,14 +68,23 @@ enum FleetReplyTarget: Equatable {
   }
 
   /// The words to send, or nil when there are none or too many.
-  static func message(_ draft: String) -> String? {
+  static func message(_ draft: String, limit: Int = maxLength) -> String? {
     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-    return text.isEmpty || length(text) > maxLength ? nil : text
+    return text.isEmpty || length(text) > limit ? nil : text
+  }
+
+  /// A chat takes the owner's text whole (the hub hands long text to it as
+  /// a file); a question card's reply keeps its short cap.
+  static func limit(for item: FleetOpenItem) -> Int {
+    if case .thread = item { return threadMaxLength }
+    return maxLength
   }
 
   /// Measured as the hub measures it: JavaScript's UTF-16 length.
   static func length(_ text: String) -> Int { text.utf16.count }
 
-  /// The hub's SEND_MAX and the question reply's cap.
+  /// The question reply's cap (the hub's REPLY_MAX).
   static let maxLength = 2000
+  /// A message to a chat (the hub's SEND_MAX, src/fleet/handoff-blobs.js MAX_OWNER_TEXT).
+  static let threadMaxLength = 400_000
 }

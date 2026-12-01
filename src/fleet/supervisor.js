@@ -6,6 +6,7 @@
 // Needs-you questions are raised in every mode. The constructor has no side
 // effects; hosted-interface calls start() on listen and stop() on close.
 
+import { HandoffBlobStore, INLINE_TEXT_MAX, MAX_HANDOFF_FILES, MAX_OWNER_TEXT, isBlobId, longTextArtifact } from "./handoff-blobs.js";
 import { composeItemsReply, withItemState, questionItemsFor, GROUP_OPTION_RE } from "./decision-items.js";
 import path from "node:path";
 import fs from "node:fs";
@@ -1071,10 +1072,22 @@ export class FleetSupervisor {
     return this._storage;
   }
 
+  // Files and long text the owner hands to a chat, by content, until they
+  // are uploaded to that chat's Paseo host (handoff-blobs.js).
+  get handoffBlobs() {
+    this._handoffBlobs ??= this.deps.handoffBlobs ?? new HandoffBlobStore({ dir: path.join(this.store.dir, "handoff-files"), now: () => this.now() });
+    return this._handoffBlobs;
+  }
+
+  // One chunk of a file the owner's paired device hands to a chat.
+  putHandoffFileChunk(input = {}) {
+    return this.handoffBlobs.putChunk(input);
+  }
+
   get executor() {
     if (!this._executor) {
       const executor = this.deps.executor ?? createExecutor({
-        config: this.config, run: this.deps.run, store: this.store, readLivePeers: this.deps.readLivePeers ?? claude.readLivePeers,
+        config: this.config, run: this.deps.run, store: this.store, handoffBlobs: this.handoffBlobs, readLivePeers: this.deps.readLivePeers ?? claude.readLivePeers,
         refreshThread: (thread) => this.refreshThread(thread),
         ui: this.uiDriver, knownThreads: () => [...this.lastThreads.values()]
       });
@@ -3058,9 +3071,42 @@ export class FleetSupervisor {
   // idempotencyKey: the owner approval this send carries out. The same
   // approval is never sent twice, and if the chat's Paseo host is offline
   // it is held (status "queued") and sent when the host is back.
+  // The owner's words and files as one handoff. Text longer than a chat
+  // message becomes a Markdown file (exact bytes) with a pointer message that
+  // says so; nothing is split or cut. Every file must already be complete on
+  // this computer, or nothing is sent.
+  prepareHandoffPayload(raw, files) {
+    const refs = [];
+    if (files !== undefined && files !== null) {
+      if (!Array.isArray(files) || files.length > MAX_HANDOFF_FILES) return { error: `Hand off at most ${MAX_HANDOFF_FILES} files at once; nothing was sent.` };
+      for (const f of files) {
+        if (!f || typeof f !== "object" || !isBlobId(f.id)) return { error: "A handed-off file reference is malformed; nothing was sent." };
+        const meta = this.handoffBlobs.describe(f.id);
+        if (!meta) return { error: `The file "${clampText(String(f.name ?? f.id), 80)}" never finished uploading to the fleet computer (or expired); nothing was sent. Attach it again.` };
+        refs.push({ id: f.id, name: typeof f.name === "string" && f.name.trim() ? f.name.trim().slice(0, 160) : meta.name });
+      }
+    }
+    if (raw.length > MAX_OWNER_TEXT) {
+      return { error: `This message is ${raw.length.toLocaleString("en-US")} characters; the most one handoff carries is ${MAX_OWNER_TEXT.toLocaleString("en-US")}. Nothing was sent. Attach it as a file instead.` };
+    }
+    if (raw.length > INLINE_TEXT_MAX) {
+      const artifact = longTextArtifact(this.handoffBlobs, raw);
+      return { text: artifact.message, files: [artifact.file, ...refs.filter((r) => r.id !== artifact.file.id)] };
+    }
+    return { text: raw, files: refs.length ? refs : null };
+  }
+
   async sendOwnerMessage(threadKey, message, opts = {}) {
     const { idempotencyKey = null, resume = false } = opts ?? {};
-    const text = String(message ?? "").trim();
+    const raw = String(message ?? "").trim();
+    let text = raw;
+    const prepared = this.prepareHandoffPayload(raw, opts?.files);
+    if (prepared.error) {
+      const action = this.store.recordAction({ threadKey: String(threadKey ?? "").trim() || null, playbook: "owner-message", status: "blocked", route: null, detail: prepared.error });
+      return { delivery: { status: "blocked", route: null, detail: prepared.error, actionId: action?.id ?? null } };
+    }
+    text = prepared.text;
+    opts = { ...(opts ?? {}), files: prepared.files };
     if (!text) return { delivery: { status: "blocked", route: null, detail: "empty message" } };
     const key = typeof idempotencyKey === "string" && idempotencyKey.trim() ? idempotencyKey.trim().slice(0, 160) : null;
     if (key && !resume) {
@@ -3089,7 +3135,7 @@ export class FleetSupervisor {
     return await this._deliverOwnerMessage(threadKey, text, { ...opts, key });
   }
 
-  async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null } = {}) {
+  async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null } = {}) {
     const startedAt = Date.now();
     // Capture the approval/send-start boundary before awaiting delivery so any
     // owner cancellation written while the initial attempt is in flight makes
@@ -3184,7 +3230,7 @@ export class FleetSupervisor {
         const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "paseo-queue", detail });
         return { delivery: { status: "blocked", route: "paseo-queue", detail, actionId: action.id, duplicate: true } };
       }
-      return this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, detail: HELD_BEHIND_PERMISSION, permissionRequired: true });
+      return this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, files, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, detail: HELD_BEHIND_PERMISSION, permissionRequired: true });
     }
     if (permissionPending && ownerChoice == null) {
       const detail = "permission prompt pending; message was not sent. Answer the prompt first, then retry the handoff";
@@ -3212,7 +3258,7 @@ export class FleetSupervisor {
     // explicitly asks to steer/interrupt immediately) so we never interrupt mid-turn
     // work or spawn duplicate Continue/Resume agents.
     const effectiveQueue = isPaseoSend ? (queue !== false) : (queue === true);
-    const enqueueBusyPaseo = () => this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, detail: QUEUED_BEHIND_TURN });
+    const enqueueBusyPaseo = () => this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, files, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, detail: QUEUED_BEHIND_TURN });
     const pausedForHuman = Boolean(
       thread.state === "needs-human"
       || thread.requiresAttention === true
@@ -3244,6 +3290,7 @@ export class FleetSupervisor {
       deadlineAt,
       queue: effectiveQueue,
       images,
+      ...(Array.isArray(files) && files.length ? { files } : {}),
       recoverDisconnected: resume ? false : recoverDisconnected,
       ...(risky ? { typedOnly: true } : {}),
       ...(ownerChoice != null ? { ownerChoice } : {}),
@@ -3254,7 +3301,7 @@ export class FleetSupervisor {
     }).catch((error) => ({ status: "blocked", unconfirmed: true, route,
       detail: `the send stopped before it was confirmed (${clampText(redactSecrets(String(error?.message ?? error ?? "unknown error")), 120)}); it may have reached the agent. Not sent again so it cannot arrive twice` }));
     if (isPaseoSend && !resume && ownerChoice == null && delivery?.status === "busy" && delivery?.permissionRequired === true) {
-      return this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, detail: HELD_BEHIND_PERMISSION, permissionRequired: true });
+      return this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, files, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, detail: HELD_BEHIND_PERMISSION, permissionRequired: true });
     }
     if (isPaseoSend && effectiveQueue && delivery?.status === "busy") {
       if (resume) {
@@ -3298,7 +3345,7 @@ export class FleetSupervisor {
           const superseded = this.handoffs.update(key, { status: "superseded", detail: "replaced by a newer owner send while the offline attempt was in flight" });
           return { delivery: handoffDelivery(superseded) };
         }
-        const { entry } = this.handoffs.enqueue({ key, threadKey: thread.key, serverId: thread.meta?.serverId ?? null, message: text, images,
+        const { entry } = this.handoffs.enqueue({ key, threadKey: thread.key, serverId: thread.meta?.serverId ?? null, message: text, images, files,
           reason: `held: Paseo host ${thread.meta?.serverId ?? "for this chat"} is offline`, createdAt: approvalStartedAt });
         const prefixedHash = shortHash(text.startsWith(SUPERVISOR_PREFIX) ? text : `${SUPERVISOR_PREFIX} ${text}`);
         this.store.recordAction({ threadKey: thread.key, playbook: "owner-message", status: "queued", route, messageHash: prefixedHash, detail: `${entry.detail}; sends when the host is back (approval ${key})` });
@@ -3442,7 +3489,7 @@ export class FleetSupervisor {
         this.handoffs.update(entry.key, { dispatchingAt: new Date(this.now()).toISOString() });
         let delivery;
         try {
-          delivery = (await this.sendOwnerMessage(entry.threadKey, entry.message, { images: entry.images ?? null, resume: true, recoverDisconnected: false }))?.delivery ?? null;
+          delivery = (await this.sendOwnerMessage(entry.threadKey, entry.message, { images: entry.images ?? null, files: entry.files ?? null, resume: true, recoverDisconnected: false }))?.delivery ?? null;
         } catch (error) {
           delivery = { status: "blocked", detail: clampText(String(error?.message ?? error), 200) };
         }
@@ -3509,11 +3556,12 @@ export class FleetSupervisor {
   // or paused on a permission prompt), queued durably: the queue dedupes by
   // text and approval key, and drainQueuedOwnerMessages sends them in order
   // once the chat can take them. Never sent twice, never silently dropped.
-  holdOwnerMessageForPaseo({ effectiveKey, thread, text, images = null, goalId = null, ownerChoice = null, key = null, questionId = null, questionAnswer = null, questionItemIds = null, approvalStartedAt, redirectedFrom = null, detail, permissionRequired = false }) {
+  holdOwnerMessageForPaseo({ effectiveKey, thread, text, images = null, files = null, goalId = null, ownerChoice = null, key = null, questionId = null, questionAnswer = null, questionItemIds = null, approvalStartedAt, redirectedFrom = null, detail, permissionRequired = false }) {
     const queued = this.store.enqueueOwnerMessage({
       threadKey: effectiveKey,
       message: text,
       images,
+      files,
       goalId,
       ownerChoice,
       source: "owner-message",
@@ -3532,6 +3580,7 @@ export class FleetSupervisor {
         serverId: thread.meta?.serverId ?? null,
         message: text,
         images,
+        files,
         reason: detail,
         createdAt: approvalStartedAt,
         supersedeExisting: false,
@@ -3699,6 +3748,7 @@ export class FleetSupervisor {
         queue: true,
         holdOnPermission: entry.ownerChoice == null,
         images: entry.images ?? null,
+        ...(Array.isArray(entry.files) && entry.files.length ? { files: entry.files } : {}),
         recoverDisconnected: false,
         ...(entry.ownerChoice != null ? { ownerChoice: entry.ownerChoice } : {})
       });
