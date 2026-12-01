@@ -36,7 +36,7 @@ const TOOLS = [
 
 // Each runtime gets its own token; the server accepts only tokens it issued.
 function fakeOAuthMcp() {
-  const state = { validTokens: new Set(), discovery: 0, toolCalls: [] };
+  const state = { validTokens: new Set(), discovery: 0, toolCalls: [], initializes: 0 };
   const fetchImpl = async (input, init = {}) => {
     const url = new URL(typeof input === "string" ? input : input.url);
     if (url.origin !== ORIGIN) throw new Error(`unexpected fetch ${url.origin}`);
@@ -58,6 +58,7 @@ function fakeOAuthMcp() {
     const reply = (result) => new Response(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }), {
       status: 200, headers: { "content-type": "application/json", "mcp-session-id": "fake-session" }
     });
+    if (message.method === "initialize") state.initializes += 1;
     if (message.method === "initialize") return reply({ protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "fake-time", version: "1" } });
     if (message.method === "tools/list") return reply({ tools: TOOLS });
     if (message.method === "tools/call") {
@@ -211,6 +212,45 @@ test("a fresh runtime with the login already saved exposes the tools on its firs
   } finally {
     await fresh.runtime.mcp.disconnectAll();
     fs.rmSync(fresh.dataDir, { recursive: true, force: true });
+  }
+});
+
+test("concurrent calls share one silent reconnect; only an interactive authorization in flight fails fast", async () => {
+  const mcp = fakeOAuthMcp();
+  const main = makeRuntime("openagi-scope-concurrent-", { role: "main", pairedNodes: 1 });
+  try {
+    await withFakeFetch(mcp, async () => {
+      authorize(main.dataDir, "rize", "main-token", mcp);
+      // Both calls arrive while the server is disconnected. The first starts
+      // a silent reconnect; the second must await it, not fail.
+      const calls = await Promise.all([
+        invoke(main.runtime, "run_mcp_tool", { server: "rize", tool: "list_my_time_entries" }),
+        invoke(main.runtime, "run_mcp_tool", { server: "rize", tool: "list_my_time_entries" })
+      ]);
+      assert.deepEqual(calls.map((call) => call.ok), [true, true], JSON.stringify(calls.map((call) => call.error)));
+      assert.equal(mcp.state.initializes, 1, "one shared reconnect");
+
+      // A silent boot reconnect in flight is shared the same way.
+      await main.runtime.mcp.disconnect("rize");
+      const boot = main.runtime.mcp.connectAll({ silent: true });
+      const during = await invoke(main.runtime, "run_mcp_tool", { server: "rize", tool: "list_my_time_entries" });
+      await boot;
+      assert.equal(during.ok, true, during.error);
+
+      // An interactive connect waiting on a browser is not queued behind.
+      await main.runtime.mcp.disconnect("rize");
+      let release;
+      main.runtime.mcp.connecting.set("rize", { silent: false, promise: new Promise((resolve) => { release = resolve; }) });
+      const blocked = await invoke(main.runtime, "run_mcp_tool", { server: "rize", tool: "list_my_time_entries" });
+      release();
+      main.runtime.mcp.connecting.delete("rize");
+      assert.equal(blocked.ok, false);
+      assert.match(blocked.error, /still connecting/);
+      assert.equal(mcp.state.discovery, 0);
+    });
+  } finally {
+    await main.runtime.mcp.disconnectAll();
+    fs.rmSync(main.dataDir, { recursive: true, force: true });
   }
 });
 

@@ -767,9 +767,12 @@ export class McpRegistry {
       if (!status.registered) {
         throw mcpUnavailable(unavailableCallMessage({ status: { ...status, name: serverName }, host: this.hostContext() }), "MCP_SERVER_NOT_REGISTERED");
       }
-      if (this.isConnecting(name)) {
-        // Don't queue a chat turn behind an authorization that may take
-        // minutes (or never finish from this device).
+      // A silent reconnect already in flight (boot, or a concurrent call) is
+      // shared: connect() coalesces silent callers. Only an interactive
+      // attempt is refused, because it may be waiting minutes on a browser
+      // authorization that never finishes from this device.
+      const inflight = this.connecting.get(name);
+      if (inflight && !inflight.silent) {
         throw mcpUnavailable(`MCP server "${name}" is still connecting on ${this.hostContext().role === "node" ? "this computer" : "this runtime"}; try again when it finishes.`, "MCP_CONNECTING");
       }
       try {
