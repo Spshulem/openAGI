@@ -226,3 +226,56 @@ test("compact outreach omits actions needing text or a plan view on creation and
   assert.equal(outreach.list().length, 1);
   assert.equal(store.question(question.id).status, "open");
 });
+
+// The owner's Later: while snoozed the question is neither posted nor pushed
+// (and its outreach copy, dropped by the snooze, is not put back); after the
+// snooze it comes back without a push, a first one included, and without a
+// follow-up reminder.
+test("a snoozed question is not posted or pushed, and coming back is never a push", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-notify-snooze-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const config = resolveFleetConfig({}, { home, push: "buzzkit" });
+  let now = NOON.getTime();
+  const store = new FleetStore({ dir: path.join(home, "fleet"), now: () => now });
+  const outreach = new OutreachStore({ dir: path.join(home, "outreach") });
+  const fetches = [];
+  const notifier = createNotifier({ config, store, runtime: { outreach }, now: () => new Date(now), log: () => {},
+    fetchImpl: async (url, init) => { fetches.push(JSON.parse(init.body)); return { ok: true, status: 200 }; } });
+  const ask = (n) => store.upsertQuestion({ dedupeKey: `ready:o/r#${n}`, threadKey: `codex:t${n}`, prRef: `o/r#${n}`, title: `#${n} ready. Merge?`, body: "CI green.", options: ["merge", "wait"] });
+  const writeEndpoint = () => {
+    fs.mkdirSync(path.join(home, ".claude", "buzz"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".claude", "buzz", "endpoint"), `${ENDPOINT}\n`, { mode: 0o600 });
+  };
+
+  // Posted, but the phone was not reachable yet: never pushed.
+  const posted = ask(1);
+  const first = await notifier.notifyQuestion(posted);
+  assert.equal(first.skipped, "no-endpoint");
+  writeEndpoint();
+  store.snoozeQuestion(posted.id, now + 4 * 60 * 60 * 1000);
+  outreach.resolve(first.outreachId, "resolved", { status: "dismissed" });
+  // Snoozed before it was ever posted.
+  const unposted = ask(2);
+  store.snoozeQuestion(unposted.id, now + 4 * 60 * 60 * 1000);
+
+  const whileSnoozed = await notifier.notifyQuestion(store.question(posted.id));
+  assert.equal(whileSnoozed.pushed, false);
+  assert.equal(whileSnoozed.skipped, "snoozed");
+  assert.equal(outreach.get(first.outreachId).status, "dismissed", "its copy stays down while snoozed");
+  assert.equal((await notifier.notifyQuestion(store.question(unposted.id))).skipped, "snoozed");
+  assert.equal(outreach.list().length, 1, "nothing posted for a snoozed question");
+
+  now += 4 * 60 * 60 * 1000 + 1;
+  const back = await notifier.notifyQuestion(store.question(posted.id));
+  assert.equal(back.pushed, false);
+  assert.equal(outreach.get(first.outreachId).status, "seen", "the same copy comes back");
+  const backUnposted = await notifier.notifyQuestion(store.question(unposted.id));
+  assert.equal(backUnposted.pushed, false);
+  const reminder = await notifier.notifyQuestion(store.question(posted.id), { isFollowupReminder: true });
+  assert.equal(reminder.pushed, false);
+  assert.equal(fetches.length, 0, "no push when it comes back");
+
+  // Control: the phone is reachable for a question never snoozed.
+  assert.equal((await notifier.notifyQuestion(ask(3))).pushed, true);
+  assert.equal(fetches.length, 1);
+});

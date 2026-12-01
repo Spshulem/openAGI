@@ -9,6 +9,7 @@ import { createFleetCapability } from "../src/fleet/remote.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { DEADLINE_MARGIN_MS, restartMaxMs } from "../src/fleet/ui-delivery.js";
 import { paseoThread } from "../src/fleet/sources/paseo.js";
+import { OutreachStore } from "../src/outreach-store.js";
 
 const MIN = 60_000;
 const NOW = Date.parse("2026-09-26T12:00:00.000Z");
@@ -5530,6 +5531,143 @@ test("a reply goes to the asking thread as Owner says and closes the question", 
   assert.equal(delivered[0].message, "Owner says: Keep it for a follow-up.\nShip this one.");
   assert.equal(supervisor.getState().questions.some((q) => q.id === ask.id), false);
   assert.equal(await supervisor.replyQuestion(ask.id, "again"), null, "closed");
+});
+
+// ─── Later: a real, reversible snooze ─────────────────────────────────────
+// How Later can fail the owner: the card is closed for good (the old
+// behavior); it leaves the cards but still counts as waiting somewhere (the
+// state's questions, the scan's or the live snapshot's needs-you count, the
+// watch rows, the portfolio); a scan asking it again shows it early; a
+// restart forgets it; it never comes back, or only after a scan; it comes
+// back with a phone push or a new outreach copy that pings the glasses; an
+// old client's { op: "defer", value: "dismiss" } still dismisses; Dismiss
+// turns into a snooze; a snoozed card cannot be answered or dismissed.
+
+test("Later snoozes the card: off the cards and every needs-you count, back on its own after the snooze, with no push", async (t) => {
+  let now = NOW;
+  const fetches = [];
+  const fetchImpl = async (url, init) => { fetches.push(JSON.parse(init.body)); return { ok: true, status: 200 }; };
+  const { supervisor, dataDir } = fixture(t, { threads: [plainAsking()], prs: new Map(), now: () => now,
+    env: { OPENAGI_FLEET_PUSH: "buzzkit" }, deps: { notifier: null, fetchImpl } });
+  const outreach = new OutreachStore({ dir: path.join(dataDir, "outreach") });
+  supervisor.runtime = { outreach };
+  // No phone endpoint yet: the first scan posts the question but cannot push it.
+  await supervisor.tick({ reason: "test" });
+  const ask = agentAsk(supervisor);
+  assert.ok(ask, "agent question raised");
+  assert.equal(supervisor.store.question(ask.id).pushedAt, null);
+  const outreachId = supervisor.store.question(ask.id).outreachId;
+  assert.ok(outreachId);
+  const shown = supervisor.getState();
+  const card = shown.cards.find((c) => c.questionId === ask.id);
+  assert.ok(card);
+  assert.equal(shown.snapshot.counts.needsYou, 1);
+  assert.equal(shown.snapshot.counts.byWatch.you, 1);
+
+  const until = new Date(NOW + 4 * 60 * MIN).toISOString();
+  const result = await supervisor.actCard(card.id, { op: "defer" });
+  assert.deepEqual([result.ok, result.kind, result.status, result.snoozedUntil], [true, "defer", "snoozed", until]);
+  assert.match(result.message, /^Snoozed until .+\.$/);
+  assert.equal(result.question.status, "open");
+
+  const hidden = supervisor.getState();
+  assert.equal(hidden.cards.some((c) => c.questionId === ask.id), false, "off the cards");
+  assert.equal(hidden.questions.some((q) => q.id === ask.id), false, "off the Needs You list");
+  assert.equal(hidden.snapshot.counts.needsYou, 0);
+  assert.equal(hidden.snapshot.counts.byWatch.you, 0, "its thread is not waiting on the owner");
+  assert.equal(supervisor.getPortfolio().totals.needsYou, 0);
+  assert.equal(supervisor.getPortfolio().totals.orphanedNeedsHuman, 0, "a snoozed ask is no orphan either");
+  assert.deepEqual(hidden.snoozedQuestions.map((q) => [q.id, q.snoozedUntil]), [[ask.id, until]]);
+  assert.equal(outreach.get(outreachId).status, "dismissed", "its outreach copy leaves the Mac and the glasses");
+
+  // The phone is reachable now, and a scan asks it again while it is snoozed.
+  fs.mkdirSync(path.join(dataDir, ".claude", "buzz"), { recursive: true });
+  fs.writeFileSync(path.join(dataDir, ".claude", "buzz", "endpoint"), "https://ping.buzzkit.dev/device-1\n");
+  now += 60 * MIN;
+  const scanned = await supervisor.tick({ reason: "test" });
+  assert.equal(scanned.counts.needsYou, 0, "the scan's own count leaves it out too");
+  assert.equal(supervisor.getState().cards.some((c) => c.questionId === ask.id), false, "asked again, still snoozed");
+  assert.equal(supervisor.store.question(ask.id).status, "open");
+  assert.equal(outreach.get(outreachId).status, "dismissed");
+  // A restart keeps the snooze.
+  const restarted = new FleetSupervisor({ dataDir, config: supervisor.config, deps: supervisor.deps });
+  assert.equal(restarted.getState().cards.some((c) => c.questionId === ask.id), false);
+  assert.equal(restarted.store.question(ask.id).snoozedUntil, until);
+
+  // The snooze ends: the next read shows it again, no scan needed.
+  now = NOW + 4 * 60 * MIN + 1;
+  const back = supervisor.getState();
+  assert.ok(back.cards.some((c) => c.questionId === ask.id), "back on the cards");
+  assert.ok(back.questions.some((q) => q.id === ask.id));
+  assert.equal(back.snapshot.counts.needsYou, 1);
+  assert.deepEqual(back.snoozedQuestions, []);
+  assert.equal(outreach.get(outreachId).status, "seen", "the same outreach copy is back: no new glasses ping");
+  await supervisor.tick({ reason: "test" });
+  assert.equal(supervisor.getState().cards.some((c) => c.questionId === ask.id), true);
+  assert.equal(fetches.length, 0, "coming back is not a push");
+  assert.equal(outreach.list().length, 1);
+
+  // Control: the same phone does get a push for a question never snoozed.
+  const fresh = supervisor.store.upsertQuestion({ kind: "agent-ask", dedupeKey: "ask:fresh", threadKey: "codex:t9", title: "Email the vendor?", body: "Should I email the vendor?", options: ["yes", "no"] });
+  assert.equal((await supervisor.notifier.notifyQuestion(fresh)).pushed, true);
+  assert.equal(fetches.length, 1);
+});
+
+test("Dismiss stays permanent; Later takes a time or hours up to 7 days; a snoozed card can still be answered or dismissed", async (t) => {
+  let now = NOW;
+  const { supervisor, delivered } = fixture(t, { threads: [plainAsking()], prs: new Map(), now: () => now });
+  await supervisor.tick({ reason: "test" });
+  const asked = agentAsk(supervisor);
+  const extra = (n) => supervisor.store.upsertQuestion({ kind: "infra", dedupeKey: `infra:${n}`, title: `Check host ${n}?`, body: `Host ${n} is down.`, options: ["opened", "later"] });
+  const [a, b, c, d, e, f] = [1, 2, 3, 4, 5, 6].map(extra);
+  const hoursFromNow = (h) => new Date(NOW + h * 60 * MIN).toISOString();
+
+  const dismissed = await supervisor.actCard(a.id, { op: "dismiss" });
+  assert.deepEqual([dismissed.ok, dismissed.kind, dismissed.status, dismissed.message], [true, "defer", "dismissed", "Dismissed notification."]);
+  assert.equal(supervisor.store.question(a.id).status, "dismissed");
+  assert.equal(supervisor.store.question(a.id).snoozedUntil, undefined, "never a snooze");
+  // An answer of "dismiss" is a dismissal on any op but defer.
+  const viaAnswer = await supervisor.actCard(b.id, { op: "answer", value: "dismiss" });
+  assert.equal(viaAnswer.status, "dismissed");
+  assert.equal(supervisor.store.question(b.id).status, "dismissed");
+
+  // Later's time: an ISO time, capped at 7 days; hours, capped at 168.
+  assert.equal((await supervisor.actCard(c.id, { op: "defer", value: hoursFromNow(1.5) })).snoozedUntil, hoursFromNow(1.5));
+  assert.equal((await supervisor.actCard(d.id, { op: "defer", value: hoursFromNow(30 * 24) })).snoozedUntil, hoursFromNow(7 * 24));
+  assert.equal((await supervisor.actCard(e.id, { op: "defer", value: "500" })).snoozedUntil, hoursFromNow(168));
+  // An older client's Later ({ op: "defer", value: "dismiss" }) is a snooze too.
+  const legacy = await supervisor.actCard(f.id, { op: "defer", value: "dismiss" });
+  assert.deepEqual([legacy.status, legacy.snoozedUntil], ["snoozed", hoursFromNow(4)]);
+  assert.equal(supervisor.store.question(f.id).status, "open");
+  // The card's own Later button snoozes as well, sent as the card gives it.
+  const card = supervisor.getState().cards.find((x) => x.questionId === asked.id);
+  const laterButton = [card.secondaryAction, ...(card.extraActions ?? [])].find((action) => action?.label === "Later");
+  assert.deepEqual([laterButton.op, laterButton.value], ["defer", null]);
+  const viaButton = await supervisor.actCard(card.id, { op: laterButton.op, value: laterButton.value });
+  assert.equal(viaButton.status, "snoozed");
+  const deck = supervisor.getState().cards.map((x) => x.questionId);
+  for (const id of [asked.id, a.id, b.id, c.id, d.id, e.id, f.id]) assert.equal(deck.includes(id), false, "a snoozed or dismissed card is off the deck");
+
+  // Snoozed, it can still be answered by id (no card to resolve)...
+  const answered = await supervisor.actCard(asked.id, { op: "answer", value: asked.options[0] });
+  assert.equal(answered.delivery?.status, "sent");
+  assert.equal(supervisor.store.question(asked.id).status, "answered");
+  assert.equal(supervisor.store.question(asked.id).snoozedUntil, undefined);
+  assert.equal(delivered.length, 1);
+  // ...or dismissed through the question route, or as a card.
+  const route = createFleetRoute({ supervisor });
+  const res = await route("POST", `/fleet/api/questions/${c.id}`, new URL(`http://localhost/fleet/api/questions/${c.id}`), async () => ({ dismiss: true }));
+  assert.equal(res.status, 200);
+  assert.equal(supervisor.store.question(c.id).status, "dismissed");
+  assert.equal((await supervisor.actCard(e.id, { op: "dismiss" })).status, "dismissed");
+
+  // A dismissal stays: a week later neither comes back.
+  now += 8 * 24 * 60 * MIN;
+  const later = supervisor.getState();
+  for (const id of [a.id, b.id, c.id, e.id]) {
+    assert.equal(later.cards.some((x) => x.questionId === id), false);
+    assert.equal(supervisor.store.question(id).status, "dismissed");
+  }
 });
 
 test("a blocked or failed reply leaves the question open", async (t) => {
