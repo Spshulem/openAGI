@@ -294,11 +294,15 @@ final class WatchLinkTests: XCTestCase {
             let state = try await settle(center, id)
             guard case .unconfirmed = state else { return XCTFail("\(id): may have run, so unconfirmed: \(state)") }
         }
+        // OpenAGI is reachable again: nothing goes out a second time.
         StubProtocol.failure = nil
+        stub(status: 200, body: #"{"result":{"ok":true,"delivery":{"status":"sent"}}}"#)
         center.drain()
         try await Task.sleep(for: .milliseconds(300))
-        XCTAssertEqual(Self.requests.filter { $0.url?.path == "/fleet/api/cards/fq_merge/act" }.count, 1)
-        XCTAssertEqual(Self.requests.filter { $0.url?.path == "/conversations/supervisor/queue" }.count, 1)
+        XCTAssertTrue(Self.requests.isEmpty, "never resent on its own: \(Self.requests.compactMap { $0.url?.path })")
+        for id in [card.id, chat.id] {
+            guard case .unconfirmed = center.state(of: id) else { return XCTFail("\(id) stays unconfirmed") }
+        }
     }
 
     @MainActor
