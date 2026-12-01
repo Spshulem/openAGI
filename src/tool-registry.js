@@ -12,7 +12,7 @@ import {
   spokenRequestNamesTarget
 } from "./owner-authority.js";
 import { evaluateOwnerIntentClarityWithDecisions } from "./fleet/decisions-gate.js";
-import { OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, ownerAuthorsProcedure } from "./owner-guidance.js";
+import { OWNER_POLICY_CORRECTION_RE, OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, ownerAuthorsProcedure, stripQuotedProposalText } from "./owner-guidance.js";
 import { argsDigest } from "./pending-actions.js";
 import { applySessionReasoningEffort, describeSessionReasoningEffort, normalizeReasoningEffort } from "./session-reasoning-effort.js";
 
@@ -2415,8 +2415,10 @@ function retireGoalContinuations(tasks, link) {
 
 // A standing rule needs the owner's own turn. When that turn also carried
 // text someone else wrote (memory hits, a read transcript), the owner's own
-// words must say it is a rule, so injected text cannot plant one.
-const RULE_WORDS = /\b(?:rule|from now on|going forward|always|never|remember|stop|no longer|don'?t|do not|instead)\b/i;
+// typed message must state a rule/policy correction, or explicitly assent
+// ("yes") to a standing-rule proposal made by the Supervisor in that same chat.
+const RULE_WORDS = /\b(?:rule|from now on|going forward|always|never|remember|stop|no longer|don['’]?t|do not|instead|merge\s+policy)\b/i;
+const SUPERVISOR_RULE_PROPOSAL_RE = /\b(?:should\s+i|shall\s+i|may\s+i|want\s+me\s+to|would\s+you\s+like\s+(?:me\s+)?to)\s+(?:save|remember|update|correct|change|record)\s+(?:that|this|it)?\s*(?:as\s+a\s+)?(?:standing\s+)?rules?\b/i;
 function requireProcedureAuthor(slug, context) {
   if (String(slug).startsWith(SUPERVISOR_SKILL_PREFIX) && !ownerAuthorsProcedure(context, isOwnerPrincipal(context?.__owner))) {
     throw new Error("Only the owner's own instruction can write a Supervisor procedure (supervisor-* skill).");
@@ -2428,8 +2430,17 @@ function withoutRuleTag(tags) {
 }
 function ownerStatesRule(context) {
   if (!isOwnerPrincipal(context?.__owner)) return false;
-  if (context?.__turn?.untrusted !== true) return true;
-  return RULE_WORDS.test(String(context.__turn.intent ?? ""));
+  const turn = context?.__turn;
+  if (turn?.untrusted !== true) return true;
+  const intent = String(turn.intent ?? "");
+  if (RULE_WORDS.test(intent) || OWNER_POLICY_CORRECTION_RE.test(intent)) return true;
+  const prev = typeof turn.previousAssistantText === "string" ? turn.previousAssistantText : "";
+  const unquotedPrev = stripQuotedProposalText(prev);
+  return Boolean(
+    unquotedPrev
+    && SUPERVISOR_RULE_PROPOSAL_RE.test(unquotedPrev)
+    && isConversationalAssentOrChoice(intent, unquotedPrev)
+  );
 }
 
 // Schedules hold the owner's routines, prompts and recipients. Only the

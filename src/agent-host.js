@@ -1483,6 +1483,7 @@ function resolveFleetContext(runtime, id, threadKey = "") {
       ...(state.preferences ? {
         preferences: {
           mergePolicy: state.preferences.mergePolicy ?? "manual_confirm",
+          allowAdminMergeOnOwnerApproval: state.preferences.allowAdminMergeOnOwnerApproval === true,
           cadence: state.preferences.cadence ?? "balanced",
           autoSlices: state.preferences.autoSlices ?? {}
         }
