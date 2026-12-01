@@ -393,7 +393,7 @@ export function registerFleetTools(registry, supervisor) {
       return supervisor.routeIssue({ text, autoSend: false });
     } });
   if (typeof supervisor.actCard === "function") registry.register({ name: "fleet_act_card", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Act on an open Supervisor decision card (from fleet_status cards or the owner's focused card) when the owner approves, ships, defers, asks to fix failing CI, or responds to a progressive preference card—including natural owner phrases like 'yeah, go for it', 'looks good, ship it', or 'hold off'. Safe PR preflight runs live (verifies open, non-draft, expected head SHA, conflict-free, and green CI; never force-acts on drifted or failing PRs; when preferences.allowAdminMergeOnOwnerApproval is true, owner merge approvals automatically run safe --admin preflight to waive REVIEW_REQUIRED).",
+    description: "Act on an open Supervisor decision card (from fleet_status cards or the owner's focused card) when the owner approves, ships, defers, asks to fix failing CI, or responds to a progressive preference card—including natural owner phrases like 'yeah, go for it', 'looks good, ship it', or 'hold off'. op 'defer' is Later: it snoozes the card, which comes back on its own (default 4 h; value may be hours or an ISO time, at most 7 days). op 'dismiss' closes it for good; use it only when the owner says to dismiss or drop it. Safe PR preflight runs live (verifies open, non-draft, expected head SHA, conflict-free, and green CI; never force-acts on drifted or failing PRs; when preferences.allowAdminMergeOnOwnerApproval is true, owner merge approvals automatically run safe --admin preflight to waive REVIEW_REQUIRED).",
     parameters: {
       type: "object",
       properties: {
@@ -565,7 +565,7 @@ export function registerFleetTools(registry, supervisor) {
       });
     } });
   if (typeof supervisor.batchActCards === "function") registry.register({ name: "fleet_batch_cards", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Batch-act on multiple open Supervisor decision cards in one turn (e.g. `op: 'merge_green'` to merge all conflict-free green PR cards with live preflight, `op: 'defer'` with `filter: 'questions'` or `'all'`, `op: 'fix_ci'` for failing PRs, or explicit `cardIds`).",
+    description: "Batch-act on multiple open Supervisor decision cards in one turn (e.g. `op: 'merge_green'` to merge all conflict-free green PR cards with live preflight, `op: 'defer'` (Later: snooze, they come back) with `filter: 'questions'` or `'all'`, `op: 'fix_ci'` for failing PRs, or explicit `cardIds`).",
     parameters: {
       type: "object",
       properties: {
@@ -1209,15 +1209,18 @@ function fleetCardTarget(supervisor, args = {}) {
     ?? (actionObj?.value != null ? String(actionObj.value).trim() : null)
     ?? (resolvedOp === "merge" || resolvedOp === "ship" || resolvedOp === "merge_and_deploy" ? (card?.prRef ?? question?.prRef ?? null) : null)
     ?? (resolvedOp === "answer" ? (question?.options ?? []).find((opt) => opt !== "dismiss") ?? null : null);
-  const actionLabel = resolvedOp === "defer" || resolvedOp === "dismiss"
-    ? "Defer"
-    : resolvedOp === "fix_ci"
-      ? clip(actionObj?.label || "Ask coding session to fix CI", 60)
-      : resolvedOp === "merge_and_deploy"
-        ? clip(`Merge & deploy ${card?.prRef ?? resolvedValue ?? "PR"}`, 60)
-        : resolvedOp === "merge" || resolvedOp === "ship"
-          ? clip(actionObj?.label || `Merge ${card?.prRef ?? resolvedValue ?? "PR"}`, 60)
-          : clip(resolvedValue || actionObj?.label || resolvedOp, 60);
+  // Later snoozes the card (it comes back); Dismiss closes it for good.
+  const actionLabel = resolvedOp === "defer"
+    ? "Later: snooze"
+    : resolvedOp === "dismiss"
+      ? "Dismiss"
+      : resolvedOp === "fix_ci"
+        ? clip(actionObj?.label || "Ask coding session to fix CI", 60)
+        : resolvedOp === "merge_and_deploy"
+          ? clip(`Merge & deploy ${card?.prRef ?? resolvedValue ?? "PR"}`, 60)
+          : resolvedOp === "merge" || resolvedOp === "ship"
+            ? clip(actionObj?.label || `Merge ${card?.prRef ?? resolvedValue ?? "PR"}`, 60)
+            : clip(resolvedValue || actionObj?.label || resolvedOp, 60);
   return {
     cardId: card?.id ?? question.id,
     op: resolvedOp,

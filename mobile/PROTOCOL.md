@@ -314,6 +314,28 @@ listed path are refused with `401`. Shapes are the daemon's
     "superseded", sent: false, state}` and nothing is sent. A replay of a key
     that already acted returns that outcome, not `stale`.
   Without them the route behaves as before (`404` for a closed card).
+- Later and Dismiss on a card are different ops. `{op: "defer"}` is Later:
+  a reversible snooze, whatever its `value` (older clients send `"dismiss"`
+  or `"later"`). The default is 4 h; a `value` that is an ISO time with its
+  zone, or a positive number of hours, sets it instead, capped at 7 days
+  (168 h). The question stays open and the result is `{ok: true, kind:
+  "defer", status: "snoozed", snoozedUntil, message: "Snoozed until …"}`.
+  While snoozed it is left out of `questions`, `cards`, every needs-you
+  count, the catch-up, check-ins and pushes, and listed in
+  `snoozedQuestions` (each with `snoozedUntil`); it can still be answered or
+  dismissed by id. When the snooze ends it is back on the next read, with no
+  new push or alert. `{op: "dismiss"}` (or an answer of `"dismiss"`) closes
+  it for good: `{ok: true, kind: "defer", status: "dismissed"}`. Hub cards
+  carry Later as `{op: "defer", label: "Later", value: null}` and Dismiss as
+  `{op: "dismiss", label: "Dismiss", value: "dismiss"}`. The hours may be a
+  JSON number (`{op: "defer", value: 2}`), on `cards/:id/act` and on
+  `cards/batch`. A fleet computer that can snooze says so in its state:
+  `capabilities: {snooze: true}`. A main forwards Later, single or batch,
+  only to such a computer; to an older one (which would dismiss op
+  `"defer"` for good) it answers `{ok: false, status: "unsupported", detail:
+  "That computer runs an older OpenAGI; update it to use Later."}` and sends
+  nothing. An older computer's own "Dismiss" button (op `"defer"`) is sent
+  as `"dismiss"`.
 - `GET /fleet/api/catch-up` → `{generatedAt, since, summary, outcomes,
   actions, decisions, unchangedDecisions, openDecisions, seenToken}`:
   verified finished Active Work (`outcomeVerified`), what the Supervisor did

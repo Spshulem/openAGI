@@ -376,12 +376,13 @@ export class G2Proactive {
   // Dismissing a supervisor question on the glasses closes it on the fleet
   // computer too, as the phone's dismiss does. Fire and forget: the glasses
   // keep their own dismissal, and one the offline computer missed reaches it
-  // on the next refresh (replay).
+  // on the next refresh (replay). A card is dismissed with op "dismiss": op
+  // "defer" is Later, a snooze that would bring it back.
   dismissFleet(id) {
     const supervisor = this.runtime?.fleetSupervisor;
     if (typeof id === "string" && id.startsWith("card:")) {
       if (!supervisor?.actCard) return;
-      try { Promise.resolve(supervisor.actCard(id.slice(5), { op: "defer" })).catch(() => {}); } catch { /* glasses mark stands */ }
+      try { Promise.resolve(supervisor.actCard(id.slice(5), { op: "dismiss" })).catch(() => {}); } catch { /* glasses mark stands */ }
       return;
     }
     const source = this.runtime?.outreach?.get?.(id);

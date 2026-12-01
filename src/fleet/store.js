@@ -45,6 +45,13 @@ const OWNER_CLOSED = new Set(["answered", "dismissed"]);
 // A review close is the model's guess, so it holds only this long; then the
 // same ask comes back as a new question, reviewed again before it pings.
 const REVIEW_HOLD_MS = 6 * 60 * 60 * 1000;
+// The owner's Later on a card: snoozed this long unless the action names a
+// time (ISO, with its zone) or a number of hours; never longer than a week.
+export const SNOOZE_DEFAULT_MS = 4 * 60 * 60 * 1000;
+export const SNOOZE_MAX_HOURS = 7 * 24;
+const SNOOZE_MAX_MS = SNOOZE_MAX_HOURS * 60 * 60 * 1000;
+const ISO_WITH_ZONE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/i;
+const HOURS = /^\d+(?:\.\d+)?$/;
 // The agent message an ask came from, for the review.
 const ASK_CONTEXT_MAX = 600;
 // An agent's own question: one it wrote, or an item of its question card.
@@ -385,9 +392,50 @@ function keepReviewWording(question, fields) {
 }
 
 // When the question was put to the owner (a reopen by the owner, or an
-// answer handed back, puts it again): its expiry runs from here.
+// answer handed back, puts it again): its expiry runs from here. A snoozed
+// one is put again when its snooze ends, so it never expires mid-snooze.
 function liveSinceMs(question) {
-  return toMs(question.liveSince ?? question.createdAt, 0);
+  return Math.max(toMs(question.liveSince ?? question.createdAt, 0), toMs(question.snoozedUntil, 0));
+}
+
+// An open question the owner snoozed (Later) and whose snooze has not ended:
+// off every list, count and push until then. It needs no wake-up job: the
+// state compares times, so it is back on the first read after.
+export function isQuestionSnoozed(question, now = Date.now()) {
+  if (question?.status !== "open") return false;
+  const until = toMs(question.snoozedUntil, null);
+  return Number.isFinite(until) && until > toMs(now, Date.now());
+}
+
+// When a Later with this value ends: an ISO time with its zone, or a
+// positive number of hours, each capped at a week; anything else (none, the
+// old "dismiss" or "later" labels, a time already past) is the default.
+export function snoozeUntilFor(value, now = Date.now()) {
+  const base = toMs(now, Date.now());
+  const fallback = base + SNOOZE_DEFAULT_MS;
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value > 0 ? base + Math.min(value, SNOOZE_MAX_HOURS) * 60 * 60 * 1000 : fallback;
+  }
+  const text = typeof value === "string" ? value.trim() : "";
+  if (HOURS.test(text)) {
+    const hours = Number(text);
+    return hours > 0 ? base + Math.min(hours, SNOOZE_MAX_HOURS) * 60 * 60 * 1000 : fallback;
+  }
+  if (ISO_WITH_ZONE.test(text)) {
+    const at = Date.parse(text);
+    return Number.isFinite(at) && at > base ? Math.min(at, base + SNOOZE_MAX_MS) : fallback;
+  }
+  return fallback;
+}
+
+// When a Later ends, for the owner: in their zone when one is configured,
+// with the zone named so the time is never ambiguous.
+export function formatSnoozeEnd(when, timeZone = null) {
+  const at = toMs(when, null);
+  if (!Number.isFinite(at)) return String(when ?? "later");
+  const options = { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" };
+  try { return new Date(at).toLocaleString("en-US", { ...options, ...(timeZone ? { timeZone } : {}) }); }
+  catch { return new Date(at).toLocaleString("en-US", options); }
 }
 
 // Start of an owner close's TTL.
@@ -687,6 +735,21 @@ export class FleetStore {
     return this._closeQuestion(id, "dismissed", null);
   }
 
+  // The owner's Later: the question stays open with its id, outreach copy and
+  // push record, and leaves the owner's lists until `until` (ms or ISO); then
+  // it simply comes back (isQuestionSnoozed). Its day restarts from there.
+  snoozeQuestion(id, until) {
+    const now = this.now();
+    this._expireQuestions(now);
+    const question = this._findQuestion(id);
+    const untilMs = toMs(until, null);
+    if (!question || question.status !== "open" || !Number.isFinite(untilMs) || untilMs <= now) return null;
+    Object.assign(question, { snoozedAt: iso(now), snoozedUntil: iso(untilMs), updatedAt: iso(now) });
+    question.expiresAt = iso(liveSinceMs(question) + QUESTION_TTL_MS);
+    this._save();
+    return { ...question };
+  }
+
   // The owner answered, but the answer could not be typed yet: the question
   // is answered (off the owner's list) and its message waits to be sent.
   // typedOnly: a risky ask's, sent only typed into the app. messageMax: an
@@ -860,6 +923,9 @@ export class FleetStore {
       status: "open", answeredAt: null, resolvedBy: null, resolveReason: null, duplicateOf: null, pinned: true,
       reopenedAt: iso(now), updatedAt: iso(now), lastAskedAt: iso(now), liveSince: iso(now), expiresAt: iso(now + QUESTION_TTL_MS)
     });
+    // The owner brought it back: shown now, whatever Later it had.
+    delete question.snoozedAt;
+    delete question.snoozedUntil;
     this._save();
     return { ...question };
   }
@@ -1450,6 +1516,12 @@ export class FleetStore {
       supersededAt: iso(now), updatedAt: iso(now), lastAskedAt: iso(now), scanAskedAt: iso(now), ...(head ? { askedHead: head } : {}),
       ...(restated ? {} : { liveSince: iso(now), expiresAt: iso(now + QUESTION_TTL_MS), pushedAt: null })
     });
+    // A different ask is a new decision: the owner's Later on the old one
+    // does not hide it. The same ask restated keeps it.
+    if (!restated) {
+      delete older.snoozedAt;
+      delete older.snoozedUntil;
+    }
     // A genuinely different ask doesn't inherit the old one's questions and
     // answers; they stay only when it asks the same numbered questions.
     if (!restated && older.meta && (older.meta.itemAnswers || older.meta.questionItemDefs)) {
@@ -1573,6 +1645,13 @@ export class FleetStore {
     question.answeredAt = iso(now);
     question.updatedAt = iso(now);
     Object.assign(question, extra);
+    // The owner closed it: no Later left over, so an answer put back after a
+    // failed delivery is shown (and alerted) like any reopened question. A
+    // supervisor close keeps it: the same ask reopened on a blip stays snoozed.
+    if (OWNER_CLOSED.has(status)) {
+      delete question.snoozedAt;
+      delete question.snoozedUntil;
+    }
     // If the owner explicitly answered or dismissed the decision, clear its surfaced
     // ledger slot so a genuinely new future ask after the owner hold ends can surface;
     // automatic supervisor resolves retain the slot across transient close/reissue churn.
