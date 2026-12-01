@@ -1044,3 +1044,43 @@ test("a spent model budget defers proactive reviews: no provider request through
   }
   assert.equal(hub.supervisor.usage.summary().today.models.proactive.skipped.budget, 1);
 });
+
+test("a spent model budget stops every other Supervisor model stage; deterministic handling stays", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-budget-all-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let requests = 0;
+  const fetchImpl = async () => { requests += 1; return { ok: true, status: 200, async json() { return { answers: [{ name: "opt_0_routine_hygiene", probability: 0.95 }, { name: "requires_owner_judgment", probability: 0.03 }, { name: "goal_accomplished", probability: 0.99 }], usage: { input_tokens: 100 }, model: "gpt-6-luna" }; } }; };
+  const paused = () => ({ detail: "$5.00 of $5.00 today", nextRetryAt: null });
+  // Precedent evaluation (routine hygiene): no request while paused.
+  const precedents = new OwnerPrecedentStore({ dir: path.join(dir, "precedents") });
+  const flakyCi = {
+    question: { id: "fq_flaky", kind: "agent-ask", title: "buildbetter #7644: CI failed on flaky shard. Re-run?",
+      body: "Only e2e-shard (3) timed out on a known transient runner flake; all code checks passed.", options: ["run CI once more", "later"] },
+    thread: { key: "paseo:srv_mac.999", repo: "buildbetter-app/buildbetter" }
+  };
+  const held = await precedents.evaluateCandidate(flakyCi, { env: { OPENAI_API_KEY: "sk-test" }, fetchImpl, modelPaused: true });
+  assert.equal(requests, 0, "precedent: no request");
+  assert.equal(held.matched, false);
+  // Active Work goal verification: no request while its supervisor is paused.
+  const manager = new ActiveWorkManager({
+    dir: path.join(dir, "aw"), supervisor: { modelBudgetPause: paused, usage: new UsageMeter({ now: () => NOW }) },
+    config: { decisions: { enabled: true, apiKey: "sk-test" } }, deps: { decisionsFetch: fetchImpl, env: { OPENAI_API_KEY: "sk-test" } }
+  });
+  const tracked = manager.trackWork({ project: "BuildBetter", goal: "Ship the Q4 launch checklist", doneCriteria: "Every launch item verified" });
+  await manager.verifyGoalProgress({ id: tracked.item.id, evidenceSummary: "Launch done." });
+  assert.equal(requests, 0, "Active Work verification: no request");
+  // Active Work ambiguous shortlist: waits, says why.
+  const shortlist = await manager._evaluateAmbiguousShortlist([{ item: tracked.item }], { nowMs: NOW, maxDailyDecisionTokens: 1e6 });
+  assert.equal(shortlist.used, false);
+  assert.equal(requests, 0, "Active Work shortlist: no request");
+  // Customer-issue routing: ranks without a model.
+  let routed = 0;
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW, deps: { modelBudget: () => ({ exceeded: true }), routeModel: async () => { routed += 1; return "codex:t1"; } } });
+  assert.equal(supervisor.customerIssueRunModel(), null);
+  assert.equal(routed, 0);
+  assert.equal(supervisor.usage.summary().today.models.route.skipped.budget, 1);
+  // And with the budget back, the same precedent is answered by Decisions.
+  const answered = await precedents.evaluateCandidate(flakyCi, { env: { OPENAI_API_KEY: "sk-test" }, fetchImpl, modelPaused: false });
+  assert.ok(requests >= 1, "budget back: Decisions is asked");
+  assert.equal(answered.matched, true);
+});

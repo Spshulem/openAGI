@@ -847,7 +847,10 @@ export class OwnerPrecedentStore {
       threshold = DEFAULT_PRECEDENT_CONFIDENCE_THRESHOLD,
       // The Supervisor's usage meter (usage-meter.js): both Decisions
       // requests here are its model spend.
-      meter = null
+      meter = null,
+      // OpenAGI's model budget is spent: no Decisions request; deterministic
+      // precedent handling still runs (as with Decisions off).
+      modelPaused = false
     } = {}
   ) {
     const permCommand = thread?.meta?.pendingPermission?.rawCommand
@@ -992,7 +995,7 @@ export class OwnerPrecedentStore {
 
     // An explicit Decisions opt-out (`decisions.enabled: false`, which
     // OPENAGI_FLEET_DECISIONS=0 resolves to) blocks every endpoint call below.
-    const apiKey = decisionsConfig.enabled === false
+    const apiKey = decisionsConfig.enabled === false || modelPaused
       ? ""
       : String(decisionsConfig.apiKey ?? env?.OPENAI_API_KEY ?? "").trim();
     const url = decisionsConfig.url ?? env?.OPENAGI_DECISIONS_URL ?? DEFAULT_DECISIONS_URL;

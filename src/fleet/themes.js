@@ -1144,7 +1144,8 @@ export async function dispatchManagerGoal(
 
   const decisionsCfg = supervisor?.config?.decisions ?? {};
   let usedDecisionsModel = false;
-  if (normalizedMode !== "force_new" && preRanked.length > 0 && decisionsCfg.enabled && decisionsCfg.apiKey) {
+  // OpenAGI's model budget is spent: lexical matching only (as with Decisions off).
+  if (normalizedMode !== "force_new" && preRanked.length > 0 && decisionsCfg.enabled && decisionsCfg.apiKey && !supervisor?.modelBudgetPause?.()) {
     const matcherCandidates = preRanked.slice(0, 6).map((e) => ({
       key: e.session.key,
       title: e.session.title,

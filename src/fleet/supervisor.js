@@ -1297,6 +1297,8 @@ export class FleetSupervisor {
   // a routing call is Supervisor model spend too. Null without one.
   customerIssueRunModel() {
     if (typeof this.deps.routeModel !== "function") return null;
+    // OpenAGI's model budget is spent: routing ranks without a model.
+    if (this.modelBudgetPause()) { this.usage.model("route", { skipped: "budget" }); return null; }
     return async (prompt) => {
       try { return await this.deps.routeModel(prompt); }
       finally { this.usage.model("route", { calls: 1, items: 1 }); }
@@ -7541,7 +7543,7 @@ export class FleetSupervisor {
         if (route) {
           const precNudge = await this.precedentMemory.evaluateCandidate(
             { thread, pr: itemPr, classified, activeGoal },
-            { decisionsConfig: this.config.decisions, env: this.deps.env ?? process.env, fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl, meter: (record) => this.usage.model("decisions:precedent", record) }
+            { decisionsConfig: this.config.decisions, env: this.deps.env ?? process.env, fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl, meter: (record) => this.usage.model("decisions:precedent", record), modelPaused: Boolean(this.modelBudgetPause()) }
           );
           const precPlaybook = precNudge?.precedentId ? `precedent:${precNudge.precedentId}` : null;
           const lastOwnerMs = Date.parse(thread.lastUserAt ?? "") || 0;
@@ -7840,7 +7842,8 @@ export class FleetSupervisor {
             decisionsConfig: this.config.decisions,
             env: this.deps.env ?? process.env,
             fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl,
-            meter: (record) => this.usage.model("decisions:precedent", record)
+            meter: (record) => this.usage.model("decisions:precedent", record),
+            modelPaused: Boolean(this.modelBudgetPause())
           }
         );
         if (precMatch?.matched && precMatch.action === "answer" && precMatch.answer) {

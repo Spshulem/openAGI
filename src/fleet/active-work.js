@@ -1320,7 +1320,8 @@ export class ActiveWorkManager {
     const env = this.deps?.env ?? process.env ?? {};
     const apiKey = String(settings.apiKey ?? env.OPENAI_API_KEY ?? "").trim();
     const fetchImpl = this.deps?.decisionsFetch ?? this.deps?.fetchImpl ?? globalThis.fetch;
-    if (settings.enabled !== false && apiKey) {
+    // OpenAGI's model budget is spent: no Decisions request (as with it off).
+    if (settings.enabled !== false && apiKey && !this.supervisor?.modelBudgetPause?.()) {
       const res = await callDecisionsEndpoint({
         input: {
           goal: item.goal,
@@ -2036,7 +2037,8 @@ export class ActiveWorkManager {
     const model = settings.model ?? env.OPENAGI_DECISIONS_MODEL ?? DEFAULT_DECISIONS_MODEL;
     const timeoutMs = Number(settings.timeoutMs) > 0 ? Number(settings.timeoutMs) : DEFAULT_DECISIONS_TIMEOUT_MS;
     const fetchImpl = this.deps?.decisionsFetch ?? this.deps?.fetchImpl ?? globalThis.fetch;
-    const enabled = settings.enabled !== false && Boolean(apiKey);
+    // OpenAGI's model budget is spent: the shortlist waits (as with Decisions off).
+    const enabled = settings.enabled !== false && Boolean(apiKey) && !this.supervisor?.modelBudgetPause?.();
 
     if (!enabled) {
       return { used: false, reason: "decisions_unavailable", verdicts: new Map(), inputTokens: 0 };
