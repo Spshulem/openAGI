@@ -66,6 +66,11 @@ struct SupervisorView: View {
     @State private var pendingArchiveConfirmation: ArchiveConfirmationRequest? = nil
     @State private var retriedContextOpenKey: String? = nil
     @State private var droppedTitles: [String: String] = [:]
+    // "Since you last looked" (GET /fleet/api/catch-up), refetched at most
+    // every two minutes; nil from a hub without it.
+    @State private var catchUp: SupervisorCatchUp?
+    @State private var catchUpFetchedAt: Date?
+    @State private var showingCatchUp = false
     @State private var showingQuickTaskBar = false
     @State private var quickTaskTitle = ""
     @State private var creatingQuickTask = false
@@ -994,6 +999,37 @@ struct SupervisorView: View {
     @ViewBuilder
     private var topBannerStack: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let catchUp, !catchUp.isEmpty {
+                Button { showingCatchUp = true } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkles.rectangle.stack").foregroundStyle(Theme.live)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Since you last looked").font(.caption.weight(.semibold)).foregroundStyle(Theme.ink)
+                            Text(catchUp.summary).font(.caption).foregroundStyle(Theme.muted).lineLimit(2)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Theme.muted)
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, Theme.gutter)
+                .accessibilityIdentifier("supervisor-catch-up-banner")
+                .sheet(isPresented: $showingCatchUp) {
+                    SupervisorCatchUpView(catchUp: catchUp) {
+                        showingCatchUp = false
+                        // Seen on every device; the banner clears.
+                        let token = catchUp.seenToken
+                        self.catchUp = nil
+                        Task {
+                            try? await model.client.fleetCatchUpSeen(token)
+                            catchUpFetchedAt = nil
+                            await refreshCatchUp()
+                        }
+                    }
+                }
+            }
             if let budget = budgetStatus, budget.isExceeded {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
@@ -1777,6 +1813,14 @@ struct SupervisorView: View {
         if let updatedWalkthrough = await freshWalkthrough {
             walkthrough = updatedWalkthrough
         }
+        await refreshCatchUp()
+        WatchBridge.shared.scheduleSnapshot()
+    }
+
+    private func refreshCatchUp() async {
+        if let at = catchUpFetchedAt, Date().timeIntervalSince(at) < 120 { return }
+        catchUpFetchedAt = Date()
+        if let fresh = try? await model.client.fleetCatchUp() { catchUp = fresh }
     }
 
     private func quickTopUpBudget(amount: Double) async {
@@ -1958,12 +2002,17 @@ struct SupervisorView: View {
         let noteTargetID = card.questionId ?? card.id
         let daemonHasCards = !(state?.cards.isEmpty ?? true)
         do {
+            // One key per tap (a second tap on the same card is already
+            // blocked by inFlightCardIDs), and the decision as shown.
             let result = try await model.client.fleetActCard(
                 id: card.id,
                 op: action.op,
                 value: action.value,
                 confirmed: confirmed,
-                images: images
+                images: images,
+                idempotencyKey: SupervisorDeviceAction.newID(prefix: "ios"),
+                expected: SupervisorActionTarget(cardId: card.id, revision: card.revision, headline: card.headline,
+                                                 prRef: card.prRef, headSha: card.headSha).expected
             )
             let note = SupervisorFormat.cardActNote(result)
             questionNote = (noteTargetID, note)
@@ -2002,6 +2051,18 @@ struct SupervisorView: View {
             withAnimation(.spring(duration: 0.22)) {
                 optimisticallyDismissedCardIDs.remove(card.id)
             }
+            return false
+        } catch let refusal as FleetCardActRefusal {
+            // OpenAGI was reached and said no (or answered unreadably): its
+            // own reason, never "can't reach".
+            withAnimation(.spring(duration: 0.22)) {
+                optimisticallyDismissedCardIDs.remove(card.id)
+            }
+            let note = SupervisorFormat.refusalNote(refusal, op: action.op)
+            statusNote = note
+            questionNote = (noteTargetID, note)
+            showToast(note.text, isError: true)
+            await refresh()
             return false
         } catch let error as DaemonError {
             withAnimation(.spring(duration: 0.22)) {

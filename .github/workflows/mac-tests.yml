@@ -27,6 +27,11 @@ jobs:
         # The snapshot directory makes FleetNeedsYouSnapshotTests and
         # MenuBarIconTests write review screenshots; nothing else reads it.
         run: OPENAGI_UI_SNAPSHOT_DIR="$RUNNER_TEMP/needs-you-shots" swift test --package-path mac --filter 'Fleet|AppLink|PhonePairing|PendingApproval|AttentionBadge|MenuBarIcon|MacPendingQueue|SupervisorQueueControlsTests/testPartialText'
+      # The package the iPhone, the Watch and the Mac share: device actions,
+      # the outbox and the Watch link (it runs on macOS and watchOS too).
+      - name: Shared Supervisor package tests
+        if: ${{ !cancelled() }}
+        run: swift test --package-path shared/SupervisorChannelsKit
       - uses: actions/upload-artifact@v4
         if: always()
         with:

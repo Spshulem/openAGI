@@ -145,10 +145,12 @@ enum SupervisorAnswerSender {
         if !stale.isEmpty { center.removeDeliveredNotifications(withIdentifiers: stale) }
     }
 
-    // Only notifications that carry a question id are ours to judge.
+    // Only notifications that carry a question id are ours to judge. An
+    // outcome alert ("outcome:<id>") is not a question: it stays until the
+    // owner clears it or opens the catch-up.
     nonisolated static func staleNotificationIDs(delivered: [(id: String, questionID: String?)], open: Set<String>) -> [String] {
         delivered.compactMap { entry in
-            guard let questionID = entry.questionID, !open.contains(questionID) else { return nil }
+            guard let questionID = entry.questionID, !questionID.hasPrefix("outcome:"), !open.contains(questionID) else { return nil }
             return entry.id
         }
     }
