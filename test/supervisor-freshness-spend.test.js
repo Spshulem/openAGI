@@ -19,6 +19,7 @@ import { foldTerminalOutcome, mergeCardBlocked, terminalPrView } from "../src/fl
 import { UsageMeter } from "../src/fleet/usage-meter.js";
 import { createDecisionsKeepAliveGate } from "../src/fleet/decisions-gate.js";
 import { FleetStore } from "../src/fleet/store.js";
+import { createHubProactiveGuard } from "../src/fleet/proactive-gate.js";
 
 const MIN = 60_000;
 const NOW = Date.parse("2026-09-26T12:00:00.000Z");
@@ -758,4 +759,34 @@ test("a CLOSED read older than the verified outcome never wins the scan's view",
   out = supervisor.withSettledPrs(new Map([[REF4, { ref: REF4, state: "CLOSED", closedAt: "2026-09-26T10:00:00.000Z" }]]), new Set());
   assert.equal(out.get(REF4).state, "MERGED");
   assert.equal(out.get(REF4).mergedAt, "2026-09-26T11:00:00.000Z");
+});
+
+test("a merge recorded after a cached close replaces it in the scan's settled reads", async (t) => {
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW });
+  supervisor.withSettledPrs(new Map([[REF, { ref: REF, state: "CLOSED", closedAt: "2026-09-26T10:00:00.000Z", updatedAt: "2026-09-26T10:00:00.000Z" }]]), new Set());
+  assert.equal(supervisor.settledPrs.get(REF).state, "CLOSED");
+  supervisor.recordPrOutcome(REF, { state: "MERGED", mergedAt: "2026-09-26T12:00:00.000Z" }, { via: "live-action" });
+  const out = supervisor.withSettledPrs(new Map(), new Set([REF]));
+  assert.equal(out.get(REF).state, "MERGED");
+  assert.equal(out.get(REF).mergedAt, "2026-09-26T12:00:00.000Z");
+});
+
+test("a proactive review whose provider answers with no valid verdict is still metered, locally and through the hub guard", async (t) => {
+  let generated = 0;
+  const provider = { name: "openai", isConfigured: () => true, model: "gpt-6-luna", generate: async () => { generated += 1; return { text: "not JSON" }; } };
+  // Local branch.
+  const local = fixture(t, { read: () => new Map(), clock: () => NOW });
+  local.supervisor.runtime = { agentHost: { modelProvider: provider } };
+  await local.supervisor.postSupervisorChatUpdate("PR #7 needs your approval to merge.", { proactive: true, metadata: { kind: "proactive_supervisor_delta" } });
+  assert.equal(generated, 1);
+  let proactive = local.supervisor.usage.summary().today.models.proactive;
+  assert.equal(proactive.calls, 1);
+  assert.equal(proactive.failed, 1, "no valid verdict");
+  // Hosted hub branch, through the real guard.
+  const hub = fixture(t, { read: () => new Map(), clock: () => NOW });
+  hub.supervisor.runtime = { agentHost: { modelProvider: provider }, hubProactiveGuard: createHubProactiveGuard({ getModelProvider: () => provider, now: () => NOW }) };
+  await hub.supervisor.postSupervisorChatUpdate("PR #8 needs your approval to merge.", { proactive: true, metadata: { kind: "proactive_supervisor_delta" } });
+  assert.equal(generated, 2, "the hub guard called the provider");
+  proactive = hub.supervisor.usage.summary().today.models.proactive;
+  assert.equal(proactive.calls, 1);
 });

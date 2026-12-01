@@ -1283,7 +1283,13 @@ export class FleetSupervisor {
   recordPrOutcome(ref, outcome, { via = "event" } = {}) {
     const entry = this.store.recordTerminalPr(ref, { ...outcome, via });
     // Stands in for a read only with a known time (see withSettledPrs).
-    if (entry && (entry.mergedAt || entry.closedAt)) this.settledPrs.set(ref, terminalPrView(ref, entry, this.settledPrs.get(ref) ?? null));
+    // A cached terminal read is squared with the folded entry first, so a
+    // newer outcome (a merge after a cached close) replaces it.
+    if (entry && (entry.mergedAt || entry.closedAt)) {
+      const cached = this.settledPrs.get(ref) ?? null;
+      const view = cached && SETTLED_PR_STATES.has(cached.state) ? reconcileTerminalRead(ref, entry, cached) : terminalPrView(ref, entry, cached);
+      this.settledPrs.set(ref, view);
+    }
     return entry;
   }
 
@@ -4016,7 +4022,8 @@ export class FleetSupervisor {
         }
       });
       agentReviewed = verdict.agentReviewed === true;
-      if (agentReviewed) this.usage.model("proactive", { calls: 1, items: 1, model: this.runtime?.agentHost?.modelProvider?.model ?? null });
+      // A request that went out is spend, whatever verdict (if any) came back.
+      if (verdict.modelCalled === true || (verdict.modelCalled === undefined && agentReviewed)) this.usage.model("proactive", { calls: 1, items: 1, ok: agentReviewed, model: this.runtime?.agentHost?.modelProvider?.model ?? null });
       if (!verdict.send) {
         const isDeferred = Boolean(verdict.deferred === true || verdict.reason === "hub_cooldown" || verdict.reason === "persist_failed");
         if (dedupeKey && !isDeferred) this.store.recordSupervisorChatNotice(dedupeKey, `suppressed: ${verdict.reason}`);
@@ -4043,7 +4050,8 @@ export class FleetSupervisor {
         judgeFn: this.deps.judgeProactiveUpdate ?? null
       });
       agentReviewed = verdict.agentReviewed === true;
-      if (agentReviewed) this.usage.model("proactive", { calls: 1, items: 1, model: this.runtime?.agentHost?.modelProvider?.model ?? null });
+      // A request that went out is spend, whatever verdict (if any) came back.
+      if (verdict.modelCalled === true || (verdict.modelCalled === undefined && agentReviewed)) this.usage.model("proactive", { calls: 1, items: 1, ok: agentReviewed, model: this.runtime?.agentHost?.modelProvider?.model ?? null });
       if (!verdict.send) {
         const isDeferred = verdict.deferred === true;
         if (dedupeKey && !isDeferred) this.store.recordSupervisorChatNotice(dedupeKey, `suppressed: ${verdict.reason}`);
