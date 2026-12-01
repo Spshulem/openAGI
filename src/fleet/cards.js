@@ -1412,10 +1412,14 @@ export function buildAutonomySummary(actions = [], rawPrefs = null, openQuestion
 
 export function buildCatchUpSummary(cards = [], activeSummary = null) {
   const actionable = cards.filter((c) => c.kind !== "preference");
-  const readyCount = actionable.filter((c) => c.kind === "merge_ready").length;
-  const decisionCount = actionable.length - readyCount;
+  // A merge card whose PR evidence is not live (freshness.js readyLive:
+  // false) is not counted as ready now.
+  const readyCount = actionable.filter((c) => c.kind === "merge_ready" && c.readyLive !== false).length;
+  const unverifiedCount = actionable.filter((c) => c.kind === "merge_ready" && c.readyLive === false).length;
+  const decisionCount = actionable.length - readyCount - unverifiedCount;
   const parts = [];
   if (readyCount > 0) parts.push(`${readyCount} PR${readyCount === 1 ? "" : "s"} ready to merge`);
+  if (unverifiedCount > 0) parts.push(`${unverifiedCount} PR${unverifiedCount === 1 ? "" : "s"} last seen ready, not rechecked`);
   if (decisionCount > 0) parts.push(`${decisionCount} decision${decisionCount === 1 ? "" : "s"} waiting on you`);
   if (parts.length > 0) {
     return `${parts.join(" and ")}.`;

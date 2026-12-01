@@ -32,7 +32,7 @@ import { StorageManager } from "./storage.js";
 import { FleetStore, questionLinksOf } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
-import { buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, needsOwnerDecision } from "./cards.js";
+import { buildCatchUpSummary, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, needsOwnerDecision } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { throttleFor } from "./github-throttle.js";
@@ -993,6 +993,9 @@ export class FleetSupervisor {
     // ref -> the last read GitHub answered (any state), for fingerprints
     // only: an unread PR is unchanged evidence (reviewOpenQuestions).
     this.lastPrReads = new Map();
+    // ref -> when GitHub last answered for it; refs this scan left unread.
+    this.prReadAt = new Map();
+    this.unreadPrRefs = new Set();
     // Refs GitHub reported MERGED: final, so never read again as candidates.
     this.mergedPrs = new Set();
     // Conductor thread key -> the PR the last scan that read GitHub picked.
@@ -1262,9 +1265,25 @@ export class FleetSupervisor {
 
   // A verified terminal PR outcome from any path: the scan's poll, an
   // owner's merge (live action), or a pushed event. Persisted at once.
+  // A merge's own answer as a ledger record. GitHub's mergedAt when it gave
+  // one; else, for a merge that happened just now, the observed time marked
+  // inferred (a later poll replaces it); an older merge GitHub gave no time
+  // for ("already merged") keeps none: never an invented event time.
+  mergeOutcomeRecord(outcome, headOid = null) {
+    const reported = Number.isFinite(Date.parse(outcome?.mergedAt ?? "")) ? outcome.mergedAt : null;
+    const justNow = outcome?.status === "merged";
+    return {
+      state: "MERGED",
+      mergedAt: reported ?? (justNow ? new Date(this.now()).toISOString() : null),
+      ...(!reported && justNow ? { mergedAtInferred: true } : {}),
+      headOid
+    };
+  }
+
   recordPrOutcome(ref, outcome, { via = "event" } = {}) {
     const entry = this.store.recordTerminalPr(ref, { ...outcome, via });
-    if (entry) this.settledPrs.set(ref, terminalPrView(ref, entry, this.settledPrs.get(ref) ?? null));
+    // Stands in for a read only with a known time (see withSettledPrs).
+    if (entry && (entry.mergedAt || entry.closedAt)) this.settledPrs.set(ref, terminalPrView(ref, entry, this.settledPrs.get(ref) ?? null));
     return entry;
   }
 
@@ -1585,8 +1604,31 @@ export class FleetSupervisor {
       if (this.config.enabled) this.noteModelHealth({ fromRead: true });
       return buildFreshness(store.sourceHealthState(), { now: this.now(), lastTickAt: lastTickIso, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled) });
     }, null);
+    // Per card: GitHub paused for everyone, or this card's own PR left
+    // unread by a partial read. asOf is that PR's own last read.
     const evidence = freshness ? prEvidence(freshness) : null;
-    if (evidence && Array.isArray(deck?.cards)) deck.cards = deck.cards.map((card) => markCardEvidence(card, evidence));
+    if (Array.isArray(deck?.cards)) {
+      const github = freshness?.sources?.find((s) => s.id === "github") ?? null;
+      let marked = false;
+      deck.cards = deck.cards.map((card) => {
+        const unread = card?.prRef && this.unreadPrRefs.has(card.prRef);
+        const readAt = card?.prRef ? this.prReadAt.get(card.prRef) : null;
+        // After a partial read (the row's status "error"), a PR GitHub
+        // answered at that last good check is current. Paused, offline or
+        // stale (no scan since) marks every PR card.
+        const readAtLastGood = github?.status === "error" && Number.isFinite(readAt) && readAt >= (Date.parse(github?.lastSuccessAt ?? "") || Infinity);
+        if (!unread && (!evidence || readAtLastGood)) return card;
+        const own = {
+          ...(evidence ?? { live: false, source: "github", status: "error", reason: FRESHNESS_REASONS.SOURCE_ERROR, nextRetryAt: github?.nextRetryAt ?? null, line: github?.detail ?? null }),
+          asOf: Number.isFinite(readAt) ? new Date(readAt).toISOString() : (evidence?.asOf ?? null)
+        };
+        const next = markCardEvidence(card, own);
+        if (next !== card) marked = true;
+        return next;
+      });
+      // The catch-up line counts only PRs ready now (cards.js).
+      if (marked) deck.catchUpSummary = buildCatchUpSummary(deck.cards, deck.activeSummary ?? null);
+    }
     const usage = part("usage", () => this.usage.summary(), null);
     const watchdog = part("watchdog", () => this.buildWatchdogSummary(snapshot), null);
     const precedentsSummary = part("precedents", () => ({
@@ -5574,7 +5616,7 @@ export class FleetSupervisor {
       throttle: this.githubThrottle
     });
     const merged = outcome.status === "merged" || outcome.status === "already_merged";
-    if (merged) this.recordPrOutcome(issued.prRef, { state: "MERGED", mergedAt: outcome.mergedAt ?? new Date(this.now()).toISOString(), headOid: issued.headSha }, { via: "live-action" });
+    if (merged) this.recordPrOutcome(issued.prRef, this.mergeOutcomeRecord(outcome, issued.headSha), { via: "live-action" });
     this.store.updateAction(intent.id, {
       status: merged ? "done" : "blocked",
       reason: outcome.detail,
@@ -5773,7 +5815,7 @@ export class FleetSupervisor {
       const playbookPrefix = cardActorBy === "owner" ? "owner" : "client";
       if (mergeOutcome.status === "merged" || mergeOutcome.status === "already_merged") {
         // GitHub's own answer to this merge: a later read cannot undo it.
-        this.recordPrOutcome(mergeOutcome.prRef ?? prRef, { state: "MERGED", mergedAt: mergeOutcome.mergedAt ?? new Date(this.now()).toISOString(), headOid: mergeOutcome.headRefOid ?? mergeOutcome.headSha ?? null }, { via: "live-action" });
+        this.recordPrOutcome(mergeOutcome.prRef ?? prRef, this.mergeOutcomeRecord(mergeOutcome, mergeOutcome.headRefOid ?? mergeOutcome.headSha ?? null), { via: "live-action" });
         const markOption = (question.options ?? []).find((opt) => /^(?:merged|yes|done)$/i.test(opt)) ?? null;
         if (markOption) {
           this.store.answerQuestion(question.id, markOption);
@@ -6256,7 +6298,7 @@ export class FleetSupervisor {
     const sourceErrors = {};
     const previous = this.store.snapshot;
     let usageBefore = null;
-    try { usageBefore = this.usage.summary().totals; } catch { /* metering is optional */ }
+    try { usageBefore = this.usage.counters(); } catch { /* metering is optional */ }
     const guard = (name, fn, fallback) => withTimeout(Promise.resolve().then(fn), SOURCE_TIMEOUT_MS, name)
       .catch((error) => {
         sourceErrors[name] = clampText(error?.message ?? String(error), 200);
@@ -6345,6 +6387,7 @@ export class FleetSupervisor {
     ];
     const prs = this.withSettledPrs(await this.fetchPrs(inScope, config, run, sourceErrors, unreadPrs, askedPrs), unreadPrs);
     for (const [ref, pr] of prs) if (ref && pr && !unreadPrs.has(ref)) setBounded(this.lastPrReads, ref, pr);
+    this.unreadPrRefs = new Set(unreadPrs);
 
     const infra = {
       bb3: bb3 ?? { ...emptyBb3(), error: paseoOnly || this.skip.bb3 ? "skipped" : (sourceErrors.bb3 ?? null) },
@@ -6491,7 +6534,7 @@ export class FleetSupervisor {
     const snapshot = this.buildSnapshot({ reason, started, finished, mode, threads, inScope, items, decisions, infra, sourceErrors, unknownPrefixes, manager, delivery, storage: storageOn ? this.storage.summary() : null, previous });
     // What this scan spent, and whether it changed anything (usage-meter.js).
     try {
-      const after = this.usage.summary().totals;
+      const after = this.usage.counters();
       const evidence = shortHash(JSON.stringify((snapshot.threads ?? []).map((row) => [row?.key, row?.state, row?.reason, row?.pr?.state ?? null, row?.pr?.ci?.state ?? null, row?.pr?.headOid ?? null, row?.lastActivityAt ?? null])));
       const noop = evidence === this._lastEvidenceDigest && !snapshot.counts?.actions;
       this._lastEvidenceDigest = evidence;
@@ -7114,7 +7157,13 @@ export class FleetSupervisor {
       const held = this.githubThrottle.blocking({ background: true });
       if (held && unread.size) this.sourceHealth.paused("github", FRESHNESS_REASONS.GITHUB_QUOTA, { detail: "GraphQL budget ran out during this scan", nextRetryAt: held.until ?? null, at });
       else if (unread.size && unread.size >= refs.length) this.sourceHealth.error("github", { detail: "GitHub answered no PR this scan", nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
-      else this.sourceHealth.ok("github", { at, ...(unread.size ? { detail: `${unread.size} of ${refs.length} PRs unread` } : {}) });
+      else if (unread.size) {
+        // Partly read: the PRs GitHub answered are current, the rest keep
+        // their last read and say so on their cards (prReadAt).
+        this.sourceHealth.ok("github", { at });
+        this.sourceHealth.error("github", { detail: `${unread.size} of ${refs.length} PRs unread this scan; their cards show their last read`, nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
+      } else this.sourceHealth.ok("github", { at });
+      for (const ref of refs) if (!unread.has(ref)) setBounded(this.prReadAt, ref, at);
       return read;
     } catch (error) {
       sourceErrors.github = clampText(error?.message, 200);
@@ -7144,7 +7193,10 @@ export class FleetSupervisor {
       // An OPEN read: only a reopen after a close lifts that close; a merge stands.
       if (pr?.state === "OPEN") this.store.recordTerminalPr(ref, { state: "OPEN", updatedAt: pr.updatedAt ?? null });
       const entry = this.store.terminalPr(ref);
-      if (entry) {
+      // Only an outcome with a known time stands in for a read: settledAsk
+      // reads an unknown time as "after the ask" (merge cards are refused
+      // by the store either way).
+      if (entry && (entry.mergedAt || entry.closedAt)) {
         const view = terminalPrView(ref, entry, pr);
         out.set(ref, view);
         if (SETTLED_PR_STATES.has(view?.state)) kept.set(ref, view);
@@ -7152,7 +7204,7 @@ export class FleetSupervisor {
     }
     for (const ref of unread) {
       const entry = this.store.terminalPr(ref);
-      const last = this.settledPrs.get(ref) ?? (entry ? terminalPrView(ref, entry, null) : null);
+      const last = this.settledPrs.get(ref) ?? (entry && (entry.mergedAt || entry.closedAt) ? terminalPrView(ref, entry, null) : null);
       if (!last) continue;
       kept.set(ref, last);
       out.set(ref, last);

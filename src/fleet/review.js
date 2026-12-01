@@ -155,11 +155,26 @@ export function questionPrRefs(question, threads) {
 export function reviewFingerprint(question, { threads = new Map(), prs = new Map() } = {}) {
   const asked = question?.askedAs ?? { title: question?.title, options: question?.options };
   const activity = questionKeys(question).map((key) => threads.get(key)?.lastActivityAt ?? null);
+  // A closely related session (same PR, or same workspace or folder) that
+  // spoke again may have settled this ask ("done", "merged"): its latest
+  // agent message is a change too. Same-repo relations are not: any work in
+  // the repo would count as a change.
+  const keys = new Set(questionKeys(question));
+  const covered = [...keys].map((key) => threads.get(key)).filter(Boolean);
+  const prRefs = new Set([question?.prRef, ...covered.flatMap((thread) => thread.prRefs ?? [])].filter(Boolean));
+  const places = new Set(covered.flatMap((thread) => [thread.workspace, thread.cwd]).filter(Boolean));
+  const related = [];
+  for (const thread of threads.values()) {
+    if (!thread?.key || keys.has(thread.key) || NOT_RELATED.has(thread.excluded)) continue;
+    const close = (thread.prRefs ?? []).some((ref) => prRefs.has(ref)) || places.has(thread.workspace) || places.has(thread.cwd);
+    if (close) related.push(`${thread.key}@${thread.lastAgentAt ?? ""}`);
+  }
+  related.sort();
   const prStates = questionPrRefs(question, threads).map((ref) => {
     const pr = prs.get(ref);
     return `${ref}:${pr?.state ?? "?"}:${pr?.ci?.state ?? ""}:${pr?.mergeState ?? ""}:${String(pr?.headOid ?? "").slice(0, 10)}`;
   });
-  return shortHash(JSON.stringify([asked.title ?? "", question?.body ?? "", asked.options ?? [], activity, prStates]));
+  return shortHash(JSON.stringify([asked.title ?? "", question?.body ?? "", asked.options ?? [], activity, prStates, ...(related.length ? [related.slice(0, RELATED_MAX * 2)] : [])]));
 }
 
 function lastUser(thread, max) {

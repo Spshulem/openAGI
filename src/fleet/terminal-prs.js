@@ -53,7 +53,12 @@ export function foldTerminalOutcome(ledger, ref, outcome, { now = Date.now() } =
     if (state !== "MERGED") return { ledger: out, changed: false, entry: prev };
     const fill = {};
     if (!prev.createdAt && outcome?.createdAt) fill.createdAt = outcome.createdAt;
-    if (!prev.mergedAt && outcome?.mergedAt) fill.mergedAt = outcome.mergedAt;
+    // GitHub's own merge time replaces a missing or observed (inferred) one.
+    const reported = outcome?.mergedAt && outcome?.mergedAtInferred !== true;
+    if (outcome?.mergedAt && (!prev.mergedAt || (prev.mergedAtInferred === true && reported && outcome.mergedAt !== prev.mergedAt))) {
+      fill.mergedAt = outcome.mergedAt;
+      if (reported) fill.mergedAtInferred = false;
+    }
     if (!prev.headOid && outcome?.headOid) fill.headOid = outcome.headOid;
     if (!Object.keys(fill).length) return { ledger: out, changed: false, entry: prev };
     out[key] = { ...prev, ...fill };
@@ -64,7 +69,7 @@ export function foldTerminalOutcome(ledger, ref, outcome, { now = Date.now() } =
   if (prev?.state === "CLOSED" && state === "CLOSED") return { ledger: out, changed: false, entry: prev };
   const entry = {
     state,
-    ...(state === "MERGED" ? { mergedAt: settledAt ?? null } : { closedAt: settledAt ?? null }),
+    ...(state === "MERGED" ? { mergedAt: settledAt ?? null, ...(outcome?.mergedAtInferred === true ? { mergedAtInferred: true } : {}) } : { closedAt: settledAt ?? null }),
     headOid: outcome?.headOid ?? prev?.headOid ?? null,
     // When it was opened: an ask made before it is settled by it (classify).
     createdAt: outcome?.createdAt ?? prev?.createdAt ?? null,

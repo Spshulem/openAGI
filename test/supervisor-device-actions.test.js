@@ -58,6 +58,9 @@ function harness(t) {
   const sent = [];
   const supervisor = {
     dataDir,
+    // The fixture's clock: the catch-up's 24 h first look is read from it,
+    // not from the wall clock (the fixture's times are fixed).
+    now: () => NOW,
     getState: () => ({ ...state, questions: state.questions, cards: state.cards }),
     async getActiveWork() { return { items: state.activeWork }; },
     async actCard(cardId, input) {

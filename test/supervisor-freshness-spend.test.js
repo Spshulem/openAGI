@@ -422,3 +422,140 @@ test("GitHub calls are metered as API quota: points, holds and shared reads, nev
   assert.equal(summary.today.apis.github.held, 1);
   assert.equal(summary.totals.modelCalls, 0);
 });
+
+// ─── Codex review of #413 ───────────────────────────────────────────────────
+
+const REF2 = "acme/app#8";
+const twoThreads = () => [
+  makeThread(),
+  makeThread({ key: "codex:t2", id: "t2", cwd: "/work/t2", branch: "spencer/other", prRefs: [REF2] })
+];
+
+test("a partial GitHub read: the unread PR's card says its last read, the GitHub row is not live, the catch-up line counts only live ready PRs", async (t) => {
+  let now = NOW;
+  let dropSecond = false;
+  const prs = () => new Map([[REF, readyPr()], [REF2, readyPr({ ref: REF2, number: 8, headRef: "spencer/other" })]]);
+  const { supervisor } = fixture(t, {
+    threads: twoThreads(), read: prs, clock: () => now,
+    deps: {
+      readLocalGit: async (cwd) => ({ head: HEAD, branch: cwd.endsWith("t2") ? "spencer/other" : "spencer/fix", upstream: "x", ahead: 0, remote: "acme/app" }),
+      fetchPrStates: async (refs, _config, { unread }) => {
+        const all = prs();
+        if (dropSecond) { unread.add(REF2); all.delete(REF2); }
+        return new Map(refs.filter((ref) => all.has(ref)).map((ref) => [ref, all.get(ref)]));
+      }
+    }
+  });
+  await supervisor.tick();
+  let state = supervisor.getState();
+  assert.equal(state.cards.filter((card) => card.kind === "merge_ready" && card.readyLive !== false).length, 2);
+  assert.match(state.catchUpSummary, /^2 PRs ready to merge/);
+  const firstRead = new Date(now).toISOString();
+
+  dropSecond = true;
+  now += 5 * MIN;
+  await supervisor.tick();
+  state = supervisor.getState();
+  const github = source(state, "github");
+  assert.equal(github.status, "error");
+  assert.match(github.detail, /1 of 2 PRs unread/);
+  assert.equal(github.lastSuccessAt, new Date(now).toISOString(), "the PR GitHub did answer is current");
+  const live = state.cards.find((card) => card.prRef === REF);
+  const unread = state.cards.find((card) => card.prRef === REF2);
+  assert.notEqual(live.readyLive, false);
+  assert.equal(unread.readyLive, false);
+  assert.equal(unread.evidence.asOf, firstRead);
+  assert.match(unread.kindLabel, /^Ready as of /);
+  assert.match(state.catchUpSummary, /1 PR ready to merge/);
+  assert.match(state.catchUpSummary, /1 PR last seen ready, not rechecked/);
+});
+
+test("with no scan for a while, a merge card is not shown as ready now", async (t) => {
+  let now = NOW;
+  const { supervisor } = fixture(t, { read: () => new Map([[REF, readyPr()]]), clock: () => now });
+  await supervisor.tick();
+  assert.notEqual(supervisor.getState().cards.find((card) => card.prRef === REF).readyLive, false);
+  now += 60 * MIN;
+  const state = supervisor.getState();
+  assert.equal(state.freshness.status, "stale");
+  assert.equal(state.cards.find((card) => card.prRef === REF).readyLive, false);
+  assert.doesNotMatch(state.catchUpSummary, /ready to merge/);
+});
+
+test("during a GitHub pause the catch-up line never says PRs are ready to merge", async (t) => {
+  let now = NOW;
+  const { supervisor, throttle } = fixture(t, { read: () => new Map([[REF, readyPr()]]), clock: () => now });
+  await supervisor.tick();
+  assert.match(supervisor.getState().catchUpSummary, /1 PR ready to merge/);
+  throttle.enter("primary", { resetAt: new Date(now + 30 * MIN).toISOString(), remaining: 0 });
+  now += 5 * MIN;
+  await supervisor.tick();
+  const summary = supervisor.getState().catchUpSummary;
+  assert.doesNotMatch(summary, /ready to merge/);
+  assert.match(summary, /1 PR last seen ready, not rechecked/);
+});
+
+test("a closely related session speaking again re-reviews a kept question; unrelated repo activity does not", async (t) => {
+  let now = NOW;
+  const calls = [];
+  const runModel = async (request) => {
+    calls.push(request);
+    const entries = JSON.parse(request.prompt.split("<questions>\n")[1].split("\n</questions>")[0]);
+    return { reviews: entries.map((e) => ({ id: e.id, decision: "keep", category: "live", reason: "still asked" })) };
+  };
+  const asker = makeThread({ lastAgentText: "Should I email the customer about the outage?", lastAgentAt: new Date(NOW - 5 * MIN).toISOString(), prRefs: [], workspace: "billing" });
+  const sibling = makeThread({ key: "codex:t2", id: "t2", cwd: "/work/t2", workspace: "billing", prRefs: [], lastAgentText: "Working.", lastAgentAt: new Date(NOW - 50 * MIN).toISOString() });
+  const elsewhere = makeThread({ key: "codex:t3", id: "t3", cwd: "/work/t3", workspace: "search", prRefs: [], lastAgentText: "Working.", lastAgentAt: new Date(NOW - 50 * MIN).toISOString() });
+  const threads = [asker, sibling, elsewhere];
+  const { supervisor } = fixture(t, { threads, read: () => new Map(), clock: () => now, review: { enabled: true }, deps: { runModel } });
+  await supervisor.tick();
+  assert.equal(calls.length, 1);
+  // Same repo, other workspace: not a change for this question.
+  elsewhere.lastAgentAt = elsewhere.lastActivityAt = new Date(now).toISOString();
+  elsewhere.lastAgentText = "Shipped the search fix.";
+  now += 11 * MIN;
+  await supervisor.tick();
+  assert.equal(calls.length, 1);
+  // Same workspace: its new words may settle the ask.
+  sibling.lastAgentAt = sibling.lastActivityAt = new Date(now).toISOString();
+  sibling.lastAgentText = "Emailed the customer about the outage; done.";
+  now += 11 * MIN;
+  await supervisor.tick();
+  assert.equal(calls.length, 2);
+});
+
+test("a scan's own usage is never negative across midnight UTC", () => {
+  let now = Date.parse("2026-09-26T23:59:00.000Z");
+  const meter = new UsageMeter({ now: () => now });
+  for (let i = 0; i < 7; i += 1) meter.model("review", { calls: 1, items: 1 });
+  for (let i = 0; i < 9; i += 1) meter.api("github", { calls: 1, points: 1 });
+  const before = meter.counters();
+  now = Date.parse("2026-09-27T00:01:00.000Z");
+  meter.model("review", { calls: 1, items: 1 });
+  meter.api("github", { calls: 1, points: 2 });
+  const after = meter.counters();
+  assert.deepEqual({ modelCalls: after.modelCalls - before.modelCalls, githubCalls: after.githubCalls - before.githubCalls, githubPoints: after.githubPoints - before.githubPoints }, { modelCalls: 1, githubCalls: 1, githubPoints: 2 });
+  assert.equal(meter.summary().totals.modelCalls, 1, "the day bucket still starts at midnight");
+});
+
+test("a merge's recorded time is GitHub's, never the time the card was acted on", async (t) => {
+  let now = NOW;
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => now });
+  // Already merged, GitHub gave its time: that time is kept.
+  assert.deepEqual(supervisor.mergeOutcomeRecord({ status: "already_merged", mergedAt: "2026-09-26T10:00:00.000Z" }, HEAD), { state: "MERGED", mergedAt: "2026-09-26T10:00:00.000Z", headOid: HEAD });
+  // Already merged with no time: none is invented, and the ledger does not
+  // stand in for a read (a post-merge ask is not closed on a guessed time).
+  supervisor.recordPrOutcome(REF, supervisor.mergeOutcomeRecord({ status: "already_merged" }, HEAD), { via: "live-action" });
+  assert.equal(supervisor.store.terminalPr(REF).mergedAt, null);
+  const out = supervisor.withSettledPrs(new Map(), new Set([REF]));
+  assert.equal(out.has(REF), false);
+  // Merged just now: the observed time, marked inferred, and a later poll's real time replaces it.
+  const REF3 = "acme/app#9";
+  supervisor.recordPrOutcome(REF3, supervisor.mergeOutcomeRecord({ status: "merged" }, HEAD), { via: "live-action" });
+  assert.equal(supervisor.store.terminalPr(REF3).mergedAtInferred, true);
+  supervisor.recordPrOutcome(REF3, { state: "MERGED", mergedAt: "2026-09-26T11:59:30.000Z" }, { via: "poll" });
+  assert.equal(supervisor.store.terminalPr(REF3).mergedAt, "2026-09-26T11:59:30.000Z");
+  assert.equal(supervisor.store.terminalPr(REF3).mergedAtInferred, false);
+  // A merge card for either PR is still refused.
+  assert.equal(supervisor.store.upsertQuestion({ dedupeKey: "ready:x", kind: "ready", prRef: REF, title: "ready", options: ["merge"] }).suppressed, true);
+});

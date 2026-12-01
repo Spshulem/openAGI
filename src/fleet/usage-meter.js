@@ -55,12 +55,25 @@ export class UsageMeter {
 
   // A model call that ran (calls >= 1) or one a stage chose not to make
   // (skipped: "cached" | "unchanged" | "budget" | "evidence-paused" | ...).
+  // Never reset (unlike the day buckets): a scan's own spend is the
+  // difference of two reads, even across midnight UTC.
+  counters() {
+    const c = this.state.lifetime ?? {};
+    return { modelCalls: c.modelCalls ?? 0, githubPoints: c.githubPoints ?? 0, githubCalls: c.githubCalls ?? 0 };
+  }
+
+  bump(field, by) {
+    this.state.lifetime ??= {};
+    this.state.lifetime[field] = (this.state.lifetime[field] ?? 0) + (Number(by) || 0);
+  }
+
   model(stage, { calls = 1, items = 0, inputTokens = 0, outputTokens = 0, model = null, ok = true, skipped = null, skippedItems = 0 } = {}) {
     const row = (this.day().models[stage] ??= { calls: 0, failed: 0, items: 0, inputTokens: 0, outputTokens: 0, usd: 0, unpricedCalls: 0, skipped: {}, models: {} });
     if (skipped) {
       row.skipped[skipped] = (row.skipped[skipped] ?? 0) + Math.max(1, Number(skippedItems) || 1);
     } else {
       row.calls += calls;
+      this.bump("modelCalls", calls);
       if (!ok) row.failed += calls;
       row.items += Number(items) || 0;
       row.inputTokens += Number(inputTokens) || 0;
@@ -78,6 +91,7 @@ export class UsageMeter {
     const row = (this.day().apis[source] ??= { calls: 0, points: 0, held: 0, coalesced: 0, failed: 0 });
     row.calls += calls;
     row.points += Number(points) || 0;
+    if (source === "github") { this.bump("githubCalls", calls); this.bump("githubPoints", points); }
     row.held += held;
     row.coalesced += coalesced;
     row.failed += failed;
