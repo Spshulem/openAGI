@@ -19,6 +19,17 @@ struct SupervisorQueueTray: View {
         .font(.caption2.weight(.semibold))
         .foregroundStyle(WorkspaceTheme.muted)
         .accessibilityAddTraits(.isHeader)
+      // What these wait behind, and how long it has been running (main's
+      // own record, so it holds whichever device sent it).
+      TimelineView(.periodic(from: .now, by: 1)) { context in
+        if let behind = supervisor.waitingBehindLine(now: context.date) {
+          Text(behind)
+            .font(WorkspaceTheme.Typography.caption)
+            .foregroundStyle(WorkspaceTheme.muted)
+            .lineLimit(2)
+            .accessibilityIdentifier("supervisor-queue-waiting-behind")
+        }
+      }
       if let running = supervisor.hubRunning, running.mine != true {
         Text("Running now from \(running.source?.name ?? "another device"): \(running.text)")
           .font(.caption2)
