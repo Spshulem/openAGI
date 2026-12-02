@@ -39,7 +39,7 @@ export const DEFAULT_REQUIRED_CHECKS = Object.freeze({
 
 const PR_FRAGMENT = [
   "fragment P on PullRequest { number url title body additions deletions changedFiles state isDraft headRefName headRefOid baseRefName mergeStateStatus mergeable reviewDecision createdAt updatedAt mergedAt closedAt",
-  " commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(first:100){nodes{__typename",
+  " commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(first:100){checkRunCountsByState{state count} statusContextCountsByState{state count} nodes{__typename",
   " ... on CheckRun{name status conclusion startedAt completedAt detailsUrl} ... on StatusContext{context state createdAt}}}}}}}",
   " reviewThreads(first:100){totalCount pageInfo{hasNextPage} nodes{isResolved isOutdated comments(last:1){nodes{author{login}}}}}",
   " comments(last:30){totalCount pageInfo{hasPreviousPage} nodes{author{login} body createdAt}}",
@@ -473,19 +473,23 @@ export async function fetchPrStateLite(refs, config, { run = runCommand, unread 
 
 // The facts a PR's full read depends on that GitHub changes without a new
 // head or a PR update: state, draft, head, last update (comments, reviews,
-// pushes), merge state, review decision, the head's CI rollup, unresolved
+// pushes), merge state, review decision, the head's CI rollup and its
+// per-state check counts, unresolved
 // review threads and the comment count. Read the same way from a full read
 // (normalizePr) and from a probe, so equal strings mean "nothing the full
 // read shows has moved". Null when the node is unusable.
 export function prFingerprint(node) {
   if (!node || typeof node !== "object") return null;
-  const rollup = node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null;
+  const rollupNode = node.commits?.nodes?.[0]?.commit?.statusCheckRollup ?? null;
+  const rollup = rollupNode?.state ?? null;
+  const counts = (list) => (Array.isArray(list) ? list.map((row) => `${row?.state}:${row?.count}`).sort().join(",") : null);
+  const checks = rollupNode ? [counts(rollupNode.contexts?.checkRunCountsByState), counts(rollupNode.contexts?.statusContextCountsByState)] : null;
   const threads = node.reviewThreads?.nodes;
   const unresolved = Array.isArray(threads) ? threads.filter((thread) => thread && !thread.isResolved).length : null;
   return JSON.stringify([
     node.state ?? null, Boolean(node.isDraft), node.headRefOid ?? null, node.updatedAt ?? null,
     node.mergeable ?? null, node.mergeStateStatus ?? null, node.reviewDecision ?? null,
-    rollup, unresolved, node.reviewThreads?.pageInfo?.hasNextPage === true, node.comments?.totalCount ?? null
+    rollup, checks, unresolved, node.reviewThreads?.pageInfo?.hasNextPage === true, node.comments?.totalCount ?? null
   ]);
 }
 
@@ -493,7 +497,11 @@ const PROBE_BATCH_SIZE = 50;
 // No nested connections: about two points per 50 PRs, where the full read
 // costs about one per PR.
 const PROBE_FIELDS = "number state isDraft headRefOid updatedAt mergedAt closedAt mergeable mergeStateStatus reviewDecision"
-  + " commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
+  // Per-state check counts: one more request per PR, no check nodes. They
+  // move when a check fails or reruns even while the raw rollup state does
+  // not (a red rollup summarizeChecks reads green after a cancelled
+  // duplicate was replaced).
+  + " commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:1){checkRunCountsByState{state count} statusContextCountsByState{state count}}}}}}"
   + " reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}}"
   + " comments{totalCount}";
 

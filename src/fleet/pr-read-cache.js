@@ -11,12 +11,17 @@
 // - probe: refs due for a cheap change check;
 // - full: refs with no usable read (new to the cache).
 // After the probe, changed() says which probed refs moved (full read again)
-// and sparse() adds a bounded catch-up of the oldest full reads. Merged and
-// closed PRs are final: served from their last read, never probed again.
+// and sparse() adds a bounded catch-up of the oldest full reads. Merged PRs
+// are final: served from their last read, never probed again. Closed ones
+// are probed at the idle cadence, since they can be reopened.
 // Nothing here calls GitHub; the Supervisor does, and tells this what came
 // back.
 
-const FINAL_STATES = new Set(["MERGED", "CLOSED"]);
+// Merged is final. Closed is not: a closed PR can be reopened, so it is
+// still probed (at the idle cadence) and the reopen reaches the terminal
+// ledger as a newer OPEN read.
+const FINAL_STATES = new Set(["MERGED"]);
+const SETTLED_STATES = new Set(["MERGED", "CLOSED"]);
 const WAIT_ROLLUPS = new Set(["PENDING", "EXPECTED"]);
 const FAILED_ROLLUPS = new Set(["FAILURE", "ERROR"]);
 const WAIT_MERGE_STATES = new Set(["UNKNOWN", "DIRTY", "BEHIND"]);
@@ -29,7 +34,7 @@ const MAX_ENTRIES = 1000;
 // probed every pollMs; once cleared (green, mergeable, reviewed, nobody
 // asking), every idleProbeMs.
 export function prIsWaiting(pr, { explicit = false } = {}) {
-  if (!pr || FINAL_STATES.has(pr.state)) return false;
+  if (!pr || SETTLED_STATES.has(pr.state)) return false;
   if (explicit) return true;
   // CI running, or failed and waiting for the fix push.
   if (WAIT_ROLLUPS.has(pr.ci?.state) || FAILED_ROLLUPS.has(pr.ci?.state) || (pr.ci?.pending?.length ?? 0) > 0) return true;

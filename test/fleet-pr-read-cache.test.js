@@ -104,7 +104,8 @@ test("the probe fingerprint matches the full read's and the probe query has no n
   assert.notEqual(prFingerprint(node), prFingerprint({ ...probeNode, comments: { totalCount: 8 } }), "a new comment (Codex) is a change");
   const probe = buildPrProbeQuery([{ repo: "Spshulem/openAGI", number: 1 }]);
   assert.match(probe, /rateLimit\{cost/);
-  assert.doesNotMatch(probe, /comments\(last|files\(|contexts\(/, "no per-PR comment/file/check pages in the probe");
+  assert.doesNotMatch(probe, /comments\(last|files\(|contexts\(first:100|nodes\{__typename/, "no per-PR comment/file/check pages in the probe");
+  assert.match(probe, /contexts\(first:1\)\{checkRunCountsByState\{state count\} statusContextCountsByState\{state count\}\}/);
   assert.match(buildPrQuery([{ repo: "Spshulem/openAGI", number: 1 }]), /comments\(last:30\)\{totalCount/);
 });
 
@@ -326,4 +327,32 @@ test("freshness: a mirror re-aging the rows (main, phone) keeps GitHub's own win
   assert.equal(github(built).staleAfterMs, 17 * MIN);
   assert.equal(github(ageFreshness(built, { now: at + 8 * MIN })).status, "live", "inside its window on the mirror too");
   assert.equal(github(ageFreshness(built, { now: at + 18 * MIN })).status, "stale");
+});
+
+test("fingerprint: a new failing check moves it even while the raw rollup stays red (cancelled duplicate replaced)", () => {
+  const base = (runs) => ({
+    number: 1, state: "OPEN", isDraft: false, headRefOid: "abc", updatedAt: "t", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", reviewDecision: null,
+    commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE", contexts: { checkRunCountsByState: runs, statusContextCountsByState: [] } } } }] },
+    reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] }, comments: { totalCount: 3 }
+  });
+  const before = prFingerprint(base([{ state: "SUCCESS", count: 4 }, { state: "CANCELLED", count: 1 }]));
+  const after = prFingerprint(base([{ state: "SUCCESS", count: 4 }, { state: "CANCELLED", count: 1 }, { state: "FAILURE", count: 1 }]));
+  assert.notEqual(before, after);
+  assert.equal(before, prFingerprint(base([{ state: "CANCELLED", count: 1 }, { state: "SUCCESS", count: 4 }])), "order does not matter");
+});
+
+test("PR read cache: a closed PR is still probed (idle cadence) so a reopen is seen; only a merge is final", () => {
+  const now = { value: 0 };
+  const cache = new PrReadCache({ now: () => now.value, pollMs: 5 * MIN, idleProbeMs: 15 * MIN });
+  cache.store(A, pr(A, { state: "CLOSED" }));
+  cache.store(B, pr(B, { state: "MERGED" }));
+  now.value = 5 * MIN;
+  assert.deepEqual(cache.plan([A, B]).probe, [], "a closed PR is not a waiter");
+  now.value = 15 * MIN;
+  const plan = cache.plan([A, B]);
+  assert.deepEqual(plan.probe, [A]);
+  assert.ok(plan.serve.has(B));
+  assert.deepEqual(cache.plan([A, B], { force: true }).probe, [A], "Scan now rechecks a closed PR too");
+  assert.equal(cache.recentState(A, 5 * MIN), undefined, "a closed state goes stale like an open one");
+  assert.equal(cache.recentState(B, 5 * MIN).state, "MERGED");
 });
