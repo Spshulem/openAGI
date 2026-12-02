@@ -131,7 +131,7 @@ const OPTION_LABELS = Object.freeze({
   "allow once": "Allow once",
   merged: "Mark merged",
   later: "Later",
-  dismiss: "Later",
+  dismiss: "Dismiss",
   skip: "Skip",
   wait: "Wait",
   added: "Added capacity",
@@ -288,6 +288,12 @@ function cleanBriefProse(text) {
     .trim();
 }
 
+// Later snoozes the card (the hub's default, or a time or hours the client
+// sends as its value) and it comes back on its own; Dismiss closes it for
+// good. Each label goes with its own op, so a button says what it does.
+const LATER_ACTION = Object.freeze({ op: "defer", label: "Later", value: null, destructive: false });
+const DISMISS_ACTION = Object.freeze({ op: "dismiss", label: "Dismiss", value: "dismiss", destructive: false });
+
 function buildActionsForQuestion(question, row, prRef, prMeta = null) {
   const options = Array.isArray(question.options) ? question.options.filter(Boolean) : [];
   const ciState = prMeta?.ciState ?? row?.pr?.ci?.state ?? null;
@@ -300,7 +306,7 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
       : "Open in app";
     return {
       primaryAction: { op: "open_chat", label: chatLabel, value: options.includes("open thread") ? "open thread" : "opened", destructive: false },
-      secondaryAction: { op: "defer", label: "Later", value: "dismiss", destructive: false },
+      secondaryAction: { ...LATER_ACTION },
       extraActions: []
     };
   }
@@ -312,7 +318,7 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
       : [];
     return {
       primaryAction: { op: "open_chat", label: "View Chat", value: "open thread", destructive: false },
-      secondaryAction: { op: "dismiss", label: "Dismiss", value: "dismiss", destructive: false },
+      secondaryAction: { ...DISMISS_ACTION },
       extraActions
     };
   }
@@ -321,14 +327,14 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
     if (ciState === "FAILURE" || ciState === "ERROR" || mergeState === "DIRTY") {
       return {
         primaryAction: { op: "fix_ci", label: mergeState === "DIRTY" ? "Have agent rebase" : "Have agent fix CI", value: "fix_ci", destructive: false },
-        secondaryAction: { op: "defer", label: "Later", value: options.includes("later") ? "later" : "dismiss", destructive: false },
+        secondaryAction: { ...LATER_ACTION },
         extraActions: []
       };
     }
     if (ciState === "PENDING" || ciState === "IN_PROGRESS") {
       return {
         primaryAction: { op: "merge", label: "Watch CI", value: prRef, destructive: false },
-        secondaryAction: { op: "defer", label: "Later", value: options.includes("later") ? "later" : "dismiss", destructive: false },
+        secondaryAction: { ...LATER_ACTION },
         extraActions: []
       };
     }
@@ -338,7 +344,7 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
     }
     return {
       primaryAction: { op: "merge", label: "Merge PR", value: prRef, destructive: false },
-      secondaryAction: { op: "defer", label: "Later", value: options.includes("later") ? "later" : "dismiss", destructive: false },
+      secondaryAction: { ...LATER_ACTION },
       extraActions
     };
   }
@@ -356,11 +362,11 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
       }
     : hasOpenThread
       ? { op: "open_chat", label: "Open chat", value: "open thread", destructive: false }
-      : { op: "defer", label: "Dismiss", value: "dismiss", destructive: false };
+      : { ...DISMISS_ACTION };
 
   const secondaryAction = second && !["later", "dismiss"].includes(second.toLowerCase())
     ? { op: "answer", label: humanOptionLabel(second), value: second, destructive: /^(?:delete|destroy|wipe)$/i.test(second) }
-    : { op: "defer", label: "Later", value: options.includes("later") ? "later" : "dismiss", destructive: false };
+    : { ...LATER_ACTION };
 
   const extraActions = realOptions
     .slice(2, 4)
@@ -372,12 +378,7 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
       destructive: /^(?:delete|destroy|wipe)$/i.test(opt)
     }));
   if (second && !["later", "dismiss"].includes(second.toLowerCase())) {
-    extraActions.push({
-      op: "defer",
-      label: "Later",
-      value: options.includes("later") ? "later" : "dismiss",
-      destructive: false
-    });
+    extraActions.push({ ...LATER_ACTION });
   }
 
   return { primaryAction, secondaryAction, extraActions };
@@ -1195,7 +1196,7 @@ export function buildSupervisorCard(
     redactStringsInPlace(items);
     questionItems = { items, summary };
     const review = { op: "review_items", label: `Review ${summary.open || summary.total} question${(summary.open || summary.total) === 1 ? "" : "s"}`, value: question.id, destructive: false };
-    const later = { op: "defer", label: "Later", value: "dismiss", destructive: false };
+    const later = { ...LATER_ACTION };
     aligned = { primaryAction: review, secondaryAction: later, extraActions: [] };
     suggestedReplies = [];
     decisionView.decision = {

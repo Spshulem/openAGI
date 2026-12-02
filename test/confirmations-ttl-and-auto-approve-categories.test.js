@@ -904,3 +904,56 @@ test("autoApproveCategories enforces bounded categories, records category in act
   assert.equal(decisionsCalledForPref, 0, "LLM decisions clarity judge must never untaint autonomy preference mutations");
   assert.equal(sup.getState().preferences.autoApproveCategories.session_launch, "ask", "adversarial attempts must not mutate preferences");
 });
+
+test("card_triage='auto' defer invokes real 4-hour snooze (#423 semantics) instead of permanent dismiss", async (t) => {
+  const dir = makeTmpDir(t, "openagi-card-defer-snooze-");
+  const nowMs = Date.parse("2026-12-02T00:00:00.000Z");
+  const store = new FleetStore({ dir, now: () => nowMs });
+  const sup = new FleetSupervisor({ dataDir: dir, store, now: () => nowMs, config: { paseo: { enabled: false } } });
+  const q = sup.store.upsertQuestion({
+    dedupeKey: "ask:snooze-check:1",
+    kind: "agent-ask",
+    title: "Confirm rollout timing?",
+    body: "Ready to continue when you are.",
+    options: ["continue", "later"]
+  });
+  const pendingActions = new PendingActionStore({ dir, now: () => nowMs });
+  const registry = new ToolRegistry();
+  registry.bindPendingActions(pendingActions);
+  registerFleetTools(registry, sup);
+
+  const beforeMs = Date.now();
+  const res = await registry.invoke(
+    "fleet_act_card",
+    { cardId: q.id, op: "defer" },
+    {
+      sessionId: "devices:supervisor:main",
+      runtime: { fleetSupervisor: sup },
+      __owner: ownerPrincipal("phone", "p1"),
+      __turn: {
+        untrusted: true,
+        intent: "Defer that rollout timing card for later",
+        isSupervisorThread: true,
+        autoApproveCategories: {
+          session_messaging: "default",
+          session_launch: "default",
+          active_work: "default",
+          card_triage: "auto"
+        }
+      }
+    }
+  );
+  const afterMs = Date.now();
+  assert.equal(res.ok, true);
+  assert.equal(res.result.status, "snoozed", "auto-approved defer must snooze, not permanently dismiss");
+  const storedQ = sup.store.question(q.id);
+  assert.equal(storedQ.status, "open", "snoozed question remains open");
+  const snoozedMs = Date.parse(storedQ.snoozedUntil);
+  assert.ok(
+    snoozedMs >= beforeMs + 4 * 60 * 60_000 - 1000 && snoozedMs <= afterMs + 4 * 60 * 60_000 + 1000,
+    `default defer snooze should be 4 hours (got ${storedQ.snoozedUntil})`
+  );
+  const triageLog = sup.store.actions(20).find((a) => a.kind === "auto-approve" && a.category === "card_triage");
+  assert.ok(triageLog, "auto-approved defer must record card_triage category in Supervisor activity");
+});
+

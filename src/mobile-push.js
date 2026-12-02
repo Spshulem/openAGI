@@ -426,7 +426,9 @@ export class MobilePush {
     if (registration.alerts === false) {
       return { stop: false, backlog: false };
     }
-    const unsent = [...new Map(questions.filter((q) => !notified.includes(q.id)).map((q) => [q.id, q])).values()];
+    // A question back from the owner's Later (snoozedAt) simply reappears: the
+    // owner saw it before choosing Later, so it never alerts.
+    const unsent = [...new Map(questions.filter((q) => !notified.includes(q.id) && !q.snoozedAt).map((q) => [q.id, q])).values()];
     const fresh = unsent.slice(0, ALERTS_PER_PASS);
     let sent = 0;
     for (const question of fresh) {
