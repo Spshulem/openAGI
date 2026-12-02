@@ -570,4 +570,17 @@ enum CardFollowUp {
     static func isNotice(_ card: SupervisorCard) -> Bool {
         card.kind == "completed" || card.primaryAction?.op == "open_chat"
     }
+
+    /// A preference prompt ("Ping less often?") is put away with its own
+    /// secondary action ("Keep current", value keep:<id>), which the hub
+    /// records. A generic dismiss is a no-op there and the card comes back.
+    static func isPreference(_ card: SupervisorCard) -> Bool {
+        card.kind == "preference" || card.id.hasPrefix("pref:")
+    }
+
+    /// The preference card's own "keep" action. Without one, a defer with no
+    /// value lets the hub derive keep:<id>.
+    static func keep(for card: SupervisorCard) -> SupervisorCardAction {
+        card.secondaryAction ?? SupervisorCardAction(op: "defer", label: "Keep current")
+    }
 }

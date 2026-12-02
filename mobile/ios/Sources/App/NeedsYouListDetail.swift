@@ -80,7 +80,8 @@ struct NeedsYouActions: Equatable {
         let isExplicitAction = ["merge_ready", "pr_ready", "ci_failed", "preference"].contains(card.kind ?? "")
             || ["merge", "fix_ci", "preference", "set_preference"].contains(op ?? "")
         let dismissAction = SupervisorCardAction(op: "dismiss", label: "Dismiss…", value: "dismiss", destructive: true)
-        later = isCompletion ? nil : CardFollowUp.later
+        let isPreference = CardFollowUp.isPreference(card)
+        later = (isCompletion || isPreference) ? nil : CardFollowUp.later
         var answersInChat = false
         var reviewsPlan = false
 
@@ -96,8 +97,9 @@ struct NeedsYouActions: Equatable {
             let extra = card.extraActions.first { $0.op != "defer" && $0.op != "dismiss" && !$0.destructive && !$0.label.isEmpty }
             decisions = [primary] + (extra.map { [$0] } ?? [])
             // Later is offered on its own; Dismiss is always the real,
-            // confirmed dismiss, never a relabelled Later.
-            dismiss = dismissAction
+            // confirmed dismiss, never a relabelled Later. A preference
+            // prompt keeps its own "Keep current" (the hub records it).
+            dismiss = isPreference ? CardFollowUp.keep(for: card) : dismissAction
         } else {
             let localOptions = card.options.filter { option in
                 switch option.lowercased() {

@@ -2387,7 +2387,15 @@ private struct SupervisorCardDeckView: View {
                         }
                         .accessibilityIdentifier("supervisor-open-all")
                     }
-                    if !CardFollowUp.isNotice(card) {
+                    if CardFollowUp.isPreference(card) {
+                        Divider()
+                        let keep = CardFollowUp.keep(for: card)
+                        Button(keep.label, systemImage: "hand.raised") {
+                            onAct(card, keep)
+                        }
+                        .disabled(isBusy)
+                        .accessibilityIdentifier("supervisor-card-keep-\(card.id)")
+                    } else if !CardFollowUp.isNotice(card) {
                         Divider()
                         Button("Later", systemImage: "clock") {
                             onAct(card, CardFollowUp.later)
