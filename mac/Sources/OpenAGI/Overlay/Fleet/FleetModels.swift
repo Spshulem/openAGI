@@ -543,6 +543,9 @@ struct FleetStatus: Equatable {
   let lastTickAt: String?
   let lastError: String?
   let nextTickAt: String?
+  /// The hub's freshness banner (src/fleet/freshness.js): its headline, then
+  /// one line per source that is not live. Empty while everything is live.
+  let freshness: [String]
   let autoApprove: Bool?
   let allowAdminMergeOnOwnerApproval: Bool
 
@@ -553,6 +556,7 @@ struct FleetStatus: Equatable {
     lastTickAt: String?,
     lastError: String?,
     nextTickAt: String? = nil,
+    freshness: [String] = [],
     autoApprove: Bool? = nil,
     allowAdminMergeOnOwnerApproval: Bool = false
   ) {
@@ -562,9 +566,27 @@ struct FleetStatus: Equatable {
     self.lastTickAt = lastTickAt
     self.lastError = lastError
     self.nextTickAt = nextTickAt
+    self.freshness = freshness
     self.autoApprove = autoApprove
     self.allowAdminMergeOnOwnerApproval = allowAdminMergeOnOwnerApproval
   }
+}
+
+/// `freshness.banner` from the hub; nil from a hub before it or when all is live.
+struct FleetFreshnessBanner: Decodable, Equatable {
+  let headline: String
+  let lines: [String]
+
+  enum CodingKeys: String, CodingKey { case headline, lines }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    headline = (try? c.decodeIfPresent(String.self, forKey: .headline)) ?? ""
+    lines = (try? c.decodeIfPresent([String].self, forKey: .lines)) ?? []
+  }
+
+  /// Headline first, at most three source lines.
+  var text: [String] { headline.isEmpty ? [] : [headline] + lines.prefix(3) }
 }
 
 /// GET /fleet/api/state, trimmed to what the overlay shows.
@@ -583,11 +605,13 @@ struct FleetState: Decodable, Equatable {
   /// detail shows. Empty from a hub before them.
   var cards: [FleetCardBrief] = []
   var preferences: FleetPreferences? = nil
+  var freshnessBanner: FleetFreshnessBanner? = nil
 
   enum CodingKeys: String, CodingKey {
-    case mode, enabled, running, lastTickAt, nextTickAt, lastError, questions, snapshot, activityEvents, cards, preferences
+    case mode, enabled, running, lastTickAt, nextTickAt, lastError, questions, snapshot, activityEvents, cards, preferences, freshness
   }
   private enum SnapshotKeys: String, CodingKey { case threads }
+  private enum FreshnessKeys: String, CodingKey { case banner }
 
   var status: FleetStatus {
     FleetStatus(
@@ -597,6 +621,7 @@ struct FleetState: Decodable, Equatable {
       lastTickAt: lastTickAt,
       lastError: lastError,
       nextTickAt: nextTickAt,
+      freshness: freshnessBanner?.text ?? [],
       autoApprove: preferences?.autoApprove,
       allowAdminMergeOnOwnerApproval: preferences?.allowAdminMergeOnOwnerApproval ?? false
     )
@@ -622,6 +647,8 @@ extension FleetState {
     activityEvents = ((try? c.decodeIfPresent([Lossy<FleetActivityEvent>].self, forKey: .activityEvents)) ?? []).compactMap { $0.value }
     cards = ((try? c.decodeIfPresent([Lossy<FleetCardBrief>].self, forKey: .cards)) ?? []).compactMap { $0.value }
     preferences = try? c.decodeIfPresent(FleetPreferences.self, forKey: .preferences)
+    let freshness = try? c.nestedContainer(keyedBy: FreshnessKeys.self, forKey: .freshness)
+    freshnessBanner = (try? freshness?.decodeIfPresent(FleetFreshnessBanner.self, forKey: .banner)) ?? nil
   }
 }
 

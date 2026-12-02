@@ -39,6 +39,21 @@ final class FleetNeedsYouMacTests: XCTestCase {
     XCTAssertTrue(state.cards[0].needsYou)
   }
 
+  // The hub's freshness banner (src/fleet/freshness.js) reaches the overlay's
+  // status: headline first, then one line per source that is not live.
+  func testFreshnessBannerReachesStatus() throws {
+    let state = try JSONDecoder().decode(FleetState.self, from: Data("""
+      {"questions":[],"freshness":{"status":"degraded","banner":{"tone":"notice",
+        "headline":"GitHub PRs is paused. Other sources are live.",
+        "lines":["GitHub PRs paused: GitHub API quota (GraphQL budget used up). PR states are from the last good check 15:49 UTC; next try 16:28 UTC."]}}}
+      """.utf8))
+    XCTAssertEqual(state.status.freshness.count, 2)
+    XCTAssertEqual(state.status.freshness.first, "GitHub PRs is paused. Other sources are live.")
+    XCTAssertTrue(state.status.freshness[1].contains("GitHub API quota"))
+    let live = try JSONDecoder().decode(FleetState.self, from: Data(#"{"questions":[],"freshness":{"status":"live","banner":null}}"#.utf8))
+    XCTAssertTrue(live.status.freshness.isEmpty)
+  }
+
   func testOlderHubWithoutCardsStillDecodes() throws {
     let state = try JSONDecoder().decode(FleetState.self, from: Data(#"{"questions":[{"id":"q1","title":"Ship?"}]}"#.utf8))
     XCTAssertTrue(state.cards.isEmpty)

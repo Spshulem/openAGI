@@ -481,7 +481,20 @@ struct MacTaskItem: Identifiable, Decodable, Equatable, Sendable {
 }
 
 private struct SyncedHistoryResponse: Decodable {
-  struct InFlight: Decodable { let requestId: String }
+  struct InFlight: Decodable {
+    let requestId: String
+    let stage: String?
+    let startedAt: String?
+    let runningSince: String?
+    let updatedAt: String?
+    let tool: String?
+
+    var progress: HubTurnProgress {
+      HubTurnProgress(requestId: requestId, stage: stage ?? "model",
+                      queuedAt: HubTurnProgress.date(startedAt), runningSince: HubTurnProgress.date(runningSince),
+                      updatedAt: HubTurnProgress.date(updatedAt), tool: tool)
+    }
+  }
   let messages: [SyncedSupervisorMessage]
   /// The hub's queue for this conversation; nil from a hub without one.
   let queue: HubQueueSnapshot?
@@ -605,6 +618,15 @@ final class SharedSupervisorClient: ObservableObject {
   /// until main has finished them, so Send Now can still go first, and Send
   /// Now stops one of these rather than a later turn waiting behind it.
   private(set) var outstandingRequestIds: [String] = []
+  /// When this Mac's stream of each outstanding turn dropped.
+  private var streamLostAt: [String: Date] = [:]
+  /// The turns main is running or holding for this conversation, from the
+  /// newest history page: the per-turn status reads them whichever device
+  /// sent the turn and whether or not this Mac is streaming it.
+  @Published private(set) var hubTurns: [HubTurnProgress] = []
+  /// Whether main answered the last history read.
+  @Published private(set) var hubLink: HubLink = .reachable(lastSync: nil)
+  private var turnPoll: Task<Void, Never>?
   private var outstandingPoll: Task<Void, Never>?
   /// The current stream got main's answer (a 2xx event stream): from then
   /// on a lost connection leaves the turn running on main.
@@ -1291,14 +1313,62 @@ final class SharedSupervisorClient: ObservableObject {
       let decoded = try JSONDecoder().decode(SyncedHistoryResponse.self, from: data)
       messages = decoded.messages
       applyHubQueue(decoded.queue)
+      hubTurns = (decoded.inFlight ?? []).map(\.progress)
+      hubLink = .reachable(lastSync: Date())
       settleOutstanding(decoded)
+      pollWhileTurnsRun()
       // A main without a hub queue: messages restored after a relaunch (or
       // left waiting while it was out of reach) go now, one at a time.
       if !hubQueueAvailable { drainIfIdle() }
       lastError = nil
     } catch {
-      // Keep cached transcript cleanly when daemon is restarting.
+      // Keep cached transcript cleanly when daemon is restarting, and say
+      // main is out of reach (since when, and the last good read).
+      if case let .reachable(lastSync) = hubLink { hubLink = .unreachable(since: Date(), lastSync: lastSync) }
+      // Retry while main is out of reach, idle conversation included: the
+      // poller's own guard covers "unreachable", so "retrying" is true.
+      pollWhileTurnsRun()
     }
+  }
+
+  /// Reads history every few seconds while main runs a turn here, so the
+  /// status line follows it (stage, tool, time) even when this Mac is not
+  /// the one streaming it. `/events` also refreshes on each stage change.
+  private var hubUnreachable: Bool {
+    if case .unreachable = hubLink { return true }
+    return false
+  }
+
+  private func pollWhileTurnsRun() {
+    guard turnPoll == nil, !hubTurns.isEmpty || !outstandingRequestIds.isEmpty || hubUnreachable else { return }
+    turnPoll = Task { [weak self] in
+      while let self, !Task.isCancelled {
+        guard !self.hubTurns.isEmpty || !self.outstandingRequestIds.isEmpty || self.hubUnreachable else { break }
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        await self.refreshMessages()
+      }
+      self?.turnPoll = nil
+    }
+  }
+
+  /// What this Mac itself is doing with its latest send.
+  var localTurnPhase: LocalTurnPhase {
+    if replyInFlight { return streamOpened ? .streaming(requestId: runningRequestId, stage: progressStage) : .submitting }
+    if isSending { return .submitting }
+    if let id = outstandingRequestIds.last { return .streamLost(requestId: id, at: streamLostAt[id] ?? Date()) }
+    return .idle
+  }
+
+  /// The line under the conversation: where the current turn stands.
+  func turnStatus(now: Date = Date()) -> SupervisorTurnStatus {
+    SupervisorTurnStatus.make(local: localTurnPhase, hubTurns: hubTurns, link: hubLink, now: now)
+  }
+
+  /// What the queued messages wait behind, for the queue's header.
+  func waitingBehindLine(now: Date = Date()) -> String? {
+    let running = hubTurns.first(where: \.isRunning)
+    let text = hubRunning.flatMap { item in item.requestId == running?.requestId ? item.text : nil }
+    return SupervisorTurnStatus.waitingBehind(running, runningText: text, now: now)
   }
 
   func refreshTasks() async {
@@ -1538,6 +1608,7 @@ final class SharedSupervisorClient: ObservableObject {
       // turn. Remember it until history shows how it ended.
       if let requestId, streamOpened, !outstandingRequestIds.contains(requestId) {
         outstandingRequestIds.append(requestId)
+        streamLostAt[requestId] = Date()
         pollOutstanding()
       }
       throw error
@@ -1562,6 +1633,7 @@ final class SharedSupervisorClient: ObservableObject {
     guard !outstandingRequestIds.isEmpty else { return }
     let answered = Set(history.messages.filter { $0.role == "assistant" }.compactMap(\.requestId))
     let running = history.inFlight.map { Set($0.map(\.requestId)) }
+    defer { streamLostAt = streamLostAt.filter { outstandingRequestIds.contains($0.key) } }
     outstandingRequestIds.removeAll { id in
       answered.contains(id) || (running.map { !$0.contains(id) } ?? false)
     }

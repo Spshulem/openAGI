@@ -42,6 +42,13 @@ struct SupervisorSection: View {
           .font(.system(size: 10))
           .foregroundStyle(WorkspaceTheme.alert)
           .lineLimit(2)
+      } else if let freshness = fleet.status?.freshness, !freshness.isEmpty {
+        // Which sources are paused, offline or failing, and since when.
+        Text(freshness.joined(separator: "\n"))
+          .font(.system(size: 10))
+          .foregroundStyle(WorkspaceTheme.alert)
+          .lineLimit(6)
+          .accessibilityIdentifier("supervisor-freshness-warning")
       }
 
       if let outcome = fleet.lastOutcome {

@@ -47,7 +47,7 @@ async function mainApp(t, generate, { dataDir = fs.mkdtempSync(path.join(os.tmpd
   };
   const stateOf = async (ids, options) => Object.fromEntries((await turns(ids, options)).body.turns.map((turn) => [turn.requestId, turn.state]));
   const removeQueued = (id) => fetch(`${base}/conversations/supervisor/queue/${id}`, { method: "DELETE", headers: owner });
-  return { runtime, calls, send, turns, stateOf, removeQueued, close, dataDir, owner, phone, other };
+  return { runtime, calls, send, turns, stateOf, removeQueued, close, dataDir, owner, phone, other, base };
 }
 
 function gate() {
@@ -202,4 +202,51 @@ test("turnStates reads the hub's queue and its tombstones when no live turn or r
     { requestId: "mac-stopped1", state: "failed", code: "stopped" },
     { requestId: "mac-nothing1", state: "unknown" }
   ]);
+});
+
+// Spencer (2026-12-02): a queued follow-up ran with no sign of progress on a
+// device that was not streaming it. Main's history now says when each turn
+// began running and last moved, and main tells devices when it moves.
+test("history says when a turn began running and last moved, and devices hear its stage change", async (t) => {
+  const first = gate();
+  const { send, base, owner, stateOf } = await mainApp(t, async (n) => { if (n === 1) await first.opened; return reply(`Reply ${n}`); });
+  const events = await fetch(`${base}/events`, { headers: owner });
+  // Read until a stage-change notice (not the queue's own update) arrives.
+  const heard = (async () => {
+    const reader = events.body.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    while (!/"turns":true/.test(text)) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+    return text;
+  })();
+  const a = new AbortController();
+  let queued = null;
+  try {
+    await readUntil(await send({ text: "one", requestId: "mac-status0001" }, { stream: true, signal: a.signal }), "session");
+    queued = send({ text: "two", requestId: "mac-status0002" });
+    await until(async () => (await stateOf(["mac-status0002"]))["mac-status0002"] === "queued");
+    const page = await (await fetch(`${base}/conversations/supervisor/messages?limit=5`, { headers: owner })).json();
+    const running = page.inFlight.find((turn) => turn.requestId === "mac-status0001");
+    const waiting = page.inFlight.find((turn) => turn.requestId === "mac-status0002");
+    assert.ok(running.runningSince, "a running turn says when it began running");
+    assert.ok(running.updatedAt, "and when it last moved");
+    assert.ok(Date.parse(running.runningSince) >= Date.parse(running.startedAt));
+    assert.equal(waiting.stage, "queued");
+    assert.equal(waiting.runningSince, undefined, "a waiting turn has not begun");
+    const text = await Promise.race([heard, new Promise((_, reject) => {
+      const timer = setTimeout(() => reject(new Error("no stage-change notice from main")), 10_000);
+      timer.unref?.();
+    })]);
+    assert.match(text, /event: conversation\.updated\n[^\n]*"thread":"supervisor"[^\n]*"turns":true/);
+  } finally {
+    // Let the blocked turn finish and close every stream before teardown.
+    first.open();
+    a.abort();
+    try { await events.body?.cancel(); } catch { /* closed */ }
+    if (queued) await queued.then((r) => r.text()).catch(() => {});
+  }
 });
