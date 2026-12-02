@@ -378,7 +378,15 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const sseClients = new Set();
   // Turns a paired phone named with its own request id, while they run: a
   // repeat of the id attaches here instead of running the turn again.
-  const liveTurns = new LiveTurns();
+  // A running turn's stage or tool changed: devices showing that
+  // conversation reload its status (inFlight), so "working · using X" is
+  // live even when this device is not the one streaming the reply.
+  const liveTurns = new LiveTurns({
+    onChange: (sessionId) => {
+      const thread = sharedThreadForSession(sessionId);
+      if (thread) events.emit("conversation.updated", { thread, conversationId: sharedConversationForSession(sessionId) ?? "main", turns: true });
+    }
+  });
   // How long an interrupt waits for the turn to stop before answering
   // "stopping" (it is waiting on a running tool). Tests shorten it.
   const interruptSettleMs = Number.isFinite(options.interruptSettleMs) ? options.interruptSettleMs : 4_000;

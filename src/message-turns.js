@@ -62,11 +62,38 @@ export function toolSignal(signal) {
 const STOPPED_LIMIT = 500;
 const STOPPED_TTL_MS = 6 * 60 * 60 * 1000;
 
+// How often one session's devices hear that a running turn changed stage or
+// tool, at most: a burst of tool calls is one update, the last one included.
+const CHANGE_NOTIFY_MS = 1_500;
+
 export class LiveTurns {
-  constructor({ now = () => Date.now() } = {}) {
+  // onChange(sessionId): a running turn's stage or tool changed (throttled
+  // per session), so devices showing it reload its status.
+  constructor({ now = () => Date.now(), onChange = null, notifyMs = CHANGE_NOTIFY_MS } = {}) {
     this.turns = new Map();
     this.stopped = new Map();
     this.now = now;
+    this.onChange = typeof onChange === "function" ? onChange : null;
+    this.notifyMs = notifyMs;
+    this.notifyState = new Map();
+  }
+
+  // Throttled: the first change goes out now, later ones in the window
+  // collapse into one trailing notice.
+  notify(sessionId) {
+    if (!this.onChange) return;
+    const state = this.notifyState.get(sessionId) ?? { last: 0, timer: null };
+    this.notifyState.set(sessionId, state);
+    const fire = () => {
+      state.last = this.now();
+      state.timer = null;
+      try { this.onChange(sessionId); } catch { /* a listener must not stop the turn */ }
+    };
+    if (state.timer) return;
+    const wait = state.last + this.notifyMs - this.now();
+    if (wait <= 0) { fire(); return; }
+    state.timer = setTimeout(fire, wait);
+    state.timer.unref?.();
   }
 
   markStopped(sessionId, requestId) {
@@ -102,10 +129,20 @@ export class LiveTurns {
   }
 
   // The turns still running in one session, for its history response.
+  // startedAt: when main took the message (it may have waited in the queue
+  // first). runningSince: when it actually began running. updatedAt: its
+  // last progress (a stage or tool change). tool: the action running now.
+  // Together they let a device say "working · using X · 2 min" and tell a
+  // long tool from a turn that stopped moving.
   list(sessionId) {
     return [...this.turns.values()]
       .filter((turn) => turn.sessionId === sessionId)
-      .map(({ requestId, stage, startedAt }) => ({ requestId, stage, startedAt }));
+      .map(({ requestId, stage, startedAt, runningSince, updatedAt, tool }) => ({
+        requestId, stage, startedAt,
+        ...(runningSince ? { runningSince } : {}),
+        ...(updatedAt ? { updatedAt } : {}),
+        ...(tool ? { tool } : {})
+      }));
   }
 
   // Runs start(hooks) as the one live turn for this id. `listener` is
@@ -114,8 +151,10 @@ export class LiveTurns {
   run(sessionId, requestId, start, listener = null) {
     const key = LiveTurns.key(sessionId, requestId);
     const controller = new AbortController();
+    const createdAt = new Date(this.now()).toISOString();
     const turn = {
-      sessionId, requestId, stage: "queued", tool: null, startedAt: new Date().toISOString(),
+      sessionId, requestId, stage: "queued", tool: null, startedAt: createdAt,
+      runningSince: null, updatedAt: createdAt,
       listeners: new Set(), controller, settled: null
     };
     if (listener) turn.listeners.add(listener);
@@ -131,10 +170,15 @@ export class LiveTurns {
           signal: controller.signal,
           onProgress: (raw) => {
             if (typeof raw?.stage === "string" && STAGE.test(raw.stage)) {
+              const before = `${turn.stage}\u0000${turn.tool ?? ""}`;
               turn.stage = raw.stage;
               // The action a hop is running now, so an interrupt can say what
               // it is waiting on. Cleared by any stage that names no tool.
               turn.tool = typeof raw.tool === "string" && TOOL.test(raw.tool) ? raw.tool : null;
+              const at = new Date(this.now()).toISOString();
+              turn.updatedAt = at;
+              if (!turn.runningSince && raw.stage !== "queued") turn.runningSince = at;
+              if (before !== `${turn.stage}\u0000${turn.tool ?? ""}`) this.notify(sessionId);
             }
             emit("progress", raw);
           },
@@ -152,6 +196,7 @@ export class LiveTurns {
         throw error;
       } finally {
         if (this.turns.get(key) === turn) this.turns.delete(key);
+        this.notify(sessionId);
       }
     })();
     return turn;

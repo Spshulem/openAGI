@@ -99,12 +99,22 @@ public struct TurnStates: Decodable, Sendable, Equatable {
 public struct InFlightTurn: Codable, Sendable, Equatable {
     public let requestId: String
     public let stage: String?
+    /// When main took the message (it may have waited in the queue first).
     public let startedAt: Date?
+    /// When it began running; its last progress; the action running now.
+    /// Absent from mains older than per-turn status.
+    public let runningSince: Date?
+    public let updatedAt: Date?
+    public let tool: String?
 
-    public init(requestId: String, stage: String? = nil, startedAt: Date? = nil) {
+    public init(requestId: String, stage: String? = nil, startedAt: Date? = nil,
+                runningSince: Date? = nil, updatedAt: Date? = nil, tool: String? = nil) {
         self.requestId = requestId
         self.stage = stage
         self.startedAt = startedAt
+        self.runningSince = runningSince
+        self.updatedAt = updatedAt
+        self.tool = tool
     }
 }
 

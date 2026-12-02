@@ -692,6 +692,16 @@ struct ChatConversationView: View {
                 .accessibilityIdentifier("chat-continue-web")
                 if let error = model.conversations.error { Text(error).font(.footnote).foregroundStyle(.red) }
             } else {
+            // Where the current turn stands when no reply streams here (a
+            // queued follow-up running on main, another device's turn, a
+            // dropped stream, main out of reach). Same model as the Mac.
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let status = conversation.turnStatus(now: context.date)
+                if status.isActive && !conversation.isStreamingHere {
+                    ChatTurnStatusLine(status: status)
+                        .padding(.horizontal, 14)
+                }
+            }
             if !conversation.queuedSubmissions.isEmpty { queuedSubmissionsTray }
             if !conversation.draftAttachments.isEmpty { attachmentStrip }
             if isPreparingImages { ProgressView("Preparing images…").font(.caption) }
@@ -1412,6 +1422,37 @@ private struct MessageBubbleRow: View {
         } label: {
             Label("Copy", systemImage: "doc.on.doc")
         }
+    }
+}
+
+// Where the current Supervisor turn stands when no reply streams here
+// (SupervisorTurnStatus, shared with the Mac).
+struct ChatTurnStatusLine: View {
+    let status: SupervisorTurnStatus
+
+    var body: some View {
+        HStack(alignment: .top, spacing: Theme.Spacing.x2) {
+            if status.showsSpinner {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: status.kind == .offline ? "wifi.slash" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(Theme.alert)
+                    .font(.caption)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(status.headline)
+                    .font(Theme.Typography.secondary)
+                    .foregroundStyle(status.kind == .stalled || status.kind == .offline ? Theme.alert : Theme.muted)
+                if let detail = status.detail {
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundStyle(Theme.muted)
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Supervisor: \(status.headline)\(status.detail.map { ". " + $0 } ?? "")")
+        .accessibilityIdentifier("chat-turn-status")
     }
 }
 
