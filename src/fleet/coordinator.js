@@ -1862,9 +1862,12 @@ export function normalizeBatchCardsInput({
 }
 
 // A card that does not wait on the owner: a finished notice, an FYI, or
-// the Supervisor's own follow-through. Never a preference card.
+// the Supervisor's own follow-through. Never a preference card, and never a
+// decision that is only held while its agent supplies context
+// (contextStatus "requested"): it is not counted for now, but it is still
+// an unanswered ask and comes back once the context arrives.
 export function isFinishedNoticeCard(card) {
-  return Boolean(card?.id) && card.needsYou === false && card.kind !== "preference";
+  return Boolean(card?.id) && card.needsYou === false && card.kind !== "preference" && card.contextStatus !== "requested";
 }
 
 export function selectBatchTargetCards(openCards, {

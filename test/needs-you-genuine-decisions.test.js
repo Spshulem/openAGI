@@ -173,3 +173,19 @@ test("a card held while its agent supplies context is not counted, on the questi
   assert.equal(state.questions.find((x) => x.id === q.id).needsYou, false, "the Mac reads the question's flag");
   assert.equal(state.snapshot.counts.needsYou, 0);
 });
+
+test("clearing finished notices never dismisses a decision held while its agent supplies context", async (t) => {
+  const { supervisor } = fixture(t);
+  const ask = supervisor.store.upsertQuestion({ dedupeKey: "ask:codex:h2:1", kind: "agent-ask", threadKey: "codex:h2", title: "Approve the staging deploy?", body: "Should I deploy to staging?", options: ["approve", "hold"] });
+  const done = supervisor.store.upsertQuestion({ dedupeKey: "completed:codex:h3", kind: "completed", threadKey: "codex:h3", title: "Finished: docs refresh", body: "Done; nothing waits on you.", options: ["Got it"] });
+  const stored = supervisor.store.state.questions.find((item) => item.id === ask.id);
+  stored.contextRequest = { at: new Date(NOW - 60_000).toISOString(), sent: true, attempts: 1 };
+  supervisor.store.recordSnapshot({ at: new Date(NOW).toISOString(), counts: { needsYou: 0 }, threads: [] });
+  const card = supervisor.getState().cards.find((c) => c.questionId === ask.id);
+  assert.equal(card.needsYou, false, "not counted while held");
+  assert.equal(card.contextStatus, "requested");
+  assert.equal(isFinishedNoticeCard(card), false, "but it is not a finished notice");
+  await supervisor.batchActCards({ op: "dismiss", filter: "finished" });
+  assert.equal(supervisor.store.question(ask.id).status, "open", "the held decision is still open");
+  assert.notEqual(supervisor.store.question(done.id).status, "open", "the finished notice was cleared");
+});
