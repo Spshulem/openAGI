@@ -18,7 +18,7 @@ import { resolveDataDir } from "../data-dir.js";
 import { readNodeConfig } from "../cli-client.js";
 import { readOrCreateIdentity } from "../node-registry.js";
 import { appendSharedThreadMessages } from "../shared-conversations.js";
-import { isSelfThread, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parsePrRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor } from "./contracts.js";
+import { isSelfThread, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, UNCERTAIN_DELIVERY_RE, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parsePrRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
 import { diagnoseAgentBlocker, estimateExpectedCheckIn } from "./watchdog.js";
 import { createExecutor, isPresenceBlock } from "./executor.js";
@@ -447,6 +447,18 @@ function formatReset(iso) {
   const at = Date.parse(iso ?? "");
   if (!Number.isFinite(at)) return "soon";
   return new Date(at).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+// meta.deliveryUncertain: "true" when any member chat's failed send may
+// have landed (UNCERTAIN_DELIVERY_RE on its ledger reason, or on the
+// question's own text), else "false". cards.isSupervisorFollowThrough
+// reads it.
+export function withDeliveryCertainty(question, store) {
+  const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
+  const reasons = keys.map((key) => String(store.ledgerFor(key)?.undelivered?.reason ?? ""));
+  const uncertain = reasons.some((reason) => UNCERTAIN_DELIVERY_RE.test(reason))
+    || UNCERTAIN_DELIVERY_RE.test([question.title, question.body].filter(Boolean).join(" "));
+  return { ...question, meta: { ...(question.meta ?? {}), deliveryUncertain: uncertain ? "true" : "false" } };
 }
 
 export function groupQuestions(asks, byKey) {
@@ -7393,7 +7405,11 @@ export class FleetSupervisor {
         if (deferred.has(key) && !decidedKeys.has(key)) carried.set(key, { threadKey: key, action: "ask-user", playbook: null, carried: true, question: { kind, options: GROUPED_KINDS[kind].options } });
       }
     }
-    for (const fields of groupQuestions([...asks, ...carried.values()], byKey)) {
+    for (const grouped of groupQuestions([...asks, ...carried.values()], byKey)) {
+      // A send failure says whether any member's send may have landed, from
+      // each chat's own ledger: the question's prose is shortened when it is
+      // stored, and a member's reason can fall outside it.
+      const fields = grouped.kind === "deliver" ? withDeliveryCertainty(grouped, store) : grouped;
       // Rebuilt without a failed source's threads, a group would drop them,
       // or shrink to one thread and ask it twice; the open group stays as it
       // is until that source reads again.

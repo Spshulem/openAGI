@@ -87,7 +87,13 @@ function questionHasVerifiedOwnerBlocker(question, { kind = null } = {}) {
 //   duplicate it, so sends stay stopped until the owner answers.
 // A verified owner blocker still waits on the owner.
 export function isSupervisorFollowThrough(question, { kind = question?.kind ?? null } = {}) {
-  if (kind === "deliver") return !UNCERTAIN_DELIVERY_RE.test([question?.title, question?.body].filter(Boolean).join(" "));
+  if (kind === "deliver") {
+    // Set from every member's ledger when stored (withDeliveryCertainty);
+    // the shortened prose is only a fallback for older questions.
+    const flag = question?.meta?.deliveryUncertain;
+    if (flag === "true" || flag === "false") return flag === "false";
+    return !UNCERTAIN_DELIVERY_RE.test([question?.title, question?.body].filter(Boolean).join(" "));
+  }
   if (kind !== "stuck") return false;
   return !isFailoverHold(question);
 }

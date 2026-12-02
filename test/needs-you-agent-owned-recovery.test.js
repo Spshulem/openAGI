@@ -308,3 +308,36 @@ test("clearing finished notices skips a merge decision whose checks are red, so 
   assert.deepEqual(selectBatchTargetCards(cards, { normOp: "dismiss", normFilter: "finished" }).map((c) => c.id), ["done"]);
   assert.equal(isFinishedNoticeCard(cards[0]), false);
 });
+
+test("a grouped send failure stays the owner's when any member may have landed, even past the stored prose", async (t) => {
+  const { groupQuestions, withDeliveryCertainty } = await import("../src/fleet/supervisor.js");
+  const clock = { now: Date.parse("2026-12-02T08:00:00Z") };
+  const sup = supervisorFor(t, { reason: "finished", at: "2026-12-02T07:59:00Z", text: "x" }, clock);
+  const at = new Date(clock.now - 60 * 60_000).toISOString();
+  const reasons = [
+    "Paseo chat is active, closed, or unavailable",
+    "Paseo chat is active, closed, or unavailable",
+    "Paseo chat is active, closed, or unavailable",
+    "Message accepted by Paseo; turn start unconfirmed. No automatic resend."
+  ];
+  const byKey = new Map();
+  const asks = reasons.map((reason, i) => {
+    const key = `paseo:srv.member-${i}`;
+    byKey.set(key, { key, kind: "paseo", title: `A fairly long chat title number ${i} for the group`, prRefs: [] });
+    sup.store.state.ledger[key] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: at, lastAt: at, reason, ackedAt: null } };
+    return { threadKey: key, reason: `can't deliver: ${reason}`, question: { kind: "deliver", options: ["done", "skip"], dedupeKey: `deliver:${key}`, title: "x", body: "x" } };
+  });
+  const [group] = groupQuestions(asks, byKey).filter((q) => q.kind === "deliver");
+  const stored = sup.store.upsertQuestion(withDeliveryCertainty(group, sup.store));
+  assert.ok(!/unconfirmed/.test(stored.body), "the uncertain member falls outside the stored prose");
+  assert.equal(stored.meta?.deliveryUncertain, "true");
+  assert.equal(needsOwnerDecision(sup.store.question(stored.id)), true, "still the owner's");
+
+  // None may have landed: the Supervisor's.
+  sup.store.state.ledger["paseo:srv.member-3"].undelivered.reason = "blocked";
+  asks[3].reason = "can't deliver: blocked";
+  const [regrouped] = groupQuestions(asks, byKey).filter((q) => q.kind === "deliver");
+  const again = sup.store.upsertQuestion(withDeliveryCertainty(regrouped, sup.store));
+  assert.equal(again.meta?.deliveryUncertain, "false");
+  assert.equal(needsOwnerDecision(sup.store.question(again.id)), false);
+});
