@@ -178,7 +178,10 @@ export function createNotifier({
   const refreshOutreach = (outreachId, question) => {
     const outreach = runtime?.outreach;
     if (typeof outreach?.update !== "function") return;
-    try { outreach.update(outreachId, shown(question)); } catch { /* best-effort */ }
+    // Its classification too: a question reclassified since its copy was
+    // posted (the Supervisor's follow-through is no longer a decision)
+    // stops counting toward the attention pill.
+    try { outreach.update(outreachId, { ...shown(question), needsDecision: classifyAsk(question) === "decision" }); } catch { /* best-effort */ }
   };
 
   const push = async (question, at, { isFollowupReminder = false } = {}) => {

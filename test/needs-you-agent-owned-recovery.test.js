@@ -478,3 +478,32 @@ test("the Supervisor's own follow-through is not pushed or announced as a decisi
   assert.equal(pushes.length, 0, "no phone push");
   assert.ok([...items.values()].every((i) => i.needsDecision === false), "the outreach copy (Mac pill) is not a decision");
 });
+
+test("an outreach copy posted as a decision stops counting once its question is reclassified", async (t) => {
+  const { createNotifier } = await import("../src/fleet/notify.js");
+  const { OutreachStore } = await import("../src/outreach-store.js");
+  const { resolveFleetConfig } = await import("../src/fleet/contracts.js");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "outreach-reclass-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const config = resolveFleetConfig({}, { home });
+  const store = new FleetStore({ dir: path.join(home, "fleet"), now: () => Date.parse("2026-12-02T20:00:00Z") });
+  const outreach = new OutreachStore({ dir: path.join(home, "outreach") });
+  const notifier = createNotifier({ config, store, runtime: { outreach }, now: () => new Date("2026-12-02T20:00:00Z") });
+  const q = store.upsertQuestion({ dedupeKey: "stuck:codex:a3:merge-ready:abc", kind: "stuck", threadKey: "codex:a3", title: "#9625 stuck. Help?", body: "Nothing new since.", options: ["keep going", "stop"] });
+  // A copy an older build posted as a decision (the Mac pill counts it).
+  const old = outreach.append({ type: "fleet-question", sourceRef: { questionId: q.id }, title: q.title, needsDecision: true, actions: [] });
+  store.state.questions.find((x) => x.id === q.id).outreachId = old.id;
+  await notifier.notifyQuestion(store.question(q.id));
+  assert.equal(outreach.items.get(old.id).needsDecision, false, "refreshed with the current classification");
+});
+
+test("an owner's acknowledgment stands even after the Supervisor had retried the streak", (t) => {
+  const clock = { now: Date.parse("2026-12-02T21:00:00Z") };
+  const sup = supervisorFor(t, { reason: "finished", at: "2026-12-02T20:59:00Z", text: "x" }, clock);
+  sup.store.recordNudge("paseo:srv.r", { status: "blocked", detail: "Paseo chat is active, closed, or unavailable" });
+  sup.store.state.ledger["paseo:srv.r"].undelivered.lastAt = new Date(clock.now - 3 * 60 * 60_000).toISOString();
+  assert.deepEqual(sup.store.retryUndelivered(clock.now), ["paseo:srv.r"]);
+  sup.store.ackUndelivered("paseo:srv.r");
+  sup.store.recordNudge("paseo:srv.r", { status: "failed", detail: "send failed", unconfirmed: true });
+  assert.ok(sup.store.ledgerFor("paseo:srv.r").undelivered.ackedAt, "the owner already answered this streak");
+});

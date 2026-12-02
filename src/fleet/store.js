@@ -545,6 +545,9 @@ export class FleetStore {
     const ledger = this.state.ledger[key];
     if (!ledger?.undelivered) return;
     ledger.undelivered.ackedAt = iso(this.now());
+    // The owner's own acknowledgment: it stands for the streak, whatever an
+    // automatic retry had recorded before (recordNudge keeps an owner ack).
+    delete ledger.undelivered.retriedBy;
     this._save();
   }
 
