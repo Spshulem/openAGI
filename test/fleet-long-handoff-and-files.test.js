@@ -514,3 +514,32 @@ test("a file accepted again after two weeks is not pruned before the send that u
   assert.equal(store.has(sha256), true, "the renewed file survives the prune");
   assert.deepEqual(store.read(sha256).bytes, old);
 });
+
+// Codex (#418): the same text stored earlier as a picked file (brief.txt)
+// must still become a long-text reference, so a resumed handoff with eight
+// picked files plus the text is prepared exactly as the first time.
+test("a long text already stored under another name still gets its own long-text reference", async (t) => {
+  const { supervisor } = fixture(t);
+  const text = syntheticBrief(200);
+  assert.ok(text.length > INLINE_TEXT_MAX);
+  const bytes = Buffer.from(text, "utf8");
+  const picked = supervisor.handoffBlobs.putBytes(bytes, { name: "brief.txt", mimeType: "text/plain" });
+  assert.equal(picked.name, "brief.txt");
+  const { longTextArtifact, isLongTextRef, longTextFileName } = await import("../src/fleet/handoff-blobs.js");
+  const artifact = longTextArtifact(supervisor.handoffBlobs, text);
+  assert.equal(artifact.file.id, picked.id);
+  assert.equal(artifact.file.name, longTextFileName(bytes));
+  assert.ok(isLongTextRef(artifact.file), "counted as the message, not a picked file");
+
+  // Eight picked files plus the text: prepared once, then prepared again on a resume.
+  const files = Array.from({ length: 8 }, (_, i) => {
+    const b = supervisor.handoffBlobs.putBytes(Buffer.from(`synthetic file ${i}\n`), { name: `f${i}.md`, mimeType: "text/markdown" });
+    return { id: b.id, name: b.name };
+  });
+  const first = supervisor.prepareHandoffPayload(text, files);
+  assert.equal(first.error, undefined, first.error);
+  assert.equal(first.files.length, 9);
+  const resumed = supervisor.prepareHandoffPayload(first.text, first.files);
+  assert.equal(resumed.error, undefined, `a resume is prepared the same way: ${resumed.error}`);
+  assert.equal(resumed.files.length, 9);
+});
