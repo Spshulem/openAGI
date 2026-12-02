@@ -1728,6 +1728,22 @@ export class FleetSupervisor {
       if (baseState.snapshot?.counts) {
         baseState.snapshot = { ...baseState.snapshot, counts: { ...baseState.snapshot.counts, needsYou: baseState.questions.filter((question) => question.needsYou !== false).length } };
       }
+      // The outreach copy (which the Mac attention pill counts) says the same:
+      // a decision only while it waits on the owner here and is announced as
+      // one (classifyAsk). A merge ask whose CI went red stops counting, and
+      // counts again once green. Only an open copy whose flag differs is touched.
+      const outreach = this.runtime?.outreach;
+      if (typeof outreach?.update === "function" && typeof outreach?.get === "function") {
+        for (const question of baseState.questions) {
+          if (!question.outreachId) continue;
+          const item = outreach.get(question.outreachId);
+          if (!item || (item.status !== "unseen" && item.status !== "seen")) continue;
+          const want = question.needsYou !== false && classifyAsk(question) === "decision";
+          if (Boolean(item.needsDecision) !== want) {
+            try { outreach.update(question.outreachId, { needsDecision: want }); } catch { /* best-effort */ }
+          }
+        }
+      }
     }, null);
     // How current each source is; a merge card whose PR evidence is not
     // live says when it was last verified instead of "ready" (freshness.js).

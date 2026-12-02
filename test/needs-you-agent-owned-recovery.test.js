@@ -507,3 +507,40 @@ test("an owner's acknowledgment stands even after the Supervisor had retried the
   sup.store.recordNudge("paseo:srv.r", { status: "failed", detail: "send failed", unconfirmed: true });
   assert.ok(sup.store.ledgerFor("paseo:srv.r").undelivered.ackedAt, "the owner already answered this streak");
 });
+
+test("the attention pill's outreach copy follows Needs You: a merge ask stops counting on red CI and counts again once green", async (t) => {
+  const { OutreachStore } = await import("../src/outreach-store.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "outreach-sync-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const outreach = new OutreachStore({ dir: path.join(dir, "outreach") });
+  const clock = { now: Date.parse("2026-12-02T21:00:00Z") };
+  const sup = new FleetSupervisor({
+    dataDir: dir, runtime: { outreach, events: { emit() {} } },
+    config: { enabled: true, mode: "observe", paseo: { enabled: false } },
+    deps: { now: () => clock.now }
+  });
+  const ref = "buildbetter-app/bb-website#370";
+  const row = (pr) => ({ key: "paseo:srv_bb3.web", kind: "paseo", title: "bb-website #370", pr: { ref, url: `https://github.com/${ref.replace("#", "/pull/")}`, state: "OPEN", headOid: "7e6211d7a7", ...pr } });
+  const snap = (pr) => sup.store.recordSnapshot({ at: new Date(clock.now).toISOString(), counts: { threads: 1, needsYou: 0 }, threads: [row(pr)], infra: {}, infraDecisions: [], sourceErrors: {} });
+  const ready = sup.store.upsertQuestion({ dedupeKey: `ready:${ref}:7e6211d7a7`, kind: "ready", threadKey: "paseo:srv_bb3.web", prRef: ref, title: "bb-website #370 ready. Needs approve.", body: "CI green; approve to merge.", options: ["approved", "later"] });
+  const stuck = sup.store.upsertQuestion({ dedupeKey: "stuck:codex:a3:merge-ready:abc", kind: "stuck", threadKey: "codex:a3", title: "#9625 stuck. Help?", body: "Nothing new since.", options: ["keep going", "stop"] });
+  const copy = (q) => { const item = outreach.append({ type: "fleet-question", sourceRef: { questionId: q.id }, title: q.title, needsDecision: true, actions: [] }); sup.store.state.questions.find((x) => x.id === q.id).outreachId = item.id; return item.id; };
+  const readyCopy = copy(ready);
+  const stuckCopy = copy(stuck);
+  // A sign-in error counts in Needs You but has never been announced as a
+  // decision (classifyAsk: session_error); the sync does not start now.
+  const signIn = sup.store.upsertQuestion({ dedupeKey: "session-error:paseo:srv_bb3.x:2026-12-02T20:00:00Z", kind: "session-error", threadKey: "paseo:srv_bb3.x", title: "x: session hit an error", body: "Not logged in · Please run /login", options: ["Got it"] });
+  const signInItem = outreach.append({ type: "fleet-question", sourceRef: { questionId: signIn.id }, title: signIn.title, needsDecision: false, actions: [] });
+  sup.store.state.questions.find((x) => x.id === signIn.id).outreachId = signInItem.id;
+
+  snap({ ci: { state: "FAILURE", failing: ["unit"] }, mergeState: "BLOCKED" });
+  sup.getState();
+  assert.equal(outreach.get(readyCopy).needsDecision, false, "red CI: the agent's, not counted");
+  assert.equal(outreach.get(stuckCopy).needsDecision, false, "follow-through: not counted");
+
+  snap({ ci: { state: "SUCCESS" }, mergeState: "CLEAN" });
+  sup.getState();
+  assert.equal(outreach.get(readyCopy).needsDecision, true, "green again: the merge decision counts");
+  assert.equal(outreach.get(stuckCopy).needsDecision, false, "follow-through still not counted");
+  assert.equal(outreach.get(signInItem.id).needsDecision, false, "never raised beyond how it is announced");
+});
