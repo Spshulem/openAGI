@@ -201,7 +201,8 @@ test("a different existing skill is never overwritten silently; --force keeps a 
 
   const noTty = s.run(["--agent", "claude", "--install"]);
   assert.equal(noTty.status, 0, noTty.out);
-  assert.match(noTty.out, /v0\.9\.0; this one is v1\.0\.0/);
+  const shipped = /^\s+version: (\S+)$/m.exec(fs.readFileSync(path.join(SKILL_DIR, "SKILL.md"), "utf8"))[1];
+  assert.ok(noTty.out.includes(`v0.9.0; this one is v${shipped}`), noTty.out);
   assert.match(noTty.out, /Left it unchanged/);
   assert.equal(fs.readFileSync(path.join(s.claudeSkill, "SKILL.md"), "utf8"), custom);
 

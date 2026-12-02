@@ -590,13 +590,18 @@ export async function readProviderState(client) {
     configured: Boolean(j.configured) && active !== "none",
     cli: Object.fromEntries(Object.entries(CLI_SIGN_IN_PROVIDERS).map(([id, p]) => [id, {
       label: p.label,
-      ready: Boolean(available[p.availableKey]),
+      // `found` means only "binary + a local config marker exist for the
+      // daemon's user". It does NOT prove a sign-in (installing a skill
+      // creates ~/.claude, a config file can exist without auth). Only the
+      // real test prompt in useCliProvider verifies authentication.
+      found: Boolean(available[p.availableKey]),
       signIn: p.signIn
     }]))
   };
 }
 
-// Verify, then select, a CLI sign-in provider. Refuses to replace a different
+// Verify, then select, a CLI sign-in provider. The /setup/test prompt is the
+// only sign-in check: a found CLI may still be signed out. Refuses to replace a different
 // working provider unless `replace` is set: setup must never silently swap the
 // model an owner already chose.
 export async function useCliProvider(client, choice, { replace = false } = {}) {
@@ -610,10 +615,10 @@ export async function useCliProvider(client, choice, { replace = false } = {}) {
   }
   const before = await readProviderState(client);
   if (!before.ok) return { ...before, step: "daemon" };
-  if (!before.cli[choice].ready) {
+  if (!before.cli[choice].found) {
     return {
-      ok: false, step: "sign-in", state: before,
-      error: `the OpenAGI daemon cannot see a signed-in ${spec.label} CLI`,
+      ok: false, step: "cli-missing", state: before,
+      error: `the OpenAGI daemon cannot find the ${spec.label} CLI`,
       fix: `In your own terminal (as the user the daemon runs as), install ${spec.label} so \`${spec.bin}\` is on PATH and run \`${spec.signIn}\`. Then rerun this command.`
     };
   }
@@ -630,7 +635,7 @@ export async function useCliProvider(client, choice, { replace = false } = {}) {
     return {
       ok: false, step: "test", state: before,
       error: http?.error ?? test.json?.message ?? test.json?.error ?? `HTTP ${test.status}`,
-      fix: http?.fix ?? `Run \`${spec.bin}\` once in your own terminal to confirm it answers (re-run \`${spec.signIn}\` if it asks), then retry.`
+      fix: http?.fix ?? `This is usually a missing or expired sign-in. In your own terminal, as the user the daemon runs as, run \`${spec.signIn}\` (or run \`${spec.bin}\` once to see its message), then retry.`
     };
   }
   const save = await client.request("POST", "/setup/save", { setupModel: true, OPENAGI_PROVIDER: choice });

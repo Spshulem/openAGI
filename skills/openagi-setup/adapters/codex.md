@@ -17,7 +17,7 @@ only how to run it inside Codex.
   an interactive browser sign-in for them.
 - **Nested Codex.** If OpenAGI will use `codex-cli`, the daemon runs the
   `codex` binary itself as a separate process. Being inside Codex right now
-  does not count as OpenAGI being signed in. Only `OA provider` reporting
-  "signed in" does.
+  does not count as OpenAGI being signed in. Only `OA provider use codex-cli`
+  passing its real test prompt does.
 - **Secrets.** Don't open `~/.codex/auth.json`, `~/.codex/config.toml`
   credential sections, or the OpenAGI `.env`.

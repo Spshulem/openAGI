@@ -2,7 +2,7 @@
 name: openagi-setup
 description: Guide a person through finishing OpenAGI setup on this computer after install.sh or a manual install. Checks prerequisites, gets a model signed in through a local CLI or the browser setup page, verifies it with a real test prompt, and recovers when the provider, sign-in or daemon is missing. Use when the user says "set up OpenAGI", "finish OpenAGI setup", "OpenAGI isn't answering", or opens a session from the OpenAGI installer handoff.
 metadata:
-  version: 1.0.0
+  version: 1.0.1
   owner: openagi
 ---
 
@@ -13,7 +13,7 @@ is a local agent runtime: a daemon on port 43210, a browser dashboard, and an
 `openagi` CLI. Your job is to get it to **one verified, real model reply**, and
 then stop and let the person choose what to do next.
 
-Skill version: 1.0.0. If `HANDOFF.md` sits next to this session (the installer
+Skill version: 1.0.1. If `HANDOFF.md` sits next to this session (the installer
 writes one), read it first. It says how OpenAGI was installed. It never
 contains secrets.
 
@@ -80,8 +80,9 @@ step 4 and tell the person an update (`OA update --check`) adds it.
 
 ### 2. Choose how the model signs in
 
-Run `OA provider`. It shows the active provider and whether the daemon can see a
-signed-in Claude Code or Codex CLI. Then offer the person these choices and
+Run `OA provider`. It shows the active provider and whether the daemon can
+find a Claude Code or Codex CLI. "Found" does not mean signed in. Only the test
+prompt in step 4 proves that. Then offer the person these choices and
 let them pick:
 
 - **Claude Code subscription** (`claude-cli`): uses their Claude Code sign-in.
@@ -105,8 +106,9 @@ choices instead, or explain the trade-off of moving to a user service.
 - Claude Code: the person runs `claude auth login` in their own terminal.
 - Codex: the person runs `codex login` in their own terminal.
 
-Then rerun `OA provider` until the chosen CLI shows "signed in". If it still
-says not ready, see **Recovery: CLI not seen**.
+Then rerun `OA provider` until the chosen CLI shows "found". If it says not
+found, see **Recovery: CLI not seen**. Don't tell the person they are signed
+in yet; step 4 verifies that.
 
 ### 4. Configure
 

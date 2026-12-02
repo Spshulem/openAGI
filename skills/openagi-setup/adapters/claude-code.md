@@ -18,7 +18,7 @@ only how to run it inside Claude Code.
 - **Nested Claude.** If OpenAGI will use `claude-cli`, the daemon runs the
   `claude` binary itself as a separate, locked-down process. Being inside
   Claude Code right now does not count as OpenAGI being signed in. Only
-  `OA provider` reporting "signed in" does.
+  `OA provider use claude-cli` passing its real test prompt does.
 - **Secrets.** Don't Read `.env`, `~/.claude.json`, `~/.claude/` credential
   files, or `~/.codex/auth.json`. Claude Code may show file contents in the
   transcript.

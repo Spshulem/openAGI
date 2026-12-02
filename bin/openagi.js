@@ -180,7 +180,7 @@ async function cmdProvider(positional, flags) {
     console.log(`active:     ${state.configured ? c(GREEN, state.active) : c(YELLOW, "none (no working model yet)")}${state.model ? c(DIM, ` · ${state.model}`) : ""}`);
     console.log(`preference: ${state.preference}`);
     for (const [id, p] of Object.entries(state.cli)) {
-      console.log(`${id.padEnd(11)} ${p.ready ? c(GREEN, "CLI found + signed in (as the daemon's user)") : c(DIM, `not ready — install ${p.label}, then run \`${p.signIn}\` yourself`)}`);
+      console.log(`${id.padEnd(11)} ${p.found ? c(GREEN, "CLI found for the daemon's user") + c(DIM, ` — sign-in not checked; \`${p.signIn}\`, then \`openagi provider use ${id}\` verifies it`) : c(DIM, `not found — install ${p.label}, then run \`${p.signIn}\` yourself`)}`);
     }
     return 0;
   }
@@ -615,7 +615,7 @@ ${c(BOLD, "Use it (local, or a remote main):")}
   openagi doctor              diagnose setup/connection and print fixes
   openagi setup               print the dashboard/setup URL + token
   openagi provider            which model is active; is Claude Code / Codex
-                              signed in where the daemon can use it
+                              found where the daemon can use it
   openagi provider use claude-cli|codex-cli [--replace]
                               run one real test prompt, then select it
   openagi update [--check]    fast-forward + restart (or just check); set

@@ -38,8 +38,9 @@ test("provider state maps the daemon view without exposing anything secret", asy
   assert.equal(s.ok, true);
   assert.equal(s.active, "claude-cli");
   assert.equal(s.configured, true);
-  assert.equal(s.cli["claude-cli"].ready, true);
-  assert.equal(s.cli["codex-cli"].ready, false);
+  assert.equal(s.cli["claude-cli"].found, true);
+  assert.equal(s.cli["codex-cli"].found, false);
+  assert.equal("ready" in s.cli["claude-cli"] || "signedIn" in s.cli["claude-cli"], false, "a found CLI is never reported as signed in");
   assert.equal(s.cli["codex-cli"].signIn, "codex login");
 });
 
@@ -60,10 +61,10 @@ test("API-key providers are refused before touching the daemon", async () => {
   }
 });
 
-test("a CLI the daemon cannot see stops at sign-in with the command the person runs", async () => {
+test("a CLI the daemon cannot find stops before any test, with install + sign-in steps", async () => {
   const client = stub({ "GET /admin/provider": providerBody() });
   const r = await useCliProvider(client, "codex-cli");
-  assert.equal(r.step, "sign-in");
+  assert.equal(r.step, "cli-missing");
   assert.match(r.fix, /`codex login`/);
   assert.match(r.fix, /as the user the daemon runs as/);
   assert.deepEqual(client.calls, ["GET /admin/provider"], "no test or save when not signed in");
@@ -85,6 +86,7 @@ test("a failed test prompt saves nothing", async () => {
   const r = await useCliProvider(client, "claude-cli");
   assert.equal(r.step, "test");
   assert.match(r.error, /could not answer/);
+  assert.match(r.fix, /missing or expired sign-in.*`claude auth login`/, "a found-but-signed-out CLI is sent to the sign-in step");
   assert.ok(!client.calls.includes("POST /setup/save"));
 });
 
@@ -181,14 +183,15 @@ test("`openagi provider` reports state and `use` exits non-zero with a fix when 
   const status = await runCli(["provider"], { port, dataDir });
   assert.equal(status.code, 0, status.out);
   assert.match(status.out, /none \(no working model yet\)/);
-  assert.match(status.out, /claude-cli\s+not ready .*`claude auth login`/);
-  assert.match(status.out, /codex-cli\s+CLI found \+ signed in/);
+  assert.match(status.out, /claude-cli\s+not found .*`claude auth login`/);
+  assert.match(status.out, /codex-cli\s+CLI found for the daemon's user — sign-in not checked; `codex login`, then `openagi provider use codex-cli` verifies it/);
+  assert.doesNotMatch(status.out, /signed in/i, "status never claims a sign-in it has not verified");
 
   const use = await runCli(["provider", "use", "claude-cli"], { port, dataDir });
   assert.equal(use.code, 1);
-  assert.match(use.out, /sign-in: the OpenAGI daemon cannot see a signed-in Claude Code CLI/);
+  assert.match(use.out, /cli-missing: the OpenAGI daemon cannot find the Claude Code CLI/);
   assert.ok(seen.every((s) => s === "GET /admin/provider"), `no test/save attempted: ${seen}`);
 
   const json = await runCli(["provider", "--json"], { port, dataDir });
-  assert.equal(JSON.parse(json.out).cli["codex-cli"].ready, true);
+  assert.equal(JSON.parse(json.out).cli["codex-cli"].found, true);
 });
