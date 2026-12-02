@@ -1054,7 +1054,7 @@ export async function inspectRepoStatus(supervisor, { repo = null, workspace = n
   const throttle = supervisor?.githubThrottle ?? githubThrottle;
   // An owner's read: it waits only for a real limit, not a low background
   // budget, and shares a read already in flight.
-  const runImpl = (bin, args, options) => throttledGh(rawRun, bin, args, options, { throttle, background: false });
+  const runImpl = (bin, args, options) => throttledGh(rawRun, bin, args, options, { throttle, background: false, caller: "repo-status" });
   const ghBin = supervisor?.config?.bins?.gh ?? "gh";
   const maxOpen = Math.min(30, Math.max(1, Number(limit) || 15));
   const held = throttle.blocking({ background: false });

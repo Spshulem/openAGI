@@ -126,7 +126,7 @@ test("buildPrQuery batches refs by repository with safe aliases", () => {
   ], config({ requiredChecks: { [BBAPP]: [] } }));
   assert.match(query, /r0: repository\(owner:"buildbetter-app",name:"buildbetter"\)\{ p6878: pullRequest\(number:6878\)\{\.\.\.P\} p6849: pullRequest\(number:6849\)\{\.\.\.P\} \}/);
   assert.match(query, /r1: repository\(owner:"Spshulem",name:"openAGI"\)\{ p108: pullRequest\(number:108\)\{\.\.\.P\} \}/);
-  assert.match(query, /comments\(last:30\)\{pageInfo\{hasPreviousPage\} nodes\{author\{login\} body createdAt\}\}/);
+  assert.match(query, /comments\(last:30\)\{totalCount pageInfo\{hasPreviousPage\} nodes\{author\{login\} body createdAt\}\}/);
   assert.match(query, /files\(first:100\)\{pageInfo\{hasNextPage\} nodes\{path\}\}/);
   assert.match(query, /reviewThreads\(first:100\)\{totalCount pageInfo\{hasNextPage\}/);
   assert.match(query, /statusCheckRollup\{state contexts\(first:100\)/);

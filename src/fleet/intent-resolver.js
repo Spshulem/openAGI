@@ -114,7 +114,7 @@ export async function executeSafePrMerge({
   // merged with another caller's (each preflight is its own fresh read), and
   // is never repeated after a throttle: the owner taps Merge again, which
   // re-runs this whole preflight first.
-  const run = (bin, args, options) => throttledGh(rawRun, bin, args, options, { throttle, background: false, coalesce: false });
+  const run = (bin, args, options) => throttledGh(rawRun, bin, args, options, { throttle, background: false, coalesce: false, caller: "merge:preflight" });
   const held = throttle.blocking({ background: false });
   if (held) return rateLimitedHalt(prRef, held, { step: "before" });
 
@@ -763,7 +763,7 @@ class GithubThrottled extends Error {
 
 function adminMergeRun(rawRun, throttle) {
   return async (bin, args, options) => {
-    const res = await throttledGh(rawRun, bin, args, options, { throttle, background: false, coalesce: false });
+    const res = await throttledGh(rawRun, bin, args, options, { throttle, background: false, coalesce: false, caller: "merge:admin-preflight" });
     if (res.throttled) throw new GithubThrottled(res.cooldown ?? throttle.blocking({ background: false }));
     return res;
   };
@@ -995,7 +995,7 @@ export async function executeAdminMerge({
     ghBin,
     ["pr", "merge", String(parsed.number), "--repo", parsed.repo, "--admin", "--squash", "--match-head-commit", consentSha],
     { timeoutMs: 30_000 },
-    { throttle, background: false, coalesce: false }
+    { throttle, background: false, coalesce: false, caller: "merge" }
   );
   // Refused for the limit: GitHub ran no merge. Stop; never retried.
   if (res.throttled) {

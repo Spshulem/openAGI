@@ -311,15 +311,17 @@ function meterGh(throttle, record) {
   try { throttle.meter(record); } catch { /* metering never fails a call */ }
 }
 
-export async function throttledGh(run, ghBin, args, options = {}, { throttle = githubThrottle, background = true, coalesce = true } = {}) {
+// caller: a short label for the usage meter's per-caller breakdown
+// ("scan:full", "scan:probe", "branch-lookup", "merge", ...); never a secret.
+export async function throttledGh(run, ghBin, args, options = {}, { throttle = githubThrottle, background = true, coalesce = true, caller = null } = {}) {
   const held = throttle.blocking({ background });
   if (held) {
-    meterGh(throttle, { held: 1 });
+    meterGh(throttle, { held: 1, caller });
     return { code: 1, stdout: "", stderr: held.message, throttled: true, cooldown: held };
   }
   const key = coalesce ? `${ghBin}\u0000${args.join("\u0000")}` : null;
   if (key && throttle.inflight.has(key)) {
-    meterGh(throttle, { coalesced: 1 });
+    meterGh(throttle, { coalesced: 1, caller });
     return throttle.inflight.get(key);
   }
   const call = (async () => {
@@ -331,7 +333,7 @@ export async function throttledGh(run, ghBin, args, options = {}, { throttle = g
     const graphql = args[0] === "api" && args[1] === "graphql";
     const cost = readRateLimit(result?.stdout)?.cost;
     const points = graphql ? (Number.isFinite(cost) ? cost : 1) : args[0] === "pr" ? 1 : 0;
-    meterGh(throttle, { calls: 1, points, failed: failed ? 1 : 0 });
+    meterGh(throttle, { calls: 1, points, failed: failed ? 1 : 0, caller });
     const seen = throttle.observe(result);
     if (seen && throttle.needsProbe()) await throttle.probe(run, ghBin);
     return seen ? { ...result, throttled: true, cooldown: throttle.blocking({ background: false }) } : result;

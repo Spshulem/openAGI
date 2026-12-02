@@ -418,6 +418,22 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
     push: (overrides.push ?? String(env.OPENAGI_FLEET_PUSH ?? "").trim()) || null,
     lookbackHours: overrides.lookbackHours ?? envNumber(env.OPENAGI_FLEET_LOOKBACK_HOURS, DEFAULTS.lookbackHours),
     tickMs: overrides.tickMs ?? envNumber(env.OPENAGI_FLEET_TICK_MS, DEFAULTS.tickMs),
+    // GitHub PR reads, apart from the scan's own cadence (a Paseo-only scan
+    // runs every 30-60 s for session signals). Open PRs get a cheap change
+    // probe every pollMs while something waits on them (CI running, merge
+    // state unknown, Codex not yet on the head, an open question) and every
+    // idleProbeMs otherwise; the full read (checks, threads, comments,
+    // files) runs only for a new PR, a probed change, an owner's Scan now,
+    // or the sparse catch-up: up to sparseMax PRs per poll whose full read
+    // is older than sparseMs. prCache: false reads every PR in full every
+    // scan, as before.
+    github: {
+      prCache: overrides.github?.prCache ?? !envOff(env.OPENAGI_FLEET_GITHUB_PR_CACHE),
+      pollMs: Math.max(60_000, overrides.github?.pollMs ?? envNumber(env.OPENAGI_FLEET_GITHUB_POLL_MS, 5 * MIN)),
+      idleProbeMs: Math.max(60_000, overrides.github?.idleProbeMs ?? envNumber(env.OPENAGI_FLEET_GITHUB_IDLE_POLL_MS, 15 * MIN)),
+      sparseMs: Math.max(5 * MIN, overrides.github?.sparseMs ?? envNumber(env.OPENAGI_FLEET_GITHUB_FULL_REFRESH_MS, 2 * 60 * MIN)),
+      sparseMax: Math.max(0, overrides.github?.sparseMax ?? envNumber(env.OPENAGI_FLEET_GITHUB_FULL_REFRESH_MAX, 5))
+    },
     bb3Host: overrides.bb3Host ?? (String(env.OPENAGI_FLEET_BB3_HOST ?? "").trim() || DEFAULT_BB3_HOST),
     lbUrl: overrides.lbUrl ?? (String(env.OPENAGI_FLEET_LB_URL ?? "").trim() || DEFAULT_LB_URL),
     managerRef: overrides.managerRef ?? (String(env.OPENAGI_FLEET_BB3_MANAGER ?? "").trim() || DEFAULT_MANAGER_REF),
