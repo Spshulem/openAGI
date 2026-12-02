@@ -871,6 +871,16 @@ export class FleetStore {
   // The review kept an open question. A rewrite changes the same record
   // (same dedupeKey), so its outreach copy updates in place; askedAs keeps
   // the policy's wording so the next tick's ask does not undo it.
+  // A close the review proposed but held back (its mass-close cap): the
+  // question is reviewed again at the next review, whatever its evidence.
+  markReviewDeferred(id) {
+    const question = this._findQuestion(id);
+    if (!question || question.status !== "open") return null;
+    question.reviewDeferredAt = iso(this.now());
+    this._save();
+    return { ...question };
+  }
+
   recordReview(id, { title = null, options = null, fingerprint = null, reason = null, category = null, brief = null, recommendation = null, suggestedReplies = null, prEvidenceMissing = false } = {}) {
     const question = this._findQuestion(id);
     if (!question || question.status !== "open") return null;
@@ -900,6 +910,7 @@ export class FleetStore {
       : (question.reviewBrief ?? null);
     Object.assign(question, {
       reviewedAt: now, reviewFingerprint: fingerprint, reviewReason: clampText(reason, 160) || null, reviewCategory: category ?? null,
+      reviewDeferredAt: null,
       reviewStreak: streak,
       // Reviewed while its PR could not be read (the fingerprint holds the
       // last good read): reviewed again once the PR reads live.
@@ -921,6 +932,7 @@ export class FleetStore {
       resolvedBy: "review",
       resolveReason: clampText(`review: ${category}: ${why ?? "no longer needs you"}`, 160),
       reviewedAt: iso(this.now()), reviewFingerprint: fingerprint, reviewReason: why, reviewCategory: category,
+      reviewDeferredAt: null,
       duplicateOf: duplicateOf ?? null
     });
   }

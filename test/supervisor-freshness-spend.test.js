@@ -1340,3 +1340,64 @@ test("an owner reply in a closely related session re-reviews a kept question; a 
   sibling.lastUserAt = new Date(NOW).toISOString();
   assert.notEqual(fp(), before, "the owner's reply is a change");
 });
+
+test("a close held back by the mass-close cap is reviewed again at the next review, though its evidence is unchanged", async (t) => {
+  let now = NOW;
+  let closeAll = false;
+  const calls = [];
+  const runModel = async (request) => {
+    const entries = JSON.parse(request.prompt.split("<questions>\n")[1].split("\n</questions>")[0]);
+    calls.push(entries.map((e) => e.id));
+    return { reviews: entries.map((e) => (closeAll
+      ? { id: e.id, decision: "close", category: "stale", reason: "settled elsewhere" }
+      : { id: e.id, decision: "keep", category: "live", reason: "still asked" })) };
+  };
+  const threads = Array.from({ length: 4 }, (_, i) => makeThread({ key: `codex:d${i}`, id: `d${i}`, cwd: `/work/d${i}`, prRefs: [],
+    lastAgentText: `Should I email customer ${i} about the outage?`, lastAgentAt: new Date(NOW - 5 * MIN).toISOString() }));
+  const { supervisor } = fixture(t, { threads, read: () => new Map(), clock: () => now, review: { enabled: true }, deps: { runModel } });
+  await supervisor.tick();
+  assert.equal(supervisor.getState().questions.length, 4);
+  // The owner's Scan now: the review closes all four; the cap keeps one.
+  closeAll = true;
+  now += 11 * MIN;
+  await supervisor.tick({ reason: "owner-scan" });
+  const left = supervisor.getState().questions;
+  assert.equal(left.length, 1, "three closed, one held back");
+  assert.ok(supervisor.store.question(left[0].id).reviewDeferredAt);
+  // An hour later, nothing changed: the held-back close is still reviewed.
+  const before = calls.length;
+  now += 60 * MIN;
+  await supervisor.tick();
+  assert.equal(calls.length, before + 1);
+  assert.deepEqual(calls.at(-1), [left[0].id]);
+  assert.equal(supervisor.store.question(left[0].id).status, "resolved");
+});
+
+test("an open merge card is settled once the ledger has its PR merged, even with no merge time", async (t) => {
+  let now = NOW;
+  const { supervisor } = fixture(t, { read: () => new Map([[REF, readyPr()]]), clock: () => now });
+  await supervisor.tick();
+  const ready = supervisor.getState().questions.find((q) => q.prRef === REF && q.kind === "ready");
+  assert.ok(ready);
+  // "Already merged", no time: the ledger records MERGED but stands in for no read.
+  supervisor.recordPrOutcome(REF, supervisor.mergeOutcomeRecord({ status: "already_merged" }, HEAD), { via: "live-action" });
+  now += 5 * MIN;
+  await supervisor.tick();
+  assert.equal(supervisor.store.question(ready.id).status, "resolved");
+  assert.equal(supervisor.getState().cards.filter((c) => c.prRef === REF && c.kind === "merge_ready").length, 0);
+});
+
+test("the throttle's recovery probe is metered as a GraphQL request", async () => {
+  const throttle = new GithubThrottle({ now: () => NOW });
+  const records = [];
+  throttle.meter = (r) => records.push(r);
+  let call = 0;
+  const run = async (_bin, args) => {
+    call += 1;
+    if (call === 1) return { code: 1, stdout: "", stderr: "GraphQL: API rate limit already exceeded for user ID 1." };
+    return { code: 0, stdout: JSON.stringify({ data: { rateLimit: { cost: 1, remaining: 0, resetAt: new Date(NOW + 20 * MIN).toISOString() } } }), stderr: "" };
+  };
+  await throttledGh(run, "gh", ["api", "graphql", "-f", "query=x"], {}, { throttle });
+  assert.equal(call, 2, "the request, then the probe");
+  assert.equal(records.filter((r) => r.calls === 1).length, 2, "both metered");
+});

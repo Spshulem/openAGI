@@ -272,6 +272,11 @@ export class GithubThrottle {
     this.save();
     try {
       const result = await run(ghBin, ["api", "graphql", "-f", PROBE_QUERY], { timeoutMs: PROBE_TIMEOUT_MS });
+      // The probe is a GraphQL request of its own (not sent through the
+      // throttle it resolves): metered like any other, failed or not.
+      const probeFailed = Boolean(result?.error) || result?.code !== 0;
+      const probeCost = readRateLimit(result?.stdout)?.cost;
+      meterGh(this, { calls: 1, points: Number.isFinite(probeCost) ? probeCost : 1, failed: probeFailed ? 1 : 0 });
       // The probe's answer is read like any other when it says something new:
       // a secondary limit with Retry-After is kept, and a rateLimit block
       // sets the budget (a known reset, or a new window). The same "used up"
@@ -281,7 +286,10 @@ export class GithubThrottle {
       const seen = classifyGithubThrottle(`${failed ? `${result?.stderr ?? ""}\n${result?.error ?? ""}\n` : ""}${graphqlErrorText(result?.stdout)}`);
       const sameAgain = seen?.kind === "primary" && !readRateLimit(result?.stdout)?.resetAt && !seen.retryAfterSec;
       if (!sameAgain) this.observe(result);
-    } catch { /* keep the estimated hold */ }
+    } catch {
+      // Keep the estimated hold; the attempt still counts.
+      meterGh(this, { calls: 1, points: 1, failed: 1 });
+    }
     return this.current();
   }
 

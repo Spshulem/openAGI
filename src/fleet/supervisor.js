@@ -44,7 +44,7 @@ import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } fro
 import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
 import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEvidence } from "./freshness.js";
 import { UsageMeter } from "./usage-meter.js";
-import { reconcileTerminalRead, terminalPrView } from "./terminal-prs.js";
+import { mergeCardBlocked, reconcileTerminalRead, terminalPrView } from "./terminal-prs.js";
 import { buildBugDispatchMessage, collectArchiveThreads, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
@@ -1264,6 +1264,16 @@ export class FleetSupervisor {
       return;
     }
     this.sourceHealth.ok("models");
+  }
+
+  settleMergedMergeCards() {
+    const ledger = this.store.terminalPrs();
+    for (const question of this.store.openQuestions()) {
+      const entry = mergeCardBlocked(ledger, { ...question, mergeAsk: question.mergeAsk === true });
+      if (!entry) continue;
+      this.store.resolveQuestion(question.id, `${question.prRef} merged`);
+      this.resolveOutreach(question, "resolved", "dismissed");
+    }
   }
 
   // lastPrReads, compact, kept in the store across restarts (bounded).
@@ -6604,6 +6614,10 @@ export class FleetSupervisor {
     ];
     const prs = this.withSettledPrs(await this.fetchPrs(inScope, config, run, sourceErrors, unreadPrs, askedPrs), unreadPrs);
     for (const [ref, pr] of prs) if (ref && pr && !unreadPrs.has(ref)) setBounded(this.lastPrReads, ref, pr);
+    // An open merge card for a PR the ledger has as MERGED is settled, time
+    // known or not (an "already merged" answer may carry none): a merge
+    // question about a merged PR asks nothing.
+    try { this.settleMergedMergeCards(); } catch { /* never breaks a scan */ }
     this.persistLastPrReads();
     this.unreadPrRefs = new Set(unreadPrs);
 
@@ -8263,7 +8277,8 @@ export class FleetSupervisor {
     // A verdict made without its PR evidence (GitHub paused at the time) is
     // reconsidered once that PR reads live again, though the fingerprint
     // (which holds the last good read) did not change.
-    const changed = (question) => Boolean(question.reviewedAt) && (question.reviewFingerprint !== fingerprints.get(question.id)
+    // A close held back by the mass-close cap is still owed a review.
+    const changed = (question) => Boolean(question.reviewedAt) && (Boolean(question.reviewDeferredAt) || question.reviewFingerprint !== fingerprints.get(question.id)
       || (question.reviewPrEvidenceMissing === true && !evidenceMissing(question)));
     const backoff = (question) => 2 ** Math.min(question.reviewStreak ?? 0, REVIEW_BACKOFF_MAX);
     // Timed rechecks of an unchanged question only when configured
@@ -8332,7 +8347,7 @@ export class FleetSupervisor {
       const question = store.question(verdict.id);
       if (question?.status !== "open" || this.answering.has(verdict.id)) continue;
       // Over the close cap: left as it was for the next review.
-      if (verdict.deferred) { deferred += 1; continue; }
+      if (verdict.deferred) { deferred += 1; store.markReviewDeferred(question.id); continue; }
       const fingerprint = fingerprints.get(question.id) ?? null;
       if (verdict.decision === "close") {
         const closed = store.closeByReview(question.id, { category: verdict.category, reason: verdict.reason, fingerprint, duplicateOf: verdict.duplicateOf ?? null });
