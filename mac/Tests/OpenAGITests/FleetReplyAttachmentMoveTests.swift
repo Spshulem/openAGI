@@ -20,4 +20,15 @@ final class FleetReplyAttachmentMoveTests: XCTestCase {
     XCTAssertEqual(fleet.pendingReplyImages[to]?.count, 1)
     XCTAssertNil(fleet.pendingReplyImages[from])
   }
+
+  func testAnOverLimitMergeKeepsEveryPickedFile() {
+    let fleet = FleetConsumer()
+    let from = FleetOpenItem.question("fq_2").key
+    let to = FleetOpenItem.thread("paseo:host.chat").key
+    let make = { (i: Int) in FleetHandoffFile(id: String(repeating: String(i), count: 64), name: "f\(i).md", mimeType: "text/markdown", data: Data()) }
+    fleet.pendingReplyFiles[to] = [make(9)]
+    fleet.pendingReplyFiles[from] = (1...8).map(make)
+    fleet.moveReplyAttachments(from: from, to: to)
+    XCTAssertEqual(fleet.pendingReplyFiles[to]?.count, 9, "nothing silently dropped")
+  }
 }

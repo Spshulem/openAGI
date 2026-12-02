@@ -515,12 +515,14 @@ final class FleetConsumer: ObservableObject {
   /// files and images along, so the preserved draft is sent with them.
   func moveReplyAttachments(from: String, to: String) {
     guard from != to else { return }
+    // Nothing picked is dropped here: an over-limit selection is kept and
+    // the send asks the owner to remove some first (sendReply).
     if let files = pendingReplyFiles[from], !files.isEmpty {
       let existing = pendingReplyFiles[to] ?? []
-      pendingReplyFiles[to] = Array((existing + files.filter { !existing.contains($0) }).prefix(FleetHandoffFile.maxFiles))
+      pendingReplyFiles[to] = existing + files.filter { !existing.contains($0) }
     }
     if let images = pendingReplyImages[from], !images.isEmpty {
-      pendingReplyImages[to] = Array(((pendingReplyImages[to] ?? []) + images).prefix(4))
+      pendingReplyImages[to] = (pendingReplyImages[to] ?? []) + images
     }
     pendingReplyFiles[from] = nil
     pendingReplyImages[from] = nil
@@ -543,6 +545,12 @@ final class FleetConsumer: ObservableObject {
     guard !replyInFlight.contains(slot), let submitted = drafts[slot], let message = FleetReplyTarget.message(submitted, limit: FleetReplyTarget.limit(for: item)) else { return }
     let attachedImages = pendingReplyImages[slot] ?? []
     let attachedFiles = pendingReplyFiles[slot] ?? []
+    // A selection over the limits (two drafts merged) is never cut: the owner
+    // removes what should not go, and nothing is sent until then.
+    if attachedFiles.count > FleetHandoffFile.maxFiles || attachedImages.count > 4 {
+      replyNotes[slot] = FleetNote(text: "Too many attachments: \(attachedFiles.count) files and \(attachedImages.count) images; the limit is \(FleetHandoffFile.maxFiles) files and 4 images. Clear some and send again. Nothing was sent.", isError: true)
+      return
+    }
     var target = replyTarget(item)
     if case let .question(id) = item, !attachedImages.isEmpty {
       if let tk = question(id)?.threadKey {

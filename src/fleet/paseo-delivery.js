@@ -765,7 +765,9 @@ function failedTurnText(text) {
  */
 export async function reconcilePaseoReceipt(ref, receipt, signal, { deadline = Infinity, maxPages = RECONCILE_MAX_PAGES } = {}) {
   const ids = receiptIds(receipt);
-  const hash = nonEmpty(receipt?.messageHash);
+  // The timeline holds the text as it was sent (with any attachment list
+  // appended): match on that; older receipts only have the logical hash.
+  const hash = nonEmpty(receipt?.wireHash) ?? nonEmpty(receipt?.messageHash);
   let options = { direction: "tail", limit: RECONCILE_PAGE_LIMIT };
   let newer = [];
   let agent = null;
@@ -1326,6 +1328,8 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
         messageId,
         clientMessageId: messageId,
         messageHash: statusCheckFor ? shortHash(PASEO_STATUS_CHECK_TEXT) : base.messageHash,
+        // The exact text handed to Paseo, for timelines that only keep text.
+        wireHash: shortHash(text),
         ...(imagesHash && !statusCheckFor ? { imagesHash } : {}),
         ...(filesHash && !statusCheckFor ? { filesHash } : {}),
         activityAt: agent.updatedAt,

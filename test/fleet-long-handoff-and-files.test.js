@@ -480,3 +480,21 @@ test("restart recovery settles a held handoff only on a receipt for exactly its 
   const sameFiles = supervisor.reconcileHandoffDispatch({ ...entry, key: "act_a", files: fileA });
   assert.equal(sameFiles?.status, "delivered");
 });
+
+// Codex review of #418 (head 353874ae).
+test("a file handoff's receipt is found by the text actually sent, attachment list included", async () => {
+  const { reconcilePaseoReceipt } = await import("../src/fleet/paseo-delivery.js");
+  const { shortHash } = await import("../src/fleet/contracts.js");
+  const logical = "[OpenAGI supervisor] Use the attached plan.";
+  const sentText = `${logical}\n\n---\nAttached by the owner (uploaded to this machine by the Supervisor; check with \`sha256sum\`):\n- plan.md: 8 bytes, sha256 ${"a".repeat(64)}\n  /home/dev/.paseo/uploads/upload_1/plan.md`;
+  // A host that rebuilt history without client message ids: only text is left.
+  const ref = { timeline: { refetch: async () => ({ agent: { status: "idle" }, hasOlder: false, entries: [
+    { item: { type: "user_message", text: sentText }, turnId: "turn-1", seqEnd: 5 },
+    { item: { type: "assistant_message", text: "Reading the plan." }, turnId: "turn-1", seqStart: 6 }
+  ] }) } };
+  const found = await reconcilePaseoReceipt(ref, { messageId: "lost-id", messageHash: shortHash(logical), wireHash: shortHash(sentText) });
+  assert.equal(found.outcome, "delivered");
+  // Without the wire hash the same history cannot be matched (the old receipt shape).
+  const legacy = await reconcilePaseoReceipt(ref, { messageId: "lost-id", messageHash: shortHash(logical) });
+  assert.notEqual(legacy.outcome, "delivered");
+});
