@@ -89,7 +89,13 @@ const MIN = 60_000;
 // it, so only the owner resumes those (paseo-delivery says "no automatic
 // resend"). Every other failure delivered nothing, and the Supervisor
 // retries it itself after a backoff (store.retryUndelivered).
-export const UNCERTAIN_DELIVERY_RE = /no automatic resend|uncertain|unconfirmed|no confirmed turn|could not be checked/i;
+export const UNCERTAIN_DELIVERY_RE = /no automatic resend|uncertain|unconfirmed|no confirmed turn|could not be checked|did not confirm|timed out/i;
+// The only failures the Supervisor treats as "nothing was sent": the send
+// stopped before anything left (the chat was busy, closed or unavailable,
+// changed since the scan, already being sent to, or held at a permission
+// prompt). Anything else, including wording no rule anticipated, may have
+// landed and stays the owner's (store.retryUndelivered never resumes it).
+export const DELIVERED_NOTHING_RE = /scan again before sending|^Paseo chat is active, closed, or unavailable|^A send to this Paseo chat is already in progress|pending permission prompt; a held handoff is never sent/i;
 // How long the Supervisor waits after a failure streak's last failed send
 // before it resumes sending on its own.
 export const UNDELIVERED_RETRY_MS = 2 * 60 * 60_000;

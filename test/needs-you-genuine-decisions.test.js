@@ -53,7 +53,7 @@ function seed(store) {
   const ask = store.upsertQuestion({ dedupeKey: "ask:codex:a1:1", kind: "agent-ask", threadKey: "codex:a1", title: "buildbetter #9832: enable staging prereleases?", body: "Should I turn pre-releases back on?", options: ["turn it on", "leave it off"] });
   const goalStalled = store.upsertQuestion({ dedupeKey: "goal-stalled:tw_1:ev:0", kind: "stuck", threadKey: "codex:a2", title: "Bob unified chat: goal continuation sent 2× with no progress", body: "Sent 2×; still unverified.", options: ["keep going", "stop"], meta: { goalId: "tw_1" } });
   const stuck = store.upsertQuestion({ dedupeKey: "stuck:codex:a3:merge-ready:abc", kind: "stuck", threadKey: "codex:a3", title: "#9625 stuck. CI red: verification-certificate. Help?", body: "Agent answered the nudge; nothing new since.", options: ["keep going", "stop"] });
-  const deliver = store.upsertQuestion({ dedupeKey: "deliver:group", kind: "deliver", threadKeys: ["codex:a4", "codex:a5"], title: "3 stopped. Nudges can't get through. Nudge them?", body: "Sends keep failing.", options: ["nudge", "later"] });
+  const deliver = store.upsertQuestion({ dedupeKey: "deliver:group", kind: "deliver", threadKeys: ["codex:a4", "codex:a5"], title: "3 stopped. Nudges can't get through. Nudge them?", body: "Sends keep failing.", options: ["nudge", "later"], meta: { deliveryUncertain: "false" } });
   const failover = store.upsertQuestion({ dedupeKey: "failover-blocked:codex:a6:0", kind: "stuck", threadKey: "codex:a6", title: "Chat: provider failover held", body: "It needs a continuation; the Supervisor will not create one.", options: ["keep going", "stop"], meta: { failoverHeld: "ambiguous lookup" } });
   const done = store.upsertQuestion({ dedupeKey: "completed:codex:a7", kind: "completed", threadKey: "codex:a7", title: "Finished: docs refresh", body: "Done; nothing waits on you.", options: ["Got it"] });
   // A scan's snapshot (no scan here: the seeded chats do not exist, and a
@@ -67,8 +67,9 @@ test("the Supervisor's own follow-through is not an owner decision; a held failo
   assert.equal(needsOwnerDecision(q("agent-ask")), true);
   assert.equal(needsOwnerDecision(q("stuck", { dedupeKey: "goal-stalled:tw_1:x:0" })), false, "goal continuation cap");
   assert.equal(needsOwnerDecision(q("stuck", { dedupeKey: "stuck:codex:a:merge-ready:h" })), false, "nudges made no progress");
-  assert.equal(needsOwnerDecision(q("deliver", { body: "Sends keep failing: a (blocked.)" })), false, "sends keep failing, none landed: the Supervisor retries");
-  assert.equal(needsOwnerDecision(q("deliver", { body: "Sends keep failing: a (Previous delivery has no confirmed turn; no automatic resend.)" })), true, "a send that may have landed: only the owner resumes it");
+  assert.equal(needsOwnerDecision(q("deliver", { meta: { deliveryUncertain: "false" } })), false, "sends keep failing, none landed: the Supervisor retries");
+  assert.equal(needsOwnerDecision(q("deliver", { meta: { deliveryUncertain: "true" } })), true, "a send that may have landed: only the owner resumes it");
+  assert.equal(needsOwnerDecision(q("deliver", { body: "Sends keep failing: a (blocked.)" })), true, "no certainty recorded: the owner's");
   assert.equal(needsOwnerDecision(q("stuck", { dedupeKey: "failover-blocked:codex:a:0", meta: { failoverHeld: "x" } })), true, "held failover waits on the owner");
   assert.equal(needsOwnerDecision(q("stuck", { meta: { ownerBlocker: true } })), true, "verified owner blocker");
   assert.equal(needsOwnerDecision(q("deliver", { meta: { ownerBlocker: true } })), true);

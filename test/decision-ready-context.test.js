@@ -626,7 +626,9 @@ test("a grouped delivery card names the group, borrows no member's context, and 
   const group = {
     id: "fq_group000001", kind: "deliver", status: "open", dedupeKey: "deliver:group", threadKey: null,
     threadKeys: [bob.key, ios.key], title: "2 stopped. Nudges can't get through. Nudge them?",
-    body: "Sends keep failing: Make Bob Useful, iOS Native App.", options: ["done", "skip"], createdAt: new Date(NOW).toISOString()
+    body: "Sends keep failing: Make Bob Useful, iOS Native App.", options: ["done", "skip"], createdAt: new Date(NOW).toISOString(),
+    // Every member's failure delivered nothing: the Supervisor resumes them itself (#432).
+    meta: { deliveryUncertain: "false" }
   };
   const threadsByKey = new Map([[bob.key, bob], [ios.key, ios]]);
   const card = buildSupervisorCard(group, { threadsByKey, now: NOW, activeGoalResolver: () => ({ goal: "Bob goal that belongs to one member" }) });
@@ -636,6 +638,9 @@ test("a grouped delivery card names the group, borrows no member's context, and 
   assert.doesNotMatch(card.decisionContext.goal ?? "", /Bob goal|habit-forming for every customer/i, "no member's goal or chat stands in for the group");
   const deck = buildSupervisorDeck({ questions: [group], preferences: null }, { threadsByKey, now: NOW });
   assert.ok(!deck.cards.some((c) => c.questionId === group.id && c.needsYou !== false), "not in Needs You");
+  // A member whose send may have landed: only the owner resumes it.
+  const unsure = buildSupervisorCard({ ...group, id: "fq_group000002", meta: { deliveryUncertain: "true" } }, { threadsByKey, now: NOW });
+  assert.equal(unsure.needsYou, true);
 });
 
 test("context requests: at most one per session per cooldown, whatever new question ids appear", async (t) => {

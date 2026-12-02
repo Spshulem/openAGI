@@ -3,7 +3,7 @@
 // from the fleet supervisor's state. Existing FleetState fields remain intact
 // so Android, push extensions, and older clients stay 100% compatible.
 
-import { UNCERTAIN_DELIVERY_RE, clampTailLines, clampText, clampTextLines, parsePaseoThreadKey, parsePrRef, redactSecrets } from "./contracts.js";
+import { clampTailLines, clampText, clampTextLines, parsePaseoThreadKey, parsePrRef, redactSecrets } from "./contracts.js";
 import { buildDecisionView, alignActionsWithDecisionView, cleanSuggestedReplies, cleanDecisionProse } from "./decision-view.js";
 import { questionItemsFor, withItemState, mainDecisionItem, GROUP_OPTION_RE } from "./decision-items.js";
 import { asksToMergePr } from "./policy.js";
@@ -88,11 +88,10 @@ function questionHasVerifiedOwnerBlocker(question, { kind = null } = {}) {
 // A verified owner blocker still waits on the owner.
 export function isSupervisorFollowThrough(question, { kind = question?.kind ?? null } = {}) {
   if (kind === "deliver") {
-    // Set from every member's ledger when stored (withDeliveryCertainty);
-    // the shortened prose is only a fallback for older questions.
-    const flag = question?.meta?.deliveryUncertain;
-    if (flag === "true" || flag === "false") return flag === "false";
-    return !UNCERTAIN_DELIVERY_RE.test([question?.title, question?.body].filter(Boolean).join(" "));
+    // Set from every member's ledger when stored (withDeliveryCertainty):
+    // "false" only when the Supervisor will resume every member itself.
+    // Without it (stored before), the owner's: it may have landed.
+    return question?.meta?.deliveryUncertain === "false";
   }
   if (kind !== "stuck") return false;
   return !isFailoverHold(question);

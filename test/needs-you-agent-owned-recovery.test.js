@@ -204,7 +204,7 @@ test("dismissing a decision sets no hold", (t) => {
 test("sends that delivered nothing are retried by the Supervisor; one that may have landed stays the owner's", (t) => {
   const clock = { now: Date.parse("2026-12-02T05:10:00Z") };
   const sup = supervisorFor(t, { reason: "finished", at: "2026-12-02T05:00:00Z", text: "x" }, clock);
-  const safe = sup.store.upsertQuestion({ dedupeKey: "deliver:group", kind: "deliver", threadKeys: ["paseo:a"], title: "1 stopped. Nudges can't get through. Nudge it?", body: "Sends keep failing: Website (Paseo chat is active, closed, or unavailable.).", options: ["done", "skip"] });
+  const safe = sup.store.upsertQuestion({ dedupeKey: "deliver:group", kind: "deliver", threadKeys: ["paseo:a"], title: "1 stopped. Nudges can't get through. Nudge it?", body: "Sends keep failing: Website (Paseo chat is active, closed, or unavailable.).", options: ["done", "skip"], meta: { deliveryUncertain: "false" } });
   assert.equal(needsOwnerDecision(safe), false);
   const unsure = { status: "open", kind: "deliver", title: "1 stopped. Nudges can't get through. Nudge it?", body: "Sends keep failing: buildbetter #9570 (Paseo delivery unavailable or uncertain; no provider fallback or automatic resend.)." };
   assert.equal(needsOwnerDecision(unsure), true, "a resend could duplicate it");
@@ -215,10 +215,10 @@ test("sends that delivered nothing are retried by the Supervisor; one that may h
   // the backoff, as the owner's "done" would; an uncertain one waits.
   const ledger = sup.store.state.ledger;
   const at = new Date(clock.now - 3 * 60 * 60_000).toISOString();
-  ledger["paseo:safe"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: at, lastAt: at, reason: "Paseo chat is active, closed, or unavailable", ackedAt: null } };
+  ledger["paseo:safe"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: at, lastAt: at, reason: "Paseo chat is active, closed, or unavailable", ackedAt: null, safe: true } };
   ledger["paseo:unsure"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: at, lastAt: at, reason: "Previous delivery has no confirmed turn; no automatic resend", ackedAt: null } };
   const recent = new Date(clock.now - 10 * 60_000).toISOString();
-  ledger["paseo:recent"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: recent, lastAt: recent, reason: "blocked", ackedAt: null } };
+  ledger["paseo:recent"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: recent, lastAt: recent, reason: "Paseo chat changed; scan again before sending", ackedAt: null, safe: true } };
   assert.deepEqual(sup.store.retryUndelivered(clock.now), ["paseo:safe"]);
   assert.ok(sup.store.state.ledger["paseo:safe"].undelivered.ackedAt);
   assert.equal(sup.store.state.ledger["paseo:unsure"].undelivered.ackedAt, null, "only the owner resumes a send that may have landed");
@@ -229,7 +229,7 @@ test("each scan runs the Supervisor's delivery retry and logs it", async (t) => 
   const clock = { now: Date.parse("2026-12-02T05:10:00Z") };
   const sup = supervisorFor(t, { reason: "finished", at: "2026-12-02T05:00:00Z", text: "x" }, clock);
   const at = new Date(clock.now - 3 * 60 * 60_000).toISOString();
-  sup.store.state.ledger["paseo:safe"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: at, lastAt: at, reason: "blocked", ackedAt: null } };
+  sup.store.state.ledger["paseo:safe"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: at, lastAt: at, reason: "Paseo chat is active, closed, or unavailable", ackedAt: null, safe: true } };
   await sup.tick();
   assert.ok(sup.store.ledgerFor("paseo:safe").undelivered.ackedAt);
   assert.ok(sup.store.actions(200).some((a) => a.playbook === "delivery-retry" && a.threadKey === "paseo:safe"));
@@ -286,7 +286,7 @@ test("a Supervisor retry that may have landed goes back to the owner; an owner's
   const sup = supervisorFor(t, { reason: "finished", at: "2026-12-02T07:59:00Z", text: "x" }, clock);
   const old = new Date(clock.now - 3 * 60 * 60_000).toISOString();
   const store = sup.store;
-  store.state.ledger["paseo:auto"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: old, lastAt: old, reason: "Paseo chat is active, closed, or unavailable", ackedAt: null } };
+  store.state.ledger["paseo:auto"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: old, lastAt: old, reason: "Paseo chat is active, closed, or unavailable", ackedAt: null, safe: true } };
   store.state.ledger["paseo:owner"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: old, lastAt: old, reason: "blocked", ackedAt: old } };
   assert.deepEqual(store.retryUndelivered(clock.now), ["paseo:auto"]);
   // Another send that delivered nothing: still the Supervisor's.
@@ -326,7 +326,7 @@ test("a grouped send failure stays the owner's when any member may have landed, 
   const asks = reasons.map((reason, i) => {
     const key = `paseo:srv.member-${i}`;
     byKey.set(key, { key, kind: "paseo", title: `A fairly long chat title number ${i} for the group`, prRefs: [] });
-    sup.store.state.ledger[key] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: at, lastAt: at, reason, ackedAt: null } };
+    sup.store.state.ledger[key] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: at, lastAt: at, reason, ackedAt: null, ...(/unconfirmed/i.test(reason) ? {} : { safe: true }) } };
     return { threadKey: key, reason: `can't deliver: ${reason}`, question: { kind: "deliver", options: ["done", "skip"], dedupeKey: `deliver:${key}`, title: "x", body: "x" } };
   });
   const [group] = groupQuestions(asks, byKey).filter((q) => q.kind === "deliver");
@@ -336,8 +336,8 @@ test("a grouped send failure stays the owner's when any member may have landed, 
   assert.equal(needsOwnerDecision(sup.store.question(stored.id)), true, "still the owner's");
 
   // None may have landed: the Supervisor's.
-  sup.store.state.ledger["paseo:srv.member-3"].undelivered.reason = "blocked";
-  asks[3].reason = "can't deliver: blocked";
+  Object.assign(sup.store.state.ledger["paseo:srv.member-3"].undelivered, { reason: "Paseo chat is active, closed, or unavailable", safe: true });
+  asks[3].reason = "can't deliver: Paseo chat is active, closed, or unavailable";
   const [regrouped] = groupQuestions(asks, byKey).filter((q) => q.kind === "deliver");
   const again = sup.store.upsertQuestion(withDeliveryCertainty(regrouped, sup.store));
   assert.equal(again.meta?.deliveryUncertain, "false");
@@ -386,7 +386,7 @@ test("every send path keeps whether a send may have landed; a failure with no wo
   assert.deepEqual(certaintyOf({ status: "sent", detail: "ok" }), {}, "a delivered send adds nothing");
   // A failure that says nothing at all: unknown, so not the Supervisor's to retry.
   sup.store.recordNudge("paseo:srv.silent", { playbook: "owner-message", status: "blocked" });
-  assert.equal(sup.store.ledgerFor("paseo:srv.silent").undelivered.unknown, true);
+  assert.notEqual(sup.store.ledgerFor("paseo:srv.silent").undelivered.safe, true, "no word on what happened: not safe");
   // One that says it delivered nothing: the Supervisor's.
   sup.store.recordNudge("paseo:srv.safe", { playbook: "owner-message", status: "blocked", ...certaintyOf({ status: "blocked", detail: "Paseo chat is active, closed, or unavailable" }) });
   for (const key of ["paseo:srv.resume", "paseo:srv.silent", "paseo:srv.safe"]) sup.store.state.ledger[key].undelivered.lastAt = old();
@@ -395,4 +395,39 @@ test("every send path keeps whether a send may have landed; a failure with no wo
     const question = withDeliveryCertainty({ kind: "deliver", threadKeys: [key], title: "1 stopped. Nudges can't get through. Nudge it?", body: "Sends keep failing: x (blocked.)." }, sup.store);
     assert.equal(question.meta.deliveryUncertain, "true", `${key} stays the owner's`);
   }
+});
+
+test("only failures known to have sent nothing are resumed by the Supervisor; any other wording, like a relay that did not confirm, stays the owner's", (t) => {
+  const clock = { now: Date.parse("2026-12-02T20:00:00Z") };
+  const sup = supervisorFor(t, { reason: "finished", at: "2026-12-02T19:59:00Z", text: "x" }, clock);
+  const fail = (key, detail, extra = {}) => sup.store.recordNudge(key, { status: "failed", detail, ...extra });
+  fail("paseo:srv.busy", "Paseo chat is active, closed, or unavailable");
+  fail("paseo:srv.changed", "Paseo chat changed; scan again before sending");
+  // Codex (#432): the peer relay exits 0 but answers something other than DONE.
+  fail("claude:relay", "relay did not confirm delivery: Sent it.");
+  // A wording no rule knows: may have landed.
+  fail("paseo:srv.novel", "backend hiccup 7781");
+  // Mixed streak: one safe failure, then one that may have landed.
+  fail("paseo:srv.mixed", "Paseo chat is active, closed, or unavailable");
+  fail("paseo:srv.mixed", "Message accepted by Paseo; turn start unconfirmed. No automatic resend.");
+  const old = new Date(clock.now - 3 * 60 * 60_000).toISOString();
+  for (const k of Object.keys(sup.store.state.ledger)) sup.store.state.ledger[k].undelivered.lastAt = old;
+  assert.deepEqual(sup.store.retryUndelivered(clock.now).sort(), ["paseo:srv.busy", "paseo:srv.changed"]);
+});
+
+test("the peer relay marks a send it could not confirm as unconfirmed", async () => {
+  const { createExecutor } = await import("../src/fleet/executor.js");
+  const thread = { key: "claude:p1", kind: "claude", id: "p1", cwd: "/tmp", live: { peerName: "peer-1" }, meta: {} };
+  const send = (result) => createExecutor({ config: { bins: {}, paths: {} }, run: async () => result })
+    .deliver({ thread, message: "hello", route: "peer-relay", playbook: "owner-message" });
+  const notDone = await send({ code: 0, stdout: "Sent it.", stderr: "" });
+  assert.equal(notDone.status, "failed");
+  assert.match(notDone.detail, /did not confirm/);
+  assert.equal(notDone.unconfirmed, true, "it may have been sent");
+  const timedOut = await send({ code: null, timedOut: true, stdout: "", stderr: "" });
+  assert.equal(timedOut.unconfirmed, true);
+  const refused = await send({ code: 1, stdout: "", stderr: "no such peer" });
+  assert.notEqual(refused.unconfirmed, true, "a relay that failed outright is not marked sent");
+  const done = await send({ code: 0, stdout: "DONE", stderr: "" });
+  assert.equal(done.status, "sent");
 });

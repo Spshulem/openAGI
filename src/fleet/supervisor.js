@@ -452,10 +452,10 @@ function formatReset(iso) {
   return new Date(at).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
 
-// meta.deliveryUncertain: "true" when any member chat's failed send may
-// have landed (UNCERTAIN_DELIVERY_RE on its ledger reason, or on the
-// question's own text), else "false". cards.isSupervisorFollowThrough
-// reads it.
+// meta.deliveryUncertain: "false" only when every member chat's failure
+// streak delivered nothing (its ledger streak is safe: the Supervisor
+// resumes it itself) and the question's own text does not say otherwise;
+// else "true". cards.isSupervisorFollowThrough reads it.
 // What a delivery says about whether it may have landed, for the nudge
 // ledger: the structured flag and its whole detail (kept apart from the
 // detail the ledger shortens and filters, so nothing else changes).
@@ -470,8 +470,9 @@ export function certaintyOf(delivery) {
 export function withDeliveryCertainty(question, store) {
   const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
   const streaks = keys.map((key) => store.ledgerFor(key)?.undelivered ?? null);
-  // Unknown counts as uncertain: the Supervisor will not retry it, so it is the owner's.
-  const uncertain = streaks.some((streak) => streak?.uncertain === true || streak?.unknown === true || UNCERTAIN_DELIVERY_RE.test(String(streak?.reason ?? "")))
+  // Only a streak the Supervisor will resume itself (every failure
+  // delivered nothing) is not the owner's; anything else may have landed.
+  const uncertain = streaks.some((streak) => !streak || streak.safe !== true || streak.uncertain === true)
     || UNCERTAIN_DELIVERY_RE.test([question.title, question.body].filter(Boolean).join(" "));
   return { ...question, meta: { ...(question.meta ?? {}), deliveryUncertain: uncertain ? "true" : "false" } };
 }

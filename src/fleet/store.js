@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { appendJsonLine, ensureDir, readJsonFile, writeJsonAtomic, writeTextAtomic } from "../file-utils.js";
 import { REMEDIES, suggestionPlan } from "./remedies.js";
-import { DEFAULTS, MODES, UNCERTAIN_DELIVERY_RE, UNDELIVERED_RETRY_MS, clampTail, clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
+import { DEFAULTS, DELIVERED_NOTHING_RE, MODES, UNCERTAIN_DELIVERY_RE, UNDELIVERED_RETRY_MS, clampTail, clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
 import { feedbackPatch, fixRevision, normalizeFeedback, normalizeFixRequest } from "./feedback.js";
 import { ACTION_LOG_MAX, DAY_MS, foldActions } from "./diagnose.js";
 import { defaultPreferences, normalizePreferences } from "./preferences.js";
@@ -558,7 +558,7 @@ export class FleetStore {
     const retried = [];
     for (const [key, ledger] of Object.entries(this.state.ledger ?? {})) {
       const streak = ledger?.undelivered;
-      if (!streak?.count || streak.ackedAt || streak.uncertain === true || streak.unknown === true || UNCERTAIN_DELIVERY_RE.test(String(streak.reason ?? ""))) continue;
+      if (!streak?.count || streak.ackedAt || streak.safe !== true || streak.uncertain === true) continue;
       const lastAt = Date.parse(streak.lastAt ?? "");
       if (!Number.isFinite(lastAt) || now - lastAt < UNDELIVERED_RETRY_MS) continue;
       streak.ackedAt = iso(now);
@@ -603,22 +603,26 @@ export class FleetStore {
       // structured flag, and the full detail before it is shortened: a long
       // error can push "unconfirmed: may have been sent" past the cut). It
       // sticks for the streak: one send that may have landed is enough.
-      const uncertain = entry.unconfirmed === true || UNCERTAIN_DELIVERY_RE.test(detail) || UNCERTAIN_DELIVERY_RE.test(String(entry.certaintyDetail ?? ""));
-      // A failure that came with no word at all on what happened: whether it
-      // may have landed is unknown, so the Supervisor never retries that
-      // streak on its own (retryUndelivered); the owner decides.
-      const unknown = !uncertain && !detail && !entry.certaintyDetail;
+      const fullDetail = String(entry.certaintyDetail ?? "") || detail;
+      // Safe only when this failure says, in a known form, that nothing left
+      // (DELIVERED_NOTHING_RE) and nothing marks it as possibly delivered.
+      // A failure with no word on what happened, or one in words no rule
+      // knows, may have landed.
+      const uncertain = entry.unconfirmed === true || UNCERTAIN_DELIVERY_RE.test(detail) || UNCERTAIN_DELIVERY_RE.test(fullDetail);
+      const nothingSent = !uncertain && DELIVERED_NOTHING_RE.test(fullDetail);
       // The Supervisor's own retry (retryUndelivered) acknowledged a streak
       // that had delivered nothing. If a retry now may have landed, that
       // acknowledgment does not cover it: only the owner resumes it, so
       // the owner is asked again. An owner's acknowledgment stands.
-      const keepAck = prev?.ackedAt && !(prev.retriedBy === "supervisor" && uncertain);
+      const keepAck = prev?.ackedAt && !(prev.retriedBy === "supervisor" && !nothingSent);
       ledger.undelivered = {
         count: (prev?.count ?? 0) + 1, since: prev?.since ?? at, lastAt: at, reason,
         ackedAt: keepAck ? prev.ackedAt : null,
         ...(keepAck && prev.retriedBy ? { retriedBy: prev.retriedBy } : {}),
         ...(uncertain || prev?.uncertain === true ? { uncertain: true } : {}),
-        ...(unknown || prev?.unknown === true ? { unknown: true } : {})
+        // Every failure of the streak delivered nothing: the Supervisor may
+        // resume it itself. One that may have landed ends that for the streak.
+        ...(nothingSent && (!prev || prev.safe === true) ? { safe: true } : {})
       };
     } else if (REACHED_STATUSES.has(status)) {
       ledger.undelivered = null;
