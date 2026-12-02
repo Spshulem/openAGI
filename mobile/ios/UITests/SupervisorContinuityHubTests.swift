@@ -76,8 +76,13 @@ final class SupervisorContinuityHubTests: XCTestCase {
             let line = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", sent)).firstMatch
             if line.waitForExistence(timeout: 5) { dismissKeyboard(tapping: line, app) }
         }
-        let hide = element(app, "supervisor-collapse-deck")
-        if hide.waitForExistence(timeout: 3), hide.isHittable { hide.tap() }
+        // Hide lives in the card's More menu.
+        let more = element(app, "supervisor-card-more")
+        if more.waitForExistence(timeout: 3), more.isHittable {
+            more.tap()
+            let hide = app.buttons["supervisor-collapse-deck"].firstMatch
+            if hide.waitForExistence(timeout: 3) { hide.tap() }
+        }
         if !app.keyboards.firstMatch.exists {
             XCTAssertTrue(element(app, "supervisor-collapsed-deck-bar").waitForExistence(timeout: 5), "the deck folds to one line")
         }
