@@ -162,6 +162,66 @@ final class FleetConsumer: ObservableObject {
     await decide(question, body: ["dismiss": true], dismissed: true)
   }
 
+  /// Step 1 of owner-only Admin Merge: runs live GitHub preflight on the hub
+  /// to verify CI green, clean mergeability, and that ONLY required review is waived.
+  func previewAdminMerge(_ question: FleetQuestion) async -> FleetAdminMergeOutcome? {
+    let id = question.id
+    guard !inFlight.contains(id), !stillSending.contains(id) else { return nil }
+    inFlight.insert(id)
+    defer { inFlight.remove(id) }
+    notes[id] = nil
+
+    let cardId = cardBriefs[id]?.id ?? id
+    let encoded = cardId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cardId
+    var req = request(path: "/fleet/api/cards/\(encoded)/admin-merge", method: "POST", timeout: 45)
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["preview": true])
+    do {
+      let (data, response) = try await URLSession.shared.data(for: req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      let decoded = try? JSONDecoder().decode(FleetAdminMergeResponse.self, from: data)
+      if let state = decoded?.state { apply(state) }
+      if (200..<300).contains(code), let outcome = decoded?.result {
+        if !outcome.ok {
+          report(question, outcome.detail ?? "Admin Merge preflight blocked.", isError: true)
+        }
+        return outcome
+      }
+      report(question, decoded?.error ?? Self.serverError(data) ?? "Admin Merge preview failed.", isError: true)
+      return nil
+    } catch {
+      report(question, "Couldn't reach the supervisor for Admin Merge preview.", isError: true)
+      return nil
+    }
+  }
+
+  /// Step 2 of owner-only Admin Merge: executes the single-use previewed consent token.
+  func confirmAdminMerge(_ question: FleetQuestion, consent: FleetAdminMergeConsent) async {
+    let id = question.id
+    guard !inFlight.contains(id), !stillSending.contains(id) else { return }
+    inFlight.insert(id)
+    defer { inFlight.remove(id) }
+    notes[id] = nil
+
+    let cardId = cardBriefs[id]?.id ?? id
+    let encoded = cardId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cardId
+    var req = request(path: "/fleet/api/cards/\(encoded)/admin-merge", method: "POST", timeout: 60)
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["consent": consent.payload])
+    do {
+      let (data, response) = try await URLSession.shared.data(for: req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      let decoded = try? JSONDecoder().decode(FleetAdminMergeResponse.self, from: data)
+      if let state = decoded?.state { apply(state) } else { await refresh() }
+      if (200..<300).contains(code), let outcome = decoded?.result {
+        report(question, outcome.detail ?? (outcome.ok ? "Merged via Admin Merge." : "Admin Merge halted."), isError: !outcome.ok)
+      } else {
+        report(question, decoded?.error ?? Self.serverError(data) ?? "Admin Merge failed.", isError: true)
+      }
+    } catch {
+      report(question, "Couldn't confirm Admin Merge result. Check GitHub before retrying.", isError: true)
+      await refresh()
+    }
+  }
+
   private func decide(_ question: FleetQuestion, body: [String: Any], dismissed: Bool) async {
     let id = question.id
     guard !inFlight.contains(id), !stillSending.contains(id) else { return }
