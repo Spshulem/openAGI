@@ -8,7 +8,7 @@ import { buildDecisionView, alignActionsWithDecisionView, cleanSuggestedReplies,
 import { questionItemsFor, withItemState, mainDecisionItem, GROUP_OPTION_RE } from "./decision-items.js";
 import { asksToMergePr } from "./policy.js";
 import { classifyErrorText } from "./errors.js";
-import { buildDecisionContext, groupItemName, isGenericAsk, renderDecisionContext, shouldHoldForContext } from "./decision-context.js";
+import { buildDecisionContext, groupItemName, isFailoverHold, isGenericAsk, isSupervisorFollowThrough, renderDecisionContext, shouldHoldForContext } from "./decision-context.js";
 import { buildProgressivePreferenceCards, isSuppressedByQuietCadence, normalizePreferences, SAFE_SLICES } from "./preferences.js";
 
 const SETTLED_PR = new Set(["MERGED", "CLOSED"]);
@@ -74,32 +74,9 @@ function questionHasVerifiedOwnerBlocker(question, { kind = null } = {}) {
   return OWNER_BLOCKER_RE.test(source) && !NO_ACTION_COMPLETION_RE.test(source);
 }
 
-// The Supervisor's own follow-through, reported to the owner but not
-// waiting on an answer: no reply leaves the safe default in place.
-// - stuck: nudges made no progress, or a goal continuation hit its repeat
-//   cap; with no answer the Supervisor sends no more ("keep going" resumes).
-//   A held provider failover is the exception: the Supervisor would not
-//   decide it, and the chat stays stopped until someone does.
-// - deliver: sends keep failing, and none of them can have landed (the chat
-//   was busy, closed or unreachable): the Supervisor resumes sending on its
-//   own after a backoff (store.retryUndelivered). A send that may have
-//   landed (no confirmed turn, Paseo unsure) is the owner's: resending could
-//   duplicate it, so sends stay stopped until the owner answers.
-// A verified owner blocker still waits on the owner.
-export function isSupervisorFollowThrough(question, { kind = question?.kind ?? null } = {}) {
-  if (kind === "deliver") {
-    // Set from every member's ledger when stored (withDeliveryCertainty):
-    // "false" only when the Supervisor will resume every member itself.
-    // Without it (stored before), the owner's: it may have landed.
-    return question?.meta?.deliveryUncertain === "false";
-  }
-  if (kind !== "stuck") return false;
-  return !isFailoverHold(question);
-}
-
-function isFailoverHold(question) {
-  return Boolean(question?.meta?.failoverHeld) || String(question?.dedupeKey ?? "").startsWith("failover-blocked:");
-}
+// isSupervisorFollowThrough and isFailoverHold live in decision-context.js,
+// so notifications (classifyAsk) and Needs You read the same rule.
+export { isSupervisorFollowThrough };
 
 // Errors the Supervisor retries on its own, with backoff (policy resume):
 // the provider was busy or the connection dropped. A sign-in, provider auth,

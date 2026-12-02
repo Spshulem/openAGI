@@ -451,3 +451,30 @@ test("a send-failure hold that waits on the owner is announced like any decision
   assert.notEqual(res.skipped, "not-a-decision", "not silently held");
   assert.equal(pushes.length, 1, "pushed to the phone");
 });
+
+test("the Supervisor's own follow-through is not pushed or announced as a decision; a held failover and an owner blocker still are", async (t) => {
+  const { classifyAsk } = await import("../src/fleet/decision-context.js");
+  const { createNotifier } = await import("../src/fleet/notify.js");
+  const { resolveFleetConfig } = await import("../src/fleet/contracts.js");
+  const stuck = { status: "open", kind: "stuck", dedupeKey: "stuck:codex:a3:merge-ready:abc", title: "#9625 stuck. Help?", options: ["keep going", "stop"] };
+  assert.equal(classifyAsk(stuck), "fyi");
+  assert.equal(classifyAsk({ ...stuck, dedupeKey: "failover-blocked:codex:a6:0", meta: { failoverHeld: "x" } }), "decision");
+  assert.equal(classifyAsk({ ...stuck, meta: { ownerBlocker: true } }), "decision");
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "stuck-notify-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const config = resolveFleetConfig({}, { home, push: "buzzkit" });
+  fs.mkdirSync(path.dirname(config.paths.buzzEndpointFile), { recursive: true });
+  fs.writeFileSync(config.paths.buzzEndpointFile, "https://ping.buzzkit.dev/device\n", { mode: 0o600 });
+  const store = new FleetStore({ dir: path.join(home, "fleet"), now: () => Date.parse("2026-12-02T20:00:00Z") });
+  const pushes = [];
+  const items = new Map();
+  const outreach = { post: (item) => { const id = `o${items.size + 1}`; items.set(id, { ...item, id }); return { id }; }, update: () => {}, reopen: () => {}, get: (id) => items.get(id) ?? null };
+  const notifier = createNotifier({ config, store, runtime: { outreach }, now: () => new Date("2026-12-02T20:00:00Z"), fetchImpl: async (_u, init) => { pushes.push(init.body); return { ok: true, status: 200 }; } });
+  const q = store.upsertQuestion({ dedupeKey: stuck.dedupeKey, kind: "stuck", threadKey: "codex:a3", title: stuck.title, body: "Agent answered the nudge; nothing new since.", options: stuck.options });
+  assert.equal(needsOwnerDecision(q), false);
+  const res = await notifier.notifyQuestion(q);
+  assert.equal(res.pushed, false);
+  assert.equal(pushes.length, 0, "no phone push");
+  assert.ok([...items.values()].every((i) => i.needsDecision === false), "the outreach copy (Mac pill) is not a decision");
+});

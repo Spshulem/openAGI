@@ -440,6 +440,33 @@ export function realDecisionOptions(options) {
     .filter((o) => o && !NON_DECISION_OPTIONS.has(o.toLowerCase()));
 }
 
+// The Supervisor's own follow-through, reported to the owner but not
+// waiting on an answer: no reply leaves the safe default in place.
+// - stuck: nudges made no progress, or a goal continuation hit its repeat
+//   cap; with no answer the Supervisor sends no more ("keep going" resumes).
+//   A held provider failover is the exception: the Supervisor would not
+//   decide it, and the chat stays stopped until someone does.
+// - deliver: sends keep failing, and none of them can have landed (the chat
+//   was busy, closed or unreachable): the Supervisor resumes sending on its
+//   own after a backoff (store.retryUndelivered). A send that may have
+//   landed (no confirmed turn, Paseo unsure) is the owner's: resending could
+//   duplicate it, so sends stay stopped until the owner answers.
+// A verified owner blocker still waits on the owner.
+export function isSupervisorFollowThrough(question, { kind = question?.kind ?? null } = {}) {
+  if (kind === "deliver") {
+    // Set from every member's ledger when stored (withDeliveryCertainty):
+    // "false" only when the Supervisor will resume every member itself.
+    // Without it (stored before), the owner's: it may have landed.
+    return question?.meta?.deliveryUncertain === "false";
+  }
+  if (kind !== "stuck") return false;
+  return !isFailoverHold(question);
+}
+
+export function isFailoverHold(question) {
+  return Boolean(question?.meta?.failoverHeld) || String(question?.dedupeKey ?? "").startsWith("failover-blocked:");
+}
+
 // FYIs and session errors are not decisions: they never count as "waiting on
 // you" and never trigger a decision notification.
 export function classifyAsk(question) {
@@ -453,6 +480,12 @@ export function classifyAsk(question) {
   // pushed. A send that may have landed waits on the owner: a decision,
   // announced like one.
   if (kind === "deliver" && !question?.threadKey && question?.meta?.deliveryUncertain === "false") return "session_error";
+  // The Supervisor's own follow-through ("nudges made no progress", a
+  // continuation cap): an update, not a decision, so it is not pushed or
+  // counted as one (Needs You agrees: cards.needsOwnerDecision). A held
+  // failover, or a verified owner blocker, still is.
+  const ownerBlocker = question?.meta?.ownerBlocker === true || question?.ownerBlocker === true;
+  if (kind === "stuck" && isSupervisorFollowThrough(question) && !ownerBlocker) return "fyi";
   return "decision";
 }
 
