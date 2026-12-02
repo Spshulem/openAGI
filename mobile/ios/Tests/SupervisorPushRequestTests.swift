@@ -172,7 +172,7 @@ final class SupervisorPushRequestTests: XCTestCase {
     func testRelayRegisterSendsTokensAndReturnsPass() async throws {
         respond(200, #"{"pass":"p1.abc.def"}"#)
         let relay = PushRelayClient(base: URL(string: "https://push.example.com")!, session: stubSession)
-        let pass = try await relay.register(deviceToken: "aa01", startToken: "bb02", env: "sandbox")
+        let pass = try await relay.register(deviceToken: "aa01", startToken: "bb02", env: "sandbox", bundleId: nil)
         XCTAssertEqual(pass, "p1.abc.def")
         let request = try XCTUnwrap(StubProtocol.lastRequest)
         XCTAssertEqual(request.httpMethod, "POST")
@@ -185,10 +185,28 @@ final class SupervisorPushRequestTests: XCTestCase {
     func testRelayRegisterWithoutStartTokenOmitsIt() async throws {
         respond(200, #"{"pass":"p1.alerts.only"}"#)
         let relay = PushRelayClient(base: URL(string: "https://push.example.com")!, session: stubSession)
-        let pass = try await relay.register(deviceToken: "aa01", startToken: nil, env: "production")
+        let pass = try await relay.register(deviceToken: "aa01", startToken: nil, env: "production", bundleId: nil)
         XCTAssertEqual(pass, "p1.alerts.only")
         XCTAssertEqual(try body(of: XCTUnwrap(StubProtocol.lastRequest)) as? [String: String],
                        ["deviceToken": "aa01", "env": "production"])
+    }
+
+    func testRelayRegisterNamesThisAppAndNeedsTheRelayToBindIt() async throws {
+        respond(200, #"{"pass":"p1.new.app","bundleId":"llc.contextlimit.openagi"}"#)
+        let relay = PushRelayClient(base: URL(string: "https://push.example.com")!, session: stubSession)
+        let pass = try await relay.register(deviceToken: "aa01", startToken: nil, env: "production", bundleId: "llc.contextlimit.openagi")
+        XCTAssertEqual(pass, "p1.new.app")
+        XCTAssertEqual(try body(of: XCTUnwrap(StubProtocol.lastRequest)) as? [String: String],
+                       ["deviceToken": "aa01", "env": "production", "bundleId": "llc.contextlimit.openagi"])
+        // An older relay ignores the app and mints a pass for its default
+        // one, whose pushes this app never gets: refused, tried again later.
+        respond(200, #"{"pass":"p1.default.app"}"#)
+        do {
+            _ = try await relay.register(deviceToken: "aa01", startToken: nil, env: "production", bundleId: "llc.contextlimit.openagi")
+            XCTFail("a pass for another app is not kept")
+        } catch let error as PushRelayError {
+            XCTAssertEqual(error, .rejected("bundle_unsupported"))
+        }
     }
 
     func testRelayUnregisterSendsThePass() async throws {
@@ -232,7 +250,7 @@ final class SupervisorPushRequestTests: XCTestCase {
 
     private func assertRelayThrows(_ relay: PushRelayClient, _ expected: PushRelayError, line: UInt = #line) async {
         do {
-            _ = try await relay.register(deviceToken: "a", startToken: "b", env: "sandbox")
+            _ = try await relay.register(deviceToken: "a", startToken: "b", env: "sandbox", bundleId: nil)
             XCTFail("expected \(expected)", line: line)
         } catch {
             XCTAssertEqual(error as? PushRelayError, expected, line: line)
@@ -548,7 +566,9 @@ final class SupervisorPushRequestTests: XCTestCase {
         let requests = OSAllocatedUnfairLock(initialState: [String]())
         StubProtocol.handler = { request in
             requests.withLock { $0.append(request.url!.path) }
-            let body = request.url?.path == "/v1/register" ? #"{"pass":"p1.unsaved.pass"}"# : #"{"ok":true}"#
+            // A current relay echoes the app it bound (this app).
+            let body = request.url?.path == "/v1/register"
+                ? #"{"pass":"p1.unsaved.pass","bundleId":"\#(Bundle.main.bundleIdentifier ?? "")"}"# : #"{"ok":true}"#
             return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
         }
         var syncing: Task<Void, Never>?

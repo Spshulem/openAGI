@@ -3,7 +3,12 @@ main = "src/index.js"
 compatibility_date = "2026-09-01"
 
 [vars]
+# The app a phone that does not name its app is assumed to be: every build
+# before 2026-12 (com.spencershulem.openagi). Newer builds send their bundle
+# id at registration; BUNDLE_IDS lists every app this relay pushes to (the
+# APNs key is team-wide).
 BUNDLE_ID = "com.spencershulem.openagi"
+BUNDLE_IDS = "llc.contextlimit.openagi,com.spencershulem.openagi"
 
 # Secrets (set with `wrangler secret put <NAME>`, never commit values):
 #   APNS_KEY_P8   contents of the AuthKey_XXXX.p8 file (PKCS8 PEM)

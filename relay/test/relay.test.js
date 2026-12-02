@@ -718,3 +718,58 @@ test("KV errors fail open", async () => {
   assert.equal((await send({ pass, type: "alert", sealed: SEALED }, env)).json.ok, true);
   assert.deepEqual((await call("/v1/unregister", { pass }, env)).json, { ok: true });
 });
+
+// ---------- one relay, several apps of the team ----------
+
+const NEW_BUNDLE = "llc.contextlimit.openagi";
+
+test("a phone that names an allowed app gets a pass bound to it, used for every push", async () => {
+  const env = makeEnv({ BUNDLE_IDS: `${NEW_BUNDLE}, ${BUNDLE}` });
+  const r = await call("/v1/register", { deviceToken: DEVICE, startToken: START, env: "sandbox", bundleId: NEW_BUNDLE }, env);
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  assert.equal(r.json.bundleId, NEW_BUNDLE, "echoed, so the phone knows this relay bound its app");
+  assert.equal(calls[0].url, `https://api-manage-broadcast.sandbox.push.apple.com:2195/1/apps/${NEW_BUNDLE}/channels`);
+  const pass = r.json.pass;
+  assert.equal((await openPassForTest(pass)).b, NEW_BUNDLE);
+
+  calls = [];
+  await send({ pass, type: "alert", sealed: SEALED }, env);
+  await send({ pass, type: "activity-start", sealed: SEALED }, env);
+  await send({ pass, type: "activity-update", sealed: SEALED }, env);
+  await call("/v1/unregister", { pass }, env);
+  assert.equal(calls[0].init.headers["apns-topic"], NEW_BUNDLE);
+  assert.equal(calls[1].init.headers["apns-topic"], `${NEW_BUNDLE}.push-type.liveactivity`);
+  assert.equal(calls[2].url, `https://api-broadcast.sandbox.push.apple.com/4/broadcasts/apps/${NEW_BUNDLE}`);
+  assert.equal(calls[3].url, `https://api-manage-broadcast.sandbox.push.apple.com:2195/1/apps/${NEW_BUNDLE}/channels`);
+});
+
+test("an app the relay does not serve is refused before anything reaches APNs", async () => {
+  for (const bundleId of ["com.example.other", "", 42, "bad id with spaces"]) {
+    const r = await call("/v1/register", { deviceToken: DEVICE, startToken: START, env: "sandbox", bundleId }, makeEnv());
+    assert.deepEqual([r.status, r.json.error], [400, "invalid_bundleId"], String(bundleId));
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("a pass minted before passes named their app stays on the legacy app", async () => {
+  const pass = await register();   // legacy shape: no b
+  assert.equal((await openPassForTest(pass)).b, undefined);
+  // The relay's default moves to the new app; the installed legacy app keeps working.
+  const env = makeEnv({ BUNDLE_ID: NEW_BUNDLE, BUNDLE_IDS: BUNDLE });
+  calls = [];
+  const r = await send({ pass, type: "alert", sealed: SEALED }, env);
+  assert.equal(r.status, 200);
+  assert.equal(calls[0].init.headers["apns-topic"], BUNDLE);
+  // Registering without naming an app gets the relay's default.
+  const fresh = await call("/v1/register", { deviceToken: DEVICE, env: "sandbox" }, env);
+  assert.equal(fresh.json.bundleId, NEW_BUNDLE);
+});
+
+test("a pass for an app no longer served is refused", async () => {
+  const env = makeEnv({ BUNDLE_IDS: NEW_BUNDLE });
+  const r = await call("/v1/register", { deviceToken: DEVICE, env: "sandbox", bundleId: NEW_BUNDLE }, env);
+  calls = [];
+  const sent = await send({ pass: r.json.pass, type: "alert", sealed: SEALED }, makeEnv());
+  assert.deepEqual([sent.status, sent.json.error], [400, "bundle_not_allowed"]);
+  assert.equal(calls.length, 0);
+});
