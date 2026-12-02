@@ -14,6 +14,14 @@ function readyFor(entry, capabilityId) {
   return entry?.capabilities?.some?.((capability) => capability.id === capabilityId && capability.ready);
 }
 
+// A phone or glasses relays the owner's words but is not a computer. Voice
+// carries a node id only from a phone or glasses (the Mac's own voice hotkey
+// has none). Any other sending device (a Mac's owner proxy) is a computer.
+const NOT_A_COMPUTER = new Set(["phone", "g2", "voice"]);
+function originIsComputer(owner) {
+  return !NOT_A_COMPUTER.has(owner?.via);
+}
+
 // facade: runtime.nodeCapabilities (list/resolve). context: the tool call's
 // context (its __owner principal names the sending device).
 // Returns { node, via: "named" | "origin" | "only" } or throws with a reason
@@ -40,6 +48,17 @@ export function resolveSourceNode(facade, capabilityId, { selector = null, conte
     if (origin) return { node: origin, via: "origin" };
     if (originId && entries.some((entry) => entry.nodeId === originId)) {
       throw new Error(`The computer this message came from (${entries.find((e) => e.nodeId === originId)?.name || originId}) is paired but not ready for ${capabilityId}. Ready: ${describe(ready) || "none"}.`);
+    }
+    // The sending computer is known but not in the list at all: offline
+    // (the broker drops stale advertisements) or not offering this
+    // capability. Another ready computer is not "this Mac": say so. A phone
+    // or glasses has no "this computer" of its own, so those still fall back
+    // to the only ready one.
+    if (originId && originIsComputer(context.__owner)) {
+      const known = facade?.describe?.(originId) ?? null;
+      const label = known?.name && known.name !== originId ? `${known.name} (${originId})` : originId;
+      const why = known && known.online === false ? "offline" : `not offering ${capabilityId}`;
+      throw new Error(`The computer this message came from (${label}) is ${why}. Ready: ${describe(ready) || "none"}; name one of them to use it instead.`);
     }
   }
   if (ready.length === 1) return { node: ready[0], via: "only" };

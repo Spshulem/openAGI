@@ -5,12 +5,16 @@
 // turns it off). Nothing here browses, searches or lists the disk.
 //
 //   inspect {path}                 what the path is: file or folder, how many
-//                                  files and bytes would go, what is skipped
-//   pack    {path, expect}         the same walk again, refused if it changed
-//                                  since the owner approved `expect`; a folder
-//                                  becomes one POSIX tar, a file stays itself
+//                                  files and bytes would go, what is skipped,
+//                                  and a fingerprint of every file's path,
+//                                  size and content
+//   pack    {path, expect}         the same walk again, refused unless the bytes
+//                                  it packs match the fingerprint the owner
+//                                  approved (`expect`); a folder becomes one
+//                                  POSIX tar, a file stays itself. Each pack
+//                                  gets its own archive handle.
 //   read    {archiveId, offset, length}  one chunk (base64) of a packed archive
-//   discard {archiveId}            drop it once the fleet computer has it
+//   discard {archiveId}            drop that pack once the fleet computer has it
 //
 // Symlinks are never followed (the path itself is resolved and must stay
 // inside a root), dotfiles and dot-folders are skipped, and so is anything
@@ -19,9 +23,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { MAX_HANDOFF_FILE_BYTES } from "./fleet/handoff-blobs.js";
 
 export const LOCAL_FILES_CAPABILITY = "local-files";
-export const LOCAL_FILES_MAX_BYTES = 200 * 1024 * 1024;
+// What the fleet computer accepts as one handed-off file. The archive a
+// folder becomes (tar headers and padding included) must fit it, so a path
+// that could never arrive is refused at inspect, before the owner is asked.
+export const LOCAL_FILES_MAX_BYTES = MAX_HANDOFF_FILE_BYTES;
 export const LOCAL_FILES_MAX_FILES = 5_000;
 export const LOCAL_FILES_CHUNK_BYTES = 160 * 1024;
 const OUTBOX_KEEP_MS = 24 * 60 * 60_000;
@@ -126,25 +134,65 @@ function paxRecord(key, value) {
   return `${len}${body}`;
 }
 
+function needsPax(name) {
+  return Buffer.byteLength(name) > 100 || /[^\x20-\x7e]/.test(name);
+}
+
+function padded(size) {
+  return Math.ceil(size / 512) * 512;
+}
+
+// The exact size writeTar produces for these entries: what actually has to
+// fit the fleet computer's per-file limit.
+export function tarArchiveSize(prefix, entries) {
+  let size = 1024;
+  for (const entry of entries) {
+    const name = `${prefix}/${entry.rel}`;
+    if (needsPax(name)) size += 512 + padded(Buffer.byteLength(paxRecord("path", name), "utf8"));
+    size += 512 + padded(entry.size);
+  }
+  return size;
+}
+
+// One digest over what goes: the kind, the name, and every file's relative
+// path, size and content hash, in walk order. Inspect computes it for the
+// owner's approval; pack recomputes it from the very bytes it writes.
+export function handoffFingerprint(kind, name, records) {
+  const hash = crypto.createHash("sha256");
+  hash.update(`${kind}\0${name}\n`);
+  for (const r of records) hash.update(`${r.rel}\0${r.size}\0${r.sha256}\n`);
+  return hash.digest("hex");
+}
+
+function contentRecords(files) {
+  return files.map((entry) => {
+    const bytes = fs.readFileSync(entry.abs);
+    return { rel: entry.rel, size: bytes.length, sha256: crypto.createHash("sha256").update(bytes).digest("hex") };
+  });
+}
+
 // Writes `entries` ({abs, rel, size, mtimeMs, mode}) under `prefix/` to
-// `out`; returns the archive's sha256 and size.
+// `out`; returns the archive's sha256 and size, and a record (path, size,
+// content hash) of each file exactly as it was written.
 export function writeTar(out, prefix, entries) {
   const fd = fs.openSync(out, "w", 0o600);
   const hash = crypto.createHash("sha256");
+  const records = [];
   let size = 0;
   const put = (buf) => { if (!buf.length) return; fs.writeSync(fd, buf); hash.update(buf); size += buf.length; };
   try {
     for (const entry of entries) {
       const name = `${prefix}/${entry.rel}`;
-      if (Buffer.byteLength(name) > 100 || /[^\x20-\x7e]/.test(name)) {
+      if (needsPax(name)) {
         const pax = Buffer.from(paxRecord("path", name), "utf8");
         put(header("PaxHeader", pax.length, 0o644, entry.mtimeMs / 1000, "x"));
         put(pax);
         put(padding(pax.length));
       }
-      const shortName = Buffer.byteLength(name) > 100 || /[^\x20-\x7e]/.test(name) ? `pax/${crypto.createHash("sha256").update(name).digest("hex").slice(0, 40)}` : name;
+      const shortName = needsPax(name) ? `pax/${crypto.createHash("sha256").update(name).digest("hex").slice(0, 40)}` : name;
       const bytes = fs.readFileSync(entry.abs);
       if (bytes.length !== entry.size) throw new Error(`${entry.rel} changed while it was being packed; try again.`);
+      records.push({ rel: entry.rel, size: bytes.length, sha256: crypto.createHash("sha256").update(bytes).digest("hex") });
       put(header(shortName, bytes.length, entry.mode || 0o644, entry.mtimeMs / 1000));
       put(bytes);
       put(padding(bytes.length));
@@ -153,12 +201,19 @@ export function writeTar(out, prefix, entries) {
   } finally {
     fs.closeSync(fd);
   }
-  return { sha256: hash.digest("hex"), size };
+  return { sha256: hash.digest("hex"), size, records };
+}
+
+function tooLarge(bytes) {
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB packed is more than the ${Math.round(LOCAL_FILES_MAX_BYTES / 1024 / 1024)} MB one handoff carries; hand off a smaller folder.`;
 }
 
 export function createLocalFilesCapability({ env = process.env, home = os.homedir(), outboxDir, roots = null } = {}) {
   if (!outboxDir) throw new Error("local-files needs an outbox directory.");
   const shared = () => roots ?? sharedRoots(env, home);
+  // Archive handles are random per pack, never the content hash: two
+  // handoffs of the same unchanged folder each own their copy, so one
+  // finishing (and discarding) never pulls the other's bytes away.
   const archivePath = (id) => path.join(outboxDir, `${id}.bin`);
   const metaPath = (id) => path.join(outboxDir, `${id}.json`);
   const prune = () => {
@@ -183,38 +238,59 @@ export function createLocalFilesCapability({ env = process.env, home = os.homedi
       if (operation === "inspect") {
         const { real } = resolveSharedPath(payload.path, { roots: shared(), home });
         const walk = walkShared(real);
-        return { kind: walk.kind, name: walk.name, path: real.replace(home, "~"), files: walk.files.length, bytes: walk.bytes, skipped: walk.skipped };
+        const archiveBytes = walk.kind === "file" ? walk.bytes : tarArchiveSize(walk.name, walk.files);
+        if (archiveBytes > LOCAL_FILES_MAX_BYTES) throw new Error(tooLarge(archiveBytes));
+        const fingerprint = handoffFingerprint(walk.kind, walk.name, contentRecords(walk.files));
+        return { kind: walk.kind, name: walk.name, path: real.replace(home, "~"), files: walk.files.length, bytes: walk.bytes, archiveBytes, fingerprint, skipped: walk.skipped };
       }
       if (operation === "pack") {
         const { real } = resolveSharedPath(payload.path, { roots: shared(), home });
-        const walk = walkShared(real);
         const expect = payload.expect ?? {};
-        if (Number.isInteger(expect.files) && Number.isInteger(expect.bytes)
-          && (expect.files !== walk.files.length || expect.bytes !== walk.bytes)) {
+        // Only what the owner approved: its fingerprint is required, and is
+        // checked against the bytes actually packed, not a second stat.
+        if (typeof expect.fingerprint !== "string" || !/^[0-9a-f]{64}$/.test(expect.fingerprint)) {
+          throw new Error("Pack needs the approved fingerprint from inspect; approve the handoff again.");
+        }
+        const walk = walkShared(real);
+        if ((Number.isInteger(expect.files) && expect.files !== walk.files.length) || (Number.isInteger(expect.bytes) && expect.bytes !== walk.bytes)) {
           throw new Error(`${walk.name} changed since it was approved (now ${walk.files.length} files, ${walk.bytes} bytes); approve it again.`);
         }
+        const archiveBytes = walk.kind === "file" ? walk.bytes : tarArchiveSize(walk.name, walk.files);
+        if (archiveBytes > LOCAL_FILES_MAX_BYTES) throw new Error(tooLarge(archiveBytes));
         fs.mkdirSync(outboxDir, { recursive: true, mode: 0o700 });
         prune();
-        const tmp = path.join(outboxDir, `pack-${crypto.randomUUID()}.tmp`);
-        let id;
+        const id = crypto.randomBytes(32).toString("hex");
+        const tmp = path.join(outboxDir, `pack-${id}.tmp`);
+        let sha256;
         let size;
         let name;
         let mimeType;
-        if (walk.kind === "file") {
-          const bytes = fs.readFileSync(real);
-          fs.writeFileSync(tmp, bytes, { mode: 0o600 });
-          id = crypto.createHash("sha256").update(bytes).digest("hex");
-          size = bytes.length;
-          name = walk.name;
-          mimeType = "application/octet-stream";
-        } else {
-          ({ sha256: id, size } = writeTar(tmp, walk.name, walk.files));
-          name = `${walk.name}.tar`;
-          mimeType = "application/x-tar";
+        let records;
+        try {
+          if (walk.kind === "file") {
+            const bytes = fs.readFileSync(real);
+            fs.writeFileSync(tmp, bytes, { mode: 0o600 });
+            sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+            size = bytes.length;
+            records = [{ rel: walk.files[0].rel, size, sha256 }];
+            name = walk.name;
+            mimeType = "application/octet-stream";
+          } else {
+            ({ sha256, size, records } = writeTar(tmp, walk.name, walk.files));
+            name = `${walk.name}.tar`;
+            mimeType = "application/x-tar";
+          }
+          if (handoffFingerprint(walk.kind, walk.name, records) !== expect.fingerprint) {
+            throw new Error(`${walk.name} changed since it was approved (its contents differ); approve it again.`);
+          }
+          if (size > LOCAL_FILES_MAX_BYTES) throw new Error(tooLarge(size));
+          fs.renameSync(tmp, archivePath(id));
+        } catch (error) {
+          fs.rmSync(tmp, { force: true });
+          throw error;
         }
-        fs.renameSync(tmp, archivePath(id));
-        fs.writeFileSync(metaPath(id), JSON.stringify({ name, size }), { mode: 0o600 });
-        return { archiveId: id, name, mimeType, size, files: walk.files.length, bytes: walk.bytes, kind: walk.kind, skipped: walk.skipped };
+        fs.writeFileSync(metaPath(id), JSON.stringify({ name, size, sha256 }), { mode: 0o600 });
+        return { archiveId: id, sha256, name, mimeType, size, files: walk.files.length, bytes: walk.bytes, kind: walk.kind, skipped: walk.skipped };
       }
       if (operation === "read") {
         const id = String(payload.archiveId ?? "");

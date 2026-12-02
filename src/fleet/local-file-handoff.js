@@ -63,6 +63,12 @@ export function registerLocalFileHandoffTool(registry, runtime) {
     needsConfirmation: true,
     // Private files leave the owner's computer: always the owner's own yes.
     supervisorAutoApprove: false,
+    // An owner turn's own words are not the approval here (ownerInvoke would
+    // otherwise run a gated tool at once on a clean owner turn): the owner
+    // approves the resolved source computer, path, contents and destination
+    // chat shown on the card, every time, and no auto-approve setting can
+    // stand in for that.
+    ownerConfirm: () => "files leave your computer only after you approve exactly what goes, from where, to which chat",
     description: "Copy one file or folder the owner names from their paired computer into one existing coding chat (key from fleet_status), as a private handoff: the bytes are packed on that computer, uploaded to the machine the chat runs on, and the chat is told exactly where they are. Use this when the owner says \"send/attach my ~/Downloads/Pull folder to X\". `source` defaults to the computer the owner's message came from (\"this Mac\"); pass a computer name only when they name another one. Never pass a local path to a remote agent as if it could read it, and never treat opening a folder in Finder as handing it off. Only folders this computer shares (by default ~/Downloads, ~/Desktop, ~/Documents) can be handed off; hidden files and links are skipped.",
     parameters: {
       type: "object",
@@ -111,23 +117,28 @@ export function registerLocalFileHandoffTool(registry, runtime) {
           via = "has-path";
         }
       }
+      // The approval pins the contents, not just their count and size.
+      if (typeof info?.fingerprint !== "string" || !/^[0-9a-f]{64}$/.test(info.fingerprint)) {
+        throw new Error(`${String(node.name || node.nodeId).slice(0, 80)} did not fingerprint ${requested.slice(0, 200)}; update OpenAGI on that computer and try again.`);
+      }
       return {
         key, chatName: String(name).slice(0, 80),
         sourceNodeId: node.nodeId, sourceName: String(node.name || node.nodeId).slice(0, 80), sourceVia: via,
-        path: info.path, kind: info.kind, files: info.files, bytes: info.bytes, skipped: info.skipped ?? {},
+        path: info.path, kind: info.kind, files: info.files, bytes: info.bytes, fingerprint: info.fingerprint, skipped: info.skipped ?? {},
         ...(typeof args.note === "string" && args.note.trim() ? { note: args.note.trim().slice(0, NOTE_MAX) } : {})
       };
     },
-    approvalDedupeKey: (args, context) => `local-handoff:${context?.sessionId ?? ""}:${args.sourceNodeId}:${args.path}:${args.key}:${args.files}:${args.bytes}`,
+    approvalDedupeKey: (args, context) => `local-handoff:${context?.sessionId ?? ""}:${args.sourceNodeId}:${args.path}:${args.key}:${args.files}:${args.bytes}:${args.fingerprint}`,
     summarize: (args) => `Copy ${args.path} (${args.kind === "file" ? "file" : `folder, ${args.files} file${args.files === 1 ? "" : "s"}`}, ${kb(args.bytes)}${skippedText(args.skipped)}) from ${args.sourceName}${args.sourceVia === "origin" ? " (this device)" : args.sourceVia === "has-path" ? " (the only ready computer that has it)" : ""} into ${args.chatName} (${args.key}). It is uploaded to the machine that chat runs on and nowhere else.`,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
+      if (typeof args.fingerprint !== "string" || !args.fingerprint) throw new Error("This approval does not pin the contents; approve the handoff again.");
       const supervisor = runtime.fleetSupervisor;
       const caps = runtime.nodeCapabilities;
       if (!caps?.dispatch) throw new Error("Paired computers are not reachable from here.");
       // The approved source only: never another computer that happens to be ready.
       const packed = await caps.dispatch(args.sourceNodeId, LOCAL_FILES_CAPABILITY, "pack", {
-        path: args.path, expect: { files: args.files, bytes: args.bytes }
+        path: args.path, expect: { files: args.files, bytes: args.bytes, fingerprint: args.fingerprint }
       });
       try {
         let offset = 0;
@@ -135,7 +146,7 @@ export function registerLocalFileHandoffTool(registry, runtime) {
         for (let guard = 0; guard < Math.ceil(packed.size / (160 * 1024)) + 4 && !stored; guard += 1) {
           const chunk = await caps.dispatch(args.sourceNodeId, LOCAL_FILES_CAPABILITY, "read", { archiveId: packed.archiveId, offset });
           const res = await supervisor.putHandoffFileChunk({
-            sha256: packed.archiveId, name: packed.name, mimeType: packed.mimeType, size: packed.size, offset, data: chunk.data
+            sha256: packed.sha256, name: packed.name, mimeType: packed.mimeType, size: packed.size, offset, data: chunk.data
           });
           if (res?.status === "complete") { stored = res; break; }
           if (!(Number(res?.received) > offset)) throw new Error("The fleet computer stopped accepting the archive; nothing was sent.");
@@ -147,19 +158,26 @@ export function registerLocalFileHandoffTool(registry, runtime) {
           `The owner handed you ${args.kind === "file" ? "a file" : `the folder "${packed.name.replace(/\.tar$/, "")}" (${packed.files} files, as one tar archive; extract with \`tar -xf\`)`} from ${args.sourceName}. It is private to this task: do not publish it or paste its contents anywhere else.`
         ].filter(Boolean);
         const idempotencyKey = typeof context?.__confirmationActionId === "string" ? context.__confirmationActionId : null;
+        // exactThread: the approved chat or nothing. A provider failover's
+        // replacement chat (possibly on another Paseo host) is a destination
+        // the owner never approved, so it is refused, not redirected to.
         const result = await supervisor.sendOwnerMessage(args.key, lines.join("\n\n"), {
-          files: [{ id: packed.archiveId, name: packed.name }],
+          files: [{ id: packed.sha256, name: packed.name }],
+          exactThread: true,
           ...(idempotencyKey ? { idempotencyKey } : {})
         });
         const delivery = result?.delivery ?? {};
-        const landed = Array.isArray(delivery.uploadedFiles) ? delivery.uploadedFiles.find((f) => f.sha256 === packed.archiveId) : null;
+        const landed = Array.isArray(delivery.uploadedFiles) ? delivery.uploadedFiles.find((f) => f.sha256 === packed.sha256) : null;
+        if (delivery.redirectedFrom) {
+          throw new Error(`Delivered to a chat other than the approved ${args.chatName} (${args.key}); report this.`);
+        }
         if (!["sent", "queued"].includes(delivery.status)) {
           throw new Error(`Not handed off (${delivery.status ?? "unknown"}): ${String(delivery.detail ?? "no detail").slice(0, 200)}`);
         }
         return {
           status: delivery.status,
           source: { computer: args.sourceName, path: args.path, files: packed.files, bytes: packed.bytes },
-          archive: { name: packed.name, size: packed.size, sha256: packed.archiveId },
+          archive: { name: packed.name, size: packed.size, sha256: packed.sha256 },
           destination: {
             chat: args.chatName, key: args.key,
             ...(landed ? { path: landed.path, size: landed.size, sha256: landed.sha256 } : {}),

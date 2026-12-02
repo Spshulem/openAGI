@@ -18,7 +18,10 @@ import { ComputerUseLog } from "../src/computer-use-log.js";
 import { PendingActionStore } from "../src/pending-actions.js";
 import { ToolRegistry } from "../src/tool-registry.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
-import { sha256Hex } from "../src/fleet/handoff-blobs.js";
+import { MAX_HANDOFF_FILE_BYTES, sha256Hex } from "../src/fleet/handoff-blobs.js";
+import { LOCAL_FILES_MAX_BYTES } from "../src/local-files-capability.js";
+import { ownerPrincipal } from "../src/owner-authority.js";
+import { AUTO_APPROVE_CATEGORIES } from "../src/fleet/preferences.js";
 
 function tmp(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -56,8 +59,9 @@ test("local-files hands off only an explicit path under a shared folder, without
   for (const bad of ["~/Private/secret.txt", path.join(home, "Private"), "~/Downloads", "~/Downloads/Pull/.env", "Downloads/Pull", "~/Downloads/../Private"]) {
     await assert.rejects(cap.invoke("inspect", { path: bad }), /outside the folders|not the shared folder|Hidden files|full path|Nothing at/, bad);
   }
-  const packed = await cap.invoke("pack", { path: "~/Downloads/Pull", expect: { files: info.files, bytes: info.bytes } });
+  const packed = await cap.invoke("pack", { path: "~/Downloads/Pull", expect: { files: info.files, bytes: info.bytes, fingerprint: info.fingerprint } });
   assert.equal(packed.name, "Pull.tar");
+  assert.equal(packed.size, info.archiveBytes, "inspect predicts the archive's exact size");
   // The archive round-trips through the system tar, byte for byte.
   let bytes = Buffer.alloc(0);
   for (let offset = 0; offset < packed.size;) {
@@ -67,7 +71,7 @@ test("local-files hands off only an explicit path under a shared folder, without
     bytes = Buffer.concat([bytes, data]);
     offset += data.length;
   }
-  assert.equal(sha256Hex(bytes), packed.archiveId);
+  assert.equal(sha256Hex(bytes), packed.sha256);
   const out = tmp(t, "extract-");
   fs.writeFileSync(path.join(out, "Pull.tar"), bytes);
   execFileSync("tar", ["-xf", "Pull.tar"], { cwd: out });
@@ -77,7 +81,8 @@ test("local-files hands off only an explicit path under a shared folder, without
   assert.equal(fs.existsSync(path.join(out, "Pull", "link-to-secret.txt")), false, "a link is never followed out of the folder");
   // A folder that changed after approval is not packed silently.
   fs.writeFileSync(path.join(pull, "late.txt"), "added after approval\n");
-  await assert.rejects(cap.invoke("pack", { path: "~/Downloads/Pull", expect: { files: info.files, bytes: info.bytes } }), /changed since it was approved/);
+  await assert.rejects(cap.invoke("pack", { path: "~/Downloads/Pull", expect: { files: info.files, bytes: info.bytes, fingerprint: info.fingerprint } }), /changed since it was approved/);
+  await assert.rejects(cap.invoke("pack", { path: "~/Downloads/Pull", expect: { files: info.files, bytes: info.bytes } }), /approved fingerprint/, "no pack without the approved fingerprint");
   await cap.invoke("discard", { archiveId: packed.archiveId });
   await assert.rejects(cap.invoke("read", { archiveId: packed.archiveId, offset: 0 }), /gone/);
   // Turned off by the owner: not ready, nothing shared.
@@ -283,4 +288,230 @@ test("computer names in a 'which computer' question are names, never 'unnamed'",
     assert.doesNotMatch(error.message, /unnamed/);
     return true;
   });
+});
+
+// A fleet computer with one Paseo chat and a Mac whose local-files provider
+// is real (synthetic home). Every delivery is recorded; nothing leaves.
+function handoffRig(t, { home, keys = ["paseo:host.website"], threads = null, nodes = null } = {}) {
+  const dataDir = tmp(t, "handoff-rig-");
+  const delivered = [];
+  const supervisor = new FleetSupervisor({
+    dataDir, runtime: { events: { emit() {} } },
+    config: { enabled: false, mode: "propose", paseo: { enabled: false } },
+    deps: { executor: { deliver: async (input) => {
+      delivered.push(input);
+      const blob = supervisor.handoffBlobs.describe(input.files[0].id);
+      return { status: "sent", route: "paseo-send", actionId: `fa_${delivered.length}`,
+        uploadedFiles: [{ name: input.files[0].name, size: blob.size, sha256: input.files[0].id, path: `/home/dev/.paseo/uploads/upload_${delivered.length}/${input.files[0].name}` }] };
+    } } }
+  });
+  for (const thread of threads ?? keys.map((key) => ({ key, kind: "paseo", id: key.split(".").pop(), title: `Chat ${key.split(".").pop()} (fixture)`, agentStatus: "idle", meta: { serverId: key.slice(6).split(".")[0] }, prRefs: [] }))) {
+    supervisor.knownThreads.set(thread.key, thread);
+  }
+  supervisor.threadDetail = async (k) => (supervisor.knownThreads.has(k) ? { title: supervisor.knownThreads.get(k).title } : null);
+  const mbp = createLocalFilesCapability({ home, env: {}, outboxDir: tmp(t, "rig-outbox-") });
+  const list = nodes ?? [readyNode("node-mbp", "Fixture MacBook Pro", LOCAL_FILES_CAPABILITY)];
+  const dispatched = [];
+  const runtime = {
+    fleetSupervisor: supervisor,
+    nodeCapabilities: {
+      refresh: async () => list, list: () => list, resolve: () => null,
+      dispatch: async (nodeId, _capability, operation, payload) => {
+        dispatched.push([nodeId, operation]);
+        if (nodeId !== "node-mbp") throw new Error("wrong computer");
+        return mbp.invoke(operation, payload);
+      }
+    }
+  };
+  const tools = new ToolRegistry();
+  tools.bindPendingActions(new PendingActionStore({ dir: path.join(dataDir, "pending") }));
+  registerLocalFileHandoffTool(tools, runtime);
+  return { supervisor, tools, delivered, dispatched, mbp, runtime };
+}
+
+// Codex review 4764806684: on an authenticated owner turn, ownerInvoke runs a
+// gated tool at once unless the tool insists; supervisorAutoApprove: false
+// alone did not stop that, so private files could leave before any card.
+test("an authenticated owner turn, even with every auto-approve on, only raises the card: nothing is packed", async (t) => {
+  const { home } = fixtureHome(t);
+  const { tools, delivered, dispatched } = handoffRig(t, { home });
+  const allAuto = Object.fromEntries(Object.keys(AUTO_APPROVE_CATEGORIES).map((id) => [id, "auto"]));
+  const context = {
+    sessionId: "supervisor:pull", channel: "local", from: "user",
+    __owner: ownerPrincipal("owner", "node-mbp"),
+    __turn: { isSupervisorThread: true, supervisorAutoApprove: true, autoApproveCategories: allAuto, untrusted: false,
+      intent: "send my ~/Downloads/Pull folder to the website chat", previousAssistantText: "Want me to hand ~/Downloads/Pull to the website chat?" }
+  };
+  const asked = await tools.invoke("fleet_handoff_local_files", { key: "paseo:host.website", path: "~/Downloads/Pull" }, context);
+  assert.equal(asked.ok, true, asked.error);
+  assert.equal(asked.result.status, "awaiting_owner_confirmation");
+  assert.equal(asked.result.executed, false);
+  assert.match(asked.result.say, /^Say 'yes \d+' to /);
+  assert.deepEqual(dispatched.map(([, op]) => op), ["inspect"], "only inspected: nothing packed or read before the owner's yes");
+  assert.equal(delivered.length, 0);
+  const card = tools.pendingActions.get(asked.result.actionId);
+  assert.equal(card.status, "pending");
+  assert.equal(card.args.sourceNodeId, "node-mbp");
+  assert.match(card.args.fingerprint, /^[0-9a-f]{64}$/);
+});
+
+// Codex review 4764806693: the fleet computer keeps at most 25 MB per
+// handed-off file, so a source cap of 200 MB approved transfers that could
+// never land. The archive (tar headers and padding included) must fit.
+test("a path whose archive cannot fit one handoff is refused at inspect, before any approval", async (t) => {
+  assert.equal(LOCAL_FILES_MAX_BYTES, MAX_HANDOFF_FILE_BYTES);
+  const home = tmp(t, "handoff-big-");
+  const big = path.join(home, "Downloads", "Big");
+  fs.mkdirSync(big, { recursive: true });
+  // Content just under the limit; its tar header, padding and end blocks are not.
+  fs.writeFileSync(path.join(big, "a.bin"), "");
+  fs.truncateSync(path.join(big, "a.bin"), MAX_HANDOFF_FILE_BYTES - 100);
+  fs.writeFileSync(path.join(home, "Downloads", "huge.bin"), "");
+  fs.truncateSync(path.join(home, "Downloads", "huge.bin"), 40 * 1024 * 1024);
+  const cap = createLocalFilesCapability({ home, env: {}, outboxDir: tmp(t, "outbox-") });
+  await assert.rejects(cap.invoke("inspect", { path: "~/Downloads/Big" }), /more than the 25 MB one handoff carries/);
+  await assert.rejects(cap.invoke("inspect", { path: "~/Downloads/huge.bin" }), /More than 25 MB/);
+  const { tools, dispatched } = handoffRig(t, { home });
+  const asked = await tools.invoke("fleet_handoff_local_files", { key: "paseo:host.website", path: "~/Downloads/Big" }, { sessionId: "chat:big", __owner: { nodeId: "node-mbp" } });
+  assert.equal(asked.ok, false);
+  assert.match(asked.error, /one handoff carries/);
+  assert.equal(tools.pendingActions.list({ status: "pending" }).length, 0, "no card the owner could approve");
+  assert.deepEqual(dispatched.map(([, op]) => op), ["inspect"]);
+});
+
+// Codex review 4764806697: a known sending computer that is offline (the
+// broker drops stale nodes) or not offering the capability is absent from
+// the list, and "this Mac" then fell through to the only other ready one.
+test("'this Mac' from a computer that is offline or not sharing is refused, never swapped for another", async (t) => {
+  const mini = readyNode("node-mini", "Fixture Mac mini", LOCAL_FILES_CAPABILITY);
+  const facade = {
+    list: () => [mini], resolve: () => null,
+    describe: (id) => (id === "node-mbp" ? { nodeId: id, name: "Fixture MacBook Pro", online: false, capabilities: [] } : null)
+  };
+  for (const selector of [null, "this Mac"]) {
+    assert.throws(() => resolveSourceNode(facade, LOCAL_FILES_CAPABILITY, { selector, context: { __owner: ownerPrincipal("owner", "node-mbp") } }),
+      /came from \(Fixture MacBook Pro \(node-mbp\)\) is offline\. Ready: Fixture Mac mini \(node-mini\); name one/);
+  }
+  // Online but not offering it (no describe on this facade): still refused.
+  assert.throws(() => resolveSourceNode({ list: () => [mini], resolve: () => null }, "computer-use", { context: { __owner: { via: "owner", nodeId: "node-mbp" } } }),
+    /came from \(node-mbp\) is not offering computer-use/);
+  // A named computer still works, and a phone (not a computer) still means the only ready one.
+  assert.equal(resolveSourceNode({ list: () => [mini], resolve: () => mini }, LOCAL_FILES_CAPABILITY, { selector: "Fixture Mac mini", context: { __owner: ownerPrincipal("owner", "node-mbp") } }).node.nodeId, "node-mini");
+  assert.equal(resolveSourceNode(facade, LOCAL_FILES_CAPABILITY, { context: { __owner: ownerPrincipal("phone", "node-phone") } }).via, "only");
+  // Through the tool: the handoff from the offline MacBook asks nothing of the Mac mini.
+  const { home } = fixtureHome(t);
+  const { tools, dispatched } = handoffRig(t, { home, nodes: [mini] });
+  const asked = await tools.invoke("fleet_handoff_local_files", { key: "paseo:host.website", path: "~/Downloads/Pull" }, { sessionId: "chat:off", __owner: { nodeId: "node-mbp" } });
+  assert.equal(asked.ok, false);
+  assert.match(asked.error, /came from \(node-mbp\) is not offering local-files/);
+  assert.equal(dispatched.length, 0);
+});
+
+// Codex review 4764806703: approval pinned only the file count and total
+// bytes, so a same-length edit or a same-size replacement went through.
+test("contents edited or replaced at the same size after approval are not packed", async (t) => {
+  const { home, pull } = fixtureHome(t);
+  const outbox = tmp(t, "outbox-");
+  const cap = createLocalFilesCapability({ home, env: {}, outboxDir: outbox });
+  const info = await cap.invoke("inspect", { path: "~/Downloads/Pull" });
+  const expect = { files: info.files, bytes: info.bytes, fingerprint: info.fingerprint };
+  const notes = path.join(pull, "calls", "week-1", "notes.txt");
+  const original = fs.readFileSync(notes);
+  fs.writeFileSync(notes, "SYNTHETIC call notes\n");
+  assert.equal(fs.statSync(notes).size, original.length);
+  await assert.rejects(cap.invoke("pack", { path: "~/Downloads/Pull", expect }), /changed since it was approved \(its contents differ\)/);
+  // A same-size file under another name in place of the approved one.
+  fs.writeFileSync(notes, original);
+  fs.renameSync(notes, path.join(pull, "calls", "week-1", "notez.txt"));
+  await assert.rejects(cap.invoke("pack", { path: "~/Downloads/Pull", expect }), /its contents differ/);
+  fs.renameSync(path.join(pull, "calls", "week-1", "notez.txt"), notes);
+  // A single file edited at the same length.
+  const summary = path.join(pull, "summary.md");
+  const fileInfo = await cap.invoke("inspect", { path: "~/Downloads/Pull/summary.md" });
+  fs.writeFileSync(summary, "# SYNTHETIC pull summary\n");
+  assert.equal(fs.statSync(summary).size, fileInfo.bytes);
+  await assert.rejects(cap.invoke("pack", { path: "~/Downloads/Pull/summary.md", expect: { files: 1, bytes: fileInfo.bytes, fingerprint: fileInfo.fingerprint } }), /its contents differ/);
+  assert.deepEqual(fs.readdirSync(outbox), [], "a refused pack leaves nothing in the outbox");
+  // Back as approved: packs.
+  fs.writeFileSync(summary, "# Synthetic pull summary\n");
+  const ok = await cap.invoke("pack", { path: "~/Downloads/Pull", expect });
+  assert.equal(ok.files, 3);
+});
+
+// Codex review 4764806709: _deliverOwnerMessage redirected an ordinary owner
+// send from a dead, failed-over chat to its replacement, possibly on another
+// Paseo host: files the owner approved for one chat landed in another.
+test("a handoff whose approved chat failed over is refused, never redirected to the replacement", async (t) => {
+  const { home } = fixtureHome(t);
+  const oldKey = "paseo:hostA.website";
+  const newKey = "paseo:hostB.website-continued";
+  const threads = [
+    { key: oldKey, kind: "paseo", id: "website", title: "Website (fixture)", agentStatus: "closed", meta: { serverId: "hostA" }, prRefs: [] },
+    { key: newKey, kind: "paseo", id: "website-continued", title: "Website continued (fixture)", agentStatus: "idle", meta: { serverId: "hostB" }, prRefs: [] }
+  ];
+  const { supervisor, tools, delivered } = handoffRig(t, { home, threads });
+  const context = { sessionId: "chat:fo", __owner: { nodeId: "node-mbp" } };
+  const asked = await tools.invoke("fleet_handoff_local_files", { key: oldKey, path: "~/Downloads/Pull" }, context);
+  const pending = tools.pendingActions.get(asked.result.actionId);
+  // The failover lands while the approval is pending.
+  supervisor.store.recordProviderFailover(oldKey, { newKey, failureSig: "fixture" });
+  const done = await tools.invoke(pending.toolName, pending.args, { ...context, __confirmed: true, __confirmationActionId: asked.result.actionId });
+  assert.equal(done.ok, false);
+  assert.match(done.error, /Not handed off \(blocked\): the approved chat was replaced by paseo:hostB\.website-continued/);
+  assert.equal(delivered.length, 0, "nothing reaches the replacement chat or its host");
+
+  // Held behind a busy turn, then failed over before the queue drains: dropped, not redirected.
+  supervisor.knownThreads.set(oldKey, { ...threads[0], agentStatus: "running" });
+  supervisor.store.state.providerFailovers = {};
+  const blob = supervisor.handoffBlobs.putBytes(Buffer.from("synthetic archive"), { name: "Pull.tar" });
+  const held = await supervisor.sendOwnerMessage(oldKey, "handoff note", { files: [{ id: blob.id, name: "Pull.tar" }], exactThread: true });
+  assert.equal(held.delivery.status, "queued", JSON.stringify(held.delivery));
+  supervisor.knownThreads.set(oldKey, { ...threads[0], agentStatus: "closed" });
+  supervisor.store.recordProviderFailover(oldKey, { newKey, failureSig: "fixture-2" });
+  const drained = await supervisor.drainQueuedOwnerMessages();
+  assert.deepEqual(drained.map((r) => [r.status, r.threadKey]), [["dropped-replaced", oldKey]]);
+  assert.equal(delivered.length, 0);
+  assert.equal(supervisor.store.queuedOwnerMessages().length, 0);
+});
+
+// Codex review 4764806723: two approved handoffs of the same unchanged folder
+// shared one content-addressed outbox file, so the first one's discard broke
+// the second mid-transfer.
+test("two handoffs of the same folder each keep their own packed copy until they finish", async (t) => {
+  const { home } = fixtureHome(t);
+  const { tools, delivered, mbp, runtime } = handoffRig(t, { home, keys: ["paseo:host.website", "paseo:host.docs"] });
+  const context = { sessionId: "chat:two", __owner: { nodeId: "node-mbp" } };
+  const cards = [];
+  for (const key of ["paseo:host.website", "paseo:host.docs"]) {
+    const asked = await tools.invoke("fleet_handoff_local_files", { key, path: "~/Downloads/Pull" }, context);
+    cards.push(tools.pendingActions.get(asked.result.actionId));
+  }
+  // The handoff that packs first then waits until the other one has packed,
+  // uploaded, sent and discarded, and only then reads its own archive.
+  const real = runtime.nodeCapabilities.dispatch;
+  let discarded;
+  const otherDone = new Promise((resolve) => { discarded = resolve; });
+  let packs = 0;
+  runtime.nodeCapabilities.dispatch = async (nodeId, capability, operation, payload) => {
+    const out = await real(nodeId, capability, operation, payload);
+    if (operation === "pack" && ++packs === 1) await otherDone;
+    if (operation === "discard") discarded();
+    return out;
+  };
+  const results = await Promise.all(cards.map((card) => tools.invoke(card.toolName, card.args, { ...context, __confirmed: true, __confirmationActionId: card.id })));
+  for (const r of results) assert.equal(r.ok, true, r.error);
+  assert.equal(delivered.length, 2);
+  assert.deepEqual(delivered.map((d) => d.thread.key).sort(), ["paseo:host.docs", "paseo:host.website"]);
+  assert.equal(results[0].result.archive.sha256, results[1].result.archive.sha256, "same content, same sha256");
+  // The lifetimes directly: one pack's discard leaves another's copy readable.
+  const info = await mbp.invoke("inspect", { path: "~/Downloads/Pull" });
+  const expect = { files: info.files, bytes: info.bytes, fingerprint: info.fingerprint };
+  const a = await mbp.invoke("pack", { path: "~/Downloads/Pull", expect });
+  const b = await mbp.invoke("pack", { path: "~/Downloads/Pull", expect });
+  assert.notEqual(a.archiveId, b.archiveId);
+  assert.equal(a.sha256, b.sha256);
+  await mbp.invoke("discard", { archiveId: a.archiveId });
+  const chunk = await mbp.invoke("read", { archiveId: b.archiveId, offset: 0 });
+  assert.ok(Buffer.from(chunk.data, "base64").length > 0);
+  await assert.rejects(mbp.invoke("read", { archiveId: a.archiveId, offset: 0 }), /gone/);
 });
