@@ -661,12 +661,22 @@ test("explicit standing responsibilities override shared-project keywords, compl
     });
     assert.equal(picked?.threadKey, "paseo:srv_local.svc_only");
 
-    // Explicitly completing/retiring a standing item via confirm_done removes it from active work.
+    // Explicitly completing/retiring a standing item via confirm_done removes it from active work
+    // AND prevents Tier 2 auto-discovery from reactivating it via its session title.
     await manager.actOnWork(diskSteward.item.id, { op: "confirm_done" });
     const activeOnly = manager.getActiveWork({ includeDone: false });
     assert.equal(activeOnly.items.some((it) => it.id === diskSteward.item.id), false, "retired standing item must leave active work");
     const withDone = manager.getActiveWork({ includeDone: true });
     assert.equal(withDone.items.find((it) => it.id === diskSteward.item.id)?.followThroughState, "done");
+    const retiredRediscovery = manager.findStewardForBlocker({
+      blockerText: "No space left on device during build",
+      excludeThreadKey: "paseo:srv_local.worker_1",
+      threadsByKey: new Map([
+        ["paseo:srv_local.disk_only", { key: "paseo:srv_local.disk_only", kind: "paseo", title: "Ops: disk cleanup steward", agentStatus: "idle", meta: { isLocalHost: true } }]
+      ]),
+      nowMs
+    });
+    assert.equal(retiredRediscovery, null, "retired standing steward must not be reactivated by Tier 2 discovery");
 
     // Failed steward deliveries must be bounded per tick (max 1 attempt with maxSendsPerTick: 1,
     // and never retrying the same failed steward across 10 open blockers in one tick).

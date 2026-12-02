@@ -1750,15 +1750,22 @@ export class ActiveWorkManager {
     );
 
     // Track sessions whose saved automation settings disallow autonomous
-    // wakeups, plus sessions owned by ordinary non-standing coding goals, so
-    // Tier 2 discovery can neither hijack feature work nor bypass owner limits.
+    // wakeups, retired standing stewards, and sessions owned by ordinary
+    // non-standing coding goals, so Tier 2 discovery can never hijack feature
+    // work, bypass owner limits, or reactivate a retired responsibility.
     const restrictedThreadKeys = new Set();
+    const retiredStandingThreadKeys = new Set();
     const activeGoalThreadKeys = new Set();
     for (const item of this.state.items) {
-      if (!item || item.archivedAt) continue;
+      if (!item) continue;
       const tk = item.owner?.threadKey ?? null;
       if (!tk) continue;
       const isStanding = item.kind === "standing" || (Array.isArray(item.responsibilities) && item.responsibilities.length > 0);
+      if (isStanding && (item.state === "done" || Boolean(item.archivedAt))) {
+        retiredStandingThreadKeys.add(tk);
+        continue;
+      }
+      if (item.archivedAt) continue;
       if (item.state === "paused" || isItemSnoozed(item) || item.permittedNudges === "none") {
         restrictedThreadKeys.add(tk);
       } else if (isStanding && item.permittedNudges !== "resume_owner") {
@@ -1825,7 +1832,7 @@ export class ActiveWorkManager {
         if (!thread || !thread.key || thread.key === excludeThreadKey) continue;
         if (thread.kind !== "paseo" || thread.watchOnly || thread.excluded) continue;
         if (thread.meta?.isLocalHost === false) continue;
-        if (restrictedThreadKeys.has(thread.key) || activeGoalThreadKeys.has(thread.key)) continue;
+        if (restrictedThreadKeys.has(thread.key) || retiredStandingThreadKeys.has(thread.key) || activeGoalThreadKeys.has(thread.key)) continue;
         if ((Array.isArray(thread.prRefs) && thread.prRefs.length > 0) || thread.pr) continue;
         const branch = String(thread.branch ?? "").trim();
         if (branch && /^(?:feat(?:ure)?|fix|bugfix|hotfix|refactor|pr|chore)\//i.test(branch)) continue;
