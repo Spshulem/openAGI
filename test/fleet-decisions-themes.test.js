@@ -512,6 +512,19 @@ test("hierarchy, Paseo label sync, and manager goal dispatch unify multi-host pr
   assert.equal(previewExisting.matchedSession.key, "paseo:mac-laptop.seo-sleep-1");
   assert.equal(previewExisting.matchedSession.decisionProbability, 0.91);
   assert.equal(sentToExisting.length, 0, "preview mode never mutates");
+  // The Decisions goal match is Supervisor model spend like the keep-alive gate.
+  assert.ok(supervisor.usage.summary().today.models["decisions:goal-match"]?.calls >= 1, "goal matching is metered");
+  // With OpenAGI's model budget spent, matching is lexical only: no Decisions request.
+  const goalMatchCalls = supervisor.usage.summary().today.models["decisions:goal-match"].calls;
+  supervisor.deps.modelBudget = () => ({ exceeded: true, spentUsd: 5, effectiveLimitUsd: 5 });
+  const pausedPreview = await supervisor.dispatchGoal({
+    project: "AI-SEO",
+    goal: "Go work on this Steve strictly citation thing and add phase 2 validation",
+    mode: "preview"
+  });
+  assert.equal(supervisor.usage.summary().today.models["decisions:goal-match"].calls, goalMatchCalls, "no request while the budget is spent");
+  assert.equal(pausedPreview.matchedSession?.decisionProbability ?? null, null, "no Decisions probability");
+  delete supervisor.deps.modelBudget;
 
   const executedExisting = await supervisor.dispatchGoal({
     project: "AI-SEO",

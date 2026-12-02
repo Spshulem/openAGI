@@ -58,6 +58,9 @@ function harness(t) {
   const sent = [];
   const supervisor = {
     dataDir,
+    // The fixture's clock: the catch-up's 24 h first look is read from it,
+    // not from the wall clock (the fixture's times are fixed).
+    now: () => NOW,
     getState: () => ({ ...state, questions: state.questions, cards: state.cards }),
     async getActiveWork() { return { items: state.activeWork }; },
     async actCard(cardId, input) {
@@ -329,10 +332,9 @@ test("more outcomes and actions than one look shows are paged, never skipped", (
 });
 
 test("a catch-up taken while Active Work cannot be read keeps the outcome cursor", async (t) => {
+  // The harness pins the route's clock to the fixture's NOW (supervisor.now),
+  // so aw_done stays inside the 24 h first look on any calendar date.
   const h = harness(t);
-  // Keep aw_done inside the live 24h catch-up horizon regardless of calendar date
-  // (fixture()'s NOW is fixed at 2026-11-29T20:00Z, while the route uses Date.now()).
-  h.state.activeWork[0].verifiedAt = new Date(Date.now() - 60_000).toISOString();
   h.supervisor.getActiveWork = async () => { throw new Error("fleet computer unreachable"); };
   const offline = await h.call("GET", "/fleet/api/catch-up");
   assert.equal(offline.body.outcomesUnavailable, true);

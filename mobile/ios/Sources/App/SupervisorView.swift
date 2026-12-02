@@ -1200,7 +1200,8 @@ struct SupervisorView: View {
                     Text(warning)
                         .font(Theme.Typography.caption)
                         .foregroundStyle(Theme.alert)
-                        .lineLimit(2)
+                        .lineLimit(6)
+                        .accessibilityIdentifier("supervisor-freshness-warning")
                         .padding(.horizontal, Theme.gutter)
                         .padding(.top, 6)
                 }

@@ -27,12 +27,12 @@ import { createNotifier, isQuietHour, resolveQuietTimeZone } from "./notify.js";
 import { buildContextRequestMessage, classifyAsk, decisionContextFromQuestion, groupItemName, renderDecisionContext, shouldHoldForContext, stripInternalIds } from "./decision-context.js";
 import { BUNDLED_PLAYBOOKS_DIR, loadOwnerNotes, loadPlaybooks, renderTemplate, userPlaybooksDir } from "./playbooks.js";
 import { agentAskKey, asksToMergePr, chooseRoute, decideInfra, decideThread, dedupeDecisions, infraHealth, ownerLabel, repeatsLastSend } from "./policy.js";
-import { createReviewRunner, reviewContext, reviewFingerprint, reviewQuestions } from "./review.js";
+import { REVIEW_MAX_QUESTIONS, createReviewRunner, questionPrRefs, reviewContext, reviewFingerprint, reviewQuestions } from "./review.js";
 import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
-import { buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, needsOwnerDecision, noticeHoldScope } from "./cards.js";
+import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, needsOwnerDecision, noticeHoldScope } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { throttleFor } from "./github-throttle.js";
@@ -42,6 +42,9 @@ import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, s
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
 import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
+import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEvidence } from "./freshness.js";
+import { UsageMeter } from "./usage-meter.js";
+import { mergeCardBlocked, reconcileTerminalRead, terminalPrView } from "./terminal-prs.js";
 import { buildBugDispatchMessage, collectArchiveThreads, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
@@ -999,6 +1002,12 @@ export class FleetSupervisor {
     this.branchLookups = new Map();
     // ref -> last MERGED or CLOSED read, for ticks GitHub cannot answer.
     this.settledPrs = new Map();
+    // ref -> the last read GitHub answered (any state), for fingerprints
+    // only: an unread PR is unchanged evidence (reviewOpenQuestions).
+    this.lastPrReads = new Map();
+    // ref -> when GitHub last answered for it; refs this scan left unread.
+    this.prReadAt = new Map();
+    this.unreadPrRefs = new Set();
     // Refs GitHub reported MERGED: final, so never read again as candidates.
     this.mergedPrs = new Set();
     // Conductor thread key -> the PR the last scan that read GitHub picked.
@@ -1091,7 +1100,10 @@ export class FleetSupervisor {
       const executor = this.deps.executor ?? createExecutor({
         config: this.config, run: this.deps.run, store: this.store, readLivePeers: this.deps.readLivePeers ?? claude.readLivePeers,
         refreshThread: (thread) => this.refreshThread(thread),
-        ui: this.uiDriver, knownThreads: () => [...this.lastThreads.values()]
+        ui: this.uiDriver, knownThreads: () => [...this.lastThreads.values()],
+        // A relay delivery's own model request is metered (never paused: it
+        // carries a message that was already decided).
+        onModelCall: ({ stage, ok, model }) => this.usage.model(stage, { calls: 1, items: 1, ok, model })
       });
       // An app send that waited only on the owner's presence arms the idle
       // watcher (idleCheck), from its latest block; everything else is the
@@ -1196,9 +1208,172 @@ export class FleetSupervisor {
       config: this.config,
       env: this.deps.env ?? {},
       fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl ?? globalThis.fetch,
-      now: () => this.now()
+      now: () => this.now(),
+      meter: (record) => this.usage.model("decisions:keep-alive", record)
     });
     return this._decisionsGate;
+  }
+
+  // Per-source freshness (freshness.js) and the usage meter (usage-meter.js),
+  // both kept in the fleet store so a restart keeps "last good check".
+  get sourceHealth() {
+    this._sourceHealth ??= new SourceHealth({ state: this.store.sourceHealthState(), now: () => this.now() });
+    return this._sourceHealth;
+  }
+
+  get usage() {
+    if (!this._usage) {
+      this._usage = new UsageMeter({ state: this.store.usageState(), now: () => this.now(), save: () => this.store.saveSoon() });
+      const throttle = this.githubThrottle;
+      if (throttle && !throttle.meter) throttle.meter = (record) => this._usage.api("github", record);
+    }
+    return this._usage;
+  }
+
+  // OpenAGI's own daily model budget (runtime BudgetGuard). Spent: the
+  // Supervisor's model-backed stages pause until it resets; deterministic
+  // reconciliation keeps running. Returns null, or { detail, nextRetryAt }.
+  modelBudgetPause() {
+    let status;
+    try { status = this.deps.modelBudget ? this.deps.modelBudget() : this.runtime?.budget?.status?.(); } catch { return null; }
+    if (!status?.exceeded) return null;
+    return {
+      detail: `$${Number(status.spentUsd ?? 0).toFixed(2)} of $${Number(status.effectiveLimitUsd ?? status.dailyUsdLimit ?? 0).toFixed(2)} today`,
+      nextRetryAt: status.resetsAt ?? this.budgetResetAt()
+    };
+  }
+
+  // When the budget's day ends, in its own time zone (15-minute steps).
+  budgetResetAt() {
+    const budget = this.runtime?.budget;
+    if (typeof budget?.dayKeyFor !== "function") return null;
+    const now = this.now();
+    const today = budget.dayKeyFor(new Date(now));
+    for (let step = 1; step <= 26 * 4; step += 1) {
+      const at = now + step * 15 * MIN;
+      if (budget.dayKeyFor(new Date(at)) !== today) return new Date(at).toISOString();
+    }
+    return null;
+  }
+
+  // The models row of freshness: paused for the budget, an error while the
+  // review keeps failing, live otherwise.
+  // fromRead (a state read between scans): only a budget pause starting or
+  // ending is applied, so a read never refreshes "last good check".
+  noteModelHealth({ fromRead = false } = {}) {
+    const anyModel = Boolean(this.config.review?.enabled || this.decisionsGate?.enabled || this.nudgeJudge?.enabled);
+    if (!anyModel) { this.sourceHealth.forget("models"); return; }
+    const pause = this.modelBudgetPause();
+    if (pause) { this.sourceHealth.paused("models", FRESHNESS_REASONS.MODEL_BUDGET, pause); return; }
+    if (fromRead) {
+      const entry = this.store.sourceHealthState().models;
+      if (entry?.reason === FRESHNESS_REASONS.MODEL_BUDGET) this.sourceHealth.ok("models");
+      return;
+    }
+    const failedAt = this.lastReview?.failedAt ?? null;
+    if (failedAt && this.now() - failedAt < REVIEW_RETRY_MS) {
+      this.sourceHealth.error("models", { detail: `question review failed: ${this.lastReview.error ?? "unknown"}`, nextRetryAt: new Date(failedAt + REVIEW_RETRY_MS).toISOString() });
+      return;
+    }
+    this.sourceHealth.ok("models");
+  }
+
+  settleMergedMergeCards() {
+    const ledger = this.store.terminalPrs();
+    for (const question of this.store.openQuestions()) {
+      const entry = mergeCardBlocked(ledger, { ...question, mergeAsk: question.mergeAsk === true });
+      if (!entry) continue;
+      // The same wording as settledAsk ("#7 merged").
+      const number = parsePrRef(question.prRef)?.number;
+      this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} merged`);
+      this.resolveOutreach(question, "resolved", "dismissed");
+    }
+  }
+
+  // lastPrReads, compact, kept in the store across restarts (bounded).
+  loadLastPrReads() {
+    if (this._lastPrReadsLoaded) return;
+    this._lastPrReadsLoaded = true;
+    for (const [ref, pr] of Object.entries(this.store.lastPrReadsState())) {
+      if (ref && pr && typeof pr === "object" && !this.lastPrReads.has(ref)) this.lastPrReads.set(ref, pr);
+      // When GitHub last answered for this PR, so its card's "as of" time
+      // is its own after a restart.
+      const readAt = Date.parse(pr?.readAt ?? "");
+      if (ref && Number.isFinite(readAt) && !this.prReadAt.has(ref)) this.prReadAt.set(ref, readAt);
+    }
+  }
+
+  persistLastPrReads() {
+    // Every field the review fingerprint reads (review.js prView, less
+    // updatedAt), so a restart is not a change.
+    const compact = (pr) => ({
+      ref: pr.ref ?? null, number: pr.number ?? null, state: pr.state ?? null, ci: { state: pr.ci?.state ?? null }, mergeState: pr.mergeState ?? null,
+      headOid: pr.headOid ?? null, headRef: pr.headRef ?? null, reviewDecision: pr.reviewDecision ?? null, isDraft: pr.isDraft === true, mergeable: pr.mergeable ?? null,
+      title: typeof pr.title === "string" ? pr.title.slice(0, 200) : null,
+      ...(pr.bodySummary ? { bodySummary: String(pr.bodySummary).slice(0, 1000) } : {}),
+      ...(Number.isFinite(pr.additions) ? { additions: pr.additions } : {}),
+      ...(Number.isFinite(pr.deletions) ? { deletions: pr.deletions } : {}),
+      ...(Number.isFinite(pr.changedFiles) ? { changedFiles: pr.changedFiles } : {}),
+      createdAt: pr.createdAt ?? null, mergedAt: pr.mergedAt ?? null, closedAt: pr.closedAt ?? null
+    });
+    const readAtOf = (ref) => (Number.isFinite(this.prReadAt.get(ref)) ? { readAt: new Date(this.prReadAt.get(ref)).toISOString() } : {});
+    const entries = [...this.lastPrReads].slice(-400).map(([ref, pr]) => [ref, { ...compact(pr), ...readAtOf(ref) }]);
+    this.store.setLastPrReads(Object.fromEntries(entries));
+  }
+
+  // A verified terminal PR outcome from any path: the scan's poll, an
+  // owner's merge (live action), or a pushed event. Persisted at once.
+  // A merge's own answer as a ledger record. GitHub's mergedAt when it gave
+  // one; else, for a merge that happened just now, the observed time marked
+  // inferred (a later poll replaces it); an older merge GitHub gave no time
+  // for ("already merged") keeps none: never an invented event time.
+  mergeOutcomeRecord(outcome, headOid = null) {
+    const reported = Number.isFinite(Date.parse(outcome?.mergedAt ?? "")) ? outcome.mergedAt : null;
+    const justNow = outcome?.status === "merged";
+    return {
+      state: "MERGED",
+      mergedAt: reported ?? (justNow ? new Date(this.now()).toISOString() : null),
+      ...(!reported && justNow ? { mergedAtInferred: true } : {}),
+      headOid
+    };
+  }
+
+  // Each provider request the review runner started (lastAttempts: a
+  // fallback is two), as its own call; a runner without that report counts
+  // as one call under its model.
+  meterReviewAttempts(items, ok) {
+    const runner = this.reviewRunner;
+    const attempts = Array.isArray(runner?.lastAttempts) && runner.lastAttempts.length ? runner.lastAttempts : null;
+    if (!attempts) {
+      this.usage.model("review", { calls: 1, items, ok, model: runner?.lastRun?.model ?? runner?.model ?? null });
+      return;
+    }
+    for (const attempt of attempts) this.usage.model("review", { calls: 1, items, ok: attempt.ok === true, model: attempt.model ?? null });
+  }
+
+  // The model customer-issue routing may ask (deps.routeModel), metered:
+  // a routing call is Supervisor model spend too. Null without one.
+  customerIssueRunModel() {
+    if (typeof this.deps.routeModel !== "function") return null;
+    // OpenAGI's model budget is spent: routing ranks without a model.
+    if (this.modelBudgetPause()) { this.usage.model("route", { skipped: "budget" }); return null; }
+    return async (prompt) => {
+      try { return await this.deps.routeModel(prompt); }
+      finally { this.usage.model("route", { calls: 1, items: 1 }); }
+    };
+  }
+
+  recordPrOutcome(ref, outcome, { via = "event" } = {}) {
+    const entry = this.store.recordTerminalPr(ref, { ...outcome, via });
+    // Stands in for a read only with a known time (see withSettledPrs).
+    // A cached terminal read is squared with the folded entry first, so a
+    // newer outcome (a merge after a cached close) replaces it.
+    if (entry && (entry.mergedAt || entry.closedAt)) {
+      const cached = this.settledPrs.get(ref) ?? null;
+      const view = cached && SETTLED_PR_STATES.has(cached.state) ? reconcileTerminalRead(ref, entry, cached) : terminalPrView(ref, entry, cached);
+      this.settledPrs.set(ref, view);
+    }
+    return entry;
   }
 
   // runModel for the review; tests inject a fake one.
@@ -1326,6 +1501,8 @@ export class FleetSupervisor {
     this.idleTimer = null;
     this.queuedOwnerTimer = null;
     this._storage?.stop();
+    // Usage recorded since the last scan (an owner's preview, a routing call).
+    try { this._usage?.flush(); } catch { /* best effort */ }
   }
 
   // App sends that waited only because the owner was at the Mac go out soon
@@ -1539,13 +1716,55 @@ export class FleetSupervisor {
         baseState.snapshot = { ...baseState.snapshot, counts: { ...baseState.snapshot.counts, needsYou: baseState.questions.filter((question) => question.needsYou !== false).length } };
       }
     }, null);
+    // How current each source is; a merge card whose PR evidence is not
+    // live says when it was last verified instead of "ready" (freshness.js).
+    try { this.loadLastPrReads(); } catch { /* an unknown read time reads "not rechecked" */ }
+    const freshness = part("freshness", () => {
+      if (this.config.enabled) this.noteModelHealth({ fromRead: true });
+      return buildFreshness(store.sourceHealthState(), { now: this.now(), lastTickAt: lastTickIso, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled) });
+    }, null);
+    // Per card: GitHub paused for everyone, or this card's own PR left
+    // unread by a partial read. asOf is that PR's own last read.
+    const evidence = freshness ? prEvidence(freshness) : null;
+    if (Array.isArray(deck?.cards)) {
+      const github = freshness?.sources?.find((s) => s.id === "github") ?? null;
+      let marked = false;
+      deck.cards = deck.cards.map((card) => {
+        const unread = card?.prRef && this.unreadPrRefs.has(card.prRef);
+        const readAt = card?.prRef ? this.prReadAt.get(card.prRef) : null;
+        // After a partial read (the row's status "error"), a PR GitHub
+        // answered at that last good check is current. Paused, offline or
+        // stale (no scan since) marks every PR card.
+        // Only while that read is itself fresh and the scan is not stale.
+        const readStillFresh = Number.isFinite(readAt) && this.now() - readAt <= (freshness?.staleAfterMs ?? 0) && freshness?.status !== "stale";
+        const readAtLastGood = github?.status === "error" && readStillFresh && readAt >= (Date.parse(github?.lastSuccessAt ?? "") || Infinity);
+        if (!unread && (!evidence || readAtLastGood)) return card;
+        const own = {
+          ...(evidence ?? { live: false, source: "github", status: "error", reason: FRESHNESS_REASONS.SOURCE_ERROR, nextRetryAt: github?.nextRetryAt ?? null, line: github?.detail ?? null }),
+          // Its own last read; unknown is unknown ("Ready (not rechecked)"),
+          // never another PR's newer check.
+          asOf: Number.isFinite(readAt) ? new Date(readAt).toISOString() : null
+        };
+        const next = markCardEvidence(card, own);
+        if (next !== card) marked = true;
+        return next;
+      });
+      // The catch-up line counts only PRs ready now (cards.js).
+      if (marked) deck.catchUpSummary = buildCatchUpSummary(summaryCards(deck.cards), deck.activeSummary ?? null);
+    }
+    const usage = part("usage", () => this.usage.summary(), null);
     const watchdog = part("watchdog", () => this.buildWatchdogSummary(snapshot), null);
     const precedentsSummary = part("precedents", () => ({
       total: this.precedentMemory.list().length,
       recentApplications: this.precedentMemory.applications(5)
     }), null);
     const handoffs = part("handoffs", () => this.handoffs.summary(), []);
-    return { ...baseState, ...deck, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, handoffs,
+    // Recent verified merges, so the main's mirror can hold them too.
+    const terminalPrs = part("terminal-prs", () => Object.fromEntries(Object.entries(store.terminalPrs())
+      .filter(([, entry]) => entry?.state === "MERGED")
+      .sort(([, a], [, b]) => String(b.verifiedAt).localeCompare(String(a.verifiedAt)))
+      .slice(0, 100)), {});
+    return { ...baseState, ...deck, freshness, usage, terminalPrs, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, handoffs,
       ...(degraded.length ? { degraded: degraded.slice(0, 20) } : {}) };
   }
 
@@ -2005,8 +2224,31 @@ export class FleetSupervisor {
       respondSuggestion: (id, choice, options) => this.respondSuggestion(id, choice, options),
       // Behind an OPENAGI_FLEET_NODE main no coding node is reachable from here: ask instead.
       canAutoFix: () => Boolean(this.selfFixHub.nodeId && this.runtime?.nodeCapabilities?.dispatch),
-      models: this.deps.diagnoseModels ?? createDiagnoseModels({ config: this.config, run: this.deps.runCommand, now: () => this.now() }) });
+      models: this.meteredDiagnoseModels(this.deps.diagnoseModels ?? createDiagnoseModels({ config: this.config, run: this.deps.runCommand, now: () => this.now() })) });
     return this._suggestionManager;
+  }
+
+  // The diagnosis models (explain, duplicate) as Supervisor model spend:
+  // every request metered, a failed one too; none while OpenAGI's budget
+  // is spent (the request is refused before it goes out).
+  meteredDiagnoseModels(models) {
+    const labels = { explain: "gpt-6.1-sol", duplicate: "gpt-6-luna" };
+    const wrap = (name, fn) => (typeof fn !== "function" ? fn : async (...args) => {
+      const stage = `diagnose:${name}`;
+      if (this.modelBudgetPause()) {
+        this.usage.model(stage, { skipped: "budget" });
+        throw new Error("OpenAGI's model budget is spent; diagnosis waits until it resets.");
+      }
+      let ok = false;
+      try {
+        const result = await fn(...args);
+        ok = true;
+        return result;
+      } finally {
+        this.usage.model(stage, { calls: 1, items: 1, ok, model: labels[name] ?? null });
+      }
+    });
+    return { ...models, explain: wrap("explain", models?.explain), duplicate: wrap("duplicate", models?.duplicate) };
   }
 
   async respondSuggestion(id, choice, options) {
@@ -2029,7 +2271,12 @@ export class FleetSupervisor {
       this.store.saveDiagnosis({ hourlyAt: new Date(now).toISOString(), cheap: report });
       this.store.rotateActions();
     }
-    if (due.daily) {
+    // The daily pass calls models: while OpenAGI's budget is spent it is not
+    // marked done, so it runs once the budget resets.
+    if (due.daily && this.modelBudgetPause()) {
+      this.usage.model("diagnose:explain", { skipped: "budget" });
+      if (due.hourly && this.forceMode !== "observe") await this.suggestionManager.refresh();
+    } else if (due.daily) {
       // Mark before the call: model outages never turn into a call every tick.
       this.store.saveDiagnosis({ dailyDay: localDay(now) });
       const report = await this.diagnose({ window: "7d", completeDay: true });
@@ -3951,7 +4198,20 @@ export class FleetSupervisor {
     // dedupe/cooldown ONLY after conversation persistence succeeds.
     let agentReviewed = false;
     let deliveredLocal = false;
-    if (proactive && !remoteRequired && typeof this.runtime?.hubProactiveGuard?.evaluate === "function") {
+    // OpenAGI's model budget is spent: a proactive update that would be
+    // reviewed by a model (hub guard or local review) waits until it resets.
+    const reviewedByModel = proactive && ((!remoteRequired && typeof this.runtime?.hubProactiveGuard?.evaluate === "function")
+      || !remoteRequired || typeof this.deps.judgeProactiveUpdate === "function");
+    // A follow-through verification notice is not deferred: its watch is
+    // already closed, so it is sent unreviewed (as when the provider refuses
+    // for budget), never dropped.
+    const budgetPaused = reviewedByModel && Boolean(this.modelBudgetPause());
+    const sendUnreviewed = budgetPaused && metadata?.kind === "follow_through_verification";
+    if (budgetPaused) {
+      this.usage.model("proactive", { skipped: "budget" });
+      if (!sendUnreviewed) return { posted: false, deferred: true, reason: "model_budget" };
+    }
+    if (!sendUnreviewed && proactive && !remoteRequired && typeof this.runtime?.hubProactiveGuard?.evaluate === "function") {
       const verdict = await this.runtime.hubProactiveGuard.evaluate({
         text: cleanContent,
         kind: metadata?.kind ?? "proactive_supervisor_delta",
@@ -3970,6 +4230,8 @@ export class FleetSupervisor {
         }
       });
       agentReviewed = verdict.agentReviewed === true;
+      // A request that went out is spend, whatever verdict (if any) came back.
+      if (verdict.modelCalled === true || (verdict.modelCalled === undefined && agentReviewed)) this.usage.model("proactive", { calls: 1, items: 1, ok: agentReviewed, model: this.runtime?.agentHost?.modelProvider?.model ?? null });
       if (!verdict.send) {
         const isDeferred = Boolean(verdict.deferred === true || verdict.reason === "hub_cooldown" || verdict.reason === "persist_failed");
         if (dedupeKey && !isDeferred) this.store.recordSupervisorChatNotice(dedupeKey, `suppressed: ${verdict.reason}`);
@@ -3984,7 +4246,7 @@ export class FleetSupervisor {
       if (dedupeKey) this.store.recordSupervisorChatNotice(dedupeKey, cleanContent);
       this.store.recordProactiveChatAt(nowMs);
       return { posted: true, deliveredRemote: false, deliveredLocal, remoteRequired: false, messageId: stableMsgId };
-    } else if (proactive && (!remoteRequired || typeof this.deps.judgeProactiveUpdate === "function")) {
+    } else if (!sendUnreviewed && proactive && (!remoteRequired || typeof this.deps.judgeProactiveUpdate === "function")) {
       const recentMessages = sessionStore?.getSession?.("devices:supervisor:main")?.messages ?? [];
       const verdict = await reviewProactiveUpdateWithAgent({
         candidateText: cleanContent,
@@ -3996,6 +4258,8 @@ export class FleetSupervisor {
         judgeFn: this.deps.judgeProactiveUpdate ?? null
       });
       agentReviewed = verdict.agentReviewed === true;
+      // A request that went out is spend, whatever verdict (if any) came back.
+      if (verdict.modelCalled === true || (verdict.modelCalled === undefined && agentReviewed)) this.usage.model("proactive", { calls: 1, items: 1, ok: agentReviewed, model: this.runtime?.agentHost?.modelProvider?.model ?? null });
       if (!verdict.send) {
         const isDeferred = verdict.deferred === true;
         if (dedupeKey && !isDeferred) this.store.recordSupervisorChatNotice(dedupeKey, `suppressed: ${verdict.reason}`);
@@ -4656,7 +4920,7 @@ export class FleetSupervisor {
     // thread is not an orphan either.
     const nowMs = this.now();
     const heldIds = new Set([...this.awaitingReview, ...openQuestions.filter((q) => isQuestionSnoozed(q, nowMs)).map((q) => q.id)]);
-    return buildCanonicalPortfolio({
+    const portfolio = buildCanonicalPortfolio({
       snapshot: mergedSnapshot,
       openQuestions,
       allQuestions,
@@ -4669,6 +4933,12 @@ export class FleetSupervisor {
       projectFilter: options.project ?? null,
       limit: options.limit ?? 60
     });
+    // The same freshness the state shows: a portfolio read from old
+    // evidence says so (no model or API call; cached state only).
+    try {
+      portfolio.freshness = buildFreshness(this.store.sourceHealthState(), { now: this.now(), lastTickAt: this.lastTickAt ?? snap?.at ?? null, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled) });
+    } catch { portfolio.freshness = null; }
+    return portfolio;
   }
 
   async reconcileOrphanedDecisions({ notify = false, now = this.now() } = {}) {
@@ -5362,14 +5632,17 @@ export class FleetSupervisor {
     }
 
     const decisionsCfg = this.config?.decisions ?? {};
-    if (candidatesForDecisions.length > 0 && decisionsCfg.enabled && decisionsCfg.apiKey) {
+    const relevancePaused = candidatesForDecisions.length > 0 && Boolean(this.modelBudgetPause());
+    if (relevancePaused) this.usage.model("decisions:relevance", { skipped: "budget", skippedItems: candidatesForDecisions.length });
+    if (candidatesForDecisions.length > 0 && decisionsCfg.enabled && decisionsCfg.apiKey && !relevancePaused) {
       const evalRes = await evaluateQuestionsRelevanceWithDecisions({
         items: candidatesForDecisions,
         apiKey: decisionsCfg.apiKey,
         url: decisionsCfg.url || DEFAULT_DECISIONS_URL,
         model: decisionsCfg.model || DEFAULT_DECISIONS_MODEL,
         timeoutMs: Math.min(decisionsCfg.timeoutMs || DEFAULT_DECISIONS_TIMEOUT_MS, 5_000),
-        fetchImpl: decisionsFetch ?? this.deps.decisionsFetch ?? this.deps.fetchImpl ?? globalThis.fetch
+        fetchImpl: decisionsFetch ?? this.deps.decisionsFetch ?? this.deps.fetchImpl ?? globalThis.fetch,
+        meter: (record) => this.usage.model("decisions:relevance", record)
       });
       if (evalRes.ok) {
         for (const cand of candidatesForDecisions) {
@@ -5453,7 +5726,7 @@ export class FleetSupervisor {
       text,
       state: this.getState(),
       cachedThreads: mergeThreadsWithArchives(this.lastThreads, archives, { existingOnly: true }),
-      runModel: this.deps.routeModel ?? null
+      runModel: this.customerIssueRunModel()
     });
     if (autoSend === true && routed.action === "auto_dispatch" && routed.primary?.key) {
       const sent = await this.sendOwnerMessage(routed.primary.key, routed.suggestedMessage, { deadlineAt });
@@ -5570,6 +5843,7 @@ export class FleetSupervisor {
       throttle: this.githubThrottle
     });
     const merged = outcome.status === "merged" || outcome.status === "already_merged";
+    if (merged) this.recordPrOutcome(issued.prRef, this.mergeOutcomeRecord(outcome, issued.headSha), { via: "live-action" });
     this.store.updateAction(intent.id, {
       status: merged ? "done" : "blocked",
       reason: outcome.detail,
@@ -5776,6 +6050,8 @@ export class FleetSupervisor {
 
       const playbookPrefix = cardActorBy === "owner" ? "owner" : "client";
       if (mergeOutcome.status === "merged" || mergeOutcome.status === "already_merged") {
+        // GitHub's own answer to this merge: a later read cannot undo it.
+        this.recordPrOutcome(mergeOutcome.prRef ?? prRef, this.mergeOutcomeRecord(mergeOutcome, mergeOutcome.headRefOid ?? mergeOutcome.headSha ?? null), { via: "live-action" });
         const markOption = (question.options ?? []).find((opt) => /^(?:merged|yes|done)$/i.test(opt)) ?? null;
         if (markOption) {
           this.store.answerQuestion(question.id, markOption);
@@ -6212,6 +6488,76 @@ export class FleetSupervisor {
     }
   }
 
+  noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes = [], offlineHosts = null, readHosts = null, probes = {}, at }) {
+    const health = this.sourceHealth;
+    const asked = [
+      ...(paseoOnly ? [] : ["codex", "claude", "conductor", "antigravity"]),
+      ...(this.config.paseo?.enabled ? ["paseo"] : []),
+      // As the scan reads them: codex-lb whenever not Paseo-only; BuildBot3
+      // unless it is skipped as well.
+      ...(paseoOnly || this.skip.bb3 ? [] : ["bb3"]),
+      ...(paseoOnly ? [] : ["lb"]),
+      ...(storageOn ? ["storage"] : [])
+    ];
+    // The infra probes catch their own failures and return them: a BB3
+    // probe that did not answer, or a codex-lb that could not be reached,
+    // is a failed read (its last good check stands). An HTTP status
+    // codex-lb did return is an observed state, so the source is live.
+    // "Not configured" leaves the list.
+    const probeFailure = (source) => {
+      const probe = probes?.[source];
+      if (!probe) return null;
+      if (source === "bb3") return probe.reachable === true ? null : (probe.error ?? "BuildBot3 probe did not answer");
+      if (source === "lb") return /^(?:unreachable:|timed out)/.test(String(probe.detail ?? "")) ? probe.detail : null;
+      return null;
+    };
+    // Storage reads the data volume and the SD card; a mounted SD it could
+    // not read keeps its last reading, so storage is not live.
+    const storageFailure = () => (this._storage?.sdUnknown ? "SD card could not be read; its last reading stands" : null);
+    const notConfigured = (source) => (source === "bb3" && probes?.bb3?.error === "not configured")
+      || (source === "lb" && probes?.lb?.healthy === null && probes?.lb?.detail === "not configured");
+    for (const source of asked) {
+      if (notConfigured(source)) { health.forget(source); continue; }
+      const failed = sourceErrors[source] ?? probeFailure(source) ?? (source === "storage" ? storageFailure() : null);
+      if (failed) health.error(source, { detail: failed, nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
+      else health.ok(source, { at });
+    }
+    // A source this configuration no longer reads (storage off, Paseo-only,
+    // GitHub skipped, Paseo off) leaves the list: a deliberate change is
+    // not a stale source.
+    const scanned = new Set(asked);
+    for (const key of health.keys()) {
+      const scanSource = ["codex", "claude", "conductor", "antigravity", "paseo", "bb3", "lb", "storage"].includes(key);
+      if ((scanSource && !scanned.has(key)) || (key === "github" && this.skip.github)
+          || (key.startsWith("paseo-host:") && !this.config.paseo?.enabled)) health.forget(key);
+    }
+    // A Paseo host the scan could not reach: offline, its chats kept as last read.
+    const offline = new Map();
+    for (const prefix of unknownPrefixes) {
+      const id = String(prefix).replace(/^paseo:/, "").replace(/\.$/, "");
+      if (id) offline.set(id, null);
+    }
+    for (const host of Array.isArray(offlineHosts) ? offlineHosts : []) if (host?.serverId && offline.has(host.serverId)) offline.set(host.serverId, host);
+    for (const [id, host] of offline) {
+      const name = host?.label && host.label !== id ? `${host.label} (${id})` : id;
+      health.offline(`paseo-host:${id}`, { detail: `${name}: ${host?.status ? `host status ${host.status}` : "not reachable from this computer"}`, nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
+    }
+    // A host this scan read keeps its last good check, so once it goes
+    // offline its row says how old its chats are. A host neither read nor
+    // offline is no longer configured and leaves the list. The Paseo source
+    // itself failing says nothing about one host.
+    if (!sourceErrors.paseo) {
+      const read = Array.isArray(readHosts) ? readHosts : [];
+      for (const host of read) {
+        if (!host?.serverId || offline.has(host.serverId)) continue;
+        health.ok(`paseo-host:${host.serverId}`, { at, detail: host.label && host.label !== host.serverId ? `${host.label} (${host.serverId})` : host.serverId });
+      }
+      const known = new Set([...offline.keys(), ...read.map((host) => host?.serverId).filter(Boolean)].map((id) => `paseo-host:${id}`));
+      for (const key of health.keys()) if (key.startsWith("paseo-host:") && !known.has(key)) health.forget(key);
+    }
+    this.noteModelHealth();
+  }
+
   async _tick(reason, { deferUi = false } = {}) {
     const started = this.now();
     this.tickCount += 1;
@@ -6232,6 +6578,9 @@ export class FleetSupervisor {
     const config = { ...this.config, mode, selfSessionIds: [...this.config.selfSessionIds, ...this.store.selfSessions()] };
     const sourceErrors = {};
     const previous = this.store.snapshot;
+    let usageBefore = null;
+    try { usageBefore = this.usage.counters(); } catch { /* metering is optional */ }
+    try { this.loadLastPrReads(); } catch { /* an empty cache only costs one review */ }
     const guard = (name, fn, fallback) => withTimeout(Promise.resolve().then(fn), SOURCE_TIMEOUT_MS, name)
       .catch((error) => {
         sourceErrors[name] = clampText(error?.message ?? String(error), 200);
@@ -6263,6 +6612,9 @@ export class FleetSupervisor {
     // Conductor-hosted Codex threads learn which Conductor session shows them.
     const unknownPrefixes = Array.isArray(paseoThreads?.unknownThreadPrefixes) ? paseoThreads.unknownThreadPrefixes : [];
     const isUnknownPrefixKey = (key) => unknownPrefixes.some((prefix) => String(key ?? "").startsWith(prefix));
+    // Each source's freshness, on its own: one that failed or paused never
+    // holds the others back (freshness.js).
+    try { this.noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes, offlineHosts: paseoThreads?.offlineHosts ?? null, readHosts: paseoThreads?.readHosts ?? null, probes: { bb3, lb }, at: started }); } catch { /* never breaks a scan */ }
     const threads = linkUiHosts(mergeThreads({ codex: codexThreads ?? [], claude: claudeThreads ?? [], conductor: conductorThreads ?? [], antigravity: antigravityThreads ?? [], paseo: paseoThreads ?? [] }));
     const threadFacts = new Map(threads.map((thread) => [thread.key, discoveredFacts(thread)]));
     if (config.paseo?.enabled && config.paseo.only) for (const t of threads) if (t.kind !== "paseo") t.excluded = "paseo-migrated";
@@ -6316,6 +6668,13 @@ export class FleetSupervisor {
       ...(this.activeWork.getActiveWork({ limit: 60 })?.items ?? []).map((item) => item?.prRef)
     ];
     const prs = this.withSettledPrs(await this.fetchPrs(inScope, config, run, sourceErrors, unreadPrs, askedPrs), unreadPrs);
+    for (const [ref, pr] of prs) if (ref && pr && !unreadPrs.has(ref)) setBounded(this.lastPrReads, ref, pr);
+    // An open merge card for a PR the ledger has as MERGED is settled, time
+    // known or not (an "already merged" answer may carry none): a merge
+    // question about a merged PR asks nothing.
+    try { this.settleMergedMergeCards(); } catch { /* never breaks a scan */ }
+    this.persistLastPrReads();
+    this.unreadPrRefs = new Set(unreadPrs);
 
     const infra = {
       bb3: bb3 ?? { ...emptyBb3(), error: paseoOnly || this.skip.bb3 ? "skipped" : (sourceErrors.bb3 ?? null) },
@@ -6456,10 +6815,45 @@ export class FleetSupervisor {
     // are idle, before autonomous nudges run.
     try { await this.drainQueuedOwnerMessages({ byKey, started, unknownPrefixes }); } catch { /* never break a tick */ }
     const attempted = await this.act(decisions, { mode, byKey, manager, started, config, items, prs, unreadPrs, unknownKinds, unknownPrefixes, cappedKinds, cardScanned, deferUi, skipReview: reason === "owner-away", storageUnknown, deferred, threadFacts });
+    // The review ran inside act: its outcome (a failure) is known only now.
+    try { this.noteModelHealth(); } catch { /* never breaks a scan */ }
     this.trackInfraBlocked(health, items, blockedKeys, { recovering: infraDecisions, attempted, unknownKinds, unknownPrefixes, mode, now: started, deferred });
 
     const finished = this.now();
     const snapshot = this.buildSnapshot({ reason, started, finished, mode, threads, inScope, items, decisions, infra, sourceErrors, unknownPrefixes, manager, delivery, storage: storageOn ? this.storage.summary() : null, previous });
+    // What this scan spent, and whether it changed anything (usage-meter.js).
+    try {
+      const after = this.usage.counters();
+      const evidence = shortHash(JSON.stringify((snapshot.threads ?? []).map((row) => [row?.key, row?.state, row?.reason, row?.pr?.state ?? null, row?.pr?.ci?.state ?? null, row?.pr?.head ?? row?.pr?.headOid ?? null, row?.lastActivityAt ?? null])));
+      const noop = evidence === this._lastEvidenceDigest && !snapshot.counts?.actions;
+      this._lastEvidenceDigest = evidence;
+      // Provisional here (the snapshot is saved now); finalUsage() at the
+      // end of the scan counts its follow-through, proactive digest and
+      // Active Work pass too, and saves the snapshot again.
+      snapshot.usage = {
+        modelCalls: after.modelCalls - (usageBefore?.modelCalls ?? after.modelCalls),
+        githubPoints: after.githubPoints - (usageBefore?.githubPoints ?? after.githubPoints),
+        githubCalls: after.githubCalls - (usageBefore?.githubCalls ?? after.githubCalls),
+        noop
+      };
+    } catch { /* metering never breaks a scan */ }
+    const finalUsage = () => {
+      try {
+        const end = this.usage.counters();
+        const usage = {
+          modelCalls: end.modelCalls - (usageBefore?.modelCalls ?? end.modelCalls),
+          githubPoints: end.githubPoints - (usageBefore?.githubPoints ?? end.githubPoints),
+          githubCalls: end.githubCalls - (usageBefore?.githubCalls ?? end.githubCalls),
+          noop: snapshot.usage?.noop === true
+        };
+        const changed = JSON.stringify(usage) !== JSON.stringify(snapshot.usage ?? null);
+        snapshot.usage = usage;
+        this.usage.scan({ noop: usage.noop, reason });
+        this.usage.flush();
+        // Saved again only while it is still the stored snapshot.
+        if (changed && store.snapshot?.at === snapshot.at) store.recordSnapshot(snapshot);
+      } catch { /* metering never breaks a scan */ }
+    };
     store.recordSnapshot(snapshot);
     this.lastTickAt = snapshot.at;
     if (this.timer || reason === "interval" || reason === "reconcile" || reason === "manual") {
@@ -6497,6 +6891,7 @@ export class FleetSupervisor {
         store.saveDiagnosis({ error: clampText(redactSecrets(`active-work recheck: ${error?.message}`), 200) });
       }
     }
+    finalUsage();
     return snapshot;
   }
 
@@ -6551,7 +6946,19 @@ export class FleetSupervisor {
           continue;
         }
         if (item.decision.notBefore && Date.parse(item.decision.notBefore) > started) continue;
-        gateCandidates.push(item);
+        // A nudge about a PR GitHub could not answer this scan waits for a
+        // live read: no model call on old PR evidence.
+        if (item.prUnreadable && PR_PLAYBOOKS.has(item.decision.playbook)) {
+          item.decision = judgeWait(item.decision, "PR evidence paused (GitHub unread this scan); no nudge", false);
+          this.usage.model("decisions:keep-alive", { skipped: "evidence-paused" });
+          continue;
+        }
+        gateCandidates.push(item.prUnreadable ? Object.assign(item, { keyPr: this.lastPrReads.get(item.thread.prRefs?.[0]) ?? null }) : item);
+      }
+      if (gateCandidates.length && this.modelBudgetPause()) {
+        for (const item of gateCandidates) item.decision = judgeWait(item.decision, "OpenAGI model budget spent; no nudge until it resets", false);
+        this.usage.model("decisions:keep-alive", { skipped: "budget", skippedItems: gateCandidates.length });
+        gateCandidates.length = 0;
       }
       if (gateCandidates.length > 0) {
         const gateVerdicts = await gate.evaluateBatch(gateCandidates, { started });
@@ -6657,6 +7064,11 @@ export class FleetSupervisor {
       for (const { item } of due) item.decision = judgeWait(item.decision, `judge unavailable: ${this.judgeError ?? "paused"}`);
       return;
     }
+    if (this.modelBudgetPause()) {
+      for (const { item } of due) item.decision = judgeWait(item.decision, "judge paused: OpenAGI model budget spent until it resets");
+      this.usage.model("judge", { skipped: "budget", skippedItems: due.length });
+      return;
+    }
     // Resumes first, then the thread nudged or judged longest ago (the send
     // order), so threads the judge keeps failing on cannot hold the cap.
     const lastTried = ({ item }) => Math.max(Date.parse(item.ledger?.nudges?.at(-1)?.at ?? "") || 0, this.judgeTriedAt.get(item.thread.key) ?? 0);
@@ -6670,7 +7082,8 @@ export class FleetSupervisor {
     const results = await mapLimit(now, JUDGE_CONCURRENCY, async ({ item }) => {
       let conversation;
       try { conversation = await readThreadConversation(item.thread, this.config); }
-      catch { return { error: "conversation unavailable" }; }
+      // No transcript, no model request: not metered as a judge call.
+      catch { return { error: "conversation unavailable", notStarted: true }; }
       const left = JUDGE_TICK_MS - (this.now() - judgeStart);
       if (left < JUDGE_MIN_CALL_MS) return { later: true };
       const capMs = Math.min(JUDGE_CALL_MS, left);
@@ -6681,7 +7094,8 @@ export class FleetSupervisor {
         return { verdict };
       } catch (error) {
         const message = error?.message ?? String(error);
-        if (capMs < fullMs && /timed out/i.test(message)) return { later: true };
+        // The call went out: a time cap that defers its answer still spent it.
+        if (capMs < fullMs && /timed out/i.test(message)) return { later: true, started: true };
         return { error: clampText(redactSecrets(message), 120) || "failed" };
       }
     });
@@ -6693,8 +7107,13 @@ export class FleetSupervisor {
     now.forEach(({ item, key }, index) => {
       const result = results[index] ?? { error: "failed" };
       const { decision, thread } = item;
-      if (result.later) { item.decision = judgeWait(decision, "judge: read next scan (time cap)"); return; }
+      if (result.later) {
+        if (result.started) this.usage.model("judge", { calls: 1, items: 1, ok: false, model: this.config.judge?.model ?? null });
+        item.decision = judgeWait(decision, "judge: read next scan (time cap)");
+        return;
+      }
       ran += 1;
+      if (!result.notStarted) this.usage.model("judge", { calls: 1, items: 1, ok: !result.error, model: this.config.judge?.model ?? null });
       this.judgeTriedAt.set(thread.key, started);
       if (result.error) {
         failed += 1;
@@ -7013,6 +7432,7 @@ export class FleetSupervisor {
       return null;
     }
     if (!SETTLED_PR_STATES.has(fresh?.state)) return null;
+    this.recordPrOutcome(ref, { state: fresh.state, mergedAt: fresh.mergedAt ?? null, closedAt: fresh.closedAt ?? null }, { via: "poll" });
     const since = !SETTLED_PR_STATES.has(pr?.state);
     const about = PR_PLAYBOOKS.has(decision.playbook)
       || (!NOT_ABOUT_PR_PLAYBOOKS.has(decision.playbook) && new RegExp(`#${parsed.number}\\b`).test(String(decision.message ?? "")));
@@ -7024,22 +7444,47 @@ export class FleetSupervisor {
 
   async fetchPrs(inScope, config, run, sourceErrors, unread = new Set(), extraRefs = []) {
     if (this.skip.github) return new Map();
-    const refs = [...new Set([...inScope.map((thread) => thread.prRefs?.[0]), ...extraRefs].filter((ref) => parsePrRef(ref)))];
-    if (!refs.length) return new Map();
+    const at = this.now();
     // GitHub's limit is used up (or nearly): this scan does not ask, and says
     // so, instead of failing each PR one by one. Last settled reads stand.
+    // The pause is shown whether or not this scan had PRs to read.
     const cooling = this.githubThrottle.blocking({ background: true });
+    if (cooling) {
+      const detail = cooling.kind === "low-budget" ? `${cooling.remaining ?? "few"} points left; kept for your own actions` : cooling.kind === "secondary" ? "GitHub asked this account to slow down" : "GraphQL budget used up";
+      this.sourceHealth.paused("github", FRESHNESS_REASONS.GITHUB_QUOTA, { detail, nextRetryAt: cooling.until ?? null, at });
+    }
+    const refs = [...new Set([...inScope.map((thread) => thread.prRefs?.[0]), ...extraRefs].filter((ref) => parsePrRef(ref)))];
+    if (!refs.length) {
+      if (!cooling) this.sourceHealth.ok("github", { at, detail: "no PRs to read" });
+      return new Map();
+    }
     if (cooling) {
       sourceErrors.github = clampText(cooling.message, 200);
       for (const ref of refs) unread.add(ref);
+      this.usage.api("github", { held: 1 });
       return new Map();
     }
     try {
       const fetch = this.deps.fetchPrStates ?? github.fetchPrStates;
-      return (await withTimeout(Promise.resolve(fetch(refs, config, { run, unread, throttle: this.githubThrottle })), SOURCE_TIMEOUT_MS, "github")) ?? new Map();
+      const read = (await withTimeout(Promise.resolve(fetch(refs, config, { run, unread, throttle: this.githubThrottle })), SOURCE_TIMEOUT_MS, "github")) ?? new Map();
+      // A throttle met mid-read is a quota pause, not a broken source.
+      const held = this.githubThrottle.blocking({ background: true });
+      if (held && unread.size) this.sourceHealth.paused("github", FRESHNESS_REASONS.GITHUB_QUOTA, { detail: "GraphQL budget ran out during this scan", nextRetryAt: held.until ?? null, at });
+      else if (unread.size && unread.size >= refs.length) this.sourceHealth.error("github", { detail: "GitHub answered no PR this scan", nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
+      else if (unread.size) {
+        // Partly read: the PRs GitHub answered are current, the rest keep
+        // their last read and say so on their cards (prReadAt).
+        this.sourceHealth.ok("github", { at });
+        this.sourceHealth.error("github", { detail: `${unread.size} of ${refs.length} PRs unread this scan; their cards show their last read`, nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
+      } else this.sourceHealth.ok("github", { at });
+      for (const ref of refs) if (!unread.has(ref)) setBounded(this.prReadAt, ref, at);
+      return read;
     } catch (error) {
       sourceErrors.github = clampText(error?.message, 200);
       for (const ref of refs) unread.add(ref);
+      const held = this.githubThrottle.blocking({ background: true });
+      if (held) this.sourceHealth.paused("github", FRESHNESS_REASONS.GITHUB_QUOTA, { detail: "GraphQL budget used up", nextRetryAt: held.until ?? null, at });
+      else this.sourceHealth.error("github", { detail: sourceErrors.github, nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
       return new Map();
     }
   }
@@ -7047,12 +7492,37 @@ export class FleetSupervisor {
   // MERGED and CLOSED are final. A ref GitHub could not answer this tick
   // keeps its last settled read, so an ask its merge settled is not raised
   // again as a new question. Only refs linked this tick stay remembered.
+  // The verified outcomes are also persisted (terminal-prs.js): a restart,
+  // or a read GitHub made before a merge that arrives after it, never
+  // brings a merged PR's card back.
   withSettledPrs(prs, unread) {
     const out = new Map(prs);
     const kept = new Map();
-    for (const [ref, pr] of prs) if (SETTLED_PR_STATES.has(pr?.state)) kept.set(ref, pr);
+    for (const [ref, pr] of prs) {
+      if (SETTLED_PR_STATES.has(pr?.state)) {
+        this.store.recordTerminalPr(ref, { state: pr.state, mergedAt: pr.mergedAt ?? null, closedAt: pr.closedAt ?? null, headOid: pr.headOid ?? null, createdAt: pr.createdAt ?? null, via: "poll" });
+        // The read as the folded ledger has it (an out-of-order CLOSED read
+        // never undoes a merge or a later closure).
+        const settled = reconcileTerminalRead(ref, this.store.terminalPr(ref), pr);
+        kept.set(ref, settled);
+        out.set(ref, settled);
+        continue;
+      }
+      // An OPEN read: only a reopen after a close lifts that close; a merge stands.
+      if (pr?.state === "OPEN") this.store.recordTerminalPr(ref, { state: "OPEN", updatedAt: pr.updatedAt ?? null });
+      const entry = this.store.terminalPr(ref);
+      // Only an outcome with a known time stands in for a read: settledAsk
+      // reads an unknown time as "after the ask" (merge cards are refused
+      // by the store either way).
+      if (entry && (entry.mergedAt || entry.closedAt)) {
+        const view = terminalPrView(ref, entry, pr);
+        out.set(ref, view);
+        if (SETTLED_PR_STATES.has(view?.state)) kept.set(ref, view);
+      }
+    }
     for (const ref of unread) {
-      const last = this.settledPrs.get(ref);
+      const entry = this.store.terminalPr(ref);
+      const last = this.settledPrs.get(ref) ?? (entry && (entry.mergedAt || entry.closedAt) ? terminalPrView(ref, entry, null) : null);
       if (!last) continue;
       kept.set(ref, last);
       out.set(ref, last);
@@ -7211,7 +7681,7 @@ export class FleetSupervisor {
         if (route) {
           const precNudge = await this.precedentMemory.evaluateCandidate(
             { thread, pr: itemPr, classified, activeGoal },
-            { decisionsConfig: this.config.decisions, env: this.deps.env ?? process.env, fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl }
+            { decisionsConfig: this.config.decisions, env: this.deps.env ?? process.env, fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl, meter: (record) => this.usage.model("decisions:precedent", record), modelPaused: Boolean(this.modelBudgetPause()) }
           );
           const precPlaybook = precNudge?.precedentId ? `precedent:${precNudge.precedentId}` : null;
           const lastOwnerMs = Date.parse(thread.lastUserAt ?? "") || 0;
@@ -7528,7 +7998,9 @@ export class FleetSupervisor {
           {
             decisionsConfig: this.config.decisions,
             env: this.deps.env ?? process.env,
-            fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl
+            fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl,
+            meter: (record) => this.usage.model("decisions:precedent", record),
+            modelPaused: Boolean(this.modelBudgetPause())
           }
         );
         if (precMatch?.matched && precMatch.action === "answer" && precMatch.answer) {
@@ -7602,7 +8074,7 @@ export class FleetSupervisor {
     try {
       // A scan the idle watcher started is for sends: the review waits for
       // the next scheduled one, and new questions stay held until then.
-      unsettled = skipReview ? new Set(this.awaitingReview) : await this.reviewOpenQuestions({ asked, byKey, items });
+      unsettled = skipReview ? new Set(this.awaitingReview) : await this.reviewOpenQuestions({ asked, byKey, items, unreadPrs, fetchedPrs: prs });
     } finally {
       // A new one the review did not get to (the batch cap, a deferred
       // close) waits for the next review; a failed review lets all out.
@@ -7832,7 +8304,11 @@ export class FleetSupervisor {
   // and outreach copies, never a thread. A failure fails open: the
   // questions go out as they would have without it. Returns the ids of
   // questions never reviewed that this review did not settle either.
-  async reviewOpenQuestions({ asked, byKey, items = [] }) {
+  async reviewOpenQuestions({ asked, byKey, items = [], unreadPrs = new Set(), fetchedPrs = new Map() }) {
+    // A thread whose source failed this scan, or whose Paseo host is
+    // offline, keeps its last read (lastThreads carries it): its question is
+    // reviewed with its chat and is not a change for the fingerprint.
+    byKey = new Map([...(this.lastThreads instanceof Map ? this.lastThreads : new Map()), ...(byKey ?? new Map())]);
     const unsettled = new Set();
     const review = this.config.review;
     if (!review?.enabled) return unsettled;
@@ -7845,20 +8321,58 @@ export class FleetSupervisor {
     const open = store.openQuestions().filter((question) => (asked.has(question.dedupeKey) || standing(question)) && !SELF_FINDING_KINDS.has(question.kind));
     if (!open.length) return unsettled;
     if (this.lastReview.failedAt && now - this.lastReview.failedAt < REVIEW_RETRY_MS) return unsettled;
-    const prs = new Map(items.filter((item) => item.pr?.ref).map((item) => [item.pr.ref, item.pr]));
+    // OpenAGI's model budget is spent: no review call until it resets. New
+    // questions go out unreviewed, as after a failed review.
+    if (this.modelBudgetPause()) {
+      this.usage.model("review", { skipped: "budget", skippedItems: open.length });
+      return unsettled;
+    }
+    // Every PR this scan read (an off-scope question's PR too, via its
+    // askedPrs), so the review sees the PR its fingerprint holds.
+    const prs = new Map([
+      ...[...(fetchedPrs instanceof Map ? fetchedPrs : new Map())].filter(([ref, pr]) => ref && pr && !unreadPrs.has(ref)),
+      ...items.filter((item) => item.pr?.ref).map((item) => [item.pr.ref, item.pr])
+    ]);
     const states = new Map(items.map((item) => [item.thread.key, item.classified]));
     const scope = { threads: byKey, prs, states, limits: this.config.limits };
-    const fingerprints = new Map(open.map((question) => [question.id, reviewFingerprint(question, scope)]));
+    // The fingerprint reads a PR this scan could not read (GitHub paused, or
+    // its thread left this capped scan) as its last good read: an unread PR
+    // is unchanged evidence, not a change worth a model call.
+    const fingerprintScope = { ...scope, prs: new Map([...this.lastPrReads, ...prs]) };
+    const fingerprints = new Map(open.map((question) => [question.id, reviewFingerprint(question, fingerprintScope)]));
+    // A recheck that is only due (nothing changed) waits while its PR
+    // evidence is paused: the model would judge an old read as live.
+    const evidencePaused = (question) => questionPrRefs(question, byKey).some((ref) => unreadPrs.has(ref));
+    // A PR the fingerprint holds that the review's context does not (paused,
+    // or not read this scan): such a verdict is marked, and reconsidered once
+    // the review can see that PR.
+    const evidenceMissing = (question) => questionPrRefs(question, byKey).some((ref) => !prs.has(ref));
     const unreviewed = (question) => !question.reviewedAt;
-    const changed = (question) => Boolean(question.reviewedAt) && question.reviewFingerprint !== fingerprints.get(question.id);
+    // A verdict made without its PR evidence (GitHub paused at the time) is
+    // reconsidered once that PR reads live again, though the fingerprint
+    // (which holds the last good read) did not change.
+    // A close held back by the mass-close cap is still owed a review.
+    const changed = (question) => Boolean(question.reviewedAt) && (Boolean(question.reviewDeferredAt) || question.reviewFingerprint !== fingerprints.get(question.id)
+      || (question.reviewPrEvidenceMissing === true && !evidenceMissing(question)));
     const backoff = (question) => 2 ** Math.min(question.reviewStreak ?? 0, REVIEW_BACKOFF_MAX);
-    const due = (question) => now - Date.parse(question.reviewedAt ?? "") >= review.intervalMs * backoff(question);
+    // Timed rechecks of an unchanged question only when configured
+    // (review.recheckUnchanged): unchanged evidence is not worth a call.
+    const due = (question) => review.recheckUnchanged === true && now - Date.parse(question.reviewedAt ?? "") >= review.intervalMs * backoff(question);
     const forced = this.forceReview === true;
-    const pending = forced ? open : open.filter((question) => unreviewed(question) || changed(question) || due(question));
+    const pending = forced ? open : open.filter((question) => unreviewed(question) || changed(question) || (due(question) && !evidencePaused(question)));
+    if (!forced) {
+      const held = open.filter((question) => !unreviewed(question) && !changed(question) && due(question) && evidencePaused(question)).length;
+      if (held) this.usage.model("review", { skipped: "evidence-paused", skippedItems: held });
+      const unchanged = open.length - pending.length - held;
+      if (unchanged > 0) this.usage.model("review", { skipped: "unchanged", skippedItems: unchanged });
+    }
     if (!pending.length) return unsettled;
     // Only a new question skips the gap, so a backlog past the batch cap
     // does not call the model every tick.
-    if (!forced && !pending.some(unreviewed) && now - (this.lastReview.at ?? 0) < REVIEW_MIN_GAP_MS) return unsettled;
+    if (!forced && !pending.some(unreviewed) && now - (this.lastReview.at ?? 0) < REVIEW_MIN_GAP_MS) {
+      this.usage.model("review", { skipped: "min-gap", skippedItems: pending.length });
+      return unsettled;
+    }
     // New, then changed, then the longest since its review: the batch cap
     // drops the tail, and the next review starts there.
     const rank = (question) => (unreviewed(question) ? 0 : changed(question) ? 1 : 2);
@@ -7873,14 +8387,18 @@ export class FleetSupervisor {
       try {
         const rest = [...others, ...ordered.filter((question) => !remaining.includes(question))];
         verdicts = await reviewQuestions({ questions: remaining, others: rest, contextFor: (question) => reviewContext(question, scope), runModel: this.reviewRunner, now, ownerNotes: this.reviewOwnerNotes() });
+        // The batch actually sent (capped), not the backlog; no call when none was sent.
+        const sent = Number.isFinite(verdicts?.sent) ? verdicts.sent : Math.min(remaining.length, verdicts?.length ?? remaining.length);
+        if (sent > 0) this.meterReviewAttempts(sent, true);
       } catch (error) {
+        this.meterReviewAttempts(Math.min(remaining.length, REVIEW_MAX_QUESTIONS), false);
         const detail = clampText(redactSecrets(error?.message ?? String(error)), 200);
         this.lastReview = { ...this.lastReview, failedAt: now, error: detail, ran: this.reviewRunner?.lastRun ?? null };
         store.recordAction({ kind: "review", playbook: "review", threadKey: null, status: "failed", reason: "review failed; questions go out unreviewed", detail });
         break;
       }
       this.lastReview = { at: now, failedAt: null, error: null, ran: this.reviewRunner?.lastRun ?? null };
-      this.applyReview(verdicts, fingerprints);
+      this.applyReview(verdicts, fingerprints, new Set(remaining.filter(evidenceMissing).map((question) => question.id)));
       const answered = new Set(verdicts.map((verdict) => verdict.id));
       for (const verdict of verdicts) if (!verdict.deferred) settled.add(verdict.id);
       const next = remaining.filter((question) => !answered.has(question.id));
@@ -7893,7 +8411,7 @@ export class FleetSupervisor {
     return unsettled;
   }
 
-  applyReview(verdicts, fingerprints) {
+  applyReview(verdicts, fingerprints, withoutPrEvidence = new Set()) {
     const store = this.store;
     const decisions = [];
     let deferred = 0;
@@ -7903,7 +8421,7 @@ export class FleetSupervisor {
       const question = store.question(verdict.id);
       if (question?.status !== "open" || this.answering.has(verdict.id)) continue;
       // Over the close cap: left as it was for the next review.
-      if (verdict.deferred) { deferred += 1; continue; }
+      if (verdict.deferred) { deferred += 1; store.markReviewDeferred(question.id); continue; }
       const fingerprint = fingerprints.get(question.id) ?? null;
       if (verdict.decision === "close") {
         const closed = store.closeByReview(question.id, { category: verdict.category, reason: verdict.reason, fingerprint, duplicateOf: verdict.duplicateOf ?? null });
@@ -7928,7 +8446,8 @@ export class FleetSupervisor {
         category: "live",
         brief: verdict.brief ?? null,
         recommendation: verdict.recommendation ?? null,
-        suggestedReplies: verdict.suggestedReplies ?? null
+        suggestedReplies: verdict.suggestedReplies ?? null,
+        prEvidenceMissing: withoutPrEvidence.has(question.id)
       });
       decisions.push({ id: question.id, decision: "keep", category: "live", reason: verdict.reason, title: kept?.title ?? question.title });
     }
