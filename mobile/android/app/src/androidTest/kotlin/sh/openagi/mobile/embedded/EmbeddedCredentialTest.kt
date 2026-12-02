@@ -14,7 +14,11 @@ import sh.openagi.mobile.transport.DaemonClient
 @RunWith(AndroidJUnit4::class)
 class EmbeddedCredentialTest {
     @Test fun reenteringPhoneAfterRevocationRenewsCachedCredentials(): Unit = runBlocking {
-        assumeTrue(Build.FINGERPRINT.contains("generic") || Build.MODEL.contains("Emulator"))
+        // Current Google emulator images report sdk_gphone*/ranchu, not "generic".
+        assumeTrue(
+            Build.FINGERPRINT.contains("generic") || Build.MODEL.contains("Emulator") ||
+                Build.HARDWARE == "ranchu" || Build.HARDWARE == "goldfish" || Build.PRODUCT.startsWith("sdk_gphone")
+        )
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val previous = Credentials.load(context)
         try {
