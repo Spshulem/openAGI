@@ -137,6 +137,9 @@ export function buildFreshness(health, { now = Date.now(), lastTickAt = null, sc
       lastSuccessAt: entry.lastSuccessAt ?? null,
       lastAttemptAt: entry.lastAttemptAt ?? null,
       nextRetryAt: entry.nextRetryAt ?? null,
+      // Its own window, so a mirror that re-ages these rows (ageFreshness)
+      // judges it the same way.
+      ...(Number.isFinite(entry.staleAfterMs) ? { staleAfterMs: entry.staleAfterMs } : {}),
       since: status === "live" ? null : entry.since ?? null,
       detail: status === "live" ? null : entry.detail ?? null
     });
@@ -253,7 +256,8 @@ export function ageFreshness(freshness, { now = Date.now(), unreachable = null }
       lastAttemptAt: source.lastAttemptAt ?? null,
       nextRetryAt: source.nextRetryAt ?? null,
       since: source.since ?? null,
-      detail: source.detail ?? null
+      detail: source.detail ?? null,
+      staleAfterMs: Number.isFinite(source.staleAfterMs) ? source.staleAfterMs : null
     };
   }
   if (unreachable) {

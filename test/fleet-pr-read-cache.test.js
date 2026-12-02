@@ -314,3 +314,16 @@ test("Supervisor: a scan served from the cache dates GitHub as of its last real 
   assert.equal(view(checkedAt + 5 * MIN + 30_000).status, "live");
   assert.equal(view(checkedAt + 7 * MIN).status, "stale");
 });
+
+test("freshness: a mirror re-aging the rows (main, phone) keeps GitHub's own window", async () => {
+  const { SourceHealth, buildFreshness, ageFreshness } = await import("../src/fleet/freshness.js");
+  const at = Date.parse("2026-12-02T12:00:00Z");
+  const health = new SourceHealth({ now: () => at });
+  health.ok("supervisor", { at });
+  health.ok("github", { at, staleAfterMs: 17 * MIN });
+  const built = buildFreshness(health.state, { now: at, lastTickAt: new Date(at).toISOString(), scanIntervalMs: 30_000 });
+  const github = (view) => view.sources.find((src) => src.id === "github");
+  assert.equal(github(built).staleAfterMs, 17 * MIN);
+  assert.equal(github(ageFreshness(built, { now: at + 8 * MIN })).status, "live", "inside its window on the mirror too");
+  assert.equal(github(ageFreshness(built, { now: at + 18 * MIN })).status, "stale");
+});
