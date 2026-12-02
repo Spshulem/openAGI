@@ -128,18 +128,21 @@ public struct SupervisorTurnStatus: Equatable, Sendable {
     if let running {
       let started = running.runningSince ?? running.queuedAt
       let elapsed = started.map { now.timeIntervalSince($0) } ?? 0
-      let quiet = (running.updatedAt ?? started).map { now.timeIntervalSince($0) } ?? 0
+      // Slow and stalled need a real progress time. An older Supervisor
+      // reports only when the turn entered its queue, which says nothing
+      // about progress: such a turn reads as working, never as stuck.
+      let quiet = running.updatedAt.map { now.timeIntervalSince($0) }
       let doing = Self.stageLabel(running.stage, tool: running.tool)
       let lost: String? = {
         if case .streamLost = local { return "Live updates dropped; following it on the Supervisor." }
         return nil
       }()
-      if quiet >= thresholds.stalledAfter {
+      if let quiet, quiet >= thresholds.stalledAfter {
         return SupervisorTurnStatus(kind: .stalled, headline: "No progress for \(Self.duration(quiet)) · \(doing)",
                                     detail: "It may be stuck. Send now stops it and sends your next message.",
                                     requestId: running.requestId)
       }
-      if running.stage == "tool", quiet >= thresholds.slowAfter {
+      if running.stage == "tool", let quiet, quiet >= thresholds.slowAfter {
         return SupervisorTurnStatus(kind: .slow, headline: "\(doing) · \(Self.duration(quiet)) so far",
                                     detail: lost ?? "Still running; some tools take a while.",
                                     requestId: running.requestId)

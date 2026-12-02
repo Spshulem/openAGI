@@ -60,6 +60,20 @@ final class SupervisorTurnStatusTests: XCTestCase {
     XCTAssertFalse(stalled.showsSpinner)
   }
 
+  /// Codex (#430): an older Supervisor reports only requestId, stage and
+  /// startedAt (when the turn entered its queue). That is no progress time,
+  /// so a turn queued long ago must read as working, never as stalled.
+  func testWithoutAProgressTimeATurnIsWorkingNeverStalled() {
+    let old = [HubTurnProgress(requestId: "t", stage: "tool", queuedAt: t0)]
+    let later = t0.addingTimeInterval(3600)
+    let status = SupervisorTurnStatus.make(local: .idle, hubTurns: old, link: reachable, now: later)
+    XCTAssertEqual(status.kind, .working)
+    XCTAssertFalse(status.headline.hasPrefix("No progress"))
+    // With a real progress time, the same quiet hour is stalled.
+    let current = [turn("t", "tool", running: 0, updated: 0)]
+    XCTAssertEqual(SupervisorTurnStatus.make(local: .idle, hubTurns: current, link: reachable, now: later).kind, .stalled)
+  }
+
   func testAStreamThatTimedOutKeepsFollowingTheTurnOnMain() {
     // The Mac's 180 s request timed out on a slow tool; main still runs it.
     let lost = LocalTurnPhase.streamLost(requestId: "mine", at: t0.addingTimeInterval(180))
