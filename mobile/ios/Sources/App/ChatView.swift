@@ -129,9 +129,10 @@ struct ChatView: View {
                     ToolbarItemGroup(placement: .primaryAction) {
                         Button("Conversations", systemImage: "text.bubble") { destination = .conversations }
                             .accessibilityIdentifier("chat-conversations")
-                        Button("Model", systemImage: "cpu") { destination = .model }
-                            .accessibilityIdentifier("chat-model")
+                        // Model, Budget and Settings live in this one More menu.
                         Menu {
+                            Button("Model", systemImage: "cpu") { destination = .model }
+                                .accessibilityIdentifier("chat-model")
                             if onClose != nil {
                                 Picker("Conversation", selection: $thread) {
                                     Text("Agent").tag(ConversationThread.agent)
@@ -144,6 +145,7 @@ struct ChatView: View {
                                 Button("Chat without server", systemImage: "network.slash") { destination = .fallback }
                             }
                         } label: { Label("Chat options", systemImage: "ellipsis") }
+                        .accessibilityIdentifier("chat-options")
                         if let onClose {
                             Button("Close chat", systemImage: "xmark", action: onClose)
                                 .accessibilityIdentifier("close-chat-pane")
@@ -866,12 +868,12 @@ struct ChatConversationView: View {
         return VStack(alignment: .leading, spacing: 6) {
             Text(conversation.editingQueuedID != nil && items.first?.id == conversation.editingQueuedID
                  ? "Queued (\(items.count)) · waiting for your edit" : "Queued (\(items.count))")
-                .font(.caption2.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.muted)
                 .accessibilityAddTraits(.isHeader)
             if let running = conversation.hubRunning, running.mine != true {
                 Text("Running now from \(running.source?.name ?? "another device"): \(running.text)")
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(Theme.muted)
                     .lineLimit(2)
                     .accessibilityIdentifier("chat-queue-running")
@@ -898,7 +900,7 @@ struct ChatConversationView: View {
                     if item.sendNow == .requesting { ProgressView().controlSize(.mini) }
                     else { Image(systemName: item.sendNow == nil ? "clock" : "arrow.up.to.line") }
                 }
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(Theme.live)
                 .accessibilityHidden(true)
                 Text(item.text)
@@ -910,13 +912,13 @@ struct ChatConversationView: View {
                     .accessibilityIdentifier("chat-queued-text")
                 if !item.attachments.isEmpty {
                     Text("\(item.attachments.count) img")
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(Theme.muted)
                 }
                 Button("Edit") {
                     if conversation.beginEditingQueued(id: item.id) { queuedEditFocused = true }
                 }
-                .font(.caption2.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.live)
                 .buttonStyle(.plain)
                 .disabled(conversation.editingQueuedID != nil || item.origin?.heldBy != nil)
@@ -955,13 +957,13 @@ struct ChatConversationView: View {
                 ].compactMap { $0 }
                 if !notes.isEmpty {
                     Text(notes.joined(separator: " · "))
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(Theme.muted)
                         .accessibilityIdentifier("chat-queued-origin")
                 }
                 if let error = origin.error {
                     Text(error)
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(Theme.caution)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("chat-queued-error")
@@ -969,7 +971,7 @@ struct ChatConversationView: View {
             }
             if let state = item.sendNow {
                 Text(state.label)
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(state.isError ? Theme.caution : Theme.muted)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("chat-queued-status")
@@ -997,7 +999,7 @@ struct ChatConversationView: View {
                 .accessibilityIdentifier("chat-queued-edit-field")
             HStack {
                 Text("The queue waits here until you save.")
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(Theme.muted)
                 Spacer()
                 Button("Cancel", role: .cancel) {
@@ -1143,7 +1145,7 @@ struct ChatConversationView: View {
         let preference = BusySendBehavior(rawValue: busySendPreference) ?? .default
         return HStack(spacing: 8) {
             Text(preference == .queue ? "A reply is running. Send queues this." : "A reply is running. Send stops it and sends this next.")
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(Theme.muted)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button(preference.other == .sendNow ? "Send anyway" : "Queue instead") {
