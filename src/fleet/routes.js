@@ -801,6 +801,13 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         }
         const body = await readObject(readBody);
         if (!body) return fail(400, "Send a JSON object of preference updates.");
+        const mutatesCategories = (
+          Object.hasOwn(body, "autoApproveCategories")
+          || (typeof body.choice === "string" && body.choice.trim().startsWith("category:"))
+        );
+        if (mutatesCategories && resolvedActor !== "owner") {
+          return fail(403, "Only the owner may change auto-approve categories.");
+        }
         const preferences = await supervisor.updatePreferences(body, {
           by: resolvedActor,
           ...(resolvedActorVia ? { via: resolvedActorVia } : {})
