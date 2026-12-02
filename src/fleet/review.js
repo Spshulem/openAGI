@@ -179,7 +179,11 @@ export function reviewFingerprint(question, { threads = new Map(), prs = new Map
     const pr = prs.get(ref);
     // Every PR fact the review sees (prView) that can change on its own:
     // a review decision, draft or mergeable change is new evidence.
-    return `${ref}:${pr?.state ?? "?"}:${pr?.ci?.state ?? ""}:${pr?.mergeState ?? ""}:${String(pr?.headOid ?? "").slice(0, 10)}:${pr?.reviewDecision ?? ""}:${pr?.isDraft === true ? "draft" : ""}:${pr?.mergeable ?? ""}`;
+    // And everything else the review's PR view shows (title, description,
+    // size, head ref, merge/close times), except updatedAt: any comment or
+    // label moves that, and would re-review on noise.
+    const { updatedAt: _updatedAt, ...shown } = pr ? prView({ ref, ...pr }) : {};
+    return `${ref}:${pr?.state ?? "?"}:${pr?.ci?.state ?? ""}:${pr?.mergeState ?? ""}:${String(pr?.headOid ?? "").slice(0, 10)}:${pr?.reviewDecision ?? ""}:${pr?.isDraft === true ? "draft" : ""}:${pr?.mergeable ?? ""}:${pr ? shortHash(JSON.stringify(shown)) : ""}`;
   });
   // Every close one, uncapped: the review shows the newest of them, so any
   // of them can become what it sees.

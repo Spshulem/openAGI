@@ -1292,9 +1292,17 @@ export class FleetSupervisor {
   }
 
   persistLastPrReads() {
+    // Every field the review fingerprint reads (review.js prView, less
+    // updatedAt), so a restart is not a change.
     const compact = (pr) => ({
-      ref: pr.ref ?? null, state: pr.state ?? null, ci: { state: pr.ci?.state ?? null }, mergeState: pr.mergeState ?? null,
-      headOid: pr.headOid ?? null, reviewDecision: pr.reviewDecision ?? null, isDraft: pr.isDraft === true, mergeable: pr.mergeable ?? null
+      ref: pr.ref ?? null, number: pr.number ?? null, state: pr.state ?? null, ci: { state: pr.ci?.state ?? null }, mergeState: pr.mergeState ?? null,
+      headOid: pr.headOid ?? null, headRef: pr.headRef ?? null, reviewDecision: pr.reviewDecision ?? null, isDraft: pr.isDraft === true, mergeable: pr.mergeable ?? null,
+      title: typeof pr.title === "string" ? pr.title.slice(0, 200) : null,
+      ...(pr.bodySummary ? { bodySummary: String(pr.bodySummary).slice(0, 1000) } : {}),
+      ...(Number.isFinite(pr.additions) ? { additions: pr.additions } : {}),
+      ...(Number.isFinite(pr.deletions) ? { deletions: pr.deletions } : {}),
+      ...(Number.isFinite(pr.changedFiles) ? { changedFiles: pr.changedFiles } : {}),
+      createdAt: pr.createdAt ?? null, mergedAt: pr.mergedAt ?? null, closedAt: pr.closedAt ?? null
     });
     const readAtOf = (ref) => (Number.isFinite(this.prReadAt.get(ref)) ? { readAt: new Date(this.prReadAt.get(ref)).toISOString() } : {});
     const entries = [...this.lastPrReads].slice(-400).map(([ref, pr]) => [ref, { ...compact(pr), ...readAtOf(ref) }]);

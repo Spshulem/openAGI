@@ -1429,3 +1429,13 @@ test("after a restart, a PR a partial read missed keeps its own read time, never
   assert.equal(unread.evidence.asOf, new Date(NOW).toISOString(), "its own 12:00 read");
   assert.match(unread.kindLabel, /12:00 UTC/);
 });
+
+test("a PR description or title change re-reviews; a bare updatedAt bump (a comment, a label) does not", () => {
+  const thread = makeThread();
+  const question = { id: "fq_r", title: "Roll it out?", options: ["yes", "no"], threadKey: thread.key, prRef: REF };
+  const fp = (pr) => reviewFingerprint(question, { threads: new Map([[thread.key, thread]]), prs: new Map([[REF, pr]]) });
+  const base = readyPr({ bodySummary: "Roll out to staging." });
+  assert.equal(fp({ ...base, updatedAt: new Date(NOW).toISOString() }), fp(base), "a comment or label moves only updatedAt");
+  assert.notEqual(fp({ ...base, bodySummary: "Roll out to production." }), fp(base), "the description changed the rollout");
+  assert.notEqual(fp({ ...base, title: "Fix (prod)" }), fp(base));
+});
