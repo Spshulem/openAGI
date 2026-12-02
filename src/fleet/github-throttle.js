@@ -317,10 +317,13 @@ export async function throttledGh(run, ghBin, args, options = {}, { throttle = g
   const call = (async () => {
     const result = await run(ghBin, args, options);
     const failed = Boolean(result?.error) || result?.code !== 0;
-    // GraphQL reports each query's own cost; a REST call counts as one.
+    // GraphQL reports each query's own cost. `gh pr …` (list, view, merge,
+    // checks) runs on GraphQL too: at least one point. A REST `gh api` call
+    // draws on the REST quota, not GraphQL points.
     const graphql = args[0] === "api" && args[1] === "graphql";
     const cost = readRateLimit(result?.stdout)?.cost;
-    meterGh(throttle, { calls: 1, points: graphql ? (Number.isFinite(cost) ? cost : 1) : 0, failed: failed ? 1 : 0 });
+    const points = graphql ? (Number.isFinite(cost) ? cost : 1) : args[0] === "pr" ? 1 : 0;
+    meterGh(throttle, { calls: 1, points, failed: failed ? 1 : 0 });
     const seen = throttle.observe(result);
     if (seen && throttle.needsProbe()) await throttle.probe(run, ghBin);
     return seen ? { ...result, throttled: true, cooldown: throttle.blocking({ background: false }) } : result;

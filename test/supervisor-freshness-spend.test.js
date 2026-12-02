@@ -1179,3 +1179,118 @@ test("usage recorded outside a scan survives a restart (on stop, and on its own 
   await new Promise((resolve) => setTimeout(resolve, 80));
   assert.equal(make().usage.summary().today.models.route.calls, 2);
 });
+
+test("a follow-through verification notice is sent unreviewed while the budget is spent, never dropped", async (t) => {
+  let generated = 0;
+  const provider = { name: "openai", isConfigured: () => true, model: "gpt-6-luna", generate: async () => { generated += 1; return { text: "{}" }; } };
+  const appended = [];
+  const sessions = { getSession: () => ({ messages: [] }), appendMessage: (...args) => { appended.push(args); return { appended: [1] }; } };
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW, deps: { modelBudget: () => ({ exceeded: true, spentUsd: 5, effectiveLimitUsd: 5 }) } });
+  supervisor.runtime = { agentHost: { modelProvider: provider, store: sessions }, hubProactiveGuard: createHubProactiveGuard({ getModelProvider: () => provider, now: () => NOW, failClosed: true }) };
+  const notice = await supervisor.postSupervisorChatUpdate("**Post-send verification — the session hit an error**", { dedupeKey: "ftw:a", metadata: { kind: "follow_through_verification" } });
+  assert.equal(notice.posted, true);
+  assert.equal(notice.agentReviewed, false);
+  assert.equal(generated, 0, "no model request");
+  // An ordinary proactive digest still waits.
+  const digest = await supervisor.postSupervisorChatUpdate("Two PRs merged overnight.", { proactive: true, metadata: { kind: "proactive_supervisor_delta" } });
+  assert.equal(digest.reason, "model_budget");
+});
+
+test("a restart during a GitHub pause is not a change: the last good PR reads survive it", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-prreads-restart-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let now = NOW;
+  const calls = [];
+  const runModel = async (request) => {
+    const entries = JSON.parse(request.prompt.split("<questions>\n")[1].split("\n</questions>")[0]);
+    calls.push(entries.length);
+    return { reviews: entries.map((e) => ({ id: e.id, decision: "keep", category: "live", reason: "still asked" })) };
+  };
+  const threads = [makeThread({ lastAgentText: "Should I email the customer about the outage?", lastAgentAt: new Date(NOW - 5 * MIN).toISOString() })];
+  const read = () => new Map([[REF, readyPr({ reviewDecision: "REVIEW_REQUIRED" })]]);
+  const first = fixture(t, { threads, read, clock: () => now, review: { enabled: true }, deps: { runModel }, dataDir: dir });
+  await first.supervisor.tick();
+  now += 5 * MIN;
+  await first.supervisor.tick();
+  assert.equal(calls.length, 1);
+  first.supervisor.stop();
+  // Restarted while GitHub's quota is used up.
+  const second = fixture(t, { threads, read, clock: () => now, review: { enabled: true }, deps: { runModel }, dataDir: dir });
+  second.throttle.enter("primary", { resetAt: new Date(now + 60 * MIN).toISOString(), remaining: 0 });
+  now += 5 * MIN;
+  await second.supervisor.tick();
+  assert.equal(calls.length, 1, "no review on the restart");
+  now += 61 * MIN;
+  await second.supervisor.tick();
+  assert.equal(calls.length, 1, "nor when GitHub comes back with the same PR");
+});
+
+test("a thread source failing for one scan is not a change, and its question keeps its chat", async (t) => {
+  let now = NOW;
+  const calls = [];
+  const runModel = async (request) => {
+    const entries = JSON.parse(request.prompt.split("<questions>\n")[1].split("\n</questions>")[0]);
+    calls.push(entries);
+    return { reviews: entries.map((e) => ({ id: e.id, decision: "keep", category: "live", reason: "still asked" })) };
+  };
+  const threads = [makeThread({ lastAgentText: "Should I email the customer about the outage?", lastAgentAt: new Date(NOW - 5 * MIN).toISOString() })];
+  let failCodex = false;
+  const { supervisor } = fixture(t, { threads, read: () => new Map([[REF, readyPr({ reviewDecision: "REVIEW_REQUIRED" })]]), clock: () => now, review: { enabled: true },
+    deps: { runModel, listCodexThreads: async () => { if (failCodex) throw new Error("codex sqlite busy"); return threads; } } });
+  await supervisor.tick();
+  assert.equal(calls.length, 1);
+  failCodex = true;
+  now += 11 * MIN;
+  const failed = await supervisor.tick();
+  assert.equal(calls.length, 1, "the carried thread is unchanged evidence");
+  assert.equal(failed.usage.modelCalls, 0);
+  failCodex = false;
+  now += 11 * MIN;
+  await supervisor.tick();
+  assert.equal(calls.length, 1, "nor is its return");
+  // Forced (Scan now): the review still sees the carried chat.
+  failCodex = true;
+  await supervisor.tick({ reason: "owner-scan" });
+  assert.equal(calls.at(-1)[0].threads?.length, 1, "reviewed with its chat");
+});
+
+test("a judge read that finds no transcript is not a model call", async (t) => {
+  const threads = [makeThread({ key: "codex:j1", id: "j1", cwd: "/work/j1" })];
+  const judge = { enabled: true, judge: async () => ({ action: "wait", reason: "queued" }) };
+  const { supervisor } = fixture(t, { threads, read: () => new Map([[REF, readyPr({ ci: { state: "FAILURE", failing: ["x"], pending: [] } })]]), clock: () => NOW, deps: { judge } });
+  supervisor.forceMode = "auto";
+  // Make the transcript read fail for every judged thread.
+  const judgeNudges = supervisor.judgeNudges.bind(supervisor);
+  supervisor.judgeNudges = async (items, opts) => {
+    // Its transcript cannot be read: the read throws before any model request.
+    for (const item of items) item.thread = { ...item.thread, meta: { ...item.thread.meta, get file() { throw new Error("transcript unreadable"); } } };
+    return judgeNudges(items, opts);
+  };
+  await supervisor.tick();
+  const judged = supervisor.usage.summary().today.models.judge;
+  const failedReads = supervisor.getState().actions.filter((a) => a.kind === "judge" && /conversation unavailable/.test(a.reason ?? "")).length;
+  assert.ok(failedReads >= 1, "the judge tried and found no transcript");
+  assert.equal(judged?.calls ?? 0, 0, `no model call for ${failedReads} failed transcript read(s)`);
+});
+
+test("gh pr commands are GraphQL points; REST gh api calls are not", async () => {
+  const throttle = new GithubThrottle({ now: () => NOW });
+  const records = [];
+  throttle.meter = (r) => records.push(r);
+  const run = async () => ({ code: 0, stdout: "[]", stderr: "" });
+  await throttledGh(run, "gh", ["pr", "view", "7", "--repo", "acme/app", "--json", "state"], {}, { throttle });
+  await throttledGh(run, "gh", ["api", "repos/acme/app/pulls/7"], {}, { throttle });
+  assert.deepEqual(records.map((r) => r.points), [1, 0]);
+});
+
+test("a SendMessage relay delivery's model request is metered", async () => {
+  const { createExecutor } = await import("../src/fleet/executor.js");
+  const seen = [];
+  const executor = createExecutor({ config: { bins: {}, paths: {}, relayModel: "claude-haiku-4-5" }, run: async () => ({ code: 0, stdout: "DONE", stderr: "" }), onModelCall: (r) => seen.push(r) });
+  assert.equal(typeof executor.deliver, "function");
+  // The relay step itself, as plan() builds it for a live peer.
+  const thread = { key: "claude:p1", kind: "claude", id: "p1", cwd: "/tmp", live: { peerName: "peer-1" }, meta: {} };
+  await executor.deliver({ thread, message: "hello", route: "peer-relay", playbook: "owner-message" }).catch(() => null);
+  if (seen.length) assert.deepEqual(seen[0], { stage: "relay", ok: true, model: "claude-haiku-4-5" });
+  else assert.fail("relay route was not exercised; check route name");
+});

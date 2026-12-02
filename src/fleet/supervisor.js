@@ -1088,7 +1088,10 @@ export class FleetSupervisor {
       const executor = this.deps.executor ?? createExecutor({
         config: this.config, run: this.deps.run, store: this.store, readLivePeers: this.deps.readLivePeers ?? claude.readLivePeers,
         refreshThread: (thread) => this.refreshThread(thread),
-        ui: this.uiDriver, knownThreads: () => [...this.lastThreads.values()]
+        ui: this.uiDriver, knownThreads: () => [...this.lastThreads.values()],
+        // A relay delivery's own model request is metered (never paused: it
+        // carries a message that was already decided).
+        onModelCall: ({ stage, ok, model }) => this.usage.model(stage, { calls: 1, items: 1, ok, model })
       });
       // An app send that waited only on the owner's presence arms the idle
       // watcher (idleCheck), from its latest block; everything else is the
@@ -1261,6 +1264,24 @@ export class FleetSupervisor {
       return;
     }
     this.sourceHealth.ok("models");
+  }
+
+  // lastPrReads, compact, kept in the store across restarts (bounded).
+  loadLastPrReads() {
+    if (this._lastPrReadsLoaded) return;
+    this._lastPrReadsLoaded = true;
+    for (const [ref, pr] of Object.entries(this.store.lastPrReadsState())) {
+      if (ref && pr && typeof pr === "object" && !this.lastPrReads.has(ref)) this.lastPrReads.set(ref, pr);
+    }
+  }
+
+  persistLastPrReads() {
+    const compact = (pr) => ({
+      ref: pr.ref ?? null, state: pr.state ?? null, ci: { state: pr.ci?.state ?? null }, mergeState: pr.mergeState ?? null,
+      headOid: pr.headOid ?? null, reviewDecision: pr.reviewDecision ?? null, isDraft: pr.isDraft === true, mergeable: pr.mergeable ?? null
+    });
+    const entries = [...this.lastPrReads].slice(-400).map(([ref, pr]) => [ref, compact(pr)]);
+    this.store.setLastPrReads(Object.fromEntries(entries));
   }
 
   // A verified terminal PR outcome from any path: the scan's poll, an
@@ -4123,11 +4144,16 @@ export class FleetSupervisor {
     // reviewed by a model (hub guard or local review) waits until it resets.
     const reviewedByModel = proactive && ((!remoteRequired && typeof this.runtime?.hubProactiveGuard?.evaluate === "function")
       || !remoteRequired || typeof this.deps.judgeProactiveUpdate === "function");
-    if (reviewedByModel && this.modelBudgetPause()) {
+    // A follow-through verification notice is not deferred: its watch is
+    // already closed, so it is sent unreviewed (as when the provider refuses
+    // for budget), never dropped.
+    const budgetPaused = reviewedByModel && Boolean(this.modelBudgetPause());
+    const sendUnreviewed = budgetPaused && metadata?.kind === "follow_through_verification";
+    if (budgetPaused) {
       this.usage.model("proactive", { skipped: "budget" });
-      return { posted: false, deferred: true, reason: "model_budget" };
+      if (!sendUnreviewed) return { posted: false, deferred: true, reason: "model_budget" };
     }
-    if (proactive && !remoteRequired && typeof this.runtime?.hubProactiveGuard?.evaluate === "function") {
+    if (!sendUnreviewed && proactive && !remoteRequired && typeof this.runtime?.hubProactiveGuard?.evaluate === "function") {
       const verdict = await this.runtime.hubProactiveGuard.evaluate({
         text: cleanContent,
         kind: metadata?.kind ?? "proactive_supervisor_delta",
@@ -4162,7 +4188,7 @@ export class FleetSupervisor {
       if (dedupeKey) this.store.recordSupervisorChatNotice(dedupeKey, cleanContent);
       this.store.recordProactiveChatAt(nowMs);
       return { posted: true, deliveredRemote: false, deliveredLocal, remoteRequired: false, messageId: stableMsgId };
-    } else if (proactive && (!remoteRequired || typeof this.deps.judgeProactiveUpdate === "function")) {
+    } else if (!sendUnreviewed && proactive && (!remoteRequired || typeof this.deps.judgeProactiveUpdate === "function")) {
       const recentMessages = sessionStore?.getSession?.("devices:supervisor:main")?.messages ?? [];
       const verdict = await reviewProactiveUpdateWithAgent({
         candidateText: cleanContent,
@@ -6489,6 +6515,7 @@ export class FleetSupervisor {
     const previous = this.store.snapshot;
     let usageBefore = null;
     try { usageBefore = this.usage.counters(); } catch { /* metering is optional */ }
+    try { this.loadLastPrReads(); } catch { /* an empty cache only costs one review */ }
     const guard = (name, fn, fallback) => withTimeout(Promise.resolve().then(fn), SOURCE_TIMEOUT_MS, name)
       .catch((error) => {
         sourceErrors[name] = clampText(error?.message ?? String(error), 200);
@@ -6577,6 +6604,7 @@ export class FleetSupervisor {
     ];
     const prs = this.withSettledPrs(await this.fetchPrs(inScope, config, run, sourceErrors, unreadPrs, askedPrs), unreadPrs);
     for (const [ref, pr] of prs) if (ref && pr && !unreadPrs.has(ref)) setBounded(this.lastPrReads, ref, pr);
+    this.persistLastPrReads();
     this.unreadPrRefs = new Set(unreadPrs);
 
     const infra = {
@@ -6985,7 +7013,8 @@ export class FleetSupervisor {
     const results = await mapLimit(now, JUDGE_CONCURRENCY, async ({ item }) => {
       let conversation;
       try { conversation = await readThreadConversation(item.thread, this.config); }
-      catch { return { error: "conversation unavailable" }; }
+      // No transcript, no model request: not metered as a judge call.
+      catch { return { error: "conversation unavailable", notStarted: true }; }
       const left = JUDGE_TICK_MS - (this.now() - judgeStart);
       if (left < JUDGE_MIN_CALL_MS) return { later: true };
       const capMs = Math.min(JUDGE_CALL_MS, left);
@@ -7015,7 +7044,7 @@ export class FleetSupervisor {
         return;
       }
       ran += 1;
-      this.usage.model("judge", { calls: 1, items: 1, ok: !result.error, model: this.config.judge?.model ?? null });
+      if (!result.notStarted) this.usage.model("judge", { calls: 1, items: 1, ok: !result.error, model: this.config.judge?.model ?? null });
       this.judgeTriedAt.set(thread.key, started);
       if (result.error) {
         failed += 1;
@@ -8188,6 +8217,10 @@ export class FleetSupervisor {
   // questions go out as they would have without it. Returns the ids of
   // questions never reviewed that this review did not settle either.
   async reviewOpenQuestions({ asked, byKey, items = [], unreadPrs = new Set(), fetchedPrs = new Map() }) {
+    // A thread whose source failed this scan, or whose Paseo host is
+    // offline, keeps its last read (lastThreads carries it): its question is
+    // reviewed with its chat and is not a change for the fingerprint.
+    byKey = new Map([...(this.lastThreads instanceof Map ? this.lastThreads : new Map()), ...(byKey ?? new Map())]);
     const unsettled = new Set();
     const review = this.config.review;
     if (!review?.enabled) return unsettled;

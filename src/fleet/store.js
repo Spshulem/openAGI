@@ -117,7 +117,8 @@ function emptyState() {
     contextRequestLog: {},
     terminalPrs: {},
     sourceHealth: {},
-    usage: {}
+    usage: {},
+    lastPrReads: {}
   };
 }
 
@@ -1767,7 +1768,8 @@ export class FleetStore {
       contextRequestLog: isObject(raw.contextRequestLog) ? raw.contextRequestLog : {},
       terminalPrs: isObject(raw.terminalPrs) ? pruneTerminalPrs({ ...raw.terminalPrs }, this.now()) : {},
       sourceHealth: isObject(raw.sourceHealth) ? raw.sourceHealth : {},
-      usage: isObject(raw.usage) ? raw.usage : {}
+      usage: isObject(raw.usage) ? raw.usage : {},
+      lastPrReads: isObject(raw.lastPrReads) ? raw.lastPrReads : {}
     };
   }
 
@@ -2286,6 +2288,17 @@ export class FleetStore {
 
   saveSoon() {
     this._save();
+  }
+
+  // The last read GitHub answered per PR, compact (only what review
+  // fingerprints and the Decisions cache key read), so a restart during a
+  // GitHub pause does not read as changed evidence. Saved with the next write.
+  lastPrReadsState() {
+    return { ...(this.state.lastPrReads ?? {}) };
+  }
+
+  setLastPrReads(reads) {
+    this.state.lastPrReads = isObject(reads) ? reads : {};
   }
 
   // When a session was last asked for decision context. An agent that
