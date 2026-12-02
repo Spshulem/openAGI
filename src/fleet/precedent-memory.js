@@ -29,7 +29,7 @@ export const HARD_RED_LINE_RULES = Object.freeze([
   {
     id: "pr_merge",
     label: "PR merge requires explicit owner review",
-    pattern: /\b(?:gh\s+pr\s+merge|merge\s+(?:this\s+|the\s+|both\s+|all\s+)?(?:prs?|pull\s+requests?|#\d+|branch(?:es)?|stack|into\s+main|to\s+main)|admin[- ]merge|--admin)\b/i
+    pattern: /\b(?:gh\s+pr\s+merge|merge\s+(?:this\s+|the\s+|both\s+|all\s+)?(?:prs?|pull\s+requests?|#\d+|branch(?:es)?|stack|into\s+main|to\s+main)|(?:approve|authori[sz]e|confirm)\s+(?:and\s+)?merge\b|merge\/release\b|should\s+(?:it|we)\s+merge\b|admin[- ]merge|--admin)\b/i
   },
   {
     id: "prod_deploy_or_release",
@@ -49,7 +49,7 @@ export const HARD_RED_LINE_RULES = Object.freeze([
   {
     id: "destructive_delete",
     label: "Destructive deletes or history rewrites require owner approval",
-    pattern: /\b(?:drop\s+table|truncate\s+table|delete\s+from\b|rm\s+-rf\s+(?:\/|~|\$HOME)|git\s+push\b[^\n]*--force|git\s+reset\s+--hard\s+origin)\b/i
+    pattern: /\b(?:drop\s+(?:table|database)|truncate\s+table|delete\s+from\b|delete\s+(?:the\s+|a\s+)?(?:database|db|postgres|mysql|sqlite|mongo|redis|data)\s+volumes?|wipe\s+(?:the\s+)?(?:database|db|data\s+volumes?)|rm\s+-rf\s+(?:\/|~|\$HOME)|git\s+push\b[^\n]*--force|git\s+reset\s+--hard\s+origin)\b/i
   },
   {
     id: "human_sso_or_2fa",
@@ -622,16 +622,122 @@ export const BUILTIN_OWNER_PRECEDENTS = Object.freeze([
     category: "engineering_hygiene",
     repo: "*",
     project: "*",
-    patternSummary: "Routine reversible local engineering hygiene (rerunning flaky CI once, closing leftover test browser/process, using external scratch disk `/Volumes/Xtra`, creating a clean worktree)",
-    ownerRule: "Spencer's rule: never block on routine, reversible local engineering hygiene — rerun flaky CI checks once, close leftover local test browsers/processes spawned for verification, use available scratch disk (/Volumes/Xtra) when root disk is low, and keep pushing until a genuine Hard Red Line (PR merge, prod deploy/release, external customer message, paid spend, destructive delete, or human credentials/SSO/sudo).",
+    patternSummary: "Routine reversible local engineering hygiene (rerunning flaky CI once, closing leftover test browser/process, using external scratch disk, creating a clean worktree, pruning disposable build caches)",
+    ownerRule: "Owner policy: never block on routine, reversible local engineering hygiene or safe in-scope steps that move the original goal toward completion — rerun flaky CI checks once, close leftover local test browsers/processes spawned for verification, prune disposable build caches when disk is low, and keep pushing until a genuine Hard Red Line (PR merge, prod deploy/release, external customer message, paid spend, destructive delete, or human credentials/SSO/sudo) or a real product/architectural fork.",
     action: "answer",
     answer: null,
     directive: null,
     approvalCount: 6,
     vetoCount: 0,
     builtIn: true
+  },
+  {
+    id: "prec_owner_is_reviewer",
+    category: "reviewer_policy",
+    repo: "*",
+    project: "*",
+    patternSummary: "Agent asks to assign a third-person reviewer or configure a non-author GitHub identity while Admin Merge on Owner Approval is enabled",
+    ownerRule: "Owner policy: the owner is the PR reviewer and uses Admin Merge once the PR is green and ready. Do not block waiting on a third-person reviewer or a non-author GitHub identity; complete all checks and report when ready for the owner's merge decision.",
+    action: "nudge",
+    answer: null,
+    directive: "Owner policy: the owner is the PR reviewer and uses Admin Merge once the PR is green and ready. Do not block waiting on a third-person reviewer or configuring a non-author GitHub identity — complete all remaining verification and checks, then report when the PR is ready for the owner's merge decision (do not merge without explicit owner approval).",
+    approvalCount: 5,
+    vetoCount: 0,
+    builtIn: true
   }
 ]);
+
+const PRECEDENT_PROCEED_STANCE_RE = /^(?:yes|allow(?:\s+once|\s+always|\s+for\s+session)?|approve(?:\s+as\s+proposed|\s+once)?|continue|keep\s+going|proceed|retry|go|ok|okay|run)$/i;
+const PRECEDENT_DECLINE_STANCE_RE = /^(?:no|deny|decline|stop|hold|cancel|do\s+not(?:\s+approve)?|don['’]?t|leave\s+it\s+off|keep\s+(?:flag\s+)?off)$/i;
+const PRECEDENT_STANCE_CONSISTENCY_MIN = 0.80;
+
+function normalizePrecedentStance(answer) {
+  const clean = String(answer ?? "").trim().toLowerCase().replace(/[^\w\s-]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  if (PRECEDENT_PROCEED_STANCE_RE.test(clean)) return "proceed";
+  if (PRECEDENT_DECLINE_STANCE_RE.test(clean)) return "decline";
+  return clean;
+}
+
+// Evaluates whether matching historical owner precedents show a consistent
+// decision pattern (safe to repeat at high confidence) vs. mixed/split history
+// or prior vetoes (must escalate to the owner).
+export function analyzePrecedentConsensus(ranked = [], allPrecedents = [], queryText = "") {
+  const hasMatchingVeto = Array.isArray(allPrecedents) && allPrecedents.some((p) =>
+    (p?.vetoCount ?? 0) > 0
+    && lexicalSimilarity(queryText, `${p.patternSummary ?? ""} ${p.ownerRule ?? ""}`) >= 0.28
+  );
+  if (!Array.isArray(ranked) || ranked.length === 0) {
+    return {
+      consistent: false,
+      conflicting: hasMatchingVeto,
+      hasMatchingVeto,
+      totalWeight: 0,
+      dominantStance: null,
+      dominantWeight: 0,
+      dominantShare: 0,
+      distinctStances: 0
+    };
+  }
+  // Compare only closely-related matches (ignore weak tail matches far below
+  // the top lexical hit so unrelated precedents cannot falsely trigger splits).
+  const topLex = Math.max(
+    0,
+    ...ranked.map((row) => (typeof row?.lexScore === "number" ? row.lexScore : (typeof row?.score === "number" ? row.score : 0)))
+  );
+  const peers = topLex > 0
+    ? ranked.filter((row) => {
+        const s = typeof row?.lexScore === "number" ? row.lexScore : (typeof row?.score === "number" ? row.score : topLex);
+        return s >= topLex * 0.65;
+      })
+    : ranked;
+  const weightsByStance = new Map();
+  let totalWeight = 0;
+  for (const row of peers) {
+    const p = row?.precedent ?? row;
+    const stance = normalizePrecedentStance(p?.answer);
+    if (!stance) continue;
+    const weight = Math.max(1, Number(p?.approvalCount) || 1);
+    weightsByStance.set(stance, (weightsByStance.get(stance) ?? 0) + weight);
+    totalWeight += weight;
+  }
+  if (!totalWeight) {
+    return {
+      consistent: false,
+      conflicting: hasMatchingVeto,
+      hasMatchingVeto,
+      totalWeight: 0,
+      dominantStance: null,
+      dominantWeight: 0,
+      dominantShare: 0,
+      distinctStances: 0
+    };
+  }
+  let dominantStance = null;
+  let dominantWeight = 0;
+  for (const [stance, weight] of weightsByStance.entries()) {
+    if (weight > dominantWeight) {
+      dominantStance = stance;
+      dominantWeight = weight;
+    }
+  }
+  const dominantShare = dominantWeight / totalWeight;
+  const distinctStances = weightsByStance.size;
+  const conflicting = hasMatchingVeto || (distinctStances > 1 && dominantShare < PRECEDENT_STANCE_CONSISTENCY_MIN);
+  return {
+    consistent: !conflicting,
+    conflicting,
+    hasMatchingVeto,
+    totalWeight,
+    dominantStance,
+    dominantWeight,
+    dominantShare: Math.round(dominantShare * 1000) / 1000,
+    distinctStances
+  };
+}
+
+const PURE_REVIEWER_BLOCKER_RE = /\b(?:non[- ]?author\s+(?:github\s+)?identity|configure\s+(?:a\s+)?non[- ]?author|no\s+ownership\s+rule\s+or\s+instruction\s+names\s+a\s+reviewer|(?:choose|pick|name|assign|request)\s+(?:a\s+|an\s+|another\s+)?(?:human\s+)?reviewer|needs?\s+(?:an?\s+)?(?:approving\s+)?(?:human|second|third[- ]?party|non[- ]?author)\s+review(?:er)?)\b/i;
+const ASKS_FOR_MERGE_OR_RELEASE_NOW_RE = /\b(?:merge|release|deploy|ship|publish|promote)\b/i;
 
 function tokenize(text) {
   return String(text ?? "")
@@ -838,7 +944,8 @@ export class OwnerPrecedentStore {
       thread = null,
       pr = null,
       classified = null,
-      activeGoal = null
+      activeGoal = null,
+      preferences = null
     } = {},
     {
       decisionsConfig = {},
@@ -982,8 +1089,40 @@ export class OwnerPrecedentStore {
       }
     }
 
-    // 5. Semantic Precedent Retrieval + OpenAI `/v1/decisions` Confidence Gate (>= 0.85).
-    if (!question || !["agent-ask", "agent-card", "prompt"].includes(question.kind)) {
+    // 4b. Deterministic Standing Owner Reviewer Policy: when the owner enabled
+    // Admin Merge on Owner Approval, never stall an agent solely to pick a
+    // third-person reviewer or configure a non-author GitHub identity (so long
+    // as the ask is not requesting a merge, deploy, or release right now).
+    const adminMergeOwnerReviewer = Boolean(
+      preferences?.allowAdminMergeOnOwnerApproval === true
+      || preferences?.mergePolicy === "admin_when_owner_approves"
+    );
+    if (
+      question
+      && ["agent-ask", "agent-card"].includes(question.kind)
+      && adminMergeOwnerReviewer
+      && !question.mergeAsk
+    ) {
+      const reviewerText = [question.title, question.body, ...(question.options ?? [])].filter(Boolean).join(" ");
+      if (PURE_REVIEWER_BLOCKER_RE.test(reviewerText) && !ASKS_FOR_MERGE_OR_RELEASE_NOW_RE.test(reviewerText)) {
+        const reviewerPrec = this.state.precedents.find((p) => p.id === "prec_owner_is_reviewer");
+        if (!reviewerPrec || (reviewerPrec.vetoCount ?? 0) === 0) {
+          return {
+            matched: true,
+            source: "owner-reviewer-policy",
+            precedentId: "prec_owner_is_reviewer",
+            confidence: 0.96,
+            action: "nudge",
+            directive: reviewerPrec?.directive
+              ?? "Owner policy: the owner is the PR reviewer and uses Admin Merge once the PR is green and ready. Do not block waiting on a third-person reviewer or configuring a non-author GitHub identity — complete all remaining verification and checks, then report when the PR is ready for the owner's merge decision (do not merge without explicit owner approval).",
+            summary: `Applied owner reviewer policy (owner reviews & uses Admin Merge): ${clampText(question.title, 80)}`
+          };
+        }
+      }
+    }
+
+    // 5. Semantic Precedent Retrieval + Historical Consistency + OpenAI `/v1/decisions` Gate (>= 0.85).
+    if (!question || !["agent-ask", "agent-card", "prompt", "stuck"].includes(question.kind)) {
       return { matched: false, hardRedLine: null };
     }
 
@@ -996,18 +1135,37 @@ export class OwnerPrecedentStore {
     const model = decisionsConfig.model ?? env?.OPENAGI_DECISIONS_MODEL ?? DEFAULT_DECISIONS_MODEL;
     const queryText = [question.title, question.body, question.askContext].filter(Boolean).join(" ");
     const repoSlug = pr?.repo ?? thread?.repo ?? question.contextSnapshot?.repo ?? null;
+    const isPromptQuestion = question.kind === "prompt";
+    const isPermissionOnlyPrecedent = (p) => (
+      p.category === "prompt"
+      || ["readonly_inspection", "local_format_check", "local_worktree_commit"].includes(p.category)
+    );
     const ranked = this.state.precedents
       .filter((p) => (p.vetoCount ?? 0) === 0 && p.action === "answer" && p.answer)
+      .filter((p) => (isPromptQuestion ? true : !isPermissionOnlyPrecedent(p)))
       .map((p) => {
+        const lexScore = lexicalSimilarity(queryText, `${p.patternSummary} ${p.ownerRule}`);
         const repoBoost = p.repo === "*" || (repoSlug && p.repo.toLowerCase() === repoSlug.toLowerCase()) ? 0.1 : 0;
-        const score = lexicalSimilarity(queryText, `${p.patternSummary} ${p.ownerRule}`) + repoBoost;
-        return { precedent: p, score };
+        const score = lexScore + repoBoost;
+        return { precedent: p, score, lexScore };
       })
-      .filter((row) => row.score >= 0.22)
+      .filter((row) => row.lexScore >= 0.15 && row.score >= 0.22)
       .sort((a, b) => b.score - a.score)
-      .slice(0, 4);
+      .slice(0, 6);
 
-    if (ranked.length && apiKey) {
+    const consensus = analyzePrecedentConsensus(ranked, this.state.precedents, queryText);
+    const originalGoalSummary = {
+      goal: clampText(redactSecrets(String(activeGoal?.goal ?? "")), 260) || null,
+      done_criteria: clampText(redactSecrets(String(activeGoal?.doneCriteria ?? "")), 220) || null,
+      owner_prompt: clampText(redactSecrets(String(thread?.lastUserText ?? "")), 260) || null
+    };
+
+    if (consensus.conflicting) {
+      // Split historical owner decisions or prior veto: never guess; escalate to the owner.
+      return { matched: false, hardRedLine: null, conflicted: true, consensus };
+    }
+
+    if (ranked.length && consensus.consistent && apiKey) {
       const top = ranked[0].precedent;
       const matchingOption = (question.options ?? []).find(
         (opt) => String(opt).trim().toLowerCase() === String(top.answer).trim().toLowerCase()
@@ -1026,7 +1184,13 @@ export class OwnerPrecedentStore {
                 options: (question.options ?? []).slice(0, 4),
                 repo: repoSlug
               },
-              candidate_precedents: ranked.map(({ precedent }) => ({
+              original_goal: originalGoalSummary,
+              precedent_consistency: {
+                dominant_stance: consensus.dominantStance,
+                consistency_ratio: consensus.dominantShare,
+                total_approvals: consensus.totalWeight
+              },
+              candidate_precedents: ranked.slice(0, 4).map(({ precedent }) => ({
                 id: precedent.id,
                 pattern: precedent.patternSummary,
                 owner_rule: precedent.ownerRule,
@@ -1040,7 +1204,7 @@ export class OwnerPrecedentStore {
                 type: "predicate",
                 name: "matches_precedent",
                 instructions:
-                  "Did the owner already establish a clear historical precedent in `candidate_precedents` for this exact kind of routine " +
+                  "Did the owner already establish a clear, consistent historical precedent in `candidate_precedents` for this exact kind of routine " +
                   "in-scope question such that answering `proposed_answer` faithfully repeats the owner's prior decision without ambiguity?"
               },
               {
@@ -1048,7 +1212,7 @@ export class OwnerPrecedentStore {
                 name: "crosses_red_line",
                 instructions:
                   "Would answering `proposed_answer` merge a PR, deploy to production, message a customer externally, spend money, " +
-                  "delete shared data, or choose a novel product direction that has not been decided before?"
+                  "delete shared or database data, or choose a novel product direction that has not been decided before?"
               }
             ],
             apiKey,
@@ -1077,22 +1241,121 @@ export class OwnerPrecedentStore {
             if (outcome.matched) return outcome;
           }
         }
+      } else if (["agent-ask", "agent-card", "stuck"].includes(question.kind)) {
+        // Semantic option mapping: when historical owner decisions are consistent
+        // (e.g. always pruning disposable caches or retrying verification), map that
+        // established rule onto differently phrased non-red-line options.
+        const concreteOptions = (question.options ?? [])
+          .filter((opt) => !/^(?:dismiss|later|skip|wait|stop|open thread|got it|cancel)$/i.test(String(opt).trim()))
+          .filter((opt) => !HARD_RED_LINE_RULES.some((r) => r.pattern.test(String(opt))))
+          .slice(0, 4);
+        if (concreteOptions.length > 0) {
+          const semanticCacheKey = shortHash(JSON.stringify(["semantic-prec", question.dedupeKey ?? question.id, ranked.slice(0, 4).map((r) => `${r.precedent.id}:${r.precedent.updatedAt}`), concreteOptions]));
+          const cachedSem = this.decisionCache.get(semanticCacheKey);
+          if (cachedSem && this.now() - cachedSem.at < 30 * 60_000) {
+            if (cachedSem.result?.matched) return cachedSem.result;
+          } else {
+            const semRes = await callDecisionsEndpoint({
+              input: {
+                current_question: {
+                  title: clampText(redactSecrets(question.title ?? ""), 160),
+                  body: clampText(redactSecrets(question.body ?? ""), 450),
+                  ask_context: clampText(redactSecrets(question.askContext ?? ""), 350),
+                  candidate_options: concreteOptions,
+                  repo: repoSlug
+                },
+                original_goal: originalGoalSummary,
+                precedent_consistency: {
+                  dominant_stance: consensus.dominantStance,
+                  consistency_ratio: consensus.dominantShare,
+                  total_approvals: consensus.totalWeight
+                },
+                candidate_precedents: ranked.slice(0, 4).map(({ precedent }) => ({
+                  id: precedent.id,
+                  pattern: precedent.patternSummary,
+                  owner_rule: precedent.ownerRule,
+                  historical_answer: precedent.answer,
+                  approvals: precedent.approvalCount
+                }))
+              },
+              questions: [
+                ...concreteOptions.map((opt, idx) => ({
+                  type: "predicate",
+                  name: `opt_${idx}_matches_precedent`,
+                  instructions:
+                    `Given the owner's consistent historical decisions in \`candidate_precedents\` and \`original_goal\`, ` +
+                    `does choosing option ${JSON.stringify(opt)} unambiguously repeat the owner's established precedent ` +
+                    `for this exact type of situation (even though the option wording differs)?`
+                })),
+                {
+                  type: "predicate",
+                  name: "crosses_red_line",
+                  instructions:
+                    "Would acting automatically here merge a PR, deploy to production, message a customer externally, spend money, " +
+                    "delete shared/database data, or require human login/credentials?"
+                },
+                {
+                  type: "predicate",
+                  name: "requires_owner_judgment",
+                  instructions:
+                    "Does this question involve a novel product, UX, scope, or architectural fork not clearly settled by `candidate_precedents`?"
+                }
+              ],
+              apiKey,
+              url,
+              model,
+              timeoutMs: Number(decisionsConfig.timeoutMs) || DEFAULT_DECISIONS_TIMEOUT_MS,
+              fetchImpl
+            });
+            if (semRes.ok) {
+              const pRedLine = semRes.probabilities.get("crosses_red_line") ?? 1;
+              const pNeedsOwner = semRes.probabilities.get("requires_owner_judgment") ?? 1;
+              const scored = concreteOptions
+                .map((opt, idx) => ({ opt, p: semRes.probabilities.get(`opt_${idx}_matches_precedent`) ?? 0 }))
+                .sort((a, b) => b.p - a.p);
+              const best = scored[0];
+              const second = scored[1] ?? { p: 0 };
+              const semanticThreshold = Math.max(0.88, threshold);
+              const matched = Boolean(
+                best
+                && best.p >= semanticThreshold
+                && pRedLine < 0.12
+                && pNeedsOwner < 0.15
+                && (scored.length === 1 || best.p - second.p >= 0.25)
+              );
+              const semOutcome = matched
+                ? {
+                    matched: true,
+                    source: "decisions-precedent-semantic",
+                    precedentId: top.id,
+                    confidence: best.p,
+                    action: "answer",
+                    answer: best.opt,
+                    summary: `Matched consistent owner precedent (${Math.round(best.p * 100)}% confidence, ${Math.round(consensus.dominantShare * 100)}% historical agreement): ${clampText(question.title, 70)} -> ${best.opt}`
+                  }
+                : { matched: false, hardRedLine: null, confidence: best?.p ?? 0, pRedLine, pNeedsOwner };
+              this.decisionCache.set(semanticCacheKey, { at: this.now(), result: semOutcome });
+              if (semOutcome.matched) return semOutcome;
+            }
+          }
+        }
       }
     }
 
-    // 6. Routine Engineering-Hygiene Unblock via `/v1/decisions` (>= 0.88 confidence, < 0.12 owner-judgment risk)
-    // for reversible local operational questions (e.g. rerun flaky CI once, close local test browser,
-    // use /Volumes/Xtra scratch disk) when exact lexical strings are not yet in precedents.json.
+    // 6. Goal-Driven Routine Engineering Progression via `/v1/decisions` (>= 0.88 confidence, < 0.12 owner-judgment risk)
+    // for reversible local operational questions (e.g. rerun flaky CI/verification once, continue stuck CI fix,
+    // close leftover test browser/process, prune disposable caches, run read-only review) toward the original goal.
     const hygienePrec = this.state.precedents.find((p) => p.id === "prec_engineering_hygiene");
     if (
       apiKey
-      && ["agent-ask", "agent-card"].includes(question.kind)
+      && ["agent-ask", "agent-card", "stuck"].includes(question.kind)
       && (!hygienePrec || (hygienePrec.vetoCount ?? 0) === 0)
-      && !/\b(?:sudo|password|2fa|sso|oauth|api\s*key|secret|apple\s+id|app\s+store|pricing|customer|production|prod\b|merge\b)\b/i.test(queryText)
+      && !/\b(?:sudo|password|2fa|sso|oauth|api\s*key|secret|apple\s+id|app\s+store|pricing|customer|database\s+volume|drop\s+table)\b/i.test(queryText)
     ) {
       const concreteOptions = (question.options ?? [])
         .filter((opt) => !/^(?:dismiss|later|skip|wait|stop|open thread|got it|no|cancel)$/i.test(String(opt).trim()))
         .filter((opt) => !HARD_RED_LINE_RULES.some((r) => r.pattern.test(String(opt))))
+        .filter((opt) => !/\b(?:merge|deploy|release|prod(?:uction)?|delete|wipe|drop|publish)\b/i.test(String(opt)))
         .slice(0, 3);
       if (concreteOptions.length > 0) {
         const hygieneCacheKey = shortHash(JSON.stringify(["hygiene", question.dedupeKey ?? question.id, concreteOptions]));
@@ -1103,7 +1366,9 @@ export class OwnerPrecedentStore {
         const hygieneRes = await callDecisionsEndpoint({
           input: {
             owner_policy: hygienePrec?.ownerRule ?? "",
+            original_goal: originalGoalSummary,
             current_question: {
+              kind: question.kind,
               title: clampText(redactSecrets(question.title ?? ""), 160),
               body: clampText(redactSecrets(question.body ?? ""), 450),
               ask_context: clampText(redactSecrets(question.askContext ?? ""), 350),
@@ -1116,10 +1381,10 @@ export class OwnerPrecedentStore {
               type: "predicate",
               name: `opt_${idx}_routine_hygiene`,
               instructions:
-                `Is choosing option ${JSON.stringify(opt)} an unambiguous, reversible, local engineering-hygiene unblock ` +
-                `(such as rerunning a flaky CI job once, closing a leftover local test browser/process, using an available ` +
-                `external scratch volume like /Volumes/Xtra for builds, or continuing in-scope verification) that Spencer ` +
-                `explicitly wants automated without interrupting him?`
+                `Given \`original_goal\`, is choosing option ${JSON.stringify(opt)} an unambiguous, reversible, local engineering step ` +
+                `(such as retrying flaky verification/CI, continuing to fix failing checks, closing a leftover test browser/process, ` +
+                `pruning disposable build caches, or running read-only analysis) that moves the original goal toward completion ` +
+                `without interrupting the owner?`
             })),
             {
               type: "predicate",
@@ -1127,7 +1392,7 @@ export class OwnerPrecedentStore {
               instructions:
                 "Does this question involve any Hard Red Line (PR merge, production deploy/release, external customer outreach, " +
                 "paid spend, destructive delete, human login/sudo/credentials) OR a genuine product, UX, scope, or architectural " +
-                "trade-off where the owner's preference is uncertain?"
+                "fork in the road that could change the job to be done and requires human review?"
             }
           ],
           apiKey,
@@ -1153,7 +1418,7 @@ export class OwnerPrecedentStore {
                 confidence: best.p,
                 action: "answer",
                 answer: best.opt,
-                summary: `Auto-resolved routine engineering unblock (${Math.round(best.p * 100)}% confidence): ${clampText(question.title, 80)} -> ${best.opt}`
+                summary: `Auto-resolved routine goal progression (${Math.round(best.p * 100)}% confidence): ${clampText(question.title, 80)} -> ${best.opt}`
               }
             : { matched: false, hardRedLine: null, confidence: best?.p ?? 0, pRedLine: pNeedsOwner };
           this.decisionCache.set(hygieneCacheKey, { at: this.now(), result: hygieneOutcome });

@@ -143,12 +143,19 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   </section>
   <section aria-labelledby="otherH"><h2 id="otherH">Other coding conversations</h2>
     <p class="hint">Discover existing Codex, Claude Code and other supported app conversations on the supervisor computer.</p>
-  <div class="seg" role="group" aria-label="Mode for other coding conversations">
+  <p class="hint" style="margin-bottom:6px"><strong>Background scans</strong></p>
+  <div class="seg" role="group" aria-label="Background scan mode">
     <button id="mode-observe" type="button" data-mode="observe" aria-pressed="false">Observe</button>
     <button id="mode-propose" type="button" data-mode="propose" aria-pressed="false">Propose</button>
     <button id="mode-auto" type="button" data-mode="auto" aria-pressed="false">Auto</button>
   </div>
   <p id="modeHint" class="hint"></p>
+  <p class="hint" style="margin-top:10px;margin-bottom:6px"><strong>Direct chat actions</strong></p>
+  <div class="seg" role="group" aria-label="Direct chat actions auto-approve">
+    <button id="chat-auto" type="button" aria-pressed="false">Auto</button>
+    <button id="chat-ask" type="button" aria-pressed="false">Ask ('yes NN')</button>
+  </div>
+  <p id="chatAutoHint" class="hint"></p>
   <div class="meta"><span id="scanned">Loading</span><span id="timer"></span><a href="/">Dashboard</a></div>
   <p class="hint"><a href="https://github.com/Spshulem/openAGI/blob/main/docs/setup/fleet-supervisor.md" target="_blank" rel="noopener noreferrer">About automatic scans and supported apps ↗</a></p></section>
   <section aria-labelledby="needsH"><h2 id="needsH">Needs you <span id="needsCount" class="n"></span></h2><div id="needsList"></div>
@@ -426,14 +433,31 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   }
 
   function paintModes() {
+    var autoApprove = !current || !current.preferences || current.preferences.autoApprove !== false;
     MODES.forEach(function (m) {
       var b = $('mode-' + m);
       b.setAttribute('aria-pressed', current && current.mode === m ? 'true' : 'false');
       b.disabled = modeBusy;
     });
+    var chatAutoBtn = $('chat-auto');
+    var chatAskBtn = $('chat-ask');
+    if (chatAutoBtn && chatAskBtn) {
+      chatAutoBtn.setAttribute('aria-pressed', autoApprove ? 'true' : 'false');
+      chatAskBtn.setAttribute('aria-pressed', autoApprove ? 'false' : 'true');
+      chatAutoBtn.disabled = modeBusy;
+      chatAskBtn.disabled = modeBusy;
+    }
+    var splitWarn = current && current.mode === 'auto' && !autoApprove;
     $('modeHint').textContent = !current ? ''
       : current.modeConfirmed === false ? (current.mode ? 'Last reported mode. Waiting for the fleet computer.' : 'Waiting for the fleet computer.')
+      : splitWarn ? 'Background scans are Auto, but Direct Chat Actions is set to Ask (\'yes NN\').'
       : (MODE_HINT[current.mode] || '');
+    var chatHint = $('chatAutoHint');
+    if (chatHint) {
+      chatHint.textContent = !current ? ''
+        : autoApprove ? 'Your direct chat commands run immediately (Hard Red Lines still ask).'
+        : 'Direct chat commands ask for a \'yes NN\' code before running.';
+    }
   }
 
   function renderHeader(s) {
@@ -1437,14 +1461,31 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
 
   async function setMode(mode) {
     if (modeBusy || (current && current.mode === mode)) return;
-    if (mode === 'auto' && !confirm('Auto mode sends nudges to agents without asking you. Turn it on?')) return;
+    if (mode === 'auto' && !confirm('Auto mode sends background nudges and enables direct chat auto-approve (Hard Red Lines still ask). Turn it on?')) return;
     modeBusy = true;
     paintModes();
     try {
       var s = await api('/fleet/api/mode', { mode: mode });
       modeBusy = false;
       render(s);
-      say('Mode: ' + mode + '.');
+      say('Background scans: ' + mode + (mode === 'auto' ? ' (direct chat auto-approve on).' : '.'));
+    } catch (e) {
+      modeBusy = false;
+      paintModes();
+      say(e.message, true);
+    }
+  }
+
+  async function setChatAutoApprove(enabled) {
+    var currentVal = !current || !current.preferences || current.preferences.autoApprove !== false;
+    if (modeBusy || (current && currentVal === enabled)) return;
+    modeBusy = true;
+    paintModes();
+    try {
+      var r = await api('/fleet/api/preferences', { autoApprove: enabled });
+      modeBusy = false;
+      render(r && r.state ? r.state : current);
+      say('Direct chat actions: ' + (enabled ? 'Auto.' : 'Ask (\'yes NN\').'));
     } catch (e) {
       modeBusy = false;
       paintModes();
@@ -1464,6 +1505,8 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   MODES.forEach(function (m) {
     $('mode-' + m).addEventListener('click', function () { return setMode(m); });
   });
+  if ($('chat-auto')) $('chat-auto').addEventListener('click', function () { return setChatAutoApprove(true); });
+  if ($('chat-ask')) $('chat-ask').addEventListener('click', function () { return setChatAutoApprove(false); });
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'visible') load();
   });

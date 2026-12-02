@@ -1234,6 +1234,24 @@ final class SharedSupervisorClient: ObservableObject {
     }
   }
 
+  func setFleetAutoApprove(_ enabled: Bool) async {
+    var req = URLRequest(url: AppState.buildURL(
+      base: baseURL,
+      path: "/fleet/api/preferences"))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["autoApprove": enabled])
+    req.timeoutInterval = 15
+    authed(&req)
+    do {
+      let (data, response) = try await session.data(for: req)
+      try AppState.ensureOK(response, data)
+      await FleetConsumer.shared.refresh()
+    } catch {
+      lastError = error.localizedDescription
+    }
+  }
+
   /// The reply's newest streamed text to draw, or nil once the transcript
   /// already holds this reply (one bubble, never two).
   var liveReplyText: String? {

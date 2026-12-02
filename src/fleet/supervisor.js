@@ -32,7 +32,7 @@ import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
-import { buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, needsOwnerDecision } from "./cards.js";
+import { buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, needsOwnerDecision } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { throttleFor } from "./github-throttle.js";
@@ -453,12 +453,16 @@ export function groupQuestions(asks, byKey) {
   const out = [];
   const titles = new Set();
   const groups = { limit: [], open: [], deliver: [] };
-  const single = (decision) => ({
-    ...decision.question,
-    threadKey: String(decision.threadKey ?? "").startsWith("infra:") ? null : (decision.threadKey ?? null),
-    prRef: decision.question.prRef ?? (decision.threadKey ? byKey.get(decision.threadKey)?.prRefs?.[0] : null) ?? null,
-    playbook: decision.playbook
-  });
+  const single = (decision) => {
+    const thread = decision.threadKey ? byKey.get(decision.threadKey) : null;
+    const explicitPrRef = extractExplicitQuestionPrRef(decision.question, thread?.repo ?? parsePrRef(decision.question?.prRef ?? thread?.prRefs?.[0])?.repo ?? null);
+    return {
+      ...decision.question,
+      threadKey: String(decision.threadKey ?? "").startsWith("infra:") ? null : (decision.threadKey ?? null),
+      prRef: explicitPrRef ?? decision.question.prRef ?? thread?.prRefs?.[0] ?? null,
+      playbook: decision.playbook
+    };
+  };
   for (const decision of asks) {
     const kind = decision.question.kind;
     // Only questions with the group's exact choices merge; a model-limit
@@ -1866,9 +1870,15 @@ export class FleetSupervisor {
     };
   }
 
-  setMode(mode) {
+  setMode(mode, { syncAutoApprove = true } = {}) {
     if (!MODES.includes(mode)) return null;
     const saved = this.store.setMode(mode);
+    if (mode === "auto" && syncAutoApprove !== false) {
+      const currentPrefs = this.store.preferences();
+      if (currentPrefs.autoApprove === false) {
+        this.store.savePreferences(applyPreferencePatch(currentPrefs, { autoApprove: true }, { now: this.now() }));
+      }
+    }
     if (mode !== "propose") {
       for (const action of this.store.actions(this.config.limits.maxActionsKept)) {
         if (action.status === "proposed") this.store.updateAction(action.id, { status: "stale", detail: "mode changed" });
@@ -5450,11 +5460,16 @@ export class FleetSupervisor {
     const card = (this.getState().cards ?? []).find((c) => c.id === id || c.questionId === id) ?? null;
     const question = this.store.question(card?.questionId ?? id);
     if (!question || question.status !== "open") return null;
+    const thread = question.threadKey ? (this.lastThreads.get(question.threadKey) ?? this.knownThreads.get(question.threadKey) ?? null) : null;
+    const fallbackRepo = card?.repo ?? thread?.repo ?? parsePrRef(card?.prRef ?? question.prRef)?.repo ?? null;
+    const explicitPrRef = extractExplicitQuestionPrRef(question, fallbackRepo);
+    const prRef = card?.prRef ?? explicitPrRef ?? question.prRef ?? null;
+    const prOverridden = Boolean(prRef && question.prRef && prRef !== question.prRef);
     return {
       card,
       question,
-      prRef: card?.prRef ?? question.prRef ?? null,
-      expectedHeadSha: card?.headSha ?? question.askedHead ?? null
+      prRef,
+      expectedHeadSha: card?.headSha ?? (prOverridden ? null : (question.askedHead ?? null))
     };
   }
 
@@ -6274,8 +6289,14 @@ export class FleetSupervisor {
     const unreadPrs = new Set();
     // An open question's PR and any ActiveWork PR are read too, even once
     // their thread moved to another PR or left the scan: a merge settles them.
+    const threadsByKeyNow = new Map(inScope.map((t) => [t.key, t]));
     const askedPrs = [
-      ...this.store.openQuestions().map((question) => question.prRef),
+      ...this.store.openQuestions().flatMap((question) => {
+        const t = question.threadKey ? (threadsByKeyNow.get(question.threadKey) ?? this.knownThreads.get(question.threadKey) ?? null) : null;
+        const fallbackRepo = t?.repo ?? question.contextSnapshot?.repo ?? parsePrRef(question.prRef)?.repo ?? null;
+        const explicit = extractExplicitQuestionPrRef(question, fallbackRepo);
+        return [explicit, question.prRef].filter(Boolean);
+      }),
       ...(this.activeWork.getActiveWork({ limit: 60 })?.items ?? []).map((item) => item?.prRef)
     ];
     const prs = this.withSettledPrs(await this.fetchPrs(inScope, config, run, sourceErrors, unreadPrs, askedPrs), unreadPrs);
@@ -6858,6 +6879,13 @@ export class FleetSupervisor {
       const checkout = checkoutOf(thread);
       if (checkout) perCheckout.set(checkout, (perCheckout.get(checkout) ?? 0) + 1);
     }
+    const isStaleMergedBranchPr = (thread, ref) => {
+      if (!ref || !this.mergedPrs?.has(ref)) return false;
+      const parsed = parsePrRef(ref);
+      if (!parsed) return false;
+      const mentions = new RegExp(`#${parsed.number}\\b`).test(`${thread.title ?? ""} ${thread.lastAgentText ?? ""} ${thread.lastUserText ?? ""}`);
+      return !mentions;
+    };
     const jobs = new Map();
     for (const thread of candidates) {
       if (thread.prRefs?.length && thread.kind !== "conductor") continue;
@@ -6878,11 +6906,11 @@ export class FleetSupervisor {
       // An unknown head (git failed) keeps the cached answer, and so does a
       // thread past this tick's lookup budget: the last answer beats none.
       if (fresh && (head === null || cached.head === head || spentOut)) {
-        if (cached.ref) withBranchRef(thread, cached.ref);
+        if (cached.ref && !isStaleMergedBranchPr(thread, cached.ref)) withBranchRef(thread, cached.ref);
         // No PR for this same head only (both unknown counts as the same):
         // a git failure after a known head, or a spent budget with a newer
         // head, leaves the answer unknown.
-        else if (cached.head === head) noPr(thread);
+        else if (cached.head === head || (cached.ref && isStaleMergedBranchPr(thread, cached.ref))) noPr(thread);
         continue;
       }
       // Another thread on the same branch and head already asks.
@@ -6890,7 +6918,7 @@ export class FleetSupervisor {
       if (jobs.has(lookupKey)) { jobs.get(lookupKey).threads.push(thread); continue; }
       if (spentOut) {
         // An expired PR still beats none; an expired "no PR" is unknown.
-        if (cached?.ref) withBranchRef(thread, cached.ref);
+        if (cached?.ref && !isStaleMergedBranchPr(thread, cached.ref)) withBranchRef(thread, cached.ref);
         continue;
       }
       spent[kind] += 1;
@@ -6910,8 +6938,8 @@ export class FleetSupervisor {
       else sourceErrors.prLookup = clampText(job.error?.message, 200);
       const ref = job.ok ? job.ref : job.cached?.ref;
       for (const thread of job.threads) {
-        if (ref) withBranchRef(thread, ref);
-        else if (job.ok) noPr(thread);
+        if (ref && !isStaleMergedBranchPr(thread, ref)) withBranchRef(thread, ref);
+        else if (job.ok || (ref && isStaleMergedBranchPr(thread, ref))) noPr(thread);
       }
     }
   }
@@ -7452,11 +7480,12 @@ export class FleetSupervisor {
         }
       }
       // Historical Owner-Decision Precedent Engine: auto-resolve read-only permissions
-      // (`prec_readonly_bash`) and high-confidence (`>= 0.85`) historical owner precedents
-      // without ever crossing Hard Red Lines (merges, prod deploys, external sends, spend, deletes, SSO).
+      // (`prec_readonly_bash`), owner reviewer policy, consistent historical owner
+      // precedents (`>= 0.85`), and reversible goal-progression steps without ever
+      // crossing Hard Red Lines (merges, prod deploys, external sends, spend, deletes, SSO).
       if (
         this.mode === "auto"
-        && ["prompt", "agent-ask", "agent-card"].includes(fields.kind)
+        && ["prompt", "agent-ask", "agent-card", "stuck"].includes(fields.kind)
         && fields.threadKey
         && !fields.mergeAsk
         && !store.mutedUntil(fields.threadKey)
@@ -7468,22 +7497,28 @@ export class FleetSupervisor {
       ) {
         const askActiveGoal = this.activeWork.findActiveGoalForThread(fields.threadKey, askPrRef);
         const precMatch = await this.precedentMemory.evaluateCandidate(
-          { question, thread: askThread, pr: askPr, activeGoal: askActiveGoal },
+          { question, thread: askThread, pr: askPr, activeGoal: askActiveGoal, preferences: store.preferences() },
           {
             decisionsConfig: this.config.decisions,
             env: this.deps.env ?? process.env,
             fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl
           }
         );
-        if (precMatch?.matched && precMatch.action === "answer" && precMatch.answer) {
+        const precResponse = precMatch?.matched
+          ? (precMatch.action === "answer" && precMatch.answer
+              ? { choice: precMatch.answer, message: fields.kind === "prompt" ? precMatch.answer : ownerDelivery(precMatch.answer) }
+              : (precMatch.action === "nudge" && precMatch.directive
+                  ? { choice: precMatch.answer || "owner policy", message: precMatch.directive }
+                  : null))
+          : null;
+        if (precResponse) {
           const targetThread = byKey.get(fields.threadKey) ?? askThread;
           const route = targetThread ? chooseRoute(targetThread, "auto", this.lastDelivery) : null;
           const uiKey = route === "computer-use" && targetThread ? uiTargetFor(targetThread)?.targetKey ?? null : null;
           if (targetThread && route && !(deferUi && route === "computer-use") && !(uiKey && typedInto.has(uiKey))) {
-            const msg = fields.kind === "prompt" ? precMatch.answer : ownerDelivery(precMatch.answer);
-            const sent = await this.deliverToAsker(question, precMatch.answer, msg, {
+            const sent = await this.deliverToAsker(question, precResponse.choice, precResponse.message, {
               startedAt: started,
-              ownerChoice: precMatch.answer
+              ownerChoice: precResponse.choice
             });
             if (sent?.delivery?.status === "sent") {
               sends += 1;
@@ -7491,8 +7526,8 @@ export class FleetSupervisor {
               autoAnsweredThreads.add(targetThread.key);
               this._lastTickAutoResolved.push(clampText(precMatch.summary, 110));
               if (uiKey) typedInto.add(uiKey);
-              store.answerQuestion(question.id, precMatch.answer);
-              this.resolveOutreach(question, precMatch.answer, "acted");
+              store.answerQuestion(question.id, precResponse.choice);
+              this.resolveOutreach(question, precResponse.choice, "acted");
               this.precedentMemory.recordApplication({
                 precedentId: precMatch.precedentId,
                 threadKey: targetThread.key,
@@ -7515,6 +7550,84 @@ export class FleetSupervisor {
         }
       }
       toNotify.push({ id: question.id, reopened: Boolean(question.reopened) });
+    }
+    // Re-evaluate existing open questions against newly learned consistent owner
+    // precedents, standing reviewer policy, and reversible goal-progression steps
+    // (bounded to 3 per tick, never crossing Hard Red Lines, never re-sending on
+    // the same thread within cooldown).
+    if (this.mode === "auto" && sends < config.limits.maxSendsPerTick) {
+      let existingPrecResolved = 0;
+      const currentPrefs = store.preferences();
+      for (const openQ of store.openQuestions()) {
+        if (existingPrecResolved >= 3 || sends >= config.limits.maxSendsPerTick) break;
+        if (!["agent-ask", "agent-card", "stuck"].includes(openQ.kind)) continue;
+        if (openQ.mergeAsk || !openQ.threadKey || isQuestionSnoozed(openQ, started)) continue;
+        if (autoAnsweredThreads.has(openQ.threadKey) || attempted.has(openQ.threadKey)) continue;
+        if (store.mutedUntil(openQ.threadKey)) continue;
+        const targetThread = byKey.get(openQ.threadKey) ?? null;
+        if (!targetThread || targetThread.watchOnly || targetThread.agentStatus === "running") continue;
+        if (!allowsAutonomousPaseoAction(targetThread, config)) continue;
+        const ledger = store.ledgerFor(targetThread.key);
+        const lastNudgeMs = Math.max(
+          Date.parse(ledger.lastNudgeAt ?? "") || 0,
+          Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0
+        );
+        if (started - lastNudgeMs < config.limits.nudgeCooldownMs) continue;
+        if ((ledger.attemptsWithoutProgress ?? 0) >= config.limits.maxNudgesWithoutProgress) continue;
+        const route = chooseRoute(targetThread, "auto", this.lastDelivery);
+        if (!route) continue;
+        const uiKey = route === "computer-use" ? uiTargetFor(targetThread)?.targetKey ?? null : null;
+        if ((deferUi && route === "computer-use") || (uiKey && typedInto.has(uiKey))) continue;
+        const openPrRef = extractExplicitQuestionPrRef(openQ, targetThread.repo) ?? openQ.prRef ?? targetThread.prRefs?.[0] ?? null;
+        const openPr = openPrRef ? (prs.get(openPrRef) ?? null) : null;
+        const openGoal = this.activeWork.findActiveGoalForThread(openQ.threadKey, openPrRef);
+        const precMatch = await this.precedentMemory.evaluateCandidate(
+          { question: openQ, thread: targetThread, pr: openPr, activeGoal: openGoal, preferences: currentPrefs },
+          {
+            decisionsConfig: this.config.decisions,
+            env: this.deps.env ?? process.env,
+            fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl
+          }
+        );
+        const precResponse = precMatch?.matched
+          ? (precMatch.action === "answer" && precMatch.answer
+              ? { choice: precMatch.answer, message: ownerDelivery(precMatch.answer) }
+              : (precMatch.action === "nudge" && precMatch.directive
+                  ? { choice: precMatch.answer || "owner policy", message: precMatch.directive }
+                  : null))
+          : null;
+        if (!precResponse) continue;
+        const sent = await this.deliverToAsker(openQ, precResponse.choice, precResponse.message, {
+          startedAt: started,
+          ownerChoice: precResponse.choice
+        });
+        if (sent?.delivery?.status === "sent") {
+          sends += 1;
+          existingPrecResolved += 1;
+          attempted.add(targetThread.key);
+          autoAnsweredThreads.add(targetThread.key);
+          this._lastTickAutoResolved.push(clampText(precMatch.summary, 110));
+          if (uiKey) typedInto.add(uiKey);
+          store.answerQuestion(openQ.id, precResponse.choice);
+          this.resolveOutreach(openQ, precResponse.choice, "acted");
+          this.precedentMemory.recordApplication({
+            precedentId: precMatch.precedentId,
+            threadKey: targetThread.key,
+            summary: precMatch.summary,
+            confidence: precMatch.confidence,
+            source: precMatch.source
+          });
+          store.recordAction({
+            kind: "nudge",
+            playbook: `precedent:${precMatch.precedentId}`,
+            threadKey: targetThread.key,
+            route: sent.delivery.route ?? route,
+            status: "sent",
+            reason: clampText(precMatch.summary, 240),
+            at
+          });
+        }
+      }
     }
     // Rebuilt with its carried members, a group can need fewer chunks: an
     // older chunk not asked again whose members all sit in a chunk of the

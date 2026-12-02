@@ -501,6 +501,39 @@ struct FleetActivityEvent: Decodable, Equatable, Identifiable {
   }
 }
 
+/// Owner-configurable Supervisor preferences reported on GET /fleet/api/state.
+struct FleetPreferences: Decodable, Equatable {
+  let autoApprove: Bool
+  let mergePolicy: String?
+  let allowAdminMergeOnOwnerApproval: Bool
+  let cadence: String?
+
+  enum CodingKeys: String, CodingKey {
+    case autoApprove, mergePolicy, allowAdminMergeOnOwnerApproval, cadence
+  }
+
+  init(
+    autoApprove: Bool = true,
+    mergePolicy: String? = nil,
+    allowAdminMergeOnOwnerApproval: Bool = false,
+    cadence: String? = nil
+  ) {
+    self.autoApprove = autoApprove
+    self.mergePolicy = mergePolicy
+    self.allowAdminMergeOnOwnerApproval = allowAdminMergeOnOwnerApproval
+    self.cadence = cadence
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    autoApprove = (try? c.decodeIfPresent(Bool.self, forKey: .autoApprove)) ?? true
+    mergePolicy = try? c.decodeIfPresent(String.self, forKey: .mergePolicy)
+    let explicitAdmin = try? c.decodeIfPresent(Bool.self, forKey: .allowAdminMergeOnOwnerApproval)
+    allowAdminMergeOnOwnerApproval = explicitAdmin ?? (mergePolicy == "admin_when_owner_approves")
+    cadence = try? c.decodeIfPresent(String.self, forKey: .cadence)
+  }
+}
+
 /// The supervisor's health, without its questions. Equatable so the overlay
 /// can watch it for height changes (the "Last scan failed" row).
 struct FleetStatus: Equatable {
@@ -510,14 +543,27 @@ struct FleetStatus: Equatable {
   let lastTickAt: String?
   let lastError: String?
   let nextTickAt: String?
+  let autoApprove: Bool?
+  let allowAdminMergeOnOwnerApproval: Bool
 
-  init(mode: String, enabled: Bool, running: Bool, lastTickAt: String?, lastError: String?, nextTickAt: String? = nil) {
+  init(
+    mode: String,
+    enabled: Bool,
+    running: Bool,
+    lastTickAt: String?,
+    lastError: String?,
+    nextTickAt: String? = nil,
+    autoApprove: Bool? = nil,
+    allowAdminMergeOnOwnerApproval: Bool = false
+  ) {
     self.mode = mode
     self.enabled = enabled
     self.running = running
     self.lastTickAt = lastTickAt
     self.lastError = lastError
     self.nextTickAt = nextTickAt
+    self.autoApprove = autoApprove
+    self.allowAdminMergeOnOwnerApproval = allowAdminMergeOnOwnerApproval
   }
 }
 
@@ -536,14 +582,24 @@ struct FleetState: Decodable, Equatable {
   /// The hub's decision cards (`cards`), trimmed to the brief the Needs You
   /// detail shows. Empty from a hub before them.
   var cards: [FleetCardBrief] = []
+  var preferences: FleetPreferences? = nil
 
   enum CodingKeys: String, CodingKey {
-    case mode, enabled, running, lastTickAt, nextTickAt, lastError, questions, snapshot, activityEvents, cards
+    case mode, enabled, running, lastTickAt, nextTickAt, lastError, questions, snapshot, activityEvents, cards, preferences
   }
   private enum SnapshotKeys: String, CodingKey { case threads }
 
   var status: FleetStatus {
-    FleetStatus(mode: mode, enabled: enabled, running: running, lastTickAt: lastTickAt, lastError: lastError, nextTickAt: nextTickAt)
+    FleetStatus(
+      mode: mode,
+      enabled: enabled,
+      running: running,
+      lastTickAt: lastTickAt,
+      lastError: lastError,
+      nextTickAt: nextTickAt,
+      autoApprove: preferences?.autoApprove,
+      allowAdminMergeOnOwnerApproval: preferences?.allowAdminMergeOnOwnerApproval ?? false
+    )
   }
 }
 
@@ -565,6 +621,7 @@ extension FleetState {
     threads = (rawThreads ?? []).compactMap { $0.value }
     activityEvents = ((try? c.decodeIfPresent([Lossy<FleetActivityEvent>].self, forKey: .activityEvents)) ?? []).compactMap { $0.value }
     cards = ((try? c.decodeIfPresent([Lossy<FleetCardBrief>].self, forKey: .cards)) ?? []).compactMap { $0.value }
+    preferences = try? c.decodeIfPresent(FleetPreferences.self, forKey: .preferences)
   }
 }
 
@@ -584,6 +641,9 @@ struct FleetCardBrief: Decodable, Equatable {
   let prRef: String?
   let prUrl: String?
   let ciState: String?
+  /// True when the hub confirmed this card is an open, non-draft, non-failing PR
+  /// eligible for safe owner Admin Merge (waiving required approving review only).
+  var adminMergeEligible: Bool = false
   /// Goal / Status / Decision / Recommendation (src/fleet/decision-view.js).
   /// Nil from a hub before it: the card keeps the older brief rendering.
   var decisionView: FleetDecisionView? = nil
@@ -617,7 +677,7 @@ struct FleetCardBrief: Decodable, Equatable {
   }
 
   enum CodingKeys: String, CodingKey {
-    case id, questionId, needsYou, kind, brief, recommendation, prRef, prUrl, ciState
+    case id, questionId, needsYou, kind, brief, recommendation, prRef, prUrl, ciState, adminMergeEligible
     case decisionView, primaryAction, secondaryAction, extraActions, suggestedReplies
     case questionItems, questionItemsSummary
   }
@@ -626,6 +686,7 @@ struct FleetCardBrief: Decodable, Equatable {
   init(id: String, questionId: String? = nil, needsYou: Bool = true, kind: String? = nil,
        context: String? = nil, currentState: String? = nil, whatChanged: String? = nil, decision: String? = nil,
        recommendation: String? = nil, prRef: String? = nil, prUrl: String? = nil, ciState: String? = nil,
+       adminMergeEligible: Bool = false,
        decisionView: FleetDecisionView? = nil, primaryAction: FleetCardAction? = nil, secondaryAction: FleetCardAction? = nil,
        extraActions: [FleetCardAction] = [], suggestedReplies: [String] = [],
        questionItems: [FleetQuestionItem] = [], questionItemsSummary: FleetQuestionItemsSummary? = nil) {
@@ -641,6 +702,7 @@ struct FleetCardBrief: Decodable, Equatable {
     self.prRef = prRef
     self.prUrl = prUrl
     self.ciState = ciState
+    self.adminMergeEligible = adminMergeEligible
     self.decisionView = decisionView
     self.primaryAction = primaryAction
     self.secondaryAction = secondaryAction
@@ -671,6 +733,7 @@ struct FleetCardBrief: Decodable, Equatable {
     prRef = try? c.decodeIfPresent(String.self, forKey: .prRef)
     prUrl = try? c.decodeIfPresent(String.self, forKey: .prUrl)
     ciState = try? c.decodeIfPresent(String.self, forKey: .ciState)
+    adminMergeEligible = (try? c.decodeIfPresent(Bool.self, forKey: .adminMergeEligible)) ?? false
     decisionView = try? c.decodeIfPresent(FleetDecisionView.self, forKey: .decisionView)
     primaryAction = try? c.decodeIfPresent(FleetCardAction.self, forKey: .primaryAction)
     secondaryAction = try? c.decodeIfPresent(FleetCardAction.self, forKey: .secondaryAction)
@@ -683,6 +746,42 @@ struct FleetCardBrief: Decodable, Equatable {
       .filter { seenItems.insert($0.itemId).inserted }
     questionItemsSummary = try? c.decodeIfPresent(FleetQuestionItemsSummary.self, forKey: .questionItemsSummary)
   }
+}
+
+/// Single-use consent token returned by POST /fleet/api/cards/:id/admin-merge { preview: true }.
+struct FleetAdminMergeConsent: Codable, Equatable {
+  let token: String
+  let action: String
+  let repo: String
+  let number: Int
+  let headSha: String
+  let baseRef: String
+  let expiresAt: String?
+
+  var payload: [String: Any] {
+    [
+      "token": token,
+      "action": action,
+      "repo": repo,
+      "number": number,
+      "headSha": headSha,
+      "baseRef": baseRef
+    ]
+  }
+}
+
+struct FleetAdminMergeOutcome: Decodable, Equatable {
+  let ok: Bool
+  let status: String?
+  let prRef: String?
+  let detail: String?
+  let consent: FleetAdminMergeConsent?
+}
+
+struct FleetAdminMergeResponse: Decodable {
+  let result: FleetAdminMergeOutcome?
+  let state: FleetState?
+  let error: String?
 }
 
 /// Where one question of a several-question ask stands, as the hub recorded
