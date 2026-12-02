@@ -171,11 +171,16 @@ export const INTENT_FAMILIES = Object.freeze({
     ].join("|"),
     tools: ["update_budget"]
   },
-  // Editable skills: "create a skill for AI SEO", "update the customer report skill", "save this workflow as a skill".
+  // Editable skills & Supervisor procedure/policy updates: "create a skill for AI SEO",
+  // "update the customer report skill", "save this workflow as a skill", or
+  // natural owner merge/review policy corrections typed in the owner's own turn.
   skills: {
     pattern: [
-      String.raw`(?:create|make|build|write|save|author|update|edit|modify|revise|improve|install)\b[^.!?\n]{0,90}?\bskills?\b`,
-      String.raw`(?:turn|save)\s+(?:this|that|it)\s+into\s+a\s+skill\b`
+      String.raw`(?:create|make|build|write|save|author|update|edit|modify|revise|improve|install|change)\b[^.!?\n]{0,90}?\b(?:skills?|procedures?|playbooks?|workflows?)\b`,
+      String.raw`(?:turn|save)\s+(?:this|that|it)\s+into\s+a\s+(?:skill|procedure|playbook)\b`,
+      String.raw`(?:we|i)\s+(?:don['’]?t|do\s+not)\s+need\b[^.!?\n]{0,40}?\b(?:a\s+)?(?:third[- ]?(?:person|party)|extra|independent|separate)\b[^.!?\n]{0,40}?\b(?:review(?:er)?|approval|gate)\b`,
+      String.raw`(?:don['’]?t|do\s+not|stop|never)\s+(?:ask|wait|require|demand|add)\b[^.!?\n]{0,40}?\b(?:a\s+|an\s+|for\s+(?:a\s+|an\s+)?)?(?:third[- ]?(?:person|party)|extra|independent|separate)\b[^.!?\n]{0,40}?\b(?:review(?:er)?|approval|gate)\b`,
+      String.raw`(?:remember(?:\s+that)?|from\s+now\s+on|going\s+forward)\b[^.!?\n]{0,90}?\b(?:review(?:er)?|third[- ]?(?:person|party)|admin[- ]?merge|merge\s+policy|skills?|procedures?|playbooks?)\b`
     ].join("|"),
     tools: ["create_skill", "update_skill", "read_skill"]
   },
@@ -204,10 +209,26 @@ export const INTENT_FAMILIES = Object.freeze({
 const FAMILY_PATTERNS = new Map(Object.entries(INTENT_FAMILIES).map(([name, family]) =>
   [name, new RegExp(`${LEAD}${family.pattern ? `(?:${family.pattern})` : `(?:${family.verbs})\\b`}`, "i")]));
 
+function stripQuotedText(text) {
+  return String(text ?? "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/~~~[\s\S]*?~~~/g, " ")
+    .replace(/^\s*>.*$/gm, " ")
+    .replace(/^(?: {4}|\t).*$/gm, " ")
+    .replace(/`+[^`]*`+/g, " ")
+    .replace(/[“"][^”"]*[”"]/g, " ")
+    .replace(/(?<![A-Za-z0-9])['‘](?!yes\s+\d+['’])(?:[^'’\n]|(?<=[A-Za-z])['’](?=[A-Za-z])){1,300}['’](?![A-Za-z0-9])/gi, " ")
+    .trim();
+}
+
 export function intentFamilies(text) {
   const value = String(text ?? "");
+  const unquoted = stripQuotedText(value);
   return Object.entries(INTENT_FAMILIES)
-    .filter(([name, family]) => FAMILY_PATTERNS.get(name).test(value) && (!family.nouns || family.nouns.test(value)))
+    .filter(([name, family]) => {
+      const target = name === "skills" ? unquoted : value;
+      return FAMILY_PATTERNS.get(name).test(target) && (!family.nouns || family.nouns.test(target));
+    })
     .map(([name]) => name);
 }
 

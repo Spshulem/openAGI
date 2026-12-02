@@ -573,6 +573,27 @@ test("a close and reopen inside the debounce window alerts again", async (t) => 
   assert.deepEqual(h.sent.map((s) => s.collapseId), ["fq1", "fq1"]);
 });
 
+// The owner's Later hides a question until its snooze ends, then it simply
+// comes back: off the list it is pruned from notified, and on its return it
+// must not alert again (nor alert for the first time: the owner saw it).
+test("a question the owner snoozed with Later never alerts when it comes back", async (t) => {
+  const h = harness(t, { questions: [question("fq1"), question("fq2")] });
+  await h.push.flush();
+  assert.deepEqual(h.sent.map((s) => s.collapseId), ["fq1", "fq2"]);
+  const snooze = { snoozedAt: new Date(T0).toISOString(), snoozedUntil: new Date(T0 + 4 * 60 * MIN).toISOString() };
+  // Snoozed: off the state's questions.
+  h.state.questions = [question("fq2")];
+  await h.push.flush();
+  // Back, carrying its snooze; fq3 was snoozed before any alert went out.
+  h.state.questions = [question("fq1", snooze), question("fq2"), question("fq3", snooze)];
+  await h.push.flush();
+  assert.deepEqual(h.sent.map((s) => s.collapseId), ["fq1", "fq2"]);
+  // A question never snoozed still alerts.
+  h.state.questions.push(question("fq4"));
+  await h.push.flush();
+  assert.deepEqual(h.sent.map((s) => s.collapseId), ["fq1", "fq2", "fq4"]);
+});
+
 test("failed activity starts and updates retry on a quiet fleet", async (t) => {
   for (const failure of [new Error("network down"), { __status: 429, ok: false }, { __status: 503, ok: false }]) {
     await t.test(failure instanceof Error ? "network" : String(failure.__status), async (t) => {

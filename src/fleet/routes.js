@@ -68,6 +68,13 @@ function sanitizeActorSegment(raw, maxLen = 64) {
 }
 
 const NATIVE_OWNER_CLIENTS = new Set(["openagi-mac", "openagi-ios"]);
+const FORWARDED_ACTOR_RE = /^(?:(?:agent|session|client|node):[A-Za-z0-9._:@/-]{1,64}|api-token|api-client)$/;
+
+function sanitizeForwardedActor(raw) {
+  const clean = String(raw ?? "").trim();
+  if (!clean || clean.toLowerCase() === "owner") return null;
+  return FORWARDED_ACTOR_RE.test(clean) ? clean : null;
+}
 
 // Resolve who initiated an HTTP /fleet/api/* request from server-verified auth
 // context and client headers.
@@ -76,7 +83,9 @@ const NATIVE_OWNER_CLIENTS = new Set(["openagi-mac", "openagi-ios"]);
 //   (a) the owner's own cookie-authenticated browser UI (or same-origin
 //       unauthenticated loopback UI) without bearer/query-token auth;
 //   (b) a cryptographically authenticated owner-proxy or mobile-owner node
-//       request (recorded as { by: "owner", via: "node:<id>" });
+//       request (recorded as { by: "owner", via: "node:<id>" }), unless a
+//       paired owner-proxy worker explicitly downgraded a non-owner local
+//       caller via X-OpenAGI-Forwarded-Actor;
 //   (c) the native Mac or iOS app sending X-OpenAGI-Client: openagi-mac or
 //       openagi-ios alongside a verified owner bearer token
 //       (recorded as { by: "owner", via: "client:openagi-mac" | "client:openagi-ios" }).
@@ -98,9 +107,19 @@ export function resolveFleetRequestActor(req, {
   if (sessionId) return { by: `session:${sessionId}`, via: null };
 
   const verifiedNodeId = sanitizeActorSegment(requestNodeId);
-  if ((ownerProxyAuthenticated || mobileOwnerAuthenticated) && verifiedNodeId) {
+  const forwardedHop = ownerProxyAuthenticated
+    || (ownerTokenAuthenticated && String(headers["x-openagi-main-hop"] ?? "").trim() === "1");
+  const forwardedActor = forwardedHop
+    ? sanitizeForwardedActor(headers["x-openagi-forwarded-actor"])
+    : null;
+  if (ownerProxyAuthenticated && verifiedNodeId) {
+    if (forwardedActor) return { by: forwardedActor, via: `node:${verifiedNodeId}` };
     return { by: "owner", via: `node:${verifiedNodeId}` };
   }
+  if (mobileOwnerAuthenticated && verifiedNodeId) {
+    return { by: "owner", via: `node:${verifiedNodeId}` };
+  }
+  if (forwardedActor) return { by: forwardedActor, via: null };
 
   const clientHeader = sanitizeActorSegment(headers["x-openagi-client"]);
   const clientHeaderLower = clientHeader ? clientHeader.toLowerCase() : null;
@@ -196,7 +215,10 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
       if (!question) return fail(409, "Only a question the review closed can be reopened.");
       return ok({ question, state: state() });
     }
-    const open = (state().questions ?? []).find((q) => q?.id === id);
+    // A snoozed question (the owner's Later) is off the list but still open:
+    // it can be answered or dismissed by id.
+    const current = state();
+    const open = [...(current.questions ?? []), ...(current.snoozedQuestions ?? [])].find((q) => q?.id === id);
     if (body.dismiss === true) {
       if (!open) return fail(404, "No open question with that id.");
       const question = await supervisor.dismissQuestion(id);
@@ -757,8 +779,10 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         if (!cardIds && !filter && op !== "merge_green" && op !== "fix_ci") {
           return fail(400, "Pass explicit cardIds or filter ('green_prs', 'ci_failed', 'questions', 'all').");
         }
-        const value = typeof body.value === "string" ? body.value.trim() : null;
-        if (value && value.length > REPLY_MAX) return fail(400, "Option value is too long.");
+        // Later's hours may come as a number; every other value is text.
+        const value = typeof body.value === "string" ? body.value.trim()
+          : (op === "defer" && typeof body.value === "number" && Number.isFinite(body.value) ? body.value : null);
+        if (typeof value === "string" && value.length > REPLY_MAX) return fail(400, "Option value is too long.");
         try {
           const result = await supervisor.batchActCards({
             op, filter, cardIds, value, ...sendOptions,
@@ -810,9 +834,11 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         }
         const body = (await readObject(readBody)) ?? {};
         const op = typeof body.op === "string" ? body.op.trim() : "primary";
-        const value = typeof body.value === "string" ? body.value.trim() : null;
+        // Later's hours may come as a number; every other value is text.
+        const value = typeof body.value === "string" ? body.value.trim()
+          : (op.toLowerCase() === "defer" && typeof body.value === "number" && Number.isFinite(body.value) ? body.value : null);
         const maxLen = op.toLowerCase() === "reply" ? REPLY_MAX : ANSWER_MAX;
-        if (value && value.length > maxLen) return fail(400, "Option value is too long.");
+        if (typeof value === "string" && value.length > maxLen) return fail(400, "Option value is too long.");
         // An item answer is never cut short: too long is refused, with the
         // limit, so the owner's full text stays in their draft.
         const longItem = Array.isArray(body.items)

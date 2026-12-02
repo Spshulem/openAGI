@@ -963,11 +963,11 @@ function sentAtOf(entry) {
 
 // The agent's last real message (never a synthetic limit notice or an error).
 function replyAt(thread) {
-  return thread.lastAgentFullAt !== undefined ? thread.lastAgentFullAt : thread.lastAgentAt;
+  return thread?.lastAgentFullAt !== undefined ? thread.lastAgentFullAt : thread?.lastAgentAt;
 }
 
 function repliedAfter(thread, entry) {
-  if (thread.agentStatus === "running") return false;
+  if (!thread || thread.agentStatus === "running") return false;
   const reply = Date.parse(replyAt(thread) ?? "");
   const sent = Date.parse(sentAtOf(entry) ?? "");
   return Number.isFinite(reply) && Number.isFinite(sent) && reply > sent;
