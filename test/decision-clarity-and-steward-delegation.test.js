@@ -321,6 +321,7 @@ test("FleetSupervisor delegates operational disk blockers to standing steward wi
     assert.equal(delivered.length, 1);
     assert.equal(delivered[0].thread.key, stewardThread.key);
     assert.equal(delivered[0].playbook, "steward:disk_cleanup");
+    assert.match(delivered[0].message, /on host srv_local/i, "delegated message must name the affected host");
     assert.match(delivered[0].message, /Do NOT delete persistent database\/data volumes/i);
     assert.equal(res1.delegatedIds.has(qDisk1.id), true);
     assert.equal(res1.delegatedIds.has(qDisk2.id), true);

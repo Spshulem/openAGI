@@ -1454,7 +1454,19 @@ export class FleetSupervisor {
         : steward.domain === "runner_capacity"
           ? "Inspect shared runner capacity and queue health, clear stuck or stale ephemeral runner resources if safe and reversible, and report when capacity is healthy again. Do NOT force-merge PRs or delete persistent data."
           : "Inspect the reported operational blocker, apply only safe reversible remediation within your standing scope, and report status. Do NOT delete persistent database/data volumes, merge PRs, or deploy to production.";
-      const message = `${SUPERVISOR_PREFIX} Standing ${steward.domain.replace(/_/g, " ")} request: "${blockedLabel}" hit an operational blocker (${summary}). ${domainGuidance} Reply with before/after status once checked.`;
+      const hostLabel = clampText(
+        blockedThread?.meta?.paseoServerLabel
+        ?? blockedThread?.meta?.paseoHostName
+        ?? blockedThread?.meta?.hostName
+        ?? blockedThread?.host
+        ?? "",
+        80
+      );
+      const affectedHost = hostLabel && host && hostLabel.toLowerCase() !== String(host).toLowerCase()
+        ? `${hostLabel} (${clampText(host, 64)})`
+        : clampText(hostLabel || host || "", 80);
+      const hostClause = affectedHost ? ` on host ${affectedHost}` : "";
+      const message = `${SUPERVISOR_PREFIX} Standing ${steward.domain.replace(/_/g, " ")} request${hostClause}: "${blockedLabel}" hit an operational blocker (${summary}). ${domainGuidance} Reply with before/after status once checked.`;
       const queueBehindTurn = String(stewardThread.agentStatus ?? "").toLowerCase() === "running";
       attemptedDelivery = true;
       let delivery = null;
