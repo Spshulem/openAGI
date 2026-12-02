@@ -756,6 +756,20 @@ test("decision context does not resurface an already-answered historical offer f
   });
   assert.doesNotMatch(ctx.decision ?? "", /open a follow-up PR/i);
   assert.equal(ctx.decision, null);
+
+  // Concrete non-question titles and non-generic options must not be overridden
+  // by an unrelated follow-up offer in the agent summary.
+  const concreteTitleCtx = buildDecisionContext({
+    question: {
+      id: "fq_concrete_title",
+      kind: "agent-ask",
+      title: "Choose PostgreSQL or SQLite for the production store",
+      body: "",
+      options: ["PostgreSQL", "SQLite"]
+    },
+    agentSummary: "I'll run the migration tests in a follow-up PR if you want."
+  });
+  assert.equal(concreteTitleCtx.decision, "Choose PostgreSQL or SQLite for the production store");
 });
 
 test("steward delegation preserves mixed multi-question asks and restores blockers when background CLI delivery fails", async () => {

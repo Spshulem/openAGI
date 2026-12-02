@@ -638,6 +638,9 @@ export function buildDecisionContext({
   const activeItem = items.find((it) => String(it?.itemId ?? "") === String(question?.meta?.itemId ?? "")) ?? items[0] ?? null;
   const askedLine = prose(String(question?.card || question?.body || "").split(/\n/).find((l) => /\?\s*$/.test(l.trim())), 280);
   const titleLine = prose(question?.title, 200);
+  const hasGenericOrNoOptions = !(Array.isArray(question?.options) && question.options.some(
+    (opt) => !/^(?:yes|no|approve|decline|confirm|cancel|proceed|continue|hold|wait|dismiss|later|skip|open\s+thread|view\s+chat)$/i.test(String(opt ?? "").trim())
+  ));
   const decision = supplied?.decision
     || (activeItem?.question ? prose(activeItem.question, 280) : null)
     || (followUp?.verificationQuestion ? prose(followUp.verificationQuestion, 280) : null)
@@ -648,8 +651,8 @@ export function buildDecisionContext({
     || (titleLine && !GENERIC_ASK_RE.test(titleLine) && /\?\s*$/.test(titleLine) ? titleLine : null)
     || agentNamedDecision(agentSummary, recentMessages)
     || (agentOwnerAction(agentSummary, recentMessages) ? `Do this yourself: ${agentOwnerAction(agentSummary, recentMessages)}` : null)
-    || agentOfferOrWaitSentence(agentSummary, recentMessages)
     || (titleLine && !GENERIC_ASK_RE.test(titleLine) ? titleLine : null)
+    || (hasGenericOrNoOptions ? agentOfferOrWaitSentence(agentSummary, recentMessages) : null)
     || null;
 
   // What changed, without repeating the blocker or the question verbatim.
