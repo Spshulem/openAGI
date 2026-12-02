@@ -7,6 +7,7 @@ import { clampTailLines, clampText, clampTextLines, parsePaseoThreadKey, parsePr
 import { buildDecisionView, alignActionsWithDecisionView, cleanSuggestedReplies, cleanDecisionProse } from "./decision-view.js";
 import { questionItemsFor, withItemState, mainDecisionItem, GROUP_OPTION_RE } from "./decision-items.js";
 import { asksToMergePr } from "./policy.js";
+import { classifyErrorText } from "./errors.js";
 import { buildDecisionContext, groupItemName, isGenericAsk, renderDecisionContext, shouldHoldForContext } from "./decision-context.js";
 import { buildProgressivePreferenceCards, isSuppressedByQuietCadence, normalizePreferences, SAFE_SLICES } from "./preferences.js";
 
@@ -84,7 +85,45 @@ function questionHasVerifiedOwnerBlocker(question, { kind = null } = {}) {
 export function isSupervisorFollowThrough(question, { kind = question?.kind ?? null } = {}) {
   if (kind === "deliver") return true;
   if (kind !== "stuck") return false;
-  return !question?.meta?.failoverHeld && !String(question?.dedupeKey ?? "").startsWith("failover-blocked:");
+  return !isFailoverHold(question);
+}
+
+function isFailoverHold(question) {
+  return Boolean(question?.meta?.failoverHeld) || String(question?.dedupeKey ?? "").startsWith("failover-blocked:");
+}
+
+// Errors the Supervisor retries on its own, with backoff (policy resume):
+// the provider was busy or the connection dropped. A sign-in, provider auth,
+// a usage or model cap, a full disk, a load-balancer account problem or an
+// error it cannot classify stays the owner's.
+const RETRIED_ERROR_KINDS = new Set(["overloaded", "network"]);
+
+// Routine recovery, owned by the agent and the Supervisor, not the owner:
+// - a PR whose checks failed or that needs a rebase (card kind ci_failed):
+//   the agent fixes or rebases and re-verifies, and the Supervisor nudges it
+//   there (ci-finished, Fix CI). A merge ask on a red head is not a merge
+//   decision yet; it comes back as one once the head is green again.
+// - a session that stopped on a transient provider error: retried.
+// A held provider failover stays the owner's whatever the PR's checks say.
+export function isRoutineRecovery(question, { kind = question?.kind ?? null } = {}) {
+  if (!question || isFailoverHold(question)) return false;
+  if (kind === "ci_failed") return true;
+  if (question.kind === "session-error") {
+    const error = classifyErrorText([question.body, question.askContext].filter(Boolean).join("\n"));
+    return RETRIED_ERROR_KINDS.has(error?.kind);
+  }
+  return false;
+}
+
+// Where an owner's dismissal of a notice holds (store.holdNotices): a chat's
+// finished notices and transient session errors (each turn's notice has its
+// own key), and the Supervisor's send-failure report (any chat). Null for
+// everything else: those hold on their own key, as before.
+export function noticeHoldScope(question) {
+  const kind = question?.kind ?? null;
+  if ((kind === "completed" || kind === "session-error") && question?.threadKey) return `${kind}:${question.threadKey}`;
+  if (kind === "deliver") return "deliver";
+  return null;
 }
 
 export function needsOwnerDecision(question, { kind = question?.kind ?? null } = {}) {
@@ -95,6 +134,7 @@ export function needsOwnerDecision(question, { kind = question?.kind ?? null } =
   // By the question's own kind: a card passes its display kind (blocker,
   // ci_failed), which does not say where the question came from.
   if (isSupervisorFollowThrough(question, { kind: question?.kind ?? kind }) && !verifiedBlocker) return false;
+  if (isRoutineRecovery(question, { kind }) && !verifiedBlocker) return false;
   return true;
 }
 

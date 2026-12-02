@@ -1,0 +1,243 @@
+// Needs You: routine recovery stays with the agent and the Supervisor, and
+// a dismissed notice does not come back.
+// - A PR whose checks failed or that needs a rebase is the agent's to fix
+//   (the Supervisor nudges it there); a session that stopped on a transient
+//   provider error is the Supervisor's to retry. Neither counts.
+// - Hard forks still count: a green merge ask, a held provider failover, a
+//   sign-in or provider-auth error, an error nobody can classify, and any
+//   verified owner blocker.
+// - The owner dismisses a chat's finished notice: that chat's next finished
+//   turns do not raise another one (each turn used to get its own key, so
+//   on 2026-12-02 one chat raised ~20 in 9 hours and dismissals "recurred").
+//   The same for the send-failure report. A decision is never held.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { isRoutineRecovery, needsOwnerDecision, noticeHoldScope } from "../src/fleet/cards.js";
+import { FleetStore, NOTICE_HOLD_MS } from "../src/fleet/store.js";
+
+const q = (kind, extra = {}) => ({ status: "open", kind, ...extra });
+
+test("routine CI failure and transient-error recovery are not owner decisions; hard forks still are", () => {
+  // A merge ask whose head went red, or that needs a rebase: card kind ci_failed.
+  assert.equal(needsOwnerDecision(q("ready", { prRef: "o/r#1" }), { kind: "ci_failed" }), false, "red CI on a merge ask");
+  assert.equal(needsOwnerDecision(q("agent-ask", { mergeAsk: true }), { kind: "ci_failed" }), false, "needs rebase");
+  // The same ask on a green head is still the owner's merge decision.
+  assert.equal(needsOwnerDecision(q("ready", { prRef: "o/r#1" }), { kind: "merge_ready" }), true);
+  // A held failover stays the owner's even when its PR's checks are red.
+  assert.equal(needsOwnerDecision(q("stuck", { dedupeKey: "failover-blocked:c:0", meta: { failoverHeld: "x" } }), { kind: "ci_failed" }), true);
+  // A verified owner blocker on a red PR stays the owner's.
+  assert.equal(needsOwnerDecision(q("ready", { meta: { ownerBlocker: true } }), { kind: "ci_failed" }), true);
+
+  // Transient provider errors: retried with backoff by the Supervisor.
+  assert.equal(needsOwnerDecision(q("session-error", { body: "API Error: 529 Overloaded" }), { kind: "blocker" }), false);
+  assert.equal(needsOwnerDecision(q("session-error", { body: "stream disconnected before completion" }), { kind: "blocker" }), false);
+  assert.equal(needsOwnerDecision(q("session-error", { body: "Selected model is at capacity. Please try a different model." }), { kind: "blocker" }), false);
+  // Hard forks: sign-in, provider auth, caps, disk, unknown.
+  for (const body of [
+    "Not logged in · Please run /login",
+    "503 Service Unavailable: auth_not_found: no auth available (providers=codex, model=gpt-6.2-sol)",
+    "You've hit your usage limit",
+    "ENOSPC: no space left on device",
+    "API Error 400: unknown model provider",
+    ""
+  ]) assert.equal(needsOwnerDecision(q("session-error", { body }), { kind: "blocker" }), true, body || "(no text)");
+  assert.equal(needsOwnerDecision(q("session-error", { body: "Overloaded", meta: { ownerBlocker: true } }), { kind: "blocker" }), true);
+
+  assert.equal(isRoutineRecovery(q("agent-ask")), false);
+  assert.equal(isRoutineRecovery(q("completed")), false);
+});
+
+test("hold scopes: a chat's finished notices and errors, and the send-failure report", () => {
+  assert.equal(noticeHoldScope({ kind: "completed", threadKey: "paseo:s.a" }), "completed:paseo:s.a");
+  assert.equal(noticeHoldScope({ kind: "session-error", threadKey: "paseo:s.a" }), "session-error:paseo:s.a");
+  assert.equal(noticeHoldScope({ kind: "deliver", threadKeys: ["a", "b"] }), "deliver");
+  for (const kind of ["agent-ask", "ready", "stuck", "agent-card", "suggestion", "prompt"]) {
+    assert.equal(noticeHoldScope({ kind, threadKey: "paseo:s.a" }), null, kind);
+  }
+});
+
+test("a notice hold survives a restart and ends after a day", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "notice-hold-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let now = Date.parse("2026-12-02T05:00:00Z");
+  const store = new FleetStore({ dir, now: () => now });
+  store.holdNotices("completed:paseo:s.a");
+  const reopened = new FleetStore({ dir, now: () => now });
+  assert.equal(reopened.noticeHeld("completed:paseo:s.a"), true);
+  assert.equal(reopened.noticeHeld("completed:paseo:s.b"), false, "another chat is not held");
+  now += NOTICE_HOLD_MS + 1;
+  assert.equal(reopened.noticeHeld("completed:paseo:s.a"), false);
+});
+
+// One Paseo chat whose turns keep finishing; `turn` changes what it says.
+function paseoChat(state) {
+  const agent = () => ({
+    id: "agent-1",
+    title: "Sales email voice audit",
+    provider: "claude",
+    status: "idle",
+    cwd: "/home/dev/work/sales",
+    workspaceId: "wks_0000000000000001",
+    requiresAttention: true,
+    attentionReason: state.reason,
+    lastUserMessageAt: new Date(Date.parse(state.at) - 60_000).toISOString(),
+    updatedAt: state.at
+  });
+  return () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "srv_bb3" }, hosts: [] }) },
+    agents: {
+      list: async () => ({ entries: [{ agent: agent() }], pageInfo: { hasMore: false, nextCursor: null } }),
+      ref: () => ({
+        archive: async () => {},
+        reload: async () => ({ agent: { id: "agent-1", archivedAt: null } }),
+        timeline: {
+          refetch: async () => ({
+            agent: agent(),
+            entries: [
+              { timestamp: new Date(Date.parse(state.at) - 60_000).toISOString(), item: { type: "user_message", text: "keep going" } },
+              { timestamp: state.at, item: state.reason === "error" ? { type: "error", message: state.text } : { type: "assistant_message", text: state.text } }
+            ]
+          })
+        }
+      })
+    }
+  });
+}
+
+function supervisorFor(t, state, clock) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "needs-you-recovery-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return new FleetSupervisor({
+    dataDir: dir,
+    config: { enabled: true, mode: "observe", paseo: { enabled: true, only: true, url: "ws://127.0.0.1:6767/ws", projectsDir: false } },
+    deps: { now: () => clock.now, paseoFactory: paseoChat(state) }
+  });
+}
+
+const KEY = "paseo:srv_bb3.agent-1";
+const openFor = (sup, kind) => sup.store.openQuestions().filter((x) => x.threadKey === KEY && x.kind === kind);
+
+test("a dismissed finished notice does not come back on the chat's next turns; an owner blocker still does", async (t) => {
+  const clock = { now: Date.parse("2026-12-02T04:35:00Z") };
+  const state = { reason: "finished", at: "2026-12-02T04:33:59Z", text: "Drafted the onboarding skill library." };
+  const sup = supervisorFor(t, state, clock);
+
+  await sup.tick();
+  const first = openFor(sup, "completed");
+  assert.equal(first.length, 1, "the first finish is surfaced");
+  assert.equal(sup.getState().questions.find((x) => x.id === first[0].id).needsYou, false, "and not counted");
+  sup.dismissQuestion(first[0].id);
+
+  // The owner keeps driving the chat: three more turns finish.
+  for (const at of ["2026-12-02T04:54:01Z", "2026-12-02T05:11:15Z", "2026-12-02T05:40:00Z"]) {
+    state.at = at;
+    state.text = `Turn at ${at}: refined the drafts.`;
+    clock.now = Date.parse(at) + 60_000;
+    await sup.tick();
+    assert.equal(openFor(sup, "completed").length, 0, `no new finished notice at ${at}`);
+  }
+  assert.ok(sup.store.actions(500).some((a) => a.playbook === "notice-hold"), "the hold is logged");
+
+  // A held turn is seen for good: it does not surface when the hold ends.
+  clock.now += NOTICE_HOLD_MS + 60_000;
+  await sup.tick();
+  assert.equal(openFor(sup, "completed").length, 0, "the held turn does not surface after the hold");
+
+  // A finish that asks the owner for something is a decision (the scan
+  // makes it an agent ask): the hold never touches it.
+  sup.store.holdNotices(`completed:${KEY}`);
+  state.at = new Date(clock.now).toISOString();
+  state.text = "Ready to ship, but this needs your approval before I deploy to production.";
+  clock.now += 60_000;
+  await sup.tick();
+  const asks = openFor(sup, "agent-ask");
+  assert.equal(asks.length, 1, "the owner's approval gets through the hold");
+  assert.equal(sup.getState().questions.find((x) => x.id === asks[0].id).needsYou, true);
+});
+
+test("a transient session error is retried without the owner; a sign-in error still asks, and its dismissal holds nothing", async (t) => {
+  const clock = { now: Date.parse("2026-12-02T06:01:00Z") };
+  const state = { reason: "error", at: "2026-12-02T06:00:00Z", text: "API Error: 529 Overloaded" };
+  const sup = supervisorFor(t, state, clock);
+
+  await sup.tick();
+  assert.equal(sup.getState().questions.filter((x) => x.needsYou !== false).length, 0, "nothing for the owner");
+  assert.equal(sup.getState().snapshot.counts.needsYou, 0);
+  assert.equal(sup.getState().snapshot.threads.find((r) => r.key === KEY)?.state, "infra-blocked", "the Supervisor waits and retries");
+
+  state.at = "2026-12-02T06:40:00Z";
+  state.text = "Not logged in · Please run /login";
+  clock.now = Date.parse(state.at) + 60_000;
+  await sup.tick();
+  const [signIn] = openFor(sup, "session-error");
+  assert.ok(signIn, "a sign-in error is a hard fork");
+  assert.equal(sup.getState().cards.find((c) => c.questionId === signIn.id).needsYou, true);
+  sup.dismissQuestion(signIn.id);
+  assert.equal(sup.store.noticeHeld(`session-error:${KEY}`), false, "dismissing a decision holds nothing");
+
+  // The same error on a later turn asks again.
+  state.at = "2026-12-02T07:40:00Z";
+  clock.now = Date.parse(state.at) + 60_000;
+  await sup.tick();
+  assert.equal(openFor(sup, "session-error").length, 1);
+});
+
+test("dismissing a decision sets no hold", (t) => {
+  const clock = { now: Date.parse("2026-12-02T05:00:00Z") };
+  const sup = supervisorFor(t, { reason: "finished", at: "2026-12-02T04:59:00Z", text: "x" }, clock);
+  const ask = sup.store.upsertQuestion({ dedupeKey: "ask:paseo:x:1", kind: "agent-ask", threadKey: "paseo:x", title: "Pick a plan?", body: "A or B?", options: ["a", "b"] });
+  const auth = sup.store.upsertQuestion({ dedupeKey: `session-error:${KEY}:2026-12-02T04:00:00Z`, kind: "session-error", threadKey: KEY, title: "x: session hit an error", body: "Not logged in · Please run /login", options: ["Got it"] });
+  sup.dismissQuestion(ask.id);
+  sup.dismissQuestion(auth.id);
+  assert.equal(sup.store.noticeHeld(`session-error:${KEY}`), false, "a sign-in error's dismissal does not hold the next one");
+  assert.deepEqual(Object.keys(sup.store.state.noticeHolds ?? {}), []);
+});
+
+test("dismissing the send-failure report holds the next one", (t) => {
+  const clock = { now: Date.parse("2026-12-02T05:10:00Z") };
+  const sup = supervisorFor(t, { reason: "finished", at: "2026-12-02T05:00:00Z", text: "x" }, clock);
+  const report = sup.store.upsertQuestion({ dedupeKey: "deliver:group", kind: "deliver", threadKeys: ["paseo:a", "paseo:b"], title: "2 stopped. Nudges can't get through. Nudge them?", body: "Sends keep failing.", options: ["done", "skip"] });
+  sup.dismissQuestion(report.id);
+  assert.equal(sup.store.noticeHeld("deliver"), true);
+});
+
+test("a merge ask whose PR went red or needs a rebase leaves Needs You, keeps Fix CI, and counts again once green", (t) => {
+  const clock = { now: Date.parse("2026-12-02T05:00:00Z") };
+  const sup = supervisorFor(t, { reason: "finished", at: "2026-12-02T04:59:00Z", text: "x" }, clock);
+  const ref = "buildbetter-app/bb-website#370";
+  const row = (pr) => ({ key: "paseo:srv_bb3.web", kind: "paseo", title: "bb-website #370", pr: { ref, url: `https://github.com/${ref.replace("#", "/pull/")}`, state: "OPEN", headOid: "7e6211d7a7", ...pr } });
+  const snap = (pr) => sup.store.recordSnapshot({ at: new Date(clock.now).toISOString(), counts: { threads: 1, needsYou: 0 }, threads: [row(pr)], infra: {}, infraDecisions: [], sourceErrors: {} });
+  const ready = sup.store.upsertQuestion({ dedupeKey: `ready:${ref}:7e6211d7a7`, kind: "ready", threadKey: "paseo:srv_bb3.web", prRef: ref, title: "bb-website #370 ready. Needs approve.", body: "CI green; approve to merge.", options: ["approved", "later"] });
+  const ask = sup.store.upsertQuestion({ dedupeKey: "ask:paseo:x:1", kind: "agent-ask", threadKey: "paseo:x", title: "Pick a plan?", body: "A or B?", options: ["a", "b"] });
+
+  const view = () => {
+    const state = sup.getState();
+    return { card: state.cards.find((c) => c.questionId === ready.id), question: state.questions.find((x) => x.id === ready.id), count: state.snapshot.counts.needsYou };
+  };
+
+  snap({ ci: { state: "FAILURE", failing: ["unit"] }, mergeState: "BLOCKED" });
+  let v = view();
+  assert.equal(v.card.kind, "ci_failed");
+  assert.equal(v.card.needsYou, false, "red CI is the agent's to fix");
+  assert.equal(v.question.needsYou, false, "the Mac reads the same answer");
+  assert.equal(v.card.primaryAction?.op, "fix_ci", "Fix CI stays on the card");
+  assert.equal(v.count, 1, "only the real decision counts");
+
+  snap({ ci: { state: "SUCCESS" }, mergeState: "DIRTY" });
+  v = view();
+  assert.equal(v.card.kindLabel, "Needs Rebase");
+  assert.equal(v.card.needsYou, false, "a rebase is the agent's");
+
+  snap({ ci: { state: "SUCCESS" }, mergeState: "CLEAN" });
+  v = view();
+  assert.equal(v.card.kind, "merge_ready");
+  assert.equal(v.card.needsYou, true, "green again: the merge decision is back");
+  assert.equal(v.count, 2);
+  assert.equal(sup.store.question(ask.id).status, "open");
+});

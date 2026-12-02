@@ -112,6 +112,7 @@ function emptyState() {
     providerFailovers: {},
     failoverIntents: {},
     failoverHoldRounds: {},
+    noticeHolds: {},
     continuationBudgets: {},
     contextRequestLog: {}
   };
@@ -241,6 +242,18 @@ const ORG_THEMES_MAX = 24;
 const ORG_ASSIGNMENTS_MAX = 400;
 const ORG_ALIASES_MAX = 120;
 const ORG_REVIEWED_MAX = 500;
+// A dismissed notice quiets its scope for a day (holdNotices).
+export const NOTICE_HOLD_MS = DAY_MS;
+const NOTICE_HOLDS_MAX = 300;
+
+function normalizeNoticeHolds(raw) {
+  const out = {};
+  if (!isObject(raw)) return out;
+  for (const [key, stamp] of Object.entries(raw).slice(-NOTICE_HOLDS_MAX)) {
+    if (key && typeof stamp === "string" && Number.isFinite(Date.parse(stamp))) out[key] = stamp;
+  }
+  return out;
+}
 
 function slugifyOrgName(raw) {
   return String(raw ?? "")
@@ -1750,6 +1763,7 @@ export class FleetStore {
       providerFailovers: isObject(raw.providerFailovers) ? raw.providerFailovers : {},
       failoverIntents: isObject(raw.failoverIntents) ? raw.failoverIntents : {},
       failoverHoldRounds: isObject(raw.failoverHoldRounds) ? raw.failoverHoldRounds : {},
+      noticeHolds: normalizeNoticeHolds(raw.noticeHolds),
       continuationBudgets: isObject(raw.continuationBudgets) ? raw.continuationBudgets : {},
       contextRequestLog: isObject(raw.contextRequestLog) ? raw.contextRequestLog : {}
     };
@@ -2318,6 +2332,29 @@ export class FleetStore {
   // being suppressed as the answered one.
   failoverHoldRound(oldKey) {
     return Number(this.state.failoverHoldRounds?.[String(oldKey ?? "")]) || 0;
+  }
+
+  // The owner dismissed a notice that waits on no one (a finished notice,
+  // a send-failure report, a transient session error): later notices in the
+  // same scope (noticeHoldScope) stay out of Needs You for NOTICE_HOLD_MS.
+  // Only notices: the scan asks needsOwnerDecision first, so a decision in
+  // that scope (an owner blocker, a sign-in) is never held.
+  holdNotices(scope, at = this.now()) {
+    const key = String(scope ?? "").trim().slice(0, 300);
+    if (!key) return null;
+    this.state.noticeHolds ??= {};
+    delete this.state.noticeHolds[key];
+    this.state.noticeHolds[key] = iso(toMs(at, this.now()));
+    const keys = Object.keys(this.state.noticeHolds);
+    if (keys.length > NOTICE_HOLDS_MAX) delete this.state.noticeHolds[keys[0]];
+    this._save();
+    return this.state.noticeHolds[key];
+  }
+
+  noticeHeld(scope, now = this.now()) {
+    const stamp = this.state.noticeHolds?.[String(scope ?? "").trim()];
+    const at = stamp ? toMs(stamp, 0) : 0;
+    return at > 0 && now - at < NOTICE_HOLD_MS;
   }
 
   bumpFailoverHoldRound(oldKey) {

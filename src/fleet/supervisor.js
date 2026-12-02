@@ -32,7 +32,7 @@ import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
-import { buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, needsOwnerDecision } from "./cards.js";
+import { buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, needsOwnerDecision, noticeHoldScope } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { throttleFor } from "./github-throttle.js";
@@ -1922,6 +1922,11 @@ export class FleetSupervisor {
         question.contextSnapshot?.lastAgentAt ?? question.lastAskedAt ?? question.createdAt ?? this.now()
       );
     }
+    // A notice that waits on no one: the next one in its scope (this chat's
+    // next finished turn, the next send-failure report) does not come back
+    // for a day. Decisions are never held (see the scan).
+    const holdScope = noticeHoldScope(question);
+    if (holdScope && !needsOwnerDecision(question)) this.store.holdNotices(holdScope);
     this.applyOverride(question, "dismiss");
     this.resolveOutreach(question, "dismiss", "dismissed");
     const dismissed = this.store.dismissQuestion(id);
@@ -7398,6 +7403,22 @@ export class FleetSupervisor {
       const itemPr = items.find((item) => (askPrRef && item?.pr?.ref === askPrRef) || (!askPrRef && fields.threadKey && item?.thread?.key === fields.threadKey))?.pr ?? null;
       const lastThreadPr = fields.threadKey ? this.lastPrs.get(fields.threadKey) : null;
       const askPr = (askPrRef ? prs.get(askPrRef) : null) ?? (matchesAskPr(itemPr) ? itemPr : null) ?? (matchesAskPr(lastThreadPr) ? lastThreadPr : null) ?? null;
+      // The owner dismissed this kind of notice here: a new one stays quiet
+      // (no card, no push) while the hold lasts. An open one carries on, and
+      // anything that waits on the owner always gets through.
+      const holdScope = noticeHoldScope(fields);
+      if (holdScope && store.noticeHeld(holdScope) && !needsOwnerDecision(fields)
+        && !store.openQuestions().some((q) => q.dedupeKey === fields.dedupeKey)) {
+        // Seen, as if dismissed: this turn's notice and these send failures
+        // do not surface later either, once the hold ends.
+        const turnPrefix = `${fields.kind}:${fields.threadKey}:`;
+        const turnAt = String(fields.dedupeKey ?? "").startsWith(turnPrefix) ? String(fields.dedupeKey).slice(turnPrefix.length) : "";
+        if (fields.threadKey && Number.isFinite(Date.parse(turnAt))) store.markCompletionReviewed(fields.threadKey, turnAt);
+        if (fields.kind === "deliver") for (const key of fields.threadKeys ?? (fields.threadKey ? [fields.threadKey] : [])) store.ackUndelivered(key);
+        store.recordAction({ kind: "review", playbook: "notice-hold", threadKey: fields.threadKey ?? null, status: "done", reason: `held: ${clampText(fields.title ?? fields.kind, 100)} (the owner dismissed this kind of notice)` });
+        asked.add(fields.dedupeKey);
+        continue;
+      }
       const contextSnapshot = buildQuestionContextSnapshot(askThread, askPr);
       const question = store.upsertQuestion({ ...fields, askedHead: askPr?.headOid ?? (fields.prRef ? prs.get(fields.prRef)?.headOid ?? null : null), contextSnapshot });
       asked.add(question.dedupeKey);
