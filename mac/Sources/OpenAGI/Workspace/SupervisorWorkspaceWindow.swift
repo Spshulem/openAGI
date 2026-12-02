@@ -2427,22 +2427,33 @@ struct SupervisorWorkspaceView: View {
         }
       }
 
-      if supervisor.isSending {
-        // The transcript may already hold this reply (a sync mid-stream):
-        // then only the progress line shows, never a second copy.
-        VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
-          if let liveText = supervisor.liveReplyText {
-            WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(liveText))
+      // Where the current turn stands, from main's own record of it
+      // (whichever device sent it, streaming here or not) and this Mac's
+      // send: working / slow / stalled / waiting / reconnecting / offline.
+      // Ticks each second so its time stays current.
+      TimelineView(.periodic(from: .now, by: 1)) { context in
+        let status = supervisor.turnStatus(now: context.date)
+        if supervisor.isSending || status.isActive {
+          // The transcript may already hold this reply (a sync mid-stream):
+          // then only the status line shows, never a second copy.
+          VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x2) {
+            if supervisor.isSending, let liveText = supervisor.liveReplyText {
+              WorkspaceMarkdownContent(blocks: WorkspaceMarkdownParser.parse(liveText))
+            }
+            if status.isActive {
+              SupervisorTurnStatusRow(status: status)
+            } else {
+              HStack(spacing: 8) {
+                ProgressView()
+                  .controlSize(.small)
+                Text(sendingStageLabel)
+                  .font(WorkspaceTheme.Typography.caption)
+                  .foregroundStyle(WorkspaceTheme.muted)
+              }
+            }
           }
-          HStack(spacing: 8) {
-            ProgressView()
-              .controlSize(.small)
-            Text(sendingStageLabel)
-              .font(WorkspaceTheme.Typography.caption)
-              .foregroundStyle(WorkspaceTheme.muted)
-          }
+          .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
       }
     }
   }
@@ -3085,5 +3096,38 @@ private struct WorkspaceWindowAccessor: NSViewRepresentable {
         self.window = nsView.window
       }
     }
+  }
+}
+
+/// One line under the conversation saying where the current Supervisor turn
+/// stands (SupervisorTurnStatus): a spinner while it moves, a warning when it
+/// has stopped moving or main is out of reach.
+struct SupervisorTurnStatusRow: View {
+  let status: SupervisorTurnStatus
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 8) {
+      if status.showsSpinner {
+        ProgressView()
+          .controlSize(.small)
+      } else {
+        Image(systemName: status.kind == .offline ? "wifi.slash" : "exclamationmark.triangle.fill")
+          .foregroundStyle(.orange)
+          .font(.caption)
+      }
+      VStack(alignment: .leading, spacing: 2) {
+        Text(status.headline)
+          .font(WorkspaceTheme.Typography.caption)
+          .foregroundStyle(status.kind == .stalled || status.kind == .offline ? Color.orange : WorkspaceTheme.muted)
+        if let detail = status.detail {
+          Text(detail)
+            .font(.caption2)
+            .foregroundStyle(WorkspaceTheme.muted)
+        }
+      }
+    }
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel("Supervisor: \(status.headline)\(status.detail.map { ". " + $0 } ?? "")")
+    .accessibilityIdentifier("supervisor-turn-status")
   }
 }
