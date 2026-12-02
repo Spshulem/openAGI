@@ -1401,3 +1401,31 @@ test("the throttle's recovery probe is metered as a GraphQL request", async () =
   assert.equal(call, 2, "the request, then the probe");
   assert.equal(records.filter((r) => r.calls === 1).length, 2, "both metered");
 });
+
+test("after a restart, a PR a partial read missed keeps its own read time, never another PR's newer one", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-readat-restart-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let now = NOW;
+  let dropSecond = false;
+  const prs = () => new Map([[REF, readyPr()], [REF2, readyPr({ ref: REF2, number: 8, headRef: "spencer/other" })]]);
+  const deps = {
+    readLocalGit: async (cwd) => ({ head: HEAD, branch: cwd.endsWith("t2") ? "spencer/other" : "spencer/fix", upstream: "x", ahead: 0, remote: "acme/app" }),
+    fetchPrStates: async (refs, _config, { unread }) => {
+      const all = prs();
+      if (dropSecond) { unread.add(REF2); all.delete(REF2); }
+      return new Map(refs.filter((ref) => all.has(ref)).map((ref) => [ref, all.get(ref)]));
+    }
+  };
+  const first = fixture(t, { threads: twoThreads(), read: prs, clock: () => now, deps, dataDir: dir });
+  await first.supervisor.tick();
+  first.supervisor.stop();
+  // Restarted; ten minutes later GitHub answers for #7 but not #8.
+  now += 10 * MIN;
+  dropSecond = true;
+  const second = fixture(t, { threads: twoThreads(), read: prs, clock: () => now, deps, dataDir: dir });
+  await second.supervisor.tick();
+  const unread = second.supervisor.getState().cards.find((card) => card.prRef === REF2);
+  assert.equal(unread.readyLive, false);
+  assert.equal(unread.evidence.asOf, new Date(NOW).toISOString(), "its own 12:00 read");
+  assert.match(unread.kindLabel, /12:00 UTC/);
+});

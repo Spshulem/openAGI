@@ -1284,6 +1284,10 @@ export class FleetSupervisor {
     this._lastPrReadsLoaded = true;
     for (const [ref, pr] of Object.entries(this.store.lastPrReadsState())) {
       if (ref && pr && typeof pr === "object" && !this.lastPrReads.has(ref)) this.lastPrReads.set(ref, pr);
+      // When GitHub last answered for this PR, so its card's "as of" time
+      // is its own after a restart.
+      const readAt = Date.parse(pr?.readAt ?? "");
+      if (ref && Number.isFinite(readAt) && !this.prReadAt.has(ref)) this.prReadAt.set(ref, readAt);
     }
   }
 
@@ -1292,7 +1296,8 @@ export class FleetSupervisor {
       ref: pr.ref ?? null, state: pr.state ?? null, ci: { state: pr.ci?.state ?? null }, mergeState: pr.mergeState ?? null,
       headOid: pr.headOid ?? null, reviewDecision: pr.reviewDecision ?? null, isDraft: pr.isDraft === true, mergeable: pr.mergeable ?? null
     });
-    const entries = [...this.lastPrReads].slice(-400).map(([ref, pr]) => [ref, compact(pr)]);
+    const readAtOf = (ref) => (Number.isFinite(this.prReadAt.get(ref)) ? { readAt: new Date(this.prReadAt.get(ref)).toISOString() } : {});
+    const entries = [...this.lastPrReads].slice(-400).map(([ref, pr]) => [ref, { ...compact(pr), ...readAtOf(ref) }]);
     this.store.setLastPrReads(Object.fromEntries(entries));
   }
 
@@ -1680,6 +1685,7 @@ export class FleetSupervisor {
     }), { cards: [] });
     // How current each source is; a merge card whose PR evidence is not
     // live says when it was last verified instead of "ready" (freshness.js).
+    try { this.loadLastPrReads(); } catch { /* an unknown read time reads "not rechecked" */ }
     const freshness = part("freshness", () => {
       if (this.config.enabled) this.noteModelHealth({ fromRead: true });
       return buildFreshness(store.sourceHealthState(), { now: this.now(), lastTickAt: lastTickIso, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled) });
@@ -1702,7 +1708,9 @@ export class FleetSupervisor {
         if (!unread && (!evidence || readAtLastGood)) return card;
         const own = {
           ...(evidence ?? { live: false, source: "github", status: "error", reason: FRESHNESS_REASONS.SOURCE_ERROR, nextRetryAt: github?.nextRetryAt ?? null, line: github?.detail ?? null }),
-          asOf: Number.isFinite(readAt) ? new Date(readAt).toISOString() : (evidence?.asOf ?? null)
+          // Its own last read; unknown is unknown ("Ready (not rechecked)"),
+          // never another PR's newer check.
+          asOf: Number.isFinite(readAt) ? new Date(readAt).toISOString() : null
         };
         const next = markCardEvidence(card, own);
         if (next !== card) marked = true;
