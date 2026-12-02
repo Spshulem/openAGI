@@ -96,6 +96,9 @@ export class HandoffBlobStore {
       throw new Error("This file's declared size changed mid-upload; restart the upload.");
     }
     if (this.has(sha256)) {
+      // Accepted again: it counts as new for retention, so the next prune
+      // cannot drop it between this "complete" and the send that uses it.
+      this._touch(sha256);
       return { status: "complete", id: sha256, received: total, ...this.describe(sha256) };
     }
     const part = path.join(this.partDir, sha256);
@@ -144,6 +147,8 @@ export class HandoffBlobStore {
       const meta = { name: cleanHandoffFileName(name), mimeType: cleanMimeType(mimeType) };
       this._reserve(buf.length);
       this._commit(id, buf, meta);
+    } else {
+      this._touch(id);
     }
     return { id, ...this.describe(id) };
   }
@@ -181,6 +186,13 @@ export class HandoffBlobStore {
     this.prune();
     if (this.usedBytes() + bytes > this.maxBytes) {
       throw new Error("The fleet computer's handoff store is full (1 GB of files from the last two weeks); nothing was kept. Try again later or send a smaller file.");
+    }
+  }
+
+  _touch(id) {
+    const at = new Date(this.now());
+    for (const p of [this._dataPath(id), this._metaPath(id)]) {
+      try { fs.utimesSync(p, at, at); } catch { /* gone: has() will say so */ }
     }
   }
 

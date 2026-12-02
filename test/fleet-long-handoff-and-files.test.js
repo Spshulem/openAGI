@@ -498,3 +498,19 @@ test("a file handoff's receipt is found by the text actually sent, attachment li
   const legacy = await reconcilePaseoReceipt(ref, { messageId: "lost-id", messageHash: shortHash(logical) });
   assert.notEqual(legacy.outcome, "delivered");
 });
+
+// Codex review of #418 (head 3fe6a50d).
+test("a file accepted again after two weeks is not pruned before the send that uses it", (t) => {
+  let now = Date.now();
+  const store = new HandoffBlobStore({ dir: tmp(t, "blobs-age-"), now: () => now });
+  const old = Buffer.from("plan picked again after two weeks");
+  const sha256 = sha256Hex(old);
+  assert.equal(store.putChunk({ sha256, name: "plan.md", mimeType: "text/markdown", size: old.length, offset: 0, data: old.toString("base64") }).status, "complete");
+  now += 15 * 24 * 60 * 60_000;
+  // The owner picks the same file again: complete at once, and renewed.
+  assert.equal(store.putChunk({ sha256, name: "plan.md", mimeType: "text/markdown", size: old.length, offset: 0, data: old.toString("base64") }).status, "complete");
+  // Another new file is stored (which prunes expired ones).
+  store.putBytes(Buffer.from("a second file"), { name: "notes.md", mimeType: "text/markdown" });
+  assert.equal(store.has(sha256), true, "the renewed file survives the prune");
+  assert.deepEqual(store.read(sha256).bytes, old);
+});
