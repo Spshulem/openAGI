@@ -595,6 +595,9 @@ final class FleetConsumer: ObservableObject {
     for file in attachedFiles {
       if let problem = await uploadHandoffFile(file) {
         replyNotes[slot] = FleetNote(text: "Couldn't hand off \(file.name): \(problem). Nothing was sent.", isError: true)
+        // If the question closed while the file uploaded, the draft, its
+        // files and this note go to the thread instead of being dropped.
+        moveClosedQuestionLeftovers(item, slot: slot, fallbackKey: fallbackKey)
         return
       }
     }
@@ -632,21 +635,26 @@ final class FleetConsumer: ObservableObject {
     // The chat moved on (or should have): read it again.
     if case let .thread(key) = target { await loadDetail(key) }
     if case .question = target, let key = replyThreadKey(item) { await loadDetail(key) }
-    // The question closed (this reply, or a refresh during it): its result
-    // and any unsent draft move to its own thread, else the panel-wide line.
-    if case let .question(id) = item, question(id) == nil {
-      let leftNote = replyNotes[slot]
-      let leftDraft = drafts[slot]
-      replyNotes[slot] = nil
-      drafts[slot] = nil
-      if let key = fallbackKey, thread(key) != nil {
-        let to = FleetOpenItem.thread(key).key
-        if let leftNote { replyNotes[to] = leftNote }
-        if let leftDraft { drafts[to] = Self.joinDrafts(drafts[to], leftDraft) }
-        moveReplyAttachments(from: slot, to: to)
-      } else if let leftNote {
-        if leftNote.isError { setActionError(leftNote.text) } else { lastOutcome = leftNote.text }
-      }
+    moveClosedQuestionLeftovers(item, slot: slot, fallbackKey: fallbackKey)
+  }
+
+  /// The question closed (this reply, or a refresh during it): its result,
+  /// any unsent draft and its picked attachments move to its own thread,
+  /// else the result goes to the panel-wide line. Also run when a file
+  /// upload fails, so nothing the owner picked is stranded on a closed card.
+  private func moveClosedQuestionLeftovers(_ item: FleetOpenItem, slot: String, fallbackKey: String?) {
+    guard case let .question(id) = item, question(id) == nil else { return }
+    let leftNote = replyNotes[slot]
+    let leftDraft = drafts[slot]
+    replyNotes[slot] = nil
+    drafts[slot] = nil
+    if let key = fallbackKey, thread(key) != nil {
+      let to = FleetOpenItem.thread(key).key
+      if let leftNote { replyNotes[to] = leftNote }
+      if let leftDraft { drafts[to] = Self.joinDrafts(drafts[to], leftDraft) }
+      moveReplyAttachments(from: slot, to: to)
+    } else if let leftNote {
+      if leftNote.isError { setActionError(leftNote.text) } else { lastOutcome = leftNote.text }
     }
   }
 
