@@ -336,7 +336,9 @@ function checkPreconditions(thread, route, message, config, fallback = false, pl
 // background route after a presence block needs it for Conductor chats, and
 // an Antigravity send for its conversation. findLanguageServer: the running
 // Antigravity server ({ address } and its csrf token) agentapi talks to.
-export function createExecutor({ config, run, paseoDelivery = deliverPaseo, store = null, logDir, spawnBackground, readLivePeers = null, refreshThread = null, ui = null, knownThreads = () => [], uiLock = UI_LOCK, detachedReleaseMs = DETACHED_RELEASE_MS, findLanguageServer = findAntigravityServer } = {}) {
+// onModelCall({ stage, ok, model }): told of each model request a delivery
+// makes itself (the SendMessage relay's claude -p), for the usage meter.
+export function createExecutor({ config, run, paseoDelivery = deliverPaseo, store = null, logDir, spawnBackground, readLivePeers = null, refreshThread = null, ui = null, knownThreads = () => [], uiLock = UI_LOCK, detachedReleaseMs = DETACHED_RELEASE_MS, findLanguageServer = findAntigravityServer, onModelCall = null } = {}) {
   const runner = run ?? runCommand;
   // An injected run (tests, dry harnesses) also serves the background routes.
   const background = spawnBackground ?? (run ? run : spawnWithTail);
@@ -477,6 +479,10 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, stor
       const refusal = summariseRelayFailure(stdout, step.cwd);
       if (refusal) detail = `relay failed: ${refusal}`;
       else if (stdout !== "DONE") detail = `relay did not confirm delivery: ${detailText(stdout) || "(no output)"}`;
+    }
+    // The SendMessage relay is a model request of its own (claude -p --model).
+    if (typeof onModelCall === "function" && String(step.describe ?? "").startsWith("claude -p SendMessage relay")) {
+      try { onModelCall({ stage: "relay", ok: !detail, model: config?.relayModel ?? DEFAULT_RELAY_MODEL }); } catch { /* metering never fails a delivery */ }
     }
     const status = detail ? "failed" : "sent";
     const finalDetail = detail ? detailText(detail) : `relayed to ${thread.live.peerName}`;

@@ -2063,6 +2063,8 @@ test("a failed PR read after a merge settled an ask neither reopens it nor raise
 // ─── the supervisor's review of its own needs-you list ─────────────────────
 
 const REVIEW_ON = { enabled: true };
+// The timed recheck of an unchanged question is opt-in (review.recheckUnchanged).
+const REVIEW_RECHECK = { enabled: true, recheckUnchanged: true };
 const MERGE_ASK = "Ready. Want me to merge with --admin or wait for Nikhil's approval?";
 const asking = (overrides = {}) => makeThread({ lastAgentText: MERGE_ASK, prRefs: [], ...overrides });
 
@@ -2117,7 +2119,7 @@ test("review keeps a live question and rewords it in place on the same outreach 
   let now = NOW;
   let title = "acme: admin merge or wait for Nikhil?";
   const model = fakeModel((entries) => entries.map((e) => ({ id: e.id, decision: "keep", category: "live", reason: "agent waits on the owner", title, options: ["admin merge", "wait for Nikhil"] })));
-  const { supervisor, delivered } = fixture(t, { threads: [asking()], prs: new Map(), now: () => now, review: REVIEW_ON, delivery: "computer-use", deps: { runModel: model.runModel, notifier: undefined, uiDriver: readyDriver() } });
+  const { supervisor, delivered } = fixture(t, { threads: [asking()], prs: new Map(), now: () => now, review: REVIEW_RECHECK, delivery: "computer-use", deps: { runModel: model.runModel, notifier: undefined, uiDriver: readyDriver() } });
   const outreach = fakeOutreach();
   supervisor.runtime = { outreach };
   await supervisor.tick();
@@ -2182,7 +2184,7 @@ test("a backlog past the batch cap is reviewed oldest first and never calls the 
     key: `codex:t${i}`, id: `t${i}`, cwd: `/work/t${i}`, lastAgentText: `Ready. Want me to merge #${i} with --admin or wait for Nikhil's approval?`
   }));
   const model = fakeModel((entries) => entries.map((e) => ({ id: e.id, decision: "keep", category: "live", reason: "waits on the owner" })));
-  const { supervisor, notified } = fixture(t, { threads, prs: new Map(), now: () => now, review: REVIEW_ON, deps: { runModel: model.runModel } });
+  const { supervisor, notified } = fixture(t, { threads, prs: new Map(), now: () => now, review: REVIEW_RECHECK, deps: { runModel: model.runModel } });
   await supervisor.tick();
   assert.equal(model.calls.length, 1);
   assert.equal(model.calls[0].entries.length, 15);
@@ -2338,7 +2340,7 @@ test("a review close holds while the same ask repeats, is never revived as a bli
 test("the owner reopens a review-closed question; pinned, the review keeps it", async (t) => {
   let now = NOW;
   const model = fakeModel((entries) => entries.map((e) => ({ id: e.id, decision: "close", category: "stale", reason: "optional offer" })));
-  const { supervisor } = fixture(t, { threads: [asking()], prs: new Map(), now: () => now, review: REVIEW_ON, deps: { runModel: model.runModel } });
+  const { supervisor } = fixture(t, { threads: [asking()], prs: new Map(), now: () => now, review: REVIEW_RECHECK, deps: { runModel: model.runModel } });
   const outreach = fakeOutreach();
   supervisor.runtime = { outreach };
   await supervisor.tick();
@@ -2419,7 +2421,7 @@ test("a failed review clears the last run it no longer reflects", async (t) => {
     return { reviews: [] };
   };
   Object.assign(runModel, { provider: "codex", model: "gpt-6-luna", fallbackModel: "claude-sonnet-5", lastRun: null });
-  const { supervisor } = fixture(t, { threads: [asking()], prs: new Map(), now: () => now, review: REVIEW_ON, deps: { runModel } });
+  const { supervisor } = fixture(t, { threads: [asking()], prs: new Map(), now: () => now, review: REVIEW_RECHECK, deps: { runModel } });
   await supervisor.tick();
   assert.equal(supervisor.getState().settings.review.lastRun?.provider, "codex");
   failing = true;
@@ -2448,7 +2450,7 @@ test("an unchanged question is not reviewed again until it changes or the interv
   let now = NOW;
   let thread = asking();
   const model = fakeModel((entries) => entries.map((e) => ({ id: e.id, decision: "keep", category: "live", reason: "waits on the owner" })));
-  const { supervisor } = fixture(t, { prs: new Map(), now: () => now, review: REVIEW_ON, deps: { runModel: model.runModel, listCodexThreads: async () => [thread] } });
+  const { supervisor } = fixture(t, { prs: new Map(), now: () => now, review: REVIEW_RECHECK, deps: { runModel: model.runModel, listCodexThreads: async () => [thread] } });
   await supervisor.tick();
   assert.equal(model.calls.length, 1);
   now += 5 * MIN;
@@ -4132,6 +4134,8 @@ test("each judge call gets only the scan's time left; one the cap cuts off is no
   assert.equal(rows.filter((row) => /time cap/.test(row.decision?.reason ?? "")).length, 3);
   assert.equal(supervisor.getState().actions.filter((a) => a.kind === "judge" && a.verdict === "failed").length, 0);
   assert.equal(supervisor.judgeDownUntil, 0, "cut-off calls never pause the judge");
+  // Every call that went out is spend, the cut-off ones too; the one never started is not.
+  assert.equal(supervisor.getState().usage.today.models.judge.calls, judge.calls.length);
 });
 
 test("a new judge question under an answered title is asked, not hidden", async (t) => {

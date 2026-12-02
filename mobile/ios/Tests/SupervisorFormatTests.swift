@@ -44,6 +44,32 @@ final class SupervisorFormatTests: XCTestCase {
         XCTAssertNil(SupervisorFormat.warning(FleetState()))
     }
 
+    // The hub's freshness banner (src/fleet/freshness.js): each paused or
+    // failing source keeps its own reason line; a failed scan still wins.
+    func testFreshnessBannerNamesEachSourceAndItsReason() throws {
+        let json = """
+        {"mode":"auto","enabled":true,"questions":[],"actions":[],
+         "freshness":{"status":"degraded","banner":{"tone":"notice",
+           "headline":"2 sources are not live. Others keep updating.",
+           "lines":["GitHub PRs paused: GitHub API quota (GraphQL budget used up). PR states are from the last good check 15:49 UTC; next try 16:28 UTC.",
+                    "Supervisor models paused: OpenAGI model budget is spent for today."],
+           "reasons":["github-quota","model-budget"]}}}
+        """
+        let state = try JSONDecoder().decode(FleetState.self, from: Data(json.utf8))
+        XCTAssertEqual(state.freshness?.banner?.reasons, ["github-quota", "model-budget"])
+        let warning = try XCTUnwrap(SupervisorFormat.warning(state))
+        XCTAssertTrue(warning.hasPrefix("2 sources are not live."))
+        XCTAssertTrue(warning.contains("GitHub API quota"))
+        XCTAssertTrue(warning.contains("model budget"))
+        var failed = state
+        failed.lastError = .string("boom")
+        XCTAssertEqual(SupervisorFormat.warning(failed), "Last scan failed: boom")
+        // An older hub, or an all-live one: no banner.
+        let live = try JSONDecoder().decode(FleetState.self, from: Data(#"{"freshness":{"status":"live","banner":null}}"#.utf8))
+        XCTAssertNil(live.freshness?.banner)
+        XCTAssertNil(SupervisorFormat.warning(live))
+    }
+
     func testPullRequestChipAndLink() {
         let pr = FleetPR(ref: "Spshulem/openAGI#112", ci: FleetCI(state: "FAILURE"))
         XCTAssertEqual(SupervisorFormat.prChip(pr), "#112 · CI failing")
