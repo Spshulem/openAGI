@@ -13,9 +13,13 @@ import { buildProgressivePreferenceCards, isSuppressedByQuietCadence, normalizeP
 const SETTLED_PR = new Set(["MERGED", "CLOSED"]);
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+const ISSUE_PREFIX_RE = /\b(?:issue|issues|bug|ticket|epic|task|story|closes|fixes|resolves|ref)\s*$/i;
+
 // Extracts an explicit PR ref named in a question's title/body (e.g.
 // "owner/repo#10523", "repo #10523", or "PR #10523") so a stale merged branch
 // PR inherited from a shared checkout cannot hijack a card about a newer PR.
+// Ignores issue-qualified numbers (e.g. "Resolve issue #123") and checks
+// unambiguous PR references across title + body before any bare title fallback.
 export function extractExplicitQuestionPrRef(question, fallbackRepo = null) {
   const title = String(question?.title ?? "");
   const body = String(question?.body ?? "").slice(0, 600);
@@ -23,29 +27,37 @@ export function extractExplicitQuestionPrRef(question, fallbackRepo = null) {
     ? fallbackRepo.trim()
     : null;
   const repoLeaf = repoSlug ? repoSlug.split("/").pop().toLowerCase() : null;
+
+  // Pass 1: Explicit repo-qualified or PR-qualified refs across title then body.
   for (const text of [title, body]) {
     if (!text) continue;
-    const full = /\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d{1,7})\b/.exec(text);
-    if (full) {
+    for (const full of text.matchAll(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d{1,7})\b/g)) {
+      const before = text.slice(Math.max(0, full.index - 24), full.index);
+      if (ISSUE_PREFIX_RE.test(before)) continue;
       const candidate = `${full[1]}#${full[2]}`;
       if (parsePrRef(candidate)) return candidate;
     }
     if (repoSlug) {
-      const named = /\b(?:([A-Za-z0-9_.-]+)\s+|pr\s+)#(\d{1,7})\b/i.exec(text);
-      if (named) {
+      for (const named of text.matchAll(/\b(?:([A-Za-z0-9_.-]+)\s+|(?:pr|pull\s+request|pull)\s+)#(\d{1,7})\b/gi)) {
         const prefix = (named[1] ?? "").toLowerCase();
-        if (!prefix || prefix === repoLeaf || prefix === "pr") {
+        if (!prefix || prefix === repoLeaf || prefix === "pr" || prefix === "pull") {
+          const before = text.slice(Math.max(0, named.index - 24), named.index);
+          if (prefix && ISSUE_PREFIX_RE.test(`${before}${prefix} `)) continue;
           const candidate = `${repoSlug}#${named[2]}`;
           if (parsePrRef(candidate)) return candidate;
         }
       }
-      if (text === title) {
-        const bare = /(?:^|[\s(:])#(\d{1,7})\b/.exec(text);
-        if (bare) {
-          const candidate = `${repoSlug}#${bare[1]}`;
-          if (parsePrRef(candidate)) return candidate;
-        }
-      }
+    }
+  }
+
+  // Pass 2: Bare `#NNNN` fallback in title only when NOT preceded by issue keywords.
+  if (repoSlug && title) {
+    for (const bare of title.matchAll(/(?:^|[\s(:])#(\d{1,7})\b/g)) {
+      const hashPos = bare.index + bare[0].indexOf("#");
+      const before = title.slice(Math.max(0, hashPos - 24), hashPos);
+      if (ISSUE_PREFIX_RE.test(before)) continue;
+      const candidate = `${repoSlug}#${bare[1]}`;
+      if (parsePrRef(candidate)) return candidate;
     }
   }
   return null;

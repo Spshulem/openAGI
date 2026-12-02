@@ -7517,14 +7517,24 @@ export class FleetSupervisor {
                   ? { choice: precDirective, message: precMatch.directive }
                   : null))
           : null;
-        if (precResponse) {
+        if (precResponse && this.mode === "auto") {
+          const liveQ = store.question(question.id);
           const targetThread = byKey.get(fields.threadKey) ?? askThread;
           const route = targetThread ? chooseRoute(targetThread, "auto", this.lastDelivery) : null;
           const uiKey = route === "computer-use" && targetThread ? uiTargetFor(targetThread)?.targetKey ?? null : null;
-          if (targetThread && route && !(deferUi && route === "computer-use") && !(uiKey && typedInto.has(uiKey))) {
-            const sent = await this.deliverToAsker(question, precResponse.choice, precResponse.message, {
+          const ownerPreempted = Boolean(
+            !liveQ
+            || liveQ.status !== "open"
+            || isQuestionSnoozed(liveQ, this.now())
+            || (targetThread && store.mutedUntil(targetThread.key))
+            || (targetThread && this.ownerAnswerThreads(started).has(targetThread.key))
+          );
+          if (!ownerPreempted && targetThread && route && !(deferUi && route === "computer-use") && !(uiKey && typedInto.has(uiKey))) {
+            const settling = [];
+            const sent = await this.deliverToAsker(liveQ, precResponse.choice, precResponse.message, {
               startedAt: started,
-              ownerChoice: precResponse.choice
+              ownerChoice: precResponse.choice,
+              settling
             });
             if (sent?.delivery?.status === "sent") {
               sends += 1;
@@ -7532,8 +7542,8 @@ export class FleetSupervisor {
               autoAnsweredThreads.add(targetThread.key);
               this._lastTickAutoResolved.push(clampText(precMatch.summary, 110));
               if (uiKey) typedInto.add(uiKey);
-              store.answerQuestion(question.id, precResponse.choice);
-              this.resolveOutreach(question, precResponse.choice, "acted");
+              const answered = store.answerQuestion(liveQ.id, precResponse.choice);
+              this.resolveOutreach(liveQ, precResponse.choice, "acted");
               this.precedentMemory.recordApplication({
                 precedentId: precMatch.precedentId,
                 threadKey: targetThread.key,
@@ -7541,7 +7551,7 @@ export class FleetSupervisor {
                 confidence: precMatch.confidence,
                 source: precMatch.source
               });
-              store.recordAction({
+              const actionRecord = store.recordAction({
                 kind: "nudge",
                 playbook: `precedent:${precMatch.precedentId}`,
                 threadKey: targetThread.key,
@@ -7550,6 +7560,18 @@ export class FleetSupervisor {
                 reason: clampText(precMatch.summary, 240),
                 at
               });
+              if (settling.length) {
+                this.reopenIfUndelivered(
+                  liveQ.id,
+                  settling.map((promise) => promise.then((failedKey) => {
+                    if (failedKey && actionRecord?.id) {
+                      store.updateAction(actionRecord.id, { status: "failed", detail: "background delivery failed" });
+                    }
+                    return failedKey;
+                  })),
+                  answered?.answer ?? precResponse.choice
+                );
+              }
               continue;
             }
           }
@@ -7568,13 +7590,13 @@ export class FleetSupervisor {
         (a, b) => (this.precReevalTriedAt.get(a.id) ?? 0) - (this.precReevalTriedAt.get(b.id) ?? 0)
       );
       for (const openQ of orderedOpen) {
-        if (existingPrecEvaluated >= 3 || sends >= config.limits.maxSendsPerTick) break;
+        if (this.mode !== "auto" || existingPrecEvaluated >= 3 || sends >= config.limits.maxSendsPerTick) break;
         if (asked.has(openQ.dedupeKey)) continue;
         if (unknown(openQ.threadKeys ?? [openQ.threadKey])) continue;
         if (!["agent-ask", "agent-card", "stuck"].includes(openQ.kind)) continue;
         if (openQ.mergeAsk || !openQ.threadKey || isQuestionSnoozed(openQ, started)) continue;
         if (autoAnsweredThreads.has(openQ.threadKey) || attempted.has(openQ.threadKey)) continue;
-        if (store.mutedUntil(openQ.threadKey)) continue;
+        if (store.mutedUntil(openQ.threadKey) || this.ownerAnswerThreads(started).has(openQ.threadKey)) continue;
         const decided = decisions.find((decision) => decision.threadKey === openQ.threadKey) ?? null;
         if (decided?.judgePending && openQ.askedBy === "judge") continue;
         const targetThread = byKey.get(openQ.threadKey) ?? null;
@@ -7622,6 +7644,10 @@ export class FleetSupervisor {
             fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl
           }
         );
+        // Recheck live mode, question status, mute, and in-flight/recent owner
+        // answers after awaiting evaluation so an automatic response can never
+        // fire after leaving Auto or contradict the owner's decision.
+        if (this.mode !== "auto") break;
         const openDirective = precMatch?.action === "nudge" && precMatch?.directive
           ? String(precMatch.directive).replace(/^\[OpenAGI supervisor\]\s*/i, "").trim()
           : "";
@@ -7633,9 +7659,21 @@ export class FleetSupervisor {
                   : null))
           : null;
         if (!precResponse) continue;
-        const sent = await this.deliverToAsker(openQ, precResponse.choice, precResponse.message, {
+        const liveOpenQ = store.question(openQ.id);
+        if (
+          !liveOpenQ
+          || liveOpenQ.status !== "open"
+          || isQuestionSnoozed(liveOpenQ, this.now())
+          || store.mutedUntil(targetThread.key)
+          || this.ownerAnswerThreads(started).has(targetThread.key)
+        ) {
+          continue;
+        }
+        const settling = [];
+        const sent = await this.deliverToAsker(liveOpenQ, precResponse.choice, precResponse.message, {
           startedAt: started,
-          ownerChoice: precResponse.choice
+          ownerChoice: precResponse.choice,
+          settling
         });
         if (sent?.delivery?.status === "sent") {
           sends += 1;
@@ -7643,8 +7681,8 @@ export class FleetSupervisor {
           autoAnsweredThreads.add(targetThread.key);
           this._lastTickAutoResolved.push(clampText(precMatch.summary, 110));
           if (uiKey) typedInto.add(uiKey);
-          store.answerQuestion(openQ.id, precResponse.choice);
-          this.resolveOutreach(openQ, precResponse.choice, "acted");
+          const answered = store.answerQuestion(liveOpenQ.id, precResponse.choice);
+          this.resolveOutreach(liveOpenQ, precResponse.choice, "acted");
           this.precedentMemory.recordApplication({
             precedentId: precMatch.precedentId,
             threadKey: targetThread.key,
@@ -7652,7 +7690,7 @@ export class FleetSupervisor {
             confidence: precMatch.confidence,
             source: precMatch.source
           });
-          store.recordAction({
+          const actionRecord = store.recordAction({
             kind: "nudge",
             playbook: `precedent:${precMatch.precedentId}`,
             threadKey: targetThread.key,
@@ -7661,6 +7699,18 @@ export class FleetSupervisor {
             reason: clampText(precMatch.summary, 240),
             at
           });
+          if (settling.length) {
+            this.reopenIfUndelivered(
+              liveOpenQ.id,
+              settling.map((promise) => promise.then((failedKey) => {
+                if (failedKey && actionRecord?.id) {
+                  store.updateAction(actionRecord.id, { status: "failed", detail: "background delivery failed" });
+                }
+                return failedKey;
+              })),
+              answered?.answer ?? precResponse.choice
+            );
+          }
         }
       }
     }

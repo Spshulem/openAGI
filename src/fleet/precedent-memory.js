@@ -1092,7 +1092,8 @@ export class OwnerPrecedentStore {
     // 4b. Deterministic Standing Owner Reviewer Policy: when the owner enabled
     // Admin Merge on Owner Approval, never stall an agent solely to pick a
     // third-person reviewer or configure a non-author GitHub identity (so long
-    // as the ask is not requesting a merge, deploy, or release right now).
+    // as reviewer selection is the sole blocker — never resolving compound asks
+    // that also include unrelated product/architecture decisions or merges).
     const adminMergeOwnerReviewer = Boolean(
       preferences?.allowAdminMergeOnOwnerApproval === true
       || preferences?.mergePolicy === "admin_when_owner_approves"
@@ -1103,8 +1104,34 @@ export class OwnerPrecedentStore {
       && adminMergeOwnerReviewer
       && !question.mergeAsk
     ) {
-      const reviewerText = [question.title, question.body, ...(question.options ?? [])].filter(Boolean).join(" ");
-      if (PURE_REVIEWER_BLOCKER_RE.test(reviewerText) && !ASKS_FOR_MERGE_OR_RELEASE_NOW_RE.test(reviewerText)) {
+      const hasMultipleItems = Array.isArray(question.meta?.items) && question.meta.items.length > 1;
+      const titleStr = String(question.title ?? "").trim();
+      const bodyStr = String(question.body ?? "").trim();
+      const reviewerText = [titleStr, bodyStr, ...(question.options ?? [])].filter(Boolean).join(" ");
+      const hasNumberedMulti = /(?:^|\n)\s*1[.)]\s+[\s\S]{3,}\n+\s*2[.)]\s+/m.test(bodyStr);
+      const reviewerTopicRe = /\b(?:review(?:er|ing|s)?|non[- ]?author|github\s+(?:identity|account|user|pat|token)|approv(?:er|al)|self[- ]?approv|branch\s+protection|owner\s+review|admin[- ]?merge|configure\s+(?:an?\s+)?(?:non[- ]?author\s+)?identity|assign\s+(?:a\s+)?reviewer)\b/i;
+      const neutralOptionRe = /^(?:hold|wait|skip|cancel|dismiss|later|none|no|open\s+thread|view\s+chat|continue|proceed|keep\s+going)$/i;
+      const questionSentences = `${titleStr}\n${bodyStr}`
+        .split(/(?<=[?!.\n])\s+/)
+        .map((s) => s.trim())
+        .filter((s) => /\?\s*$/.test(s));
+      const hasUnrelatedQuestion = questionSentences.some(
+        (s) => !reviewerTopicRe.test(s) && !/^(?:proceed|continue|confirm|approve|how should i proceed)\??$/i.test(s)
+      );
+      const hasCompoundAskClause = /\b(?:and\s+(?:whether|should\s+we|if\s+we\s+should)|also\s+(?:confirm|decide|choose|ask)|plus\s+(?:whether|decide))\b/i.test(reviewerText);
+      const hasUnrelatedOption = (Array.isArray(question.options) ? question.options : []).some((opt) => {
+        const cleanOpt = String(opt ?? "").trim();
+        return Boolean(cleanOpt) && !neutralOptionRe.test(cleanOpt) && !reviewerTopicRe.test(cleanOpt);
+      });
+      if (
+        !hasMultipleItems
+        && !hasNumberedMulti
+        && !hasUnrelatedQuestion
+        && !hasCompoundAskClause
+        && !hasUnrelatedOption
+        && PURE_REVIEWER_BLOCKER_RE.test(reviewerText)
+        && !ASKS_FOR_MERGE_OR_RELEASE_NOW_RE.test(reviewerText)
+      ) {
         const reviewerPrec = this.state.precedents.find((p) => p.id === "prec_owner_is_reviewer");
         if (!reviewerPrec || (reviewerPrec.vetoCount ?? 0) === 0) {
           return {

@@ -1315,6 +1315,39 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
               runtime.budget.setDailyLimit(parsedLimit);
             }
           }
+          // Apply wizard Supervisor autonomy choices to persisted fleet mode
+          // and preferences immediately (not just the env default, which stored
+          // preferences override on existing installations).
+          const rawFleetMode = body.OPENAGI_FLEET_MODE !== undefined
+            ? String(body.OPENAGI_FLEET_MODE).trim().toLowerCase()
+            : "";
+          const wizardFleetMode = ["observe", "propose", "auto"].includes(rawFleetMode) ? rawFleetMode : null;
+          let wizardAutoApprove = null;
+          if (body.OPENAGI_SUPERVISOR_AUTO_APPROVE !== undefined) {
+            const rawAuto = String(body.OPENAGI_SUPERVISOR_AUTO_APPROVE).trim().toLowerCase();
+            if (["true", "1", "yes", "on"].includes(rawAuto)) wizardAutoApprove = true;
+            else if (["false", "0", "no", "off"].includes(rawAuto)) wizardAutoApprove = false;
+          }
+          if (wizardFleetMode || wizardAutoApprove !== null) {
+            if (runtime.fleetSupervisor) {
+              if (wizardFleetMode && typeof runtime.fleetSupervisor.setMode === "function") {
+                await Promise.resolve(runtime.fleetSupervisor.setMode(wizardFleetMode, { syncAutoApprove: wizardAutoApprove === null }));
+              }
+              if (wizardAutoApprove !== null && typeof runtime.fleetSupervisor.updatePreferences === "function") {
+                await Promise.resolve(runtime.fleetSupervisor.updatePreferences({ autoApprove: wizardAutoApprove }));
+              }
+            } else if (dataDir) {
+              const [{ FleetStore }, { applyPreferencePatch }] = await Promise.all([
+                import("./fleet/store.js"),
+                import("./fleet/preferences.js")
+              ]);
+              const fleetStore = new FleetStore({ dir: path.join(dataDir, "fleet") });
+              if (wizardFleetMode) fleetStore.setMode(wizardFleetMode);
+              if (wizardAutoApprove !== null) {
+                fleetStore.savePreferences(applyPreferencePatch(fleetStore.preferences(), { autoApprove: wizardAutoApprove }));
+              }
+            }
+          }
           const { createModelProvider } = await import("./model-provider.js");
           if (runtime.agentHost && Object.keys(body).some(key => /^(OPENAGI_PROVIDER|ANTHROPIC_|OPENAI_|CLAUDE_CLI_|CODEX_CLI_|OPENAGI_LOCAL_)/.test(key))) {
             runtime.agentHost.modelProvider = createModelProvider({ budgetGuard: runtime.budget });

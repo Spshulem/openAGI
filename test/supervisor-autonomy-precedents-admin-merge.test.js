@@ -565,3 +565,219 @@ test("open-question precedent re-evaluation settles obsolete merged-PR asks befo
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("extractExplicitQuestionPrRef ignores issue numbers and prefers explicit PR refs in body", () => {
+  const withBodyPr = {
+    title: "Resolve issue #123: choose a reviewer",
+    body: "PR #456 is ready for review",
+    prRef: "org/app#456"
+  };
+  assert.equal(extractExplicitQuestionPrRef(withBodyPr, "org/app"), "org/app#456");
+
+  const issueOnly = {
+    title: "Resolve issue #123: choose a reviewer",
+    body: "Follow-up work for the open branch.",
+    prRef: "org/app#456"
+  };
+  assert.equal(extractExplicitQuestionPrRef(issueOnly, "org/app"), null);
+});
+
+test("owner reviewer policy rejects compound asks containing unrelated product or architecture decisions", async () => {
+  const dir = tmpDir("openagi-compound-rev-");
+  try {
+    const store = new OwnerPrecedentStore({ dir });
+    const adminPrefs = normalizePreferences({ allowAdminMergeOnOwnerApproval: true, mergePolicy: "admin_when_owner_approves" });
+
+    // Multi-item compound ask (meta.items.length > 1) must stay in Needs You.
+    const multiItem = await store.evaluateCandidate(
+      {
+        question: {
+          id: "q_comp_1",
+          kind: "agent-ask",
+          title: "Choose a reviewer and storage backend",
+          body: "1. Who should review PR #448?\n2. Should we replace SQLite with a remote service?",
+          options: ["configure identity", "replace SQLite with remote service", "hold"],
+          meta: {
+            items: [
+              { itemId: "1", question: "Who should review PR #448?" },
+              { itemId: "2", question: "Should we replace SQLite with a remote service?" }
+            ]
+          }
+        },
+        preferences: adminPrefs
+      },
+      { decisionsConfig: { enabled: false } }
+    );
+    assert.equal(multiItem.matched, false);
+
+    // Even without meta.items, a compound question asking reviewer + architecture choice is rejected.
+    const twoQuestions = await store.evaluateCandidate(
+      {
+        question: {
+          id: "q_comp_2",
+          kind: "agent-ask",
+          title: "PR #448: configure a non-author identity?",
+          body: "Branch protection requires a non-author review. Also should we replace SQLite with a remote database?",
+          options: ["configure identity", "hold"]
+        },
+        preferences: adminPrefs
+      },
+      { decisionsConfig: { enabled: false } }
+    );
+    assert.equal(twoQuestions.matched, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("open-question precedent re-evaluation aborts when owner answers or mode leaves Auto during await, and reopens on failed background delivery", async () => {
+  const dir = tmpDir("openagi-reeval-guards-");
+  try {
+    const sent = [];
+    let nextDonePromise = null;
+    const mkThread = (id) => ({
+      key: `paseo:srv_local.${id}`,
+      kind: "paseo",
+      title: `PR ${id}`,
+      repo: "org/recorder",
+      branch: `fix/${id}`,
+      agentStatus: "idle",
+      lastAgentAt: "2026-12-02T14:00:00.000Z",
+      lastAgentText: "Branch protection requires a non-author review. Configure a non-author identity?",
+      meta: { isLocalHost: true, paseoServerId: "srv_local", paseoAgentId: id }
+    });
+    const threads = [mkThread("owner_race"), mkThread("mode_race"), mkThread("bg_fail")];
+    const sup = new FleetSupervisor({
+      dataDir: dir,
+      config: {
+        enabled: false,
+        mode: "auto",
+        decisions: { enabled: false },
+        review: { enabled: false },
+        storage: { enabled: false },
+        paseo: { enabled: true, only: true }
+      },
+      skip: { github: true, bb3: true, lb: true, localVerify: true },
+      deps: {
+        listPaseoThreads: async () => threads,
+        executor: {
+          deliver: async ({ thread: t, message }) => {
+            sent.push({ key: t.key, msg: message });
+            return { status: "sent", route: "paseo-send", ...(nextDonePromise ? { done: nextDonePromise } : {}) };
+          }
+        }
+      }
+    });
+    await sup.updatePreferences({ allowAdminMergeOnOwnerApproval: true, mergePolicy: "admin_when_owner_approves" });
+
+    // Case 1: Owner answers "hold" while evaluateCandidate is awaiting.
+    const qOwnerRace = sup.store.upsertQuestion({
+      kind: "agent-ask",
+      dedupeKey: "agent-ask:owner-race",
+      threadKey: threads[0].key,
+      title: "recorder #448: configure a non-author identity?",
+      body: "Branch protection requires a non-author review.",
+      options: ["configure identity", "hold"]
+    });
+    const origEval = sup.precedentMemory.evaluateCandidate.bind(sup.precedentMemory);
+    sup.precedentMemory.evaluateCandidate = async (cand, opts) => {
+      const res = await origEval(cand, opts);
+      if (cand?.question?.id === qOwnerRace.id) {
+        sup.store.answerQuestion(qOwnerRace.id, "hold");
+      }
+      return res;
+    };
+    await sup.tick({ reason: "owner-race" });
+    assert.equal(sent.filter((s) => s.key === threads[0].key).length, 0, "must not send automatic directive after owner answered");
+    assert.equal(sup.store.question(qOwnerRace.id).answer, "hold");
+
+    // Case 2: Mode switches from Auto to Observe while evaluateCandidate is awaiting.
+    const qModeRace = sup.store.upsertQuestion({
+      kind: "agent-ask",
+      dedupeKey: "agent-ask:mode-race",
+      threadKey: threads[1].key,
+      title: "recorder #449: configure a non-author identity?",
+      body: "Branch protection requires a non-author review.",
+      options: ["configure identity", "hold"]
+    });
+    sup.precedentMemory.evaluateCandidate = async (cand, opts) => {
+      const res = await origEval(cand, opts);
+      if (cand?.question?.id === qModeRace.id) {
+        sup.setMode("observe");
+      }
+      return res;
+    };
+    await sup.tick({ reason: "mode-race" });
+    assert.equal(sent.filter((s) => s.key === threads[1].key).length, 0, "must not dispatch after mode left Auto");
+    assert.equal(sup.store.question(qModeRace.id).status, "open");
+
+    // Case 3: Background delivery resolves false -> question reopens instead of vanishing.
+    sup.setMode("auto");
+    sup.precedentMemory.evaluateCandidate = origEval;
+    const qBgFail = sup.store.upsertQuestion({
+      kind: "agent-ask",
+      dedupeKey: "agent-ask:bg-fail",
+      threadKey: threads[2].key,
+      title: "recorder #450: configure a non-author identity?",
+      body: "Branch protection requires a non-author review.",
+      options: ["configure identity", "hold"]
+    });
+    let resolveDone;
+    nextDonePromise = new Promise((r) => { resolveDone = r; });
+    await sup.tick({ reason: "bg-fail" });
+    assert.equal(sent.filter((s) => s.key === threads[2].key).length, 1);
+    assert.equal(sup.store.question(qBgFail.id).status, "answered");
+    resolveDone(false);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(sup.store.question(qBgFail.id).status, "open", "question must reopen when background delivery fails");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("/setup/save persists OPENAGI_SUPERVISOR_AUTO_APPROVE into fleet preferences across live and restarted supervisors", async () => {
+  const dir = tmpDir("openagi-setup-save-autonomy-");
+  const prevAuto = process.env.OPENAGI_SUPERVISOR_AUTO_APPROVE;
+  const prevMode = process.env.OPENAGI_FLEET_MODE;
+  let app = null;
+  try {
+    const { createHostedInterface } = await import("../src/hosted-interface.js");
+    const sup = new FleetSupervisor({
+      dataDir: dir,
+      config: { enabled: false, mode: "auto", review: { enabled: false }, storage: { enabled: false } },
+      skip: { sources: true, notify: true }
+    });
+    // Start with persisted autoApprove: true (existing installation).
+    await sup.updatePreferences({ autoApprove: true });
+    assert.equal(sup.getState().preferences.autoApprove, true);
+
+    app = createHostedInterface(
+      { fleetSupervisor: sup },
+      { host: "127.0.0.1", port: 0, tickerMs: 0, dataDir: dir, authToken: "test-setup-token", nodeControlEnabled: false }
+    );
+    const listened = await app.listen();
+    const base = listened.url ?? `http://127.0.0.1:${listened.port}`;
+    const res = await fetch(`${base}/setup/save`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer test-setup-token" },
+      body: JSON.stringify({ OPENAGI_FLEET_MODE: "auto", OPENAGI_SUPERVISOR_AUTO_APPROVE: "false" })
+    });
+    assert.equal(res.status, 200);
+    assert.equal(sup.getState().preferences.autoApprove, false, "live supervisor must reflect wizard Ask choice");
+    assert.equal(sup.mode, "auto");
+
+    const restarted = new FleetSupervisor({
+      dataDir: dir,
+      config: { enabled: false, review: { enabled: false }, storage: { enabled: false } },
+      skip: { sources: true, notify: true }
+    });
+    assert.equal(restarted.getState().preferences.autoApprove, false, "restarted supervisor must keep persisted Ask choice");
+  } finally {
+    if (app?.close) await app.close();
+    if (prevAuto === undefined) delete process.env.OPENAGI_SUPERVISOR_AUTO_APPROVE;
+    else process.env.OPENAGI_SUPERVISOR_AUTO_APPROVE = prevAuto;
+    if (prevMode === undefined) delete process.env.OPENAGI_FLEET_MODE;
+    else process.env.OPENAGI_FLEET_MODE = prevMode;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
