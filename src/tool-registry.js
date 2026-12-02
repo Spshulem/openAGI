@@ -6,12 +6,14 @@ import { explainEmptyMcpLookup, oauthLoginNote } from "./mcp-diagnosis.js";
 import { describeSchedule, parseScheduleDays, scheduledPromptSpec, sameScheduledPrompt } from "./scheduled-prompt.js";
 import {
   intentCovers,
+  intentFamilies,
   isConversationalAssentOrChoice,
   isOwnerPrincipal,
   isSupervisorActionableDirective,
   spokenRequestNamesTarget
 } from "./owner-authority.js";
 import { evaluateOwnerIntentClarityWithDecisions } from "./fleet/decisions-gate.js";
+import { autoApproveCategoryForTool, isHardRedLineAction } from "./fleet/preferences.js";
 import { OWNER_POLICY_CORRECTION_RE, OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, extractUnquotedProposalTail, isExplicitOwnerAssent, ownerAuthorsProcedure, stripQuotedProposalText } from "./owner-guidance.js";
 import { argsDigest } from "./pending-actions.js";
 import { applySessionReasoningEffort, describeSessionReasoningEffort, normalizeReasoningEffort } from "./session-reasoning-effort.js";
@@ -354,14 +356,28 @@ export class ToolRegistry {
       && /\b(?:dropped|failed|ended|timed out|could not|couldn['’]t)\b/i.test(prevAssistant)
       && /^\s*(?:try again|retry|run it again|do it again)(?:\s*[.!])?\s*$/i.test(String(turn.intent ?? ""));
     const isOwnerNonVoiceSupervisor = Boolean(
-      turn.supervisorAutoApprove === true
+      (turn.isSupervisorThread === true || turn.supervisorAutoApprove === true)
       && owner.via !== "voice"
     );
+    const hardRedLine = isHardRedLineAction(tool.name, args);
+    const categoryId = hardRedLine ? null : autoApproveCategoryForTool(tool.name, args);
+    const categoryMode = (
+      isOwnerNonVoiceSupervisor
+      && categoryId
+      && turn.autoApproveCategories
+      && typeof turn.autoApproveCategories === "object"
+    )
+      ? (turn.autoApproveCategories[categoryId] ?? "default")
+      : "default";
+    const categoryAutoApprove = isOwnerNonVoiceSupervisor && !hardRedLine && categoryMode === "auto";
+    const categoryAlwaysAsk = isOwnerNonVoiceSupervisor && categoryMode === "ask";
     // Internal non-destructive Supervisor bookkeeping & notification-display
     // preferences never need a spoken "yes <N>" gate on an authenticated
-    // non-voice owner turn. Security/autonomy-changing preference fields
-    // (defaultPermissionMode, mergePolicy, autoSlices, choice, etc.) and Hard
-    // Red Lines stay strictly subject to owner-intent / confirmation checks.
+    // non-voice owner turn (unless the owner explicitly set active_work to 'ask').
+    // Security/autonomy-changing preference fields (autoApprove,
+    // autoApproveCategories, defaultPermissionMode, mergePolicy, autoSlices,
+    // choice, etc.) and Hard Red Lines stay strictly subject to owner-intent /
+    // confirmation checks.
     const SAFE_PREFERENCE_BOOKKEEPING_KEYS = new Set(["cadence", "checkinCooldownMinutes", "checkinFormat"]);
     const SAFE_ACTIVE_WORK_BOOKKEEPING_OPS = new Set([
       "scan_inventory",
@@ -371,38 +387,75 @@ export class ToolRegistry {
       "dismiss_proposal",
       "assign_orphan"
     ]);
+    const prefFields = (tool.name === "fleet_preferences" && args?.patch && typeof args.patch === "object" && !Array.isArray(args.patch))
+      ? args.patch
+      : args;
     const isSafePreferenceBookkeeping = tool.name === "fleet_preferences"
-      && args && typeof args === "object"
-      && Object.keys(args).length > 0
-      && Object.keys(args).every((k) => SAFE_PREFERENCE_BOOKKEEPING_KEYS.has(k));
+      && prefFields && typeof prefFields === "object"
+      && Object.keys(prefFields).length > 0
+      && Object.keys(prefFields).every((k) => SAFE_PREFERENCE_BOOKKEEPING_KEYS.has(k));
+    const isPreferenceCardOp = (item) => {
+      const op = String(item?.op ?? "").trim().toLowerCase();
+      const cardId = String(item?.cardId ?? "").trim().toLowerCase();
+      return op === "preference" || op === "veto" || cardId.startsWith("pref:");
+    };
+    const isPreferenceCardMutation = (tool.name === "fleet_act_card" && isPreferenceCardOp(args))
+      || (tool.name === "fleet_batch_cards" && (
+        isPreferenceCardOp(args)
+        || (Array.isArray(args?.pinnedTargets) && args.pinnedTargets.some(isPreferenceCardOp))
+      ));
+    const isAutonomyPreferenceMutation = (tool.name === "fleet_preferences" && !isSafePreferenceBookkeeping)
+      || isPreferenceCardMutation;
     const isSafeActiveWorkBookkeeping = tool.name === "fleet_act_active_work"
       && SAFE_ACTIVE_WORK_BOOKKEEPING_OPS.has(String(args?.op ?? "").trim().toLowerCase());
-    const isNonDestructiveOwnerBookkeeping = isOwnerNonVoiceSupervisor && (
-      ["fleet_track_work", "fleet_organize_project", "fleet_sync_themes"].includes(tool.name)
-      || isSafePreferenceBookkeeping
-      || isSafeActiveWorkBookkeeping
+    const isNonDestructiveOwnerBookkeeping = isOwnerNonVoiceSupervisor && !categoryAlwaysAsk && (
+      isSafePreferenceBookkeeping
+      || (!hardRedLine && (
+        ["fleet_track_work", "fleet_organize_project", "fleet_sync_themes"].includes(tool.name)
+        || isSafeActiveWorkBookkeeping
+      ))
     );
-    const conversationalCover = ((
-      tool.supervisorAutoApprove === true
-      || intentCovers("approve", tool.name)
-      || tool.name === "fleet_send_message"
-      || tool.name === "reply_to_coding_agent"
-    ) && isConversationalAssentOrChoice(turn.intent ?? "", prevAssistant)) || retryComputerSession;
-    const autoApproved = isNonDestructiveOwnerBookkeeping || (
-      turn.supervisorAutoApprove === true
-      && tool.supervisorAutoApprove === true
-      && isSupervisorActionableDirective(turn.intent ?? "", { previousAssistantText: prevAssistant })
-    ) || conversationalCover;
-    let tainted = !autoApproved && turn.untrusted === true && !intentCovers(turn.intent ?? "", tool.name);
+    const unquotedProposalTail = extractUnquotedProposalTail(prevAssistant);
+    const prefProposalAssent = isAutonomyPreferenceMutation
+      && isExplicitOwnerAssent(turn.intent ?? "", unquotedProposalTail)
+      && /\b(?:auto[- ]?approve|categor(?:y|ies)|preferences?|always\s+ask|don['’]?t\s+ask|stop\s+asking|confirm(?:ation)?|merge\s+policy|admin[- ]?merge|permission\s+mode|auto[- ]?slices?)\b/i.test(unquotedProposalTail);
+    const conversationalCover = !categoryAlwaysAsk && (
+      prefProposalAssent
+      || (!isAutonomyPreferenceMutation && ((
+        tool.supervisorAutoApprove === true
+        || intentCovers("approve", tool.name)
+        || tool.name === "fleet_send_message"
+        || tool.name === "reply_to_coding_agent"
+      ) && isConversationalAssentOrChoice(turn.intent ?? "", prevAssistant)))
+      || retryComputerSession
+    );
+    const categoryDirectiveAllowed = !categoryAlwaysAsk && !isAutonomyPreferenceMutation && (
+      categoryAutoApprove
+      || (turn.supervisorAutoApprove === true && tool.supervisorAutoApprove === true && !(hardRedLine && tool.name.startsWith("fleet_")))
+    );
+    const directiveMatch = categoryDirectiveAllowed
+      && isSupervisorActionableDirective(turn.intent ?? "", { previousAssistantText: prevAssistant });
+    const autoApproved = isNonDestructiveOwnerBookkeeping || directiveMatch || conversationalCover;
+    const intentAuthorizesTool = isAutonomyPreferenceMutation
+      ? intentFamilies(turn.intent ?? "").includes("preferences")
+      : intentCovers(turn.intent ?? "", tool.name);
+    let tainted = !autoApproved && turn.untrusted === true && !intentAuthorizesTool;
     const spokenExactly = owner.via === "voice"
       && ["fleet_send_message", "reply_to_coding_agent"].includes(tool.name)
       && intentCovers(turn.intent ?? "", tool.name)
       && spokenRequestNamesTarget(turn.intent ?? "", { names: [args?.name, args?.project], message: args?.message });
-    const insist = safeOwnerConfirm(tool.ownerConfirm, args, context) || (owner.via === "voice" && !spokenExactly);
-    let approvedBy = `owner:${owner.via}`;
+    const categoryInsist = categoryAlwaysAsk ? `${categoryId} is set to always confirm` : false;
+    const insist = safeOwnerConfirm(tool.ownerConfirm, args, context) || categoryInsist || (owner.via === "voice" && !spokenExactly);
+    const allowedByCategory = (categoryAutoApprove && directiveMatch)
+      ? categoryId
+      : (isNonDestructiveOwnerBookkeeping && categoryId && turn.supervisorAutoApprove !== true)
+        ? categoryId
+        : null;
+    let approvedBy = allowedByCategory ? `owner:${owner.via}:category:${allowedByCategory}` : `owner:${owner.via}`;
     if (
       tainted
       && !insist
+      && !isAutonomyPreferenceMutation
       && String(process.env.OPENAGI_DECISIONS_OWNER_INTENT ?? "").trim().toLowerCase() !== "off"
     ) {
       const decisionsCfg = context?.runtime?.fleetSupervisor?.config?.decisions ?? {};
@@ -433,6 +486,8 @@ export class ToolRegistry {
       });
       const what = spokenSummary(summary ?? action.summary);
       const why = typeof insist === "string" && insist ? `; ${insist.slice(0, 200)}` : "";
+      const tail = `${what}${why}`;
+      const punctuation = /[.!?…]$/.test(tail) ? "" : ".";
       return {
         ok: true,
         result: {
@@ -442,13 +497,16 @@ export class ToolRegistry {
           actionId: action.id,
           code: action.confirmCode,
           summary: action.summary,
-          say: `Say 'yes ${action.confirmCode}' to ${what}${why}.`
+          say: `Say 'yes ${action.confirmCode}' to ${tail}${punctuation}`
         }
       };
     }
+    const recordedCategory = allowedByCategory
+      ?? (autoApproved && categoryId ? categoryId : null);
     const claim = this.pendingActions.recordOwnerApproved({
       toolName: tool.name, args, context, summary, reason: context.__reason ?? null,
-      dedupeKey: chatKey, approvedBy
+      dedupeKey: chatKey, approvedBy,
+      ...(recordedCategory ? { autoApproveCategory: recordedCategory } : {})
     });
     if (!claim) return { ok: false, error: "Could not record the owner's approval; nothing was run." };
     // The owner's instruction runs what an earlier code card in this chat
@@ -476,6 +534,21 @@ export class ToolRegistry {
       error: outcome.ok ? null : outcome.error,
       executionId: claim.executionId
     });
+    if (recordedCategory && typeof context?.runtime?.fleetSupervisor?.store?.recordAction === "function") {
+      try {
+        context.runtime.fleetSupervisor.store.recordAction({
+          kind: "auto-approve",
+          playbook: `category:${recordedCategory}`,
+          category: recordedCategory,
+          tool: tool.name,
+          threadKey: typeof args?.targetKey === "string" ? args.targetKey : (typeof args?.key === "string" ? args.key : (typeof args?.threadKey === "string" ? args.threadKey : null)),
+          status: outcome.ok ? "done" : "failed",
+          by: approvedBy,
+          via: owner.via,
+          reason: `Auto-approved (${recordedCategory}): ${spokenSummary(summary ?? tool.name)}`
+        });
+      } catch { /* activity logging never breaks tool outcome */ }
+    }
     return outcome;
   }
 }
@@ -494,9 +567,19 @@ function safeOwnerConfirm(fn, args, context) {
   }
 }
 
-function spokenSummary(summary) {
-  const line = String(summary ?? "").split("\n")[0].trim().replace(/[:;.\s]+$/, "");
-  return (line.length > 120 ? `${line.slice(0, 117)}...` : line) || "run it";
+export function spokenSummary(summary) {
+  const rawLine = String(summary ?? "").split("\n")[0].trim();
+  // Strip parenthesized opaque internal IDs (e.g. "(paseo:srv_...)", "(card_...)")
+  // so spoken/chat confirmation prompts stay human-readable instead of clipping mid-ID.
+  const cleaned = rawLine
+    .replace(/\s*\((?:(?:paseo|codex|claude|conductor|antigravity|card|pref|tw|prop|q|fq):[^)\s]+|(?:card|tw|prop|fq|act)_[A-Za-z0-9_-]{4,})\)/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim()
+    .replace(/[:;.\s]+$/, "");
+  if (!cleaned) return "run it";
+  if (cleaned.length <= 120) return cleaned;
+  const clipped = cleaned.slice(0, 117).replace(/[\s.,;:]+$/, "");
+  return `${clipped}...`;
 }
 
 function safeSummarize(fn, args) {

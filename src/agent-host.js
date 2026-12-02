@@ -10,6 +10,7 @@ import { classifyAgentFailure, logAgentFailure } from "./agent-failure.js";
 import { agentTurnTask } from "./model-router.js";
 import { authorityRecord, isOwnerPrincipal, matchConfirmation, matchConfirmations, ownerIntentText, parseDirectBudgetCommand } from "./owner-authority.js";
 import { executeApprovedAction } from "./approval-executor.js";
+import { spokenSummary } from "./tool-registry.js";
 import { GET_STARTED_GUIDANCE } from "./get-started.js";
 import { LEARNED_HEADS, learnedModeFor, patchOutcomeMetadata } from "./learning/learned-scores.js";
 import { clusterRuleFires } from "./propagation-controller.js";
@@ -459,16 +460,27 @@ export class AgentHost {
     const lastAssistantMsg = tailProactiveAsksQuestion
       ? tailMsg
       : (lastNonProactiveAssistant ?? tailMsg ?? null);
+    const fleetPrefs = this.runtime?.fleetSupervisor?.getState?.()?.preferences ?? null;
     const supervisorAutoApprove = Boolean(
       principal
       && isSupervisorThread
-      && this.runtime?.fleetSupervisor?.getState?.()?.preferences?.autoApprove !== false
+      && fleetPrefs?.autoApprove !== false
     );
+    const autoApproveCategories = (
+      principal
+      && isSupervisorThread
+      && fleetPrefs?.autoApproveCategories
+      && typeof fleetPrefs.autoApproveCategories === "object"
+    )
+      ? { ...fleetPrefs.autoApproveCategories }
+      : null;
     const turnState = principal
       ? {
           untrusted: contextUntrusted,
           intent: ownerIntentText(text),
+          ...(isSupervisorThread ? { isSupervisorThread: true } : {}),
           ...(supervisorAutoApprove ? { supervisorAutoApprove: true } : {}),
+          ...(autoApproveCategories ? { autoApproveCategories } : {}),
         }
       : null;
     if (turnState) {
@@ -819,8 +831,44 @@ export class AgentHost {
     let action = null;
     if (spoken.code) {
       action = store.findByCode(spoken.code);
-      if (!action) return { code: spoken.code, decision: spoken.decision, status: "no pending action has that code" };
+      if (!action) {
+        const recent = typeof store.findRecentByCode === "function" ? store.findRecentByCode(spoken.code) : null;
+        if (recent && recent.status === "expired") {
+          const expiredMs = Date.parse(recent.expiresAt ?? recent.decidedAt ?? "");
+          const nowMs = typeof store.now === "function" ? store.now() : Date.now();
+          const ageMin = Number.isFinite(expiredMs) ? Math.max(1, Math.round((nowMs - expiredMs) / 60_000)) : null;
+          const displaySummary = spokenSummary(recent.summary ?? recent.toolName);
+          return {
+            code: spoken.code,
+            decision: spoken.decision,
+            actionId: recent.id,
+            tool: recent.toolName,
+            summary: displaySummary,
+            status: `Code ${spoken.code} expired${ageMin ? ` ${ageMin}m ago` : ""}: ${displaySummary} (nothing was run; re-propose to proceed)`,
+            expired: true,
+            expiredAt: recent.expiresAt ?? recent.decidedAt ?? null,
+            delivered: false
+          };
+        }
+        if (recent && recent.status !== "pending") {
+          return {
+            code: spoken.code,
+            decision: spoken.decision,
+            actionId: recent.id,
+            tool: recent.toolName,
+            summary: spokenSummary(recent.summary ?? recent.toolName),
+            status: `already ${recent.status}; nothing was run`,
+            delivered: false
+          };
+        }
+        return { code: spoken.code, decision: spoken.decision, status: "no pending action has that code" };
+      }
     } else {
+      // Bare "yes" / "go ahead" / "do that" resolves ONLY when there is a single
+      // live pending proposal in this same chat (and it was raised since the
+      // owner's previous message). If more than one proposal is pending here,
+      // do not guess — fall through so the assistant asks which one.
+      if (store.chatCandidates(sessionId, null).length > 1) return null;
       const candidates = store.chatCandidates(sessionId, sinceIso);
       if (candidates.length !== 1) return null;
       action = candidates[0];
@@ -1082,7 +1130,14 @@ The runtime may prepend a [context] block to the latest user turn. Its safety-po
     }
     if (confirmation) {
       const { untrusted, instruction, ...shown } = confirmation;
-      sections.push(`Owner confirmation, already handled by OpenAGI before this reply (report it plainly; do not call the tool again): ${JSON.stringify(shown)}`);
+      if (shown.expired === true) {
+        const guidance = shown.decision === "deny"
+          ? "Owner confirmation code already expired before use (report plainly what expired and when; nothing was run)"
+          : "Owner confirmation code expired before use (report plainly what expired and when; nothing was run — offer to re-run or re-prepare if the owner wants to proceed)";
+        sections.push(`${guidance}: ${JSON.stringify(shown)}`);
+      } else {
+        sections.push(`Owner confirmation, already handled by OpenAGI before this reply (report it plainly; do not call the tool again): ${JSON.stringify(shown)}`);
+      }
       if (instruction && shown.status === "done") sections.push(`It was one step of the owner's instruction: ${JSON.stringify(instruction)}. Carry on with the steps of it still left.`);
     }
     if (output.scrutiny.reasons?.length) {
@@ -1482,6 +1537,8 @@ function resolveFleetContext(runtime, id, threadKey = "") {
       ...(state.catchUpSummary ? { catchUpSummary: boundedText(state.catchUpSummary, 240) } : {}),
       ...(state.preferences ? {
         preferences: {
+          autoApprove: state.preferences.autoApprove !== false,
+          autoApproveCategories: state.preferences.autoApproveCategories ?? {},
           mergePolicy: state.preferences.mergePolicy ?? "manual_confirm",
           allowAdminMergeOnOwnerApproval: state.preferences.allowAdminMergeOnOwnerApproval === true,
           cadence: state.preferences.cadence ?? "balanced",

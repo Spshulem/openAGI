@@ -6,3 +6,6 @@ local.properties
 
 # Pinned native Node runtime fetched by scripts/prepare-embedded-runtime.sh
 Vendor/
+
+# CMake/NDK intermediates from the embedded-node native build
+.cxx/

@@ -586,6 +586,8 @@ export class RemoteFleetSupervisor {
         state.questions.map(q => q.id).sort(),
         (state.cards ?? []).map(c => c.id).sort(),
         this.activeWorkSignature,
+        state.preferences?.autoApprove ?? null,
+        state.preferences?.autoApproveCategories ?? null,
         state.preferences?.mergePolicy ?? null,
         state.preferences?.cadence ?? null,
         state.preferences?.autoSlices ?? null
