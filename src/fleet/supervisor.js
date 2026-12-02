@@ -1271,7 +1271,9 @@ export class FleetSupervisor {
     for (const question of this.store.openQuestions()) {
       const entry = mergeCardBlocked(ledger, { ...question, mergeAsk: question.mergeAsk === true });
       if (!entry) continue;
-      this.store.resolveQuestion(question.id, `${question.prRef} merged`);
+      // The same wording as settledAsk ("#7 merged").
+      const number = parsePrRef(question.prRef)?.number;
+      this.store.resolveQuestion(question.id, `${number ? `#${number}` : "PR"} merged`);
       this.resolveOutreach(question, "resolved", "dismissed");
     }
   }
