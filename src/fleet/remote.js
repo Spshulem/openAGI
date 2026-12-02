@@ -12,11 +12,13 @@ import { createFleetRoute } from './routes.js';
 import { assertFixAllowed, suggestionFix } from './suggestions.js';
 import { outreachActions, resolveQuietTimeZone } from './notify.js';
 import { classifyAsk, decisionContextFromQuestion, decisionSummary, shouldHoldForContext } from './decision-context.js';
-import { buildActiveSummary, buildCatchUpSummary, buildSupervisorCard, buildSupervisorDeck } from './cards.js';
+import { buildActiveSummary, buildCatchUpSummary, buildSupervisorCard, buildSupervisorDeck, summaryCards } from './cards.js';
 import { batchActCards, normalizeBatchCardsInput } from './coordinator.js';
 import { isSuppressedByQuietCadence, normalizePreferences } from './preferences.js';
 import { rankCombinedSearchResults, searchFleet } from './search.js';
 import { INLINE_TEXT_MAX, filesFingerprint, longTextFileName, longTextPointer, uploadInChunks } from './handoff-blobs.js';
+import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
+import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
 
 const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|search|workspaces|hierarchy|portfolio|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|preferences|route|tasks\/claim|sessions\/start|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
 
@@ -239,6 +241,10 @@ export class RemoteFleetSupervisor {
     this.activeWorkSignature = null;
     this.requestSequence = 0;
     this.appliedSequence = 0;
+    // Verified merges (terminal-prs.js), kept here too: a state the fleet
+    // computer answered from before a merge never shows that card again.
+    this.terminalPrsFile = dataDir ? path.join(dataDir, "fleet-terminal-prs.json") : null;
+    this.terminalPrs = (this.terminalPrsFile ? readJsonFile(this.terminalPrsFile, null) : null) ?? {};
     this.attemptsFile = dataDir ? path.join(dataDir, "fleet-remote-attempts.json") : null;
     this.attempts = this.loadAttempts();
     this.sendRetryDelaysMs = sendRetryDelaysMs;
@@ -304,8 +310,73 @@ export class RemoteFleetSupervisor {
     }
     this.runtime?.hubProactiveGuard?.noteOwnerActivity?.(this.lastOwnerAckAtMs);
   }
+  // Folds verified outcomes into the mirror's own ledger (monotonic).
+  noteTerminalPrs(entries, via = 'event') {
+    if (!entries || typeof entries !== 'object') return;
+    let changed = false;
+    for (const [ref, entry] of Object.entries(entries)) {
+      if (entry?.state !== 'MERGED') continue;
+      const folded = foldTerminalOutcome(this.terminalPrs, ref, { ...entry, via });
+      changed = changed || folded.changed;
+    }
+    if (changed && this.terminalPrsFile) {
+      try { writeJsonAtomic(this.terminalPrsFile, this.terminalPrs); } catch { /* memory still holds it */ }
+    }
+  }
+
+  // A merge card or question about a PR verified merged is left out.
+  withoutMergedCards(state) {
+    const blocked = (item) => Boolean(item?.prRef) && Boolean(
+      mergeCardBlocked(this.terminalPrs, { prRef: item.prRef, kind: item.kind === 'merge_ready' ? 'ready' : item.kind, mergeAsk: item.mergeAsk === true })
+      || (item.kind === 'merge_ready' && terminalEntry(this.terminalPrs, item.prRef)?.state === 'MERGED')
+    );
+    // A card goes with its question: a merge question shown as "CI failed"
+    // or "Needs rebase" has a card kind that does not say it is a merge.
+    const dropped = new Set();
+    if (Array.isArray(state.questions)) {
+      state.questions = state.questions.filter((q) => {
+        if (!blocked(q)) return true;
+        if (q?.id) dropped.add(q.id);
+        return false;
+      });
+    }
+    if (Array.isArray(state.cards)) {
+      const before = state.cards.length;
+      state.cards = state.cards.filter((card) => !blocked(card) && !dropped.has(card?.questionId) && !dropped.has(card?.id));
+      if (state.cards.length !== before) {
+        state.activeSummary = buildActiveSummary(state.snapshot, summaryCards(state.cards));
+        state.catchUpSummary = buildCatchUpSummary(summaryCards(state.cards), state.activeSummary);
+      }
+    }
+    return state;
+  }
+
   getState() {
     const state = structuredClone(this.state);
+    this.withoutMergedCards(state);
+    if (state.freshness) {
+      const unreachable = this.questionsAuthoritative === false || /unreach|offline|not connected|timed out|waiting for the fleet computer/i.test(String(state.lastError ?? '')) ? state.lastError : null;
+      state.freshness = ageFreshness(state.freshness, { now: Date.now(), unreachable });
+      // The re-aged view also governs the cards: a merge card mirrored from
+      // evidence that has since gone stale is not "ready now".
+      // A fresh partial read (GitHub row "error", scan not stale, last good
+      // check inside the window): the fleet computer already marked the
+      // unread cards; the ones it read stay live until that read expires.
+      const github = state.freshness.sources?.find((s) => s.id === "github") ?? null;
+      const partialStillFresh = github?.status === "error" && state.freshness.status !== "stale"
+        && Date.now() - (Date.parse(github.lastSuccessAt ?? "") || 0) <= (state.freshness.staleAfterMs ?? 0);
+      const evidence = partialStillFresh ? null : prEvidence(state.freshness);
+      if (evidence && Array.isArray(state.cards)) {
+        let marked = false;
+        state.cards = state.cards.map((card) => {
+          if (card?.readyLive === false) return card;
+          const next = markCardEvidence(card, { ...evidence, asOf: card?.evidence?.asOf ?? evidence.asOf });
+          if (next !== card) marked = true;
+          return next;
+        });
+        if (marked) state.catchUpSummary = buildCatchUpSummary(summaryCards(state.cards), state.activeSummary ?? null);
+      }
+    }
     this.applyAnswerNotes(state);
     state.questionsAuthoritative = this.questionsAuthoritative;
     state.modeConfirmed = this.questionsAuthoritative;
@@ -339,8 +410,8 @@ export class RemoteFleetSupervisor {
         const nonPref = state.cards.filter((c) => c.kind !== 'preference');
         const prefCards = state.cards.filter((c) => c.kind === 'preference');
         state.cards = [...nonPref, ...localCards, ...prefCards];
-        state.activeSummary = buildActiveSummary(state.snapshot, state.cards);
-        state.catchUpSummary = buildCatchUpSummary(state.cards, state.activeSummary);
+        state.activeSummary = buildActiveSummary(state.snapshot, summaryCards(state.cards));
+        state.catchUpSummary = buildCatchUpSummary(summaryCards(state.cards), state.activeSummary);
       }
     }
     return state;
@@ -417,6 +488,13 @@ export class RemoteFleetSupervisor {
       const result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request', payload, { timeoutMs: isDelivering ? DELIVERY_TIMEOUT_MS : REQUEST_TIMEOUT_MS });
       if (!result?.state || !Array.isArray(result.state.questions) || !Array.isArray(result.state.actions)) throw new Error('Invalid fleet response');
       reached = true;
+      // An owner merge's own answer: verified, whatever state comes next.
+      const merged = result.response?.body?.result ?? result.response?.body ?? null;
+      if (method === 'POST' && /^\/fleet\/api\/cards\/[^/]+\/(?:act|admin-merge)$/.test(path)
+          && (merged?.status === 'merged' || merged?.status === 'already_merged') && merged?.prRef) {
+        this.noteTerminalPrs({ [merged.prRef]: { state: 'MERGED', mergedAt: merged.mergedAt ?? null } }, 'live-action');
+      }
+      this.noteTerminalPrs(result.state.terminalPrs, 'event');
       if (sequence >= this.appliedSequence) {
         this.appliedSequence = sequence;
         this.state = { ...result.state, settings: { ...result.state.settings, remoteNode: this.nodeId } };

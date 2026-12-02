@@ -38,6 +38,11 @@ h1{font-size:34px;line-height:1.05;margin:0;font-weight:750;letter-spacing:-.02e
 .status.err,.lasterr{color:var(--hot)}
 .status:empty,.lasterr:empty{display:none}
 .lasterr{margin:8px 0 0;font-size:14px;overflow-wrap:anywhere}
+.fresh{margin:10px 0 0;padding:8px 12px;border-radius:8px;border:1px solid var(--line,#8884);font-size:14px}
+.fresh[hidden]{display:none}
+.fresh.warning{border-color:var(--hot)}
+.fresh strong{display:block;margin-bottom:4px}
+.fresh ul{margin:0;padding-left:18px}
 h2{display:flex;align-items:baseline;gap:10px;margin:34px 0 12px;font-size:20px;font-weight:650}
 h2 .n{color:var(--muted);font-weight:500;font-variant-numeric:tabular-nums}
 .clear{margin:0;font-size:22px;font-weight:650;color:var(--accent)}
@@ -133,6 +138,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   <div class="top"><button id="scan" class="btn primary" type="button">Scan now</button></div>
   <p class="hint">Follow your coding work and review what needs you. Replies to managed sessions always require approval.</p>
   <p id="lastError" class="lasterr"></p>
+  <div id="freshness" class="fresh" role="status" aria-live="polite" hidden></div>
   <p id="status" class="status" role="status" aria-live="polite"></p>
   <a id="reconnect" href="/?tab=nodes" target="_blank" rel="noopener noreferrer" hidden>Connection settings</a>
 </section>
@@ -443,6 +449,27 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
     $('timer').textContent = s.enabled ? 'Auto-scan on' : 'Auto-scan off';
     var last = errorText(s.lastError);
     $('lastError').textContent = last ? 'Last scan failed: ' + clip(last, 200) : '';
+    renderFreshness(s.freshness);
+  }
+
+  // Which sources are not live, why, their last good check and next try
+  // (freshness.js). Hidden while everything is live.
+  function renderFreshness(f) {
+    var box = $('freshness');
+    if (!box) return;
+    box.textContent = '';
+    var banner = f && f.banner;
+    box.hidden = !banner;
+    if (!banner) return;
+    box.className = 'fresh ' + (banner.tone === 'warning' ? 'warning' : 'notice');
+    var head = document.createElement('strong');
+    head.textContent = banner.headline || 'Some sources are not live.';
+    box.appendChild(head);
+    var list = document.createElement('ul');
+    (Array.isArray(banner.lines) ? banner.lines : []).slice(0, 8).forEach(function (line) {
+      var li = document.createElement('li'); li.textContent = clip(String(line), 300); list.appendChild(li);
+    });
+    box.appendChild(list);
   }
 
   // ─── needs you ───────────────────────────────────────────────────────────

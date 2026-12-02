@@ -278,6 +278,8 @@ export async function reviewProactiveUpdateWithAgent({
     clampText(cleanCandidate, 5500)
   ].join("\n");
 
+  // modelCalled: the provider request went out, whatever came back (the
+  // usage meter counts it; a bad or missing verdict was still spent).
   try {
     const result = await modelProvider.generate({
       input,
@@ -290,15 +292,16 @@ export async function reviewProactiveUpdateWithAgent({
     const parsed = extractJsonObject(result?.text ?? "");
     if (!parsed || typeof parsed.send !== "boolean") {
       if (!isFollowThrough) {
-        return { send: false, deferred: true, reason: "unparseable_agent_verdict", agentReviewed: false };
+        return { send: false, deferred: true, reason: "unparseable_agent_verdict", agentReviewed: false, modelCalled: true };
       }
-      return { send: true, text: cleanCandidate, reason: "unparseable_agent_verdict", agentReviewed: false };
+      return { send: true, text: cleanCandidate, reason: "unparseable_agent_verdict", agentReviewed: false, modelCalled: true };
     }
     if (!parsed.send) {
       return {
         send: false,
         reason: clampText(String(parsed.reason ?? "suppressed_by_agent"), 180),
-        agentReviewed: true
+        agentReviewed: true,
+        modelCalled: true
       };
     }
     const composed = typeof parsed.message === "string" && parsed.message.trim().length >= 20
@@ -308,13 +311,14 @@ export async function reviewProactiveUpdateWithAgent({
       send: true,
       text: composed,
       reason: clampText(String(parsed.reason ?? "approved_by_agent"), 180),
-      agentReviewed: true
+      agentReviewed: true,
+      modelCalled: true
     };
   } catch {
     if (!isFollowThrough) {
-      return { send: false, deferred: true, reason: "agent_review_error", agentReviewed: false };
+      return { send: false, deferred: true, reason: "agent_review_error", agentReviewed: false, modelCalled: true };
     }
-    return { send: true, text: cleanCandidate, reason: "agent_review_error_fallback", agentReviewed: false };
+    return { send: true, text: cleanCandidate, reason: "agent_review_error_fallback", agentReviewed: false, modelCalled: true };
   }
 }
 
@@ -463,6 +467,8 @@ export function createHubProactiveGuard({
 
     let finalText = cleanText;
     let agentReviewed = Boolean(alreadyAgentReviewed);
+    // Whether this evaluation sent a model request (for the usage meter).
+    let modelCalled = false;
     if (!alreadyAgentReviewed) {
       if (!bypassCooldown && lastReviewFailureAtMs > 0 && nowMs - lastReviewFailureAtMs < REVIEW_ERROR_BACKOFF_MS) {
         return { send: false, deferred: true, reason: "agent_review_backoff", agentReviewed: false };
@@ -478,17 +484,18 @@ export function createHubProactiveGuard({
         failClosed: Boolean(failClosed) && !bypassCooldown
       });
       agentReviewed = verdict.agentReviewed;
+      modelCalled = verdict.modelCalled === true;
       if (!verdict.send) {
         if (verdict.deferred === true) {
           if (verdict.reason === "agent_review_error" || verdict.reason === "unparseable_agent_verdict") {
             lastReviewFailureAtMs = nowMs;
           }
-          return { send: false, deferred: true, reason: verdict.reason, agentReviewed };
+          return { send: false, deferred: true, reason: verdict.reason, agentReviewed, modelCalled };
         }
         lastReviewFailureAtMs = 0;
         recentFingerprints.set(fp, nowMs);
         for (const t of cleanTokens) recentDecisionTokens.set(t, nowMs);
-        return { send: false, reason: verdict.reason, agentReviewed };
+        return { send: false, reason: verdict.reason, agentReviewed, modelCalled };
       }
       lastReviewFailureAtMs = 0;
       finalText = verdict.text || cleanText;
@@ -502,10 +509,10 @@ export function createHubProactiveGuard({
       try {
         persistResult = await persist(finalText, { agentReviewed });
         if (persistResult === false || persistResult?.ok === false) {
-          return { send: false, deferred: true, reason: "persist_failed", agentReviewed };
+          return { send: false, deferred: true, reason: "persist_failed", agentReviewed, modelCalled };
         }
       } catch (error) {
-        return { send: false, deferred: true, reason: "persist_failed", error, agentReviewed };
+        return { send: false, deferred: true, reason: "persist_failed", error, agentReviewed, modelCalled };
       }
     }
 
@@ -516,7 +523,7 @@ export function createHubProactiveGuard({
     recentFingerprints.set(fp, nowMs);
     recentFingerprints.set(contentFingerprint(finalText), nowMs);
     for (const t of cleanTokens) recentDecisionTokens.set(t, nowMs);
-    return { send: true, text: finalText, agentReviewed, ...(persistResult != null ? { persistResult } : {}) };
+    return { send: true, text: finalText, agentReviewed, modelCalled, ...(persistResult != null ? { persistResult } : {}) };
   };
 
   return {

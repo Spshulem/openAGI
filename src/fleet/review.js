@@ -19,6 +19,8 @@ export const REVIEW_CATEGORIES = Object.freeze(["live", "stale", "junk", "duplic
 const CLOSE_CATEGORIES = new Set(["stale", "junk", "duplicate", "done-elsewhere"]);
 // One call stays well under the timeout; the rest wait for the next review.
 const MAX_QUESTIONS = 15;
+// The most questions one review call sends (the usage meter reads it).
+export const REVIEW_MAX_QUESTIONS = MAX_QUESTIONS;
 const PROMPT_MAX_CHARS = 150_000;
 // Open questions outside the batch, listed briefly as duplicate targets.
 const OTHERS_MAX = 40;
@@ -144,7 +146,7 @@ export function questionKeys(question) {
   return question?.threadKey ? [question.threadKey] : [];
 }
 
-function questionPrRefs(question, threads) {
+export function questionPrRefs(question, threads) {
   const refs = [question?.prRef, ...questionKeys(question).map((key) => threads?.get?.(key)?.prRefs?.[0])];
   return [...new Set(refs.filter((ref) => parsePrRef(ref)))];
 }
@@ -155,11 +157,37 @@ function questionPrRefs(question, threads) {
 export function reviewFingerprint(question, { threads = new Map(), prs = new Map() } = {}) {
   const asked = question?.askedAs ?? { title: question?.title, options: question?.options };
   const activity = questionKeys(question).map((key) => threads.get(key)?.lastActivityAt ?? null);
+  // A closely related session (same PR, or same workspace or folder) that
+  // spoke again may have settled this ask ("done", "merged"): its latest
+  // agent message is a change too. Same-repo relations are not: any work in
+  // the repo would count as a change.
+  const keys = new Set(questionKeys(question));
+  const covered = [...keys].map((key) => threads.get(key)).filter(Boolean);
+  const prRefs = new Set([question?.prRef, ...covered.flatMap((thread) => thread.prRefs ?? [])].filter(Boolean));
+  const places = new Set(covered.flatMap((thread) => [thread.workspace, thread.cwd]).filter(Boolean));
+  const related = [];
+  for (const thread of threads.values()) {
+    if (!thread?.key || keys.has(thread.key) || NOT_RELATED.has(thread.excluded)) continue;
+    const close = (thread.prRefs ?? []).some((ref) => prRefs.has(ref)) || places.has(thread.workspace) || places.has(thread.cwd);
+    // The agent's latest message and the owner's own latest reply (a
+    // Supervisor nudge is not an answer, and would churn every scan).
+    const ownerReplyAt = thread.lastUserText && !String(thread.lastUserText).startsWith(SUPERVISOR_PREFIX) ? thread.lastUserAt ?? "" : "";
+    if (close) related.push(`${thread.key}@${thread.lastAgentAt ?? ""}@${ownerReplyAt}`);
+  }
+  related.sort();
   const prStates = questionPrRefs(question, threads).map((ref) => {
     const pr = prs.get(ref);
-    return `${ref}:${pr?.state ?? "?"}:${pr?.ci?.state ?? ""}:${pr?.mergeState ?? ""}:${String(pr?.headOid ?? "").slice(0, 10)}`;
+    // Every PR fact the review sees (prView) that can change on its own:
+    // a review decision, draft or mergeable change is new evidence.
+    // And everything else the review's PR view shows (title, description,
+    // size, head ref, merge/close times), except updatedAt: any comment or
+    // label moves that, and would re-review on noise.
+    const { updatedAt: _updatedAt, ...shown } = pr ? prView({ ref, ...pr }) : {};
+    return `${ref}:${pr?.state ?? "?"}:${pr?.ci?.state ?? ""}:${pr?.mergeState ?? ""}:${String(pr?.headOid ?? "").slice(0, 10)}:${pr?.reviewDecision ?? ""}:${pr?.isDraft === true ? "draft" : ""}:${pr?.mergeable ?? ""}:${pr ? shortHash(JSON.stringify(shown)) : ""}`;
   });
-  return shortHash(JSON.stringify([asked.title ?? "", question?.body ?? "", asked.options ?? [], activity, prStates]));
+  // Every close one, uncapped: the review shows the newest of them, so any
+  // of them can become what it sees.
+  return shortHash(JSON.stringify([asked.title ?? "", question?.body ?? "", asked.options ?? [], activity, prStates, ...(related.length ? [related] : [])]));
 }
 
 function lastUser(thread, max) {
@@ -536,7 +564,11 @@ export async function reviewQuestions({ questions, others = [], contextFor = nul
   for (const entry of entries) {
     if (!verdicts.has(entry.id)) verdicts.set(entry.id, { id: entry.id, decision: "keep", category: "live", reason: "no verdict from the review" });
   }
-  return capCloses(entries, settleDuplicates(verdicts, otherIds, keysById));
+  const result = capCloses(entries, settleDuplicates(verdicts, otherIds, keysById));
+  // How many questions this call actually sent (the batch cap and the
+  // prompt size can leave some for the next review): for the usage meter.
+  Object.defineProperty(result, "sent", { value: entries.length, enumerable: false });
+  return result;
 }
 
 function parseResult(stdout) {
@@ -631,17 +663,28 @@ export function createReviewRunner({ config, run = runCommand, env = process.env
 
   async function runModel({ system, prompt, schema }) {
     let fallbackReason = null;
+    // Every provider request this call started, in order, with whether it
+    // gave a usable answer: the usage meter counts each one (a fallback is
+    // two requests).
+    const attempts = [];
+    runModel.lastAttempts = attempts;
     if (codex) {
+      const attempt = { provider: "codex", model: codexModel, ok: false };
+      attempts.push(attempt);
       try {
         const output = codexReviews(await codex({ prompt: `${system}\n\n${prompt}`, schema: REVIEW_SCHEMA_CODEX, model: codexModel, timeoutMs: codexTimeoutMs, stdin: true }));
+        attempt.ok = true;
         runModel.lastRun = { provider: "codex", model: codexModel, fallbackReason: null };
         return output;
       } catch (error) {
         fallbackReason = text(`codex: ${error?.message ?? String(error)}`, 160);
       }
     }
+    const fallback = { provider: "claude", model: claudeModel, ok: false };
+    attempts.push(fallback);
     try {
       const output = await runClaude({ system, prompt, schema });
+      fallback.ok = true;
       runModel.lastRun = { provider: "claude", model: claudeModel, fallbackReason };
       return output;
     } catch (error) {
@@ -654,5 +697,6 @@ export function createReviewRunner({ config, run = runCommand, env = process.env
   runModel.model = codexModel ?? claudeModel;
   runModel.fallbackModel = codexModel ? claudeModel : null;
   runModel.lastRun = null;
+  runModel.lastAttempts = [];
   return runModel;
 }
