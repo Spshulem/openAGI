@@ -106,7 +106,7 @@ struct CodingWorkspaceView: View {
             HStack(spacing: 6) {
               Image(systemName: chat.executionState.symbolName)
                 .font(.caption)
-                .foregroundStyle(chat.executionState == .historyOnly ? .secondary : .blue)
+                .foregroundStyle(chat.executionState == .historyOnly ? Color.secondary : Color.blue)
               Text(chat.title)
                 .font(.subheadline.weight(.medium))
                 .lineLimit(1)
@@ -212,7 +212,7 @@ struct CodingWorkspaceView: View {
                 HStack {
                   Text(ev.role.capitalized)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(ev.role == "user" ? .blue : .primary)
+                    .foregroundStyle(ev.role == "user" ? Color.blue : Color.primary)
                   if let runner = ev.executedBy {
                     Text(runner)
                       .font(.caption2)

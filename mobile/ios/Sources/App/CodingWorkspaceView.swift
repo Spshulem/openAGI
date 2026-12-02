@@ -101,39 +101,7 @@ struct CodingProjectsView: View {
                     } else {
                         ForEach(visibleChats) { chat in
                             NavigationLink(value: chat) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: chat.executionState.symbolName)
-                                            .font(.caption)
-                                            .foregroundStyle(chat.executionState == .historyOnly ? .secondary : .blue)
-                                        Text(chat.title)
-                                            .font(.subheadline.weight(.medium))
-                                            .lineLimit(1)
-                                    }
-                                    HStack(spacing: 6) {
-                                        Text(chat.runnerDisplayLabel)
-                                            .font(.caption2)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.secondary.opacity(0.14), in: Capsule())
-                                        Text(chat.hostNodeId)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                        if let branch = chat.branch, !branch.isEmpty {
-                                            Text(branch)
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    if !chat.lastMessagePreview.isEmpty {
-                                        Text(chat.lastMessagePreview)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(2)
-                                    }
-                                }
-                                .padding(.vertical, 2)
+                                CodingChatRowView(chat: chat)
                             }
                         }
                     }
@@ -202,6 +170,50 @@ struct CodingProjectsView: View {
     }
 }
 
+private struct CodingChatRowView: View {
+    let chat: CodingChat
+
+    private var iconColor: Color {
+        chat.executionState == .historyOnly ? Color.secondary : Color.blue
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: chat.executionState.symbolName)
+                    .font(.caption)
+                    .foregroundStyle(iconColor)
+                Text(chat.title)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+            }
+            HStack(spacing: 6) {
+                Text(chat.runnerDisplayLabel)
+                    .font(.caption2)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.14), in: Capsule())
+                Text(chat.hostNodeId)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                if let branch = chat.branch, !branch.isEmpty {
+                    Text(branch)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            if !chat.lastMessagePreview.isEmpty {
+                Text(chat.lastMessagePreview)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
 struct CodingChatDetailView: View {
     @Environment(AppModel.self) private var model
     @State private var chat: CodingChat
@@ -250,7 +262,7 @@ struct CodingChatDetailView: View {
                         HStack {
                             Text(ev.role.capitalized)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(ev.role == "user" ? .blue : .primary)
+                                .foregroundStyle(ev.role == "user" ? Color.blue : Color.primary)
                             if let runner = ev.executedBy {
                                 Text(runner)
                                     .font(.caption2)
