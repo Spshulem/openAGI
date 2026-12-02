@@ -50,8 +50,9 @@ final class FleetConsumer: ObservableObject {
   @Published var pendingReplyImages: [String: [[String: Any]]] = [:]
   /// Files the owner picked for a chat reply, by reply slot.
   @Published var pendingReplyFiles: [String: [FleetHandoffFile]] = [:]
-  /// One idempotency nonce per draft until the hub takes it.
-  private var replyNonces: [String: String] = [:]
+  /// One idempotency nonce per draft until the hub takes it. It moves with
+  /// a draft (moveReplyAttachments), so a retry keeps the same key.
+  var replyNonces: [String: String] = [:]
   /// FleetOpenItem keys with a reply in flight.
   @Published private(set) var replyInFlight: Set<String> = []
   /// Each item's last reply result, under its reply box.
@@ -541,6 +542,12 @@ final class FleetConsumer: ObservableObject {
     }
     pendingReplyFiles[from] = nil
     pendingReplyImages[from] = nil
+    // The send's retry identity moves with the draft: a handoff the hub took
+    // whose answer was lost, retried unchanged from the thread, gets the same
+    // key, so the hub returns its receipt instead of delivering it twice. A
+    // box with its own pending send keeps its own (the joined draft is a
+    // different message, so a different key anyway).
+    if replyNonces[to] == nil, let nonce = replyNonces[from] { replyNonces[to] = nonce }
     replyNonces[from] = nil
   }
 
