@@ -1309,7 +1309,9 @@ export class FleetSupervisor {
     if (this.mode !== "auto" || !question || question.status !== "open") {
       return { delegated: false, sentNow: false, steward: null };
     }
-    if (question.mergeAsk || !["agent-ask", "agent-card", "stuck"].includes(question.kind)) {
+    // Only delegate explicit agent-reported asks/cards; never intercept
+    // Supervisor-raised owner control cards (`stuck` / `keep going` vs `stop`).
+    if (question.mergeAsk || !["agent-ask", "agent-card"].includes(question.kind)) {
       return { delegated: false, sentNow: false, steward: null };
     }
     if (isQuestionSnoozed(question, started) || question.stewardDelegation?.at || this.delegatedQuestions.has(question.id)) {
@@ -1402,9 +1404,10 @@ export class FleetSupervisor {
       return { delegated: false, sentNow: false, steward: null };
     }
     const uiKey = route === "computer-use" ? uiTargetFor(stewardThread)?.targetKey ?? null : null;
+    const hostPart = String(host ?? "local").trim().toLowerCase() || "local";
     const incidentScope = (() => {
       if (steward.domain === "disk_cleanup" || steward.domain === "runner_capacity") {
-        return `host:${String(host ?? "local").trim().toLowerCase() || "local"}`;
+        return "host";
       }
       const rawTitle = String(question.title ?? "").trim();
       const rawBody = String(question.body ?? "").trim();
@@ -1415,7 +1418,7 @@ export class FleetSupervisor {
       const normalized = [rawTitle, rawBody].filter(Boolean).join(" ").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
       return normalized ? `msg:${shortHash(normalized)}` : `q:${question.id}`;
     })();
-    const incidentKey = `${steward.threadKey}|${steward.domain}|${incidentScope}`;
+    const incidentKey = `${steward.threadKey}|${steward.domain}|host:${hostPart}|${incidentScope}`;
     const lastSentAt = this.stewardDelegations.get(incidentKey) ?? 0;
     const recentlyDelegated = lastSentAt > 0 && (started - lastSentAt) < STEWARD_DELEGATION_COOLDOWN_MS;
     let sentNow = false;

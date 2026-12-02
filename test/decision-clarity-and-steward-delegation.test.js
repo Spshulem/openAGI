@@ -120,6 +120,7 @@ test("classifyOperationalBlockerDomain identifies safe operational blockers and 
   assert.equal(classifyOperationalBlockerDomain("Out of storage: prune persistent database volumes?"), null);
   assert.equal(classifyOperationalBlockerDomain("No space left on device; drop table audit_logs to recover?"), null);
   assert.equal(classifyOperationalBlockerDomain("Should we ship dark mode for settings?"), null);
+  assert.equal(classifyOperationalBlockerDomain("Fix disk space indicator in the settings dashboard"), null);
 });
 
 test("ActiveWorkManager persists standing service-owner responsibilities and matches Tier 1 explicit and Tier 2 discovered stewards safely", () => {
@@ -880,6 +881,103 @@ test("steward delegation preserves mixed multi-question asks and restores blocke
     assert.equal(sup.delegatedQuestions.has(qPure.id), false);
     assert.equal(sup.stewardDelegations.size, 0, "failed background send must clear incident cooldown");
     assert.ok(reopenedOutreachIds.includes(qPure.id), "failed background send must reopen the dismissed outreach card");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("multi-host service alerts stay separate by host, Tier 2 honors registered hostScope, and stuck goal-continuation cards are never delegated", async () => {
+  const dir = tmpDir();
+  const nowMs = Date.parse("2026-12-02T16:00:00Z");
+  const delivered = [];
+  try {
+    // 1. Registered steward physically on host_a but scoped to host_b must NOT be rediscovered by Tier 2 for host_a!
+    const mgr = new ActiveWorkManager({ dir: path.join(dir, "aw"), now: () => nowMs });
+    mgr.trackWork({
+      project: "Infra",
+      goal: "Host B disk cleanup steward",
+      kind: "standing",
+      responsibilities: ["disk_cleanup"],
+      hostScope: "host_b",
+      threadKey: "paseo:host_a.ops_disk"
+    });
+    const hostMismatch = mgr.findStewardForBlocker({
+      blockerText: "No space left on device on host_a",
+      host: "host_a",
+      excludeThreadKey: "paseo:host_a.worker_1",
+      threadsByKey: new Map([
+        ["paseo:host_a.ops_disk", { key: "paseo:host_a.ops_disk", kind: "paseo", title: "Ops: disk cleanup steward", agentStatus: "idle", meta: { isLocalHost: true, serverId: "host_a" } }]
+      ]),
+      nowMs
+    });
+    assert.equal(hostMismatch, null, "Tier 2 must never bypass a registered standing steward's hostScope");
+
+    // 2. Identical service name down on host_a and host_b -> BOTH forwarded to multi-host steward!
+    // 3. Supervisor-raised `stuck` card quoting a disk-related goal -> NEVER delegated!
+    const sup = new FleetSupervisor({
+      dataDir: dir,
+      config: { mode: "auto", review: { enabled: false }, limits: { maxSendsPerTick: 5 }, paseo: { manageRemoteHosts: true } },
+      skip: { sources: true, notify: true },
+      deps: {
+        now: () => nowMs,
+        executor: {
+          deliver: async (args) => {
+            delivered.push(args);
+            return { status: "sent", route: args.route };
+          }
+        }
+      }
+    });
+    sup.activeWork.trackWork({
+      project: "Infra",
+      goal: "Multi-host service & disk steward",
+      kind: "standing",
+      responsibilities: ["service_monitoring", "disk_cleanup"],
+      threadKey: "paseo:host_a.multi_steward"
+    });
+    const multiSteward = { key: "paseo:host_a.multi_steward", kind: "paseo", title: "Ops: multi-host steward", agentStatus: "idle", meta: { isLocalHost: true, serverId: "host_a" } };
+    const wHostA = { key: "paseo:host_a.w1", kind: "paseo", title: "Checkout A", agentStatus: "idle", meta: { isLocalHost: true, serverId: "host_a" } };
+    const wHostB = { key: "paseo:host_b.w2", kind: "paseo", title: "Checkout B", agentStatus: "idle", meta: { isLocalHost: false, serverId: "host_b" } };
+    const byKey = new Map([
+      [multiSteward.key, multiSteward],
+      [wHostA.key, wHostA],
+      [wHostB.key, wHostB]
+    ]);
+
+    const qHostA = sup.store.upsertQuestion({
+      dedupeKey: "svc-pay-host-a",
+      kind: "agent-ask",
+      threadKey: wHostA.key,
+      title: "Service down: payments-api",
+      body: "Health check failing for payments-api.",
+      options: ["Inspect", "Hold"]
+    });
+    const qHostB = sup.store.upsertQuestion({
+      dedupeKey: "svc-pay-host-b",
+      kind: "agent-ask",
+      threadKey: wHostB.key,
+      title: "Service down: payments-api",
+      body: "Health check failing for payments-api.",
+      options: ["Inspect", "Hold"]
+    });
+    const qStuckControl = sup.store.upsertQuestion({
+      dedupeKey: "stuck-goal-control",
+      kind: "stuck",
+      threadKey: wHostA.key,
+      title: "Goal stalled after 3 nudges",
+      body: "Goal: Fix disk space low indicator and cleanup banner in settings dashboard.",
+      options: ["keep going", "stop"]
+    });
+
+    const res = await sup.delegateOperationalBlockers(
+      [{ id: qHostA.id }, { id: qHostB.id }, { id: qStuckControl.id }],
+      { byKey, prs: new Map(), unreadPrs: new Set(), started: nowMs, config: sup.config, deferUi: false, typedInto: new Set(), attempted: new Set(), sends: 0 }
+    );
+    assert.equal(res.sentCount, 2, "same service name on distinct hosts must both be delivered");
+    assert.equal(delivered.length, 2);
+    assert.match(delivered[0].message, /on host host_a/i);
+    assert.match(delivered[1].message, /on host host_b/i);
+    assert.equal(res.delegatedIds.has(qStuckControl.id), false, "stuck goal-continuation control card must never be delegated");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

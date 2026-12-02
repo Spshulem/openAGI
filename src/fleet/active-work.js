@@ -147,7 +147,7 @@ const DESTRUCTIVE_STORAGE_RE = /\b(?:(?:delete|remove|prune|destroy|wipe|purge|d
 const BLOCKER_DOMAIN_PATTERNS = Object.freeze([
   {
     domain: "disk_cleanup",
-    pattern: /\b(?:disk\s+(?:cleanup|clean[- ]?up|space|full|low)|free\s+disk|out\s+of\s+(?:disk|storage)|no\s+space\s+left|gib\s+free|admission\s+floor|prune\s+(?:docker|build)\s+(?:volumes?|caches?)|storage\s+(?:cleanup|full|low))\b/i,
+    pattern: /\b(?:disk\s+(?:cleanup|clean[- ]?up|full|low|exhausted|shortage|pressure)|disk\s+space\s+(?:is\s+)?(?:low|full|exhausted|critical|short|below|under)|(?:low|insufficient|no)\s+disk\s+space|free\s+disk(?:\s+space)?|out\s+of\s+(?:disk|storage)|no\s+space\s+left|gib\s+free|admission\s+floor|prune\s+(?:docker|build)\s+(?:volumes?|caches?)|storage\s+(?:cleanup|full|low|exhausted))\b/i,
     stewardKeywords: /\b(?:disk|storage|cleanup|clean[- ]?up|volume|cache|hygiene|space)\b/i
   },
   {
@@ -1750,20 +1750,20 @@ export class ActiveWorkManager {
     );
 
     // Track sessions whose saved automation settings disallow autonomous
-    // wakeups, retired standing stewards, and sessions owned by ordinary
-    // non-standing coding goals, so Tier 2 discovery can never hijack feature
-    // work, bypass owner limits, or reactivate a retired responsibility.
+    // wakeups, ALL explicitly registered standing stewards (active, scoped, or
+    // retired — already evaluated authoritatively by Tier 1), and sessions
+    // owned by ordinary non-standing coding goals, so Tier 2 discovery can
+    // never hijack feature work or bypass any saved registration constraint.
     const restrictedThreadKeys = new Set();
-    const retiredStandingThreadKeys = new Set();
+    const registeredStandingThreadKeys = new Set();
     const activeGoalThreadKeys = new Set();
     for (const item of this.state.items) {
       if (!item) continue;
       const tk = item.owner?.threadKey ?? null;
       if (!tk) continue;
       const isStanding = item.kind === "standing" || (Array.isArray(item.responsibilities) && item.responsibilities.length > 0);
-      if (isStanding && (item.state === "done" || Boolean(item.archivedAt))) {
-        retiredStandingThreadKeys.add(tk);
-        continue;
+      if (isStanding) {
+        registeredStandingThreadKeys.add(tk);
       }
       if (item.archivedAt) continue;
       if (item.state === "paused" || isItemSnoozed(item) || item.permittedNudges === "none") {
@@ -1832,7 +1832,7 @@ export class ActiveWorkManager {
         if (!thread || !thread.key || thread.key === excludeThreadKey) continue;
         if (thread.kind !== "paseo" || thread.watchOnly || thread.excluded) continue;
         if (thread.meta?.isLocalHost === false) continue;
-        if (restrictedThreadKeys.has(thread.key) || retiredStandingThreadKeys.has(thread.key) || activeGoalThreadKeys.has(thread.key)) continue;
+        if (restrictedThreadKeys.has(thread.key) || registeredStandingThreadKeys.has(thread.key) || activeGoalThreadKeys.has(thread.key)) continue;
         if ((Array.isArray(thread.prRefs) && thread.prRefs.length > 0) || thread.pr) continue;
         const branch = String(thread.branch ?? "").trim();
         if (branch && /^(?:feat(?:ure)?|fix|bugfix|hotfix|refactor|pr|chore)\//i.test(branch)) continue;
