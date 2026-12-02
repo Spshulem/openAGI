@@ -593,7 +593,17 @@ export class FleetStore {
       const workedSince = toMs(entry.threadActivityAt, null);
       const ended = ledger.undelivered && workedSince !== null && workedSince > toMs(ledger.undelivered.lastAt, 0);
       const prev = ended ? null : (ledger.undelivered ?? null);
-      ledger.undelivered = { count: (prev?.count ?? 0) + 1, since: prev?.since ?? at, lastAt: at, reason: clampText(detail, 160) || status, ackedAt: prev?.ackedAt ?? null };
+      const reason = clampText(detail, 160) || status;
+      // The Supervisor's own retry (retryUndelivered) acknowledged a streak
+      // that had delivered nothing. If a retry now may have landed, that
+      // acknowledgment does not cover it: only the owner resumes it, so
+      // the owner is asked again. An owner's acknowledgment stands.
+      const keepAck = prev?.ackedAt && !(prev.retriedBy === "supervisor" && UNCERTAIN_DELIVERY_RE.test(reason));
+      ledger.undelivered = {
+        count: (prev?.count ?? 0) + 1, since: prev?.since ?? at, lastAt: at, reason,
+        ackedAt: keepAck ? prev.ackedAt : null,
+        ...(keepAck && prev.retriedBy ? { retriedBy: prev.retriedBy } : {})
+      };
     } else if (REACHED_STATUSES.has(status)) {
       ledger.undelivered = null;
     }

@@ -1865,9 +1865,13 @@ export function normalizeBatchCardsInput({
 // the Supervisor's own follow-through. Never a preference card, and never a
 // decision that is only held while its agent supplies context
 // (contextStatus "requested"): it is not counted for now, but it is still
-// an unanswered ask and comes back once the context arrives.
+// an unanswered ask and comes back once the context arrives. Nor a merge
+// decision whose checks are red or that needs a rebase (ci_failed): the
+// agent fixes it, and the merge decision is back once green; dismissing it
+// here would keep that renewed decision suppressed.
 export function isFinishedNoticeCard(card) {
-  return Boolean(card?.id) && card.needsYou === false && card.kind !== "preference" && card.contextStatus !== "requested";
+  return Boolean(card?.id) && card.needsYou === false && card.kind !== "preference" && card.kind !== "ci_failed"
+    && card.kind !== "merge_ready" && card.contextStatus !== "requested";
 }
 
 export function selectBatchTargetCards(openCards, {

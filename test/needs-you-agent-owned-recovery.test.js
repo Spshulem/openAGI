@@ -18,6 +18,7 @@ import path from "node:path";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { isRoutineRecovery, needsOwnerDecision, noticeHoldScope } from "../src/fleet/cards.js";
 import { FleetStore, NOTICE_HOLD_MS } from "../src/fleet/store.js";
+import { isFinishedNoticeCard, selectBatchTargetCards } from "../src/fleet/coordinator.js";
 
 const q = (kind, extra = {}) => ({ status: "open", kind, ...extra });
 
@@ -276,4 +277,34 @@ test("a merge ask whose PR went red or needs a rebase leaves Needs You, keeps Fi
   assert.equal(v.card.needsYou, true, "green again: the merge decision is back");
   assert.equal(v.count, 2);
   assert.equal(sup.store.question(ask.id).status, "open");
+});
+
+test("a Supervisor retry that may have landed goes back to the owner; an owner's acknowledgment stands", (t) => {
+  const clock = { now: Date.parse("2026-12-02T08:00:00Z") };
+  const sup = supervisorFor(t, { reason: "finished", at: "2026-12-02T07:59:00Z", text: "x" }, clock);
+  const old = new Date(clock.now - 3 * 60 * 60_000).toISOString();
+  const store = sup.store;
+  store.state.ledger["paseo:auto"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: old, lastAt: old, reason: "Paseo chat is active, closed, or unavailable", ackedAt: null } };
+  store.state.ledger["paseo:owner"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: old, lastAt: old, reason: "blocked", ackedAt: old } };
+  assert.deepEqual(store.retryUndelivered(clock.now), ["paseo:auto"]);
+  // Another send that delivered nothing: still the Supervisor's.
+  store.recordNudge("paseo:auto", { status: "blocked", detail: "Paseo chat is active, closed, or unavailable" });
+  assert.ok(store.ledgerFor("paseo:auto").undelivered.ackedAt, "still retried by the Supervisor");
+  // Now a send that may have landed: the Supervisor's acknowledgment does not cover it.
+  const uncertain = "Message accepted by Paseo; turn start unconfirmed. No automatic resend.";
+  store.recordNudge("paseo:auto", { status: "blocked", detail: uncertain });
+  assert.equal(store.ledgerFor("paseo:auto").undelivered.ackedAt, null, "the owner is asked again");
+  // The owner's own acknowledgment stands, whatever the next failure says.
+  store.recordNudge("paseo:owner", { status: "blocked", detail: uncertain });
+  assert.equal(store.ledgerFor("paseo:owner").undelivered.ackedAt, old);
+});
+
+test("clearing finished notices skips a merge decision whose checks are red, so it comes back once green", (t) => {
+  const cards = [
+    { id: "red", kind: "ci_failed", needsYou: false },
+    { id: "ready", kind: "merge_ready", needsYou: false },
+    { id: "done", kind: "completed", needsYou: false }
+  ];
+  assert.deepEqual(selectBatchTargetCards(cards, { normOp: "dismiss", normFilter: "finished" }).map((c) => c.id), ["done"]);
+  assert.equal(isFinishedNoticeCard(cards[0]), false);
 });
