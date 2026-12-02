@@ -1,0 +1,135 @@
+// fleet_handoff_local_files: copy ONE file or folder the owner names, from a
+// paired computer (by default the one their message came from: "this Mac"),
+// into ONE existing coding chat, privately, as one handoff.
+//
+// Seeing a folder in Finder, or passing its local path to an agent on
+// another machine, is not a transfer: that path does not exist there. Here
+// the bytes move. The source computer packs exactly the approved path (its
+// local-files capability: shared roots only, no links, no hidden files),
+// the main streams it to the fleet computer in checksummed chunks, and the
+// fleet computer uploads it through the chat's own Paseo host. The result
+// is the destination-side receipt: where the archive landed on that host,
+// its size and its sha256. Nothing is published or logged with its content.
+import { LOCAL_FILES_CAPABILITY } from "../local-files-capability.js";
+import { resolveSourceNode } from "../node-origin.js";
+
+const KEY_MAX = 200;
+const NOTE_MAX = 2000;
+
+function kb(bytes) {
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function skippedText(skipped = {}) {
+  const parts = [];
+  if (skipped.hidden) parts.push(`${skipped.hidden} hidden`);
+  if (skipped.links) parts.push(`${skipped.links} link${skipped.links === 1 ? "" : "s"}`);
+  if (skipped.other) parts.push(`${skipped.other} other`);
+  return parts.length ? `; skipped ${parts.join(", ")}` : "";
+}
+
+async function chatName(supervisor, key) {
+  const rows = supervisor.getState?.()?.snapshot?.threads ?? [];
+  const row = rows.find((item) => item?.key === key);
+  if (row) return row.workspace || row.title || key;
+  const detail = await supervisor.threadDetail?.(key);
+  if (detail) return detail.title || detail.workspace || key;
+  return null;
+}
+
+export function registerLocalFileHandoffTool(registry, runtime) {
+  if (!runtime?.fleetSupervisor || typeof runtime.fleetSupervisor.sendOwnerMessage !== "function") return;
+  registry.register({
+    name: "fleet_handoff_local_files",
+    source: "fleet",
+    needsConfirmation: true,
+    // Private files leave the owner's computer: always the owner's own yes.
+    supervisorAutoApprove: false,
+    description: "Copy one file or folder the owner names from their paired computer into one existing coding chat (key from fleet_status), as a private handoff: the bytes are packed on that computer, uploaded to the machine the chat runs on, and the chat is told exactly where they are. Use this when the owner says \"send/attach my ~/Downloads/Pull folder to X\". `source` defaults to the computer the owner's message came from (\"this Mac\"); pass a computer name only when they name another one. Never pass a local path to a remote agent as if it could read it, and never treat opening a folder in Finder as handing it off. Only folders this computer shares (by default ~/Downloads, ~/Desktop, ~/Documents) can be handed off; hidden files and links are skipped.",
+    parameters: {
+      type: "object",
+      properties: {
+        key: { type: "string", maxLength: KEY_MAX, description: "The destination coding chat's key." },
+        path: { type: "string", maxLength: 1000, description: "The owner's file or folder, e.g. ~/Downloads/Pull." },
+        source: { type: "string", maxLength: 200, description: "Which computer it is on; omit (or \"this Mac\") for the one the owner's message came from." },
+        note: { type: "string", maxLength: NOTE_MAX, description: "A short line for the agent about what this is for." }
+      },
+      required: ["key", "path"],
+      additionalProperties: false
+    },
+    approvalTtlMs: 30 * 60_000,
+    // Pins exactly what goes, from where, to where.
+    prepareApprovalArgs: async (args, context) => {
+      const supervisor = runtime.fleetSupervisor;
+      const key = String(args.key ?? "").trim();
+      const name = key ? await chatName(supervisor, key) : null;
+      if (!name) throw new Error(`No coding chat with key "${key.slice(0, 80)}". Call fleet_status for the current keys.`);
+      if (!key.startsWith("paseo:")) throw new Error("Files can only be handed to a Paseo chat (it uploads them to the machine the chat runs on).");
+      await runtime.nodeCapabilities?.refresh?.();
+      const { node, via } = resolveSourceNode(runtime.nodeCapabilities, LOCAL_FILES_CAPABILITY, { selector: args.source ?? null, context });
+      const info = await runtime.nodeCapabilities.dispatch(node.nodeId, LOCAL_FILES_CAPABILITY, "inspect", { path: String(args.path ?? "") });
+      return {
+        key, chatName: String(name).slice(0, 80),
+        sourceNodeId: node.nodeId, sourceName: String(node.name || node.nodeId).slice(0, 80), sourceVia: via,
+        path: info.path, kind: info.kind, files: info.files, bytes: info.bytes, skipped: info.skipped ?? {},
+        ...(typeof args.note === "string" && args.note.trim() ? { note: args.note.trim().slice(0, NOTE_MAX) } : {})
+      };
+    },
+    approvalDedupeKey: (args, context) => `local-handoff:${context?.sessionId ?? ""}:${args.sourceNodeId}:${args.path}:${args.key}:${args.files}:${args.bytes}`,
+    summarize: (args) => `Copy ${args.path} (${args.kind === "file" ? "file" : `folder, ${args.files} file${args.files === 1 ? "" : "s"}`}, ${kb(args.bytes)}${skippedText(args.skipped)}) from ${args.sourceName}${args.sourceVia === "origin" ? " (this device)" : ""} into ${args.chatName} (${args.key}). It is uploaded to the machine that chat runs on and nowhere else.`,
+    handler: async (args, context) => {
+      if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
+      const supervisor = runtime.fleetSupervisor;
+      const caps = runtime.nodeCapabilities;
+      if (!caps?.dispatch) throw new Error("Paired computers are not reachable from here.");
+      // The approved source only: never another computer that happens to be ready.
+      const packed = await caps.dispatch(args.sourceNodeId, LOCAL_FILES_CAPABILITY, "pack", {
+        path: args.path, expect: { files: args.files, bytes: args.bytes }
+      });
+      try {
+        let offset = 0;
+        let stored = null;
+        for (let guard = 0; guard < Math.ceil(packed.size / (160 * 1024)) + 4 && !stored; guard += 1) {
+          const chunk = await caps.dispatch(args.sourceNodeId, LOCAL_FILES_CAPABILITY, "read", { archiveId: packed.archiveId, offset });
+          const res = await supervisor.putHandoffFileChunk({
+            sha256: packed.archiveId, name: packed.name, mimeType: packed.mimeType, size: packed.size, offset, data: chunk.data
+          });
+          if (res?.status === "complete") { stored = res; break; }
+          if (!(Number(res?.received) > offset)) throw new Error("The fleet computer stopped accepting the archive; nothing was sent.");
+          offset = Number(res.received);
+        }
+        if (!stored) throw new Error("The archive did not finish uploading to the fleet computer; nothing was sent.");
+        const lines = [
+          args.note ? args.note : null,
+          `The owner handed you ${args.kind === "file" ? "a file" : `the folder "${packed.name.replace(/\.tar$/, "")}" (${packed.files} files, as one tar archive; extract with \`tar -xf\`)`} from ${args.sourceName}. It is private to this task: do not publish it or paste its contents anywhere else.`
+        ].filter(Boolean);
+        const idempotencyKey = typeof context?.__confirmationActionId === "string" ? context.__confirmationActionId : null;
+        const result = await supervisor.sendOwnerMessage(args.key, lines.join("\n\n"), {
+          files: [{ id: packed.archiveId, name: packed.name }],
+          ...(idempotencyKey ? { idempotencyKey } : {})
+        });
+        const delivery = result?.delivery ?? {};
+        const landed = Array.isArray(delivery.uploadedFiles) ? delivery.uploadedFiles.find((f) => f.sha256 === packed.archiveId) : null;
+        if (!["sent", "queued"].includes(delivery.status)) {
+          throw new Error(`Not handed off (${delivery.status ?? "unknown"}): ${String(delivery.detail ?? "no detail").slice(0, 200)}`);
+        }
+        return {
+          status: delivery.status,
+          source: { computer: args.sourceName, path: args.path, files: packed.files, bytes: packed.bytes },
+          archive: { name: packed.name, size: packed.size, sha256: packed.archiveId },
+          destination: {
+            chat: args.chatName, key: args.key,
+            ...(landed ? { path: landed.path, size: landed.size, sha256: landed.sha256 } : {}),
+            note: delivery.status === "sent"
+              ? (landed ? "Uploaded to the chat's machine and announced in one message; the agent can check it with sha256sum." : "Sent; the upload receipt was not returned by this fleet computer.")
+              : "Held for this chat (busy, or behind a prompt); it uploads and sends once the chat can take it."
+          },
+          outcomeVerified: false
+        };
+      } finally {
+        await caps.dispatch(args.sourceNodeId, LOCAL_FILES_CAPABILITY, "discard", { archiveId: packed.archiveId }).catch(() => {});
+      }
+    }
+  });
+}

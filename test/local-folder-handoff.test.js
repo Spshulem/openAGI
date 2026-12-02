@@ -1,0 +1,206 @@
+// Spencer (2026-12-02): Peri once opened his Mac's ~/Downloads/Pull in
+// Finder, but the Supervisor could not resolve "this Mac" (several ready
+// computer-use nodes, opaque ids, the message's device not identified), and
+// fleet handoff could forward images only, not a selected local folder, to a
+// remote coding chat. Seeing Finder, or passing a Mac path to a Linux agent,
+// is not a transfer. All data here is synthetic.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createLocalFilesCapability, LOCAL_FILES_CAPABILITY } from "../src/local-files-capability.js";
+import { isThisDeviceSelector, resolveSourceNode } from "../src/node-origin.js";
+import { registerLocalFileHandoffTool } from "../src/fleet/local-file-handoff.js";
+import { registerComputerUseTools } from "../src/integrations/computer-use.js";
+import { ComputerUseLog } from "../src/computer-use-log.js";
+import { PendingActionStore } from "../src/pending-actions.js";
+import { ToolRegistry } from "../src/tool-registry.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { sha256Hex } from "../src/fleet/handoff-blobs.js";
+
+function tmp(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+// A synthetic home with ~/Downloads/Pull: nested files, a dotfile, a hidden
+// folder, and a link pointing outside the shared folders.
+function fixtureHome(t) {
+  const home = tmp(t, "handoff-home-");
+  const pull = path.join(home, "Downloads", "Pull");
+  fs.mkdirSync(path.join(pull, "calls", "week-1"), { recursive: true });
+  fs.mkdirSync(path.join(home, "Private"), { recursive: true });
+  fs.writeFileSync(path.join(pull, "summary.md"), "# Synthetic pull summary\n");
+  fs.writeFileSync(path.join(pull, "calls", "week-1", "notes.txt"), "synthetic call notes\n");
+  fs.writeFileSync(path.join(pull, "calls", "data.bin"), Buffer.alloc(200_000, 7));
+  fs.writeFileSync(path.join(pull, ".env"), "TOKEN=not-real\n");
+  fs.mkdirSync(path.join(pull, ".cache"));
+  fs.writeFileSync(path.join(pull, ".cache", "x"), "x");
+  fs.writeFileSync(path.join(home, "Private", "secret.txt"), "never shared\n");
+  fs.symlinkSync(path.join(home, "Private", "secret.txt"), path.join(pull, "link-to-secret.txt"));
+  return { home, pull };
+}
+
+function readyNode(nodeId, name, capabilityId, extra = {}) {
+  return { nodeId, name, capabilities: [{ id: capabilityId, ready: true, operations: ["inspect", "pack", "read", "discard", "session.start"] }], ...extra };
+}
+
+test("local-files hands off only an explicit path under a shared folder, without links or hidden files", async (t) => {
+  const { home, pull } = fixtureHome(t);
+  const cap = createLocalFilesCapability({ home, env: {}, outboxDir: tmp(t, "outbox-") });
+  const info = await cap.invoke("inspect", { path: "~/Downloads/Pull" });
+  assert.deepEqual({ kind: info.kind, files: info.files, skipped: info.skipped }, { kind: "folder", files: 3, skipped: { hidden: 2, links: 1, other: 0 } });
+  for (const bad of ["~/Private/secret.txt", path.join(home, "Private"), "~/Downloads", "~/Downloads/Pull/.env", "Downloads/Pull", "~/Downloads/../Private"]) {
+    await assert.rejects(cap.invoke("inspect", { path: bad }), /outside the folders|not the shared folder|Hidden files|full path|Nothing at/, bad);
+  }
+  const packed = await cap.invoke("pack", { path: "~/Downloads/Pull", expect: { files: info.files, bytes: info.bytes } });
+  assert.equal(packed.name, "Pull.tar");
+  // The archive round-trips through the system tar, byte for byte.
+  let bytes = Buffer.alloc(0);
+  for (let offset = 0; offset < packed.size;) {
+    const chunk = await cap.invoke("read", { archiveId: packed.archiveId, offset });
+    const data = Buffer.from(chunk.data, "base64");
+    assert.ok(data.length <= 160 * 1024);
+    bytes = Buffer.concat([bytes, data]);
+    offset += data.length;
+  }
+  assert.equal(sha256Hex(bytes), packed.archiveId);
+  const out = tmp(t, "extract-");
+  fs.writeFileSync(path.join(out, "Pull.tar"), bytes);
+  execFileSync("tar", ["-xf", "Pull.tar"], { cwd: out });
+  assert.equal(fs.readFileSync(path.join(out, "Pull", "calls", "week-1", "notes.txt"), "utf8"), "synthetic call notes\n");
+  assert.deepEqual(fs.readFileSync(path.join(out, "Pull", "calls", "data.bin")), fs.readFileSync(path.join(pull, "calls", "data.bin")));
+  assert.equal(fs.existsSync(path.join(out, "Pull", ".env")), false);
+  assert.equal(fs.existsSync(path.join(out, "Pull", "link-to-secret.txt")), false, "a link is never followed out of the folder");
+  // A folder that changed after approval is not packed silently.
+  fs.writeFileSync(path.join(pull, "late.txt"), "added after approval\n");
+  await assert.rejects(cap.invoke("pack", { path: "~/Downloads/Pull", expect: { files: info.files, bytes: info.bytes } }), /changed since it was approved/);
+  await cap.invoke("discard", { archiveId: packed.archiveId });
+  await assert.rejects(cap.invoke("read", { archiveId: packed.archiveId, offset: 0 }), /gone/);
+  // Turned off by the owner: not ready, nothing shared.
+  const off = createLocalFilesCapability({ home, env: { OPENAGI_HANDOFF_FILES: "0" }, outboxDir: tmp(t, "outbox-") });
+  assert.equal((await off.health()).capability.ready, false);
+});
+
+test("'this Mac' is the computer the owner's message came from; otherwise a name, or the only one", () => {
+  const nodes = [
+    readyNode("node-main", "distiller (main)", "computer-use", { local: true }),
+    readyNode("node-mbp", "Fixture MacBook Pro", "computer-use"),
+    readyNode("node-mini", "Fixture Mac mini", "computer-use")
+  ];
+  const facade = {
+    list: () => nodes,
+    resolve: (_id, { nodeId }) => nodes.find((n) => n.nodeId === nodeId || n.name === nodeId) ?? null
+  };
+  const fromMbp = { __owner: { kind: "owner", via: "owner", nodeId: "node-mbp" } };
+  assert.equal(resolveSourceNode(facade, "computer-use", { selector: "this Mac", context: fromMbp }).node.nodeId, "node-mbp");
+  assert.equal(resolveSourceNode(facade, "computer-use", { context: fromMbp }).via, "origin");
+  assert.equal(resolveSourceNode(facade, "computer-use", { selector: "Fixture Mac mini", context: fromMbp }).node.nodeId, "node-mini");
+  // Typed on the main itself: "this computer" is the main.
+  assert.equal(resolveSourceNode(facade, "computer-use", { selector: "this computer", context: { __owner: { nodeId: null } } }).node.nodeId, "node-main");
+  // A message whose device is unknown (no principal) and several ready: ask, by name.
+  assert.throws(() => resolveSourceNode({ list: () => nodes.filter((n) => !n.local), resolve: () => null }, "computer-use", { context: {} }),
+    /More than one computer is ready \(Fixture MacBook Pro \(node-mbp\), Fixture Mac mini \(node-mini\)\)/);
+  // The sending Mac is paired but not ready: say so instead of picking another.
+  const notReady = [{ nodeId: "node-mbp", name: "Fixture MacBook Pro", capabilities: [{ id: "computer-use", ready: false }] }, nodes[2]];
+  assert.throws(() => resolveSourceNode({ list: () => notReady, resolve: () => null }, "computer-use", { selector: "this Mac", context: fromMbp }), /paired but not ready/);
+  assert.equal(isThisDeviceSelector("my MacBook"), true);
+  assert.equal(isThisDeviceSelector("Mac mini"), false);
+});
+
+test("computer use resolves 'this Mac' to the sending device when several are ready", async (t) => {
+  const dataDir = tmp(t, "cu-origin-");
+  const tools = new ToolRegistry();
+  const records = [readyNode("node-mbp", "Fixture MacBook Pro", "computer-use"), readyNode("node-mini", "Fixture Mac mini", "computer-use")];
+  const runtime = {
+    tools, computerUseLog: new ComputerUseLog({ dir: path.join(dataDir, "cu") }), observations: { search: async () => [] },
+    nodeCapabilities: {
+      refresh: async () => records, list: () => records,
+      resolve: (_id, s = {}) => records.find((r) => r.nodeId === s.nodeId || r.name === s.nodeName) ?? null
+    }
+  };
+  registerComputerUseTools(tools, runtime);
+  const start = tools.get("start_computer_use_session");
+  const pinned = await start.prepareApprovalArgs({ goal: "Open the Pull folder", node: "this Mac" }, { sessionId: "chat:1", __owner: { nodeId: "node-mbp" } });
+  assert.equal(pinned.nodeId, "node-mbp");
+  assert.equal(pinned.nodeName, "Fixture MacBook Pro");
+  await assert.rejects(start.prepareApprovalArgs({ goal: "Open the Pull folder" }, { sessionId: "chat:2" }), /More than one computer is ready/);
+});
+
+test("fleet_handoff_local_files: one approval, the folder lands on the chat's machine, with a receipt", async (t) => {
+  const { home } = fixtureHome(t);
+  const dataDir = tmp(t, "handoff-sup-");
+  const delivered = [];
+  const supervisor = new FleetSupervisor({
+    dataDir, runtime: { events: { emit() {} } },
+    config: { enabled: false, mode: "propose", paseo: { enabled: false } },
+    deps: { executor: { deliver: async (input) => {
+      delivered.push(input);
+      const blob = supervisor.handoffBlobs.describe(input.files[0].id);
+      return { status: "sent", route: "paseo-send", actionId: "fa_1",
+        uploadedFiles: [{ name: input.files[0].name, size: blob.size, sha256: input.files[0].id, path: `/home/dev/.paseo/uploads/upload_1/${input.files[0].name}` }] };
+    } } }
+  });
+  const key = "paseo:host.website";
+  supervisor.knownThreads.set(key, { key, kind: "paseo", id: "website", title: "Website (fixture)", agentStatus: "idle", meta: { serverId: "host" }, prRefs: [] });
+  supervisor.threadDetail = async (k) => (k === key ? { title: "Website (fixture)" } : null);
+  const mbp = createLocalFilesCapability({ home, env: {}, outboxDir: tmp(t, "mbp-outbox-") });
+  const nodes = [readyNode("node-mbp", "Fixture MacBook Pro", LOCAL_FILES_CAPABILITY), readyNode("node-mini", "Fixture Mac mini", LOCAL_FILES_CAPABILITY)];
+  const dispatched = [];
+  const runtime = {
+    fleetSupervisor: supervisor,
+    nodeCapabilities: {
+      refresh: async () => nodes, list: () => nodes, resolve: () => null,
+      dispatch: async (nodeId, capability, operation, payload) => {
+        dispatched.push([nodeId, operation]);
+        if (nodeId !== "node-mbp") throw new Error("wrong computer");
+        return mbp.invoke(operation, payload);
+      }
+    }
+  };
+  const tools = new ToolRegistry();
+  tools.bindPendingActions(new PendingActionStore({ dir: path.join(dataDir, "pending") }));
+  registerLocalFileHandoffTool(tools, runtime);
+  const context = { sessionId: "chat:pull", channel: "local", from: "user", __owner: { nodeId: "node-mbp" } };
+  const asked = await tools.invoke("fleet_handoff_local_files", { key, path: "~/Downloads/Pull" }, context);
+  assert.equal(asked.result.status, "awaiting_confirmation");
+  const pending = tools.pendingActions.get(asked.result.actionId);
+  assert.equal(pending.args.sourceNodeId, "node-mbp");
+  assert.equal(pending.args.files, 3);
+  assert.match(pending.summary, /Copy ~\/Downloads\/Pull \(folder, 3 files, \d+ KB; skipped 2 hidden, 1 link\) from Fixture MacBook Pro \(this device\) into Website \(fixture\)/);
+  assert.equal(delivered.length, 0, "nothing moves before the owner's yes");
+
+  const done = await tools.invoke(pending.toolName, pending.args, { ...context, __confirmed: true, __confirmationActionId: asked.result.actionId });
+  assert.equal(done.ok, true, done.error);
+  const receipt = done.result;
+  assert.equal(receipt.status, "sent");
+  assert.equal(receipt.destination.path, "/home/dev/.paseo/uploads/upload_1/Pull.tar");
+  assert.equal(receipt.destination.sha256, receipt.archive.sha256);
+  assert.equal(delivered.length, 1, "one handoff");
+  assert.match(delivered[0].message, /tar -xf/);
+  assert.match(delivered[0].message, /private to this task/);
+  assert.equal(supervisor.handoffBlobs.read(receipt.archive.sha256).bytes.length, receipt.archive.size);
+  assert.ok(dispatched.every(([nodeId]) => nodeId === "node-mbp"), "only the approved computer is asked");
+  assert.deepEqual(dispatched.map(([, op]) => op).filter((op) => op === "discard"), ["discard"], "the packed copy is dropped from the Mac's outbox");
+});
+
+test("an unavailable source or a non-Paseo destination is refused before anything is asked", async (t) => {
+  const dataDir = tmp(t, "handoff-refuse-");
+  const supervisor = new FleetSupervisor({ dataDir, runtime: { events: { emit() {} } }, config: { enabled: false, mode: "propose", paseo: { enabled: false } }, deps: { executor: { deliver: async () => ({ status: "sent" }) } } });
+  supervisor.threadDetail = async (k) => ({ title: k });
+  const nodes = [{ nodeId: "node-mbp", name: "Fixture MacBook Pro", capabilities: [{ id: LOCAL_FILES_CAPABILITY, ready: false }] }];
+  const runtime = { fleetSupervisor: supervisor, nodeCapabilities: { refresh: async () => nodes, list: () => nodes, resolve: () => null, dispatch: async () => { throw new Error("must not dispatch"); } } };
+  const tools = new ToolRegistry();
+  tools.bindPendingActions(new PendingActionStore({ dir: path.join(dataDir, "pending") }));
+  registerLocalFileHandoffTool(tools, runtime);
+  const fromMbp = { sessionId: "chat:x", __owner: { nodeId: "node-mbp" } };
+  const offline = await tools.invoke("fleet_handoff_local_files", { key: "paseo:host.a", path: "~/Downloads/Pull" }, fromMbp);
+  assert.equal(offline.ok, false);
+  assert.match(offline.error, /paired but not ready|No paired computer is ready/);
+  const notPaseo = await tools.invoke("fleet_handoff_local_files", { key: "codex:local:t1", path: "~/Downloads/Pull" }, fromMbp);
+  assert.equal(notPaseo.ok, false);
+  assert.match(notPaseo.error, /only be handed to a Paseo chat/);
+});

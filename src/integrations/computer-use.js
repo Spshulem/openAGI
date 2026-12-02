@@ -31,6 +31,7 @@
 import crypto from "node:crypto";
 import { pinnedRemoteOrigin } from "../node-control.js";
 import { isOwnerPrincipal } from "../owner-authority.js";
+import { resolveSourceNode } from "../node-origin.js";
 import { SCREENSHOT_FOCUS_UNAVAILABLE } from "./computer-server.js";
 
 const SAFETY_NOTE = "Computer use is experimental. Every action is logged with the reasoning you provide; the log is visible to the user. Input synthesis requires a reachable computer-use node; without one, those calls are logged and refused, so do not assume they succeed.";
@@ -506,9 +507,13 @@ export function registerComputerUseTools(registry, runtime, { fetchImpl = global
         // No node name: a node reports its own, so it is text the owner did
         // not write, and this output is read as trusted. start resolves the
         // name the owner says.
+        // thisDevice: the computer this owner's message came from (the
+        // main itself when typed there), which is what "this Mac" means.
+        const originId = context?.__owner?.nodeId ?? null;
         return {
           nodeId: entry.nodeId,
           ready: capability?.ready === true,
+          thisDevice: originId ? entry.nodeId === originId : entry.local === true,
           operations: Array.isArray(capability?.operations) ? capability.operations : []
         };
       }) ?? [];
@@ -565,21 +570,20 @@ export function registerComputerUseTools(registry, runtime, { fetchImpl = global
       await runtime.nodeCapabilities?.refresh?.();
       const explicit = explicitComputerNode();
       if (explicit?.kind === "invalid") throw new Error(explicit.detail);
-      const record = explicit
-        ? { nodeId: explicit.id, name: "Configured computer node" }
-        : runtime.nodeCapabilities?.resolve?.("computer-use", {
-            nodeId: args.nodeId ?? args.node ?? null,
-            nodeName: args.node ?? null
-          });
-      if (!record) {
-        const ready = runtime.nodeCapabilities?.list?.("computer-use")
-          ?.filter?.((entry) => entry.capabilities?.some?.((capability) => capability.ready)) ?? [];
-        if (!args.node && ready.length > 1) {
-          throw new Error("More than one computer-use node is ready. Choose a specific node before requesting approval.");
+      // "this Mac" (or no name) is the computer the owner's message came
+      // from; a name or id picks that one; otherwise the only ready one.
+      let record = null;
+      if (explicit) {
+        record = { nodeId: explicit.id, name: "Configured computer node" };
+      } else {
+        try {
+          record = resolveSourceNode(runtime.nodeCapabilities, "computer-use", {
+            selector: args.nodeId ?? args.node ?? null,
+            context
+          }).node;
+        } catch (error) {
+          throw new Error(`${error.message} Computer use needs one specific, control-ready computer.`);
         }
-        throw new Error(args.node
-          ? "The requested computer-use node is not online and control-ready."
-          : "No computer-use node is online and control-ready.");
       }
       const nodeId = record.nodeId ?? record.id;
       const nodeName = record.name ?? nodeId;

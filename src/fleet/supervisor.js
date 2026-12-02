@@ -3456,6 +3456,8 @@ export class FleetSupervisor {
       ...(delivery.verifiedAt ? { verifiedAt: delivery.verifiedAt } : {}),
       ...(followThroughWatch?.id ? { followThroughWatchId: followThroughWatch.id } : {}),
       ...(delivery.recoveredSession ? { recoveredSession: delivery.recoveredSession } : {}),
+      // Where each handed-off file landed on the chat's machine.
+      ...(Array.isArray(delivery.uploadedFiles) ? { uploadedFiles: delivery.uploadedFiles } : {}),
       ...(delivery.unconfirmed === true ? { unconfirmed: true } : {}), ...(card ? { prompt: card } : {}) } };
   }
 
