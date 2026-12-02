@@ -67,7 +67,8 @@ test("the Supervisor's own follow-through is not an owner decision; a held failo
   assert.equal(needsOwnerDecision(q("agent-ask")), true);
   assert.equal(needsOwnerDecision(q("stuck", { dedupeKey: "goal-stalled:tw_1:x:0" })), false, "goal continuation cap");
   assert.equal(needsOwnerDecision(q("stuck", { dedupeKey: "stuck:codex:a:merge-ready:h" })), false, "nudges made no progress");
-  assert.equal(needsOwnerDecision(q("deliver")), false, "sends keep failing");
+  assert.equal(needsOwnerDecision(q("deliver", { body: "Sends keep failing: a (blocked.)" })), false, "sends keep failing, none landed: the Supervisor retries");
+  assert.equal(needsOwnerDecision(q("deliver", { body: "Sends keep failing: a (Previous delivery has no confirmed turn; no automatic resend.)" })), true, "a send that may have landed: only the owner resumes it");
   assert.equal(needsOwnerDecision(q("stuck", { dedupeKey: "failover-blocked:codex:a:0", meta: { failoverHeld: "x" } })), true, "held failover waits on the owner");
   assert.equal(needsOwnerDecision(q("stuck", { meta: { ownerBlocker: true } })), true, "verified owner blocker");
   assert.equal(needsOwnerDecision(q("deliver", { meta: { ownerBlocker: true } })), true);

@@ -84,6 +84,16 @@ export function isSupervisorOwnPrompt(text) {
 
 const MIN = 60_000;
 
+// A failed send that may still have landed: the chat's previous delivery
+// has no confirmed turn, or Paseo could not say. Resending could duplicate
+// it, so only the owner resumes those (paseo-delivery says "no automatic
+// resend"). Every other failure delivered nothing, and the Supervisor
+// retries it itself after a backoff (store.retryUndelivered).
+export const UNCERTAIN_DELIVERY_RE = /no automatic resend|uncertain|unconfirmed|no confirmed turn|could not be checked/i;
+// How long the Supervisor waits after a failure streak's last failed send
+// before it resumes sending on its own.
+export const UNDELIVERED_RETRY_MS = 2 * 60 * 60_000;
+
 export const DEFAULTS = Object.freeze({
   selfFix: Object.freeze({ mode: "propose", concurrency: 1, dailyCap: 3, wallMs: 2 * 60 * MIN, tokenCap: 6_000_000, rounds: 3, replayRetries: 1, reviewWaitMs: 25 * MIN }),
   tickMs: 5 * MIN,

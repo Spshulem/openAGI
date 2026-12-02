@@ -3,7 +3,7 @@
 // from the fleet supervisor's state. Existing FleetState fields remain intact
 // so Android, push extensions, and older clients stay 100% compatible.
 
-import { clampTailLines, clampText, clampTextLines, parsePaseoThreadKey, parsePrRef, redactSecrets } from "./contracts.js";
+import { UNCERTAIN_DELIVERY_RE, clampTailLines, clampText, clampTextLines, parsePaseoThreadKey, parsePrRef, redactSecrets } from "./contracts.js";
 import { buildDecisionView, alignActionsWithDecisionView, cleanSuggestedReplies, cleanDecisionProse } from "./decision-view.js";
 import { questionItemsFor, withItemState, mainDecisionItem, GROUP_OPTION_RE } from "./decision-items.js";
 import { asksToMergePr } from "./policy.js";
@@ -80,10 +80,14 @@ function questionHasVerifiedOwnerBlocker(question, { kind = null } = {}) {
 //   cap; with no answer the Supervisor sends no more ("keep going" resumes).
 //   A held provider failover is the exception: the Supervisor would not
 //   decide it, and the chat stays stopped until someone does.
-// - deliver: sends keep failing; the Supervisor retries once they can land.
-// A verified owner blocker on either still waits on the owner.
+// - deliver: sends keep failing, and none of them can have landed (the chat
+//   was busy, closed or unreachable): the Supervisor resumes sending on its
+//   own after a backoff (store.retryUndelivered). A send that may have
+//   landed (no confirmed turn, Paseo unsure) is the owner's: resending could
+//   duplicate it, so sends stay stopped until the owner answers.
+// A verified owner blocker still waits on the owner.
 export function isSupervisorFollowThrough(question, { kind = question?.kind ?? null } = {}) {
-  if (kind === "deliver") return true;
+  if (kind === "deliver") return !UNCERTAIN_DELIVERY_RE.test([question?.title, question?.body].filter(Boolean).join(" "));
   if (kind !== "stuck") return false;
   return !isFailoverHold(question);
 }
@@ -107,6 +111,10 @@ const RETRIED_ERROR_KINDS = new Set(["overloaded", "network"]);
 // A held provider failover stays the owner's whatever the PR's checks say.
 export function isRoutineRecovery(question, { kind = question?.kind ?? null } = {}) {
   if (!question || isFailoverHold(question)) return false;
+  // Only shared blockers left (main's own CI is red for every PR): the
+  // agent cannot clear it and the Supervisor stopped nudging it (policy
+  // ownerHoldDecision). That is the owner's.
+  if (String(question.dedupeKey ?? "").startsWith("held:")) return false;
   if (kind === "ci_failed") return true;
   if (question.kind === "session-error") {
     const error = classifyErrorText([question.body, question.askContext].filter(Boolean).join("\n"));
@@ -117,12 +125,12 @@ export function isRoutineRecovery(question, { kind = question?.kind ?? null } = 
 
 // Where an owner's dismissal of a notice holds (store.holdNotices): a chat's
 // finished notices and transient session errors (each turn's notice has its
-// own key), and the Supervisor's send-failure report (any chat). Null for
-// everything else: those hold on their own key, as before.
+// own key). Null for everything else: those hold on their own key, as
+// before. Never send failures: holding them would acknowledge streaks the
+// owner never saw, and an acknowledgment resumes sends.
 export function noticeHoldScope(question) {
   const kind = question?.kind ?? null;
   if ((kind === "completed" || kind === "session-error") && question?.threadKey) return `${kind}:${question.threadKey}`;
-  if (kind === "deliver") return "deliver";
   return null;
 }
 
@@ -1299,7 +1307,8 @@ export function buildSupervisorCard(
     ...(aligned.primaryAction && ownerDecision.decisionAction ? { decisionAction: buildOwnerDecision(question, { kind, primaryAction: aligned.primaryAction }).decisionAction } : {}),
     // Held for context, or Supervisor delivery recovery ("N stopped. Nudges
     // can't get through"): neither waits on the owner, so no Done is needed.
-    ...(heldForContext || (question.kind === "deliver" && decisionContext.askType === "session_error") ? { needsYou: false } : {}),
+    // (a send that may have landed stays the owner's: needsOwnerDecision).
+    ...(heldForContext ? { needsYou: false } : {}),
     askType: decisionContext.askType,
     contextStatus: decisionContext.complete ? "complete" : (heldForContext ? "requested" : "incomplete"),
     decisionContext: { ...decisionContext, text: renderDecisionContext(decisionContext, { markdown: true }) },

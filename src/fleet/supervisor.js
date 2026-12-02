@@ -6210,6 +6210,13 @@ export class FleetSupervisor {
     const run = this.deps.run ?? runCommand;
     const d = this.deps;
     if (!this.forceMode) await this.selfFixHub.sync().catch(() => {});
+    // Sends that keep failing and delivered nothing: the Supervisor resumes
+    // them itself after a backoff instead of waiting on the owner.
+    try {
+      for (const key of this.store.retryUndelivered(started)) {
+        this.store.recordAction({ kind: "nudge", playbook: "delivery-retry", threadKey: key, status: "done", reason: "sends failed without delivering; the Supervisor resumes them after a backoff" });
+      }
+    } catch { /* best-effort */ }
     const config = { ...this.config, mode, selfSessionIds: [...this.config.selfSessionIds, ...this.store.selfSessions()] };
     const sourceErrors = {};
     const previous = this.store.snapshot;
@@ -7409,12 +7416,11 @@ export class FleetSupervisor {
       const holdScope = noticeHoldScope(fields);
       if (holdScope && store.noticeHeld(holdScope) && !needsOwnerDecision(fields)
         && !store.openQuestions().some((q) => q.dedupeKey === fields.dedupeKey)) {
-        // Seen, as if dismissed: this turn's notice and these send failures
-        // do not surface later either, once the hold ends.
+        // Seen, as if dismissed: this turn's notice does not surface later
+        // either, once the hold ends.
         const turnPrefix = `${fields.kind}:${fields.threadKey}:`;
         const turnAt = String(fields.dedupeKey ?? "").startsWith(turnPrefix) ? String(fields.dedupeKey).slice(turnPrefix.length) : "";
         if (fields.threadKey && Number.isFinite(Date.parse(turnAt))) store.markCompletionReviewed(fields.threadKey, turnAt);
-        if (fields.kind === "deliver") for (const key of fields.threadKeys ?? (fields.threadKey ? [fields.threadKey] : [])) store.ackUndelivered(key);
         store.recordAction({ kind: "review", playbook: "notice-hold", threadKey: fields.threadKey ?? null, status: "done", reason: `held: ${clampText(fields.title ?? fields.kind, 100)} (the owner dismissed this kind of notice)` });
         asked.add(fields.dedupeKey);
         continue;

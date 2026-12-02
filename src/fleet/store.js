@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { appendJsonLine, ensureDir, readJsonFile, writeJsonAtomic, writeTextAtomic } from "../file-utils.js";
 import { REMEDIES, suggestionPlan } from "./remedies.js";
-import { DEFAULTS, MODES, clampTail, clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
+import { DEFAULTS, MODES, UNCERTAIN_DELIVERY_RE, UNDELIVERED_RETRY_MS, clampTail, clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
 import { feedbackPatch, fixRevision, normalizeFeedback, normalizeFixRequest } from "./feedback.js";
 import { ACTION_LOG_MAX, DAY_MS, foldActions } from "./diagnose.js";
 import { defaultPreferences, normalizePreferences } from "./preferences.js";
@@ -541,6 +541,27 @@ export class FleetStore {
     if (!ledger?.undelivered) return;
     ledger.undelivered.ackedAt = iso(this.now());
     this._save();
+  }
+
+  // The Supervisor's own retry of a failure streak that delivered nothing
+  // (busy, closed, unreachable): once its last failed send is
+  // UNDELIVERED_RETRY_MS old, it is acknowledged as the owner's "done"
+  // would be, so sends resume without an owner answer. A streak that may
+  // have landed (UNCERTAIN_DELIVERY_RE) waits for the owner. Returns the
+  // retried thread keys.
+  retryUndelivered(now = this.now()) {
+    const retried = [];
+    for (const [key, ledger] of Object.entries(this.state.ledger ?? {})) {
+      const streak = ledger?.undelivered;
+      if (!streak?.count || streak.ackedAt || UNCERTAIN_DELIVERY_RE.test(String(streak.reason ?? ""))) continue;
+      const lastAt = Date.parse(streak.lastAt ?? "");
+      if (!Number.isFinite(lastAt) || now - lastAt < UNDELIVERED_RETRY_MS) continue;
+      streak.ackedAt = iso(now);
+      streak.retriedBy = "supervisor";
+      retried.push(key);
+    }
+    if (retried.length) this._save();
+    return retried;
   }
 
   recordNudge(key, entry = {}, progressMark) {

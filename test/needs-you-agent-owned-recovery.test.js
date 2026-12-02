@@ -54,8 +54,7 @@ test("routine CI failure and transient-error recovery are not owner decisions; h
 test("hold scopes: a chat's finished notices and errors, and the send-failure report", () => {
   assert.equal(noticeHoldScope({ kind: "completed", threadKey: "paseo:s.a" }), "completed:paseo:s.a");
   assert.equal(noticeHoldScope({ kind: "session-error", threadKey: "paseo:s.a" }), "session-error:paseo:s.a");
-  assert.equal(noticeHoldScope({ kind: "deliver", threadKeys: ["a", "b"] }), "deliver");
-  for (const kind of ["agent-ask", "ready", "stuck", "agent-card", "suggestion", "prompt"]) {
+  for (const kind of ["agent-ask", "ready", "stuck", "agent-card", "suggestion", "prompt", "deliver"]) {
     assert.equal(noticeHoldScope({ kind, threadKey: "paseo:s.a" }), null, kind);
   }
 });
@@ -199,12 +198,49 @@ test("dismissing a decision sets no hold", (t) => {
   assert.deepEqual(Object.keys(sup.store.state.noticeHolds ?? {}), []);
 });
 
-test("dismissing the send-failure report holds the next one", (t) => {
+test("sends that delivered nothing are retried by the Supervisor; one that may have landed stays the owner's", (t) => {
   const clock = { now: Date.parse("2026-12-02T05:10:00Z") };
   const sup = supervisorFor(t, { reason: "finished", at: "2026-12-02T05:00:00Z", text: "x" }, clock);
-  const report = sup.store.upsertQuestion({ dedupeKey: "deliver:group", kind: "deliver", threadKeys: ["paseo:a", "paseo:b"], title: "2 stopped. Nudges can't get through. Nudge them?", body: "Sends keep failing.", options: ["done", "skip"] });
-  sup.dismissQuestion(report.id);
-  assert.equal(sup.store.noticeHeld("deliver"), true);
+  const safe = sup.store.upsertQuestion({ dedupeKey: "deliver:group", kind: "deliver", threadKeys: ["paseo:a"], title: "1 stopped. Nudges can't get through. Nudge it?", body: "Sends keep failing: Website (Paseo chat is active, closed, or unavailable.).", options: ["done", "skip"] });
+  assert.equal(needsOwnerDecision(safe), false);
+  const unsure = { status: "open", kind: "deliver", title: "1 stopped. Nudges can't get through. Nudge it?", body: "Sends keep failing: buildbetter #9570 (Paseo delivery unavailable or uncertain; no provider fallback or automatic resend.)." };
+  assert.equal(needsOwnerDecision(unsure), true, "a resend could duplicate it");
+  sup.dismissQuestion(safe.id);
+  assert.deepEqual(Object.keys(sup.store.state.noticeHolds ?? {}), [], "send failures never set a hold (a hold would acknowledge streaks)");
+
+  // The Supervisor's own retry: a streak that delivered nothing resumes after
+  // the backoff, as the owner's "done" would; an uncertain one waits.
+  const ledger = sup.store.state.ledger;
+  const at = new Date(clock.now - 3 * 60 * 60_000).toISOString();
+  ledger["paseo:safe"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: at, lastAt: at, reason: "Paseo chat is active, closed, or unavailable", ackedAt: null } };
+  ledger["paseo:unsure"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: at, lastAt: at, reason: "Previous delivery has no confirmed turn; no automatic resend", ackedAt: null } };
+  const recent = new Date(clock.now - 10 * 60_000).toISOString();
+  ledger["paseo:recent"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: recent, lastAt: recent, reason: "blocked", ackedAt: null } };
+  assert.deepEqual(sup.store.retryUndelivered(clock.now), ["paseo:safe"]);
+  assert.ok(sup.store.state.ledger["paseo:safe"].undelivered.ackedAt);
+  assert.equal(sup.store.state.ledger["paseo:unsure"].undelivered.ackedAt, null, "only the owner resumes a send that may have landed");
+  assert.equal(sup.store.state.ledger["paseo:recent"].undelivered.ackedAt, null, "not before the backoff");
+});
+
+test("each scan runs the Supervisor's delivery retry and logs it", async (t) => {
+  const clock = { now: Date.parse("2026-12-02T05:10:00Z") };
+  const sup = supervisorFor(t, { reason: "finished", at: "2026-12-02T05:00:00Z", text: "x" }, clock);
+  const at = new Date(clock.now - 3 * 60 * 60_000).toISOString();
+  sup.store.state.ledger["paseo:safe"] = { nudges: [], attemptsWithoutProgress: 3, undelivered: { count: 3, since: at, lastAt: at, reason: "blocked", ackedAt: null } };
+  await sup.tick();
+  assert.ok(sup.store.ledgerFor("paseo:safe").undelivered.ackedAt);
+  assert.ok(sup.store.actions(200).some((a) => a.playbook === "delivery-retry" && a.threadKey === "paseo:safe"));
+});
+
+test("a PR held only by shared main-CI failures stays the owner's, even shown as CI failed", () => {
+  // policy ownerHoldDecision: main's own health is red for every PR, so the
+  // Supervisor stopped nudging the agent and asks the owner ("main CI red
+  // blocks it. Help?"). Nothing automatic clears it.
+  const shared = q("ready", { dedupeKey: "held:paseo:s.dakar:main-health", prRef: "o/r#7" });
+  assert.equal(isRoutineRecovery(shared, { kind: "ci_failed" }), false);
+  assert.equal(needsOwnerDecision(shared, { kind: "ci_failed" }), true);
+  // The PR's own red CI is still the agent's.
+  assert.equal(needsOwnerDecision(q("ready", { dedupeKey: "ready:o/r#7:abc", prRef: "o/r#7" }), { kind: "ci_failed" }), false);
 });
 
 test("a merge ask whose PR went red or needs a rebase leaves Needs You, keeps Fix CI, and counts again once green", (t) => {
