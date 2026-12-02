@@ -3213,7 +3213,7 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
           ...(args.state ? { state: args.state } : {})
         };
       },
-      approvalTtlMs: 15 * 60_000,
+      approvalTtlMs: 2 * 60 * 60_000,
       approvalDedupeKey: (args, context) => `fleet-track-work:${shortHash(JSON.stringify([context?.sessionId ?? null, args]))}`,
       summarize: (args) => `Track Active Work in ${args.project}${args.theme ? ` / ${args.theme}` : ""}${args.customer ? ` (${args.customer})` : ""}: ${cleanText(args.goal, 140)}`,
       handler: async (args, context) => {
@@ -3272,7 +3272,7 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
           ...(args.dailyAt !== undefined ? { dailyAt: String(args.dailyAt) } : {})
         };
       },
-      approvalTtlMs: 15 * 60_000,
+      approvalTtlMs: 2 * 60 * 60_000,
       approvalDedupeKey: (args, context) => `fleet-act-aw:${shortHash(JSON.stringify([context?.sessionId ?? null, args]))}`,
       summarize: (args) => args.op === "scan_inventory"
         ? `Run bounded Active Work inventory pass (pageSize=${args.pageSize ?? 12})`
