@@ -1,0 +1,579 @@
+// Unified coding importer orchestrator for Paseo, Codex, and Claude Code.
+// Provides:
+//   - discoverLocalSources(): zero-content source availability & counts
+//   - previewImport(): dry-run inventory with dedup, classification & privacy report
+//   - runImport(): 3-tier cross-source dedup, resumable byte-offset watermarks,
+//                  idempotent event/artifact upserts, and durable ImportJob tracking.
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createCanonicalId, normalizeProjectSlug, provenanceKey } from "../store.js";
+import { scanPaseoSource } from "./paseo.js";
+import { classifyCodexExecutability, scanCodexSource } from "./codex.js";
+import { classifyClaudeExecutability, scanClaudeSource } from "./claude.js";
+
+const SUPPORTED_SOURCES = Object.freeze(["paseo", "codex", "claude"]);
+
+function normalizeSources(sources) {
+  if (!Array.isArray(sources) || sources.length === 0) return [...SUPPORTED_SOURCES];
+  const valid = sources.map((s) => String(s).trim().toLowerCase()).filter((s) => SUPPORTED_SOURCES.includes(s));
+  return valid.length ? [...new Set(valid)] : [...SUPPORTED_SOURCES];
+}
+
+function candidateMatchesSelection(candidate, selection = {}) {
+  if (selection.includeArchived === false && candidate.archivedAt) return false;
+  if (selection.since) {
+    const sinceMs = Date.parse(selection.since);
+    const updatedMs = Date.parse(candidate.updatedAt ?? "");
+    if (Number.isFinite(sinceMs) && Number.isFinite(updatedMs) && updatedMs < sinceMs) return false;
+  }
+  if (Array.isArray(selection.projects) && selection.projects.length > 0) {
+    const allowed = new Set(selection.projects.map((p) => normalizeProjectSlug(p)));
+    const projSlug = normalizeProjectSlug(candidate.project?.repoSlug ?? candidate.project?.name ?? "");
+    const projNameSlug = normalizeProjectSlug(candidate.project?.name ?? "");
+    if (!allowed.has(projSlug) && !allowed.has(projNameSlug)) return false;
+  }
+  return true;
+}
+
+// Order Paseo first so Tier-1 alias matching establishes Paseo as primary writer
+// before standalone Codex/Claude records backfill transcripts into the same chat.
+function sortCandidatesForDedup(candidates) {
+  const rank = (kind) => (kind === "paseo" ? 0 : kind === "codex" ? 1 : kind === "claude" ? 2 : 3);
+  return [...candidates].sort((a, b) => rank(a.sourceKind) - rank(b.sourceKind));
+}
+
+function heuristicKeyFor(candidate) {
+  const prompt = String(candidate.firstUserPrompt ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+  if (!prompt || prompt.length < 8) return null;
+  const repoOrProj = normalizeProjectSlug(candidate.project?.repoSlug ?? candidate.project?.name ?? "");
+  const branch = String(candidate.workspace?.branch ?? "").trim().toLowerCase();
+  const promptHash = crypto.createHash("sha256").update(prompt).digest("hex").slice(0, 16);
+  return `${repoOrProj}|${branch}|${promptHash}`;
+}
+
+async function scanSelectedSources({
+  hostNodeId = "local",
+  sources = SUPPORTED_SOURCES,
+  selection = {},
+  roots = {},
+  timelineFetcher = null,
+  writerLocks = undefined,
+  codexBinaryAvailable = true,
+  claudeBinaryAvailable = true,
+  isPidAlive = undefined,
+  isDirectory = undefined
+} = {}) {
+  const activeSources = normalizeSources(sources);
+  const sinceMs = selection.since ? (Date.parse(selection.since) || 0) : 0;
+  const includeArchived = selection.includeArchived !== false;
+  const includeSubagents = selection.includeSubagents !== false;
+  const includeThinking = selection.includeThinking === true;
+
+  const home = os.homedir();
+  const scans = [];
+
+  if (activeSources.includes("paseo")) {
+    scans.push(await scanPaseoSource({
+      paseoHome: roots.paseoHome ?? path.join(home, ".paseo"),
+      hostNodeId,
+      serverId: roots.paseoServerId ?? "local",
+      timelineFetcher,
+      includeArchived,
+      sinceMs
+    }));
+  }
+  if (activeSources.includes("codex")) {
+    scans.push(await scanCodexSource({
+      codexHome: roots.codexHome ?? path.join(home, ".codex"),
+      hostNodeId,
+      includeArchived,
+      sinceMs,
+      writerLocks,
+      codexBinaryAvailable,
+      isDirectory
+    }));
+  }
+  if (activeSources.includes("claude")) {
+    scans.push(await scanClaudeSource({
+      claudeHome: roots.claudeHome ?? path.join(home, ".claude"),
+      hostNodeId,
+      sinceMs,
+      includeSubagents,
+      includeThinking,
+      claudeBinaryAvailable,
+      isPidAlive,
+      isDirectory
+    }));
+  }
+
+  const allCandidates = [];
+  const skippedSecretFiles = new Set();
+  const droppedFields = new Set();
+  let redactedTokens = 0;
+  const sourceStatus = {};
+
+  for (const scan of scans) {
+    sourceStatus[scan.sourceKind] = {
+      available: scan.available,
+      discoveredCount: scan.candidates.length
+    };
+    for (const f of scan.skippedSecretFiles ?? []) skippedSecretFiles.add(f);
+    for (const f of scan.droppedFields ?? []) droppedFields.add(f);
+    redactedTokens += scan.redactedTokens ?? 0;
+    for (const c of scan.candidates) {
+      if (candidateMatchesSelection(c, selection)) allCandidates.push(c);
+    }
+  }
+
+  return {
+    candidates: sortCandidatesForDedup(allCandidates),
+    sourceStatus,
+    privacy: {
+      skippedSecretFiles: [...skippedSecretFiles].sort(),
+      droppedFields: [...droppedFields].sort(),
+      redactedTokens
+    }
+  };
+}
+
+export async function discoverLocalSources(options = {}) {
+  const result = await scanSelectedSources(options);
+  return {
+    hostNodeId: options.hostNodeId ?? "local",
+    sources: result.sourceStatus,
+    totalCandidates: result.candidates.length,
+    privacy: result.privacy
+  };
+}
+
+export async function previewImport({ store = null, ...options } = {}) {
+  const hostNodeId = options.hostNodeId ?? "local";
+  const scanned = await scanSelectedSources(options);
+  const jobId = createCanonicalId("imp");
+
+  // Simulate Tier-1 alias collapse + Tier-2 heuristic detection without writing.
+  const aliasToLogical = new Map();
+  const heuristicToLogical = new Map();
+  const logicalChats = new Map();
+
+  if (store) {
+    for (const chat of store.listChats({ includeArchived: true, limit: 10000 })) {
+      for (const link of chat.provenance ?? []) {
+        if (link?.sourceKind && link?.externalId) {
+          aliasToLogical.set(provenanceKey(link.sourceKind, link.hostNodeId ?? chat.hostNodeId, link.externalId), chat.chatId);
+        }
+      }
+    }
+  }
+
+  const counts = {
+    newChats: 0,
+    updatedChats: 0,
+    dedupedAliases: 0,
+    possibleDuplicates: 0,
+    archived: 0,
+    linkedLive: 0,
+    verifiedResumable: 0,
+    historyOnly: 0
+  };
+  const bySource = {};
+  const byProject = {};
+  const previewItems = [];
+  let estimatedBytes = 0;
+
+  for (const c of scanned.candidates) {
+    bySource[c.sourceKind] = (bySource[c.sourceKind] ?? 0) + 1;
+    estimatedBytes += c.estimatedBytes ?? 0;
+
+    const primaryKey = provenanceKey(c.sourceKind, c.hostNodeId, c.externalId);
+    const allAliasKeys = [
+      primaryKey,
+      ...(c.aliases ?? []).map((a) => provenanceKey(a.sourceKind, c.hostNodeId, a.externalId))
+    ];
+
+    let matchedLogicalId = null;
+    for (const k of allAliasKeys) {
+      if (aliasToLogical.has(k)) {
+        matchedLogicalId = aliasToLogical.get(k);
+        break;
+      }
+    }
+
+    if (matchedLogicalId) {
+      for (const k of allAliasKeys) aliasToLogical.set(k, matchedLogicalId);
+      if (logicalChats.has(matchedLogicalId)) {
+        counts.dedupedAliases += 1;
+      } else {
+        counts.updatedChats += 1;
+        logicalChats.set(matchedLogicalId, { existing: true, candidate: c });
+      }
+      previewItems.push({
+        externalId: c.externalId,
+        sourceKind: c.sourceKind,
+        title: c.title,
+        project: c.project?.name ?? "General",
+        executionState: c.executionState,
+        action: logicalChats.get(matchedLogicalId)?.existing ? "update_existing" : "dedup_merge_provenance",
+        mergedInto: matchedLogicalId
+      });
+      continue;
+    }
+
+    const hKey = heuristicKeyFor(c);
+    let possibleDuplicateOf = null;
+    if (hKey && heuristicToLogical.has(hKey)) {
+      const prior = heuristicToLogical.get(hKey);
+      const deltaMs = Math.abs((Date.parse(c.createdAt ?? "") || 0) - prior.createdMs);
+      if (deltaMs <= 120_000) {
+        possibleDuplicateOf = prior.id;
+        counts.possibleDuplicates += 1;
+      }
+    }
+
+    const tempLogicalId = `new:${c.sourceKind}:${c.externalId}`;
+    for (const k of allAliasKeys) aliasToLogical.set(k, tempLogicalId);
+    if (hKey && !heuristicToLogical.has(hKey)) {
+      heuristicToLogical.set(hKey, { id: tempLogicalId, createdMs: Date.parse(c.createdAt ?? "") || 0 });
+    }
+    logicalChats.set(tempLogicalId, { existing: false, candidate: c });
+
+    counts.newChats += 1;
+    if (c.archivedAt) counts.archived += 1;
+    if (c.executionState === "linked_live") counts.linkedLive += 1;
+    else if (c.executionState === "verified_resumable") counts.verifiedResumable += 1;
+    else counts.historyOnly += 1;
+
+    const projName = c.project?.repoSlug ?? c.project?.name ?? "General";
+    byProject[projName] = (byProject[projName] ?? 0) + 1;
+
+    previewItems.push({
+      externalId: c.externalId,
+      sourceKind: c.sourceKind,
+      title: c.title,
+      project: projName,
+      executionState: c.executionState,
+      historyOnlyReason: c.historyOnlyReason ?? null,
+      archived: Boolean(c.archivedAt),
+      action: "create_new",
+      ...(possibleDuplicateOf ? { possibleDuplicateOf } : {})
+    });
+  }
+
+  return {
+    jobId,
+    hostNodeId,
+    sources: scanned.sourceStatus,
+    counts,
+    bySource,
+    byProject,
+    privacy: scanned.privacy,
+    estimatedBytes,
+    items: previewItems
+  };
+}
+
+export async function runImport({
+  store,
+  hostNodeId = "local",
+  sources = SUPPORTED_SOURCES,
+  selection = {},
+  roots = {},
+  timelineFetcher = null,
+  writerLocks = undefined,
+  codexBinaryAvailable = true,
+  claudeBinaryAvailable = true,
+  isPidAlive = undefined,
+  isDirectory = undefined,
+  jobId = null
+} = {}) {
+  if (!store) throw new Error("runImport requires a CodingStore.");
+
+  const job = store.saveImportJob({
+    jobId: jobId ?? createCanonicalId("imp"),
+    hostNodeId,
+    sources: normalizeSources(sources),
+    selection,
+    status: "running",
+    processedCount: 0,
+    totalCount: 0
+  });
+
+  const scanned = await scanSelectedSources({
+    hostNodeId,
+    sources,
+    selection,
+    roots,
+    timelineFetcher,
+    writerLocks,
+    codexBinaryAvailable,
+    claudeBinaryAvailable,
+    isPidAlive,
+    isDirectory
+  });
+
+  job.totalCount = scanned.candidates.length;
+  const heuristicIndex = new Map();
+  let newChats = 0;
+  let updatedChats = 0;
+  let dedupedAliases = 0;
+  let eventsAppended = 0;
+  let eventsDeduped = 0;
+  let artifactsWritten = 0;
+  let redactedTokens = scanned.privacy.redactedTokens;
+  const touchedChatIds = new Set();
+
+  for (const c of scanned.candidates) {
+    const primaryKey = provenanceKey(c.sourceKind, c.hostNodeId, c.externalId);
+    const aliasKeys = [
+      primaryKey,
+      ...(c.aliases ?? []).map((a) => provenanceKey(a.sourceKind, c.hostNodeId, a.externalId))
+    ];
+
+    // Tier-1 lookup: exact external provenance match in CodingStore.
+    let chatId = null;
+    for (const k of aliasKeys) {
+      const [kind, host, extId] = k.split("|");
+      const found = store.resolveProvenance(kind, host, extId);
+      if (found) {
+        chatId = found;
+        break;
+      }
+    }
+
+    const project = store.upsertProject({
+      repoSlug: c.project?.repoSlug ?? null,
+      name: c.project?.name ?? "General",
+      rootPath: c.project?.rootPath ?? null,
+      hostNodeId: c.hostNodeId
+    });
+
+    const workspace = c.workspace?.cwd || c.workspace?.externalWorkspaceId
+      ? store.upsertWorkspace({
+          projectId: project.projectId,
+          hostNodeId: c.hostNodeId,
+          cwd: c.workspace.cwd ?? null,
+          worktreeRoot: c.workspace.worktreeRoot ?? null,
+          kind: c.workspace.kind ?? "local_checkout",
+          branch: c.workspace.branch ?? null,
+          baseBranch: c.workspace.baseBranch ?? null,
+          displayName: c.workspace.displayName ?? null,
+          externalWorkspaceId: c.workspace.externalWorkspaceId ?? null,
+          prRefs: c.prRefs ?? []
+        })
+      : null;
+
+    let chat;
+    if (chatId) {
+      chat = store.getChat(chatId);
+      const alreadyHasSameSource = (chat.provenance ?? []).some(
+        (p) => provenanceKey(p.sourceKind, p.hostNodeId ?? chat.hostNodeId, p.externalId) === primaryKey
+      );
+      if (alreadyHasSameSource) {
+        updatedChats += 1;
+      } else {
+        dedupedAliases += 1;
+      }
+
+      // Execution binding precedence: Paseo linked_live stays primary writer
+      // when a standalone Codex/Claude transcript backfills into the same chat.
+      const keepExistingBinding = chat.executionBinding?.runner === "paseo" && chat.executionState === "linked_live";
+      const role = keepExistingBinding && c.sourceKind !== "paseo" ? "transcript_backfill" : "primary_writer";
+
+      store.linkProvenance(chatId, {
+        sourceKind: c.sourceKind,
+        hostNodeId: c.hostNodeId,
+        externalId: c.externalId,
+        sourcePath: c.sourcePath ?? null,
+        role
+      });
+
+      // Also register all secondary aliases extracted from this source.
+      for (const alias of c.aliases ?? []) {
+        const aKey = provenanceKey(alias.sourceKind, c.hostNodeId, alias.externalId);
+        if (!store.resolveProvenance(alias.sourceKind, c.hostNodeId, alias.externalId)) {
+          store.provenanceMap.set(aKey, chatId);
+        }
+      }
+      store._saveProvenanceMap();
+
+      const patch = {
+        prRefs: c.prRefs ?? [],
+        ...(c.workspace?.branch && !chat.branch ? { branch: c.workspace.branch } : {}),
+        ...(c.model && !chat.model ? { model: c.model } : {})
+      };
+      if (!keepExistingBinding && c.sourceKind === "paseo") {
+        patch.executionState = c.executionState;
+        patch.historyOnlyReason = c.historyOnlyReason;
+        patch.executionBinding = c.executionBinding;
+      }
+      chat = store.updateChat(chatId, patch);
+    } else {
+      // Tier-2 heuristic candidate detection (flag only, never silent destructive merge).
+      const hKey = heuristicKeyFor(c);
+      let possibleDuplicateOf = null;
+      if (hKey && heuristicIndex.has(hKey)) {
+        const prior = heuristicIndex.get(hKey);
+        if (Math.abs((Date.parse(c.createdAt ?? "") || 0) - prior.createdMs) <= 120_000) {
+          possibleDuplicateOf = prior.chatId;
+        }
+      }
+
+      const initialProvenance = [
+        {
+          sourceKind: c.sourceKind,
+          hostNodeId: c.hostNodeId,
+          externalId: c.externalId,
+          sourcePath: c.sourcePath ?? null,
+          role: "primary_writer"
+        }
+      ];
+
+      chat = store.createChat({
+        projectId: project.projectId,
+        workspaceId: workspace?.workspaceId ?? null,
+        hostNodeId: c.hostNodeId,
+        title: c.title,
+        executionState: c.executionState,
+        historyOnlyReason: c.historyOnlyReason,
+        executionBinding: c.executionBinding,
+        provenance: initialProvenance,
+        prRefs: c.prRefs ?? [],
+        branch: c.workspace?.branch ?? null,
+        provider: c.provider,
+        model: c.model,
+        status: c.status,
+        archivedAt: c.archivedAt,
+        createdAt: c.createdAt,
+        updatedAt: c.updatedAt,
+        possibleDuplicateOf
+      });
+
+      // Index all extracted cross-source aliases (e.g. Paseo -> Codex/Claude/Antigravity)
+      // in provenance-map.json so subsequent standalone records collapse into this chatId.
+      for (const alias of c.aliases ?? []) {
+        store.provenanceMap.set(provenanceKey(alias.sourceKind, c.hostNodeId, alias.externalId), chat.chatId);
+      }
+      store._saveProvenanceMap();
+
+      if (hKey && !heuristicIndex.has(hKey)) {
+        heuristicIndex.set(hKey, { chatId: chat.chatId, createdMs: Date.parse(c.createdAt ?? "") || 0 });
+      }
+      newChats += 1;
+    }
+
+    touchedChatIds.add(chat.chatId);
+
+    // Resumable incremental event load via watermark.
+    const wmKey = primaryKey;
+    const prevWm = store.getWatermark(wmKey);
+    const startByteOffset = prevWm?.byteOffset ?? 0;
+
+    const loaded = await c.loadEvents({ startByteOffset });
+    redactedTokens += loaded?.redactedTokens ?? 0;
+
+    for (const ev of loaded?.events ?? []) {
+      const res = await store.appendEvent(chat.chatId, {
+        ...ev,
+        provenanceId: primaryKey
+      }, { dedupe: true });
+      redactedTokens += res.redactedCount ?? 0;
+      if (res.appended) eventsAppended += 1;
+      else if (res.deduped) eventsDeduped += 1;
+    }
+
+    for (const art of loaded?.artifacts ?? []) {
+      store.writeArtifact(chat.chatId, art.name, art.content);
+      artifactsWritten += 1;
+    }
+
+    if (typeof loaded?.nextByteOffset === "number") {
+      store.saveWatermark(wmKey, {
+        hostNodeId: c.hostNodeId,
+        sourceKind: c.sourceKind,
+        externalId: c.externalId,
+        filePath: c.sourcePath ?? null,
+        inode: loaded.inode ?? 0,
+        byteOffset: loaded.nextByteOffset
+      });
+    }
+
+    job.processedCount += 1;
+  }
+
+  const finishedJob = store.saveImportJob({
+    ...job,
+    status: "completed",
+    counts: {
+      newChats,
+      updatedChats,
+      dedupedAliases,
+      eventsAppended,
+      eventsDeduped,
+      artifactsWritten
+    },
+    privacy: {
+      ...scanned.privacy,
+      redactedTokens
+    },
+    chatIds: [...touchedChatIds]
+  });
+
+  return finishedJob;
+}
+
+export function verifyChatResumable({
+  store,
+  chatId,
+  writerLocks = new Set(),
+  codexBinaryAvailable = true,
+  claudeBinaryAvailable = true,
+  isDirectory = (dir) => { try { return Boolean(dir && fs.statSync(dir).isDirectory()); } catch { return false; } }
+} = {}) {
+  const chat = store.getChat(chatId);
+  if (!chat) return null;
+  const workspace = chat.workspaceId ? store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) : null;
+  const cwd = workspace?.cwd ?? null;
+  const runner = chat.executionBinding?.runner ?? chat.provider;
+
+  if (runner === "paseo") {
+    if (chat.archivedAt) {
+      return store.updateChat(chatId, { executionState: "history_only", historyOnlyReason: "paseo_archived" });
+    }
+    return store.updateChat(chatId, { executionState: "linked_live", historyOnlyReason: null });
+  }
+  if (runner === "codex") {
+    const extId = chat.executionBinding?.externalRef;
+    const res = classifyCodexExecutability({
+      cwd,
+      archived: Boolean(chat.archivedAt),
+      writerLocked: writerLocks instanceof Set ? writerLocks.has(extId) : Boolean(writerLocks?.[extId]),
+      originator: chat.metadata?.originator ?? null,
+      source: chat.metadata?.source ?? null,
+      threadSource: chat.metadata?.threadSource ?? null,
+      codexBinaryAvailable,
+      isDirectory
+    });
+    return store.updateChat(chatId, {
+      executionState: res.executionState,
+      historyOnlyReason: res.historyOnlyReason,
+      executionBinding: { ...chat.executionBinding, mode: res.executionState }
+    });
+  }
+  if (runner === "claude") {
+    const res = classifyClaudeExecutability({
+      cwd,
+      conductorHosted: Boolean(chat.metadata?.conductorHosted),
+      claudeBinaryAvailable,
+      isDirectory
+    });
+    return store.updateChat(chatId, {
+      executionState: res.executionState,
+      historyOnlyReason: res.historyOnlyReason,
+      executionBinding: { ...chat.executionBinding, mode: res.executionState }
+    });
+  }
+  return chat;
+}

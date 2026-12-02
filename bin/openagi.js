@@ -615,6 +615,34 @@ ${c(DIM, "Target precedence: --remote > OPENAGI_REMOTE env > saved pairing > loc
 ${c(DIM, "Update exception: `openagi update` targets this device; pass --remote explicitly to update another main.")}`);
 }
 
+async function cmdCoding(positional, flags) {
+  const sub = positional[0];
+  if (sub === "export") {
+    const outDir = positional[1] || flags.out || flags.dir;
+    if (!outDir) {
+      console.error(c(RED, "usage: openagi coding export <outDir> [--no-archived]"));
+      return 1;
+    }
+    const { CodingStore } = await import("../src/coding/store.js");
+    const { exportCodingBundle } = await import("../src/coding/export.js");
+    const store = new CodingStore();
+    try {
+      const res = exportCodingBundle({
+        store,
+        outDir,
+        includeArchived: !flags["no-archived"],
+        redact: true
+      });
+      console.log(c(GREEN, `Exported ${res.manifest.counts.chats} coding chat(s) to ${res.outDir}`));
+      return 0;
+    } finally {
+      await store.close();
+    }
+  }
+  console.error(c(RED, "usage: openagi coding export <outDir>"));
+  return 1;
+}
+
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
   const { flags, positional } = parseArgs(rest);
@@ -639,6 +667,7 @@ async function main() {
       case "computer-server": return await cmdComputerServer(flags);
       case "tick": return await cmdTick(flags);
       case "models": return await cmdModels(flags);
+      case "coding": return await cmdCoding(positional, flags);
       default:
         console.error(c(RED, `unknown command: ${cmd}`));
         printHelp();

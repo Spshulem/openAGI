@@ -1,0 +1,379 @@
+// Clean-room Standalone Codex importer (~/.codex/state_5.sqlite +
+// ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl). Strictly read-only.
+// Enforces OpenAGI single-writer safety rules (codexAppOwned, codexExecBarred,
+// writerLocked, CONDUCTOR_CODEX_ORIGINATOR) when classifying verified_resumable
+// vs history_only. Never opens auth.json or codex-lb.env.
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred, openReadOnlyDb, repoFromRemote } from "../../fleet/contracts.js";
+import { cleanCodexUserText } from "../../fleet/sources/codex.js";
+import { isSecretFile, redactCodingText } from "../redact.js";
+
+const PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/g;
+const ROLLOUT_ID_RE = /rollout-[^-]+-[^-]+-[^-]+-[^-]+-[^-]+-(.+)\.jsonl$/;
+
+function extractSessionIdFromFilename(filename) {
+  const base = path.basename(filename, ".jsonl");
+  const m = ROLLOUT_ID_RE.exec(path.basename(filename));
+  if (m?.[1]) return m[1];
+  const uuidMatch = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(base);
+  if (uuidMatch) return uuidMatch[1];
+  return base;
+}
+
+function walkRolloutFiles(sessionsDir, skippedSecretFiles) {
+  const files = [];
+  const walk = (dir) => {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (isSecretFile(entry.name)) {
+        skippedSecretFiles.push(entry.name);
+        continue;
+      }
+      if (entry.name.endsWith(".jsonl") && entry.name.startsWith("rollout-")) {
+        files.push(full);
+      }
+    }
+  };
+  if (fs.existsSync(sessionsDir)) walk(sessionsDir);
+  return files;
+}
+
+function readStateCatalog(codexHome) {
+  const dbPath = path.join(codexHome, "state_5.sqlite");
+  const byId = new Map();
+  if (!fs.existsSync(dbPath)) return byId;
+  let db = null;
+  try {
+    db = openReadOnlyDb(dbPath);
+    if (!db) return byId;
+    const cols = new Set(db.prepare("PRAGMA table_info(threads)").all().map((c) => c.name));
+    const wanted = [
+      "id", "rollout_path", "updated_at", "updated_at_ms", "source", "model_provider", "cwd", "title", "name",
+      "archived", "git_branch", "git_origin_url", "model", "thread_source", "originator"
+    ].filter((c) => cols.has(c));
+    if (!wanted.includes("id")) return byId;
+    const rows = db.prepare(`SELECT ${wanted.join(", ")} FROM threads`).all();
+    for (const row of rows) {
+      if (row?.id) byId.set(String(row.id), row);
+    }
+  } catch {
+    // Degrade gracefully to rollout JSONL scan.
+  } finally {
+    try { db?.close?.(); } catch { /* ignore */ }
+  }
+  return byId;
+}
+
+function extractTextFromContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      if (typeof part === "string") return part;
+      if (part && typeof part === "object" && typeof part.text === "string") return part.text;
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+}
+
+export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, sessionId } = {}) {
+  const stat = fs.statSync(filePath);
+  const safeOffset = startByteOffset > stat.size ? 0 : startByteOffset;
+  const fd = fs.openSync(filePath, "r");
+  let raw = "";
+  try {
+    const len = stat.size - safeOffset;
+    if (len > 0) {
+      const buf = Buffer.allocUnsafe(len);
+      fs.readSync(fd, buf, 0, len, safeOffset);
+      raw = buf.toString("utf8");
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  const events = [];
+  const prRefs = [];
+  const meta = { cwd: null, branch: null, repoSlug: null, model: null, originator: null, source: null, firstUserPrompt: null };
+  let redactedTokens = 0;
+
+  const lines = raw.split("\n");
+  let lineOffset = safeOffset;
+  let lineIdx = 0;
+  for (const line of lines) {
+    lineIdx += 1;
+    const byteLen = Buffer.byteLength(line, "utf8") + 1;
+    const curOffset = lineOffset;
+    lineOffset += byteLen;
+    if (!line.trim()) continue;
+    let obj;
+    try { obj = JSON.parse(line); } catch { continue; }
+
+    const ts = obj.timestamp ?? obj.ts ?? new Date(stat.mtimeMs).toISOString();
+    const payload = obj.payload ?? obj;
+
+    if (obj.type === "session_meta" && payload && typeof payload === "object") {
+      if (payload.cwd) meta.cwd ??= String(payload.cwd);
+      if (payload.git?.branch) meta.branch ??= String(payload.git.branch);
+      if (payload.git?.repository_url) meta.repoSlug ??= repoFromRemote(payload.git.repository_url);
+      if (payload.originator) meta.originator ??= String(payload.originator);
+      if (payload.source) meta.source ??= String(payload.source);
+      if (payload.model) meta.model ??= String(payload.model);
+      continue;
+    }
+    if (obj.type === "turn_context" && payload && typeof payload === "object") {
+      if (payload.cwd) meta.cwd ??= String(payload.cwd);
+      if (payload.model) meta.model = String(payload.model);
+      continue;
+    }
+
+    // Response items (messages & tool calls)
+    if (obj.type === "response_item" || obj.type === "message" || payload?.type === "message") {
+      const roleRaw = payload.role ?? obj.role;
+      if (roleRaw === "user" || roleRaw === "assistant") {
+        let text = extractTextFromContent(payload.content ?? payload.text ?? "");
+        if (roleRaw === "user") text = cleanCodexUserText(text);
+        if (!text) continue;
+        for (const m of text.matchAll(PR_URL_RE)) {
+          const ref = `${m[1]}#${m[2]}`;
+          if (!prRefs.includes(ref)) prRefs.push(ref);
+        }
+        const red = redactCodingText(text);
+        redactedTokens += red.redactedCount;
+        if (roleRaw === "user" && !meta.firstUserPrompt) meta.firstUserPrompt = red.text;
+        events.push({
+          type: "message",
+          role: roleRaw,
+          text: red.text,
+          executedBy: "linked:codex-cli",
+          sourceEventKey: `codex:${sessionId}:${curOffset}:${lineIdx}`,
+          ts
+        });
+      } else if (payload?.type === "function_call" || payload?.type === "custom_tool_call") {
+        const name = String(payload.name ?? "tool");
+        const argText = typeof payload.arguments === "string" ? payload.arguments : JSON.stringify(payload.arguments ?? {});
+        for (const m of argText.matchAll(PR_URL_RE)) {
+          const ref = `${m[1]}#${m[2]}`;
+          if (!prRefs.includes(ref)) prRefs.push(ref);
+        }
+        const red = redactCodingText(argText.slice(0, 2000));
+        redactedTokens += red.redactedCount;
+        events.push({
+          type: "tool_call",
+          role: "assistant",
+          text: `Tool: ${name}`,
+          toolCalls: [{ name, argumentsPreview: red.text }],
+          executedBy: "linked:codex-cli",
+          sourceEventKey: `codex:${sessionId}:${curOffset}:${lineIdx}`,
+          ts
+        });
+      }
+      continue;
+    }
+
+    if (obj.type === "event_msg" && payload && typeof payload === "object") {
+      if (payload.type === "user_message" && typeof payload.message === "string") {
+        const cleaned = cleanCodexUserText(payload.message);
+        if (!cleaned) continue;
+        const red = redactCodingText(cleaned);
+        redactedTokens += red.redactedCount;
+        if (!meta.firstUserPrompt) meta.firstUserPrompt = red.text;
+        events.push({
+          type: "message",
+          role: "user",
+          text: red.text,
+          executedBy: "linked:codex-cli",
+          sourceEventKey: `codex:${sessionId}:${curOffset}:${lineIdx}`,
+          ts
+        });
+      } else if (payload.type === "agent_message" && typeof payload.message === "string") {
+        const red = redactCodingText(payload.message);
+        redactedTokens += red.redactedCount;
+        events.push({
+          type: "message",
+          role: "assistant",
+          text: red.text,
+          executedBy: "linked:codex-cli",
+          sourceEventKey: `codex:${sessionId}:${curOffset}:${lineIdx}`,
+          ts
+        });
+      }
+    }
+  }
+
+  return {
+    events,
+    prRefs,
+    meta,
+    redactedTokens,
+    nextByteOffset: stat.size,
+    inode: Number(stat.ino) || 0,
+    mtimeMs: stat.mtimeMs
+  };
+}
+
+export function classifyCodexExecutability({
+  cwd,
+  archived = false,
+  writerLocked = false,
+  originator = null,
+  source = null,
+  threadSource = null,
+  codexBinaryAvailable = true,
+  isDirectory = (dir) => { try { return Boolean(dir && fs.statSync(dir).isDirectory()); } catch { return false; } }
+} = {}) {
+  if (archived) return { executionState: "history_only", historyOnlyReason: "archived" };
+  if (writerLocked) return { executionState: "history_only", historyOnlyReason: "writer_locked" };
+  const threadShape = {
+    kind: "codex",
+    meta: { originator, source, threadSource }
+  };
+  if (originator === CONDUCTOR_CODEX_ORIGINATOR) {
+    return { executionState: "history_only", historyOnlyReason: "conductor_owned" };
+  }
+  if (codexAppOwned(threadShape)) {
+    return { executionState: "history_only", historyOnlyReason: "codex_app_owned" };
+  }
+  if (codexExecBarred(threadShape)) {
+    return { executionState: "history_only", historyOnlyReason: "codex_cli_ownership_unverified" };
+  }
+  if (!isDirectory(cwd)) {
+    return { executionState: "history_only", historyOnlyReason: "cwd_missing_on_host" };
+  }
+  if (!codexBinaryAvailable) {
+    return { executionState: "history_only", historyOnlyReason: "codex_binary_missing" };
+  }
+  return { executionState: "verified_resumable", historyOnlyReason: null };
+}
+
+export async function scanCodexSource({
+  codexHome = path.join(os.homedir(), ".codex"),
+  hostNodeId = "local",
+  includeArchived = true,
+  sinceMs = 0,
+  writerLocks = new Set(),
+  codexBinaryAvailable = true,
+  isDirectory = undefined
+} = {}) {
+  const skippedSecretFiles = [];
+  let redactedTokens = 0;
+
+  if (!codexHome || !fs.existsSync(codexHome)) {
+    return { sourceKind: "codex", available: false, candidates: [], skippedSecretFiles, droppedFields: [], redactedTokens: 0 };
+  }
+
+  try {
+    for (const entry of fs.readdirSync(codexHome, { withFileTypes: true })) {
+      if (entry.isFile() && isSecretFile(entry.name)) {
+        skippedSecretFiles.push(entry.name);
+      }
+    }
+  } catch { /* ignore */ }
+
+  const catalogById = readStateCatalog(codexHome);
+  const rolloutFiles = walkRolloutFiles(path.join(codexHome, "sessions"), skippedSecretFiles);
+  const byId = new Map();
+
+  for (const filePath of rolloutFiles) {
+    const id = extractSessionIdFromFilename(filePath);
+    byId.set(id, { id, rolloutPath: filePath, row: catalogById.get(id) ?? null });
+  }
+  for (const [id, row] of catalogById.entries()) {
+    if (!byId.has(id)) {
+      byId.set(id, { id, rolloutPath: row.rollout_path && fs.existsSync(row.rollout_path) ? row.rollout_path : null, row });
+    }
+  }
+
+  const candidates = [];
+  for (const { id, rolloutPath, row } of byId.values()) {
+    const stat = rolloutPath ? (() => { try { return fs.statSync(rolloutPath); } catch { return null; } })() : null;
+    const updatedMs = Number(row?.updated_at_ms) || (row?.updated_at ? Date.parse(row.updated_at) : 0) || stat?.mtimeMs || 0;
+    if (sinceMs > 0 && updatedMs > 0 && updatedMs < sinceMs) continue;
+    const archived = Boolean(row?.archived);
+    if (!includeArchived && archived) continue;
+
+    // Peek metadata from rollout if not present in SQLite catalog.
+    const peek = rolloutPath ? parseCodexRolloutChunk(rolloutPath, { startByteOffset: 0, sessionId: id }) : null;
+    const cwd = row?.cwd ?? peek?.meta?.cwd ?? null;
+    const branch = row?.git_branch ?? peek?.meta?.branch ?? null;
+    const repoSlug = (row?.git_origin_url ? repoFromRemote(row.git_origin_url) : null) ?? peek?.meta?.repoSlug ?? null;
+    const originator = row?.originator ?? peek?.meta?.originator ?? null;
+    const source = row?.source ?? peek?.meta?.source ?? null;
+    const threadSource = row?.thread_source ?? null;
+    const model = row?.model ?? peek?.meta?.model ?? null;
+
+    const rawTitle = row?.title ?? row?.name ?? peek?.meta?.firstUserPrompt ?? `Codex ${id.slice(0, 8)}`;
+    const titleRed = redactCodingText(rawTitle);
+    redactedTokens += titleRed.redactedCount;
+
+    const writerLocked = writerLocks instanceof Set ? writerLocks.has(id) : Boolean(writerLocks?.[id]);
+    const classification = classifyCodexExecutability({
+      cwd,
+      archived,
+      writerLocked,
+      originator,
+      source,
+      threadSource,
+      codexBinaryAvailable,
+      ...(isDirectory ? { isDirectory } : {})
+    });
+
+    const projectName = repoSlug ? repoSlug.split("/").pop() : (cwd ? path.basename(cwd) : "General");
+    const updatedAt = updatedMs > 0 ? new Date(updatedMs).toISOString() : new Date().toISOString();
+
+    candidates.push({
+      sourceKind: "codex",
+      hostNodeId,
+      externalId: id,
+      sourcePath: rolloutPath,
+      aliases: [{ sourceKind: "codex", externalId: id }],
+      title: titleRed.text.slice(0, 160),
+      firstUserPrompt: peek?.meta?.firstUserPrompt ?? null,
+      project: { name: projectName, repoSlug, rootPath: cwd },
+      workspace: { cwd, branch, kind: "local_checkout" },
+      provider: "codex",
+      model,
+      status: archived ? "archived" : "idle",
+      archivedAt: archived ? updatedAt : null,
+      executionState: classification.executionState,
+      historyOnlyReason: classification.historyOnlyReason,
+      executionBinding: {
+        mode: classification.executionState,
+        runner: "codex",
+        hostNodeId,
+        externalRef: id
+      },
+      prRefs: peek?.prRefs ?? [],
+      createdAt: stat?.birthtimeMs ? new Date(stat.birthtimeMs).toISOString() : updatedAt,
+      updatedAt,
+      estimatedBytes: stat?.size ?? 0,
+      loadEvents: async ({ startByteOffset = 0 } = {}) => {
+        if (!rolloutPath || !fs.existsSync(rolloutPath)) {
+          return { events: [], redactedTokens: 0, nextByteOffset: startByteOffset, inode: 0 };
+        }
+        return parseCodexRolloutChunk(rolloutPath, { startByteOffset, sessionId: id });
+      }
+    });
+  }
+
+  return {
+    sourceKind: "codex",
+    available: true,
+    candidates,
+    skippedSecretFiles,
+    droppedFields: [],
+    redactedTokens
+  };
+}
