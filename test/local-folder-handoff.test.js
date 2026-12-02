@@ -515,3 +515,30 @@ test("two handoffs of the same folder each keep their own packed copy until they
   assert.ok(Buffer.from(chunk.data, "base64").length > 0);
   await assert.rejects(mbp.invoke("read", { archiveId: a.archiveId, offset: 0 }), /gone/);
 });
+
+// Codex (#431): a folder or file whose name is valid on disk but longer
+// than the handoff store allows (160 with ".tar") must not be approved and
+// then fail; its upload name is checked and shortened at inspect.
+test("a long folder or file name gets an upload name the handoff store accepts, shown before approval", async (t) => {
+  const { cleanHandoffFileName } = await import("../src/fleet/handoff-blobs.js");
+  const home = tmp(t, "handoff-longname-");
+  const longFolder = "F".repeat(200);
+  const longFile = `${"n".repeat(200)}.md`;
+  fs.mkdirSync(path.join(home, "Downloads", longFolder), { recursive: true });
+  fs.writeFileSync(path.join(home, "Downloads", longFolder, "a.txt"), "synthetic\n");
+  fs.writeFileSync(path.join(home, "Downloads", longFile), "synthetic\n");
+  const cap = createLocalFilesCapability({ home, env: {}, outboxDir: tmp(t, "longname-outbox-") });
+  for (const [rel, kind] of [[`~/Downloads/${longFolder}`, "folder"], [`~/Downloads/${longFile}`, "file"]]) {
+    const info = await cap.invoke("inspect", { path: rel });
+    assert.ok(info.uploadName.length <= 160, `${kind}: fits`);
+    assert.doesNotThrow(() => cleanHandoffFileName(info.uploadName));
+    assert.ok(info.uploadName.endsWith(kind === "folder" ? ".tar" : ".md"), `${kind}: keeps its type`);
+    const packed = await cap.invoke("pack", { path: rel, expect: { files: info.files, bytes: info.bytes, fingerprint: info.fingerprint } });
+    assert.equal(packed.name, info.uploadName, `${kind}: uploaded under the name inspected`);
+    await cap.invoke("discard", { archiveId: packed.archiveId });
+  }
+  // A short name is untouched.
+  fs.mkdirSync(path.join(home, "Downloads", "Pull"));
+  fs.writeFileSync(path.join(home, "Downloads", "Pull", "x.md"), "synthetic\n");
+  assert.equal((await cap.invoke("inspect", { path: "~/Downloads/Pull" })).uploadName, "Pull.tar");
+});

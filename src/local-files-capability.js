@@ -23,7 +23,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { MAX_HANDOFF_FILE_BYTES } from "./fleet/handoff-blobs.js";
+import { MAX_HANDOFF_FILE_BYTES, cleanHandoffFileName } from "./fleet/handoff-blobs.js";
 
 export const LOCAL_FILES_CAPABILITY = "local-files";
 // What the fleet computer accepts as one handed-off file. The archive a
@@ -204,6 +204,24 @@ export function writeTar(out, prefix, entries) {
   return { sha256: hash.digest("hex"), size, records };
 }
 
+// The name the archive is uploaded under: the folder's name plus ".tar",
+// or the file's own name, within the handoff store's rules (1-160
+// characters, no control characters or path, no leading dot). A longer
+// name keeps its start and extension and gets a short hash of the full
+// name, so the owner approves a handoff that can actually finish, under
+// the name it will have.
+export function handoffUploadName(kind, name) {
+  const suffix = kind === "file" ? "" : ".tar";
+  let base = String(name ?? "").normalize("NFC").replace(/[\x00-\x1f\x7f/\\]/g, "_").replace(/^\.+/, "").trim() || "handoff";
+  if ((base + suffix).length > 160) {
+    const tag = "-" + crypto.createHash("sha256").update(String(name ?? "")).digest("hex").slice(0, 8);
+    const ext = kind === "file" ? path.extname(base).slice(0, 16) : "";
+    const stem = ext ? base.slice(0, -ext.length) : base;
+    base = stem.slice(0, 160 - suffix.length - ext.length - tag.length) + tag + ext;
+  }
+  return cleanHandoffFileName(base + suffix);
+}
+
 function tooLarge(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB packed is more than the ${Math.round(LOCAL_FILES_MAX_BYTES / 1024 / 1024)} MB one handoff carries; hand off a smaller folder.`;
 }
@@ -241,7 +259,9 @@ export function createLocalFilesCapability({ env = process.env, home = os.homedi
         const archiveBytes = walk.kind === "file" ? walk.bytes : tarArchiveSize(walk.name, walk.files);
         if (archiveBytes > LOCAL_FILES_MAX_BYTES) throw new Error(tooLarge(archiveBytes));
         const fingerprint = handoffFingerprint(walk.kind, walk.name, contentRecords(walk.files));
-        return { kind: walk.kind, name: walk.name, path: real.replace(home, "~"), files: walk.files.length, bytes: walk.bytes, archiveBytes, fingerprint, skipped: walk.skipped };
+        // Checked here, before any approval: an approved handoff must be able to finish.
+        const uploadName = handoffUploadName(walk.kind, walk.name);
+        return { kind: walk.kind, name: walk.name, uploadName, path: real.replace(home, "~"), files: walk.files.length, bytes: walk.bytes, archiveBytes, fingerprint, skipped: walk.skipped };
       }
       if (operation === "pack") {
         const { real } = resolveSharedPath(payload.path, { roots: shared(), home });
@@ -273,11 +293,11 @@ export function createLocalFilesCapability({ env = process.env, home = os.homedi
             sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
             size = bytes.length;
             records = [{ rel: walk.files[0].rel, size, sha256 }];
-            name = walk.name;
+            name = handoffUploadName("file", walk.name);
             mimeType = "application/octet-stream";
           } else {
             ({ sha256, size, records } = writeTar(tmp, walk.name, walk.files));
-            name = `${walk.name}.tar`;
+            name = handoffUploadName("folder", walk.name);
             mimeType = "application/x-tar";
           }
           if (handoffFingerprint(walk.kind, walk.name, records) !== expect.fingerprint) {
