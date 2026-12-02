@@ -2143,8 +2143,31 @@ export class FleetSupervisor {
       respondSuggestion: (id, choice, options) => this.respondSuggestion(id, choice, options),
       // Behind an OPENAGI_FLEET_NODE main no coding node is reachable from here: ask instead.
       canAutoFix: () => Boolean(this.selfFixHub.nodeId && this.runtime?.nodeCapabilities?.dispatch),
-      models: this.deps.diagnoseModels ?? createDiagnoseModels({ config: this.config, run: this.deps.runCommand, now: () => this.now() }) });
+      models: this.meteredDiagnoseModels(this.deps.diagnoseModels ?? createDiagnoseModels({ config: this.config, run: this.deps.runCommand, now: () => this.now() })) });
     return this._suggestionManager;
+  }
+
+  // The diagnosis models (explain, duplicate) as Supervisor model spend:
+  // every request metered, a failed one too; none while OpenAGI's budget
+  // is spent (the request is refused before it goes out).
+  meteredDiagnoseModels(models) {
+    const labels = { explain: "gpt-6.1-sol", duplicate: "gpt-6-luna" };
+    const wrap = (name, fn) => (typeof fn !== "function" ? fn : async (...args) => {
+      const stage = `diagnose:${name}`;
+      if (this.modelBudgetPause()) {
+        this.usage.model(stage, { skipped: "budget" });
+        throw new Error("OpenAGI's model budget is spent; diagnosis waits until it resets.");
+      }
+      let ok = false;
+      try {
+        const result = await fn(...args);
+        ok = true;
+        return result;
+      } finally {
+        this.usage.model(stage, { calls: 1, items: 1, ok, model: labels[name] ?? null });
+      }
+    });
+    return { ...models, explain: wrap("explain", models?.explain), duplicate: wrap("duplicate", models?.duplicate) };
   }
 
   async respondSuggestion(id, choice, options) {
@@ -2167,7 +2190,12 @@ export class FleetSupervisor {
       this.store.saveDiagnosis({ hourlyAt: new Date(now).toISOString(), cheap: report });
       this.store.rotateActions();
     }
-    if (due.daily) {
+    // The daily pass calls models: while OpenAGI's budget is spent it is not
+    // marked done, so it runs once the budget resets.
+    if (due.daily && this.modelBudgetPause()) {
+      this.usage.model("diagnose:explain", { skipped: "budget" });
+      if (due.hourly && this.forceMode !== "observe") await this.suggestionManager.refresh();
+    } else if (due.daily) {
       // Mark before the call: model outages never turn into a call every tick.
       this.store.saveDiagnosis({ dailyDay: localDay(now) });
       const report = await this.diagnose({ window: "7d", completeDay: true });
@@ -6374,7 +6402,7 @@ export class FleetSupervisor {
     }
   }
 
-  noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes = [], offlineHosts = null, probes = {}, at }) {
+  noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes = [], offlineHosts = null, readHosts = null, probes = {}, at }) {
     const health = this.sourceHealth;
     const asked = [
       ...(paseoOnly ? [] : ["codex", "claude", "conductor", "antigravity"]),
@@ -6425,11 +6453,18 @@ export class FleetSupervisor {
       const name = host?.label && host.label !== id ? `${host.label} (${id})` : id;
       health.offline(`paseo-host:${id}`, { detail: `${name}: ${host?.status ? `host status ${host.status}` : "not reachable from this computer"}`, nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
     }
-    // A host that answered again (or was removed) leaves the list; the
-    // Paseo source itself failing says nothing about one host.
+    // A host this scan read keeps its last good check, so once it goes
+    // offline its row says how old its chats are. A host neither read nor
+    // offline is no longer configured and leaves the list. The Paseo source
+    // itself failing says nothing about one host.
     if (!sourceErrors.paseo) {
-      const offlineKeys = new Set([...offline.keys()].map((id) => `paseo-host:${id}`));
-      for (const key of health.keys()) if (key.startsWith("paseo-host:") && !offlineKeys.has(key)) health.forget(key);
+      const read = Array.isArray(readHosts) ? readHosts : [];
+      for (const host of read) {
+        if (!host?.serverId || offline.has(host.serverId)) continue;
+        health.ok(`paseo-host:${host.serverId}`, { at, detail: host.label && host.label !== host.serverId ? `${host.label} (${host.serverId})` : host.serverId });
+      }
+      const known = new Set([...offline.keys(), ...read.map((host) => host?.serverId).filter(Boolean)].map((id) => `paseo-host:${id}`));
+      for (const key of health.keys()) if (key.startsWith("paseo-host:") && !known.has(key)) health.forget(key);
     }
     this.noteModelHealth();
   }
@@ -6482,7 +6517,7 @@ export class FleetSupervisor {
     const isUnknownPrefixKey = (key) => unknownPrefixes.some((prefix) => String(key ?? "").startsWith(prefix));
     // Each source's freshness, on its own: one that failed or paused never
     // holds the others back (freshness.js).
-    try { this.noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes, offlineHosts: paseoThreads?.offlineHosts ?? null, probes: { bb3, lb }, at: started }); } catch { /* never breaks a scan */ }
+    try { this.noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes, offlineHosts: paseoThreads?.offlineHosts ?? null, readHosts: paseoThreads?.readHosts ?? null, probes: { bb3, lb }, at: started }); } catch { /* never breaks a scan */ }
     const threads = linkUiHosts(mergeThreads({ codex: codexThreads ?? [], claude: claudeThreads ?? [], conductor: conductorThreads ?? [], antigravity: antigravityThreads ?? [], paseo: paseoThreads ?? [] }));
     const threadFacts = new Map(threads.map((thread) => [thread.key, discoveredFacts(thread)]));
     if (config.paseo?.enabled && config.paseo.only) for (const t of threads) if (t.kind !== "paseo") t.excluded = "paseo-migrated";

@@ -22,6 +22,7 @@ import { FleetStore } from "../src/fleet/store.js";
 import { createHubProactiveGuard } from "../src/fleet/proactive-gate.js";
 import { OwnerPrecedentStore } from "../src/fleet/precedent-memory.js";
 import { ActiveWorkManager } from "../src/fleet/active-work.js";
+import { localDay } from "../src/fleet/diagnose.js";
 
 const MIN = 60_000;
 const NOW = Date.parse("2026-09-26T12:00:00.000Z");
@@ -381,7 +382,12 @@ test("supervisor marks an offline Paseo host and forgets it once it answers agai
   assert.equal(host.reason, FRESHNESS_REASONS.HOST_OFFLINE);
   assert.match(host.detail, /mac-mini/);
   assert.equal(fresh.sources.find((s) => s.id === "paseo").status, "live", "the local Paseo source stays live");
-  supervisor.noteSourceHealth({ paseoOnly: false, storageOn: false, sourceErrors: {}, unknownPrefixes: [], at: NOW + MIN });
+  // It answers again: live, with its own last good check.
+  supervisor.noteSourceHealth({ paseoOnly: false, storageOn: false, sourceErrors: {}, unknownPrefixes: [], readHosts: [{ serverId: "srv_b", label: "mac-mini" }], at: NOW + MIN });
+  fresh = supervisor.getState().freshness;
+  assert.equal(fresh.sources.find((s) => s.id === "paseo-host:srv_b")?.status, "live");
+  // No longer configured (neither read nor offline): it leaves the list.
+  supervisor.noteSourceHealth({ paseoOnly: false, storageOn: false, sourceErrors: {}, unknownPrefixes: [], readHosts: [], at: NOW + 2 * MIN });
   fresh = supervisor.getState().freshness;
   assert.equal(fresh.sources.some((s) => s.id === "paseo-host:srv_b"), false);
 });
@@ -795,7 +801,9 @@ test("a proactive review whose provider answers with no valid verdict is still m
 
 test("a scan's usage includes the model calls of its proactive digest and follow-through", async (t) => {
   let now = NOW;
-  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => now });
+  // Diagnosis is not due (it has its own metered models, tested apart).
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => now, deps: { diagnoseModels: { explain: async () => { throw new Error("not used"); }, duplicate: async () => false } } });
+  supervisor.store.saveDiagnosis({ dailyDay: localDay(NOW), hourlyAt: new Date(NOW).toISOString() });
   let digests = 0;
   // The digest runs after the snapshot is first saved; its review is spend of this scan.
   supervisor.maybePostProactiveSupervisorDigest = async () => {
@@ -1083,4 +1091,49 @@ test("a spent model budget stops every other Supervisor model stage; determinist
   const answered = await precedents.evaluateCandidate(flakyCi, { env: { OPENAI_API_KEY: "sk-test" }, fetchImpl, modelPaused: false });
   assert.ok(requests >= 1, "budget back: Decisions is asked");
   assert.equal(answered.matched, true);
+});
+
+test("a Paseo host that goes offline keeps its last good check, so its banner line says how old its chats are", async (t) => {
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW });
+  supervisor.config.paseo = { enabled: true };
+  const base = { paseoOnly: false, storageOn: false, sourceErrors: {} };
+  supervisor.noteSourceHealth({ ...base, unknownPrefixes: [], readHosts: [{ serverId: "srv_b", label: "mac-mini" }], at: NOW });
+  supervisor.noteSourceHealth({ ...base, unknownPrefixes: ["paseo:srv_b."], offlineHosts: [{ serverId: "srv_b", label: "mac-mini", status: "offline" }], readHosts: [], at: NOW + 5 * MIN });
+  const fresh = supervisor.getState().freshness;
+  const host = fresh.sources.find((s) => s.id === "paseo-host:srv_b");
+  assert.equal(host.status, "offline");
+  assert.equal(host.lastSuccessAt, new Date(NOW).toISOString(), "its last successful read");
+  const line = fresh.banner.lines.find((l) => /Paseo host/.test(l));
+  assert.match(line, /last good check 12:00 UTC/);
+  assert.doesNotMatch(line, /no successful check yet/);
+});
+
+test("diagnosis model requests are metered, failed ones too, and wait while the budget is spent", async (t) => {
+  let exceeded = false;
+  let explained = 0;
+  const diagnoseModels = {
+    explain: async () => { explained += 1; if (explained === 2) throw new Error("model timed out"); return { ok: true }; },
+    duplicate: async () => false
+  };
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW, deps: { diagnoseModels, modelBudget: () => ({ exceeded }) } });
+  const models = supervisor.suggestionManager.models;
+  await models.explain({});
+  await assert.rejects(models.explain({}), /timed out/);
+  await models.duplicate({});
+  let day = supervisor.usage.summary().today.models;
+  assert.equal(day["diagnose:explain"].calls, 2);
+  assert.equal(day["diagnose:explain"].failed, 1);
+  assert.equal(day["diagnose:explain"].models["gpt-6.1-sol"], 2);
+  assert.equal(day["diagnose:duplicate"].calls, 1);
+  exceeded = true;
+  await assert.rejects(models.explain({}), /budget is spent/);
+  assert.equal(explained, 2, "no request while the budget is spent");
+  day = supervisor.usage.summary().today.models;
+  assert.equal(day["diagnose:explain"].skipped.budget, 1);
+  // The daily pass is not marked done while paused, so it runs after the reset.
+  const before = supervisor.store.state.diagnosis?.dailyDay ?? null;
+  supervisor.store.saveDiagnosis({ dailyDay: null, hourlyAt: new Date(NOW).toISOString() });
+  await supervisor.diagnoseTick();
+  assert.equal(supervisor.store.state.diagnosis?.dailyDay ?? null, null, "daily pass left for after the reset");
+  void before;
 });

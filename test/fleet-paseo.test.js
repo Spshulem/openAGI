@@ -60,6 +60,14 @@ test("registered hosts preserve distinct same-ID chats; unavailable hosts fail c
   const survived = await flakySource({ paseo: { enabled: true } });
   assert.deepEqual(survived.map(t => t.key), ["paseo:local.local-chat"]);
   assert.deepEqual(survived.unknownThreadPrefixes, ["paseo:remote."]);
+  // Freshness: the remote host is offline and not counted as read; the local daemon is the source itself.
+  assert.deepEqual(survived.offlineHosts.map((h) => h.serverId), ["remote"]);
+  assert.deepEqual(survived.readHosts, []);
+  remoteFail = false;
+  const recovered = await flakySource({ paseo: { enabled: true } });
+  assert.deepEqual(recovered.readHosts.map((h) => h.serverId), ["remote"], "a host read this scan keeps its own last good check");
+  assert.equal(recovered.offlineHosts, undefined);
+  remoteFail = true;
 
   const fs = await import("node:fs");
   const os = await import("node:os");
