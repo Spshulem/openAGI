@@ -1,0 +1,84 @@
+{
+  "thread": "supervisor",
+  "messages": [
+    {
+      "id": "msg_3c947f1a10ea4a6f",
+      "role": "user",
+      "text": "What is this decision about?",
+      "at": "2026-12-02T09:35:27.071Z",
+      "sourceNodeId": "mobile:qa-227496b9",
+      "sourceName": "QA iPhone",
+      "requestId": "ios-05673e99-e49c-41ba-86bf-8678f0a66119"
+    },
+    {
+      "id": "msg_427a6ab4945f451a",
+      "role": "assistant",
+      "text": "QA reply 1. About “Rename the QA staging bucket to qa-assets?” (fq-qa-bucket). Unblocks the QA asset upload. Read-only fixture: answering does nothing. Earlier turns I can see: 0.",
+      "at": "2026-12-02T09:35:31.966Z",
+      "sourceNodeId": null,
+      "sourceName": null,
+      "requestId": "ios-05673e99-e49c-41ba-86bf-8678f0a66119"
+    },
+    {
+      "id": "msg_25f831c7fa1545b8",
+      "role": "user",
+      "text": "What does that unblock?",
+      "at": "2026-12-02T09:35:40.747Z",
+      "sourceNodeId": "mobile:qa-227496b9",
+      "sourceName": "QA iPhone",
+      "requestId": "ios-0f61a867-b40b-4c66-9c3a-bb2969658e6f"
+    },
+    {
+      "id": "msg_30c6ec6876c8421b",
+      "role": "assistant",
+      "text": "QA reply 2. About “Rename the QA staging bucket to qa-assets?” (fq-qa-bucket). Unblocks the QA asset upload. Read-only fixture: answering does nothing. Earlier turns I can see: 2.",
+      "at": "2026-12-02T09:35:41.782Z",
+      "sourceNodeId": null,
+      "sourceName": null,
+      "requestId": "ios-0f61a867-b40b-4c66-9c3a-bb2969658e6f"
+    },
+    {
+      "id": "msg_040fc835c3154b21",
+      "role": "user",
+      "text": "Is that still blocked?",
+      "at": "2026-12-02T09:36:30.691Z",
+      "sourceNodeId": "mobile:qa-227496b9",
+      "sourceName": "QA iPhone",
+      "requestId": "ios-1350440a-ae6b-41af-9db3-de57ca4be56b"
+    },
+    {
+      "id": "msg_eef012779b004249",
+      "role": "assistant",
+      "text": "QA reply 3. About “Rename the QA staging bucket to qa-assets?” (fq-qa-bucket). Unblocks the QA asset upload. Read-only fixture: answering does nothing. Earlier turns I can see: 4.",
+      "at": "2026-12-02T09:36:30.846Z",
+      "sourceNodeId": null,
+      "sourceName": null,
+      "requestId": "ios-1350440a-ae6b-41af-9db3-de57ca4be56b"
+    },
+    {
+      "id": "msg_0612d3435d0e4ad0",
+      "role": "user",
+      "text": "And what does this one unblock?",
+      "at": "2026-12-02T09:36:45.231Z",
+      "sourceNodeId": "mobile:qa-227496b9",
+      "sourceName": "QA iPhone",
+      "requestId": "ios-9d07136d-ff30-4d81-81cf-a80e71a8f3b0"
+    },
+    {
+      "id": "msg_56e958abb740420f",
+      "role": "assistant",
+      "text": "QA reply 4. About “Pin the QA docs build to Node 22?” (fq-qa-docs). Unblocks the QA docs deploy. Read-only fixture: answering does nothing. Earlier turns I can see: 6.",
+      "at": "2026-12-02T09:36:45.480Z",
+      "sourceNodeId": null,
+      "sourceName": null,
+      "requestId": "ios-9d07136d-ff30-4d81-81cf-a80e71a8f3b0"
+    }
+  ],
+  "nextBefore": null,
+  "inFlight": [],
+  "queue": {
+    "revision": 12,
+    "items": [],
+    "ended": []
+  }
+}
