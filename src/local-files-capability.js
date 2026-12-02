@@ -56,7 +56,7 @@ export function resolveSharedPath(rawPath, { roots, home = os.homedir() }) {
   try { real = fs.realpathSync(expanded); } catch { throw new Error(`Nothing at ${raw.slice(0, 200)} on this computer.`); }
   const inside = realRoots(roots).find((root) => real === root || real.startsWith(root + path.sep));
   if (!inside) {
-    throw new Error(`${raw.slice(0, 200)} is outside the folders this computer shares (${roots.map((r) => r.replace(home, "~")).join(", ") || "none"}).`);
+    throw new Error(`${raw.slice(0, 200)} is outside the folders this computer shares (${roots.map((r) => homeRelative(r, home)).join(", ") || "none"}).`);
   }
   if (real === inside) throw new Error("Pick a folder or file inside the shared folder, not the shared folder itself.");
   const rel = path.relative(inside, real);
@@ -222,6 +222,17 @@ export function handoffUploadName(kind, name) {
   return cleanHandoffFileName(base + suffix);
 }
 
+// "~/Downloads/Pull" for a path inside the home folder only; any other path
+// (a shared root beside it, like /home/owner-shared) stays absolute, so it
+// resolves to the same place when it comes back for pack.
+export function homeRelative(absolute, home) {
+  const value = String(absolute ?? "");
+  const base = String(home ?? "").replace(/[\\/]+$/, "");
+  if (!base) return value;
+  if (value === base) return "~";
+  return value.startsWith(base + path.sep) ? `~${value.slice(base.length)}` : value;
+}
+
 function tooLarge(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB packed is more than the ${Math.round(LOCAL_FILES_MAX_BYTES / 1024 / 1024)} MB one handoff carries; hand off a smaller folder.`;
 }
@@ -249,7 +260,7 @@ export function createLocalFilesCapability({ env = process.env, home = os.homedi
         id: LOCAL_FILES_CAPABILITY,
         ready: list.length > 0,
         operations: ["inspect", "pack", "read", "discard"],
-        detail: list.length ? `Hands off owner-approved files under ${list.map((r) => r.replace(home, "~")).join(", ")}` : "File handoff is off on this computer"
+        detail: list.length ? `Hands off owner-approved files under ${list.map((r) => homeRelative(r, home)).join(", ")}` : "File handoff is off on this computer"
       } };
     },
     async invoke(operation, payload = {}) {
@@ -261,7 +272,7 @@ export function createLocalFilesCapability({ env = process.env, home = os.homedi
         const fingerprint = handoffFingerprint(walk.kind, walk.name, contentRecords(walk.files));
         // Checked here, before any approval: an approved handoff must be able to finish.
         const uploadName = handoffUploadName(walk.kind, walk.name);
-        return { kind: walk.kind, name: walk.name, uploadName, path: real.replace(home, "~"), files: walk.files.length, bytes: walk.bytes, archiveBytes, fingerprint, skipped: walk.skipped };
+        return { kind: walk.kind, name: walk.name, uploadName, path: homeRelative(real, home), files: walk.files.length, bytes: walk.bytes, archiveBytes, fingerprint, skipped: walk.skipped };
       }
       if (operation === "pack") {
         const { real } = resolveSharedPath(payload.path, { roots: shared(), home });

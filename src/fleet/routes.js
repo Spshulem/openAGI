@@ -1061,7 +1061,10 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
           ...(typeof body?.queue === "boolean" ? { queue: body.queue } : {}),
           ...(images?.length ? { images } : {}),
           ...(files?.length ? { files } : {}),
-          ...(idempotencyKey ? { idempotencyKey } : {})
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          // Pinned to this chat (a local-file handoff relayed by the main):
+          // refused rather than redirected after a provider failover.
+          ...(body?.exactThread === true ? { exactThread: true } : {})
         };
         const result = await supervisor.sendOwnerMessage(threadKey, message, extraOpts);
         return ok({ delivery: result?.delivery ?? null, state: state() });

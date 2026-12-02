@@ -542,3 +542,42 @@ test("a long folder or file name gets an upload name the handoff store accepts, 
   fs.writeFileSync(path.join(home, "Downloads", "Pull", "x.md"), "synthetic\n");
   assert.equal((await cap.invoke("inspect", { path: "~/Downloads/Pull" })).uploadName, "Pull.tar");
 });
+
+// Codex (#431): the main relays the handoff to the fleet computer
+// (OPENAGI_FLEET_NODE); "this chat or nothing" must cross both hops, so
+// the fleet computer refuses a failover replacement before uploading.
+test("the remote client and the send route carry the destination pin to the fleet computer", async () => {
+  const { RemoteFleetSupervisor } = await import("../src/fleet/remote.js");
+  const { createFleetRoute } = await import("../src/fleet/routes.js");
+  const remote = new RemoteFleetSupervisor({ runtime: { nodeCapabilities: { dispatch: async () => ({}) } }, nodeId: "fleet-computer" });
+  const bodies = [];
+  remote.request = async (_m, p, body) => { bodies.push({ p, body }); return { delivery: { status: "sent" } }; };
+  await remote.sendOwnerMessage("paseo:hostA.original", "The owner handed you a folder.", { files: [{ id: "a".repeat(64), name: "Pull.tar" }], idempotencyKey: "act_1", exactThread: true });
+  await remote.sendOwnerMessage("paseo:hostA.original", "An ordinary message.", {});
+  assert.equal(bodies[0].body.exactThread, true);
+  assert.equal("exactThread" in bodies[1].body, false, "only pinned sends carry it");
+
+  const seen = [];
+  const supervisor = { sendOwnerMessage: async (key, message, opts) => { seen.push({ key, opts }); return { delivery: { status: "sent" } }; }, getState: () => ({}) };
+  const route = createFleetRoute({ supervisor });
+  const post = (body) => route("POST", "/fleet/api/send", new URL("http://127.0.0.1/fleet/api/send"), async () => body);
+  await post({ threadKey: "paseo:hostA.original", message: "x", exactThread: true });
+  await post({ threadKey: "paseo:hostA.original", message: "y" });
+  assert.equal(seen[0].opts.exactThread, true, "forwarded to the real supervisor");
+  assert.equal("exactThread" in seen[1].opts, false);
+});
+
+test("a shared folder beside the home folder keeps its absolute path through approval and pack", async (t) => {
+  const parent = tmp(t, "handoff-sibling-");
+  const home = path.join(parent, "owner");
+  const shared = path.join(parent, "owner-shared");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(path.join(shared, "Pull"), { recursive: true });
+  fs.writeFileSync(path.join(shared, "Pull", "a.md"), "synthetic\n");
+  const cap = createLocalFilesCapability({ home, env: { OPENAGI_HANDOFF_ROOTS: shared }, outboxDir: tmp(t, "sibling-outbox-") });
+  const info = await cap.invoke("inspect", { path: path.join(shared, "Pull") });
+  assert.equal(info.path, path.join(shared, "Pull"), "not \"~-shared/Pull\"");
+  const packed = await cap.invoke("pack", { path: info.path, expect: { files: info.files, bytes: info.bytes, fingerprint: info.fingerprint } });
+  assert.equal(packed.files, 1);
+  await cap.invoke("discard", { archiveId: packed.archiveId });
+});
