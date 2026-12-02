@@ -142,6 +142,15 @@ final class AppModel {
         }
     }
 
+    /// Data loaded on the last refresh: screens then show no connection
+    /// line (Settings always shows it).
+    var isSynced: Bool {
+        switch lastOutcome {
+        case .updated, .unchanged: true
+        default: false
+        }
+    }
+
     var ageMinutes: Int { snapshot?.ageInMinutes() ?? 0 }
     var mainConnectionIssue: MainConnectionIssue? {
         if case .mainUnavailable(let issue) = lastOutcome { return issue }

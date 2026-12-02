@@ -511,6 +511,21 @@ final class FleetConsumer: ObservableObject {
     return FleetNote(text: "Couldn't send reply.", isError: true)
   }
 
+  /// The files still waiting after a send that carried `sent`; nil when none.
+  static func remainingFiles(_ current: [FleetHandoffFile]?, sent: [FleetHandoffFile]) -> [FleetHandoffFile]? {
+    let rest = (current ?? []).filter { !sent.contains($0) }
+    return rest.isEmpty ? nil : rest
+  }
+
+  /// The images still waiting after a send that carried `sent` (matched by
+  /// their id and data); nil when none.
+  static func remainingImages(_ current: [[String: Any]]?, sent: [[String: Any]]) -> [[String: Any]]? {
+    let key = { (image: [String: Any]) -> String in "\(image["id"] as? String ?? "")|\((image["data"] as? String)?.hashValue ?? 0)" }
+    let sentKeys = Set(sent.map(key))
+    let rest = (current ?? []).filter { !sentKeys.contains(key($0)) }
+    return rest.isEmpty ? nil : rest
+  }
+
   /// A draft moving from a closed question to its thread takes its picked
   /// files and images along, so the preserved draft is sent with them.
   func moveReplyAttachments(from: String, to: String) {
@@ -609,8 +624,11 @@ final class FleetConsumer: ObservableObject {
       let note = Self.replyNote(code: code, data: data, target: target)
       if note.taken {
         drafts[slot] = Self.unsentRest(drafts[slot], submitted: submitted)
-        pendingReplyImages[slot] = nil
-        pendingReplyFiles[slot] = nil
+        // Only what this send carried: attachments that moved into this
+        // slot while it was in flight (a closing question's) stay for the
+        // next send.
+        pendingReplyImages[slot] = Self.remainingImages(pendingReplyImages[slot], sent: attachedImages)
+        pendingReplyFiles[slot] = Self.remainingFiles(pendingReplyFiles[slot], sent: attachedFiles)
         replyNonces[slot] = nil
       }
       replyNotes[slot] = note.note

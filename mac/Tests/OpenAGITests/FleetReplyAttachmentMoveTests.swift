@@ -40,4 +40,17 @@ final class FleetReplyAttachmentMoveTests: XCTestCase {
     let images: [[String: Any]] = (0..<5).map { ["id": "i\($0)", "data": "AAAA"] }
     XCTAssertEqual(FleetHandoffFile.addingImages([["id": "new", "data": "BBBB"]], to: images).count, 5)
   }
+
+  /// Codex review of #418: a send clears only the attachments it carried;
+  /// ones that moved into its slot while it was in flight stay.
+  func testASendClearsOnlyWhatItCarried() {
+    let sent = FleetHandoffFile(id: String(repeating: "a", count: 64), name: "sent.md", mimeType: "text/markdown", data: Data())
+    let moved = FleetHandoffFile(id: String(repeating: "b", count: 64), name: "moved.md", mimeType: "text/markdown", data: Data())
+    XCTAssertEqual(FleetConsumer.remainingFiles([sent, moved], sent: [sent])?.map(\.name), ["moved.md"])
+    XCTAssertNil(FleetConsumer.remainingFiles([sent], sent: [sent]))
+    let sentImage: [String: Any] = ["id": "i1", "data": "AAAA"]
+    let movedImage: [String: Any] = ["id": "i2", "data": "BBBB"]
+    XCTAssertEqual(FleetConsumer.remainingImages([sentImage, movedImage], sent: [sentImage])?.compactMap { $0["id"] as? String }, ["i2"])
+    XCTAssertNil(FleetConsumer.remainingImages([sentImage], sent: [sentImage]))
+  }
 }

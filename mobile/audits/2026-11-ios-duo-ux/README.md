@@ -30,6 +30,25 @@ Annotated screenshots:
 - `img/iphone-supervisor-annotated.jpg`
 - `img/duo-cover-thread-reply-annotated.jpg`
 
+## Status after the fix PRs (December 2026)
+
+| Finding | Status |
+|---|---|
+| P1-1 Composer replies to the top decision | Fixed by #398: explicit recipient line, "Ask Supervisor…" by default |
+| P1-2 Three dismiss-like controls | Fixed: one 44 pt More menu (Hide cards, See all, Later, Dismiss…). Dismiss is always confirmed. Later is a real snooze (#423: the hub snoozes 4 h and brings the card back with no new push); it is never relabelled Dismiss. Notices clear with one tap (Done). |
+| P1-3 Duo cover chips under the status column | Fixed: the chip row stays in the safe area and fades where it scrolls |
+| P1-4 Half-folded / tabletop postures | Not run: the simulator can't fold; needs the physical Duo |
+| P2-1 Navigation repeated | Fixed: toolbar has Conversations and Sessions; Board, Model and Settings are in More (Supervisor and Chat); chips are the one channel switcher (no Board mode picker); tasks live in the Tasks tab (no #tasks chip) |
+| P2-2 Several entry points | Voice fixed by #398 (one compact control). Agent reply: the thread reply field says "To agent", matches the Chat composer, and has a labelled 44 pt send |
+| P2-3 Status vs controls | Fixed: banners fold to the most urgent with "N more · Details"; the connection line shows only when not synced (always in Settings); "Sessions · N watched ›"; every close button has a label |
+| P2-4 Targets and type | Fixed on the deck, chips, walkthrough, close buttons and pills (44 pt); caption is the smallest style on these screens |
+| P2-5 Duo cover space | Fixed: the card body fits its content, about three lines, then More |
+| P3 | Thread screen has one title (the workspace); Today's waiting row has a chevron |
+
+After screenshots (iPhone Duo simulator, cover display, iOS 27.2):
+- `img/after-duo-cover-deck.jpg`
+- `img/after-duo-cover-dismiss-confirm.jpg`
+
 ## 2. Prioritized findings
 
 P1 means a decision could go wrong, or content is clipped. P2 is friction or a HIG violation. P3 is polish. Each "After" is a recommendation.

@@ -42,7 +42,7 @@ struct TasksView: View {
         NavigationStack {
             List {
                 Section {
-                    AgentConnectionRow()
+                    if !model.isSynced { AgentConnectionRow() }
                     Picker("Queue", selection: $queue) {
                         ForEach(TaskQueue.allCases) { Text($0.label).tag($0) }
                     }
