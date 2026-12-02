@@ -514,21 +514,19 @@ function cleanTailSlice(text, maxChars = 800) {
   return tail;
 }
 
-// Recovers a concrete agent offer or waiting-on decision sentence when an ask
-// came through with generic "yes"/"no" options and no structured DECISION line.
+// Recovers a concrete agent offer or waiting-on decision sentence from the
+// latest assistant turn only (never resurfacing an older already-answered
+// offer from earlier in the conversation) when an ask has generic Yes/No
+// options and no structured DECISION line.
 function agentOfferOrWaitSentence(agentSummary, recentMessages = []) {
-  const texts = [
-    agentSummary,
-    ...(Array.isArray(recentMessages) ? [...recentMessages].reverse().filter((m) => m?.role === "assistant").map((m) => m.text) : [])
-  ].filter((t) => typeof t === "string" && t.trim());
-  for (const raw of texts) {
-    const cleaned = cleanTailSlice(raw, 1200);
-    const sentences = splitSentences(cleaned);
-    const offer = sentences.find((s) => /\b(?:i['’]?ll|we\s+can|want\s+me\s+to|should\s+(?:i|we))\b[^.!?\n]{4,180}\b(?:if\s+you\s+want|if\s+you['’]?d\s+like|follow[- ]?up|pr\b|retry|run\b|proceed)/i.test(s));
-    if (offer) return prose(offer, 280);
-    const waiting = sentences.find((s) => /\b(?:still\s+waiting\s+on|waiting\s+(?:on|for)\s+(?:you|the\s+owner|[A-Z][a-z]{2,20})\s+for)\b[^.!?\n]{8,220}/i.test(s));
-    if (waiting) return prose(waiting, 280);
-  }
+  const latest = String(latestAgentText(agentSummary, recentMessages) ?? "").trim();
+  if (!latest) return null;
+  const cleaned = cleanTailSlice(latest, 1200);
+  const sentences = splitSentences(cleaned);
+  const offer = sentences.find((s) => /\b(?:i['’]?ll|we\s+can|want\s+me\s+to|should\s+(?:i|we))\b[^.!?\n]{4,180}\b(?:if\s+you\s+want|if\s+you['’]?d\s+like|follow[- ]?up|pr\b|retry|run\b|proceed)/i.test(s));
+  if (offer) return prose(offer, 280);
+  const waiting = sentences.find((s) => /\b(?:still\s+waiting\s+on|waiting\s+(?:on|for)\s+(?:you|the\s+owner|[A-Z][a-z]{2,20})\s+for)\b[^.!?\n]{8,220}/i.test(s));
+  if (waiting) return prose(waiting, 280);
   return null;
 }
 

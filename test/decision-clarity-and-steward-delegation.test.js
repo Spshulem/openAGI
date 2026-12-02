@@ -727,3 +727,108 @@ test("explicit standing responsibilities override shared-project keywords, compl
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("decision context does not resurface an already-answered historical offer from an earlier assistant turn", () => {
+  const ctx = buildDecisionContext({
+    question: {
+      id: "fq_stale_offer",
+      kind: "agent-ask",
+      title: "Proceed?",
+      body: "Yes or no?",
+      options: ["Yes", "No"]
+    },
+    recentMessages: [
+      { role: "assistant", text: "I'll open a follow-up PR if you want." },
+      { role: "user", text: "Yes, open it." },
+      { role: "assistant", text: "The follow-up PR is now open and checks are green. Waiting for review." }
+    ]
+  });
+  assert.doesNotMatch(ctx.decision ?? "", /open a follow-up PR/i);
+  assert.equal(ctx.decision, null);
+});
+
+test("steward delegation preserves mixed multi-question asks and restores blockers when background CLI delivery fails", async () => {
+  const dir = tmpDir();
+  const nowMs = Date.parse("2026-12-02T16:00:00Z");
+  let resolveDone;
+  const donePromise = new Promise((resolve) => { resolveDone = resolve; });
+  const delivered = [];
+  try {
+    const sup = new FleetSupervisor({
+      dataDir: dir,
+      config: { mode: "auto", review: { enabled: false }, limits: { maxSendsPerTick: 5 } },
+      skip: { sources: true, notify: true },
+      deps: {
+        now: () => nowMs,
+        executor: {
+          deliver: async (args) => {
+            delivered.push(args);
+            return { status: "sent", route: args.route, done: donePromise };
+          }
+        }
+      }
+    });
+    sup.activeWork.trackWork({
+      project: "Infra",
+      goal: "Host disk cleanup steward",
+      kind: "standing",
+      responsibilities: ["disk_cleanup"],
+      threadKey: "paseo:srv_local.ops_disk"
+    });
+    const stewardThread = {
+      key: "paseo:srv_local.ops_disk",
+      kind: "paseo",
+      title: "Ops: Host disk cleanup",
+      agentStatus: "idle",
+      meta: { isLocalHost: true, serverId: "srv_local" }
+    };
+    const wMixed = { key: "paseo:srv_local.w_mixed", kind: "paseo", title: "Export feature", agentStatus: "idle", meta: { isLocalHost: true, serverId: "srv_local" } };
+    const wPure = { key: "paseo:srv_local.w_pure", kind: "paseo", title: "Build check", agentStatus: "idle", meta: { isLocalHost: true, serverId: "srv_local" } };
+    const byKey = new Map([
+      [stewardThread.key, stewardThread],
+      [wMixed.key, wMixed],
+      [wPure.key, wPure]
+    ]);
+
+    // Mixed ask: disk cleanup + unrelated export format decision -> MUST NOT be delegated or hidden!
+    const qMixed = sup.store.upsertQuestion({
+      dedupeKey: "mixed-disk-export",
+      kind: "agent-ask",
+      threadKey: wMixed.key,
+      title: "Two questions before continuing",
+      body: "Disk full: should we clean the build cache? Should the new export format be CSV or JSON?",
+      options: ["Clean cache + CSV", "Clean cache + JSON", "Hold"]
+    });
+    // Pure disk ask whose background CLI delivery fails asynchronously (`delivery.done -> false`).
+    const qPure = sup.store.upsertQuestion({
+      dedupeKey: "pure-disk-bg-fail",
+      kind: "agent-ask",
+      threadKey: wPure.key,
+      title: "Build blocked: No space left on device",
+      body: "3 GiB free on host disk.",
+      options: ["Clean cache", "Hold"]
+    });
+
+    const res = await sup.delegateOperationalBlockers(
+      [{ id: qMixed.id }, { id: qPure.id }],
+      { byKey, prs: new Map(), unreadPrs: new Set(), started: nowMs, config: sup.config, deferUi: false, typedInto: new Set(), attempted: new Set(), sends: 0 }
+    );
+    assert.equal(res.delegatedIds.has(qMixed.id), false, "mixed multi-question ask must stay visible in Needs You");
+    assert.equal(res.delegatedIds.has(qPure.id), true);
+    assert.equal(delivered.length, 1);
+    assert.ok(sup.store.question(qPure.id)?.snoozedUntil);
+    assert.ok(sup.store.question(qPure.id)?.stewardDelegation?.at);
+
+    // Simulate background spawn failure (`delivery.done` resolves false).
+    resolveDone(false);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const restored = sup.store.question(qPure.id);
+    assert.equal(restored?.snoozedUntil ?? null, null, "failed background send must unsnooze blocker");
+    assert.equal(restored?.stewardDelegation ?? null, null, "failed background send must clear persisted delegation marker");
+    assert.equal(sup.delegatedQuestions.has(qPure.id), false);
+    assert.equal(sup.stewardDelegations.size, 0, "failed background send must clear incident cooldown");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

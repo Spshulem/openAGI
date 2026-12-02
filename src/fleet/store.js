@@ -757,6 +757,20 @@ export class FleetStore {
     return { ...question };
   }
 
+  // Reverts a steward-delegation snooze when a background CLI delivery fails to
+  // reach the steward, returning the blocker immediately to Needs You.
+  clearStewardDelegation(id, { expectedDelegatedAt = null } = {}) {
+    const question = this._findQuestion(id);
+    if (!question || question.status !== "open") return null;
+    if (expectedDelegatedAt && question.stewardDelegation?.at !== expectedDelegatedAt) return null;
+    delete question.stewardDelegation;
+    delete question.snoozedAt;
+    delete question.snoozedUntil;
+    question.updatedAt = iso(this.now());
+    this._save();
+    return { ...question };
+  }
+
   // The owner answered, but the answer could not be typed yet: the question
   // is answered (off the owner's list) and its message waits to be sent.
   // typedOnly: a risky ask's, sent only typed into the app. messageMax: an

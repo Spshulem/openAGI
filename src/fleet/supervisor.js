@@ -58,7 +58,7 @@ import * as codex from "./sources/codex.js";
 import * as conductor from "./sources/conductor.js";
 import * as github from "./sources/github.js";
 import * as processes from "./sources/processes.js";
-import { ActiveWorkManager } from "./active-work.js";
+import { ActiveWorkManager, classifyOperationalBlockerDomain } from "./active-work.js";
 
 const MIN = 60_000;
 const SOURCE_TIMEOUT_MS = 90_000;
@@ -1022,8 +1022,10 @@ export class FleetSupervisor {
     this.ownerAnsweredAt = new Map();
     // token -> the owner's previewed Admin Merge (see previewAdminMerge).
     this.adminMergeConsents = new Map();
-    // `${stewardThreadKey}|${domain}` -> timestamp of last delegated ops ping.
+    // `${stewardThreadKey}|${domain}|${scope}` -> timestamp of last delegated ops ping.
     this.stewardDelegations = new Map();
+    // `${stewardThreadKey}|${domain}|${scope}` -> { started, done } for in-flight background sends.
+    this.pendingStewardDeliveries = new Map();
     // question.id -> delegated once already (if snooze expires still blocked,
     // escalate cleanly to Needs You instead of looping forever).
     this.delegatedQuestions = new Set();
@@ -1342,6 +1344,28 @@ export class FleetSupervisor {
     if (checkHardRedLine(question).blocked) {
       return { delegated: false, sentNow: false, steward: null };
     }
+    // Preserve compound / multi-question asks that include unrelated owner
+    // decisions (e.g., disk cleanup + export format choice): never hide the
+    // whole card behind an ops-only steward request.
+    if (
+      (Array.isArray(question.meta?.items) && question.meta.items.length > 1)
+      || questionItemsFor([question.body, question.askContext, question.card, blockedThread?.lastAgentFull, blockedThread?.lastAgentText]).length > 1
+      || /(?:^|\n)\s*1[.)]\s+[\s\S]{3,}\n+\s*2[.)]\s+/m.test(String(question.body ?? ""))
+    ) {
+      return { delegated: false, sentNow: false, steward: null };
+    }
+    const askQuestionSentences = `${question.title ?? ""}\n${question.body ?? ""}`
+      .split(/(?<=[?!.\n])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => /\?\s*$/.test(s));
+    if (
+      askQuestionSentences.length > 1
+      && askQuestionSentences.some(
+        (s) => !classifyOperationalBlockerDomain(s) && !/^(?:proceed|continue|confirm|retry|approve|how should i proceed)\??$/i.test(s)
+      )
+    ) {
+      return { delegated: false, sentNow: false, steward: null };
+    }
     if (typeof this.activeWork?.findStewardForBlocker !== "function") {
       return { delegated: false, sentNow: false, steward: null };
     }
@@ -1396,6 +1420,9 @@ export class FleetSupervisor {
     const recentlyDelegated = lastSentAt > 0 && (started - lastSentAt) < STEWARD_DELEGATION_COOLDOWN_MS;
     let sentNow = false;
     let attemptedDelivery = false;
+    let bgDonePromise = null;
+    let actionRecord = null;
+    const delegatedAtIso = new Date(started).toISOString();
     if (!recentlyDelegated) {
       if (!canSendNew || budgetLeft <= 0 || failedStewards?.has(stewardThread.key)) {
         return { delegated: false, sentNow: false, attemptedDelivery: false, steward: null };
@@ -1441,22 +1468,36 @@ export class FleetSupervisor {
       if (uiKey) typedInto?.add(uiKey);
       attempted?.add(stewardThread.key);
       this._lastTickAutoResolved?.push(clampText(`Delegated ${steward.domain.replace(/_/g, " ")} to ${steward.label}`, 110));
-      this.store.recordAction({
+      actionRecord = this.store.recordAction({
         kind: "steward-delegation",
         playbook: `steward:${steward.domain}`,
         threadKey: stewardThread.key,
         route: delivery.route ?? route,
         status: "sent",
         reason: clampText(`delegated ${steward.domain} blocker from ${blockedLabel} to ${steward.label}`, 240),
-        at: new Date(started).toISOString()
+        at: delegatedAtIso
       });
+      if (delivery?.done && typeof delivery.done.then === "function") {
+        bgDonePromise = delivery.done;
+        this.pendingStewardDeliveries.set(incidentKey, { started, done: bgDonePromise });
+        bgDonePromise.finally(() => {
+          if (this.pendingStewardDeliveries.get(incidentKey)?.done === bgDonePromise) {
+            this.pendingStewardDeliveries.delete(incidentKey);
+          }
+        }).catch(() => { /* best-effort */ });
+      }
+    } else {
+      const pending = this.pendingStewardDeliveries.get(incidentKey);
+      if (pending?.started === lastSentAt && pending?.done && typeof pending.done.then === "function") {
+        bgDonePromise = pending.done;
+      }
     }
     const snoozed = this.store.snoozeQuestion(
       question.id,
       new Date(started + STEWARD_DELEGATION_SNOOZE_MS).toISOString(),
       {
         stewardDelegation: {
-          at: new Date(started).toISOString(),
+          at: delegatedAtIso,
           threadKey: steward.threadKey,
           domain: steward.domain
         }
@@ -1466,6 +1507,26 @@ export class FleetSupervisor {
     if (snoozed) {
       this.resolveOutreach(snoozed, "resolved", "dismissed");
       this._snoozeWoken?.delete(question.id);
+    }
+    // If a background CLI send (e.g., claude/codex-exec) fails to spawn or
+    // never reaches the steward, clear the delegation/cooldown markers and
+    // restore the blocker to Needs You immediately.
+    if (bgDonePromise) {
+      const expectedIncidentAt = sentNow ? started : lastSentAt;
+      bgDonePromise
+        .then((reached) => {
+          if (reached) return;
+          if (this.stewardDelegations.get(incidentKey) === expectedIncidentAt) {
+            this.stewardDelegations.delete(incidentKey);
+          }
+          this.delegatedQuestions.delete(question.id);
+          this.store.clearStewardDelegation(question.id, { expectedDelegatedAt: delegatedAtIso });
+          if (actionRecord?.id) {
+            this.store.updateAction(actionRecord.id, { status: "failed", detail: "steward background delivery failed" });
+          }
+          this.emitFleet("question-updated");
+        })
+        .catch(() => { /* best-effort */ });
     }
     return { delegated: true, sentNow, attemptedDelivery, steward };
   }
