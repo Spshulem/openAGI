@@ -1,0 +1,322 @@
+import SupervisorChannelsKit
+import SwiftUI
+
+struct CodingWorkspaceView: View {
+  @ObservedObject var client: CodingWorkspaceClient
+
+  @State private var selectedProjectId: String? = nil
+  @State private var selectedChatId: String? = nil
+  @State private var includeArchived: Bool = false
+  @State private var searchQuery: String = ""
+  @State private var showImportSheet: Bool = false
+  @State private var importSources: Set<String> = ["paseo", "codex", "claude"]
+  @State private var importIncludeArchived: Bool = true
+
+  private var visibleChats: [CodingChat] {
+    CodingWorkspaceProjection.filterChats(
+      client.chats,
+      projectId: selectedProjectId,
+      includeArchived: includeArchived
+    )
+  }
+
+  private var selectedChat: CodingChat? {
+    guard let id = selectedChatId else { return visibleChats.first }
+    return client.chats.first(where: { $0.chatId == id }) ?? visibleChats.first
+  }
+
+  var body: some View {
+    HStack(spacing: 0) {
+      projectsAndChatsColumn
+        .frame(width: 310)
+      Divider()
+      chatDetailColumn
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    .task {
+      await client.refresh(includeArchived: true)
+    }
+    .sheet(isPresented: $showImportSheet) {
+      importSheet
+    }
+  }
+
+  private var projectsAndChatsColumn: some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 8) {
+        TextField("Search coding chats & history…", text: $searchQuery)
+          .textFieldStyle(.roundedBorder)
+          .onSubmit {
+            Task { await client.search(query: searchQuery, projectId: selectedProjectId, includeArchived: true) }
+          }
+        Button {
+          showImportSheet = true
+        } label: {
+          Label("Import", systemImage: "square.and.arrow.down")
+            .labelStyle(.iconOnly)
+        }
+        .help("Import from Paseo, Codex, and Claude Code")
+      }
+      .padding(10)
+
+      HStack {
+        Picker("Project", selection: $selectedProjectId) {
+          Text("All Projects").tag(String?.none)
+          ForEach(client.projects) { project in
+            Text("\(project.name) (\(project.stats.active))").tag(Optional(project.projectId))
+          }
+        }
+        .labelsHidden()
+        Spacer()
+        Toggle("Archived", isOn: $includeArchived)
+          .toggleStyle(.checkbox)
+          .font(.caption)
+      }
+      .padding(.horizontal, 10)
+      .padding(.bottom, 8)
+
+      Divider()
+
+      if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !client.searchHits.isEmpty {
+        List(client.searchHits) { hit in
+          Button {
+            selectedChatId = hit.chatId
+            Task { await client.loadEvents(chatId: hit.chatId) }
+          } label: {
+            VStack(alignment: .leading, spacing: 3) {
+              HStack {
+                Text(hit.role.capitalized)
+                  .font(.caption.weight(.semibold))
+                Spacer()
+                Text(hit.sourceKind)
+                  .font(.caption2)
+                  .foregroundStyle(.secondary)
+              }
+              Text(hit.snippet.replacingOccurrences(of: "<mark>", with: "").replacingOccurrences(of: "</mark>", with: ""))
+                .font(.caption)
+                .lineLimit(2)
+            }
+            .padding(.vertical, 2)
+          }
+          .buttonStyle(.plain)
+        }
+      } else {
+        List(visibleChats, selection: $selectedChatId) { chat in
+          VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+              Image(systemName: chat.executionState.symbolName)
+                .font(.caption)
+                .foregroundStyle(chat.executionState == .historyOnly ? .secondary : .blue)
+              Text(chat.title)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+            }
+            HStack(spacing: 6) {
+              Text(chat.runnerDisplayLabel)
+                .font(.caption2)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Color.secondary.opacity(0.14), in: Capsule())
+              Text(chat.hostNodeId)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+              if let branch = chat.branch, !branch.isEmpty {
+                Text(branch)
+                  .font(.caption2)
+                  .foregroundStyle(.secondary)
+                  .lineLimit(1)
+              }
+            }
+            if !chat.lastMessagePreview.isEmpty {
+              Text(chat.lastMessagePreview)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            }
+          }
+          .padding(.vertical, 3)
+          .tag(chat.chatId)
+        }
+        .onChange(of: selectedChatId) { _, newId in
+          if let newId {
+            Task { await client.loadEvents(chatId: newId) }
+          }
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var chatDetailColumn: some View {
+    if let chat = selectedChat {
+      VStack(spacing: 0) {
+        HStack {
+          VStack(alignment: .leading, spacing: 2) {
+            Text(chat.title)
+              .font(.headline)
+            HStack(spacing: 8) {
+              Label(chat.executionState.badgeLabel, systemImage: chat.executionState.symbolName)
+                .font(.caption)
+              Text("· \(chat.runnerDisplayLabel) · \(chat.hostNodeId)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+              if !chat.prRefs.isEmpty {
+                Text("· \(chat.prRefs.joined(separator: ", "))")
+                  .font(.caption)
+                  .foregroundStyle(.blue)
+              }
+            }
+          }
+          Spacer()
+          if chat.provenance.count > 1 {
+            Text("\(chat.provenance.count) sources merged")
+              .font(.caption2)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 3)
+              .background(Color.green.opacity(0.14), in: Capsule())
+          }
+        }
+        .padding(12)
+
+        if let banner = chat.historyOnlyBannerMessage {
+          HStack(spacing: 10) {
+            Image(systemName: "clock.arrow.circlepath")
+              .foregroundStyle(.orange)
+            Text(banner)
+              .font(.caption)
+            Spacer()
+            Button("Verify Resume") {
+              Task { await client.verifyResumable(chatId: chat.chatId) }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+          }
+          .padding(10)
+          .background(Color.orange.opacity(0.10))
+        }
+
+        Divider()
+
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 10) {
+            let events = client.eventsByChat[chat.chatId] ?? []
+            if client.hasMoreEventsByChat[chat.chatId] == true, let firstSeq = events.first?.seq {
+              Button("Load earlier history") {
+                Task { await client.loadEvents(chatId: chat.chatId, beforeSeq: firstSeq) }
+              }
+              .buttonStyle(.bordered)
+              .controlSize(.small)
+            }
+            ForEach(events) { ev in
+              VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                  Text(ev.role.capitalized)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(ev.role == "user" ? .blue : .primary)
+                  if let runner = ev.executedBy {
+                    Text(runner)
+                      .font(.caption2)
+                      .foregroundStyle(.secondary)
+                  }
+                  Spacer()
+                  if let ts = ev.ts {
+                    Text(ts)
+                      .font(.caption2)
+                      .foregroundStyle(.secondary)
+                  }
+                }
+                Text(ev.text)
+                  .font(.body)
+                  .textSelection(.enabled)
+              }
+              .padding(10)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .background(Color.secondary.opacity(ev.role == "user" ? 0.10 : 0.05), in: RoundedRectangle(cornerRadius: 8))
+            }
+          }
+          .padding(12)
+        }
+      }
+      .task(id: chat.chatId) {
+        if client.eventsByChat[chat.chatId] == nil {
+          await client.loadEvents(chatId: chat.chatId)
+        }
+      }
+    } else {
+      VStack(spacing: 12) {
+        Image(systemName: "folder.badge.gearshape")
+          .font(.largeTitle)
+          .foregroundStyle(.secondary)
+        Text("No Coding Chats Yet")
+          .font(.headline)
+        Text("Import history from Paseo, Codex, or Claude Code to browse projects and search transcripts here.")
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+          .multilineTextAlignment(.center)
+          .frame(maxWidth: 360)
+        Button("Preview Import…") {
+          showImportSheet = true
+        }
+        .buttonStyle(.borderedProminent)
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+  }
+
+  private var importSheet: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      Text("Import Coding History")
+        .font(.title3.weight(.semibold))
+      Text("Read-only import into OpenAGI's canonical store. Secrets and env files are stripped before persistence.")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+
+      HStack(spacing: 12) {
+        ForEach(["paseo", "codex", "claude"], id: \.self) { src in
+          Toggle(src.capitalized, isOn: Binding(
+            get: { importSources.contains(src) },
+            set: { on in
+              if on { importSources.insert(src) } else { importSources.remove(src) }
+            }
+          ))
+        }
+      }
+      Toggle("Include archived sessions", isOn: $importIncludeArchived)
+
+      if let preview = client.importPreview {
+        VStack(alignment: .leading, spacing: 6) {
+          Text("Preview Summary")
+            .font(.subheadline.weight(.semibold))
+          Text(CodingWorkspaceProjection.previewSummaryLine(preview))
+            .font(.caption)
+          if !preview.privacy.skippedSecretFiles.isEmpty {
+            Text("Skipped secret files: \(preview.privacy.skippedSecretFiles.joined(separator: ", "))")
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+          }
+        }
+        .padding(10)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+      }
+
+      HStack {
+        Button("Close") { showImportSheet = false }
+        Spacer()
+        Button("Preview") {
+          Task { await client.previewImport(sources: Array(importSources), includeArchived: importIncludeArchived) }
+        }
+        .disabled(client.isImporting || importSources.isEmpty)
+        Button("Import Selected") {
+          Task {
+            await client.runImport(sources: Array(importSources), includeArchived: importIncludeArchived)
+            showImportSheet = false
+          }
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(client.isImporting || importSources.isEmpty)
+      }
+    }
+    .padding(20)
+    .frame(width: 440)
+  }
+}

@@ -1,0 +1,396 @@
+import SupervisorChannelsKit
+import SwiftUI
+
+struct CodingProjectsView: View {
+    @Environment(AppModel.self) private var model
+
+    @State private var projects: [CodingProject] = []
+    @State private var chats: [CodingChat] = []
+    @State private var searchText: String = ""
+    @State private var searchHits: [CodingSearchHit] = []
+    @State private var includeArchived: Bool = false
+    @State private var selectedProjectId: String? = nil
+    @State private var loading: Bool = false
+    @State private var errorText: String? = nil
+    @State private var showImport: Bool = false
+
+    private var visibleChats: [CodingChat] {
+        CodingWorkspaceProjection.filterChats(
+            chats,
+            projectId: selectedProjectId,
+            includeArchived: includeArchived
+        )
+    }
+
+    var body: some View {
+        List {
+            if let errorText {
+                Text(errorText)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+
+            if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Section("Search Results") {
+                    if searchHits.isEmpty {
+                        Text("No matches found.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(searchHits) { hit in
+                            if let chat = chats.first(where: { $0.chatId == hit.chatId }) {
+                                NavigationLink(value: chat) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(chat.title)
+                                            .font(.subheadline.weight(.medium))
+                                        Text(hit.snippet.replacingOccurrences(of: "<mark>", with: "").replacingOccurrences(of: "</mark>", with: ""))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Section("Projects") {
+                    Button {
+                        selectedProjectId = nil
+                    } label: {
+                        HStack {
+                            Label("All Projects", systemImage: "tray.2")
+                            Spacer()
+                            if selectedProjectId == nil {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(.tint)
+                            }
+                        }
+                    }
+                    ForEach(projects) { project in
+                        Button {
+                            selectedProjectId = project.projectId
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(project.name)
+                                    if let repo = project.repoSlug {
+                                        Text(repo)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                Text("\(project.stats.active)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                if selectedProjectId == project.projectId {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(.tint)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section {
+                    Toggle("Show Archived", isOn: $includeArchived)
+                    if visibleChats.isEmpty && !loading {
+                        Text("No chats yet. Tap Import to bring in Paseo, Codex, or Claude history.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(visibleChats) { chat in
+                            NavigationLink(value: chat) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: chat.executionState.symbolName)
+                                            .font(.caption)
+                                            .foregroundStyle(chat.executionState == .historyOnly ? .secondary : .blue)
+                                        Text(chat.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .lineLimit(1)
+                                    }
+                                    HStack(spacing: 6) {
+                                        Text(chat.runnerDisplayLabel)
+                                            .font(.caption2)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                                        Text(chat.hostNodeId)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        if let branch = chat.branch, !branch.isEmpty {
+                                            Text(branch)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    if !chat.lastMessagePreview.isEmpty {
+                                        Text(chat.lastMessagePreview)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Chats")
+                }
+            }
+        }
+        .navigationTitle("Coding Projects")
+        .navigationDestination(for: CodingChat.self) { chat in
+            CodingChatDetailView(initialChat: chat)
+        }
+        .searchable(text: $searchText, prompt: "Search transcripts, PRs, projects")
+        .onSubmit(of: .search) {
+            Task { await runSearch() }
+        }
+        .refreshable {
+            await loadAll()
+        }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("Import", systemImage: "square.and.arrow.down") {
+                    showImport = true
+                }
+                .accessibilityIdentifier("coding-import-button")
+            }
+        }
+        .sheet(isPresented: $showImport) {
+            NavigationStack {
+                CodingImportSheet {
+                    showImport = false
+                    Task { await loadAll() }
+                }
+            }
+        }
+        .task {
+            await loadAll()
+        }
+    }
+
+    private func loadAll() async {
+        loading = true
+        errorText = nil
+        defer { loading = false }
+        do {
+            async let p = model.client.codingProjects(includeArchived: true)
+            async let c = model.client.codingChats(includeArchived: true)
+            projects = try await p
+            chats = try await c
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func runSearch() async {
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            searchHits = []
+            return
+        }
+        do {
+            searchHits = try await model.client.codingSearch(query: trimmed, projectId: selectedProjectId, includeArchived: true)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+}
+
+struct CodingChatDetailView: View {
+    @Environment(AppModel.self) private var model
+    @State private var chat: CodingChat
+    @State private var events: [CodingEvent] = []
+    @State private var hasMore: Bool = false
+    @State private var busy: Bool = false
+    @State private var errorText: String? = nil
+
+    init(initialChat: CodingChat) {
+        _chat = State(initialValue: initialChat)
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                if let banner = chat.historyOnlyBannerMessage {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(banner, systemImage: "clock.arrow.circlepath")
+                            .font(.footnote)
+                        Button("Verify Resume") {
+                            Task { await verifyResume() }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(busy)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                if let errorText {
+                    Text(errorText)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+
+                if hasMore, let firstSeq = events.first?.seq {
+                    Button("Load earlier history") {
+                        Task { await loadEvents(beforeSeq: firstSeq) }
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                ForEach(events) { ev in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(ev.role.capitalized)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(ev.role == "user" ? .blue : .primary)
+                            if let runner = ev.executedBy {
+                                Text(runner)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        Text(ev.text)
+                            .font(.body)
+                            .textSelection(.enabled)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(ev.role == "user" ? 0.12 : 0.06), in: RoundedRectangle(cornerRadius: 10))
+                }
+            }
+            .padding()
+        }
+        .navigationTitle(chat.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await loadEvents(beforeSeq: nil)
+        }
+    }
+
+    private func loadEvents(beforeSeq: Int?) async {
+        busy = true
+        defer { busy = false }
+        do {
+            let res = try await model.client.codingChatEvents(chatId: chat.chatId, beforeSeq: beforeSeq)
+            if beforeSeq != nil {
+                let seen = Set(events.map(\.eventId))
+                events = res.events.filter { !seen.contains($0.eventId) } + events
+            } else {
+                events = res.events
+            }
+            hasMore = res.hasMore
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func verifyResume() async {
+        busy = true
+        defer { busy = false }
+        do {
+            chat = try await model.client.codingVerifyResumable(chatId: chat.chatId)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+}
+
+struct CodingImportSheet: View {
+    @Environment(AppModel.self) private var model
+    let onImported: () -> Void
+
+    @State private var includePaseo = true
+    @State private var includeCodex = true
+    @State private var includeClaude = true
+    @State private var includeArchived = true
+    @State private var preview: CodingImportPreview? = nil
+    @State private var busy = false
+    @State private var errorText: String? = nil
+
+    private var selectedSources: [String] {
+        var s: [String] = []
+        if includePaseo { s.append("paseo") }
+        if includeCodex { s.append("codex") }
+        if includeClaude { s.append("claude") }
+        return s
+    }
+
+    var body: some View {
+        Form {
+            Section("Sources (Read-Only, Secrets Stripped)") {
+                Toggle("Paseo", isOn: $includePaseo)
+                Toggle("Codex", isOn: $includeCodex)
+                Toggle("Claude Code", isOn: $includeClaude)
+                Toggle("Include Archived", isOn: $includeArchived)
+            }
+
+            if let preview {
+                Section("Preview") {
+                    Text(CodingWorkspaceProjection.previewSummaryLine(preview))
+                        .font(.subheadline)
+                    if !preview.privacy.skippedSecretFiles.isEmpty {
+                        Text("Skipped secrets: \(preview.privacy.skippedSecretFiles.joined(separator: ", "))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            if let errorText {
+                Section {
+                    Text(errorText).foregroundStyle(.red).font(.footnote)
+                }
+            }
+
+            Section {
+                Button("Preview Import") {
+                    Task { await runPreview() }
+                }
+                .disabled(busy || selectedSources.isEmpty)
+
+                Button("Import Selected") {
+                    Task { await executeImport() }
+                }
+                .disabled(busy || selectedSources.isEmpty)
+            }
+        }
+        .navigationTitle("Import Coding History")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Close") { onImported() }
+            }
+        }
+    }
+
+    private func runPreview() async {
+        busy = true
+        errorText = nil
+        defer { busy = false }
+        do {
+            preview = try await model.client.codingImportPreview(sources: selectedSources, includeArchived: includeArchived)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func executeImport() async {
+        busy = true
+        errorText = nil
+        defer { busy = false }
+        do {
+            _ = try await model.client.codingImportRun(sources: selectedSources, includeArchived: includeArchived)
+            onImported()
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+}

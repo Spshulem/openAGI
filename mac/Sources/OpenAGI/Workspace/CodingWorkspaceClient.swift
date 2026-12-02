@@ -1,0 +1,172 @@
+import Foundation
+import SupervisorChannelsKit
+
+@MainActor
+final class CodingWorkspaceClient: ObservableObject {
+  static let shared = CodingWorkspaceClient()
+
+  @Published var projects: [CodingProject] = []
+  @Published var chats: [CodingChat] = []
+  @Published var eventsByChat: [String: [CodingEvent]] = [:]
+  @Published var hasMoreEventsByChat: [String: Bool] = [:]
+  @Published var searchHits: [CodingSearchHit] = []
+  @Published var importPreview: CodingImportPreview? = nil
+  @Published var lastImportJob: CodingImportJob? = nil
+  @Published var isLoading = false
+  @Published var isImporting = false
+  @Published var errorMessage: String? = nil
+
+  private let session: URLSession
+  private let baseURLOverride: URL?
+  private let tokenOverride: String?
+
+  private var baseURL: URL { baseURLOverride ?? AppState.shared.baseURL }
+
+  private init() {
+    self.session = .shared
+    self.baseURLOverride = nil
+    self.tokenOverride = nil
+  }
+
+  init(testSession: URLSession, baseURL: URL, token: String) {
+    self.session = testSession
+    self.baseURLOverride = baseURL
+    self.tokenOverride = token
+  }
+
+  private func authed(_ req: inout URLRequest) {
+    if let token = tokenOverride ?? AppState.shared.authToken(), !token.isEmpty {
+      req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
+    req.setValue("openagi-mac", forHTTPHeaderField: "X-OpenAGI-Client")
+  }
+
+  private func request<T: Decodable>(
+    _ type: T.Type,
+    path: String,
+    method: String = "GET",
+    body: [String: Any]? = nil,
+    timeout: TimeInterval = 30
+  ) async throws -> T {
+    var req = URLRequest(url: AppState.buildURL(base: baseURL, path: path))
+    req.httpMethod = method
+    req.timeoutInterval = timeout
+    if let body {
+      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      req.httpBody = try JSONSerialization.data(withJSONObject: body)
+    }
+    authed(&req)
+    let (data, response) = try await session.data(for: req)
+    try AppState.ensureOK(response, data)
+    return try JSONDecoder().decode(T.self, from: data)
+  }
+
+  func refresh(includeArchived: Bool = true) async {
+    isLoading = true
+    errorMessage = nil
+    defer { isLoading = false }
+    do {
+      let arch = includeArchived ? "1" : "0"
+      async let projRes = request(CodingProjectsResponse.self, path: "/coding/api/projects?includeArchived=\(arch)")
+      async let chatsRes = request(CodingChatsResponse.self, path: "/coding/api/chats?includeArchived=\(arch)&limit=300")
+      let (p, c) = try await (projRes, chatsRes)
+      projects = p.projects
+      chats = c.chats
+    } catch {
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  func loadEvents(chatId: String, beforeSeq: Int? = nil) async {
+    do {
+      let query = beforeSeq.map { "?beforeSeq=\($0)&limit=100" } ?? "?limit=100"
+      let res = try await request(CodingEventsResponse.self, path: "/coding/api/chats/\(chatId)/events\(query)")
+      if let _ = beforeSeq, let existing = eventsByChat[chatId] {
+        let seen = Set(existing.map(\.eventId))
+        let older = res.events.filter { !seen.contains($0.eventId) }
+        eventsByChat[chatId] = older + existing
+      } else {
+        eventsByChat[chatId] = res.events
+      }
+      hasMoreEventsByChat[chatId] = res.hasMore
+    } catch {
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  func search(query: String, projectId: String? = nil, includeArchived: Bool = true) async {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+      searchHits = []
+      return
+    }
+    do {
+      var comps = URLComponents()
+      comps.queryItems = [
+        URLQueryItem(name: "query", value: trimmed),
+        URLQueryItem(name: "includeArchived", value: includeArchived ? "1" : "0"),
+        URLQueryItem(name: "limit", value: "40")
+      ]
+      if let projectId {
+        comps.queryItems?.append(URLQueryItem(name: "projectId", value: projectId))
+      }
+      let q = comps.percentEncodedQuery ?? ""
+      let res = try await request(CodingSearchResponse.self, path: "/coding/api/search?\(q)")
+      searchHits = res.hits
+    } catch {
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  func verifyResumable(chatId: String) async {
+    do {
+      let res = try await request(
+        CodingVerifyResumableResponse.self,
+        path: "/coding/api/chats/\(chatId)/verify-resumable",
+        method: "POST",
+        body: [:]
+      )
+      if let idx = chats.firstIndex(where: { $0.chatId == chatId }) {
+        chats[idx] = res.chat
+      }
+    } catch {
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  func previewImport(sources: [String], includeArchived: Bool, hostNodeId: String? = nil) async {
+    isImporting = true
+    errorMessage = nil
+    defer { isImporting = false }
+    do {
+      var body: [String: Any] = [
+        "sources": sources,
+        "selection": ["includeArchived": includeArchived]
+      ]
+      if let hostNodeId, !hostNodeId.isEmpty { body["hostNodeId"] = hostNodeId }
+      let res = try await request(CodingImportPreviewResponse.self, path: "/coding/api/import/preview", method: "POST", body: body, timeout: 60)
+      importPreview = res.preview
+    } catch {
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  func runImport(sources: [String], includeArchived: Bool, hostNodeId: String? = nil) async {
+    isImporting = true
+    errorMessage = nil
+    defer { isImporting = false }
+    do {
+      var body: [String: Any] = [
+        "sources": sources,
+        "selection": ["includeArchived": includeArchived]
+      ]
+      if let hostNodeId, !hostNodeId.isEmpty { body["hostNodeId"] = hostNodeId }
+      let res = try await request(CodingImportRunResponse.self, path: "/coding/api/import/run", method: "POST", body: body, timeout: 180)
+      lastImportJob = res.job
+      importPreview = nil
+      await refresh(includeArchived: true)
+    } catch {
+      errorMessage = error.localizedDescription
+    }
+  }
+}
