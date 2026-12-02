@@ -1292,6 +1292,9 @@ export class FleetSupervisor {
     byKey = null,
     prs = null,
     unreadPrs = null,
+    cappedKinds = new Set(),
+    cardScanned = new Set(),
+    fromFailedSource = null,
     started = this.now(),
     config = this.config,
     deferUi = false,
@@ -1312,9 +1315,17 @@ export class FleetSupervisor {
     if (question.threadKey && this.store.mutedUntil(question.threadKey)) {
       return { delegated: false, sentNow: false, steward: null };
     }
-    const blockedThread = question.threadKey
-      ? (byKey?.get(question.threadKey) ?? this.knownThreads.get(question.threadKey) ?? null)
-      : null;
+    if (typeof fromFailedSource === "function" && fromFailedSource(question.threadKeys ?? [question.threadKey])) {
+      return { delegated: false, sentNow: false, steward: null };
+    }
+    const knownInScan = question.threadKey ? (byKey?.get(question.threadKey) ?? null) : null;
+    const cardSettled = question.kind === "agent-card" && Boolean(question.threadKey) && cardScanned.has(question.threadKey);
+    const evictable = Boolean(question.threadKey) && cappedKinds.has(String(question.threadKey).split(":")[0]) && !cardSettled;
+    const threadGone = Boolean(question.threadKey) && Boolean(byKey?.size) && (knownInScan ? Boolean(knownInScan.excluded) : !evictable);
+    if (threadGone) {
+      return { delegated: false, sentNow: false, steward: null };
+    }
+    const blockedThread = knownInScan ?? (question.threadKey && (evictable || !byKey?.size) ? (this.knownThreads.get(question.threadKey) ?? null) : null);
     if (blockedThread?.watchOnly || blockedThread?.meta?.watchOnly) {
       return { delegated: false, sentNow: false, steward: null };
     }
@@ -1324,7 +1335,6 @@ export class FleetSupervisor {
     const prRef = question.prRef ?? blockedThread?.prRefs?.[0] ?? null;
     const pr = prRef && prs ? (prs.get(prRef) ?? null) : null;
     const prMissing = Boolean(parsePrRef(prRef)) && !this.skip.github && Boolean(prs?.size) && !prs.has(prRef) && !unreadPrs?.has(prRef);
-    const threadGone = Boolean(question.threadKey && byKey?.size && !blockedThread);
     if (settledAsk(question, { thread: blockedThread, pr, prMissing, threadGone })) {
       return { delegated: false, sentNow: false, steward: null };
     }
@@ -1377,7 +1387,7 @@ export class FleetSupervisor {
       if (colonTarget?.[1]) return `res:${colonTarget[1].toLowerCase()}`;
       const suffixTarget = /\b([a-z0-9][a-z0-9._-]{1,40}(?:-api|-svc|-service|-worker|-daemon|-proxy|-db|-gateway|-relay))\b/i.exec(`${rawTitle} ${rawBody}`);
       if (suffixTarget?.[1]) return `res:${suffixTarget[1].toLowerCase()}`;
-      const normalized = (rawTitle || rawBody).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      const normalized = [rawTitle, rawBody].filter(Boolean).join(" ").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
       return normalized ? `msg:${shortHash(normalized)}` : `q:${question.id}`;
     })();
     const incidentKey = `${steward.threadKey}|${steward.domain}|${incidentScope}`;
@@ -1392,7 +1402,14 @@ export class FleetSupervisor {
         return { delegated: false, sentNow: false, steward: null };
       }
       const blockedLabel = clampText(blockedThread?.title || question.title || question.threadKey || "an active session", 100);
-      const summary = clampText(question.title || question.body || steward.domain, 200);
+      const titleText = clampText(question.title ?? "", 120);
+      const bodyText = clampText(question.body ?? "", 220);
+      const contextText = clampText(question.askContext ?? "", 160);
+      const detailParts = [];
+      if (titleText) detailParts.push(titleText);
+      if (bodyText && !detailParts.some((p) => p.toLowerCase().includes(bodyText.toLowerCase()))) detailParts.push(bodyText);
+      if (contextText && detailParts.join(" ").length < 180 && !detailParts.some((p) => p.toLowerCase().includes(contextText.toLowerCase()))) detailParts.push(contextText);
+      const summary = clampText(detailParts.join(" — ") || steward.domain, 280);
       const domainGuidance = steward.domain === "disk_cleanup"
         ? "Run safe, reversible disk/cache cleanup (such as pruning stale build caches, stopped test containers, and expired temporary logs) to restore healthy free space. Do NOT delete persistent database/data volumes, active git worktrees, or unmerged user files."
         : steward.domain === "runner_capacity"
@@ -1448,6 +1465,9 @@ export class FleetSupervisor {
     byKey = null,
     prs = null,
     unreadPrs = null,
+    cappedKinds = new Set(),
+    cardScanned = new Set(),
+    fromFailedSource = null,
     started = this.now(),
     config = this.config,
     deferUi = false,
@@ -1479,6 +1499,9 @@ export class FleetSupervisor {
         byKey,
         prs,
         unreadPrs,
+        cappedKinds,
+        cardScanned,
+        fromFailedSource,
         started,
         config,
         deferUi,
@@ -7766,6 +7789,9 @@ export class FleetSupervisor {
           byKey,
           prs,
           unreadPrs,
+          cappedKinds,
+          cardScanned,
+          fromFailedSource,
           started,
           config,
           deferUi,

@@ -171,6 +171,15 @@ test("ActiveWorkManager persists standing service-owner responsibilities and mat
     assert.equal(tier1?.threadKey, "paseo:srv_linux_a.ops_steward");
 
     // Different host falls through Tier 1 (hostScope mismatch) to Tier 2 local ops session discovery.
+    // Also verify prefix-overlapping host IDs (srv_linux_ab vs srv_linux_a) do NOT falsely match!
+    const prefixHostMismatch = manager.findStewardForBlocker({
+      blockerText: "No space left on device during docker build",
+      host: "srv_linux_ab",
+      excludeThreadKey: "paseo:srv_linux_ab.worker_1",
+      threadsByKey
+    });
+    assert.equal(prefixHostMismatch, null, "srv_linux_a steward must not match distinct host srv_linux_ab");
+
     const tier2 = manager.findStewardForBlocker({
       blockerText: "Out of storage: 2 GiB free on build runner",
       host: "srv_linux_b",
@@ -523,6 +532,94 @@ test("service_monitoring steward coalesces duplicate alerts for the same service
     assert.match(delivered[0].message, /payments-api/i);
     assert.match(delivered[1].message, /auth-api/i);
     assert.equal(res.delegatedIds.size, 3);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("steward delegation forwards body incident details for generic titles and skips archived sessions gone from the current scan", async () => {
+  const dir = tmpDir();
+  const nowMs = Date.parse("2026-12-02T16:00:00Z");
+  const delivered = [];
+  try {
+    const sup = new FleetSupervisor({
+      dataDir: dir,
+      config: { mode: "auto", review: { enabled: false }, limits: { maxSendsPerTick: 5 } },
+      skip: { sources: true, notify: true },
+      deps: {
+        now: () => nowMs,
+        executor: {
+          deliver: async (args) => {
+            delivered.push(args);
+            return { status: "sent", route: args.route };
+          }
+        }
+      }
+    });
+
+    sup.activeWork.trackWork({
+      project: "Infra",
+      goal: "Monitor services and webhooks",
+      kind: "standing",
+      responsibilities: ["service_monitoring"],
+      threadKey: "paseo:srv_local.ops_svc"
+    });
+
+    const stewardThread = {
+      key: "paseo:srv_local.ops_svc",
+      kind: "paseo",
+      title: "Ops: Service monitoring steward",
+      agentStatus: "idle",
+      meta: { isLocalHost: true, serverId: "srv_local" }
+    };
+    const liveWorker = {
+      key: "paseo:srv_local.live_worker",
+      kind: "paseo",
+      title: "Checkout integration tests",
+      agentStatus: "idle",
+      meta: { isLocalHost: true, serverId: "srv_local" }
+    };
+    const archivedWorker = {
+      key: "paseo:srv_local.archived_worker",
+      kind: "paseo",
+      title: "Archived session",
+      agentStatus: "idle",
+      meta: { isLocalHost: true, serverId: "srv_local" }
+    };
+    // Archived worker exists ONLY in knownThreads cache, NOT in the current scan's byKey!
+    sup.knownThreads.set(archivedWorker.key, archivedWorker);
+    const byKey = new Map([
+      [stewardThread.key, stewardThread],
+      [liveWorker.key, liveWorker]
+    ]);
+
+    const qGenericTitle = sup.store.upsertQuestion({
+      dedupeKey: "generic-body-svc",
+      kind: "agent-ask",
+      threadKey: liveWorker.key,
+      title: "Need your input",
+      body: "Service down: payments-api is returning 503 on health checks.",
+      options: ["Inspect", "Hold"]
+    });
+    const qGoneWorker = sup.store.upsertQuestion({
+      dedupeKey: "gone-worker-svc",
+      kind: "agent-ask",
+      threadKey: archivedWorker.key,
+      title: "Service down: legacy-api",
+      body: "Health check failing for legacy-api.",
+      options: ["Inspect", "Hold"]
+    });
+
+    const res = await sup.delegateOperationalBlockers(
+      [{ id: qGenericTitle.id }, { id: qGoneWorker.id }],
+      { byKey, prs: new Map(), unreadPrs: new Set(), started: nowMs, config: sup.config, deferUi: false, typedInto: new Set(), attempted: new Set(), sends: 0 }
+    );
+
+    assert.equal(res.sentCount, 1);
+    assert.equal(delivered.length, 1);
+    assert.match(delivered[0].message, /payments-api/i, "delegated message must include incident details from question body");
+    assert.equal(res.delegatedIds.has(qGenericTitle.id), true);
+    assert.equal(res.delegatedIds.has(qGoneWorker.id), false, "session missing from current uncapped scan must not wake steward");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

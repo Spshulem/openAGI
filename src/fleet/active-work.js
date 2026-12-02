@@ -1738,7 +1738,7 @@ export class ActiveWorkManager {
     const hostMatches = (stewardHost) => {
       const clean = String(stewardHost ?? "").trim().toLowerCase();
       if (!clean || !normHost) return true;
-      return clean === normHost || clean.includes(normHost) || normHost.includes(clean);
+      return clean === normHost;
     };
 
     const isItemSnoozed = (item) => (
