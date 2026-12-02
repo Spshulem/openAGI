@@ -1187,6 +1187,14 @@ export class OwnerPrecedentStore {
       owner_prompt: clampText(redactSecrets(String(thread?.lastUserText ?? "")), 260) || null
     };
 
+    const evalContextFingerprint = shortHash(JSON.stringify({
+      title: clampText(redactSecrets(question.title ?? ""), 160),
+      body: clampText(redactSecrets(question.body ?? ""), 450),
+      askContext: clampText(redactSecrets(question.askContext ?? ""), 350),
+      goal: originalGoalSummary,
+      repo: repoSlug ?? null
+    }));
+
     if (consensus.conflicting) {
       // Split historical owner decisions or prior veto: never guess; escalate to the owner.
       return { matched: false, hardRedLine: null, conflicted: true, consensus };
@@ -1198,7 +1206,7 @@ export class OwnerPrecedentStore {
         (opt) => String(opt).trim().toLowerCase() === String(top.answer).trim().toLowerCase()
       );
       if (matchingOption) {
-        const cacheKey = shortHash(JSON.stringify([question.dedupeKey ?? question.id, top.id, top.updatedAt, matchingOption]));
+        const cacheKey = shortHash(JSON.stringify([question.dedupeKey ?? question.id, evalContextFingerprint, top.id, top.updatedAt, matchingOption]));
         const cached = this.decisionCache.get(cacheKey);
         if (cached && this.now() - cached.at < 30 * 60_000) {
           if (cached.result?.matched) return cached.result;
@@ -1277,7 +1285,7 @@ export class OwnerPrecedentStore {
           .filter((opt) => !HARD_RED_LINE_RULES.some((r) => r.pattern.test(String(opt))))
           .slice(0, 4);
         if (concreteOptions.length > 0) {
-          const semanticCacheKey = shortHash(JSON.stringify(["semantic-prec", question.dedupeKey ?? question.id, ranked.slice(0, 4).map((r) => `${r.precedent.id}:${r.precedent.updatedAt}`), concreteOptions]));
+          const semanticCacheKey = shortHash(JSON.stringify(["semantic-prec", question.dedupeKey ?? question.id, evalContextFingerprint, ranked.slice(0, 4).map((r) => `${r.precedent.id}:${r.precedent.updatedAt}`), concreteOptions]));
           const cachedSem = this.decisionCache.get(semanticCacheKey);
           if (cachedSem && this.now() - cachedSem.at < 30 * 60_000) {
             if (cachedSem.result?.matched) return cachedSem.result;
@@ -1385,7 +1393,7 @@ export class OwnerPrecedentStore {
         .filter((opt) => !/\b(?:merge|deploy|release|prod(?:uction)?|delete|wipe|drop|publish)\b/i.test(String(opt)))
         .slice(0, 3);
       if (concreteOptions.length > 0) {
-        const hygieneCacheKey = shortHash(JSON.stringify(["hygiene", question.dedupeKey ?? question.id, concreteOptions]));
+        const hygieneCacheKey = shortHash(JSON.stringify(["hygiene", question.dedupeKey ?? question.id, evalContextFingerprint, concreteOptions]));
         const cachedHygiene = this.decisionCache.get(hygieneCacheKey);
         if (cachedHygiene && this.now() - cachedHygiene.at < 30 * 60_000) {
           return cachedHygiene.result;

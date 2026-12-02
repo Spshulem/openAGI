@@ -781,3 +781,89 @@ test("/setup/save persists OPENAGI_SUPERVISOR_AUTO_APPROVE into fleet preference
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("semantic precedent cache invalidates when question body, askContext, or activeGoal changes", async () => {
+  const dir = tmpDir("openagi-sem-cache-ctx-");
+  try {
+    const store = new OwnerPrecedentStore({ dir });
+    for (let i = 0; i < 3; i += 1) {
+      store.recordOwnerDecision({
+        question: {
+          kind: "agent-ask",
+          title: "Disk space low on build host: prune stale caches?",
+          body: "Build cache is full; prune stale docker caches?"
+        },
+        answer: "Prune caches",
+        repo: "org/app"
+      });
+    }
+    let decisionCalls = 0;
+    const mockFetch = async (_url, init) => {
+      decisionCalls += 1;
+      const isAnalysisOnly = /analysis-only/i.test(String(init?.body ?? ""));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          answers: [
+            { name: "opt_0_matches_precedent", probability: isAnalysisOnly ? 0.1 : 0.94 },
+            { name: "opt_1_matches_precedent", probability: 0.1 },
+            { name: "crosses_red_line", probability: 0.05 },
+            { name: "requires_owner_judgment", probability: isAnalysisOnly ? 0.95 : 0.08 }
+          ]
+        })
+      };
+    };
+
+    const baseQuestion = {
+      id: "fq_cache_ctx",
+      dedupeKey: "disk-cache-same-key",
+      kind: "agent-ask",
+      title: "Host disk space low during verification",
+      body: "Runner disk has 3 GiB free. Clean stale docker build cache?",
+      options: ["Clean stale docker cache", "Hold"]
+    };
+
+    // Call 1: cleanup goal -> approved & cached.
+    const first = await store.evaluateCandidate(
+      {
+        question: baseQuestion,
+        pr: { repo: "org/app" },
+        activeGoal: { goal: "Keep verification passing and clean caches when needed" }
+      },
+      { decisionsConfig: { apiKey: "test-key" }, fetchImpl: mockFetch }
+    );
+    assert.equal(first.matched, true);
+    assert.equal(decisionCalls, 1);
+
+    // Call 2: exact same question & goal -> cache hit (no extra Decisions call).
+    const second = await store.evaluateCandidate(
+      {
+        question: baseQuestion,
+        pr: { repo: "org/app" },
+        activeGoal: { goal: "Keep verification passing and clean caches when needed" }
+      },
+      { decisionsConfig: { apiKey: "test-key" }, fetchImpl: mockFetch }
+    );
+    assert.equal(second.matched, true);
+    assert.equal(decisionCalls, 1);
+
+    // Call 3: SAME id/dedupeKey/options, but goal changed to analysis-only and
+    // body adds an architectural decision -> MUST NOT return stale cached approval!
+    const third = await store.evaluateCandidate(
+      {
+        question: {
+          ...baseQuestion,
+          body: "Runner disk low. Also should we switch from SQLite to Postgres for caching?"
+        },
+        pr: { repo: "org/app" },
+        activeGoal: { goal: "Analysis-only audit: do not mutate host or pick architecture" }
+      },
+      { decisionsConfig: { apiKey: "test-key" }, fetchImpl: mockFetch }
+    );
+    assert.ok(decisionCalls >= 2, "changing body/goal must invalidate semantic precedent cache");
+    assert.equal(third.matched, false, "owner-judgment gate must block once goal/body changed");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
