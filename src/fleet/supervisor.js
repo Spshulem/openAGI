@@ -458,8 +458,8 @@ function formatReset(iso) {
 // reads it.
 export function withDeliveryCertainty(question, store) {
   const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
-  const reasons = keys.map((key) => String(store.ledgerFor(key)?.undelivered?.reason ?? ""));
-  const uncertain = reasons.some((reason) => UNCERTAIN_DELIVERY_RE.test(reason))
+  const streaks = keys.map((key) => store.ledgerFor(key)?.undelivered ?? null);
+  const uncertain = streaks.some((streak) => streak?.uncertain === true || UNCERTAIN_DELIVERY_RE.test(String(streak?.reason ?? "")))
     || UNCERTAIN_DELIVERY_RE.test([question.title, question.body].filter(Boolean).join(" "));
   return { ...question, meta: { ...(question.meta ?? {}), deliveryUncertain: uncertain ? "true" : "false" } };
 }
@@ -2438,7 +2438,7 @@ export class FleetSupervisor {
       tries += 1;
       const delivery = await this.executor.deliver({ thread, message: pending.message, route, playbook: "owner-answer", ...(pending.typedOnly ? { typedOnly: true } : {}) });
       if ((delivery.route ?? route) === "computer-use") this.noteUiResult(thread, delivery);
-      this.store.recordNudge(thread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status, detail: delivery.detail ?? null });
+      this.store.recordNudge(thread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status, detail: delivery.detail ?? null, ...(delivery.unconfirmed === true ? { unconfirmed: true } : {}) });
       if (route === "computer-use" && UI_STALLED.test(String(delivery.detail ?? ""))) contacted.uiStalled = true;
       if (delivery.status !== "sent") continue;
       contacted.sent += 1;
@@ -6467,7 +6467,7 @@ export class FleetSupervisor {
     // by a background route instead.
     // The policy's hash and facts, so the next decision can tell a repeat.
     const said = { sentAt, messageHash: action.messageHash ?? null, factsKey: action.factsKey ?? null, facts: action.facts ?? null };
-    const recorded = this.store.recordNudge(action.threadKey, { at, playbook: action.playbook, route: delivery.route ?? action.route, status, detail: delivery.detail ?? null, threadActivityAt, ...said }, action.progressMark);
+    const recorded = this.store.recordNudge(action.threadKey, { at, playbook: action.playbook, route: delivery.route ?? action.route, status, detail: delivery.detail ?? null, threadActivityAt, ...(delivery.unconfirmed === true ? { unconfirmed: true } : {}), ...said }, action.progressMark);
     // A repeat-capped message (goal continuation, precedent) counts every
     // send that reached Paseo, confirmed or not: an unconfirmed one may
     // still have arrived, so it is never a free retry.

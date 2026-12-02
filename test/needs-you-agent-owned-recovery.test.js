@@ -25,7 +25,9 @@ const q = (kind, extra = {}) => ({ status: "open", kind, ...extra });
 test("routine CI failure and transient-error recovery are not owner decisions; hard forks still are", () => {
   // A merge ask whose head went red, or that needs a rebase: card kind ci_failed.
   assert.equal(needsOwnerDecision(q("ready", { prRef: "o/r#1" }), { kind: "ci_failed" }), false, "red CI on a merge ask");
-  assert.equal(needsOwnerDecision(q("agent-ask", { mergeAsk: true }), { kind: "ci_failed" }), false, "needs rebase");
+  assert.equal(needsOwnerDecision(q("ready", { prRef: "o/r#2", dedupeKey: "ready:o/r#2:def" }), { kind: "ci_failed" }), false, "needs rebase");
+  // An agent's own merge ask on a red head stays counted (see below).
+  assert.equal(needsOwnerDecision(q("agent-ask", { mergeAsk: true }), { kind: "ci_failed" }), true);
   // The same ask on a green head is still the owner's merge decision.
   assert.equal(needsOwnerDecision(q("ready", { prRef: "o/r#1" }), { kind: "merge_ready" }), true);
   // A held failover stays the owner's even when its PR's checks are red.
@@ -340,4 +342,33 @@ test("a grouped send failure stays the owner's when any member may have landed, 
   const again = sup.store.upsertQuestion(withDeliveryCertainty(regrouped, sup.store));
   assert.equal(again.meta?.deliveryUncertain, "false");
   assert.equal(needsOwnerDecision(sup.store.question(again.id)), false);
+});
+
+test("an agent's own merge ask on a red head stays the owner's until recovery is handed back", () => {
+  // classify keeps it needs-human and the policy asks the owner, so hiding
+  // it would leave the agent idle (Codex, #432).
+  const ask = q("agent-ask", { mergeAsk: true, prRef: "o/r#6522", dedupeKey: "ask:paseo:s.a:1" });
+  assert.equal(isRoutineRecovery(ask, { kind: "ci_failed" }), false);
+  assert.equal(needsOwnerDecision(ask, { kind: "ci_failed" }), true);
+  // The Supervisor's own merge-ready ask on a red head: the agent is nudged there.
+  assert.equal(needsOwnerDecision(q("ready", { prRef: "o/r#6522", dedupeKey: "ready:o/r#6522:abc" }), { kind: "ci_failed" }), false);
+});
+
+test("a send that may have landed stays the owner's even when its long detail is shortened", async (t) => {
+  const { withDeliveryCertainty } = await import("../src/fleet/supervisor.js");
+  const clock = { now: Date.parse("2026-12-02T19:00:00Z") };
+  const sup = supervisorFor(t, { reason: "finished", at: "2026-12-02T18:59:00Z", text: "x" }, clock);
+  const longError = `${"backend said: ".repeat(20)}connection reset; unconfirmed: may have been sent; check the thread before retrying`;
+  for (let i = 0; i < 3; i += 1) sup.store.recordNudge("paseo:srv.long", { status: "failed", detail: longError, unconfirmed: true });
+  const streak = sup.store.ledgerFor("paseo:srv.long").undelivered;
+  assert.ok(!/unconfirmed/.test(streak.reason), "the stored reason is cut before the marker");
+  assert.equal(streak.uncertain, true, "the full outcome said it may have landed");
+  // Not retried by the Supervisor, and the report stays the owner's.
+  sup.store.state.ledger["paseo:srv.long"].undelivered.lastAt = new Date(clock.now - 3 * 60 * 60_000).toISOString();
+  assert.deepEqual(sup.store.retryUndelivered(clock.now), []);
+  const question = withDeliveryCertainty({ kind: "deliver", threadKeys: ["paseo:srv.long"], title: "1 stopped. Nudges can't get through. Nudge it?", body: "Sends keep failing: x (backend said…)." }, sup.store);
+  assert.equal(question.meta.deliveryUncertain, "true");
+  // The structured flag alone is enough, whatever the text says.
+  sup.store.recordNudge("paseo:srv.flag", { status: "failed", detail: "send failed", unconfirmed: true });
+  assert.equal(sup.store.ledgerFor("paseo:srv.flag").undelivered.uncertain, true);
 });

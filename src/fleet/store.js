@@ -558,7 +558,7 @@ export class FleetStore {
     const retried = [];
     for (const [key, ledger] of Object.entries(this.state.ledger ?? {})) {
       const streak = ledger?.undelivered;
-      if (!streak?.count || streak.ackedAt || UNCERTAIN_DELIVERY_RE.test(String(streak.reason ?? ""))) continue;
+      if (!streak?.count || streak.ackedAt || streak.uncertain === true || UNCERTAIN_DELIVERY_RE.test(String(streak.reason ?? ""))) continue;
       const lastAt = Date.parse(streak.lastAt ?? "");
       if (!Number.isFinite(lastAt) || now - lastAt < UNDELIVERED_RETRY_MS) continue;
       streak.ackedAt = iso(now);
@@ -599,15 +599,21 @@ export class FleetStore {
       const ended = ledger.undelivered && workedSince !== null && workedSince > toMs(ledger.undelivered.lastAt, 0);
       const prev = ended ? null : (ledger.undelivered ?? null);
       const reason = clampText(detail, 160) || status;
+      // Whether this send may have landed, judged on the whole outcome (the
+      // structured flag, and the full detail before it is shortened: a long
+      // error can push "unconfirmed: may have been sent" past the cut). It
+      // sticks for the streak: one send that may have landed is enough.
+      const uncertain = entry.unconfirmed === true || UNCERTAIN_DELIVERY_RE.test(detail);
       // The Supervisor's own retry (retryUndelivered) acknowledged a streak
       // that had delivered nothing. If a retry now may have landed, that
       // acknowledgment does not cover it: only the owner resumes it, so
       // the owner is asked again. An owner's acknowledgment stands.
-      const keepAck = prev?.ackedAt && !(prev.retriedBy === "supervisor" && UNCERTAIN_DELIVERY_RE.test(reason));
+      const keepAck = prev?.ackedAt && !(prev.retriedBy === "supervisor" && uncertain);
       ledger.undelivered = {
         count: (prev?.count ?? 0) + 1, since: prev?.since ?? at, lastAt: at, reason,
         ackedAt: keepAck ? prev.ackedAt : null,
-        ...(keepAck && prev.retriedBy ? { retriedBy: prev.retriedBy } : {})
+        ...(keepAck && prev.retriedBy ? { retriedBy: prev.retriedBy } : {}),
+        ...(uncertain || prev?.uncertain === true ? { uncertain: true } : {})
       };
     } else if (REACHED_STATUSES.has(status)) {
       ledger.undelivered = null;

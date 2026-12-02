@@ -121,7 +121,12 @@ export function isRoutineRecovery(question, { kind = question?.kind ?? null } = 
   // agent cannot clear it and the Supervisor stopped nudging it (policy
   // ownerHoldDecision). That is the owner's.
   if (String(question.dedupeKey ?? "").startsWith("held:")) return false;
-  if (kind === "ci_failed") return true;
+  // An agent's own "should I merge?" ask on a red head is not routed back
+  // to the agent: the policy keeps it with the owner (classify returns
+  // needs-human before PR blockers; automatic answers skip merge asks), so
+  // hiding it would leave the agent idle. It stays counted; Fix CI hands
+  // recovery back in one tap.
+  if (kind === "ci_failed") return question.kind !== "agent-ask" && question.mergeAsk !== true;
   if (question.kind === "session-error") {
     const error = classifyErrorText([question.body, question.askContext].filter(Boolean).join("\n"));
     return RETRIED_ERROR_KINDS.has(error?.kind);
