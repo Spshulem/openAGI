@@ -105,27 +105,44 @@ function tableToSentences(text) {
   return out.join("\n");
 }
 
+const INTERNAL_SUPERVISOR_STATUS_RE = /^(?:guarded:|supervisor(?:\s+review)?\s*:\s*guarded:|review\s+said:|pinned\s+by\s+the\s+owner|no\s+related\s+thread\s+names)/i;
+const FLATTENED_TABLE_RESIDUE_RE = /\|\s*(?:Pass|Fail(?:ed)?|Refused|Skipped|Pending|Blocked)\b[\s;]*(?:\||$)|(?:\bResult:\s*(?:Pass|Fail|Refused)\b.*){2,}/i;
+const TRUNCATED_FRAGMENT_RE = /^(?:…|\.\.\.)|["“][^"”]{0,20}(?:…|\.\.\.)$/;
+const INTERNAL_ID_REPLY_RE = /\b(?:supervisor|agent|session|thread)\s+[0-9a-f]{7,12}\b|\b(?:srv|wks|fq|tw)_[A-Za-z0-9_-]{4,}\b/i;
+
 // Plain owner-facing prose: no review-template labels ("[1. Agent Goal]"),
 // no table pipes, no Markdown emphasis, no internal routing sentences.
 export function cleanDecisionProse(text, { max = 600, dropRouting = true, keepLines = false } = {}) {
   // Only real table structure is residue: a row framed by pipes ("| PR |
-  // CI |") or a separator ("|---|"). Shell operators ("npm test || rm …",
-  // "a | b | c") are command text and stay.
-  const residue = (s) => /^\s*\|.*\|\s*\.?\s*$/.test(s) || /\|\s*:?-{3,}:?\s*\|/.test(s) || /^\s*:?-{3,}(?:\s+:?-{3,})*\s*\.?\s*$/.test(s);
-  const base = tableToSentences(iconsToWords(asText(text)))
+  // CI |") or a separator ("|---|"), or flattened inline pipe-table rows.
+  // Shell operators ("npm test || rm …", "a | b") are command text and stay.
+  const residue = (s) => /^\s*\|.*\|\s*\.?\s*$/.test(s)
+    || /\|\s*:?-{3,}:?\s*\|/.test(s)
+    || /^\s*:?-{3,}(?:\s+:?-{3,})*\s*\.?\s*$/.test(s)
+    || FLATTENED_TABLE_RESIDUE_RE.test(s);
+  const rawBase = tableToSentences(iconsToWords(asText(text)))
     .replace(BRACKET_LABEL_RE, "")
     .split(/(`[^`]*`)/)
     // Code spans are literal; elsewhere only real emphasis pairs are removed
     // ("**word**", " __word__ "), never "__cache__" in a path or "**/build".
     .map((part) => (part.startsWith("`") && part.endsWith("`") && part.length > 1 ? part.slice(1, -1) : stripEmphasis(part)))
     .join("");
+  // Drop a broken leading mid-word slice ("…eal can be tested" / "...he previewed")
+  // cleanly up to the next sentence or line boundary.
+  const base = /^(?:…|\.\.\.)\s*[a-z]/.test(rawBase)
+    ? (() => {
+        const rest = rawBase.replace(/^(?:…|\.\.\.)+/, "");
+        const m = /[.!?]\s+(?=[A-Z#(])|\n+/.exec(rest);
+        return m ? rest.slice(m.index + m[0].length) : "";
+      })()
+    : rawBase;
   if (keepLines) {
     // Line structure ("Options:\n- Rotate key") is kept for clients that
     // render it; each line is cleaned on its own.
     const lines = base.split(/\n/).map((line) => {
       const bullet = /^\s*[-*•]\s+/.exec(line)?.[0] ?? "";
       const body = splitSentences(line.slice(bullet.length))
-        .filter((s) => !residue(s) && (!dropRouting || !ROUTING_RE.test(s)))
+        .filter((s) => !residue(s) && !TRUNCATED_FRAGMENT_RE.test(s) && (!dropRouting || !ROUTING_RE.test(s)))
         .join(" ")
         .replace(/[ \t]+/g, " ")
         .trim();
@@ -137,7 +154,7 @@ export function cleanDecisionProse(text, { max = 600, dropRouting = true, keepLi
   // A table already flattened onto one line upstream leaves only pipe and
   // dash residue: that fragment is dropped, never shown.
   const t = splitSentences(base.replace(/^\s*[-*•]\s+/gm, ""))
-    .filter((s) => !residue(s) && (!dropRouting || !ROUTING_RE.test(s)))
+    .filter((s) => !residue(s) && !TRUNCATED_FRAGMENT_RE.test(s) && (!dropRouting || !ROUTING_RE.test(s)))
     .join(" ")
     .replace(/\s+/g, " ")
     .trim();
@@ -253,8 +270,21 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   const unknowns = [];
 
   // 1. Goal.
-  const goalText = cleanDecisionProse(ctx?.goal, { max: 420 })
-    || cleanDecisionProse(ctx?.assignment, { max: 420 });
+  const prTitleClean = cleanDecisionProse(prContext?.title, { max: 140 });
+  const prNumLabel = (() => {
+    const m = QUALIFIED_PR_RE.exec(String(prContext?.ref ?? prRef ?? ""));
+    return m ? `PR #${m[2]}` : null;
+  })();
+  const rawGoalText = cleanDecisionProse(ctx?.goal, { max: 420 })
+    || cleanDecisionProse(ctx?.assignment, { max: 420 })
+    || (prTitleClean ? `${prNumLabel ? `${prNumLabel}: ` : ""}${prTitleClean}` : null);
+  const goalMentionsPr = Boolean(prNumLabel && new RegExp(`#${prNumLabel.replace(/^PR #/, "")}\\b`).test(rawGoalText ?? ""));
+  const prSuffix = prTitleClean
+    ? (prNumLabel && !goalMentionsPr ? `${prNumLabel}: ${prTitleClean}` : prTitleClean)
+    : null;
+  const goalText = rawGoalText && prSuffix && !rawGoalText.toLowerCase().includes(prTitleClean.toLowerCase().slice(0, 24))
+    ? clamp(`${rawGoalText.replace(/[.!?]+$/, "")} (${prSuffix}).`, 420)
+    : rawGoalText;
   const name = cleanDecisionProse(ctx?.itemName || itemName, { max: 140 });
   const goal = { title: name || null, text: goalText || null, unknown: !goalText };
   if (!goalText) unknowns.push("Goal: not stated in the source");
@@ -263,6 +293,7 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   const statusSentences = [ctx?.verified, ctx?.changed, ctx?.status]
     .flatMap((t) => splitSentences(cleanDecisionProse(t, { max: 1200 })))
     .map((s) => s.replace(/^(?:Supervisor review|Verified|Changed|Agent's latest update)\s*:\s*/i, "").replace(/^At \d{4}-\d{2}-\d{2}T[\d:]+Z,\s*/, ""))
+    .filter((s) => !INTERNAL_SUPERVISOR_STATUS_RE.test(s) && !TRUNCATED_FRAGMENT_RE.test(s))
     .map(sentenceCase)
     .filter((s) => s.length > 3);
   const seen = new Set();
@@ -389,16 +420,26 @@ export function alignActionsWithDecisionView(view, { primaryAction, secondaryAct
 }
 
 // Suggested replies are typing shortcuts, never a second copy of the option
-// buttons and never a prefilled admin bypass.
+// buttons, never a prefilled admin bypass, and never leaking internal IDs or
+// blanket approvals when the decision itself is unknown.
 export function cleanSuggestedReplies(replies, view) {
   const optionWords = (view?.decision?.options ?? []).map((o) => normalizeWords(o.value).join(" "));
+  const activePrNums = new Set(
+    (view?.status?.prs ?? [])
+      .map((p) => /#(\d{1,7})\b/.exec(String(p?.ref ?? ""))?.[1])
+      .filter(Boolean)
+  );
   return (Array.isArray(replies) ? replies : []).filter((reply) => {
     const text = asText(reply);
     if (!text.trim()) return false;
+    if (INTERNAL_ID_REPLY_RE.test(text)) return false;
     if (BYPASS_RE.test(text) || (MERGE_RE.test(text) && /\badmin\b/i.test(text))) return false;
-    // A blanket approval ("Approved — finish all remaining…") on a card that
-    // offers an admin bypass reads as approving the bypass: not offered.
-    if (/^\s*(?:approved?|yes|go ahead|proceed|ship it)\b/i.test(text) && (view?.decision?.options ?? []).some((o) => o.adminBypass)) return false;
+    // Never suggest opening a thread for an unrelated/stale PR not on this card.
+    const openPrMatch = /^\s*open\s+(?:the\s+)?[^\n]{0,60}#(\d{1,7})\s+thread\b/i.exec(text);
+    if (openPrMatch && activePrNums.size > 0 && !activePrNums.has(openPrMatch[1])) return false;
+    // A blanket approval ("Approved — finish all remaining…") is never offered
+    // on an admin-bypass card or when the decision itself is unknown.
+    if (/^\s*(?:approved?|yes|go ahead|proceed|ship it)\b/i.test(text) && (view?.decision?.unknown || (view?.decision?.options ?? []).some((o) => o.adminBypass))) return false;
     // "Proceed with the recommended option" only when an option is recommended.
     if (/\brecommend(?:ed|ation)\b/i.test(text) && !view?.recommendation?.option) return false;
     const words = normalizeWords(text).join(" ");

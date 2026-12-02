@@ -318,7 +318,7 @@ function buildStatus({ recentMessages, supplied, fallbacks, avoid, nowMs }) {
 }
 
 // Asks that carry no decision of their own ("needs your call. Answer?").
-const GENERIC_ASK_RE = /^(?:answer\??|proceed\??|continue\??|question \d+.*|.{0,60}needs your (?:call|decision|input)\.?\s*(?:answer\?)?|.{0,40}\bAnswer\?)$/i;
+const GENERIC_ASK_RE = /^(?:answer\??|proceed\??|continue\??|yes\s+or\s+no\??|approve\??|confirm\??|question \d+.*|.{0,60}needs your (?:call|decision|input)\.?\s*(?:answer\?)?|.{0,40}\bAnswer\?)$/i;
 
 export function isGenericAsk(text) {
   return GENERIC_ASK_RE.test(String(text ?? "").trim());
@@ -486,6 +486,52 @@ function humanOption(label) {
 
 // Builds the four-part context from whatever the caller can see. Inputs are
 // all optional; the result says which parts are still missing.
+// Internal Supervisor review triage notes that should never be presented to
+// the owner as "Verified / Done" work bullets.
+const INTERNAL_REVIEW_REASON_RE = /^(?:guarded:|pinned by the owner|no related thread names|close without a reason|still needs you$|no verdict from the review$|unclear duplicate$)/i;
+
+// Slices the tail of a long transcript without starting mid-word or mid-sentence
+// (prevents chopped fragments like "Eal can be tested..." or "...he previewed").
+function cleanTailSlice(text, maxChars = 800) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return "";
+  let tail = raw.length > maxChars ? raw.slice(-maxChars) : raw;
+  const wasClipped = raw.length > maxChars || /^(?:…|\.\.\.)/.test(tail);
+  if (wasClipped) {
+    tail = tail.replace(/^(?:…|\.\.\.)+/, "");
+    const newlineIdx = tail.indexOf("\n");
+    const sentenceMatch = /[.!?]\s+(?=[A-Z#*`(\[])/.exec(tail);
+    const snapIdx = sentenceMatch
+      ? (newlineIdx >= 0 && newlineIdx < sentenceMatch.index ? newlineIdx + 1 : sentenceMatch.index + sentenceMatch[0].length)
+      : (newlineIdx >= 0 && newlineIdx < 240 ? newlineIdx + 1 : -1);
+    if (snapIdx > 0 && tail.length - snapIdx >= 40) {
+      tail = tail.slice(snapIdx).trim();
+    } else if (/^[a-z]/.test(tail)) {
+      const nextSpace = tail.search(/\s+/);
+      if (nextSpace > 0 && tail.length - nextSpace >= 40) tail = tail.slice(nextSpace).trim();
+    }
+  }
+  return tail;
+}
+
+// Recovers a concrete agent offer or waiting-on decision sentence when an ask
+// came through with generic "yes"/"no" options and no structured DECISION line.
+function agentOfferOrWaitSentence(agentSummary, recentMessages = []) {
+  const texts = [
+    agentSummary,
+    ...(Array.isArray(recentMessages) ? [...recentMessages].reverse().filter((m) => m?.role === "assistant").map((m) => m.text) : [])
+  ].filter((t) => typeof t === "string" && t.trim());
+  for (const raw of texts) {
+    const cleaned = cleanTailSlice(raw, 1200);
+    const sentences = splitSentences(cleaned);
+    const offer = sentences.find((s) => /\b(?:i['’]?ll|we\s+can|want\s+me\s+to|should\s+(?:i|we))\b[^.!?\n]{4,180}\b(?:if\s+you\s+want|if\s+you['’]?d\s+like|follow[- ]?up|pr\b|retry|run\b|proceed)/i.test(s));
+    if (offer) return prose(offer, 280);
+    const waiting = sentences.find((s) => /\b(?:still\s+waiting\s+on|waiting\s+(?:on|for)\s+(?:you|the\s+owner|[A-Z][a-z]{2,20})\s+for)\b[^.!?\n]{8,220}/i.test(s));
+    if (waiting) return prose(waiting, 280);
+  }
+  return null;
+}
+
 export function buildDecisionContext({
   question = {},
   itemName = null,
@@ -528,6 +574,7 @@ export function buildDecisionContext({
     || prUserStory(prMeta?.rawBody ?? prMeta?.bodySummary)
     || (reviewBrief?.context && !/^you asked/i.test(String(reviewBrief.context)) ? prose(reviewBrief.context, 300) : null)
     || req.first
+    || (prName && prTitle ? `${prName}: ${prTitle}` : null)
     || null;
 
   // 2. What the owner assigned the agent.
@@ -554,7 +601,9 @@ export function buildDecisionContext({
   if (Array.isArray(prMeta?.gates) && prMeta.gates.length) {
     verified.push(`Gates: ${prMeta.gates.map((g) => `${g.label} ${String(g.state ?? "unknown").toLowerCase()}`).join(", ")}.`);
   }
-  if (question?.reviewedAt && question?.reviewReason) verified.push(`Supervisor review: ${prose(question.reviewReason, 200)}`);
+  if (question?.reviewedAt && question?.reviewReason && !INTERNAL_REVIEW_REASON_RE.test(String(question.reviewReason).trim())) {
+    verified.push(`Supervisor review: ${prose(question.reviewReason, 200)}`);
+  }
   for (const link of (followUp?.evidenceLinks ?? []).filter((l) => l?.verified).slice(0, 2)) {
     verified.push(`${prose(link.label ?? link.kind, 60)} verified${link.state ? ` (${String(link.state).toLowerCase()})` : ""}.`);
   }
@@ -566,7 +615,10 @@ export function buildDecisionContext({
   }
   if (reviewBrief?.whatChanged) changedParts.push(prose(reviewBrief.whatChanged, 300));
   else if (followUp?.lastMeaningfulProgress?.summary) changedParts.push(`Last progress: ${prose(followUp.lastMeaningfulProgress.summary, 240)}`);
-  else if (agentSummary && !supplied) changedParts.push({ agentUpdate: String(agentSummary).slice(-800) });
+  else if (agentSummary && !supplied) {
+    const cleanUpdate = cleanTailSlice(agentSummary, 800);
+    if (cleanUpdate) changedParts.push({ agentUpdate: cleanUpdate });
+  }
 
   let blocked = supplied?.blocked ?? null;
   if (!blocked) {
@@ -597,6 +649,7 @@ export function buildDecisionContext({
     // A clear, non-generic question title outranks a recovered phrase.
     || (titleLine && !GENERIC_ASK_RE.test(titleLine) && /\?\s*$/.test(titleLine) ? titleLine : null)
     || agentNamedDecision(agentSummary, recentMessages)
+    || agentOfferOrWaitSentence(agentSummary, recentMessages)
     || (agentOwnerAction(agentSummary, recentMessages) ? `Do this yourself: ${agentOwnerAction(agentSummary, recentMessages)}` : null)
     || (titleLine && !GENERIC_ASK_RE.test(titleLine) ? titleLine : null)
     || null;

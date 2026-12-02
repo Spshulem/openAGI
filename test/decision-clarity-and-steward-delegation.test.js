@@ -1,0 +1,339 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { buildDecisionContext } from "../src/fleet/decision-context.js";
+import { buildDecisionView, cleanDecisionProse, cleanSuggestedReplies } from "../src/fleet/decision-view.js";
+import { ActiveWorkManager, classifyOperationalBlockerDomain } from "../src/fleet/active-work.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
+
+function tmpDir(prefix = "openagi-clarity-steward-") {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+// ---------------------------------------------------------------------------
+// Part A: Decision Card Clarity & Anti-Garbage Synthesis
+// ---------------------------------------------------------------------------
+
+test("decision context strips internal Supervisor triage reasons and never starts mid-word on long summaries", () => {
+  const longPrefix = "Earlier QA run checked all read endpoints and confirmed workspace metadata. ".repeat(14);
+  const tail = "Next step: deal and company moves were only previewed on staging. Want me to open a follow-up PR for suspended-member task listing if you want?";
+  const ctx = buildDecisionContext({
+    question: {
+      id: "fq_clarity_1",
+      kind: "agent-ask",
+      title: "crm-sync #10728: follow up?",
+      body: "Yes or no?",
+      options: ["Yes", "No"],
+      reviewedAt: "2026-12-02T10:00:00Z",
+      reviewReason: "guarded: agent asked after attached PR merged/closed; review said optional follow-up PR offer"
+    },
+    prMeta: {
+      ref: "acme/crm-sync#10728",
+      title: "Support CRM task reassignment",
+      state: "MERGED"
+    },
+    agentSummary: `${longPrefix}${tail}`
+  });
+
+  // Goal falls back to PR title when no other goal source is provided.
+  assert.match(ctx.goal ?? "", /PR #10728: Support CRM task reassignment/);
+  // Internal triage note must never leak into verified bullets.
+  assert.doesNotMatch(ctx.verified ?? "", /guarded:/i);
+  // Concrete agent offer recovered as the decision instead of leaving decision unknown.
+  assert.match(ctx.decision ?? "", /follow-up PR for suspended-member task listing/i);
+  // Long summary tail starts cleanly on a sentence/word boundary (no chopped "Eal can be..." fragments).
+  assert.ok(ctx.changed && !/^(?:\.\.\.|…|[a-z]{1,4}\s)/.test(ctx.changed), `unexpected chopped tail: ${ctx.changed}`);
+
+  const view = buildDecisionView({
+    ctx,
+    options: ["Yes", "No"],
+    prContext: { ref: "acme/crm-sync#10728", title: "Support CRM task reassignment", state: "MERGED" }
+  });
+  assert.equal(view.goal.unknown, false);
+  assert.equal(view.decision.unknown, false);
+  assert.ok(!view.status.done.some((line) => /guarded:/i.test(line)));
+});
+
+test("decision view enriches Goal with PR title cleanly and drops flattened QA pipe-table residue while preserving shell pipes", () => {
+  const qaNoise = [
+    "Read objects, members, deals — Result: Pass Create the [QA #10728] task — Result: Pass; confirmed it.",
+    "...he previewed plan | Pass; the move succeeded | Run the same plan a second time: Refused.",
+    "Run cat app.log | grep error | wc -l to confirm."
+  ].join(" ");
+  const cleaned = cleanDecisionProse(qaNoise);
+  assert.doesNotMatch(cleaned, /Result:\s*Pass/i);
+  assert.doesNotMatch(cleaned, /he previewed plan/i);
+  assert.match(cleaned, /cat app\.log \| grep error \| wc -l/);
+
+  const view = buildDecisionView({
+    ctx: {
+      goal: "Prepare PR #10596 for final verification.",
+      status: "Checks failed due to shared runner saturation.",
+      decision: "Authorize one verification retry once capacity opens."
+    },
+    options: ["Approve one more run", "Hold"],
+    recommendation: { option: "Approve one more run", why: "The same suite passed on another runner." },
+    prContext: { ref: "acme/app#10596", title: "Ship bound tool for stream chat", state: "OPEN" }
+  });
+  assert.match(view.goal.text ?? "", /Prepare PR #10596 for final verification \(Ship bound tool for stream chat\)/);
+  assert.doesNotMatch(view.goal.text ?? "", /PR #10596 \(PR #10596:/);
+});
+
+test("cleanSuggestedReplies filters internal entity IDs, stale unrelated PR threads, and blanket approvals on unknown decisions", () => {
+  const unknownView = buildDecisionView({
+    ctx: { status: "Agent paused after inspecting files." },
+    options: ["Yes", "No"],
+    prContext: { ref: "acme/app#10523", title: "Fix inbox pagination", state: "OPEN" }
+  });
+  assert.equal(unknownView.decision.unknown, true);
+
+  const filtered = cleanSuggestedReplies([
+    "Route them to Supervisor 8191dbf6",
+    "Open the acme #7913 thread",
+    "Approved — finish all remaining in-scope items",
+    "Keep all six uploads untouched",
+    "Open the acme #10523 thread"
+  ], unknownView);
+
+  assert.deepEqual(filtered, [
+    "Keep all six uploads untouched",
+    "Open the acme #10523 thread"
+  ]);
+});
+
+// ---------------------------------------------------------------------------
+// Part B: Standing Service-Owner Stewards & Inter-Agent Ops Delegation
+// ---------------------------------------------------------------------------
+
+test("classifyOperationalBlockerDomain identifies safe operational blockers and strictly rejects destructive DB/data volume deletes", () => {
+  assert.equal(classifyOperationalBlockerDomain("Build failed: No space left on device (4 GiB free, below admission floor)"), "disk_cleanup");
+  assert.equal(classifyOperationalBlockerDomain("PR blocked: shared runner capacity limit hit across 4 jobs"), "runner_capacity");
+  assert.equal(classifyOperationalBlockerDomain("CI outage: load balancer unhealthy on staging"), "ci_infra");
+  assert.equal(classifyOperationalBlockerDomain("Webhook daemon crashed and health check failing"), "service_monitoring");
+
+  // Hard safety boundary: destructive storage operations must NEVER classify as safe cleanup.
+  assert.equal(classifyOperationalBlockerDomain("Disk full — should I delete the postgres data volume?"), null);
+  assert.equal(classifyOperationalBlockerDomain("Out of storage: prune persistent database volumes?"), null);
+  assert.equal(classifyOperationalBlockerDomain("No space left on device; drop table audit_logs to recover?"), null);
+  assert.equal(classifyOperationalBlockerDomain("Should we ship dark mode for settings?"), null);
+});
+
+test("ActiveWorkManager persists standing service-owner responsibilities and matches Tier 1 explicit and Tier 2 discovered stewards safely", () => {
+  const dir = tmpDir();
+  try {
+    const manager = new ActiveWorkManager({ dir, now: () => Date.parse("2026-12-02T16:00:00Z") });
+    const created = manager.trackWork({
+      project: "Infra",
+      goal: "Keep Linux builder host disk space healthy and clean up stale caches",
+      kind: "standing",
+      responsibilities: ["disk_cleanup", "runner_capacity"],
+      hostScope: "srv_linux_a",
+      threadKey: "paseo:srv_linux_a.ops_steward"
+    });
+    assert.equal(created.item.kind, "standing");
+    assert.deepEqual(created.item.responsibilities, ["disk_cleanup", "runner_capacity"]);
+    assert.equal(created.item.hostScope, "srv_linux_a");
+
+    // Updating the standing item preserves kind, responsibilities, and hostScope.
+    const updated = manager.trackWork({
+      id: created.item.id,
+      project: "Infra",
+      goal: "Keep Linux builder host disk space healthy and clean up stale caches",
+      nextAction: "Monitor free disk GiB"
+    });
+    assert.equal(updated.item.kind, "standing");
+    assert.deepEqual(updated.item.responsibilities, ["disk_cleanup", "runner_capacity"]);
+    assert.equal(updated.item.hostScope, "srv_linux_a");
+
+    // Standing items must never be demoted to archive_candidate even when old/idle.
+    const futureManager = new ActiveWorkManager({ dir, now: () => Date.parse("2026-12-20T16:00:00Z") });
+    const projectedFuture = futureManager.projectAllItems().find((it) => it.id === created.item.id);
+    assert.equal(projectedFuture?.kind, "standing");
+    assert.notEqual(projectedFuture?.followThroughState, "archive_candidate");
+
+    // Tier 1 matches same-host blocker and does not cross to a different host.
+    const threadsByKey = new Map([
+      ["paseo:srv_linux_a.ops_steward", { key: "paseo:srv_linux_a.ops_steward", kind: "paseo", title: "Infra disk steward", agentStatus: "idle", meta: { isLocalHost: true, serverId: "srv_linux_a" } }],
+      ["paseo:srv_linux_b.ops_disc", { key: "paseo:srv_linux_b.ops_disc", kind: "paseo", title: "remote-dev: Linux host disk cleanup and hardening", agentStatus: "idle", meta: { isLocalHost: true, serverId: "srv_linux_b" } }],
+      ["paseo:srv_linux_b.feature", { key: "paseo:srv_linux_b.feature", kind: "paseo", title: "Fix billing checkout disk widget", agentStatus: "idle", meta: { isLocalHost: true, serverId: "srv_linux_b" } }]
+    ]);
+
+    const tier1 = manager.findStewardForBlocker({
+      blockerText: "No space left on device during docker build",
+      host: "srv_linux_a",
+      excludeThreadKey: "paseo:srv_linux_a.worker_1",
+      threadsByKey
+    });
+    assert.equal(tier1?.source, "standing_steward");
+    assert.equal(tier1?.threadKey, "paseo:srv_linux_a.ops_steward");
+
+    // Different host falls through Tier 1 (hostScope mismatch) to Tier 2 local ops session discovery.
+    const tier2 = manager.findStewardForBlocker({
+      blockerText: "Out of storage: 2 GiB free on build runner",
+      host: "srv_linux_b",
+      excludeThreadKey: "paseo:srv_linux_b.worker_1",
+      threadsByKey
+    });
+    assert.equal(tier2?.source, "discovered_ops_session");
+    assert.equal(tier2?.threadKey, "paseo:srv_linux_b.ops_disc");
+
+    // Watch-only ops session is never selected.
+    threadsByKey.get("paseo:srv_linux_b.ops_disc").watchOnly = true;
+    const blockedTier2 = manager.findStewardForBlocker({
+      blockerText: "Out of storage: 2 GiB free on build runner",
+      host: "srv_linux_b",
+      excludeThreadKey: "paseo:srv_linux_b.worker_1",
+      threadsByKey
+    });
+    assert.equal(blockedTier2, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("FleetSupervisor delegates operational disk blockers to standing steward with 30m coalescing, single-shot escalation, and Red-Line safety", async () => {
+  const dir = tmpDir();
+  let nowMs = Date.parse("2026-12-02T16:00:00Z");
+  const delivered = [];
+  try {
+    const sup = new FleetSupervisor({
+      dataDir: dir,
+      config: { mode: "auto", review: { enabled: false }, limits: { maxSendsPerTick: 5 } },
+      skip: { sources: true, notify: true },
+      deps: {
+        now: () => nowMs,
+        executor: {
+          deliver: async (args) => {
+            delivered.push(args);
+            return { status: "sent", route: args.route };
+          }
+        }
+      }
+    });
+
+    // Register a standing disk steward on host srv_local.
+    sup.activeWork.trackWork({
+      project: "Infra",
+      goal: "Maintain free disk space and clean stale build caches",
+      kind: "standing",
+      responsibilities: ["disk_cleanup"],
+      hostScope: "srv_local",
+      threadKey: "paseo:srv_local.ops_disk"
+    });
+
+    const stewardThread = {
+      key: "paseo:srv_local.ops_disk",
+      kind: "paseo",
+      title: "Ops: Host disk cleanup steward",
+      agentStatus: "idle",
+      meta: { isLocalHost: true, serverId: "srv_local" }
+    };
+    const worker1 = {
+      key: "paseo:srv_local.worker_1",
+      kind: "paseo",
+      title: "Feature A verification",
+      agentStatus: "idle",
+      meta: { isLocalHost: true, serverId: "srv_local" }
+    };
+    const worker2 = {
+      key: "paseo:srv_local.worker_2",
+      kind: "paseo",
+      title: "Feature B verification",
+      agentStatus: "idle",
+      meta: { isLocalHost: true, serverId: "srv_local" }
+    };
+    const byKey = new Map([
+      [stewardThread.key, stewardThread],
+      [worker1.key, worker1],
+      [worker2.key, worker2]
+    ]);
+
+    // Raise two disk-full blockers + one destructive DB-volume ask + one PR merge ask.
+    const qDisk1 = sup.store.upsertQuestion({
+      dedupeKey: "disk-1",
+      kind: "agent-ask",
+      threadKey: worker1.key,
+      title: "Verification blocked: No space left on device (3 GiB free)",
+      body: "Cannot start test containers because host disk space is below admission floor.",
+      options: ["Clean host disk", "Hold"]
+    });
+    const qDisk2 = sup.store.upsertQuestion({
+      dedupeKey: "disk-2",
+      kind: "agent-ask",
+      threadKey: worker2.key,
+      title: "Build failed: Out of storage on host runner",
+      body: "Docker build cache filled the disk.",
+      options: ["Retry after cleanup", "Hold"]
+    });
+    const qDbDelete = sup.store.upsertQuestion({
+      dedupeKey: "db-del",
+      kind: "agent-ask",
+      threadKey: worker1.key,
+      title: "Disk full: delete the postgres data volume to recover space?",
+      body: "Should I delete the postgres data volume?",
+      options: ["Delete postgres data volume", "Keep"]
+    });
+    const qMerge = sup.store.upsertQuestion({
+      dedupeKey: "merge-1",
+      kind: "agent-ask",
+      mergeAsk: true,
+      threadKey: worker2.key,
+      title: "Disk checks green — merge PR #412?",
+      body: "Ready to merge PR #412 into main.",
+      options: ["Merge PR #412", "Hold"]
+    });
+    const qSettledPr = sup.store.upsertQuestion({
+      dedupeKey: "disk-settled",
+      kind: "agent-ask",
+      threadKey: worker1.key,
+      prRef: "acme/app#410",
+      title: "Verification blocked: No space left on device (2 GiB free)",
+      body: "Disk full on PR #410.",
+      options: ["Clean host disk", "Hold"]
+    });
+
+    const prs = new Map([
+      ["acme/app#410", { ref: "acme/app#410", state: "MERGED", mergedAt: "2026-12-02T16:05:00Z" }]
+    ]);
+
+    const attempted = new Set();
+    const res1 = await sup.delegateOperationalBlockers(
+      [{ id: qDisk1.id }, { id: qDisk2.id }, { id: qDbDelete.id }, { id: qMerge.id }, { id: qSettledPr.id }],
+      { byKey, prs, unreadPrs: new Set(), started: nowMs, config: sup.config, deferUi: false, typedInto: new Set(), attempted, sends: 0 }
+    );
+
+    // Both safe disk blockers delegated, ONLY ONE message sent to the steward (coalesced!),
+    // destructive DB delete, PR merge, and already-merged PR ask untouched.
+    assert.equal(res1.sentCount, 1);
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].thread.key, stewardThread.key);
+    assert.equal(delivered[0].playbook, "steward:disk_cleanup");
+    assert.match(delivered[0].message, /Do NOT delete persistent database\/data volumes/i);
+    assert.equal(res1.delegatedIds.has(qDisk1.id), true);
+    assert.equal(res1.delegatedIds.has(qDisk2.id), true);
+    assert.equal(res1.delegatedIds.has(qDbDelete.id), false);
+    assert.equal(res1.delegatedIds.has(qMerge.id), false);
+    assert.equal(res1.delegatedIds.has(qSettledPr.id), false);
+    assert.ok(sup.store.question(qDisk1.id)?.snoozedUntil);
+    assert.ok(sup.store.question(qDisk2.id)?.snoozedUntil);
+    assert.equal(sup.store.question(qDbDelete.id)?.snoozedUntil ?? null, null);
+    assert.equal(sup.store.question(qMerge.id)?.snoozedUntil ?? null, null);
+    assert.ok(sup.store.state.actions.some((a) => a.kind === "steward-delegation" && a.threadKey === stewardThread.key));
+
+    // After the 1-hour snooze expires, if qDisk1 is STILL open, it must NOT loop forever —
+    // it escalates cleanly to Needs You instead of re-snoozing!
+    nowMs += 65 * 60_000;
+    const res2 = await sup.delegateOperationalBlockers(
+      [{ id: qDisk1.id }],
+      { byKey, prs, unreadPrs: new Set(), started: nowMs, config: sup.config, deferUi: false, typedInto: new Set(), attempted: new Set(), sends: 0 }
+    );
+    assert.equal(res2.sentCount, 0);
+    assert.equal(res2.delegatedIds.size, 0);
+    assert.equal(delivered.length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
