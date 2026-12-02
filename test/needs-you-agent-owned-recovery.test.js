@@ -372,3 +372,27 @@ test("a send that may have landed stays the owner's even when its long detail is
   sup.store.recordNudge("paseo:srv.flag", { status: "failed", detail: "send failed", unconfirmed: true });
   assert.equal(sup.store.ledgerFor("paseo:srv.flag").undelivered.uncertain, true);
 });
+
+test("every send path keeps whether a send may have landed; a failure with no word on it is never retried automatically", async (t) => {
+  const { certaintyOf, withDeliveryCertainty } = await import("../src/fleet/supervisor.js");
+  const clock = { now: Date.parse("2026-12-02T20:00:00Z") };
+  const sup = supervisorFor(t, { reason: "finished", at: "2026-12-02T19:59:00Z", text: "x" }, clock);
+  const old = () => new Date(clock.now - 3 * 60 * 60_000).toISOString();
+  // A resume or owner-answer send that may have landed (Codex's reproduction):
+  // recorded the way those paths record, without the shortened detail.
+  const resumed = { status: "blocked", detail: "Message accepted by Paseo; turn start unconfirmed. No automatic resend." };
+  sup.store.recordNudge("paseo:srv.resume", { playbook: "owner-answer", status: resumed.status, ...certaintyOf(resumed) });
+  assert.equal(sup.store.ledgerFor("paseo:srv.resume").undelivered.uncertain, true);
+  assert.deepEqual(certaintyOf({ status: "sent", detail: "ok" }), {}, "a delivered send adds nothing");
+  // A failure that says nothing at all: unknown, so not the Supervisor's to retry.
+  sup.store.recordNudge("paseo:srv.silent", { playbook: "owner-message", status: "blocked" });
+  assert.equal(sup.store.ledgerFor("paseo:srv.silent").undelivered.unknown, true);
+  // One that says it delivered nothing: the Supervisor's.
+  sup.store.recordNudge("paseo:srv.safe", { playbook: "owner-message", status: "blocked", ...certaintyOf({ status: "blocked", detail: "Paseo chat is active, closed, or unavailable" }) });
+  for (const key of ["paseo:srv.resume", "paseo:srv.silent", "paseo:srv.safe"]) sup.store.state.ledger[key].undelivered.lastAt = old();
+  assert.deepEqual(sup.store.retryUndelivered(clock.now), ["paseo:srv.safe"]);
+  for (const key of ["paseo:srv.resume", "paseo:srv.silent"]) {
+    const question = withDeliveryCertainty({ kind: "deliver", threadKeys: [key], title: "1 stopped. Nudges can't get through. Nudge it?", body: "Sends keep failing: x (blocked.)." }, sup.store);
+    assert.equal(question.meta.deliveryUncertain, "true", `${key} stays the owner's`);
+  }
+});

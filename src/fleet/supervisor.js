@@ -456,10 +456,22 @@ function formatReset(iso) {
 // have landed (UNCERTAIN_DELIVERY_RE on its ledger reason, or on the
 // question's own text), else "false". cards.isSupervisorFollowThrough
 // reads it.
+// What a delivery says about whether it may have landed, for the nudge
+// ledger: the structured flag and its whole detail (kept apart from the
+// detail the ledger shortens and filters, so nothing else changes).
+export function certaintyOf(delivery) {
+  if (!delivery || delivery.status === "sent") return {};
+  return {
+    ...(delivery.unconfirmed === true ? { unconfirmed: true } : {}),
+    ...(typeof delivery.detail === "string" && delivery.detail ? { certaintyDetail: delivery.detail.slice(0, 2000) } : {})
+  };
+}
+
 export function withDeliveryCertainty(question, store) {
   const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
   const streaks = keys.map((key) => store.ledgerFor(key)?.undelivered ?? null);
-  const uncertain = streaks.some((streak) => streak?.uncertain === true || UNCERTAIN_DELIVERY_RE.test(String(streak?.reason ?? "")))
+  // Unknown counts as uncertain: the Supervisor will not retry it, so it is the owner's.
+  const uncertain = streaks.some((streak) => streak?.uncertain === true || streak?.unknown === true || UNCERTAIN_DELIVERY_RE.test(String(streak?.reason ?? "")))
     || UNCERTAIN_DELIVERY_RE.test([question.title, question.body].filter(Boolean).join(" "));
   return { ...question, meta: { ...(question.meta ?? {}), deliveryUncertain: uncertain ? "true" : "false" } };
 }
@@ -1448,7 +1460,7 @@ export class FleetSupervisor {
           sent = delivery?.status === "sent";
           if (sent) this.store.recordThreadContextRequest(thread.key, started);
           if (!sent) reason = clampText(delivery?.detail ?? delivery?.status ?? "not delivered", 120);
-          this.store.recordNudge(thread.key, { playbook: "context-request", route: delivery?.route ?? route, status: sent ? "context-request" : (delivery?.status ?? "failed") });
+          this.store.recordNudge(thread.key, { playbook: "context-request", route: delivery?.route ?? route, status: sent ? "context-request" : (delivery?.status ?? "failed") , ...certaintyOf(delivery) });
         } catch (error) {
           reason = clampText(redactSecrets(error?.message ?? "delivery failed"), 120);
         }
@@ -2350,7 +2362,7 @@ export class FleetSupervisor {
       // A send that fell back to a background route says nothing about the app.
       if ((delivery.route ?? route) === "computer-use") this.noteUiResult(thread, delivery);
       if (uiKey) typedInto.set(uiKey, delivery.status === "sent");
-      this.store.recordNudge(thread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status });
+      this.store.recordNudge(thread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status , ...certaintyOf(delivery) });
       if (delivery.status === "sent") {
         sent += 1;
         this.store.markQuestionDelivered(question.id, key);
@@ -2438,7 +2450,7 @@ export class FleetSupervisor {
       tries += 1;
       const delivery = await this.executor.deliver({ thread, message: pending.message, route, playbook: "owner-answer", ...(pending.typedOnly ? { typedOnly: true } : {}) });
       if ((delivery.route ?? route) === "computer-use") this.noteUiResult(thread, delivery);
-      this.store.recordNudge(thread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status, detail: delivery.detail ?? null, ...(delivery.unconfirmed === true ? { unconfirmed: true } : {}) });
+      this.store.recordNudge(thread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status, detail: delivery.detail ?? null, ...certaintyOf(delivery) });
       if (route === "computer-use" && UI_STALLED.test(String(delivery.detail ?? ""))) contacted.uiStalled = true;
       if (delivery.status !== "sent") continue;
       contacted.sent += 1;
@@ -2790,7 +2802,7 @@ export class FleetSupervisor {
         if (!route || (deferUi && route === "computer-use")) continue;
         const delivery = await this.executor.deliver({ thread, message: renderTemplate(body, { app: UI_APPS[app]?.name ?? app }), route, playbook: "app-restarted" });
         if ((delivery.route ?? route) === "computer-use") this.noteUiResult(thread, delivery);
-        this.store.recordNudge(thread.key, { playbook: "app-restarted", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status });
+        this.store.recordNudge(thread.key, { playbook: "app-restarted", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status , ...certaintyOf(delivery) });
         if (delivery.status !== "sent") continue;
         done.add(key);
         out.sent += 1;
@@ -3118,7 +3130,7 @@ export class FleetSupervisor {
       if ((delivery.route ?? route) === "computer-use") this.noteUiResult(thread, delivery);
       if (delivery.done) settling.push(delivery.done.then((reached) => (reached ? null : thread.key)));
       // Starts the cooldown but does not spend the no-progress nudge budget.
-      this.store.recordNudge(thread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status });
+      this.store.recordNudge(thread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status , ...certaintyOf(delivery) });
     }
     const waits = typingWaits(thread, route, deliveryState, delivery) || (risky && !route && typesLater(thread, deliveryState));
     if (thread && delivery.status !== "sent" && waits) {
@@ -3606,7 +3618,7 @@ export class FleetSupervisor {
       return enqueueBusyPaseo();
     }
     if ((delivery.route ?? route) === "computer-use") this.noteUiResult(thread, delivery);
-    this.store.recordNudge(thread.key, { playbook: "owner-message", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status });
+    this.store.recordNudge(thread.key, { playbook: "owner-message", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status , ...certaintyOf(delivery) });
     let followThroughWatch = null;
     if (delivery.status === "sent") {
       this.store.markCompletionReviewed(thread.key, this.now());
@@ -6467,7 +6479,7 @@ export class FleetSupervisor {
     // by a background route instead.
     // The policy's hash and facts, so the next decision can tell a repeat.
     const said = { sentAt, messageHash: action.messageHash ?? null, factsKey: action.factsKey ?? null, facts: action.facts ?? null };
-    const recorded = this.store.recordNudge(action.threadKey, { at, playbook: action.playbook, route: delivery.route ?? action.route, status, detail: delivery.detail ?? null, threadActivityAt, ...(delivery.unconfirmed === true ? { unconfirmed: true } : {}), ...said }, action.progressMark);
+    const recorded = this.store.recordNudge(action.threadKey, { at, playbook: action.playbook, route: delivery.route ?? action.route, status, detail: delivery.detail ?? null, threadActivityAt, ...certaintyOf(delivery), ...said }, action.progressMark);
     // A repeat-capped message (goal continuation, precedent) counts every
     // send that reached Paseo, confirmed or not: an unconfirmed one may
     // still have arrived, so it is never a free retry.

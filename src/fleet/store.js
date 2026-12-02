@@ -558,7 +558,7 @@ export class FleetStore {
     const retried = [];
     for (const [key, ledger] of Object.entries(this.state.ledger ?? {})) {
       const streak = ledger?.undelivered;
-      if (!streak?.count || streak.ackedAt || streak.uncertain === true || UNCERTAIN_DELIVERY_RE.test(String(streak.reason ?? ""))) continue;
+      if (!streak?.count || streak.ackedAt || streak.uncertain === true || streak.unknown === true || UNCERTAIN_DELIVERY_RE.test(String(streak.reason ?? ""))) continue;
       const lastAt = Date.parse(streak.lastAt ?? "");
       if (!Number.isFinite(lastAt) || now - lastAt < UNDELIVERED_RETRY_MS) continue;
       streak.ackedAt = iso(now);
@@ -603,7 +603,11 @@ export class FleetStore {
       // structured flag, and the full detail before it is shortened: a long
       // error can push "unconfirmed: may have been sent" past the cut). It
       // sticks for the streak: one send that may have landed is enough.
-      const uncertain = entry.unconfirmed === true || UNCERTAIN_DELIVERY_RE.test(detail);
+      const uncertain = entry.unconfirmed === true || UNCERTAIN_DELIVERY_RE.test(detail) || UNCERTAIN_DELIVERY_RE.test(String(entry.certaintyDetail ?? ""));
+      // A failure that came with no word at all on what happened: whether it
+      // may have landed is unknown, so the Supervisor never retries that
+      // streak on its own (retryUndelivered); the owner decides.
+      const unknown = !uncertain && !detail && !entry.certaintyDetail;
       // The Supervisor's own retry (retryUndelivered) acknowledged a streak
       // that had delivered nothing. If a retry now may have landed, that
       // acknowledgment does not cover it: only the owner resumes it, so
@@ -613,7 +617,8 @@ export class FleetStore {
         count: (prev?.count ?? 0) + 1, since: prev?.since ?? at, lastAt: at, reason,
         ackedAt: keepAck ? prev.ackedAt : null,
         ...(keepAck && prev.retriedBy ? { retriedBy: prev.retriedBy } : {}),
-        ...(uncertain || prev?.uncertain === true ? { uncertain: true } : {})
+        ...(uncertain || prev?.uncertain === true ? { uncertain: true } : {}),
+        ...(unknown || prev?.unknown === true ? { unknown: true } : {})
       };
     } else if (REACHED_STATUSES.has(status)) {
       ledger.undelivered = null;
