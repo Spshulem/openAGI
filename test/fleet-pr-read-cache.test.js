@@ -15,8 +15,8 @@ const A = "Spshulem/openAGI#1";
 const B = "Spshulem/openAGI#2";
 const C = "buildbetter-app/buildbetter#3";
 
-function pr(ref, { state = "OPEN", ci = "SUCCESS", pending = [], mergeable = "MERGEABLE", mergeState = "CLEAN", reviewedHead = true, fp = "1" } = {}) {
-  return { ref, state, ci: { state: ci, failing: [], pending }, mergeable, mergeState, codexReview: { reviewedHead, sha: null }, fingerprint: `${ref}:${fp}` };
+function pr(ref, { state = "OPEN", ci = "SUCCESS", pending = [], mergeable = "MERGEABLE", mergeState = "CLEAN", reviewedHead = true, unresolvedThreads = 0, reviewDecision = null, fp = "1" } = {}) {
+  return { ref, state, isDraft: false, ci: { state: ci, failing: [], pending }, mergeable, mergeState, reviewDecision, unresolvedThreads, codexReview: { reviewedHead, sha: null }, fingerprint: `${ref}:${fp}` };
 }
 
 // ---- PrReadCache policy -------------------------------------------------
@@ -72,7 +72,11 @@ test("PR read cache: merged and closed PRs are final; force probes every open PR
 });
 
 test("prIsWaiting covers CI, merge state, Codex and explicit waits", () => {
-  assert.equal(prIsWaiting(pr(A)), false);
+  assert.equal(prIsWaiting(pr(A)), false, "green, mergeable, reviewed, nobody asking: cleared");
+  assert.equal(prIsWaiting(pr(A, { ci: "FAILURE" })), true, "unresolved CI");
+  assert.equal(prIsWaiting(pr(A, { mergeable: "CONFLICTING", mergeState: "DIRTY" })), true, "conflict");
+  assert.equal(prIsWaiting(pr(A, { unresolvedThreads: 2 })), true, "open review threads");
+  assert.equal(prIsWaiting(pr(A, { reviewDecision: "CHANGES_REQUESTED" })), true);
   assert.equal(prIsWaiting(pr(A, { ci: "PENDING" })), true);
   assert.equal(prIsWaiting(pr(A, { ci: "SUCCESS", pending: ["x"] })), true);
   assert.equal(prIsWaiting(pr(A, { mergeState: "UNKNOWN" })), true);
@@ -263,4 +267,50 @@ test("Supervisor: choosing among a thread's PRs reuses states checked this poll"
   assert.deepEqual(h.calls.lite, [["o/r#9"]]);
   await h.supervisor.preferOpenPrs([other], h.supervisor.config, async () => ({ code: 0 }));
   assert.equal(h.calls.lite.length, 1, "a no-such-PR answer is remembered");
+});
+
+// ---- #413 freshness contracts --------------------------------------------
+
+test("Supervisor: a cache hit keeps each PR's read time and the same PR view; a probe that confirms it refreshes it", async () => {
+  const h = harness();
+  const first = (await h.scan()).prs;
+  const readAt = h.supervisor.prReadAt.get(B);
+  h.now.value += 60_000;
+  const second = (await h.scan()).prs;
+  assert.equal(h.supervisor.prReadAt.get(B), readAt, "served from cache: read time unchanged");
+  assert.equal(second.get(B), first.get(B), "the exact same PR view, so its review fingerprint cannot drift");
+  h.now.value += 15 * MIN;
+  await h.scan();
+  assert.equal(h.supervisor.prReadAt.get(B), h.now.value, "the probe re-verified every field the card shows");
+});
+
+test("Supervisor: a throttled poll leaves due PRs unread, the source paused, and read times untouched", async () => {
+  const h = harness();
+  await h.scan();
+  const readAt = h.supervisor.prReadAt.get(A);
+  h.supervisor._githubThrottle = { inflight: new Map(), blocking: () => ({ kind: "primary", message: "GitHub's GraphQL rate limit for this account is used up until 23:07 UTC.", until: "2026-12-02T23:07:59Z" }) };
+  h.now.value += 5 * MIN;
+  const { prs, unread } = await h.scan();
+  assert.ok(unread.has(A), "A was due and could not be read");
+  assert.equal(prs.has(A), false);
+  assert.ok(prs.has(B), "B was not due: still served");
+  assert.equal(h.supervisor.prReadAt.get(A), readAt);
+  assert.equal(h.supervisor.sourceHealth.entry("github").status, "paused");
+  assert.equal(h.calls.probe.length, 0);
+});
+
+test("Supervisor: a scan served from the cache dates GitHub as of its last real answer, live only within the policy", async () => {
+  const { buildFreshness } = await import("../src/fleet/freshness.js");
+  const h = harness();
+  await h.scan();
+  const checkedAt = h.now.value;
+  h.now.value += 3 * MIN;
+  await h.scan();
+  const entry = h.supervisor.sourceHealth.entry("github");
+  assert.equal(Date.parse(entry.lastSuccessAt), checkedAt, "never stamped now");
+  const view = (now) => buildFreshness(h.supervisor.store.sourceHealthState(), { now, lastTickAt: new Date(now).toISOString(), scanIntervalMs: h.supervisor.scanIntervalMs }).sources.find((src) => src.id === "github");
+  assert.equal(view(h.now.value).status, "live");
+  // A waits (CI running): live up to pollMs + two scans, then stale ("as of").
+  assert.equal(view(checkedAt + 5 * MIN + 30_000).status, "live");
+  assert.equal(view(checkedAt + 7 * MIN).status, "stale");
 });

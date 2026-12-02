@@ -7828,9 +7828,16 @@ export class FleetSupervisor {
     const ask = [...new Set([...plan.probe, ...plan.full])];
     if (plan.serve.size) this.usage.api("github", { cached: plan.serve.size, caller: "scan:cached" });
     const cooling = throttle.blocking({ background: true });
+    // GitHub evidence counts as live while it is within the poll policy:
+    // waiting PRs (every merge card's among them) are checked every pollMs,
+    // others every idleProbeMs; a scan's interval of slack on top.
+    const staleAfterMs = (plan.waitingCount ? cache.pollMs : cache.idleProbeMs) + 2 * this.scanIntervalMs;
     if (!ask.length) {
-      // Nothing due: every PR's last check stands within the poll policy.
-      if (!cooling) this.sourceHealth.ok("github", { at, detail: `${plan.serve.size} PR${plan.serve.size === 1 ? "" : "s"} unchanged since the last GitHub check` });
+      // Nothing due: the source stays as of GitHub's last real answer, never
+      // stamped now (its cards say "as of" once that is outside the policy).
+      if (!cooling && Number.isFinite(cache.lastCheckAt)) {
+        this.sourceHealth.ok("github", { at: cache.lastCheckAt, staleAfterMs, detail: `${plan.serve.size} PR${plan.serve.size === 1 ? "" : "s"} unchanged since the last GitHub check` });
+      }
       return out;
     }
     if (cooling) {
@@ -7895,9 +7902,9 @@ export class FleetSupervisor {
       if (held && missing) this.sourceHealth.paused("github", FRESHNESS_REASONS.GITHUB_QUOTA, { detail: "GraphQL budget ran out during this scan", nextRetryAt: held.until ?? null, at });
       else if (missing && !answered) this.sourceHealth.error("github", { detail: "GitHub answered no PR this scan", nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
       else if (missing) {
-        this.sourceHealth.ok("github", { at });
+        this.sourceHealth.ok("github", { at, staleAfterMs });
         this.sourceHealth.error("github", { detail: `${missing} of ${ask.length} PRs unread this scan; their cards show their last read`, nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
-      } else this.sourceHealth.ok("github", { at });
+      } else this.sourceHealth.ok("github", { at, staleAfterMs });
       return out;
     } catch (error) {
       sourceErrors.github = clampText(error?.message, 200);

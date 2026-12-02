@@ -18,19 +18,25 @@
 
 const FINAL_STATES = new Set(["MERGED", "CLOSED"]);
 const WAIT_ROLLUPS = new Set(["PENDING", "EXPECTED"]);
+const FAILED_ROLLUPS = new Set(["FAILURE", "ERROR"]);
+const WAIT_MERGE_STATES = new Set(["UNKNOWN", "DIRTY", "BEHIND"]);
 const MAX_ENTRIES = 1000;
 
-// Whether something is waiting on this PR that GitHub, not an agent, will
-// change: CI still running, a merge state GitHub has not computed, Codex
-// not yet reviewed on the head, or an explicit wait (an open question about
-// it). A waiting PR is probed every pollMs; once that clears, every
-// idleProbeMs.
+// Whether something unresolved is waiting on this PR: CI running or failed,
+// a merge state not computed or in conflict, review not settled (Codex not
+// on the head, open threads, changes requested), or an explicit wait (an
+// open question about it, which every merge card is). A waiting PR is
+// probed every pollMs; once cleared (green, mergeable, reviewed, nobody
+// asking), every idleProbeMs.
 export function prIsWaiting(pr, { explicit = false } = {}) {
   if (!pr || FINAL_STATES.has(pr.state)) return false;
   if (explicit) return true;
-  if (WAIT_ROLLUPS.has(pr.ci?.state) || (pr.ci?.pending?.length ?? 0) > 0) return true;
-  if (pr.mergeable === "UNKNOWN" || pr.mergeState === "UNKNOWN") return true;
-  if (pr.codexReview?.reviewedHead === false) return true;
+  // CI running, or failed and waiting for the fix push.
+  if (WAIT_ROLLUPS.has(pr.ci?.state) || FAILED_ROLLUPS.has(pr.ci?.state) || (pr.ci?.pending?.length ?? 0) > 0) return true;
+  // Merge state not computed yet, or a conflict / out-of-date branch to resolve.
+  if (pr.mergeable === "UNKNOWN" || pr.mergeable === "CONFLICTING" || WAIT_MERGE_STATES.has(pr.mergeState)) return true;
+  // Review not settled: Codex not on the head, threads open, changes requested.
+  if (pr.codexReview?.reviewedHead === false || (pr.unresolvedThreads ?? 0) > 0 || pr.reviewDecision === "CHANGES_REQUESTED") return true;
   return false;
 }
 
@@ -46,6 +52,9 @@ export class PrReadCache {
     this.entries = new Map();
     // ref -> { state, at }: state-only reads of PRs this does not read in full.
     this.lite = new Map();
+    // When GitHub last answered a probe or full read here (ms), for the
+    // source's freshness on scans that served everything from the cache.
+    this.lastCheckAt = null;
   }
 
   get(ref) {
@@ -83,10 +92,12 @@ export class PrReadCache {
     const serve = new Map();
     const probe = [];
     const full = [];
+    let waitingCount = 0;
     for (const ref of refs) {
       const entry = this.entries.get(ref);
       if (!entry?.pr) { full.push(ref); continue; }
       entry.waiting = prIsWaiting(entry.pr, { explicit: waiting.has(ref) });
+      if (entry.waiting) waitingCount += 1;
       if (FINAL_STATES.has(entry.pr.state)) { serve.set(ref, entry.pr); continue; }
       // A full read taken without a fingerprint cannot be compared: read again.
       if (!entry.fingerprint) { full.push(ref); continue; }
@@ -94,7 +105,7 @@ export class PrReadCache {
       if (force || at - entry.checkedAt >= every) probe.push(ref);
       else serve.set(ref, entry.pr);
     }
-    return { serve, probe, full };
+    return { serve, probe, full, waitingCount };
   }
 
   // probes: ref -> probe ({ state, fingerprint, ... } | null for "no such
@@ -106,6 +117,7 @@ export class PrReadCache {
     for (const [ref, probe] of probes) {
       const entry = this.entries.get(ref);
       if (!entry) continue;
+      this.lastCheckAt = at;
       if (!probe || !probe.fingerprint || probe.fingerprint !== entry.fingerprint) { moved.push(ref); continue; }
       entry.checkedAt = at;
     }
@@ -132,6 +144,7 @@ export class PrReadCache {
     const at = this.now();
     this.entries.delete(ref);
     this.entries.set(ref, { pr, fullAt: at, checkedAt: at, fingerprint: pr?.fingerprint ?? null, waiting: false });
+    this.lastCheckAt = at;
     while (this.entries.size > this.maxEntries) this.entries.delete(this.entries.keys().next().value);
   }
 

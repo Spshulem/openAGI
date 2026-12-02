@@ -66,8 +66,12 @@ export class SourceHealth {
     return this.state[source];
   }
 
-  ok(source, { at = this.now(), nextRetryAt = null, detail = null } = {}) {
+  // staleAfterMs: this source's own window when its policy reads less often
+  // than every scan (GitHub PRs behind the PR read cache); never shorter
+  // than the scan's.
+  ok(source, { at = this.now(), nextRetryAt = null, detail = null, staleAfterMs = null } = {}) {
     const entry = this.entry(source);
+    entry.staleAfterMs = Number.isFinite(staleAfterMs) && staleAfterMs > 0 ? staleAfterMs : null;
     entry.lastAttemptAt = iso(at);
     entry.lastSuccessAt = iso(at);
     entry.status = "live";
@@ -119,7 +123,8 @@ export function buildFreshness(health, { now = Date.now(), lastTickAt = null, sc
     let status = entry.status ?? "unknown";
     let reason = entry.reason ?? null;
     const successMs = toMs(entry.lastSuccessAt);
-    if (status === "live" && (successMs === null || now - successMs > staleAfterMs)) {
+    const limit = Number.isFinite(entry.staleAfterMs) ? Math.max(staleAfterMs, entry.staleAfterMs) : staleAfterMs;
+    if (status === "live" && (successMs === null || now - successMs > limit)) {
       status = "stale";
       reason = FRESHNESS_REASONS.SCAN_STALE;
     }
