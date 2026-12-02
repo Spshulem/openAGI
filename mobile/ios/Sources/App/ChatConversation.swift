@@ -1045,8 +1045,11 @@ final class ChatConversation {
 
     // Detached replies to find again, or hub-queued work still waiting or
     // running (in case /events is down): keep checking while active.
+    // Also while history can't be read (so "retrying" is true) and while
+    // main runs a turn here (so the status line follows it if /events drops).
     private var needsPolling: Bool {
         messages.contains(where: { $0.isDetached || ChatTurnRecovery.checksReceipt($0) }) || (hubQueueAvailable && (!queue.isEmpty || hubRunning != nil || !removeAfterUpload.isEmpty))
+            || offlineSince != nil || !(lastPage?.inFlight ?? []).isEmpty
     }
 
     private func startRecoveryIfNeeded() {
@@ -1158,6 +1161,8 @@ final class ChatConversation {
             refreshApplied = sequence
             historyStatus = .offline
             offlineSince = offlineSince ?? Date()
+            // Keep trying (with backoff) until main answers again.
+            startRecoveryIfNeeded()
         }
     }
 
