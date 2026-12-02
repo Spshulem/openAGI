@@ -8113,7 +8113,9 @@ export class FleetSupervisor {
           {
             decisionsConfig: this.config.decisions,
             env: this.deps.env ?? process.env,
-            fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl
+            fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl,
+            meter: (record) => this.usage.model("decisions:precedent", record),
+            modelPaused: Boolean(this.modelBudgetPause())
           }
         );
         // Recheck live mode, question status, mute, and in-flight/recent owner

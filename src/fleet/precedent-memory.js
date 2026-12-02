@@ -1347,7 +1347,8 @@ export class OwnerPrecedentStore {
               url,
               model,
               timeoutMs: Number(decisionsConfig.timeoutMs) || DEFAULT_DECISIONS_TIMEOUT_MS,
-              fetchImpl
+              fetchImpl,
+              meter
             });
             if (semRes.ok) {
               const pRedLine = semRes.probabilities.get("crosses_red_line") ?? 1;

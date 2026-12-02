@@ -867,3 +867,82 @@ test("semantic precedent cache invalidates when question body, askContext, or ac
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("open-question precedent re-evaluation honors modelBudgetPause and meters Decisions requests", async () => {
+  const dir = tmpDir("openagi-reeval-budget-");
+  try {
+    let fetchCalls = 0;
+    const thread = {
+      key: "paseo:srv_local.agent_budget",
+      kind: "paseo",
+      title: "Cache cleanup ask",
+      repo: "org/app",
+      branch: "feat/cache",
+      agentStatus: "idle",
+      lastAgentAt: "2026-12-02T14:00:00.000Z",
+      lastAgentText: "Host disk low. Clean stale docker build cache?",
+      meta: { isLocalHost: true, paseoServerId: "srv_local", paseoAgentId: "agent_budget" }
+    };
+    const sup = new FleetSupervisor({
+      dataDir: dir,
+      config: {
+        enabled: false,
+        mode: "auto",
+        decisions: { enabled: true, apiKey: "sk-test-valid-key-1234567890" },
+        review: { enabled: false },
+        storage: { enabled: false },
+        paseo: { enabled: true, only: true }
+      },
+      skip: { github: true, bb3: true, lb: true, localVerify: true },
+      deps: {
+        listPaseoThreads: async () => [thread],
+        decisionsFetch: async () => {
+          fetchCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              answers: [
+                { name: "opt_0_matches_precedent", probability: 0.2 },
+                { name: "opt_1_matches_precedent", probability: 0.1 },
+                { name: "crosses_red_line", probability: 0.05 },
+                { name: "requires_owner_judgment", probability: 0.9 }
+              ],
+              usage: { prompt_tokens: 100, completion_tokens: 10 }
+            })
+          };
+        },
+        executor: { deliver: async () => ({ status: "sent", route: "paseo-send" }) }
+      }
+    });
+    for (let i = 0; i < 3; i += 1) {
+      sup.precedentMemory.recordOwnerDecision({
+        question: { kind: "agent-ask", title: "Disk space low: prune stale docker caches?", body: "Prune stale caches?" },
+        answer: "Prune caches",
+        repo: "org/app"
+      });
+    }
+    sup.store.upsertQuestion({
+      kind: "agent-ask",
+      dedupeKey: "agent-ask:paseo:srv_local.agent_budget:disk",
+      threadKey: thread.key,
+      title: "Host disk space low during verification",
+      body: "Runner disk has 3 GiB free. Clean stale docker build cache?",
+      options: ["Clean stale docker cache", "Hold"]
+    });
+
+    // When model budget is paused, saved-question reevaluation must make ZERO Decisions requests.
+    sup.modelBudgetPause = () => ({ reason: "budget", detail: "daily limit reached" });
+    await sup.tick({ reason: "budget-paused" });
+    assert.equal(fetchCalls, 0, "must not call /v1/decisions when modelBudgetPause() is active");
+
+    // Once budget is available, saved-question reevaluation meters its Decisions call under decisions:precedent.
+    sup.modelBudgetPause = () => null;
+    await sup.tick({ reason: "budget-active" });
+    assert.ok(fetchCalls >= 1, "should call /v1/decisions once budget pause clears");
+    const stageCalls = sup.usage.summary()?.today?.models?.["decisions:precedent"]?.calls ?? 0;
+    assert.ok(stageCalls >= 1, "saved-question precedent Decisions call must be metered");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
