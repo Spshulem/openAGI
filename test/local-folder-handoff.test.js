@@ -204,3 +204,83 @@ test("an unavailable source or a non-Paseo destination is refused before anythin
   assert.equal(notPaseo.ok, false);
   assert.match(notPaseo.error, /only be handed to a Paseo chat/);
 });
+
+// Release coordinator (8191dbf6), 2026-12-02: two ready computers
+// (BuildBots-Mac-mini.local and Spencers-MacBook-Pro-3.local) and a relayed
+// request: pick the one that has the folder, ask only if still ambiguous,
+// and name the computers instead of "unnamed".
+test("with several ready computers and none named, the one that has the folder is the source", async (t) => {
+  const { home } = fixtureHome(t);
+  const emptyHome = tmp(t, "handoff-empty-home-");
+  fs.mkdirSync(path.join(emptyHome, "Downloads"), { recursive: true });
+  const dataDir = tmp(t, "handoff-haspath-");
+  const supervisor = new FleetSupervisor({ dataDir, runtime: { events: { emit() {} } }, config: { enabled: false, mode: "propose", paseo: { enabled: false } }, deps: { executor: { deliver: async () => ({ status: "sent" }) } } });
+  const key = "paseo:host.website";
+  supervisor.threadDetail = async (k) => (k === key ? { title: "Website (fixture)" } : null);
+  const caps = {
+    "node-main": createLocalFilesCapability({ home: emptyHome, env: {}, outboxDir: tmp(t, "main-outbox-") }),
+    "node-mini": createLocalFilesCapability({ home: emptyHome, env: {}, outboxDir: tmp(t, "mini-outbox-") }),
+    "node-mbp": createLocalFilesCapability({ home, env: {}, outboxDir: tmp(t, "mbp-outbox-") })
+  };
+  const build = (withMain, mbpHome = home) => {
+    caps["node-mbp"] = createLocalFilesCapability({ home: mbpHome, env: {}, outboxDir: tmp(t, "mbp-outbox-") });
+    const nodes = [
+      ...(withMain ? [readyNode("node-main", "buildbot3 (main)", LOCAL_FILES_CAPABILITY, { local: true })] : []),
+      readyNode("node-mini", "BuildBots-Mac-mini.local", LOCAL_FILES_CAPABILITY),
+      readyNode("node-mbp", "Spencers-MacBook-Pro-3.local", LOCAL_FILES_CAPABILITY)
+    ];
+    const runtime = { fleetSupervisor: supervisor, nodeCapabilities: { refresh: async () => nodes, list: () => nodes, resolve: () => null,
+      dispatch: async (nodeId, _c, op, payload) => caps[nodeId].invoke(op, payload) } };
+    const tools = new ToolRegistry();
+    tools.bindPendingActions(new PendingActionStore({ dir: path.join(dataDir, `pending-${Math.random()}`) }));
+    registerLocalFileHandoffTool(tools, runtime);
+    return tools;
+  };
+  const relayed = { sessionId: "chat:relay", channel: "local", from: "user" };
+
+  // Two Macs, no device on the request: only the MacBook has the folder.
+  let tools = build(false);
+  let asked = await tools.invoke("fleet_handoff_local_files", { key, path: "~/Downloads/Pull" }, relayed);
+  assert.equal(asked.result?.status, "awaiting_confirmation", asked.error);
+  let pending = tools.pendingActions.get(asked.result.actionId);
+  assert.equal(pending.args.sourceNodeId, "node-mbp");
+  assert.equal(pending.args.sourceVia, "has-path");
+  assert.match(pending.summary, /from Spencers-MacBook-Pro-3\.local \(the only ready computer that has it\)/);
+
+  // The main stood in for "this computer" (relayed, nothing named) and does not have it.
+  tools = build(true);
+  asked = await tools.invoke("fleet_handoff_local_files", { key, path: "~/Downloads/Pull" }, relayed);
+  assert.equal(tools.pendingActions.get(asked.result.actionId).args.sourceNodeId, "node-mbp");
+
+  // A named computer is never swapped for the one that has it.
+  const named = await tools.invoke("fleet_handoff_local_files", { key, path: "~/Downloads/Pull", source: "buildbot3 (main)" }, relayed);
+  assert.equal(named.ok, false);
+
+  // The owner's own sending device is never swapped either.
+  const fromMini = await build(false).invoke("fleet_handoff_local_files", { key, path: "~/Downloads/Pull" }, { ...relayed, __owner: { nodeId: "node-mini" } });
+  assert.equal(fromMini.ok, false);
+
+  // Nobody has it: ask, naming the computers.
+  tools = build(false, emptyHome);
+  const none = await tools.invoke("fleet_handoff_local_files", { key, path: "~/Downloads/Pull" }, relayed);
+  assert.equal(none.ok, false);
+  assert.match(none.error, /None of the ready computers \(BuildBots-Mac-mini\.local \(node-mini\), Spencers-MacBook-Pro-3\.local \(node-mbp\)\)/);
+  assert.doesNotMatch(none.error, /unnamed/);
+
+  // Both have it: ask, naming both.
+  caps["node-mini"] = createLocalFilesCapability({ home, env: {}, outboxDir: tmp(t, "mini-outbox2-") });
+  tools = build(false);
+  const both = await tools.invoke("fleet_handoff_local_files", { key, path: "~/Downloads/Pull" }, relayed);
+  assert.equal(both.ok, false);
+  assert.match(both.error, /BuildBots-Mac-mini\.local .*Spencers-MacBook-Pro-3\.local .*all have ~\/Downloads\/Pull; name the computer/);
+});
+
+test("computer names in a 'which computer' question are names, never 'unnamed'", () => {
+  const nodes = [readyNode("2b6f0c1e", null, "computer-use"), readyNode("node-mbp", "Spencers-MacBook-Pro-3.local", "computer-use")];
+  assert.throws(() => resolveSourceNode({ list: () => nodes, resolve: () => null }, "computer-use", { context: {} }), (error) => {
+    assert.equal(error.code, "AMBIGUOUS_SOURCE");
+    assert.match(error.message, /\(2b6f0c1e, Spencers-MacBook-Pro-3\.local \(node-mbp\)\)/);
+    assert.doesNotMatch(error.message, /unnamed/);
+    return true;
+  });
+});

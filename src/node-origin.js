@@ -24,7 +24,7 @@ export function resolveSourceNode(facade, capabilityId, { selector = null, conte
   const raw = typeof selector === "string" ? selector.trim() : "";
   const wantsThisDevice = !raw || isThisDeviceSelector(raw);
   const originId = typeof context?.__owner?.nodeId === "string" && context.__owner.nodeId ? context.__owner.nodeId : null;
-  const describe = (list) => list.map((entry) => `${entry.name || "unnamed"} (${entry.nodeId})`).join(", ");
+  const describe = describeNodes;
 
   if (raw && !wantsThisDevice) {
     const named = facade?.resolve?.(capabilityId, { nodeId: raw, nodeName: raw }) ?? null;
@@ -44,5 +44,16 @@ export function resolveSourceNode(facade, capabilityId, { selector = null, conte
   }
   if (ready.length === 1) return { node: ready[0], via: "only" };
   if (!ready.length) throw new Error(`No paired computer is ready for ${capabilityId}.`);
-  throw new Error(`More than one computer is ready (${describe(ready)}) and this message's device is not one of them; name the computer to use.`);
+  // Callers that can tell the candidates apart (the one that has a path)
+  // read error.candidates; everyone else shows the message.
+  const error = new Error(`More than one computer is ready (${describe(ready)}) and this message's device is not one of them; name the computer to use.`);
+  error.code = "AMBIGUOUS_SOURCE";
+  error.candidates = ready;
+  throw error;
+}
+
+// "Spencers-MacBook-Pro-3.local (node-1)": the name the owner knows, and the
+// id only when the node has no other name. Never "unnamed".
+export function describeNodes(list) {
+  return list.map((entry) => (entry.name && entry.name !== entry.nodeId ? `${entry.name} (${entry.nodeId})` : String(entry.nodeId))).join(", ");
 }

@@ -11,7 +11,7 @@
 // is the destination-side receipt: where the archive landed on that host,
 // its size and its sha256. Nothing is published or logged with its content.
 import { LOCAL_FILES_CAPABILITY } from "../local-files-capability.js";
-import { resolveSourceNode } from "../node-origin.js";
+import { describeNodes, resolveSourceNode } from "../node-origin.js";
 
 const KEY_MAX = 200;
 const NOTE_MAX = 2000;
@@ -27,6 +27,23 @@ function skippedText(skipped = {}) {
   if (skipped.links) parts.push(`${skipped.links} link${skipped.links === 1 ? "" : "s"}`);
   if (skipped.other) parts.push(`${skipped.other} other`);
   return parts.length ? `; skipped ${parts.join(", ")}` : "";
+}
+
+// Several computers are ready and nothing says which one: ask each one,
+// read-only (inspect), whether it has this path. Exactly one: that is the
+// source. None or several: the owner names it, with the computers named.
+async function computerWithPath(caps, candidates, filePath) {
+  const found = [];
+  for (const node of candidates) {
+    try {
+      const info = await caps.dispatch(node.nodeId, LOCAL_FILES_CAPABILITY, "inspect", { path: filePath });
+      found.push({ node, info });
+    } catch { /* not there, not shared, or not reachable */ }
+  }
+  if (found.length === 1) return found[0];
+  const where = describeNodes(candidates);
+  if (!found.length) throw new Error(`None of the ready computers (${where}) has ${filePath.slice(0, 200)} in a shared folder; name the computer it is on.`);
+  throw new Error(`${describeNodes(found.map((f) => f.node))} all have ${filePath.slice(0, 200)}; name the computer to copy it from.`);
 }
 
 async function chatName(supervisor, key) {
@@ -67,8 +84,33 @@ export function registerLocalFileHandoffTool(registry, runtime) {
       if (!name) throw new Error(`No coding chat with key "${key.slice(0, 80)}". Call fleet_status for the current keys.`);
       if (!key.startsWith("paseo:")) throw new Error("Files can only be handed to a Paseo chat (it uploads them to the machine the chat runs on).");
       await runtime.nodeCapabilities?.refresh?.();
-      const { node, via } = resolveSourceNode(runtime.nodeCapabilities, LOCAL_FILES_CAPABILITY, { selector: args.source ?? null, context });
-      const info = await runtime.nodeCapabilities.dispatch(node.nodeId, LOCAL_FILES_CAPABILITY, "inspect", { path: String(args.path ?? "") });
+      const requested = String(args.path ?? "");
+      let node; let via; let info = null;
+      try {
+        ({ node, via } = resolveSourceNode(runtime.nodeCapabilities, LOCAL_FILES_CAPABILITY, { selector: args.source ?? null, context }));
+      } catch (error) {
+        if (error?.code !== "AMBIGUOUS_SOURCE") throw error;
+        const hit = await computerWithPath(runtime.nodeCapabilities, error.candidates ?? [], requested);
+        ({ node, info } = hit);
+        via = "has-path";
+      }
+      if (!info) {
+        try {
+          info = await runtime.nodeCapabilities.dispatch(node.nodeId, LOCAL_FILES_CAPABILITY, "inspect", { path: requested });
+        } catch (error) {
+          // No computer named and no sending device known (a relayed
+          // request), so the main stood in for "this computer" and does
+          // not have it: the ready computer that does. A named computer, or
+          // the owner's own sending device, is never swapped for another.
+          const guessed = via === "origin" && !(typeof context?.__owner?.nodeId === "string" && context.__owner.nodeId)
+            && !(typeof args.source === "string" && args.source.trim());
+          const others = guessed ? (runtime.nodeCapabilities.list?.(LOCAL_FILES_CAPABILITY) ?? [])
+            .filter((entry) => entry.nodeId !== node.nodeId && entry.capabilities?.some?.((c) => c.id === LOCAL_FILES_CAPABILITY && c.ready)) : [];
+          if (!others.length) throw error;
+          ({ node, info } = await computerWithPath(runtime.nodeCapabilities, others, requested));
+          via = "has-path";
+        }
+      }
       return {
         key, chatName: String(name).slice(0, 80),
         sourceNodeId: node.nodeId, sourceName: String(node.name || node.nodeId).slice(0, 80), sourceVia: via,
@@ -77,7 +119,7 @@ export function registerLocalFileHandoffTool(registry, runtime) {
       };
     },
     approvalDedupeKey: (args, context) => `local-handoff:${context?.sessionId ?? ""}:${args.sourceNodeId}:${args.path}:${args.key}:${args.files}:${args.bytes}`,
-    summarize: (args) => `Copy ${args.path} (${args.kind === "file" ? "file" : `folder, ${args.files} file${args.files === 1 ? "" : "s"}`}, ${kb(args.bytes)}${skippedText(args.skipped)}) from ${args.sourceName}${args.sourceVia === "origin" ? " (this device)" : ""} into ${args.chatName} (${args.key}). It is uploaded to the machine that chat runs on and nowhere else.`,
+    summarize: (args) => `Copy ${args.path} (${args.kind === "file" ? "file" : `folder, ${args.files} file${args.files === 1 ? "" : "s"}`}, ${kb(args.bytes)}${skippedText(args.skipped)}) from ${args.sourceName}${args.sourceVia === "origin" ? " (this device)" : args.sourceVia === "has-path" ? " (the only ready computer that has it)" : ""} into ${args.chatName} (${args.key}). It is uploaded to the machine that chat runs on and nowhere else.`,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
       const supervisor = runtime.fleetSupervisor;
