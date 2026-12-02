@@ -415,4 +415,70 @@ final class FleetOverlayTests: XCTestCase {
     approvals.toggleOverlayExpanded()
     XCTAssertTrue(approvals.overlayExpanded)
   }
+
+  func testStateDecodesPreferencesAndAdminMergeEligibility() throws {
+    let state = try JSONDecoder().decode(FleetState.self, from: Data("""
+      {
+        "mode": "auto",
+        "enabled": true,
+        "running": false,
+        "preferences": {
+          "autoApprove": false,
+          "mergePolicy": "admin_when_owner_approves",
+          "allowAdminMergeOnOwnerApproval": true,
+          "cadence": "balanced"
+        },
+        "cards": [
+          {
+            "id": "fq_10523",
+            "questionId": "fq_10523",
+            "needsYou": true,
+            "kind": "agent_ask",
+            "prRef": "org/repo#10523",
+            "prUrl": "https://github.com/org/repo/pull/10523",
+            "ciState": "SUCCESS",
+            "adminMergeEligible": true
+          },
+          {
+            "id": "fq_plain",
+            "questionId": "fq_plain",
+            "needsYou": true,
+            "kind": "agent_ask"
+          }
+        ],
+        "questions": []
+      }
+      """.utf8))
+    XCTAssertEqual(state.status.mode, "auto")
+    XCTAssertEqual(state.status.autoApprove, false)
+    XCTAssertTrue(state.status.allowAdminMergeOnOwnerApproval)
+    XCTAssertEqual(state.cards.count, 2)
+    XCTAssertTrue(state.cards[0].adminMergeEligible)
+    XCTAssertEqual(state.cards[0].prRef, "org/repo#10523")
+    XCTAssertFalse(state.cards[1].adminMergeEligible)
+
+    let preview = try JSONDecoder().decode(FleetAdminMergeResponse.self, from: Data("""
+      {
+        "result": {
+          "ok": true,
+          "status": "preview",
+          "prRef": "org/repo#10523",
+          "detail": "Admin Merge would squash-merge org/repo#10523 at ab646ba.",
+          "consent": {
+            "token": "tok_123",
+            "action": "squash",
+            "repo": "org/repo",
+            "number": 10523,
+            "headSha": "ab646ba98fc",
+            "baseRef": "main",
+            "expiresAt": "2026-12-02T16:10:00.000Z"
+          }
+        }
+      }
+      """.utf8))
+    XCTAssertEqual(preview.result?.ok, true)
+    XCTAssertEqual(preview.result?.consent?.token, "tok_123")
+    XCTAssertEqual(preview.result?.consent?.number, 10523)
+    XCTAssertEqual(preview.result?.consent?.payload["baseRef"] as? String, "main")
+  }
 }

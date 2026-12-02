@@ -1020,8 +1020,10 @@ struct SupervisorWorkspaceView: View {
       .help("Scan coding agents now (⌘R)")
 
       Menu {
-        if let currentMode = fleet.status?.mode {
-          Menu("Supervisor Mode (\(currentMode.capitalized))") {
+        if let currentMode = fleet.status?.mode, !currentMode.isEmpty {
+          let chatAutoApprove = fleet.status?.autoApprove ?? true
+          let isSplitAuto = currentMode == "auto" && !chatAutoApprove
+          Menu(isSplitAuto ? "Background Scans (Auto · Chat: Ask)" : "Background Scans (\(currentMode.capitalized))") {
             ForEach(["observe", "propose", "auto"], id: \.self) { mode in
               Button {
                 Task { await supervisor.setFleetMode(mode) }
@@ -1031,6 +1033,26 @@ struct SupervisorWorkspaceView: View {
                 } else {
                   Text(mode.capitalized)
                 }
+              }
+            }
+          }
+          Menu("Direct Chat Actions (\(chatAutoApprove ? "Auto" : "Ask"))") {
+            Button {
+              Task { await supervisor.setFleetAutoApprove(true) }
+            } label: {
+              if chatAutoApprove {
+                Label("Auto (run direct commands)", systemImage: "checkmark")
+              } else {
+                Text("Auto (run direct commands)")
+              }
+            }
+            Button {
+              Task { await supervisor.setFleetAutoApprove(false) }
+            } label: {
+              if !chatAutoApprove {
+                Label("Ask ('yes NN' confirm)", systemImage: "checkmark")
+              } else {
+                Text("Ask ('yes NN' confirm)")
               }
             }
           }

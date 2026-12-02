@@ -39,6 +39,7 @@ const WIZARD_FIELDS = [
   "OPENAGI_ALLOW_INSECURE_NODE_RELAY",
   "OPENAGI_PUBLIC_URL",
   "OPENAGI_DAILY_USD_LIMIT", "OPENAGI_TIMEZONE",
+  "OPENAGI_FLEET_MODE", "OPENAGI_SUPERVISOR_AUTO_APPROVE",
   "EXA_API_KEY", "TAVILY_API_KEY", "FIRECRAWL_API_KEY", "BRAVE_API_KEY",
   "PERPLEXITY_API_KEY", "SERPAPI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CSE_ID",
   "WEB_SEARCH_PROVIDER",
@@ -411,7 +412,20 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {} } = {}) {
     </div>
 
     <div class="step">
-      <h2>8 / 8 · spending</h2>
+      <h2>8 / 8 · autonomy &amp; spending</h2>
+      <h3>Supervisor autonomy</h3>
+      <p>Choose how much work OpenAGI progresses automatically. Hard Red Lines (PR merges, production deploys, external customer sends, spend, destructive deletes, and credentials) always wait for your approval.</p>
+      <label>Background scans (<code>OPENAGI_FLEET_MODE</code>)</label>
+      <select name="OPENAGI_FLEET_MODE">
+        <option value="auto" ${val("OPENAGI_FLEET_MODE", "auto") === "auto" ? "selected" : ""}>Auto (Recommended) — progress routine work, precedents, and nudges automatically</option>
+        <option value="propose" ${val("OPENAGI_FLEET_MODE", "auto") === "propose" ? "selected" : ""}>Propose — plan nudges for your review before sending</option>
+        <option value="observe" ${val("OPENAGI_FLEET_MODE", "auto") === "observe" ? "selected" : ""}>Observe — read-only monitoring</option>
+      </select>
+      <label>Direct chat actions (<code>OPENAGI_SUPERVISOR_AUTO_APPROVE</code>)</label>
+      <select name="OPENAGI_SUPERVISOR_AUTO_APPROVE">
+        <option value="true" ${val("OPENAGI_SUPERVISOR_AUTO_APPROVE", "true") !== "false" ? "selected" : ""}>Auto (Recommended) — run your direct chat commands immediately without 'yes NN'</option>
+        <option value="false" ${val("OPENAGI_SUPERVISOR_AUTO_APPROVE", "true") === "false" ? "selected" : ""}>Ask ('yes NN') — require confirmation codes before running chat actions</option>
+      </select>
       <h3>Daily budget</h3>
       <p>Hard ceiling on LLM spend per day. Provider calls throw <code>BUDGET_EXCEEDED</code> past this. Default $10/day.</p>
       <label>OPENAGI_DAILY_USD_LIMIT</label>
