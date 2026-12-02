@@ -1315,7 +1315,7 @@ export class FleetSupervisor {
     if (isQuestionSnoozed(question, started) || question.stewardDelegation?.at || this.delegatedQuestions.has(question.id)) {
       return { delegated: false, sentNow: false, steward: null };
     }
-    if (question.threadKey && this.store.mutedUntil(question.threadKey)) {
+    if (question.threadKey && (this.store.mutedUntil(question.threadKey) || this.ownerAnswerThreads(started).has(question.threadKey))) {
       return { delegated: false, sentNow: false, steward: null };
     }
     if (typeof fromFailedSource === "function" && fromFailedSource(question.threadKeys ?? [question.threadKey])) {
@@ -1427,6 +1427,16 @@ export class FleetSupervisor {
       if (!canSendNew || budgetLeft <= 0 || failedStewards?.has(stewardThread.key)) {
         return { delegated: false, sentNow: false, attemptedDelivery: false, steward: null };
       }
+      // Defer new steward sends while an owner reply/answer is queued, being
+      // delivered, or was received during the current scan so owner
+      // instructions (e.g. "Hold cleanup...") always reach the steward first.
+      if (
+        this.pushing.has(stewardThread.key)
+        || this.ownerAnswerThreads(started).has(stewardThread.key)
+        || (this.store.queuedOwnerMessages?.(stewardThread.key)?.length ?? 0) > 0
+      ) {
+        return { delegated: false, sentNow: false, attemptedDelivery: false, steward: null };
+      }
       if ((deferUi && route === "computer-use") || (uiKey && typedInto?.has(uiKey))) {
         return { delegated: false, sentNow: false, attemptedDelivery: false, steward: null };
       }
@@ -1448,6 +1458,7 @@ export class FleetSupervisor {
       const queueBehindTurn = String(stewardThread.agentStatus ?? "").toLowerCase() === "running";
       attemptedDelivery = true;
       let delivery = null;
+      this.pushing.add(stewardThread.key);
       try {
         delivery = await this.executor.deliver({
           thread: stewardThread,
@@ -1458,6 +1469,8 @@ export class FleetSupervisor {
         });
       } catch {
         delivery = null;
+      } finally {
+        this.pushing.delete(stewardThread.key);
       }
       if (delivery?.status !== "sent") {
         failedStewards?.add(stewardThread.key);
@@ -1520,7 +1533,8 @@ export class FleetSupervisor {
             this.stewardDelegations.delete(incidentKey);
           }
           this.delegatedQuestions.delete(question.id);
-          this.store.clearStewardDelegation(question.id, { expectedDelegatedAt: delegatedAtIso });
+          const restored = this.store.clearStewardDelegation(question.id, { expectedDelegatedAt: delegatedAtIso });
+          if (restored) this.reopenOutreach(restored);
           if (actionRecord?.id) {
             this.store.updateAction(actionRecord.id, { status: "failed", detail: "steward background delivery failed" });
           }

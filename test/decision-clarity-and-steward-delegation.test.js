@@ -818,6 +818,32 @@ test("steward delegation preserves mixed multi-question asks and restores blocke
       body: "3 GiB free on host disk.",
       options: ["Clean cache", "Hold"]
     });
+    const reopenedOutreachIds = [];
+    const origReopenOutreach = sup.reopenOutreach.bind(sup);
+    sup.reopenOutreach = (q) => {
+      if (q?.id) reopenedOutreachIds.push(q.id);
+      return origReopenOutreach(q);
+    };
+
+    // When the steward has a queued owner instruction, delegation must defer so
+    // the owner's reply reaches the steward first!
+    const qStewardHold = sup.store.upsertQuestion({
+      dedupeKey: "steward-owner-hold",
+      kind: "agent-ask",
+      threadKey: stewardThread.key,
+      title: "Proceed with cleanup?",
+      body: "Ready to run cleanup.",
+      options: ["Hold", "Run"]
+    });
+    sup.store.queueAnswer(qStewardHold.id, "Hold", "Hold cleanup until snapshot finishes");
+    const deferredRes = await sup.delegateOperationalBlockers(
+      [{ id: qPure.id }],
+      { byKey, prs: new Map(), unreadPrs: new Set(), started: nowMs, config: sup.config, deferUi: false, typedInto: new Set(), attempted: new Set(), sends: 0 }
+    );
+    assert.equal(deferredRes.delegatedIds.size, 0, "must defer delegation while steward has a queued owner reply");
+    assert.equal(delivered.length, 0);
+    // Clear the queued owner reply so delegation proceeds normally below.
+    sup.store.settleQueuedAnswer(qStewardHold.id, "sent");
 
     const res = await sup.delegateOperationalBlockers(
       [{ id: qMixed.id }, { id: qPure.id }],
@@ -838,6 +864,7 @@ test("steward delegation preserves mixed multi-question asks and restores blocke
     assert.equal(restored?.stewardDelegation ?? null, null, "failed background send must clear persisted delegation marker");
     assert.equal(sup.delegatedQuestions.has(qPure.id), false);
     assert.equal(sup.stewardDelegations.size, 0, "failed background send must clear incident cooldown");
+    assert.ok(reopenedOutreachIds.includes(qPure.id), "failed background send must reopen the dismissed outreach card");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
