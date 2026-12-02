@@ -581,3 +581,30 @@ test("a shared folder beside the home folder keeps its absolute path through app
   assert.equal(packed.files, 1);
   await cap.invoke("discard", { archiveId: packed.archiveId });
 });
+
+// Codex (#431): the archive keeps the approved tree, empty folders included,
+// and an empty folder still arrives as a folder.
+test("a folder handoff keeps empty subfolders, and an empty folder arrives as a folder", async (t) => {
+  const home = tmp(t, "handoff-tree-");
+  const root = path.join(home, "Downloads", "Pull");
+  fs.mkdirSync(path.join(root, "calls", "week-2"), { recursive: true });
+  fs.mkdirSync(path.join(root, "drafts"), { recursive: true });
+  fs.mkdirSync(path.join(root, ".hidden-dir"), { recursive: true });
+  fs.writeFileSync(path.join(root, "calls", "notes.md"), "synthetic\n");
+  fs.mkdirSync(path.join(home, "Downloads", "Empty"), { recursive: true });
+  const outbox = tmp(t, "tree-outbox-");
+  const cap = createLocalFilesCapability({ home, env: {}, outboxDir: outbox });
+  for (const [rel, expectDirs, expectFiles] of [["~/Downloads/Pull", ["Pull", "Pull/calls", "Pull/calls/week-2", "Pull/drafts"], ["Pull/calls/notes.md"]], ["~/Downloads/Empty", ["Empty"], []]]) {
+    const info = await cap.invoke("inspect", { path: rel });
+    const packed = await cap.invoke("pack", { path: rel, expect: { files: info.files, bytes: info.bytes, fingerprint: info.fingerprint } });
+    assert.equal(packed.size, info.archiveBytes, "the inspected size is the archive's size");
+    const tarFile = path.join(outbox, `${packed.archiveId}.tar`);
+    const archive = fs.existsSync(tarFile) ? tarFile : fs.readdirSync(outbox).map((f) => path.join(outbox, f)).find((f) => f.includes(packed.archiveId) && !f.endsWith(".json"));
+    const dest = tmp(t, "tree-extract-");
+    execFileSync("tar", ["-xf", archive, "-C", dest]);
+    for (const dir of expectDirs) assert.ok(fs.statSync(path.join(dest, dir)).isDirectory(), `${dir} arrives`);
+    for (const file of expectFiles) assert.ok(fs.statSync(path.join(dest, file)).isFile(), `${file} arrives`);
+    assert.equal(fs.existsSync(path.join(dest, "Pull", ".hidden-dir")), false, "hidden folders stay behind");
+    await cap.invoke("discard", { archiveId: packed.archiveId });
+  }
+});

@@ -65,23 +65,31 @@ export function resolveSharedPath(rawPath, { roots, home = os.homedir() }) {
 }
 
 // Every regular, non-hidden file under `real`, without following links.
+// A folder also lists its directories (the folder itself first, then each
+// non-hidden subfolder, empty or not) in `entries`, in walk order with the
+// files, so the archive keeps the approved tree.
 export function walkShared(real, { maxFiles = LOCAL_FILES_MAX_FILES, maxBytes = LOCAL_FILES_MAX_BYTES } = {}) {
   const top = fs.lstatSync(real);
   const files = [];
+  const entries = [];
   const skipped = { hidden: 0, links: 0, other: 0 };
   let bytes = 0;
   const add = (abs, rel, stat) => {
-    files.push({ abs, rel, size: stat.size, mtimeMs: stat.mtimeMs, mode: stat.mode & 0o777 });
+    const entry = { abs, rel, size: stat.size, mtimeMs: stat.mtimeMs, mode: stat.mode & 0o777 };
+    files.push(entry);
+    entries.push(entry);
     bytes += stat.size;
-    if (files.length > maxFiles) throw new Error(`More than ${maxFiles} files; hand off a smaller folder.`);
+    if (entries.length > maxFiles) throw new Error(`More than ${maxFiles} files and folders; hand off a smaller folder.`);
     if (bytes > maxBytes) throw new Error(`More than ${Math.round(maxBytes / 1024 / 1024)} MB; hand off a smaller folder.`);
   };
   if (top.isFile()) {
     add(real, path.basename(real), top);
-    return { kind: "file", name: path.basename(real), files, bytes, skipped };
+    return { kind: "file", name: path.basename(real), files, entries, bytes, skipped };
   }
   if (!top.isDirectory()) throw new Error("Only a regular file or a folder can be handed off.");
-  const visit = (dir, relDir) => {
+  const visit = (dir, relDir, stat) => {
+    entries.push({ dir: true, abs: dir, rel: relDir, size: 0, mtimeMs: stat.mtimeMs, mode: stat.mode & 0o777 });
+    if (entries.length > maxFiles) throw new Error(`More than ${maxFiles} files and folders; hand off a smaller folder.`);
     const names = fs.readdirSync(dir).sort();
     for (const name of names) {
       if (name.startsWith(".")) { skipped.hidden += 1; continue; }
@@ -89,16 +97,23 @@ export function walkShared(real, { maxFiles = LOCAL_FILES_MAX_FILES, maxBytes = 
       const rel = relDir ? `${relDir}/${name}` : name;
       const stat = fs.lstatSync(abs);
       if (stat.isSymbolicLink()) { skipped.links += 1; continue; }
-      if (stat.isDirectory()) { visit(abs, rel); continue; }
+      if (stat.isDirectory()) { visit(abs, rel, stat); continue; }
       if (!stat.isFile()) { skipped.other += 1; continue; }
       add(abs, rel, stat);
     }
   };
-  visit(real, "");
-  return { kind: "folder", name: path.basename(real), files, bytes, skipped };
+  visit(real, "", top);
+  return { kind: "folder", name: path.basename(real), files, entries, bytes, skipped };
 }
 
-// --- a minimal POSIX (pax/ustar) tar writer: regular files only ----------
+// --- a minimal POSIX (pax/ustar) tar writer: folders and regular files ---
+
+// A tar member's path: "Pull/" for the folder itself, "Pull/sub/" for a
+// subfolder, "Pull/sub/a.md" for a file.
+function memberName(prefix, entry) {
+  if (!entry.dir) return `${prefix}/${entry.rel}`;
+  return entry.rel ? `${prefix}/${entry.rel}/` : `${prefix}/`;
+}
 
 function octal(value, width) {
   return value.toString(8).padStart(width - 1, "0") + "\0";
@@ -147,7 +162,7 @@ function padded(size) {
 export function tarArchiveSize(prefix, entries) {
   let size = 1024;
   for (const entry of entries) {
-    const name = `${prefix}/${entry.rel}`;
+    const name = memberName(prefix, entry);
     if (needsPax(name)) size += 512 + padded(Buffer.byteLength(paxRecord("path", name), "utf8"));
     size += 512 + padded(entry.size);
   }
@@ -166,6 +181,7 @@ export function handoffFingerprint(kind, name, records) {
 
 function contentRecords(files) {
   return files.map((entry) => {
+    if (entry.dir) return { rel: `${entry.rel}/`, size: 0, sha256: "dir" };
     const bytes = fs.readFileSync(entry.abs);
     return { rel: entry.rel, size: bytes.length, sha256: crypto.createHash("sha256").update(bytes).digest("hex") };
   });
@@ -182,14 +198,19 @@ export function writeTar(out, prefix, entries) {
   const put = (buf) => { if (!buf.length) return; fs.writeSync(fd, buf); hash.update(buf); size += buf.length; };
   try {
     for (const entry of entries) {
-      const name = `${prefix}/${entry.rel}`;
+      const name = memberName(prefix, entry);
       if (needsPax(name)) {
         const pax = Buffer.from(paxRecord("path", name), "utf8");
         put(header("PaxHeader", pax.length, 0o644, entry.mtimeMs / 1000, "x"));
         put(pax);
         put(padding(pax.length));
       }
-      const shortName = needsPax(name) ? `pax/${crypto.createHash("sha256").update(name).digest("hex").slice(0, 40)}` : name;
+      const shortName = needsPax(name) ? `pax/${crypto.createHash("sha256").update(name).digest("hex").slice(0, 40)}${entry.dir ? "/" : ""}` : name;
+      if (entry.dir) {
+        records.push({ rel: `${entry.rel}/`, size: 0, sha256: "dir" });
+        put(header(shortName, 0, entry.mode || 0o755, entry.mtimeMs / 1000, "5"));
+        continue;
+      }
       const bytes = fs.readFileSync(entry.abs);
       if (bytes.length !== entry.size) throw new Error(`${entry.rel} changed while it was being packed; try again.`);
       records.push({ rel: entry.rel, size: bytes.length, sha256: crypto.createHash("sha256").update(bytes).digest("hex") });
@@ -267,9 +288,9 @@ export function createLocalFilesCapability({ env = process.env, home = os.homedi
       if (operation === "inspect") {
         const { real } = resolveSharedPath(payload.path, { roots: shared(), home });
         const walk = walkShared(real);
-        const archiveBytes = walk.kind === "file" ? walk.bytes : tarArchiveSize(walk.name, walk.files);
+        const archiveBytes = walk.kind === "file" ? walk.bytes : tarArchiveSize(walk.name, walk.entries);
         if (archiveBytes > LOCAL_FILES_MAX_BYTES) throw new Error(tooLarge(archiveBytes));
-        const fingerprint = handoffFingerprint(walk.kind, walk.name, contentRecords(walk.files));
+        const fingerprint = handoffFingerprint(walk.kind, walk.name, contentRecords(walk.kind === "file" ? walk.files : walk.entries));
         // Checked here, before any approval: an approved handoff must be able to finish.
         const uploadName = handoffUploadName(walk.kind, walk.name);
         return { kind: walk.kind, name: walk.name, uploadName, path: homeRelative(real, home), files: walk.files.length, bytes: walk.bytes, archiveBytes, fingerprint, skipped: walk.skipped };
@@ -286,7 +307,7 @@ export function createLocalFilesCapability({ env = process.env, home = os.homedi
         if ((Number.isInteger(expect.files) && expect.files !== walk.files.length) || (Number.isInteger(expect.bytes) && expect.bytes !== walk.bytes)) {
           throw new Error(`${walk.name} changed since it was approved (now ${walk.files.length} files, ${walk.bytes} bytes); approve it again.`);
         }
-        const archiveBytes = walk.kind === "file" ? walk.bytes : tarArchiveSize(walk.name, walk.files);
+        const archiveBytes = walk.kind === "file" ? walk.bytes : tarArchiveSize(walk.name, walk.entries);
         if (archiveBytes > LOCAL_FILES_MAX_BYTES) throw new Error(tooLarge(archiveBytes));
         fs.mkdirSync(outboxDir, { recursive: true, mode: 0o700 });
         prune();
@@ -307,7 +328,7 @@ export function createLocalFilesCapability({ env = process.env, home = os.homedi
             name = handoffUploadName("file", walk.name);
             mimeType = "application/octet-stream";
           } else {
-            ({ sha256, size, records } = writeTar(tmp, walk.name, walk.files));
+            ({ sha256, size, records } = writeTar(tmp, walk.name, walk.entries));
             name = handoffUploadName("folder", walk.name);
             mimeType = "application/x-tar";
           }
