@@ -80,3 +80,33 @@ test("devices hear a stage or tool change at once, a burst as one trailing notic
   assert.ok(notices.length >= 3, "the turn ending is announced too");
   assert.ok(notices.every((s) => s === "device:supervisor:main"));
 });
+
+// Codex review of #430: a long streamed answer is progress, not a stall.
+test("streamed answer text keeps a turn's last progress current, with a heartbeat for other devices", async () => {
+  const c = clock();
+  const notices = [];
+  const turns = new LiveTurns({ now: c.now, onChange: (s) => notices.push(s), notifyMs: 0 });
+  let hooks;
+  let finish;
+  const turn = turns.run("device:supervisor:main", "mac-3", async (h) => {
+    hooks = h;
+    await new Promise((resolve) => { finish = resolve; });
+  });
+  await Promise.resolve();
+  hooks.onProgress({ stage: "model" });
+  const afterStage = notices.length;
+  // Four minutes of tokens after the one model-stage notice.
+  c.advance(4 * 60_000);
+  hooks.onTextDelta({ text: "…" });
+  let [entry] = turns.list("device:supervisor:main");
+  assert.equal(entry.updatedAt, "2026-12-02T02:15:57.000Z", "the last token is the last progress");
+  assert.equal(notices.length, afterStage + 1, "devices hear it is still moving");
+  // More tokens within the minute: no extra notice per token.
+  c.advance(10_000);
+  hooks.onTextDelta({ text: "…" });
+  assert.equal(notices.length, afterStage + 1);
+  [entry] = turns.list("device:supervisor:main");
+  assert.equal(entry.updatedAt, "2026-12-02T02:16:07.000Z");
+  finish();
+  await turn.promise;
+});

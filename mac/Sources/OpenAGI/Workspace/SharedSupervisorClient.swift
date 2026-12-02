@@ -1307,7 +1307,9 @@ final class SharedSupervisorClient: ObservableObject {
       // Keep cached transcript cleanly when daemon is restarting, and say
       // main is out of reach (since when, and the last good read).
       if case let .reachable(lastSync) = hubLink { hubLink = .unreachable(since: Date(), lastSync: lastSync) }
-      if !hubTurns.isEmpty || !outstandingRequestIds.isEmpty { pollWhileTurnsRun() }
+      // Retry while main is out of reach, idle conversation included: the
+      // poller's own guard covers "unreachable", so "retrying" is true.
+      pollWhileTurnsRun()
     }
   }
 

@@ -65,6 +65,8 @@ const STOPPED_TTL_MS = 6 * 60 * 60 * 1000;
 // How often one session's devices hear that a running turn changed stage or
 // tool, at most: a burst of tool calls is one update, the last one included.
 const CHANGE_NOTIFY_MS = 1_500;
+// While a turn only streams text, how often devices hear it is still moving.
+const TEXT_HEARTBEAT_MS = 60_000;
 
 export class LiveTurns {
   // onChange(sessionId): a running turn's stage or tool changed (throttled
@@ -182,7 +184,20 @@ export class LiveTurns {
             }
             emit("progress", raw);
           },
-          onTextDelta: (raw) => emit("delta", raw)
+          onTextDelta: (raw) => {
+            // Streamed answer text is progress too: a long answer being
+            // written is not a stall. Devices that are not streaming it hear
+            // a heartbeat at most once a minute, so their "last moved" stays
+            // true without an update per token.
+            const nowMs = this.now();
+            turn.updatedAt = new Date(nowMs).toISOString();
+            if (!turn.runningSince) turn.runningSince = turn.updatedAt;
+            if (nowMs - (turn.lastBeatMs ?? 0) >= TEXT_HEARTBEAT_MS) {
+              turn.lastBeatMs = nowMs;
+              this.notify(sessionId);
+            }
+            emit("delta", raw);
+          }
         });
         turn.settled = { status: "complete" };
         return result;
