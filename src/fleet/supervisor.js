@@ -1300,6 +1300,7 @@ export class FleetSupervisor {
     deferUi = false,
     typedInto = null,
     attempted = null,
+    failedStewards = null,
     budgetLeft = 1,
     canSendNew = true
   } = {}) {
@@ -1394,12 +1395,13 @@ export class FleetSupervisor {
     const lastSentAt = this.stewardDelegations.get(incidentKey) ?? 0;
     const recentlyDelegated = lastSentAt > 0 && (started - lastSentAt) < STEWARD_DELEGATION_COOLDOWN_MS;
     let sentNow = false;
+    let attemptedDelivery = false;
     if (!recentlyDelegated) {
-      if (!canSendNew || budgetLeft <= 0) {
-        return { delegated: false, sentNow: false, steward: null };
+      if (!canSendNew || budgetLeft <= 0 || failedStewards?.has(stewardThread.key)) {
+        return { delegated: false, sentNow: false, attemptedDelivery: false, steward: null };
       }
       if ((deferUi && route === "computer-use") || (uiKey && typedInto?.has(uiKey))) {
-        return { delegated: false, sentNow: false, steward: null };
+        return { delegated: false, sentNow: false, attemptedDelivery: false, steward: null };
       }
       const blockedLabel = clampText(blockedThread?.title || question.title || question.threadKey || "an active session", 100);
       const titleText = clampText(question.title ?? "", 120);
@@ -1417,15 +1419,22 @@ export class FleetSupervisor {
           : "Inspect the reported operational blocker, apply only safe reversible remediation within your standing scope, and report status. Do NOT delete persistent database/data volumes, merge PRs, or deploy to production.";
       const message = `${SUPERVISOR_PREFIX} Standing ${steward.domain.replace(/_/g, " ")} request: "${blockedLabel}" hit an operational blocker (${summary}). ${domainGuidance} Reply with before/after status once checked.`;
       const queueBehindTurn = String(stewardThread.agentStatus ?? "").toLowerCase() === "running";
-      const delivery = await this.executor.deliver({
-        thread: stewardThread,
-        message,
-        route,
-        playbook: `steward:${steward.domain}`,
-        ...(queueBehindTurn ? { queue: true } : {})
-      });
+      attemptedDelivery = true;
+      let delivery = null;
+      try {
+        delivery = await this.executor.deliver({
+          thread: stewardThread,
+          message,
+          route,
+          playbook: `steward:${steward.domain}`,
+          ...(queueBehindTurn ? { queue: true } : {})
+        });
+      } catch {
+        delivery = null;
+      }
       if (delivery?.status !== "sent") {
-        return { delegated: false, sentNow: false, steward: null };
+        failedStewards?.add(stewardThread.key);
+        return { delegated: false, sentNow: false, attemptedDelivery: true, steward: null };
       }
       sentNow = true;
       this.stewardDelegations.set(incidentKey, started);
@@ -1458,7 +1467,7 @@ export class FleetSupervisor {
       this.resolveOutreach(snoozed, "resolved", "dismissed");
       this._snoozeWoken?.delete(question.id);
     }
-    return { delegated: true, sentNow, steward };
+    return { delegated: true, sentNow, attemptedDelivery, steward };
   }
 
   async delegateOperationalBlockers(toNotify, {
@@ -1478,6 +1487,8 @@ export class FleetSupervisor {
     if (this.mode !== "auto") return { delegatedIds: new Set(), sentCount: 0 };
     const delegatedIds = new Set();
     let sentCount = 0;
+    let attemptedDeliveries = 0;
+    const failedStewards = new Set();
     const seenIds = new Set();
     const candidates = [];
     for (const entry of toNotify ?? []) {
@@ -1494,7 +1505,7 @@ export class FleetSupervisor {
       }
     }
     for (const question of candidates) {
-      const budgetLeft = Math.max(0, config.limits.maxSendsPerTick - (sends + sentCount));
+      const budgetLeft = Math.max(0, config.limits.maxSendsPerTick - (sends + attemptedDeliveries));
       const res = await this.tryDelegateOperationalBlocker(question, {
         byKey,
         prs,
@@ -1507,9 +1518,11 @@ export class FleetSupervisor {
         deferUi,
         typedInto,
         attempted,
+        failedStewards,
         budgetLeft,
-        canSendNew: sentCount < MAX_STEWARD_DELEGATIONS_PER_TICK
+        canSendNew: attemptedDeliveries < MAX_STEWARD_DELEGATIONS_PER_TICK
       });
+      if (res.attemptedDelivery) attemptedDeliveries += 1;
       if (!res.delegated) continue;
       delegatedIds.add(question.id);
       if (res.sentNow) sentCount += 1;

@@ -143,7 +143,7 @@ export const STANDING_RESPONSIBILITY_DOMAINS = Object.freeze([
   "service_monitoring"
 ]);
 
-const DESTRUCTIVE_STORAGE_RE = /\b(?:(?:delete|remove|prune|destroy|wipe|purge)\s+(?:the\s+|a\s+|all\s+)?(?:persistent\s+)?(?:(?:database|db|postgres(?:ql)?|mysql|sqlite|mongo(?:db)?|redis|data)\s+){1,2}volumes?|drop\s+(?:table|database)|wipe\s+(?:the\s+)?(?:database|db|data)|rm\s+-rf\s+(?:\/|~|\$HOME))\b/i;
+const DESTRUCTIVE_STORAGE_RE = /\b(?:(?:delete|remove|prune|destroy|wipe|purge|drop|truncate)\s+(?:the\s+|a\s+|all\s+)?(?:(?:production|prod|live|staging|shared|persistent|primary)\s+)?(?:(?:database|db|postgres(?:ql)?|mysql|sqlite|mongo(?:db)?|redis|data)(?:\s+(?:volumes?|tables?|backups?|stores?|clusters?|instances?|files?))?|tables?)|rm\s+-rf\s+(?:\/|~|\$HOME))\b/i;
 const BLOCKER_DOMAIN_PATTERNS = Object.freeze([
   {
     domain: "disk_cleanup",
@@ -1553,9 +1553,12 @@ export class ActiveWorkManager {
       if (item.kind !== "standing" && hasActiveSessionOwner && sessionStatus !== "running" && prSettledOrNone) {
         followThroughState = "archive_candidate";
         whySurfaced = "Outcome verified and coding chat is idle; ready to propose session archive.";
+      } else if (item.kind === "standing" && effectivePersistentState !== "done") {
+        followThroughState = "active";
+        whySurfaced = "Standing service-owner responsibility remains active.";
       } else {
-        followThroughState = item.kind === "standing" ? "active" : "done";
-        whySurfaced = item.kind === "standing" ? "Standing service-owner responsibility remains active." : "Outcome verified complete.";
+        followThroughState = "done";
+        whySurfaced = item.kind === "standing" ? "Standing responsibility retired by owner." : "Outcome verified complete.";
       }
     } else if (effectivePersistentState === "paused") {
       followThroughState = "paused";
@@ -1767,29 +1770,51 @@ export class ActiveWorkManager {
     }
 
     // Tier 1: Explicitly registered standing responsibilities / stewards.
+    // Explicit responsibility lists are authoritative: never override an
+    // explicit list (e.g. ["disk_cleanup"]) with keyword matching on a shared
+    // project name like "Infra". Prefer exact explicit matches before keyword
+    // fallbacks on standing items without an explicit responsibility list.
+    let keywordStandingMatch = null;
     for (const item of this.state.items) {
       if (!item || item.archivedAt || item.state === "done" || item.state === "paused" || isItemSnoozed(item)) continue;
-      const isStanding = item.kind === "standing" || (Array.isArray(item.responsibilities) && item.responsibilities.length > 0);
+      const explicitResponsibilities = Array.isArray(item.responsibilities) ? item.responsibilities : [];
+      const isStanding = item.kind === "standing" || explicitResponsibilities.length > 0;
       if (!isStanding) continue;
       if (item.permittedNudges !== "resume_owner") continue;
       const tk = item.owner?.threadKey ?? null;
       if (!tk || tk === excludeThreadKey || restrictedThreadKeys.has(tk)) continue;
       if (!hostMatches(item.hostScope)) continue;
-      const hasExplicitDomain = Array.isArray(item.responsibilities) && item.responsibilities.includes(targetDomain);
-      const goalMatches = spec.stewardKeywords.test(`${item.goal ?? ""} ${item.theme ?? ""} ${item.project ?? ""}`);
-      if (!hasExplicitDomain && !goalMatches) continue;
       const thread = threadsByKey?.get?.(tk) ?? null;
       if (thread?.watchOnly || thread?.excluded) continue;
-      return {
-        source: "standing_steward",
-        domain: targetDomain,
-        threadKey: tk,
-        label: item.owner?.label || thread?.title || item.theme || item.project || tk,
-        itemId: item.id,
-        goal: item.goal,
-        permittedNudges: item.permittedNudges
-      };
+      const hasExplicitDomain = explicitResponsibilities.includes(targetDomain);
+      if (hasExplicitDomain) {
+        return {
+          source: "standing_steward",
+          domain: targetDomain,
+          threadKey: tk,
+          label: item.owner?.label || thread?.title || item.theme || item.project || tk,
+          itemId: item.id,
+          goal: item.goal,
+          permittedNudges: item.permittedNudges
+        };
+      }
+      if (
+        !keywordStandingMatch
+        && explicitResponsibilities.length === 0
+        && spec.stewardKeywords.test(`${item.goal ?? ""} ${item.theme ?? ""} ${item.project ?? ""}`)
+      ) {
+        keywordStandingMatch = {
+          source: "standing_steward",
+          domain: targetDomain,
+          threadKey: tk,
+          label: item.owner?.label || thread?.title || item.theme || item.project || tk,
+          itemId: item.id,
+          goal: item.goal,
+          permittedNudges: item.permittedNudges
+        };
+      }
     }
+    if (keywordStandingMatch) return keywordStandingMatch;
 
     // Tier 2: Auto-discovered dedicated local ops session (disk_cleanup only,
     // never picking feature-PR sessions, tracked feature-goal owners,

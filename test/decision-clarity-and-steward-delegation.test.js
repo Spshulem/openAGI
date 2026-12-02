@@ -115,6 +115,7 @@ test("classifyOperationalBlockerDomain identifies safe operational blockers and 
   assert.equal(classifyOperationalBlockerDomain("Webhook daemon crashed and health check failing"), "service_monitoring");
 
   // Hard safety boundary: destructive storage operations must NEVER classify as safe cleanup.
+  assert.equal(classifyOperationalBlockerDomain("Disk full — should I delete the production database?"), null);
   assert.equal(classifyOperationalBlockerDomain("Disk full — should I delete the postgres data volume?"), null);
   assert.equal(classifyOperationalBlockerDomain("Out of storage: prune persistent database volumes?"), null);
   assert.equal(classifyOperationalBlockerDomain("No space left on device; drop table audit_logs to recover?"), null);
@@ -620,6 +621,108 @@ test("steward delegation forwards body incident details for generic titles and s
     assert.match(delivered[0].message, /payments-api/i, "delegated message must include incident details from question body");
     assert.equal(res.delegatedIds.has(qGenericTitle.id), true);
     assert.equal(res.delegatedIds.has(qGoneWorker.id), false, "session missing from current uncapped scan must not wake steward");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit standing responsibilities override shared-project keywords, completed standing items leave active work, and failed steward deliveries are bounded per tick", async () => {
+  const dir = tmpDir();
+  const nowMs = Date.parse("2026-12-02T16:00:00Z");
+  try {
+    const manager = new ActiveWorkManager({ dir, now: () => nowMs });
+    // Two standing stewards under the SAME project ("Infra"): disk-only first, service_monitoring second.
+    const diskSteward = manager.trackWork({
+      project: "Infra",
+      goal: "Host disk hygiene",
+      kind: "standing",
+      responsibilities: ["disk_cleanup"],
+      threadKey: "paseo:srv_local.disk_only"
+    });
+    const svcSteward = manager.trackWork({
+      project: "Infra",
+      goal: "Monitor APIs",
+      kind: "standing",
+      responsibilities: ["service_monitoring"],
+      threadKey: "paseo:srv_local.svc_only"
+    });
+
+    const threadsByKey = new Map([
+      ["paseo:srv_local.disk_only", { key: "paseo:srv_local.disk_only", kind: "paseo", title: "Disk steward", agentStatus: "idle", meta: { isLocalHost: true } }],
+      ["paseo:srv_local.svc_only", { key: "paseo:srv_local.svc_only", kind: "paseo", title: "Service steward", agentStatus: "idle", meta: { isLocalHost: true } }]
+    ]);
+
+    // Explicit responsibilities on diskSteward must NOT be overridden by its "Infra" project name!
+    const picked = manager.findStewardForBlocker({
+      blockerText: "Service down: payments-api",
+      excludeThreadKey: "paseo:srv_local.worker_1",
+      threadsByKey,
+      nowMs
+    });
+    assert.equal(picked?.threadKey, "paseo:srv_local.svc_only");
+
+    // Explicitly completing/retiring a standing item via confirm_done removes it from active work.
+    await manager.actOnWork(diskSteward.item.id, { op: "confirm_done" });
+    const activeOnly = manager.getActiveWork({ includeDone: false });
+    assert.equal(activeOnly.items.some((it) => it.id === diskSteward.item.id), false, "retired standing item must leave active work");
+    const withDone = manager.getActiveWork({ includeDone: true });
+    assert.equal(withDone.items.find((it) => it.id === diskSteward.item.id)?.followThroughState, "done");
+
+    // Failed steward deliveries must be bounded per tick (max 1 attempt with maxSendsPerTick: 1,
+    // and never retrying the same failed steward across 10 open blockers in one tick).
+    let deliverCalls = 0;
+    const sup = new FleetSupervisor({
+      dataDir: dir,
+      config: { mode: "auto", review: { enabled: false }, limits: { maxSendsPerTick: 1 } },
+      skip: { sources: true, notify: true },
+      deps: {
+        now: () => nowMs,
+        executor: {
+          deliver: async () => {
+            deliverCalls += 1;
+            return { status: "failed", route: "paseo-send", detail: "steward unreachable" };
+          }
+        }
+      }
+    });
+    sup.activeWork.trackWork({
+      project: "Infra",
+      goal: "Monitor APIs",
+      kind: "standing",
+      responsibilities: ["service_monitoring"],
+      threadKey: "paseo:srv_local.svc_only"
+    });
+    const byKey = new Map([
+      ["paseo:srv_local.svc_only", { key: "paseo:srv_local.svc_only", kind: "paseo", title: "Service steward", agentStatus: "idle", meta: { isLocalHost: true, serverId: "srv_local" } }]
+    ]);
+    const toNotify = [];
+    for (let i = 1; i <= 10; i += 1) {
+      const wKey = `paseo:srv_local.worker_${i}`;
+      byKey.set(wKey, { key: wKey, kind: "paseo", title: `Worker ${i}`, agentStatus: "idle", meta: { isLocalHost: true, serverId: "srv_local" } });
+      const q = sup.store.upsertQuestion({
+        dedupeKey: `svc-down-${i}`,
+        kind: "agent-ask",
+        threadKey: wKey,
+        title: `Service down: svc-${i}-api`,
+        body: `Health check failing on svc-${i}-api.`,
+        options: ["Inspect", "Hold"]
+      });
+      toNotify.push({ id: q.id });
+    }
+    const res = await sup.delegateOperationalBlockers(toNotify, {
+      byKey,
+      prs: new Map(),
+      unreadPrs: new Set(),
+      started: nowMs,
+      config: sup.config,
+      deferUi: false,
+      typedInto: new Set(),
+      attempted: new Set(),
+      sends: 0
+    });
+    assert.equal(deliverCalls, 1, "failed steward deliveries must be bounded to 1 attempt with maxSendsPerTick: 1");
+    assert.equal(res.sentCount, 0);
+    assert.equal(res.delegatedIds.size, 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
