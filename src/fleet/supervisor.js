@@ -1019,6 +1019,9 @@ export class FleetSupervisor {
     // threadKey -> when the judge last read it (a verdict or a failure), so
     // the per-scan cap rotates past threads that keep failing.
     this.judgeTriedAt = new Map();
+    // question.id -> when an existing open question was last re-evaluated
+    // against precedents, so the per-tick attempt cap rotates across the backlog.
+    this.precReevalTriedAt = new Map();
     // threadKey -> when the owner last answered one of its questions.
     this.ownerAnsweredAt = new Map();
     // token -> the owner's previewed Admin Merge (see previewAdminMerge).
@@ -7504,11 +7507,14 @@ export class FleetSupervisor {
             fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl
           }
         );
+        const precDirective = precMatch?.action === "nudge" && precMatch?.directive
+          ? String(precMatch.directive).replace(/^\[OpenAGI supervisor\]\s*/i, "").trim()
+          : "";
         const precResponse = precMatch?.matched
           ? (precMatch.action === "answer" && precMatch.answer
               ? { choice: precMatch.answer, message: fields.kind === "prompt" ? precMatch.answer : ownerDelivery(precMatch.answer) }
-              : (precMatch.action === "nudge" && precMatch.directive
-                  ? { choice: precMatch.answer || "owner policy", message: precMatch.directive }
+              : (precDirective
+                  ? { choice: precDirective, message: precMatch.directive }
                   : null))
           : null;
         if (precResponse) {
@@ -7553,20 +7559,47 @@ export class FleetSupervisor {
     }
     // Re-evaluate existing open questions against newly learned consistent owner
     // precedents, standing reviewer policy, and reversible goal-progression steps
-    // (bounded to 3 per tick, never crossing Hard Red Lines, never re-sending on
-    // the same thread within cooldown).
+    // (bounded to 3 attempted evaluations per tick, settling obsolete questions
+    // first, never crossing Hard Red Lines, never re-sending within cooldown).
     if (this.mode === "auto" && sends < config.limits.maxSendsPerTick) {
-      let existingPrecResolved = 0;
+      let existingPrecEvaluated = 0;
       const currentPrefs = store.preferences();
-      for (const openQ of store.openQuestions()) {
-        if (existingPrecResolved >= 3 || sends >= config.limits.maxSendsPerTick) break;
+      const orderedOpen = [...store.openQuestions()].sort(
+        (a, b) => (this.precReevalTriedAt.get(a.id) ?? 0) - (this.precReevalTriedAt.get(b.id) ?? 0)
+      );
+      for (const openQ of orderedOpen) {
+        if (existingPrecEvaluated >= 3 || sends >= config.limits.maxSendsPerTick) break;
+        if (asked.has(openQ.dedupeKey)) continue;
+        if (unknown(openQ.threadKeys ?? [openQ.threadKey])) continue;
         if (!["agent-ask", "agent-card", "stuck"].includes(openQ.kind)) continue;
         if (openQ.mergeAsk || !openQ.threadKey || isQuestionSnoozed(openQ, started)) continue;
         if (autoAnsweredThreads.has(openQ.threadKey) || attempted.has(openQ.threadKey)) continue;
         if (store.mutedUntil(openQ.threadKey)) continue;
+        const decided = decisions.find((decision) => decision.threadKey === openQ.threadKey) ?? null;
+        if (decided?.judgePending && openQ.askedBy === "judge") continue;
         const targetThread = byKey.get(openQ.threadKey) ?? null;
+        const cardSettled = openQ.kind === "agent-card" && cardScanned.has(openQ.threadKey);
+        const evictable = cappedKinds.has(String(openQ.threadKey ?? "").split(":")[0]) && !cardSettled;
+        const threadGone = Boolean(openQ.threadKey) && (targetThread ? Boolean(targetThread.excluded) : !evictable);
+        if (threadGone) continue;
         if (!targetThread || targetThread.watchOnly || targetThread.agentStatus === "running") continue;
         if (!allowsAutonomousPaseoAction(targetThread, config)) continue;
+        const openPrRef = extractExplicitQuestionPrRef(openQ, targetThread.repo) ?? openQ.prRef ?? targetThread.prRefs?.[0] ?? null;
+        const openPr = openPrRef ? (prs.get(openPrRef) ?? null) : null;
+        const prMissing = Boolean(parsePrRef(openPrRef)) && !this.skip.github && !prs.has(openPrRef) && !unreadPrs.has(openPrRef);
+        const notReady = unreadPrs.has(openPrRef) ? null : notReadyBlocker(openPr);
+        const settledReason = settledAsk(openQ, {
+          thread: targetThread,
+          pr: openPr,
+          prMissing,
+          threadGone,
+          muted: decided?.reason === "muted by owner",
+          notReady
+        });
+        // Skip obsolete/settled asks here so the end-of-tick settlement loop
+        // closes them cleanly without restarting completed sessions or racing
+        // mid-review owner answers.
+        if (settledReason || (!standing(openQ) && decided)) continue;
         const ledger = store.ledgerFor(targetThread.key);
         const lastNudgeMs = Math.max(
           Date.parse(ledger.lastNudgeAt ?? "") || 0,
@@ -7578,9 +7611,9 @@ export class FleetSupervisor {
         if (!route) continue;
         const uiKey = route === "computer-use" ? uiTargetFor(targetThread)?.targetKey ?? null : null;
         if ((deferUi && route === "computer-use") || (uiKey && typedInto.has(uiKey))) continue;
-        const openPrRef = extractExplicitQuestionPrRef(openQ, targetThread.repo) ?? openQ.prRef ?? targetThread.prRefs?.[0] ?? null;
-        const openPr = openPrRef ? (prs.get(openPrRef) ?? null) : null;
         const openGoal = this.activeWork.findActiveGoalForThread(openQ.threadKey, openPrRef);
+        existingPrecEvaluated += 1;
+        this.precReevalTriedAt.set(openQ.id, started);
         const precMatch = await this.precedentMemory.evaluateCandidate(
           { question: openQ, thread: targetThread, pr: openPr, activeGoal: openGoal, preferences: currentPrefs },
           {
@@ -7589,11 +7622,14 @@ export class FleetSupervisor {
             fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl
           }
         );
+        const openDirective = precMatch?.action === "nudge" && precMatch?.directive
+          ? String(precMatch.directive).replace(/^\[OpenAGI supervisor\]\s*/i, "").trim()
+          : "";
         const precResponse = precMatch?.matched
           ? (precMatch.action === "answer" && precMatch.answer
               ? { choice: precMatch.answer, message: ownerDelivery(precMatch.answer) }
-              : (precMatch.action === "nudge" && precMatch.directive
-                  ? { choice: precMatch.answer || "owner policy", message: precMatch.directive }
+              : (openDirective
+                  ? { choice: openDirective, message: precMatch.directive }
                   : null))
           : null;
         if (!precResponse) continue;
@@ -7603,7 +7639,6 @@ export class FleetSupervisor {
         });
         if (sent?.delivery?.status === "sent") {
           sends += 1;
-          existingPrecResolved += 1;
           attempted.add(targetThread.key);
           autoAnsweredThreads.add(targetThread.key);
           this._lastTickAutoResolved.push(clampText(precMatch.summary, 110));

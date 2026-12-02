@@ -394,6 +394,7 @@ test("supervisor auto tick re-evaluates existing open non-merge reviewer ask usi
         enabled: false,
         mode: "auto",
         decisions: { enabled: false },
+        review: { enabled: false },
         storage: { enabled: false },
         paseo: { enabled: true, only: true }
       },
@@ -401,8 +402,8 @@ test("supervisor auto tick re-evaluates existing open non-merge reviewer ask usi
       deps: {
         listPaseoThreads: async () => [thread],
         executor: {
-          deliver: async ({ thread: t, message }) => {
-            sentMessages.push({ key: t.key, msg: message });
+          deliver: async ({ thread: t, message, ownerChoice }) => {
+            sentMessages.push({ key: t.key, msg: message, ownerChoice });
             return { status: "sent", route: "paseo-send", detail: "delivered" };
           }
         }
@@ -424,7 +425,142 @@ test("supervisor auto tick re-evaluates existing open non-merge reviewer ask usi
 
     assert.equal(sentMessages.length, 1);
     assert.match(sentMessages[0].msg, /owner is the PR reviewer/i);
+    // Deliver full directive as ownerChoice (never synthetic "owner policy") so
+    // Paseo permission-card answers convey the complete reviewer policy.
+    assert.match(sentMessages[0].ownerChoice ?? "", /owner is the PR reviewer/i);
+    assert.match(sentMessages[0].ownerChoice ?? "", /do not merge without explicit owner approval/i);
+    assert.notEqual(sentMessages[0].ownerChoice, "owner policy");
     assert.equal(sup.store.question(q.id).status, "answered");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("open-question precedent re-evaluation caps attempted evaluations at 3 per tick and rotates backlog", async () => {
+  const dir = tmpDir("openagi-reeval-cap-");
+  let nowMs = Date.parse("2026-12-02T16:00:00.000Z");
+  try {
+    const threads = [];
+    for (let i = 1; i <= 8; i += 1) {
+      threads.push({
+        key: `paseo:srv_local.agent_${i}`,
+        kind: "paseo",
+        title: `Task ${i}`,
+        repo: "org/app",
+        branch: `feat/task-${i}`,
+        agentStatus: "idle",
+        lastAgentAt: "2026-12-02T15:00:00.000Z",
+        lastAgentText: `Question ${i}: should we pick option A or B?`,
+        meta: { isLocalHost: true, paseoServerId: "srv_local", paseoAgentId: `agent_${i}` }
+      });
+    }
+    const sup = new FleetSupervisor({
+      dataDir: dir,
+      config: {
+        enabled: false,
+        mode: "auto",
+        decisions: { enabled: false },
+        review: { enabled: false },
+        storage: { enabled: false },
+        paseo: { enabled: true, only: true }
+      },
+      skip: { github: true, bb3: true, lb: true, localVerify: true },
+      deps: {
+        now: () => nowMs,
+        listPaseoThreads: async () => threads,
+        executor: { deliver: async () => ({ status: "sent", route: "paseo-send" }) }
+      }
+    });
+    for (let i = 1; i <= 8; i += 1) {
+      sup.store.upsertQuestion({
+        kind: "agent-ask",
+        dedupeKey: `agent-ask:paseo:srv_local.agent_${i}:q`,
+        threadKey: `paseo:srv_local.agent_${i}`,
+        title: `Task ${i}: pick option A or B?`,
+        body: `Need choice for task ${i}.`,
+        options: ["Option A", "Option B"]
+      });
+    }
+    const evaluatedIds = [];
+    sup.precedentMemory.evaluateCandidate = async ({ question }) => {
+      if (question?.id) evaluatedIds.push(question.id);
+      return { matched: false };
+    };
+
+    await sup.tick({ reason: "cap-tick-1" });
+    assert.equal(evaluatedIds.length, 3, "must cap attempted evaluations at 3 per tick even when none match");
+
+    nowMs += 60_000;
+    await sup.tick({ reason: "cap-tick-2" });
+    assert.equal(evaluatedIds.length, 6, "second tick evaluates at most 3 more questions");
+    assert.equal(new Set(evaluatedIds).size, 6, "second tick rotates to previously unevaluated open questions");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("open-question precedent re-evaluation settles obsolete merged-PR asks before sending any answer", async () => {
+  const dir = tmpDir("openagi-reeval-settled-");
+  try {
+    const sentMessages = [];
+    const thread = {
+      key: "paseo:srv_local.agent_448_merged",
+      kind: "paseo",
+      title: "recorder #448",
+      repo: "org/recorder",
+      branch: "fix/pr-448",
+      prRefs: ["org/recorder#448"],
+      agentStatus: "idle",
+      lastAgentAt: "2026-12-02T14:00:00.000Z",
+      lastAgentText: "PR #448 merged and completed.",
+      meta: { isLocalHost: true, paseoServerId: "srv_local", paseoAgentId: "agent_448_merged" }
+    };
+    const sup = new FleetSupervisor({
+      dataDir: dir,
+      config: {
+        enabled: false,
+        mode: "auto",
+        decisions: { enabled: false },
+        review: { enabled: false },
+        storage: { enabled: false },
+        paseo: { enabled: true, only: true }
+      },
+      skip: { github: false, bb3: true, lb: true, localVerify: true },
+      deps: {
+        listPaseoThreads: async () => [thread],
+        fetchPrStates: async () => new Map([
+          ["org/recorder#448", {
+            ref: "org/recorder#448",
+            state: "MERGED",
+            mergedAt: "2026-12-02T15:30:00.000Z",
+            headOid: "abc1234",
+            ci: { state: "SUCCESS", failing: [], pending: [] }
+          }]
+        ]),
+        executor: {
+          deliver: async ({ thread: t, message }) => {
+            sentMessages.push({ key: t.key, msg: message });
+            return { status: "sent", route: "paseo-send", detail: "delivered" };
+          }
+        }
+      }
+    });
+    await sup.updatePreferences({ allowAdminMergeOnOwnerApproval: true, mergePolicy: "admin_when_owner_approves" });
+    const q = sup.store.upsertQuestion({
+      kind: "agent-ask",
+      dedupeKey: "agent-ask:paseo:srv_local.agent_448_merged:rev",
+      threadKey: thread.key,
+      prRef: "org/recorder#448",
+      title: "recorder #448: configure a non-author identity?",
+      body: "Branch protection requires a non-author review.",
+      options: ["configure identity", "hold", "open thread"]
+    });
+
+    await sup.tick({ reason: "settled-check" });
+
+    assert.equal(sentMessages.length, 0, "must not deliver an answer for an already-merged PR");
+    assert.equal(sup.store.question(q.id).status, "resolved");
+    assert.match(sup.store.question(q.id).resolveReason ?? "", /#448 merged/i);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
