@@ -41,6 +41,28 @@ final class FleetReplyAttachmentMoveTests: XCTestCase {
     XCTAssertEqual(FleetHandoffFile.addingImages([["id": "new", "data": "BBBB"]], to: images).count, 5)
   }
 
+  /// Codex review of #418: a question's handoff the hub took but whose
+  /// answer was lost, retried unchanged from the thread after the question
+  /// closed, keeps its retry identity, so the hub's receipt dedupes it.
+  func testAMovedDraftKeepsItsRetryIdentity() {
+    let fleet = FleetConsumer()
+    let file = FleetHandoffFile(id: String(repeating: "c", count: 64), name: "brief.md", mimeType: "text/markdown", data: Data())
+    let from = FleetOpenItem.question("fq_3").key
+    let to = FleetOpenItem.thread("paseo:host.chat").key
+    fleet.pendingReplyFiles[from] = [file]
+    fleet.replyNonces[from] = "nonce-1"
+    fleet.moveReplyAttachments(from: from, to: to)
+    XCTAssertEqual(fleet.replyNonces[to], "nonce-1")
+    XCTAssertNil(fleet.replyNonces[from])
+    let before = FleetHandoffFile.idempotencyKey(nonce: "nonce-1", threadKey: "paseo:host.chat", message: "Use this", files: [file], images: [])
+    let retry = FleetHandoffFile.idempotencyKey(nonce: fleet.replyNonces[to]!, threadKey: "paseo:host.chat", message: "Use this", files: fleet.pendingReplyFiles[to] ?? [], images: [])
+    XCTAssertEqual(before, retry, "same key: the hub returns its receipt")
+    // A box with its own pending send keeps its own identity.
+    fleet.replyNonces[from] = "nonce-2"
+    fleet.moveReplyAttachments(from: from, to: to)
+    XCTAssertEqual(fleet.replyNonces[to], "nonce-1")
+  }
+
   /// Codex review of #418: a send clears only the attachments it carried;
   /// ones that moved into its slot while it was in flight stay.
   func testASendClearsOnlyWhatItCarried() {
