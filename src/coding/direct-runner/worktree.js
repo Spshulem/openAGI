@@ -1,0 +1,242 @@
+// Isolated git worktree provisioning for OpenAGI's clean-room Direct Runner.
+//
+// Guarantees:
+// 1. Direct worktrees live under `<dataDir>/worktrees/<projectSlug>/<slug>` and
+//    NEVER reuse or mutate a peer Paseo / Codex / Claude worktree or branch.
+// 2. `.worktreeinclude` is honored safely: paths escaping repoRoot are rejected,
+//    and denylisted secret files (auth.json, .env, .npmrc, keys) are skipped by
+//    default unless `allowSecretCopy: true` is explicitly passed.
+
+import { execFile as execFileCb } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+import { ensureDir, safeFilename } from "../../file-utils.js";
+import { isSecretFile } from "../redact.js";
+
+const execFile = promisify(execFileCb);
+
+export class DirectWorktreeError extends Error {
+  constructor(code, status, message, extra = {}) {
+    super(message);
+    this.name = "DirectWorktreeError";
+    this.code = code;
+    this.status = status;
+    Object.assign(this, extra);
+  }
+}
+
+async function runGit(cwd, args) {
+  const { stdout } = await execFile("git", args, {
+    cwd,
+    maxBuffer: 2 * 1024 * 1024,
+    timeout: 20_000
+  });
+  return String(stdout ?? "");
+}
+
+export async function listGitWorktrees(repoDir) {
+  const out = await runGit(repoDir, ["--no-optional-locks", "worktree", "list", "--porcelain"]);
+  const worktrees = [];
+  let current = null;
+  for (const rawLine of out.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (current) worktrees.push(current);
+      current = null;
+      continue;
+    }
+    if (line.startsWith("worktree ")) {
+      if (current) worktrees.push(current);
+      current = { path: path.resolve(line.slice("worktree ".length).trim()), branch: null, head: null };
+    } else if (current && line.startsWith("HEAD ")) {
+      current.head = line.slice("HEAD ".length).trim();
+    } else if (current && line.startsWith("branch ")) {
+      const ref = line.slice("branch ".length).trim();
+      current.branch = ref.replace(/^refs\/heads\//, "");
+    }
+  }
+  if (current) worktrees.push(current);
+  return worktrees;
+}
+
+function parseWorktreeInclude(repoDir) {
+  const includePath = path.join(repoDir, ".worktreeinclude");
+  if (!fs.existsSync(includePath)) return [];
+  const raw = fs.readFileSync(includePath, "utf8");
+  const patterns = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith("!")) continue;
+    patterns.push(line);
+  }
+  return patterns;
+}
+
+function copySafeWorktreeIncludes(repoDir, destDir, { allowSecretCopy = false } = {}) {
+  const patterns = parseWorktreeInclude(repoDir);
+  const copied = [];
+  const skippedSecrets = [];
+  const warnings = [];
+  const resolvedRoot = path.resolve(repoDir);
+  const resolvedDest = path.resolve(destDir);
+
+  for (const rel of patterns) {
+    const normalized = rel.replace(/^\/+/, "");
+    if (!normalized || normalized.includes("..")) {
+      warnings.push(`Rejected unsafe .worktreeinclude entry: ${rel}`);
+      continue;
+    }
+    const src = path.resolve(resolvedRoot, normalized);
+    if (!src.startsWith(`${resolvedRoot}${path.sep}`)) {
+      warnings.push(`Rejected escaping .worktreeinclude entry: ${rel}`);
+      continue;
+    }
+    if (!fs.existsSync(src)) continue;
+
+    if (!allowSecretCopy && isSecretFile(src)) {
+      skippedSecrets.push(normalized);
+      continue;
+    }
+
+    const stat = fs.lstatSync(src);
+    if (stat.isSymbolicLink()) {
+      warnings.push(`Skipped symlink in .worktreeinclude: ${normalized}`);
+      continue;
+    }
+
+    const dst = path.resolve(resolvedDest, normalized);
+    if (!dst.startsWith(`${resolvedDest}${path.sep}`)) {
+      warnings.push(`Rejected destination outside worktree: ${normalized}`);
+      continue;
+    }
+
+    if (stat.isFile()) {
+      ensureDir(path.dirname(dst));
+      fs.copyFileSync(src, dst);
+      copied.push(normalized);
+    } else if (stat.isDirectory()) {
+      const walk = (curSrc, curRel) => {
+        for (const entry of fs.readdirSync(curSrc, { withFileTypes: true })) {
+          const nextRel = path.join(curRel, entry.name);
+          const nextSrc = path.join(curSrc, entry.name);
+          if (entry.isSymbolicLink()) continue;
+          if (!allowSecretCopy && isSecretFile(nextSrc)) {
+            skippedSecrets.push(nextRel);
+            continue;
+          }
+          const nextDst = path.join(resolvedDest, nextRel);
+          if (entry.isDirectory()) {
+            ensureDir(nextDst);
+            walk(nextSrc, nextRel);
+          } else if (entry.isFile()) {
+            ensureDir(path.dirname(nextDst));
+            fs.copyFileSync(nextSrc, nextDst);
+            copied.push(nextRel);
+          }
+        }
+      };
+      ensureDir(dst);
+      walk(src, normalized);
+    }
+  }
+
+  return { copied, skippedSecrets, warnings };
+}
+
+export async function provisionDirectWorktree({
+  repoDir,
+  dataDir,
+  projectSlug = "project",
+  slug = null,
+  branch,
+  baseRef = "HEAD",
+  peerWorktreePaths = [],
+  allowSecretCopy = false
+} = {}) {
+  if (!repoDir || !fs.existsSync(repoDir)) {
+    throw new DirectWorktreeError("repo_missing", 404, `Repository path does not exist: ${repoDir}`);
+  }
+  if (!dataDir) {
+    throw new DirectWorktreeError("data_dir_required", 400, "dataDir is required to provision a direct worktree.");
+  }
+  if (!branch || !String(branch).trim()) {
+    throw new DirectWorktreeError("branch_required", 400, "A dedicated branch name is required for isolated direct worktrees.");
+  }
+
+  const cleanBranch = String(branch).trim();
+  const resolvedRepo = path.resolve(repoDir);
+  const existing = await listGitWorktrees(resolvedRepo);
+
+  // Fail closed if the requested branch is already checked out in ANY worktree
+  // (including a live Paseo worktree or the main checkout).
+  const branchOwner = existing.find((wt) => wt.branch === cleanBranch);
+  if (branchOwner) {
+    throw new DirectWorktreeError(
+      "worktree_branch_in_use",
+      409,
+      `Branch "${cleanBranch}" is already checked out in worktree ${branchOwner.path}. Choose a fresh branch for OpenAGI direct execution.`,
+      { existingWorktreePath: branchOwner.path, branch: cleanBranch }
+    );
+  }
+
+  const worktreeSlug = safeFilename(slug || `${cleanBranch.replace(/[\\/]+/g, "-")}-${Date.now().toString(36)}`);
+  const projectFolder = safeFilename(projectSlug || path.basename(resolvedRepo));
+  const rootDir = path.join(path.resolve(dataDir), "worktrees", projectFolder);
+  ensureDir(rootDir);
+  const worktreePath = path.resolve(rootDir, worktreeSlug);
+
+  // Never collide with any registered git worktree or external peer path.
+  const peerSet = new Set([
+    ...existing.map((wt) => wt.path),
+    ...peerWorktreePaths.filter(Boolean).map((p) => path.resolve(p))
+  ]);
+  if (peerSet.has(worktreePath) || fs.existsSync(worktreePath)) {
+    throw new DirectWorktreeError(
+      "worktree_path_collision",
+      409,
+      `Target worktree path already exists or belongs to a peer workspace: ${worktreePath}`,
+      { worktreePath }
+    );
+  }
+
+  // Check if branch already exists locally; if not, create it off baseRef.
+  let branchExists = false;
+  try {
+    await runGit(resolvedRepo, ["show-ref", "--verify", "--quiet", `refs/heads/${cleanBranch}`]);
+    branchExists = true;
+  } catch {
+    branchExists = false;
+  }
+
+  if (branchExists) {
+    await runGit(resolvedRepo, ["worktree", "add", worktreePath, cleanBranch]);
+  } else {
+    await runGit(resolvedRepo, ["worktree", "add", "-b", cleanBranch, worktreePath, baseRef]);
+  }
+
+  const includeReport = copySafeWorktreeIncludes(resolvedRepo, worktreePath, { allowSecretCopy });
+
+  return {
+    worktreePath,
+    branch: cleanBranch,
+    baseRef,
+    repoDir: resolvedRepo,
+    includeReport
+  };
+}
+
+export async function removeDirectWorktree({ repoDir, worktreePath, dataDir } = {}) {
+  if (!repoDir || !worktreePath || !dataDir) return { removed: false };
+  const allowedRoot = path.resolve(dataDir, "worktrees");
+  const resolvedTarget = path.resolve(worktreePath);
+  if (!resolvedTarget.startsWith(`${allowedRoot}${path.sep}`)) {
+    throw new DirectWorktreeError(
+      "refused_non_direct_worktree",
+      403,
+      `Refusing to remove worktree outside OpenAGI managed root: ${resolvedTarget}`
+    );
+  }
+  await runGit(repoDir, ["worktree", "remove", "--force", resolvedTarget]);
+  return { removed: true, worktreePath: resolvedTarget };
+}

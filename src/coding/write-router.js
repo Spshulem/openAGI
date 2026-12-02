@@ -134,6 +134,9 @@ export class CodingWriteRouter {
         { status: 501 }
       );
     }
+    if (typeof runner.preflight === "function") {
+      await runner.preflight(chat);
+    }
     return { runnerKey, runner, hostNodeId, workspace };
   }
 
