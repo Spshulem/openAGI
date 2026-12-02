@@ -1,13 +1,18 @@
-// HTTP route handler for /coding/api/* — Canonical Coding Workspace endpoints.
-// Keeps owner-only export isolated from paired-phone routes; enforces 409
-// fail-closed reply guard on history_only chats.
+// HTTP route handler for /coding/api/* — Canonical Coding Workspace endpoints
+// (Slice 1 store/importers/export + Slice 3 live controls: queue receipts,
+// single-writer leases, idempotent approvals, read-only diff, and failover).
 
 import path from "node:path";
 import { resolveDataDir } from "../data-dir.js";
 import { exportCodingBundle } from "./export.js";
+import { failoverCodingChat } from "./failover.js";
+import { CODING_DIFF_CAPABILITY_ID, readWorktreeDiff } from "./git-diff.js";
 import { previewImport, reconcileRemotePreviewWithStore, runImport, verifyChatResumable } from "./importers/index.js";
+import { LeaseConflictError } from "./leases.js";
+import { CodingQueueError } from "./queue.js";
 import { CODING_IMPORT_CAPABILITY_ID, pullRemoteImport } from "./remote-import.js";
 import { isValidChatId } from "./store.js";
+import { WriteRouteRefusedError } from "./write-router.js";
 
 const PREFIX = "/coding/api/";
 
@@ -16,10 +21,15 @@ const fail = (status, error, extra = {}) => ({ status, body: { error, ...extra }
 
 export function createCodingRoute({
   store,
+  leaseManager = null,
+  writeRouter = null,
+  chatQueue = null,
+  approvalStore = null,
   dataDir = null,
   nodeDispatch = null,
   localHostNodeId = () => "local",
-  importerOptions = () => ({})
+  importerOptions = () => ({}),
+  failoverCallbacks = () => ({})
 } = {}) {
   return async function codingRoute(method, pathname, url, readBody, { actor = "owner" } = {}) {
     if (!pathname.startsWith(PREFIX)) return null;
@@ -44,6 +54,36 @@ export function createCodingRoute({
         return ok({ workspaces: store.listWorkspaces({ projectId, hostNodeId }) });
       }
 
+      // GET /coding/api/leases
+      if (parts.length === 1 && parts[0] === "leases") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        return ok({ leases: leaseManager?.listActive?.() ?? [] });
+      }
+
+      // GET /coding/api/approvals & POST /coding/api/approvals/:approvalId/resolve
+      if (parts[0] === "approvals") {
+        if (!approvalStore) return fail(503, "Approval store is unavailable.");
+        if (parts.length === 1) {
+          if (method !== "GET") return fail(405, "Use GET.");
+          const chatId = url?.searchParams?.get("chatId") || null;
+          const status = url?.searchParams?.get("status") || null;
+          return ok({ approvals: approvalStore.list({ chatId, status }) });
+        }
+        if (parts.length === 3 && parts[2] === "resolve") {
+          if (method !== "POST") return fail(405, "Use POST.");
+          const approvalId = decodeURIComponent(parts[1]);
+          const body = (await readBody?.()) ?? {};
+          const res = await approvalStore.resolve(approvalId, {
+            decision: body.decision ?? "approve",
+            answer: body.answer ?? null,
+            decidedBy: body.decidedBy ?? actor ?? "owner",
+            expectedRevision: body.expectedRevision ?? null
+          });
+          if (!res.ok) return fail(res.status ?? 409, res.error ?? "approval_failed", res);
+          return ok(res);
+        }
+      }
+
       // GET /coding/api/chats
       if (parts.length === 1 && parts[0] === "chats") {
         if (method !== "GET") return fail(405, "Use GET.");
@@ -60,7 +100,7 @@ export function createCodingRoute({
       }
 
       // /coding/api/chats/:chatId[...]
-      if (parts[0] === "chats" && (parts.length === 2 || parts.length === 3)) {
+      if (parts[0] === "chats" && parts.length >= 2) {
         const chatId = decodeURIComponent(parts[1]);
         if (!isValidChatId(chatId)) return fail(400, "Invalid canonical chatId.");
         const chat = store.getChat(chatId);
@@ -72,10 +112,17 @@ export function createCodingRoute({
           const workspace = chat.workspaceId
             ? store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) ?? null
             : null;
-          return ok({ chat, project, workspace });
+          return ok({
+            chat,
+            project,
+            workspace,
+            lease: leaseManager?.get?.(chatId) ?? null,
+            queue: chatQueue?.list?.(chatId) ?? [],
+            approvals: approvalStore?.list?.({ chatId, status: "pending" }) ?? []
+          });
         }
 
-        if (parts[2] === "events") {
+        if (parts.length === 3 && parts[2] === "events") {
           if (method !== "GET") return fail(405, "Use GET.");
           const beforeRaw = url?.searchParams?.get("beforeSeq");
           const afterRaw = url?.searchParams?.get("afterSeq");
@@ -86,7 +133,7 @@ export function createCodingRoute({
           return ok({ chatId, ...result });
         }
 
-        if (parts[2] === "verify-resumable") {
+        if (parts.length === 3 && parts[2] === "verify-resumable") {
           if (method !== "POST") return fail(405, "Use POST.");
           const localId = typeof localHostNodeId === "function" ? localHostNodeId() : String(localHostNodeId);
           const chatHost = chat.executionBinding?.hostNodeId ?? chat.hostNodeId ?? localId;
@@ -135,7 +182,97 @@ export function createCodingRoute({
           return ok({ chat: updated });
         }
 
-        if (parts[2] === "reply") {
+        // GET /coding/api/chats/:chatId/diff
+        if (parts.length === 3 && parts[2] === "diff") {
+          if (method !== "GET") return fail(405, "Use GET.");
+          const workspace = chat.workspaceId
+            ? store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) ?? null
+            : null;
+          if (!workspace?.cwd) return fail(404, "workspace_cwd_unavailable");
+          const localId = typeof localHostNodeId === "function" ? localHostNodeId() : String(localHostNodeId);
+          const hostNodeId = chat.executionBinding?.hostNodeId ?? chat.hostNodeId ?? localId;
+          if (hostNodeId !== localId && hostNodeId !== "local") {
+            if (typeof nodeDispatch !== "function") return fail(503, "Remote node dispatch is unavailable.");
+            const diff = await nodeDispatch(hostNodeId, CODING_DIFF_CAPABILITY_ID, "diff", { cwd: workspace.cwd });
+            return ok({ chatId, ...diff });
+          }
+          const diff = await readWorktreeDiff({ cwd: workspace.cwd });
+          return ok({ chatId, hostNodeId, ...diff });
+        }
+
+        // POST /coding/api/chats/:chatId/failover
+        if (parts.length === 3 && parts[2] === "failover") {
+          if (method !== "POST") return fail(405, "Use POST.");
+          if (!leaseManager) return fail(503, "Lease manager is unavailable.");
+          const body = (await readBody?.()) ?? {};
+          const targetRunner = typeof body.targetRunner === "string" && body.targetRunner.trim() ? body.targetRunner.trim() : "paseo";
+          const targetProvider = typeof body.targetProvider === "string" && body.targetProvider.trim() ? body.targetProvider.trim() : "claude";
+          const cbs = failoverCallbacks();
+          const res = await failoverCodingChat({
+            store,
+            leaseManager,
+            chatId,
+            targetRunner,
+            targetProvider,
+            targetModel: body.targetModel ?? null,
+            targetHostNodeId: body.targetHostNodeId ?? null,
+            reason: body.reason ?? "owner_failover",
+            ...cbs
+          });
+          return ok(res);
+        }
+
+        // /coding/api/chats/:chatId/queue[/:requestId[/send-now]]
+        if (parts[2] === "queue") {
+          if (!chatQueue) return fail(503, "Coding chat queue is unavailable.");
+          if (parts.length === 3) {
+            if (method === "GET") return ok({ chatId, items: chatQueue.list(chatId) });
+            if (method === "POST") {
+              if (chat.executionState === "history_only") {
+                return fail(409, "history_only", { reason: chat.historyOnlyReason ?? "unverified" });
+              }
+              const body = (await readBody?.()) ?? {};
+              const enq = chatQueue.enqueue(chatId, {
+                requestId: body.requestId,
+                text: body.text,
+                senderDevice: body.senderDevice ?? actor ?? "mac",
+                sendNow: body.sendNow === true
+              });
+              if (body.autoDrain !== false) {
+                chatQueue.drain(chatId).catch(() => {});
+              }
+              return ok(enq, enq.deduped ? 200 : 202);
+            }
+            return fail(405, "Use GET or POST.");
+          }
+          if (parts.length === 4) {
+            const requestId = decodeURIComponent(parts[3]);
+            if (method === "PATCH") {
+              const body = (await readBody?.()) ?? {};
+              if (body.hold === true) {
+                return ok({ item: chatQueue.holdForEdit(chatId, requestId, { editorDevice: body.editorDevice ?? actor ?? "mac" }) });
+              }
+              const edited = chatQueue.edit(chatId, requestId, { text: body.text, expectedRevision: body.expectedRevision });
+              if (body.autoDrain !== false) chatQueue.drain(chatId).catch(() => {});
+              return ok({ item: edited });
+            }
+            if (method === "DELETE") {
+              const body = (await readBody?.()) ?? {};
+              return ok({ item: chatQueue.remove(chatId, requestId, { expectedRevision: body.expectedRevision ?? null }) });
+            }
+            return fail(405, "Use PATCH or DELETE.");
+          }
+          if (parts.length === 5 && parts[4] === "send-now") {
+            if (method !== "POST") return fail(405, "Use POST.");
+            const requestId = decodeURIComponent(parts[3]);
+            const item = await chatQueue.sendNow(chatId, requestId);
+            chatQueue.drain(chatId).catch(() => {});
+            return ok({ item });
+          }
+        }
+
+        // POST /coding/api/chats/:chatId/reply
+        if (parts.length === 3 && parts[2] === "reply") {
           if (method !== "POST") return fail(405, "Use POST.");
           if (chat.executionState === "history_only") {
             return fail(409, "history_only", {
@@ -143,10 +280,33 @@ export function createCodingRoute({
               detail: "This chat is an imported read-only archive. Verify Resume or Start a Follow-Up Chat."
             });
           }
-          // Live write routing lands in Slice 3 (Write Router + Fencing Leases).
-          return fail(501, "live_write_router_pending", {
-            detail: "Live coding-chat write routing is enabled in Phase 2."
-          });
+          const body = (await readBody?.()) ?? {};
+          if (chatQueue) {
+            const requestId = body.requestId ?? `req_${Date.now()}`;
+            const enq = chatQueue.enqueue(chatId, {
+              requestId,
+              text: body.text,
+              senderDevice: body.senderDevice ?? actor ?? "mac",
+              sendNow: body.sendNow === true
+            });
+            if (body.wait === true) {
+              await chatQueue.drain(chatId);
+              const updated = chatQueue.list(chatId).find((i) => i.requestId === requestId);
+              return ok({ receipt: updated, deduped: enq.deduped });
+            }
+            chatQueue.drain(chatId).catch(() => {});
+            return ok(enq, 202);
+          }
+          if (writeRouter) {
+            const res = await writeRouter.sendTurn({
+              chatId,
+              requestId: body.requestId ?? `req_${Date.now()}`,
+              text: body.text,
+              senderDevice: body.senderDevice ?? actor ?? "mac"
+            });
+            return ok(res);
+          }
+          return fail(501, "live_write_router_pending");
         }
       }
 
@@ -246,6 +406,9 @@ export function createCodingRoute({
 
       return fail(404, "Unknown coding API route.");
     } catch (err) {
+      if (err instanceof CodingQueueError || err instanceof LeaseConflictError || err instanceof WriteRouteRefusedError) {
+        return fail(err.status ?? 409, err.code ?? "conflict", { detail: err.message });
+      }
       return fail(500, String(err?.message ?? err ?? "Coding API error").slice(0, 240));
     }
   };

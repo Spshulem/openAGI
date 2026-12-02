@@ -424,6 +424,67 @@ public struct CodingVerifyResumableResponse: Codable, Sendable {
     public let chat: CodingChat
 }
 
+// MARK: - Live Controls (Slice 3: Queue Receipts, Approvals, Diff, Failover)
+
+public struct CodingQueueReceipt: Codable, Hashable, Identifiable, Sendable {
+    public let requestId: String
+    public let chatId: String
+    public let text: String
+    public let senderDevice: String
+    public let status: String
+    public let revision: Int
+    public let queuePosition: Int?
+    public let heldBy: String?
+    public let error: String?
+
+    public var id: String { requestId }
+}
+
+public struct CodingApprovalCard: Codable, Hashable, Identifiable, Sendable {
+    public let approvalId: String
+    public let chatId: String
+    public let sourceKind: String
+    public let kind: String
+    public let title: String
+    public let command: String?
+    public let filePath: String?
+    public let options: [String]
+    public let readOnlyExternal: Bool
+    public let externalGuidance: String?
+    public let status: String
+    public let revision: Int
+
+    public var id: String { approvalId }
+}
+
+public struct CodingDiffFile: Codable, Hashable, Identifiable, Sendable {
+    public let path: String
+    public let status: String
+    public let additions: Int
+    public let deletions: Int
+    public let binary: Bool
+
+    public var id: String { path }
+}
+
+public struct CodingWorktreeDiff: Codable, Hashable, Sendable {
+    public let ok: Bool
+    public let branch: String?
+    public let files: [CodingDiffFile]
+    public let fileCount: Int
+    public let diff: String
+    public let truncated: Bool
+}
+
+public struct CodingQueueResponse: Codable, Sendable {
+    public let chatId: String
+    public let items: [CodingQueueReceipt]
+}
+
+public struct CodingApprovalsResponse: Codable, Sendable {
+    public let approvals: [CodingApprovalCard]
+}
+
 // MARK: - Shared Pure Projection Helpers (Mac + iOS)
 
 public enum CodingWorkspaceProjection {

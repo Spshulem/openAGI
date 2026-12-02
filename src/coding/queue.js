@@ -1,0 +1,351 @@
+// Durable per-chat hub queue & queue receipts for canonical coding chats.
+// Mirrors OpenAGI's ConversationQueue semantics (idempotent requestId + SHA-256
+// digest, 90s edit hold lease, revision-checked edit/remove/send-now, restart
+// survival with honest interrupted_by_restart markers).
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { ensureDir, readJsonFile, safeFilename, writeJsonAtomic } from "../file-utils.js";
+import { WriteRouteRefusedError } from "./write-router.js";
+
+export const CODING_QUEUE_LIMIT = 50;
+export const CODING_EDIT_HOLD_MS = 90_000;
+
+export class CodingQueueError extends Error {
+  constructor(code, status, message, extra = {}) {
+    super(message);
+    this.name = "CodingQueueError";
+    this.code = code;
+    this.status = status;
+    Object.assign(this, extra);
+  }
+}
+
+function digestFor(text) {
+  return crypto.createHash("sha256").update(String(text ?? "")).digest("hex");
+}
+
+export class CodingChatQueue {
+  constructor({
+    dir,
+    writeRouter,
+    now = () => Date.now(),
+    holdMs = CODING_EDIT_HOLD_MS,
+    onChange = () => {}
+  } = {}) {
+    if (!dir) throw new Error("CodingChatQueue requires a persistent dir.");
+    if (!writeRouter) throw new Error("CodingChatQueue requires a writeRouter.");
+    this.dir = dir;
+    ensureDir(dir);
+    this.writeRouter = writeRouter;
+    this.now = now;
+    this.holdMs = holdMs;
+    this.onChange = onChange;
+    this.queues = new Map();
+    this.draining = new Set();
+    this.activeControllers = new Map();
+    this._loadAll();
+  }
+
+  _filePath(chatId) {
+    return path.join(this.dir, `${safeFilename(chatId)}.json`);
+  }
+
+  _loadAll() {
+    let entries = [];
+    try { entries = fs.readdirSync(this.dir); } catch { return; }
+    for (const name of entries) {
+      if (!name.endsWith(".json")) continue;
+      const saved = readJsonFile(path.join(this.dir, name), null);
+      if (saved?.chatId && Array.isArray(saved.items)) {
+        this.queues.set(saved.chatId, saved.items);
+      }
+    }
+  }
+
+  _items(chatId) {
+    if (!this.queues.has(chatId)) this.queues.set(chatId, []);
+    return this.queues.get(chatId);
+  }
+
+  _save(chatId) {
+    writeJsonAtomic(this._filePath(chatId), {
+      version: 1,
+      chatId,
+      updatedAt: new Date(this.now()).toISOString(),
+      items: this._items(chatId)
+    }, 0o600);
+  }
+
+  _emit(chatId) {
+    this.onChange({ chatId, items: this.list(chatId) });
+  }
+
+  // On hub boot/restart: any turn that was mid-dispatch/streaming when the
+  // process died is marked `interrupted_by_restart` (NEVER silently re-run!).
+  // Unstarted queued items remain queued and durable.
+  restoreOnBoot({ autoDrain = false } = {}) {
+    const recovered = [];
+    const nowIso = new Date(this.now()).toISOString();
+    for (const [chatId, items] of this.queues.entries()) {
+      let changed = false;
+      for (const item of items) {
+        if (item.status === "dispatching" || item.status === "streaming") {
+          item.status = "interrupted_by_restart";
+          item.error = "Daemon restarted while this turn was in flight; review before resending.";
+          item.updatedAt = nowIso;
+          item.revision += 1;
+          recovered.push({ chatId, requestId: item.requestId, status: item.status });
+          changed = true;
+        } else if (item.heldUntil && Date.parse(item.heldUntil) <= this.now()) {
+          item.heldUntil = null;
+          item.heldBy = null;
+          changed = true;
+        }
+      }
+      if (changed) {
+        this._save(chatId);
+        this._emit(chatId);
+      }
+      if (autoDrain) {
+        this.drain(chatId).catch(() => {});
+      }
+    }
+    return recovered;
+  }
+
+  list(chatId) {
+    const items = this._items(chatId);
+    let pos = 0;
+    return items.map((item) => {
+      const queuedPos = ["queued", "editing", "waiting_for_host"].includes(item.status) ? (pos += 1) : null;
+      return { ...item, queuePosition: queuedPos };
+    });
+  }
+
+  enqueue(chatId, { requestId, text, senderDevice = "mac", sendNow = false } = {}) {
+    if (!requestId || typeof requestId !== "string") {
+      throw new CodingQueueError("invalid_request_id", 400, "requestId is required.");
+    }
+    const cleanText = String(text ?? "").trim();
+    if (!cleanText) {
+      throw new CodingQueueError("empty_message", 400, "Message text is required.");
+    }
+    const digest = digestFor(cleanText);
+    const items = this._items(chatId);
+
+    // Idempotent retry check: same requestId + same digest returns existing receipt!
+    const existing = items.find((i) => i.requestId === requestId);
+    if (existing) {
+      if (existing.digest !== digest) {
+        throw new CodingQueueError("request_id_conflict", 409, "requestId already used for different message text.");
+      }
+      return { receipt: this.list(chatId).find((i) => i.requestId === requestId), deduped: true };
+    }
+
+    const activeQueued = items.filter((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
+    if (activeQueued.length >= CODING_QUEUE_LIMIT) {
+      throw new CodingQueueError("queue_full", 429, `Queue limit (${CODING_QUEUE_LIMIT}) reached.`);
+    }
+
+    const nowIso = new Date(this.now()).toISOString();
+    const item = {
+      requestId,
+      chatId,
+      text: cleanText,
+      digest,
+      senderDevice,
+      status: "queued",
+      revision: 1,
+      heldBy: null,
+      heldUntil: null,
+      priority: sendNow ? 1 : 0,
+      error: null,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+
+    if (sendNow) {
+      // Place immediately ahead of waiting items while keeping their relative order.
+      const firstWaitingIdx = items.findIndex((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
+      if (firstWaitingIdx >= 0) items.splice(firstWaitingIdx, 0, item);
+      else items.push(item);
+    } else {
+      items.push(item);
+    }
+
+    this._save(chatId);
+    this._emit(chatId);
+    return { receipt: this.list(chatId).find((i) => i.requestId === requestId), deduped: false };
+  }
+
+  holdForEdit(chatId, requestId, { editorDevice = "mac" } = {}) {
+    const item = this._items(chatId).find((i) => i.requestId === requestId);
+    if (!item) throw new CodingQueueError("not_found", 404, "Queued item not found.");
+    if (!["queued", "editing", "waiting_for_host"].includes(item.status)) {
+      throw new CodingQueueError("already_started", 409, "Cannot edit a turn that has already started.");
+    }
+    const nowMs = this.now();
+    item.status = "editing";
+    item.heldBy = editorDevice;
+    item.heldUntil = new Date(nowMs + this.holdMs).toISOString();
+    item.updatedAt = new Date(nowMs).toISOString();
+    item.revision += 1;
+    this._save(chatId);
+    this._emit(chatId);
+    return { ...item };
+  }
+
+  edit(chatId, requestId, { text, expectedRevision } = {}) {
+    const item = this._items(chatId).find((i) => i.requestId === requestId);
+    if (!item) throw new CodingQueueError("not_found", 404, "Queued item not found.");
+    if (!["queued", "editing", "waiting_for_host"].includes(item.status)) {
+      throw new CodingQueueError("already_started", 409, "Cannot edit a turn that has already started.");
+    }
+    if (expectedRevision != null && item.revision !== expectedRevision) {
+      throw new CodingQueueError(
+        "revision_conflict",
+        409,
+        `Stale edit: expected revision ${expectedRevision}, current is ${item.revision}.`,
+        { currentRevision: item.revision }
+      );
+    }
+    const cleanText = String(text ?? "").trim();
+    if (!cleanText) throw new CodingQueueError("empty_message", 400, "Message text is required.");
+
+    item.text = cleanText;
+    item.digest = digestFor(cleanText);
+    item.status = "queued";
+    item.heldBy = null;
+    item.heldUntil = null;
+    item.revision += 1;
+    item.updatedAt = new Date(this.now()).toISOString();
+    this._save(chatId);
+    this._emit(chatId);
+    return { ...item };
+  }
+
+  remove(chatId, requestId, { expectedRevision = null } = {}) {
+    const item = this._items(chatId).find((i) => i.requestId === requestId);
+    if (!item) throw new CodingQueueError("not_found", 404, "Queued item not found.");
+    if (!["queued", "editing", "waiting_for_host"].includes(item.status)) {
+      throw new CodingQueueError("already_started", 409, "Cannot remove a turn that has already started.");
+    }
+    if (expectedRevision != null && item.revision !== expectedRevision) {
+      throw new CodingQueueError("revision_conflict", 409, "Revision mismatch.", { currentRevision: item.revision });
+    }
+    item.status = "cancelled";
+    item.heldBy = null;
+    item.heldUntil = null;
+    item.revision += 1;
+    item.updatedAt = new Date(this.now()).toISOString();
+    this._save(chatId);
+    this._emit(chatId);
+    return { ...item };
+  }
+
+  async sendNow(chatId, requestId) {
+    const items = this._items(chatId);
+    const idx = items.findIndex((i) => i.requestId === requestId);
+    if (idx < 0) throw new CodingQueueError("not_found", 404, "Queued item not found.");
+    const item = items[idx];
+    if (!["queued", "editing", "waiting_for_host"].includes(item.status)) {
+      throw new CodingQueueError("already_started", 409, "Turn already started.");
+    }
+
+    // Move item ahead of other waiting items and clear edit hold.
+    items.splice(idx, 1);
+    const firstWaitingIdx = items.findIndex((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
+    item.status = "queued";
+    item.heldBy = null;
+    item.heldUntil = null;
+    item.priority = 1;
+    item.revision += 1;
+    item.updatedAt = new Date(this.now()).toISOString();
+    if (firstWaitingIdx >= 0) items.splice(firstWaitingIdx, 0, item);
+    else items.push(item);
+    this._save(chatId);
+    this._emit(chatId);
+
+    // Interrupt any currently active turn on the SAME bound runner (never spawns a 2nd writer!).
+    const ctrl = this.activeControllers.get(chatId);
+    if (ctrl) ctrl.abort();
+    await this.writeRouter.interruptActiveTurn(chatId);
+    return { ...item };
+  }
+
+  async drain(chatId) {
+    if (this.draining.has(chatId)) return;
+    this.draining.add(chatId);
+    try {
+      while (true) {
+        const items = this._items(chatId);
+        // Release expired edit holds before checking head of queue.
+        for (const it of items) {
+          if (it.status === "editing" && it.heldUntil && Date.parse(it.heldUntil) <= this.now()) {
+            it.status = "queued";
+            it.heldBy = null;
+            it.heldUntil = null;
+            this._save(chatId);
+          }
+        }
+        const next = items.find((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
+        if (!next) break;
+        // An active edit hold blocks the queue head so old text never dispatches.
+        if (next.status === "editing") break;
+
+        next.status = "dispatching";
+        next.error = null;
+        next.revision += 1;
+        next.updatedAt = new Date(this.now()).toISOString();
+        this._save(chatId);
+        this._emit(chatId);
+
+        const controller = new AbortController();
+        this.activeControllers.set(chatId, controller);
+        try {
+          await this.writeRouter.sendTurn({
+            chatId,
+            requestId: next.requestId,
+            text: next.text,
+            senderDevice: next.senderDevice,
+            activeTurnBehavior: next.priority > 0 ? "interrupt" : "queue",
+            signal: controller.signal
+          });
+          next.status = "completed";
+          next.revision += 1;
+          next.updatedAt = new Date(this.now()).toISOString();
+          this._save(chatId);
+          this._emit(chatId);
+        } catch (err) {
+          if (controller.signal.aborted) {
+            next.status = "interrupted";
+            next.error = "Interrupted by newer Send Now message.";
+          } else if (err instanceof WriteRouteRefusedError && err.code === "host_offline") {
+            next.status = "waiting_for_host";
+            next.error = err.message;
+            next.revision += 1;
+            next.updatedAt = new Date(this.now()).toISOString();
+            this._save(chatId);
+            this._emit(chatId);
+            break;
+          } else {
+            next.status = "failed_recoverable";
+            next.error = err?.message ?? String(err);
+          }
+          next.revision += 1;
+          next.updatedAt = new Date(this.now()).toISOString();
+          this._save(chatId);
+          this._emit(chatId);
+        } finally {
+          if (this.activeControllers.get(chatId) === controller) {
+            this.activeControllers.delete(chatId);
+          }
+        }
+      }
+    } finally {
+      this.draining.delete(chatId);
+    }
+  }
+}

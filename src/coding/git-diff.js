@@ -1,0 +1,113 @@
+// Strictly read-only git worktree status & diff reader.
+// Always runs with `--no-optional-locks` so it NEVER mutates `.git/index` or
+// interferes with a concurrent Paseo/Codex/Claude/Direct writer in a worktree.
+
+import { execFile as execFileCb } from "node:child_process";
+import fs from "node:fs";
+import { promisify } from "node:util";
+import { redactCodingText } from "./redact.js";
+
+const execFile = promisify(execFileCb);
+
+export const CODING_DIFF_CAPABILITY_ID = "coding-diff";
+export const MAX_DIFF_BYTES = 512 * 1024;
+
+async function gitReadOnly(cwd, args, { maxBuffer = 2 * 1024 * 1024 } = {}) {
+  const { stdout } = await execFile("git", ["--no-optional-locks", ...args], {
+    cwd,
+    maxBuffer,
+    timeout: 15_000,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" }
+  });
+  return String(stdout ?? "");
+}
+
+export async function readWorktreeDiff({ cwd, maxBytes = MAX_DIFF_BYTES } = {}) {
+  if (!cwd || !fs.existsSync(cwd)) {
+    return { ok: false, error: "cwd_missing", branch: null, files: [], fileCount: 0, diff: "", truncated: false };
+  }
+
+  let branch = null;
+  try {
+    branch = (await gitReadOnly(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).trim() || null;
+  } catch {
+    return { ok: false, error: "not_a_git_repo", branch: null, files: [], fileCount: 0, diff: "", truncated: false };
+  }
+
+  const statusOut = await gitReadOnly(cwd, ["status", "--porcelain=v1"]);
+  const numstatOut = await gitReadOnly(cwd, ["diff", "--numstat", "HEAD"]).catch(async () =>
+    gitReadOnly(cwd, ["diff", "--numstat"]).catch(() => "")
+  );
+
+  const statsByPath = new Map();
+  for (const line of numstatOut.split("\n")) {
+    if (!line.trim()) continue;
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const binary = parts[0] === "-" && parts[1] === "-";
+    statsByPath.set(parts[2], {
+      additions: binary ? 0 : (Number(parts[0]) || 0),
+      deletions: binary ? 0 : (Number(parts[1]) || 0),
+      binary
+    });
+  }
+
+  const files = [];
+  for (const line of statusOut.split("\n")) {
+    if (!line.trim() || line.length < 4) continue;
+    const code = line.slice(0, 2);
+    const filePath = line.slice(3).trim();
+    const stat = statsByPath.get(filePath) ?? { additions: 0, deletions: 0, binary: false };
+    files.push({ path: filePath, status: code.trim() || "M", ...stat });
+  }
+
+  let rawDiff = await gitReadOnly(cwd, ["diff", "HEAD"]).catch(async () =>
+    gitReadOnly(cwd, ["diff"]).catch(() => "")
+  );
+  const redacted = redactCodingText(rawDiff);
+  rawDiff = redacted.text;
+
+  const limit = Math.max(4096, Math.min(MAX_DIFF_BYTES, Number(maxBytes) || MAX_DIFF_BYTES));
+  let truncated = false;
+  if (Buffer.byteLength(rawDiff, "utf8") > limit) {
+    rawDiff = rawDiff.slice(0, limit);
+    truncated = true;
+  }
+
+  return {
+    ok: true,
+    cwd,
+    branch,
+    files,
+    fileCount: files.length,
+    diff: rawDiff,
+    truncated,
+    redactedTokens: redacted.redactedCount
+  };
+}
+
+export function createCodingDiffCapability({ hostNodeId = "remote", allowedRoots = null } = {}) {
+  return {
+    async health() {
+      return {
+        capability: {
+          id: CODING_DIFF_CAPABILITY_ID,
+          ready: true,
+          operations: ["diff"],
+          detail: "Read-only git worktree status and diff service (--no-optional-locks)."
+        }
+      };
+    },
+    async invoke(operation, payload = {}) {
+      if (operation !== "diff") throw new Error(`Unsupported coding-diff operation: ${operation}`);
+      const cwd = typeof payload.cwd === "string" ? payload.cwd.trim() : "";
+      if (!cwd) throw new Error("cwd is required.");
+      if (Array.isArray(allowedRoots) && allowedRoots.length > 0) {
+        const ok = allowedRoots.some((root) => cwd === root || cwd.startsWith(`${root.replace(/\/+$/, "")}/`));
+        if (!ok) throw new Error("cwd is outside allowed roots.");
+      }
+      const res = await readWorktreeDiff({ cwd, maxBytes: payload.maxBytes });
+      return { hostNodeId, ...res };
+    }
+  };
+}

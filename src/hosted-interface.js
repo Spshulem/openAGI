@@ -33,6 +33,11 @@ import { createFleetCapability } from "./fleet/remote.js";
 import { CodingStore } from "./coding/store.js";
 import { createCodingRoute } from "./coding/routes.js";
 import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability } from "./coding/remote-import.js";
+import { CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability } from "./coding/git-diff.js";
+import { WriterLeaseManager } from "./coding/leases.js";
+import { CodingApprovalStore } from "./coding/approvals.js";
+import { CodingWriteRouter } from "./coding/write-router.js";
+import { CodingChatQueue } from "./coding/queue.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { resolveQuietTimeZone } from "./fleet/notify.js";
@@ -189,11 +194,49 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const vocaleoRoute = createVocaleoRoute({ runtime, dataDir, client: options.vocaleoClient ?? runtime.vocaleo ?? new VocaleoClient({ dataDir }) });
   const fleetRoute = createFleetRoute({ supervisor: runtime.fleetSupervisor, dataDir });
   let codingStore = options.codingStore ?? null;
+  let codingLeases = null;
+  let codingApprovals = null;
+  let codingWriteRouter = null;
+  let codingChatQueue = null;
   const getCodingStore = () => {
     if (!codingStore) {
       codingStore = new CodingStore({ dataDir, ...(options.codingStoreOptions ?? {}) });
     }
     return codingStore;
+  };
+  const getCodingLeases = () => {
+    if (!codingLeases) codingLeases = new WriterLeaseManager({ dir: path.join(getCodingStore().dir, "leases") });
+    return codingLeases;
+  };
+  const getCodingApprovals = () => {
+    if (!codingApprovals) {
+      codingApprovals = new CodingApprovalStore({
+        dir: path.join(getCodingStore().dir, "approvals"),
+        onEvent: (ev, payload) => events.emit(ev, payload)
+      });
+    }
+    return codingApprovals;
+  };
+  const getCodingWriteRouter = () => {
+    if (!codingWriteRouter) {
+      codingWriteRouter = new CodingWriteRouter({
+        store: getCodingStore(),
+        leaseManager: getCodingLeases(),
+        runners: options.codingRunners ?? {},
+        onEvent: (ev, payload) => events.emit(ev, payload)
+      });
+    }
+    return codingWriteRouter;
+  };
+  const getCodingChatQueue = () => {
+    if (!codingChatQueue) {
+      codingChatQueue = new CodingChatQueue({
+        dir: path.join(getCodingStore().dir, "queues"),
+        writeRouter: getCodingWriteRouter(),
+        onChange: (payload) => events.emit("coding-queue", payload)
+      });
+    }
+    return codingChatQueue;
   };
   const nodeRegistry = options.nodeRegistry ?? new NodeRegistry({ dir: options.nodesDir ?? path.join(dataDir, "nodes") });
   const nodeEnrollment = options.nodeEnrollment
@@ -230,6 +273,29 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const codingRoute = createCodingRoute({
     store: lazyCodingStore,
     dataDir,
+    leaseManager: {
+      get: (...a) => getCodingLeases().get(...a),
+      acquire: (...a) => getCodingLeases().acquire(...a),
+      release: (...a) => getCodingLeases().release(...a),
+      listActive: (...a) => getCodingLeases().listActive(...a)
+    },
+    approvalStore: {
+      list: (...a) => getCodingApprovals().list(...a),
+      resolve: (...a) => getCodingApprovals().resolve(...a)
+    },
+    writeRouter: {
+      sendTurn: (...a) => getCodingWriteRouter().sendTurn(...a),
+      interruptActiveTurn: (...a) => getCodingWriteRouter().interruptActiveTurn(...a)
+    },
+    chatQueue: {
+      list: (...a) => getCodingChatQueue().list(...a),
+      enqueue: (...a) => getCodingChatQueue().enqueue(...a),
+      holdForEdit: (...a) => getCodingChatQueue().holdForEdit(...a),
+      edit: (...a) => getCodingChatQueue().edit(...a),
+      remove: (...a) => getCodingChatQueue().remove(...a),
+      sendNow: (...a) => getCodingChatQueue().sendNow(...a),
+      drain: (...a) => getCodingChatQueue().drain(...a)
+    },
     nodeDispatch: (nodeId, capability, operation, payload, opts) => nodeControlBroker.dispatch(nodeId, capability, operation, payload, opts),
     localHostNodeId: () => localIdentity.nodeId,
     importerOptions: () => options.codingImporterOptions ?? {}
@@ -538,6 +604,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   events.on("computer-use", (data) => broadcast("computer-use", data));
   events.on("outreach", (data) => broadcast("outreach", data));
   events.on("outreach-resolved", (data) => broadcast("outreach-resolved", data));
+  events.on("coding-event", (data) => broadcast("coding-event", data));
+  events.on("coding-queue", (data) => broadcast("coding-queue", data));
+  events.on("coding-approval", (data) => broadcast("coding-approval", data));
   events.on("outreach-updated", (data) => broadcast("outreach-updated", data));
   events.on("coding-agents", (data) => broadcast("coding-agents", data));
   events.on("fleet", (data) => broadcast("fleet", data));
@@ -991,6 +1060,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         ...(options.codingImporterOptions ?? {})
       });
       providers.set(CODING_IMPORT_CAPABILITY_ID, codingImportCapability);
+      providers.set(CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability({
+        hostNodeId: localIdentity.nodeId
+      }));
       if (process.platform === "darwin") providers.set("self-fix", selfFixProvider);
     }
     if (process.env.OPENAGI_FLEET_SUPERVISOR === "1" && !process.env.OPENAGI_FLEET_NODE && runtime.fleetSupervisor) {

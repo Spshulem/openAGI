@@ -1,0 +1,144 @@
+// Unified idempotent Approval & Question Card store across Paseo
+// pendingPermissions, Direct runner canUseTool callbacks, and OpenAGI actions.
+// Guarantees concurrent Mac + iPhone taps invoke the underlying RPC callback
+// AT MOST ONCE and return { ok: true, alreadyResolved: true } on races.
+
+import path from "node:path";
+import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
+import { createCanonicalId } from "./store.js";
+import { redactCodingText } from "./redact.js";
+
+export class CodingApprovalStore {
+  constructor({ dir, now = () => Date.now(), onEvent = () => {} } = {}) {
+    if (!dir) throw new Error("CodingApprovalStore requires dir.");
+    this.dir = dir;
+    ensureDir(dir);
+    this.filePath = path.join(dir, "approvals.json");
+    this.now = now;
+    this.onEvent = onEvent;
+    this.cards = new Map();
+    this.handlers = new Map();
+    this.inFlight = new Map();
+
+    const saved = readJsonFile(this.filePath, { version: 1, cards: [] });
+    for (const card of saved?.cards ?? []) {
+      if (card?.approvalId) this.cards.set(card.approvalId, card);
+    }
+  }
+
+  _save() {
+    writeJsonAtomic(this.filePath, {
+      version: 1,
+      updatedAt: new Date(this.now()).toISOString(),
+      cards: [...this.cards.values()]
+    }, 0o600);
+  }
+
+  raise({
+    approvalId = null,
+    chatId,
+    sourceKind = "paseo",
+    kind = "tool",
+    title,
+    command = null,
+    filePath = null,
+    diffPreview = null,
+    options = [],
+    readOnlyExternal = false,
+    externalGuidance = null,
+    onResolve = null
+  } = {}) {
+    const id = approvalId ?? createCanonicalId("apr");
+    const existing = this.cards.get(id);
+    if (existing) return { ...existing };
+
+    const isAgyStandalone = sourceKind === "antigravity" && readOnlyExternal;
+    const card = {
+      approvalId: id,
+      chatId,
+      sourceKind,
+      kind,
+      title: redactCodingText(title || "Approval required").text.slice(0, 160),
+      command: command ? redactCodingText(command).text.slice(0, 1000) : null,
+      filePath: filePath ? redactCodingText(filePath).text.slice(0, 300) : null,
+      diffPreview: diffPreview ? redactCodingText(diffPreview).text.slice(0, 4000) : null,
+      options: Array.isArray(options) ? options.slice(0, 6) : [],
+      readOnlyExternal: Boolean(readOnlyExternal),
+      externalGuidance: externalGuidance ?? (isAgyStandalone ? "Approve in Antigravity app" : null),
+      status: "pending",
+      revision: 1,
+      decision: null,
+      answer: null,
+      decidedBy: null,
+      createdAt: new Date(this.now()).toISOString(),
+      resolvedAt: null
+    };
+
+    this.cards.set(id, card);
+    if (typeof onResolve === "function") this.handlers.set(id, onResolve);
+    this._save();
+    this.onEvent("coding-approval", { op: "raised", card: { ...card } });
+    return { ...card };
+  }
+
+  list({ chatId = null, status = null } = {}) {
+    return [...this.cards.values()]
+      .filter((c) => (!chatId || c.chatId === chatId) && (!status || c.status === status))
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+      .map((c) => ({ ...c }));
+  }
+
+  get(approvalId) {
+    const c = this.cards.get(approvalId);
+    return c ? { ...c } : null;
+  }
+
+  async resolve(approvalId, { decision, answer = null, decidedBy = "owner", expectedRevision = null } = {}) {
+    const card = this.cards.get(approvalId);
+    if (!card) return { ok: false, status: 404, error: "approval_not_found" };
+    if (card.readOnlyExternal) {
+      return {
+        ok: false,
+        status: 409,
+        error: "external_approval_only",
+        guidance: card.externalGuidance ?? "Approve in external app"
+      };
+    }
+    if (card.status !== "pending") {
+      return { ok: true, alreadyResolved: true, card: { ...card } };
+    }
+    if (expectedRevision != null && card.revision !== expectedRevision) {
+      return { ok: false, status: 409, error: "revision_conflict", currentRevision: card.revision };
+    }
+
+    // Coalesce concurrent Mac + iPhone taps so the downstream RPC executes ONCE!
+    if (this.inFlight.has(approvalId)) {
+      await this.inFlight.get(approvalId);
+      return { ok: true, alreadyResolved: true, card: { ...this.cards.get(approvalId) } };
+    }
+
+    const work = (async () => {
+      const handler = this.handlers.get(approvalId);
+      if (handler) {
+        await handler({ approvalId, decision, answer, decidedBy });
+        this.handlers.delete(approvalId);
+      }
+      card.status = decision === "deny" ? "denied" : "approved";
+      card.decision = decision;
+      card.answer = answer;
+      card.decidedBy = decidedBy;
+      card.revision += 1;
+      card.resolvedAt = new Date(this.now()).toISOString();
+      this._save();
+      this.onEvent("coding-approval", { op: "resolved", card: { ...card } });
+      return { ok: true, alreadyResolved: false, card: { ...card } };
+    })();
+
+    this.inFlight.set(approvalId, work);
+    try {
+      return await work;
+    } finally {
+      this.inFlight.delete(approvalId);
+    }
+  }
+}

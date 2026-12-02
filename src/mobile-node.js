@@ -153,6 +153,8 @@ const EXACT = new Set([
   "GET /coding/api/projects",
   "GET /coding/api/workspaces",
   "GET /coding/api/chats",
+  "GET /coding/api/leases",
+  "GET /coding/api/approvals",
   "GET /coding/api/search",
   "GET /coding/api/import/jobs",
   "POST /coding/api/import/preview",
@@ -189,9 +191,13 @@ const PATTERNS = [
   { method: "DELETE", re: /^\/fleet\/api\/projects\/[A-Za-z0-9_-]{1,80}$/ },
   { method: "GET", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}(?:/transcript)?$`) },
   { method: "POST", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}/(?:push|mute|unmute|organize|archive|unarchive)$`) },
-  // Canonical coding chat detail, paginated history, verify-resumable, and reply guard.
-  { method: "GET", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}(?:\/events)?$/i },
-  { method: "POST", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/(?:verify-resumable|reply)$/i }
+  // Canonical coding chat detail, paginated history, diff, queue receipts, approvals, verify-resumable, failover, and reply.
+  { method: "GET", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}(?:\/(?:events|diff|queue))?$/i },
+  { method: "POST", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/(?:verify-resumable|reply|queue|failover)$/i },
+  { method: "PATCH", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/queue\/[A-Za-z0-9_-]{4,128}$/i },
+  { method: "DELETE", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/queue\/[A-Za-z0-9_-]{4,128}$/i },
+  { method: "POST", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/queue\/[A-Za-z0-9_-]{4,128}\/send-now$/i },
+  { method: "POST", re: /^\/coding\/api\/approvals\/[A-Za-z0-9_-]{4,128}\/resolve$/i }
 ];
 
 export function isMobileRouteAllowed(method, pathname) {

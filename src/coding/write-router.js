@@ -1,0 +1,198 @@
+// Single-writer CodingWriteRouter: every live turn to a canonical coding chat
+// passes through here. Performs fail-closed external writer preflight (Codex
+// locks, codexAppOwned/codexExecBarred, Claude peer/Conductor, Paseo ownership,
+// host reachability) and enforces monotonic WriterLeaseManager fencing tokens.
+
+import fs from "node:fs";
+import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred } from "../fleet/contracts.js";
+import { LeaseConflictError } from "./leases.js";
+
+export class WriteRouteRefusedError extends Error {
+  constructor(code, message, { status = 409, retryable = false, detail = null } = {}) {
+    super(message);
+    this.name = "WriteRouteRefusedError";
+    this.code = code;
+    this.status = status;
+    this.retryable = retryable;
+    this.detail = detail;
+  }
+}
+
+export class CodingWriteRouter {
+  constructor({
+    store,
+    leaseManager,
+    runners = {},
+    isHostOnline = () => true,
+    readCodexWriterLocks = () => new Set(),
+    readClaudeLivePeers = () => new Map(),
+    isDirectory = (dir) => { try { return Boolean(dir && fs.statSync(dir).isDirectory()); } catch { return false; } },
+    onEvent = () => {}
+  } = {}) {
+    if (!store) throw new Error("CodingWriteRouter requires store.");
+    if (!leaseManager) throw new Error("CodingWriteRouter requires leaseManager.");
+    this.store = store;
+    this.leaseManager = leaseManager;
+    this.runners = new Map(Object.entries(runners));
+    this.isHostOnline = isHostOnline;
+    this.readCodexWriterLocks = readCodexWriterLocks;
+    this.readClaudeLivePeers = readClaudeLivePeers;
+    this.isDirectory = isDirectory;
+    this.onEvent = onEvent;
+  }
+
+  registerRunner(name, runner) {
+    this.runners.set(String(name).toLowerCase(), runner);
+  }
+
+  async preflight(chat) {
+    if (!chat) {
+      throw new WriteRouteRefusedError("chat_not_found", "Chat not found.", { status: 404 });
+    }
+    if (chat.executionState === "history_only") {
+      throw new WriteRouteRefusedError(
+        "history_only",
+        "Chat is read-only imported history; verify resume or start a follow-up chat.",
+        { status: 409, detail: chat.historyOnlyReason ?? "unverified" }
+      );
+    }
+
+    const hostNodeId = chat.executionBinding?.hostNodeId ?? chat.hostNodeId ?? "local";
+    if (!this.isHostOnline(hostNodeId)) {
+      throw new WriteRouteRefusedError(
+        "host_offline",
+        `Host ${hostNodeId} is currently offline; turn held safely in hub queue.`,
+        { status: 503, retryable: true }
+      );
+    }
+
+    const runnerKey = String(chat.executionBinding?.runner ?? chat.provider ?? "").toLowerCase();
+    const externalRef = chat.executionBinding?.externalRef ?? null;
+    const workspace = chat.workspaceId
+      ? this.store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) ?? null
+      : null;
+
+    if (runnerKey === "codex") {
+      const locks = await this.readCodexWriterLocks(hostNodeId);
+      if (locks instanceof Set ? locks.has(externalRef) : Boolean(locks?.[externalRef])) {
+        throw new WriteRouteRefusedError("writer_locked", "Codex session is locked by another writer.", { status: 409 });
+      }
+      const shape = { kind: "codex", meta: chat.metadata ?? {} };
+      if (chat.metadata?.originator === CONDUCTOR_CODEX_ORIGINATOR) {
+        throw new WriteRouteRefusedError("writer_locked", "Conductor-owned Codex thread cannot be resumed directly.", { status: 409 });
+      }
+      if (codexAppOwned(shape) || codexExecBarred(shape)) {
+        throw new WriteRouteRefusedError("writer_locked", "Codex CLI ownership is unverified or app-owned.", { status: 409 });
+      }
+      if (workspace?.cwd && !this.isDirectory(workspace.cwd)) {
+        throw new WriteRouteRefusedError("cwd_missing", "Workspace directory no longer exists on host.", { status: 409 });
+      }
+    }
+
+    if (runnerKey === "claude") {
+      if (chat.metadata?.conductorHosted === true) {
+        throw new WriteRouteRefusedError("writer_locked", "Conductor-hosted Claude session cannot be resumed directly.", { status: 409 });
+      }
+      const peers = await this.readClaudeLivePeers(hostNodeId);
+      if (chat.executionState === "verified_resumable" && peers instanceof Map && peers.has(externalRef)) {
+        throw new WriteRouteRefusedError("writer_locked", "A live Claude process already holds this session; use peer-relay.", { status: 409 });
+      }
+    }
+
+    if (runnerKey === "direct") {
+      // Direct runner must never collide with an external writer lock on the
+      // same native session id.
+      const nativeCodexId = chat.metadata?.nativeSessionId ?? externalRef;
+      const locks = await this.readCodexWriterLocks(hostNodeId);
+      if (nativeCodexId && (locks instanceof Set ? locks.has(nativeCodexId) : Boolean(locks?.[nativeCodexId]))) {
+        throw new WriteRouteRefusedError("writer_locked", "External writer active on native session; direct write refused.", { status: 409 });
+      }
+    }
+
+    const runner = this.runners.get(runnerKey);
+    if (!runner || typeof runner.sendTurn !== "function") {
+      throw new WriteRouteRefusedError(
+        "runner_unavailable",
+        `No live runner registered for '${runnerKey || "unknown"}'.`,
+        { status: 501 }
+      );
+    }
+    return { runnerKey, runner, hostNodeId, workspace };
+  }
+
+  async sendTurn({ chatId, requestId, text, senderDevice = "mac", activeTurnBehavior = "queue", signal = null } = {}) {
+    const chat = this.store.getChat(chatId);
+    const { runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat);
+
+    const lease = this.leaseManager.acquire({
+      chatId,
+      holderKind: `${chat.executionState}:${runnerKey}`,
+      hostNodeId,
+      requestId
+    });
+
+    try {
+      await this.store.appendEvent(chatId, {
+        type: "message",
+        role: "user",
+        text,
+        executedBy: `${chat.executionState}:${runnerKey}`,
+        sourceEventKey: `openagi:${chatId}:${requestId}:user`
+      }, { dedupe: true });
+
+      const result = await runner.sendTurn({
+        chat,
+        workspace,
+        requestId,
+        text,
+        senderDevice,
+        activeTurnBehavior,
+        fencingToken: lease.fencingToken,
+        signal,
+        onDelta: (delta) => {
+          this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
+          this.onEvent("coding-event", { chatId, requestId, delta });
+        }
+      });
+
+      this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
+
+      if (result?.replyText) {
+        await this.store.appendEvent(chatId, {
+          type: "message",
+          role: "assistant",
+          text: result.replyText,
+          executedBy: `${chat.executionState}:${runnerKey}`,
+          sourceEventKey: `openagi:${chatId}:${requestId}:assistant`,
+          ...(Array.isArray(result.toolCalls) ? { toolCalls: result.toolCalls } : {})
+        }, { dedupe: true });
+      }
+
+      return {
+        ok: true,
+        chatId,
+        requestId,
+        fencingToken: lease.fencingToken,
+        runner: runnerKey,
+        result
+      };
+    } catch (err) {
+      if (err instanceof LeaseConflictError || err instanceof WriteRouteRefusedError) throw err;
+      throw err;
+    } finally {
+      this.leaseManager.release({ chatId, leaseId: lease.leaseId });
+    }
+  }
+
+  async interruptActiveTurn(chatId) {
+    const chat = this.store.getChat(chatId);
+    if (!chat) return { ok: false, reason: "not_found" };
+    const runnerKey = String(chat.executionBinding?.runner ?? chat.provider ?? "").toLowerCase();
+    const runner = this.runners.get(runnerKey);
+    if (typeof runner?.interruptTurn === "function") {
+      await runner.interruptTurn({ chat });
+      return { ok: true };
+    }
+    return { ok: false, reason: "interrupt_unsupported" };
+  }
+}
