@@ -323,16 +323,206 @@ test("FleetSupervisor delegates operational disk blockers to standing steward wi
     assert.equal(sup.store.question(qMerge.id)?.snoozedUntil ?? null, null);
     assert.ok(sup.store.state.actions.some((a) => a.kind === "steward-delegation" && a.threadKey === stewardThread.key));
 
-    // After the 1-hour snooze expires, if qDisk1 is STILL open, it must NOT loop forever —
-    // it escalates cleanly to Needs You instead of re-snoozing!
+    // After the 1-hour snooze expires AND the supervisor restarts from disk,
+    // qDisk1 must STILL remember its persisted single-delegation marker and
+    // escalate cleanly to Needs You instead of re-delegating in a loop!
     nowMs += 65 * 60_000;
-    const res2 = await sup.delegateOperationalBlockers(
+    const restartedSup = new FleetSupervisor({
+      dataDir: dir,
+      config: { mode: "auto", review: { enabled: false }, limits: { maxSendsPerTick: 5 } },
+      skip: { sources: true, notify: true },
+      deps: {
+        now: () => nowMs,
+        executor: {
+          deliver: async (args) => {
+            delivered.push(args);
+            return { status: "sent", route: args.route };
+          }
+        }
+      }
+    });
+    assert.ok(restartedSup.store.question(qDisk1.id)?.stewardDelegation?.at);
+    const res2 = await restartedSup.delegateOperationalBlockers(
       [{ id: qDisk1.id }],
-      { byKey, prs, unreadPrs: new Set(), started: nowMs, config: sup.config, deferUi: false, typedInto: new Set(), attempted: new Set(), sends: 0 }
+      { byKey, prs, unreadPrs: new Set(), started: nowMs, config: restartedSup.config, deferUi: false, typedInto: new Set(), attempted: new Set(), sends: 0 }
     );
     assert.equal(res2.sentCount, 0);
     assert.equal(res2.delegatedIds.size, 0);
     assert.equal(delivered.length, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("decision context prefers explicit Owner action over inferred agent offer sentences", () => {
+  const ctx = buildDecisionContext({
+    question: {
+      id: "fq_owner_action_1",
+      kind: "agent-ask",
+      title: "Proceed?",
+      body: "Proceed?",
+      options: []
+    },
+    agentSummary: "I'll retry the PR checks once authentication is restored.\nOwner action: Complete SSO on the runner."
+  });
+  assert.equal(ctx.decision, "Do this yourself: Complete SSO on the runner.");
+  assert.ok(ctx.options.some((o) => o.label === "Done"));
+  assert.ok(ctx.options.some((o) => o.label === "Not now"));
+});
+
+test("steward discovery excludes feature-PR sessions and honors snoozed and permittedNudges restrictions", () => {
+  const dir = tmpDir();
+  const nowMs = Date.parse("2026-12-02T16:00:00Z");
+  try {
+    const manager = new ActiveWorkManager({ dir, now: () => nowMs });
+    // Feature session whose title happens to mention both "infra" and "disk cleanup".
+    const featurePrThread = {
+      key: "paseo:srv_local.feature_pr",
+      kind: "paseo",
+      title: "Fix disk cleanup in infra dashboard",
+      branch: "fix/infra-disk-ui",
+      prRefs: ["acme/app#881"],
+      agentStatus: "idle",
+      meta: { isLocalHost: true, serverId: "srv_local" }
+    };
+    const restrictedOpsThread = {
+      key: "paseo:srv_local.ops_restricted",
+      kind: "paseo",
+      title: "remote-dev: Linux host disk cleanup and hardening",
+      agentStatus: "idle",
+      meta: { isLocalHost: true, serverId: "srv_local" }
+    };
+    const threadsByKey = new Map([
+      [featurePrThread.key, featurePrThread],
+      [restrictedOpsThread.key, restrictedOpsThread]
+    ]);
+
+    // Register the ops session as a standing steward with permittedNudges: "none" AND a future snooze.
+    manager.trackWork({
+      project: "Infra",
+      goal: "Host disk cleanup steward",
+      kind: "standing",
+      responsibilities: ["disk_cleanup"],
+      permittedNudges: "none",
+      state: "snoozed",
+      snoozedUntil: "2026-12-03T16:00:00Z",
+      hostScope: "srv_local",
+      threadKey: restrictedOpsThread.key
+    });
+
+    // Neither the restricted standing steward (even via Tier 2 fallback!) nor
+    // the feature-PR coding session may be selected.
+    const found = manager.findStewardForBlocker({
+      blockerText: "No space left on device during build",
+      host: "srv_local",
+      excludeThreadKey: "paseo:srv_local.worker_1",
+      threadsByKey,
+      nowMs
+    });
+    assert.equal(found, null);
+
+    // Even with no tracked items, a feature-PR coding session with title
+    // "Fix disk cleanup in infra dashboard" is never selected by discovery.
+    const cleanDir = tmpDir();
+    try {
+      const cleanMgr = new ActiveWorkManager({ dir: cleanDir, now: () => nowMs });
+      const onlyFeature = cleanMgr.findStewardForBlocker({
+        blockerText: "No space left on device during build",
+        host: "srv_local",
+        excludeThreadKey: "paseo:srv_local.worker_1",
+        threadsByKey: new Map([[featurePrThread.key, featurePrThread]]),
+        nowMs
+      });
+      assert.equal(onlyFeature, null);
+    } finally {
+      fs.rmSync(cleanDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("service_monitoring steward coalesces duplicate alerts for the same service without swallowing distinct services", async () => {
+  const dir = tmpDir();
+  const nowMs = Date.parse("2026-12-02T16:00:00Z");
+  const delivered = [];
+  try {
+    const sup = new FleetSupervisor({
+      dataDir: dir,
+      config: { mode: "auto", review: { enabled: false }, limits: { maxSendsPerTick: 5 } },
+      skip: { sources: true, notify: true },
+      deps: {
+        now: () => nowMs,
+        executor: {
+          deliver: async (args) => {
+            delivered.push(args);
+            return { status: "sent", route: args.route };
+          }
+        }
+      }
+    });
+
+    sup.activeWork.trackWork({
+      project: "Infra",
+      goal: "Monitor production staging services and webhooks",
+      kind: "standing",
+      responsibilities: ["service_monitoring"],
+      threadKey: "paseo:srv_local.ops_svc"
+    });
+
+    const stewardThread = {
+      key: "paseo:srv_local.ops_svc",
+      kind: "paseo",
+      title: "Ops: Service monitoring steward",
+      agentStatus: "idle",
+      meta: { isLocalHost: true, serverId: "srv_local" }
+    };
+    const w1 = { key: "paseo:srv_local.w1", kind: "paseo", title: "Checkout tests", agentStatus: "idle", meta: { isLocalHost: true, serverId: "srv_local" } };
+    const w2 = { key: "paseo:srv_local.w2", kind: "paseo", title: "Login tests", agentStatus: "idle", meta: { isLocalHost: true, serverId: "srv_local" } };
+    const w3 = { key: "paseo:srv_local.w3", kind: "paseo", title: "Billing tests", agentStatus: "idle", meta: { isLocalHost: true, serverId: "srv_local" } };
+    const byKey = new Map([
+      [stewardThread.key, stewardThread],
+      [w1.key, w1],
+      [w2.key, w2],
+      [w3.key, w3]
+    ]);
+
+    const qPayments1 = sup.store.upsertQuestion({
+      dedupeKey: "svc-pay-1",
+      kind: "agent-ask",
+      threadKey: w1.key,
+      title: "Service down: payments-api",
+      body: "Health check failing for payments-api.",
+      options: ["Inspect", "Hold"]
+    });
+    const qAuth = sup.store.upsertQuestion({
+      dedupeKey: "svc-auth-1",
+      kind: "agent-ask",
+      threadKey: w2.key,
+      title: "Service down: auth-api",
+      body: "Health check failing for auth-api.",
+      options: ["Inspect", "Hold"]
+    });
+    const qPayments2 = sup.store.upsertQuestion({
+      dedupeKey: "svc-pay-2",
+      kind: "agent-ask",
+      threadKey: w3.key,
+      title: "Service down: payments-api",
+      body: "Second session hit payments-api outage.",
+      options: ["Inspect", "Hold"]
+    });
+
+    const res = await sup.delegateOperationalBlockers(
+      [{ id: qPayments1.id }, { id: qAuth.id }, { id: qPayments2.id }],
+      { byKey, prs: new Map(), unreadPrs: new Set(), started: nowMs, config: sup.config, deferUi: false, typedInto: new Set(), attempted: new Set(), sends: 0 }
+    );
+
+    // Distinct services (payments-api and auth-api) BOTH delivered; duplicate payments-api coalesced!
+    assert.equal(res.sentCount, 2);
+    assert.equal(delivered.length, 2);
+    assert.match(delivered[0].message, /payments-api/i);
+    assert.match(delivered[1].message, /auth-api/i);
+    assert.equal(res.delegatedIds.size, 3);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

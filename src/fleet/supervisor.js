@@ -1306,7 +1306,7 @@ export class FleetSupervisor {
     if (question.mergeAsk || !["agent-ask", "agent-card", "stuck"].includes(question.kind)) {
       return { delegated: false, sentNow: false, steward: null };
     }
-    if (isQuestionSnoozed(question, started) || this.delegatedQuestions.has(question.id)) {
+    if (isQuestionSnoozed(question, started) || question.stewardDelegation?.at || this.delegatedQuestions.has(question.id)) {
       return { delegated: false, sentNow: false, steward: null };
     }
     if (question.threadKey && this.store.mutedUntil(question.threadKey)) {
@@ -1349,7 +1349,8 @@ export class FleetSupervisor {
       repo: blockedThread?.repo ?? null,
       host,
       excludeThreadKey: question.threadKey ?? null,
-      threadsByKey: byKey
+      threadsByKey: byKey,
+      nowMs: started
     });
     if (!steward?.threadKey) {
       return { delegated: false, sentNow: false, steward: null };
@@ -1366,7 +1367,20 @@ export class FleetSupervisor {
       return { delegated: false, sentNow: false, steward: null };
     }
     const uiKey = route === "computer-use" ? uiTargetFor(stewardThread)?.targetKey ?? null : null;
-    const incidentKey = `${steward.threadKey}|${steward.domain}`;
+    const incidentScope = (() => {
+      if (steward.domain === "disk_cleanup" || steward.domain === "runner_capacity") {
+        return `host:${String(host ?? "local").trim().toLowerCase() || "local"}`;
+      }
+      const rawTitle = String(question.title ?? "").trim();
+      const rawBody = String(question.body ?? "").trim();
+      const colonTarget = /(?:service\s+(?:down|crashed|unhealthy)|daemon\s+(?:down|crashed)|health\s+check\s+failing|ci\s+outage|outage|incident|unreachable|down)\s*[:—–-]\s*([a-z0-9][a-z0-9._/-]{1,48})/i.exec(`${rawTitle}\n${rawBody}`);
+      if (colonTarget?.[1]) return `res:${colonTarget[1].toLowerCase()}`;
+      const suffixTarget = /\b([a-z0-9][a-z0-9._-]{1,40}(?:-api|-svc|-service|-worker|-daemon|-proxy|-db|-gateway|-relay))\b/i.exec(`${rawTitle} ${rawBody}`);
+      if (suffixTarget?.[1]) return `res:${suffixTarget[1].toLowerCase()}`;
+      const normalized = (rawTitle || rawBody).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      return normalized ? `msg:${shortHash(normalized)}` : `q:${question.id}`;
+    })();
+    const incidentKey = `${steward.threadKey}|${steward.domain}|${incidentScope}`;
     const lastSentAt = this.stewardDelegations.get(incidentKey) ?? 0;
     const recentlyDelegated = lastSentAt > 0 && (started - lastSentAt) < STEWARD_DELEGATION_COOLDOWN_MS;
     let sentNow = false;
@@ -1411,7 +1425,17 @@ export class FleetSupervisor {
         at: new Date(started).toISOString()
       });
     }
-    const snoozed = this.store.snoozeQuestion(question.id, new Date(started + STEWARD_DELEGATION_SNOOZE_MS).toISOString());
+    const snoozed = this.store.snoozeQuestion(
+      question.id,
+      new Date(started + STEWARD_DELEGATION_SNOOZE_MS).toISOString(),
+      {
+        stewardDelegation: {
+          at: new Date(started).toISOString(),
+          threadKey: steward.threadKey,
+          domain: steward.domain
+        }
+      }
+    );
     this.delegatedQuestions.add(question.id);
     if (snoozed) {
       this.resolveOutreach(snoozed, "resolved", "dismissed");

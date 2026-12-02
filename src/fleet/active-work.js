@@ -795,11 +795,15 @@ export class ActiveWorkManager {
     // that omits a setting keeps the saved one (see the existing branch).
     const createDefaults = input.creationDefaults && typeof input.creationDefaults === "object" ? input.creationDefaults : {};
     const prefNudgeDefault = this.supervisor?.store?.preferences?.()?.defaultPermittedNudges;
+    const requestedWorkKind = input.kind !== undefined ? normalizeWorkKind(input.kind, "goal") : null;
     const cadence = normalizeCadence(input.cadence !== undefined ? input.cadence : createDefaults.cadence);
+    const defaultNudgeForKind = requestedWorkKind === "standing" && prefNudgeDefault !== "none"
+      ? "resume_owner"
+      : prefNudgeDefault;
     const { permittedNudges, rejectedPermissions } = normalizePermittedNudges(
       input.permittedNudges !== undefined
         ? input.permittedNudges
-        : (createDefaults.permittedNudges !== undefined ? createDefaults.permittedNudges : prefNudgeDefault)
+        : (createDefaults.permittedNudges !== undefined ? createDefaults.permittedNudges : defaultNudgeForKind)
     );
     const owner = normalizeOwner(input.owner, rawThreadKey || null, sessionsByKey);
 
@@ -1714,14 +1718,16 @@ export class ActiveWorkManager {
   // Locates a standing service-owner steward (registered via trackWork with
   // kind="standing" / responsibilities, or a clearly dedicated idle local ops
   // session for safe disk/cache cleanup) that can unblock an operational issue
-  // on behalf of other blocked coding sessions.
+  // on behalf of other blocked coding sessions. Honors snooze and permittedNudges
+  // restrictions and never selects feature-PR coding sessions via discovery.
   findStewardForBlocker({
     blockerText = "",
     domain = null,
     repo = null,
     host = null,
     excludeThreadKey = null,
-    threadsByKey = null
+    threadsByKey = null,
+    nowMs = this.now()
   } = {}) {
     const targetDomain = domain || classifyOperationalBlockerDomain(blockerText);
     if (!targetDomain) return null;
@@ -1735,13 +1741,39 @@ export class ActiveWorkManager {
       return clean === normHost || clean.includes(normHost) || normHost.includes(clean);
     };
 
+    const isItemSnoozed = (item) => (
+      item.state === "snoozed"
+      || ((parseIsoMs(item.snoozedUntil) ?? 0) > nowMs)
+    );
+
+    // Track sessions whose saved automation settings disallow autonomous
+    // wakeups, plus sessions owned by ordinary non-standing coding goals, so
+    // Tier 2 discovery can neither hijack feature work nor bypass owner limits.
+    const restrictedThreadKeys = new Set();
+    const activeGoalThreadKeys = new Set();
+    for (const item of this.state.items) {
+      if (!item || item.archivedAt) continue;
+      const tk = item.owner?.threadKey ?? null;
+      if (!tk) continue;
+      const isStanding = item.kind === "standing" || (Array.isArray(item.responsibilities) && item.responsibilities.length > 0);
+      if (item.state === "paused" || isItemSnoozed(item) || item.permittedNudges === "none") {
+        restrictedThreadKeys.add(tk);
+      } else if (isStanding && item.permittedNudges !== "resume_owner") {
+        restrictedThreadKeys.add(tk);
+      }
+      if (!isStanding && item.state !== "done") {
+        activeGoalThreadKeys.add(tk);
+      }
+    }
+
     // Tier 1: Explicitly registered standing responsibilities / stewards.
     for (const item of this.state.items) {
-      if (!item || item.archivedAt || item.state === "done" || item.state === "paused") continue;
+      if (!item || item.archivedAt || item.state === "done" || item.state === "paused" || isItemSnoozed(item)) continue;
       const isStanding = item.kind === "standing" || (Array.isArray(item.responsibilities) && item.responsibilities.length > 0);
       if (!isStanding) continue;
+      if (item.permittedNudges !== "resume_owner") continue;
       const tk = item.owner?.threadKey ?? null;
-      if (!tk || tk === excludeThreadKey) continue;
+      if (!tk || tk === excludeThreadKey || restrictedThreadKeys.has(tk)) continue;
       if (!hostMatches(item.hostScope)) continue;
       const hasExplicitDomain = Array.isArray(item.responsibilities) && item.responsibilities.includes(targetDomain);
       const goalMatches = spec.stewardKeywords.test(`${item.goal ?? ""} ${item.theme ?? ""} ${item.project ?? ""}`);
@@ -1754,24 +1786,34 @@ export class ActiveWorkManager {
         threadKey: tk,
         label: item.owner?.label || thread?.title || item.theme || item.project || tk,
         itemId: item.id,
-        goal: item.goal
+        goal: item.goal,
+        permittedNudges: item.permittedNudges
       };
     }
 
     // Tier 2: Auto-discovered dedicated local ops session (disk_cleanup only,
-    // never picking an ordinary feature-PR thread or watch-only session).
+    // never picking feature-PR sessions, tracked feature-goal owners,
+    // restricted/snoozed sessions, or watch-only sessions).
     if (targetDomain === "disk_cleanup" && threadsByKey && typeof threadsByKey.values === "function") {
       const candidates = [];
       for (const thread of threadsByKey.values()) {
         if (!thread || !thread.key || thread.key === excludeThreadKey) continue;
         if (thread.kind !== "paseo" || thread.watchOnly || thread.excluded) continue;
         if (thread.meta?.isLocalHost === false) continue;
+        if (restrictedThreadKeys.has(thread.key) || activeGoalThreadKeys.has(thread.key)) continue;
+        if ((Array.isArray(thread.prRefs) && thread.prRefs.length > 0) || thread.pr) continue;
+        const branch = String(thread.branch ?? "").trim();
+        if (branch && /^(?:feat(?:ure)?|fix|bugfix|hotfix|refactor|pr|chore)\//i.test(branch)) continue;
         const threadHost = thread.meta?.paseoServerId
           ?? thread.meta?.serverId
           ?? (/^paseo:([^.]+)\./.exec(thread.key)?.[1] ?? "");
         if (normHost && threadHost && !hostMatches(threadHost)) continue;
-        const title = String(thread.title ?? "");
+        const title = String(thread.title ?? "").trim();
         if (!DISCOVERABLE_OPS_SESSION_RE.test(title) || !spec.stewardKeywords.test(title)) continue;
+        const hasOpsPrefix = /^(?:remote-dev|ops|infra|steward|monitor(?:ing)?)\s*[:—–-]/i.test(title);
+        if (!hasOpsPrefix && (/^(?:fix|implement|add|update|refactor|debug|investigate|review)\b/i.test(title) || /\bpr\s*#\d+\b/i.test(title))) {
+          continue;
+        }
         candidates.push(thread);
       }
       candidates.sort((a, b) => {

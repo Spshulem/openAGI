@@ -649,8 +649,8 @@ export function buildDecisionContext({
     // A clear, non-generic question title outranks a recovered phrase.
     || (titleLine && !GENERIC_ASK_RE.test(titleLine) && /\?\s*$/.test(titleLine) ? titleLine : null)
     || agentNamedDecision(agentSummary, recentMessages)
-    || agentOfferOrWaitSentence(agentSummary, recentMessages)
     || (agentOwnerAction(agentSummary, recentMessages) ? `Do this yourself: ${agentOwnerAction(agentSummary, recentMessages)}` : null)
+    || agentOfferOrWaitSentence(agentSummary, recentMessages)
     || (titleLine && !GENERIC_ASK_RE.test(titleLine) ? titleLine : null)
     || null;
 
