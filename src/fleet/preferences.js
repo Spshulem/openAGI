@@ -198,9 +198,11 @@ function iso(ms) {
   return new Date(typeof ms === "number" ? ms : Date.now()).toISOString();
 }
 
-export function defaultPreferences() {
+export function defaultPreferences(env = process.env) {
+  const rawAuto = String(env?.OPENAGI_SUPERVISOR_AUTO_APPROVE ?? "").trim().toLowerCase();
+  const autoApprove = !["0", "false", "no", "off", "ask"].includes(rawAuto);
   return {
-    autoApprove: true,
+    autoApprove,
     autoApproveCategories: Object.fromEntries(Object.keys(AUTO_APPROVE_CATEGORIES).map((key) => [key, "default"])),
     mergePolicy: "manual_confirm",
     allowAdminMergeOnOwnerApproval: false,

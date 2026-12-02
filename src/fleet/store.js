@@ -749,14 +749,35 @@ export class FleetStore {
   // The owner's Later: the question stays open with its id, outreach copy and
   // push record, and leaves the owner's lists until `until` (ms or ISO); then
   // it simply comes back (isQuestionSnoozed). Its day restarts from there.
-  snoozeQuestion(id, until) {
+  snoozeQuestion(id, until, { stewardDelegation = null } = {}) {
     const now = this.now();
     this._expireQuestions(now);
     const question = this._findQuestion(id);
     const untilMs = toMs(until, null);
     if (!question || question.status !== "open" || !Number.isFinite(untilMs) || untilMs <= now) return null;
     Object.assign(question, { snoozedAt: iso(now), snoozedUntil: iso(untilMs), updatedAt: iso(now) });
+    if (stewardDelegation && typeof stewardDelegation === "object") {
+      question.stewardDelegation = {
+        at: iso(toMs(stewardDelegation.at, now)),
+        threadKey: clampText(stewardDelegation.threadKey ?? "", 160) || null,
+        domain: clampText(stewardDelegation.domain ?? "", 48) || null
+      };
+    }
     question.expiresAt = iso(liveSinceMs(question) + QUESTION_TTL_MS);
+    this._save();
+    return { ...question };
+  }
+
+  // Reverts a steward-delegation snooze when a background CLI delivery fails to
+  // reach the steward, returning the blocker immediately to Needs You.
+  clearStewardDelegation(id, { expectedDelegatedAt = null } = {}) {
+    const question = this._findQuestion(id);
+    if (!question || question.status !== "open") return null;
+    if (expectedDelegatedAt && question.stewardDelegation?.at !== expectedDelegatedAt) return null;
+    delete question.stewardDelegation;
+    delete question.snoozedAt;
+    delete question.snoozedUntil;
+    question.updatedAt = iso(this.now());
     this._save();
     return { ...question };
   }

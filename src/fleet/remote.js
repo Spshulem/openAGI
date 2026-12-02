@@ -676,7 +676,11 @@ export class RemoteFleetSupervisor {
     } catch { /* listeners never break a refresh */ }
   }
   async tick() { await this.request('POST', '/fleet/api/scan'); return this.state.snapshot; }
-  async setMode(mode) { if (mode === "observe") await this.selfFixHub?.stop("all"); await this.request('POST', '/fleet/api/mode', { mode }); return this.state.mode; }
+  async setMode(mode, { syncAutoApprove = true } = {}) {
+    if (mode === "observe") await this.selfFixHub?.stop("all");
+    await this.request('POST', '/fleet/api/mode', { mode, ...(syncAutoApprove === false ? { syncAutoApprove: false } : {}) });
+    return this.state.mode;
+  }
   async answerQuestion(id, answer, { clarification = null } = {}) {
     if (this.selfFixHub?.store.question(id)) {
       const out = this.selfFixHub.answer(id, answer);

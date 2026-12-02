@@ -184,6 +184,7 @@ struct SupervisorThreadInspectorView: View {
   @State private var showAttachMenu = false
   @State private var showConversation = false
   @State private var showPlanDetails = false
+  @State private var pendingAdminMerge: (question: FleetQuestion, consent: FleetAdminMergeConsent, detail: String)? = nil
   @FocusState private var replyFocused: Bool
 
   private var resolvedQuestion: FleetQuestion? {
@@ -313,6 +314,28 @@ struct SupervisorThreadInspectorView: View {
     .onChange(of: selection) { _, _ in
       showConversation = false
       showPlanDetails = false
+      pendingAdminMerge = nil
+    }
+    .alert(
+      "Confirm Admin Merge",
+      isPresented: Binding(
+        get: { pendingAdminMerge != nil },
+        set: { if !$0 { pendingAdminMerge = nil } }
+      )
+    ) {
+      Button("Cancel", role: .cancel) {
+        pendingAdminMerge = nil
+      }
+      Button("Merge (Admin)", role: .destructive) {
+        if let pending = pendingAdminMerge {
+          pendingAdminMerge = nil
+          Task { await fleet.confirmAdminMerge(pending.question, consent: pending.consent) }
+        }
+      }
+    } message: {
+      if let pending = pendingAdminMerge {
+        Text("\(pending.detail)\n\nTarget: \(pending.consent.repo)#\(pending.consent.number) (\(String(pending.consent.headSha.prefix(7)))) -> \(pending.consent.baseRef)")
+      }
     }
   }
 
@@ -615,12 +638,32 @@ struct SupervisorThreadInspectorView: View {
   private var actionStrip: some View {
     if let q = resolvedQuestion {
       let busy = fleet.inFlight.contains(q.id) || fleet.stillSending.contains(q.id)
+      let card = fleet.cardBriefs[q.id]
+      let canAdminMerge = card?.adminMergeEligible == true
       VStack(alignment: .leading, spacing: 8) {
         // The agent's options side by side when they fit the inspector,
         // else one per line: never truncated.
         ViewThatFits(in: .horizontal) {
           HStack(spacing: 6) { optionButtons(q, busy: busy) }
           VStack(alignment: .leading, spacing: 6) { optionButtons(q, busy: busy) }
+        }
+        if canAdminMerge {
+          HStack(spacing: 8) {
+            WorkspaceActionButton(small: true) {
+              Task {
+                if let outcome = await fleet.previewAdminMerge(q), outcome.ok, let consent = outcome.consent {
+                  pendingAdminMerge = (question: q, consent: consent, detail: outcome.detail ?? "Admin Merge waives required approving review only.")
+                }
+              }
+            } label: {
+              Label("Merge (Admin)…", systemImage: "arrow.triangle.merge")
+            }
+            .disabled(busy)
+            Text("Waives required review after live CI check")
+              .font(.caption2)
+              .foregroundStyle(WorkspaceTheme.muted)
+              .lineLimit(1)
+          }
         }
         HStack(spacing: 6) {
           Button("Ask Supervisor") {

@@ -1001,8 +1001,9 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         const body = await readObject(readBody);
         const mode = typeof body?.mode === "string" ? body.mode : "";
         if (!MODES.includes(mode)) return fail(400, "Mode must be one of: " + MODES.join(", ") + ".");
+        const syncAutoApprove = body?.syncAutoApprove !== false;
         try {
-          const applied = await supervisor.setMode(mode);
+          const applied = await supervisor.setMode(mode, { syncAutoApprove });
           if (applied !== mode || state().mode !== mode) return fail(503, "The fleet computer did not confirm the requested mode. Refresh and retry.", { state: state() });
         } catch {
           return fail(503, "Supervisor mode could not be confirmed and saved on the fleet computer. Check its connection and available disk space, then retry.", { state: state() });

@@ -1012,6 +1012,9 @@ struct SupervisorView: View {
             .accessibilityIdentifier("supervisor-budget-button")
 
             if let state {
+                let chatAutoApprove = state.preferences?.autoApprove ?? true
+                let modeLabel = FleetMode(rawValue: state.mode ?? "").map(SupervisorFormat.modeLabel) ?? "Observe"
+                let splitAuto = state.mode == "auto" && !chatAutoApprove
                 Menu {
                     ForEach(FleetMode.allCases, id: \.self) { mode in
                         Button {
@@ -1026,8 +1029,39 @@ struct SupervisorView: View {
                         }
                     }
                 } label: {
-                    Label("Mode: \(FleetMode(rawValue: state.mode ?? "").map(SupervisorFormat.modeLabel) ?? "Observe")",
+                    Label(splitAuto ? "Background Scans: Auto (Chat: Ask)" : "Background Scans: \(modeLabel)",
                           systemImage: "gauge.with.dots.needle.33percent")
+                }
+                .disabled(modeBusy)
+
+                Menu {
+                    Button {
+                        Task {
+                            await updatePreferences(cadence: nil, mergePolicy: nil, autoApprove: true,
+                                                    allowAdminMergeOnOwnerApproval: nil, defaultPermittedNudges: nil,
+                                                    vetoSlice: nil, vetoActionID: nil)
+                        }
+                    } label: {
+                        HStack {
+                            Text("Auto (run direct commands)")
+                            if chatAutoApprove { Image(systemName: "checkmark") }
+                        }
+                    }
+                    Button {
+                        Task {
+                            await updatePreferences(cadence: nil, mergePolicy: nil, autoApprove: false,
+                                                    allowAdminMergeOnOwnerApproval: nil, defaultPermittedNudges: nil,
+                                                    vetoSlice: nil, vetoActionID: nil)
+                        }
+                    } label: {
+                        HStack {
+                            Text("Ask ('yes NN' confirm)")
+                            if !chatAutoApprove { Image(systemName: "checkmark") }
+                        }
+                    }
+                } label: {
+                    Label("Direct Chat: \(chatAutoApprove ? "Auto" : "Ask")",
+                          systemImage: chatAutoApprove ? "bolt.circle" : "hand.raised")
                 }
                 .disabled(modeBusy)
             }
