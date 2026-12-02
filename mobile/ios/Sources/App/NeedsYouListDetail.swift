@@ -68,6 +68,9 @@ struct NeedsYouActions: Equatable {
     /// is not an answer (the hub keeps the question open, and sending it
     /// would hide the card without showing the plan).
     let reviewsPlan: Bool
+    /// Later snoozes the card (never confirmed); nil on a notice.
+    let later: SupervisorCardAction?
+    /// Dismiss closes it for good (confirmed first); "Done" on a notice.
     let dismiss: SupervisorCardAction
 
     init(card: SupervisorCard) {
@@ -76,13 +79,15 @@ struct NeedsYouActions: Equatable {
         let isCompletion = card.kind == "completed" || op == "open_chat"
         let isExplicitAction = ["merge_ready", "pr_ready", "ci_failed", "preference"].contains(card.kind ?? "")
             || ["merge", "fix_ci", "preference", "set_preference"].contains(op ?? "")
-        let dismissAction = SupervisorCardAction(op: "dismiss", label: "Dismiss", value: "dismiss")
+        let dismissAction = SupervisorCardAction(op: "dismiss", label: "Dismiss…", value: "dismiss", destructive: true)
+        let isPreference = CardFollowUp.isPreference(card)
+        later = (isCompletion || isPreference) ? nil : CardFollowUp.later
         var answersInChat = false
         var reviewsPlan = false
 
         if isCompletion {
             decisions = []
-            dismiss = dismissAction
+            dismiss = SupervisorCardAction(op: "dismiss", label: "Done", value: "dismiss")
         } else if card.hasQuestionWalkthrough || DecisionContract.walkthroughOps.contains((op ?? "").lowercased()) {
             // Answered question by question in the walkthrough; "Review N
             // questions" is not an answer and is never sent as one.
@@ -91,14 +96,10 @@ struct NeedsYouActions: Equatable {
         } else if isExplicitAction, let primary = card.primaryAction, !primary.label.isEmpty {
             let extra = card.extraActions.first { $0.op != "defer" && $0.op != "dismiss" && !$0.destructive && !$0.label.isEmpty }
             decisions = [primary] + (extra.map { [$0] } ?? [])
-            if let secondary = card.secondaryAction {
-                // "Later" defers the card; it leaves Needs You like Dismiss.
-                dismiss = secondary.label == "Later"
-                    ? SupervisorCardAction(op: secondary.op, label: "Dismiss", value: secondary.value, destructive: secondary.destructive)
-                    : secondary
-            } else {
-                dismiss = dismissAction
-            }
+            // Later is offered on its own; Dismiss is always the real,
+            // confirmed dismiss, never a relabelled Later. A preference
+            // prompt keeps its own "Keep current" (the hub records it).
+            dismiss = isPreference ? CardFollowUp.keep(for: card) : dismissAction
         } else {
             let localOptions = card.options.filter { option in
                 switch option.lowercased() {
@@ -338,11 +339,19 @@ struct NeedsYouDetailView: View {
                 }
                 .accessibilityIdentifier("needs-you-review-plan")
             }
-            Button {
+            if let later = actions.later {
+                Button {
+                    onAct(card, later)
+                } label: {
+                    Text(later.label)
+                }
+                .disabled(isBusy)
+                .accessibilityIdentifier("needs-you-later")
+            }
+            Button(role: actions.dismiss.destructive ? .destructive : nil) {
                 onAct(card, actions.dismiss)
             } label: {
                 Text(actions.dismiss.label)
-                    .foregroundStyle(Theme.muted)
             }
             .disabled(isBusy)
             .accessibilityIdentifier("needs-you-dismiss")
@@ -386,13 +395,19 @@ struct NeedsYouDetailView: View {
                 }
                 .accessibilityIdentifier("needs-you-reply")
             }
-            let later = card.secondaryAction.flatMap { ["defer", "dismiss"].contains($0.op.lowercased()) && !$0.label.isEmpty ? $0 : nil }
-                ?? actions.dismiss
-            Button {
-                onAct(card, later)
+            if let later = actions.later {
+                Button {
+                    onAct(card, later)
+                } label: {
+                    Text(later.label)
+                }
+                .disabled(isBusy)
+                .accessibilityIdentifier("needs-you-later")
+            }
+            Button(role: actions.dismiss.destructive ? .destructive : nil) {
+                onAct(card, actions.dismiss)
             } label: {
-                Text(later.label)
-                    .foregroundStyle(Theme.muted)
+                Text(actions.dismiss.label)
             }
             .disabled(isBusy)
             .accessibilityIdentifier("needs-you-dismiss")
@@ -447,11 +462,19 @@ struct NeedsYouDetailView: View {
                 }
                 .accessibilityIdentifier("needs-you-review-plan")
             }
-            Button {
+            if let later = actions.later {
+                Button {
+                    onAct(card, later)
+                } label: {
+                    Text(later.label)
+                }
+                .disabled(isBusy)
+                .accessibilityIdentifier("needs-you-later")
+            }
+            Button(role: actions.dismiss.destructive ? .destructive : nil) {
                 onAct(card, actions.dismiss)
             } label: {
                 Text(actions.dismiss.label)
-                    .foregroundStyle(Theme.muted)
             }
             .disabled(isBusy)
             .accessibilityIdentifier("needs-you-dismiss")

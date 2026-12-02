@@ -63,7 +63,7 @@ struct FleetConversationView: View {
             }
         }
         .background(Theme.canvas)
-        .navigationTitle("Conversation")
+        .navigationTitle(SupervisorFormat.name(thread))
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("supervisor-thread-conversation")
         .refreshable { await load() }
@@ -75,9 +75,7 @@ struct FleetConversationView: View {
 
     private var messageListContent: some View {
         LazyVStack(alignment: .leading, spacing: Theme.Spacing.x5) {
-            Text(SupervisorFormat.name(thread))
-                .font(Theme.Typography.section)
-                .foregroundStyle(Theme.ink)
+            // The workspace is the screen's title; it is not repeated here.
             headerBadges
             transcriptSection
             if loading {
@@ -200,11 +198,22 @@ struct FleetConversationView: View {
                         .font(Theme.Typography.caption)
                         .foregroundStyle(sendNote.isAlert ? Theme.alert : Theme.muted)
                 }
-                HStack(alignment: .bottom, spacing: 8) {
+                // Goes straight to the coding agent, not to the Supervisor:
+                // say so, and match the Chat composer's shape.
+                Label("To agent", systemImage: "arrow.turn.down.right")
+                    .font(Theme.Typography.caption.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+                    .accessibilityIdentifier("conversation-reply-recipient")
+                HStack(alignment: .bottom, spacing: 4) {
                     TextField("Reply to \(SupervisorFormat.name(thread))…", text: $replyText, axis: .vertical)
                         .lineLimit(1...4)
-                        .textFieldStyle(.roundedBorder)
                         .disabled(sendingReply)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 44)
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Theme.edge.opacity(0.6), lineWidth: 1))
+                        .accessibilityLabel("Reply to agent")
                     Button {
                         Task {
                             await sendReply(trimmed, proxy: proxy)
@@ -213,8 +222,11 @@ struct FleetConversationView: View {
                         Image(systemName: sendingReply ? "hourglass" : "arrow.up.circle.fill")
                             .font(.title2)
                             .foregroundStyle(trimmed.isEmpty || sendingReply ? Theme.muted : Theme.live)
+                            .frame(width: 44, height: 44)
+                            .contentShape(.rect)
                     }
                     .disabled(trimmed.isEmpty || sendingReply)
+                    .accessibilityLabel("Send to agent")
                     .accessibilityIdentifier("conversation-send-reply")
                 }
             }

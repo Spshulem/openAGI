@@ -46,7 +46,9 @@ final class NeedsYouListDetailTests: XCTestCase {
         XCTAssertEqual(actions.dismiss.op, "dismiss")
     }
 
-    func testMergeReadyKeepsItsPrimaryAndLaterReadsAsDismiss() {
+    // Later must stay a snooze: relabelling it "Dismiss" hid that it comes
+    // back, and sending it with value "dismiss" made the hub close it.
+    func testMergeReadyKeepsItsPrimaryAndOffersLaterApartFromDismiss() {
         let card = SupervisorCard(id: "m", kind: "merge_ready", headline: "PR #77 ready",
                                   primaryAction: SupervisorCardAction(op: "merge", label: "Merge"),
                                   secondaryAction: SupervisorCardAction(op: "defer", label: "Later", value: "later"),
@@ -54,8 +56,30 @@ final class NeedsYouListDetailTests: XCTestCase {
                                                  SupervisorCardAction(op: "merge_deploy", label: "Merge & deploy")])
         let actions = NeedsYouActions(card: card)
         XCTAssertEqual(actions.decisions.map(\.label), ["Merge", "Merge & deploy"])
-        XCTAssertEqual(actions.dismiss.label, "Dismiss")
-        XCTAssertEqual(actions.dismiss.op, "defer")
+        XCTAssertEqual(actions.later?.label, "Later")
+        XCTAssertEqual(actions.later?.op, "defer")
+        XCTAssertNil(actions.later?.value, "Later is never sent with value dismiss")
+        XCTAssertEqual(actions.dismiss.label, "Dismiss…")
+        XCTAssertEqual(actions.dismiss.op, "dismiss")
+        XCTAssertTrue(actions.dismiss.destructive)
+    }
+
+    // A generic dismiss is a no-op for a preference prompt on the hub, so the
+    // card came back on the next scan; it keeps its own "Keep current".
+    func testPreferencePromptKeepsItsOwnKeepAction() {
+        let card = SupervisorCard(id: "pref:cadence", kind: "preference", headline: "Ping less often?",
+                                  primaryAction: SupervisorCardAction(op: "preference", label: "Quiet until ready", value: "cadence:quiet_until_ready"),
+                                  secondaryAction: SupervisorCardAction(op: "preference", label: "Keep current", value: "keep:cadence"))
+        let actions = NeedsYouActions(card: card)
+        XCTAssertNil(actions.later, "A preference prompt has no snooze")
+        XCTAssertEqual(actions.dismiss.op, "preference")
+        XCTAssertEqual(actions.dismiss.value, "keep:cadence")
+        XCTAssertEqual(actions.dismiss.label, "Keep current")
+        XCTAssertFalse(CardFollowUp.isDismiss(actions.dismiss), "Not confirmed as a dismiss")
+
+        let bare = SupervisorCard(id: "pref:x", kind: "preference", headline: "?")
+        XCTAssertEqual(CardFollowUp.keep(for: bare).op, "defer")
+        XCTAssertNil(CardFollowUp.keep(for: bare).value, "The hub derives keep:<id> from a defer with no value")
     }
 
     func testCompletionOffersNoDecision() {
@@ -64,6 +88,9 @@ final class NeedsYouListDetailTests: XCTestCase {
         let actions = NeedsYouActions(card: card)
         XCTAssertTrue(actions.decisions.isEmpty)
         XCTAssertTrue(actions.canReply)
+        XCTAssertNil(actions.later, "A notice has nothing to come back to")
+        XCTAssertEqual(actions.dismiss.label, "Done")
+        XCTAssertFalse(actions.dismiss.destructive, "Clearing a notice is not confirmed")
     }
 
     func testMetaNamesTheThemeAndAge() {

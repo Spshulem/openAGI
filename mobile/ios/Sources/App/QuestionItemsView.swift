@@ -183,7 +183,7 @@ struct QuestionItemStatusBadge: View {
 
     var body: some View {
         Label(style.text, systemImage: style.symbol)
-            .font(.caption2.weight(.semibold))
+            .font(.caption.weight(.semibold))
             .foregroundStyle(style.color)
             .lineLimit(1)
             .fixedSize()
@@ -458,7 +458,7 @@ struct QuestionItemsCompactList: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(QuestionItemsText.summary(card.questionItemsCounts).uppercased())
-                .font(.caption2.weight(.bold))
+                .font(.caption.weight(.bold))
                 .foregroundStyle(Theme.muted)
                 .accessibilityIdentifier("question-items-summary")
             ForEach(card.questionItems) { item in
