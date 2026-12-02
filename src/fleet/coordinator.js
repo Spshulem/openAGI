@@ -1818,7 +1818,11 @@ export function isGreenMergeablePrCard(card) {
 const VALID_BATCH_OPS = new Set([
   "merge_green", "defer", "dismiss", "fix_ci", "primary", "secondary", "merge", "answer", "reply"
 ]);
-const VALID_BATCH_FILTERS = new Set(["green_prs", "ci_failed", "questions", "non_pr", "all"]);
+// finished: only cards that do not wait on the owner (needsYou false:
+// finished notices, FYIs, the Supervisor's own follow-through), and only to
+// dismiss or defer them. It never selects an owner decision.
+const VALID_BATCH_FILTERS = new Set(["green_prs", "ci_failed", "questions", "non_pr", "finished", "all"]);
+const FINISHED_BATCH_OPS = new Set(["dismiss", "defer"]);
 
 export function normalizeBatchCardsInput({
   op = null,
@@ -1831,7 +1835,10 @@ export function normalizeBatchCardsInput({
   }
   const normFilter = typeof filter === "string" && filter.trim() ? filter.trim().toLowerCase() : null;
   if (normFilter && !VALID_BATCH_FILTERS.has(normFilter)) {
-    throw new Error("Pass a valid batch filter ('green_prs', 'ci_failed', 'questions', 'non_pr', 'all').");
+    throw new Error("Pass a valid batch filter ('green_prs', 'ci_failed', 'questions', 'non_pr', 'finished', 'all').");
+  }
+  if (normFilter === "finished" && !FINISHED_BATCH_OPS.has(normOp)) {
+    throw new Error("Finished notices can only be dismissed or deferred ('dismiss' or 'defer').");
   }
   if (cardIds !== null && cardIds !== undefined) {
     if (!Array.isArray(cardIds) || cardIds.length === 0 || !cardIds.every((id) => typeof id === "string" && id.trim().length > 0)) {
@@ -1854,6 +1861,12 @@ export function normalizeBatchCardsInput({
   };
 }
 
+// A card that does not wait on the owner: a finished notice, an FYI, or
+// the Supervisor's own follow-through. Never a preference card.
+export function isFinishedNoticeCard(card) {
+  return Boolean(card?.id) && card.needsYou === false && card.kind !== "preference";
+}
+
 export function selectBatchTargetCards(openCards, {
   normOp,
   normFilter = null,
@@ -1870,6 +1883,8 @@ export function selectBatchTargetCards(openCards, {
     targets = targets.filter(isGreenMergeablePrCard);
   } else if (normFilter === "ci_failed" || (normOp === "fix_ci" && !explicitIds?.length)) {
     targets = targets.filter((c) => c.kind === "ci_failed" || c.primaryAction?.op === "fix_ci");
+  } else if (normFilter === "finished") {
+    targets = targets.filter(isFinishedNoticeCard);
   } else if (normFilter === "questions" || normFilter === "non_pr") {
     targets = targets.filter((c) => c.kind !== "merge_ready" && c.kind !== "pr_ready" && c.kind !== "ci_failed");
   }

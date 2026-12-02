@@ -227,7 +227,9 @@ struct OverlayView: View {
         item.entityRef.map { "\($0.kind):\($0.id)" } ?? "brief:\(item.id)"
       },
       outreach: visibleOutreach, approvalIDs: approvals.items.map(\.id),
-      fleetIDs: fleet.available ? fleet.questions.map(\.id) : [])
+      fleetIDs: fleet.available
+        ? AttentionBadge.actionableFleetIDs(fleet.questions.map { (id: $0.id, needsYou: $0.needsYou) })
+        : [])
   }
 
   private var askPlaceholder: String {

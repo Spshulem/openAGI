@@ -1514,6 +1514,19 @@ export class FleetSupervisor {
       },
       onCardError: (question, error) => degrade("card", error, question?.id)
     }), { cards: [] });
+    // One answer per question to "does this wait on the owner": its card's.
+    // A card knows what the question alone does not (held while its agent
+    // supplies context; a delivery recovery), so the question's own flag
+    // and every count follow it: Mac, iPhone and the snapshot all agree.
+    part("needs-you", () => {
+      const byQuestion = new Map((deck?.cards ?? []).filter((card) => card?.questionId).map((card) => [card.questionId, card.needsYou !== false]));
+      baseState.questions = baseState.questions.map((question) => (byQuestion.has(question.id) && (question.needsYou !== false) !== byQuestion.get(question.id)
+        ? { ...question, needsYou: byQuestion.get(question.id) }
+        : question));
+      if (baseState.snapshot?.counts) {
+        baseState.snapshot = { ...baseState.snapshot, counts: { ...baseState.snapshot.counts, needsYou: baseState.questions.filter((question) => question.needsYou !== false).length } };
+      }
+    }, null);
     const watchdog = part("watchdog", () => this.buildWatchdogSummary(snapshot), null);
     const precedentsSummary = part("precedents", () => ({
       total: this.precedentMemory.list().length,

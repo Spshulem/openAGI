@@ -35,4 +35,11 @@ enum AttentionBadge {
   }
 
   static func label(_ count: Int) -> String { count > 99 ? "99+" : String(count) }
+
+  /// The fleet questions that wait on the owner (needsYou not false), the
+  /// same ones Needs You counts: finished notices and the Supervisor's own
+  /// follow-through never raise the pill.
+  static func actionableFleetIDs(_ questions: [(id: String, needsYou: Bool)]) -> [String] {
+    questions.filter { $0.needsYou }.map(\.id)
+  }
 }

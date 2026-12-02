@@ -73,11 +73,28 @@ function questionHasVerifiedOwnerBlocker(question, { kind = null } = {}) {
   return OWNER_BLOCKER_RE.test(source) && !NO_ACTION_COMPLETION_RE.test(source);
 }
 
+// The Supervisor's own follow-through, reported to the owner but not
+// waiting on an answer: no reply leaves the safe default in place.
+// - stuck: nudges made no progress, or a goal continuation hit its repeat
+//   cap; with no answer the Supervisor sends no more ("keep going" resumes).
+//   A held provider failover is the exception: the Supervisor would not
+//   decide it, and the chat stays stopped until someone does.
+// - deliver: sends keep failing; the Supervisor retries once they can land.
+// A verified owner blocker on either still waits on the owner.
+export function isSupervisorFollowThrough(question, { kind = question?.kind ?? null } = {}) {
+  if (kind === "deliver") return true;
+  if (kind !== "stuck") return false;
+  return !question?.meta?.failoverHeld && !String(question?.dedupeKey ?? "").startsWith("failover-blocked:");
+}
+
 export function needsOwnerDecision(question, { kind = question?.kind ?? null } = {}) {
   if (!question || question.status && question.status !== "open") return false;
   const verifiedBlocker = questionHasVerifiedOwnerBlocker(question, { kind });
   if (kind === "completed" && !verifiedBlocker) return false;
   if (kind === "suggestion" && question.meta?.plan?.nextAction == null) return false;
+  // By the question's own kind: a card passes its display kind (blocker,
+  // ci_failed), which does not say where the question came from.
+  if (isSupervisorFollowThrough(question, { kind: question?.kind ?? kind }) && !verifiedBlocker) return false;
   return true;
 }
 

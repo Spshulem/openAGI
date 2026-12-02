@@ -47,7 +47,7 @@ const THREAD_ACTIONS = new Set(["push", "mute", "unmute", "archive", "unarchive"
 const BATCH_OPS = new Set([
   "merge_green", "defer", "dismiss", "fix_ci", "primary", "secondary", "merge", "answer", "reply"
 ]);
-const BATCH_FILTERS = new Set(["green_prs", "ci_failed", "questions", "non_pr", "all"]);
+const BATCH_FILTERS = new Set(["green_prs", "ci_failed", "questions", "non_pr", "finished", "all"]);
 const MUTE_HOURS_MAX = 7 * 24;
 
 // A thread key from the path: "conductor:<id>", its colon raw or %3A.
