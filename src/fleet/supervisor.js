@@ -1443,6 +1443,8 @@ export class FleetSupervisor {
     this.idleTimer = null;
     this.queuedOwnerTimer = null;
     this._storage?.stop();
+    // Usage recorded since the last scan (an owner's preview, a routing call).
+    try { this._usage?.flush(); } catch { /* best effort */ }
   }
 
   // App sends that waited only because the owner was at the Mac go out soon
@@ -6425,11 +6427,14 @@ export class FleetSupervisor {
       if (source === "lb") return /^(?:unreachable:|timed out)/.test(String(probe.detail ?? "")) ? probe.detail : null;
       return null;
     };
+    // Storage reads the data volume and the SD card; a mounted SD it could
+    // not read keeps its last reading, so storage is not live.
+    const storageFailure = () => (this._storage?.sdUnknown ? "SD card could not be read; its last reading stands" : null);
     const notConfigured = (source) => (source === "bb3" && probes?.bb3?.error === "not configured")
       || (source === "lb" && probes?.lb?.healthy === null && probes?.lb?.detail === "not configured");
     for (const source of asked) {
       if (notConfigured(source)) { health.forget(source); continue; }
-      const failed = sourceErrors[source] ?? probeFailure(source);
+      const failed = sourceErrors[source] ?? probeFailure(source) ?? (source === "storage" ? storageFailure() : null);
       if (failed) health.error(source, { detail: failed, nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
       else health.ok(source, { at });
     }

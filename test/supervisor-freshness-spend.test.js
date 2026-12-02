@@ -23,6 +23,7 @@ import { createHubProactiveGuard } from "../src/fleet/proactive-gate.js";
 import { OwnerPrecedentStore } from "../src/fleet/precedent-memory.js";
 import { ActiveWorkManager } from "../src/fleet/active-work.js";
 import { localDay } from "../src/fleet/diagnose.js";
+import { reviewFingerprint } from "../src/fleet/review.js";
 
 const MIN = 60_000;
 const NOW = Date.parse("2026-09-26T12:00:00.000Z");
@@ -1136,4 +1137,45 @@ test("diagnosis model requests are metered, failed ones too, and wait while the 
   await supervisor.diagnoseTick();
   assert.equal(supervisor.store.state.diagnosis?.dailyDay ?? null, null, "daily pass left for after the reset");
   void before;
+});
+
+test("every close sibling is in the review fingerprint, however many there are", () => {
+  const asker = makeThread({ key: "codex:ask", id: "ask", cwd: "/work/ask", workspace: "billing", prRefs: [] });
+  const siblings = Array.from({ length: 9 }, (_, i) => makeThread({ key: `codex:s${i}`, id: `s${i}`, cwd: `/work/s${i}`, workspace: "billing", prRefs: [], lastAgentAt: new Date(NOW - 60 * MIN).toISOString() }));
+  const question = { id: "fq_x", title: "Email the customer?", options: ["yes", "no"], threadKey: asker.key };
+  const threads = () => new Map([asker, ...siblings].map((t) => [t.key, t]));
+  const before = reviewFingerprint(question, { threads: threads(), prs: new Map() });
+  // The ninth sibling (sorts last by key) reports the work done.
+  siblings[8].lastAgentAt = new Date(NOW).toISOString();
+  assert.notEqual(reviewFingerprint(question, { threads: threads(), prs: new Map() }), before);
+});
+
+test("an SD card storage could not read keeps storage's last good check and warns", async (t) => {
+  const { supervisor } = fixture(t, { read: () => new Map(), clock: () => NOW });
+  supervisor._storage = { sdUnknown: false, stop() {} };
+  supervisor.noteSourceHealth({ paseoOnly: false, storageOn: true, sourceErrors: {}, unknownPrefixes: [], at: NOW });
+  assert.equal(supervisor.store.sourceHealthState().storage.status, "live");
+  supervisor._storage.sdUnknown = true;
+  supervisor.noteSourceHealth({ paseoOnly: false, storageOn: true, sourceErrors: {}, unknownPrefixes: [], at: NOW + 5 * MIN });
+  const storage = supervisor.store.sourceHealthState().storage;
+  assert.equal(storage.status, "error");
+  assert.match(storage.detail, /SD card could not be read/);
+  assert.equal(storage.lastSuccessAt, new Date(NOW).toISOString());
+});
+
+test("usage recorded outside a scan survives a restart (on stop, and on its own after a moment)", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-usage-persist-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const make = () => fixture(t, { read: () => new Map(), clock: () => NOW, dataDir: dir, deps: { routeModel: async () => "codex:t1" } }).supervisor;
+  // Saved on stop.
+  const first = make();
+  await first.customerIssueRunModel()("which session?");
+  first.stop();
+  assert.equal(make().usage.summary().today.models.route.calls, 1);
+  // Saved shortly after, with no scan and no stop.
+  const second = make();
+  second.usage.autoFlushMs = 20;
+  await second.customerIssueRunModel()("which session?");
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(make().usage.summary().today.models.route.calls, 2);
 });

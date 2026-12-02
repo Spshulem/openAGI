@@ -35,11 +35,23 @@ function emptyDay() {
 }
 
 export class UsageMeter {
-  constructor({ state = {}, now = () => Date.now(), save = () => {} } = {}) {
+  // autoFlushMs: usage recorded outside a scan (an owner's preview, a
+  // routing call) is saved this long after it was recorded, not only at the
+  // next scan; the timer never keeps the process alive.
+  constructor({ state = {}, now = () => Date.now(), save = () => {}, autoFlushMs = 2_000 } = {}) {
     this.state = state;
     this.now = now;
     this.save = save;
+    this.autoFlushMs = autoFlushMs;
     this.dirty = false;
+    this.flushTimer = null;
+  }
+
+  markDirty() {
+    this.dirty = true;
+    if (this.flushTimer || !(this.autoFlushMs > 0)) return;
+    this.flushTimer = setTimeout(() => { this.flushTimer = null; this.flush(); }, this.autoFlushMs);
+    this.flushTimer.unref?.();
   }
 
   day(at = this.now()) {
@@ -85,7 +97,7 @@ export class UsageMeter {
       if (price !== null && inputTokens) row.usd = Number((row.usd + (inputTokens / 1e6) * price).toFixed(6));
       else row.unpricedCalls += calls;
     }
-    this.dirty = true;
+    this.markDirty();
   }
 
   // An external API's quota, never mixed into model spend.
@@ -97,7 +109,7 @@ export class UsageMeter {
     row.held += held;
     row.coalesced += coalesced;
     row.failed += failed;
-    this.dirty = true;
+    this.markDirty();
   }
 
   scan({ noop = false, reason = "interval" } = {}) {
@@ -105,10 +117,11 @@ export class UsageMeter {
     scans.total += 1;
     if (noop) scans.noop += 1;
     scans.byReason[reason] = (scans.byReason[reason] ?? 0) + 1;
-    this.dirty = true;
+    this.markDirty();
   }
 
   flush() {
+    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null; }
     if (!this.dirty) return;
     this.dirty = false;
     try { this.save(); } catch { /* the meter never breaks a scan */ }

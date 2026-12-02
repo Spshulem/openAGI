@@ -178,7 +178,9 @@ export function reviewFingerprint(question, { threads = new Map(), prs = new Map
     // a review decision, draft or mergeable change is new evidence.
     return `${ref}:${pr?.state ?? "?"}:${pr?.ci?.state ?? ""}:${pr?.mergeState ?? ""}:${String(pr?.headOid ?? "").slice(0, 10)}:${pr?.reviewDecision ?? ""}:${pr?.isDraft === true ? "draft" : ""}:${pr?.mergeable ?? ""}`;
   });
-  return shortHash(JSON.stringify([asked.title ?? "", question?.body ?? "", asked.options ?? [], activity, prStates, ...(related.length ? [related.slice(0, RELATED_MAX * 2)] : [])]));
+  // Every close one, uncapped: the review shows the newest of them, so any
+  // of them can become what it sees.
+  return shortHash(JSON.stringify([asked.title ?? "", question?.body ?? "", asked.options ?? [], activity, prStates, ...(related.length ? [related] : [])]));
 }
 
 function lastUser(thread, max) {
