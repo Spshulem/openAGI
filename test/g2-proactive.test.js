@@ -420,6 +420,26 @@ test("dismissing a supervisor question on the glasses closes it on the fleet com
   assert.deepEqual(call({ op: "feed" }).items.map(i => i.id), []);
 });
 
+// Defer on the hub is now a reversible Later snooze: the glasses' Dismiss
+// must say dismiss, or the card comes back after the glasses dropped it.
+test("dismissing a supervisor card on the glasses dismisses it on the hub, never a Later snooze", async (t) => {
+  const { runtime, call } = fixture(t);
+  const acted = [];
+  runtime.fleetSupervisor = {
+    getState: () => ({
+      cards: [{ id: "fq_card", questionId: "fq_card", kind: "decision", headline: "Pick a plan?",
+        primaryAction: { op: "answer", label: "Starter", value: "Starter" }, secondaryAction: { op: "defer", label: "Later", value: null } }],
+      questions: [], snapshot: { threads: [] }
+    }),
+    actCard: async (id, payload) => { acted.push([id, payload]); return { ok: true, kind: "defer", status: "dismissed" }; }
+  };
+  call({ op: "configure", settings: { supervisorOnly: true } });
+  assert.ok(call({ op: "feed" }).items.some(i => i.id === "card:fq_card"));
+  assert.equal(call({ op: "dismiss", id: "card:fq_card" }).ok, true);
+  await new Promise(setImmediate);
+  assert.deepEqual(acted, [["fq_card", { op: "dismiss" }]]);
+});
+
 test("a long-lived supervisor question stays on the glasses past 200 newer resolved items and its first week", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "g2-proactive-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

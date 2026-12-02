@@ -368,6 +368,13 @@ test("listWorkspaces, readChatTranscript, inspectRepoStatus, startPaseoSession, 
   assert.equal(batchDefer.ok, true);
   assert.equal(batchDefer.total, 1);
   assert.equal(sup.getState().cards.length, 0);
+  // Batch Later snoozes: the question stays open and comes back, never dismissed.
+  assert.equal(batchDefer.results[0].status, "snoozed");
+  assert.match(batchDefer.results[0].detail, /^Snoozed until /);
+  const deferredAsk = sup.store.openQuestions().find((q) => q.dedupeKey === "ask:q1");
+  assert.ok(deferredAsk, "still open");
+  assert.ok(Date.parse(deferredAsk.snoozedUntil) > Date.now());
+  assert.deepEqual(sup.getState().snoozedQuestions.map((q) => q.id), [deferredAsk.id]);
 
   // 6. HTTP routes & mobile allowlist
   assert.equal(isMobileRouteAllowed("GET", "/fleet/api/workspaces"), true);
@@ -633,6 +640,7 @@ test("review regressions: batch filter preserves op, strict batch validation, ST
   assert.equal(deferGreen.ok, true);
   assert.equal(deferGreen.op, "defer");
   assert.equal(deferGreen.succeeded, 1);
+  assert.equal(deferGreen.results[0].status, "snoozed");
   assert.equal(mergeCalls, 0, "defer with filter green_prs must never execute merge");
 
   // 6. RemoteFleetSupervisor proxies readChatTranscript over /fleet/api/threads/:key/transcript to read sleeping Paseo timelines
@@ -680,15 +688,28 @@ test("review regressions: batch filter preserves op, strict batch validation, ST
   assert.equal(explicitLocalBatch.ok, true);
   assert.equal(explicitLocalBatch.total, 1);
   assert.equal(explicitLocalBatch.succeeded, 1);
-  assert.equal(remoteSup.selfFixHub.store.question(localQ1.id).status, "dismissed");
+  // Later snoozes, on the main's own self-fix cards too: open, off the deck.
+  assert.equal(remoteSup.selfFixHub.store.question(localQ1.id).status, "open");
+  assert.ok(remoteSup.selfFixHub.store.question(localQ1.id).snoozedUntil);
+  assert.equal(remoteSup.getState().cards.some((c) => c.id === localQ1.id), false);
+  assert.deepEqual(remoteSup.getState().snoozedQuestions.map((q) => q.id).filter((id) => id === localQ1.id), [localQ1.id]);
 
   const combinedFilterBatch = await remoteSup.batchActCards({ op: "defer", filter: "questions" });
   assert.equal(combinedFilterBatch.ok, true);
   assert.equal(combinedFilterBatch.total, 2);
   assert.equal(combinedFilterBatch.succeeded, 2);
-  assert.equal(sup.store.question(remoteQ.id).status, "dismissed");
-  assert.equal(remoteSup.selfFixHub.store.question(localQ2.id).status, "dismissed");
+  assert.equal(sup.store.question(remoteQ.id).status, "open");
+  assert.ok(sup.store.question(remoteQ.id).snoozedUntil);
+  assert.equal(remoteSup.selfFixHub.store.question(localQ2.id).status, "open");
+  assert.ok(remoteSup.selfFixHub.store.question(localQ2.id).snoozedUntil);
   assert.equal(remoteSup.getState().cards.length, 0);
+  // Dismiss is still for good, on both.
+  const dismissBatch = await remoteSup.batchActCards({ op: "dismiss", cardIds: [remoteQ.id, localQ2.id] });
+  assert.equal(dismissBatch.total, 0, "snoozed cards are off the deck, so a filter or id batch skips them");
+  assert.equal((await remoteSup.actCard(localQ2.id, { op: "dismiss" })).status, "dismissed");
+  assert.equal(remoteSup.selfFixHub.store.question(localQ2.id).status, "dismissed");
+  assert.equal((await remoteSup.actCard(remoteQ.id, { op: "dismiss" })).status, "dismissed");
+  assert.equal(sup.store.question(remoteQ.id).status, "dismissed");
 });
 
 test("Round 2 review regressions: migrated alias dedupe and local git origin host verification", async (t) => {
@@ -912,6 +933,8 @@ test("Round 2 review regressions: migrated alias dedupe and local git origin hos
 
   const queued = await registry.invoke("fleet_batch_cards", { op: "defer", filter: "all" }, { sessionId: "pin-test" });
   assert.equal(queued.result.status, "awaiting_confirmation");
+  // The approval says what Later does: a snooze, not a dismissal.
+  assert.match(pending.get(queued.result.actionId).args.summaryLabel, /\(Later: snooze\)/);
 
   const lateArrivalQ = sup.store.upsertQuestion({
     dedupeKey: "batch-pin:2",
@@ -924,8 +947,10 @@ test("Round 2 review regressions: migrated alias dedupe and local git origin hos
   const action = pending.get(queued.result.actionId);
   const executed = await registry.invoke(action.toolName, action.args, { ...action.context, __confirmed: true });
   assert.equal(executed.result.total, 1);
-  assert.equal(sup.store.question(approvedQ.id).status, "dismissed");
+  assert.equal(sup.store.question(approvedQ.id).status, "open", "Later snoozes: still open");
+  assert.ok(sup.store.question(approvedQ.id).snoozedUntil);
   assert.equal(sup.store.question(lateArrivalQ.id).status, "open", "newly arrived card must remain open");
+  assert.equal(sup.store.question(lateArrivalQ.id).snoozedUntil, undefined, "newly arrived card must remain untouched");
 
   // 2) Connected live peer object on idle/waiting/error Claude/Conductor sessions does not override explicit status
   sup.lastThreads.set("claude:peer-idle", {

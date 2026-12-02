@@ -304,7 +304,9 @@ added. Buttons: **Delete N (X GB)** checks every pinned item again (still
 there, same file, not a symlink, not in use right now, still idle, still clean
 and pushed) and deletes only those that pass, in the background. A card for an
 older list (another count) cannot answer a newer one. **Keep** leaves those
-items out of asks for 30 days. **Later**, or dismissing it, asks again in 24 h.
+items out of asks for 30 days. Answering **Later**, or dismissing it, asks
+again in 24 h; the card's **Later** button snoozes it instead (4 h by
+default) and it comes back on its own.
 Below 15 GB free one more ask comes: **Disk almost full: N GB left** with
 **Clean safe now** (runs the safe cleanup at once, any mode) and **Later**.
 Your answers act in every mode; Observe and Propose only log what Auto would
