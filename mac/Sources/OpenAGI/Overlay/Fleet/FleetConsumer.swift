@@ -511,6 +511,22 @@ final class FleetConsumer: ObservableObject {
     return FleetNote(text: "Couldn't send reply.", isError: true)
   }
 
+  /// A draft moving from a closed question to its thread takes its picked
+  /// files and images along, so the preserved draft is sent with them.
+  func moveReplyAttachments(from: String, to: String) {
+    guard from != to else { return }
+    if let files = pendingReplyFiles[from], !files.isEmpty {
+      let existing = pendingReplyFiles[to] ?? []
+      pendingReplyFiles[to] = Array((existing + files.filter { !existing.contains($0) }).prefix(FleetHandoffFile.maxFiles))
+    }
+    if let images = pendingReplyImages[from], !images.isEmpty {
+      pendingReplyImages[to] = Array(((pendingReplyImages[to] ?? []) + images).prefix(4))
+    }
+    pendingReplyFiles[from] = nil
+    pendingReplyImages[from] = nil
+    replyNonces[from] = nil
+  }
+
   func clearReplyNote(_ item: FleetOpenItem) {
     replyNotes[item.key] = nil
   }
@@ -619,6 +635,7 @@ final class FleetConsumer: ObservableObject {
         let to = FleetOpenItem.thread(key).key
         if let leftNote { replyNotes[to] = leftNote }
         if let leftDraft { drafts[to] = Self.joinDrafts(drafts[to], leftDraft) }
+        moveReplyAttachments(from: slot, to: to)
       } else if let leftNote {
         if leftNote.isError { setActionError(leftNote.text) } else { lastOutcome = leftNote.text }
       }
@@ -1073,8 +1090,12 @@ final class FleetConsumer: ObservableObject {
     // to its own thread, joined after the thread's own draft if it has one.
     for old in oldQuestions where !open.contains(old.id) {
       let from = FleetOpenItem.question(old.id).key
-      guard !replyInFlight.contains(from), let draft = drafts[from], let key = old.threadKey, keys.contains(key) else { continue }
-      drafts[FleetOpenItem.thread(key).key] = Self.joinDrafts(drafts[FleetOpenItem.thread(key).key], draft)
+      guard !replyInFlight.contains(from), let key = old.threadKey, keys.contains(key) else { continue }
+      if let draft = drafts[from] {
+        drafts[FleetOpenItem.thread(key).key] = Self.joinDrafts(drafts[FleetOpenItem.thread(key).key], draft)
+      }
+      // The files and images picked for that draft go with it.
+      moveReplyAttachments(from: from, to: FleetOpenItem.thread(key).key)
     }
     let liveSlots = Set(open.map { FleetOpenItem.question($0).key } + keys.map { FleetOpenItem.thread($0).key })
     // A reply still in flight keeps its draft until its result is known.

@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { writeJsonAtomic } from "../file-utils.js";
 import { clampText, redactSecrets, shortHash } from "./contracts.js";
 import { withPaseo, hostApi, providerLimitNotice } from "./sources/paseo.js";
-import { attachmentManifest } from "./handoff-blobs.js";
+import { attachmentManifest, filesFingerprint } from "./handoff-blobs.js";
 
 const active = new Set();
 
@@ -1070,9 +1070,7 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
   const imagesHash = paseoImagesHash(normalizedImages);
   // Which files ride with this text: a pending receipt for the same words
   // with other files is a different handoff, never reconciled as this one.
-  const filesHash = Array.isArray(files) && files.length
-    ? createHash("sha256").update(files.map((f) => `${f?.id ?? ""}:${f?.name ?? ""}`).join("\n")).digest("hex").slice(0, 16)
-    : null;
+  const filesHash = filesFingerprint(files);
   const blockedExclusion = ownerInitiated
     ? Boolean(thread?.archived || (thread?.excluded && !["closed", "history-unavailable"].includes(thread.excluded)))
     : Boolean(thread?.excluded);

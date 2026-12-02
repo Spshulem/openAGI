@@ -463,3 +463,20 @@ test("a prompt or a turn that starts while files upload holds the handoff instea
   assert.equal(f.sent.length, 0);
   assert.equal(f.uploads.length, 1, "the earlier upload was reused, not repeated");
 });
+
+// Codex review of #418 (head f6d16b80).
+test("restart recovery settles a held handoff only on a receipt for exactly its files", async (t) => {
+  const { supervisor } = fixture(t);
+  const { SUPERVISOR_PREFIX, shortHash } = await import("../src/fleet/contracts.js");
+  const { filesFingerprint } = await import("../src/fleet/handoff-blobs.js");
+  const key = paseoChat(supervisor, "paseo:host.restart");
+  const words = "Use the attached plan.";
+  const fileA = [{ id: "a".repeat(64), name: "a.md" }];
+  const fileB = [{ id: "b".repeat(64), name: "b.md" }];
+  const at = new Date(supervisor.now()).toISOString();
+  supervisor.store.recordAction({ threadKey: key, playbook: "owner-message", status: "sent", messageHash: shortHash(`${SUPERVISOR_PREFIX} ${words}`), filesHash: filesFingerprint(fileA), at });
+  const entry = { key: "act_b", threadKey: key, message: words, files: fileB, dispatchingAt: at };
+  assert.equal(supervisor.reconcileHandoffDispatch(entry), null, "file A's send does not settle file B's handoff");
+  const sameFiles = supervisor.reconcileHandoffDispatch({ ...entry, key: "act_a", files: fileA });
+  assert.equal(sameFiles?.status, "delivered");
+});

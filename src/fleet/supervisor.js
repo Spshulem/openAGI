@@ -6,7 +6,7 @@
 // Needs-you questions are raised in every mode. The constructor has no side
 // effects; hosted-interface calls start() on listen and stop() on close.
 
-import { HandoffBlobStore, INLINE_TEXT_MAX, MAX_HANDOFF_FILES, MAX_HANDOFF_REFS, MAX_OWNER_TEXT, isBlobId, isLongTextRef, longTextArtifact } from "./handoff-blobs.js";
+import { HandoffBlobStore, INLINE_TEXT_MAX, MAX_HANDOFF_FILES, MAX_HANDOFF_REFS, MAX_OWNER_TEXT, filesFingerprint, isBlobId, isLongTextRef, longTextArtifact } from "./handoff-blobs.js";
 import { composeItemsReply, withItemState, questionItemsFor, GROUP_OPTION_RE } from "./decision-items.js";
 import path from "node:path";
 import fs from "node:fs";
@@ -3594,10 +3594,14 @@ export class FleetSupervisor {
   reconcileHandoffDispatch(entry) {
     const hash = shortHash(String(entry.message ?? "").trim().startsWith(SUPERVISOR_PREFIX) ? String(entry.message).trim() : `${SUPERVISOR_PREFIX} ${String(entry.message ?? "").trim()}`);
     const entryImagesHash = paseoImagesHash(entry.images);
+    // Files too: the same words with other files are another handoff, so
+    // only a receipt for exactly these files settles this one.
+    const entryFilesHash = filesFingerprint(entry.files);
     const since = (Date.parse(entry.dispatchingAt) || 0) - 5_000;
     const journaled = this.store.actions(200).find((action) => action.threadKey === entry.threadKey
       && action.messageHash === hash
       && (action.imagesHash ?? null) === entryImagesHash
+      && (action.filesHash ?? null) === entryFilesHash
       && (Date.parse(action.at ?? "") || 0) >= since
       && ["sent", "blocked"].includes(action.status));
     if (journaled?.status === "sent") {
@@ -3613,7 +3617,7 @@ export class FleetSupervisor {
       const file = path.join(this.dataDir, "fleet", "paseo-deliveries", `${createHash("sha256").update(entry.threadKey).digest("hex")}.json`);
       if (fs.statSync(file).mtimeMs >= since) receipt = JSON.parse(fs.readFileSync(file, "utf8"));
     } catch { receipt = null; }
-    if (receipt?.messageHash === hash && (receipt.imagesHash ?? null) === entryImagesHash) {
+    if (receipt?.messageHash === hash && (receipt.imagesHash ?? null) === entryImagesHash && (receipt.filesHash ?? null) === entryFilesHash) {
       if (receipt.pending) {
         return { status: "unconfirmed", ...(receipt.messageId ? { receiptMessageId: receipt.messageId } : {}), detail: "sent before a restart but its turn is unconfirmed; not sent again so it cannot arrive twice" };
       }
