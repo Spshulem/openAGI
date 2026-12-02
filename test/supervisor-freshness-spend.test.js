@@ -1294,3 +1294,49 @@ test("a SendMessage relay delivery's model request is metered", async () => {
   if (seen.length) assert.deepEqual(seen[0], { stage: "relay", ok: true, model: "claude-haiku-4-5" });
   else assert.fail("relay route was not exercised; check route name");
 });
+
+test("rebuilding the catch-up line never counts finished notices as decisions (supervisor and mirror)", async (t) => {
+  let now = NOW;
+  const { supervisor, throttle } = fixture(t, { read: () => new Map([[REF, readyPr()]]), clock: () => now });
+  await supervisor.tick();
+  // A finished session's notice alongside the ready PR.
+  supervisor.store.upsertQuestion({ dedupeKey: "completed:codex:fin", kind: "completed", threadKey: "codex:t1", title: "Finished: docs refresh", body: "Done; nothing waits on you.", options: ["Got it"] });
+  throttle.enter("primary", { resetAt: new Date(now + 30 * MIN).toISOString(), remaining: 0 });
+  now += 5 * MIN;
+  await supervisor.tick();
+  const summary = supervisor.getState().catchUpSummary;
+  assert.match(summary, /1 PR last seen ready, not rechecked/);
+  assert.doesNotMatch(summary, /decision/, "the finished notice is not a decision");
+  // The main's mirror, re-aging the same state.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fleet-mirror-summary-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const at = new Date(Date.now() - 2 * 60 * MIN).toISOString();
+  const freshness = buildFreshness({ github: { status: "live", lastSuccessAt: at, lastAttemptAt: at } }, { now: Date.parse(at), lastTickAt: at, scanIntervalMs: MIN });
+  const cards = [
+    { id: "question:fq_r", questionId: "fq_r", kind: "merge_ready", kindLabel: "PR Ready", prRef: REF, needsYou: true },
+    { id: "question:fq_d", questionId: "fq_d", kind: "completed", kindLabel: "Finished", needsYou: false }
+  ];
+  const runtime = { nodeCapabilities: { dispatch: async () => ({ state: { questions: [], cards, actions: [], snapshot: null, freshness, lastTickAt: at, catchUpSummary: "1 PR ready to merge." }, response: { status: 200, body: {} } }) }, events: { emit: () => {} } };
+  const remote = new RemoteFleetSupervisor({ runtime, nodeId: "fleet-1", dataDir: dir });
+  await remote.request("GET", "/fleet/api/state");
+  const mirrored = remote.getState().catchUpSummary;
+  assert.match(mirrored, /1 PR last seen ready, not rechecked/);
+  assert.doesNotMatch(mirrored, /decision/);
+});
+
+test("an owner reply in a closely related session re-reviews a kept question; a Supervisor nudge there does not", () => {
+  const asker = makeThread({ key: "codex:ask", id: "ask", cwd: "/work/ask", workspace: "billing", prRefs: [] });
+  const sibling = makeThread({ key: "codex:sib", id: "sib", cwd: "/work/sib", workspace: "billing", prRefs: [],
+    lastUserText: "[OpenAGI supervisor] Status check: anything blocking?", lastUserAt: new Date(NOW - 60 * MIN).toISOString() });
+  const question = { id: "fq_x", title: "Cancel the release?", options: ["yes", "no"], threadKey: asker.key };
+  const fp = () => reviewFingerprint(question, { threads: new Map([[asker.key, asker], [sibling.key, sibling]]), prs: new Map() });
+  const before = fp();
+  // Another Supervisor nudge there: not an answer, not a change.
+  sibling.lastUserText = "[OpenAGI supervisor] Still blocked? Reply with the next step.";
+  sibling.lastUserAt = new Date(NOW - 30 * MIN).toISOString();
+  assert.equal(fp(), before);
+  // The owner answers there.
+  sibling.lastUserText = "Cancel the release of PR #7 in both threads";
+  sibling.lastUserAt = new Date(NOW).toISOString();
+  assert.notEqual(fp(), before, "the owner's reply is a change");
+});

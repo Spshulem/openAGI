@@ -1411,6 +1411,13 @@ export function buildAutonomySummary(actions = [], rawPrefs = null, openQuestion
   };
 }
 
+// The cards the deck's summaries are built from (buildSupervisorDeck): the
+// ones that wait on the owner, plus preference cards. Finished notices stay
+// in deck.cards for Context and archive, never in a summary.
+export function summaryCards(cards = []) {
+  return (Array.isArray(cards) ? cards : []).filter((card) => card && card.needsYou !== false);
+}
+
 export function buildCatchUpSummary(cards = [], activeSummary = null) {
   const actionable = cards.filter((c) => c.kind !== "preference");
   // A merge card whose PR evidence is not live (freshness.js readyLive:

@@ -12,7 +12,7 @@ import { createFleetRoute } from './routes.js';
 import { assertFixAllowed, suggestionFix } from './suggestions.js';
 import { outreachActions, resolveQuietTimeZone } from './notify.js';
 import { classifyAsk, decisionContextFromQuestion, decisionSummary, shouldHoldForContext } from './decision-context.js';
-import { buildActiveSummary, buildCatchUpSummary, buildSupervisorCard, buildSupervisorDeck } from './cards.js';
+import { buildActiveSummary, buildCatchUpSummary, buildSupervisorCard, buildSupervisorDeck, summaryCards } from './cards.js';
 import { batchActCards, normalizeBatchCardsInput } from './coordinator.js';
 import { isSuppressedByQuietCadence, normalizePreferences } from './preferences.js';
 import { rankCombinedSearchResults, searchFleet } from './search.js';
@@ -343,8 +343,8 @@ export class RemoteFleetSupervisor {
       const before = state.cards.length;
       state.cards = state.cards.filter((card) => !blocked(card) && !dropped.has(card?.questionId) && !dropped.has(card?.id));
       if (state.cards.length !== before) {
-        state.activeSummary = buildActiveSummary(state.snapshot, state.cards);
-        state.catchUpSummary = buildCatchUpSummary(state.cards, state.activeSummary);
+        state.activeSummary = buildActiveSummary(state.snapshot, summaryCards(state.cards));
+        state.catchUpSummary = buildCatchUpSummary(summaryCards(state.cards), state.activeSummary);
       }
     }
     return state;
@@ -373,7 +373,7 @@ export class RemoteFleetSupervisor {
           if (next !== card) marked = true;
           return next;
         });
-        if (marked) state.catchUpSummary = buildCatchUpSummary(state.cards, state.activeSummary ?? null);
+        if (marked) state.catchUpSummary = buildCatchUpSummary(summaryCards(state.cards), state.activeSummary ?? null);
       }
     }
     this.applyAnswerNotes(state);
@@ -409,8 +409,8 @@ export class RemoteFleetSupervisor {
         const nonPref = state.cards.filter((c) => c.kind !== 'preference');
         const prefCards = state.cards.filter((c) => c.kind === 'preference');
         state.cards = [...nonPref, ...localCards, ...prefCards];
-        state.activeSummary = buildActiveSummary(state.snapshot, state.cards);
-        state.catchUpSummary = buildCatchUpSummary(state.cards, state.activeSummary);
+        state.activeSummary = buildActiveSummary(state.snapshot, summaryCards(state.cards));
+        state.catchUpSummary = buildCatchUpSummary(summaryCards(state.cards), state.activeSummary);
       }
     }
     return state;

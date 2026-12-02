@@ -169,7 +169,10 @@ export function reviewFingerprint(question, { threads = new Map(), prs = new Map
   for (const thread of threads.values()) {
     if (!thread?.key || keys.has(thread.key) || NOT_RELATED.has(thread.excluded)) continue;
     const close = (thread.prRefs ?? []).some((ref) => prRefs.has(ref)) || places.has(thread.workspace) || places.has(thread.cwd);
-    if (close) related.push(`${thread.key}@${thread.lastAgentAt ?? ""}`);
+    // The agent's latest message and the owner's own latest reply (a
+    // Supervisor nudge is not an answer, and would churn every scan).
+    const ownerReplyAt = thread.lastUserText && !String(thread.lastUserText).startsWith(SUPERVISOR_PREFIX) ? thread.lastUserAt ?? "" : "";
+    if (close) related.push(`${thread.key}@${thread.lastAgentAt ?? ""}@${ownerReplyAt}`);
   }
   related.sort();
   const prStates = questionPrRefs(question, threads).map((ref) => {

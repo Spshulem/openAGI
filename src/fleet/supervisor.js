@@ -32,7 +32,7 @@ import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
-import { buildCatchUpSummary, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, needsOwnerDecision } from "./cards.js";
+import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, needsOwnerDecision } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { throttleFor } from "./github-throttle.js";
@@ -1697,7 +1697,7 @@ export class FleetSupervisor {
         return next;
       });
       // The catch-up line counts only PRs ready now (cards.js).
-      if (marked) deck.catchUpSummary = buildCatchUpSummary(deck.cards, deck.activeSummary ?? null);
+      if (marked) deck.catchUpSummary = buildCatchUpSummary(summaryCards(deck.cards), deck.activeSummary ?? null);
     }
     const usage = part("usage", () => this.usage.summary(), null);
     const watchdog = part("watchdog", () => this.buildWatchdogSummary(snapshot), null);
