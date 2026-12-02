@@ -431,3 +431,23 @@ test("the peer relay marks a send it could not confirm as unconfirmed", async ()
   const done = await send({ code: 0, stdout: "DONE", stderr: "" });
   assert.equal(done.status, "sent");
 });
+
+test("a send-failure hold that waits on the owner is announced like any decision", async (t) => {
+  const { createNotifier } = await import("../src/fleet/notify.js");
+  const { resolveFleetConfig } = await import("../src/fleet/contracts.js");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "deliver-notify-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const config = resolveFleetConfig({}, { home, push: "buzzkit" });
+  fs.mkdirSync(path.dirname(config.paths.buzzEndpointFile), { recursive: true });
+  fs.writeFileSync(config.paths.buzzEndpointFile, "https://ping.buzzkit.dev/device\n", { mode: 0o600 });
+  const store = new FleetStore({ dir: path.join(home, "fleet"), now: () => Date.parse("2026-12-02T20:00:00Z") });
+  const pushes = [];
+  const items = new Map();
+  const outreach = { post: (item) => { const id = `o${items.size + 1}`; items.set(id, { ...item, id }); return { id }; }, update: () => {}, reopen: () => {}, get: (id) => items.get(id) ?? null };
+  const notifier = createNotifier({ config, store, runtime: { outreach }, now: () => new Date("2026-12-02T20:00:00Z"), fetchImpl: async (_u, init) => { pushes.push(init.body); return { ok: true, status: 200 }; } });
+  const unsure = store.upsertQuestion({ dedupeKey: "deliver:group", kind: "deliver", threadKeys: ["paseo:s.a"], title: "1 stopped. Nudges can't get through. Nudge it?", body: "Sends keep failing: x.", options: ["done", "skip"], meta: { deliveryUncertain: "true" } });
+  assert.equal(needsOwnerDecision(unsure), true);
+  const res = await notifier.notifyQuestion(unsure);
+  assert.notEqual(res.skipped, "not-a-decision", "not silently held");
+  assert.equal(pushes.length, 1, "pushed to the phone");
+});

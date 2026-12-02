@@ -316,7 +316,10 @@ test("FYIs and session errors are kept apart from decisions and never pushed", a
   assert.equal(classifyAsk(done), "fyi");
   // The grouped "Nudges can't get through … done/skip" card is Supervisor
   // recovery, not an owner decision (live smoke 2026-11-23).
-  assert.equal(classifyAsk({ kind: "deliver", dedupeKey: "deliver:group", threadKey: null, threadKeys: ["paseo:s.a"], options: ["done", "skip"] }), "session_error");
+  assert.equal(classifyAsk({ kind: "deliver", dedupeKey: "deliver:group", threadKey: null, threadKeys: ["paseo:s.a"], options: ["done", "skip"], meta: { deliveryUncertain: "false" } }), "session_error");
+  // One whose send may have landed waits on the owner: a decision, pushed (#432).
+  assert.equal(classifyAsk({ kind: "deliver", dedupeKey: "deliver:group", threadKey: null, threadKeys: ["paseo:s.a"], options: ["done", "skip"], meta: { deliveryUncertain: "true" } }), "decision");
+  assert.equal(classifyAsk({ kind: "deliver", dedupeKey: "deliver:group", threadKey: null, threadKeys: ["paseo:s.a"], options: ["done", "skip"] }), "decision", "no stored certainty: the owner's");
   assert.equal(classifyAsk({ kind: "limit", dedupeKey: "limit:group", threadKey: null, threadKeys: ["paseo:s.a"], options: ["wait", "added"] }), "decision", "adding an account is still the owner's call");
   assert.equal(classifyAsk(crashed), "session_error");
   for (const q of [done, crashed]) {

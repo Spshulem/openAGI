@@ -447,9 +447,12 @@ export function classifyAsk(question) {
   if (kind === "completed") return "fyi";
   if (kind === "session-error") return "session_error";
   // "Nudges can't get through" is the Supervisor's own delivery recovery
-  // (retry, failover, waiting out a quota), not an owner decision: it is
-  // shown with session errors and never pushed or announced in check-ins.
-  if (kind === "deliver" && !question?.threadKey) return "session_error";
+  // (retry, failover, waiting out a quota) only while every member's sends
+  // delivered nothing (meta.deliveryUncertain "false": the Supervisor
+  // resumes them itself); then it is shown with session errors and never
+  // pushed. A send that may have landed waits on the owner: a decision,
+  // announced like one.
+  if (kind === "deliver" && !question?.threadKey && question?.meta?.deliveryUncertain === "false") return "session_error";
   return "decision";
 }
 
