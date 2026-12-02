@@ -47,7 +47,11 @@ final class StoreScreenshotTests: XCTestCase {
         tab("Today", app: app)
         element("open-settings", app: app).tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["This iPhone"].firstMatch.exists)
+        // Settings' "Runs on" row; Today shows its connection line only when
+        // it needs attention, so the check reads the row's own value.
+        let runsOn = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", "This iPhone", "This iPhone")).firstMatch
+        XCTAssertTrue(runsOn.waitForExistence(timeout: 5), "Settings says the agent runs on this iPhone")
         capture("05-settings", app: app)
         let model = element("settings-model", app: app)
         XCTAssertTrue(model.isHittable)

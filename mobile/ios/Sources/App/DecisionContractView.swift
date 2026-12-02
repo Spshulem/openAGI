@@ -247,7 +247,7 @@ struct DecisionRecommendedTag: View {
 
     var body: some View {
         Label("Recommended", systemImage: "star.fill")
-            .font(.caption2.weight(.semibold))
+            .font(.caption.weight(.semibold))
             .foregroundStyle(onFilled ? Color.white : Theme.live)
     }
 }
@@ -256,7 +256,7 @@ struct DecisionRecommendedTag: View {
 struct DecisionBypassCaption: View {
     var body: some View {
         Label(DecisionContract.bypassCaption, systemImage: "exclamationmark.shield.fill")
-            .font(.caption2.weight(.semibold))
+            .font(.caption.weight(.semibold))
             .foregroundStyle(Theme.caution)
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -367,7 +367,7 @@ struct DecisionContractView: View {
     private func section<Content: View>(_ section: DecisionContract.Section, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: isCompact ? 2 : 4) {
             Text(isCompact ? section.title.uppercased() : section.title)
-                .font(isCompact ? .caption2.weight(.bold) : .footnote.weight(.semibold))
+                .font(isCompact ? .caption.weight(.bold) : .footnote.weight(.semibold))
                 .foregroundStyle(section == .recommendation ? Theme.live : Theme.muted)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("decision-section-\(section.title.lowercased())")
@@ -478,14 +478,14 @@ private struct DecisionStatusBody: View {
                             .fixedSize(horizontal: false, vertical: true)
                     } icon: {
                         Image(systemName: item.symbol)
-                            .font(compact ? .caption2 : .footnote)
+                            .font(compact ? .caption : .footnote)
                             .foregroundStyle(item.color)
                             .accessibilityHidden(true)
                     }
                 }
                 if compact && all.count > shown.count {
                     Text("+\(all.count - shown.count) more in details")
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(Theme.muted)
                 }
                 ForEach(prs) { pr in
@@ -499,7 +499,7 @@ private struct DecisionStatusBody: View {
                             FlowLayout(spacing: 4) {
                                 ForEach(Array(facts.enumerated()), id: \.offset) { _, fact in
                                     Text(fact)
-                                        .font(.caption2)
+                                        .font(.caption)
                                         .foregroundStyle(Theme.ink)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)

@@ -13,9 +13,14 @@ import { SUPERVISOR_PREFIX, threadHealth } from "./classify.js";
 import { normalizeBatchCardsInput, selectBatchTargetCards } from "./coordinator.js";
 import { ACTIVE_WORK_TOOL_NAMES, registerActiveWorkTools } from "./active-work.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
+import { AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES } from "./preferences.js";
 import { registerVoiceTools } from "./voice-tools.js";
 
 const SOURCE = "integration:fleet-supervisor";
+// Match PendingActionStore's 2-hour chat confirmation window for non-ephemeral
+// Supervisor tools so an owner replying 15-90 minutes later doesn't silently
+// hit a 10-minute timeout. Ephemeral UI tools (fleet_click, fleet_app) keep 10m.
+const CHAT_APPROVAL_TTL_MS = 2 * 60 * 60_000;
 const TOOL_NAMES = [
   "fleet_status", "fleet_thread", "fleet_scan", "fleet_send_message",
   "fleet_answer_question", "fleet_screen", "fleet_click", "fleet_app",
@@ -173,6 +178,7 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
     ...(state.preferences ? {
       preferences: {
         autoApprove: state.preferences.autoApprove !== false,
+        autoApproveCategories: state.preferences.autoApproveCategories ?? {},
         mergePolicy: state.preferences.mergePolicy ?? "manual_confirm",
         allowAdminMergeOnOwnerApproval: state.preferences.allowAdminMergeOnOwnerApproval === true,
         defaultPermittedNudges: state.preferences.defaultPermittedNudges ?? "propose_only",
@@ -360,7 +366,7 @@ export function registerFleetTools(registry, supervisor) {
     description: "Answer one of the supervisor's open questions (id from fleet_status) with one of that question's own options, exactly as listed. Runs on the owner's instruction; from anyone else it waits for the owner's approval. The answer reaches the agent the same way a tap in the Supervisor tab does; on a permission-card question, a button label clicks that button. If the question stays open, the answer did not reach the agent yet; say so.",
     parameters: { type: "object", properties: { questionId: { type: "string", maxLength: 80 }, answer: { type: "string", maxLength: 200 } }, required: ["questionId", "answer"], additionalProperties: false },
     prepareApprovalArgs: (args) => fleetAnswerTarget(supervisor, args),
-    approvalTtlMs: 10 * 60_000,
+    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
     summarize: (args) => `Answer "${args.title}" with: ${args.answer}`,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
@@ -421,11 +427,22 @@ export function registerFleetTools(registry, supervisor) {
       return outcome;
     } });
   if (typeof supervisor.updatePreferences === "function") registry.register({ name: "fleet_preferences", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Update the owner's Supervisor & Paseo session preferences: notification cadence ('off' = mute all proactive check-in blasts, 'quiet_until_ready' = merge-ready PRs/permissions/hard blockers only, 'balanced', 'detailed'), minimum gap between check-ins (`checkinCooldownMinutes`, 0-1440), custom status-update format (`checkinFormat`), default Paseo model/provider/permission mode, autoApprove mode, or routine slice autonomy. Only pass the specific fields the owner asked to change — omit unchanged fields like mergePolicy, allowAdminMergeOnOwnerApproval, and autoApprove so you never overwrite existing owner policy.",
+    description: "Update the owner's Supervisor & Paseo session preferences: notification cadence ('off' = mute all proactive check-in blasts, 'quiet_until_ready' = merge-ready PRs/permissions/hard blockers only, 'balanced', 'detailed'), minimum gap between check-ins (`checkinCooldownMinutes`, 0-1440), custom status-update format (`checkinFormat`), default Paseo model/provider/permission mode, autoApprove mode, per-category standing confirmation rules (`autoApproveCategories`: set `session_messaging`, `session_launch`, `active_work`, or `card_triage` to `'auto'` when the owner says 'don't ask me again for X', `'ask'` for 'always ask me before X', or `'default'`; Hard Red Lines — merges, deploys, external customer sends, spend, deleting data, credentials, app restarts, self-fixes, and preference/category changes — are never auto-approvable), or routine slice autonomy. Only pass the specific fields the owner asked to change — omit unchanged fields like mergePolicy, allowAdminMergeOnOwnerApproval, autoApprove, and autoApproveCategories so you never overwrite existing owner policy.",
     parameters: {
       type: "object",
       properties: {
         autoApprove: { type: "boolean" },
+        autoApproveCategories: {
+          type: "object",
+          description: "Per-category standing confirmation overrides ('auto' = don't ask again on owner directives, 'ask' = always ask, 'default' = follow global autoApprove). Keys: session_messaging, session_launch, active_work, card_triage (never merges, deploys, external sends, spend, deletes, credentials, or preference changes).",
+          properties: Object.fromEntries(
+            Object.entries(AUTO_APPROVE_CATEGORIES).map(([id, spec]) => [
+              id,
+              { type: "string", enum: [...AUTO_APPROVE_CATEGORY_MODES], description: spec.label }
+            ])
+          ),
+          additionalProperties: false
+        },
         mergePolicy: { type: "string", enum: ["manual_confirm", "queue_when_green", "admin_when_owner_approves"], description: "Merge policy when the owner approves a PR ('admin_when_owner_approves' lets Merge and Merge & Deploy waive GitHub's required-review gate via --admin after verifying CI green, no conflicts, and up-to-date)." },
         allowAdminMergeOnOwnerApproval: { type: "boolean", description: "When true, owner Merge / Merge & Deploy approvals may run --admin merge if the ONLY remaining branch-rule block is required review (never bypasses failing CI, conflicts, drafts, or behind-base)." },
         defaultPermittedNudges: { type: "string", enum: ["none", "propose_only", "resume_owner"], description: "Default follow-through nudge permission for newly tracked Active Work goals ('resume_owner' lets Supervisor nudge stalled existing sessions automatically)." },
@@ -443,7 +460,7 @@ export function registerFleetTools(registry, supervisor) {
       additionalProperties: false
     },
     prepareApprovalArgs: (args) => fleetPreferenceTarget(args),
-    approvalTtlMs: 10 * 60_000,
+    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
     approvalDedupeKey: (args, context) => `fleet-pref:${digest([context?.sessionId ?? null, args])}`,
     summarize: (args) => `Update Supervisor preferences (${args.summaryLabel})`,
     handler: async (args, context) => {
@@ -537,7 +554,7 @@ export function registerFleetTools(registry, supervisor) {
       additionalProperties: false
     },
     prepareApprovalArgs: (args) => fleetStartSessionTarget(supervisor, args),
-    approvalTtlMs: 10 * 60_000,
+    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
     approvalDedupeKey: (args, context) => `fleet-start:${digest([context?.sessionId ?? null, args.fromThreadKey ?? null, args.workspace ?? null, args.cwd ?? null, args.serverId ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.prompt, args.attachRecentImages === true])}`,
     summarize: (args) => `Start Paseo session in ${args.targetLabel}${args.title ? ` ("${args.title}")` : ""}:\n${clip(args.prompt, 240)}`,
     handler: async (args, context) => {
@@ -659,7 +676,7 @@ export function registerFleetTools(registry, supervisor) {
       additionalProperties: false
     },
     prepareApprovalArgs: (args) => fleetDispatchGoalTarget(supervisor, args),
-    approvalTtlMs: 10 * 60_000,
+    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
     approvalDedupeKey: (args, context) => `fleet-goal:${digest([context?.sessionId ?? null, args.pinnedAction, args.targetKey ?? null, args.project ?? null, args.serverId ?? null, args.cwd ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.goal, args.attachRecentImages === true])}`,
     summarize: (args) => args.summaryLabel,
     handler: async (args, context) => {
@@ -699,7 +716,7 @@ export function registerFleetTools(registry, supervisor) {
       additionalProperties: false
     },
     prepareApprovalArgs: (args) => fleetSyncThemesTarget(supervisor, args),
-    approvalTtlMs: 10 * 60_000,
+    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
     approvalDedupeKey: (args, context) => `fleet-sync-themes:${digest([context?.sessionId ?? null, args.project ?? null, args.pinnedAssignments])}`,
     summarize: (args) => args.summaryLabel,
     handler: async (args, context) => {
@@ -741,7 +758,7 @@ export function registerFleetTools(registry, supervisor) {
       if (action === "assign_thread" && !threadKey) throw new Error("Pass threadKey to organize.");
       return { action, ...(project ? { project } : {}), ...(theme ? { theme } : {}), ...(alias ? { alias } : {}), ...(threadKey ? { threadKey } : {}) };
     },
-    approvalTtlMs: 10 * 60_000,
+    approvalTtlMs: CHAT_APPROVAL_TTL_MS,
     approvalDedupeKey: (args, context) => `fleet-org:${digest([context?.sessionId ?? null, args.action, args.project ?? null, args.theme ?? null, args.alias ?? null, args.threadKey ?? null])}`,
     summarize: (args) => {
       if (args.action === "delete_project") return `Delete OpenAGI project "${args.project}"`;
@@ -793,7 +810,7 @@ export function registerFleetTools(registry, supervisor) {
           ...(args.reason ? { reason: clip(args.reason, 240) } : {})
         };
       },
-      approvalTtlMs: 10 * 60_000,
+      approvalTtlMs: CHAT_APPROVAL_TTL_MS,
       approvalDedupeKey: (args, context) => `fleet-switch-provider:${digest([context?.sessionId ?? null, args.key, args.preferredProviders])}`,
       summarize: (args) => `Switch Paseo session ${args.key} onto ${args.preferredProviders.join(" / ")}`,
       handler: async (args, context) => {
@@ -1140,10 +1157,11 @@ function fleetCardTarget(supervisor, args = {}) {
     const isDefer = rawOp === "defer" || rawOp === "dismiss";
     const actionObj = isDefer ? null : (rawOp === "secondary" ? prefCard?.secondaryAction : prefCard?.primaryAction);
     const resolvedOp = isDefer ? "defer" : "preference";
-    const resolvedValue = explicitValue
-      ?? (isDefer
-        ? `keep:${cardId}`
-        : (actionObj?.value ?? (rawOp === "secondary" ? `keep:${cardId}` : cardId.replace(/^pref:/, ""))));
+    // A preference deferral/dismissal must ALWAYS keep the current setting and
+    // never carry a caller-supplied policy-changing value.
+    const resolvedValue = isDefer
+      ? `keep:${cardId}`
+      : (explicitValue ?? (actionObj?.value ?? (rawOp === "secondary" ? `keep:${cardId}` : cardId.replace(/^pref:/, ""))));
     return {
       cardId,
       op: resolvedOp,
@@ -1192,6 +1210,23 @@ function fleetPreferenceTarget(args = {}) {
   if (typeof args?.autoApprove === "boolean") {
     patch.autoApprove = args.autoApprove;
     labels.push(`autoApprove=${args.autoApprove}`);
+  }
+  if (args?.autoApproveCategories && typeof args.autoApproveCategories === "object" && !Array.isArray(args.autoApproveCategories)) {
+    const catPatch = {};
+    for (const [category, rawMode] of Object.entries(args.autoApproveCategories)) {
+      if (!Object.hasOwn(AUTO_APPROVE_CATEGORIES, category)) {
+        throw new Error(`Unknown autoApproveCategories key "${clip(category, 40)}".`);
+      }
+      const mode = typeof rawMode === "string" ? rawMode.trim().toLowerCase() : null;
+      if (!mode || !AUTO_APPROVE_CATEGORY_MODES.includes(mode)) {
+        throw new Error(`Invalid mode for ${category}: use default, auto, or ask.`);
+      }
+      catPatch[category] = mode;
+      labels.push(`${category}=${mode}`);
+    }
+    if (Object.keys(catPatch).length) {
+      patch.autoApproveCategories = catPatch;
+    }
   }
   if (typeof args?.mergePolicy === "string" && args.mergePolicy.trim()) {
     patch.mergePolicy = args.mergePolicy.trim();
@@ -1323,7 +1358,14 @@ function fleetAnswerTarget(supervisor, args = {}) {
   if (!question) throw new Error("No open supervisor question with that id. Call fleet_status for the current ones.");
   const options = (question.options ?? []).filter((option) => option !== "dismiss");
   if (!options.includes(args?.answer)) throw new Error(`Answer with one of: ${options.join(", ")}.`);
-  return { questionId: id, answer: args.answer, title: clip(question.title, 120) };
+  return {
+    questionId: id,
+    answer: args.answer,
+    title: clip(question.title, 120),
+    questionKind: typeof question.kind === "string" ? question.kind : null,
+    ...(question.mergeAsk ? { mergeAsk: true } : {}),
+    ...(question.risky ? { risky: true } : {})
+  };
 }
 
 const IMAGE_INTENT_RE = /\b(attach(?:ed|ing|ment|ments)?|screenshot|screenshots|screen\s*shot|screen\s*grab|image|images|photo|photos|pic|pics|picture|pictures)\b/i;

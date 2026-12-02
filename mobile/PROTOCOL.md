@@ -464,8 +464,20 @@ names each turn:
 - History messages carry `requestId` (when the turn had one) and a stored
   failure record carries `"status": "failed"`. The newest page (no `before`)
   also lists the thread's turns still running:
-  `"inFlight": [{"requestId": "…", "stage": "model", "startedAt": "…"}]`.
+  `"inFlight": [{"requestId": "…", "stage": "model", "startedAt": "…",
+  "runningSince"?: "…", "updatedAt"?: "…", "tool"?: "fleet_status"}]`.
   A turn in `inFlight`, or whose reply is not there yet, is still working.
+  `startedAt` is when main took the message (it may have waited in the
+  queue); `runningSince` is when it began running (absent while it waits);
+  `updatedAt` is its last progress (a stage or tool change); `tool` is the
+  action running now. A client shows elapsed time from `runningSince`, and
+  "no progress for N" from `updatedAt` (SupervisorChannelsKit's
+  `SupervisorTurnStatus` does this for the Mac and the iPhone). When a running
+  turn's stage or tool changes, main emits `conversation.updated` with
+  `"turns": true` (at most every 1.5 s per conversation, the last change
+  included, and once when it ends), so a device that is not streaming the
+  reply reloads its status. Mains older than this send only `requestId`,
+  `stage` and `startedAt`.
 - `GET /conversations/:thread/turns?ids=a,b` (1-50 ids, optional
   `conversationId`; owner, paired phones and owner proxies) says how each
   named turn stands, for a client reconnecting with sends it never heard
