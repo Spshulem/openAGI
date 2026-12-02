@@ -58,6 +58,20 @@ struct FleetHandoffFile: Identifiable, Equatable {
     return (files, problems)
   }
 
+  /// The selection after a pick: everything already selected stays (even
+  /// past the limit, after two drafts merged), and new picks only fill the
+  /// room that is left. Nothing is ever cut from the existing selection.
+  static func adding(_ picked: [FleetHandoffFile], to existing: [FleetHandoffFile]) -> [FleetHandoffFile] {
+    let room = max(0, maxFiles - existing.count)
+    let fresh = picked.filter { file in !existing.contains(file) }
+    return existing + fresh.prefix(room)
+  }
+
+  /// The same for images (at most four go with a send).
+  static func addingImages(_ picked: [[String: Any]], to existing: [[String: Any]]) -> [[String: Any]] {
+    existing + picked.prefix(max(0, 4 - existing.count))
+  }
+
   /// The reference `/fleet/api/send` takes once the bytes are on the fleet computer.
   var reference: [String: Any] { ["id": id, "name": name] }
 

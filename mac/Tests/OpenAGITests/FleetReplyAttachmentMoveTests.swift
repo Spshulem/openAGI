@@ -31,4 +31,13 @@ final class FleetReplyAttachmentMoveTests: XCTestCase {
     fleet.moveReplyAttachments(from: from, to: to)
     XCTAssertEqual(fleet.pendingReplyFiles[to]?.count, 9, "nothing silently dropped")
   }
+
+  func testPickingMoreNeverCutsAnOverLimitSelection() {
+    let make = { (i: Int) in FleetHandoffFile(id: String(repeating: String(i), count: 64), name: "f\(i).md", mimeType: "text/markdown", data: Data()) }
+    let overLimit = (1...9).map(make)
+    XCTAssertEqual(FleetHandoffFile.adding([make(0)], to: overLimit).count, 9, "the existing nine stay; no room for more")
+    XCTAssertEqual(FleetHandoffFile.adding([make(8), make(9)], to: (1...7).map(make)).map(\.name), (1...8).map { "f\($0).md" }, "fills only the room left, no duplicates")
+    let images: [[String: Any]] = (0..<5).map { ["id": "i\($0)", "data": "AAAA"] }
+    XCTAssertEqual(FleetHandoffFile.addingImages([["id": "new", "data": "BBBB"]], to: images).count, 5)
+  }
 }

@@ -370,7 +370,7 @@ struct FleetReplyBox: View {
               let existing = fleet.pendingReplyImages[item.key] ?? []
               let picked = WorkspaceImageAttachment.pickImages(limit: max(1, 4 - existing.count))
               if !picked.isEmpty {
-                fleet.pendingReplyImages[item.key] = Array((existing + picked.map(\.fleetPayload)).prefix(4))
+                fleet.pendingReplyImages[item.key] = FleetHandoffFile.addingImages(picked.map(\.fleetPayload), to: existing)
               }
             }
             if isThread {
@@ -378,19 +378,19 @@ struct FleetReplyBox: View {
                 let existing = fleet.pendingReplyFiles[item.key] ?? []
                 let picked = FleetHandoffFile.pick(limit: max(1, FleetHandoffFile.maxFiles - existing.count))
                 if !picked.files.isEmpty {
-                  let merged = existing + picked.files.filter { file in !existing.contains(file) }
-                  fleet.pendingReplyFiles[item.key] = Array(merged.prefix(FleetHandoffFile.maxFiles))
+                  fleet.pendingReplyFiles[item.key] = FleetHandoffFile.adding(picked.files, to: existing)
                 }
                 if !picked.problems.isEmpty {
                   fleet.noteReply("Not attached: " + picked.problems.joined(separator: "; "), isError: true, for: item)
                 }
               }
+              .disabled(attachedFiles.count >= FleetHandoffFile.maxFiles)
             }
             Button("Paste Image from Clipboard", systemImage: "doc.on.clipboard") {
               let existing = fleet.pendingReplyImages[item.key] ?? []
               let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, 4 - existing.count))
               if !pasted.isEmpty {
-                fleet.pendingReplyImages[item.key] = Array((existing + pasted.map(\.fleetPayload)).prefix(4))
+                fleet.pendingReplyImages[item.key] = FleetHandoffFile.addingImages(pasted.map(\.fleetPayload), to: existing)
               }
             }
           } label: {
