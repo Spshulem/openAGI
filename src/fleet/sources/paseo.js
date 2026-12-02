@@ -693,7 +693,26 @@ export function createPaseoSource({ factory } = {}) {
           value: [...unknownHostIds].map((hid) => `paseo:${hid}.`),
           enumerable: false
         });
+        // Which hosts, as Paseo names them, for the freshness banner.
+        Object.defineProperty(out, "offlineHosts", {
+          value: [...unknownHostIds].map((hid) => {
+            const host = (directory.hosts ?? []).find((h) => h?.serverId === hid) ?? null;
+            const label = host?.label ?? host?.name ?? host?.displayName ?? null;
+            return { serverId: hid, label: typeof label === "string" && label.trim() ? label.trim().slice(0, 60) : null, status: typeof host?.status === "string" ? host.status : null };
+          }),
+          enumerable: false
+        });
       }
+      // The other hosts this scan did read (the local daemon is the Paseo
+      // source itself), so each keeps its own last good check.
+      Object.defineProperty(out, "readHosts", {
+        value: ids.filter((hid) => hid !== directory.self?.serverId && !unknownHostIds.has(hid)).map((hid) => {
+          const host = (directory.hosts ?? []).find((h) => h?.serverId === hid) ?? null;
+          const label = host?.label ?? host?.name ?? host?.displayName ?? null;
+          return { serverId: hid, label: typeof label === "string" && label.trim() ? label.trim().slice(0, 60) : null };
+        }),
+        enumerable: false
+      });
       return out;
     }, factory);
   };

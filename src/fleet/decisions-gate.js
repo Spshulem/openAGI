@@ -63,8 +63,18 @@ export async function callDecisionsEndpoint({
   url = DEFAULT_DECISIONS_URL,
   model = DEFAULT_DECISIONS_MODEL,
   timeoutMs = DEFAULT_DECISIONS_TIMEOUT_MS,
-  fetchImpl = globalThis.fetch
+  fetchImpl = globalThis.fetch,
+  meter = null
 } = {}) {
+  const result = await callDecisionsEndpointOnce({ input, questions, apiKey, url, model, timeoutMs, fetchImpl });
+  // Only a request that went out is spend; a missing key or an empty batch is not.
+  if (typeof meter === "function" && Array.isArray(questions) && questions.length && result.error !== "decisions endpoint not configured") {
+    try { meter({ calls: 1, items: questions.length, inputTokens: result.inputTokens ?? 0, model: result.model ?? model, ok: result.ok }); } catch { /* metering never fails a call */ }
+  }
+  return result;
+}
+
+async function callDecisionsEndpointOnce({ input, questions, apiKey, url, model, timeoutMs, fetchImpl }) {
   const cleanKey = typeof apiKey === "string" ? apiKey.trim() : "";
   const validUrl = validateDecisionsUrl(url);
   if (!cleanKey || !validUrl || typeof fetchImpl !== "function") {
@@ -125,7 +135,8 @@ export function createDecisionsKeepAliveGate({
   config = {},
   env = {},
   fetchImpl = globalThis.fetch,
-  now = Date.now
+  now = Date.now,
+  meter = null
 } = {}) {
   const settings = config?.decisions ?? {};
   const apiKey = String(settings.apiKey ?? env?.OPENAI_API_KEY ?? "").trim();
@@ -149,7 +160,11 @@ export function createDecisionsKeepAliveGate({
     }
   }
 
-  function keyFor({ thread, decision, pr, classified }) {
+  // keyPr: the PR read the cache is keyed on. For a PR this scan could not
+  // read, the caller passes its last good read, so a GitHub pause is not a
+  // change in evidence and does not cost a call.
+  function keyFor({ thread, decision, pr: readPr, keyPr, classified }) {
+    const pr = keyPr ?? readPr;
     return cacheDigest([
       thread?.key ?? "",
       thread?.lastActivityAt ?? "",
@@ -175,15 +190,20 @@ export function createDecisionsKeepAliveGate({
     const verdicts = new Map();
     const uncached = [];
 
+    let cachedHits = 0;
     for (const entry of entries) {
       const cKey = keyFor(entry);
       const hit = cache.get(cKey);
       const ttlMs = config?.judge?.enabled && entry?.decision?.requiresJudge ? 10 * 60_000 : CACHE_TTL_MS;
       if (hit && started - hit.at < ttlMs) {
         verdicts.set(entry.thread.key, { ...hit.verdict, cached: true });
+        cachedHits += 1;
       } else {
         uncached.push({ ...entry, cKey });
       }
+    }
+    if (cachedHits && typeof meter === "function") {
+      try { meter({ skipped: "cached", skippedItems: cachedHits }); } catch { /* never fails a scan */ }
     }
 
     for (let offset = 0; offset < uncached.length; offset += DECISIONS_BATCH_MAX) {
@@ -237,7 +257,8 @@ export function createDecisionsKeepAliveGate({
         url,
         model,
         timeoutMs,
-        fetchImpl
+        fetchImpl,
+        meter: typeof meter === "function" ? (r) => meter({ ...r, items: slice.length }) : null
       });
 
       if (!res.ok) {
@@ -302,7 +323,8 @@ export async function matchGoalWithDecisions({
   url = DEFAULT_DECISIONS_URL,
   model = DEFAULT_DECISIONS_MODEL,
   timeoutMs = DEFAULT_DECISIONS_TIMEOUT_MS,
-  fetchImpl = globalThis.fetch
+  fetchImpl = globalThis.fetch,
+  meter = null
 } = {}) {
   if (!Array.isArray(candidates) || candidates.length === 0) {
     return { ok: false, scores: new Map() };
@@ -337,7 +359,8 @@ export async function matchGoalWithDecisions({
     url,
     model,
     timeoutMs,
-    fetchImpl
+    fetchImpl,
+    meter
   });
   if (!res.ok) return { ok: false, error: res.error, scores: new Map() };
 
@@ -355,7 +378,8 @@ export async function evaluateQuestionsRelevanceWithDecisions({
   url = DEFAULT_DECISIONS_URL,
   model = DEFAULT_DECISIONS_MODEL,
   timeoutMs = DEFAULT_DECISIONS_TIMEOUT_MS,
-  fetchImpl = globalThis.fetch
+  fetchImpl = globalThis.fetch,
+  meter = null
 } = {}) {
   if (!Array.isArray(items) || items.length === 0) {
     return { ok: false, scores: new Map() };
@@ -400,7 +424,8 @@ export async function evaluateQuestionsRelevanceWithDecisions({
     url,
     model,
     timeoutMs,
-    fetchImpl
+    fetchImpl,
+    meter
   });
   if (!res.ok) return { ok: false, error: res.error, scores: new Map() };
 

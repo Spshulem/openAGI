@@ -1320,7 +1320,8 @@ export class ActiveWorkManager {
     const env = this.deps?.env ?? process.env ?? {};
     const apiKey = String(settings.apiKey ?? env.OPENAI_API_KEY ?? "").trim();
     const fetchImpl = this.deps?.decisionsFetch ?? this.deps?.fetchImpl ?? globalThis.fetch;
-    if (settings.enabled !== false && apiKey) {
+    // OpenAGI's model budget is spent: no Decisions request (as with it off).
+    if (settings.enabled !== false && apiKey && !this.supervisor?.modelBudgetPause?.()) {
       const res = await callDecisionsEndpoint({
         input: {
           goal: item.goal,
@@ -1342,7 +1343,9 @@ export class ActiveWorkManager {
         url: settings.url ?? env.OPENAGI_DECISIONS_URL ?? DEFAULT_DECISIONS_URL,
         model: settings.model ?? env.OPENAGI_DECISIONS_MODEL ?? DEFAULT_DECISIONS_MODEL,
         timeoutMs: Number(settings.timeoutMs) || DEFAULT_DECISIONS_TIMEOUT_MS,
-        fetchImpl
+        fetchImpl,
+        // The Supervisor's usage meter, when it runs under one.
+        meter: typeof this.supervisor?.usage?.model === "function" ? (record) => this.supervisor.usage.model("decisions:active-work", record) : null
       });
       if (res.ok) pAccomplished = res.probabilities.get("goal_accomplished") ?? 0;
     }
@@ -2034,7 +2037,8 @@ export class ActiveWorkManager {
     const model = settings.model ?? env.OPENAGI_DECISIONS_MODEL ?? DEFAULT_DECISIONS_MODEL;
     const timeoutMs = Number(settings.timeoutMs) > 0 ? Number(settings.timeoutMs) : DEFAULT_DECISIONS_TIMEOUT_MS;
     const fetchImpl = this.deps?.decisionsFetch ?? this.deps?.fetchImpl ?? globalThis.fetch;
-    const enabled = settings.enabled !== false && Boolean(apiKey);
+    // OpenAGI's model budget is spent: the shortlist waits (as with Decisions off).
+    const enabled = settings.enabled !== false && Boolean(apiKey) && !this.supervisor?.modelBudgetPause?.();
 
     if (!enabled) {
       return { used: false, reason: "decisions_unavailable", verdicts: new Map(), inputTokens: 0 };
@@ -2080,7 +2084,9 @@ export class ActiveWorkManager {
       url,
       model,
       timeoutMs,
-      fetchImpl
+      fetchImpl,
+      // The Supervisor's usage meter, when it runs under one.
+      meter: typeof this.supervisor?.usage?.model === "function" ? (record) => this.supervisor.usage.model("decisions:active-work", record) : null
     });
 
     if (!res.ok) {
