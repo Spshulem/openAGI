@@ -609,14 +609,49 @@ async function unmetRequiredContexts(run, ghBin, repo, headSha, required) {
 }
 
 // Classic branch protection settings --admin would otherwise skip.
+// enforce_admins only prevents waiving a required review when classic branch
+// protection itself requires reviews; when required_pull_request_reviews is
+// null (review requirements live in a GitHub ruleset with its own bypass
+// actors), classic enforce_admins only enforces deletion/force-push settings
+// and does not block waiving the ruleset's review requirement.
 function classicProtectionBlockers(protection) {
   const blockers = [];
-  if (protection?.enforce_admins?.enabled === true) {
+  if (protection?.enforce_admins?.enabled === true && Boolean(protection?.required_pull_request_reviews)) {
     blockers.push("branch protection applies to administrators too (enforce_admins), so GitHub does not allow an admin bypass here");
   }
   if (protection?.lock_branch?.enabled === true) blockers.push("the base branch is locked (lock_branch)");
   if (protection?.restrictions) blockers.push("pushes to the base branch are restricted to specific people, teams, or apps (restrictions)");
   return blockers;
+}
+
+async function checkPullRequestRulesetBypass(run, ghBin, parsed, rulesData) {
+  const blockers = [];
+  const seen = new Set();
+  for (const rule of Array.isArray(rulesData) ? rulesData : []) {
+    if (rule?.type !== "pull_request") continue;
+    const params = rule?.parameters ?? {};
+    const requiresReviews = Number(params.required_approving_review_count ?? 0) > 0
+      || (Array.isArray(params.required_reviewers) && params.required_reviewers.length > 0);
+    const rulesetId = Number(rule?.ruleset_id);
+    if (!requiresReviews || !Number.isInteger(rulesetId) || rulesetId <= 0 || seen.has(rulesetId)) continue;
+    seen.add(rulesetId);
+    const sourceType = String(rule?.ruleset_source_type ?? "Repository");
+    const endpoint = sourceType === "Organization" && typeof rule?.ruleset_source === "string" && rule.ruleset_source.trim()
+      ? `orgs/${encodeURIComponent(rule.ruleset_source.trim())}/rulesets/${rulesetId}`
+      : `repos/${parsed.repo}/rulesets/${rulesetId}`;
+    const res = await ghApiJson(run, ghBin, endpoint);
+    if (!res.ok) {
+      if (sourceType === "Organization" && /\b(?:403|404)\b|not found|forbidden|resource not accessible/i.test(String(res.message ?? ""))) continue;
+      return { ok: false, message: res.message };
+    }
+    const actors = Array.isArray(res.data?.bypass_actors) ? res.data.bypass_actors : [];
+    const hasBypass = actors.some((a) => a && ["always", "pull_request"].includes(String(a.bypass_mode ?? "").toLowerCase()));
+    if (!hasBypass) {
+      const label = typeof res.data?.name === "string" && res.data.name.trim() ? `"${res.data.name.trim()}"` : `#${rulesetId}`;
+      blockers.push(`ruleset ${label} has no bypass actors, so GitHub does not allow an admin bypass here`);
+    }
+  }
+  return { ok: true, blockers };
 }
 
 function rulesetBlockers(rules) {
@@ -836,13 +871,15 @@ async function adminMergePreflight({ prRef, expectedHeadSha, config, ghBin, run 
   const rules = await ghApiAllPages(run, ghBin, `repos/${parsed.repo}/rules/branches/${encodeURIComponent(base)}`);
   if (!rules.ok) return halt("rules_unreadable", ref, `Could not read the rules on ${base}, so Admin Merge cannot confirm only the required review would be waived. GitHub said: ${rules.message}`);
   const ruleset = rulesetBlockers(rules.data);
+  const rulesetBypass = await checkPullRequestRulesetBypass(run, ghBin, parsed, rules.data);
+  if (!rulesetBypass.ok) return halt("rules_unreadable", ref, `Could not read the pull-request ruleset on ${base}, so Admin Merge cannot confirm an admin bypass is allowed. GitHub said: ${rulesetBypass.message}`);
 
   const protection = await ghApiJson(run, ghBin, `repos/${parsed.repo}/branches/${encodeURIComponent(base)}/protection`);
   if (!protection.ok && !protection.notProtected) {
     return halt("protection_unreadable", ref, `Could not read branch protection on ${base}, so Admin Merge cannot confirm only the required review would be waived. GitHub said: ${protection.message}`);
   }
   const classic = protection.ok ? protection.data : null;
-  const blockers = [...ruleset.blockers, ...classicProtectionBlockers(classic)];
+  const blockers = [...ruleset.blockers, ...rulesetBypass.blockers, ...classicProtectionBlockers(classic)];
   if (classic) {
     const extra = await classicGraphqlSettings(run, ghBin, parsed, base);
     if (!extra.ok) return halt("protection_unreadable", ref, `Could not read every branch protection setting on ${base}, so Admin Merge cannot confirm only the required review would be waived. GitHub said: ${extra.message}`);

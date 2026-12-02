@@ -1,4 +1,5 @@
 import SwiftUI
+import SupervisorChannelsKit
 
 // mobile/FEATURES.md's destinations, five so none fold into More;
 // Settings opens from Today's toolbar. The Inbox badge — "the one number
@@ -8,6 +9,8 @@ struct RootTabView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var model: AppModel
     @AppStorage("workspace.chatPaneOpen") private var chatPaneOpen = false
+    // A verified-outcome alert's catch-up, once loaded.
+    @State private var catchUpSheet: SupervisorCatchUp?
     let onRevoked: () -> Void
     // A pairing link that arrived while this phone was already paired. It
     // used to be dropped silently: the app stayed on the old daemon, the new
@@ -107,6 +110,8 @@ struct RootTabView: View {
                 // refreshes the open chats again.
                 if runsBackgroundServices { model.startEventStream() }
                 model.conversations.resumeOpenChats()
+                SupervisorActionCenter.shared.drain()
+                if runsBackgroundServices { WatchBridge.shared.scheduleSnapshot() }
                 Task { await model.refreshData() }
             case .background:
                 model.conversations.enterBackground()
@@ -116,6 +121,37 @@ struct RootTabView: View {
             }
         }
         .task { if runsBackgroundServices { await PushRegistrar.shared.start() } }
+        // Confirmed actions (here, from notifications, from the Watch) go out
+        // with this pairing's client; the Watch link starts with the app.
+        .task {
+            // Released when the owner disconnects or leaves this pairing
+            // (AppModel.revoke / detach).
+            SupervisorActionCenter.shared.use(model.client)
+            SupervisorActionCenter.shared.start()
+            // Also in the app-to-hub smoke (--ui-hub), so the paired Watch
+            // simulator reaches the QA hub through this phone.
+            if runsBackgroundServices || ProcessInfo.processInfo.arguments.contains("--ui-hub") { WatchBridge.shared.start() }
+        }
+        .sheet(isPresented: Binding(
+            get: { PushRouter.shared.pendingNotificationAction != nil },
+            set: { if !$0 { PushRouter.shared.pendingNotificationAction = nil } }
+        )) {
+            if let pending = PushRouter.shared.pendingNotificationAction {
+                SupervisorActionConfirmSheet(pending: pending) { PushRouter.shared.pendingNotificationAction = nil }
+                    .environment(model)
+            }
+        }
+        .onChange(of: PushRouter.shared.wantsCatchUp, initial: true) { _, wants in
+            guard wants else { return }
+            PushRouter.shared.wantsCatchUp = false
+            Task { catchUpSheet = try? await model.client.fleetCatchUp() }
+        }
+        .sheet(item: $catchUpSheet) { catchUp in
+            SupervisorCatchUpView(catchUp: catchUp) {
+                catchUpSheet = nil
+                Task { try? await model.client.fleetCatchUpSeen(catchUp.seenToken) }
+            }
+        }
         .onChange(of: PushRouter.shared.wantsSupervisor, initial: true) { _, wants in
             guard wants else { return }
             if let qid = PushRouter.shared.pendingQuestionID {

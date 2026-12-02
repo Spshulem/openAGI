@@ -1,4 +1,5 @@
 import SwiftUI
+import SupervisorChannelsKit
 
 // Needs You asks that carry several independent questions (card.questionItems,
 // src/fleet/decision-items.js). Each question is shown on its own: compactly
@@ -404,6 +405,8 @@ final class QuestionWalkthroughModel {
             let result = try await sender(payload.answers, payload.skip)
             apply(result, sent: payload)
             return result
+        } catch let refusal as FleetCardActRefusal {
+            note = .init(text: SupervisorFormat.refusalNote(refusal, op: "answer_items").text + " Your answers are kept on this phone.", isAlert: true)
         } catch let error as DaemonError {
             let failure = SupervisorFormat.failureNote(error)
             note = .init(text: failure.text + " Your answers are kept on this phone.", isAlert: failure.isAlert)
@@ -747,7 +750,8 @@ struct QuestionWalkthroughSheet: View {
         let client = appModel.client
         let cardID = model.cardID
         return { answers, skip in
-            try await client.fleetAnswerCardItems(id: cardID, answers: answers, skip: skip)
+            try await client.fleetAnswerCardItems(id: cardID, answers: answers, skip: skip,
+                                                  idempotencyKey: SupervisorDeviceAction.newID(prefix: "ios"))
         }
     }
 

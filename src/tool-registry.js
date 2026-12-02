@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { toolSignal } from "./message-turns.js";
 import { createId, nowIso } from "./utils.js";
 import { resolveDataDir } from "./data-dir.js";
+import { explainEmptyMcpLookup, oauthLoginNote } from "./mcp-diagnosis.js";
 import { describeSchedule, parseScheduleDays, scheduledPromptSpec, sameScheduledPrompt } from "./scheduled-prompt.js";
 import {
   intentCovers,
@@ -11,7 +12,7 @@ import {
   spokenRequestNamesTarget
 } from "./owner-authority.js";
 import { evaluateOwnerIntentClarityWithDecisions } from "./fleet/decisions-gate.js";
-import { OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, ownerAuthorsProcedure } from "./owner-guidance.js";
+import { OWNER_POLICY_CORRECTION_RE, OWNER_RULE_TAG, SUPERVISOR_SKILL_PREFIX, extractUnquotedProposalTail, isExplicitOwnerAssent, ownerAuthorsProcedure, stripQuotedProposalText } from "./owner-guidance.js";
 import { argsDigest } from "./pending-actions.js";
 import { applySessionReasoningEffort, describeSessionReasoningEffort, normalizeReasoningEffort } from "./session-reasoning-effort.js";
 
@@ -1212,20 +1213,38 @@ export function registerCoreTools(registry, runtime) {
     },
     handler: async (args) => {
       const all = runtime.mcp?.listTools?.() ?? [];
-      const serverFilter = typeof args?.server === "string" ? args.server.trim().toLowerCase() : "";
-      const toolFilter = typeof args?.tool === "string" ? args.tool.trim().toLowerCase() : "";
+      const serverArg = typeof args?.server === "string" ? args.server.trim() : "";
+      const toolArg = typeof args?.tool === "string" ? args.tool.trim() : "";
+      // "Rize" finds "rize"; "buildbetter_staging" finds "buildbetter staging".
+      const serverFilter = (runtime.mcp?.resolveServerName?.(serverArg) ?? serverArg).toLowerCase();
+      const toolFilter = toolArg.toLowerCase();
       const queryFilter = typeof args?.query === "string" ? args.query.trim().toLowerCase() : "";
       const matched = all.filter((item) => {
         if (serverFilter && String(item?.server ?? "").toLowerCase() !== serverFilter) return false;
-        if (toolFilter && String(item?.name ?? "").toLowerCase() !== toolFilter) return false;
+        // The model sees MCP tools as functions named mcp_<server>_<tool>;
+        // either spelling is an exact lookup.
+        if (toolFilter && String(item?.name ?? "").toLowerCase() !== toolFilter
+          && String(item?.registeredName ?? "").toLowerCase() !== toolFilter) return false;
         if (queryFilter) {
           const hay = `${item?.server ?? ""} ${item?.name ?? ""} ${item?.description ?? ""}`.toLowerCase();
           if (!hay.includes(queryFilter)) return false;
         }
         return true;
       });
+      // An empty answer says why: where this runtime is, and what state the
+      // named server is in here. Without it the agent can only guess, and its
+      // guess was "authorize again".
+      const diagnosis = matched.length === 0 && (serverArg || toolArg)
+        ? explainEmptyMcpLookup({
+          query: serverArg || null,
+          tool: toolArg || null,
+          status: serverArg ? runtime.mcp?.describeServer?.(serverArg) ?? { name: serverArg, registered: false } : null,
+          servers: runtime.mcp?.listServers?.() ?? [],
+          host: runtime.mcp?.hostContext?.() ?? null
+        })
+        : null;
       if (toolFilter) {
-        return { count: matched.length, totalCount: all.length, items: matched };
+        return { count: matched.length, totalCount: all.length, items: matched, ...(diagnosis ? { diagnosis } : {}) };
       }
       const items = matched.slice(0, 80).map((item) => {
         const desc = String(item?.description ?? "").replace(/\s+/g, " ").trim();
@@ -1246,7 +1265,8 @@ export function registerCoreTools(registry, runtime) {
         totalCount: all.length,
         compact: true,
         hint: "Compact summary view. Pass { server, tool } to inspect a tool's full schema and instructions, or invoke with run_mcp_tool.",
-        items
+        items,
+        ...(diagnosis ? { diagnosis } : {})
       };
     }
   });
@@ -1332,9 +1352,21 @@ export function registerCoreTools(registry, runtime) {
     },
     handler: async (args) => {
       if (!runtime.mcp?.connect) throw new Error("MCP registry not available.");
+      const status = runtime.mcp.describeServer?.(args.name) ?? null;
+      if (status && !status.registered) {
+        return { name: args.name, status: "not_registered", ...explainEmptyMcpLookup({ query: args.name, status, servers: runtime.mcp.listServers?.() ?? [], host: runtime.mcp.hostContext?.() ?? null }) };
+      }
+      const name = status?.name ?? args.name;
       // Fire and forget — OAuth can take minutes.
-      runtime.mcp.connect(args.name).catch(() => { /* surfaced via SSE */ });
-      return { name: args.name, status: "connecting", note: "If this server uses OAuth, an auth URL will appear in the dashboard's MCP tab." };
+      runtime.mcp.connect(name).catch(() => { /* surfaced via SSE */ });
+      const needsLogin = status?.auth === "oauth" && status.authenticated === false;
+      return {
+        name,
+        status: "connecting",
+        note: needsLogin
+          ? oauthLoginNote(runtime.mcp.hostContext?.() ?? null)
+          : "Reconnecting with the saved login if there is one. Check list_mcp_tools afterward."
+      };
     }
   });
 
@@ -2290,7 +2322,7 @@ export function registerCoreTools(registry, runtime) {
         name: server.name,
         transport: server.transport,
         note: entry.register.auth === "oauth"
-          ? "OAuth handshake initiated — user should complete it in the dashboard's MCP tab."
+          ? `OAuth handshake initiated. ${oauthLoginNote(runtime.mcp.hostContext?.() ?? null)}`
           : "Registered. Use list_mcp_tools to see what's available."
       };
     }
@@ -2383,8 +2415,10 @@ function retireGoalContinuations(tasks, link) {
 
 // A standing rule needs the owner's own turn. When that turn also carried
 // text someone else wrote (memory hits, a read transcript), the owner's own
-// words must say it is a rule, so injected text cannot plant one.
-const RULE_WORDS = /\b(?:rule|from now on|going forward|always|never|remember|stop|no longer|don'?t|do not|instead)\b/i;
+// typed message must state a rule/policy correction, or explicitly assent
+// ("yes") to a standing-rule proposal made by the Supervisor in that same chat.
+const RULE_WORDS = /\b(?:rule|from now on|going forward|always|never|remember|stop|no longer|don['’]?t|do not|instead|merge\s+policy)\b/i;
+const SUPERVISOR_RULE_PROPOSAL_RE = /\b(?:should\s+i|shall\s+i|may\s+i|want\s+me\s+to|would\s+you\s+like\s+(?:me\s+)?to)\s+(?:save|remember|update|correct|change|record)\s+(?:that|this|it)?\s*(?:as\s+a\s+)?(?:standing\s+)?rules?\b/i;
 function requireProcedureAuthor(slug, context) {
   if (String(slug).startsWith(SUPERVISOR_SKILL_PREFIX) && !ownerAuthorsProcedure(context, isOwnerPrincipal(context?.__owner))) {
     throw new Error("Only the owner's own instruction can write a Supervisor procedure (supervisor-* skill).");
@@ -2396,8 +2430,18 @@ function withoutRuleTag(tags) {
 }
 function ownerStatesRule(context) {
   if (!isOwnerPrincipal(context?.__owner)) return false;
-  if (context?.__turn?.untrusted !== true) return true;
-  return RULE_WORDS.test(String(context.__turn.intent ?? ""));
+  const turn = context?.__turn;
+  if (turn?.untrusted !== true) return true;
+  const intent = String(turn.intent ?? "");
+  const unquotedIntent = stripQuotedProposalText(intent);
+  if (RULE_WORDS.test(unquotedIntent) || OWNER_POLICY_CORRECTION_RE.test(unquotedIntent)) return true;
+  const prev = typeof turn.previousAssistantText === "string" ? turn.previousAssistantText : "";
+  const proposalTail = extractUnquotedProposalTail(prev);
+  return Boolean(
+    proposalTail
+    && SUPERVISOR_RULE_PROPOSAL_RE.test(proposalTail)
+    && isExplicitOwnerAssent(intent, proposalTail)
+  );
 }
 
 // Schedules hold the owner's routines, prompts and recipients. Only the
