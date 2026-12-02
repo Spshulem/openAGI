@@ -482,6 +482,8 @@ enum SupervisorFormat {
             return Note(text: message ?? "Archived coding chat in Paseo.", isAlert: false)
         case "unarchived_session":
             return Note(text: message ?? "Restored coding chat in Paseo.", isAlert: false)
+        case "snoozed":
+            return Note(text: message ?? "Snoozed. It comes back later.", isAlert: false)
         case "deferred", "dismissed":
             return Note(text: message ?? "Dismissed notification.", isAlert: false)
         case "updated", "preference_saved", "reverted":
@@ -550,5 +552,40 @@ enum SupervisorFormat {
     private static func capitalizedFirst(_ text: String) -> String {
         guard let first = text.first else { return text }
         return first.uppercased() + text.dropFirst()
+    }
+}
+
+/// The two ways to put a decision card away. Later snoozes it and the hub
+/// brings it back; it never asks first. Dismiss closes it for good and is
+/// always confirmed. A "defer" never carries value "dismiss" from this app.
+enum CardFollowUp {
+    static let later = SupervisorCardAction(op: "defer", label: "Later")
+    static let dismiss = SupervisorCardAction(op: "dismiss", label: "Dismiss", value: "dismiss", destructive: true)
+
+    static func isDismiss(_ action: SupervisorCardAction) -> Bool {
+        action.op.lowercased() == "dismiss"
+    }
+
+    static func isLater(_ action: SupervisorCardAction) -> Bool {
+        action.op.lowercased() == "defer"
+    }
+
+    /// Completions and "open chat" cards are notices, not decisions: clearing
+    /// one loses nothing, so their Done is not confirmed.
+    static func isNotice(_ card: SupervisorCard) -> Bool {
+        card.kind == "completed" || card.primaryAction?.op == "open_chat"
+    }
+
+    /// A preference prompt ("Ping less often?") is put away with its own
+    /// secondary action ("Keep current", value keep:<id>), which the hub
+    /// records. A generic dismiss is a no-op there and the card comes back.
+    static func isPreference(_ card: SupervisorCard) -> Bool {
+        card.kind == "preference" || card.id.hasPrefix("pref:")
+    }
+
+    /// The preference card's own "keep" action. Without one, a defer with no
+    /// value lets the hub derive keep:<id>.
+    static func keep(for card: SupervisorCard) -> SupervisorCardAction {
+        card.secondaryAction ?? SupervisorCardAction(op: "defer", label: "Keep current")
     }
 }

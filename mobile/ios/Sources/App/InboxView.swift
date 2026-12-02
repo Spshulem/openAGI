@@ -15,7 +15,7 @@ struct InboxView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section { AgentConnectionRow() }
+                if !model.isSynced { Section { AgentConnectionRow() } }
                 if let actionBanner {
                     Section {
                         Text(actionBanner)

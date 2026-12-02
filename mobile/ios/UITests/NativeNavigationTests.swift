@@ -296,11 +296,13 @@ final class NativeNavigationTests: XCTestCase {
         }
         XCTAssertTrue(readConversation.exists && readConversation.isHittable)
         readConversation.tap()
-        XCTAssertTrue(app.navigationBars["Conversation"].waitForExistence(timeout: 5))
+        // One title: the workspace (it was "Conversation" over a repeated name).
+        XCTAssertTrue(app.navigationBars["Demo workspace"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["To agent"].waitForExistence(timeout: 5), "The reply field says it goes to the agent")
         XCTAssertTrue(app.staticTexts["Show the earlier synthetic request."].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["Here is the earlier synthetic explanation."].exists)
         capture("native-thread-conversation", app: app)
-        back(app, from: "Conversation", to: "Thread")
+        back(app, from: "Demo workspace", to: "Thread")
         XCTAssertTrue(question.exists, "Reading conversation history must retain the decision")
         let yes = app.buttons["yes"].firstMatch
         for _ in 0..<6 {
@@ -348,9 +350,20 @@ final class NativeNavigationTests: XCTestCase {
 
         deck.swipeLeft()
         XCTAssertTrue(position(2).waitForExistence(timeout: 5), "Swiping left must show the next card")
+        XCTAssertFalse(app.navigationBars["Thread"].exists, "A swipe must not also open the thread")
         capture("deck-swiped-left", app: app)
         deck.swipeRight()
         XCTAssertTrue(position(1).waitForExistence(timeout: 5), "Swiping right must show the previous card")
+
+        // A swipe that starts inside the card's scrolling body (it holds more
+        // than three lines) must move the card too, not just scroll the text.
+        let body = deck.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.55))
+        body.press(forDuration: 0.05, thenDragTo: deck.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.55)))
+        XCTAssertTrue(position(2).waitForExistence(timeout: 5), "A swipe on the card body must show the next card")
+        XCTAssertFalse(app.navigationBars["Thread"].exists, "A swipe on the body must not also open the thread")
+        deck.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.55))
+            .press(forDuration: 0.05, thenDragTo: deck.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.55)))
+        XCTAssertTrue(position(1).waitForExistence(timeout: 5), "A swipe right on the card body must show the previous card")
 
         let next = app.buttons["Next decision"].firstMatch
         let previous = app.buttons["Previous decision"].firstMatch
@@ -361,7 +374,29 @@ final class NativeNavigationTests: XCTestCase {
         previous.tap()
         XCTAssertTrue(position(1).waitForExistence(timeout: 5), "Previous must show the previous card")
 
-        tap(app, "supervisor-collapse-deck")
+        // Hide, Later and Dismiss live in one More menu (44 pt); Dismiss asks first.
+        tap(app, "supervisor-card-more")
+        XCTAssertTrue(app.buttons["Later"].waitForExistence(timeout: 5), "More offers Later")
+        let dismiss = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Dismiss")).firstMatch
+        XCTAssertTrue(dismiss.exists, "More offers Dismiss")
+        dismiss.tap()
+        XCTAssertTrue(app.staticTexts["Dismiss this decision?"].waitForExistence(timeout: 5), "Dismiss is confirmed first")
+        capture("deck-dismiss-confirmation", app: app)
+        // As a popover (Duo, iPad) the confirmation has no Cancel button:
+        // tapping outside it cancels. Elsewhere it is an action sheet.
+        let cancel = app.buttons["Cancel"].firstMatch
+        if cancel.exists {
+            cancel.tap()
+        } else {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.04, dy: 0.06)).tap()
+        }
+        XCTAssertFalse(app.staticTexts["Dismiss this decision?"].waitForExistence(timeout: 2), "Cancelling closes the confirmation")
+        XCTAssertTrue(position(1).waitForExistence(timeout: 5), "Cancel keeps the card")
+
+        tap(app, "supervisor-card-more")
+        let hide = app.buttons["supervisor-collapse-deck"].firstMatch
+        XCTAssertTrue(hide.waitForExistence(timeout: 5), "More offers Hide cards")
+        hide.tap()
         XCTAssertTrue(element(app, "supervisor-collapsed-deck-bar").waitForExistence(timeout: 5),
                       "Hide must collapse the deck")
     }
@@ -373,7 +408,11 @@ final class NativeNavigationTests: XCTestCase {
         tap(app, "conversation-supervisor")
         XCTAssertTrue(app.navigationBars["Supervisor chat"].waitForExistence(timeout: 10))
 
-        tap(app, "supervisor-board-button")
+        // Board lives in the Supervisor's More menu.
+        tap(app, "supervisor-options-menu")
+        let board = app.buttons["supervisor-board-button"].firstMatch
+        XCTAssertTrue(board.waitForExistence(timeout: 5))
+        board.tap()
         XCTAssertTrue(app.navigationBars["Supervisor Board"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5))
 
@@ -744,7 +783,11 @@ final class NativeNavigationTests: XCTestCase {
         let app = launch()
         tab(app, "Chat")
         XCTAssertTrue(app.staticTexts["Earlier synthetic answer"].waitForExistence(timeout: 10))
-        tap(app, "chat-model")
+        // Model lives in the conversation's More menu.
+        tap(app, "chat-options")
+        let modelItem = app.buttons["chat-model"].firstMatch
+        XCTAssertTrue(modelItem.waitForExistence(timeout: 5))
+        modelItem.tap()
         XCTAssertTrue(app.navigationBars["Model"].waitForExistence(timeout: 5))
         app.buttons["Done"].tap()
         XCTAssertTrue(app.navigationBars["Chat"].waitForExistence(timeout: 5))
