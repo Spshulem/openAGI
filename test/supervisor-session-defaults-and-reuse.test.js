@@ -6,8 +6,12 @@ import {
   startPaseoSession
 } from "../src/fleet/coordinator.js";
 import { enforceCreatedPaseoSessionSettings } from "../src/fleet/paseo-settings.js";
+import { resolveModelThinkingOptionId } from "../src/fleet/paseo-delivery.js";
 import { applyPreferencePatch, defaultPreferences, normalizePreferences } from "../src/fleet/preferences.js";
 import { dispatchManagerGoal, isBareHomeOrTempDir } from "../src/fleet/themes.js";
+import { registerFleetTools } from "../src/fleet/tools.js";
+import { ToolRegistry } from "../src/tool-registry.js";
+import { ownerPrincipal } from "../src/owner-authority.js";
 
 test("defaultEffort defaults to high, persists in preferences, and resolves complex prompts and owner rules cleanly", async () => {
   const base = defaultPreferences();
@@ -285,5 +289,137 @@ test("isBareHomeOrTempDir detects bare home/tmp directories and dispatchManagerG
   await assert.rejects(
     () => dispatchManagerGoal(supBare, { project: "strictly", goal: "Build brand new billing dashboard", mode: "force_new" }),
     /Refusing to start a new "strictly" session in bare directory "\/home\/dev"/
+  );
+});
+
+test("Codex PR #443 fixes: archived Active Work recall stays excluded, missing readback is unverified, fleet_dispatch_goal propagates blocked_waiting_session, and failover maps effort aliases", async () => {
+  // 1. Archived thread (archived: true with agentStatus: 'idle') must NOT be recalled via Active Work.
+  const archivedThread = {
+    key: "paseo:srv_1.ag_arch",
+    kind: "paseo",
+    title: "Strictly Metrics TLS cert #410",
+    workspace: "strictly",
+    cwd: "/home/dev/strictly",
+    agentStatus: "idle",
+    archived: true,
+    prRefs: ["org/strictly#410"],
+    meta: { serverId: "srv_1", host: "buildbot3", paseoCwd: "/home/dev/strictly" }
+  };
+  const liveThread = {
+    key: "paseo:srv_1.ag_live",
+    kind: "paseo",
+    title: "Strictly Metrics web",
+    workspace: "strictly",
+    cwd: "/home/dev/strictly",
+    agentStatus: "idle",
+    archived: false,
+    meta: { serverId: "srv_1", host: "buildbot3", paseoCwd: "/home/dev/strictly" }
+  };
+  const supArch = {
+    config: { paseo: { enabled: false }, decisions: { enabled: false } },
+    store: { preferences: () => defaultPreferences(), recordAction: () => {} },
+    lastThreads: new Map([[archivedThread.key, archivedThread], [liveThread.key, liveThread]]),
+    knownThreads: new Map([[archivedThread.key, archivedThread], [liveThread.key, liveThread]]),
+    activeWork: {
+      state: {
+        items: [{
+          id: "aw_arch",
+          state: "active",
+          project: "strictly",
+          goal: "Fix Strictly Metrics TLS cert #410",
+          prRef: "org/strictly#410",
+          owner: { threadKey: archivedThread.key, label: "Strictly Metrics TLS cert #410" }
+        }]
+      }
+    },
+    getState: () => ({
+      snapshot: { threads: [archivedThread, liveThread] },
+      questions: [],
+      preferences: defaultPreferences()
+    })
+  };
+  const previewArch = await dispatchManagerGoal(supArch, {
+    project: "strictly",
+    goal: "Continue fixing PR #410 TLS cert warning",
+    mode: "preview"
+  });
+  assert.notEqual(previewArch.matchedSession?.key, archivedThread.key, "archived Active Work owner is excluded from routing");
+
+  // 2. Missing readback for requested modeId must NOT report verified: true and attempts setMode.
+  let setModeCalledWith = null;
+  const partialApi = {
+    agents: {
+      ref: () => ({
+        current: () => ({ id: "ag_1", thinkingOptionId: "high", effectiveThinkingOptionId: "high" }),
+        refresh: async () => ({ agent: { id: "ag_1", thinkingOptionId: "high", effectiveThinkingOptionId: "high" } }),
+        setMode: async (m) => { setModeCalledWith = m; }
+      })
+    }
+  };
+  const verifyRes = await enforceCreatedPaseoSessionSettings(
+    partialApi,
+    { id: "ag_1", current: () => ({ id: "ag_1", thinkingOptionId: "high" }) },
+    "ag_1",
+    { thinkingOptionId: "high", modeId: "bypassPermissions" },
+    { permissionMode: "bypass" }
+  );
+  assert.equal(setModeCalledWith, "bypassPermissions", "setMode is attempted even when initial snapshot omitted modeId");
+  assert.equal(verifyRes.verified, false, "unconfirmed modeId readback must not report verified: true");
+  assert.ok(verifyRes.mismatch?.some((m) => /readback unconfirmed/i.test(m)));
+
+  // 3. fleet_dispatch_goal tool wrapper propagates blocked_waiting_session without calling mode: 'force_new'.
+  const waitingThread = {
+    key: "paseo:srv_1.ag_wait_tool",
+    kind: "paseo",
+    title: "Fix Strictly Metrics TLS cert #410",
+    workspace: "strictly",
+    cwd: "/home/dev/strictly",
+    agentStatus: "waiting",
+    state: "needs-human",
+    prRefs: ["org/strictly#410"],
+    meta: { serverId: "srv_1", host: "buildbot3", paseoCwd: "/home/dev/strictly", pendingPermission: true }
+  };
+  let spawnCalls = 0;
+  const supTool = {
+    config: { paseo: { enabled: false }, decisions: { enabled: false } },
+    store: { preferences: () => defaultPreferences(), recordAction: () => {} },
+    lastThreads: new Map([[waitingThread.key, waitingThread]]),
+    knownThreads: new Map([[waitingThread.key, waitingThread]]),
+    activeWork: { state: { items: [] } },
+    startPaseoSession: async () => { spawnCalls += 1; return { key: "paseo:srv_1.clone" }; },
+    getState: () => ({
+      snapshot: { threads: [waitingThread] },
+      questions: [],
+      preferences: defaultPreferences()
+    }),
+    dispatchGoal: (opts) => dispatchManagerGoal(supTool, opts)
+  };
+  const registry = new ToolRegistry();
+  registerFleetTools(registry, supTool);
+  const toolRes = await registry.invoke(
+    "fleet_dispatch_goal",
+    { project: "strictly", goal: "Continue fixing PR #410 TLS cert warning" },
+    {
+      sessionId: "local:user:main",
+      __owner: ownerPrincipal("owner"),
+      __turn: { isSupervisorThread: true, supervisorAutoApprove: true, intent: "continue fixing PR #410 in strictly" }
+    }
+  );
+  assert.equal(toolRes.ok, true);
+  assert.equal(toolRes.result?.status, "blocked_waiting_session", "fleet_dispatch_goal propagates blocked_waiting_session");
+  assert.equal(toolRes.result?.matchedSession?.key, waitingThread.key);
+  assert.equal(spawnCalls, 0, "waiting owner is never cloned through fleet_dispatch_goal");
+
+  // 4. Failover/recovery maps inherited effort aliases to the replacement model's supported thinkingOptions.
+  const codexModel = {
+    id: "gpt-6.2-sol",
+    thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }]
+  };
+  assert.equal(resolveModelThinkingOptionId(codexModel, "max"), "xhigh", "Claude 'max' maps to Codex 'xhigh'");
+  assert.equal(resolveModelThinkingOptionId(codexModel, "medium"), "high", "downgraded 'medium' upgrades to 'high'");
+  assert.equal(
+    resolveModelThinkingOptionId({ id: "opus", thinkingOptions: [{ id: "low" }, { id: "high" }, { id: "max" }] }, "xhigh"),
+    "max",
+    "Codex 'xhigh' maps to Claude 'max'"
   );
 });

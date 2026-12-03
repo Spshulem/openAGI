@@ -329,8 +329,7 @@ export async function enforceCreatedPaseoSessionSettings(
   const needsModePatch = Boolean(
     desiredModeId
     && !needsPermControlPatch
-    && currentModeId
-    && currentModeId.toLowerCase() !== desiredModeId.toLowerCase()
+    && (!currentModeId || currentModeId.toLowerCase() !== desiredModeId.toLowerCase())
   );
 
   if (needsEffortPatch || needsPermControlPatch || needsModePatch) {
@@ -373,13 +372,25 @@ export async function enforceCreatedPaseoSessionSettings(
   const finalModeId = clean(snap?.modeId ?? snap?.currentModeId);
   const finalPerm = snap ? findPermissionFeature(snap)?.value ?? null : null;
   const mismatch = [];
-  if (desiredEffort && finalEffort && finalEffort.toLowerCase() !== desiredEffort.toLowerCase()) {
-    mismatch.push(`effort requested ${desiredEffort}, active ${finalEffort}`);
+  if (desiredEffort) {
+    if (!finalEffort) {
+      mismatch.push(`effort requested ${desiredEffort}, readback unconfirmed`);
+    } else if (finalEffort.toLowerCase() !== desiredEffort.toLowerCase()) {
+      mismatch.push(`effort requested ${desiredEffort}, active ${finalEffort}`);
+    }
   }
-  if (desiredPermChoice && finalPerm && finalPerm.toLowerCase() !== desiredPermChoice.id.toLowerCase()) {
-    mismatch.push(`permissions requested ${desiredPermChoice.id}, active ${finalPerm}`);
-  } else if (desiredModeId && finalModeId && finalModeId.toLowerCase() !== desiredModeId.toLowerCase() && !desiredPermChoice) {
-    mismatch.push(`mode requested ${desiredModeId}, active ${finalModeId}`);
+  if (desiredPermChoice) {
+    if (!finalPerm) {
+      mismatch.push(`permissions requested ${desiredPermChoice.id}, readback unconfirmed`);
+    } else if (finalPerm.toLowerCase() !== desiredPermChoice.id.toLowerCase()) {
+      mismatch.push(`permissions requested ${desiredPermChoice.id}, active ${finalPerm}`);
+    }
+  } else if (desiredModeId) {
+    if (!finalModeId) {
+      mismatch.push(`mode requested ${desiredModeId}, readback unconfirmed`);
+    } else if (finalModeId.toLowerCase() !== desiredModeId.toLowerCase()) {
+      mismatch.push(`mode requested ${desiredModeId}, active ${finalModeId}`);
+    }
   }
 
   return {

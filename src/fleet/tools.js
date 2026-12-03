@@ -695,10 +695,22 @@ export function registerFleetTools(registry, supervisor) {
       additionalProperties: false
     },
     prepareApprovalArgs: (args) => fleetDispatchGoalTarget(supervisor, args),
+    confirmationRequired: (args) => args?.pinnedAction !== "blocked_waiting_session",
+    scrutinyConfirmationRequired: (args) => args?.pinnedAction !== "blocked_waiting_session",
     approvalTtlMs: CHAT_APPROVAL_TTL_MS,
     approvalDedupeKey: (args, context) => `fleet-goal:${digest([context?.sessionId ?? null, args.pinnedAction, args.targetKey ?? null, args.project ?? null, args.serverId ?? null, args.cwd ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.goal, args.attachRecentImages === true])}`,
     summarize: (args) => args.summaryLabel,
     handler: async (args, context) => {
+      if (args?.pinnedAction === "blocked_waiting_session") {
+        return {
+          ok: false,
+          status: "blocked_waiting_session",
+          project: args.project ?? null,
+          matchedSession: args.matchedSession ?? (args.targetKey ? { key: args.targetKey } : null),
+          message: args.blockedDetail
+            ?? "Existing session already owns this workstream and is waiting on permission. Resolve its prompt or pass mode='force_new' explicitly."
+        };
+      }
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
       const images = resolveFleetTurnImages(args, context);
       if (args.pinnedAction === "route_existing" && args.targetKey) {
@@ -908,6 +920,20 @@ async function fleetDispatchGoalTarget(supervisor, args = {}) {
   });
 
   const resolvedProject = preview?.project?.name ?? project ?? "workspace";
+  const blockedMatch = preview?.matchedSession ?? preview?.blockedSession ?? null;
+  if (!forceNew && preview?.status === "blocked_waiting_session" && blockedMatch?.key) {
+    return {
+      pinnedAction: "blocked_waiting_session",
+      targetKey: blockedMatch.key,
+      project: resolvedProject,
+      matchedSession: blockedMatch,
+      blockedDetail: preview.message || preview.detail
+        || `Existing session "${clip(blockedMatch.title || blockedMatch.key, 70)}" (${blockedMatch.key}) already owns this workstream and is waiting on permission.`,
+      goal,
+      summaryLabel: `Existing owner "${clip(blockedMatch.title || blockedMatch.key, 70)}" (${blockedMatch.key}) in ${resolvedProject} is waiting on permission; resolve it instead of creating a duplicate session.`
+    };
+  }
+
   if (!forceNew && preview?.status === "suggest_existing" && preview?.matchedSession?.key) {
     const ms = preview.matchedSession;
     return {

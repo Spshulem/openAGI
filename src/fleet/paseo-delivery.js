@@ -286,6 +286,39 @@ export function resolveDefaultPaseoModeId(
   return modes[0]?.id ?? null;
 }
 
+export function resolveModelThinkingOptionId(modelObj, requestedEffort, fallbackEffort = "high") {
+  const raw = String(requestedEffort ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  let norm = raw;
+  if (!norm || norm === "medium") norm = fallbackEffort;
+  else if (norm === "extra_high" || norm === "x_high") norm = "xhigh";
+  else if (norm === "maximum") norm = "max";
+
+  const opts = Array.isArray(modelObj?.thinkingOptions) ? modelObj.thinkingOptions.filter((o) => o?.id) : [];
+  if (opts.length === 0) return norm;
+
+  const aliases = norm === "max"
+    ? ["max", "xhigh", "high"]
+    : norm === "xhigh"
+      ? ["xhigh", "max", "high"]
+      : norm === "high"
+        ? ["high", "xhigh", "max"]
+        : norm === "low"
+          ? ["low", "medium", "high"]
+          : norm === "minimal"
+            ? ["minimal", "low"]
+            : [norm, fallbackEffort];
+
+  for (const candidate of aliases) {
+    const exact = opts.find((o) => String(o.id).toLowerCase() === candidate || String(o.label ?? "").toLowerCase() === candidate);
+    if (exact?.id) return String(exact.id);
+  }
+  const fuzzy = opts.find((o) => {
+    const hay = `${o.id} ${o.label ?? ""}`.toLowerCase();
+    return aliases.some((a) => hay.includes(a));
+  });
+  return fuzzy?.id ? String(fuzzy.id) : String(opts[opts.length - 1].id);
+}
+
 function selectPreferredModel(providerEntry, usageCounts = null, preferredModelId = null) {
   return selectBestPaseoModel(providerEntry, { usageCounts, preferredModelId });
 }
@@ -556,7 +589,7 @@ export async function failoverPaseoSessionProvider({
 
     const executionModeId = selectExecutionModeId(chosen, agent, permissionMode);
     const inheritedEffort = String(agent?.effectiveThinkingOptionId ?? agent?.thinkingOptionId ?? "").trim();
-    const failoverEffort = inheritedEffort && inheritedEffort.toLowerCase() !== "medium" ? inheritedEffort : "high";
+    const failoverEffort = resolveModelThinkingOptionId(chosenModel, inheritedEffort, "high");
     const createConfig = {
       provider: `${chosen.provider}/${chosenModel.id}`,
       thinkingOptionId: failoverEffort,
@@ -619,7 +652,7 @@ async function recoverDisconnectedPaseoSession({ api, agent, thread, baselineEnt
 
   const executionModeId = selectExecutionModeId(ready, agent, permissionMode);
   const inheritedEffort = String(agent?.effectiveThinkingOptionId ?? agent?.thinkingOptionId ?? "").trim();
-  const recoveryEffort = inheritedEffort && inheritedEffort.toLowerCase() !== "medium" ? inheritedEffort : "high";
+  const recoveryEffort = resolveModelThinkingOptionId(model, inheritedEffort, "high");
   const createConfig = {
     provider: `${ready.provider}/${model.id}`,
     thinkingOptionId: recoveryEffort,

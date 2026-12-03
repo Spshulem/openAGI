@@ -1144,21 +1144,41 @@ export async function dispatchManagerGoal(
     activeWorkBoosts.set(awKey, Math.max(activeWorkBoosts.get(awKey) ?? 0, Math.min(0.32, awSim * 0.55)));
     if (!seenKeys.has(awKey)) {
       const known = supervisor?.lastThreads?.get?.(awKey) ?? supervisor?.knownThreads?.get?.(awKey) ?? null;
-      if (known && known.agentStatus !== "archived" && !known.meta?.pendingPermission) {
-        seenKeys.add(awKey);
-        allSessions.push({
+      const isKnownArchived = Boolean(
+        known?.archived
+        || known?.archivedAt
+        || known?.state === "archived"
+        || known?.agentStatus === "archived"
+        || known?.excluded === "archived"
+      );
+      const isKnownBlocked = Boolean(
+        known?.meta?.pendingPermission
+        || known?.meta?.blockedOnOwner
+        || known?.agentStatus === "waiting"
+        || known?.state === "waiting"
+      );
+      if (known && !isKnownArchived && known.wakeable !== false) {
+        const recalledSession = {
           key: awKey,
           title: known.title || aw.owner?.label || aw.goal,
           workspace: known.workspace || targetProject.name,
           theme: aw.theme || inferredTheme.name,
-          state: known.agentStatus || "idle",
+          state: isKnownBlocked ? "waiting" : (known.agentStatus || "idle"),
+          blockedOnPermission: isKnownBlocked,
           host: known.meta?.host || known.meta?.serverId || "local",
           serverId: known.meta?.serverId || "local",
           cwd: known.cwd || known.meta?.paseoCwd || null,
           prRefs: known.prRefs ?? (aw.prRef ? [aw.prRef] : []),
           snippet: known.lastAgentText || aw.currentStep || "",
           lastActivityAt: known.lastActivityAt || aw.updatedAt || null
-        });
+        };
+        if (isKnownBlocked) {
+          waitingKeys.add(awKey);
+          waitingSessions.push(recalledSession);
+        } else {
+          seenKeys.add(awKey);
+          allSessions.push(recalledSession);
+        }
       }
     }
   }
