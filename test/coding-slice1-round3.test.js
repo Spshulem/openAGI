@@ -1301,3 +1301,130 @@ test("PR #426 round-13 regressions: Claude thinking backfill on option flip, fai
   assert.equal(afterRecAlpha.length, 1);
   assert.equal(afterRecBeta.length, 1, "reconciled fallback index must restore truncated record cleanly");
 });
+
+test("PR #426 round-14 regressions: thinking coverage across true->append->false->true, primary-source title refresh, and expired snapshot cursor rejection & recovery", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r14-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "hub") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Thinking coverage tracks covered offset across true -> append -> false -> true (local & remote)
+  const claudeHome = path.join(tmp, "claude-cov");
+  const workDir = path.join(tmp, "work-cov");
+  fs.mkdirSync(path.join(claudeHome, "projects", "p-cov"), { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  const covFile = path.join(claudeHome, "projects", "p-cov", "claude-cov-14.jsonl");
+  const line1 = JSON.stringify({
+    type: "assistant",
+    uuid: "a-cov-1",
+    cwd: workDir,
+    timestamp: "2026-12-03T19:00:00.000Z",
+    message: { content: [{ type: "thinking", thinking: "first thought z1" }, { type: "text", text: "Reply 1" }] }
+  }) + "\n";
+  const line2 = JSON.stringify({
+    type: "assistant",
+    uuid: "a-cov-2",
+    cwd: workDir,
+    timestamp: "2026-12-03T19:01:00.000Z",
+    message: { content: [{ type: "thinking", thinking: "second thought z2" }, { type: "text", text: "Reply 2" }] }
+  }) + "\n";
+  fs.writeFileSync(covFile, line1, "utf8");
+
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], selection: { includeThinking: true }, roots: { claudeHome }, claudeBinaryAvailable: true });
+  fs.appendFileSync(covFile, line2, "utf8");
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], selection: { includeThinking: false }, roots: { claudeHome }, claudeBinaryAvailable: true });
+  const covChatId = store.resolveProvenance("claude", "local", "claude-cov-14");
+  assert.ok(!store.readAllEvents(covChatId).some((e) => e.text.includes("second thought z2")));
+  const reEnabled = await runImport({ store, hostNodeId: "local", sources: ["claude"], selection: { includeThinking: true }, roots: { claudeHome }, claudeBinaryAvailable: true });
+  assert.equal(reEnabled.counts.eventsAppended, 1, "re-enabling includeThinking must backfill the newly appended thinking block");
+  assert.ok(store.readAllEvents(covChatId).some((e) => e.text.includes("second thought z2")));
+
+  // Remote equivalent of true -> append -> false -> true
+  fs.writeFileSync(covFile, line1, "utf8");
+  const remCovCap = createCodingImportCapability({ hostNodeId: "node_cov_14", roots: { claudeHome }, claudeBinaryAvailable: true });
+  await pullRemoteImport({ store, hostNodeId: "node_cov_14", sources: ["claude"], selection: { includeThinking: true }, dispatch: async (_n, _c, op, p) => remCovCap.invoke(op, p) });
+  fs.appendFileSync(covFile, line2, "utf8");
+  await pullRemoteImport({ store, hostNodeId: "node_cov_14", sources: ["claude"], selection: { includeThinking: false }, dispatch: async (_n, _c, op, p) => remCovCap.invoke(op, p) });
+  await pullRemoteImport({ store, hostNodeId: "node_cov_14", sources: ["claude"], selection: { includeThinking: true }, dispatch: async (_n, _c, op, p) => remCovCap.invoke(op, p) });
+  const remCovChatId = store.resolveProvenance("claude", "node_cov_14", "claude-cov-14");
+  assert.ok(store.readAllEvents(remCovChatId).some((e) => e.text.includes("second thought z2")), "remote true->append->false->true must backfill second thinking block");
+
+  // 2. Primary-source updates refresh placeholder / renamed titles without letting secondary backfills overwrite them
+  const titleClaudeHome = path.join(tmp, "claude-title");
+  fs.mkdirSync(path.join(titleClaudeHome, "projects", "p-title"), { recursive: true });
+  const titleFile = path.join(titleClaudeHome, "projects", "p-title", "session1.jsonl");
+  fs.writeFileSync(titleFile, JSON.stringify({ type: "system", uuid: "s1", cwd: workDir, timestamp: "2026-12-03T19:05:00.000Z" }) + "\n", "utf8");
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome: titleClaudeHome }, claudeBinaryAvailable: true });
+  const titleChatId = store.resolveProvenance("claude", "local", "session1");
+  assert.match(store.getChat(titleChatId).title, /^Claude session1/i);
+  fs.appendFileSync(titleFile, JSON.stringify({
+    type: "user", uuid: "u1", cwd: workDir, timestamp: "2026-12-03T19:05:05.000Z",
+    message: { content: [{ type: "text", text: "Fix customer checkout timeout" }] }
+  }) + "\n", "utf8");
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome: titleClaudeHome }, claudeBinaryAvailable: true });
+  assert.equal(store.getChat(titleChatId).title, "Fix customer checkout timeout", "primary-source reimport must refresh placeholder title once user prompt appears");
+
+  // 3. Expired remote snapshot rejects nonzero cursor AND pullRemoteImport recovers cleanly without skipping newly appended messages!
+  const expClaudeHome = path.join(tmp, "claude-exp");
+  fs.mkdirSync(path.join(expClaudeHome, "projects", "p-exp"), { recursive: true });
+  const f1 = path.join(expClaudeHome, "projects", "p-exp", "sess-a.jsonl");
+  const f2 = path.join(expClaudeHome, "projects", "p-exp", "sess-b.jsonl");
+  let f1Lines = "";
+  for (let i = 1; i <= 20; i += 1) {
+    f1Lines += JSON.stringify({
+      type: "user", uuid: `fa-${i}`, cwd: workDir, timestamp: `2026-12-03T19:10:${String(i).padStart(2, "0")}.000Z`,
+      message: { content: [{ type: "text", text: `Session A msg ${i} ${"x".repeat(250)}` }] }
+    }) + "\n";
+  }
+  fs.writeFileSync(f1, f1Lines, "utf8");
+  fs.writeFileSync(f2, JSON.stringify({
+    type: "user", uuid: "fb-1", cwd: workDir, timestamp: "2026-12-03T19:11:00.000Z",
+    message: { content: [{ type: "text", text: `Session B msg 1 ${"y".repeat(250)}` }] }
+  }) + "\n", "utf8");
+
+  let fakeNow = 1_770_000_000_000;
+  const expCap = createCodingImportCapability({
+    hostNodeId: "node_exp_14",
+    roots: { claudeHome: expClaudeHome },
+    sessionTtlMs: 2000,
+    now: () => fakeNow
+  });
+  // Direct call with stale cursor against expired snapshot rejects with import_snapshot_expired!
+  const ch0 = await expCap.invoke("pull_chunk", { jobId: "j_exp_direct", sources: ["claude"], cursor: 0, maxBytes: 4096 });
+  assert.equal(ch0.hasMore, true);
+  fakeNow += 5000;
+  await assert.rejects(
+    () => expCap.invoke("pull_chunk", { jobId: "j_exp_direct", sources: ["claude"], cursor: ch0.nextCursor, maxBytes: 4096 }),
+    (err) => err.code === "import_snapshot_expired" && err.status === 409
+  );
+
+  // End-to-end pullRemoteImport: expire snapshot + append message #21 to sess-a after chunk 1 -> ALL 21 messages arrive!
+  let pullCount = 0;
+  await pullRemoteImport({
+    store,
+    hostNodeId: "node_exp_14",
+    sources: ["claude"],
+    maxChunkBytes: 4096,
+    dispatch: async (_n, _c, op, payload) => {
+      if (op === "pull_chunk") {
+        pullCount += 1;
+        if (pullCount === 2) {
+          // Expire the snapshot AND append message #21 to sess-a right before chunk 2!
+          fakeNow += 5000;
+          fs.appendFileSync(f1, JSON.stringify({
+            type: "user", uuid: "fa-21", cwd: workDir, timestamp: "2026-12-03T19:10:59.000Z",
+            message: { content: [{ type: "text", text: "Session A appended msg 21" }] }
+          }) + "\n", "utf8");
+        }
+      }
+      return expCap.invoke(op, payload);
+    }
+  });
+  const expChatA = store.resolveProvenance("claude", "node_exp_14", "sess-a");
+  const expEventsA = store.readAllEvents(expChatA);
+  assert.equal(expEventsA.length, 21, `expected all 21 messages after snapshot expiry recovery, got ${expEventsA.length}`);
+  assert.ok(expEventsA.some((e) => e.text === "Session A appended msg 21"));
+});

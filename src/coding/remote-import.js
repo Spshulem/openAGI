@@ -390,12 +390,19 @@ export function createCodingImportCapability({
       if (operation === "pull_chunk") {
         pruneState();
         const maxBytes = Math.max(2048, Math.min(MAX_REMOTE_CHUNK_BYTES, Number(payload.maxBytes) || MAX_REMOTE_CHUNK_BYTES));
+        const startIdx = Math.max(0, Number(payload.cursor ?? 0) || 0);
         let session = payload.jobId ? sessions.get(payload.jobId) : null;
         if (session) {
           session.lastAccessedAt = now();
           sessions.delete(session.jobId);
           sessions.set(session.jobId, session);
         } else {
+          if (startIdx > 0) {
+            const err = new Error("import_snapshot_expired: remote import snapshot expired; restart pull from committed watermarks");
+            err.code = "import_snapshot_expired";
+            err.status = 409;
+            throw err;
+          }
           const staged = payload.jobId ? (stagedWatermarks.get(payload.jobId)?.watermarks ?? {}) : {};
           const mergedWatermarks = { ...staged, ...(payload.watermarks ?? {}) };
           session = await buildSession({
@@ -407,7 +414,6 @@ export function createCodingImportCapability({
           });
         }
 
-        const startIdx = Math.max(0, Number(payload.cursor ?? 0) || 0);
         const items = [];
         let bytes = 2; // JSON array brackets
         let idx = startIdx;
@@ -562,30 +568,40 @@ export async function pullRemoteImport({
   // commands stay strictly beneath the 256 KiB NodeControlBroker transport cap.
   const activeSourceSet = new Set(Array.isArray(sources) && sources.length ? sources : ["paseo", "codex", "claude"]);
   const includeThinking = selection?.includeThinking === true;
-  const filteredWatermarks = {};
-  for (const [k, wm] of store.watermarks.entries()) {
-    if (wm?.hostNodeId !== hostNodeId) continue;
-    const wmSource = wm?.sourceKind ?? String(k).split("|")[0];
-    if (!activeSourceSet.has(wmSource)) continue;
-    const needsThinkingBackfill = wmSource === "claude" && includeThinking && wm?.includeThinking !== true;
-    filteredWatermarks[k] = {
-      byteOffset: needsThinkingBackfill ? 0 : (Number(wm.byteOffset ?? 0) || 0),
-      inode: Number(wm.inode ?? 0) || 0
-    };
-  }
+  const MAX_WATERMARK_BATCH_BYTES = 64_000;
+  const buildFilteredWatermarks = () => {
+    const out = {};
+    for (const [k, wm] of store.watermarks.entries()) {
+      if (wm?.hostNodeId !== hostNodeId) continue;
+      const wmSource = wm?.sourceKind ?? String(k).split("|")[0];
+      if (!activeSourceSet.has(wmSource)) continue;
+      const prevByteOffset = Number(wm.byteOffset ?? 0) || 0;
+      const prevThinkingCovered = wm?.thinkingCoveredByteOffset != null
+        ? (Number(wm.thinkingCoveredByteOffset) || 0)
+        : (wm?.includeThinking === true ? prevByteOffset : 0);
+      const needsThinkingBackfill = wmSource === "claude"
+        && includeThinking
+        && prevThinkingCovered < prevByteOffset;
+      out[k] = {
+        byteOffset: needsThinkingBackfill ? Math.min(prevByteOffset, prevThinkingCovered) : prevByteOffset,
+        inode: Number(wm.inode ?? 0) || 0
+      };
+    }
+    return out;
+  };
 
   let activeJobId = jobId ?? createCanonicalId("imp");
-  const MAX_WATERMARK_BATCH_BYTES = 64_000;
-  let inlineWatermarks = filteredWatermarks;
-  if (byteSize(filteredWatermarks) > MAX_WATERMARK_BATCH_BYTES) {
+  const prepareWatermarksForSession = async (targetJobId) => {
+    const filtered = buildFilteredWatermarks();
+    if (byteSize(filtered) <= MAX_WATERMARK_BATCH_BYTES) return filtered;
     // Stage watermarks in bounded batches via `set_watermarks` before pulling chunks.
     let batch = {};
     let batchBytes = 2;
-    for (const [k, v] of Object.entries(filteredWatermarks)) {
+    for (const [k, v] of Object.entries(filtered)) {
       const entryBytes = byteSize({ [k]: v });
       if (Object.keys(batch).length > 0 && batchBytes + entryBytes > MAX_WATERMARK_BATCH_BYTES) {
         await dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "set_watermarks", {
-          jobId: activeJobId,
+          jobId: targetJobId,
           watermarks: batch
         });
         batch = {};
@@ -596,12 +612,18 @@ export async function pullRemoteImport({
     }
     if (Object.keys(batch).length > 0) {
       await dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "set_watermarks", {
-        jobId: activeJobId,
+        jobId: targetJobId,
         watermarks: batch
       });
     }
-    inlineWatermarks = {};
-  }
+    return {};
+  };
+
+  let inlineWatermarks = await prepareWatermarksForSession(activeJobId);
+  let snapshotJobId = activeJobId;
+  let sendWatermarksNext = true;
+  let snapshotRestarts = 0;
+  const MAX_SNAPSHOT_RESTARTS = 3;
 
   let cursor = 0;
   let chunksPulled = 0;
@@ -624,21 +646,39 @@ export async function pullRemoteImport({
 
   try {
   while (chunksPulled < abortAfterChunks) {
-    const chunk = await dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "pull_chunk", {
-      jobId: activeJobId,
-      sources,
-      selection,
-      watermarks: chunksPulled === 0 ? inlineWatermarks : {},
-      cursor,
-      maxBytes: maxChunkBytes
-    });
+    let chunk;
+    try {
+      chunk = await dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "pull_chunk", {
+        jobId: snapshotJobId,
+        sources,
+        selection,
+        watermarks: sendWatermarksNext ? inlineWatermarks : {},
+        cursor,
+        maxBytes: maxChunkBytes
+      });
+      sendWatermarksNext = false;
+    } catch (pullErr) {
+      const isExpired = pullErr?.code === "import_snapshot_expired"
+        || /import_snapshot_expired/i.test(String(pullErr?.message ?? ""));
+      if (isExpired && cursor > 0 && snapshotRestarts < MAX_SNAPSHOT_RESTARTS) {
+        snapshotRestarts += 1;
+        cursor = 0;
+        pendingArtifacts.clear();
+        pendingEventFragments.clear();
+        snapshotJobId = createCanonicalId("imp");
+        inlineWatermarks = await prepareWatermarksForSession(snapshotJobId);
+        sendWatermarksNext = true;
+        continue;
+      }
+      throw pullErr;
+    }
 
     const expectedHash = sha256Hex(JSON.stringify(chunk.items ?? []));
     if (chunk.chunkSha256 !== expectedHash) {
       throw new Error(`Remote import chunk checksum mismatch on host ${hostNodeId}`);
     }
 
-    activeJobId = chunk.jobId ?? activeJobId;
+    snapshotJobId = chunk.jobId ?? snapshotJobId;
     if (chunk.privacy) lastPrivacy = chunk.privacy;
 
     for (const item of chunk.items ?? []) {
@@ -770,6 +810,7 @@ export async function pullRemoteImport({
           patch.executionState = m.executionState;
           patch.historyOnlyReason = m.historyOnlyReason;
           patch.executionBinding = m.executionBinding;
+          if (typeof m.title === "string" && m.title.trim()) patch.title = m.title;
           if (project?.projectId) patch.projectId = project.projectId;
           if (workspace?.workspaceId) patch.workspaceId = workspace.workspaceId;
           if (m.status !== undefined) patch.status = m.status;
@@ -842,9 +883,22 @@ export async function pullRemoteImport({
       }
       if (item.watermark?.key) {
         const prevWm = store.getWatermark(item.watermark.key);
+        const nextByteOffset = Number(item.watermark.byteOffset ?? 0) || 0;
+        const prevByteOffset = Number(prevWm?.byteOffset ?? 0) || 0;
+        const prevThinkingCovered = prevWm?.thinkingCoveredByteOffset != null
+          ? (Number(prevWm.thinkingCoveredByteOffset) || 0)
+          : (prevWm?.includeThinking === true ? prevByteOffset : 0);
+        const inodeChanged = Boolean(prevWm?.inode && item.watermark.inode && Number(prevWm.inode) !== Number(item.watermark.inode));
+        const baseThinkingCovered = inodeChanged ? 0 : Math.min(prevThinkingCovered, nextByteOffset);
+        const nextThinkingCovered = includeThinking ? nextByteOffset : baseThinkingCovered;
         store.saveWatermark(item.watermark.key, {
           ...item.watermark,
-          ...(m.sourceKind === "claude" ? { includeThinking: Boolean(prevWm?.includeThinking || includeThinking) } : {})
+          ...(m.sourceKind === "claude"
+            ? {
+                includeThinking: nextThinkingCovered >= nextByteOffset,
+                thinkingCoveredByteOffset: nextThinkingCovered
+              }
+            : {})
         });
       }
     }

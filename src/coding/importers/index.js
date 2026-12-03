@@ -556,6 +556,7 @@ export async function runImport({
         patch.executionState = c.executionState;
         patch.historyOnlyReason = c.historyOnlyReason;
         patch.executionBinding = c.executionBinding;
+        if (typeof c.title === "string" && c.title.trim()) patch.title = c.title;
         if (project?.projectId) patch.projectId = project.projectId;
         if (workspace?.workspaceId) patch.workspaceId = workspace.workspaceId;
         if (c.status !== undefined) patch.status = c.status;
@@ -626,11 +627,20 @@ export async function runImport({
     touchedChatIds.add(chat.chatId);
 
     // Resumable incremental event load via watermark (validate inode so replaced files restart from 0,
-    // and rewind Claude watermarks when includeThinking is newly enabled so excluded thinking blocks backfill).
+    // and rewind Claude watermarks to thinkingCoveredByteOffset when includeThinking is enabled and
+    // prior thinking coverage fell behind the saved byteOffset).
     const wmKey = primaryKey;
     const prevWm = store.getWatermark(wmKey);
-    const needsThinkingBackfill = c.sourceKind === "claude" && includeThinking && prevWm?.includeThinking !== true;
-    const startByteOffset = needsThinkingBackfill ? 0 : (prevWm?.byteOffset ?? 0);
+    const prevByteOffset = Number(prevWm?.byteOffset ?? 0) || 0;
+    const prevThinkingCovered = prevWm?.thinkingCoveredByteOffset != null
+      ? (Number(prevWm.thinkingCoveredByteOffset) || 0)
+      : (prevWm?.includeThinking === true ? prevByteOffset : 0);
+    const needsThinkingBackfill = c.sourceKind === "claude"
+      && includeThinking
+      && prevThinkingCovered < prevByteOffset;
+    const startByteOffset = needsThinkingBackfill
+      ? Math.min(prevByteOffset, prevThinkingCovered)
+      : prevByteOffset;
     const expectedInode = prevWm?.inode ?? null;
 
     const loaded = await c.loadEvents({ startByteOffset, expectedInode });
@@ -652,14 +662,23 @@ export async function runImport({
     }
 
     if (typeof loaded?.nextByteOffset === "number") {
+      const nextByteOffset = loaded.nextByteOffset;
+      const inodeChanged = Boolean(expectedInode && loaded.inode && Number(expectedInode) !== Number(loaded.inode));
+      const baseThinkingCovered = inodeChanged ? 0 : Math.min(prevThinkingCovered, nextByteOffset);
+      const nextThinkingCovered = includeThinking ? nextByteOffset : baseThinkingCovered;
       store.saveWatermark(wmKey, {
         hostNodeId: c.hostNodeId,
         sourceKind: c.sourceKind,
         externalId: c.externalId,
         filePath: c.sourcePath ?? null,
         inode: loaded.inode ?? 0,
-        byteOffset: loaded.nextByteOffset,
-        ...(c.sourceKind === "claude" ? { includeThinking: Boolean(prevWm?.includeThinking || includeThinking) } : {})
+        byteOffset: nextByteOffset,
+        ...(c.sourceKind === "claude"
+          ? {
+              includeThinking: nextThinkingCovered >= nextByteOffset,
+              thinkingCoveredByteOffset: nextThinkingCovered
+            }
+          : {})
       });
     }
 
