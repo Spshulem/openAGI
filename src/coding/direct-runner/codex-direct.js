@@ -64,15 +64,27 @@ function defaultSpawnCodexTransport({ cwd, env, binary = "codex" }) {
   const errorListeners = new Set();
   const exitListeners = new Set();
   let stderrTail = "";
+  let pendingError = null;
+  let exited = null;
+
+  const emitError = (err) => {
+    const errorObj = err instanceof Error ? err : new Error(String(err));
+    if (!pendingError) pendingError = errorObj;
+    for (const fn of errorListeners) fn(errorObj);
+  };
 
   child.stderr?.on("data", (buf) => {
     if (stderrTail.length < 2048) stderrTail += buf.toString("utf8");
   });
+  child.stdin?.on("error", (err) => {
+    emitError(err);
+  });
   child.on("error", (err) => {
-    for (const fn of errorListeners) fn(err);
+    emitError(err);
   });
   child.on("close", (code, sig) => {
-    for (const fn of exitListeners) fn(code, sig, stderrTail.trim());
+    exited = { code, sig, stderrTail: stderrTail.trim() };
+    for (const fn of exitListeners) fn(code, sig, exited.stderrTail);
   });
   rl.on("line", (line) => {
     const trimmed = line.trim();
@@ -86,8 +98,16 @@ function defaultSpawnCodexTransport({ cwd, env, binary = "codex" }) {
   });
   return {
     send(msg) {
-      if (child.stdin?.writable) {
-        child.stdin.write(`${JSON.stringify(msg)}\n`);
+      if (!child.stdin?.writable || child.stdin.destroyed) {
+        emitError(new Error("codex_stdin_not_writable"));
+        return;
+      }
+      try {
+        child.stdin.write(`${JSON.stringify(msg)}\n`, (err) => {
+          if (err) emitError(err);
+        });
+      } catch (err) {
+        emitError(err);
       }
     },
     onMessage(fn) {
@@ -96,10 +116,18 @@ function defaultSpawnCodexTransport({ cwd, env, binary = "codex" }) {
     },
     onError(fn) {
       errorListeners.add(fn);
+      if (pendingError) {
+        const err = pendingError;
+        queueMicrotask(() => { if (errorListeners.has(fn)) fn(err); });
+      }
       return () => errorListeners.delete(fn);
     },
     onExit(fn) {
       exitListeners.add(fn);
+      if (exited) {
+        const ex = exited;
+        queueMicrotask(() => { if (exitListeners.has(fn)) fn(ex.code, ex.sig, ex.stderrTail); });
+      }
       return () => exitListeners.delete(fn);
     },
     close() {

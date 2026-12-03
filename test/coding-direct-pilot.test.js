@@ -1608,3 +1608,26 @@ test("PR #429 round-6 regressions: revoke allowlist keeps poll/interrupt working
     }
   );
 });
+
+test("PR #429 round-7 regressions: default child transports handle stdin EPIPE cleanly without crashing Node", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice4-r7-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const trueBin = fs.existsSync("/bin/true")
+    ? "/bin/true"
+    : (fs.existsSync("/usr/bin/true") ? "/usr/bin/true" : "true");
+
+  // Large 1 MiB prompt against a child that exits immediately (closing stdin -> EPIPE)
+  const hugePrompt = "x".repeat(1024 * 1024);
+  const claudeDriver = new ClaudeDirectDriver({ binary: trueBin });
+  await assert.rejects(
+    () => claudeDriver.runTurn({ chatId: "chat_epipe_claude", cwd: tmp, text: hugePrompt }),
+    /claude_spawn_error|claude_exited/
+  );
+
+  const codexDriver = new CodexDirectDriver({ binary: trueBin });
+  await assert.rejects(
+    () => codexDriver.runTurn({ chatId: "chat_epipe_codex", cwd: tmp, text: hugePrompt }),
+    /codex_spawn_error|codex_exited_prematurely|codex_stdin_not_writable/
+  );
+});

@@ -35,26 +35,28 @@ function defaultSpawnClaudeTransport({ cwd, env, binary = "claude", sessionId = 
     env: buildSafeChildEnv(env),
     stdio: ["pipe", "pipe", "pipe"]
   });
-  if (child.stdin?.writable) {
-    const userEnvelope = {
-      type: "user",
-      message: { role: "user", content: String(text ?? "") },
-      parent_tool_use_id: null,
-      session_id: sessionId ?? ""
-    };
-    child.stdin.write(`${JSON.stringify(userEnvelope)}\n`);
-  }
   const rl = readline.createInterface({ input: child.stdout });
   const listeners = new Set();
   const errorListeners = new Set();
   const exitListeners = new Set();
   let stderrTail = "";
+  let pendingError = null;
+  let exited = null;
+
+  const emitError = (err) => {
+    const errorObj = err instanceof Error ? err : new Error(String(err));
+    if (!pendingError) pendingError = errorObj;
+    for (const fn of errorListeners) fn(errorObj);
+  };
 
   child.stderr?.on("data", (buf) => {
     if (stderrTail.length < 2048) stderrTail += buf.toString("utf8");
   });
+  child.stdin?.on("error", (err) => {
+    emitError(err);
+  });
   child.on("error", (err) => {
-    for (const fn of errorListeners) fn(err);
+    emitError(err);
   });
   rl.on("line", (line) => {
     const trimmed = line.trim();
@@ -67,12 +69,31 @@ function defaultSpawnClaudeTransport({ cwd, env, binary = "claude", sessionId = 
     }
   });
   child.on("close", (code, sig) => {
-    for (const fn of exitListeners) fn(code, sig, stderrTail.trim());
+    exited = { code, sig, stderrTail: stderrTail.trim() };
+    for (const fn of exitListeners) fn(code, sig, exited.stderrTail);
+  });
+
+  const writeStdinLine = (payload) => {
+    if (!child.stdin?.writable || child.stdin.destroyed) return;
+    try {
+      child.stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
+        if (err) emitError(err);
+      });
+    } catch (err) {
+      emitError(err);
+    }
+  };
+
+  writeStdinLine({
+    type: "user",
+    message: { role: "user", content: String(text ?? "") },
+    parent_tool_use_id: null,
+    session_id: sessionId ?? ""
   });
 
   return {
     send(msg) {
-      if (child.stdin?.writable) child.stdin.write(`${JSON.stringify(msg)}\n`);
+      writeStdinLine(msg);
     },
     onMessage(fn) {
       listeners.add(fn);
@@ -80,10 +101,18 @@ function defaultSpawnClaudeTransport({ cwd, env, binary = "claude", sessionId = 
     },
     onError(fn) {
       errorListeners.add(fn);
+      if (pendingError) {
+        const err = pendingError;
+        queueMicrotask(() => { if (errorListeners.has(fn)) fn(err); });
+      }
       return () => errorListeners.delete(fn);
     },
     onExit(fn) {
       exitListeners.add(fn);
+      if (exited) {
+        const ex = exited;
+        queueMicrotask(() => { if (exitListeners.has(fn)) fn(ex.code, ex.sig, ex.stderrTail); });
+      }
       return () => exitListeners.delete(fn);
     },
     interrupt() {

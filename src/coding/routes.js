@@ -130,7 +130,7 @@ export function createCodingRoute({
         });
         let receipt = null;
         if (typeof body.prompt === "string" && body.prompt.trim() && chatQueue) {
-          const requestId = body.requestId ?? `req_${Date.now()}`;
+          const requestId = body.requestId ?? `req_${crypto.randomUUID()}`;
           const enq = chatQueue.enqueue(started.chat.chatId, {
             requestId,
             text: body.prompt,
