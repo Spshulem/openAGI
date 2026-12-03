@@ -221,7 +221,12 @@ const STREAM_SECRET_PREFIXES = [
   "eyj",
   "gaaaaa",
   "authorization:",
-  "bearer"
+  "bearer",
+  "https://ping.buzzkit.dev/",
+  "--csrf_token",
+  "--host_bridge_token",
+  "x-codeium-csrf-token",
+  "\"csrftoken\""
 ];
 
 // Boundary-aware stream redactor: prevents secrets split across adjacent token
@@ -273,6 +278,14 @@ export class StreamingSecretRedactor {
       const leadingBoundary = envMatch[0].length - envMatch[1].length;
       cut = Math.min(cut, winStart + envMatch.index + leadingBoundary);
     }
+    const webhookMatch = /https?:\/\/ping\.buzzkit\.dev(?:\/[^\s"')]*)?$/i.exec(tail);
+    if (webhookMatch) {
+      cut = Math.min(cut, winStart + webhookMatch.index);
+    }
+    const csrfMatch = /(?:--(?:csrf_token|host_bridge_token)(?:\s*[= ]\s*\S*|\s*)|(?:x-codeium-csrf-token|"csrfToken")["']?(?:\s*[:=]\s*["']?[^\s"',}]*|\s*))$/i.exec(tail);
+    if (csrfMatch) {
+      cut = Math.min(cut, winStart + csrfMatch.index);
+    }
 
     // 3. Check the trailing non-whitespace token for any partial or in-progress secret prefix,
     //    or an incomplete identifier/assignment name (e.g. `SERVICE_TOK` + `EN=secret`) that has
@@ -301,8 +314,21 @@ export class StreamingSecretRedactor {
           break;
         }
       }
-      if (/=$|:$/.test(tokLower) || (tok.length <= this.holdbackChars && /^[A-Za-z0-9_.-]+$/.test(tok))) {
+      if (/=$|:$|\/$/.test(tokLower) || (tok.length <= this.holdbackChars && /^[A-Za-z0-9_.-]+$/.test(tok))) {
         cut = Math.min(cut, tokStart);
+      }
+    }
+
+    // 4. Never slice inside ANY PEM block (unclosed or complete) before redaction.
+    const pemRe = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
+    let pemMatch;
+    while ((pemMatch = pemRe.exec(redactedText)) !== null) {
+      const start = pemMatch.index;
+      const end = pemMatch.index + pemMatch[0].length;
+      const isClosed = /-----END [A-Z0-9 ]*PRIVATE KEY-----$/.test(pemMatch[0]);
+      if ((!isClosed && start < cut) || (isClosed && start < cut && cut < end)) {
+        cut = Math.min(cut, start);
+        break;
       }
     }
 

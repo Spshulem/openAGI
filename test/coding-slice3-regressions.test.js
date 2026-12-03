@@ -2792,3 +2792,23 @@ test("PR #428 round-19 regressions: WriteRouter redacts public runner result and
   const afterBody = await afterResp.json();
   assert.equal(afterBody.approvals.length, 0, "hosted failover must invalidate predecessor pending approval cards via approvalStore facade");
 });
+
+test("PR #428 round-20 regressions: complete PEM without trailing whitespace is not split and buzzkit webhook URLs retain context across chunks", async () => {
+  // 1. Single push containing complete PEM with NO trailing whitespace never leaks raw key body!
+  const pemBody = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCsyntheticpem20";
+  const pemRed = new StreamingSecretRedactor();
+  const dPem = pemRed.push(`Intro\n-----BEGIN PRIVATE KEY-----\n${pemBody}\n-----END PRIVATE KEY-----`);
+  const fPem = pemRed.flush();
+  assert.ok(!dPem.includes(pemBody), `push() must never split complete PEM and leak key body: ${dPem}`);
+  assert.ok(!fPem.delta.includes(pemBody), `flush() must redact complete PEM: ${fPem.delta}`);
+  assert.match(dPem + fPem.delta, /\[REDACTED:PRIVATE_KEY\]/);
+
+  // 2. Webhook URL split across `https://ping.buzzkit.dev/` and secret suffix is completely redacted!
+  const whRed = new StreamingSecretRedactor();
+  const w1 = whRed.push("Notify https://ping.buzzkit.dev/");
+  const w2 = whRed.push("opaque-webhook-secret-20 done.");
+  const wf = whRed.flush();
+  const whOut = w1 + w2 + wf.delta;
+  assert.ok(!whOut.includes("opaque-webhook-secret-20"), `split buzzkit webhook secret must be redacted: ${whOut}`);
+  assert.match(whOut, /https:\/\/ping\.buzzkit\.dev\/\[redacted\]/);
+});
