@@ -23,6 +23,7 @@ import { CodingChatQueue } from "../src/coding/queue.js";
 import { createCodingRoute } from "../src/coding/routes.js";
 import { CodingStore } from "../src/coding/store.js";
 import { CodingWriteRouter } from "../src/coding/write-router.js";
+import { createHostedInterface } from "../src/hosted-interface.js";
 
 test("PR #428 regressions: failover guard, approval handler reattach, lease renewal, edit-hold wakeup, >2 MiB diff, sendNow interrupt & runner_unavailable", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-reg-"));
@@ -261,4 +262,197 @@ test("PR #428 regressions: failover guard, approval handler reattach, lease rene
     ...fCbs
   });
   assert.equal(fo.executionBinding.externalRef, "local.ag_successor_99");
+});
+
+test("PR #428 round-2 regressions: restoreOnBoot expired editing -> queued, sendNow interrupt serialization, remote Paseo host mismatch 501, proactive bridge connect, and split-chunk delta redaction", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r2-"));
+  const dataDir = path.join(tmp, "data");
+  const store = new CodingStore({ dataDir });
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r2"), defaultTtlMs: 2000 });
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "s3r2", repoSlug: "acme/s3r2", hostNodeId: "local" });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    title: "Round 2 Live",
+    executionState: "linked_live",
+    executionBinding: { mode: "linked_live", runner: "paseo", hostNodeId: "local", externalRef: "local.ag_r2" }
+  });
+  store.linkProvenance(chat.chatId, { sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_r2", role: "primary_writer" });
+
+  // 1. restoreOnBoot resets expired `editing` items back to `queued` so they can drain
+  const qDir = path.join(tmp, "queue-r2");
+  let fakeNow = Date.now();
+  const dispatched = [];
+  const router1 = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: {
+      paseo: {
+        sendTurn: async ({ requestId, text }) => {
+          dispatched.push({ requestId, text });
+          return { replyText: `ack:${requestId}` };
+        }
+      }
+    }
+  });
+  const q1 = new CodingChatQueue({ dir: qDir, writeRouter: router1, now: () => fakeNow, holdMs: 500 });
+  q1.enqueue(chat.chatId, { requestId: "req_edit_expired", text: "Queued before restart" });
+  q1.holdForEdit(chat.chatId, "req_edit_expired", { editorDevice: "iphone" });
+  q1.close();
+
+  // Simulate restart AFTER hold expired
+  fakeNow += 1000;
+  const q2 = new CodingChatQueue({ dir: qDir, writeRouter: router1, now: () => fakeNow, holdMs: 500 });
+  t.after(() => q2.close());
+  q2.restoreOnBoot({ autoDrain: false });
+  const restoredItem = q2.list(chat.chatId).find((i) => i.requestId === "req_edit_expired");
+  assert.equal(restoredItem.status, "queued");
+  assert.equal(restoredItem.heldUntil, null);
+  await q2.drain(chat.chatId);
+  assert.equal(dispatched.some((d) => d.requestId === "req_edit_expired"), true);
+
+  // 2. sendNow serializes provider interruptActiveTurn BEFORE drain dispatches the replacement turn
+  const timeline = [];
+  let releaseTurn1;
+  const turn1Started = new Promise((r) => { releaseTurn1 = r; });
+  const router2 = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: {
+      paseo: {
+        sendTurn: async ({ requestId, signal }) => {
+          timeline.push(`start:${requestId}`);
+          if (requestId === "req_slow") {
+            releaseTurn1();
+            await new Promise((resolve, reject) => {
+              signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+            });
+          }
+          timeline.push(`done:${requestId}`);
+          return { replyText: `ok:${requestId}` };
+        },
+        interruptTurn: async () => {
+          timeline.push("interrupt:start");
+          await new Promise((r) => setTimeout(r, 80));
+          timeline.push("interrupt:done");
+        }
+      }
+    }
+  });
+  const q3 = new CodingChatQueue({ dir: path.join(tmp, "queue-serial"), writeRouter: router2 });
+  t.after(() => q3.close());
+  q3.enqueue(chat.chatId, { requestId: "req_slow", text: "Long turn" });
+  const drainP = q3.drain(chat.chatId);
+  await turn1Started;
+  q3.enqueue(chat.chatId, { requestId: "req_urgent", text: "Urgent turn", sendNow: true });
+  await q3.sendNow(chat.chatId, "req_urgent");
+  await drainP;
+  assert.ok(timeline.indexOf("interrupt:done") > timeline.indexOf("interrupt:start"));
+  assert.ok(
+    timeline.indexOf("start:req_urgent") > timeline.indexOf("interrupt:done"),
+    `expected urgent turn to start AFTER interrupt completed, got: ${JSON.stringify(timeline)}`
+  );
+
+  // 3. Remote Paseo chat with mismatched hostNodeId or serverId fails closed with 501
+  const aprStore = new CodingApprovalStore({ dir: path.join(tmp, "apr-r2") });
+  const localBridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "hub-local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        sendPrompt: async () => { throw new Error("must not send remote chat to local paseo"); }
+      }
+    })
+  });
+  t.after(() => localBridge.close());
+  const remoteHostChat = store.createChat({
+    projectId: proj.projectId,
+    title: "Remote Host Paseo",
+    executionState: "linked_live",
+    hostNodeId: "paired-mac-2",
+    executionBinding: { mode: "linked_live", runner: "paseo", hostNodeId: "paired-mac-2", externalRef: "mac2.ag_remote" }
+  });
+  const remoteServerChat = store.createChat({
+    projectId: proj.projectId,
+    title: "Remote Server Prefix Paseo",
+    executionState: "linked_live",
+    hostNodeId: "local",
+    executionBinding: { mode: "linked_live", runner: "paseo", hostNodeId: "local", externalRef: "remote-srv.ag_remote" }
+  });
+  const hostRouter = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: { paseo: localBridge.asWriteRunner() }
+  });
+  assert.equal(hostRouter.hasRunner(chat), true);
+  assert.equal(hostRouter.hasRunner(remoteHostChat), false);
+  assert.equal(hostRouter.hasRunner(remoteServerChat), false);
+  await assert.rejects(() => hostRouter.preflight(remoteHostChat), (e) => e.status === 501);
+  await assert.rejects(() => hostRouter.preflight(remoteServerChat), (e) => e.status === 501);
+
+  // 5. Split-chunk secret redaction in PaseoStreamBridge deltas & permission cards
+  const emittedEvents = [];
+  const redactBridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    onEvent: (ev, payload) => emittedEvents.push({ ev, payload })
+  });
+  t.after(() => redactBridge.close());
+  const secretPart1 = "Token is sk-ant-api03-SPLIT";
+  const secretPart2 = "SECRETKEYVALUE9876543210 end. " + "x".repeat(140);
+  await redactBridge.handleStreamFrame({ type: "delta", agentId: "ag_r2", delta: secretPart1 });
+  await redactBridge.handleStreamFrame({ type: "delta", agentId: "ag_r2", delta: secretPart2 });
+  await redactBridge.handleStreamFrame({ type: "assistant_message", agentId: "ag_r2", messageId: "m_r2", text: `${secretPart1}${secretPart2}` });
+  const allDeltaText = emittedEvents
+    .filter((e) => e.ev === "coding-event" && e.payload.type === "delta")
+    .map((e) => e.payload.text)
+    .join("");
+  assert.doesNotMatch(allDeltaText, /sk-ant-api03|SECRETKEYVALUE/);
+  assert.match(allDeltaText, /\[(?:REDACTED:ANTHROPIC_KEY|redacted)\]/i);
+  await redactBridge.handleStreamFrame({
+    type: "permission_request",
+    agentId: "ag_r2",
+    permission: { id: "perm_sec", title: "Run ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890", command: "curl -H 'Authorization: Bearer secret_token_1234567890'" }
+  });
+  const permCard = aprStore.get("apr_paseo_perm_sec");
+  assert.doesNotMatch(permCard.title, /ghp_/);
+  assert.doesNotMatch(permCard.command, /secret_token_1234567890/);
+
+  // 4. Hosted interface proactively connects configured PaseoStreamBridge on listen()
+  let proactiveConnected = false;
+  let streamCb = null;
+  const hostedDir = path.join(tmp, "hosted-paseo");
+  fs.mkdirSync(hostedDir, { recursive: true });
+  const hostedRuntime = { tools: { register() {}, unregister() {} } };
+  const app = createHostedInterface(hostedRuntime, {
+    host: "127.0.0.1",
+    port: 0,
+    tickerMs: 0,
+    dataDir: hostedDir,
+    codingPaseoUrl: "ws://127.0.0.1:6767/ws",
+    codingPaseoClientFactory: () => ({
+      connect: async () => { proactiveConnected = true; },
+      onStream: (fn) => { streamCb = fn; return () => { streamCb = null; }; },
+      close: async () => {},
+      agents: {}
+    })
+  });
+  await app.listen();
+  t.after(async () => { await app.close(); });
+  for (let i = 0; i < 20 && !proactiveConnected; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(proactiveConnected, true, "expected PaseoStreamBridge to connect proactively on listen()");
+  assert.equal(typeof streamCb, "function", "expected onStream subscription active before any write");
 });

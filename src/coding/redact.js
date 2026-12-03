@@ -197,3 +197,121 @@ export function redactCodingEvent(event) {
     droppedFields: [...droppedSet]
   };
 }
+
+const STREAM_SECRET_PREFIXES = [
+  "-----begin",
+  "sk-ant-",
+  "sk-proj-",
+  "sk-svcacct-",
+  "sk-admin-",
+  "sk-",
+  "ghp_",
+  "gho_",
+  "ghu_",
+  "ghs_",
+  "ghr_",
+  "github_pat_",
+  "akia",
+  "asia",
+  "xoxb-",
+  "xoxa-",
+  "xoxp-",
+  "xoxr-",
+  "xoxs-",
+  "eyj",
+  "gaaaaa",
+  "authorization:",
+  "bearer"
+];
+
+// Boundary-aware stream redactor: prevents secrets split across adjacent token
+// chunks (e.g. `sk-ant-` + `api03-...`, `ghp_` + `...`, multi-chunk PEM keys)
+// from leaking before the full token arrives, while letting ordinary non-secret
+// text stream immediately without artificial buffering.
+export class StreamingSecretRedactor {
+  constructor({ holdbackChars = 128 } = {}) {
+    this.holdbackChars = Math.max(32, Number(holdbackChars) || 128);
+    this.raw = "";
+    this.emittedSafeLen = 0;
+  }
+
+  _safePrefixLen(redactedText) {
+    let cut = redactedText.length;
+
+    // 1. Hold back any unclosed PEM private key block.
+    const pemStart = redactedText.lastIndexOf("-----BEGIN ");
+    if (pemStart >= 0) {
+      const pemEnd = redactedText.indexOf("-----END ", pemStart);
+      if (pemEnd < 0 || redactedText.indexOf("PRIVATE KEY-----", pemEnd) < 0) {
+        cut = Math.min(cut, pemStart);
+      }
+    }
+
+    // 2. Inspect trailing window for in-progress Authorization/Bearer headers or env assignments.
+    const winStart = Math.max(0, redactedText.length - this.holdbackChars);
+    const tail = redactedText.slice(winStart);
+    const authMatch = /(?:authorization:\s*(?:bearer\s*)?|bearer\s+)[A-Za-z0-9._~+/=-]*$/i.exec(tail);
+    if (authMatch) {
+      cut = Math.min(cut, winStart + authMatch.index);
+    }
+    const envMatch = /(?:api[_-]?key|token|secret|password|passwd|auth)\s*[:=]\s*[^\s\n]*$/i.exec(tail);
+    if (envMatch) {
+      cut = Math.min(cut, winStart + envMatch.index);
+    }
+
+    // 3. Check the trailing non-whitespace token for any partial or in-progress secret prefix.
+    const lastWs = Math.max(
+      redactedText.lastIndexOf(" "),
+      redactedText.lastIndexOf("\n"),
+      redactedText.lastIndexOf("\r"),
+      redactedText.lastIndexOf("\t")
+    );
+    const tokStart = lastWs + 1;
+    if (tokStart < redactedText.length) {
+      const tokLower = redactedText.slice(tokStart).toLowerCase();
+      // Strip leading quotes/brackets/punctuation that might wrap a token (e.g. `"sk-ant-`).
+      const stripped = tokLower.replace(/^["'`([{<:=]+/, "");
+      const couldBeSecret = Boolean(stripped) && (
+        STREAM_SECRET_PREFIXES.some((p) => stripped.startsWith(p) || p.startsWith(stripped))
+        || /=$|:$/.test(tokLower)
+      );
+      if (couldBeSecret) {
+        cut = Math.min(cut, tokStart);
+      }
+    }
+
+    // 4. Never slice in the middle of a `[REDACTED:...]` tag.
+    const openBracket = redactedText.lastIndexOf("[REDACTED:", cut);
+    if (openBracket >= 0) {
+      const closeBracket = redactedText.indexOf("]", openBracket);
+      if (closeBracket < 0 || closeBracket >= cut) {
+        cut = Math.min(cut, openBracket);
+      }
+    }
+
+    return Math.max(0, cut);
+  }
+
+  push(chunk) {
+    const piece = String(chunk ?? "");
+    if (!piece) return "";
+    this.raw += piece;
+    const fullSafe = redactCodingText(this.raw).text;
+    const safeLimit = this._safePrefixLen(fullSafe);
+    if (safeLimit <= this.emittedSafeLen) return "";
+    const delta = fullSafe.slice(this.emittedSafeLen, safeLimit);
+    this.emittedSafeLen = safeLimit;
+    return delta;
+  }
+
+  text() {
+    return redactCodingText(this.raw).text;
+  }
+
+  flush() {
+    const fullSafe = redactCodingText(this.raw).text;
+    const delta = fullSafe.length > this.emittedSafeLen ? fullSafe.slice(this.emittedSafeLen) : "";
+    this.emittedSafeLen = fullSafe.length;
+    return { delta, text: fullSafe };
+  }
+}

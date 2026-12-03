@@ -5192,6 +5192,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             // daemon as soon as that daemon is listening.
             ensureImessageBridge();
           }
+          // Connect configured Paseo stream bridge immediately on startup so
+          // live agent deltas and pending permission cards surface without waiting for a write.
+          if (options.codingPaseoAutoConnect !== false) {
+            getCodingPaseoBridge()?.connect().catch(() => {});
+          }
           const address = server.address();
           const actualPort = typeof address === "object" && address ? address.port : port;
           resolve({ host, port: actualPort, url: `http://${host}:${actualPort}` });
@@ -5228,6 +5233,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         runtime.mcp?.disconnectAll?.().catch(() => {});
         Promise.resolve(channelsStopped)
           .then(() => computerExecutor?.close?.())
+          .catch(() => {})
+          .then(() => codingChatQueue?.close?.())
+          .catch(() => {})
+          .then(() => codingPaseoBridge?.close?.())
           .catch(() => {})
           .then(() => codingStore?.close?.())
           .catch(() => {})

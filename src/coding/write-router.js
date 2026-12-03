@@ -48,7 +48,9 @@ export class CodingWriteRouter {
   hasRunner(chat) {
     const runnerKey = String(chat?.executionBinding?.runner ?? chat?.provider ?? "").toLowerCase();
     const runner = this.runners.get(runnerKey);
-    return Boolean(runner && typeof runner.sendTurn === "function");
+    if (!runner || typeof runner.sendTurn !== "function") return false;
+    if (typeof runner.canHandle === "function" && !runner.canHandle(chat)) return false;
+    return true;
   }
 
   async preflight(chat) {
@@ -120,6 +122,13 @@ export class CodingWriteRouter {
       throw new WriteRouteRefusedError(
         "runner_unavailable",
         `No live runner registered for '${runnerKey || "unknown"}'.`,
+        { status: 501 }
+      );
+    }
+    if (typeof runner.canHandle === "function" && !runner.canHandle(chat)) {
+      throw new WriteRouteRefusedError(
+        "runner_host_mismatch",
+        `Live runner '${runnerKey}' cannot target host '${hostNodeId}' (${externalRef ?? "unbound"}).`,
         { status: 501 }
       );
     }

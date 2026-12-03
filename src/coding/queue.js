@@ -45,6 +45,7 @@ export class CodingChatQueue {
     this.queues = new Map();
     this.draining = new Set();
     this.activeControllers = new Map();
+    this.interrupting = new Map();
     this.holdTimers = new Map();
     this._loadAll();
   }
@@ -126,9 +127,14 @@ export class CodingChatQueue {
           recovered.push({ chatId, requestId: item.requestId, status: item.status });
           changed = true;
         } else if (item.heldUntil && Date.parse(item.heldUntil) <= this.now()) {
+          if (item.status === "editing") item.status = "queued";
           item.heldUntil = null;
           item.heldBy = null;
+          item.updatedAt = nowIso;
+          item.revision += 1;
           changed = true;
+        } else if (item.status === "editing" && item.heldUntil) {
+          this._scheduleHoldWakeup(chatId, item.heldUntil);
         }
       }
       if (changed) {
@@ -296,10 +302,23 @@ export class CodingChatQueue {
     this._save(chatId);
     this._emit(chatId);
 
-    // Interrupt any currently active turn on the SAME bound runner (never spawns a 2nd writer!).
-    const ctrl = this.activeControllers.get(chatId);
-    if (ctrl) ctrl.abort();
-    await this.writeRouter.interruptActiveTurn(chatId);
+    // Interrupt any currently active turn on the SAME bound runner (never spawns a 2nd writer!),
+    // and serialize drain() so the replacement turn waits until provider interruption finishes.
+    const prevInterrupt = this.interrupting.get(chatId);
+    const interruptPromise = (async () => {
+      try { if (prevInterrupt) await prevInterrupt; } catch { /* ignore */ }
+      const ctrl = this.activeControllers.get(chatId);
+      if (ctrl) ctrl.abort();
+      await this.writeRouter.interruptActiveTurn(chatId);
+    })();
+    this.interrupting.set(chatId, interruptPromise);
+    try {
+      await interruptPromise;
+    } finally {
+      if (this.interrupting.get(chatId) === interruptPromise) {
+        this.interrupting.delete(chatId);
+      }
+    }
     return { ...item };
   }
 
@@ -308,6 +327,9 @@ export class CodingChatQueue {
     this.draining.add(chatId);
     try {
       while (true) {
+        while (this.interrupting.has(chatId)) {
+          try { await this.interrupting.get(chatId); } catch { /* ignore */ }
+        }
         const items = this._items(chatId);
         // Release expired edit holds before checking head of queue.
         for (const it of items) {
