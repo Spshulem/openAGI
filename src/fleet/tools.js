@@ -10,11 +10,12 @@ import crypto from "node:crypto";
 import { isOwnerPrincipal } from "../owner-authority.js";
 import { isVerifiedApprovalActor } from "../approval-executor.js";
 import { SUPERVISOR_PREFIX, threadHealth } from "./classify.js";
-import { normalizeBatchCardsInput, selectBatchTargetCards } from "./coordinator.js";
+import { isFinishedNoticeCard, normalizeBatchCardsInput, selectBatchTargetCards } from "./coordinator.js";
 import { ACTIVE_WORK_TOOL_NAMES, registerActiveWorkTools } from "./active-work.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
 import { AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES } from "./preferences.js";
 import { registerVoiceTools } from "./voice-tools.js";
+import { MAX_OWNER_TEXT, sha256Hex } from "./handoff-blobs.js";
 
 const SOURCE = "integration:fleet-supervisor";
 // Match PendingActionStore's 2-hour chat confirmation window for non-ephemeral
@@ -56,6 +57,9 @@ const minutesSince = (iso, now) => {
   return Number.isFinite(ms) ? Math.max(0, Math.round((now - ms) / 60_000)) : null;
 };
 const MESSAGE_MAX = 2000;
+// fleet_send_message carries the owner's text whole (a long one goes to the
+// chat as a lossless file, with a pointer saying so), never cut to fit.
+const SEND_MESSAGE_MAX = MAX_OWNER_TEXT;
 const digest = (value) => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
 const HEALTH_ORDER = { red: 0, yellow: 1, green: 2, gray: 3 };
 const MAX_THREADS = 60;
@@ -217,6 +221,7 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
         return p ? {
           portfolioSummary: {
             totals: p.totals,
+            ...(p.freshness ? { freshness: { status: p.freshness.status, banner: p.freshness.banner } } : {}),
             projects: (p.projects ?? []).slice(0, 15).map((proj) => ({
               name: proj.name,
               running: proj.counts.running,
@@ -315,19 +320,22 @@ export function registerFleetTools(registry, supervisor) {
     handler: (args) => fleetThread(supervisor, args) });
   if (typeof supervisor.sendOwnerMessage === "function") registry.register({ name: "fleet_send_message", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
     description: "Send the owner's own message to one coding thread the supervisor watches (key from fleet_status or fleet_search). For Paseo sessions (`paseo:<serverId>.<agentId>`): if the session is mid-turn, messages queue cleanly behind the active turn by default (`queue` defaults to true for busy Paseo sessions; pass `queue: false` only if you want to steer/interrupt immediately) and deliver automatically once the turn finishes—NEVER create a new 'Continue'/'Resume' session just because an existing session is busy. Images attached to this Supervisor turn are automatically forwarded alongside the message (unless `forwardImages: false`), and setting `attachRecentImages: true` attaches images from an earlier message in this Supervisor conversation. Runs immediately on the owner's instruction when Auto-Approve is on. Pass the owner's explicit directive faithfully—never silently rewrite an explicit owner instruction into 'read-only' or 'do not do X' and claim it is underway. A blocked or failed delivery is NOT success; report the detail.",
-    parameters: { type: "object", properties: { key: { type: "string", maxLength: KEY_MAX }, message: { type: "string", minLength: 1, maxLength: MESSAGE_MAX }, queue: { type: "boolean", description: "Paseo: queues behind an active turn by default when the session is busy (pass false to steer/interrupt immediately). Conductor: true queues behind running background tasks; default sends now (⌘↩)." }, forwardImages: { type: "boolean", description: "Paseo only: forward images attached to this Supervisor turn (default true)." }, attachRecentImages: { type: "boolean", description: "Paseo only: attach image(s) from the owner's recent message in this conversation when none are attached on this exact turn (e.g. 'can you attach it?')." } }, required: ["key", "message"], additionalProperties: false },
-    prepareApprovalArgs: (args) => fleetTarget(supervisor, args),
+    parameters: { type: "object", properties: { key: { type: "string", maxLength: KEY_MAX }, message: { type: "string", minLength: 1, maxLength: SEND_MESSAGE_MAX, description: "Your own words to the chat. To pass on text the owner wrote, use verbatim instead of retyping it." }, verbatim: { type: "object", description: "Forward the owner's own text from their current message exactly, instead of retyping it: { whole: true } for their whole message, or { from, to } with the exact opening and closing words of the span (each must appear once). Long text is delivered whole as a file with a pointer; never split it into several sends.", properties: { whole: { type: "boolean" }, from: { type: "string", minLength: 8, maxLength: 300 }, to: { type: "string", minLength: 8, maxLength: 300 } }, additionalProperties: false }, note: { type: "string", maxLength: MESSAGE_MAX, description: "With verbatim: a short line of your own put before the owner's text." }, queue: { type: "boolean", description: "Paseo: queues behind an active turn by default when the session is busy (pass false to steer/interrupt immediately). Conductor: true queues behind running background tasks; default sends now (⌘↩)." }, forwardImages: { type: "boolean", description: "Paseo only: forward images attached to this Supervisor turn (default true)." }, attachRecentImages: { type: "boolean", description: "Paseo only: attach image(s) from the owner's recent message in this conversation when none are attached on this exact turn (e.g. 'can you attach it?')." } }, required: ["key"], additionalProperties: false },
+    prepareApprovalArgs: (args, context) => fleetTarget(supervisor, withVerbatim(args, context)),
     // Valid while its chat is and the owner has not written to it since;
     // a day at most. The send itself checks the chat again as it goes out.
     approvalTtlMs: 24 * 60 * 60_000,
     approvalStillValid: (args, action) => fleetSendStillValid(supervisor, args, action),
     // One card per chat, thread and text: a repeated ask reuses it.
     approvalDedupeKey: (args, context) => `fleet-send:${digest([context?.sessionId ?? null, args.key, args.message, args.queue ?? null, args.attachRecentImages === true])}`,
-    summarize: (args) => `Send to ${args.name} (${args.key})${args.queue === true ? (String(args.key ?? "").startsWith("paseo:") ? ", queued behind its active turn" : ", queued behind its background tasks") : ""}:\n${args.message}`,
+    summarize: (args) => `Send to ${args.name} (${args.key})${args.queue === true ? (String(args.key ?? "").startsWith("paseo:") ? ", queued behind its active turn" : ", queued behind its background tasks") : ""}:\n${sendPreview(args.message)}`,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
       const images = String(args.key ?? "").startsWith("paseo:") ? resolveFleetTurnImages(args, context) : null;
       const idempotencyKey = typeof context?.__confirmationActionId === "string" ? context.__confirmationActionId : null;
+      // A direct (already approved) call may still carry verbatim: resolve it
+      // against this turn; an approval card was pinned to exact text already.
+      if (typeof args.message !== "string" || !args.message.trim()) args = withVerbatim(args, context);
       return deliveryReceipt(await supervisor.sendOwnerMessage(args.key, args.message, { ...(typeof args.queue === "boolean" ? { queue: args.queue } : {}), ...(images ? { images } : {}), ...(idempotencyKey ? { idempotencyKey } : {}) }));
     } });
   if (typeof supervisor.screenThread === "function") registry.register({ name: "fleet_screen", source: SOURCE, sideEffects: false, untrustedOutput: true,
@@ -575,12 +583,12 @@ export function registerFleetTools(registry, supervisor) {
       });
     } });
   if (typeof supervisor.batchActCards === "function") registry.register({ name: "fleet_batch_cards", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Batch-act on multiple open Supervisor decision cards in one turn (e.g. `op: 'merge_green'` to merge all conflict-free green PR cards with live preflight, `op: 'defer'` (Later: snooze, they come back) with `filter: 'questions'` or `'all'`, `op: 'fix_ci'` for failing PRs, or explicit `cardIds`).",
+    description: "Batch-act on multiple open Supervisor decision cards in one turn (e.g. `op: 'merge_green'` to merge all conflict-free green PR cards with live preflight, `op: 'defer'` (Later: snooze, they come back) with `filter: 'questions'` or `'all'`, `op: 'fix_ci'` for failing PRs, or explicit `cardIds`). To clear finished notices and FYIs that wait on nobody, use `op: 'dismiss'` with `filter: 'finished'`: it never touches a card that waits on the owner.",
     parameters: {
       type: "object",
       properties: {
         op: { type: "string", enum: ["merge_green", "defer", "dismiss", "fix_ci", "primary", "secondary", "merge", "answer", "reply"] },
-        filter: { type: "string", enum: ["green_prs", "ci_failed", "questions", "non_pr", "all"] },
+        filter: { type: "string", enum: ["green_prs", "ci_failed", "questions", "non_pr", "finished", "all"] },
         cardIds: { type: "array", items: { type: "string", maxLength: 120 }, maxItems: 25 },
         value: { type: "string", maxLength: MESSAGE_MAX }
       },
@@ -598,7 +606,16 @@ export function registerFleetTools(registry, supervisor) {
         const results = [];
         let succeeded = 0;
         let halted = 0;
+        const stillFinished = args.onlyFinished === true
+          ? new Set((Array.isArray(readState(supervisor).cards) ? readState(supervisor).cards : []).filter(isFinishedNoticeCard).map((card) => card.id))
+          : null;
         for (const target of args.pinnedTargets) {
+          if (stillFinished && !stillFinished.has(target.cardId)) {
+            halted += 1;
+            results.push({ cardId: target.cardId, headline: clip(target.headline ?? target.cardId, 100), prRef: target.prRef ?? null, ok: false, status: "skipped",
+              detail: "It now waits on you (or is gone), so it was not cleared." });
+            continue;
+          }
           const outcome = await supervisor.actCard(target.cardId, {
             op: target.op,
             ...(target.value != null ? { value: target.value } : {}),
@@ -1024,20 +1041,64 @@ function fleetBatchCardsTarget(supervisor, args = {}) {
     .map((t) => `${t.headline} (${t.actionLabel})`)
     .join("; ");
   const suffix = pinnedTargets.length > 3 ? ` +${pinnedTargets.length - 3} more` : "";
+  const finished = normFilter === "finished";
   return {
     op: cardOp,
     cardIds: pinnedTargets.map((t) => t.cardId),
     pinnedTargets,
+    // Re-checked when it runs: a card that waits on the owner by then is skipped.
+    ...(finished ? { onlyFinished: true } : {}),
     ...(explicitValue ? { value: explicitValue } : {}),
-    summaryLabel: clip(`Batch ${normOp} (${pinnedTargets.length} card${pinnedTargets.length === 1 ? "" : "s"}): ${preview}${suffix}`, 180)
+    summaryLabel: finished
+      ? clip(`Clear ${pinnedTargets.length} finished notice${pinnedTargets.length === 1 ? "" : "s"} (no decisions): ${preview}${suffix}`, 180)
+      : clip(`Batch ${normOp} (${pinnedTargets.length} card${pinnedTargets.length === 1 ? "" : "s"}): ${preview}${suffix}`, 180)
   };
+}
+
+// The owner's own text, taken from their current message exactly (no model
+// retyping): the whole message, or the span from a unique opening phrase to
+// a unique closing phrase. A `note` of the Supervisor's own goes first.
+export function resolveVerbatim(ownerText, spec) {
+  const text = typeof ownerText === "string" ? ownerText : "";
+  if (!text) throw new Error("verbatim needs the owner's message in this turn; there is none to forward.");
+  if (spec === "owner_message" || spec?.whole === true) return text;
+  const from = typeof spec?.from === "string" ? spec.from : "";
+  const to = typeof spec?.to === "string" ? spec.to : "";
+  if (!from || !to) throw new Error("verbatim needs { whole: true } or { from, to }.");
+  const start = text.indexOf(from);
+  if (start < 0) throw new Error(`verbatim.from was not found in the owner's message: "${clip(from, 60)}". Copy its exact opening words.`);
+  if (text.indexOf(from, start + 1) >= 0) throw new Error(`verbatim.from appears more than once in the owner's message: "${clip(from, 60)}". Use a longer, unique opening.`);
+  const endAt = text.indexOf(to, start);
+  if (endAt < 0) throw new Error(`verbatim.to was not found after verbatim.from: "${clip(to, 60)}". Copy the span's exact closing words.`);
+  if (text.indexOf(to, endAt + 1) >= 0) throw new Error(`verbatim.to appears more than once after verbatim.from: "${clip(to, 60)}". Use a longer, unique ending.`);
+  return text.slice(start, endAt + to.length);
+}
+
+function withVerbatim(args = {}, context = {}) {
+  if (args?.verbatim === undefined || args?.verbatim === null) return args;
+  const span = resolveVerbatim(context?.__turn?.intent, args.verbatim);
+  const note = typeof args.note === "string" && args.note.trim() ? `${args.note.trim()}\n\n` : "";
+  const { verbatim: _v, note: _n, ...rest } = args;
+  return { ...rest, message: `${note}${span}`, verbatimChars: span.length };
+}
+
+// What an approval card shows of a send: the whole of a short one; a long
+// one by size, checksum, and its first and last lines, so the card stays
+// readable while pinning exactly what goes out.
+function sendPreview(message) {
+  const text = String(message ?? "");
+  if (text.length <= 1200) return text;
+  return `${text.length.toLocaleString("en-US")} characters, sha256 ${sha256Hex(Buffer.from(text, "utf8")).slice(0, 16)}, sent whole as one handoff (as a file if it is longer than a chat message):\n${text.slice(0, 500)}\n[…]\n${text.slice(-300)}`;
 }
 
 // Pins the exact thread and text the owner approves.
 function fleetTarget(supervisor, args = {}) {
   const key = typeof args?.key === "string" ? args.key.trim() : "";
+  // Exact text: only surrounding whitespace is dropped (the fleet computer
+  // carries long text whole, as a file). The same trim on every path keeps
+  // one text's checksum the same wherever it is computed.
   const message = typeof args?.message === "string" ? args.message.trim() : "";
-  if (!message || message.length > MESSAGE_MAX) throw new Error(`Message must be 1-${MESSAGE_MAX} characters.`);
+  if (!message || message.length > SEND_MESSAGE_MAX) throw new Error(`Message must be 1-${SEND_MESSAGE_MAX.toLocaleString("en-US")} characters; pass the owner's text with verbatim rather than retyping it.`);
   const row = (readState(supervisor).snapshot?.threads ?? []).find((item) => item?.key === key);
   const forwardImages = typeof args?.forwardImages === "boolean" ? { forwardImages: args.forwardImages } : {};
   const queueOpt = typeof args?.queue === "boolean" ? { queue: args.queue } : {};

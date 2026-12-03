@@ -19,7 +19,7 @@ const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 // reads, before calling the outcome unknown. Reads only; nothing is merged
 // on a state the preflight has not seen.
 const MERGEABILITY_REREAD_DELAYS_MS = [2_000, 4_000];
-const PR_VIEW_FIELDS = "state,isDraft,mergeStateStatus,mergeable,reviewDecision,headRefOid,statusCheckRollup,url";
+const PR_VIEW_FIELDS = "state,isDraft,mergeStateStatus,mergeable,reviewDecision,headRefOid,statusCheckRollup,url,mergedAt";
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const FAILED_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"]);
 const FAILED_STATES = new Set(["FAILURE", "ERROR"]);
@@ -114,7 +114,7 @@ export async function executeSafePrMerge({
   // merged with another caller's (each preflight is its own fresh read), and
   // is never repeated after a throttle: the owner taps Merge again, which
   // re-runs this whole preflight first.
-  const run = (bin, args, options) => throttledGh(rawRun, bin, args, options, { throttle, background: false, coalesce: false });
+  const run = (bin, args, options) => throttledGh(rawRun, bin, args, options, { throttle, background: false, coalesce: false, caller: "merge:preflight" });
   const held = throttle.blocking({ background: false });
   if (held) return rateLimitedHalt(prRef, held, { step: "before" });
 
@@ -155,7 +155,7 @@ export async function executeSafePrMerge({
 
   const state = String(view.state ?? "").toUpperCase();
   if (state === "MERGED") {
-    return { status: "already_merged", prRef, url: view.url ?? null, detail: `${prRef} is already merged.` };
+    return { status: "already_merged", prRef, url: view.url ?? null, mergedAt: view.mergedAt ?? null, detail: `${prRef} is already merged.` };
   }
   if (state !== "OPEN") {
     return { status: "halted", reason: "pr_closed", prRef, detail: `${prRef} is ${state.toLowerCase() || "closed"}; nothing was merged.` };
@@ -295,6 +295,7 @@ export async function executeSafePrMerge({
           status: "already_merged",
           prRef,
           url: view.url ?? null,
+          mergedAt: preflight.mergedAt ?? view.mergedAt ?? null,
           detail: preflight.detail ?? `${prRef} is already merged.`
         };
       }
@@ -762,7 +763,7 @@ class GithubThrottled extends Error {
 
 function adminMergeRun(rawRun, throttle) {
   return async (bin, args, options) => {
-    const res = await throttledGh(rawRun, bin, args, options, { throttle, background: false, coalesce: false });
+    const res = await throttledGh(rawRun, bin, args, options, { throttle, background: false, coalesce: false, caller: "merge:admin-preflight" });
     if (res.throttled) throw new GithubThrottled(res.cooldown ?? throttle.blocking({ background: false }));
     return res;
   };
@@ -801,7 +802,7 @@ async function adminMergePreflight({ prRef, expectedHeadSha, config, ghBin, run 
     [
       "pr", "view", String(parsed.number),
       "--repo", parsed.repo,
-      "--json", "state,isDraft,mergeStateStatus,mergeable,reviewDecision,headRefOid,baseRefName,statusCheckRollup,url,title"
+      "--json", "state,isDraft,mergeStateStatus,mergeable,reviewDecision,headRefOid,baseRefName,statusCheckRollup,url,title,mergedAt"
     ],
     { timeoutMs: 25_000 }
   );
@@ -816,7 +817,7 @@ async function adminMergePreflight({ prRef, expectedHeadSha, config, ghBin, run 
   }
 
   const state = String(view.state ?? "").toUpperCase();
-  if (state === "MERGED") return { ok: false, status: "already_merged", reason: "already_merged", prRef: ref, url: view.url ?? null, detail: `${ref} is already merged.` };
+  if (state === "MERGED") return { ok: false, status: "already_merged", reason: "already_merged", prRef: ref, url: view.url ?? null, mergedAt: view.mergedAt ?? null, detail: `${ref} is already merged.` };
   if (state !== "OPEN") return halt("pr_closed", ref, `${ref} is ${state.toLowerCase() || "closed"}; nothing was merged.`);
   if (view.isDraft === true) return halt("draft_pr", ref, `${ref} is still a draft PR.`);
 
@@ -994,7 +995,7 @@ export async function executeAdminMerge({
     ghBin,
     ["pr", "merge", String(parsed.number), "--repo", parsed.repo, "--admin", "--squash", "--match-head-commit", consentSha],
     { timeoutMs: 30_000 },
-    { throttle, background: false, coalesce: false }
+    { throttle, background: false, coalesce: false, caller: "merge" }
   );
   // Refused for the limit: GitHub ran no merge. Stop; never retried.
   if (res.throttled) {

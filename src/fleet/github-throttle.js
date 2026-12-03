@@ -59,7 +59,7 @@ export function readRateLimit(stdout) {
   const rate = body?.data?.rateLimit;
   if (!rate || !Number.isFinite(Number(rate.remaining))) return null;
   const resetAt = Number.isFinite(Date.parse(rate.resetAt ?? "")) ? rate.resetAt : null;
-  return { remaining: Number(rate.remaining), resetAt };
+  return { remaining: Number(rate.remaining), resetAt, ...(Number.isFinite(Number(rate.cost)) ? { cost: Number(rate.cost) } : {}) };
 }
 
 function hhmm(ms) {
@@ -82,6 +82,8 @@ export class GithubThrottle {
     this.primaryStreak = 0;
     this.secondaryStreak = 0;
     this.inflight = new Map();
+    // Optional (usage-meter.js): told of every call, hold and shared read.
+    this.meter = null;
     this.configure({ file });
   }
 
@@ -270,6 +272,11 @@ export class GithubThrottle {
     this.save();
     try {
       const result = await run(ghBin, ["api", "graphql", "-f", PROBE_QUERY], { timeoutMs: PROBE_TIMEOUT_MS });
+      // The probe is a GraphQL request of its own (not sent through the
+      // throttle it resolves): metered like any other, failed or not.
+      const probeFailed = Boolean(result?.error) || result?.code !== 0;
+      const probeCost = readRateLimit(result?.stdout)?.cost;
+      meterGh(this, { calls: 1, points: Number.isFinite(probeCost) ? probeCost : 1, failed: probeFailed ? 1 : 0 });
       // The probe's answer is read like any other when it says something new:
       // a secondary limit with Retry-After is kept, and a rateLimit block
       // sets the budget (a known reset, or a new window). The same "used up"
@@ -279,7 +286,10 @@ export class GithubThrottle {
       const seen = classifyGithubThrottle(`${failed ? `${result?.stderr ?? ""}\n${result?.error ?? ""}\n` : ""}${graphqlErrorText(result?.stdout)}`);
       const sameAgain = seen?.kind === "primary" && !readRateLimit(result?.stdout)?.resetAt && !seen.retryAfterSec;
       if (!sameAgain) this.observe(result);
-    } catch { /* keep the estimated hold */ }
+    } catch {
+      // Keep the estimated hold; the attempt still counts.
+      meterGh(this, { calls: 1, points: 1, failed: 1 });
+    }
     return this.current();
   }
 
@@ -296,13 +306,34 @@ export const githubThrottle = new GithubThrottle();
 // until when (throttled: true), so every caller's existing "GitHub could not
 // answer" path handles it. coalesce: an identical read already in flight is
 // shared, not repeated (never for a mutation such as a merge).
-export async function throttledGh(run, ghBin, args, options = {}, { throttle = githubThrottle, background = true, coalesce = true } = {}) {
+function meterGh(throttle, record) {
+  if (typeof throttle?.meter !== "function") return;
+  try { throttle.meter(record); } catch { /* metering never fails a call */ }
+}
+
+// caller: a short label for the usage meter's per-caller breakdown
+// ("scan:full", "scan:probe", "branch-lookup", "merge", ...); never a secret.
+export async function throttledGh(run, ghBin, args, options = {}, { throttle = githubThrottle, background = true, coalesce = true, caller = null } = {}) {
   const held = throttle.blocking({ background });
-  if (held) return { code: 1, stdout: "", stderr: held.message, throttled: true, cooldown: held };
+  if (held) {
+    meterGh(throttle, { held: 1, caller });
+    return { code: 1, stdout: "", stderr: held.message, throttled: true, cooldown: held };
+  }
   const key = coalesce ? `${ghBin}\u0000${args.join("\u0000")}` : null;
-  if (key && throttle.inflight.has(key)) return throttle.inflight.get(key);
+  if (key && throttle.inflight.has(key)) {
+    meterGh(throttle, { coalesced: 1, caller });
+    return throttle.inflight.get(key);
+  }
   const call = (async () => {
     const result = await run(ghBin, args, options);
+    const failed = Boolean(result?.error) || result?.code !== 0;
+    // GraphQL reports each query's own cost. `gh pr …` (list, view, merge,
+    // checks) runs on GraphQL too: at least one point. A REST `gh api` call
+    // draws on the REST quota, not GraphQL points.
+    const graphql = args[0] === "api" && args[1] === "graphql";
+    const cost = readRateLimit(result?.stdout)?.cost;
+    const points = graphql ? (Number.isFinite(cost) ? cost : 1) : args[0] === "pr" ? 1 : 0;
+    meterGh(throttle, { calls: 1, points, failed: failed ? 1 : 0, caller });
     const seen = throttle.observe(result);
     if (seen && throttle.needsProbe()) await throttle.probe(run, ghBin);
     return seen ? { ...result, throttled: true, cooldown: throttle.blocking({ background: false }) } : result;

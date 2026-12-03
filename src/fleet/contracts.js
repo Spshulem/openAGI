@@ -84,6 +84,22 @@ export function isSupervisorOwnPrompt(text) {
 
 const MIN = 60_000;
 
+// A failed send that may still have landed: the chat's previous delivery
+// has no confirmed turn, or Paseo could not say. Resending could duplicate
+// it, so only the owner resumes those (paseo-delivery says "no automatic
+// resend"). Every other failure delivered nothing, and the Supervisor
+// retries it itself after a backoff (store.retryUndelivered).
+export const UNCERTAIN_DELIVERY_RE = /no automatic resend|uncertain|unconfirmed|no confirmed turn|could not be checked|did not confirm|timed out/i;
+// The only failures the Supervisor treats as "nothing was sent": the send
+// stopped before anything left (the chat was busy, closed or unavailable,
+// changed since the scan, already being sent to, or held at a permission
+// prompt). Anything else, including wording no rule anticipated, may have
+// landed and stays the owner's (store.retryUndelivered never resumes it).
+export const DELIVERED_NOTHING_RE = /scan again before sending|^Paseo chat is active, closed, or unavailable|^A send to this Paseo chat is already in progress|pending permission prompt; a held handoff is never sent/i;
+// How long the Supervisor waits after a failure streak's last failed send
+// before it resumes sending on its own.
+export const UNDELIVERED_RETRY_MS = 2 * 60 * 60_000;
+
 export const DEFAULTS = Object.freeze({
   selfFix: Object.freeze({ mode: "propose", concurrency: 1, dailyCap: 3, wallMs: 2 * 60 * MIN, tokenCap: 6_000_000, rounds: 3, replayRetries: 1, reviewWaitMs: 25 * MIN }),
   tickMs: 5 * MIN,
@@ -418,6 +434,22 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
     push: (overrides.push ?? String(env.OPENAGI_FLEET_PUSH ?? "").trim()) || null,
     lookbackHours: overrides.lookbackHours ?? envNumber(env.OPENAGI_FLEET_LOOKBACK_HOURS, DEFAULTS.lookbackHours),
     tickMs: overrides.tickMs ?? envNumber(env.OPENAGI_FLEET_TICK_MS, DEFAULTS.tickMs),
+    // GitHub PR reads, apart from the scan's own cadence (a Paseo-only scan
+    // runs every 30-60 s for session signals). Open PRs get a cheap change
+    // probe every pollMs while something waits on them (CI running, merge
+    // state unknown, Codex not yet on the head, an open question) and every
+    // idleProbeMs otherwise; the full read (checks, threads, comments,
+    // files) runs only for a new PR, a probed change, an owner's Scan now,
+    // or the sparse catch-up: up to sparseMax PRs per poll whose full read
+    // is older than sparseMs. prCache: false reads every PR in full every
+    // scan, as before.
+    github: {
+      prCache: overrides.github?.prCache ?? !envOff(env.OPENAGI_FLEET_GITHUB_PR_CACHE),
+      pollMs: Math.max(60_000, overrides.github?.pollMs ?? envNumber(env.OPENAGI_FLEET_GITHUB_POLL_MS, 5 * MIN)),
+      idleProbeMs: Math.max(60_000, overrides.github?.idleProbeMs ?? envNumber(env.OPENAGI_FLEET_GITHUB_IDLE_POLL_MS, 15 * MIN)),
+      sparseMs: Math.max(5 * MIN, overrides.github?.sparseMs ?? envNumber(env.OPENAGI_FLEET_GITHUB_FULL_REFRESH_MS, 2 * 60 * MIN)),
+      sparseMax: Math.max(0, overrides.github?.sparseMax ?? envNumber(env.OPENAGI_FLEET_GITHUB_FULL_REFRESH_MAX, 5))
+    },
     bb3Host: overrides.bb3Host ?? (String(env.OPENAGI_FLEET_BB3_HOST ?? "").trim() || DEFAULT_BB3_HOST),
     lbUrl: overrides.lbUrl ?? (String(env.OPENAGI_FLEET_LB_URL ?? "").trim() || DEFAULT_LB_URL),
     managerRef: overrides.managerRef ?? (String(env.OPENAGI_FLEET_BB3_MANAGER ?? "").trim() || DEFAULT_MANAGER_REF),
@@ -470,6 +502,11 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
       provider: overrides.review?.provider ?? parseReviewProvider(env.OPENAGI_FLEET_REVIEW_PROVIDER),
       model: overrides.review?.model ?? (String(env.OPENAGI_FLEET_REVIEW_MODEL ?? "").trim() || null),
       intervalMs: overrides.review?.intervalMs ?? envNumber(env.OPENAGI_FLEET_REVIEW_MS, DEFAULT_REVIEW_MS),
+      // A question whose ask, thread and PR are unchanged is not sent to the
+      // model again on a timer (zero calls on an unchanged portfolio); the
+      // owner's Scan now still rechecks everything. OPENAGI_FLEET_REVIEW_RECHECK=1
+      // restores the timed recheck every intervalMs (with backoff).
+      recheckUnchanged: overrides.review?.recheckUnchanged ?? ["1", "true", "on", "yes"].includes(String(env.OPENAGI_FLEET_REVIEW_RECHECK ?? "").trim().toLowerCase()),
       timeoutMs: overrides.review?.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS,
       codexTimeoutMs: overrides.review?.codexTimeoutMs ?? DEFAULT_REVIEW_CODEX_TIMEOUT_MS
     },

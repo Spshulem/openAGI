@@ -10,10 +10,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { appendJsonLine, ensureDir, readJsonFile, writeJsonAtomic, writeTextAtomic } from "../file-utils.js";
 import { REMEDIES, suggestionPlan } from "./remedies.js";
-import { DEFAULTS, MODES, clampTail, clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
+import { DEFAULTS, DELIVERED_NOTHING_RE, MODES, UNCERTAIN_DELIVERY_RE, UNDELIVERED_RETRY_MS, clampTail, clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
 import { feedbackPatch, fixRevision, normalizeFeedback, normalizeFixRequest } from "./feedback.js";
 import { ACTION_LOG_MAX, DAY_MS, foldActions } from "./diagnose.js";
 import { defaultPreferences, normalizePreferences } from "./preferences.js";
+import { foldTerminalOutcome, mergeCardBlocked, terminalEntry, prune as pruneTerminalPrs } from "./terminal-prs.js";
 
 // A question lives this long from when it was first put to the owner, asked
 // again or not; then it expires, and the same ask stays quiet as long again.
@@ -112,8 +113,13 @@ function emptyState() {
     providerFailovers: {},
     failoverIntents: {},
     failoverHoldRounds: {},
+    noticeHolds: {},
     continuationBudgets: {},
-    contextRequestLog: {}
+    contextRequestLog: {},
+    terminalPrs: {},
+    sourceHealth: {},
+    usage: {},
+    lastPrReads: {}
   };
 }
 
@@ -241,6 +247,18 @@ const ORG_THEMES_MAX = 24;
 const ORG_ASSIGNMENTS_MAX = 400;
 const ORG_ALIASES_MAX = 120;
 const ORG_REVIEWED_MAX = 500;
+// A dismissed notice quiets its scope for a day (holdNotices).
+export const NOTICE_HOLD_MS = DAY_MS;
+const NOTICE_HOLDS_MAX = 300;
+
+function normalizeNoticeHolds(raw) {
+  const out = {};
+  if (!isObject(raw)) return out;
+  for (const [key, stamp] of Object.entries(raw).slice(-NOTICE_HOLDS_MAX)) {
+    if (key && typeof stamp === "string" && Number.isFinite(Date.parse(stamp))) out[key] = stamp;
+  }
+  return out;
+}
 
 function slugifyOrgName(raw) {
   return String(raw ?? "")
@@ -527,7 +545,31 @@ export class FleetStore {
     const ledger = this.state.ledger[key];
     if (!ledger?.undelivered) return;
     ledger.undelivered.ackedAt = iso(this.now());
+    // The owner's own acknowledgment: it stands for the streak, whatever an
+    // automatic retry had recorded before (recordNudge keeps an owner ack).
+    delete ledger.undelivered.retriedBy;
     this._save();
+  }
+
+  // The Supervisor's own retry of a failure streak that delivered nothing
+  // (busy, closed, unreachable): once its last failed send is
+  // UNDELIVERED_RETRY_MS old, it is acknowledged as the owner's "done"
+  // would be, so sends resume without an owner answer. A streak that may
+  // have landed (UNCERTAIN_DELIVERY_RE) waits for the owner. Returns the
+  // retried thread keys.
+  retryUndelivered(now = this.now()) {
+    const retried = [];
+    for (const [key, ledger] of Object.entries(this.state.ledger ?? {})) {
+      const streak = ledger?.undelivered;
+      if (!streak?.count || streak.ackedAt || streak.safe !== true || streak.uncertain === true) continue;
+      const lastAt = Date.parse(streak.lastAt ?? "");
+      if (!Number.isFinite(lastAt) || now - lastAt < UNDELIVERED_RETRY_MS) continue;
+      streak.ackedAt = iso(now);
+      streak.retriedBy = "supervisor";
+      retried.push(key);
+    }
+    if (retried.length) this._save();
+    return retried;
   }
 
   recordNudge(key, entry = {}, progressMark) {
@@ -559,7 +601,32 @@ export class FleetStore {
       const workedSince = toMs(entry.threadActivityAt, null);
       const ended = ledger.undelivered && workedSince !== null && workedSince > toMs(ledger.undelivered.lastAt, 0);
       const prev = ended ? null : (ledger.undelivered ?? null);
-      ledger.undelivered = { count: (prev?.count ?? 0) + 1, since: prev?.since ?? at, lastAt: at, reason: clampText(detail, 160) || status, ackedAt: prev?.ackedAt ?? null };
+      const reason = clampText(detail, 160) || status;
+      // Whether this send may have landed, judged on the whole outcome (the
+      // structured flag, and the full detail before it is shortened: a long
+      // error can push "unconfirmed: may have been sent" past the cut). It
+      // sticks for the streak: one send that may have landed is enough.
+      const fullDetail = String(entry.certaintyDetail ?? "") || detail;
+      // Safe only when this failure says, in a known form, that nothing left
+      // (DELIVERED_NOTHING_RE) and nothing marks it as possibly delivered.
+      // A failure with no word on what happened, or one in words no rule
+      // knows, may have landed.
+      const uncertain = entry.unconfirmed === true || UNCERTAIN_DELIVERY_RE.test(detail) || UNCERTAIN_DELIVERY_RE.test(fullDetail);
+      const nothingSent = !uncertain && DELIVERED_NOTHING_RE.test(fullDetail);
+      // The Supervisor's own retry (retryUndelivered) acknowledged a streak
+      // that had delivered nothing. If a retry now may have landed, that
+      // acknowledgment does not cover it: only the owner resumes it, so
+      // the owner is asked again. An owner's acknowledgment stands.
+      const keepAck = prev?.ackedAt && !(prev.retriedBy === "supervisor" && !nothingSent);
+      ledger.undelivered = {
+        count: (prev?.count ?? 0) + 1, since: prev?.since ?? at, lastAt: at, reason,
+        ackedAt: keepAck ? prev.ackedAt : null,
+        ...(keepAck && prev.retriedBy ? { retriedBy: prev.retriedBy } : {}),
+        ...(uncertain || prev?.uncertain === true ? { uncertain: true } : {}),
+        // Every failure of the streak delivered nothing: the Supervisor may
+        // resume it itself. One that may have landed ends that for the streak.
+        ...(nothingSent && (!prev || prev.safe === true) ? { safe: true } : {})
+      };
     } else if (REACHED_STATUSES.has(status)) {
       ledger.undelivered = null;
     }
@@ -662,6 +729,12 @@ export class FleetStore {
     // A delivery-failure answer holds on each thread's failure streak (see
     // ackUndelivered), so the group question itself never holds: a thread
     // that starts failing later is asked about, one already answered is not.
+    // A merge card for a PR already verified merged is never opened again,
+    // whatever late read asked for it (terminal-prs.js).
+    const terminal = mergeCardBlocked(this.state.terminalPrs, { ...fields, mergeAsk: Boolean(mergeAsk) || fields.mergeAsk === true });
+    if (terminal) {
+      return { id: null, dedupeKey: key, ...fields, status: "resolved", resolveReason: `${fields.prRef} merged`, suppressed: true, terminal: { ...terminal } };
+    }
     const closed = fields.kind === "deliver" ? null : this._ownerClosed(key, now, fields, origin) ?? (baseKey ? this._ownerClosed(String(baseKey), now, fields, origin) : null);
     if (closed) {
       if (holdsWhileAsked(closed)) closed.lastAskedAt = iso(now);
@@ -738,14 +811,35 @@ export class FleetStore {
   // The owner's Later: the question stays open with its id, outreach copy and
   // push record, and leaves the owner's lists until `until` (ms or ISO); then
   // it simply comes back (isQuestionSnoozed). Its day restarts from there.
-  snoozeQuestion(id, until) {
+  snoozeQuestion(id, until, { stewardDelegation = null } = {}) {
     const now = this.now();
     this._expireQuestions(now);
     const question = this._findQuestion(id);
     const untilMs = toMs(until, null);
     if (!question || question.status !== "open" || !Number.isFinite(untilMs) || untilMs <= now) return null;
     Object.assign(question, { snoozedAt: iso(now), snoozedUntil: iso(untilMs), updatedAt: iso(now) });
+    if (stewardDelegation && typeof stewardDelegation === "object") {
+      question.stewardDelegation = {
+        at: iso(toMs(stewardDelegation.at, now)),
+        threadKey: clampText(stewardDelegation.threadKey ?? "", 160) || null,
+        domain: clampText(stewardDelegation.domain ?? "", 48) || null
+      };
+    }
     question.expiresAt = iso(liveSinceMs(question) + QUESTION_TTL_MS);
+    this._save();
+    return { ...question };
+  }
+
+  // Reverts a steward-delegation snooze when a background CLI delivery fails to
+  // reach the steward, returning the blocker immediately to Needs You.
+  clearStewardDelegation(id, { expectedDelegatedAt = null } = {}) {
+    const question = this._findQuestion(id);
+    if (!question || question.status !== "open") return null;
+    if (expectedDelegatedAt && question.stewardDelegation?.at !== expectedDelegatedAt) return null;
+    delete question.stewardDelegation;
+    delete question.snoozedAt;
+    delete question.snoozedUntil;
+    question.updatedAt = iso(this.now());
     this._save();
     return { ...question };
   }
@@ -860,7 +954,17 @@ export class FleetStore {
   // The review kept an open question. A rewrite changes the same record
   // (same dedupeKey), so its outreach copy updates in place; askedAs keeps
   // the policy's wording so the next tick's ask does not undo it.
-  recordReview(id, { title = null, options = null, fingerprint = null, reason = null, category = null, brief = null, recommendation = null, suggestedReplies = null } = {}) {
+  // A close the review proposed but held back (its mass-close cap): the
+  // question is reviewed again at the next review, whatever its evidence.
+  markReviewDeferred(id) {
+    const question = this._findQuestion(id);
+    if (!question || question.status !== "open") return null;
+    question.reviewDeferredAt = iso(this.now());
+    this._save();
+    return { ...question };
+  }
+
+  recordReview(id, { title = null, options = null, fingerprint = null, reason = null, category = null, brief = null, recommendation = null, suggestedReplies = null, prEvidenceMissing = false } = {}) {
     const question = this._findQuestion(id);
     if (!question || question.status !== "open") return null;
     const now = iso(this.now());
@@ -889,7 +993,11 @@ export class FleetStore {
       : (question.reviewBrief ?? null);
     Object.assign(question, {
       reviewedAt: now, reviewFingerprint: fingerprint, reviewReason: clampText(reason, 160) || null, reviewCategory: category ?? null,
+      reviewDeferredAt: null,
       reviewStreak: streak,
+      // Reviewed while its PR could not be read (the fingerprint holds the
+      // last good read): reviewed again once the PR reads live.
+      reviewPrEvidenceMissing: prEvidenceMissing === true,
       ...(nextBrief ? { reviewBrief: nextBrief } : {})
     });
     this._save();
@@ -907,6 +1015,7 @@ export class FleetStore {
       resolvedBy: "review",
       resolveReason: clampText(`review: ${category}: ${why ?? "no longer needs you"}`, 160),
       reviewedAt: iso(this.now()), reviewFingerprint: fingerprint, reviewReason: why, reviewCategory: category,
+      reviewDeferredAt: null,
       duplicateOf: duplicateOf ?? null
     });
   }
@@ -1750,8 +1859,13 @@ export class FleetStore {
       providerFailovers: isObject(raw.providerFailovers) ? raw.providerFailovers : {},
       failoverIntents: isObject(raw.failoverIntents) ? raw.failoverIntents : {},
       failoverHoldRounds: isObject(raw.failoverHoldRounds) ? raw.failoverHoldRounds : {},
+      noticeHolds: normalizeNoticeHolds(raw.noticeHolds),
       continuationBudgets: isObject(raw.continuationBudgets) ? raw.continuationBudgets : {},
-      contextRequestLog: isObject(raw.contextRequestLog) ? raw.contextRequestLog : {}
+      contextRequestLog: isObject(raw.contextRequestLog) ? raw.contextRequestLog : {},
+      terminalPrs: isObject(raw.terminalPrs) ? pruneTerminalPrs({ ...raw.terminalPrs }, this.now()) : {},
+      sourceHealth: isObject(raw.sourceHealth) ? raw.sourceHealth : {},
+      usage: isObject(raw.usage) ? raw.usage : {},
+      lastPrReads: isObject(raw.lastPrReads) ? raw.lastPrReads : {}
     };
   }
 
@@ -1991,7 +2105,7 @@ export class FleetStore {
     return resolvedKeys;
   }
 
-  enqueueOwnerMessage({ threadKey, message, images = null, goalId = null, ownerChoice = null, source = "owner-message", idempotencyKey = null, questionId = null, questionAnswer = null, questionItemIds = null } = {}) {
+  enqueueOwnerMessage({ threadKey, message, images = null, files = null, goalId = null, ownerChoice = null, source = "owner-message", idempotencyKey = null, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false } = {}) {
     // Items of a multi-question ask this message answers: settled to
     // delivered or failed when the queued message is (see settleQuestionItems).
     const itemIds = Array.isArray(questionItemIds) && questionItemIds.length ? questionItemIds.map((i) => String(i).slice(0, 80)).slice(0, 25) : null;
@@ -2016,11 +2130,28 @@ export class FleetStore {
     const normalizedImages = Array.isArray(images) && images.length > 0 ? images.slice(0, 4) : null;
     const imageSig = (imgs) => (Array.isArray(imgs) && imgs.length > 0 ? JSON.stringify(imgs) : "");
     const nextImgSig = imageSig(normalizedImages);
+    // Handed-off files travel as references (sha256 + name); the same words
+    // with different files are a different message.
+    // Never cut a handoff's files: a list longer than a handoff carries (the
+    // owner's eight plus a long text's own file) is refused whole.
+    if (Array.isArray(files) && files.length > 9) return null;
+    const normalizedFiles = Array.isArray(files) && files.length
+      ? files.map((f) => ({ id: String(f?.id ?? ""), name: String(f?.name ?? "").slice(0, 160) }))
+      : null;
+    if (normalizedFiles && normalizedFiles.some((f) => !/^[0-9a-f]{64}$/.test(f.id))) return null;
+    const fileSig = (list) => (Array.isArray(list) && list.length ? list.map((f) => `${f.id}:${f.name}`).join("|") : "");
+    const nextFileSig = fileSig(normalizedFiles);
     const existing = this.state.queuedOwnerMessages.find(
       (item) => (cleanIdempotencyKey && (item.idempotencyKey === cleanIdempotencyKey || (Array.isArray(item.idempotencyKeys) && item.idempotencyKeys.includes(cleanIdempotencyKey))))
-        || (item.threadKey === cleanKey && item.message === cleanMsg && imageSig(item.images) === nextImgSig)
+        || (item.threadKey === cleanKey && item.message === cleanMsg && imageSig(item.images) === nextImgSig && fileSig(item.files) === nextFileSig)
     );
     if (existing) {
+      // Merged with a send pinned to this exact chat: the merged message is
+      // pinned too, so it never follows a failover elsewhere.
+      if (exactThread === true && existing.exactThread !== true) {
+        existing.exactThread = true;
+        this._save();
+      }
       // The same words to the same chat from another card: one message, but
       // every card it answers stays linked, so each comes back if it fails.
       if (questionId) {
@@ -2048,6 +2179,7 @@ export class FleetStore {
       threadKey: cleanKey,
       message: cleanMsg,
       ...(normalizedImages ? { images: normalizedImages } : {}),
+      ...(normalizedFiles?.length ? { files: normalizedFiles } : {}),
       ...(goalId ? { goalId: String(goalId).slice(0, 80) } : {}),
       // The owner's card this message answers: if it never reaches the agent,
       // the card is put back instead of staying closed as answered.
@@ -2057,6 +2189,7 @@ export class FleetStore {
       })() : {}),
       ...(ownerChoice != null ? { ownerChoice: String(ownerChoice).slice(0, 200) } : {}),
       ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey, idempotencyKeys: [cleanIdempotencyKey] } : {}),
+      ...(exactThread === true ? { exactThread: true } : {}),
       source: clampText(String(source || "owner-message"), 40),
       createdAt: nowIso,
       attempts: 0,
@@ -2238,6 +2371,51 @@ export class FleetStore {
     return { ...entry };
   }
 
+  // A verified terminal PR outcome (see terminal-prs.js): persisted at once,
+  // so a restart, a late poll or a mirrored state cannot undo it.
+  recordTerminalPr(ref, outcome) {
+    this.state.terminalPrs ??= {};
+    const { changed, entry } = foldTerminalOutcome(this.state.terminalPrs, ref, outcome, { now: this.now() });
+    if (changed) this._save();
+    return entry ? { ...entry } : null;
+  }
+
+  terminalPr(ref) {
+    const entry = terminalEntry(this.state.terminalPrs, ref);
+    return entry ? { ...entry } : null;
+  }
+
+  terminalPrs() {
+    return structuredClone(this.state.terminalPrs ?? {});
+  }
+
+  // Per-source freshness and the usage meter are written by the supervisor
+  // (freshness.js, usage-meter.js); the store only keeps them.
+  sourceHealthState() {
+    this.state.sourceHealth ??= {};
+    return this.state.sourceHealth;
+  }
+
+  usageState() {
+    this.state.usage ??= {};
+    return this.state.usage;
+  }
+
+  saveSoon() {
+    this._save();
+  }
+
+  // The last read GitHub answered per PR, compact (only what review
+  // fingerprints and the Decisions cache key read), so a restart during a
+  // GitHub pause does not read as changed evidence. Saved with the next write.
+  lastPrReadsState() {
+    return { ...(this.state.lastPrReads ?? {}) };
+  }
+
+  setLastPrReads(reads) {
+    this.state.lastPrReads = isObject(reads) ? reads : {};
+  }
+
   // When a session was last asked for decision context. An agent that
   // restates its ask creates a new question id; this cap is per session.
   recordThreadContextRequest(threadKey, at = this.now()) {
@@ -2318,6 +2496,29 @@ export class FleetStore {
   // being suppressed as the answered one.
   failoverHoldRound(oldKey) {
     return Number(this.state.failoverHoldRounds?.[String(oldKey ?? "")]) || 0;
+  }
+
+  // The owner dismissed a notice that waits on no one (a finished notice,
+  // a send-failure report, a transient session error): later notices in the
+  // same scope (noticeHoldScope) stay out of Needs You for NOTICE_HOLD_MS.
+  // Only notices: the scan asks needsOwnerDecision first, so a decision in
+  // that scope (an owner blocker, a sign-in) is never held.
+  holdNotices(scope, at = this.now()) {
+    const key = String(scope ?? "").trim().slice(0, 300);
+    if (!key) return null;
+    this.state.noticeHolds ??= {};
+    delete this.state.noticeHolds[key];
+    this.state.noticeHolds[key] = iso(toMs(at, this.now()));
+    const keys = Object.keys(this.state.noticeHolds);
+    if (keys.length > NOTICE_HOLDS_MAX) delete this.state.noticeHolds[keys[0]];
+    this._save();
+    return this.state.noticeHolds[key];
+  }
+
+  noticeHeld(scope, now = this.now()) {
+    const stamp = this.state.noticeHolds?.[String(scope ?? "").trim()];
+    const at = stamp ? toMs(stamp, 0) : 0;
+    return at > 0 && now - at < NOTICE_HOLD_MS;
   }
 
   bumpFailoverHoldRound(oldKey) {

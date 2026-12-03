@@ -7,11 +7,62 @@ import { clampTailLines, clampText, clampTextLines, parsePaseoThreadKey, parsePr
 import { buildDecisionView, alignActionsWithDecisionView, cleanSuggestedReplies, cleanDecisionProse } from "./decision-view.js";
 import { questionItemsFor, withItemState, mainDecisionItem, GROUP_OPTION_RE } from "./decision-items.js";
 import { asksToMergePr } from "./policy.js";
-import { buildDecisionContext, groupItemName, isGenericAsk, renderDecisionContext, shouldHoldForContext } from "./decision-context.js";
+import { classifyErrorText } from "./errors.js";
+import { buildDecisionContext, groupItemName, isFailoverHold, isGenericAsk, isSupervisorFollowThrough, renderDecisionContext, shouldHoldForContext } from "./decision-context.js";
 import { buildProgressivePreferenceCards, isSuppressedByQuietCadence, normalizePreferences, SAFE_SLICES } from "./preferences.js";
 
 const SETTLED_PR = new Set(["MERGED", "CLOSED"]);
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+const ISSUE_PREFIX_RE = /\b(?:issue|issues|bug|ticket|epic|task|story|closes|fixes|resolves|ref)\s*$/i;
+
+// Extracts an explicit PR ref named in a question's title/body (e.g.
+// "owner/repo#10523", "repo #10523", or "PR #10523") so a stale merged branch
+// PR inherited from a shared checkout cannot hijack a card about a newer PR.
+// Ignores issue-qualified numbers (e.g. "Resolve issue #123") and checks
+// unambiguous PR references across title + body before any bare title fallback.
+export function extractExplicitQuestionPrRef(question, fallbackRepo = null) {
+  const title = String(question?.title ?? "");
+  const body = String(question?.body ?? "").slice(0, 600);
+  const repoSlug = typeof fallbackRepo === "string" && /^[^/\s]+\/[^/\s]+$/.test(fallbackRepo.trim())
+    ? fallbackRepo.trim()
+    : null;
+  const repoLeaf = repoSlug ? repoSlug.split("/").pop().toLowerCase() : null;
+
+  // Pass 1: Explicit repo-qualified or PR-qualified refs across title then body.
+  for (const text of [title, body]) {
+    if (!text) continue;
+    for (const full of text.matchAll(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d{1,7})\b/g)) {
+      const before = text.slice(Math.max(0, full.index - 24), full.index);
+      if (ISSUE_PREFIX_RE.test(before)) continue;
+      const candidate = `${full[1]}#${full[2]}`;
+      if (parsePrRef(candidate)) return candidate;
+    }
+    if (repoSlug) {
+      for (const named of text.matchAll(/\b(?:([A-Za-z0-9_.-]+)\s+|(?:pr|pull\s+request|pull)\s+)#(\d{1,7})\b/gi)) {
+        const prefix = (named[1] ?? "").toLowerCase();
+        if (!prefix || prefix === repoLeaf || prefix === "pr" || prefix === "pull") {
+          const before = text.slice(Math.max(0, named.index - 24), named.index);
+          if (prefix && ISSUE_PREFIX_RE.test(`${before}${prefix} `)) continue;
+          const candidate = `${repoSlug}#${named[2]}`;
+          if (parsePrRef(candidate)) return candidate;
+        }
+      }
+    }
+  }
+
+  // Pass 2: Bare `#NNNN` fallback in title only when NOT preceded by issue keywords.
+  if (repoSlug && title) {
+    for (const bare of title.matchAll(/(?:^|[\s(:])#(\d{1,7})\b/g)) {
+      const hashPos = bare.index + bare[0].indexOf("#");
+      const before = title.slice(Math.max(0, hashPos - 24), hashPos);
+      if (ISSUE_PREFIX_RE.test(before)) continue;
+      const candidate = `${repoSlug}#${bare[1]}`;
+      if (parsePrRef(candidate)) return candidate;
+    }
+  }
+  return null;
+}
 
 const OWNER_BLOCKER_RE = /\b(?:you|your|owner)\b[^.?!\n]{0,80}\b(?:decision|call|approv\w*|authori[sz]\w*|sign[ -]?off|credentials?|sign[ -]?in|log[ -]?in|choice|pick|go[ -]?ahead)\b|\b(?:explicit|owner|your)\s+(?:release\s+)?(?:authorization|approval|sign[ -]?off)\b/i;
 const NO_ACTION_COMPLETION_RE = /\b(?:nothing|no action|all done|completed successfully|finished successfully|done)\b[^.?!\n]{0,80}\b(?:needed|required|left|else|more)\b/i;
@@ -73,11 +124,62 @@ function questionHasVerifiedOwnerBlocker(question, { kind = null } = {}) {
   return OWNER_BLOCKER_RE.test(source) && !NO_ACTION_COMPLETION_RE.test(source);
 }
 
+// isSupervisorFollowThrough and isFailoverHold live in decision-context.js,
+// so notifications (classifyAsk) and Needs You read the same rule.
+export { isSupervisorFollowThrough };
+
+// Errors the Supervisor retries on its own, with backoff (policy resume):
+// the provider was busy or the connection dropped. A sign-in, provider auth,
+// a usage or model cap, a full disk, a load-balancer account problem or an
+// error it cannot classify stays the owner's.
+const RETRIED_ERROR_KINDS = new Set(["overloaded", "network"]);
+
+// Routine recovery, owned by the agent and the Supervisor, not the owner:
+// - a PR whose checks failed or that needs a rebase (card kind ci_failed):
+//   the agent fixes or rebases and re-verifies, and the Supervisor nudges it
+//   there (ci-finished, Fix CI). A merge ask on a red head is not a merge
+//   decision yet; it comes back as one once the head is green again.
+// - a session that stopped on a transient provider error: retried.
+// A held provider failover stays the owner's whatever the PR's checks say.
+export function isRoutineRecovery(question, { kind = question?.kind ?? null } = {}) {
+  if (!question || isFailoverHold(question)) return false;
+  // Only shared blockers left (main's own CI is red for every PR): the
+  // agent cannot clear it and the Supervisor stopped nudging it (policy
+  // ownerHoldDecision). That is the owner's.
+  if (String(question.dedupeKey ?? "").startsWith("held:")) return false;
+  // An agent's own "should I merge?" ask on a red head is not routed back
+  // to the agent: the policy keeps it with the owner (classify returns
+  // needs-human before PR blockers; automatic answers skip merge asks), so
+  // hiding it would leave the agent idle. It stays counted; Fix CI hands
+  // recovery back in one tap.
+  if (kind === "ci_failed") return question.kind !== "agent-ask" && question.mergeAsk !== true;
+  if (question.kind === "session-error") {
+    const error = classifyErrorText([question.body, question.askContext].filter(Boolean).join("\n"));
+    return RETRIED_ERROR_KINDS.has(error?.kind);
+  }
+  return false;
+}
+
+// Where an owner's dismissal of a notice holds (store.holdNotices): a chat's
+// finished notices and transient session errors (each turn's notice has its
+// own key). Null for everything else: those hold on their own key, as
+// before. Never send failures: holding them would acknowledge streaks the
+// owner never saw, and an acknowledgment resumes sends.
+export function noticeHoldScope(question) {
+  const kind = question?.kind ?? null;
+  if ((kind === "completed" || kind === "session-error") && question?.threadKey) return `${kind}:${question.threadKey}`;
+  return null;
+}
+
 export function needsOwnerDecision(question, { kind = question?.kind ?? null } = {}) {
   if (!question || question.status && question.status !== "open") return false;
   const verifiedBlocker = questionHasVerifiedOwnerBlocker(question, { kind });
   if (kind === "completed" && !verifiedBlocker) return false;
   if (kind === "suggestion" && question.meta?.plan?.nextAction == null) return false;
+  // By the question's own kind: a card passes its display kind (blocker,
+  // ci_failed), which does not say where the question came from.
+  if (isSupervisorFollowThrough(question, { kind: question?.kind ?? kind }) && !verifiedBlocker) return false;
+  if (isRoutineRecovery(question, { kind }) && !verifiedBlocker) return false;
   return true;
 }
 
@@ -937,7 +1039,23 @@ export function buildSupervisorCard(
   const row = primaryKey ? rowsByKey.get(primaryKey) ?? null : null;
   const thread = primaryKey ? threadsByKey.get(primaryKey) ?? null : null;
   const snap = question.contextSnapshot && typeof question.contextSnapshot === "object" ? question.contextSnapshot : null;
-  const candidatePrRef = question.prRef ?? row?.pr?.ref ?? snap?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
+  const rawCandidatePrRef = question.prRef ?? row?.pr?.ref ?? snap?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
+  const fallbackRepo = row?.repo ?? thread?.repo ?? snap?.repo ?? parsePrRef(rawCandidatePrRef)?.repo ?? null;
+  const explicitPrRef = extractExplicitQuestionPrRef(question, fallbackRepo);
+  const rawThreadPr = primaryKey ? prsByKey.get(primaryKey) : null;
+  const rawPrState = (rawCandidatePrRef ? prsByKey.get(rawCandidatePrRef)?.state : null)
+    ?? (row?.pr?.ref === rawCandidatePrRef ? row?.pr?.state : null)
+    ?? (snap?.pr?.ref === rawCandidatePrRef ? snap?.pr?.state : null)
+    ?? (rawThreadPr?.ref === rawCandidatePrRef ? rawThreadPr?.state : null)
+    ?? null;
+  const preferExplicitPr = Boolean(
+    explicitPrRef
+    && (
+      !rawCandidatePrRef
+      || (rawCandidatePrRef !== explicitPrRef && (SETTLED_PR.has(rawPrState) || !question.prRef || explicitPrRef === extractExplicitQuestionPrRef({ title: question.title }, fallbackRepo)))
+    )
+  );
+  const candidatePrRef = preferExplicitPr ? explicitPrRef : rawCandidatePrRef;
   const matchesPrRef = (candidate) => Boolean(candidate && (!candidatePrRef || !candidate.ref || candidate.ref === candidatePrRef));
   const threadKeyedPr = primaryKey ? prsByKey.get(primaryKey) : null;
   const livePr = (candidatePrRef ? prsByKey.get(candidatePrRef) : null) ?? (matchesPrRef(threadKeyedPr) ? threadKeyedPr : null) ?? null;
@@ -1230,9 +1348,29 @@ export function buildSupervisorCard(
   // as the recommendation.
   if (decisionView.recommendation.unknown && decisionView.decision.options.some((o) => o.adminBypass)) recommendation = null;
 
+  const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true || prefs.mergePolicy === "admin_when_owner_approves";
+  const mergeOrReviewerText = [question.title, question.body, ...(question.options ?? [])].filter(Boolean).join(" ");
+  const asksMergeOrReviewer = isMergeReadyQuestion(question, row, prRef, prMeta)
+    || Boolean(
+      prRef
+      && ["agent-ask", "agent-card", "ready"].includes(String(question.kind ?? ""))
+      && /\b(?:merge|reviewer|non[- ]?author|approv(?:e|ing)\s+(?:human\s+)?review|release|ship)\b/i.test(mergeOrReviewerText)
+    );
+  const adminMergeEligible = Boolean(
+    allowAdminMerge
+    && prRef
+    && parsedPr
+    && !hideSettledPr
+    && prMeta?.isDraft !== true
+    && !["FAILURE", "ERROR"].includes(String(ciState ?? "").toUpperCase())
+    && mergeState !== "DIRTY"
+    && asksMergeOrReviewer
+  );
+
   return {
     id: question.id,
     questionId: question.id,
+    adminMergeEligible,
     kind,
     kindLabel,
     rank,
@@ -1242,7 +1380,8 @@ export function buildSupervisorCard(
     ...(aligned.primaryAction && ownerDecision.decisionAction ? { decisionAction: buildOwnerDecision(question, { kind, primaryAction: aligned.primaryAction }).decisionAction } : {}),
     // Held for context, or Supervisor delivery recovery ("N stopped. Nudges
     // can't get through"): neither waits on the owner, so no Done is needed.
-    ...(heldForContext || (question.kind === "deliver" && decisionContext.askType === "session_error") ? { needsYou: false } : {}),
+    // (a send that may have landed stays the owner's: needsOwnerDecision).
+    ...(heldForContext ? { needsYou: false } : {}),
     askType: decisionContext.askType,
     contextStatus: decisionContext.complete ? "complete" : (heldForContext ? "requested" : "incomplete"),
     decisionContext: { ...decisionContext, text: renderDecisionContext(decisionContext, { markdown: true }) },
@@ -1411,12 +1550,23 @@ export function buildAutonomySummary(actions = [], rawPrefs = null, openQuestion
   };
 }
 
+// The cards the deck's summaries are built from (buildSupervisorDeck): the
+// ones that wait on the owner, plus preference cards. Finished notices stay
+// in deck.cards for Context and archive, never in a summary.
+export function summaryCards(cards = []) {
+  return (Array.isArray(cards) ? cards : []).filter((card) => card && card.needsYou !== false);
+}
+
 export function buildCatchUpSummary(cards = [], activeSummary = null) {
   const actionable = cards.filter((c) => c.kind !== "preference");
-  const readyCount = actionable.filter((c) => c.kind === "merge_ready").length;
-  const decisionCount = actionable.length - readyCount;
+  // A merge card whose PR evidence is not live (freshness.js readyLive:
+  // false) is not counted as ready now.
+  const readyCount = actionable.filter((c) => c.kind === "merge_ready" && c.readyLive !== false).length;
+  const unverifiedCount = actionable.filter((c) => c.kind === "merge_ready" && c.readyLive === false).length;
+  const decisionCount = actionable.length - readyCount - unverifiedCount;
   const parts = [];
   if (readyCount > 0) parts.push(`${readyCount} PR${readyCount === 1 ? "" : "s"} ready to merge`);
+  if (unverifiedCount > 0) parts.push(`${unverifiedCount} PR${unverifiedCount === 1 ? "" : "s"} last seen ready, not rechecked`);
   if (decisionCount > 0) parts.push(`${decisionCount} decision${decisionCount === 1 ? "" : "s"} waiting on you`);
   if (parts.length > 0) {
     return `${parts.join(" and ")}.`;

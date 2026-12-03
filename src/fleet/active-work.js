@@ -135,6 +135,67 @@ const FOLLOW_UP_DECISIONS = Object.freeze({
 });
 
 const IGNORED_PROPOSAL_PROJECTS = new Set(["unknown", "general", "workspace", "default", "misc"]);
+export const WORK_KINDS = Object.freeze(["goal", "standing"]);
+export const STANDING_RESPONSIBILITY_DOMAINS = Object.freeze([
+  "disk_cleanup",
+  "runner_capacity",
+  "ci_infra",
+  "service_monitoring"
+]);
+
+const DESTRUCTIVE_STORAGE_RE = /\b(?:(?:delete|remove|prune|destroy|wipe|purge|drop|truncate)\s+(?:the\s+|a\s+|all\s+)?(?:(?:production|prod|live|staging|shared|persistent|primary)\s+)?(?:(?:database|db|postgres(?:ql)?|mysql|sqlite|mongo(?:db)?|redis|data)(?:\s+(?:volumes?|tables?|backups?|stores?|clusters?|instances?|files?))?|tables?)|rm\s+-rf\s+(?:\/|~|\$HOME))\b/i;
+const BLOCKER_DOMAIN_PATTERNS = Object.freeze([
+  {
+    domain: "disk_cleanup",
+    pattern: /\b(?:disk\s+(?:cleanup|clean[- ]?up|full|low|exhausted|shortage|pressure)|disk\s+space\s+(?:is\s+)?(?:low|full|exhausted|critical|short|below|under)|(?:low|insufficient|no)\s+disk\s+space|free\s+disk(?:\s+space)?|out\s+of\s+(?:disk|storage)|no\s+space\s+left|gib\s+free|admission\s+floor|prune\s+(?:docker|build)\s+(?:volumes?|caches?)|storage\s+(?:cleanup|full|low|exhausted))\b/i,
+    stewardKeywords: /\b(?:disk|storage|cleanup|clean[- ]?up|volume|cache|hygiene|space)\b/i
+  },
+  {
+    domain: "runner_capacity",
+    pattern: /\b(?:runner\s+(?:capacity|limit|slot|queue|full)|shared\s+runner|verification\s+runner\s+(?:full|busy|down))\b/i,
+    stewardKeywords: /\b(?:runner|builder|verification|capacity|queue|ci[- ]?infra|remote-dev)\b/i
+  },
+  {
+    domain: "ci_infra",
+    pattern: /\b(?:ci\s+outage|load\s+balancer\s+(?:down|unhealthy)|registry\s+(?:down|unreachable)|runner\s+offline)\b/i,
+    stewardKeywords: /\b(?:ci[- ]?infra|infra|ops|runner|load\s+balancer|remote-dev)\b/i
+  },
+  {
+    domain: "service_monitoring",
+    pattern: /\b(?:service\s+(?:down|crashed|unhealthy)|daemon\s+(?:down|crashed)|health\s+check\s+failing|webhook\s+(?:down|failing))\b/i,
+    stewardKeywords: /\b(?:monitor|monitoring|service|daemon|ops|infra|health|steward)\b/i
+  }
+]);
+const DISCOVERABLE_OPS_SESSION_RE = /\b(?:remote-dev|ops|infra|hygiene|cleanup|clean[- ]?up|steward|monitor(?:ing)?)\b/i;
+
+export function classifyOperationalBlockerDomain(text) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return null;
+  if (DESTRUCTIVE_STORAGE_RE.test(raw)) return null;
+  for (const spec of BLOCKER_DOMAIN_PATTERNS) {
+    if (spec.pattern.test(raw)) return spec.domain;
+  }
+  return null;
+}
+
+function normalizeWorkKind(raw, fallback = "goal") {
+  const clean = String(raw ?? "").trim().toLowerCase();
+  return WORK_KINDS.includes(clean) ? clean : fallback;
+}
+
+function normalizeResponsibilities(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const clean = String(item ?? "").trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 48);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
 
 // eslint-disable-next-line no-control-regex
 function stripControl(value) {
@@ -734,11 +795,15 @@ export class ActiveWorkManager {
     // that omits a setting keeps the saved one (see the existing branch).
     const createDefaults = input.creationDefaults && typeof input.creationDefaults === "object" ? input.creationDefaults : {};
     const prefNudgeDefault = this.supervisor?.store?.preferences?.()?.defaultPermittedNudges;
+    const requestedWorkKind = input.kind !== undefined ? normalizeWorkKind(input.kind, "goal") : null;
     const cadence = normalizeCadence(input.cadence !== undefined ? input.cadence : createDefaults.cadence);
+    const defaultNudgeForKind = requestedWorkKind === "standing" && prefNudgeDefault !== "none"
+      ? "resume_owner"
+      : prefNudgeDefault;
     const { permittedNudges, rejectedPermissions } = normalizePermittedNudges(
       input.permittedNudges !== undefined
         ? input.permittedNudges
-        : (createDefaults.permittedNudges !== undefined ? createDefaults.permittedNudges : prefNudgeDefault)
+        : (createDefaults.permittedNudges !== undefined ? createDefaults.permittedNudges : defaultNudgeForKind)
     );
     const owner = normalizeOwner(input.owner, rawThreadKey || null, sessionsByKey);
 
@@ -817,9 +882,18 @@ export class ActiveWorkManager {
     const existing = (input.id ? this.state.items.find((it) => it.id === input.id) : null)
       ?? this.state.items.find((it) => it.dedupeKey === dedupeKey)
       ?? null;
+    const workKind = input.kind !== undefined
+      ? normalizeWorkKind(input.kind, existing?.kind ?? "goal")
+      : (existing?.kind ?? "goal");
+    const responsibilities = input.responsibilities !== undefined
+      ? normalizeResponsibilities(input.responsibilities)
+      : (Array.isArray(existing?.responsibilities) ? existing.responsibilities : []);
+    const hostScope = input.hostScope !== undefined
+      ? (cleanText(input.hostScope ?? "", 80) || null)
+      : (existing?.hostScope ?? null);
     // An omitted doneCriteria is an update to the existing commitment, not a
     // request to replace its explicit completion contract with the default.
-    const doneCriteria = requestedDoneCriteria ?? existing?.doneCriteria ?? defaultDoneCriteria;
+    const doneCriteria = requestedDoneCriteria ?? existing?.doneCriteria ?? (workKind === "standing" ? "Standing responsibility — stays active until retired by owner" : defaultDoneCriteria);
 
     // These fields form the durable contract shared by the portfolio view,
     // project-scoped Ask Supervisor, and every follow-through check. Keep the
@@ -923,6 +997,9 @@ export class ActiveWorkManager {
       item = {
         ...existing,
         project,
+        kind: workKind,
+        responsibilities,
+        hostScope,
         theme: theme ?? existing.theme ?? null,
         customer: customer ?? existing.customer ?? null,
         repo: repo ?? existing.repo ?? null,
@@ -1007,6 +1084,9 @@ export class ActiveWorkManager {
         theme,
         customer,
         repo,
+        kind: workKind,
+        responsibilities,
+        hostScope,
         goal: rawGoal,
         originalAsk,
         doneCriteria,
@@ -1320,7 +1400,8 @@ export class ActiveWorkManager {
     const env = this.deps?.env ?? process.env ?? {};
     const apiKey = String(settings.apiKey ?? env.OPENAI_API_KEY ?? "").trim();
     const fetchImpl = this.deps?.decisionsFetch ?? this.deps?.fetchImpl ?? globalThis.fetch;
-    if (settings.enabled !== false && apiKey) {
+    // OpenAGI's model budget is spent: no Decisions request (as with it off).
+    if (settings.enabled !== false && apiKey && !this.supervisor?.modelBudgetPause?.()) {
       const res = await callDecisionsEndpoint({
         input: {
           goal: item.goal,
@@ -1342,7 +1423,9 @@ export class ActiveWorkManager {
         url: settings.url ?? env.OPENAGI_DECISIONS_URL ?? DEFAULT_DECISIONS_URL,
         model: settings.model ?? env.OPENAGI_DECISIONS_MODEL ?? DEFAULT_DECISIONS_MODEL,
         timeoutMs: Number(settings.timeoutMs) || DEFAULT_DECISIONS_TIMEOUT_MS,
-        fetchImpl
+        fetchImpl,
+        // The Supervisor's usage meter, when it runs under one.
+        meter: typeof this.supervisor?.usage?.model === "function" ? (record) => this.supervisor.usage.model("decisions:active-work", record) : null
       });
       if (res.ok) pAccomplished = res.probabilities.get("goal_accomplished") ?? 0;
     }
@@ -1470,12 +1553,15 @@ export class ActiveWorkManager {
       followThroughState = "snoozed";
       whySurfaced = `Snoozed until ${item.snoozedUntil}.`;
     } else if (item.outcomeVerified === true) {
-      if (hasActiveSessionOwner && sessionStatus !== "running" && prSettledOrNone) {
+      if (item.kind !== "standing" && hasActiveSessionOwner && sessionStatus !== "running" && prSettledOrNone) {
         followThroughState = "archive_candidate";
         whySurfaced = "Outcome verified and coding chat is idle; ready to propose session archive.";
+      } else if (item.kind === "standing" && effectivePersistentState !== "done") {
+        followThroughState = "active";
+        whySurfaced = "Standing service-owner responsibility remains active.";
       } else {
         followThroughState = "done";
-        whySurfaced = "Outcome verified complete.";
+        whySurfaced = item.kind === "standing" ? "Standing responsibility retired by owner." : "Outcome verified complete.";
       }
     } else if (effectivePersistentState === "paused") {
       followThroughState = "paused";
@@ -1569,6 +1655,9 @@ export class ActiveWorkManager {
       id: item.id,
       dedupeKey: item.dedupeKey,
       project: item.project,
+      kind: item.kind ?? "goal",
+      responsibilities: Array.isArray(item.responsibilities) ? item.responsibilities : [],
+      hostScope: item.hostScope ?? null,
       theme: item.theme ?? null,
       customer: item.customer ?? null,
       repo: item.repo ?? null,
@@ -1630,6 +1719,157 @@ export class ActiveWorkManager {
       createdAt: item.createdAt,
       updatedAt: item.updatedAt
     };
+  }
+
+  // Locates a standing service-owner steward (registered via trackWork with
+  // kind="standing" / responsibilities, or a clearly dedicated idle local ops
+  // session for safe disk/cache cleanup) that can unblock an operational issue
+  // on behalf of other blocked coding sessions. Honors snooze and permittedNudges
+  // restrictions and never selects feature-PR coding sessions via discovery.
+  findStewardForBlocker({
+    blockerText = "",
+    domain = null,
+    repo = null,
+    host = null,
+    excludeThreadKey = null,
+    threadsByKey = null,
+    nowMs = this.now()
+  } = {}) {
+    const targetDomain = domain || classifyOperationalBlockerDomain(blockerText);
+    if (!targetDomain) return null;
+    const spec = BLOCKER_DOMAIN_PATTERNS.find((entry) => entry.domain === targetDomain);
+    if (!spec) return null;
+    const normHost = String(host ?? "").trim().toLowerCase();
+
+    const hostMatches = (stewardHost) => {
+      const clean = String(stewardHost ?? "").trim().toLowerCase();
+      if (!clean || !normHost) return true;
+      return clean === normHost;
+    };
+
+    const isItemSnoozed = (item) => (
+      item.state === "snoozed"
+      || ((parseIsoMs(item.snoozedUntil) ?? 0) > nowMs)
+    );
+
+    // Track sessions whose saved automation settings disallow autonomous
+    // wakeups, ALL explicitly registered standing stewards (active, scoped, or
+    // retired — already evaluated authoritatively by Tier 1), and sessions
+    // owned by ordinary non-standing coding goals, so Tier 2 discovery can
+    // never hijack feature work or bypass any saved registration constraint.
+    const restrictedThreadKeys = new Set();
+    const registeredStandingThreadKeys = new Set();
+    const activeGoalThreadKeys = new Set();
+    for (const item of this.state.items) {
+      if (!item) continue;
+      const tk = item.owner?.threadKey ?? null;
+      if (!tk) continue;
+      const isStanding = item.kind === "standing" || (Array.isArray(item.responsibilities) && item.responsibilities.length > 0);
+      if (isStanding) {
+        registeredStandingThreadKeys.add(tk);
+      }
+      if (item.archivedAt) continue;
+      if (item.state === "paused" || isItemSnoozed(item) || item.permittedNudges === "none") {
+        restrictedThreadKeys.add(tk);
+      } else if (isStanding && item.permittedNudges !== "resume_owner") {
+        restrictedThreadKeys.add(tk);
+      }
+      if (!isStanding && item.state !== "done") {
+        activeGoalThreadKeys.add(tk);
+      }
+    }
+
+    // Tier 1: Explicitly registered standing responsibilities / stewards.
+    // Explicit responsibility lists are authoritative: never override an
+    // explicit list (e.g. ["disk_cleanup"]) with keyword matching on a shared
+    // project name like "Infra". Prefer exact explicit matches before keyword
+    // fallbacks on standing items without an explicit responsibility list.
+    let keywordStandingMatch = null;
+    for (const item of this.state.items) {
+      if (!item || item.archivedAt || item.state === "done" || item.state === "paused" || isItemSnoozed(item)) continue;
+      const explicitResponsibilities = Array.isArray(item.responsibilities) ? item.responsibilities : [];
+      const isStanding = item.kind === "standing" || explicitResponsibilities.length > 0;
+      if (!isStanding) continue;
+      if (item.permittedNudges !== "resume_owner") continue;
+      const tk = item.owner?.threadKey ?? null;
+      if (!tk || tk === excludeThreadKey || restrictedThreadKeys.has(tk)) continue;
+      if (!hostMatches(item.hostScope)) continue;
+      const thread = threadsByKey?.get?.(tk) ?? null;
+      if (thread?.watchOnly || thread?.excluded) continue;
+      const hasExplicitDomain = explicitResponsibilities.includes(targetDomain);
+      if (hasExplicitDomain) {
+        return {
+          source: "standing_steward",
+          domain: targetDomain,
+          threadKey: tk,
+          label: item.owner?.label || thread?.title || item.theme || item.project || tk,
+          itemId: item.id,
+          goal: item.goal,
+          permittedNudges: item.permittedNudges
+        };
+      }
+      if (
+        !keywordStandingMatch
+        && explicitResponsibilities.length === 0
+        && spec.stewardKeywords.test(`${item.goal ?? ""} ${item.theme ?? ""} ${item.project ?? ""}`)
+      ) {
+        keywordStandingMatch = {
+          source: "standing_steward",
+          domain: targetDomain,
+          threadKey: tk,
+          label: item.owner?.label || thread?.title || item.theme || item.project || tk,
+          itemId: item.id,
+          goal: item.goal,
+          permittedNudges: item.permittedNudges
+        };
+      }
+    }
+    if (keywordStandingMatch) return keywordStandingMatch;
+
+    // Tier 2: Auto-discovered dedicated local ops session (disk_cleanup only,
+    // never picking feature-PR sessions, tracked feature-goal owners,
+    // restricted/snoozed sessions, or watch-only sessions).
+    if (targetDomain === "disk_cleanup" && threadsByKey && typeof threadsByKey.values === "function") {
+      const candidates = [];
+      for (const thread of threadsByKey.values()) {
+        if (!thread || !thread.key || thread.key === excludeThreadKey) continue;
+        if (thread.kind !== "paseo" || thread.watchOnly || thread.excluded) continue;
+        if (thread.meta?.isLocalHost === false) continue;
+        if (restrictedThreadKeys.has(thread.key) || registeredStandingThreadKeys.has(thread.key) || activeGoalThreadKeys.has(thread.key)) continue;
+        if ((Array.isArray(thread.prRefs) && thread.prRefs.length > 0) || thread.pr) continue;
+        const branch = String(thread.branch ?? "").trim();
+        if (branch && /^(?:feat(?:ure)?|fix|bugfix|hotfix|refactor|pr|chore)\//i.test(branch)) continue;
+        const threadHost = thread.meta?.paseoServerId
+          ?? thread.meta?.serverId
+          ?? (/^paseo:([^.]+)\./.exec(thread.key)?.[1] ?? "");
+        if (normHost && threadHost && !hostMatches(threadHost)) continue;
+        const title = String(thread.title ?? "").trim();
+        if (!DISCOVERABLE_OPS_SESSION_RE.test(title) || !spec.stewardKeywords.test(title)) continue;
+        const hasOpsPrefix = /^(?:remote-dev|ops|infra|steward|monitor(?:ing)?)\s*[:—–-]/i.test(title);
+        if (!hasOpsPrefix && (/^(?:fix|implement|add|update|refactor|debug|investigate|review)\b/i.test(title) || /\bpr\s*#\d+\b/i.test(title))) {
+          continue;
+        }
+        candidates.push(thread);
+      }
+      candidates.sort((a, b) => {
+        const aBusy = String(a.agentStatus ?? "").toLowerCase() === "running" ? 1 : 0;
+        const bBusy = String(b.agentStatus ?? "").toLowerCase() === "running" ? 1 : 0;
+        return aBusy - bBusy;
+      });
+      const chosen = candidates[0] ?? null;
+      if (chosen) {
+        const title = String(chosen.title ?? "");
+        return {
+          source: "discovered_ops_session",
+          domain: targetDomain,
+          threadKey: chosen.key,
+          label: cleanText(title, 100) || chosen.key,
+          itemId: null,
+          goal: title
+        };
+      }
+    }
+    return null;
   }
 
   _buildChoices(item, { followThroughState, hasActiveSessionOwner, ownerKey, prRef, isPaseoOwner }) {
@@ -2034,7 +2274,8 @@ export class ActiveWorkManager {
     const model = settings.model ?? env.OPENAGI_DECISIONS_MODEL ?? DEFAULT_DECISIONS_MODEL;
     const timeoutMs = Number(settings.timeoutMs) > 0 ? Number(settings.timeoutMs) : DEFAULT_DECISIONS_TIMEOUT_MS;
     const fetchImpl = this.deps?.decisionsFetch ?? this.deps?.fetchImpl ?? globalThis.fetch;
-    const enabled = settings.enabled !== false && Boolean(apiKey);
+    // OpenAGI's model budget is spent: the shortlist waits (as with Decisions off).
+    const enabled = settings.enabled !== false && Boolean(apiKey) && !this.supervisor?.modelBudgetPause?.();
 
     if (!enabled) {
       return { used: false, reason: "decisions_unavailable", verdicts: new Map(), inputTokens: 0 };
@@ -2080,7 +2321,9 @@ export class ActiveWorkManager {
       url,
       model,
       timeoutMs,
-      fetchImpl
+      fetchImpl,
+      // The Supervisor's usage meter, when it runs under one.
+      meter: typeof this.supervisor?.usage?.model === "function" ? (record) => this.supervisor.usage.model("decisions:active-work", record) : null
     });
 
     if (!res.ok) {
@@ -3175,7 +3418,10 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
           project: { type: "string", maxLength: 80, description: "Project name (e.g. 'SEO', 'BuildBetter', 'bb-recorder')" },
           theme: { type: "string", maxLength: 80, description: "Optional theme/workstream (e.g. 'Ads', 'Content', 'Videos', 'Launch', 'QA', 'Release')" },
           customer: { type: "string", maxLength: 80, description: "Optional customer name for follow-through (e.g. 'AppFolio', 'Brex', 'Intruder', 'Kudos')" },
-          goal: { type: "string", minLength: 1, maxLength: 4000, description: "Outcome or commitment to track" },
+          kind: { type: "string", enum: ["goal", "standing"], description: "Work kind: 'goal' (one-shot outcome with doneCriteria, default) or 'standing' (recurring/ongoing service-owner responsibility like disk cleanup or infra monitoring that stays active and accepts delegated unblocks)" },
+          responsibilities: { type: "array", maxItems: 8, items: { type: "string", maxLength: 48 }, description: "Optional responsibility domain tags for standing service owners (e.g. ['disk_cleanup', 'runner_capacity', 'ci_infra', 'service_monitoring'])" },
+          hostScope: { type: "string", maxLength: 80, description: "Optional host/machine scope for a standing service owner (e.g. 'linux-runner', 'mac', or Paseo serverId)" },
+          goal: { type: "string", minLength: 1, maxLength: 4000, description: "Outcome or standing responsibility to track" },
           doneCriteria: { type: "string", maxLength: 500, description: "What 'done' means before this outcome can be marked verified" },
           nextAction: { type: "string", maxLength: 300, description: "Next expected step" },
           cadence: { type: "string", enum: ["hourly", "twice_daily", "daily", "weekly", "quiet"], description: "Follow-through check cadence (default 'daily')" },
@@ -3197,6 +3443,9 @@ export function registerActiveWorkTools(registry, supervisor, { source = "integr
           project,
           ...(theme ? { theme } : {}),
           ...(customer ? { customer } : {}),
+          ...(args.kind ? { kind: normalizeWorkKind(args.kind) } : {}),
+          ...(Array.isArray(args.responsibilities) && args.responsibilities.length ? { responsibilities: normalizeResponsibilities(args.responsibilities) } : {}),
+          ...(args.hostScope ? { hostScope: cleanText(args.hostScope, 80) } : {}),
           goal,
           ...(args.doneCriteria ? { doneCriteria: cleanText(args.doneCriteria, 500) } : {}),
           ...(args.nextAction ? { nextAction: cleanText(args.nextAction, 300) } : {}),

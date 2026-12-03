@@ -38,6 +38,11 @@ h1{font-size:34px;line-height:1.05;margin:0;font-weight:750;letter-spacing:-.02e
 .status.err,.lasterr{color:var(--hot)}
 .status:empty,.lasterr:empty{display:none}
 .lasterr{margin:8px 0 0;font-size:14px;overflow-wrap:anywhere}
+.fresh{margin:10px 0 0;padding:8px 12px;border-radius:8px;border:1px solid var(--line,#8884);font-size:14px}
+.fresh[hidden]{display:none}
+.fresh.warning{border-color:var(--hot)}
+.fresh strong{display:block;margin-bottom:4px}
+.fresh ul{margin:0;padding-left:18px}
 h2{display:flex;align-items:baseline;gap:10px;margin:34px 0 12px;font-size:20px;font-weight:650}
 h2 .n{color:var(--muted);font-weight:500;font-variant-numeric:tabular-nums}
 .clear{margin:0;font-size:22px;font-weight:650;color:var(--accent)}
@@ -133,6 +138,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   <div class="top"><button id="scan" class="btn primary" type="button">Scan now</button></div>
   <p class="hint">Follow your coding work and review what needs you. Replies to managed sessions always require approval.</p>
   <p id="lastError" class="lasterr"></p>
+  <div id="freshness" class="fresh" role="status" aria-live="polite" hidden></div>
   <p id="status" class="status" role="status" aria-live="polite"></p>
   <a id="reconnect" href="/?tab=nodes" target="_blank" rel="noopener noreferrer" hidden>Connection settings</a>
 </section>
@@ -143,12 +149,19 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   </section>
   <section aria-labelledby="otherH"><h2 id="otherH">Other coding conversations</h2>
     <p class="hint">Discover existing Codex, Claude Code and other supported app conversations on the supervisor computer.</p>
-  <div class="seg" role="group" aria-label="Mode for other coding conversations">
+  <p class="hint" style="margin-bottom:6px"><strong>Background scans</strong></p>
+  <div class="seg" role="group" aria-label="Background scan mode">
     <button id="mode-observe" type="button" data-mode="observe" aria-pressed="false">Observe</button>
     <button id="mode-propose" type="button" data-mode="propose" aria-pressed="false">Propose</button>
     <button id="mode-auto" type="button" data-mode="auto" aria-pressed="false">Auto</button>
   </div>
   <p id="modeHint" class="hint"></p>
+  <p class="hint" style="margin-top:10px;margin-bottom:6px"><strong>Direct chat actions</strong></p>
+  <div class="seg" role="group" aria-label="Direct chat actions auto-approve">
+    <button id="chat-auto" type="button" aria-pressed="false">Auto</button>
+    <button id="chat-ask" type="button" aria-pressed="false">Ask ('yes NN')</button>
+  </div>
+  <p id="chatAutoHint" class="hint"></p>
   <div class="meta"><span id="scanned">Loading</span><span id="timer"></span><a href="/">Dashboard</a></div>
   <p class="hint"><a href="https://github.com/Spshulem/openAGI/blob/main/docs/setup/fleet-supervisor.md" target="_blank" rel="noopener noreferrer">About automatic scans and supported apps ↗</a></p></section>
   <section aria-labelledby="needsH"><h2 id="needsH">Needs you <span id="needsCount" class="n"></span></h2><div id="needsList"></div>
@@ -426,14 +439,31 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   }
 
   function paintModes() {
+    var autoApprove = !current || !current.preferences || current.preferences.autoApprove !== false;
     MODES.forEach(function (m) {
       var b = $('mode-' + m);
       b.setAttribute('aria-pressed', current && current.mode === m ? 'true' : 'false');
       b.disabled = modeBusy;
     });
+    var chatAutoBtn = $('chat-auto');
+    var chatAskBtn = $('chat-ask');
+    if (chatAutoBtn && chatAskBtn) {
+      chatAutoBtn.setAttribute('aria-pressed', autoApprove ? 'true' : 'false');
+      chatAskBtn.setAttribute('aria-pressed', autoApprove ? 'false' : 'true');
+      chatAutoBtn.disabled = modeBusy;
+      chatAskBtn.disabled = modeBusy;
+    }
+    var splitWarn = current && current.mode === 'auto' && !autoApprove;
     $('modeHint').textContent = !current ? ''
       : current.modeConfirmed === false ? (current.mode ? 'Last reported mode. Waiting for the fleet computer.' : 'Waiting for the fleet computer.')
+      : splitWarn ? 'Background scans are Auto, but Direct Chat Actions is set to Ask (\'yes NN\').'
       : (MODE_HINT[current.mode] || '');
+    var chatHint = $('chatAutoHint');
+    if (chatHint) {
+      chatHint.textContent = !current ? ''
+        : autoApprove ? 'Your direct chat commands run immediately (Hard Red Lines still ask).'
+        : 'Direct chat commands ask for a \'yes NN\' code before running.';
+    }
   }
 
   function renderHeader(s) {
@@ -443,6 +473,27 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
     $('timer').textContent = s.enabled ? 'Auto-scan on' : 'Auto-scan off';
     var last = errorText(s.lastError);
     $('lastError').textContent = last ? 'Last scan failed: ' + clip(last, 200) : '';
+    renderFreshness(s.freshness);
+  }
+
+  // Which sources are not live, why, their last good check and next try
+  // (freshness.js). Hidden while everything is live.
+  function renderFreshness(f) {
+    var box = $('freshness');
+    if (!box) return;
+    box.textContent = '';
+    var banner = f && f.banner;
+    box.hidden = !banner;
+    if (!banner) return;
+    box.className = 'fresh ' + (banner.tone === 'warning' ? 'warning' : 'notice');
+    var head = document.createElement('strong');
+    head.textContent = banner.headline || 'Some sources are not live.';
+    box.appendChild(head);
+    var list = document.createElement('ul');
+    (Array.isArray(banner.lines) ? banner.lines : []).slice(0, 8).forEach(function (line) {
+      var li = document.createElement('li'); li.textContent = clip(String(line), 300); list.appendChild(li);
+    });
+    box.appendChild(list);
   }
 
   // ─── needs you ───────────────────────────────────────────────────────────
@@ -694,6 +745,10 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
 
   var CHAT_MAX = 12;
   var REPLY_MAX = 2000;
+  // A message to a chat ('t:' target): the hub carries long text whole, as a
+  // file when it is longer than a chat message. A card reply keeps REPLY_MAX.
+  var THREAD_SEND_MAX = 400000;
+  function replyLimit(target) { return String(target && target.id || '').indexOf('t:') === 0 ? THREAD_SEND_MAX : REPLY_MAX; }
   // Unsent words by reply target ('q:' + question id, 't:' + thread key),
   // kept across repaints; open question chats; sends in flight.
   var drafts = new Map();
@@ -861,7 +916,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
       return;
     }
     var area = el('textarea', 'reply', null, parent);
-    area.maxLength = REPLY_MAX;
+    area.maxLength = replyLimit(target);
     area.rows = 3;
     area.placeholder = target.hint;
     area.value = drafts.get(target.id) || '';
@@ -889,7 +944,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   async function sendReply(target, area, b, key) {
     var text = String(area.value || '').trim();
     if (!text) { say('Type a reply first.', true); return; }
-    if (text.length > REPLY_MAX) { say('Keep it within ' + REPLY_MAX + ' characters.', true); return; }
+    if (text.length > replyLimit(target)) { say('Keep it within ' + replyLimit(target) + ' characters.', true); return; }
     if (replying.has(target.id)) return;
     replying.add(target.id);
     b.disabled = true;
@@ -1437,14 +1492,31 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
 
   async function setMode(mode) {
     if (modeBusy || (current && current.mode === mode)) return;
-    if (mode === 'auto' && !confirm('Auto mode sends nudges to agents without asking you. Turn it on?')) return;
+    if (mode === 'auto' && !confirm('Auto mode sends background nudges and enables direct chat auto-approve (Hard Red Lines still ask). Turn it on?')) return;
     modeBusy = true;
     paintModes();
     try {
       var s = await api('/fleet/api/mode', { mode: mode });
       modeBusy = false;
       render(s);
-      say('Mode: ' + mode + '.');
+      say('Background scans: ' + mode + (mode === 'auto' ? ' (direct chat auto-approve on).' : '.'));
+    } catch (e) {
+      modeBusy = false;
+      paintModes();
+      say(e.message, true);
+    }
+  }
+
+  async function setChatAutoApprove(enabled) {
+    var currentVal = !current || !current.preferences || current.preferences.autoApprove !== false;
+    if (modeBusy || (current && currentVal === enabled)) return;
+    modeBusy = true;
+    paintModes();
+    try {
+      var r = await api('/fleet/api/preferences', { autoApprove: enabled });
+      modeBusy = false;
+      render(r && r.state ? r.state : current);
+      say('Direct chat actions: ' + (enabled ? 'Auto.' : 'Ask (\'yes NN\').'));
     } catch (e) {
       modeBusy = false;
       paintModes();
@@ -1464,6 +1536,8 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   MODES.forEach(function (m) {
     $('mode-' + m).addEventListener('click', function () { return setMode(m); });
   });
+  if ($('chat-auto')) $('chat-auto').addEventListener('click', function () { return setChatAutoApprove(true); });
+  if ($('chat-ask')) $('chat-ask').addEventListener('click', function () { return setChatAutoApprove(false); });
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'visible') load();
   });

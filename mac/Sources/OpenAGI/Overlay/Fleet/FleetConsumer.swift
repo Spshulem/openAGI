@@ -48,6 +48,11 @@ final class FleetConsumer: ObservableObject {
   @Published private(set) var drafts: [String: String] = [:]
   /// Optional image payloads attached to a workspace reply, keyed by FleetOpenItem.key.
   @Published var pendingReplyImages: [String: [[String: Any]]] = [:]
+  /// Files the owner picked for a chat reply, by reply slot.
+  @Published var pendingReplyFiles: [String: [FleetHandoffFile]] = [:]
+  /// One idempotency nonce per draft until the hub takes it. It moves with
+  /// a draft (moveReplyAttachments), so a retry keeps the same key.
+  var replyNonces: [String: String] = [:]
   /// FleetOpenItem keys with a reply in flight.
   @Published private(set) var replyInFlight: Set<String> = []
   /// Each item's last reply result, under its reply box.
@@ -160,6 +165,66 @@ final class FleetConsumer: ObservableObject {
 
   func dismiss(_ question: FleetQuestion) async {
     await decide(question, body: ["dismiss": true], dismissed: true)
+  }
+
+  /// Step 1 of owner-only Admin Merge: runs live GitHub preflight on the hub
+  /// to verify CI green, clean mergeability, and that ONLY required review is waived.
+  func previewAdminMerge(_ question: FleetQuestion) async -> FleetAdminMergeOutcome? {
+    let id = question.id
+    guard !inFlight.contains(id), !stillSending.contains(id) else { return nil }
+    inFlight.insert(id)
+    defer { inFlight.remove(id) }
+    notes[id] = nil
+
+    let cardId = cardBriefs[id]?.id ?? id
+    let encoded = cardId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cardId
+    var req = request(path: "/fleet/api/cards/\(encoded)/admin-merge", method: "POST", timeout: 45)
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["preview": true])
+    do {
+      let (data, response) = try await URLSession.shared.data(for: req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      let decoded = try? JSONDecoder().decode(FleetAdminMergeResponse.self, from: data)
+      if let state = decoded?.state { apply(state) }
+      if (200..<300).contains(code), let outcome = decoded?.result {
+        if !outcome.ok {
+          report(question, outcome.detail ?? "Admin Merge preflight blocked.", isError: true)
+        }
+        return outcome
+      }
+      report(question, decoded?.error ?? Self.serverError(data) ?? "Admin Merge preview failed.", isError: true)
+      return nil
+    } catch {
+      report(question, "Couldn't reach the supervisor for Admin Merge preview.", isError: true)
+      return nil
+    }
+  }
+
+  /// Step 2 of owner-only Admin Merge: executes the single-use previewed consent token.
+  func confirmAdminMerge(_ question: FleetQuestion, consent: FleetAdminMergeConsent) async {
+    let id = question.id
+    guard !inFlight.contains(id), !stillSending.contains(id) else { return }
+    inFlight.insert(id)
+    defer { inFlight.remove(id) }
+    notes[id] = nil
+
+    let cardId = cardBriefs[id]?.id ?? id
+    let encoded = cardId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cardId
+    var req = request(path: "/fleet/api/cards/\(encoded)/admin-merge", method: "POST", timeout: 60)
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["consent": consent.payload])
+    do {
+      let (data, response) = try await URLSession.shared.data(for: req)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+      let decoded = try? JSONDecoder().decode(FleetAdminMergeResponse.self, from: data)
+      if let state = decoded?.state { apply(state) } else { await refresh() }
+      if (200..<300).contains(code), let outcome = decoded?.result {
+        report(question, outcome.detail ?? (outcome.ok ? "Merged via Admin Merge." : "Admin Merge halted."), isError: !outcome.ok)
+      } else {
+        report(question, decoded?.error ?? Self.serverError(data) ?? "Admin Merge failed.", isError: true)
+      }
+    } catch {
+      report(question, "Couldn't confirm Admin Merge result. Check GitHub before retrying.", isError: true)
+      await refresh()
+    }
   }
 
   private func decide(_ question: FleetQuestion, body: [String: Any], dismissed: Bool) async {
@@ -493,7 +558,7 @@ final class FleetConsumer: ObservableObject {
     }
     let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
     let effective = trimmed.isEmpty && !images.isEmpty ? "Please inspect the attached image(s)." : trimmed
-    guard FleetReplyTarget.message(effective) != nil else {
+    guard FleetReplyTarget.message(effective, limit: FleetReplyTarget.limit(for: targetItem)) != nil else {
       return FleetNote(text: "Enter a message or attach a photo first.", isError: true)
     }
     let slot = targetItem.key
@@ -507,16 +572,67 @@ final class FleetConsumer: ObservableObject {
     return FleetNote(text: "Couldn't send reply.", isError: true)
   }
 
+  /// The files still waiting after a send that carried `sent`; nil when none.
+  static func remainingFiles(_ current: [FleetHandoffFile]?, sent: [FleetHandoffFile]) -> [FleetHandoffFile]? {
+    let rest = (current ?? []).filter { !sent.contains($0) }
+    return rest.isEmpty ? nil : rest
+  }
+
+  /// The images still waiting after a send that carried `sent` (matched by
+  /// their id and data); nil when none.
+  static func remainingImages(_ current: [[String: Any]]?, sent: [[String: Any]]) -> [[String: Any]]? {
+    let key = { (image: [String: Any]) -> String in "\(image["id"] as? String ?? "")|\((image["data"] as? String)?.hashValue ?? 0)" }
+    let sentKeys = Set(sent.map(key))
+    let rest = (current ?? []).filter { !sentKeys.contains(key($0)) }
+    return rest.isEmpty ? nil : rest
+  }
+
+  /// A draft moving from a closed question to its thread takes its picked
+  /// files and images along, so the preserved draft is sent with them.
+  func moveReplyAttachments(from: String, to: String) {
+    guard from != to else { return }
+    // Nothing picked is dropped here: an over-limit selection is kept and
+    // the send asks the owner to remove some first (sendReply).
+    if let files = pendingReplyFiles[from], !files.isEmpty {
+      let existing = pendingReplyFiles[to] ?? []
+      pendingReplyFiles[to] = existing + files.filter { !existing.contains($0) }
+    }
+    if let images = pendingReplyImages[from], !images.isEmpty {
+      pendingReplyImages[to] = (pendingReplyImages[to] ?? []) + images
+    }
+    pendingReplyFiles[from] = nil
+    pendingReplyImages[from] = nil
+    // The send's retry identity moves with the draft: a handoff the hub took
+    // whose answer was lost, retried unchanged from the thread, gets the same
+    // key, so the hub returns its receipt instead of delivering it twice. A
+    // box with its own pending send keeps its own (the joined draft is a
+    // different message, so a different key anyway).
+    if replyNonces[to] == nil, let nonce = replyNonces[from] { replyNonces[to] = nonce }
+    replyNonces[from] = nil
+  }
+
   func clearReplyNote(_ item: FleetOpenItem) {
     replyNotes[item.key] = nil
+  }
+
+  /// A line under an item's reply box (a file that could not be attached).
+  func noteReply(_ text: String, isError: Bool, for item: FleetOpenItem) {
+    replyNotes[item.key] = FleetNote(text: text, isError: isError)
   }
 
   /// Sends the item's draft. The draft stays until the hub takes it (sent
   /// or queued): a refusal, an older hub's 400, or no answer keeps it.
   func sendReply(_ item: FleetOpenItem) async {
     let slot = item.key
-    guard !replyInFlight.contains(slot), let submitted = drafts[slot], let message = FleetReplyTarget.message(submitted) else { return }
+    guard !replyInFlight.contains(slot), let submitted = drafts[slot], let message = FleetReplyTarget.message(submitted, limit: FleetReplyTarget.limit(for: item)) else { return }
     let attachedImages = pendingReplyImages[slot] ?? []
+    let attachedFiles = pendingReplyFiles[slot] ?? []
+    // A selection over the limits (two drafts merged) is never cut: the owner
+    // removes what should not go, and nothing is sent until then.
+    if attachedFiles.count > FleetHandoffFile.maxFiles || attachedImages.count > 4 {
+      replyNotes[slot] = FleetNote(text: "Too many attachments: \(attachedFiles.count) files and \(attachedImages.count) images; the limit is \(FleetHandoffFile.maxFiles) files and 4 images. Clear some and send again. Nothing was sent.", isError: true)
+      return
+    }
     var target = replyTarget(item)
     if case let .question(id) = item, !attachedImages.isEmpty {
       if let tk = question(id)?.threadKey {
@@ -541,6 +657,10 @@ final class FleetConsumer: ObservableObject {
       path = "/fleet/api/send"
       body = ["threadKey": key, "message": message]
       if !attachedImages.isEmpty { body["images"] = attachedImages }
+      if !attachedFiles.isEmpty { body["files"] = attachedFiles.map(\.reference) }
+      let nonce = replyNonces[slot] ?? UUID().uuidString
+      replyNonces[slot] = nonce
+      body["idempotencyKey"] = FleetHandoffFile.idempotencyKey(nonce: nonce, threadKey: key, message: message, files: attachedFiles, images: attachedImages)
     case let .none(why):
       replyNotes[slot] = FleetNote(text: why, isError: true)
       return
@@ -552,6 +672,17 @@ final class FleetConsumer: ObservableObject {
     replyInFlight.insert(slot)
     defer { replyInFlight.remove(slot) }
     replyNotes[slot] = nil
+    // Files first, each whole on the fleet computer; any failure sends
+    // nothing and keeps the draft and the files to try again.
+    for file in attachedFiles {
+      if let problem = await uploadHandoffFile(file) {
+        replyNotes[slot] = FleetNote(text: "Couldn't hand off \(file.name): \(problem). Nothing was sent.", isError: true)
+        // If the question closed while the file uploaded, the draft, its
+        // files and this note go to the thread instead of being dropped.
+        moveClosedQuestionLeftovers(item, slot: slot, fallbackKey: fallbackKey)
+        return
+      }
+    }
     var req = request(path: path, method: "POST", timeout: 150)
     req.httpBody = try? JSONSerialization.data(withJSONObject: body)
     do {
@@ -560,7 +691,12 @@ final class FleetConsumer: ObservableObject {
       let note = Self.replyNote(code: code, data: data, target: target)
       if note.taken {
         drafts[slot] = Self.unsentRest(drafts[slot], submitted: submitted)
-        pendingReplyImages[slot] = nil
+        // Only what this send carried: attachments that moved into this
+        // slot while it was in flight (a closing question's) stay for the
+        // next send.
+        pendingReplyImages[slot] = Self.remainingImages(pendingReplyImages[slot], sent: attachedImages)
+        pendingReplyFiles[slot] = Self.remainingFiles(pendingReplyFiles[slot], sent: attachedFiles)
+        replyNonces[slot] = nil
       }
       replyNotes[slot] = note.note
       if (200..<300).contains(code) {
@@ -584,20 +720,26 @@ final class FleetConsumer: ObservableObject {
     // The chat moved on (or should have): read it again.
     if case let .thread(key) = target { await loadDetail(key) }
     if case .question = target, let key = replyThreadKey(item) { await loadDetail(key) }
-    // The question closed (this reply, or a refresh during it): its result
-    // and any unsent draft move to its own thread, else the panel-wide line.
-    if case let .question(id) = item, question(id) == nil {
-      let leftNote = replyNotes[slot]
-      let leftDraft = drafts[slot]
-      replyNotes[slot] = nil
-      drafts[slot] = nil
-      if let key = fallbackKey, thread(key) != nil {
-        let to = FleetOpenItem.thread(key).key
-        if let leftNote { replyNotes[to] = leftNote }
-        if let leftDraft { drafts[to] = Self.joinDrafts(drafts[to], leftDraft) }
-      } else if let leftNote {
-        if leftNote.isError { setActionError(leftNote.text) } else { lastOutcome = leftNote.text }
-      }
+    moveClosedQuestionLeftovers(item, slot: slot, fallbackKey: fallbackKey)
+  }
+
+  /// The question closed (this reply, or a refresh during it): its result,
+  /// any unsent draft and its picked attachments move to its own thread,
+  /// else the result goes to the panel-wide line. Also run when a file
+  /// upload fails, so nothing the owner picked is stranded on a closed card.
+  private func moveClosedQuestionLeftovers(_ item: FleetOpenItem, slot: String, fallbackKey: String?) {
+    guard case let .question(id) = item, question(id) == nil else { return }
+    let leftNote = replyNotes[slot]
+    let leftDraft = drafts[slot]
+    replyNotes[slot] = nil
+    drafts[slot] = nil
+    if let key = fallbackKey, thread(key) != nil {
+      let to = FleetOpenItem.thread(key).key
+      if let leftNote { replyNotes[to] = leftNote }
+      if let leftDraft { drafts[to] = Self.joinDrafts(drafts[to], leftDraft) }
+      moveReplyAttachments(from: slot, to: to)
+    } else if let leftNote {
+      if leftNote.isError { setActionError(leftNote.text) } else { lastOutcome = leftNote.text }
     }
   }
 
@@ -1049,8 +1191,12 @@ final class FleetConsumer: ObservableObject {
     // to its own thread, joined after the thread's own draft if it has one.
     for old in oldQuestions where !open.contains(old.id) {
       let from = FleetOpenItem.question(old.id).key
-      guard !replyInFlight.contains(from), let draft = drafts[from], let key = old.threadKey, keys.contains(key) else { continue }
-      drafts[FleetOpenItem.thread(key).key] = Self.joinDrafts(drafts[FleetOpenItem.thread(key).key], draft)
+      guard !replyInFlight.contains(from), let key = old.threadKey, keys.contains(key) else { continue }
+      if let draft = drafts[from] {
+        drafts[FleetOpenItem.thread(key).key] = Self.joinDrafts(drafts[FleetOpenItem.thread(key).key], draft)
+      }
+      // The files and images picked for that draft go with it.
+      moveReplyAttachments(from: from, to: FleetOpenItem.thread(key).key)
     }
     let liveSlots = Set(open.map { FleetOpenItem.question($0).key } + keys.map { FleetOpenItem.thread($0).key })
     // A reply still in flight keeps its draft until its result is known.
@@ -1170,6 +1316,36 @@ final class FleetConsumer: ObservableObject {
   private func setActionError(_ message: String) {
     lastError = message
     refreshOwnsError = false
+  }
+
+  /// One picked file to the fleet computer, chunk by chunk, resuming from
+  /// what it reports; a resent chunk is harmless. nil when the whole file is
+  /// there and matched its sha256, else why not.
+  private func uploadHandoffFile(_ file: FleetHandoffFile) async -> String? {
+    var offset = 0
+    var failures = 0
+    while true {
+      var req = request(path: "/fleet/api/handoff-files", method: "POST", timeout: 60)
+      req.httpBody = try? JSONSerialization.data(withJSONObject: file.chunkBody(offset: offset))
+      do {
+        let (data, response) = try await send(req)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        guard (200..<300).contains(code), let result = json?["file"] as? [String: Any] else {
+          if code == 404 || code == 503 { return "this supervisor can't take files yet; update OpenAGI on the fleet computer" }
+          return (json?["error"] as? String) ?? "the fleet computer refused it (HTTP \(code))"
+        }
+        if (result["status"] as? String) == "complete" { return nil }
+        guard let received = (result["received"] as? NSNumber)?.intValue, received > offset else {
+          return "the upload stopped making progress"
+        }
+        offset = received
+        failures = 0
+      } catch {
+        failures += 1
+        if failures > 3 { return "couldn't reach the supervisor" }
+      }
+    }
   }
 
   private func request(path: String, method: String, timeout: TimeInterval) -> URLRequest {

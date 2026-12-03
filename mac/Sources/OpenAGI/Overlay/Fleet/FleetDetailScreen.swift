@@ -318,7 +318,10 @@ struct FleetReplyBox: View {
   var body: some View {
     let draft = fleet.drafts[item.key] ?? ""
     let sending = fleet.replyInFlight.contains(item.key)
-    let tooLong = FleetReplyTarget.length(draft) > FleetReplyTarget.maxLength
+    let limit = FleetReplyTarget.limit(for: item)
+    let tooLong = FleetReplyTarget.length(draft) > limit
+    let isThread: Bool = { if case .thread = target { return true } else { return false } }()
+    let attachedFiles = fleet.pendingReplyFiles[item.key] ?? []
     VStack(alignment: .leading, spacing: 4) {
       switch target {
       case let .none(why):
@@ -338,6 +341,21 @@ struct FleetReplyBox: View {
             .font(.system(size: 10))
           }
         }
+        if !attachedFiles.isEmpty {
+          HStack(spacing: 6) {
+            Label(attachedFiles.count == 1 ? "\(attachedFiles[0].name) attached" : "\(attachedFiles.count) files attached", systemImage: "doc.fill")
+              .font(.system(size: 10, weight: .medium))
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+              .help(attachedFiles.map(\.name).joined(separator: "\n"))
+            Spacer(minLength: 0)
+            Button("Clear") {
+              fleet.pendingReplyFiles[item.key] = nil
+            }
+            .buttonStyle(.borderless)
+            .font(.system(size: 10))
+          }
+        }
         TextField("Reply to the agent", text: Binding(
           get: { fleet.drafts[item.key] ?? "" },
           set: { fleet.setDraft($0, for: item) }
@@ -352,14 +370,27 @@ struct FleetReplyBox: View {
               let existing = fleet.pendingReplyImages[item.key] ?? []
               let picked = WorkspaceImageAttachment.pickImages(limit: max(1, 4 - existing.count))
               if !picked.isEmpty {
-                fleet.pendingReplyImages[item.key] = Array((existing + picked.map(\.fleetPayload)).prefix(4))
+                fleet.pendingReplyImages[item.key] = FleetHandoffFile.addingImages(picked.map(\.fleetPayload), to: existing)
               }
+            }
+            if isThread {
+              Button("Attach File…", systemImage: "doc.badge.plus") {
+                let existing = fleet.pendingReplyFiles[item.key] ?? []
+                let picked = FleetHandoffFile.pick(limit: max(1, FleetHandoffFile.maxFiles - existing.count))
+                if !picked.files.isEmpty {
+                  fleet.pendingReplyFiles[item.key] = FleetHandoffFile.adding(picked.files, to: existing)
+                }
+                if !picked.problems.isEmpty {
+                  fleet.noteReply("Not attached: " + picked.problems.joined(separator: "; "), isError: true, for: item)
+                }
+              }
+              .disabled(attachedFiles.count >= FleetHandoffFile.maxFiles)
             }
             Button("Paste Image from Clipboard", systemImage: "doc.on.clipboard") {
               let existing = fleet.pendingReplyImages[item.key] ?? []
               let pasted = WorkspaceImageAttachment.fromPasteboard(limit: max(1, 4 - existing.count))
               if !pasted.isEmpty {
-                fleet.pendingReplyImages[item.key] = Array((existing + pasted.map(\.fleetPayload)).prefix(4))
+                fleet.pendingReplyImages[item.key] = FleetHandoffFile.addingImages(pasted.map(\.fleetPayload), to: existing)
               }
             }
           } label: {
@@ -370,25 +401,27 @@ struct FleetReplyBox: View {
           .menuStyle(.borderlessButton)
           .menuIndicator(.hidden)
           .fixedSize()
-          .disabled(sending || attachedCount >= 4)
-          .help("Attach or paste images")
+          .disabled(sending || (attachedCount >= 4 && (!isThread || attachedFiles.count >= FleetHandoffFile.maxFiles)))
+          .help(isThread ? "Attach files or images" : "Attach or paste images")
           if risky {
             Text("Typed into the chat as you").font(.system(size: 10)).foregroundStyle(.orange)
           }
           if tooLong {
-            Text("\(FleetReplyTarget.length(draft))/\(FleetReplyTarget.maxLength)").font(.system(size: 10)).foregroundStyle(.red)
+            Text("\(FleetReplyTarget.length(draft))/\(limit)").font(.system(size: 10)).foregroundStyle(.red)
           }
           Spacer(minLength: 0)
           if sending { ProgressView().controlSize(.small) }
           Button("Send") {
-            if FleetReplyTarget.message(draft) == nil && attachedCount > 0 {
-              fleet.setDraft("Please inspect the attached image(s).", for: item)
+            // A placeholder only stands in for an empty draft: an oversized
+            // one is never replaced (Send is disabled until it is shortened).
+            if let placeholder = FleetReplyTarget.attachmentPlaceholder(draft: draft, files: attachedFiles.count, images: attachedCount) {
+              fleet.setDraft(placeholder, for: item)
             }
             Task { await fleet.sendReply(item) }
           }
             .controlSize(.small)
             .keyboardShortcut(.return, modifiers: .command)
-            .disabled(sending || app.status == .down || (FleetReplyTarget.message(draft) == nil && attachedCount == 0))
+            .disabled(sending || app.status == .down || tooLong || (FleetReplyTarget.message(draft, limit: limit) == nil && attachedCount == 0 && attachedFiles.isEmpty))
             .help("Send to the agent (⌘↩)")
         }
       }

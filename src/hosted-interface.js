@@ -1,3 +1,5 @@
+import os from "node:os";
+import { LOCAL_FILES_CAPABILITY, createLocalFilesCapability } from "./local-files-capability.js";
 import { renderPhonePairingPage } from "./phone-pairing-page.js";
 import { renderLoginPage } from "./dashboard-login.js";
 import { navigation, shellStyles } from "./app-shell.js";
@@ -221,7 +223,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         : localCapabilityCache;
       const local = localCapabilities.length ? [{
         nodeId: localIdentity.nodeId,
-        name: localIdentity.name || "This Mac",
+        // Never "This Mac" by default: on a Linux main that label made "this
+        // Mac" resolve to the hub instead of the owner's laptop.
+        name: localIdentity.name || `${os.hostname() || "This computer"} (main)`,
         capabilities: localCapabilities,
         local: true,
         seenAt: new Date().toISOString()
@@ -951,6 +955,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       return selfFixNode.execute({ capability: "self-fix", operation, payload });
     }
   };
+  let localFilesNode = null;
   const activeNodeCapabilityProviders = () => {
     const providers = new Map();
     if (mobileProfile) return providers;
@@ -960,6 +965,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     }
     if (process.env.OPENAGI_FLEET_SUPERVISOR === "1" && !process.env.OPENAGI_FLEET_NODE && runtime.fleetSupervisor) {
       providers.set("fleet-supervisor", createFleetCapability(runtime.fleetSupervisor));
+    }
+    // Owner-approved file handoff from this computer (local-files-capability.js):
+    // on by default on a Mac, under ~/Downloads, ~/Desktop and ~/Documents;
+    // elsewhere only when OPENAGI_HANDOFF_ROOTS names folders to share.
+    if (options.localFilesCapability || process.platform === "darwin" || process.env.OPENAGI_HANDOFF_ROOTS) {
+      localFilesNode ??= options.localFilesCapability ?? createLocalFilesCapability({ outboxDir: path.join(dataDir, "handoff-outbox") });
+      providers.set(LOCAL_FILES_CAPABILITY, localFilesNode);
     }
     if (computerUseEnabledHere()) {
       computerExecutor ??= options.computerExecutor ?? createConfiguredComputerExecutor();
@@ -1321,6 +1333,39 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             const parsedLimit = Number.parseFloat(String(body.OPENAGI_DAILY_USD_LIMIT));
             if (Number.isFinite(parsedLimit) && parsedLimit >= 0.5 && parsedLimit <= 10000) {
               runtime.budget.setDailyLimit(parsedLimit);
+            }
+          }
+          // Apply wizard Supervisor autonomy choices to persisted fleet mode
+          // and preferences immediately (not just the env default, which stored
+          // preferences override on existing installations).
+          const rawFleetMode = body.OPENAGI_FLEET_MODE !== undefined
+            ? String(body.OPENAGI_FLEET_MODE).trim().toLowerCase()
+            : "";
+          const wizardFleetMode = ["observe", "propose", "auto"].includes(rawFleetMode) ? rawFleetMode : null;
+          let wizardAutoApprove = null;
+          if (body.OPENAGI_SUPERVISOR_AUTO_APPROVE !== undefined) {
+            const rawAuto = String(body.OPENAGI_SUPERVISOR_AUTO_APPROVE).trim().toLowerCase();
+            if (["true", "1", "yes", "on"].includes(rawAuto)) wizardAutoApprove = true;
+            else if (["false", "0", "no", "off"].includes(rawAuto)) wizardAutoApprove = false;
+          }
+          if (wizardFleetMode || wizardAutoApprove !== null) {
+            if (runtime.fleetSupervisor) {
+              if (wizardFleetMode && typeof runtime.fleetSupervisor.setMode === "function") {
+                await Promise.resolve(runtime.fleetSupervisor.setMode(wizardFleetMode, { syncAutoApprove: wizardAutoApprove === null }));
+              }
+              if (wizardAutoApprove !== null && typeof runtime.fleetSupervisor.updatePreferences === "function") {
+                await Promise.resolve(runtime.fleetSupervisor.updatePreferences({ autoApprove: wizardAutoApprove }));
+              }
+            } else if (dataDir) {
+              const [{ FleetStore }, { applyPreferencePatch }] = await Promise.all([
+                import("./fleet/store.js"),
+                import("./fleet/preferences.js")
+              ]);
+              const fleetStore = new FleetStore({ dir: path.join(dataDir, "fleet") });
+              if (wizardFleetMode) fleetStore.setMode(wizardFleetMode);
+              if (wizardAutoApprove !== null) {
+                fleetStore.savePreferences(applyPreferencePatch(fleetStore.preferences(), { autoApprove: wizardAutoApprove }));
+              }
             }
           }
           const { createModelProvider } = await import("./model-provider.js");
@@ -3760,6 +3805,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         res.setHeader("Cache-Control", "no-store");
         const acceptsImages = method === "POST" && (
           pathname === "/fleet/api/send"
+          || pathname === "/fleet/api/handoff-files"
           || pathname === "/fleet/api/sessions/start"
           || pathname === "/fleet/api/dispatch"
           || /^\/fleet\/api\/cards\/[^/]+\/act$/.test(pathname)

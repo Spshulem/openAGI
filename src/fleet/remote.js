@@ -12,12 +12,15 @@ import { createFleetRoute } from './routes.js';
 import { assertFixAllowed, suggestionFix } from './suggestions.js';
 import { outreachActions, resolveQuietTimeZone } from './notify.js';
 import { classifyAsk, decisionContextFromQuestion, decisionSummary, shouldHoldForContext } from './decision-context.js';
-import { buildActiveSummary, buildCatchUpSummary, buildSupervisorCard, buildSupervisorDeck } from './cards.js';
+import { buildActiveSummary, buildCatchUpSummary, buildSupervisorCard, buildSupervisorDeck, summaryCards } from './cards.js';
 import { batchActCards, normalizeBatchCardsInput } from './coordinator.js';
 import { isSuppressedByQuietCadence, normalizePreferences } from './preferences.js';
 import { rankCombinedSearchResults, searchFleet } from './search.js';
+import { INLINE_TEXT_MAX, filesFingerprint, longTextFileName, longTextPointer, uploadInChunks } from './handoff-blobs.js';
+import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
+import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
 
-const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|screen|click|feedback|diagnose|search|workspaces|hierarchy|portfolio|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|preferences|route|tasks\/claim|sessions\/start|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
+const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|search|workspaces|hierarchy|portfolio|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|preferences|route|tasks\/claim|sessions\/start|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
 
 export function createFleetCapability(supervisor) {
   const route = createFleetRoute({ supervisor });
@@ -238,6 +241,10 @@ export class RemoteFleetSupervisor {
     this.activeWorkSignature = null;
     this.requestSequence = 0;
     this.appliedSequence = 0;
+    // Verified merges (terminal-prs.js), kept here too: a state the fleet
+    // computer answered from before a merge never shows that card again.
+    this.terminalPrsFile = dataDir ? path.join(dataDir, "fleet-terminal-prs.json") : null;
+    this.terminalPrs = (this.terminalPrsFile ? readJsonFile(this.terminalPrsFile, null) : null) ?? {};
     this.attemptsFile = dataDir ? path.join(dataDir, "fleet-remote-attempts.json") : null;
     this.attempts = this.loadAttempts();
     this.sendRetryDelaysMs = sendRetryDelaysMs;
@@ -303,8 +310,73 @@ export class RemoteFleetSupervisor {
     }
     this.runtime?.hubProactiveGuard?.noteOwnerActivity?.(this.lastOwnerAckAtMs);
   }
+  // Folds verified outcomes into the mirror's own ledger (monotonic).
+  noteTerminalPrs(entries, via = 'event') {
+    if (!entries || typeof entries !== 'object') return;
+    let changed = false;
+    for (const [ref, entry] of Object.entries(entries)) {
+      if (entry?.state !== 'MERGED') continue;
+      const folded = foldTerminalOutcome(this.terminalPrs, ref, { ...entry, via });
+      changed = changed || folded.changed;
+    }
+    if (changed && this.terminalPrsFile) {
+      try { writeJsonAtomic(this.terminalPrsFile, this.terminalPrs); } catch { /* memory still holds it */ }
+    }
+  }
+
+  // A merge card or question about a PR verified merged is left out.
+  withoutMergedCards(state) {
+    const blocked = (item) => Boolean(item?.prRef) && Boolean(
+      mergeCardBlocked(this.terminalPrs, { prRef: item.prRef, kind: item.kind === 'merge_ready' ? 'ready' : item.kind, mergeAsk: item.mergeAsk === true })
+      || (item.kind === 'merge_ready' && terminalEntry(this.terminalPrs, item.prRef)?.state === 'MERGED')
+    );
+    // A card goes with its question: a merge question shown as "CI failed"
+    // or "Needs rebase" has a card kind that does not say it is a merge.
+    const dropped = new Set();
+    if (Array.isArray(state.questions)) {
+      state.questions = state.questions.filter((q) => {
+        if (!blocked(q)) return true;
+        if (q?.id) dropped.add(q.id);
+        return false;
+      });
+    }
+    if (Array.isArray(state.cards)) {
+      const before = state.cards.length;
+      state.cards = state.cards.filter((card) => !blocked(card) && !dropped.has(card?.questionId) && !dropped.has(card?.id));
+      if (state.cards.length !== before) {
+        state.activeSummary = buildActiveSummary(state.snapshot, summaryCards(state.cards));
+        state.catchUpSummary = buildCatchUpSummary(summaryCards(state.cards), state.activeSummary);
+      }
+    }
+    return state;
+  }
+
   getState() {
     const state = structuredClone(this.state);
+    this.withoutMergedCards(state);
+    if (state.freshness) {
+      const unreachable = this.questionsAuthoritative === false || /unreach|offline|not connected|timed out|waiting for the fleet computer/i.test(String(state.lastError ?? '')) ? state.lastError : null;
+      state.freshness = ageFreshness(state.freshness, { now: Date.now(), unreachable });
+      // The re-aged view also governs the cards: a merge card mirrored from
+      // evidence that has since gone stale is not "ready now".
+      // A fresh partial read (GitHub row "error", scan not stale, last good
+      // check inside the window): the fleet computer already marked the
+      // unread cards; the ones it read stay live until that read expires.
+      const github = state.freshness.sources?.find((s) => s.id === "github") ?? null;
+      const partialStillFresh = github?.status === "error" && state.freshness.status !== "stale"
+        && Date.now() - (Date.parse(github.lastSuccessAt ?? "") || 0) <= (state.freshness.staleAfterMs ?? 0);
+      const evidence = partialStillFresh ? null : prEvidence(state.freshness);
+      if (evidence && Array.isArray(state.cards)) {
+        let marked = false;
+        state.cards = state.cards.map((card) => {
+          if (card?.readyLive === false) return card;
+          const next = markCardEvidence(card, { ...evidence, asOf: card?.evidence?.asOf ?? evidence.asOf });
+          if (next !== card) marked = true;
+          return next;
+        });
+        if (marked) state.catchUpSummary = buildCatchUpSummary(summaryCards(state.cards), state.activeSummary ?? null);
+      }
+    }
     this.applyAnswerNotes(state);
     state.questionsAuthoritative = this.questionsAuthoritative;
     state.modeConfirmed = this.questionsAuthoritative;
@@ -338,8 +410,8 @@ export class RemoteFleetSupervisor {
         const nonPref = state.cards.filter((c) => c.kind !== 'preference');
         const prefCards = state.cards.filter((c) => c.kind === 'preference');
         state.cards = [...nonPref, ...localCards, ...prefCards];
-        state.activeSummary = buildActiveSummary(state.snapshot, state.cards);
-        state.catchUpSummary = buildCatchUpSummary(state.cards, state.activeSummary);
+        state.activeSummary = buildActiveSummary(state.snapshot, summaryCards(state.cards));
+        state.catchUpSummary = buildCatchUpSummary(summaryCards(state.cards), state.activeSummary);
       }
     }
     return state;
@@ -416,6 +488,13 @@ export class RemoteFleetSupervisor {
       const result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request', payload, { timeoutMs: isDelivering ? DELIVERY_TIMEOUT_MS : REQUEST_TIMEOUT_MS });
       if (!result?.state || !Array.isArray(result.state.questions) || !Array.isArray(result.state.actions)) throw new Error('Invalid fleet response');
       reached = true;
+      // An owner merge's own answer: verified, whatever state comes next.
+      const merged = result.response?.body?.result ?? result.response?.body ?? null;
+      if (method === 'POST' && /^\/fleet\/api\/cards\/[^/]+\/(?:act|admin-merge)$/.test(path)
+          && (merged?.status === 'merged' || merged?.status === 'already_merged') && merged?.prRef) {
+        this.noteTerminalPrs({ [merged.prRef]: { state: 'MERGED', mergedAt: merged.mergedAt ?? null } }, 'live-action');
+      }
+      this.noteTerminalPrs(result.state.terminalPrs, 'event');
       if (sequence >= this.appliedSequence) {
         this.appliedSequence = sequence;
         this.state = { ...result.state, settings: { ...result.state.settings, remoteNode: this.nodeId } };
@@ -501,7 +580,7 @@ export class RemoteFleetSupervisor {
   // known: receipt ids that already existed when this request started. They
   // belong to earlier sends (the same short text can be sent twice on
   // purpose) and never count as this one's.
-  async findSendReceipt(threadKey, message, startedAt, known = new Set(), images = null, idempotencyKey = null) {
+  async findSendReceipt(threadKey, message, startedAt, known = new Set(), images = null, idempotencyKey = null, files = null) {
     try { await this.refresh(); } catch { /* still unreachable: judge on what is here */ }
     // When an approval key was sent, reconcile against its persisted handoff
     // outcome first: a held offline handoff sits in `handoffs` even when the
@@ -552,11 +631,15 @@ export class RemoteFleetSupervisor {
     // The executor journals the prefixed text it sent (flattened for
     // computer-use): either form of this exact message counts.
     const hashes = ownerMessageHashes(message, images);
+    // The same words with other files (or none) are another handoff: only a
+    // receipt for exactly these files settles this one.
+    const wantFiles = filesFingerprint(files);
     const actions = Array.isArray(this.state.actions) ? this.state.actions : [];
     return actions.findLast((action) => action?.threadKey === threadKey
       && !known.has(action.id)
       && action.playbook === 'owner-message'
       && hashes.has(action.messageHash)
+      && (action.filesHash ?? null) === wantFiles
       && (Date.parse(action.finishedAt ?? action.at ?? '') || 0) >= startedAt - RECEIPT_SKEW_MS) ?? null;
   }
   refresh() {
@@ -593,7 +676,11 @@ export class RemoteFleetSupervisor {
     } catch { /* listeners never break a refresh */ }
   }
   async tick() { await this.request('POST', '/fleet/api/scan'); return this.state.snapshot; }
-  async setMode(mode) { if (mode === "observe") await this.selfFixHub?.stop("all"); await this.request('POST', '/fleet/api/mode', { mode }); return this.state.mode; }
+  async setMode(mode, { syncAutoApprove = true } = {}) {
+    if (mode === "observe") await this.selfFixHub?.stop("all");
+    await this.request('POST', '/fleet/api/mode', { mode, ...(syncAutoApprove === false ? { syncAutoApprove: false } : {}) });
+    return this.state.mode;
+  }
   async answerQuestion(id, answer, { clarification = null } = {}) {
     if (this.selfFixHub?.store.question(id)) {
       const out = this.selfFixHub.answer(id, answer);
@@ -661,12 +748,29 @@ export class RemoteFleetSupervisor {
   // all; one it received but did not answer may have gone out, so its own
   // receipt decides, and with none it is reported unconfirmed, never sent
   // and never sent twice. Every attempt is in the result.
-  async sendOwnerMessage(threadKey, message, { queue = undefined, images = null, idempotencyKey = null } = {}) {
+  async putHandoffFileChunk(input = {}) {
+    return (await this.request('POST', '/fleet/api/handoff-files', input))?.file ?? null;
+  }
+
+  async sendOwnerMessage(threadKey, message, { queue = undefined, images = null, idempotencyKey = null, files = null, exactThread = false } = {}) {
+    // Text longer than a chat message crosses the link as a file, in chunks,
+    // and the message becomes the same pointer the fleet computer would
+    // write; nothing is cut or split.
+    let fileRefs = Array.isArray(files) && files.length ? files.map((f) => ({ id: f.id, ...(f.name ? { name: f.name } : {}) })) : null;
+    const raw = String(message ?? '').trim();
+    if (raw.length > INLINE_TEXT_MAX) {
+      const bytes = Buffer.from(raw, 'utf8');
+      const ref = await uploadInChunks((input) => this.putHandoffFileChunk(input), bytes, { name: longTextFileName(bytes), mimeType: 'text/markdown' });
+      fileRefs = [ref, ...(fileRefs ?? []).filter((f) => f.id !== ref.id)];
+      message = longTextPointer(raw, ref.id);
+    }
     const hasImages = Array.isArray(images) && images.length > 0;
     // The approval's key travels with every attempt: the fleet computer
     // never carries out the same approval twice, and holds it while the
     // chat's host is offline.
-    const body = { threadKey, message, ...(typeof queue === 'boolean' ? { queue } : {}), ...(hasImages ? { images } : {}), ...(idempotencyKey ? { idempotencyKey } : {}) };
+    // exactThread: the fleet computer sends to this chat or refuses; it never
+    // follows a provider failover to a replacement (a local-file handoff).
+    const body = { threadKey, message, ...(typeof queue === 'boolean' ? { queue } : {}), ...(hasImages ? { images } : {}), ...(fileRefs ? { files: fileRefs } : {}), ...(idempotencyKey ? { idempotencyKey } : {}), ...(exactThread === true ? { exactThread: true } : {}) };
     const startedAt = Date.now();
     const known = new Set((Array.isArray(this.state.actions) ? this.state.actions : []).map((action) => action?.id).filter(Boolean));
     const attempts = [];
@@ -679,7 +783,7 @@ export class RemoteFleetSupervisor {
       } catch (error) {
         attempts.push(attemptSummary(attempt, error));
         if (error.uncertain) {
-          const receipt = await this.findSendReceipt(threadKey, message, startedAt, known, images, idempotencyKey);
+          const receipt = await this.findSendReceipt(threadKey, message, startedAt, known, images, idempotencyKey, fileRefs);
           if (receipt) return fromReceipt(receipt, attempts, `${clampText(receipt.detail ?? '', 220)} (the fleet computer's receipt; its reply to this request was lost)`);
           return { delivery: { status: 'unknown', unconfirmed: true, route: null,
             detail: 'the fleet computer took the message but did not answer in time and has no receipt for it yet; not sent again so it cannot arrive twice. Check fleet_thread receipts before resending.',
@@ -697,7 +801,7 @@ export class RemoteFleetSupervisor {
         // It never reached the computer, so nothing went out; but if an
         // earlier reply was lost, its receipt says so before sending again.
         await sleep(this.sendRetryDelaysMs[attempt - 1] ?? this.sendRetryDelaysMs.at(-1) ?? 0);
-        const receipt = await this.findSendReceipt(threadKey, message, startedAt, known, images, idempotencyKey);
+        const receipt = await this.findSendReceipt(threadKey, message, startedAt, known, images, idempotencyKey, fileRefs);
         // A send that may have landed (or was persisted as a held handoff) is not sent again either.
         if (receipt && (receipt.status === 'sent' || receipt.status === 'queued' || receipt.unconfirmed === true)) {
           return fromReceipt(receipt, attempts, clampText(receipt.detail ?? '', 220));

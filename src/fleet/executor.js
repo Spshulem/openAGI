@@ -14,6 +14,7 @@ import { runStatusOf, findLanguageServer as findAntigravityServer } from "./sour
 import { readWriterLocks } from "./sources/codex.js";
 import { classifyErrorText } from "./errors.js";
 import { DEADLINE_MARGIN_MS, UI_LOCK, flattenMessage, uiIdentity } from "./ui-delivery.js";
+import { filesFingerprint } from "./handoff-blobs.js";
 
 export const MESSAGE_PREFIX = `${SUPERVISOR_PREFIX} `;
 
@@ -336,7 +337,9 @@ function checkPreconditions(thread, route, message, config, fallback = false, pl
 // background route after a presence block needs it for Conductor chats, and
 // an Antigravity send for its conversation. findLanguageServer: the running
 // Antigravity server ({ address } and its csrf token) agentapi talks to.
-export function createExecutor({ config, run, paseoDelivery = deliverPaseo, store = null, logDir, spawnBackground, readLivePeers = null, refreshThread = null, ui = null, knownThreads = () => [], uiLock = UI_LOCK, detachedReleaseMs = DETACHED_RELEASE_MS, findLanguageServer = findAntigravityServer } = {}) {
+// onModelCall({ stage, ok, model }): told of each model request a delivery
+// makes itself (the SendMessage relay's claude -p), for the usage meter.
+export function createExecutor({ config, run, paseoDelivery = deliverPaseo, store = null, handoffBlobs = null, logDir, spawnBackground, readLivePeers = null, refreshThread = null, ui = null, knownThreads = () => [], uiLock = UI_LOCK, detachedReleaseMs = DETACHED_RELEASE_MS, findLanguageServer = findAntigravityServer, onModelCall = null } = {}) {
   const runner = run ?? runCommand;
   // An injected run (tests, dry harnesses) also serves the background routes.
   const background = spawnBackground ?? (run ? run : spawnWithTail);
@@ -478,10 +481,17 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, stor
       if (refusal) detail = `relay failed: ${refusal}`;
       else if (stdout !== "DONE") detail = `relay did not confirm delivery: ${detailText(stdout) || "(no output)"}`;
     }
+    // The SendMessage relay is a model request of its own (claude -p --model).
+    if (typeof onModelCall === "function" && String(step.describe ?? "").startsWith("claude -p SendMessage relay")) {
+      try { onModelCall({ stage: "relay", ok: !detail, model: config?.relayModel ?? DEFAULT_RELAY_MODEL }); } catch { /* metering never fails a delivery */ }
+    }
     const status = detail ? "failed" : "sent";
     const finalDetail = detail ? detailText(detail) : `relayed to ${thread.live.peerName}`;
+    // The relay ran and may have sent it: it timed out, or answered
+    // something other than DONE. Unconfirmed, never "nothing was sent".
+    const unconfirmed = Boolean(detail) && (Boolean(result?.timedOut) || (!(result?.error || result?.code !== 0) && stdout !== "DONE"));
     const id = journal(actionId, { ...base, status, detail: finalDetail, finishedAt: new Date().toISOString() });
-    return { status, route: base.route, detail: finalDetail, actionId: id };
+    return { status, route: base.route, detail: finalDetail, actionId: id, ...(unconfirmed ? { unconfirmed: true } : {}) };
   };
 
   // agentapi send-message into an Antigravity conversation. The conversation
@@ -737,7 +747,7 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, stor
 
   // typedOnly: a risky ask's owner answer, which only ever goes typed into
   // the app; a block there returns as is, never by a background route.
-  async function deliver({ thread, message, route, dryRun = false, actionId = null, playbook = null, spentMs = 0, deadlineAt = null, fallbackFrom = null, queue = false, typedOnly = false, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, holdOnPermission = false, noPermissionReply = false } = {}) {
+  async function deliver({ thread, message, route, dryRun = false, actionId = null, playbook = null, spentMs = 0, deadlineAt = null, fallbackFrom = null, queue = false, typedOnly = false, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, holdOnPermission = false, noPermissionReply = false, files = null } = {}) {
     const blocked = (detail) => {
       if (actionId) journal(actionId, { status: "blocked", detail });
       return { status: "blocked", route: ROUTES.includes(route) ? route : null, detail, actionId };
@@ -747,6 +757,10 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, stor
     // tasks: a relay or resume would deliver it now.
     if (!reason && queue && route !== "computer-use" && (thread.kind === "conductor" || thread.meta?.conductorHost)) return blocked("queue needs the Conductor app: not sent another way");
     if (reason) return blocked(reason);
+    // Handed-off files reach a chat only through its Paseo host's upload.
+    // Any other route would send the words without the files: refused whole.
+    const handoffFiles = Array.isArray(files) && files.length ? files : null;
+    if (handoffFiles && route !== "paseo-send") return blocked("Files can only be handed to a Paseo chat; this chat has no Paseo route. Nothing was sent");
     // The scan's liveness is a snapshot; a session opened since then would fork.
     if (route === "claude-resume" && readLivePeers) {
       let peers = null;
@@ -762,12 +776,13 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, stor
     if (dryRun) return { status: "dry-run", route, detail: step.ui ? `would ${step.describe}` : `would run ${step.describe}`, actionId };
 
     const imagesHash = step.paseo ? paseoImagesHash(images) : null;
-    const base = { threadKey: thread.key, route, playbook, messageHash: shortHash(text), ...(imagesHash ? { imagesHash } : {}), ...(fallbackFrom ? { fallbackFrom } : {}) };
+    const filesHash = filesFingerprint(handoffFiles);
+    const base = { threadKey: thread.key, route, playbook, messageHash: shortHash(text), ...(imagesHash ? { imagesHash } : {}), ...(filesHash ? { filesHash } : {}), ...(fallbackFrom ? { fallbackFrom } : {}) };
     if (step.paseo) {
       if (Number.isFinite(deadlineAt) && deadlineAt - Date.now() < 25000) return blocked("Not enough time to confirm Paseo delivery");
       active.add(thread.key);
       try {
-        const result = await paseoDelivery({ config, thread, text, store, actionId, base, ownerChoice, expectedPermissionId, images, recoverDisconnected, queue, holdOnPermission, ...(noPermissionReply ? { noPermissionReply: true } : {}) });
+        const result = await paseoDelivery({ config, thread, text, store, actionId, base, ownerChoice, expectedPermissionId, images, recoverDisconnected, queue, holdOnPermission, ...(noPermissionReply ? { noPermissionReply: true } : {}), ...(handoffFiles ? { files: handoffFiles, blobs: handoffBlobs } : {}) });
         const id = journal(actionId, { ...base, status: result.status, detail: result.detail, finishedAt: new Date().toISOString() });
         return { ...result, actionId: id };
       }

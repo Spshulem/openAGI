@@ -12,6 +12,7 @@ import { CatchUpCursor, buildCatchUp, catchUpActionsFrom, catchUpOutcomesFrom } 
 const CATCH_UP_OUTCOME_WINDOW = 60;
 const CATCH_UP_ACTION_WINDOW = 50;
 import { ActIdempotency, ActIdempotencyError, IDEMPOTENCY_KEY, actFingerprint, staleReason, withCardRevisions } from "./act-idempotency.js";
+import { MAX_HANDOFF_FILES, MAX_HANDOFF_REFS, MAX_OWNER_TEXT, isBlobId, isLongTextRef } from "./handoff-blobs.js";
 
 const ANSWER_ITEM_MAX = 1200;
 const PREFIX = "/fleet/api/";
@@ -24,7 +25,9 @@ function pathCardId(segment) {
   try { id = decodeURIComponent(segment); } catch { return null; }
   return CARD_ID_PATTERN.test(id) ? id : null;
 }
-const SEND_MAX = 2000;
+// The owner's own text to a chat. Long text becomes a lossless file on the
+// fleet computer (handoff-blobs.js), never a cut or a split.
+const SEND_MAX = MAX_OWNER_TEXT;
 const REPLY_MAX = 2000;
 // A device waits 200 s for a card act (iOS and Android). On a main the act
 // can take up to 5 minutes on the fleet computer, so the device is answered
@@ -47,7 +50,7 @@ const THREAD_ACTIONS = new Set(["push", "mute", "unmute", "archive", "unarchive"
 const BATCH_OPS = new Set([
   "merge_green", "defer", "dismiss", "fix_ci", "primary", "secondary", "merge", "answer", "reply"
 ]);
-const BATCH_FILTERS = new Set(["green_prs", "ci_failed", "questions", "non_pr", "all"]);
+const BATCH_FILTERS = new Set(["green_prs", "ci_failed", "questions", "non_pr", "finished", "all"]);
 const MUTE_HOURS_MAX = 7 * 24;
 
 // A thread key from the path: "conductor:<id>", its colon raw or %3A.
@@ -393,10 +396,12 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         let activeWork = null;
         let outcomesComplete = true;
         const seen = catchUpCursor.read();
-        const outcomesReadAt = Date.now();
+        // The supervisor's own clock (tests pin it), else the wall clock.
+        const clock = () => (typeof supervisor.now === "function" ? supervisor.now() : Date.now());
+        const outcomesReadAt = clock();
         if (typeof supervisor.getActiveWork === "function") {
           try {
-            const { verifiedSince, verifiedAfterId } = catchUpOutcomesFrom(seen);
+            const { verifiedSince, verifiedAfterId } = catchUpOutcomesFrom(seen, outcomesReadAt);
             const items = (await supervisor.getActiveWork({
               limit: CATCH_UP_OUTCOME_WINDOW, includeDone: true, verifiedOnly: true, verifiedSince,
               ...(verifiedAfterId ? { verifiedAfterId } : {})
@@ -413,10 +418,10 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         let actions = null;
         let actionsComplete = true;
         let actionsUnavailable = false;
-        const actionsReadAt = Date.now();
+        const actionsReadAt = clock();
         if (typeof supervisor.catchUpActions === "function") {
           try {
-            const read = await supervisor.catchUpActions({ after: catchUpActionsFrom(seen), limit: CATCH_UP_ACTION_WINDOW });
+            const read = await supervisor.catchUpActions({ after: catchUpActionsFrom(seen, actionsReadAt), limit: CATCH_UP_ACTION_WINDOW });
             if (Array.isArray(read?.actions)) {
               actions = read.actions;
               actionsComplete = read.full !== true;
@@ -426,7 +431,7 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
           } catch { actionsUnavailable = true; }
         }
         return ok(buildCatchUp({
-          state: supervisor.getState(), activeWork, outcomesComplete, outcomesReadAt, seen,
+          state: supervisor.getState(), activeWork, outcomesComplete, outcomesReadAt, seen, now: clock(),
           ...(actions ? { actions, actionsComplete, actionsReadAt } : {}),
           ...(actionsUnavailable ? { actionsUnavailable: true } : {})
         }));
@@ -996,8 +1001,9 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         const body = await readObject(readBody);
         const mode = typeof body?.mode === "string" ? body.mode : "";
         if (!MODES.includes(mode)) return fail(400, "Mode must be one of: " + MODES.join(", ") + ".");
+        const syncAutoApprove = body?.syncAutoApprove !== false;
         try {
-          const applied = await supervisor.setMode(mode);
+          const applied = await supervisor.setMode(mode, { syncAutoApprove });
           if (applied !== mode || state().mode !== mode) return fail(503, "The fleet computer did not confirm the requested mode. Refresh and retry.", { state: state() });
         } catch {
           return fail(503, "Supervisor mode could not be confirmed and saved on the fleet computer. Check its connection and available disk space, then retry.", { state: state() });
@@ -1009,13 +1015,46 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         if (!ID_PATTERN.test(parts[1])) return fail(400, "Bad question id.");
         return await handleQuestion(parts[1], readBody, sendOptions);
       }
+      // One chunk of a file the owner explicitly selected on a paired device,
+      // for one chat. Content-addressed: the file is usable only once its
+      // bytes match the declared sha256, and a retried chunk is idempotent.
+      if (parts.length === 1 && parts[0] === "handoff-files") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (typeof supervisor.putHandoffFileChunk !== "function") return fail(503, "File handoff is not available on this fleet computer.");
+        const body = await readObject(readBody);
+        if (!body) return fail(400, "Send { sha256, name, mimeType, size, offset, data }.");
+        try {
+          const result = await supervisor.putHandoffFileChunk({
+            sha256: body.sha256, name: body.name, mimeType: body.mimeType, size: body.size, offset: body.offset, data: body.data
+          });
+          return ok({ file: result });
+        } catch (error) {
+          if (error?.code || error?.syscall) return fail(503, "The fleet computer could not store the file. Check its free disk space.");
+          return fail(400, String(error?.message ?? "Bad file chunk.").slice(0, 220));
+        }
+      }
       if (parts.length === 1 && parts[0] === "send") {
         if (method !== "POST") return fail(405, "Use POST.");
         const body = await readObject(readBody);
         const threadKey = typeof body?.threadKey === "string" ? body.threadKey.trim() : "";
         const images = Array.isArray(body?.images) ? body.images : null;
+        // Files the owner's device already uploaded (POST handoff-files), by
+        // sha256: sent with the words as one handoff.
+        let files = null;
+        if (body?.files !== undefined && body?.files !== null) {
+          if (!Array.isArray(body.files) || body.files.length > MAX_HANDOFF_REFS
+            || body.files.filter((f) => !isLongTextRef(f)).length > MAX_HANDOFF_FILES
+            || body.files.some((f) => !f || typeof f !== "object" || !isBlobId(f.id) || (f.name !== undefined && (typeof f.name !== "string" || f.name.length > 160)))) {
+            return fail(400, `files must be up to ${MAX_HANDOFF_FILES} { id: sha256, name } references from handoff-files.`);
+          }
+          files = body.files.map((f) => ({ id: f.id, ...(typeof f.name === "string" && f.name.trim() ? { name: f.name.trim() } : {}) }));
+        }
+        // Exact text: only surrounding whitespace is dropped; long text is
+        // carried whole (as a file when it is longer than a chat message).
         const rawMessage = typeof body?.message === "string" ? body.message.trim() : "";
-        const message = rawMessage || (images?.length ? "Please inspect the attached image(s)." : "");
+        const message = rawMessage
+          ? rawMessage
+          : (images?.length ? "Please inspect the attached image(s)." : files?.length ? "The owner attached the file(s) below." : "");
         if (!THREAD_KEY.test(threadKey)) return fail(400, "Pass a thread key from the fleet state.");
         if (!message || message.length > SEND_MAX) return fail(400, `Message must be 1-${SEND_MAX} characters.`);
         if (typeof supervisor.sendOwnerMessage !== "function") return fail(503, "Sending is not available.");
@@ -1024,7 +1063,11 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
           ...sendOptions,
           ...(typeof body?.queue === "boolean" ? { queue: body.queue } : {}),
           ...(images?.length ? { images } : {}),
-          ...(idempotencyKey ? { idempotencyKey } : {})
+          ...(files?.length ? { files } : {}),
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          // Pinned to this chat (a local-file handoff relayed by the main):
+          // refused rather than redirected after a provider failover.
+          ...(body?.exactThread === true ? { exactThread: true } : {})
         };
         const result = await supervisor.sendOwnerMessage(threadKey, message, extraOpts);
         return ok({ delivery: result?.delivery ?? null, state: state() });
