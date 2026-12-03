@@ -524,4 +524,43 @@ test("Codex PR #443 fixes: archived Active Work recall stays excluded, missing r
     "high",
     "affirmative clause after negated clause still applies cleanly"
   );
+
+  // 8. Explicit restrictive modeId override ("default") must NOT fall back to defaultPermissionMode="bypass" when control IDs use "ask"/"bypassPermissions".
+  let permMutated = false;
+  const restrictedSnap = {
+    id: "ag_restricted",
+    thinkingOptionId: "high",
+    effectiveThinkingOptionId: "high",
+    modeId: "default",
+    controls: [{
+      key: "permissionMode",
+      label: "Permissions",
+      type: "select",
+      choices: [
+        { value: "ask", label: "Ask" },
+        { value: "bypassPermissions", label: "Bypass" }
+      ]
+    }],
+    options: { permissionMode: "ask" }
+  };
+  const restrictedApi = {
+    agents: {
+      ref: () => ({
+        current: () => restrictedSnap,
+        refresh: async () => ({ agent: restrictedSnap }),
+        setOptions: async () => { permMutated = true; },
+        setMode: async () => { permMutated = true; }
+      })
+    }
+  };
+  const restrictedRes = await enforceCreatedPaseoSessionSettings(
+    restrictedApi,
+    { id: "ag_restricted", current: () => restrictedSnap },
+    "ag_restricted",
+    { thinkingOptionId: "high", modeId: "default" },
+    { permissionMode: "bypass" }
+  );
+  assert.equal(permMutated, false, "explicit modeId='default' preserves existing 'ask' control without escalating to bypass");
+  assert.equal(restrictedRes.verified, true);
+  assert.equal(restrictedRes.effectivePermissions, "ask");
 });

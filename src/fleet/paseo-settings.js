@@ -259,9 +259,20 @@ export function parsePaseoSettingsTarget(threadKey) {
   return parsePaseoThreadKey(threadKey);
 }
 
-const BYPASS_PERMISSION_IDS = ["bypassPermissions", "full-access", "full", "bypass"];
-const ASK_PERMISSION_IDS = ["default", "ask", "always-ask"];
-const AUTO_PERMISSION_IDS = ["auto", "auto-review", "acceptEdits", "accept-edits"];
+const BYPASS_PERMISSION_IDS = ["bypassPermissions", "full-access", "full", "bypass", "danger-full-access"];
+const ASK_PERMISSION_IDS = ["default", "ask", "always-ask", "always_ask", "prompt"];
+const AUTO_PERMISSION_IDS = ["auto", "auto-review", "acceptEdits", "accept-edits", "workspace-write"];
+const PLAN_PERMISSION_IDS = ["plan", "read-only", "read_only", "readonly"];
+
+function permissionFamilyForModeId(modeId) {
+  const lower = String(modeId ?? "").trim().toLowerCase();
+  if (!lower) return null;
+  if (BYPASS_PERMISSION_IDS.some((id) => id.toLowerCase() === lower)) return "bypass";
+  if (ASK_PERMISSION_IDS.some((id) => id.toLowerCase() === lower)) return "ask";
+  if (AUTO_PERMISSION_IDS.some((id) => id.toLowerCase() === lower)) return "auto";
+  if (PLAN_PERMISSION_IDS.some((id) => id.toLowerCase() === lower)) return "plan";
+  return null;
+}
 
 function pickPermissionChoice(options = [], permissionMode = "bypass", explicitModeId = null) {
   const list = Array.isArray(options) ? options : [];
@@ -269,6 +280,23 @@ function pickPermissionChoice(options = [], permissionMode = "bypass", explicitM
   if (explicitModeId) {
     const exact = list.find((o) => String(o.id).toLowerCase() === String(explicitModeId).toLowerCase());
     if (exact) return exact;
+    const explicitFamily = permissionFamilyForModeId(explicitModeId);
+    if (!explicitFamily) return null;
+    const familyIds = explicitFamily === "ask"
+      ? ASK_PERMISSION_IDS
+      : explicitFamily === "auto"
+        ? AUTO_PERMISSION_IDS
+        : explicitFamily === "plan"
+          ? PLAN_PERMISSION_IDS
+          : BYPASS_PERMISSION_IDS;
+    for (const id of familyIds) {
+      const hit = list.find((o) => String(o.id).toLowerCase() === id.toLowerCase());
+      if (hit) return hit;
+    }
+    if (explicitFamily === "bypass") {
+      return list.find((o) => /bypass|full[- ]?access/i.test(`${o.id} ${o.label}`)) ?? null;
+    }
+    return null;
   }
   const preferred = permissionMode === "ask"
     ? ASK_PERMISSION_IDS
