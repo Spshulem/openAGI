@@ -150,6 +150,9 @@ struct CodingProjectsView: View {
         .task {
             await loadAll()
         }
+        .onChange(of: selectedProjectId) { _, _ in
+            Task { await loadChatsForSelectedProject() }
+        }
     }
 
     private func loadAll() async {
@@ -158,9 +161,20 @@ struct CodingProjectsView: View {
         defer { loading = false }
         do {
             async let p = model.client.codingProjects(includeArchived: true)
-            async let c = model.client.codingChats(includeArchived: true)
+            async let c = model.client.codingChats(projectId: selectedProjectId, includeArchived: true)
             projects = try await p
             chats = try await c
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func loadChatsForSelectedProject() async {
+        loading = true
+        errorText = nil
+        defer { loading = false }
+        do {
+            chats = try await model.client.codingChats(projectId: selectedProjectId, includeArchived: true)
         } catch {
             errorText = error.localizedDescription
         }

@@ -8,6 +8,8 @@ struct CodingWorkspaceView: View {
   @State private var selectedChatId: String? = nil
   @State private var includeArchived: Bool = false
   @State private var searchQuery: String = ""
+  @State private var hasSubmittedSearch: Bool = false
+  @State private var isSearchInFlight: Bool = false
   @State private var showImportSheet: Bool = false
   @State private var importSources: Set<String> = ["paseo", "codex", "claude"]
   @State private var importIncludeArchived: Bool = true
@@ -21,7 +23,7 @@ struct CodingWorkspaceView: View {
   }
 
   private var isSearching: Bool {
-    !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !client.searchHits.isEmpty
+    hasSubmittedSearch && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
   private var selectedChat: CodingChat? {
@@ -41,13 +43,23 @@ struct CodingWorkspaceView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     .task {
-      await client.refresh(includeArchived: true)
-    }
-    .onChange(of: selectedProjectId) { _, _ in
+      await client.refresh(projectId: selectedProjectId, includeArchived: true)
       reconcileSelection()
+    }
+    .onChange(of: selectedProjectId) { _, newProjectId in
+      Task {
+        await client.loadChats(projectId: newProjectId, includeArchived: true)
+        reconcileSelection()
+      }
     }
     .onChange(of: includeArchived) { _, _ in
       reconcileSelection()
+    }
+    .onChange(of: searchQuery) { _, newValue in
+      if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        hasSubmittedSearch = false
+        client.searchHits = []
+      }
     }
     .sheet(isPresented: $showImportSheet) {
       importSheet
@@ -67,7 +79,18 @@ struct CodingWorkspaceView: View {
         TextField("Search coding chats & history…", text: $searchQuery)
           .textFieldStyle(.roundedBorder)
           .onSubmit {
-            Task { await client.search(query: searchQuery, projectId: selectedProjectId, includeArchived: true) }
+            let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+              hasSubmittedSearch = false
+              client.searchHits = []
+              return
+            }
+            hasSubmittedSearch = true
+            isSearchInFlight = true
+            Task {
+              await client.search(query: trimmed, projectId: selectedProjectId, includeArchived: true)
+              isSearchInFlight = false
+            }
           }
         Button {
           showImportSheet = true
@@ -108,30 +131,50 @@ struct CodingWorkspaceView: View {
       }
 
       if isSearching {
-        List(client.searchHits) { hit in
-          Button {
-            selectedChatId = hit.chatId
-            Task {
-              _ = await client.fetchChat(chatId: hit.chatId)
-              await client.loadEvents(chatId: hit.chatId)
-            }
-          } label: {
-            VStack(alignment: .leading, spacing: 3) {
-              HStack {
-                Text(hit.role.capitalized)
-                  .font(.caption.weight(.semibold))
-                Spacer()
-                Text(hit.sourceKind)
-                  .font(.caption2)
-                  .foregroundStyle(.secondary)
-              }
-              Text(hit.snippet.replacingOccurrences(of: "<mark>", with: "").replacingOccurrences(of: "</mark>", with: ""))
-                .font(.caption)
-                .lineLimit(2)
-            }
-            .padding(.vertical, 2)
+        if isSearchInFlight {
+          VStack(spacing: 8) {
+            ProgressView("Searching…")
           }
-          .buttonStyle(.plain)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if client.searchHits.isEmpty {
+          VStack(spacing: 8) {
+            Text("No matches found.")
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+            Button("Clear Search") {
+              searchQuery = ""
+              hasSubmittedSearch = false
+              client.searchHits = []
+            }
+            .buttonStyle(.link)
+          }
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+          List(client.searchHits) { hit in
+            Button {
+              selectedChatId = hit.chatId
+              Task {
+                _ = await client.fetchChat(chatId: hit.chatId)
+                await client.loadEvents(chatId: hit.chatId)
+              }
+            } label: {
+              VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                  Text(hit.role.capitalized)
+                    .font(.caption.weight(.semibold))
+                  Spacer()
+                  Text(hit.sourceKind)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+                Text(hit.snippet.replacingOccurrences(of: "<mark>", with: "").replacingOccurrences(of: "</mark>", with: ""))
+                  .font(.caption)
+                  .lineLimit(2)
+              }
+              .padding(.vertical, 2)
+            }
+            .buttonStyle(.plain)
+          }
         }
       } else {
         List(visibleChats, selection: $selectedChatId) { chat in

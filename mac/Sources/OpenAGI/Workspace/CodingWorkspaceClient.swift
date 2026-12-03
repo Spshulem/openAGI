@@ -20,6 +20,7 @@ final class CodingWorkspaceClient: ObservableObject {
   private let session: URLSession
   private let baseURLOverride: URL?
   private let tokenOverride: String?
+  private var activeProjectFilterId: String? = nil
 
   private var baseURL: URL { baseURLOverride ?? AppState.shared.baseURL }
 
@@ -62,28 +63,60 @@ final class CodingWorkspaceClient: ObservableObject {
     return try JSONDecoder().decode(T.self, from: data)
   }
 
-  func refresh(includeArchived: Bool = true) async {
+  private func chatsQueryPath(projectId: String?, includeArchived: Bool) -> String {
+    var comps = URLComponents()
+    comps.queryItems = [
+      URLQueryItem(name: "includeArchived", value: includeArchived ? "1" : "0"),
+      URLQueryItem(name: "limit", value: "300")
+    ]
+    if let projectId, !projectId.isEmpty {
+      comps.queryItems?.append(URLQueryItem(name: "projectId", value: projectId))
+    }
+    let query = comps.percentEncodedQuery ?? ""
+    return "/coding/api/chats?\(query)"
+  }
+
+  private func applyChatsResponse(_ incoming: [CodingChat]) async {
+    let previousLastSeq = Dictionary(uniqueKeysWithValues: chats.map { ($0.chatId, $0.lastSeq) })
+    chats = incoming
+    for chat in incoming {
+      fetchedChatsById[chat.chatId] = chat
+    }
+    // Reload any cached transcript whose lastSeq advanced (e.g. after repeat import).
+    let staleChatIds = incoming
+      .filter { eventsByChat[$0.chatId] != nil && (previousLastSeq[$0.chatId] ?? -1) != $0.lastSeq }
+      .map(\.chatId)
+    for cid in staleChatIds {
+      await loadEvents(chatId: cid)
+    }
+  }
+
+  func refresh(projectId: String? = nil, includeArchived: Bool = true) async {
+    let targetProjectId = projectId ?? activeProjectFilterId
+    activeProjectFilterId = targetProjectId
     isLoading = true
     errorMessage = nil
     defer { isLoading = false }
-    let previousLastSeq = Dictionary(uniqueKeysWithValues: chats.map { ($0.chatId, $0.lastSeq) })
     do {
       let arch = includeArchived ? "1" : "0"
       async let projRes = request(CodingProjectsResponse.self, path: "/coding/api/projects?includeArchived=\(arch)")
-      async let chatsRes = request(CodingChatsResponse.self, path: "/coding/api/chats?includeArchived=\(arch)&limit=300")
+      async let chatsRes = request(CodingChatsResponse.self, path: chatsQueryPath(projectId: targetProjectId, includeArchived: includeArchived))
       let (p, c) = try await (projRes, chatsRes)
       projects = p.projects
-      chats = c.chats
-      for chat in c.chats {
-        fetchedChatsById[chat.chatId] = chat
-      }
-      // Reload any cached transcript whose lastSeq advanced (e.g. after repeat import).
-      let staleChatIds = c.chats
-        .filter { eventsByChat[$0.chatId] != nil && (previousLastSeq[$0.chatId] ?? -1) != $0.lastSeq }
-        .map(\.chatId)
-      for cid in staleChatIds {
-        await loadEvents(chatId: cid)
-      }
+      await applyChatsResponse(c.chats)
+    } catch {
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  func loadChats(projectId: String?, includeArchived: Bool = true) async {
+    activeProjectFilterId = projectId
+    isLoading = true
+    errorMessage = nil
+    defer { isLoading = false }
+    do {
+      let c = try await request(CodingChatsResponse.self, path: chatsQueryPath(projectId: projectId, includeArchived: includeArchived))
+      await applyChatsResponse(c.chats)
     } catch {
       errorMessage = error.localizedDescription
     }
