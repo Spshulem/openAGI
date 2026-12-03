@@ -2042,7 +2042,7 @@ export class FleetStore {
     return resolvedKeys;
   }
 
-  enqueueOwnerMessage({ threadKey, message, images = null, files = null, goalId = null, ownerChoice = null, source = "owner-message", idempotencyKey = null, questionId = null, questionAnswer = null, questionItemIds = null } = {}) {
+  enqueueOwnerMessage({ threadKey, message, images = null, files = null, goalId = null, ownerChoice = null, source = "owner-message", idempotencyKey = null, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false } = {}) {
     // Items of a multi-question ask this message answers: settled to
     // delivered or failed when the queued message is (see settleQuestionItems).
     const itemIds = Array.isArray(questionItemIds) && questionItemIds.length ? questionItemIds.map((i) => String(i).slice(0, 80)).slice(0, 25) : null;
@@ -2083,6 +2083,12 @@ export class FleetStore {
         || (item.threadKey === cleanKey && item.message === cleanMsg && imageSig(item.images) === nextImgSig && fileSig(item.files) === nextFileSig)
     );
     if (existing) {
+      // Merged with a send pinned to this exact chat: the merged message is
+      // pinned too, so it never follows a failover elsewhere.
+      if (exactThread === true && existing.exactThread !== true) {
+        existing.exactThread = true;
+        this._save();
+      }
       // The same words to the same chat from another card: one message, but
       // every card it answers stays linked, so each comes back if it fails.
       if (questionId) {
@@ -2120,6 +2126,7 @@ export class FleetStore {
       })() : {}),
       ...(ownerChoice != null ? { ownerChoice: String(ownerChoice).slice(0, 200) } : {}),
       ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey, idempotencyKeys: [cleanIdempotencyKey] } : {}),
+      ...(exactThread === true ? { exactThread: true } : {}),
       source: clampText(String(source || "owner-message"), 40),
       createdAt: nowIso,
       attempts: 0,

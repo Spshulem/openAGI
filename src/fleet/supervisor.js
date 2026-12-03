@@ -3816,7 +3816,7 @@ export class FleetSupervisor {
     return await this._deliverOwnerMessage(threadKey, text, { ...opts, key });
   }
 
-  async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null } = {}) {
+  async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false } = {}) {
     const startedAt = Date.now();
     // Capture the approval/send-start boundary before awaiting delivery so any
     // owner cancellation written while the initial attempt is in flight makes
@@ -3835,6 +3835,13 @@ export class FleetSupervisor {
       if (origDead) {
         const replacement = this.lastThreads.get(initialFailover.newKey) ?? this.knownThreads.get(initialFailover.newKey) ?? null;
         if (!replacement || (!replacement.archived && !["error", "closed"].includes(String(replacement.agentStatus ?? "").toLowerCase()))) {
+          // A send pinned to its approved chat (a local-file handoff) never
+          // follows a failover to a replacement the owner did not approve.
+          if (exactThread) {
+            const detail = `the approved chat was replaced by ${String(initialFailover.newKey).slice(0, 120)} after a provider failover; not sent to the replacement. Approve the handoff again for that chat`;
+            const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: null, detail });
+            return { delivery: { status: "blocked", route: null, detail, actionId: action?.id ?? null, replacedBy: initialFailover.newKey } };
+          }
           redirectedFrom = effectiveKey;
           effectiveKey = initialFailover.newKey;
         }
@@ -3914,7 +3921,7 @@ export class FleetSupervisor {
         const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "paseo-queue", detail });
         return { delivery: { status: "blocked", route: "paseo-queue", detail, actionId: action.id, duplicate: true } };
       }
-      return this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, files, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, detail: HELD_BEHIND_PERMISSION, permissionRequired: true });
+      return this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, files, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, exactThread, detail: HELD_BEHIND_PERMISSION, permissionRequired: true });
     }
     if (permissionPending && ownerChoice == null) {
       const detail = "permission prompt pending; message was not sent. Answer the prompt first, then retry the handoff";
@@ -3945,7 +3952,7 @@ export class FleetSupervisor {
     // explicitly asks to steer/interrupt immediately) so we never interrupt mid-turn
     // work or spawn duplicate Continue/Resume agents.
     const effectiveQueue = isPaseoSend ? (queue !== false) : (queue === true);
-    const enqueueBusyPaseo = () => this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, files, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, detail: QUEUED_BEHIND_TURN });
+    const enqueueBusyPaseo = () => this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, files, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, exactThread, detail: QUEUED_BEHIND_TURN });
     const pausedForHuman = Boolean(
       thread.state === "needs-human"
       || thread.requiresAttention === true
@@ -3978,7 +3985,7 @@ export class FleetSupervisor {
       queue: effectiveQueue,
       images,
       ...(Array.isArray(files) && files.length ? { files } : {}),
-      recoverDisconnected: resume ? false : recoverDisconnected,
+      recoverDisconnected: resume || exactThread ? false : recoverDisconnected,
       ...(risky ? { typedOnly: true } : {}),
       ...(ownerChoice != null ? { ownerChoice } : {}),
       // A prompt that opened after the last scan: the live check holds the
@@ -3988,7 +3995,7 @@ export class FleetSupervisor {
     }).catch((error) => ({ status: "blocked", unconfirmed: true, route,
       detail: `the send stopped before it was confirmed (${clampText(redactSecrets(String(error?.message ?? error ?? "unknown error")), 120)}); it may have reached the agent. Not sent again so it cannot arrive twice` }));
     if (isPaseoSend && !resume && ownerChoice == null && delivery?.status === "busy" && delivery?.permissionRequired === true) {
-      return this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, files, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, detail: HELD_BEHIND_PERMISSION, permissionRequired: true });
+      return this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, files, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, exactThread, detail: HELD_BEHIND_PERMISSION, permissionRequired: true });
     }
     if (isPaseoSend && effectiveQueue && delivery?.status === "busy") {
       if (resume) {
@@ -4068,6 +4075,8 @@ export class FleetSupervisor {
       ...(delivery.verifiedAt ? { verifiedAt: delivery.verifiedAt } : {}),
       ...(followThroughWatch?.id ? { followThroughWatchId: followThroughWatch.id } : {}),
       ...(delivery.recoveredSession ? { recoveredSession: delivery.recoveredSession } : {}),
+      // Where each handed-off file landed on the chat's machine.
+      ...(Array.isArray(delivery.uploadedFiles) ? { uploadedFiles: delivery.uploadedFiles } : {}),
       ...(delivery.unconfirmed === true ? { unconfirmed: true } : {}), ...(card ? { prompt: card } : {}) } };
   }
 
@@ -4247,7 +4256,7 @@ export class FleetSupervisor {
   // or paused on a permission prompt), queued durably: the queue dedupes by
   // text and approval key, and drainQueuedOwnerMessages sends them in order
   // once the chat can take them. Never sent twice, never silently dropped.
-  holdOwnerMessageForPaseo({ effectiveKey, thread, text, images = null, files = null, goalId = null, ownerChoice = null, key = null, questionId = null, questionAnswer = null, questionItemIds = null, approvalStartedAt, redirectedFrom = null, detail, permissionRequired = false }) {
+  holdOwnerMessageForPaseo({ effectiveKey, thread, text, images = null, files = null, goalId = null, ownerChoice = null, key = null, questionId = null, questionAnswer = null, questionItemIds = null, approvalStartedAt, redirectedFrom = null, exactThread = false, detail, permissionRequired = false }) {
     const queued = this.store.enqueueOwnerMessage({
       threadKey: effectiveKey,
       message: text,
@@ -4256,6 +4265,7 @@ export class FleetSupervisor {
       goalId,
       ownerChoice,
       source: "owner-message",
+      ...(exactThread ? { exactThread: true } : {}),
       ...(key ? { idempotencyKey: key } : {}),
       ...(questionId ? { questionId, questionAnswer, ...(questionItemIds ? { questionItemIds } : {}) } : {})
     });
@@ -4354,6 +4364,7 @@ export class FleetSupervisor {
       // Redirect queued messages to a recorded live failover continuation when
       // the original session failed over while messages were waiting to drain.
       let effectiveKey = entry.threadKey;
+      let replacedBy = null;
       const failover = this.store.providerFailoverFor?.(effectiveKey) ?? null;
       if (failover?.newKey && failover.newKey !== effectiveKey) {
         const origThread = byKey?.get(effectiveKey) ?? this.lastThreads.get(effectiveKey) ?? this.knownThreads.get(effectiveKey) ?? null;
@@ -4361,9 +4372,25 @@ export class FleetSupervisor {
         if (origDead) {
           const replacement = byKey?.get(failover.newKey) ?? this.lastThreads.get(failover.newKey) ?? this.knownThreads.get(failover.newKey) ?? null;
           if (!replacement || (!replacement.archived && !["error", "closed"].includes(String(replacement.agentStatus ?? "").toLowerCase()))) {
-            effectiveKey = failover.newKey;
+            if (entry.exactThread === true) replacedBy = failover.newKey;
+            else effectiveKey = failover.newKey;
           }
         }
+      }
+      // Pinned to its approved chat (a local-file handoff): a replacement
+      // chat is a destination the owner never approved, so it is dropped
+      // with its reason instead of redirected.
+      if (replacedBy) {
+        if (seenThreads.has(entry.threadKey)) continue;
+        seenThreads.add(entry.threadKey);
+        const approvalKeys = [...new Set([entry.idempotencyKey, ...(Array.isArray(entry.idempotencyKeys) ? entry.idempotencyKeys : [])].filter(Boolean))];
+        const detail = `the approved chat was replaced by ${String(replacedBy).slice(0, 120)} after a provider failover; not sent to the replacement. Approve the handoff again for that chat.`;
+        this.store.removeQueuedOwnerMessage(entry.id);
+        for (const k of approvalKeys) this.handoffs.update(k, { status: "stale", detail });
+        this.store.recordAction({ threadKey: entry.threadKey, playbook: "owner-message", status: "blocked", route: "paseo-queue", detail: `Queued message dropped: ${detail}` });
+        this.reopenUndeliveredReply(entry, "failed", detail);
+        results.push({ id: entry.id, threadKey: entry.threadKey, status: "dropped-replaced", replacedBy });
+        continue;
       }
       // Strictly FIFO per effective target thread: never leapfrog an earlier
       // queued message (even across original -> failover replacement keys).

@@ -1051,7 +1051,15 @@ export async function uploadHandoffFiles({ api, serverId, files, blobs }) {
   return { files: out };
 }
 
-export async function deliverPaseo({ config, thread, text, store, actionId, base, factory, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, queue = false, holdOnPermission = false, noPermissionReply = false, files = null, blobs = null } = {}) {
+// A delivery that carried files says where each landed on the chat's host
+// (uploadedFiles: name, size, sha256, path): the destination-side receipt.
+export async function deliverPaseo(args = {}) {
+  const receipt = {};
+  const result = await deliverPaseoOnce({ ...args, receiptHolder: receipt });
+  return receipt.files && result?.status === "sent" ? { ...result, uploadedFiles: receipt.files } : result;
+}
+
+async function deliverPaseoOnce({ config, thread, text, store, actionId, base, factory, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, queue = false, holdOnPermission = false, noPermissionReply = false, files = null, blobs = null, receiptHolder = null } = {}) {
   const blocked = detail => ({ status: "blocked", route: "paseo-send", actionId, detail });
   const ownerInitiated = OWNER_PLAYBOOKS.has(base?.playbook);
   const silentStuckRecovery = !ownerInitiated
@@ -1320,6 +1328,7 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
             detail: "Paseo session started a turn while its files uploaded; queue behind it instead of interrupting (the uploads are kept)." };
         }
         text = `${text}${attachmentManifest(uploaded.files)}`;
+        if (receiptHolder) receiptHolder.files = uploaded.files.map((f) => ({ name: f.name, size: f.size, sha256: f.id, path: f.path }));
       }
       const messageId = randomUUID();
       sentMessageId = messageId;

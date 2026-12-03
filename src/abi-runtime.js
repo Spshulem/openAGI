@@ -73,6 +73,7 @@ import { registerCoreTools, ToolRegistry } from "./tool-registry.js";
 import { registerDefaultWorkflows, WorkflowRegistry } from "./workflow-registry.js";
 import { applyPersona } from "./persona.js";
 import { createId, nowIso, summarizeText } from "./utils.js";
+import { registerLocalFileHandoffTool } from "./fleet/local-file-handoff.js";
 
 const AUTOPILOT_DEFAULT_PROMPT = `Autopilot pulse. Look at what's recent — sessions, memory, scheduled jobs, MCP tools you have access to.
 Decide if anything needs action right now: a follow-up to send, a memory to record, a schedule to set, a check to run.
@@ -645,6 +646,9 @@ export class AbiRuntime {
       // Read-only fleet_status / fleet_thread. this.fleetSupervisor is
       // constructed above, before this block runs.
       registerFleetTools(this.tools, this.fleetSupervisor);
+      // One owner-approved file or folder from a paired computer into one
+      // coding chat (local-file-handoff.js).
+      if (!mobileProfile) registerLocalFileHandoffTool(this.tools, this);
       // Computer-use tools register only when explicitly opted-in via env
       // (OPENAGI_COMPUTER_USE=1). Default install doesn't expose them so
       // an LLM can't accidentally try to drive the user's screen. The

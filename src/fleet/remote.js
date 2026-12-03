@@ -752,7 +752,7 @@ export class RemoteFleetSupervisor {
     return (await this.request('POST', '/fleet/api/handoff-files', input))?.file ?? null;
   }
 
-  async sendOwnerMessage(threadKey, message, { queue = undefined, images = null, idempotencyKey = null, files = null } = {}) {
+  async sendOwnerMessage(threadKey, message, { queue = undefined, images = null, idempotencyKey = null, files = null, exactThread = false } = {}) {
     // Text longer than a chat message crosses the link as a file, in chunks,
     // and the message becomes the same pointer the fleet computer would
     // write; nothing is cut or split.
@@ -768,7 +768,9 @@ export class RemoteFleetSupervisor {
     // The approval's key travels with every attempt: the fleet computer
     // never carries out the same approval twice, and holds it while the
     // chat's host is offline.
-    const body = { threadKey, message, ...(typeof queue === 'boolean' ? { queue } : {}), ...(hasImages ? { images } : {}), ...(fileRefs ? { files: fileRefs } : {}), ...(idempotencyKey ? { idempotencyKey } : {}) };
+    // exactThread: the fleet computer sends to this chat or refuses; it never
+    // follows a provider failover to a replacement (a local-file handoff).
+    const body = { threadKey, message, ...(typeof queue === 'boolean' ? { queue } : {}), ...(hasImages ? { images } : {}), ...(fileRefs ? { files: fileRefs } : {}), ...(idempotencyKey ? { idempotencyKey } : {}), ...(exactThread === true ? { exactThread: true } : {}) };
     const startedAt = Date.now();
     const known = new Set((Array.isArray(this.state.actions) ? this.state.actions : []).map((action) => action?.id).filter(Boolean));
     const attempts = [];

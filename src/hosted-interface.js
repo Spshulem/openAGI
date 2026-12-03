@@ -1,3 +1,5 @@
+import os from "node:os";
+import { LOCAL_FILES_CAPABILITY, createLocalFilesCapability } from "./local-files-capability.js";
 import { renderPhonePairingPage } from "./phone-pairing-page.js";
 import { renderLoginPage } from "./dashboard-login.js";
 import { navigation, shellStyles } from "./app-shell.js";
@@ -221,7 +223,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         : localCapabilityCache;
       const local = localCapabilities.length ? [{
         nodeId: localIdentity.nodeId,
-        name: localIdentity.name || "This Mac",
+        // Never "This Mac" by default: on a Linux main that label made "this
+        // Mac" resolve to the hub instead of the owner's laptop.
+        name: localIdentity.name || `${os.hostname() || "This computer"} (main)`,
         capabilities: localCapabilities,
         local: true,
         seenAt: new Date().toISOString()
@@ -951,6 +955,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       return selfFixNode.execute({ capability: "self-fix", operation, payload });
     }
   };
+  let localFilesNode = null;
   const activeNodeCapabilityProviders = () => {
     const providers = new Map();
     if (mobileProfile) return providers;
@@ -960,6 +965,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     }
     if (process.env.OPENAGI_FLEET_SUPERVISOR === "1" && !process.env.OPENAGI_FLEET_NODE && runtime.fleetSupervisor) {
       providers.set("fleet-supervisor", createFleetCapability(runtime.fleetSupervisor));
+    }
+    // Owner-approved file handoff from this computer (local-files-capability.js):
+    // on by default on a Mac, under ~/Downloads, ~/Desktop and ~/Documents;
+    // elsewhere only when OPENAGI_HANDOFF_ROOTS names folders to share.
+    if (options.localFilesCapability || process.platform === "darwin" || process.env.OPENAGI_HANDOFF_ROOTS) {
+      localFilesNode ??= options.localFilesCapability ?? createLocalFilesCapability({ outboxDir: path.join(dataDir, "handoff-outbox") });
+      providers.set(LOCAL_FILES_CAPABILITY, localFilesNode);
     }
     if (computerUseEnabledHere()) {
       computerExecutor ??= options.computerExecutor ?? createConfiguredComputerExecutor();
