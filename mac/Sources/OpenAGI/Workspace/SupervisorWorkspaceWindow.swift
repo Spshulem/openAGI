@@ -822,6 +822,13 @@ struct SupervisorWorkspaceView: View {
               proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
             }
           }
+          .onAppear {
+            if activeChannel == .general {
+              Task { @MainActor in
+                proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+              }
+            }
+          }
           .onChange(of: activeChannel) { _, next in
             if next == .general {
               Task { @MainActor in

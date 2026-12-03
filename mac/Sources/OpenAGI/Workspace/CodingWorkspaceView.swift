@@ -13,6 +13,7 @@ struct CodingWorkspaceView: View {
   @State private var searchQuery: String = ""
   @State private var hasSubmittedSearch: Bool = false
   @State private var isSearchInFlight: Bool = false
+  @State private var searchRequestId: Int = 0
   @State private var showImportSheet: Bool = false
   @State private var importSources: Set<String> = ["paseo", "codex", "claude"]
   @State private var importIncludeArchived: Bool = true
@@ -53,23 +54,25 @@ struct CodingWorkspaceView: View {
       let activeSearch = isSearching
       let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
       let archivedFlag = includeArchived
+      var reqId: Int? = nil
       if activeSearch && !trimmedQuery.isEmpty {
+        searchRequestId += 1
+        reqId = searchRequestId
         isSearchInFlight = true
       }
       Task {
         await client.loadChats(projectId: newProjectId, includeArchived: archivedFlag)
-        guard selectedProjectId == newProjectId && includeArchived == archivedFlag else { return }
+        guard selectedProjectId == newProjectId && includeArchived == archivedFlag else {
+          if let reqId, searchRequestId == reqId { isSearchInFlight = false }
+          return
+        }
         if activeSearch && !trimmedQuery.isEmpty {
           let currentQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
           if isSearching && includeArchived == archivedFlag && currentQuery == trimmedQuery {
             await client.search(query: trimmedQuery, projectId: newProjectId, includeArchived: archivedFlag)
-            if selectedProjectId == newProjectId
-              && includeArchived == archivedFlag
-              && isSearching
-              && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedQuery
-            {
-              isSearchInFlight = false
-            }
+          }
+          if let reqId, searchRequestId == reqId {
+            isSearchInFlight = false
           }
         }
         if selectedProjectId == newProjectId && includeArchived == archivedFlag {
@@ -81,23 +84,25 @@ struct CodingWorkspaceView: View {
       let activeSearch = isSearching
       let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
       let projectId = selectedProjectId
+      var reqId: Int? = nil
       if activeSearch && !trimmedQuery.isEmpty {
+        searchRequestId += 1
+        reqId = searchRequestId
         isSearchInFlight = true
       }
       Task {
         await client.loadChats(projectId: projectId, includeArchived: newIncludeArchived)
-        guard includeArchived == newIncludeArchived && selectedProjectId == projectId else { return }
+        guard includeArchived == newIncludeArchived && selectedProjectId == projectId else {
+          if let reqId, searchRequestId == reqId { isSearchInFlight = false }
+          return
+        }
         if activeSearch && !trimmedQuery.isEmpty {
           let currentQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
           if isSearching && includeArchived == newIncludeArchived && currentQuery == trimmedQuery {
             await client.search(query: trimmedQuery, projectId: projectId, includeArchived: newIncludeArchived)
-            if includeArchived == newIncludeArchived
-              && selectedProjectId == projectId
-              && isSearching
-              && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedQuery
-            {
-              isSearchInFlight = false
-            }
+          }
+          if let reqId, searchRequestId == reqId {
+            isSearchInFlight = false
           }
         }
         if includeArchived == newIncludeArchived && selectedProjectId == projectId {
@@ -107,6 +112,7 @@ struct CodingWorkspaceView: View {
     }
     .onChange(of: searchQuery) { _, newValue in
       if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        searchRequestId += 1
         hasSubmittedSearch = false
         isSearchInFlight = false
         client.searchHits = []
@@ -135,6 +141,7 @@ struct CodingWorkspaceView: View {
           .onSubmit {
             let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
+              searchRequestId += 1
               hasSubmittedSearch = false
               isSearchInFlight = false
               client.searchHits = []
@@ -143,13 +150,15 @@ struct CodingWorkspaceView: View {
               reconcileSelection()
               return
             }
+            searchRequestId += 1
+            let reqId = searchRequestId
             hasSubmittedSearch = true
             isSearchInFlight = true
             let archivedFlag = includeArchived
             let projectId = selectedProjectId
             Task {
               await client.search(query: trimmed, projectId: projectId, includeArchived: archivedFlag)
-              if includeArchived == archivedFlag && selectedProjectId == projectId {
+              if searchRequestId == reqId {
                 isSearchInFlight = false
               }
             }
@@ -204,6 +213,7 @@ struct CodingWorkspaceView: View {
               .font(.subheadline)
               .foregroundStyle(.secondary)
             Button("Clear Search") {
+              searchRequestId += 1
               searchQuery = ""
               hasSubmittedSearch = false
               isSearchInFlight = false
