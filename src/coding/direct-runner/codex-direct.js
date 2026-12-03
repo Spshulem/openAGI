@@ -284,23 +284,57 @@ export class CodexDirectDriver {
       }
     });
 
+    const resolveInterrupted = () => {
+      if (finished) return;
+      finished = true;
+      const flushed = redactor.flush();
+      if (flushed.delta) {
+        try { onDelta({ delta: flushed.delta, text: flushed.text, threadId: activeThreadId, turnId: activeTurnId }); } catch {}
+      }
+      const cancelErr = Object.assign(new Error("codex_cancelled"), { code: "codex_cancelled" });
+      for (const entry of pendingRpc.values()) entry.reject(cancelErr);
+      pendingRpc.clear();
+      resolveTurn({
+        text: flushed.text,
+        nativeSessionId: activeThreadId,
+        resumeCommand: activeThreadId ? `codex resume ${activeThreadId}` : null,
+        interrupted: true,
+        turnId: activeTurnId
+      });
+    };
+
     const unsubErr = transport.onError?.((err) => {
       const safeErr = redactCodingText(String(err?.message ?? err)).text;
       failAll(new Error(`codex_spawn_error: ${safeErr}`));
     });
     const unsubExit = transport.onExit?.((code, sig, stderrTail) => {
       if (finished) return;
+      if (cancelled) {
+        resolveInterrupted();
+        return;
+      }
       const safeStderr = stderrTail ? redactCodingText(String(stderrTail)).text : "";
       const detail = safeStderr ? ` (${safeStderr.slice(0, 160)})` : "";
       failAll(new Error(`codex_exited_prematurely: code=${code ?? "null"} sig=${sig ?? "none"}${detail}`));
     });
 
-    const cleanup = async () => {
-      this.activeTurns.delete(chatId);
-      unsubscribe?.();
-      unsubErr?.();
-      unsubExit?.();
-      try { await transport.close?.({ killGraceMs: this.killGraceMs }); } catch {}
+    let cancelTimer = null;
+    let cleanupPromise = null;
+    const cleanup = () => {
+      if (cancelTimer) {
+        clearTimeout(cancelTimer);
+        cancelTimer = null;
+      }
+      if (!cleanupPromise) {
+        cleanupPromise = (async () => {
+          this.activeTurns.delete(chatId);
+          unsubscribe?.();
+          unsubErr?.();
+          unsubExit?.();
+          try { await transport.close?.({ killGraceMs: this.killGraceMs }); } catch {}
+        })();
+      }
+      return cleanupPromise;
     };
 
     const unsubscribe = transport.onMessage(async (msg) => {
@@ -445,6 +479,17 @@ export class CodexDirectDriver {
           });
         } catch {}
       }
+      if (!cancelTimer) {
+        const grace = Math.max(50, Number(this.killGraceMs) || 1500);
+        cancelTimer = setTimeout(async () => {
+          cancelTimer = null;
+          if (finished) return;
+          // Child ignored turn/interrupt or stalled during startup: escalate to
+          // confirmed process-group termination before settling the turn.
+          try { await cleanup(); } catch {}
+          resolveInterrupted();
+        }, grace);
+      }
     };
     if (signal) {
       if (signal.aborted) cancelled = true;
@@ -511,6 +556,11 @@ export class CodexDirectDriver {
         } catch {}
       }
       return await turnDone;
+    } catch (err) {
+      if (err?.code === "codex_cancelled") {
+        return await turnDone;
+      }
+      throw err;
     } finally {
       if (signal) signal.removeEventListener("abort", onAbort);
       await cleanup();

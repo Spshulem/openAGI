@@ -2330,3 +2330,91 @@ while true; do sleep 0.05; done
   assert.equal(imp.counts.eventsAppended, 0);
   assert.equal(store.readAllEvents(chat.chatId).filter((e) => e.role === "assistant")[0].toolCalls.length, 1);
 });
+
+test("PR #429 round-15 regressions: cancelling Claude or Codex that ignores SIGINT/interrupt escalates to confirmed process-group termination", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice4-r15-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Claude child traps/ignores BOTH SIGINT and SIGTERM and spawns a tool subprocess.
+  const fakeClaude = path.join(tmp, "stubborn-claude.sh");
+  const claudePidFile = path.join(tmp, "claude.pid");
+  const toolPidFile = path.join(tmp, "claude-tool.pid");
+  fs.writeFileSync(
+    fakeClaude,
+    `#!/usr/bin/env bash
+trap '' INT TERM
+echo $$ > "${claudePidFile}"
+( trap '' INT TERM; while true; do sleep 0.05; done ) &
+echo $! > "${toolPidFile}"
+echo '{"type":"stream_event","session_id":"cls_stubborn_15","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Still working... "}}}'
+while true; do sleep 0.05; done
+`,
+    { mode: 0o755 }
+  );
+
+  const claude = new ClaudeDirectDriver({ binary: fakeClaude, killGraceMs: 50 });
+  const ac = new AbortController();
+  const res = await claude.runTurn({
+    chatId: "chat_stubborn_claude_15",
+    cwd: tmp,
+    text: "long task",
+    signal: ac.signal,
+    onDelta: () => {
+      if (!ac.signal.aborted) ac.abort();
+    }
+  });
+  assert.equal(res.interrupted, true);
+  for (const pidFile of [claudePidFile, toolPidFile]) {
+    const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    let alive = false;
+    try { process.kill(pid, 0); alive = true; } catch { alive = false; }
+    assert.equal(alive, false, `process ${pid} (${path.basename(pidFile)}) must be dead before cancelled Claude runTurn settles`);
+  }
+
+  // 2. Codex child ignores turn/interrupt and SIGTERM after starting a turn.
+  const fakeCodex = path.join(tmp, "stubborn-codex.sh");
+  const codexPidFile = path.join(tmp, "codex.pid");
+  fs.writeFileSync(
+    fakeCodex,
+    `#!/usr/bin/env node
+const readline = require("node:readline");
+const fs = require("node:fs");
+process.on("SIGINT", () => {});
+process.on("SIGTERM", () => {});
+fs.writeFileSync(${JSON.stringify(codexPidFile)}, String(process.pid));
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.method === "initialize") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }));
+  } else if (msg.method === "thread/start") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { threadId: "thr_stubborn_15" } }));
+  } else if (msg.method === "turn/start") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { turnId: "turn_stubborn_15" } }));
+    console.log(JSON.stringify({ jsonrpc: "2.0", method: "turn/delta", params: { delta: "Working... " } }));
+  }
+  // Intentionally ignore turn/interrupt forever!
+});
+setInterval(() => {}, 1000);
+`,
+    { mode: 0o755 }
+  );
+
+  const codex = new CodexDirectDriver({ binary: fakeCodex, killGraceMs: 50 });
+  const ac2 = new AbortController();
+  const res2 = await codex.runTurn({
+    chatId: "chat_stubborn_codex_15",
+    cwd: tmp,
+    text: "long codex task",
+    signal: ac2.signal,
+    onDelta: () => {
+      if (!ac2.signal.aborted) ac2.abort();
+    }
+  });
+  assert.equal(res2.interrupted, true);
+  const codexPid = Number(fs.readFileSync(codexPidFile, "utf8").trim());
+  let codexAlive = false;
+  try { process.kill(codexPid, 0); codexAlive = true; } catch { codexAlive = false; }
+  assert.equal(codexAlive, false, `stubborn codex pid ${codexPid} must be dead before cancelled runTurn settles`);
+});

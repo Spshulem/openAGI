@@ -247,12 +247,23 @@ export class ClaudeDirectDriver {
       rejectTurn = reject;
     });
 
-    const cleanup = async () => {
-      this.activeTurns.delete(chatId);
-      unsubMsg?.();
-      unsubErr?.();
-      unsubExit?.();
-      try { await transport.close?.({ killGraceMs: this.killGraceMs }); } catch {}
+    let cancelTimer = null;
+    let cleanupPromise = null;
+    const cleanup = () => {
+      if (cancelTimer) {
+        clearTimeout(cancelTimer);
+        cancelTimer = null;
+      }
+      if (!cleanupPromise) {
+        cleanupPromise = (async () => {
+          this.activeTurns.delete(chatId);
+          unsubMsg?.();
+          unsubErr?.();
+          unsubExit?.();
+          try { await transport.close?.({ killGraceMs: this.killGraceMs }); } catch {}
+        })();
+      }
+      return cleanupPromise;
     };
 
     const unsubErr = transport.onError?.((err) => {
@@ -485,6 +496,29 @@ export class ClaudeDirectDriver {
       if (finished) return;
       interrupted = true;
       try { transport.interrupt?.(); } catch {}
+      if (!cancelTimer) {
+        const grace = Math.max(50, Number(this.killGraceMs) || 1500);
+        cancelTimer = setTimeout(async () => {
+          cancelTimer = null;
+          if (finished) return;
+          // Child ignored SIGINT or stalled without exiting: escalate to full
+          // process-group termination and await confirmed shutdown before settling.
+          try { await cleanup(); } catch {}
+          if (finished) return;
+          finished = true;
+          const flushed = redactor.flush();
+          if (flushed.delta) {
+            try { onDelta({ delta: flushed.delta, text: flushed.text, sessionId: activeSessionId }); } catch {}
+          }
+          resolveTurn({
+            text: flushed.text,
+            ...(assistantMessages.length > 0 ? { assistantMessages } : {}),
+            nativeSessionId: activeSessionId,
+            resumeCommand: activeSessionId ? `claude --resume ${activeSessionId}` : null,
+            interrupted: true
+          });
+        }, grace);
+      }
     };
     if (signal) {
       if (signal.aborted) onAbort();
