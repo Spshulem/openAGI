@@ -21,6 +21,8 @@ final class CodingWorkspaceClient: ObservableObject {
   private let baseURLOverride: URL?
   private let tokenOverride: String?
   private var activeProjectFilterId: String? = nil
+  private var chatsRequestGeneration: Int = 0
+  private var searchRequestGeneration: Int = 0
 
   private var baseURL: URL { baseURLOverride ?? AppState.shared.baseURL }
 
@@ -92,33 +94,50 @@ final class CodingWorkspaceClient: ObservableObject {
   }
 
   func refresh(projectId: String? = nil, includeArchived: Bool = true) async {
-    let targetProjectId = projectId ?? activeProjectFilterId
-    activeProjectFilterId = targetProjectId
+    activeProjectFilterId = projectId
+    chatsRequestGeneration += 1
+    let generation = chatsRequestGeneration
     isLoading = true
     errorMessage = nil
-    defer { isLoading = false }
+    defer {
+      if generation == chatsRequestGeneration { isLoading = false }
+    }
     do {
       let arch = includeArchived ? "1" : "0"
       async let projRes = request(CodingProjectsResponse.self, path: "/coding/api/projects?includeArchived=\(arch)")
-      async let chatsRes = request(CodingChatsResponse.self, path: chatsQueryPath(projectId: targetProjectId, includeArchived: includeArchived))
+      async let chatsRes = request(CodingChatsResponse.self, path: chatsQueryPath(projectId: projectId, includeArchived: includeArchived))
       let (p, c) = try await (projRes, chatsRes)
+      guard generation == chatsRequestGeneration else { return }
       projects = p.projects
       await applyChatsResponse(c.chats)
     } catch {
-      errorMessage = error.localizedDescription
+      if generation == chatsRequestGeneration {
+        errorMessage = error.localizedDescription
+      }
     }
+  }
+
+  func refreshCurrentScope(includeArchived: Bool = true) async {
+    await refresh(projectId: activeProjectFilterId, includeArchived: includeArchived)
   }
 
   func loadChats(projectId: String?, includeArchived: Bool = true) async {
     activeProjectFilterId = projectId
+    chatsRequestGeneration += 1
+    let generation = chatsRequestGeneration
     isLoading = true
     errorMessage = nil
-    defer { isLoading = false }
+    defer {
+      if generation == chatsRequestGeneration { isLoading = false }
+    }
     do {
       let c = try await request(CodingChatsResponse.self, path: chatsQueryPath(projectId: projectId, includeArchived: includeArchived))
+      guard generation == chatsRequestGeneration else { return }
       await applyChatsResponse(c.chats)
     } catch {
-      errorMessage = error.localizedDescription
+      if generation == chatsRequestGeneration {
+        errorMessage = error.localizedDescription
+      }
     }
   }
 
@@ -158,6 +177,8 @@ final class CodingWorkspaceClient: ObservableObject {
   }
 
   func search(query: String, projectId: String? = nil, includeArchived: Bool = true) async {
+    searchRequestGeneration += 1
+    let generation = searchRequestGeneration
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
       searchHits = []
@@ -175,9 +196,12 @@ final class CodingWorkspaceClient: ObservableObject {
       }
       let q = comps.percentEncodedQuery ?? ""
       let res = try await request(CodingSearchResponse.self, path: "/coding/api/search?\(q)")
+      guard generation == searchRequestGeneration else { return }
       searchHits = res.hits
     } catch {
-      errorMessage = error.localizedDescription
+      if generation == searchRequestGeneration {
+        errorMessage = error.localizedDescription
+      }
     }
   }
 
@@ -229,7 +253,7 @@ final class CodingWorkspaceClient: ObservableObject {
       let res = try await request(CodingImportRunResponse.self, path: "/coding/api/import/run", method: "POST", body: body, timeout: 180)
       lastImportJob = res.job
       importPreview = nil
-      await refresh(includeArchived: true)
+      await refreshCurrentScope(includeArchived: true)
       return true
     } catch {
       errorMessage = error.localizedDescription

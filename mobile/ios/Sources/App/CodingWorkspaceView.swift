@@ -11,6 +11,7 @@ struct CodingProjectsView: View {
     @State private var searchHits: [CodingSearchHit] = []
     @State private var includeArchived: Bool = false
     @State private var selectedProjectId: String? = nil
+    @State private var chatsRequestGeneration: Int = 0
     @State private var loading: Bool = false
     @State private var errorText: String? = nil
     @State private var showImport: Bool = false
@@ -156,27 +157,45 @@ struct CodingProjectsView: View {
     }
 
     private func loadAll() async {
+        let requestedProjectId = selectedProjectId
+        chatsRequestGeneration += 1
+        let generation = chatsRequestGeneration
         loading = true
         errorText = nil
-        defer { loading = false }
+        defer {
+            if generation == chatsRequestGeneration { loading = false }
+        }
         do {
             async let p = model.client.codingProjects(includeArchived: true)
-            async let c = model.client.codingChats(projectId: selectedProjectId, includeArchived: true)
-            projects = try await p
-            chats = try await c
+            async let c = model.client.codingChats(projectId: requestedProjectId, includeArchived: true)
+            let (fetchedProjects, fetchedChats) = try await (p, c)
+            guard generation == chatsRequestGeneration && selectedProjectId == requestedProjectId else { return }
+            projects = fetchedProjects
+            chats = fetchedChats
         } catch {
-            errorText = error.localizedDescription
+            if generation == chatsRequestGeneration {
+                errorText = error.localizedDescription
+            }
         }
     }
 
     private func loadChatsForSelectedProject() async {
+        let requestedProjectId = selectedProjectId
+        chatsRequestGeneration += 1
+        let generation = chatsRequestGeneration
         loading = true
         errorText = nil
-        defer { loading = false }
+        defer {
+            if generation == chatsRequestGeneration { loading = false }
+        }
         do {
-            chats = try await model.client.codingChats(projectId: selectedProjectId, includeArchived: true)
+            let fetchedChats = try await model.client.codingChats(projectId: requestedProjectId, includeArchived: true)
+            guard generation == chatsRequestGeneration && selectedProjectId == requestedProjectId else { return }
+            chats = fetchedChats
         } catch {
-            errorText = error.localizedDescription
+            if generation == chatsRequestGeneration {
+                errorText = error.localizedDescription
+            }
         }
     }
 

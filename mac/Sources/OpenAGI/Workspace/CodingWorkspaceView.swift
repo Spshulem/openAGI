@@ -47,8 +47,19 @@ struct CodingWorkspaceView: View {
       reconcileSelection()
     }
     .onChange(of: selectedProjectId) { _, newProjectId in
+      let activeSearch = isSearching
+      let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+      if activeSearch && !trimmedQuery.isEmpty {
+        isSearchInFlight = true
+      }
       Task {
         await client.loadChats(projectId: newProjectId, includeArchived: true)
+        if activeSearch && !trimmedQuery.isEmpty {
+          await client.search(query: trimmedQuery, projectId: newProjectId, includeArchived: true)
+          if selectedProjectId == newProjectId {
+            isSearchInFlight = false
+          }
+        }
         reconcileSelection()
       }
     }
