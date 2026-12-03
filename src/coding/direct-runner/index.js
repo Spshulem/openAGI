@@ -186,17 +186,6 @@ export class DirectRunnerManager {
   }) {
     await this._confirmRemoteTermination(chatId);
     const turnId = createCanonicalId("dturn");
-    await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "start_turn", {
-      turnId,
-      chatId,
-      provider,
-      cwd,
-      text,
-      model,
-      nativeSessionId,
-      requestId
-    });
-
     const onAbort = () => {
       Promise.resolve(
         this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "interrupt", { turnId, chatId })
@@ -212,6 +201,17 @@ export class DirectRunnerManager {
     let accumulatedText = "";
     let confirmedTerminal = false;
     try {
+      await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "start_turn", {
+        turnId,
+        chatId,
+        provider,
+        cwd,
+        text,
+        model,
+        nativeSessionId,
+        requestId
+      });
+
       while (true) {
         const poll = await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "poll_turn", {
           turnId,
@@ -488,6 +488,11 @@ export class DirectRunnerManager {
         ...binding,
         nativeSessionId,
         resumeCommand
+      },
+      metadata: {
+        ...(latestChat.metadata ?? {}),
+        ...(nativeSessionId ? { nativeSessionId } : {}),
+        ...(resumeCommand ? { resumeCommand } : {})
       },
       provenance: existingProv,
       status: "idle"

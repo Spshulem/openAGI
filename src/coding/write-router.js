@@ -112,7 +112,7 @@ export class CodingWriteRouter {
     if (runnerKey === "direct") {
       // Direct runner must never collide with an external writer lock on the
       // same native session id.
-      const nativeCodexId = chat.metadata?.nativeSessionId ?? externalRef;
+      const nativeCodexId = chat.executionBinding?.nativeSessionId ?? chat.metadata?.nativeSessionId ?? externalRef;
       const locks = await this.readCodexWriterLocks(hostNodeId);
       if (nativeCodexId && (locks instanceof Set ? locks.has(nativeCodexId) : Boolean(locks?.[nativeCodexId]))) {
         throw new WriteRouteRefusedError("writer_locked", "External writer active on native session; direct write refused.", { status: 409 });

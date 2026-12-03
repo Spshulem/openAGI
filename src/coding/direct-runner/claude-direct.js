@@ -317,20 +317,24 @@ export class ClaudeDirectDriver {
     const unsubExit = transport.onExit?.((code, sig, stderrTail) => {
       if (finished) return;
       finished = true;
-      const flushed = redactor.flush();
-      if (flushed.delta) {
-        onDelta({ delta: flushed.delta, text: flushed.text, sessionId: activeSessionId });
-      }
-      if (code === 0 || interrupted) {
-        resolveTurn({
-          text: flushed.text,
-          nativeSessionId: activeSessionId,
-          resumeCommand: activeSessionId ? `claude --resume ${activeSessionId}` : null,
-          interrupted
-        });
-      } else {
-        const detail = stderrTail ? ` (${stderrTail.slice(0, 160)})` : "";
-        rejectTurn(new Error(`claude_exited_${code ?? sig ?? "unknown"}${detail}`));
+      try {
+        const flushed = redactor.flush();
+        if (flushed.delta) {
+          onDelta({ delta: flushed.delta, text: flushed.text, sessionId: activeSessionId });
+        }
+        if (code === 0 || interrupted) {
+          resolveTurn({
+            text: flushed.text,
+            nativeSessionId: activeSessionId,
+            resumeCommand: activeSessionId ? `claude --resume ${activeSessionId}` : null,
+            interrupted
+          });
+        } else {
+          const detail = stderrTail ? ` (${stderrTail.slice(0, 160)})` : "";
+          rejectTurn(new Error(`claude_exited_${code ?? sig ?? "unknown"}${detail}`));
+        }
+      } catch (err) {
+        rejectTurn(err instanceof Error ? err : new Error(String(err)));
       }
     });
 

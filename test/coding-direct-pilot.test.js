@@ -1265,3 +1265,148 @@ test("PR #429 round-4 regressions: destination symlink rejection, dot-segment wo
   const retryRes = await retryCodex.runTurn({ chatId: "chat_retry_ok", cwd: tmp, text: "hi" });
   assert.equal(retryRes.text, "Recovered ok!");
 });
+
+test("PR #429 round-5 regressions: lost start_turn ack fences and recovers remote turn, Claude onExit catches throwing onDelta, and direct nativeSessionId triggers writer-lock preflight", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice4-r5-"));
+  const repoDir = initTempGitRepo(tmp);
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. If start_turn succeeds on the node but the ack times out/is lost, hub retains turnId, fences chat, and interrupts/recovers on reconnect
+  let firstTurnAborted = false;
+  const waitingDriver = {
+    async runTurn({ signal }) {
+      await new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          firstTurnAborted = true;
+          reject(new Error("aborted_after_lost_ack"));
+        }, { once: true });
+      });
+      return { text: "unreachable" };
+    },
+    interrupt() {}
+  };
+  const cap = createCodingDirectCapability({
+    hostNodeId: "node_lost_ack",
+    dataDir: path.join(tmp, "cap-ack"),
+    codexDriver: waitingDriver,
+    getAllowedNodes: () => new Set(["node_lost_ack"])
+  });
+  let dropAckOnce = true;
+  let dropInterruptOnce = true;
+  const store = new CodingStore({ dataDir: path.join(tmp, "hub-ack") });
+  t.after(() => store.close());
+  const mgr = new DirectRunnerManager({
+    store,
+    dataDir: path.join(tmp, "hub-ack"),
+    getAllowedNodes: () => new Set(["node_lost_ack"]),
+    localHostNodeId: () => "node_hub",
+    remotePollIntervalMs: 10,
+    nodeDispatch: async (_n, _c, op, payload) => {
+      if (op === "start_turn" && dropAckOnce) {
+        dropAckOnce = false;
+        // Node accepted start_turn, then network dropped the ack!
+        await cap.invoke(op, payload);
+        throw new Error("start_ack_timeout");
+      }
+      if (op === "interrupt" && dropInterruptOnce) {
+        dropInterruptOnce = false;
+        throw new Error("node_still_offline");
+      }
+      return cap.invoke(op, payload);
+    }
+  });
+  await assert.rejects(
+    () => mgr._runRemoteTurn({ hostNodeId: "node_lost_ack", chatId: "cht_lost_ack", provider: "codex", cwd: repoDir, text: "T1", emitDelta: () => {} }),
+    /start_ack_timeout/
+  );
+  assert.equal(mgr.unconfirmedRemoteTurns.has("cht_lost_ack"), true, "lost start_turn ack must record unconfirmed turn fence");
+  // When connectivity returns, confirming termination interrupts the orphaned node turn cleanly!
+  await mgr._confirmRemoteTermination("cht_lost_ack");
+  assert.equal(firstTurnAborted, true, "orphaned turn from lost start_turn ack must be interrupted on recovery");
+  assert.equal(mgr.unconfirmedRemoteTurns.has("cht_lost_ack"), false);
+
+  // 2. Claude onExit catches throwing onDelta while flushing buffered secret prefix and cleans up transport
+  let exitClosed = false;
+  const exitThrowClaude = new ClaudeDirectDriver({
+    transportFactory: async () => {
+      let msgFn = null;
+      let exitFn = null;
+      return {
+        send() {},
+        onMessage(fn) {
+          msgFn = fn;
+          queueMicrotask(() => {
+            // Buffer a partial `sk-` prefix that stays held until exit flush
+            msgFn?.({ type: "stream_event", session_id: "cls_exit", event: { type: "content_block_delta", delta: { text: "sk-" } } });
+            exitFn?.(0, null, "");
+          });
+          return () => { msgFn = null; };
+        },
+        onExit(fn) { exitFn = fn; return () => { exitFn = null; }; },
+        interrupt() {},
+        close() { exitClosed = true; }
+      };
+    }
+  });
+  await assert.rejects(
+    () => exitThrowClaude.runTurn({
+      chatId: "chat_exit_throw",
+      cwd: tmp,
+      text: "hi",
+      onDelta: () => { throw new Error("lease_lost_in_exit_flush"); }
+    }),
+    /lease_lost_in_exit_flush/
+  );
+  assert.equal(exitClosed, true, "claude transport must be closed even when onDelta throws inside onExit");
+
+  // 3. Direct runner persists nativeSessionId in both executionBinding and metadata, and WriteRouter.preflight blocks external writer locks on it
+  const fakeCodex = new CodexDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      const emit = (m) => { for (const fn of listeners) fn(m); };
+      return {
+        send(msg) {
+          if (msg.method === "initialize") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: {} }));
+          else if (msg.method === "thread/start") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "019c9999-native-lock-id" } } }));
+          else if (msg.method === "turn/start") {
+            queueMicrotask(() => {
+              emit({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "turn_lock_1" } } });
+              emit({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "019c9999-native-lock-id", text: "Turn 1 ok" } });
+            });
+          }
+        },
+        onMessage(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        close() {}
+      };
+    }
+  });
+  const localDir = path.join(tmp, "hub-lock");
+  const lockStore = new CodingStore({ dataDir: localDir });
+  const lockLeases = new WriterLeaseManager({ dir: path.join(tmp, "leases-lock") });
+  t.after(() => lockStore.close());
+  const localMgr = new DirectRunnerManager({
+    store: lockStore,
+    dataDir: localDir,
+    codexDriver: fakeCodex,
+    getAllowedNodes: () => new Set(["local"]),
+    localHostNodeId: () => "local"
+  });
+  const started = await localMgr.startChat({ repoDir, branch: "openagi/r5-lock", provider: "codex" });
+  const activeLocks = new Set();
+  const lockRouter = new CodingWriteRouter({
+    store: lockStore,
+    leaseManager: lockLeases,
+    readCodexWriterLocks: () => activeLocks,
+    runners: { direct: localMgr.asWriteRunner() }
+  });
+  await lockRouter.sendTurn({ chatId: started.chat.chatId, requestId: "req_l1", text: "First turn" });
+  const afterTurn1 = lockStore.getChat(started.chat.chatId);
+  assert.equal(afterTurn1.executionBinding.nativeSessionId, "019c9999-native-lock-id");
+  assert.equal(afterTurn1.metadata.nativeSessionId, "019c9999-native-lock-id");
+  // Simulate external Codex CLI resuming that native session and acquiring its writer lock
+  activeLocks.add("019c9999-native-lock-id");
+  await assert.rejects(
+    () => lockRouter.preflight(lockStore.getChat(started.chat.chatId)),
+    (e) => e.code === "writer_locked" && e.status === 409
+  );
+});
