@@ -100,8 +100,10 @@ export class UsageMeter {
     this.markDirty();
   }
 
-  // An external API's quota, never mixed into model spend.
-  api(source, { calls = 0, points = 0, held = 0, coalesced = 0, failed = 0 } = {}) {
+  // An external API's quota, never mixed into model spend. caller (a short
+  // label such as "scan:full" or "merge") adds a per-caller row; cached
+  // counts reads a cache answered without asking the API.
+  api(source, { calls = 0, points = 0, held = 0, coalesced = 0, failed = 0, cached = 0, caller = null } = {}) {
     const row = (this.day().apis[source] ??= { calls: 0, points: 0, held: 0, coalesced: 0, failed: 0 });
     row.calls += calls;
     row.points += Number(points) || 0;
@@ -109,6 +111,16 @@ export class UsageMeter {
     row.held += held;
     row.coalesced += coalesced;
     row.failed += failed;
+    if (cached) row.cached = (row.cached ?? 0) + (Number(cached) || 0);
+    const label = typeof caller === "string" ? caller.trim().slice(0, 40) : "";
+    if (label) {
+      row.byCaller ??= {};
+      const own = (row.byCaller[label] ??= { calls: 0, points: 0, held: 0, cached: 0 });
+      own.calls += calls;
+      own.points += Number(points) || 0;
+      own.held += held;
+      own.cached += Number(cached) || 0;
+    }
     this.markDirty();
   }
 
@@ -139,6 +151,7 @@ export class UsageMeter {
         githubPoints: day.apis?.github?.points ?? 0,
         githubCalls: day.apis?.github?.calls ?? 0,
         githubHeld: day.apis?.github?.held ?? 0,
+        githubCached: day.apis?.github?.cached ?? 0,
         scans: day.scans?.total ?? 0,
         noopScans: day.scans?.noop ?? 0
       };

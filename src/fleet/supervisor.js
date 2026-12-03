@@ -19,7 +19,7 @@ import { resolveDataDir } from "../data-dir.js";
 import { readNodeConfig } from "../cli-client.js";
 import { readOrCreateIdentity } from "../node-registry.js";
 import { appendSharedThreadMessages } from "../shared-conversations.js";
-import { isSelfThread, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parsePrRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor } from "./contracts.js";
+import { isSelfThread, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parsePrRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
 import { diagnoseAgentBlocker, estimateExpectedCheckIn } from "./watchdog.js";
 import { createExecutor, isPresenceBlock } from "./executor.js";
@@ -61,6 +61,7 @@ import * as claude from "./sources/claude.js";
 import * as codex from "./sources/codex.js";
 import * as conductor from "./sources/conductor.js";
 import * as github from "./sources/github.js";
+import { PrReadCache } from "./pr-read-cache.js";
 import * as processes from "./sources/processes.js";
 import { ActiveWorkManager, classifyOperationalBlockerDomain } from "./active-work.js";
 
@@ -2093,7 +2094,12 @@ export class FleetSupervisor {
       // The catch-up line counts only PRs ready now (cards.js).
       if (marked) deck.catchUpSummary = buildCatchUpSummary(summaryCards(deck.cards), deck.activeSummary ?? null);
     }
-    const usage = part("usage", () => this.usage.summary(), null);
+    const usage = part("usage", () => {
+      const summary = this.usage.summary();
+      // The PR read cache's policy and counts (no PR contents).
+      const prCache = this._prReadCache?.stats() ?? null;
+      return summary && prCache ? { ...summary, prCache } : summary;
+    }, null);
     const watchdog = part("watchdog", () => this.buildWatchdogSummary(snapshot), null);
     const precedentsSummary = part("precedents", () => ({
       total: this.precedentMemory.list().length,
@@ -6961,6 +6967,9 @@ export class FleetSupervisor {
     // The owner asked for this scan ("Scan now", the chat): recheck every
     // open question, not only the new, changed or due ones.
     this.forceReview = reason === "owner-scan" || reason === "chat";
+    // The same scans probe every open PR now (cheap) instead of waiting for
+    // its next GitHub check; changed ones get a full read.
+    this.forcePrProbe = reason === "owner-scan" || reason === "chat";
     const mode = this.mode;
     const run = this.deps.run ?? runCommand;
     const d = this.deps;
@@ -7054,16 +7063,18 @@ export class FleetSupervisor {
     // An open question's PR and any ActiveWork PR are read too, even once
     // their thread moved to another PR or left the scan: a merge settles them.
     const threadsByKeyNow = new Map(inScope.map((t) => [t.key, t]));
+    const questionPrs = this.store.openQuestions().flatMap((question) => {
+      const t = question.threadKey ? (threadsByKeyNow.get(question.threadKey) ?? this.knownThreads.get(question.threadKey) ?? null) : null;
+      const fallbackRepo = t?.repo ?? question.contextSnapshot?.repo ?? parsePrRef(question.prRef)?.repo ?? null;
+      const explicit = extractExplicitQuestionPrRef(question, fallbackRepo);
+      return [explicit, question.prRef].filter(Boolean);
+    });
     const askedPrs = [
-      ...this.store.openQuestions().flatMap((question) => {
-        const t = question.threadKey ? (threadsByKeyNow.get(question.threadKey) ?? this.knownThreads.get(question.threadKey) ?? null) : null;
-        const fallbackRepo = t?.repo ?? question.contextSnapshot?.repo ?? parsePrRef(question.prRef)?.repo ?? null;
-        const explicit = extractExplicitQuestionPrRef(question, fallbackRepo);
-        return [explicit, question.prRef].filter(Boolean);
-      }),
+      ...questionPrs,
       ...(this.activeWork.getActiveWork({ limit: 60 })?.items ?? []).map((item) => item?.prRef)
     ];
-    const prs = this.withSettledPrs(await this.fetchPrs(inScope, config, run, sourceErrors, unreadPrs, askedPrs), unreadPrs);
+    // An open question waits on its PR: probed every poll, not every idle one.
+    const prs = this.withSettledPrs(await this.fetchPrs(inScope, config, run, sourceErrors, unreadPrs, askedPrs, { waiting: new Set(questionPrs) }), unreadPrs);
     for (const [ref, pr] of prs) if (ref && pr && !unreadPrs.has(ref)) setBounded(this.lastPrReads, ref, pr);
     // An open merge card for a PR the ledger has as MERGED is settled, time
     // known or not (an "already merged" answer may carry none): a merge
@@ -7790,10 +7801,22 @@ export class FleetSupervisor {
     const wanted = [...new Set(several.flatMap(candidatesOf))]
       .filter((ref) => parsePrRef(ref) && !this.mergedPrs.has(ref));
     let states = new Map();
-    if (wanted.length) {
+    // States the PR cache checked this poll stand; only the rest are asked.
+    const cache = this.prReadCacheFor(config);
+    const known = new Map();
+    for (const ref of wanted) {
+      const state = cache?.recentState(ref);
+      if (state !== undefined) known.set(ref, state);
+    }
+    if (known.size) this.usage.api("github", { cached: known.size, caller: "scan:lite-cached" });
+    const ask = wanted.filter((ref) => !known.has(ref));
+    if (!ask.length) states = known;
+    else {
       try {
         const fetch = this.deps.fetchPrStateLite ?? github.fetchPrStateLite;
-        states = (await withTimeout(Promise.resolve(fetch(wanted, config, { run, throttle: this.githubThrottle })), SOURCE_TIMEOUT_MS, "github")) ?? new Map();
+        states = (await withTimeout(Promise.resolve(fetch(ask, config, { run, throttle: this.githubThrottle })), SOURCE_TIMEOUT_MS, "github")) ?? new Map();
+        if (cache) for (const [ref, state] of states) cache.noteState(ref, state);
+        for (const [ref, state] of known) states.set(ref, state);
       } catch {
         for (const thread of several) if (conductorOwn(thread)) keepConductorPr(thread, this.conductorPicks.get(thread.key));
         return;
@@ -7845,7 +7868,118 @@ export class FleetSupervisor {
     return `#${parsed.number} ${fresh.state.toLowerCase()}${since ? " since the scan" : ""}`;
   }
 
-  async fetchPrs(inScope, config, run, sourceErrors, unread = new Set(), extraRefs = []) {
+  // The PR read cache (pr-read-cache.js), on by default (config.github
+  // .prCache) when there is a change signal to trust: the real GitHub reader
+  // or an injected probe reader. A caller that injects only the full reader
+  // reads every PR in full every scan, as before.
+  prReadCacheFor(config = this.config) {
+    const gh = config?.github;
+    if (!gh?.prCache) return null;
+    if (this.deps.fetchPrStates && !this.deps.fetchPrProbes) return null;
+    this._prReadCache ??= new PrReadCache({ now: () => this.now(), pollMs: gh.pollMs, idleProbeMs: gh.idleProbeMs, sparseMs: gh.sparseMs, sparseMax: gh.sparseMax });
+    return this._prReadCache;
+  }
+
+  // fetchPrs through the cache: a scan serves PRs whose read still stands,
+  // probes the due ones cheaply, and reads in full only new PRs, probed
+  // changes and a bounded sparse catch-up. A ref GitHub could not answer is
+  // unread, exactly as a full read every scan would leave it.
+  async fetchPrsCached(cache, refs, config, run, sourceErrors, unread, { waiting = new Set(), at = this.now() } = {}) {
+    const throttle = this.githubThrottle;
+    const plan = cache.plan(refs, { waiting, force: Boolean(this.forcePrProbe) });
+    const out = new Map(plan.serve);
+    const ask = [...new Set([...plan.probe, ...plan.full])];
+    if (plan.serve.size) this.usage.api("github", { cached: plan.serve.size, caller: "scan:cached" });
+    const cooling = throttle.blocking({ background: true });
+    // GitHub evidence counts as live while it is within the poll policy:
+    // waiting PRs (every merge card's among them) are checked every pollMs,
+    // others every idleProbeMs; a scan's interval of slack on top.
+    const staleAfterMs = (plan.waitingCount ? cache.pollMs : cache.idleProbeMs) + 2 * this.scanIntervalMs;
+    if (!ask.length) {
+      // Nothing due: the source stays as of GitHub's last real answer, never
+      // stamped now (its cards say "as of" once that is outside the policy).
+      if (!cooling && Number.isFinite(cache.lastCheckAt)) {
+        this.sourceHealth.ok("github", { at: cache.lastCheckAt, staleAfterMs, detail: `${plan.serve.size} PR${plan.serve.size === 1 ? "" : "s"} unchanged since the last GitHub check` });
+      }
+      return out;
+    }
+    if (cooling) {
+      sourceErrors.github = clampText(cooling.message, 200);
+      for (const ref of ask) unread.add(ref);
+      this.usage.api("github", { held: 1, caller: "scan" });
+      return out;
+    }
+    const lookup = (map, ref) => {
+      if (map.has(ref)) return map.get(ref);
+      const parsed = parsePrRef(ref);
+      const key = parsed ? prRefKey(parsed.repo, parsed.number) : ref;
+      return map.has(key) ? map.get(key) : undefined;
+    };
+    let answered = 0;
+    try {
+      const full = [...plan.full];
+      if (plan.probe.length) {
+        const probeUnread = new Set();
+        const probeFn = this.deps.fetchPrProbes ?? github.fetchPrProbes;
+        const probes = (await withTimeout(Promise.resolve(probeFn(plan.probe, config, { run, unread: probeUnread, throttle })), SOURCE_TIMEOUT_MS, "github")) ?? new Map();
+        const byRef = new Map();
+        for (const ref of plan.probe) {
+          const probe = lookup(probes, ref);
+          if (probeUnread.has(ref) || probe === undefined) { unread.add(ref); continue; }
+          byRef.set(ref, probe);
+        }
+        const moved = new Set(cache.changed(byRef));
+        for (const [ref, probe] of byRef) {
+          answered += 1;
+          if (probe === null) { cache.forget(ref); continue; }
+          if (moved.has(ref)) { full.push(ref); continue; }
+          out.set(ref, cache.get(ref).pr);
+          setBounded(this.prReadAt, ref, at);
+        }
+        // The sparse catch-up rides a poll that asked GitHub anyway.
+        full.push(...cache.sparse(refs, new Set([...full, ...unread])));
+      }
+      if (full.length) {
+        const fullUnread = new Set();
+        const fetch = this.deps.fetchPrStates ?? github.fetchPrStates;
+        const read = (await withTimeout(Promise.resolve(fetch([...new Set(full)], config, { run, unread: fullUnread, throttle })), SOURCE_TIMEOUT_MS, "github")) ?? new Map();
+        for (const ref of new Set(full)) {
+          const pr = lookup(read, ref);
+          if (pr) {
+            answered += 1;
+            cache.store(ref, pr);
+            out.set(ref, pr);
+            setBounded(this.prReadAt, ref, at);
+          } else if (fullUnread.has(ref)) {
+            // A sparse refresh that failed keeps the read its probe just confirmed.
+            if (!out.has(ref)) unread.add(ref);
+          } else {
+            answered += 1;
+            cache.forget(ref);
+            out.delete(ref);
+          }
+        }
+      }
+      const held = throttle.blocking({ background: true });
+      const missing = ask.filter((ref) => unread.has(ref)).length;
+      if (held && missing) this.sourceHealth.paused("github", FRESHNESS_REASONS.GITHUB_QUOTA, { detail: "GraphQL budget ran out during this scan", nextRetryAt: held.until ?? null, at });
+      else if (missing && !answered) this.sourceHealth.error("github", { detail: "GitHub answered no PR this scan", nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
+      else if (missing) {
+        this.sourceHealth.ok("github", { at, staleAfterMs });
+        this.sourceHealth.error("github", { detail: `${missing} of ${ask.length} PRs unread this scan; their cards show their last read`, nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
+      } else this.sourceHealth.ok("github", { at, staleAfterMs });
+      return out;
+    } catch (error) {
+      sourceErrors.github = clampText(error?.message, 200);
+      for (const ref of ask) { unread.add(ref); if (!plan.serve.has(ref)) out.delete(ref); }
+      const held = throttle.blocking({ background: true });
+      if (held) this.sourceHealth.paused("github", FRESHNESS_REASONS.GITHUB_QUOTA, { detail: "GraphQL budget used up", nextRetryAt: held.until ?? null, at });
+      else this.sourceHealth.error("github", { detail: sourceErrors.github, nextRetryAt: new Date(at + this.scanIntervalMs).toISOString(), at });
+      return out;
+    }
+  }
+
+  async fetchPrs(inScope, config, run, sourceErrors, unread = new Set(), extraRefs = [], { waiting = new Set() } = {}) {
     if (this.skip.github) return new Map();
     const at = this.now();
     // GitHub's limit is used up (or nearly): this scan does not ask, and says
@@ -7861,6 +7995,8 @@ export class FleetSupervisor {
       if (!cooling) this.sourceHealth.ok("github", { at, detail: "no PRs to read" });
       return new Map();
     }
+    const cache = this.prReadCacheFor(config);
+    if (cache) return this.fetchPrsCached(cache, refs, config, run, sourceErrors, unread, { waiting, at });
     if (cooling) {
       sourceErrors.github = clampText(cooling.message, 200);
       for (const ref of refs) unread.add(ref);

@@ -82,6 +82,10 @@ not background conversation review.
 | `OPENAGI_FLEET_PUSH` | off | `buzzkit` pushes needs-you items to the phone (uses `~/.claude/buzz/endpoint`). Quiet 22:00-08:00, max 3/hour |
 | `OPENAGI_FLEET_LOOKBACK_HOURS` | `48` | Threads active this recently are in scope |
 | `OPENAGI_FLEET_TICK_MS` | `300000` | Time between scans (5 min) |
+| `OPENAGI_FLEET_GITHUB_POLL_MS` | `300000` | How often a PR something waits on (CI running, merge state unknown, Codex not yet on the head, an open question) gets a cheap GitHub change probe, whatever the scan interval. Minimum 1 min |
+| `OPENAGI_FLEET_GITHUB_IDLE_POLL_MS` | `900000` | The same probe for an open PR nothing waits on (15 min). Merged and closed PRs are never re-read |
+| `OPENAGI_FLEET_GITHUB_FULL_REFRESH_MS` / `_MAX` | `7200000` / `5` | Sparse catch-up: per probe poll, up to 5 open PRs whose full read is older than 2 h are read in full again |
+| `OPENAGI_FLEET_GITHUB_PR_CACHE` | on | `0` reads every linked PR in full on every scan (the earlier behaviour; about one GraphQL point per PR per scan) |
 | `OPENAGI_FLEET_BB3_HOST` | unset (probe off) | Build-box SSH target, e.g. `build@192.0.2.10` (read-only probe, never docker). Unset: reported as not configured |
 | `OPENAGI_FLEET_LB_URL` | unset (check off) | codex-lb base URL, e.g. `http://192.0.2.10:2455`; `/health` is checked. Unset: reported as not configured |
 | `OPENAGI_FLEET_BB3_MANAGER` | unset (no escalations) | Conductor session id or workspace name that gets build-box / LB escalations |
