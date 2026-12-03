@@ -178,7 +178,14 @@ export function createNotifier({
   const refreshOutreach = (outreachId, question) => {
     const outreach = runtime?.outreach;
     if (typeof outreach?.update !== "function") return;
-    try { outreach.update(outreachId, shown(question)); } catch { /* best-effort */ }
+    // Its classification too, downward only: a question that is no longer a
+    // decision (the Supervisor's follow-through) stops counting toward the
+    // attention pill. Whether a decision currently waits on the owner (a
+    // merge ask whose CI went red does not) is the Supervisor's state's to
+    // say (getState syncs it), so this never raises the flag.
+    const patch = shown(question);
+    if (classifyAsk(question) !== "decision") patch.needsDecision = false;
+    try { outreach.update(outreachId, patch); } catch { /* best-effort */ }
   };
 
   const push = async (question, at, { isFollowupReminder = false } = {}) => {
