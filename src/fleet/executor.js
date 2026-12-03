@@ -487,8 +487,11 @@ export function createExecutor({ config, run, paseoDelivery = deliverPaseo, stor
     }
     const status = detail ? "failed" : "sent";
     const finalDetail = detail ? detailText(detail) : `relayed to ${thread.live.peerName}`;
+    // The relay ran and may have sent it: it timed out, or answered
+    // something other than DONE. Unconfirmed, never "nothing was sent".
+    const unconfirmed = Boolean(detail) && (Boolean(result?.timedOut) || (!(result?.error || result?.code !== 0) && stdout !== "DONE"));
     const id = journal(actionId, { ...base, status, detail: finalDetail, finishedAt: new Date().toISOString() });
-    return { status, route: base.route, detail: finalDetail, actionId: id };
+    return { status, route: base.route, detail: finalDetail, actionId: id, ...(unconfirmed ? { unconfirmed: true } : {}) };
   };
 
   // agentapi send-message into an Antigravity conversation. The conversation

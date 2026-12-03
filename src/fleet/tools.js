@@ -10,7 +10,7 @@ import crypto from "node:crypto";
 import { isOwnerPrincipal } from "../owner-authority.js";
 import { isVerifiedApprovalActor } from "../approval-executor.js";
 import { SUPERVISOR_PREFIX, threadHealth } from "./classify.js";
-import { normalizeBatchCardsInput, selectBatchTargetCards } from "./coordinator.js";
+import { isFinishedNoticeCard, normalizeBatchCardsInput, selectBatchTargetCards } from "./coordinator.js";
 import { ACTIVE_WORK_TOOL_NAMES, registerActiveWorkTools } from "./active-work.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
 import { AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES } from "./preferences.js";
@@ -583,12 +583,12 @@ export function registerFleetTools(registry, supervisor) {
       });
     } });
   if (typeof supervisor.batchActCards === "function") registry.register({ name: "fleet_batch_cards", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Batch-act on multiple open Supervisor decision cards in one turn (e.g. `op: 'merge_green'` to merge all conflict-free green PR cards with live preflight, `op: 'defer'` (Later: snooze, they come back) with `filter: 'questions'` or `'all'`, `op: 'fix_ci'` for failing PRs, or explicit `cardIds`).",
+    description: "Batch-act on multiple open Supervisor decision cards in one turn (e.g. `op: 'merge_green'` to merge all conflict-free green PR cards with live preflight, `op: 'defer'` (Later: snooze, they come back) with `filter: 'questions'` or `'all'`, `op: 'fix_ci'` for failing PRs, or explicit `cardIds`). To clear finished notices and FYIs that wait on nobody, use `op: 'dismiss'` with `filter: 'finished'`: it never touches a card that waits on the owner.",
     parameters: {
       type: "object",
       properties: {
         op: { type: "string", enum: ["merge_green", "defer", "dismiss", "fix_ci", "primary", "secondary", "merge", "answer", "reply"] },
-        filter: { type: "string", enum: ["green_prs", "ci_failed", "questions", "non_pr", "all"] },
+        filter: { type: "string", enum: ["green_prs", "ci_failed", "questions", "non_pr", "finished", "all"] },
         cardIds: { type: "array", items: { type: "string", maxLength: 120 }, maxItems: 25 },
         value: { type: "string", maxLength: MESSAGE_MAX }
       },
@@ -606,7 +606,16 @@ export function registerFleetTools(registry, supervisor) {
         const results = [];
         let succeeded = 0;
         let halted = 0;
+        const stillFinished = args.onlyFinished === true
+          ? new Set((Array.isArray(readState(supervisor).cards) ? readState(supervisor).cards : []).filter(isFinishedNoticeCard).map((card) => card.id))
+          : null;
         for (const target of args.pinnedTargets) {
+          if (stillFinished && !stillFinished.has(target.cardId)) {
+            halted += 1;
+            results.push({ cardId: target.cardId, headline: clip(target.headline ?? target.cardId, 100), prRef: target.prRef ?? null, ok: false, status: "skipped",
+              detail: "It now waits on you (or is gone), so it was not cleared." });
+            continue;
+          }
           const outcome = await supervisor.actCard(target.cardId, {
             op: target.op,
             ...(target.value != null ? { value: target.value } : {}),
@@ -1032,12 +1041,17 @@ function fleetBatchCardsTarget(supervisor, args = {}) {
     .map((t) => `${t.headline} (${t.actionLabel})`)
     .join("; ");
   const suffix = pinnedTargets.length > 3 ? ` +${pinnedTargets.length - 3} more` : "";
+  const finished = normFilter === "finished";
   return {
     op: cardOp,
     cardIds: pinnedTargets.map((t) => t.cardId),
     pinnedTargets,
+    // Re-checked when it runs: a card that waits on the owner by then is skipped.
+    ...(finished ? { onlyFinished: true } : {}),
     ...(explicitValue ? { value: explicitValue } : {}),
-    summaryLabel: clip(`Batch ${normOp} (${pinnedTargets.length} card${pinnedTargets.length === 1 ? "" : "s"}): ${preview}${suffix}`, 180)
+    summaryLabel: finished
+      ? clip(`Clear ${pinnedTargets.length} finished notice${pinnedTargets.length === 1 ? "" : "s"} (no decisions): ${preview}${suffix}`, 180)
+      : clip(`Batch ${normOp} (${pinnedTargets.length} card${pinnedTargets.length === 1 ? "" : "s"}): ${preview}${suffix}`, 180)
   };
 }
 

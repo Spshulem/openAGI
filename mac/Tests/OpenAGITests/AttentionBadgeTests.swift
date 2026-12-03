@@ -71,6 +71,16 @@ final class AttentionBadgeTests: XCTestCase {
     XCTAssertEqual(AttentionBadge.label(100), "99+")
     XCTAssertEqual(AttentionBadge.label(15_052), "99+")
   }
+
+  /// Finished notices and the Supervisor's own follow-through (needsYou
+  /// false) do not raise the pill: it counts what Needs You counts.
+  func testPillCountsOnlyFleetQuestionsThatWaitOnTheOwner() {
+    let ids = AttentionBadge.actionableFleetIDs([
+      (id: "fq_decision", needsYou: true), (id: "fq_finished", needsYou: false), (id: "fq_followthrough", needsYou: false)
+    ])
+    XCTAssertEqual(ids, ["fq_decision"])
+    XCTAssertEqual(AttentionBadge.count(briefKeys: [], outreach: [], approvalIDs: ["pa_1"], fleetIDs: ids, now: now), 2)
+  }
 }
 
 #if ATTENTION_BADGE_STANDALONE
@@ -79,7 +89,7 @@ struct AttentionBadgeTestRunner {
   static func main() {
     let suite = AttentionBadgeTests.defaultTestSuite
     suite.run()
-    guard let run = suite.testRun, run.executionCount == 6, run.hasSucceeded else { exit(1) }
+    guard let run = suite.testRun, run.executionCount == 7, run.hasSucceeded else { exit(1) }
   }
 }
 #endif
