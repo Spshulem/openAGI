@@ -348,11 +348,14 @@ export function classifyQuestionSlice(question) {
 
 // Reconciles consistent trailing owner-approval streaks learned from historical
 // precedents / memory observations into preference streaks without ever
-// enabling a Hard Red Line or overriding a vetoed slice.
+// enabling a Hard Red Line or overriding a vetoed slice. All sources are merged
+// chronologically so a newer negative decision terminates older approval streaks
+// from any store, and overlapping memory/precedent records never double-count.
 export function syncSliceStreaksFromDecisions(rawPrefs, decisions = []) {
   const prefs = normalizePreferences(rawPrefs);
   if (!Array.isArray(decisions) || decisions.length === 0) return { prefs, updatedSlices: [] };
   const bySlice = new Map();
+  const seenKeys = new Set();
   for (const entry of decisions) {
     if (!isObject(entry) || entry.mergeAsk || entry.risky) continue;
     const slice = typeof entry.slice === "string" && Object.hasOwn(SAFE_SLICES, entry.slice)
@@ -368,19 +371,40 @@ export function syncSliceStreaksFromDecisions(rawPrefs, decisions = []) {
       : (Boolean(answer) && !AFFIRMATIVE_ANSWERS.has(answer) && !DEFERRAL_ANSWERS.has(answer));
     if (!affirmative && !negative) continue;
     const ts = Date.parse(String(entry.at ?? entry.createdAt ?? ""));
+    const source = entry.source === "precedent" ? "precedent" : "memory";
+    const dedupeKey = typeof entry.dedupeKey === "string" && entry.dedupeKey.trim()
+      ? `${slice}:${entry.dedupeKey.trim()}`
+      : null;
+    if (dedupeKey) {
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+    }
+    const weight = source === "precedent"
+      ? Math.max(1, Math.min(10, Number(entry.count) || 1))
+      : 1;
     if (!bySlice.has(slice)) bySlice.set(slice, []);
-    bySlice.get(slice).push({ affirmative, ts: Number.isFinite(ts) ? ts : 0 });
+    bySlice.get(slice).push({
+      affirmative,
+      ts: Number.isFinite(ts) ? ts : 0,
+      source,
+      weight
+    });
   }
   const updatedSlices = [];
   for (const [slice, rows] of bySlice.entries()) {
     const existing = prefs.streaks.slices[slice] ?? { approvals: 0, vetoes: 0 };
     if ((existing.vetoes ?? 0) > 0) continue;
-    rows.sort((a, b) => a.ts - b.ts);
-    let trailing = 0;
+    // Sort chronologically; on timestamp ties, put negative decisions AFTER
+    // affirmative ones so a same-timestamp rejection always terminates a streak.
+    rows.sort((a, b) => (a.ts - b.ts) || (Number(b.affirmative) - Number(a.affirmative)));
+    let memTrailing = 0;
+    let precTrailing = 0;
     for (let i = rows.length - 1; i >= 0; i -= 1) {
-      if (rows[i].affirmative) trailing += 1;
-      else break;
+      if (!rows[i].affirmative) break;
+      if (rows[i].source === "precedent") precTrailing += rows[i].weight;
+      else memTrailing += rows[i].weight;
     }
+    const trailing = Math.max(memTrailing, precTrailing);
     if (trailing > (existing.approvals ?? 0)) {
       prefs.streaks.slices[slice] = { ...existing, approvals: trailing };
       updatedSlices.push({ slice, approvals: trailing });

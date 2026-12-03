@@ -145,12 +145,14 @@ export class MemoryCondenser {
     if (!supervisor?.store?.preferences || !supervisor?.store?.savePreferences) return [];
     try {
       let prefs = supervisor.store.preferences();
-      const memDecisions = [];
+      const combinedDecisions = [];
       for (const item of this.runtime.memory?.items?.values?.() ?? []) {
         if (!item || item.kind !== "supervisor-decision" || item.metadata?.supersededBy) continue;
         const meta = item.metadata ?? {};
         if (meta.mergeAsk || meta.risky) continue;
-        memDecisions.push({
+        combinedDecisions.push({
+          source: "memory",
+          dedupeKey: meta.questionId ? `mem:${meta.questionId}` : (item.id ? `mem:${item.id}` : null),
           slice: meta.slice ?? null,
           answer: meta.answer ?? null,
           affirmative: typeof meta.affirmative === "boolean" ? meta.affirmative : undefined,
@@ -159,7 +161,6 @@ export class MemoryCondenser {
           at: meta.recordedAt ?? item.createdAt ?? null
         });
       }
-      const precDecisions = [];
       const precedents = supervisor.precedentMemory?.list?.({ includeVetoed: false, limit: 200 }) ?? [];
       for (const prec of precedents) {
         if (!prec || prec.builtIn || (prec.vetoCount ?? 0) > 0) continue;
@@ -170,29 +171,23 @@ export class MemoryCondenser {
         });
         if (!slice) continue;
         const count = Math.max(1, Math.min(10, Number(prec.approvalCount) || 1));
-        for (let i = 0; i < count; i += 1) {
-          precDecisions.push({
-            slice,
-            answer: prec.answer ?? null,
-            mergeAsk: false,
-            risky: false,
-            at: prec.updatedAt ?? null
-          });
-        }
+        combinedDecisions.push({
+          source: "precedent",
+          dedupeKey: prec.id ? `prec:${prec.id}` : null,
+          slice,
+          answer: prec.answer ?? null,
+          count,
+          mergeAsk: false,
+          risky: false,
+          at: prec.updatedAt ?? prec.createdAt ?? null
+        });
       }
-      const fromMemory = syncSliceStreaksFromDecisions(prefs, memDecisions);
-      prefs = fromMemory.prefs;
-      const fromPrecedents = syncSliceStreaksFromDecisions(prefs, precDecisions);
-      prefs = fromPrecedents.prefs;
-      const mergedMap = new Map();
-      for (const entry of [...fromMemory.updatedSlices, ...fromPrecedents.updatedSlices]) {
-        mergedMap.set(entry.slice, Math.max(mergedMap.get(entry.slice) ?? 0, entry.approvals));
-      }
-      const updatedSlices = [...mergedMap.entries()].map(([slice, approvals]) => ({ slice, approvals }));
-      if (updatedSlices.length > 0) {
+      const reconciled = syncSliceStreaksFromDecisions(prefs, combinedDecisions);
+      prefs = reconciled.prefs;
+      if (reconciled.updatedSlices.length > 0) {
         supervisor.store.savePreferences(prefs);
       }
-      return updatedSlices;
+      return reconciled.updatedSlices;
     } catch {
       return [];
     }

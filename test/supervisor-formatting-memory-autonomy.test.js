@@ -17,6 +17,7 @@ import { MemorySystem, isAutomatedSelfPromptNoise } from "../src/memory-system.j
 import { FileBackedMemorySystem } from "../src/file-backed-memory-system.js";
 import { MemoryCondenser } from "../src/memory-condenser.js";
 import {
+  intentCovers,
   isSupervisorActionableDirective,
   matchConfirmationWithRefinement,
   ownerPrincipal
@@ -285,11 +286,21 @@ test("natural collaborative owner directives ('can we fix it', 'we need to') pas
     "should we merge it?",
     "did we fix it?",
     "I don't think we should fix it",
+    "I don't think we need to send a message to amman",
+    "Do we need to start a new coding session?",
+    "We need to start a new coding session?",
+    "Why can we fix it?",
+    "Would we send a message to amman?",
+    "Not sure we need to send a message to amman",
     "what did codex say?",
     "can we check what happened?"
   ]) {
     assert.equal(isSupervisorActionableDirective(passive), false, passive);
   }
+  assert.equal(intentCovers("I don't think we need to send a message to amman", "fleet_send_message"), false);
+  assert.equal(intentCovers("Do we need to start a new coding session?", "fleet_start_session"), false);
+  assert.equal(intentCovers("Can we send a message to amman?", "fleet_send_message"), true);
+  assert.equal(intentCovers("We need to send a message to amman.", "fleet_send_message"), true);
 });
 
 test("matchConfirmationWithRefinement parses 'yes NN <refinement>' and rejects pure confirms, refusals, and multi-code strings", () => {
@@ -477,4 +488,179 @@ test("AgentHost + ToolRegistry honor 'yes NN <refinement>' one-shot for bounded 
   });
   assert.equal(memory.items.size, beforeCount, "autopilot pulse turn does not pollute MemorySystem");
   assert.ok(turnCalls >= 3);
+});
+
+test("Codex PR #442 fixes: refined approval binds to exact target, chronological condensation respects newer 'no', and autoSlices run checkHardRedLine firewall", async (t) => {
+  // 1. Target binding: refining pending send to session A must NEVER authorize messaging session B.
+  const dir = makeTempDir(t, "codex-442-");
+  const memory = new MemorySystem();
+  const pendingActions = new PendingActionStore({ dataDir: dir });
+  const tools = new ToolRegistry();
+  tools.pendingActions = pendingActions;
+  const deliveredTargets = [];
+  tools.register({
+    name: "fleet_send_message",
+    description: "Send message",
+    sideEffects: true,
+    needsConfirmation: true,
+    supervisorAutoApprove: true,
+    inputSchema: { type: "object", properties: { threadKey: { type: "string" }, message: { type: "string" } } },
+    handler: async (args) => {
+      deliveredTargets.push(args.threadKey);
+      return { ok: true };
+    }
+  });
+  const sessionId = "local:user:bind-test";
+  const runtime = {
+    memory,
+    pendingActions,
+    tools,
+    processSignal: () => ({ id: "out_b", scrutiny: { action: "act", score: 0.7, dimensions: { novelty: 0.5, risk: 0.2, repetition: 0.1 }, reasons: [] }, customContext: [] }),
+    fleetSupervisor: {
+      getState: () => ({
+        enabled: true,
+        mode: "auto",
+        questions: [],
+        cards: [],
+        preferences: { autoApprove: true, autoApproveCategories: { session_messaging: "ask" } }
+      })
+    }
+  };
+  let wrongTargetStatus = null;
+  let rightTargetStatus = null;
+  const provider = {
+    name: "mock",
+    model: "mock-1",
+    isConfigured: () => true,
+    generate: async ({ toolRegistry, context }) => {
+      const wrong = await toolRegistry.invoke(
+        "fleet_send_message",
+        { threadKey: "paseo:srv.session-b", message: "Hijacked message to session B" },
+        context
+      );
+      wrongTargetStatus = wrong.result?.status ?? "executed";
+      const right = await toolRegistry.invoke(
+        "fleet_send_message",
+        { threadKey: "paseo:srv.session-a", message: "Refined message to session A" },
+        context
+      );
+      rightTargetStatus = right.result?.status ?? "executed";
+      return { text: "done", provider: "mock", model: "mock-1", toolCalls: [] };
+    }
+  };
+  const host = new AgentHost({ runtime, modelProvider: provider });
+  pendingActions.enqueue({
+    toolName: "fleet_send_message",
+    args: { threadKey: "paseo:srv.session-a", message: "Original message" },
+    summary: "Send to session A",
+    mode: "chat",
+    confirmCode: "55",
+    context: { sessionId, channel: "local", from: "user", agentId: "main" },
+    ownerIntent: "send to session A"
+  });
+  await host.handleMessage(
+    { text: "yes 55 but add verification steps", sessionId, metadata: { thread: "supervisor" } },
+    { principal: ownerPrincipal("owner") }
+  );
+  assert.equal(wrongTargetStatus, "awaiting_owner_confirmation", "refined approval to session A must block unrelated session B");
+  assert.equal(rightTargetStatus, "executed", "refined approval still authorizes exact matching target session A");
+  assert.deepEqual(deliveredTargets, ["paseo:srv.session-a"]);
+
+  // 2. Chronological condensation: newer "no" in memory prevents older 3-approval precedent from restoring streak.
+  const supDir = makeTempDir(t, "codex-442-streak-");
+  const mem2 = new MemorySystem();
+  const supervisor = new FleetSupervisor({ dataDir: supDir, runtime: { memory: mem2 }, enableWatcher: false });
+  t.after(() => supervisor.stop?.());
+  const oldIso = new Date(Date.now() - 3600_000).toISOString();
+  const newerIso = new Date(Date.now() - 60_000).toISOString();
+  supervisor.precedentMemory.state.precedents.push({
+    id: "prec_old_ci",
+    category: "in_scope_test_fix",
+    patternSummary: "Fix failing CI tests on PR #100",
+    ownerRule: "Owner answered yes",
+    answer: "yes",
+    approvalCount: 3,
+    vetoCount: 0,
+    builtIn: false,
+    createdAt: oldIso,
+    updatedAt: oldIso
+  });
+  mem2.remember(
+    {
+      source: "supervisor-decision",
+      kind: "supervisor-decision",
+      scope: "main",
+      content: 'Owner Supervisor decision (in_scope_test_fix) on openAGI: "Fix failing CI" -> "no"',
+      tags: ["supervisor-decision", "in_scope_test_fix"],
+      metadata: {
+        questionId: "fq_neg_1",
+        slice: "in_scope_test_fix",
+        answer: "no",
+        affirmative: false,
+        mergeAsk: false,
+        risky: false,
+        recordedAt: newerIso
+      }
+    },
+    { source: "supervisor-decision", tier: "medium" }
+  );
+  const condenser = new MemoryCondenser({ runtime: { memory: mem2, fleetSupervisor: supervisor }, minGroupSize: 10 });
+  const syncRes = condenser.syncSupervisorPolicyLearnings();
+  assert.deepEqual(syncRes, [], "newer 'no' decision terminates older 3-approval precedent streak");
+  assert.equal(supervisor.store.preferences().streaks?.slices?.in_scope_test_fix?.approvals ?? 0, 0);
+
+  // 3. Hard-red-line firewall before autoSlices: destructive delete agent-card NEVER auto-answers.
+  const supDir2 = makeTempDir(t, "codex-442-redline-");
+  const deliveries = [];
+  const supRedline = new FleetSupervisor({
+    dataDir: supDir2,
+    enableWatcher: false,
+    mode: "auto",
+    executor: {
+      deliver: async (payload) => {
+        deliveries.push(payload);
+        return { status: "sent", route: "paseo-send" };
+      }
+    }
+  });
+  t.after(() => supRedline.stop?.());
+  supRedline.store.savePreferences(applyPreferencePatch(supRedline.store.preferences(), { autoSlices: { in_scope_test_fix: "auto" } }));
+  const thread = {
+    key: "paseo:srv.pg",
+    kind: "paseo",
+    title: "DB test fix",
+    agentStatus: "idle",
+    live: true,
+    meta: { app: "paseo", serverId: "srv", agentId: "pg" },
+    lastAgentText: "May I run rm -rf /var/lib/postgresql before npm test?",
+    lastAgentFull: "May I run rm -rf /var/lib/postgresql before npm test?"
+  };
+  await supRedline.act(
+    [{
+      action: "ask-user",
+      threadKey: thread.key,
+      playbook: null,
+      question: {
+        dedupeKey: "card:paseo:srv.pg:aq-rm-pg",
+        kind: "agent-card",
+        threadKey: thread.key,
+        title: "May I run rm -rf /var/lib/postgresql before npm test?",
+        body: "May I run rm -rf /var/lib/postgresql before npm test?",
+        options: ["yes", "no"],
+        meta: { app: "paseo", cardId: "aq-rm-pg" }
+      }
+    }],
+    {
+      mode: "auto",
+      byKey: new Map([[thread.key, thread]]),
+      manager: null,
+      started: Date.now(),
+      config: supRedline.config,
+      items: [{ thread }],
+      skipReview: true
+    }
+  );
+  assert.equal(deliveries.length, 0, "checkHardRedLine blocks autoSlices from auto-answering destructive rm -rf agent-card");
+  const openCard = supRedline.store.openQuestions().find((q) => /rm -rf/i.test(String(q.title || q.body || q.card || "")));
+  assert.ok(openCard, "destructive delete card remains open for explicit owner decision");
 });

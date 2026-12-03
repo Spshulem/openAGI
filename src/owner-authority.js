@@ -47,7 +47,13 @@ export function authorityRecord(principal) {
 // never count, so "what is the Claude agent doing?" or "what did codex say?"
 // names no action. A family with nouns also needs one of them somewhere in
 // the text ("open Safari", not just "open").
-const LEAD = String.raw`(?:^|[.,;:!?\n]|\b(?:and|then|please|pls|now|also|just|ok|okay|sure|yes|yeah|yep|so|let['’]?s|lets|go ahead and|help me|(?:can|could|would|will) (?:you|we)|(?:we|i) need (?:to|us to)|(?:want|need|like|love) you to)\b)\s*(?:(?:please|pls|just|now|also|go)\s+)*`;
+// Clause-anchored "we/I need to" requires a clause boundary (and no trailing
+// "?") while "can/could we" rejects preceding negation or interrogative words,
+// so "I don't think we need to send..." or "Do we need to start..." or
+// "Why can we..." never authorize execution.
+const CLAUSE_START = String.raw`(?:^|[.;!?\n]\s*|,\s*|\b(?:and|then|so|ok|okay|yes|yeah|yep|hey)\s+)`;
+const CAN_WE_LEAD = String.raw`(?<!\b(?:not|don['’]?t|do\s+not|never|no|if|whether|why|what|when|where|how|who|which|or|than|ask(?:ing)?|wonder(?:ing)?)\s+)\b(?:can|could)\s+we\b`;
+const LEAD = String.raw`(?:^|[.,;:!?\n]|\b(?:and|then|please|pls|now|also|just|ok|okay|sure|yes|yeah|yep|so|let['’]?s|lets|go ahead and|help me|(?:can|could|would|will) you|(?:want|need|like|love) you to)\b|${CAN_WE_LEAD}|${CLAUSE_START}(?:we|i) need (?:to|us to)\b(?![^.!?\n]*\?))\s*(?:(?:please|pls|just|now|also|go)\s+)*`;
 
 const ARTICLES = String.raw`(?:(?:a|an|the|my|another|new|up)\s+)*`;
 const CODING_AGENT = String.raw`(?:codex|claude code|cursor|coding (?:agents?|sessions?|runs?|tasks?))`;
@@ -462,6 +468,103 @@ export function matchConfirmationWithRefinement(text) {
   if (REFINED_CONFIRM_REFUSAL_RE.test(refinement)) return null;
   if (REFINED_CONFIRM_SECOND_CODE_RE.test(refinement)) return null;
   return { decision: "approve", code, refinement };
+}
+
+const TARGET_KEY_FIELDS = Object.freeze([
+  "threadKey", "key", "targetKey", "fromThreadKey",
+  "sessionId", "agentId", "questionId", "cardId", "actionId", "workId", "itemId"
+]);
+const TARGET_SCOPE_FIELDS = Object.freeze([
+  "name", "target", "chat", "thread", "prRef", "repo", "project", "cwd", "workspace", "workspaceId"
+]);
+const TARGET_BOUND_TOOLS = new Set([
+  "fleet_send_message",
+  "reply_to_coding_agent",
+  "fleet_thread",
+  "fleet_control_session",
+  "fleet_answer_question",
+  "fleet_act_card",
+  "fleet_batch_cards",
+  "fleet_dispatch_goal",
+  "fleet_start_session",
+  "fleet_act_active_work",
+  "fleet_track_work",
+  "fleet_organize_project"
+]);
+
+function normalizeTargetValue(value) {
+  if (typeof value === "string") {
+    const clean = value.trim().toLowerCase();
+    return clean || null;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+  return null;
+}
+
+function extractTargetFields(args, fieldNames) {
+  const out = {};
+  if (!args || typeof args !== "object") return out;
+  for (const field of fieldNames) {
+    const val = normalizeTargetValue(args[field]);
+    if (val) out[field] = val;
+  }
+  return out;
+}
+
+// Captures the target identity of a pending action superseded by a refined
+// confirmation ("yes 42 but ..."), so the one-shot approval grant can only
+// execute against the exact same session/card/PR/project target and op.
+export function extractActionTargetBinding(toolName, args) {
+  const tool = String(toolName ?? "").trim();
+  const keys = extractTargetFields(args, TARGET_KEY_FIELDS);
+  const scopes = extractTargetFields(args, TARGET_SCOPE_FIELDS);
+  const op = normalizeTargetValue(args?.op ?? args?.action ?? args?.operation ?? null);
+  const requiresTarget = TARGET_BOUND_TOOLS.has(tool);
+  const hasTarget = Object.keys(keys).length > 0 || Object.keys(scopes).length > 0;
+  return { toolName: tool, keys, scopes, op, requiresTarget, hasTarget };
+}
+
+export function matchesActionTargetBinding(binding, toolName, args) {
+  if (!binding || typeof binding !== "object") return false;
+  if (binding.toolName !== String(toolName ?? "").trim()) return false;
+  const current = extractActionTargetBinding(toolName, args);
+  if (binding.op && current.op !== binding.op) return false;
+  if (binding.requiresTarget && !binding.hasTarget) return false;
+  if (!binding.hasTarget) return !current.hasTarget;
+
+  const bindingKeyEntries = Object.entries(binding.keys ?? {});
+  const currentKeyEntries = Object.entries(current.keys ?? {});
+  if (bindingKeyEntries.length > 0) {
+    if (currentKeyEntries.length === 0) return false;
+    for (const [field, expected] of bindingKeyEntries) {
+      if (Object.hasOwn(current.keys, field) && current.keys[field] !== expected) return false;
+    }
+    const anyKeyMatched = bindingKeyEntries.some(([field, expected]) => current.keys[field] === expected);
+    if (!anyKeyMatched) return false;
+    for (const [field, actual] of currentKeyEntries) {
+      if (Object.hasOwn(binding.keys, field) && binding.keys[field] !== actual) return false;
+    }
+  } else if (currentKeyEntries.length > 0) {
+    // Pending action named a scope (e.g. name="amman") without an explicit key;
+    // do not allow switching to an arbitrary opaque threadKey without matching scope.
+    const bindingScopeEntries = Object.entries(binding.scopes ?? {});
+    const scopeMatched = bindingScopeEntries.some(([field, expected]) => current.scopes[field] === expected);
+    if (!scopeMatched) return false;
+  }
+
+  const bindingScopeEntries = Object.entries(binding.scopes ?? {});
+  if (bindingScopeEntries.length > 0) {
+    for (const [field, expected] of bindingScopeEntries) {
+      if (Object.hasOwn(current.scopes, field) && current.scopes[field] !== expected) return false;
+    }
+    if (bindingKeyEntries.length === 0) {
+      const anyScopeMatched = bindingScopeEntries.some(([field, expected]) => current.scopes[field] === expected);
+      if (!anyScopeMatched) return false;
+    }
+  }
+  return true;
 }
 
 // Strict parser for standalone owner budget commands so the owner can top up

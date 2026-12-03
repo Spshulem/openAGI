@@ -8,7 +8,7 @@ import { deriveSpecialistScope, measureAxes, REMEMBER_RE, SCHEDULE_RE, SPECIALIZ
 import { findSuggestion } from "./suggestion-feed.js";
 import { classifyAgentFailure, logAgentFailure } from "./agent-failure.js";
 import { agentTurnTask } from "./model-router.js";
-import { authorityRecord, isOwnerPrincipal, matchConfirmation, matchConfirmations, matchConfirmationWithRefinement, ownerIntentText, parseDirectBudgetCommand } from "./owner-authority.js";
+import { authorityRecord, extractActionTargetBinding, isOwnerPrincipal, matchConfirmation, matchConfirmations, matchConfirmationWithRefinement, ownerIntentText, parseDirectBudgetCommand } from "./owner-authority.js";
 import { autoApproveCategoryForTool, isHardRedLineAction } from "./fleet/preferences.js";
 import { executeApprovedAction } from "./approval-executor.js";
 import { spokenSummary } from "./tool-registry.js";
@@ -514,8 +514,8 @@ export class AgentHost {
         }
       }
       if (confirmation?.untrusted) turnState.untrusted = true;
-      if (confirmation?.refinedTool) {
-        turnState.refinedConfirmedTools = new Set([confirmation.refinedTool]);
+      if (confirmation?.refinedTool && confirmation?.refinedTarget) {
+        turnState.refinedConfirmedTools = new Map([[confirmation.refinedTool, confirmation.refinedTarget]]);
       }
       // "yes 13" names no action itself: the rest of this turn is judged on
       // the owner instruction the card was raised under, so its next step
@@ -1030,7 +1030,8 @@ export class AgentHost {
     const toolArgs = action.args ?? action.arguments ?? null;
     const hardRedLine = isHardRedLineAction(toolName, toolArgs);
     const categoryId = hardRedLine ? null : autoApproveCategoryForTool(toolName, toolArgs);
-    if (hardRedLine || !categoryId) {
+    const refinedTarget = extractActionTargetBinding(toolName, toolArgs);
+    if (hardRedLine || !categoryId || (refinedTarget.requiresTarget && !refinedTarget.hasTarget)) {
       return {
         code: action.confirmCode ?? refined.code,
         decision: "approve",
@@ -1057,6 +1058,7 @@ export class AgentHost {
       status: "superseded_with_refinement",
       refinement: refined.refinement.slice(0, 600),
       refinedTool: toolName,
+      refinedTarget,
       ...(combinedIntent ? { instruction: combinedIntent } : {})
     };
   }

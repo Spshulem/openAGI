@@ -8583,11 +8583,23 @@ export class FleetSupervisor {
       // The owner (or an earlier automatic slice) already answered or dismissed this one; stay quiet.
       if (question.suppressed) continue;
       // Progressive preference slices: ONLY when the owner explicitly made a
-      // safe routine slice automatic (never merges or risky asks) and mode is auto.
+      // safe routine slice automatic (never merges, risky asks, or Hard Red Lines) and mode is auto.
       if (this.mode === "auto" && ["agent-ask", "agent-card"].includes(fields.kind) && fields.threadKey && !fields.mergeAsk && !fields.risky && !store.mutedUntil(fields.threadKey)) {
         const slice = classifyQuestionSlice(fields);
         const prefs = store.preferences();
-        const autoChoice = slice && prefs.autoSlices?.[slice] === "auto" ? pickAffirmativeOption(fields.options) : null;
+        const sliceAuto = Boolean(slice && prefs.autoSlices?.[slice] === "auto");
+        const sliceRedLine = sliceAuto
+          ? checkHardRedLine({
+              kind: fields.kind,
+              mergeAsk: fields.mergeAsk,
+              title: fields.title,
+              body: [fields.body, fields.card].filter(Boolean).join("\n"),
+              options: fields.options,
+              command: askThread?.meta?.pendingPermission?.rawCommand ?? askThread?.meta?.pendingPermission?.command ?? null,
+              askContext: fields.askContext ?? askThread?.lastAgentText ?? null
+            })
+          : null;
+        const autoChoice = sliceAuto && !sliceRedLine?.blocked ? pickAffirmativeOption(fields.options) : null;
         // Never an automatic answer to a watch-only session: its asks stay
         // the owner's (the owner's own answers still go through).
         const candidate = autoChoice ? byKey.get(fields.threadKey) : null;

@@ -10,6 +10,7 @@ import {
   isConversationalAssentOrChoice,
   isOwnerPrincipal,
   isSupervisorActionableDirective,
+  matchesActionTargetBinding,
   spokenRequestNamesTarget
 } from "./owner-authority.js";
 import { evaluateOwnerIntentClarityWithDecisions } from "./fleet/decisions-gate.js";
@@ -435,12 +436,15 @@ export class ToolRegistry {
     );
     const directiveMatch = categoryDirectiveAllowed
       && isSupervisorActionableDirective(turn.intent ?? "", { previousAssistantText: prevAssistant });
+    const refinedBinding = turn.refinedConfirmedTools instanceof Map
+      ? (turn.refinedConfirmedTools.get(tool.name) ?? null)
+      : null;
     const refinedConfirmed = Boolean(
       !hardRedLine
       && !isAutonomyPreferenceMutation
       && owner.via !== "voice"
-      && turn.refinedConfirmedTools instanceof Set
-      && turn.refinedConfirmedTools.has(tool.name)
+      && refinedBinding
+      && matchesActionTargetBinding(refinedBinding, tool.name, args)
     );
     const autoApproved = isNonDestructiveOwnerBookkeeping || directiveMatch || conversationalCover || refinedConfirmed;
     const intentAuthorizesTool = isAutonomyPreferenceMutation
