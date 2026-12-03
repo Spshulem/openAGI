@@ -34,6 +34,7 @@ import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMess
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { resolveQuietTimeZone } from "./fleet/notify.js";
 import { fleetPage } from "./fleet/page.js";
+import { mountSupervisorActivity, supervisorActivityMarkup, supervisorActivityStyles } from "./fleet/activity-panel.js";
 import { resolveDataDir } from "./data-dir.js";
 import { readJsonFile, writeJsonAtomic, writeTextAtomic } from "./file-utils.js";
 import { applyPersona, personaPath } from "./persona.js";
@@ -184,7 +185,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     };
   };
   const vocaleoRoute = createVocaleoRoute({ runtime, dataDir, client: options.vocaleoClient ?? runtime.vocaleo ?? new VocaleoClient({ dataDir }) });
-  const fleetRoute = createFleetRoute({ supervisor: runtime.fleetSupervisor, dataDir });
+  const fleetRoute = createFleetRoute({ supervisor: runtime.fleetSupervisor, pendingActions: runtime.pendingActions, dataDir });
   const nodeRegistry = options.nodeRegistry ?? new NodeRegistry({ dir: options.nodesDir ?? path.join(dataDir, "nodes") });
   const nodeEnrollment = options.nodeEnrollment
     ?? new NodeEnrollmentCodes({ platforms: [EVEN_G2_PLATFORM, MOBILE_PLATFORM] });
@@ -5932,6 +5933,8 @@ function renderApp() {
     .err { color: var(--err); }
     .empty { color: var(--muted); padding: 16px; text-align: center; }
 
+    ${supervisorActivityStyles}
+
     /* Computer history — a quiet, scan-first timeline based on the native
        desktop history pattern. Capture controls stay honest: this web surface
        can verify received observations, while pause/privacy remain owned by
@@ -10664,6 +10667,8 @@ async function renderComputerUse() {
   }
 }
 
+${mountSupervisorActivity.toString()}
+
 async function renderActivity() {
   // The store records individual focus changes. Pull a bounded window large
   // enough to distill into useful ten-minute work periods instead of showing
@@ -10688,6 +10693,8 @@ async function renderActivity() {
           <span class="history-status-pill">Checking…</span>
         </div>
       </section>
+
+      ${supervisorActivityMarkup}
 
       <section class="history-section" aria-labelledby="historyHeading">
         <div class="history-section-header">
@@ -10823,6 +10830,8 @@ async function renderActivity() {
     state.historyObserver.observe($("historyLoadMoreWrap"));
   }
   $("askHistory").addEventListener("click", openHistoryChat);
+  const summary = $("supervisorActivity");
+  if (summary) mountSupervisorActivity(summary, fetchJson, state.supervisorActivity ||= {});
   await Promise.all([reload({ resetLimit: true }), loadStatus()]);
 }
 

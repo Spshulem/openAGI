@@ -351,6 +351,16 @@ export class RemoteFleetSupervisor {
     return state;
   }
 
+  activityEvidence(now = Date.now()) {
+    const { snapshot, freshness, enabled, organization } = this.state;
+    const unreachable = !this.questionsAuthoritative;
+    const questions = unreachable ? null : (this.state.questions ?? [])
+      .filter((question) => !mergeCardBlocked(this.terminalPrs, question));
+    return { snapshot, questions, enabled, organization,
+      freshness: freshness ? ageFreshness(freshness, { now, unreachable: unreachable ? "Fleet computer unreachable" : null }) : null,
+      terminalPrs: this.terminalPrs, remote: true, unreachable };
+  }
+
   getState() {
     const state = structuredClone(this.state);
     this.withoutMergedCards(state);

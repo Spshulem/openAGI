@@ -1966,6 +1966,23 @@ export class FleetSupervisor {
     } catch { /* listeners never break a mutation */ }
   }
 
+  activityEvidence(now = this.now()) {
+    // getState() can expire and wake questions and refresh model health.
+    // The activity report only reads evidence already in memory.
+    const store = this._store;
+    const snapshot = store?.snapshot ?? null;
+    const freshness = buildFreshness(store?.state?.sourceHealth, {
+      now, lastTickAt: snapshot?.at, scanIntervalMs: this.scanIntervalMs, enabled: Boolean(this.config.enabled)
+    });
+    const questions = store?.activityQuestions(now).filter((question) => {
+      if (this.awaitingReview.has(question.id) || isQuestionSnoozed(question, now)) return false;
+      const keys = question.threadKeys?.length ? question.threadKeys : (question.threadKey ? [question.threadKey] : []);
+      return !keys.length || keys.some((key) => !store.mutedUntil(key));
+    }) ?? null;
+    return { snapshot, freshness, questions, terminalPrs: store?.terminalPrs() ?? null,
+      organization: store?.organization() ?? null, enabled: this.config.enabled };
+  }
+
   getState() {
     const store = this.store;
     const now = this.now();

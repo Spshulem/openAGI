@@ -503,9 +503,13 @@ export class ToolRegistry {
     }
     const recordedCategory = allowedByCategory
       ?? (autoApproved && categoryId ? categoryId : null);
+    // A category label can also accompany the owner's assent. Keep actual
+    // automatic authorization separate from owner authorization in the receipt.
+    const approvalSource = isNonDestructiveOwnerBookkeeping || (directiveMatch && !conversationalCover)
+      ? "automatic" : "owner";
     const claim = this.pendingActions.recordOwnerApproved({
       toolName: tool.name, args, context, summary, reason: context.__reason ?? null,
-      dedupeKey: chatKey, approvedBy,
+      dedupeKey: chatKey, approvedBy, approvalSource,
       ...(recordedCategory ? { autoApproveCategory: recordedCategory } : {})
     });
     if (!claim) return { ok: false, error: "Could not record the owner's approval; nothing was run." };
