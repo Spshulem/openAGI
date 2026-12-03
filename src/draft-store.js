@@ -80,6 +80,7 @@ export class DraftStore {
       kind: normalizedKind,
       title: normalizedTitle,
       body: normalizedBody,
+      bodyRevision: 0,
       recipient: recipient ?? null,
       status: "pending",
       createdAt: nowIso(),
@@ -99,11 +100,20 @@ export class DraftStore {
   edit(id, patch = {}) {
     const d = this.items.get(id);
     if (!d || d.status !== "pending") return null;
-    // Keep what the agent originally wrote so the owner's edit can be measured.
+    const nextTitle = patch.title === undefined ? d.title : String(patch.title).trim() || d.title;
+    const nextBody = patch.body === undefined ? d.body : String(patch.body);
+    const nextRecipient = patch.recipient === undefined ? d.recipient : patch.recipient;
+    const titleChanged = nextTitle !== d.title;
+    const bodyChanged = nextBody !== d.body;
+    const recipientChanged = (nextRecipient ?? null) !== (d.recipient ?? null);
+    // Reviewers may save the displayed value unchanged. Preserve the edit
+    // history and avoid a write or event in that case.
+    if (!titleChanged && !bodyChanged && !recipientChanged) return d;
     if (d.originalBody === undefined) d.originalBody = d.body;
-    if (patch.title !== undefined) d.title = String(patch.title).trim() || d.title;
-    if (patch.body !== undefined) d.body = String(patch.body);
-    if (patch.recipient !== undefined) d.recipient = patch.recipient;
+    if (bodyChanged) d.bodyRevision += 1;
+    d.title = nextTitle;
+    d.body = nextBody;
+    d.recipient = nextRecipient;
     d.editedAt = nowIso();
     this.snapshot();
     this.runtime?.events?.emit?.("draft-updated", d);
@@ -157,6 +167,11 @@ export class DraftStore {
   _load() {
     const snap = readJsonFile(path.join(this.dir, "snapshot.json"), null);
     if (!snap) return;
-    for (const d of snap.items ?? []) this.items.set(d.id, d);
+    for (const d of snap.items ?? []) {
+      // Older drafts start a version counter at upgrade. This is a compare-
+      // and-save token, not a claim about their history before the upgrade.
+      d.bodyRevision ??= 0;
+      this.items.set(d.id, d);
+    }
   }
 }
