@@ -17,6 +17,7 @@ import test from "node:test";
 import { CodingApprovalStore } from "../src/coding/approvals.js";
 import { FailoverError, failoverCodingChat } from "../src/coding/failover.js";
 import { readWorktreeDiff } from "../src/coding/git-diff.js";
+import { runImport } from "../src/coding/importers/index.js";
 import { WriterLeaseManager } from "../src/coding/leases.js";
 import { PaseoStreamBridge } from "../src/coding/paseo-stream.js";
 import { CodingChatQueue } from "../src/coding/queue.js";
@@ -653,4 +654,161 @@ test("PR #428 round-3 regressions: failover park fail-closed for non-paseo, appr
   assert.ok(renamed, `expected destination path new.txt in ${JSON.stringify(diff.files)}`);
   assert.equal(renamed.oldPath, "old.txt");
   assert.equal(renamed.additions, 1);
+});
+
+test("PR #428 round-4 regressions: Paseo create config.provider+prompt payload, target host validation before park, DELETE resumes drain, failover successor survives re-import, and concurrent wait:true awaits active drain", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r4-"));
+  const dataDir = path.join(tmp, "data");
+  const store = new CodingStore({ dataDir });
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r4"), defaultTtlMs: 2000 });
+  const aprStore = new CodingApprovalStore({ dir: path.join(tmp, "apr-r4") });
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const workDir = path.join(tmp, "repo");
+  fs.mkdirSync(workDir, { recursive: true });
+  const proj = store.upsertProject({ name: "s3r4", repoSlug: "acme/s3r4", hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: workDir });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    title: "Failover Payload Test",
+    provider: "codex",
+    executionState: "linked_live",
+    executionBinding: { mode: "linked_live", runner: "paseo", hostNodeId: "local", externalRef: "local.ag_old" }
+  });
+  store.linkProvenance(chat.chatId, { sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_old", role: "primary_writer" });
+  await store.appendEvent(chat.chatId, { type: "message", role: "user", text: "Fix build error", sourceEventKey: "u1" });
+
+  // 1 & 2. Reject mismatched targetHostNodeId BEFORE parking predecessor, and pass config.provider + prompt on valid create
+  let parkedCount = 0;
+  let capturedCreateArgs = null;
+  const bridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "hub-local",
+    serverId: "local",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        interrupt: async () => { parkedCount += 1; },
+        create: async (args) => {
+          capturedCreateArgs = args;
+          return { id: "ag_new" };
+        }
+      }
+    })
+  });
+  await bridge.connect();
+  t.after(() => bridge.close());
+
+  await assert.rejects(
+    () => failoverCodingChat({
+      store,
+      leaseManager: leases,
+      chatId: chat.chatId,
+      targetRunner: "paseo",
+      targetProvider: "claude",
+      targetModel: "claude-opus-5",
+      targetHostNodeId: "remote-mac-99",
+      ...bridge.createFailoverCallbacks()
+    }),
+    (e) => e.code === "failover_target_host_mismatch" && e.status === 501
+  );
+  assert.equal(parkedCount, 0, "must reject unsupported targetHostNodeId BEFORE parking old writer");
+
+  const fo = await failoverCodingChat({
+    store,
+    leaseManager: leases,
+    chatId: chat.chatId,
+    targetRunner: "paseo",
+    targetProvider: "claude",
+    targetModel: "claude-opus-5",
+    ...bridge.createFailoverCallbacks()
+  });
+  assert.equal(parkedCount, 1);
+  assert.equal(fo.executionBinding.externalRef, "local.ag_new");
+  assert.equal(capturedCreateArgs.config?.provider, "claude/claude-opus-5");
+  assert.match(capturedCreateArgs.prompt ?? "", /Fix build error/);
+  assert.equal(capturedCreateArgs.cwd, workDir);
+  assert.equal(capturedCreateArgs.title, "Failover Payload Test");
+
+  // 4. Re-importing BOTH old and new Paseo agents preserves authoritative successor `local.ag_new`
+  const paseoHome = path.join(tmp, "paseo-r4");
+  fs.mkdirSync(path.join(paseoHome, "agents"), { recursive: true });
+  fs.writeFileSync(path.join(paseoHome, "agents", "01_new.json"), JSON.stringify({
+    id: "ag_new", title: "Failover Payload Test", provider: "claude", status: "idle", cwd: workDir
+  }), "utf8");
+  fs.writeFileSync(path.join(paseoHome, "agents", "02_old.json"), JSON.stringify({
+    id: "ag_old", title: "Failover Payload Test", provider: "codex", status: "idle", cwd: workDir
+  }), "utf8");
+  await runImport({ store, hostNodeId: "local", sources: ["paseo"], roots: { paseoHome } });
+  const afterReimport = store.getChat(chat.chatId);
+  assert.equal(afterReimport.executionBinding.externalRef, "local.ag_new", "retired predecessor must never overwrite failover successor");
+
+  // 3 & 5. DELETE held head resumes draining immediately, AND concurrent POST /reply wait:true awaits running drain
+  const dispatched = [];
+  let releaseFirst;
+  const firstStarted = new Promise((r) => { releaseFirst = r; });
+  let unblockFirst;
+  const firstGate = new Promise((r) => { unblockFirst = r; });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: {
+      paseo: {
+        sendTurn: async ({ requestId }) => {
+          dispatched.push(requestId);
+          if (requestId === "req_wait_1") {
+            releaseFirst();
+            await firstGate;
+          }
+          return { replyText: `done:${requestId}` };
+        }
+      }
+    }
+  });
+  const queue = new CodingChatQueue({ dir: path.join(tmp, "queue-r4"), writeRouter: router, holdMs: 60_000 });
+  t.after(() => queue.close());
+  const route = createCodingRoute({
+    store,
+    dataDir,
+    leaseManager: leases,
+    chatQueue: queue,
+    writeRouter: router,
+    approvalStore: aprStore
+  });
+
+  await route("POST", `/coding/api/chats/${chat.chatId}/queue`, new URL(`http://x/coding/api/chats/${chat.chatId}/queue`), async () => ({
+    requestId: "req_del_head", text: "Will delete", autoDrain: false
+  }));
+  await route("PATCH", `/coding/api/chats/${chat.chatId}/queue/req_del_head`, new URL(`http://x/coding/api/chats/${chat.chatId}/queue/req_del_head`), async () => ({
+    hold: true
+  }));
+  await route("POST", `/coding/api/chats/${chat.chatId}/queue`, new URL(`http://x/coding/api/chats/${chat.chatId}/queue`), async () => ({
+    requestId: "req_after_del", text: "Blocked behind held head", autoDrain: true
+  }));
+  assert.equal(dispatched.length, 0);
+  const delRes = await route("DELETE", `/coding/api/chats/${chat.chatId}/queue/req_del_head`, new URL(`http://x/coding/api/chats/${chat.chatId}/queue/req_del_head`), async () => ({}));
+  assert.equal(delRes.status, 200);
+  for (let i = 0; i < 30 && !dispatched.includes("req_after_del"); i++) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(dispatched.includes("req_after_del"), true, "deleting held head must immediately drain next item");
+
+  const reply1P = route("POST", `/coding/api/chats/${chat.chatId}/reply`, new URL(`http://x/coding/api/chats/${chat.chatId}/reply`), async () => ({
+    requestId: "req_wait_1", text: "First blocking turn", wait: true
+  }));
+  await firstStarted;
+  const reply2P = route("POST", `/coding/api/chats/${chat.chatId}/reply`, new URL(`http://x/coding/api/chats/${chat.chatId}/reply`), async () => ({
+    requestId: "req_wait_2", text: "Second sync turn", wait: true
+  }));
+  await new Promise((r) => setTimeout(r, 40));
+  unblockFirst();
+  const [res1, res2] = await Promise.all([reply1P, reply2P]);
+  assert.equal(res1.body.receipt.status, "completed");
+  assert.equal(res2.body.receipt.status, "completed", "second wait:true reply must wait for active drain to complete it");
 });

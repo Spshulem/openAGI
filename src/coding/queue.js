@@ -43,7 +43,7 @@ export class CodingChatQueue {
     this.holdMs = holdMs;
     this.onChange = onChange;
     this.queues = new Map();
-    this.draining = new Set();
+    this.draining = new Map();
     this.activeControllers = new Map();
     this.interrupting = new Map();
     this.holdTimers = new Map();
@@ -274,6 +274,7 @@ export class CodingChatQueue {
     item.heldUntil = null;
     item.revision += 1;
     item.updatedAt = new Date(this.now()).toISOString();
+    this._clearHoldTimer(chatId);
     this._save(chatId);
     this._emit(chatId);
     return { ...item };
@@ -322,88 +323,97 @@ export class CodingChatQueue {
     return { ...item };
   }
 
-  async drain(chatId) {
-    if (this.draining.has(chatId)) return;
-    this.draining.add(chatId);
-    try {
-      while (true) {
-        while (this.interrupting.has(chatId)) {
-          try { await this.interrupting.get(chatId); } catch { /* ignore */ }
-        }
-        const items = this._items(chatId);
-        // Release expired edit holds before checking head of queue.
-        for (const it of items) {
-          if (it.status === "editing" && it.heldUntil && Date.parse(it.heldUntil) <= this.now()) {
-            it.status = "queued";
-            it.heldBy = null;
-            it.heldUntil = null;
-            this._save(chatId);
+  drain(chatId) {
+    const existing = this.draining.get(chatId);
+    if (existing) return existing;
+    let settled = false;
+    let promise;
+    promise = (async () => {
+      try {
+        while (true) {
+          while (this.interrupting.has(chatId)) {
+            try { await this.interrupting.get(chatId); } catch { /* ignore */ }
           }
-        }
-        const next = items.find((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
-        if (!next) {
+          const items = this._items(chatId);
+          // Release expired edit holds before checking head of queue.
+          for (const it of items) {
+            if (it.status === "editing" && it.heldUntil && Date.parse(it.heldUntil) <= this.now()) {
+              it.status = "queued";
+              it.heldBy = null;
+              it.heldUntil = null;
+              this._save(chatId);
+            }
+          }
+          const next = items.find((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
+          if (!next) {
+            this._clearHoldTimer(chatId);
+            break;
+          }
+          // An active edit hold blocks the queue head so old text never dispatches.
+          // Schedule an automatic wake-up at heldUntil so abandoned edits auto-release.
+          if (next.status === "editing") {
+            this._scheduleHoldWakeup(chatId, next.heldUntil);
+            break;
+          }
           this._clearHoldTimer(chatId);
-          break;
-        }
-        // An active edit hold blocks the queue head so old text never dispatches.
-        // Schedule an automatic wake-up at heldUntil so abandoned edits auto-release.
-        if (next.status === "editing") {
-          this._scheduleHoldWakeup(chatId, next.heldUntil);
-          break;
-        }
-        this._clearHoldTimer(chatId);
 
-        next.status = "dispatching";
-        next.error = null;
-        next.revision += 1;
-        next.updatedAt = new Date(this.now()).toISOString();
-        this._save(chatId);
-        this._emit(chatId);
-
-        const controller = new AbortController();
-        this.activeControllers.set(chatId, controller);
-        try {
-          await this.writeRouter.sendTurn({
-            chatId,
-            requestId: next.requestId,
-            text: next.text,
-            senderDevice: next.senderDevice,
-            activeTurnBehavior: next.priority > 0 ? "interrupt" : "queue",
-            signal: controller.signal
-          });
-          next.status = "completed";
+          next.status = "dispatching";
+          next.error = null;
           next.revision += 1;
           next.updatedAt = new Date(this.now()).toISOString();
           this._save(chatId);
           this._emit(chatId);
-        } catch (err) {
-          if (controller.signal.aborted) {
-            next.status = "interrupted";
-            next.error = "Interrupted by newer Send Now message.";
-          } else if (err instanceof WriteRouteRefusedError && err.code === "host_offline") {
-            next.status = "waiting_for_host";
-            next.error = err.message;
+
+          const controller = new AbortController();
+          this.activeControllers.set(chatId, controller);
+          try {
+            await this.writeRouter.sendTurn({
+              chatId,
+              requestId: next.requestId,
+              text: next.text,
+              senderDevice: next.senderDevice,
+              activeTurnBehavior: next.priority > 0 ? "interrupt" : "queue",
+              signal: controller.signal
+            });
+            next.status = "completed";
             next.revision += 1;
             next.updatedAt = new Date(this.now()).toISOString();
             this._save(chatId);
             this._emit(chatId);
-            break;
-          } else {
-            next.status = "failed_recoverable";
-            next.error = err?.message ?? String(err);
-          }
-          next.revision += 1;
-          next.updatedAt = new Date(this.now()).toISOString();
-          this._save(chatId);
-          this._emit(chatId);
-        } finally {
-          if (this.activeControllers.get(chatId) === controller) {
-            this.activeControllers.delete(chatId);
+          } catch (err) {
+            if (controller.signal.aborted) {
+              next.status = "interrupted";
+              next.error = "Interrupted by newer Send Now message.";
+            } else if (err instanceof WriteRouteRefusedError && err.code === "host_offline") {
+              next.status = "waiting_for_host";
+              next.error = err.message;
+              next.revision += 1;
+              next.updatedAt = new Date(this.now()).toISOString();
+              this._save(chatId);
+              this._emit(chatId);
+              break;
+            } else {
+              next.status = "failed_recoverable";
+              next.error = err?.message ?? String(err);
+            }
+            next.revision += 1;
+            next.updatedAt = new Date(this.now()).toISOString();
+            this._save(chatId);
+            this._emit(chatId);
+          } finally {
+            if (this.activeControllers.get(chatId) === controller) {
+              this.activeControllers.delete(chatId);
+            }
           }
         }
+      } finally {
+        settled = true;
+        if (this.draining.get(chatId) === promise) {
+          this.draining.delete(chatId);
+        }
       }
-    } finally {
-      this.draining.delete(chatId);
-    }
+    })();
+    if (!settled) this.draining.set(chatId, promise);
+    return promise;
   }
 }

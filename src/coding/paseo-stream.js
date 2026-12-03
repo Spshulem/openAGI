@@ -214,7 +214,21 @@ export class PaseoStreamBridge {
   }
 
   createFailoverCallbacks() {
+    const assertTargetHostMatches = (targetRunner, hostNodeId) => {
+      if (targetRunner !== "paseo") return;
+      const targetHost = hostNodeId ?? this.hostNodeId ?? "local";
+      if (targetHost !== this.hostNodeId && targetHost !== "local") {
+        throw new FailoverError(
+          "failover_target_host_mismatch",
+          501,
+          `Paseo bridge for host '${this.hostNodeId}' cannot provision successor on host '${targetHost}'.`
+        );
+      }
+    };
     return {
+      validateTarget: async ({ targetRunner, hostNodeId }) => {
+        assertTargetHostMatches(targetRunner, hostNodeId);
+      },
       parkOldWriter: async ({ chat, oldBinding }) => {
         if (!oldBinding?.runner) return;
         if (oldBinding.runner !== "paseo") {
@@ -247,8 +261,9 @@ export class PaseoStreamBridge {
         }
         await this.client.agents.interrupt(agentId);
       },
-      createSuccessor: async ({ chat, targetRunner, targetProvider, targetModel, brief }) => {
+      createSuccessor: async ({ chat, targetRunner, targetProvider, targetModel, hostNodeId, brief }) => {
         if (targetRunner !== "paseo") return null;
+        assertTargetHostMatches(targetRunner, hostNodeId);
         if (!this.connected && this.defaultUrl) {
           await this.connect({ url: this.defaultUrl, password: this.defaultPassword });
         }
@@ -256,11 +271,12 @@ export class PaseoStreamBridge {
         const workspace = chat.workspaceId
           ? this.store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId)
           : null;
+        const providerSpec = targetModel ? `${targetProvider}/${targetModel}` : targetProvider;
         const created = await this.client.agents.create({
-          provider: targetModel ? `${targetProvider}/${targetModel}` : targetProvider,
-          title: chat.title,
+          config: { provider: providerSpec },
           cwd: workspace?.cwd ?? undefined,
-          initialPrompt: brief ? `Continuing prior context:\n${brief}` : undefined
+          title: chat.title,
+          prompt: brief ? `Continuing prior context:\n${brief}` : undefined
         });
         const newId = created?.id ?? created?.agentId ?? null;
         if (!newId) return null;

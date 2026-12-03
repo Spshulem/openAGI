@@ -6,6 +6,7 @@
 import crypto from "node:crypto";
 import { nowIso } from "../utils.js";
 import { redactCodingText } from "./redact.js";
+import { provenanceKey } from "./store.js";
 
 export class FailoverError extends Error {
   constructor(code, status, message, extra = {}) {
@@ -35,6 +36,7 @@ export async function failoverCodingChat({
   targetModel = null,
   targetHostNodeId = null,
   reason = "provider_usage_limit",
+  validateTarget = null,
   parkOldWriter = null,
   createSuccessor = null
 } = {}) {
@@ -61,6 +63,11 @@ export async function failoverCodingChat({
   });
 
   try {
+    // 0. Validate target host/runner BEFORE parking the active writer!
+    if (typeof validateTarget === "function") {
+      await validateTarget({ chat, oldBinding, targetRunner, targetProvider, targetModel, hostNodeId });
+    }
+
     // 1. Park/stop the old writer cleanly so two writers can NEVER run at once.
     await parkOldWriter({ chat, oldBinding });
 
@@ -108,13 +115,26 @@ export async function failoverCodingChat({
       externalRef: successorRef
     };
 
+    const priorRetired = Array.isArray(chat.metadata?.failoverRetiredRefs) ? chat.metadata.failoverRetiredRefs : [];
+    const oldProvKey = oldBinding?.runner && oldBinding?.externalRef
+      ? provenanceKey(oldBinding.runner, oldBinding.hostNodeId ?? chat.hostNodeId ?? "local", oldBinding.externalRef)
+      : null;
+    const retiredRefs = oldProvKey && !priorRetired.includes(oldProvKey)
+      ? [...priorRetired, oldProvKey]
+      : priorRetired;
+
     const updated = store.updateChat(chatId, {
       executionState: successorMode,
       historyOnlyReason: null,
       executionBinding: nextBinding,
       provider: targetProvider,
       model: targetModel ?? chat.model,
-      hostNodeId
+      hostNodeId,
+      metadata: {
+        ...(chat.metadata ?? {}),
+        failoverSuccessorRef: successorRef,
+        failoverRetiredRefs: retiredRefs
+      }
     });
 
     if (successorRef) {

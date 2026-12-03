@@ -269,7 +269,9 @@ export function createCodingRoute({
             }
             if (method === "DELETE") {
               const body = (await readBody?.()) ?? {};
-              return ok({ item: chatQueue.remove(chatId, requestId, { expectedRevision: body.expectedRevision ?? null }) });
+              const removed = chatQueue.remove(chatId, requestId, { expectedRevision: body.expectedRevision ?? null });
+              if (body.autoDrain !== false) chatQueue.drain(chatId).catch(() => {});
+              return ok({ item: removed });
             }
             return fail(405, "Use PATCH or DELETE.");
           }
