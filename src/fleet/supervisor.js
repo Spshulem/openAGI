@@ -19,7 +19,7 @@ import { resolveDataDir } from "../data-dir.js";
 import { readNodeConfig } from "../cli-client.js";
 import { readOrCreateIdentity } from "../node-registry.js";
 import { appendSharedThreadMessages } from "../shared-conversations.js";
-import { isSelfThread, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parsePrRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey } from "./contracts.js";
+import { isSelfThread, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parsePrRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
 import { diagnoseAgentBlocker, estimateExpectedCheckIn } from "./watchdog.js";
 import { createExecutor, isPresenceBlock } from "./executor.js";
@@ -33,7 +33,7 @@ import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
 import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } from "./suggestions.js";
 import { localDay } from "./diagnose.js";
-import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, needsOwnerDecision } from "./cards.js";
+import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, needsOwnerDecision, noticeHoldScope } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { throttleFor } from "./github-throttle.js";
@@ -455,6 +455,31 @@ function formatReset(iso) {
   const at = Date.parse(iso ?? "");
   if (!Number.isFinite(at)) return "soon";
   return new Date(at).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+// meta.deliveryUncertain: "false" only when every member chat's failure
+// streak delivered nothing (its ledger streak is safe: the Supervisor
+// resumes it itself) and the question's own text does not say otherwise;
+// else "true". cards.isSupervisorFollowThrough reads it.
+// What a delivery says about whether it may have landed, for the nudge
+// ledger: the structured flag and its whole detail (kept apart from the
+// detail the ledger shortens and filters, so nothing else changes).
+export function certaintyOf(delivery) {
+  if (!delivery || delivery.status === "sent") return {};
+  return {
+    ...(delivery.unconfirmed === true ? { unconfirmed: true } : {}),
+    ...(typeof delivery.detail === "string" && delivery.detail ? { certaintyDetail: delivery.detail.slice(0, 2000) } : {})
+  };
+}
+
+export function withDeliveryCertainty(question, store) {
+  const keys = question.threadKeys ?? (question.threadKey ? [question.threadKey] : []);
+  const streaks = keys.map((key) => store.ledgerFor(key)?.undelivered ?? null);
+  // Only a streak the Supervisor will resume itself (every failure
+  // delivered nothing) is not the owner's; anything else may have landed.
+  const uncertain = streaks.some((streak) => !streak || streak.safe !== true || streak.uncertain === true)
+    || UNCERTAIN_DELIVERY_RE.test([question.title, question.body].filter(Boolean).join(" "));
+  return { ...question, meta: { ...(question.meta ?? {}), deliveryUncertain: uncertain ? "true" : "false" } };
 }
 
 export function groupQuestions(asks, byKey) {
@@ -1467,7 +1492,7 @@ export class FleetSupervisor {
           sent = delivery?.status === "sent";
           if (sent) this.store.recordThreadContextRequest(thread.key, started);
           if (!sent) reason = clampText(delivery?.detail ?? delivery?.status ?? "not delivered", 120);
-          this.store.recordNudge(thread.key, { playbook: "context-request", route: delivery?.route ?? route, status: sent ? "context-request" : (delivery?.status ?? "failed") });
+          this.store.recordNudge(thread.key, { playbook: "context-request", route: delivery?.route ?? route, status: sent ? "context-request" : (delivery?.status ?? "failed") , ...certaintyOf(delivery) });
         } catch (error) {
           reason = clampText(redactSecrets(error?.message ?? "delivery failed"), 120);
         }
@@ -2058,6 +2083,35 @@ export class FleetSupervisor {
       },
       onCardError: (question, error) => degrade("card", error, question?.id)
     }), { cards: [] });
+    // One answer per question to "does this wait on the owner": its card's.
+    // A card knows what the question alone does not (held while its agent
+    // supplies context; a delivery recovery), so the question's own flag
+    // and every count follow it: Mac, iPhone and the snapshot all agree.
+    part("needs-you", () => {
+      const byQuestion = new Map((deck?.cards ?? []).filter((card) => card?.questionId).map((card) => [card.questionId, card.needsYou !== false]));
+      baseState.questions = baseState.questions.map((question) => (byQuestion.has(question.id) && (question.needsYou !== false) !== byQuestion.get(question.id)
+        ? { ...question, needsYou: byQuestion.get(question.id) }
+        : question));
+      if (baseState.snapshot?.counts) {
+        baseState.snapshot = { ...baseState.snapshot, counts: { ...baseState.snapshot.counts, needsYou: baseState.questions.filter((question) => question.needsYou !== false).length } };
+      }
+      // The outreach copy (which the Mac attention pill counts) says the same:
+      // a decision only while it waits on the owner here and is announced as
+      // one (classifyAsk). A merge ask whose CI went red stops counting, and
+      // counts again once green. Only an open copy whose flag differs is touched.
+      const outreach = this.runtime?.outreach;
+      if (typeof outreach?.update === "function" && typeof outreach?.get === "function") {
+        for (const question of baseState.questions) {
+          if (!question.outreachId) continue;
+          const item = outreach.get(question.outreachId);
+          if (!item || (item.status !== "unseen" && item.status !== "seen")) continue;
+          const want = question.needsYou !== false && classifyAsk(question) === "decision";
+          if (Boolean(item.needsDecision) !== want) {
+            try { outreach.update(question.outreachId, { needsDecision: want }); } catch { /* best-effort */ }
+          }
+        }
+      }
+    }, null);
     // How current each source is; a merge card whose PR evidence is not
     // live says when it was last verified instead of "ready" (freshness.js).
     try { this.loadLastPrReads(); } catch { /* an unknown read time reads "not rechecked" */ }
@@ -2506,6 +2560,11 @@ export class FleetSupervisor {
         question.contextSnapshot?.lastAgentAt ?? question.lastAskedAt ?? question.createdAt ?? this.now()
       );
     }
+    // A notice that waits on no one: the next one in its scope (this chat's
+    // next finished turn, the next send-failure report) does not come back
+    // for a day. Decisions are never held (see the scan).
+    const holdScope = noticeHoldScope(question);
+    if (holdScope && !needsOwnerDecision(question)) this.store.holdNotices(holdScope);
     this.applyOverride(question, "dismiss");
     this.resolveOutreach(question, "dismiss", "dismissed");
     const dismissed = this.store.dismissQuestion(id);
@@ -2698,7 +2757,7 @@ export class FleetSupervisor {
       // A send that fell back to a background route says nothing about the app.
       if ((delivery.route ?? route) === "computer-use") this.noteUiResult(thread, delivery);
       if (uiKey) typedInto.set(uiKey, delivery.status === "sent");
-      this.store.recordNudge(thread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status });
+      this.store.recordNudge(thread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status , ...certaintyOf(delivery) });
       if (delivery.status === "sent") {
         sent += 1;
         this.store.markQuestionDelivered(question.id, key);
@@ -2786,7 +2845,7 @@ export class FleetSupervisor {
       tries += 1;
       const delivery = await this.executor.deliver({ thread, message: pending.message, route, playbook: "owner-answer", ...(pending.typedOnly ? { typedOnly: true } : {}) });
       if ((delivery.route ?? route) === "computer-use") this.noteUiResult(thread, delivery);
-      this.store.recordNudge(thread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status, detail: delivery.detail ?? null });
+      this.store.recordNudge(thread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status, detail: delivery.detail ?? null, ...certaintyOf(delivery) });
       if (route === "computer-use" && UI_STALLED.test(String(delivery.detail ?? ""))) contacted.uiStalled = true;
       if (delivery.status !== "sent") continue;
       contacted.sent += 1;
@@ -3138,7 +3197,7 @@ export class FleetSupervisor {
         if (!route || (deferUi && route === "computer-use")) continue;
         const delivery = await this.executor.deliver({ thread, message: renderTemplate(body, { app: UI_APPS[app]?.name ?? app }), route, playbook: "app-restarted" });
         if ((delivery.route ?? route) === "computer-use") this.noteUiResult(thread, delivery);
-        this.store.recordNudge(thread.key, { playbook: "app-restarted", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status });
+        this.store.recordNudge(thread.key, { playbook: "app-restarted", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status , ...certaintyOf(delivery) });
         if (delivery.status !== "sent") continue;
         done.add(key);
         out.sent += 1;
@@ -3466,7 +3525,7 @@ export class FleetSupervisor {
       if ((delivery.route ?? route) === "computer-use") this.noteUiResult(thread, delivery);
       if (delivery.done) settling.push(delivery.done.then((reached) => (reached ? null : thread.key)));
       // Starts the cooldown but does not spend the no-progress nudge budget.
-      this.store.recordNudge(thread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status });
+      this.store.recordNudge(thread.key, { playbook: "owner-answer", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status , ...certaintyOf(delivery) });
     }
     const waits = typingWaits(thread, route, deliveryState, delivery) || (risky && !route && typesLater(thread, deliveryState));
     if (thread && delivery.status !== "sent" && waits) {
@@ -4004,7 +4063,7 @@ export class FleetSupervisor {
       return enqueueBusyPaseo();
     }
     if ((delivery.route ?? route) === "computer-use") this.noteUiResult(thread, delivery);
-    this.store.recordNudge(thread.key, { playbook: "owner-message", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status });
+    this.store.recordNudge(thread.key, { playbook: "owner-message", route: delivery.route ?? route, status: delivery.status === "sent" ? "owner-answer" : delivery.status , ...certaintyOf(delivery) });
     let followThroughWatch = null;
     if (delivery.status === "sent") {
       this.store.markCompletionReviewed(thread.key, this.now());
@@ -6897,7 +6956,7 @@ export class FleetSupervisor {
     // by a background route instead.
     // The policy's hash and facts, so the next decision can tell a repeat.
     const said = { sentAt, messageHash: action.messageHash ?? null, factsKey: action.factsKey ?? null, facts: action.facts ?? null };
-    const recorded = this.store.recordNudge(action.threadKey, { at, playbook: action.playbook, route: delivery.route ?? action.route, status, detail: delivery.detail ?? null, threadActivityAt, ...said }, action.progressMark);
+    const recorded = this.store.recordNudge(action.threadKey, { at, playbook: action.playbook, route: delivery.route ?? action.route, status, detail: delivery.detail ?? null, threadActivityAt, ...certaintyOf(delivery), ...said }, action.progressMark);
     // A repeat-capped message (goal continuation, precedent) counts every
     // send that reached Paseo, confirmed or not: an unconfirmed one may
     // still have arrived, so it is never a free retry.
@@ -7001,6 +7060,13 @@ export class FleetSupervisor {
     const run = this.deps.run ?? runCommand;
     const d = this.deps;
     if (!this.forceMode) await this.selfFixHub.sync().catch(() => {});
+    // Sends that keep failing and delivered nothing: the Supervisor resumes
+    // them itself after a backoff instead of waiting on the owner.
+    try {
+      for (const key of this.store.retryUndelivered(started)) {
+        this.store.recordAction({ kind: "nudge", playbook: "delivery-retry", threadKey: key, status: "done", reason: "sends failed without delivering; the Supervisor resumes them after a backoff" });
+      }
+    } catch { /* best-effort */ }
     const config = { ...this.config, mode, selfSessionIds: [...this.config.selfSessionIds, ...this.store.selfSessions()] };
     const sourceErrors = {};
     const previous = this.store.snapshot;
@@ -8441,7 +8507,11 @@ export class FleetSupervisor {
         if (deferred.has(key) && !decidedKeys.has(key)) carried.set(key, { threadKey: key, action: "ask-user", playbook: null, carried: true, question: { kind, options: GROUPED_KINDS[kind].options } });
       }
     }
-    for (const fields of groupQuestions([...asks, ...carried.values()], byKey)) {
+    for (const grouped of groupQuestions([...asks, ...carried.values()], byKey)) {
+      // A send failure says whether any member's send may have landed, from
+      // each chat's own ledger: the question's prose is shortened when it is
+      // stored, and a member's reason can fall outside it.
+      const fields = grouped.kind === "deliver" ? withDeliveryCertainty(grouped, store) : grouped;
       // Rebuilt without a failed source's threads, a group would drop them,
       // or shrink to one thread and ask it twice; the open group stays as it
       // is until that source reads again.
@@ -8458,6 +8528,21 @@ export class FleetSupervisor {
       const itemPr = items.find((item) => (askPrRef && item?.pr?.ref === askPrRef) || (!askPrRef && fields.threadKey && item?.thread?.key === fields.threadKey))?.pr ?? null;
       const lastThreadPr = fields.threadKey ? this.lastPrs.get(fields.threadKey) : null;
       const askPr = (askPrRef ? prs.get(askPrRef) : null) ?? (matchesAskPr(itemPr) ? itemPr : null) ?? (matchesAskPr(lastThreadPr) ? lastThreadPr : null) ?? null;
+      // The owner dismissed this kind of notice here: a new one stays quiet
+      // (no card, no push) while the hold lasts. An open one carries on, and
+      // anything that waits on the owner always gets through.
+      const holdScope = noticeHoldScope(fields);
+      if (holdScope && store.noticeHeld(holdScope) && !needsOwnerDecision(fields)
+        && !store.openQuestions().some((q) => q.dedupeKey === fields.dedupeKey)) {
+        // Seen, as if dismissed: this turn's notice does not surface later
+        // either, once the hold ends.
+        const turnPrefix = `${fields.kind}:${fields.threadKey}:`;
+        const turnAt = String(fields.dedupeKey ?? "").startsWith(turnPrefix) ? String(fields.dedupeKey).slice(turnPrefix.length) : "";
+        if (fields.threadKey && Number.isFinite(Date.parse(turnAt))) store.markCompletionReviewed(fields.threadKey, turnAt);
+        store.recordAction({ kind: "review", playbook: "notice-hold", threadKey: fields.threadKey ?? null, status: "done", reason: `held: ${clampText(fields.title ?? fields.kind, 100)} (the owner dismissed this kind of notice)` });
+        asked.add(fields.dedupeKey);
+        continue;
+      }
       const contextSnapshot = buildQuestionContextSnapshot(askThread, askPr);
       const question = store.upsertQuestion({ ...fields, askedHead: askPr?.headOid ?? (fields.prRef ? prs.get(fields.prRef)?.headOid ?? null : null), contextSnapshot });
       asked.add(question.dedupeKey);

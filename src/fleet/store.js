@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { appendJsonLine, ensureDir, readJsonFile, writeJsonAtomic, writeTextAtomic } from "../file-utils.js";
 import { REMEDIES, suggestionPlan } from "./remedies.js";
-import { DEFAULTS, MODES, clampTail, clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
+import { DEFAULTS, DELIVERED_NOTHING_RE, MODES, UNCERTAIN_DELIVERY_RE, UNDELIVERED_RETRY_MS, clampTail, clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
 import { feedbackPatch, fixRevision, normalizeFeedback, normalizeFixRequest } from "./feedback.js";
 import { ACTION_LOG_MAX, DAY_MS, foldActions } from "./diagnose.js";
 import { defaultPreferences, normalizePreferences } from "./preferences.js";
@@ -113,6 +113,7 @@ function emptyState() {
     providerFailovers: {},
     failoverIntents: {},
     failoverHoldRounds: {},
+    noticeHolds: {},
     continuationBudgets: {},
     contextRequestLog: {},
     terminalPrs: {},
@@ -246,6 +247,18 @@ const ORG_THEMES_MAX = 24;
 const ORG_ASSIGNMENTS_MAX = 400;
 const ORG_ALIASES_MAX = 120;
 const ORG_REVIEWED_MAX = 500;
+// A dismissed notice quiets its scope for a day (holdNotices).
+export const NOTICE_HOLD_MS = DAY_MS;
+const NOTICE_HOLDS_MAX = 300;
+
+function normalizeNoticeHolds(raw) {
+  const out = {};
+  if (!isObject(raw)) return out;
+  for (const [key, stamp] of Object.entries(raw).slice(-NOTICE_HOLDS_MAX)) {
+    if (key && typeof stamp === "string" && Number.isFinite(Date.parse(stamp))) out[key] = stamp;
+  }
+  return out;
+}
 
 function slugifyOrgName(raw) {
   return String(raw ?? "")
@@ -532,7 +545,31 @@ export class FleetStore {
     const ledger = this.state.ledger[key];
     if (!ledger?.undelivered) return;
     ledger.undelivered.ackedAt = iso(this.now());
+    // The owner's own acknowledgment: it stands for the streak, whatever an
+    // automatic retry had recorded before (recordNudge keeps an owner ack).
+    delete ledger.undelivered.retriedBy;
     this._save();
+  }
+
+  // The Supervisor's own retry of a failure streak that delivered nothing
+  // (busy, closed, unreachable): once its last failed send is
+  // UNDELIVERED_RETRY_MS old, it is acknowledged as the owner's "done"
+  // would be, so sends resume without an owner answer. A streak that may
+  // have landed (UNCERTAIN_DELIVERY_RE) waits for the owner. Returns the
+  // retried thread keys.
+  retryUndelivered(now = this.now()) {
+    const retried = [];
+    for (const [key, ledger] of Object.entries(this.state.ledger ?? {})) {
+      const streak = ledger?.undelivered;
+      if (!streak?.count || streak.ackedAt || streak.safe !== true || streak.uncertain === true) continue;
+      const lastAt = Date.parse(streak.lastAt ?? "");
+      if (!Number.isFinite(lastAt) || now - lastAt < UNDELIVERED_RETRY_MS) continue;
+      streak.ackedAt = iso(now);
+      streak.retriedBy = "supervisor";
+      retried.push(key);
+    }
+    if (retried.length) this._save();
+    return retried;
   }
 
   recordNudge(key, entry = {}, progressMark) {
@@ -564,7 +601,32 @@ export class FleetStore {
       const workedSince = toMs(entry.threadActivityAt, null);
       const ended = ledger.undelivered && workedSince !== null && workedSince > toMs(ledger.undelivered.lastAt, 0);
       const prev = ended ? null : (ledger.undelivered ?? null);
-      ledger.undelivered = { count: (prev?.count ?? 0) + 1, since: prev?.since ?? at, lastAt: at, reason: clampText(detail, 160) || status, ackedAt: prev?.ackedAt ?? null };
+      const reason = clampText(detail, 160) || status;
+      // Whether this send may have landed, judged on the whole outcome (the
+      // structured flag, and the full detail before it is shortened: a long
+      // error can push "unconfirmed: may have been sent" past the cut). It
+      // sticks for the streak: one send that may have landed is enough.
+      const fullDetail = String(entry.certaintyDetail ?? "") || detail;
+      // Safe only when this failure says, in a known form, that nothing left
+      // (DELIVERED_NOTHING_RE) and nothing marks it as possibly delivered.
+      // A failure with no word on what happened, or one in words no rule
+      // knows, may have landed.
+      const uncertain = entry.unconfirmed === true || UNCERTAIN_DELIVERY_RE.test(detail) || UNCERTAIN_DELIVERY_RE.test(fullDetail);
+      const nothingSent = !uncertain && DELIVERED_NOTHING_RE.test(fullDetail);
+      // The Supervisor's own retry (retryUndelivered) acknowledged a streak
+      // that had delivered nothing. If a retry now may have landed, that
+      // acknowledgment does not cover it: only the owner resumes it, so
+      // the owner is asked again. An owner's acknowledgment stands.
+      const keepAck = prev?.ackedAt && !(prev.retriedBy === "supervisor" && !nothingSent);
+      ledger.undelivered = {
+        count: (prev?.count ?? 0) + 1, since: prev?.since ?? at, lastAt: at, reason,
+        ackedAt: keepAck ? prev.ackedAt : null,
+        ...(keepAck && prev.retriedBy ? { retriedBy: prev.retriedBy } : {}),
+        ...(uncertain || prev?.uncertain === true ? { uncertain: true } : {}),
+        // Every failure of the streak delivered nothing: the Supervisor may
+        // resume it itself. One that may have landed ends that for the streak.
+        ...(nothingSent && (!prev || prev.safe === true) ? { safe: true } : {})
+      };
     } else if (REACHED_STATUSES.has(status)) {
       ledger.undelivered = null;
     }
@@ -1797,6 +1859,7 @@ export class FleetStore {
       providerFailovers: isObject(raw.providerFailovers) ? raw.providerFailovers : {},
       failoverIntents: isObject(raw.failoverIntents) ? raw.failoverIntents : {},
       failoverHoldRounds: isObject(raw.failoverHoldRounds) ? raw.failoverHoldRounds : {},
+      noticeHolds: normalizeNoticeHolds(raw.noticeHolds),
       continuationBudgets: isObject(raw.continuationBudgets) ? raw.continuationBudgets : {},
       contextRequestLog: isObject(raw.contextRequestLog) ? raw.contextRequestLog : {},
       terminalPrs: isObject(raw.terminalPrs) ? pruneTerminalPrs({ ...raw.terminalPrs }, this.now()) : {},
@@ -2433,6 +2496,29 @@ export class FleetStore {
   // being suppressed as the answered one.
   failoverHoldRound(oldKey) {
     return Number(this.state.failoverHoldRounds?.[String(oldKey ?? "")]) || 0;
+  }
+
+  // The owner dismissed a notice that waits on no one (a finished notice,
+  // a send-failure report, a transient session error): later notices in the
+  // same scope (noticeHoldScope) stay out of Needs You for NOTICE_HOLD_MS.
+  // Only notices: the scan asks needsOwnerDecision first, so a decision in
+  // that scope (an owner blocker, a sign-in) is never held.
+  holdNotices(scope, at = this.now()) {
+    const key = String(scope ?? "").trim().slice(0, 300);
+    if (!key) return null;
+    this.state.noticeHolds ??= {};
+    delete this.state.noticeHolds[key];
+    this.state.noticeHolds[key] = iso(toMs(at, this.now()));
+    const keys = Object.keys(this.state.noticeHolds);
+    if (keys.length > NOTICE_HOLDS_MAX) delete this.state.noticeHolds[keys[0]];
+    this._save();
+    return this.state.noticeHolds[key];
+  }
+
+  noticeHeld(scope, now = this.now()) {
+    const stamp = this.state.noticeHolds?.[String(scope ?? "").trim()];
+    const at = stamp ? toMs(stamp, 0) : 0;
+    return at > 0 && now - at < NOTICE_HOLD_MS;
   }
 
   bumpFailoverHoldRound(oldKey) {
