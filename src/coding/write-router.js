@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred } from "../fleet/contracts.js";
 import { LeaseConflictError } from "./leases.js";
+import { StreamingSecretRedactor, stripSecretFields } from "./redact.js";
 
 export class WriteRouteRefusedError extends Error {
   constructor(code, message, { status = 409, retryable = false, detail = null } = {}) {
@@ -194,6 +195,52 @@ export class CodingWriteRouter {
         sourceEventKey: `openagi:${chatId}:${requestId}:user`
       }, { dedupe: true });
 
+      if (turnController.signal.aborted) {
+        const err = new Error("Turn cancelled before runner dispatch.");
+        err.code = "turn_cancelled";
+        throw err;
+      }
+
+      const deltaRedactor = new StreamingSecretRedactor();
+      let lastDeltaShape = "string";
+      const emitSafeDelta = (rawDelta) => {
+        if (typeof rawDelta === "string") {
+          lastDeltaShape = "string";
+          const safe = deltaRedactor.push(rawDelta);
+          if (safe) this.onEvent("coding-event", { chatId, requestId, delta: safe });
+          return;
+        }
+        if (rawDelta && typeof rawDelta === "object") {
+          if (typeof rawDelta.delta === "string") {
+            lastDeltaShape = "delta_obj";
+            const safe = deltaRedactor.push(rawDelta.delta);
+            if (safe) {
+              const sanitized = stripSecretFields(rawDelta).value;
+              this.onEvent("coding-event", {
+                chatId,
+                requestId,
+                delta: {
+                  ...sanitized,
+                  delta: safe,
+                  ...(typeof rawDelta.text === "string" ? { text: deltaRedactor.text() } : {})
+                }
+              });
+            }
+            return;
+          }
+          if (typeof rawDelta.text === "string") {
+            lastDeltaShape = "text_obj";
+            const safe = deltaRedactor.push(rawDelta.text);
+            if (safe) {
+              const sanitized = stripSecretFields(rawDelta).value;
+              this.onEvent("coding-event", { chatId, requestId, delta: { ...sanitized, text: safe } });
+            }
+            return;
+          }
+          this.onEvent("coding-event", { chatId, requestId, delta: stripSecretFields(rawDelta).value });
+        }
+      };
+
       const result = await runner.sendTurn({
         chat,
         workspace,
@@ -206,12 +253,20 @@ export class CodingWriteRouter {
         onDelta: (delta) => {
           if (leaseLostError) throw leaseLostError;
           this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
-          this.onEvent("coding-event", { chatId, requestId, delta });
+          emitSafeDelta(delta);
         }
       });
 
       if (leaseLostError) throw leaseLostError;
       this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
+
+      const flushedDelta = deltaRedactor.flush();
+      if (flushedDelta.delta) {
+        const finalPayload = lastDeltaShape === "delta_obj"
+          ? { delta: flushedDelta.delta, text: flushedDelta.text }
+          : (lastDeltaShape === "text_obj" ? { text: flushedDelta.delta } : flushedDelta.delta);
+        this.onEvent("coding-event", { chatId, requestId, delta: finalPayload });
+      }
 
       if (result?.replyText) {
         await this.store.appendEvent(chatId, {

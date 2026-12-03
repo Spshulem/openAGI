@@ -134,14 +134,16 @@ export class CodingApprovalStore {
           detail: "No live downstream provider handler is attached for this approval (provider must reconnect and re-emit)."
         };
       }
-      await handler({ approvalId, decision, answer, decidedBy });
+      const handlerRes = await handler({ approvalId, decision, answer, decidedBy });
       this.handlers.delete(approvalId);
       const safeAnswer = answer == null
         ? null
         : (typeof answer === "string"
             ? redactCodingText(answer).text
             : stripSecretFields(answer).value);
-      card.status = decision === "deny" ? "denied" : "approved";
+      const isDenied = handlerRes?.behavior === "deny"
+        || /^(?:deny|denied|decline|declined|reject|rejected|cancel|cancelled|no)$/i.test(String(decision ?? "").trim());
+      card.status = isDenied ? "denied" : "approved";
       card.decision = decision;
       card.answer = safeAnswer;
       card.decidedBy = decidedBy;

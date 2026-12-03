@@ -1622,3 +1622,143 @@ test("PR #428 round-10 regressions: redacted persisted approval answers, unsuppo
   const brief = buildRedactedHandoffBrief(store, chat.chatId);
   assert.match(brief, /USER: Fix the billing webhook retry loop/, "handoff brief must page backward past 45 tool_call events");
 });
+
+test("PR #428 round-11 regressions: WriteRouter redacts runner onDelta, approval status normalizes Deny & denial action IDs, and pre-dispatch cancellation skips runner", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r11-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "Round11", rootPath: tmp, hostNodeId: "local" });
+  const wks = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: wks.workspaceId,
+    hostNodeId: "local",
+    title: "Round 11 Chat",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_r11", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_r11", role: "primary_writer" }],
+    provider: "codex"
+  });
+
+  // 1. WriteRouter redacts streamed runner onDelta chunks (including split keys) and flushes at turn end
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases") });
+  const emittedDeltas = [];
+  const deltaRouter = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    onEvent: (ev, data) => { if (ev === "coding-event") emittedDeltas.push(data.delta); },
+    runners: {
+      paseo: {
+        sendTurn: async ({ onDelta }) => {
+          onDelta("token:sk-AAAAAAAAAA");
+          onDelta("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB done");
+          return { replyText: "finished" };
+        }
+      }
+    }
+  });
+  await deltaRouter.sendTurn({ chatId: chat.chatId, requestId: "req_delta_red", text: "Stream key" });
+  const joined = emittedDeltas.join("");
+  assert.ok(!joined.includes("sk-AAAAAAAAAA"), `streamed deltas must redact split secret, got: ${joined}`);
+  assert.match(joined, /\[REDACTED:/);
+  assert.ok(joined.includes("done"), "trailing text after secret must flush cleanly");
+
+  // 2. Approval status normalizes "Deny" and provider-specific denial action IDs as "denied"
+  const aprStore = new CodingApprovalStore({ dir: path.join(tmp, "aprs-r11") });
+  const bridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: { respondToPermissionAndWait: async () => {} }
+    })
+  });
+  await bridge.connect();
+  t.after(() => bridge.close());
+
+  const p1 = await bridge.handleStreamFrame({
+    type: "permission_request",
+    agentId: "ag_r11",
+    permission: {
+      id: "perm_cap_deny",
+      kind: "tool",
+      title: "Delete table",
+      actions: [
+        { id: "act_yes", label: "Allow", behavior: "allow" },
+        { id: "act_nope", label: "Reject Forever", behavior: "deny" }
+      ]
+    }
+  });
+  const rCapDeny = await aprStore.resolve(p1.approvalId, { decision: "Deny", decidedBy: "mac" });
+  assert.equal(rCapDeny.card.status, "denied", "capitalized Deny must record status: denied");
+
+  const p2 = await bridge.handleStreamFrame({
+    type: "permission_request",
+    agentId: "ag_r11",
+    permission: {
+      id: "perm_custom_deny",
+      kind: "tool",
+      title: "Drop DB",
+      actions: [
+        { id: "act_yes", label: "Allow", behavior: "allow" },
+        { id: "act_nope", label: "Reject Forever", behavior: "deny" }
+      ]
+    }
+  });
+  const rActDeny = await aprStore.resolve(p2.approvalId, { decision: "act_nope", decidedBy: "iphone" });
+  assert.equal(rActDeny.card.status, "denied", "provider-specific denial action ID must record status: denied");
+
+  // 3. Cancellation arriving while awaiting store.appendEvent() skips invoking runner.sendTurn
+  const trace = [];
+  let releaseAppend;
+  const appendPaused = new Promise((r) => { releaseAppend = r; });
+  const origAppend = store.appendEvent.bind(store);
+  let pausedOnce = false;
+  store.appendEvent = async (...args) => {
+    if (!pausedOnce && args[1]?.text === "Original slow append") {
+      pausedOnce = true;
+      await appendPaused;
+    }
+    return origAppend(...args);
+  };
+  const cancelRouter = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: {
+      paseo: {
+        sendTurn: async ({ text }) => {
+          trace.push(`send:${text}`);
+          return { replyText: `ok:${text}` };
+        },
+        interruptTurn: async () => {
+          trace.push("interrupt");
+        }
+      }
+    }
+  });
+  const cancelQueue = new CodingChatQueue({ dir: path.join(tmp, "q-cancel"), writeRouter: cancelRouter });
+  t.after(() => {
+    store.appendEvent = origAppend;
+    cancelQueue.close();
+  });
+  cancelQueue.enqueue(chat.chatId, { requestId: "req_orig_c", text: "Original slow append" });
+  const drainP = cancelQueue.drain(chat.chatId);
+  await new Promise((r) => setTimeout(r, 15));
+  cancelQueue.enqueue(chat.chatId, { requestId: "req_urgent_c", text: "Urgent now", sendNow: true });
+  await cancelQueue.sendNow(chat.chatId, "req_urgent_c");
+  releaseAppend();
+  await drainP;
+  await cancelQueue.drain(chat.chatId);
+  assert.deepEqual(trace, ["interrupt", "send:Urgent now"], "cancelled unstarted turn must NEVER dispatch after Send Now interruption");
+  assert.equal(cancelQueue.list(chat.chatId).find((i) => i.requestId === "req_orig_c").status, "interrupted");
+  assert.equal(cancelQueue.list(chat.chatId).find((i) => i.requestId === "req_urgent_c").status, "completed");
+});

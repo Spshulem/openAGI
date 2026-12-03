@@ -271,20 +271,20 @@ export class PaseoStreamBridge {
           }
           if (typeof api?.respondToPermissionAndWait === "function") {
             await api.respondToPermissionAndWait(agentId, perm.id, response, 10_000);
-            return;
+            return { behavior: response.behavior };
           }
           if (typeof api?.respondToPermission === "function") {
             await api.respondToPermission(agentId, perm.id, response);
-            return;
+            return { behavior: response.behavior };
           }
           if (typeof api?.respondPermission === "function") {
             await api.respondPermission(agentId, perm.id, response);
-            return;
+            return { behavior: response.behavior };
           }
           const agentRef = typeof this.client?.agent === "function" ? this.client.agent(agentId) : null;
           if (typeof agentRef?.respondToPermission === "function") {
             await agentRef.respondToPermission({ requestId: perm.id, response });
-            return;
+            return { behavior: response.behavior };
           }
           throw new Error("Paseo client does not support respondToPermission RPC.");
         }

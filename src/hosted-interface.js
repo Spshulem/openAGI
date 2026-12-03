@@ -33,6 +33,8 @@ import { createFleetCapability } from "./fleet/remote.js";
 import { CodingStore } from "./coding/store.js";
 import { createCodingRoute } from "./coding/routes.js";
 import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability } from "./coding/remote-import.js";
+import { discoverCodexWriterLocksSync } from "./coding/importers/codex.js";
+import { readLiveClaudePeers } from "./coding/importers/claude.js";
 import { CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability } from "./coding/git-diff.js";
 import { WriterLeaseManager } from "./coding/leases.js";
 import { CodingApprovalStore } from "./coding/approvals.js";
@@ -258,6 +260,27 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         store: getCodingStore(),
         leaseManager: getCodingLeases(),
         runners,
+        readCodexWriterLocks: options.codingReadCodexWriterLocks ?? (async (hostNodeId) => {
+          const isLocal = !hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId;
+          if (isLocal) {
+            if (options.codingImporterOptions?.writerLocks !== undefined) {
+              return options.codingImporterOptions.writerLocks;
+            }
+            return discoverCodexWriterLocksSync(options.codingImporterOptions?.roots?.codexHome);
+          }
+          const res = await nodeControlBroker.dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "check_writer_locks", {});
+          return new Set(Array.isArray(res?.codexLocks) ? res.codexLocks : []);
+        }),
+        readClaudeLivePeers: options.codingReadClaudeLivePeers ?? (async (hostNodeId) => {
+          const isLocal = !hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId;
+          if (isLocal) {
+            const claudeHome = options.codingImporterOptions?.roots?.claudeHome
+              ?? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"));
+            return readLiveClaudePeers(claudeHome, [], options.codingImporterOptions?.isPidAlive);
+          }
+          const res = await nodeControlBroker.dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "check_writer_locks", {});
+          return new Map(Object.entries(res?.claudePeers ?? {}));
+        }),
         onEvent: (ev, payload) => events.emit(ev, payload)
       });
     }
