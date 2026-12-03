@@ -4,6 +4,11 @@
 // Removing a node ID from the allowlist acts as an immediate fail-closed
 // rollback switch for new direct turns while preserving canonical transcripts,
 // exportability, and native `codex resume` / `claude --resume` reversibility.
+//
+// Remote node transport uses strictly JSON-serializable capability operations
+// (`start_turn`, `poll_turn`, `resolve_approval`, `interrupt`) so it works
+// cleanly across OpenAGI's JSON `NodeControlBroker` without passing functions
+// or `AbortSignal` instances across the wire.
 
 import { createCanonicalId } from "../store.js";
 import { redactCodingText } from "../redact.js";
@@ -45,6 +50,7 @@ export class DirectRunnerManager {
     getAllowedNodes = () => parseDirectRunnerAllowlist(),
     localHostNodeId = () => "local",
     nodeDispatch = null,
+    remotePollIntervalMs = 25,
     onEvent = () => {}
   } = {}) {
     if (!store) throw new Error("DirectRunnerManager requires store.");
@@ -56,6 +62,7 @@ export class DirectRunnerManager {
     this.getAllowedNodes = getAllowedNodes;
     this.localHostNodeId = localHostNodeId;
     this.nodeDispatch = nodeDispatch;
+    this.remotePollIntervalMs = Math.max(5, Number(remotePollIntervalMs) || 25);
     this.onEvent = onEvent;
     this.activeTurns = new Map();
   }
@@ -102,6 +109,7 @@ export class DirectRunnerManager {
     if (!this.approvalStore) return { decision: "deny" };
     return new Promise((resolve) => {
       this.approvalStore.raise({
+        approvalId: req.approvalId ?? null,
         chatId,
         sourceKind: `direct:${provider}`,
         kind: req.kind ?? "tool",
@@ -116,6 +124,105 @@ export class DirectRunnerManager {
         }
       });
     });
+  }
+
+  async _runRemoteTurn({
+    hostNodeId,
+    chatId,
+    provider,
+    cwd,
+    text,
+    model,
+    nativeSessionId,
+    requestId,
+    signal,
+    emitDelta
+  }) {
+    const turnId = createCanonicalId("dturn");
+    await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "start_turn", {
+      turnId,
+      chatId,
+      provider,
+      cwd,
+      text,
+      model,
+      nativeSessionId,
+      requestId
+    });
+
+    const onAbort = () => {
+      Promise.resolve(
+        this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "interrupt", { turnId, chatId })
+      ).catch(() => {});
+    };
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    const raisedApprovals = new Set();
+    let deltaCursor = 0;
+    let accumulatedText = "";
+    try {
+      while (true) {
+        const poll = await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "poll_turn", {
+          turnId,
+          deltaCursor
+        });
+
+        for (const chunk of poll?.deltas ?? []) {
+          accumulatedText += chunk;
+          emitDelta({ delta: chunk, text: accumulatedText });
+        }
+        if (typeof poll?.nextDeltaCursor === "number") {
+          deltaCursor = poll.nextDeltaCursor;
+        }
+
+        for (const pending of poll?.pendingApprovals ?? []) {
+          if (!pending?.approvalId || raisedApprovals.has(pending.approvalId)) continue;
+          raisedApprovals.add(pending.approvalId);
+          if (this.approvalStore) {
+            this.approvalStore.raise({
+              approvalId: pending.approvalId,
+              chatId,
+              sourceKind: `direct:${provider}`,
+              kind: pending.kind ?? "tool",
+              title: pending.title ?? `${provider} tool approval`,
+              command: pending.command ?? null,
+              filePath: pending.filePath ?? null,
+              diffPreview: pending.diffPreview ?? null,
+              options: pending.options ?? ["approve", "deny"],
+              readOnlyExternal: false,
+              onResolve: async ({ decision, answer }) => {
+                await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "resolve_approval", {
+                  turnId,
+                  approvalId: pending.approvalId,
+                  decision,
+                  answer
+                });
+              }
+            });
+          } else {
+            await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "resolve_approval", {
+              turnId,
+              approvalId: pending.approvalId,
+              decision: "deny",
+              answer: null
+            });
+          }
+        }
+
+        if (poll?.status === "completed") {
+          return poll.result ?? { text: accumulatedText, nativeSessionId, resumeCommand: null, interrupted: false };
+        }
+        if (poll?.status === "failed") {
+          throw new Error(poll?.error || "remote_direct_turn_failed");
+        }
+        await new Promise((r) => setTimeout(r, this.remotePollIntervalMs));
+      }
+    } finally {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    }
   }
 
   async startChat({
@@ -266,7 +373,8 @@ export class DirectRunnerManager {
     let result;
     try {
       if (isRemote && typeof this.nodeDispatch === "function") {
-        result = await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "run_turn", {
+        result = await this._runRemoteTurn({
+          hostNodeId,
           chatId: latestChat.chatId,
           provider,
           cwd,
@@ -275,8 +383,7 @@ export class DirectRunnerManager {
           nativeSessionId: binding.nativeSessionId ?? null,
           requestId,
           signal,
-          onDelta: emitDelta,
-          onApproval
+          emitDelta
         });
       } else {
         result = await driver.runTurn({
@@ -357,7 +464,10 @@ export class DirectRunnerManager {
         this.assertNodeAllowed(hostNodeId);
       },
       sendTurn: (args) => this.sendTurn(args),
-      interrupt: (chatId) => this.interrupt(chatId)
+      interrupt: (chatId) => this.interrupt(chatId),
+      interruptTurn: async ({ chat }) => {
+        if (chat?.chatId) this.interrupt(chat.chatId);
+      }
     };
   }
 }
@@ -371,6 +481,8 @@ export function createCodingDirectCapability({
 } = {}) {
   const codex = codexDriver ?? new CodexDirectDriver();
   const claude = claudeDriver ?? new ClaudeDirectDriver();
+  const remoteTurns = new Map();
+
   const isAllowed = () => {
     const raw = typeof getAllowedNodes === "function" ? getAllowedNodes() : getAllowedNodes;
     const set = raw instanceof Set ? raw : parseDirectRunnerAllowlist(raw);
@@ -383,7 +495,7 @@ export function createCodingDirectCapability({
         capability: {
           id: CODING_DIRECT_CAPABILITY_ID,
           ready: isAllowed(),
-          operations: ["status", "provision_worktree", "run_turn", "interrupt"],
+          operations: ["status", "provision_worktree", "start_turn", "poll_turn", "resolve_approval", "interrupt"],
           detail: isAllowed()
             ? "Isolated OpenAGI direct coding runner (allowlisted pilot node)."
             : "Direct coding runner disabled (node not in OPENAGI_DIRECT_RUNNER_NODES)."
@@ -413,24 +525,104 @@ export function createCodingDirectCapability({
           allowSecretCopy: payload.allowSecretCopy === true
         });
       }
-      if (operation === "run_turn") {
+      if (operation === "start_turn") {
+        const turnId = String(payload.turnId || createCanonicalId("dturn"));
         const driver = String(payload.provider ?? "codex").toLowerCase() === "claude" ? claude : codex;
-        return driver.runTurn({
+        const controller = new AbortController();
+        const state = {
+          turnId,
+          chatId: payload.chatId,
+          controller,
+          status: "running",
+          deltas: [],
+          pendingApprovals: new Map(),
+          result: null,
+          error: null
+        };
+        remoteTurns.set(turnId, state);
+
+        driver.runTurn({
           chatId: payload.chatId,
           cwd: payload.cwd,
           text: payload.text,
           threadId: payload.nativeSessionId ?? null,
           sessionId: payload.nativeSessionId ?? null,
           model: payload.model ?? null,
-          signal: payload.signal ?? null,
-          onDelta: payload.onDelta ?? (() => {}),
-          onApproval: payload.onApproval ?? null
+          signal: controller.signal,
+          onDelta: (d) => {
+            if (d?.delta) state.deltas.push(d.delta);
+          },
+          onApproval: (req) => new Promise((resolve) => {
+            const approvalId = createCanonicalId("apr");
+            state.pendingApprovals.set(approvalId, {
+              payload: {
+                approvalId,
+                kind: req.kind ?? "tool",
+                title: req.title ?? "Tool approval",
+                command: req.command ?? null,
+                filePath: req.filePath ?? null,
+                diffPreview: req.diffPreview ?? null,
+                options: req.options ?? ["approve", "deny"]
+              },
+              resolve
+            });
+          })
+        }).then((res) => {
+          state.status = "completed";
+          state.result = res;
+        }).catch((err) => {
+          state.status = "failed";
+          state.error = String(err?.message ?? err ?? "direct_turn_failed");
         });
+
+        return { turnId, status: "running" };
+      }
+      if (operation === "poll_turn") {
+        const state = remoteTurns.get(String(payload.turnId ?? ""));
+        if (!state) {
+          throw new DirectRunnerError("turn_not_found", 404, `Unknown direct turnId: ${payload.turnId}`);
+        }
+        const cursor = Math.max(0, Number(payload.deltaCursor ?? 0) || 0);
+        const deltas = state.deltas.slice(cursor);
+        const nextDeltaCursor = cursor + deltas.length;
+        const pendingApprovals = [...state.pendingApprovals.values()].map((e) => e.payload);
+        const response = {
+          turnId: state.turnId,
+          status: state.status,
+          deltas,
+          nextDeltaCursor,
+          pendingApprovals,
+          result: state.result,
+          error: state.error
+        };
+        if (state.status !== "running") {
+          remoteTurns.delete(state.turnId);
+        }
+        return response;
+      }
+      if (operation === "resolve_approval") {
+        const state = remoteTurns.get(String(payload.turnId ?? ""));
+        if (!state) return { ok: false, error: "turn_not_found" };
+        const entry = state.pendingApprovals.get(String(payload.approvalId ?? ""));
+        if (!entry) return { ok: true, alreadyResolved: true };
+        state.pendingApprovals.delete(String(payload.approvalId ?? ""));
+        entry.resolve({ decision: payload.decision ?? "deny", answer: payload.answer ?? null });
+        return { ok: true };
       }
       if (operation === "interrupt") {
-        codex.interrupt(payload.chatId);
-        claude.interrupt(payload.chatId);
-        return { ok: true, chatId: payload.chatId };
+        const state = payload.turnId ? remoteTurns.get(String(payload.turnId)) : null;
+        if (state) {
+          state.controller.abort();
+          for (const entry of state.pendingApprovals.values()) {
+            entry.resolve({ decision: "deny", answer: null });
+          }
+          state.pendingApprovals.clear();
+        }
+        if (payload.chatId) {
+          codex.interrupt(payload.chatId);
+          claude.interrupt(payload.chatId);
+        }
+        return { ok: true, chatId: payload.chatId ?? null, turnId: payload.turnId ?? null };
       }
       throw new Error(`Unsupported coding-direct operation: ${operation}`);
     }

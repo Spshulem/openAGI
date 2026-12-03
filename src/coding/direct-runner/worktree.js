@@ -73,13 +73,29 @@ function parseWorktreeInclude(repoDir) {
   return patterns;
 }
 
+function hasSymlinkComponent(rootDir, relPath) {
+  const parts = relPath.split(/[\\/]+/).filter(Boolean);
+  let cur = rootDir;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    try {
+      if (fs.lstatSync(cur).isSymbolicLink()) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 function copySafeWorktreeIncludes(repoDir, destDir, { allowSecretCopy = false } = {}) {
   const patterns = parseWorktreeInclude(repoDir);
   const copied = [];
   const skippedSecrets = [];
   const warnings = [];
   const resolvedRoot = path.resolve(repoDir);
+  const realRoot = fs.realpathSync(resolvedRoot);
   const resolvedDest = path.resolve(destDir);
+  const realDest = fs.realpathSync(resolvedDest);
 
   for (const rel of patterns) {
     const normalized = rel.replace(/^\/+/, "");
@@ -94,7 +110,23 @@ function copySafeWorktreeIncludes(repoDir, destDir, { allowSecretCopy = false } 
     }
     if (!fs.existsSync(src)) continue;
 
-    if (!allowSecretCopy && isSecretFile(src)) {
+    if (hasSymlinkComponent(resolvedRoot, normalized)) {
+      warnings.push(`Skipped symlink in .worktreeinclude: ${normalized}`);
+      continue;
+    }
+
+    let realSrc;
+    try {
+      realSrc = fs.realpathSync(src);
+    } catch {
+      continue;
+    }
+    if (!realSrc.startsWith(`${realRoot}${path.sep}`)) {
+      warnings.push(`Rejected symlink-resolved escape in .worktreeinclude: ${normalized}`);
+      continue;
+    }
+
+    if (!allowSecretCopy && isSecretFile(realSrc)) {
       skippedSecrets.push(normalized);
       continue;
     }
@@ -106,13 +138,18 @@ function copySafeWorktreeIncludes(repoDir, destDir, { allowSecretCopy = false } 
     }
 
     const dst = path.resolve(resolvedDest, normalized);
-    if (!dst.startsWith(`${resolvedDest}${path.sep}`)) {
+    if (!dst.startsWith(`${resolvedDest}${path.sep}`) || hasSymlinkComponent(resolvedDest, path.dirname(normalized))) {
       warnings.push(`Rejected destination outside worktree: ${normalized}`);
       continue;
     }
 
     if (stat.isFile()) {
       ensureDir(path.dirname(dst));
+      const realDstParent = fs.realpathSync(path.dirname(dst));
+      if (realDstParent !== realDest && !realDstParent.startsWith(`${realDest}${path.sep}`)) {
+        warnings.push(`Rejected escaping destination parent: ${normalized}`);
+        continue;
+      }
       fs.copyFileSync(src, dst);
       copied.push(normalized);
     } else if (stat.isDirectory()) {
@@ -120,8 +157,17 @@ function copySafeWorktreeIncludes(repoDir, destDir, { allowSecretCopy = false } 
         for (const entry of fs.readdirSync(curSrc, { withFileTypes: true })) {
           const nextRel = path.join(curRel, entry.name);
           const nextSrc = path.join(curSrc, entry.name);
-          if (entry.isSymbolicLink()) continue;
-          if (!allowSecretCopy && isSecretFile(nextSrc)) {
+          if (entry.isSymbolicLink()) {
+            warnings.push(`Skipped symlink in .worktreeinclude: ${nextRel}`);
+            continue;
+          }
+          let nextRealSrc;
+          try { nextRealSrc = fs.realpathSync(nextSrc); } catch { continue; }
+          if (!nextRealSrc.startsWith(`${realRoot}${path.sep}`)) {
+            warnings.push(`Rejected escaping nested path in .worktreeinclude: ${nextRel}`);
+            continue;
+          }
+          if (!allowSecretCopy && isSecretFile(nextRealSrc)) {
             skippedSecrets.push(nextRel);
             continue;
           }

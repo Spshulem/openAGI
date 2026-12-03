@@ -3,14 +3,15 @@
 // - Strictly allowlists child environment keys via buildSafeChildEnv().
 // - Supports injectable `transportFactory` for hermetic fixture tests without
 //   requiring a live `claude` binary or Anthropic API call.
-// - Bridges interactive `canUseTool` permission prompts into OpenAGI's
-//   CodingApprovalStore, streams deltas, supports mid-turn interrupt, and
-//   captures native Claude session IDs so `claude --resume <id>` always works.
+// - Uses boundary-aware StreamingSecretRedactor so split credentials never leak.
+// - Propagates child spawn errors & premature exits, rejects `is_error: true`
+//   result frames, bridges interactive `canUseTool` approvals, and captures
+//   native Claude session IDs (`claude --resume <id>`).
 
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { redactCodingText } from "../redact.js";
-import { buildSafeChildEnv } from "./codex-direct.js";
+import { StreamingSecretRedactor, buildSafeChildEnv } from "./codex-direct.js";
 
 function defaultSpawnClaudeTransport({ cwd, env, binary = "claude", sessionId = null, text = "", model = null }) {
   const args = ["-p", String(text ?? ""), "--output-format", "stream-json", "--verbose"];
@@ -24,8 +25,16 @@ function defaultSpawnClaudeTransport({ cwd, env, binary = "claude", sessionId = 
   });
   const rl = readline.createInterface({ input: child.stdout });
   const listeners = new Set();
+  const errorListeners = new Set();
   const exitListeners = new Set();
+  let stderrTail = "";
 
+  child.stderr?.on("data", (buf) => {
+    if (stderrTail.length < 2048) stderrTail += buf.toString("utf8");
+  });
+  child.on("error", (err) => {
+    for (const fn of errorListeners) fn(err);
+  });
   rl.on("line", (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -36,17 +45,21 @@ function defaultSpawnClaudeTransport({ cwd, env, binary = "claude", sessionId = 
       // ignore non-JSON diagnostic lines
     }
   });
-  child.on("close", (code) => {
-    for (const fn of exitListeners) fn(code);
+  child.on("close", (code, sig) => {
+    for (const fn of exitListeners) fn(code, sig, stderrTail.trim());
   });
 
   return {
     send(msg) {
-      if (child.stdin.writable) child.stdin.write(`${JSON.stringify(msg)}\n`);
+      if (child.stdin?.writable) child.stdin.write(`${JSON.stringify(msg)}\n`);
     },
     onMessage(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
+    },
+    onError(fn) {
+      errorListeners.add(fn);
+      return () => errorListeners.delete(fn);
     },
     onExit(fn) {
       exitListeners.add(fn);
@@ -84,6 +97,15 @@ export class ClaudeDirectDriver {
     onDelta = () => {},
     onApproval = null
   }) {
+    if (signal?.aborted) {
+      return {
+        text: "",
+        nativeSessionId: sessionId ?? null,
+        resumeCommand: sessionId ? `claude --resume ${sessionId}` : null,
+        interrupted: true
+      };
+    }
+
     const transport = await this.transportFactory({
       cwd,
       env: buildSafeChildEnv(this.env),
@@ -94,10 +116,10 @@ export class ClaudeDirectDriver {
       text
     });
 
+    const redactor = new StreamingSecretRedactor();
     let activeSessionId = sessionId ?? null;
-    let accumulatedText = "";
     let finished = false;
-    let interrupted = false;
+    let interrupted = Boolean(signal?.aborted);
     let resolveTurn;
     let rejectTurn;
     const turnDone = new Promise((resolve, reject) => {
@@ -108,12 +130,19 @@ export class ClaudeDirectDriver {
     const cleanup = () => {
       this.activeTurns.delete(chatId);
       unsubMsg?.();
+      unsubErr?.();
       unsubExit?.();
       try { transport.close?.(); } catch {}
     };
 
+    const unsubErr = transport.onError?.((err) => {
+      if (finished) return;
+      finished = true;
+      rejectTurn(new Error(`claude_spawn_error: ${err?.message ?? err}`));
+    });
+
     const unsubMsg = transport.onMessage(async (msg) => {
-      if (!msg || typeof msg !== "object") return;
+      if (!msg || typeof msg !== "object" || finished) return;
       if (msg.session_id) activeSessionId = msg.session_id;
       if (msg.sessionId) activeSessionId = msg.sessionId;
 
@@ -149,27 +178,41 @@ export class ClaudeDirectDriver {
       if (msg.type === "delta" || msg.type === "content_block_delta") {
         const chunk = String(msg.delta?.text ?? msg.text ?? "");
         if (chunk) {
-          const safe = redactCodingText(chunk).text;
-          accumulatedText += safe;
-          onDelta({ delta: safe, text: accumulatedText, sessionId: activeSessionId });
+          const safeDelta = redactor.push(chunk);
+          if (safeDelta) {
+            onDelta({ delta: safeDelta, text: redactor.text(), sessionId: activeSessionId });
+          }
         }
         return;
       }
 
       if (msg.type === "assistant" && typeof msg.message?.content === "string") {
-        const safe = redactCodingText(msg.message.content).text;
-        accumulatedText += safe;
-        onDelta({ delta: safe, text: accumulatedText, sessionId: activeSessionId });
+        const safeDelta = redactor.push(msg.message.content);
+        if (safeDelta) {
+          onDelta({ delta: safeDelta, text: redactor.text(), sessionId: activeSessionId });
+        }
         return;
       }
 
       if (msg.type === "result") {
-        if (typeof msg.result === "string" && !accumulatedText) {
-          accumulatedText = redactCodingText(msg.result).text;
+        const isErrorResult = msg.is_error === true
+          || (typeof msg.subtype === "string" && msg.subtype.startsWith("error"));
+        if (isErrorResult) {
+          finished = true;
+          const errText = redactCodingText(String(msg.result ?? msg.error ?? msg.subtype ?? "claude_turn_failed")).text;
+          rejectTurn(new Error(errText || "claude_turn_failed"));
+          return;
+        }
+        if (typeof msg.result === "string" && !redactor.raw) {
+          redactor.push(msg.result);
+        }
+        const flushed = redactor.flush();
+        if (flushed.delta) {
+          onDelta({ delta: flushed.delta, text: flushed.text, sessionId: activeSessionId });
         }
         finished = true;
         resolveTurn({
-          text: accumulatedText,
+          text: flushed.text,
           nativeSessionId: activeSessionId,
           resumeCommand: activeSessionId ? `claude --resume ${activeSessionId}` : null,
           interrupted: interrupted || msg.interrupted === true
@@ -179,22 +222,27 @@ export class ClaudeDirectDriver {
 
       if (msg.type === "error") {
         finished = true;
-        rejectTurn(new Error(msg.message || "claude_turn_failed"));
+        rejectTurn(new Error(redactCodingText(String(msg.message || "claude_turn_failed")).text));
       }
     });
 
-    const unsubExit = transport.onExit?.((code) => {
+    const unsubExit = transport.onExit?.((code, sig, stderrTail) => {
       if (finished) return;
       finished = true;
+      const flushed = redactor.flush();
+      if (flushed.delta) {
+        onDelta({ delta: flushed.delta, text: flushed.text, sessionId: activeSessionId });
+      }
       if (code === 0 || interrupted) {
         resolveTurn({
-          text: accumulatedText,
+          text: flushed.text,
           nativeSessionId: activeSessionId,
           resumeCommand: activeSessionId ? `claude --resume ${activeSessionId}` : null,
           interrupted
         });
       } else {
-        rejectTurn(new Error(`claude_exited_${code}`));
+        const detail = stderrTail ? ` (${stderrTail.slice(0, 160)})` : "";
+        rejectTurn(new Error(`claude_exited_${code ?? sig ?? "unknown"}${detail}`));
       }
     });
 
@@ -203,7 +251,10 @@ export class ClaudeDirectDriver {
       interrupted = true;
       try { transport.interrupt?.(); } catch {}
     };
-    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
     this.activeTurns.set(chatId, { interrupt: onAbort });
 
     try {

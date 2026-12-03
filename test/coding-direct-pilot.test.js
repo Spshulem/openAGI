@@ -181,9 +181,13 @@ test("AT-11: isolated remote Direct pilot coexists with live Paseo chat, survive
 
   const nodeDispatch = async (nodeId, capability, operation, payload) => {
     assert.equal(nodeId, "node_pilot_01");
-    if (capability === CODING_DIRECT_CAPABILITY_ID) return remoteDirectCap.invoke(operation, payload);
-    if (capability === CODING_DIFF_CAPABILITY_ID) return remoteDiffCap.invoke(operation, payload);
-    throw new Error(`Unexpected capability: ${capability}`);
+    // Enforce strict JSON round-trip (just like NodeControlBroker over HTTP/WS).
+    const wirePayload = JSON.parse(JSON.stringify(payload ?? {}));
+    let out;
+    if (capability === CODING_DIRECT_CAPABILITY_ID) out = await remoteDirectCap.invoke(operation, wirePayload);
+    else if (capability === CODING_DIFF_CAPABILITY_ID) out = await remoteDiffCap.invoke(operation, wirePayload);
+    else throw new Error(`Unexpected capability: ${capability}`);
+    return JSON.parse(JSON.stringify(out));
   };
 
   // Seed live linked Paseo chat on the SAME `demo/app` project in worktree A
@@ -504,8 +508,152 @@ test("ClaudeDirectDriver bridges can_use_tool approvals, streams deltas, and cap
   });
 
   assert.equal(res.text, "Checking files... Tests passed.");
-  assert.deepEqual(deltas, ["Checking files... ", "Tests passed."]);
+  assert.equal(deltas.join(""), "Checking files... Tests passed.");
   assert.equal(res.nativeSessionId, "claude_sess_99");
   assert.equal(res.resumeCommand, "claude --resume claude_sess_99");
   assert.equal(approvalResponses[0].behavior, "allow");
+});
+
+test("PR #429 regressions: spawn error & premature exit, symlinked .worktreeinclude escape, split-delta secret redaction, pre-turn cancellation, and Claude is_error rejection", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice4-reg-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Missing binary spawn ENOENT rejects cleanly without crashing Node (Codex + Claude)
+  const missingCodex = new CodexDirectDriver({ binary: "definitely-not-a-real-codex-binary-xyz" });
+  await assert.rejects(
+    () => missingCodex.runTurn({ chatId: "chat_missing_1", cwd: tmp, text: "hi" }),
+    /codex_spawn_error/
+  );
+  const missingClaude = new ClaudeDirectDriver({ binary: "definitely-not-a-real-claude-binary-xyz" });
+  await assert.rejects(
+    () => missingClaude.runTurn({ chatId: "chat_missing_2", cwd: tmp, text: "hi" }),
+    /claude_spawn_error/
+  );
+
+  // Premature child exit rejects pending RPC instead of hanging
+  const prematureCodex = new CodexDirectDriver({
+    transportFactory: async () => {
+      const exitListeners = new Set();
+      return {
+        send() {
+          queueMicrotask(() => { for (const fn of exitListeners) fn(1, null, "fatal"); });
+        },
+        onMessage() { return () => {}; },
+        onExit(fn) { exitListeners.add(fn); return () => exitListeners.delete(fn); },
+        close() {}
+      };
+    }
+  });
+  await assert.rejects(
+    () => prematureCodex.runTurn({ chatId: "chat_exit_1", cwd: tmp, text: "hi" }),
+    /codex_exited_prematurely/
+  );
+
+  // 2. Symlinked directory ancestor in .worktreeinclude must be rejected
+  const outsideDir = path.join(tmp, "outside-secret");
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(path.join(outsideDir, "private.txt"), "top-secret-outside-repo\n", "utf8");
+  const repoDir = initTempGitRepo(tmp);
+  fs.symlinkSync(outsideDir, path.join(repoDir, "alias"));
+  fs.appendFileSync(path.join(repoDir, ".worktreeinclude"), "alias/private.txt\n", "utf8");
+  const { provisionDirectWorktree } = await import("../src/coding/direct-runner/worktree.js");
+  const wt = await provisionDirectWorktree({
+    repoDir,
+    dataDir: path.join(tmp, "wt-data"),
+    projectSlug: "symlink-test",
+    branch: "openagi/symlink-guard"
+  });
+  assert.equal(fs.existsSync(path.join(wt.worktreePath, "alias", "private.txt")), false, "symlinked ancestor escape must not copy outside file");
+
+  // 3. Split-delta secret redaction never leaks raw key fragments in streaming callbacks
+  const leakedChunks = [];
+  const splitCodex = new CodexDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      const emit = (m) => { for (const fn of listeners) fn(m); };
+      return {
+        send(msg) {
+          if (msg.method === "initialize") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: {} }));
+          else if (msg.method === "thread/start") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: { threadId: "t_split" } }));
+          else if (msg.method === "turn/start") {
+            queueMicrotask(() => {
+              emit({ jsonrpc: "2.0", id: msg.id, result: { turnId: "turn_s" } });
+              emit({ jsonrpc: "2.0", method: "turn/delta", params: { delta: "Token is sk-" } });
+              emit({ jsonrpc: "2.0", method: "turn/delta", params: { delta: "proj-SPLITSECRET1234567890abcdef done." } });
+              emit({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "t_split" } });
+            });
+          }
+        },
+        onMessage(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        close() {}
+      };
+    }
+  });
+  const splitRes = await splitCodex.runTurn({
+    chatId: "chat_split",
+    cwd: tmp,
+    text: "echo",
+    onDelta: (d) => leakedChunks.push(d.delta)
+  });
+  const combinedStream = leakedChunks.join("");
+  assert.equal(combinedStream.includes("SPLITSECRET1234567890"), false, "streamed deltas must never leak split credentials");
+  assert.equal(splitRes.text.includes("SPLITSECRET1234567890"), false);
+
+  // 4. Cancellation during startup (while initialize is pending) prevents turn/start from ever being submitted
+  let releaseInit;
+  let turnStartCalled = false;
+  const cancelCodex = new CodexDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      const emit = (m) => { for (const fn of listeners) fn(m); };
+      return {
+        send(msg) {
+          if (msg.method === "initialize") {
+            releaseInit = () => emit({ jsonrpc: "2.0", id: msg.id, result: {} });
+          } else if (msg.method === "turn/start") {
+            turnStartCalled = true;
+          }
+        },
+        onMessage(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        close() {}
+      };
+    }
+  });
+  const abortCtrl = new AbortController();
+  const pendingTurn = cancelCodex.runTurn({
+    chatId: "chat_cancel_init",
+    cwd: tmp,
+    text: "Should never submit",
+    signal: abortCtrl.signal
+  });
+  for (let i = 0; i < 20 && !releaseInit; i++) await new Promise((r) => setTimeout(r, 10));
+  abortCtrl.abort();
+  releaseInit();
+  const cancelRes = await pendingTurn;
+  assert.equal(cancelRes.interrupted, true);
+  assert.equal(turnStartCalled, false, "cancelled turn must never submit turn/start");
+
+  // 5. Claude terminal result with is_error: true rejects instead of resolving ok
+  const errClaude = new ClaudeDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      return {
+        send() {},
+        onMessage(fn) {
+          listeners.add(fn);
+          queueMicrotask(() => {
+            for (const l of listeners) l({ type: "result", is_error: true, result: "Claude rate limit reached" });
+          });
+          return () => listeners.delete(fn);
+        },
+        onExit() { return () => {}; },
+        interrupt() {},
+        close() {}
+      };
+    }
+  });
+  await assert.rejects(
+    () => errClaude.runTurn({ chatId: "chat_claude_err", cwd: tmp, text: "hi" }),
+    /rate limit/i
+  );
 });
