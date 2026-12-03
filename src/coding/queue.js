@@ -46,6 +46,7 @@ export class CodingChatQueue {
     this.draining = new Map();
     this.activeControllers = new Map();
     this.interrupting = new Map();
+    this.interruptFailed = new Map();
     this.holdTimers = new Map();
     this._loadAll();
   }
@@ -304,13 +305,20 @@ export class CodingChatQueue {
     this._emit(chatId);
 
     // Interrupt any currently active turn on the SAME bound runner (never spawns a 2nd writer!),
-    // and serialize drain() so the replacement turn waits until provider interruption finishes.
+    // and serialize drain() so the replacement turn waits until provider interruption is confirmed.
+    // If interruption fails, keep replacement turns blocked instead of dispatching concurrently.
     const prevInterrupt = this.interrupting.get(chatId);
     const interruptPromise = (async () => {
-      try { if (prevInterrupt) await prevInterrupt; } catch { /* ignore */ }
+      try { if (prevInterrupt) await prevInterrupt; } catch { /* ignore prior failure */ }
       const ctrl = this.activeControllers.get(chatId);
       if (ctrl) ctrl.abort();
-      await this.writeRouter.interruptActiveTurn(chatId);
+      try {
+        await this.writeRouter.interruptActiveTurn(chatId);
+        this.interruptFailed.delete(chatId);
+      } catch (err) {
+        this.interruptFailed.set(chatId, err instanceof Error ? err : new Error(String(err)));
+        throw err;
+      }
     })();
     this.interrupting.set(chatId, interruptPromise);
     try {
@@ -332,7 +340,19 @@ export class CodingChatQueue {
       try {
         while (true) {
           while (this.interrupting.has(chatId)) {
-            try { await this.interrupting.get(chatId); } catch { /* ignore */ }
+            try { await this.interrupting.get(chatId); } catch { /* handled via interruptFailed below */ }
+          }
+          if (this.interruptFailed.has(chatId)) {
+            const failErr = this.interruptFailed.get(chatId);
+            const waiting = this._items(chatId).find((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
+            if (waiting) {
+              waiting.error = `Interruption failed; turn held safely: ${failErr?.message ?? failErr}`;
+              waiting.updatedAt = new Date(this.now()).toISOString();
+              waiting.revision += 1;
+              this._save(chatId);
+              this._emit(chatId);
+            }
+            break;
           }
           const items = this._items(chatId);
           // Release expired edit holds before checking head of queue.

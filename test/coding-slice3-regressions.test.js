@@ -29,6 +29,7 @@ import { createHostedInterface } from "../src/hosted-interface.js";
 test("PR #428 regressions: failover guard, approval handler reattach, lease renewal, edit-hold wakeup, >2 MiB diff, sendNow interrupt & runner_unavailable", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-reg-"));
   const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
   t.after(() => {
     store.close();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -44,7 +45,7 @@ test("PR #428 regressions: failover guard, approval handler reattach, lease rene
   });
 
   // 1. Failover fails closed without callbacks and preserves original binding
-  const leases = new WriterLeaseManager({ dir: path.join(store.dir, "leases"), defaultTtlMs: 1000 });
+  const leases = new WriterLeaseManager({ dir: path.join(store.dir, "leases"), defaultTtlMs: 1200 });
   await assert.rejects(
     () => failoverCodingChat({ store, leaseManager: leases, chatId: chat.chatId, targetRunner: "paseo", targetProvider: "claude" }),
     (err) => err instanceof FailoverError && err.status === 503 && err.code === "failover_unavailable"
@@ -103,7 +104,7 @@ test("PR #428 regressions: failover guard, approval handler reattach, lease rene
     runners: {
       paseo: {
         sendTurn: async () => {
-          await new Promise((r) => setTimeout(r, 1300));
+          await new Promise((r) => setTimeout(r, 1500));
           // While still running past the original 1000ms TTL, a 2nd writer must still be blocked!
           try {
             leases.acquire({ chatId: chat.chatId, holderKind: "intruder", requestId: "req_intruder" });
@@ -811,4 +812,111 @@ test("PR #428 round-4 regressions: Paseo create config.provider+prompt payload, 
   const [res1, res2] = await Promise.all([reply1P, reply2P]);
   assert.equal(res1.body.receipt.status, "completed");
   assert.equal(res2.body.receipt.status, "completed", "second wait:true reply must wait for active drain to complete it");
+});
+
+test("PR #428 round-5 regressions: failed sendNow interrupt keeps replacement blocked, and failover renews & fences lease with orphan cleanup", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r5-"));
+  const dataDir = path.join(tmp, "data");
+  const store = new CodingStore({ dataDir });
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r5"), defaultTtlMs: 1000 });
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "s3r5", repoSlug: "acme/s3r5", hostNodeId: "local" });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    title: "Interrupt Fail Test",
+    provider: "codex",
+    executionState: "linked_live",
+    executionBinding: { mode: "linked_live", runner: "paseo", hostNodeId: "local", externalRef: "local.ag_r5" }
+  });
+
+  // 1. If interruptActiveTurn rejects, drain MUST NOT dispatch the replacement turn
+  const dispatched = [];
+  let releaseSlow;
+  const slowStarted = new Promise((r) => { releaseSlow = r; });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: {
+      paseo: {
+        sendTurn: async ({ requestId, signal }) => {
+          dispatched.push(requestId);
+          if (requestId === "req_active") {
+            releaseSlow();
+            await new Promise((_res, rej) => {
+              signal?.addEventListener("abort", () => rej(new Error("aborted")), { once: true });
+            });
+          }
+          return { replyText: "ok" };
+        },
+        interruptTurn: async () => {
+          throw new Error("paseo_interrupt_rpc_timeout");
+        }
+      }
+    }
+  });
+  const q = new CodingChatQueue({ dir: path.join(tmp, "queue-r5"), writeRouter: router });
+  t.after(() => q.close());
+  q.enqueue(chat.chatId, { requestId: "req_active", text: "Running turn" });
+  const drainP = q.drain(chat.chatId);
+  await slowStarted;
+  q.enqueue(chat.chatId, { requestId: "req_replacement", text: "Replacement", sendNow: true });
+  await assert.rejects(() => q.sendNow(chat.chatId, "req_replacement"), /paseo_interrupt_rpc_timeout/);
+  await drainP;
+  assert.deepEqual(dispatched, ["req_active"], "replacement turn must stay blocked when interruption fails");
+  const heldItem = q.list(chat.chatId).find((i) => i.requestId === "req_replacement");
+  assert.equal(heldItem.status, "queued");
+  assert.match(heldItem.error ?? "", /Interruption failed/);
+
+  // 2a. Failover renews lease past TTL (1000ms TTL, 1250ms createSuccessor -> succeeds cleanly while blocking concurrent writer)
+  let intruderBlocked = false;
+  const foOk = await failoverCodingChat({
+    store,
+    leaseManager: leases,
+    chatId: chat.chatId,
+    targetRunner: "paseo",
+    targetProvider: "claude",
+    parkOldWriter: async () => {},
+    createSuccessor: async () => {
+      await new Promise((r) => setTimeout(r, 1250));
+      try {
+        leases.acquire({ chatId: chat.chatId, holderKind: "intruder", requestId: "req_fo_intruder" });
+      } catch (e) {
+        if (e.code === "lease_held") intruderBlocked = true;
+      }
+      return { externalRef: "local.ag_renewed", mode: "linked_live" };
+    }
+  });
+  assert.equal(foOk.executionBinding.externalRef, "local.ag_renewed");
+  assert.equal(intruderBlocked, true, "lease must auto-renew during slow failover provisioning");
+
+  // 2b. If lease is forcefully lost mid-provisioning, failover refuses to overwrite newer binding & cleans up orphan successor
+  let cleanedUpOrphan = null;
+  let fakeNow = Date.now();
+  const clockLeases = new WriterLeaseManager({ dir: path.join(tmp, "leases-clock"), defaultTtlMs: 1000, now: () => fakeNow });
+  await assert.rejects(
+    () => failoverCodingChat({
+      store,
+      leaseManager: clockLeases,
+      chatId: chat.chatId,
+      targetRunner: "paseo",
+      targetProvider: "codex",
+      parkOldWriter: async () => {},
+      createSuccessor: async () => {
+        // Advance clock past TTL and let a newer failover seize the lease!
+        fakeNow += 2500;
+        clockLeases.acquire({ chatId: chat.chatId, holderKind: "failover", requestId: "newer_failover" });
+        return { externalRef: "local.ag_orphan", mode: "linked_live" };
+      },
+      cleanupSuccessor: async ({ successorBinding }) => {
+        cleanedUpOrphan = successorBinding.externalRef;
+      }
+    }),
+    (e) => e.name === "LeaseConflictError" || e.status === 409
+  );
+  assert.equal(cleanedUpOrphan, "local.ag_orphan", "orphan successor provisioned after lease loss must be cleaned up");
+  assert.equal(store.getChat(chat.chatId).executionBinding.externalRef, "local.ag_renewed", "stale failover must never overwrite binding");
 });

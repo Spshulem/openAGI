@@ -38,7 +38,8 @@ export async function failoverCodingChat({
   reason = "provider_usage_limit",
   validateTarget = null,
   parkOldWriter = null,
-  createSuccessor = null
+  createSuccessor = null,
+  cleanupSuccessor = null
 } = {}) {
   const chat = store.getChat(chatId);
   if (!chat) throw new FailoverError("chat_not_found", 404, `Unknown chatId: ${chatId}`);
@@ -62,14 +63,37 @@ export async function failoverCodingChat({
     requestId
   });
 
+  let leaseLostError = null;
+  const ttlMs = Math.max(1000, Number(leaseManager.defaultTtlMs) || 600_000);
+  const renewEveryMs = Math.max(25, Math.floor(ttlMs / 3));
+  const renewTimer = setInterval(() => {
+    try {
+      leaseManager.renew({ chatId, leaseId: lease.leaseId, ttlMs });
+    } catch (err) {
+      leaseLostError = err;
+      clearInterval(renewTimer);
+    }
+  }, renewEveryMs);
+  renewTimer.unref?.();
+
+  const assertStillAuthorized = () => {
+    if (leaseLostError) throw leaseLostError;
+    leaseManager.assertValid({
+      chatId,
+      fencingToken: lease.fencingToken
+    });
+  };
+
   try {
     // 0. Validate target host/runner BEFORE parking the active writer!
     if (typeof validateTarget === "function") {
       await validateTarget({ chat, oldBinding, targetRunner, targetProvider, targetModel, hostNodeId });
     }
+    assertStillAuthorized();
 
     // 1. Park/stop the old writer cleanly so two writers can NEVER run at once.
     await parkOldWriter({ chat, oldBinding });
+    assertStillAuthorized();
 
     // 2. Build bounded redacted context brief for the successor provider.
     const brief = buildRedactedHandoffBrief(store, chatId);
@@ -94,6 +118,22 @@ export async function failoverCodingChat({
       );
     }
     const successorMode = created?.mode || (targetRunner === "direct" ? "direct_owned" : "linked_live");
+
+    // Re-validate lease authority AFTER slow provisioning; if lost, clean up the
+    // orphaned successor and refuse committing over a newer binding.
+    try {
+      assertStillAuthorized();
+    } catch (authErr) {
+      const orphanBinding = { mode: successorMode, runner: targetRunner, hostNodeId, externalRef: successorRef };
+      try {
+        if (typeof cleanupSuccessor === "function") {
+          await cleanupSuccessor({ chat, successorBinding: orphanBinding });
+        } else {
+          await parkOldWriter({ chat, oldBinding: orphanBinding });
+        }
+      } catch { /* best-effort orphan cleanup */ }
+      throw authErr;
+    }
 
     // 4. Write canonical failover_handoff divider on the SAME chatId.
     const fromLabel = oldBinding?.runner ? `${oldBinding.runner}/${chat.provider ?? "unknown"}` : (chat.provider ?? "unknown");
@@ -155,6 +195,7 @@ export async function failoverCodingChat({
       chat: store.getChat(chatId) ?? updated
     };
   } finally {
+    clearInterval(renewTimer);
     leaseManager.release({ chatId, leaseId: lease.leaseId });
   }
 }

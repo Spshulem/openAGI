@@ -155,7 +155,7 @@ export class CodingWriteRouter {
 
     let leaseLostError = null;
     const ttlMs = Math.max(1000, Number(this.leaseManager.defaultTtlMs) || 600_000);
-    const renewEveryMs = Math.max(25, Math.floor(ttlMs / 3));
+    const renewEveryMs = Math.max(25, Math.floor(ttlMs / 4));
     const renewTimer = setInterval(() => {
       try {
         this.leaseManager.renew({ chatId, leaseId: lease.leaseId, ttlMs });
