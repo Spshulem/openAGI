@@ -837,4 +837,19 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
     false,
     "case-sensitive filesystem cwd binding rejects /srv/app when /srv/App was approved"
   );
+  const wsOnlyBinding = extractActionTargetBinding("fleet_start_session", {
+    workspace: "safe-repo",
+    serverId: "dev",
+    prompt: "Original"
+  });
+  assert.equal(
+    matchesActionTargetBinding(wsOnlyBinding, "fleet_start_session", {
+      workspace: "safe-repo",
+      serverId: "dev",
+      cwd: "/srv/other-repo",
+      prompt: "Injected dir"
+    }),
+    false,
+    "workspace-only grant rejects newly introduced cwd override"
+  );
 });
