@@ -180,3 +180,110 @@ test("hub guard: a post-send verification notice is deferred (not dropped) while
   const sent = await guard.evaluate({ text, kind: "follow_through_verification", alreadyAgentReviewed: true });
   assert.notEqual(sent.reason, "owner_command_pending");
 });
+
+test("reconcileFollowThroughWatches keeps watch open when notice is deferred and resolves once delivered", async (t) => {
+  const { FleetSupervisor } = await import("../src/fleet/supervisor.js");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ftw-defer-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let messages = [
+    { role: "user", content: "get it verified merged", createdAt: "2026-12-03T06:27:30Z" }
+  ];
+  const sessionStore = {
+    getSession: () => ({ id: "devices:supervisor:main", messages }),
+    appendMessage: (_id, msg) => {
+      messages = [...messages, { ...msg, createdAt: "2026-12-03T06:29:10Z" }];
+      return { id: "devices:supervisor:main", messages };
+    }
+  };
+  const guard = createHubProactiveGuard({ getRecentMessages: () => messages, now: () => at("2026-12-03T06:28:41Z") });
+  const supervisor = new FleetSupervisor({
+    dataDir: dir,
+    runtime: { agentHost: { store: sessionStore }, hubProactiveGuard: guard },
+    now: () => at("2026-12-03T06:28:41Z"),
+    enableWatcher: false
+  });
+  t.after(() => supervisor.stop?.());
+
+  const thread = {
+    key: "paseo:srv.sales",
+    title: "Sales follow-up",
+    agentStatus: "error",
+    lastAgentAt: "2026-12-03T06:28:30Z",
+    error: { text: "Provider error" }
+  };
+  supervisor.registerFollowThroughWatch(thread, "Check QA", { source: "owner-send" });
+  assert.equal(supervisor.store.openFollowThroughWatches().length, 1);
+
+  // While owner command is pending, the notice is deferred AND the watch stays open.
+  const first = await supervisor.reconcileFollowThroughWatches({
+    byKey: new Map([[thread.key, thread]]),
+    items: [{ thread, classified: { state: "stopped" } }],
+    started: at("2026-12-03T06:28:41Z")
+  });
+  assert.equal(first.length, 0, "deferred watch is not resolved yet");
+  assert.equal(supervisor.store.openFollowThroughWatches().length, 1, "watch remains open for later retry");
+
+  // Once the owner command receives an answer, the next scan delivers the notice and resolves the watch.
+  messages = [...messages, { role: "assistant", content: "Handed off.", createdAt: "2026-12-03T06:29:00Z" }];
+  const second = await supervisor.reconcileFollowThroughWatches({
+    byKey: new Map([[thread.key, thread]]),
+    items: [{ thread, classified: { state: "stopped" } }],
+    started: at("2026-12-03T06:29:05Z")
+  });
+  assert.equal(second.length, 1, "watch resolves once notice is delivered");
+  assert.equal(supervisor.store.openFollowThroughWatches().length, 0);
+  assert.ok(messages.some((m) => String(m.content ?? m.text ?? "").includes("Post-send verification")));
+});
+
+test("AgentHost and runScheduledPrompt propagate stoppedAtProviderFailure and retain paused one-shot job", async () => {
+  const { AgentHost } = await import("../src/agent-host.js");
+  const { AbiRuntime } = await import("../src/abi-runtime.js");
+
+  const provider = {
+    name: "openai",
+    model: "gpt-6.2-sol",
+    isConfigured: () => true,
+    generate: async () => ({
+      provider: "openai",
+      model: "gpt-6.2-sol",
+      id: null,
+      toolCalls: [{ name: "fleet_handoff", arguments: {}, result: { ok: true, result: { delivered: true } } }],
+      stoppedAtProviderFailure: "provider-transient",
+      text: "Partial receipts delivered."
+    })
+  };
+  const runtime = {
+    processSignal: () => ({ id: "out_1", scrutiny: { action: "act", score: 0.7, dimensions: { novelty: 0.5, risk: 0.2, repetition: 0.1 }, reasons: [] }, customContext: [] })
+  };
+  const host = new AgentHost({ runtime, modelProvider: provider });
+  const turn = await host.handleMessage({ text: "Run scheduled check", channel: "cron", origin: "cron" });
+  assert.equal(turn.stoppedAtProviderFailure, "provider-transient");
+
+  const removed = [];
+  const enabledChanges = [];
+  const notices = [];
+  const delivered = [];
+  const fakeRuntime = Object.create(AbiRuntime.prototype);
+  fakeRuntime.agentHost = host;
+  fakeRuntime.cron = {
+    enableJob: (id, flag) => enabledChanges.push([id, flag]),
+    removeJob: (id) => removed.push(id)
+  };
+  fakeRuntime.deliverScheduledResult = async (job, res) => delivered.push({ jobId: job.id, res });
+  fakeRuntime.noticeScheduledRun = (job, msg) => notices.push({ jobId: job.id, msg });
+
+  const scheduledOut = await fakeRuntime.runScheduledPrompt({
+    id: "job_oneshot_1",
+    name: "One-shot check",
+    input: { oneShot: true, prompt: "Do the check" }
+  });
+  assert.equal(scheduledOut.stoppedAtProviderFailure, "provider-transient");
+  assert.deepEqual(enabledChanges, [["job_oneshot_1", false]], "one-shot is paused before running");
+  assert.equal(delivered.length, 1, "partial receipts are still delivered");
+  assert.equal(removed.length, 0, "unfinished one-shot job is retained paused for inspection instead of deleted");
+  assert.equal(notices.length, 1);
+});

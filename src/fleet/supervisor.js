@@ -4900,17 +4900,15 @@ export class FleetSupervisor {
             : "completed";
 
       const detail = errText || blockedAsk || openQ?.title || replyExcerpt || "Turn finished";
-      this.store.resolveFollowThroughWatch(watch.id, { outcome: outcomeKind, detail });
-      outcomes.push({ watchId: watch.id, threadKey: thread.key, outcome: outcomeKind, detail });
-
-      // Honor cadence: "off" mutes all proactive post-send blasts;
-      // "quiet_until_ready" only interrupts on genuine errors.
-      if (notifyPrefs.cadence === "off") continue;
-      if (notifyPrefs.cadence === "quiet_until_ready" && outcomeKind !== "error") continue;
+      const shouldNotify = notifyPrefs.cadence !== "off"
+        && !(notifyPrefs.cadence === "quiet_until_ready" && outcomeKind !== "error")
+        && ["error", "blocked", "unverified"].includes(outcomeKind);
 
       // Whenever an owner-directed session finishes its turn in an error, owner-blocker,
-      // or unverified goal state, report the verified truth back to Supervisor chat immediately.
-      if (["error", "blocked", "unverified"].includes(outcomeKind)) {
+      // or unverified goal state, report the verified truth back to Supervisor chat.
+      // If the hub defers the notice (e.g. while an owner command is awaiting an answer),
+      // keep the watch open so a later scan retries delivery instead of dropping it.
+      if (shouldNotify) {
         const label = clampText(redactSecrets(thread.title || thread.workspace || thread.key), 80);
         const statusHeadline = outcomeKind === "error"
           ? "hit a session error"
@@ -4924,12 +4922,18 @@ export class FleetSupervisor {
           const opts = (openQ.options ?? []).filter((o) => o !== "dismiss").join(" / ");
           lines.push(`- **Action card:** \`${openQ.id}\`${opts ? ` (options: ${opts})` : ""}`);
         }
-        await this.postSupervisorChatUpdate(lines.join("\n"), {
+        const postRes = await this.postSupervisorChatUpdate(lines.join("\n"), {
           dedupeKey: `ftw:${thread.key}:${shortHash(detail)}`,
           minGapMs: 10 * MIN,
           metadata: { kind: "follow_through_verification", threadKey: thread.key, outcome: outcomeKind, goalId: activeGoal?.id ?? null }
         });
+        if (postRes?.deferred === true) {
+          continue;
+        }
       }
+
+      this.store.resolveFollowThroughWatch(watch.id, { outcome: outcomeKind, detail });
+      outcomes.push({ watchId: watch.id, threadKey: thread.key, outcome: outcomeKind, detail });
     }
     return outcomes;
   }
