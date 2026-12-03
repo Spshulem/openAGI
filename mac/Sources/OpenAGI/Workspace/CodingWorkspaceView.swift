@@ -6,6 +6,7 @@ struct CodingWorkspaceView: View {
 
   @State private var selectedProjectId: String? = nil
   @State private var selectedChatId: String? = nil
+  @State private var highlightedChatId: String? = nil
   @State private var highlightedEventId: String? = nil
   @State private var scrollRequestCounter: Int = 0
   @State private var includeArchived: Bool = false
@@ -109,6 +110,9 @@ struct CodingWorkspaceView: View {
         hasSubmittedSearch = false
         isSearchInFlight = false
         client.searchHits = []
+        highlightedChatId = nil
+        highlightedEventId = nil
+        reconcileSelection()
       }
     }
     .sheet(isPresented: $showImportSheet) {
@@ -132,7 +136,11 @@ struct CodingWorkspaceView: View {
             let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
               hasSubmittedSearch = false
+              isSearchInFlight = false
               client.searchHits = []
+              highlightedChatId = nil
+              highlightedEventId = nil
+              reconcileSelection()
               return
             }
             hasSubmittedSearch = true
@@ -198,7 +206,11 @@ struct CodingWorkspaceView: View {
             Button("Clear Search") {
               searchQuery = ""
               hasSubmittedSearch = false
+              isSearchInFlight = false
               client.searchHits = []
+              highlightedChatId = nil
+              highlightedEventId = nil
+              reconcileSelection()
             }
             .buttonStyle(.link)
           }
@@ -207,11 +219,12 @@ struct CodingWorkspaceView: View {
           List(client.searchHits) { hit in
             Button {
               selectedChatId = hit.chatId
+              highlightedChatId = hit.chatId
               highlightedEventId = hit.eventId
               Task {
                 _ = await client.fetchChat(chatId: hit.chatId)
                 let loaded = await client.loadEventsContaining(chatId: hit.chatId, targetEventId: hit.eventId)
-                if loaded && selectedChatId == hit.chatId && highlightedEventId == hit.eventId {
+                if loaded && selectedChatId == hit.chatId && highlightedChatId == hit.chatId && highlightedEventId == hit.eventId {
                   scrollRequestCounter += 1
                 }
               }
@@ -273,6 +286,7 @@ struct CodingWorkspaceView: View {
         }
         .onChange(of: selectedChatId) { _, newId in
           if !isSearching {
+            highlightedChatId = nil
             highlightedEventId = nil
             if let newId {
               Task { await client.loadEvents(chatId: newId) }
@@ -375,7 +389,10 @@ struct CodingWorkspaceView: View {
                 .background(Color.secondary.opacity(ev.role == "user" ? 0.10 : 0.05), in: RoundedRectangle(cornerRadius: 8))
                 .overlay(
                   RoundedRectangle(cornerRadius: 8)
-                    .stroke(ev.eventId == highlightedEventId ? Color.accentColor : Color.clear, lineWidth: 2)
+                    .stroke(
+                      (highlightedChatId == chat.chatId && ev.eventId == highlightedEventId) ? Color.accentColor : Color.clear,
+                      lineWidth: 2
+                    )
                 )
                 .id(ev.eventId)
               }
@@ -383,7 +400,7 @@ struct CodingWorkspaceView: View {
             .padding(12)
           }
           .onChange(of: scrollRequestCounter) { _, _ in
-            if let targetId = highlightedEventId {
+            if let targetId = highlightedEventId, highlightedChatId == chat.chatId {
               withAnimation {
                 proxy.scrollTo(targetId, anchor: .center)
               }
@@ -391,10 +408,10 @@ struct CodingWorkspaceView: View {
           }
         }
       }
-      .task(id: "\(chat.chatId):\(chat.lastSeq):\(highlightedEventId ?? "")") {
-        if let targetId = highlightedEventId {
+      .task(id: "\(chat.chatId):\(chat.lastSeq):\(highlightedChatId == chat.chatId ? (highlightedEventId ?? "") : "")") {
+        if let targetId = highlightedEventId, highlightedChatId == chat.chatId {
           let loaded = await client.loadEventsContaining(chatId: chat.chatId, targetEventId: targetId)
-          if loaded && selectedChatId == chat.chatId && highlightedEventId == targetId {
+          if loaded && selectedChatId == chat.chatId && highlightedChatId == chat.chatId && highlightedEventId == targetId {
             scrollRequestCounter += 1
           }
         } else {
