@@ -281,10 +281,15 @@ function extractConcreteRecommendationItems(agentTexts = [], recText = "") {
   const seen = new Set();
   for (const raw of [...agentTexts].reverse()) {
     const cleaned = stripEmphasis(asText(raw));
-    const dMatches = [...cleaned.matchAll(/\b(D\d)\s*[:—–-]\s*([^;\n.]{4,140})/gi)];
+    // Preserve embedded periods (decimals like "0.5 hours", dotted identifiers
+    // like "gmail.modify", filenames/domains) while still ending at sentence
+    // periods (followed by whitespace or end-of-string), semicolons, newlines,
+    // or the next D<n> item marker.
+    const dMatches = [...cleaned.matchAll(/\b(D\d)\s*[:—–-]\s*((?:(?!\bD\d\s*[:—–-])(?:\.(?=\S)|[^;\n.])){4,180})/gi)];
     if (dMatches.length >= 2) {
       for (const m of dMatches.slice(0, 6)) {
-        const label = `${m[1].toUpperCase()}: ${clamp(m[2].trim(), 90)}`;
+        const value = m[2].trim().replace(/[.]+$/, "");
+        const label = `${m[1].toUpperCase()}: ${clamp(value, 110)}`;
         const key = m[1].toUpperCase();
         if (!seen.has(key)) { seen.add(key); items.push(label); }
       }

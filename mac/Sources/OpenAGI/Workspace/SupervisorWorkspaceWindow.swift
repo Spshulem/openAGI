@@ -286,36 +286,7 @@ struct SupervisorWorkspaceView: View {
   }
 
   private static func canonicalSubchannelKey(_ raw: String) -> String {
-    let trimmed = raw
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-      .replacingOccurrences(of: "^/+", with: "", options: .regularExpression)
-      .lowercased()
-    let slug = trimmed
-      .replacingOccurrences(of: "&", with: " ")
-      .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
-      .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-    switch slug {
-    case "supervisor", "ai-agents", "ai-agents-and-supervisor":
-      return "ai-agents-supervisor"
-    case "mobile", "mobile-ios-and-android":
-      return "mobile-ios-android"
-    case "launch-and-content":
-      return "launch-content"
-    case "onboarding-and-downloads":
-      return "onboarding-downloads"
-    case "video-and-animation":
-      return "video-animation"
-    case "writing-and-publishing":
-      return "writing-publishing"
-    case "infrastructure-and-ci":
-      return "infrastructure-ci"
-    case "integrations-and-webhooks":
-      return "integrations-webhooks"
-    case "ui-ux-and-frontend":
-      return "ui-ux-frontend"
-    default:
-      return slug
-    }
+    SupervisorChannelGrouping.canonicalSubchannelKey(raw)
   }
 
   private static func prefersDisplayLabel(_ candidate: String, over existing: String) -> Bool {
@@ -515,8 +486,7 @@ struct SupervisorWorkspaceView: View {
     return decisionItems.compactMap { item -> FleetQuestion? in
       guard item.project.caseInsensitiveCompare(projName) == .orderedSame else { return nil }
       if let subchannel, !subchannel.isEmpty {
-        let iSub = (item.subchannel ?? "").lowercased()
-        if iSub != subchannel.lowercased() && !iSub.hasSuffix("/\(subchannel.lowercased())") { return nil }
+        if !SupervisorChannelGrouping.subchannelsMatch(item.subchannel, subchannel) { return nil }
       }
       guard let q = byID[item.id] else { return nil }
       guard matchesQuery([item.headline, item.project, q.body]) else { return nil }

@@ -265,6 +265,80 @@ public enum SupervisorChannelGrouping {
         }
     }
 
+    /// Extracts the subchannel leaf after any optional project prefix (e.g.
+    /// "openAGI/AI Agents & Supervisor" -> "AI Agents & Supervisor",
+    /// "/ai-agents-supervisor" -> "ai-agents-supervisor").
+    public static func subchannelLeaf(_ raw: String?) -> String {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return "" }
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "# /"))
+        guard !trimmed.isEmpty else { return "" }
+        let parts = trimmed.split(separator: "/").map(String.init)
+        return parts.count > 1 ? parts.dropFirst().joined(separator: "/") : trimmed
+    }
+
+    /// Canonical slug key so display-label and slug variants of the same
+    /// subchannel ("openAGI/AI Agents & Supervisor" vs
+    /// "openAGI/ai-agents-supervisor") merge and filter together consistently.
+    public static func canonicalSubchannelKey(_ raw: String?) -> String {
+        let leaf = subchannelLeaf(raw)
+        guard !leaf.isEmpty else { return "" }
+        let replaced = leaf.lowercased().replacingOccurrences(of: "&", with: " ")
+        var out = ""
+        var prevDash = false
+        for scalar in replaced.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                out.unicodeScalars.append(scalar)
+                prevDash = false
+            } else if !prevDash {
+                out.append("-")
+                prevDash = true
+            }
+        }
+        let slug = out.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        switch slug {
+        case "supervisor", "ai-agents", "ai-agents-and-supervisor":
+            return "ai-agents-supervisor"
+        case "mobile", "mobile-ios-android", "mobile-ios-and-android":
+            return "mobile-ios-android"
+        case "onboarding-and-downloads":
+            return "onboarding-downloads"
+        case "launch-and-content":
+            return "launch-content"
+        case "video-and-animation":
+            return "video-animation"
+        case "writing-and-publishing":
+            return "writing-publishing"
+        case "infrastructure-and-ci":
+            return "infrastructure-ci"
+        case "integrations-and-webhooks":
+            return "integrations-webhooks"
+        case "ui-ux-and-frontend":
+            return "ui-ux-frontend"
+        default:
+            return slug
+        }
+    }
+
+    public static func subchannelsMatch(_ lhs: String?, _ rhs: String?) -> Bool {
+        let a = canonicalSubchannelKey(lhs)
+        let b = canonicalSubchannelKey(rhs)
+        if !a.isEmpty && !b.isEmpty && a == b { return true }
+        let lRaw = (lhs ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rRaw = (rhs ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lRaw.isEmpty, !rRaw.isEmpty else { return false }
+        return lRaw == rRaw || lRaw.hasSuffix("/\(rRaw)") || rRaw.hasSuffix("/\(lRaw)")
+    }
+
+    private static func prefersDisplaySubchannelLabel(_ candidate: String, over existing: String) -> Bool {
+        let c = candidate.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let e = existing.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let cIsSlug = c == c.lowercased() && !c.contains(" ")
+        let eIsSlug = e == e.lowercased() && !e.contains(" ")
+        if eIsSlug && !cIsSlug { return true }
+        if !eIsSlug && cIsSlug { return false }
+        return c.count > e.count
+    }
+
     public static func subchannels(
         forProject project: String,
         from items: [SupervisorDecisionItem],
@@ -277,26 +351,37 @@ public enum SupervisorChannelGrouping {
         var displaySlug: [String: String] = [:]
 
         func leaf(of raw: String?) -> String? {
-            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-            let clean = raw.hasPrefix("#") ? String(raw.dropFirst()) : raw
-            let parts = clean.split(separator: "/").map(String.init)
-            let candidate = parts.count > 1 ? parts.dropFirst().joined(separator: "/") : clean
+            let candidate = subchannelLeaf(raw)
             guard !candidate.isEmpty, candidate.lowercased() != projKey, candidate.lowercased() != "general" else { return nil }
             return candidate
+        }
+
+        func recordLabel(_ key: String, _ candidate: String) {
+            if let existing = displaySlug[key] {
+                if prefersDisplaySubchannelLabel(candidate, over: existing) {
+                    displaySlug[key] = candidate
+                }
+            } else {
+                displaySlug[key] = candidate
+            }
         }
 
         for item in items {
             guard normalizeProject(explicit: item.project).lowercased() == projKey,
                   let sub = leaf(of: item.subchannel) else { continue }
-            let key = "\(projKey)/\(sub.lowercased())"
-            displaySlug[key] = displaySlug[key] ?? sub
+            let canon = canonicalSubchannelKey(sub)
+            guard !canon.isEmpty else { continue }
+            let key = "\(projKey)/\(canon)"
+            recordLabel(key, sub)
             waiting[key, default: 0] += 1
         }
         for session in sessions {
             guard normalizeProject(explicit: session.project, cwd: session.cwd).lowercased() == projKey,
                   let sub = leaf(of: session.subchannel) else { continue }
-            let key = "\(projKey)/\(sub.lowercased())"
-            displaySlug[key] = displaySlug[key] ?? sub
+            let canon = canonicalSubchannelKey(sub)
+            guard !canon.isEmpty else { continue }
+            let key = "\(projKey)/\(canon)"
+            recordLabel(key, sub)
             total[key, default: 0] += 1
             if session.state.lowercased() == "running" {
                 running[key, default: 0] += 1
@@ -336,9 +421,7 @@ public enum SupervisorChannelGrouping {
                 if sKey != targetKey { return false }
             }
             if let subchannel, !subchannel.isEmpty {
-                let targetSub = subchannel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let sSub = (s.subchannel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if sSub != targetSub && !sSub.hasSuffix("/\(targetSub)") { return false }
+                if !subchannelsMatch(s.subchannel, subchannel) { return false }
             }
             if let theme, !theme.isEmpty {
                 if s.theme.caseInsensitiveCompare(theme) != .orderedSame { return false }

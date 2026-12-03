@@ -153,3 +153,76 @@ test("POST /fleet/api/send with questionId transitions open non-prompt card imme
   assert.equal(res2.status, 200);
   assert.equal(supervisor.store.question(openPrompt.id)?.status, "open", "permission prompt cannot be cleared by plain text send");
 });
+
+test("Codex PR #444 fixes: permission prompts stay exempt from PR dedupe, queued direct replies link questionId before send, and embedded periods survive recommendation extraction", async (t) => {
+  // 1. Source kind='prompt' MUST NEVER be collapsed by canonical prRef dedupe.
+  const now = Date.now();
+  const qReady = {
+    id: "fq_ready_pr1",
+    status: "open",
+    kind: "ready",
+    mergeAsk: true,
+    threadKey: "paseo:srv.a",
+    prRef: "acme/repo#1",
+    title: "PR #1 ready",
+    body: "Ready to merge",
+    options: ["Merge PR", "Later"],
+    createdAt: new Date(now - 30_000).toISOString()
+  };
+  const qPerm = {
+    id: "fq_perm_pr1",
+    status: "open",
+    kind: "prompt",
+    threadKey: "paseo:srv.b",
+    prRef: "acme/repo#1",
+    title: "Allow running npm test?",
+    body: "Permission prompt on second thread for same PR",
+    options: ["Allow", "Deny"],
+    createdAt: new Date(now - 10_000).toISOString()
+  };
+  const prsByKey = new Map([["acme/repo#1", { ref: "acme/repo#1", state: "OPEN", ci: { state: "SUCCESS" }, mergeState: "CLEAN" }]]);
+  const deck = buildSupervisorDeck({ questions: [qReady, qPerm], actions: [], snapshot: { threads: [] } }, { prsByKey, now });
+  assert.equal(deck.cards.some((c) => c.id === qReady.id), true, "ready card kept");
+  assert.equal(deck.cards.some((c) => c.id === qPerm.id), true, "source kind=prompt permission card is exempt from PR dedupe");
+
+  // 2. POST /fleet/api/send passes questionId & questionAnswer into sendOwnerMessage BEFORE delivery (for queued recovery).
+  const dir = makeTempDir(t, "routes-send-link-");
+  const supervisor = new FleetSupervisor({ dataDir: dir, enableWatcher: false });
+  t.after(() => supervisor.stop?.());
+  const openAsk = supervisor.store.upsertQuestion({
+    dedupeKey: "ask:paseo:srv.q:1",
+    kind: "agent-ask",
+    threadKey: "paseo:srv.q",
+    title: "Proceed with staging rollout?",
+    body: "Waiting",
+    options: ["Proceed", "Hold"]
+  });
+  let receivedOpts = null;
+  supervisor.sendOwnerMessage = async (_key, _msg, opts) => {
+    receivedOpts = opts;
+    return { delivery: { status: "queued", route: "paseo-queue", detail: "Queued behind active turn" } };
+  };
+  const handler = createFleetRoute({ supervisor });
+  const res = await handler(
+    "POST",
+    "/fleet/api/send",
+    new URL("http://localhost/fleet/api/send"),
+    async () => ({ threadKey: "paseo:srv.q", message: "Proceed after checks pass", questionId: openAsk.id })
+  );
+  assert.equal(res.status, 200);
+  assert.equal(receivedOpts?.questionId, openAsk.id, "sendOwnerMessage receives questionId before queueing");
+  assert.equal(receivedOpts?.questionAnswer, "Proceed after checks pass", "sendOwnerMessage receives questionAnswer before queueing");
+  assert.equal(supervisor.store.question(openAsk.id)?.status, "answered");
+
+  // 3. Embedded periods (decimals, dotted scopes) stay intact in extracted recommendation items.
+  const view = buildDecisionView({
+    ctx: { goal: "Configure Gmail verification", decision: "Approve D1 and D2" },
+    options: ["Approve recommendations", "Hold"],
+    recommendation: "Approve recommendations: approve all stated recommendations.",
+    agentTexts: [
+      "D1: Set token lifetime to 0.5 hours; D2: Do not request gmail.modify until verification is approved."
+    ]
+  });
+  assert.ok(view.recommendation.items.some((s) => s.includes("0.5 hours")), `expected 0.5 hours intact, got ${JSON.stringify(view.recommendation.items)}`);
+  assert.ok(view.recommendation.items.some((s) => s.includes("gmail.modify until verification is approved")), `expected gmail.modify intact, got ${JSON.stringify(view.recommendation.items)}`);
+});

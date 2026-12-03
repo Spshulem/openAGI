@@ -1890,13 +1890,14 @@ export function buildSupervisorDeck(
   const dedupedAllQuestionCards = [];
   for (const card of allQuestionCards) {
     const srcQ = questionById.get(card?.questionId ?? card?.id) ?? null;
+    const isPermissionPrompt = srcQ?.kind === "prompt" || card?.kind === "permission";
     const isStructuredChoice = srcQ?.kind === "agent-card" && Boolean(srcQ?.meta?.cardId);
     const isPrLifecycleCard = ["merge_ready", "pr_ready", "ci_failed"].includes(card?.kind)
       || srcQ?.kind === "ready"
       || srcQ?.mergeAsk === true;
     const hasExplicitPrRef = Boolean(srcQ?.prRef && parsePrRef(srcQ.prRef));
     const canonicalPr = card?.needsYou !== false
-      && card?.kind !== "permission"
+      && !isPermissionPrompt
       && !isStructuredChoice
       && (isPrLifecycleCard || hasExplicitPrRef)
       && typeof card?.prRef === "string"

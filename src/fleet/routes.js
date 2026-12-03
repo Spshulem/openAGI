@@ -1059,22 +1059,30 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         if (!message || message.length > SEND_MAX) return fail(400, `Message must be 1-${SEND_MAX} characters.`);
         if (typeof supervisor.sendOwnerMessage !== "function") return fail(503, "Sending is not available.");
         const idempotencyKey = typeof body?.idempotencyKey === "string" && /^[A-Za-z0-9_.:-]{1,160}$/.test(body.idempotencyKey) ? body.idempotencyKey : null;
+        const questionId = typeof body?.questionId === "string" && ID_PATTERN.test(body.questionId.trim())
+          ? body.questionId.trim()
+          : null;
+        const linkedOpenQ = questionId ? (supervisor.store?.question?.(questionId) ?? null) : null;
+        const canLinkQuestion = Boolean(
+          linkedOpenQ
+          && linkedOpenQ.status === "open"
+          && linkedOpenQ.threadKey === threadKey
+          && linkedOpenQ.kind !== "prompt"
+        );
         const extraOpts = {
           ...sendOptions,
           ...(typeof body?.queue === "boolean" ? { queue: body.queue } : {}),
           ...(images?.length ? { images } : {}),
           ...(files?.length ? { files } : {}),
           ...(idempotencyKey ? { idempotencyKey } : {}),
+          ...(canLinkQuestion ? { questionId, questionAnswer: message } : {}),
           // Pinned to this chat (a local-file handoff relayed by the main):
           // refused rather than redirected after a provider failover.
           ...(body?.exactThread === true ? { exactThread: true } : {})
         };
         const result = await supervisor.sendOwnerMessage(threadKey, message, extraOpts);
-        const questionId = typeof body?.questionId === "string" && ID_PATTERN.test(body.questionId.trim())
-          ? body.questionId.trim()
-          : null;
         const deliveryStatus = result?.delivery?.status;
-        if (questionId && (deliveryStatus === "sent" || deliveryStatus === "queued")) {
+        if (canLinkQuestion && (deliveryStatus === "sent" || deliveryStatus === "queued")) {
           const openQ = supervisor.store?.question?.(questionId) ?? null;
           if (openQ && openQ.status === "open" && openQ.threadKey === threadKey && openQ.kind !== "prompt") {
             supervisor.store.answerQuestion(questionId, message);
