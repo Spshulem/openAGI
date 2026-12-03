@@ -21,6 +21,7 @@ final class CodingWorkspaceClient: ObservableObject {
   private let baseURLOverride: URL?
   private let tokenOverride: String?
   private var activeProjectFilterId: String? = nil
+  private var activeIncludeArchived: Bool = false
   private var chatsRequestGeneration: Int = 0
   private var searchRequestGeneration: Int = 0
 
@@ -93,8 +94,9 @@ final class CodingWorkspaceClient: ObservableObject {
     }
   }
 
-  func refresh(projectId: String? = nil, includeArchived: Bool = true) async {
+  func refresh(projectId: String? = nil, includeArchived: Bool = false) async {
     activeProjectFilterId = projectId
+    activeIncludeArchived = includeArchived
     chatsRequestGeneration += 1
     let generation = chatsRequestGeneration
     isLoading = true
@@ -103,8 +105,7 @@ final class CodingWorkspaceClient: ObservableObject {
       if generation == chatsRequestGeneration { isLoading = false }
     }
     do {
-      let arch = includeArchived ? "1" : "0"
-      async let projRes = request(CodingProjectsResponse.self, path: "/coding/api/projects?includeArchived=\(arch)")
+      async let projRes = request(CodingProjectsResponse.self, path: "/coding/api/projects?includeArchived=1")
       async let chatsRes = request(CodingChatsResponse.self, path: chatsQueryPath(projectId: projectId, includeArchived: includeArchived))
       let (p, c) = try await (projRes, chatsRes)
       guard generation == chatsRequestGeneration else { return }
@@ -117,12 +118,13 @@ final class CodingWorkspaceClient: ObservableObject {
     }
   }
 
-  func refreshCurrentScope(includeArchived: Bool = true) async {
-    await refresh(projectId: activeProjectFilterId, includeArchived: includeArchived)
+  func refreshCurrentScope(includeArchived: Bool? = nil) async {
+    await refresh(projectId: activeProjectFilterId, includeArchived: includeArchived ?? activeIncludeArchived)
   }
 
-  func loadChats(projectId: String?, includeArchived: Bool = true) async {
+  func loadChats(projectId: String?, includeArchived: Bool = false) async {
     activeProjectFilterId = projectId
+    activeIncludeArchived = includeArchived
     chatsRequestGeneration += 1
     let generation = chatsRequestGeneration
     isLoading = true
@@ -253,7 +255,7 @@ final class CodingWorkspaceClient: ObservableObject {
       let res = try await request(CodingImportRunResponse.self, path: "/coding/api/import/run", method: "POST", body: body, timeout: 180)
       lastImportJob = res.job
       importPreview = nil
-      await refreshCurrentScope(includeArchived: true)
+      await refreshCurrentScope()
       return true
     } catch {
       errorMessage = error.localizedDescription

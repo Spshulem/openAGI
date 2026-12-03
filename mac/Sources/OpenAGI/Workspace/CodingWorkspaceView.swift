@@ -43,7 +43,7 @@ struct CodingWorkspaceView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     .task {
-      await client.refresh(projectId: selectedProjectId, includeArchived: true)
+      await client.refresh(projectId: selectedProjectId, includeArchived: includeArchived)
       reconcileSelection()
     }
     .onChange(of: selectedProjectId) { _, newProjectId in
@@ -54,8 +54,8 @@ struct CodingWorkspaceView: View {
         isSearchInFlight = true
       }
       Task {
-        await client.loadChats(projectId: newProjectId, includeArchived: true)
-        guard selectedProjectId == newProjectId else { return }
+        await client.loadChats(projectId: newProjectId, includeArchived: archivedFlag)
+        guard selectedProjectId == newProjectId && includeArchived == archivedFlag else { return }
         if activeSearch && !trimmedQuery.isEmpty {
           let currentQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
           if isSearching && includeArchived == archivedFlag && currentQuery == trimmedQuery {
@@ -69,32 +69,36 @@ struct CodingWorkspaceView: View {
             }
           }
         }
-        if selectedProjectId == newProjectId {
+        if selectedProjectId == newProjectId && includeArchived == archivedFlag {
           reconcileSelection()
         }
       }
     }
     .onChange(of: includeArchived) { _, newIncludeArchived in
-      reconcileSelection()
       let activeSearch = isSearching
       let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
       let projectId = selectedProjectId
       if activeSearch && !trimmedQuery.isEmpty {
         isSearchInFlight = true
-        Task {
-          guard includeArchived == newIncludeArchived
-            && selectedProjectId == projectId
-            && isSearching
-            && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedQuery
-          else { return }
-          await client.search(query: trimmedQuery, projectId: projectId, includeArchived: newIncludeArchived)
-          if includeArchived == newIncludeArchived
-            && selectedProjectId == projectId
-            && isSearching
-            && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedQuery
-          {
-            isSearchInFlight = false
+      }
+      Task {
+        await client.loadChats(projectId: projectId, includeArchived: newIncludeArchived)
+        guard includeArchived == newIncludeArchived && selectedProjectId == projectId else { return }
+        if activeSearch && !trimmedQuery.isEmpty {
+          let currentQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+          if isSearching && includeArchived == newIncludeArchived && currentQuery == trimmedQuery {
+            await client.search(query: trimmedQuery, projectId: projectId, includeArchived: newIncludeArchived)
+            if includeArchived == newIncludeArchived
+              && selectedProjectId == projectId
+              && isSearching
+              && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedQuery
+            {
+              isSearchInFlight = false
+            }
           }
+        }
+        if includeArchived == newIncludeArchived && selectedProjectId == projectId {
+          reconcileSelection()
         }
       }
     }

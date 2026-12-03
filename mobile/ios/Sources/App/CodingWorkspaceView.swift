@@ -152,8 +152,25 @@ struct CodingProjectsView: View {
         .task {
             await loadAll()
         }
-        .onChange(of: selectedProjectId) { _, _ in
-            Task { await loadChatsForSelectedProject() }
+        .onChange(of: selectedProjectId) { _, newProjectId in
+            let targetArchived = includeArchived
+            Task {
+                await loadChatsForSelectedProject()
+                guard selectedProjectId == newProjectId && includeArchived == targetArchived else { return }
+                if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    await runSearch()
+                }
+            }
+        }
+        .onChange(of: includeArchived) { _, newIncludeArchived in
+            let targetProjectId = selectedProjectId
+            Task {
+                await loadChatsForSelectedProject()
+                guard includeArchived == newIncludeArchived && selectedProjectId == targetProjectId else { return }
+                if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    await runSearch()
+                }
+            }
         }
         .onChange(of: searchText) { _, newValue in
             if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -165,6 +182,7 @@ struct CodingProjectsView: View {
 
     private func loadAll() async {
         let requestedProjectId = selectedProjectId
+        let requestedArchived = includeArchived
         chatsRequestGeneration += 1
         let generation = chatsRequestGeneration
         loading = true
@@ -174,9 +192,12 @@ struct CodingProjectsView: View {
         }
         do {
             async let p = model.client.codingProjects(includeArchived: true)
-            async let c = model.client.codingChats(projectId: requestedProjectId, includeArchived: true)
+            async let c = model.client.codingChats(projectId: requestedProjectId, includeArchived: requestedArchived)
             let (fetchedProjects, fetchedChats) = try await (p, c)
-            guard generation == chatsRequestGeneration && selectedProjectId == requestedProjectId else { return }
+            guard generation == chatsRequestGeneration,
+                  selectedProjectId == requestedProjectId,
+                  includeArchived == requestedArchived
+            else { return }
             projects = fetchedProjects
             chats = fetchedChats
         } catch {
@@ -188,6 +209,7 @@ struct CodingProjectsView: View {
 
     private func loadChatsForSelectedProject() async {
         let requestedProjectId = selectedProjectId
+        let requestedArchived = includeArchived
         chatsRequestGeneration += 1
         let generation = chatsRequestGeneration
         loading = true
@@ -196,8 +218,11 @@ struct CodingProjectsView: View {
             if generation == chatsRequestGeneration { loading = false }
         }
         do {
-            let fetchedChats = try await model.client.codingChats(projectId: requestedProjectId, includeArchived: true)
-            guard generation == chatsRequestGeneration && selectedProjectId == requestedProjectId else { return }
+            let fetchedChats = try await model.client.codingChats(projectId: requestedProjectId, includeArchived: requestedArchived)
+            guard generation == chatsRequestGeneration,
+                  selectedProjectId == requestedProjectId,
+                  includeArchived == requestedArchived
+            else { return }
             chats = fetchedChats
         } catch {
             if generation == chatsRequestGeneration {
@@ -224,7 +249,8 @@ struct CodingProjectsView: View {
             let hits = try await model.client.codingSearch(query: trimmed, projectId: requestedProjectId, includeArchived: requestedArchived)
             guard generation == searchRequestGeneration,
                   searchText.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
-                  selectedProjectId == requestedProjectId
+                  selectedProjectId == requestedProjectId,
+                  includeArchived == requestedArchived
             else { return }
             searchHits = hits
             // Fetch metadata for any search-hit chats outside the initial 200-chat list.
