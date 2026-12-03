@@ -5,7 +5,21 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { repoFromRemote } from "../../fleet/contracts.js";
 import { isSecretFile, redactCodingText, stripSecretFields } from "../redact.js";
+
+function normalizePaseoRepoSlug(projectKey) {
+  const raw = typeof projectKey === "string" ? projectKey.trim() : "";
+  if (!raw) return null;
+  const cleaned = redactCodingText(raw).text;
+  const withoutPrefix = cleaned.replace(/^remote:/i, "").trim();
+  const fromRemote = repoFromRemote(withoutPrefix)
+    ?? repoFromRemote(withoutPrefix.includes("://") || withoutPrefix.startsWith("git@") ? withoutPrefix : `https://${withoutPrefix}`);
+  if (fromRemote) return fromRemote;
+  const slashMatch = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(withoutPrefix);
+  if (slashMatch) return slashMatch[1];
+  return cleaned;
+}
 
 const PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/g;
 
@@ -77,7 +91,7 @@ function readJsonSafe(filePath) {
 }
 
 export async function scanPaseoSource({
-  paseoHome = path.join(os.homedir(), ".paseo"),
+  paseoHome = process.env.PASEO_HOME || path.join(os.homedir(), ".paseo"),
   hostNodeId = "local",
   serverId = "local",
   timelineFetcher = null,
@@ -187,7 +201,7 @@ export async function scanPaseoSource({
         title: titleRedacted.text,
         project: {
           name: projectNameRed.text,
-          repoSlug: prj?.projectKey ? redactCodingText(String(prj.projectKey)).text : null,
+          repoSlug: normalizePaseoRepoSlug(prj?.projectKey ?? prj?.repoSlug ?? null),
           rootPath: prj?.rootPath ?? ws?.mainRepoRoot ?? sanitized.cwd ?? null
         },
         workspace: {

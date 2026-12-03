@@ -88,6 +88,35 @@ export function createCodingRoute({
 
         if (parts[2] === "verify-resumable") {
           if (method !== "POST") return fail(405, "Use POST.");
+          const localId = typeof localHostNodeId === "function" ? localHostNodeId() : String(localHostNodeId);
+          const chatHost = chat.executionBinding?.hostNodeId ?? chat.hostNodeId ?? localId;
+          const isRemote = Boolean(chatHost && chatHost !== "local" && chatHost !== localId);
+          if (isRemote) {
+            if (typeof nodeDispatch !== "function") {
+              return fail(503, "Remote node dispatch is unavailable for verify-resumable.");
+            }
+            const workspace = chat.workspaceId
+              ? store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) ?? null
+              : null;
+            const verdict = await nodeDispatch(chatHost, CODING_IMPORT_CAPABILITY_ID, "verify_resumable", {
+              chat: {
+                runner: chat.executionBinding?.runner ?? chat.provider,
+                externalRef: chat.executionBinding?.externalRef ?? null,
+                cwd: workspace?.cwd ?? null,
+                archived: Boolean(chat.archivedAt),
+                metadata: chat.metadata ?? {}
+              }
+            });
+            const updated = store.updateChat(chatId, {
+              executionState: verdict?.executionState ?? "history_only",
+              historyOnlyReason: verdict?.historyOnlyReason ?? null,
+              executionBinding: {
+                ...(chat.executionBinding ?? {}),
+                mode: verdict?.executionState ?? "history_only"
+              }
+            });
+            return ok({ chat: updated });
+          }
           const opts = importerOptions();
           const updated = verifyChatResumable({
             store,
@@ -138,10 +167,11 @@ export function createCodingRoute({
         if (method !== "POST") return fail(405, "Use POST.");
         const body = (await readBody?.()) ?? {};
         const localId = typeof localHostNodeId === "function" ? localHostNodeId() : String(localHostNodeId);
-        const hostNodeId = typeof body.hostNodeId === "string" && body.hostNodeId.trim()
+        const requestedHost = typeof body.hostNodeId === "string" && body.hostNodeId.trim()
           ? body.hostNodeId.trim()
           : localId;
-        const isRemote = hostNodeId !== localId && hostNodeId !== "local";
+        const hostNodeId = requestedHost === "local" ? localId : requestedHost;
+        const isRemote = hostNodeId !== localId;
         const opts = importerOptions();
 
         if (parts[1] === "preview") {

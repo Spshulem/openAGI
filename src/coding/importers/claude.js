@@ -202,7 +202,7 @@ export function classifyClaudeExecutability({
 }
 
 export async function scanClaudeSource({
-  claudeHome = path.join(os.homedir(), ".claude"),
+  claudeHome = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"),
   hostNodeId = "local",
   sinceMs = 0,
   includeSubagents = true,

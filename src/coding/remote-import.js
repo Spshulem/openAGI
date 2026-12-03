@@ -7,8 +7,8 @@ import crypto from "node:crypto";
 import { createCanonicalId, provenanceKey } from "./store.js";
 import { candidateMatchesSelection, discoverLocalSources, previewImport } from "./importers/index.js";
 import { scanPaseoSource } from "./importers/paseo.js";
-import { scanCodexSource } from "./importers/codex.js";
-import { scanClaudeSource } from "./importers/claude.js";
+import { classifyCodexExecutability, scanCodexSource } from "./importers/codex.js";
+import { classifyClaudeExecutability, scanClaudeSource } from "./importers/claude.js";
 import { redactCodingEvent, redactCodingText, stripSecretFields } from "./redact.js";
 
 export const CODING_IMPORT_CAPABILITY_ID = "coding-import";
@@ -73,18 +73,39 @@ function splitEventForBudget(ev, maxEventBytes) {
   return parts;
 }
 
-function boundArtifactForBudget(art, maxArtifactBytes) {
+function splitArtifactForBudget(art, maxArtifactBytes) {
   const name = String(art?.name ?? "artifact");
-  const rawContent = typeof art?.content === "string"
-    ? redactCodingText(art.content).text
-    : JSON.stringify(stripSecretFields(art?.content ?? "").value);
-  const candidate = { name, content: rawContent };
-  if (byteSize(candidate) <= maxArtifactBytes) return candidate;
-  const overhead = byteSize({ name, content: "" }) + 64;
-  return {
+  const isJson = typeof art?.content !== "string";
+  const rawContent = isJson
+    ? JSON.stringify(stripSecretFields(art?.content ?? "").value)
+    : redactCodingText(art.content).text;
+  const candidate = { name, content: rawContent, isJson };
+  if (byteSize(candidate) <= maxArtifactBytes) return [candidate];
+
+  const overhead = byteSize({ name, content: "", isJson, chunkIndex: 999, chunkCount: 999 }) + 64;
+  const chunkBudget = Math.max(256, maxArtifactBytes - overhead);
+  const slices = [];
+  let offset = 0;
+  while (offset < rawContent.length) {
+    let end = Math.min(rawContent.length, offset + chunkBudget);
+    while (end > offset + 1 && Buffer.byteLength(rawContent.slice(offset, end), "utf8") > chunkBudget) {
+      end = offset + Math.max(1, Math.floor((end - offset) * 0.85));
+    }
+    if (end > offset && end < rawContent.length) {
+      const code = rawContent.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    }
+    if (end <= offset) end = offset + 1;
+    slices.push(rawContent.slice(offset, end));
+    offset = end;
+  }
+  return slices.map((content, chunkIndex) => ({
     name,
-    content: fitTextToBytes(rawContent, Math.max(256, maxArtifactBytes - overhead))
-  };
+    content,
+    isJson,
+    chunkIndex,
+    chunkCount: slices.length
+  }));
 }
 
 function buildByteBoundedRecords({ metadata, events, artifacts, watermark, maxRecordBytes }) {
@@ -96,7 +117,10 @@ function buildByteBoundedRecords({ metadata, events, artifacts, watermark, maxRe
   for (const ev of events ?? []) {
     expandedEvents.push(...splitEventForBudget(ev, payloadBudget));
   }
-  const boundedArtifacts = (artifacts ?? []).map((art) => boundArtifactForBudget(art, payloadBudget));
+  const expandedArtifacts = [];
+  for (const art of artifacts ?? []) {
+    expandedArtifacts.push(...splitArtifactForBudget(art, payloadBudget));
+  }
 
   const records = [];
   let curEvents = [];
@@ -118,7 +142,7 @@ function buildByteBoundedRecords({ metadata, events, artifacts, watermark, maxRe
 
   let curArts = [];
   let curArtBytes = metaOverhead;
-  for (const art of boundedArtifacts) {
+  for (const art of expandedArtifacts) {
     const artBytes = byteSize(art) + 2;
     if (curArts.length > 0 && curArtBytes + artBytes > safeMax) {
       records.push({ metadata, events: [], artifacts: curArts, watermark: null });
@@ -355,13 +379,62 @@ export function createCodingImportCapability({
         };
       }
       if (operation === "verify_resumable") {
+        const checkedAt = new Date().toISOString();
+        const classifyOne = (target) => {
+          const runner = String(target?.runner ?? target?.sourceKind ?? target?.provider ?? "").toLowerCase();
+          const cwd = target?.cwd ?? null;
+          const archived = Boolean(target?.archived);
+          const extId = target?.externalId ?? target?.externalRef ?? null;
+          const meta = target?.metadata ?? {};
+          if (runner === "paseo") {
+            return archived
+              ? { executionState: "history_only", historyOnlyReason: "paseo_archived" }
+              : { executionState: "linked_live", historyOnlyReason: null };
+          }
+          if (runner === "codex") {
+            return classifyCodexExecutability({
+              cwd,
+              archived,
+              writerLocked: writerLocks instanceof Set ? writerLocks.has(extId) : Boolean(writerLocks?.[extId]),
+              originator: meta.originator ?? null,
+              source: meta.source ?? null,
+              threadSource: meta.threadSource ?? null,
+              codexBinaryAvailable,
+              ...(isDirectory ? { isDirectory } : {})
+            });
+          }
+          if (runner === "claude") {
+            return classifyClaudeExecutability({
+              cwd,
+              conductorHosted: meta.conductorHosted !== undefined
+                ? Boolean(meta.conductorHosted)
+                : /\/\.?conductor\//i.test(String(cwd ?? "")),
+              claudeBinaryAvailable,
+              ...(isDirectory ? { isDirectory } : {})
+            });
+          }
+          return { executionState: "history_only", historyOnlyReason: "unsupported_runner" };
+        };
+
+        if (payload.chat || payload.runner || payload.provider) {
+          const target = payload.chat ?? payload;
+          const verdict = classifyOne(target);
+          return {
+            hostNodeId,
+            checkedAt,
+            ...verdict,
+            codexBinaryAvailable,
+            claudeBinaryAvailable
+          };
+        }
         const refs = Array.isArray(payload.externalRefs) ? payload.externalRefs : [];
         return {
           hostNodeId,
           results: refs.map((ref) => ({
             externalId: ref.externalId,
             sourceKind: ref.sourceKind,
-            checkedAt: new Date().toISOString(),
+            checkedAt,
+            ...classifyOne(ref),
             codexBinaryAvailable,
             claudeBinaryAvailable
           }))
@@ -401,6 +474,7 @@ export async function pullRemoteImport({
   let newChats = 0;
   let dedupedAliases = 0;
   let lastPrivacy = { skippedSecretFiles: [], droppedFields: [], redactedTokens: 0 };
+  const pendingArtifacts = new Map();
 
   store.saveImportJob({
     jobId: activeJobId,
@@ -516,7 +590,33 @@ export async function pullRemoteImport({
         else if (res.deduped) eventsDeduped += 1;
       }
       for (const art of item.artifacts ?? []) {
-        store.writeArtifact(chatId, art.name, art.content);
+        if (Number.isInteger(art.chunkCount) && art.chunkCount > 1 && Number.isInteger(art.chunkIndex)) {
+          const key = `${chatId}\0${art.name}`;
+          let entry = pendingArtifacts.get(key);
+          if (!entry || entry.chunkCount !== art.chunkCount) {
+            entry = { chunkCount: art.chunkCount, isJson: Boolean(art.isJson), parts: new Array(art.chunkCount), received: 0 };
+            pendingArtifacts.set(key, entry);
+          }
+          if (entry.parts[art.chunkIndex] === undefined) {
+            entry.parts[art.chunkIndex] = String(art.content ?? "");
+            entry.received += 1;
+          }
+          if (entry.received >= entry.chunkCount) {
+            const fullRaw = entry.parts.join("");
+            pendingArtifacts.delete(key);
+            let finalContent = fullRaw;
+            if (entry.isJson) {
+              try { finalContent = JSON.parse(fullRaw); } catch { finalContent = fullRaw; }
+            }
+            store.writeArtifact(chatId, art.name, finalContent);
+          }
+        } else {
+          let finalContent = art.content;
+          if (art.isJson && typeof finalContent === "string") {
+            try { finalContent = JSON.parse(finalContent); } catch { /* keep string */ }
+          }
+          store.writeArtifact(chatId, art.name, finalContent);
+        }
       }
       if (item.watermark?.key) {
         store.saveWatermark(item.watermark.key, item.watermark);

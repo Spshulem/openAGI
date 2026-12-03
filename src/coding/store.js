@@ -160,8 +160,60 @@ export class CodingStore {
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const meta = readJsonFile(path.join(this.chatsDir, entry.name, "meta.json"), null);
-      if (meta?.chatId) this.chatsCache.set(meta.chatId, meta);
+      if (meta?.chatId) {
+        this.chatsCache.set(meta.chatId, meta);
+        this._reconcileChatMetaFromLog(meta);
+      }
     }
+  }
+
+  _reconcileChatMetaFromLog(chat) {
+    if (!chat?.chatId) return chat;
+    const eventsPath = this._chatEventsPath(chat.chatId);
+    if (!fs.existsSync(eventsPath)) return chat;
+    let raw = "";
+    try { raw = fs.readFileSync(eventsPath, "utf8"); } catch { return chat; }
+    let maxSeq = 0;
+    let count = 0;
+    let latestPreview = null;
+    let latestTs = null;
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const ev = JSON.parse(line);
+        count += 1;
+        const seq = Number(ev.seq);
+        if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
+        if (ev.text && (ev.role === "user" || ev.role === "assistant")) {
+          latestPreview = capSnippet(ev.text);
+        }
+        if (ev.ts && (!latestTs || String(ev.ts) > String(latestTs))) {
+          latestTs = ev.ts;
+        }
+      } catch { /* ignore truncated line */ }
+    }
+    const targetSeq = Math.max(maxSeq, count);
+    let dirty = false;
+    if (targetSeq > (chat.lastSeq ?? 0)) {
+      chat.lastSeq = targetSeq;
+      dirty = true;
+    }
+    if (count > (chat.eventCount ?? 0)) {
+      chat.eventCount = count;
+      dirty = true;
+    }
+    if (latestPreview && !chat.lastMessagePreview) {
+      chat.lastMessagePreview = latestPreview;
+      dirty = true;
+    }
+    if (latestTs && String(latestTs) > String(chat.updatedAt ?? "")) {
+      chat.updatedAt = latestTs;
+      dirty = true;
+    }
+    if (dirty) {
+      this._writeChatMeta(chat);
+    }
+    return chat;
   }
 
   async _initIndex() {
@@ -622,6 +674,7 @@ export class CodingStore {
     if (dedupe && (cleanEvent.sourceEventKey || contentFingerprint)) {
       const { keys, contentFingerprints } = this._existingEventKeys(chatId);
       if (cleanEvent.sourceEventKey && keys.has(cleanEvent.sourceEventKey)) {
+        this._reconcileChatMetaFromLog(chat);
         return { appended: false, deduped: true, redactedCount, droppedFields };
       }
       if (contentFingerprint && contentFingerprints.has(contentFingerprint)) {
@@ -631,6 +684,7 @@ export class CodingStore {
         // backfill) or when no sourceEventKey identifies distinct same-source events.
         const sameSourceDistinctKey = Boolean(cleanEvent.sourceEventKey) && existingSources.has(incomingSource);
         if (!sameSourceDistinctKey) {
+          this._reconcileChatMetaFromLog(chat);
           return { appended: false, deduped: true, redactedCount, droppedFields };
         }
       }

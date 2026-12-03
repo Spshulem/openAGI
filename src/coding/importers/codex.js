@@ -293,7 +293,7 @@ export function classifyCodexExecutability({
 }
 
 export async function scanCodexSource({
-  codexHome = path.join(os.homedir(), ".codex"),
+  codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
   hostNodeId = "local",
   includeArchived = true,
   sinceMs = 0,

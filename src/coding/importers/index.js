@@ -77,7 +77,7 @@ async function scanSelectedSources({
 
   if (activeSources.includes("paseo")) {
     scans.push(await scanPaseoSource({
-      paseoHome: roots.paseoHome ?? path.join(home, ".paseo"),
+      paseoHome: roots.paseoHome ?? (process.env.PASEO_HOME || path.join(home, ".paseo")),
       hostNodeId,
       serverId: roots.paseoServerId ?? "local",
       timelineFetcher,
@@ -87,7 +87,7 @@ async function scanSelectedSources({
   }
   if (activeSources.includes("codex")) {
     scans.push(await scanCodexSource({
-      codexHome: roots.codexHome ?? path.join(home, ".codex"),
+      codexHome: roots.codexHome ?? (process.env.CODEX_HOME || path.join(home, ".codex")),
       hostNodeId,
       includeArchived,
       sinceMs,
@@ -98,7 +98,7 @@ async function scanSelectedSources({
   }
   if (activeSources.includes("claude")) {
     scans.push(await scanClaudeSource({
-      claudeHome: roots.claudeHome ?? path.join(home, ".claude"),
+      claudeHome: roots.claudeHome ?? (process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude")),
       hostNodeId,
       sinceMs,
       includeSubagents,
