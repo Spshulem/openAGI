@@ -14,10 +14,12 @@ import path from "node:path";
 import test from "node:test";
 import { exportCodingBundle } from "../src/coding/export.js";
 import { parseClaudeTranscriptChunk } from "../src/coding/importers/claude.js";
-import { parseCodexRolloutChunk } from "../src/coding/importers/codex.js";
+import { parseCodexRolloutChunk, scanCodexSource } from "../src/coding/importers/codex.js";
 import { runImport, verifyChatResumable } from "../src/coding/importers/index.js";
-import { createCodingImportCapability, pullRemoteImport } from "../src/coding/remote-import.js";
+import { scanPaseoSource } from "../src/coding/importers/paseo.js";
+import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability, pullRemoteImport } from "../src/coding/remote-import.js";
 import { CodingStore } from "../src/coding/store.js";
+import { createHostedInterface } from "../src/hosted-interface.js";
 
 test("PR #426 regressions: export pagination, remote selection & chunk cap, partial JSONL tail, PEM pre-truncation redaction, ownership metadata, and same-source dedup", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice1-reg-"));
@@ -216,4 +218,221 @@ test("PR #426 regressions: export pagination, remote selection & chunk cap, part
   for (const sz of chunkSizes) {
     assert.ok(sz <= 16_384, `chunk size ${sz} exceeded maxBytes 16384`);
   }
+});
+
+test("PR #426 round-2 regressions: rebuildIndex >500, async Codex state_5.sqlite, mirrored Codex dedup, remote Claude flags, Paseo metadata redaction, primary lifecycle refresh, and cached import capability", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice1-r2-"));
+  const dataDir = path.join(tmp, "data");
+  const store = new CodingStore({ dataDir });
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. rebuildIndexFromEvents indexes beyond 500 events
+  const proj = store.upsertProject({ name: "idx", repoSlug: "acme/idx", hostNodeId: "local" });
+  const bigChat = store.createChat({ projectId: proj.projectId, title: "Rebuild >500" });
+  for (let i = 1; i <= 510; i++) {
+    await store.appendEvent(bigChat.chatId, {
+      type: "message",
+      role: "assistant",
+      text: i === 509 ? "needle_event_five_hundred_nine_unique" : `Filler line ${i}`,
+      sourceEventKey: `local:idx:${i}`,
+      ts: new Date(1_700_000_000_000 + i * 1000).toISOString()
+    }, { dedupe: false });
+  }
+  await store.rebuildIndexFromEvents();
+  const hits = await store.search("needle_event_five_hundred_nine_unique");
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].chatId, bigChat.chatId);
+
+  // 2. Codex mirrored response_item + event_msg collapses into one event while distinct same-kind stays
+  const mirrorFile = path.join(tmp, "rollout-mirror.jsonl");
+  fs.writeFileSync(mirrorFile, [
+    JSON.stringify({ type: "response_item", timestamp: "2026-12-01T12:00:00Z", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Deploy now" }] } }),
+    JSON.stringify({ type: "event_msg", timestamp: "2026-12-01T12:00:00Z", payload: { type: "user_message", message: "Deploy now" } }),
+    JSON.stringify({ type: "response_item", timestamp: "2026-12-01T12:00:01Z", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Deployed ok" }] } }),
+    JSON.stringify({ type: "event_msg", timestamp: "2026-12-01T12:00:01Z", payload: { type: "agent_message", message: "Deployed ok" } }),
+    JSON.stringify({ type: "event_msg", timestamp: "2026-12-01T12:00:02Z", payload: { type: "agent_message", message: "Second distinct update" } })
+  ].join("\n") + "\n", "utf8");
+  const mirrorParsed = parseCodexRolloutChunk(mirrorFile, { startByteOffset: 0, sessionId: "s_mir" });
+  assert.equal(mirrorParsed.events.length, 3);
+  assert.deepEqual(mirrorParsed.events.map((e) => e.text), ["Deploy now", "Deployed ok", "Second distinct update"]);
+
+  // 3. Async readStateCatalog reads real SQLite state_5.sqlite catalog
+  const codexHome = path.join(tmp, "codex-sql");
+  const workDir = path.join(tmp, "repo-sql");
+  fs.mkdirSync(path.join(codexHome, "sessions", "2026", "12", "01"), { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  const { DatabaseSync } = await import("node:sqlite");
+  const sqlDb = new DatabaseSync(path.join(codexHome, "state_5.sqlite"));
+  sqlDb.exec(`
+    CREATE TABLE threads (
+      id TEXT PRIMARY KEY, rollout_path TEXT, updated_at_ms INTEGER, source TEXT,
+      cwd TEXT, title TEXT, archived INTEGER, git_branch TEXT, git_origin_url TEXT,
+      model TEXT, thread_source TEXT, originator TEXT
+    );
+  `);
+  const sqlRollout = path.join(codexHome, "sessions", "2026", "12", "01", "rollout-2026-12-01T00-00-00-019c3333-3333-7000-8000-000000000003.jsonl");
+  fs.writeFileSync(sqlRollout, JSON.stringify({
+    type: "response_item",
+    timestamp: "2026-12-01T12:00:00Z",
+    payload: { type: "message", role: "user", content: [{ type: "input_text", text: "From sqlite" }] }
+  }) + "\n", "utf8");
+  sqlDb.prepare(`INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    "019c3333-3333-7000-8000-000000000003",
+    sqlRollout,
+    Date.now(),
+    "vscode",
+    workDir,
+    "Catalog Title From SQLite",
+    1,
+    "feat/sql",
+    "https://github.com/acme/sqlrepo.git",
+    "gpt-5-codex",
+    "vscode",
+    "Codex Desktop"
+  );
+  sqlDb.close();
+  const codexScan = await scanCodexSource({ codexHome, hostNodeId: "local", includeArchived: true });
+  assert.equal(codexScan.candidates.length, 1);
+  assert.equal(codexScan.candidates[0].title, "Catalog Title From SQLite");
+  assert.equal(codexScan.candidates[0].executionState, "history_only");
+  assert.equal(codexScan.candidates[0].historyOnlyReason, "archived");
+  assert.equal(codexScan.candidates[0].workspace.branch, "feat/sql");
+
+  // 4. Remote import forwards includeSubagents & includeThinking to Claude scanner
+  const claudeHome = path.join(tmp, "claude-flags");
+  const claudeProj = path.join(claudeHome, "projects", "p1");
+  fs.mkdirSync(path.join(claudeProj, "sess-main", "subagents"), { recursive: true });
+  fs.writeFileSync(path.join(claudeProj, "sess-main.jsonl"), JSON.stringify({
+    type: "assistant",
+    uuid: "u_think",
+    cwd: workDir,
+    timestamp: "2026-12-01T12:00:00Z",
+    message: { content: [{ type: "thinking", thinking: "secret chain of thought" }, { type: "text", text: "Visible answer" }] }
+  }) + "\n", "utf8");
+  fs.writeFileSync(path.join(claudeProj, "sess-main", "subagents", "agent-sub1.jsonl"), JSON.stringify({
+    type: "user",
+    uuid: "u_sub",
+    cwd: workDir,
+    timestamp: "2026-12-01T12:00:01Z",
+    message: { content: [{ type: "text", text: "Subagent task" }] }
+  }) + "\n", "utf8");
+  const remoteCap = createCodingImportCapability({ hostNodeId: "remote-1", roots: { claudeHome, codexHome } });
+  const noSub = await remoteCap.invoke("pull_chunk", {
+    jobId: "job_nosub",
+    sources: ["claude"],
+    selection: { includeSubagents: false, includeThinking: true },
+    maxBytes: 64_000
+  });
+  const withSub = await remoteCap.invoke("pull_chunk", {
+    jobId: "job_withsub",
+    sources: ["claude"],
+    selection: { includeSubagents: true, includeThinking: false },
+    maxBytes: 64_000
+  });
+  const extIds = new Set(noSub.items.map((it) => it.metadata?.externalId));
+  assert.equal(extIds.has("sess-main"), true);
+  assert.equal(noSub.items.flatMap((it) => it.artifacts ?? []).length, 0);
+  assert.equal(withSub.items.flatMap((it) => it.artifacts ?? []).length, 1);
+  assert.match(noSub.items.flatMap((it) => it.events ?? []).map((e) => e.text).join("\n"), /\[thinking\] secret chain of thought/);
+  assert.doesNotMatch(withSub.items.flatMap((it) => it.events ?? []).map((e) => e.text).join("\n"), /\[thinking\]/);
+
+  // 5. Paseo workspace/project metadata redaction + CodingStore defense-in-depth
+  const paseoHome = path.join(tmp, "paseo-secret");
+  fs.mkdirSync(path.join(paseoHome, "projects"), { recursive: true });
+  fs.mkdirSync(path.join(paseoHome, "agents"), { recursive: true });
+  const fakeToken = "ghp_" + "A".repeat(36);
+  fs.writeFileSync(path.join(paseoHome, "projects", "projects.json"), JSON.stringify([{
+    projectId: "prj_sec",
+    displayName: `Proj ${fakeToken}`,
+    repoSlug: `acme/${fakeToken}`
+  }]), "utf8");
+  fs.writeFileSync(path.join(paseoHome, "projects", "workspaces.json"), JSON.stringify([{
+    workspaceId: "ws_sec",
+    projectId: "prj_sec",
+    title: `Release ${fakeToken}`,
+    branch: `fix/${fakeToken}`,
+    baseBranch: `base/${fakeToken}`,
+    cwd: workDir
+  }]), "utf8");
+  fs.writeFileSync(path.join(paseoHome, "agents", "ag_sec.json"), JSON.stringify({
+    id: "ag_sec",
+    workspaceId: "ws_sec",
+    title: "Live agent",
+    provider: "codex",
+    status: "idle",
+    cwd: workDir
+  }), "utf8");
+  const paseoScan = await scanPaseoSource({ paseoHome, hostNodeId: "local" });
+  assert.equal(paseoScan.candidates.length, 1);
+  assert.doesNotMatch(paseoScan.candidates[0].workspace.displayName, /ghp_/);
+  assert.doesNotMatch(paseoScan.candidates[0].workspace.branch, /ghp_/);
+  assert.doesNotMatch(paseoScan.candidates[0].project.name, /ghp_/);
+
+  // 6. Primary source re-import refreshes archivedAt/status/executionState
+  await runImport({ store, hostNodeId: "local", sources: ["paseo"], roots: { paseoHome } });
+  const liveChat = store.listAllChats().find((c) => c.title === "Live agent");
+  assert.equal(liveChat.executionState, "linked_live");
+  assert.equal(liveChat.archivedAt, null);
+
+  fs.writeFileSync(path.join(paseoHome, "agents", "ag_sec.json"), JSON.stringify({
+    id: "ag_sec",
+    workspaceId: "ws_sec",
+    title: "Live agent",
+    provider: "codex",
+    status: "archived",
+    archivedAt: "2026-12-02T00:00:00.000Z",
+    cwd: workDir
+  }), "utf8");
+  await runImport({ store, hostNodeId: "local", sources: ["paseo"], roots: { paseoHome } });
+  const updatedChat = store.getChat(liveChat.chatId);
+  assert.equal(updatedChat.archivedAt, "2026-12-02T00:00:00.000Z");
+  assert.equal(updatedChat.status, "archived");
+  assert.equal(updatedChat.executionState, "history_only");
+  assert.equal(updatedChat.historyOnlyReason, "paseo_archived");
+
+  // 7. Hosted interface caches CODING_IMPORT_CAPABILITY_ID across pull_chunk calls
+  const hostedDir = path.join(tmp, "hosted");
+  const cacheClaudeHome = path.join(tmp, "claude-cache-cap");
+  fs.mkdirSync(path.join(cacheClaudeHome, "projects", "p1"), { recursive: true });
+  fs.mkdirSync(hostedDir, { recursive: true });
+  fs.writeFileSync(path.join(cacheClaudeHome, "projects", "p1", "big-sess.jsonl"), [
+    JSON.stringify({ type: "assistant", uuid: "u1", cwd: workDir, timestamp: "2026-12-01T12:00:00Z", message: { content: [{ type: "text", text: "A".repeat(3000) }] } }),
+    JSON.stringify({ type: "assistant", uuid: "u2", cwd: workDir, timestamp: "2026-12-01T12:00:01Z", message: { content: [{ type: "text", text: "B".repeat(3000) }] } })
+  ].join("\n") + "\n", "utf8");
+  const hostedRuntime = { tools: { register() {}, unregister() {} } };
+  const app = createHostedInterface(hostedRuntime, {
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: hostedDir,
+    tickerMs: 0,
+    codingNodeEnabled: true,
+    codingImporterOptions: { roots: { claudeHome: cacheClaudeHome } }
+  });
+  await app.listen();
+  t.after(async () => { await app.close?.(); });
+  const refreshed = await hostedRuntime.nodeCapabilities.refresh();
+  const localNodeId = refreshed[0]?.nodeId;
+  assert.ok(localNodeId, "expected local nodeId from refreshed capabilities");
+  const chunk1 = await hostedRuntime.nodeCapabilities.dispatch(localNodeId, CODING_IMPORT_CAPABILITY_ID, "pull_chunk", {
+    jobId: "job_cached_cap",
+    sources: ["claude"],
+    maxBytes: 2500
+  });
+  assert.ok(chunk1.items.length >= 1);
+  assert.equal(chunk1.hasMore, true, "expected multi-chunk pull");
+  // Remove source directory between chunks: chunk2 can only return remaining items
+  // if the hosted interface cached the stateful coding-import capability instance.
+  fs.rmSync(cacheClaudeHome, { recursive: true, force: true });
+  const chunk2 = await hostedRuntime.nodeCapabilities.dispatch(localNodeId, CODING_IMPORT_CAPABILITY_ID, "pull_chunk", {
+    jobId: "job_cached_cap",
+    cursor: chunk1.nextCursor,
+    sources: ["claude"],
+    maxBytes: 2500
+  });
+  assert.equal(chunk2.cursor, chunk1.nextCursor);
+  assert.ok(chunk2.items.length >= 1, "expected chunk2 from cached capability session");
+  assert.notDeepEqual(chunk2.items, chunk1.items);
 });

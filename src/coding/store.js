@@ -247,8 +247,8 @@ export class CodingStore {
   // ---------- Projects & Workspaces ----------
 
   upsertProject({ projectId = null, repoSlug = null, name, rootPath = null, hostNodeId = null, aliases = [] } = {}) {
-    const cleanRepo = typeof repoSlug === "string" && repoSlug.trim() ? repoSlug.trim() : null;
-    const cleanName = String(name ?? cleanRepo?.split("/").pop() ?? "General").trim() || "General";
+    const cleanRepo = typeof repoSlug === "string" && repoSlug.trim() ? redactCodingText(repoSlug.trim()).text : null;
+    const cleanName = redactCodingText(String(name ?? cleanRepo?.split("/").pop() ?? "General").trim() || "General").text;
     const slug = normalizeProjectSlug(cleanRepo ?? cleanName);
 
     let existing = projectId ? this.projects.get(projectId) : null;
@@ -320,6 +320,9 @@ export class CodingStore {
   } = {}) {
     const cleanHost = String(hostNodeId || "local").trim();
     const cleanCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim() : null;
+    const safeBranch = typeof branch === "string" ? redactCodingText(branch).text : branch;
+    const safeBaseBranch = typeof baseBranch === "string" ? redactCodingText(baseBranch).text : baseBranch;
+    const safeDisplayName = typeof displayName === "string" ? redactCodingText(displayName).text : displayName;
     let existing = workspaceId ? this.workspaces.get(workspaceId) : null;
     if (!existing && externalWorkspaceId) {
       existing = [...this.workspaces.values()].find(
@@ -339,9 +342,9 @@ export class CodingStore {
       cwd: cleanCwd ?? existing.cwd,
       worktreeRoot: worktreeRoot ?? existing.worktreeRoot,
       kind: kind ?? existing.kind,
-      branch: branch ?? existing.branch,
-      baseBranch: baseBranch ?? existing.baseBranch,
-      displayName: displayName ?? existing.displayName,
+      branch: safeBranch ?? existing.branch,
+      baseBranch: safeBaseBranch ?? existing.baseBranch,
+      displayName: safeDisplayName ?? existing.displayName,
       externalWorkspaceId: externalWorkspaceId ?? existing.externalWorkspaceId,
       prRefs: mergeUnique(existing.prRefs ?? [], prRefs),
       updatedAt: now
@@ -352,9 +355,9 @@ export class CodingStore {
       cwd: cleanCwd,
       worktreeRoot,
       kind,
-      branch,
-      baseBranch,
-      displayName: displayName ?? (branch || (cleanCwd ? path.basename(cleanCwd) : "Workspace")),
+      branch: safeBranch,
+      baseBranch: safeBaseBranch,
+      displayName: safeDisplayName ?? (safeBranch || (cleanCwd ? path.basename(cleanCwd) : "Workspace")),
       externalWorkspaceId,
       prRefs: mergeUnique([], prRefs),
       createdAt: now,
@@ -746,7 +749,7 @@ export class CodingStore {
       try {
         let count = 0;
         for (const chat of this.chatsCache.values()) {
-          const { events } = this.readEvents(chat.chatId, { limit: 100000 });
+          const events = this.readAllEvents(chat.chatId);
           for (const ev of events) {
             if (!ev.text || !ev.text.trim()) continue;
             await this._indexEventRow(chat, ev);
@@ -763,7 +766,7 @@ export class CodingStore {
     fs.rmSync(this.fallbackIndexPath, { force: true });
     let count = 0;
     for (const chat of this.chatsCache.values()) {
-      const { events } = this.readEvents(chat.chatId, { limit: 100000 });
+      const events = this.readAllEvents(chat.chatId);
       for (const ev of events) {
         if (!ev.text || !ev.text.trim()) continue;
         await this._indexEventRow(chat, ev);

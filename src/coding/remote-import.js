@@ -191,6 +191,8 @@ export function createCodingImportCapability({
       scans.push(await scanClaudeSource({
         claudeHome: roots.claudeHome,
         hostNodeId,
+        includeSubagents: selection?.includeSubagents !== false,
+        includeThinking: selection?.includeThinking === true,
         sinceMs,
         claudeBinaryAvailable,
         isPidAlive,

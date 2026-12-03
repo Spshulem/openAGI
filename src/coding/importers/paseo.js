@@ -155,7 +155,22 @@ export async function scanPaseoSource({
       const titleRedacted = redactCodingText(sanitized.title ?? ws?.title ?? ws?.displayName ?? `Paseo ${sanitized.id}`);
       redactedTokens += titleRedacted.redactedCount;
 
-      const projectName = prj?.customName ?? prj?.displayName ?? (sanitized.cwd ? path.basename(sanitized.cwd) : "General");
+      const rawProjectName = prj?.customName ?? prj?.displayName ?? (sanitized.cwd ? path.basename(sanitized.cwd) : "General");
+      const projectNameRed = redactCodingText(String(rawProjectName));
+      redactedTokens += projectNameRed.redactedCount;
+
+      const rawDisplayName = ws?.title ?? ws?.displayName ?? null;
+      const displayNameRed = rawDisplayName != null ? redactCodingText(String(rawDisplayName)) : null;
+      if (displayNameRed) redactedTokens += displayNameRed.redactedCount;
+
+      const rawBranch = ws?.branch ?? null;
+      const branchRed = rawBranch != null ? redactCodingText(String(rawBranch)) : null;
+      if (branchRed) redactedTokens += branchRed.redactedCount;
+
+      const rawBaseBranch = ws?.baseBranch ?? null;
+      const baseBranchRed = rawBaseBranch != null ? redactCodingText(String(rawBaseBranch)) : null;
+      if (baseBranchRed) redactedTokens += baseBranchRed.redactedCount;
+
       const prRefs = extractPrRefs("", [ws?.autoArchivedChangeRequestUrl]);
 
       const archivedAt = sanitized.archivedAt ?? null;
@@ -171,8 +186,8 @@ export async function scanPaseoSource({
         aliases,
         title: titleRedacted.text,
         project: {
-          name: projectName,
-          repoSlug: prj?.projectKey ?? null,
+          name: projectNameRed.text,
+          repoSlug: prj?.projectKey ? redactCodingText(String(prj.projectKey)).text : null,
           rootPath: prj?.rootPath ?? ws?.mainRepoRoot ?? sanitized.cwd ?? null
         },
         workspace: {
@@ -180,9 +195,9 @@ export async function scanPaseoSource({
           cwd: sanitized.cwd ?? ws?.cwd ?? null,
           worktreeRoot: ws?.worktreeRoot ?? null,
           kind: ws?.kind ?? "local_checkout",
-          branch: ws?.branch ?? null,
-          baseBranch: ws?.baseBranch ?? null,
-          displayName: ws?.title ?? ws?.displayName ?? null
+          branch: branchRed ? branchRed.text : null,
+          baseBranch: baseBranchRed ? baseBranchRed.text : null,
+          displayName: displayNameRed ? displayNameRed.text : null
         },
         provider: sanitized.provider ?? "paseo",
         model: sanitized.config?.model ?? sanitized.runtimeInfo?.model ?? null,

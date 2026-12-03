@@ -999,15 +999,17 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     }
   };
   let localFilesNode = null;
+  let codingImportCapability = null;
   const activeNodeCapabilityProviders = () => {
     const providers = new Map();
     if (mobileProfile) return providers;
     if (codingNodeEnabledHere()) {
       providers.set(CODING_CAPABILITY, codingNodeProvider());
-      providers.set(CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability({
+      codingImportCapability ??= createCodingImportCapability({
         hostNodeId: localIdentity.nodeId,
         ...(options.codingImporterOptions ?? {})
-      }));
+      });
+      providers.set(CODING_IMPORT_CAPABILITY_ID, codingImportCapability);
       if (process.platform === "darwin") providers.set("self-fix", selfFixProvider);
     }
     if (process.env.OPENAGI_FLEET_SUPERVISOR === "1" && !process.env.OPENAGI_FLEET_NODE && runtime.fleetSupervisor) {

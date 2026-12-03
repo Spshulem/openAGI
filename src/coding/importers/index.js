@@ -378,9 +378,16 @@ export async function runImport({
       }
 
       // Execution binding precedence: Paseo linked_live stays primary writer
-      // when a standalone Codex/Claude transcript backfills into the same chat.
-      const keepExistingBinding = chat.executionBinding?.runner === "paseo" && chat.executionState === "linked_live";
-      const role = keepExistingBinding && c.sourceKind !== "paseo" ? "transcript_backfill" : "primary_writer";
+      // when a standalone Codex/Claude transcript backfills into the same chat,
+      // while re-imports from the primary source refresh lifecycle state.
+      const existingPrimaryRunner = chat.executionBinding?.runner
+        ?? (chat.provenance ?? []).find((p) => p.role === "primary_writer")?.sourceKind
+        ?? null;
+      const isSecondaryBackfill = chat.executionBinding?.runner === "paseo"
+        && chat.executionState === "linked_live"
+        && c.sourceKind !== "paseo";
+      const isPrimarySource = c.sourceKind === "paseo" || !existingPrimaryRunner || c.sourceKind === existingPrimaryRunner;
+      const role = isSecondaryBackfill ? "transcript_backfill" : "primary_writer";
 
       store.linkProvenance(chatId, {
         sourceKind: c.sourceKind,
@@ -409,10 +416,14 @@ export async function runImport({
         ...(c.workspace?.branch && !chat.branch ? { branch: c.workspace.branch } : {}),
         ...(c.model && !chat.model ? { model: c.model } : {})
       };
-      if (!keepExistingBinding && c.sourceKind === "paseo") {
+      if (!isSecondaryBackfill && isPrimarySource) {
         patch.executionState = c.executionState;
         patch.historyOnlyReason = c.historyOnlyReason;
         patch.executionBinding = c.executionBinding;
+        if (c.status !== undefined) patch.status = c.status;
+        if (c.archivedAt !== undefined) patch.archivedAt = c.archivedAt;
+        if (c.workspace?.branch) patch.branch = c.workspace.branch;
+        if (c.model) patch.model = c.model;
       }
       chat = store.updateChat(chatId, patch);
     } else {
