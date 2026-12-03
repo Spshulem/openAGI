@@ -49,22 +49,35 @@ struct CodingWorkspaceView: View {
     .onChange(of: selectedProjectId) { _, newProjectId in
       let activeSearch = isSearching
       let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+      let archivedFlag = includeArchived
       if activeSearch && !trimmedQuery.isEmpty {
         isSearchInFlight = true
       }
       Task {
         await client.loadChats(projectId: newProjectId, includeArchived: true)
         if activeSearch && !trimmedQuery.isEmpty {
-          await client.search(query: trimmedQuery, projectId: newProjectId, includeArchived: true)
-          if selectedProjectId == newProjectId {
+          await client.search(query: trimmedQuery, projectId: newProjectId, includeArchived: archivedFlag)
+          if selectedProjectId == newProjectId && includeArchived == archivedFlag {
             isSearchInFlight = false
           }
         }
         reconcileSelection()
       }
     }
-    .onChange(of: includeArchived) { _, _ in
+    .onChange(of: includeArchived) { _, newIncludeArchived in
       reconcileSelection()
+      let activeSearch = isSearching
+      let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+      let projectId = selectedProjectId
+      if activeSearch && !trimmedQuery.isEmpty {
+        isSearchInFlight = true
+        Task {
+          await client.search(query: trimmedQuery, projectId: projectId, includeArchived: newIncludeArchived)
+          if includeArchived == newIncludeArchived && selectedProjectId == projectId {
+            isSearchInFlight = false
+          }
+        }
+      }
     }
     .onChange(of: searchQuery) { _, newValue in
       if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -98,9 +111,13 @@ struct CodingWorkspaceView: View {
             }
             hasSubmittedSearch = true
             isSearchInFlight = true
+            let archivedFlag = includeArchived
+            let projectId = selectedProjectId
             Task {
-              await client.search(query: trimmed, projectId: selectedProjectId, includeArchived: true)
-              isSearchInFlight = false
+              await client.search(query: trimmed, projectId: projectId, includeArchived: archivedFlag)
+              if includeArchived == archivedFlag && selectedProjectId == projectId {
+                isSearchInFlight = false
+              }
             }
           }
         Button {

@@ -12,6 +12,7 @@ struct CodingProjectsView: View {
     @State private var includeArchived: Bool = false
     @State private var selectedProjectId: String? = nil
     @State private var chatsRequestGeneration: Int = 0
+    @State private var searchRequestGeneration: Int = 0
     @State private var loading: Bool = false
     @State private var errorText: String? = nil
     @State private var showImport: Bool = false
@@ -154,6 +155,12 @@ struct CodingProjectsView: View {
         .onChange(of: selectedProjectId) { _, _ in
             Task { await loadChatsForSelectedProject() }
         }
+        .onChange(of: searchText) { _, newValue in
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                searchRequestGeneration += 1
+                searchHits = []
+            }
+        }
     }
 
     private func loadAll() async {
@@ -204,23 +211,35 @@ struct CodingProjectsView: View {
     }
 
     private func runSearch() async {
+        searchRequestGeneration += 1
+        let generation = searchRequestGeneration
         let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestedProjectId = selectedProjectId
+        let requestedArchived = includeArchived
         guard !trimmed.isEmpty else {
             searchHits = []
             return
         }
         do {
-            let hits = try await model.client.codingSearch(query: trimmed, projectId: selectedProjectId, includeArchived: true)
+            let hits = try await model.client.codingSearch(query: trimmed, projectId: requestedProjectId, includeArchived: requestedArchived)
+            guard generation == searchRequestGeneration,
+                  searchText.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
+                  selectedProjectId == requestedProjectId
+            else { return }
             searchHits = hits
             // Fetch metadata for any search-hit chats outside the initial 200-chat list.
             let missingIds = Array(Set(hits.map(\.chatId)).filter { resolvedChat(for: $0) == nil })
             for chatId in missingIds {
+                guard generation == searchRequestGeneration else { return }
                 if let fetched = try? await model.client.codingChat(chatId: chatId) {
+                    guard generation == searchRequestGeneration else { return }
                     searchResolvedChats[chatId] = fetched
                 }
             }
         } catch {
-            errorText = error.localizedDescription
+            if generation == searchRequestGeneration {
+                errorText = error.localizedDescription
+            }
         }
     }
 }
