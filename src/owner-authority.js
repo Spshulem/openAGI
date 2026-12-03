@@ -47,7 +47,7 @@ export function authorityRecord(principal) {
 // never count, so "what is the Claude agent doing?" or "what did codex say?"
 // names no action. A family with nouns also needs one of them somewhere in
 // the text ("open Safari", not just "open").
-const LEAD = String.raw`(?:^|[.,;:!?\n]|\b(?:and|then|please|pls|now|also|just|ok|okay|sure|yes|yeah|yep|so|let's|lets|go ahead and|help me|(?:can|could|would|will) you|(?:want|need|like|love) you to)\b)\s*(?:(?:please|pls|just|now|also|go)\s+)*`;
+const LEAD = String.raw`(?:^|[.,;:!?\n]|\b(?:and|then|please|pls|now|also|just|ok|okay|sure|yes|yeah|yep|so|let['’]?s|lets|go ahead and|help me|(?:can|could|would|will) (?:you|we)|(?:we|i) need (?:to|us to)|(?:want|need|like|love) you to)\b)\s*(?:(?:please|pls|just|now|also|go)\s+)*`;
 
 const ARTICLES = String.raw`(?:(?:a|an|the|my|another|new|up)\s+)*`;
 const CODING_AGENT = String.raw`(?:codex|claude code|cursor|coding (?:agents?|sessions?|runs?|tasks?))`;
@@ -440,6 +440,28 @@ export function matchConfirmations(text) {
     return { decision, codes: [], all: true, count: 2 };
   }
   return { decision, codes, all };
+}
+
+const REFINED_CONFIRM_RE = /^\s*(?:(?:yes|yeah|yep|yup|ok|okay|sure|approve|approved|confirm|confirmed|go\s+ahead|do\s+it)\s+(?:code\s+|number\s+)?(\d{2,3}))\s*(?:[,;:.!-]+\s*|\s+)([\s\S]+?)\s*$/i;
+const REFINED_CONFIRM_REFUSAL_RE = /^(?:(?:but|and)\s+)?(?:actually\s+)?(?:no|nope|cancel|deny|reject|stop|never\s*mind|hold\s+off|wait\b|don['’]?t\s+(?:do\s+(?:it|that)|approve|send|run|proceed)|do\s+not\s+(?:do\s+(?:it|that)|approve|send|run|proceed))\b/i;
+const REFINED_CONFIRM_SECOND_CODE_RE = /\b(?:yes|no|approve|deny|cancel)\s+(?:code\s+|number\s+)?\d{2,3}\b/i;
+
+// Typed non-voice owner confirmation that approves a pending 2-3 digit code
+// while attaching modifying instructions (e.g. "yes 11 but make sure its a
+// workflow loop not hard coded"). Pure confirmations still match
+// matchConfirmations() first; refusals and mixed multi-code messages return null.
+export function matchConfirmationWithRefinement(text) {
+  if (matchConfirmations(text)) return null;
+  const raw = String(text ?? "").trim();
+  if (!raw || raw.length > 800) return null;
+  const match = REFINED_CONFIRM_RE.exec(raw);
+  if (!match) return null;
+  const code = match[1];
+  const refinement = match[2].trim();
+  if (!refinement || refinement.length < 3) return null;
+  if (REFINED_CONFIRM_REFUSAL_RE.test(refinement)) return null;
+  if (REFINED_CONFIRM_SECOND_CODE_RE.test(refinement)) return null;
+  return { decision: "approve", code, refinement };
 }
 
 // Strict parser for standalone owner budget commands so the owner can top up

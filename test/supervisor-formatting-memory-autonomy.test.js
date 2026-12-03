@@ -1,0 +1,480 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { reviewProactiveUpdateWithAgent } from "../src/fleet/proactive-gate.js";
+import {
+  applyPreferencePatch,
+  buildProgressivePreferenceCards,
+  classifyQuestionSlice,
+  defaultPreferences,
+  normalizePreferences,
+  recordPreferenceSignal,
+  syncSliceStreaksFromDecisions
+} from "../src/fleet/preferences.js";
+import { MemorySystem, isAutomatedSelfPromptNoise } from "../src/memory-system.js";
+import { FileBackedMemorySystem } from "../src/file-backed-memory-system.js";
+import { MemoryCondenser } from "../src/memory-condenser.js";
+import {
+  isSupervisorActionableDirective,
+  matchConfirmationWithRefinement,
+  ownerPrincipal
+} from "../src/owner-authority.js";
+import { AgentHost } from "../src/agent-host.js";
+import { ToolRegistry } from "../src/tool-registry.js";
+import { PendingActionStore } from "../src/pending-actions.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { dispatchManagerGoal } from "../src/fleet/themes.js";
+
+function makeTempDir(t, prefix = "openagi-pr1-") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("proactive-gate preserves Markdown newlines and blank lines so headings never collapse into a single bold wall of text", async () => {
+  const formattedDigest = [
+    "## 4 decisions that need your call",
+    "",
+    "1. **Plaud — TestFlight release**",
+    "   - **Goal:** Restore local iPhone recording uploads.",
+    "   - **Verified status:** 0.4.1 is on hold; no build uploaded.",
+    "   - **Decision:** Continue or hold?",
+    "",
+    "2. **Saved report reads — PR #10878**",
+    "   - **Goal:** Fix saved report timeout.",
+    "   - **Decision:** Wait for verification?"
+  ].join("\n");
+
+  const viaJudge = await reviewProactiveUpdateWithAgent({
+    candidateText: formattedDigest,
+    judgeFn: async ({ candidateText }) => {
+      assert.ok(candidateText.includes("\n\n1. **Plaud"), "candidate passed to judge preserves Markdown newlines");
+      return { send: true, reason: "actionable", message: formattedDigest };
+    }
+  });
+  assert.equal(viaJudge.send, true);
+  assert.ok(viaJudge.text.includes("## 4 decisions that need your call\n\n1. **Plaud"), "judge output preserves heading newline separation");
+  assert.ok(viaJudge.text.includes("\n\n2. **Saved report reads"), "judge output preserves blank line between items");
+
+  let capturedInput = "";
+  const fakeProvider = {
+    name: "openai",
+    isConfigured: () => true,
+    generate: async ({ input }) => {
+      capturedInput = input;
+      return { text: JSON.stringify({ send: true, reason: "clear digest", message: formattedDigest }) };
+    }
+  };
+  const viaModel = await reviewProactiveUpdateWithAgent({
+    candidateText: formattedDigest,
+    preferences: { cadence: "balanced", checkinFormat: "Goal:\nVerified status:\nDecision:" },
+    modelProvider: fakeProvider
+  });
+  assert.equal(viaModel.send, true);
+  assert.ok(capturedInput.includes("## 4 decisions that need your call\n\n1. **Plaud"), "model input preserves newlines");
+  assert.ok(viaModel.text.includes("## 4 decisions that need your call\n\n1. **Plaud"), "model output preserves Markdown newlines");
+  assert.ok(viaModel.text.includes("\n   - **Goal:**") || viaModel.text.includes("\n- **Goal:**"), "bullet lines remain on separate lines");
+});
+
+test("checkinFormat preserves multi-line formatting templates in preferences", () => {
+  const template = "Goal:\nJob to be done:\nVerified status:\nDecision:";
+  const patched = applyPreferencePatch(defaultPreferences(), { checkinFormat: template });
+  assert.equal(patched.checkinFormat, template);
+  const reloaded = normalizePreferences(patched);
+  assert.equal(reloaded.checkinFormat, template);
+});
+
+test("MemorySystem and MemoryCondenser retire polluted agent-pulse self-prompts without touching protected user memories", async (t) => {
+  const dir = makeTempDir(t, "mem-noise-");
+  const memory = new FileBackedMemorySystem({ dataDir: dir });
+
+  // Simulate pre-existing polluted autopilot raw turns and a polluted condenser principle.
+  const raw1 = memory.remember(
+    {
+      source: "agent-host",
+      content: "Session autopilot:agent-pulse user asked: Agent autopilot pulse. Drain your queue and advance active goals.\nAgent replied: Queue empty.",
+      tags: ["agent-turn", "autopilot", "main"]
+    },
+    { source: "agent-host", tier: "medium", strength: 0.7 }
+  );
+  const raw2 = memory.remember(
+    {
+      source: "autopilot",
+      content: "Agent autopilot pulse. Drain your queue and advance active goals until their Definition of Done is genuinely met.",
+      tags: ["signal", "general", "autopilot", "main"]
+    },
+    { source: "abi-runtime", tier: "medium", strength: 0.7 }
+  );
+  const pollutedPrinciple = memory.remember(
+    {
+      source: "condenser",
+      kind: "principle",
+      content: "Pattern across 3 notes: Agent autopilot pulse. Drain your queue and advance active goals until their Definition of Done is genuinely met.",
+      tags: ["message", "autopilot", "main", "principle"]
+    },
+    { source: "condenser", tier: "long", strength: 0.8 }
+  );
+  // A protected user-authored memory mentioning autopilot pulse MUST survive.
+  const protectedNote = memory.remember(
+    {
+      source: "owner",
+      content: "Keep Agent autopilot pulse. Drain your queue cadence at 30 minutes.",
+      tags: ["tool:remember", "owner-rule"],
+      locked: true,
+      metadata: { userAuthored: true, ownerRule: true }
+    },
+    { source: "owner", tier: "long", strength: 0.9, locked: true }
+  );
+
+  assert.equal(isAutomatedSelfPromptNoise(raw1), true);
+  assert.equal(isAutomatedSelfPromptNoise(raw2), true);
+  assert.equal(isAutomatedSelfPromptNoise(pollutedPrinciple), true);
+  assert.equal(isAutomatedSelfPromptNoise(protectedNote), false);
+
+  const condenser = new MemoryCondenser({ runtime: { memory }, minGroupSize: 2 });
+  const result = await condenser.condense();
+  assert.equal(result.selfPromptNoiseRetired, 3, "all three polluted self-prompt entries are retired");
+  assert.equal(result.principles, 0, "self-prompt noise does not condense into new principles");
+  assert.equal(memory.items.has(raw1.id), false);
+  assert.equal(memory.items.has(raw2.id), false);
+  assert.equal(memory.items.has(pollutedPrinciple.id), false);
+  assert.equal(memory.items.has(protectedNote.id), true, "protected user memory is preserved");
+});
+
+test("classifyQuestionSlice and MemoryCondenser bridge routine CI/review agent-card approvals into Supervisor streaks while blocking Hard Red Lines", async (t) => {
+  const dir = makeTempDir(t, "sup-mem-bridge-");
+  const memory = new MemorySystem();
+  const supervisor = new FleetSupervisor({
+    dataDir: dir,
+    runtime: { memory },
+    enableWatcher: false
+  });
+  t.after(() => supervisor.stop?.());
+
+  // Non-merge CI fix agent-card now classifies into in_scope_test_fix.
+  assert.equal(
+    classifyQuestionSlice({
+      kind: "agent-card",
+      title: "Fix failing CI checks on PR #441",
+      body: "Build failure in native-tests; rerun tests?",
+      mergeAsk: false,
+      risky: false
+    }),
+    "in_scope_test_fix"
+  );
+  // Hard Red Line / merge asks NEVER classify into any safe slice.
+  assert.equal(
+    classifyQuestionSlice({
+      kind: "agent-card",
+      title: "Fix CI and merge PR #441 into main",
+      mergeAsk: true,
+      risky: false
+    }),
+    null
+  );
+  assert.equal(
+    classifyQuestionSlice({
+      kind: "agent-card",
+      title: "Deploy to production after tests pass",
+      mergeAsk: false,
+      risky: false
+    }),
+    null
+  );
+
+  // Record 3 consistent CI-fix owner decisions in memory (as answerQuestion does).
+  for (let i = 0; i < 3; i += 1) {
+    memory.remember(
+      {
+        source: "supervisor-decision",
+        kind: "supervisor-decision",
+        scope: "main",
+        content: `Owner Supervisor decision (in_scope_test_fix) on openAGI: "Fix failing CI #${i}" -> "yes"`,
+        tags: ["supervisor-decision", "in_scope_test_fix", "openagi"],
+        metadata: {
+          slice: "in_scope_test_fix",
+          answer: "yes",
+          affirmative: true,
+          mergeAsk: false,
+          risky: false,
+          recordedAt: new Date(Date.now() - (3 - i) * 60_000).toISOString()
+        }
+      },
+      { source: "supervisor-decision", tier: "medium" }
+    );
+  }
+
+  // Also add a mergeAsk decision — must NEVER affect autoSlices or mergePolicy.
+  memory.remember(
+    {
+      source: "supervisor-decision",
+      kind: "supervisor-decision",
+      scope: "main",
+      content: `Owner Supervisor decision (ready) on openAGI: "Merge PR #400" -> "yes"`,
+      tags: ["supervisor-decision", "ready", "openagi"],
+      metadata: {
+        slice: null,
+        answer: "yes",
+        affirmative: true,
+        mergeAsk: true,
+        risky: true,
+        recordedAt: new Date().toISOString()
+      }
+    },
+    { source: "supervisor-decision", tier: "medium" }
+  );
+
+  const condenser = new MemoryCondenser({ runtime: { memory, fleetSupervisor: supervisor }, minGroupSize: 10 });
+  const res = await condenser.condense();
+  assert.deepEqual(res.supervisorSlicesSynced, [{ slice: "in_scope_test_fix", approvals: 3 }]);
+  const prefs = supervisor.store.preferences();
+  assert.equal(prefs.streaks.slices.in_scope_test_fix.approvals, 3);
+  assert.equal(prefs.autoSlices.in_scope_test_fix, "ask", "never silently flips autoSlices without explicit opt-in");
+  assert.equal(prefs.mergePolicy, "manual_confirm", "auto-merge stays strictly off");
+  const cards = buildProgressivePreferenceCards(prefs);
+  assert.equal(cards.some((c) => c.id === "pref:slice:in_scope_test_fix"), true, "graduation card surfaces after 3 consistent approvals");
+
+  // A vetoed slice is NEVER re-incremented by syncSliceStreaksFromDecisions.
+  const vetoedPrefs = applyPreferencePatch(prefs, { vetoSlice: "in_scope_test_fix" });
+  const afterVeto = syncSliceStreaksFromDecisions(vetoedPrefs, [
+    { slice: "in_scope_test_fix", answer: "yes", affirmative: true, at: new Date().toISOString() },
+    { slice: "in_scope_test_fix", answer: "yes", affirmative: true, at: new Date().toISOString() },
+    { slice: "in_scope_test_fix", answer: "yes", affirmative: true, at: new Date().toISOString() }
+  ]);
+  assert.equal(afterVeto.updatedSlices.length, 0, "vetoed slice stays blocked from re-graduating");
+});
+
+test("dispatchManagerGoal inherits preferences.defaultPermittedNudges instead of hardcoding none", async () => {
+  const trackedInputs = [];
+  const supervisor = {
+    store: {
+      preferences: () => ({ defaultPermittedNudges: "resume_owner" })
+    },
+    lastThreads: new Map([["paseo:srv.sess1", { key: "paseo:srv.sess1", title: "Strict Metrics", workspace: "strictly", agentStatus: "idle" }]]),
+    knownThreads: new Map(),
+    trackWork: (input) => {
+      trackedInputs.push(input);
+      return { item: { id: "aw_1", ...input } };
+    },
+    sendOwnerMessage: async () => ({ delivery: { status: "sent", route: "paseo-send" } })
+  };
+
+  await dispatchManagerGoal(supervisor, {
+    goal: "Fix Strictly Metrics TLS warning",
+    project: "strictly",
+    targetKey: "paseo:srv.sess1",
+    mode: "execute"
+  });
+  assert.equal(trackedInputs.length, 1);
+  assert.equal(trackedInputs[0].permittedNudges, "resume_owner");
+});
+
+test("natural collaborative owner directives ('can we fix it', 'we need to') pass while passive/interrogative phrases stay blocked", () => {
+  for (const phrase of [
+    "My dad is getting this when trying to load strictly metrics can we fix it",
+    "could we fix CI on #441",
+    "we need to update the branch",
+    "let's fix the failing tests"
+  ]) {
+    assert.equal(isSupervisorActionableDirective(phrase), true, phrase);
+  }
+  for (const passive of [
+    "what can we see?",
+    "should we merge it?",
+    "did we fix it?",
+    "I don't think we should fix it",
+    "what did codex say?",
+    "can we check what happened?"
+  ]) {
+    assert.equal(isSupervisorActionableDirective(passive), false, passive);
+  }
+});
+
+test("matchConfirmationWithRefinement parses 'yes NN <refinement>' and rejects pure confirms, refusals, and multi-code strings", () => {
+  assert.deepEqual(
+    matchConfirmationWithRefinement("yes 11 but make sure its a workflow loop not hard coded"),
+    { decision: "approve", code: "11", refinement: "but make sure its a workflow loop not hard coded" }
+  );
+  assert.deepEqual(
+    matchConfirmationWithRefinement("approve 42, also run the swift tests"),
+    { decision: "approve", code: "42", refinement: "also run the swift tests" }
+  );
+  // Pure confirms stay with matchConfirmations (null here).
+  assert.equal(matchConfirmationWithRefinement("yes 11"), null);
+  assert.equal(matchConfirmationWithRefinement("approve 11 please"), null);
+  // Refusals and mixed multi-code strings are rejected.
+  assert.equal(matchConfirmationWithRefinement("yes 11 actually no cancel"), null);
+  assert.equal(matchConfirmationWithRefinement("yes 11 don't do it"), null);
+  assert.equal(matchConfirmationWithRefinement("yes 11 no 12"), null);
+});
+
+test("AgentHost + ToolRegistry honor 'yes NN <refinement>' one-shot for bounded fleet tools without a second code, while keeping Hard Red Lines and voice strict", async (t) => {
+  const dir = makeTempDir(t, "refined-confirm-");
+  const memory = new MemorySystem();
+  const pendingActions = new PendingActionStore({ dataDir: dir });
+  const tools = new ToolRegistry();
+  tools.pendingActions = pendingActions;
+  const sentMessages = [];
+  let mergeCalls = 0;
+
+  tools.register({
+    name: "fleet_send_message",
+    description: "Send a message to a coding session",
+    sideEffects: true,
+    needsConfirmation: true,
+    supervisorAutoApprove: true,
+    inputSchema: { type: "object", properties: { threadKey: { type: "string" }, message: { type: "string" } } },
+    handler: async (args) => {
+      sentMessages.push(args);
+      return { ok: true, delivered: true, message: args.message };
+    }
+  });
+  tools.register({
+    name: "fleet_act_card",
+    description: "Act on a card",
+    sideEffects: true,
+    needsConfirmation: true,
+    ownerConfirm: (args) => (args?.op === "merge" ? "merging requires explicit confirmation" : false),
+    inputSchema: { type: "object", properties: { cardId: { type: "string" }, op: { type: "string" } } },
+    handler: async (args) => {
+      mergeCalls += 1;
+      return { ok: true, op: args.op };
+    }
+  });
+
+  const sessionId = "local:user:main";
+  const runtime = {
+    memory,
+    pendingActions,
+    tools,
+    processSignal: () => ({ id: "out_1", scrutiny: { action: "act", score: 0.7, dimensions: { novelty: 0.5, risk: 0.2, repetition: 0.1 }, reasons: [] }, customContext: [] }),
+    fleetSupervisor: {
+      getState: () => ({
+        enabled: true,
+        mode: "auto",
+        questions: [],
+        cards: [],
+        preferences: {
+          autoApprove: true,
+          autoApproveCategories: { session_messaging: "ask" },
+          checkinFormat: "Goal:\nVerified status:\nDecision:"
+        }
+      })
+    }
+  };
+
+  let turnCalls = 0;
+  const provider = {
+    name: "mock",
+    model: "mock-1",
+    isConfigured: () => true,
+    generate: async ({ input, tools: offered, toolRegistry, context, turnContext }) => {
+      turnCalls += 1;
+      if (input.includes("yes 11")) {
+        assert.ok(turnContext.includes("superseded without running unmodified"), "model receives refinement receipt");
+        assert.ok(turnContext.includes("workflow loop"), "model receives owner refinement");
+        const first = await toolRegistry.invoke(
+          "fleet_send_message",
+          { threadKey: "paseo:srv.a", message: "Implement as a workflow loop, not hard coded" },
+          context
+        );
+        assert.equal(first.ok, true);
+        assert.notEqual(first.result?.status, "awaiting_owner_confirmation", "refined tool executes immediately without a second code");
+        // One-shot check: a second call to the same ask-gated tool in the same turn MUST require a code again!
+        const second = await toolRegistry.invoke(
+          "fleet_send_message",
+          { threadKey: "paseo:srv.b", message: "Unrequested second send" },
+          context
+        );
+        assert.equal(second.result?.status, "awaiting_owner_confirmation", "one-shot grant is consumed after first refined call");
+        return { text: "Sent with workflow loop refinement.", provider: "mock", model: "mock-1", toolCalls: [] };
+      }
+      if (input.includes("yes 22")) {
+        assert.ok(turnContext.includes("Hard Red Line"), "Hard Red Line card is not superseded by inline refinement");
+        const attempt = await toolRegistry.invoke("fleet_act_card", { cardId: "card_merge", op: "merge" }, context);
+        assert.equal(attempt.result?.status, "awaiting_owner_confirmation", "Hard Red Line still requires exact code");
+        return { text: "Merge requires exact confirmation.", provider: "mock", model: "mock-1", toolCalls: [] };
+      }
+      return { text: "ok", provider: "mock", model: "mock-1", toolCalls: [] };
+    }
+  };
+
+  const host = new AgentHost({ runtime, modelProvider: provider });
+  // Queue a pending fleet_send_message card with confirmCode "11".
+  const pendingSend = pendingActions.enqueue({
+    toolName: "fleet_send_message",
+    args: { threadKey: "paseo:srv.a", message: "Original brief" },
+    summary: "Send Original brief to srv.a",
+    mode: "chat",
+    confirmCode: "11",
+    context: { sessionId, channel: "local", from: "user", agentId: "main" },
+    ownerIntent: "send this brief to srv.a"
+  });
+  const principal = ownerPrincipal("owner");
+
+  // 1. Voice principal must NOT supersede or bypass with refinement text.
+  const voicePrincipal = ownerPrincipal("voice");
+  const voiceRes = await host.confirmSpokenWithRefinement(
+    { decision: "approve", code: "11", refinement: "but make sure it is a loop" },
+    { sessionId: "other:session", principal: voicePrincipal }
+  );
+  assert.equal(voiceRes, null, "cross-session confirmation refinement returns null");
+  assert.equal(pendingActions.get(pendingSend.id).status, "pending");
+
+  // 2. Typed non-voice owner turn in the same chat executes refined tool once without raising a second code!
+  await host.handleMessage(
+    { text: "yes 11 but make sure its a workflow loop not hard coded", sessionId, metadata: { thread: "supervisor" } },
+    { principal }
+  );
+  assert.equal(pendingActions.get(pendingSend.id).status, "denied", "stale unmodified card 11 is superseded");
+  assert.equal(sentMessages.length, 1);
+  assert.match(sentMessages[0].message, /workflow loop/);
+
+  // 3. Hard Red Line cards (merge AND argument-sensitive destructive ops like delete_project)
+  // must NEVER be superseded or auto-approved by refinement text.
+  const pendingMerge = pendingActions.enqueue({
+    toolName: "fleet_act_card",
+    args: { cardId: "card_merge", op: "merge" },
+    summary: "Merge PR #441",
+    mode: "chat",
+    confirmCode: "22",
+    context: { sessionId, channel: "local", from: "user", agentId: "main" },
+    ownerIntent: "merge PR #441"
+  });
+  await host.handleMessage(
+    { text: "yes 22 but squash commit message cleanly", sessionId, metadata: { thread: "supervisor" } },
+    { principal }
+  );
+  assert.equal(pendingActions.get(pendingMerge.id).status, "pending", "Hard Red Line card stays pending");
+  assert.equal(mergeCalls, 0, "Hard Red Line merge never ran");
+
+  const pendingDeleteProject = pendingActions.enqueue({
+    toolName: "fleet_organize_project",
+    args: { action: "delete_project", project: "openAGI" },
+    summary: "Delete project openAGI",
+    mode: "chat",
+    confirmCode: "33",
+    context: { sessionId, channel: "local", from: "user", agentId: "main" },
+    ownerIntent: "delete project openAGI"
+  });
+  const deleteRefined = await host.confirmSpokenWithRefinement(
+    { decision: "approve", code: "33", refinement: "but keep logs" },
+    { sessionId, principal }
+  );
+  assert.equal(deleteRefined?.status, "hard_red_line_requires_exact_code", "arg-level Hard Red Line delete_project is blocked");
+  assert.equal(pendingActions.get(pendingDeleteProject.id).status, "pending");
+
+  // 4. Autopilot/cron turns must NOT implicitly write raw self-prompts to MemorySystem.
+  const beforeCount = memory.items.size;
+  await host.handleMessage({
+    text: "Agent autopilot pulse. Drain your queue and advance active goals.",
+    channel: "autopilot",
+    from: "autopilot",
+    origin: "autopilot",
+    sessionId: "autopilot:agent-pulse"
+  });
+  assert.equal(memory.items.size, beforeCount, "autopilot pulse turn does not pollute MemorySystem");
+  assert.ok(turnCalls >= 3);
+});

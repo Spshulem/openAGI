@@ -435,7 +435,14 @@ export class ToolRegistry {
     );
     const directiveMatch = categoryDirectiveAllowed
       && isSupervisorActionableDirective(turn.intent ?? "", { previousAssistantText: prevAssistant });
-    const autoApproved = isNonDestructiveOwnerBookkeeping || directiveMatch || conversationalCover;
+    const refinedConfirmed = Boolean(
+      !hardRedLine
+      && !isAutonomyPreferenceMutation
+      && owner.via !== "voice"
+      && turn.refinedConfirmedTools instanceof Set
+      && turn.refinedConfirmedTools.has(tool.name)
+    );
+    const autoApproved = isNonDestructiveOwnerBookkeeping || directiveMatch || conversationalCover || refinedConfirmed;
     const intentAuthorizesTool = isAutonomyPreferenceMutation
       ? intentFamilies(turn.intent ?? "").includes("preferences")
       : intentCovers(turn.intent ?? "", tool.name);
@@ -444,8 +451,11 @@ export class ToolRegistry {
       && ["fleet_send_message", "reply_to_coding_agent"].includes(tool.name)
       && intentCovers(turn.intent ?? "", tool.name)
       && spokenRequestNamesTarget(turn.intent ?? "", { names: [args?.name, args?.project], message: args?.message });
-    const categoryInsist = categoryAlwaysAsk ? `${categoryId} is set to always confirm` : false;
+    const categoryInsist = categoryAlwaysAsk && !refinedConfirmed ? `${categoryId} is set to always confirm` : false;
     const insist = safeOwnerConfirm(tool.ownerConfirm, args, context) || categoryInsist || (owner.via === "voice" && !spokenExactly);
+    if (refinedConfirmed && !insist) {
+      turn.refinedConfirmedTools.delete(tool.name);
+    }
     const allowedByCategory = (categoryAutoApprove && directiveMatch)
       ? categoryId
       : (isNonDestructiveOwnerBookkeeping && categoryId && turn.supervisorAutoApprove !== true)

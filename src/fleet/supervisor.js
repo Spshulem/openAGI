@@ -37,7 +37,7 @@ import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorD
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { throttleFor } from "./github-throttle.js";
-import { applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, pickAffirmativeOption, recordAutonomousSliceAction, recordPreferenceSignal } from "./preferences.js";
+import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, pickAffirmativeOption, recordAutonomousSliceAction, recordPreferenceSignal } from "./preferences.js";
 import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
@@ -3364,6 +3364,40 @@ export class FleetSupervisor {
       const answered = this.store.answerQuestion(id, answer);
       this.recordOwnerActivity();
       this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer, now: this.now() }));
+      try {
+        if (typeof this.runtime?.memory?.remember === "function") {
+          const slice = classifyQuestionSlice(question);
+          const normalizedAnswer = String(answer ?? "").trim().toLowerCase();
+          const affirmative = AFFIRMATIVE_ANSWERS.has(normalizedAnswer);
+          const repoTag = question.contextSnapshot?.repo || question.project || "general";
+          const safeTitle = clampText(redactSecrets(String(question.title ?? question.id)), 180);
+          const safeAnswer = clampText(redactSecrets(String(answer ?? "")), 140);
+          this.runtime.memory.remember(
+            {
+              source: "supervisor-decision",
+              kind: "supervisor-decision",
+              scope: "main",
+              content: `Owner Supervisor decision (${slice ?? question.kind ?? "decision"}) on ${repoTag}: "${safeTitle}" -> "${safeAnswer}"`,
+              tags: ["supervisor-decision", slice ?? question.kind ?? "decision", String(repoTag).toLowerCase()].filter(Boolean),
+              specificity: 0.7,
+              repetition: slice ? 0.6 : 0.4,
+              risk: question.mergeAsk || question.risky ? 0.85 : 0.2,
+              metadata: {
+                questionId: question.id,
+                questionKind: question.kind ?? null,
+                slice: slice ?? null,
+                answer: safeAnswer,
+                affirmative,
+                prRef: question.prRef ?? null,
+                mergeAsk: Boolean(question.mergeAsk),
+                risky: Boolean(question.risky),
+                recordedAt: new Date(this.now()).toISOString()
+              }
+            },
+            { source: "supervisor-decision", strength: 0.65, tier: "medium" }
+          );
+        }
+      } catch { /* supervisor decision memory capture never blocks owner answer */ }
       try {
         this.precedentMemory.recordOwnerDecision({
           question,
@@ -8550,7 +8584,7 @@ export class FleetSupervisor {
       if (question.suppressed) continue;
       // Progressive preference slices: ONLY when the owner explicitly made a
       // safe routine slice automatic (never merges or risky asks) and mode is auto.
-      if (this.mode === "auto" && fields.kind === "agent-ask" && fields.threadKey && !fields.mergeAsk && !store.mutedUntil(fields.threadKey)) {
+      if (this.mode === "auto" && ["agent-ask", "agent-card"].includes(fields.kind) && fields.threadKey && !fields.mergeAsk && !fields.risky && !store.mutedUntil(fields.threadKey)) {
         const slice = classifyQuestionSlice(fields);
         const prefs = store.preferences();
         const autoChoice = slice && prefs.autoSlices?.[slice] === "auto" ? pickAffirmativeOption(fields.options) : null;
