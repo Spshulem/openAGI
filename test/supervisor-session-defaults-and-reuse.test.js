@@ -558,7 +558,7 @@ test("Codex PR #443 fixes: archived Active Work recall stays excluded, missing r
     { id: "ag_restricted", current: () => restrictedSnap },
     "ag_restricted",
     { thinkingOptionId: "high", modeId: "default" },
-    { permissionMode: "bypass" }
+    { permissionMode: "bypass", explicitModeId: "default" }
   );
   assert.equal(permMutated, false, "explicit modeId='default' preserves existing 'ask' control without escalating to bypass");
   assert.equal(restrictedRes.verified, true);
@@ -596,7 +596,7 @@ test("Codex PR #443 fixes: archived Active Work recall stays excluded, missing r
     { id: "ag_split_mut", current: () => partialState },
     "ag_split_mut",
     { thinkingOptionId: "high", modeId: "default" },
-    { permissionMode: "bypass" }
+    { permissionMode: "bypass", explicitModeId: "default" }
   );
   assert.equal(setOptionsCalls, 1, "supported permission repair runs independently even when effort mutator is absent");
   assert.equal(splitRes.effectivePermissions, "ask");
@@ -654,4 +654,90 @@ test("Codex PR #443 fixes: archived Active Work recall stays excluded, missing r
   });
   assert.equal(lockedPreview.status, "suggest_new", "writer-locked Codex Active Work owner must not be recalled as suggest_existing");
   assert.notEqual(lockedPreview.matchedSession?.key, lockedCodexOwner.key);
+
+  // 11. Provider-inferred modeId ("auto" from Codex catalog when owner prefers "ask") MUST NOT weaken an "ask" permission control.
+  let weakenedControl = false;
+  let weakenedMode = false;
+  const inferredAskSnap = {
+    id: "ag_inferred_ask",
+    thinkingOptionId: "high",
+    effectiveThinkingOptionId: "high",
+    modeId: "default",
+    controls: [{
+      key: "permissionMode",
+      label: "Permissions",
+      type: "select",
+      choices: [
+        { value: "ask", label: "Ask" },
+        { value: "auto", label: "Auto" },
+        { value: "full-access", label: "Full access" }
+      ]
+    }],
+    options: { permissionMode: "ask" }
+  };
+  const inferredAskApi = {
+    agents: {
+      ref: () => ({
+        current: () => inferredAskSnap,
+        refresh: async () => ({ agent: inferredAskSnap }),
+        setOptions: async () => { weakenedControl = true; },
+        setMode: async () => { weakenedMode = true; }
+      })
+    }
+  };
+  const inferredAskRes = await enforceCreatedPaseoSessionSettings(
+    inferredAskApi,
+    { id: "ag_inferred_ask", current: () => inferredAskSnap },
+    "ag_inferred_ask",
+    { thinkingOptionId: "high", modeId: "auto" },
+    { permissionMode: "ask" }
+  );
+  assert.equal(weakenedControl, false, "inferred modeId='auto' must not weaken existing 'ask' permission control");
+  assert.equal(weakenedMode, false, "inferred modeId='auto' must not call setMode when permission control already satisfies 'ask'");
+  assert.equal(inferredAskRes.verified, true);
+  assert.equal(inferredAskRes.effectivePermissions, "ask");
+
+  // 12. Bare Paseo default (/home/dev on srv_1) + native Codex checkout (/home/dev/strictly on local)
+  //     MUST NOT fall back to non-Paseo serverId="local" in dispatchManagerGoal preview.
+  const barePaseo = {
+    key: "paseo:srv_1.ag_bare_paseo",
+    kind: "paseo",
+    title: "Unrelated Paseo chat",
+    workspace: "strictly",
+    repo: "org/strictly",
+    cwd: "/home/dev",
+    agentStatus: "idle",
+    meta: { serverId: "srv_1", host: "buildbot3", paseoCwd: "/home/dev" }
+  };
+  const nativeCodexCheckout = {
+    key: "codex:native-strictly",
+    kind: "codex",
+    title: "Old unrelated Codex notes",
+    workspace: "strictly",
+    repo: "org/strictly",
+    cwd: "/home/dev/strictly",
+    agentStatus: "idle",
+    meta: { host: "local" }
+  };
+  const supMixedHosts = {
+    config: { paseo: { enabled: false }, decisions: { enabled: false } },
+    store: { preferences: () => defaultPreferences(), recordAction: () => {} },
+    lastThreads: new Map([[barePaseo.key, barePaseo], [nativeCodexCheckout.key, nativeCodexCheckout]]),
+    knownThreads: new Map([[barePaseo.key, barePaseo], [nativeCodexCheckout.key, nativeCodexCheckout]]),
+    activeWork: { state: { items: [] } },
+    getState: () => ({
+      snapshot: { threads: [barePaseo, nativeCodexCheckout] },
+      questions: [],
+      preferences: defaultPreferences()
+    })
+  };
+  await assert.rejects(
+    () => dispatchManagerGoal(supMixedHosts, {
+      project: "strictly",
+      goal: "Build brand new billing dashboard",
+      mode: "preview"
+    }),
+    /Refusing to start a new "strictly" session in bare directory "\/home\/dev"/,
+    "bare Paseo host must not borrow native Codex local serverId"
+  );
 });

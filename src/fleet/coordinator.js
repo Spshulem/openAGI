@@ -599,11 +599,19 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
       count: 0,
       activeCount: 0,
       preferredCwd: ws.cwd,
-      bestScore: wsScore
+      preferredPaseoCwd: ws.cwd,
+      isPaseo: true,
+      bestScore: wsScore,
+      bestPaseoScore: wsScore
     };
+    hostBucket.isPaseo = true;
     if (wsScore > (hostBucket.bestScore ?? -Infinity)) {
       hostBucket.bestScore = wsScore;
       hostBucket.preferredCwd = ws.cwd;
+    }
+    if (wsScore > (hostBucket.bestPaseoScore ?? -Infinity)) {
+      hostBucket.bestPaseoScore = wsScore;
+      hostBucket.preferredPaseoCwd = ws.cwd;
     }
     group.hostsMap.set(ws.serverId, hostBucket);
   }
@@ -658,7 +666,18 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
       group.candidates.push({ serverId, hostLabel, cwd, score: candidateScore });
     }
 
-    const hostEntry = group.hostsMap.get(serverId) ?? { serverId, label: hostLabel, count: 0, activeCount: 0, preferredCwd: cwd ?? null, bestScore: -Infinity };
+    const hostEntry = group.hostsMap.get(serverId) ?? {
+      serverId,
+      label: hostLabel,
+      count: 0,
+      activeCount: 0,
+      preferredCwd: cwd ?? null,
+      preferredPaseoCwd: thread.kind === "paseo" ? (cwd ?? null) : null,
+      isPaseo: thread.kind === "paseo",
+      bestScore: -Infinity,
+      bestPaseoScore: -Infinity
+    };
+    if (thread.kind === "paseo") hostEntry.isPaseo = true;
     hostEntry.count += 1;
     if (sessionState === "running" || sessionState === "waiting" || sessionState === "idle") {
       hostEntry.activeCount = (hostEntry.activeCount ?? 0) + 1;
@@ -668,6 +687,10 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
       if (sc > (hostEntry.bestScore ?? -Infinity)) {
         hostEntry.bestScore = sc;
         hostEntry.preferredCwd = cwd;
+      }
+      if (thread.kind === "paseo" && sc > (hostEntry.bestPaseoScore ?? -Infinity)) {
+        hostEntry.bestPaseoScore = sc;
+        hostEntry.preferredPaseoCwd = cwd;
       }
     }
     group.hostsMap.set(serverId, hostEntry);
@@ -772,7 +795,7 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
       defaultTarget: bestTarget
         ? { serverId: bestTarget.serverId, hostLabel: bestTarget.hostLabel, cwd: bestTarget.cwd }
         : null,
-      hosts: [...group.hostsMap.values()].map(({ bestScore: _b, ...h }) => h),
+      hosts: [...group.hostsMap.values()].map(({ bestScore: _b, bestPaseoScore: _bp, ...h }) => h),
       referencedPrs: [...group.prSessions.keys()].slice(0, 12),
       overlaps,
       recentChats: group.sessions.slice(0, perWorkspaceSessions),
@@ -1833,7 +1856,7 @@ export async function startPaseoSession(supervisor, {
       handle,
       agentId,
       agentConfig,
-      { permissionMode: prefPermissionMode }
+      { permissionMode: prefPermissionMode, explicitModeId: modeId }
     );
     if (normalizedImages.length > 0 && typeof api?.agents?.ref === "function") {
       try {

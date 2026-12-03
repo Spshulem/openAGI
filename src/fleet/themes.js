@@ -866,25 +866,35 @@ function resolveValidatedSpawnTarget(targetProject, explicitCwd, explicitServerI
     projectPaths.push({
       serverId: targetProject.defaultTarget.serverId,
       hostLabel: targetProject.defaultTarget.hostLabel ?? targetProject.defaultTarget.serverId,
-      cwd: targetProject.defaultTarget.cwd.replace(/\/+$/, "")
+      cwd: targetProject.defaultTarget.cwd.replace(/\/+$/, ""),
+      isPaseo: Boolean(targetProject.defaultTarget.serverId)
     });
   }
   for (const h of targetProject.hosts ?? []) {
-    if (h?.preferredCwd) {
+    const isPaseoHost = h?.isPaseo === true
+      || (h?.isPaseo !== false && Boolean(h?.serverId) && h.serverId !== "local");
+    const hostCwd = isPaseoHost && h?.preferredPaseoCwd ? h.preferredPaseoCwd : h?.preferredCwd;
+    if (hostCwd) {
       projectPaths.push({
         serverId: h.serverId,
         hostLabel: h.label ?? h.serverId,
-        cwd: h.preferredCwd.replace(/\/+$/, "")
+        cwd: hostCwd.replace(/\/+$/, ""),
+        isPaseo: isPaseoHost
       });
     }
   }
   for (const t of targetProject.themes ?? []) {
     for (const s of t.sessions ?? []) {
       if (s?.cwd) {
+        const isPaseoSession = Boolean(
+          s.serverId
+          && (s.kind === "paseo" || (!s.kind && s.serverId !== "local"))
+        );
         projectPaths.push({
-          serverId: s.serverId || "local",
+          serverId: isPaseoSession ? s.serverId : (s.serverId || "local"),
           hostLabel: s.host || s.serverId || "local",
-          cwd: s.cwd.replace(/\/+$/, "")
+          cwd: s.cwd.replace(/\/+$/, ""),
+          isPaseo: isPaseoSession
         });
       }
     }
@@ -899,8 +909,14 @@ function resolveValidatedSpawnTarget(targetProject, explicitCwd, explicitServerI
         hostLabel: targetProject.defaultTarget?.hostLabel ?? targetProject.defaultTarget?.serverId ?? null
       };
     }
-    const nonBare = projectPaths.find((p) => p.cwd && !isBareHomeOrTempDir(p.cwd));
-    if (nonBare) return nonBare;
+    const nonBare = projectPaths.find((p) => p.isPaseo && p.serverId && p.cwd && !isBareHomeOrTempDir(p.cwd));
+    if (nonBare) {
+      return {
+        cwd: nonBare.cwd,
+        serverId: nonBare.serverId,
+        hostLabel: nonBare.hostLabel
+      };
+    }
     return {
       cwd: defCwd,
       serverId: targetProject.defaultTarget?.serverId ?? null,
@@ -916,12 +932,14 @@ function resolveValidatedSpawnTarget(targetProject, explicitCwd, explicitServerI
     if (matchesProject.length === 0) {
       throw new Error(`Directory "${clampText(cleanCwd, 120)}" does not belong to project "${targetProject.name}".`);
     }
-    const uniqueHosts = [...new Set(matchesProject.map((p) => p.serverId))];
+    const paseoMatches = matchesProject.filter((p) => p.isPaseo && p.serverId);
+    const hostPool = paseoMatches.length > 0 ? paseoMatches : matchesProject;
+    const uniqueHosts = [...new Set(hostPool.map((p) => p.serverId))];
     const resolvedSrv = cleanSrv ?? (uniqueHosts.length === 1 ? uniqueHosts[0] : null);
     if (!resolvedSrv) {
       throw new Error(`Directory "${clampText(cleanCwd, 120)}" exists on multiple hosts; specify serverId.`);
     }
-    const hostInfo = matchesProject.find((p) => p.serverId === resolvedSrv);
+    const hostInfo = hostPool.find((p) => p.serverId === resolvedSrv);
     return {
       cwd: cleanCwd,
       serverId: resolvedSrv,

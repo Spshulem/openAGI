@@ -324,7 +324,7 @@ export async function enforceCreatedPaseoSessionSettings(
   handle,
   agentId,
   desiredConfig = {},
-  { permissionMode = "bypass" } = {}
+  { permissionMode = "bypass", explicitModeId = null } = {}
 ) {
   const ref = api?.agents?.ref?.(agentId) ?? handle ?? null;
   let snap = typeof handle?.current === "function" ? handle.current() : (typeof ref?.current === "function" ? ref.current() : null);
@@ -337,15 +337,19 @@ export async function enforceCreatedPaseoSessionSettings(
   }
 
   const desiredEffort = clean(desiredConfig?.thinkingOptionId);
-  const desiredModeId = clean(desiredConfig?.modeId);
+  const explicitMode = clean(explicitModeId);
+  const desiredModeId = explicitMode ?? clean(desiredConfig?.modeId);
   const applied = [];
   const errors = [];
 
   const currentEffort = clean(snap?.effectiveThinkingOptionId ?? snap?.thinkingOptionId);
   const currentModeId = clean(snap?.modeId ?? snap?.currentModeId);
   const permissionControl = snap ? findPermissionFeature(snap) : null;
+  // Only honor a modeId override for permission-control selection when the
+  // caller explicitly requested a mode; provider-inferred modes (e.g. Codex
+  // resolving "ask" -> "auto") must defer to the owner's `permissionMode`.
   const desiredPermChoice = permissionControl
-    ? pickPermissionChoice(permissionControl.options, permissionMode, desiredModeId)
+    ? pickPermissionChoice(permissionControl.options, permissionMode, explicitMode)
     : null;
 
   const needsEffortPatch = Boolean(desiredEffort && (!currentEffort || currentEffort.toLowerCase() !== desiredEffort.toLowerCase()));
@@ -356,7 +360,7 @@ export async function enforceCreatedPaseoSessionSettings(
   );
   const needsModePatch = Boolean(
     desiredModeId
-    && !needsPermControlPatch
+    && !desiredPermChoice
     && (!currentModeId || currentModeId.toLowerCase() !== desiredModeId.toLowerCase())
   );
 
@@ -402,6 +406,7 @@ export async function enforceCreatedPaseoSessionSettings(
     }
     const shouldAttemptModePatch = Boolean(
       desiredModeId
+      && !desiredPermChoice
       && !permControlApplied
       && (!currentModeId || currentModeId.toLowerCase() !== desiredModeId.toLowerCase())
     );
