@@ -245,8 +245,12 @@ export class CodexDirectDriver {
       if (msg.id != null && !msg.method && pendingRpc.has(msg.id)) {
         const entry = pendingRpc.get(msg.id);
         pendingRpc.delete(msg.id);
-        if (msg.error) entry.reject(new Error(msg.error.message || "codex_rpc_error"));
-        else entry.resolve(msg.result);
+        if (msg.error) {
+          const safeMsg = redactCodingText(String(msg.error.message || "codex_rpc_error")).text || "codex_rpc_error";
+          entry.reject(new Error(safeMsg));
+        } else {
+          entry.resolve(msg.result);
+        }
         return;
       }
 

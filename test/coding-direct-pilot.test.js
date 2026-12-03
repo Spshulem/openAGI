@@ -1630,4 +1630,30 @@ test("PR #429 round-7 regressions: default child transports handle stdin EPIPE c
     () => codexDriver.runTurn({ chatId: "chat_epipe_codex", cwd: tmp, text: hugePrompt }),
     /codex_spawn_error|codex_exited_prematurely|codex_stdin_not_writable/
   );
+
+  // Round-8: Codex JSON-RPC error response containing a credential is redacted before rejecting
+  const rpcSecret = "sk-abcdefghijklmnopqrstuvwx";
+  const rpcErrCodex = new CodexDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      const emit = (m) => { for (const fn of listeners) fn(m); };
+      return {
+        send(msg) {
+          if (msg.method === "initialize") {
+            queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, error: { message: `Invalid key ${rpcSecret}` } }));
+          }
+        },
+        onMessage(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        close() {}
+      };
+    }
+  });
+  await assert.rejects(
+    () => rpcErrCodex.runTurn({ chatId: "chat_rpc_secret", cwd: tmp, text: "hi" }),
+    (err) => {
+      assert.ok(!String(err.message).includes(rpcSecret), `RPC error must redact credential, got: ${err.message}`);
+      assert.match(String(err.message), /REDACTED/i);
+      return true;
+    }
+  );
 });

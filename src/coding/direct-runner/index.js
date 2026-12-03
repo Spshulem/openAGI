@@ -676,7 +676,7 @@ export function createCodingDirectCapability({
           }
         }).catch((err) => {
           state.status = "failed";
-          state.error = String(err?.message ?? err ?? "direct_turn_failed");
+          state.error = redactCodingText(String(err?.message ?? err ?? "direct_turn_failed")).text || "direct_turn_failed";
           if (payload.chatId && activeTurnsByChat.get(payload.chatId) === state) {
             activeTurnsByChat.delete(payload.chatId);
           }
