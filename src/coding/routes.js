@@ -5,7 +5,7 @@
 import path from "node:path";
 import { resolveDataDir } from "../data-dir.js";
 import { exportCodingBundle } from "./export.js";
-import { previewImport, runImport, verifyChatResumable } from "./importers/index.js";
+import { previewImport, reconcileRemotePreviewWithStore, runImport, verifyChatResumable } from "./importers/index.js";
 import { CODING_IMPORT_CAPABILITY_ID, pullRemoteImport } from "./remote-import.js";
 import { isValidChatId } from "./store.js";
 
@@ -183,10 +183,11 @@ export function createCodingRoute({
         if (parts[1] === "preview") {
           if (isRemote) {
             if (typeof nodeDispatch !== "function") return fail(503, "Remote node dispatch is unavailable.");
-            const preview = await nodeDispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "preview", {
+            const rawPreview = await nodeDispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "preview", {
               sources: body.sources,
               selection: body.selection
             });
+            const preview = reconcileRemotePreviewWithStore(rawPreview, { store, hostNodeId });
             return ok({ preview });
           }
           const preview = await previewImport({

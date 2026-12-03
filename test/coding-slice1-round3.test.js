@@ -868,3 +868,90 @@ test("PR #426 round-9 regressions: rewritten Codex rollout at same byte offset a
   assert.equal(afterDelRemote.executionState, "history_only");
   assert.equal(afterDelRemote.historyOnlyReason, "session_file_missing");
 });
+
+test("PR #426 round-10 regressions: remote import preview reconciles against hub provenance, and partial FTS index repairs missing rows on retry and reopen", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r10-"));
+  const dataDir = path.join(tmp, "hub");
+  const store = new CodingStore({ dataDir });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Remote import preview reconciles against hub's provenance store (newChats: 0 after prior import)
+  const remClaudeHome = path.join(tmp, "rem-claude-r10");
+  const remWorkDir = path.join(tmp, "rem-work-r10");
+  fs.mkdirSync(path.join(remClaudeHome, "projects", "proj-r10"), { recursive: true });
+  fs.mkdirSync(remWorkDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(remClaudeHome, "projects", "proj-r10", "claude-rem-r10.jsonl"),
+    JSON.stringify({
+      type: "user",
+      uuid: "u-r10-1",
+      cwd: remWorkDir,
+      timestamp: "2026-12-03T15:00:00.000Z",
+      message: { content: [{ type: "text", text: "Remote preview reconcile test" }] }
+    }) + "\n",
+    "utf8"
+  );
+  const remCap = createCodingImportCapability({
+    hostNodeId: "node_prev_10",
+    roots: { claudeHome: remClaudeHome },
+    claudeBinaryAvailable: true
+  });
+  await pullRemoteImport({
+    store,
+    hostNodeId: "node_prev_10",
+    sources: ["claude"],
+    dispatch: async (_n, _c, op, payload) => remCap.invoke(op, payload)
+  });
+  const route = createCodingRoute({
+    store,
+    dataDir,
+    localHostNodeId: () => "node_hub_main",
+    nodeDispatch: async (_n, _c, op, payload) => remCap.invoke(op, payload)
+  });
+  const prevRes = await route(
+    "POST",
+    "/coding/api/import/preview",
+    new URL("http://x/coding/api/import/preview"),
+    async () => ({ hostNodeId: "node_prev_10", sources: ["claude"] })
+  );
+  assert.equal(prevRes.status, 200);
+  assert.equal(prevRes.body.preview.counts.newChats, 0, "already-imported remote chat must not be previewed as newChats: 1");
+  assert.equal(prevRes.body.preview.counts.updatedChats, 1);
+
+  // 2. Partial FTS index missing a persisted event repairs on dedup retry AND on store reopen
+  const partialDir = path.join(tmp, "partial-fts");
+  const s1 = new CodingStore({ dataDir: partialDir });
+  await s1.ready;
+  const p = s1.upsertProject({ name: "PartialFts", rootPath: remWorkDir, hostNodeId: "local" });
+  const c = s1.createChat({ projectId: p.projectId, title: "Partial FTS Chat" });
+  await s1.appendEvent(c.chatId, { role: "user", text: "First indexed alpha10", sourceEventKey: "k:1" });
+  // Simulate an indexing failure after events.jsonl append for event 2
+  const origIndexRow = s1._indexEventRow.bind(s1);
+  s1._indexEventRow = async () => { throw new Error("simulated_fts_write_error"); };
+  await assert.rejects(
+    () => s1.appendEvent(c.chatId, { role: "assistant", text: "Second missing beta10", sourceEventKey: "k:2" }),
+    /simulated_fts_write_error/
+  );
+  s1._indexEventRow = origIndexRow;
+  assert.equal((await s1.search("beta10")).length, 0, "sanity: beta10 missing before recovery");
+  // Retrying the persisted event repairs its missing search row even though it deduplicates!
+  const retry = await s1.appendEvent(c.chatId, { role: "assistant", text: "Second missing beta10", sourceEventKey: "k:2" });
+  assert.equal(retry.deduped, true);
+  assert.equal((await s1.search("beta10")).length, 1, "retrying persisted event must repair missing FTS row");
+
+  // Also test reopen recovery when DB already has 1 row and another persisted event is missing from FTS
+  s1._indexEventRow = async () => { throw new Error("simulated_fts_write_error_2"); };
+  await assert.rejects(
+    () => s1.appendEvent(c.chatId, { role: "user", text: "Third missing gamma10", sourceEventKey: "k:3" }),
+    /simulated_fts_write_error_2/
+  );
+  await s1.close();
+  const s2 = new CodingStore({ dataDir: partialDir });
+  await s2.ready;
+  t.after(() => s2.close());
+  assert.equal((await s2.search("gamma10")).length, 1, "reopening store with partially populated FTS DB must backfill missing canonical events");
+});

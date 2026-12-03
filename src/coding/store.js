@@ -358,16 +358,112 @@ export class CodingStore {
     return count;
   }
 
+  _reconcileMissingSqliteIndexRowsSync(onlyChatId = null) {
+    if (!this.db || this.fallback) return 0;
+    const indexedIds = new Set(
+      (onlyChatId
+        ? this.db.prepare("SELECT event_id FROM coding_events WHERE chat_id = ?").all(onlyChatId)
+        : this.db.prepare("SELECT event_id FROM coding_events").all()
+      ).map((r) => r.event_id)
+    );
+    const chats = onlyChatId
+      ? (this.chatsCache.has(onlyChatId) ? [this.chatsCache.get(onlyChatId)] : [])
+      : [...this.chatsCache.values()];
+    const toInsert = [];
+    for (const chat of chats) {
+      const archivedVal = chat.archivedAt ? "1" : "0";
+      for (const ev of this.readAllEvents(chat.chatId)) {
+        if (!ev?.eventId || !ev.text || !ev.text.trim()) continue;
+        if (indexedIds.has(ev.eventId)) continue;
+        toInsert.push({ chat, archivedVal, ev });
+        indexedIds.add(ev.eventId);
+      }
+    }
+    if (toInsert.length === 0) return 0;
+    this.db.exec("BEGIN;");
+    try {
+      const stmt = this.db.prepare(`
+        INSERT INTO coding_events (event_id, chat_id, project_id, host_node_id, source_kind, archived, ts, role, text)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const { chat, archivedVal, ev } of toInsert) {
+        stmt.run(
+          ev.eventId,
+          chat.chatId,
+          chat.projectId ?? "",
+          chat.hostNodeId ?? "local",
+          this._eventSourceKind(chat, ev),
+          archivedVal,
+          ev.ts ?? nowIso(),
+          ev.role ?? "user",
+          ev.text
+        );
+      }
+      this.db.exec("COMMIT;");
+      return toInsert.length;
+    } catch (err) {
+      try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  _reconcileMissingFallbackIndexRowsSync(onlyChatId = null) {
+    const indexedIds = new Set();
+    if (fs.existsSync(this.fallbackIndexPath)) {
+      try {
+        for (const line of fs.readFileSync(this.fallbackIndexPath, "utf8").split("\n")) {
+          if (!line.trim()) continue;
+          try {
+            const row = JSON.parse(line);
+            if (row?.eventId) indexedIds.add(row.eventId);
+          } catch { /* ignore malformed */ }
+        }
+      } catch { /* ignore */ }
+    }
+    const chats = onlyChatId
+      ? (this.chatsCache.has(onlyChatId) ? [this.chatsCache.get(onlyChatId)] : [])
+      : [...this.chatsCache.values()];
+    let count = 0;
+    for (const chat of chats) {
+      const archivedVal = chat.archivedAt ? "1" : "0";
+      for (const ev of this.readAllEvents(chat.chatId)) {
+        if (!ev?.eventId || !ev.text || !ev.text.trim()) continue;
+        if (indexedIds.has(ev.eventId)) continue;
+        appendJsonLine(this.fallbackIndexPath, {
+          eventId: ev.eventId,
+          chatId: chat.chatId,
+          projectId: chat.projectId ?? "",
+          hostNodeId: chat.hostNodeId ?? "local",
+          sourceKind: this._eventSourceKind(chat, ev),
+          archived: archivedVal,
+          ts: ev.ts ?? nowIso(),
+          role: ev.role ?? "user",
+          text: ev.text
+        }, 0o600);
+        indexedIds.add(ev.eventId);
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  _reconcileChatIndexRowsSync(chatId) {
+    if (this.closed) return 0;
+    if (this.db && !this.fallback) {
+      return this._reconcileMissingSqliteIndexRowsSync(chatId);
+    }
+    return this._reconcileMissingFallbackIndexRowsSync(chatId);
+  }
+
   async _initIndex() {
     const sqlite = await loadSqlite();
     if (!sqlite) {
       this.fallback = true;
-      if (!fs.existsSync(this.fallbackIndexPath) && this._hasCanonicalEvents()) {
-        this._backfillFallbackIndexSync();
+      if (this._hasCanonicalEvents()) {
+        this._reconcileMissingFallbackIndexRowsSync();
       }
       return;
     }
-    const dbExistedBefore = fs.existsSync(this.dbPath);
     try {
       this.db = new sqlite.DatabaseSync(this.dbPath);
       chmodOwnerOnly(this.dbPath);
@@ -387,16 +483,13 @@ export class CodingStore {
         );
       `);
       if (this._hasCanonicalEvents()) {
-        const rowCount = Number(this.db.prepare("SELECT COUNT(*) AS n FROM coding_events").get()?.n ?? 0);
-        if (!dbExistedBefore || rowCount === 0) {
-          this._backfillSqliteIndexSync();
-        }
+        this._reconcileMissingSqliteIndexRowsSync();
       }
     } catch {
       this.db = null;
       this.fallback = true;
-      if (!fs.existsSync(this.fallbackIndexPath) && this._hasCanonicalEvents()) {
-        this._backfillFallbackIndexSync();
+      if (this._hasCanonicalEvents()) {
+        this._reconcileMissingFallbackIndexRowsSync();
       }
     }
   }
@@ -928,6 +1021,7 @@ export class CodingStore {
       const { keys, contentFingerprints } = this._existingEventKeys(chatId);
       if (cleanEvent.sourceEventKey && keys.has(cleanEvent.sourceEventKey)) {
         this._reconcileChatMetaFromLog(chat);
+        if (normText) this._reconcileChatIndexRowsSync(chatId);
         return { appended: false, deduped: true, redactedCount, droppedFields };
       }
       if (contentFingerprint && contentFingerprints.has(contentFingerprint)) {
@@ -938,6 +1032,7 @@ export class CodingStore {
         const sameSourceDistinctKey = Boolean(cleanEvent.sourceEventKey) && existingSources.has(incomingSource);
         if (!sameSourceDistinctKey) {
           this._reconcileChatMetaFromLog(chat);
+          if (normText) this._reconcileChatIndexRowsSync(chatId);
           return { appended: false, deduped: true, redactedCount, droppedFields };
         }
       }

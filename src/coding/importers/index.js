@@ -220,9 +220,12 @@ export async function previewImport({ store = null, ...options } = {}) {
       previewItems.push({
         externalId: c.externalId,
         sourceKind: c.sourceKind,
+        aliases: (c.aliases ?? []).map((a) => ({ sourceKind: a.sourceKind, externalId: a.externalId })),
         title: c.title,
         project: c.project?.name ?? "General",
         executionState: c.executionState,
+        historyOnlyReason: c.historyOnlyReason ?? null,
+        archived: Boolean(c.archivedAt),
         action: logicalChats.get(matchedLogicalId)?.existing ? "update_existing" : "dedup_merge_provenance",
         mergedInto: matchedLogicalId
       });
@@ -259,6 +262,7 @@ export async function previewImport({ store = null, ...options } = {}) {
     previewItems.push({
       externalId: c.externalId,
       sourceKind: c.sourceKind,
+      aliases: (c.aliases ?? []).map((a) => ({ sourceKind: a.sourceKind, externalId: a.externalId })),
       title: c.title,
       project: projName,
       executionState: c.executionState,
@@ -279,6 +283,103 @@ export async function previewImport({ store = null, ...options } = {}) {
     privacy: scanned.privacy,
     estimatedBytes,
     items: previewItems
+  };
+}
+
+export function reconcileRemotePreviewWithStore(preview, { store, hostNodeId } = {}) {
+  if (!preview || !store || !Array.isArray(preview.items)) return preview;
+  const effectiveHost = hostNodeId ?? preview.hostNodeId ?? "remote";
+  const aliasToLogical = new Map();
+  for (const chat of store.listChats({ includeArchived: true, limit: 10000 })) {
+    for (const link of chat.provenance ?? []) {
+      if (link?.sourceKind && link?.externalId) {
+        aliasToLogical.set(provenanceKey(link.sourceKind, link.hostNodeId ?? chat.hostNodeId, link.externalId), chat.chatId);
+      }
+    }
+  }
+  if (store.provenanceMap instanceof Map) {
+    for (const [key, cid] of store.provenanceMap.entries()) {
+      if (key && cid && !aliasToLogical.has(key)) {
+        aliasToLogical.set(key, cid);
+      }
+    }
+  }
+
+  const logicalChats = new Map();
+  const counts = {
+    newChats: 0,
+    updatedChats: 0,
+    dedupedAliases: 0,
+    possibleDuplicates: 0,
+    archived: 0,
+    linkedLive: 0,
+    verifiedResumable: 0,
+    historyOnly: 0
+  };
+  const byProject = {};
+  const reconciledItems = [];
+
+  for (const item of preview.items) {
+    const primaryKey = provenanceKey(item.sourceKind, effectiveHost, item.externalId);
+    const allAliasKeys = [
+      primaryKey,
+      ...(Array.isArray(item.aliases) ? item.aliases : [])
+        .filter((a) => a?.sourceKind && a?.externalId)
+        .map((a) => provenanceKey(a.sourceKind, effectiveHost, a.externalId))
+    ];
+    let matchedLogicalId = null;
+    for (const k of allAliasKeys) {
+      if (aliasToLogical.has(k)) {
+        matchedLogicalId = aliasToLogical.get(k);
+        break;
+      }
+    }
+    if (!matchedLogicalId && item.mergedInto && aliasToLogical.has(item.mergedInto)) {
+      matchedLogicalId = aliasToLogical.get(item.mergedInto);
+    }
+
+    if (matchedLogicalId) {
+      for (const k of allAliasKeys) aliasToLogical.set(k, matchedLogicalId);
+      if (item.mergedInto) aliasToLogical.set(item.mergedInto, matchedLogicalId);
+      if (logicalChats.has(matchedLogicalId)) {
+        counts.dedupedAliases += 1;
+      } else {
+        counts.updatedChats += 1;
+        logicalChats.set(matchedLogicalId, { existing: true });
+      }
+      reconciledItems.push({
+        ...item,
+        action: logicalChats.get(matchedLogicalId)?.existing ? "update_existing" : "dedup_merge_provenance",
+        mergedInto: matchedLogicalId
+      });
+      continue;
+    }
+
+    const tempLogicalId = `new:${item.sourceKind}:${item.externalId}`;
+    for (const k of allAliasKeys) aliasToLogical.set(k, tempLogicalId);
+    aliasToLogical.set(tempLogicalId, tempLogicalId);
+    logicalChats.set(tempLogicalId, { existing: false });
+
+    counts.newChats += 1;
+    if (item.possibleDuplicateOf) counts.possibleDuplicates += 1;
+    if (item.archived) counts.archived += 1;
+    if (item.executionState === "linked_live") counts.linkedLive += 1;
+    else if (item.executionState === "verified_resumable") counts.verifiedResumable += 1;
+    else counts.historyOnly += 1;
+    const projName = item.project ?? "General";
+    byProject[projName] = (byProject[projName] ?? 0) + 1;
+    reconciledItems.push({
+      ...item,
+      action: "create_new"
+    });
+  }
+
+  return {
+    ...preview,
+    hostNodeId: effectiveHost,
+    counts,
+    byProject,
+    items: reconciledItems
   };
 }
 

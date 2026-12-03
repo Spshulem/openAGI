@@ -339,7 +339,7 @@ export function createCodingImportCapability({
         capability: {
           id: CODING_IMPORT_CAPABILITY_ID,
           ready: true,
-          operations: ["discover", "preview", "set_watermarks", "pull_chunk", "verify_resumable"],
+          operations: ["discover", "preview", "set_watermarks", "pull_chunk", "verify_resumable", "check_writer_locks"],
           detail: "Read-only redacted coding history importer for paired hosts."
         }
       };
@@ -436,6 +436,19 @@ export function createCodingImportCapability({
           chunkSha256: sha256Hex(serialized),
           items: safeItems,
           privacy: session.privacy
+        };
+      }
+      if (operation === "check_writer_locks") {
+        const resolvedCodexHome = roots.codexHome ?? (process.env.CODEX_HOME || path.join(os.homedir(), ".codex"));
+        const resolvedClaudeHome = roots.claudeHome ?? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"));
+        const codexLocks = writerLocks !== undefined
+          ? (writerLocks instanceof Set ? [...writerLocks] : Object.keys(writerLocks ?? {}).filter((k) => writerLocks[k]))
+          : [...discoverCodexWriterLocksSync(resolvedCodexHome, Array.isArray(payload.codexIds) ? payload.codexIds : null)];
+        const claudePeers = readLiveClaudePeers(resolvedClaudeHome, [], isPidAlive);
+        return {
+          hostNodeId,
+          codexLocks,
+          claudePeers: Object.fromEntries(claudePeers.entries())
         };
       }
       if (operation === "verify_resumable") {
