@@ -92,13 +92,13 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, sessionI
   const stat = fs.statSync(filePath);
   const safeOffset = startByteOffset > stat.size ? 0 : startByteOffset;
   const fd = fs.openSync(filePath, "r");
-  let raw = "";
+  let buf = Buffer.alloc(0);
   try {
     const len = stat.size - safeOffset;
     if (len > 0) {
-      const buf = Buffer.allocUnsafe(len);
-      fs.readSync(fd, buf, 0, len, safeOffset);
-      raw = buf.toString("utf8");
+      buf = Buffer.allocUnsafe(len);
+      const bytesRead = fs.readSync(fd, buf, 0, len, safeOffset);
+      if (bytesRead < len) buf = buf.subarray(0, bytesRead);
     }
   } finally {
     fs.closeSync(fd);
@@ -109,17 +109,33 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, sessionI
   const meta = { cwd: null, branch: null, repoSlug: null, model: null, originator: null, source: null, firstUserPrompt: null };
   let redactedTokens = 0;
 
-  const lines = raw.split("\n");
-  let lineOffset = safeOffset;
+  let pos = 0;
+  let committedByteOffset = safeOffset;
   let lineIdx = 0;
-  for (const line of lines) {
+  while (pos < buf.length) {
+    const nlIdx = buf.indexOf(0x0a, pos);
+    const isTrailingFragment = nlIdx === -1;
+    const lineEnd = isTrailingFragment ? buf.length : nlIdx;
+    const nextPos = isTrailingFragment ? buf.length : nlIdx + 1;
+    const curOffset = safeOffset + pos;
+    const line = buf.subarray(pos, lineEnd).toString("utf8");
     lineIdx += 1;
-    const byteLen = Buffer.byteLength(line, "utf8") + 1;
-    const curOffset = lineOffset;
-    lineOffset += byteLen;
-    if (!line.trim()) continue;
+    if (!line.trim()) {
+      committedByteOffset = safeOffset + nextPos;
+      pos = nextPos;
+      continue;
+    }
     let obj;
-    try { obj = JSON.parse(line); } catch { continue; }
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      if (isTrailingFragment || nextPos >= buf.length) break;
+      committedByteOffset = safeOffset + nextPos;
+      pos = nextPos;
+      continue;
+    }
+    committedByteOffset = safeOffset + nextPos;
+    pos = nextPos;
 
     const ts = obj.timestamp ?? obj.ts ?? new Date(stat.mtimeMs).toISOString();
     const payload = obj.payload ?? obj;
@@ -168,13 +184,13 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, sessionI
           const ref = `${m[1]}#${m[2]}`;
           if (!prRefs.includes(ref)) prRefs.push(ref);
         }
-        const red = redactCodingText(argText.slice(0, 2000));
+        const red = redactCodingText(argText);
         redactedTokens += red.redactedCount;
         events.push({
           type: "tool_call",
           role: "assistant",
           text: `Tool: ${name}`,
-          toolCalls: [{ name, argumentsPreview: red.text }],
+          toolCalls: [{ name, argumentsPreview: red.text.slice(0, 2000) }],
           executedBy: "linked:codex-cli",
           sourceEventKey: `codex:${sessionId}:${curOffset}:${lineIdx}`,
           ts
@@ -218,7 +234,7 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, sessionI
     prRefs,
     meta,
     redactedTokens,
-    nextByteOffset: stat.size,
+    nextByteOffset: committedByteOffset,
     inode: Number(stat.ino) || 0,
     mtimeMs: stat.mtimeMs
   };
@@ -356,6 +372,11 @@ export async function scanCodexSource({
         externalRef: id
       },
       prRefs: peek?.prRefs ?? [],
+      metadata: {
+        originator,
+        source,
+        threadSource
+      },
       createdAt: stat?.birthtimeMs ? new Date(stat.birthtimeMs).toISOString() : updatedAt,
       updatedAt,
       estimatedBytes: stat?.size ?? 0,

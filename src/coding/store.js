@@ -551,11 +551,28 @@ export class CodingStore {
       .slice(0, Math.max(1, Math.min(1000, Number(limit) || 200)));
   }
 
+  listAllChats({ includeArchived = true } = {}) {
+    return [...this.chatsCache.values()]
+      .filter((c) => includeArchived || !c.archivedAt)
+      .map((c) => ({ ...c }))
+      .sort((a, b) => String(b.updatedAt ?? b.createdAt ?? "").localeCompare(String(a.updatedAt ?? a.createdAt ?? "")));
+  }
+
   // ---------- Events, Artifacts & FTS5 ----------
+
+  _eventSourceBucket(ev) {
+    if (typeof ev?.provenanceId === "string" && ev.provenanceId) {
+      return ev.provenanceId.split("|")[0];
+    }
+    if (typeof ev?.sourceEventKey === "string" && ev.sourceEventKey.includes(":")) {
+      return ev.sourceEventKey.split(":")[0];
+    }
+    return String(ev?.executedBy ?? "unknown");
+  }
 
   _existingEventKeys(chatId) {
     const keys = new Set();
-    const contentFingerprints = new Set();
+    const contentFingerprints = new Map();
     const file = this._chatEventsPath(chatId);
     let raw;
     try { raw = fs.readFileSync(file, "utf8"); } catch { return { keys, contentFingerprints }; }
@@ -564,7 +581,14 @@ export class CodingStore {
       try {
         const ev = JSON.parse(line);
         if (ev.sourceEventKey) keys.add(ev.sourceEventKey);
-        if (ev.contentFingerprint) contentFingerprints.add(ev.contentFingerprint);
+        if (ev.contentFingerprint) {
+          let sources = contentFingerprints.get(ev.contentFingerprint);
+          if (!sources) {
+            sources = new Set();
+            contentFingerprints.set(ev.contentFingerprint, sources);
+          }
+          sources.add(this._eventSourceBucket(ev));
+        }
       } catch { /* skip malformed */ }
     }
     return { keys, contentFingerprints };
@@ -580,11 +604,15 @@ export class CodingStore {
     const text = typeof cleanEvent.text === "string" ? cleanEvent.text : "";
     const ts = cleanEvent.ts ?? cleanEvent.at ?? nowIso();
     const normText = text.replace(/\s+/g, " ").trim();
+    const toolSig = Array.isArray(cleanEvent.toolCalls) && cleanEvent.toolCalls.length > 0
+      ? JSON.stringify(cleanEvent.toolCalls)
+      : "";
     // 5-second bucketed content fingerprint prevents cross-source overlapping
-    // transcript lines (e.g., Paseo RPC + Codex JSONL) from duplicating.
+    // transcript lines (e.g., Paseo RPC + Codex JSONL) from duplicating, while
+    // preserving distinct same-source events and distinct tool payloads.
     const bucketSec = Number.isFinite(Date.parse(ts)) ? Math.floor(Date.parse(ts) / 5000) : 0;
-    const textHash = crypto.createHash("sha256").update(normText).digest("hex").slice(0, 24);
-    const contentFingerprint = cleanEvent.type === "message" && normText
+    const textHash = crypto.createHash("sha256").update(`${normText}\0${toolSig}`).digest("hex").slice(0, 24);
+    const contentFingerprint = cleanEvent.type === "message" && (normText || toolSig)
       ? `${role}:${bucketSec}:${textHash}`
       : null;
 
@@ -594,7 +622,14 @@ export class CodingStore {
         return { appended: false, deduped: true, redactedCount, droppedFields };
       }
       if (contentFingerprint && contentFingerprints.has(contentFingerprint)) {
-        return { appended: false, deduped: true, redactedCount, droppedFields };
+        const existingSources = contentFingerprints.get(contentFingerprint);
+        const incomingSource = this._eventSourceBucket(cleanEvent);
+        // Only heuristically collapse across DIFFERENT sources (e.g. Paseo + Codex
+        // backfill) or when no sourceEventKey identifies distinct same-source events.
+        const sameSourceDistinctKey = Boolean(cleanEvent.sourceEventKey) && existingSources.has(incomingSource);
+        if (!sameSourceDistinctKey) {
+          return { appended: false, deduped: true, redactedCount, droppedFields };
+        }
       }
     }
 
@@ -665,6 +700,18 @@ export class CodingStore {
     const hasMore = filtered.length > cap;
     const events = Number.isInteger(afterSeq) ? filtered.slice(0, cap) : filtered.slice(-cap);
     return { events, hasMore };
+  }
+
+  readAllEvents(chatId) {
+    const file = this._chatEventsPath(chatId);
+    let raw;
+    try { raw = fs.readFileSync(file, "utf8"); } catch { return []; }
+    const all = [];
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try { all.push(JSON.parse(line)); } catch { /* skip corrupt */ }
+    }
+    return all;
   }
 
   async _indexEventRow(chat, ev) {

@@ -5,17 +5,139 @@
 
 import crypto from "node:crypto";
 import { createCanonicalId, provenanceKey } from "./store.js";
-import { discoverLocalSources, previewImport } from "./importers/index.js";
+import { candidateMatchesSelection, discoverLocalSources, previewImport } from "./importers/index.js";
 import { scanPaseoSource } from "./importers/paseo.js";
 import { scanCodexSource } from "./importers/codex.js";
 import { scanClaudeSource } from "./importers/claude.js";
-import { redactCodingEvent } from "./redact.js";
+import { redactCodingEvent, redactCodingText, stripSecretFields } from "./redact.js";
 
 export const CODING_IMPORT_CAPABILITY_ID = "coding-import";
 export const MAX_REMOTE_CHUNK_BYTES = 512_000;
 
 function sha256Hex(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+function byteSize(value) {
+  return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+function fitTextToBytes(text, maxUtf8Bytes) {
+  const str = String(text ?? "");
+  if (Buffer.byteLength(str, "utf8") <= maxUtf8Bytes) return str;
+  const suffix = "…[truncated_for_remote_chunk]";
+  const budget = Math.max(64, maxUtf8Bytes - Buffer.byteLength(suffix, "utf8"));
+  let end = Math.min(str.length, budget);
+  while (end > 0 && Buffer.byteLength(str.slice(0, end), "utf8") > budget) {
+    end = Math.floor(end * 0.85);
+  }
+  return str.slice(0, Math.max(0, end)) + suffix;
+}
+
+function splitEventForBudget(ev, maxEventBytes) {
+  const clean = redactCodingEvent(ev).event;
+  if (byteSize(clean) <= maxEventBytes) return [clean];
+  // Split oversized text across bounded slices so individual events never
+  // breach the transport limit, preserving distinct sourceEventKeys.
+  const baseShell = { ...clean, text: "" };
+  if (Array.isArray(baseShell.toolCalls)) {
+    baseShell.toolCalls = baseShell.toolCalls.map((tc) => ({
+      ...tc,
+      ...(tc.argumentsPreview ? { argumentsPreview: fitTextToBytes(tc.argumentsPreview, Math.min(4000, Math.floor(maxEventBytes / 4))) } : {}),
+      ...(tc.outputPreview ? { outputPreview: fitTextToBytes(tc.outputPreview, Math.min(4000, Math.floor(maxEventBytes / 4))) } : {})
+    }));
+  }
+  const overhead = byteSize(baseShell) + 64;
+  const textBudget = Math.max(256, maxEventBytes - overhead);
+  const fullText = String(clean.text ?? "");
+  if (!fullText) {
+    return [baseShell];
+  }
+  const parts = [];
+  let offset = 0;
+  let partIdx = 1;
+  while (offset < fullText.length) {
+    let sliceLen = Math.min(fullText.length - offset, textBudget);
+    while (sliceLen > 1 && Buffer.byteLength(fullText.slice(offset, offset + sliceLen), "utf8") > textBudget) {
+      sliceLen = Math.max(1, Math.floor(sliceLen * 0.8));
+    }
+    const chunkText = fullText.slice(offset, offset + sliceLen);
+    parts.push({
+      ...baseShell,
+      text: chunkText,
+      sourceEventKey: clean.sourceEventKey ? `${clean.sourceEventKey}:part${partIdx}` : null
+    });
+    offset += sliceLen;
+    partIdx += 1;
+  }
+  return parts;
+}
+
+function boundArtifactForBudget(art, maxArtifactBytes) {
+  const name = String(art?.name ?? "artifact");
+  const rawContent = typeof art?.content === "string"
+    ? redactCodingText(art.content).text
+    : JSON.stringify(stripSecretFields(art?.content ?? "").value);
+  const candidate = { name, content: rawContent };
+  if (byteSize(candidate) <= maxArtifactBytes) return candidate;
+  const overhead = byteSize({ name, content: "" }) + 64;
+  return {
+    name,
+    content: fitTextToBytes(rawContent, Math.max(256, maxArtifactBytes - overhead))
+  };
+}
+
+function buildByteBoundedRecords({ metadata, events, artifacts, watermark, maxRecordBytes }) {
+  const safeMax = Math.max(2048, maxRecordBytes);
+  const metaOverhead = byteSize({ metadata, events: [], artifacts: [], watermark }) + 128;
+  const payloadBudget = Math.max(1024, safeMax - metaOverhead);
+
+  const expandedEvents = [];
+  for (const ev of events ?? []) {
+    expandedEvents.push(...splitEventForBudget(ev, payloadBudget));
+  }
+  const boundedArtifacts = (artifacts ?? []).map((art) => boundArtifactForBudget(art, payloadBudget));
+
+  const records = [];
+  let curEvents = [];
+  let curBytes = metaOverhead;
+
+  for (const ev of expandedEvents) {
+    const evBytes = byteSize(ev) + 2;
+    if (curEvents.length > 0 && curBytes + evBytes > safeMax) {
+      records.push({ metadata, events: curEvents, artifacts: [], watermark: null });
+      curEvents = [];
+      curBytes = metaOverhead;
+    }
+    curEvents.push(ev);
+    curBytes += evBytes;
+  }
+  if (curEvents.length > 0) {
+    records.push({ metadata, events: curEvents, artifacts: [], watermark: null });
+  }
+
+  let curArts = [];
+  let curArtBytes = metaOverhead;
+  for (const art of boundedArtifacts) {
+    const artBytes = byteSize(art) + 2;
+    if (curArts.length > 0 && curArtBytes + artBytes > safeMax) {
+      records.push({ metadata, events: [], artifacts: curArts, watermark: null });
+      curArts = [];
+      curArtBytes = metaOverhead;
+    }
+    curArts.push(art);
+    curArtBytes += artBytes;
+  }
+  if (curArts.length > 0) {
+    records.push({ metadata, events: [], artifacts: curArts, watermark: null });
+  }
+
+  if (records.length === 0) {
+    records.push({ metadata, events: [], artifacts: [], watermark });
+  } else {
+    records[records.length - 1].watermark = watermark;
+  }
+  return records;
 }
 
 function normalizeChunkPayload(items) {
@@ -39,7 +161,7 @@ export function createCodingImportCapability({
   // stream deterministic, already-redacted records with resumable offsets.
   const sessions = new Map();
 
-  async function buildSession({ jobId, sources, selection, watermarks = {} }) {
+  async function buildSession({ jobId, sources, selection, watermarks = {}, maxRecordBytes = MAX_REMOTE_CHUNK_BYTES }) {
     const activeSources = Array.isArray(sources) && sources.length ? sources : ["paseo", "codex", "claude"];
     const sinceMs = selection?.since ? (Date.parse(selection.since) || 0) : 0;
     const includeArchived = selection?.includeArchived !== false;
@@ -84,13 +206,14 @@ export function createCodingImportCapability({
       privacy.redactedTokens += scan.redactedTokens ?? 0;
 
       for (const c of scan.candidates) {
+        if (!candidateMatchesSelection(c, selection)) continue;
         const wmKey = provenanceKey(c.sourceKind, hostNodeId, c.externalId);
         const startByteOffset = Number(watermarks?.[wmKey]?.byteOffset ?? 0) || 0;
         const loaded = await c.loadEvents({ startByteOffset });
         privacy.redactedTokens += loaded?.redactedTokens ?? 0;
 
-        // Flatten into event slices so even a single huge chat streams across
-        // bounded chunks safely.
+        // Flatten into byte-bounded records so even oversized chats, messages,
+        // or artifacts stay strictly inside `maxBytes` and the node transport cap.
         const events = loaded?.events ?? [];
         const metadata = {
           sourceKind: c.sourceKind,
@@ -108,6 +231,7 @@ export function createCodingImportCapability({
           historyOnlyReason: c.historyOnlyReason,
           executionBinding: c.executionBinding,
           prRefs: c.prRefs ?? [],
+          metadata: c.metadata ?? {},
           createdAt: c.createdAt,
           updatedAt: c.updatedAt
         };
@@ -122,26 +246,13 @@ export function createCodingImportCapability({
             }
           : null;
 
-        if (events.length === 0) {
-          flatRecords.push({
-            metadata,
-            events: [],
-            artifacts: loaded?.artifacts ?? [],
-            watermark
-          });
-        } else {
-          // Split large event arrays into small sub-batches for chunking.
-          const BATCH = 50;
-          for (let i = 0; i < events.length; i += BATCH) {
-            const isLast = i + BATCH >= events.length;
-            flatRecords.push({
-              metadata,
-              events: events.slice(i, i + BATCH),
-              artifacts: isLast ? (loaded?.artifacts ?? []) : [],
-              watermark: isLast ? watermark : null
-            });
-          }
-        }
+        flatRecords.push(...buildByteBoundedRecords({
+          metadata,
+          events,
+          artifacts: loaded?.artifacts ?? [],
+          watermark,
+          maxRecordBytes
+        }));
       }
     }
 
@@ -200,24 +311,25 @@ export function createCodingImportCapability({
         });
       }
       if (operation === "pull_chunk") {
-        const maxBytes = Math.max(1024, Math.min(MAX_REMOTE_CHUNK_BYTES, Number(payload.maxBytes) || MAX_REMOTE_CHUNK_BYTES));
+        const maxBytes = Math.max(2048, Math.min(MAX_REMOTE_CHUNK_BYTES, Number(payload.maxBytes) || MAX_REMOTE_CHUNK_BYTES));
         let session = payload.jobId ? sessions.get(payload.jobId) : null;
         if (!session) {
           session = await buildSession({
             jobId: payload.jobId,
             sources: payload.sources,
             selection: payload.selection,
-            watermarks: payload.watermarks
+            watermarks: payload.watermarks,
+            maxRecordBytes: Math.max(2048, maxBytes - 512)
           });
         }
 
         const startIdx = Math.max(0, Number(payload.cursor ?? 0) || 0);
         const items = [];
-        let bytes = 0;
+        let bytes = 2; // JSON array brackets
         let idx = startIdx;
         while (idx < session.records.length) {
           const rec = session.records[idx];
-          const size = Buffer.byteLength(JSON.stringify(rec), "utf8");
+          const size = byteSize(rec) + (items.length > 0 ? 1 : 0);
           if (items.length > 0 && bytes + size > maxBytes) break;
           items.push(rec);
           bytes += size;
@@ -368,7 +480,8 @@ export async function pullRemoteImport({
           status: m.status,
           archivedAt: m.archivedAt,
           createdAt: m.createdAt,
-          updatedAt: m.updatedAt
+          updatedAt: m.updatedAt,
+          metadata: m.metadata ?? {}
         });
         chatId = created.chatId;
         for (const alias of m.aliases ?? []) {
@@ -378,6 +491,9 @@ export async function pullRemoteImport({
         newChats += 1;
       } else {
         const existing = store.getChat(chatId);
+        if (m.metadata && Object.keys(m.metadata).length > 0) {
+          store.updateChat(chatId, { metadata: { ...(existing.metadata ?? {}), ...m.metadata } });
+        }
         const alreadyHas = (existing.provenance ?? []).some(
           (p) => provenanceKey(p.sourceKind, p.hostNodeId ?? existing.hostNodeId, p.externalId) === primaryKey
         );

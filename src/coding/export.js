@@ -74,11 +74,32 @@ export function exportCodingBundle({
   const projectsById = new Map(store.listProjects({ includeArchived: true }).map((p) => [p.projectId, p]));
   const workspacesById = new Map(store.listWorkspaces().map((w) => [w.workspaceId, w]));
 
-  const selectedChats = store.listChats({ includeArchived, limit: 10000 }).filter((chat) => {
+  const allChats = typeof store.listAllChats === "function"
+    ? store.listAllChats({ includeArchived })
+    : store.listChats({ includeArchived, limit: 10000 });
+  const selectedChats = allChats.filter((chat) => {
     if (chatSet && !chatSet.has(chat.chatId)) return false;
     if (projectSet && !projectSet.has(chat.projectId)) return false;
     return true;
   });
+
+  const readCompleteTranscript = (chatId) => {
+    if (typeof store.readAllEvents === "function") {
+      return store.readAllEvents(chatId);
+    }
+    const collected = [];
+    let afterSeq = 0;
+    while (true) {
+      const page = store.readEvents(chatId, { afterSeq, limit: 500 });
+      const batch = page?.events ?? [];
+      if (batch.length === 0) break;
+      collected.push(...batch);
+      const lastSeq = batch[batch.length - 1]?.seq;
+      if (!page?.hasMore || !Number.isInteger(lastSeq) || lastSeq <= afterSeq) break;
+      afterSeq = lastSeq;
+    }
+    return collected;
+  };
 
   const manifestChats = [];
   const usedProjects = new Map();
@@ -93,7 +114,7 @@ export function exportCodingBundle({
     if (project) usedProjects.set(project.projectId, project);
     if (workspace) usedWorkspaces.set(workspace.workspaceId, workspace);
 
-    const { events: rawEvents } = store.readEvents(chat.chatId, { limit: 100000 });
+    const rawEvents = readCompleteTranscript(chat.chatId);
     const events = redact
       ? rawEvents.map((ev) => {
           const res = redactCodingEvent(ev);

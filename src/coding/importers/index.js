@@ -11,8 +11,8 @@ import os from "node:os";
 import path from "node:path";
 import { createCanonicalId, normalizeProjectSlug, provenanceKey } from "../store.js";
 import { scanPaseoSource } from "./paseo.js";
-import { classifyCodexExecutability, scanCodexSource } from "./codex.js";
-import { classifyClaudeExecutability, scanClaudeSource } from "./claude.js";
+import { classifyCodexExecutability, parseCodexRolloutChunk, scanCodexSource } from "./codex.js";
+import { classifyClaudeExecutability, parseClaudeTranscriptChunk, scanClaudeSource } from "./claude.js";
 
 const SUPPORTED_SOURCES = Object.freeze(["paseo", "codex", "claude"]);
 
@@ -22,7 +22,7 @@ function normalizeSources(sources) {
   return valid.length ? [...new Set(valid)] : [...SUPPORTED_SOURCES];
 }
 
-function candidateMatchesSelection(candidate, selection = {}) {
+export function candidateMatchesSelection(candidate, selection = {}) {
   if (selection.includeArchived === false && candidate.archivedAt) return false;
   if (selection.since) {
     const sinceMs = Date.parse(selection.since);
@@ -399,8 +399,13 @@ export async function runImport({
       }
       store._saveProvenanceMap();
 
+      const mergedMetadata = {
+        ...(chat.metadata ?? {}),
+        ...(c.metadata ?? {})
+      };
       const patch = {
         prRefs: c.prRefs ?? [],
+        ...(Object.keys(mergedMetadata).length ? { metadata: mergedMetadata } : {}),
         ...(c.workspace?.branch && !chat.branch ? { branch: c.workspace.branch } : {}),
         ...(c.model && !chat.model ? { model: c.model } : {})
       };
@@ -448,7 +453,8 @@ export async function runImport({
         archivedAt: c.archivedAt,
         createdAt: c.createdAt,
         updatedAt: c.updatedAt,
-        possibleDuplicateOf
+        possibleDuplicateOf,
+        metadata: c.metadata ?? {}
       });
 
       // Index all extracted cross-source aliases (e.g. Paseo -> Codex/Claude/Antigravity)
@@ -546,33 +552,60 @@ export function verifyChatResumable({
   }
   if (runner === "codex") {
     const extId = chat.executionBinding?.externalRef;
+    let originator = chat.metadata?.originator ?? null;
+    let source = chat.metadata?.source ?? null;
+    const threadSource = chat.metadata?.threadSource ?? null;
+    if (!originator && !source && !threadSource) {
+      const prov = (chat.provenance ?? []).find((p) => p.sourceKind === "codex" && p.sourcePath);
+      if (prov?.sourcePath && fs.existsSync(prov.sourcePath)) {
+        try {
+          const peek = parseCodexRolloutChunk(prov.sourcePath, { startByteOffset: 0, sessionId: extId ?? chatId });
+          originator = peek?.meta?.originator ?? null;
+          source = peek?.meta?.source ?? null;
+        } catch { /* fail closed */ }
+      }
+    }
     const res = classifyCodexExecutability({
       cwd,
       archived: Boolean(chat.archivedAt),
       writerLocked: writerLocks instanceof Set ? writerLocks.has(extId) : Boolean(writerLocks?.[extId]),
-      originator: chat.metadata?.originator ?? null,
-      source: chat.metadata?.source ?? null,
-      threadSource: chat.metadata?.threadSource ?? null,
+      originator,
+      source,
+      threadSource,
       codexBinaryAvailable,
       isDirectory
     });
     return store.updateChat(chatId, {
       executionState: res.executionState,
       historyOnlyReason: res.historyOnlyReason,
-      executionBinding: { ...chat.executionBinding, mode: res.executionState }
+      executionBinding: { ...chat.executionBinding, mode: res.executionState },
+      metadata: { ...(chat.metadata ?? {}), originator, source, threadSource }
     });
   }
   if (runner === "claude") {
+    let conductorHosted = chat.metadata?.conductorHosted;
+    if (conductorHosted === undefined) {
+      const prov = (chat.provenance ?? []).find((p) => p.sourceKind === "claude" && p.sourcePath);
+      if (prov?.sourcePath && fs.existsSync(prov.sourcePath)) {
+        try {
+          const peek = parseClaudeTranscriptChunk(prov.sourcePath, { startByteOffset: 0, sessionId: chat.executionBinding?.externalRef ?? chatId });
+          conductorHosted = Boolean(peek?.meta?.conductorHosted);
+        } catch { conductorHosted = false; }
+      } else {
+        conductorHosted = /\/\.?conductor\//i.test(String(cwd ?? ""));
+      }
+    }
     const res = classifyClaudeExecutability({
       cwd,
-      conductorHosted: Boolean(chat.metadata?.conductorHosted),
+      conductorHosted: Boolean(conductorHosted),
       claudeBinaryAvailable,
       isDirectory
     });
     return store.updateChat(chatId, {
       executionState: res.executionState,
       historyOnlyReason: res.historyOnlyReason,
-      executionBinding: { ...chat.executionBinding, mode: res.executionState }
+      executionBinding: { ...chat.executionBinding, mode: res.executionState },
+      metadata: { ...(chat.metadata ?? {}), conductorHosted: Boolean(conductorHosted) }
     });
   }
   return chat;

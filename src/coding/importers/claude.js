@@ -57,7 +57,7 @@ function extractBlocks(content, { includeThinking = false } = {}) {
       toolCalls.push({
         id: block.id ?? null,
         name: String(block.name ?? "tool"),
-        argumentsPreview: JSON.stringify(block.input ?? {}).slice(0, 1000)
+        argumentsPreview: JSON.stringify(block.input ?? {})
       });
     } else if (block.type === "tool_result") {
       const resultText = typeof block.content === "string"
@@ -70,7 +70,7 @@ function extractBlocks(content, { includeThinking = false } = {}) {
           id: block.tool_use_id ?? null,
           name: "tool_result",
           status: block.is_error ? "error" : "ok",
-          outputPreview: resultText.slice(0, 1000)
+          outputPreview: resultText
         });
       }
     }
@@ -82,13 +82,13 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, sess
   const stat = fs.statSync(filePath);
   const safeOffset = startByteOffset > stat.size ? 0 : startByteOffset;
   const fd = fs.openSync(filePath, "r");
-  let raw = "";
+  let buf = Buffer.alloc(0);
   try {
     const len = stat.size - safeOffset;
     if (len > 0) {
-      const buf = Buffer.allocUnsafe(len);
-      fs.readSync(fd, buf, 0, len, safeOffset);
-      raw = buf.toString("utf8");
+      buf = Buffer.allocUnsafe(len);
+      const bytesRead = fs.readSync(fd, buf, 0, len, safeOffset);
+      if (bytesRead < len) buf = buf.subarray(0, bytesRead);
     }
   } finally {
     fs.closeSync(fd);
@@ -99,16 +99,33 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, sess
   const meta = { cwd: null, branch: null, model: null, conductorHosted: false, firstUserPrompt: null, createdAt: null };
   let redactedTokens = 0;
 
-  let lineOffset = safeOffset;
+  let pos = 0;
+  let committedByteOffset = safeOffset;
   let lineIdx = 0;
-  for (const line of raw.split("\n")) {
+  while (pos < buf.length) {
+    const nlIdx = buf.indexOf(0x0a, pos);
+    const isTrailingFragment = nlIdx === -1;
+    const lineEnd = isTrailingFragment ? buf.length : nlIdx;
+    const nextPos = isTrailingFragment ? buf.length : nlIdx + 1;
+    const curOffset = safeOffset + pos;
+    const line = buf.subarray(pos, lineEnd).toString("utf8");
     lineIdx += 1;
-    const byteLen = Buffer.byteLength(line, "utf8") + 1;
-    const curOffset = lineOffset;
-    lineOffset += byteLen;
-    if (!line.trim()) continue;
+    if (!line.trim()) {
+      committedByteOffset = safeOffset + nextPos;
+      pos = nextPos;
+      continue;
+    }
     let obj;
-    try { obj = JSON.parse(line); } catch { continue; }
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      if (isTrailingFragment || nextPos >= buf.length) break;
+      committedByteOffset = safeOffset + nextPos;
+      pos = nextPos;
+      continue;
+    }
+    committedByteOffset = safeOffset + nextPos;
+    pos = nextPos;
 
     if (obj.cwd && !meta.cwd) meta.cwd = String(obj.cwd);
     if (obj.gitBranch && !meta.branch) meta.branch = String(obj.gitBranch);
@@ -139,8 +156,8 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, sess
       if (outRed) redactedTokens += outRed.redactedCount;
       return {
         ...tc,
-        ...(argRed ? { argumentsPreview: argRed.text } : {}),
-        ...(outRed ? { outputPreview: outRed.text } : {})
+        ...(argRed ? { argumentsPreview: argRed.text.slice(0, 1000) } : {}),
+        ...(outRed ? { outputPreview: outRed.text.slice(0, 1000) } : {})
       };
     });
 
@@ -164,7 +181,7 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, sess
     prRefs,
     meta,
     redactedTokens,
-    nextByteOffset: stat.size,
+    nextByteOffset: committedByteOffset,
     inode: Number(stat.ino) || 0,
     mtimeMs: stat.mtimeMs
   };
@@ -298,6 +315,9 @@ export async function scanClaudeSource({
         externalRef: item.id
       },
       prRefs: peek.prRefs,
+      metadata: {
+        conductorHosted: Boolean(peek.meta.conductorHosted)
+      },
       subagentCount: subagentFiles.length,
       createdAt: peek.meta.createdAt ?? updatedAt,
       updatedAt,
