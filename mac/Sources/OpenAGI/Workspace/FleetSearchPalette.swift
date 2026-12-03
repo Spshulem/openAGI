@@ -1,0 +1,455 @@
+import AppKit
+import SwiftUI
+
+/// The Command-K palette's live state: the query, the merged results and
+/// the keyboard selection. Local matches (projects, listed threads) show at
+/// once; the hub's content search follows, debounced.
+@MainActor
+final class FleetSearchPaletteModel: ObservableObject {
+  @Published var query = "" {
+    didSet { if query != oldValue { queryChanged() } }
+  }
+  @Published private(set) var keys = FleetSearchPaletteState()
+  @Published private(set) var results: [FleetSearchResult] = []
+  /// A content search is on its way.
+  @Published private(set) var searching = false
+  /// Why content matches are missing (an older or unreachable hub).
+  @Published private(set) var note: String? = nil
+  /// Bumped to put the cursor in the search field.
+  @Published private(set) var focusToken = 0
+  /// Kept current by the view; Command-K closes a focused palette.
+  var fieldFocused = false
+
+  private var projects: [FleetSearchProjectCandidate] = []
+  private var threads: [FleetSearchThreadCandidate] = []
+  private var projectOf: (FleetSearchHit) -> String? = { $0.project ?? $0.workspace }
+  private var hits: [FleetSearchHit] = []
+  /// The server query `hits` answer; other queries ignore them.
+  private var hitsQuery: String? = nil
+  private var pending: Task<Void, Never>?
+  private let searcher: @MainActor (String) async -> FleetSearchOutcome
+  private let debounceNanoseconds: UInt64
+
+  init(searcher: @escaping @MainActor (String) async -> FleetSearchOutcome = { await FleetConsumer.shared.search(query: $0) },
+       debounceNanoseconds: UInt64 = 220_000_000) {
+    self.searcher = searcher
+    self.debounceNanoseconds = debounceNanoseconds
+  }
+
+  var isOpen: Bool { keys.isOpen }
+  var selectedID: String? { keys.selectedID }
+
+  /// What the workspace lists now: its sidebar projects and its threads.
+  func setCandidates(projects: [FleetSearchProjectCandidate], threads: [FleetSearchThreadCandidate],
+                     projectOf: @escaping (FleetSearchHit) -> String?) {
+    self.projects = projects
+    self.threads = threads
+    self.projectOf = projectOf
+    recompute(resetSelection: false)
+  }
+
+  /// One key, through the state machine; open and close reset the palette.
+  @discardableResult
+  func handle(_ key: FleetSearchPaletteState.Key) -> FleetSearchPaletteState.Action {
+    let action = keys.handle(key)
+    switch action {
+    case .open:
+      query = ""
+      hits = []
+      hitsQuery = nil
+      note = nil
+      recompute(resetSelection: true)
+      focusToken &+= 1
+    case .focusField:
+      focusToken &+= 1
+    case .close, .activate:
+      cancelSearch()
+    case .nothing:
+      break
+    }
+    return action
+  }
+
+  func focusField() { focusToken &+= 1 }
+
+  func select(_ id: String) { keys.select(id) }
+
+  func dismiss() {
+    keys.dismiss()
+    cancelSearch()
+  }
+
+  func destination(for id: String) -> FleetSearchDestination? {
+    results.first { $0.id == id }?.destination
+  }
+
+  /// The hub's answer for `serverQuery`; dropped when the query moved on.
+  func receive(_ outcome: FleetSearchOutcome, for serverQuery: String) {
+    guard FleetSearchQuery.serverQuery(query) == serverQuery else { return }
+    searching = false
+    switch outcome {
+    case let .hits(found, partial):
+      hits = found
+      hitsQuery = serverQuery
+      note = partial ? "Some computers didn't answer; their chats may be missing." : nil
+    case let .unavailable(why):
+      hits = []
+      hitsQuery = serverQuery
+      note = why
+    }
+    recompute(resetSelection: false)
+  }
+
+  private func queryChanged() {
+    recompute(resetSelection: true)
+    cancelSearch()
+    guard let words = FleetSearchQuery.serverQuery(query) else {
+      note = nil
+      return
+    }
+    searching = true
+    let delay = debounceNanoseconds
+    pending = Task { [weak self] in
+      if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+      guard !Task.isCancelled, let self else { return }
+      let outcome = await self.searcher(words)
+      guard !Task.isCancelled else { return }
+      self.receive(outcome, for: words)
+    }
+  }
+
+  private func cancelSearch() {
+    pending?.cancel()
+    pending = nil
+    searching = false
+  }
+
+  private func recompute(resetSelection: Bool) {
+    let current = FleetSearchQuery.serverQuery(query)
+    let usable = current != nil && current == hitsQuery ? hits : []
+    results = FleetSearchRanking.results(query: query, projects: projects, threads: threads, hits: usable, projectOf: projectOf)
+    keys.setResults(results.map(\.id), resetSelection: resetSelection)
+  }
+}
+
+extension SupervisorWorkspaceNavigation {
+  /// Opens a search result the way the workspace already does: a project is
+  /// its sidebar channel; a thread is the Thread Inspector on that exact
+  /// key (`openInspector(.session(key))`, as the Sessions rows' Inspect
+  /// button does), kept across refreshes when the scan doesn't list it.
+  func open(_ destination: FleetSearchDestination, fleet: FleetConsumer = .shared) {
+    switch destination {
+    case let .project(name):
+      selectedChannel = .project(name)
+    case let .thread(key):
+      fleet.keepThread(key)
+      requestedSessionKey = key
+    }
+  }
+}
+
+/// Arrow keys, Return and Escape for the open palette, ahead of the list
+/// behind it (Needs You's own arrow keys). Only in its own window, and
+/// never while an input method is composing.
+@MainActor
+final class FleetSearchKeyMonitor {
+  private var monitor: Any?
+  /// The workspace window the palette is in; keys elsewhere pass through.
+  weak var window: NSWindow?
+
+  func install(_ handler: @escaping @MainActor (NSEvent) -> NSEvent?) {
+    guard monitor == nil else { return }
+    monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+      MainActor.assumeIsolated { handler(event) }
+    }
+  }
+
+  func remove() {
+    if let monitor { NSEvent.removeMonitor(monitor) }
+    monitor = nil
+  }
+
+  /// The palette key for a key-down, or nil to let it through.
+  static func key(keyCode: UInt16, modifiers: NSEvent.ModifierFlags, characters: String?) -> FleetSearchPaletteState.Key? {
+    let mods = modifiers.intersection([.command, .option, .control, .shift])
+    if mods == .control {
+      switch characters?.lowercased() {
+      case "n": return .down
+      case "p": return .up
+      default: return nil
+      }
+    }
+    guard mods.isEmpty else { return nil }
+    switch keyCode {
+    case 125: return .down
+    case 126: return .up
+    case 36, 76: return .enter
+    case 53: return .escape
+    default: return nil
+    }
+  }
+}
+
+/// The palette over the workspace: a search field, the results grouped
+/// into Projects and Threads, and a key legend. Nothing when closed.
+struct FleetSearchPaletteHost: View {
+  @ObservedObject var model: FleetSearchPaletteModel
+  @ObservedObject var fleet: FleetConsumer
+  let window: NSWindow?
+  /// The workspace's projects and threads, read when the palette opens and
+  /// when the scan changes.
+  let candidates: () -> (projects: [FleetSearchProjectCandidate], threads: [FleetSearchThreadCandidate], projectOf: (FleetSearchHit) -> String?)
+  let onOpen: (FleetSearchDestination) -> Void
+
+  @FocusState private var fieldFocused: Bool
+  @State private var keyMonitor = FleetSearchKeyMonitor()
+
+  var body: some View {
+    ZStack(alignment: .top) {
+      Color.clear.allowsHitTesting(false)
+      if model.isOpen {
+        Color.black.opacity(0.18)
+          .ignoresSafeArea()
+          .contentShape(Rectangle())
+          .onTapGesture { model.dismiss() }
+          .accessibilityHidden(true)
+        card
+          .padding(.top, 72)
+          .transition(.opacity)
+      }
+    }
+    .onChange(of: model.isOpen, initial: true) { _, open in
+      if open {
+        loadCandidates()
+        installKeys()
+        focusSoon()
+      } else {
+        keyMonitor.remove()
+        fieldFocused = false
+      }
+    }
+    .onChange(of: window, initial: true) { _, next in keyMonitor.window = next }
+    .onChange(of: model.focusToken) { _, _ in focusSoon() }
+    .onChange(of: fieldFocused) { _, focused in model.fieldFocused = focused }
+    .onChange(of: fleet.threads) { _, _ in if model.isOpen { loadCandidates() } }
+    .onChange(of: fleet.hierarchyProjects) { _, _ in if model.isOpen { loadCandidates() } }
+    .onDisappear { keyMonitor.remove() }
+  }
+
+  private var card: some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 10) {
+        Image(systemName: "magnifyingglass")
+          .font(.system(size: 16, weight: .medium))
+          .foregroundStyle(WorkspaceTheme.muted)
+        TextField("Search projects, chats and agent threads", text: $model.query)
+          .textFieldStyle(.plain)
+          .font(.system(size: 17))
+          .focused($fieldFocused)
+          .accessibilityLabel("Search projects, chats and agent threads")
+        if model.searching {
+          ProgressView().controlSize(.small)
+        }
+        Text("\u{2318}K")
+          .font(.caption.monospaced())
+          .foregroundStyle(WorkspaceTheme.muted)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 2)
+          .background(WorkspaceTheme.surfaceFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+      }
+      .padding(.horizontal, WorkspaceTheme.Spacing.x4)
+      .padding(.vertical, 14)
+
+      WorkspaceHairline(leadingInset: 0)
+      resultList
+      WorkspaceHairline(leadingInset: 0)
+      footer
+    }
+    .frame(width: 640)
+    .background(WorkspaceTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 14, style: .continuous)
+        .strokeBorder(WorkspaceTheme.edge, lineWidth: 1)
+    )
+    .shadow(color: .black.opacity(0.28), radius: 28, y: 12)
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("Search")
+  }
+
+  @ViewBuilder
+  private var resultList: some View {
+    if model.results.isEmpty {
+      VStack(spacing: 6) {
+        Text(model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+             ? "No projects or threads yet."
+             : (model.searching ? "Searching chats\u{2026}" : "No project, chat or thread matches."))
+          .font(.callout)
+          .foregroundStyle(WorkspaceTheme.muted)
+      }
+      .frame(maxWidth: .infinity, minHeight: 90)
+    } else {
+      ScrollViewReader { proxy in
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(model.results.enumerated()), id: \.element.id) { index, result in
+              if index == 0 || model.results[index - 1].section != result.section {
+                Text(result.section.rawValue.uppercased())
+                  .font(.caption2.weight(.semibold))
+                  .foregroundStyle(WorkspaceTheme.muted)
+                  .padding(.horizontal, WorkspaceTheme.Spacing.x3)
+                  .padding(.top, index == 0 ? 4 : 10)
+                  .padding(.bottom, 2)
+              }
+              FleetSearchResultRow(result: result, selected: model.selectedID == result.id)
+                .id(result.id)
+                .contentShape(Rectangle())
+                .onHover { inside in if inside { model.select(result.id) } }
+                .onTapGesture { activate(result.id) }
+            }
+          }
+          .padding(WorkspaceTheme.Spacing.x2)
+        }
+        .frame(maxHeight: 420)
+        .onChange(of: model.selectedID) { _, id in
+          if let id { proxy.scrollTo(id) }
+        }
+      }
+    }
+  }
+
+  private var footer: some View {
+    HStack(spacing: 14) {
+      legend("\u{2191}\u{2193}", "move")
+      legend("\u{21A9}", "open")
+      legend("esc", "close")
+      Spacer()
+      if let note = model.note {
+        Text(note)
+          .font(.caption)
+          .foregroundStyle(WorkspaceTheme.caution)
+          .lineLimit(1)
+          .truncationMode(.tail)
+      } else if model.searching {
+        Text("Searching chat content\u{2026}")
+          .font(.caption)
+          .foregroundStyle(WorkspaceTheme.muted)
+      }
+    }
+    .padding(.horizontal, WorkspaceTheme.Spacing.x4)
+    .padding(.vertical, 8)
+  }
+
+  private func legend(_ key: String, _ label: String) -> some View {
+    HStack(spacing: 4) {
+      Text(key)
+        .font(.caption2.monospaced().weight(.semibold))
+        .padding(.horizontal, 4)
+        .padding(.vertical, 1)
+        .background(WorkspaceTheme.surfaceFill, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+      Text(label)
+        .font(.caption2)
+    }
+    .foregroundStyle(WorkspaceTheme.muted)
+  }
+
+  private func loadCandidates() {
+    let c = candidates()
+    model.setCandidates(projects: c.projects, threads: c.threads, projectOf: c.projectOf)
+  }
+
+  private func focusSoon() {
+    // After the field is in the window: a focus set in the same update as
+    // the insertion is dropped.
+    DispatchQueue.main.async { fieldFocused = true }
+  }
+
+  private func activate(_ id: String) {
+    guard let destination = model.destination(for: id) else { return }
+    model.dismiss()
+    onOpen(destination)
+  }
+
+  private func installKeys() {
+    let model = self.model
+    let monitor = keyMonitor
+    let open = self.onOpen
+    keyMonitor.install { event in
+      guard model.isOpen, let window = monitor.window, event.window === window else { return event }
+      if let editor = event.window?.firstResponder as? NSTextView, editor.hasMarkedText() { return event }
+      guard let key = FleetSearchKeyMonitor.key(keyCode: event.keyCode, modifiers: event.modifierFlags,
+                                                characters: event.charactersIgnoringModifiers) else { return event }
+      if case let .activate(id) = model.handle(key), let destination = model.destination(for: id) {
+        open(destination)
+      }
+      return nil
+    }
+  }
+}
+
+/// One result: what it is, where it lives, and (for a content match) the
+/// line that matched.
+struct FleetSearchResultRow: View {
+  let result: FleetSearchResult
+  let selected: Bool
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 10) {
+      Image(systemName: result.section == .projects ? "number" : "bubble.left.and.text.bubble.right")
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(selected ? WorkspaceTheme.live : WorkspaceTheme.muted)
+        .frame(width: 18, height: 18)
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 6) {
+          Text(result.title)
+            .font(.body.weight(.medium))
+            .foregroundStyle(WorkspaceTheme.ink)
+            .lineLimit(1)
+          if let activity = result.activity {
+            Text(activity.label)
+              .font(.caption2.weight(.semibold))
+              .padding(.horizontal, 6)
+              .padding(.vertical, 1)
+              .background(tint(activity).opacity(0.14), in: Capsule())
+              .foregroundStyle(tint(activity))
+          }
+          Spacer(minLength: 0)
+        }
+        if !result.context.isEmpty {
+          Text(result.context)
+            .font(.caption)
+            .foregroundStyle(WorkspaceTheme.muted)
+            .lineLimit(1)
+        }
+        if let snippet = result.snippet {
+          Text(snippet)
+            .font(.caption)
+            .foregroundStyle(WorkspaceTheme.ink.opacity(0.75))
+            .lineLimit(1)
+            .truncationMode(.tail)
+        }
+      }
+      if selected {
+        Text("\u{21A9}")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(WorkspaceTheme.muted)
+      }
+    }
+    .padding(.horizontal, WorkspaceTheme.Spacing.x3)
+    .padding(.vertical, 7)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      selected ? WorkspaceTheme.live.opacity(0.13) : Color.clear,
+      in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+    )
+    .accessibilityElement(children: .combine)
+    .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
+  }
+
+  private func tint(_ activity: FleetSearchActivity) -> Color {
+    switch activity {
+    case .running: return WorkspaceTheme.live
+    case .needsYou: return WorkspaceTheme.caution
+    case .idle, .sleeping, .archived: return WorkspaceTheme.muted
+    }
+  }
+}

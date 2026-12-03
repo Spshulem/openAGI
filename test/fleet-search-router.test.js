@@ -68,6 +68,10 @@ test("searchFleet finds BM25 matches across active snapshot and cached threads p
   assert.equal(exact.total, 1);
   assert.equal(exact.results[0].key, "paseo:billing-1");
   assert.equal(exact.coverage.threads, 3);
+  // Source and project context ride along for clients that label hits.
+  assert.equal(exact.results[0].kind, "paseo");
+  assert.equal(exact.results[0].workspace, "billing-service");
+  assert.equal(exact.results[0].live, false);
 
   // Multi-word natural query hits off-shortlist thread #68 via BM25
   const offShortlist = searchFleet(state, { query: "customer CSV export Excel UTF-8 bug", limit: 10, natural: true }, cachedThreads);
@@ -906,4 +910,46 @@ test("RemoteFleetSupervisor legacy reply fallback preserves reopenIfUndelivered 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("searchFleet hits carry source, project and host context for live and sleeping threads", () => {
+  const state = {
+    snapshot: {
+      at: "2026-12-01T10:00:00.000Z",
+      threads: [{
+        key: "paseo:srv-a.agent-live",
+        kind: "paseo",
+        title: "Lantern onboarding copy",
+        workspace: "lantern-web",
+        project: "lantern",
+        host: "studio-mini",
+        state: "running",
+        live: true,
+        lastActivityAt: "2026-12-01T09:59:00.000Z",
+        lastAgentText: "Tightened the lantern onboarding copy."
+      }]
+    },
+    questions: []
+  };
+  const cachedThreads = new Map([["codex:sleepy-01", {
+    key: "codex:sleepy-01",
+    title: "Lantern export retry",
+    workspace: "lantern-api",
+    agentStatus: "idle",
+    lastActivityAt: "2026-11-20T08:00:00.000Z",
+    lastAgentText: "Parked the lantern export retry until the queue lands.",
+    meta: { hostLabel: "build-box" }
+  }]]);
+  const { results } = searchFleet(state, { query: "lantern", limit: 10 }, cachedThreads);
+  const live = results.find((r) => r.key === "paseo:srv-a.agent-live");
+  const sleeping = results.find((r) => r.key === "codex:sleepy-01");
+  assert.deepEqual(
+    { kind: live.kind, workspace: live.workspace, project: live.project, host: live.host, live: live.live },
+    { kind: "paseo", workspace: "lantern-web", project: "lantern", host: "studio-mini", live: true }
+  );
+  // A cached row without its own kind falls back to the key's prefix.
+  assert.deepEqual(
+    { kind: sleeping.kind, workspace: sleeping.workspace, project: sleeping.project, host: sleeping.host, live: sleeping.live, state: sleeping.state },
+    { kind: "codex", workspace: "lantern-api", project: null, host: "build-box", live: false, state: "idle" }
+  );
 });

@@ -238,6 +238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
   @objc private func openTasksFromMenu() { SupervisorWindowController.shared.show(channel: .tasks) }
   @objc private func openSessionsFromMenu() { SupervisorWindowController.shared.show(channel: .sessions) }
   @objc private func toggleQuickAskFromMenu() { OverlayController.shared.toggle() }
+  @objc private func searchFromMenu() { SupervisorWindowController.shared.toggleSearch() }
   @objc private func scanFleetFromMenu() { Task { await FleetConsumer.shared.scan() } }
   @objc private func checkUpdatesFromMenu() { UpdateController.shared.checkForUpdates() }
   @objc private func openPrivacyFromMenu() { PrivacyWindowController.shared.show() }
@@ -310,6 +311,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       viewMenu.addItem(item)
     }
     viewMenu.addItem(.separator())
+    // Command-K: the main menu's key equivalent, so it works from every
+    // OpenAGI window (Needs You included), not only a focused list.
+    let searchItem = NSMenuItem(title: "Search Projects and Threads\u{2026}", action: #selector(searchFromMenu), keyEquivalent: "k")
+    searchItem.keyEquivalentModifierMask = [.command]
+    searchItem.target = target
+    viewMenu.addItem(searchItem)
     let scanItem = NSMenuItem(title: "Scan Coding Agents", action: #selector(scanFleetFromMenu), keyEquivalent: "r")
     scanItem.target = target
     viewMenu.addItem(scanItem)

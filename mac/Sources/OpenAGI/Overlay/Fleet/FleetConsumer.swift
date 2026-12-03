@@ -60,6 +60,11 @@ final class FleetConsumer: ObservableObject {
   /// GET /fleet/api/threads/:key, by thread key, for opened rows and cards.
   @Published private(set) var details: [String: FleetThreadDetail] = [:]
   @Published private(set) var detailLoading: Set<String> = []
+  /// Threads opened from Command-K search, newest last. The last scan may
+  /// not list them (a sleeping or archived chat), so their detail is kept
+  /// across refreshes instead of being dropped with the scan's.
+  @Published private(set) var keptThreadKeys: [String] = []
+  static let keptThreadLimit = 12
   /// Thread keys with a Push now, Mute or Unmute in flight.
   @Published private(set) var threadInFlight: Set<String> = []
   /// Each thread's last Push now, Mute or Unmute result, in its row.
@@ -808,6 +813,47 @@ final class FleetConsumer: ObservableObject {
 
   func thread(_ key: String) -> FleetThread? { threads.first { $0.key == key } }
 
+  /// A thread opened from search: its detail survives refreshes that don't
+  /// list it (see `keptThreadKeys`). The newest few are kept.
+  func keepThread(_ key: String) {
+    let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    var next = keptThreadKeys.filter { $0 != trimmed }
+    next.append(trimmed)
+    if next.count > Self.keptThreadLimit { next.removeFirst(next.count - Self.keptThreadLimit) }
+    keptThreadKeys = next
+  }
+
+  /// GET /fleet/api/search: the hub's conversation search over the scan,
+  /// cached chats beyond it and the archives (sleeping and closed chats).
+  /// Read-only; nothing is sent anywhere.
+  func search(query: String, limit: Int = 25) async -> FleetSearchOutcome {
+    guard let words = FleetSearchQuery.serverQuery(query) else { return .hits([], partial: false) }
+    let req = request(path: FleetSearchQuery.searchPath(query: words, limit: limit), method: "GET", timeout: 30)
+    do {
+      let (data, response) = try await fetchDetail(req)
+      switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
+      case 200..<300:
+        guard let decoded = try? JSONDecoder().decode(FleetSearchResponse.self, from: data) else {
+          return .unavailable("Chat search sent something this version can't read.")
+        }
+        return .hits(decoded.results, partial: decoded.partial)
+      case 401:
+        return .unavailable("Daemon sign-in failed.")
+      case 404, 503:
+        return .unavailable(Self.serverError(data) ?? "Chat search isn't available on this computer.")
+      default:
+        return .unavailable(Self.serverError(data) ?? "Chat search failed.")
+      }
+    } catch is CancellationError {
+      return .hits([], partial: false)
+    } catch let error as URLError where error.code == .cancelled {
+      return .hits([], partial: false)
+    } catch {
+      return .unavailable("Couldn't reach the supervisor for chat search.")
+    }
+  }
+
   /// A failed read keeps what the row already shows from the scan.
   func loadDetail(_ key: String) async {
     guard !detailLoading.contains(key) else {
@@ -1202,7 +1248,8 @@ final class FleetConsumer: ObservableObject {
     // A reply still in flight keeps its draft until its result is known.
     drafts = drafts.filter { liveSlots.contains($0.key) || replyInFlight.contains($0.key) }
     replyNotes = replyNotes.filter { liveSlots.contains($0.key) || replyInFlight.contains($0.key) }
-    details = details.filter { keys.contains($0.key) }
+    let kept = Set(keptThreadKeys)
+    details = details.filter { keys.contains($0.key) || kept.contains($0.key) }
     for (key, note) in threadNotes where !keys.contains(key) {
       lastOutcome = "\(key): \(note.text)"
     }
@@ -1238,6 +1285,7 @@ final class FleetConsumer: ObservableObject {
     pendingReplyImages = [:]
     replyNotes = [:]
     details = [:]
+    keptThreadKeys = []
     threadNotes = [:]
     hasSupervisor = false
     available = false
