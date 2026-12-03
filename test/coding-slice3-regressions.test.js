@@ -16,7 +16,7 @@ import path from "node:path";
 import test from "node:test";
 import { CodingApprovalStore } from "../src/coding/approvals.js";
 import { FailoverError, failoverCodingChat } from "../src/coding/failover.js";
-import { readWorktreeDiff } from "../src/coding/git-diff.js";
+import { createCodingDiffCapability, readWorktreeDiff } from "../src/coding/git-diff.js";
 import { runImport } from "../src/coding/importers/index.js";
 import { WriterLeaseManager } from "../src/coding/leases.js";
 import { PaseoStreamBridge } from "../src/coding/paseo-stream.js";
@@ -24,7 +24,7 @@ import { CodingChatQueue } from "../src/coding/queue.js";
 import { createCodingRoute } from "../src/coding/routes.js";
 import { CodingStore } from "../src/coding/store.js";
 import { CodingWriteRouter } from "../src/coding/write-router.js";
-import { createHostedInterface } from "../src/hosted-interface.js";
+import { createDurableRuntime, createHostedInterface } from "../src/index.js";
 
 test("PR #428 regressions: failover guard, approval handler reattach, lease renewal, edit-hold wakeup, >2 MiB diff, sendNow interrupt & runner_unavailable", async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-reg-"));
@@ -919,4 +919,139 @@ test("PR #428 round-5 regressions: failed sendNow interrupt keeps replacement bl
   );
   assert.equal(cleanedUpOrphan, "local.ag_orphan", "orphan successor provisioned after lease loss must be cleaned up");
   assert.equal(store.getChat(chat.chatId).executionBinding.externalRef, "local.ag_renewed", "stale failover must never overwrite binding");
+});
+
+test("PR #428 round-6 regressions: hosted failover lease facade, sendNow rejects interrupt_unsupported, canonical diff allowedRoots, and unborn HEAD git diff", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r6-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Hosted interface failover route uses leaseManager facade with assertValid/renew/defaultTtlMs
+  const hostDataDir = path.join(tmp, "hosted-data");
+  const repoDir = path.join(tmp, "repo");
+  fs.mkdirSync(repoDir, { recursive: true });
+  const seedStore = new CodingStore({ dataDir: hostDataDir });
+  await seedStore.ready;
+  const hProj = seedStore.upsertProject({ name: "HostedFailover", rootPath: repoDir, hostNodeId: "local" });
+  const hWks = seedStore.upsertWorkspace({ projectId: hProj.projectId, hostNodeId: "local", cwd: repoDir });
+  const hChat = seedStore.createChat({
+    projectId: hProj.projectId,
+    workspaceId: hWks.workspaceId,
+    hostNodeId: "local",
+    title: "Hosted Failover Chat",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_hosted_old", mode: "linked_live" },
+    provider: "codex"
+  });
+  await seedStore.close();
+
+  const runtime = createDurableRuntime({ dataDir: hostDataDir });
+  const hosted = createHostedInterface(runtime, {
+    host: "127.0.0.1",
+    port: 0,
+    tickerMs: 0,
+    dataDir: hostDataDir,
+    authToken: "test-token-r6",
+    codingFailoverCallbacks: {
+      parkOldWriter: async () => {},
+      createSuccessor: async () => ({ externalRef: "local.ag_hosted_succ", mode: "linked_live" })
+    }
+  });
+  t.after(async () => { await hosted.close?.(); });
+  const serverInfo = await hosted.listen();
+  const baseUrl = serverInfo.url ?? `http://127.0.0.1:${serverInfo.port}`;
+  const foRes = await fetch(`${baseUrl}/coding/api/chats/${hChat.chatId}/failover`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer test-token-r6" },
+    body: JSON.stringify({ targetRunner: "paseo", targetProvider: "codex", reason: "facade_test" })
+  });
+  assert.equal(foRes.status, 200, `hosted failover must succeed (got ${foRes.status}: ${await foRes.clone().text()})`);
+  const foJson = await foRes.json();
+  assert.equal(foJson.chat.executionBinding.externalRef, "local.ag_hosted_succ");
+
+  // 2. sendNow rejects interrupt_unsupported and keeps replacement turn blocked (never runs concurrently)
+  const qStore = new CodingStore({ dataDir: path.join(tmp, "q-data") });
+  await qStore.ready;
+  t.after(() => qStore.close());
+  const qLeases = new WriterLeaseManager({ dir: path.join(tmp, "q-leases") });
+  const qProj = qStore.upsertProject({ name: "NoInterrupt", rootPath: repoDir, hostNodeId: "local" });
+  const qWks = qStore.upsertWorkspace({ projectId: qProj.projectId, hostNodeId: "local", cwd: repoDir });
+  const qChat = qStore.createChat({
+    projectId: qProj.projectId,
+    workspaceId: qWks.workspaceId,
+    hostNodeId: "local",
+    title: "Abort-only Runner Chat",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_no_int", mode: "linked_live" },
+    provider: "codex"
+  });
+  const dispatched = [];
+  let releaseFirst;
+  const firstStarted = new Promise((r) => { releaseFirst = r; });
+  const routerNoInt = new CodingWriteRouter({
+    store: qStore,
+    leaseManager: qLeases,
+    runners: {
+      paseo: {
+        // Supports aborting local wait via signal, but has NO interruptTurn() implementation!
+        sendTurn: ({ requestId, signal }) => new Promise((resolve) => {
+          dispatched.push(requestId);
+          if (requestId === "req_orig") {
+            releaseFirst();
+            signal?.addEventListener("abort", () => resolve({ replyText: "aborted-locally" }), { once: true });
+          } else {
+            resolve({ replyText: "replacement-ran" });
+          }
+        })
+      }
+    }
+  });
+  const queueNoInt = new CodingChatQueue({ dir: path.join(tmp, "q-no-int"), writeRouter: routerNoInt });
+  t.after(() => queueNoInt.close());
+  queueNoInt.enqueue(qChat.chatId, { requestId: "req_orig", text: "Original turn" });
+  const drainPromise = queueNoInt.drain(qChat.chatId);
+  await firstStarted;
+  queueNoInt.enqueue(qChat.chatId, { requestId: "req_urgent_blocked", text: "Urgent turn", sendNow: true });
+  await assert.rejects(
+    () => queueNoInt.sendNow(qChat.chatId, "req_urgent_blocked"),
+    /interrupt_unsupported/
+  );
+  await drainPromise;
+  assert.deepEqual(dispatched, ["req_orig"], "replacement turn must stay blocked when interruptActiveTurn returns interrupt_unsupported");
+  const blockedRec = queueNoInt.list(qChat.chatId).find((i) => i.requestId === "req_urgent_blocked");
+  assert.equal(blockedRec.status, "queued");
+  assert.match(String(blockedRec.error ?? ""), /interrupt_unsupported/);
+
+  // 3. createCodingDiffCapability canonicalizes paths and rejects .. traversal and symlinks outside allowedRoots
+  const allowedDir = path.join(tmp, "allowed");
+  const outsideDir = path.join(tmp, "outside");
+  fs.mkdirSync(allowedDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  execFileSync("git", ["init"], { cwd: outsideDir, stdio: "ignore" });
+  fs.writeFileSync(path.join(outsideDir, "secret.txt"), "outside repo content\n", "utf8");
+  execFileSync("git", ["add", "secret.txt"], { cwd: outsideDir, stdio: "ignore" });
+  const symlinkInside = path.join(allowedDir, "escape-link");
+  fs.symlinkSync(outsideDir, symlinkInside);
+  const diffCap = createCodingDiffCapability({ hostNodeId: "node_diff", allowedRoots: [allowedDir] });
+  await assert.rejects(
+    () => diffCap.invoke("diff", { cwd: `${allowedDir}/../outside` }),
+    /outside allowed roots/
+  );
+  await assert.rejects(
+    () => diffCap.invoke("diff", { cwd: symlinkInside }),
+    /outside allowed roots/
+  );
+
+  // 4. Fresh git init repo (unborn HEAD, no initial commit) with staged file returns ok: true, branch, staged file, and diff
+  const unbornDir = path.join(allowedDir, "unborn-repo");
+  fs.mkdirSync(unbornDir, { recursive: true });
+  execFileSync("git", ["init", "-b", "main"], { cwd: unbornDir, stdio: "ignore" });
+  fs.writeFileSync(path.join(unbornDir, "hello.txt"), "line one\nline two\n", "utf8");
+  execFileSync("git", ["add", "hello.txt"], { cwd: unbornDir, stdio: "ignore" });
+  const unbornDiff = await diffCap.invoke("diff", { cwd: unbornDir });
+  assert.equal(unbornDiff.ok, true, `unborn repo diff must succeed, got ${JSON.stringify(unbornDiff)}`);
+  assert.equal(unbornDiff.branch, "main");
+  assert.equal(unbornDiff.fileCount, 1);
+  assert.equal(unbornDiff.files[0].path, "hello.txt");
+  assert.equal(unbornDiff.files[0].additions, 2);
+  assert.match(unbornDiff.diff, /\+line one/);
 });

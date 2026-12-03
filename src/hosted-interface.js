@@ -312,8 +312,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     leaseManager: {
       get: (...a) => getCodingLeases().get(...a),
       acquire: (...a) => getCodingLeases().acquire(...a),
+      renew: (...a) => getCodingLeases().renew(...a),
+      assertValid: (...a) => getCodingLeases().assertValid(...a),
       release: (...a) => getCodingLeases().release(...a),
-      listActive: (...a) => getCodingLeases().listActive(...a)
+      listActive: (...a) => getCodingLeases().listActive(...a),
+      get defaultTtlMs() { return getCodingLeases().defaultTtlMs; },
+      get now() { return getCodingLeases().now; }
     },
     approvalStore: {
       list: (...a) => getCodingApprovals().list(...a),

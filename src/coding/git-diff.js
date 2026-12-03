@@ -4,6 +4,7 @@
 
 import { execFile as execFileCb, spawn } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import { promisify } from "node:util";
 import { redactCodingText } from "./redact.js";
 
@@ -81,22 +82,58 @@ function gitReadOnlyBounded(cwd, args, { maxCaptureBytes = MAX_DIFF_BYTES * 2, t
   });
 }
 
+function resolveCanonicalPath(targetPath) {
+  const abs = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    const parts = [];
+    let cur = abs;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      parts.unshift(path.basename(cur));
+      cur = parent;
+      try {
+        const realParent = fs.realpathSync(cur);
+        return path.join(realParent, ...parts);
+      } catch { /* keep walking up */ }
+    }
+  }
+}
+
 export async function readWorktreeDiff({ cwd, maxBytes = MAX_DIFF_BYTES } = {}) {
   if (!cwd || !fs.existsSync(cwd)) {
     return { ok: false, error: "cwd_missing", branch: null, files: [], fileCount: 0, diff: "", truncated: false };
   }
 
-  let branch = null;
   try {
-    branch = (await gitReadOnly(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).trim() || null;
+    const inside = (await gitReadOnly(cwd, ["rev-parse", "--is-inside-work-tree"])).trim();
+    if (inside !== "true") {
+      return { ok: false, error: "not_a_git_repo", branch: null, files: [], fileCount: 0, diff: "", truncated: false };
+    }
   } catch {
     return { ok: false, error: "not_a_git_repo", branch: null, files: [], fileCount: 0, diff: "", truncated: false };
   }
 
+  let hasHeadCommit = false;
+  let branch = null;
+  try {
+    branch = (await gitReadOnly(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).trim() || null;
+    hasHeadCommit = true;
+  } catch {
+    // Newly initialized worktree with unborn HEAD (no commits yet).
+    branch = await gitReadOnly(cwd, ["symbolic-ref", "--short", "HEAD"])
+      .then((out) => out.trim() || null)
+      .catch(() => null);
+  }
+
   const statusOut = await gitReadOnly(cwd, ["status", "--porcelain=v1", "-z"]);
-  const numstatOut = await gitReadOnly(cwd, ["diff", "--numstat", "-z", "HEAD"]).catch(async () =>
-    gitReadOnly(cwd, ["diff", "--numstat", "-z"]).catch(() => "")
-  );
+  const numstatOut = hasHeadCommit
+    ? await gitReadOnly(cwd, ["diff", "--numstat", "-z", "HEAD"]).catch(async () =>
+        gitReadOnly(cwd, ["diff", "--numstat", "-z"]).catch(() => "")
+      )
+    : await gitReadOnly(cwd, ["diff", "--cached", "--numstat", "-z"]).catch(() => "");
 
   // Parse NUL-delimited `git diff --numstat -z`:
   // Normal: `<added>\t<deleted>\t<path>\0`
@@ -150,11 +187,42 @@ export async function readWorktreeDiff({ cwd, maxBytes = MAX_DIFF_BYTES } = {}) 
   const limit = Math.max(4096, Math.min(MAX_DIFF_BYTES, Number(maxBytes) || MAX_DIFF_BYTES));
   const captureCeiling = Math.max(limit * 2, 1024 * 1024);
   let diffResult;
-  try {
-    diffResult = await gitReadOnlyBounded(cwd, ["diff", "HEAD"], { maxCaptureBytes: captureCeiling });
-  } catch {
+  if (hasHeadCommit) {
     try {
-      diffResult = await gitReadOnlyBounded(cwd, ["diff"], { maxCaptureBytes: captureCeiling });
+      diffResult = await gitReadOnlyBounded(cwd, ["diff", "HEAD"], { maxCaptureBytes: captureCeiling });
+    } catch {
+      try {
+        diffResult = await gitReadOnlyBounded(cwd, ["diff"], { maxCaptureBytes: captureCeiling });
+      } catch (err) {
+        return {
+          ok: false,
+          error: "git_diff_failed",
+          detail: String(err?.message ?? err).slice(0, 200),
+          cwd,
+          branch,
+          files,
+          fileCount: files.length,
+          diff: "",
+          truncated: false
+        };
+      }
+    }
+  } else {
+    try {
+      const staged = await gitReadOnlyBounded(cwd, ["diff", "--cached"], { maxCaptureBytes: captureCeiling });
+      let combined = staged.output;
+      let combinedTruncated = Boolean(staged.truncated);
+      if (!combinedTruncated) {
+        const remaining = Math.max(0, captureCeiling - Buffer.byteLength(combined, "utf8"));
+        if (remaining > 0) {
+          const unstaged = await gitReadOnlyBounded(cwd, ["diff"], { maxCaptureBytes: remaining }).catch(() => ({ output: "", truncated: false }));
+          if (unstaged.output) {
+            combined = combined ? `${combined}\n${unstaged.output}` : unstaged.output;
+          }
+          if (unstaged.truncated) combinedTruncated = true;
+        }
+      }
+      diffResult = { output: combined, truncated: combinedTruncated };
     } catch (err) {
       return {
         ok: false,
@@ -206,11 +274,17 @@ export function createCodingDiffCapability({ hostNodeId = "remote", allowedRoots
       if (operation !== "diff") throw new Error(`Unsupported coding-diff operation: ${operation}`);
       const cwd = typeof payload.cwd === "string" ? payload.cwd.trim() : "";
       if (!cwd) throw new Error("cwd is required.");
+      const realCwd = resolveCanonicalPath(cwd);
       if (Array.isArray(allowedRoots) && allowedRoots.length > 0) {
-        const ok = allowedRoots.some((root) => cwd === root || cwd.startsWith(`${root.replace(/\/+$/, "")}/`));
+        const ok = allowedRoots.some((root) => {
+          if (typeof root !== "string" || !root.trim()) return false;
+          const realRoot = resolveCanonicalPath(root.trim());
+          const prefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+          return realCwd === realRoot || realCwd.startsWith(prefix);
+        });
         if (!ok) throw new Error("cwd is outside allowed roots.");
       }
-      const res = await readWorktreeDiff({ cwd, maxBytes: payload.maxBytes });
+      const res = await readWorktreeDiff({ cwd: realCwd, maxBytes: payload.maxBytes });
       return { hostNodeId, ...res };
     }
   };

@@ -313,11 +313,15 @@ export class CodingChatQueue {
       const ctrl = this.activeControllers.get(chatId);
       if (ctrl) ctrl.abort();
       try {
-        await this.writeRouter.interruptActiveTurn(chatId);
+        const res = await this.writeRouter.interruptActiveTurn(chatId);
+        if (res && res.ok === false) {
+          throw new Error(`interruption_failed: ${res.reason ?? "unconfirmed"}`);
+        }
         this.interruptFailed.delete(chatId);
       } catch (err) {
-        this.interruptFailed.set(chatId, err instanceof Error ? err : new Error(String(err)));
-        throw err;
+        const failErr = err instanceof Error ? err : new Error(String(err));
+        this.interruptFailed.set(chatId, failErr);
+        throw failErr;
       }
     })();
     this.interrupting.set(chatId, interruptPromise);
