@@ -6,7 +6,7 @@
 import fs from "node:fs";
 import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred } from "../fleet/contracts.js";
 import { LeaseConflictError } from "./leases.js";
-import { StreamingSecretRedactor, stripSecretFields } from "./redact.js";
+import { StreamingSecretRedactor, redactCodingText, stripSecretFields } from "./redact.js";
 
 export class WriteRouteRefusedError extends Error {
   constructor(code, message, { status = 409, retryable = false, detail = null } = {}) {
@@ -305,13 +305,17 @@ export class CodingWriteRouter {
         }, { dedupe: true });
       }
 
+      const safeResult = result && typeof result === "object"
+        ? stripSecretFields(result).value
+        : (typeof result === "string" ? redactCodingText(result).text : result);
+
       return {
         ok: true,
         chatId,
         requestId,
         fencingToken: lease.fencingToken,
         runner: runnerKey,
-        result
+        result: safeResult
       };
     } catch (err) {
       if (leaseLostError) throw leaseLostError;

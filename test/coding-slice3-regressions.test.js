@@ -2663,3 +2663,132 @@ test("PR #428 round-18 regressions: split assignment name redaction, secret-file
   assert.equal(pendingCards.length, 1, "early successor permission_request must be buffered and replayed into an actionable card");
   assert.equal(pendingCards[0].approvalId, "apr_paseo_perm_early_18");
 });
+
+test("PR #428 round-19 regressions: WriteRouter redacts public runner result and hosted approval facade forwards invalidateForChat during failover", async (t) => {
+  const { createCodingRoute } = await import("../src/coding/routes.js");
+  const { createHostedInterface } = await import("../src/hosted-interface.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r19-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Direct `/reply` (writeRouter without chatQueue) redacts secrets in returned runner result!
+  const proj = store.upsertProject({ name: "RedactReply", rootPath: tmp, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Redact Result",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_red19", mode: "linked_live" }
+  });
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r19") });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: {
+      paseo: {
+        sendTurn: async () => ({
+          replyText: "Key is sk-proj-1234567890abcdefghijklmnop done",
+          apiKey: "raw_secret_field_19"
+        })
+      }
+    }
+  });
+  const route = createCodingRoute({ store, leaseManager: leases, writeRouter: router });
+  const replyRes = await route(
+    "POST",
+    `/coding/api/chats/${chat.chatId}/reply`,
+    new URL(`http://x/coding/api/chats/${chat.chatId}/reply`),
+    async () => ({ text: "hi", requestId: "req_red_19" })
+  );
+  assert.equal(replyRes.status, 200);
+  const serializedRes = JSON.stringify(replyRes.body);
+  assert.ok(!serializedRes.includes("sk-proj-1234567890"), `raw key must not leak in HTTP /reply response: ${serializedRes}`);
+  assert.ok(!serializedRes.includes("raw_secret_field_19"), `secret field must be stripped from HTTP /reply response: ${serializedRes}`);
+  assert.match(serializedRes, /\[REDACTED:/);
+
+  // 2. Hosted failover invalidates predecessor approval cards through the hosted approvalStore facade!
+  const hostedDataDir = path.join(tmp, "hosted-r19");
+  const paseoHome = path.join(tmp, "paseo-r19");
+  fs.mkdirSync(path.join(paseoHome, "agents", "ag_old_hosted_19"), { recursive: true });
+  fs.writeFileSync(
+    path.join(paseoHome, "agents", "ag_old_hosted_19", "state.json"),
+    JSON.stringify({
+      id: "ag_old_hosted_19",
+      title: "Hosted Failover Card Invalidation",
+      provider: "codex",
+      cwd: tmp,
+      status: "running",
+      createdAt: "2026-12-03T19:00:00.000Z",
+      updatedAt: "2026-12-03T19:00:01.000Z"
+    }),
+    "utf8"
+  );
+
+  let hostedStreamCb = null;
+  const hostedRuntime = { tools: { register() {}, unregister() {} } };
+  const app = createHostedInterface(hostedRuntime, {
+    port: 0,
+    host: "127.0.0.1",
+    tickerMs: 0,
+    dataDir: hostedDataDir,
+    authToken: "tok_r19",
+    nodeControlEnabled: false,
+    codingImporterOptions: { roots: { paseoHome } },
+    codingPaseoUrl: "ws://127.0.0.1:6767/ws",
+    codingPaseoClientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      onStream: (cb) => { hostedStreamCb = cb; return () => { hostedStreamCb = null; }; },
+      agents: {
+        interrupt: async () => {},
+        create: async () => ({ id: "ag_succ_hosted_19" })
+      }
+    })
+  });
+  const { port } = await app.listen();
+  t.after(() => app.close());
+
+  const impRes = await fetch(`http://127.0.0.1:${port}/coding/api/import/run`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer tok_r19" },
+    body: JSON.stringify({ sources: ["paseo"] })
+  });
+  assert.equal(impRes.status, 200);
+  const chatsBody = await (await fetch(`http://127.0.0.1:${port}/coding/api/chats`, {
+    headers: { authorization: "Bearer tok_r19" }
+  })).json();
+  const hChat = chatsBody.chats.find((c) => c.title === "Hosted Failover Card Invalidation");
+  assert.ok(hChat, "expected imported Paseo chat");
+
+  assert.equal(typeof hostedStreamCb, "function", "hosted Paseo bridge must connect on listen()");
+  hostedStreamCb({
+    type: "permission_request",
+    agentId: "ag_old_hosted_19",
+    permission: { id: "perm_old_hosted_19", title: "Stale predecessor approval", command: "ls" }
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const beforeResp = await fetch(`http://127.0.0.1:${port}/coding/api/approvals?status=pending`, {
+    headers: { authorization: "Bearer tok_r19" }
+  });
+  const beforeBody = await beforeResp.json();
+  assert.equal(beforeBody.approvals.length, 1, "predecessor approval card must be pending before failover");
+
+  const foResp = await fetch(`http://127.0.0.1:${port}/coding/api/chats/${hChat.chatId}/failover`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer tok_r19" },
+    body: JSON.stringify({ targetRunner: "paseo", targetProvider: "claude" })
+  });
+  assert.equal(foResp.status, 200);
+  const afterResp = await fetch(`http://127.0.0.1:${port}/coding/api/approvals?status=pending`, {
+    headers: { authorization: "Bearer tok_r19" }
+  });
+  const afterBody = await afterResp.json();
+  assert.equal(afterBody.approvals.length, 0, "hosted failover must invalidate predecessor pending approval cards via approvalStore facade");
+});
