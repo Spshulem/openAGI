@@ -6,7 +6,7 @@ import { execFile as execFileCb, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { redactCodingText } from "./redact.js";
+import { isSecretFile, redactCodingText } from "./redact.js";
 
 const execFile = promisify(execFileCb);
 
@@ -202,15 +202,28 @@ export async function readWorktreeDiff({ cwd, maxBytes = MAX_DIFF_BYTES } = {}) 
     });
   }
 
+  const excludedSecretPaths = new Set();
+  for (const f of files) {
+    const isSecret = isSecretFile(f.path) || (f.oldPath ? isSecretFile(f.oldPath) : false);
+    if (isSecret) {
+      f.secretExcluded = true;
+      excludedSecretPaths.add(f.path);
+      if (f.oldPath) excludedSecretPaths.add(f.oldPath);
+    }
+  }
+  const pathspecArgs = excludedSecretPaths.size > 0
+    ? ["--", ".", ...[...excludedSecretPaths].map((p) => `:(exclude,literal)${p}`)]
+    : [];
+
   const limit = Math.max(4096, Math.min(MAX_DIFF_BYTES, Number(maxBytes) || MAX_DIFF_BYTES));
   const captureCeiling = Math.max(limit * 2, 1024 * 1024);
   let diffResult;
   if (hasHeadCommit) {
     try {
-      diffResult = await gitReadOnlyBounded(cwd, ["diff", "HEAD"], { maxCaptureBytes: captureCeiling });
+      diffResult = await gitReadOnlyBounded(cwd, ["diff", "HEAD", ...pathspecArgs], { maxCaptureBytes: captureCeiling });
     } catch {
       try {
-        diffResult = await gitReadOnlyBounded(cwd, ["diff"], { maxCaptureBytes: captureCeiling });
+        diffResult = await gitReadOnlyBounded(cwd, ["diff", ...pathspecArgs], { maxCaptureBytes: captureCeiling });
       } catch (err) {
         return {
           ok: false,
@@ -227,13 +240,13 @@ export async function readWorktreeDiff({ cwd, maxBytes = MAX_DIFF_BYTES } = {}) 
     }
   } else {
     try {
-      const staged = await gitReadOnlyBounded(cwd, ["diff", "--cached"], { maxCaptureBytes: captureCeiling });
+      const staged = await gitReadOnlyBounded(cwd, ["diff", "--cached", ...pathspecArgs], { maxCaptureBytes: captureCeiling });
       let combined = staged.output;
       let combinedTruncated = Boolean(staged.truncated);
       if (!combinedTruncated) {
         const remaining = Math.max(0, captureCeiling - Buffer.byteLength(combined, "utf8"));
         if (remaining > 0) {
-          const unstaged = await gitReadOnlyBounded(cwd, ["diff"], { maxCaptureBytes: remaining }).catch(() => ({ output: "", truncated: false }));
+          const unstaged = await gitReadOnlyBounded(cwd, ["diff", ...pathspecArgs], { maxCaptureBytes: remaining }).catch(() => ({ output: "", truncated: false }));
           if (unstaged.output) {
             combined = combined ? `${combined}\n${unstaged.output}` : unstaged.output;
           }
@@ -255,7 +268,18 @@ export async function readWorktreeDiff({ cwd, maxBytes = MAX_DIFF_BYTES } = {}) 
       };
     }
   }
-  const redacted = redactCodingText(diffResult.output);
+  // Defense-in-depth: strip any patch section whose path matches isSecretFile().
+  const safePatchSections = [];
+  for (const section of String(diffResult.output ?? "").split(/(?=^diff --git )/m)) {
+    if (!section) continue;
+    const headerMatch = /^diff --git a\/(.+?) b\/(.+?)$/m.exec(section);
+    if (headerMatch && (isSecretFile(headerMatch[1]) || isSecretFile(headerMatch[2]))) {
+      excludedSecretPaths.add(headerMatch[2]);
+      continue;
+    }
+    safePatchSections.push(section);
+  }
+  const redacted = redactCodingText(safePatchSections.join(""));
   let rawDiff = redacted.text;
 
   let truncated = Boolean(diffResult.truncated);
@@ -273,7 +297,8 @@ export async function readWorktreeDiff({ cwd, maxBytes = MAX_DIFF_BYTES } = {}) 
     fileCount: files.length,
     diff: rawDiff,
     truncated,
-    redactedTokens: redacted.redactedCount
+    redactedTokens: redacted.redactedCount,
+    ...(excludedSecretPaths.size > 0 ? { excludedSecretFiles: [...excludedSecretPaths].sort() } : {})
   };
 }
 

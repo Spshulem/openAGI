@@ -308,7 +308,13 @@ export class CodingChatQueue {
       items.push(item);
     }
 
-    this._save(chatId);
+    try {
+      this._save(chatId);
+    } catch (err) {
+      const idx = items.indexOf(item);
+      if (idx >= 0) items.splice(idx, 1);
+      throw err;
+    }
     this._emit(chatId);
     return { receipt: this.list(chatId).find((i) => i.requestId === requestId), deduped: false };
   }

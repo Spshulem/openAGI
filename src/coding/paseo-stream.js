@@ -146,6 +146,9 @@ export class PaseoStreamBridge {
     this.connecting = null;
     this.unsubscribe = null;
     this.streamRedactors = new Map();
+    this.activeProvisioningCount = 0;
+    this.preCreateFrames = new Map();
+    this.provisioningSuccessors = new Map();
   }
 
   canHandleChat(chat) {
@@ -204,7 +207,23 @@ export class PaseoStreamBridge {
 
     const externalId = `${this.serverId}.${agentId}`;
     const chatId = this.store.resolveProvenance("paseo", this.hostNodeId, externalId);
-    if (!chatId) return null;
+    if (!chatId) {
+      if (this.provisioningSuccessors.has(externalId)) {
+        const buf = this.provisioningSuccessors.get(externalId);
+        if (buf.length < 500) buf.push(frame);
+        return { handled: "buffered", externalId };
+      }
+      if (this.activeProvisioningCount > 0) {
+        let buf = this.preCreateFrames.get(externalId);
+        if (!buf) {
+          buf = [];
+          this.preCreateFrames.set(externalId, buf);
+        }
+        if (buf.length < 500) buf.push(frame);
+        return { handled: "buffered", externalId };
+      }
+      return null;
+    }
 
     if (frame.type === "delta" || frame.type === "assistant_delta") {
       let redactor = this.streamRedactors.get(chatId);
@@ -444,15 +463,48 @@ export class PaseoStreamBridge {
           ? this.store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId)
           : null;
         const providerSpec = targetModel ? `${targetProvider}/${targetModel}` : targetProvider;
-        const created = await this.client.agents.create({
-          config: { provider: providerSpec },
-          cwd: workspace?.cwd ?? undefined,
-          title: chat.title,
-          prompt: brief ? `Continuing prior context:\n${brief}` : undefined
-        });
+        this.activeProvisioningCount += 1;
+        let created;
+        try {
+          created = await this.client.agents.create({
+            config: { provider: providerSpec },
+            cwd: workspace?.cwd ?? undefined,
+            title: chat.title,
+            prompt: brief ? `Continuing prior context:\n${brief}` : undefined
+          });
+        } finally {
+          this.activeProvisioningCount = Math.max(0, this.activeProvisioningCount - 1);
+        }
         const newId = created?.id ?? created?.agentId ?? null;
-        if (!newId) return null;
-        return { externalRef: `${this.serverId}.${newId}`, mode: "linked_live" };
+        if (!newId) {
+          if (this.activeProvisioningCount === 0) this.preCreateFrames.clear();
+          return null;
+        }
+        const externalRef = `${this.serverId}.${newId}`;
+        const earlyFrames = this.preCreateFrames.get(externalRef) ?? [];
+        this.preCreateFrames.delete(externalRef);
+        if (this.activeProvisioningCount === 0) this.preCreateFrames.clear();
+        this.provisioningSuccessors.set(externalRef, earlyFrames);
+        return { externalRef, mode: "linked_live" };
+      },
+      commitSuccessor: async ({ successorBinding }) => {
+        const externalRef = successorBinding?.externalRef ?? null;
+        if (!externalRef) return;
+        const buffered = this.provisioningSuccessors.get(externalRef);
+        this.provisioningSuccessors.delete(externalRef);
+        if (!Array.isArray(buffered) || buffered.length === 0) return;
+        for (const frame of buffered) {
+          await this.handleStreamFrame(frame);
+        }
+      },
+      cleanupSuccessor: async ({ chat, successorBinding }) => {
+        const externalRef = successorBinding?.externalRef ?? null;
+        if (externalRef) this.provisioningSuccessors.delete(externalRef);
+        if (!successorBinding?.runner) return;
+        if (successorBinding.runner !== "paseo") return;
+        if (!this.connected || typeof this.client?.agents?.interrupt !== "function") return;
+        const agentId = this._extractAgentId({ ...chat, executionBinding: successorBinding });
+        if (agentId) await this.client.agents.interrupt(agentId);
       }
     };
   }
@@ -460,6 +512,9 @@ export class PaseoStreamBridge {
   async close() {
     this.connected = false;
     this.streamRedactors.clear();
+    this.activeProvisioningCount = 0;
+    this.preCreateFrames.clear();
+    this.provisioningSuccessors.clear();
     try { this.unsubscribe?.(); } catch { /* ignore */ }
     this.unsubscribe = null;
     try { await this.client?.close?.(); } catch { /* ignore */ }

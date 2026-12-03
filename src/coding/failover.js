@@ -50,6 +50,7 @@ export async function failoverCodingChat({
   validateTarget = null,
   parkOldWriter = null,
   createSuccessor = null,
+  commitSuccessor = null,
   cleanupSuccessor = null,
   approvalStore = null
 } = {}) {
@@ -215,6 +216,13 @@ export async function failoverCodingChat({
         hostNodeId,
         externalId: successorRef,
         role: "failover_successor"
+      });
+    }
+
+    if (typeof commitSuccessor === "function") {
+      await commitSuccessor({
+        chat: store.getChat(chatId) ?? updated,
+        successorBinding: nextBinding
       });
     }
 

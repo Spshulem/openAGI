@@ -263,19 +263,24 @@ export class StreamingSecretRedactor {
     );
     const winStart = Math.max(0, (lastWs >= 0 ? lastWs : 0) - this.holdbackChars);
     const tail = redactedText.slice(winStart);
-    const authMatch = /(?:authorization:\s*(?:bearer\s*)?|bearer\s+)[A-Za-z0-9._~+/=-]*$/i.exec(tail);
+    const authMatch = /(?:^|[\s"'`({[<,;])(authorization(?:\s*:?(?:\s*bearer)?(?:\s+[A-Za-z0-9._~+/=-]*)?)?|bearer(?:\s+[A-Za-z0-9._~+/=-]*)?)\s*$/i.exec(tail);
     if (authMatch) {
-      cut = Math.min(cut, winStart + authMatch.index);
+      const prefixLen = authMatch[0].length - authMatch[1].length - (authMatch[0].length - authMatch[0].trimEnd().length);
+      cut = Math.min(cut, winStart + authMatch.index + Math.max(0, prefixLen));
     }
-    const envMatch = /(?:api[_-]?key|token|secret|password|passwd|auth)\s*[:=]\s*[^\s\n]*$/i.exec(tail);
+    const envMatch = /(?:^|[\s"'`({[<,;])([A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|password|passwd|auth)[A-Za-z0-9_.-]*(?:\s*[:=]\s*[^\s\n]*|\s*))$/i.exec(tail);
     if (envMatch) {
-      cut = Math.min(cut, winStart + envMatch.index);
+      const leadingBoundary = envMatch[0].length - envMatch[1].length;
+      cut = Math.min(cut, winStart + envMatch.index + leadingBoundary);
     }
 
-    // 3. Check the trailing non-whitespace token for any partial or in-progress secret prefix.
+    // 3. Check the trailing non-whitespace token for any partial or in-progress secret prefix,
+    //    or an incomplete identifier/assignment name (e.g. `SERVICE_TOK` + `EN=secret`) that has
+    //    not yet reached a whitespace boundary.
     const tokStart = lastWs + 1;
     if (tokStart < redactedText.length) {
-      const tokLower = redactedText.slice(tokStart).toLowerCase();
+      const tok = redactedText.slice(tokStart);
+      const tokLower = tok.toLowerCase();
       // Check both the start of the whitespace-delimited token and any sub-token
       // starting after punctuation/separators (e.g. `value:sk-`, `url=ghp_`, `("xoxb-`)
       // so prefixed partial secrets never stream before full redaction.
@@ -296,7 +301,7 @@ export class StreamingSecretRedactor {
           break;
         }
       }
-      if (/=$|:$/.test(tokLower)) {
+      if (/=$|:$/.test(tokLower) || (tok.length <= this.holdbackChars && /^[A-Za-z0-9_.-]+$/.test(tok))) {
         cut = Math.min(cut, tokStart);
       }
     }

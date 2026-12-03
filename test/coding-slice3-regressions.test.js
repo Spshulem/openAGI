@@ -2526,3 +2526,140 @@ test("PR #428 round-17 regressions: long Bearer tail held past holdbackChars, Wr
   }
   assert.equal(cleanedOnEnospc, "local.succ_enospc", "failover must clean up provisioned successor when handoff appendEvent fails");
 });
+
+test("PR #428 round-18 regressions: split assignment name redaction, secret-file diff exclusion, queue save rollback, and successor early-frame buffering", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r18-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. StreamingSecretRedactor retains assignment-name context when split before `=` (and even mid-name!)
+  const sr1 = new StreamingSecretRedactor();
+  const s1a = sr1.push("SERVICE_TOKEN");
+  const s1b = sr1.push("=opaquecredential123456789 ");
+  const s1f = sr1.flush();
+  const out1 = s1a + s1b + s1f.delta;
+  assert.ok(!out1.includes("opaquecredential123456789"), `split assignment value must be redacted, got: ${out1}`);
+
+  const sr2 = new StreamingSecretRedactor();
+  const s2a = sr2.push("prefix SERVICE_TOK");
+  const s2b = sr2.push("EN=otheropaque9876543210 done.");
+  const s2f = sr2.flush();
+  const out2 = s2a + s2b + s2f.delta;
+  assert.ok(!out2.includes("otheropaque9876543210"), `mid-word split assignment must be redacted, got: ${out2}`);
+  assert.match(out2, /done\./);
+
+  // 2. readWorktreeDiff excludes known credential files (auth.json) from patch bodies while keeping normal files!
+  const repoDir = path.join(tmp, "secret-diff-repo");
+  fs.mkdirSync(repoDir, { recursive: true });
+  execFileSync("git", ["init"], { cwd: repoDir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+  fs.writeFileSync(path.join(repoDir, "auth.json"), JSON.stringify({ refresh_token: "old_refresh_val_18" }, null, 2));
+  fs.writeFileSync(path.join(repoDir, "app.js"), "export const v = 1;\n");
+  execFileSync("git", ["add", "."], { cwd: repoDir });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+  fs.writeFileSync(path.join(repoDir, "auth.json"), JSON.stringify({ refresh_token: "new_refresh_secret_18" }, null, 2));
+  fs.writeFileSync(path.join(repoDir, "app.js"), "export const v = 2;\n");
+
+  const diffRes = await readWorktreeDiff({ cwd: repoDir });
+  assert.equal(diffRes.ok, true);
+  assert.ok(!diffRes.diff.includes("old_refresh_val_18"), "old credential in auth.json must not appear in diff");
+  assert.ok(!diffRes.diff.includes("new_refresh_secret_18"), "new credential in auth.json must not appear in diff");
+  assert.match(diffRes.diff, /export const v = 2;/, "non-secret file diff must remain intact");
+  assert.ok(diffRes.excludedSecretFiles?.includes("auth.json"));
+
+  // 3. CodingChatQueue.enqueue rolls back in-memory insertion when _save() throws!
+  const dispatched = [];
+  const queue = new CodingChatQueue({
+    dir: path.join(tmp, "queue-r18"),
+    writeRouter: {
+      sendTurn: async ({ requestId }) => {
+        dispatched.push(requestId);
+        return { ok: true };
+      }
+    }
+  });
+  const origSave = queue._save.bind(queue);
+  let failOnce = true;
+  queue._save = (cid) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("ENOSPC_queue_save");
+    }
+    return origSave(cid);
+  };
+  assert.throws(
+    () => queue.enqueue("chat_q18", { requestId: "req_failed_save", text: "must roll back" }),
+    /ENOSPC_queue_save/
+  );
+  assert.equal(queue.list("chat_q18").length, 0, "failed enqueue must not leave rejected item in memory");
+  queue.enqueue("chat_q18", { requestId: "req_good_save", text: "should run" });
+  await queue.drain("chat_q18");
+  assert.deepEqual(dispatched, ["req_good_save"], "draining must execute only accepted submissions");
+
+  // 4. PaseoStreamBridge buffers & replays early successor permission_request emitted during failover appendEvent!
+  const proj = store.upsertProject({ name: "FailoverBuf", rootPath: repoDir, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: repoDir });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Early Successor Event",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_old_18", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_old_18", role: "primary_writer" }]
+  });
+  const aprStore = new CodingApprovalStore({ dir: path.join(tmp, "apr-r18") });
+  let streamListener = null;
+  const bridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      onStream: (cb) => { streamListener = cb; return () => { streamListener = null; }; },
+      agents: {
+        interrupt: async () => {},
+        create: async () => ({ id: "ag_new_18" })
+      }
+    })
+  });
+  await bridge.connect();
+  t.after(() => bridge.close());
+
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r18") });
+  const origAppend = store.appendEvent.bind(store);
+  store.appendEvent = async (cid, ev, opts) => {
+    // Emit a successor permission_request frame BEFORE linkProvenance has installed `local.ag_new_18`!
+    await bridge.handleStreamFrame({
+      type: "permission_request",
+      agentId: "ag_new_18",
+      permission: { id: "perm_early_18", title: "Approve early successor tool", command: "npm test" }
+    });
+    return origAppend(cid, ev, opts);
+  };
+  try {
+    const fo = await failoverCodingChat({
+      store,
+      leaseManager: leases,
+      approvalStore: aprStore,
+      chatId: chat.chatId,
+      targetRunner: "paseo",
+      targetProvider: "claude",
+      ...bridge.createFailoverCallbacks()
+    });
+    assert.equal(fo.ok, true);
+  } finally {
+    store.appendEvent = origAppend;
+  }
+  const pendingCards = aprStore.list({ chatId: chat.chatId, status: "pending" });
+  assert.equal(pendingCards.length, 1, "early successor permission_request must be buffered and replayed into an actionable card");
+  assert.equal(pendingCards[0].approvalId, "apr_paseo_perm_early_18");
+});
