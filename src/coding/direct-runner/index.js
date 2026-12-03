@@ -518,11 +518,16 @@ export class DirectRunnerManager {
       });
     };
 
-    this.activeTurns.set(latestChat.chatId, { provider, hostNodeId, requestId });
-    let result;
-    try {
+    const turnController = new AbortController();
+    const forwardCallerAbort = () => turnController.abort();
+    if (signal) {
+      if (signal.aborted) turnController.abort();
+      else signal.addEventListener("abort", forwardCallerAbort, { once: true });
+    }
+
+    const turnPromise = (async () => {
       if (isRemote && typeof this.nodeDispatch === "function") {
-        result = await this._runRemoteTurn({
+        return this._runRemoteTurn({
           hostNodeId,
           chatId: latestChat.chatId,
           provider,
@@ -531,26 +536,41 @@ export class DirectRunnerManager {
           model: binding.model ?? latestChat.model ?? null,
           nativeSessionId: binding.nativeSessionId ?? null,
           requestId,
-          signal,
+          signal: turnController.signal,
           emitDelta,
           onSession: handleObservedSession
         });
-      } else {
-        result = await driver.runTurn({
-          chatId: latestChat.chatId,
-          cwd,
-          text: safeUserText,
-          threadId: binding.nativeSessionId ?? null,
-          sessionId: binding.nativeSessionId ?? null,
-          model: binding.model ?? latestChat.model ?? null,
-          signal,
-          onDelta: emitDelta,
-          onApproval,
-          onSession: handleObservedSession
-        });
       }
+      return driver.runTurn({
+        chatId: latestChat.chatId,
+        cwd,
+        text: safeUserText,
+        threadId: binding.nativeSessionId ?? null,
+        sessionId: binding.nativeSessionId ?? null,
+        model: binding.model ?? latestChat.model ?? null,
+        signal: turnController.signal,
+        onDelta: emitDelta,
+        onApproval,
+        onSession: handleObservedSession
+      });
+    })();
+
+    const activeEntry = {
+      provider,
+      hostNodeId,
+      requestId,
+      controller: turnController,
+      promise: turnPromise
+    };
+    this.activeTurns.set(latestChat.chatId, activeEntry);
+    let result;
+    try {
+      result = await turnPromise;
     } finally {
-      this.activeTurns.delete(latestChat.chatId);
+      if (signal) signal.removeEventListener("abort", forwardCallerAbort);
+      if (this.activeTurns.get(latestChat.chatId) === activeEntry) {
+        this.activeTurns.delete(latestChat.chatId);
+      }
     }
 
     const replyText = redactCodingText(String(result?.text ?? "")).text;
@@ -604,8 +624,31 @@ export class DirectRunnerManager {
   }
 
   interrupt(chatId) {
+    const active = this.activeTurns.get(chatId);
+    if (active?.controller && !active.controller.signal.aborted) {
+      active.controller.abort();
+    }
     this.codexDriver.interrupt(chatId);
     this.claudeDriver.interrupt(chatId);
+  }
+
+  async close() {
+    const entries = [...this.activeTurns.entries()];
+    const waiters = [];
+    for (const [chatId, entry] of entries) {
+      if (entry?.controller && !entry.controller.signal.aborted) {
+        entry.controller.abort();
+      }
+      if (this.approvalStore && typeof this.approvalStore.invalidateForChat === "function") {
+        try { this.approvalStore.invalidateForChat(chatId, { reason: "direct_runner_shutdown" }); } catch {}
+      }
+      try { this.codexDriver.interrupt(chatId); } catch {}
+      try { this.claudeDriver.interrupt(chatId); } catch {}
+      if (entry?.promise) waiters.push(entry.promise);
+    }
+    if (waiters.length > 0) {
+      await Promise.allSettled(waiters);
+    }
   }
 
   asWriteRunner() {
@@ -739,7 +782,7 @@ export function createCodingDirectCapability({
         remoteTurns.set(turnId, state);
         if (payload.chatId) activeTurnsByChat.set(payload.chatId, state);
 
-        driver.runTurn({
+        const runPromise = driver.runTurn({
           chatId: payload.chatId,
           cwd: payload.cwd,
           text: payload.text,
@@ -781,6 +824,7 @@ export function createCodingDirectCapability({
             activeTurnsByChat.delete(payload.chatId);
           }
         });
+        state.promise = runPromise;
 
         return { turnId, status: "running" };
       }
@@ -833,6 +877,28 @@ export function createCodingDirectCapability({
         return { ok: true, chatId: payload.chatId ?? null, turnId: payload.turnId ?? null };
       }
       throw new Error(`Unsupported coding-direct operation: ${operation}`);
+    },
+    async close() {
+      const waiters = [];
+      for (const state of remoteTurns.values()) {
+        if (!state.controller.signal.aborted) {
+          state.controller.abort();
+        }
+        for (const entry of state.pendingApprovals.values()) {
+          entry.resolve({ decision: "deny", answer: null });
+        }
+        state.pendingApprovals.clear();
+        if (state.chatId) {
+          try { codex.interrupt(state.chatId); } catch {}
+          try { claude.interrupt(state.chatId); } catch {}
+        }
+        if (state.promise) waiters.push(state.promise);
+      }
+      if (waiters.length > 0) {
+        await Promise.allSettled(waiters);
+      }
+      remoteTurns.clear();
+      activeTurnsByChat.clear();
     }
   };
 }

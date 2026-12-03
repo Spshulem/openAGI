@@ -344,6 +344,7 @@ export class CodingWriteRouter {
             role: "assistant",
             text: msgText || (mergedTools ? `Tool: ${mergedTools.map((t) => t.name).join(", ")}` : ""),
             executedBy: `${chat.executionState}:${runnerKey}`,
+            ...(runnerKey === "direct" && providerNorm ? { sourceChannel: `direct:${providerNorm}` } : {}),
             ...(provId ? { provenanceId: provId } : {}),
             sourceEventKey: nativeKey,
             ...(msg.ts ? { ts: msg.ts } : {}),
@@ -351,11 +352,16 @@ export class CodingWriteRouter {
           }, { dedupe: true });
         }
       } else if (result?.replyText) {
+        const providerNorm = String(chat.provider ?? runnerKey ?? "").toLowerCase();
+        const nativeSid = result.nativeSessionId ?? chat.executionBinding?.nativeSessionId ?? null;
+        const provId = nativeSid && providerNorm ? provenanceKey(providerNorm, hostNodeId, nativeSid) : null;
         await this.store.appendEvent(chatId, {
           type: "message",
           role: "assistant",
           text: result.replyText,
           executedBy: `${chat.executionState}:${runnerKey}`,
+          ...(runnerKey === "direct" && providerNorm ? { sourceChannel: `direct:${providerNorm}` } : {}),
+          ...(provId ? { provenanceId: provId } : {}),
           sourceEventKey: `openagi:${chatId}:${requestId}:assistant`,
           ...(Array.isArray(result.toolCalls) ? { toolCalls: result.toolCalls } : {})
         }, { dedupe: true });

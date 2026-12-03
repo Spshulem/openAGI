@@ -2418,3 +2418,193 @@ setInterval(() => {}, 1000);
   try { process.kill(codexPid, 0); codexAlive = true; } catch { codexAlive = false; }
   assert.equal(codexAlive, false, `stubborn codex pid ${codexPid} must be dead before cancelled runTurn settles`);
 });
+
+test("PR #429 round-16 regressions: multi-message direct Codex replies dedupe cleanly on native import, and hosted shutdown stops active direct runners", async (t) => {
+  const { runImport } = await import("../src/coding/importers/index.js");
+  const { createHostedInterface } = await import("../src/hosted-interface.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice4-r16-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Multi-message direct Codex turn (narration + final answer) deduplicates cleanly on native Codex rollout import!
+  const store = new CodingStore({ dataDir: path.join(tmp, "codex-dedup-store") });
+  await store.ready;
+  t.after(() => store.close());
+  const repoDir = path.join(tmp, "repo-codex-16");
+  fs.mkdirSync(repoDir, { recursive: true });
+  const proj = store.upsertProject({ name: "CodexDedup16", rootPath: repoDir, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: repoDir });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Multi-message Direct Codex",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", mode: "direct_owned", nativeSessionId: null },
+    provider: "codex"
+  });
+  const codexTid = "019b0000-0000-7000-8000-000000000429";
+  const ts1 = "2026-12-03T22:30:00.000Z";
+  const ts2 = "2026-12-03T22:30:10.000Z";
+  const multiCodex = new CodexDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      return {
+        send(msg) {
+          queueMicrotask(() => {
+            for (const l of listeners) {
+              if (msg.method === "initialize") {
+                l({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
+              } else if (msg.method === "thread/start") {
+                l({ jsonrpc: "2.0", id: msg.id, result: { threadId: codexTid } });
+              } else if (msg.method === "turn/start") {
+                l({ jsonrpc: "2.0", id: msg.id, result: { turnId: "turn_multi_16" } });
+                l({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { itemId: "am_1", delta: "I will inspect.", timestamp: ts1 } });
+                l({ jsonrpc: "2.0", method: "item/completed", params: { item: { id: "am_1", type: "agentMessage", text: "I will inspect.", timestamp: ts1 } } });
+                l({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { itemId: "am_2", delta: "Done.", timestamp: ts2 } });
+                l({ jsonrpc: "2.0", method: "item/completed", params: { item: { id: "am_2", type: "agentMessage", text: "Done.", timestamp: ts2 } } });
+                l({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: codexTid, turn: { status: "completed" } } });
+              }
+            }
+          });
+        },
+        onMessage(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        onExit() { return () => {}; },
+        close() {}
+      };
+    }
+  });
+  const mgr = new DirectRunnerManager({
+    store,
+    dataDir: path.join(tmp, "mgr-r16"),
+    codexDriver: multiCodex,
+    getAllowedNodes: () => new Set(["local"])
+  });
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r16") });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: { direct: mgr.asWriteRunner() }
+  });
+  await router.sendTurn({ chatId: chat.chatId, requestId: "req_codex_multi_16", text: "Inspect repo" });
+
+  const beforeImport = store.readAllEvents(chat.chatId).filter((e) => e.role === "assistant").map((e) => e.text);
+  assert.deepEqual(beforeImport, ["I will inspect.", "Done."], "direct Codex must persist constituent assistant messages separately");
+
+  const codexHome = path.join(tmp, "codex-home-r16");
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "03");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(rolloutDir, `rollout-2026-12-03T22-30-00-${codexTid}.jsonl`),
+    [
+      JSON.stringify({ type: "session_meta", timestamp: ts1, payload: { id: codexTid, cwd: repoDir } }),
+      JSON.stringify({ type: "response_item", timestamp: ts1, payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "I will inspect." }] } }),
+      JSON.stringify({ type: "response_item", timestamp: ts2, payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done." }] } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const imp = await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  assert.equal(imp.counts.eventsAppended, 0, "native Codex rollout import must dedupe against constituent direct messages");
+  const afterImport = store.readAllEvents(chat.chatId).filter((e) => e.role === "assistant").map((e) => e.text);
+  assert.deepEqual(afterImport, ["I will inspect.", "Done."]);
+
+  // 2. createHostedInterface().close() aborts, interrupts, and awaits active direct runners before resolving!
+  const hostedDataDir = path.join(tmp, "hosted-close-r16");
+  fs.mkdirSync(hostedDataDir, { recursive: true });
+  const seedStore2 = new CodingStore({ dataDir: hostedDataDir });
+  await seedStore2.ready;
+  const hp = seedStore2.upsertProject({ name: "Shutdown16", rootPath: repoDir, hostNodeId: "local" });
+  const hw = seedStore2.upsertWorkspace({ projectId: hp.projectId, hostNodeId: "local", cwd: repoDir });
+  const hc = seedStore2.createChat({
+    projectId: hp.projectId,
+    workspaceId: hw.workspaceId,
+    hostNodeId: "local",
+    title: "Shutdown Active Direct Turn",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", mode: "direct_owned", provider: "codex", cwd: repoDir },
+    provider: "codex"
+  });
+  await seedStore2.close();
+
+  let turnStartedResolve;
+  const turnStarted = new Promise((r) => { turnStartedResolve = r; });
+  let driverSignalAborted = false;
+  let driverInterrupted = false;
+  let driverCleanedUp = false;
+  const hangingDriver = {
+    runTurn: ({ signal }) => new Promise((resolve) => {
+      turnStartedResolve();
+      const finish = () => {
+        driverSignalAborted = Boolean(signal?.aborted);
+        setTimeout(() => {
+          driverCleanedUp = true;
+          resolve({ text: "", interrupted: true });
+        }, 40);
+      };
+      if (signal?.aborted) finish();
+      else signal?.addEventListener("abort", finish, { once: true });
+    }),
+    interrupt: () => { driverInterrupted = true; }
+  };
+
+  const hostedRuntime = { tools: { register() {}, unregister() {} } };
+  const app = createHostedInterface(hostedRuntime, {
+    port: 0,
+    host: "127.0.0.1",
+    tickerMs: 0,
+    dataDir: hostedDataDir,
+    authToken: "tok_close_16",
+    nodeControlEnabled: false,
+    codingDirectOptions: {
+      codexDriver: hangingDriver,
+      getAllowedNodes: () => new Set(["local"])
+    }
+  });
+  const { port } = await app.listen();
+
+  // Trigger the direct turn via /queue (returns 202 and starts draining in background)
+  const qResp = await fetch(`http://127.0.0.1:${port}/coding/api/chats/${hc.chatId}/queue`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer tok_close_16" },
+    body: JSON.stringify({ text: "Run long command", requestId: "req_hang_16" })
+  });
+  assert.equal(qResp.status, 202);
+  await turnStarted;
+
+  // Now close the hosted interface: must abort + interrupt + await cleanup before resolving!
+  await app.close();
+  assert.equal(driverSignalAborted, true, "app.close() must abort active direct runner signal");
+  assert.equal(driverInterrupted, true, "app.close() must interrupt active direct runner");
+  assert.equal(driverCleanedUp, true, "app.close() must await direct runner cleanup before resolving");
+
+  // Also verify createCodingDirectCapability().close() aborts & awaits active capability-owned turns!
+  let capStartedResolve;
+  const capStarted = new Promise((r) => { capStartedResolve = r; });
+  let capAborted = false;
+  let capCleanedUp = false;
+  const capDriver = {
+    runTurn: ({ signal }) => new Promise((resolve) => {
+      capStartedResolve();
+      const finish = () => {
+        capAborted = Boolean(signal?.aborted);
+        setTimeout(() => {
+          capCleanedUp = true;
+          resolve({ text: "", interrupted: true });
+        }, 30);
+      };
+      if (signal?.aborted) finish();
+      else signal?.addEventListener("abort", finish, { once: true });
+    }),
+    interrupt: () => {}
+  };
+  const cap = createCodingDirectCapability({
+    hostNodeId: "node_cap_close_16",
+    dataDir: path.join(tmp, "cap-close-16"),
+    codexDriver: capDriver,
+    getAllowedNodes: () => new Set(["node_cap_close_16"])
+  });
+  await cap.invoke("start_turn", { turnId: "dt_close_16", chatId: "chat_cap_16", provider: "codex", cwd: repoDir, text: "long cap turn" });
+  await capStarted;
+  await cap.close();
+  assert.equal(capAborted, true, "codingDirectCapability.close() must abort active turns");
+  assert.equal(capCleanedUp, true, "codingDirectCapability.close() must await turn shutdown before resolving");
+});

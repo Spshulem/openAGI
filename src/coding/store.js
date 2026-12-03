@@ -1146,34 +1146,54 @@ export class CodingStore {
         }
         return { appended: false, deduped: true, redactedCount, droppedFields };
       }
-      if (contentFingerprint && contentFingerprints.has(contentFingerprint)) {
-        const fpEntry = contentFingerprints.get(contentFingerprint);
+      if (contentFingerprint) {
         const incomingSource = this._eventSourceBucket(cleanEvent);
-        // Enforce one-to-one cross-source matching when sourceEventKey identifies
-        // distinct events, so one Paseo event cannot consume multiple distinct
-        // identical messages from an aliased Claude/Codex transcript.
+        // Check current and adjacent 5-second buckets with one-to-one cross-source
+        // matching so cross-source imports straddling a 5s boundary deduplicate
+        // without consuming multiple distinct messages from another source.
+        const candidateFps = [
+          contentFingerprint,
+          `${role}:${bucketSec - 1}:${textHash}`,
+          `${role}:${bucketSec + 1}:${textHash}`
+        ];
         let suppress = false;
         let recordedNewMatch = false;
         if (!cleanEvent.sourceEventKey) {
-          suppress = fpEntry.bySource.size > 0;
-        } else {
-          let matchedSet = fpEntry.matchedBySource.get(incomingSource);
-          if (matchedSet?.has(cleanEvent.sourceEventKey)) {
-            suppress = true;
-          } else {
-            let otherSourceCount = 0;
-            for (const [src, count] of fpEntry.bySource.entries()) {
-              if (src !== incomingSource) otherSourceCount += count;
-            }
-            const alreadyMatchedCount = matchedSet ? matchedSet.size : 0;
-            if (alreadyMatchedCount < otherSourceCount) {
+          for (const fp of candidateFps) {
+            const fpEntry = contentFingerprints.get(fp);
+            if (fpEntry && fpEntry.bySource.size > 0) {
               suppress = true;
-              if (!matchedSet) {
-                matchedSet = new Set();
-                fpEntry.matchedBySource.set(incomingSource, matchedSet);
+              break;
+            }
+          }
+        } else {
+          for (const fp of candidateFps) {
+            const fpEntry = contentFingerprints.get(fp);
+            if (fpEntry?.matchedBySource.get(incomingSource)?.has(cleanEvent.sourceEventKey)) {
+              suppress = true;
+              break;
+            }
+          }
+          if (!suppress) {
+            for (const fp of candidateFps) {
+              const fpEntry = contentFingerprints.get(fp);
+              if (!fpEntry) continue;
+              let otherSourceCount = 0;
+              for (const [src, count] of fpEntry.bySource.entries()) {
+                if (src !== incomingSource) otherSourceCount += count;
               }
-              matchedSet.add(cleanEvent.sourceEventKey);
-              recordedNewMatch = true;
+              let matchedSet = fpEntry.matchedBySource.get(incomingSource);
+              const alreadyMatchedCount = matchedSet ? matchedSet.size : 0;
+              if (alreadyMatchedCount < otherSourceCount) {
+                suppress = true;
+                if (!matchedSet) {
+                  matchedSet = new Set();
+                  fpEntry.matchedBySource.set(incomingSource, matchedSet);
+                }
+                matchedSet.add(cleanEvent.sourceEventKey);
+                recordedNewMatch = true;
+                break;
+              }
             }
           }
         }

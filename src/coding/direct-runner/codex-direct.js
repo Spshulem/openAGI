@@ -240,6 +240,72 @@ export class CodexDirectDriver {
     let reqSeq = 1;
     const pendingRpc = new Map();
     const redactor = new StreamingSecretRedactor();
+    const messageBuffers = new Map();
+    let anonMsgSeq = 0;
+    let currentAnonKey = null;
+
+    const flushAnonMessage = () => {
+      currentAnonKey = null;
+    };
+    const appendMessageDelta = (itemId, chunk, ts = null) => {
+      if (!chunk) return;
+      let key;
+      if (itemId) {
+        currentAnonKey = null;
+        key = `item:${itemId}`;
+      } else {
+        if (!currentAnonKey) currentAnonKey = `anon:${++anonMsgSeq}`;
+        key = currentAnonKey;
+      }
+      const existing = messageBuffers.get(key);
+      if (existing) {
+        existing.raw += chunk;
+      } else {
+        messageBuffers.set(key, {
+          id: itemId ? String(itemId) : null,
+          raw: chunk,
+          ts: ts ?? new Date().toISOString()
+        });
+      }
+    };
+    const extractItemText = (item) => {
+      if (!item || typeof item !== "object") return "";
+      if (typeof item.text === "string") return item.text;
+      if (Array.isArray(item.content)) {
+        return item.content
+          .map((part) => (typeof part === "string" ? part : (typeof part?.text === "string" ? part.text : "")))
+          .filter(Boolean)
+          .join("\n");
+      }
+      return "";
+    };
+    const recordCompletedMessage = (item, fallbackTs = null) => {
+      const text = extractItemText(item);
+      if (!text) return false;
+      const itemId = item.id ?? item.itemId ?? item.item_id ?? null;
+      const key = itemId ? `item:${itemId}` : (currentAnonKey ?? `anon:${++anonMsgSeq}`);
+      const existing = messageBuffers.get(key);
+      messageBuffers.set(key, {
+        id: itemId ? String(itemId) : (existing?.id ?? null),
+        raw: text,
+        ts: item.timestamp ?? item.ts ?? fallbackTs ?? existing?.ts ?? new Date().toISOString()
+      });
+      currentAnonKey = null;
+      return true;
+    };
+    const buildAssistantMessages = () => {
+      const out = [];
+      for (const entry of messageBuffers.values()) {
+        const cleanText = redactCodingText(entry.raw).text.trim();
+        if (!cleanText) continue;
+        out.push({
+          ...(entry.id ? { id: entry.id } : {}),
+          text: cleanText,
+          ts: entry.ts
+        });
+      }
+      return out;
+    };
     let activeThreadId = threadId ?? null;
     let reportedThreadId = activeThreadId;
     const reportThreadId = (tid) => {
@@ -400,10 +466,41 @@ export class CodexDirectDriver {
         return;
       }
 
+      // Item lifecycle notifications separate constituent assistant messages (e.g.
+      // narration before a tool call followed by a final answer).
+      if (msg.method === "item/started") {
+        flushAnonMessage();
+        return;
+      }
+
+      if (msg.method === "item/completed" || msg.method === "item/agentMessage/completed") {
+        const item = msg.params?.item ?? msg.params;
+        const isAssistantItem = msg.method === "item/agentMessage/completed"
+          || item?.type === "agentMessage"
+          || (item?.type === "message" && item?.role === "assistant");
+        if (isAssistantItem) {
+          const itemId = item?.id ?? item?.itemId ?? item?.item_id ?? null;
+          const hadPriorDeltas = Boolean(itemId && messageBuffers.has(`item:${itemId}`)) || Boolean(!itemId && currentAnonKey);
+          const itemText = extractItemText(item);
+          recordCompletedMessage(item, msg.params?.timestamp ?? msg.params?.ts ?? null);
+          if (itemText && !hadPriorDeltas) {
+            const safeDelta = redactor.push(itemText);
+            if (safeDelta) {
+              onDelta({ delta: safeDelta, text: redactor.text(), threadId: activeThreadId, turnId: activeTurnId });
+            }
+          }
+        } else {
+          flushAnonMessage();
+        }
+        return;
+      }
+
       // Streaming notifications (boundary-aware redaction!)
       if (msg.method === "turn/delta" || msg.method === "item/agentMessage/delta") {
         const chunk = String(msg.params?.delta ?? msg.params?.text ?? "");
         if (chunk) {
+          const itemId = msg.params?.itemId ?? msg.params?.item_id ?? msg.params?.messageId ?? null;
+          appendMessageDelta(itemId, chunk, msg.params?.timestamp ?? msg.params?.ts ?? null);
           const safeDelta = redactor.push(chunk);
           if (safeDelta) {
             onDelta({ delta: safeDelta, text: redactor.text(), threadId: activeThreadId, turnId: activeTurnId });
@@ -426,16 +523,29 @@ export class CodexDirectDriver {
           failAll(new Error(redactCodingText(String(errMsg)).text || "codex_turn_failed"));
           return;
         }
+        const turnItems = Array.isArray(msg.params?.turn?.items)
+          ? msg.params.turn.items
+          : (Array.isArray(msg.params?.items) ? msg.params.items : []);
+        for (const item of turnItems) {
+          if (item?.type === "agentMessage" || (item?.type === "message" && item?.role === "assistant")) {
+            recordCompletedMessage(item, msg.params?.timestamp ?? msg.params?.ts ?? null);
+          }
+        }
         if (msg.params?.text && !redactor.raw) {
           redactor.push(String(msg.params.text));
+          if (messageBuffers.size === 0) {
+            appendMessageDelta(null, String(msg.params.text), msg.params?.timestamp ?? msg.params?.ts ?? null);
+          }
         }
         const flushed = redactor.flush();
         if (flushed.delta) {
           onDelta({ delta: flushed.delta, text: flushed.text, threadId: activeThreadId, turnId: activeTurnId });
         }
+        const assistantMessages = buildAssistantMessages();
         finished = true;
         resolveTurn({
           text: flushed.text,
+          ...(assistantMessages.length > 0 ? { assistantMessages } : {}),
           nativeSessionId: activeThreadId,
           resumeCommand: activeThreadId ? `codex resume ${activeThreadId}` : null,
           interrupted: cancelled || msg.params?.interrupted === true || turnStatus === "interrupted",
