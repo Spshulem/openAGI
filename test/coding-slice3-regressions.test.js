@@ -15,7 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { CodingApprovalStore } from "../src/coding/approvals.js";
-import { FailoverError, failoverCodingChat } from "../src/coding/failover.js";
+import { FailoverError, buildRedactedHandoffBrief, failoverCodingChat } from "../src/coding/failover.js";
 import { createCodingDiffCapability, readWorktreeDiff } from "../src/coding/git-diff.js";
 import { runImport } from "../src/coding/importers/index.js";
 import { WriterLeaseManager } from "../src/coding/leases.js";
@@ -1492,4 +1492,133 @@ test("PR #428 round-9 regressions: Paseo input.questions response & card project
   assert.equal(recAfterLoss.status, "interrupted", "mid-execution lease loss must NOT reset receipt to queued");
   await lossQueue.drain(chat.chatId);
   assert.equal(runCount, 1, "subsequent drain must NOT silently replay a turn whose lease was lost mid-execution");
+});
+
+test("PR #428 round-10 regressions: redacted persisted approval answers, unsupported failover target runner rejected before park, earliest edit-hold wakeup preserved, and handoff brief pages past tool calls", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r10-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "Round10", rootPath: tmp, hostNodeId: "local" });
+  const wks = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: wks.workspaceId,
+    hostNodeId: "local",
+    title: "Round 10 Chat",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_r10", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_r10", role: "primary_writer" }],
+    provider: "codex"
+  });
+
+  // 1. Approval resolve delivers raw answer to provider handler but redacts stored/broadcast copy (string & object)
+  const rawSecret = "sk-abcdefghijklmnopqrstuvwx";
+  const receivedRaw = [];
+  const sseCards = [];
+  const aprDir = path.join(tmp, "aprs-r10");
+  const aprStore = new CodingApprovalStore({
+    dir: aprDir,
+    onEvent: (ev, data) => { if (ev === "coding-approval" && data.op === "resolved") sseCards.push(data.card); }
+  });
+  const cStr = aprStore.raise({
+    chatId: chat.chatId,
+    kind: "question",
+    title: "Provide API key",
+    onResolve: async ({ answer }) => { receivedRaw.push(answer); }
+  });
+  const resStr = await aprStore.resolve(cStr.approvalId, { decision: "approve", answer: `use ${rawSecret}`, decidedBy: "owner" });
+  assert.equal(receivedRaw[0], `use ${rawSecret}`, "provider handler must receive raw answer");
+  assert.ok(!String(resStr.card.answer).includes(rawSecret), "returned card answer must be redacted");
+  assert.ok(!String(sseCards[0].answer).includes(rawSecret), "SSE broadcast answer must be redacted");
+  assert.ok(!fs.readFileSync(path.join(aprDir, "approvals.json"), "utf8").includes(rawSecret), "approvals.json must not persist raw secret");
+
+  const cObj = aprStore.raise({
+    chatId: chat.chatId,
+    kind: "question",
+    title: "Provide credentials object",
+    onResolve: async ({ answer }) => { receivedRaw.push(answer); }
+  });
+  const resObj = await aprStore.resolve(cObj.approvalId, {
+    decision: "approve",
+    answer: { host: "db.local", password: "opaque_secret_password_999" },
+    decidedBy: "owner"
+  });
+  assert.equal(receivedRaw[1].password, "opaque_secret_password_999");
+  assert.equal(resObj.card.answer.password, undefined, "structured answer object must strip secret fields before persisting");
+
+  // 2. Paseo bridge validateTarget rejects unsupported targetRunner (e.g. codex) BEFORE parking predecessor
+  let parkedBeforeReject = false;
+  const foBridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        interrupt: async () => { parkedBeforeReject = true; },
+        create: async () => ({ id: "should_not_create" })
+      }
+    })
+  });
+  await foBridge.connect();
+  t.after(() => foBridge.close());
+  const foLeases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r10") });
+  await assert.rejects(
+    () => failoverCodingChat({
+      store,
+      leaseManager: foLeases,
+      chatId: chat.chatId,
+      targetRunner: "codex",
+      targetProvider: "codex",
+      ...foBridge.createFailoverCallbacks()
+    }),
+    (e) => e.code === "failover_target_runner_unsupported"
+  );
+  assert.equal(parkedBeforeReject, false, "unsupported targetRunner must be rejected BEFORE parking predecessor");
+
+  // 3. Second item's later holdForEdit must NOT cancel the head item's earlier edit-hold wakeup
+  const dispatchedHold = [];
+  const holdRouter = new CodingWriteRouter({
+    store,
+    leaseManager: foLeases,
+    runners: {
+      paseo: {
+        sendTurn: async ({ requestId }) => {
+          dispatchedHold.push(requestId);
+          return { replyText: "ok" };
+        }
+      }
+    }
+  });
+  const holdQueue = new CodingChatQueue({ dir: path.join(tmp, "hold-q"), writeRouter: holdRouter, holdMs: 80 });
+  t.after(() => holdQueue.close());
+  holdQueue.enqueue(chat.chatId, { requestId: "req_h1", text: "First held" });
+  holdQueue.enqueue(chat.chatId, { requestId: "req_h2", text: "Second held later" });
+  holdQueue.holdForEdit(chat.chatId, "req_h1", { editorDevice: "mac" });
+  await new Promise((r) => setTimeout(r, 40));
+  // Holding req_h2 40ms later sets a later deadline (~120ms), which must NOT delay req_h1's ~80ms expiry!
+  holdQueue.holdForEdit(chat.chatId, "req_h2", { editorDevice: "iphone" });
+  await new Promise((r) => setTimeout(r, 70));
+  assert.ok(dispatchedHold.includes("req_h1"), "head item must wake up and dispatch at its own earlier hold expiry");
+
+  // 4. buildRedactedHandoffBrief pages backward past >40 trailing tool_call events to collect conversational turns
+  await store.appendEvent(chat.chatId, { type: "message", role: "user", text: "Fix the billing webhook retry loop" });
+  for (let i = 0; i < 45; i++) {
+    await store.appendEvent(chat.chatId, {
+      type: "tool_call",
+      role: "assistant",
+      text: `Tool: shell_${i}`,
+      toolCalls: [{ name: "shell", argumentsPreview: `cmd ${i}` }]
+    });
+  }
+  const brief = buildRedactedHandoffBrief(store, chat.chatId);
+  assert.match(brief, /USER: Fix the billing webhook retry loop/, "handoff brief must page backward past 45 tool_call events");
 });

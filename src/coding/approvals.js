@@ -136,9 +136,14 @@ export class CodingApprovalStore {
       }
       await handler({ approvalId, decision, answer, decidedBy });
       this.handlers.delete(approvalId);
+      const safeAnswer = answer == null
+        ? null
+        : (typeof answer === "string"
+            ? redactCodingText(answer).text
+            : stripSecretFields(answer).value);
       card.status = decision === "deny" ? "denied" : "approved";
       card.decision = decision;
-      card.answer = answer;
+      card.answer = safeAnswer;
       card.decidedBy = decidedBy;
       card.revision += 1;
       card.resolvedAt = new Date(this.now()).toISOString();

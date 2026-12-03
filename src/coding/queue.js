@@ -80,10 +80,17 @@ export class CodingChatQueue {
   }
 
   _scheduleHoldWakeup(chatId, heldUntilIso) {
+    let earliestMs = Date.parse(heldUntilIso ?? "");
+    if (!Number.isFinite(earliestMs)) earliestMs = Infinity;
+    for (const it of this._items(chatId)) {
+      if (it.status === "editing" && it.heldUntil) {
+        const ms = Date.parse(it.heldUntil);
+        if (Number.isFinite(ms) && ms < earliestMs) earliestMs = ms;
+      }
+    }
+    if (!Number.isFinite(earliestMs)) return;
     this._clearHoldTimer(chatId);
-    const deadlineMs = Date.parse(heldUntilIso ?? "");
-    if (!Number.isFinite(deadlineMs)) return;
-    const delayMs = Math.max(10, deadlineMs - this.now() + 5);
+    const delayMs = Math.max(10, earliestMs - this.now() + 5);
     const timer = setTimeout(() => {
       this.holdTimers.delete(chatId);
       this.drain(chatId).catch(() => {});

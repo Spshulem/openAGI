@@ -18,11 +18,22 @@ export class FailoverError extends Error {
   }
 }
 
-export function buildRedactedHandoffBrief(store, chatId, { maxTurns = 6, maxChars = 2400 } = {}) {
-  const { events } = store.readEvents(chatId, { limit: 40 });
-  const recent = events
-    .filter((e) => e.type === "message" && (e.role === "user" || e.role === "assistant") && e.text)
-    .slice(-maxTurns);
+export function buildRedactedHandoffBrief(store, chatId, { maxTurns = 6, maxChars = 2400, maxPages = 50 } = {}) {
+  const collected = [];
+  let beforeSeq = null;
+  for (let page = 0; page < maxPages && collected.length < maxTurns; page += 1) {
+    const { events, hasMore } = store.readEvents(chatId, { beforeSeq, limit: 100 });
+    if (!events || events.length === 0) break;
+    const msgs = events.filter((e) => e.type === "message" && (e.role === "user" || e.role === "assistant") && e.text);
+    if (msgs.length > 0) {
+      collected.unshift(...msgs);
+    }
+    if (!hasMore) break;
+    const nextBefore = events[0]?.seq;
+    if (!Number.isInteger(nextBefore) || (beforeSeq !== null && nextBefore >= beforeSeq)) break;
+    beforeSeq = nextBefore;
+  }
+  const recent = collected.slice(-maxTurns);
   const lines = recent.map((e) => `${e.role.toUpperCase()}: ${redactCodingText(e.text).text.slice(0, 350)}`);
   return lines.join("\n").slice(0, maxChars);
 }

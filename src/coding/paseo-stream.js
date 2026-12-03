@@ -335,7 +335,13 @@ export class PaseoStreamBridge {
 
   createFailoverCallbacks() {
     const assertTargetHostMatches = (targetRunner, hostNodeId) => {
-      if (targetRunner !== "paseo") return;
+      if (targetRunner !== "paseo") {
+        throw new FailoverError(
+          "failover_target_runner_unsupported",
+          400,
+          `Paseo bridge can only provision 'paseo' successors (got '${targetRunner}').`
+        );
+      }
       const targetHost = hostNodeId ?? this.hostNodeId ?? "local";
       if (targetHost !== this.hostNodeId && targetHost !== "local") {
         throw new FailoverError(
