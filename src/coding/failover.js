@@ -50,7 +50,8 @@ export async function failoverCodingChat({
   validateTarget = null,
   parkOldWriter = null,
   createSuccessor = null,
-  cleanupSuccessor = null
+  cleanupSuccessor = null,
+  approvalStore = null
 } = {}) {
   const chat = store.getChat(chatId);
   if (!chat) throw new FailoverError("chat_not_found", 404, `Unknown chatId: ${chatId}`);
@@ -158,7 +159,24 @@ export async function failoverCodingChat({
       ts: nowIso()
     }, { dedupe: true });
 
-    // 5. Atomically switch executionBinding while preserving chatId & full provenance.
+    // 5. Recheck fencing authority immediately before the synchronous binding switch
+    //    so a lease lost while awaiting store.appendEvent() can never overwrite a newer writer.
+    try {
+      assertStillAuthorized();
+    } catch (authErr) {
+      const orphanBinding = { mode: successorMode, runner: targetRunner, hostNodeId, externalRef: successorRef };
+      try {
+        if (typeof cleanupSuccessor === "function") {
+          await cleanupSuccessor({ chat, successorBinding: orphanBinding });
+        } else {
+          await parkOldWriter({ chat, oldBinding: orphanBinding });
+        }
+      } catch { /* best-effort orphan cleanup */ }
+      throw authErr;
+    }
+
+    // 6. Atomically switch executionBinding while preserving chatId & full provenance,
+    //    and invalidate any pending approval cards tied to the retired predecessor.
     const nextBinding = {
       mode: successorMode,
       runner: targetRunner,
@@ -187,6 +205,10 @@ export async function failoverCodingChat({
         failoverRetiredRefs: retiredRefs
       }
     });
+
+    if (approvalStore && typeof approvalStore.invalidateForChat === "function") {
+      approvalStore.invalidateForChat(chatId, { reason: "failover_binding_retired" });
+    }
 
     if (successorRef) {
       store.linkProvenance(chatId, {

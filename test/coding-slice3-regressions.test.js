@@ -2274,3 +2274,158 @@ test("PR #428 round-15 regressions: approval decision fallback is redacted in pe
   assert.equal(sentPrompts.length, 1);
   assert.equal(sentPrompts[0].agentId, "ag_default_srv");
 });
+
+test("PR #428 round-16 regressions: retired-binding approval rejection, post-append failover lease check, O(N) streaming redactor, and cumulative delta excludes held-back PEM", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r16-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "Round16", rootPath: tmp, hostNodeId: "local" });
+  const wks = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: wks.workspaceId,
+    hostNodeId: "local",
+    title: "Round 16 Chat",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.old", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "local", externalId: "local.old", role: "primary_writer" }],
+    provider: "codex"
+  });
+
+  // 1. Predecessor permission card is rejected after failover (both with and without approvalStore passed to failover)
+  const aprStore = new CodingApprovalStore({ dir: path.join(tmp, "aprs-r16") });
+  let oldPermCalls = 0;
+  const bridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        respondToPermissionAndWait: async () => { oldPermCalls += 1; }
+      }
+    })
+  });
+  await bridge.connect();
+  t.after(() => bridge.close());
+
+  const oldCard = await bridge.handleStreamFrame({
+    type: "permission_request",
+    agentId: "old",
+    permission: { id: "perm_old_16", kind: "tool", title: "Old tool" }
+  });
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r16") });
+  // Failover WITHOUT passing approvalStore -> PaseoStreamBridge onResolve STILL rejects retired binding!
+  await failoverCodingChat({
+    store,
+    leaseManager: leases,
+    chatId: chat.chatId,
+    targetRunner: "paseo",
+    targetProvider: "claude",
+    parkOldWriter: async () => {},
+    createSuccessor: async () => ({ externalRef: "local.new", mode: "linked_live" })
+  });
+  await assert.rejects(
+    () => aprStore.resolve(oldCard.approvalId, { decision: "approve", decidedBy: "owner" }),
+    (err) => err.code === "approval_binding_retired" && err.status === 409
+  );
+  assert.equal(oldPermCalls, 0, "retired predecessor permission RPC must NEVER be called");
+
+  // And failover WITH approvalStore invalidates pending cards immediately!
+  const newCard = await bridge.handleStreamFrame({
+    type: "permission_request",
+    agentId: "new",
+    permission: { id: "perm_new_16", kind: "tool", title: "New tool" }
+  });
+  await failoverCodingChat({
+    store,
+    leaseManager: leases,
+    approvalStore: aprStore,
+    chatId: chat.chatId,
+    targetRunner: "paseo",
+    targetProvider: "codex",
+    parkOldWriter: async () => {},
+    createSuccessor: async () => ({ externalRef: "local.third", mode: "linked_live" })
+  });
+  assert.equal(aprStore.get(newCard.approvalId).status, "expired", "failover must invalidate pending cards for retired binding");
+
+  // 2. Lease lost during async store.appendEvent() inside failoverCodingChat() rejects before binding switch & cleans up successor
+  let fakeNow = Date.now();
+  const clockLeases = new WriterLeaseManager({ dir: path.join(tmp, "leases-clock-16"), defaultTtlMs: 1000, now: () => fakeNow });
+  let orphanCleaned = null;
+  const origAppend = store.appendEvent.bind(store);
+  let seized = false;
+  store.appendEvent = async (...args) => {
+    const res = await origAppend(...args);
+    if (!seized && args[1]?.type === "failover_handoff") {
+      seized = true;
+      fakeNow += 2500;
+      clockLeases.acquire({ chatId: chat.chatId, holderKind: "competing", requestId: "req_competing_16" });
+    }
+    return res;
+  };
+  try {
+    await assert.rejects(
+      () => failoverCodingChat({
+        store,
+        leaseManager: clockLeases,
+        chatId: chat.chatId,
+        targetRunner: "paseo",
+        targetProvider: "claude",
+        parkOldWriter: async () => {},
+        createSuccessor: async () => ({ externalRef: "local.orphan_post_append", mode: "linked_live" }),
+        cleanupSuccessor: async ({ successorBinding }) => { orphanCleaned = successorBinding.externalRef; }
+      }),
+      (e) => e.name === "LeaseConflictError" || e.status === 409
+    );
+  } finally {
+    store.appendEvent = origAppend;
+  }
+  assert.equal(orphanCleaned, "local.orphan_post_append", "successor must be cleaned up when lease is lost during appendEvent");
+  assert.equal(store.getChat(chat.chatId).executionBinding.externalRef, "local.third", "stale failover must NOT overwrite binding");
+
+  // 3. StreamingSecretRedactor is linear-time over long streams (10,000 chunks < 1000ms)
+  const perfRed = new StreamingSecretRedactor();
+  const t0 = Date.now();
+  let totalLen = 0;
+  for (let i = 0; i < 10_000; i += 1) {
+    totalLen += perfRed.push("ordinary text ").length;
+  }
+  const flPerf = perfRed.flush();
+  const elapsed = Date.now() - t0;
+  assert.equal(totalLen + flPerf.delta.length, 140_000);
+  assert.ok(elapsed < 2000, `expected linear-time streaming redaction (<2000ms for 10k chunks), took ${elapsed}ms`);
+
+  // 4. WriteRouter object deltas with { delta, text } exclude held-back PEM private key body from cumulative text!
+  const broadcasted = [];
+  const pemBody = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCtestsecretbody";
+  const pemRouter = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    onEvent: (ev, data) => { if (ev === "coding-event") broadcasted.push(data); },
+    runners: {
+      paseo: {
+        sendTurn: async ({ onDelta }) => {
+          const chunk1 = `Intro line.\n-----BEGIN PRIVATE KEY-----\n${pemBody}\n`;
+          const chunk2 = "-----END PRIVATE KEY-----\nOutro line.";
+          onDelta({ delta: chunk1, text: chunk1 });
+          onDelta({ delta: chunk2, text: chunk1 + chunk2 });
+          return { replyText: "done" };
+        }
+      }
+    }
+  });
+  await pemRouter.sendTurn({ chatId: chat.chatId, requestId: "req_pem_cum_16", text: "Show pem" });
+  const serialized = JSON.stringify(broadcasted);
+  assert.ok(!serialized.includes(pemBody), `held-back PEM private key body must NEVER appear in cumulative delta.text: ${serialized}`);
+  assert.match(serialized, /Intro line\./);
+  assert.match(serialized, /\[REDACTED:/);
+});

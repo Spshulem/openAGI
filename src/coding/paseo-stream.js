@@ -297,6 +297,19 @@ export class PaseoStreamBridge {
         options: cardOptions,
         ...(questions.length > 0 ? { questions } : {}),
         onResolve: async ({ decision, answer }) => {
+          const latestChat = this.store.getChat(chatId);
+          const expectedRef = `${this.serverId}.${agentId}`;
+          const currentBinding = latestChat?.executionBinding ?? null;
+          if (
+            !latestChat
+            || currentBinding?.runner !== "paseo"
+            || currentBinding?.externalRef !== expectedRef
+          ) {
+            const err = new Error(`Approval belongs to retired execution binding ${expectedRef}; current binding is ${currentBinding?.runner ?? "none"}/${currentBinding?.externalRef ?? "none"}.`);
+            err.code = "approval_binding_retired";
+            err.status = 409;
+            throw err;
+          }
           const response = buildPaseoPermissionResponse(perm, { decision, answer });
           const api = this.client?.agents ?? this.client;
           if (!this.client || !this.connected) {

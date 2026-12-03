@@ -246,7 +246,7 @@ export class CodingWriteRouter {
                 delta: {
                   ...sanitized,
                   delta: safe,
-                  ...(typeof rawDelta.text === "string" ? { text: deltaRedactor.text() } : {})
+                  ...(typeof rawDelta.text === "string" ? { text: deltaRedactor.emittedText() } : {})
                 }
               });
             }

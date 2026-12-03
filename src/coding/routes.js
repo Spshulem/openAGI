@@ -212,6 +212,7 @@ export function createCodingRoute({
           const res = await failoverCodingChat({
             store,
             leaseManager,
+            approvalStore,
             chatId,
             targetRunner,
             targetProvider,

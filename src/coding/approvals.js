@@ -100,6 +100,26 @@ export class CodingApprovalStore {
     return c ? { ...c } : null;
   }
 
+  invalidateForChat(chatId, { reason = "execution_binding_retired" } = {}) {
+    if (!chatId) return [];
+    const invalidated = [];
+    const nowIso = new Date(this.now()).toISOString();
+    for (const card of this.cards.values()) {
+      if (card.chatId !== chatId || card.status !== "pending") continue;
+      this.handlers.delete(card.approvalId);
+      card.status = "expired";
+      card.decision = null;
+      card.answer = null;
+      card.decidedBy = reason;
+      card.revision += 1;
+      card.resolvedAt = nowIso;
+      invalidated.push({ ...card });
+      this.onEvent("coding-approval", { op: "expired", card: { ...card } });
+    }
+    if (invalidated.length > 0) this._save();
+    return invalidated;
+  }
+
   async resolve(approvalId, { decision, answer = null, decidedBy = "owner", expectedRevision = null } = {}) {
     const card = this.cards.get(approvalId);
     if (!card) return { ok: false, status: 404, error: "approval_not_found" };

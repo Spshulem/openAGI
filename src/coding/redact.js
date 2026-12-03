@@ -231,8 +231,13 @@ const STREAM_SECRET_PREFIXES = [
 export class StreamingSecretRedactor {
   constructor({ holdbackChars = 128 } = {}) {
     this.holdbackChars = Math.max(32, Number(holdbackChars) || 128);
-    this.raw = "";
-    this.emittedSafeLen = 0;
+    this.emitted = "";
+    this.pending = "";
+    this.hasInput = false;
+  }
+
+  get raw() {
+    return this.emitted + this.pending;
   }
 
   _safePrefixLen(redactedText) {
@@ -309,23 +314,29 @@ export class StreamingSecretRedactor {
   push(chunk) {
     const piece = String(chunk ?? "");
     if (!piece) return "";
-    this.raw += piece;
-    const fullSafe = redactCodingText(this.raw).text;
-    const safeLimit = this._safePrefixLen(fullSafe);
-    if (safeLimit <= this.emittedSafeLen) return "";
-    const delta = fullSafe.slice(this.emittedSafeLen, safeLimit);
-    this.emittedSafeLen = safeLimit;
+    this.hasInput = true;
+    this.pending += piece;
+    const safeCut = this._safePrefixLen(this.pending);
+    if (safeCut <= 0) return "";
+    const readyRaw = this.pending.slice(0, safeCut);
+    this.pending = this.pending.slice(safeCut);
+    const delta = redactCodingText(readyRaw).text;
+    this.emitted += delta;
     return delta;
   }
 
+  emittedText() {
+    return this.emitted;
+  }
+
   text() {
-    return redactCodingText(this.raw).text;
+    return this.emitted;
   }
 
   flush() {
-    const fullSafe = redactCodingText(this.raw).text;
-    const delta = fullSafe.length > this.emittedSafeLen ? fullSafe.slice(this.emittedSafeLen) : "";
-    this.emittedSafeLen = fullSafe.length;
-    return { delta, text: fullSafe };
+    const tailSafe = this.pending ? redactCodingText(this.pending).text : "";
+    this.pending = "";
+    if (tailSafe) this.emitted += tailSafe;
+    return { delta: tailSafe, text: this.emitted };
   }
 }
