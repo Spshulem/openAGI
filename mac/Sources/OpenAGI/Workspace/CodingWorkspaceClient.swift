@@ -190,11 +190,21 @@ final class CodingWorkspaceClient: ObservableObject {
         eventsByChat[chatId] = older + existing
         hasMoreEventsByChat[chatId] = res.hasMore
       } else if let existing = eventsByChat[chatId], !existing.isEmpty {
-        // Preserve already-loaded older pages while merging the latest tail.
-        let incomingIds = Set(res.events.map(\.eventId))
-        let retainedOlder = existing.filter { !incomingIds.contains($0.eventId) }
-        eventsByChat[chatId] = (retainedOlder + res.events).sorted { $0.seq < $1.seq }
-        if retainedOlder.isEmpty {
+        // Only merge with cached history when the incoming tail overlaps or is contiguous
+        // with the cached range; when >1 page of new events creates a sequence gap, reset to
+        // the latest contiguous page and its pagination flag so no inaccessible hole forms.
+        let existingMaxSeq = existing.last?.seq ?? Int.min
+        let incomingMinSeq = res.events.first?.seq ?? Int.max
+        let isContiguous = !res.events.isEmpty && incomingMinSeq <= existingMaxSeq + 1
+        if isContiguous {
+          let incomingIds = Set(res.events.map(\.eventId))
+          let retainedOlder = existing.filter { !incomingIds.contains($0.eventId) }
+          eventsByChat[chatId] = (retainedOlder + res.events).sorted { $0.seq < $1.seq }
+          if retainedOlder.isEmpty {
+            hasMoreEventsByChat[chatId] = res.hasMore
+          }
+        } else {
+          eventsByChat[chatId] = res.events
           hasMoreEventsByChat[chatId] = res.hasMore
         }
       } else {
