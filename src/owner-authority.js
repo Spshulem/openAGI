@@ -513,17 +513,39 @@ function extractTargetFields(args, fieldNames) {
   return out;
 }
 
+function extractBatchTargetIds(args) {
+  if (!args || typeof args !== "object") return [];
+  const ids = new Set();
+  if (Array.isArray(args.cardIds)) {
+    for (const id of args.cardIds) {
+      const norm = normalizeTargetValue(id);
+      if (norm) ids.add(norm);
+    }
+  }
+  if (Array.isArray(args.pinnedTargets)) {
+    for (const target of args.pinnedTargets) {
+      const raw = typeof target === "object" && target !== null
+        ? (target.cardId ?? target.id ?? target.questionId ?? target.threadKey ?? null)
+        : target;
+      const norm = normalizeTargetValue(raw);
+      if (norm) ids.add(norm);
+    }
+  }
+  return [...ids].sort();
+}
+
 // Captures the target identity of a pending action superseded by a refined
 // confirmation ("yes 42 but ..."), so the one-shot approval grant can only
-// execute against the exact same session/card/PR/project target and op.
+// execute against the exact same session/card/PR/project/batch target and op.
 export function extractActionTargetBinding(toolName, args) {
   const tool = String(toolName ?? "").trim();
   const keys = extractTargetFields(args, TARGET_KEY_FIELDS);
   const scopes = extractTargetFields(args, TARGET_SCOPE_FIELDS);
+  const batchIds = extractBatchTargetIds(args);
   const op = normalizeTargetValue(args?.op ?? args?.action ?? args?.operation ?? null);
   const requiresTarget = TARGET_BOUND_TOOLS.has(tool);
-  const hasTarget = Object.keys(keys).length > 0 || Object.keys(scopes).length > 0;
-  return { toolName: tool, keys, scopes, op, requiresTarget, hasTarget };
+  const hasTarget = Object.keys(keys).length > 0 || Object.keys(scopes).length > 0 || batchIds.length > 0;
+  return { toolName: tool, keys, scopes, batchIds, op, requiresTarget, hasTarget };
 }
 
 export function matchesActionTargetBinding(binding, toolName, args) {
@@ -533,6 +555,13 @@ export function matchesActionTargetBinding(binding, toolName, args) {
   if (binding.op && current.op !== binding.op) return false;
   if (binding.requiresTarget && !binding.hasTarget) return false;
   if (!binding.hasTarget) return !current.hasTarget;
+
+  const bindingBatchIds = Array.isArray(binding.batchIds) ? binding.batchIds : [];
+  if (bindingBatchIds.length > 0) {
+    if (current.batchIds.length === 0) return false;
+    const allowed = new Set(bindingBatchIds);
+    if (!current.batchIds.every((id) => allowed.has(id))) return false;
+  }
 
   const bindingKeyEntries = Object.entries(binding.keys ?? {});
   const currentKeyEntries = Object.entries(current.keys ?? {});
@@ -546,7 +575,7 @@ export function matchesActionTargetBinding(binding, toolName, args) {
     for (const [field, actual] of currentKeyEntries) {
       if (Object.hasOwn(binding.keys, field) && binding.keys[field] !== actual) return false;
     }
-  } else if (currentKeyEntries.length > 0) {
+  } else if (currentKeyEntries.length > 0 && bindingBatchIds.length === 0) {
     // Pending action named a scope (e.g. name="amman") without an explicit key;
     // do not allow switching to an arbitrary opaque threadKey without matching scope.
     const bindingScopeEntries = Object.entries(binding.scopes ?? {});
@@ -559,7 +588,7 @@ export function matchesActionTargetBinding(binding, toolName, args) {
     for (const [field, expected] of bindingScopeEntries) {
       if (Object.hasOwn(current.scopes, field) && current.scopes[field] !== expected) return false;
     }
-    if (bindingKeyEntries.length === 0) {
+    if (bindingKeyEntries.length === 0 && bindingBatchIds.length === 0) {
       const anyScopeMatched = bindingScopeEntries.some(([field, expected]) => current.scopes[field] === expected);
       if (!anyScopeMatched) return false;
     }

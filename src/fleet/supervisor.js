@@ -8583,8 +8583,17 @@ export class FleetSupervisor {
       // The owner (or an earlier automatic slice) already answered or dismissed this one; stay quiet.
       if (question.suppressed) continue;
       // Progressive preference slices: ONLY when the owner explicitly made a
-      // safe routine slice automatic (never merges, risky asks, or Hard Red Lines) and mode is auto.
-      if (this.mode === "auto" && ["agent-ask", "agent-card"].includes(fields.kind) && fields.threadKey && !fields.mergeAsk && !fields.risky && !store.mutedUntil(fields.threadKey)) {
+      // safe routine slice automatic (never merges, risky asks, remote-owned
+      // Paseo hosts when manageRemoteHosts is off, or Hard Red Lines) and mode is auto.
+      if (
+        this.mode === "auto"
+        && ["agent-ask", "agent-card"].includes(fields.kind)
+        && fields.threadKey
+        && !fields.mergeAsk
+        && !fields.risky
+        && !store.mutedUntil(fields.threadKey)
+        && allowsAutonomousPaseoAction(byKey.get(fields.threadKey) ?? askThread, config)
+      ) {
         const slice = classifyQuestionSlice(fields);
         const prefs = store.preferences();
         const sliceAuto = Boolean(slice && prefs.autoSlices?.[slice] === "auto");

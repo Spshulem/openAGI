@@ -663,4 +663,64 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
   assert.equal(deliveries.length, 0, "checkHardRedLine blocks autoSlices from auto-answering destructive rm -rf agent-card");
   const openCard = supRedline.store.openQuestions().find((q) => /rm -rf/i.test(String(q.title || q.body || q.card || "")));
   assert.ok(openCard, "destructive delete card remains open for explicit owner decision");
+
+  // 4. Remote-host ownership guard: autoSlices must NOT auto-answer remote Paseo sessions when manageRemoteHosts is off.
+  const remoteThread = {
+    key: "paseo:srv_remote.pg",
+    kind: "paseo",
+    title: "Remote unit tests",
+    agentStatus: "idle",
+    live: true,
+    meta: { app: "paseo", serverId: "srv_remote", agentId: "pg", isLocalHost: false },
+    lastAgentText: "Re-run failing unit tests in scope?",
+    lastAgentFull: "Re-run failing unit tests in scope?"
+  };
+  await supRedline.act(
+    [{
+      action: "ask-user",
+      threadKey: remoteThread.key,
+      playbook: null,
+      question: {
+        dedupeKey: "card:paseo:srv_remote.pg:aq-test",
+        kind: "agent-card",
+        threadKey: remoteThread.key,
+        title: "Re-run failing unit tests in scope?",
+        body: "Unit test flake in test suite.",
+        options: ["yes", "no"],
+        meta: { app: "paseo", cardId: "aq-test" }
+      }
+    }],
+    {
+      mode: "auto",
+      byKey: new Map([[remoteThread.key, remoteThread]]),
+      manager: null,
+      started: Date.now(),
+      config: { ...supRedline.config, paseo: { ...(supRedline.config?.paseo ?? {}), manageRemoteHosts: false } },
+      items: [{ thread: remoteThread }],
+      skipReview: true
+    }
+  );
+  assert.equal(deliveries.length, 0, "autoSlices never answers remote-owned Paseo sessions when manageRemoteHosts is false");
+
+  // 5. Batch card refinement binding: captures cardIds/pinnedTargets and rejects unapproved extra cardIds.
+  const pendingBatch = pendingActions.enqueue({
+    toolName: "fleet_batch_cards",
+    args: {
+      op: "defer",
+      cardIds: ["fq_1", "fq_2"],
+      pinnedTargets: [{ cardId: "fq_1", op: "defer" }, { cardId: "fq_2", op: "defer" }]
+    },
+    summary: "Batch defer (2 cards)",
+    mode: "chat",
+    confirmCode: "77",
+    context: { sessionId, channel: "local", from: "user", agentId: "main" },
+    ownerIntent: "defer these 2 cards"
+  });
+  const batchRefined = await host.confirmSpokenWithRefinement(
+    { decision: "approve", code: "77", refinement: "but skip fq_2" },
+    { sessionId, principal: ownerPrincipal("owner") }
+  );
+  assert.equal(batchRefined?.status, "superseded_with_refinement", "safe batch cards action supports refinement");
+  assert.deepEqual(batchRefined?.refinedTarget?.batchIds, ["fq_1", "fq_2"]);
+  assert.equal(pendingActions.get(pendingBatch.id).status, "denied");
 });
