@@ -21,6 +21,7 @@ struct VoiceControl: Encodable {
   var gesture: String? = nil
   var mode: String? = nil
   var focus: VoiceFocus? = nil
+  var resumeThread: Bool? = nil
   var handsFree: Bool? = nil
   var itemId: String? = nil
   var playedMs: Double? = nil
@@ -158,6 +159,7 @@ final class VoiceSession: ObservableObject {
   private let microphoneAccess: () async -> Bool
   private let makeSocket: ((VoiceConnection) -> any VoiceSocket)?
   private let connectionTimeout: Duration
+  private let resumeThread: Bool
   private var socket: (any VoiceSocket)?
   private var transport: URLSession?
   private var connectionTask: Task<Void, Never>?
@@ -173,6 +175,8 @@ final class VoiceSession: ObservableObject {
   private var replyStarted = false
   private var replyFinished = false
   private var waitingForReplyAudio = false
+  var onTurnSaved: () -> Void = {}
+  var onDeviceFailure: () -> Void = {}
 
   init(audio: any VoiceAudioDevice = VoiceAudio(),
        connection: @escaping @MainActor () throws -> VoiceConnection = { try AppState.shared.voiceConnection() },
@@ -184,26 +188,38 @@ final class VoiceSession: ObservableObject {
          }
        },
        makeSocket: ((VoiceConnection) -> any VoiceSocket)? = nil,
-       connectionTimeout: Duration = .seconds(20)) {
+       connectionTimeout: Duration = .seconds(20),
+       resumeThread: Bool = false) {
     self.audio = audio
     self.connection = connection
     self.microphoneAccess = microphoneAccess
     self.makeSocket = makeSocket
     self.connectionTimeout = connectionTimeout
+    self.resumeThread = resumeThread
     audio.onDrained = { [weak self] in
       Task { @MainActor in self?.finishReplyIfDrained() }
     }
     audio.onFailure = { [weak self] in
-      Task { @MainActor in self?.fail("Voice audio couldn't keep up. Check the audio device and start again.") }
+      Task { @MainActor in
+        guard let self, self.active else { return }
+        self.fail("Voice audio stopped. Check the selected audio device and try again.")
+        self.onDeviceFailure()
+      }
     }
   }
 
   var active: Bool { phase != .idle }
+  var isHeld: Bool { !ptt.held.isEmpty }
   var recording: Bool { phase == .recording }
 
   func press(_ source: VoicePTT.Source, focus: VoiceFocus) {
-    updateFocus(focus)
-    perform(ptt.press(source), gesture: source == .hotkey ? "hotkey" : "mic")
+    let effects = ptt.press(source)
+    let interrupts = effects.first == .barge
+    if interrupts { perform([.barge]) }
+    // Context belongs to a new turn. Never retarget an overlapping hold,
+    // and cancel an outstanding reply before applying a different target.
+    if !effects.isEmpty { updateFocus(focus) }
+    perform(interrupts ? Array(effects.dropFirst()) : effects, gesture: source == .hotkey ? "hotkey" : "mic")
     phase = ptt.phase
     micHeld = ptt.held.contains(.mic)
   }
@@ -216,7 +232,6 @@ final class VoiceSession: ObservableObject {
     perform(ptt.release(source))
     phase = ptt.phase
     micHeld = ptt.held.contains(.mic)
-    audio.setCapturing(recording)
     if phase == .ready { notice = "Hold to talk a little longer." }
   }
 
@@ -235,9 +250,24 @@ final class VoiceSession: ObservableObject {
         let mine = generation
         connectionTask = Task { await connect(gesture: gesture, generation: mine) }
       case .capture:
+        // A failed context or barge send may have torn down the session
+        // immediately before this effect.
+        guard socket != nil, ptt.phase == .recording else { return }
         transcript = ""; reply = ""; notice = nil
         replyStarted = false; replyFinished = false
-        audio.setCapturing(true)
+        do {
+          let mine = generation
+          try audio.startCapture { [weak self] in
+            Task { @MainActor in
+              guard let self, mine == self.generation, self.recording else { return }
+              self.capturePendingPCM()
+            }
+          }
+        } catch {
+          fail(error.localizedDescription)
+          onDeviceFailure()
+          return
+        }
       case .barge:
         ignoreReply = true
         awaitingBarge = true
@@ -273,7 +303,8 @@ final class VoiceSession: ObservableObject {
       socket = ws
       ws.resume()
       // Start shares the sender with context, PCM, and commit frames.
-      enqueue(VoiceControl(type: "start", gesture: gesture, mode: "ptt", focus: focus))
+      enqueue(VoiceControl(type: "start", gesture: gesture, mode: "ptt", focus: focus,
+                           resumeThread: resumeThread ? true : nil))
       receiver = Task { await receive(ws, generation: mine) }
     } catch {
       guard mine == generation else { return }
@@ -297,16 +328,12 @@ final class VoiceSession: ObservableObject {
           guard let data = text.data(using: .utf8), let event = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
           switch event["type"] as? String {
           case "ready":
+            guard phase == .connecting else { continue }
             deadline?.cancel(); deadline = nil
-            try await audio.start { [weak self] in
-              Task { @MainActor in
-                guard let self, mine == self.generation, self.recording else { return }
-                self.capturePendingPCM()
-              }
-            }
-            guard mine == generation else { return }
             perform(ptt.ready()); phase = ptt.phase
-          case "transcript": transcript = String((event["text"] as? String ?? "").prefix(4000))
+          case "transcript":
+            transcript = String((event["text"] as? String ?? "").prefix(4000))
+            onTurnSaved()
           case "reply.delta":
             if !ignoreReply { reply = String((reply + (event["text"] as? String ?? "")).prefix(4000)) }
           case "reply.done":
@@ -317,7 +344,9 @@ final class VoiceSession: ObservableObject {
               replyStarted = false
               replyFinished = true
               finishReplyIfDrained()
+              onTurnSaved()
             }
+          case "confirmation.readback": notice = event["text"] as? String
           case "barged":
             awaitingBarge = false
             ignoreReply = recording
@@ -396,10 +425,16 @@ final class VoiceSession: ObservableObject {
     connectionTask = nil; receiver = nil; sender = nil
     let ws = socket
     let session = transport
-    Task {
-      if sendControl, let ws, let message = try? VoiceControl(type: "stop").message() {
-        try? await ws.send(message)
+    if sendControl, let ws, let message = try? VoiceControl(type: "stop").message() {
+      // A normal idle disconnect may send stop. It must not keep a socket
+      // alive indefinitely if the network stalls.
+      Task { try? await ws.send(message) }
+      Task {
+        try? await Task.sleep(for: .milliseconds(250))
+        ws.cancel(with: .normalClosure, reason: nil)
+        session?.invalidateAndCancel()
       }
+    } else {
       ws?.cancel(with: .normalClosure, reason: nil)
       session?.invalidateAndCancel()
     }

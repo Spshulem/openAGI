@@ -5,7 +5,7 @@
 // token or a G2 token. No URL tokens and no provider key from the client.
 //
 // Frames: binary = PCM16 mono at the declared rate (G2 16k, resampled here
-// to 24k); text = JSON control: start {gesture, mode?, focus?}, commit, cancel,
+// to 24k); text = JSON control: start {gesture, mode?, focus?, resumeThread?}, commit, cancel,
 // barge {playedMs?}, playback {itemId, playedMs}, context {focus}, mode {handsFree}, stop.
 // The owner principal is minted only on start with a real gesture (hotkey,
 // mic button, tap); a wake word never opens a session. One session per
@@ -161,7 +161,10 @@ export function attachVoiceRelay({ nodeRegistry, getAuthToken = () => null, crea
       clearTimeout(startTimer);
       try {
         const principal = ownerPrincipal("voice", device.nodeId);
-        const created = await createSession({ device, principal, handsFree: wantsHandsFree, focus: control.focus ?? null, output: device.output, gesture: control.gesture }, io);
+        const created = await createSession({
+          device, principal, handsFree: wantsHandsFree, focus: control.focus ?? null, output: device.output, gesture: control.gesture,
+          resumeThread: device.kind === "owner" && control.resumeThread === true
+        }, io);
         if (done) { created?.close?.("client left"); return; }
         session = created;
         const frames = queued;

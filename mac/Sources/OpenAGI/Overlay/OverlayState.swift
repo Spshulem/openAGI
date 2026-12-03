@@ -43,7 +43,7 @@ final class OverlayState: ObservableObject {
   }
 
   func beginVoice(_ source: VoicePTT.Source) {
-    guard isEnabled() else { return }
+    guard isEnabled(), !SupervisorOnCall.shared.enabled else { return }
     guard !isLoading, !isDetached else {
       error = "Wait for the current question to finish before starting voice."
       return

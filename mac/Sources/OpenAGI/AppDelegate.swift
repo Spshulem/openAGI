@@ -36,8 +36,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       ReplayController.shared.start()
       OverlayController.shared.startIfEnabled()
       HotkeyManager.shared.onHotkey = { OverlayController.shared.toggle() }
-      HotkeyManager.shared.onVoicePressed = { OverlayState.shared.beginVoice(.hotkey) }
-      HotkeyManager.shared.onVoiceReleased = { VoiceSession.shared.release(.hotkey) }
+      SupervisorOnCall.shared.observeSession()
+      HotkeyManager.shared.onVoicePressed = {
+        if SupervisorOnCall.shared.enabled { SupervisorOnCall.shared.press(.hotkey) }
+        else { OverlayState.shared.beginVoice(.hotkey) }
+      }
+      HotkeyManager.shared.onVoiceReleased = {
+        if SupervisorOnCall.shared.enabled { SupervisorOnCall.shared.release(.hotkey) }
+        else { VoiceSession.shared.release(.hotkey) }
+      }
       HotkeyManager.shared.register()
 
       // Support and automated verification need a deterministic way to open
@@ -109,7 +116,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       // extend process lifetime, and the local daemon has already been stopped.
       OverlayController.shared.persistPosition()
       HotkeyManager.shared.unregister()
-      VoiceSession.shared.stop()
+      SupervisorOnCall.shared.end()
+      VoiceSession.shared.stop(sendControl: false)
     }
   }
 
@@ -144,6 +152,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     // Outreach notifications carry an "outreachId" and (for buttons) route to
     // the remote main. Handle them first; only fall through to the legacy
     // path-deeplink behavior for non-outreach notifications.
+    if let id = response.notification.request.content.userInfo[SupervisorOnCall.notificationKey] as? String {
+      Task { @MainActor in
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+          await SupervisorOnCall.shared.openDecision(id)
+        }
+        completionHandler()
+      }
+      return
+    }
     if NotificationPresenter.isOutreachResponse(response) {
       Task { @MainActor in
         _ = NotificationPresenter.shared.handleAction(response)
