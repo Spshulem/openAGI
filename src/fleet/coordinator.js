@@ -24,6 +24,8 @@ import {
 import { chooseRoute } from "./policy.js";
 import { readThreadConversation } from "./conversation.js";
 import { normalizePaseoImages, readHostModelUsageCounts, resolveDefaultPaseoModeId, selectBestPaseoModel, titlesMatchForFailover } from "./paseo-delivery.js";
+import { enforceCreatedPaseoSessionSettings } from "./paseo-settings.js";
+import { ownerStandingRules } from "../owner-guidance.js";
 import { collectArchiveThreads } from "./search.js";
 import { hostApi, isLocalPaseoUrl, paseoThread, withPaseo } from "./sources/paseo.js";
 
@@ -118,7 +120,37 @@ function scoreWorkspaceTarget({ cwd, migrated, worktree, status, updatedAt }) {
 }
 
 function isThreadArchived(thread) {
-  return Boolean(thread?.archived || thread?.state === "archived");
+  return Boolean(
+    thread?.archived
+    || thread?.archivedAt
+    || thread?.state === "archived"
+    || thread?.agentStatus === "archived"
+    || thread?.excluded === "archived"
+  );
+}
+
+export function evaluateSessionRoutability(thread, supervisor = null) {
+  if (!thread || !thread.key) {
+    return { state: "archived", archived: true, blockedOnPermission: false, wakeable: false };
+  }
+  const effectiveSelfConfig = supervisor?.config
+    ? { ...supervisor.config, selfSessionIds: [...(supervisor.config.selfSessionIds ?? []), ...(supervisor?.store?.selfSessions?.() ?? [])] }
+    : null;
+  if (thread.excluded === "self" || thread.excluded === "paseo-migrated" || (effectiveSelfConfig && isSelfThread(thread, effectiveSelfConfig))) {
+    return { state: "archived", archived: true, blockedOnPermission: false, wakeable: false };
+  }
+  const archived = isThreadArchived(thread);
+  const state = archived ? "archived" : normalizeSessionState(thread);
+  const blockedOnPermission = Boolean(
+    thread.meta?.pendingPermission || thread.meta?.pendingCard || thread.meta?.blockedOnOwner || thread.meta?.prompt
+  );
+  const wakeable = state !== "archived"
+    && thread.wakeable !== false
+    && (thread.kind === "paseo"
+      ? true
+      : !codexExecBarred(thread)
+        && Boolean(chooseRoute(thread, "propose", supervisor?.lastDelivery ?? { mode: "cli", ready: null })));
+  return { state, archived, blockedOnPermission, wakeable };
 }
 
 function normalizeSessionState(thread) {
@@ -567,11 +599,19 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
       count: 0,
       activeCount: 0,
       preferredCwd: ws.cwd,
-      bestScore: wsScore
+      preferredPaseoCwd: ws.cwd,
+      isPaseo: true,
+      bestScore: wsScore,
+      bestPaseoScore: wsScore
     };
+    hostBucket.isPaseo = true;
     if (wsScore > (hostBucket.bestScore ?? -Infinity)) {
       hostBucket.bestScore = wsScore;
       hostBucket.preferredCwd = ws.cwd;
+    }
+    if (wsScore > (hostBucket.bestPaseoScore ?? -Infinity)) {
+      hostBucket.bestPaseoScore = wsScore;
+      hostBucket.preferredPaseoCwd = ws.cwd;
     }
     group.hostsMap.set(ws.serverId, hostBucket);
   }
@@ -626,7 +666,18 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
       group.candidates.push({ serverId, hostLabel, cwd, score: candidateScore });
     }
 
-    const hostEntry = group.hostsMap.get(serverId) ?? { serverId, label: hostLabel, count: 0, activeCount: 0, preferredCwd: cwd ?? null, bestScore: -Infinity };
+    const hostEntry = group.hostsMap.get(serverId) ?? {
+      serverId,
+      label: hostLabel,
+      count: 0,
+      activeCount: 0,
+      preferredCwd: cwd ?? null,
+      preferredPaseoCwd: thread.kind === "paseo" ? (cwd ?? null) : null,
+      isPaseo: thread.kind === "paseo",
+      bestScore: -Infinity,
+      bestPaseoScore: -Infinity
+    };
+    if (thread.kind === "paseo") hostEntry.isPaseo = true;
     hostEntry.count += 1;
     if (sessionState === "running" || sessionState === "waiting" || sessionState === "idle") {
       hostEntry.activeCount = (hostEntry.activeCount ?? 0) + 1;
@@ -636,6 +687,10 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
       if (sc > (hostEntry.bestScore ?? -Infinity)) {
         hostEntry.bestScore = sc;
         hostEntry.preferredCwd = cwd;
+      }
+      if (thread.kind === "paseo" && sc > (hostEntry.bestPaseoScore ?? -Infinity)) {
+        hostEntry.bestPaseoScore = sc;
+        hostEntry.preferredPaseoCwd = cwd;
       }
     }
     group.hostsMap.set(serverId, hostEntry);
@@ -654,14 +709,7 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
       }
     }
 
-    const blockedOnPermission = Boolean(
-      thread.meta?.pendingPermission || thread.meta?.pendingCard || thread.meta?.blockedOnOwner || thread.meta?.prompt
-    );
-    const hasRoute = thread.kind === "paseo"
-      ? sessionState !== "archived"
-      : sessionState !== "archived"
-        && !codexExecBarred(thread)
-        && Boolean(chooseRoute(thread, "propose", supervisor?.lastDelivery ?? { mode: "cli", ready: null }));
+    const { blockedOnPermission, wakeable: hasRoute } = evaluateSessionRoutability(thread, supervisor);
 
     group.sessions.push({
       key: thread.key,
@@ -747,7 +795,7 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
       defaultTarget: bestTarget
         ? { serverId: bestTarget.serverId, hostLabel: bestTarget.hostLabel, cwd: bestTarget.cwd }
         : null,
-      hosts: [...group.hostsMap.values()].map(({ bestScore: _b, ...h }) => h),
+      hosts: [...group.hostsMap.values()].map(({ bestScore: _b, bestPaseoScore: _bp, ...h }) => h),
       referencedPrs: [...group.prSessions.keys()].slice(0, 12),
       overlaps,
       recentChats: group.sessions.slice(0, perWorkspaceSessions),
@@ -1269,10 +1317,53 @@ function tokenizeMatchQuery(value) {
     .filter(Boolean);
 }
 
+const COMPLEX_EFFORT_PROMPT_RE = /\b(?:architect(?:ure|ural)?|root[- ]?cause|security\s+audit|audit|migrat(?:e|ion)|multi[- ]?pr|refactor|investigat(?:e|ion)|reliability\s+incident|deep\s+dive|spec\b|system\s+design|race\s+condition|deadlock)\b/i;
+
+const NEGATED_RULE_CLAUSE_RE = /\b(?:never|don['’]?t|do\s+not|not|no|avoid|stop|forbid|prohibit|disable|ban|without|instead\s+of|rather\s+than)\b/i;
+
+function extractOwnerRuleEffort(ownerRules = []) {
+  for (const rule of Array.isArray(ownerRules) ? ownerRules : []) {
+    const text = String(typeof rule === "string" ? rule : (rule?.content ?? "")).trim();
+    if (!text) continue;
+    const clauses = text.split(/[.!?;\n,]+/).map((c) => c.trim()).filter(Boolean);
+    for (const clause of clauses) {
+      if (NEGATED_RULE_CLAUSE_RE.test(clause)) continue;
+      if (/\b(?:extra[- ]?high|xhigh)\b[^.!?\n]{0,40}\b(?:effort|thinking|reasoning|default)\b|\b(?:effort|thinking|reasoning)\b[^.!?\n]{0,40}\b(?:extra[- ]?high|xhigh)\b/i.test(clause)) {
+        return "xhigh";
+      }
+      if (/\b(?:max(?:imum)?)\b[^.!?\n]{0,40}\b(?:effort|thinking|reasoning)\b|\b(?:effort|thinking|reasoning)\b[^.!?\n]{0,40}\b(?:max(?:imum)?)\b/i.test(clause)) {
+        return "max";
+      }
+      if (/\b(?:high)\b[^.!?\n]{0,40}\b(?:effort|thinking|reasoning|default)\b|\b(?:effort|thinking|reasoning)\b[^.!?\n]{0,40}\b(?:high)\b/i.test(clause)) {
+        return "high";
+      }
+    }
+  }
+  return null;
+}
+
+export function resolveEffectiveSessionEffort({
+  effort = null,
+  prompt = "",
+  preferences = null,
+  ownerRules = []
+} = {}) {
+  const explicit = normalizeEffortId(effort);
+  if (explicit) return explicit;
+  const fromRule = extractOwnerRuleEffort(ownerRules);
+  if (fromRule) return fromRule;
+  const prefEffort = normalizeEffortId(preferences?.defaultEffort) ?? "high";
+  if (prefEffort === "high" && COMPLEX_EFFORT_PROMPT_RE.test(String(prompt ?? ""))) {
+    return "xhigh";
+  }
+  return prefEffort;
+}
+
 function normalizeEffortId(raw) {
   const clean = String(raw ?? "").trim().toLowerCase();
   if (!clean) return null;
   if (clean === "med") return "medium";
+  if (clean === "extra high" || clean === "extra-high") return "xhigh";
   if (clean === "maximum") return "max";
   return clean;
 }
@@ -1284,7 +1375,8 @@ function matchThinkingOptionId(modelObj, effort) {
   if (opts.length === 0) return norm;
   const aliases = norm === "max" ? ["max", "xhigh", "high"]
     : norm === "xhigh" ? ["xhigh", "max", "high"]
-      : [norm];
+      : norm === "high" ? ["high", "xhigh", "max"]
+        : [norm];
   for (const candidate of aliases) {
     const exact = opts.find((o) => String(o?.id ?? "").toLowerCase() === candidate
       || String(o?.label ?? "").toLowerCase() === candidate);
@@ -1301,9 +1393,12 @@ export async function resolvePaseoAgentConfig(api, cwd, {
   provider = null,
   model = null,
   effort = null,
+  prompt = "",
   modeId = null,
-  preferences = null
+  preferences = null,
+  ownerRules = []
 } = {}) {
+  const effectiveEffort = resolveEffectiveSessionEffort({ effort, prompt, preferences, ownerRules });
   const rawProv = typeof provider === "string" ? provider.trim() : "";
   const rawModel = typeof model === "string" ? model.trim() : "";
   const KNOWN_PROVIDERS = new Set(["codex", "claude", "antigravity", "opencode", "gemini", "cursor"]);
@@ -1387,7 +1482,7 @@ export async function resolvePaseoAgentConfig(api, cwd, {
       }
 
       if (bestMatch) {
-        const thinkingOptionId = matchThinkingOptionId(bestMatch.model, effort);
+        const thinkingOptionId = matchThinkingOptionId(bestMatch.model, effectiveEffort);
         const resolvedModeId = resolveDefaultPaseoModeId(bestMatch.entry, {
           permissionMode: prefPermissionMode,
           explicitModeId: modeId
@@ -1413,7 +1508,7 @@ export async function resolvePaseoAgentConfig(api, cwd, {
     });
     if (picked?.provider && (modelQuery || pickedModel?.id)) {
       const chosenModelId = modelQuery || pickedModel.id;
-      const thinkingOptionId = matchThinkingOptionId(pickedModel, effort);
+      const thinkingOptionId = matchThinkingOptionId(pickedModel, effectiveEffort);
       const resolvedModeId = resolveDefaultPaseoModeId(picked, {
         permissionMode: prefPermissionMode,
         explicitModeId: modeId
@@ -1444,7 +1539,7 @@ export async function resolvePaseoAgentConfig(api, cwd, {
     || BUILTIN_DEFAULT_MODELS[fallbackFamily]
     || null;
   const fallbackSpec = defaultFallbackModel ? `${fallbackFamily}/${defaultFallbackModel}` : (rawProv || fallbackFamily);
-  const thinkingOptionId = normalizeEffortId(effort);
+  const thinkingOptionId = normalizeEffortId(effectiveEffort);
   const resolvedModeId = resolveDefaultPaseoModeId(
     { provider: fallbackFamily },
     { permissionMode: prefPermissionMode, explicitModeId: modeId }
@@ -1735,12 +1830,16 @@ export async function startPaseoSession(supervisor, {
     const directory = await client.hosts.list();
     const api = await hostApi(client, resolvedServerId, directory);
     const ownerPreferences = supervisor?.store?.preferences?.() ?? supervisor?.getState?.()?.preferences ?? null;
+    const ownerRules = ownerStandingRules(supervisor?.runtime?.memory ?? null);
+    const prefPermissionMode = String(ownerPreferences?.defaultPermissionMode ?? "bypass").toLowerCase();
     const agentConfig = await resolvePaseoAgentConfig(api, resolvedCwd, {
       provider,
       model,
       effort,
+      prompt: cleanPrompt,
       modeId,
-      preferences: ownerPreferences
+      preferences: ownerPreferences,
+      ownerRules
     });
     signal.throwIfAborted();
     const handle = await api.agents.create({
@@ -1752,6 +1851,13 @@ export async function startPaseoSession(supervisor, {
     const snap = typeof handle?.current === "function" ? handle.current() : null;
     const agentId = handle?.id ?? snap?.id;
     if (!agentId) throw new Error("Paseo host did not return a created agent ID.");
+    const settingsVerification = await enforceCreatedPaseoSessionSettings(
+      api,
+      handle,
+      agentId,
+      agentConfig,
+      { permissionMode: prefPermissionMode, explicitModeId: modeId }
+    );
     if (normalizedImages.length > 0 && typeof api?.agents?.ref === "function") {
       try {
         await api.agents.ref(agentId).send("Attached image(s) from the owner.", {
@@ -1763,19 +1869,30 @@ export async function startPaseoSession(supervisor, {
     }
     const providerSpec = agentConfig.provider;
     const modelSpec = agentConfig.model ?? providerSpec.split("/")[1] ?? null;
-    const agentRecord = snap ?? {
+    const agentRecord = (typeof handle?.current === "function" ? handle.current() : null) ?? snap ?? {
       id: agentId,
       status: "running",
       cwd: resolvedCwd,
       title: cleanTitle ?? `${workspaceLabel || path.basename(resolvedCwd)} coordinator`,
       provider: providerSpec.split("/")[0],
       model: modelSpec,
+      ...(settingsVerification.effectiveThinkingOptionId || agentConfig.thinkingOptionId
+        ? { thinkingOptionId: settingsVerification.effectiveThinkingOptionId ?? agentConfig.thinkingOptionId }
+        : {}),
       updatedAt: new Date().toISOString()
     };
     const thread = paseoThread(agentRecord, resolvedServerId, [
       { item: { type: "user_message", text: cleanPrompt }, timestamp: new Date().toISOString() }
     ], true);
-    return { thread, agentId, providerSpec, modelSpec, effortSpec: agentConfig.thinkingOptionId ?? null };
+    return {
+      thread,
+      agentId,
+      providerSpec,
+      modelSpec,
+      effortSpec: settingsVerification.effectiveThinkingOptionId ?? agentConfig.thinkingOptionId ?? null,
+      modeIdSpec: settingsVerification.effectiveModeId ?? agentConfig.modeId ?? null,
+      settingsVerification
+    };
   }, factory);
 
   mergeDiscoveredIntoKnown(supervisor, created.thread);
@@ -1802,6 +1919,8 @@ export async function startPaseoSession(supervisor, {
     provider: created.providerSpec,
     model: created.modelSpec,
     effort: created.effortSpec,
+    ...(created.modeIdSpec ? { modeId: created.modeIdSpec } : {}),
+    ...(created.settingsVerification ? { settingsVerification: created.settingsVerification } : {}),
     openChat: openChatFor(created.thread)
   };
 }

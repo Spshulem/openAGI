@@ -192,6 +192,7 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
         checkinFormat: state.preferences.checkinFormat ?? null,
         defaultProvider: state.preferences.defaultProvider ?? "claude",
         defaultPermissionMode: state.preferences.defaultPermissionMode ?? "bypass",
+        defaultEffort: state.preferences.defaultEffort ?? "high",
         defaultModels: state.preferences.defaultModels ?? { claude: "claude-opus-5-5", codex: "gpt-6.2-sol", antigravity: "gemini-4-carbon-high" },
         autoSlices: state.preferences.autoSlices ?? {}
       }
@@ -460,6 +461,7 @@ export function registerFleetTools(registry, supervisor) {
         checkinFormat: { type: ["string", "null"], maxLength: 600, description: "Owner's preferred format/instructions for proactive status updates (empty/null clears)." },
         defaultProvider: { type: "string", enum: ["claude", "codex", "antigravity", "auto"] },
         defaultPermissionMode: { type: "string", enum: ["bypass", "auto", "ask"], description: "Default permission mode for newly started Paseo sessions ('bypass' = bypassPermissions / full-access)" },
+        defaultEffort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max"], description: "Default reasoning effort for newly started Paseo sessions (defaults to 'high' so sessions never silently drop to 'medium')" },
         defaultModel: { type: "string", maxLength: 120, description: "Default model id (e.g. 'claude-opus-5-5', 'gpt-6.2-sol')" },
         choice: { type: "string", maxLength: 120 },
         vetoSlice: { type: "string", maxLength: 80 },
@@ -693,10 +695,22 @@ export function registerFleetTools(registry, supervisor) {
       additionalProperties: false
     },
     prepareApprovalArgs: (args) => fleetDispatchGoalTarget(supervisor, args),
+    confirmationRequired: (args) => args?.pinnedAction !== "blocked_waiting_session",
+    scrutinyConfirmationRequired: (args) => args?.pinnedAction !== "blocked_waiting_session",
     approvalTtlMs: CHAT_APPROVAL_TTL_MS,
     approvalDedupeKey: (args, context) => `fleet-goal:${digest([context?.sessionId ?? null, args.pinnedAction, args.targetKey ?? null, args.project ?? null, args.serverId ?? null, args.cwd ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.goal, args.attachRecentImages === true])}`,
     summarize: (args) => args.summaryLabel,
     handler: async (args, context) => {
+      if (args?.pinnedAction === "blocked_waiting_session") {
+        return {
+          ok: false,
+          status: "blocked_waiting_session",
+          project: args.project ?? null,
+          matchedSession: args.matchedSession ?? (args.targetKey ? { key: args.targetKey } : null),
+          message: args.blockedDetail
+            ?? "Existing session already owns this workstream and is waiting on permission. Resolve its prompt or pass mode='force_new' explicitly."
+        };
+      }
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
       const images = resolveFleetTurnImages(args, context);
       if (args.pinnedAction === "route_existing" && args.targetKey) {
@@ -906,6 +920,20 @@ async function fleetDispatchGoalTarget(supervisor, args = {}) {
   });
 
   const resolvedProject = preview?.project?.name ?? project ?? "workspace";
+  const blockedMatch = preview?.matchedSession ?? preview?.blockedSession ?? null;
+  if (!forceNew && preview?.status === "blocked_waiting_session" && blockedMatch?.key) {
+    return {
+      pinnedAction: "blocked_waiting_session",
+      targetKey: blockedMatch.key,
+      project: resolvedProject,
+      matchedSession: blockedMatch,
+      blockedDetail: preview.message || preview.detail
+        || `Existing session "${clip(blockedMatch.title || blockedMatch.key, 70)}" (${blockedMatch.key}) already owns this workstream and is waiting on permission.`,
+      goal,
+      summaryLabel: `Existing owner "${clip(blockedMatch.title || blockedMatch.key, 70)}" (${blockedMatch.key}) in ${resolvedProject} is waiting on permission; resolve it instead of creating a duplicate session.`
+    };
+  }
+
   if (!forceNew && preview?.status === "suggest_existing" && preview?.matchedSession?.key) {
     const ms = preview.matchedSession;
     return {
@@ -1333,6 +1361,10 @@ function fleetPreferenceTarget(args = {}) {
   if (typeof args?.defaultPermissionMode === "string" && args.defaultPermissionMode.trim()) {
     patch.defaultPermissionMode = args.defaultPermissionMode.trim();
     labels.push(`defaultPermissionMode=${patch.defaultPermissionMode}`);
+  }
+  if (typeof args?.defaultEffort === "string" && args.defaultEffort.trim()) {
+    patch.defaultEffort = args.defaultEffort.trim().toLowerCase();
+    labels.push(`defaultEffort=${patch.defaultEffort}`);
   }
   if (typeof args?.defaultModel === "string" && args.defaultModel.trim()) {
     patch.defaultModel = args.defaultModel.trim();

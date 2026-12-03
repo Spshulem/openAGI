@@ -258,3 +258,212 @@ export async function applyPaseoSessionSettings(config, { serverId, agentId, bod
 export function parsePaseoSettingsTarget(threadKey) {
   return parsePaseoThreadKey(threadKey);
 }
+
+const BYPASS_PERMISSION_IDS = ["bypassPermissions", "full-access", "full", "bypass", "danger-full-access"];
+const ASK_PERMISSION_IDS = ["default", "ask", "always-ask", "always_ask", "prompt"];
+const AUTO_PERMISSION_IDS = ["auto", "auto-review", "acceptEdits", "accept-edits", "workspace-write"];
+const PLAN_PERMISSION_IDS = ["plan", "read-only", "read_only", "readonly"];
+
+function permissionFamilyForModeId(modeId) {
+  const lower = String(modeId ?? "").trim().toLowerCase();
+  if (!lower) return null;
+  if (BYPASS_PERMISSION_IDS.some((id) => id.toLowerCase() === lower)) return "bypass";
+  if (ASK_PERMISSION_IDS.some((id) => id.toLowerCase() === lower)) return "ask";
+  if (AUTO_PERMISSION_IDS.some((id) => id.toLowerCase() === lower)) return "auto";
+  if (PLAN_PERMISSION_IDS.some((id) => id.toLowerCase() === lower)) return "plan";
+  return null;
+}
+
+function pickPermissionChoice(options = [], permissionMode = "bypass", explicitModeId = null) {
+  const list = Array.isArray(options) ? options : [];
+  if (!list.length) return null;
+  if (explicitModeId) {
+    const exact = list.find((o) => String(o.id).toLowerCase() === String(explicitModeId).toLowerCase());
+    if (exact) return exact;
+    const explicitFamily = permissionFamilyForModeId(explicitModeId);
+    if (!explicitFamily) return null;
+    const familyIds = explicitFamily === "ask"
+      ? ASK_PERMISSION_IDS
+      : explicitFamily === "auto"
+        ? AUTO_PERMISSION_IDS
+        : explicitFamily === "plan"
+          ? PLAN_PERMISSION_IDS
+          : BYPASS_PERMISSION_IDS;
+    for (const id of familyIds) {
+      const hit = list.find((o) => String(o.id).toLowerCase() === id.toLowerCase());
+      if (hit) return hit;
+    }
+    if (explicitFamily === "bypass") {
+      return list.find((o) => /bypass|full[- ]?access/i.test(`${o.id} ${o.label}`)) ?? null;
+    }
+    return null;
+  }
+  const preferred = permissionMode === "ask"
+    ? ASK_PERMISSION_IDS
+    : permissionMode === "auto"
+      ? AUTO_PERMISSION_IDS
+      : BYPASS_PERMISSION_IDS;
+  for (const id of preferred) {
+    const hit = list.find((o) => String(o.id).toLowerCase() === id.toLowerCase());
+    if (hit) return hit;
+  }
+  if (permissionMode === "bypass") {
+    return list.find((o) => /bypass|full[- ]?access/i.test(`${o.id} ${o.label}`)) ?? null;
+  }
+  return null;
+}
+
+// Post-create verification & enforcement for newly created Paseo sessions.
+// `api.agents.create` may accept `config.modeId` / `config.thinkingOptionId`
+// while the underlying provider host silently defaults to `medium` effort or
+// restrictive `controls`/`options`/`features` permissions. This verifies the
+// live snapshot immediately after create and applies any missing setting via
+// Paseo's per-session controls API. Never clears or approves pending requests.
+export async function enforceCreatedPaseoSessionSettings(
+  api,
+  handle,
+  agentId,
+  desiredConfig = {},
+  { permissionMode = "bypass", explicitModeId = null } = {}
+) {
+  const ref = api?.agents?.ref?.(agentId) ?? handle ?? null;
+  let snap = typeof handle?.current === "function" ? handle.current() : (typeof ref?.current === "function" ? ref.current() : null);
+  if ((!snap || (!snap.controls && !snap.features && !snap.modeId && !snap.thinkingOptionId && !snap.effectiveThinkingOptionId))
+    && typeof ref?.refresh === "function") {
+    try {
+      const refreshed = await ref.refresh();
+      snap = refreshed?.agent ?? (typeof ref.current === "function" ? ref.current() : snap);
+    } catch { /* best-effort readback */ }
+  }
+
+  const desiredEffort = clean(desiredConfig?.thinkingOptionId);
+  const explicitMode = clean(explicitModeId);
+  const desiredModeId = explicitMode ?? clean(desiredConfig?.modeId);
+  const applied = [];
+  const errors = [];
+
+  const currentEffort = clean(snap?.effectiveThinkingOptionId ?? snap?.thinkingOptionId);
+  const currentModeId = clean(snap?.modeId ?? snap?.currentModeId);
+  const permissionControl = snap ? findPermissionFeature(snap) : null;
+  // Only honor a modeId override for permission-control selection when the
+  // caller explicitly requested a mode; provider-inferred modes (e.g. Codex
+  // resolving "ask" -> "auto") must defer to the owner's `permissionMode`.
+  const desiredPermChoice = permissionControl
+    ? pickPermissionChoice(permissionControl.options, permissionMode, explicitMode)
+    : null;
+
+  const needsEffortPatch = Boolean(desiredEffort && (!currentEffort || currentEffort.toLowerCase() !== desiredEffort.toLowerCase()));
+  const needsPermControlPatch = Boolean(
+    permissionControl
+    && desiredPermChoice
+    && (!permissionControl.value || permissionControl.value.toLowerCase() !== desiredPermChoice.id.toLowerCase())
+  );
+  const needsModePatch = Boolean(
+    desiredModeId
+    && !desiredPermChoice
+    && (!currentModeId || currentModeId.toLowerCase() !== desiredModeId.toLowerCase())
+  );
+
+  if (needsEffortPatch || needsPermControlPatch || needsModePatch) {
+    const hasAtomicMutator = typeof (ref?.applyConfig ?? api?.agents?.applyConfig ?? api?.applyAgentConfig) === "function";
+    let permControlApplied = false;
+    if (hasAtomicMutator && (needsEffortPatch || needsPermControlPatch)) {
+      const patch = {
+        ...(needsEffortPatch ? { reasoningEffort: desiredEffort } : {}),
+        ...(needsPermControlPatch ? { permissions: desiredPermChoice.id } : {})
+      };
+      try {
+        await invokeMutation(api, ref, agentId, patch, permissionControl?.id ?? null);
+        if (needsEffortPatch) applied.push(`reasoningEffort=${desiredEffort}`);
+        if (needsPermControlPatch) {
+          applied.push(`permissions=${desiredPermChoice.id}`);
+          permControlApplied = true;
+        }
+      } catch (err) {
+        errors.push(clampText(String(err?.message ?? err), 160));
+      }
+    } else {
+      // Without an atomic applyConfig API, attempt supported effort and
+      // permission repairs independently so an unsupported effort mutator
+      // never blocks a supported permission correction (or vice versa).
+      if (needsEffortPatch) {
+        try {
+          await invokeMutation(api, ref, agentId, { reasoningEffort: desiredEffort }, permissionControl?.id ?? null);
+          applied.push(`reasoningEffort=${desiredEffort}`);
+        } catch (err) {
+          errors.push(clampText(String(err?.message ?? err), 160));
+        }
+      }
+      if (needsPermControlPatch) {
+        try {
+          await invokeMutation(api, ref, agentId, { permissions: desiredPermChoice.id }, permissionControl?.id ?? null);
+          applied.push(`permissions=${desiredPermChoice.id}`);
+          permControlApplied = true;
+        } catch (err) {
+          errors.push(clampText(String(err?.message ?? err), 160));
+        }
+      }
+    }
+    const shouldAttemptModePatch = Boolean(
+      desiredModeId
+      && !desiredPermChoice
+      && !permControlApplied
+      && (!currentModeId || currentModeId.toLowerCase() !== desiredModeId.toLowerCase())
+    );
+    if (shouldAttemptModePatch) {
+      const setMode = ref?.setMode ?? api?.agents?.setMode ?? api?.setAgentMode;
+      if (typeof setMode === "function") {
+        try {
+          if (ref?.setMode === setMode) await setMode.call(ref, desiredModeId);
+          else await setMode.call(api?.agents?.setMode === setMode ? api.agents : api, agentId, desiredModeId);
+          applied.push(`modeId=${desiredModeId}`);
+        } catch (err) {
+          errors.push(clampText(String(err?.message ?? err), 160));
+        }
+      }
+    }
+    if (applied.length > 0 && typeof ref?.refresh === "function") {
+      try {
+        const after = await ref.refresh();
+        snap = after?.agent ?? (typeof ref.current === "function" ? ref.current() : snap);
+      } catch { /* best-effort verify */ }
+    } else if (applied.length > 0 && typeof handle?.current === "function") {
+      try { snap = handle.current() ?? snap; } catch { /* ignore */ }
+    }
+  }
+
+  const finalEffort = clean(snap?.effectiveThinkingOptionId ?? snap?.thinkingOptionId);
+  const finalModeId = clean(snap?.modeId ?? snap?.currentModeId);
+  const finalPerm = snap ? findPermissionFeature(snap)?.value ?? null : null;
+  const mismatch = [];
+  if (desiredEffort) {
+    if (!finalEffort) {
+      mismatch.push(`effort requested ${desiredEffort}, readback unconfirmed`);
+    } else if (finalEffort.toLowerCase() !== desiredEffort.toLowerCase()) {
+      mismatch.push(`effort requested ${desiredEffort}, active ${finalEffort}`);
+    }
+  }
+  if (desiredPermChoice) {
+    if (!finalPerm) {
+      mismatch.push(`permissions requested ${desiredPermChoice.id}, readback unconfirmed`);
+    } else if (finalPerm.toLowerCase() !== desiredPermChoice.id.toLowerCase()) {
+      mismatch.push(`permissions requested ${desiredPermChoice.id}, active ${finalPerm}`);
+    }
+  } else if (desiredModeId) {
+    if (!finalModeId) {
+      mismatch.push(`mode requested ${desiredModeId}, readback unconfirmed`);
+    } else if (finalModeId.toLowerCase() !== desiredModeId.toLowerCase()) {
+      mismatch.push(`mode requested ${desiredModeId}, active ${finalModeId}`);
+    }
+  }
+
+  return {
+    verified: mismatch.length === 0 && errors.length === 0,
+    applied,
+    effectiveThinkingOptionId: finalEffort,
+    effectiveModeId: finalModeId,
+    effectivePermissions: finalPerm,
+    ...(mismatch.length ? { mismatch } : {}),
+    ...(errors.length ? { errors } : {})
+  };
+}

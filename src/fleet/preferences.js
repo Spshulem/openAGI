@@ -13,6 +13,7 @@ export const DEFAULT_NUDGE_MODES = Object.freeze(["none", "propose_only", "resum
 export const CADENCE_MODES = Object.freeze(["off", "quiet_until_ready", "balanced", "detailed"]);
 export const PASEO_PROVIDERS = Object.freeze(["claude", "codex", "antigravity", "auto"]);
 export const PASEO_PERMISSION_MODES = Object.freeze(["bypass", "auto", "ask"]);
+export const PASEO_EFFORT_LEVELS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
 export const DEFAULT_PASEO_MODELS = Object.freeze({
   claude: "claude-opus-5-5",
   codex: "gpt-6.2-sol",
@@ -213,6 +214,7 @@ export function defaultPreferences(env = process.env) {
     checkinFormat: null,
     defaultProvider: "claude",
     defaultPermissionMode: "bypass",
+    defaultEffort: "high",
     defaultModels: { ...DEFAULT_PASEO_MODELS },
     autoSlices: Object.fromEntries(Object.keys(SAFE_SLICES).map((key) => [key, "ask"])),
     streaks: {
@@ -259,6 +261,10 @@ export function normalizePreferences(raw) {
   const defaultPermissionMode = PASEO_PERMISSION_MODES.includes(raw.defaultPermissionMode)
     ? raw.defaultPermissionMode
     : base.defaultPermissionMode;
+  const rawEffort = typeof raw.defaultEffort === "string" ? raw.defaultEffort.trim().toLowerCase() : "";
+  const defaultEffort = PASEO_EFFORT_LEVELS.includes(rawEffort)
+    ? rawEffort
+    : base.defaultEffort;
   const defaultModels = { ...base.defaultModels };
   if (isObject(raw.defaultModels)) {
     for (const key of Object.keys(DEFAULT_PASEO_MODELS)) {
@@ -323,6 +329,7 @@ export function normalizePreferences(raw) {
     checkinFormat,
     defaultProvider,
     defaultPermissionMode,
+    defaultEffort,
     defaultModels,
     autoSlices,
     streaks,
@@ -624,6 +631,12 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
   }
   if (PASEO_PERMISSION_MODES.includes(patch.defaultPermissionMode)) {
     prefs.defaultPermissionMode = patch.defaultPermissionMode;
+  }
+  if (typeof patch.defaultEffort === "string") {
+    const cleanEffort = patch.defaultEffort.trim().toLowerCase();
+    if (PASEO_EFFORT_LEVELS.includes(cleanEffort)) {
+      prefs.defaultEffort = cleanEffort;
+    }
   }
   if (typeof patch.defaultModel === "string" && patch.defaultModel.trim()) {
     const m = clampText(patch.defaultModel.trim(), 120);
