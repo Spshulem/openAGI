@@ -13,6 +13,56 @@ import { buildProgressivePreferenceCards, isSuppressedByQuietCadence, normalizeP
 const SETTLED_PR = new Set(["MERGED", "CLOSED"]);
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+const ISSUE_PREFIX_RE = /\b(?:issue|issues|bug|ticket|epic|task|story|closes|fixes|resolves|ref)\s*$/i;
+
+// Extracts an explicit PR ref named in a question's title/body (e.g.
+// "owner/repo#10523", "repo #10523", or "PR #10523") so a stale merged branch
+// PR inherited from a shared checkout cannot hijack a card about a newer PR.
+// Ignores issue-qualified numbers (e.g. "Resolve issue #123") and checks
+// unambiguous PR references across title + body before any bare title fallback.
+export function extractExplicitQuestionPrRef(question, fallbackRepo = null) {
+  const title = String(question?.title ?? "");
+  const body = String(question?.body ?? "").slice(0, 600);
+  const repoSlug = typeof fallbackRepo === "string" && /^[^/\s]+\/[^/\s]+$/.test(fallbackRepo.trim())
+    ? fallbackRepo.trim()
+    : null;
+  const repoLeaf = repoSlug ? repoSlug.split("/").pop().toLowerCase() : null;
+
+  // Pass 1: Explicit repo-qualified or PR-qualified refs across title then body.
+  for (const text of [title, body]) {
+    if (!text) continue;
+    for (const full of text.matchAll(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d{1,7})\b/g)) {
+      const before = text.slice(Math.max(0, full.index - 24), full.index);
+      if (ISSUE_PREFIX_RE.test(before)) continue;
+      const candidate = `${full[1]}#${full[2]}`;
+      if (parsePrRef(candidate)) return candidate;
+    }
+    if (repoSlug) {
+      for (const named of text.matchAll(/\b(?:([A-Za-z0-9_.-]+)\s+|(?:pr|pull\s+request|pull)\s+)#(\d{1,7})\b/gi)) {
+        const prefix = (named[1] ?? "").toLowerCase();
+        if (!prefix || prefix === repoLeaf || prefix === "pr" || prefix === "pull") {
+          const before = text.slice(Math.max(0, named.index - 24), named.index);
+          if (prefix && ISSUE_PREFIX_RE.test(`${before}${prefix} `)) continue;
+          const candidate = `${repoSlug}#${named[2]}`;
+          if (parsePrRef(candidate)) return candidate;
+        }
+      }
+    }
+  }
+
+  // Pass 2: Bare `#NNNN` fallback in title only when NOT preceded by issue keywords.
+  if (repoSlug && title) {
+    for (const bare of title.matchAll(/(?:^|[\s(:])#(\d{1,7})\b/g)) {
+      const hashPos = bare.index + bare[0].indexOf("#");
+      const before = title.slice(Math.max(0, hashPos - 24), hashPos);
+      if (ISSUE_PREFIX_RE.test(before)) continue;
+      const candidate = `${repoSlug}#${bare[1]}`;
+      if (parsePrRef(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
 const OWNER_BLOCKER_RE = /\b(?:you|your|owner)\b[^.?!\n]{0,80}\b(?:decision|call|approv\w*|authori[sz]\w*|sign[ -]?off|credentials?|sign[ -]?in|log[ -]?in|choice|pick|go[ -]?ahead)\b|\b(?:explicit|owner|your)\s+(?:release\s+)?(?:authorization|approval|sign[ -]?off)\b/i;
 const NO_ACTION_COMPLETION_RE = /\b(?:nothing|no action|all done|completed successfully|finished successfully|done)\b[^.?!\n]{0,80}\b(?:needed|required|left|else|more)\b/i;
 
@@ -937,7 +987,23 @@ export function buildSupervisorCard(
   const row = primaryKey ? rowsByKey.get(primaryKey) ?? null : null;
   const thread = primaryKey ? threadsByKey.get(primaryKey) ?? null : null;
   const snap = question.contextSnapshot && typeof question.contextSnapshot === "object" ? question.contextSnapshot : null;
-  const candidatePrRef = question.prRef ?? row?.pr?.ref ?? snap?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
+  const rawCandidatePrRef = question.prRef ?? row?.pr?.ref ?? snap?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
+  const fallbackRepo = row?.repo ?? thread?.repo ?? snap?.repo ?? parsePrRef(rawCandidatePrRef)?.repo ?? null;
+  const explicitPrRef = extractExplicitQuestionPrRef(question, fallbackRepo);
+  const rawThreadPr = primaryKey ? prsByKey.get(primaryKey) : null;
+  const rawPrState = (rawCandidatePrRef ? prsByKey.get(rawCandidatePrRef)?.state : null)
+    ?? (row?.pr?.ref === rawCandidatePrRef ? row?.pr?.state : null)
+    ?? (snap?.pr?.ref === rawCandidatePrRef ? snap?.pr?.state : null)
+    ?? (rawThreadPr?.ref === rawCandidatePrRef ? rawThreadPr?.state : null)
+    ?? null;
+  const preferExplicitPr = Boolean(
+    explicitPrRef
+    && (
+      !rawCandidatePrRef
+      || (rawCandidatePrRef !== explicitPrRef && (SETTLED_PR.has(rawPrState) || !question.prRef || explicitPrRef === extractExplicitQuestionPrRef({ title: question.title }, fallbackRepo)))
+    )
+  );
+  const candidatePrRef = preferExplicitPr ? explicitPrRef : rawCandidatePrRef;
   const matchesPrRef = (candidate) => Boolean(candidate && (!candidatePrRef || !candidate.ref || candidate.ref === candidatePrRef));
   const threadKeyedPr = primaryKey ? prsByKey.get(primaryKey) : null;
   const livePr = (candidatePrRef ? prsByKey.get(candidatePrRef) : null) ?? (matchesPrRef(threadKeyedPr) ? threadKeyedPr : null) ?? null;
@@ -1230,9 +1296,29 @@ export function buildSupervisorCard(
   // as the recommendation.
   if (decisionView.recommendation.unknown && decisionView.decision.options.some((o) => o.adminBypass)) recommendation = null;
 
+  const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true || prefs.mergePolicy === "admin_when_owner_approves";
+  const mergeOrReviewerText = [question.title, question.body, ...(question.options ?? [])].filter(Boolean).join(" ");
+  const asksMergeOrReviewer = isMergeReadyQuestion(question, row, prRef, prMeta)
+    || Boolean(
+      prRef
+      && ["agent-ask", "agent-card", "ready"].includes(String(question.kind ?? ""))
+      && /\b(?:merge|reviewer|non[- ]?author|approv(?:e|ing)\s+(?:human\s+)?review|release|ship)\b/i.test(mergeOrReviewerText)
+    );
+  const adminMergeEligible = Boolean(
+    allowAdminMerge
+    && prRef
+    && parsedPr
+    && !hideSettledPr
+    && prMeta?.isDraft !== true
+    && !["FAILURE", "ERROR"].includes(String(ciState ?? "").toUpperCase())
+    && mergeState !== "DIRTY"
+    && asksMergeOrReviewer
+  );
+
   return {
     id: question.id,
     questionId: question.id,
+    adminMergeEligible,
     kind,
     kindLabel,
     rank,
@@ -1411,12 +1497,23 @@ export function buildAutonomySummary(actions = [], rawPrefs = null, openQuestion
   };
 }
 
+// The cards the deck's summaries are built from (buildSupervisorDeck): the
+// ones that wait on the owner, plus preference cards. Finished notices stay
+// in deck.cards for Context and archive, never in a summary.
+export function summaryCards(cards = []) {
+  return (Array.isArray(cards) ? cards : []).filter((card) => card && card.needsYou !== false);
+}
+
 export function buildCatchUpSummary(cards = [], activeSummary = null) {
   const actionable = cards.filter((c) => c.kind !== "preference");
-  const readyCount = actionable.filter((c) => c.kind === "merge_ready").length;
-  const decisionCount = actionable.length - readyCount;
+  // A merge card whose PR evidence is not live (freshness.js readyLive:
+  // false) is not counted as ready now.
+  const readyCount = actionable.filter((c) => c.kind === "merge_ready" && c.readyLive !== false).length;
+  const unverifiedCount = actionable.filter((c) => c.kind === "merge_ready" && c.readyLive === false).length;
+  const decisionCount = actionable.length - readyCount - unverifiedCount;
   const parts = [];
   if (readyCount > 0) parts.push(`${readyCount} PR${readyCount === 1 ? "" : "s"} ready to merge`);
+  if (unverifiedCount > 0) parts.push(`${unverifiedCount} PR${unverifiedCount === 1 ? "" : "s"} last seen ready, not rechecked`);
   if (decisionCount > 0) parts.push(`${decisionCount} decision${decisionCount === 1 ? "" : "s"} waiting on you`);
   if (parts.length > 0) {
     return `${parts.join(" and ")}.`;

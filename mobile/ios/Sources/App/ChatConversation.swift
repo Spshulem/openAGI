@@ -126,6 +126,9 @@ final class ChatConversation {
     private var recoveryTask: Task<Void, Never>?
     private var recoveryToken = UUID()
     private var lastPage: ConversationPage?
+    /// The last history read main answered, and since when it has not.
+    private(set) var lastSyncAt: Date?
+    private(set) var offlineSince: Date?
     // The reply whose `/message` stream is open now, and how to close it.
     private var openStream: (replyID: UUID, close: @Sendable () -> Void)?
     // The reply streaming now and its turn id (nil when main can't know it),
@@ -1042,8 +1045,11 @@ final class ChatConversation {
 
     // Detached replies to find again, or hub-queued work still waiting or
     // running (in case /events is down): keep checking while active.
+    // Also while history can't be read (so "retrying" is true) and while
+    // main runs a turn here (so the status line follows it if /events drops).
     private var needsPolling: Bool {
         messages.contains(where: { $0.isDetached || ChatTurnRecovery.checksReceipt($0) }) || (hubQueueAvailable && (!queue.isEmpty || hubRunning != nil || !removeAfterUpload.isEmpty))
+            || offlineSince != nil || !(lastPage?.inFlight ?? []).isEmpty
     }
 
     private func startRecoveryIfNeeded() {
@@ -1108,6 +1114,8 @@ final class ChatConversation {
             guard sequence > refreshApplied, !forgotten else { return }
             refreshApplied = sequence
             historyStatus = .synced
+            lastSyncAt = Date()
+            offlineSince = nil
             let pageIDs = Set(page.messages.map(\.id))
             let overlaps = messages.contains { message in
                 message.serverID.map(pageIDs.contains) ?? false
@@ -1152,8 +1160,41 @@ final class ChatConversation {
             guard sequence > refreshApplied, !forgotten else { return }
             refreshApplied = sequence
             historyStatus = .offline
+            offlineSince = offlineSince ?? Date()
+            // Keep trying (with backoff) until main answers again.
+            startRecoveryIfNeeded()
         }
     }
+
+    // MARK: - Per-turn status (shared with the Mac: SupervisorTurnStatus)
+
+    /// The turns main is running or holding here, from the newest page.
+    var hubTurns: [HubTurnProgress] {
+        (lastPage?.inFlight ?? []).map {
+            HubTurnProgress(requestId: $0.requestId, stage: $0.stage ?? "model", queuedAt: $0.startedAt,
+                            runningSince: $0.runningSince, updatedAt: $0.updatedAt, tool: $0.tool)
+        }
+    }
+
+    /// Where the current turn stands, for the line above the composer. A
+    /// reply streaming here has its own working line under it, so this is
+    /// for everything else: a queued follow-up running on main, a turn from
+    /// another device, a reply whose stream dropped, main out of reach.
+    func turnStatus(now: Date = Date()) -> SupervisorTurnStatus {
+        let local: LocalTurnPhase
+        if let detached = messages.last(where: { $0.isDetached && $0.requestID != nil }) {
+            local = .streamLost(requestId: detached.requestID, at: lastSyncAt ?? now)
+        } else if isSending {
+            local = .submitting
+        } else {
+            local = .idle
+        }
+        let link: HubLink = offlineSince.map { .unreachable(since: $0, lastSync: lastSyncAt) } ?? .reachable(lastSync: lastSyncAt)
+        return SupervisorTurnStatus.make(local: local, hubTurns: hubTurns, link: link, now: now)
+    }
+
+    /// True while a reply streams into a bubble here (its own working line shows).
+    var isStreamingHere: Bool { messages.contains(where: \.isStreaming) && !messages.contains(where: \.isDetached) }
 
     func loadOlder() async {
         guard !forgotten, !isLoadingOlder, let cursor = nextBefore else { return }

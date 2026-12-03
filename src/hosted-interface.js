@@ -382,7 +382,15 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   const sseClients = new Set();
   // Turns a paired phone named with its own request id, while they run: a
   // repeat of the id attaches here instead of running the turn again.
-  const liveTurns = new LiveTurns();
+  // A running turn's stage or tool changed: devices showing that
+  // conversation reload its status (inFlight), so "working · using X" is
+  // live even when this device is not the one streaming the reply.
+  const liveTurns = new LiveTurns({
+    onChange: (sessionId) => {
+      const thread = sharedThreadForSession(sessionId);
+      if (thread) events.emit("conversation.updated", { thread, conversationId: sharedConversationForSession(sessionId) ?? "main", turns: true });
+    }
+  });
   // How long an interrupt waits for the turn to stop before answering
   // "stopping" (it is waiting on a running tool). Tests shorten it.
   const interruptSettleMs = Number.isFinite(options.interruptSettleMs) ? options.interruptSettleMs : 4_000;
@@ -1325,6 +1333,39 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             const parsedLimit = Number.parseFloat(String(body.OPENAGI_DAILY_USD_LIMIT));
             if (Number.isFinite(parsedLimit) && parsedLimit >= 0.5 && parsedLimit <= 10000) {
               runtime.budget.setDailyLimit(parsedLimit);
+            }
+          }
+          // Apply wizard Supervisor autonomy choices to persisted fleet mode
+          // and preferences immediately (not just the env default, which stored
+          // preferences override on existing installations).
+          const rawFleetMode = body.OPENAGI_FLEET_MODE !== undefined
+            ? String(body.OPENAGI_FLEET_MODE).trim().toLowerCase()
+            : "";
+          const wizardFleetMode = ["observe", "propose", "auto"].includes(rawFleetMode) ? rawFleetMode : null;
+          let wizardAutoApprove = null;
+          if (body.OPENAGI_SUPERVISOR_AUTO_APPROVE !== undefined) {
+            const rawAuto = String(body.OPENAGI_SUPERVISOR_AUTO_APPROVE).trim().toLowerCase();
+            if (["true", "1", "yes", "on"].includes(rawAuto)) wizardAutoApprove = true;
+            else if (["false", "0", "no", "off"].includes(rawAuto)) wizardAutoApprove = false;
+          }
+          if (wizardFleetMode || wizardAutoApprove !== null) {
+            if (runtime.fleetSupervisor) {
+              if (wizardFleetMode && typeof runtime.fleetSupervisor.setMode === "function") {
+                await Promise.resolve(runtime.fleetSupervisor.setMode(wizardFleetMode, { syncAutoApprove: wizardAutoApprove === null }));
+              }
+              if (wizardAutoApprove !== null && typeof runtime.fleetSupervisor.updatePreferences === "function") {
+                await Promise.resolve(runtime.fleetSupervisor.updatePreferences({ autoApprove: wizardAutoApprove }));
+              }
+            } else if (dataDir) {
+              const [{ FleetStore }, { applyPreferencePatch }] = await Promise.all([
+                import("./fleet/store.js"),
+                import("./fleet/preferences.js")
+              ]);
+              const fleetStore = new FleetStore({ dir: path.join(dataDir, "fleet") });
+              if (wizardFleetMode) fleetStore.setMode(wizardFleetMode);
+              if (wizardAutoApprove !== null) {
+                fleetStore.savePreferences(applyPreferencePatch(fleetStore.preferences(), { autoApprove: wizardAutoApprove }));
+              }
             }
           }
           const { createModelProvider } = await import("./model-provider.js");

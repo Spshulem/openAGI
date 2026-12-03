@@ -1119,6 +1119,8 @@ test("treats transcripts as untrusted, blocks disallowed nudge permissions, and 
     assert.equal(pass.decisions.shortlistedCount, 1);
     assert.equal(pass.decisions.used, true);
     assert.equal(decisionCalls, 1);
+    // The shortlist's Decisions request is Supervisor model spend.
+    assert.equal(ctx.supervisor.usage.summary().today.models["decisions:active-work"]?.calls, decisionCalls);
     assert.ok(pass.promptsEmitted <= 2);
 
     // The second ambiguous item was deferred by maxDecisionItems: 1. The

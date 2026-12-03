@@ -396,10 +396,12 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         let activeWork = null;
         let outcomesComplete = true;
         const seen = catchUpCursor.read();
-        const outcomesReadAt = Date.now();
+        // The supervisor's own clock (tests pin it), else the wall clock.
+        const clock = () => (typeof supervisor.now === "function" ? supervisor.now() : Date.now());
+        const outcomesReadAt = clock();
         if (typeof supervisor.getActiveWork === "function") {
           try {
-            const { verifiedSince, verifiedAfterId } = catchUpOutcomesFrom(seen);
+            const { verifiedSince, verifiedAfterId } = catchUpOutcomesFrom(seen, outcomesReadAt);
             const items = (await supervisor.getActiveWork({
               limit: CATCH_UP_OUTCOME_WINDOW, includeDone: true, verifiedOnly: true, verifiedSince,
               ...(verifiedAfterId ? { verifiedAfterId } : {})
@@ -416,10 +418,10 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         let actions = null;
         let actionsComplete = true;
         let actionsUnavailable = false;
-        const actionsReadAt = Date.now();
+        const actionsReadAt = clock();
         if (typeof supervisor.catchUpActions === "function") {
           try {
-            const read = await supervisor.catchUpActions({ after: catchUpActionsFrom(seen), limit: CATCH_UP_ACTION_WINDOW });
+            const read = await supervisor.catchUpActions({ after: catchUpActionsFrom(seen, actionsReadAt), limit: CATCH_UP_ACTION_WINDOW });
             if (Array.isArray(read?.actions)) {
               actions = read.actions;
               actionsComplete = read.full !== true;
@@ -429,7 +431,7 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
           } catch { actionsUnavailable = true; }
         }
         return ok(buildCatchUp({
-          state: supervisor.getState(), activeWork, outcomesComplete, outcomesReadAt, seen,
+          state: supervisor.getState(), activeWork, outcomesComplete, outcomesReadAt, seen, now: clock(),
           ...(actions ? { actions, actionsComplete, actionsReadAt } : {}),
           ...(actionsUnavailable ? { actionsUnavailable: true } : {})
         }));
@@ -999,8 +1001,9 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         const body = await readObject(readBody);
         const mode = typeof body?.mode === "string" ? body.mode : "";
         if (!MODES.includes(mode)) return fail(400, "Mode must be one of: " + MODES.join(", ") + ".");
+        const syncAutoApprove = body?.syncAutoApprove !== false;
         try {
-          const applied = await supervisor.setMode(mode);
+          const applied = await supervisor.setMode(mode, { syncAutoApprove });
           if (applied !== mode || state().mode !== mode) return fail(503, "The fleet computer did not confirm the requested mode. Refresh and retry.", { state: state() });
         } catch {
           return fail(503, "Supervisor mode could not be confirmed and saved on the fleet computer. Check its connection and available disk space, then retry.", { state: state() });

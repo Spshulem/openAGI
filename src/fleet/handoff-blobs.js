@@ -272,8 +272,13 @@ export function longTextPointer(text, id) {
 
 export function longTextArtifact(store, text) {
   const bytes = Buffer.from(text, "utf8");
-  const blob = store.putBytes(bytes, { name: longTextFileName(bytes), mimeType: "text/markdown" });
-  return { message: longTextPointer(text, blob.id), file: { id: blob.id, name: blob.name } };
+  const name = longTextFileName(bytes);
+  const blob = store.putBytes(bytes, { name, mimeType: "text/markdown" });
+  // Always the name derived from these bytes: if the same text was stored
+  // before as a file the owner picked (brief.txt), the reused blob keeps that
+  // first name, and the reference would then count as a picked file when the
+  // handoff is prepared again (a resume), over the file limit.
+  return { message: longTextPointer(text, blob.id), file: { id: blob.id, name } };
 }
 
 // Upload bytes to a fleet computer chunk by chunk through `putChunk` (a

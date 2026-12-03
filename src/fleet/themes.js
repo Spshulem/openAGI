@@ -1144,7 +1144,8 @@ export async function dispatchManagerGoal(
 
   const decisionsCfg = supervisor?.config?.decisions ?? {};
   let usedDecisionsModel = false;
-  if (normalizedMode !== "force_new" && preRanked.length > 0 && decisionsCfg.enabled && decisionsCfg.apiKey) {
+  // OpenAGI's model budget is spent: lexical matching only (as with Decisions off).
+  if (normalizedMode !== "force_new" && preRanked.length > 0 && decisionsCfg.enabled && decisionsCfg.apiKey && !supervisor?.modelBudgetPause?.()) {
     const matcherCandidates = preRanked.slice(0, 6).map((e) => ({
       key: e.session.key,
       title: e.session.title,
@@ -1161,7 +1162,9 @@ export async function dispatchManagerGoal(
       url: decisionsCfg.url || DEFAULT_DECISIONS_URL,
       model: decisionsCfg.model || DEFAULT_DECISIONS_MODEL,
       timeoutMs: decisionsCfg.timeoutMs || DEFAULT_DECISIONS_TIMEOUT_MS,
-      fetchImpl: decisionsFetch ?? supervisor?.deps?.decisionsFetch ?? globalThis.fetch
+      fetchImpl: decisionsFetch ?? supervisor?.deps?.decisionsFetch ?? globalThis.fetch,
+      // The Supervisor's usage meter (usage-meter.js), when there is one.
+      meter: typeof supervisor?.usage?.model === "function" ? (record) => supervisor.usage.model("decisions:goal-match", record) : null
     });
     if (decisionRes.ok) {
       usedDecisionsModel = true;
