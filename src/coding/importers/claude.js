@@ -4,6 +4,7 @@
 //   $CLAUDE_CONFIG_DIR/sessions/<pid>.json (live peer PID status only)
 // STRICT DENYLIST: never opens <pid>.<hash>.key, .credentials.json, or any secret file.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -134,6 +135,7 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, expe
     const nextPos = isTrailingFragment ? buf.length : nlIdx + 1;
     const curOffset = safeOffset + pos;
     const line = buf.subarray(pos, lineEnd).toString("utf8");
+    const lineHash = crypto.createHash("sha256").update(line).digest("hex").slice(0, 12);
     lineIdx += 1;
     if (!line.trim()) {
       committedByteOffset = safeOffset + nextPos;
@@ -197,7 +199,7 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, expe
       text: red.text || (cleanTools.length ? `Tool: ${cleanTools.map((t) => t.name).join(", ")}` : ""),
       ...(cleanTools.length ? { toolCalls: cleanTools } : {}),
       executedBy: "linked:claude-cli",
-      sourceEventKey: `claude:${sessionId}:${obj.uuid ?? curOffset}`,
+      sourceEventKey: `claude:${sessionId}:${obj.uuid ?? `${curOffset}:${lineHash}`}`,
       ts
     });
   }

@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { createCanonicalId, normalizeProjectSlug, provenanceKey } from "../store.js";
 import { scanPaseoSource } from "./paseo.js";
-import { classifyCodexExecutability, discoverCodexWriterLocksSync, isBinaryOnPath, parseCodexRolloutChunk, scanCodexSource } from "./codex.js";
+import { classifyCodexExecutability, codexSessionExistsSync, discoverCodexWriterLocksSync, isBinaryOnPath, parseCodexRolloutChunk, scanCodexSource } from "./codex.js";
 import { classifyClaudeExecutability, claudeSessionExistsSync, parseClaudeTranscriptChunk, readLiveClaudePeers, scanClaudeSource } from "./claude.js";
 
 const SUPPORTED_SOURCES = Object.freeze(["paseo", "codex", "claude"]);
@@ -590,11 +590,11 @@ export function verifyChatResumable({
   }
   if (runner === "codex") {
     const extId = chat.executionBinding?.externalRef;
+    const prov = (chat.provenance ?? []).find((p) => p.sourceKind === "codex" && p.sourcePath);
     let originator = chat.metadata?.originator ?? null;
     let source = chat.metadata?.source ?? null;
     const threadSource = chat.metadata?.threadSource ?? null;
     if (!originator && !source && !threadSource) {
-      const prov = (chat.provenance ?? []).find((p) => p.sourceKind === "codex" && p.sourcePath);
       if (prov?.sourcePath && fs.existsSync(prov.sourcePath)) {
         try {
           const peek = parseCodexRolloutChunk(prov.sourcePath, { startByteOffset: 0, sessionId: extId ?? chatId });
@@ -603,9 +603,11 @@ export function verifyChatResumable({
         } catch { /* fail closed */ }
       }
     }
+    const resolvedCodexHome = codexHome ?? (process.env.CODEX_HOME || path.join(os.homedir(), ".codex"));
     const effectiveLocks = writerLocks !== undefined
       ? writerLocks
-      : discoverCodexWriterLocksSync(codexHome ?? (process.env.CODEX_HOME || path.join(os.homedir(), ".codex")), extId ? [extId] : null);
+      : discoverCodexWriterLocksSync(resolvedCodexHome, extId ? [extId] : null);
+    const sessionExists = codexSessionExistsSync(resolvedCodexHome, extId, prov?.sourcePath ?? null);
     const resolvedCodexBin = codexBinaryAvailable === undefined ? isBinaryOnPath("codex") : Boolean(codexBinaryAvailable);
     const res = classifyCodexExecutability({
       cwd,
@@ -614,6 +616,7 @@ export function verifyChatResumable({
       originator,
       source,
       threadSource,
+      sessionExists,
       codexBinaryAvailable: resolvedCodexBin,
       isDirectory
     });

@@ -9,7 +9,7 @@ import path from "node:path";
 import { createCanonicalId, provenanceKey } from "./store.js";
 import { candidateMatchesSelection, discoverLocalSources, previewImport } from "./importers/index.js";
 import { scanPaseoSource } from "./importers/paseo.js";
-import { classifyCodexExecutability, discoverCodexWriterLocksSync, isBinaryOnPath, scanCodexSource } from "./importers/codex.js";
+import { classifyCodexExecutability, codexSessionExistsSync, discoverCodexWriterLocksSync, isBinaryOnPath, scanCodexSource } from "./importers/codex.js";
 import { classifyClaudeExecutability, claudeSessionExistsSync, readLiveClaudePeers, scanClaudeSource } from "./importers/claude.js";
 import { redactCodingEvent, redactCodingText, stripSecretFields } from "./redact.js";
 
@@ -452,12 +452,14 @@ export function createCodingImportCapability({
               : { executionState: "linked_live", historyOnlyReason: null };
           }
           if (runner === "codex") {
+            const resolvedCodexHome = roots.codexHome ?? (process.env.CODEX_HOME || path.join(os.homedir(), ".codex"));
             const effectiveLocks = writerLocks !== undefined
               ? writerLocks
               : discoverCodexWriterLocksSync(
-                  roots.codexHome ?? (process.env.CODEX_HOME || path.join(os.homedir(), ".codex")),
+                  resolvedCodexHome,
                   extId ? [extId] : null
                 );
+            const sessionExists = codexSessionExistsSync(resolvedCodexHome, extId, target?.sourcePath ?? null);
             return classifyCodexExecutability({
               cwd,
               archived,
@@ -465,6 +467,7 @@ export function createCodingImportCapability({
               originator: meta.originator ?? null,
               source: meta.source ?? null,
               threadSource: meta.threadSource ?? null,
+              sessionExists,
               codexBinaryAvailable: resolveCodexBin(),
               ...(isDirectory ? { isDirectory } : {})
             });

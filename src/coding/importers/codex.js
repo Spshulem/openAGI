@@ -5,6 +5,7 @@
 // vs history_only. Never opens auth.json or codex-lb.env.
 
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -249,6 +250,7 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
     const nextPos = isTrailingFragment ? buf.length : nlIdx + 1;
     const curOffset = safeOffset + pos;
     const line = buf.subarray(pos, lineEnd).toString("utf8");
+    const lineHash = crypto.createHash("sha256").update(line).digest("hex").slice(0, 12);
     lineIdx += 1;
     if (!line.trim()) {
       committedByteOffset = safeOffset + nextPos;
@@ -306,7 +308,7 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
           text: red.text,
           executedBy: "linked:codex-cli",
           sourceChannel: "codex:response_item",
-          sourceEventKey: `codex:${sessionId}:${curOffset}`,
+          sourceEventKey: `codex:${sessionId}:${curOffset}:${lineHash}`,
           ts
         });
       } else if (payload?.type === "function_call" || payload?.type === "custom_tool_call") {
@@ -327,7 +329,7 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
           text: `Tool: ${name}`,
           toolCalls: [{ name, argumentsPreview: red.text.slice(0, 2000) }],
           executedBy: "linked:codex-cli",
-          sourceEventKey: `codex:${sessionId}:${curOffset}`,
+          sourceEventKey: `codex:${sessionId}:${curOffset}:${lineHash}`,
           ts
         });
       }
@@ -348,7 +350,7 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
           text: red.text,
           executedBy: "linked:codex-cli",
           sourceChannel: "codex:event_msg",
-          sourceEventKey: `codex:${sessionId}:${curOffset}`,
+          sourceEventKey: `codex:${sessionId}:${curOffset}:${lineHash}`,
           ts
         });
       } else if (payload.type === "agent_message" && typeof payload.message === "string") {
@@ -361,7 +363,7 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
           text: red.text,
           executedBy: "linked:codex-cli",
           sourceChannel: "codex:event_msg",
-          sourceEventKey: `codex:${sessionId}:${curOffset}`,
+          sourceEventKey: `codex:${sessionId}:${curOffset}:${lineHash}`,
           ts
         });
       }
@@ -379,6 +381,18 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
   };
 }
 
+export function codexSessionExistsSync(codexHome, sessionId, knownSourcePath = null) {
+  if (knownSourcePath) {
+    try {
+      if (fs.statSync(knownSourcePath).isFile()) return true;
+    } catch { /* fall through to sessions scan */ }
+  }
+  if (!sessionId || !codexHome) return false;
+  const sessionsDir = path.join(codexHome, "sessions");
+  const files = walkRolloutFiles(sessionsDir, []);
+  return files.some((f) => extractSessionIdFromFilename(f) === sessionId);
+}
+
 export function classifyCodexExecutability({
   cwd,
   archived = false,
@@ -386,6 +400,7 @@ export function classifyCodexExecutability({
   originator = null,
   source = null,
   threadSource = null,
+  sessionExists = true,
   codexBinaryAvailable = true,
   isDirectory = (dir) => { try { return Boolean(dir && fs.statSync(dir).isDirectory()); } catch { return false; } }
 } = {}) {
@@ -403,6 +418,9 @@ export function classifyCodexExecutability({
   }
   if (codexExecBarred(threadShape)) {
     return { executionState: "history_only", historyOnlyReason: "codex_cli_ownership_unverified" };
+  }
+  if (!sessionExists) {
+    return { executionState: "history_only", historyOnlyReason: "session_file_missing" };
   }
   if (!isDirectory(cwd)) {
     return { executionState: "history_only", historyOnlyReason: "cwd_missing_on_host" };
@@ -488,6 +506,7 @@ export async function scanCodexSource({
       originator,
       source,
       threadSource,
+      sessionExists: Boolean(rolloutPath && fs.existsSync(rolloutPath)),
       codexBinaryAvailable: resolvedCodexBinary,
       ...(isDirectory ? { isDirectory } : {})
     });

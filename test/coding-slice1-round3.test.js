@@ -30,8 +30,16 @@ test("PR #426 round-3 regressions: remote verify-resumable, lossless chunked art
 
   // 1. Remote verify-resumable dispatches to owning node (not hub filesystem)
   const remoteWorkdir = "/remote-only/workspace/repo-xyz";
+  const remCodexHome = path.join(tmp, "rem-codex-verify");
+  fs.mkdirSync(path.join(remCodexHome, "sessions", "2026", "12", "01"), { recursive: true });
+  fs.writeFileSync(
+    path.join(remCodexHome, "sessions", "2026", "12", "01", "rollout-2026-12-01T00-00-00-codex_rem_1.jsonl"),
+    JSON.stringify({ type: "session_meta", payload: { id: "codex_rem_1", cwd: remoteWorkdir, originator: "codex_cli_rs", source: "cli" } }) + "\n",
+    "utf8"
+  );
   const remoteCap = createCodingImportCapability({
     hostNodeId: "node_mac_remote",
+    roots: { codexHome: remCodexHome },
     isDirectory: (dir) => dir === remoteWorkdir,
     codexBinaryAvailable: true
   });
@@ -797,4 +805,66 @@ test("PR #426 round-8 regressions: primary-source workspace/project refresh, bou
   assert.ok(boundedCap.activeSessionCount <= 2, `abandoned remote sessions must be capped at 2, got ${boundedCap.activeSessionCount}`);
   fakeClock += 10_000;
   assert.equal(boundedCap.activeSessionCount, 0, "idle abandoned remote sessions must expire after sessionTtlMs");
+});
+
+test("PR #426 round-9 regressions: rewritten Codex rollout at same byte offset appends new message, and missing Codex rollout classifies history_only", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r9-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "hub") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const codexHome = path.join(tmp, "codex-r9");
+  const workDir = path.join(tmp, "work-r9");
+  fs.mkdirSync(path.join(codexHome, "sessions", "2026", "12", "03"), { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  const sid = "019c0000-0000-7000-8000-000000000901";
+  const rollout = path.join(codexHome, "sessions", "2026", "12", "03", `rollout-2026-12-03T14-00-00-${sid}.jsonl`);
+  const metaLine = JSON.stringify({ type: "session_meta", payload: { id: sid, cwd: workDir, source: "cli" } }) + "\n";
+  const origMsg = JSON.stringify({
+    type: "response_item",
+    timestamp: "2026-12-03T14:00:01.000Z",
+    payload: { role: "user", content: [{ type: "input_text", text: "Original message AAAA" }] }
+  }) + "\n";
+  fs.writeFileSync(rollout, metaLine + origMsg, "utf8");
+  await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  const chatId = store.resolveProvenance("codex", "local", sid);
+  assert.equal(store.readAllEvents(chatId).length, 1);
+
+  // Replace rollout with a new inode containing a DIFFERENT message at the exact same byte offset!
+  const rewrittenMsg = JSON.stringify({
+    type: "response_item",
+    timestamp: "2026-12-03T14:00:02.000Z",
+    payload: { role: "user", content: [{ type: "input_text", text: "Rewritten message BBBB" }] }
+  }) + "\n";
+  const rewrittenTmp = `${rollout}.new`;
+  fs.writeFileSync(rewrittenTmp, metaLine + rewrittenMsg, "utf8");
+  fs.renameSync(rewrittenTmp, rollout);
+  await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  const eventsAfterRewrite = store.readAllEvents(chatId);
+  assert.equal(eventsAfterRewrite.length, 2, "rewritten Codex message at same byte offset must NOT be dropped");
+  assert.ok(eventsAfterRewrite.some((e) => e.text === "Rewritten message BBBB"));
+
+  // Re-importing identical replaced file again must NOT duplicate
+  const copyTmp = `${rollout}.copy`;
+  fs.writeFileSync(copyTmp, metaLine + rewrittenMsg, "utf8");
+  fs.renameSync(copyTmp, rollout);
+  await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  assert.equal(store.readAllEvents(chatId).length, 2, "identical reread must still dedupe");
+
+  // 2. Deleting Codex rollout file causes local & remote verify to report history_only (session_file_missing)
+  const beforeDel = verifyChatResumable({ store, chatId, codexHome, codexBinaryAvailable: true });
+  assert.equal(beforeDel.executionState, "verified_resumable");
+  fs.unlinkSync(rollout);
+  const afterDelLocal = verifyChatResumable({ store, chatId, codexHome, codexBinaryAvailable: true });
+  assert.equal(afterDelLocal.executionState, "history_only");
+  assert.equal(afterDelLocal.historyOnlyReason, "session_file_missing");
+  const remCap = createCodingImportCapability({ hostNodeId: "node_r9", roots: { codexHome }, codexBinaryAvailable: true });
+  const afterDelRemote = await remCap.invoke("verify_resumable", {
+    chat: { runner: "codex", externalRef: sid, cwd: workDir, archived: false, metadata: { source: "cli" } }
+  });
+  assert.equal(afterDelRemote.executionState, "history_only");
+  assert.equal(afterDelRemote.historyOnlyReason, "session_file_missing");
 });
