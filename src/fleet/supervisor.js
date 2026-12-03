@@ -8591,6 +8591,7 @@ export class FleetSupervisor {
         && fields.threadKey
         && !fields.mergeAsk
         && !fields.risky
+        && !isQuestionSnoozed(question, started)
         && !store.mutedUntil(fields.threadKey)
         && allowsAutonomousPaseoAction(byKey.get(fields.threadKey) ?? askThread, config)
       ) {

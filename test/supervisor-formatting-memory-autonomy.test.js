@@ -609,29 +609,33 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
   assert.deepEqual(syncRes, [], "newer 'no' decision terminates older 3-approval precedent streak");
   assert.equal(supervisor.store.preferences().streaks?.slices?.in_scope_test_fix?.approvals ?? 0, 0);
 
-  // 3. Hard-red-line firewall before autoSlices: destructive delete agent-card NEVER auto-answers.
+  // 3. Hard-red-line firewall, snooze guard, remote-host guard, and positive control on autoSlices.
   const supDir2 = makeTempDir(t, "codex-442-redline-");
   const deliveries = [];
+  const answerDeliveries = () => deliveries.filter((d) => d.playbook === "owner-answer");
   const supRedline = new FleetSupervisor({
     dataDir: supDir2,
-    enableWatcher: false,
-    mode: "auto",
-    executor: {
-      deliver: async (payload) => {
-        deliveries.push(payload);
-        return { status: "sent", route: "paseo-send" };
+    forceMode: "auto",
+    deps: {
+      executor: {
+        deliver: async (payload) => {
+          deliveries.push(payload);
+          return { status: "sent", route: "paseo-send" };
+        }
       }
     }
   });
   t.after(() => supRedline.stop?.());
+  assert.equal(supRedline.mode, "auto", "regression supervisor is genuinely running in auto mode");
   supRedline.store.savePreferences(applyPreferencePatch(supRedline.store.preferences(), { autoSlices: { in_scope_test_fix: "auto" } }));
+  const nowMs = Date.now();
   const thread = {
     key: "paseo:srv.pg",
     kind: "paseo",
     title: "DB test fix",
     agentStatus: "idle",
     live: true,
-    meta: { app: "paseo", serverId: "srv", agentId: "pg" },
+    meta: { app: "paseo", serverId: "srv", agentId: "pg", isLocalHost: true },
     lastAgentText: "May I run rm -rf /var/lib/postgresql before npm test?",
     lastAgentFull: "May I run rm -rf /var/lib/postgresql before npm test?"
   };
@@ -654,13 +658,13 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
       mode: "auto",
       byKey: new Map([[thread.key, thread]]),
       manager: null,
-      started: Date.now(),
+      started: nowMs,
       config: supRedline.config,
       items: [{ thread }],
       skipReview: true
     }
   );
-  assert.equal(deliveries.length, 0, "checkHardRedLine blocks autoSlices from auto-answering destructive rm -rf agent-card");
+  assert.equal(answerDeliveries().length, 0, "checkHardRedLine blocks autoSlices from auto-answering destructive rm -rf agent-card");
   const openCard = supRedline.store.openQuestions().find((q) => /rm -rf/i.test(String(q.title || q.body || q.card || "")));
   assert.ok(openCard, "destructive delete card remains open for explicit owner decision");
 
@@ -694,13 +698,90 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
       mode: "auto",
       byKey: new Map([[remoteThread.key, remoteThread]]),
       manager: null,
-      started: Date.now(),
+      started: nowMs,
       config: { ...supRedline.config, paseo: { ...(supRedline.config?.paseo ?? {}), manageRemoteHosts: false } },
       items: [{ thread: remoteThread }],
       skipReview: true
     }
   );
-  assert.equal(deliveries.length, 0, "autoSlices never answers remote-owned Paseo sessions when manageRemoteHosts is false");
+  assert.equal(answerDeliveries().length, 0, "autoSlices never answers remote-owned Paseo sessions when manageRemoteHosts is false");
+
+  // 4b. Snooze guard: an owner-snoozed safe CI agent-card must NOT be auto-answered before its snooze expires.
+  const safeLocalThread = {
+    key: "paseo:srv.safe",
+    kind: "paseo",
+    title: "Local unit tests",
+    agentStatus: "idle",
+    live: true,
+    meta: { app: "paseo", serverId: "srv", agentId: "safe", isLocalHost: true },
+    lastAgentText: "Unit test flake in test suite. Re-run failing unit tests in scope?",
+    lastAgentFull: "Unit test flake in test suite. Re-run failing unit tests in scope?"
+  };
+  const snoozedQ = supRedline.store.upsertQuestion({
+    dedupeKey: "card:paseo:srv.safe:aq-snoozed",
+    kind: "agent-card",
+    threadKey: safeLocalThread.key,
+    title: "Re-run failing unit tests in scope?",
+    body: "Unit test flake in test suite.",
+    options: ["yes", "no"],
+    meta: { app: "paseo", cardId: "aq-snoozed" }
+  });
+  supRedline.store.snoozeQuestion(snoozedQ.id, nowMs + 3600_000);
+  await supRedline.act(
+    [{
+      action: "ask-user",
+      threadKey: safeLocalThread.key,
+      playbook: null,
+      question: {
+        dedupeKey: "card:paseo:srv.safe:aq-snoozed",
+        kind: "agent-card",
+        threadKey: safeLocalThread.key,
+        title: "Re-run failing unit tests in scope?",
+        body: "Unit test flake in test suite.",
+        options: ["yes", "no"],
+        meta: { app: "paseo", cardId: "aq-snoozed" }
+      }
+    }],
+    {
+      mode: "auto",
+      byKey: new Map([[safeLocalThread.key, safeLocalThread]]),
+      manager: null,
+      started: nowMs,
+      config: supRedline.config,
+      items: [{ thread: safeLocalThread }],
+      skipReview: true
+    }
+  );
+  assert.equal(answerDeliveries().length, 0, "autoSlices respects active snooze on agent-card");
+
+  // 4c. Positive control: a safe, local, un-snoozed CI agent-card DOES deliver through the injected executor!
+  await supRedline.act(
+    [{
+      action: "ask-user",
+      threadKey: safeLocalThread.key,
+      playbook: null,
+      question: {
+        dedupeKey: "card:paseo:srv.safe:aq-safe-ok",
+        kind: "agent-card",
+        threadKey: safeLocalThread.key,
+        title: "Re-run failing unit tests in scope?",
+        body: "Unit test flake in test suite.",
+        options: ["yes", "no"],
+        meta: { app: "paseo", cardId: "aq-safe-ok" }
+      }
+    }],
+    {
+      mode: "auto",
+      byKey: new Map([[safeLocalThread.key, safeLocalThread]]),
+      manager: null,
+      started: nowMs,
+      config: supRedline.config,
+      items: [{ thread: safeLocalThread }],
+      skipReview: true
+    }
+  );
+  assert.equal(answerDeliveries().length, 1, "positive control confirms safe local un-snoozed agent-card delivers via autoSlices");
+  assert.equal(supRedline.store.state.questions.find((q) => q.dedupeKey === "card:paseo:srv.safe:aq-safe-ok")?.status, "answered");
 
   // 5. Batch card refinement binding: captures cardIds/pinnedTargets and rejects unapproved extra cardIds.
   const pendingBatch = pendingActions.enqueue({
@@ -745,5 +826,15 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
     matchesActionTargetBinding(launchBinding, "fleet_start_session", { serverId: "development", cwd: "/srv/app", prompt: "Refined prompt" }),
     true,
     "matching serverId and cwd passes target binding"
+  );
+  const caseBinding = extractActionTargetBinding("fleet_start_session", {
+    serverId: "dev",
+    cwd: "/srv/App",
+    prompt: "Original"
+  });
+  assert.equal(
+    matchesActionTargetBinding(caseBinding, "fleet_start_session", { serverId: "dev", cwd: "/srv/app", prompt: "Different case dir" }),
+    false,
+    "case-sensitive filesystem cwd binding rejects /srv/app when /srv/App was approved"
   );
 });

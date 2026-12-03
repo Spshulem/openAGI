@@ -494,9 +494,19 @@ const TARGET_BOUND_TOOLS = new Set([
   "fleet_organize_project"
 ]);
 
-function normalizeTargetValue(value) {
+const CASE_SENSITIVE_TARGET_FIELDS = new Set([
+  ...TARGET_KEY_FIELDS,
+  "serverId",
+  "host",
+  "nodeId",
+  "cwd",
+  "workspaceId"
+]);
+
+function normalizeTargetValue(value, { preserveCase = false } = {}) {
   if (typeof value === "string") {
-    const clean = value.trim().toLowerCase();
+    const trimmed = value.trim();
+    const clean = preserveCase ? trimmed : trimmed.toLowerCase();
     return clean || null;
   }
   if (typeof value === "number" && Number.isFinite(value)) {
@@ -509,7 +519,7 @@ function extractTargetFields(args, fieldNames) {
   const out = {};
   if (!args || typeof args !== "object") return out;
   for (const field of fieldNames) {
-    const val = normalizeTargetValue(args[field]);
+    const val = normalizeTargetValue(args[field], { preserveCase: CASE_SENSITIVE_TARGET_FIELDS.has(field) });
     if (val) out[field] = val;
   }
   return out;
@@ -520,7 +530,7 @@ function extractBatchTargetIds(args) {
   const ids = new Set();
   if (Array.isArray(args.cardIds)) {
     for (const id of args.cardIds) {
-      const norm = normalizeTargetValue(id);
+      const norm = normalizeTargetValue(id, { preserveCase: true });
       if (norm) ids.add(norm);
     }
   }
@@ -529,7 +539,7 @@ function extractBatchTargetIds(args) {
       const raw = typeof target === "object" && target !== null
         ? (target.cardId ?? target.id ?? target.questionId ?? target.threadKey ?? null)
         : target;
-      const norm = normalizeTargetValue(raw);
+      const norm = normalizeTargetValue(raw, { preserveCase: true });
       if (norm) ids.add(norm);
     }
   }
