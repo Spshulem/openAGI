@@ -1,0 +1,530 @@
+import Foundation
+
+// The Command-K palette's pure parts: the hub's search hits, query
+// normalisation, ranking, the result model and the keyboard state machine.
+// No AppKit or SwiftUI here, so all of it is unit-tested (FleetSearchTests).
+//
+// Sources, all existing: projects are the sidebar's project channels; local
+// threads are the workspace's session list (the scan's threads plus the
+// hierarchy's sleeping sessions); content and archived chats come from the
+// hub's GET /fleet/api/search (src/fleet/search.js). Nothing is indexed here.
+
+/// Decodes `T`, or nothing: one hit this build can't read costs that hit.
+private struct FleetSearchLossy<T: Decodable>: Decodable {
+  let value: T?
+  init(from decoder: Decoder) throws { value = try? T(from: decoder) }
+}
+
+/// One result of GET /fleet/api/search. Only `key` is required; `kind`,
+/// `workspace`, `project` and `host` come from hubs with the palette's
+/// search fields (older ones send the rest).
+struct FleetSearchHit: Decodable, Equatable {
+  let key: String
+  var kind: String? = nil
+  var title: String? = nil
+  var workspace: String? = nil
+  var project: String? = nil
+  var host: String? = nil
+  var repo: String? = nil
+  var prRef: String? = nil
+  var live: Bool = false
+  var state: String? = nil
+  var lastActivityAt: String? = nil
+  var snippet: String? = nil
+
+  enum CodingKeys: String, CodingKey {
+    case key, kind, title, workspace, project, host, repo, prRef, live, state, lastActivityAt, snippet
+  }
+
+  init(key: String, kind: String? = nil, title: String? = nil, workspace: String? = nil, project: String? = nil,
+       host: String? = nil, repo: String? = nil, prRef: String? = nil, live: Bool = false, state: String? = nil,
+       lastActivityAt: String? = nil, snippet: String? = nil) {
+    self.key = key
+    self.kind = kind
+    self.title = title
+    self.workspace = workspace
+    self.project = project
+    self.host = host
+    self.repo = repo
+    self.prRef = prRef
+    self.live = live
+    self.state = state
+    self.lastActivityAt = lastActivityAt
+    self.snippet = snippet
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    key = try c.decode(String.self, forKey: .key)
+    kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+    title = try? c.decodeIfPresent(String.self, forKey: .title)
+    workspace = try? c.decodeIfPresent(String.self, forKey: .workspace)
+    project = try? c.decodeIfPresent(String.self, forKey: .project)
+    host = try? c.decodeIfPresent(String.self, forKey: .host)
+    repo = try? c.decodeIfPresent(String.self, forKey: .repo)
+    prRef = try? c.decodeIfPresent(String.self, forKey: .prRef)
+    live = (try? c.decodeIfPresent(Bool.self, forKey: .live)) ?? false
+    state = try? c.decodeIfPresent(String.self, forKey: .state)
+    lastActivityAt = try? c.decodeIfPresent(String.self, forKey: .lastActivityAt)
+    snippet = try? c.decodeIfPresent(String.self, forKey: .snippet)
+  }
+}
+
+/// GET /fleet/api/search -> { results, partial? }.
+struct FleetSearchResponse: Decodable, Equatable {
+  let results: [FleetSearchHit]
+  let partial: Bool
+
+  enum CodingKeys: String, CodingKey { case results, partial }
+
+  init(results: [FleetSearchHit], partial: Bool = false) {
+    self.results = results
+    self.partial = partial
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    results = ((try? c.decodeIfPresent([FleetSearchLossy<FleetSearchHit>].self, forKey: .results)) ?? []).compactMap(\.value)
+    partial = (try? c.decodeIfPresent(Bool.self, forKey: .partial)) ?? false
+  }
+}
+
+/// What a content search returned: hits, or why there are none.
+enum FleetSearchOutcome: Equatable {
+  case hits([FleetSearchHit], partial: Bool)
+  /// Shown under the results; title and project matches still list.
+  case unavailable(String)
+}
+
+/// A sidebar project channel the palette can match.
+struct FleetSearchProjectCandidate: Equatable {
+  /// The channel's name, as `WorkspaceChannel.project(name)` takes it.
+  let name: String
+  var waiting: Int = 0
+  var running: Int = 0
+  var total: Int = 0
+}
+
+/// A thread the workspace already lists (the scan's or the hierarchy's).
+struct FleetSearchThreadCandidate: Equatable {
+  let key: String
+  let title: String
+  /// The normalised project, as the sidebar groups it.
+  var project: String? = nil
+  var host: String? = nil
+  var cwd: String? = nil
+  var state: String? = nil
+  var lastActivityAt: String? = nil
+  /// True when the last scan lists it (the Watching / Sessions view).
+  var inScan: Bool = true
+}
+
+/// Where a result opens.
+enum FleetSearchDestination: Equatable, Hashable {
+  /// The sidebar's project channel.
+  case project(String)
+  /// That exact thread, by its canonical fleet key, in the Thread Inspector.
+  case thread(key: String)
+}
+
+/// A thread's state, as the palette labels it.
+enum FleetSearchActivity: String, Equatable {
+  case running, needsYou, idle, sleeping, archived
+
+  var label: String {
+    switch self {
+    case .running: return "Running"
+    case .needsYou: return "Needs you"
+    case .idle: return "Idle"
+    case .sleeping: return "Sleeping"
+    case .archived: return "Archived"
+    }
+  }
+
+  /// A thread the scan doesn't list is asleep unless it says otherwise.
+  static func classify(state: String?, live: Bool, inScan: Bool) -> FleetSearchActivity {
+    let s = (state ?? "").lowercased()
+    if live || s == "running" { return .running }
+    if s == "needs-human" || s == "ready-needs-human" { return .needsYou }
+    if ["archived", "closed", "done", "excluded"].contains(s) { return .archived }
+    if s == "sleeping" || !inScan { return .sleeping }
+    return .idle
+  }
+}
+
+/// One palette row.
+struct FleetSearchResult: Identifiable, Equatable {
+  enum Section: String, Equatable { case projects = "Projects", threads = "Threads" }
+
+  let destination: FleetSearchDestination
+  let title: String
+  /// "#project · host · Source".
+  let context: String
+  /// The matching line of the chat, from the hub's content search.
+  let snippet: String?
+  let activity: FleetSearchActivity?
+  /// Ranking only; higher first within a section.
+  let score: Double
+
+  var section: Section {
+    if case .project = destination { return .projects }
+    return .threads
+  }
+
+  var id: String {
+    switch destination {
+    case let .project(name): return "project:" + name.lowercased()
+    case let .thread(key): return "thread:" + key
+    }
+  }
+
+  var threadKey: String? {
+    if case let .thread(key) = destination { return key }
+    return nil
+  }
+}
+
+enum FleetSearchQuery {
+  /// The hub takes 1-300 characters; a single letter matches too much of
+  /// every chat to be worth a request.
+  static let minimumServerLength = 2
+  static let maximumServerLength = 300
+
+  /// Case, accents and runs of whitespace folded away.
+  static func normalize(_ raw: String) -> String {
+    raw.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+      .split(whereSeparator: { $0.isWhitespace })
+      .joined(separator: " ")
+  }
+
+  /// The distinct words of a normalised query, in order.
+  static func terms(_ normalized: String) -> [String] {
+    var seen = Set<String>()
+    return normalized.split(separator: " ").map(String.init).filter { seen.insert($0).inserted }
+  }
+
+  /// The words to send to the hub's content search, or nil (too short).
+  static func serverQuery(_ raw: String) -> String? {
+    let trimmed = raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    guard trimmed.count >= minimumServerLength else { return nil }
+    return String(trimmed.prefix(maximumServerLength))
+  }
+
+  /// "/fleet/api/search?q=…&limit=…", the query fully encoded ("+" and "&"
+  /// included, which the hub's URLSearchParams would otherwise misread).
+  static func searchPath(query: String, limit: Int) -> String {
+    var allowed = CharacterSet.urlQueryAllowed
+    allowed.remove(charactersIn: "&+=#?/")
+    let encoded = query.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+    return "/fleet/api/search?q=\(encoded)&limit=\(max(1, min(50, limit)))"
+  }
+
+  /// How well `terms` match: nil unless every term is somewhere in the
+  /// fields. The title counts most, a word start more than a substring.
+  static func score(title: String, other: [String], terms: [String]) -> Double? {
+    guard !terms.isEmpty else { return 0 }
+    let t = normalize(title)
+    let rest = other.map(normalize).filter { !$0.isEmpty }
+    var total = 0.0
+    for term in terms {
+      if t.hasPrefix(term) {
+        total += 6
+      } else if startsWord(t, term) {
+        total += 4
+      } else if t.contains(term) {
+        total += 2.5
+      } else if rest.contains(where: { $0.hasPrefix(term) || startsWord($0, term) }) {
+        total += 1.5
+      } else if rest.contains(where: { $0.contains(term) }) {
+        total += 1
+      } else {
+        return nil
+      }
+    }
+    let phrase = terms.joined(separator: " ")
+    if t == phrase { total += 5 } else if terms.count > 1, t.contains(phrase) { total += 3 }
+    return total
+  }
+
+  private static func startsWord(_ text: String, _ term: String) -> Bool {
+    var searchStart = text.startIndex
+    while let range = text.range(of: term, range: searchStart..<text.endIndex) {
+      if range.lowerBound == text.startIndex { return true }
+      let before = text[text.index(before: range.lowerBound)]
+      if !before.isLetter && !before.isNumber { return true }
+      searchStart = text.index(after: range.lowerBound)
+    }
+    return false
+  }
+}
+
+enum FleetSearchRanking {
+  static let maxProjects = 6
+  static let maxThreads = 30
+  /// With no query: the projects and threads worth jumping to.
+  static let idleProjects = 5
+  static let idleThreads = 8
+
+  /// "codex" -> "Codex"; the agent app the key names.
+  static func sourceLabel(kind: String?, key: String) -> String? {
+    let raw = (kind?.isEmpty == false ? kind! : String(key.split(separator: ":").first ?? "")).lowercased()
+    switch raw {
+    case "": return nil
+    case "paseo": return "Paseo"
+    case "codex": return "Codex"
+    case "claude": return "Claude Code"
+    case "conductor": return "Conductor"
+    case "antigravity": return "Antigravity"
+    case "cursor": return "Cursor"
+    default: return raw.prefix(1).uppercased() + raw.dropFirst()
+    }
+  }
+
+  /// "#project · host · Source", skipping what is unknown.
+  static func context(project: String?, host: String?, source: String?) -> String {
+    var parts: [String] = []
+    if let p = project?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty, p.lowercased() != "general" {
+      parts.append("#" + p)
+    }
+    if let h = host?.trimmingCharacters(in: .whitespacesAndNewlines), !h.isEmpty { parts.append(h) }
+    if let s = source, !s.isEmpty { parts.append(s) }
+    return parts.joined(separator: " · ")
+  }
+
+  /// Projects, then threads, best first. Local threads and the hub's hits
+  /// are merged by thread key: the hub adds content matches and chats the
+  /// workspace doesn't list (sleeping, archived); the local list adds the
+  /// sidebar's project and host. `hits` are in the hub's order.
+  static func results(query raw: String,
+                      projects: [FleetSearchProjectCandidate],
+                      threads: [FleetSearchThreadCandidate],
+                      hits: [FleetSearchHit],
+                      projectOf: (FleetSearchHit) -> String? = { $0.project ?? $0.workspace }) -> [FleetSearchResult] {
+    let terms = FleetSearchQuery.terms(FleetSearchQuery.normalize(raw))
+    if terms.isEmpty { return idleResults(projects: projects, threads: threads) }
+
+    var projectRows: [FleetSearchResult] = []
+    var seenProjects = Set<String>()
+    for p in projects where seenProjects.insert(p.name.lowercased()).inserted {
+      guard let score = FleetSearchQuery.score(title: p.name, other: [], terms: terms) else { continue }
+      projectRows.append(FleetSearchResult(
+        destination: .project(p.name),
+        title: p.name,
+        context: projectContext(p),
+        snippet: nil,
+        activity: nil,
+        score: score + (p.waiting > 0 ? 0.5 : 0) + (p.running > 0 ? 0.25 : 0)
+      ))
+    }
+
+    var threadRows: [String: FleetSearchResult] = [:]
+    var order: [String] = []
+    let local = Dictionary(threads.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+    for t in threads where threadRows[t.key] == nil {
+      let source = sourceLabel(kind: nil, key: t.key)
+      let other = [t.project, t.host, t.cwd.map(lastPathComponent), source, t.key].compactMap { $0 }
+      guard let score = FleetSearchQuery.score(title: t.title, other: other, terms: terms) else { continue }
+      threadRows[t.key] = FleetSearchResult(
+        destination: .thread(key: t.key),
+        title: t.title,
+        context: context(project: t.project, host: t.host, source: source),
+        snippet: nil,
+        activity: FleetSearchActivity.classify(state: t.state, live: false, inScan: t.inScan),
+        score: score + (t.inScan ? 0.3 : 0)
+      )
+      order.append(t.key)
+    }
+    for (rank, hit) in hits.enumerated() {
+      // The hub ranks content matches; its order is kept as a bonus (1-3)
+      // that fades down the list. A title match (2.5+ a word) still beats a
+      // match on content alone.
+      let hubScore = 1.0 + 2.0 * Double(max(0, hits.count - rank)) / Double(max(1, hits.count))
+      let known = local[hit.key]
+      let source = sourceLabel(kind: hit.kind, key: hit.key)
+      let title = (hit.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+        ?? known?.title ?? hit.key
+      let snippet = cleanSnippet(hit.snippet, title: title)
+      if let existing = threadRows[hit.key] {
+        threadRows[hit.key] = FleetSearchResult(
+          destination: existing.destination,
+          title: existing.title,
+          context: existing.context.isEmpty ? context(project: projectOf(hit), host: hit.host, source: source) : existing.context,
+          snippet: snippet,
+          activity: FleetSearchActivity.classify(state: hit.state ?? known?.state, live: hit.live, inScan: known?.inScan ?? false),
+          score: existing.score + hubScore
+        )
+      } else {
+        let titleScore = FleetSearchQuery.score(title: title, other: [], terms: terms) ?? 0
+        threadRows[hit.key] = FleetSearchResult(
+          destination: .thread(key: hit.key),
+          title: title,
+          context: context(project: known?.project ?? projectOf(hit), host: known?.host ?? hit.host, source: source),
+          snippet: snippet,
+          activity: FleetSearchActivity.classify(state: hit.state ?? known?.state, live: hit.live, inScan: known?.inScan ?? false),
+          score: titleScore + hubScore
+        )
+        order.append(hit.key)
+      }
+    }
+
+    let rankedProjects = stableSorted(projectRows).prefix(maxProjects)
+    let rankedThreads = stableSorted(order.compactMap { threadRows[$0] }).prefix(maxThreads)
+    return Array(rankedProjects) + Array(rankedThreads)
+  }
+
+  /// No query yet: projects waiting on the owner or running, then the
+  /// most recently active threads the workspace lists.
+  static func idleResults(projects: [FleetSearchProjectCandidate], threads: [FleetSearchThreadCandidate]) -> [FleetSearchResult] {
+    var seen = Set<String>()
+    let busy = projects
+      .filter { seen.insert($0.name.lowercased()).inserted }
+      .enumerated()
+      .sorted { a, b in
+        let wa = a.element.waiting, wb = b.element.waiting
+        if wa != wb { return wa > wb }
+        if a.element.running != b.element.running { return a.element.running > b.element.running }
+        return a.offset < b.offset
+      }
+      .map(\.element)
+      .prefix(idleProjects)
+      .map { p in
+        FleetSearchResult(destination: .project(p.name), title: p.name, context: projectContext(p), snippet: nil, activity: nil, score: 0)
+      }
+    var seenKeys = Set<String>()
+    let recent = threads
+      .filter { $0.inScan && seenKeys.insert($0.key).inserted }
+      .enumerated()
+      .sorted { a, b in
+        let la = a.element.lastActivityAt ?? "", lb = b.element.lastActivityAt ?? ""
+        if la != lb { return la > lb }
+        return a.offset < b.offset
+      }
+      .map(\.element)
+      .prefix(idleThreads)
+      .map { t in
+        FleetSearchResult(
+          destination: .thread(key: t.key),
+          title: t.title,
+          context: context(project: t.project, host: t.host, source: sourceLabel(kind: nil, key: t.key)),
+          snippet: nil,
+          activity: FleetSearchActivity.classify(state: t.state, live: false, inScan: t.inScan),
+          score: 0
+        )
+      }
+    return Array(busy) + Array(recent)
+  }
+
+  private static func projectContext(_ p: FleetSearchProjectCandidate) -> String {
+    var parts: [String] = []
+    if p.waiting > 0 { parts.append("\(p.waiting) waiting on you") }
+    if p.running > 0 { parts.append("\(p.running) running") }
+    if p.total > 0 { parts.append("\(p.total) session\(p.total == 1 ? "" : "s")") }
+    return parts.isEmpty ? "Project" : parts.joined(separator: " · ")
+  }
+
+  /// One line, without repeating the title.
+  static func cleanSnippet(_ raw: String?, title: String) -> String? {
+    guard let raw else { return nil }
+    let line = raw.split(whereSeparator: { $0.isNewline }).map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? ""
+    let collapsed = line.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    guard !collapsed.isEmpty, collapsed.caseInsensitiveCompare(title) != .orderedSame else { return nil }
+    return collapsed.count > 160 ? String(collapsed.prefix(159)) + "\u{2026}" : collapsed
+  }
+
+  private static func lastPathComponent(_ path: String) -> String {
+    path.split(separator: "/").last.map(String.init) ?? path
+  }
+
+  /// Higher score first; ties keep their incoming order.
+  private static func stableSorted(_ rows: [FleetSearchResult]) -> [FleetSearchResult] {
+    rows.enumerated().sorted { a, b in
+      if a.element.score != b.element.score { return a.element.score > b.element.score }
+      return a.offset < b.offset
+    }.map(\.element)
+  }
+}
+
+/// The palette's keyboard: Command-K, the arrows, Return and Escape. The
+/// view feeds keys in and performs the returned action.
+struct FleetSearchPaletteState: Equatable {
+  enum Key: Equatable {
+    /// Command-K; `fieldFocused` is whether the search field has focus.
+    case commandK(fieldFocused: Bool)
+    case up, down, enter, escape
+  }
+
+  enum Action: Equatable {
+    /// Nothing for the view to do (a move, or a key while closed).
+    case nothing
+    case open
+    case focusField
+    case close
+    /// Open this result (its `FleetSearchResult.id`) and close the palette.
+    case activate(String)
+  }
+
+  private(set) var isOpen = false
+  private(set) var ids: [String] = []
+  private(set) var selectedID: String? = nil
+  /// The owner moved the selection since the query last changed.
+  private(set) var moved = false
+
+  var selectedIndex: Int? { selectedID.flatMap { ids.firstIndex(of: $0) } }
+
+  /// New results. Until the owner moves the selection it follows the top
+  /// row (the best match, as late content hits re-rank); after that it
+  /// stays on its row while that row is listed. `resetSelection` (the query
+  /// changed) starts again at the top.
+  mutating func setResults(_ ids: [String], resetSelection: Bool = false) {
+    self.ids = ids
+    if resetSelection { moved = false }
+    if !moved || selectedID.map({ !ids.contains($0) }) ?? true {
+      selectedID = ids.first
+      moved = false
+    }
+  }
+
+  /// The pointer moved onto a row.
+  mutating func select(_ id: String) {
+    guard ids.contains(id), id != selectedID else { return }
+    selectedID = id
+    moved = true
+  }
+
+  mutating func handle(_ key: Key) -> Action {
+    switch key {
+    case let .commandK(fieldFocused):
+      if !isOpen {
+        isOpen = true
+        selectedID = ids.first
+        moved = false
+        return .open
+      }
+      if fieldFocused {
+        isOpen = false
+        return .close
+      }
+      return .focusField
+    case .up, .down:
+      guard isOpen, !ids.isEmpty else { return .nothing }
+      let delta = key == .up ? -1 : 1
+      let current = selectedIndex ?? (delta > 0 ? -1 : ids.count)
+      selectedID = ids[min(max(0, current + delta), ids.count - 1)]
+      moved = true
+      return .nothing
+    case .enter:
+      guard isOpen, let id = selectedID, ids.contains(id) else { return .nothing }
+      isOpen = false
+      return .activate(id)
+    case .escape:
+      guard isOpen else { return .nothing }
+      isOpen = false
+      return .close
+    }
+  }
+
+  /// Closed by a click outside or a chosen row.
+  mutating func dismiss() {
+    isOpen = false
+  }
+}

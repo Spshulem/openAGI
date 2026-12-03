@@ -26,6 +26,15 @@ final class SupervisorWorkspaceNavigation: ObservableObject {
   /// A Needs You question to select and open in the inspector (a deep link
   /// or the review snapshot); the workspace clears it once opened.
   @Published var requestedQuestionID: String? = nil
+  /// A thread to open in the inspector by its fleet key (a Command-K
+  /// result); the workspace clears it once opened.
+  @Published var requestedSessionKey: String? = nil
+  /// The Command-K palette over this window.
+  let search: FleetSearchPaletteModel
+
+  init(search: FleetSearchPaletteModel = FleetSearchPaletteModel()) {
+    self.search = search
+  }
 }
 
 @MainActor
@@ -67,6 +76,24 @@ final class SupervisorWindowController {
     self.window = win
     win.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
+  }
+
+  /// Command-K, from any OpenAGI window (View > Search, the app's main
+  /// menu): brings the workspace forward with the palette open. In the
+  /// workspace itself it opens the palette, puts the cursor back in it, or
+  /// closes it when the cursor is already there.
+  func toggleSearch() {
+    let search = navigation.search
+    if let win = window, win.isVisible, win.isKeyWindow {
+      search.handle(.commandK(fieldFocused: search.fieldFocused))
+      return
+    }
+    show()
+    if search.isOpen {
+      search.focusField()
+    } else {
+      search.handle(.commandK(fieldFocused: false))
+    }
   }
 }
 
@@ -514,6 +541,21 @@ struct SupervisorWorkspaceView: View {
       openInspector(.question(id))
       nav.requestedQuestionID = nil
     }
+    // A Command-K thread: the same inspector the Sessions rows open.
+    .onChange(of: nav.requestedSessionKey, initial: true) { _, key in
+      guard let key else { return }
+      openInspector(.session(key))
+      nav.requestedSessionKey = nil
+    }
+    .overlay {
+      FleetSearchPaletteHost(
+        model: nav.search,
+        fleet: fleet,
+        window: hostWindow,
+        candidates: { searchCandidates },
+        onOpen: { nav.open($0) }
+      )
+    }
     .background(WorkspaceWindowAccessor(window: $hostWindow))
     .onAppear {
       installPasteMonitor()
@@ -521,6 +563,37 @@ struct SupervisorWorkspaceView: View {
     .onDisappear {
       removePasteMonitor()
     }
+  }
+
+  /// What Command-K searches locally: the sidebar's projects and every
+  /// thread the workspace lists (the scan's and the hierarchy's sleeping
+  /// ones), with the project each hub hit is filed under, as here.
+  private var searchCandidates: (projects: [FleetSearchProjectCandidate], threads: [FleetSearchThreadCandidate], projectOf: (FleetSearchHit) -> String?) {
+    let projects = projectChannels.map { summary in
+      FleetSearchProjectCandidate(
+        name: projectName(for: summary),
+        waiting: summary.waitingCount,
+        running: summary.runningCount,
+        total: summary.totalCount
+      )
+    }
+    let scanned = Set(fleet.threads.map(\.key))
+    let threads = sessionBriefs.map { brief in
+      FleetSearchThreadCandidate(
+        key: brief.id,
+        title: brief.title,
+        project: brief.project,
+        host: brief.host,
+        cwd: brief.cwd,
+        state: brief.state,
+        lastActivityAt: brief.lastActivityISO,
+        inScan: scanned.contains(brief.id)
+      )
+    }
+    let projectOf: (FleetSearchHit) -> String? = { hit in
+      SupervisorChannelGrouping.normalizeProject(explicit: hit.project, repo: hit.repo, workspace: hit.workspace)
+    }
+    return (projects, threads, projectOf)
   }
 
   // MARK: - Sidebar (Floating Liquid Glass on macOS 26/27)
@@ -898,6 +971,12 @@ struct SupervisorWorkspaceView: View {
   @ToolbarContentBuilder
   private var toolbarItems: some ToolbarContent {
     ToolbarItemGroup(placement: .primaryAction) {
+      Button {
+        nav.search.handle(.commandK(fieldFocused: nav.search.fieldFocused))
+      } label: {
+        Label("Search", systemImage: "magnifyingglass")
+      }
+      .help("Search projects, chats and agent threads (\u{2318}K)")
       Button {
         if inspectorSelection == nil, let first = orderedInspectorSelections.first {
           inspectorSelection = first
