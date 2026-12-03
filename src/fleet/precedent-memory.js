@@ -793,6 +793,9 @@ export class OwnerPrecedentStore {
         approvalTimestamps: Array.isArray(item.approvalTimestamps)
           ? item.approvalTimestamps.filter((ts) => typeof ts === "string" && Number.isFinite(Date.parse(ts))).slice(-20)
           : (Array.isArray(existing?.approvalTimestamps) ? existing.approvalTimestamps.slice(-20) : undefined),
+        decisionIds: Array.isArray(item.decisionIds)
+          ? item.decisionIds.filter((d) => typeof d === "string" && d.trim()).map((d) => d.trim()).slice(-50)
+          : (Array.isArray(existing?.decisionIds) ? existing.decisionIds.slice(-50) : undefined),
         vetoCount: Number.isInteger(item.vetoCount) ? Math.max(0, item.vetoCount) : (existing?.vetoCount ?? 0),
         builtIn: Boolean(existing?.builtIn || item.builtIn),
         updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date(this.now()).toISOString()
@@ -833,12 +836,18 @@ export class OwnerPrecedentStore {
       if (q.noPrecedent === true) continue;
       if (["dismiss", "later", "skip", "open thread", "got it"].includes(String(q.answer).toLowerCase())) continue;
       if (checkHardRedLine(q).blocked) continue;
+      const decisionId = q.id
+        ? `q:${String(q.id).trim()}`
+        : (q.dedupeKey && (q.answeredAt || q.createdAt)
+          ? `q:${String(q.dedupeKey).trim()}@${String(q.answeredAt ?? q.createdAt).trim()}`
+          : null);
       const wasAdded = this.recordOwnerDecision({
         question: q,
         answer: q.answer,
         repo: q.contextSnapshot?.repo ?? null,
         project: q.project ?? q.contextSnapshot?.workspace ?? null,
         at: q.answeredAt ?? q.createdAt ?? null,
+        decisionId,
         save: false
       });
       if (wasAdded) added += 1;
@@ -858,6 +867,7 @@ export class OwnerPrecedentStore {
     repo = null,
     project = null,
     at = null,
+    decisionId = null,
     save = true
   } = {}) {
     const nowIso = typeof at === "string" && Number.isFinite(Date.parse(at)) ? at : new Date(this.now()).toISOString();
@@ -882,15 +892,27 @@ export class OwnerPrecedentStore {
     const patternSummary = clampText(redactSecrets(summarySource), 340);
     if (!patternSummary || patternSummary.length < 10) return null;
 
+    const cleanDecisionId = typeof decisionId === "string" && decisionId.trim()
+      ? decisionId.trim()
+      : (typeof question?.id === "string" && question.id.trim() ? `q:${question.id.trim()}` : null);
     const normSig = shortHash(`${repo || "*"}|${category || question?.kind || "decision"}|${patternSummary.toLowerCase().slice(0, 140)}|${(cleanAnswer || cleanDirective || "").toLowerCase()}`);
     const id = `prec_${normSig}`;
     const existing = this.state.precedents.find((p) => p.id === id);
     if (existing) {
+      const prevIds = Array.isArray(existing.decisionIds)
+        ? existing.decisionIds.filter((d) => typeof d === "string" && d.trim())
+        : [];
+      if (cleanDecisionId && prevIds.includes(cleanDecisionId)) {
+        return null;
+      }
       existing.approvalCount = (existing.approvalCount ?? 1) + 1;
       const prevTs = Array.isArray(existing.approvalTimestamps)
         ? existing.approvalTimestamps.filter((ts) => typeof ts === "string" && Number.isFinite(Date.parse(ts)))
         : [];
       existing.approvalTimestamps = [...prevTs, nowIso].slice(-20);
+      if (cleanDecisionId) {
+        existing.decisionIds = [...prevIds, cleanDecisionId].slice(-50);
+      }
       existing.updatedAt = nowIso;
       if (save) this._save();
       return existing;
@@ -910,6 +932,7 @@ export class OwnerPrecedentStore {
       directive: cleanDirective,
       approvalCount: 1,
       approvalTimestamps: [nowIso],
+      ...(cleanDecisionId ? { decisionIds: [cleanDecisionId] } : {}),
       vetoCount: 0,
       builtIn: false,
       updatedAt: nowIso

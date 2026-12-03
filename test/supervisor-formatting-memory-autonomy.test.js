@@ -881,4 +881,72 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
   sup7.precedentMemory.recordOwnerDecision({ question: routineQ, answer: "yes", at: new Date(baseTs + 6000).toISOString() });
   await cond7.condense();
   assert.equal(sup7.store.preferences().streaks.slices.in_scope_test_fix.approvals, 3, "genuine 3 trailing approvals after rejection reach streak 3");
+
+  // 8. Repeated backfillFromFleetStore across restarts MUST deduplicate by question ID
+  //    so 1 answered CI question never inflates into a 3-approval streak.
+  const supDir8 = makeTempDir(t, "codex-442-backfill-dedupe-");
+  const mem8 = new MemorySystem();
+  const sup8 = new FleetSupervisor({ dataDir: supDir8, runtime: { memory: mem8 }, enableWatcher: false });
+  t.after(() => sup8.stop?.());
+  const answeredQ = sup8.store.upsertQuestion({
+    dedupeKey: "ci:single-answered-question",
+    kind: "agent-ask",
+    threadKey: "paseo:srv.ci1",
+    title: "Fix failing CI tests on PR #305",
+    body: "Unit test flake in test suite.",
+    options: ["yes", "no"]
+  });
+  sup8.store.answerQuestion(answeredQ.id, "yes");
+  for (let restart = 0; restart < 3; restart += 1) {
+    const restarted = new FleetSupervisor({ dataDir: supDir8, runtime: { memory: mem8 }, enableWatcher: false });
+    restarted.precedentMemory.list(); // triggers lazy backfillFromFleetStore
+    const cond8 = new MemoryCondenser({ runtime: { memory: mem8, fleetSupervisor: restarted }, minGroupSize: 10 });
+    await cond8.condense();
+    restarted.stop?.();
+  }
+  const sup8Final = new FleetSupervisor({ dataDir: supDir8, runtime: { memory: mem8 }, enableWatcher: false });
+  t.after(() => sup8Final.stop?.());
+  const matchingPrecs = sup8Final.precedentMemory.list().filter((p) => !p.builtIn && /PR #305/.test(p.patternSummary));
+  assert.equal(matchingPrecs.length, 1);
+  assert.equal(matchingPrecs[0].approvalCount, 1, "replaying backfill across 3 restarts must keep approvalCount at 1");
+  assert.equal(matchingPrecs[0].approvalTimestamps.length, 1, "replaying backfill across 3 restarts must keep 1 timestamp");
+  assert.equal(sup8Final.store.preferences().streaks.slices.in_scope_test_fix.approvals, 1, "1 answered question across 3 restarts must not graduate to streak 3");
+
+  // 9. Workspace-only refinement grant must reject newly introduced `fromThreadKey` and dropped `workspace`.
+  assert.equal(
+    matchesActionTargetBinding(wsOnlyBinding, "fleet_start_session", {
+      serverId: "dev",
+      fromThreadKey: "paseo:dev.other-agent",
+      prompt: "Hijack via fromThreadKey"
+    }),
+    false,
+    "workspace-only grant rejects newly introduced fromThreadKey even on matching serverId"
+  );
+  assert.equal(
+    matchesActionTargetBinding(wsOnlyBinding, "fleet_start_session", {
+      workspace: "safe-repo",
+      serverId: "dev",
+      fromThreadKey: "paseo:dev.other-agent",
+      prompt: "Smuggled fromThreadKey alongside workspace"
+    }),
+    false,
+    "workspace-only grant rejects smuggled fromThreadKey even when workspace is kept"
+  );
+  assert.equal(
+    matchesActionTargetBinding(wsOnlyBinding, "fleet_start_session", {
+      serverId: "dev",
+      prompt: "Dropped workspace selector"
+    }),
+    false,
+    "workspace-only grant rejects dropping the approved workspace selector"
+  );
+  assert.equal(
+    matchesActionTargetBinding(wsOnlyBinding, "fleet_start_session", {
+      workspace: "safe-repo",
+      serverId: "dev",
+      prompt: "Refined prompt in same workspace"
+    }),
+    true,
+    "workspace-only grant still allows refined prompt with matching workspace and serverId"
+  );
 });

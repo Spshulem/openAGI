@@ -585,14 +585,13 @@ export function matchesActionTargetBinding(binding, toolName, args) {
     const anyKeyMatched = bindingKeyEntries.some(([field, expected]) => current.keys[field] === expected);
     if (!anyKeyMatched) return false;
     for (const [field, actual] of currentKeyEntries) {
-      if (Object.hasOwn(binding.keys, field) && binding.keys[field] !== actual) return false;
+      if (binding.keys[field] !== actual) return false;
     }
   } else if (currentKeyEntries.length > 0 && bindingBatchIds.length === 0) {
-    // Pending action named a scope (e.g. name="amman") without an explicit key;
-    // do not allow switching to an arbitrary opaque threadKey without matching scope.
-    const bindingScopeEntries = Object.entries(binding.scopes ?? {});
-    const scopeMatched = bindingScopeEntries.some(([field, expected]) => current.scopes[field] === expected);
-    if (!scopeMatched) return false;
+    // Pending action bound only to scope selectors (e.g. workspace/serverId)
+    // without an explicit opaque key; reject newly introduced session/card keys
+    // such as `fromThreadKey` or `threadKey` that can redirect target resolution.
+    return false;
   }
 
   const bindingScopeEntries = Object.entries(binding.scopes ?? {});
@@ -606,8 +605,8 @@ export function matchesActionTargetBinding(binding, toolName, args) {
       if (Object.hasOwn(current.scopes, field) && current.scopes[field] !== expected) return false;
     }
     if (bindingKeyEntries.length === 0 && bindingBatchIds.length === 0) {
-      const anyScopeMatched = bindingScopeEntries.some(([field, expected]) => current.scopes[field] === expected);
-      if (!anyScopeMatched) return false;
+      const allScopesMatched = bindingScopeEntries.every(([field, expected]) => current.scopes[field] === expected);
+      if (!allScopesMatched) return false;
     }
   }
   return true;
