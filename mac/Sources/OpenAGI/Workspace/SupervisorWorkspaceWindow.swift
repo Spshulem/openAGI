@@ -32,8 +32,8 @@ final class SupervisorWorkspaceNavigation: ObservableObject {
   /// The Command-K palette over this window.
   let search: FleetSearchPaletteModel
 
-  init(search: FleetSearchPaletteModel = FleetSearchPaletteModel()) {
-    self.search = search
+  init(search: FleetSearchPaletteModel? = nil) {
+    self.search = search ?? FleetSearchPaletteModel()
   }
 }
 
