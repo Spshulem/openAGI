@@ -14,7 +14,7 @@ import { redactCodingText } from "../redact.js";
 import { StreamingSecretRedactor, buildSafeChildEnv } from "./codex-direct.js";
 
 function defaultSpawnClaudeTransport({ cwd, env, binary = "claude", sessionId = null, text = "", model = null }) {
-  const args = ["-p", String(text ?? ""), "--output-format", "stream-json", "--verbose"];
+  const args = ["-p", String(text ?? ""), "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
   if (sessionId) args.push("--resume", sessionId);
   if (model) args.push("--model", model);
 
@@ -175,6 +175,17 @@ export class ClaudeDirectDriver {
         return;
       }
 
+      if (msg.type === "stream_event" && msg.event?.type === "content_block_delta") {
+        const chunk = String(msg.event?.delta?.text ?? "");
+        if (chunk) {
+          const safeDelta = redactor.push(chunk);
+          if (safeDelta) {
+            onDelta({ delta: safeDelta, text: redactor.text(), sessionId: activeSessionId });
+          }
+        }
+        return;
+      }
+
       if (msg.type === "delta" || msg.type === "content_block_delta") {
         const chunk = String(msg.delta?.text ?? msg.text ?? "");
         if (chunk) {
@@ -186,10 +197,21 @@ export class ClaudeDirectDriver {
         return;
       }
 
-      if (msg.type === "assistant" && typeof msg.message?.content === "string") {
-        const safeDelta = redactor.push(msg.message.content);
-        if (safeDelta) {
-          onDelta({ delta: safeDelta, text: redactor.text(), sessionId: activeSessionId });
+      if (msg.type === "assistant" && msg.message?.content != null) {
+        let assistantText = "";
+        if (typeof msg.message.content === "string") {
+          assistantText = msg.message.content;
+        } else if (Array.isArray(msg.message.content)) {
+          assistantText = msg.message.content
+            .filter((b) => b && typeof b === "object" && b.type === "text" && typeof b.text === "string")
+            .map((b) => b.text)
+            .join("");
+        }
+        if (assistantText && !redactor.raw) {
+          const safeDelta = redactor.push(assistantText);
+          if (safeDelta) {
+            onDelta({ delta: safeDelta, text: redactor.text(), sessionId: activeSessionId });
+          }
         }
         return;
       }

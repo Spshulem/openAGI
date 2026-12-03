@@ -10,7 +10,9 @@
 
 import { spawn } from "node:child_process";
 import readline from "node:readline";
-import { redactCodingText } from "../redact.js";
+import { StreamingSecretRedactor, redactCodingText } from "../redact.js";
+
+export { StreamingSecretRedactor };
 
 export const DIRECT_CHILD_ENV_ALLOWLIST = Object.freeze([
   "PATH",
@@ -49,52 +51,6 @@ export function buildSafeChildEnv(baseEnv = process.env, extra = {}) {
     }
   }
   return out;
-}
-
-// Boundary-aware streaming secret redactor: buffers a lookbehind tail (and any
-// unclosed PEM private-key block) so tokens split across chunk boundaries
-// (e.g., "sk-" + "abcdefgh...") are redacted BEFORE any characters are emitted.
-export class StreamingSecretRedactor {
-  constructor({ holdbackChars = 128 } = {}) {
-    this.holdbackChars = holdbackChars;
-    this.raw = "";
-    this.emittedText = "";
-  }
-
-  push(chunk) {
-    const str = String(chunk ?? "");
-    if (!str) return "";
-    this.raw += str;
-    const redacted = redactCodingText(this.raw).text;
-
-    // Never emit past an unclosed PEM header until END marker or flush().
-    const beginIdx = redacted.lastIndexOf("-----BEGIN ");
-    const endIdx = redacted.lastIndexOf("-----END ");
-    let safeEnd;
-    if (beginIdx >= 0 && beginIdx > endIdx) {
-      safeEnd = beginIdx;
-    } else {
-      safeEnd = Math.max(0, redacted.length - this.holdbackChars);
-    }
-
-    if (safeEnd <= this.emittedText.length) return "";
-    const delta = redacted.slice(this.emittedText.length, safeEnd);
-    this.emittedText = redacted.slice(0, safeEnd);
-    return delta;
-  }
-
-  flush() {
-    const redacted = redactCodingText(this.raw).text;
-    const delta = redacted.length > this.emittedText.length
-      ? redacted.slice(this.emittedText.length)
-      : "";
-    this.emittedText = redacted;
-    return { delta, text: redacted };
-  }
-
-  text() {
-    return this.emittedText;
-  }
 }
 
 function defaultSpawnCodexTransport({ cwd, env, binary = "codex" }) {
@@ -263,31 +219,48 @@ export class CodexDirectDriver {
         return;
       }
 
-      // Server-initiated approval request
-      if (msg.id != null && (msg.method === "approval/request" || msg.method === "execCommandApproval")) {
+      // Server-initiated approval request (Codex app-server v2 + legacy methods)
+      const isV2CommandApproval = msg.method === "item/commandExecution/requestApproval";
+      const isV2FileApproval = msg.method === "item/fileChange/requestApproval";
+      const isLegacyApproval = msg.method === "approval/request" || msg.method === "execCommandApproval";
+      if (msg.id != null && (isV2CommandApproval || isV2FileApproval || isLegacyApproval)) {
         let approved = false;
         let decision = "deny";
         try {
           if (typeof onApproval === "function") {
+            const rawCmd = Array.isArray(msg.params?.command)
+              ? msg.params.command.join(" ")
+              : (msg.params?.command ?? msg.params?.parsedCmd ?? null);
+            const rawFilePath = msg.params?.filePath
+              ?? msg.params?.grantRoot
+              ?? (Array.isArray(msg.params?.changes) ? msg.params.changes[0]?.path : null)
+              ?? null;
+            const rawDiff = msg.params?.diffPreview
+              ?? (Array.isArray(msg.params?.changes)
+                ? msg.params.changes.map((c) => c?.diff ?? c?.path).filter(Boolean).join("\n")
+                : null);
             const res = await onApproval({
-              kind: msg.params?.kind ?? "tool",
-              title: msg.params?.title ?? msg.params?.command ?? "Codex tool approval",
-              command: msg.params?.command ?? null,
-              filePath: msg.params?.filePath ?? null,
-              diffPreview: msg.params?.diffPreview ?? null,
+              kind: isV2FileApproval ? "file_change" : (isV2CommandApproval ? "command" : (msg.params?.kind ?? "tool")),
+              title: msg.params?.title ?? msg.params?.reason ?? rawCmd ?? rawFilePath ?? "Codex tool approval",
+              command: rawCmd,
+              filePath: rawFilePath,
+              diffPreview: rawDiff,
               options: msg.params?.options ?? ["approve", "deny"]
             });
             decision = res?.decision ?? "deny";
-            approved = decision === "approve" || decision === "allow";
+            approved = decision === "approve" || decision === "allow" || decision === "accept";
           }
         } catch {
           approved = false;
           decision = "deny";
         }
+        const v2Decision = approved ? "accept" : "decline";
         transport.send({
           jsonrpc: "2.0",
           id: msg.id,
-          result: { approved, decision }
+          result: (isV2CommandApproval || isV2FileApproval)
+            ? { decision: v2Decision }
+            : { approved, decision }
         });
         return;
       }
@@ -306,6 +279,15 @@ export class CodexDirectDriver {
 
       if (msg.method === "turn/completed") {
         if (msg.params?.threadId) activeThreadId = msg.params.threadId;
+        const turnStatus = msg.params?.turn?.status ?? msg.params?.status ?? null;
+        const turnError = msg.params?.turn?.error ?? msg.params?.error ?? null;
+        if (turnStatus === "failed" || turnError) {
+          const errMsg = typeof turnError === "string"
+            ? turnError
+            : (turnError?.message ?? "codex_turn_failed");
+          failAll(new Error(redactCodingText(String(errMsg)).text || "codex_turn_failed"));
+          return;
+        }
         if (msg.params?.text && !redactor.raw) {
           redactor.push(String(msg.params.text));
         }
@@ -318,14 +300,15 @@ export class CodexDirectDriver {
           text: flushed.text,
           nativeSessionId: activeThreadId,
           resumeCommand: activeThreadId ? `codex resume ${activeThreadId}` : null,
-          interrupted: cancelled || msg.params?.interrupted === true,
+          interrupted: cancelled || msg.params?.interrupted === true || turnStatus === "interrupted",
           turnId: activeTurnId
         });
         return;
       }
 
-      if (msg.method === "turn/error") {
-        failAll(new Error(msg.params?.message || "codex_turn_failed"));
+      if (msg.method === "turn/error" || msg.method === "error") {
+        const rawErr = msg.params?.error?.message ?? msg.params?.message ?? "codex_turn_failed";
+        failAll(new Error(redactCodingText(String(rawErr)).text || "codex_turn_failed"));
       }
     });
 

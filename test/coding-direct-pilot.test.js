@@ -40,6 +40,7 @@ import { CodingChatQueue } from "../src/coding/queue.js";
 import { createCodingRoute } from "../src/coding/routes.js";
 import { CodingStore } from "../src/coding/store.js";
 import { CodingWriteRouter } from "../src/coding/write-router.js";
+import { createHostedInterface } from "../src/hosted-interface.js";
 
 function initTempGitRepo(rootDir) {
   const repoDir = path.join(rootDir, "demo-app");
@@ -224,12 +225,20 @@ test("AT-11: isolated remote Direct pilot coexists with live Paseo chat, survive
   const paseoBridge = new PaseoStreamBridge({
     store,
     approvalStore,
-    client: {
-      async sendMessage(agentId, text) {
-        return { ok: true, replyText: `Paseo(${agentId}) handled: ${text}` };
+    hostNodeId: "node_pilot_01",
+    serverId: "local",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        async sendPrompt(agentId, { prompt }) {
+          return { ok: true, replyText: `Paseo(${agentId}) handled: ${prompt}` };
+        }
       }
-    }
+    })
   });
+  await paseoBridge.connect();
+  t.after(() => paseoBridge.close());
 
   const directRunner = new DirectRunnerManager({
     store,
@@ -656,4 +665,279 @@ test("PR #429 regressions: spawn error & premature exit, symlinked .worktreeincl
     () => errClaude.runTurn({ chatId: "chat_claude_err", cwd: tmp, text: "hi" }),
     /rate limit/i
   );
+});
+
+test("PR #429 round-2 regressions: cached coding-direct capability, /chats/start async receipt, .npmrc worktree exclusion, Codex v2 approvals & errors, and Claude stream_event + array content", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice4-r2-"));
+  const repoDir = initTempGitRepo(tmp);
+  fs.writeFileSync(path.join(repoDir, ".npmrc"), "//registry.npmjs.org/:_authToken=npm_SECRET_TOKEN_123456\n", "utf8");
+  fs.writeFileSync(path.join(repoDir, ".worktreeinclude"), "config.example.json\n.env\n.npmrc\n", "utf8");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Hosted interface caches CODING_DIRECT_CAPABILITY_ID across start_turn -> poll_turn
+  const hostedDir = path.join(tmp, "hosted-direct");
+  fs.mkdirSync(hostedDir, { recursive: true });
+  const hostedRuntime = { tools: { register() {}, unregister() {} } };
+  const fakeCodexDriver = new CodexDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      const emit = (m) => { for (const fn of listeners) fn(m); };
+      return {
+        send(msg) {
+          if (msg.method === "initialize") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: {} }));
+          else if (msg.method === "thread/start") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: { threadId: "thr_cached_1" } }));
+          else if (msg.method === "turn/start") {
+            queueMicrotask(() => {
+              emit({ jsonrpc: "2.0", id: msg.id, result: { turnId: "t_cached_1" } });
+              emit({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { delta: "Cached direct reply" } });
+              emit({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thr_cached_1", turn: { status: "completed" } } });
+            });
+          }
+        },
+        onMessage(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        close() {}
+      };
+    }
+  });
+  const app = createHostedInterface(hostedRuntime, {
+    host: "127.0.0.1",
+    port: 0,
+    tickerMs: 0,
+    dataDir: hostedDir,
+    codingNodeEnabled: true,
+    codingDirectOptions: { codexDriver: fakeCodexDriver, getAllowedNodes: () => new Set(["*"]) }
+  });
+  await app.listen();
+  t.after(async () => { await app.close(); });
+  const caps = await hostedRuntime.nodeCapabilities.refresh();
+  const localNodeId = caps[0]?.nodeId;
+  const startedRemote = await hostedRuntime.nodeCapabilities.dispatch(localNodeId, CODING_DIRECT_CAPABILITY_ID, "start_turn", {
+    chatId: "cht_cached_cap",
+    provider: "codex",
+    cwd: repoDir,
+    text: "Hello cached capability"
+  });
+  assert.ok(startedRemote.turnId);
+  let polled = null;
+  for (let i = 0; i < 30; i++) {
+    polled = await hostedRuntime.nodeCapabilities.dispatch(localNodeId, CODING_DIRECT_CAPABILITY_ID, "poll_turn", {
+      turnId: startedRemote.turnId,
+      deltaCursor: 0
+    });
+    if (polled.status === "completed") break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(polled.status, "completed");
+  assert.equal(polled.result.text, "Cached direct reply");
+
+  // 2 & 3. POST /coding/api/chats/start async returns valid receipt AND .npmrc is excluded from worktree
+  const store = new CodingStore({ dataDir: path.join(tmp, "hub-r2") });
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r2") });
+  const approvals = new CodingApprovalStore({ dir: path.join(tmp, "apr-r2") });
+  t.after(() => store.close());
+  const directMgr = new DirectRunnerManager({
+    store,
+    approvalStore: approvals,
+    dataDir: path.join(tmp, "hub-r2"),
+    codexDriver: fakeCodexDriver,
+    getAllowedNodes: () => new Set(["local"]),
+    localHostNodeId: () => "local"
+  });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: { direct: directMgr.asWriteRunner() }
+  });
+  const queue = new CodingChatQueue({ dir: path.join(tmp, "queue-r2"), writeRouter: router });
+  t.after(() => queue.close());
+  const route = createCodingRoute({
+    store,
+    dataDir: path.join(tmp, "hub-r2"),
+    leaseManager: leases,
+    chatQueue: queue,
+    writeRouter: router,
+    approvalStore: approvals,
+    directRunner: directMgr
+  });
+  const startRes = await route(
+    "POST",
+    "/coding/api/chats/start",
+    new URL("http://x/coding/api/chats/start"),
+    async () => ({
+      repoDir,
+      branch: "openagi/r2-npmrc-test",
+      provider: "codex",
+      prompt: "Check async receipt",
+      requestId: "req_start_async_1",
+      wait: false
+    })
+  );
+  assert.equal(startRes.status, 201);
+  assert.ok(startRes.body.receipt, "expected non-null receipt on async /chats/start");
+  assert.equal(startRes.body.receipt.requestId, "req_start_async_1");
+  assert.equal(startRes.body.worktree.includeReport.skippedSecrets.includes(".npmrc"), true, ".npmrc must be excluded by default");
+  assert.equal(fs.existsSync(path.join(startRes.body.worktree.worktreePath, ".npmrc")), false);
+  // Wait briefly for background drain to settle before cleanup
+  for (let i = 0; i < 25; i++) {
+    const item = queue.list(startRes.body.chat.chatId).find((x) => x.requestId === "req_start_async_1");
+    if (item?.status === "completed") break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+
+  // 4. Codex v2 approvals (`item/commandExecution/requestApproval` & `item/fileChange/requestApproval`) return `{ decision: "accept" | "decline" }`
+  const v2Responses = [];
+  const v2Codex = new CodexDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      const emit = (m) => { for (const fn of listeners) fn(m); };
+      return {
+        send(msg) {
+          if (msg.id != null && !msg.method && msg.result) {
+            v2Responses.push(msg);
+            return;
+          }
+          if (msg.method === "initialize") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: {} }));
+          else if (msg.method === "thread/start") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: { threadId: "thr_v2" } }));
+          else if (msg.method === "turn/start") {
+            queueMicrotask(async () => {
+              emit({ jsonrpc: "2.0", id: msg.id, result: { turnId: "turn_v2" } });
+              emit({
+                jsonrpc: "2.0",
+                id: 701,
+                method: "item/commandExecution/requestApproval",
+                params: { command: ["npm", "test"], reason: "Run unit tests" }
+              });
+              emit({
+                jsonrpc: "2.0",
+                id: 702,
+                method: "item/fileChange/requestApproval",
+                params: { reason: "Edit app.js", changes: [{ path: "app.js", diff: "+export const v = 2;" }] }
+              });
+              for (let i = 0; i < 20 && v2Responses.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+              emit({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thr_v2", turn: { status: "completed" } } });
+            });
+          }
+        },
+        onMessage(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        close() {}
+      };
+    }
+  });
+  const seenKinds = [];
+  await v2Codex.runTurn({
+    chatId: "chat_v2_apr",
+    cwd: tmp,
+    text: "run",
+    onApproval: async (req) => {
+      seenKinds.push(req.kind);
+      return { decision: req.kind === "command" ? "approve" : "deny" };
+    }
+  });
+  assert.deepEqual(seenKinds, ["command", "file_change"]);
+  assert.deepEqual(v2Responses.find((r) => r.id === 701)?.result, { decision: "accept" });
+  assert.deepEqual(v2Responses.find((r) => r.id === 702)?.result, { decision: "decline" });
+
+  // 6. Codex v2 `error` notification AND `turn/completed` with `turn.status === "failed"` reject
+  const failNotifCodex = new CodexDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      const emit = (m) => { for (const fn of listeners) fn(m); };
+      return {
+        send(msg) {
+          if (msg.method === "initialize") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: {} }));
+          else if (msg.method === "thread/start") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: { threadId: "thr_err" } }));
+          else if (msg.method === "turn/start") {
+            queueMicrotask(() => {
+              emit({ jsonrpc: "2.0", id: msg.id, result: { turnId: "turn_err" } });
+              emit({ jsonrpc: "2.0", method: "error", params: { error: { message: "Model quota exhausted" } } });
+            });
+          }
+        },
+        onMessage(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        close() {}
+      };
+    }
+  });
+  await assert.rejects(() => failNotifCodex.runTurn({ chatId: "chat_v2_err1", cwd: tmp, text: "hi" }), /quota exhausted/i);
+
+  const failCompletedCodex = new CodexDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      const emit = (m) => { for (const fn of listeners) fn(m); };
+      return {
+        send(msg) {
+          if (msg.method === "initialize") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: {} }));
+          else if (msg.method === "thread/start") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: { threadId: "thr_err2" } }));
+          else if (msg.method === "turn/start") {
+            queueMicrotask(() => {
+              emit({ jsonrpc: "2.0", id: msg.id, result: { turnId: "turn_err2" } });
+              emit({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thr_err2", turn: { status: "failed", error: { message: "Sandbox policy violation" } } } });
+            });
+          }
+        },
+        onMessage(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        close() {}
+      };
+    }
+  });
+  await assert.rejects(() => failCompletedCodex.runTurn({ chatId: "chat_v2_err2", cwd: tmp, text: "hi" }), /Sandbox policy violation/i);
+
+  // 5. Claude stream_event partial deltas AND assistant array content blocks
+  const claudeDeltas = [];
+  const streamEventClaude = new ClaudeDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      return {
+        send() {},
+        onMessage(fn) {
+          listeners.add(fn);
+          queueMicrotask(() => {
+            for (const l of listeners) {
+              l({ type: "stream_event", session_id: "cls_v2", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Hello " } } });
+              l({ type: "stream_event", session_id: "cls_v2", event: { type: "content_block_delta", delta: { type: "text_delta", text: "world!" } } });
+              l({ type: "assistant", session_id: "cls_v2", message: { content: [{ type: "text", text: "Hello world!" }] } });
+              l({ type: "result", session_id: "cls_v2", result: "Hello world!" });
+            }
+          });
+          return () => listeners.delete(fn);
+        },
+        onExit() { return () => {}; },
+        interrupt() {},
+        close() {}
+      };
+    }
+  });
+  const claudeRes1 = await streamEventClaude.runTurn({
+    chatId: "chat_claude_stream",
+    cwd: tmp,
+    text: "hi",
+    onDelta: (d) => claudeDeltas.push(d.delta)
+  });
+  assert.equal(claudeRes1.text, "Hello world!");
+  assert.equal(claudeDeltas.join(""), "Hello world!");
+
+  // Array assistant.message.content without partial stream_events
+  const arrayOnlyClaude = new ClaudeDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      return {
+        send() {},
+        onMessage(fn) {
+          listeners.add(fn);
+          queueMicrotask(() => {
+            for (const l of listeners) {
+              l({ type: "assistant", session_id: "cls_arr", message: { content: [{ type: "text", text: "Part A. " }, { type: "text", text: "Part B." }] } });
+              l({ type: "result", session_id: "cls_arr", result: "Part A. Part B." });
+            }
+          });
+          return () => listeners.delete(fn);
+        },
+        onExit() { return () => {}; },
+        interrupt() {},
+        close() {}
+      };
+    }
+  });
+  const claudeRes2 = await arrayOnlyClaude.runTurn({ chatId: "chat_claude_arr", cwd: tmp, text: "hi" });
+  assert.equal(claudeRes2.text, "Part A. Part B.");
 });

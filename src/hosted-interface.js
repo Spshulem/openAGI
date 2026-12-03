@@ -1162,6 +1162,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   };
   let localFilesNode = null;
   let codingImportCapability = null;
+  let codingDirectCapability = null;
   const activeNodeCapabilityProviders = () => {
     const providers = new Map();
     if (mobileProfile) return providers;
@@ -1175,11 +1176,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       providers.set(CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability({
         hostNodeId: localIdentity.nodeId
       }));
-      providers.set(CODING_DIRECT_CAPABILITY_ID, createCodingDirectCapability({
+      codingDirectCapability ??= createCodingDirectCapability({
         hostNodeId: localIdentity.nodeId,
         dataDir,
         ...(options.codingDirectOptions ?? {})
-      }));
+      });
+      providers.set(CODING_DIRECT_CAPABILITY_ID, codingDirectCapability);
       if (process.platform === "darwin") providers.set("self-fix", selfFixProvider);
     }
     if (process.env.OPENAGI_FLEET_SUPERVISOR === "1" && !process.env.OPENAGI_FLEET_NODE && runtime.fleetSupervisor) {

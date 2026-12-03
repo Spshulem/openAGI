@@ -14,6 +14,24 @@ import { promisify } from "node:util";
 import { ensureDir, safeFilename } from "../../file-utils.js";
 import { isSecretFile } from "../redact.js";
 
+const WORKTREE_EXTRA_SECRET_BASENAMES = new Set([
+  ".npmrc",
+  ".netrc",
+  ".pypirc",
+  ".yarnrc.yml",
+  ".dockercfg",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa"
+]);
+
+export function isWorktreeSecretFile(filePath) {
+  if (isSecretFile(filePath)) return true;
+  const base = path.basename(String(filePath ?? "")).trim().toLowerCase();
+  return Boolean(base) && WORKTREE_EXTRA_SECRET_BASENAMES.has(base);
+}
+
 const execFile = promisify(execFileCb);
 
 export class DirectWorktreeError extends Error {
@@ -126,7 +144,7 @@ function copySafeWorktreeIncludes(repoDir, destDir, { allowSecretCopy = false } 
       continue;
     }
 
-    if (!allowSecretCopy && isSecretFile(realSrc)) {
+    if (!allowSecretCopy && isWorktreeSecretFile(realSrc)) {
       skippedSecrets.push(normalized);
       continue;
     }
@@ -167,7 +185,7 @@ function copySafeWorktreeIncludes(repoDir, destDir, { allowSecretCopy = false } 
             warnings.push(`Rejected escaping nested path in .worktreeinclude: ${nextRel}`);
             continue;
           }
-          if (!allowSecretCopy && isSecretFile(nextRealSrc)) {
+          if (!allowSecretCopy && isWorktreeSecretFile(nextRealSrc)) {
             skippedSecrets.push(nextRel);
             continue;
           }

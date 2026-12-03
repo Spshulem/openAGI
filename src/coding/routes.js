@@ -138,10 +138,10 @@ export function createCodingRoute({
           });
           if (body.wait === true) {
             await chatQueue.drain(started.chat.chatId);
-            receipt = chatQueue.list(started.chat.chatId).find((i) => i.requestId === requestId) ?? enq.item;
+            receipt = chatQueue.list(started.chat.chatId).find((i) => i.requestId === requestId) ?? enq.receipt;
           } else {
             chatQueue.drain(started.chat.chatId).catch(() => {});
-            receipt = enq.item;
+            receipt = enq.receipt;
           }
         }
         return ok({ ...started, receipt }, 201);
