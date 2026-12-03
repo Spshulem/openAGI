@@ -11,6 +11,8 @@ export class PaseoStreamBridge {
     approvalStore,
     hostNodeId = "local",
     serverId = "local",
+    url = null,
+    password = null,
     clientFactory = null,
     onEvent = () => {}
   } = {}) {
@@ -18,24 +20,35 @@ export class PaseoStreamBridge {
     this.approvalStore = approvalStore;
     this.hostNodeId = hostNodeId;
     this.serverId = serverId;
+    this.defaultUrl = url;
+    this.defaultPassword = password;
     this.clientFactory = clientFactory;
     this.onEvent = onEvent;
     this.client = null;
     this.connected = false;
+    this.connecting = null;
     this.unsubscribe = null;
   }
 
-  async connect({ url = "ws://127.0.0.1:6767/ws", password = null } = {}) {
+  async connect({ url = this.defaultUrl ?? "ws://127.0.0.1:6767/ws", password = this.defaultPassword ?? null } = {}) {
     if (this.connected) return;
-    const factory = this.clientFactory ?? (await import("@getpaseo/client")).createPaseoClient;
-    this.client = factory({ url, password, reconnect: { enabled: true }, connectTimeoutMs: 5000 });
-    await this.client.connect();
-    this.connected = true;
+    if (this.connecting) return this.connecting;
+    this.connecting = (async () => {
+      const factory = this.clientFactory ?? (await import("@getpaseo/client")).createPaseoClient;
+      this.client = factory({ url, password, reconnect: { enabled: true }, connectTimeoutMs: 5000 });
+      await this.client.connect();
+      this.connected = true;
 
-    if (typeof this.client.onStream === "function") {
-      this.unsubscribe = this.client.onStream((frame) => {
-        this.handleStreamFrame(frame).catch(() => {});
-      });
+      if (typeof this.client.onStream === "function") {
+        this.unsubscribe = this.client.onStream((frame) => {
+          this.handleStreamFrame(frame).catch(() => {});
+        });
+      }
+    })();
+    try {
+      await this.connecting;
+    } finally {
+      this.connecting = null;
     }
   }
 
@@ -100,6 +113,9 @@ export class PaseoStreamBridge {
   asWriteRunner() {
     return {
       sendTurn: async ({ chat, requestId, text, activeTurnBehavior = "queue" }) => {
+        if (!this.connected && this.defaultUrl) {
+          await this.connect({ url: this.defaultUrl, password: this.defaultPassword });
+        }
         if (!this.client || !this.connected) {
           throw new Error("Paseo stream client is not connected.");
         }
@@ -119,6 +135,40 @@ export class PaseoStreamBridge {
         if (typeof this.client.agents?.interrupt === "function") {
           await this.client.agents.interrupt(agentId);
         }
+      }
+    };
+  }
+
+  createFailoverCallbacks() {
+    return {
+      parkOldWriter: async ({ chat, oldBinding }) => {
+        if (!this.connected && this.defaultUrl) {
+          await this.connect({ url: this.defaultUrl, password: this.defaultPassword });
+        }
+        if (oldBinding?.runner === "paseo" && this.connected && typeof this.client?.agents?.interrupt === "function") {
+          const rawRef = String(oldBinding.externalRef ?? "");
+          const agentId = rawRef.includes(".") ? rawRef.split(".").slice(1).join(".") : rawRef;
+          if (agentId) await this.client.agents.interrupt(agentId);
+        }
+      },
+      createSuccessor: async ({ chat, targetRunner, targetProvider, targetModel, brief }) => {
+        if (targetRunner !== "paseo") return null;
+        if (!this.connected && this.defaultUrl) {
+          await this.connect({ url: this.defaultUrl, password: this.defaultPassword });
+        }
+        if (!this.connected || typeof this.client?.agents?.create !== "function") return null;
+        const workspace = chat.workspaceId
+          ? this.store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId)
+          : null;
+        const created = await this.client.agents.create({
+          provider: targetModel ? `${targetProvider}/${targetModel}` : targetProvider,
+          title: chat.title,
+          cwd: workspace?.cwd ?? undefined,
+          initialPrompt: brief ? `Continuing prior context:\n${brief}` : undefined
+        });
+        const newId = created?.id ?? created?.agentId ?? null;
+        if (!newId) return null;
+        return { externalRef: `${this.serverId}.${newId}`, mode: "linked_live" };
       }
     };
   }

@@ -45,7 +45,34 @@ export class CodingChatQueue {
     this.queues = new Map();
     this.draining = new Set();
     this.activeControllers = new Map();
+    this.holdTimers = new Map();
     this._loadAll();
+  }
+
+  _clearHoldTimer(chatId) {
+    const existing = this.holdTimers.get(chatId);
+    if (existing) {
+      clearTimeout(existing);
+      this.holdTimers.delete(chatId);
+    }
+  }
+
+  _scheduleHoldWakeup(chatId, heldUntilIso) {
+    this._clearHoldTimer(chatId);
+    const deadlineMs = Date.parse(heldUntilIso ?? "");
+    if (!Number.isFinite(deadlineMs)) return;
+    const delayMs = Math.max(10, deadlineMs - this.now() + 5);
+    const timer = setTimeout(() => {
+      this.holdTimers.delete(chatId);
+      this.drain(chatId).catch(() => {});
+    }, delayMs);
+    timer.unref?.();
+    this.holdTimers.set(chatId, timer);
+  }
+
+  close() {
+    for (const timer of this.holdTimers.values()) clearTimeout(timer);
+    this.holdTimers.clear();
   }
 
   _filePath(chatId) {
@@ -194,6 +221,7 @@ export class CodingChatQueue {
     item.revision += 1;
     this._save(chatId);
     this._emit(chatId);
+    this._scheduleHoldWakeup(chatId, item.heldUntil);
     return { ...item };
   }
 
@@ -291,9 +319,17 @@ export class CodingChatQueue {
           }
         }
         const next = items.find((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
-        if (!next) break;
+        if (!next) {
+          this._clearHoldTimer(chatId);
+          break;
+        }
         // An active edit hold blocks the queue head so old text never dispatches.
-        if (next.status === "editing") break;
+        // Schedule an automatic wake-up at heldUntil so abandoned edits auto-release.
+        if (next.status === "editing") {
+          this._scheduleHoldWakeup(chatId, next.heldUntil);
+          break;
+        }
+        this._clearHoldTimer(chatId);
 
         next.status = "dispatching";
         next.error = null;

@@ -50,7 +50,12 @@ export class CodingApprovalStore {
   } = {}) {
     const id = approvalId ?? createCanonicalId("apr");
     const existing = this.cards.get(id);
-    if (existing) return { ...existing };
+    if (existing) {
+      if (existing.status === "pending" && typeof onResolve === "function") {
+        this.handlers.set(id, onResolve);
+      }
+      return { ...existing };
+    }
 
     const isAgyStandalone = sourceKind === "antigravity" && readOnlyExternal;
     const card = {
@@ -119,10 +124,16 @@ export class CodingApprovalStore {
 
     const work = (async () => {
       const handler = this.handlers.get(approvalId);
-      if (handler) {
-        await handler({ approvalId, decision, answer, decidedBy });
-        this.handlers.delete(approvalId);
+      if (typeof handler !== "function") {
+        return {
+          ok: false,
+          status: 503,
+          error: "approval_handler_unavailable",
+          detail: "No live downstream provider handler is attached for this approval (provider must reconnect and re-emit)."
+        };
       }
+      await handler({ approvalId, decision, answer, decidedBy });
+      this.handlers.delete(approvalId);
       card.status = decision === "deny" ? "denied" : "approved";
       card.decision = decision;
       card.answer = answer;

@@ -6,6 +6,16 @@
 import { nowIso } from "../utils.js";
 import { redactCodingText } from "./redact.js";
 
+export class FailoverError extends Error {
+  constructor(code, status, message, extra = {}) {
+    super(message);
+    this.name = "FailoverError";
+    this.code = code;
+    this.status = status;
+    Object.assign(this, extra);
+  }
+}
+
 export function buildRedactedHandoffBrief(store, chatId, { maxTurns = 6, maxChars = 2400 } = {}) {
   const { events } = store.readEvents(chatId, { limit: 40 });
   const recent = events
@@ -24,11 +34,19 @@ export async function failoverCodingChat({
   targetModel = null,
   targetHostNodeId = null,
   reason = "provider_usage_limit",
-  parkOldWriter = async () => {},
+  parkOldWriter = null,
   createSuccessor = null
 } = {}) {
   const chat = store.getChat(chatId);
-  if (!chat) throw new Error(`Unknown chatId: ${chatId}`);
+  if (!chat) throw new FailoverError("chat_not_found", 404, `Unknown chatId: ${chatId}`);
+
+  if (typeof parkOldWriter !== "function" || typeof createSuccessor !== "function") {
+    throw new FailoverError(
+      "failover_unavailable",
+      503,
+      "Failover requires configured writer park and successor provisioning callbacks; original session was left unchanged."
+    );
+  }
 
   const oldBinding = chat.executionBinding ?? null;
   const hostNodeId = targetHostNodeId ?? oldBinding?.hostNodeId ?? chat.hostNodeId ?? "local";
@@ -48,21 +66,26 @@ export async function failoverCodingChat({
     // 2. Build bounded redacted context brief for the successor provider.
     const brief = buildRedactedHandoffBrief(store, chatId);
 
-    // 3. Provision successor external handle if needed.
-    let successorRef = null;
-    let successorMode = targetRunner === "direct" ? "direct_owned" : "linked_live";
-    if (typeof createSuccessor === "function") {
-      const created = await createSuccessor({
-        chat,
-        targetRunner,
-        targetProvider,
-        targetModel,
-        hostNodeId,
-        brief
-      });
-      successorRef = created?.externalRef ?? null;
-      if (created?.mode) successorMode = created.mode;
+    // 3. Provision successor external handle and fail closed if none is returned.
+    const created = await createSuccessor({
+      chat,
+      targetRunner,
+      targetProvider,
+      targetModel,
+      hostNodeId,
+      brief
+    });
+    const successorRef = typeof created?.externalRef === "string" && created.externalRef.trim()
+      ? created.externalRef.trim()
+      : null;
+    if (!successorRef) {
+      throw new FailoverError(
+        "failover_successor_failed",
+        503,
+        "Successor runner did not return a valid session handle; original chat binding was preserved."
+      );
     }
+    const successorMode = created?.mode || (targetRunner === "direct" ? "direct_owned" : "linked_live");
 
     // 4. Write canonical failover_handoff divider on the SAME chatId.
     const fromLabel = oldBinding?.runner ? `${oldBinding.runner}/${chat.provider ?? "unknown"}` : (chat.provider ?? "unknown");

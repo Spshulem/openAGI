@@ -5,7 +5,7 @@
 import path from "node:path";
 import { resolveDataDir } from "../data-dir.js";
 import { exportCodingBundle } from "./export.js";
-import { failoverCodingChat } from "./failover.js";
+import { FailoverError, failoverCodingChat } from "./failover.js";
 import { CODING_DIFF_CAPABILITY_ID, readWorktreeDiff } from "./git-diff.js";
 import { previewImport, reconcileRemotePreviewWithStore, runImport, verifyChatResumable } from "./importers/index.js";
 import { LeaseConflictError } from "./leases.js";
@@ -231,13 +231,22 @@ export function createCodingRoute({
               if (chat.executionState === "history_only") {
                 return fail(409, "history_only", { reason: chat.historyOnlyReason ?? "unverified" });
               }
+              if (writeRouter && typeof writeRouter.hasRunner === "function" && !writeRouter.hasRunner(chat)) {
+                return fail(501, "runner_unavailable", {
+                  detail: `No live runner registered for '${chat.executionBinding?.runner ?? chat.provider ?? "unknown"}'.`
+                });
+              }
               const body = (await readBody?.()) ?? {};
+              const requestId = body.requestId ?? `req_${Date.now()}`;
               const enq = chatQueue.enqueue(chatId, {
-                requestId: body.requestId,
+                requestId,
                 text: body.text,
                 senderDevice: body.senderDevice ?? actor ?? "mac",
                 sendNow: body.sendNow === true
               });
+              if (body.sendNow === true && !enq.deduped) {
+                await chatQueue.sendNow(chatId, requestId);
+              }
               if (body.autoDrain !== false) {
                 chatQueue.drain(chatId).catch(() => {});
               }
@@ -281,6 +290,11 @@ export function createCodingRoute({
             });
           }
           const body = (await readBody?.()) ?? {};
+          if (writeRouter && typeof writeRouter.hasRunner === "function" && !writeRouter.hasRunner(chat)) {
+            return fail(501, "runner_unavailable", {
+              detail: `No live runner registered for '${chat.executionBinding?.runner ?? chat.provider ?? "unknown"}'.`
+            });
+          }
           if (chatQueue) {
             const requestId = body.requestId ?? `req_${Date.now()}`;
             const enq = chatQueue.enqueue(chatId, {
@@ -289,6 +303,9 @@ export function createCodingRoute({
               senderDevice: body.senderDevice ?? actor ?? "mac",
               sendNow: body.sendNow === true
             });
+            if (body.sendNow === true && !enq.deduped) {
+              await chatQueue.sendNow(chatId, requestId);
+            }
             if (body.wait === true) {
               await chatQueue.drain(chatId);
               const updated = chatQueue.list(chatId).find((i) => i.requestId === requestId);
@@ -406,7 +423,12 @@ export function createCodingRoute({
 
       return fail(404, "Unknown coding API route.");
     } catch (err) {
-      if (err instanceof CodingQueueError || err instanceof LeaseConflictError || err instanceof WriteRouteRefusedError) {
+      if (
+        err instanceof CodingQueueError
+        || err instanceof LeaseConflictError
+        || err instanceof WriteRouteRefusedError
+        || err instanceof FailoverError
+      ) {
         return fail(err.status ?? 409, err.code ?? "conflict", { detail: err.message });
       }
       return fail(500, String(err?.message ?? err ?? "Coding API error").slice(0, 240));

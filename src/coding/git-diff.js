@@ -2,7 +2,7 @@
 // Always runs with `--no-optional-locks` so it NEVER mutates `.git/index` or
 // interferes with a concurrent Paseo/Codex/Claude/Direct writer in a worktree.
 
-import { execFile as execFileCb } from "node:child_process";
+import { execFile as execFileCb, spawn } from "node:child_process";
 import fs from "node:fs";
 import { promisify } from "node:util";
 import { redactCodingText } from "./redact.js";
@@ -20,6 +20,65 @@ async function gitReadOnly(cwd, args, { maxBuffer = 2 * 1024 * 1024 } = {}) {
     env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" }
   });
   return String(stdout ?? "");
+}
+
+function gitReadOnlyBounded(cwd, args, { maxCaptureBytes = MAX_DIFF_BYTES * 2, timeoutMs = 15_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", ["--no-optional-locks", ...args], {
+      cwd,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    const chunks = [];
+    let collected = 0;
+    let truncated = false;
+    let stderr = "";
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill("SIGTERM"); } catch {}
+      reject(new Error("git diff timed out"));
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout.on("data", (buf) => {
+      if (truncated) return;
+      const remaining = maxCaptureBytes - collected;
+      if (buf.length <= remaining) {
+        chunks.push(buf);
+        collected += buf.length;
+      } else {
+        if (remaining > 0) {
+          chunks.push(buf.subarray(0, remaining));
+          collected += remaining;
+        }
+        truncated = true;
+        try { child.kill("SIGTERM"); } catch {}
+      }
+    });
+    child.stderr.on("data", (buf) => {
+      if (stderr.length < 2048) stderr += buf.toString("utf8");
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const output = Buffer.concat(chunks).toString("utf8");
+      if (truncated || code === 0) {
+        resolve({ output, truncated });
+      } else {
+        reject(new Error(stderr.trim() || `git exited with code ${code}`));
+      }
+    });
+  });
 }
 
 export async function readWorktreeDiff({ cwd, maxBytes = MAX_DIFF_BYTES } = {}) {
@@ -61,14 +120,32 @@ export async function readWorktreeDiff({ cwd, maxBytes = MAX_DIFF_BYTES } = {}) 
     files.push({ path: filePath, status: code.trim() || "M", ...stat });
   }
 
-  let rawDiff = await gitReadOnly(cwd, ["diff", "HEAD"]).catch(async () =>
-    gitReadOnly(cwd, ["diff"]).catch(() => "")
-  );
-  const redacted = redactCodingText(rawDiff);
-  rawDiff = redacted.text;
-
   const limit = Math.max(4096, Math.min(MAX_DIFF_BYTES, Number(maxBytes) || MAX_DIFF_BYTES));
-  let truncated = false;
+  const captureCeiling = Math.max(limit * 2, 1024 * 1024);
+  let diffResult;
+  try {
+    diffResult = await gitReadOnlyBounded(cwd, ["diff", "HEAD"], { maxCaptureBytes: captureCeiling });
+  } catch {
+    try {
+      diffResult = await gitReadOnlyBounded(cwd, ["diff"], { maxCaptureBytes: captureCeiling });
+    } catch (err) {
+      return {
+        ok: false,
+        error: "git_diff_failed",
+        detail: String(err?.message ?? err).slice(0, 200),
+        cwd,
+        branch,
+        files,
+        fileCount: files.length,
+        diff: "",
+        truncated: false
+      };
+    }
+  }
+  const redacted = redactCodingText(diffResult.output);
+  let rawDiff = redacted.text;
+
+  let truncated = Boolean(diffResult.truncated);
   if (Buffer.byteLength(rawDiff, "utf8") > limit) {
     rawDiff = rawDiff.slice(0, limit);
     truncated = true;

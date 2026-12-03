@@ -45,6 +45,12 @@ export class CodingWriteRouter {
     this.runners.set(String(name).toLowerCase(), runner);
   }
 
+  hasRunner(chat) {
+    const runnerKey = String(chat?.executionBinding?.runner ?? chat?.provider ?? "").toLowerCase();
+    const runner = this.runners.get(runnerKey);
+    return Boolean(runner && typeof runner.sendTurn === "function");
+  }
+
   async preflight(chat) {
     if (!chat) {
       throw new WriteRouteRefusedError("chat_not_found", "Chat not found.", { status: 404 });
@@ -131,6 +137,32 @@ export class CodingWriteRouter {
       requestId
     });
 
+    const turnController = new AbortController();
+    const forwardCallerAbort = () => turnController.abort(signal?.reason);
+    if (signal) {
+      if (signal.aborted) turnController.abort(signal.reason);
+      else signal.addEventListener("abort", forwardCallerAbort, { once: true });
+    }
+
+    let leaseLostError = null;
+    const ttlMs = Math.max(1000, Number(this.leaseManager.defaultTtlMs) || 600_000);
+    const renewEveryMs = Math.max(25, Math.floor(ttlMs / 3));
+    const renewTimer = setInterval(() => {
+      try {
+        this.leaseManager.renew({ chatId, leaseId: lease.leaseId, ttlMs });
+      } catch (err) {
+        leaseLostError = err;
+        clearInterval(renewTimer);
+        turnController.abort(err);
+        if (typeof runner.interruptTurn === "function") {
+          Promise.resolve(runner.interruptTurn({ chat })).catch(() => {});
+        } else if (typeof runner.interrupt === "function") {
+          Promise.resolve(runner.interrupt(chatId)).catch(() => {});
+        }
+      }
+    }, renewEveryMs);
+    renewTimer.unref?.();
+
     try {
       await this.store.appendEvent(chatId, {
         type: "message",
@@ -148,13 +180,15 @@ export class CodingWriteRouter {
         senderDevice,
         activeTurnBehavior,
         fencingToken: lease.fencingToken,
-        signal,
+        signal: turnController.signal,
         onDelta: (delta) => {
+          if (leaseLostError) throw leaseLostError;
           this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
           this.onEvent("coding-event", { chatId, requestId, delta });
         }
       });
 
+      if (leaseLostError) throw leaseLostError;
       this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
 
       if (result?.replyText) {
@@ -177,9 +211,12 @@ export class CodingWriteRouter {
         result
       };
     } catch (err) {
+      if (leaseLostError) throw leaseLostError;
       if (err instanceof LeaseConflictError || err instanceof WriteRouteRefusedError) throw err;
       throw err;
     } finally {
+      clearInterval(renewTimer);
+      if (signal) signal.removeEventListener("abort", forwardCallerAbort);
       this.leaseManager.release({ chatId, leaseId: lease.leaseId });
     }
   }

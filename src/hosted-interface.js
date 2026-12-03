@@ -38,6 +38,7 @@ import { WriterLeaseManager } from "./coding/leases.js";
 import { CodingApprovalStore } from "./coding/approvals.js";
 import { CodingWriteRouter } from "./coding/write-router.js";
 import { CodingChatQueue } from "./coding/queue.js";
+import { PaseoStreamBridge } from "./coding/paseo-stream.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { resolveQuietTimeZone } from "./fleet/notify.js";
@@ -198,6 +199,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   let codingApprovals = null;
   let codingWriteRouter = null;
   let codingChatQueue = null;
+  let codingPaseoBridge = null;
   const getCodingStore = () => {
     if (!codingStore) {
       codingStore = new CodingStore({ dataDir, ...(options.codingStoreOptions ?? {}) });
@@ -217,12 +219,45 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     }
     return codingApprovals;
   };
+  const getCodingPaseoBridge = () => {
+    if (!codingPaseoBridge) {
+      const fleetPaseo = runtime.fleetSupervisor?.config?.paseo ?? null;
+      const paseoUrl = options.codingPaseoUrl
+        ?? fleetPaseo?.url
+        ?? process.env.OPENAGI_PASEO_URL
+        ?? process.env.PASEO_URL
+        ?? null;
+      const paseoPassword = options.codingPaseoPassword
+        ?? fleetPaseo?.password
+        ?? process.env.OPENAGI_PASEO_PASSWORD
+        ?? process.env.PASEO_PASSWORD
+        ?? null;
+      if (paseoUrl || options.codingPaseoClientFactory) {
+        codingPaseoBridge = new PaseoStreamBridge({
+          store: getCodingStore(),
+          approvalStore: getCodingApprovals(),
+          hostNodeId: localIdentity?.nodeId ?? "local",
+          serverId: options.codingPaseoServerId ?? "local",
+          url: paseoUrl ?? "ws://127.0.0.1:6767/ws",
+          password: paseoPassword,
+          clientFactory: options.codingPaseoClientFactory ?? null,
+          onEvent: (ev, payload) => events.emit(ev, payload)
+        });
+      }
+    }
+    return codingPaseoBridge;
+  };
   const getCodingWriteRouter = () => {
     if (!codingWriteRouter) {
+      const bridge = getCodingPaseoBridge();
+      const runners = {
+        ...(bridge ? { paseo: bridge.asWriteRunner() } : {}),
+        ...(options.codingRunners ?? {})
+      };
       codingWriteRouter = new CodingWriteRouter({
         store: getCodingStore(),
         leaseManager: getCodingLeases(),
-        runners: options.codingRunners ?? {},
+        runners,
         onEvent: (ev, payload) => events.emit(ev, payload)
       });
     }
@@ -235,6 +270,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         writeRouter: getCodingWriteRouter(),
         onChange: (payload) => events.emit("coding-queue", payload)
       });
+      codingChatQueue.restoreOnBoot({ autoDrain: false });
     }
     return codingChatQueue;
   };
@@ -284,6 +320,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       resolve: (...a) => getCodingApprovals().resolve(...a)
     },
     writeRouter: {
+      hasRunner: (...a) => getCodingWriteRouter().hasRunner(...a),
       sendTurn: (...a) => getCodingWriteRouter().sendTurn(...a),
       interruptActiveTurn: (...a) => getCodingWriteRouter().interruptActiveTurn(...a)
     },
@@ -298,7 +335,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     },
     nodeDispatch: (nodeId, capability, operation, payload, opts) => nodeControlBroker.dispatch(nodeId, capability, operation, payload, opts),
     localHostNodeId: () => localIdentity.nodeId,
-    importerOptions: () => options.codingImporterOptions ?? {}
+    importerOptions: () => options.codingImporterOptions ?? {},
+    failoverCallbacks: () => {
+      if (typeof options.codingFailoverCallbacks === "function") return options.codingFailoverCallbacks();
+      if (options.codingFailoverCallbacks && typeof options.codingFailoverCallbacks === "object") return options.codingFailoverCallbacks;
+      const bridge = getCodingPaseoBridge();
+      return bridge ? bridge.createFailoverCallbacks() : {};
+    }
   });
   const nodeReconnect = options.nodeReconnect ?? new NodeReconnectManager({
     mainNodeId: localIdentity.nodeId,
