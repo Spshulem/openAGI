@@ -78,9 +78,11 @@ function extractBlocks(content, { includeThinking = false } = {}) {
   return { text: textParts.join("\n").trim(), toolCalls };
 }
 
-export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, sessionId, includeThinking = false } = {}) {
+export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, expectedInode = null, sessionId, includeThinking = false } = {}) {
   const stat = fs.statSync(filePath);
-  const safeOffset = startByteOffset > stat.size ? 0 : startByteOffset;
+  const currentInode = Number(stat.ino) || 0;
+  const inodeChanged = Boolean(expectedInode && currentInode && Number(expectedInode) !== currentInode);
+  const safeOffset = (inodeChanged || startByteOffset > stat.size) ? 0 : startByteOffset;
   const fd = fs.openSync(filePath, "r");
   let buf = Buffer.alloc(0);
   try {
@@ -322,9 +324,10 @@ export async function scanClaudeSource({
       createdAt: peek.meta.createdAt ?? updatedAt,
       updatedAt,
       estimatedBytes: item.stat.size,
-      loadEvents: async ({ startByteOffset = 0 } = {}) => {
+      loadEvents: async ({ startByteOffset = 0, expectedInode = null } = {}) => {
         const parsed = parseClaudeTranscriptChunk(item.filePath, {
           startByteOffset,
+          expectedInode,
           sessionId: item.id,
           includeThinking
         });

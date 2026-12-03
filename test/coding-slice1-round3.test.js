@@ -11,6 +11,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { exportCodingBundle } from "../src/coding/export.js";
+import { parseCodexRolloutChunk, scanCodexSource } from "../src/coding/importers/codex.js";
 import { previewImport, runImport } from "../src/coding/importers/index.js";
 import { scanPaseoSource } from "../src/coding/importers/paseo.js";
 import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability, pullRemoteImport } from "../src/coding/remote-import.js";
@@ -219,4 +221,144 @@ test("PR #426 round-3 regressions: remote verify-resumable, lossless chunked art
   assert.equal(second.event.seq, 2);
   const after1 = recStore2.readEvents(recChat.chatId, { afterSeq: 1 });
   assert.deepEqual(after1.events.map((e) => e.seq), [2]);
+});
+
+test("PR #426 round-4 regressions: inode reset, archive search sync, custom_tool_call input, --no-archived CLI flag, epoch-second catalog ts, remote lifecycle refresh, event fragment reassembly, real writer locks, non-empty export rejection, and O(1) dedup cache", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice1-r4-"));
+  const dataDir = path.join(tmp, "hub");
+  const store = new CodingStore({ dataDir });
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Replaced transcript file with larger size & different inode resets byteOffset to 0
+  const claudeHome = path.join(tmp, "claude-inode");
+  const workDir = path.join(tmp, "repo-r4");
+  fs.mkdirSync(path.join(claudeHome, "projects", "p1"), { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  const claudePath = path.join(claudeHome, "projects", "p1", "sess-replace.jsonl");
+  fs.writeFileSync(claudePath, JSON.stringify({
+    type: "user", uuid: "u1", cwd: workDir, timestamp: "2026-12-01T12:00:00Z",
+    message: { content: [{ type: "text", text: "Old message" }] }
+  }) + "\n", "utf8");
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome } });
+  const replacedChat = store.listAllChats().find((c) => c.provider === "claude");
+  assert.equal(store.readAllEvents(replacedChat.chatId).length, 1);
+  // Atomically replace via rename to a new inode with a LARGER file
+  const replacementTmp = path.join(tmp, "replacement.jsonl");
+  fs.writeFileSync(replacementTmp, JSON.stringify({
+    type: "user", uuid: "u_new_1", cwd: workDir, timestamp: "2026-12-01T12:01:00Z",
+    message: { content: [{ type: "text", text: "Brand new much longer replacement message ".repeat(10) }] }
+  }) + "\n", "utf8");
+  fs.renameSync(replacementTmp, claudePath);
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome } });
+  assert.equal(store.readAllEvents(replacedChat.chatId).some((e) => e.text.includes("Brand new much longer")), true);
+
+  // 2. Updating archivedAt refreshes search index (archived excluded when includeArchived: false, restored when unarchived)
+  await store.appendEvent(replacedChat.chatId, { type: "message", role: "assistant", text: "unique_archive_flip_needle", sourceEventKey: "k_arch_1" });
+  assert.equal((await store.search("unique_archive_flip_needle", { includeArchived: false })).length, 1);
+  store.updateChat(replacedChat.chatId, { archivedAt: "2026-12-02T00:00:00Z", status: "archived" });
+  assert.equal((await store.search("unique_archive_flip_needle", { includeArchived: false })).length, 0);
+  assert.equal((await store.search("unique_archive_flip_needle", { includeArchived: true })).length, 1);
+  store.updateChat(replacedChat.chatId, { archivedAt: null, status: "idle" });
+  assert.equal((await store.search("unique_archive_flip_needle", { includeArchived: false })).length, 1);
+
+  // 3. Codex custom_tool_call reads payload.input (preserving preview & PR link)
+  const customFile = path.join(tmp, "rollout-custom.jsonl");
+  fs.writeFileSync(customFile, JSON.stringify({
+    type: "response_item",
+    timestamp: "2026-12-01T12:00:00Z",
+    payload: { type: "custom_tool_call", name: "exec", input: "attach_artifact https://github.com/acme/demo/pull/777" }
+  }) + "\n", "utf8");
+  const customParsed = parseCodexRolloutChunk(customFile, { startByteOffset: 0, sessionId: "s_cust" });
+  assert.equal(customParsed.events.length, 1);
+  assert.match(customParsed.events[0].toolCalls[0].argumentsPreview, /attach_artifact/);
+  assert.ok(customParsed.prRefs.includes("acme/demo#777"));
+
+  // 4. Codex catalog integer epoch-seconds `updated_at` converts to ms properly & real writer-lock file classifies history_only
+  const codexHome = path.join(tmp, "codex-r4");
+  fs.mkdirSync(path.join(codexHome, "sessions", "2026", "12", "01"), { recursive: true });
+  fs.mkdirSync(path.join(codexHome, "thread-writer-locks"), { recursive: true });
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(path.join(codexHome, "state_5.sqlite"));
+  db.exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, updated_at INTEGER, cwd TEXT, title TEXT, archived INTEGER, source TEXT, originator TEXT);`);
+  // Jan 1 2020 in epoch seconds = 1577836800
+  db.prepare(`INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run("old_2020", null, 1577836800, workDir, "Old 2020 thread", 0, "cli", "codex_cli_rs");
+  const lockedRollout = path.join(codexHome, "sessions", "2026", "12", "01", "rollout-2026-12-01T00-00-00-019c7777-7777-7000-8000-000000000007.jsonl");
+  fs.writeFileSync(lockedRollout, JSON.stringify({ type: "session_meta", payload: { cwd: workDir, originator: "codex_cli_rs", source: "cli" } }) + "\n", "utf8");
+  db.close();
+  // Hold an open fd on the lock file in this process so lsof detects our live PID holding it
+  const lockFile = path.join(codexHome, "thread-writer-locks", "019c7777-7777-7000-8000-000000000007.lock");
+  const lockFd = fs.openSync(lockFile, "w");
+  t.after(() => { try { fs.closeSync(lockFd); } catch {} });
+
+  const codexScan = await scanCodexSource({ codexHome, hostNodeId: "local", sinceMs: Date.parse("2025-01-01T00:00:00Z") });
+  assert.equal(codexScan.candidates.some((c) => c.externalId === "old_2020"), false, "2020 epoch-seconds thread must be excluded by 2025 sinceMs");
+  const lockedCand = codexScan.candidates.find((c) => c.externalId === "019c7777-7777-7000-8000-000000000007");
+  assert.equal(lockedCand.executionState, "history_only");
+  assert.equal(lockedCand.historyOnlyReason, "writer_locked");
+
+  // 5. Remote reimport refreshes lifecycle state AND reassembles oversized events as ONE canonical event
+  const paseoHome = path.join(tmp, "paseo-rem-r4");
+  fs.mkdirSync(path.join(paseoHome, "agents"), { recursive: true });
+  fs.writeFileSync(path.join(paseoHome, "agents", "ag_rem.json"), JSON.stringify({
+    id: "ag_rem", title: "Remote Paseo", provider: "codex", status: "idle", cwd: workDir
+  }), "utf8");
+  const bigClaudeHome = path.join(tmp, "claude-big-ev");
+  fs.mkdirSync(path.join(bigClaudeHome, "projects", "p1"), { recursive: true });
+  fs.writeFileSync(path.join(bigClaudeHome, "projects", "p1", "sess-huge.jsonl"), JSON.stringify({
+    type: "assistant", uuid: "u_huge", cwd: workDir, timestamp: "2026-12-01T12:00:00Z",
+    message: {
+      content: [
+        { type: "text", text: "HUGE_EVENT_BODY_" + "M".repeat(12_000) },
+        { type: "tool_use", id: "tu_1", name: "Read", input: { file: "a.js" } }
+      ]
+    }
+  }) + "\n", "utf8");
+
+  const remStore = new CodingStore({ dataDir: path.join(tmp, "rem-hub-r4") });
+  t.after(() => remStore.close());
+  const remCap1 = createCodingImportCapability({ hostNodeId: "node_r4", roots: { paseoHome, claudeHome: bigClaudeHome } });
+  await pullRemoteImport({
+    store: remStore,
+    hostNodeId: "node_r4",
+    sources: ["paseo", "claude"],
+    maxChunkBytes: 4096,
+    dispatch: async (_n, _c, op, payload) => remCap1.invoke(op, payload)
+  });
+  const hugeChat = remStore.listAllChats().find((c) => c.provider === "claude");
+  const hugeEvents = remStore.readAllEvents(hugeChat.chatId);
+  assert.equal(hugeEvents.length, 1, "oversized remote event must reassemble into ONE canonical event");
+  assert.ok(hugeEvents[0].text.length > 12_000);
+  assert.equal(hugeEvents[0].toolCalls?.length, 1);
+
+  const remPaseoChat = remStore.listAllChats().find((c) => c.title === "Remote Paseo");
+  assert.equal(remPaseoChat.executionState, "linked_live");
+  // Now archive at remote source and re-import
+  fs.writeFileSync(path.join(paseoHome, "agents", "ag_rem.json"), JSON.stringify({
+    id: "ag_rem", title: "Remote Paseo", provider: "codex", status: "archived", archivedAt: "2026-12-03T00:00:00.000Z", cwd: workDir
+  }), "utf8");
+  const remCap2 = createCodingImportCapability({ hostNodeId: "node_r4", roots: { paseoHome } });
+  await pullRemoteImport({
+    store: remStore,
+    hostNodeId: "node_r4",
+    sources: ["paseo"],
+    dispatch: async (_n, _c, op, payload) => remCap2.invoke(op, payload)
+  });
+  const updatedRemPaseo = remStore.getChat(remPaseoChat.chatId);
+  assert.equal(updatedRemPaseo.archivedAt, "2026-12-03T00:00:00.000Z");
+  assert.equal(updatedRemPaseo.executionState, "history_only");
+
+  // 6. Export refuses reused non-empty destination directory
+  const exportDir = path.join(tmp, "export-once");
+  exportCodingBundle({ store: remStore, outDir: exportDir });
+  assert.throws(
+    () => exportCodingBundle({ store: remStore, outDir: exportDir }),
+    /export_dir_not_empty/
+  );
+
+  // 7. bin/openagi.js parses --no-archived boolean flag
+  const binSrc = fs.readFileSync(new URL("../bin/openagi.js", import.meta.url), "utf8");
+  assert.match(binSrc, /a === "--no-archived".*flags\["no-archived"\] = true/);
 });

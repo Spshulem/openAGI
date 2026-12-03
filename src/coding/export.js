@@ -58,6 +58,14 @@ export function exportCodingBundle({
   if (!outDir || typeof outDir !== "string") throw new Error("exportCodingBundle requires an explicit outDir.");
 
   const resolvedOut = path.resolve(outDir);
+  if (fs.existsSync(resolvedOut)) {
+    const existingEntries = fs.readdirSync(resolvedOut);
+    if (existingEntries.length > 0) {
+      throw new Error(
+        `export_dir_not_empty: Export destination "${resolvedOut}" already contains files. Choose a fresh or empty directory so stale bundle files are never mixed with the new export.`
+      );
+    }
+  }
   const chatsOut = path.join(resolvedOut, "chats");
   const artifactsOut = path.join(resolvedOut, "artifacts");
   ensureDir(chatsOut);

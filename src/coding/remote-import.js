@@ -4,10 +4,12 @@
 // and resumable watermark cursor so crashes/disconnects resume with 0 duplicates.
 
 import crypto from "node:crypto";
+import os from "node:os";
+import path from "node:path";
 import { createCanonicalId, provenanceKey } from "./store.js";
 import { candidateMatchesSelection, discoverLocalSources, previewImport } from "./importers/index.js";
 import { scanPaseoSource } from "./importers/paseo.js";
-import { classifyCodexExecutability, scanCodexSource } from "./importers/codex.js";
+import { classifyCodexExecutability, discoverCodexWriterLocksSync, scanCodexSource } from "./importers/codex.js";
 import { classifyClaudeExecutability, scanClaudeSource } from "./importers/claude.js";
 import { redactCodingEvent, redactCodingText, stripSecretFields } from "./redact.js";
 
@@ -34,43 +36,43 @@ function fitTextToBytes(text, maxUtf8Bytes) {
   return str.slice(0, Math.max(0, end)) + suffix;
 }
 
+function splitUtf8String(raw, chunkBudget) {
+  const slices = [];
+  let offset = 0;
+  while (offset < raw.length) {
+    let end = Math.min(raw.length, offset + chunkBudget);
+    while (end > offset + 1 && Buffer.byteLength(raw.slice(offset, end), "utf8") > chunkBudget) {
+      end = offset + Math.max(1, Math.floor((end - offset) * 0.85));
+    }
+    if (end > offset && end < raw.length) {
+      const code = raw.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    }
+    if (end <= offset) end = offset + 1;
+    slices.push(raw.slice(offset, end));
+    offset = end;
+  }
+  return slices;
+}
+
 function splitEventForBudget(ev, maxEventBytes) {
   const clean = redactCodingEvent(ev).event;
   if (byteSize(clean) <= maxEventBytes) return [clean];
-  // Split oversized text across bounded slices so individual events never
-  // breach the transport limit, preserving distinct sourceEventKeys.
-  const baseShell = { ...clean, text: "" };
-  if (Array.isArray(baseShell.toolCalls)) {
-    baseShell.toolCalls = baseShell.toolCalls.map((tc) => ({
-      ...tc,
-      ...(tc.argumentsPreview ? { argumentsPreview: fitTextToBytes(tc.argumentsPreview, Math.min(4000, Math.floor(maxEventBytes / 4))) } : {}),
-      ...(tc.outputPreview ? { outputPreview: fitTextToBytes(tc.outputPreview, Math.min(4000, Math.floor(maxEventBytes / 4))) } : {})
-    }));
-  }
-  const overhead = byteSize(baseShell) + 64;
-  const textBudget = Math.max(256, maxEventBytes - overhead);
-  const fullText = String(clean.text ?? "");
-  if (!fullText) {
-    return [baseShell];
-  }
-  const parts = [];
-  let offset = 0;
-  let partIdx = 1;
-  while (offset < fullText.length) {
-    let sliceLen = Math.min(fullText.length - offset, textBudget);
-    while (sliceLen > 1 && Buffer.byteLength(fullText.slice(offset, offset + sliceLen), "utf8") > textBudget) {
-      sliceLen = Math.max(1, Math.floor(sliceLen * 0.8));
-    }
-    const chunkText = fullText.slice(offset, offset + sliceLen);
-    parts.push({
-      ...baseShell,
-      text: chunkText,
-      sourceEventKey: clean.sourceEventKey ? `${clean.sourceEventKey}:part${partIdx}` : null
-    });
-    offset += sliceLen;
-    partIdx += 1;
-  }
-  return parts;
+  // Transfer oversized events as explicit fragment envelopes and reassemble
+  // losslessly on the hub before canonical persistence (never duplicating toolCalls
+  // or splitting one logical message into multiple canonical events).
+  const serialized = JSON.stringify(clean);
+  const fragmentId = `evf_${sha256Hex(serialized).slice(0, 16)}`;
+  const overhead = byteSize({ __eventFragment: true, fragmentId, chunkIndex: 999, chunkCount: 999, content: "" }) + 64;
+  const chunkBudget = Math.max(256, maxEventBytes - overhead);
+  const slices = splitUtf8String(serialized, chunkBudget);
+  return slices.map((content, chunkIndex) => ({
+    __eventFragment: true,
+    fragmentId,
+    chunkIndex,
+    chunkCount: slices.length,
+    content
+  }));
 }
 
 function splitArtifactForBudget(art, maxArtifactBytes) {
@@ -167,7 +169,7 @@ function buildByteBoundedRecords({ metadata, events, artifacts, watermark, maxRe
 function normalizeChunkPayload(items) {
   return items.map((item) => ({
     ...item,
-    events: (item.events ?? []).map((ev) => redactCodingEvent(ev).event)
+    events: (item.events ?? []).map((ev) => (ev?.__eventFragment ? ev : redactCodingEvent(ev).event))
   }));
 }
 
@@ -235,7 +237,8 @@ export function createCodingImportCapability({
         if (!candidateMatchesSelection(c, selection)) continue;
         const wmKey = provenanceKey(c.sourceKind, hostNodeId, c.externalId);
         const startByteOffset = Number(watermarks?.[wmKey]?.byteOffset ?? 0) || 0;
-        const loaded = await c.loadEvents({ startByteOffset });
+        const expectedInode = watermarks?.[wmKey]?.inode ?? null;
+        const loaded = await c.loadEvents({ startByteOffset, expectedInode });
         privacy.redactedTokens += loaded?.redactedTokens ?? 0;
 
         // Flatten into byte-bounded records so even oversized chats, messages,
@@ -392,10 +395,16 @@ export function createCodingImportCapability({
               : { executionState: "linked_live", historyOnlyReason: null };
           }
           if (runner === "codex") {
+            const effectiveLocks = writerLocks !== undefined
+              ? writerLocks
+              : discoverCodexWriterLocksSync(
+                  roots.codexHome ?? (process.env.CODEX_HOME || path.join(os.homedir(), ".codex")),
+                  extId ? [extId] : null
+                );
             return classifyCodexExecutability({
               cwd,
               archived,
-              writerLocked: writerLocks instanceof Set ? writerLocks.has(extId) : Boolean(writerLocks?.[extId]),
+              writerLocked: effectiveLocks instanceof Set ? effectiveLocks.has(extId) : Boolean(effectiveLocks?.[extId]),
               originator: meta.originator ?? null,
               source: meta.source ?? null,
               threadSource: meta.threadSource ?? null,
@@ -475,6 +484,7 @@ export async function pullRemoteImport({
   let dedupedAliases = 0;
   let lastPrivacy = { skippedSecretFiles: [], droppedFields: [], redactedTokens: 0 };
   const pendingArtifacts = new Map();
+  const pendingEventFragments = new Map();
 
   store.saveImportJob({
     jobId: activeJobId,
@@ -567,25 +577,81 @@ export async function pullRemoteImport({
         newChats += 1;
       } else {
         const existing = store.getChat(chatId);
-        if (m.metadata && Object.keys(m.metadata).length > 0) {
-          store.updateChat(chatId, { metadata: { ...(existing.metadata ?? {}), ...m.metadata } });
-        }
         const alreadyHas = (existing.provenance ?? []).some(
           (p) => provenanceKey(p.sourceKind, p.hostNodeId ?? existing.hostNodeId, p.externalId) === primaryKey
         );
+        const retiredRefs = Array.isArray(existing.metadata?.failoverRetiredRefs) ? existing.metadata.failoverRetiredRefs : [];
+        const isRetiredPredecessor = retiredRefs.includes(primaryKey)
+          || (Boolean(existing.metadata?.failoverSuccessorRef)
+            && existing.executionBinding?.runner === m.sourceKind
+            && existing.executionBinding?.externalRef
+            && existing.executionBinding.externalRef !== m.externalId);
+        const existingPrimaryRunner = existing.executionBinding?.runner
+          ?? (existing.provenance ?? []).find((p) => p.role === "primary_writer")?.sourceKind
+          ?? null;
+        const isSecondaryBackfill = isRetiredPredecessor
+          || (existing.executionBinding?.runner === "paseo"
+            && existing.executionState === "linked_live"
+            && m.sourceKind !== "paseo");
+        const isPrimarySource = !isRetiredPredecessor
+          && (m.sourceKind === "paseo" || !existingPrimaryRunner || m.sourceKind === existingPrimaryRunner);
+
         if (!alreadyHas) {
           dedupedAliases += 1;
           store.linkProvenance(chatId, {
             sourceKind: m.sourceKind,
             hostNodeId,
             externalId: m.externalId,
-            role: existing.executionBinding?.runner === "paseo" ? "transcript_backfill" : "primary_writer"
+            role: isSecondaryBackfill ? "transcript_backfill" : "primary_writer"
           });
         }
+        const mergedMetadata = {
+          ...(existing.metadata ?? {}),
+          ...(m.metadata ?? {})
+        };
+        const patch = {
+          prRefs: m.prRefs ?? [],
+          ...(Object.keys(mergedMetadata).length ? { metadata: mergedMetadata } : {}),
+          ...(m.workspace?.branch && !existing.branch ? { branch: m.workspace.branch } : {}),
+          ...(m.model && !existing.model ? { model: m.model } : {})
+        };
+        if (!isSecondaryBackfill && isPrimarySource) {
+          patch.executionState = m.executionState;
+          patch.historyOnlyReason = m.historyOnlyReason;
+          patch.executionBinding = m.executionBinding;
+          if (m.status !== undefined) patch.status = m.status;
+          if (m.archivedAt !== undefined) patch.archivedAt = m.archivedAt;
+          if (m.workspace?.branch) patch.branch = m.workspace.branch;
+          if (m.model) patch.model = m.model;
+        }
+        store.updateChat(chatId, patch);
       }
 
       for (const ev of item.events ?? []) {
-        const res = await store.appendEvent(chatId, { ...ev, provenanceId: primaryKey }, { dedupe: true });
+        let readyEvent = ev;
+        if (ev?.__eventFragment && Number.isInteger(ev.chunkCount) && ev.chunkCount > 1 && Number.isInteger(ev.chunkIndex)) {
+          const fKey = `${chatId}\0${ev.fragmentId}`;
+          let entry = pendingEventFragments.get(fKey);
+          if (!entry || entry.chunkCount !== ev.chunkCount) {
+            entry = { chunkCount: ev.chunkCount, parts: new Array(ev.chunkCount), received: 0 };
+            pendingEventFragments.set(fKey, entry);
+          }
+          if (entry.parts[ev.chunkIndex] === undefined) {
+            entry.parts[ev.chunkIndex] = String(ev.content ?? "");
+            entry.received += 1;
+          }
+          if (entry.received < entry.chunkCount) {
+            continue;
+          }
+          const fullJson = entry.parts.join("");
+          pendingEventFragments.delete(fKey);
+          try {
+            readyEvent = JSON.parse(fullJson);
+          } catch {
+            continue;
+          }
+        }
+        const res = await store.appendEvent(chatId, { ...readyEvent, provenanceId: primaryKey }, { dedupe: true });
         if (res.appended) eventsAppended += 1;
         else if (res.deduped) eventsDeduped += 1;
       }

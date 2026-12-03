@@ -4,12 +4,79 @@
 // writerLocked, CONDUCTOR_CODEX_ORIGINATOR) when classifying verified_resumable
 // vs history_only. Never opens auth.json or codex-lb.env.
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred, openReadOnlyDb, repoFromRemote } from "../../fleet/contracts.js";
+import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred, isPidAlive as defaultIsPidAlive, openReadOnlyDb, repoFromRemote } from "../../fleet/contracts.js";
 import { cleanCodexUserText } from "../../fleet/sources/codex.js";
 import { isSecretFile, redactCodingText } from "../redact.js";
+
+// Synchronously inspect `<codexHome>/thread-writer-locks/<id>.lock` matching
+// `src/fleet/sources/codex.js:readWriterLocks`: if a lock file is present and
+// `lsof` confirms an alive holder (or `lsof` cannot answer), treat it as locked.
+export function discoverCodexWriterLocksSync(
+  codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
+  ids = null,
+  { isPidAlive = defaultIsPidAlive } = {}
+) {
+  const locked = new Set();
+  if (!codexHome) return locked;
+  const dir = path.join(codexHome, "thread-writer-locks");
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return locked; }
+  const wanted = ids ? new Set(ids) : null;
+  const files = names
+    .filter((name) => name.endsWith(".lock") && (!wanted || wanted.has(name.slice(0, -5))))
+    .map((name) => path.join(dir, name));
+  if (files.length === 0) return locked;
+
+  let stdout = null;
+  let lsofOk = false;
+  try {
+    stdout = execFileSync("lsof", ["-F", "pn", "--", ...files], {
+      encoding: "utf8",
+      timeout: 5000,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    lsofOk = true;
+  } catch (err) {
+    // lsof exits 1 when no process holds any of the queried files (not an error).
+    if (err && err.status === 1) {
+      stdout = String(err.stdout ?? "");
+      lsofOk = true;
+    }
+  }
+  if (!lsofOk) {
+    for (const file of files) locked.add(path.basename(file, ".lock"));
+    return locked;
+  }
+  let pid = null;
+  for (const line of String(stdout ?? "").split("\n")) {
+    if (line.startsWith("p")) pid = Number(line.slice(1));
+    else if (line.startsWith("n") && Number.isFinite(pid) && isPidAlive(pid)) {
+      locked.add(path.basename(line.slice(1), ".lock"));
+    }
+  }
+  return locked;
+}
+
+function parseCatalogTimestampMs(raw) {
+  if (raw == null || raw === "") return 0;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) return 0;
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  const str = String(raw).trim();
+  if (!str) return 0;
+  if (/^\d+(?:\.\d+)?$/.test(str)) {
+    const n = Number(str);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return n < 1e12 ? n * 1000 : n;
+  }
+  const parsed = Date.parse(str);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
 
 const PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/g;
 const ROLLOUT_ID_RE = /rollout-[^-]+-[^-]+-[^-]+-[^-]+-[^-]+-(.+)\.jsonl$/;
@@ -88,9 +155,11 @@ function extractTextFromContent(content) {
     .trim();
 }
 
-export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, sessionId } = {}) {
+export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expectedInode = null, sessionId } = {}) {
   const stat = fs.statSync(filePath);
-  const safeOffset = startByteOffset > stat.size ? 0 : startByteOffset;
+  const currentInode = Number(stat.ino) || 0;
+  const inodeChanged = Boolean(expectedInode && currentInode && Number(expectedInode) !== currentInode);
+  const safeOffset = (inodeChanged || startByteOffset > stat.size) ? 0 : startByteOffset;
   const fd = fs.openSync(filePath, "r");
   let buf = Buffer.alloc(0);
   try {
@@ -195,7 +264,10 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, sessionI
         });
       } else if (payload?.type === "function_call" || payload?.type === "custom_tool_call") {
         const name = String(payload.name ?? "tool");
-        const argText = typeof payload.arguments === "string" ? payload.arguments : JSON.stringify(payload.arguments ?? {});
+        const rawPayload = payload.type === "custom_tool_call"
+          ? (payload.input !== undefined ? payload.input : payload.arguments)
+          : payload.arguments;
+        const argText = typeof rawPayload === "string" ? rawPayload : JSON.stringify(rawPayload ?? {});
         for (const m of argText.matchAll(PR_URL_RE)) {
           const ref = `${m[1]}#${m[2]}`;
           if (!prRefs.includes(ref)) prRefs.push(ref);
@@ -297,7 +369,7 @@ export async function scanCodexSource({
   hostNodeId = "local",
   includeArchived = true,
   sinceMs = 0,
-  writerLocks = new Set(),
+  writerLocks = undefined,
   codexBinaryAvailable = true,
   isDirectory = undefined
 } = {}) {
@@ -330,10 +402,14 @@ export async function scanCodexSource({
     }
   }
 
+  const effectiveLocks = writerLocks !== undefined
+    ? writerLocks
+    : discoverCodexWriterLocksSync(codexHome, [...byId.keys()]);
+
   const candidates = [];
   for (const { id, rolloutPath, row } of byId.values()) {
     const stat = rolloutPath ? (() => { try { return fs.statSync(rolloutPath); } catch { return null; } })() : null;
-    const updatedMs = Number(row?.updated_at_ms) || (row?.updated_at ? Date.parse(row.updated_at) : 0) || stat?.mtimeMs || 0;
+    const updatedMs = parseCatalogTimestampMs(row?.updated_at_ms) || parseCatalogTimestampMs(row?.updated_at) || stat?.mtimeMs || 0;
     if (sinceMs > 0 && updatedMs > 0 && updatedMs < sinceMs) continue;
     const archived = Boolean(row?.archived);
     if (!includeArchived && archived) continue;
@@ -352,7 +428,7 @@ export async function scanCodexSource({
     const titleRed = redactCodingText(rawTitle);
     redactedTokens += titleRed.redactedCount;
 
-    const writerLocked = writerLocks instanceof Set ? writerLocks.has(id) : Boolean(writerLocks?.[id]);
+    const writerLocked = effectiveLocks instanceof Set ? effectiveLocks.has(id) : Boolean(effectiveLocks?.[id]);
     const classification = classifyCodexExecutability({
       cwd,
       archived,
@@ -398,11 +474,11 @@ export async function scanCodexSource({
       createdAt: stat?.birthtimeMs ? new Date(stat.birthtimeMs).toISOString() : updatedAt,
       updatedAt,
       estimatedBytes: stat?.size ?? 0,
-      loadEvents: async ({ startByteOffset = 0 } = {}) => {
+      loadEvents: async ({ startByteOffset = 0, expectedInode = null } = {}) => {
         if (!rolloutPath || !fs.existsSync(rolloutPath)) {
           return { events: [], redactedTokens: 0, nextByteOffset: startByteOffset, inode: 0 };
         }
-        return parseCodexRolloutChunk(rolloutPath, { startByteOffset, sessionId: id });
+        return parseCodexRolloutChunk(rolloutPath, { startByteOffset, expectedInode, sessionId: id });
       }
     });
   }

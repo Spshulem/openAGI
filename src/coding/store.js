@@ -124,6 +124,7 @@ export class CodingStore {
     this.jobs = new Map();
     this.watermarks = new Map();
     this.chatsCache = new Map();
+    this.eventDedupCache = new Map();
 
     this._loadRegistries();
 
@@ -584,7 +585,59 @@ export class CodingStore {
       next.title = redactCodingText(cleanPatch.title).text.slice(0, 200);
     }
     this._writeChatMeta(next);
+    if (Boolean(existing.archivedAt) !== Boolean(next.archivedAt)) {
+      this._syncChatArchiveInIndex(next);
+    }
     return next;
+  }
+
+  _syncChatArchiveInIndex(chat) {
+    if (!chat?.chatId || this.closed) return;
+    const archivedVal = chat.archivedAt ? "1" : "0";
+    if (this.db && !this.fallback) {
+      try {
+        const events = this.readAllEvents(chat.chatId);
+        this.db.exec("BEGIN;");
+        try {
+          this.db.prepare("DELETE FROM coding_events WHERE chat_id = ?").run(chat.chatId);
+          const stmt = this.db.prepare(`
+            INSERT INTO coding_events (event_id, chat_id, project_id, host_node_id, source_kind, archived, ts, role, text)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          const sourceKind = chat.executionBinding?.runner ?? chat.provider ?? "unknown";
+          for (const ev of events) {
+            if (!ev.text || !ev.text.trim()) continue;
+            stmt.run(
+              ev.eventId,
+              chat.chatId,
+              chat.projectId ?? "",
+              chat.hostNodeId ?? "local",
+              sourceKind,
+              archivedVal,
+              ev.ts ?? nowIso(),
+              ev.role ?? "system",
+              ev.text
+            );
+          }
+          this.db.exec("COMMIT;");
+        } catch (err) {
+          try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+          throw err;
+        }
+      } catch { /* best-effort; search also cross-checks chatsCache */ }
+    } else if (fs.existsSync(this.fallbackIndexPath)) {
+      try {
+        const lines = fs.readFileSync(this.fallbackIndexPath, "utf8").split("\n").filter(Boolean);
+        const updated = lines.map((line) => {
+          try {
+            const row = JSON.parse(line);
+            if (row.chatId === chat.chatId) row.archived = archivedVal;
+            return JSON.stringify(row);
+          } catch { return line; }
+        });
+        fs.writeFileSync(this.fallbackIndexPath, updated.join("\n") + (updated.length ? "\n" : ""), { mode: 0o600 });
+      } catch { /* ignore */ }
+    }
   }
 
   listChats({ projectId = null, hostNodeId = null, sourceKind = null, executionState = null, includeArchived = false, limit = 200 } = {}) {
@@ -626,11 +679,17 @@ export class CodingStore {
   }
 
   _existingEventKeys(chatId) {
+    const cached = this.eventDedupCache.get(chatId);
+    if (cached) return cached;
     const keys = new Set();
     const contentFingerprints = new Map();
     const file = this._chatEventsPath(chatId);
     let raw;
-    try { raw = fs.readFileSync(file, "utf8"); } catch { return { keys, contentFingerprints }; }
+    try { raw = fs.readFileSync(file, "utf8"); } catch {
+      const empty = { keys, contentFingerprints };
+      this.eventDedupCache.set(chatId, empty);
+      return empty;
+    }
     for (const line of raw.split("\n")) {
       if (!line.trim()) continue;
       try {
@@ -646,7 +705,23 @@ export class CodingStore {
         }
       } catch { /* skip malformed */ }
     }
-    return { keys, contentFingerprints };
+    const entry = { keys, contentFingerprints };
+    this.eventDedupCache.set(chatId, entry);
+    return entry;
+  }
+
+  _recordEventInDedupCache(chatId, record) {
+    const cached = this.eventDedupCache.get(chatId);
+    if (!cached) return;
+    if (record.sourceEventKey) cached.keys.add(record.sourceEventKey);
+    if (record.contentFingerprint) {
+      let sources = cached.contentFingerprints.get(record.contentFingerprint);
+      if (!sources) {
+        sources = new Set();
+        cached.contentFingerprints.set(record.contentFingerprint, sources);
+      }
+      sources.add(this._eventSourceBucket(record));
+    }
   }
 
   async appendEvent(chatId, rawEvent, { dedupe = true } = {}) {
@@ -710,6 +785,7 @@ export class CodingStore {
     };
 
     appendJsonLine(this._chatEventsPath(chatId), record, 0o600);
+    this._recordEventInDedupCache(chatId, record);
     chat.lastSeq = seq;
     chat.eventCount = (chat.eventCount ?? 0) + 1;
     if (text && (role === "user" || role === "assistant")) {
@@ -846,26 +922,32 @@ export class CodingStore {
       const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
       return rows
         .filter((r) => {
+          const curChat = this.chatsCache.get(r.chatId);
+          const isArchived = curChat ? Boolean(curChat.archivedAt) : r.archived === "1";
           if (projectId && r.projectId !== projectId) return false;
           if (hostNodeId && r.hostNodeId !== hostNodeId) return false;
           if (sourceKind && r.sourceKind !== sourceKind) return false;
-          if (!includeArchived && r.archived === "1") return false;
+          if (!includeArchived && isArchived) return false;
           const lower = String(r.text ?? "").toLowerCase();
           return terms.every((t) => lower.includes(t));
         })
         .sort((a, b) => String(b.ts ?? "").localeCompare(String(a.ts ?? "")))
         .slice(0, cap)
-        .map((r) => ({
-          eventId: r.eventId,
-          chatId: r.chatId,
-          projectId: r.projectId,
-          hostNodeId: r.hostNodeId,
-          sourceKind: r.sourceKind,
-          archived: r.archived === "1",
-          ts: r.ts,
-          role: r.role,
-          snippet: capSnippet(r.text)
-        }));
+        .map((r) => {
+          const curChat = this.chatsCache.get(r.chatId);
+          const isArchived = curChat ? Boolean(curChat.archivedAt) : r.archived === "1";
+          return {
+            eventId: r.eventId,
+            chatId: r.chatId,
+            projectId: r.projectId,
+            hostNodeId: r.hostNodeId,
+            sourceKind: r.sourceKind,
+            archived: isArchived,
+            ts: r.ts,
+            role: r.role,
+            snippet: capSnippet(r.text)
+          };
+        });
     }
 
     const matchExpr = q.split(/\s+/).filter(Boolean)
@@ -888,17 +970,27 @@ export class CodingStore {
       LIMIT ?
     `).all(...params);
 
-    return rows.map((r) => ({
-      eventId: r.event_id,
-      chatId: r.chat_id,
-      projectId: r.project_id,
-      hostNodeId: r.host_node_id,
-      sourceKind: r.source_kind,
-      archived: r.archived === "1",
-      ts: r.ts,
-      role: r.role,
-      snippet: capSnippet(r.snippet)
-    }));
+    return rows
+      .filter((r) => {
+        const curChat = this.chatsCache.get(r.chat_id);
+        const isArchived = curChat ? Boolean(curChat.archivedAt) : r.archived === "1";
+        return includeArchived || !isArchived;
+      })
+      .map((r) => {
+        const curChat = this.chatsCache.get(r.chat_id);
+        const isArchived = curChat ? Boolean(curChat.archivedAt) : r.archived === "1";
+        return {
+          eventId: r.event_id,
+          chatId: r.chat_id,
+          projectId: r.project_id,
+          hostNodeId: r.host_node_id,
+          sourceKind: r.source_kind,
+          archived: isArchived,
+          ts: r.ts,
+          role: r.role,
+          snippet: capSnippet(r.snippet)
+        };
+      });
   }
 
   // ---------- Import Jobs & Watermarks ----------

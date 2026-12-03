@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { createCanonicalId, normalizeProjectSlug, provenanceKey } from "../store.js";
 import { scanPaseoSource } from "./paseo.js";
-import { classifyCodexExecutability, parseCodexRolloutChunk, scanCodexSource } from "./codex.js";
+import { classifyCodexExecutability, discoverCodexWriterLocksSync, parseCodexRolloutChunk, scanCodexSource } from "./codex.js";
 import { classifyClaudeExecutability, parseClaudeTranscriptChunk, scanClaudeSource } from "./claude.js";
 
 const SUPPORTED_SOURCES = Object.freeze(["paseo", "codex", "claude"]);
@@ -377,16 +377,27 @@ export async function runImport({
         dedupedAliases += 1;
       }
 
-      // Execution binding precedence: Paseo linked_live stays primary writer
-      // when a standalone Codex/Claude transcript backfills into the same chat,
-      // while re-imports from the primary source refresh lifecycle state.
+      // Execution binding precedence:
+      // 1. After a failover, retired predecessor handles must NEVER overwrite the
+      //    authoritative successor binding (treat them as transcript_backfill).
+      // 2. Paseo linked_live stays primary writer when a standalone Codex/Claude
+      //    transcript backfills into the same chat.
+      // 3. Re-imports from the active primary source refresh lifecycle state.
+      const retiredRefs = Array.isArray(chat.metadata?.failoverRetiredRefs) ? chat.metadata.failoverRetiredRefs : [];
+      const isRetiredPredecessor = retiredRefs.includes(primaryKey)
+        || (Boolean(chat.metadata?.failoverSuccessorRef)
+          && chat.executionBinding?.runner === c.sourceKind
+          && chat.executionBinding?.externalRef
+          && chat.executionBinding.externalRef !== c.externalId);
       const existingPrimaryRunner = chat.executionBinding?.runner
         ?? (chat.provenance ?? []).find((p) => p.role === "primary_writer")?.sourceKind
         ?? null;
-      const isSecondaryBackfill = chat.executionBinding?.runner === "paseo"
-        && chat.executionState === "linked_live"
-        && c.sourceKind !== "paseo";
-      const isPrimarySource = c.sourceKind === "paseo" || !existingPrimaryRunner || c.sourceKind === existingPrimaryRunner;
+      const isSecondaryBackfill = isRetiredPredecessor
+        || (chat.executionBinding?.runner === "paseo"
+          && chat.executionState === "linked_live"
+          && c.sourceKind !== "paseo");
+      const isPrimarySource = !isRetiredPredecessor
+        && (c.sourceKind === "paseo" || !existingPrimaryRunner || c.sourceKind === existingPrimaryRunner);
       const role = isSecondaryBackfill ? "transcript_backfill" : "primary_writer";
 
       store.linkProvenance(chatId, {
@@ -483,12 +494,13 @@ export async function runImport({
 
     touchedChatIds.add(chat.chatId);
 
-    // Resumable incremental event load via watermark.
+    // Resumable incremental event load via watermark (validate inode so replaced files restart from 0).
     const wmKey = primaryKey;
     const prevWm = store.getWatermark(wmKey);
     const startByteOffset = prevWm?.byteOffset ?? 0;
+    const expectedInode = prevWm?.inode ?? null;
 
-    const loaded = await c.loadEvents({ startByteOffset });
+    const loaded = await c.loadEvents({ startByteOffset, expectedInode });
     redactedTokens += loaded?.redactedTokens ?? 0;
 
     for (const ev of loaded?.events ?? []) {
@@ -544,7 +556,8 @@ export async function runImport({
 export function verifyChatResumable({
   store,
   chatId,
-  writerLocks = new Set(),
+  writerLocks = undefined,
+  codexHome = undefined,
   codexBinaryAvailable = true,
   claudeBinaryAvailable = true,
   isDirectory = (dir) => { try { return Boolean(dir && fs.statSync(dir).isDirectory()); } catch { return false; } }
@@ -576,10 +589,13 @@ export function verifyChatResumable({
         } catch { /* fail closed */ }
       }
     }
+    const effectiveLocks = writerLocks !== undefined
+      ? writerLocks
+      : discoverCodexWriterLocksSync(codexHome ?? (process.env.CODEX_HOME || path.join(os.homedir(), ".codex")), extId ? [extId] : null);
     const res = classifyCodexExecutability({
       cwd,
       archived: Boolean(chat.archivedAt),
-      writerLocked: writerLocks instanceof Set ? writerLocks.has(extId) : Boolean(writerLocks?.[extId]),
+      writerLocked: effectiveLocks instanceof Set ? effectiveLocks.has(extId) : Boolean(effectiveLocks?.[extId]),
       originator,
       source,
       threadSource,

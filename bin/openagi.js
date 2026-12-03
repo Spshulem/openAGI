@@ -43,6 +43,7 @@ function parseArgs(argv) {
     else if (a === "--allow") flags.allow = argv[++i];
     else if (a === "--allow-chat") flags.allowChat = argv[++i];
     else if (a === "--check") flags.check = true;
+    else if (a === "--no-archived") flags["no-archived"] = true;
     else if (a === "--from") flags.from = argv[++i];
     else if (a === "--dry-run") flags.dryRun = true;
     else if (a === "--force") flags.force = true;
