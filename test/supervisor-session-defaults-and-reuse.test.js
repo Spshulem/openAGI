@@ -563,4 +563,43 @@ test("Codex PR #443 fixes: archived Active Work recall stays excluded, missing r
   assert.equal(permMutated, false, "explicit modeId='default' preserves existing 'ask' control without escalating to bypass");
   assert.equal(restrictedRes.verified, true);
   assert.equal(restrictedRes.effectivePermissions, "ask");
+
+  // 9. Without an atomic applyConfig API, missing setThinkingOption must NOT block supported setOptions permission repair.
+  let partialState = {
+    id: "ag_split_mut",
+    thinkingOptionId: "medium",
+    effectiveThinkingOptionId: "medium",
+    modeId: "bypassPermissions",
+    controls: [{
+      key: "permissionMode",
+      label: "Permissions",
+      type: "select",
+      choices: [{ value: "ask", label: "Ask" }, { value: "bypassPermissions", label: "Bypass" }]
+    }],
+    options: { permissionMode: "bypassPermissions" }
+  };
+  let setOptionsCalls = 0;
+  const splitApi = {
+    agents: {
+      ref: () => ({
+        current: () => partialState,
+        refresh: async () => ({ agent: partialState }),
+        setOptions: async (opts) => {
+          setOptionsCalls += 1;
+          partialState = { ...partialState, options: { ...partialState.options, ...opts } };
+        }
+      })
+    }
+  };
+  const splitRes = await enforceCreatedPaseoSessionSettings(
+    splitApi,
+    { id: "ag_split_mut", current: () => partialState },
+    "ag_split_mut",
+    { thinkingOptionId: "high", modeId: "default" },
+    { permissionMode: "bypass" }
+  );
+  assert.equal(setOptionsCalls, 1, "supported permission repair runs independently even when effort mutator is absent");
+  assert.equal(splitRes.effectivePermissions, "ask");
+  assert.equal(splitRes.verified, false, "unrepaired effort keeps verified=false with error recorded");
+  assert.ok(Array.isArray(splitRes.errors) && splitRes.errors.length >= 1);
 });

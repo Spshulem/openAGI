@@ -361,20 +361,51 @@ export async function enforceCreatedPaseoSessionSettings(
   );
 
   if (needsEffortPatch || needsPermControlPatch || needsModePatch) {
-    const patch = {
-      ...(needsEffortPatch ? { reasoningEffort: desiredEffort } : {}),
-      ...(needsPermControlPatch ? { permissions: desiredPermChoice.id } : {})
-    };
-    if (Object.keys(patch).length > 0) {
+    const hasAtomicMutator = typeof (ref?.applyConfig ?? api?.agents?.applyConfig ?? api?.applyAgentConfig) === "function";
+    let permControlApplied = false;
+    if (hasAtomicMutator && (needsEffortPatch || needsPermControlPatch)) {
+      const patch = {
+        ...(needsEffortPatch ? { reasoningEffort: desiredEffort } : {}),
+        ...(needsPermControlPatch ? { permissions: desiredPermChoice.id } : {})
+      };
       try {
         await invokeMutation(api, ref, agentId, patch, permissionControl?.id ?? null);
         if (needsEffortPatch) applied.push(`reasoningEffort=${desiredEffort}`);
-        if (needsPermControlPatch) applied.push(`permissions=${desiredPermChoice.id}`);
+        if (needsPermControlPatch) {
+          applied.push(`permissions=${desiredPermChoice.id}`);
+          permControlApplied = true;
+        }
       } catch (err) {
         errors.push(clampText(String(err?.message ?? err), 160));
       }
+    } else {
+      // Without an atomic applyConfig API, attempt supported effort and
+      // permission repairs independently so an unsupported effort mutator
+      // never blocks a supported permission correction (or vice versa).
+      if (needsEffortPatch) {
+        try {
+          await invokeMutation(api, ref, agentId, { reasoningEffort: desiredEffort }, permissionControl?.id ?? null);
+          applied.push(`reasoningEffort=${desiredEffort}`);
+        } catch (err) {
+          errors.push(clampText(String(err?.message ?? err), 160));
+        }
+      }
+      if (needsPermControlPatch) {
+        try {
+          await invokeMutation(api, ref, agentId, { permissions: desiredPermChoice.id }, permissionControl?.id ?? null);
+          applied.push(`permissions=${desiredPermChoice.id}`);
+          permControlApplied = true;
+        } catch (err) {
+          errors.push(clampText(String(err?.message ?? err), 160));
+        }
+      }
     }
-    if (needsModePatch) {
+    const shouldAttemptModePatch = Boolean(
+      desiredModeId
+      && !permControlApplied
+      && (!currentModeId || currentModeId.toLowerCase() !== desiredModeId.toLowerCase())
+    );
+    if (shouldAttemptModePatch) {
       const setMode = ref?.setMode ?? api?.agents?.setMode ?? api?.setAgentMode;
       if (typeof setMode === "function") {
         try {
