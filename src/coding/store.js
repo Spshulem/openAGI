@@ -1118,9 +1118,47 @@ export class CodingStore {
     chmodDirOwnerOnly(dir);
     const safeName = safeFilename(artifactName || createCanonicalId("art"));
     const target = path.join(dir, safeName);
-    const payload = typeof content === "string"
-      ? redactCodingText(content).text
-      : JSON.stringify(stripSecretFields(content).value, null, 2);
+    let finalContent = content;
+    // Preserve previously imported events (such as thinking blocks) when refreshing
+    // structured subagent transcript artifacts with narrower options (e.g. includeThinking: false).
+    if (
+      finalContent
+      && typeof finalContent === "object"
+      && !Array.isArray(finalContent)
+      && Array.isArray(finalContent.events)
+      && fs.existsSync(target)
+    ) {
+      const prev = readJsonFile(target, null);
+      if (prev && typeof prev === "object" && Array.isArray(prev.events) && prev.events.length > 0) {
+        const incomingKeys = new Set(
+          finalContent.events
+            .map((e) => e?.sourceEventKey)
+            .filter((k) => typeof k === "string" && k.length > 0)
+        );
+        const retained = prev.events.filter(
+          (e) => e && typeof e === "object" && e.type === "thinking"
+            && (!e.sourceEventKey || !incomingKeys.has(e.sourceEventKey))
+        );
+        if (retained.length > 0) {
+          const mergedEvents = [...retained, ...finalContent.events].sort((a, b) => {
+            const ta = String(a?.ts ?? "");
+            const tb = String(b?.ts ?? "");
+            if (ta !== tb) return ta.localeCompare(tb);
+            if (a?.type === "thinking" && b?.type !== "thinking") return -1;
+            if (a?.type !== "thinking" && b?.type === "thinking") return 1;
+            return 0;
+          });
+          finalContent = {
+            ...finalContent,
+            eventCount: mergedEvents.length,
+            events: mergedEvents
+          };
+        }
+      }
+    }
+    const payload = typeof finalContent === "string"
+      ? redactCodingText(finalContent).text
+      : JSON.stringify(stripSecretFields(finalContent).value, null, 2);
     fs.writeFileSync(target, payload, { mode: 0o600 });
     return { name: safeName, path: target, bytes: Buffer.byteLength(payload, "utf8") };
   }

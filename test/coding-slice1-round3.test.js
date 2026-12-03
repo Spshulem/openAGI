@@ -1479,3 +1479,72 @@ test("PR #426 round-14 regressions: thinking coverage across true->append->false
   assert.equal(poDedup.counts.eventsAppended, 0);
   assert.equal(store.readAllEvents(poChatId).length, 1);
 });
+
+test("PR #426 round-15 regressions: subagent artifacts retain previously imported thinking across true->false imports, and escaped-heavy event fragments obey maxBytes", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r15-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "hub") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Subagent artifact preserves previously imported thinking when re-imported with includeThinking: false
+  const claudeHome = path.join(tmp, "claude-sub-r15");
+  const workDir = path.join(tmp, "work-sub-r15");
+  const projDir = path.join(claudeHome, "projects", "p-sub-15");
+  fs.mkdirSync(path.join(projDir, "sess-sub-15", "subagents"), { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(projDir, "sess-sub-15.jsonl"),
+    JSON.stringify({ type: "user", uuid: "u-main-15", cwd: workDir, timestamp: "2026-12-03T20:00:00.000Z", message: { content: [{ type: "text", text: "Parent task" }] } }) + "\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(projDir, "sess-sub-15", "subagents", "worker-1.jsonl"),
+    JSON.stringify({
+      type: "assistant",
+      uuid: "u-sub-15",
+      cwd: workDir,
+      timestamp: "2026-12-03T20:00:02.000Z",
+      message: { content: [{ type: "thinking", thinking: "retained subagent reasoning r15" }, { type: "text", text: "Subagent done" }] }
+    }) + "\n",
+    "utf8"
+  );
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], selection: { includeThinking: true }, roots: { claudeHome }, claudeBinaryAvailable: true });
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], selection: { includeThinking: false }, roots: { claudeHome }, claudeBinaryAvailable: true });
+  const subChatId = store.resolveProvenance("claude", "local", "sess-sub-15");
+  const artPath = path.join(store._chatArtifactsDir(subChatId), "subagent-worker-1.json");
+  const artJson = JSON.parse(fs.readFileSync(artPath, "utf8"));
+  assert.ok(artJson.events.some((e) => e.text.includes("retained subagent reasoning r15")), "re-importing with includeThinking: false must preserve previously imported subagent thinking");
+  assert.ok(artJson.events.some((e) => e.text.includes("Subagent done")));
+
+  // 2. Oversized Claude message full of quotes, backslashes & newlines stays strictly within maxBytes!
+  const escHome = path.join(tmp, "claude-esc-r15");
+  fs.mkdirSync(path.join(escHome, "projects", "p-esc"), { recursive: true });
+  const heavyText = 'line "\\\\" \\n "quote"\n'.repeat(1200);
+  fs.writeFileSync(
+    path.join(escHome, "projects", "p-esc", "sess-esc-15.jsonl"),
+    JSON.stringify({
+      type: "assistant",
+      uuid: "u-esc-15",
+      cwd: workDir,
+      timestamp: "2026-12-03T20:05:00.000Z",
+      message: { content: [{ type: "text", text: heavyText }] }
+    }) + "\n",
+    "utf8"
+  );
+  const escCap = createCodingImportCapability({ hostNodeId: "node_esc_15", roots: { claudeHome: escHome } });
+  const maxBytes = 16_384;
+  let cursor = 0;
+  let chunks = 0;
+  while (true) {
+    const ch = await escCap.invoke("pull_chunk", { jobId: "j_esc_15", sources: ["claude"], cursor, maxBytes });
+    const itemsBytes = Buffer.byteLength(JSON.stringify(ch.items), "utf8");
+    assert.ok(itemsBytes <= maxBytes, `chunk ${chunks} items (${itemsBytes} B) exceeded maxBytes (${maxBytes} B)`);
+    chunks += 1;
+    if (!ch.hasMore) break;
+    cursor = ch.nextCursor;
+  }
+  assert.ok(chunks >= 2, "expected multi-chunk transfer for heavy escaped message");
+});

@@ -37,13 +37,17 @@ function fitTextToBytes(text, maxUtf8Bytes) {
   return str.slice(0, Math.max(0, end)) + suffix;
 }
 
-function splitUtf8String(raw, chunkBudget) {
+function splitJsonStringForBudget(raw, chunkBudget) {
   const slices = [];
   let offset = 0;
   while (offset < raw.length) {
     let end = Math.min(raw.length, offset + chunkBudget);
-    while (end > offset + 1 && Buffer.byteLength(raw.slice(offset, end), "utf8") > chunkBudget) {
-      end = offset + Math.max(1, Math.floor((end - offset) * 0.85));
+    // Budget using JSON.stringify(slice) byte length so escaped quotes, backslashes,
+    // and newlines inside the fragment envelope never exceed the advertised chunk bound.
+    while (end > offset + 1 && Buffer.byteLength(JSON.stringify(raw.slice(offset, end)), "utf8") > chunkBudget) {
+      const actual = Buffer.byteLength(JSON.stringify(raw.slice(offset, end)), "utf8");
+      const ratio = Math.min(0.85, (chunkBudget / Math.max(actual, 1)) * 0.95);
+      end = offset + Math.max(1, Math.floor((end - offset) * ratio));
     }
     if (end > offset && end < raw.length) {
       const code = raw.charCodeAt(end - 1);
@@ -66,7 +70,7 @@ function splitEventForBudget(ev, maxEventBytes) {
   const fragmentId = `evf_${sha256Hex(serialized).slice(0, 16)}`;
   const overhead = byteSize({ __eventFragment: true, fragmentId, chunkIndex: 999, chunkCount: 999, content: "" }) + 64;
   const chunkBudget = Math.max(256, maxEventBytes - overhead);
-  const slices = splitUtf8String(serialized, chunkBudget);
+  const slices = splitJsonStringForBudget(serialized, chunkBudget);
   return slices.map((content, chunkIndex) => ({
     __eventFragment: true,
     fragmentId,
@@ -87,21 +91,7 @@ function splitArtifactForBudget(art, maxArtifactBytes) {
 
   const overhead = byteSize({ name, content: "", isJson, chunkIndex: 999, chunkCount: 999 }) + 64;
   const chunkBudget = Math.max(256, maxArtifactBytes - overhead);
-  const slices = [];
-  let offset = 0;
-  while (offset < rawContent.length) {
-    let end = Math.min(rawContent.length, offset + chunkBudget);
-    while (end > offset + 1 && Buffer.byteLength(rawContent.slice(offset, end), "utf8") > chunkBudget) {
-      end = offset + Math.max(1, Math.floor((end - offset) * 0.85));
-    }
-    if (end > offset && end < rawContent.length) {
-      const code = rawContent.charCodeAt(end - 1);
-      if (code >= 0xd800 && code <= 0xdbff) end -= 1;
-    }
-    if (end <= offset) end = offset + 1;
-    slices.push(rawContent.slice(offset, end));
-    offset = end;
-  }
+  const slices = splitJsonStringForBudget(rawContent, chunkBudget);
   return slices.map((content, chunkIndex) => ({
     name,
     content,
