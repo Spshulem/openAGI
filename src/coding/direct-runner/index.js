@@ -70,6 +70,7 @@ export class DirectRunnerManager {
     this.onEvent = onEvent;
     this.activeTurns = new Map();
     this.unconfirmedRemoteTurns = new Map();
+    this.closed = false;
   }
 
   allowedNodes() {
@@ -371,13 +372,23 @@ export class DirectRunnerManager {
     title = null,
     allowSecretCopy = false
   } = {}) {
+    if (this.closed) {
+      throw new DirectRunnerError("direct_runner_closed", 503, "Direct runner is shutting down.");
+    }
     const localId = typeof this.localHostNodeId === "function" ? this.localHostNodeId() : String(this.localHostNodeId);
     const targetHost = hostNodeId || localId;
     this.assertNodeAllowed(targetHost);
     const { provider: cleanProvider } = this._driverFor(provider);
 
-    const peerPaths = this.store.listWorkspaces().map((w) => w.cwd).filter(Boolean);
     const isRemote = targetHost !== localId && targetHost !== "local";
+    const peerPaths = this.store.listWorkspaces()
+      .filter((w) => {
+        const wHost = w?.hostNodeId ?? "local";
+        if (!isRemote) return wHost === localId || wHost === "local";
+        return wHost === targetHost;
+      })
+      .map((w) => w.cwd)
+      .filter(Boolean);
 
     let worktree;
     if (isRemote && typeof this.nodeDispatch === "function") {
@@ -468,6 +479,9 @@ export class DirectRunnerManager {
     signal = null,
     onDelta = null
   } = {}) {
+    if (this.closed) {
+      throw new DirectRunnerError("direct_runner_closed", 503, "Direct runner is shutting down.");
+    }
     if (!chat) throw new DirectRunnerError("chat_required", 400, "chat is required.");
     const latestChat = this.store.getChat(chat.chatId) ?? chat;
     const binding = latestChat.executionBinding ?? {};
@@ -633,6 +647,7 @@ export class DirectRunnerManager {
   }
 
   async close() {
+    this.closed = true;
     const entries = [...this.activeTurns.entries()];
     const waiters = [];
     for (const [chatId, entry] of entries) {
@@ -654,6 +669,9 @@ export class DirectRunnerManager {
   asWriteRunner() {
     return {
       preflight: (chat) => {
+        if (this.closed) {
+          throw new DirectRunnerError("direct_runner_closed", 503, "Direct runner is shutting down.");
+        }
         const hostNodeId = chat?.executionBinding?.hostNodeId ?? chat?.hostNodeId ?? "local";
         this.assertNodeAllowed(hostNodeId);
       },
@@ -679,6 +697,7 @@ export function createCodingDirectCapability({
   const claude = claudeDriver ?? new ClaudeDirectDriver();
   const remoteTurns = new Map();
   const activeTurnsByChat = new Map();
+  let closed = false;
 
   const isAllowed = () => {
     const raw = typeof getAllowedNodes === "function" ? getAllowedNodes() : getAllowedNodes;
@@ -707,6 +726,9 @@ export function createCodingDirectCapability({
         return { hostNodeId, enabled: isAllowed() };
       }
       if (operation === "provision_worktree") {
+        if (closed) {
+          throw new DirectRunnerError("direct_runner_closed", 503, "Direct runner capability is shutting down.");
+        }
         if (!isAllowed()) {
           throw new DirectRunnerError(
             "direct_runner_not_allowed",
@@ -726,6 +748,9 @@ export function createCodingDirectCapability({
         });
       }
       if (operation === "start_turn") {
+        if (closed) {
+          throw new DirectRunnerError("direct_runner_closed", 503, "Direct runner capability is shutting down.");
+        }
         if (!isAllowed()) {
           throw new DirectRunnerError(
             "direct_runner_not_allowed",
@@ -879,6 +904,7 @@ export function createCodingDirectCapability({
       throw new Error(`Unsupported coding-direct operation: ${operation}`);
     },
     async close() {
+      closed = true;
       const waiters = [];
       for (const state of remoteTurns.values()) {
         if (!state.controller.signal.aborted) {

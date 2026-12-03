@@ -2608,3 +2608,107 @@ test("PR #429 round-16 regressions: multi-message direct Codex replies dedupe cl
   assert.equal(capAborted, true, "codingDirectCapability.close() must abort active turns");
   assert.equal(capCleanedUp, true, "codingDirectCapability.close() must await turn shutdown before resolving");
 });
+
+test("PR #429 round-17 regressions: shutdown fences queued follow-up turns and worktree collision checks are scoped per host", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice4-r17-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Shutdown with 1 active direct turn + 1 queued turn stops queue drain AND fences DirectRunnerManager so turn 2 never starts!
+  const repoDir = path.join(tmp, "repo-r17");
+  fs.mkdirSync(repoDir, { recursive: true });
+  execFileSync("git", ["init"], { cwd: repoDir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+  fs.writeFileSync(path.join(repoDir, "README.md"), "hello\n");
+  execFileSync("git", ["add", "."], { cwd: repoDir });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+
+  const proj = store.upsertProject({ name: "ShutdownQueue17", rootPath: repoDir, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: repoDir });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Queued Shutdown Chat",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", mode: "direct_owned", provider: "codex", cwd: repoDir },
+    provider: "codex"
+  });
+
+  let firstStartedResolve;
+  const firstStarted = new Promise((r) => { firstStartedResolve = r; });
+  const startedTexts = [];
+  const shutdownDriver = {
+    runTurn: ({ text, signal }) => new Promise((resolve) => {
+      startedTexts.push(text);
+      if (startedTexts.length === 1) firstStartedResolve();
+      const finish = () => resolve({ text: "", interrupted: true });
+      if (signal?.aborted) finish();
+      else signal?.addEventListener("abort", finish, { once: true });
+    }),
+    interrupt: () => {}
+  };
+  const mgr = new DirectRunnerManager({
+    store,
+    dataDir: path.join(tmp, "mgr-r17"),
+    codexDriver: shutdownDriver,
+    getAllowedNodes: () => new Set(["local"])
+  });
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r17") });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: { direct: mgr.asWriteRunner() }
+  });
+  const queue = new CodingChatQueue({
+    dir: path.join(tmp, "queue-r17"),
+    writeRouter: router
+  });
+  queue.enqueue(chat.chatId, { requestId: "req_sd_1", text: "first active turn" });
+  queue.enqueue(chat.chatId, { requestId: "req_sd_2", text: "second queued turn" });
+  const drainPromise = queue.drain(chat.chatId);
+  await firstStarted;
+
+  queue.close();
+  await mgr.close();
+  await drainPromise;
+
+  assert.deepEqual(startedTexts, ["first active turn"], "second queued turn must NEVER start during or after shutdown");
+  await assert.rejects(
+    () => mgr.sendTurn({ chat, workspace: ws, text: "late turn", requestId: "req_late" }),
+    /shutting down/i
+  );
+
+  // 2. Worktree collision check is scoped to the target host so a matching path on `other-host` does not block local provisioning!
+  const collisionDataDir = path.join(tmp, "direct-data-17");
+  const expectedPath = path.join(collisionDataDir, "worktrees", "ShutdownQueue17", "wt-scoped-17");
+  store.upsertWorkspace({
+    projectId: proj.projectId,
+    hostNodeId: "other-host-17",
+    cwd: expectedPath,
+    kind: "direct_worktree",
+    branch: "openagi/other-host-branch"
+  });
+  const mgr2 = new DirectRunnerManager({
+    store,
+    dataDir: collisionDataDir,
+    localHostNodeId: "local-host-17",
+    getAllowedNodes: () => new Set(["local-host-17", "local"])
+  });
+  const started = await mgr2.startChat({
+    projectId: proj.projectId,
+    repoDir,
+    projectName: "ShutdownQueue17",
+    hostNodeId: "local-host-17",
+    provider: "codex",
+    branch: "openagi/local-branch-17",
+    slug: "wt-scoped-17"
+  });
+  assert.equal(started.worktree.worktreePath, expectedPath, "other-host workspace at same path must not trigger local worktree_path_collision");
+});
