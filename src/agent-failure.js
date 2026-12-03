@@ -9,6 +9,10 @@ const PUBLIC_FAILURES = Object.freeze({
   "provider-timeout": "The model provider timed out. Check its connection and try again.",
   "provider-empty-response": "The model returned no answer after retrying. Please try again.",
   "provider-unavailable": "The model provider is unavailable. Check its connection and try again.",
+  // A server-side or connection failure that is normally brief (5xx, an
+  // overloaded model, a dropped stream), still failing after the bounded
+  // retries in model-provider.js. Not the owner's connection.
+  "provider-transient": "The model provider had a temporary failure and didn't recover after retrying. Try again shortly.",
   "device-model-download-required": "Download Gemini Nano in Chat options before using the phone agent.",
   "device-model-downloading": "Gemini Nano is still downloading. Open Chat options to see its progress.",
   "device-model-unsupported": "The on-device model isn't available on this phone. Check for system updates or choose another model in Chat options.",
@@ -51,6 +55,9 @@ export function classifyAgentFailure(error) {
   }
 
   if (code === "INPUT_CONTEXT_TOO_LARGE") return { code: "input-limit", message: PUBLIC_FAILURES["input-limit"] };
+  // ChatGPT plan errors carry their own stable codes (chatgpt-provider.js).
+  if (code === "chatgpt-signed-out" || code === "chatgpt-not-eligible") return { code: "provider-auth", message: PUBLIC_FAILURES["provider-auth"] };
+  if (code === "chatgpt-plan-limit") return { code: "provider-rate-limit", message: PUBLIC_FAILURES["provider-rate-limit"] };
   if (code === "PROVIDER_CONFIG_MISMATCH") return { code: "provider-config", message: PUBLIC_FAILURES["provider-config"] };
   if (/unsupported_country_region_territory|country,? region,? or territory not supported|(?:country|region|territory).{0,40}(?:not supported|unsupported)/i.test(detail)) {
     return { code: "provider-region", message: PUBLIC_FAILURES["provider-region"] };
@@ -70,10 +77,33 @@ export function classifyAgentFailure(error) {
   if (code === "EMPTY_MODEL_RESPONSE" || /empty final response|returned no answer/i.test(detail)) {
     return { code: "provider-empty-response", message: PUBLIC_FAILURES["provider-empty-response"] };
   }
+  if (isTransientProviderError(error)) {
+    return { code: "provider-transient", message: PUBLIC_FAILURES["provider-transient"] };
+  }
   if (/\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|UND_ERR_[A-Z_]+)\b|network|fetch failed|provider unavailable|request failed with 5\d\d|stream (?:ended|was unavailable)/i.test(detail)) {
     return { code: "provider-unavailable", message: PUBLIC_FAILURES["provider-unavailable"] };
   }
   return { code: "agent-error", message: PUBLIC_FAILURES["agent-error"] };
+}
+
+const TRANSIENT_PROVIDER_STATUSES = new Set([500, 502, 503, 504, 520, 521, 522, 523, 524, 529]);
+const TRANSIENT_PROVIDER_TEXT = /fetch failed|socket hang up|other side closed|ECONNRESET|ECONNREFUSED|EPIPE|EAI_AGAIN|UND_ERR_[A-Z_]+|stream ended before|stream was unavailable|overloaded|server_error|internal server error|bad gateway|service unavailable|gateway time-?out|temporarily unavailable/i;
+
+// A model-provider failure that a short, bounded retry can fix: a 5xx or an
+// overloaded model, a connection reset or refused, or a stream cut before
+// its terminal event. Never: an owner stop, auth, quota or rate limits,
+// input limits, budget, or a timeout (the turn has already waited its full
+// timeout; a retry would double it).
+export function isTransientProviderError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.name === "AbortError" || error.code === "OWNER_INTERRUPTED") return false;
+  const status = Number(error.status ?? error.providerStatus);
+  if (Number.isFinite(status) && status > 0) return TRANSIENT_PROVIDER_STATUSES.has(status);
+  if (error.code === "chatgpt-unavailable") return true;
+  if (typeof error.code === "string" && error.code.startsWith("chatgpt-")) return false;
+  const text = `${safeErrorField(error, "code")} ${safeErrorField(error.cause, "code")} ${safeErrorField(error, "upstreamType")} ${safeErrorMessage(error)}`;
+  if (/TimeoutError|timed? ?out/i.test(text)) return false;
+  return TRANSIENT_PROVIDER_TEXT.test(text);
 }
 
 export function publicAgentFailure(error, sessionId = null, requestId = null) {

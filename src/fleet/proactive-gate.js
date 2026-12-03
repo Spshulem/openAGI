@@ -31,6 +31,30 @@ export function isProactiveSupervisorMessage(message) {
   return isProactiveSupervisorText(message.content ?? message.text ?? "");
 }
 
+// The owner's newest Supervisor-chat message still has no real answer
+// (nothing yet, or only a failed turn) and was sent within holdMs. A
+// proactive notice posted now reads as the reply to that command (on
+// 2026-12-03 a Sales follow-through notice landed 54 s after an owner's
+// #10523 command failed, in place of its result), so it is deferred and the
+// fleet posts it later.
+export const OWNER_COMMAND_HOLD_MS = 10 * 60_000;
+
+export function ownerCommandAwaitingAnswer(messages = [], { nowMs = Date.now(), holdMs = OWNER_COMMAND_HOLD_MS } = {}) {
+  if (!Array.isArray(messages)) return false;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (!m || typeof m !== "object") continue;
+    if (m.role === "user") {
+      const ts = Date.parse(String(m.createdAt ?? m.at ?? m.timestamp ?? ""));
+      return Number.isFinite(ts) && nowMs - ts >= 0 && nowMs - ts < holdMs;
+    }
+    if (m.role !== "assistant" || isProactiveSupervisorMessage(m)) continue;
+    // A failed turn is not an answer; any other reply is.
+    if ((m.metadata?.status ?? m.status) !== "failed") return false;
+  }
+  return false;
+}
+
 export function isProactiveCheckinMessage(message) {
   if (!isProactiveSupervisorMessage(message)) return false;
   const kind = message.metadata?.proactiveMeta?.kind ?? message.proactiveMeta?.kind ?? null;
@@ -392,6 +416,12 @@ export function createHubProactiveGuard({
     const prefs = getPreferences?.() ?? {};
     if (prefs?.cadence === "off") {
       return { send: false, reason: "cadence_off" };
+    }
+
+    // Never in place of the result of the owner's own command, not even a
+    // post-send verification notice: held until it is answered (or holdMs).
+    if (ownerCommandAwaitingAnswer(getRecentMessages?.() ?? [], { nowMs })) {
+      return { send: false, deferred: true, reason: "owner_command_pending" };
     }
 
     // Post-send verification failure notices on owner-directed watches are
