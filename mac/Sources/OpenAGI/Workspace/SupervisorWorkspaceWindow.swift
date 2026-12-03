@@ -312,9 +312,48 @@ struct SupervisorWorkspaceView: View {
     return base
   }
 
+  private static func canonicalSubchannelKey(_ raw: String) -> String {
+    SupervisorChannelGrouping.canonicalSubchannelKey(raw)
+  }
+
+  private static func prefersDisplayLabel(_ candidate: String, over existing: String) -> Bool {
+    let c = candidate.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+    let e = existing.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+    let cIsSlug = c == c.lowercased() && !c.contains(" ")
+    let eIsSlug = e == e.lowercased() && !e.contains(" ")
+    if eIsSlug && !cIsSlug { return true }
+    if !eIsSlug && cIsSlug { return false }
+    return c.count > e.count
+  }
+
   private func mergedSubchannels(forProject projName: String) -> [SupervisorSubchannelSummary] {
-    var base = SupervisorChannelGrouping.subchannels(forProject: projName, from: decisionItems, sessions: sessionBriefs)
-    var seen = Set(base.map { $0.displayName.lowercased() })
+    var byKey: [String: SupervisorSubchannelSummary] = [:]
+    var order: [String] = []
+
+    func upsert(_ item: SupervisorSubchannelSummary) {
+      let leaf = item.displayName.split(separator: "/").last.map(String.init) ?? item.displayName
+      let key = Self.canonicalSubchannelKey(leaf)
+      guard !key.isEmpty else { return }
+      if let prev = byKey[key] {
+        let keepNewLabel = Self.prefersDisplayLabel(item.displayName, over: prev.displayName)
+        byKey[key] = SupervisorSubchannelSummary(
+          id: keepNewLabel ? item.id : prev.id,
+          project: prev.project,
+          subchannel: keepNewLabel ? item.subchannel : prev.subchannel,
+          displayName: keepNewLabel ? item.displayName : prev.displayName,
+          waitingCount: prev.waitingCount + item.waitingCount,
+          runningCount: max(prev.runningCount, item.runningCount),
+          totalCount: max(prev.totalCount, item.totalCount)
+        )
+      } else {
+        byKey[key] = item
+        order.append(key)
+      }
+    }
+
+    for item in SupervisorChannelGrouping.subchannels(forProject: projName, from: decisionItems, sessions: sessionBriefs) {
+      upsert(item)
+    }
     if let hProj = fleet.hierarchyProjects.first(where: {
       $0.name.caseInsensitiveCompare(projName) == .orderedSame
         || SupervisorChannelGrouping.normalizeProject(explicit: $0.name, repo: $0.repo).caseInsensitiveCompare(projName) == .orderedSame
@@ -322,20 +361,18 @@ struct SupervisorWorkspaceView: View {
       for th in hProj.themes {
         guard th.name.caseInsensitiveCompare("General & Standalone") != .orderedSame,
               th.name.caseInsensitiveCompare(projName) != .orderedSame else { continue }
-        let display = "/\(th.name)"
-        guard seen.insert(display.lowercased()).inserted else { continue }
-        base.append(SupervisorSubchannelSummary(
+        upsert(SupervisorSubchannelSummary(
           id: "subchannel:\(projName.lowercased())/\(th.id.lowercased())",
           project: projName,
           subchannel: "\(projName)/\(th.name)",
-          displayName: display,
+          displayName: "/\(th.name)",
           waitingCount: 0,
           runningCount: th.counts?.running ?? 0,
           totalCount: th.counts?.total ?? 0
         ))
       }
     }
-    return base
+    return order.compactMap { byKey[$0] }
   }
 
   private var navigationTitleText: String {
@@ -476,8 +513,7 @@ struct SupervisorWorkspaceView: View {
     return decisionItems.compactMap { item -> FleetQuestion? in
       guard item.project.caseInsensitiveCompare(projName) == .orderedSame else { return nil }
       if let subchannel, !subchannel.isEmpty {
-        let iSub = (item.subchannel ?? "").lowercased()
-        if iSub != subchannel.lowercased() && !iSub.hasSuffix("/\(subchannel.lowercased())") { return nil }
+        if !SupervisorChannelGrouping.subchannelsMatch(item.subchannel, subchannel) { return nil }
       }
       guard let q = byID[item.id] else { return nil }
       guard matchesQuery([item.headline, item.project, q.body]) else { return nil }
@@ -2089,6 +2125,40 @@ struct SupervisorWorkspaceView: View {
     }
   }
 
+  private var hostLabelByServerId: [String: String] {
+    var map: [String: String] = [:]
+    for ws in fleet.workspaces {
+      if let sid = ws.defaultTarget?.serverId, !sid.isEmpty,
+         let label = ws.defaultTarget?.hostLabel, !label.isEmpty, !label.hasPrefix("srv_") {
+        map[sid] = label
+      }
+    }
+    return map
+  }
+
+  private func displayHostLabel(_ rawHost: String?) -> String? {
+    guard let raw = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+    if raw.hasPrefix("srv_") {
+      return hostLabelByServerId[raw]
+    }
+    return raw
+  }
+
+  private func hierarchyActorLabel(for sessionKey: String) -> String? {
+    for proj in fleet.hierarchyProjects {
+      for th in proj.themes {
+        if let s = th.sessions.first(where: { $0.key == sessionKey }) {
+          if let explicit = s.actorLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+          }
+          let parts = [s.provider, s.model].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+          if !parts.isEmpty { return parts.joined(separator: " · ") }
+        }
+      }
+    }
+    return nil
+  }
+
   private func sessionCardView(_ session: SupervisorSessionBrief, showProjectTag: Bool) -> some View {
     let isExpanded = expandedThreadKeys.contains(session.id)
     let thread = fleet.thread(session.id)
@@ -2126,7 +2196,7 @@ struct SupervisorWorkspaceView: View {
                 }
               }
               HStack(spacing: 6) {
-                if let actor = thread?.actorLabel, !actor.isEmpty {
+                if let actor = thread?.actorLabel ?? hierarchyActorLabel(for: session.id), !actor.isEmpty {
                   WorkspaceActorPill(actor: actor)
                 }
                 if let nextLabel = SupervisorQuietCheckFormatter.badge(nextCheckISO: thread?.nextCheckAt ?? fleet.nextTickAt) {
@@ -2139,7 +2209,7 @@ struct SupervisorWorkspaceView: View {
                     .lineLimit(1)
                 }
               }
-              Text([session.state, session.host, session.cwd, thread?.prShortRef].compactMap { $0 }.joined(separator: " · "))
+              Text([session.state, displayHostLabel(session.host), session.cwd, thread?.prShortRef].compactMap { $0 }.joined(separator: " · "))
                 .font(WorkspaceTheme.Typography.dataMono)
                 .foregroundStyle(WorkspaceTheme.muted)
                 .lineLimit(1)

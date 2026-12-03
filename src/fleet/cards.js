@@ -479,6 +479,11 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
       value: opt,
       destructive: /^(?:delete|destroy|wipe)$/i.test(opt)
     }));
+  const mentionsFixCi = [primaryAction, secondaryAction, ...extraActions]
+    .some((a) => a && (a.op === "fix_ci" || /\bfix\s*ci\b/i.test(String(a.label ?? ""))));
+  if ((ciState === "FAILURE" || ciState === "ERROR") && prRef && (question.threadKey || row?.key) && !mentionsFixCi && question.kind !== "prompt") {
+    extraActions.unshift({ op: "fix_ci", label: "Have agent fix CI", value: "fix_ci", destructive: false });
+  }
   if (second && !["later", "dismiss"].includes(second.toLowerCase())) {
     extraActions.push({ ...LATER_ACTION });
   }
@@ -1872,14 +1877,55 @@ export function buildSupervisorDeck(
       }
     })
     .sort((a, b) => a.rank - b.rank || String(b.noticedAt ?? "").localeCompare(String(a.noticedAt ?? "")));
-  const questionCards = allQuestionCards.filter((card) => card.needsYou !== false);
+
+  // Deduplicate actionable non-permission cards that point to the exact same
+  // canonical PR (e.g. duplicate ready/follow-up cards for buildbetter#10878
+  // across threads or duplicate lifecycle cards for the same PR), keeping the
+  // highest-ranked / newest card while preserving distinct non-merge asks on
+  // the same thread, structured Paseo choice cards (`agent-card` with
+  // `meta.cardId`), and permission prompts.
+  const questionById = new Map(questions.filter((q) => q?.id).map((q) => [q.id, q]));
+  const seenLifecyclePrs = new Set();
+  const seenPrThreads = new Map();
+  const dedupedAllQuestionCards = [];
+  for (const card of allQuestionCards) {
+    const srcQ = questionById.get(card?.questionId ?? card?.id) ?? null;
+    const isPermissionPrompt = srcQ?.kind === "prompt" || card?.kind === "permission";
+    const isStructuredChoice = srcQ?.kind === "agent-card" && Boolean(srcQ?.meta?.cardId);
+    const isPrLifecycleCard = ["merge_ready", "pr_ready", "ci_failed"].includes(card?.kind)
+      || srcQ?.kind === "ready"
+      || srcQ?.mergeAsk === true;
+    const hasExplicitPrRef = Boolean(srcQ?.prRef && parsePrRef(srcQ.prRef));
+    const canonicalPr = card?.needsYou !== false
+      && !isPermissionPrompt
+      && !isStructuredChoice
+      && (isPrLifecycleCard || hasExplicitPrRef)
+      && typeof card?.prRef === "string"
+      && parsePrRef(card.prRef)
+      ? card.prRef.trim().toLowerCase()
+      : null;
+    if (canonicalPr) {
+      const cardThreadKey = card?.threadKey || srcQ?.threadKey || null;
+      if (isPrLifecycleCard) {
+        if (seenLifecyclePrs.has(canonicalPr)) continue;
+        seenLifecyclePrs.add(canonicalPr);
+        if (cardThreadKey && !seenPrThreads.has(canonicalPr)) seenPrThreads.set(canonicalPr, cardThreadKey);
+      } else {
+        const primaryThreadKey = seenPrThreads.get(canonicalPr) ?? null;
+        if (primaryThreadKey && cardThreadKey && primaryThreadKey !== cardThreadKey) continue;
+        if (!primaryThreadKey && cardThreadKey) seenPrThreads.set(canonicalPr, cardThreadKey);
+      }
+    }
+    dedupedAllQuestionCards.push(card);
+  }
+  const questionCards = dedupedAllQuestionCards.filter((card) => card.needsYou !== false);
 
   const prefCards = buildProgressivePreferenceCards(prefs, { now });
   const cards = [...questionCards, ...prefCards].map(({ rank: _rank, ...card }) => ({
     ...card,
     project: deriveCardProject(card, card.threadKey ? rowsByKey.get(card.threadKey) : null, aliasOverride)
   }));
-  const allCards = [...allQuestionCards, ...prefCards].map(({ rank: _rank, ...card }) => ({
+  const allCards = [...dedupedAllQuestionCards, ...prefCards].map(({ rank: _rank, ...card }) => ({
     ...card,
     project: deriveCardProject(card, card.threadKey ? rowsByKey.get(card.threadKey) : null, aliasOverride)
   }));

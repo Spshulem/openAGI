@@ -1059,17 +1059,51 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         if (!message || message.length > SEND_MAX) return fail(400, `Message must be 1-${SEND_MAX} characters.`);
         if (typeof supervisor.sendOwnerMessage !== "function") return fail(503, "Sending is not available.");
         const idempotencyKey = typeof body?.idempotencyKey === "string" && /^[A-Za-z0-9_.:-]{1,160}$/.test(body.idempotencyKey) ? body.idempotencyKey : null;
+        const questionId = typeof body?.questionId === "string" && ID_PATTERN.test(body.questionId.trim())
+          ? body.questionId.trim()
+          : null;
+        const linkedOpenQ = questionId ? (supervisor.store?.question?.(questionId) ?? null) : null;
+        const canLinkQuestion = Boolean(
+          linkedOpenQ
+          && linkedOpenQ.status === "open"
+          && linkedOpenQ.threadKey === threadKey
+          && linkedOpenQ.kind !== "prompt"
+        );
         const extraOpts = {
           ...sendOptions,
           ...(typeof body?.queue === "boolean" ? { queue: body.queue } : {}),
           ...(images?.length ? { images } : {}),
           ...(files?.length ? { files } : {}),
           ...(idempotencyKey ? { idempotencyKey } : {}),
+          ...(canLinkQuestion ? { questionId, questionAnswer: message } : {}),
           // Pinned to this chat (a local-file handoff relayed by the main):
           // refused rather than redirected after a provider failover.
           ...(body?.exactThread === true ? { exactThread: true } : {})
         };
         const result = await supervisor.sendOwnerMessage(threadKey, message, extraOpts);
+        const deliveryStatus = result?.delivery?.status;
+        // Offline-host HandoffQueue holds (`handoffKey` without `paseo-queue`)
+        // do not carry question-reopen linkage on TTL expiry; keep the question
+        // open until the host is back and delivery is confirmed.
+        const isOfflineHandoffHold = deliveryStatus === "queued"
+          && Boolean(result?.delivery?.handoffKey)
+          && result?.delivery?.route !== "paseo-queue";
+        if (canLinkQuestion && (deliveryStatus === "sent" || (deliveryStatus === "queued" && !isOfflineHandoffHold))) {
+          const openQ = supervisor.store?.question?.(questionId) ?? null;
+          if (openQ && openQ.status === "open" && openQ.threadKey === threadKey && openQ.kind !== "prompt") {
+            const answered = supervisor.store.answerQuestion(questionId, message);
+            try { supervisor.resolveOutreach?.(openQ, "reply", "acted"); } catch { /* best-effort */ }
+            const donePromise = result?.delivery?.done;
+            if (donePromise && typeof donePromise.then === "function" && typeof supervisor.reopenIfUndelivered === "function") {
+              supervisor.reopenIfUndelivered(
+                questionId,
+                [donePromise.then((reached) => (reached ? null : threadKey), () => threadKey)],
+                answered?.answer ?? message
+              );
+            }
+            try { supervisor.emitFleet?.("question-answered"); } catch { /* best-effort */ }
+          }
+        }
         return ok({ delivery: result?.delivery ?? null, state: state() });
       }
       // One thread's screen: its permission card, whether a turn runs, the

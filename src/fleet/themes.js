@@ -144,10 +144,15 @@ export function inferSessionTheme(session = {}, projectName = "") {
       const prefix = trimmed.slice(0, slashIdx).trim();
       const suffix = trimmed.slice(slashIdx + 1).trim();
       if (suffix && !IGNORED_PASEO_LABELS.has(suffix.toLowerCase())) {
-        const themeName = sameProjectGroup(prefix, projectName) ? suffix : `${prefix} · ${suffix}`;
+        // Ignore cross-project Paseo labels (e.g. "BuildBetter/Smart Tags" on a
+        // session grouped under "#openAGI") so foreign themes never bleed into
+        // the wrong project sidebar.
+        if (projectName && !sameProjectGroup(prefix, projectName)) {
+          continue;
+        }
         return {
-          name: themeName,
-          color: deterministicColor(themeName),
+          name: suffix,
+          color: deterministicColor(suffix),
           source: "paseo-label",
           rawLabel: trimmed
         };
@@ -414,8 +419,16 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
         bucket.needsYouCount += uniqueCards.length;
       }
 
+      const sessionActorLabel = session.actorLabel || (() => {
+        const prov = String(session.provider ?? "").trim();
+        const mod = String(session.model ?? "").trim();
+        const parts = [prov, mod].filter(Boolean);
+        if (!parts.length) return null;
+        return session.kind === "paseo" ? `${parts.join(" · ")} via Paseo` : parts.join(" · ");
+      })();
       bucket.sessions.push({
         ...session,
+        ...(sessionActorLabel ? { actorLabel: sessionActorLabel } : {}),
         theme: inferred.name,
         themeId,
         themeSource: inferred.source,

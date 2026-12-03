@@ -3815,6 +3815,7 @@ export class FleetSupervisor {
       // The store keeps the reply clamped; a failed background send reopens
       // the question only while that stored answer stands.
       this.reopenIfUndelivered(id, settling, answered?.answer ?? text);
+      this.emitFleet("question-answered");
       return { question: answered ?? this.store.question(id), delivery: sent.delivery };
     } catch (error) {
       return this.answerFailed(question, text, error, progress, "reply");
@@ -4159,7 +4160,8 @@ export class FleetSupervisor {
     // always says why in the thread's history.
     const actionId = delivery.actionId
       ?? (delivery.status === "sent" ? null : this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: delivery.status ?? "blocked", route: delivery.route ?? route, detail: delivery.detail ?? null })?.id);
-    return { delivery: { status: delivery.status, route: delivery.route ?? route, detail: delivery.detail ?? null,
+    const outDelivery = {
+      status: delivery.status, route: delivery.route ?? route, detail: delivery.detail ?? null,
       ...(actionId ? { actionId } : {}),
       ...(redirectedFrom ? { redirectedFrom } : {}),
       ...(delivery.messageId ? { messageId: delivery.messageId } : {}),
@@ -4170,7 +4172,13 @@ export class FleetSupervisor {
       ...(delivery.recoveredSession ? { recoveredSession: delivery.recoveredSession } : {}),
       // Where each handed-off file landed on the chat's machine.
       ...(Array.isArray(delivery.uploadedFiles) ? { uploadedFiles: delivery.uploadedFiles } : {}),
-      ...(delivery.unconfirmed === true ? { unconfirmed: true } : {}), ...(card ? { prompt: card } : {}) } };
+      ...(delivery.unconfirmed === true ? { unconfirmed: true } : {}),
+      ...(card ? { prompt: card } : {})
+    };
+    if (delivery.done && typeof delivery.done.then === "function") {
+      Object.defineProperty(outDelivery, "done", { value: delivery.done, enumerable: false, configurable: true });
+    }
+    return { delivery: outDelivery };
   }
 
   // Sends each held handoff whose chat's host is back, once, to that exact
@@ -6121,7 +6129,7 @@ export class FleetSupervisor {
       }
 
       // 3. Owner directly followed up in chat after the ask and the agent is now actively working on it.
-      if (q.kind === "agent-ask" && ownerDirect && askedAtMs > 0 && ownerAtMs > askedAtMs && thread.agentStatus === "running") {
+      if (["agent-ask", "agent-card", "ready"].includes(q.kind) && ownerDirect && askedAtMs > 0 && ownerAtMs > askedAtMs && thread.agentStatus === "running") {
         const reason = "owner followed up directly in chat";
         this.store.resolveQuestion(q.id, reason);
         this.resolveOutreach(q, "resolved", "dismissed");
