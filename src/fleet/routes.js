@@ -1085,8 +1085,16 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         if (canLinkQuestion && (deliveryStatus === "sent" || deliveryStatus === "queued")) {
           const openQ = supervisor.store?.question?.(questionId) ?? null;
           if (openQ && openQ.status === "open" && openQ.threadKey === threadKey && openQ.kind !== "prompt") {
-            supervisor.store.answerQuestion(questionId, message);
+            const answered = supervisor.store.answerQuestion(questionId, message);
             try { supervisor.resolveOutreach?.(openQ, "reply", "acted"); } catch { /* best-effort */ }
+            const donePromise = result?.delivery?.done;
+            if (donePromise && typeof donePromise.then === "function" && typeof supervisor.reopenIfUndelivered === "function") {
+              supervisor.reopenIfUndelivered(
+                questionId,
+                [donePromise.then((reached) => (reached ? null : threadKey), () => threadKey)],
+                answered?.answer ?? message
+              );
+            }
             try { supervisor.emitFleet?.("question-answered"); } catch { /* best-effort */ }
           }
         }

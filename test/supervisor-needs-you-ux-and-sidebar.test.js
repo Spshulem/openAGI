@@ -225,4 +225,50 @@ test("Codex PR #444 fixes: permission prompts stay exempt from PR dedupe, queued
   });
   assert.ok(view.recommendation.items.some((s) => s.includes("0.5 hours")), `expected 0.5 hours intact, got ${JSON.stringify(view.recommendation.items)}`);
   assert.ok(view.recommendation.items.some((s) => s.includes("gmail.modify until verification is approved")), `expected gmail.modify intact, got ${JSON.stringify(view.recommendation.items)}`);
+
+  // 4. Background delivery failure (delivery.done resolving false via codex-exec/claude-resume) reopens the linked question.
+  const dirBg = makeTempDir(t, "routes-send-bg-fail-");
+  let resolveBgDone;
+  const bgDone = new Promise((resolve) => { resolveBgDone = resolve; });
+  const supBg = new FleetSupervisor({
+    dataDir: dirBg,
+    enableWatcher: false,
+    executor: {
+      deliver: async () => ({ status: "sent", route: "codex-exec", detail: "spawned", done: bgDone })
+    }
+  });
+  supBg.lastDelivery = { mode: "cli" };
+  t.after(() => supBg.stop?.());
+  const codexThread = {
+    key: "codex:bg-fail-1",
+    kind: "codex",
+    id: "bg-fail-1",
+    title: "Background reply failure test",
+    cwd: dirBg,
+    agentStatus: "idle",
+    live: false,
+    meta: { source: "cli" }
+  };
+  supBg.lastThreads.set(codexThread.key, codexThread);
+  supBg.knownThreads.set(codexThread.key, codexThread);
+  const bgAsk = supBg.store.upsertQuestion({
+    dedupeKey: "ask:codex:bg-fail-1:1",
+    kind: "agent-ask",
+    threadKey: codexThread.key,
+    title: "Proceed with schema migration?",
+    body: "Waiting for guidance",
+    options: ["Proceed", "Hold"]
+  });
+  const bgHandler = createFleetRoute({ supervisor: supBg });
+  const bgRes = await bgHandler(
+    "POST",
+    "/fleet/api/send",
+    new URL("http://localhost/fleet/api/send"),
+    async () => ({ threadKey: codexThread.key, message: "Proceed with dry run first", questionId: bgAsk.id })
+  );
+  assert.equal(bgRes.status, 200);
+  assert.equal(supBg.store.question(bgAsk.id)?.status, "answered", "closes optimistically while background send runs");
+  resolveBgDone(false);
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(supBg.store.question(bgAsk.id)?.status, "open", "failed background delivery reopens the linked question");
 });
