@@ -2812,3 +2812,91 @@ test("PR #428 round-20 regressions: complete PEM without trailing whitespace is 
   assert.ok(!whOut.includes("opaque-webhook-secret-20"), `split buzzkit webhook secret must be redacted: ${whOut}`);
   assert.match(whOut, /https:\/\/ping\.buzzkit\.dev\/\[redacted\]/);
 });
+
+test("PR #428 round-21 regressions: retired binding permission frames are ignored and updateChat failure cleans up failover successor", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r21-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "RetiredPerm21", rootPath: tmp, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Retired Frame Test",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_old_21", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_old_21", role: "primary_writer" }]
+  });
+  const aprStore = new CodingApprovalStore({ dir: path.join(tmp, "apr-21") });
+  const bridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      onStream: () => () => {},
+      agents: {
+        interrupt: async () => {},
+        create: async () => ({ id: "ag_new_21" })
+      }
+    })
+  });
+  await bridge.connect();
+  t.after(() => bridge.close());
+
+  // 1. Failover to ag_new_21, then deliver a delayed permission_request from retired ag_old_21 -> MUST be ignored!
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-21") });
+  await failoverCodingChat({
+    store,
+    leaseManager: leases,
+    approvalStore: aprStore,
+    chatId: chat.chatId,
+    targetRunner: "paseo",
+    targetProvider: "claude",
+    ...bridge.createFailoverCallbacks()
+  });
+  const lateRes = await bridge.handleStreamFrame({
+    type: "permission_request",
+    agentId: "ag_old_21",
+    permission: { id: "perm_late_old_21", title: "Late retired prompt", command: "ls" }
+  });
+  assert.equal(lateRes?.handled, "ignored_retired_binding");
+  assert.equal(aprStore.list({ chatId: chat.chatId, status: "pending" }).length, 0, "delayed frame from retired binding must not recreate a pending approval card");
+
+  // 2. If store.updateChat() throws during failover binding persistence, cleanupSuccessor is invoked!
+  let cleanedRef = null;
+  const origUpdate = store.updateChat.bind(store);
+  store.updateChat = () => {
+    const err = new Error("ENOSPC_updateChat_21");
+    err.code = "ENOSPC";
+    throw err;
+  };
+  try {
+    await assert.rejects(
+      () => failoverCodingChat({
+        store,
+        leaseManager: leases,
+        approvalStore: aprStore,
+        chatId: chat.chatId,
+        targetRunner: "paseo",
+        targetProvider: "codex",
+        parkOldWriter: async () => {},
+        createSuccessor: async () => ({ externalRef: "local.ag_orphan_21", mode: "linked_live" }),
+        cleanupSuccessor: async ({ successorBinding }) => { cleanedRef = successorBinding.externalRef; }
+      }),
+      /ENOSPC_updateChat_21/
+    );
+  } finally {
+    store.updateChat = origUpdate;
+  }
+  assert.equal(cleanedRef, "local.ag_orphan_21", "failover must clean up successor if store.updateChat() fails");
+});

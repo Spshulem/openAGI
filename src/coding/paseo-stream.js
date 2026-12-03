@@ -275,6 +275,15 @@ export class PaseoStreamBridge {
     }
 
     if (frame.type === "permission_request" && frame.permission) {
+      const latestChat = this.store.getChat(chatId);
+      const currentBinding = latestChat?.executionBinding ?? null;
+      if (
+        !latestChat
+        || currentBinding?.runner !== "paseo"
+        || currentBinding?.externalRef !== externalId
+      ) {
+        return { handled: "ignored_retired_binding", chatId, externalId };
+      }
       const perm = frame.permission;
       const rawQuestions = Array.isArray(perm.input?.questions)
         ? perm.input.questions

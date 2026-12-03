@@ -152,31 +152,9 @@ export async function failoverCodingChat({
     // immediately before the synchronous binding switch. Clean up the provisioned
     // successor on EITHER handoff persistence failure or lease loss.
     const fromLabel = oldBinding?.runner ? `${oldBinding.runner}/${chat.provider ?? "unknown"}` : (chat.provider ?? "unknown");
-    const toLabel = `${targetRunner}/${targetProvider}${targetModel ? ` (${targetModel})` : ""}`;
-    try {
-      await store.appendEvent(chatId, {
-        type: "failover_handoff",
-        role: "system",
-        text: `Failover from ${fromLabel} to ${toLabel} (${reason}).`,
-        executedBy: "openagi:failover",
-        sourceEventKey: `openagi:${chatId}:${requestId}:failover`,
-        ts: nowIso()
-      }, { dedupe: true });
-      assertStillAuthorized();
-    } catch (preCommitErr) {
-      const orphanBinding = { mode: successorMode, runner: targetRunner, hostNodeId, externalRef: successorRef };
-      try {
-        if (typeof cleanupSuccessor === "function") {
-          await cleanupSuccessor({ chat, successorBinding: orphanBinding });
-        } else {
-          await parkOldWriter({ chat, oldBinding: orphanBinding });
-        }
-      } catch { /* best-effort orphan cleanup */ }
-      throw preCommitErr;
-    }
-
     // 6. Atomically switch executionBinding while preserving chatId & full provenance,
-    //    and invalidate any pending approval cards tied to the retired predecessor.
+    //    cleaning up the newly provisioned successor if any pre-commit persistence or
+    //    fencing step fails.
     const nextBinding = {
       mode: successorMode,
       runner: targetRunner,
@@ -192,19 +170,42 @@ export async function failoverCodingChat({
       ? [...priorRetired, oldProvKey]
       : priorRetired;
 
-    const updated = store.updateChat(chatId, {
-      executionState: successorMode,
-      historyOnlyReason: null,
-      executionBinding: nextBinding,
-      provider: targetProvider,
-      model: targetModel ?? chat.model,
-      hostNodeId,
-      metadata: {
-        ...(chat.metadata ?? {}),
-        failoverSuccessorRef: successorRef,
-        failoverRetiredRefs: retiredRefs
-      }
-    });
+    const toLabel = `${targetRunner}/${targetProvider}${targetModel ? ` (${targetModel})` : ""}`;
+    let updated;
+    try {
+      await store.appendEvent(chatId, {
+        type: "failover_handoff",
+        role: "system",
+        text: `Failover from ${fromLabel} to ${toLabel} (${reason}).`,
+        executedBy: "openagi:failover",
+        sourceEventKey: `openagi:${chatId}:${requestId}:failover`,
+        ts: nowIso()
+      }, { dedupe: true });
+      assertStillAuthorized();
+      updated = store.updateChat(chatId, {
+        executionState: successorMode,
+        historyOnlyReason: null,
+        executionBinding: nextBinding,
+        provider: targetProvider,
+        model: targetModel ?? chat.model,
+        hostNodeId,
+        metadata: {
+          ...(chat.metadata ?? {}),
+          failoverSuccessorRef: successorRef,
+          failoverRetiredRefs: retiredRefs
+        }
+      });
+    } catch (preCommitErr) {
+      const orphanBinding = { mode: successorMode, runner: targetRunner, hostNodeId, externalRef: successorRef };
+      try {
+        if (typeof cleanupSuccessor === "function") {
+          await cleanupSuccessor({ chat, successorBinding: orphanBinding });
+        } else {
+          await parkOldWriter({ chat, oldBinding: orphanBinding });
+        }
+      } catch { /* best-effort orphan cleanup */ }
+      throw preCommitErr;
+    }
 
     if (approvalStore && typeof approvalStore.invalidateForChat === "function") {
       approvalStore.invalidateForChat(chatId, { reason: "failover_binding_retired" });
