@@ -1838,3 +1838,59 @@ test("PR #426 round-18 regressions: Codex turn_context updates latest cwd and Cl
   assert.ok(!rawMeta.includes("ghp_1234567890"), "persisted chat meta.json must redact secret in branch");
   assert.match(rawMeta, /\[REDACTED:/);
 });
+
+test("PR #426 round-19 regressions: JSON-encoded Claude tool_result strings and text blocks strip structured secret fields", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r19-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const claudeHome = path.join(tmp, "claude-r19");
+  const workDir = path.join(tmp, "work-r19");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(path.join(claudeHome, "projects", "p-r19"), { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeHome, "projects", "p-r19", "claude-json-res-19.jsonl"),
+    [
+      JSON.stringify({
+        type: "user",
+        uuid: "u-jr-1",
+        cwd: workDir,
+        timestamp: "2026-12-03T23:00:00.000Z",
+        message: {
+          content: [{
+            type: "tool_result",
+            tool_use_id: "tu_1",
+            content: JSON.stringify({ password: "opaque-review-password-92345", result: "ok-direct-json" })
+          }]
+        }
+      }),
+      JSON.stringify({
+        type: "user",
+        uuid: "u-jr-2",
+        cwd: workDir,
+        timestamp: "2026-12-03T23:00:01.000Z",
+        message: {
+          content: [{
+            type: "tool_result",
+            tool_use_id: "tu_2",
+            content: [{ type: "text", text: JSON.stringify({ refresh_token: "opaque-refresh-block-92345", status: "ok-block-json" }) }]
+          }]
+        }
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
+  const chatId = store.resolveProvenance("claude", "local", "claude-json-res-19");
+  const events = store.readAllEvents(chatId);
+  const serialized = JSON.stringify(events);
+  assert.ok(!serialized.includes("opaque-review-password-92345"), "JSON-encoded string tool_result password must be stripped");
+  assert.ok(!serialized.includes("opaque-refresh-block-92345"), "JSON-encoded text-block tool_result refresh_token must be stripped");
+  assert.match(serialized, /ok-direct-json/);
+  assert.match(serialized, /ok-block-json/);
+});

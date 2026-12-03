@@ -44,6 +44,21 @@ export function readLiveClaudePeers(claudeHome, skippedSecretFiles = [], isPidAl
   return peers;
 }
 
+function sanitizeJsonEncodedText(raw) {
+  if (typeof raw !== "string") return { text: "", strippedCount: 0 };
+  const trimmed = raw.trim();
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") {
+        const stripped = stripSecretFields(parsed);
+        return { text: JSON.stringify(stripped.value), strippedCount: stripped.droppedFields.length + stripped.redactedCount };
+      }
+    } catch { /* plain text */ }
+  }
+  return { text: raw, strippedCount: 0 };
+}
+
 function extractBlocks(content, { includeThinking = false } = {}) {
   if (typeof content === "string") return { text: content.trim(), thinkingText: "", toolCalls: [], strippedCount: 0 };
   if (!Array.isArray(content)) return { text: "", thinkingText: "", toolCalls: [], strippedCount: 0 };
@@ -60,14 +75,9 @@ function extractBlocks(content, { includeThinking = false } = {}) {
     } else if (block.type === "tool_use") {
       let safeInput = block.input ?? {};
       if (typeof safeInput === "string") {
-        try {
-          const parsed = JSON.parse(safeInput);
-          if (parsed && typeof parsed === "object") {
-            const stripped = stripSecretFields(parsed);
-            safeInput = stripped.value;
-            strippedCount += stripped.droppedFields.length + stripped.redactedCount;
-          }
-        } catch { /* plain text input */ }
+        const cleaned = sanitizeJsonEncodedText(safeInput);
+        safeInput = cleaned.text;
+        strippedCount += cleaned.strippedCount;
       } else if (safeInput && typeof safeInput === "object") {
         const stripped = stripSecretFields(safeInput);
         safeInput = stripped.value;
@@ -80,16 +90,29 @@ function extractBlocks(content, { includeThinking = false } = {}) {
       });
     } else if (block.type === "tool_result") {
       let safeContent = block.content;
-      if (block.content && typeof block.content === "object") {
-        const stripped = stripSecretFields(block.content);
+      if (safeContent && typeof safeContent === "object") {
+        const stripped = stripSecretFields(safeContent);
         safeContent = stripped.value;
         strippedCount += stripped.droppedFields.length + stripped.redactedCount;
       }
-      const resultText = typeof safeContent === "string"
-        ? safeContent
-        : Array.isArray(safeContent)
-          ? safeContent.map((p) => (typeof p?.text === "string" ? p.text : "")).filter(Boolean).join("\n")
-          : "";
+      let resultText = "";
+      if (typeof safeContent === "string") {
+        const cleaned = sanitizeJsonEncodedText(safeContent);
+        resultText = cleaned.text;
+        strippedCount += cleaned.strippedCount;
+      } else if (Array.isArray(safeContent)) {
+        const parts = [];
+        for (const p of safeContent) {
+          const rawPart = typeof p === "string" ? p : (typeof p?.text === "string" ? p.text : "");
+          if (!rawPart) continue;
+          const cleaned = sanitizeJsonEncodedText(rawPart);
+          strippedCount += cleaned.strippedCount;
+          if (cleaned.text) parts.push(cleaned.text);
+        }
+        resultText = parts.join("\n");
+      } else if (safeContent && typeof safeContent === "object") {
+        resultText = JSON.stringify(safeContent);
+      }
       if (resultText.trim()) {
         toolCalls.push({
           id: block.tool_use_id ?? null,
