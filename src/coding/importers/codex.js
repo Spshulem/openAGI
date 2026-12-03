@@ -274,7 +274,11 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
 
     if (obj.type === "session_meta" && payload && typeof payload === "object") {
       if (payload.cwd) meta.cwd ??= String(payload.cwd);
-      if (payload.git?.branch) meta.branch ??= String(payload.git.branch);
+      if (payload.git?.branch) {
+        const bRed = redactCodingText(String(payload.git.branch));
+        redactedTokens += bRed.redactedCount;
+        meta.branch ??= bRed.text;
+      }
       if (payload.git?.repository_url) meta.repoSlug ??= repoFromRemote(payload.git.repository_url);
       if (payload.originator) meta.originator ??= String(payload.originator);
       if (payload.source) meta.source ??= String(payload.source);
@@ -282,7 +286,12 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
       continue;
     }
     if (obj.type === "turn_context" && payload && typeof payload === "object") {
-      if (payload.cwd) meta.cwd ??= String(payload.cwd);
+      if (payload.cwd) meta.cwd = String(payload.cwd);
+      if (payload.git?.branch) {
+        const bRed = redactCodingText(String(payload.git.branch));
+        redactedTokens += bRed.redactedCount;
+        meta.branch = bRed.text;
+      }
       if (payload.model) meta.model = String(payload.model);
       continue;
     }
@@ -520,8 +529,12 @@ export async function scanCodexSource({
 
     // Peek metadata from rollout if not present in SQLite catalog.
     const peek = rolloutPath ? parseCodexRolloutChunk(rolloutPath, { startByteOffset: 0, sessionId: id }) : null;
+    if (peek?.redactedTokens) redactedTokens += peek.redactedTokens;
     const cwd = row?.cwd ?? peek?.meta?.cwd ?? null;
-    const branch = row?.git_branch ?? peek?.meta?.branch ?? null;
+    const rawBranch = row?.git_branch ?? peek?.meta?.branch ?? null;
+    const branchRed = rawBranch != null ? redactCodingText(String(rawBranch)) : null;
+    if (branchRed) redactedTokens += branchRed.redactedCount;
+    const branch = branchRed ? branchRed.text : null;
     const repoSlug = (row?.git_origin_url ? repoFromRemote(row.git_origin_url) : null) ?? peek?.meta?.repoSlug ?? null;
     const originator = row?.originator ?? peek?.meta?.originator ?? null;
     const source = row?.source ?? peek?.meta?.source ?? null;

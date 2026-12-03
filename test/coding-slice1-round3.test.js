@@ -1775,3 +1775,66 @@ test("PR #426 round-17 regressions: tool arguments/results are searchable, Codex
   });
   assert.match(stdout, /Exported 1 coding chat\(s\)/, `CLI export must read .env OPENAGI_DATA_DIR, got: ${stdout}`);
 });
+
+test("PR #426 round-18 regressions: Codex turn_context updates latest cwd and Claude/Codex branch secrets are redacted before transfer & persistence", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r18-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Codex rollout-only session updates cwd from latest turn_context even when original session_meta cwd is deleted!
+  const oldCwd = path.join(tmp, "codex-old-18");
+  const newCwd = path.join(tmp, "codex-new-18");
+  fs.mkdirSync(oldCwd, { recursive: true });
+  fs.mkdirSync(newCwd, { recursive: true });
+  const codexHome = path.join(tmp, "codex-r18");
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "03");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  const codexSid = "019b0000-0000-7000-8000-000000000018";
+  fs.writeFileSync(
+    path.join(rolloutDir, `rollout-2026-12-03T22-35-00-${codexSid}.jsonl`),
+    [
+      JSON.stringify({ type: "session_meta", timestamp: "2026-12-03T22:35:00.000Z", payload: { id: codexSid, cwd: oldCwd, originator: "codex_cli_rs", source: "cli" } }),
+      JSON.stringify({ type: "turn_context", timestamp: "2026-12-03T22:36:00.000Z", payload: { cwd: newCwd } }),
+      JSON.stringify({ type: "event_msg", timestamp: "2026-12-03T22:36:01.000Z", payload: { type: "user_message", message: "Resumed in new cwd" } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  fs.rmSync(oldCwd, { recursive: true, force: true });
+  await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  const codexChatId = store.resolveProvenance("codex", "local", codexSid);
+  const codexChat = store.getChat(codexChatId);
+  const codexWs = store.listWorkspaces().find((w) => w.workspaceId === codexChat.workspaceId);
+  assert.equal(codexWs?.cwd, newCwd, "Codex workspace must reflect latest turn_context cwd");
+  assert.equal(codexChat.executionState, "verified_resumable", "Codex chat with existing latest turn_context cwd must stay verified_resumable");
+
+  // 2. Claude gitBranch containing a GitHub token is redacted in both remote pull_chunk and local chat meta.json!
+  const claudeHome = path.join(tmp, "claude-r18");
+  fs.mkdirSync(path.join(claudeHome, "projects", "p-r18"), { recursive: true });
+  const secretBranch = "feat/ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD";
+  fs.writeFileSync(
+    path.join(claudeHome, "projects", "p-r18", "claude-branch-18.jsonl"),
+    JSON.stringify({
+      type: "user",
+      uuid: "u-br-18",
+      cwd: newCwd,
+      gitBranch: secretBranch,
+      timestamp: "2026-12-03T22:37:00.000Z",
+      message: { content: "Check branch redaction" }
+    }) + "\n",
+    "utf8"
+  );
+  const remoteCap = createCodingImportCapability({ hostNodeId: "node_br_18", roots: { claudeHome } });
+  const chunk = await remoteCap.invoke("pull_chunk", { jobId: "j_br_18", sources: ["claude"], cursor: 0 });
+  const serializedChunk = JSON.stringify(chunk);
+  assert.ok(!serializedChunk.includes("ghp_1234567890"), "remote pull_chunk must redact secret in gitBranch");
+
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
+  const claudeChatId = store.resolveProvenance("claude", "local", "claude-branch-18");
+  const rawMeta = fs.readFileSync(store._chatMetaPath(claudeChatId), "utf8");
+  assert.ok(!rawMeta.includes("ghp_1234567890"), "persisted chat meta.json must redact secret in branch");
+  assert.match(rawMeta, /\[REDACTED:/);
+});

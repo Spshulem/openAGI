@@ -156,7 +156,11 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, expe
     pos = nextPos;
 
     if (obj.cwd) meta.cwd = String(obj.cwd);
-    if (obj.gitBranch) meta.branch = String(obj.gitBranch);
+    if (obj.gitBranch) {
+      const bRed = redactCodingText(String(obj.gitBranch));
+      redactedTokens += bRed.redactedCount;
+      meta.branch = bRed.text;
+    }
     if (obj.entrypoint) meta.entrypoint = String(obj.entrypoint);
     if (obj.conductorHosted === true || obj.entrypoint === "sdk-ts" || /\/\.?conductor\//i.test(String(obj.cwd ?? ""))) {
       meta.conductorHosted = true;

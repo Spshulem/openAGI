@@ -830,7 +830,7 @@ export class CodingStore {
       executionBinding: cleanBinding,
       provenance: cleanProvenance,
       prRefs: mergeUnique([], prRefs),
-      branch: branch ?? null,
+      branch: typeof branch === "string" ? redactCodingText(branch).text : null,
       provider: provider ?? null,
       model: model ?? null,
       status,
