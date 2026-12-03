@@ -109,8 +109,12 @@ export function redactCodingText(raw) {
 }
 
 export function stripSecretFields(value, { droppedFields = new Set(), stats = { redactedCount: 0 }, depth = 0 } = {}) {
-  if (depth > 12 || value == null) {
+  if (value == null) {
     return { value, droppedFields: [...droppedFields], redactedCount: stats.redactedCount };
+  }
+  if (depth > 12) {
+    stats.redactedCount += 1;
+    return { value: "[REDACTED:DEPTH_LIMIT]", droppedFields: [...droppedFields], redactedCount: stats.redactedCount };
   }
   if (typeof value === "string") {
     const { text, redactedCount } = redactCodingText(value);
@@ -164,7 +168,11 @@ export function redactCodingEvent(event) {
   const droppedSet = new Set();
 
   const walk = (val, depth = 0) => {
-    if (depth > 10 || val == null) return val;
+    if (val == null) return val;
+    if (depth > 10) {
+      redactedCount += 1;
+      return "[REDACTED:DEPTH_LIMIT]";
+    }
     if (typeof val === "string") {
       const res = redactCodingText(val);
       redactedCount += res.redactedCount;

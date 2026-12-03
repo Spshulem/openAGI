@@ -125,6 +125,8 @@ export class CodingStore {
     this.watermarks = new Map();
     this.chatsCache = new Map();
     this.eventDedupCache = new Map();
+    this.chatsNeedingMetaReconcile = new Set();
+    this.chatsNeedingIndexReconcile = new Set();
 
     this._loadRegistries();
 
@@ -1020,8 +1022,14 @@ export class CodingStore {
     if (dedupe && (cleanEvent.sourceEventKey || contentFingerprint)) {
       const { keys, contentFingerprints } = this._existingEventKeys(chatId);
       if (cleanEvent.sourceEventKey && keys.has(cleanEvent.sourceEventKey)) {
-        this._reconcileChatMetaFromLog(chat);
-        if (normText) this._reconcileChatIndexRowsSync(chatId);
+        if (this.chatsNeedingMetaReconcile.has(chatId)) {
+          this._reconcileChatMetaFromLog(chat);
+          this.chatsNeedingMetaReconcile.delete(chatId);
+        }
+        if (normText && this.chatsNeedingIndexReconcile.has(chatId)) {
+          this._reconcileChatIndexRowsSync(chatId);
+          this.chatsNeedingIndexReconcile.delete(chatId);
+        }
         return { appended: false, deduped: true, redactedCount, droppedFields };
       }
       if (contentFingerprint && contentFingerprints.has(contentFingerprint)) {
@@ -1031,8 +1039,14 @@ export class CodingStore {
         // backfill) or when no sourceEventKey identifies distinct same-source events.
         const sameSourceDistinctKey = Boolean(cleanEvent.sourceEventKey) && existingSources.has(incomingSource);
         if (!sameSourceDistinctKey) {
-          this._reconcileChatMetaFromLog(chat);
-          if (normText) this._reconcileChatIndexRowsSync(chatId);
+          if (this.chatsNeedingMetaReconcile.has(chatId)) {
+            this._reconcileChatMetaFromLog(chat);
+            this.chatsNeedingMetaReconcile.delete(chatId);
+          }
+          if (normText && this.chatsNeedingIndexReconcile.has(chatId)) {
+            this._reconcileChatIndexRowsSync(chatId);
+            this.chatsNeedingIndexReconcile.delete(chatId);
+          }
           return { appended: false, deduped: true, redactedCount, droppedFields };
         }
       }
@@ -1062,6 +1076,7 @@ export class CodingStore {
     this._ensureCleanEventsTail(eventsPath);
     appendJsonLine(eventsPath, record, 0o600);
     this._recordEventInDedupCache(chatId, record);
+    this.chatsNeedingMetaReconcile.add(chatId);
     chat.lastSeq = seq;
     chat.eventCount = (chat.eventCount ?? 0) + 1;
     if (text && (role === "user" || role === "assistant")) {
@@ -1071,9 +1086,12 @@ export class CodingStore {
       chat.updatedAt = ts;
     }
     this._writeChatMeta(chat);
+    this.chatsNeedingMetaReconcile.delete(chatId);
 
     if (normText) {
+      this.chatsNeedingIndexReconcile.add(chatId);
       await this._indexEventRow(chat, record);
+      this.chatsNeedingIndexReconcile.delete(chatId);
     }
 
     return { appended: true, event: record, redactedCount, droppedFields };

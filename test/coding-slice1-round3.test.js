@@ -1088,3 +1088,89 @@ test("PR #426 round-11 regressions: consistent remote Paseo serverId across prev
   assert.equal(store.listProjects().length, remProjectCountBefore, "remote secondary backfill must not create a stray worktree project");
   assert.equal(remWsAfter.projectId, remChat.projectId, "remote secondary backfill must not reparent existing workspace");
 });
+
+test("PR #426 round-12 regressions: fail-closed depth limit in redaction, O(1) dedup without quadratic rescans, main-data forwarding for owner export, and sdk-ts Claude ownership guard", async (t) => {
+  const { stripSecretFields, redactCodingEvent } = await import("../src/coding/redact.js");
+  const { isMainDataRoute } = await import("../src/main-data-router.js");
+  const { isMobileRouteAllowed } = await import("../src/mobile-node.js");
+
+  // 1. Deeply nested (>12 levels) secrets fail closed in stripSecretFields & redactCodingEvent
+  let deepObj = { password: "deep_nested_secret_password_999" };
+  for (let i = 0; i < 15; i += 1) deepObj = { nested: deepObj };
+  const stripped = stripSecretFields(deepObj);
+  assert.ok(!JSON.stringify(stripped.value).includes("deep_nested_secret_password_999"), "stripSecretFields must fail closed at depth limit");
+  assert.ok(stripped.redactedCount >= 1);
+  const redEv = redactCodingEvent({ role: "assistant", text: "ok", metadata: deepObj });
+  assert.ok(!JSON.stringify(redEv.event).includes("deep_nested_secret_password_999"), "redactCodingEvent must fail closed at depth limit");
+  assert.ok(redEv.redactedCount >= 1);
+
+  // 2. Duplicate replays do NOT rescan the canonical log unless reconciliation is actually needed
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r12-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "hub") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const proj = store.upsertProject({ name: "NoRescan", rootPath: tmp, hostNodeId: "local" });
+  const chat = store.createChat({ projectId: proj.projectId, title: "Dedup Perf" });
+  for (let i = 0; i < 10; i += 1) {
+    await store.appendEvent(chat.chatId, { role: "user", text: `Event ${i}`, sourceEventKey: `perf:${i}` });
+  }
+  let metaScans = 0;
+  let idxScans = 0;
+  const origMeta = store._reconcileChatMetaFromLog.bind(store);
+  const origIdx = store._reconcileChatIndexRowsSync.bind(store);
+  store._reconcileChatMetaFromLog = (...a) => { metaScans += 1; return origMeta(...a); };
+  store._reconcileChatIndexRowsSync = (...a) => { idxScans += 1; return origIdx(...a); };
+  for (let i = 0; i < 10; i += 1) {
+    const r = await store.appendEvent(chat.chatId, { role: "user", text: `Event ${i}`, sourceEventKey: `perf:${i}` });
+    assert.equal(r.deduped, true);
+  }
+  assert.equal(metaScans, 0, "clean duplicate replays must not rescan events.jsonl for meta");
+  assert.equal(idxScans, 0, "clean duplicate replays must not rescan events.jsonl for FTS index");
+
+  // 3. Owner export forwards to main canonical store while staying blocked on mobile allowlist
+  assert.equal(isMainDataRoute("POST", "/coding/api/export"), true, "POST /coding/api/export must forward to main canonical store");
+  assert.equal(isMobileRouteAllowed("POST", "/coding/api/export"), false, "POST /coding/api/export must stay outside mobile allowlist");
+
+  // 4. Claude transcript with entrypoint: "sdk-ts" outside Conductor dir is classified history_only (conductor_hosted)
+  const claudeHome = path.join(tmp, "claude-sdk");
+  const plainWorkDir = path.join(tmp, "plain-app");
+  fs.mkdirSync(path.join(claudeHome, "projects", "plain-app"), { recursive: true });
+  fs.mkdirSync(plainWorkDir, { recursive: true });
+  const sdkSid = "claude-sdk-ts-r12";
+  fs.writeFileSync(
+    path.join(claudeHome, "projects", "plain-app", `${sdkSid}.jsonl`),
+    JSON.stringify({
+      type: "user",
+      uuid: "u-sdk-1",
+      cwd: plainWorkDir,
+      entrypoint: "sdk-ts",
+      timestamp: "2026-12-03T17:00:00.000Z",
+      message: { content: [{ type: "text", text: "SDK hosted session" }] }
+    }) + "\n",
+    "utf8"
+  );
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
+  const sdkChatId = store.resolveProvenance("claude", "local", sdkSid);
+  const sdkChat = store.getChat(sdkChatId);
+  assert.equal(sdkChat.executionState, "history_only");
+  assert.equal(sdkChat.historyOnlyReason, "conductor_hosted");
+  assert.equal(sdkChat.metadata.entrypoint, "sdk-ts");
+
+  const localVerify = verifyChatResumable({ store, chatId: sdkChatId, claudeHome, claudeBinaryAvailable: true });
+  assert.equal(localVerify.executionState, "history_only");
+  assert.equal(localVerify.historyOnlyReason, "conductor_hosted");
+
+  const remCap = createCodingImportCapability({ hostNodeId: "node_sdk_12", roots: { claudeHome }, claudeBinaryAvailable: true });
+  const remVerify = await remCap.invoke("verify_resumable", {
+    chat: { runner: "claude", externalRef: sdkSid, cwd: plainWorkDir, metadata: { entrypoint: "sdk-ts", conductorHosted: false } }
+  });
+  assert.equal(remVerify.executionState, "history_only");
+  assert.equal(remVerify.historyOnlyReason, "conductor_hosted");
+  const cwdCheck = await remCap.invoke("check_writer_locks", { cwd: plainWorkDir });
+  assert.equal(cwdCheck.cwdExists, true);
+  const missingCwdCheck = await remCap.invoke("check_writer_locks", { cwd: path.join(tmp, "does-not-exist") });
+  assert.equal(missingCwdCheck.cwdExists, false);
+});

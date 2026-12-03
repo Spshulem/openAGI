@@ -743,15 +743,18 @@ export function verifyChatResumable({
   if (runner === "claude") {
     const extId = chat.executionBinding?.externalRef ?? null;
     const prov = (chat.provenance ?? []).find((p) => p.sourceKind === "claude" && p.sourcePath);
+    let entrypoint = chat.metadata?.entrypoint ?? null;
     let conductorHosted = chat.metadata?.conductorHosted;
-    if (conductorHosted === undefined) {
+    if (conductorHosted === undefined || (!conductorHosted && !entrypoint)) {
       if (prov?.sourcePath && fs.existsSync(prov.sourcePath)) {
         try {
           const peek = parseClaudeTranscriptChunk(prov.sourcePath, { startByteOffset: 0, sessionId: extId ?? chatId });
-          conductorHosted = Boolean(peek?.meta?.conductorHosted);
-        } catch { conductorHosted = false; }
-      } else {
-        conductorHosted = /\/\.?conductor\//i.test(String(cwd ?? ""));
+          if (peek?.meta?.entrypoint && !entrypoint) entrypoint = peek.meta.entrypoint;
+          if (peek?.meta?.conductorHosted) conductorHosted = true;
+        } catch { /* fall through */ }
+      }
+      if (conductorHosted === undefined) {
+        conductorHosted = entrypoint === "sdk-ts" || /\/\.?conductor\//i.test(String(cwd ?? ""));
       }
     }
     const resolvedClaudeHome = claudeHome ?? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"));
@@ -759,10 +762,12 @@ export function verifyChatResumable({
     const livePeer = extId ? (livePeers.get(extId) ?? null) : null;
     const sessionExists = claudeSessionExistsSync(resolvedClaudeHome, extId, prov?.sourcePath ?? null);
     const resolvedClaudeBin = claudeBinaryAvailable === undefined ? isBinaryOnPath("claude") : Boolean(claudeBinaryAvailable);
+    const effectiveConductorHosted = Boolean(conductorHosted) || entrypoint === "sdk-ts";
     const res = classifyClaudeExecutability({
       cwd,
       livePeer,
-      conductorHosted: Boolean(conductorHosted),
+      conductorHosted: effectiveConductorHosted,
+      entrypoint,
       sessionExists,
       claudeBinaryAvailable: resolvedClaudeBin,
       isDirectory
@@ -771,7 +776,11 @@ export function verifyChatResumable({
       executionState: res.executionState,
       historyOnlyReason: res.historyOnlyReason,
       executionBinding: { ...chat.executionBinding, mode: res.executionState },
-      metadata: { ...(chat.metadata ?? {}), conductorHosted: Boolean(conductorHosted) }
+      metadata: {
+        ...(chat.metadata ?? {}),
+        conductorHosted: effectiveConductorHosted,
+        ...(entrypoint ? { entrypoint } : {})
+      }
     }, { preserveUpdatedAt: true });
   }
   return chat;

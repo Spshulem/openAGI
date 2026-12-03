@@ -4,6 +4,7 @@
 // and resumable watermark cursor so crashes/disconnects resume with 0 duplicates.
 
 import crypto from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createCanonicalId, provenanceKey } from "./store.js";
@@ -445,10 +446,17 @@ export function createCodingImportCapability({
           ? (writerLocks instanceof Set ? [...writerLocks] : Object.keys(writerLocks ?? {}).filter((k) => writerLocks[k]))
           : [...discoverCodexWriterLocksSync(resolvedCodexHome, Array.isArray(payload.codexIds) ? payload.codexIds : null)];
         const claudePeers = readLiveClaudePeers(resolvedClaudeHome, [], isPidAlive);
+        const checkDir = isDirectory ?? ((dir) => {
+          try { return Boolean(dir && fs.statSync(dir).isDirectory()); } catch { return false; }
+        });
+        const cwdExists = payload.cwd !== undefined
+          ? (typeof payload.cwd === "string" && payload.cwd.trim() ? Boolean(checkDir(payload.cwd)) : false)
+          : null;
         return {
           hostNodeId,
           codexLocks,
-          claudePeers: Object.fromEntries(claudePeers.entries())
+          claudePeers: Object.fromEntries(claudePeers.entries()),
+          ...(cwdExists !== null ? { cwdExists } : {})
         };
       }
       if (operation === "verify_resumable") {
@@ -490,12 +498,15 @@ export function createCodingImportCapability({
             const livePeers = readLiveClaudePeers(resolvedClaudeHome, [], isPidAlive);
             const livePeer = extId ? (livePeers.get(extId) ?? null) : null;
             const sessionExists = claudeSessionExistsSync(resolvedClaudeHome, extId, target?.sourcePath ?? null);
+            const entrypoint = meta.entrypoint ?? null;
             return classifyClaudeExecutability({
               cwd,
               livePeer,
-              conductorHosted: meta.conductorHosted !== undefined
+              conductorHosted: (meta.conductorHosted !== undefined
                 ? Boolean(meta.conductorHosted)
-                : /\/\.?conductor\//i.test(String(cwd ?? "")),
+                : /\/\.?conductor\//i.test(String(cwd ?? "")))
+                || entrypoint === "sdk-ts",
+              entrypoint,
               sessionExists,
               claudeBinaryAvailable: resolveClaudeBin(),
               ...(isDirectory ? { isDirectory } : {})

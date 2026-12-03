@@ -156,7 +156,8 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, expe
 
     if (obj.cwd && !meta.cwd) meta.cwd = String(obj.cwd);
     if (obj.gitBranch && !meta.branch) meta.branch = String(obj.gitBranch);
-    if (obj.conductorHosted === true || /\/\.?conductor\//i.test(String(obj.cwd ?? ""))) {
+    if (obj.entrypoint && !meta.entrypoint) meta.entrypoint = String(obj.entrypoint);
+    if (obj.conductorHosted === true || obj.entrypoint === "sdk-ts" || /\/\.?conductor\//i.test(String(obj.cwd ?? ""))) {
       meta.conductorHosted = true;
     }
     const ts = obj.timestamp ?? obj.ts ?? new Date(stat.mtimeMs).toISOString();
@@ -240,11 +241,12 @@ export function classifyClaudeExecutability({
   cwd,
   livePeer = null,
   conductorHosted = false,
+  entrypoint = null,
   sessionExists = true,
   claudeBinaryAvailable = true,
   isDirectory = (dir) => { try { return Boolean(dir && fs.statSync(dir).isDirectory()); } catch { return false; } }
 } = {}) {
-  if (conductorHosted) return { executionState: "history_only", historyOnlyReason: "conductor_hosted" };
+  if (conductorHosted || entrypoint === "sdk-ts") return { executionState: "history_only", historyOnlyReason: "conductor_hosted" };
   if (livePeer) return { executionState: "linked_live", historyOnlyReason: null };
   if (!sessionExists) return { executionState: "history_only", historyOnlyReason: "session_file_missing" };
   if (!isDirectory(cwd)) return { executionState: "history_only", historyOnlyReason: "cwd_missing_on_host" };
@@ -370,7 +372,8 @@ export async function scanClaudeSource({
       },
       prRefs: peek.prRefs,
       metadata: {
-        conductorHosted: Boolean(peek.meta.conductorHosted)
+        conductorHosted: Boolean(peek.meta.conductorHosted),
+        ...(peek.meta.entrypoint ? { entrypoint: peek.meta.entrypoint } : {})
       },
       subagentCount: subagentFiles.length,
       createdAt: peek.meta.createdAt ?? updatedAt,
