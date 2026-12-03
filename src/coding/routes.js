@@ -220,6 +220,7 @@ export function createCodingRoute({
             reason: body.reason ?? "owner_failover",
             ...cbs
           });
+          if (chatQueue) chatQueue.drain(chatId).catch(() => {});
           return ok(res);
         }
 

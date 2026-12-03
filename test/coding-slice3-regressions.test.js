@@ -22,6 +22,7 @@ import { WriterLeaseManager } from "../src/coding/leases.js";
 import { PaseoStreamBridge } from "../src/coding/paseo-stream.js";
 import { CodingChatQueue } from "../src/coding/queue.js";
 import { createCodingRoute } from "../src/coding/routes.js";
+import { StreamingSecretRedactor } from "../src/coding/redact.js";
 import { CodingStore } from "../src/coding/store.js";
 import { CodingWriteRouter } from "../src/coding/write-router.js";
 import { createDurableRuntime, createHostedInterface } from "../src/index.js";
@@ -1149,4 +1150,172 @@ test("PR #428 round-7 regressions: Paseo interruptTurn fails closed without RPC,
   } finally {
     Date.now = realDateNow;
   }
+});
+
+test("PR #428 round-8 regressions: persisted interrupt block across restart, Paseo permission response contract, prefixed stream redaction, remote ws:// endpoint policy, and lease_held queue retry", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r8-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "Round8", rootPath: tmp, hostNodeId: "local" });
+  const wks = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: wks.workspaceId,
+    hostNodeId: "local",
+    title: "Round 8 Chat",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_r8", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_r8", role: "primary_writer" }],
+    provider: "codex"
+  });
+
+  // 1. Interruption-failure block persists across restart until confirmed interruption succeeds
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases") });
+  const qDir = path.join(tmp, "queue-persist");
+  let allowInterrupt = false;
+  const dispatched = [];
+  const makeRouter = () => new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: {
+      paseo: {
+        sendTurn: async ({ requestId }) => {
+          dispatched.push(requestId);
+          return { replyText: `ran:${requestId}` };
+        },
+        interruptTurn: async () => {
+          if (!allowInterrupt) throw new Error("provider_unreachable");
+        }
+      }
+    }
+  });
+  const q1 = new CodingChatQueue({ dir: qDir, writeRouter: makeRouter() });
+  q1.enqueue(chat.chatId, { requestId: "req_r8_blocked", text: "Urgent after crash", sendNow: true });
+  await assert.rejects(() => q1.sendNow(chat.chatId, "req_r8_blocked"), /provider_unreachable/);
+  q1.close();
+
+  // Simulate daemon restart
+  const q2 = new CodingChatQueue({ dir: qDir, writeRouter: makeRouter() });
+  t.after(() => q2.close());
+  q2.restoreOnBoot();
+  await q2.drain(chat.chatId);
+  assert.deepEqual(dispatched, [], "restarted queue must NOT dispatch replacement while persisted interruptBlocked is active");
+  assert.equal(q2.list(chat.chatId)[0].status, "queued");
+
+  // Once provider interruption succeeds, block clears and replacement dispatches!
+  allowInterrupt = true;
+  await q2.sendNow(chat.chatId, "req_r8_blocked");
+  await q2.drain(chat.chatId);
+  assert.deepEqual(dispatched, ["req_r8_blocked"]);
+  assert.equal(q2.list(chat.chatId)[0].status, "completed");
+
+  // 2. PaseoStreamBridge translates tool approval & question answers into Paseo permission response contract
+  const aprStore = new CodingApprovalStore({ dir: path.join(tmp, "aprs") });
+  const capturedPerms = [];
+  const bridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        respondToPermissionAndWait: async (agentId, permId, response) => {
+          capturedPerms.push({ agentId, permId, response });
+        }
+      }
+    })
+  });
+  await bridge.connect();
+  t.after(() => bridge.close());
+
+  const toolPerm = await bridge.handleStreamFrame({
+    type: "permission_request",
+    agentId: "ag_r8",
+    permission: {
+      id: "perm_tool_8",
+      kind: "tool",
+      title: "Run deploy",
+      actions: [
+        { id: "act_allow", label: "Allow once", behavior: "allow" },
+        { id: "act_deny", label: "Deny", behavior: "deny" }
+      ]
+    }
+  });
+  await aprStore.resolve(toolPerm.approvalId, { decision: "approve", decidedBy: "mac" });
+  assert.deepEqual(capturedPerms[0].response, { behavior: "allow", selectedActionId: "act_allow" });
+
+  const qPerm = await bridge.handleStreamFrame({
+    type: "permission_request",
+    agentId: "ag_r8",
+    permission: {
+      id: "perm_q_8",
+      kind: "question",
+      title: "Pick env",
+      questions: [{ header: "Target" }]
+    }
+  });
+  await aprStore.resolve(qPerm.approvalId, { decision: "approve", answer: "staging", decidedBy: "iphone" });
+  assert.deepEqual(capturedPerms[1].response, { behavior: "allow", updatedInput: { answers: { Target: "staging" } } });
+
+  // 3. StreamingSecretRedactor catches partial secrets after non-whitespace prefixes like `value:sk-`
+  const redactor = new StreamingSecretRedactor();
+  const d1 = redactor.push("value:sk-AAAAAAAAAA");
+  const d2 = redactor.push("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB ");
+  const fl = redactor.flush();
+  const fullStreamed = d1 + d2 + fl.delta;
+  assert.ok(!d1.includes("sk-"), `first delta must hold back prefixed partial secret, got: ${d1}`);
+  assert.ok(!fullStreamed.includes("sk-AAAAAAAAAA"), `full stream must redact secret, got: ${fullStreamed}`);
+  assert.match(fullStreamed, /^value:\[REDACTED:/);
+
+  // 4. PaseoStreamBridge rejects remote plaintext ws:// endpoints before invoking clientFactory
+  let factoryInvoked = false;
+  const insecureBridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    clientFactory: () => {
+      factoryInvoked = true;
+      return { connect: async () => {}, close: async () => {} };
+    }
+  });
+  await assert.rejects(
+    () => insecureBridge.connect({ url: "ws://remote.example.com:6767/ws", password: "secret" }),
+    /Remote Paseo endpoints require wss/
+  );
+  assert.equal(factoryInvoked, false, "insecure remote ws:// endpoint must be rejected before clientFactory");
+
+  // 5. Queue keeps turns pending (queued) when failover temporarily holds writer lease, then drains once released
+  const foLeases = new WriterLeaseManager({ dir: path.join(tmp, "fo-leases") });
+  const foDispatched = [];
+  const foRouter = new CodingWriteRouter({
+    store,
+    leaseManager: foLeases,
+    runners: {
+      paseo: {
+        sendTurn: async ({ requestId }) => {
+          foDispatched.push(requestId);
+          return { replyText: "after_failover" };
+        }
+      }
+    }
+  });
+  const foQueue = new CodingChatQueue({ dir: path.join(tmp, "fo-queue"), writeRouter: foRouter });
+  t.after(() => foQueue.close());
+  const foLease = foLeases.acquire({ chatId: chat.chatId, holderKind: "failover", requestId: "fo_hold" });
+  foQueue.enqueue(chat.chatId, { requestId: "req_during_fo", text: "Message during failover" });
+  await foQueue.drain(chat.chatId);
+  assert.deepEqual(foDispatched, [], "turn must not run while failover holds lease");
+  const heldItem = foQueue.list(chat.chatId).find((i) => i.requestId === "req_during_fo");
+  assert.equal(heldItem.status, "queued", "lease_held contention must keep turn queued instead of failed_recoverable");
+  foLeases.release({ chatId: chat.chatId, leaseId: foLease.leaseId });
+  await foQueue.drain(chat.chatId);
+  assert.deepEqual(foDispatched, ["req_during_fo"], "queued turn must dispatch once failover lease releases");
+  assert.equal(foQueue.list(chat.chatId).find((i) => i.requestId === "req_during_fo").status, "completed");
 });

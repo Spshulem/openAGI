@@ -7,6 +7,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ensureDir, readJsonFile, safeFilename, writeJsonAtomic } from "../file-utils.js";
+import { LeaseConflictError } from "./leases.js";
 import { WriteRouteRefusedError } from "./write-router.js";
 
 export const CODING_QUEUE_LIMIT = 50;
@@ -48,7 +49,26 @@ export class CodingChatQueue {
     this.interrupting = new Map();
     this.interruptFailed = new Map();
     this.holdTimers = new Map();
+    this.leaseRetryTimers = new Map();
     this._loadAll();
+  }
+
+  _clearLeaseRetryTimer(chatId) {
+    const existing = this.leaseRetryTimers.get(chatId);
+    if (existing) {
+      clearTimeout(existing);
+      this.leaseRetryTimers.delete(chatId);
+    }
+  }
+
+  _scheduleLeaseRetry(chatId, delayMs = 200) {
+    this._clearLeaseRetryTimer(chatId);
+    const timer = setTimeout(() => {
+      this.leaseRetryTimers.delete(chatId);
+      this.drain(chatId).catch(() => {});
+    }, Math.max(25, Number(delayMs) || 200));
+    timer.unref?.();
+    this.leaseRetryTimers.set(chatId, timer);
   }
 
   _clearHoldTimer(chatId) {
@@ -75,6 +95,8 @@ export class CodingChatQueue {
   close() {
     for (const timer of this.holdTimers.values()) clearTimeout(timer);
     this.holdTimers.clear();
+    for (const timer of this.leaseRetryTimers.values()) clearTimeout(timer);
+    this.leaseRetryTimers.clear();
   }
 
   _filePath(chatId) {
@@ -89,6 +111,12 @@ export class CodingChatQueue {
       const saved = readJsonFile(path.join(this.dir, name), null);
       if (saved?.chatId && Array.isArray(saved.items)) {
         this.queues.set(saved.chatId, saved.items);
+        if (saved.interruptBlocked && typeof saved.interruptBlocked === "object") {
+          this.interruptFailed.set(
+            saved.chatId,
+            new Error(String(saved.interruptBlocked.message || "interruption_failed"))
+          );
+        }
       }
     }
   }
@@ -99,10 +127,12 @@ export class CodingChatQueue {
   }
 
   _save(chatId) {
+    const failErr = this.interruptFailed.get(chatId);
     writeJsonAtomic(this._filePath(chatId), {
       version: 1,
       chatId,
       updatedAt: new Date(this.now()).toISOString(),
+      interruptBlocked: failErr ? { message: failErr.message ?? String(failErr) } : null,
       items: this._items(chatId)
     }, 0o600);
   }
@@ -318,9 +348,11 @@ export class CodingChatQueue {
           throw new Error(`interruption_failed: ${res.reason ?? "unconfirmed"}`);
         }
         this.interruptFailed.delete(chatId);
+        this._save(chatId);
       } catch (err) {
         const failErr = err instanceof Error ? err : new Error(String(err));
         this.interruptFailed.set(chatId, failErr);
+        this._save(chatId);
         throw failErr;
       }
     })();
@@ -380,6 +412,7 @@ export class CodingChatQueue {
             break;
           }
           this._clearHoldTimer(chatId);
+          this._clearLeaseRetryTimer(chatId);
 
           next.status = "dispatching";
           next.error = null;
@@ -415,6 +448,15 @@ export class CodingChatQueue {
               next.updatedAt = new Date(this.now()).toISOString();
               this._save(chatId);
               this._emit(chatId);
+              break;
+            } else if (err instanceof LeaseConflictError || err?.code === "lease_held") {
+              next.status = "queued";
+              next.error = err.message;
+              next.revision += 1;
+              next.updatedAt = new Date(this.now()).toISOString();
+              this._save(chatId);
+              this._emit(chatId);
+              this._scheduleLeaseRetry(chatId);
               break;
             } else {
               next.status = "failed_recoverable";

@@ -269,13 +269,27 @@ export class StreamingSecretRedactor {
     const tokStart = lastWs + 1;
     if (tokStart < redactedText.length) {
       const tokLower = redactedText.slice(tokStart).toLowerCase();
-      // Strip leading quotes/brackets/punctuation that might wrap a token (e.g. `"sk-ant-`).
-      const stripped = tokLower.replace(/^["'`([{<:=]+/, "");
-      const couldBeSecret = Boolean(stripped) && (
-        STREAM_SECRET_PREFIXES.some((p) => stripped.startsWith(p) || p.startsWith(stripped))
-        || /=$|:$/.test(tokLower)
-      );
-      if (couldBeSecret) {
+      // Check both the start of the whitespace-delimited token and any sub-token
+      // starting after punctuation/separators (e.g. `value:sk-`, `url=ghp_`, `("xoxb-`)
+      // so prefixed partial secrets never stream before full redaction.
+      const candidateOffsets = [0];
+      for (let i = 0; i < tokLower.length; i += 1) {
+        const ch = tokLower[i];
+        if (ch === ":" || ch === "=" || ch === '"' || ch === "'" || ch === "`"
+          || ch === "(" || ch === "[" || ch === "{" || ch === "<"
+          || ch === "," || ch === ";" || ch === "/" || ch === "|") {
+          if (i + 1 < tokLower.length) candidateOffsets.push(i + 1);
+        }
+      }
+      for (const offset of candidateOffsets) {
+        const sub = tokLower.slice(offset);
+        if (!sub) continue;
+        if (STREAM_SECRET_PREFIXES.some((p) => sub.startsWith(p) || p.startsWith(sub))) {
+          cut = Math.min(cut, tokStart + offset);
+          break;
+        }
+      }
+      if (/=$|:$/.test(tokLower)) {
         cut = Math.min(cut, tokStart);
       }
     }

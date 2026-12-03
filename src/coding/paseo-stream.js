@@ -3,10 +3,89 @@
 // Paseo host and projects them into OpenAGI's canonical CodingStore,
 // CodingApprovalStore, and SSE event bus without one-shot reconnect thrash.
 
+import { isLocalPaseoUrl } from "../fleet/sources/paseo.js";
 import { nowIso } from "../utils.js";
 import { FailoverError } from "./failover.js";
 import { StreamingSecretRedactor, redactCodingText } from "./redact.js";
 import { WriteRouteRefusedError } from "./write-router.js";
+
+function validatePaseoEndpoint(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl ?? "ws://127.0.0.1:6767/ws");
+  } catch {
+    throw new Error("Invalid Paseo endpoint");
+  }
+  if (!["ws:", "wss:"].includes(parsed.protocol) || parsed.username || parsed.password) {
+    throw new Error("Invalid Paseo endpoint");
+  }
+  if (parsed.protocol === "ws:" && !isLocalPaseoUrl(parsed.href)) {
+    throw new Error("Remote Paseo endpoints require wss");
+  }
+  return parsed.href;
+}
+
+export function buildPaseoPermissionResponse(perm, { decision, answer } = {}) {
+  const cleanDecision = String(decision ?? "").trim();
+  const cleanAnswer = typeof answer === "string" ? answer.trim() : answer;
+
+  if (perm?.kind === "question") {
+    if (/^(?:deny|denied|reject|cancel|no)$/i.test(cleanDecision) && !cleanAnswer) {
+      return { behavior: "deny" };
+    }
+    let answers = {};
+    if (cleanAnswer && typeof cleanAnswer === "object" && !Array.isArray(cleanAnswer)) {
+      answers = cleanAnswer;
+    } else {
+      const answerText = String(cleanAnswer ?? cleanDecision ?? "").trim();
+      const questions = Array.isArray(perm?.questions) ? perm.questions : [];
+      if (questions.length === 1) {
+        const key = String(questions[0]?.header || "Question 1");
+        answers[key] = answerText;
+      } else if (questions.length > 1) {
+        const lines = answerText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        const byNum = new Map();
+        for (const l of lines) {
+          const m = /^(\d+)\s*[:.)-]\s*(.+)$/.exec(l);
+          if (m) byNum.set(Number(m[1]), m[2].trim());
+        }
+        questions.forEach((q, idx) => {
+          const key = String(q?.header || `Question ${idx + 1}`);
+          answers[key] = byNum.get(idx + 1) ?? lines[idx] ?? answerText;
+        });
+      } else {
+        answers.answer = answerText;
+      }
+    }
+    return { behavior: "allow", updatedInput: { answers } };
+  }
+
+  const actions = Array.isArray(perm?.actions) ? perm.actions : [];
+  const matchTarget = (String(cleanAnswer || cleanDecision)).toLowerCase();
+  const matchedAction = actions.find((a) => {
+    const idLower = String(a?.id ?? "").trim().toLowerCase();
+    const labelLower = String(a?.label ?? "").trim().toLowerCase();
+    return Boolean(matchTarget) && (idLower === matchTarget || labelLower === matchTarget);
+  });
+  const isAllow = matchedAction
+    ? matchedAction.behavior !== "deny"
+    : /^(?:allow|approve|approved|accept|yes|proceed|go ahead|ok|okay)$/i.test(cleanDecision);
+
+  if (isAllow) {
+    const allowAction = matchedAction ?? actions.find((a) => a?.behavior === "allow");
+    return {
+      behavior: "allow",
+      ...(allowAction?.id ? { selectedActionId: String(allowAction.id) } : {})
+    };
+  }
+  const denyAction = matchedAction ?? actions.find((a) => a?.behavior === "deny");
+  const denyMessage = typeof cleanAnswer === "string" && cleanAnswer ? cleanAnswer : undefined;
+  return {
+    behavior: "deny",
+    ...(denyAction?.id ? { selectedActionId: String(denyAction.id) } : {}),
+    ...(denyMessage ? { message: denyMessage } : {})
+  };
+}
 
 export class PaseoStreamBridge {
   constructor({
@@ -63,9 +142,10 @@ export class PaseoStreamBridge {
   async connect({ url = this.defaultUrl ?? "ws://127.0.0.1:6767/ws", password = this.defaultPassword ?? null } = {}) {
     if (this.connected) return;
     if (this.connecting) return this.connecting;
+    const safeUrl = validatePaseoEndpoint(url);
     this.connecting = (async () => {
       const factory = this.clientFactory ?? (await import("@getpaseo/client")).createPaseoClient;
-      this.client = factory({ url, password, reconnect: { enabled: true }, connectTimeoutMs: 5000 });
+      this.client = factory({ url: safeUrl, password, reconnect: { enabled: true }, connectTimeoutMs: 5000 });
       await this.client.connect();
       this.connected = true;
 
@@ -152,7 +232,7 @@ export class PaseoStreamBridge {
         filePath: perm.filePath ?? perm.input?.file_path ? redactCodingText(perm.filePath ?? perm.input?.file_path).text : null,
         options: Array.isArray(perm.actions) ? perm.actions.map((a) => a.label) : ["Approve", "Deny"],
         onResolve: async ({ decision, answer }) => {
-          const response = { decision, answer };
+          const response = buildPaseoPermissionResponse(perm, { decision, answer });
           const api = this.client?.agents ?? this.client;
           if (!this.client || !this.connected) {
             throw new Error("Paseo stream client is not connected; cannot deliver permission response.");
