@@ -263,6 +263,51 @@ final class FleetDrillDownTests: XCTestCase {
     OverlayState.shared.selectVoiceContext(VoiceFocus())
   }
 
+  /// Codex review of #418: a question that closes while its reply's file is
+  /// uploading, and the upload then fails, still moves the draft and the
+  /// picked files to its own thread instead of stranding them.
+  func testQuestionClosedDuringAFailedFileUploadMovesDraftAndFilesToTheThread() async {
+    let open = #"{"enabled":true,"questions":[{"id":"q1","kind":"agent-ask","threadKey":"codex:a","canReply":false}],"snapshot":{"threads":[{"key":"codex:a","watch":{"group":"you"}},{"key":"codex:b","watch":{"group":"working"}}]}}"#
+    let closed = #"{"enabled":true,"questions":[],"snapshot":{"threads":[{"key":"codex:a","watch":{"group":"working"}},{"key":"codex:b","watch":{"group":"working"}}]}}"#
+    var loaded = false
+    var consumer: FleetConsumer!
+    consumer = FleetConsumer(
+      fetchDetail: { request in (Data(), HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!) },
+      send: { request in
+        if !loaded {
+          loaded = true
+          return self.response(request, 200, #"{"delivery":{"status":"blocked"},"state":\#(open)}"#)
+        }
+        if request.url?.path == "/fleet/api/handoff-files" {
+          // While the file uploads, another send's state closes q1; then the upload fails.
+          await MainActor.run { consumer.setDraft("b words", for: .thread("codex:b")) }
+          await consumer.sendReply(.thread("codex:b"))
+          return self.response(request, 503, #"{"error":"Supervisor isn't available."}"#)
+        }
+        return self.response(request, 200, #"{"delivery":{"status":"sent"},"state":\#(closed)}"#)
+      })
+    consumer.setDraft("x", for: .thread("codex:a"))
+    await consumer.sendReply(.thread("codex:a"))
+    consumer.setDraft("", for: .thread("codex:a"))
+    guard let question = consumer.question("q1") else { return XCTFail("the state's question") }
+    consumer.openQuestion(question)
+    let item = FleetOpenItem.question("q1")
+    XCTAssertEqual(consumer.replyTarget(item), .thread(key: "codex:a"))
+    let file = FleetHandoffFile(id: String(repeating: "a", count: 64), name: "plan.md", mimeType: "text/markdown", data: Data("plan".utf8))
+    consumer.pendingReplyFiles[item.key] = [file]
+    consumer.setDraft("keep me", for: item)
+    await consumer.sendReply(item)
+
+    let threadA = FleetOpenItem.thread("codex:a").key
+    XCTAssertEqual(consumer.drafts[threadA], "keep me", "the unsent draft lands on its own thread")
+    XCTAssertEqual(consumer.pendingReplyFiles[threadA]?.map(\.name), ["plan.md"], "its picked file goes with it")
+    XCTAssertEqual(consumer.replyNotes[threadA]?.isError, true, "and says the upload failed")
+    XCTAssertNil(consumer.drafts[item.key])
+    XCTAssertNil(consumer.pendingReplyFiles[item.key])
+    consumer.closeItem()
+    OverlayState.shared.selectVoiceContext(VoiceFocus())
+  }
+
   func testBackKeepsADraftThatMovesToItsThreadWhenTheQuestionCloses() async {
     let open = #"{"enabled":true,"questions":[{"id":"q1","kind":"agent-ask","threadKey":"codex:a","canReply":true}],"snapshot":{"threads":[{"key":"codex:a","watch":{"group":"you"}},{"key":"codex:b","watch":{"group":"working"}}]}}"#
     let closed = #"{"enabled":true,"questions":[],"snapshot":{"threads":[{"key":"codex:a","watch":{"group":"working"}},{"key":"codex:b","watch":{"group":"working"}}]}}"#
