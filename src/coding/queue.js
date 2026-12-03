@@ -343,6 +343,16 @@ export class CodingChatQueue {
 
     // Interrupt any currently active turn on the SAME bound runner (never spawns a 2nd writer!),
     // and serialize drain() so the replacement turn waits until provider interruption is confirmed.
+    // When the queue is idle (no active/dispatching turn and no pending/failed interruption),
+    // skip provider interruption so runners without an optional interruptTurn() work cleanly.
+    const needsInterrupt = Boolean(this.activeControllers.get(chatId))
+      || this.interrupting.has(chatId)
+      || this.interruptFailed.has(chatId)
+      || items.some((i) => i.status === "dispatching");
+    if (!needsInterrupt) {
+      return { ...item };
+    }
+
     // If interruption fails, keep replacement turns blocked instead of dispatching concurrently.
     const prevInterrupt = this.interrupting.get(chatId);
     const interruptPromise = (async () => {

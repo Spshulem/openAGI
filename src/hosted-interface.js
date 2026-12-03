@@ -260,6 +260,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         store: getCodingStore(),
         leaseManager: getCodingLeases(),
         runners,
+        isHostOnline: options.codingIsHostOnline ?? ((hostNodeId) => {
+          if (!hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId) return true;
+          if (typeof nodeControlBroker.lastSeen === "function") {
+            return nodeControlBroker.lastSeen(hostNodeId)?.online === true;
+          }
+          return true;
+        }),
         readCodexWriterLocks: options.codingReadCodexWriterLocks ?? (async (hostNodeId) => {
           const isLocal = !hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId;
           if (isLocal) {

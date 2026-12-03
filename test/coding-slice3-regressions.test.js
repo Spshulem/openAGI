@@ -1178,6 +1178,9 @@ test("PR #428 round-8 regressions: persisted interrupt block across restart, Pas
   const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases") });
   const qDir = path.join(tmp, "queue-persist");
   let allowInterrupt = false;
+  let releaseActiveTurn;
+  let activeTurnStartedResolve;
+  const activeTurnStarted = new Promise((r) => { activeTurnStartedResolve = r; });
   const dispatched = [];
   const makeRouter = () => new CodingWriteRouter({
     store,
@@ -1186,6 +1189,11 @@ test("PR #428 round-8 regressions: persisted interrupt block across restart, Pas
       paseo: {
         sendTurn: async ({ requestId }) => {
           dispatched.push(requestId);
+          if (requestId === "req_r8_active") {
+            activeTurnStartedResolve();
+            await new Promise((r) => { releaseActiveTurn = r; });
+            return { replyText: "active_done" };
+          }
           return { replyText: `ran:${requestId}` };
         },
         interruptTurn: async () => {
@@ -1195,8 +1203,13 @@ test("PR #428 round-8 regressions: persisted interrupt block across restart, Pas
     }
   });
   const q1 = new CodingChatQueue({ dir: qDir, writeRouter: makeRouter() });
+  q1.enqueue(chat.chatId, { requestId: "req_r8_active", text: "In-flight turn" });
+  const activeDrainP = q1.drain(chat.chatId);
+  await activeTurnStarted;
   q1.enqueue(chat.chatId, { requestId: "req_r8_blocked", text: "Urgent after crash", sendNow: true });
   await assert.rejects(() => q1.sendNow(chat.chatId, "req_r8_blocked"), /provider_unreachable/);
+  releaseActiveTurn?.();
+  await activeDrainP;
   q1.close();
 
   // Simulate daemon restart
@@ -1204,15 +1217,15 @@ test("PR #428 round-8 regressions: persisted interrupt block across restart, Pas
   t.after(() => q2.close());
   q2.restoreOnBoot();
   await q2.drain(chat.chatId);
-  assert.deepEqual(dispatched, [], "restarted queue must NOT dispatch replacement while persisted interruptBlocked is active");
-  assert.equal(q2.list(chat.chatId)[0].status, "queued");
+  assert.deepEqual(dispatched, ["req_r8_active"], "restarted queue must NOT dispatch replacement while persisted interruptBlocked is active");
+  assert.equal(q2.list(chat.chatId).find((i) => i.requestId === "req_r8_blocked").status, "queued");
 
   // Once provider interruption succeeds, block clears and replacement dispatches!
   allowInterrupt = true;
   await q2.sendNow(chat.chatId, "req_r8_blocked");
   await q2.drain(chat.chatId);
-  assert.deepEqual(dispatched, ["req_r8_blocked"]);
-  assert.equal(q2.list(chat.chatId)[0].status, "completed");
+  assert.deepEqual(dispatched, ["req_r8_active", "req_r8_blocked"]);
+  assert.equal(q2.list(chat.chatId).find((i) => i.requestId === "req_r8_blocked").status, "completed");
 
   // 2. PaseoStreamBridge translates tool approval & question answers into Paseo permission response contract
   const aprStore = new CodingApprovalStore({ dir: path.join(tmp, "aprs") });
@@ -1761,4 +1774,70 @@ test("PR #428 round-11 regressions: WriteRouter redacts runner onDelta, approval
   assert.deepEqual(trace, ["interrupt", "send:Urgent now"], "cancelled unstarted turn must NEVER dispatch after Send Now interruption");
   assert.equal(cancelQueue.list(chat.chatId).find((i) => i.requestId === "req_orig_c").status, "interrupted");
   assert.equal(cancelQueue.list(chat.chatId).find((i) => i.requestId === "req_urgent_c").status, "completed");
+});
+
+test("PR #428 round-12 regressions: idle sendNow skips optional interruptTurn, and concurrent approval resolve propagates failure to all callers", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r12-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "Round12", rootPath: tmp, hostNodeId: "local" });
+  const wks = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: wks.workspaceId,
+    hostNodeId: "local",
+    title: "Round 12 Chat",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_r12", mode: "linked_live" },
+    provider: "codex"
+  });
+
+  // 1. Idle sendNow promotes unstarted item ahead of waiting items without calling optional interruptTurn()
+  const order = [];
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases") });
+  const idleRouter = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: {
+      paseo: {
+        // Intentionally NO interruptTurn method!
+        sendTurn: async ({ requestId }) => {
+          order.push(requestId);
+          return { replyText: `ok:${requestId}` };
+        }
+      }
+    }
+  });
+  const idleQueue = new CodingChatQueue({ dir: path.join(tmp, "q-idle"), writeRouter: idleRouter });
+  t.after(() => idleQueue.close());
+  idleQueue.enqueue(chat.chatId, { requestId: "req_idle_1", text: "First queued" });
+  idleQueue.enqueue(chat.chatId, { requestId: "req_idle_2", text: "Second promoted" });
+  const promoted = await idleQueue.sendNow(chat.chatId, "req_idle_2");
+  assert.equal(promoted.requestId, "req_idle_2");
+  assert.equal(promoted.priority, 1);
+  await idleQueue.drain(chat.chatId);
+  assert.deepEqual(order, ["req_idle_2", "req_idle_1"], "idle sendNow must promote and drain without requiring interruptTurn()");
+
+  // 2. Concurrent resolve() calls on an unbound approval card (e.g. post-restart) BOTH receive ok: false (503)
+  const aprDir = path.join(tmp, "aprs-r12");
+  const apr1 = new CodingApprovalStore({ dir: aprDir });
+  const raised = apr1.raise({ chatId: chat.chatId, kind: "tool", title: "Run migration" });
+  // Reopen store without attached in-memory handler (simulates daemon restart before reconnect)
+  const apr2 = new CodingApprovalStore({ dir: aprDir });
+  const [resA, resB] = await Promise.all([
+    apr2.resolve(raised.approvalId, { decision: "approve", decidedBy: "mac" }),
+    apr2.resolve(raised.approvalId, { decision: "approve", decidedBy: "iphone" })
+  ]);
+  assert.equal(resA.ok, false);
+  assert.equal(resA.status, 503);
+  assert.equal(resA.error, "approval_handler_unavailable");
+  assert.equal(resB.ok, false, "second concurrent caller must also receive the failure result, not ok: true");
+  assert.equal(resB.status, 503);
+  assert.equal(resB.error, "approval_handler_unavailable");
+  assert.equal(apr2.get(raised.approvalId).status, "pending");
 });

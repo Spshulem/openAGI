@@ -120,7 +120,8 @@ export class CodingApprovalStore {
 
     // Coalesce concurrent Mac + iPhone taps so the downstream RPC executes ONCE!
     if (this.inFlight.has(approvalId)) {
-      await this.inFlight.get(approvalId);
+      const shared = await this.inFlight.get(approvalId);
+      if (!shared?.ok) return { ...shared };
       return { ok: true, alreadyResolved: true, card: { ...this.cards.get(approvalId) } };
     }
 
