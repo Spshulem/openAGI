@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createPaseoApi } from '@getpaseo/client';
 import { confirmedPaseoTurn, deliverPaseo } from '../src/fleet/paseo-delivery.js';
 import { paseoThread } from '../src/fleet/sources/paseo.js';
+import { shortHash } from '../src/fleet/contracts.js';
 function setup(t, extra = {}) {
  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paseo-delivery-'));
  t.after(() => fs.rmSync(dir,{recursive:true,force:true}));
@@ -76,6 +77,7 @@ test('persists host correlation and accepts an exact returned turn without guess
   messageId: f.sent[0].options.messageId,
   clientMessageId: f.sent[0].options.messageId,
   messageHash: 'hash',
+  wireHash: shortHash(f.sent[0].text),
   activityAt: '2026-01-01T00:00:00Z',
   cursor: { epoch: 'epoch-1', seq: 10 },
   providerMessageId: 'provider-message',

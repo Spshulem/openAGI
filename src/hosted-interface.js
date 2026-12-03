@@ -3793,6 +3793,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         res.setHeader("Cache-Control", "no-store");
         const acceptsImages = method === "POST" && (
           pathname === "/fleet/api/send"
+          || pathname === "/fleet/api/handoff-files"
           || pathname === "/fleet/api/sessions/start"
           || pathname === "/fleet/api/dispatch"
           || /^\/fleet\/api\/cards\/[^/]+\/act$/.test(pathname)
