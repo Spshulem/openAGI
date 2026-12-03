@@ -1004,6 +1004,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     if (mobileProfile) return providers;
     if (codingNodeEnabledHere()) {
       providers.set(CODING_CAPABILITY, codingNodeProvider());
+      providers.set(CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability({
+        hostNodeId: localIdentity.nodeId,
+        ...(options.codingImporterOptions ?? {})
+      }));
       if (process.platform === "darwin") providers.set("self-fix", selfFixProvider);
     }
     if (process.env.OPENAGI_FLEET_SUPERVISOR === "1" && !process.env.OPENAGI_FLEET_NODE && runtime.fleetSupervisor) {
@@ -1016,10 +1020,6 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       localFilesNode ??= options.localFilesCapability ?? createLocalFilesCapability({ outboxDir: path.join(dataDir, "handoff-outbox") });
       providers.set(LOCAL_FILES_CAPABILITY, localFilesNode);
     }
-    providers.set(CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability({
-      hostNodeId: localIdentity.nodeId,
-      ...(options.codingImporterOptions ?? {})
-    }));
     if (computerUseEnabledHere()) {
       computerExecutor ??= options.computerExecutor ?? createConfiguredComputerExecutor();
       providers.set("computer-use", computerExecutor);
