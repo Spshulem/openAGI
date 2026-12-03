@@ -82,6 +82,24 @@ function gitReadOnlyBounded(cwd, args, { maxCaptureBytes = MAX_DIFF_BYTES * 2, t
   });
 }
 
+function truncateUtf8Bytes(str, maxBytes) {
+  const buf = Buffer.from(str, "utf8");
+  if (buf.length <= maxBytes) return { text: str, truncated: false };
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  if (end > 0) {
+    const lead = buf[end - 1];
+    let seqLen = 1;
+    if ((lead & 0xe0) === 0xc0) seqLen = 2;
+    else if ((lead & 0xf0) === 0xe0) seqLen = 3;
+    else if ((lead & 0xf8) === 0xf0) seqLen = 4;
+    if (end - 1 + seqLen > maxBytes) end -= 1;
+  }
+  return { text: buf.subarray(0, end).toString("utf8"), truncated: true };
+}
+
 function resolveCanonicalPath(targetPath) {
   const abs = path.resolve(targetPath);
   try {
@@ -242,7 +260,8 @@ export async function readWorktreeDiff({ cwd, maxBytes = MAX_DIFF_BYTES } = {}) 
 
   let truncated = Boolean(diffResult.truncated);
   if (Buffer.byteLength(rawDiff, "utf8") > limit) {
-    rawDiff = rawDiff.slice(0, limit);
+    const cut = truncateUtf8Bytes(rawDiff, limit);
+    rawDiff = cut.text;
     truncated = true;
   }
 

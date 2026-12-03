@@ -1055,3 +1055,98 @@ test("PR #428 round-6 regressions: hosted failover lease facade, sendNow rejects
   assert.equal(unbornDiff.files[0].additions, 2);
   assert.match(unbornDiff.diff, /\+line one/);
 });
+
+test("PR #428 round-7 regressions: Paseo interruptTurn fails closed without RPC, UTF-8 byte diff truncation, and unique fallback queue requestIds in same ms", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r7-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. PaseoStreamBridge.asWriteRunner().interruptTurn fails closed when disconnected or lacking agents.interrupt
+  const proj = store.upsertProject({ name: "PaseoInt", rootPath: tmp, hostNodeId: "local" });
+  const wks = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: wks.workspaceId,
+    hostNodeId: "local",
+    title: "Paseo No-Interrupt Chat",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_noint", mode: "linked_live" },
+    provider: "codex"
+  });
+  const disconnectedBridge = new PaseoStreamBridge({ store, hostNodeId: "local" });
+  await assert.rejects(
+    () => disconnectedBridge.asWriteRunner().interruptTurn({ chat }),
+    /paseo_interrupt_unavailable/
+  );
+  const noInterruptBridge = new PaseoStreamBridge({
+    store,
+    hostNodeId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {}
+    })
+  });
+  await noInterruptBridge.connect();
+  t.after(() => noInterruptBridge.close());
+  await assert.rejects(
+    () => noInterruptBridge.asWriteRunner().interruptTurn({ chat }),
+    /paseo_interrupt_unsupported/
+  );
+
+  // 2. readWorktreeDiff enforces UTF-8 byte ceiling (not UTF-16 character length) on multibyte CJK diff
+  const cjkRepo = path.join(tmp, "cjk-repo");
+  fs.mkdirSync(cjkRepo, { recursive: true });
+  execFileSync("git", ["init", "-b", "main"], { cwd: cjkRepo, stdio: "ignore" });
+  // 20,000 CJK chars = 60,000 UTF-8 bytes
+  fs.writeFileSync(path.join(cjkRepo, "cjk.txt"), "中".repeat(20_000) + "\n", "utf8");
+  execFileSync("git", ["add", "cjk.txt"], { cwd: cjkRepo, stdio: "ignore" });
+  const cjkDiff = await readWorktreeDiff({ cwd: cjkRepo, maxBytes: 8192 });
+  assert.equal(cjkDiff.ok, true);
+  assert.equal(cjkDiff.truncated, true);
+  assert.ok(Buffer.byteLength(cjkDiff.diff, "utf8") <= 8192, `UTF-8 byte length must not exceed 8192, got ${Buffer.byteLength(cjkDiff.diff, "utf8")}`);
+  assert.ok(!cjkDiff.diff.includes("\uFFFD"), "UTF-8 truncation must cut on valid code-point boundary without U+FFFD");
+
+  // 3. Two queue/reply submissions omitting requestId within the same millisecond receive distinct requestIds
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases") });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: { paseo: { sendTurn: async () => ({ replyText: "ok" }), interruptTurn: async () => {} } }
+  });
+  const queue = new CodingChatQueue({ dir: path.join(tmp, "queue"), writeRouter: router });
+  t.after(() => queue.close());
+  const route = createCodingRoute({
+    store,
+    dataDir: path.join(tmp, "data"),
+    leaseManager: leases,
+    chatQueue: queue,
+    writeRouter: router
+  });
+  const realDateNow = Date.now;
+  Date.now = () => 1_770_000_000_123;
+  try {
+    const r1 = await route(
+      "POST",
+      `/coding/api/chats/${chat.chatId}/queue`,
+      new URL(`http://x/coding/api/chats/${chat.chatId}/queue`),
+      async () => ({ text: "First same-ms message", autoDrain: false })
+    );
+    const r2 = await route(
+      "POST",
+      `/coding/api/chats/${chat.chatId}/queue`,
+      new URL(`http://x/coding/api/chats/${chat.chatId}/queue`),
+      async () => ({ text: "Second same-ms message", autoDrain: false })
+    );
+    assert.equal(r1.status, 202);
+    assert.equal(r2.status, 202);
+    assert.notEqual(r1.body.receipt.requestId, r2.body.receipt.requestId);
+  } finally {
+    Date.now = realDateNow;
+  }
+});

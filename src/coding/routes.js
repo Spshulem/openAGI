@@ -2,6 +2,7 @@
 // (Slice 1 store/importers/export + Slice 3 live controls: queue receipts,
 // single-writer leases, idempotent approvals, read-only diff, and failover).
 
+import crypto from "node:crypto";
 import path from "node:path";
 import { resolveDataDir } from "../data-dir.js";
 import { exportCodingBundle } from "./export.js";
@@ -237,7 +238,7 @@ export function createCodingRoute({
                 });
               }
               const body = (await readBody?.()) ?? {};
-              const requestId = body.requestId ?? `req_${Date.now()}`;
+              const requestId = body.requestId ?? `req_${crypto.randomUUID()}`;
               const enq = chatQueue.enqueue(chatId, {
                 requestId,
                 text: body.text,
@@ -300,7 +301,7 @@ export function createCodingRoute({
             });
           }
           if (chatQueue) {
-            const requestId = body.requestId ?? `req_${Date.now()}`;
+            const requestId = body.requestId ?? `req_${crypto.randomUUID()}`;
             const enq = chatQueue.enqueue(chatId, {
               requestId,
               text: body.text,
@@ -323,7 +324,7 @@ export function createCodingRoute({
           if (writeRouter) {
             const res = await writeRouter.sendTurn({
               chatId,
-              requestId: body.requestId ?? `req_${Date.now()}`,
+              requestId: body.requestId ?? `req_${crypto.randomUUID()}`,
               text: body.text,
               senderDevice: body.senderDevice ?? actor ?? "mac"
             });

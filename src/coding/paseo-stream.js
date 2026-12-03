@@ -203,12 +203,20 @@ export class PaseoStreamBridge {
         return { receipt: res, replyText: res?.replyText ?? null };
       },
       interruptTurn: async ({ chat }) => {
-        if (!this.canHandleChat(chat)) return;
-        if (!this.client || !this.connected) return;
-        const agentId = this._extractAgentId(chat);
-        if (typeof this.client.agents?.interrupt === "function") {
-          await this.client.agents.interrupt(agentId);
+        if (!this.canHandleChat(chat)) {
+          throw new Error("paseo_interrupt_host_mismatch: Paseo bridge cannot interrupt a chat on another host.");
         }
+        if (!this.connected && this.defaultUrl) {
+          await this.connect({ url: this.defaultUrl, password: this.defaultPassword });
+        }
+        if (!this.client || !this.connected) {
+          throw new Error("paseo_interrupt_unavailable: Paseo stream client is not connected.");
+        }
+        if (typeof this.client.agents?.interrupt !== "function") {
+          throw new Error("paseo_interrupt_unsupported: Paseo client does not support agents.interrupt.");
+        }
+        const agentId = this._extractAgentId(chat);
+        await this.client.agents.interrupt(agentId);
       }
     };
   }
