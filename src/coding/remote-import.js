@@ -351,7 +351,7 @@ export function createCodingImportCapability({
           hostNodeId,
           sources: payload.sources,
           selection: payload.selection,
-          roots,
+          roots: { ...roots, paseoServerId: roots.paseoServerId ?? hostNodeId },
           timelineFetcher,
           writerLocks,
           codexBinaryAvailable,
@@ -365,7 +365,7 @@ export function createCodingImportCapability({
           hostNodeId,
           sources: payload.sources,
           selection: payload.selection,
-          roots,
+          roots: { ...roots, paseoServerId: roots.paseoServerId ?? hostNodeId },
           timelineFetcher,
           writerLocks,
           codexBinaryAvailable,
@@ -642,28 +642,36 @@ export async function pullRemoteImport({
         if (found) { chatId = found; break; }
       }
 
-      const project = store.upsertProject({
-        repoSlug: m.project?.repoSlug ?? null,
-        name: m.project?.name ?? "General",
-        rootPath: m.project?.rootPath ?? null,
-        hostNodeId
-      });
-      const workspace = m.workspace?.cwd || m.workspace?.externalWorkspaceId
-        ? store.upsertWorkspace({
-            projectId: project.projectId,
-            hostNodeId,
-            cwd: m.workspace.cwd ?? null,
-            worktreeRoot: m.workspace.worktreeRoot ?? null,
-            kind: m.workspace.kind ?? "local_checkout",
-            branch: m.workspace.branch ?? null,
-            baseBranch: m.workspace.baseBranch ?? null,
-            displayName: m.workspace.displayName ?? null,
-            externalWorkspaceId: m.workspace.externalWorkspaceId ?? null,
-            prRefs: m.prRefs ?? []
-          })
-        : null;
+      const existing = chatId ? store.getChat(chatId) : null;
+      if (!existing) chatId = null;
+
+      let project = null;
+      let workspace = null;
+      const upsertOwnership = () => {
+        project = store.upsertProject({
+          repoSlug: m.project?.repoSlug ?? null,
+          name: m.project?.name ?? "General",
+          rootPath: m.project?.rootPath ?? null,
+          hostNodeId
+        });
+        workspace = m.workspace?.cwd || m.workspace?.externalWorkspaceId
+          ? store.upsertWorkspace({
+              projectId: project.projectId,
+              hostNodeId,
+              cwd: m.workspace.cwd ?? null,
+              worktreeRoot: m.workspace.worktreeRoot ?? null,
+              kind: m.workspace.kind ?? "local_checkout",
+              branch: m.workspace.branch ?? null,
+              baseBranch: m.workspace.baseBranch ?? null,
+              displayName: m.workspace.displayName ?? null,
+              externalWorkspaceId: m.workspace.externalWorkspaceId ?? null,
+              prRefs: m.prRefs ?? []
+            })
+          : null;
+      };
 
       if (!chatId) {
+        upsertOwnership();
         const created = store.createChat({
           projectId: project.projectId,
           workspaceId: workspace?.workspaceId ?? null,
@@ -690,7 +698,6 @@ export async function pullRemoteImport({
         store._saveProvenanceMap();
         newChats += 1;
       } else {
-        const existing = store.getChat(chatId);
         const alreadyHas = (existing.provenance ?? []).some(
           (p) => provenanceKey(p.sourceKind, p.hostNodeId ?? existing.hostNodeId, p.externalId) === primaryKey
         );
@@ -709,6 +716,10 @@ export async function pullRemoteImport({
             && m.sourceKind !== "paseo");
         const isPrimarySource = !isRetiredPredecessor
           && (m.sourceKind === "paseo" || !existingPrimaryRunner || m.sourceKind === existingPrimaryRunner);
+
+        if (!isSecondaryBackfill && isPrimarySource) {
+          upsertOwnership();
+        }
 
         if (!alreadyHas) {
           dedupedAliases += 1;

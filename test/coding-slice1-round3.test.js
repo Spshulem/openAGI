@@ -955,3 +955,136 @@ test("PR #426 round-10 regressions: remote import preview reconciles against hub
   t.after(() => s2.close());
   assert.equal((await s2.search("gamma10")).length, 1, "reopening store with partially populated FTS DB must backfill missing canonical events");
 });
+
+test("PR #426 round-11 regressions: consistent remote Paseo serverId across preview/import, and secondary transcript backfill preserves workspace & project ownership", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r11-"));
+  const dataDir = path.join(tmp, "hub");
+  const store = new CodingStore({ dataDir });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Remote Paseo agent without provider-session alias uses consistent serverId across discover/preview/import
+  const remPaseoHome = path.join(tmp, "rem-paseo-r11");
+  const remRepoDir = path.join(tmp, "rem-repo-r11");
+  fs.mkdirSync(path.join(remPaseoHome, "agents"), { recursive: true });
+  fs.mkdirSync(remRepoDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(remPaseoHome, "agents", "ag_rem_only.json"),
+    JSON.stringify({
+      id: "ag_rem_only",
+      title: "Remote Paseo Only Agent",
+      cwd: remRepoDir,
+      provider: "codex",
+      status: "running",
+      createdAt: "2026-12-03T16:00:00.000Z",
+      updatedAt: "2026-12-03T16:00:05.000Z"
+    }),
+    "utf8"
+  );
+  const remCap = createCodingImportCapability({
+    hostNodeId: "node_paseo_11",
+    roots: { paseoHome: remPaseoHome }
+  });
+  await pullRemoteImport({
+    store,
+    hostNodeId: "node_paseo_11",
+    sources: ["paseo"],
+    dispatch: async (_n, _c, op, payload) => remCap.invoke(op, payload)
+  });
+  const route = createCodingRoute({
+    store,
+    dataDir,
+    localHostNodeId: () => "node_hub_main",
+    nodeDispatch: async (_n, _c, op, payload) => remCap.invoke(op, payload)
+  });
+  const prevRes = await route(
+    "POST",
+    "/coding/api/import/preview",
+    new URL("http://x/coding/api/import/preview"),
+    async () => ({ hostNodeId: "node_paseo_11", sources: ["paseo"] })
+  );
+  assert.equal(prevRes.status, 200);
+  assert.equal(prevRes.body.preview.counts.newChats, 0, "remote Paseo preview must use hostNodeId serverId matching pullRemoteImport");
+  assert.equal(prevRes.body.preview.counts.updatedChats, 1);
+
+  // 2. Secondary Claude transcript backfill in a worktree preserves original Paseo project & workspace ownership (local + remote)
+  const localPaseo = path.join(tmp, "local-paseo");
+  const localClaude = path.join(tmp, "local-claude");
+  const repoRoot = path.join(tmp, "canonical-repo");
+  const wtDir = path.join(tmp, "worktrees", "wt-feat-11");
+  fs.mkdirSync(path.join(localPaseo, "agents"), { recursive: true });
+  fs.mkdirSync(path.join(localClaude, "projects", "wt-proj"), { recursive: true });
+  fs.mkdirSync(repoRoot, { recursive: true });
+  fs.mkdirSync(wtDir, { recursive: true });
+  const claudeSid = "claude-wt-r11";
+  fs.writeFileSync(
+    path.join(localPaseo, "agents", "ag_wt.json"),
+    JSON.stringify({
+      id: "ag_wt",
+      title: "Worktree Paseo Claude",
+      cwd: wtDir,
+      projectRoot: repoRoot,
+      repoSlug: "acme/canonical-repo",
+      workspaceId: "ws_wt_11",
+      provider: "claude",
+      status: "running",
+      persistence: { provider: "claude", sessionId: claudeSid },
+      createdAt: "2026-12-03T16:10:00.000Z",
+      updatedAt: "2026-12-03T16:10:01.000Z"
+    }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(localClaude, "projects", "wt-proj", `${claudeSid}.jsonl`),
+    JSON.stringify({
+      type: "user",
+      uuid: "u-wt-1",
+      cwd: wtDir,
+      timestamp: "2026-12-03T16:10:02.000Z",
+      message: { content: [{ type: "text", text: "Backfill from standalone Claude transcript" }] }
+    }) + "\n",
+    "utf8"
+  );
+
+  await runImport({ store, hostNodeId: "local", sources: ["paseo"], roots: { paseoHome: localPaseo } });
+  const origChat = store.getChat(store.resolveProvenance("paseo", "local", "local.ag_wt"));
+  const origProjectCount = store.listProjects().length;
+  const origWs = store.listWorkspaces().find((w) => w.workspaceId === origChat.workspaceId);
+  assert.equal(origWs.projectId, origChat.projectId);
+
+  // Local secondary backfill
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome: localClaude }, claudeBinaryAvailable: true });
+  const afterLocalChat = store.getChat(origChat.chatId);
+  const afterLocalWs = store.listWorkspaces().find((w) => w.workspaceId === origChat.workspaceId);
+  assert.equal(store.listProjects().length, origProjectCount, "secondary Claude backfill must not create a stray worktree project");
+  assert.equal(afterLocalWs.projectId, origChat.projectId, "secondary Claude backfill must not reparent existing workspace");
+  assert.equal(afterLocalChat.projectId, origChat.projectId);
+  assert.equal(store.readAllEvents(origChat.chatId).length, 1, "backfill events must still append");
+
+  // Remote secondary backfill
+  const remWtCap = createCodingImportCapability({
+    hostNodeId: "node_wt_11",
+    roots: { paseoHome: localPaseo, claudeHome: localClaude },
+    claudeBinaryAvailable: true
+  });
+  await pullRemoteImport({
+    store,
+    hostNodeId: "node_wt_11",
+    sources: ["paseo"],
+    dispatch: async (_n, _c, op, payload) => remWtCap.invoke(op, payload)
+  });
+  const remChat = store.getChat(store.resolveProvenance("paseo", "node_wt_11", "node_wt_11.ag_wt"));
+  const remProjectCountBefore = store.listProjects().length;
+  await pullRemoteImport({
+    store,
+    hostNodeId: "node_wt_11",
+    sources: ["claude"],
+    dispatch: async (_n, _c, op, payload) => remWtCap.invoke(op, payload)
+  });
+  const remWsAfter = store.listWorkspaces().find((w) => w.workspaceId === remChat.workspaceId);
+  assert.equal(store.listProjects().length, remProjectCountBefore, "remote secondary backfill must not create a stray worktree project");
+  assert.equal(remWsAfter.projectId, remChat.projectId, "remote secondary backfill must not reparent existing workspace");
+});

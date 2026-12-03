@@ -79,7 +79,7 @@ async function scanSelectedSources({
     scans.push(await scanPaseoSource({
       paseoHome: roots.paseoHome ?? (process.env.PASEO_HOME || path.join(home, ".paseo")),
       hostNodeId,
-      serverId: roots.paseoServerId ?? "local",
+      serverId: roots.paseoServerId ?? hostNodeId,
       timelineFetcher,
       includeArchived,
       sinceMs
@@ -451,31 +451,36 @@ export async function runImport({
       }
     }
 
-    const project = store.upsertProject({
-      repoSlug: c.project?.repoSlug ?? null,
-      name: c.project?.name ?? "General",
-      rootPath: c.project?.rootPath ?? null,
-      hostNodeId: c.hostNodeId
-    });
+    let chat = chatId ? store.getChat(chatId) : null;
+    if (!chat) chatId = null;
 
-    const workspace = c.workspace?.cwd || c.workspace?.externalWorkspaceId
-      ? store.upsertWorkspace({
-          projectId: project.projectId,
-          hostNodeId: c.hostNodeId,
-          cwd: c.workspace.cwd ?? null,
-          worktreeRoot: c.workspace.worktreeRoot ?? null,
-          kind: c.workspace.kind ?? "local_checkout",
-          branch: c.workspace.branch ?? null,
-          baseBranch: c.workspace.baseBranch ?? null,
-          displayName: c.workspace.displayName ?? null,
-          externalWorkspaceId: c.workspace.externalWorkspaceId ?? null,
-          prRefs: c.prRefs ?? []
-        })
-      : null;
+    let project = null;
+    let workspace = null;
+    const upsertOwnership = () => {
+      project = store.upsertProject({
+        repoSlug: c.project?.repoSlug ?? null,
+        name: c.project?.name ?? "General",
+        rootPath: c.project?.rootPath ?? null,
+        hostNodeId: c.hostNodeId
+      });
 
-    let chat;
+      workspace = c.workspace?.cwd || c.workspace?.externalWorkspaceId
+        ? store.upsertWorkspace({
+            projectId: project.projectId,
+            hostNodeId: c.hostNodeId,
+            cwd: c.workspace.cwd ?? null,
+            worktreeRoot: c.workspace.worktreeRoot ?? null,
+            kind: c.workspace.kind ?? "local_checkout",
+            branch: c.workspace.branch ?? null,
+            baseBranch: c.workspace.baseBranch ?? null,
+            displayName: c.workspace.displayName ?? null,
+            externalWorkspaceId: c.workspace.externalWorkspaceId ?? null,
+            prRefs: c.prRefs ?? []
+          })
+        : null;
+    };
+
     if (chatId) {
-      chat = store.getChat(chatId);
       const alreadyHasSameSource = (chat.provenance ?? []).some(
         (p) => provenanceKey(p.sourceKind, p.hostNodeId ?? chat.hostNodeId, p.externalId) === primaryKey
       );
@@ -490,7 +495,9 @@ export async function runImport({
       //    authoritative successor binding (treat them as transcript_backfill).
       // 2. Paseo linked_live stays primary writer when a standalone Codex/Claude
       //    transcript backfills into the same chat.
-      // 3. Re-imports from the active primary source refresh lifecycle state.
+      // 3. Re-imports from the active primary source refresh lifecycle state and
+      //    project/workspace ownership; secondary backfills must NOT create stray
+      //    projects or reparent an existing workspace.
       const retiredRefs = Array.isArray(chat.metadata?.failoverRetiredRefs) ? chat.metadata.failoverRetiredRefs : [];
       const isRetiredPredecessor = retiredRefs.includes(primaryKey)
         || (Boolean(chat.metadata?.failoverSuccessorRef)
@@ -507,6 +514,10 @@ export async function runImport({
       const isPrimarySource = !isRetiredPredecessor
         && (c.sourceKind === "paseo" || !existingPrimaryRunner || c.sourceKind === existingPrimaryRunner);
       const role = isSecondaryBackfill ? "transcript_backfill" : "primary_writer";
+
+      if (!isSecondaryBackfill && isPrimarySource) {
+        upsertOwnership();
+      }
 
       store.linkProvenance(chatId, {
         sourceKind: c.sourceKind,
@@ -551,6 +562,7 @@ export async function runImport({
       }
       chat = store.updateChat(chatId, patch, { preserveUpdatedAt: true });
     } else {
+      upsertOwnership();
       // Tier-2 heuristic candidate detection (flag only, never silent destructive merge).
       const hKey = heuristicKeyFor(c);
       let possibleDuplicateOf = null;
