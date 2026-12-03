@@ -14,18 +14,31 @@ struct OnCallInbox {
   let startedAt: Date
   private(set) var cursor = 0
   private var considered = Set<String>()
+  private var pending: [(id: String, created: Date)] = []
 
-  mutating func take(_ feed: OutreachFeedResponse, now: Date) -> [String] {
+  init(startedAt: Date) { self.startedAt = startedAt }
+
+  mutating func ingest(_ feed: OutreachFeedResponse, now: Date) {
     // A hub reset may restart the sequence. Never replay past decisions.
     cursor = feed.cursor
-    return feed.items.compactMap { item in
-      guard item.type == "fleet-question", item.sourceKind == "fleet", item.needsDecision,
-            item.status == "unseen" || item.status == "seen",
-            let id = item.sourceId, let created = item.createdAt, created >= startedAt,
-            abs(now.timeIntervalSince(created)) < 120, considered.insert(id).inserted else { return nil }
-      return id
+    pending.removeAll { now.timeIntervalSince($0.created) >= 120 }
+    for item in feed.items {
+      guard item.type == "fleet-question", item.sourceKind == "fleet", let id = item.sourceId else { continue }
+      guard item.needsDecision, item.status == "unseen" || item.status == "seen" else {
+        pending.removeAll { $0.id == id }
+        continue
+      }
+      guard let created = item.createdAt, created >= startedAt,
+            abs(now.timeIntervalSince(created)) < 120, considered.insert(id).inserted else { continue }
+      pending.append((id, created))
     }
   }
+
+  var pendingIDs: [String] { pending.map(\.id) }
+
+  mutating func remove(_ ids: Set<String>) { pending.removeAll { ids.contains($0.id) } }
+
+  mutating func discardPending() { pending.removeAll() }
 }
 
 @MainActor
@@ -113,6 +126,7 @@ final class SupervisorOnCall: ObservableObject {
       self.spokenCandidate = nil
       self.speakingAlert = false
       self.updateStatus()
+      self.outreachChanged()
     }
     voice.onTurnSaved = onTurnSaved
     voice.onDeviceFailure = { [weak self] in self?.pause("Audio device changed or stopped. Unmute to try again.") }
@@ -282,26 +296,48 @@ final class SupervisorOnCall: ObservableObject {
     do {
       let feed = try await readFeed(inbox.cursor)
       guard !Task.isCancelled else { return }
-      let candidates = inbox.take(feed, now: Date())
-      guard !muted, !sessionUnavailable, !candidates.isEmpty else { self.inbox = inbox; return }
-      let questions = try await readQuestions()
-      let waiting = candidates.lazy.compactMap { id in questions.first { $0.id == id && $0.needsYou } }.first
-      let quiet = waiting == nil ? true : try await inQuietHours()
+      inbox.ingest(feed, now: Date())
+      let candidates = inbox.pendingIDs
+      guard !candidates.isEmpty else { self.inbox = inbox; return }
+      guard !muted, !sessionUnavailable else {
+        inbox.discardPending()
+        self.inbox = inbox
+        return
+      }
+      // Suppress alerts during quiet hours even if a turn is still in progress.
+      let quiet = try await inQuietHours()
       guard !Task.isCancelled else { return }
+      if quiet || muted || sessionUnavailable {
+        inbox.discardPending()
+        self.inbox = inbox
+        return
+      }
+      guard status == "Standby" else { self.inbox = inbox; return }
+      let questions = try await readQuestions()
+      guard !Task.isCancelled else { return }
+      if muted || sessionUnavailable {
+        inbox.discardPending()
+        self.inbox = inbox
+        return
+      }
+      let open = Dictionary(questions.filter(\.needsYou).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+      let waiting = candidates.compactMap { open[$0] }
+      inbox.remove(Set(candidates.filter { open[$0] == nil }))
       self.inbox = inbox
-      guard let question = waiting, !quiet, enabled, !muted, !sessionUnavailable,
-            alertMode != .off, status == "Standby" else { return }
-      // While a follow-up is pinned, keep its target and use a system ping
-      // for the next decision. The owner can clear or choose another target.
+      guard enabled, alertMode != .off, status == "Standby", let first = waiting.first else { return }
+      // Speak one decision, then reconsider the other still-open items once
+      // the prompt finishes. A pinned follow-up is never replaced by a ping.
       if target == nil, alertMode == .speak, focusAllowsSpeech() {
-        spokenCandidate = question
+        self.inbox?.remove([first.id])
+        spokenCandidate = first
         speakingAlert = true
         updateStatus()
-        speech.say("Supervisor needs a decision. \(String(question.title.prefix(120)))")
+        speech.say("Supervisor needs a decision. \(String(first.title.prefix(120)))")
       } else {
+        self.inbox?.remove(Set(waiting.map(\.id)))
         // Ordinary Notification Center delivery honors the system's Focus rules.
-        // For privacy this notification has no decision text on the lock screen.
-        deliver(question)
+        // For privacy these notifications have no decision text on the lock screen.
+        for question in waiting { deliver(question) }
       }
     } catch {
       // The Needs You list stays authoritative. Don't interrupt when we cannot

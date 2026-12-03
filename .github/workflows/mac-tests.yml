@@ -33,6 +33,8 @@ jobs:
         with:
           node-version: '22'
       - name: Test Supervisor voice lifecycle, outreach and native app-to-hub loopback
+        env:
+          OPENAGI_UI_SNAPSHOT_DIR: ${{ runner.temp }}/needs-you-shots
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           qa/supervisor-on-call/run-loopback.sh

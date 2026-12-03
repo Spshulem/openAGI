@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import XCTest
 @testable import OpenAGI
 
@@ -129,19 +130,25 @@ final class SupervisorOnCallTests: XCTestCase {
     fixture.call.start()
     fixture.call.setAlertMode(.speak)
     fixture.focusAllowsSpeech = true
-    fixture.questions = [try question("closed", needsYou: false), try question("open")]
-    fixture.items = [try item("closed", seq: 1), try item("update", seq: 2, decision: false), try item("open", seq: 3)]
+    fixture.questions = [try question("closed", needsYou: false), try question("open"), try question("next")]
+    fixture.items = [
+      try item("closed", seq: 1), try item("update", seq: 2, decision: false),
+      try item("open", seq: 3), try item("next", seq: 4)
+    ]
     try await waitUntil { fixture.speech.prompts.count == 1 }
     XCTAssertEqual(fixture.call.status, "Speaking")
     XCTAssertEqual(fixture.speech.prompts.first, "Supervisor needs a decision. Review open?")
     XCTAssertNil(fixture.call.target)
     XCTAssertTrue(fixture.sockets.isEmpty, "A spoken alert must not open voice or listen")
     XCTAssertFalse(fixture.audio.capturing)
+    XCTAssertTrue(fixture.pings.isEmpty, "Do not ping over the spoken prompt")
     fixture.speech.onDone(true)
+    try await waitUntil { fixture.pings == ["next"] }
     XCTAssertEqual(fixture.call.target?.id, "open")
 
-    fixture.items.append(try item("open", seq: 4))
-    try await waitUntil { fixture.lastCursor == 4 }
+    fixture.items += [try item("open", seq: 5), try item("next", seq: 6)]
+    try await waitUntil { fixture.lastCursor == 6 }
+    XCTAssertEqual(fixture.pings, ["next"])
     XCTAssertEqual(fixture.speech.prompts.count, 1)
     fixture.call.press(.hotkey)
     try await waitUntil { fixture.sockets.first?.types == ["start"] }
@@ -151,6 +158,22 @@ final class SupervisorOnCallTests: XCTestCase {
     let focus = try XCTUnwrap(start["focus"] as? [String: String])
     XCTAssertEqual(focus["questionId"], "open")
     XCTAssertEqual(focus["threadKey"], "codex:open")
+  }
+
+  func testPingDeliversEveryGenuineDecisionInBatchOnce() async throws {
+    let fixture = OnCallFixture()
+    defer { fixture.call.end() }
+    fixture.call.start()
+    fixture.call.setAlertMode(.ping)
+    fixture.questions = [try question("first"), try question("second"), try question("closed", needsYou: false)]
+    fixture.items = [
+      try item("first", seq: 1), try item("closed", seq: 2),
+      try item("second", seq: 3), try item("first", seq: 4)
+    ]
+    try await waitUntil { fixture.lastCursor == 4 }
+    XCTAssertEqual(fixture.pings, ["first", "second"])
+    XCTAssertTrue(fixture.speech.prompts.isEmpty)
+    XCTAssertTrue(fixture.sockets.isEmpty)
   }
 
   func testQuietHoursAndMissingFocusNeverCauseLateOrUncontrolledSpeech() async throws {
@@ -218,6 +241,36 @@ final class SupervisorOnCallTests: XCTestCase {
       "What does the QA decision unblock?", "It unblocks the QA build.",
       "Can we test that first?", "Yes, test the QA build first."
     ])
+  }
+
+  func testWriteDesktopControlSnapshots() async throws {
+    guard let path = ProcessInfo.processInfo.environment["OPENAGI_UI_SNAPSHOT_DIR"] else {
+      throw XCTSkip("Set OPENAGI_UI_SNAPSHOT_DIR to render On Call controls")
+    }
+    _ = NSApplication.shared
+    let directory = URL(fileURLWithPath: path).appendingPathComponent("supervisor-on-call", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let call = SupervisorOnCall.shared
+    call.end()
+    defer { call.end() }
+    for state in ["off", "standby", "muted"] {
+      if state == "standby" { call.start(); call.selectTarget(try question("QA decision")) }
+      if state == "muted" { call.toggleMute() }
+      let view = VStack(alignment: .leading, spacing: 18) {
+        TrayLabel(state: AppState.shared)
+        SupervisorOnCallControls()
+      }
+      .padding(16)
+      .frame(width: 570, alignment: .leading)
+      .background(Color(nsColor: .windowBackgroundColor))
+      .environment(\.colorScheme, .light)
+      let renderer = ImageRenderer(content: view)
+      renderer.scale = 2
+      let image = try XCTUnwrap(renderer.cgImage)
+      let rep = NSBitmapImageRep(cgImage: image)
+      let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+      try png.write(to: directory.appendingPathComponent("on-call-\(state).png"))
+    }
   }
 
   private func question(_ id: String, needsYou: Bool = true) throws -> FleetQuestion {
