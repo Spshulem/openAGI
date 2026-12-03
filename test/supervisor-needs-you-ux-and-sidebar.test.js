@@ -271,4 +271,34 @@ test("Codex PR #444 fixes: permission prompts stay exempt from PR dedupe, queued
   resolveBgDone(false);
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(supBg.store.question(bgAsk.id)?.status, "open", "failed background delivery reopens the linked question");
+
+  // 5. Offline-host HandoffQueue holds keep the linked question open instead of closing without recovery linkage.
+  const dirOff = makeTempDir(t, "routes-send-offline-");
+  const supOff = new FleetSupervisor({ dataDir: dirOff, enableWatcher: false });
+  t.after(() => supOff.stop?.());
+  const offAsk = supOff.store.upsertQuestion({
+    dedupeKey: "ask:paseo:srv.off:1",
+    kind: "agent-ask",
+    threadKey: "paseo:srv.off",
+    title: "Deploy once host reconnects?",
+    body: "Waiting",
+    options: ["Proceed", "Hold"]
+  });
+  supOff.sendOwnerMessage = async () => ({
+    delivery: {
+      status: "queued",
+      route: "paseo-send",
+      handoffKey: "hk_offline_1",
+      detail: "held: Paseo host srv is offline. Not delivered yet."
+    }
+  });
+  const offHandler = createFleetRoute({ supervisor: supOff });
+  const offRes = await offHandler(
+    "POST",
+    "/fleet/api/send",
+    new URL("http://localhost/fleet/api/send"),
+    async () => ({ threadKey: "paseo:srv.off", message: "Proceed", idempotencyKey: "idem_1", questionId: offAsk.id })
+  );
+  assert.equal(offRes.status, 200);
+  assert.equal(supOff.store.question(offAsk.id)?.status, "open", "offline-host handoff hold keeps linked question open");
 });

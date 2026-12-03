@@ -1082,7 +1082,13 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         };
         const result = await supervisor.sendOwnerMessage(threadKey, message, extraOpts);
         const deliveryStatus = result?.delivery?.status;
-        if (canLinkQuestion && (deliveryStatus === "sent" || deliveryStatus === "queued")) {
+        // Offline-host HandoffQueue holds (`handoffKey` without `paseo-queue`)
+        // do not carry question-reopen linkage on TTL expiry; keep the question
+        // open until the host is back and delivery is confirmed.
+        const isOfflineHandoffHold = deliveryStatus === "queued"
+          && Boolean(result?.delivery?.handoffKey)
+          && result?.delivery?.route !== "paseo-queue";
+        if (canLinkQuestion && (deliveryStatus === "sent" || (deliveryStatus === "queued" && !isOfflineHandoffHold))) {
           const openQ = supervisor.store?.question?.(questionId) ?? null;
           if (openQ && openQ.status === "open" && openQ.threadKey === threadKey && openQ.kind !== "prompt") {
             const answered = supervisor.store.answerQuestion(questionId, message);
