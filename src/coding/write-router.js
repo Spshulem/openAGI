@@ -110,12 +110,24 @@ export class CodingWriteRouter {
     }
 
     if (runnerKey === "direct") {
-      // Direct runner must never collide with an external writer lock on the
-      // same native session id.
-      const nativeCodexId = chat.executionBinding?.nativeSessionId ?? chat.metadata?.nativeSessionId ?? externalRef;
-      const locks = await this.readCodexWriterLocks(hostNodeId);
-      if (nativeCodexId && (locks instanceof Set ? locks.has(nativeCodexId) : Boolean(locks?.[nativeCodexId]))) {
-        throw new WriteRouteRefusedError("writer_locked", "External writer active on native session; direct write refused.", { status: 409 });
+      // Direct runner must never collide with an external writer lock or live
+      // Claude peer on the same native session id.
+      const nativeId = chat.executionBinding?.nativeSessionId ?? chat.metadata?.nativeSessionId ?? externalRef;
+      const directProvider = String(chat.provider ?? "").toLowerCase();
+      if (nativeId && directProvider !== "claude") {
+        const locks = await this.readCodexWriterLocks(hostNodeId);
+        if (locks instanceof Set ? locks.has(nativeId) : Boolean(locks?.[nativeId])) {
+          throw new WriteRouteRefusedError("writer_locked", "External writer active on native session; direct write refused.", { status: 409 });
+        }
+      }
+      if (nativeId && directProvider === "claude") {
+        const peers = await this.readClaudeLivePeers(hostNodeId);
+        const peerActive = peers instanceof Map
+          ? peers.has(nativeId)
+          : (peers instanceof Set ? peers.has(nativeId) : Boolean(peers?.[nativeId]));
+        if (peerActive) {
+          throw new WriteRouteRefusedError("writer_locked", "External Claude process active on native session; direct write refused.", { status: 409 });
+        }
       }
     }
 

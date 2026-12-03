@@ -1656,4 +1656,35 @@ test("PR #429 round-7 regressions: default child transports handle stdin EPIPE c
       return true;
     }
   );
+
+  // Round-9: Direct Claude chat checks readClaudeLivePeers against executionBinding.nativeSessionId
+  const peerStore = new CodingStore({ dataDir: path.join(tmp, "claude-peer-store") });
+  await peerStore.ready;
+  t.after(() => peerStore.close());
+  const peerLeases = new WriterLeaseManager({ dir: path.join(tmp, "claude-peer-leases") });
+  const peerProj = peerStore.upsertProject({ name: "ClaudePeer", rootPath: tmp, hostNodeId: "local" });
+  const peerWks = peerStore.upsertWorkspace({ projectId: peerProj.projectId, hostNodeId: "local", cwd: tmp });
+  const directClaudeChat = peerStore.createChat({
+    projectId: peerProj.projectId,
+    workspaceId: peerWks.workspaceId,
+    hostNodeId: "local",
+    title: "Direct Claude Peer Check",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", mode: "direct_owned", nativeSessionId: "claude_sess_live_9" },
+    provider: "claude"
+  });
+  const activeClaudePeers = new Map([["claude_sess_live_9", { pid: process.pid, status: "running" }]]);
+  const peerRouter = new CodingWriteRouter({
+    store: peerStore,
+    leaseManager: peerLeases,
+    readClaudeLivePeers: () => activeClaudePeers,
+    runners: { direct: { sendTurn: async () => ({ replyText: "should not run" }) } }
+  });
+  await assert.rejects(
+    () => peerRouter.preflight(peerStore.getChat(directClaudeChat.chatId)),
+    (e) => e.code === "writer_locked" && e.status === 409
+  );
+  activeClaudePeers.clear();
+  const okPre = await peerRouter.preflight(peerStore.getChat(directClaudeChat.chatId));
+  assert.equal(okPre.runnerKey, "direct");
 });
