@@ -284,7 +284,7 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
           role: roleRaw,
           text: red.text,
           executedBy: "linked:codex-cli",
-          sourceEventKey: `codex:${sessionId}:${curOffset}:${lineIdx}`,
+          sourceEventKey: `codex:${sessionId}:${curOffset}`,
           ts
         });
       } else if (payload?.type === "function_call" || payload?.type === "custom_tool_call") {
@@ -305,7 +305,7 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
           text: `Tool: ${name}`,
           toolCalls: [{ name, argumentsPreview: red.text.slice(0, 2000) }],
           executedBy: "linked:codex-cli",
-          sourceEventKey: `codex:${sessionId}:${curOffset}:${lineIdx}`,
+          sourceEventKey: `codex:${sessionId}:${curOffset}`,
           ts
         });
       }
@@ -325,7 +325,7 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
           role: "user",
           text: red.text,
           executedBy: "linked:codex-cli",
-          sourceEventKey: `codex:${sessionId}:${curOffset}:${lineIdx}`,
+          sourceEventKey: `codex:${sessionId}:${curOffset}`,
           ts
         });
       } else if (payload.type === "agent_message" && typeof payload.message === "string") {
@@ -337,7 +337,7 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
           role: "assistant",
           text: red.text,
           executedBy: "linked:codex-cli",
-          sourceEventKey: `codex:${sessionId}:${curOffset}:${lineIdx}`,
+          sourceEventKey: `codex:${sessionId}:${curOffset}`,
           ts
         });
       }

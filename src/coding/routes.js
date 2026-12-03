@@ -98,10 +98,13 @@ export function createCodingRoute({
             const workspace = chat.workspaceId
               ? store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) ?? null
               : null;
+            const runner = chat.executionBinding?.runner ?? chat.provider;
+            const matchingProv = (chat.provenance ?? []).find((p) => p.sourceKind === runner && p.sourcePath);
             const verdict = await nodeDispatch(chatHost, CODING_IMPORT_CAPABILITY_ID, "verify_resumable", {
               chat: {
-                runner: chat.executionBinding?.runner ?? chat.provider,
+                runner,
                 externalRef: chat.executionBinding?.externalRef ?? null,
+                sourcePath: matchingProv?.sourcePath ?? null,
                 cwd: workspace?.cwd ?? null,
                 archived: Boolean(chat.archivedAt),
                 metadata: chat.metadata ?? {}

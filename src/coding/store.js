@@ -168,10 +168,80 @@ export class CodingStore {
     }
   }
 
+  _repairEventsLogTail(eventsPath) {
+    if (!fs.existsSync(eventsPath)) return false;
+    let buf;
+    try { buf = fs.readFileSync(eventsPath); } catch { return false; }
+    if (buf.length === 0) return false;
+
+    let tailNeedsRepair = buf[buf.length - 1] !== 0x0a;
+    if (!tailNeedsRepair) {
+      let end = buf.length - 1;
+      while (end > 0 && (buf[end - 1] === 0x0a || buf[end - 1] === 0x0d)) end -= 1;
+      const prevNl = end > 0 ? buf.lastIndexOf(0x0a, end - 1) : -1;
+      const lastLine = buf.subarray(prevNl + 1, end).toString("utf8").trim();
+      if (lastLine) {
+        try { JSON.parse(lastLine); } catch { tailNeedsRepair = true; }
+      }
+    }
+    if (!tailNeedsRepair) return false;
+
+    let pos = 0;
+    let lastValidEnd = 0;
+    let lastValidHasNewline = false;
+    while (pos < buf.length) {
+      const nl = buf.indexOf(0x0a, pos);
+      const lineEnd = nl === -1 ? buf.length : nl;
+      const nextPos = nl === -1 ? buf.length : nl + 1;
+      const lineStr = buf.subarray(pos, lineEnd).toString("utf8").trim();
+      if (lineStr) {
+        try {
+          JSON.parse(lineStr);
+          lastValidEnd = lineEnd;
+          lastValidHasNewline = nl !== -1;
+        } catch {
+          // Malformed or truncated line; do not advance lastValidEnd.
+        }
+      }
+      pos = nextPos;
+    }
+
+    if (lastValidEnd === 0) {
+      fs.truncateSync(eventsPath, 0);
+    } else if (lastValidHasNewline) {
+      fs.truncateSync(eventsPath, lastValidEnd + 1);
+    } else {
+      fs.truncateSync(eventsPath, lastValidEnd);
+      fs.appendFileSync(eventsPath, "\n", { mode: 0o600 });
+    }
+    return true;
+  }
+
+  _ensureCleanEventsTail(eventsPath) {
+    let fd = null;
+    try {
+      const stat = fs.statSync(eventsPath);
+      if (stat.size === 0) return;
+      fd = fs.openSync(eventsPath, "r");
+      const lastByte = Buffer.allocUnsafe(1);
+      fs.readSync(fd, lastByte, 0, 1, stat.size - 1);
+      fs.closeSync(fd);
+      fd = null;
+      if (lastByte[0] !== 0x0a) {
+        this._repairEventsLogTail(eventsPath);
+      }
+    } catch {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+      }
+    }
+  }
+
   _reconcileChatMetaFromLog(chat) {
     if (!chat?.chatId) return chat;
     const eventsPath = this._chatEventsPath(chat.chatId);
     if (!fs.existsSync(eventsPath)) return chat;
+    this._repairEventsLogTail(eventsPath);
     let raw = "";
     try { raw = fs.readFileSync(eventsPath, "utf8"); } catch { return chat; }
     let maxSeq = 0;
@@ -623,7 +693,6 @@ export class CodingStore {
             INSERT INTO coding_events (event_id, chat_id, project_id, host_node_id, source_kind, archived, ts, role, text)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
           `);
-          const sourceKind = chat.executionBinding?.runner ?? chat.provider ?? "unknown";
           for (const ev of events) {
             if (!ev.text || !ev.text.trim()) continue;
             stmt.run(
@@ -631,7 +700,7 @@ export class CodingStore {
               chat.chatId,
               chat.projectId ?? "",
               chat.hostNodeId ?? "local",
-              sourceKind,
+              this._eventSourceKind(chat, ev),
               archivedVal,
               ev.ts ?? nowIso(),
               ev.role ?? "system",
@@ -803,7 +872,9 @@ export class CodingStore {
       redactedCount
     };
 
-    appendJsonLine(this._chatEventsPath(chatId), record, 0o600);
+    const eventsPath = this._chatEventsPath(chatId);
+    this._ensureCleanEventsTail(eventsPath);
+    appendJsonLine(eventsPath, record, 0o600);
     this._recordEventInDedupCache(chatId, record);
     chat.lastSeq = seq;
     chat.eventCount = (chat.eventCount ?? 0) + 1;
@@ -866,9 +937,21 @@ export class CodingStore {
     return all;
   }
 
+  _eventSourceKind(chat, ev) {
+    if (typeof ev?.provenanceId === "string" && ev.provenanceId.includes("|")) {
+      const kind = ev.provenanceId.split("|")[0].trim();
+      if (kind) return kind;
+    }
+    if (typeof ev?.sourceEventKey === "string" && ev.sourceEventKey.includes(":")) {
+      const kind = ev.sourceEventKey.split(":")[0].trim();
+      if (kind) return kind;
+    }
+    return chat.executionBinding?.runner ?? chat.provenance?.[0]?.sourceKind ?? chat.provider ?? "unknown";
+  }
+
   async _indexEventRow(chat, ev) {
     await this.ready;
-    const sourceKind = chat.executionBinding?.runner ?? chat.provenance?.[0]?.sourceKind ?? "unknown";
+    const sourceKind = this._eventSourceKind(chat, ev);
     const row = {
       eventId: ev.eventId,
       chatId: chat.chatId,

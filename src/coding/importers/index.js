@@ -12,7 +12,7 @@ import path from "node:path";
 import { createCanonicalId, normalizeProjectSlug, provenanceKey } from "../store.js";
 import { scanPaseoSource } from "./paseo.js";
 import { classifyCodexExecutability, discoverCodexWriterLocksSync, isBinaryOnPath, parseCodexRolloutChunk, scanCodexSource } from "./codex.js";
-import { classifyClaudeExecutability, parseClaudeTranscriptChunk, readLiveClaudePeers, scanClaudeSource } from "./claude.js";
+import { classifyClaudeExecutability, claudeSessionExistsSync, parseClaudeTranscriptChunk, readLiveClaudePeers, scanClaudeSource } from "./claude.js";
 
 const SUPPORTED_SOURCES = Object.freeze(["paseo", "codex", "claude"]);
 
@@ -617,9 +617,9 @@ export function verifyChatResumable({
   }
   if (runner === "claude") {
     const extId = chat.executionBinding?.externalRef ?? null;
+    const prov = (chat.provenance ?? []).find((p) => p.sourceKind === "claude" && p.sourcePath);
     let conductorHosted = chat.metadata?.conductorHosted;
     if (conductorHosted === undefined) {
-      const prov = (chat.provenance ?? []).find((p) => p.sourceKind === "claude" && p.sourcePath);
       if (prov?.sourcePath && fs.existsSync(prov.sourcePath)) {
         try {
           const peek = parseClaudeTranscriptChunk(prov.sourcePath, { startByteOffset: 0, sessionId: extId ?? chatId });
@@ -632,11 +632,13 @@ export function verifyChatResumable({
     const resolvedClaudeHome = claudeHome ?? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"));
     const livePeers = readLiveClaudePeers(resolvedClaudeHome, [], isPidAlive);
     const livePeer = extId ? (livePeers.get(extId) ?? null) : null;
+    const sessionExists = claudeSessionExistsSync(resolvedClaudeHome, extId, prov?.sourcePath ?? null);
     const resolvedClaudeBin = claudeBinaryAvailable === undefined ? isBinaryOnPath("claude") : Boolean(claudeBinaryAvailable);
     const res = classifyClaudeExecutability({
       cwd,
       livePeer,
       conductorHosted: Boolean(conductorHosted),
+      sessionExists,
       claudeBinaryAvailable: resolvedClaudeBin,
       isDirectory
     });

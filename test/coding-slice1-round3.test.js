@@ -466,3 +466,155 @@ test("PR #426 round-5 regressions: live Claude peer recheck on verify, PATH bina
   assert.equal(job.status, "completed");
   assert.ok(opsSeen.includes("set_watermarks"), "large watermark set must be uploaded in bounded set_watermarks batches");
 });
+
+test("PR #426 round-6 regressions: offset-independent sourceEventKey, remote late alias registration, partial-tail log repair, provenance-based FTS sourceKind, and Claude session existence check", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r6-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "hub") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Offset-independent sourceEventKey: incremental import then full reread produces zero duplicates
+  const codexHome = path.join(tmp, "codex-r6");
+  const claudeHome = path.join(tmp, "claude-r6");
+  const workDir = path.join(tmp, "work-r6");
+  fs.mkdirSync(path.join(codexHome, "sessions", "2026", "12", "03"), { recursive: true });
+  fs.mkdirSync(path.join(claudeHome, "projects", "proj-r6"), { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  const sid = "019c0000-0000-7000-8000-000000000601";
+  const rolloutPath = path.join(codexHome, "sessions", "2026", "12", "03", `rollout-2026-12-03T10-00-00-${sid}.jsonl`);
+  const line1 = JSON.stringify({ type: "session_meta", payload: { id: sid, cwd: workDir } }) + "\n";
+  const line2 = JSON.stringify({
+    type: "response_item", timestamp: "2026-12-03T10:00:01.000Z",
+    payload: { role: "user", content: [{ type: "input_text", text: "First message" }] }
+  }) + "\n";
+  const line3 = JSON.stringify({
+    type: "response_item", timestamp: "2026-12-03T10:00:02.000Z",
+    payload: { role: "assistant", content: [{ type: "output_text", text: "Second message" }] }
+  }) + "\n";
+  fs.writeFileSync(rolloutPath, line1 + line2, "utf8");
+  await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  fs.appendFileSync(rolloutPath, line3, "utf8");
+  await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  // Replace rollout file with an identical copy (new inode forces full reread from byte 0)
+  const copyPath = `${rolloutPath}.copy`;
+  fs.writeFileSync(copyPath, line1 + line2 + line3, "utf8");
+  fs.renameSync(copyPath, rolloutPath);
+  await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  const codexChatId = store.resolveProvenance("codex", "local", sid);
+  assert.equal(store.readAllEvents(codexChatId).length, 2, "full reread after incremental import must not duplicate messages");
+
+  // Same check for Claude fallback key (without uuid)
+  const claudeSessPath = path.join(claudeHome, "projects", "proj-r6", "claude-r6-nouuid.jsonl");
+  const c1 = JSON.stringify({ type: "user", cwd: workDir, timestamp: "2026-12-03T10:01:00.000Z", message: { content: [{ type: "text", text: "Claude msg 1" }] } }) + "\n";
+  const c2 = JSON.stringify({ type: "assistant", cwd: workDir, timestamp: "2026-12-03T10:01:05.000Z", message: { content: [{ type: "text", text: "Claude msg 2" }] } }) + "\n";
+  fs.writeFileSync(claudeSessPath, c1, "utf8");
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
+  fs.appendFileSync(claudeSessPath, c2, "utf8");
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
+  fs.writeFileSync(`${claudeSessPath}.copy`, c1 + c2, "utf8");
+  fs.renameSync(`${claudeSessPath}.copy`, claudeSessPath);
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
+  const claudeChatId = store.resolveProvenance("claude", "local", "claude-r6-nouuid");
+  assert.equal(store.readAllEvents(claudeChatId).length, 2, "Claude full reread without uuid must not duplicate messages");
+
+  // 2. Remote Paseo chat acquiring provider sessionId later registers newly discovered aliases before standalone Codex import
+  const remotePaseo = path.join(tmp, "rem-paseo");
+  const remoteCodex = path.join(tmp, "rem-codex");
+  fs.mkdirSync(path.join(remotePaseo, "agents"), { recursive: true });
+  fs.mkdirSync(path.join(remoteCodex, "sessions", "2026", "12", "03"), { recursive: true });
+  const lateSid = "019c0000-0000-7000-8000-000000000602";
+  const agentFile = path.join(remotePaseo, "agents", "agent-late.json");
+  fs.writeFileSync(agentFile, JSON.stringify({
+    id: "agent-late",
+    title: "Late Alias Agent",
+    cwd: workDir,
+    provider: "codex",
+    status: "running",
+    createdAt: "2026-12-03T10:05:00.000Z",
+    updatedAt: "2026-12-03T10:05:01.000Z"
+  }), "utf8");
+  const remCap = createCodingImportCapability({
+    hostNodeId: "node_alias",
+    roots: { paseoHome: remotePaseo, codexHome: remoteCodex, claudeHome },
+    codexBinaryAvailable: true,
+    claudeBinaryAvailable: true
+  });
+  await pullRemoteImport({
+    store,
+    hostNodeId: "node_alias",
+    sources: ["paseo"],
+    dispatch: async (_n, _c, op, payload) => remCap.invoke(op, payload)
+  });
+  // Now Paseo agent acquires persistence.sessionId and Codex rollout appears
+  fs.writeFileSync(agentFile, JSON.stringify({
+    id: "agent-late",
+    title: "Late Alias Agent",
+    cwd: workDir,
+    provider: "codex",
+    status: "running",
+    persistence: { provider: "codex", sessionId: lateSid },
+    createdAt: "2026-12-03T10:05:00.000Z",
+    updatedAt: "2026-12-03T10:06:00.000Z"
+  }), "utf8");
+  fs.writeFileSync(
+    path.join(remoteCodex, "sessions", "2026", "12", "03", `rollout-2026-12-03T10-05-00-${lateSid}.jsonl`),
+    JSON.stringify({ type: "session_meta", payload: { id: lateSid, cwd: workDir } }) + "\n"
+      + JSON.stringify({ type: "response_item", timestamp: "2026-12-03T10:05:30.000Z", payload: { role: "user", content: [{ type: "input_text", text: "Merged codex prompt zzzunique602" }] } }) + "\n",
+    "utf8"
+  );
+  await pullRemoteImport({
+    store,
+    hostNodeId: "node_alias",
+    sources: ["paseo", "codex"],
+    dispatch: async (_n, _c, op, payload) => remCap.invoke(op, payload)
+  });
+  const aliasChats = store.listChats({ hostNodeId: "node_alias", includeArchived: true });
+  assert.equal(aliasChats.length, 1, "late Paseo persistence.sessionId must dedupe into existing canonical chat instead of creating a duplicate");
+  assert.equal(store.resolveProvenance("codex", "node_alias", lateSid), aliasChats[0].chatId);
+
+  // 4. Provenance-based FTS sourceKind: Codex event merged into Paseo-owned chat matches sourceKind=codex
+  // both initially, after rebuildIndexFromEvents(), and after archive/unarchive sync!
+  const codexHits = await store.search("zzzunique602", { sourceKind: "codex" });
+  assert.equal(codexHits.length, 1, "merged Codex event in Paseo chat must be searchable under sourceKind=codex");
+  await store.rebuildIndexFromEvents();
+  const rebuiltHits = await store.search("zzzunique602", { sourceKind: "codex" });
+  assert.equal(rebuiltHits.length, 1, "rebuilt FTS index must preserve per-event provenance sourceKind");
+  store.updateChat(aliasChats[0].chatId, { archivedAt: "2026-12-03T11:00:00.000Z" });
+  const archivedHits = await store.search("zzzunique602", { sourceKind: "codex", includeArchived: true });
+  assert.equal(archivedHits.length, 1, "archive sync must preserve per-event provenance sourceKind");
+
+  // 3. Partial final JSON record in events.jsonl is repaired before appendEvent
+  const tailDir = path.join(tmp, "tail-hub");
+  const storeA = new CodingStore({ dataDir: tailDir });
+  await storeA.ready;
+  const projT = storeA.upsertProject({ name: "TailProj", rootPath: workDir, hostNodeId: "local" });
+  const chatT = storeA.createChat({ projectId: projT.projectId, title: "Tail Crash Test" });
+  const eventsFile = path.join(tailDir, "coding", "chats", chatT.chatId, "events.jsonl");
+  fs.writeFileSync(eventsFile, '{"eventId":"evt_partial","text":"truncated without newline', "utf8");
+  await storeA.close();
+
+  const storeB = new CodingStore({ dataDir: tailDir });
+  await storeB.ready;
+  t.after(() => storeB.close());
+  const retryRes = await storeB.appendEvent(chatT.chatId, { role: "user", text: "Recovered event after crash" });
+  assert.equal(retryRes.appended, true);
+  const recoveredEvents = storeB.readAllEvents(chatT.chatId);
+  assert.equal(recoveredEvents.length, 1, "retried event after partial tail must be cleanly readable");
+  assert.equal(recoveredEvents[0].text, "Recovered event after crash");
+
+  // 5. Deleting an imported Claude transcript causes both local & remote verify to report history_only (session_file_missing)
+  const beforeDel = verifyChatResumable({ store, chatId: claudeChatId, claudeHome, claudeBinaryAvailable: true });
+  assert.equal(beforeDel.executionState, "verified_resumable");
+  fs.unlinkSync(claudeSessPath);
+  const afterDelLocal = verifyChatResumable({ store, chatId: claudeChatId, claudeHome, claudeBinaryAvailable: true });
+  assert.equal(afterDelLocal.executionState, "history_only");
+  assert.equal(afterDelLocal.historyOnlyReason, "session_file_missing");
+  const afterDelRemote = await remCap.invoke("verify_resumable", {
+    chat: { runner: "claude", externalRef: "claude-r6-nouuid", cwd: workDir, archived: false, metadata: { conductorHosted: false } }
+  });
+  assert.equal(afterDelRemote.executionState, "history_only");
+  assert.equal(afterDelRemote.historyOnlyReason, "session_file_missing");
+});

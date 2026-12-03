@@ -10,7 +10,7 @@ import { createCanonicalId, provenanceKey } from "./store.js";
 import { candidateMatchesSelection, discoverLocalSources, previewImport } from "./importers/index.js";
 import { scanPaseoSource } from "./importers/paseo.js";
 import { classifyCodexExecutability, discoverCodexWriterLocksSync, isBinaryOnPath, scanCodexSource } from "./importers/codex.js";
-import { classifyClaudeExecutability, readLiveClaudePeers, scanClaudeSource } from "./importers/claude.js";
+import { classifyClaudeExecutability, claudeSessionExistsSync, readLiveClaudePeers, scanClaudeSource } from "./importers/claude.js";
 import { redactCodingEvent, redactCodingText, stripSecretFields } from "./redact.js";
 
 export const CODING_IMPORT_CAPABILITY_ID = "coding-import";
@@ -433,12 +433,14 @@ export function createCodingImportCapability({
             const resolvedClaudeHome = roots.claudeHome ?? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"));
             const livePeers = readLiveClaudePeers(resolvedClaudeHome, [], isPidAlive);
             const livePeer = extId ? (livePeers.get(extId) ?? null) : null;
+            const sessionExists = claudeSessionExistsSync(resolvedClaudeHome, extId, target?.sourcePath ?? null);
             return classifyClaudeExecutability({
               cwd,
               livePeer,
               conductorHosted: meta.conductorHosted !== undefined
                 ? Boolean(meta.conductorHosted)
                 : /\/\.?conductor\//i.test(String(cwd ?? "")),
+              sessionExists,
               claudeBinaryAvailable: resolveClaudeBin(),
               ...(isDirectory ? { isDirectory } : {})
             });
@@ -660,6 +662,18 @@ export async function pullRemoteImport({
             externalId: m.externalId,
             role: isSecondaryBackfill ? "transcript_backfill" : "primary_writer"
           });
+        }
+        if (Array.isArray(m.aliases) && m.aliases.length > 0) {
+          let addedAlias = false;
+          for (const alias of m.aliases) {
+            if (!alias?.sourceKind || !alias?.externalId) continue;
+            const aliasKey = provenanceKey(alias.sourceKind, hostNodeId, alias.externalId);
+            if (!store.provenanceMap.has(aliasKey)) {
+              store.provenanceMap.set(aliasKey, chatId);
+              addedAlias = true;
+            }
+          }
+          if (addedAlias) store._saveProvenanceMap();
         }
         const mergedMetadata = {
           ...(existing.metadata ?? {}),

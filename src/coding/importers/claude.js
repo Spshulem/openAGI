@@ -174,7 +174,7 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, expe
       text: red.text || (cleanTools.length ? `Tool: ${cleanTools.map((t) => t.name).join(", ")}` : ""),
       ...(cleanTools.length ? { toolCalls: cleanTools } : {}),
       executedBy: "linked:claude-cli",
-      sourceEventKey: `claude:${sessionId}:${obj.uuid ?? `${curOffset}:${lineIdx}`}`,
+      sourceEventKey: `claude:${sessionId}:${obj.uuid ?? curOffset}`,
       ts
     });
   }
@@ -190,15 +190,38 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, expe
   };
 }
 
+export function claudeSessionExistsSync(claudeHome, sessionId, knownSourcePath = null) {
+  if (knownSourcePath) {
+    try {
+      if (fs.statSync(knownSourcePath).isFile()) return true;
+    } catch { /* fall through to projects scan */ }
+  }
+  if (!sessionId || !claudeHome) return false;
+  const projectsDir = path.join(claudeHome, "projects");
+  let projDirs = [];
+  try { projDirs = fs.readdirSync(projectsDir, { withFileTypes: true }); } catch { return false; }
+  const targetName = `${sessionId}.jsonl`;
+  for (const dir of projDirs) {
+    if (!dir.isDirectory()) continue;
+    const candidate = path.join(projectsDir, dir.name, targetName);
+    try {
+      if (fs.statSync(candidate).isFile()) return true;
+    } catch { /* continue */ }
+  }
+  return false;
+}
+
 export function classifyClaudeExecutability({
   cwd,
   livePeer = null,
   conductorHosted = false,
+  sessionExists = true,
   claudeBinaryAvailable = true,
   isDirectory = (dir) => { try { return Boolean(dir && fs.statSync(dir).isDirectory()); } catch { return false; } }
 } = {}) {
   if (conductorHosted) return { executionState: "history_only", historyOnlyReason: "conductor_hosted" };
   if (livePeer) return { executionState: "linked_live", historyOnlyReason: null };
+  if (!sessionExists) return { executionState: "history_only", historyOnlyReason: "session_file_missing" };
   if (!isDirectory(cwd)) return { executionState: "history_only", historyOnlyReason: "cwd_missing_on_host" };
   if (!claudeBinaryAvailable) return { executionState: "history_only", historyOnlyReason: "claude_binary_missing" };
   return { executionState: "verified_resumable", historyOnlyReason: null };
