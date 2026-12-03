@@ -10,6 +10,10 @@
 // cleanly across OpenAGI's JSON `NodeControlBroker` without passing functions
 // or `AbortSignal` instances across the wire.
 
+import os from "node:os";
+import path from "node:path";
+import { discoverCodexWriterLocksSync } from "../importers/codex.js";
+import { readLiveClaudePeers } from "../importers/claude.js";
 import { createCanonicalId } from "../store.js";
 import { redactCodingText } from "../redact.js";
 import { ClaudeDirectDriver } from "./claude-direct.js";
@@ -561,6 +565,8 @@ export function createCodingDirectCapability({
   dataDir,
   codexDriver = null,
   claudeDriver = null,
+  roots = {},
+  isPidAlive = undefined,
   getAllowedNodes = () => parseDirectRunnerAllowlist()
 } = {}) {
   const codex = codexDriver ?? new CodexDirectDriver();
@@ -626,8 +632,32 @@ export function createCodingDirectCapability({
             `Remote direct turn ${existingForChat.turnId} is still active for chat ${payload.chatId}; confirm termination before starting another.`
           );
         }
+        const providerNorm = String(payload.provider ?? "codex").toLowerCase();
+        if (payload.nativeSessionId) {
+          if (providerNorm === "claude") {
+            const claudeHome = roots.claudeHome ?? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"));
+            const livePeers = readLiveClaudePeers(claudeHome, [], isPidAlive);
+            if (livePeers.has(payload.nativeSessionId)) {
+              throw new DirectRunnerError(
+                "writer_locked",
+                409,
+                `External Claude process already holds native session ${payload.nativeSessionId}.`
+              );
+            }
+          } else {
+            const codexHome = roots.codexHome ?? (process.env.CODEX_HOME || path.join(os.homedir(), ".codex"));
+            const locks = discoverCodexWriterLocksSync(codexHome, [payload.nativeSessionId], ...(isPidAlive ? [{ isPidAlive }] : []));
+            if (locks.has(payload.nativeSessionId)) {
+              throw new DirectRunnerError(
+                "writer_locked",
+                409,
+                `External Codex writer lock held on native session ${payload.nativeSessionId}.`
+              );
+            }
+          }
+        }
         const turnId = String(payload.turnId || createCanonicalId("dturn"));
-        const driver = String(payload.provider ?? "codex").toLowerCase() === "claude" ? claude : codex;
+        const driver = providerNorm === "claude" ? claude : codex;
         const controller = new AbortController();
         const state = {
           turnId,

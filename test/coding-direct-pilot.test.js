@@ -41,7 +41,7 @@ import { CodingChatQueue } from "../src/coding/queue.js";
 import { createCodingRoute } from "../src/coding/routes.js";
 import { CodingStore } from "../src/coding/store.js";
 import { CodingWriteRouter } from "../src/coding/write-router.js";
-import { createHostedInterface } from "../src/hosted-interface.js";
+import { createDurableRuntime, createHostedInterface } from "../src/index.js";
 
 function initTempGitRepo(rootDir) {
   const repoDir = path.join(rootDir, "demo-app");
@@ -1687,4 +1687,91 @@ test("PR #429 round-7 regressions: default child transports handle stdin EPIPE c
   activeClaudePeers.clear();
   const okPre = await peerRouter.preflight(peerStore.getChat(directClaudeChat.chatId));
   assert.equal(okPre.runnerKey, "direct");
+
+  // Round-10: Production createHostedInterface() wires live Claude peer & Codex writer-lock checks into CodingWriteRouter
+  const hostedDataDir = path.join(tmp, "hosted-writer-lock");
+  const hostedClaudeHome = path.join(tmp, "hosted-claude-home");
+  fs.mkdirSync(path.join(hostedClaudeHome, "sessions"), { recursive: true });
+  const peerFile = path.join(hostedClaudeHome, "sessions", `${process.pid}.json`);
+  fs.writeFileSync(peerFile, JSON.stringify({ pid: process.pid, sessionId: "hosted_claude_sess_1", status: "running", cwd: tmp }), "utf8");
+  const seedStore = new CodingStore({ dataDir: hostedDataDir });
+  await seedStore.ready;
+  const hProj = seedStore.upsertProject({ name: "HostedDirectLock", rootPath: tmp, hostNodeId: "local" });
+  const hWks = seedStore.upsertWorkspace({ projectId: hProj.projectId, hostNodeId: "local", cwd: tmp });
+  const hChat = seedStore.createChat({
+    projectId: hProj.projectId,
+    workspaceId: hWks.workspaceId,
+    hostNodeId: "local",
+    title: "Hosted Direct Claude",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", mode: "direct_owned", nativeSessionId: "hosted_claude_sess_1" },
+    provider: "claude"
+  });
+  await seedStore.close();
+
+  let directTurnRan = 0;
+  const rt = createDurableRuntime({ dataDir: hostedDataDir });
+  const app = createHostedInterface(rt, {
+    host: "127.0.0.1",
+    port: 0,
+    tickerMs: 0,
+    dataDir: hostedDataDir,
+    authToken: "tok-lock-10",
+    codingImporterOptions: { roots: { claudeHome: hostedClaudeHome } },
+    codingDirectOptions: {
+      getAllowedNodes: () => new Set(["local"]),
+      claudeDriver: {
+        runTurn: async () => {
+          directTurnRan += 1;
+          return { text: "direct ok", nativeSessionId: "hosted_claude_sess_1", resumeCommand: "claude --resume hosted_claude_sess_1", interrupted: false };
+        },
+        interrupt: () => {}
+      }
+    }
+  });
+  t.after(async () => { await app.close?.(); });
+  const listened = await app.listen();
+  const baseUrl = listened.url ?? `http://127.0.0.1:${listened.port}`;
+
+  // While external Claude peer session file is active -> hosted direct turn is REFUSED (writer_locked), driver never runs!
+  const blockedReply = await fetch(`${baseUrl}/coding/api/chats/${hChat.chatId}/reply`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer tok-lock-10" },
+    body: JSON.stringify({ requestId: "req_hlock_1", text: "Should be blocked", wait: true })
+  });
+  assert.equal(blockedReply.status, 200);
+  const blockedBody = await blockedReply.json();
+  assert.equal(directTurnRan, 0, "hosted direct runner must NOT launch when external Claude peer holds nativeSessionId");
+  assert.match(String(blockedBody.receipt?.error ?? ""), /External Claude process active/i);
+
+  // Remove external Claude peer -> next turn executes cleanly!
+  fs.unlinkSync(peerFile);
+  const allowedReply = await fetch(`${baseUrl}/coding/api/chats/${hChat.chatId}/reply`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer tok-lock-10" },
+    body: JSON.stringify({ requestId: "req_hlock_2", text: "Now allowed", wait: true })
+  });
+  assert.equal(allowedReply.status, 200);
+  const allowedBody = await allowedReply.json();
+  assert.equal(allowedBody.receipt.status, "completed");
+  assert.equal(directTurnRan, 1);
+
+  // Node-side defense-in-depth: createCodingDirectCapability start_turn also refuses active nativeSessionId peer
+  fs.writeFileSync(peerFile, JSON.stringify({ pid: process.pid, sessionId: "hosted_claude_sess_1", status: "running", cwd: tmp }), "utf8");
+  const nodeCap = createCodingDirectCapability({
+    hostNodeId: "node_lock_check",
+    dataDir: hostedDataDir,
+    roots: { claudeHome: hostedClaudeHome },
+    getAllowedNodes: () => new Set(["node_lock_check"])
+  });
+  await assert.rejects(
+    () => nodeCap.invoke("start_turn", {
+      chatId: hChat.chatId,
+      provider: "claude",
+      cwd: tmp,
+      text: "Blocked on node",
+      nativeSessionId: "hosted_claude_sess_1"
+    }),
+    (e) => e.code === "writer_locked" && e.status === 409
+  );
 });
