@@ -56,11 +56,17 @@ final class FleetSearchTests: XCTestCase {
   }
 
   func testActivityClassification() {
-    XCTAssertEqual(FleetSearchActivity.classify(state: "idle", live: true, inScan: false), .running)
+    XCTAssertEqual(FleetSearchActivity.classify(state: "running", live: true, inScan: true), .running)
+    XCTAssertEqual(FleetSearchActivity.classify(state: "idle", live: true, inScan: false), .idle)
+    XCTAssertEqual(FleetSearchActivity.classify(state: "needs-human", live: true, inScan: true), .needsYou)
+    XCTAssertEqual(FleetSearchActivity.classify(state: "ready-needs-human", live: true, inScan: true), .needsYou)
+    XCTAssertEqual(FleetSearchActivity.classify(state: "waiting", live: true, inScan: true), .needsYou)
     XCTAssertEqual(FleetSearchActivity.classify(state: "needs-human", live: false, inScan: true), .needsYou)
+    XCTAssertEqual(FleetSearchActivity.classify(state: "archived", live: true, inScan: false), .archived)
     XCTAssertEqual(FleetSearchActivity.classify(state: "archived", live: false, inScan: false), .archived)
     XCTAssertEqual(FleetSearchActivity.classify(state: "idle", live: false, inScan: true), .idle)
     XCTAssertEqual(FleetSearchActivity.classify(state: "idle", live: false, inScan: false), .sleeping)
+    XCTAssertEqual(FleetSearchActivity.classify(state: "sleeping", live: true, inScan: true), .sleeping)
     XCTAssertEqual(FleetSearchActivity.classify(state: "sleeping", live: false, inScan: true), .sleeping)
   }
 

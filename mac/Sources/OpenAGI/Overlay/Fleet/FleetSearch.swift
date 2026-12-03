@@ -141,14 +141,17 @@ enum FleetSearchActivity: String, Equatable {
     }
   }
 
-  /// A thread the scan doesn't list is asleep unless it says otherwise.
+  /// A thread's explicit attention/terminal state always takes precedence over
+  /// `live`, because `live` only means a connected peer (not an active turn).
+  /// A thread the scan doesn't list is asleep unless it says otherwise or is live.
   static func classify(state: String?, live: Bool, inScan: Bool) -> FleetSearchActivity {
-    let s = (state ?? "").lowercased()
-    if live || s == "running" { return .running }
-    if s == "needs-human" || s == "ready-needs-human" { return .needsYou }
+    let s = (state ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if s == "running" { return .running }
+    if s == "needs-human" || s == "ready-needs-human" || s == "waiting" { return .needsYou }
     if ["archived", "closed", "done", "excluded"].contains(s) { return .archived }
-    if s == "sleeping" || !inScan { return .sleeping }
-    return .idle
+    if s == "sleeping" { return .sleeping }
+    if s == "idle" { return (inScan || live) ? .idle : .sleeping }
+    return (inScan || live) ? .idle : .sleeping
   }
 }
 
@@ -344,13 +347,15 @@ enum FleetSearchRanking {
       let title = (hit.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
         ?? known?.title ?? hit.key
       let snippet = cleanSnippet(hit.snippet, title: title)
+      let hitState = hit.state?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let resolvedState = (hitState?.isEmpty == false ? hitState : nil) ?? known?.state
       if let existing = threadRows[hit.key] {
         threadRows[hit.key] = FleetSearchResult(
           destination: existing.destination,
           title: existing.title,
           context: existing.context.isEmpty ? context(project: projectOf(hit), host: hit.host, source: source) : existing.context,
           snippet: snippet,
-          activity: FleetSearchActivity.classify(state: hit.state ?? known?.state, live: hit.live, inScan: known?.inScan ?? false),
+          activity: FleetSearchActivity.classify(state: resolvedState, live: hit.live, inScan: known?.inScan ?? false),
           score: existing.score + hubScore
         )
       } else {
@@ -360,7 +365,7 @@ enum FleetSearchRanking {
           title: title,
           context: context(project: known?.project ?? projectOf(hit), host: known?.host ?? hit.host, source: source),
           snippet: snippet,
-          activity: FleetSearchActivity.classify(state: hit.state ?? known?.state, live: hit.live, inScan: known?.inScan ?? false),
+          activity: FleetSearchActivity.classify(state: resolvedState, live: hit.live, inScan: known?.inScan ?? false),
           score: titleScore + hubScore
         )
         order.append(hit.key)
