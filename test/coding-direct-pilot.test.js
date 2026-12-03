@@ -27,7 +27,7 @@ import test from "node:test";
 import { CodingApprovalStore } from "../src/coding/approvals.js";
 import { ClaudeDirectDriver, buildClaudeSpawnArgs } from "../src/coding/direct-runner/claude-direct.js";
 import { CodexDirectDriver, buildSafeChildEnv } from "../src/coding/direct-runner/codex-direct.js";
-import { provisionDirectWorktree } from "../src/coding/direct-runner/worktree.js";
+import { listGitWorktrees, provisionDirectWorktree } from "../src/coding/direct-runner/worktree.js";
 import {
   CODING_DIRECT_CAPABILITY_ID,
   DirectRunnerManager,
@@ -1774,4 +1774,136 @@ test("PR #429 round-7 regressions: default child transports handle stdin EPIPE c
     }),
     (e) => e.code === "writer_locked" && e.status === 409
   );
+});
+
+test("PR #429 round-11 regressions: worktree rollback on include copy failure, and hosted direct router holds turns waiting_for_host while remote node is offline", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice4-r11-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Worktree + newly created branch roll back cleanly if .worktreeinclude copy fails (e.g. EEXIST file vs dir collision)
+  const repoDir = initTempGitRepo(tmp);
+  fs.writeFileSync(path.join(repoDir, "conflict-entry"), "tracked file content\n", "utf8");
+  execFileSync("git", ["add", "conflict-entry"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "add tracked file"], { cwd: repoDir, stdio: "ignore" });
+  // Replace tracked file in working tree with a directory and list it in .worktreeinclude -> EEXIST during copy!
+  fs.unlinkSync(path.join(repoDir, "conflict-entry"));
+  fs.mkdirSync(path.join(repoDir, "conflict-entry"), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, "conflict-entry", "nested.txt"), "nested\n", "utf8");
+  fs.writeFileSync(path.join(repoDir, ".worktreeinclude"), "conflict-entry\n", "utf8");
+
+  const wtDataDir = path.join(tmp, "wt-data");
+  await assert.rejects(
+    () => provisionDirectWorktree({ repoDir, branch: "feat/rollback-r11", dataDir: wtDataDir })
+  );
+  // Verify no orphan worktree and no orphan branch remain!
+  const remainingWts = await listGitWorktrees(repoDir);
+  assert.equal(remainingWts.length, 1, "failed include copy must remove newly created worktree");
+  const branchList = execFileSync("git", ["branch", "--list", "feat/rollback-r11"], { cwd: repoDir, encoding: "utf8" }).trim();
+  assert.equal(branchList, "", "failed include copy must delete newly created branch");
+
+  // Fix the collision -> retrying the exact same branch succeeds cleanly!
+  fs.writeFileSync(path.join(repoDir, ".worktreeinclude"), "", "utf8");
+  const retried = await provisionDirectWorktree({ repoDir, branch: "feat/rollback-r11", dataDir: wtDataDir });
+  assert.equal(retried.branch, "feat/rollback-r11");
+  assert.equal(fs.existsSync(retried.worktreePath), true);
+
+  // 2. Production createHostedInterface() wires nodeControlBroker online check so offline remote direct turns stay waiting_for_host and drain on reconnect
+  const hostedDataDir = path.join(tmp, "hosted-offline-r11");
+  const seedStore = new CodingStore({ dataDir: hostedDataDir });
+  await seedStore.ready;
+  const proj = seedStore.upsertProject({ name: "RemoteOffline", rootPath: repoDir, hostNodeId: "node-mac-offline" });
+  const wks = seedStore.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "node-mac-offline", cwd: repoDir });
+  const chat = seedStore.createChat({
+    projectId: proj.projectId,
+    workspaceId: wks.workspaceId,
+    hostNodeId: "node-mac-offline",
+    title: "Remote Direct Offline Test",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "node-mac-offline", mode: "direct_owned", nativeSessionId: "codex_rem_off_1" },
+    provider: "codex"
+  });
+  await seedStore.close();
+
+  let online = false;
+  let remoteTurns = 0;
+  const fakeBroker = {
+    lastSeen(nodeId) {
+      return nodeId === "node-mac-offline" ? { online } : null;
+    },
+    list() {
+      return [];
+    },
+    close() {},
+    async dispatch(nodeId, capId, op) {
+      if (!online) throw new Error("selected node is not connected (no poll in 60 s)");
+      if (op === "check_writer_locks") return { codexLocks: [], claudePeers: {} };
+      if (op === "start_turn") {
+        remoteTurns += 1;
+        return { turnId: "t_rem_1", nativeSessionId: "codex_rem_off_1" };
+      }
+      if (op === "poll_turn") {
+        return {
+          status: "completed",
+          deltas: ["Back online reply"],
+          result: { text: "Back online reply", nativeSessionId: "codex_rem_off_1", interrupted: false }
+        };
+      }
+      return { ok: true };
+    }
+  };
+
+  const rt = createDurableRuntime({
+    dataDir: hostedDataDir,
+    registerDefaults: false,
+    integrations: false,
+    skills: false,
+    autoConnectMcp: false
+  });
+  const app = createHostedInterface(rt, {
+    host: "127.0.0.1",
+    port: 0,
+    tickerMs: 0,
+    dataDir: hostedDataDir,
+    authToken: "tok-off-11",
+    nodeControlBroker: fakeBroker,
+    nodeControlEnabled: false,
+    codingDirectOptions: {
+      getAllowedNodes: () => new Set(["node-mac-offline"])
+    }
+  });
+  t.after(async () => { await app.close?.(); });
+  const listened = await app.listen();
+  const baseUrl = listened.url ?? `http://127.0.0.1:${listened.port}`;
+
+  // While remote node is offline -> reply is held as waiting_for_host (NOT failed_recoverable!)
+  const offRes = await fetch(`${baseUrl}/coding/api/chats/${chat.chatId}/reply`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer tok-off-11" },
+    body: JSON.stringify({ requestId: "req_off_11", text: "Run when back online", wait: true })
+  });
+  assert.equal(offRes.status, 200);
+  const offJson = await offRes.json();
+  assert.equal(offJson.receipt.status, "waiting_for_host", "offline remote node must hold turn as waiting_for_host, not failed_recoverable");
+  assert.equal(remoteTurns, 0);
+
+  // Node comes back online -> queue drains cleanly to completed without user resubmission!
+  online = true;
+  const drainRes = await fetch(`${baseUrl}/coding/api/chats/${chat.chatId}/queue`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer tok-off-11" },
+    body: JSON.stringify({ requestId: "req_off_11", text: "Run when back online", autoDrain: true })
+  });
+  assert.equal(drainRes.status, 200);
+  let settled = null;
+  for (let i = 0; i < 40; i++) {
+    const qRes = await fetch(`${baseUrl}/coding/api/chats/${chat.chatId}/queue`, {
+      headers: { Authorization: "Bearer tok-off-11" }
+    });
+    const qJson = await qRes.json();
+    settled = (qJson.items ?? []).find((x) => x.requestId === "req_off_11");
+    if (settled?.status === "completed") break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(settled?.status, "completed", "waiting_for_host turn must drain to completed once remote node reconnects");
+  assert.equal(remoteTurns, 1);
 });

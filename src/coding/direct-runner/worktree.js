@@ -350,7 +350,23 @@ export async function provisionDirectWorktree({
     await runGit(resolvedRepo, ["worktree", "add", "-b", cleanBranch, worktreePath, baseRef]);
   }
 
-  const includeReport = copySafeWorktreeIncludes(resolvedRepo, worktreePath, { allowSecretCopy });
+  let includeReport;
+  try {
+    includeReport = copySafeWorktreeIncludes(resolvedRepo, worktreePath, { allowSecretCopy });
+  } catch (copyErr) {
+    try {
+      await runGit(resolvedRepo, ["worktree", "remove", "--force", worktreePath]);
+    } catch {
+      try { fs.rmSync(worktreePath, { recursive: true, force: true }); } catch { /* ignore */ }
+      try { await runGit(resolvedRepo, ["worktree", "prune"]); } catch { /* ignore */ }
+    }
+    if (!branchExists) {
+      try {
+        await runGit(resolvedRepo, ["branch", "-D", cleanBranch]);
+      } catch { /* ignore */ }
+    }
+    throw copyErr;
+  }
 
   return {
     worktreePath,
