@@ -27,6 +27,12 @@ extension DaemonClient {
         return try Self.decodeJSON(CodingChatsResponse.self, from: data).chats
     }
 
+    public func codingChat(chatId: String) async throws -> CodingChat {
+        let req = try authorizedRequest(path: "/coding/api/chats/\(chatId)", method: "GET")
+        let (data, _) = try await perform(req)
+        return try Self.decodeJSON(CodingChatDetailResponse.self, from: data).chat
+    }
+
     public func codingChatEvents(chatId: String, beforeSeq: Int? = nil, limit: Int = 100) async throws -> CodingEventsResponse {
         var items = [URLQueryItem(name: "limit", value: String(limit))]
         if let beforeSeq { items.append(URLQueryItem(name: "beforeSeq", value: String(beforeSeq))) }

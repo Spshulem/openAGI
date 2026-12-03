@@ -20,9 +20,16 @@ struct CodingWorkspaceView: View {
     )
   }
 
+  private var isSearching: Bool {
+    !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !client.searchHits.isEmpty
+  }
+
   private var selectedChat: CodingChat? {
+    if isSearching, let id = selectedChatId, let found = client.chat(for: id) {
+      return found
+    }
     guard let id = selectedChatId else { return visibleChats.first }
-    return client.chats.first(where: { $0.chatId == id }) ?? visibleChats.first
+    return visibleChats.first(where: { $0.chatId == id }) ?? visibleChats.first
   }
 
   var body: some View {
@@ -36,9 +43,22 @@ struct CodingWorkspaceView: View {
     .task {
       await client.refresh(includeArchived: true)
     }
+    .onChange(of: selectedProjectId) { _, _ in
+      reconcileSelection()
+    }
+    .onChange(of: includeArchived) { _, _ in
+      reconcileSelection()
+    }
     .sheet(isPresented: $showImportSheet) {
       importSheet
     }
+  }
+
+  private func reconcileSelection() {
+    if let id = selectedChatId, visibleChats.contains(where: { $0.chatId == id }) {
+      return
+    }
+    selectedChatId = visibleChats.first?.chatId
   }
 
   private var projectsAndChatsColumn: some View {
@@ -77,11 +97,24 @@ struct CodingWorkspaceView: View {
 
       Divider()
 
-      if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !client.searchHits.isEmpty {
+      if let err = client.errorMessage, !err.isEmpty {
+        Text(err)
+          .font(.caption)
+          .foregroundStyle(Color.red)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.horizontal, 10)
+          .padding(.vertical, 6)
+          .background(Color.red.opacity(0.08))
+      }
+
+      if isSearching {
         List(client.searchHits) { hit in
           Button {
             selectedChatId = hit.chatId
-            Task { await client.loadEvents(chatId: hit.chatId) }
+            Task {
+              _ = await client.fetchChat(chatId: hit.chatId)
+              await client.loadEvents(chatId: hit.chatId)
+            }
           } label: {
             VStack(alignment: .leading, spacing: 3) {
               HStack {
@@ -228,6 +261,9 @@ struct CodingWorkspaceView: View {
                 Text(ev.text)
                   .font(.body)
                   .textSelection(.enabled)
+                if let toolCalls = ev.toolCalls, !toolCalls.isEmpty {
+                  MacCodingToolCallsView(toolCalls: toolCalls)
+                }
               }
               .padding(10)
               .frame(maxWidth: .infinity, alignment: .leading)
@@ -237,10 +273,8 @@ struct CodingWorkspaceView: View {
           .padding(12)
         }
       }
-      .task(id: chat.chatId) {
-        if client.eventsByChat[chat.chatId] == nil {
-          await client.loadEvents(chatId: chat.chatId)
-        }
+      .task(id: "\(chat.chatId):\(chat.lastSeq)") {
+        await client.loadEvents(chatId: chat.chatId)
       }
     } else {
       VStack(spacing: 12) {
@@ -299,6 +333,15 @@ struct CodingWorkspaceView: View {
         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
       }
 
+      if let err = client.errorMessage, !err.isEmpty {
+        Text(err)
+          .font(.caption)
+          .foregroundStyle(Color.red)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(8)
+          .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+      }
+
       HStack {
         Button("Close") { showImportSheet = false }
         Spacer()
@@ -308,8 +351,10 @@ struct CodingWorkspaceView: View {
         .disabled(client.isImporting || importSources.isEmpty)
         Button("Import Selected") {
           Task {
-            await client.runImport(sources: Array(importSources), includeArchived: importIncludeArchived)
-            showImportSheet = false
+            let succeeded = await client.runImport(sources: Array(importSources), includeArchived: importIncludeArchived)
+            if succeeded {
+              showImportSheet = false
+            }
           }
         }
         .buttonStyle(.borderedProminent)
@@ -318,5 +363,44 @@ struct CodingWorkspaceView: View {
     }
     .padding(20)
     .frame(width: 440)
+  }
+}
+
+private struct MacCodingToolCallsView: View {
+  let toolCalls: [CodingToolCallSummary]
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      ForEach(Array(toolCalls.enumerated()), id: \.offset) { _, tc in
+        VStack(alignment: .leading, spacing: 3) {
+          HStack(spacing: 6) {
+            Text(tc.name ?? "Tool")
+              .font(.caption.monospaced().weight(.semibold))
+            if let status = tc.status, !status.isEmpty {
+              Text(status)
+                .font(.caption2)
+                .foregroundStyle(status == "error" ? Color.red : Color.secondary)
+            }
+          }
+          if let args = tc.argumentsPreview, !args.isEmpty {
+            Text(args)
+              .font(.caption.monospaced())
+              .foregroundStyle(Color.secondary)
+              .textSelection(.enabled)
+              .lineLimit(6)
+          }
+          if let out = tc.outputPreview, !out.isEmpty {
+            Text(out)
+              .font(.caption.monospaced())
+              .foregroundStyle(Color.primary)
+              .textSelection(.enabled)
+              .lineLimit(8)
+          }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+      }
+    }
   }
 }

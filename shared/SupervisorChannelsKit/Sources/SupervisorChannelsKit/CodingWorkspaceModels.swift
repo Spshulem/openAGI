@@ -397,6 +397,10 @@ public struct CodingChatsResponse: Codable, Sendable {
     public let chats: [CodingChat]
 }
 
+public struct CodingChatDetailResponse: Codable, Sendable {
+    public let chat: CodingChat
+}
+
 public struct CodingEventsResponse: Codable, Sendable {
     public let chatId: String
     public let events: [CodingEvent]

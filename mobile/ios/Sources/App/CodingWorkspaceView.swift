@@ -6,6 +6,7 @@ struct CodingProjectsView: View {
 
     @State private var projects: [CodingProject] = []
     @State private var chats: [CodingChat] = []
+    @State private var searchResolvedChats: [String: CodingChat] = [:]
     @State private var searchText: String = ""
     @State private var searchHits: [CodingSearchHit] = []
     @State private var includeArchived: Bool = false
@@ -37,7 +38,7 @@ struct CodingProjectsView: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(searchHits) { hit in
-                            if let chat = chats.first(where: { $0.chatId == hit.chatId }) {
+                            if let chat = resolvedChat(for: hit.chatId) {
                                 NavigationLink(value: chat) {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(chat.title)
@@ -47,6 +48,15 @@ struct CodingProjectsView: View {
                                             .foregroundStyle(.secondary)
                                             .lineLimit(2)
                                     }
+                                }
+                            } else {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(hit.chatId)
+                                        .font(.subheadline.weight(.medium))
+                                    Text(hit.snippet.replacingOccurrences(of: "<mark>", with: "").replacingOccurrences(of: "</mark>", with: ""))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
                                 }
                             }
                         }
@@ -156,6 +166,10 @@ struct CodingProjectsView: View {
         }
     }
 
+    private func resolvedChat(for chatId: String) -> CodingChat? {
+        chats.first(where: { $0.chatId == chatId }) ?? searchResolvedChats[chatId]
+    }
+
     private func runSearch() async {
         let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -163,7 +177,15 @@ struct CodingProjectsView: View {
             return
         }
         do {
-            searchHits = try await model.client.codingSearch(query: trimmed, projectId: selectedProjectId, includeArchived: true)
+            let hits = try await model.client.codingSearch(query: trimmed, projectId: selectedProjectId, includeArchived: true)
+            searchHits = hits
+            // Fetch metadata for any search-hit chats outside the initial 200-chat list.
+            let missingIds = Array(Set(hits.map(\.chatId)).filter { resolvedChat(for: $0) == nil })
+            for chatId in missingIds {
+                if let fetched = try? await model.client.codingChat(chatId: chatId) {
+                    searchResolvedChats[chatId] = fetched
+                }
+            }
         } catch {
             errorText = error.localizedDescription
         }
@@ -273,6 +295,9 @@ struct CodingChatDetailView: View {
                         Text(ev.text)
                             .font(.body)
                             .textSelection(.enabled)
+                        if let toolCalls = ev.toolCalls, !toolCalls.isEmpty {
+                            IOSCodingToolCallsView(toolCalls: toolCalls)
+                        }
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -312,6 +337,45 @@ struct CodingChatDetailView: View {
             chat = try await model.client.codingVerifyResumable(chatId: chat.chatId)
         } catch {
             errorText = error.localizedDescription
+        }
+    }
+}
+
+private struct IOSCodingToolCallsView: View {
+    let toolCalls: [CodingToolCallSummary]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(toolCalls.enumerated()), id: \.offset) { _, tc in
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(tc.name ?? "Tool")
+                            .font(.caption.monospaced().weight(.semibold))
+                        if let status = tc.status, !status.isEmpty {
+                            Text(status)
+                                .font(.caption2)
+                                .foregroundStyle(status == "error" ? Color.red : Color.secondary)
+                        }
+                    }
+                    if let args = tc.argumentsPreview, !args.isEmpty {
+                        Text(args)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(Color.secondary)
+                            .textSelection(.enabled)
+                            .lineLimit(6)
+                    }
+                    if let out = tc.outputPreview, !out.isEmpty {
+                        Text(out)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(Color.primary)
+                            .textSelection(.enabled)
+                            .lineLimit(8)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
         }
     }
 }

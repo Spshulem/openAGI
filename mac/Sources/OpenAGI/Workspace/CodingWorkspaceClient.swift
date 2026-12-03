@@ -7,6 +7,7 @@ final class CodingWorkspaceClient: ObservableObject {
 
   @Published var projects: [CodingProject] = []
   @Published var chats: [CodingChat] = []
+  @Published var fetchedChatsById: [String: CodingChat] = [:]
   @Published var eventsByChat: [String: [CodingEvent]] = [:]
   @Published var hasMoreEventsByChat: [String: Bool] = [:]
   @Published var searchHits: [CodingSearchHit] = []
@@ -65,6 +66,7 @@ final class CodingWorkspaceClient: ObservableObject {
     isLoading = true
     errorMessage = nil
     defer { isLoading = false }
+    let previousLastSeq = Dictionary(uniqueKeysWithValues: chats.map { ($0.chatId, $0.lastSeq) })
     do {
       let arch = includeArchived ? "1" : "0"
       async let projRes = request(CodingProjectsResponse.self, path: "/coding/api/projects?includeArchived=\(arch)")
@@ -72,8 +74,36 @@ final class CodingWorkspaceClient: ObservableObject {
       let (p, c) = try await (projRes, chatsRes)
       projects = p.projects
       chats = c.chats
+      for chat in c.chats {
+        fetchedChatsById[chat.chatId] = chat
+      }
+      // Reload any cached transcript whose lastSeq advanced (e.g. after repeat import).
+      let staleChatIds = c.chats
+        .filter { eventsByChat[$0.chatId] != nil && (previousLastSeq[$0.chatId] ?? -1) != $0.lastSeq }
+        .map(\.chatId)
+      for cid in staleChatIds {
+        await loadEvents(chatId: cid)
+      }
     } catch {
       errorMessage = error.localizedDescription
+    }
+  }
+
+  func chat(for chatId: String) -> CodingChat? {
+    chats.first(where: { $0.chatId == chatId }) ?? fetchedChatsById[chatId]
+  }
+
+  func fetchChat(chatId: String) async -> CodingChat? {
+    if let existing = chat(for: chatId) {
+      return existing
+    }
+    do {
+      let res = try await request(CodingChatDetailResponse.self, path: "/coding/api/chats/\(chatId)")
+      fetchedChatsById[chatId] = res.chat
+      return res.chat
+    } catch {
+      errorMessage = error.localizedDescription
+      return nil
     }
   }
 
@@ -129,6 +159,7 @@ final class CodingWorkspaceClient: ObservableObject {
       if let idx = chats.firstIndex(where: { $0.chatId == chatId }) {
         chats[idx] = res.chat
       }
+      fetchedChatsById[chatId] = res.chat
     } catch {
       errorMessage = error.localizedDescription
     }
@@ -151,7 +182,8 @@ final class CodingWorkspaceClient: ObservableObject {
     }
   }
 
-  func runImport(sources: [String], includeArchived: Bool, hostNodeId: String? = nil) async {
+  @discardableResult
+  func runImport(sources: [String], includeArchived: Bool, hostNodeId: String? = nil) async -> Bool {
     isImporting = true
     errorMessage = nil
     defer { isImporting = false }
@@ -165,8 +197,10 @@ final class CodingWorkspaceClient: ObservableObject {
       lastImportJob = res.job
       importPreview = nil
       await refresh(includeArchived: true)
+      return true
     } catch {
       errorMessage = error.localizedDescription
+      return false
     }
   }
 }
