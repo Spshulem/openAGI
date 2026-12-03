@@ -184,16 +184,33 @@ export class DirectRunnerManager {
     signal,
     emitDelta
   }) {
+    const buildInterruptedResult = () => ({
+      text: "",
+      nativeSessionId: nativeSessionId ?? null,
+      resumeCommand: nativeSessionId
+        ? (String(provider).toLowerCase() === "claude" ? `claude --resume ${nativeSessionId}` : `codex resume ${nativeSessionId}`)
+        : null,
+      interrupted: true
+    });
+    if (signal?.aborted) return buildInterruptedResult();
     await this._confirmRemoteTermination(chatId);
+    if (signal?.aborted) return buildInterruptedResult();
+
     const turnId = createCanonicalId("dturn");
-    const onAbort = () => {
+    let aborted = false;
+    let dispatchStarted = false;
+    const sendInterrupt = () => {
       Promise.resolve(
         this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "interrupt", { turnId, chatId })
       ).catch(() => {});
     };
+    const onAbort = () => {
+      aborted = true;
+      if (dispatchStarted) sendInterrupt();
+    };
     if (signal) {
-      if (signal.aborted) onAbort();
-      else signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) return buildInterruptedResult();
+      signal.addEventListener("abort", onAbort, { once: true });
     }
 
     const raisedApprovals = new Set();
@@ -201,6 +218,7 @@ export class DirectRunnerManager {
     let accumulatedText = "";
     let confirmedTerminal = false;
     try {
+      dispatchStarted = true;
       await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "start_turn", {
         turnId,
         chatId,
@@ -211,6 +229,7 @@ export class DirectRunnerManager {
         nativeSessionId,
         requestId
       });
+      if (aborted) sendInterrupt();
 
       while (true) {
         const poll = await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "poll_turn", {
@@ -572,14 +591,14 @@ export function createCodingDirectCapability({
       if (operation === "status") {
         return { hostNodeId, enabled: isAllowed() };
       }
-      if (!isAllowed()) {
-        throw new DirectRunnerError(
-          "direct_runner_not_allowed",
-          403,
-          `Direct runner is disabled on node "${hostNodeId}".`
-        );
-      }
       if (operation === "provision_worktree") {
+        if (!isAllowed()) {
+          throw new DirectRunnerError(
+            "direct_runner_not_allowed",
+            403,
+            `Direct runner is disabled on node "${hostNodeId}".`
+          );
+        }
         return provisionDirectWorktree({
           repoDir: payload.repoDir,
           dataDir,
@@ -592,6 +611,13 @@ export function createCodingDirectCapability({
         });
       }
       if (operation === "start_turn") {
+        if (!isAllowed()) {
+          throw new DirectRunnerError(
+            "direct_runner_not_allowed",
+            403,
+            `Direct runner is disabled on node "${hostNodeId}".`
+          );
+        }
         const existingForChat = payload.chatId ? activeTurnsByChat.get(payload.chatId) : null;
         if (existingForChat && existingForChat.status === "running") {
           throw new DirectRunnerError(

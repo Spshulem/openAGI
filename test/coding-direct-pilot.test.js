@@ -27,6 +27,7 @@ import test from "node:test";
 import { CodingApprovalStore } from "../src/coding/approvals.js";
 import { ClaudeDirectDriver, buildClaudeSpawnArgs } from "../src/coding/direct-runner/claude-direct.js";
 import { CodexDirectDriver, buildSafeChildEnv } from "../src/coding/direct-runner/codex-direct.js";
+import { provisionDirectWorktree } from "../src/coding/direct-runner/worktree.js";
 import {
   CODING_DIRECT_CAPABILITY_ID,
   DirectRunnerManager,
@@ -1408,5 +1409,202 @@ test("PR #429 round-5 regressions: lost start_turn ack fences and recovers remot
   await assert.rejects(
     () => lockRouter.preflight(lockStore.getChat(started.chat.chatId)),
     (e) => e.code === "writer_locked" && e.status === 409
+  );
+});
+
+test("PR #429 round-6 regressions: revoke allowlist keeps poll/interrupt working, .git excluded from .worktreeinclude, already-aborted remote turn skips start_turn, and stderr diagnostics redacted", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice4-r6-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Removing a node from allowlist mid-turn still allows poll_turn, resolve_approval, and interrupt while blocking new start_turn/provision_worktree
+  let nodeAllowed = true;
+  let signalAborted = false;
+  const revocableDriver = {
+    runTurn: ({ signal }) => new Promise((resolve) => {
+      signal.addEventListener("abort", () => {
+        signalAborted = true;
+        resolve({ text: "aborted", nativeSessionId: "s1", resumeCommand: null, interrupted: true });
+      }, { once: true });
+    }),
+    interrupt: () => {}
+  };
+  const revCap = createCodingDirectCapability({
+    hostNodeId: "node_rev",
+    dataDir: path.join(tmp, "rev-data"),
+    getAllowedNodes: () => (nodeAllowed ? new Set(["node_rev"]) : new Set()),
+    codexDriver: revocableDriver
+  });
+  const startedRev = await revCap.invoke("start_turn", {
+    turnId: "dturn_rev_1",
+    chatId: "chat_rev_1",
+    provider: "codex",
+    cwd: tmp,
+    text: "long task"
+  });
+  assert.equal(startedRev.status, "running");
+
+  // Revoke allowlist while turn is still active!
+  nodeAllowed = false;
+  await assert.rejects(
+    () => revCap.invoke("start_turn", { turnId: "dturn_rev_2", chatId: "chat_rev_2", provider: "codex", cwd: tmp, text: "blocked" }),
+    (e) => e.code === "direct_runner_not_allowed" && e.status === 403
+  );
+  await assert.rejects(
+    () => revCap.invoke("provision_worktree", { repoDir: tmp, branch: "openagi/blocked" }),
+    (e) => e.code === "direct_runner_not_allowed" && e.status === 403
+  );
+  // Existing turn can still be polled & interrupted cleanly!
+  const pollBefore = await revCap.invoke("poll_turn", { turnId: "dturn_rev_1", deltaCursor: 0 });
+  assert.equal(pollBefore.status, "running");
+  const intRes = await revCap.invoke("interrupt", { turnId: "dturn_rev_1", chatId: "chat_rev_1" });
+  assert.equal(intRes.ok, true);
+  assert.equal(signalAborted, true, "interrupt must abort active turn signal even after node allowlist revocation");
+  await new Promise((r) => setTimeout(r, 20));
+  const pollAfter = await revCap.invoke("poll_turn", { turnId: "dturn_rev_1", deltaCursor: 0 });
+  assert.equal(pollAfter.status, "completed");
+
+  // 2. .git in .worktreeinclude on a linked worktree is rejected unconditionally (even with allowSecretCopy: true)
+  const mainRepo = path.join(tmp, "main-repo");
+  const peerWt = path.join(tmp, "peer-wt");
+  fs.mkdirSync(mainRepo, { recursive: true });
+  execFileSync("git", ["init", "-b", "main"], { cwd: mainRepo, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "t@example.com"], { cwd: mainRepo, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: mainRepo, stdio: "ignore" });
+  fs.writeFileSync(path.join(mainRepo, "README.md"), "hello\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: mainRepo, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: mainRepo, stdio: "ignore" });
+  execFileSync("git", ["worktree", "add", "-b", "peer", peerWt], { cwd: mainRepo, stdio: "ignore" });
+  // Linked worktree has a `.git` file! Put `.git` in `.worktreeinclude` and also nested `sub/.git`
+  fs.mkdirSync(path.join(peerWt, "sub"), { recursive: true });
+  fs.writeFileSync(path.join(peerWt, "sub", ".git"), "gitdir: /evil\n", "utf8");
+  fs.writeFileSync(path.join(peerWt, ".worktreeinclude"), ".git\nsub\n", "utf8");
+  const prov = await provisionDirectWorktree({
+    repoDir: peerWt,
+    dataDir: path.join(tmp, "wt-data"),
+    projectSlug: "git-guard",
+    slug: "direct-iso",
+    branch: "openagi/direct-iso",
+    allowSecretCopy: true
+  });
+  assert.ok(!prov.includeReport.copied.includes(".git"), ".git must never be copied from .worktreeinclude");
+  assert.ok(!prov.includeReport.copied.some((p) => p.endsWith(".git")), "nested .git must never be copied");
+  const directBranch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: prov.worktreePath, encoding: "utf8" }).trim();
+  assert.equal(directBranch, "openagi/direct-iso", "provisioned worktree must retain its own branch and .git pointer");
+
+  // 3. Already-aborted caller skips start_turn entirely; abort during in-flight start_turn immediately sends interrupt after ack
+  const remStore = new CodingStore({ dataDir: path.join(tmp, "rem-abort-store") });
+  await remStore.ready;
+  t.after(() => remStore.close());
+  const remProj = remStore.upsertProject({ name: "AbortRem", rootPath: mainRepo, hostNodeId: "node_ab" });
+  const remWks = remStore.upsertWorkspace({ projectId: remProj.projectId, hostNodeId: "node_ab", cwd: mainRepo });
+  const remChat = remStore.createChat({
+    projectId: remProj.projectId,
+    workspaceId: remWks.workspaceId,
+    hostNodeId: "node_ab",
+    title: "Pre-aborted remote turn",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "node_ab", mode: "direct_owned" },
+    provider: "codex"
+  });
+  const opsPreAborted = [];
+  const remMgr1 = new DirectRunnerManager({
+    store: remStore,
+    dataDir: path.join(tmp, "rem-abort-store"),
+    getAllowedNodes: () => new Set(["node_ab"]),
+    localHostNodeId: () => "hub",
+    nodeDispatch: async (_n, _c, op) => {
+      opsPreAborted.push(op);
+      return { status: "completed", result: { text: "should not run" } };
+    }
+  });
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const preRes = await remMgr1.asWriteRunner().sendTurn({
+    chat: remChat,
+    workspace: remWks,
+    requestId: "req_pre_aborted",
+    text: "Cancelled before dispatch",
+    signal: preAborted.signal
+  });
+  assert.equal(preRes.interrupted, true);
+  assert.deepEqual(opsPreAborted, [], "already-aborted remote turn must not dispatch start_turn or interrupt");
+
+  // Abort while start_turn is in flight -> interrupt dispatched once start_turn resolves
+  const opsInFlight = [];
+  let resolveStartAck;
+  const startInFlight = new Promise((r) => { resolveStartAck = r; });
+  const inFlightCtrl = new AbortController();
+  const remMgr2 = new DirectRunnerManager({
+    store: remStore,
+    dataDir: path.join(tmp, "rem-abort-store"),
+    getAllowedNodes: () => new Set(["node_ab"]),
+    localHostNodeId: () => "hub",
+    nodeDispatch: async (_n, _c, op) => {
+      opsInFlight.push(op);
+      if (op === "start_turn") {
+        await startInFlight;
+        return { turnId: "t_inflight", status: "running" };
+      }
+      if (op === "poll_turn") {
+        return { status: "completed", deltas: [], nextDeltaCursor: 0, pendingApprovals: [], result: { text: "", interrupted: true } };
+      }
+      return { ok: true };
+    }
+  });
+  const inflightP = remMgr2.asWriteRunner().sendTurn({
+    chat: remChat,
+    workspace: remWks,
+    requestId: "req_inflight_aborted",
+    text: "Aborted mid-start",
+    signal: inFlightCtrl.signal
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  inFlightCtrl.abort();
+  resolveStartAck();
+  const inflightRes = await inflightP;
+  assert.equal(inflightRes.interrupted, true);
+  assert.ok(opsInFlight.includes("interrupt"), "abort during start_turn must dispatch interrupt after start ack");
+
+  // 4. ClaudeDirectDriver & CodexDirectDriver redact secrets in stderrTail before rejecting
+  const secretKey = "sk-abcdefghijklmnopqrstuvwx";
+  const leakingClaude = new ClaudeDirectDriver({
+    transportFactory: async () => ({
+      send() {},
+      onMessage() { return () => {}; },
+      onExit(fn) {
+        queueMicrotask(() => fn(1, null, `fatal auth error with key ${secretKey} in env`));
+        return () => {};
+      },
+      interrupt() {},
+      close() {}
+    })
+  });
+  await assert.rejects(
+    () => leakingClaude.runTurn({ chatId: "chat_leak_c", cwd: tmp, text: "hi" }),
+    (err) => {
+      assert.ok(!String(err.message).includes(secretKey), `Claude exit error must redact secret, got: ${err.message}`);
+      assert.match(String(err.message), /REDACTED/i);
+      return true;
+    }
+  );
+
+  const leakingCodex = new CodexDirectDriver({
+    transportFactory: async () => ({
+      send() {},
+      onMessage() { return () => {}; },
+      onExit(fn) {
+        queueMicrotask(() => fn(1, null, `codex crashed with ${secretKey}`));
+        return () => {};
+      },
+      close() {}
+    })
+  });
+  await assert.rejects(
+    () => leakingCodex.runTurn({ chatId: "chat_leak_x", cwd: tmp, text: "hi" }),
+    (err) => {
+      assert.ok(!String(err.message).includes(secretKey), `Codex exit error must redact secret, got: ${err.message}`);
+      assert.match(String(err.message), /REDACTED/i);
+      return true;
+    }
   );
 });

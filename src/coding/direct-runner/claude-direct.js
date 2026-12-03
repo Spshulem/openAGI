@@ -159,7 +159,8 @@ export class ClaudeDirectDriver {
     const unsubErr = transport.onError?.((err) => {
       if (finished) return;
       finished = true;
-      rejectTurn(new Error(`claude_spawn_error: ${err?.message ?? err}`));
+      const safeErr = redactCodingText(String(err?.message ?? err)).text;
+      rejectTurn(new Error(`claude_spawn_error: ${safeErr}`));
     });
 
     const unsubMsg = transport.onMessage(async (msg) => {
@@ -330,7 +331,8 @@ export class ClaudeDirectDriver {
             interrupted
           });
         } else {
-          const detail = stderrTail ? ` (${stderrTail.slice(0, 160)})` : "";
+          const safeStderr = stderrTail ? redactCodingText(String(stderrTail)).text : "";
+          const detail = safeStderr ? ` (${safeStderr.slice(0, 160)})` : "";
           rejectTurn(new Error(`claude_exited_${code ?? sig ?? "unknown"}${detail}`));
         }
       } catch (err) {

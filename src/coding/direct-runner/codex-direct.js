@@ -191,11 +191,13 @@ export class CodexDirectDriver {
     });
 
     const unsubErr = transport.onError?.((err) => {
-      failAll(new Error(`codex_spawn_error: ${err?.message ?? err}`));
+      const safeErr = redactCodingText(String(err?.message ?? err)).text;
+      failAll(new Error(`codex_spawn_error: ${safeErr}`));
     });
     const unsubExit = transport.onExit?.((code, sig, stderrTail) => {
       if (finished) return;
-      const detail = stderrTail ? ` (${stderrTail.slice(0, 160)})` : "";
+      const safeStderr = stderrTail ? redactCodingText(String(stderrTail)).text : "";
+      const detail = safeStderr ? ` (${safeStderr.slice(0, 160)})` : "";
       failAll(new Error(`codex_exited_prematurely: code=${code ?? "null"} sig=${sig ?? "none"}${detail}`));
     });
 

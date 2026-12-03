@@ -105,6 +105,12 @@ function hasSymlinkComponent(rootDir, relPath) {
   return false;
 }
 
+function hasGitAdminSegment(relPath) {
+  return String(relPath ?? "")
+    .split(/[\\/]+/)
+    .some((seg) => seg.toLowerCase() === ".git");
+}
+
 function copySafeWorktreeIncludes(repoDir, destDir, { allowSecretCopy = false } = {}) {
   const patterns = parseWorktreeInclude(repoDir);
   const copied = [];
@@ -119,6 +125,10 @@ function copySafeWorktreeIncludes(repoDir, destDir, { allowSecretCopy = false } 
     const normalized = rel.replace(/^\/+/, "");
     if (!normalized || normalized.includes("..")) {
       warnings.push(`Rejected unsafe .worktreeinclude entry: ${rel}`);
+      continue;
+    }
+    if (hasGitAdminSegment(normalized)) {
+      warnings.push(`Rejected Git administrative path in .worktreeinclude: ${rel}`);
       continue;
     }
     const src = path.resolve(resolvedRoot, normalized);
@@ -185,6 +195,10 @@ function copySafeWorktreeIncludes(repoDir, destDir, { allowSecretCopy = false } 
         for (const entry of fs.readdirSync(curSrc, { withFileTypes: true })) {
           const nextRel = path.join(curRel, entry.name);
           const nextSrc = path.join(curSrc, entry.name);
+          if (entry.name.toLowerCase() === ".git" || hasGitAdminSegment(nextRel)) {
+            warnings.push(`Rejected Git administrative path in .worktreeinclude: ${nextRel}`);
+            continue;
+          }
           if (entry.isSymbolicLink()) {
             warnings.push(`Skipped symlink in .worktreeinclude: ${nextRel}`);
             continue;
