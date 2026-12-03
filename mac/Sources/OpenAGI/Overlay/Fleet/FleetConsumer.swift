@@ -656,6 +656,9 @@ final class FleetConsumer: ObservableObject {
     case let .thread(key):
       path = "/fleet/api/send"
       body = ["threadKey": key, "message": message]
+      if case let .question(questionId) = item {
+        body["questionId"] = questionId
+      }
       if !attachedImages.isEmpty { body["images"] = attachedImages }
       if !attachedFiles.isEmpty { body["files"] = attachedFiles.map(\.reference) }
       let nonce = replyNonces[slot] ?? UUID().uuidString

@@ -3781,6 +3781,7 @@ export class FleetSupervisor {
       // The store keeps the reply clamped; a failed background send reopens
       // the question only while that stored answer stands.
       this.reopenIfUndelivered(id, settling, answered?.answer ?? text);
+      this.emitFleet("question-answered");
       return { question: answered ?? this.store.question(id), delivery: sent.delivery };
     } catch (error) {
       return this.answerFailed(question, text, error, progress, "reply");
@@ -6083,7 +6084,7 @@ export class FleetSupervisor {
       }
 
       // 3. Owner directly followed up in chat after the ask and the agent is now actively working on it.
-      if (q.kind === "agent-ask" && ownerDirect && askedAtMs > 0 && ownerAtMs > askedAtMs && thread.agentStatus === "running") {
+      if (["agent-ask", "agent-card", "ready"].includes(q.kind) && ownerDirect && askedAtMs > 0 && ownerAtMs > askedAtMs && thread.agentStatus === "running") {
         const reason = "owner followed up directly in chat";
         this.store.resolveQuestion(q.id, reason);
         this.resolveOutreach(q, "resolved", "dismissed");

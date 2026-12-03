@@ -1070,6 +1070,18 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
           ...(body?.exactThread === true ? { exactThread: true } : {})
         };
         const result = await supervisor.sendOwnerMessage(threadKey, message, extraOpts);
+        const questionId = typeof body?.questionId === "string" && ID_PATTERN.test(body.questionId.trim())
+          ? body.questionId.trim()
+          : null;
+        const deliveryStatus = result?.delivery?.status;
+        if (questionId && (deliveryStatus === "sent" || deliveryStatus === "queued")) {
+          const openQ = supervisor.store?.question?.(questionId) ?? null;
+          if (openQ && openQ.status === "open" && openQ.threadKey === threadKey && openQ.kind !== "prompt") {
+            supervisor.store.answerQuestion(questionId, message);
+            try { supervisor.resolveOutreach?.(openQ, "reply", "acted"); } catch { /* best-effort */ }
+            try { supervisor.emitFleet?.("question-answered"); } catch { /* best-effort */ }
+          }
+        }
         return ok({ delivery: result?.delivery ?? null, state: state() });
       }
       // One thread's screen: its permission card, whether a turn runs, the

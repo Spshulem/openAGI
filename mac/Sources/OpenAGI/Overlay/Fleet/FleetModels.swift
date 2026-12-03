@@ -44,11 +44,15 @@ struct FleetHierarchySession: Decodable, Equatable, Identifiable {
   let key: String
   let title: String?
   let host: String?
+  let serverId: String?
   let cwd: String?
   let state: String?
   let lastActivityAt: String?
   let theme: String?
   let themeId: String?
+  let provider: String?
+  let model: String?
+  let actorLabel: String?
   var id: String { key }
 }
 
