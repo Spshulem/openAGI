@@ -333,7 +333,8 @@ export class CodingStore {
         const archivedVal = chat.archivedAt ? "1" : "0";
         const events = this.readAllEvents(chat.chatId);
         for (const ev of events) {
-          if (!ev.text || !ev.text.trim()) continue;
+          const indexedText = this._searchableEventText(ev);
+          if (!indexedText) continue;
           stmt.run(
             ev.eventId,
             chat.chatId,
@@ -343,7 +344,7 @@ export class CodingStore {
             archivedVal,
             ev.ts ?? nowIso(),
             ev.role ?? "user",
-            ev.text
+            indexedText
           );
           count += 1;
         }
@@ -363,7 +364,8 @@ export class CodingStore {
       const archivedVal = chat.archivedAt ? "1" : "0";
       const events = this.readAllEvents(chat.chatId);
       for (const ev of events) {
-        if (!ev.text || !ev.text.trim()) continue;
+        const indexedText = this._searchableEventText(ev);
+        if (!indexedText) continue;
         appendJsonLine(this.fallbackIndexPath, {
           eventId: ev.eventId,
           chatId: chat.chatId,
@@ -373,7 +375,7 @@ export class CodingStore {
           archived: archivedVal,
           ts: ev.ts ?? nowIso(),
           role: ev.role ?? "user",
-          text: ev.text
+          text: indexedText
         }, 0o600);
         count += 1;
       }
@@ -396,9 +398,10 @@ export class CodingStore {
     for (const chat of chats) {
       const archivedVal = chat.archivedAt ? "1" : "0";
       for (const ev of this.readAllEvents(chat.chatId)) {
-        if (!ev?.eventId || !ev.text || !ev.text.trim()) continue;
+        const indexedText = this._searchableEventText(ev);
+        if (!ev?.eventId || !indexedText) continue;
         if (indexedIds.has(ev.eventId)) continue;
-        toInsert.push({ chat, archivedVal, ev });
+        toInsert.push({ chat, archivedVal, ev, indexedText });
         indexedIds.add(ev.eventId);
       }
     }
@@ -409,7 +412,7 @@ export class CodingStore {
         INSERT INTO coding_events (event_id, chat_id, project_id, host_node_id, source_kind, archived, ts, role, text)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      for (const { chat, archivedVal, ev } of toInsert) {
+      for (const { chat, archivedVal, ev, indexedText } of toInsert) {
         stmt.run(
           ev.eventId,
           chat.chatId,
@@ -419,7 +422,7 @@ export class CodingStore {
           archivedVal,
           ev.ts ?? nowIso(),
           ev.role ?? "user",
-          ev.text
+          indexedText
         );
       }
       this.db.exec("COMMIT;");
@@ -464,7 +467,8 @@ export class CodingStore {
     for (const chat of chats) {
       const archivedVal = chat.archivedAt ? "1" : "0";
       for (const ev of this.readAllEvents(chat.chatId)) {
-        if (!ev?.eventId || !ev.text || !ev.text.trim()) continue;
+        const indexedText = this._searchableEventText(ev);
+        if (!ev?.eventId || !indexedText) continue;
         if (indexedIds.has(ev.eventId)) continue;
         appendJsonLine(this.fallbackIndexPath, {
           eventId: ev.eventId,
@@ -475,7 +479,7 @@ export class CodingStore {
           archived: archivedVal,
           ts: ev.ts ?? nowIso(),
           role: ev.role ?? "user",
-          text: ev.text
+          text: indexedText
         }, 0o600);
         indexedIds.add(ev.eventId);
         count += 1;
@@ -908,7 +912,8 @@ export class CodingStore {
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
           `);
           for (const ev of events) {
-            if (!ev.text || !ev.text.trim()) continue;
+            const indexedText = this._searchableEventText(ev);
+            if (!indexedText) continue;
             stmt.run(
               ev.eventId,
               chat.chatId,
@@ -918,7 +923,7 @@ export class CodingStore {
               archivedVal,
               ev.ts ?? nowIso(),
               ev.role ?? "system",
-              ev.text
+              indexedText
             );
           }
           this.db.exec("COMMIT;");
@@ -1123,7 +1128,7 @@ export class CodingStore {
     this._writeChatMeta(chat);
     this.chatsNeedingMetaReconcile.delete(chatId);
 
-    if (normText) {
+    if (this._searchableEventText(record)) {
       this.chatsNeedingIndexReconcile.add(chatId);
       await this._indexEventRow(chat, record);
       this.chatsNeedingIndexReconcile.delete(chatId);
@@ -1226,8 +1231,31 @@ export class CodingStore {
     return chat.executionBinding?.runner ?? chat.provenance?.[0]?.sourceKind ?? chat.provider ?? "unknown";
   }
 
+  _searchableEventText(ev) {
+    const parts = [];
+    const baseText = typeof ev?.text === "string" ? ev.text.trim() : "";
+    if (baseText) parts.push(baseText);
+    if (Array.isArray(ev?.toolCalls)) {
+      for (const tc of ev.toolCalls) {
+        if (!tc || typeof tc !== "object") continue;
+        if (typeof tc.name === "string" && tc.name.trim() && !baseText.includes(tc.name.trim())) {
+          parts.push(tc.name.trim());
+        }
+        if (typeof tc.argumentsPreview === "string" && tc.argumentsPreview.trim() && !baseText.includes(tc.argumentsPreview.trim())) {
+          parts.push(tc.argumentsPreview.trim());
+        }
+        if (typeof tc.outputPreview === "string" && tc.outputPreview.trim() && !baseText.includes(tc.outputPreview.trim())) {
+          parts.push(tc.outputPreview.trim());
+        }
+      }
+    }
+    return parts.join("\n").trim();
+  }
+
   async _indexEventRow(chat, ev) {
     await this.ready;
+    const indexedText = this._searchableEventText(ev);
+    if (!indexedText) return;
     const sourceKind = this._eventSourceKind(chat, ev);
     const row = {
       eventId: ev.eventId,
@@ -1238,7 +1266,7 @@ export class CodingStore {
       archived: chat.archivedAt ? "1" : "0",
       ts: ev.ts ?? nowIso(),
       role: ev.role ?? "user",
-      text: ev.text ?? ""
+      text: indexedText
     };
     if (this.fallback || !this.db) {
       appendJsonLine(this.fallbackIndexPath, row, 0o600);
@@ -1260,7 +1288,7 @@ export class CodingStore {
         for (const chat of this.chatsCache.values()) {
           const events = this.readAllEvents(chat.chatId);
           for (const ev of events) {
-            if (!ev.text || !ev.text.trim()) continue;
+            if (!this._searchableEventText(ev)) continue;
             await this._indexEventRow(chat, ev);
             count += 1;
           }
@@ -1277,7 +1305,7 @@ export class CodingStore {
     for (const chat of this.chatsCache.values()) {
       const events = this.readAllEvents(chat.chatId);
       for (const ev of events) {
-        if (!ev.text || !ev.text.trim()) continue;
+        if (!this._searchableEventText(ev)) continue;
         await this._indexEventRow(chat, ev);
         count += 1;
       }

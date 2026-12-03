@@ -1677,3 +1677,101 @@ test("PR #426 round-16 regressions: Codex tool outputs preserved, Claude uses la
   await runImport({ store: reopened, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
   assert.equal(reopened.listChats({ includeArchived: true }).length, 1, "re-import after provenance recovery must not create a duplicate chat");
 });
+
+test("PR #426 round-17 regressions: tool arguments/results are searchable, Codex preserves tool callIds, and CLI export honors .env OPENAGI_DATA_DIR", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r17-"));
+  const dataDir = path.join(tmp, "data");
+  const store = new CodingStore({ dataDir });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Claude tool_use arguments & tool_result outputs are indexed & searchable across append + rebuild!
+  const claudeHome = path.join(tmp, "claude-r17");
+  const workDir = path.join(tmp, "work-r17");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(path.join(claudeHome, "projects", "p-r17"), { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeHome, "projects", "p-r17", "claude-search-17.jsonl"),
+    [
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-s17-1",
+        cwd: workDir,
+        timestamp: "2026-12-03T22:00:00.000Z",
+        message: {
+          content: [{ type: "tool_use", id: "tu_s17", name: "Bash", input: { command: "pytest unique_arg_token_r17" } }]
+        }
+      }),
+      JSON.stringify({
+        type: "user",
+        uuid: "u-s17-2",
+        cwd: workDir,
+        timestamp: "2026-12-03T22:00:01.000Z",
+        message: {
+          content: [{ type: "tool_result", tool_use_id: "tu_s17", content: "DIAG_UNIQUE_RESULT_R17 failed on line 42" }]
+        }
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
+  const hitsArg = await store.search("unique_arg_token_r17");
+  assert.ok(hitsArg.length >= 1, "tool argumentsPreview must be searchable");
+  const hitsOut = await store.search("DIAG_UNIQUE_RESULT_R17");
+  assert.ok(hitsOut.length >= 1, "tool outputPreview must be searchable");
+  await store.rebuildIndexFromEvents();
+  const hitsAfterRebuild = await store.search("DIAG_UNIQUE_RESULT_R17");
+  assert.ok(hitsAfterRebuild.length >= 1, "tool outputPreview must remain searchable after rebuildIndexFromEvents");
+
+  // 2. Codex preserves callId on both function_call & custom_tool_call matching out-of-order outputs!
+  const codexHome = path.join(tmp, "codex-r17");
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "03");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  const codexSid = "019b0000-0000-7000-8000-000000000017";
+  fs.writeFileSync(
+    path.join(rolloutDir, `rollout-2026-12-03T22-05-00-${codexSid}.jsonl`),
+    [
+      JSON.stringify({ type: "session_meta", timestamp: "2026-12-03T22:05:00.000Z", payload: { id: codexSid, cwd: workDir } }),
+      JSON.stringify({ type: "response_item", timestamp: "2026-12-03T22:05:01.000Z", payload: { type: "function_call", call_id: "call_first_17", name: "exec_command", arguments: "{\"cmd\":\"echo first\"}" } }),
+      JSON.stringify({ type: "response_item", timestamp: "2026-12-03T22:05:02.000Z", payload: { type: "custom_tool_call", call_id: "call_second_17", name: "apply_patch", input: "*** Begin Patch" } }),
+      JSON.stringify({ type: "response_item", timestamp: "2026-12-03T22:05:03.000Z", payload: { type: "custom_tool_call_output", call_id: "call_second_17", output: "patch applied" } }),
+      JSON.stringify({ type: "response_item", timestamp: "2026-12-03T22:05:04.000Z", payload: { type: "function_call_output", call_id: "call_first_17", output: "first" } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  const codexChatId = store.resolveProvenance("codex", "local", codexSid);
+  const codexEvents = store.readAllEvents(codexChatId);
+  const callIds = codexEvents.filter((e) => e.type === "tool_call").map((e) => e.toolCalls?.[0]?.callId);
+  assert.deepEqual(callIds, ["call_first_17", "call_second_17"], "Codex tool_call events must preserve callId");
+  const resultIds = codexEvents.filter((e) => e.type === "tool_result").map((e) => e.toolCalls?.[0]?.callId);
+  assert.deepEqual(resultIds, ["call_second_17", "call_first_17"], "Codex tool_result events must match callId");
+
+  // 3. `openagi coding export` honors OPENAGI_DATA_DIR from cwd `.env` when not exported in shell env!
+  const cliCwd = path.join(tmp, "cli-cwd-r17");
+  const cliDataDir = path.join(tmp, "env-configured-data-r17");
+  const cliExportDir = path.join(tmp, "cli-export-out-r17");
+  const fakeHome = path.join(tmp, "empty-home-r17");
+  fs.mkdirSync(cliCwd, { recursive: true });
+  fs.mkdirSync(fakeHome, { recursive: true });
+  const envStore = new CodingStore({ dataDir: cliDataDir });
+  await envStore.ready;
+  const p = envStore.upsertProject({ name: "EnvExportProj", rootPath: workDir, hostNodeId: "local" });
+  envStore.createChat({ projectId: p.projectId, hostNodeId: "local", title: "DotEnv Export Chat", executionState: "history_only" });
+  await envStore.close();
+
+  fs.writeFileSync(path.join(cliCwd, ".env"), `OPENAGI_DATA_DIR=${cliDataDir}\n`, "utf8");
+  const cleanEnv = { ...process.env, HOME: fakeHome };
+  delete cleanEnv.OPENAGI_DATA_DIR;
+  const binPath = path.resolve(process.cwd(), "bin/openagi.js");
+  const stdout = execFileSync(process.execPath, [binPath, "coding", "export", cliExportDir], {
+    cwd: cliCwd,
+    env: cleanEnv,
+    encoding: "utf8"
+  });
+  assert.match(stdout, /Exported 1 coding chat\(s\)/, `CLI export must read .env OPENAGI_DATA_DIR, got: ${stdout}`);
+});

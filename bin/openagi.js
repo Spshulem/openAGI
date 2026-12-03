@@ -624,9 +624,11 @@ async function cmdCoding(positional, flags) {
       console.error(c(RED, "usage: openagi coding export <outDir> [--no-archived]"));
       return 1;
     }
+    const { loadBootEnv } = await import("../src/boot.js");
+    const dataDir = loadBootEnv();
     const { CodingStore } = await import("../src/coding/store.js");
     const { exportCodingBundle } = await import("../src/coding/export.js");
-    const store = new CodingStore();
+    const store = new CodingStore({ dataDir });
     try {
       const res = exportCodingBundle({
         store,

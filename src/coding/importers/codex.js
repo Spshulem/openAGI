@@ -312,6 +312,7 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
           ts
         });
       } else if (payload?.type === "function_call" || payload?.type === "custom_tool_call") {
+        const callId = payload.call_id ?? payload.id ?? null;
         const name = String(payload.name ?? "tool");
         const rawPayload = payload.type === "custom_tool_call"
           ? (payload.input !== undefined ? payload.input : payload.arguments)
@@ -327,7 +328,11 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
           type: "tool_call",
           role: "assistant",
           text: `Tool: ${name}`,
-          toolCalls: [{ name, argumentsPreview: red.text.slice(0, 2000) }],
+          toolCalls: [{
+            ...(callId ? { callId: String(callId) } : {}),
+            name,
+            argumentsPreview: red.text.slice(0, 2000)
+          }],
           executedBy: "linked:codex-cli",
           sourceEventKey: `codex:${sessionId}:${curOffset}:${lineHash}`,
           ts
