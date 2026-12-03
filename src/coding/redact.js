@@ -253,7 +253,15 @@ export class StreamingSecretRedactor {
     }
 
     // 2. Inspect trailing window for in-progress Authorization/Bearer headers or env assignments.
-    const winStart = Math.max(0, redactedText.length - this.holdbackChars);
+    // Anchor the window before the trailing token's leading whitespace so arbitrarily long
+    // credential values never age their identifying prefix out of the lookback window.
+    const lastWs = Math.max(
+      redactedText.lastIndexOf(" "),
+      redactedText.lastIndexOf("\n"),
+      redactedText.lastIndexOf("\r"),
+      redactedText.lastIndexOf("\t")
+    );
+    const winStart = Math.max(0, (lastWs >= 0 ? lastWs : 0) - this.holdbackChars);
     const tail = redactedText.slice(winStart);
     const authMatch = /(?:authorization:\s*(?:bearer\s*)?|bearer\s+)[A-Za-z0-9._~+/=-]*$/i.exec(tail);
     if (authMatch) {
@@ -265,12 +273,6 @@ export class StreamingSecretRedactor {
     }
 
     // 3. Check the trailing non-whitespace token for any partial or in-progress secret prefix.
-    const lastWs = Math.max(
-      redactedText.lastIndexOf(" "),
-      redactedText.lastIndexOf("\n"),
-      redactedText.lastIndexOf("\r"),
-      redactedText.lastIndexOf("\t")
-    );
     const tokStart = lastWs + 1;
     if (tokStart < redactedText.length) {
       const tokLower = redactedText.slice(tokStart).toLowerCase();

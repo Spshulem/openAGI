@@ -224,6 +224,8 @@ export class CodingWriteRouter {
         err.code = "turn_cancelled";
         throw err;
       }
+      if (leaseLostError) throw leaseLostError;
+      this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
 
       const deltaRedactor = new StreamingSecretRedactor();
       let lastDeltaShape = "string";

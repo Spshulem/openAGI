@@ -2429,3 +2429,100 @@ test("PR #428 round-16 regressions: retired-binding approval rejection, post-app
   assert.match(serialized, /Intro line\./);
   assert.match(serialized, /\[REDACTED:/);
 });
+
+test("PR #428 round-17 regressions: long Bearer tail held past holdbackChars, WriteRouter validates fencing before runner dispatch, and failover cleans up successor on appendEvent failure", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r17-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Long Bearer token exceeding holdbackChars (>140 chars) + trailing suffix chunk is completely redacted!
+  const longRed = new StreamingSecretRedactor({ holdbackChars: 128 });
+  const tailPart = "B".repeat(40);
+  const d1 = longRed.push(`Header: Authorization: Bearer ${"A".repeat(140)}`);
+  const d2 = longRed.push(`${tailPart} done.`);
+  const fl = longRed.flush();
+  const combined = d1 + d2 + fl.delta;
+  assert.ok(!combined.includes("AAAA"), "long Bearer token prefix must not leak");
+  assert.ok(!combined.includes(tailPart), "long Bearer token tail past holdbackChars must not leak");
+  assert.match(combined, /done\./);
+
+  const proj = store.upsertProject({ name: "Round17", rootPath: tmp, hostNodeId: "local" });
+  const wks = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: wks.workspaceId,
+    hostNodeId: "local",
+    title: "Round 17 Chat",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_17", mode: "linked_live" },
+    provider: "codex"
+  });
+
+  // 2. Lease lost during store.appendEvent() in WriteRouter refuses runner.sendTurn() before any side effects!
+  let fakeNow = Date.now();
+  const clockLeases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r17"), defaultTtlMs: 1000, now: () => fakeNow });
+  let runnerInvocations = 0;
+  const origAppend = store.appendEvent.bind(store);
+  let seizedOnce = false;
+  store.appendEvent = async (...args) => {
+    const res = await origAppend(...args);
+    if (!seizedOnce && args[1]?.role === "user") {
+      seizedOnce = true;
+      fakeNow += 2500;
+      clockLeases.acquire({ chatId: chat.chatId, holderKind: "competing", requestId: "req_comp_17" });
+    }
+    return res;
+  };
+  try {
+    const router = new CodingWriteRouter({
+      store,
+      leaseManager: clockLeases,
+      runners: {
+        paseo: {
+          sendTurn: async () => {
+            runnerInvocations += 1;
+            return { replyText: "should never run" };
+          }
+        }
+      }
+    });
+    await assert.rejects(
+      () => router.sendTurn({ chatId: chat.chatId, requestId: "req_stale_17", text: "Do not dispatch" }),
+      (e) => e.name === "LeaseConflictError" || e.status === 409
+    );
+    assert.equal(runnerInvocations, 0, "runner.sendTurn must NOT be invoked when lease expired during appendEvent");
+  } finally {
+    store.appendEvent = origAppend;
+  }
+
+  // 3. Failover cleans up provisioned successor when store.appendEvent() throws ENOSPC!
+  const cleanLeases = new WriterLeaseManager({ dir: path.join(tmp, "leases-fo17") });
+  let cleanedOnEnospc = null;
+  store.appendEvent = async () => {
+    const err = new Error("ENOSPC: no space left on device");
+    err.code = "ENOSPC";
+    throw err;
+  };
+  try {
+    await assert.rejects(
+      () => failoverCodingChat({
+        store,
+        leaseManager: cleanLeases,
+        chatId: chat.chatId,
+        targetRunner: "paseo",
+        targetProvider: "claude",
+        parkOldWriter: async () => {},
+        createSuccessor: async () => ({ externalRef: "local.succ_enospc", mode: "linked_live" }),
+        cleanupSuccessor: async ({ successorBinding }) => { cleanedOnEnospc = successorBinding.externalRef; }
+      }),
+      /ENOSPC/
+    );
+  } finally {
+    store.appendEvent = origAppend;
+  }
+  assert.equal(cleanedOnEnospc, "local.succ_enospc", "failover must clean up provisioned successor when handoff appendEvent fails");
+});

@@ -147,23 +147,22 @@ export async function failoverCodingChat({
       throw authErr;
     }
 
-    // 4. Write canonical failover_handoff divider on the SAME chatId.
+    // 4 & 5. Write canonical failover_handoff divider and recheck fencing authority
+    // immediately before the synchronous binding switch. Clean up the provisioned
+    // successor on EITHER handoff persistence failure or lease loss.
     const fromLabel = oldBinding?.runner ? `${oldBinding.runner}/${chat.provider ?? "unknown"}` : (chat.provider ?? "unknown");
     const toLabel = `${targetRunner}/${targetProvider}${targetModel ? ` (${targetModel})` : ""}`;
-    await store.appendEvent(chatId, {
-      type: "failover_handoff",
-      role: "system",
-      text: `Failover from ${fromLabel} to ${toLabel} (${reason}).`,
-      executedBy: "openagi:failover",
-      sourceEventKey: `openagi:${chatId}:${requestId}:failover`,
-      ts: nowIso()
-    }, { dedupe: true });
-
-    // 5. Recheck fencing authority immediately before the synchronous binding switch
-    //    so a lease lost while awaiting store.appendEvent() can never overwrite a newer writer.
     try {
+      await store.appendEvent(chatId, {
+        type: "failover_handoff",
+        role: "system",
+        text: `Failover from ${fromLabel} to ${toLabel} (${reason}).`,
+        executedBy: "openagi:failover",
+        sourceEventKey: `openagi:${chatId}:${requestId}:failover`,
+        ts: nowIso()
+      }, { dedupe: true });
       assertStillAuthorized();
-    } catch (authErr) {
+    } catch (preCommitErr) {
       const orphanBinding = { mode: successorMode, runner: targetRunner, hostNodeId, externalRef: successorRef };
       try {
         if (typeof cleanupSuccessor === "function") {
@@ -172,7 +171,7 @@ export async function failoverCodingChat({
           await parkOldWriter({ chat, oldBinding: orphanBinding });
         }
       } catch { /* best-effort orphan cleanup */ }
-      throw authErr;
+      throw preCommitErr;
     }
 
     // 6. Atomically switch executionBinding while preserving chatId & full provenance,
