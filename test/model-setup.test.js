@@ -212,3 +212,15 @@ test("candidate verification preserves the working model, credentials and dashbo
   assert.equal(process.env.OPENAGI_AUTH_TOKEN, "owner");
   assert.equal(runtime.agentHost.store.listSessions().length, 0);
 });
+
+test("a subscription-only CLI provider stays selected so the dashboard login can be saved without another model", () => {
+  for (const [provider, signIn, label] of [["claude-cli", "claude auth login", "Claude Code"], ["codex-cli", "codex login", "Codex"]]) {
+    const html = renderWizard({ proposedToken: "t".repeat(64), existingEnv: { OPENAGI_PROVIDER: provider } });
+    assert.match(html, new RegExp(`value="${provider}" checked`), `${provider} must be preselected`);
+    assert.doesNotMatch(html, /value="anthropic" checked/, "must not fall back to Anthropic");
+    assert.match(html, new RegExp(`data-selected="${provider}"`));
+    assert.match(html, new RegExp(`<fieldset data-provider="${provider}" disabled hidden>[^]*?<code>${signIn}</code>`));
+    assert.match(html, new RegExp(`'${provider}':'${label}'`), "connect step names the CLI provider");
+    assert.doesNotMatch(html.match(new RegExp(`<fieldset data-provider="${provider}"[^]*?</fieldset>`))[0], /type="password"|API key</, "no key field for a CLI sign-in");
+  }
+});
