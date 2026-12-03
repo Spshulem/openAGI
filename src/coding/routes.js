@@ -439,6 +439,9 @@ export function createCodingRoute({
       ) {
         return fail(err.status ?? 409, err.code ?? "conflict", { detail: err.message });
       }
+      if (Number.isInteger(err?.status) && err.status >= 400 && err.status < 600) {
+        return fail(err.status, err.code ?? "bad_request", { detail: err.message });
+      }
       return fail(500, String(err?.message ?? err ?? "Coding API error").slice(0, 240));
     }
   };

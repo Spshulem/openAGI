@@ -33,28 +33,61 @@ export function buildPaseoPermissionResponse(perm, { decision, answer } = {}) {
     if (/^(?:deny|denied|reject|cancel|no)$/i.test(cleanDecision) && !cleanAnswer) {
       return { behavior: "deny" };
     }
+    const questions = Array.isArray(perm?.input?.questions)
+      ? perm.input.questions
+      : (Array.isArray(perm?.questions) ? perm.questions : []);
     let answers = {};
     if (cleanAnswer && typeof cleanAnswer === "object" && !Array.isArray(cleanAnswer)) {
-      answers = cleanAnswer;
+      if (questions.length > 0) {
+        for (let idx = 0; idx < questions.length; idx += 1) {
+          const key = String(questions[idx]?.header || `Question ${idx + 1}`);
+          const val = cleanAnswer[key];
+          if (typeof val !== "string" || !val.trim()) {
+            const err = new Error(
+              `This prompt has ${questions.length} questions; provide an explicit answer for every question (missing "${key}").`
+            );
+            err.code = "incomplete_question_answers";
+            err.status = 400;
+            throw err;
+          }
+          answers[key] = val.trim();
+        }
+      } else {
+        answers = cleanAnswer;
+      }
     } else {
       const answerText = String(cleanAnswer ?? cleanDecision ?? "").trim();
-      const questions = Array.isArray(perm?.input?.questions)
-        ? perm.input.questions
-        : (Array.isArray(perm?.questions) ? perm.questions : []);
       if (questions.length === 1) {
+        if (!answerText) {
+          const err = new Error("An answer is required for this question.");
+          err.code = "incomplete_question_answers";
+          err.status = 400;
+          throw err;
+        }
         const key = String(questions[0]?.header || "Question 1");
         answers[key] = answerText;
       } else if (questions.length > 1) {
         const lines = answerText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         const byNum = new Map();
         for (const l of lines) {
-          const m = /^(\d+)\s*[:.)-]\s*(.+)$/.exec(l);
+          const m = /^(?:Q(?:uestion)?\s*)?(\d+)\s*[.):-]\s*(.+)$/i.exec(l);
           if (m) byNum.set(Number(m[1]), m[2].trim());
         }
-        questions.forEach((q, idx) => {
+        const useLinePosition = byNum.size === 0 && lines.length === questions.length;
+        for (let idx = 0; idx < questions.length; idx += 1) {
+          const q = questions[idx];
           const key = String(q?.header || `Question ${idx + 1}`);
-          answers[key] = byNum.get(idx + 1) ?? lines[idx] ?? answerText;
-        });
+          const specific = byNum.get(idx + 1) ?? (useLinePosition ? lines[idx] : null);
+          if (!specific) {
+            const err = new Error(
+              `This prompt has ${questions.length} questions; reply with numbered answers (1: ..., 2: ...) so every question is answered.`
+            );
+            err.code = "incomplete_question_answers";
+            err.status = 400;
+            throw err;
+          }
+          answers[key] = specific;
+        }
       } else {
         answers.answer = answerText;
       }

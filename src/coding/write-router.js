@@ -93,13 +93,13 @@ export class CodingWriteRouter {
       if (codexAppOwned(shape) || codexExecBarred(shape)) {
         throw new WriteRouteRefusedError("writer_locked", "Codex CLI ownership is unverified or app-owned.", { status: 409 });
       }
-      if (workspace?.cwd && !this.isDirectory(workspace.cwd)) {
+      if (workspace?.cwd && !(await this.isDirectory(workspace.cwd, hostNodeId))) {
         throw new WriteRouteRefusedError("cwd_missing", "Workspace directory no longer exists on host.", { status: 409 });
       }
     }
 
     if (runnerKey === "claude") {
-      if (chat.metadata?.conductorHosted === true) {
+      if (chat.metadata?.conductorHosted === true || chat.metadata?.entrypoint === "sdk-ts") {
         throw new WriteRouteRefusedError("writer_locked", "Conductor-hosted Claude session cannot be resumed directly.", { status: 409 });
       }
       const peers = await this.readClaudeLivePeers(hostNodeId);

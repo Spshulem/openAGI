@@ -1841,3 +1841,201 @@ test("PR #428 round-12 regressions: idle sendNow skips optional interruptTurn, a
   assert.equal(resB.error, "approval_handler_unavailable");
   assert.equal(apr2.get(raised.approvalId).status, "pending");
 });
+
+test("PR #428 round-13 regressions: redacted queue receipts/events, auto-resume waiting_for_host when host returns, strict multi-question Paseo validation, and remote Codex cwd check on owning host", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r13-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "Round13", rootPath: tmp, hostNodeId: "local" });
+  const wks = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: wks.workspaceId,
+    hostNodeId: "node_r13_mac",
+    title: "Round 13 Chat",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "node_r13_mac", externalRef: "node_r13_mac.ag_13", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "node_r13_mac", externalId: "node_r13_mac.ag_13", role: "primary_writer" }],
+    provider: "codex"
+  });
+
+  // 1 & 2. Queue receipts & events redact secrets while runner receives original text,
+  // and waiting_for_host automatically resumes once the host returns online without a second submission!
+  const secretKey = "sk-abcdefghijklmnopqrstuvwx";
+  const emittedEvents = [];
+  const receivedByRunner = [];
+  let hostOnline = false;
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases") });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    isHostOnline: () => hostOnline,
+    runners: {
+      paseo: {
+        sendTurn: async ({ text }) => {
+          receivedByRunner.push(text);
+          return { replyText: "ok" };
+        }
+      }
+    }
+  });
+  const q = new CodingChatQueue({
+    dir: path.join(tmp, "queue-r13"),
+    writeRouter: router,
+    hostRetryMs: 40,
+    onChange: (ev) => emittedEvents.push(ev)
+  });
+  t.after(() => q.close());
+
+  const enq = q.enqueue(chat.chatId, { requestId: "req_r13_sec", text: `Use key ${secretKey} now` });
+  assert.ok(!enq.receipt.text.includes(secretKey), "enqueue receipt must redact secret");
+  assert.match(enq.receipt.text, /\[REDACTED:/);
+  assert.ok(!JSON.stringify(emittedEvents).includes(secretKey), "coding-queue event payload must redact secret");
+
+  await q.drain(chat.chatId);
+  assert.equal(q.list(chat.chatId)[0].status, "waiting_for_host");
+  assert.equal(receivedByRunner.length, 0);
+
+  // Flip host back online WITHOUT calling drain() or enqueue() again -> bounded retry wakes and dispatches!
+  hostOnline = true;
+  for (let i = 0; i < 30 && receivedByRunner.length === 0; i += 1) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(receivedByRunner.length, 1, "waiting_for_host turn must automatically resume once host comes back online");
+  assert.equal(receivedByRunner[0], `Use key ${secretKey} now`, "runner must receive unredacted prompt privately");
+  assert.equal(q.list(chat.chatId)[0].status, "completed");
+
+  // 3. Incomplete numbered answers for multi-question Paseo permission reject and keep card pending without RPC
+  const aprStore = new CodingApprovalStore({ dir: path.join(tmp, "aprs-r13") });
+  let rpcCalls = 0;
+  const bridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "node_r13_mac",
+    serverId: "node_r13_mac",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        respondToPermissionAndWait: async () => { rpcCalls += 1; }
+      }
+    })
+  });
+  await bridge.connect();
+  t.after(() => bridge.close());
+
+  const multiCard = await bridge.handleStreamFrame({
+    type: "permission_request",
+    agentId: "ag_13",
+    permission: {
+      id: "perm_multi_13",
+      kind: "question",
+      title: "Deploy config",
+      input: {
+        questions: [
+          { header: "Environment", question: "Which env?" },
+          { header: "Region", question: "Which region?" }
+        ]
+      }
+    }
+  });
+  await assert.rejects(
+    () => aprStore.resolve(multiCard.approvalId, { decision: "approve", answer: "1: Staging", decidedBy: "owner" }),
+    (err) => err.code === "incomplete_question_answers" && err.status === 400
+  );
+  assert.equal(rpcCalls, 0, "incomplete numbered response must NEVER call Paseo permission RPC");
+  assert.equal(aprStore.get(multiCard.approvalId).status, "pending", "card must remain pending after incomplete response");
+
+  // Providing answers for ALL questions now succeeds and calls RPC once!
+  const okRes = await aprStore.resolve(multiCard.approvalId, {
+    decision: "approve",
+    answer: "1: Staging\n2: us-west-2",
+    decidedBy: "owner"
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(rpcCalls, 1);
+  assert.equal(aprStore.get(multiCard.approvalId).status, "approved");
+
+  // 4. Production createHostedInterface() validates remote Codex workspace cwd on the owning host, NOT on the hub!
+  const remoteOnlyCwd = "/nonexistent-on-hub/remote-mac-repo-r13";
+  const hostedDir = path.join(tmp, "hosted-r13");
+  const seed = new CodingStore({ dataDir: hostedDir });
+  await seed.ready;
+  const rProj = seed.upsertProject({ name: "RemoteCodex", rootPath: remoteOnlyCwd, hostNodeId: "node-remote-codex" });
+  const rWks = seed.upsertWorkspace({ projectId: rProj.projectId, hostNodeId: "node-remote-codex", cwd: remoteOnlyCwd });
+  const rChat = seed.createChat({
+    projectId: rProj.projectId,
+    workspaceId: rWks.workspaceId,
+    hostNodeId: "node-remote-codex",
+    title: "Remote Codex CWD Check",
+    executionState: "verified_resumable",
+    executionBinding: { runner: "codex", hostNodeId: "node-remote-codex", externalRef: "thr_rem_13", mode: "verified_resumable" },
+    provider: "codex",
+    metadata: { source: "cli" }
+  });
+  await seed.close();
+
+  const checkedCwds = [];
+  let remoteDirExists = true;
+  const fakeBroker = {
+    lastSeen(id) { return id === "node-remote-codex" ? { online: true } : null; },
+    list() { return []; },
+    close() {},
+    async dispatch(_id, _cap, op, payload) {
+      if (op === "check_writer_locks") {
+        if (payload?.cwd) checkedCwds.push(payload.cwd);
+        return { codexLocks: [], claudePeers: {}, cwdExists: remoteDirExists };
+      }
+      return {};
+    }
+  };
+  let codexTurns = 0;
+  const rt = createDurableRuntime({ dataDir: hostedDir, registerDefaults: false, integrations: false, skills: false, autoConnectMcp: false });
+  const app = createHostedInterface(rt, {
+    host: "127.0.0.1",
+    port: 0,
+    tickerMs: 0,
+    dataDir: hostedDir,
+    authToken: "tok-r13",
+    nodeControlBroker: fakeBroker,
+    nodeControlEnabled: false,
+    codingRunners: {
+      codex: {
+        sendTurn: async () => { codexTurns += 1; return { replyText: "remote codex ok" }; }
+      }
+    }
+  });
+  t.after(async () => { await app.close?.(); });
+  const srv = await app.listen();
+  const baseUrl = srv.url ?? `http://127.0.0.1:${srv.port}`;
+
+  // Even though remoteOnlyCwd does NOT exist on the hub, remote host says cwdExists: true -> succeeds!
+  const okTurn = await fetch(`${baseUrl}/coding/api/chats/${rChat.chatId}/reply`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer tok-r13" },
+    body: JSON.stringify({ requestId: "req_rcwd_1", text: "Run on remote", wait: true })
+  });
+  assert.equal(okTurn.status, 200);
+  const okJson = await okTurn.json();
+  assert.equal(okJson.receipt.status, "completed");
+  assert.equal(codexTurns, 1);
+  assert.ok(checkedCwds.includes(remoteOnlyCwd), "hosted router must check remote cwd on owning host");
+
+  // When owning host reports cwdExists: false -> refused with cwd_missing!
+  remoteDirExists = false;
+  const badTurn = await fetch(`${baseUrl}/coding/api/chats/${rChat.chatId}/reply`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer tok-r13" },
+    body: JSON.stringify({ requestId: "req_rcwd_2", text: "Missing remote cwd", wait: true })
+  });
+  assert.equal(badTurn.status, 200);
+  const badJson = await badTurn.json();
+  assert.equal(codexTurns, 1, "missing remote cwd must refuse runner dispatch");
+  assert.match(String(badJson.receipt.error ?? ""), /Workspace directory no longer exists/i);
+});

@@ -8,10 +8,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { ensureDir, readJsonFile, safeFilename, writeJsonAtomic } from "../file-utils.js";
 import { LeaseConflictError } from "./leases.js";
+import { redactCodingText } from "./redact.js";
 import { WriteRouteRefusedError } from "./write-router.js";
 
 export const CODING_QUEUE_LIMIT = 50;
 export const CODING_EDIT_HOLD_MS = 90_000;
+export const CODING_HOST_RETRY_MS = 5_000;
 
 export class CodingQueueError extends Error {
   constructor(code, status, message, extra = {}) {
@@ -33,6 +35,7 @@ export class CodingChatQueue {
     writeRouter,
     now = () => Date.now(),
     holdMs = CODING_EDIT_HOLD_MS,
+    hostRetryMs = CODING_HOST_RETRY_MS,
     onChange = () => {}
   } = {}) {
     if (!dir) throw new Error("CodingChatQueue requires a persistent dir.");
@@ -42,6 +45,7 @@ export class CodingChatQueue {
     this.writeRouter = writeRouter;
     this.now = now;
     this.holdMs = holdMs;
+    this.hostRetryMs = Math.max(25, Number(hostRetryMs) || CODING_HOST_RETRY_MS);
     this.onChange = onChange;
     this.queues = new Map();
     this.draining = new Map();
@@ -50,7 +54,53 @@ export class CodingChatQueue {
     this.interruptFailed = new Map();
     this.holdTimers = new Map();
     this.leaseRetryTimers = new Map();
+    this.hostRetryTimers = new Map();
     this._loadAll();
+  }
+
+  _clearHostRetryTimer(chatId) {
+    const existing = this.hostRetryTimers.get(chatId);
+    if (existing) {
+      clearTimeout(existing);
+      this.hostRetryTimers.delete(chatId);
+    }
+  }
+
+  _scheduleHostRetry(chatId, delayMs = this.hostRetryMs) {
+    this._clearHostRetryTimer(chatId);
+    const timer = setTimeout(() => {
+      this.hostRetryTimers.delete(chatId);
+      const items = this._items(chatId);
+      if (!items.some((i) => i.status === "waiting_for_host")) return;
+      if (typeof this.writeRouter?.isHostOnline === "function") {
+        const chat = this.writeRouter.store?.getChat?.(chatId);
+        const hostNodeId = chat?.executionBinding?.hostNodeId ?? chat?.hostNodeId ?? "local";
+        if (!this.writeRouter.isHostOnline(hostNodeId)) {
+          this._scheduleHostRetry(chatId, delayMs);
+          return;
+        }
+      }
+      this.drain(chatId).catch(() => {});
+    }, Math.max(25, Number(delayMs) || this.hostRetryMs));
+    timer.unref?.();
+    this.hostRetryTimers.set(chatId, timer);
+  }
+
+  notifyHostOnline(hostNodeId) {
+    const cleanHost = String(hostNodeId ?? "").trim();
+    if (!cleanHost) return [];
+    const triggered = [];
+    for (const [chatId, items] of this.queues.entries()) {
+      if (!items.some((i) => i.status === "waiting_for_host")) continue;
+      const chat = this.writeRouter.store?.getChat?.(chatId);
+      const chatHost = chat?.executionBinding?.hostNodeId ?? chat?.hostNodeId ?? "local";
+      if (chatHost === cleanHost) {
+        this._clearHostRetryTimer(chatId);
+        this.drain(chatId).catch(() => {});
+        triggered.push(chatId);
+      }
+    }
+    return triggered;
   }
 
   _clearLeaseRetryTimer(chatId) {
@@ -104,6 +154,8 @@ export class CodingChatQueue {
     this.holdTimers.clear();
     for (const timer of this.leaseRetryTimers.values()) clearTimeout(timer);
     this.leaseRetryTimers.clear();
+    for (const timer of this.hostRetryTimers.values()) clearTimeout(timer);
+    this.hostRetryTimers.clear();
   }
 
   _filePath(chatId) {
@@ -144,6 +196,14 @@ export class CodingChatQueue {
     }, 0o600);
   }
 
+  _publicItem(item, queuePosition = undefined) {
+    const safeText = redactCodingText(String(item.text ?? "")).text;
+    const safeError = item.error == null ? null : redactCodingText(String(item.error)).text;
+    const projected = { ...item, text: safeText, error: safeError };
+    if (queuePosition !== undefined) projected.queuePosition = queuePosition;
+    return projected;
+  }
+
   _emit(chatId) {
     this.onChange({ chatId, items: this.list(chatId) });
   }
@@ -173,6 +233,8 @@ export class CodingChatQueue {
           changed = true;
         } else if (item.status === "editing" && item.heldUntil) {
           this._scheduleHoldWakeup(chatId, item.heldUntil);
+        } else if (item.status === "waiting_for_host") {
+          this._scheduleHostRetry(chatId);
         }
       }
       if (changed) {
@@ -191,7 +253,7 @@ export class CodingChatQueue {
     let pos = 0;
     return items.map((item) => {
       const queuedPos = ["queued", "editing", "waiting_for_host"].includes(item.status) ? (pos += 1) : null;
-      return { ...item, queuePosition: queuedPos };
+      return this._publicItem(item, queuedPos);
     });
   }
 
@@ -266,7 +328,7 @@ export class CodingChatQueue {
     this._save(chatId);
     this._emit(chatId);
     this._scheduleHoldWakeup(chatId, item.heldUntil);
-    return { ...item };
+    return this._publicItem(item);
   }
 
   edit(chatId, requestId, { text, expectedRevision } = {}) {
@@ -295,7 +357,7 @@ export class CodingChatQueue {
     item.updatedAt = new Date(this.now()).toISOString();
     this._save(chatId);
     this._emit(chatId);
-    return { ...item };
+    return this._publicItem(item);
   }
 
   remove(chatId, requestId, { expectedRevision = null } = {}) {
@@ -315,7 +377,7 @@ export class CodingChatQueue {
     this._clearHoldTimer(chatId);
     this._save(chatId);
     this._emit(chatId);
-    return { ...item };
+    return this._publicItem(item);
   }
 
   async sendNow(chatId, requestId) {
@@ -350,7 +412,7 @@ export class CodingChatQueue {
       || this.interruptFailed.has(chatId)
       || items.some((i) => i.status === "dispatching");
     if (!needsInterrupt) {
-      return { ...item };
+      return this._publicItem(item);
     }
 
     // If interruption fails, keep replacement turns blocked instead of dispatching concurrently.
@@ -381,7 +443,7 @@ export class CodingChatQueue {
         this.interrupting.delete(chatId);
       }
     }
-    return { ...item };
+    return this._publicItem(item);
   }
 
   drain(chatId) {
@@ -420,6 +482,7 @@ export class CodingChatQueue {
           const next = items.find((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
           if (!next) {
             this._clearHoldTimer(chatId);
+            this._clearHostRetryTimer(chatId);
             break;
           }
           // An active edit hold blocks the queue head so old text never dispatches.
@@ -430,6 +493,7 @@ export class CodingChatQueue {
           }
           this._clearHoldTimer(chatId);
           this._clearLeaseRetryTimer(chatId);
+          this._clearHostRetryTimer(chatId);
 
           next.status = "dispatching";
           next.error = null;
@@ -465,6 +529,7 @@ export class CodingChatQueue {
               next.updatedAt = new Date(this.now()).toISOString();
               this._save(chatId);
               this._emit(chatId);
+              this._scheduleHostRetry(chatId);
               break;
             } else if (err?.code === "lease_held") {
               next.status = "queued";

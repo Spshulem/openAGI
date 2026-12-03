@@ -267,6 +267,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           }
           return true;
         }),
+        isDirectory: options.codingIsDirectory ?? (async (cwd, hostNodeId) => {
+          const isLocal = !hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId;
+          if (isLocal) {
+            try { return Boolean(cwd) && fs.statSync(cwd).isDirectory(); } catch { return false; }
+          }
+          const res = await nodeControlBroker.dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "check_writer_locks", { cwd });
+          return res?.cwdExists === true;
+        }),
         readCodexWriterLocks: options.codingReadCodexWriterLocks ?? (async (hostNodeId) => {
           const isLocal = !hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId;
           if (isLocal) {
@@ -2136,10 +2144,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 409, { error: "node must heartbeat before polling for control work" });
         }
         const timeoutMs = Math.max(1, Math.min(25_000, Number(body.timeoutMs) || 20_000));
-        const command = await nodeControlBroker.poll(body.nodeId, body.capabilities, {
+        const pollPromise = nodeControlBroker.poll(body.nodeId, body.capabilities, {
           timeoutMs,
           revocationsOnly: body.revocationsOnly === true
         });
+        codingChatQueue?.notifyHostOnline?.(body.nodeId);
+        const command = await pollPromise;
         return sendJson(res, 200, { command });
       }
       if (method === "POST" && pathname === "/nodes/control/result") {
