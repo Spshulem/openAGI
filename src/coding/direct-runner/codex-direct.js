@@ -208,6 +208,7 @@ export class CodexDirectDriver {
     };
 
     const unsubscribe = transport.onMessage(async (msg) => {
+      try {
       if (!msg || typeof msg !== "object") return;
 
       // JSON-RPC response to our outgoing request
@@ -310,6 +311,19 @@ export class CodexDirectDriver {
         const rawErr = msg.params?.error?.message ?? msg.params?.message ?? "codex_turn_failed";
         failAll(new Error(redactCodingText(String(rawErr)).text || "codex_turn_failed"));
       }
+      } catch (err) {
+        if (activeThreadId && activeTurnId) {
+          try {
+            transport.send({
+              jsonrpc: "2.0",
+              id: reqSeq++,
+              method: "turn/interrupt",
+              params: { threadId: activeThreadId, turnId: activeTurnId }
+            });
+          } catch {}
+        }
+        failAll(err instanceof Error ? err : new Error(String(err)));
+      }
     });
 
     const onAbort = () => {
@@ -376,7 +390,7 @@ export class CodexDirectDriver {
         cwd,
         input: [{ type: "text", text: String(text ?? "") }]
       });
-      activeTurnId = turn?.turnId ?? turn?.id ?? null;
+      activeTurnId = turn?.turn?.id ?? turn?.turnId ?? turn?.id ?? null;
       if (cancelled && activeThreadId && activeTurnId) {
         try {
           transport.send({

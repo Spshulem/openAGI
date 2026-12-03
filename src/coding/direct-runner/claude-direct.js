@@ -13,16 +13,36 @@ import readline from "node:readline";
 import { redactCodingText } from "../redact.js";
 import { StreamingSecretRedactor, buildSafeChildEnv } from "./codex-direct.js";
 
-function defaultSpawnClaudeTransport({ cwd, env, binary = "claude", sessionId = null, text = "", model = null }) {
-  const args = ["-p", String(text ?? ""), "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
+export function buildClaudeSpawnArgs({ sessionId = null, model = null } = {}) {
+  const args = [
+    "--output-format", "stream-json",
+    "--input-format", "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--permission-prompt-tool", "stdio"
+  ];
   if (sessionId) args.push("--resume", sessionId);
   if (model) args.push("--model", model);
+  return args;
+}
+
+function defaultSpawnClaudeTransport({ cwd, env, binary = "claude", sessionId = null, text = "", model = null }) {
+  const args = buildClaudeSpawnArgs({ sessionId, model });
 
   const child = spawn(binary, args, {
     cwd,
     env: buildSafeChildEnv(env),
     stdio: ["pipe", "pipe", "pipe"]
   });
+  if (child.stdin?.writable) {
+    const userEnvelope = {
+      type: "user",
+      message: { role: "user", content: String(text ?? "") },
+      parent_tool_use_id: null,
+      session_id: sessionId ?? ""
+    };
+    child.stdin.write(`${JSON.stringify(userEnvelope)}\n`);
+  }
   const rl = readline.createInterface({ input: child.stdout });
   const listeners = new Set();
   const errorListeners = new Set();
@@ -142,9 +162,48 @@ export class ClaudeDirectDriver {
     });
 
     const unsubMsg = transport.onMessage(async (msg) => {
+      try {
       if (!msg || typeof msg !== "object" || finished) return;
       if (msg.session_id) activeSessionId = msg.session_id;
       if (msg.sessionId) activeSessionId = msg.sessionId;
+
+      // Official Claude Agent SDK bidirectional control protocol:
+      // { type: "control_request", request_id, request: { subtype: "can_use_tool", tool_name, input } }
+      if (msg.type === "control_request" && msg.request?.subtype === "can_use_tool") {
+        const reqId = msg.request_id ?? msg.id ?? null;
+        const toolName = String(msg.request.tool_name ?? "tool");
+        const toolInput = msg.request.input && typeof msg.request.input === "object" ? msg.request.input : {};
+        let approved = false;
+        try {
+          if (typeof onApproval === "function") {
+            const res = await onApproval({
+              kind: "tool",
+              title: `Claude tool: ${toolName}`,
+              command: typeof toolInput.command === "string" ? toolInput.command : null,
+              filePath: typeof toolInput.file_path === "string"
+                ? toolInput.file_path
+                : (typeof toolInput.path === "string" ? toolInput.path : null),
+              diffPreview: null,
+              options: ["approve", "deny"]
+            });
+            const dec = res?.decision ?? "deny";
+            approved = dec === "approve" || dec === "allow" || dec === "accept";
+          }
+        } catch {
+          approved = false;
+        }
+        transport.send?.({
+          type: "control_response",
+          response: {
+            subtype: "success",
+            request_id: reqId,
+            response: approved
+              ? { behavior: "allow", updatedInput: toolInput }
+              : { behavior: "deny", message: "Denied by user in OpenAGI" }
+          }
+        });
+        return;
+      }
 
       if (msg.type === "can_use_tool" || msg.type === "permission_request") {
         let decision = "deny";
@@ -245,6 +304,12 @@ export class ClaudeDirectDriver {
       if (msg.type === "error") {
         finished = true;
         rejectTurn(new Error(redactCodingText(String(msg.message || "claude_turn_failed")).text));
+      }
+      } catch (err) {
+        if (finished) return;
+        finished = true;
+        try { transport.interrupt?.(); } catch {}
+        rejectTurn(err instanceof Error ? err : new Error(String(err)));
       }
     });
 

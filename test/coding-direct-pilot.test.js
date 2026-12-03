@@ -25,7 +25,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { CodingApprovalStore } from "../src/coding/approvals.js";
-import { ClaudeDirectDriver } from "../src/coding/direct-runner/claude-direct.js";
+import { ClaudeDirectDriver, buildClaudeSpawnArgs } from "../src/coding/direct-runner/claude-direct.js";
 import { CodexDirectDriver, buildSafeChildEnv } from "../src/coding/direct-runner/codex-direct.js";
 import {
   CODING_DIRECT_CAPABILITY_ID,
@@ -940,4 +940,172 @@ test("PR #429 round-2 regressions: cached coding-direct capability, /chats/start
   });
   const claudeRes2 = await arrayOnlyClaude.runTurn({ chatId: "chat_claude_arr", cwd: tmp, text: "hi" });
   assert.equal(claudeRes2.text, "Part A. Part B.");
+});
+
+test("PR #429 round-3 regressions: nested Codex turn.id interrupt, Claude bidirectional control_request/control_response, and throwing onDelta cleanup", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice4-r3-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Codex turn/start nested `{ turn: { id } }` populates activeTurnId so abort sends turn/interrupt
+  const sentMsgs = [];
+  const nestedCodex = new CodexDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      const emit = (m) => { for (const fn of listeners) fn(m); };
+      return {
+        send(msg) {
+          sentMsgs.push(msg);
+          if (msg.method === "initialize") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: {} }));
+          else if (msg.method === "thread/start") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "thr_nested_1" } } }));
+          else if (msg.method === "turn/start") {
+            queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "turn_nested_42" } } }));
+          } else if (msg.method === "turn/interrupt") {
+            queueMicrotask(() => emit({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thr_nested_1", turn: { status: "interrupted" } } }));
+          }
+        },
+        onMessage(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        close() {}
+      };
+    }
+  });
+  const abortCtrl = new AbortController();
+  const runP = nestedCodex.runTurn({ chatId: "chat_nested", cwd: tmp, text: "long job", signal: abortCtrl.signal });
+  for (let i = 0; i < 20 && !sentMsgs.some((m) => m.method === "turn/start"); i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  await new Promise((r) => setTimeout(r, 10));
+  abortCtrl.abort();
+  const nestedRes = await runP;
+  assert.equal(nestedRes.interrupted, true);
+  const interruptReq = sentMsgs.find((m) => m.method === "turn/interrupt");
+  assert.ok(interruptReq, "expected turn/interrupt to be sent");
+  assert.equal(interruptReq.params.threadId, "thr_nested_1");
+  assert.equal(interruptReq.params.turnId, "turn_nested_42");
+
+  // 2. Claude bidirectional control_request / control_response protocol + spawn args
+  const spawnArgs = buildClaudeSpawnArgs({ sessionId: "sess_1", model: "claude-sonnet-4-5" });
+  assert.ok(spawnArgs.includes("--input-format"));
+  assert.ok(spawnArgs.includes("--permission-prompt-tool"));
+  assert.ok(spawnArgs.includes("stdio"));
+
+  const claudeSent = [];
+  const ctrlClaude = new ClaudeDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      const emit = (m) => { for (const fn of listeners) fn(m); };
+      return {
+        send(msg) {
+          claudeSent.push(msg);
+          if (msg.type === "control_response" && claudeSent.length === 2) {
+            queueMicrotask(() => emit({ type: "result", session_id: "cls_ctrl", result: "Done after approvals" }));
+          }
+        },
+        onMessage(fn) {
+          listeners.add(fn);
+          queueMicrotask(() => {
+            emit({
+              type: "control_request",
+              request_id: "ctrl_1",
+              request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "npm test" } }
+            });
+            emit({
+              type: "control_request",
+              request_id: "ctrl_2",
+              request: { subtype: "can_use_tool", tool_name: "Edit", input: { file_path: "app.js" } }
+            });
+          });
+          return () => listeners.delete(fn);
+        },
+        onExit() { return () => {}; },
+        interrupt() {},
+        close() {}
+      };
+    }
+  });
+  const aprCalls = [];
+  const ctrlRes = await ctrlClaude.runTurn({
+    chatId: "chat_claude_ctrl",
+    cwd: tmp,
+    text: "run",
+    onApproval: async (req) => {
+      aprCalls.push(req);
+      return { decision: req.command ? "approve" : "deny" };
+    }
+  });
+  assert.equal(ctrlRes.text, "Done after approvals");
+  assert.equal(aprCalls.length, 2);
+  const resp1 = claudeSent.find((m) => m.response?.request_id === "ctrl_1");
+  const resp2 = claudeSent.find((m) => m.response?.request_id === "ctrl_2");
+  assert.equal(resp1?.type, "control_response");
+  assert.equal(resp1?.response?.subtype, "success");
+  assert.equal(resp1?.response?.response?.behavior, "allow");
+  assert.deepEqual(resp1?.response?.response?.updatedInput, { command: "npm test" });
+  assert.equal(resp2?.response?.response?.behavior, "deny");
+
+  // 3. Throwing onDelta callback (e.g. LeaseConflictError) rejects runTurn & cleans up transport without unhandledRejection
+  let codexClosed = false;
+  const throwCodex = new CodexDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      const emit = (m) => { for (const fn of listeners) fn(m); };
+      return {
+        send(msg) {
+          if (msg.method === "initialize") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: {} }));
+          else if (msg.method === "thread/start") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "thr_throw" } } }));
+          else if (msg.method === "turn/start") {
+            queueMicrotask(() => {
+              emit({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "turn_throw" } } });
+              emit({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { delta: "Hello lease lost" } });
+            });
+          }
+        },
+        onMessage(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        close() { codexClosed = true; }
+      };
+    }
+  });
+  await assert.rejects(
+    () => throwCodex.runTurn({
+      chatId: "chat_throw_codex",
+      cwd: tmp,
+      text: "hi",
+      onDelta: () => { throw new Error("lease_lost_codex"); }
+    }),
+    /lease_lost_codex/
+  );
+  assert.equal(codexClosed, true, "codex transport must be closed when onDelta throws");
+
+  let claudeClosed = false;
+  let claudeInterrupted = false;
+  const throwClaude = new ClaudeDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      return {
+        send() {},
+        onMessage(fn) {
+          listeners.add(fn);
+          queueMicrotask(() => {
+            for (const l of listeners) {
+              l({ type: "stream_event", session_id: "cls_throw", event: { type: "content_block_delta", delta: { text: "Hello lease lost" } } });
+            }
+          });
+          return () => listeners.delete(fn);
+        },
+        onExit() { return () => {}; },
+        interrupt() { claudeInterrupted = true; },
+        close() { claudeClosed = true; }
+      };
+    }
+  });
+  await assert.rejects(
+    () => throwClaude.runTurn({
+      chatId: "chat_throw_claude",
+      cwd: tmp,
+      text: "hi",
+      onDelta: () => { throw new Error("lease_lost_claude"); }
+    }),
+    /lease_lost_claude/
+  );
+  assert.equal(claudeInterrupted, true);
+  assert.equal(claudeClosed, true, "claude transport must be closed when onDelta throws");
 });
