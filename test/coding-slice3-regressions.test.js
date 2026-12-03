@@ -2176,3 +2176,101 @@ test("PR #428 round-14 regressions: CodingWriteRouter coalesces concurrent same-
   assert.equal(qJson.items.find((x) => x.requestId === "req_boot_inflight").status, "interrupted_by_restart");
   assert.equal(qJson.items.find((x) => x.requestId === "req_boot_queued").status, "completed");
 });
+
+test("PR #428 round-15 regressions: approval decision fallback is redacted in persistence & SSE, and hosted Paseo bridge matches importer default serverId", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r15-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Free-form secret passed via `decision` without `answer` is delivered raw to provider but redacted in card, SSE & approvals.json
+  const secretKey = "sk-abcdefghijklmnopqrstuvwx";
+  const aprDir = path.join(tmp, "aprs-r15");
+  const receivedDecisions = [];
+  const sseResolved = [];
+  const aprStore = new CodingApprovalStore({
+    dir: aprDir,
+    onEvent: (ev, data) => { if (ev === "coding-approval" && data.op === "resolved") sseResolved.push(data.card); }
+  });
+  const card = aprStore.raise({
+    chatId: "chat_r15",
+    kind: "question",
+    title: "Enter API key",
+    onResolve: async ({ decision }) => { receivedDecisions.push(decision); }
+  });
+  const res = await aprStore.resolve(card.approvalId, { decision: `key=${secretKey}`, decidedBy: "owner" });
+  assert.equal(receivedDecisions[0], `key=${secretKey}`, "provider handler must receive raw decision");
+  assert.ok(!String(res.card.decision).includes(secretKey), "returned card.decision must be redacted");
+  assert.ok(!String(sseResolved[0].decision).includes(secretKey), "SSE card.decision must be redacted");
+  assert.ok(!fs.readFileSync(path.join(aprDir, "approvals.json"), "utf8").includes(secretKey), "approvals.json must not persist raw secret in decision");
+
+  // 2. Hosted Paseo bridge default serverId matches local importer's localIdentity.nodeId so imported chats are routable
+  const dataDir = path.join(tmp, "hosted-paseo-r15");
+  const paseoHome = path.join(tmp, "paseo-home-r15");
+  const workDir = path.join(tmp, "work-r15");
+  fs.mkdirSync(path.join(paseoHome, "agents"), { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(paseoHome, "agents", "ag_default_srv.json"),
+    JSON.stringify({
+      id: "ag_default_srv",
+      title: "Default ServerId Agent",
+      cwd: workDir,
+      provider: "codex",
+      status: "running",
+      createdAt: "2026-12-03T19:00:00.000Z",
+      updatedAt: "2026-12-03T19:00:01.000Z"
+    }),
+    "utf8"
+  );
+
+  const sentPrompts = [];
+  const rt = createDurableRuntime({ dataDir, registerDefaults: false, integrations: false, skills: false, autoConnectMcp: false });
+  const app = createHostedInterface(rt, {
+    host: "127.0.0.1",
+    port: 0,
+    tickerMs: 0,
+    dataDir,
+    authToken: "tok-r15",
+    nodeControlEnabled: false,
+    codingImporterOptions: { roots: { paseoHome } },
+    codingPaseoUrl: "ws://127.0.0.1:6767/ws",
+    codingPaseoClientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        sendPrompt: async (agentId, { prompt }) => {
+          sentPrompts.push({ agentId, text: prompt });
+          return { replyText: "paseo reply ok" };
+        }
+      }
+    })
+  });
+  t.after(async () => { await app.close?.(); });
+  const srv = await app.listen();
+  const baseUrl = srv.url ?? `http://127.0.0.1:${srv.port}`;
+
+  // Import via hosted route (uses localIdentity.nodeId as hostNodeId & default serverId)
+  const impRes = await fetch(`${baseUrl}/coding/api/import/run`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer tok-r15" },
+    body: JSON.stringify({ sources: ["paseo"] })
+  });
+  assert.equal(impRes.status, 200);
+  const chatsRes = await fetch(`${baseUrl}/coding/api/chats`, {
+    headers: { Authorization: "Bearer tok-r15" }
+  });
+  const chatsJson = await chatsRes.json();
+  const imported = chatsJson.chats.find((c) => c.title === "Default ServerId Agent");
+  assert.ok(imported, "expected imported Paseo chat");
+
+  // Replying to the imported chat must match the default hosted PaseoStreamBridge (no 501 runner_unavailable!)
+  const repRes = await fetch(`${baseUrl}/coding/api/chats/${imported.chatId}/reply`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer tok-r15" },
+    body: JSON.stringify({ requestId: "req_r15_srv", text: "Hello default bridge", wait: true })
+  });
+  assert.equal(repRes.status, 200, `expected 200 from default Paseo bridge, got ${repRes.status}`);
+  const repJson = await repRes.json();
+  assert.equal(repJson.receipt.status, "completed");
+  assert.equal(sentPrompts.length, 1);
+  assert.equal(sentPrompts[0].agentId, "ag_default_srv");
+});

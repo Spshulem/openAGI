@@ -142,10 +142,13 @@ export class CodingApprovalStore {
         : (typeof answer === "string"
             ? redactCodingText(answer).text
             : stripSecretFields(answer).value);
+      const safeDecision = typeof decision === "string"
+        ? redactCodingText(decision).text
+        : (decision && typeof decision === "object" ? stripSecretFields(decision).value : decision);
       const isDenied = handlerRes?.behavior === "deny"
         || /^(?:deny|denied|decline|declined|reject|rejected|cancel|cancelled|no)$/i.test(String(decision ?? "").trim());
       card.status = isDenied ? "denied" : "approved";
-      card.decision = decision;
+      card.decision = safeDecision;
       card.answer = safeAnswer;
       card.decidedBy = decidedBy;
       card.revision += 1;

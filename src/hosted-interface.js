@@ -239,7 +239,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           store: getCodingStore(),
           approvalStore: getCodingApprovals(),
           hostNodeId: localIdentity?.nodeId ?? "local",
-          serverId: options.codingPaseoServerId ?? "local",
+          serverId: options.codingPaseoServerId
+            ?? options.codingImporterOptions?.roots?.paseoServerId
+            ?? localIdentity?.nodeId
+            ?? "local",
           url: paseoUrl ?? "ws://127.0.0.1:6767/ws",
           password: paseoPassword,
           clientFactory: options.codingPaseoClientFactory ?? null,
