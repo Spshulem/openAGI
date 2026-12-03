@@ -9,8 +9,8 @@ import path from "node:path";
 import { createCanonicalId, provenanceKey } from "./store.js";
 import { candidateMatchesSelection, discoverLocalSources, previewImport } from "./importers/index.js";
 import { scanPaseoSource } from "./importers/paseo.js";
-import { classifyCodexExecutability, discoverCodexWriterLocksSync, scanCodexSource } from "./importers/codex.js";
-import { classifyClaudeExecutability, scanClaudeSource } from "./importers/claude.js";
+import { classifyCodexExecutability, discoverCodexWriterLocksSync, isBinaryOnPath, scanCodexSource } from "./importers/codex.js";
+import { classifyClaudeExecutability, readLiveClaudePeers, scanClaudeSource } from "./importers/claude.js";
 import { redactCodingEvent, redactCodingText, stripSecretFields } from "./redact.js";
 
 export const CODING_IMPORT_CAPABILITY_ID = "coding-import";
@@ -178,14 +178,17 @@ export function createCodingImportCapability({
   roots = {},
   timelineFetcher = null,
   writerLocks = undefined,
-  codexBinaryAvailable = true,
-  claudeBinaryAvailable = true,
+  codexBinaryAvailable = undefined,
+  claudeBinaryAvailable = undefined,
   isPidAlive = undefined,
   isDirectory = undefined
 } = {}) {
   // Active bounded pull sessions keyed by jobId so repeated pull_chunk calls
   // stream deterministic, already-redacted records with resumable offsets.
   const sessions = new Map();
+  const stagedWatermarks = new Map();
+  const resolveCodexBin = () => (codexBinaryAvailable === undefined ? isBinaryOnPath("codex") : Boolean(codexBinaryAvailable));
+  const resolveClaudeBin = () => (claudeBinaryAvailable === undefined ? isBinaryOnPath("claude") : Boolean(claudeBinaryAvailable));
 
   async function buildSession({ jobId, sources, selection, watermarks = {}, maxRecordBytes = MAX_REMOTE_CHUNK_BYTES }) {
     const activeSources = Array.isArray(sources) && sources.length ? sources : ["paseo", "codex", "claude"];
@@ -304,7 +307,7 @@ export function createCodingImportCapability({
         capability: {
           id: CODING_IMPORT_CAPABILITY_ID,
           ready: true,
-          operations: ["discover", "preview", "pull_chunk", "verify_resumable"],
+          operations: ["discover", "preview", "set_watermarks", "pull_chunk", "verify_resumable"],
           detail: "Read-only redacted coding history importer for paired hosts."
         }
       };
@@ -339,15 +342,26 @@ export function createCodingImportCapability({
           isDirectory
         });
       }
+      if (operation === "set_watermarks") {
+        const jid = String(payload.jobId ?? "").trim();
+        if (!jid) throw new Error("set_watermarks requires jobId");
+        const existing = stagedWatermarks.get(jid) ?? {};
+        const incoming = payload.watermarks && typeof payload.watermarks === "object" ? payload.watermarks : {};
+        const merged = { ...existing, ...incoming };
+        stagedWatermarks.set(jid, merged);
+        return { jobId: jid, count: Object.keys(merged).length };
+      }
       if (operation === "pull_chunk") {
         const maxBytes = Math.max(2048, Math.min(MAX_REMOTE_CHUNK_BYTES, Number(payload.maxBytes) || MAX_REMOTE_CHUNK_BYTES));
         let session = payload.jobId ? sessions.get(payload.jobId) : null;
         if (!session) {
+          const staged = payload.jobId ? (stagedWatermarks.get(payload.jobId) ?? {}) : {};
+          const mergedWatermarks = { ...staged, ...(payload.watermarks ?? {}) };
           session = await buildSession({
             jobId: payload.jobId,
             sources: payload.sources,
             selection: payload.selection,
-            watermarks: payload.watermarks,
+            watermarks: mergedWatermarks,
             maxRecordBytes: Math.max(2048, maxBytes - 512)
           });
         }
@@ -368,7 +382,10 @@ export function createCodingImportCapability({
         const safeItems = normalizeChunkPayload(items);
         const serialized = JSON.stringify(safeItems);
         const hasMore = idx < session.records.length;
-        if (!hasMore) sessions.delete(session.jobId);
+        if (!hasMore) {
+          sessions.delete(session.jobId);
+          stagedWatermarks.delete(session.jobId);
+        }
 
         return {
           jobId: session.jobId,
@@ -408,17 +425,21 @@ export function createCodingImportCapability({
               originator: meta.originator ?? null,
               source: meta.source ?? null,
               threadSource: meta.threadSource ?? null,
-              codexBinaryAvailable,
+              codexBinaryAvailable: resolveCodexBin(),
               ...(isDirectory ? { isDirectory } : {})
             });
           }
           if (runner === "claude") {
+            const resolvedClaudeHome = roots.claudeHome ?? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"));
+            const livePeers = readLiveClaudePeers(resolvedClaudeHome, [], isPidAlive);
+            const livePeer = extId ? (livePeers.get(extId) ?? null) : null;
             return classifyClaudeExecutability({
               cwd,
+              livePeer,
               conductorHosted: meta.conductorHosted !== undefined
                 ? Boolean(meta.conductorHosted)
                 : /\/\.?conductor\//i.test(String(cwd ?? "")),
-              claudeBinaryAvailable,
+              claudeBinaryAvailable: resolveClaudeBin(),
               ...(isDirectory ? { isDirectory } : {})
             });
           }
@@ -432,8 +453,8 @@ export function createCodingImportCapability({
             hostNodeId,
             checkedAt,
             ...verdict,
-            codexBinaryAvailable,
-            claudeBinaryAvailable
+            codexBinaryAvailable: resolveCodexBin(),
+            claudeBinaryAvailable: resolveClaudeBin()
           };
         }
         const refs = Array.isArray(payload.externalRefs) ? payload.externalRefs : [];
@@ -444,8 +465,8 @@ export function createCodingImportCapability({
             sourceKind: ref.sourceKind,
             checkedAt,
             ...classifyOne(ref),
-            codexBinaryAvailable,
-            claudeBinaryAvailable
+            codexBinaryAvailable: resolveCodexBin(),
+            claudeBinaryAvailable: resolveClaudeBin()
           }))
         };
       }
@@ -468,14 +489,49 @@ export async function pullRemoteImport({
   if (typeof dispatch !== "function") throw new Error("pullRemoteImport requires a node dispatch function.");
   if (!hostNodeId) throw new Error("pullRemoteImport requires hostNodeId.");
 
-  // Gather existing watermarks for this remote host so incremental imports only
-  // pull newly appended bytes.
-  const watermarks = {};
+  // Gather compact watermarks scoped to the requested sources so outbound node
+  // commands stay strictly beneath the 256 KiB NodeControlBroker transport cap.
+  const activeSourceSet = new Set(Array.isArray(sources) && sources.length ? sources : ["paseo", "codex", "claude"]);
+  const filteredWatermarks = {};
   for (const [k, wm] of store.watermarks.entries()) {
-    if (wm?.hostNodeId === hostNodeId) watermarks[k] = wm;
+    if (wm?.hostNodeId !== hostNodeId) continue;
+    const wmSource = wm?.sourceKind ?? String(k).split("|")[0];
+    if (!activeSourceSet.has(wmSource)) continue;
+    filteredWatermarks[k] = {
+      byteOffset: Number(wm.byteOffset ?? 0) || 0,
+      inode: Number(wm.inode ?? 0) || 0
+    };
   }
 
   let activeJobId = jobId ?? createCanonicalId("imp");
+  const MAX_WATERMARK_BATCH_BYTES = 64_000;
+  let inlineWatermarks = filteredWatermarks;
+  if (byteSize(filteredWatermarks) > MAX_WATERMARK_BATCH_BYTES) {
+    // Stage watermarks in bounded batches via `set_watermarks` before pulling chunks.
+    let batch = {};
+    let batchBytes = 2;
+    for (const [k, v] of Object.entries(filteredWatermarks)) {
+      const entryBytes = byteSize({ [k]: v });
+      if (Object.keys(batch).length > 0 && batchBytes + entryBytes > MAX_WATERMARK_BATCH_BYTES) {
+        await dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "set_watermarks", {
+          jobId: activeJobId,
+          watermarks: batch
+        });
+        batch = {};
+        batchBytes = 2;
+      }
+      batch[k] = v;
+      batchBytes += entryBytes;
+    }
+    if (Object.keys(batch).length > 0) {
+      await dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "set_watermarks", {
+        jobId: activeJobId,
+        watermarks: batch
+      });
+    }
+    inlineWatermarks = {};
+  }
+
   let cursor = 0;
   let chunksPulled = 0;
   let eventsAppended = 0;
@@ -500,7 +556,7 @@ export async function pullRemoteImport({
       jobId: activeJobId,
       sources,
       selection,
-      watermarks,
+      watermarks: chunksPulled === 0 ? inlineWatermarks : {},
       cursor,
       maxBytes: maxChunkBytes
     });
@@ -624,7 +680,10 @@ export async function pullRemoteImport({
           if (m.workspace?.branch) patch.branch = m.workspace.branch;
           if (m.model) patch.model = m.model;
         }
-        store.updateChat(chatId, patch);
+        if (m.updatedAt && String(m.updatedAt) > String(existing.updatedAt ?? "")) {
+          patch.updatedAt = m.updatedAt;
+        }
+        store.updateChat(chatId, patch, { preserveUpdatedAt: true });
       }
 
       for (const ev of item.events ?? []) {

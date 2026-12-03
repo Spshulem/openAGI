@@ -9,10 +9,11 @@ import os from "node:os";
 import path from "node:path";
 import { isPidAlive as defaultIsPidAlive } from "../../fleet/contracts.js";
 import { isSecretFile, redactCodingText } from "../redact.js";
+import { isBinaryOnPath } from "./codex.js";
 
 const PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/g;
 
-function readLiveClaudePeers(claudeHome, skippedSecretFiles, isPidAlive = defaultIsPidAlive) {
+export function readLiveClaudePeers(claudeHome, skippedSecretFiles = [], isPidAlive = defaultIsPidAlive) {
   const peers = new Map();
   const sessionsDir = path.join(claudeHome, "sessions");
   let entries = [];
@@ -209,10 +210,13 @@ export async function scanClaudeSource({
   sinceMs = 0,
   includeSubagents = true,
   includeThinking = false,
-  claudeBinaryAvailable = true,
+  claudeBinaryAvailable = undefined,
   isPidAlive = defaultIsPidAlive,
   isDirectory = undefined
 } = {}) {
+  const resolvedClaudeBinary = claudeBinaryAvailable === undefined
+    ? isBinaryOnPath("claude")
+    : Boolean(claudeBinaryAvailable);
   const skippedSecretFiles = [];
   let redactedTokens = 0;
 
@@ -271,7 +275,7 @@ export async function scanClaudeSource({
       cwd,
       livePeer,
       conductorHosted,
-      claudeBinaryAvailable,
+      claudeBinaryAvailable: resolvedClaudeBinary,
       ...(isDirectory ? { isDirectory } : {})
     });
 

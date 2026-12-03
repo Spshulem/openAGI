@@ -11,8 +11,8 @@ import os from "node:os";
 import path from "node:path";
 import { createCanonicalId, normalizeProjectSlug, provenanceKey } from "../store.js";
 import { scanPaseoSource } from "./paseo.js";
-import { classifyCodexExecutability, discoverCodexWriterLocksSync, parseCodexRolloutChunk, scanCodexSource } from "./codex.js";
-import { classifyClaudeExecutability, parseClaudeTranscriptChunk, scanClaudeSource } from "./claude.js";
+import { classifyCodexExecutability, discoverCodexWriterLocksSync, isBinaryOnPath, parseCodexRolloutChunk, scanCodexSource } from "./codex.js";
+import { classifyClaudeExecutability, parseClaudeTranscriptChunk, readLiveClaudePeers, scanClaudeSource } from "./claude.js";
 
 const SUPPORTED_SOURCES = Object.freeze(["paseo", "codex", "claude"]);
 
@@ -61,8 +61,8 @@ async function scanSelectedSources({
   roots = {},
   timelineFetcher = null,
   writerLocks = undefined,
-  codexBinaryAvailable = true,
-  claudeBinaryAvailable = true,
+  codexBinaryAvailable = undefined,
+  claudeBinaryAvailable = undefined,
   isPidAlive = undefined,
   isDirectory = undefined
 } = {}) {
@@ -283,8 +283,8 @@ export async function runImport({
   roots = {},
   timelineFetcher = null,
   writerLocks = undefined,
-  codexBinaryAvailable = true,
-  claudeBinaryAvailable = true,
+  codexBinaryAvailable = undefined,
+  claudeBinaryAvailable = undefined,
   isPidAlive = undefined,
   isDirectory = undefined,
   jobId = null
@@ -436,7 +436,10 @@ export async function runImport({
         if (c.workspace?.branch) patch.branch = c.workspace.branch;
         if (c.model) patch.model = c.model;
       }
-      chat = store.updateChat(chatId, patch);
+      if (c.updatedAt && String(c.updatedAt) > String(chat.updatedAt ?? "")) {
+        patch.updatedAt = c.updatedAt;
+      }
+      chat = store.updateChat(chatId, patch, { preserveUpdatedAt: true });
     } else {
       // Tier-2 heuristic candidate detection (flag only, never silent destructive merge).
       const hKey = heuristicKeyFor(c);
@@ -558,8 +561,10 @@ export function verifyChatResumable({
   chatId,
   writerLocks = undefined,
   codexHome = undefined,
-  codexBinaryAvailable = true,
-  claudeBinaryAvailable = true,
+  claudeHome = undefined,
+  codexBinaryAvailable = undefined,
+  claudeBinaryAvailable = undefined,
+  isPidAlive = undefined,
   isDirectory = (dir) => { try { return Boolean(dir && fs.statSync(dir).isDirectory()); } catch { return false; } }
 } = {}) {
   const chat = store.getChat(chatId);
@@ -570,9 +575,9 @@ export function verifyChatResumable({
 
   if (runner === "paseo") {
     if (chat.archivedAt) {
-      return store.updateChat(chatId, { executionState: "history_only", historyOnlyReason: "paseo_archived" });
+      return store.updateChat(chatId, { executionState: "history_only", historyOnlyReason: "paseo_archived" }, { preserveUpdatedAt: true });
     }
-    return store.updateChat(chatId, { executionState: "linked_live", historyOnlyReason: null });
+    return store.updateChat(chatId, { executionState: "linked_live", historyOnlyReason: null }, { preserveUpdatedAt: true });
   }
   if (runner === "codex") {
     const extId = chat.executionBinding?.externalRef;
@@ -592,6 +597,7 @@ export function verifyChatResumable({
     const effectiveLocks = writerLocks !== undefined
       ? writerLocks
       : discoverCodexWriterLocksSync(codexHome ?? (process.env.CODEX_HOME || path.join(os.homedir(), ".codex")), extId ? [extId] : null);
+    const resolvedCodexBin = codexBinaryAvailable === undefined ? isBinaryOnPath("codex") : Boolean(codexBinaryAvailable);
     const res = classifyCodexExecutability({
       cwd,
       archived: Boolean(chat.archivedAt),
@@ -599,7 +605,7 @@ export function verifyChatResumable({
       originator,
       source,
       threadSource,
-      codexBinaryAvailable,
+      codexBinaryAvailable: resolvedCodexBin,
       isDirectory
     });
     return store.updateChat(chatId, {
@@ -607,25 +613,31 @@ export function verifyChatResumable({
       historyOnlyReason: res.historyOnlyReason,
       executionBinding: { ...chat.executionBinding, mode: res.executionState },
       metadata: { ...(chat.metadata ?? {}), originator, source, threadSource }
-    });
+    }, { preserveUpdatedAt: true });
   }
   if (runner === "claude") {
+    const extId = chat.executionBinding?.externalRef ?? null;
     let conductorHosted = chat.metadata?.conductorHosted;
     if (conductorHosted === undefined) {
       const prov = (chat.provenance ?? []).find((p) => p.sourceKind === "claude" && p.sourcePath);
       if (prov?.sourcePath && fs.existsSync(prov.sourcePath)) {
         try {
-          const peek = parseClaudeTranscriptChunk(prov.sourcePath, { startByteOffset: 0, sessionId: chat.executionBinding?.externalRef ?? chatId });
+          const peek = parseClaudeTranscriptChunk(prov.sourcePath, { startByteOffset: 0, sessionId: extId ?? chatId });
           conductorHosted = Boolean(peek?.meta?.conductorHosted);
         } catch { conductorHosted = false; }
       } else {
         conductorHosted = /\/\.?conductor\//i.test(String(cwd ?? ""));
       }
     }
+    const resolvedClaudeHome = claudeHome ?? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"));
+    const livePeers = readLiveClaudePeers(resolvedClaudeHome, [], isPidAlive);
+    const livePeer = extId ? (livePeers.get(extId) ?? null) : null;
+    const resolvedClaudeBin = claudeBinaryAvailable === undefined ? isBinaryOnPath("claude") : Boolean(claudeBinaryAvailable);
     const res = classifyClaudeExecutability({
       cwd,
+      livePeer,
       conductorHosted: Boolean(conductorHosted),
-      claudeBinaryAvailable,
+      claudeBinaryAvailable: resolvedClaudeBin,
       isDirectory
     });
     return store.updateChat(chatId, {
@@ -633,7 +645,7 @@ export function verifyChatResumable({
       historyOnlyReason: res.historyOnlyReason,
       executionBinding: { ...chat.executionBinding, mode: res.executionState },
       metadata: { ...(chat.metadata ?? {}), conductorHosted: Boolean(conductorHosted) }
-    });
+    }, { preserveUpdatedAt: true });
   }
   return chat;
 }

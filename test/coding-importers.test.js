@@ -278,7 +278,7 @@ test("AT-04: classifies history_only vs verified_resumable vs linked_live accura
   const store = new CodingStore({ dataDir });
   t.after(() => store.close());
 
-  await runImport({ store, hostNodeId: "local", roots: { paseoHome, codexHome, claudeHome } });
+  await runImport({ store, hostNodeId: "local", roots: { paseoHome, codexHome, claudeHome }, codexBinaryAvailable: true, claudeBinaryAvailable: true });
 
   const cApp = store.getChat(store.resolveProvenance("codex", "local", "019a0000-0000-7000-8000-000000000401"));
   const cCli = store.getChat(store.resolveProvenance("codex", "local", "019a0000-0000-7000-8000-000000000402"));

@@ -155,11 +155,13 @@ test("PR #426 regressions: export pagination, remote selection & chunk cap, part
     store,
     hostNodeId: "local",
     sources: ["codex", "claude"],
-    roots: { codexHome, claudeHome }
+    roots: { codexHome, claudeHome },
+    codexBinaryAvailable: true,
+    claudeBinaryAvailable: true
   });
   const importedCodex = store.listAllChats().find((c) => c.provider === "codex");
   assert.equal(importedCodex.executionState, "verified_resumable");
-  const reVerifiedCodex = verifyChatResumable({ store, chatId: importedCodex.chatId });
+  const reVerifiedCodex = verifyChatResumable({ store, chatId: importedCodex.chatId, codexBinaryAvailable: true });
   assert.equal(reVerifiedCodex.executionState, "verified_resumable");
 
   const importedClaude = store.listAllChats().find((c) => c.provider === "claude");

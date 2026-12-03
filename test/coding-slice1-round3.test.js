@@ -13,7 +13,7 @@ import path from "node:path";
 import test from "node:test";
 import { exportCodingBundle } from "../src/coding/export.js";
 import { parseCodexRolloutChunk, scanCodexSource } from "../src/coding/importers/codex.js";
-import { previewImport, runImport } from "../src/coding/importers/index.js";
+import { previewImport, runImport, verifyChatResumable } from "../src/coding/importers/index.js";
 import { scanPaseoSource } from "../src/coding/importers/paseo.js";
 import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability, pullRemoteImport } from "../src/coding/remote-import.js";
 import { createCodingRoute } from "../src/coding/routes.js";
@@ -361,4 +361,108 @@ test("PR #426 round-4 regressions: inode reset, archive search sync, custom_tool
   // 7. bin/openagi.js parses --no-archived boolean flag
   const binSrc = fs.readFileSync(new URL("../bin/openagi.js", import.meta.url), "utf8");
   assert.match(binSrc, /a === "--no-archived".*flags\["no-archived"\] = true/);
+});
+
+test("PR #426 round-5 regressions: live Claude peer recheck on verify, PATH binary resolution, root-scoped local project matching, preserved updatedAt on repeat import, and bounded watermark upload batches", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice1-r5-"));
+  const dataDir = path.join(tmp, "hub");
+  const store = new CodingStore({ dataDir });
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Live Claude peer stays linked_live on verifyChatResumable (both local and remote)
+  const claudeHome = path.join(tmp, "claude-live");
+  const dirOne = path.join(tmp, "clients", "one", "api");
+  const dirTwo = path.join(tmp, "clients", "two", "api");
+  fs.mkdirSync(path.join(claudeHome, "projects", "p-one"), { recursive: true });
+  fs.mkdirSync(path.join(claudeHome, "projects", "p-two"), { recursive: true });
+  fs.mkdirSync(path.join(claudeHome, "sessions"), { recursive: true });
+  fs.mkdirSync(dirOne, { recursive: true });
+  fs.mkdirSync(dirTwo, { recursive: true });
+  const liveSessPath = path.join(claudeHome, "projects", "p-one", "sess-live-peer.jsonl");
+  const oldTs = "2020-01-15T10:00:00.000Z";
+  fs.writeFileSync(liveSessPath, JSON.stringify({
+    type: "user", uuid: "u1", cwd: dirOne, timestamp: oldTs,
+    message: { content: [{ type: "text", text: "Client one API" }] }
+  }) + "\n", "utf8");
+  fs.utimesSync(liveSessPath, new Date(oldTs), new Date(oldTs));
+  const twoSessPath = path.join(claudeHome, "projects", "p-two", "sess-client-two.jsonl");
+  fs.writeFileSync(twoSessPath, JSON.stringify({
+    type: "user", uuid: "u2", cwd: dirTwo, timestamp: oldTs,
+    message: { content: [{ type: "text", text: "Client two API" }] }
+  }) + "\n", "utf8");
+  fs.utimesSync(twoSessPath, new Date(oldTs), new Date(oldTs));
+  fs.writeFileSync(path.join(claudeHome, "sessions", `${process.pid}.json`), JSON.stringify({
+    pid: process.pid, sessionId: "sess-live-peer", status: "running", cwd: dirOne
+  }), "utf8");
+
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
+  const liveChat = store.getChat(store.resolveProvenance("claude", "local", "sess-live-peer"));
+  const twoChat = store.getChat(store.resolveProvenance("claude", "local", "sess-client-two"));
+  assert.equal(liveChat.executionState, "linked_live");
+  // 3. Distinct roots sharing basename `api` get distinct canonical project IDs!
+  assert.notEqual(liveChat.projectId, twoChat.projectId, "distinct local roots with same basename must not collapse into one project");
+
+  // Local verifyChatResumable rechecks live Claude peer -> stays linked_live!
+  const verifiedLocal = verifyChatResumable({ store, chatId: liveChat.chatId, claudeHome, claudeBinaryAvailable: true });
+  assert.equal(verifiedLocal.executionState, "linked_live");
+
+  // Remote verify_resumable ALSO rechecks live Claude peer -> stays linked_live!
+  const remCap = createCodingImportCapability({ hostNodeId: "node_peer", roots: { claudeHome }, claudeBinaryAvailable: true });
+  const remVerdict = await remCap.invoke("verify_resumable", {
+    chat: { runner: "claude", externalRef: "sess-live-peer", cwd: dirOne, archived: false, metadata: { conductorHosted: false } }
+  });
+  assert.equal(remVerdict.executionState, "linked_live");
+
+  // 2. Empty PATH resolves missing provider binary to history_only (claude_binary_missing)
+  const savedPath = process.env.PATH;
+  process.env.PATH = "";
+  try {
+    const noBinVerdict = verifyChatResumable({ store, chatId: twoChat.chatId, claudeHome });
+    assert.equal(noBinVerdict.executionState, "history_only");
+    assert.equal(noBinVerdict.historyOnlyReason, "claude_binary_missing");
+  } finally {
+    process.env.PATH = savedPath;
+  }
+
+  // 4. Repeat import of unchanged 2020 transcript preserves historical updatedAt (never bumps to now)
+  const beforeUpdatedAt = store.getChat(twoChat.chatId).updatedAt;
+  assert.equal(beforeUpdatedAt.startsWith("2020-01-15"), true, `expected 2020 updatedAt, got ${beforeUpdatedAt}`);
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
+  const afterUpdatedAt = store.getChat(twoChat.chatId).updatedAt;
+  assert.equal(afterUpdatedAt, beforeUpdatedAt, "repeat import with no new activity must preserve updatedAt");
+
+  // 5. 1,400+ watermarks stay strictly beneath 256 KiB per outbound dispatch (and filter to requested source)
+  const wmStore = new CodingStore({ dataDir: path.join(tmp, "wm-hub") });
+  t.after(() => wmStore.close());
+  for (let i = 0; i < 1500; i++) {
+    const extId = `019c0000-0000-7000-8000-${String(i).padStart(12, "0")}`;
+    wmStore.watermarks.set(`codex|node_wm|${extId}`, {
+      hostNodeId: "node_wm",
+      sourceKind: "codex",
+      externalId: extId,
+      filePath: `/Users/dev/.codex/sessions/2026/12/01/rollout-2026-12-01T00-00-00-${extId}.jsonl`,
+      inode: 100000 + i,
+      byteOffset: 4096 + i
+    });
+  }
+  const wmCap = createCodingImportCapability({ hostNodeId: "node_wm", roots: { claudeHome } });
+  const outboundSizes = [];
+  const opsSeen = [];
+  const job = await pullRemoteImport({
+    store: wmStore,
+    hostNodeId: "node_wm",
+    sources: ["codex", "claude"],
+    dispatch: async (_n, _c, op, payload) => {
+      const sz = Buffer.byteLength(JSON.stringify(payload), "utf8");
+      outboundSizes.push(sz);
+      opsSeen.push(op);
+      assert.ok(sz < 200_000, `outbound ${op} command exceeded transport cap: ${sz} bytes`);
+      return wmCap.invoke(op, payload);
+    }
+  });
+  assert.equal(job.status, "completed");
+  assert.ok(opsSeen.includes("set_watermarks"), "large watermark set must be uploaded in bounded set_watermarks batches");
 });

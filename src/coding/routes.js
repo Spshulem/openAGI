@@ -114,7 +114,7 @@ export function createCodingRoute({
                 ...(chat.executionBinding ?? {}),
                 mode: verdict?.executionState ?? "history_only"
               }
-            });
+            }, { preserveUpdatedAt: true });
             return ok({ chat: updated });
           }
           const opts = importerOptions();
@@ -122,8 +122,11 @@ export function createCodingRoute({
             store,
             chatId,
             writerLocks: opts.writerLocks,
-            codexBinaryAvailable: opts.codexBinaryAvailable ?? true,
-            claudeBinaryAvailable: opts.claudeBinaryAvailable ?? true,
+            codexHome: opts.roots?.codexHome,
+            claudeHome: opts.roots?.claudeHome,
+            codexBinaryAvailable: opts.codexBinaryAvailable,
+            claudeBinaryAvailable: opts.claudeBinaryAvailable,
+            ...(opts.isPidAlive ? { isPidAlive: opts.isPidAlive } : {}),
             ...(opts.isDirectory ? { isDirectory: opts.isDirectory } : {})
           });
           return ok({ chat: updated });

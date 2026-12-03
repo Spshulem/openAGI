@@ -81,6 +81,31 @@ function parseCatalogTimestampMs(raw) {
 const PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/g;
 const ROLLOUT_ID_RE = /rollout-[^-]+-[^-]+-[^-]+-[^-]+-[^-]+-(.+)\.jsonl$/;
 
+export function isBinaryOnPath(binName, envPath = process.env.PATH ?? "") {
+  const name = String(binName ?? "").trim();
+  if (!name) return false;
+  const isExecutable = (filePath) => {
+    try {
+      const st = fs.statSync(filePath);
+      if (!st.isFile()) return false;
+      if (process.platform === "win32") return true;
+      fs.accessSync(filePath, fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (path.isAbsolute(name)) return isExecutable(name);
+  const dirs = String(envPath ?? "").split(path.delimiter).filter(Boolean);
+  const exts = process.platform === "win32" ? ["", ".exe", ".cmd", ".bat"] : [""];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      if (isExecutable(path.join(dir, `${name}${ext}`))) return true;
+    }
+  }
+  return false;
+}
+
 function extractSessionIdFromFilename(filename) {
   const base = path.basename(filename, ".jsonl");
   const m = ROLLOUT_ID_RE.exec(path.basename(filename));
@@ -370,9 +395,12 @@ export async function scanCodexSource({
   includeArchived = true,
   sinceMs = 0,
   writerLocks = undefined,
-  codexBinaryAvailable = true,
+  codexBinaryAvailable = undefined,
   isDirectory = undefined
 } = {}) {
+  const resolvedCodexBinary = codexBinaryAvailable === undefined
+    ? isBinaryOnPath("codex")
+    : Boolean(codexBinaryAvailable);
   const skippedSecretFiles = [];
   let redactedTokens = 0;
 
@@ -436,7 +464,7 @@ export async function scanCodexSource({
       originator,
       source,
       threadSource,
-      codexBinaryAvailable,
+      codexBinaryAvailable: resolvedCodexBinary,
       ...(isDirectory ? { isDirectory } : {})
     });
 

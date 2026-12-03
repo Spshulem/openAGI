@@ -302,14 +302,31 @@ export class CodingStore {
   upsertProject({ projectId = null, repoSlug = null, name, rootPath = null, hostNodeId = null, aliases = [] } = {}) {
     const cleanRepo = typeof repoSlug === "string" && repoSlug.trim() ? redactCodingText(repoSlug.trim()).text : null;
     const cleanName = redactCodingText(String(name ?? cleanRepo?.split("/").pop() ?? "General").trim() || "General").text;
-    const slug = normalizeProjectSlug(cleanRepo ?? cleanName);
+    const cleanRoot = typeof rootPath === "string" && rootPath.trim()
+      ? rootPath.trim().replace(/[\\/]+$/, "") || rootPath.trim()
+      : null;
+    const rootKey = cleanRoot ? `${hostNodeId ?? "local"}:${cleanRoot}` : null;
+    let slug = normalizeProjectSlug(cleanRepo ?? cleanName);
 
     let existing = projectId ? this.projects.get(projectId) : null;
     if (!existing && cleanRepo) {
       existing = [...this.projects.values()].find((p) => p.repoSlug && p.repoSlug.toLowerCase() === cleanRepo.toLowerCase()) ?? null;
     }
-    if (!existing) {
-      existing = [...this.projects.values()].find((p) => p.slug === slug) ?? null;
+    if (!existing && rootKey) {
+      existing = [...this.projects.values()].find((p) => Array.isArray(p.roots) && p.roots.includes(rootKey)) ?? null;
+    }
+    // Only fall back to bare display-name slug when there is neither a remote repoSlug
+    // nor a concrete rootPath (otherwise distinct local repos sharing a basename like
+    // `/clients/one/api` and `/clients/two/api` would wrongly collapse into one project).
+    if (!existing && !cleanRepo && !rootKey) {
+      existing = [...this.projects.values()].find((p) => !p.repoSlug && (!p.roots || p.roots.length === 0) && p.slug === slug) ?? null;
+    }
+    if (!existing && rootKey) {
+      const slugTaken = [...this.projects.values()].some((p) => p.slug === slug);
+      if (slugTaken) {
+        const suffix = crypto.createHash("sha256").update(rootKey).digest("hex").slice(0, 6);
+        slug = `${slug}-${suffix}`;
+      }
     }
 
     const now = nowIso();
@@ -317,7 +334,7 @@ export class CodingStore {
       ...existing,
       repoSlug: existing.repoSlug ?? cleanRepo,
       name: /[A-Z]/.test(cleanName) && !/[A-Z]/.test(existing.name) ? cleanName : existing.name,
-      roots: mergeUnique(existing.roots ?? [], rootPath ? [`${hostNodeId ?? "local"}:${rootPath}`] : []),
+      roots: mergeUnique(existing.roots ?? [], rootKey ? [rootKey] : []),
       aliases: mergeUnique(existing.aliases ?? [], aliases),
       updatedAt: now
     } : {
@@ -325,7 +342,7 @@ export class CodingStore {
       slug,
       name: cleanName,
       repoSlug: cleanRepo,
-      roots: rootPath ? [`${hostNodeId ?? "local"}:${rootPath}`] : [],
+      roots: rootKey ? [rootKey] : [],
       aliases: mergeUnique([], aliases),
       createdAt: now,
       updatedAt: now
@@ -452,7 +469,7 @@ export class CodingStore {
     return this.provenanceMap.get(provenanceKey(sourceKind, hostNodeId, externalId)) ?? null;
   }
 
-  linkProvenance(chatId, link) {
+  linkProvenance(chatId, link, { preserveUpdatedAt = true } = {}) {
     const chat = this.getChat(chatId);
     if (!chat) return null;
     const key = provenanceKey(link.sourceKind, link.hostNodeId, link.externalId);
@@ -468,7 +485,9 @@ export class CodingStore {
     else list.push(mergedLink);
 
     chat.provenance = list;
-    chat.updatedAt = nowIso();
+    if (!preserveUpdatedAt) {
+      chat.updatedAt = nowIso();
+    }
     this._writeChatMeta(chat);
     this.provenanceMap.set(key, chatId);
     this._saveProvenanceMap();
@@ -567,7 +586,7 @@ export class CodingStore {
     return null;
   }
 
-  updateChat(chatId, patch = {}) {
+  updateChat(chatId, patch = {}, { preserveUpdatedAt = false } = {}) {
     const existing = this.getChat(chatId);
     if (!existing) return null;
     const { value: cleanPatch } = stripSecretFields(patch);
@@ -579,7 +598,7 @@ export class CodingStore {
       ...cleanPatch,
       chatId: existing.chatId,
       prRefs: mergeUnique(existing.prRefs ?? [], cleanPatch.prRefs ?? []),
-      updatedAt: cleanPatch.updatedAt ?? nowIso()
+      updatedAt: cleanPatch.updatedAt ?? (preserveUpdatedAt ? existing.updatedAt : nowIso())
     };
     if (typeof cleanPatch.title === "string") {
       next.title = redactCodingText(cleanPatch.title).text.slice(0, 200);
