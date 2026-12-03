@@ -1222,10 +1222,29 @@ export class RemoteFleetSupervisor {
     try {
       return (await this.request('POST', `/fleet/api/cards/${encodeURIComponent(cardId)}/admin-merge`, body)).result ?? null;
     } catch (error) {
-      if (error.status === 404 && !error.unsupportedRoute) return null;
+      if (error.status === 404 && !error.unsupportedRoute) { this.noteClosedCard(cardId, error); return null; }
       if (error.unsupportedRoute) return { ok: false, kind: 'admin_merge', status: 'unsupported', detail: 'The fleet computer runs an older OpenAGI without Admin Merge. Update it first.' };
       throw error;
     }
+  }
+  // The fleet computer's own words for a card that closed under a click
+  // (what closed it, what replaced it), so this main's 404 says them too.
+  noteClosedCard(cardId, error) {
+    const id = String(cardId ?? '').replace(/^question:/, '');
+    if (!id) return;
+    this.closedCards ??= new Map();
+    this.closedCards.set(id, {
+      detail: typeof error?.responseError === 'string' && error.responseError ? error.responseError : null,
+      reason: error?.responseReason ?? null,
+      at: Date.now()
+    });
+    while (this.closedCards.size > 50) this.closedCards.delete(this.closedCards.keys().next().value);
+  }
+  closedCardDetail(cardId) {
+    const id = String(cardId ?? '').replace(/^question:/, '');
+    const seen = this.closedCards?.get(id) ?? null;
+    if (!seen?.detail || Date.now() - seen.at > 60_000) return null;
+    return { detail: seen.detail, reason: seen.reason ?? 'closed', replacedBy: null };
   }
   // Whether the fleet computer snoozes Later: its state says
   // capabilities.snooze. Read once when this main has no state from it yet;
@@ -1325,7 +1344,7 @@ export class RemoteFleetSupervisor {
         return { ok: false, kind: 'stale', status: 'stale', reason: error.responseReason ?? 'resolved', detail: error.responseError ?? String(error.message ?? '') };
       }
       const legacyRouteMissing = Boolean(error.unsupportedRoute) || /unknown fleet route|unsupported fleet request/i.test(String(error?.message ?? ''));
-      if (error.status === 404 && !legacyRouteMissing) return null;
+      if (error.status === 404 && !legacyRouteMissing) { this.noteClosedCard(cardId, error); return null; }
       if (!legacyRouteMissing) {
         // A result, never a throw: refused with the computer's reason, or
         // ambiguous when it may have run there (never re-sent from here).

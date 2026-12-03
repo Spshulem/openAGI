@@ -35,6 +35,7 @@ import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } fr
 import { localDay } from "./diagnose.js";
 import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, needsOwnerDecision, noticeHoldScope } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
+import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { throttleFor } from "./github-throttle.js";
 import { applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, pickAffirmativeOption, recordAutonomousSliceAction, recordPreferenceSignal } from "./preferences.js";
@@ -873,6 +874,8 @@ const APP_ONLY_OPTIONS = new Set(["open thread", "opened"]);
 // Admin Merge: how long a previewed consent stays confirmable, and the one
 // answer every non-owner path gets.
 const ADMIN_MERGE_CONSENT_TTL_MS = 5 * 60_000;
+// An answer that means "merge this PR" (the card's Merge button, not an answer).
+const MERGE_ANSWER_RE = /^\s*(?:merge|merge now|merge pr|merge it|ship|ship it)\s*$/i;
 const ADMIN_MERGE_OWNER_ONLY = "Admin Merge only runs from the owner's own Admin Merge control, after previewing exactly what it waives.";
 // Asks the owner must read in full before any button: a release or deploy,
 // a delete, a merge.
@@ -1065,6 +1068,9 @@ export class FleetSupervisor {
     this.ownerAnsweredAt = new Map();
     // token -> the owner's previewed Admin Merge (see previewAdminMerge).
     this.adminMergeConsents = new Map();
+    // One Merge / Admin Merge per PR at a time across every card naming it,
+    // and each PR's last outcome for its cards (merge-attempts.js).
+    this.mergeAttempts = new MergeAttempts({ now: () => this.now() });
     // `${stewardThreadKey}|${domain}|${scope}` -> timestamp of last delegated ops ping.
     this.stewardDelegations = new Map();
     // `${stewardThreadKey}|${domain}|${scope}` -> { started, done } for in-flight background sends.
@@ -2165,8 +2171,9 @@ export class FleetSupervisor {
       .filter(([, entry]) => entry?.state === "MERGED")
       .sort(([, a], [, b]) => String(b.verifiedAt).localeCompare(String(a.verifiedAt)))
       .slice(0, 100)), {});
-    return { ...baseState, ...deck, freshness, usage, terminalPrs, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, handoffs,
+    const full = { ...baseState, ...deck, freshness, usage, terminalPrs, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, handoffs,
       ...(degraded.length ? { degraded: degraded.slice(0, 20) } : {}) };
+    return part("merge-attempts", () => this.withMergeAttempts(full), full);
   }
 
   // A source (Paseo, git, GitHub) that failed a read: the last read stands
@@ -3227,6 +3234,16 @@ export class FleetSupervisor {
     // Every surface (page, outreach, future callers) gets the same check:
     // only the fixed options policy offered can reach an agent.
     if (!(question.options ?? []).includes(answer)) return null;
+    // "merge" on a PR's merge card is the card's Merge button, not an
+    // answer: answering it would close the card with nothing merged. It is
+    // refused here, visibly and logged; Merge on the card runs the live
+    // checks and the merge.
+    if (question.kind === "ready" && question.prRef && MERGE_ANSWER_RE.test(String(answer ?? ""))) {
+      const detail = `Not merged: "${clampText(answer, 40)}" is not sent as an answer, so ${question.prRef} was not merged and this card stays open. Use Merge on the card: it checks the PR live on GitHub first.`;
+      this.store.recordAction({ kind: "pr-merge", playbook: "merge-answer-refused", threadKey: question.threadKey ?? null, questionId: id, prRef: question.prRef,
+        status: "blocked", outcome: "refused", haltReason: "merge_answer_not_a_merge", reason: detail });
+      return { question: this.store.question(id), delivery: { status: "blocked", route: null, outcome: "refused", detail } };
+    }
     if (question.kind === "suggestion") {
       const result = await this.respondSuggestion(question.meta?.suggestionId, answer, { clarification });
       return result ? { question: this.store.question(id), delivery: null, fix: result.fix,
@@ -6224,6 +6241,118 @@ export class FleetSupervisor {
     return { ...routed, dispatched: false, delivery: null };
   }
 
+  // ─── Merge attempts across cards ──────────────────────────────────────
+  // Every open merge card for one PR (a ready:<pr>:<head> question, an
+  // agent's merge ask, a reconciled "only a human approval left"), from the
+  // cards as built (a card can name a PR its question does not).
+  openMergeQuestionsFor(prRef, cards = null) {
+    const key = mergeAttemptKey(prRef);
+    if (!key) return [];
+    const byQuestion = new Map((cards ?? this.getState().cards ?? []).filter((c) => c?.questionId).map((c) => [c.questionId, c]));
+    return this.store.openQuestions().filter((question) => {
+      const card = byQuestion.get(question.id) ?? null;
+      if (mergeAttemptKey(card?.prRef ?? question.prRef) !== key) return false;
+      const op = String(card?.primaryAction?.op ?? "");
+      return question.kind === "ready" || card?.kind === "merge_ready" || card?.adminMergeEligible === true
+        || ["merge", "ship", "merge_and_deploy"].includes(op);
+    });
+  }
+
+  // The head a merge is pinned to: the clicked card's, else its question's,
+  // else another open card's for the same PR. A card that names no head
+  // (a reconciled ask) still merges only the head the owner was shown.
+  mergeHeadFor(prRef, card, question, cards = null) {
+    const own = card?.headSha ?? question?.askedHead ?? null;
+    if (own) return own;
+    const key = mergeAttemptKey(prRef);
+    if (!key) return null;
+    const other = (cards ?? []).find((c) => c?.headSha && mergeAttemptKey(c.prRef) === key);
+    if (other) return other.headSha;
+    return this.store.openQuestions().find((q) => q.askedHead && mergeAttemptKey(q.prRef) === key)?.askedHead ?? null;
+  }
+
+  // A verified merge closes every other open card for that PR too.
+  clearMergedPrCards(prRef, { exceptId = null, cards = null, via = "merge" } = {}) {
+    const cleared = [];
+    for (const other of this.openMergeQuestionsFor(prRef, cards)) {
+      if (other.id === exceptId) continue;
+      const resolved = this.store.resolveQuestion(other.id, `${prRef} merged (${via})`);
+      if (resolved) {
+        this.resolveOutreach(other, "merged", "acted");
+        cleared.push(other.id);
+      }
+    }
+    return cleared;
+  }
+
+  // Why a card id no longer acts: the question it named closed (how and
+  // when), and the open card for the same PR that replaced it, if any.
+  // Null when the id is unknown or still open.
+  closedCardDetail(cardId) {
+    const id = String(cardId ?? "").trim().replace(/^question:/, "");
+    if (!id) return null;
+    const question = this.store.question(id);
+    if (!question || question.status === "open") return null;
+    const at = question.answeredAt ?? question.updatedAt ?? null;
+    const when = at ? ` at ${String(at).slice(11, 16)} UTC` : "";
+    const how = question.status === "answered" && question.answer
+      ? `answered "${clampText(question.answer, 60)}"`
+      : question.status === "resolved" && (question.resolveReason || question.resolution)
+        ? `resolved: ${clampText(question.resolveReason || question.resolution, 120)}`
+        : question.status;
+    const replacement = question.prRef ? this.openMergeQuestionsFor(question.prRef).find((q) => q.id !== id) ?? null : null;
+    const instead = replacement ? ` The open card for ${question.prRef} is "${clampText(replacement.title, 120)}".` : "";
+    return {
+      reason: question.status,
+      replacedBy: replacement ? { questionId: replacement.id, title: replacement.title } : null,
+      detail: `This card was closed (${how})${when}, so nothing ran.${instead}`
+    };
+  }
+
+  // A merge or Admin Merge click on a card that had already closed: logged,
+  // so no click is ever silent.
+  noteClosedCardClick(cardId, kind) {
+    const closed = this.closedCardDetail(cardId);
+    if (!closed) return null;
+    const question = this.store.question(String(cardId).replace(/^question:/, ""));
+    this.store.recordAction({
+      kind,
+      playbook: "owner-merge-stale-card",
+      threadKey: question?.threadKey ?? null,
+      questionId: question?.id ?? null,
+      prRef: question?.prRef ?? null,
+      status: "blocked",
+      by: "owner",
+      outcome: "stale",
+      reason: closed.detail
+    });
+    return closed;
+  }
+
+  // The merge attempt for each card's PR, on its card and its question, so
+  // Mac, iPhone, glasses and the page all show pending, merged, or the
+  // exact reason it stopped.
+  withMergeAttempts(state) {
+    const views = new Map();
+    const viewFor = (prRef) => {
+      const key = mergeAttemptKey(prRef);
+      if (!key) return null;
+      if (!views.has(key)) views.set(key, this.mergeAttempts.view(prRef));
+      return views.get(key);
+    };
+    const cardPr = new Map();
+    const cards = Array.isArray(state.cards) ? state.cards.map((card) => {
+      if (card?.questionId && card.prRef) cardPr.set(card.questionId, card.prRef);
+      const attempt = card?.prRef ? viewFor(card.prRef) : null;
+      return attempt ? { ...card, mergeAttempt: attempt } : card;
+    }) : state.cards;
+    const questions = Array.isArray(state.questions) ? state.questions.map((question) => {
+      const attempt = viewFor(cardPr.get(question.id) ?? question.prRef);
+      return attempt ? { ...question, mergeAttempt: attempt } : question;
+    }) : state.questions;
+    return { ...state, cards, questions };
+  }
+
   // ─── Admin Merge (owner-only) ─────────────────────────────────────────
   // Reached only through the owner's own POST /fleet/api/cards/:id/admin-merge
   // (initiator "owner"); never through actCard, batch actions, or any agent
@@ -6260,17 +6389,49 @@ export class FleetSupervisor {
   async previewAdminMerge(cardId, { initiator = null } = {}) {
     if (initiator !== "owner") return { ok: false, kind: "admin_merge", status: "owner_required", detail: ADMIN_MERGE_OWNER_ONLY };
     const target = this.adminMergeTarget(cardId);
-    if (!target) return null;
+    if (!target) {
+      this.noteClosedCardClick(cardId, "pr-admin-merge-preview");
+      return null;
+    }
     if (!target.prRef) return { ok: false, kind: "admin_merge", status: "halted", reason: "no_pr", detail: "This card is not about a pull request." };
-    const preflight = await preflightAdminMerge({
+    // A merge already running for this PR (from this card or another one)
+    // is reported, never raced by a second preflight.
+    const running = this.mergeAttempts.running(target.prRef);
+    if (running) {
+      return { ok: false, kind: "admin_merge", status: "in_progress", reason: "merge_in_progress", prRef: target.prRef,
+        detail: this.mergeAttempts.view(target.prRef)?.detail ?? `A merge of ${target.prRef} is already running.`, mergeAttempt: this.mergeAttempts.view(target.prRef) };
+    }
+    const { outcome: preflight, joined } = await this.mergeAttempts.preview(target.prRef, () => preflightAdminMerge({
       prRef: target.prRef,
       expectedHeadSha: target.expectedHeadSha,
       config: this.config,
       ghBin: this.config.bins?.gh ?? "gh",
       run: this.deps.run ?? runCommand,
       throttle: this.githubThrottle
-    });
-    if (!preflight.ok) return { kind: "admin_merge", ...preflight };
+    }));
+    if (!preflight.ok) {
+      // Refused before anything could merge: the reason stays on every card
+      // for this PR and in the action log (once, not per joined click).
+      if (!joined) {
+        const attempt = this.mergeAttempts.notePreview(target.prRef, preflight, { questionId: target.question.id });
+        const action = this.store.recordAction({
+          kind: "pr-admin-merge-preview",
+          playbook: "owner-admin-merge",
+          threadKey: target.question.threadKey ?? null,
+          questionId: target.question.id,
+          prRef: target.prRef,
+          status: "blocked",
+          by: "owner",
+          outcome: preflight.reason === "github_rate_limited" ? "transient" : (preflight.haltClass ?? "refused"),
+          haltReason: preflight.reason ?? null,
+          ...(preflight.retryAt ? { retryAt: preflight.retryAt } : {}),
+          reason: preflight.detail ?? "Admin Merge preflight refused; nothing was merged."
+        });
+        if (attempt) attempt.actionId = action.id;
+        this.emitFleet("pr-admin-merge-halted");
+      }
+      return { kind: "admin_merge", ...preflight, ...(joined ? { joined: true } : {}), mergeAttempt: this.mergeAttempts.view(target.prRef) };
+    }
     const { plan } = preflight;
     this.pruneAdminMergeConsents();
     const token = randomBytes(18).toString("base64url");
@@ -6292,13 +6453,28 @@ export class FleetSupervisor {
   async adminMergeCard(cardId, { initiator = null, consent = null } = {}) {
     if (initiator !== "owner") return { ok: false, kind: "admin_merge", status: "owner_required", detail: ADMIN_MERGE_OWNER_ONLY };
     const target = this.adminMergeTarget(cardId);
-    if (!target) return null;
+    if (!target) {
+      this.noteClosedCardClick(cardId, "pr-admin-merge");
+      return null;
+    }
+    // A second confirm, or a confirm on a duplicate card for the same PR,
+    // while one runs: it joins that attempt and gets its outcome.
+    const running = target.prRef ? this.mergeAttempts.running(target.prRef) : null;
+    if (running) {
+      const { attempt, outcome } = await this.mergeAttempts.join(running, target.question.id);
+      if (attempt.actionId) this.store.updateAction(attempt.actionId, { clicks: attempt.clicks });
+      return this.joinedMergeResult("admin_merge", attempt, outcome);
+    }
     const token = typeof consent?.token === "string" ? consent.token : "";
     const issued = token ? this.adminMergeConsents.get(token) ?? null : null;
     // Single use: a confirmation is spent whether or not it matches.
     if (issued) this.adminMergeConsents.delete(token);
     if (!issued || issued.expiresAt <= this.now()) {
-      return { ok: false, kind: "admin_merge", status: "consent_required", detail: "That Admin Merge confirmation expired or was already used. Preview Admin Merge again and confirm." };
+      const last = target.prRef ? this.mergeAttempts.view(target.prRef) : null;
+      const lastLine = last && last.kind === "admin_merge" && last.detail
+        ? ` The last Admin Merge of ${last.prRef} (${String(last.finishedAt ?? last.startedAt ?? "").slice(11, 16)} UTC) ended: ${last.detail}`
+        : "";
+      return { ok: false, kind: "admin_merge", status: "consent_required", detail: `That Admin Merge confirmation expired or was already used. Preview Admin Merge again and confirm.${lastLine}`, ...(last ? { mergeAttempt: last } : {}) };
     }
     const headSha = String(consent.headSha ?? "").trim().toLowerCase();
     if (issued.questionId !== target.question.id || consent.action !== issued.action
@@ -6307,52 +6483,80 @@ export class FleetSupervisor {
       return { ok: false, kind: "admin_merge", status: "consent_mismatch", detail: `The confirmation does not match the Admin Merge you previewed (${issued.prRef} at ${issued.headSha.slice(0, 7)} into ${issued.baseRef}). Nothing was merged.` };
     }
     const bound = { action: issued.action, repo: issued.repo, number: issued.number, headSha: issued.headSha, baseRef: issued.baseRef };
-    const intent = this.store.recordAction({
-      kind: "pr-admin-merge",
-      playbook: "owner-admin-merge",
-      threadKey: target.question.threadKey ?? null,
-      status: "started",
-      by: "owner",
-      reason: `Owner confirmed Admin Merge of ${issued.prRef} at ${issued.headSha.slice(0, 7)}, waiving only the required review.`,
-      adminMerge: {
-        ...bound,
+    const { attempt, outcome: result, joined } = await this.mergeAttempts.run(issued.prRef, { kind: "admin_merge", headSha: issued.headSha, questionId: target.question.id, by: "owner" }, async (attempt) => {
+      const intent = this.store.recordAction({
+        kind: "pr-admin-merge",
+        playbook: "owner-admin-merge",
+        threadKey: target.question.threadKey ?? null,
+        questionId: target.question.id,
         prRef: issued.prRef,
-        waives: [ADMIN_MERGE_WAIVER],
-        previewedAt: new Date(issued.issuedAt).toISOString(),
-        confirmedAt: new Date(this.now()).toISOString()
+        status: "started",
+        by: "owner",
+        reason: `Owner confirmed Admin Merge of ${issued.prRef} at ${issued.headSha.slice(0, 7)}, waiving only the required review.`,
+        adminMerge: {
+          ...bound,
+          prRef: issued.prRef,
+          waives: [ADMIN_MERGE_WAIVER],
+          previewedAt: new Date(issued.issuedAt).toISOString(),
+          confirmedAt: new Date(this.now()).toISOString()
+        }
+      });
+      if (attempt) attempt.actionId = intent.id;
+      this.emitFleet("pr-admin-merge-started");
+      const outcome = await executeAdminMerge({
+        prRef: target.prRef,
+        consent: bound,
+        expectedHeadSha: target.expectedHeadSha,
+        config: this.config,
+        ghBin: this.config.bins?.gh ?? "gh",
+        run: this.deps.run ?? runCommand,
+        throttle: this.githubThrottle
+      });
+      const merged = outcome.status === "merged" || outcome.status === "already_merged";
+      if (merged) this.recordPrOutcome(issued.prRef, this.mergeOutcomeRecord(outcome, issued.headSha), { via: "live-action" });
+      this.store.updateAction(intent.id, {
+        status: merged ? "done" : "blocked",
+        reason: outcome.detail,
+        ...(outcome.retryAt ? { retryAt: outcome.retryAt } : {}),
+        clicks: attempt?.clicks ?? 1,
+        adminMerge: {
+          ...intent.adminMerge,
+          result: outcome.status,
+          resultReason: outcome.reason ?? null,
+          githubLogin: outcome.githubLogin ?? null,
+          github: outcome.github ?? null
+        }
+      });
+      let cleared = [];
+      if (merged) {
+        this.store.resolveQuestion(target.question.id, outcome.status === "merged" ? `admin merged ${issued.prRef}` : `merged ${issued.prRef}`);
+        this.resolveOutreach(target.question, "merged", "acted");
+        cleared = this.clearMergedPrCards(issued.prRef, { exceptId: target.question.id, via: "admin merge" });
+        this.emitFleet("pr-admin-merged");
+      } else {
+        this.emitFleet("pr-admin-merge-halted");
       }
+      const { plan: _plan, ...rest } = outcome;
+      return { kind: "admin_merge", ...rest, auditId: intent.id, ...(cleared.length ? { clearedCards: cleared } : {}) };
     });
-    const outcome = await executeAdminMerge({
-      prRef: target.prRef,
-      consent: bound,
-      expectedHeadSha: target.expectedHeadSha,
-      config: this.config,
-      ghBin: this.config.bins?.gh ?? "gh",
-      run: this.deps.run ?? runCommand,
-      throttle: this.githubThrottle
-    });
-    const merged = outcome.status === "merged" || outcome.status === "already_merged";
-    if (merged) this.recordPrOutcome(issued.prRef, this.mergeOutcomeRecord(outcome, issued.headSha), { via: "live-action" });
-    this.store.updateAction(intent.id, {
-      status: merged ? "done" : "blocked",
-      reason: outcome.detail,
-      adminMerge: {
-        ...intent.adminMerge,
-        result: outcome.status,
-        resultReason: outcome.reason ?? null,
-        githubLogin: outcome.githubLogin ?? null,
-        github: outcome.github ?? null
-      }
-    });
-    if (merged) {
-      this.store.resolveQuestion(target.question.id, outcome.status === "merged" ? `admin merged ${issued.prRef}` : `merged ${issued.prRef}`);
-      this.resolveOutreach(target.question, "merged", "acted");
-      this.emitFleet("pr-admin-merged");
-    } else {
-      this.emitFleet("pr-admin-merge-halted");
-    }
-    const { plan: _plan, ...rest } = outcome;
-    return { kind: "admin_merge", ...rest, auditId: intent.id };
+    if (joined) return this.joinedMergeResult("admin_merge", attempt, result);
+    return { ...result, ...(attempt ? { mergeAttempt: this.mergeAttempts.view(issued.prRef) } : {}) };
+  }
+
+  // A click that joined a merge already running for the same PR: the same
+  // outcome, saying so.
+  joinedMergeResult(kind, attempt, outcome) {
+    const what = attempt?.kind === "admin_merge" ? "Admin Merge" : "merge";
+    const note = `This click joined the ${what} of ${attempt?.prRef ?? "this PR"} already running (one attempt, ${attempt?.clicks ?? 2} clicks).`;
+    const base = outcome && typeof outcome === "object" ? outcome : { ok: false, status: "halted" };
+    return {
+      ...base,
+      kind: base.kind ?? kind,
+      ok: base.ok ?? (base.status === "merged" || base.status === "already_merged"),
+      joined: true,
+      detail: base.detail ? `${base.detail} ${note}` : note,
+      mergeAttempt: attempt?.prRef ? this.mergeAttempts.view(attempt.prRef) : null
+    };
   }
 
   // Every card action comes back as a result, never a throw (the route's
@@ -6412,7 +6616,15 @@ export class FleetSupervisor {
     const card = (currentState.cards ?? []).find((c) => c.id === id || c.questionId === id) ?? null;
     const questionId = card?.questionId ?? id;
     const question = this.store.question(questionId);
-    if (!question || question.status !== "open") return null;
+    if (!question || question.status !== "open") {
+      // A merge click on a card that closed meanwhile is logged with what
+      // closed it (the route says so too): never a silent no-op.
+      const askedOp = String(op ?? "primary").toLowerCase();
+      if (question && (["merge", "ship", "merge_and_deploy"].includes(askedOp) || (["primary", "secondary"].includes(askedOp) && question.kind === "ready"))) {
+        this.noteClosedCardClick(questionId, "pr-merge");
+      }
+      return null;
+    }
 
     const normalizedOp = String(op ?? "primary").toLowerCase();
     const resolvedAction = normalizedOp === "secondary"
@@ -6524,110 +6736,135 @@ export class FleetSupervisor {
 
     if (effectiveOp === "merge" || effectiveOp === "ship" || effectiveOp === "merge_and_deploy") {
       const prRef = card?.prRef ?? question.prRef ?? effectiveValue;
-      const prefs = this.store.preferences();
-      const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true;
-      const mergeOutcome = await executeSafePrMerge({
-        throttle: this.githubThrottle,
-        prRef,
-        expectedHeadSha: card?.headSha ?? question.askedHead ?? null,
-        mergePolicy: prefs.mergePolicy,
-        allowAdminMerge,
-        config: this.config,
-        ghBin: this.config.bins?.gh ?? "gh",
-        run: this.deps.run ?? runCommand
-      });
-
-      const playbookPrefix = cardActorBy === "owner" ? "owner" : "client";
-      if (mergeOutcome.status === "merged" || mergeOutcome.status === "already_merged") {
-        // GitHub's own answer to this merge: a later read cannot undo it.
-        this.recordPrOutcome(mergeOutcome.prRef ?? prRef, this.mergeOutcomeRecord(mergeOutcome, mergeOutcome.headRefOid ?? mergeOutcome.headSha ?? null), { via: "live-action" });
-        const markOption = (question.options ?? []).find((opt) => /^(?:merged|yes|done)$/i.test(opt)) ?? null;
-        if (markOption) {
-          this.store.answerQuestion(question.id, markOption);
-        } else {
-          this.store.resolveQuestion(question.id, mergeOutcome.adminMerged ? `admin merged ${prRef}` : `merged ${prRef}`);
-        }
-        this.resolveOutreach(question, "merged", "acted");
-        this.recordOwnerActivity();
-        this.store.recordAction({
-          kind: mergeOutcome.adminMerged ? "pr-admin-merge" : "pr-merge",
-          playbook: mergeOutcome.adminMerged
-            ? (effectiveOp === "merge_and_deploy" ? `${playbookPrefix}-admin-merge-deploy` : `${playbookPrefix}-admin-merge`)
-            : (effectiveOp === "merge_and_deploy" ? `${playbookPrefix}-merge-deploy` : `${playbookPrefix}-merge`),
-          threadKey: question.threadKey ?? null,
-          status: "done",
-          by: cardActorBy,
-          ...(cardActorVia ? { via: cardActorVia } : {}),
-          reason: mergeOutcome.detail
+      // One merge per PR at a time, whichever card was clicked: a second
+      // click (or the duplicate card's) joins it and gets its outcome.
+      const { attempt, outcome: mergeResult, joined } = await this.mergeAttempts.run(prRef, {
+        kind: "merge", headSha: card?.headSha ?? question.askedHead ?? null, questionId: question.id, by: cardActorBy
+      }, async (attempt) => {
+        this.emitFleet("pr-merge-started");
+        const prefs = this.store.preferences();
+        const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true;
+        const expectedHeadSha = this.mergeHeadFor(prRef, card, question, currentState.cards);
+        const mergeOutcome = await executeSafePrMerge({
+          throttle: this.githubThrottle,
+          prRef,
+          expectedHeadSha,
+          mergePolicy: prefs.mergePolicy,
+          allowAdminMerge,
+          config: this.config,
+          ghBin: this.config.bins?.gh ?? "gh",
+          run: this.deps.run ?? runCommand
         });
-        let deployDelivery = null;
-        if (effectiveOp === "merge_and_deploy") {
-          const targetKey = card?.threadKey ?? question.threadKey ?? null;
-          if (targetKey) {
-            const deployPrompt = `Owner merged ${prRef}. Proceed with any post-merge deployment and live smoke verification in scope, and report back once healthy.`;
-            const sent = await this.sendOwnerMessage(targetKey, deployPrompt, { deadlineAt });
-            deployDelivery = sent?.delivery ?? null;
+
+        const playbookPrefix = cardActorBy === "owner" ? "owner" : "client";
+        if (mergeOutcome.status === "merged" || mergeOutcome.status === "already_merged") {
+          // GitHub's own answer to this merge: a later read cannot undo it.
+          this.recordPrOutcome(mergeOutcome.prRef ?? prRef, this.mergeOutcomeRecord(mergeOutcome, mergeOutcome.headRefOid ?? mergeOutcome.headSha ?? null), { via: "live-action" });
+          const markOption = (question.options ?? []).find((opt) => /^(?:merged|yes|done)$/i.test(opt)) ?? null;
+          if (markOption) {
+            this.store.answerQuestion(question.id, markOption);
+          } else {
+            this.store.resolveQuestion(question.id, mergeOutcome.adminMerged ? `admin merged ${prRef}` : `merged ${prRef}`);
           }
+          this.resolveOutreach(question, "merged", "acted");
+          // The PR's other cards (a duplicate ask) go too: it is merged.
+          const cleared = this.clearMergedPrCards(mergeOutcome.prRef ?? prRef, { exceptId: question.id, cards: currentState.cards });
+          this.recordOwnerActivity();
+          const mergedAction = this.store.recordAction({
+            kind: mergeOutcome.adminMerged ? "pr-admin-merge" : "pr-merge",
+            playbook: mergeOutcome.adminMerged
+              ? (effectiveOp === "merge_and_deploy" ? `${playbookPrefix}-admin-merge-deploy` : `${playbookPrefix}-admin-merge`)
+              : (effectiveOp === "merge_and_deploy" ? `${playbookPrefix}-merge-deploy` : `${playbookPrefix}-merge`),
+            threadKey: question.threadKey ?? null,
+            questionId: question.id,
+            prRef,
+            status: "done",
+            by: cardActorBy,
+            ...(cardActorVia ? { via: cardActorVia } : {}),
+            clicks: attempt?.clicks ?? 1,
+            ...(cleared.length ? { clearedCards: cleared } : {}),
+            reason: mergeOutcome.detail
+          });
+          if (attempt) attempt.actionId = mergedAction.id;
+          let deployDelivery = null;
+          if (effectiveOp === "merge_and_deploy") {
+            const targetKey = card?.threadKey ?? question.threadKey ?? null;
+            if (targetKey) {
+              const deployPrompt = `Owner merged ${prRef}. Proceed with any post-merge deployment and live smoke verification in scope, and report back once healthy.`;
+              const sent = await this.sendOwnerMessage(targetKey, deployPrompt, { deadlineAt });
+              deployDelivery = sent?.delivery ?? null;
+            }
+          }
+          this.emitFleet(effectiveOp === "merge_and_deploy" ? "pr-merged-deploy" : "pr-merged");
+          const detail = deployDelivery?.status === "sent"
+            ? `${mergeOutcome.detail} Notified coding session to run post-merge deploy & verification.`
+            : deployDelivery?.status === "queued"
+              ? `${mergeOutcome.detail} Queued post-merge deploy & verification behind the coding session's active turn.`
+              : deployDelivery
+                ? `${mergeOutcome.detail} (Post-merge session ping blocked: ${deployDelivery.detail ?? "check chat"}.)`
+                : mergeOutcome.detail;
+          return { ok: true, kind: effectiveOp === "merge_and_deploy" ? "merge_and_deploy" : "merge", ...mergeOutcome, detail, ...(deployDelivery ? { deployDelivery } : {}), ...(cleared.length ? { clearedCards: cleared } : {}) };
         }
-        this.emitFleet(effectiveOp === "merge_and_deploy" ? "pr-merged-deploy" : "pr-merged");
-        const detail = deployDelivery?.status === "sent"
-          ? `${mergeOutcome.detail} Notified coding session to run post-merge deploy & verification.`
-          : deployDelivery?.status === "queued"
-            ? `${mergeOutcome.detail} Queued post-merge deploy & verification behind the coding session's active turn.`
-            : deployDelivery
-              ? `${mergeOutcome.detail} (Post-merge session ping blocked: ${deployDelivery.detail ?? "check chat"}.)`
-              : mergeOutcome.detail;
-        return { ok: true, kind: effectiveOp === "merge_and_deploy" ? "merge_and_deploy" : "merge", ...mergeOutcome, detail, ...(deployDelivery ? { deployDelivery } : {}) };
-      }
 
-      if (mergeOutcome.status === "watching_ci") {
-        if (mergeOutcome.promptPreference) {
-          this.store.savePreferences(recordPreferenceSignal(prefs, { type: "ci_merge_attempt", prRef, now: this.now() }));
+        if (mergeOutcome.status === "watching_ci") {
+          if (mergeOutcome.promptPreference) {
+            this.store.savePreferences(recordPreferenceSignal(prefs, { type: "ci_merge_attempt", prRef, now: this.now() }));
+          }
+          this.dismissQuestion(question.id);
+          this.store.recordAction({
+            kind: "pr-watch",
+            playbook: `${playbookPrefix}-merge-watch`,
+            threadKey: question.threadKey ?? null,
+            status: "done",
+            by: cardActorBy,
+            ...(cardActorVia ? { via: cardActorVia } : {}),
+            reason: mergeOutcome.detail
+          });
+          this.emitFleet("pr-watching-ci");
+          return { ok: true, kind: "merge", ...mergeOutcome };
         }
-        this.dismissQuestion(question.id);
-        this.store.recordAction({
-          kind: "pr-watch",
-          playbook: `${playbookPrefix}-merge-watch`,
-          threadKey: question.threadKey ?? null,
-          status: "done",
-          by: cardActorBy,
-          ...(cardActorVia ? { via: cardActorVia } : {}),
-          reason: mergeOutcome.detail
-        });
-        this.emitFleet("pr-watching-ci");
-        return { ok: true, kind: "merge", ...mergeOutcome };
-      }
 
-      if (mergeOutcome.status === "queued_when_green") {
-        this.dismissQuestion(question.id);
-        this.store.recordAction({
-          kind: "pr-merge-queued",
+        if (mergeOutcome.status === "queued_when_green") {
+          this.dismissQuestion(question.id);
+          this.store.recordAction({
+            kind: "pr-merge-queued",
+            playbook: `${playbookPrefix}-merge`,
+            threadKey: question.threadKey ?? null,
+            status: "done",
+            by: cardActorBy,
+            ...(cardActorVia ? { via: cardActorVia } : {}),
+            reason: mergeOutcome.detail
+          });
+          this.emitFleet("pr-merge-queued");
+          return { ok: true, kind: "merge", ...mergeOutcome };
+        }
+
+        const halted = this.store.recordAction({
+          kind: "pr-merge",
           playbook: `${playbookPrefix}-merge`,
           threadKey: question.threadKey ?? null,
-          status: "done",
+          questionId: question.id,
+          prRef,
+          status: "blocked",
           by: cardActorBy,
           ...(cardActorVia ? { via: cardActorVia } : {}),
-          reason: mergeOutcome.detail
+          clicks: attempt?.clicks ?? 1,
+          ...(mergeOutcome.retryAt ? { retryAt: mergeOutcome.retryAt } : {}),
+          reason: mergeOutcome.detail,
+          // policy (GitHub's rules confirmed a block), transient (GitHub had
+          // not decided), refused, or unknown: the card says which.
+          ...(mergeOutcome.haltClass ? { outcome: mergeOutcome.haltClass } : {}),
+          ...(mergeOutcome.reason ? { haltReason: mergeOutcome.reason } : {})
         });
-        this.emitFleet("pr-merge-queued");
-        return { ok: true, kind: "merge", ...mergeOutcome };
-      }
-
-      this.store.recordAction({
-        kind: "pr-merge",
-        playbook: `${playbookPrefix}-merge`,
-        threadKey: question.threadKey ?? null,
-        status: "blocked",
-        by: cardActorBy,
-        ...(cardActorVia ? { via: cardActorVia } : {}),
-        reason: mergeOutcome.detail,
-        // policy (GitHub's rules confirmed a block), transient (GitHub had
-        // not decided), refused, or unknown: the card says which.
-        ...(mergeOutcome.haltClass ? { outcome: mergeOutcome.haltClass } : {}),
-        ...(mergeOutcome.reason ? { haltReason: mergeOutcome.reason } : {})
+        if (attempt) attempt.actionId = halted.id;
+        this.emitFleet("pr-merge-halted");
+        return { ok: false, kind: "merge", ...mergeOutcome };
       });
-      this.emitFleet("pr-merge-halted");
-      return { ok: false, kind: "merge", ...mergeOutcome };
+      if (joined) {
+        if (attempt?.actionId) this.store.updateAction(attempt.actionId, { clicks: attempt.clicks });
+        return this.joinedMergeResult(mergeResult?.kind ?? "merge", attempt, mergeResult);
+      }
+      return attempt ? { ...mergeResult, mergeAttempt: this.mergeAttempts.view(prRef) } : mergeResult;
     }
 
     if (question.kind === "self-fix" && effectiveValue === "Request changes" && typeof instructions === "string" && instructions.trim()) {

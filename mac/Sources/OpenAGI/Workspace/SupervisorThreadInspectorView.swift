@@ -414,6 +414,9 @@ struct SupervisorThreadInspectorView: View {
         actionStrip
         if let note = fleet.notes[q.id] {
           FleetNoteRow(note: note) { fleet.clearNote(q.id) }
+        } else if let note = FleetConsumer.mergeAttemptNote(fleet.cardBriefs[q.id]?.mergeAttempt) {
+          // The hub's Merge / Admin Merge of this PR, from any card naming it.
+          FleetNoteRow(note: note) {}
         }
         if let decision, q.canReply {
           NeedsYouQuickReplies(replies: decision.quickReplies) { reply in
@@ -637,8 +640,9 @@ struct SupervisorThreadInspectorView: View {
   @ViewBuilder
   private var actionStrip: some View {
     if let q = resolvedQuestion {
-      let busy = fleet.inFlight.contains(q.id) || fleet.stillSending.contains(q.id)
       let card = fleet.cardBriefs[q.id]
+      // A merge of this PR running from any card holds this card's buttons.
+      let busy = fleet.inFlight.contains(q.id) || fleet.stillSending.contains(q.id) || card?.mergeAttempt?.isPending == true
       let canAdminMerge = card?.adminMergeEligible == true
       VStack(alignment: .leading, spacing: 8) {
         // The agent's options side by side when they fit the inspector,
@@ -767,6 +771,9 @@ struct SupervisorThreadInspectorView: View {
           replyFocused = true
         } else if opt == "Review plan", q.plan != nil {
           showPlanDetails.toggle()
+        } else if let op = Self.mergeOp(option: opt, card: fleet.cardBriefs[q.id]) {
+          // "merge" on a PR's merge card is its guarded Merge, never an answer.
+          Task { await fleet.mergeCard(q, op: op) }
         } else {
           Task { await fleet.answer(q, option: opt) }
         }
@@ -776,6 +783,17 @@ struct SupervisorThreadInspectorView: View {
       }
       .disabled(busy && !handlesLocally)
     }
+  }
+
+  /// The card op a "merge" option stands for on a PR merge card, or nil
+  /// when the option is a plain answer.
+  static func mergeOp(option: String, card: FleetCardBrief?) -> String? {
+    let words: Set<String> = ["merge", "merge now", "merge pr", "merge it", "ship", "ship it"]
+    guard words.contains(option.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()), let card, card.prRef != nil else { return nil }
+    let ops = card.allActions.compactMap { $0.op?.lowercased() }
+    if ops.contains("merge") { return "merge" }
+    if ops.contains("merge_and_deploy") { return "merge" }
+    return nil
   }
 
   private static func sanitizeTranscriptText(_ raw: String) -> String {

@@ -208,6 +208,19 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
   // showed and the hub can tell at send time whether it is still that one.
   const state = () => withCardRevisions(supervisor.getState());
 
+  // A card act or Admin Merge on a card that is no longer open: still a
+  // 404, saying what closed it and which open card for that PR replaced it.
+  function closedCard(cardId) {
+    let closed = null;
+    try { closed = typeof supervisor.closedCardDetail === "function" ? supervisor.closedCardDetail(cardId) : null; } catch { closed = null; }
+    return fail(404, closed?.detail ?? "Card or question is no longer open.", {
+      code: "closed",
+      ...(closed?.reason ? { reason: closed.reason } : {}),
+      ...(closed?.replacedBy ? { replacedBy: closed.replacedBy } : {}),
+      state: state()
+    });
+  }
+
   async function handleQuestion(id, readBody, sendOptions) {
     const body = await readObject(readBody);
     if (!body) return fail(400, "Send a JSON object: { answer }, { reply }, { dismiss: true } or { reopen: true }.");
@@ -901,7 +914,7 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
             return fail(409, outcome.detail ?? "This decision changed or was already answered. Nothing was sent.",
               { code: "stale", reason: outcome.reason ?? "resolved", sent: false, state: state() });
           }
-          if (!outcome) return fail(404, "Card or question is no longer open.", { state: state() });
+          if (!outcome) return closedCard(cardId);
           return ok({ result: outcome, state: state() });
         };
         const work = (async () => {
@@ -955,7 +968,7 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
           if (!consent) return fail(400, "Send { preview: true } first, then { consent } exactly as the preview returned it.");
           outcome = await supervisor.adminMergeCard(cardId, { initiator: "owner", consent });
         }
-        if (!outcome) return fail(404, "Card or question is no longer open.", { state: state() });
+        if (!outcome) return closedCard(cardId);
         return ok({ result: outcome, state: state() });
       }
       if (parts.length === 1 && parts[0] === "state") {

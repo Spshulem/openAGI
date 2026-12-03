@@ -698,6 +698,10 @@ struct OverlayView: View {
           }
         }
       }
+      if let reason = outreach.actionErrors[item.id] {
+        // Why the last tap did not go through, as the main said it.
+        FleetNoteRow(note: FleetNote(text: reason, isError: true)) { outreach.clearActionError(item.id) }
+      }
       HStack(spacing: 6) {
         TextField("Reply…", text: replyBinding(for: item.id))
           .textFieldStyle(.roundedBorder)

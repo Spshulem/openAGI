@@ -5598,6 +5598,20 @@ async function applyOutreachAction(runtime, item, action, note, { actor = null }
       if (!runtime.clarifications.answer(ref.id, action)) throw new Error("clarification not answerable");
       return;
     case "fleet": {
+      // "merge" on a PR's merge card is its Merge button: the owner's tap
+      // runs the card's guarded Merge (live checks first; one attempt per PR
+      // across cards) and its outcome comes back, never a silent close.
+      if (OUTREACH_MERGE_RE.test(String(action ?? "")) && actor?.by === "owner" && typeof runtime.fleetSupervisor?.actCard === "function") {
+        const question = (runtime.fleetSupervisor.getState?.().questions ?? []).find((q) => q?.id === ref.id) ?? null;
+        if (question?.kind === "ready" && question.prRef) {
+          const merged = await runtime.fleetSupervisor.actCard(ref.id, { op: "merge", actor: actor.by, actorVia: actor.via ?? null });
+          if (!merged) {
+            throw outreachActionConflict(runtime.fleetSupervisor.closedCardDetail?.(ref.id)?.detail ?? "This card is no longer open; nothing was merged.");
+          }
+          if (merged.ok === false) throw outreachActionConflict(merged.detail ?? `Not merged: ${question.prRef}.`);
+          return;
+        }
+      }
       const r = await runtime.fleetSupervisor?.answerQuestion(ref.id, action, action === "Answer question" ? { clarification: note } : undefined);
       if (!r) throw new Error("fleet question not answerable");
       if (r.nonResolving && r.plan) return { nonResolving: true, plan: r.plan };
@@ -5626,6 +5640,8 @@ async function applyOutreachAction(runtime, item, action, note, { actor = null }
       throw new Error(`no handler for outreach item kind "${ref.kind}" with action "${action}"`);
   }
 }
+
+const OUTREACH_MERGE_RE = /^\s*(?:merge|merge now|merge pr|merge it|ship|ship it)\s*$/i;
 
 function outreachActionConflict(message) {
   const error = new Error(message);

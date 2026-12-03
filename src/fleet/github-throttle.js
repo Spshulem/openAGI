@@ -34,6 +34,15 @@ const STRENGTH = { "low-budget": 1, primary: 2, secondary: 2 };
 const PROBE_TIMEOUT_MS = 15_000;
 
 // A gh failure's text -> { kind: "primary" | "secondary", retryAfterSec } or null.
+// When a budget hold ends: its own deadline, or GitHub's reported reset of
+// its window (plus the pad) if that comes first.
+function budgetEnd(budget) {
+  const until = Date.parse(budget?.until ?? "");
+  const window = Date.parse(budget?.windowResetAt ?? "");
+  if (!Number.isFinite(window)) return until;
+  return Number.isFinite(until) ? Math.min(until, window + RESET_PAD_MS) : window + RESET_PAD_MS;
+}
+
 export function classifyGithubThrottle(text) {
   const s = String(text ?? "");
   const retryAfterSec = Number(s.match(RETRY_AFTER)?.[1]) || null;
@@ -109,12 +118,20 @@ export class GithubThrottle {
     return this;
   }
 
-  // Drops a hold whose time is over.
+  // Drops a hold whose time is over. A budget hold is over at the reset
+  // GitHub reported for its window, whatever estimate stretched it: the
+  // budget is refilled then, and nothing else could lift the hold because
+  // every caller (the owner's Merge too) waits on it.
   expire() {
     const now = this.now();
     let changed = false;
     if (this.slow && !(Date.parse(this.slow.until) > now)) { this.slow = null; changed = true; }
-    if (this.budget && !(Date.parse(this.budget.until) > now)) { this.budget = null; changed = true; }
+    if (this.budget && !(budgetEnd(this.budget) > now)) { this.budget = null; changed = true; }
+    // A hold saved stretched past its known reset says the real end.
+    if (this.budget && budgetEnd(this.budget) < Date.parse(this.budget.until)) {
+      this.budget = { ...this.budget, until: new Date(budgetEnd(this.budget)).toISOString() };
+      changed = true;
+    }
     if (changed) this.save();
   }
 
@@ -226,10 +243,20 @@ export class GithubThrottle {
       until = now + Math.min(MAX_COOLDOWN_MS, retryAfterSec * 1000);
       resetKnown = true;
     } else {
-      this.primaryStreak += 1;
-      until = now + PRIMARY_BACKOFF_MS[Math.min(PRIMARY_BACKOFF_MS.length - 1, this.primaryStreak - 1)];
+      // No reset in this answer. When GitHub already said when this window
+      // resets, that stands: an estimate never pushes a hold past it.
+      const knownWindow = Date.parse(this.budget?.windowResetAt ?? "");
+      if (this.budget && Number.isFinite(knownWindow) && knownWindow > now) {
+        until = knownWindow + RESET_PAD_MS;
+        resetKnown = true;
+      } else {
+        this.primaryStreak += 1;
+        until = now + PRIMARY_BACKOFF_MS[Math.min(PRIMARY_BACKOFF_MS.length - 1, this.primaryStreak - 1)];
+      }
     }
-    const window = Number.isFinite(reset) ? new Date(reset).toISOString() : null;
+    // Only a reset still ahead names this hold's window (a delayed answer
+    // from an earlier window does not).
+    const window = Number.isFinite(reset) && reset > now ? new Date(reset).toISOString() : null;
     const previous = this.budget;
     if (!previous) {
       this.budget = { kind, until: new Date(until).toISOString(), since: new Date(now).toISOString(), resetKnown, ...(window ? { windowResetAt: window } : {}), probed: false, ...(Number.isFinite(remaining) ? { remaining } : {}) };
