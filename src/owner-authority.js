@@ -471,17 +471,18 @@ export function matchConfirmationWithRefinement(text) {
 }
 
 const TARGET_KEY_FIELDS = Object.freeze([
-  "threadKey", "key", "targetKey", "fromThreadKey",
+  "id", "threadKey", "key", "targetKey", "fromThreadKey",
   "sessionId", "agentId", "questionId", "cardId", "actionId", "workId", "itemId"
 ]);
 const TARGET_SCOPE_FIELDS = Object.freeze([
-  "serverId", "host", "nodeId",
+  "serverId", "host", "nodeId", "codingNodeId",
   "name", "target", "chat", "thread", "prRef", "repo", "project", "cwd", "workspace", "workspaceId"
 ]);
-const EXACT_SCOPE_FIELDS = Object.freeze(["serverId", "host", "nodeId", "cwd", "workspaceId"]);
+const EXACT_SCOPE_FIELDS = Object.freeze(["serverId", "host", "nodeId", "codingNodeId", "cwd", "workspaceId"]);
 const TARGET_BOUND_TOOLS = new Set([
   "fleet_send_message",
   "reply_to_coding_agent",
+  "start_coding_agent",
   "fleet_thread",
   "fleet_control_session",
   "fleet_answer_question",
@@ -499,6 +500,7 @@ const CASE_SENSITIVE_TARGET_FIELDS = new Set([
   "serverId",
   "host",
   "nodeId",
+  "codingNodeId",
   "cwd",
   "workspaceId"
 ]);
@@ -551,11 +553,25 @@ function extractBatchTargetIds(args) {
 // execute against the exact same session/card/PR/project/batch target and op.
 export function extractActionTargetBinding(toolName, args) {
   const tool = String(toolName ?? "").trim();
-  const keys = extractTargetFields(args, TARGET_KEY_FIELDS);
+  const isCodingStart = tool === "start_coding_agent";
+  const keyFields = isCodingStart
+    ? TARGET_KEY_FIELDS.filter((f) => f !== "sessionId")
+    : TARGET_KEY_FIELDS;
+  const keys = extractTargetFields(args, keyFields);
   const scopes = extractTargetFields(args, TARGET_SCOPE_FIELDS);
+  if (isCodingStart || tool === "reply_to_coding_agent") {
+    const prov = normalizeTargetValue(args?.provider);
+    if (prov) scopes.provider = prov;
+    if (isCodingStart) {
+      // BuiltinCodingSupervisor.prepare() stores workspace.path in `project`.
+      const exactProject = normalizeTargetValue(args?.project, { preserveCase: true });
+      if (exactProject) scopes.project = exactProject;
+    }
+  }
   const batchIds = extractBatchTargetIds(args);
   const op = normalizeTargetValue(args?.op ?? args?.action ?? args?.operation ?? null);
-  const requiresTarget = TARGET_BOUND_TOOLS.has(tool);
+  const requiresTarget = TARGET_BOUND_TOOLS.has(tool)
+    && !(tool === "fleet_act_active_work" && op === "scan_inventory");
   const hasTarget = Object.keys(keys).length > 0 || Object.keys(scopes).length > 0 || batchIds.length > 0;
   return { toolName: tool, keys, scopes, batchIds, op, requiresTarget, hasTarget };
 }
@@ -578,14 +594,9 @@ export function matchesActionTargetBinding(binding, toolName, args) {
   const bindingKeyEntries = Object.entries(binding.keys ?? {});
   const currentKeyEntries = Object.entries(current.keys ?? {});
   if (bindingKeyEntries.length > 0) {
-    if (currentKeyEntries.length === 0) return false;
+    if (currentKeyEntries.length !== bindingKeyEntries.length) return false;
     for (const [field, expected] of bindingKeyEntries) {
-      if (Object.hasOwn(current.keys, field) && current.keys[field] !== expected) return false;
-    }
-    const anyKeyMatched = bindingKeyEntries.some(([field, expected]) => current.keys[field] === expected);
-    if (!anyKeyMatched) return false;
-    for (const [field, actual] of currentKeyEntries) {
-      if (binding.keys[field] !== actual) return false;
+      if (current.keys[field] !== expected) return false;
     }
   } else if (currentKeyEntries.length > 0 && bindingBatchIds.length === 0) {
     // Pending action bound only to scope selectors (e.g. workspace/serverId)

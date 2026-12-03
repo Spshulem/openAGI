@@ -377,6 +377,7 @@ test("AgentHost + ToolRegistry honor 'yes NN <refinement>' one-shot for bounded 
   };
 
   let turnCalls = 0;
+  let mergeCode = "22";
   const provider = {
     name: "mock",
     model: "mock-1",
@@ -402,7 +403,7 @@ test("AgentHost + ToolRegistry honor 'yes NN <refinement>' one-shot for bounded 
         assert.equal(second.result?.status, "awaiting_owner_confirmation", "one-shot grant is consumed after first refined call");
         return { text: "Sent with workflow loop refinement.", provider: "mock", model: "mock-1", toolCalls: [] };
       }
-      if (input.includes("yes 22")) {
+      if (input.includes(`yes ${mergeCode}`)) {
         assert.ok(turnContext.includes("Hard Red Line"), "Hard Red Line card is not superseded by inline refinement");
         const attempt = await toolRegistry.invoke("fleet_act_card", { cardId: "card_merge", op: "merge" }, context);
         assert.equal(attempt.result?.status, "awaiting_owner_confirmation", "Hard Red Line still requires exact code");
@@ -454,8 +455,9 @@ test("AgentHost + ToolRegistry honor 'yes NN <refinement>' one-shot for bounded 
     context: { sessionId, channel: "local", from: "user", agentId: "main" },
     ownerIntent: "merge PR #441"
   });
+  mergeCode = pendingMerge.confirmCode;
   await host.handleMessage(
-    { text: "yes 22 but squash commit message cleanly", sessionId, metadata: { thread: "supervisor" } },
+    { text: `yes ${mergeCode} but squash commit message cleanly`, sessionId, metadata: { thread: "supervisor" } },
     { principal }
   );
   assert.equal(pendingActions.get(pendingMerge.id).status, "pending", "Hard Red Line card stays pending");
@@ -471,7 +473,7 @@ test("AgentHost + ToolRegistry honor 'yes NN <refinement>' one-shot for bounded 
     ownerIntent: "delete project openAGI"
   });
   const deleteRefined = await host.confirmSpokenWithRefinement(
-    { decision: "approve", code: "33", refinement: "but keep logs" },
+    { decision: "approve", code: pendingDeleteProject.confirmCode, refinement: "but keep logs" },
     { sessionId, principal }
   );
   assert.equal(deleteRefined?.status, "hard_red_line_requires_exact_code", "arg-level Hard Red Line delete_project is blocked");
@@ -948,5 +950,114 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
     }),
     true,
     "workspace-only grant still allows refined prompt with matching workspace and serverId"
+  );
+
+  // 10. fleet_act_active_work binds strictly to `id` (both assign_orphan and ID-only resume_owner).
+  const assignBinding = extractActionTargetBinding("fleet_act_active_work", {
+    op: "assign_orphan",
+    id: "tw_A",
+    targetKey: "paseo:dev.session"
+  });
+  assert.equal(
+    matchesActionTargetBinding(assignBinding, "fleet_act_active_work", {
+      op: "assign_orphan",
+      id: "tw_B",
+      targetKey: "paseo:dev.session"
+    }),
+    false,
+    "assign_orphan refinement must reject switching Active Work item id from tw_A to tw_B"
+  );
+  assert.equal(
+    matchesActionTargetBinding(assignBinding, "fleet_act_active_work", {
+      op: "assign_orphan",
+      id: "tw_A",
+      targetKey: "paseo:dev.session",
+      note: "refined"
+    }),
+    true,
+    "assign_orphan refinement allows matching id and targetKey"
+  );
+  const resumeBinding = extractActionTargetBinding("fleet_act_active_work", {
+    op: "resume_owner",
+    id: "tw_A",
+    message: "Original ping"
+  });
+  assert.equal(resumeBinding.hasTarget, true, "ID-only resume_owner binding hasTarget=true");
+  assert.equal(
+    matchesActionTargetBinding(resumeBinding, "fleet_act_active_work", {
+      op: "resume_owner",
+      id: "tw_A",
+      message: "Refined ping"
+    }),
+    true,
+    "ID-only resume_owner refinement passes for matching id"
+  );
+  assert.equal(
+    matchesActionTargetBinding(resumeBinding, "fleet_act_active_work", {
+      op: "resume_owner",
+      id: "tw_B",
+      message: "Wrong item"
+    }),
+    false,
+    "ID-only resume_owner refinement rejects different id"
+  );
+
+  // 11. start_coding_agent excludes regenerated sessionId while binding workspaceId/codingNodeId/project/provider.
+  const codingStartBinding = extractActionTargetBinding("start_coding_agent", {
+    provider: "codex",
+    workspaceId: "ws_openagi",
+    project: "/home/dev/openAGI",
+    codingNodeId: "node_mac_1",
+    sessionId: "11111111-1111-4111-8111-111111111111",
+    message: "Initial brief"
+  });
+  assert.equal(codingStartBinding.hasTarget, true);
+  assert.equal(
+    matchesActionTargetBinding(codingStartBinding, "start_coding_agent", {
+      provider: "codex",
+      workspaceId: "ws_openagi",
+      project: "/home/dev/openAGI",
+      codingNodeId: "node_mac_1",
+      sessionId: "22222222-2222-4222-8222-222222222222",
+      message: "Refined brief"
+    }),
+    true,
+    "start_coding_agent refinement succeeds across newly generated sessionId when destination matches"
+  );
+  assert.equal(
+    matchesActionTargetBinding(codingStartBinding, "start_coding_agent", {
+      provider: "codex",
+      workspaceId: "ws_other",
+      project: "/home/dev/other",
+      codingNodeId: "node_mac_1",
+      sessionId: "33333333-3333-4333-8333-333333333333",
+      message: "Hijacked workspace"
+    }),
+    false,
+    "start_coding_agent refinement rejects different workspaceId"
+  );
+  assert.equal(
+    matchesActionTargetBinding(codingStartBinding, "start_coding_agent", {
+      provider: "codex",
+      workspaceId: "ws_openagi",
+      project: "/home/dev/openAGI",
+      codingNodeId: "node_mac_2",
+      sessionId: "44444444-4444-4444-8444-444444444444",
+      message: "Hijacked node"
+    }),
+    false,
+    "start_coding_agent refinement rejects different codingNodeId"
+  );
+  assert.equal(
+    matchesActionTargetBinding(codingStartBinding, "start_coding_agent", {
+      provider: "claude",
+      workspaceId: "ws_openagi",
+      project: "/home/dev/openAGI",
+      codingNodeId: "node_mac_1",
+      sessionId: "55555555-5555-4555-8555-555555555555",
+      message: "Swapped provider"
+    }),
+    false,
+    "start_coding_agent refinement rejects swapped provider"
   );
 });
