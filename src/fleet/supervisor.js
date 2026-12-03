@@ -5833,7 +5833,7 @@ export class FleetSupervisor {
     };
   }
 
-  async switchPaseoProvider(threadKey, { preferredProviders = ["claude", "antigravity"], reason = null, linked = null } = {}) {
+  async switchPaseoProvider(threadKey, { preferredProviders = ["claude", "codex", "antigravity"], reason = null, linked = null } = {}) {
     const cleanKey = typeof threadKey === "string" ? threadKey.trim() : "";
     const parsed = parsePaseoThreadKey(cleanKey);
     if (!parsed) {
@@ -5889,7 +5889,7 @@ export class FleetSupervisor {
         goalContext,
         preferredProviders: Array.isArray(preferredProviders) && preferredProviders.length
           ? preferredProviders
-          : ["claude", "antigravity"],
+          : ["claude", "codex", "antigravity"],
         factory: this.deps.paseoFactory,
         permissionMode: this.store.preferences()?.defaultPermissionMode ?? "bypass",
         // An earlier create whose answer never came back may have made a
@@ -8205,7 +8205,10 @@ export class FleetSupervisor {
         if (!allowsAutonomousPaseoAction(thread, config)) continue;
         if (store.mutedUntil(thread.key)) continue;
         if (classified?.state !== "infra-blocked") continue;
-        if (!["usage-limit", "session-limit", "model-limit", "logged-out"].includes(String(classified?.infraKind ?? ""))) continue;
+        const infraKind = String(classified?.infraKind ?? "");
+        const exhaustedOverload = infraKind === "overloaded"
+          && decisions.some((d) => d.threadKey === thread.key && d.action === "ask-user" && d.question?.kind === "stuck");
+        if (!["usage-limit", "session-limit", "model-limit", "logged-out"].includes(infraKind) && !exhaustedOverload) continue;
         const resetAtMs = Date.parse(thread.error?.resetAt ?? "");
         if (Number.isFinite(resetAtMs) && resetAtMs > started && resetAtMs - started <= 20 * MIN) continue;
         const sig = failoverSignature(thread);

@@ -120,3 +120,14 @@ test("a transient failure's own retry hint becomes its reset time, bounded to an
   // A cap never takes a retry hint as its reset.
   assert.equal(at("You've reached your Fable limit. Switch to another model. Try again in 5 minutes").resetAt, null);
 });
+
+test("unknown provider / unavailable model errors classify as model-limit and capacity wording as overloaded", () => {
+  assert.deepEqual(
+    classifyErrorText("[System Error] API Error: 400 unknown provider for model claude-opus-5-5.", now),
+    { kind: "model-limit", resetAt: null }
+  );
+  assert.equal(classifyErrorText("404 model_not_found: model claude-opus-5-5 does not exist", now).kind, "model-limit");
+  assert.equal(classifyErrorText("API Error: 400 unsupported model claude-opus-5-5", now).kind, "model-limit");
+  assert.equal(classifyErrorText("Selected model is currently at capacity. Try again later.", now).kind, "overloaded");
+  assert.equal(classifyErrorText("Provider capacity exhausted", now).kind, "overloaded");
+});

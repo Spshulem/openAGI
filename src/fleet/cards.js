@@ -597,6 +597,9 @@ function buildRecommendation(question, row, prRef, prefs, prMeta = null, thread 
   if (question.kind === "completed") {
     return "Session finished — inspect the result or Dismiss.";
   }
+  if (question.kind === "session-error") {
+    return "Session hit an unrecovered error — reply with recovery instructions, switch provider, or Dismiss.";
+  }
   if (question.kind === "prompt") {
     const perm = extractPermissionDetail(question, thread);
     const cmd = perm?.command ?? "";
@@ -615,7 +618,7 @@ function buildRecommendation(question, row, prRef, prefs, prMeta = null, thread 
   }
   const realOptions = (Array.isArray(question?.options) ? question.options : [])
     .map((o) => String(o ?? "").trim())
-    .filter((o) => o && !["dismiss", "later", "open thread", "opened", "wait", "skip"].includes(o.toLowerCase()));
+    .filter((o) => o && !["dismiss", "later", "open thread", "opened", "wait", "skip", "got it"].includes(o.toLowerCase()));
   if (realOptions.length > 0) {
     return `Recommend: "${humanOptionLabel(realOptions[0])}" if the caveats above look right — otherwise pick another option or reply below.`;
   }
