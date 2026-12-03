@@ -381,16 +381,20 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
   };
 }
 
-export function codexSessionExistsSync(codexHome, sessionId, knownSourcePath = null) {
+export function findCodexRolloutPathSync(codexHome, sessionId, knownSourcePath = null) {
   if (knownSourcePath) {
     try {
-      if (fs.statSync(knownSourcePath).isFile()) return true;
+      if (fs.statSync(knownSourcePath).isFile()) return knownSourcePath;
     } catch { /* fall through to sessions scan */ }
   }
-  if (!sessionId || !codexHome) return false;
+  if (!sessionId || !codexHome) return null;
   const sessionsDir = path.join(codexHome, "sessions");
   const files = walkRolloutFiles(sessionsDir, []);
-  return files.some((f) => extractSessionIdFromFilename(f) === sessionId);
+  return files.find((f) => extractSessionIdFromFilename(f) === sessionId) ?? null;
+}
+
+export function codexSessionExistsSync(codexHome, sessionId, knownSourcePath = null) {
+  return Boolean(findCodexRolloutPathSync(codexHome, sessionId, knownSourcePath));
 }
 
 export function classifyCodexExecutability({

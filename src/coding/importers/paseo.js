@@ -7,6 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import { repoFromRemote } from "../../fleet/contracts.js";
 import { isSecretFile, redactCodingText, stripSecretFields } from "../redact.js";
+import { provenanceKey } from "../store.js";
+import { findClaudeTranscriptPathSync, parseClaudeTranscriptChunk } from "./claude.js";
+import { findCodexRolloutPathSync, parseCodexRolloutChunk } from "./codex.js";
 
 function normalizePaseoRepoSlug(projectKey) {
   const raw = typeof projectKey === "string" ? projectKey.trim() : "";
@@ -92,10 +95,13 @@ function readJsonSafe(filePath) {
 
 export async function scanPaseoSource({
   paseoHome = process.env.PASEO_HOME || path.join(os.homedir(), ".paseo"),
+  codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
+  claudeHome = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"),
   hostNodeId = "local",
   serverId = "local",
   timelineFetcher = null,
   includeArchived = true,
+  includeThinking = false,
   sinceMs = 0
 } = {}) {
   const skippedSecretFiles = [];
@@ -229,11 +235,54 @@ export async function scanPaseoSource({
         createdAt: sanitized.createdAt ?? updatedAt,
         updatedAt,
         estimatedBytes: fs.statSync(full).size,
-        loadEvents: async () => {
+        loadEvents: async ({ startByteOffset = 0, expectedInode = null } = {}) => {
           // Paseo v0.18.1 treats agent-timelines/ as obsolete: hydrate from
-          // live Paseo RPC when available; otherwise return [] and let Tier-1
-          // dedup merge the underlying Codex/Claude JSONL transcript cleanly.
-          if (typeof timelineFetcher !== "function") return { events: [], redactedTokens: 0 };
+          // live Paseo RPC when available; otherwise fall back directly to the
+          // aliased local Codex/Claude transcript so Paseo-only imports still
+          // populate canonical history (Tier-1 sourceEventKey dedup prevents
+          // duplicates when Codex/Claude are also selected).
+          if (typeof timelineFetcher !== "function") {
+            for (const alias of aliases) {
+              if (alias.sourceKind === "codex" && alias.externalId) {
+                const rolloutPath = findCodexRolloutPathSync(codexHome, alias.externalId);
+                if (rolloutPath) {
+                  const parsed = parseCodexRolloutChunk(rolloutPath, {
+                    startByteOffset,
+                    expectedInode,
+                    sessionId: alias.externalId
+                  });
+                  const codexProvId = provenanceKey("codex", hostNodeId, alias.externalId);
+                  return {
+                    events: parsed.events.map((ev) => ({ ...ev, provenanceId: ev.provenanceId ?? codexProvId })),
+                    redactedTokens: parsed.redactedTokens,
+                    nextByteOffset: parsed.nextByteOffset,
+                    inode: parsed.inode,
+                    providerFallback: "codex"
+                  };
+                }
+              }
+              if (alias.sourceKind === "claude" && alias.externalId) {
+                const claudePath = findClaudeTranscriptPathSync(claudeHome, alias.externalId);
+                if (claudePath) {
+                  const parsed = parseClaudeTranscriptChunk(claudePath, {
+                    startByteOffset,
+                    expectedInode,
+                    sessionId: alias.externalId,
+                    includeThinking
+                  });
+                  const claudeProvId = provenanceKey("claude", hostNodeId, alias.externalId);
+                  return {
+                    events: parsed.events.map((ev) => ({ ...ev, provenanceId: ev.provenanceId ?? claudeProvId })),
+                    redactedTokens: parsed.redactedTokens,
+                    nextByteOffset: parsed.nextByteOffset,
+                    inode: parsed.inode,
+                    providerFallback: "claude"
+                  };
+                }
+              }
+            }
+            return { events: [], redactedTokens: 0 };
+          }
           const rows = await timelineFetcher({ serverId, agentId: sanitized.id, record: sanitized });
           const events = [];
           let localRedacted = 0;

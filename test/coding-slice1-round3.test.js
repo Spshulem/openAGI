@@ -1427,4 +1427,55 @@ test("PR #426 round-14 regressions: thinking coverage across true->append->false
   const expEventsA = store.readAllEvents(expChatA);
   assert.equal(expEventsA.length, 21, `expected all 21 messages after snapshot expiry recovery, got ${expEventsA.length}`);
   assert.ok(expEventsA.some((e) => e.text === "Session A appended msg 21"));
+
+  // 4. Paseo-only import (without timelineFetcher) resolves aliased local & remote Claude/Codex transcripts automatically
+  const paseoOnlyHome = path.join(tmp, "paseo-only-r14");
+  const paseoOnlyClaude = path.join(tmp, "paseo-only-claude-r14");
+  fs.mkdirSync(path.join(paseoOnlyHome, "agents"), { recursive: true });
+  fs.mkdirSync(path.join(paseoOnlyClaude, "projects", "p-po"), { recursive: true });
+  const poSid = "claude-paseo-only-14";
+  fs.writeFileSync(
+    path.join(paseoOnlyHome, "agents", "ag_po_14.json"),
+    JSON.stringify({
+      id: "ag_po_14",
+      title: "Paseo Only Agent",
+      cwd: workDir,
+      provider: "claude",
+      status: "running",
+      persistence: { provider: "claude", sessionId: poSid },
+      createdAt: "2026-12-03T19:20:00.000Z",
+      updatedAt: "2026-12-03T19:20:01.000Z"
+    }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(paseoOnlyClaude, "projects", "p-po", `${poSid}.jsonl`),
+    JSON.stringify({
+      type: "user",
+      uuid: "po-u1",
+      cwd: workDir,
+      timestamp: "2026-12-03T19:20:02.000Z",
+      message: { content: [{ type: "text", text: "Loaded via Paseo-only fallback!" }] }
+    }) + "\n",
+    "utf8"
+  );
+  const poJob = await runImport({
+    store,
+    hostNodeId: "local",
+    sources: ["paseo"],
+    roots: { paseoHome: paseoOnlyHome, claudeHome: paseoOnlyClaude }
+  });
+  assert.equal(poJob.counts.eventsAppended, 1, "Paseo-only import must load aliased Claude transcript events when no timelineFetcher is supplied");
+  const poChatId = store.resolveProvenance("paseo", "local", "local.ag_po_14");
+  assert.equal(store.readAllEvents(poChatId)[0].text, "Loaded via Paseo-only fallback!");
+  // Subsequent Claude import deduplicates cleanly with 0 duplicates!
+  const poDedup = await runImport({
+    store,
+    hostNodeId: "local",
+    sources: ["claude"],
+    roots: { claudeHome: paseoOnlyClaude },
+    claudeBinaryAvailable: true
+  });
+  assert.equal(poDedup.counts.eventsAppended, 0);
+  assert.equal(store.readAllEvents(poChatId).length, 1);
 });

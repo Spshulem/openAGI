@@ -233,25 +233,29 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, expe
   };
 }
 
-export function claudeSessionExistsSync(claudeHome, sessionId, knownSourcePath = null) {
+export function findClaudeTranscriptPathSync(claudeHome, sessionId, knownSourcePath = null) {
   if (knownSourcePath) {
     try {
-      if (fs.statSync(knownSourcePath).isFile()) return true;
+      if (fs.statSync(knownSourcePath).isFile()) return knownSourcePath;
     } catch { /* fall through to projects scan */ }
   }
-  if (!sessionId || !claudeHome) return false;
+  if (!sessionId || !claudeHome) return null;
   const projectsDir = path.join(claudeHome, "projects");
   let projDirs = [];
-  try { projDirs = fs.readdirSync(projectsDir, { withFileTypes: true }); } catch { return false; }
+  try { projDirs = fs.readdirSync(projectsDir, { withFileTypes: true }); } catch { return null; }
   const targetName = `${sessionId}.jsonl`;
   for (const dir of projDirs) {
     if (!dir.isDirectory()) continue;
     const candidate = path.join(projectsDir, dir.name, targetName);
     try {
-      if (fs.statSync(candidate).isFile()) return true;
+      if (fs.statSync(candidate).isFile()) return candidate;
     } catch { /* continue */ }
   }
-  return false;
+  return null;
+}
+
+export function claudeSessionExistsSync(claudeHome, sessionId, knownSourcePath = null) {
+  return Boolean(findClaudeTranscriptPathSync(claudeHome, sessionId, knownSourcePath));
 }
 
 export function classifyClaudeExecutability({

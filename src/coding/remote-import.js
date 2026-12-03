@@ -224,10 +224,13 @@ export function createCodingImportCapability({
     if (activeSources.includes("paseo")) {
       scans.push(await scanPaseoSource({
         paseoHome: roots.paseoHome,
+        codexHome: roots.codexHome,
+        claudeHome: roots.claudeHome,
         hostNodeId,
         serverId: roots.paseoServerId ?? hostNodeId,
         timelineFetcher,
         includeArchived,
+        includeThinking: selection?.includeThinking === true,
         sinceMs
       }));
     }
@@ -579,7 +582,8 @@ export async function pullRemoteImport({
       const prevThinkingCovered = wm?.thinkingCoveredByteOffset != null
         ? (Number(wm.thinkingCoveredByteOffset) || 0)
         : (wm?.includeThinking === true ? prevByteOffset : 0);
-      const needsThinkingBackfill = wmSource === "claude"
+      const tracksThinking = wmSource === "claude" || wm?.thinkingCoveredByteOffset != null;
+      const needsThinkingBackfill = tracksThinking
         && includeThinking
         && prevThinkingCovered < prevByteOffset;
       out[k] = {
@@ -848,7 +852,7 @@ export async function pullRemoteImport({
             continue;
           }
         }
-        const res = await store.appendEvent(chatId, { ...readyEvent, provenanceId: primaryKey }, { dedupe: true });
+        const res = await store.appendEvent(chatId, { ...readyEvent, provenanceId: readyEvent.provenanceId ?? primaryKey }, { dedupe: true });
         if (res.appended) eventsAppended += 1;
         else if (res.deduped) eventsDeduped += 1;
       }
@@ -891,9 +895,12 @@ export async function pullRemoteImport({
         const inodeChanged = Boolean(prevWm?.inode && item.watermark.inode && Number(prevWm.inode) !== Number(item.watermark.inode));
         const baseThinkingCovered = inodeChanged ? 0 : Math.min(prevThinkingCovered, nextByteOffset);
         const nextThinkingCovered = includeThinking ? nextByteOffset : baseThinkingCovered;
+        const tracksThinking = m.sourceKind === "claude"
+          || prevWm?.thinkingCoveredByteOffset != null
+          || (m.sourceKind === "paseo" && (m.aliases ?? []).some((a) => a.sourceKind === "claude"));
         store.saveWatermark(item.watermark.key, {
           ...item.watermark,
-          ...(m.sourceKind === "claude"
+          ...(tracksThinking
             ? {
                 includeThinking: nextThinkingCovered >= nextByteOffset,
                 thinkingCoveredByteOffset: nextThinkingCovered

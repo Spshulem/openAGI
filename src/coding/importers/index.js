@@ -79,10 +79,13 @@ async function scanSelectedSources({
   if (activeSources.includes("paseo")) {
     scans.push(await scanPaseoSource({
       paseoHome: roots.paseoHome ?? (process.env.PASEO_HOME || path.join(home, ".paseo")),
+      codexHome: roots.codexHome ?? (process.env.CODEX_HOME || path.join(home, ".codex")),
+      claudeHome: roots.claudeHome ?? (process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude")),
       hostNodeId,
       serverId: roots.paseoServerId ?? hostNodeId,
       timelineFetcher,
       includeArchived,
+      includeThinking,
       sinceMs
     }));
   }
@@ -635,7 +638,10 @@ export async function runImport({
     const prevThinkingCovered = prevWm?.thinkingCoveredByteOffset != null
       ? (Number(prevWm.thinkingCoveredByteOffset) || 0)
       : (prevWm?.includeThinking === true ? prevByteOffset : 0);
-    const needsThinkingBackfill = c.sourceKind === "claude"
+    const tracksThinkingBefore = c.sourceKind === "claude"
+      || prevWm?.thinkingCoveredByteOffset != null
+      || (c.sourceKind === "paseo" && (c.aliases ?? []).some((a) => a.sourceKind === "claude"));
+    const needsThinkingBackfill = tracksThinkingBefore
       && includeThinking
       && prevThinkingCovered < prevByteOffset;
     const startByteOffset = needsThinkingBackfill
@@ -649,7 +655,7 @@ export async function runImport({
     for (const ev of loaded?.events ?? []) {
       const res = await store.appendEvent(chat.chatId, {
         ...ev,
-        provenanceId: primaryKey
+        provenanceId: ev.provenanceId ?? primaryKey
       }, { dedupe: true });
       redactedTokens += res.redactedCount ?? 0;
       if (res.appended) eventsAppended += 1;
@@ -666,6 +672,7 @@ export async function runImport({
       const inodeChanged = Boolean(expectedInode && loaded.inode && Number(expectedInode) !== Number(loaded.inode));
       const baseThinkingCovered = inodeChanged ? 0 : Math.min(prevThinkingCovered, nextByteOffset);
       const nextThinkingCovered = includeThinking ? nextByteOffset : baseThinkingCovered;
+      const tracksThinking = c.sourceKind === "claude" || loaded?.providerFallback === "claude" || prevWm?.thinkingCoveredByteOffset != null;
       store.saveWatermark(wmKey, {
         hostNodeId: c.hostNodeId,
         sourceKind: c.sourceKind,
@@ -673,7 +680,7 @@ export async function runImport({
         filePath: c.sourcePath ?? null,
         inode: loaded.inode ?? 0,
         byteOffset: nextByteOffset,
-        ...(c.sourceKind === "claude"
+        ...(tracksThinking
           ? {
               includeThinking: nextThinkingCovered >= nextByteOffset,
               thinkingCoveredByteOffset: nextThinkingCovered
