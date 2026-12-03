@@ -449,7 +449,7 @@ export class CodingChatQueue {
               this._save(chatId);
               this._emit(chatId);
               break;
-            } else if (err instanceof LeaseConflictError || err?.code === "lease_held") {
+            } else if (err?.code === "lease_held") {
               next.status = "queued";
               next.error = err.message;
               next.revision += 1;
@@ -458,6 +458,11 @@ export class CodingChatQueue {
               this._emit(chatId);
               this._scheduleLeaseRetry(chatId);
               break;
+            } else if (err instanceof LeaseConflictError) {
+              // Mid-execution lease loss (lease_lost / stale_fencing_token): side effects may
+              // already have occurred, so NEVER auto-replay the turn.
+              next.status = "interrupted";
+              next.error = `Writer lease lost during execution; review before retrying: ${err.message}`;
             } else {
               next.status = "failed_recoverable";
               next.error = err?.message ?? String(err);

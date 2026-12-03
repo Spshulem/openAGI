@@ -6,7 +6,7 @@
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import { createCanonicalId } from "./store.js";
-import { redactCodingText } from "./redact.js";
+import { redactCodingText, stripSecretFields } from "./redact.js";
 
 export class CodingApprovalStore {
   constructor({ dir, now = () => Date.now(), onEvent = () => {} } = {}) {
@@ -44,6 +44,7 @@ export class CodingApprovalStore {
     filePath = null,
     diffPreview = null,
     options = [],
+    questions = null,
     readOnlyExternal = false,
     externalGuidance = null,
     onResolve = null
@@ -67,7 +68,8 @@ export class CodingApprovalStore {
       command: command ? redactCodingText(command).text.slice(0, 1000) : null,
       filePath: filePath ? redactCodingText(filePath).text.slice(0, 300) : null,
       diffPreview: diffPreview ? redactCodingText(diffPreview).text.slice(0, 4000) : null,
-      options: Array.isArray(options) ? options.slice(0, 6) : [],
+      options: Array.isArray(options) ? options.slice(0, 6).map((o) => redactCodingText(String(o)).text.slice(0, 120)) : [],
+      ...(Array.isArray(questions) && questions.length > 0 ? { questions: stripSecretFields(questions).value } : {}),
       readOnlyExternal: Boolean(readOnlyExternal),
       externalGuidance: externalGuidance ?? (isAgyStandalone ? "Approve in Antigravity app" : null),
       status: "pending",

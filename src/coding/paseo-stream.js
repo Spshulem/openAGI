@@ -38,7 +38,9 @@ export function buildPaseoPermissionResponse(perm, { decision, answer } = {}) {
       answers = cleanAnswer;
     } else {
       const answerText = String(cleanAnswer ?? cleanDecision ?? "").trim();
-      const questions = Array.isArray(perm?.questions) ? perm.questions : [];
+      const questions = Array.isArray(perm?.input?.questions)
+        ? perm.input.questions
+        : (Array.isArray(perm?.questions) ? perm.questions : []);
       if (questions.length === 1) {
         const key = String(questions[0]?.header || "Question 1");
         answers[key] = answerText;
@@ -222,15 +224,45 @@ export class PaseoStreamBridge {
 
     if (frame.type === "permission_request" && frame.permission) {
       const perm = frame.permission;
+      const rawQuestions = Array.isArray(perm.input?.questions)
+        ? perm.input.questions
+        : (Array.isArray(perm.questions) ? perm.questions : []);
+      const questions = rawQuestions
+        .filter((q) => q && typeof q === "object")
+        .slice(0, 8)
+        .map((q, idx) => ({
+          header: redactCodingText(String(q.header || `Question ${idx + 1}`)).text.slice(0, 80),
+          question: redactCodingText(String(q.question || q.prompt || q.text || "")).text.slice(0, 400),
+          options: Array.isArray(q.options)
+            ? q.options.slice(0, 8).map((opt) => (
+                typeof opt === "string"
+                  ? { label: redactCodingText(opt).text.slice(0, 120) }
+                  : {
+                      label: redactCodingText(String(opt?.label ?? opt?.value ?? "")).text.slice(0, 120),
+                      ...(opt?.description ? { description: redactCodingText(String(opt.description)).text.slice(0, 240) } : {})
+                    }
+              )).filter((o) => o.label)
+            : [],
+          multiSelect: Boolean(q.multiSelect)
+        }));
+      const defaultTitle = perm.title
+        ?? perm.name
+        ?? (questions[0]?.question || questions[0]?.header || "Tool permission requested");
+      const cardOptions = Array.isArray(perm.actions) && perm.actions.length > 0
+        ? perm.actions.map((a) => a.label)
+        : (questions.length === 1 && questions[0].options.length > 0
+            ? questions[0].options.map((o) => o.label)
+            : ["Approve", "Deny"]);
       const card = this.approvalStore.raise({
         approvalId: `apr_paseo_${perm.id}`,
         chatId,
         sourceKind: "paseo",
         kind: perm.kind ?? "tool",
-        title: redactCodingText(perm.title ?? perm.name ?? "Tool permission requested").text,
+        title: redactCodingText(defaultTitle).text,
         command: perm.command ?? perm.input?.command ? redactCodingText(perm.command ?? perm.input?.command).text : null,
         filePath: perm.filePath ?? perm.input?.file_path ? redactCodingText(perm.filePath ?? perm.input?.file_path).text : null,
-        options: Array.isArray(perm.actions) ? perm.actions.map((a) => a.label) : ["Approve", "Deny"],
+        options: cardOptions,
+        ...(questions.length > 0 ? { questions } : {}),
         onResolve: async ({ decision, answer }) => {
           const response = buildPaseoPermissionResponse(perm, { decision, answer });
           const api = this.client?.agents ?? this.client;

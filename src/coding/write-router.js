@@ -136,8 +136,8 @@ export class CodingWriteRouter {
   }
 
   async sendTurn({ chatId, requestId, text, senderDevice = "mac", activeTurnBehavior = "queue", signal = null } = {}) {
-    const chat = this.store.getChat(chatId);
-    const { runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat);
+    let chat = this.store.getChat(chatId);
+    let { runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat);
 
     const lease = this.leaseManager.acquire({
       chatId,
@@ -173,6 +173,19 @@ export class CodingWriteRouter {
     renewTimer.unref?.();
 
     try {
+      // Revalidate binding AFTER acquiring write authority so a failover that
+      // completed during async preflight never dispatches to a parked predecessor.
+      const freshChat = this.store.getChat(chatId);
+      if (!freshChat) {
+        throw new WriteRouteRefusedError("chat_not_found", `Unknown chatId: ${chatId}`, { status: 404 });
+      }
+      const bindingChanged = JSON.stringify(freshChat.executionBinding ?? null) !== JSON.stringify(chat.executionBinding ?? null)
+        || freshChat.executionState !== chat.executionState
+        || freshChat.workspaceId !== chat.workspaceId;
+      if (bindingChanged) {
+        chat = freshChat;
+        ({ runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat));
+      }
       await this.store.appendEvent(chatId, {
         type: "message",
         role: "user",

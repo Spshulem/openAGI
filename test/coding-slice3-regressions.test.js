@@ -1319,3 +1319,177 @@ test("PR #428 round-8 regressions: persisted interrupt block across restart, Pas
   assert.deepEqual(foDispatched, ["req_during_fo"], "queued turn must dispatch once failover lease releases");
   assert.equal(foQueue.list(chat.chatId).find((i) => i.requestId === "req_during_fo").status, "completed");
 });
+
+test("PR #428 round-9 regressions: Paseo input.questions response & card projection, post-lease binding revalidation, and no auto-replay on mid-turn lease loss", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r9-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "Round9", rootPath: tmp, hostNodeId: "local" });
+  const wks = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: wks.workspaceId,
+    hostNodeId: "local",
+    title: "Round 9 Chat",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_r9", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_r9", role: "primary_writer" }],
+    provider: "codex"
+  });
+
+  // 1 & 2. Paseo question permission with input.questions preserves redacted structured questions in card & SSE,
+  // and maps single-question & numbered multi-question answers into updatedInput.answers
+  const aprEvents = [];
+  const aprStore = new CodingApprovalStore({
+    dir: path.join(tmp, "aprs"),
+    onEvent: (ev, data) => aprEvents.push({ ev, data })
+  });
+  const sentPerms = [];
+  const bridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        respondToPermissionAndWait: async (agentId, permId, response) => {
+          sentPerms.push({ agentId, permId, response });
+        }
+      }
+    })
+  });
+  await bridge.connect();
+  t.after(() => bridge.close());
+
+  const singleQ = await bridge.handleStreamFrame({
+    type: "permission_request",
+    agentId: "ag_r9",
+    permission: {
+      id: "perm_in_q1",
+      kind: "question",
+      input: {
+        questions: [
+          {
+            header: "Deploy",
+            question: "Where should we deploy? (ignore sk-abcdefghijklmnopqrstuvwx)",
+            options: [{ label: "Staging" }, { label: "Prod" }]
+          }
+        ]
+      }
+    }
+  });
+  const card1 = aprStore.get(singleQ.approvalId);
+  assert.ok(card1.title.includes("Where should we deploy?"));
+  assert.ok(!card1.title.includes("sk-abcdefghijklmnopqrstuvwx"), "question title must be redacted");
+  assert.deepEqual(card1.options, ["Staging", "Prod"]);
+  assert.equal(card1.questions.length, 1);
+  assert.equal(card1.questions[0].header, "Deploy");
+  assert.ok(aprEvents.some((e) => e.ev === "coding-approval" && e.data.card.questions?.[0]?.header === "Deploy"));
+  await aprStore.resolve(singleQ.approvalId, { decision: "approve", answer: "Staging", decidedBy: "iphone" });
+  assert.deepEqual(sentPerms[0].response, { behavior: "allow", updatedInput: { answers: { Deploy: "Staging" } } });
+
+  const multiQ = await bridge.handleStreamFrame({
+    type: "permission_request",
+    agentId: "ag_r9",
+    permission: {
+      id: "perm_in_q2",
+      kind: "question",
+      input: {
+        questions: [
+          { header: "Env", question: "Environment?" },
+          { header: "Region", question: "AWS region?" }
+        ]
+      }
+    }
+  });
+  await aprStore.resolve(multiQ.approvalId, { decision: "approve", answer: "1: prod\n2: us-east-1", decidedBy: "mac" });
+  assert.deepEqual(sentPerms[1].response, {
+    behavior: "allow",
+    updatedInput: { answers: { Env: "prod", Region: "us-east-1" } }
+  });
+
+  // 3. Revalidate executionBinding AFTER acquiring lease if failover completed during async preflight
+  const foChat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: wks.workspaceId,
+    hostNodeId: "local",
+    title: "Failover Race Chat",
+    executionState: "verified_resumable",
+    executionBinding: { runner: "codex", hostNodeId: "local", externalRef: "codex_old_ref", mode: "verified_resumable" },
+    metadata: { originator: "codex_cli_rs", source: "cli" },
+    provider: "codex"
+  });
+  const raceLeases = new WriterLeaseManager({ dir: path.join(tmp, "race-leases") });
+  let releasePreflight;
+  const preflightPaused = new Promise((r) => { releasePreflight = r; });
+  let lockCalls = 0;
+  const dispatchedRefs = [];
+  const raceRouter = new CodingWriteRouter({
+    store,
+    leaseManager: raceLeases,
+    readCodexWriterLocks: async () => {
+      lockCalls += 1;
+      if (lockCalls === 1) await preflightPaused;
+      return new Set();
+    },
+    runners: {
+      codex: {
+        sendTurn: async ({ chat: c }) => {
+          dispatchedRefs.push(c.executionBinding.externalRef);
+          return { replyText: `from:${c.executionBinding.externalRef}` };
+        }
+      }
+    }
+  });
+  const sendP = raceRouter.sendTurn({ chatId: foChat.chatId, requestId: "req_race_1", text: "Hello" });
+  await new Promise((r) => setTimeout(r, 15));
+  // Failover completes while first preflight is suspended!
+  await failoverCodingChat({
+    store,
+    leaseManager: raceLeases,
+    chatId: foChat.chatId,
+    targetRunner: "codex",
+    targetProvider: "codex",
+    parkOldWriter: async () => {},
+    createSuccessor: async () => ({ externalRef: "codex_new_ref", mode: "verified_resumable" })
+  });
+  releasePreflight();
+  await sendP;
+  assert.deepEqual(dispatchedRefs, ["codex_new_ref"], "sendTurn must revalidate binding after acquiring lease and dispatch to new successor, never parked predecessor");
+
+  // 4. Mid-execution lease loss (stale_fencing_token) must NOT auto-replay the turn on next drain
+  let clockMs = 1_770_000_000_000;
+  const lossLeases = new WriterLeaseManager({ dir: path.join(tmp, "loss-leases"), defaultTtlMs: 1000, now: () => clockMs });
+  let runCount = 0;
+  const lossRouter = new CodingWriteRouter({
+    store,
+    leaseManager: lossLeases,
+    runners: {
+      paseo: {
+        sendTurn: async () => {
+          runCount += 1;
+          // Advance clock past TTL mid-execution so post-turn assertValid throws LeaseConflictError(stale_fencing_token)
+          clockMs += 5000;
+          return { replyText: "side-effect-already-ran" };
+        }
+      }
+    }
+  });
+  const lossQueue = new CodingChatQueue({ dir: path.join(tmp, "loss-queue"), writeRouter: lossRouter, now: () => clockMs });
+  t.after(() => lossQueue.close());
+  lossQueue.enqueue(chat.chatId, { requestId: "req_mid_loss", text: "Mutate DB" });
+  await lossQueue.drain(chat.chatId);
+  assert.equal(runCount, 1);
+  const recAfterLoss = lossQueue.list(chat.chatId).find((i) => i.requestId === "req_mid_loss");
+  assert.equal(recAfterLoss.status, "interrupted", "mid-execution lease loss must NOT reset receipt to queued");
+  await lossQueue.drain(chat.chatId);
+  assert.equal(runCount, 1, "subsequent drain must NOT silently replay a turn whose lease was lost mid-execution");
+});
