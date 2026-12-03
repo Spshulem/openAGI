@@ -25,6 +25,7 @@ final class CodingWorkspaceClient: ObservableObject {
   private var projectsRequestGeneration: Int = 0
   private var chatsRequestGeneration: Int = 0
   private var searchRequestGeneration: Int = 0
+  private var eventsRequestGenerationByChat: [String: Int] = [:]
 
   private var baseURL: URL { baseURLOverride ?? AppState.shared.baseURL }
 
@@ -167,29 +168,54 @@ final class CodingWorkspaceClient: ObservableObject {
     }
   }
 
+  private func nextEventsGeneration(for chatId: String) -> Int {
+    let next = (eventsRequestGenerationByChat[chatId] ?? 0) + 1
+    eventsRequestGenerationByChat[chatId] = next
+    return next
+  }
+
   func loadEvents(chatId: String, beforeSeq: Int? = nil) async {
+    let generation = nextEventsGeneration(for: chatId)
+    await loadEvents(chatId: chatId, beforeSeq: beforeSeq, generation: generation)
+  }
+
+  private func loadEvents(chatId: String, beforeSeq: Int?, generation: Int) async {
     do {
       let query = beforeSeq.map { "?beforeSeq=\($0)&limit=100" } ?? "?limit=100"
       let res = try await request(CodingEventsResponse.self, path: "/coding/api/chats/\(chatId)/events\(query)")
-      if let _ = beforeSeq, let existing = eventsByChat[chatId] {
+      guard generation == eventsRequestGenerationByChat[chatId] else { return }
+      if beforeSeq != nil, let existing = eventsByChat[chatId] {
         let seen = Set(existing.map(\.eventId))
         let older = res.events.filter { !seen.contains($0.eventId) }
         eventsByChat[chatId] = older + existing
+        hasMoreEventsByChat[chatId] = res.hasMore
+      } else if let existing = eventsByChat[chatId], !existing.isEmpty {
+        // Preserve already-loaded older pages while merging the latest tail.
+        let incomingIds = Set(res.events.map(\.eventId))
+        let retainedOlder = existing.filter { !incomingIds.contains($0.eventId) }
+        eventsByChat[chatId] = (retainedOlder + res.events).sorted { $0.seq < $1.seq }
+        if retainedOlder.isEmpty {
+          hasMoreEventsByChat[chatId] = res.hasMore
+        }
       } else {
         eventsByChat[chatId] = res.events
+        hasMoreEventsByChat[chatId] = res.hasMore
       }
-      hasMoreEventsByChat[chatId] = res.hasMore
     } catch {
-      errorMessage = error.localizedDescription
+      if generation == eventsRequestGenerationByChat[chatId] {
+        errorMessage = error.localizedDescription
+      }
     }
   }
 
   @discardableResult
   func loadEventsContaining(chatId: String, targetEventId: String, maxPages: Int = 25) async -> Bool {
+    let generation = nextEventsGeneration(for: chatId)
     if (eventsByChat[chatId] ?? []).contains(where: { $0.eventId == targetEventId }) {
       return true
     }
-    await loadEvents(chatId: chatId, beforeSeq: nil)
+    await loadEvents(chatId: chatId, beforeSeq: nil, generation: generation)
+    guard generation == eventsRequestGenerationByChat[chatId] else { return false }
     if (eventsByChat[chatId] ?? []).contains(where: { $0.eventId == targetEventId }) {
       return true
     }
@@ -199,7 +225,8 @@ final class CodingWorkspaceClient: ObservableObject {
           let firstSeq = eventsByChat[chatId]?.first?.seq
     {
       let beforeCount = eventsByChat[chatId]?.count ?? 0
-      await loadEvents(chatId: chatId, beforeSeq: firstSeq)
+      await loadEvents(chatId: chatId, beforeSeq: firstSeq, generation: generation)
+      guard generation == eventsRequestGenerationByChat[chatId] else { return false }
       pagesLoaded += 1
       if (eventsByChat[chatId] ?? []).contains(where: { $0.eventId == targetEventId }) {
         return true
@@ -207,6 +234,7 @@ final class CodingWorkspaceClient: ObservableObject {
       let afterCount = eventsByChat[chatId]?.count ?? 0
       if afterCount <= beforeCount { break }
     }
+    guard generation == eventsRequestGenerationByChat[chatId] else { return false }
     return (eventsByChat[chatId] ?? []).contains(where: { $0.eventId == targetEventId })
   }
 

@@ -231,11 +231,9 @@ struct CodingWorkspaceView: View {
               selectedChatId = hit.chatId
               highlightedChatId = hit.chatId
               highlightedEventId = hit.eventId
-              Task {
-                _ = await client.fetchChat(chatId: hit.chatId)
-                let loaded = await client.loadEventsContaining(chatId: hit.chatId, targetEventId: hit.eventId)
-                if loaded && selectedChatId == hit.chatId && highlightedChatId == hit.chatId && highlightedEventId == hit.eventId {
-                  scrollRequestCounter += 1
+              if client.chat(for: hit.chatId) == nil {
+                Task {
+                  _ = await client.fetchChat(chatId: hit.chatId)
                 }
               }
             } label: {
