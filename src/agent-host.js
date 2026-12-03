@@ -674,6 +674,7 @@ export class AgentHost {
             responseId: modelResult.id,
             outputId: output.id,
             outcomeId: outcomeRecord?.id ?? null,
+            ...(modelResult.stoppedAtProviderFailure ? { stoppedAtProviderFailure: modelResult.stoppedAtProviderFailure } : {}),
             ...(requestId ? { requestId } : {}),
             // An owner turn that read nothing untrusted: the next owner turn
             // may count this reply as clean history.
@@ -747,6 +748,7 @@ export class AgentHost {
         model: modelResult.model,
         configured: this.modelProvider.isConfigured()
       },
+      ...(modelResult.stoppedAtProviderFailure ? { stoppedAtProviderFailure: modelResult.stoppedAtProviderFailure } : {}),
       output
     };
     } catch (error) {
