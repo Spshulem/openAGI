@@ -24,6 +24,8 @@ import {
 import { chooseRoute } from "./policy.js";
 import { readThreadConversation } from "./conversation.js";
 import { normalizePaseoImages, readHostModelUsageCounts, resolveDefaultPaseoModeId, selectBestPaseoModel, titlesMatchForFailover } from "./paseo-delivery.js";
+import { enforceCreatedPaseoSessionSettings } from "./paseo-settings.js";
+import { ownerStandingRules } from "../owner-guidance.js";
 import { collectArchiveThreads } from "./search.js";
 import { hostApi, isLocalPaseoUrl, paseoThread, withPaseo } from "./sources/paseo.js";
 
@@ -1269,10 +1271,47 @@ function tokenizeMatchQuery(value) {
     .filter(Boolean);
 }
 
+const COMPLEX_EFFORT_PROMPT_RE = /\b(?:architect(?:ure|ural)?|root[- ]?cause|security\s+audit|audit|migrat(?:e|ion)|multi[- ]?pr|refactor|investigat(?:e|ion)|reliability\s+incident|deep\s+dive|spec\b|system\s+design|race\s+condition|deadlock)\b/i;
+
+function extractOwnerRuleEffort(ownerRules = []) {
+  for (const rule of Array.isArray(ownerRules) ? ownerRules : []) {
+    const text = String(typeof rule === "string" ? rule : (rule?.content ?? "")).trim();
+    if (!text) continue;
+    if (/\b(?:extra[- ]?high|xhigh)\b[^.!?\n]{0,40}\b(?:effort|thinking|reasoning|default)\b|\b(?:effort|thinking|reasoning)\b[^.!?\n]{0,40}\b(?:extra[- ]?high|xhigh)\b/i.test(text)) {
+      return "xhigh";
+    }
+    if (/\b(?:max(?:imum)?)\b[^.!?\n]{0,40}\b(?:effort|thinking|reasoning)\b|\b(?:effort|thinking|reasoning)\b[^.!?\n]{0,40}\b(?:max(?:imum)?)\b/i.test(text)) {
+      return "max";
+    }
+    if (/\b(?:high)\b[^.!?\n]{0,40}\b(?:effort|thinking|reasoning|default)\b|\b(?:effort|thinking|reasoning)\b[^.!?\n]{0,40}\b(?:high)\b/i.test(text)) {
+      return "high";
+    }
+  }
+  return null;
+}
+
+export function resolveEffectiveSessionEffort({
+  effort = null,
+  prompt = "",
+  preferences = null,
+  ownerRules = []
+} = {}) {
+  const explicit = normalizeEffortId(effort);
+  if (explicit) return explicit;
+  const fromRule = extractOwnerRuleEffort(ownerRules);
+  if (fromRule) return fromRule;
+  const prefEffort = normalizeEffortId(preferences?.defaultEffort) ?? "high";
+  if (prefEffort === "high" && COMPLEX_EFFORT_PROMPT_RE.test(String(prompt ?? ""))) {
+    return "xhigh";
+  }
+  return prefEffort;
+}
+
 function normalizeEffortId(raw) {
   const clean = String(raw ?? "").trim().toLowerCase();
   if (!clean) return null;
   if (clean === "med") return "medium";
+  if (clean === "extra high" || clean === "extra-high") return "xhigh";
   if (clean === "maximum") return "max";
   return clean;
 }
@@ -1284,7 +1323,8 @@ function matchThinkingOptionId(modelObj, effort) {
   if (opts.length === 0) return norm;
   const aliases = norm === "max" ? ["max", "xhigh", "high"]
     : norm === "xhigh" ? ["xhigh", "max", "high"]
-      : [norm];
+      : norm === "high" ? ["high", "xhigh", "max"]
+        : [norm];
   for (const candidate of aliases) {
     const exact = opts.find((o) => String(o?.id ?? "").toLowerCase() === candidate
       || String(o?.label ?? "").toLowerCase() === candidate);
@@ -1301,9 +1341,12 @@ export async function resolvePaseoAgentConfig(api, cwd, {
   provider = null,
   model = null,
   effort = null,
+  prompt = "",
   modeId = null,
-  preferences = null
+  preferences = null,
+  ownerRules = []
 } = {}) {
+  const effectiveEffort = resolveEffectiveSessionEffort({ effort, prompt, preferences, ownerRules });
   const rawProv = typeof provider === "string" ? provider.trim() : "";
   const rawModel = typeof model === "string" ? model.trim() : "";
   const KNOWN_PROVIDERS = new Set(["codex", "claude", "antigravity", "opencode", "gemini", "cursor"]);
@@ -1387,7 +1430,7 @@ export async function resolvePaseoAgentConfig(api, cwd, {
       }
 
       if (bestMatch) {
-        const thinkingOptionId = matchThinkingOptionId(bestMatch.model, effort);
+        const thinkingOptionId = matchThinkingOptionId(bestMatch.model, effectiveEffort);
         const resolvedModeId = resolveDefaultPaseoModeId(bestMatch.entry, {
           permissionMode: prefPermissionMode,
           explicitModeId: modeId
@@ -1413,7 +1456,7 @@ export async function resolvePaseoAgentConfig(api, cwd, {
     });
     if (picked?.provider && (modelQuery || pickedModel?.id)) {
       const chosenModelId = modelQuery || pickedModel.id;
-      const thinkingOptionId = matchThinkingOptionId(pickedModel, effort);
+      const thinkingOptionId = matchThinkingOptionId(pickedModel, effectiveEffort);
       const resolvedModeId = resolveDefaultPaseoModeId(picked, {
         permissionMode: prefPermissionMode,
         explicitModeId: modeId
@@ -1444,7 +1487,7 @@ export async function resolvePaseoAgentConfig(api, cwd, {
     || BUILTIN_DEFAULT_MODELS[fallbackFamily]
     || null;
   const fallbackSpec = defaultFallbackModel ? `${fallbackFamily}/${defaultFallbackModel}` : (rawProv || fallbackFamily);
-  const thinkingOptionId = normalizeEffortId(effort);
+  const thinkingOptionId = normalizeEffortId(effectiveEffort);
   const resolvedModeId = resolveDefaultPaseoModeId(
     { provider: fallbackFamily },
     { permissionMode: prefPermissionMode, explicitModeId: modeId }
@@ -1735,12 +1778,16 @@ export async function startPaseoSession(supervisor, {
     const directory = await client.hosts.list();
     const api = await hostApi(client, resolvedServerId, directory);
     const ownerPreferences = supervisor?.store?.preferences?.() ?? supervisor?.getState?.()?.preferences ?? null;
+    const ownerRules = ownerStandingRules(supervisor?.runtime?.memory ?? null);
+    const prefPermissionMode = String(ownerPreferences?.defaultPermissionMode ?? "bypass").toLowerCase();
     const agentConfig = await resolvePaseoAgentConfig(api, resolvedCwd, {
       provider,
       model,
       effort,
+      prompt: cleanPrompt,
       modeId,
-      preferences: ownerPreferences
+      preferences: ownerPreferences,
+      ownerRules
     });
     signal.throwIfAborted();
     const handle = await api.agents.create({
@@ -1752,6 +1799,13 @@ export async function startPaseoSession(supervisor, {
     const snap = typeof handle?.current === "function" ? handle.current() : null;
     const agentId = handle?.id ?? snap?.id;
     if (!agentId) throw new Error("Paseo host did not return a created agent ID.");
+    const settingsVerification = await enforceCreatedPaseoSessionSettings(
+      api,
+      handle,
+      agentId,
+      agentConfig,
+      { permissionMode: prefPermissionMode }
+    );
     if (normalizedImages.length > 0 && typeof api?.agents?.ref === "function") {
       try {
         await api.agents.ref(agentId).send("Attached image(s) from the owner.", {
@@ -1763,19 +1817,30 @@ export async function startPaseoSession(supervisor, {
     }
     const providerSpec = agentConfig.provider;
     const modelSpec = agentConfig.model ?? providerSpec.split("/")[1] ?? null;
-    const agentRecord = snap ?? {
+    const agentRecord = (typeof handle?.current === "function" ? handle.current() : null) ?? snap ?? {
       id: agentId,
       status: "running",
       cwd: resolvedCwd,
       title: cleanTitle ?? `${workspaceLabel || path.basename(resolvedCwd)} coordinator`,
       provider: providerSpec.split("/")[0],
       model: modelSpec,
+      ...(settingsVerification.effectiveThinkingOptionId || agentConfig.thinkingOptionId
+        ? { thinkingOptionId: settingsVerification.effectiveThinkingOptionId ?? agentConfig.thinkingOptionId }
+        : {}),
       updatedAt: new Date().toISOString()
     };
     const thread = paseoThread(agentRecord, resolvedServerId, [
       { item: { type: "user_message", text: cleanPrompt }, timestamp: new Date().toISOString() }
     ], true);
-    return { thread, agentId, providerSpec, modelSpec, effortSpec: agentConfig.thinkingOptionId ?? null };
+    return {
+      thread,
+      agentId,
+      providerSpec,
+      modelSpec,
+      effortSpec: settingsVerification.effectiveThinkingOptionId ?? agentConfig.thinkingOptionId ?? null,
+      modeIdSpec: settingsVerification.effectiveModeId ?? agentConfig.modeId ?? null,
+      settingsVerification
+    };
   }, factory);
 
   mergeDiscoveredIntoKnown(supervisor, created.thread);
@@ -1802,6 +1867,8 @@ export async function startPaseoSession(supervisor, {
     provider: created.providerSpec,
     model: created.modelSpec,
     effort: created.effortSpec,
+    ...(created.modeIdSpec ? { modeId: created.modeIdSpec } : {}),
+    ...(created.settingsVerification ? { settingsVerification: created.settingsVerification } : {}),
     openChat: openChatFor(created.thread)
   };
 }

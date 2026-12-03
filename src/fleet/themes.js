@@ -849,17 +849,17 @@ async function batchHydrateCandidateTranscripts(supervisor, entries, { factory }
   }));
 }
 
+export function isBareHomeOrTempDir(rawPath) {
+  const clean = typeof rawPath === "string" ? rawPath.trim().replace(/\/+$/, "") : "";
+  if (!clean) return true;
+  if (/^\/(?:tmp|var\/tmp|private\/tmp)(?:\/)?$/i.test(clean)) return true;
+  if (/^\/(?:home|Users)\/[^/]+$/i.test(clean)) return true;
+  return false;
+}
+
 function resolveValidatedSpawnTarget(targetProject, explicitCwd, explicitServerId) {
   const cleanCwd = typeof explicitCwd === "string" && explicitCwd.trim() ? explicitCwd.trim().replace(/\/+$/, "") : null;
   const cleanSrv = typeof explicitServerId === "string" && explicitServerId.trim() ? explicitServerId.trim() : null;
-
-  if (!cleanCwd && !cleanSrv) {
-    return {
-      cwd: targetProject.defaultTarget?.cwd ?? null,
-      serverId: targetProject.defaultTarget?.serverId ?? null,
-      hostLabel: targetProject.defaultTarget?.hostLabel ?? targetProject.defaultTarget?.serverId ?? null
-    };
-  }
 
   const projectPaths = [];
   if (targetProject.defaultTarget?.cwd) {
@@ -888,6 +888,24 @@ function resolveValidatedSpawnTarget(targetProject, explicitCwd, explicitServerI
         });
       }
     }
+  }
+
+  if (!cleanCwd && !cleanSrv) {
+    const defCwd = targetProject.defaultTarget?.cwd?.replace(/\/+$/, "") ?? null;
+    if (defCwd && !isBareHomeOrTempDir(defCwd)) {
+      return {
+        cwd: defCwd,
+        serverId: targetProject.defaultTarget?.serverId ?? null,
+        hostLabel: targetProject.defaultTarget?.hostLabel ?? targetProject.defaultTarget?.serverId ?? null
+      };
+    }
+    const nonBare = projectPaths.find((p) => p.cwd && !isBareHomeOrTempDir(p.cwd));
+    if (nonBare) return nonBare;
+    return {
+      cwd: defCwd,
+      serverId: targetProject.defaultTarget?.serverId ?? null,
+      hostLabel: targetProject.defaultTarget?.hostLabel ?? targetProject.defaultTarget?.serverId ?? null
+    };
   }
 
   if (cleanCwd) {
@@ -1093,21 +1111,67 @@ export async function dispatchManagerGoal(
   const inferredTheme = inferSessionTheme({ title: cleanGoal }, targetProject.name);
   const themeFilter = theme ? String(theme).trim().toLowerCase() : null;
 
-  // Exclude archived, unroutable, or permission-blocked (`waiting`) sessions so automatic
-  // goal routing never auto-approves or denies an unrelated pending permission card.
-  const allSessions = targetProject.themes
+  // Separate routable sessions from permission-blocked (`waiting`) sessions:
+  // never auto-answer a pending permission card, AND never silently spawn a
+  // duplicate clone when a `waiting` session clearly owns this exact PR/topic.
+  const themeSessions = targetProject.themes
     .filter((t) => !themeFilter || t.id === themeFilter || t.name.toLowerCase().includes(themeFilter))
-    .flatMap((t) => t.sessions)
+    .flatMap((t) => t.sessions);
+  const waitingSessions = themeSessions.filter(
+    (s) => s.wakeable !== false && s.state !== "archived" && (s.state === "waiting" || s.blockedOnPermission)
+  );
+  const allSessions = themeSessions
     .filter((s) => s.wakeable !== false && s.state !== "archived" && s.state !== "waiting" && !s.blockedOnPermission);
 
   const goalTerms = extractKeywords(cleanGoal).filter((t) => t !== targetProject.id && t !== targetProject.name.toLowerCase());
 
+  // Consult Active Work bound sessions for this project so an active workstream
+  // owner always participates in candidate recall with an ownership boost.
+  const activeWorkBoosts = new Map();
+  const seenKeys = new Set(allSessions.map((s) => s.key));
+  const waitingKeys = new Set(waitingSessions.map((s) => s.key));
+  const activeWorkItems = Array.isArray(supervisor?.activeWork?.state?.items) ? supervisor.activeWork.state.items : [];
+  for (const aw of activeWorkItems) {
+    if (!aw || ["done", "cancelled", "archived"].includes(String(aw.state ?? "").toLowerCase())) continue;
+    const awProj = String(aw.project ?? "").trim().toLowerCase();
+    const targetNames = new Set([targetProject.id, targetProject.name].map((v) => String(v ?? "").trim().toLowerCase()));
+    if (awProj && !targetNames.has(awProj)) continue;
+    const awKey = aw.owner?.threadKey ?? aw.threadKey ?? null;
+    if (!awKey || waitingKeys.has(awKey)) continue;
+    const awText = [aw.goal, aw.theme, aw.prRef].filter(Boolean).join(" ");
+    const awSim = lexicalSimilarity(cleanGoal, goalTerms, awText, { title: aw.goal, theme: aw.theme });
+    if (awSim < 0.22) continue;
+    activeWorkBoosts.set(awKey, Math.max(activeWorkBoosts.get(awKey) ?? 0, Math.min(0.32, awSim * 0.55)));
+    if (!seenKeys.has(awKey)) {
+      const known = supervisor?.lastThreads?.get?.(awKey) ?? supervisor?.knownThreads?.get?.(awKey) ?? null;
+      if (known && known.agentStatus !== "archived" && !known.meta?.pendingPermission) {
+        seenKeys.add(awKey);
+        allSessions.push({
+          key: awKey,
+          title: known.title || aw.owner?.label || aw.goal,
+          workspace: known.workspace || targetProject.name,
+          theme: aw.theme || inferredTheme.name,
+          state: known.agentStatus || "idle",
+          host: known.meta?.host || known.meta?.serverId || "local",
+          serverId: known.meta?.serverId || "local",
+          cwd: known.cwd || known.meta?.paseoCwd || null,
+          prRefs: known.prRefs ?? (aw.prRef ? [aw.prRef] : []),
+          snippet: known.lastAgentText || aw.currentStep || "",
+          lastActivityAt: known.lastActivityAt || aw.updatedAt || null
+        });
+      }
+    }
+  }
+
   const preRanked = allSessions
     .map((s) => {
       const surfaceText = [s.title, s.workspace, s.theme, ...(s.prRefs ?? []), s.snippet].filter(Boolean).join(" ");
+      const baseSurface = lexicalSimilarity(cleanGoal, goalTerms, surfaceText, s);
+      const awBoost = activeWorkBoosts.get(s.key) ?? 0;
       return {
         session: s,
-        surfaceScore: lexicalSimilarity(cleanGoal, goalTerms, surfaceText, s),
+        surfaceScore: Math.min(1, baseSurface + awBoost),
+        activeWorkBoost: awBoost,
         recentContext: s.snippet ?? "",
         transcriptMessages: []
       };
@@ -1119,7 +1183,7 @@ export async function dispatchManagerGoal(
     );
 
   if (normalizedMode !== "force_new" && preRanked.length > 0) {
-    await batchHydrateCandidateTranscripts(supervisor, preRanked.slice(0, 4), { factory });
+    await batchHydrateCandidateTranscripts(supervisor, preRanked.slice(0, 8), { factory });
   }
 
   const goalPrNumbers = new Set([...cleanGoal.matchAll(/(?:^|[\s(/])(?:pr\s*)?#(\d{2,6})\b/gi)].map((m) => m[1]));
@@ -1136,8 +1200,29 @@ export async function dispatchManagerGoal(
       ...(entry.session.prRefs ?? []).map((r) => String(r).split("#")[1]).filter(Boolean)
     ]);
     const prBoost = goalPrNumbers.size > 0 && [...goalPrNumbers].some((n) => sessionPrNumbers.has(n)) ? 0.85 : 0;
-    entry.lexicalScore = Math.max(entry.surfaceScore, lexicalSimilarity(cleanGoal, goalTerms, combinedText, entry.session), prBoost);
+    entry.prBoost = prBoost;
+    const rawLex = lexicalSimilarity(cleanGoal, goalTerms, combinedText, entry.session);
+    entry.lexicalScore = Math.min(1, Math.max(entry.surfaceScore, rawLex + (entry.activeWorkBoost ?? 0), prBoost));
     entry.decisionProb = null;
+  }
+
+  // Check if a permission-blocked (`waiting`) session is the clear owner of this
+  // PR/topic so we surface it instead of spawning a duplicate clone.
+  let matchedWaitingOwner = null;
+  if (normalizedMode !== "force_new" && waitingSessions.length > 0) {
+    for (const ws of waitingSessions) {
+      const wsText = [ws.title, ws.workspace, ws.theme, ...(ws.prRefs ?? []), ws.snippet].filter(Boolean).join(" ");
+      const wsPrNums = new Set([
+        ...[...String(ws.title ?? "").matchAll(/(?:^|[\s(/])(?:pr\s*)?#(\d{2,6})\b/gi)].map((m) => m[1]),
+        ...(ws.prRefs ?? []).map((r) => String(r).split("#")[1]).filter(Boolean)
+      ]);
+      const wsPrHit = goalPrNumbers.size > 0 && [...goalPrNumbers].some((n) => wsPrNums.has(n));
+      const wsLex = lexicalSimilarity(cleanGoal, goalTerms, wsText, ws);
+      const score = wsPrHit ? 0.9 : wsLex;
+      if (score >= 0.48 && (!matchedWaitingOwner || score > matchedWaitingOwner.score)) {
+        matchedWaitingOwner = { session: ws, score };
+      }
+    }
   }
 
   preRanked.sort((a, b) => b.lexicalScore - a.lexicalScore);
@@ -1185,18 +1270,13 @@ export async function dispatchManagerGoal(
 
   const best = preRanked[0] ?? null;
   const strongExistingMatch = normalizedMode !== "force_new" && Boolean(best) && (
-    usedDecisionsModel
-      ? ((best.decisionProb ?? 0) >= 0.55 || ((best.decisionProb ?? 0) >= 0.42 && best.lexicalScore >= 0.45))
-      : best.lexicalScore >= 0.34
+    (best.prBoost ?? 0) >= 0.85
+    || (usedDecisionsModel
+      ? ((best.decisionProb ?? 0) >= 0.48 || ((best.decisionProb ?? 0) >= 0.35 && best.lexicalScore >= 0.38))
+      : best.lexicalScore >= 0.28)
   );
 
-  const spawnTarget = (cwd || serverId)
-    ? resolveValidatedSpawnTarget(targetProject, cwd, serverId)
-    : {
-        cwd: targetProject.defaultTarget?.cwd ?? null,
-        serverId: targetProject.defaultTarget?.serverId ?? null,
-        hostLabel: targetProject.defaultTarget?.hostLabel ?? targetProject.defaultTarget?.serverId ?? null
-      };
+  const spawnTarget = resolveValidatedSpawnTarget(targetProject, cwd, serverId);
   const resolvedCwd = spawnTarget.cwd;
   const resolvedServerId = spawnTarget.serverId;
   const suggestedTitle = clampTitleFromGoal(cleanGoal, targetProject.name);
@@ -1283,6 +1363,26 @@ export async function dispatchManagerGoal(
     };
   }
 
+  if (!strongExistingMatch && matchedWaitingOwner && normalizedMode !== "force_new") {
+    const waitingSummary = formatCandidate({
+      session: matchedWaitingOwner.session,
+      finalScore: matchedWaitingOwner.score,
+      decisionProb: null,
+      lexicalScore: matchedWaitingOwner.score,
+      transcriptMessages: []
+    });
+    return {
+      ok: false,
+      status: "blocked_waiting_session",
+      message: `Existing ${targetProject.name} session "${matchedWaitingOwner.session.title}" is waiting on a permission prompt; unblock it instead of spawning a duplicate session.`,
+      project: projectSummary,
+      inferredTheme: matchedWaitingOwner.session.theme || inferredTheme.name,
+      candidatesChecked: allSessions.length + waitingSessions.length,
+      matchedSession: waitingSummary,
+      newSessionTarget
+    };
+  }
+
   if (normalizedMode === "preview") {
     return {
       ok: true,
@@ -1293,6 +1393,12 @@ export async function dispatchManagerGoal(
       topExistingCandidate: formatCandidate(best),
       newSessionTarget
     };
+  }
+
+  if (!cwd && isBareHomeOrTempDir(resolvedCwd)) {
+    throw new Error(
+      `Refusing to start a new "${project || targetProject.name}" session in bare directory "${resolvedCwd || "(none)"}" — specify a project checkout cwd or reuse an existing session.`
+    );
   }
 
   const persisted = persistDispatchOutcome({

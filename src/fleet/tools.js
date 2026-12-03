@@ -192,6 +192,7 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
         checkinFormat: state.preferences.checkinFormat ?? null,
         defaultProvider: state.preferences.defaultProvider ?? "claude",
         defaultPermissionMode: state.preferences.defaultPermissionMode ?? "bypass",
+        defaultEffort: state.preferences.defaultEffort ?? "high",
         defaultModels: state.preferences.defaultModels ?? { claude: "claude-opus-5-5", codex: "gpt-6.2-sol", antigravity: "gemini-4-carbon-high" },
         autoSlices: state.preferences.autoSlices ?? {}
       }
@@ -460,6 +461,7 @@ export function registerFleetTools(registry, supervisor) {
         checkinFormat: { type: ["string", "null"], maxLength: 600, description: "Owner's preferred format/instructions for proactive status updates (empty/null clears)." },
         defaultProvider: { type: "string", enum: ["claude", "codex", "antigravity", "auto"] },
         defaultPermissionMode: { type: "string", enum: ["bypass", "auto", "ask"], description: "Default permission mode for newly started Paseo sessions ('bypass' = bypassPermissions / full-access)" },
+        defaultEffort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max"], description: "Default reasoning effort for newly started Paseo sessions (defaults to 'high' so sessions never silently drop to 'medium')" },
         defaultModel: { type: "string", maxLength: 120, description: "Default model id (e.g. 'claude-opus-5-5', 'gpt-6.2-sol')" },
         choice: { type: "string", maxLength: 120 },
         vetoSlice: { type: "string", maxLength: 80 },
@@ -1333,6 +1335,10 @@ function fleetPreferenceTarget(args = {}) {
   if (typeof args?.defaultPermissionMode === "string" && args.defaultPermissionMode.trim()) {
     patch.defaultPermissionMode = args.defaultPermissionMode.trim();
     labels.push(`defaultPermissionMode=${patch.defaultPermissionMode}`);
+  }
+  if (typeof args?.defaultEffort === "string" && args.defaultEffort.trim()) {
+    patch.defaultEffort = args.defaultEffort.trim().toLowerCase();
+    labels.push(`defaultEffort=${patch.defaultEffort}`);
   }
   if (typeof args?.defaultModel === "string" && args.defaultModel.trim()) {
     patch.defaultModel = args.defaultModel.trim();

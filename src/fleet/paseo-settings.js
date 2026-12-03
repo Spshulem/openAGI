@@ -258,3 +258,137 @@ export async function applyPaseoSessionSettings(config, { serverId, agentId, bod
 export function parsePaseoSettingsTarget(threadKey) {
   return parsePaseoThreadKey(threadKey);
 }
+
+const BYPASS_PERMISSION_IDS = ["bypassPermissions", "full-access", "full", "bypass"];
+const ASK_PERMISSION_IDS = ["default", "ask", "always-ask"];
+const AUTO_PERMISSION_IDS = ["auto", "auto-review", "acceptEdits", "accept-edits"];
+
+function pickPermissionChoice(options = [], permissionMode = "bypass", explicitModeId = null) {
+  const list = Array.isArray(options) ? options : [];
+  if (!list.length) return null;
+  if (explicitModeId) {
+    const exact = list.find((o) => String(o.id).toLowerCase() === String(explicitModeId).toLowerCase());
+    if (exact) return exact;
+  }
+  const preferred = permissionMode === "ask"
+    ? ASK_PERMISSION_IDS
+    : permissionMode === "auto"
+      ? AUTO_PERMISSION_IDS
+      : BYPASS_PERMISSION_IDS;
+  for (const id of preferred) {
+    const hit = list.find((o) => String(o.id).toLowerCase() === id.toLowerCase());
+    if (hit) return hit;
+  }
+  if (permissionMode === "bypass") {
+    return list.find((o) => /bypass|full[- ]?access/i.test(`${o.id} ${o.label}`)) ?? null;
+  }
+  return null;
+}
+
+// Post-create verification & enforcement for newly created Paseo sessions.
+// `api.agents.create` may accept `config.modeId` / `config.thinkingOptionId`
+// while the underlying provider host silently defaults to `medium` effort or
+// restrictive `controls`/`options`/`features` permissions. This verifies the
+// live snapshot immediately after create and applies any missing setting via
+// Paseo's per-session controls API. Never clears or approves pending requests.
+export async function enforceCreatedPaseoSessionSettings(
+  api,
+  handle,
+  agentId,
+  desiredConfig = {},
+  { permissionMode = "bypass" } = {}
+) {
+  const ref = api?.agents?.ref?.(agentId) ?? handle ?? null;
+  let snap = typeof handle?.current === "function" ? handle.current() : (typeof ref?.current === "function" ? ref.current() : null);
+  if ((!snap || (!snap.controls && !snap.features && !snap.modeId && !snap.thinkingOptionId && !snap.effectiveThinkingOptionId))
+    && typeof ref?.refresh === "function") {
+    try {
+      const refreshed = await ref.refresh();
+      snap = refreshed?.agent ?? (typeof ref.current === "function" ? ref.current() : snap);
+    } catch { /* best-effort readback */ }
+  }
+
+  const desiredEffort = clean(desiredConfig?.thinkingOptionId);
+  const desiredModeId = clean(desiredConfig?.modeId);
+  const applied = [];
+  const errors = [];
+
+  const currentEffort = clean(snap?.effectiveThinkingOptionId ?? snap?.thinkingOptionId);
+  const currentModeId = clean(snap?.modeId ?? snap?.currentModeId);
+  const permissionControl = snap ? findPermissionFeature(snap) : null;
+  const desiredPermChoice = permissionControl
+    ? pickPermissionChoice(permissionControl.options, permissionMode, desiredModeId)
+    : null;
+
+  const needsEffortPatch = Boolean(desiredEffort && (!currentEffort || currentEffort.toLowerCase() !== desiredEffort.toLowerCase()));
+  const needsPermControlPatch = Boolean(
+    permissionControl
+    && desiredPermChoice
+    && (!permissionControl.value || permissionControl.value.toLowerCase() !== desiredPermChoice.id.toLowerCase())
+  );
+  const needsModePatch = Boolean(
+    desiredModeId
+    && !needsPermControlPatch
+    && currentModeId
+    && currentModeId.toLowerCase() !== desiredModeId.toLowerCase()
+  );
+
+  if (needsEffortPatch || needsPermControlPatch || needsModePatch) {
+    const patch = {
+      ...(needsEffortPatch ? { reasoningEffort: desiredEffort } : {}),
+      ...(needsPermControlPatch ? { permissions: desiredPermChoice.id } : {})
+    };
+    if (Object.keys(patch).length > 0) {
+      try {
+        await invokeMutation(api, ref, agentId, patch, permissionControl?.id ?? null);
+        if (needsEffortPatch) applied.push(`reasoningEffort=${desiredEffort}`);
+        if (needsPermControlPatch) applied.push(`permissions=${desiredPermChoice.id}`);
+      } catch (err) {
+        errors.push(clampText(String(err?.message ?? err), 160));
+      }
+    }
+    if (needsModePatch) {
+      const setMode = ref?.setMode ?? api?.agents?.setMode ?? api?.setAgentMode;
+      if (typeof setMode === "function") {
+        try {
+          if (ref?.setMode === setMode) await setMode.call(ref, desiredModeId);
+          else await setMode.call(api?.agents?.setMode === setMode ? api.agents : api, agentId, desiredModeId);
+          applied.push(`modeId=${desiredModeId}`);
+        } catch (err) {
+          errors.push(clampText(String(err?.message ?? err), 160));
+        }
+      }
+    }
+    if (applied.length > 0 && typeof ref?.refresh === "function") {
+      try {
+        const after = await ref.refresh();
+        snap = after?.agent ?? (typeof ref.current === "function" ? ref.current() : snap);
+      } catch { /* best-effort verify */ }
+    } else if (applied.length > 0 && typeof handle?.current === "function") {
+      try { snap = handle.current() ?? snap; } catch { /* ignore */ }
+    }
+  }
+
+  const finalEffort = clean(snap?.effectiveThinkingOptionId ?? snap?.thinkingOptionId);
+  const finalModeId = clean(snap?.modeId ?? snap?.currentModeId);
+  const finalPerm = snap ? findPermissionFeature(snap)?.value ?? null : null;
+  const mismatch = [];
+  if (desiredEffort && finalEffort && finalEffort.toLowerCase() !== desiredEffort.toLowerCase()) {
+    mismatch.push(`effort requested ${desiredEffort}, active ${finalEffort}`);
+  }
+  if (desiredPermChoice && finalPerm && finalPerm.toLowerCase() !== desiredPermChoice.id.toLowerCase()) {
+    mismatch.push(`permissions requested ${desiredPermChoice.id}, active ${finalPerm}`);
+  } else if (desiredModeId && finalModeId && finalModeId.toLowerCase() !== desiredModeId.toLowerCase() && !desiredPermChoice) {
+    mismatch.push(`mode requested ${desiredModeId}, active ${finalModeId}`);
+  }
+
+  return {
+    verified: mismatch.length === 0 && errors.length === 0,
+    applied,
+    effectiveThinkingOptionId: finalEffort,
+    effectiveModeId: finalModeId,
+    effectivePermissions: finalPerm,
+    ...(mismatch.length ? { mismatch } : {}),
+    ...(errors.length ? { errors } : {})
+  };
+}
