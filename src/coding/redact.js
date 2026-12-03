@@ -108,18 +108,21 @@ export function redactCodingText(raw) {
   return { text, redactedCount, kinds: [...kinds] };
 }
 
-export function stripSecretFields(value, { droppedFields = new Set(), depth = 0 } = {}) {
-  if (depth > 12 || value == null) return { value, droppedFields: [...droppedFields] };
+export function stripSecretFields(value, { droppedFields = new Set(), stats = { redactedCount: 0 }, depth = 0 } = {}) {
+  if (depth > 12 || value == null) {
+    return { value, droppedFields: [...droppedFields], redactedCount: stats.redactedCount };
+  }
   if (typeof value === "string") {
-    const { text } = redactCodingText(value);
-    return { value: text, droppedFields: [...droppedFields] };
+    const { text, redactedCount } = redactCodingText(value);
+    stats.redactedCount += redactedCount;
+    return { value: text, droppedFields: [...droppedFields], redactedCount: stats.redactedCount };
   }
   if (Array.isArray(value)) {
-    const out = value.map((item) => stripSecretFields(item, { droppedFields, depth: depth + 1 }).value);
-    return { value: out, droppedFields: [...droppedFields] };
+    const out = value.map((item) => stripSecretFields(item, { droppedFields, stats, depth: depth + 1 }).value);
+    return { value: out, droppedFields: [...droppedFields], redactedCount: stats.redactedCount };
   }
   if (typeof value !== "object") {
-    return { value, droppedFields: [...droppedFields] };
+    return { value, droppedFields: [...droppedFields], redactedCount: stats.redactedCount };
   }
 
   const out = {};
@@ -143,14 +146,14 @@ export function stripSecretFields(value, { droppedFields = new Set(), depth = 0 
           droppedFields.add(`mcpServers.${srvName}.headers`);
           delete copy.headers;
         }
-        sanitizedServers[srvName] = stripSecretFields(copy, { droppedFields, depth: depth + 2 }).value;
+        sanitizedServers[srvName] = stripSecretFields(copy, { droppedFields, stats, depth: depth + 2 }).value;
       }
       out[key] = sanitizedServers;
       continue;
     }
-    out[key] = stripSecretFields(rawVal, { droppedFields, depth: depth + 1 }).value;
+    out[key] = stripSecretFields(rawVal, { droppedFields, stats, depth: depth + 1 }).value;
   }
-  return { value: out, droppedFields: [...droppedFields] };
+  return { value: out, droppedFields: [...droppedFields], redactedCount: stats.redactedCount };
 }
 
 export function redactCodingEvent(event) {

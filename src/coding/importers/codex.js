@@ -19,16 +19,18 @@ function sanitizeToolPayloadText(rawPayload) {
       try {
         const parsed = JSON.parse(trimmed);
         if (parsed && typeof parsed === "object") {
-          return JSON.stringify(stripSecretFields(parsed).value);
+          const stripped = stripSecretFields(parsed);
+          return { text: JSON.stringify(stripped.value), strippedCount: stripped.droppedFields.length + stripped.redactedCount };
         }
       } catch { /* keep raw text for redactCodingText */ }
     }
-    return rawPayload;
+    return { text: rawPayload, strippedCount: 0 };
   }
   if (rawPayload && typeof rawPayload === "object") {
-    return JSON.stringify(stripSecretFields(rawPayload).value);
+    const stripped = stripSecretFields(rawPayload);
+    return { text: JSON.stringify(stripped.value), strippedCount: stripped.droppedFields.length + stripped.redactedCount };
   }
-  return JSON.stringify(rawPayload ?? {});
+  return { text: JSON.stringify(rawPayload ?? {}), strippedCount: 0 };
 }
 
 // Synchronously inspect `<codexHome>/thread-writer-locks/<id>.lock` matching
@@ -312,13 +314,13 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
         const rawPayload = payload.type === "custom_tool_call"
           ? (payload.input !== undefined ? payload.input : payload.arguments)
           : payload.arguments;
-        const argText = sanitizeToolPayloadText(rawPayload);
+        const { text: argText, strippedCount } = sanitizeToolPayloadText(rawPayload);
         for (const m of argText.matchAll(PR_URL_RE)) {
           const ref = `${m[1]}#${m[2]}`;
           if (!prRefs.includes(ref)) prRefs.push(ref);
         }
         const red = redactCodingText(argText);
-        redactedTokens += red.redactedCount;
+        redactedTokens += red.redactedCount + strippedCount;
         events.push({
           type: "tool_call",
           role: "assistant",

@@ -167,6 +167,13 @@ export async function previewImport({ store = null, ...options } = {}) {
         }
       }
     }
+    if (store.provenanceMap instanceof Map) {
+      for (const [key, cid] of store.provenanceMap.entries()) {
+        if (key && cid && !aliasToLogical.has(key)) {
+          aliasToLogical.set(key, cid);
+        }
+      }
+    }
   }
 
   const counts = {
@@ -431,6 +438,8 @@ export async function runImport({
         patch.executionState = c.executionState;
         patch.historyOnlyReason = c.historyOnlyReason;
         patch.executionBinding = c.executionBinding;
+        if (project?.projectId) patch.projectId = project.projectId;
+        if (workspace?.workspaceId) patch.workspaceId = workspace.workspaceId;
         if (c.status !== undefined) patch.status = c.status;
         if (c.archivedAt !== undefined) patch.archivedAt = c.archivedAt;
         if (c.workspace?.branch) patch.branch = c.workspace.branch;

@@ -181,12 +181,37 @@ export function createCodingImportCapability({
   codexBinaryAvailable = undefined,
   claudeBinaryAvailable = undefined,
   isPidAlive = undefined,
-  isDirectory = undefined
+  isDirectory = undefined,
+  sessionTtlMs = 10 * 60_000,
+  maxSessions = 4,
+  maxStagedWatermarks = 16,
+  now = () => Date.now()
 } = {}) {
   // Active bounded pull sessions keyed by jobId so repeated pull_chunk calls
-  // stream deterministic, already-redacted records with resumable offsets.
+  // stream deterministic, already-redacted records with resumable offsets,
+  // while expiring idle snapshots and capping memory on abandoned pulls.
   const sessions = new Map();
   const stagedWatermarks = new Map();
+  const ttlMs = Math.max(1000, Number(sessionTtlMs) || 10 * 60_000);
+  const sessionCap = Math.max(1, Number(maxSessions) || 4);
+  const stagedCap = Math.max(1, Number(maxStagedWatermarks) || 16);
+  const pruneState = () => {
+    const cutoff = now() - ttlMs;
+    for (const [k, s] of sessions.entries()) {
+      if ((s.lastAccessedAt ?? 0) <= cutoff) sessions.delete(k);
+    }
+    for (const [k, w] of stagedWatermarks.entries()) {
+      if ((w.lastAccessedAt ?? 0) <= cutoff) stagedWatermarks.delete(k);
+    }
+    while (sessions.size > sessionCap) {
+      const oldestKey = sessions.keys().next().value;
+      sessions.delete(oldestKey);
+    }
+    while (stagedWatermarks.size > stagedCap) {
+      const oldestKey = stagedWatermarks.keys().next().value;
+      stagedWatermarks.delete(oldestKey);
+    }
+  };
   const resolveCodexBin = () => (codexBinaryAvailable === undefined ? isBinaryOnPath("codex") : Boolean(codexBinaryAvailable));
   const resolveClaudeBin = () => (claudeBinaryAvailable === undefined ? isBinaryOnPath("claude") : Boolean(claudeBinaryAvailable));
 
@@ -291,17 +316,24 @@ export function createCodingImportCapability({
     const session = {
       jobId: jobId ?? createCanonicalId("imp"),
       records: flatRecords,
+      lastAccessedAt: now(),
       privacy: {
         skippedSecretFiles: [...new Set(privacy.skippedSecretFiles)].sort(),
         droppedFields: [...new Set(privacy.droppedFields)].sort(),
         redactedTokens: privacy.redactedTokens
       }
     };
+    sessions.delete(session.jobId);
     sessions.set(session.jobId, session);
+    pruneState();
     return session;
   }
 
   return {
+    get activeSessionCount() {
+      pruneState();
+      return sessions.size;
+    },
     async health() {
       return {
         capability: {
@@ -343,19 +375,27 @@ export function createCodingImportCapability({
         });
       }
       if (operation === "set_watermarks") {
+        pruneState();
         const jid = String(payload.jobId ?? "").trim();
         if (!jid) throw new Error("set_watermarks requires jobId");
-        const existing = stagedWatermarks.get(jid) ?? {};
+        const existing = stagedWatermarks.get(jid)?.watermarks ?? {};
         const incoming = payload.watermarks && typeof payload.watermarks === "object" ? payload.watermarks : {};
         const merged = { ...existing, ...incoming };
-        stagedWatermarks.set(jid, merged);
+        stagedWatermarks.delete(jid);
+        stagedWatermarks.set(jid, { watermarks: merged, lastAccessedAt: now() });
+        pruneState();
         return { jobId: jid, count: Object.keys(merged).length };
       }
       if (operation === "pull_chunk") {
+        pruneState();
         const maxBytes = Math.max(2048, Math.min(MAX_REMOTE_CHUNK_BYTES, Number(payload.maxBytes) || MAX_REMOTE_CHUNK_BYTES));
         let session = payload.jobId ? sessions.get(payload.jobId) : null;
-        if (!session) {
-          const staged = payload.jobId ? (stagedWatermarks.get(payload.jobId) ?? {}) : {};
+        if (session) {
+          session.lastAccessedAt = now();
+          sessions.delete(session.jobId);
+          sessions.set(session.jobId, session);
+        } else {
+          const staged = payload.jobId ? (stagedWatermarks.get(payload.jobId)?.watermarks ?? {}) : {};
           const mergedWatermarks = { ...staged, ...(payload.watermarks ?? {}) };
           session = await buildSession({
             jobId: payload.jobId,
@@ -689,6 +729,8 @@ export async function pullRemoteImport({
           patch.executionState = m.executionState;
           patch.historyOnlyReason = m.historyOnlyReason;
           patch.executionBinding = m.executionBinding;
+          if (project?.projectId) patch.projectId = project.projectId;
+          if (workspace?.workspaceId) patch.workspaceId = workspace.workspaceId;
           if (m.status !== undefined) patch.status = m.status;
           if (m.archivedAt !== undefined) patch.archivedAt = m.archivedAt;
           if (m.workspace?.branch) patch.branch = m.workspace.branch;

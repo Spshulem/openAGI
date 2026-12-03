@@ -44,10 +44,11 @@ export function readLiveClaudePeers(claudeHome, skippedSecretFiles = [], isPidAl
 }
 
 function extractBlocks(content, { includeThinking = false } = {}) {
-  if (typeof content === "string") return { text: content.trim(), toolCalls: [] };
-  if (!Array.isArray(content)) return { text: "", toolCalls: [] };
+  if (typeof content === "string") return { text: content.trim(), toolCalls: [], strippedCount: 0 };
+  if (!Array.isArray(content)) return { text: "", toolCalls: [], strippedCount: 0 };
   const textParts = [];
   const toolCalls = [];
+  let strippedCount = 0;
   for (const block of content) {
     if (!block || typeof block !== "object") continue;
     if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
@@ -60,11 +61,15 @@ function extractBlocks(content, { includeThinking = false } = {}) {
         try {
           const parsed = JSON.parse(safeInput);
           if (parsed && typeof parsed === "object") {
-            safeInput = stripSecretFields(parsed).value;
+            const stripped = stripSecretFields(parsed);
+            safeInput = stripped.value;
+            strippedCount += stripped.droppedFields.length + stripped.redactedCount;
           }
         } catch { /* plain text input */ }
       } else if (safeInput && typeof safeInput === "object") {
-        safeInput = stripSecretFields(safeInput).value;
+        const stripped = stripSecretFields(safeInput);
+        safeInput = stripped.value;
+        strippedCount += stripped.droppedFields.length + stripped.redactedCount;
       }
       toolCalls.push({
         id: block.id ?? null,
@@ -72,9 +77,12 @@ function extractBlocks(content, { includeThinking = false } = {}) {
         argumentsPreview: typeof safeInput === "string" ? safeInput : JSON.stringify(safeInput ?? {})
       });
     } else if (block.type === "tool_result") {
-      const safeContent = block.content && typeof block.content === "object"
-        ? stripSecretFields(block.content).value
-        : block.content;
+      let safeContent = block.content;
+      if (block.content && typeof block.content === "object") {
+        const stripped = stripSecretFields(block.content);
+        safeContent = stripped.value;
+        strippedCount += stripped.droppedFields.length + stripped.redactedCount;
+      }
       const resultText = typeof safeContent === "string"
         ? safeContent
         : Array.isArray(safeContent)
@@ -90,7 +98,7 @@ function extractBlocks(content, { includeThinking = false } = {}) {
       }
     }
   }
-  return { text: textParts.join("\n").trim(), toolCalls };
+  return { text: textParts.join("\n").trim(), toolCalls, strippedCount };
 }
 
 export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, expectedInode = null, sessionId, includeThinking = false } = {}) {
@@ -156,7 +164,8 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, expe
     const message = obj.message ?? obj;
     if (message?.model && !meta.model) meta.model = String(message.model);
 
-    const { text, toolCalls } = extractBlocks(message?.content ?? message?.text ?? "", { includeThinking });
+    const { text, toolCalls, strippedCount } = extractBlocks(message?.content ?? message?.text ?? "", { includeThinking });
+    redactedTokens += strippedCount;
     if (!text && toolCalls.length === 0) continue;
 
     for (const m of text.matchAll(PR_URL_RE)) {

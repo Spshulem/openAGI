@@ -704,3 +704,97 @@ test("PR #426 round-7 regressions: incremental Codex mirror dedup, automatic FTS
   const backfilledHits = await reopened.search("zzz701");
   assert.equal(backfilledHits.length, 1, "reopening with missing coding-fts.db must automatically backfill FTS index from canonical events");
 });
+
+test("PR #426 round-8 regressions: primary-source workspace/project refresh, bounded expiring remote snapshots, and previewImport persisted alias consultation", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r8-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "hub") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Primary-source workspace/project update refreshes chat.workspaceId & chat.projectId (local + remote)
+  const paseoHome = path.join(tmp, "paseo");
+  const codexHome = path.join(tmp, "codex");
+  const dirA = path.join(tmp, "repo-alpha");
+  const dirB = path.join(tmp, "repo-beta");
+  fs.mkdirSync(path.join(paseoHome, "agents"), { recursive: true });
+  fs.mkdirSync(path.join(codexHome, "sessions", "2026", "12", "03"), { recursive: true });
+  fs.mkdirSync(dirA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+  const sid = "019c0000-0000-7000-8000-000000000801";
+  const agentPath = path.join(paseoHome, "agents", "ag_move.json");
+  fs.writeFileSync(agentPath, JSON.stringify({
+    id: "ag_move",
+    title: "Movable Agent",
+    cwd: dirA,
+    workspaceId: "ws_a",
+    provider: "codex",
+    status: "running",
+    persistence: { provider: "codex", sessionId: sid },
+    createdAt: "2026-12-03T13:00:00.000Z",
+    updatedAt: "2026-12-03T13:00:01.000Z"
+  }), "utf8");
+  await runImport({ store, hostNodeId: "local", sources: ["paseo"], roots: { paseoHome } });
+  const chatBefore = store.getChat(store.resolveProvenance("paseo", "local", "local.ag_move"));
+  const wksBefore = store.listWorkspaces().find((w) => w.workspaceId === chatBefore.workspaceId);
+  assert.equal(wksBefore.cwd, dirA);
+
+  // 3. Previewing matching standalone Codex rollout consults persisted store.provenanceMap -> newChats: 0!
+  fs.writeFileSync(
+    path.join(codexHome, "sessions", "2026", "12", "03", `rollout-2026-12-03T13-00-00-${sid}.jsonl`),
+    JSON.stringify({ type: "session_meta", payload: { id: sid, cwd: dirA } }) + "\n"
+      + JSON.stringify({ type: "response_item", timestamp: "2026-12-03T13:00:05.000Z", payload: { role: "user", content: [{ type: "input_text", text: "Preview alias match" }] } }) + "\n",
+    "utf8"
+  );
+  const preview = await previewImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  assert.equal(preview.counts.newChats, 0, "previewImport must consult persisted provenanceMap aliases and not report newChats: 1");
+  assert.equal(preview.counts.updatedChats, 1);
+
+  // Move Paseo agent to dirB + ws_b and re-import -> chat workspaceId & projectId refresh!
+  fs.writeFileSync(agentPath, JSON.stringify({
+    id: "ag_move",
+    title: "Movable Agent",
+    cwd: dirB,
+    workspaceId: "ws_b",
+    provider: "codex",
+    status: "running",
+    persistence: { provider: "codex", sessionId: sid },
+    createdAt: "2026-12-03T13:00:00.000Z",
+    updatedAt: "2026-12-03T13:05:00.000Z"
+  }), "utf8");
+  await runImport({ store, hostNodeId: "local", sources: ["paseo"], roots: { paseoHome } });
+  const chatAfter = store.getChat(chatBefore.chatId);
+  const wksAfter = store.listWorkspaces().find((w) => w.workspaceId === chatAfter.workspaceId);
+  assert.equal(wksAfter.cwd, dirB, "re-importing primary source after workspace move must refresh chat.workspaceId");
+  assert.notEqual(chatAfter.projectId, chatBefore.projectId, "moving to a distinct repo root must refresh chat.projectId");
+
+  // 2. Remote import capability bounds retained snapshots and expires abandoned sessions
+  let fakeClock = 1_770_000_000_000;
+  // Create a multi-chunk Codex rollout so pull_chunk(cursor:0) leaves hasMore: true
+  const bigRollout = path.join(codexHome, "sessions", "2026", "12", "03", `rollout-2026-12-03T13-10-00-019c0000-0000-7000-8000-000000000802.jsonl`);
+  let bigLines = JSON.stringify({ type: "session_meta", payload: { id: "019c0000-0000-7000-8000-000000000802", cwd: dirA } }) + "\n";
+  for (let i = 0; i < 40; i++) {
+    bigLines += JSON.stringify({
+      type: "response_item",
+      timestamp: `2026-12-03T13:10:${String(i).padStart(2, "0")}.000Z`,
+      payload: { role: "user", content: [{ type: "input_text", text: `Line ${i} ${"x".repeat(400)}` }] }
+    }) + "\n";
+  }
+  fs.writeFileSync(bigRollout, bigLines, "utf8");
+  const boundedCap = createCodingImportCapability({
+    hostNodeId: "node_bound",
+    roots: { codexHome },
+    maxSessions: 2,
+    sessionTtlMs: 5000,
+    now: () => fakeClock
+  });
+  for (let i = 0; i < 5; i++) {
+    const ch = await boundedCap.invoke("pull_chunk", { sources: ["codex"], cursor: 0, maxBytes: 4096 });
+    assert.equal(ch.hasMore, true);
+  }
+  assert.ok(boundedCap.activeSessionCount <= 2, `abandoned remote sessions must be capped at 2, got ${boundedCap.activeSessionCount}`);
+  fakeClock += 10_000;
+  assert.equal(boundedCap.activeSessionCount, 0, "idle abandoned remote sessions must expire after sessionTtlMs");
+});

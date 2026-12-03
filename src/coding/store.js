@@ -758,7 +758,7 @@ export class CodingStore {
       next.title = redactCodingText(cleanPatch.title).text.slice(0, 200);
     }
     this._writeChatMeta(next);
-    if (Boolean(existing.archivedAt) !== Boolean(next.archivedAt)) {
+    if (Boolean(existing.archivedAt) !== Boolean(next.archivedAt) || existing.projectId !== next.projectId) {
       this._syncChatArchiveInIndex(next);
     }
     return next;
@@ -803,7 +803,10 @@ export class CodingStore {
         const updated = lines.map((line) => {
           try {
             const row = JSON.parse(line);
-            if (row.chatId === chat.chatId) row.archived = archivedVal;
+            if (row.chatId === chat.chatId) {
+              row.archived = archivedVal;
+              row.projectId = chat.projectId ?? "";
+            }
             return JSON.stringify(row);
           } catch { return line; }
         });
