@@ -6,7 +6,7 @@
 // the default—never silently enabling destructive actions.
 
 import { randomUUID } from "node:crypto";
-import { clampText, redactSecrets } from "./contracts.js";
+import { clampText, clampTextLines, redactSecrets } from "./contracts.js";
 
 export const MERGE_POLICIES = Object.freeze(["manual_confirm", "queue_when_green", "admin_when_owner_approves"]);
 export const DEFAULT_NUDGE_MODES = Object.freeze(["none", "propose_only", "resume_owner"]);
@@ -161,17 +161,17 @@ export const SAFE_SLICES = Object.freeze({
   in_scope_test_fix: {
     id: "in_scope_test_fix",
     label: "In-scope test & lint fixes",
-    pattern: /\b(?:unit tests?|failing tests?|test suite|lint(?:ing)?|typecheck|tsc|vitest|jest|eslint|fix (?:the )?(?:failing )?checks?)\b/i
+    pattern: /\b(?:unit tests?|failing tests?|test suite|lint(?:ing)?|typecheck|tsc|vitest|jest|eslint|npm test|swift test|ci fail(?:ure|ing|ed)?|checks? fail(?:ing|ed)?|build fail(?:ure|ing|ed)?|fix (?:the )?(?:failing )?(?:ci|checks?|tests?|build)|re-?run (?:the )?(?:failing )?(?:ci|checks?|tests?))\b/i
   },
   pr_review_followup: {
     id: "pr_review_followup",
     label: "PR review comment follow-ups",
-    pattern: /\b(?:review comments?|review threads?|unresolved threads?|pr feedback|address (?:the )?nit|reviewer asked)\b/i
+    pattern: /\b(?:review comments?|review threads?|unresolved threads?|pr feedback|codex (?:findings?|comments?|review)|address (?:the )?(?:nit|feedback|review)|resolve (?:the )?threads?|reviewer asked)\b/i
   },
   lockfile_rebase: {
     id: "lockfile_rebase",
     label: "Branch rebases & lockfile sync",
-    pattern: /\b(?:rebase (?:on|onto) (?:main|master)|branch behind (?:base|main)|package-lock|pnpm-lock|Cargo\.lock|regenerate lockfile)\b/i
+    pattern: /\b(?:rebase (?:on|onto) (?:main|master)|branch behind (?:base|main)|out of date with (?:base|main)|sync (?:branch )?with (?:origin\/)?(?:main|master)|package-lock|pnpm-lock|Cargo\.lock|regenerate lockfile)\b/i
   }
 });
 
@@ -187,7 +187,7 @@ export const DEFERRAL_ANSWERS = new Set([
 
 const PROMPT_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000;
 const DISMISSAL_PROMPT_STREAK = 3;
-const SLICE_GRADUATION_STREAK = 5;
+const SLICE_GRADUATION_STREAK = 3;
 const AUTONOMOUS_LOG_MAX = 50;
 
 function isObject(value) {
@@ -253,7 +253,7 @@ export function normalizePreferences(raw) {
     ? Math.max(0, Math.min(1440, Math.round(Number(rawCooldown))))
     : null;
   const checkinFormat = typeof raw.checkinFormat === "string" && raw.checkinFormat.trim()
-    ? clampText(redactSecrets(raw.checkinFormat.trim()), 600)
+    ? clampTextLines(redactSecrets(raw.checkinFormat.trim()), 600)
     : null;
   const defaultProvider = PASEO_PROVIDERS.includes(raw.defaultProvider) ? raw.defaultProvider : base.defaultProvider;
   const defaultPermissionMode = PASEO_PERMISSION_MODES.includes(raw.defaultPermissionMode)
@@ -337,13 +337,77 @@ export function normalizePreferences(raw) {
 export function classifyQuestionSlice(question) {
   if (!isObject(question)) return null;
   if (question.mergeAsk || question.risky) return null;
-  if (["ready", "storage", "self-fix", "suggestion", "agent-card"].includes(question.kind)) return null;
-  const text = [question.title, question.body, question.askContext].filter(Boolean).join("\n");
+  if (["ready", "storage", "self-fix", "suggestion"].includes(question.kind)) return null;
+  const text = [question.title, question.body, question.askContext, question.card].filter(Boolean).join("\n");
   if (!text || RISKY_SLICE_EXCLUSION.test(text)) return null;
   for (const [key, spec] of Object.entries(SAFE_SLICES)) {
     if (spec.pattern.test(text)) return key;
   }
   return null;
+}
+
+// Reconciles consistent trailing owner-approval streaks learned from historical
+// precedents / memory observations into preference streaks without ever
+// enabling a Hard Red Line or overriding a vetoed slice. All sources are merged
+// chronologically so a newer negative decision terminates older approval streaks
+// from any store, and overlapping memory/precedent records never double-count.
+export function syncSliceStreaksFromDecisions(rawPrefs, decisions = []) {
+  const prefs = normalizePreferences(rawPrefs);
+  if (!Array.isArray(decisions) || decisions.length === 0) return { prefs, updatedSlices: [] };
+  const bySlice = new Map();
+  const seenKeys = new Set();
+  for (const entry of decisions) {
+    if (!isObject(entry) || entry.mergeAsk || entry.risky) continue;
+    const slice = typeof entry.slice === "string" && Object.hasOwn(SAFE_SLICES, entry.slice)
+      ? entry.slice
+      : classifyQuestionSlice(entry.question ?? entry);
+    if (!slice) continue;
+    const answer = String(entry.answer ?? "").trim().toLowerCase();
+    const affirmative = typeof entry.affirmative === "boolean"
+      ? entry.affirmative
+      : AFFIRMATIVE_ANSWERS.has(answer);
+    const negative = typeof entry.affirmative === "boolean"
+      ? !entry.affirmative
+      : (Boolean(answer) && !AFFIRMATIVE_ANSWERS.has(answer) && !DEFERRAL_ANSWERS.has(answer));
+    if (!affirmative && !negative) continue;
+    const ts = Date.parse(String(entry.at ?? entry.createdAt ?? ""));
+    const source = entry.source === "precedent" ? "precedent" : "memory";
+    const dedupeKey = typeof entry.dedupeKey === "string" && entry.dedupeKey.trim()
+      ? `${slice}:${entry.dedupeKey.trim()}`
+      : null;
+    if (dedupeKey) {
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+    }
+    if (!bySlice.has(slice)) bySlice.set(slice, []);
+    bySlice.get(slice).push({
+      affirmative,
+      ts: Number.isFinite(ts) ? ts : 0,
+      source,
+      weight: 1
+    });
+  }
+  const updatedSlices = [];
+  for (const [slice, rows] of bySlice.entries()) {
+    const existing = prefs.streaks.slices[slice] ?? { approvals: 0, vetoes: 0 };
+    if ((existing.vetoes ?? 0) > 0) continue;
+    // Sort chronologically; on timestamp ties, put negative decisions AFTER
+    // affirmative ones so a same-timestamp rejection always terminates a streak.
+    rows.sort((a, b) => (a.ts - b.ts) || (Number(b.affirmative) - Number(a.affirmative)));
+    let memTrailing = 0;
+    let precTrailing = 0;
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      if (!rows[i].affirmative) break;
+      if (rows[i].source === "precedent") precTrailing += rows[i].weight;
+      else memTrailing += rows[i].weight;
+    }
+    const trailing = Math.max(memTrailing, precTrailing);
+    if (trailing > (existing.approvals ?? 0)) {
+      prefs.streaks.slices[slice] = { ...existing, approvals: trailing };
+      updatedSlices.push({ slice, approvals: trailing });
+    }
+  }
+  return { prefs, updatedSlices };
 }
 
 // Shared policy for "quiet_until_ready" cadence: suppresses routine idle
@@ -553,7 +617,7 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
   if (patch.checkinFormat === null || patch.checkinFormat === "") {
     prefs.checkinFormat = null;
   } else if (typeof patch.checkinFormat === "string" && patch.checkinFormat.trim()) {
-    prefs.checkinFormat = clampText(redactSecrets(patch.checkinFormat.trim()), 600);
+    prefs.checkinFormat = clampTextLines(redactSecrets(patch.checkinFormat.trim()), 600);
   }
   if (PASEO_PROVIDERS.includes(patch.defaultProvider)) {
     prefs.defaultProvider = patch.defaultProvider;

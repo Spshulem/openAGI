@@ -986,7 +986,7 @@ export async function dispatchManagerGoal(
       workflowStage,
       executionHealth: "unknown",
       cadence: "hourly",
-      permittedNudges: "none",
+      permittedNudges: supervisor?.store?.preferences?.()?.defaultPermittedNudges ?? "propose_only",
       dispatching: true,
       resetVerification: true,
       dedupeKey: dispatchDedupeKey(resolvedProject, themeName, cleanGoal, dispatchId)
@@ -1363,7 +1363,7 @@ export async function dispatchManagerGoal(
       nextMilestone: "Owner evidence received and verified",
       nextAction: "Owner evidence received and verified",
       nextActionOwner: created.title || suggestedTitle,
-      permittedNudges: "none",
+      permittedNudges: supervisor?.store?.preferences?.()?.defaultPermittedNudges ?? "propose_only",
       dispatching: true,
       resetVerification: true
     });

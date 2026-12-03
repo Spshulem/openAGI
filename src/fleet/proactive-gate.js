@@ -5,7 +5,7 @@
 // agent evaluate recent conversation history to decide whether an update is
 // genuinely useful right now and how to phrase it.
 
-import { clampText, redactSecrets, shortHash } from "./contracts.js";
+import { clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
 import { effectiveCheckinCooldownMs } from "./preferences.js";
 import { isQuietHour } from "./notify.js";
 
@@ -250,7 +250,7 @@ export async function reviewProactiveUpdateWithAgent({
       };
     }
     const composed = typeof verdict.message === "string" && verdict.message.trim()
-      ? clampText(redactSecrets(verdict.message.trim()), 6000)
+      ? clampTextLines(redactSecrets(verdict.message.trim()), 6000)
       : cleanCandidate;
     return {
       send: true,
@@ -286,9 +286,9 @@ export async function reviewProactiveUpdateWithAgent({
       ? "Cadence is quiet_until_ready: include ONLY merge-ready PRs, tool permission prompts, or hard infra/storage blockers — drop routine check-ins, and suppress if nothing critical remains."
       : null,
     formatPref
-      ? `When sending, strictly follow Spencer's saved update format preference: ${formatPref}`
-      : "When sending, write a crisp, context-aware update (remove any duplicate items, keep every real option and recommendation intact, include Goal, Where it stands, and exact Decision needed; never dump raw mechanical boilerplate).",
-    "Respond with ONLY valid JSON: {\"send\": true|false, \"reason\": \"short explanation\", \"message\": \"final markdown message when send is true\"}."
+      ? `When sending, strictly follow Spencer's saved update format preference (use real Markdown line breaks and blank lines between headings, sections, and numbered items — never collapse items into a single line): ${formatPref}`
+      : "When sending, write a crisp, context-aware Markdown update using real line breaks and blank lines between headings, sections, and numbered items (remove any duplicate items, keep every real option and recommendation intact, include Goal, Where it stands, and exact Decision needed; never collapse multiple items onto one line or dump raw mechanical boilerplate).",
+    "Respond with ONLY valid JSON: {\"send\": true|false, \"reason\": \"short explanation\", \"message\": \"final markdown message with real \\n newlines when send is true\"}."
   ].filter(Boolean).join("\n");
 
   const input = [
@@ -299,7 +299,7 @@ export async function reviewProactiveUpdateWithAgent({
     recentHistory,
     "",
     "Candidate proactive update to evaluate:",
-    clampText(cleanCandidate, 5500)
+    clampTextLines(cleanCandidate, 5500)
   ].join("\n");
 
   // modelCalled: the provider request went out, whatever came back (the
@@ -329,7 +329,7 @@ export async function reviewProactiveUpdateWithAgent({
       };
     }
     const composed = typeof parsed.message === "string" && parsed.message.trim().length >= 20
-      ? clampText(redactSecrets(parsed.message.trim()), 6000)
+      ? clampTextLines(redactSecrets(parsed.message.trim()), 6000)
       : cleanCandidate;
     return {
       send: true,

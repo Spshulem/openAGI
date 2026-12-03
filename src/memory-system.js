@@ -34,6 +34,22 @@ export function isProtectedMemory(item = {}) {
   );
 }
 
+const SELF_PROMPT_NOISE_RE = /(?:^|\n)\s*(?:Session\s+(?:autopilot|cron):|Agent autopilot pulse\.\s*Drain your queue\b|Pattern across \d+ notes:\s*(?:Session\s+(?:autopilot|cron):|Agent autopilot pulse\.\s*Drain your queue\b))|\bAgent autopilot pulse\.\s*Drain your queue\b/i;
+
+// System-generated autopilot/cron self-prompts (such as the recurring
+// `agent-pulse` queue-drain prompt) are operational harness triggers, never
+// user experience or durable principles. Protected user-authored memories are
+// never treated as self-prompt noise.
+export function isAutomatedSelfPromptNoise(item = {}) {
+  if (!item || typeof item !== "object" || isProtectedMemory(item)) return false;
+  const source = String(item.source ?? "").toLowerCase();
+  const tags = new Set((item.tags ?? []).map((tag) => String(tag).toLowerCase()));
+  const content = String(item.content ?? "");
+  if (source === "autopilot" || source === "cron") return true;
+  if (tags.has("autopilot") || tags.has("cron")) return true;
+  return SELF_PROMPT_NOISE_RE.test(content);
+}
+
 // The owner's saved facts are the default memory view. Runtime logs and
 // generated summaries remain available separately for diagnosis.
 export function isSavedMemory(item = {}) {
@@ -687,6 +703,29 @@ export class MemorySystem {
       })
       .sort((a, b) => String(a.lastObservedAt ?? a.createdAt).localeCompare(String(b.lastObservedAt ?? b.createdAt)));
 
+    for (const item of candidates.slice(0, cap)) {
+      try {
+        archive?.({ at: at.toISOString(), item });
+      } catch {
+        continue;
+      }
+      this.items.delete(item.id);
+      this.dropPrincipleVector(item.id);
+      removed.push(item);
+    }
+    return { removed, deferred: Math.max(0, candidates.length - removed.length) };
+  }
+
+  // Retires unprotected autopilot/cron self-prompt rows and condenser
+  // principles polluted with recurring `agent-pulse` prompts so sleep/condense
+  // maintenance purges harness noise from active recall.
+  retireSelfPromptNoise({ maxRemovals = 100, archive = null, now = new Date() } = {}) {
+    const at = now instanceof Date ? now : new Date(now);
+    const cap = Math.max(0, Math.min(500, Number(maxRemovals) || 0));
+    const removed = [];
+    const candidates = [...this.items.values()]
+      .filter((item) => !item.metadata?.supersededBy && isAutomatedSelfPromptNoise(item))
+      .sort((a, b) => String(a.lastObservedAt ?? a.createdAt).localeCompare(String(b.lastObservedAt ?? b.createdAt)));
     for (const item of candidates.slice(0, cap)) {
       try {
         archive?.({ at: at.toISOString(), item });

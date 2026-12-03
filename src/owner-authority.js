@@ -47,7 +47,13 @@ export function authorityRecord(principal) {
 // never count, so "what is the Claude agent doing?" or "what did codex say?"
 // names no action. A family with nouns also needs one of them somewhere in
 // the text ("open Safari", not just "open").
-const LEAD = String.raw`(?:^|[.,;:!?\n]|\b(?:and|then|please|pls|now|also|just|ok|okay|sure|yes|yeah|yep|so|let's|lets|go ahead and|help me|(?:can|could|would|will) you|(?:want|need|like|love) you to)\b)\s*(?:(?:please|pls|just|now|also|go)\s+)*`;
+// Clause-anchored "we/I need to" requires a clause boundary (and no trailing
+// "?") while "can/could we" rejects preceding negation or interrogative words,
+// so "I don't think we need to send..." or "Do we need to start..." or
+// "Why can we..." never authorize execution.
+const CLAUSE_START = String.raw`(?:^|[.;!?\n]\s*|,\s*|\b(?:and|then|so|ok|okay|yes|yeah|yep|hey)\s+)`;
+const CAN_WE_LEAD = String.raw`(?<!\b(?:not|don['’]?t|do\s+not|never|no|if|whether|why|what|when|where|how|who|which|or|than|ask(?:ing)?|wonder(?:ing)?)\s+)\b(?:can|could)\s+we\b`;
+const LEAD = String.raw`(?:^|[.,;:!?\n]|\b(?:and|then|please|pls|now|also|just|ok|okay|sure|yes|yeah|yep|so|let['’]?s|lets|go ahead and|help me|(?:can|could|would|will) you|(?:want|need|like|love) you to)\b|${CAN_WE_LEAD}|${CLAUSE_START}(?:we|i) need (?:to|us to)\b(?![^.!?\n]*\?))\s*(?:(?:please|pls|just|now|also|go)\s+)*`;
 
 const ARTICLES = String.raw`(?:(?:a|an|the|my|another|new|up)\s+)*`;
 const CODING_AGENT = String.raw`(?:codex|claude code|cursor|coding (?:agents?|sessions?|runs?|tasks?))`;
@@ -440,6 +446,181 @@ export function matchConfirmations(text) {
     return { decision, codes: [], all: true, count: 2 };
   }
   return { decision, codes, all };
+}
+
+const REFINED_CONFIRM_RE = /^\s*(?:(?:yes|yeah|yep|yup|ok|okay|sure|approve|approved|confirm|confirmed|go\s+ahead|do\s+it)\s+(?:code\s+|number\s+)?(\d{2,3}))\s*(?:[,;:.!-]+\s*|\s+)([\s\S]+?)\s*$/i;
+const REFINED_CONFIRM_REFUSAL_RE = /^(?:(?:but|and)\s+)?(?:actually\s+)?(?:no|nope|cancel|deny|reject|stop|never\s*mind|hold\s+off|wait\b|don['’]?t\s+(?:do\s+(?:it|that)|approve|send|run|proceed)|do\s+not\s+(?:do\s+(?:it|that)|approve|send|run|proceed))\b/i;
+const REFINED_CONFIRM_SECOND_CODE_RE = /\b(?:yes|no|approve|deny|cancel)\s+(?:code\s+|number\s+)?\d{2,3}\b/i;
+
+// Typed non-voice owner confirmation that approves a pending 2-3 digit code
+// while attaching modifying instructions (e.g. "yes 11 but make sure its a
+// workflow loop not hard coded"). Pure confirmations still match
+// matchConfirmations() first; refusals and mixed multi-code messages return null.
+export function matchConfirmationWithRefinement(text) {
+  if (matchConfirmations(text)) return null;
+  const raw = String(text ?? "").trim();
+  if (!raw || raw.length > 800) return null;
+  const match = REFINED_CONFIRM_RE.exec(raw);
+  if (!match) return null;
+  const code = match[1];
+  const refinement = match[2].trim();
+  if (!refinement || refinement.length < 3) return null;
+  if (REFINED_CONFIRM_REFUSAL_RE.test(refinement)) return null;
+  if (REFINED_CONFIRM_SECOND_CODE_RE.test(refinement)) return null;
+  return { decision: "approve", code, refinement };
+}
+
+const TARGET_KEY_FIELDS = Object.freeze([
+  "id", "threadKey", "key", "targetKey", "fromThreadKey",
+  "sessionId", "agentId", "questionId", "cardId", "actionId", "workId", "itemId"
+]);
+const TARGET_SCOPE_FIELDS = Object.freeze([
+  "serverId", "host", "nodeId", "codingNodeId",
+  "name", "target", "chat", "thread", "prRef", "repo", "project", "cwd", "workspace", "workspaceId"
+]);
+const EXACT_SCOPE_FIELDS = Object.freeze(["serverId", "host", "nodeId", "codingNodeId", "cwd", "workspaceId"]);
+const TARGET_BOUND_TOOLS = new Set([
+  "fleet_send_message",
+  "reply_to_coding_agent",
+  "start_coding_agent",
+  "fleet_thread",
+  "fleet_control_session",
+  "fleet_answer_question",
+  "fleet_act_card",
+  "fleet_batch_cards",
+  "fleet_dispatch_goal",
+  "fleet_start_session",
+  "fleet_act_active_work",
+  "fleet_track_work",
+  "fleet_organize_project"
+]);
+
+const CASE_SENSITIVE_TARGET_FIELDS = new Set([
+  ...TARGET_KEY_FIELDS,
+  "serverId",
+  "host",
+  "nodeId",
+  "codingNodeId",
+  "cwd",
+  "workspaceId"
+]);
+
+function normalizeTargetValue(value, { preserveCase = false } = {}) {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    const clean = preserveCase ? trimmed : trimmed.toLowerCase();
+    return clean || null;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+  return null;
+}
+
+function extractTargetFields(args, fieldNames) {
+  const out = {};
+  if (!args || typeof args !== "object") return out;
+  for (const field of fieldNames) {
+    const val = normalizeTargetValue(args[field], { preserveCase: CASE_SENSITIVE_TARGET_FIELDS.has(field) });
+    if (val) out[field] = val;
+  }
+  return out;
+}
+
+function extractBatchTargetIds(args) {
+  if (!args || typeof args !== "object") return [];
+  const ids = new Set();
+  if (Array.isArray(args.cardIds)) {
+    for (const id of args.cardIds) {
+      const norm = normalizeTargetValue(id, { preserveCase: true });
+      if (norm) ids.add(norm);
+    }
+  }
+  if (Array.isArray(args.pinnedTargets)) {
+    for (const target of args.pinnedTargets) {
+      const raw = typeof target === "object" && target !== null
+        ? (target.cardId ?? target.id ?? target.questionId ?? target.threadKey ?? null)
+        : target;
+      const norm = normalizeTargetValue(raw, { preserveCase: true });
+      if (norm) ids.add(norm);
+    }
+  }
+  return [...ids].sort();
+}
+
+// Captures the target identity of a pending action superseded by a refined
+// confirmation ("yes 42 but ..."), so the one-shot approval grant can only
+// execute against the exact same session/card/PR/project/batch target and op.
+export function extractActionTargetBinding(toolName, args) {
+  const tool = String(toolName ?? "").trim();
+  const isCodingStart = tool === "start_coding_agent";
+  const keyFields = isCodingStart
+    ? TARGET_KEY_FIELDS.filter((f) => f !== "sessionId")
+    : TARGET_KEY_FIELDS;
+  const keys = extractTargetFields(args, keyFields);
+  const scopes = extractTargetFields(args, TARGET_SCOPE_FIELDS);
+  if (isCodingStart || tool === "reply_to_coding_agent") {
+    const prov = normalizeTargetValue(args?.provider);
+    if (prov) scopes.provider = prov;
+    if (isCodingStart) {
+      // BuiltinCodingSupervisor.prepare() stores workspace.path in `project`.
+      const exactProject = normalizeTargetValue(args?.project, { preserveCase: true });
+      if (exactProject) scopes.project = exactProject;
+    }
+  }
+  const batchIds = extractBatchTargetIds(args);
+  const op = normalizeTargetValue(args?.op ?? args?.action ?? args?.operation ?? null);
+  const requiresTarget = TARGET_BOUND_TOOLS.has(tool)
+    && !(tool === "fleet_act_active_work" && op === "scan_inventory");
+  const hasTarget = Object.keys(keys).length > 0 || Object.keys(scopes).length > 0 || batchIds.length > 0;
+  return { toolName: tool, keys, scopes, batchIds, op, requiresTarget, hasTarget };
+}
+
+export function matchesActionTargetBinding(binding, toolName, args) {
+  if (!binding || typeof binding !== "object") return false;
+  if (binding.toolName !== String(toolName ?? "").trim()) return false;
+  const current = extractActionTargetBinding(toolName, args);
+  if (binding.op && current.op !== binding.op) return false;
+  if (binding.requiresTarget && !binding.hasTarget) return false;
+  if (!binding.hasTarget) return !current.hasTarget;
+
+  const bindingBatchIds = Array.isArray(binding.batchIds) ? binding.batchIds : [];
+  if (bindingBatchIds.length > 0) {
+    if (current.batchIds.length === 0) return false;
+    const allowed = new Set(bindingBatchIds);
+    if (!current.batchIds.every((id) => allowed.has(id))) return false;
+  }
+
+  const bindingKeyEntries = Object.entries(binding.keys ?? {});
+  const currentKeyEntries = Object.entries(current.keys ?? {});
+  if (bindingKeyEntries.length > 0) {
+    if (currentKeyEntries.length !== bindingKeyEntries.length) return false;
+    for (const [field, expected] of bindingKeyEntries) {
+      if (current.keys[field] !== expected) return false;
+    }
+  } else if (currentKeyEntries.length > 0 && bindingBatchIds.length === 0) {
+    // Pending action bound only to scope selectors (e.g. workspace/serverId)
+    // without an explicit opaque key; reject newly introduced session/card keys
+    // such as `fromThreadKey` or `threadKey` that can redirect target resolution.
+    return false;
+  }
+
+  const bindingScopeEntries = Object.entries(binding.scopes ?? {});
+  for (const exactField of EXACT_SCOPE_FIELDS) {
+    if ((binding.scopes?.[exactField] ?? null) !== (current.scopes?.[exactField] ?? null)) {
+      return false;
+    }
+  }
+  if (bindingScopeEntries.length > 0) {
+    for (const [field, expected] of bindingScopeEntries) {
+      if (Object.hasOwn(current.scopes, field) && current.scopes[field] !== expected) return false;
+    }
+    if (bindingKeyEntries.length === 0 && bindingBatchIds.length === 0) {
+      const allScopesMatched = bindingScopeEntries.every(([field, expected]) => current.scopes[field] === expected);
+      if (!allScopesMatched) return false;
+    }
+  }
+  return true;
 }
 
 // Strict parser for standalone owner budget commands so the owner can top up
