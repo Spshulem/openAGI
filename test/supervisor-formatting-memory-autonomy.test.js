@@ -723,4 +723,27 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
   assert.equal(batchRefined?.status, "superseded_with_refinement", "safe batch cards action supports refinement");
   assert.deepEqual(batchRefined?.refinedTarget?.batchIds, ["fq_1", "fq_2"]);
   assert.equal(pendingActions.get(pendingBatch.id).status, "denied");
+
+  // 6. Session-launch refinement binding binds symmetrically to serverId (host) and cwd.
+  const { extractActionTargetBinding, matchesActionTargetBinding } = await import("../src/owner-authority.js");
+  const launchBinding = extractActionTargetBinding("fleet_start_session", {
+    serverId: "development",
+    cwd: "/srv/app",
+    prompt: "Original prompt"
+  });
+  assert.equal(
+    matchesActionTargetBinding(launchBinding, "fleet_start_session", { serverId: "production", cwd: "/srv/app", prompt: "Hijacked" }),
+    false,
+    "changing serverId from development to production must fail target binding"
+  );
+  assert.equal(
+    matchesActionTargetBinding(launchBinding, "fleet_start_session", { cwd: "/srv/app", prompt: "Dropped host" }),
+    false,
+    "dropping serverId must fail target binding"
+  );
+  assert.equal(
+    matchesActionTargetBinding(launchBinding, "fleet_start_session", { serverId: "development", cwd: "/srv/app", prompt: "Refined prompt" }),
+    true,
+    "matching serverId and cwd passes target binding"
+  );
 });

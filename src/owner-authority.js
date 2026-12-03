@@ -475,8 +475,10 @@ const TARGET_KEY_FIELDS = Object.freeze([
   "sessionId", "agentId", "questionId", "cardId", "actionId", "workId", "itemId"
 ]);
 const TARGET_SCOPE_FIELDS = Object.freeze([
+  "serverId", "host", "nodeId",
   "name", "target", "chat", "thread", "prRef", "repo", "project", "cwd", "workspace", "workspaceId"
 ]);
+const HOST_IDENTITY_FIELDS = Object.freeze(["serverId", "host", "nodeId"]);
 const TARGET_BOUND_TOOLS = new Set([
   "fleet_send_message",
   "reply_to_coding_agent",
@@ -584,6 +586,14 @@ export function matchesActionTargetBinding(binding, toolName, args) {
   }
 
   const bindingScopeEntries = Object.entries(binding.scopes ?? {});
+  for (const hostField of HOST_IDENTITY_FIELDS) {
+    if ((binding.scopes?.[hostField] ?? null) !== (current.scopes?.[hostField] ?? null)) {
+      return false;
+    }
+  }
+  if (binding.scopes?.cwd && current.scopes?.cwd !== binding.scopes.cwd) {
+    return false;
+  }
   if (bindingScopeEntries.length > 0) {
     for (const [field, expected] of bindingScopeEntries) {
       if (Object.hasOwn(current.scopes, field) && current.scopes[field] !== expected) return false;
