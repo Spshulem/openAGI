@@ -1273,18 +1273,24 @@ function tokenizeMatchQuery(value) {
 
 const COMPLEX_EFFORT_PROMPT_RE = /\b(?:architect(?:ure|ural)?|root[- ]?cause|security\s+audit|audit|migrat(?:e|ion)|multi[- ]?pr|refactor|investigat(?:e|ion)|reliability\s+incident|deep\s+dive|spec\b|system\s+design|race\s+condition|deadlock)\b/i;
 
+const NEGATED_RULE_CLAUSE_RE = /\b(?:never|don['’]?t|do\s+not|not|no|avoid|stop|forbid|prohibit|disable|ban|without|instead\s+of|rather\s+than)\b/i;
+
 function extractOwnerRuleEffort(ownerRules = []) {
   for (const rule of Array.isArray(ownerRules) ? ownerRules : []) {
     const text = String(typeof rule === "string" ? rule : (rule?.content ?? "")).trim();
     if (!text) continue;
-    if (/\b(?:extra[- ]?high|xhigh)\b[^.!?\n]{0,40}\b(?:effort|thinking|reasoning|default)\b|\b(?:effort|thinking|reasoning)\b[^.!?\n]{0,40}\b(?:extra[- ]?high|xhigh)\b/i.test(text)) {
-      return "xhigh";
-    }
-    if (/\b(?:max(?:imum)?)\b[^.!?\n]{0,40}\b(?:effort|thinking|reasoning)\b|\b(?:effort|thinking|reasoning)\b[^.!?\n]{0,40}\b(?:max(?:imum)?)\b/i.test(text)) {
-      return "max";
-    }
-    if (/\b(?:high)\b[^.!?\n]{0,40}\b(?:effort|thinking|reasoning|default)\b|\b(?:effort|thinking|reasoning)\b[^.!?\n]{0,40}\b(?:high)\b/i.test(text)) {
-      return "high";
+    const clauses = text.split(/[.!?;\n,]+/).map((c) => c.trim()).filter(Boolean);
+    for (const clause of clauses) {
+      if (NEGATED_RULE_CLAUSE_RE.test(clause)) continue;
+      if (/\b(?:extra[- ]?high|xhigh)\b[^.!?\n]{0,40}\b(?:effort|thinking|reasoning|default)\b|\b(?:effort|thinking|reasoning)\b[^.!?\n]{0,40}\b(?:extra[- ]?high|xhigh)\b/i.test(clause)) {
+        return "xhigh";
+      }
+      if (/\b(?:max(?:imum)?)\b[^.!?\n]{0,40}\b(?:effort|thinking|reasoning)\b|\b(?:effort|thinking|reasoning)\b[^.!?\n]{0,40}\b(?:max(?:imum)?)\b/i.test(clause)) {
+        return "max";
+      }
+      if (/\b(?:high)\b[^.!?\n]{0,40}\b(?:effort|thinking|reasoning|default)\b|\b(?:effort|thinking|reasoning)\b[^.!?\n]{0,40}\b(?:high)\b/i.test(clause)) {
+        return "high";
+      }
     }
   }
   return null;

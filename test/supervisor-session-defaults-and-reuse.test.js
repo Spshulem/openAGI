@@ -422,4 +422,106 @@ test("Codex PR #443 fixes: archived Active Work recall stays excluded, missing r
     "max",
     "Codex 'xhigh' maps to Claude 'max'"
   );
+
+  // 5. Bare-directory guard fires in preview mode too (blocking fleet_dispatch_goal from pinning /home/dev as explicit cwd).
+  const bareOnlyThread = {
+    key: "paseo:srv_1.ag_bare_prev",
+    kind: "paseo",
+    title: "Unrelated chat",
+    workspace: "strictly",
+    cwd: "/home/dev",
+    agentStatus: "idle",
+    meta: { serverId: "srv_1", host: "buildbot3", paseoCwd: "/home/dev" }
+  };
+  let bareSpawnCalls = 0;
+  const supBareTool = {
+    config: { paseo: { enabled: false }, decisions: { enabled: false } },
+    store: { preferences: () => defaultPreferences(), recordAction: () => {} },
+    lastThreads: new Map([[bareOnlyThread.key, bareOnlyThread]]),
+    knownThreads: new Map([[bareOnlyThread.key, bareOnlyThread]]),
+    activeWork: { state: { items: [] } },
+    startPaseoSession: async () => { bareSpawnCalls += 1; return { key: "paseo:srv_1.bad" }; },
+    getState: () => ({ snapshot: { threads: [bareOnlyThread] }, questions: [], preferences: defaultPreferences() }),
+    dispatchGoal: (opts) => dispatchManagerGoal(supBareTool, opts)
+  };
+  const bareReg = new ToolRegistry();
+  registerFleetTools(bareReg, supBareTool);
+  const bareToolRes = await bareReg.invoke(
+    "fleet_dispatch_goal",
+    { project: "strictly", goal: "Build brand new billing dashboard" },
+    {
+      sessionId: "local:user:main",
+      __owner: ownerPrincipal("owner"),
+      __turn: { isSupervisorThread: true, supervisorAutoApprove: true, intent: "build billing dashboard in strictly" }
+    }
+  );
+  assert.equal(bareToolRes.ok, false, "fleet_dispatch_goal refuses bare /home/dev during preview before pinning cwd");
+  assert.match(String(bareToolRes.error ?? ""), /Refusing to start a new "strictly" session in bare directory/);
+  assert.equal(bareSpawnCalls, 0);
+
+  // 6. Active Work recall respects explicit theme filter (never pulls Frontend owner when theme='Backend').
+  const frontendThread = {
+    key: "paseo:srv_1.ag_fe",
+    kind: "paseo",
+    title: "Frontend billing dashboard UI",
+    workspace: "strictly",
+    cwd: "/home/dev/strictly",
+    agentStatus: "idle",
+    meta: { serverId: "srv_1", host: "buildbot3", paseoCwd: "/home/dev/strictly", theme: "Frontend" }
+  };
+  const backendThread = {
+    key: "paseo:srv_1.ag_be",
+    kind: "paseo",
+    title: "Backend API services",
+    workspace: "strictly",
+    cwd: "/home/dev/strictly",
+    agentStatus: "idle",
+    meta: { serverId: "srv_1", host: "buildbot3", paseoCwd: "/home/dev/strictly", theme: "Backend" }
+  };
+  const supTheme = {
+    config: { paseo: { enabled: false }, decisions: { enabled: false } },
+    store: { preferences: () => defaultPreferences(), recordAction: () => {} },
+    lastThreads: new Map([[frontendThread.key, frontendThread], [backendThread.key, backendThread]]),
+    knownThreads: new Map([[frontendThread.key, frontendThread], [backendThread.key, backendThread]]),
+    activeWork: {
+      state: {
+        items: [{
+          id: "aw_fe",
+          state: "active",
+          project: "strictly",
+          theme: "Frontend",
+          goal: "Build billing dashboard UI",
+          owner: { threadKey: frontendThread.key, label: "Frontend billing dashboard UI" }
+        }]
+      }
+    },
+    getState: () => ({ snapshot: { threads: [frontendThread, backendThread] }, questions: [], preferences: defaultPreferences() })
+  };
+  const themePreview = await dispatchManagerGoal(supTheme, {
+    project: "strictly",
+    theme: "Backend",
+    goal: "Build billing dashboard UI",
+    mode: "preview"
+  });
+  assert.notEqual(themePreview.matchedSession?.key, frontendThread.key, "explicit theme='Backend' excludes Frontend Active Work owner");
+
+  // 7. Negated owner rules ("Never use maximum reasoning effort") do NOT trigger positive effort overrides.
+  assert.equal(
+    resolveEffectiveSessionEffort({
+      prompt: "Fix typo in button label",
+      preferences: { defaultEffort: "low" },
+      ownerRules: [{ content: "Never use maximum reasoning effort for coding sessions." }]
+    }),
+    "low",
+    "negated rule must not select prohibited effort level"
+  );
+  assert.equal(
+    resolveEffectiveSessionEffort({
+      prompt: "Fix typo in button label",
+      preferences: { defaultEffort: "low" },
+      ownerRules: [{ content: "Never use medium effort; always use high effort for coding sessions." }]
+    }),
+    "high",
+    "affirmative clause after negated clause still applies cleanly"
+  );
 });

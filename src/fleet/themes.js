@@ -1138,6 +1138,17 @@ export async function dispatchManagerGoal(
     if (awProj && !targetNames.has(awProj)) continue;
     const awKey = aw.owner?.threadKey ?? aw.threadKey ?? null;
     if (!awKey || waitingKeys.has(awKey)) continue;
+    const knownForTheme = supervisor?.lastThreads?.get?.(awKey) ?? supervisor?.knownThreads?.get?.(awKey) ?? null;
+    if (themeFilter) {
+      const candidateTheme = aw.theme
+        ? { id: String(aw.theme).trim().toLowerCase(), name: String(aw.theme).trim() }
+        : (knownForTheme ? inferSessionTheme(knownForTheme, targetProject.name) : null);
+      const candId = String(candidateTheme?.id ?? "").toLowerCase();
+      const candName = String(candidateTheme?.name ?? "").toLowerCase();
+      if (!candidateTheme || (candId !== themeFilter && !candName.includes(themeFilter))) {
+        continue;
+      }
+    }
     const awText = [aw.goal, aw.theme, aw.prRef].filter(Boolean).join(" ");
     const awSim = lexicalSimilarity(cleanGoal, goalTerms, awText, { title: aw.goal, theme: aw.theme });
     if (awSim < 0.22) continue;
@@ -1403,6 +1414,12 @@ export async function dispatchManagerGoal(
     };
   }
 
+  if (!cwd && isBareHomeOrTempDir(resolvedCwd)) {
+    throw new Error(
+      `Refusing to start a new "${project || targetProject.name}" session in bare directory "${resolvedCwd || "(none)"}" — specify a project checkout cwd or reuse an existing session.`
+    );
+  }
+
   if (normalizedMode === "preview") {
     return {
       ok: true,
@@ -1413,12 +1430,6 @@ export async function dispatchManagerGoal(
       topExistingCandidate: formatCandidate(best),
       newSessionTarget
     };
-  }
-
-  if (!cwd && isBareHomeOrTempDir(resolvedCwd)) {
-    throw new Error(
-      `Refusing to start a new "${project || targetProject.name}" session in bare directory "${resolvedCwd || "(none)"}" — specify a project checkout cwd or reuse an existing session.`
-    );
   }
 
   const persisted = persistDispatchOutcome({
