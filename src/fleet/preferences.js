@@ -379,15 +379,12 @@ export function syncSliceStreaksFromDecisions(rawPrefs, decisions = []) {
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
     }
-    const weight = source === "precedent"
-      ? Math.max(1, Math.min(10, Number(entry.count) || 1))
-      : 1;
     if (!bySlice.has(slice)) bySlice.set(slice, []);
     bySlice.get(slice).push({
       affirmative,
       ts: Number.isFinite(ts) ? ts : 0,
       source,
-      weight
+      weight: 1
     });
   }
   const updatedSlices = [];

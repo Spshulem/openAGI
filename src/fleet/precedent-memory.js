@@ -790,6 +790,9 @@ export class OwnerPrecedentStore {
         answer: item.answer ? clampText(redactSecrets(item.answer), 120) : null,
         directive: item.directive ? clampText(redactSecrets(item.directive), 600) : null,
         approvalCount: Number.isInteger(item.approvalCount) ? Math.max(0, item.approvalCount) : (existing?.approvalCount ?? 1),
+        approvalTimestamps: Array.isArray(item.approvalTimestamps)
+          ? item.approvalTimestamps.filter((ts) => typeof ts === "string" && Number.isFinite(Date.parse(ts))).slice(-20)
+          : (Array.isArray(existing?.approvalTimestamps) ? existing.approvalTimestamps.slice(-20) : undefined),
         vetoCount: Number.isInteger(item.vetoCount) ? Math.max(0, item.vetoCount) : (existing?.vetoCount ?? 0),
         builtIn: Boolean(existing?.builtIn || item.builtIn),
         updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date(this.now()).toISOString()
@@ -884,6 +887,10 @@ export class OwnerPrecedentStore {
     const existing = this.state.precedents.find((p) => p.id === id);
     if (existing) {
       existing.approvalCount = (existing.approvalCount ?? 1) + 1;
+      const prevTs = Array.isArray(existing.approvalTimestamps)
+        ? existing.approvalTimestamps.filter((ts) => typeof ts === "string" && Number.isFinite(Date.parse(ts)))
+        : [];
+      existing.approvalTimestamps = [...prevTs, nowIso].slice(-20);
       existing.updatedAt = nowIso;
       if (save) this._save();
       return existing;
@@ -902,6 +909,7 @@ export class OwnerPrecedentStore {
       answer: cleanAnswer,
       directive: cleanDirective,
       approvalCount: 1,
+      approvalTimestamps: [nowIso],
       vetoCount: 0,
       builtIn: false,
       updatedAt: nowIso

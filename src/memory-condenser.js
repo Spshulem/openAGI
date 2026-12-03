@@ -161,26 +161,58 @@ export class MemoryCondenser {
           at: meta.recordedAt ?? item.createdAt ?? null
         });
       }
-      const precedents = supervisor.precedentMemory?.list?.({ includeVetoed: false, limit: 200 }) ?? [];
+      const precedents = supervisor.precedentMemory?.list?.({ includeVetoed: true, limit: 200 }) ?? [];
       for (const prec of precedents) {
-        if (!prec || prec.builtIn || (prec.vetoCount ?? 0) > 0) continue;
+        if (!prec || prec.builtIn) continue;
         const slice = classifyQuestionSlice({
           kind: "agent-ask",
           title: prec.patternSummary,
           body: prec.ownerRule ?? ""
         });
         if (!slice) continue;
-        const count = Math.max(1, Math.min(10, Number(prec.approvalCount) || 1));
-        combinedDecisions.push({
-          source: "precedent",
-          dedupeKey: prec.id ? `prec:${prec.id}` : null,
-          slice,
-          answer: prec.answer ?? null,
-          count,
-          mergeAsk: false,
-          risky: false,
-          at: prec.updatedAt ?? prec.createdAt ?? null
-        });
+        if ((prec.vetoCount ?? 0) > 0) {
+          combinedDecisions.push({
+            source: "precedent",
+            dedupeKey: prec.id ? `prec-veto:${prec.id}` : null,
+            slice,
+            answer: "no",
+            affirmative: false,
+            mergeAsk: false,
+            risky: false,
+            at: prec.updatedAt ?? prec.createdAt ?? null
+          });
+          continue;
+        }
+        const timestamps = Array.isArray(prec.approvalTimestamps)
+          ? prec.approvalTimestamps.filter((ts) => typeof ts === "string" && Number.isFinite(Date.parse(ts)))
+          : [];
+        if (timestamps.length > 0) {
+          for (let idx = 0; idx < timestamps.length; idx += 1) {
+            const ts = timestamps[idx];
+            combinedDecisions.push({
+              source: "precedent",
+              dedupeKey: prec.id ? `prec:${prec.id}:${idx}:${ts}` : null,
+              slice,
+              answer: prec.answer ?? null,
+              mergeAsk: false,
+              risky: false,
+              at: ts
+            });
+          }
+        } else {
+          // Legacy aggregate-only precedents lack per-decision timestamps, so
+          // count at most the single decision at `updatedAt` and never inflate
+          // lifetime approvalCount into a consecutive trailing streak.
+          combinedDecisions.push({
+            source: "precedent",
+            dedupeKey: prec.id ? `prec:${prec.id}` : null,
+            slice,
+            answer: prec.answer ?? null,
+            mergeAsk: false,
+            risky: false,
+            at: prec.updatedAt ?? prec.createdAt ?? null
+          });
+        }
       }
       const reconciled = syncSliceStreaksFromDecisions(prefs, combinedDecisions);
       prefs = reconciled.prefs;

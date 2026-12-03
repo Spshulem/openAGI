@@ -852,4 +852,33 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
     false,
     "workspace-only grant rejects newly introduced cwd override"
   );
+
+  // 7. Real OwnerPrecedentStore: approve x2, reject x1, approve x1 -> lifetime approvalCount=3
+  //    MUST reconstruct individual timestamps so trailing streak stays 1 (no premature graduation).
+  const supDir7 = makeTempDir(t, "codex-442-real-prec-");
+  const mem7 = new MemorySystem();
+  const sup7 = new FleetSupervisor({ dataDir: supDir7, runtime: { memory: mem7 }, enableWatcher: false });
+  t.after(() => sup7.stop?.());
+  const baseTs = Date.now() - 10 * 60_000;
+  const routineQ = { kind: "agent-ask", title: "Fix failing CI tests on PR #200", body: "Unit test flake in suite" };
+  sup7.precedentMemory.recordOwnerDecision({ question: routineQ, answer: "yes", at: new Date(baseTs + 1000).toISOString() });
+  sup7.precedentMemory.recordOwnerDecision({ question: routineQ, answer: "yes", at: new Date(baseTs + 2000).toISOString() });
+  sup7.precedentMemory.recordOwnerDecision({ question: routineQ, answer: "no", at: new Date(baseTs + 3000).toISOString() });
+  const latestPrec = sup7.precedentMemory.recordOwnerDecision({ question: routineQ, answer: "yes", at: new Date(baseTs + 4000).toISOString() });
+  assert.equal(latestPrec.approvalCount, 3, "lifetime affirmative precedent count reaches 3");
+  assert.equal(latestPrec.approvalTimestamps.length, 3, "individual approval timestamps preserved");
+  const cond7 = new MemoryCondenser({ runtime: { memory: mem7, fleetSupervisor: sup7 }, minGroupSize: 10 });
+  await cond7.condense();
+  const prefs7 = sup7.store.preferences();
+  assert.equal(prefs7.streaks.slices.in_scope_test_fix.approvals, 1, "trailing streak after yes,yes,no,yes must be 1, not lifetime 3");
+  assert.equal(
+    buildProgressivePreferenceCards(prefs7).some((c) => c.id === "pref:slice:in_scope_test_fix"),
+    false,
+    "must not show graduation card after interrupted streak"
+  );
+  // Two more consecutive approvals AFTER the rejection DO reach a genuine trailing streak of 3.
+  sup7.precedentMemory.recordOwnerDecision({ question: routineQ, answer: "yes", at: new Date(baseTs + 5000).toISOString() });
+  sup7.precedentMemory.recordOwnerDecision({ question: routineQ, answer: "yes", at: new Date(baseTs + 6000).toISOString() });
+  await cond7.condense();
+  assert.equal(sup7.store.preferences().streaks.slices.in_scope_test_fix.approvals, 3, "genuine 3 trailing approvals after rejection reach streak 3");
 });
