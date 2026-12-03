@@ -2042,7 +2042,7 @@ export class FleetStore {
     return resolvedKeys;
   }
 
-  enqueueOwnerMessage({ threadKey, message, images = null, goalId = null, ownerChoice = null, source = "owner-message", idempotencyKey = null, questionId = null, questionAnswer = null, questionItemIds = null } = {}) {
+  enqueueOwnerMessage({ threadKey, message, images = null, files = null, goalId = null, ownerChoice = null, source = "owner-message", idempotencyKey = null, questionId = null, questionAnswer = null, questionItemIds = null } = {}) {
     // Items of a multi-question ask this message answers: settled to
     // delivered or failed when the queued message is (see settleQuestionItems).
     const itemIds = Array.isArray(questionItemIds) && questionItemIds.length ? questionItemIds.map((i) => String(i).slice(0, 80)).slice(0, 25) : null;
@@ -2067,9 +2067,20 @@ export class FleetStore {
     const normalizedImages = Array.isArray(images) && images.length > 0 ? images.slice(0, 4) : null;
     const imageSig = (imgs) => (Array.isArray(imgs) && imgs.length > 0 ? JSON.stringify(imgs) : "");
     const nextImgSig = imageSig(normalizedImages);
+    // Handed-off files travel as references (sha256 + name); the same words
+    // with different files are a different message.
+    // Never cut a handoff's files: a list longer than a handoff carries (the
+    // owner's eight plus a long text's own file) is refused whole.
+    if (Array.isArray(files) && files.length > 9) return null;
+    const normalizedFiles = Array.isArray(files) && files.length
+      ? files.map((f) => ({ id: String(f?.id ?? ""), name: String(f?.name ?? "").slice(0, 160) }))
+      : null;
+    if (normalizedFiles && normalizedFiles.some((f) => !/^[0-9a-f]{64}$/.test(f.id))) return null;
+    const fileSig = (list) => (Array.isArray(list) && list.length ? list.map((f) => `${f.id}:${f.name}`).join("|") : "");
+    const nextFileSig = fileSig(normalizedFiles);
     const existing = this.state.queuedOwnerMessages.find(
       (item) => (cleanIdempotencyKey && (item.idempotencyKey === cleanIdempotencyKey || (Array.isArray(item.idempotencyKeys) && item.idempotencyKeys.includes(cleanIdempotencyKey))))
-        || (item.threadKey === cleanKey && item.message === cleanMsg && imageSig(item.images) === nextImgSig)
+        || (item.threadKey === cleanKey && item.message === cleanMsg && imageSig(item.images) === nextImgSig && fileSig(item.files) === nextFileSig)
     );
     if (existing) {
       // The same words to the same chat from another card: one message, but
@@ -2099,6 +2110,7 @@ export class FleetStore {
       threadKey: cleanKey,
       message: cleanMsg,
       ...(normalizedImages ? { images: normalizedImages } : {}),
+      ...(normalizedFiles?.length ? { files: normalizedFiles } : {}),
       ...(goalId ? { goalId: String(goalId).slice(0, 80) } : {}),
       // The owner's card this message answers: if it never reaches the agent,
       // the card is put back instead of staying closed as answered.

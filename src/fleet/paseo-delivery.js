@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { writeJsonAtomic } from "../file-utils.js";
 import { clampText, redactSecrets, shortHash } from "./contracts.js";
 import { withPaseo, hostApi, providerLimitNotice } from "./sources/paseo.js";
+import { attachmentManifest, filesFingerprint } from "./handoff-blobs.js";
 
 const active = new Set();
 
@@ -764,7 +765,9 @@ function failedTurnText(text) {
  */
 export async function reconcilePaseoReceipt(ref, receipt, signal, { deadline = Infinity, maxPages = RECONCILE_MAX_PAGES } = {}) {
   const ids = receiptIds(receipt);
-  const hash = nonEmpty(receipt?.messageHash);
+  // The timeline holds the text as it was sent (with any attachment list
+  // appended): match on that; older receipts only have the logical hash.
+  const hash = nonEmpty(receipt?.wireHash) ?? nonEmpty(receipt?.messageHash);
   let options = { direction: "tail", limit: RECONCILE_PAGE_LIMIT };
   let newer = [];
   let agent = null;
@@ -1008,7 +1011,47 @@ export function paseoImagesHash(images) {
 // the chat existed (a held handoff resuming), so it must never be read as an
 // answer to one: with a prompt open it is refused before anything is sent,
 // and it never spawns a replacement session.
-export async function deliverPaseo({ config, thread, text, store, actionId, base, factory, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, queue = false, holdOnPermission = false, noPermissionReply = false } = {}) {
+// Each file is uploaded through the chat's own Paseo host (the bytes land on
+// the machine the agent runs on) and checked against what was sent. A file
+// already uploaded there for this chat is reused, so a retry neither uploads
+// nor announces it twice.
+export async function uploadHandoffFiles({ api, serverId, files, blobs }) {
+  if (!blobs) return { error: "Files can't be handed off from this fleet computer; nothing was sent" };
+  if (typeof api?.uploadFile !== "function") {
+    return { error: "This chat's Paseo host can't receive files (its daemon has no file upload); nothing was sent. Update Paseo on that host or send the text without files" };
+  }
+  const out = [];
+  for (const ref of files) {
+    const meta = blobs.describe(ref?.id);
+    if (!meta) return { error: `The file "${clampText(String(ref?.name ?? ref?.id ?? ""), 80)}" is not on the fleet computer (upload incomplete or expired); nothing was sent. Attach it again` };
+    const name = ref.name || meta.name;
+    const earlier = blobs.uploadReceipt(serverId, ref.id, name);
+    if (earlier?.path && earlier.size === meta.size) {
+      out.push({ id: ref.id, name, size: meta.size, path: earlier.path });
+      continue;
+    }
+    const blob = blobs.read(ref.id);
+    if (!blob) return { error: `The file "${clampText(name, 80)}" failed its integrity check on the fleet computer; nothing was sent. Attach it again` };
+    let res;
+    try {
+      res = await api.uploadFile({ fileName: name, mimeType: blob.mimeType, bytes: blob.bytes });
+    } catch (error) {
+      return { error: `Could not upload "${clampText(name, 80)}" to this chat's host (${clampText(redactSecrets(String(error?.message ?? error)), 120)}); nothing was sent` };
+    }
+    const file = res?.file ?? null;
+    if (res?.error || !file?.path) {
+      return { error: `This chat's host refused "${clampText(name, 80)}" (${clampText(redactSecrets(String(res?.error ?? "no file path returned")), 120)}); nothing was sent` };
+    }
+    if (Number(file.size) !== blob.bytes.length) {
+      return { error: `"${clampText(name, 80)}" arrived as ${file.size} bytes instead of ${blob.bytes.length}; nothing was sent` };
+    }
+    blobs.recordUpload(serverId, ref.id, name, { path: file.path, size: blob.bytes.length, uploadId: file.id ?? null });
+    out.push({ id: ref.id, name, size: blob.bytes.length, path: file.path });
+  }
+  return { files: out };
+}
+
+export async function deliverPaseo({ config, thread, text, store, actionId, base, factory, ownerChoice = null, expectedPermissionId = null, images = null, recoverDisconnected = true, queue = false, holdOnPermission = false, noPermissionReply = false, files = null, blobs = null } = {}) {
   const blocked = detail => ({ status: "blocked", route: "paseo-send", actionId, detail });
   const ownerInitiated = OWNER_PLAYBOOKS.has(base?.playbook);
   const silentStuckRecovery = !ownerInitiated
@@ -1027,6 +1070,9 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
   if (heldUntil) return blocked(`Provider ${thread.error.kind} until ${heldUntil}; Supervisor resumes after the reset`);
   const normalizedImages = normalizePaseoImages(images);
   const imagesHash = paseoImagesHash(normalizedImages);
+  // Which files ride with this text: a pending receipt for the same words
+  // with other files is a different handoff, never reconciled as this one.
+  const filesHash = filesFingerprint(files);
   const blockedExclusion = ownerInitiated
     ? Boolean(thread?.archived || (thread?.excluded && !["closed", "history-unavailable"].includes(thread.excluded)))
     : Boolean(thread?.excluded);
@@ -1065,7 +1111,7 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
         // The same owner text was already dispatched to this chat and its
         // outcome is pending: a lost reply, not a lost message. Its own
         // receipt decides; it is never sent a second time.
-        if (ownerInitiated && previous.messageHash && previous.messageHash === base?.messageHash && (previous.imagesHash ?? null) === imagesHash) {
+        if (ownerInitiated && previous.messageHash && previous.messageHash === base?.messageHash && (previous.imagesHash ?? null) === imagesHash && (previous.filesHash ?? null) === filesHash) {
           if (priorCheck.confirmed || priorCheck.systemError) {
             writeJsonAtomic(file, { ...previous, pending: false });
             return { status: "sent", route: "paseo-send", actionId, reconciled: true, messageId: previous.clientMessageId ?? previous.messageId ?? null,
@@ -1122,7 +1168,7 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
           if (!ownerInitiated) return blocked("Previous Paseo turn confirmed; reassess the conversation before another send");
         }
       }
-      if (!statusCheckFor && !ownerInitiated && previous?.messageHash === base?.messageHash && previous?.activityAt === thread.meta.updatedAt) {
+      if (!statusCheckFor && !ownerInitiated && previous?.messageHash === base?.messageHash && (previous?.filesHash ?? null) === filesHash && previous?.activityAt === thread.meta.updatedAt) {
         return blocked("This nudge was already delivered for this chat revision");
       }
       await ref.refresh();
@@ -1142,8 +1188,11 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
       if (ownerInitiated && agent && !agent.archivedAt && agent.status !== "closed" && livePerms.length > 0) {
         // "tool": hold only behind a tool/permission prompt; a free-text
         // question card still takes the owner's prose as its answer.
+        // A handoff carrying files is never a question's answer: the answer
+        // path submits text only, so the files (or a long text's own file)
+        // would be lost. It waits behind the question like a tool prompt.
         const holds = holdOnPermission === true
-          || (holdOnPermission === "tool" && livePerms.some((p) => p && p.kind !== "question"));
+          || (holdOnPermission === "tool" && (livePerms.some((p) => p && p.kind !== "question") || Boolean(filesHash)));
         if (holds && ownerChoice == null) {
           return {
             status: "busy",
@@ -1239,6 +1288,39 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
         text = PASEO_STATUS_CHECK_TEXT;
         substitutedStatusCheck = true;
       }
+      // The owner's files go to this chat's own Paseo host first, then the
+      // one message names them. The handoff is one unit: if any file cannot
+      // reach the host intact, nothing is sent.
+      const handoffFiles = Array.isArray(files) && !statusCheckFor ? files : [];
+      if (handoffFiles.length) {
+        const uploaded = await uploadHandoffFiles({ api, serverId: thread.meta.serverId, files: handoffFiles, blobs });
+        if (uploaded.error) return blocked(uploaded.error);
+        // Uploads take time: the chat may have opened a prompt or started a
+        // turn meanwhile. Look again before anything is sent; the uploads
+        // are kept (receipts), so holding costs nothing.
+        await ref.refresh();
+        signal.throwIfAborted();
+        const afterUpload = ref.current();
+        const promptsNow = Array.isArray(afterUpload?.pendingPermissions) ? afterUpload.pendingPermissions : [];
+        if (promptsNow.length > 0) {
+          if (ownerChoice == null && (holdOnPermission === true || holdOnPermission === "tool")) {
+            return { status: "busy", busy: true, permissionRequired: true, route: "paseo-send", actionId,
+              detail: "Paseo session paused at a permission prompt while its files uploaded; holding the handoff until resolved (the uploads are kept)." };
+          }
+          return blocked("A permission prompt opened while the files uploaded; nothing was sent (the uploads are kept for the retry)");
+        }
+        const changedDuringUpload = ineligibleAgent(afterUpload, thread, eligibility);
+        if (changedDuringUpload) return blocked(changedDuringUpload);
+        const pausedNow = Boolean(afterUpload?.requiresAttention === true
+          && ["async_question", "permission", "input"].includes(String(afterUpload?.attentionReason ?? "").toLowerCase()));
+        const busyNow = Boolean(afterUpload && !afterUpload.archivedAt && !pausedNow
+          && (["running", "initializing"].includes(afterUpload.status) || Boolean(afterUpload.activeTurn)));
+        if (ownerInitiated && queue === true && busyNow) {
+          return { status: "busy", busy: true, route: "paseo-send", actionId,
+            detail: "Paseo session started a turn while its files uploaded; queue behind it instead of interrupting (the uploads are kept)." };
+        }
+        text = `${text}${attachmentManifest(uploaded.files)}`;
+      }
       const messageId = randomUUID();
       sentMessageId = messageId;
       const cursor = timelineCursor(baseline);
@@ -1246,7 +1328,10 @@ export async function deliverPaseo({ config, thread, text, store, actionId, base
         messageId,
         clientMessageId: messageId,
         messageHash: statusCheckFor ? shortHash(PASEO_STATUS_CHECK_TEXT) : base.messageHash,
+        // The exact text handed to Paseo, for timelines that only keep text.
+        wireHash: shortHash(text),
         ...(imagesHash && !statusCheckFor ? { imagesHash } : {}),
+        ...(filesHash && !statusCheckFor ? { filesHash } : {}),
         activityAt: agent.updatedAt,
         sentAt: new Date().toISOString(),
         ...(cursor ? { cursor } : {}),
