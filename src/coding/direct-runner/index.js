@@ -157,7 +157,13 @@ export class DirectRunnerManager {
           return;
         }
       } catch (err) {
-        if (err?.code === "turn_not_found" || err?.status === 404 || /Unknown direct turnId/i.test(String(err?.message ?? ""))) {
+        const errMsg = String(err?.message ?? "");
+        if (
+          err?.code === "turn_not_found"
+          || err?.status === 404
+          || /\bturn_not_found\b/i.test(errMsg)
+          || /Unknown direct turnId/i.test(errMsg)
+        ) {
           this.unconfirmedRemoteTurns.delete(chatId);
           return;
         }
@@ -176,6 +182,44 @@ export class DirectRunnerManager {
     );
   }
 
+  _persistNativeSessionHandle({ chatId, provider, hostNodeId, nativeSessionId }) {
+    if (!chatId || !nativeSessionId) return null;
+    const current = this.store.getChat(chatId);
+    if (!current) return null;
+    const resumeCommand = provider === "claude"
+      ? `claude --resume ${nativeSessionId}`
+      : `codex resume ${nativeSessionId}`;
+    const existingProv = Array.isArray(current.provenance) ? [...current.provenance] : [];
+    if (!existingProv.some((p) => p.sourceKind === provider && p.externalId === nativeSessionId)) {
+      existingProv.push({
+        sourceKind: provider,
+        hostNodeId,
+        externalId: nativeSessionId,
+        role: "native_resume_handle"
+      });
+      this.store.linkProvenance(chatId, {
+        sourceKind: provider,
+        hostNodeId,
+        externalId: nativeSessionId,
+        role: "native_resume_handle"
+      });
+    }
+    this.store.updateChat(chatId, {
+      executionBinding: {
+        ...(current.executionBinding ?? {}),
+        nativeSessionId,
+        resumeCommand
+      },
+      metadata: {
+        ...(current.metadata ?? {}),
+        nativeSessionId,
+        resumeCommand
+      },
+      provenance: existingProv
+    }, { preserveUpdatedAt: true });
+    return { nativeSessionId, resumeCommand };
+  }
+
   async _runRemoteTurn({
     hostNodeId,
     chatId,
@@ -186,7 +230,8 @@ export class DirectRunnerManager {
     nativeSessionId,
     requestId,
     signal,
-    emitDelta
+    emitDelta,
+    onSession = () => {}
   }) {
     const buildInterruptedResult = () => ({
       text: "",
@@ -247,6 +292,10 @@ export class DirectRunnerManager {
         }
         if (typeof poll?.nextDeltaCursor === "number") {
           deltaCursor = poll.nextDeltaCursor;
+        }
+        const observedSessionId = poll?.nativeSessionId ?? poll?.result?.nativeSessionId ?? null;
+        if (observedSessionId) {
+          onSession(observedSessionId);
         }
 
         for (const pending of poll?.pendingApprovals ?? []) {
@@ -452,6 +501,18 @@ export class DirectRunnerManager {
 
     const onApproval = (req) => this._bridgeApproval(latestChat.chatId, provider, req);
 
+    let observedNativeSessionId = binding.nativeSessionId ?? null;
+    const handleObservedSession = (sid) => {
+      if (!sid || sid === observedNativeSessionId) return;
+      observedNativeSessionId = sid;
+      this._persistNativeSessionHandle({
+        chatId: latestChat.chatId,
+        provider,
+        hostNodeId,
+        nativeSessionId: sid
+      });
+    };
+
     this.activeTurns.set(latestChat.chatId, { provider, hostNodeId, requestId });
     let result;
     try {
@@ -466,7 +527,8 @@ export class DirectRunnerManager {
           nativeSessionId: binding.nativeSessionId ?? null,
           requestId,
           signal,
-          emitDelta
+          emitDelta,
+          onSession: handleObservedSession
         });
       } else {
         result = await driver.runTurn({
@@ -478,7 +540,8 @@ export class DirectRunnerManager {
           model: binding.model ?? latestChat.model ?? null,
           signal,
           onDelta: emitDelta,
-          onApproval
+          onApproval,
+          onSession: handleObservedSession
         });
       }
     } finally {
@@ -486,38 +549,30 @@ export class DirectRunnerManager {
     }
 
     const replyText = redactCodingText(String(result?.text ?? "")).text;
-    const nativeSessionId = result?.nativeSessionId ?? binding.nativeSessionId ?? null;
+    const nativeSessionId = result?.nativeSessionId ?? observedNativeSessionId ?? binding.nativeSessionId ?? null;
     const resumeCommand = result?.resumeCommand
       ?? (nativeSessionId ? (provider === "claude" ? `claude --resume ${nativeSessionId}` : `codex resume ${nativeSessionId}`) : null);
 
-    const existingProv = Array.isArray(latestChat.provenance) ? [...latestChat.provenance] : [];
-    if (nativeSessionId && !existingProv.some((p) => p.sourceKind === provider && p.externalId === nativeSessionId)) {
-      existingProv.push({
-        sourceKind: provider,
+    if (nativeSessionId) {
+      this._persistNativeSessionHandle({
+        chatId: latestChat.chatId,
+        provider,
         hostNodeId,
-        externalId: nativeSessionId,
-        role: "native_resume_handle"
-      });
-      this.store.linkProvenance(latestChat.chatId, {
-        sourceKind: provider,
-        hostNodeId,
-        externalId: nativeSessionId,
-        role: "native_resume_handle"
+        nativeSessionId
       });
     }
-
+    const refreshedChat = this.store.getChat(latestChat.chatId) ?? latestChat;
     this.store.updateChat(latestChat.chatId, {
       executionBinding: {
-        ...binding,
+        ...(refreshedChat.executionBinding ?? binding),
         nativeSessionId,
         resumeCommand
       },
       metadata: {
-        ...(latestChat.metadata ?? {}),
+        ...(refreshedChat.metadata ?? latestChat.metadata ?? {}),
         ...(nativeSessionId ? { nativeSessionId } : {}),
         ...(resumeCommand ? { resumeCommand } : {})
       },
-      provenance: existingProv,
       status: "idle"
     });
 
@@ -582,14 +637,17 @@ export function createCodingDirectCapability({
 
   return {
     async health() {
+      const allowed = isAllowed();
       return {
         capability: {
           id: CODING_DIRECT_CAPABILITY_ID,
-          ready: isAllowed(),
-          operations: ["status", "provision_worktree", "start_turn", "poll_turn", "resolve_approval", "interrupt"],
-          detail: isAllowed()
+          ready: true,
+          operations: allowed
+            ? ["status", "provision_worktree", "start_turn", "poll_turn", "resolve_approval", "interrupt"]
+            : ["status", "poll_turn", "resolve_approval", "interrupt"],
+          detail: allowed
             ? "Isolated OpenAGI direct coding runner (allowlisted pilot node)."
-            : "Direct coding runner disabled (node not in OPENAGI_DIRECT_RUNNER_NODES)."
+            : "Direct coding runner allowlist disabled for new turns; existing turns remain observable/cancellable."
         }
       };
     },
@@ -664,6 +722,7 @@ export function createCodingDirectCapability({
           chatId: payload.chatId,
           controller,
           status: "running",
+          nativeSessionId: payload.nativeSessionId ?? null,
           deltas: [],
           pendingApprovals: new Map(),
           result: null,
@@ -680,6 +739,9 @@ export function createCodingDirectCapability({
           sessionId: payload.nativeSessionId ?? null,
           model: payload.model ?? null,
           signal: controller.signal,
+          onSession: (sid) => {
+            if (sid) state.nativeSessionId = sid;
+          },
           onDelta: (d) => {
             if (d?.delta) state.deltas.push(d.delta);
           },
@@ -726,6 +788,7 @@ export function createCodingDirectCapability({
         const response = {
           turnId: state.turnId,
           status: state.status,
+          nativeSessionId: state.nativeSessionId ?? state.result?.nativeSessionId ?? null,
           deltas,
           nextDeltaCursor,
           pendingApprovals,

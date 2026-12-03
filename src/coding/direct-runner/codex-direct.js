@@ -157,7 +157,8 @@ export class CodexDirectDriver {
     model = null,
     signal = null,
     onDelta = () => {},
-    onApproval = null
+    onApproval = null,
+    onSession = () => {}
   }) {
     if (signal?.aborted) {
       return {
@@ -182,6 +183,13 @@ export class CodexDirectDriver {
     const pendingRpc = new Map();
     const redactor = new StreamingSecretRedactor();
     let activeThreadId = threadId ?? null;
+    let reportedThreadId = activeThreadId;
+    const reportThreadId = (tid) => {
+      if (tid && tid !== reportedThreadId) {
+        reportedThreadId = tid;
+        try { onSession(tid); } catch { /* ignore listener errors */ }
+      }
+    };
     let activeTurnId = null;
     let turnSubmitted = false;
     let cancelled = Boolean(signal?.aborted);
@@ -313,7 +321,10 @@ export class CodexDirectDriver {
       }
 
       if (msg.method === "turn/completed") {
-        if (msg.params?.threadId) activeThreadId = msg.params.threadId;
+        if (msg.params?.threadId) {
+          activeThreadId = msg.params.threadId;
+          reportThreadId(activeThreadId);
+        }
         const turnStatus = msg.params?.turn?.status ?? msg.params?.status ?? null;
         const turnError = msg.params?.turn?.error ?? msg.params?.error ?? null;
         if (turnStatus === "failed" || turnError) {
@@ -405,9 +416,12 @@ export class CodexDirectDriver {
           turnId: null
         };
       }
+      // Complete the official Codex app-server handshake before thread/start or thread/resume.
+      transport.send({ jsonrpc: "2.0", method: "initialized", params: {} });
       if (!activeThreadId) {
         const started = await callRpc("thread/start", { cwd, ...(model ? { model } : {}) });
         activeThreadId = started?.threadId ?? started?.thread?.id ?? null;
+        reportThreadId(activeThreadId);
       } else {
         await callRpc("thread/resume", { threadId: activeThreadId, cwd });
       }

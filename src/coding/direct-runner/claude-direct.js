@@ -145,7 +145,8 @@ export class ClaudeDirectDriver {
     model = null,
     signal = null,
     onDelta = () => {},
-    onApproval = null
+    onApproval = null,
+    onSession = () => {}
   }) {
     if (signal?.aborted) {
       return {
@@ -168,6 +169,13 @@ export class ClaudeDirectDriver {
 
     const redactor = new StreamingSecretRedactor();
     let activeSessionId = sessionId ?? null;
+    let reportedSessionId = activeSessionId;
+    const reportSessionId = (sid) => {
+      if (sid && sid !== reportedSessionId) {
+        reportedSessionId = sid;
+        try { onSession(sid); } catch { /* ignore listener errors */ }
+      }
+    };
     let finished = false;
     let interrupted = Boolean(signal?.aborted);
     let resolveTurn;
@@ -195,8 +203,14 @@ export class ClaudeDirectDriver {
     const unsubMsg = transport.onMessage(async (msg) => {
       try {
       if (!msg || typeof msg !== "object" || finished) return;
-      if (msg.session_id) activeSessionId = msg.session_id;
-      if (msg.sessionId) activeSessionId = msg.sessionId;
+      if (msg.session_id) {
+        activeSessionId = msg.session_id;
+        reportSessionId(activeSessionId);
+      }
+      if (msg.sessionId) {
+        activeSessionId = msg.sessionId;
+        reportSessionId(activeSessionId);
+      }
 
       // Official Claude Agent SDK bidirectional control protocol:
       // { type: "control_request", request_id, request: { subtype: "can_use_tool", tool_name, input } }

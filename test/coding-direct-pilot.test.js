@@ -1907,3 +1907,179 @@ test("PR #429 round-11 regressions: worktree rollback on include copy failure, a
   assert.equal(settled?.status, "completed", "waiting_for_host turn must drain to completed once remote node reconnects");
   assert.equal(remoteTurns, 1);
 });
+
+test("PR #429 round-12 regressions: Codex initialized handshake notification, allowlist-revoked broker reachability, native session persistence on failed first turn, and serialized turn_not_found recovery", async (t) => {
+  const { NodeControlBroker } = await import("../src/node-control.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice4-r12-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. CodexDirectDriver sends `initialized` notification after `initialize` response and before `thread/start`
+  const rpcOrder = [];
+  const handshakeCodex = new CodexDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      const emit = (m) => { for (const fn of listeners) fn(m); };
+      return {
+        send(msg) {
+          rpcOrder.push(msg.method + (msg.id === undefined ? ":notif" : ":req"));
+          if (msg.method === "initialize") {
+            queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: {} }));
+          } else if (msg.method === "thread/start") {
+            queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: { threadId: "thr_hs_12" } }));
+          } else if (msg.method === "turn/start") {
+            queueMicrotask(() => {
+              emit({ jsonrpc: "2.0", id: msg.id, result: { turnId: "turn_hs_12" } });
+              emit({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thr_hs_12", turn: { status: "completed" } } });
+            });
+          }
+        },
+        onMessage(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        close() {}
+      };
+    }
+  });
+  await handshakeCodex.runTurn({ chatId: "chat_hs_12", cwd: tmp, text: "hello" });
+  assert.deepEqual(
+    rpcOrder.slice(0, 3),
+    ["initialize:req", "initialized:notif", "thread/start:req"],
+    `expected initialized notification between initialize and thread/start, got: ${JSON.stringify(rpcOrder)}`
+  );
+
+  // 2. Revoking allowlist keeps poll_turn & interrupt reachable through a real NodeControlBroker while blocking start_turn/provision_worktree
+  let allowed = true;
+  let turnAborted = false;
+  let releaseTurn;
+  const turnRunning = new Promise((r) => { releaseTurn = r; });
+  const slowCodex = {
+    runTurn: ({ signal }) => new Promise((resolve) => {
+      releaseTurn();
+      signal?.addEventListener("abort", () => {
+        turnAborted = true;
+        resolve({ text: "", nativeSessionId: "thr_rev_12", interrupted: true });
+      }, { once: true });
+    }),
+    interrupt: () => {}
+  };
+  const cap = createCodingDirectCapability({
+    hostNodeId: "node_rev_12",
+    dataDir: path.join(tmp, "rev-data"),
+    codexDriver: slowCodex,
+    getAllowedNodes: () => (allowed ? new Set(["node_rev_12"]) : new Set())
+  });
+  const broker = new NodeControlBroker();
+  t.after(() => broker.close?.());
+  const advertiseCap = async () => {
+    const h = await cap.health();
+    broker.advertise("node_rev_12", [h.capability]);
+  };
+  await advertiseCap();
+  const started = await cap.invoke("start_turn", { chatId: "chat_rev_12", provider: "codex", cwd: tmp, text: "work" });
+  await turnRunning;
+
+  // Revoke allowlist and re-advertise capability on the real broker!
+  allowed = false;
+  await advertiseCap();
+  // Starting a new turn through broker MUST be refused (operation omitted from advertised capability)
+  await assert.rejects(
+    () => broker.dispatch("node_rev_12", CODING_DIRECT_CAPABILITY_ID, "start_turn", { chatId: "chat_new", provider: "codex", cwd: tmp, text: "nope" }),
+    /does not support start_turn/i
+  );
+  // Interrupt & poll_turn MUST remain dispatchable through broker!
+  const pollP = broker.poll("node_rev_12", [(await cap.health()).capability], { timeoutMs: 2000 });
+  const intDispatchP = broker.dispatch("node_rev_12", CODING_DIRECT_CAPABILITY_ID, "interrupt", { turnId: started.turnId, chatId: "chat_rev_12" });
+  const cmd = await pollP;
+  assert.equal(cmd.operation, "interrupt");
+  const intResult = await cap.invoke(cmd.operation, cmd.payload);
+  broker.deliver("node_rev_12", cmd.id, { result: intResult });
+  await intDispatchP;
+  assert.equal(turnAborted, true, "real broker must deliver interrupt after allowlist revocation");
+
+  // 3. First turn fails AFTER creating Codex thread -> nativeSessionId is persisted so follow-up resumes SAME thread!
+  const store = new CodingStore({ dataDir: path.join(tmp, "persist-sid-store") });
+  await store.ready;
+  t.after(() => store.close());
+  const proj = store.upsertProject({ name: "PersistSid", rootPath: tmp, hostNodeId: "local" });
+  const wks = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: wks.workspaceId,
+    hostNodeId: "local",
+    title: "Failed First Turn Resume",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", mode: "direct_owned", nativeSessionId: null },
+    provider: "codex"
+  });
+  let turnNum = 0;
+  const threadMethods = [];
+  const failFirstCodex = new CodexDirectDriver({
+    transportFactory: async () => {
+      turnNum += 1;
+      const myTurn = turnNum;
+      const listeners = new Set();
+      const emit = (m) => { for (const fn of listeners) fn(m); };
+      return {
+        send(msg) {
+          if (msg.method === "initialize") {
+            queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: {} }));
+          } else if (msg.method === "thread/start") {
+            threadMethods.push("thread/start");
+            queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: { threadId: "thr_persisted_12" } }));
+          } else if (msg.method === "thread/resume") {
+            threadMethods.push(`thread/resume:${msg.params.threadId}`);
+            queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: {} }));
+          } else if (msg.method === "turn/start") {
+            queueMicrotask(() => {
+              emit({ jsonrpc: "2.0", id: msg.id, result: { turnId: `turn_${myTurn}` } });
+              if (myTurn === 1) {
+                emit({ jsonrpc: "2.0", method: "error", params: { error: { message: "usage_limit_reached" } } });
+              } else {
+                emit({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thr_persisted_12", turn: { status: "completed" } } });
+              }
+            });
+          }
+        },
+        onMessage(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        close() {}
+      };
+    }
+  });
+  const mgr = new DirectRunnerManager({
+    store,
+    dataDir: path.join(tmp, "mgr-data"),
+    codexDriver: failFirstCodex,
+    getAllowedNodes: () => new Set(["local"])
+  });
+  await assert.rejects(
+    () => mgr.sendTurn({ chat: store.getChat(chat.chatId), workspace: wks, requestId: "req_f1", text: "first turn fails" }),
+    /usage_limit_reached/
+  );
+  assert.equal(store.getChat(chat.chatId).executionBinding.nativeSessionId, "thr_persisted_12", "nativeSessionId must persist even when first turn fails");
+  await mgr.sendTurn({ chat: store.getChat(chat.chatId), workspace: wks, requestId: "req_f2", text: "second turn resumes" });
+  assert.deepEqual(threadMethods, ["thread/start", "thread/resume:thr_persisted_12"], "follow-up turn must resume the thread created during failed first turn");
+
+  // 4. _confirmRemoteTermination recognizes plain Error("turn_not_found") serialized across NodeControlBroker
+  let recoveredTurns = 0;
+  const remMgr = new DirectRunnerManager({
+    store,
+    dataDir: path.join(tmp, "rem-recover"),
+    localHostNodeId: () => "hub-local",
+    remotePollIntervalMs: 10,
+    getAllowedNodes: () => new Set(["node_lost_poll"]),
+    nodeDispatch: async (_node, _cap, op) => {
+      if (op === "interrupt") return { ok: true };
+      if (op === "poll_turn") {
+        // Simulates exact Error reconstructed by NodeControlBroker.deliver() from publicNodeError()
+        throw new Error("turn_not_found");
+      }
+      if (op === "start_turn") {
+        recoveredTurns += 1;
+        return { turnId: "t_next", status: "running" };
+      }
+      return { ok: true };
+    }
+  });
+  remMgr.unconfirmedRemoteTurns.set("chat_fence_12", { hostNodeId: "node_lost_poll", turnId: "t_gone_12" });
+  await remMgr._confirmRemoteTermination("chat_fence_12");
+  assert.equal(remMgr.unconfirmedRemoteTurns.has("chat_fence_12"), false, "serialized Error('turn_not_found') must clear remote termination fence");
+  assert.equal(recoveredTurns, 0);
+});
