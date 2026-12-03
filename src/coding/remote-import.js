@@ -471,6 +471,21 @@ export function createCodingImportCapability({
               ? { executionState: "history_only", historyOnlyReason: "paseo_archived" }
               : { executionState: "linked_live", historyOnlyReason: null };
           }
+          if (runner === "direct") {
+            if (archived) return { executionState: "history_only", historyOnlyReason: "archived" };
+            const checkDir = isDirectory ?? ((dir) => {
+              try { return Boolean(dir && fs.statSync(dir).isDirectory()); } catch { return false; }
+            });
+            if (!checkDir(cwd)) return { executionState: "history_only", historyOnlyReason: "cwd_missing_on_host" };
+            const directProvider = String(target?.provider ?? meta.provider ?? "codex").toLowerCase();
+            if (directProvider === "claude" && !resolveClaudeBin()) {
+              return { executionState: "history_only", historyOnlyReason: "claude_binary_missing" };
+            }
+            if (directProvider !== "claude" && !resolveCodexBin()) {
+              return { executionState: "history_only", historyOnlyReason: "codex_binary_missing" };
+            }
+            return { executionState: "direct_owned", historyOnlyReason: null };
+          }
           if (runner === "codex") {
             const resolvedCodexHome = roots.codexHome ?? (process.env.CODEX_HOME || path.join(os.homedir(), ".codex"));
             const effectiveLocks = writerLocks !== undefined

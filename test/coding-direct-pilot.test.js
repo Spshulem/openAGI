@@ -2712,3 +2712,93 @@ test("PR #429 round-17 regressions: shutdown fences queued follow-up turns and w
   });
   assert.equal(started.worktree.worktreePath, expectedPath, "other-host workspace at same path must not trigger local worktree_path_collision");
 });
+
+test("PR #429 round-18 regressions: shutdown cancellation resolving with interrupted:true marks queue interrupted_by_restart, and remote verify-resumable preserves direct_owned", async (t) => {
+  const { createCodingImportCapability } = await import("../src/coding/remote-import.js");
+  const { createCodingRoute } = await import("../src/coding/routes.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice4-r18-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Active direct turn resolving with `{ interrupted: true }` during shutdown marks queue item `interrupted_by_restart` (NOT `completed`)!
+  const workDir = path.join(tmp, "work-r18");
+  fs.mkdirSync(workDir, { recursive: true });
+  const proj = store.upsertProject({ name: "ShutdownStatus18", rootPath: workDir, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: workDir });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Resolved Interrupt Status",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", mode: "direct_owned", provider: "codex", cwd: workDir },
+    provider: "codex"
+  });
+  let startedResolve;
+  const started = new Promise((r) => { startedResolve = r; });
+  const resolvingCancelDriver = {
+    runTurn: ({ signal }) => new Promise((resolve) => {
+      startedResolve();
+      const finish = () => resolve({ text: "", interrupted: true });
+      if (signal?.aborted) finish();
+      else signal?.addEventListener("abort", finish, { once: true });
+    }),
+    interrupt: () => {}
+  };
+  const mgr = new DirectRunnerManager({
+    store,
+    dataDir: path.join(tmp, "mgr-r18"),
+    codexDriver: resolvingCancelDriver,
+    getAllowedNodes: () => new Set(["local"])
+  });
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r18") });
+  const router = new CodingWriteRouter({ store, leaseManager: leases, runners: { direct: mgr.asWriteRunner() } });
+  const queue = new CodingChatQueue({ dir: path.join(tmp, "queue-r18"), writeRouter: router });
+  queue.enqueue(chat.chatId, { requestId: "req_sd_status_18", text: "in-flight turn" });
+  const drainP = queue.drain(chat.chatId);
+  await started;
+  queue.close();
+  await mgr.close();
+  await drainP;
+
+  const item = queue.list(chat.chatId).find((i) => i.requestId === "req_sd_status_18");
+  assert.equal(item.status, "interrupted_by_restart", `cancelled direct turn resolving with interrupted:true must be marked interrupted_by_restart, got: ${item.status}`);
+  assert.ok(item.error, "interrupted_by_restart item must record an explanatory error");
+
+  // 2. Remote POST /coding/api/chats/:chatId/verify-resumable preserves healthy `direct_owned` binding!
+  const remoteWs = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "node_remote_18", cwd: workDir, kind: "direct_worktree" });
+  const remoteChat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: remoteWs.workspaceId,
+    hostNodeId: "node_remote_18",
+    title: "Remote Direct Verify",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "node_remote_18", mode: "direct_owned", provider: "codex", cwd: workDir },
+    provider: "codex"
+  });
+  const remoteImpCap = createCodingImportCapability({
+    hostNodeId: "node_remote_18",
+    codexBinaryAvailable: true,
+    claudeBinaryAvailable: true
+  });
+  const route = createCodingRoute({
+    store,
+    localHostNodeId: () => "hub_18",
+    nodeDispatch: async (nodeId, cap, op, payload) => {
+      assert.equal(nodeId, "node_remote_18");
+      return remoteImpCap.invoke(op, payload);
+    }
+  });
+  const verRes = await route(
+    "POST",
+    `/coding/api/chats/${remoteChat.chatId}/verify-resumable`,
+    new URL(`http://x/coding/api/chats/${remoteChat.chatId}/verify-resumable`)
+  );
+  assert.equal(verRes.status, 200);
+  assert.equal(verRes.body.chat.executionState, "direct_owned", "remote verify-resumable must preserve healthy direct_owned binding");
+  assert.equal(verRes.body.chat.historyOnlyReason, null);
+});

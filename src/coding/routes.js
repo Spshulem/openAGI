@@ -198,6 +198,7 @@ export function createCodingRoute({
             const verdict = await nodeDispatch(chatHost, CODING_IMPORT_CAPABILITY_ID, "verify_resumable", {
               chat: {
                 runner,
+                provider: chat.executionBinding?.provider ?? chat.provider ?? null,
                 externalRef: chat.executionBinding?.externalRef ?? null,
                 sourcePath: matchingProv?.sourcePath ?? null,
                 cwd: workspace?.cwd ?? null,
@@ -205,6 +206,9 @@ export function createCodingRoute({
                 metadata: chat.metadata ?? {}
               }
             });
+            if (verdict?.historyOnlyReason === "unsupported_runner" && chat.executionState === "direct_owned") {
+              return ok({ chat });
+            }
             const updated = store.updateChat(chatId, {
               executionState: verdict?.executionState ?? "history_only",
               historyOnlyReason: verdict?.historyOnlyReason ?? null,
