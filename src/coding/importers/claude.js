@@ -155,9 +155,9 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, expe
     committedByteOffset = safeOffset + nextPos;
     pos = nextPos;
 
-    if (obj.cwd && !meta.cwd) meta.cwd = String(obj.cwd);
-    if (obj.gitBranch && !meta.branch) meta.branch = String(obj.gitBranch);
-    if (obj.entrypoint && !meta.entrypoint) meta.entrypoint = String(obj.entrypoint);
+    if (obj.cwd) meta.cwd = String(obj.cwd);
+    if (obj.gitBranch) meta.branch = String(obj.gitBranch);
+    if (obj.entrypoint) meta.entrypoint = String(obj.entrypoint);
     if (obj.conductorHosted === true || obj.entrypoint === "sdk-ts" || /\/\.?conductor\//i.test(String(obj.cwd ?? ""))) {
       meta.conductorHosted = true;
     }
@@ -166,7 +166,7 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, expe
 
     if (obj.type !== "user" && obj.type !== "assistant") continue;
     const message = obj.message ?? obj;
-    if (message?.model && !meta.model) meta.model = String(message.model);
+    if (message?.model) meta.model = String(message.model);
 
     const { text, thinkingText, toolCalls, strippedCount } = extractBlocks(message?.content ?? message?.text ?? "", { includeThinking });
     redactedTokens += strippedCount;

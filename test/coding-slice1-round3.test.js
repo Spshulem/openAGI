@@ -1548,3 +1548,132 @@ test("PR #426 round-15 regressions: subagent artifacts retain previously importe
   }
   assert.ok(chunks >= 2, "expected multi-chunk transfer for heavy escaped message");
 });
+
+test("PR #426 round-16 regressions: Codex tool outputs preserved, Claude uses latest workspace cwd/branch, and store recovers missing provenance map on startup", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r16-"));
+  const dataDir = path.join(tmp, "data");
+  const store = new CodingStore({ dataDir });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Codex function_call_output & custom_tool_call_output are preserved with redaction and searchable!
+  const codexHome = path.join(tmp, "codex-r16");
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "03");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  const repoDir = path.join(tmp, "repo-r16");
+  fs.mkdirSync(repoDir, { recursive: true });
+  const codexSid = "019b0000-0000-7000-8000-000000000016";
+  fs.writeFileSync(
+    path.join(rolloutDir, `rollout-2026-12-03T21-00-00-${codexSid}.jsonl`),
+    [
+      JSON.stringify({
+        type: "session_meta",
+        timestamp: "2026-12-03T21:00:00.000Z",
+        payload: { id: codexSid, cwd: repoDir }
+      }),
+      JSON.stringify({
+        type: "response_item",
+        timestamp: "2026-12-03T21:00:01.000Z",
+        payload: { type: "function_call", call_id: "call_1", name: "exec_command", arguments: JSON.stringify({ cmd: "npm test" }) }
+      }),
+      JSON.stringify({
+        type: "response_item",
+        timestamp: "2026-12-03T21:00:02.000Z",
+        payload: {
+          type: "function_call_output",
+          call_id: "call_1",
+          output: "FAIL: assertion_err_r16 with Bearer sk-ant-api03-1234567890abcdefghijklmnop"
+        }
+      }),
+      JSON.stringify({
+        type: "response_item",
+        timestamp: "2026-12-03T21:00:03.000Z",
+        payload: {
+          type: "custom_tool_call_output",
+          call_id: "call_2",
+          output: JSON.stringify({ diagnostic: "custom_tool_diag_r16", api_key: "super_secret_key_16" })
+        }
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  const codexChatId = store.resolveProvenance("codex", "local", codexSid);
+  assert.ok(codexChatId);
+  const codexEvents = store.readAllEvents(codexChatId);
+  const toolResults = codexEvents.filter((e) => e.type === "tool_result");
+  assert.equal(toolResults.length, 2, "both function_call_output and custom_tool_call_output must be preserved");
+  assert.ok(toolResults.some((e) => e.text.includes("assertion_err_r16")));
+  assert.ok(toolResults.some((e) => e.text.includes("custom_tool_diag_r16")));
+  const serializedCodex = JSON.stringify(toolResults);
+  assert.ok(!serializedCodex.includes("sk-ant-api03-1234567890"), "tool output bearer token must be redacted");
+  assert.ok(!serializedCodex.includes("super_secret_key_16"), "tool output JSON secret field must be stripped");
+
+  // 2. Claude session moving to a new cwd/branch uses the latest workspace even after original cwd is deleted!
+  const oldCwd = path.join(tmp, "claude-old-cwd");
+  const newCwd = path.join(tmp, "claude-new-cwd");
+  fs.mkdirSync(oldCwd, { recursive: true });
+  fs.mkdirSync(newCwd, { recursive: true });
+  const claudeHome = path.join(tmp, "claude-r16");
+  fs.mkdirSync(path.join(claudeHome, "projects", "p-r16"), { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeHome, "projects", "p-r16", "claude-move-16.jsonl"),
+    [
+      JSON.stringify({
+        type: "user",
+        uuid: "u-m1",
+        cwd: oldCwd,
+        gitBranch: "old-branch",
+        timestamp: "2026-12-03T21:05:00.000Z",
+        message: { content: "Start in old dir" }
+      }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "u-m2",
+        cwd: newCwd,
+        gitBranch: "new-branch",
+        timestamp: "2026-12-03T21:06:00.000Z",
+        message: { content: [{ type: "text", text: "Switched to new dir" }] }
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  fs.rmSync(oldCwd, { recursive: true, force: true });
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
+  const movedChatId = store.resolveProvenance("claude", "local", "claude-move-16");
+  const movedChat = store.getChat(movedChatId);
+  const movedWs = store.listWorkspaces().find((w) => w.workspaceId === movedChat.workspaceId);
+  assert.equal(movedWs?.cwd, newCwd, "Claude workspace must reflect latest cwd");
+  assert.equal(movedChat.branch, "new-branch", "Claude chat branch must reflect latest gitBranch");
+  assert.equal(movedChat.executionState, "verified_resumable", "existing latest cwd must remain verified_resumable after old cwd removal");
+
+  // 3. Recover missing provenance mappings from persisted chat meta.json on store startup!
+  const crashDataDir = path.join(tmp, "crash-store-r16");
+  const crashStore = new CodingStore({ dataDir: crashDataDir });
+  await crashStore.ready;
+  const proj = crashStore.upsertProject({ name: "CrashProj", rootPath: newCwd, hostNodeId: "local" });
+  const ws = crashStore.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: newCwd });
+  const origSaveProv = crashStore._saveProvenanceMap.bind(crashStore);
+  crashStore._saveProvenanceMap = () => { throw new Error("ENOSPC_simulated"); };
+  assert.throws(() => crashStore.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Persisted Meta Without ProvMap",
+    executionState: "verified_resumable",
+    provenance: [{ sourceKind: "claude", hostNodeId: "local", externalId: "claude-move-16", role: "primary_writer" }]
+  }), /ENOSPC_simulated/);
+  crashStore._saveProvenanceMap = origSaveProv;
+  await crashStore.close();
+
+  const reopened = new CodingStore({ dataDir: crashDataDir });
+  await reopened.ready;
+  t.after(() => reopened.close());
+  const recoveredId = reopened.resolveProvenance("claude", "local", "claude-move-16");
+  assert.ok(recoveredId, "startup must recover missing provenance mapping from persisted chat meta.json");
+  await runImport({ store: reopened, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
+  assert.equal(reopened.listChats({ includeArchived: true }).length, 1, "re-import after provenance recovery must not create a duplicate chat");
+});

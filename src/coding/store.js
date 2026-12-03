@@ -168,6 +168,27 @@ export class CodingStore {
         this._reconcileChatMetaFromLog(meta);
       }
     }
+    // Reconcile any missing provenance mappings from persisted chat metadata
+    // (for example, if a crash happened between writing meta.json and saving
+    // provenance-map.json) while preserving all authoritative mappings already present.
+    let provenanceRecovered = false;
+    const loadedChats = [...this.chatsCache.values()].sort((a, b) =>
+      String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? ""))
+      || String(a.chatId).localeCompare(String(b.chatId))
+    );
+    for (const meta of loadedChats) {
+      for (const p of Array.isArray(meta.provenance) ? meta.provenance : []) {
+        if (!p?.sourceKind || !p?.externalId) continue;
+        const key = provenanceKey(p.sourceKind, p.hostNodeId ?? meta.hostNodeId ?? "local", p.externalId);
+        if (!this.provenanceMap.has(key)) {
+          this.provenanceMap.set(key, meta.chatId);
+          provenanceRecovered = true;
+        }
+      }
+    }
+    if (provenanceRecovered) {
+      try { this._saveProvenanceMap(); } catch { /* best-effort startup repair */ }
+    }
   }
 
   _repairEventsLogTail(eventsPath) {

@@ -807,6 +807,8 @@ export async function pullRemoteImport({
           if (typeof m.title === "string" && m.title.trim()) patch.title = m.title;
           if (project?.projectId) patch.projectId = project.projectId;
           if (workspace?.workspaceId) patch.workspaceId = workspace.workspaceId;
+          if (m.workspace?.branch) patch.branch = m.workspace.branch;
+          if (m.model) patch.model = m.model;
           if (m.status !== undefined) patch.status = m.status;
           if (m.archivedAt !== undefined) patch.archivedAt = m.archivedAt;
           if (m.workspace?.branch) patch.branch = m.workspace.branch;

@@ -562,6 +562,8 @@ export async function runImport({
         if (typeof c.title === "string" && c.title.trim()) patch.title = c.title;
         if (project?.projectId) patch.projectId = project.projectId;
         if (workspace?.workspaceId) patch.workspaceId = workspace.workspaceId;
+        if (c.workspace?.branch) patch.branch = c.workspace.branch;
+        if (c.model) patch.model = c.model;
         if (c.status !== undefined) patch.status = c.status;
         if (c.archivedAt !== undefined) patch.archivedAt = c.archivedAt;
         if (c.workspace?.branch) patch.branch = c.workspace.branch;

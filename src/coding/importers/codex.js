@@ -332,6 +332,31 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
           sourceEventKey: `codex:${sessionId}:${curOffset}:${lineHash}`,
           ts
         });
+      } else if (payload?.type === "function_call_output" || payload?.type === "custom_tool_call_output") {
+        const callId = payload.call_id ?? payload.id ?? null;
+        const rawOutput = payload.output !== undefined ? payload.output : payload.result;
+        const { text: outText, strippedCount } = sanitizeToolPayloadText(rawOutput);
+        for (const m of outText.matchAll(PR_URL_RE)) {
+          const ref = `${m[1]}#${m[2]}`;
+          if (!prRefs.includes(ref)) prRefs.push(ref);
+        }
+        const red = redactCodingText(outText);
+        redactedTokens += red.redactedCount + strippedCount;
+        const preview = red.text.slice(0, 2000);
+        if (preview) {
+          events.push({
+            type: "tool_result",
+            role: "tool",
+            text: preview,
+            toolCalls: [{
+              ...(callId ? { callId: String(callId) } : {}),
+              outputPreview: preview
+            }],
+            executedBy: "linked:codex-cli",
+            sourceEventKey: `codex:${sessionId}:${curOffset}:${lineHash}`,
+            ts
+          });
+        }
       }
       continue;
     }
