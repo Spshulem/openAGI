@@ -287,12 +287,87 @@ export class CodingStore {
     return chat;
   }
 
+  _hasCanonicalEvents() {
+    for (const chat of this.chatsCache.values()) {
+      if ((chat.eventCount ?? 0) > 0 || fs.existsSync(this._chatEventsPath(chat.chatId))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _backfillSqliteIndexSync() {
+    if (!this.db || this.fallback) return 0;
+    this.db.exec("DELETE FROM coding_events;");
+    this.db.exec("BEGIN;");
+    try {
+      const stmt = this.db.prepare(`
+        INSERT INTO coding_events (event_id, chat_id, project_id, host_node_id, source_kind, archived, ts, role, text)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      let count = 0;
+      for (const chat of this.chatsCache.values()) {
+        const archivedVal = chat.archivedAt ? "1" : "0";
+        const events = this.readAllEvents(chat.chatId);
+        for (const ev of events) {
+          if (!ev.text || !ev.text.trim()) continue;
+          stmt.run(
+            ev.eventId,
+            chat.chatId,
+            chat.projectId ?? "",
+            chat.hostNodeId ?? "local",
+            this._eventSourceKind(chat, ev),
+            archivedVal,
+            ev.ts ?? nowIso(),
+            ev.role ?? "user",
+            ev.text
+          );
+          count += 1;
+        }
+      }
+      this.db.exec("COMMIT;");
+      return count;
+    } catch (err) {
+      try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  _backfillFallbackIndexSync() {
+    fs.rmSync(this.fallbackIndexPath, { force: true });
+    let count = 0;
+    for (const chat of this.chatsCache.values()) {
+      const archivedVal = chat.archivedAt ? "1" : "0";
+      const events = this.readAllEvents(chat.chatId);
+      for (const ev of events) {
+        if (!ev.text || !ev.text.trim()) continue;
+        appendJsonLine(this.fallbackIndexPath, {
+          eventId: ev.eventId,
+          chatId: chat.chatId,
+          projectId: chat.projectId ?? "",
+          hostNodeId: chat.hostNodeId ?? "local",
+          sourceKind: this._eventSourceKind(chat, ev),
+          archived: archivedVal,
+          ts: ev.ts ?? nowIso(),
+          role: ev.role ?? "user",
+          text: ev.text
+        }, 0o600);
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   async _initIndex() {
     const sqlite = await loadSqlite();
     if (!sqlite) {
       this.fallback = true;
+      if (!fs.existsSync(this.fallbackIndexPath) && this._hasCanonicalEvents()) {
+        this._backfillFallbackIndexSync();
+      }
       return;
     }
+    const dbExistedBefore = fs.existsSync(this.dbPath);
     try {
       this.db = new sqlite.DatabaseSync(this.dbPath);
       chmodOwnerOnly(this.dbPath);
@@ -311,9 +386,18 @@ export class CodingStore {
           tokenize='porter unicode61'
         );
       `);
+      if (this._hasCanonicalEvents()) {
+        const rowCount = Number(this.db.prepare("SELECT COUNT(*) AS n FROM coding_events").get()?.n ?? 0);
+        if (!dbExistedBefore || rowCount === 0) {
+          this._backfillSqliteIndexSync();
+        }
+      }
     } catch {
       this.db = null;
       this.fallback = true;
+      if (!fs.existsSync(this.fallbackIndexPath) && this._hasCanonicalEvents()) {
+        this._backfillFallbackIndexSync();
+      }
     }
   }
 
@@ -757,6 +841,9 @@ export class CodingStore {
   // ---------- Events, Artifacts & FTS5 ----------
 
   _eventSourceBucket(ev) {
+    if (typeof ev?.sourceChannel === "string" && ev.sourceChannel) {
+      return ev.sourceChannel;
+    }
     if (typeof ev?.provenanceId === "string" && ev.provenanceId) {
       return ev.provenanceId.split("|")[0];
     }
@@ -864,6 +951,7 @@ export class CodingStore {
       turnId: cleanEvent.turnId ?? null,
       executedBy: cleanEvent.executedBy ?? null,
       provenanceId: cleanEvent.provenanceId ?? null,
+      ...(cleanEvent.sourceChannel ? { sourceChannel: cleanEvent.sourceChannel } : {}),
       sourceEventKey: cleanEvent.sourceEventKey ?? null,
       contentFingerprint,
       toolCalls: Array.isArray(cleanEvent.toolCalls) ? cleanEvent.toolCalls : undefined,

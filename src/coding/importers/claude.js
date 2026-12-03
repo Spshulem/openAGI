@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isPidAlive as defaultIsPidAlive } from "../../fleet/contracts.js";
-import { isSecretFile, redactCodingText } from "../redact.js";
+import { isSecretFile, redactCodingText, stripSecretFields } from "../redact.js";
 import { isBinaryOnPath } from "./codex.js";
 
 const PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/g;
@@ -55,16 +55,30 @@ function extractBlocks(content, { includeThinking = false } = {}) {
     } else if (includeThinking && block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim()) {
       textParts.push(`[thinking] ${block.thinking.trim()}`);
     } else if (block.type === "tool_use") {
+      let safeInput = block.input ?? {};
+      if (typeof safeInput === "string") {
+        try {
+          const parsed = JSON.parse(safeInput);
+          if (parsed && typeof parsed === "object") {
+            safeInput = stripSecretFields(parsed).value;
+          }
+        } catch { /* plain text input */ }
+      } else if (safeInput && typeof safeInput === "object") {
+        safeInput = stripSecretFields(safeInput).value;
+      }
       toolCalls.push({
         id: block.id ?? null,
         name: String(block.name ?? "tool"),
-        argumentsPreview: JSON.stringify(block.input ?? {})
+        argumentsPreview: typeof safeInput === "string" ? safeInput : JSON.stringify(safeInput ?? {})
       });
     } else if (block.type === "tool_result") {
-      const resultText = typeof block.content === "string"
-        ? block.content
-        : Array.isArray(block.content)
-          ? block.content.map((p) => (typeof p?.text === "string" ? p.text : "")).filter(Boolean).join("\n")
+      const safeContent = block.content && typeof block.content === "object"
+        ? stripSecretFields(block.content).value
+        : block.content;
+      const resultText = typeof safeContent === "string"
+        ? safeContent
+        : Array.isArray(safeContent)
+          ? safeContent.map((p) => (typeof p?.text === "string" ? p.text : "")).filter(Boolean).join("\n")
           : "";
       if (resultText.trim()) {
         toolCalls.push({

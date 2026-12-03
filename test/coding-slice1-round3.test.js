@@ -618,3 +618,89 @@ test("PR #426 round-6 regressions: offset-independent sourceEventKey, remote lat
   assert.equal(afterDelRemote.executionState, "history_only");
   assert.equal(afterDelRemote.historyOnlyReason, "session_file_missing");
 });
+
+test("PR #426 round-7 regressions: incremental Codex mirror dedup, automatic FTS backfill on missing index, and structured secret stripping before tool argument serialization", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r7-"));
+  const dataDir = path.join(tmp, "hub");
+  const store = new CodingStore({ dataDir });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Incremental Codex mirror dedup across separate imports
+  const codexHome = path.join(tmp, "codex-r7");
+  const claudeHome = path.join(tmp, "claude-r7");
+  const workDir = path.join(tmp, "work-r7");
+  fs.mkdirSync(path.join(codexHome, "sessions", "2026", "12", "03"), { recursive: true });
+  fs.mkdirSync(path.join(claudeHome, "projects", "proj-r7"), { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  const sid = "019c0000-0000-7000-8000-000000000701";
+  const rollout = path.join(codexHome, "sessions", "2026", "12", "03", `rollout-2026-12-03T12-00-00-${sid}.jsonl`);
+  const ts = "2026-12-03T12:00:01.000Z";
+  fs.writeFileSync(
+    rollout,
+    JSON.stringify({ type: "session_meta", payload: { id: sid, cwd: workDir } }) + "\n"
+      + JSON.stringify({ type: "event_msg", timestamp: ts, payload: { type: "user_message", message: "Incremental mirror prompt zzz701" } }) + "\n",
+    "utf8"
+  );
+  await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  // Append mirrored response_item + tool call with structured password field
+  fs.appendFileSync(
+    rollout,
+    JSON.stringify({ type: "response_item", timestamp: ts, payload: { role: "user", content: [{ type: "input_text", text: "Incremental mirror prompt zzz701" }] } }) + "\n"
+      + JSON.stringify({
+          type: "response_item",
+          timestamp: "2026-12-03T12:00:02.000Z",
+          payload: {
+            type: "function_call",
+            name: "http_request",
+            arguments: JSON.stringify({ url: "https://api.example.com", password: "opaque_internal_password_codex_987" })
+          }
+        }) + "\n",
+    "utf8"
+  );
+  await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  const codexChatId = store.resolveProvenance("codex", "local", sid);
+  const codexEvents = store.readAllEvents(codexChatId);
+  assert.equal(codexEvents.filter((e) => e.type === "message").length, 1, "mirrored response_item in next incremental import must not duplicate event_msg");
+  const codexToolEv = codexEvents.find((e) => e.type === "tool_call");
+  assert.ok(codexToolEv, "expected Codex tool_call event");
+  assert.ok(!JSON.stringify(codexToolEv).includes("opaque_internal_password_codex_987"), "Codex tool arguments must strip structured password field before serialization");
+
+  // 3. Claude tool_use structured secret stripping in both canonical store and remote pull_chunk
+  const claudeFile = path.join(claudeHome, "projects", "proj-r7", "claude-r7-sec.jsonl");
+  fs.writeFileSync(
+    claudeFile,
+    JSON.stringify({
+      type: "assistant",
+      uuid: "a-sec-1",
+      cwd: workDir,
+      timestamp: "2026-12-03T12:05:00.000Z",
+      message: {
+        content: [
+          { type: "tool_use", id: "tu_1", name: "http_request", input: { url: "https://api.example.com", password: "opaque_internal_password_123456789" } }
+        ]
+      }
+    }) + "\n",
+    "utf8"
+  );
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
+  const claudeChatId = store.resolveProvenance("claude", "local", "claude-r7-sec");
+  const claudeEvents = store.readAllEvents(claudeChatId);
+  assert.ok(!JSON.stringify(claudeEvents).includes("opaque_internal_password_123456789"), "Claude canonical event must strip structured password field before serialization");
+  const remCap = createCodingImportCapability({ hostNodeId: "node_sec", roots: { claudeHome, codexHome } });
+  const chunk = await remCap.invoke("pull_chunk", { sources: ["claude", "codex"], cursor: 0 });
+  assert.ok(!JSON.stringify(chunk).includes("opaque_internal_password_123456789"), "remote pull_chunk must not leak Claude structured password");
+  assert.ok(!JSON.stringify(chunk).includes("opaque_internal_password_codex_987"), "remote pull_chunk must not leak Codex structured password");
+
+  // 2. Deleting derived coding-fts.db and reopening automatically backfills search index from canonical events
+  await store.close();
+  fs.rmSync(path.join(dataDir, "coding", "indexes", "coding-fts.db"), { force: true });
+  const reopened = new CodingStore({ dataDir });
+  await reopened.ready;
+  t.after(() => reopened.close());
+  const backfilledHits = await reopened.search("zzz701");
+  assert.equal(backfilledHits.length, 1, "reopening with missing coding-fts.db must automatically backfill FTS index from canonical events");
+});

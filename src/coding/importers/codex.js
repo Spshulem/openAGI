@@ -10,7 +10,26 @@ import os from "node:os";
 import path from "node:path";
 import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred, isPidAlive as defaultIsPidAlive, openReadOnlyDb, repoFromRemote } from "../../fleet/contracts.js";
 import { cleanCodexUserText } from "../../fleet/sources/codex.js";
-import { isSecretFile, redactCodingText } from "../redact.js";
+import { isSecretFile, redactCodingText, stripSecretFields } from "../redact.js";
+
+function sanitizeToolPayloadText(rawPayload) {
+  if (typeof rawPayload === "string") {
+    const trimmed = rawPayload.trim();
+    if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object") {
+          return JSON.stringify(stripSecretFields(parsed).value);
+        }
+      } catch { /* keep raw text for redactCodingText */ }
+    }
+    return rawPayload;
+  }
+  if (rawPayload && typeof rawPayload === "object") {
+    return JSON.stringify(stripSecretFields(rawPayload).value);
+  }
+  return JSON.stringify(rawPayload ?? {});
+}
 
 // Synchronously inspect `<codexHome>/thread-writer-locks/<id>.lock` matching
 // `src/fleet/sources/codex.js:readWriterLocks`: if a lock file is present and
@@ -284,6 +303,7 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
           role: roleRaw,
           text: red.text,
           executedBy: "linked:codex-cli",
+          sourceChannel: "codex:response_item",
           sourceEventKey: `codex:${sessionId}:${curOffset}`,
           ts
         });
@@ -292,7 +312,7 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
         const rawPayload = payload.type === "custom_tool_call"
           ? (payload.input !== undefined ? payload.input : payload.arguments)
           : payload.arguments;
-        const argText = typeof rawPayload === "string" ? rawPayload : JSON.stringify(rawPayload ?? {});
+        const argText = sanitizeToolPayloadText(rawPayload);
         for (const m of argText.matchAll(PR_URL_RE)) {
           const ref = `${m[1]}#${m[2]}`;
           if (!prRefs.includes(ref)) prRefs.push(ref);
@@ -325,6 +345,7 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
           role: "user",
           text: red.text,
           executedBy: "linked:codex-cli",
+          sourceChannel: "codex:event_msg",
           sourceEventKey: `codex:${sessionId}:${curOffset}`,
           ts
         });
@@ -337,6 +358,7 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
           role: "assistant",
           text: red.text,
           executedBy: "linked:codex-cli",
+          sourceChannel: "codex:event_msg",
           sourceEventKey: `codex:${sessionId}:${curOffset}`,
           ts
         });
