@@ -588,6 +588,9 @@ export class DirectRunnerManager {
       ok: true,
       chatId: latestChat.chatId,
       replyText,
+      ...(Array.isArray(result?.assistantMessages) && result.assistantMessages.length > 0
+        ? { assistantMessages: result.assistantMessages }
+        : {}),
       deltas,
       nativeSessionId,
       resumeCommand,

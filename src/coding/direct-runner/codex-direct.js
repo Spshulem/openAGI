@@ -130,9 +130,36 @@ function defaultSpawnCodexTransport({ cwd, env, binary = "codex" }) {
       }
       return () => exitListeners.delete(fn);
     },
-    close() {
+    close({ killGraceMs = 1500 } = {}) {
       rl.close();
-      try { child.kill("SIGTERM"); } catch {}
+      try { child.stdin?.end?.(); } catch {}
+      if (exited || child.exitCode !== null || child.signalCode !== null) {
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        let settled = false;
+        let killTimer = null;
+        let hardTimer = null;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          if (killTimer) clearTimeout(killTimer);
+          if (hardTimer) clearTimeout(hardTimer);
+          child.off("close", done);
+          child.off("exit", done);
+          resolve();
+        };
+        child.once("close", done);
+        child.once("exit", done);
+        try { child.kill("SIGTERM"); } catch { done(); return; }
+        killTimer = setTimeout(() => {
+          if (settled) return;
+          try { child.kill("SIGKILL"); } catch { done(); }
+        }, Math.max(50, Number(killGraceMs) || 1500));
+        killTimer.unref?.();
+        hardTimer = setTimeout(done, Math.max(500, (Number(killGraceMs) || 1500) + 1500));
+        hardTimer.unref?.();
+      });
     }
   };
 }
@@ -141,11 +168,13 @@ export class CodexDirectDriver {
   constructor({
     binary = "codex",
     transportFactory = defaultSpawnCodexTransport,
-    env = process.env
+    env = process.env,
+    killGraceMs = 1500
   } = {}) {
     this.binary = binary;
     this.transportFactory = transportFactory;
     this.env = env;
+    this.killGraceMs = killGraceMs;
     this.activeTurns = new Map();
   }
 
@@ -237,12 +266,12 @@ export class CodexDirectDriver {
       failAll(new Error(`codex_exited_prematurely: code=${code ?? "null"} sig=${sig ?? "none"}${detail}`));
     });
 
-    const cleanup = () => {
+    const cleanup = async () => {
       this.activeTurns.delete(chatId);
       unsubscribe?.();
       unsubErr?.();
       unsubExit?.();
-      try { transport.close?.(); } catch {}
+      try { await transport.close?.({ killGraceMs: this.killGraceMs }); } catch {}
     };
 
     const unsubscribe = transport.onMessage(async (msg) => {
@@ -455,7 +484,7 @@ export class CodexDirectDriver {
       return await turnDone;
     } finally {
       if (signal) signal.removeEventListener("abort", onAbort);
-      cleanup();
+      await cleanup();
     }
   }
 

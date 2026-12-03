@@ -7,6 +7,7 @@ import fs from "node:fs";
 import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred } from "../fleet/contracts.js";
 import { LeaseConflictError } from "./leases.js";
 import { StreamingSecretRedactor, redactCodingText, stripSecretFields } from "./redact.js";
+import { provenanceKey } from "./store.js";
 
 export class WriteRouteRefusedError extends Error {
   constructor(code, message, { status = 409, retryable = false, detail = null } = {}) {
@@ -324,7 +325,31 @@ export class CodingWriteRouter {
         this.onEvent("coding-event", { chatId, requestId, delta: finalPayload });
       }
 
-      if (result?.replyText) {
+      if (Array.isArray(result?.assistantMessages) && result.assistantMessages.length > 0) {
+        const providerNorm = String(chat.provider ?? runnerKey ?? "").toLowerCase();
+        const nativeSid = result.nativeSessionId ?? chat.executionBinding?.nativeSessionId ?? null;
+        const provId = nativeSid && providerNorm ? provenanceKey(providerNorm, hostNodeId, nativeSid) : null;
+        for (let idx = 0; idx < result.assistantMessages.length; idx += 1) {
+          const msg = result.assistantMessages[idx];
+          const msgText = typeof msg?.text === "string" ? msg.text.trim() : "";
+          if (!msgText) continue;
+          const nativeKey = providerNorm === "claude" && nativeSid && msg.uuid
+            ? `claude:${nativeSid}:${msg.uuid}`
+            : `openagi:${chatId}:${requestId}:assistant:${idx}`;
+          await this.store.appendEvent(chatId, {
+            type: "message",
+            role: "assistant",
+            text: msgText,
+            executedBy: `${chat.executionState}:${runnerKey}`,
+            ...(provId ? { provenanceId: provId } : {}),
+            sourceEventKey: nativeKey,
+            ...(msg.ts ? { ts: msg.ts } : {}),
+            ...(idx === result.assistantMessages.length - 1 && Array.isArray(result.toolCalls)
+              ? { toolCalls: result.toolCalls }
+              : {})
+          }, { dedupe: true });
+        }
+      } else if (result?.replyText) {
         await this.store.appendEvent(chatId, {
           type: "message",
           role: "assistant",

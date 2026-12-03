@@ -118,9 +118,36 @@ function defaultSpawnClaudeTransport({ cwd, env, binary = "claude", sessionId = 
     interrupt() {
       try { child.kill("SIGINT"); } catch {}
     },
-    close() {
+    close({ killGraceMs = 1500 } = {}) {
       rl.close();
-      try { child.kill("SIGTERM"); } catch {}
+      try { child.stdin?.end?.(); } catch {}
+      if (exited || child.exitCode !== null || child.signalCode !== null) {
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        let settled = false;
+        let killTimer = null;
+        let hardTimer = null;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          if (killTimer) clearTimeout(killTimer);
+          if (hardTimer) clearTimeout(hardTimer);
+          child.off("close", done);
+          child.off("exit", done);
+          resolve();
+        };
+        child.once("close", done);
+        child.once("exit", done);
+        try { child.kill("SIGTERM"); } catch { done(); return; }
+        killTimer = setTimeout(() => {
+          if (settled) return;
+          try { child.kill("SIGKILL"); } catch { done(); }
+        }, Math.max(50, Number(killGraceMs) || 1500));
+        killTimer.unref?.();
+        hardTimer = setTimeout(done, Math.max(500, (Number(killGraceMs) || 1500) + 1500));
+        hardTimer.unref?.();
+      });
     }
   };
 }
@@ -129,11 +156,13 @@ export class ClaudeDirectDriver {
   constructor({
     binary = "claude",
     transportFactory = defaultSpawnClaudeTransport,
-    env = process.env
+    env = process.env,
+    killGraceMs = 1500
   } = {}) {
     this.binary = binary;
     this.transportFactory = transportFactory;
     this.env = env;
+    this.killGraceMs = killGraceMs;
     this.activeTurns = new Map();
   }
 
@@ -168,6 +197,8 @@ export class ClaudeDirectDriver {
     });
 
     const redactor = new StreamingSecretRedactor();
+    const assistantMessages = [];
+    const seenAssistantUuids = new Set();
     let activeSessionId = sessionId ?? null;
     let reportedSessionId = activeSessionId;
     const reportSessionId = (sid) => {
@@ -185,12 +216,12 @@ export class ClaudeDirectDriver {
       rejectTurn = reject;
     });
 
-    const cleanup = () => {
+    const cleanup = async () => {
       this.activeTurns.delete(chatId);
       unsubMsg?.();
       unsubErr?.();
       unsubExit?.();
-      try { transport.close?.(); } catch {}
+      try { await transport.close?.({ killGraceMs: this.killGraceMs }); } catch {}
     };
 
     const unsubErr = transport.onError?.((err) => {
@@ -311,6 +342,18 @@ export class ClaudeDirectDriver {
             .map((b) => b.text)
             .join("");
         }
+        const trimmedAssistant = assistantText.trim();
+        if (trimmedAssistant) {
+          const msgUuid = typeof msg.uuid === "string" && msg.uuid.trim() ? msg.uuid.trim() : null;
+          if (!msgUuid || !seenAssistantUuids.has(msgUuid)) {
+            if (msgUuid) seenAssistantUuids.add(msgUuid);
+            assistantMessages.push({
+              uuid: msgUuid,
+              text: redactCodingText(trimmedAssistant).text,
+              ts: msg.timestamp ?? msg.ts ?? null
+            });
+          }
+        }
         if (assistantText && !redactor.raw) {
           const safeDelta = redactor.push(assistantText);
           if (safeDelta) {
@@ -339,6 +382,7 @@ export class ClaudeDirectDriver {
         finished = true;
         resolveTurn({
           text: flushed.text,
+          ...(assistantMessages.length > 0 ? { assistantMessages } : {}),
           nativeSessionId: activeSessionId,
           resumeCommand: activeSessionId ? `claude --resume ${activeSessionId}` : null,
           interrupted: interrupted || msg.interrupted === true
@@ -369,6 +413,7 @@ export class ClaudeDirectDriver {
         if (code === 0 || interrupted) {
           resolveTurn({
             text: flushed.text,
+            ...(assistantMessages.length > 0 ? { assistantMessages } : {}),
             nativeSessionId: activeSessionId,
             resumeCommand: activeSessionId ? `claude --resume ${activeSessionId}` : null,
             interrupted
@@ -398,7 +443,7 @@ export class ClaudeDirectDriver {
       return await turnDone;
     } finally {
       if (signal) signal.removeEventListener("abort", onAbort);
-      cleanup();
+      await cleanup();
     }
   }
 

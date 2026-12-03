@@ -2083,3 +2083,110 @@ test("PR #429 round-12 regressions: Codex initialized handshake notification, al
   assert.equal(remMgr.unconfirmedRemoteTurns.has("chat_fence_12"), false, "serialized Error('turn_not_found') must clear remote termination fence");
   assert.equal(recoveredTurns, 0);
 });
+
+test("PR #429 round-13 regressions: failed direct turns await confirmed child termination before settling, and multi-message direct Claude turns dedupe cleanly on native import", async (t) => {
+  const { runImport } = await import("../src/coding/importers/index.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice4-r13-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Default Claude transport with delayed SIGTERM handling: runTurn() MUST NOT reject until child has exited!
+  const fakeBin = path.join(tmp, "fake-claude-slow-term.sh");
+  const pidFile = path.join(tmp, "child.pid");
+  const markerFile = path.join(tmp, "child-exited.flag");
+  fs.writeFileSync(
+    fakeBin,
+    `#!/usr/bin/env bash
+echo $$ > "${pidFile}"
+trap 'sleep 0.15; echo dead > "${markerFile}"; exit 0' TERM INT
+echo '{"type":"stream_event","session_id":"cls_term_13","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Working... "}}}'
+while true; do sleep 0.05; done
+`,
+    { mode: 0o755 }
+  );
+  const slowTermClaude = new ClaudeDirectDriver({ binary: fakeBin, killGraceMs: 500 });
+  await assert.rejects(
+    () => slowTermClaude.runTurn({
+      chatId: "chat_slow_term",
+      cwd: tmp,
+      text: "run",
+      onDelta: () => { throw new Error("lease_lost_in_delta"); }
+    }),
+    /lease_lost_in_delta/
+  );
+  // By the time runTurn() rejects, the child MUST already have exited (not still running in background)!
+  const childPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+  let stillAlive = false;
+  try { process.kill(childPid, 0); stillAlive = true; } catch { stillAlive = false; }
+  assert.equal(stillAlive, false, `child pid ${childPid} must be terminated before runTurn() settles`);
+  assert.equal(fs.existsSync(markerFile), true, "delayed SIGTERM handler must have finished exiting before settlement");
+
+  // 2. Multi-message direct Claude turn (narration + final answer) reconciles cleanly with native Claude JSONL import (0 duplicates!)
+  const store = new CodingStore({ dataDir: path.join(tmp, "dedup-store") });
+  await store.ready;
+  t.after(() => store.close());
+  const proj = store.upsertProject({ name: "ClaudeDedup", rootPath: tmp, hostNodeId: "local" });
+  const wks = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: wks.workspaceId,
+    hostNodeId: "local",
+    title: "Multi-message Direct Claude",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", mode: "direct_owned", nativeSessionId: null },
+    provider: "claude"
+  });
+  const sid = "claude-multi-r13";
+  const multiClaude = new ClaudeDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      return {
+        send() {},
+        onMessage(fn) {
+          listeners.add(fn);
+          queueMicrotask(() => {
+            for (const l of listeners) {
+              l({ type: "stream_event", session_id: sid, event: { type: "content_block_delta", delta: { type: "text_delta", text: "Let me inspect the repo. " } } });
+              l({ type: "assistant", uuid: "u-asst-1", session_id: sid, timestamp: "2026-12-03T20:00:01.000Z", message: { content: [{ type: "text", text: "Let me inspect the repo." }] } });
+              l({ type: "stream_event", session_id: sid, event: { type: "content_block_delta", delta: { type: "text_delta", text: "Fixed the bug in app.js." } } });
+              l({ type: "assistant", uuid: "u-asst-2", session_id: sid, timestamp: "2026-12-03T20:00:05.000Z", message: { content: [{ type: "text", text: "Fixed the bug in app.js." }] } });
+              l({ type: "result", session_id: sid, result: "Let me inspect the repo. Fixed the bug in app.js." });
+            }
+          });
+          return () => listeners.delete(fn);
+        },
+        onExit() { return () => {}; },
+        interrupt() {},
+        close() {}
+      };
+    }
+  });
+  const mgr = new DirectRunnerManager({
+    store,
+    dataDir: path.join(tmp, "mgr-r13"),
+    claudeDriver: multiClaude,
+    getAllowedNodes: () => new Set(["local"])
+  });
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r13") });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: { direct: mgr.asWriteRunner() }
+  });
+  await router.sendTurn({ chatId: chat.chatId, requestId: "req_multi_13", text: "Fix app.js" });
+  const beforeImport = store.readAllEvents(chat.chatId).filter((e) => e.role === "assistant");
+  assert.equal(beforeImport.length, 2, "multi-message direct Claude turn must persist constituent assistant messages");
+
+  // Write the exact native Claude JSONL transcript and run standalone Claude import -> ZERO duplicate assistant messages!
+  const claudeHome = path.join(tmp, "claude-home-r13");
+  fs.mkdirSync(path.join(claudeHome, "projects", "p-r13"), { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeHome, "projects", "p-r13", `${sid}.jsonl`),
+    JSON.stringify({ type: "assistant", uuid: "u-asst-1", cwd: tmp, timestamp: "2026-12-03T20:00:01.000Z", message: { content: [{ type: "text", text: "Let me inspect the repo." }] } }) + "\n"
+      + JSON.stringify({ type: "assistant", uuid: "u-asst-2", cwd: tmp, timestamp: "2026-12-03T20:00:05.000Z", message: { content: [{ type: "text", text: "Fixed the bug in app.js." }] } }) + "\n",
+    "utf8"
+  );
+  const impJob = await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
+  assert.equal(impJob.counts.eventsAppended, 0, "importing native Claude transcript after multi-message direct turn must append 0 duplicates");
+  const afterImport = store.readAllEvents(chat.chatId).filter((e) => e.role === "assistant");
+  assert.equal(afterImport.length, 2);
+});
