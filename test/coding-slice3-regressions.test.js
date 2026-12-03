@@ -2039,3 +2039,140 @@ test("PR #428 round-13 regressions: redacted queue receipts/events, auto-resume 
   assert.equal(codexTurns, 1, "missing remote cwd must refuse runner dispatch");
   assert.match(String(badJson.receipt.error ?? ""), /Workspace directory no longer exists/i);
 });
+
+test("PR #428 round-14 regressions: CodingWriteRouter coalesces concurrent same-requestId retries, and hosted startup automatically drains durable queued turns without replaying in-flight ones", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r14-"));
+  const dataDir = path.join(tmp, "hosted-r14");
+  const store = new CodingStore({ dataDir });
+  await store.ready;
+  t.after(() => {
+    try { store.close(); } catch {}
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "Round14", rootPath: tmp, hostNodeId: "local" });
+  const wks = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: wks.workspaceId,
+    hostNodeId: "local",
+    title: "Round 14 Chat",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_14", mode: "linked_live" },
+    provider: "codex"
+  });
+
+  // 1. Concurrent sendTurn calls with the same requestId coalesce to a SINGLE runner invocation
+  let runnerCalls = 0;
+  let releaseRunner;
+  const runnerGate = new Promise((r) => { releaseRunner = r; });
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r14") });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: {
+      paseo: {
+        sendTurn: async ({ requestId }) => {
+          runnerCalls += 1;
+          await runnerGate;
+          return { replyText: `single:${requestId}` };
+        }
+      }
+    }
+  });
+  const pA = router.sendTurn({ chatId: chat.chatId, requestId: "req_coal_14", text: "Hello once" });
+  const pB = router.sendTurn({ chatId: chat.chatId, requestId: "req_coal_14", text: "Hello once" });
+  await new Promise((r) => setTimeout(r, 25));
+  releaseRunner();
+  const [rA, rB] = await Promise.all([pA, pB]);
+  assert.equal(runnerCalls, 1, "concurrent same-requestId retries must invoke runner strictly once");
+  assert.equal(rA.result.replyText, "single:req_coal_14");
+  assert.equal(rB.result.replyText, "single:req_coal_14");
+
+  // 2. Hosted startup automatically resumes durable unstarted `queued` turns while marking prior `dispatching` as interrupted_by_restart
+  const queuesDir = path.join(dataDir, "coding", "queues");
+  fs.mkdirSync(queuesDir, { recursive: true });
+  const nowIso = new Date().toISOString();
+  fs.writeFileSync(
+    path.join(queuesDir, `${chat.chatId}.json`),
+    JSON.stringify({
+      version: 1,
+      chatId: chat.chatId,
+      updatedAt: nowIso,
+      interruptBlocked: null,
+      items: [
+        {
+          requestId: "req_boot_inflight",
+          chatId: chat.chatId,
+          text: "Was mid-flight before crash",
+          digest: "d1",
+          senderDevice: "mac",
+          status: "dispatching",
+          revision: 2,
+          heldBy: null,
+          heldUntil: null,
+          priority: 0,
+          error: null,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        },
+        {
+          requestId: "req_boot_queued",
+          chatId: chat.chatId,
+          text: "Safe unstarted message",
+          digest: "d2",
+          senderDevice: "iphone",
+          status: "queued",
+          revision: 1,
+          heldBy: null,
+          heldUntil: null,
+          priority: 0,
+          error: null,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        }
+      ]
+    }),
+    "utf8"
+  );
+  await store.close();
+
+  const bootedSent = [];
+  const rt = createDurableRuntime({ dataDir, registerDefaults: false, integrations: false, skills: false, autoConnectMcp: false });
+  const app = createHostedInterface(rt, {
+    host: "127.0.0.1",
+    port: 0,
+    tickerMs: 0,
+    dataDir,
+    authToken: "tok-r14",
+    nodeControlEnabled: false,
+    codingRunners: {
+      paseo: {
+        sendTurn: async ({ requestId }) => {
+          bootedSent.push(requestId);
+          return { replyText: `booted:${requestId}` };
+        }
+      }
+    }
+  });
+  t.after(async () => { await app.close?.(); });
+  const srv = await app.listen();
+  const baseUrl = srv.url ?? `http://127.0.0.1:${srv.port}`;
+
+  // Wait for automatic startup drain WITHOUT making any POST/GET queue request first!
+  for (let i = 0; i < 200 && bootedSent.length === 0; i += 1) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.deepEqual(bootedSent, ["req_boot_queued"], "hosted startup must auto-drain unstarted queued turns and NEVER replay dispatching turns");
+  let qJson = null;
+  for (let i = 0; i < 80; i += 1) {
+    const qRes = await fetch(`${baseUrl}/coding/api/chats/${chat.chatId}/queue`, {
+      headers: { Authorization: "Bearer tok-r14" }
+    });
+    qJson = await qRes.json();
+    if (qJson.items.find((x) => x.requestId === "req_boot_queued")?.status === "completed") break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(qJson.items.find((x) => x.requestId === "req_boot_inflight").status, "interrupted_by_restart");
+  assert.equal(qJson.items.find((x) => x.requestId === "req_boot_queued").status, "completed");
+});

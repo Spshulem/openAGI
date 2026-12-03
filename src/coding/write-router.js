@@ -40,6 +40,7 @@ export class CodingWriteRouter {
     this.readClaudeLivePeers = readClaudeLivePeers;
     this.isDirectory = isDirectory;
     this.onEvent = onEvent;
+    this.inFlightRequests = new Map();
   }
 
   registerRunner(name, runner) {
@@ -137,6 +138,22 @@ export class CodingWriteRouter {
   }
 
   async sendTurn({ chatId, requestId, text, senderDevice = "mac", activeTurnBehavior = "queue", signal = null } = {}) {
+    const inflightKey = chatId && requestId ? `${chatId}\0${requestId}` : null;
+    if (inflightKey && this.inFlightRequests.has(inflightKey)) {
+      return await this.inFlightRequests.get(inflightKey);
+    }
+    const work = this._executeTurn({ chatId, requestId, text, senderDevice, activeTurnBehavior, signal });
+    if (inflightKey) this.inFlightRequests.set(inflightKey, work);
+    try {
+      return await work;
+    } finally {
+      if (inflightKey && this.inFlightRequests.get(inflightKey) === work) {
+        this.inFlightRequests.delete(inflightKey);
+      }
+    }
+  }
+
+  async _executeTurn({ chatId, requestId, text, senderDevice = "mac", activeTurnBehavior = "queue", signal = null } = {}) {
     let chat = this.store.getChat(chatId);
     let { runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat);
 
@@ -146,6 +163,13 @@ export class CodingWriteRouter {
       hostNodeId,
       requestId
     });
+    if (lease?.reentrant) {
+      throw new LeaseConflictError(
+        "lease_held",
+        `Writer lease for chat ${chatId} is already active for request ${requestId}.`,
+        { holder: lease, retryable: true }
+      );
+    }
 
     const turnController = new AbortController();
     const forwardCallerAbort = () => turnController.abort(signal?.reason);

@@ -270,7 +270,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         isDirectory: options.codingIsDirectory ?? (async (cwd, hostNodeId) => {
           const isLocal = !hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId;
           if (isLocal) {
-            try { return Boolean(cwd) && fs.statSync(cwd).isDirectory(); } catch { return false; }
+            try { return Boolean(cwd) && fsSync.statSync(cwd).isDirectory(); } catch { return false; }
           }
           const res = await nodeControlBroker.dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "check_writer_locks", { cwd });
           return res?.cwdExists === true;
@@ -308,7 +308,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         writeRouter: getCodingWriteRouter(),
         onChange: (payload) => events.emit("coding-queue", payload)
       });
-      codingChatQueue.restoreOnBoot({ autoDrain: false });
+      codingChatQueue.restoreOnBoot({ autoDrain: true });
     }
     return codingChatQueue;
   };
@@ -5241,6 +5241,15 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (options.codingPaseoAutoConnect !== false) {
             getCodingPaseoBridge()?.connect().catch(() => {});
           }
+          // Resume durable coding chat queues persisted prior to restart (marking
+          // previously in-flight items interrupted_by_restart without replaying,
+          // preserving interruption blocks, and draining safely unstarted queued items).
+          try {
+            const codingQueuesDir = path.join(dataDir, "coding", "queues");
+            if (fsSync.existsSync(codingQueuesDir) && fsSync.readdirSync(codingQueuesDir).some((n) => n.endsWith(".json"))) {
+              getCodingChatQueue();
+            }
+          } catch { /* ignore */ }
           const address = server.address();
           const actualPort = typeof address === "object" && address ? address.port : port;
           resolve({ host, port: actualPort, url: `http://${host}:${actualPort}` });
