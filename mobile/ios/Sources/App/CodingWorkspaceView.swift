@@ -1,6 +1,11 @@
 import SupervisorChannelsKit
 import SwiftUI
 
+struct CodingChatRoute: Hashable {
+    let chat: CodingChat
+    let targetEventId: String?
+}
+
 struct CodingProjectsView: View {
     @Environment(AppModel.self) private var model
 
@@ -11,6 +16,7 @@ struct CodingProjectsView: View {
     @State private var searchHits: [CodingSearchHit] = []
     @State private var includeArchived: Bool = false
     @State private var selectedProjectId: String? = nil
+    @State private var projectsRequestGeneration: Int = 0
     @State private var chatsRequestGeneration: Int = 0
     @State private var searchRequestGeneration: Int = 0
     @State private var loading: Bool = false
@@ -41,7 +47,7 @@ struct CodingProjectsView: View {
                     } else {
                         ForEach(searchHits) { hit in
                             if let chat = resolvedChat(for: hit.chatId) {
-                                NavigationLink(value: chat) {
+                                NavigationLink(value: CodingChatRoute(chat: chat, targetEventId: hit.eventId)) {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(chat.title)
                                             .font(.subheadline.weight(.medium))
@@ -112,7 +118,7 @@ struct CodingProjectsView: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(visibleChats) { chat in
-                            NavigationLink(value: chat) {
+                            NavigationLink(value: CodingChatRoute(chat: chat, targetEventId: nil)) {
                                 CodingChatRowView(chat: chat)
                             }
                         }
@@ -123,8 +129,8 @@ struct CodingProjectsView: View {
             }
         }
         .navigationTitle("Coding Projects")
-        .navigationDestination(for: CodingChat.self) { chat in
-            CodingChatDetailView(initialChat: chat)
+        .navigationDestination(for: CodingChatRoute.self) { route in
+            CodingChatDetailView(initialChat: route.chat, targetEventId: route.targetEventId)
         }
         .searchable(text: $searchText, prompt: "Search transcripts, PRs, projects")
         .onSubmit(of: .search) {
@@ -183,6 +189,8 @@ struct CodingProjectsView: View {
     private func loadAll() async {
         let requestedProjectId = selectedProjectId
         let requestedArchived = includeArchived
+        projectsRequestGeneration += 1
+        let projGeneration = projectsRequestGeneration
         chatsRequestGeneration += 1
         let generation = chatsRequestGeneration
         loading = true
@@ -194,12 +202,15 @@ struct CodingProjectsView: View {
             async let p = model.client.codingProjects(includeArchived: true)
             async let c = model.client.codingChats(projectId: requestedProjectId, includeArchived: requestedArchived)
             let (fetchedProjects, fetchedChats) = try await (p, c)
-            guard generation == chatsRequestGeneration,
-                  selectedProjectId == requestedProjectId,
-                  includeArchived == requestedArchived
-            else { return }
-            projects = fetchedProjects
-            chats = fetchedChats
+            if projGeneration == projectsRequestGeneration {
+                projects = fetchedProjects
+            }
+            if generation == chatsRequestGeneration,
+               selectedProjectId == requestedProjectId,
+               includeArchived == requestedArchived
+            {
+                chats = fetchedChats
+            }
         } catch {
             if generation == chatsRequestGeneration {
                 errorText = error.localizedDescription
@@ -317,77 +328,117 @@ private struct CodingChatRowView: View {
 struct CodingChatDetailView: View {
     @Environment(AppModel.self) private var model
     @State private var chat: CodingChat
+    let targetEventId: String?
     @State private var events: [CodingEvent] = []
     @State private var hasMore: Bool = false
     @State private var busy: Bool = false
     @State private var errorText: String? = nil
+    @State private var scrollToTargetCounter: Int = 0
 
-    init(initialChat: CodingChat) {
+    init(initialChat: CodingChat, targetEventId: String? = nil) {
         _chat = State(initialValue: initialChat)
+        self.targetEventId = targetEventId
     }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 10) {
-                if let banner = chat.historyOnlyBannerMessage {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label(banner, systemImage: "clock.arrow.circlepath")
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if let banner = chat.historyOnlyBannerMessage {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label(banner, systemImage: "clock.arrow.circlepath")
+                                .font(.footnote)
+                            Button("Verify Resume") {
+                                Task { await verifyResume() }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(busy)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    if let errorText {
+                        Text(errorText)
                             .font(.footnote)
-                        Button("Verify Resume") {
-                            Task { await verifyResume() }
+                            .foregroundStyle(.red)
+                    }
+
+                    if hasMore, let firstSeq = events.first?.seq {
+                        Button("Load earlier history") {
+                            Task { await loadEvents(beforeSeq: firstSeq) }
                         }
                         .buttonStyle(.bordered)
-                        .disabled(busy)
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-                }
 
-                if let errorText {
-                    Text(errorText)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                }
-
-                if hasMore, let firstSeq = events.first?.seq {
-                    Button("Load earlier history") {
-                        Task { await loadEvents(beforeSeq: firstSeq) }
-                    }
-                    .buttonStyle(.bordered)
-                }
-
-                ForEach(events) { ev in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(ev.role.capitalized)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(ev.role == "user" ? Color.blue : Color.primary)
-                            if let runner = ev.executedBy {
-                                Text(runner)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                    ForEach(events) { ev in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(ev.role.capitalized)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(ev.role == "user" ? Color.blue : Color.primary)
+                                if let runner = ev.executedBy {
+                                    Text(runner)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
                             }
-                            Spacer()
+                            Text(ev.text)
+                                .font(.body)
+                                .textSelection(.enabled)
+                            if let toolCalls = ev.toolCalls, !toolCalls.isEmpty {
+                                IOSCodingToolCallsView(toolCalls: toolCalls)
+                            }
                         }
-                        Text(ev.text)
-                            .font(.body)
-                            .textSelection(.enabled)
-                        if let toolCalls = ev.toolCalls, !toolCalls.isEmpty {
-                            IOSCodingToolCallsView(toolCalls: toolCalls)
-                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.secondary.opacity(ev.role == "user" ? 0.12 : 0.06), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(ev.eventId == targetEventId ? Color.accentColor : Color.clear, lineWidth: 2)
+                        )
+                        .id(ev.eventId)
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(ev.role == "user" ? 0.12 : 0.06), in: RoundedRectangle(cornerRadius: 10))
+                }
+                .padding()
+            }
+            .onChange(of: scrollToTargetCounter) { _, _ in
+                if let targetEventId {
+                    withAnimation {
+                        proxy.scrollTo(targetEventId, anchor: .center)
+                    }
                 }
             }
-            .padding()
         }
         .navigationTitle(chat.title)
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            await loadEvents(beforeSeq: nil)
+            if let targetEventId {
+                await loadEventsContaining(targetEventId: targetEventId)
+            } else {
+                await loadEvents(beforeSeq: nil)
+            }
+        }
+    }
+
+    private func loadEventsContaining(targetEventId: String, maxPages: Int = 25) async {
+        await loadEvents(beforeSeq: nil)
+        if events.contains(where: { $0.eventId == targetEventId }) {
+            scrollToTargetCounter += 1
+            return
+        }
+        var pages = 1
+        while pages < maxPages, hasMore, let firstSeq = events.first?.seq {
+            let beforeCount = events.count
+            await loadEvents(beforeSeq: firstSeq)
+            pages += 1
+            if events.contains(where: { $0.eventId == targetEventId }) {
+                scrollToTargetCounter += 1
+                return
+            }
+            if events.count <= beforeCount { break }
         }
     }
 

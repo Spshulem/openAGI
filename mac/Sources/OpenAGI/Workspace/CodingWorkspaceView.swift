@@ -6,6 +6,8 @@ struct CodingWorkspaceView: View {
 
   @State private var selectedProjectId: String? = nil
   @State private var selectedChatId: String? = nil
+  @State private var highlightedEventId: String? = nil
+  @State private var scrollRequestCounter: Int = 0
   @State private var includeArchived: Bool = false
   @State private var searchQuery: String = ""
   @State private var hasSubmittedSearch: Bool = false
@@ -205,9 +207,13 @@ struct CodingWorkspaceView: View {
           List(client.searchHits) { hit in
             Button {
               selectedChatId = hit.chatId
+              highlightedEventId = hit.eventId
               Task {
                 _ = await client.fetchChat(chatId: hit.chatId)
-                await client.loadEvents(chatId: hit.chatId)
+                let loaded = await client.loadEventsContaining(chatId: hit.chatId, targetEventId: hit.eventId)
+                if loaded && selectedChatId == hit.chatId && highlightedEventId == hit.eventId {
+                  scrollRequestCounter += 1
+                }
               }
             } label: {
               VStack(alignment: .leading, spacing: 3) {
@@ -266,8 +272,11 @@ struct CodingWorkspaceView: View {
           .tag(chat.chatId)
         }
         .onChange(of: selectedChatId) { _, newId in
-          if let newId {
-            Task { await client.loadEvents(chatId: newId) }
+          if !isSearching {
+            highlightedEventId = nil
+            if let newId {
+              Task { await client.loadEvents(chatId: newId) }
+            }
           }
         }
       }
@@ -325,51 +334,72 @@ struct CodingWorkspaceView: View {
 
         Divider()
 
-        ScrollView {
-          LazyVStack(alignment: .leading, spacing: 10) {
-            let events = client.eventsByChat[chat.chatId] ?? []
-            if client.hasMoreEventsByChat[chat.chatId] == true, let firstSeq = events.first?.seq {
-              Button("Load earlier history") {
-                Task { await client.loadEvents(chatId: chat.chatId, beforeSeq: firstSeq) }
+        ScrollViewReader { proxy in
+          ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+              let events = client.eventsByChat[chat.chatId] ?? []
+              if client.hasMoreEventsByChat[chat.chatId] == true, let firstSeq = events.first?.seq {
+                Button("Load earlier history") {
+                  Task { await client.loadEvents(chatId: chat.chatId, beforeSeq: firstSeq) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
               }
-              .buttonStyle(.bordered)
-              .controlSize(.small)
+              ForEach(events) { ev in
+                VStack(alignment: .leading, spacing: 4) {
+                  HStack {
+                    Text(ev.role.capitalized)
+                      .font(.caption.weight(.semibold))
+                      .foregroundStyle(ev.role == "user" ? Color.blue : Color.primary)
+                    if let runner = ev.executedBy {
+                      Text(runner)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let ts = ev.ts {
+                      Text(ts)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
+                  }
+                  Text(ev.text)
+                    .font(.body)
+                    .textSelection(.enabled)
+                  if let toolCalls = ev.toolCalls, !toolCalls.isEmpty {
+                    MacCodingToolCallsView(toolCalls: toolCalls)
+                  }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(ev.role == "user" ? 0.10 : 0.05), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                  RoundedRectangle(cornerRadius: 8)
+                    .stroke(ev.eventId == highlightedEventId ? Color.accentColor : Color.clear, lineWidth: 2)
+                )
+                .id(ev.eventId)
+              }
             }
-            ForEach(events) { ev in
-              VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                  Text(ev.role.capitalized)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(ev.role == "user" ? Color.blue : Color.primary)
-                  if let runner = ev.executedBy {
-                    Text(runner)
-                      .font(.caption2)
-                      .foregroundStyle(.secondary)
-                  }
-                  Spacer()
-                  if let ts = ev.ts {
-                    Text(ts)
-                      .font(.caption2)
-                      .foregroundStyle(.secondary)
-                  }
-                }
-                Text(ev.text)
-                  .font(.body)
-                  .textSelection(.enabled)
-                if let toolCalls = ev.toolCalls, !toolCalls.isEmpty {
-                  MacCodingToolCallsView(toolCalls: toolCalls)
-                }
+            .padding(12)
+          }
+          .onChange(of: scrollRequestCounter) { _, _ in
+            if let targetId = highlightedEventId {
+              withAnimation {
+                proxy.scrollTo(targetId, anchor: .center)
               }
-              .padding(10)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .background(Color.secondary.opacity(ev.role == "user" ? 0.10 : 0.05), in: RoundedRectangle(cornerRadius: 8))
             }
           }
-          .padding(12)
         }
       }
-      .task(id: "\(chat.chatId):\(chat.lastSeq)") {
-        await client.loadEvents(chatId: chat.chatId)
+      .task(id: "\(chat.chatId):\(chat.lastSeq):\(highlightedEventId ?? "")") {
+        if let targetId = highlightedEventId {
+          let loaded = await client.loadEventsContaining(chatId: chat.chatId, targetEventId: targetId)
+          if loaded && selectedChatId == chat.chatId && highlightedEventId == targetId {
+            scrollRequestCounter += 1
+          }
+        } else {
+          await client.loadEvents(chatId: chat.chatId)
+        }
       }
     } else {
       VStack(spacing: 12) {

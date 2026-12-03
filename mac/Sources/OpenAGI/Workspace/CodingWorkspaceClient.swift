@@ -22,6 +22,7 @@ final class CodingWorkspaceClient: ObservableObject {
   private let tokenOverride: String?
   private var activeProjectFilterId: String? = nil
   private var activeIncludeArchived: Bool = false
+  private var projectsRequestGeneration: Int = 0
   private var chatsRequestGeneration: Int = 0
   private var searchRequestGeneration: Int = 0
 
@@ -97,6 +98,8 @@ final class CodingWorkspaceClient: ObservableObject {
   func refresh(projectId: String? = nil, includeArchived: Bool = false) async {
     activeProjectFilterId = projectId
     activeIncludeArchived = includeArchived
+    projectsRequestGeneration += 1
+    let projGeneration = projectsRequestGeneration
     chatsRequestGeneration += 1
     let generation = chatsRequestGeneration
     isLoading = true
@@ -108,9 +111,12 @@ final class CodingWorkspaceClient: ObservableObject {
       async let projRes = request(CodingProjectsResponse.self, path: "/coding/api/projects?includeArchived=1")
       async let chatsRes = request(CodingChatsResponse.self, path: chatsQueryPath(projectId: projectId, includeArchived: includeArchived))
       let (p, c) = try await (projRes, chatsRes)
-      guard generation == chatsRequestGeneration else { return }
-      projects = p.projects
-      await applyChatsResponse(c.chats)
+      if projGeneration == projectsRequestGeneration {
+        projects = p.projects
+      }
+      if generation == chatsRequestGeneration {
+        await applyChatsResponse(c.chats)
+      }
     } catch {
       if generation == chatsRequestGeneration {
         errorMessage = error.localizedDescription
@@ -176,6 +182,32 @@ final class CodingWorkspaceClient: ObservableObject {
     } catch {
       errorMessage = error.localizedDescription
     }
+  }
+
+  @discardableResult
+  func loadEventsContaining(chatId: String, targetEventId: String, maxPages: Int = 25) async -> Bool {
+    if (eventsByChat[chatId] ?? []).contains(where: { $0.eventId == targetEventId }) {
+      return true
+    }
+    await loadEvents(chatId: chatId, beforeSeq: nil)
+    if (eventsByChat[chatId] ?? []).contains(where: { $0.eventId == targetEventId }) {
+      return true
+    }
+    var pagesLoaded = 1
+    while pagesLoaded < maxPages,
+          hasMoreEventsByChat[chatId] == true,
+          let firstSeq = eventsByChat[chatId]?.first?.seq
+    {
+      let beforeCount = eventsByChat[chatId]?.count ?? 0
+      await loadEvents(chatId: chatId, beforeSeq: firstSeq)
+      pagesLoaded += 1
+      if (eventsByChat[chatId] ?? []).contains(where: { $0.eventId == targetEventId }) {
+        return true
+      }
+      let afterCount = eventsByChat[chatId]?.count ?? 0
+      if afterCount <= beforeCount { break }
+    }
+    return (eventsByChat[chatId] ?? []).contains(where: { $0.eventId == targetEventId })
   }
 
   func search(query: String, projectId: String? = nil, includeArchived: Bool = true) async {

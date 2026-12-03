@@ -776,59 +776,66 @@ struct SupervisorWorkspaceView: View {
   // MARK: - Detail Stage + Unified Liquid Glass Toolbar
 
   private var detailStage: some View {
-    ScrollViewReader { proxy in
-      ScrollView {
-        VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
-          switch activeChannel {
-          case .general:
-            generalStage
-          case .needsYou:
-            needsYouStage
-          case .tasks:
-            tasksStage
-          case .sessions:
-            sessionsStage
-          case .codingWorkspace:
-            CodingWorkspaceView(client: codingClient)
-          case .activity:
-            activityStage
-          case let .project(projName):
-            projectStage(projName)
-          case let .subchannel(projName, subName):
-            projectStage(projName, subchannel: subName)
+    Group {
+      if activeChannel == .codingWorkspace {
+        CodingWorkspaceView(client: codingClient)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        ScrollViewReader { proxy in
+          ScrollView {
+            VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
+              switch activeChannel {
+              case .general:
+                generalStage
+              case .needsYou:
+                needsYouStage
+              case .tasks:
+                tasksStage
+              case .sessions:
+                sessionsStage
+              case .codingWorkspace:
+                EmptyView()
+              case .activity:
+                activityStage
+              case let .project(projName):
+                projectStage(projName)
+              case let .subchannel(projName, subName):
+                projectStage(projName, subchannel: subName)
+              }
+              Color.clear
+                .frame(height: 1)
+                .id("workspace-bottom-anchor")
+            }
+            .padding(.horizontal, WorkspaceTheme.Spacing.x6)
+            .padding(.top, WorkspaceTheme.Spacing.x4)
+            .padding(.bottom, WorkspaceTheme.Spacing.x5)
+            .frame(maxWidth: activeChannel == .general ? 760 : 860, alignment: .leading)
+            .frame(maxWidth: .infinity)
           }
-          Color.clear
-            .frame(height: 1)
-            .id("workspace-bottom-anchor")
-        }
-        .padding(.horizontal, WorkspaceTheme.Spacing.x6)
-        .padding(.top, WorkspaceTheme.Spacing.x4)
-        .padding(.bottom, WorkspaceTheme.Spacing.x5)
-        .frame(maxWidth: activeChannel == .general ? 760 : 860, alignment: .leading)
-        .frame(maxWidth: .infinity)
-      }
-      .onChange(of: supervisor.messages.count) { _, _ in
-        if activeChannel == .general {
-          proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
-        }
-      }
-      .onChange(of: supervisor.streamingReplyText) { _, text in
-        if activeChannel == .general, text != nil {
-          proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
-        }
-      }
-      .onChange(of: activeChannel) { _, next in
-        if next == .general {
-          Task { @MainActor in
-            proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+          .onChange(of: supervisor.messages.count) { _, _ in
+            if activeChannel == .general {
+              proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+            }
           }
-        }
-      }
-      // Keyboard selection keeps the selected row in view.
-      .onChange(of: inspectorSelection) { _, selection in
-        if case let .question(id)? = selection {
-          withAnimation(.easeOut(duration: 0.15)) {
-            proxy.scrollTo("needs-you-\(id)")
+          .onChange(of: supervisor.streamingReplyText) { _, text in
+            if activeChannel == .general, text != nil {
+              proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+            }
+          }
+          .onChange(of: activeChannel) { _, next in
+            if next == .general {
+              Task { @MainActor in
+                proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+              }
+            }
+          }
+          // Keyboard selection keeps the selected row in view.
+          .onChange(of: inspectorSelection) { _, selection in
+            if case let .question(id)? = selection {
+              withAnimation(.easeOut(duration: 0.15)) {
+                proxy.scrollTo("needs-you-\(id)")
+              }
+            }
           }
         }
       }
