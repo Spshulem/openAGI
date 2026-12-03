@@ -264,7 +264,7 @@ export class CodingWriteRouter {
         if (typeof rawDelta === "string") {
           lastDeltaShape = "string";
           const safe = deltaRedactor.push(rawDelta);
-          if (safe) this.onEvent("coding-event", { chatId, requestId, delta: safe });
+          if (safe) this.onEvent("coding-event", { op: "delta", chatId, requestId, delta: safe });
           return;
         }
         if (rawDelta && typeof rawDelta === "object") {
@@ -274,6 +274,7 @@ export class CodingWriteRouter {
             if (safe) {
               const sanitized = stripSecretFields(rawDelta).value;
               this.onEvent("coding-event", {
+                op: "delta",
                 chatId,
                 requestId,
                 delta: {
@@ -290,11 +291,11 @@ export class CodingWriteRouter {
             const safe = deltaRedactor.push(rawDelta.text);
             if (safe) {
               const sanitized = stripSecretFields(rawDelta).value;
-              this.onEvent("coding-event", { chatId, requestId, delta: { ...sanitized, text: safe } });
+              this.onEvent("coding-event", { op: "delta", chatId, requestId, delta: { ...sanitized, text: safe } });
             }
             return;
           }
-          this.onEvent("coding-event", { chatId, requestId, delta: stripSecretFields(rawDelta).value });
+          this.onEvent("coding-event", { op: "delta", chatId, requestId, delta: stripSecretFields(rawDelta).value });
         }
       };
 
@@ -322,7 +323,7 @@ export class CodingWriteRouter {
         const finalPayload = lastDeltaShape === "delta_obj"
           ? { delta: flushedDelta.delta, text: flushedDelta.text }
           : (lastDeltaShape === "text_obj" ? { text: flushedDelta.delta } : flushedDelta.delta);
-        this.onEvent("coding-event", { chatId, requestId, delta: finalPayload });
+        this.onEvent("coding-event", { op: "delta", chatId, requestId, delta: finalPayload });
       }
 
       if (Array.isArray(result?.assistantMessages) && result.assistantMessages.length > 0) {
@@ -332,21 +333,21 @@ export class CodingWriteRouter {
         for (let idx = 0; idx < result.assistantMessages.length; idx += 1) {
           const msg = result.assistantMessages[idx];
           const msgText = typeof msg?.text === "string" ? msg.text.trim() : "";
-          if (!msgText) continue;
+          const msgTools = Array.isArray(msg?.toolCalls) && msg.toolCalls.length > 0 ? msg.toolCalls : null;
+          if (!msgText && !msgTools) continue;
           const nativeKey = providerNorm === "claude" && nativeSid && msg.uuid
             ? `claude:${nativeSid}:${msg.uuid}`
             : `openagi:${chatId}:${requestId}:assistant:${idx}`;
+          const mergedTools = msgTools ?? (idx === result.assistantMessages.length - 1 && Array.isArray(result.toolCalls) ? result.toolCalls : null);
           await this.store.appendEvent(chatId, {
-            type: "message",
+            type: msgText ? "message" : "tool_call",
             role: "assistant",
-            text: msgText,
+            text: msgText || (mergedTools ? `Tool: ${mergedTools.map((t) => t.name).join(", ")}` : ""),
             executedBy: `${chat.executionState}:${runnerKey}`,
             ...(provId ? { provenanceId: provId } : {}),
             sourceEventKey: nativeKey,
             ...(msg.ts ? { ts: msg.ts } : {}),
-            ...(idx === result.assistantMessages.length - 1 && Array.isArray(result.toolCalls)
-              ? { toolCalls: result.toolCalls }
-              : {})
+            ...(mergedTools ? { toolCalls: mergedTools } : {})
           }, { dedupe: true });
         }
       } else if (result?.replyText) {

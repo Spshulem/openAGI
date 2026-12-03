@@ -488,15 +488,20 @@ export class DirectRunnerManager {
     const deltas = [];
     const emitDelta = (d) => {
       deltas.push(d.delta);
-      onDelta?.(d.delta);
-      this.onEvent("coding-event", {
-        op: "delta",
-        chatId: latestChat.chatId,
-        requestId,
-        delta: d.delta,
-        text: d.text,
-        runner: "direct"
-      });
+      if (typeof onDelta === "function") {
+        // When invoked through CodingWriteRouter, let the router own the single
+        // redacted `coding-event` delta broadcast so SSE subscribers never receive duplicates.
+        onDelta(d.delta);
+      } else {
+        this.onEvent("coding-event", {
+          op: "delta",
+          chatId: latestChat.chatId,
+          requestId,
+          delta: d.delta,
+          text: d.text,
+          runner: "direct"
+        });
+      }
     };
 
     const onApproval = (req) => this._bridgeApproval(latestChat.chatId, provider, req);

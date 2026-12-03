@@ -10,7 +10,7 @@
 
 import { spawn } from "node:child_process";
 import readline from "node:readline";
-import { redactCodingText } from "../redact.js";
+import { redactCodingText, stripSecretFields } from "../redact.js";
 import { StreamingSecretRedactor, buildSafeChildEnv } from "./codex-direct.js";
 
 export function buildClaudeSpawnArgs({ sessionId = null, model = null } = {}) {
@@ -29,12 +29,31 @@ export function buildClaudeSpawnArgs({ sessionId = null, model = null } = {}) {
 
 function defaultSpawnClaudeTransport({ cwd, env, binary = "claude", sessionId = null, text = "", model = null }) {
   const args = buildClaudeSpawnArgs({ sessionId, model });
+  const useProcessGroup = process.platform !== "win32";
 
   const child = spawn(binary, args, {
     cwd,
     env: buildSafeChildEnv(env),
-    stdio: ["pipe", "pipe", "pipe"]
+    stdio: ["pipe", "pipe", "pipe"],
+    detached: useProcessGroup
   });
+  const signalTree = (sig) => {
+    if (useProcessGroup && child.pid > 0) {
+      try { process.kill(-child.pid, sig); return true; } catch { /* fall through */ }
+    }
+    try { child.kill(sig); return true; } catch { return false; }
+  };
+  const isTreeAlive = () => {
+    if (useProcessGroup && child.pid > 0) {
+      try {
+        process.kill(-child.pid, 0);
+        return true;
+      } catch (err) {
+        if (err?.code === "ESRCH") return false;
+      }
+    }
+    return !exited && child.exitCode === null && child.signalCode === null;
+  };
   const rl = readline.createInterface({ input: child.stdout });
   const listeners = new Set();
   const errorListeners = new Set();
@@ -116,37 +135,49 @@ function defaultSpawnClaudeTransport({ cwd, env, binary = "claude", sessionId = 
       return () => exitListeners.delete(fn);
     },
     interrupt() {
-      try { child.kill("SIGINT"); } catch {}
+      signalTree("SIGINT");
     },
     close({ killGraceMs = 1500 } = {}) {
       rl.close();
       try { child.stdin?.end?.(); } catch {}
-      if (exited || child.exitCode !== null || child.signalCode !== null) {
+      if (!isTreeAlive()) {
         return Promise.resolve();
       }
       return new Promise((resolve) => {
         let settled = false;
+        let pollTimer = null;
         let killTimer = null;
         let hardTimer = null;
         const done = () => {
           if (settled) return;
           settled = true;
+          if (pollTimer) clearInterval(pollTimer);
           if (killTimer) clearTimeout(killTimer);
           if (hardTimer) clearTimeout(hardTimer);
-          child.off("close", done);
-          child.off("exit", done);
+          child.off("close", onChildEvent);
+          child.off("exit", onChildEvent);
           resolve();
         };
-        child.once("close", done);
-        child.once("exit", done);
-        try { child.kill("SIGTERM"); } catch { done(); return; }
+        const checkDone = () => {
+          if (!isTreeAlive()) done();
+        };
+        const onChildEvent = () => {
+          // Even after the parent exits, keep signaling/waiting until any
+          // tool subprocesses in the process group have also terminated.
+          if (!isTreeAlive()) done();
+          else signalTree("SIGTERM");
+        };
+        child.once("close", onChildEvent);
+        child.once("exit", onChildEvent);
+        signalTree("SIGTERM");
+        pollTimer = setInterval(checkDone, 25);
+        const grace = Math.max(50, Number(killGraceMs) || 1500);
         killTimer = setTimeout(() => {
           if (settled) return;
-          try { child.kill("SIGKILL"); } catch { done(); }
-        }, Math.max(50, Number(killGraceMs) || 1500));
-        killTimer.unref?.();
-        hardTimer = setTimeout(done, Math.max(500, (Number(killGraceMs) || 1500) + 1500));
-        hardTimer.unref?.();
+          signalTree("SIGKILL");
+          checkDone();
+        }, grace);
+        hardTimer = setTimeout(done, Math.max(500, grace + 1500));
       });
     }
   };
@@ -334,22 +365,44 @@ export class ClaudeDirectDriver {
 
       if (msg.type === "assistant" && msg.message?.content != null) {
         let assistantText = "";
+        const extractedTools = [];
         if (typeof msg.message.content === "string") {
           assistantText = msg.message.content;
         } else if (Array.isArray(msg.message.content)) {
-          assistantText = msg.message.content
-            .filter((b) => b && typeof b === "object" && b.type === "text" && typeof b.text === "string")
-            .map((b) => b.text)
-            .join("");
+          const textParts = [];
+          for (const b of msg.message.content) {
+            if (!b || typeof b !== "object") continue;
+            if (b.type === "text" && typeof b.text === "string") {
+              textParts.push(b.text);
+            } else if (b.type === "tool_use") {
+              let safeInput = b.input ?? {};
+              if (typeof safeInput === "string") {
+                try {
+                  const parsed = JSON.parse(safeInput);
+                  if (parsed && typeof parsed === "object") safeInput = stripSecretFields(parsed).value;
+                } catch { /* raw string redacted below */ }
+              } else if (safeInput && typeof safeInput === "object") {
+                safeInput = stripSecretFields(safeInput).value;
+              }
+              const rawArgs = typeof safeInput === "string" ? safeInput : JSON.stringify(safeInput ?? {});
+              extractedTools.push({
+                id: b.id ?? null,
+                name: String(b.name ?? "tool"),
+                argumentsPreview: redactCodingText(rawArgs).text.slice(0, 1000)
+              });
+            }
+          }
+          assistantText = textParts.join("");
         }
         const trimmedAssistant = assistantText.trim();
-        if (trimmedAssistant) {
+        if (trimmedAssistant || extractedTools.length > 0) {
           const msgUuid = typeof msg.uuid === "string" && msg.uuid.trim() ? msg.uuid.trim() : null;
           if (!msgUuid || !seenAssistantUuids.has(msgUuid)) {
             if (msgUuid) seenAssistantUuids.add(msgUuid);
             assistantMessages.push({
               uuid: msgUuid,
-              text: redactCodingText(trimmedAssistant).text,
+              text: trimmedAssistant ? redactCodingText(trimmedAssistant).text : "",
+              ...(extractedTools.length > 0 ? { toolCalls: extractedTools } : {}),
               ts: msg.timestamp ?? msg.ts ?? null
             });
           }

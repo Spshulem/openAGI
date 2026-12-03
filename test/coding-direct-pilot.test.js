@@ -2190,3 +2190,143 @@ while true; do sleep 0.05; done
   const afterImport = store.readAllEvents(chat.chatId).filter((e) => e.role === "assistant");
   assert.equal(afterImport.length, 2);
 });
+
+test("PR #429 round-14 regressions: process-group termination kills tool subprocesses before settling, direct Claude preserves tool_use blocks, and hosted delta broadcasts once", async (t) => {
+  const { runImport } = await import("../src/coding/importers/index.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice4-r14-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Parent CLI spawns a background tool subprocess; when onDelta throws, BOTH parent AND tool subprocess are dead before runTurn() settles!
+  const fakeBin = path.join(tmp, "fake-claude-with-tool.sh");
+  const toolPidFile = path.join(tmp, "tool.pid");
+  fs.writeFileSync(
+    fakeBin,
+    `#!/usr/bin/env bash
+( while true; do sleep 0.05; done ) &
+TOOL_PID=$!
+echo $TOOL_PID > "${toolPidFile}"
+trap 'exit 0' TERM INT
+echo '{"type":"stream_event","session_id":"cls_pg_14","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Spawning tool... "}}}'
+while true; do sleep 0.05; done
+`,
+    { mode: 0o755 }
+  );
+  const pgClaude = new ClaudeDirectDriver({ binary: fakeBin, killGraceMs: 250 });
+  await assert.rejects(
+    () => pgClaude.runTurn({
+      chatId: "chat_pg_14",
+      cwd: tmp,
+      text: "run tool",
+      onDelta: () => { throw new Error("lease_lost_with_tool"); }
+    }),
+    /lease_lost_with_tool/
+  );
+  const toolPid = Number(fs.readFileSync(toolPidFile, "utf8").trim());
+  let toolAlive = false;
+  try { process.kill(toolPid, 0); toolAlive = true; } catch { toolAlive = false; }
+  assert.equal(toolAlive, false, `spawned tool subprocess pid ${toolPid} must be terminated before runTurn() settles`);
+
+  // 2 & 3. Direct Claude assistant message with BOTH text + tool_use preserves toolCalls AND router+manager emit each delta strictly ONCE!
+  const store = new CodingStore({ dataDir: path.join(tmp, "tool-dedup-store") });
+  await store.ready;
+  t.after(() => store.close());
+  const proj = store.upsertProject({ name: "ToolDedup", rootPath: tmp, hostNodeId: "local" });
+  const wks = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: wks.workspaceId,
+    hostNodeId: "local",
+    title: "Direct Tool & Single Delta",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", mode: "direct_owned", nativeSessionId: null },
+    provider: "claude"
+  });
+  const sid = "claude-tool-r14";
+  const toolClaude = new ClaudeDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      return {
+        send() {},
+        onMessage(fn) {
+          listeners.add(fn);
+          queueMicrotask(() => {
+            for (const l of listeners) {
+              l({ type: "stream_event", session_id: sid, event: { type: "content_block_delta", delta: { type: "text_delta", text: "Chunk one. " } } });
+              l({ type: "stream_event", session_id: sid, event: { type: "content_block_delta", delta: { type: "text_delta", text: "Chunk two." } } });
+              l({
+                type: "assistant",
+                uuid: "u-tool-14",
+                session_id: sid,
+                timestamp: "2026-12-03T20:10:00.000Z",
+                message: {
+                  content: [
+                    { type: "text", text: "Chunk one. Chunk two." },
+                    { type: "tool_use", id: "tu_14", name: "bash", input: { command: "npm test", password: "opaque_secret_pw_14" } }
+                  ]
+                }
+              });
+              l({ type: "result", session_id: sid, result: "Chunk one. Chunk two." });
+            }
+          });
+          return () => listeners.delete(fn);
+        },
+        onExit() { return () => {}; },
+        interrupt() {},
+        close() {}
+      };
+    }
+  });
+  const busDeltas = [];
+  const onSharedEvent = (ev, payload) => {
+    if (ev === "coding-event" && typeof payload?.delta === "string") {
+      busDeltas.push(payload.delta);
+    }
+  };
+  const mgr = new DirectRunnerManager({
+    store,
+    dataDir: path.join(tmp, "mgr-r14"),
+    claudeDriver: toolClaude,
+    onEvent: onSharedEvent,
+    getAllowedNodes: () => new Set(["local"])
+  });
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r14") });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    onEvent: onSharedEvent,
+    runners: { direct: mgr.asWriteRunner() }
+  });
+  await router.sendTurn({ chatId: chat.chatId, requestId: "req_tool_14", text: "Run tests" });
+
+  // Single broadcast path: joined busDeltas must equal "Chunk one. Chunk two." (NOT doubled!)
+  assert.equal(busDeltas.join(""), "Chunk one. Chunk two.", `each delta must broadcast strictly once, got: ${JSON.stringify(busDeltas)}`);
+
+  // Persisted assistant event preserves sanitized toolCalls AND deduplicates on later native Claude import!
+  const asstEvents = store.readAllEvents(chat.chatId).filter((e) => e.role === "assistant");
+  assert.equal(asstEvents.length, 1);
+  assert.equal(asstEvents[0].toolCalls?.length, 1, "direct Claude assistant event must preserve tool_use blocks");
+  assert.equal(asstEvents[0].toolCalls[0].name, "bash");
+  assert.ok(!JSON.stringify(asstEvents[0]).includes("opaque_secret_pw_14"), "tool input secret must be stripped");
+
+  const claudeHome = path.join(tmp, "claude-home-r14");
+  fs.mkdirSync(path.join(claudeHome, "projects", "p-r14"), { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeHome, "projects", "p-r14", `${sid}.jsonl`),
+    JSON.stringify({
+      type: "assistant",
+      uuid: "u-tool-14",
+      cwd: tmp,
+      timestamp: "2026-12-03T20:10:00.000Z",
+      message: {
+        content: [
+          { type: "text", text: "Chunk one. Chunk two." },
+          { type: "tool_use", id: "tu_14", name: "bash", input: { command: "npm test" } }
+        ]
+      }
+    }) + "\n",
+    "utf8"
+  );
+  const imp = await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
+  assert.equal(imp.counts.eventsAppended, 0);
+  assert.equal(store.readAllEvents(chat.chatId).filter((e) => e.role === "assistant")[0].toolCalls.length, 1);
+});

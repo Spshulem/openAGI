@@ -54,11 +54,30 @@ export function buildSafeChildEnv(baseEnv = process.env, extra = {}) {
 }
 
 function defaultSpawnCodexTransport({ cwd, env, binary = "codex" }) {
+  const useProcessGroup = process.platform !== "win32";
   const child = spawn(binary, ["app-server"], {
     cwd,
     env: buildSafeChildEnv(env),
-    stdio: ["pipe", "pipe", "pipe"]
+    stdio: ["pipe", "pipe", "pipe"],
+    detached: useProcessGroup
   });
+  const signalTree = (sig) => {
+    if (useProcessGroup && child.pid > 0) {
+      try { process.kill(-child.pid, sig); return true; } catch { /* fall through */ }
+    }
+    try { child.kill(sig); return true; } catch { return false; }
+  };
+  const isTreeAlive = () => {
+    if (useProcessGroup && child.pid > 0) {
+      try {
+        process.kill(-child.pid, 0);
+        return true;
+      } catch (err) {
+        if (err?.code === "ESRCH") return false;
+      }
+    }
+    return !exited && child.exitCode === null && child.signalCode === null;
+  };
   const rl = readline.createInterface({ input: child.stdout });
   const listeners = new Set();
   const errorListeners = new Set();
@@ -133,32 +152,42 @@ function defaultSpawnCodexTransport({ cwd, env, binary = "codex" }) {
     close({ killGraceMs = 1500 } = {}) {
       rl.close();
       try { child.stdin?.end?.(); } catch {}
-      if (exited || child.exitCode !== null || child.signalCode !== null) {
+      if (!isTreeAlive()) {
         return Promise.resolve();
       }
       return new Promise((resolve) => {
         let settled = false;
+        let pollTimer = null;
         let killTimer = null;
         let hardTimer = null;
         const done = () => {
           if (settled) return;
           settled = true;
+          if (pollTimer) clearInterval(pollTimer);
           if (killTimer) clearTimeout(killTimer);
           if (hardTimer) clearTimeout(hardTimer);
-          child.off("close", done);
-          child.off("exit", done);
+          child.off("close", onChildEvent);
+          child.off("exit", onChildEvent);
           resolve();
         };
-        child.once("close", done);
-        child.once("exit", done);
-        try { child.kill("SIGTERM"); } catch { done(); return; }
+        const checkDone = () => {
+          if (!isTreeAlive()) done();
+        };
+        const onChildEvent = () => {
+          if (!isTreeAlive()) done();
+          else signalTree("SIGTERM");
+        };
+        child.once("close", onChildEvent);
+        child.once("exit", onChildEvent);
+        signalTree("SIGTERM");
+        pollTimer = setInterval(checkDone, 25);
+        const grace = Math.max(50, Number(killGraceMs) || 1500);
         killTimer = setTimeout(() => {
           if (settled) return;
-          try { child.kill("SIGKILL"); } catch { done(); }
-        }, Math.max(50, Number(killGraceMs) || 1500));
-        killTimer.unref?.();
-        hardTimer = setTimeout(done, Math.max(500, (Number(killGraceMs) || 1500) + 1500));
-        hardTimer.unref?.();
+          signalTree("SIGKILL");
+          checkDone();
+        }, grace);
+        hardTimer = setTimeout(done, Math.max(500, grace + 1500));
       });
     }
   };
