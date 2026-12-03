@@ -120,7 +120,37 @@ function scoreWorkspaceTarget({ cwd, migrated, worktree, status, updatedAt }) {
 }
 
 function isThreadArchived(thread) {
-  return Boolean(thread?.archived || thread?.state === "archived");
+  return Boolean(
+    thread?.archived
+    || thread?.archivedAt
+    || thread?.state === "archived"
+    || thread?.agentStatus === "archived"
+    || thread?.excluded === "archived"
+  );
+}
+
+export function evaluateSessionRoutability(thread, supervisor = null) {
+  if (!thread || !thread.key) {
+    return { state: "archived", archived: true, blockedOnPermission: false, wakeable: false };
+  }
+  const effectiveSelfConfig = supervisor?.config
+    ? { ...supervisor.config, selfSessionIds: [...(supervisor.config.selfSessionIds ?? []), ...(supervisor?.store?.selfSessions?.() ?? [])] }
+    : null;
+  if (thread.excluded === "self" || thread.excluded === "paseo-migrated" || (effectiveSelfConfig && isSelfThread(thread, effectiveSelfConfig))) {
+    return { state: "archived", archived: true, blockedOnPermission: false, wakeable: false };
+  }
+  const archived = isThreadArchived(thread);
+  const state = archived ? "archived" : normalizeSessionState(thread);
+  const blockedOnPermission = Boolean(
+    thread.meta?.pendingPermission || thread.meta?.pendingCard || thread.meta?.blockedOnOwner || thread.meta?.prompt
+  );
+  const wakeable = state !== "archived"
+    && thread.wakeable !== false
+    && (thread.kind === "paseo"
+      ? true
+      : !codexExecBarred(thread)
+        && Boolean(chooseRoute(thread, "propose", supervisor?.lastDelivery ?? { mode: "cli", ready: null })));
+  return { state, archived, blockedOnPermission, wakeable };
 }
 
 function normalizeSessionState(thread) {
@@ -656,14 +686,7 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
       }
     }
 
-    const blockedOnPermission = Boolean(
-      thread.meta?.pendingPermission || thread.meta?.pendingCard || thread.meta?.blockedOnOwner || thread.meta?.prompt
-    );
-    const hasRoute = thread.kind === "paseo"
-      ? sessionState !== "archived"
-      : sessionState !== "archived"
-        && !codexExecBarred(thread)
-        && Boolean(chooseRoute(thread, "propose", supervisor?.lastDelivery ?? { mode: "cli", ready: null }));
+    const { blockedOnPermission, wakeable: hasRoute } = evaluateSessionRoutability(thread, supervisor);
 
     group.sessions.push({
       key: thread.key,

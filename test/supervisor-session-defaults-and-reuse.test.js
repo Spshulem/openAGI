@@ -602,4 +602,56 @@ test("Codex PR #443 fixes: archived Active Work recall stays excluded, missing r
   assert.equal(splitRes.effectivePermissions, "ask");
   assert.equal(splitRes.verified, false, "unrepaired effort keeps verified=false with error recorded");
   assert.ok(Array.isArray(splitRes.errors) && splitRes.errors.length >= 1);
+
+  // 10. Writer-locked Codex Active Work owner must NOT be recalled into preview/reuse even when PR matches.
+  const lockedCodexOwner = {
+    key: "codex:locked-pr-410",
+    kind: "codex",
+    title: "Strictly Metrics TLS cert #410",
+    workspace: "strictly",
+    cwd: "/home/dev/strictly",
+    agentStatus: "idle",
+    writerLocked: true,
+    prRefs: ["org/strictly#410"],
+    meta: { host: "local" }
+  };
+  const liveUnrelated = {
+    key: "paseo:srv_1.ag_other",
+    kind: "paseo",
+    title: "Billing page copy tweaks",
+    workspace: "strictly",
+    cwd: "/home/dev/strictly",
+    agentStatus: "idle",
+    meta: { serverId: "srv_1", host: "buildbot3", paseoCwd: "/home/dev/strictly" }
+  };
+  const supLockedAw = {
+    config: { paseo: { enabled: false }, decisions: { enabled: false } },
+    store: { preferences: () => defaultPreferences(), recordAction: () => {} },
+    lastThreads: new Map([[lockedCodexOwner.key, lockedCodexOwner], [liveUnrelated.key, liveUnrelated]]),
+    knownThreads: new Map([[lockedCodexOwner.key, lockedCodexOwner], [liveUnrelated.key, liveUnrelated]]),
+    activeWork: {
+      state: {
+        items: [{
+          id: "aw_locked_410",
+          state: "active",
+          project: "strictly",
+          goal: "Fix Strictly Metrics TLS cert #410",
+          prRef: "org/strictly#410",
+          owner: { threadKey: lockedCodexOwner.key, label: lockedCodexOwner.title }
+        }]
+      }
+    },
+    getState: () => ({
+      snapshot: { threads: [lockedCodexOwner, liveUnrelated] },
+      questions: [],
+      preferences: defaultPreferences()
+    })
+  };
+  const lockedPreview = await dispatchManagerGoal(supLockedAw, {
+    project: "strictly",
+    goal: "Continue fixing PR #410 TLS cert warning",
+    mode: "preview"
+  });
+  assert.equal(lockedPreview.status, "suggest_new", "writer-locked Codex Active Work owner must not be recalled as suggest_existing");
+  assert.notEqual(lockedPreview.matchedSession?.key, lockedCodexOwner.key);
 });

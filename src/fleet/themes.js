@@ -3,7 +3,7 @@
 // ("Go work on <feature> in <project>").
 
 import { SUPERVISOR_PREFIX, clampText, isThreadKey, parsePaseoThreadKey, redactSecrets, shortHash } from "./contracts.js";
-import { listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
+import { evaluateSessionRoutability, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, matchGoalWithDecisions } from "./decisions-gate.js";
 import { hostApi, isLocalPaseoUrl, withPaseo } from "./sources/paseo.js";
 
@@ -1155,26 +1155,15 @@ export async function dispatchManagerGoal(
     activeWorkBoosts.set(awKey, Math.max(activeWorkBoosts.get(awKey) ?? 0, Math.min(0.32, awSim * 0.55)));
     if (!seenKeys.has(awKey)) {
       const known = supervisor?.lastThreads?.get?.(awKey) ?? supervisor?.knownThreads?.get?.(awKey) ?? null;
-      const isKnownArchived = Boolean(
-        known?.archived
-        || known?.archivedAt
-        || known?.state === "archived"
-        || known?.agentStatus === "archived"
-        || known?.excluded === "archived"
-      );
-      const isKnownBlocked = Boolean(
-        known?.meta?.pendingPermission
-        || known?.meta?.blockedOnOwner
-        || known?.agentStatus === "waiting"
-        || known?.state === "waiting"
-      );
-      if (known && !isKnownArchived && known.wakeable !== false) {
+      const routability = evaluateSessionRoutability(known, supervisor);
+      const isKnownBlocked = routability.blockedOnPermission || routability.state === "waiting";
+      if (known && !routability.archived && routability.wakeable) {
         const recalledSession = {
           key: awKey,
           title: known.title || aw.owner?.label || aw.goal,
           workspace: known.workspace || targetProject.name,
           theme: aw.theme || inferredTheme.name,
-          state: isKnownBlocked ? "waiting" : (known.agentStatus || "idle"),
+          state: isKnownBlocked ? "waiting" : routability.state,
           blockedOnPermission: isKnownBlocked,
           host: known.meta?.host || known.meta?.serverId || "local",
           serverId: known.meta?.serverId || "local",
