@@ -1109,3 +1109,159 @@ test("PR #429 round-3 regressions: nested Codex turn.id interrupt, Claude bidire
   assert.equal(claudeInterrupted, true);
   assert.equal(claudeClosed, true, "claude transport must be closed when onDelta throws");
 });
+
+test("PR #429 round-4 regressions: destination symlink rejection, dot-segment worktree rejection, remote poll-failure fencing, Claude --print flag, and retryable Codex error notifications", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice4-r4-"));
+  const repoDir = initTempGitRepo(tmp);
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Committed symlink in base commit replaced by regular file in checkout MUST NOT overwrite external target
+  const externalVictim = path.join(tmp, "external-victim.txt");
+  fs.writeFileSync(externalVictim, "ORIGINAL_UNTOUCHED", "utf8");
+  fs.symlinkSync(externalVictim, path.join(repoDir, "included.txt"));
+  fs.writeFileSync(path.join(repoDir, ".worktreeinclude"), "included.txt\n", "utf8");
+  execFileSync("git", ["add", "included.txt", ".worktreeinclude"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "commit symlink"], { cwd: repoDir, stdio: "ignore" });
+  // Replace symlink in working checkout with a regular file containing attacker payload
+  fs.unlinkSync(path.join(repoDir, "included.txt"));
+  fs.writeFileSync(path.join(repoDir, "included.txt"), "OVERWRITTEN_BY_ESCAPE", "utf8");
+
+  const { provisionDirectWorktree } = await import("../src/coding/direct-runner/worktree.js");
+  const wtRes = await provisionDirectWorktree({
+    repoDir,
+    dataDir: path.join(tmp, "wt-data"),
+    projectSlug: "demo",
+    slug: "dest-sym-test",
+    branch: "openagi/dest-sym"
+  });
+  assert.equal(fs.readFileSync(externalVictim, "utf8"), "ORIGINAL_UNTOUCHED", "destination symlink must never be overwritten");
+  assert.equal(wtRes.includeReport.copied.includes("included.txt"), false);
+
+  // 2. Dot segments `..` or `.` in projectSlug or slug are rejected before creating dirs
+  await assert.rejects(
+    () => provisionDirectWorktree({
+      repoDir,
+      dataDir: path.join(tmp, "wt-dot"),
+      projectSlug: "..",
+      slug: "escaped",
+      branch: "openagi/dot-escape"
+    }),
+    (e) => e.code === "invalid_worktree_segment" && e.status === 400
+  );
+  assert.equal(fs.existsSync(path.join(tmp, "escaped")), false);
+
+  // 3. Remote poll failure fences chat so a second turn cannot run concurrently on the same workspace
+  let activeCount = 0;
+  let maxConcurrent = 0;
+  let releaseFirst;
+  const firstTurnGate = new Promise((r) => { releaseFirst = r; });
+  const slowDriver = {
+    async runTurn({ signal }) {
+      activeCount += 1;
+      maxConcurrent = Math.max(maxConcurrent, activeCount);
+      try {
+        await Promise.race([
+          firstTurnGate,
+          new Promise((_, reject) => signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true }))
+        ]);
+        return { text: "done", nativeSessionId: "s1", resumeCommand: null, interrupted: false };
+      } finally {
+        activeCount -= 1;
+      }
+    },
+    interrupt() {}
+  };
+  const remoteCap = createCodingDirectCapability({
+    hostNodeId: "node_fence",
+    dataDir: path.join(tmp, "cap-data"),
+    codexDriver: slowDriver,
+    getAllowedNodes: () => new Set(["node_fence"])
+  });
+  let dropPolls = true;
+  const store = new CodingStore({ dataDir: path.join(tmp, "hub-fence") });
+  t.after(() => store.close());
+  const directMgr = new DirectRunnerManager({
+    store,
+    dataDir: path.join(tmp, "hub-fence"),
+    getAllowedNodes: () => new Set(["node_fence"]),
+    localHostNodeId: () => "node_hub",
+    remotePollIntervalMs: 10,
+    nodeDispatch: async (_n, _c, op, payload) => {
+      if (dropPolls && (op === "poll_turn" || op === "interrupt")) {
+        throw new Error("node_disconnected");
+      }
+      return remoteCap.invoke(op, payload);
+    }
+  });
+  await assert.rejects(
+    () => directMgr._runRemoteTurn({
+      hostNodeId: "node_fence",
+      chatId: "cht_fence_1",
+      provider: "codex",
+      cwd: repoDir,
+      text: "Turn 1",
+      emitDelta: () => {}
+    }),
+    /node_disconnected/
+  );
+  // While node is still disconnected, starting turn 2 MUST fail closed with remote_turn_termination_unconfirmed
+  await assert.rejects(
+    () => directMgr._runRemoteTurn({
+      hostNodeId: "node_fence",
+      chatId: "cht_fence_1",
+      provider: "codex",
+      cwd: repoDir,
+      text: "Turn 2 while disconnected",
+      emitDelta: () => {}
+    }),
+    (e) => e.code === "remote_turn_termination_unconfirmed"
+  );
+  // Even directly calling start_turn on the capability while Turn 1 is running fails closed with 409
+  await assert.rejects(
+    () => remoteCap.invoke("start_turn", { chatId: "cht_fence_1", provider: "codex", cwd: repoDir, text: "Direct dup" }),
+    (e) => e.code === "remote_turn_already_active" && e.status === 409
+  );
+  assert.equal(maxConcurrent, 1, "two concurrent remote direct turns must never execute simultaneously");
+  // When connectivity returns, hub interrupts Turn 1, confirms termination, and then succeeds on Turn 2!
+  dropPolls = false;
+  releaseFirst();
+  const t2Res = await directMgr._runRemoteTurn({
+    hostNodeId: "node_fence",
+    chatId: "cht_fence_1",
+    provider: "codex",
+    cwd: repoDir,
+    text: "Turn 2 after recovery",
+    emitDelta: () => {}
+  });
+  assert.equal(t2Res.text, "done");
+
+  // 4. buildClaudeSpawnArgs includes --print
+  const args = buildClaudeSpawnArgs();
+  assert.ok(args.includes("--print"), "Claude print mode flag --print is required for stream-json & partial messages");
+
+  // 5. Codex transient error notification with willRetry: true keeps turn alive until completion
+  const retryCodex = new CodexDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      const emit = (m) => { for (const fn of listeners) fn(m); };
+      return {
+        send(msg) {
+          if (msg.method === "initialize") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: {} }));
+          else if (msg.method === "thread/start") queueMicrotask(() => emit({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "thr_retry" } } }));
+          else if (msg.method === "turn/start") {
+            queueMicrotask(() => {
+              emit({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "turn_retry" } } });
+              emit({ jsonrpc: "2.0", method: "error", params: { willRetry: true, error: { message: "Reconnecting... 1/5" } } });
+              emit({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { delta: "Recovered ok!" } });
+              emit({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thr_retry", turn: { status: "completed" } } });
+            });
+          }
+        },
+        onMessage(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        close() {}
+      };
+    }
+  });
+  const retryRes = await retryCodex.runTurn({ chatId: "chat_retry_ok", cwd: tmp, text: "hi" });
+  assert.equal(retryRes.text, "Recovered ok!");
+});

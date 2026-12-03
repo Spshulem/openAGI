@@ -308,6 +308,9 @@ export class CodexDirectDriver {
       }
 
       if (msg.method === "turn/error" || msg.method === "error") {
+        // Codex app-server sends transient error notifications with willRetry: true
+        // while the server retries internally; keep the turn alive until terminal failure.
+        if (msg.params?.willRetry === true) return;
         const rawErr = msg.params?.error?.message ?? msg.params?.message ?? "codex_turn_failed";
         failAll(new Error(redactCodingText(String(rawErr)).text || "codex_turn_failed"));
       }

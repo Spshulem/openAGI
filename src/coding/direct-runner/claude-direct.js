@@ -15,6 +15,7 @@ import { StreamingSecretRedactor, buildSafeChildEnv } from "./codex-direct.js";
 
 export function buildClaudeSpawnArgs({ sessionId = null, model = null } = {}) {
   const args = [
+    "--print",
     "--output-format", "stream-json",
     "--input-format", "stream-json",
     "--verbose",

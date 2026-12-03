@@ -156,13 +156,23 @@ function copySafeWorktreeIncludes(repoDir, destDir, { allowSecretCopy = false } 
     }
 
     const dst = path.resolve(resolvedDest, normalized);
-    if (!dst.startsWith(`${resolvedDest}${path.sep}`) || hasSymlinkComponent(resolvedDest, path.dirname(normalized))) {
-      warnings.push(`Rejected destination outside worktree: ${normalized}`);
+    if (!dst.startsWith(`${resolvedDest}${path.sep}`) || hasSymlinkComponent(resolvedDest, normalized)) {
+      warnings.push(`Rejected destination outside worktree or symlink in destination: ${normalized}`);
       continue;
     }
 
     if (stat.isFile()) {
       ensureDir(path.dirname(dst));
+      if (hasSymlinkComponent(resolvedDest, normalized)) {
+        warnings.push(`Rejected destination symlink in .worktreeinclude: ${normalized}`);
+        continue;
+      }
+      try {
+        if (fs.lstatSync(dst).isSymbolicLink()) {
+          warnings.push(`Rejected destination symlink file in .worktreeinclude: ${normalized}`);
+          continue;
+        }
+      } catch { /* destination does not exist yet */ }
       const realDstParent = fs.realpathSync(path.dirname(dst));
       if (realDstParent !== realDest && !realDstParent.startsWith(`${realDest}${path.sep}`)) {
         warnings.push(`Rejected escaping destination parent: ${normalized}`);
@@ -189,18 +199,43 @@ function copySafeWorktreeIncludes(repoDir, destDir, { allowSecretCopy = false } 
             skippedSecrets.push(nextRel);
             continue;
           }
-          const nextDst = path.join(resolvedDest, nextRel);
+          const nextDst = path.resolve(resolvedDest, nextRel);
+          if (!nextDst.startsWith(`${resolvedDest}${path.sep}`) || hasSymlinkComponent(resolvedDest, nextRel)) {
+            warnings.push(`Rejected destination symlink in .worktreeinclude: ${nextRel}`);
+            continue;
+          }
+          try {
+            if (fs.lstatSync(nextDst).isSymbolicLink()) {
+              warnings.push(`Rejected destination symlink in .worktreeinclude: ${nextRel}`);
+              continue;
+            }
+          } catch { /* destination does not exist yet */ }
           if (entry.isDirectory()) {
             ensureDir(nextDst);
+            const realNextDir = fs.realpathSync(nextDst);
+            if (realNextDir !== realDest && !realNextDir.startsWith(`${realDest}${path.sep}`)) {
+              warnings.push(`Rejected escaping destination directory: ${nextRel}`);
+              continue;
+            }
             walk(nextSrc, nextRel);
           } else if (entry.isFile()) {
             ensureDir(path.dirname(nextDst));
+            const realNextParent = fs.realpathSync(path.dirname(nextDst));
+            if (realNextParent !== realDest && !realNextParent.startsWith(`${realDest}${path.sep}`)) {
+              warnings.push(`Rejected escaping destination parent: ${nextRel}`);
+              continue;
+            }
             fs.copyFileSync(nextSrc, nextDst);
             copied.push(nextRel);
           }
         }
       };
       ensureDir(dst);
+      const realDstDir = fs.realpathSync(dst);
+      if (realDstDir !== realDest && !realDstDir.startsWith(`${realDest}${path.sep}`)) {
+        warnings.push(`Rejected escaping destination directory: ${normalized}`);
+        continue;
+      }
       walk(src, normalized);
     }
   }
@@ -244,11 +279,33 @@ export async function provisionDirectWorktree({
     );
   }
 
-  const worktreeSlug = safeFilename(slug || `${cleanBranch.replace(/[\\/]+/g, "-")}-${Date.now().toString(36)}`);
-  const projectFolder = safeFilename(projectSlug || path.basename(resolvedRepo));
-  const rootDir = path.join(path.resolve(dataDir), "worktrees", projectFolder);
-  ensureDir(rootDir);
+  const validateSegment = (raw, label) => {
+    const cleaned = safeFilename(String(raw ?? "").trim());
+    if (!cleaned || /^\.+$/.test(cleaned) || cleaned.includes("/") || cleaned.includes("\\")) {
+      throw new DirectWorktreeError(
+        "invalid_worktree_segment",
+        400,
+        `Invalid ${label} for isolated direct worktree: "${raw}"`
+      );
+    }
+    return cleaned;
+  };
+  const worktreeSlug = validateSegment(slug || `${cleanBranch.replace(/[\\/]+/g, "-")}-${Date.now().toString(36)}`, "slug");
+  const projectFolder = validateSegment(projectSlug || path.basename(resolvedRepo), "projectSlug");
+  const managedWorktreesRoot = path.resolve(dataDir, "worktrees");
+  const rootDir = path.resolve(managedWorktreesRoot, projectFolder);
   const worktreePath = path.resolve(rootDir, worktreeSlug);
+  if (
+    !rootDir.startsWith(`${managedWorktreesRoot}${path.sep}`)
+    || !worktreePath.startsWith(`${rootDir}${path.sep}`)
+  ) {
+    throw new DirectWorktreeError(
+      "worktree_path_escape",
+      400,
+      `Worktree destination escapes managed root: ${worktreePath}`
+    );
+  }
+  ensureDir(rootDir);
 
   // Never collide with any registered git worktree or external peer path.
   const peerSet = new Set([

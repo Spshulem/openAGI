@@ -65,6 +65,7 @@ export class DirectRunnerManager {
     this.remotePollIntervalMs = Math.max(5, Number(remotePollIntervalMs) || 25);
     this.onEvent = onEvent;
     this.activeTurns = new Map();
+    this.unconfirmedRemoteTurns = new Map();
   }
 
   allowedNodes() {
@@ -126,6 +127,51 @@ export class DirectRunnerManager {
     });
   }
 
+  async _confirmRemoteTermination(chatId) {
+    const stuck = this.unconfirmedRemoteTurns.get(chatId);
+    if (!stuck) return;
+    try {
+      await this.nodeDispatch(stuck.hostNodeId, CODING_DIRECT_CAPABILITY_ID, "interrupt", {
+        turnId: stuck.turnId,
+        chatId
+      });
+    } catch (err) {
+      throw new DirectRunnerError(
+        "remote_turn_termination_unconfirmed",
+        409,
+        `Cannot confirm prior remote turn ${stuck.turnId} on ${stuck.hostNodeId} has stopped: ${err?.message ?? err}`
+      );
+    }
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      try {
+        const status = await this.nodeDispatch(stuck.hostNodeId, CODING_DIRECT_CAPABILITY_ID, "poll_turn", {
+          turnId: stuck.turnId,
+          deltaCursor: 0
+        });
+        if (status?.status && status.status !== "running") {
+          this.unconfirmedRemoteTurns.delete(chatId);
+          return;
+        }
+      } catch (err) {
+        if (err?.code === "turn_not_found" || err?.status === 404 || /Unknown direct turnId/i.test(String(err?.message ?? ""))) {
+          this.unconfirmedRemoteTurns.delete(chatId);
+          return;
+        }
+        throw new DirectRunnerError(
+          "remote_turn_termination_unconfirmed",
+          409,
+          `Cannot confirm prior remote turn ${stuck.turnId} on ${stuck.hostNodeId} has stopped: ${err?.message ?? err}`
+        );
+      }
+      await new Promise((r) => setTimeout(r, this.remotePollIntervalMs));
+    }
+    throw new DirectRunnerError(
+      "remote_turn_termination_unconfirmed",
+      409,
+      `Prior remote turn ${stuck.turnId} on ${stuck.hostNodeId} is still running; refusing concurrent turn.`
+    );
+  }
+
   async _runRemoteTurn({
     hostNodeId,
     chatId,
@@ -138,6 +184,7 @@ export class DirectRunnerManager {
     signal,
     emitDelta
   }) {
+    await this._confirmRemoteTermination(chatId);
     const turnId = createCanonicalId("dturn");
     await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "start_turn", {
       turnId,
@@ -163,6 +210,7 @@ export class DirectRunnerManager {
     const raisedApprovals = new Set();
     let deltaCursor = 0;
     let accumulatedText = "";
+    let confirmedTerminal = false;
     try {
       while (true) {
         const poll = await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "poll_turn", {
@@ -213,13 +261,25 @@ export class DirectRunnerManager {
         }
 
         if (poll?.status === "completed") {
+          confirmedTerminal = true;
           return poll.result ?? { text: accumulatedText, nativeSessionId, resumeCommand: null, interrupted: false };
         }
         if (poll?.status === "failed") {
+          confirmedTerminal = true;
           throw new Error(poll?.error || "remote_direct_turn_failed");
         }
         await new Promise((r) => setTimeout(r, this.remotePollIntervalMs));
       }
+    } catch (err) {
+      if (!confirmedTerminal) {
+        this.unconfirmedRemoteTurns.set(chatId, { hostNodeId, turnId });
+        try {
+          await this._confirmRemoteTermination(chatId);
+        } catch {
+          // Keep fence in place until remote node confirms termination on reconnect.
+        }
+      }
+      throw err;
     } finally {
       if (signal) signal.removeEventListener("abort", onAbort);
     }
@@ -482,6 +542,7 @@ export function createCodingDirectCapability({
   const codex = codexDriver ?? new CodexDirectDriver();
   const claude = claudeDriver ?? new ClaudeDirectDriver();
   const remoteTurns = new Map();
+  const activeTurnsByChat = new Map();
 
   const isAllowed = () => {
     const raw = typeof getAllowedNodes === "function" ? getAllowedNodes() : getAllowedNodes;
@@ -526,6 +587,14 @@ export function createCodingDirectCapability({
         });
       }
       if (operation === "start_turn") {
+        const existingForChat = payload.chatId ? activeTurnsByChat.get(payload.chatId) : null;
+        if (existingForChat && existingForChat.status === "running") {
+          throw new DirectRunnerError(
+            "remote_turn_already_active",
+            409,
+            `Remote direct turn ${existingForChat.turnId} is still active for chat ${payload.chatId}; confirm termination before starting another.`
+          );
+        }
         const turnId = String(payload.turnId || createCanonicalId("dturn"));
         const driver = String(payload.provider ?? "codex").toLowerCase() === "claude" ? claude : codex;
         const controller = new AbortController();
@@ -540,6 +609,7 @@ export function createCodingDirectCapability({
           error: null
         };
         remoteTurns.set(turnId, state);
+        if (payload.chatId) activeTurnsByChat.set(payload.chatId, state);
 
         driver.runTurn({
           chatId: payload.chatId,
@@ -570,9 +640,15 @@ export function createCodingDirectCapability({
         }).then((res) => {
           state.status = "completed";
           state.result = res;
+          if (payload.chatId && activeTurnsByChat.get(payload.chatId) === state) {
+            activeTurnsByChat.delete(payload.chatId);
+          }
         }).catch((err) => {
           state.status = "failed";
           state.error = String(err?.message ?? err ?? "direct_turn_failed");
+          if (payload.chatId && activeTurnsByChat.get(payload.chatId) === state) {
+            activeTurnsByChat.delete(payload.chatId);
+          }
         });
 
         return { turnId, status: "running" };
