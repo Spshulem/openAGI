@@ -45,9 +45,10 @@ export function readLiveClaudePeers(claudeHome, skippedSecretFiles = [], isPidAl
 }
 
 function extractBlocks(content, { includeThinking = false } = {}) {
-  if (typeof content === "string") return { text: content.trim(), toolCalls: [], strippedCount: 0 };
-  if (!Array.isArray(content)) return { text: "", toolCalls: [], strippedCount: 0 };
+  if (typeof content === "string") return { text: content.trim(), thinkingText: "", toolCalls: [], strippedCount: 0 };
+  if (!Array.isArray(content)) return { text: "", thinkingText: "", toolCalls: [], strippedCount: 0 };
   const textParts = [];
+  const thinkingParts = [];
   const toolCalls = [];
   let strippedCount = 0;
   for (const block of content) {
@@ -55,7 +56,7 @@ function extractBlocks(content, { includeThinking = false } = {}) {
     if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
       textParts.push(block.text.trim());
     } else if (includeThinking && block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim()) {
-      textParts.push(`[thinking] ${block.thinking.trim()}`);
+      thinkingParts.push(`[thinking] ${block.thinking.trim()}`);
     } else if (block.type === "tool_use") {
       let safeInput = block.input ?? {};
       if (typeof safeInput === "string") {
@@ -99,7 +100,7 @@ function extractBlocks(content, { includeThinking = false } = {}) {
       }
     }
   }
-  return { text: textParts.join("\n").trim(), toolCalls, strippedCount };
+  return { text: textParts.join("\n").trim(), thinkingText: thinkingParts.join("\n").trim(), toolCalls, strippedCount };
 }
 
 export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, expectedInode = null, sessionId, includeThinking = false } = {}) {
@@ -167,8 +168,24 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, expe
     const message = obj.message ?? obj;
     if (message?.model && !meta.model) meta.model = String(message.model);
 
-    const { text, toolCalls, strippedCount } = extractBlocks(message?.content ?? message?.text ?? "", { includeThinking });
+    const { text, thinkingText, toolCalls, strippedCount } = extractBlocks(message?.content ?? message?.text ?? "", { includeThinking });
     redactedTokens += strippedCount;
+    if (!text && !thinkingText && toolCalls.length === 0) continue;
+
+    const baseKey = `claude:${sessionId}:${obj.uuid ?? `${curOffset}:${lineHash}`}`;
+    if (thinkingText) {
+      const thinkingRed = redactCodingText(thinkingText);
+      redactedTokens += thinkingRed.redactedCount;
+      events.push({
+        type: "thinking",
+        role: obj.type,
+        text: thinkingRed.text,
+        executedBy: "linked:claude-cli",
+        sourceEventKey: `${baseKey}:thinking`,
+        ts
+      });
+    }
+
     if (!text && toolCalls.length === 0) continue;
 
     for (const m of text.matchAll(PR_URL_RE)) {
@@ -200,7 +217,7 @@ export function parseClaudeTranscriptChunk(filePath, { startByteOffset = 0, expe
       text: red.text || (cleanTools.length ? `Tool: ${cleanTools.map((t) => t.name).join(", ")}` : ""),
       ...(cleanTools.length ? { toolCalls: cleanTools } : {}),
       executedBy: "linked:claude-cli",
-      sourceEventKey: `claude:${sessionId}:${obj.uuid ?? `${curOffset}:${lineHash}`}`,
+      sourceEventKey: baseKey,
       ts
     });
   }

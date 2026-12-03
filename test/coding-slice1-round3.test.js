@@ -1174,3 +1174,130 @@ test("PR #426 round-12 regressions: fail-closed depth limit in redaction, O(1) d
   const missingCwdCheck = await remCap.invoke("check_writer_locks", { cwd: path.join(tmp, "does-not-exist") });
   assert.equal(missingCwdCheck.cwdExists, false);
 });
+
+test("PR #426 round-13 regressions: Claude thinking backfill on option flip, failed import persists terminal status, and malformed JSONL fallback index self-recovers", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r13-"));
+  const dataDir = path.join(tmp, "hub");
+  const store = new CodingStore({ dataDir });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Local & remote Claude thinking backfill when re-importing with includeThinking: true after default false
+  const claudeHome = path.join(tmp, "claude-think");
+  const workDir = path.join(tmp, "work-think");
+  fs.mkdirSync(path.join(claudeHome, "projects", "p-think"), { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  const sid = "claude-think-r13";
+  fs.writeFileSync(
+    path.join(claudeHome, "projects", "p-think", `${sid}.jsonl`),
+    JSON.stringify({
+      type: "assistant",
+      uuid: "a-think-1",
+      cwd: workDir,
+      timestamp: "2026-12-03T18:00:00.000Z",
+      message: {
+        content: [
+          { type: "thinking", thinking: "deep reasoning token zzz913" },
+          { type: "text", text: "Final visible response" }
+        ]
+      }
+    }) + "\n",
+    "utf8"
+  );
+
+  // First import: includeThinking: false
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], selection: { includeThinking: false }, roots: { claudeHome }, claudeBinaryAvailable: true });
+  const localChatId = store.resolveProvenance("claude", "local", sid);
+  assert.equal(store.readAllEvents(localChatId).length, 1);
+  assert.ok(!store.readAllEvents(localChatId).some((e) => e.text.includes("zzz913")));
+
+  // Second import: includeThinking: true -> backfills thinking block without duplicating visible message!
+  const backfillJob = await runImport({ store, hostNodeId: "local", sources: ["claude"], selection: { includeThinking: true }, roots: { claudeHome }, claudeBinaryAvailable: true });
+  assert.equal(backfillJob.counts.eventsAppended, 1);
+  assert.ok(store.readAllEvents(localChatId).some((e) => e.text.includes("[thinking] deep reasoning token zzz913")));
+  // Third import with includeThinking: true -> 0 duplicates
+  const repeatJob = await runImport({ store, hostNodeId: "local", sources: ["claude"], selection: { includeThinking: true }, roots: { claudeHome }, claudeBinaryAvailable: true });
+  assert.equal(repeatJob.counts.eventsAppended, 0);
+
+  // Remote equivalent
+  const remCap = createCodingImportCapability({ hostNodeId: "node_think_13", roots: { claudeHome }, claudeBinaryAvailable: true });
+  await pullRemoteImport({
+    store,
+    hostNodeId: "node_think_13",
+    sources: ["claude"],
+    selection: { includeThinking: false },
+    dispatch: async (_n, _c, op, payload) => remCap.invoke(op, payload)
+  });
+  const remChatId = store.resolveProvenance("claude", "node_think_13", sid);
+  assert.ok(!store.readAllEvents(remChatId).some((e) => e.text.includes("zzz913")));
+  await pullRemoteImport({
+    store,
+    hostNodeId: "node_think_13",
+    sources: ["claude"],
+    selection: { includeThinking: true },
+    dispatch: async (_n, _c, op, payload) => remCap.invoke(op, payload)
+  });
+  assert.ok(store.readAllEvents(remChatId).some((e) => e.text.includes("[thinking] deep reasoning token zzz913")));
+
+  // 2. Failed local & remote imports persist status: "failed" instead of leaving job stuck in "running"
+  const paseoHome = path.join(tmp, "paseo-fail");
+  fs.mkdirSync(path.join(paseoHome, "agents"), { recursive: true });
+  fs.writeFileSync(path.join(paseoHome, "agents", "ag_fail.json"), JSON.stringify({
+    id: "ag_fail", title: "Failing Agent", cwd: workDir, provider: "codex", status: "running"
+  }), "utf8");
+  await assert.rejects(
+    () => runImport({
+      store,
+      hostNodeId: "local",
+      sources: ["paseo"],
+      roots: { paseoHome },
+      jobId: "imp_local_fail_13",
+      timelineFetcher: async () => { throw new Error("RPC disconnected"); }
+    }),
+    /RPC disconnected/
+  );
+  const failedLocalJob = store.listImportJobs().find((j) => j.jobId === "imp_local_fail_13");
+  assert.equal(failedLocalJob.status, "failed", "failed local import must persist terminal status: failed");
+  assert.match(failedLocalJob.error ?? "", /RPC disconnected/);
+
+  await assert.rejects(
+    () => pullRemoteImport({
+      store,
+      hostNodeId: "node_fail_13",
+      sources: ["claude"],
+      jobId: "imp_rem_fail_13",
+      dispatch: async () => { throw new Error("node_offline_mid_pull"); }
+    }),
+    /node_offline_mid_pull/
+  );
+  const failedRemJob = store.listImportJobs().find((j) => j.jobId === "imp_rem_fail_13");
+  assert.equal(failedRemJob.status, "failed", "failed remote import must persist terminal status: failed");
+
+  // 3. Fallback JSONL search index recovers malformed truncated record without disabling search
+  const fbDir = path.join(tmp, "fallback-corrupt");
+  const fbStore = new CodingStore({ dataDir: fbDir });
+  await fbStore.ready;
+  t.after(() => fbStore.close());
+  fbStore.fallback = true;
+  if (fbStore.db) { try { fbStore.db.close(); } catch {} fbStore.db = null; }
+  const fp = fbStore.upsertProject({ name: "Fallback", rootPath: workDir, hostNodeId: "local" });
+  const fc = fbStore.createChat({ projectId: fp.projectId, title: "Fallback Chat" });
+  await fbStore.appendEvent(fc.chatId, { role: "user", text: "First valid fallback alpha913", sourceEventKey: "fb:1" });
+  await fbStore.appendEvent(fc.chatId, { role: "assistant", text: "Second valid fallback beta913", sourceEventKey: "fb:2" });
+  // Corrupt the second line of coding-fts.jsonl by truncating it mid-JSON!
+  const lines = fs.readFileSync(fbStore.fallbackIndexPath, "utf8").split("\n").filter(Boolean);
+  assert.equal(lines.length, 2);
+  fs.writeFileSync(fbStore.fallbackIndexPath, `${lines[0]}\n${lines[1].slice(0, 25)}`, "utf8");
+  // Even BEFORE reconciliation, search must still return the valid first record (not [])!
+  const beforeRec = await fbStore.search("alpha913");
+  assert.equal(beforeRec.length, 1, "malformed line in fallback index must not disable search for valid lines");
+  // Reconciliation must repair the truncated tail and restore the missing second record!
+  fbStore._reconcileMissingFallbackIndexRowsSync();
+  const afterRecAlpha = await fbStore.search("alpha913");
+  const afterRecBeta = await fbStore.search("beta913");
+  assert.equal(afterRecAlpha.length, 1);
+  assert.equal(afterRecBeta.length, 1, "reconciled fallback index must restore truncated record cleanly");
+});

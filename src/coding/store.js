@@ -412,13 +412,27 @@ export class CodingStore {
   _reconcileMissingFallbackIndexRowsSync(onlyChatId = null) {
     const indexedIds = new Set();
     if (fs.existsSync(this.fallbackIndexPath)) {
+      const validLines = [];
+      let hadMalformed = false;
       try {
-        for (const line of fs.readFileSync(this.fallbackIndexPath, "utf8").split("\n")) {
+        const raw = fs.readFileSync(this.fallbackIndexPath, "utf8");
+        for (const line of raw.split("\n")) {
           if (!line.trim()) continue;
           try {
             const row = JSON.parse(line);
-            if (row?.eventId) indexedIds.add(row.eventId);
-          } catch { /* ignore malformed */ }
+            if (row && typeof row === "object" && row.eventId) {
+              indexedIds.add(row.eventId);
+              validLines.push(line);
+            } else {
+              hadMalformed = true;
+            }
+          } catch {
+            hadMalformed = true;
+          }
+        }
+        if (hadMalformed || (raw.length > 0 && !raw.endsWith("\n"))) {
+          const repaired = validLines.length > 0 ? `${validLines.join("\n")}\n` : "";
+          fs.writeFileSync(this.fallbackIndexPath, repaired, { mode: 0o600 });
         }
       } catch { /* ignore */ }
     }
@@ -1219,9 +1233,18 @@ export class CodingStore {
     const cap = Math.max(1, Math.min(100, Number(limit) || 25));
 
     if (this.fallback || !this.db) {
-      let rows = [];
+      const rows = [];
       try {
-        rows = fs.readFileSync(this.fallbackIndexPath, "utf8").split("\n").filter(Boolean).map(JSON.parse);
+        const raw = fs.readFileSync(this.fallbackIndexPath, "utf8");
+        for (const line of raw.split("\n")) {
+          if (!line.trim()) continue;
+          try {
+            const parsed = JSON.parse(line);
+            if (parsed && typeof parsed === "object") rows.push(parsed);
+          } catch {
+            // Isolate malformed lines so one interrupted append cannot disable search.
+          }
+        }
       } catch {
         return [];
       }

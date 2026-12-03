@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { redactCodingText } from "../redact.js";
 import { createCanonicalId, normalizeProjectSlug, provenanceKey } from "../store.js";
 import { scanPaseoSource } from "./paseo.js";
 import { classifyCodexExecutability, codexSessionExistsSync, discoverCodexWriterLocksSync, isBinaryOnPath, parseCodexRolloutChunk, scanCodexSource } from "./codex.js";
@@ -409,7 +410,20 @@ export async function runImport({
     totalCount: 0
   });
 
-  const scanned = await scanSelectedSources({
+  const heuristicIndex = new Map();
+  let newChats = 0;
+  let updatedChats = 0;
+  let dedupedAliases = 0;
+  let eventsAppended = 0;
+  let eventsDeduped = 0;
+  let artifactsWritten = 0;
+  let redactedTokens = 0;
+  const touchedChatIds = new Set();
+  const includeThinking = selection.includeThinking === true;
+  let scanned = null;
+
+  try {
+  scanned = await scanSelectedSources({
     hostNodeId,
     sources,
     selection,
@@ -423,15 +437,7 @@ export async function runImport({
   });
 
   job.totalCount = scanned.candidates.length;
-  const heuristicIndex = new Map();
-  let newChats = 0;
-  let updatedChats = 0;
-  let dedupedAliases = 0;
-  let eventsAppended = 0;
-  let eventsDeduped = 0;
-  let artifactsWritten = 0;
-  let redactedTokens = scanned.privacy.redactedTokens;
-  const touchedChatIds = new Set();
+  redactedTokens = scanned.privacy.redactedTokens;
 
   for (const c of scanned.candidates) {
     const primaryKey = provenanceKey(c.sourceKind, c.hostNodeId, c.externalId);
@@ -619,10 +625,12 @@ export async function runImport({
 
     touchedChatIds.add(chat.chatId);
 
-    // Resumable incremental event load via watermark (validate inode so replaced files restart from 0).
+    // Resumable incremental event load via watermark (validate inode so replaced files restart from 0,
+    // and rewind Claude watermarks when includeThinking is newly enabled so excluded thinking blocks backfill).
     const wmKey = primaryKey;
     const prevWm = store.getWatermark(wmKey);
-    const startByteOffset = prevWm?.byteOffset ?? 0;
+    const needsThinkingBackfill = c.sourceKind === "claude" && includeThinking && prevWm?.includeThinking !== true;
+    const startByteOffset = needsThinkingBackfill ? 0 : (prevWm?.byteOffset ?? 0);
     const expectedInode = prevWm?.inode ?? null;
 
     const loaded = await c.loadEvents({ startByteOffset, expectedInode });
@@ -650,7 +658,8 @@ export async function runImport({
         externalId: c.externalId,
         filePath: c.sourcePath ?? null,
         inode: loaded.inode ?? 0,
-        byteOffset: loaded.nextByteOffset
+        byteOffset: loaded.nextByteOffset,
+        ...(c.sourceKind === "claude" ? { includeThinking: Boolean(prevWm?.includeThinking || includeThinking) } : {})
       });
     }
 
@@ -676,6 +685,24 @@ export async function runImport({
   });
 
   return finishedJob;
+  } catch (err) {
+    store.saveImportJob({
+      ...job,
+      status: "failed",
+      error: redactCodingText(String(err?.message ?? err ?? "import_failed")).text,
+      counts: {
+        newChats,
+        updatedChats,
+        dedupedAliases,
+        eventsAppended,
+        eventsDeduped,
+        artifactsWritten
+      },
+      ...(scanned?.privacy ? { privacy: { ...scanned.privacy, redactedTokens } } : {}),
+      chatIds: [...touchedChatIds]
+    });
+    throw err;
+  }
 }
 
 export function verifyChatResumable({

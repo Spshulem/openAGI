@@ -561,13 +561,15 @@ export async function pullRemoteImport({
   // Gather compact watermarks scoped to the requested sources so outbound node
   // commands stay strictly beneath the 256 KiB NodeControlBroker transport cap.
   const activeSourceSet = new Set(Array.isArray(sources) && sources.length ? sources : ["paseo", "codex", "claude"]);
+  const includeThinking = selection?.includeThinking === true;
   const filteredWatermarks = {};
   for (const [k, wm] of store.watermarks.entries()) {
     if (wm?.hostNodeId !== hostNodeId) continue;
     const wmSource = wm?.sourceKind ?? String(k).split("|")[0];
     if (!activeSourceSet.has(wmSource)) continue;
+    const needsThinkingBackfill = wmSource === "claude" && includeThinking && wm?.includeThinking !== true;
     filteredWatermarks[k] = {
-      byteOffset: Number(wm.byteOffset ?? 0) || 0,
+      byteOffset: needsThinkingBackfill ? 0 : (Number(wm.byteOffset ?? 0) || 0),
       inode: Number(wm.inode ?? 0) || 0
     };
   }
@@ -620,6 +622,7 @@ export async function pullRemoteImport({
     chunksPulled: 0
   });
 
+  try {
   while (chunksPulled < abortAfterChunks) {
     const chunk = await dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "pull_chunk", {
       jobId: activeJobId,
@@ -838,7 +841,11 @@ export async function pullRemoteImport({
         }
       }
       if (item.watermark?.key) {
-        store.saveWatermark(item.watermark.key, item.watermark);
+        const prevWm = store.getWatermark(item.watermark.key);
+        store.saveWatermark(item.watermark.key, {
+          ...item.watermark,
+          ...(m.sourceKind === "claude" ? { includeThinking: Boolean(prevWm?.includeThinking || includeThinking) } : {})
+        });
       }
     }
 
@@ -869,4 +876,19 @@ export async function pullRemoteImport({
     counts: { newChats, dedupedAliases, eventsAppended, eventsDeduped },
     privacy: lastPrivacy
   });
+  } catch (err) {
+    store.saveImportJob({
+      jobId: activeJobId,
+      hostNodeId,
+      sources,
+      selection,
+      status: "failed",
+      error: redactCodingText(String(err?.message ?? err ?? "remote_import_failed")).text,
+      resumeCursor: cursor,
+      chunksPulled,
+      counts: { newChats, dedupedAliases, eventsAppended, eventsDeduped },
+      privacy: lastPrivacy
+    });
+    throw err;
+  }
 }
