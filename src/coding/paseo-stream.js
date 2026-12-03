@@ -4,6 +4,7 @@
 // CodingApprovalStore, and SSE event bus without one-shot reconnect thrash.
 
 import { nowIso } from "../utils.js";
+import { FailoverError } from "./failover.js";
 import { StreamingSecretRedactor, redactCodingText } from "./redact.js";
 import { WriteRouteRefusedError } from "./write-router.js";
 
@@ -151,9 +152,29 @@ export class PaseoStreamBridge {
         filePath: perm.filePath ?? perm.input?.file_path ? redactCodingText(perm.filePath ?? perm.input?.file_path).text : null,
         options: Array.isArray(perm.actions) ? perm.actions.map((a) => a.label) : ["Approve", "Deny"],
         onResolve: async ({ decision, answer }) => {
-          if (typeof this.client?.agents?.respondPermission === "function") {
-            await this.client.agents.respondPermission(agentId, perm.id, { decision, answer });
+          const response = { decision, answer };
+          const api = this.client?.agents ?? this.client;
+          if (!this.client || !this.connected) {
+            throw new Error("Paseo stream client is not connected; cannot deliver permission response.");
           }
+          if (typeof api?.respondToPermissionAndWait === "function") {
+            await api.respondToPermissionAndWait(agentId, perm.id, response, 10_000);
+            return;
+          }
+          if (typeof api?.respondToPermission === "function") {
+            await api.respondToPermission(agentId, perm.id, response);
+            return;
+          }
+          if (typeof api?.respondPermission === "function") {
+            await api.respondPermission(agentId, perm.id, response);
+            return;
+          }
+          const agentRef = typeof this.client?.agent === "function" ? this.client.agent(agentId) : null;
+          if (typeof agentRef?.respondToPermission === "function") {
+            await agentRef.respondToPermission({ requestId: perm.id, response });
+            return;
+          }
+          throw new Error("Paseo client does not support respondToPermission RPC.");
         }
       });
       return { handled: "permission", chatId, approvalId: card.approvalId };
@@ -195,14 +216,36 @@ export class PaseoStreamBridge {
   createFailoverCallbacks() {
     return {
       parkOldWriter: async ({ chat, oldBinding }) => {
-        if (!this.canHandleChat({ ...chat, executionBinding: oldBinding })) return;
+        if (!oldBinding?.runner) return;
+        if (oldBinding.runner !== "paseo") {
+          throw new FailoverError(
+            "failover_park_unsupported",
+            409,
+            `Cannot safely park predecessor runner '${oldBinding.runner}' through Paseo bridge; stop the active session before failing over.`
+          );
+        }
+        if (!this.canHandleChat({ ...chat, executionBinding: oldBinding })) {
+          throw new FailoverError(
+            "failover_park_host_mismatch",
+            501,
+            `Paseo bridge for '${this.hostNodeId}' cannot park predecessor on host '${oldBinding.hostNodeId ?? chat?.hostNodeId ?? "unknown"}'.`
+          );
+        }
         if (!this.connected && this.defaultUrl) {
           await this.connect({ url: this.defaultUrl, password: this.defaultPassword });
         }
-        if (oldBinding?.runner === "paseo" && this.connected && typeof this.client?.agents?.interrupt === "function") {
-          const agentId = this._extractAgentId({ ...chat, executionBinding: oldBinding });
-          if (agentId) await this.client.agents.interrupt(agentId);
+        if (!this.connected || typeof this.client?.agents?.interrupt !== "function") {
+          throw new FailoverError(
+            "failover_park_unavailable",
+            503,
+            "Paseo interrupt RPC is unavailable; original session was left unchanged."
+          );
         }
+        const agentId = this._extractAgentId({ ...chat, executionBinding: oldBinding });
+        if (!agentId) {
+          throw new FailoverError("failover_park_invalid_ref", 409, "Predecessor Paseo binding lacks an agent ID.");
+        }
+        await this.client.agents.interrupt(agentId);
       },
       createSuccessor: async ({ chat, targetRunner, targetProvider, targetModel, brief }) => {
         if (targetRunner !== "paseo") return null;

@@ -93,31 +93,58 @@ export async function readWorktreeDiff({ cwd, maxBytes = MAX_DIFF_BYTES } = {}) 
     return { ok: false, error: "not_a_git_repo", branch: null, files: [], fileCount: 0, diff: "", truncated: false };
   }
 
-  const statusOut = await gitReadOnly(cwd, ["status", "--porcelain=v1"]);
-  const numstatOut = await gitReadOnly(cwd, ["diff", "--numstat", "HEAD"]).catch(async () =>
-    gitReadOnly(cwd, ["diff", "--numstat"]).catch(() => "")
+  const statusOut = await gitReadOnly(cwd, ["status", "--porcelain=v1", "-z"]);
+  const numstatOut = await gitReadOnly(cwd, ["diff", "--numstat", "-z", "HEAD"]).catch(async () =>
+    gitReadOnly(cwd, ["diff", "--numstat", "-z"]).catch(() => "")
   );
 
+  // Parse NUL-delimited `git diff --numstat -z`:
+  // Normal: `<added>\t<deleted>\t<path>\0`
+  // Rename/copy: `<added>\t<deleted>\t\0<oldPath>\0<newPath>\0`
   const statsByPath = new Map();
-  for (const line of numstatOut.split("\n")) {
-    if (!line.trim()) continue;
-    const parts = line.split("\t");
+  const numTokens = numstatOut.split("\0");
+  for (let i = 0; i < numTokens.length; i += 1) {
+    const token = numTokens[i];
+    if (!token) continue;
+    const parts = token.split("\t");
     if (parts.length < 3) continue;
     const binary = parts[0] === "-" && parts[1] === "-";
-    statsByPath.set(parts[2], {
+    const stat = {
       additions: binary ? 0 : (Number(parts[0]) || 0),
       deletions: binary ? 0 : (Number(parts[1]) || 0),
       binary
-    });
+    };
+    let destPath = parts.slice(2).join("\t");
+    if (destPath === "" && i + 2 < numTokens.length) {
+      // Rename/copy entry: skip oldPath (i+1) and key by destination path (i+2).
+      destPath = numTokens[i + 2];
+      i += 2;
+    }
+    if (destPath) statsByPath.set(destPath, stat);
   }
 
+  // Parse NUL-delimited `git status --porcelain=v1 -z`:
+  // Normal: `XY <path>\0`
+  // Rename/copy (X or Y is R/C): `XY <newPath>\0<oldPath>\0`
   const files = [];
-  for (const line of statusOut.split("\n")) {
-    if (!line.trim() || line.length < 4) continue;
-    const code = line.slice(0, 2);
-    const filePath = line.slice(3).trim();
+  const statusTokens = statusOut.split("\0");
+  for (let i = 0; i < statusTokens.length; i += 1) {
+    const entry = statusTokens[i];
+    if (!entry || entry.length < 4) continue;
+    const code = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    let oldPath = null;
+    if (code.includes("R") || code.includes("C")) {
+      oldPath = statusTokens[i + 1] ?? null;
+      i += 1;
+    }
     const stat = statsByPath.get(filePath) ?? { additions: 0, deletions: 0, binary: false };
-    files.push({ path: filePath, status: code.trim() || "M", ...stat });
+    files.push({
+      path: filePath,
+      ...(oldPath ? { oldPath } : {}),
+      status: code.trim() || "M",
+      ...stat
+    });
   }
 
   const limit = Math.max(4096, Math.min(MAX_DIFF_BYTES, Number(maxBytes) || MAX_DIFF_BYTES));

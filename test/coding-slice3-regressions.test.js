@@ -456,3 +456,201 @@ test("PR #428 round-2 regressions: restoreOnBoot expired editing -> queued, send
   assert.equal(proactiveConnected, true, "expected PaseoStreamBridge to connect proactively on listen()");
   assert.equal(typeof streamCb, "function", "expected onStream subscription active before any write");
 });
+
+test("PR #428 round-3 regressions: failover park fail-closed for non-paseo, approval RPC failure keeps card pending, sendNow returns updated revision, unique failover lease IDs, and NUL-delimited rename diff stats", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r3-"));
+  const dataDir = path.join(tmp, "data");
+  const store = new CodingStore({ dataDir });
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-r3"), defaultTtlMs: 2000 });
+  const aprStore = new CodingApprovalStore({ dir: path.join(tmp, "apr-r3") });
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "s3r3", repoSlug: "acme/s3r3", hostNodeId: "local" });
+  const nativeCodexChat = store.createChat({
+    projectId: proj.projectId,
+    title: "Native Codex Chat",
+    provider: "codex",
+    executionState: "verified_resumable",
+    executionBinding: { mode: "verified_resumable", runner: "codex", hostNodeId: "local", externalRef: "codex_123" }
+  });
+  const paseoChat = store.createChat({
+    projectId: proj.projectId,
+    title: "Live Paseo Chat",
+    provider: "codex",
+    executionState: "linked_live",
+    executionBinding: { mode: "linked_live", runner: "paseo", hostNodeId: "local", externalRef: "local.ag_p3" }
+  });
+  store.linkProvenance(paseoChat.chatId, { sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_p3", role: "primary_writer" });
+
+  // 1. parkOldWriter refuses unsupported native Codex/Claude runner fail-closed
+  let successorCalled = false;
+  const bridge1 = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        interrupt: async () => {},
+        create: async () => { successorCalled = true; return { id: "ag_should_not_create" }; }
+      }
+    })
+  });
+  await bridge1.connect();
+  t.after(() => bridge1.close());
+  await assert.rejects(
+    () => failoverCodingChat({
+      store,
+      leaseManager: leases,
+      chatId: nativeCodexChat.chatId,
+      targetRunner: "paseo",
+      targetProvider: "claude",
+      ...bridge1.createFailoverCallbacks()
+    }),
+    (e) => e.code === "failover_park_unsupported" && e.status === 409
+  );
+  assert.equal(successorCalled, false, "must never provision successor when predecessor cannot be parked");
+
+  // 2. Approval resolution throws & leaves card pending when provider lacks permission RPC,
+  //    and succeeds via respondToPermissionAndWait when supported
+  const noRpcBridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    clientFactory: () => ({ connect: async () => {}, close: async () => {}, agents: {} })
+  });
+  await noRpcBridge.connect();
+  t.after(() => noRpcBridge.close());
+  await noRpcBridge.handleStreamFrame({
+    type: "permission_request",
+    agentId: "ag_p3",
+    permission: { id: "perm_no_rpc", title: "Needs RPC" }
+  });
+  await assert.rejects(
+    () => aprStore.resolve("apr_paseo_perm_no_rpc", { decision: "approve", decidedBy: "mac" }),
+    /respondToPermission/i
+  );
+  assert.equal(aprStore.get("apr_paseo_perm_no_rpc").status, "pending");
+
+  let waitRpcCalled = null;
+  const waitRpcBridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        respondToPermissionAndWait: async (agentId, reqId, resp) => {
+          waitRpcCalled = { agentId, reqId, resp };
+        }
+      }
+    })
+  });
+  await waitRpcBridge.connect();
+  t.after(() => waitRpcBridge.close());
+  await waitRpcBridge.handleStreamFrame({
+    type: "permission_request",
+    agentId: "ag_p3",
+    permission: { id: "perm_wait_rpc", title: "Has Wait RPC" }
+  });
+  const okApr = await aprStore.resolve("apr_paseo_perm_wait_rpc", { decision: "approve", decidedBy: "iphone" });
+  assert.equal(okApr.card.status, "approved");
+  assert.equal(waitRpcCalled.reqId, "perm_wait_rpc");
+
+  // 3. POST /queue with sendNow: true returns updated revision (so immediate revision-checked edit succeeds)
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: { paseo: { sendTurn: async () => ({ replyText: "ok" }), interruptTurn: async () => {} } }
+  });
+  const queue = new CodingChatQueue({ dir: path.join(tmp, "queue-r3"), writeRouter: router });
+  t.after(() => queue.close());
+  const route = createCodingRoute({
+    store,
+    dataDir,
+    leaseManager: leases,
+    chatQueue: queue,
+    writeRouter: router,
+    approvalStore: aprStore
+  });
+  const enqRes = await route(
+    "POST",
+    `/coding/api/chats/${paseoChat.chatId}/queue`,
+    new URL(`http://x/coding/api/chats/${paseoChat.chatId}/queue`),
+    async () => ({ requestId: "req_sn_rev", text: "Original", sendNow: true, autoDrain: false })
+  );
+  assert.equal(enqRes.status, 202);
+  assert.equal(enqRes.body.receipt.revision, 2);
+  const editRes = await route(
+    "PATCH",
+    `/coding/api/chats/${paseoChat.chatId}/queue/req_sn_rev`,
+    new URL(`http://x/coding/api/chats/${paseoChat.chatId}/queue/req_sn_rev`),
+    async () => ({ text: "Edited immediately", expectedRevision: enqRes.body.receipt.revision, autoDrain: false })
+  );
+  assert.equal(editRes.status, 200);
+  assert.equal(editRes.body.item.text, "Edited immediately");
+
+  // 4. Two concurrent failovers in the same millisecond get distinct lease requestIds (second fails with LeaseConflictError)
+  const realDateNow = Date.now;
+  Date.now = () => 1_770_000_000_000;
+  try {
+    let releaseFirst;
+    const firstEntered = new Promise((r) => { releaseFirst = r; });
+    let holdFirst;
+    const waitHold = new Promise((r) => { holdFirst = r; });
+    const f1 = failoverCodingChat({
+      store,
+      leaseManager: leases,
+      chatId: paseoChat.chatId,
+      targetRunner: "paseo",
+      targetProvider: "claude",
+      parkOldWriter: async () => { releaseFirst(); await waitHold; },
+      createSuccessor: async () => ({ externalRef: "local.ag_s1", mode: "linked_live" })
+    });
+    await firstEntered;
+    await assert.rejects(
+      () => failoverCodingChat({
+        store,
+        leaseManager: leases,
+        chatId: paseoChat.chatId,
+        targetRunner: "paseo",
+        targetProvider: "claude",
+        parkOldWriter: async () => {},
+        createSuccessor: async () => ({ externalRef: "local.ag_s2", mode: "linked_live" })
+      }),
+      (e) => e.name === "LeaseConflictError" || e.status === 409
+    );
+    holdFirst();
+    const fo1 = await f1;
+    assert.equal(fo1.executionBinding.externalRef, "local.ag_s1");
+  } finally {
+    Date.now = realDateNow;
+  }
+
+  // 5. Staged rename with edits reports actual destination path & accurate additions/deletions
+  const gitDir = path.join(tmp, "repo-rename");
+  fs.mkdirSync(gitDir, { recursive: true });
+  execFileSync("git", ["init", "-b", "main"], { cwd: gitDir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "t@example.test"], { cwd: gitDir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "T"], { cwd: gitDir, stdio: "ignore" });
+  fs.writeFileSync(path.join(gitDir, "old.txt"), "line1\nline2\nline3\n", "utf8");
+  execFileSync("git", ["add", "old.txt"], { cwd: gitDir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: gitDir, stdio: "ignore" });
+  execFileSync("git", ["mv", "old.txt", "new.txt"], { cwd: gitDir, stdio: "ignore" });
+  fs.writeFileSync(path.join(gitDir, "new.txt"), "line1\nline2\nline3\nadded_line\n", "utf8");
+  execFileSync("git", ["add", "new.txt"], { cwd: gitDir, stdio: "ignore" });
+  const diff = await readWorktreeDiff({ cwd: gitDir });
+  assert.equal(diff.ok, true);
+  const renamed = diff.files.find((f) => f.path === "new.txt");
+  assert.ok(renamed, `expected destination path new.txt in ${JSON.stringify(diff.files)}`);
+  assert.equal(renamed.oldPath, "old.txt");
+  assert.equal(renamed.additions, 1);
+});

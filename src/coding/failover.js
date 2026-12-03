@@ -3,6 +3,7 @@
 // divider with a bounded redacted context brief, and atomically updates
 // executionBinding + provenance[] on the SAME chatId.
 
+import crypto from "node:crypto";
 import { nowIso } from "../utils.js";
 import { redactCodingText } from "./redact.js";
 
@@ -50,7 +51,7 @@ export async function failoverCodingChat({
 
   const oldBinding = chat.executionBinding ?? null;
   const hostNodeId = targetHostNodeId ?? oldBinding?.hostNodeId ?? chat.hostNodeId ?? "local";
-  const requestId = `failover_${Date.now()}`;
+  const requestId = `failover_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
 
   const lease = leaseManager.acquire({
     chatId,

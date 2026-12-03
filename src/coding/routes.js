@@ -244,13 +244,15 @@ export function createCodingRoute({
                 senderDevice: body.senderDevice ?? actor ?? "mac",
                 sendNow: body.sendNow === true
               });
+              let receipt = enq.receipt;
               if (body.sendNow === true && !enq.deduped) {
-                await chatQueue.sendNow(chatId, requestId);
+                const updated = await chatQueue.sendNow(chatId, requestId);
+                receipt = chatQueue.list(chatId).find((i) => i.requestId === requestId) ?? updated;
               }
               if (body.autoDrain !== false) {
                 chatQueue.drain(chatId).catch(() => {});
               }
-              return ok(enq, enq.deduped ? 200 : 202);
+              return ok({ ...enq, receipt }, enq.deduped ? 200 : 202);
             }
             return fail(405, "Use GET or POST.");
           }
@@ -303,16 +305,18 @@ export function createCodingRoute({
               senderDevice: body.senderDevice ?? actor ?? "mac",
               sendNow: body.sendNow === true
             });
+            let receipt = enq.receipt;
             if (body.sendNow === true && !enq.deduped) {
-              await chatQueue.sendNow(chatId, requestId);
+              const updated = await chatQueue.sendNow(chatId, requestId);
+              receipt = chatQueue.list(chatId).find((i) => i.requestId === requestId) ?? updated;
             }
             if (body.wait === true) {
               await chatQueue.drain(chatId);
-              const updated = chatQueue.list(chatId).find((i) => i.requestId === requestId);
+              const updated = chatQueue.list(chatId).find((i) => i.requestId === requestId) ?? receipt;
               return ok({ receipt: updated, deduped: enq.deduped });
             }
             chatQueue.drain(chatId).catch(() => {});
-            return ok(enq, 202);
+            return ok({ ...enq, receipt }, 202);
           }
           if (writeRouter) {
             const res = await writeRouter.sendTurn({
