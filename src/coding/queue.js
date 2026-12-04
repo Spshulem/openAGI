@@ -325,13 +325,19 @@ export class CodingChatQueue {
     if (!["queued", "editing", "waiting_for_host"].includes(item.status)) {
       throw new CodingQueueError("already_started", 409, "Cannot edit a turn that has already started.");
     }
+    const prev = { ...item };
     const nowMs = this.now();
     item.status = "editing";
     item.heldBy = editorDevice;
     item.heldUntil = new Date(nowMs + this.holdMs).toISOString();
     item.updatedAt = new Date(nowMs).toISOString();
     item.revision += 1;
-    this._save(chatId);
+    try {
+      this._save(chatId);
+    } catch (err) {
+      Object.assign(item, prev);
+      throw err;
+    }
     this._emit(chatId);
     this._scheduleHoldWakeup(chatId, item.heldUntil);
     return this._publicItem(item);
@@ -354,6 +360,7 @@ export class CodingChatQueue {
     const cleanText = String(text ?? "").trim();
     if (!cleanText) throw new CodingQueueError("empty_message", 400, "Message text is required.");
 
+    const prev = { ...item };
     item.text = cleanText;
     item.digest = digestFor(cleanText);
     item.status = "queued";
@@ -361,7 +368,12 @@ export class CodingChatQueue {
     item.heldUntil = null;
     item.revision += 1;
     item.updatedAt = new Date(this.now()).toISOString();
-    this._save(chatId);
+    try {
+      this._save(chatId);
+    } catch (err) {
+      Object.assign(item, prev);
+      throw err;
+    }
     this._emit(chatId);
     return this._publicItem(item);
   }
@@ -375,13 +387,19 @@ export class CodingChatQueue {
     if (expectedRevision != null && item.revision !== expectedRevision) {
       throw new CodingQueueError("revision_conflict", 409, "Revision mismatch.", { currentRevision: item.revision });
     }
+    const prev = { ...item };
     item.status = "cancelled";
     item.heldBy = null;
     item.heldUntil = null;
     item.revision += 1;
     item.updatedAt = new Date(this.now()).toISOString();
+    try {
+      this._save(chatId);
+    } catch (err) {
+      Object.assign(item, prev);
+      throw err;
+    }
     this._clearHoldTimer(chatId);
-    this._save(chatId);
     this._emit(chatId);
     return this._publicItem(item);
   }
@@ -395,6 +413,8 @@ export class CodingChatQueue {
       throw new CodingQueueError("already_started", 409, "Turn already started.");
     }
 
+    const prevItems = [...items];
+    const prevItem = { ...item };
     // Move item ahead of other waiting items and clear edit hold.
     items.splice(idx, 1);
     const firstWaitingIdx = items.findIndex((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
@@ -406,7 +426,13 @@ export class CodingChatQueue {
     item.updatedAt = new Date(this.now()).toISOString();
     if (firstWaitingIdx >= 0) items.splice(firstWaitingIdx, 0, item);
     else items.push(item);
-    this._save(chatId);
+    try {
+      this._save(chatId);
+    } catch (err) {
+      Object.assign(item, prevItem);
+      items.splice(0, items.length, ...prevItems);
+      throw err;
+    }
     this._emit(chatId);
 
     // Interrupt any currently active turn on the SAME bound runner (never spawns a 2nd writer!),

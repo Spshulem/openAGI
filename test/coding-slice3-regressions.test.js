@@ -2900,3 +2900,50 @@ test("PR #428 round-21 regressions: retired binding permission frames are ignore
   }
   assert.equal(cleanedRef, "local.ag_orphan_21", "failover must clean up successor if store.updateChat() fails");
 });
+
+test("PR #428 round-22 regressions: queue holdForEdit, edit, remove, and sendNow roll back in-memory state when persistence fails", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r22-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const dispatchedTexts = [];
+  const queue = new CodingChatQueue({
+    dir: path.join(tmp, "queue-r22"),
+    writeRouter: {
+      sendTurn: async ({ text }) => {
+        dispatchedTexts.push(text);
+        return { ok: true };
+      }
+    }
+  });
+  queue.enqueue("chat_r22", { requestId: "req_1", text: "original accepted message" });
+  queue.holdForEdit("chat_r22", "req_1", { editorDevice: "mac" });
+  const beforeEdit = queue.list("chat_r22")[0];
+  assert.equal(beforeEdit.status, "editing");
+  assert.equal(beforeEdit.text, "original accepted message");
+
+  const origSave = queue._save.bind(queue);
+  queue._save = () => { throw new Error("ENOSPC_edit_22"); };
+  assert.throws(
+    () => queue.edit("chat_r22", "req_1", { text: "rejected replacement text", expectedRevision: beforeEdit.revision }),
+    /ENOSPC_edit_22/
+  );
+  assert.throws(
+    () => queue.remove("chat_r22", "req_1", { expectedRevision: beforeEdit.revision }),
+    /ENOSPC_edit_22/
+  );
+  await assert.rejects(
+    () => queue.sendNow("chat_r22", "req_1"),
+    /ENOSPC_edit_22/
+  );
+  queue._save = origSave;
+
+  const afterFailedOps = queue.list("chat_r22")[0];
+  assert.equal(afterFailedOps.text, "original accepted message", "failed edit must roll back text");
+  assert.equal(afterFailedOps.status, "editing", "failed edit/remove/sendNow must preserve editing hold");
+  assert.equal(afterFailedOps.revision, beforeEdit.revision, "failed save must restore revision");
+
+  // Releasing via sendNow after storage recovers dispatches ONLY the original accepted message!
+  await queue.sendNow("chat_r22", "req_1");
+  await queue.drain("chat_r22");
+  assert.deepEqual(dispatchedTexts, ["original accepted message"]);
+});
