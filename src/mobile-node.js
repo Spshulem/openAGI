@@ -85,6 +85,8 @@ const EXACT = new Set([
   "POST /fleet/api/catch-up/seen",
   "GET /fleet/api/diagnose",
   "GET /fleet/api/search",
+  "GET /fleet/api/search/index",
+  "POST /fleet/api/search/reindex",
   "GET /fleet/api/workspaces",
   "GET /fleet/api/hierarchy",
   "GET /fleet/api/portfolio",

@@ -353,13 +353,29 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         if (method !== "GET") return fail(405, "Use GET.");
         const query = url?.searchParams?.get("query") ?? url?.searchParams?.get("q") ?? "";
         const limit = Number(url?.searchParams?.get("limit") ?? 20);
+        const deep = ["1", "true", "yes"].includes(String(url?.searchParams?.get("deep") ?? "").toLowerCase());
+        const includeArchived = url?.searchParams?.get("includeArchived") !== "false";
         if (!query.trim() || query.length > 300 || !Number.isInteger(limit) || limit < 1 || limit > 50) {
           return fail(400, "Pass a query of 1-300 characters and a limit of 1-50.");
         }
         if (typeof supervisor.searchThreads !== "function") {
           return fail(503, "Update OpenAGI on the fleet computer to search conversations.");
         }
-        return ok(await supervisor.searchThreads({ query, limit }));
+        return ok(await supervisor.searchThreads({ query, limit, deep, includeArchived }));
+      }
+      if (parts.length === 2 && parts[0] === "search" && parts[1] === "index") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (typeof supervisor.getSearchIndexStats !== "function") {
+          return fail(503, "Session search index is not available.");
+        }
+        return ok(await supervisor.getSearchIndexStats());
+      }
+      if (parts.length === 2 && parts[0] === "search" && parts[1] === "reindex") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (typeof supervisor.reindexSearchIndex !== "function") {
+          return fail(503, "Session search index is not available.");
+        }
+        return ok(await supervisor.reindexSearchIndex({ includeLocalTranscripts: true, force: true }));
       }
       if (parts.length === 1 && parts[0] === "workspaces") {
         if (method !== "GET") return fail(405, "Use GET.");

@@ -1,0 +1,1251 @@
+// Persistent structured session audit index + hybrid lexical (SQLite FTS5) &
+// semantic (embedding cosine) search over all coding agent sessions (Paseo,
+// Codex, Claude Code, Conductor, Antigravity), with a Paseo-inspired
+// mtime-cached local transcript indexer for Tier 2 deep fallback.
+//
+// File-backed at <dataDir>/fleet/session-index.db (with safe in-memory/JSON
+// fallback when node:sqlite is unavailable). Every persisted field passes
+// through redactSecrets() and the DB file is owner-only (0600).
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { chmodOwnerOnly, ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
+import { cosine, createEmbedder, HashBagEmbedder } from "../embeddings.js";
+import { nowIso } from "../utils.js";
+import { clampText, openChatFor, redactSecrets } from "./contracts.js";
+
+const TRANSCRIPT_WINDOW_BYTES = 2 * 1024 * 1024; // Bounded tail window like Paseo deep search
+const MAX_TRANSCRIPT_MESSAGES = 48;
+const MAX_TRANSCRIPT_EXCERPT_CHARS = 8000;
+const MAX_LOCAL_FILES_DEFAULT = 600;
+const LOCAL_SCAN_COOLDOWN_MS = 60_000;
+
+const TASK_TYPE_RULES = [
+  ["bugfix", /\b(?:fix(?:ed|es|ing)?|bug(?:fix)?|crash(?:es|ing)?|broken|regress(?:ion)?|error|fail(?:ed|ing|ure)?|hotfix|patch)\b/i],
+  ["feature", /\b(?:feat(?:ure)?|add(?:ed|ing)?|implement(?:ed|ing)?|support|build(?:ing)?|create(?:d|ing)?|new\s+(?:endpoint|ui|view|tool|mode|toggle))\b/i],
+  ["review", /\b(?:review(?:s|ed|ing)?|codex|pr\s+feedback|review\s+threads?|comments?|address\s+(?:feedback|findings?))\b/i],
+  ["release", /\b(?:release|deploy(?:ed|ing|ment)?|testflight|publish(?:ed|ing)?|version|bump|tag\s+v?\d|rollout|ship(?:ped|ping)?)\b/i],
+  ["infra", /\b(?:ci\/cd|github\s+actions|workflow|docker|k8s|kubernetes|terraform|pulumi|eks|aws|tailscale|systemd|nginx|ssl|cert(?:ificate)?|infra(?:structure)?)\b/i],
+  ["test", /\b(?:tests?|unit\s+test|e2e|playwright|vitest|jest|xctest|swift\s+test|coverage|flaky|spec)\b/i],
+  ["refactor", /\b(?:refactor(?:ed|ing)?|clean\s*up|cleanup|dedup(?:e|licate)?|simplify|reorganize|rename|extract)\b/i],
+  ["migration", /\b(?:migrat(?:e|ed|ing|ion)|backfill|schema|upgrade|port(?:ed|ing)?)\b/i],
+  ["research", /\b(?:audit|investigat(?:e|ed|ing|ion)|analy(?:ze|sis)|explore|research|plan(?:ning)?|design\s+doc|rfc|benchmark)\b/i],
+  ["docs", /\b(?:docs?|documentation|readme|changelog|guide|onboarding)\b/i]
+];
+
+const STOP_WORDS = new Set([
+  "a", "an", "the", "and", "or", "but", "to", "for", "of", "in", "on", "at", "by", "with", "from", "into",
+  "is", "are", "was", "were", "be", "been", "being", "it", "its", "this", "that", "these", "those",
+  "hey", "hi", "please", "can", "could", "would", "you", "we", "i", "my", "our", "me",
+  "find", "search", "check", "look", "show", "tell", "which", "what", "where", "who", "when", "how",
+  "chat", "thread", "session", "sessions", "agent", "agents", "worked", "working", "work", "thing",
+  "stuff", "did", "does", "done", "has", "have", "had", "about", "there", "some", "any"
+]);
+
+let sqliteModule = null;
+async function loadSqlite() {
+  if (sqliteModule !== null) return sqliteModule || null;
+  try {
+    sqliteModule = await import("node:sqlite");
+    return sqliteModule;
+  } catch {
+    sqliteModule = false;
+    return null;
+  }
+}
+
+function normalizeText(text) {
+  const raw = String(text ?? "");
+  const decomposed = typeof raw.normalize === "function" ? raw.normalize("NFKD") : raw;
+  return decomposed.replace(/[\u0300-\u036f]/g, "").toLowerCase();
+}
+
+function cleanLine(text, maxLen = 280) {
+  const clean = redactSecrets(String(text ?? ""))
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return clampText(clean, maxLen);
+}
+
+function extractInformativeTerms(query) {
+  const rawTokens = normalizeText(query)
+    .split(/[^a-z0-9_./#-]+/)
+    .map((t) => t.replace(/^[./#-]+|[./#-]+$/g, ""))
+    .filter((t) => t.length >= 2);
+  const informative = [...new Set(rawTokens.filter((t) => !STOP_WORDS.has(t)))];
+  return informative.length > 0 ? informative : [...new Set(rawTokens)];
+}
+
+function sanitizeFtsToken(token) {
+  const clean = String(token ?? "").replace(/[^a-zA-Z0-9_-]+/g, "").trim();
+  return clean.length >= 2 ? clean : "";
+}
+
+function buildFtsQuery(terms, { operator = "AND" } = {}) {
+  const tokens = [...new Set(terms.flatMap((t) => String(t).split(/[./#:_-]+/)).map(sanitizeFtsToken).filter(Boolean))].slice(0, 12);
+  if (tokens.length === 0) return "";
+  return tokens.map((t) => (t.length >= 4 ? `"${t}"*` : `"${t}"`)).join(` ${operator} `);
+}
+
+function inferTaskTypes(parts = []) {
+  const combined = parts.filter(Boolean).join(" ");
+  if (!combined) return [];
+  const matched = [];
+  for (const [label, re] of TASK_TYPE_RULES) {
+    if (re.test(combined)) matched.push(label);
+  }
+  return matched.slice(0, 4);
+}
+
+function normalizeLifecycleStatus(thread) {
+  const state = String(thread?.state ?? thread?.agentStatus ?? "").trim().toLowerCase();
+  if (thread?.archived || state === "archived") return "archived";
+  if (thread?.live || state === "running" || state === "working") return "running";
+  if (state === "ready-needs-human" || state === "merge_ready") return "ready_to_merge";
+  if (state === "needs-human" || state === "waiting" || state === "blocked") return "needs_human";
+  if (state === "done" || state === "closed" || state === "completed") return "done";
+  return "idle";
+}
+
+function extractPrRefsFromText(text) {
+  const found = new Set();
+  const raw = String(text ?? "");
+  for (const m of raw.matchAll(/https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/g)) {
+    found.add(`${m[1]}#${m[2]}`);
+  }
+  for (const m of raw.matchAll(/(?<![A-Za-z0-9_./:-])([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\b/g)) {
+    found.add(`${m[1]}#${m[2]}`);
+  }
+  return [...found].slice(0, 10);
+}
+
+function extractDeliverables(thread, { cards = [], transcriptExcerpt = "" } = {}) {
+  const deliverables = [];
+  const seen = new Set();
+  const push = (item) => {
+    const clean = cleanLine(item, 140);
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    deliverables.push(clean);
+  };
+
+  const prRefs = [...new Set([
+    thread?.pr?.ref,
+    ...(Array.isArray(thread?.prRefs) ? thread.prRefs : []),
+    ...cards.map((c) => c?.prRef ?? c?.prContext?.ref).filter(Boolean),
+    ...extractPrRefsFromText(`${thread?.lastAgentText ?? ""} ${thread?.lastAgentFull ?? ""} ${transcriptExcerpt.slice(-4000)}`)
+  ].filter(Boolean))];
+
+  for (const ref of prRefs.slice(0, 6)) {
+    const prState = thread?.pr?.ref === ref && thread?.pr?.state ? ` (${String(thread.pr.state).toLowerCase()})` : "";
+    const prTitle = thread?.pr?.ref === ref && thread?.pr?.title ? ` ${cleanLine(thread.pr.title, 70)}` : "";
+    push(`PR ${ref}${prState}${prTitle}`);
+  }
+  if (thread?.branch && !["main", "master", "HEAD"].includes(thread.branch)) {
+    push(`Branch ${thread.branch}`);
+  }
+  const tagMatches = `${thread?.title ?? ""} ${thread?.lastAgentText ?? ""}`.match(/\bv\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?\b/g) ?? [];
+  for (const tag of [...new Set(tagMatches)].slice(0, 2)) {
+    push(`Release ${tag}`);
+  }
+  return deliverables.slice(0, 8);
+}
+
+function firstOwnerPrompt(thread) {
+  const convo = Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
+  const firstUser = convo.find((m) => m && ["user", "owner"].includes(String(m.role ?? "").toLowerCase()) && typeof m.text === "string" && m.text.trim());
+  if (firstUser) return cleanLine(firstUser.text, 240);
+  if (thread?.lastOwnerText) return cleanLine(thread.lastOwnerText, 240);
+  return "";
+}
+
+function lastAssistantTakeaway(thread) {
+  const convo = Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
+  for (let i = convo.length - 1; i >= 0; i -= 1) {
+    const m = convo[i];
+    if (m && ["assistant", "agent"].includes(String(m.role ?? "").toLowerCase()) && typeof m.text === "string" && m.text.trim()) {
+      return cleanLine(m.text, 260);
+    }
+  }
+  if (thread?.lastAgentText) return cleanLine(thread.lastAgentText, 260);
+  if (thread?.lastAgentFull) return cleanLine(thread.lastAgentFull.slice(-600), 260);
+  return "";
+}
+
+// Deterministic, fast, secret-redacted per-session audit card summarizing
+// job-to-be-done, goal, task types, current status, outcome, and deliverables.
+export function auditSessionRecord(thread, { cards = [], activeWork = [], transcriptExcerpt = "" } = {}) {
+  const key = String(thread?.key ?? "").trim();
+  const title = cleanLine(thread?.title || thread?.workspace || key, 180);
+  const matchingCards = (cards ?? []).filter(
+    (c) => c && c.kind !== "preference" && (c.threadKey === key || c.threadKeys?.includes?.(key))
+  );
+  const matchingWork = (activeWork ?? []).filter(
+    (w) => w && (w.threadKey === key || w.threadKeys?.includes?.(key))
+  );
+  const status = normalizeLifecycleStatus(thread);
+  const prTitle = cleanLine(thread?.pr?.title || matchingCards.find((c) => c.prContext?.title)?.prContext?.title || "", 180);
+  const activeGoal = cleanLine(matchingWork[0]?.goal || matchingWork[0]?.title || "", 220);
+  const ownerAsk = firstOwnerPrompt(thread);
+  const assistantSummary = cleanLine(
+    matchingCards[0]?.agentSummary || matchingCards[0]?.summary || lastAssistantTakeaway(thread),
+    280
+  );
+
+  const jobToBeDone = ownerAsk || activeGoal || prTitle || title;
+  const goal = activeGoal || prTitle || title;
+  const deliverables = extractDeliverables(thread, { cards: matchingCards, transcriptExcerpt });
+  const taskTypes = inferTaskTypes([
+    title,
+    jobToBeDone,
+    goal,
+    thread?.branch,
+    prTitle,
+    assistantSummary
+  ]);
+
+  let outcome = "";
+  if (thread?.pr?.state && String(thread.pr.state).toUpperCase() === "MERGED") {
+    outcome = `Merged ${thread.pr.ref}${prTitle ? ` (${prTitle})` : ""}`;
+  } else if (status === "ready_to_merge") {
+    outcome = matchingCards[0]?.headline
+      ? cleanLine(matchingCards[0].headline, 220)
+      : `Ready for review/merge${thread?.pr?.ref ? ` (${thread.pr.ref})` : ""}`;
+  } else if (status === "needs_human" && matchingCards[0]?.headline) {
+    outcome = cleanLine(`Waiting on owner: ${matchingCards[0].headline}`, 240);
+  } else if (assistantSummary) {
+    outcome = assistantSummary;
+  } else if (status === "running") {
+    outcome = "Actively running";
+  } else if (status === "archived" || status === "done") {
+    outcome = "Completed / archived";
+  } else {
+    outcome = "Idle";
+  }
+
+  const prRefs = [...new Set([
+    thread?.pr?.ref,
+    ...(Array.isArray(thread?.prRefs) ? thread.prRefs : []),
+    ...matchingCards.map((c) => c?.prRef ?? c?.prContext?.ref).filter(Boolean),
+    ...extractPrRefsFromText(transcriptExcerpt.slice(-4000))
+  ].filter(Boolean))].slice(0, 10);
+
+  const repo = thread?.repo ?? matchingCards[0]?.repo ?? (prRefs[0]?.includes("#") ? prRefs[0].split("#")[0] : null);
+  const workspace = thread?.workspace ?? matchingCards[0]?.workspace ?? null;
+  const branch = thread?.branch ?? matchingCards[0]?.branch ?? null;
+  const provider = thread?.meta?.provider ?? thread?.provider ?? thread?.kind ?? "unknown";
+  const kind = thread?.kind ?? (key.includes(":") ? key.split(":")[0] : "unknown");
+  const lastActivityAt = thread?.lastActivityAt ?? matchingCards[0]?.noticedAt ?? null;
+  const archived = Boolean(thread?.archived || status === "archived");
+  const live = Boolean(thread?.live || status === "running");
+
+  const descParts = [
+    `Title: ${title}`,
+    jobToBeDone && jobToBeDone !== title ? `Job: ${jobToBeDone}` : "",
+    goal && goal !== title && goal !== jobToBeDone ? `Goal: ${goal}` : "",
+    taskTypes.length > 0 ? `Tasks: ${taskTypes.join(", ")}` : "",
+    `Status: ${status}`,
+    outcome ? `Outcome: ${outcome}` : "",
+    deliverables.length > 0 ? `Deliverables: ${deliverables.join("; ")}` : "",
+    repo ? `Repo: ${repo}` : "",
+    workspace ? `Workspace: ${workspace}` : "",
+    branch ? `Branch: ${branch}` : ""
+  ].filter(Boolean);
+  const description = clampText(redactSecrets(descParts.join(" | ")), 1600);
+
+  const convoText = Array.isArray(thread?.meta?.conversation)
+    ? thread.meta.conversation
+      .slice(-24)
+      .map((m) => (typeof m?.text === "string" ? m.text.trim() : ""))
+      .filter(Boolean)
+      .join("\n")
+    : "";
+  const combinedExcerpt = redactSecrets(
+    [transcriptExcerpt, convoText, thread?.lastAgentFull || thread?.lastAgentText || "", thread?.lastOwnerText || ""]
+      .filter(Boolean)
+      .join("\n")
+  ).slice(-MAX_TRANSCRIPT_EXCERPT_CHARS);
+
+  const fingerprint = crypto
+    .createHash("sha256")
+    .update(JSON.stringify({
+      title,
+      repo,
+      workspace,
+      branch,
+      prRefs,
+      status,
+      live,
+      archived,
+      lastActivityAt,
+      jobToBeDone,
+      goal,
+      taskTypes,
+      outcome,
+      deliverables,
+      excerptLen: combinedExcerpt.length,
+      excerptTail: combinedExcerpt.slice(-240)
+    }))
+    .digest("hex")
+    .slice(0, 24);
+
+  const openChat = thread?.openChat ?? openChatFor(thread) ?? null;
+
+  return {
+    key,
+    fingerprint,
+    kind,
+    provider,
+    title,
+    repo,
+    workspace,
+    branch,
+    prRefs,
+    prTitle: prTitle || null,
+    status,
+    live,
+    archived,
+    lastActivityAt,
+    jobToBeDone,
+    goal,
+    taskTypes,
+    outcome,
+    deliverables,
+    description,
+    transcriptExcerpt: combinedExcerpt,
+    openChat,
+    meta: {
+      source: thread?.source ?? thread?.meta?.source ?? kind,
+      host: thread?.host ?? thread?.meta?.host ?? null,
+      project: thread?.project ?? thread?.meta?.project ?? null,
+      serverId: thread?.meta?.serverId ?? null,
+      createdBySupervisor: Boolean(thread?.createdBySupervisor || thread?.meta?.createdBySupervisor)
+    }
+  };
+}
+
+// Extract human-readable user/assistant messages from Claude / Codex / Paseo JSONL
+// lines (inspired by Paseo's conversation-search server/messages.ts).
+export function extractTranscriptMessages(rawText, { isMarkdown = false } = {}) {
+  if (!rawText) return [];
+  if (isMarkdown) {
+    return String(rawText)
+      .split(/^## (?:User|Assistant)\s*$/m)
+      .slice(1)
+      .map((part) => redactSecrets(part.trim()))
+      .filter(Boolean)
+      .slice(-MAX_TRANSCRIPT_MESSAGES)
+      .map((text) => text.slice(0, 2000));
+  }
+  const messages = [];
+  for (const line of String(rawText).split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let obj;
+    try { obj = JSON.parse(trimmed); } catch { continue; }
+    let content = null;
+    if ((obj.type === "user" || obj.type === "assistant") && obj.message) {
+      content = obj.message.content;
+    } else if (obj.type === "response_item" && obj.payload?.type === "message" && ["user", "assistant"].includes(obj.payload.role ?? "")) {
+      content = obj.payload.content;
+    } else if (obj.type === "event_msg" && ["user_message", "agent_message"].includes(obj.payload?.type ?? "")) {
+      content = obj.payload.message;
+    }
+    let text = "";
+    if (typeof content === "string") {
+      text = content.trim();
+    } else if (Array.isArray(content)) {
+      text = content
+        .filter((part) => typeof part?.text === "string" && ["text", "input_text", "output_text", undefined].includes(part.type))
+        .map((part) => part.text.trim())
+        .filter(Boolean)
+        .join("\n");
+    }
+    if (!text) continue;
+    const clean = redactSecrets(text).slice(0, 2000);
+    if (messages.at(-1) !== clean) messages.push(clean);
+  }
+  return messages.slice(-MAX_TRANSCRIPT_MESSAGES);
+}
+
+function readBoundedTail(filePath, maxBytes = TRANSCRIPT_WINDOW_BYTES) {
+  let fd = null;
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size === 0) return { text: "", mtimeMs: stat.mtimeMs, size: stat.size };
+    if (stat.size <= maxBytes) {
+      return { text: fs.readFileSync(filePath, "utf8"), mtimeMs: stat.mtimeMs, size: stat.size };
+    }
+    fd = fs.openSync(filePath, "r");
+    // Read head (first 128 KB for initial user prompt/goal) + tail (recent outcome/deliverables).
+    const headLen = Math.min(131_072, Math.floor(maxBytes / 4));
+    const tailLen = maxBytes - headLen;
+    const headBuf = Buffer.alloc(headLen);
+    const tailBuf = Buffer.alloc(tailLen);
+    const hRead = fs.readSync(fd, headBuf, 0, headLen, 0);
+    const tRead = fs.readSync(fd, tailBuf, 0, tailLen, Math.max(0, stat.size - tailLen));
+    const tailStr = tailBuf.subarray(0, tRead).toString("utf8");
+    const firstNl = tailStr.indexOf("\n");
+    const alignedTail = firstNl >= 0 ? tailStr.slice(firstNl + 1) : tailStr;
+    return {
+      text: `${headBuf.subarray(0, hRead).toString("utf8")}\n${alignedTail}`,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function collectLocalTranscriptFiles(homeDir, maxFiles = MAX_LOCAL_FILES_DEFAULT) {
+  const roots = [
+    { dir: path.join(homeDir, ".codex", "sessions"), provider: "codex", archived: false },
+    { dir: path.join(homeDir, ".codex", "archived_sessions"), provider: "codex", archived: true },
+    { dir: path.join(homeDir, ".claude", "projects"), provider: "claude", archived: false }
+  ];
+  const files = [];
+  const walk = (dirPath, provider, archived, depth = 0) => {
+    if (depth > 6 || files.length >= maxFiles * 2) return;
+    let entries;
+    try { entries = fs.readdirSync(dirPath, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const full = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, provider, archived, depth + 1);
+      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+        const match = entry.name.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i);
+        const sessionId = match ? match[1] : entry.name.slice(0, -6);
+        try {
+          const st = fs.statSync(full);
+          if (st.size > 0) {
+            files.push({ filePath: full, sessionId, provider, archived, mtimeMs: st.mtimeMs, size: st.size });
+          }
+        } catch { /* ignore */ }
+      }
+    }
+  };
+  for (const r of roots) walk(r.dir, r.provider, r.archived, 0);
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return files.slice(0, maxFiles);
+}
+
+function extractMatchSnippet(record, terms) {
+  const haystacks = [
+    record.outcome,
+    record.jobToBeDone,
+    record.description,
+    record.transcriptExcerpt
+  ].filter(Boolean);
+  for (const source of haystacks) {
+    const lower = normalizeText(source);
+    let bestIdx = -1;
+    for (const term of terms) {
+      const idx = lower.indexOf(term);
+      if (idx >= 0 && (bestIdx === -1 || idx < bestIdx)) bestIdx = idx;
+    }
+    if (bestIdx >= 0) {
+      const start = Math.max(0, bestIdx - 80);
+      const raw = source.slice(start, start + 260).replace(/\s+/g, " ").trim();
+      return `${start > 0 ? "…" : ""}${raw}${start + 260 < source.length ? "…" : ""}`;
+    }
+  }
+  return cleanLine(record.outcome || record.jobToBeDone || record.description, 240);
+}
+
+export class FleetSessionIndex {
+  constructor(options = {}) {
+    this.dir = options.dir;
+    this.dbPath = path.join(this.dir, "session-index.db");
+    this.fallbackPath = path.join(this.dir, "session-index.json");
+    this.embedder = options.embedder ?? createEmbedder({
+      budgetGuard: options.budgetGuard ?? null,
+      forceHash: options.forceHash === true
+    });
+    this.hashFallback = new HashBagEmbedder();
+    this.db = null;
+    this.fallback = false;
+    this.memoryRows = new Map();
+    this.memoryEmbeddings = new Map();
+    this.lastLocalScanAt = 0;
+    this.closed = false;
+    ensureDir(this.dir);
+    this.ready = this.init();
+  }
+
+  async init() {
+    const sqlite = await loadSqlite();
+    if (!sqlite) {
+      this.fallback = true;
+      this._loadFallback();
+      return;
+    }
+    try {
+      this.db = new sqlite.DatabaseSync(this.dbPath);
+      chmodOwnerOnly(this.dbPath);
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS sessions (
+          key TEXT PRIMARY KEY,
+          fingerprint TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          provider TEXT NOT NULL,
+          title TEXT NOT NULL,
+          repo TEXT,
+          workspace TEXT,
+          branch TEXT,
+          pr_refs_json TEXT NOT NULL DEFAULT '[]',
+          pr_title TEXT,
+          status TEXT NOT NULL,
+          live INTEGER NOT NULL DEFAULT 0,
+          archived INTEGER NOT NULL DEFAULT 0,
+          last_activity_at TEXT,
+          job_to_be_done TEXT NOT NULL DEFAULT '',
+          goal TEXT NOT NULL DEFAULT '',
+          task_types_json TEXT NOT NULL DEFAULT '[]',
+          outcome TEXT NOT NULL DEFAULT '',
+          deliverables_json TEXT NOT NULL DEFAULT '[]',
+          description TEXT NOT NULL DEFAULT '',
+          transcript_excerpt TEXT NOT NULL DEFAULT '',
+          transcript_path TEXT,
+          transcript_mtime_ms REAL,
+          transcript_size INTEGER,
+          open_chat_json TEXT,
+          meta_json TEXT NOT NULL DEFAULT '{}',
+          indexed_at TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+          key UNINDEXED,
+          title,
+          job_to_be_done,
+          goal,
+          task_types,
+          outcome,
+          deliverables,
+          repo,
+          workspace,
+          branch,
+          pr_refs,
+          description,
+          transcript_excerpt,
+          tokenize='porter unicode61'
+        );
+        CREATE TABLE IF NOT EXISTS session_embeddings (
+          key TEXT PRIMARY KEY,
+          embedder_name TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          vector_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+    } catch {
+      this.db = null;
+      this.fallback = true;
+      this._loadFallback();
+    }
+  }
+
+  _loadFallback() {
+    const snap = readJsonFile(this.fallbackPath, { rows: [], embeddings: [] });
+    for (const r of snap.rows ?? []) if (r?.key) this.memoryRows.set(r.key, r);
+    for (const e of snap.embeddings ?? []) if (e?.key) this.memoryEmbeddings.set(e.key, e);
+  }
+
+  _persistFallback() {
+    writeJsonAtomic(this.fallbackPath, {
+      version: 1,
+      updatedAt: nowIso(),
+      rows: [...this.memoryRows.values()],
+      embeddings: [...this.memoryEmbeddings.values()]
+    }, 0o600);
+  }
+
+  close() {
+    this.closed = true;
+    if (this.db) {
+      try { this.db.close(); } catch { /* ignore */ }
+      this.db = null;
+    }
+  }
+
+  _rowFromDb(row) {
+    if (!row) return null;
+    const parseJson = (raw, fallback) => {
+      try { return raw ? JSON.parse(raw) : fallback; } catch { return fallback; }
+    };
+    return {
+      key: row.key,
+      fingerprint: row.fingerprint,
+      kind: row.kind,
+      provider: row.provider,
+      title: row.title,
+      repo: row.repo ?? null,
+      workspace: row.workspace ?? null,
+      branch: row.branch ?? null,
+      prRefs: parseJson(row.pr_refs_json, []),
+      prTitle: row.pr_title ?? null,
+      status: row.status,
+      live: Boolean(row.live),
+      archived: Boolean(row.archived),
+      lastActivityAt: row.last_activity_at ?? null,
+      jobToBeDone: row.job_to_be_done ?? "",
+      goal: row.goal ?? "",
+      taskTypes: parseJson(row.task_types_json, []),
+      outcome: row.outcome ?? "",
+      deliverables: parseJson(row.deliverables_json, []),
+      description: row.description ?? "",
+      transcriptExcerpt: row.transcript_excerpt ?? "",
+      transcriptPath: row.transcript_path ?? null,
+      transcriptMtimeMs: row.transcript_mtime_ms ?? null,
+      transcriptSize: row.transcript_size ?? null,
+      openChat: parseJson(row.open_chat_json, null),
+      meta: parseJson(row.meta_json, {}),
+      indexedAt: row.indexed_at ?? null
+    };
+  }
+
+  async stats() {
+    await this.ready;
+    if (this.closed) return { total: 0, embedded: 0, withTranscript: 0, embedder: this.embedder?.name ?? "hash-bag", backend: "closed" };
+    if (this.fallback || !this.db) {
+      const rows = [...this.memoryRows.values()];
+      return {
+        total: rows.length,
+        embedded: this.memoryEmbeddings.size,
+        withTranscript: rows.filter((r) => r.transcriptExcerpt?.length > 0).length,
+        lastLocalScanAt: this.lastLocalScanAt ? new Date(this.lastLocalScanAt).toISOString() : null,
+        embedder: this.embedder?.name ?? "hash-bag",
+        backend: "json"
+      };
+    }
+    const row = this.db.prepare(`
+      SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN length(transcript_excerpt) > 0 THEN 1 ELSE 0 END) AS with_transcript,
+        MAX(indexed_at) AS last_indexed_at
+      FROM sessions
+    `).get();
+    const emb = this.db.prepare(`SELECT COUNT(*) AS embedded FROM session_embeddings`).get();
+    return {
+      total: Number(row?.total ?? 0),
+      embedded: Number(emb?.embedded ?? 0),
+      withTranscript: Number(row?.with_transcript ?? 0),
+      lastIndexedAt: row?.last_indexed_at ?? null,
+      lastLocalScanAt: this.lastLocalScanAt ? new Date(this.lastLocalScanAt).toISOString() : null,
+      embedder: this.embedder?.name ?? "hash-bag",
+      backend: "sqlite"
+    };
+  }
+
+  async getSession(key) {
+    await this.ready;
+    if (!key || this.closed) return null;
+    if (this.fallback || !this.db) return this.memoryRows.get(key) ?? null;
+    return this._rowFromDb(this.db.prepare(`SELECT * FROM sessions WHERE key = ?`).get(key));
+  }
+
+  _upsertRowSync(record, { transcriptPath = null, transcriptMtimeMs = null, transcriptSize = null } = {}) {
+    const ts = nowIso();
+    if (this.fallback || !this.db) {
+      const prev = this.memoryRows.get(record.key);
+      if (prev && prev.fingerprint === record.fingerprint
+          && (!transcriptPath || (prev.transcriptPath === transcriptPath && prev.transcriptMtimeMs === transcriptMtimeMs && prev.transcriptSize === transcriptSize))) {
+        return false;
+      }
+      this.memoryRows.set(record.key, {
+        ...record,
+        transcriptPath: transcriptPath ?? prev?.transcriptPath ?? null,
+        transcriptMtimeMs: transcriptMtimeMs ?? prev?.transcriptMtimeMs ?? null,
+        transcriptSize: transcriptSize ?? prev?.transcriptSize ?? null,
+        indexedAt: ts
+      });
+      return true;
+    }
+    const prev = this.db.prepare(`SELECT fingerprint, transcript_path, transcript_mtime_ms, transcript_size, transcript_excerpt FROM sessions WHERE key = ?`).get(record.key);
+    const keepPrevTranscript = !record.transcriptExcerpt && prev?.transcript_excerpt;
+    const finalExcerpt = keepPrevTranscript ? prev.transcript_excerpt : record.transcriptExcerpt;
+    if (prev && prev.fingerprint === record.fingerprint
+        && finalExcerpt === prev.transcript_excerpt
+        && (!transcriptPath || (prev.transcript_path === transcriptPath && prev.transcript_mtime_ms === transcriptMtimeMs && prev.transcript_size === transcriptSize))) {
+      return false;
+    }
+    const finalPath = transcriptPath ?? prev?.transcript_path ?? null;
+    const finalMtime = transcriptMtimeMs ?? prev?.transcript_mtime_ms ?? null;
+    const finalSize = transcriptSize ?? prev?.transcript_size ?? null;
+
+    this.db.prepare(`
+      INSERT INTO sessions (
+        key, fingerprint, kind, provider, title, repo, workspace, branch,
+        pr_refs_json, pr_title, status, live, archived, last_activity_at,
+        job_to_be_done, goal, task_types_json, outcome, deliverables_json,
+        description, transcript_excerpt, transcript_path, transcript_mtime_ms,
+        transcript_size, open_chat_json, meta_json, indexed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        fingerprint = excluded.fingerprint,
+        kind = excluded.kind,
+        provider = excluded.provider,
+        title = excluded.title,
+        repo = excluded.repo,
+        workspace = excluded.workspace,
+        branch = excluded.branch,
+        pr_refs_json = excluded.pr_refs_json,
+        pr_title = excluded.pr_title,
+        status = excluded.status,
+        live = excluded.live,
+        archived = excluded.archived,
+        last_activity_at = excluded.last_activity_at,
+        job_to_be_done = excluded.job_to_be_done,
+        goal = excluded.goal,
+        task_types_json = excluded.task_types_json,
+        outcome = excluded.outcome,
+        deliverables_json = excluded.deliverables_json,
+        description = excluded.description,
+        transcript_excerpt = excluded.transcript_excerpt,
+        transcript_path = excluded.transcript_path,
+        transcript_mtime_ms = excluded.transcript_mtime_ms,
+        transcript_size = excluded.transcript_size,
+        open_chat_json = excluded.open_chat_json,
+        meta_json = excluded.meta_json,
+        indexed_at = excluded.indexed_at
+    `).run(
+      record.key,
+      record.fingerprint,
+      record.kind,
+      record.provider,
+      record.title,
+      record.repo,
+      record.workspace,
+      record.branch,
+      JSON.stringify(record.prRefs ?? []),
+      record.prTitle ?? null,
+      record.status,
+      record.live ? 1 : 0,
+      record.archived ? 1 : 0,
+      record.lastActivityAt ?? null,
+      record.jobToBeDone,
+      record.goal,
+      JSON.stringify(record.taskTypes ?? []),
+      record.outcome,
+      JSON.stringify(record.deliverables ?? []),
+      record.description,
+      finalExcerpt,
+      finalPath,
+      finalMtime,
+      finalSize,
+      record.openChat ? JSON.stringify(record.openChat) : null,
+      JSON.stringify(record.meta ?? {}),
+      ts
+    );
+
+    this.db.prepare(`DELETE FROM sessions_fts WHERE key = ?`).run(record.key);
+    this.db.prepare(`
+      INSERT INTO sessions_fts (
+        key, title, job_to_be_done, goal, task_types, outcome, deliverables,
+        repo, workspace, branch, pr_refs, description, transcript_excerpt
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      record.key,
+      record.title,
+      record.jobToBeDone,
+      record.goal,
+      (record.taskTypes ?? []).join(" "),
+      record.outcome,
+      (record.deliverables ?? []).join(" "),
+      record.repo ?? "",
+      record.workspace ?? "",
+      record.branch ?? "",
+      (record.prRefs ?? []).join(" "),
+      record.description,
+      finalExcerpt
+    );
+    return true;
+  }
+
+  async _ensureEmbeddings(records, { embedBudget = 40 } = {}) {
+    if (this.closed || !records.length || embedBudget <= 0) return 0;
+    const activeEmbedder = this.embedder ?? this.hashFallback;
+    const embedderName = activeEmbedder.name ?? "hash-bag";
+
+    const existing = new Map();
+    if (this.fallback || !this.db) {
+      for (const [k, v] of this.memoryEmbeddings) existing.set(k, v);
+    } else {
+      for (const row of this.db.prepare(`SELECT key, embedder_name, content_hash FROM session_embeddings`).all()) {
+        existing.set(row.key, row);
+      }
+    }
+
+    const needed = [];
+    for (const rec of records) {
+      if (needed.length >= embedBudget) break;
+      const text = rec.description || rec.title;
+      if (!text) continue;
+      const hash = crypto.createHash("sha256").update(text).digest("hex").slice(0, 16);
+      const prev = existing.get(rec.key);
+      if (prev && prev.embedder_name === embedderName && prev.content_hash === hash) continue;
+      needed.push({ key: rec.key, text, hash });
+    }
+    if (needed.length === 0) return 0;
+
+    let usedEmbedderName = embedderName;
+    let vectors = null;
+    try {
+      vectors = await activeEmbedder.embedMany(needed.map((n) => n.text));
+    } catch {
+      // Never block indexing if remote embeddings fail or hit budget; fall back to local hash embeddings.
+      usedEmbedderName = this.hashFallback.name;
+      vectors = await this.hashFallback.embedMany(needed.map((n) => n.text));
+    }
+    if (!Array.isArray(vectors) || vectors.length !== needed.length || this.closed) return 0;
+
+    const ts = nowIso();
+    if (this.fallback || !this.db) {
+      for (let i = 0; i < needed.length; i += 1) {
+        this.memoryEmbeddings.set(needed[i].key, {
+          key: needed[i].key,
+          embedder_name: usedEmbedderName,
+          content_hash: needed[i].hash,
+          vector: vectors[i],
+          updated_at: ts
+        });
+      }
+      this._persistFallback();
+      return needed.length;
+    }
+
+    const stmt = this.db.prepare(`
+      INSERT INTO session_embeddings (key, embedder_name, content_hash, vector_json, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        embedder_name = excluded.embedder_name,
+        content_hash = excluded.content_hash,
+        vector_json = excluded.vector_json,
+        updated_at = excluded.updated_at
+    `);
+    this.db.exec("BEGIN");
+    try {
+      for (let i = 0; i < needed.length; i += 1) {
+        stmt.run(needed[i].key, usedEmbedderName, needed[i].hash, JSON.stringify(vectors[i]), ts);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
+      throw err;
+    }
+    return needed.length;
+  }
+
+  async indexThreads(threadsIterable, { cards = [], activeWork = [], embedBudget = 40 } = {}) {
+    await this.ready;
+    if (this.closed) return { scanned: 0, updated: 0, embedded: 0 };
+    const list = threadsIterable instanceof Map
+      ? [...threadsIterable.values()]
+      : Array.isArray(threadsIterable)
+        ? threadsIterable
+        : [...(threadsIterable ?? [])];
+
+    const records = [];
+    for (const thread of list) {
+      if (!thread?.key) continue;
+      records.push(auditSessionRecord(thread, { cards, activeWork }));
+    }
+
+    let updated = 0;
+    if (this.fallback || !this.db) {
+      for (const rec of records) {
+        if (this._upsertRowSync(rec)) updated += 1;
+      }
+      if (updated > 0) this._persistFallback();
+    } else if (records.length > 0) {
+      this.db.exec("BEGIN");
+      try {
+        for (const rec of records) {
+          if (this._upsertRowSync(rec)) updated += 1;
+        }
+        this.db.exec("COMMIT");
+      } catch (err) {
+        try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
+        throw err;
+      }
+    }
+
+    const embedded = await this._ensureEmbeddings(records, { embedBudget });
+    return { scanned: records.length, updated, embedded };
+  }
+
+  // Paseo-inspired mtime-cached local transcript scanner: indexes ~/.codex/sessions,
+  // ~/.codex/archived_sessions, and ~/.claude/projects incrementally without
+  // re-reading unchanged files.
+  async refreshLocalTranscripts({ homeDir = os.homedir(), paseoByNativeId = new Map(), maxFiles = MAX_LOCAL_FILES_DEFAULT, force = false, embedBudget = 25 } = {}) {
+    await this.ready;
+    if (this.closed) return { scanned: 0, updated: 0, skippedCached: 0, embedded: 0 };
+    const now = Date.now();
+    if (!force && this.lastLocalScanAt && now - this.lastLocalScanAt < LOCAL_SCAN_COOLDOWN_MS) {
+      return { scanned: 0, updated: 0, skippedCached: 0, embedded: 0, cached: true };
+    }
+    const files = collectLocalTranscriptFiles(homeDir, maxFiles);
+    const cachedMeta = new Map();
+    if (this.fallback || !this.db) {
+      for (const row of this.memoryRows.values()) {
+        if (row.transcriptPath) cachedMeta.set(row.transcriptPath, { mtimeMs: row.transcriptMtimeMs, size: row.transcriptSize });
+      }
+    } else {
+      for (const row of this.db.prepare(`SELECT transcript_path, transcript_mtime_ms, transcript_size FROM sessions WHERE transcript_path IS NOT NULL`).all()) {
+        cachedMeta.set(row.transcript_path, { mtimeMs: row.transcript_mtime_ms, size: row.transcript_size });
+      }
+    }
+
+    let updated = 0;
+    let skippedCached = 0;
+    const touchedRecords = [];
+    const writeRecord = (rec, fileMeta) => {
+      if (this._upsertRowSync(rec, fileMeta)) updated += 1;
+      touchedRecords.push(rec);
+    };
+
+    const pendingWrites = [];
+    for (const file of files) {
+      const prev = cachedMeta.get(file.filePath);
+      if (prev && prev.mtimeMs === file.mtimeMs && prev.size === file.size) {
+        skippedCached += 1;
+        continue;
+      }
+      const sample = readBoundedTail(file.filePath);
+      if (!sample?.text) continue;
+      const messages = extractTranscriptMessages(sample.text);
+      if (messages.length === 0) continue;
+      const excerpt = messages.join("\n").slice(-MAX_TRANSCRIPT_EXCERPT_CHARS);
+      const prRefs = extractPrRefsFromText(sample.text);
+      const linked = paseoByNativeId.get(file.sessionId) ?? null;
+      const key = linked ? `paseo:${linked.serverId}.${linked.id}` : `${file.provider}:${file.sessionId}`;
+      const firstMsg = messages[0] ?? "";
+      const lastMsg = messages.at(-1) ?? "";
+      const prevRow = this.fallback || !this.db
+        ? this.memoryRows.get(key)
+        : this._rowFromDb(this.db.prepare(`SELECT * FROM sessions WHERE key = ?`).get(key));
+      const mergedPrRefs = [...new Set([...prRefs, ...(prevRow?.prRefs ?? [])])].slice(0, 10);
+      const thread = {
+        key,
+        kind: linked ? "paseo" : (prevRow?.kind || file.provider),
+        id: linked ? linked.id : file.sessionId,
+        title: linked?.title || prevRow?.title || cleanLine(firstMsg, 110) || `${file.provider} session ${file.sessionId.slice(0, 8)}`,
+        workspace: linked?.workspaceName || prevRow?.workspace || (linked?.cwd ? path.basename(linked.cwd) : null),
+        repo: prRefs[0]?.split("#")[0] ?? prevRow?.repo ?? null,
+        branch: prevRow?.branch ?? null,
+        pr: prevRow?.prTitle && mergedPrRefs[0] ? { ref: mergedPrRefs[0], title: prevRow.prTitle } : null,
+        prRefs: mergedPrRefs,
+        state: linked?.archived || file.archived ? "archived" : (linked?.status || prevRow?.status || "idle"),
+        live: Boolean(linked?.status === "running" || prevRow?.live),
+        archived: Boolean(linked?.archived || file.archived),
+        lastActivityAt: linked?.updatedAt ?? prevRow?.lastActivityAt ?? new Date(file.mtimeMs).toISOString(),
+        lastOwnerText: firstMsg,
+        lastAgentText: lastMsg,
+        lastAgentFull: excerpt,
+        openChat: prevRow?.openChat ?? null,
+        meta: {
+          ...(prevRow?.meta ?? {}),
+          provider: linked?.provider || prevRow?.provider || file.provider,
+          serverId: linked?.serverId ?? prevRow?.meta?.serverId ?? null,
+          file: file.filePath,
+          aliases: [`${file.provider}:${file.sessionId}`]
+        }
+      };
+      const record = auditSessionRecord(thread, { transcriptExcerpt: excerpt });
+      pendingWrites.push({
+        record,
+        fileMeta: { transcriptPath: file.filePath, transcriptMtimeMs: sample.mtimeMs, transcriptSize: sample.size }
+      });
+    }
+
+    if (pendingWrites.length > 0) {
+      if (this.fallback || !this.db) {
+        for (const item of pendingWrites) writeRecord(item.record, item.fileMeta);
+        if (updated > 0) this._persistFallback();
+      } else {
+        this.db.exec("BEGIN");
+        try {
+          for (const item of pendingWrites) writeRecord(item.record, item.fileMeta);
+          this.db.exec("COMMIT");
+        } catch (err) {
+          try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
+          throw err;
+        }
+      }
+    }
+
+    this.lastLocalScanAt = now;
+    const embedded = await this._ensureEmbeddings(touchedRecords, { embedBudget });
+    return { scanned: files.length, updated, skippedCached, embedded };
+  }
+
+  async searchHybrid(query, { limit = 15, includeArchived = true, minSemanticScore = 0.24 } = {}) {
+    await this.ready;
+    const started = Date.now();
+    const cleanQuery = String(query ?? "").trim();
+    if (!cleanQuery || this.closed) {
+      return { query: cleanQuery, results: [], total: 0, tier: "index", confident: false, elapsedMs: 0 };
+    }
+
+    const terms = extractInformativeTerms(cleanQuery);
+    const qLower = normalizeText(cleanQuery);
+    const queryPrRefs = extractPrRefsFromText(cleanQuery).map((r) => r.toLowerCase());
+    const prNumberMatch = cleanQuery.match(/(?:^|\s|#|pr\s*#?)(\d{2,6})\b/i);
+    const prNumberToken = prNumberMatch ? `#${prNumberMatch[1]}` : null;
+
+    // 1. Lexical FTS5 retrieval (AND-first, then OR fallback for natural-language queries).
+    const ftsRanks = new Map();
+    const allRowsByKey = new Map();
+    if (this.fallback || !this.db) {
+      for (const row of this.memoryRows.values()) {
+        if (!includeArchived && row.archived) continue;
+        allRowsByKey.set(row.key, row);
+        const hay = normalizeText(`${row.title} ${row.description} ${row.transcriptExcerpt}`);
+        let hits = 0;
+        for (const t of terms) if (hay.includes(t)) hits += 1;
+        if (hits > 0) ftsRanks.set(row.key, { rank: 1, lexicalScore: hits / Math.max(1, terms.length), exact: hay.includes(qLower) });
+      }
+    } else {
+      for (const row of this.db.prepare(`SELECT * FROM sessions`).all()) {
+        const parsed = this._rowFromDb(row);
+        if (!includeArchived && parsed.archived) continue;
+        allRowsByKey.set(parsed.key, parsed);
+      }
+
+      const runFts = (ftsExpr) => {
+        if (!ftsExpr) return [];
+        try {
+          return this.db.prepare(`
+            SELECT key, bm25(sessions_fts, 0.0, 4.0, 3.0, 2.5, 2.0, 2.5, 3.0, 2.0, 2.0, 2.0, 3.5, 2.0, 1.0) AS rank_score
+            FROM sessions_fts
+            WHERE sessions_fts MATCH ?
+            ORDER BY rank_score ASC
+            LIMIT ?
+          `).all(ftsExpr, Math.max(limit * 4, 40));
+        } catch {
+          return [];
+        }
+      };
+
+      let ftsHits = runFts(buildFtsQuery(terms, { operator: "AND" }));
+      if (ftsHits.length < Math.min(limit, 5) && terms.length > 1) {
+        const orHits = runFts(buildFtsQuery(terms, { operator: "OR" }));
+        const seen = new Set(ftsHits.map((h) => h.key));
+        for (const h of orHits) if (!seen.has(h.key)) ftsHits.push(h);
+      }
+      ftsHits.forEach((hit, idx) => {
+        if (!allRowsByKey.has(hit.key)) return;
+        const bm25Mag = Math.abs(Number(hit.rank_score) || 0);
+        ftsRanks.set(hit.key, {
+          rank: idx + 1,
+          bm25: bm25Mag,
+          lexicalScore: Math.min(1, 0.35 + bm25Mag / (bm25Mag + 6))
+        });
+      });
+    }
+
+    // 2. Semantic cosine retrieval over indexed description embeddings.
+    const semanticScores = new Map();
+    const activeEmbedder = this.embedder ?? this.hashFallback;
+    const preferredName = activeEmbedder.name ?? "hash-bag";
+    let storedEmbeddings = [];
+    if (allRowsByKey.size > 0) {
+      if (this.fallback || !this.db) {
+        storedEmbeddings = [...this.memoryEmbeddings.values()];
+      } else {
+        storedEmbeddings = this.db.prepare(`SELECT key, embedder_name, vector_json FROM session_embeddings`).all();
+      }
+    }
+
+    const byEmbedder = new Map();
+    for (const row of storedEmbeddings) {
+      if (!allRowsByKey.has(row.key)) continue;
+      if (!byEmbedder.has(row.embedder_name)) byEmbedder.set(row.embedder_name, []);
+      byEmbedder.get(row.embedder_name).push(row);
+    }
+
+    let queryVecPreferred = null;
+    if (byEmbedder.has(preferredName)) {
+      try { queryVecPreferred = await activeEmbedder.embed(cleanQuery); } catch { queryVecPreferred = null; }
+    }
+    let queryVecHash = null;
+    if (byEmbedder.has(this.hashFallback.name) || !queryVecPreferred) {
+      queryVecHash = await this.hashFallback.embed(cleanQuery);
+    }
+
+    const semanticRanked = [];
+    for (const [embName, rows] of byEmbedder.entries()) {
+      const qVec = embName === preferredName && queryVecPreferred ? queryVecPreferred
+        : embName === this.hashFallback.name ? queryVecHash
+        : null;
+      if (!qVec) continue;
+      for (const row of rows) {
+        let vec = row.vector;
+        if (!vec && row.vector_json) {
+          try { vec = JSON.parse(row.vector_json); } catch { continue; }
+        }
+        if (!Array.isArray(vec) || vec.length !== qVec.length) continue;
+        const sim = cosine(qVec, vec);
+        if (sim >= minSemanticScore) {
+          semanticRanked.push({ key: row.key, sim, embedder: embName });
+        }
+      }
+    }
+    // Also compute lightweight local hash similarity for any indexed row not yet embedded.
+    if (queryVecHash && allRowsByKey.size <= 1500) {
+      const hasAnyEmb = new Set(storedEmbeddings.map((e) => e.key));
+      for (const [key, rec] of allRowsByKey) {
+        if (hasAnyEmb.has(key)) continue;
+        const vec = await this.hashFallback.embed(rec.description || rec.title);
+        const sim = cosine(queryVecHash, vec);
+        if (sim >= minSemanticScore) {
+          semanticRanked.push({ key, sim, embedder: this.hashFallback.name });
+        }
+      }
+    }
+    semanticRanked.sort((a, b) => b.sim - a.sim);
+    semanticRanked.forEach((item, idx) => {
+      const prev = semanticScores.get(item.key);
+      if (!prev || item.sim > prev.sim) {
+        semanticScores.set(item.key, { rank: idx + 1, sim: item.sim, embedder: item.embedder });
+      }
+    });
+
+    // 3. Hybrid fusion (Reciprocal Rank Fusion + field-exact boosts + live/recency tie-break).
+    const candidateKeys = new Set([...ftsRanks.keys(), ...semanticScores.keys()]);
+    // Also catch exact PR number / branch substring hits even if FTS tokenized punctuation differently.
+    if (queryPrRefs.length > 0 || prNumberToken) {
+      for (const [key, rec] of allRowsByKey) {
+        const prText = (rec.prRefs ?? []).join(" ").toLowerCase();
+        if ((queryPrRefs.length > 0 && queryPrRefs.some((r) => prText.includes(r)))
+            || (prNumberToken && prText.includes(prNumberToken))) {
+          candidateKeys.add(key);
+        }
+      }
+    }
+
+    const scored = [];
+    for (const key of candidateKeys) {
+      const rec = allRowsByKey.get(key);
+      if (!rec) continue;
+      const fts = ftsRanks.get(key) ?? null;
+      const sem = semanticScores.get(key) ?? null;
+      const signals = [];
+      let score = 0;
+
+      if (fts) {
+        signals.push("fts");
+        score += 1.0 / (25 + fts.rank) * 40 + (fts.lexicalScore ?? 0.4) * 3.0;
+      }
+      if (sem) {
+        signals.push(sem.embedder === "openai" ? "semantic_openai" : "semantic");
+        const semWeight = sem.embedder === "openai" ? 5.5 : 3.2;
+        score += (1.0 / (25 + sem.rank) * 30) + sem.sim * semWeight;
+      }
+
+      const titleLower = normalizeText(rec.title);
+      const descLower = normalizeText(rec.description);
+      const prLower = (rec.prRefs ?? []).join(" ").toLowerCase();
+      const branchLower = normalizeText(rec.branch);
+
+      let termCoverage = 0;
+      if (terms.length > 0) {
+        let hits = 0;
+        for (const t of terms) {
+          if (titleLower.includes(t) || descLower.includes(t) || prLower.includes(t) || branchLower.includes(t)) hits += 1;
+        }
+        termCoverage = hits / terms.length;
+        score += termCoverage * 2.5;
+      }
+
+      let exactHit = false;
+      if ((queryPrRefs.length > 0 && queryPrRefs.some((r) => prLower.includes(r)))
+          || (prNumberToken && prLower.includes(prNumberToken))) {
+        signals.push("exact_pr");
+        score += 6.0;
+        exactHit = true;
+      }
+      if (qLower.length >= 3 && (titleLower.includes(qLower) || branchLower.includes(qLower))) {
+        signals.push("exact_title");
+        score += 4.5;
+        exactHit = true;
+      }
+      if (rec.live) score += 0.35;
+      if (!rec.archived && !["done", "archived"].includes(rec.status)) score += 0.25;
+
+      if (score <= 0) continue;
+      scored.push({
+        key: rec.key,
+        kind: rec.kind,
+        provider: rec.provider,
+        title: rec.title,
+        workspace: rec.workspace,
+        repo: rec.repo,
+        branch: rec.branch,
+        prRef: rec.prRefs?.[0] ?? null,
+        prTitle: rec.prTitle ?? null,
+        state: rec.status,
+        live: rec.live,
+        archived: rec.archived,
+        lastActivityAt: rec.lastActivityAt,
+        snippet: extractMatchSnippet(rec, terms),
+        openChat: rec.openChat,
+        source: rec.meta?.source ?? rec.kind,
+        host: rec.meta?.host ?? null,
+        project: rec.meta?.project ?? null,
+        createdBySupervisor: Boolean(rec.meta?.createdBySupervisor),
+        audit: {
+          jobToBeDone: rec.jobToBeDone,
+          goal: rec.goal,
+          taskTypes: rec.taskTypes,
+          status: rec.status,
+          outcome: rec.outcome,
+          deliverables: rec.deliverables
+        },
+        matchTier: "index",
+        matchSignals: signals,
+        score: Number(score.toFixed(3)),
+        _exactHit: exactHit,
+        _termCoverage: termCoverage,
+        _semSim: sem?.sim ?? 0,
+        _hasFts: Boolean(fts)
+      });
+    }
+
+    scored.sort(
+      (a, b) =>
+        b.score - a.score
+        || String(b.lastActivityAt ?? "").localeCompare(String(a.lastActivityAt ?? ""))
+        || a.key.localeCompare(b.key)
+    );
+
+    const top = scored[0] ?? null;
+    const confident = Boolean(
+      top && (
+        top._exactHit
+        || (top._hasFts && top._termCoverage >= 0.5 && top.score >= 3.5)
+        || (top._semSim >= 0.55 && top.score >= 3.2)
+      )
+    );
+
+    return {
+      query: cleanQuery,
+      results: scored.slice(0, limit).map(({ _exactHit, _termCoverage, _semSim, _hasFts, ...rest }) => rest),
+      total: scored.length,
+      tier: "index",
+      confident,
+      indexedCount: allRowsByKey.size,
+      embedder: preferredName,
+      elapsedMs: Date.now() - started
+    };
+  }
+}
