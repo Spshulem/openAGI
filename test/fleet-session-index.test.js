@@ -1002,3 +1002,73 @@ test("PR #455 Round 11 regressions: ignores nested Claude subagent transcripts a
   assert.equal(recDec.lastActivityAt, dec.toISOString());
   assert.match(recDec.outcome, /Resolved ruby_parent_task in December/);
 });
+
+test("PR #455 Round 12 regressions: Conductor routing metadata preserved in threadDetail, async Codex cards excluded from outcome, and stale embeddings rejected on content change", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-session-r12-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r12-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r12-home-"));
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  // 1. Persisted Conductor session retains conductorWorkspaceId/conductorSessionId & valid openChat URL in threadDetail().
+  const supervisor = new FleetSupervisor({ dataDir });
+  t.after(() => supervisor.stop());
+  await supervisor.sessionIndex.indexThreads([{
+    key: "conductor:ws_1:sess_9",
+    kind: "conductor",
+    id: "sess_9",
+    title: "Conductor hosted task",
+    state: "idle",
+    meta: { conductorWorkspaceId: "ws_1", conductorSessionId: "sess_9" }
+  }]);
+  const condDetail = supervisor.threadDetail("conductor:ws_1:sess_9");
+  assert.ok(condDetail?.openChat?.url, "Conductor deep link URL must survive index-only threadDetail hydration");
+  assert.match(condDetail.openChat.url, /^conductor:\/\//);
+
+  // 2. Async Codex agent_message card must NOT replace the preceding assistant reply in outcome.
+  const codexDir = path.join(home, ".codex", "sessions", "2026", "12", "04");
+  fs.mkdirSync(codexDir, { recursive: true });
+  const asyncId = "23232323-4545-6767-8989-abababababab";
+  fs.writeFileSync(path.join(codexDir, `rollout-2026-12-04-${asyncId}.jsonl`), [
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Ship jade_async_card fix" } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Shipped jade_async_card fix and tests pass." } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", delivery: "async", message: "Choose next option:\n- Continue\n- Stop" } })
+  ].join("\n") + "\n");
+  await supervisor.sessionIndex.refreshLocalTranscripts({ homeDir: home, force: true });
+  const asyncRec = await supervisor.sessionIndex.getSession(`codex:${asyncId}`);
+  assert.match(asyncRec.outcome, /Shipped jade_async_card fix/);
+  assert.doesNotMatch(asyncRec.outcome, /Choose next option/);
+
+  // 3. Stale embeddings from before a description edit must be rejected when embedBudget was exhausted.
+  const semanticEmbedder = {
+    name: "openai",
+    model: "test-v1",
+    dim: 4,
+    async embed(text) { return (await this.embedMany([text]))[0]; },
+    async embedMany(texts) {
+      return texts.map((t) => {
+        const l = String(t).toLowerCase();
+        if (/invoice|billing|payment/.test(l)) return [1, 0, 0, 0];
+        if (/audio|microphone|speaker/.test(l)) return [0, 1, 0, 0];
+        return [0, 0, 1, 0];
+      });
+    }
+  };
+  const index = new FleetSessionIndex({ dir, embedder: semanticEmbedder });
+  t.after(() => index.close());
+  await index.indexThreads([
+    { key: "paseo:s1.a1", kind: "paseo", title: "Invoice retry task", state: "idle" },
+    { key: "paseo:s1.a2", kind: "paseo", title: "Other task", state: "idle" }
+  ], { embedBudget: 10 });
+  // Edit BOTH sessions with embedBudget: 1 so a2 consumes the budget and a1 keeps a stale invoice vector on disk!
+  await index.indexThreads([
+    { key: "paseo:s1.a2", kind: "paseo", title: "Updated other task", state: "idle" },
+    { key: "paseo:s1.a1", kind: "paseo", title: "Audio speaker calibration", state: "idle" }
+  ], { embedBudget: 1 });
+  const paymentSearch = await index.searchHybrid("customer payment", { limit: 5 });
+  assert.equal(paymentSearch.results.some((r) => r.key === "paseo:s1.a1"), false, "stale pre-edit embedding must not match payment");
+  assert.equal(paymentSearch.confident, false);
+});

@@ -144,6 +144,10 @@ function matchesExactPr(recPrRefs, queryPrRefs, prNumberToken) {
   return false;
 }
 
+function descriptionContentHash(text) {
+  return crypto.createHash("sha256").update(String(text ?? "")).digest("hex").slice(0, 16);
+}
+
 function embedderIdentity(embedder) {
   const base = String(embedder?.name ?? "hash-bag").trim() || "hash-bag";
   const model = typeof embedder?.model === "string" && embedder.model.trim() ? embedder.model.trim() : null;
@@ -322,7 +326,13 @@ export function auditSessionRecord(thread, { cards = [], activeWork = [], transc
     host: thread?.host ?? thread?.meta?.host ?? null,
     project: thread?.project ?? thread?.meta?.project ?? null,
     serverId: thread?.meta?.serverId ?? null,
-    createdBySupervisor: Boolean(thread?.createdBySupervisor || thread?.meta?.createdBySupervisor)
+    createdBySupervisor: Boolean(thread?.createdBySupervisor || thread?.meta?.createdBySupervisor),
+    ...(thread?.meta?.conductorWorkspaceId ? { conductorWorkspaceId: thread.meta.conductorWorkspaceId } : {}),
+    ...(thread?.meta?.conductorSessionId ? { conductorSessionId: thread.meta.conductorSessionId } : {}),
+    ...(thread?.meta?.conductorHost ? { conductorHost: thread.meta.conductorHost } : {}),
+    ...(thread?.meta?.originator ? { originator: thread.meta.originator } : {}),
+    ...(thread?.meta?.paseoCwd ? { paseoCwd: thread.meta.paseoCwd } : {}),
+    ...(thread?.app ?? thread?.meta?.app ? { app: thread?.app ?? thread?.meta?.app } : {})
   };
 
   const fingerprint = crypto
@@ -422,6 +432,8 @@ export function extractTranscriptParts(rawText, { isMarkdown = false } = {}) {
       role = "assistant";
       content = obj.payload.content;
     } else if (obj.type === "event_msg" && ["user_message", "agent_message"].includes(obj.payload?.type ?? "")) {
+      // Match codexConversation() & src/fleet/sources/codex.js: async agent_message rows are question cards, not replies.
+      if (obj.payload.type === "agent_message" && obj.payload.delivery === "async") continue;
       role = obj.payload.type === "user_message" ? "user" : "assistant";
       content = obj.payload.message;
     } else if (obj.type === "event_msg" && obj.payload?.type === "item_completed" && obj.payload?.item) {
@@ -925,7 +937,7 @@ export class FleetSessionIndex {
     const queuedKeys = new Set();
     const consider = (key, text) => {
       if (needed.length >= embedBudget || !key || !text || queuedKeys.has(key)) return;
-      const hash = crypto.createHash("sha256").update(text).digest("hex").slice(0, 16);
+      const hash = descriptionContentHash(text);
       const prev = existing.get(key);
       if (prev && prev.embedder_name === embedderName && prev.content_hash === hash) return;
       queuedKeys.add(key);
@@ -1276,13 +1288,16 @@ export class FleetSessionIndex {
       if (this.fallback || !this.db) {
         storedEmbeddings = [...this.memoryEmbeddings.values()];
       } else {
-        storedEmbeddings = this.db.prepare(`SELECT key, embedder_name, vector_json FROM session_embeddings`).all();
+        storedEmbeddings = this.db.prepare(`SELECT key, embedder_name, content_hash, vector_json FROM session_embeddings`).all();
       }
     }
 
     const byEmbedder = new Map();
     for (const row of storedEmbeddings) {
-      if (!allRowsByKey.has(row.key)) continue;
+      const rec = allRowsByKey.get(row.key);
+      if (!rec) continue;
+      const expectedHash = descriptionContentHash(rec.description || rec.title);
+      if (row.content_hash !== expectedHash) continue;
       if (!byEmbedder.has(row.embedder_name)) byEmbedder.set(row.embedder_name, []);
       byEmbedder.get(row.embedder_name).push(row);
     }

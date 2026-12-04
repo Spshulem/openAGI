@@ -7232,7 +7232,7 @@ export class FleetSupervisor {
         ...thread,
         state: thread.excluded || thread.agentStatus || "idle",
         health: thread.error ? "red" : (matchingQuestions.length ? "yellow" : "gray"),
-        openChat: openChatFor(thread)
+        openChat: (thread.meta?.fromSessionIndex && thread.openChat) ? thread.openChat : openChatFor(thread)
       } : null)
       ?? (matchingQuestions.length ? {
         key: threadKey,
