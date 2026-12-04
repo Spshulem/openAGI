@@ -151,7 +151,15 @@ test("GoalContract drives ship_and_qa end-to-end: fix -> CI -> owner merge -> de
   assert.equal(v1.nextStage, "implement_and_verify");
 
   // Stage 2: PR open & green -> Hard Red Line owner merge gate (NEVER auto-merged!).
-  const prOpenGreen = { ref: "buildbetter-app/buildbetter#11200", state: "OPEN", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const prOpenGreen = {
+    ref: "buildbetter-app/buildbetter#11200",
+    state: "OPEN",
+    mergeable: "MERGEABLE",
+    mergeState: "CLEAN",
+    ci: { state: "SUCCESS" },
+    unresolvedThreads: 0,
+    codexReview: { reviewedHead: true }
+  };
   const t2 = { ...baseThread, lastAgentFull: "PR #11200 opened and CI is green." };
   const c2 = store.syncThread(t2, { pr: prOpenGreen });
   const v2 = evaluateGoalCompletion(c2, t2, { pr: prOpenGreen });
@@ -1150,4 +1158,126 @@ test("PR #459 Round 6 regressions: supervisor stage writes never reset continuat
   const unshippedContract = deriveGoalContract(unshippedThread);
   const unshippedVerdict = evaluateGoalCompletion(unshippedContract, unshippedThread);
   assert.notEqual(unshippedVerdict.verdict, "verified_done");
+});
+
+test("PR #459 Round 7 regressions: report-only QA scope, redeploy invalidates cached QA, full prReadiness merge gate, and owner-verified completed ActiveWork stops continuation", async () => {
+  // 1. Report-only QA scope must NOT emit fix_qa_bugs continuation.
+  const reportOnlyThread = {
+    key: "paseo:srv_local.qa_report_only",
+    title: "QA staging checkout",
+    agentStatus: "idle",
+    lastUserText: "Run QA on staging and report bugs only. Do not edit or fix anything.",
+    lastAgentFull: "QA found 2 regressions in checkout."
+  };
+  const roContract = deriveGoalContract(reportOnlyThread);
+  assert.equal(roContract.reportOnly, true);
+  const roVerdict = evaluateGoalCompletion(roContract, reportOnlyThread);
+  assert.equal(roVerdict.verdict, "waiting");
+
+  // 2. Redeploying a new build invalidates cached qaConfirmed from the previous build!
+  const redeployBase = {
+    key: "paseo:srv_local.redeploy_qa",
+    title: "Deploy and QA staging feature",
+    agentStatus: "idle",
+    lastUserText: "Merge and ship to staging, QA it, and enable globally.",
+    lastAgentAt: "2026-12-05T00:00:00.000Z",
+    lastAgentFull: "Deployed to staging. QA passed cleanly."
+  };
+  const cQa1 = deriveGoalContract(redeployBase);
+  assert.equal(cQa1.qaConfirmed, true);
+  const redeployTurn = {
+    ...redeployBase,
+    lastAgentAt: "2026-12-05T00:30:00.000Z",
+    lastAgentFull: "Redeployed to staging with a new build. Enabled globally."
+  };
+  const cQa2 = deriveGoalContract(redeployTurn, { existingContract: cQa1 });
+  assert.equal(cQa2.qaConfirmed, false, "redeployment without fresh QA must invalidate previous qaConfirmed");
+  const vQa2 = evaluateGoalCompletion(cQa2, redeployTurn);
+  assert.equal(vQa2.verdict, "continue_goal");
+  assert.equal(vQa2.nextStage, "qa");
+
+  // 3. Open PR with CI SUCCESS and 0 threads but codexReview.reviewedHead === false must NOT surface pr_merge gate!
+  const prNotCodexClean = {
+    ref: "acme/app#888",
+    state: "OPEN",
+    mergeable: "MERGEABLE",
+    mergeState: "CLEAN",
+    ci: { state: "SUCCESS" },
+    unresolvedThreads: 0,
+    codexReview: { reviewedHead: false }
+  };
+  const shipThread = {
+    key: "paseo:srv_local.ship_codex_wait",
+    title: "Ship PR #888 and QA",
+    agentStatus: "idle",
+    lastUserText: "Merge and ship PR #888 to staging and QA it.",
+    lastAgentFull: "PR #888 CI is green."
+  };
+  const shipContract = deriveGoalContract(shipThread, { pr: prNotCodexClean });
+  const shipVerdict = evaluateGoalCompletion(shipContract, shipThread, { pr: prNotCodexClean });
+  assert.notEqual(shipVerdict.ownerGate, "pr_merge", "unreviewed Codex head must not raise pr_merge gate");
+
+  // 4. Owner-verified ActiveWork completion (ownerConfirmedDone: true) prevents goal-contract-continue even if last report had an open milestone!
+  const now = Date.parse("2026-12-05T01:00:00.000Z");
+  const doneDir = tmpDir("round7-owner-done-");
+  const doneDelivered = [];
+  const doneThread = {
+    key: "paseo:srv_local.bench_owner_done",
+    kind: "paseo",
+    id: "bench_owner_done",
+    title: "Training benchmark suite",
+    repo: "acme/app",
+    agentStatus: "idle",
+    prRefs: [],
+    lastUserAt: new Date(now - 90 * 60_000).toISOString(),
+    lastUserText: "Complete all training benchmarks E0-E3",
+    lastAgentAt: new Date(now - 30 * 60_000).toISOString(),
+    lastActivityAt: new Date(now - 30 * 60_000).toISOString(),
+    lastAgentText: "- **E3:** has not started.",
+    lastAgentFull: "- **E3:** has not started.",
+    meta: { serverId: "srv_local", historyKnown: true }
+  };
+  const doneSup = new FleetSupervisor({
+    dataDir: doneDir,
+    config: {
+      enabled: true,
+      mode: "auto",
+      paseo: { enabled: true, only: true },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => now,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [doneThread],
+      executor: {
+        deliver: async (req) => { doneDelivered.push(req); return { status: "sent", route: req.route }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  doneSup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(now).toISOString() });
+  doneSup.knownThreads.set(doneThread.key, doneThread);
+  doneSup.trackWork({
+    project: "app",
+    goal: "Complete all training benchmarks E0-E3",
+    doneCriteria: "Benchmarks verified",
+    threadKey: doneThread.key,
+    permittedNudges: "resume_owner"
+  });
+  const trackedId = doneSup.activeWork.state.items[0].id;
+  await doneSup.activeWork.verifyGoalProgress({ id: trackedId, ownerConfirmedDone: true, evidenceSummary: "Owner marked complete" });
+  await doneSup.tick({ reason: "test" });
+  assert.equal(doneDelivered.length, 0, "owner-verified ActiveWork completion must prevent goal-contract-continue");
+  assert.equal(doneSup.goalContracts.get(doneThread.key)?.status, "verified_done");
+  doneSup.stop();
 });

@@ -5835,7 +5835,37 @@ export class FleetSupervisor {
       const hasRealAsk = asks.some((a) => a?.threadKey === thread.key && a?.question?.kind !== "completed");
       if (hasRealAsk) continue;
 
-      // Honor linked ActiveWork item nudge permissions, snooze, and completion state.
+      // Honor linked ActiveWork item nudge permissions, snooze, and completion state
+      // (including recently owner-verified completed items that findActiveGoalForThread filters out).
+      const completedLinkedGoal = activeGoal
+        ? null
+        : (() => {
+            try {
+              const allItems = this.activeWork?.state?.items ?? [];
+              const prKey = String(itemPr?.ref ?? thread.prRefs?.[0] ?? "").toLowerCase();
+              const matches = allItems.filter((it) =>
+                it
+                && (it.state === "done" || it.outcomeVerified === true)
+                && (it.owner?.threadKey === thread.key || (prKey && String(it.prRef ?? "").toLowerCase() === prKey))
+              );
+              if (!matches.length) return null;
+              matches.sort((a, b) => (Date.parse(b.completedAt ?? b.updatedAt ?? "") || 0) - (Date.parse(a.completedAt ?? a.updatedAt ?? "") || 0));
+              return matches[0];
+            } catch {
+              return null;
+            }
+          })();
+      if (completedLinkedGoal) {
+        const doneAtMs = Date.parse(completedLinkedGoal.completedAt ?? completedLinkedGoal.updatedAt ?? "") || 0;
+        const latestOwnerMs = !String(thread.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
+          ? (Date.parse(thread.lastUserAt ?? "") || 0)
+          : 0;
+        if (doneAtMs === 0 || latestOwnerMs <= doneAtMs + 1000) {
+          removeGenericGoalContinuation(thread.key);
+          this.goalContracts.markStatus(thread.key, "verified_done", { currentStage: "verified_done", at: started });
+          continue;
+        }
+      }
       if (activeGoal && (activeGoal.state === "done" || activeGoal.outcomeVerified === true)) continue;
       const activeGoalAllowsAutoContinue = !activeGoal
         || (activeGoal.permittedNudges === "resume_owner" && goalAcceptsAutoContinuation(activeGoal, started));
@@ -5845,7 +5875,7 @@ export class FleetSupervisor {
       const lastAgentMs = Date.parse(thread.lastAgentAt ?? "") || 0;
       if (lastUserMs > 0 && lastAgentMs > 0 && lastUserMs > lastAgentMs + 1000) continue;
 
-      const verdict = evaluateGoalCompletion(contract, thread, { pr, now: started });
+      const verdict = evaluateGoalCompletion(contract, thread, { pr, classified, now: started });
       if (verdict.verdict === "verified_done") {
         removeGenericGoalContinuation(thread.key);
         this.goalContracts.markStatus(thread.key, "verified_done", { currentStage: "verified_done", at: started });

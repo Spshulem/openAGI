@@ -9,7 +9,7 @@
 
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
-import { deliberateStop } from "./classify.js";
+import { deliberateStop, prReadiness } from "./classify.js";
 import { SUPERVISOR_PREFIX, clampText, redactSecrets, shortHash } from "./contracts.js";
 import { checkHardRedLine } from "./precedent-memory.js";
 
@@ -27,6 +27,7 @@ const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|
 const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it|to\s+staging|to\s+prod|and\s+qa|and\s+verify)|ship\s+and\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
 const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|(?:do\s+not|don['’]?t|never)\s+(?:merge|deploy|ship)|without\s+(?:merging|deploying)|hold\s+(?:deploy(?:ment)?|off\s+on\s+deploy(?:ing|ment)?)|wait\s+(?:to|before)\s+deploy(?:ing)?|deploy\s+only\s+after\s+(?:i|owner)\s+approve)\b/i;
 const LOCAL_ONLY_OWNER_SCOPE_RE = /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:push(?:ing)?|pr\b|pull\s+request|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr)|no\s+(?:pr\b|pull\s+request|push))\b/i;
+const REPORT_ONLY_OWNER_SCOPE_RE = /\b(?:report\s+(?:bugs?\s+|issues?\s+|findings?\s+)?only|read[- ]?only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:fix(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?|change\s+code|touch\s+code))\b/i;
 const OWNER_STOP_CONTINUATION_RE = /\b(?:(?:do\s+not|don['’]?t|never|stop)\s+(?:continue|keep\s+going|auto[- ]?continue|proceed(?:ing)?|working\s+on\s+this)|stop\s+(?:after\s+this|here)|only\s+do\s+this\s+step|one\s+step\s+at\s+a\s+time|hold\s+off|wait\s+for\s+me)\b/i;
 
 const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|lookup|probe|unblock|rebase|sync)|check\s+succeeded|i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|unblocked\s+(?:it|the\s+check))\b/i;
@@ -250,6 +251,7 @@ export function deriveGoalContract(
     : "";
   const ownerScopeText = [combinedIntent, latestOwnerText].filter(Boolean).join("\n");
   const localOnly = LOCAL_ONLY_OWNER_SCOPE_RE.test(ownerScopeText);
+  const reportOnly = REPORT_ONLY_OWNER_SCOPE_RE.test(ownerScopeText);
   const ownerStoppedContinuation = OWNER_STOP_CONTINUATION_RE.test(latestOwnerText)
     || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.goal ?? "")
     || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.doneCriteria ?? "");
@@ -269,8 +271,9 @@ export function deriveGoalContract(
   const latestReport = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "");
   const extractedMilestones = extractMilestonesFromText(latestReport);
 
-  // Persist confirmed deployment & QA evidence across turns unless the report
-  // explicitly says deployment/QA has not started yet (or a new open PR started).
+  // Persist confirmed deployment & QA evidence across turns, bound to the
+  // verified deploy/build identity so any subsequent redeploy or new PR head
+  // invalidates cached QA confirmation until the new build is QA'd.
   const deployedNow = DEPLOYED_EVIDENCE_RE.test(latestReport) && !DEPLOY_NOT_STARTED_RE.test(latestReport);
   const deployedConfirmed = DEPLOY_NOT_STARTED_RE.test(latestReport)
     ? false
@@ -278,9 +281,24 @@ export function deriveGoalContract(
   const qaNotStartedNow = QA_NOT_STARTED_RE.test(latestReport);
   const qaUnresolvedNow = hasUnresolvedQaBugsIn(latestReport);
   const qaPassedNow = hasAffirmativeSentenceMatch(latestReport, QA_PASSED_RE) && !qaNotStartedNow && !qaUnresolvedNow;
-  const qaConfirmed = (qaNotStartedNow || qaUnresolvedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN")
+  const currentDeployMarker = deployedNow
+    ? shortHash(JSON.stringify({ prHead: pr?.headOid ?? null, at: thread?.lastAgentAt ?? null, report: latestReport.slice(0, 300) }))
+    : (existingContract?.lastDeployMarker ?? null);
+  const prHeadChangedSinceQa = Boolean(
+    pr?.headOid && existingContract?.qaVerifiedPrHead && pr.headOid !== existingContract.qaVerifiedPrHead
+  );
+  const redeployedWithoutQa = Boolean(
+    deployedNow && !qaPassedNow && currentDeployMarker !== existingContract?.qaVerifiedDeployMarker
+  );
+  const qaConfirmed = (qaNotStartedNow || qaUnresolvedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN" || prHeadChangedSinceQa || redeployedWithoutQa)
     ? false
     : Boolean((qaPassedNow && deployedConfirmed) || (existingContract?.qaConfirmed && deployedConfirmed));
+  const qaVerifiedDeployMarker = qaConfirmed
+    ? (qaPassedNow ? currentDeployMarker : (existingContract?.qaVerifiedDeployMarker ?? currentDeployMarker))
+    : null;
+  const qaVerifiedPrHead = qaConfirmed
+    ? (qaPassedNow ? (pr?.headOid ?? existingContract?.qaVerifiedPrHead ?? null) : (existingContract?.qaVerifiedPrHead ?? null))
+    : null;
 
   // Merge extracted milestones onto existing milestones (preserving previously tracked milestones).
   const milestoneMap = new Map((existingContract?.milestones ?? []).map((m) => [m.label.toLowerCase(), { ...m }]));
@@ -340,9 +358,13 @@ export function deriveGoalContract(
     requiresPublicStoreReview,
     testflightOnly,
     localOnly,
+    reportOnly,
     deployAuthorized,
     deployedConfirmed,
+    lastDeployMarker: currentDeployMarker,
     qaConfirmed,
+    qaVerifiedDeployMarker,
+    qaVerifiedPrHead,
     autoContinue,
     continuationCount: Number(existingContract?.continuationCount ?? 0),
     lastContinuationAt: existingContract?.lastContinuationAt ?? null,
@@ -384,7 +406,7 @@ function buildGoalContinuationMessage(contract, { nextStage, openMilestones = []
 export function evaluateGoalCompletion(
   contract,
   thread,
-  { pr = null, diagnosis = null, now = Date.now(), maxContinuations = DEFAULT_MAX_GOAL_CONTINUATIONS } = {}
+  { pr = null, classified = null, diagnosis = null, now = Date.now(), maxContinuations = DEFAULT_MAX_GOAL_CONTINUATIONS } = {}
 ) {
   if (!contract || !thread) return { verdict: "waiting", reason: "missing contract or thread" };
   if (thread.archived || thread.excluded || deliberateStop(thread) || !contract.autoContinue) {
@@ -443,6 +465,10 @@ export function evaluateGoalCompletion(
   const localOnlyScope = Boolean(
     contract.localOnly
     || LOCAL_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}\n${latestOwnerMsg}`)
+  );
+  const reportOnlyScope = Boolean(
+    contract.reportOnly
+    || REPORT_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}\n${latestOwnerMsg}`)
   );
 
   // 2. Workflow-stage verification for `store_submission` pipelines
@@ -523,16 +549,22 @@ export function evaluateGoalCompletion(
   // 3. Workflow-stage verification for `ship_and_qa` pipelines (Fix -> CI -> Merge -> Deploy -> QA -> Fix QA Bugs -> Global Rollout).
   if (contract.workflowKind === "ship_and_qa") {
     const prMerged = pr?.state === "MERGED" || PR_MERGED_TEXT_RE.test(latestText);
-    const prOpenGreen = pr?.state === "OPEN" && pr?.ci?.state === "SUCCESS" && Number(pr?.unresolvedThreads ?? 0) === 0;
+    const prOpenGreen = pr?.state === "OPEN"
+      ? Boolean(classified?.readiness ? classified.readiness.ready : prReadiness(pr).ready)
+      : false;
     const deployNotStarted = DEPLOY_NOT_STARTED_RE.test(latestText);
     const deployedNow = DEPLOYED_EVIDENCE_RE.test(latestText) && !deployNotStarted;
     const deployed = (Boolean(contract.deployedConfirmed) || deployedNow) && !deployNotStarted;
     const qaNotStarted = QA_NOT_STARTED_RE.test(latestText);
     const hasUnresolvedQaBugs = hasUnresolvedQaBugsIn(latestText);
     const qaPassedNow = hasAffirmativeSentenceMatch(latestText, QA_PASSED_RE) && !qaNotStarted;
-    const qaVerified = (qaPassedNow || Boolean(contract.qaConfirmed)) && !qaNotStarted && !hasUnresolvedQaBugs;
+    const freshDeployUnverified = deployedNow && !qaPassedNow && (
+      !contract.qaConfirmed
+      || shortHash(JSON.stringify({ prHead: pr?.headOid ?? null, at: thread?.lastAgentAt ?? null, report: latestText.slice(0, 300) })) !== contract.qaVerifiedDeployMarker
+    );
+    const qaVerified = (qaPassedNow || (Boolean(contract.qaConfirmed) && !freshDeployUnverified)) && !qaNotStarted && !hasUnresolvedQaBugs;
 
-    // 3a. Global rollout already completed (requires affirmative non-negated rollout, deployment evidence, AND confirmed QA verification) -> verified_done!
+    // 3a. Global rollout already completed (requires affirmative non-negated rollout, deployment evidence, AND confirmed QA verification on the current deployed build) -> verified_done!
     if (hasAffirmativeSentenceMatch(latestText, GLOBAL_ROLLOUT_DONE_RE) && deployed && qaVerified) {
       return {
         verdict: "verified_done",
@@ -542,8 +574,16 @@ export function evaluateGoalCompletion(
       };
     }
 
-    // 3b. QA found unresolved bugs (even if another part of QA passed!) -> keep going to fix bugs & re-QA!
+    // 3b. QA found unresolved bugs (even if another part of QA passed!) -> keep going to fix bugs & re-QA (unless owner requested report-only scope)!
     if (hasUnresolvedQaBugs) {
+      if (reportOnlyScope) {
+        return {
+          verdict: "waiting",
+          currentStage: "qa",
+          openMilestones,
+          reason: "QA bugs reported under owner's report-only scope; not auto-fixing"
+        };
+      }
       return makeContinuationOrEscalate(contract, {
         currentStage: "qa",
         nextStage: "fix_qa_bugs",
