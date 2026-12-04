@@ -359,6 +359,29 @@ export class RemoteFleetSupervisor {
     return state;
   }
 
+  activityEvidence(now = Date.now()) {
+    const { snapshot, freshness, enabled, organization } = this.state;
+    const unreachable = !this.questionsAuthoritative;
+    const mirroredQuestions = unreachable ? [] : (this.state.questions ?? []);
+    // Self-fix decisions live on the main server even when the fleet
+    // computer is remote. Use the store's read-only activity view so expired
+    // questions are omitted without mutating it, then apply the same snooze
+    // filtering used by getState(). Keep them available during a fleet
+    // outage; the resulting summary remains partial because mirrored
+    // questions are not authoritative.
+    const localQuestions = this.selfFixHub?.store?.activityQuestions?.(now)
+      ?.filter((question) => !isQuestionSnoozed(question, now)) ?? [];
+    const questionsById = new Map();
+    for (const question of [...mirroredQuestions, ...localQuestions]) {
+      if (!question?.id || mergeCardBlocked(this.terminalPrs, question)) continue;
+      questionsById.set(question.id, question);
+    }
+    const questions = [...questionsById.values()];
+    return { snapshot, questions, questionsAuthoritative: !unreachable, enabled, organization,
+      freshness: freshness ? ageFreshness(freshness, { now, unreachable: unreachable ? "Fleet computer unreachable" : null }) : null,
+      terminalPrs: this.terminalPrs, remote: true, unreachable };
+  }
+
   getState() {
     const state = structuredClone(this.state);
     this.withoutMergedCards(state);
@@ -535,7 +558,14 @@ export class RemoteFleetSupervisor {
         : classifyFleetRequestError(error, { reached, status });
       // Only a computer that could not be reached is an outage. One that
       // answered with its own error is up: its state was applied above.
-      if (failure.kind === 'unreachable' && sequence >= this.appliedSequence) this.state.lastError = failure.message;
+      if (failure.kind === 'unreachable' && sequence >= this.appliedSequence) {
+        this.state.lastError = failure.message;
+        // A previously successful mirror is no longer authoritative after a
+        // connection failure. Keep its cached rows for partial/stale display,
+        // but make activity evidence and mode confirmation fail closed until
+        // a later request succeeds.
+        this.questionsAuthoritative = false;
+      }
       // The 30 s state poll is left out: an outage would fill the log with it.
       if (!nonOutageError && !(method === 'GET' && path === '/fleet/api/state')) this.recordAttempt({ method, path, status, reached, ...failure });
       // Preserve the last snapshot/questions through connection outages, and never

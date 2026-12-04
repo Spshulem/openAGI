@@ -463,6 +463,10 @@ function liveSinceMs(question) {
   return Math.max(toMs(question.liveSince ?? question.createdAt, 0), toMs(question.snoozedUntil, 0));
 }
 
+function questionHasExpired(question, now) {
+  return now - liveSinceMs(question) >= QUESTION_TTL_MS;
+}
+
 // An open question the owner snoozed (Later) and whose snooze has not ended:
 // off every list, count and push until then. It needs no wake-up job: the
 // state compares times, so it is back on the first read after.
@@ -1194,6 +1198,11 @@ export class FleetStore {
       .map((q) => ({ ...q }));
   }
 
+  // Activity reporting projects expiry without retiring a question.
+  activityQuestions(now = this.now()) {
+    return this.state.questions.filter((q) => q.status === "open" && !questionHasExpired(q, now));
+  }
+
   question(id) {
     this._expireQuestions(this.now());
     const question = this._findQuestion(id);
@@ -1825,7 +1834,7 @@ export class FleetStore {
     let changed = false;
     for (const question of this.state.questions) {
       if (question.status !== "open") continue;
-      if (now - liveSinceMs(question) < QUESTION_TTL_MS) continue;
+      if (!questionHasExpired(question, now)) continue;
       question.status = "expired";
       question.expiredAt = iso(now);
       question.updatedAt = iso(now);

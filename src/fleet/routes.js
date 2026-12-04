@@ -8,6 +8,7 @@ import { FIX_AREAS } from "./feedback.js";
 import { DEADLINE_MARGIN_MS } from "./ui-delivery.js";
 import { SupervisorWalkthrough, WalkthroughError } from "./walkthrough.js";
 import { CatchUpCursor, buildCatchUp, catchUpActionsFrom, catchUpOutcomesFrom } from "./catch-up.js";
+import { summarizeSupervisorActivity } from "./activity-summary.js";
 
 const CATCH_UP_OUTCOME_WINDOW = 60;
 const CATCH_UP_ACTION_WINDOW = 50;
@@ -200,7 +201,7 @@ async function readObject(readBody) {
   }
 }
 
-export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS } = {}) {
+export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS } = {}) {
   const walkthrough = supervisor ? new SupervisorWalkthrough({ dataDir: dataDir ?? supervisor.dataDir }) : null;
   const acts = new ActIdempotency({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
   const catchUpCursor = new CatchUpCursor({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
@@ -293,9 +294,24 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
       : (actorVia ?? null);
     const sendOptions = { deadlineAt };
     if (!pathname.startsWith(PREFIX)) return null;
-    if (!supervisor) return fail(503, "Fleet supervisor is not available.");
     const parts = pathname.slice(PREFIX.length).split("/");
     try {
+      if (parts.length === 1 && parts[0] === "activity-summary") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        const days = url?.searchParams?.get("days") ?? "7";
+        const group = url?.searchParams?.get("group") ?? (days === "30" ? "week" : "day");
+        const project = (url?.searchParams?.get("project") ?? "").trim().toLowerCase();
+        if (!["7", "30"].includes(days) || !["day", "week"].includes(group) || project.length > 80) {
+          return fail(400, "Use 7 or 30 days, day or week, and a project of at most 80 characters.");
+        }
+        const now = typeof supervisor?.now === "function" ? supervisor.now() : Date.now();
+        return ok(summarizeSupervisorActivity({
+          receipts: pendingActions?.activityReceipts?.() ?? null,
+          evidence: supervisor?.activityEvidence?.(now) ?? {},
+          days: Number(days), group, project, now
+        }));
+      }
+      if (!supervisor) return fail(503, "Fleet supervisor is not available.");
       if (parts.length === 1 && parts[0] === "diagnose") {
         if (method !== "GET") return fail(405, "Use GET.");
         if (typeof supervisor.diagnose !== "function") return fail(503, "Diagnose is not available.");
