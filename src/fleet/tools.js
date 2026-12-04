@@ -25,6 +25,7 @@ import {
   scrubSecretsFromSession,
   scrubSecretsFromTasks,
   scrubSecretsFromText,
+  scrubSecretsFromVectorStore,
   verifyOwnerSecretsProvenance
 } from "./secret-handoff.js";
 
@@ -1184,13 +1185,22 @@ export function registerFleetTools(registry, supervisor) {
           confirmed: true
         });
         let scrubbedSession = { scrubbed: false, scrubbedMessagesCount: 0, scrubbedArchiveChunksCount: 0 };
-        let scrubbedMemory = { scrubbed: false, scrubbedItemsCount: 0 };
+        let scrubbedMemory = { scrubbed: false, scrubbedItemsCount: 0, scrubbedIds: [], scrubbedVectorsCount: 0 };
+        let scrubbedVectors = { scrubbed: false, scrubbedVectorsCount: 0 };
         let scrubbedOutcomes = { scrubbed: false, scrubbedOutcomesCount: 0 };
         let scrubbedTasks = { scrubbed: false, scrubbedTasksCount: 0 };
         let scrubbedIndexCount = 0;
         if (res?.ok && args.scrubHistory !== false) {
           scrubbedSession = scrubSecretsFromSession(runtimeRef?.agentHost?.store, sessionId, secrets);
-          scrubbedMemory = scrubSecretsFromMemory(runtimeRef?.memory, sessionId, secrets);
+          scrubbedMemory = scrubSecretsFromMemory(runtimeRef?.memory, sessionId, secrets, { vectorStore: runtimeRef?.vectorStore ?? null });
+          if (!runtimeRef?.memory && runtimeRef?.vectorStore) {
+            scrubbedVectors = scrubSecretsFromVectorStore(runtimeRef.vectorStore, secrets);
+          } else {
+            scrubbedVectors = {
+              scrubbed: (scrubbedMemory.scrubbedVectorsCount ?? 0) > 0,
+              scrubbedVectorsCount: scrubbedMemory.scrubbedVectorsCount ?? 0
+            };
+          }
           scrubbedOutcomes = scrubSecretsFromOutcomes(runtimeRef?.outcomes, sessionId, secrets);
           scrubbedTasks = scrubSecretsFromTasks(runtimeRef?.tasks, sessionId, secrets);
           if (sessionId && typeof runtimeRef?.sessionIndex?.scrubSession === "function") {
@@ -1208,10 +1218,11 @@ export function registerFleetTools(registry, supervisor) {
         }
         return {
           ...res,
-          scrubbedFromSupervisorHistory: scrubbedSession.scrubbed || scrubbedMemory.scrubbed || scrubbedOutcomes.scrubbed || scrubbedTasks.scrubbed || scrubbedIndexCount > 0,
+          scrubbedFromSupervisorHistory: scrubbedSession.scrubbed || scrubbedMemory.scrubbed || scrubbedVectors.scrubbed || scrubbedOutcomes.scrubbed || scrubbedTasks.scrubbed || scrubbedIndexCount > 0,
           scrubbedMessagesCount: scrubbedSession.scrubbedMessagesCount,
           scrubbedArchiveChunksCount: scrubbedSession.scrubbedArchiveChunksCount ?? 0,
           scrubbedMemoryItemsCount: scrubbedMemory.scrubbedItemsCount,
+          scrubbedVectorsCount: scrubbedVectors.scrubbedVectorsCount,
           scrubbedOutcomesCount: scrubbedOutcomes.scrubbedOutcomesCount,
           scrubbedTasksCount: scrubbedTasks.scrubbedTasksCount,
           scrubbedIndexRowsCount: scrubbedIndexCount

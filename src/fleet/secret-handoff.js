@@ -246,11 +246,49 @@ export function scrubSecretsFromSession(agentStore, sessionId, secrets = []) {
   return { scrubbed: scrubbedMessagesCount > 0, scrubbedMessagesCount, scrubbedArchiveChunksCount };
 }
 
-export function scrubSecretsFromMemory(memory, sessionId, secrets = []) {
-  if (!memory || !sessionId) return { scrubbed: false, scrubbedItemsCount: 0 };
+export function scrubSecretsFromVectorStore(vectorStore, secrets = [], { scrubbedIds = null } = {}) {
+  if (!vectorStore || typeof vectorStore.delete !== "function") {
+    return { scrubbed: false, scrubbedVectorsCount: 0 };
+  }
   const entries = (Array.isArray(secrets) ? secrets : []).filter((s) => s && typeof s.value === "string" && s.value.length > 0);
-  if (entries.length === 0) return { scrubbed: false, scrubbedItemsCount: 0 };
+  if (entries.length === 0) return { scrubbed: false, scrubbedVectorsCount: 0 };
+  let scrubbedVectorsCount = 0;
+  const deletedKeys = new Set();
+  const deleteKey = (namespace, id) => {
+    const k = `${namespace}:${id}`;
+    if (deletedKeys.has(k)) return;
+    deletedKeys.add(k);
+    const hadPending = Boolean(vectorStore.pendingWrites instanceof Map && vectorStore.pendingWrites.has(k));
+    const removed = vectorStore.delete(namespace, id);
+    if (removed || hadPending) scrubbedVectorsCount += 1;
+  };
+  if (scrubbedIds) {
+    for (const id of scrubbedIds) {
+      if (typeof id !== "string" || !id) continue;
+      deleteKey("principle", id);
+      deleteKey("memory", id);
+    }
+  }
+  if (vectorStore.entries instanceof Map) {
+    for (const entry of [...vectorStore.entries.values()]) {
+      if (!entry || !["principle", "memory"].includes(entry.namespace)) continue;
+      const textHit = typeof entry.text === "string" && scrubSecretsFromText(entry.text, entries) !== entry.text;
+      const payloadTitle = typeof entry.payload?.title === "string" ? entry.payload.title : "";
+      const payloadHit = Boolean(payloadTitle && scrubSecretsFromText(payloadTitle, entries) !== payloadTitle);
+      if (textHit || payloadHit) {
+        deleteKey(entry.namespace, entry.id);
+      }
+    }
+  }
+  return { scrubbed: scrubbedVectorsCount > 0, scrubbedVectorsCount };
+}
+
+export function scrubSecretsFromMemory(memory, sessionId, secrets = [], { vectorStore = null } = {}) {
+  if (!memory || !sessionId) return { scrubbed: false, scrubbedItemsCount: 0, scrubbedIds: [], scrubbedVectorsCount: 0 };
+  const entries = (Array.isArray(secrets) ? secrets : []).filter((s) => s && typeof s.value === "string" && s.value.length > 0);
+  if (entries.length === 0) return { scrubbed: false, scrubbedItemsCount: 0, scrubbedIds: [], scrubbedVectorsCount: 0 };
   let scrubbedItemsCount = 0;
+  const scrubbedIds = new Set();
   if (memory.items instanceof Map) {
     for (const item of memory.items.values()) {
       if (!item || typeof item.content !== "string") continue;
@@ -258,6 +296,7 @@ export function scrubSecretsFromMemory(memory, sessionId, secrets = []) {
       const nextContent = scrubSecretsFromText(item.content, entries);
       if (nextContent !== item.content) {
         item.content = nextContent;
+        if (typeof item.id === "string" && item.id) scrubbedIds.add(item.id);
         scrubbedItemsCount += 1;
       }
     }
@@ -280,6 +319,7 @@ export function scrubSecretsFromMemory(memory, sessionId, secrets = []) {
             const next = scrubSecretsFromText(parsed.payload.item.content, entries);
             if (next !== parsed.payload.item.content) {
               parsed.payload.item.content = next;
+              if (typeof parsed.payload.item.id === "string" && parsed.payload.item.id) scrubbedIds.add(parsed.payload.item.id);
               lineChanged = true;
             }
           }
@@ -303,7 +343,15 @@ export function scrubSecretsFromMemory(memory, sessionId, secrets = []) {
       }
     } catch { /* best-effort event log scrub */ }
   }
-  return { scrubbed: scrubbedItemsCount > 0, scrubbedItemsCount };
+  const vecRes = vectorStore
+    ? scrubSecretsFromVectorStore(vectorStore, entries, { scrubbedIds })
+    : { scrubbed: false, scrubbedVectorsCount: 0 };
+  return {
+    scrubbed: scrubbedItemsCount > 0 || vecRes.scrubbed,
+    scrubbedItemsCount,
+    scrubbedIds: [...scrubbedIds],
+    scrubbedVectorsCount: vecRes.scrubbedVectorsCount
+  };
 }
 
 function scrubOutcomeRecordTextFields(outcome, entries) {

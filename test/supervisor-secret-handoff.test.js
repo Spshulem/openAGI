@@ -1247,3 +1247,110 @@ test("Codex #450 Round 4 fixes: multiline PEM secrets replaced before whitespace
   assert.match(reloadedChatTask.title, /\[secret handed off as TEMP_PASS — scrubbed\]/);
   assert.match(reloadedChatTask.sourceMeta.snippet, /\[secret handed off as TEMP_PASS — scrubbed\]/);
 });
+
+test("Codex #450 Round 5 fix: scrubbing memory removes condensed principle vectors and cancels in-flight vector upserts", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const { VectorStore } = await import("../src/vector-store.js");
+  const targetKey = "paseo:srv_eval.voice_vec";
+  const sessionId = "devices:supervisor:main";
+  const secretVal = "nk_vector_principle_secret_445566";
+
+  let releasePendingEmbed = null;
+  let embedCalls = 0;
+  const embedder = {
+    dim: 4,
+    async embed() {
+      embedCalls += 1;
+      if (embedCalls === 2) {
+        await new Promise((resolve) => { releasePendingEmbed = resolve; });
+      }
+      return [0.5, 0.5, 0.5, 0.5];
+    }
+  };
+
+  const memory = new FileBackedMemorySystem({ dir: path.join(dir, "memory") });
+  const vectorStore = new VectorStore({ dir: path.join(dir, "vectors"), embedder });
+  const agentStore = new FileBackedAgentStore({ dir: path.join(dir, "agent-host") });
+  const pendingActions = new PendingActionStore({ dir: path.join(dir, "pending-actions") });
+  const owner = ownerPrincipal("owner");
+
+  // Seed two principle memory items: one already indexed in vectors/store.json, one with an in-flight upsert!
+  const indexedItem = memory.remember({
+    source: "condenser",
+    scope: "main",
+    tier: "principle",
+    content: `Always use ${secretVal} for voice eval`,
+    metadata: { sessionId }
+  });
+  await vectorStore.upsert("principle", indexedItem.id, indexedItem.content, { scope: "main" });
+  assert.equal(fs.readFileSync(vectorStore.path, "utf8").includes(secretVal), true);
+
+  const pendingItem = memory.remember({
+    source: "condenser",
+    scope: "main",
+    tier: "principle",
+    content: `Pending principle holding ${secretVal}`,
+    metadata: { sessionId }
+  });
+  const inFlightUpsert = vectorStore.upsert("principle", pendingItem.id, pendingItem.content, { scope: "main" });
+
+  const runtime = { agentHost: { store: agentStore }, memory, vectorStore, pendingActions, tools: null };
+  const sup = makeMockSupervisor(dir, {
+    runtime,
+    threads: [{
+      key: targetKey,
+      kind: "paseo",
+      id: "voice_vec",
+      workspace: "voice-eval",
+      title: "Voice Eval Vec",
+      agentStatus: "idle",
+      meta: { serverId: "srv_eval", paseoCwd: "/home/dev/voice-eval" }
+    }]
+  });
+  const uploadHost = {
+    uploadFile: async ({ fileName, bytes }) => ({
+      file: { id: "up_vec", path: `/home/dev/.paseo/uploads/${fileName}`, size: Buffer.from(bytes).length }
+    })
+  };
+  sup.paseoFactory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "srv_eval" }, hosts: [] }), client: () => uploadHost },
+    ...uploadHost
+  });
+
+  const registry = new ToolRegistry();
+  registry.pendingActions = pendingActions;
+  runtime.tools = registry;
+  registerFleetTools(registry, sup);
+
+  const res = await registry.invoke("fleet_deliver_secret", {
+    key: targetKey,
+    envName: "EVAL_API_KEY",
+    value: secretVal,
+    instruction: "Run eval"
+  }, {
+    sessionId,
+    runtime,
+    __owner: owner,
+    __turn: {
+      untrusted: false,
+      intent: `Send key ${secretVal} to Voice Eval Vec`,
+      rawOwnerText: `Send key ${secretVal} to Voice Eval Vec`,
+      isSupervisorThread: true,
+      scrubSecrets: []
+    }
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.result.ok, true);
+  assert.equal(res.result.scrubbedVectorsCount, 2);
+
+  // Now let the in-flight embed resolve — its write MUST have been cancelled so it NEVER lands on disk!
+  releasePendingEmbed?.();
+  await inFlightUpsert;
+
+  assert.equal(vectorStore.list("principle").length, 0);
+  assert.equal(fs.readFileSync(vectorStore.path, "utf8").includes(secretVal), false);
+});
