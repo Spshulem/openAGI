@@ -248,13 +248,17 @@ export class CodingWriteRouter {
             ? chat.executionBinding.externalRef.split(":")[1]
             : "")
       ).toLowerCase();
+      const userEventKey = `openagi:${chatId}:${requestId}:user`;
+      // Record the user prompt in canonical history without granting a direct
+      // native-reconciliation allowance yet; only confirmed submissions become
+      // eligible so pre-submit failures (e.g., auth/init errors) cannot suppress
+      // later identical native messages.
       await this.store.appendEvent(chatId, {
         type: "message",
         role: "user",
         text,
         executedBy: `${chat.executionState}:${runnerKey}`,
-        ...(runnerKey === "direct" && userProviderNorm ? { sourceChannel: `direct:${userProviderNorm}` } : {}),
-        sourceEventKey: `openagi:${chatId}:${requestId}:user`
+        sourceEventKey: userEventKey
       }, { dedupe: true });
 
       if (turnController.signal.aborted) {
@@ -306,21 +310,43 @@ export class CodingWriteRouter {
         }
       };
 
-      const result = await runner.sendTurn({
-        chat,
-        workspace,
-        requestId,
-        text,
-        senderDevice,
-        activeTurnBehavior,
-        fencingToken: lease.fencingToken,
-        signal: turnController.signal,
-        onDelta: (delta) => {
-          if (leaseLostError) throw leaseLostError;
-          this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
-          emitSafeDelta(delta);
+      let result;
+      try {
+        result = await runner.sendTurn({
+          chat,
+          workspace,
+          requestId,
+          text,
+          senderDevice,
+          activeTurnBehavior,
+          fencingToken: lease.fencingToken,
+          signal: turnController.signal,
+          onDelta: (delta) => {
+            if (leaseLostError) throw leaseLostError;
+            this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
+            emitSafeDelta(delta);
+          }
+        });
+      } catch (err) {
+        if (runnerKey === "direct" && userProviderNorm && err?.promptSubmitted === true) {
+          this.store.recordDirectReconciliation?.(chatId, {
+            provider: userProviderNorm,
+            role: "user",
+            text,
+            sourceEventKey: userEventKey
+          });
         }
-      });
+        throw err;
+      }
+
+      if (runnerKey === "direct" && userProviderNorm && result?.promptSubmitted !== false) {
+        this.store.recordDirectReconciliation?.(chatId, {
+          provider: userProviderNorm,
+          role: "user",
+          text,
+          sourceEventKey: userEventKey
+        });
+      }
 
       if (leaseLostError) throw leaseLostError;
       this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });

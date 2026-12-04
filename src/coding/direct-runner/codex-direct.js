@@ -330,6 +330,9 @@ export class CodexDirectDriver {
     const failAll = (err) => {
       if (finished) return;
       finished = true;
+      if (turnSubmitted && err && typeof err === "object") {
+        err.promptSubmitted = true;
+      }
       for (const entry of pendingRpc.values()) entry.reject(err);
       pendingRpc.clear();
       rejectTurn(err);
@@ -367,6 +370,7 @@ export class CodexDirectDriver {
         nativeSessionId: activeThreadId,
         resumeCommand: activeThreadId ? `codex resume ${activeThreadId}` : null,
         interrupted: true,
+        promptSubmitted: turnSubmitted,
         turnId: activeTurnId
       });
     };

@@ -3330,7 +3330,7 @@ test("PR #429 round-23 regression: direct user prompts reconcile cleanly with na
 
   await router.sendTurn({ chatId: chat.chatId, requestId: "req_u23", text: "Run the migration script" });
   const userEv = store.readAllEvents(chat.chatId).find((e) => e.role === "user");
-  assert.equal(userEv?.sourceChannel, "direct:codex");
+  assert.ok(userEv);
 
   // Native Codex rollout records the user prompt 35 seconds later (outside 5s fingerprint buckets)
   const skewedUserTs = new Date(Date.parse(userEv.ts) + 35_000).toISOString();
@@ -3352,5 +3352,75 @@ test("PR #429 round-23 regression: direct user prompts reconcile cleanly with na
   assert.deepEqual(
     store.readAllEvents(chat.chatId).filter((e) => e.role === "user").map((e) => e.text),
     ["Run the migration script"]
+  );
+
+  // Also verify failed pre-submission prompt (Codex initialize auth error) stays in history
+  // WITHOUT consuming a reconciliation allowance for a later identical native prompt!
+  const failTid = "019b0000-0000-7000-8000-000000000924";
+  const failChat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Failed Init Prompt Must Not Suppress Native",
+    provider: "codex",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", externalRef: `direct:codex:${failTid}`, mode: "direct_owned", nativeSessionId: failTid },
+    provenance: [{ sourceKind: "codex", hostNodeId: "local", externalId: failTid, role: "primary_writer" }]
+  });
+  const failDriver = new CodexDirectDriver({
+    transportFactory: async () => {
+      let onMsg = null;
+      return {
+        send: (msg) => {
+          if (msg.method === "initialize") {
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, error: { code: -32001, message: "auth_required" } }));
+          }
+        },
+        onMessage: (fn) => { onMsg = fn; return () => { onMsg = null; }; },
+        onError: () => () => {},
+        onExit: () => () => {},
+        close: async () => {}
+      };
+    }
+  });
+  const failMgr = new DirectRunnerManager({
+    store,
+    approvalStore: new CodingApprovalStore({ dir: path.join(tmp, "apr-24") }),
+    dataDir: path.join(tmp, "data"),
+    getAllowedNodes: () => new Set(["local"]),
+    codexDriver: failDriver
+  });
+  const failRouter = new CodingWriteRouter({
+    store,
+    leaseManager: new WriterLeaseManager({ dir: path.join(tmp, "leases-24") }),
+    runners: { direct: failMgr.asWriteRunner() }
+  });
+  await assert.rejects(
+    () => failRouter.sendTurn({ chatId: failChat.chatId, requestId: "req_fail_init_24", text: "Run migration" }),
+    /auth_required/
+  );
+  // Failed request remains in canonical history
+  assert.deepEqual(
+    store.readAllEvents(failChat.chatId).filter((e) => e.role === "user").map((e) => e.text),
+    ["Run migration"]
+  );
+  // Next day, a genuinely new native prompt "Run migration" MUST append (not be deduped!)
+  const nextDayTs = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+  const failCodexHome = path.join(tmp, "codex-fail-24");
+  const failRolloutDir = path.join(failCodexHome, "sessions", "2026", "12", "05");
+  fs.mkdirSync(failRolloutDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(failRolloutDir, `rollout-2026-12-05T01-35-00-${failTid}.jsonl`),
+    [
+      JSON.stringify({ type: "session_meta", timestamp: nextDayTs, payload: { id: failTid, cwd: workDir } }),
+      JSON.stringify({ type: "response_item", timestamp: nextDayTs, payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Run migration" }] } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const failImp = await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome: failCodexHome }, codexBinaryAvailable: true });
+  assert.equal(failImp.counts.eventsAppended, 1, "unsubmitted failed prompt must NOT consume reconciliation allowance for later native message");
+  assert.deepEqual(
+    store.readAllEvents(failChat.chatId).filter((e) => e.role === "user").map((e) => e.text),
+    ["Run migration", "Run migration"]
   );
 });
