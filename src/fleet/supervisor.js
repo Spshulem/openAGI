@@ -20,7 +20,7 @@ import { readNodeConfig } from "../cli-client.js";
 import { readOrCreateIdentity } from "../node-registry.js";
 import { appendSharedThreadMessages } from "../shared-conversations.js";
 import { isSelfThread, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parsePrRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
-import { WATCH_GROUPS, classifyThread, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
+import { WATCH_GROUPS, classifyThread, deliberateStop, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
 import { diagnoseAgentBlocker, estimateExpectedCheckIn } from "./watchdog.js";
 import { createExecutor, isPresenceBlock } from "./executor.js";
 import { JUDGED_PLAYBOOKS, agentReply, createNudgeJudge } from "./judge.js";
@@ -5826,10 +5826,16 @@ export class FleetSupervisor {
 
       if (!classified || classified.state === "running" || classified.state === "waiting-ci") continue;
       if (classified.state === "infra-blocked") continue;
+      if (deliberateStop(thread)) continue;
       if (store.mutedUntil(thread.key) || ownerAnswers.has(thread.key)) continue;
       if (decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action))) continue;
       const hasRealAsk = asks.some((a) => a?.threadKey === thread.key && a?.question?.kind !== "completed");
       if (hasRealAsk) continue;
+
+      // Honor linked ActiveWork item nudge permissions, snooze, and completion state.
+      if (activeGoal && (activeGoal.state === "done" || activeGoal.outcomeVerified === true)) continue;
+      const activeGoalAllowsAutoContinue = !activeGoal
+        || (activeGoal.permittedNudges === "resume_owner" && goalAcceptsAutoContinuation(activeGoal, started));
 
       // Do not continue over an owner message sent after the agent's last reply.
       const lastUserMs = Date.parse(thread.lastUserAt ?? "") || 0;
@@ -5843,6 +5849,7 @@ export class FleetSupervisor {
       }
 
       if (verdict.verdict === "continue_goal") {
+        if (!activeGoalAllowsAutoContinue) continue;
         if (this.mode !== "auto" || !allowsAutonomousPaseoAction(thread, config)) continue;
         const ledger = store.ledgerFor(thread.key);
         const lastNudgeMs = Math.max(
@@ -5855,6 +5862,7 @@ export class FleetSupervisor {
         const route = cooldownOk ? chooseRoute(thread, "auto", this.lastDelivery) : null;
         if (!route) continue;
         removePassiveCompletionAsk(thread.key);
+        const matchedHabit = this.historyMiner.matchHabitForThread(thread, { precedentStore: this.precedentMemory });
         const messageHash = shortHash(verdict.continuationMessage);
         decisions.push({
           threadKey: thread.key,
@@ -5867,10 +5875,66 @@ export class FleetSupervisor {
           message: verdict.continuationMessage,
           messageHash,
           progressMark: nudgeProgressMark(pr, activeGoal),
-          goalContractMeta: { nextStage: verdict.nextStage }
+          goalContractMeta: { nextStage: verdict.nextStage },
+          ...(matchedHabit ? {
+            precedentMeta: {
+              precedentId: matchedHabit.precedentId,
+              summary: matchedHabit.summary,
+              confidence: matchedHabit.confidence,
+              source: matchedHabit.source
+            }
+          } : {})
         });
         askedThreadKeys.add(thread.key);
         continue;
+      }
+
+      // If no structured GoalContract stage fired, consult active non-advisory
+      // mined owner workflow habits (e.g. after-fix verify/PR, QA bugfix loop)
+      // while honoring ActiveWork permissions, cooldowns, and Hard Red Lines.
+      if (verdict.verdict === "waiting" && activeGoalAllowsAutoContinue && this.mode === "auto" && allowsAutonomousPaseoAction(thread, config)) {
+        const matchedHabit = this.historyMiner.matchHabitForThread(thread, { precedentStore: this.precedentMemory });
+        if (matchedHabit?.matched && matchedHabit.directive) {
+          const ledger = store.ledgerFor(thread.key);
+          const lastNudgeMs = Math.max(
+            Date.parse(ledger.lastNudgeAt ?? "") || 0,
+            Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0,
+            Date.parse(contract.lastContinuationAt ?? "") || 0
+          );
+          const habitPlaybook = `precedent:${matchedHabit.precedentId}`;
+          const lastOwnerMs = Date.parse(thread.lastUserAt ?? "") || 0;
+          const alreadySentHabit = ledger.nudges.some((entry) =>
+            entry?.playbook === habitPlaybook
+            && entry?.status === "sent"
+            && (Date.parse(entry.sentAt ?? entry.at ?? "") || 0) >= lastOwnerMs
+          );
+          const cooldownOk = started - lastNudgeMs >= config.limits.nudgeCooldownMs
+            && (ledger.attemptsWithoutProgress ?? 0) < config.limits.maxNudgesWithoutProgress;
+          const route = !alreadySentHabit && cooldownOk ? chooseRoute(thread, "auto", this.lastDelivery) : null;
+          if (route) {
+            removePassiveCompletionAsk(thread.key);
+            decisions.push({
+              threadKey: thread.key,
+              state: classified.state,
+              action: "nudge",
+              playbook: habitPlaybook,
+              route,
+              judged: true,
+              reason: matchedHabit.summary,
+              message: matchedHabit.directive,
+              messageHash: shortHash(matchedHabit.directive),
+              progressMark: nudgeProgressMark(pr, activeGoal),
+              precedentMeta: {
+                precedentId: matchedHabit.precedentId,
+                summary: matchedHabit.summary,
+                confidence: matchedHabit.confidence,
+                source: matchedHabit.source
+              }
+            });
+            askedThreadKeys.add(thread.key);
+            continue;
+          }
+        }
       }
 
       if (verdict.verdict === "awaiting_owner_gate" || verdict.verdict === "blocked_on_owner") {

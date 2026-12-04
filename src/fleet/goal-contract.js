@@ -9,6 +9,7 @@
 
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
+import { deliberateStop } from "./classify.js";
 import { SUPERVISOR_PREFIX, clampText, redactSecrets, shortHash } from "./contracts.js";
 import { checkHardRedLine } from "./precedent-memory.js";
 
@@ -23,10 +24,11 @@ const RESEARCH_RE = /\b(?:research|comparison\s+guide|audit\s+report|roadmap\s+r
 const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|add\s+(?:support|feature|test)|bug\b|branch\b|merge\b)\b/i;
 
 const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it|to\s+staging|to\s+prod|and\s+qa|and\s+verify)|ship\s+and\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
-const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|do\s+not\s+(?:merge|deploy)|without\s+(?:merging|deploying))\b/i;
+const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|(?:do\s+not|don['’]?t|never)\s+(?:merge|deploy|ship)|without\s+(?:merging|deploying)|hold\s+(?:deploy(?:ment)?|off\s+on\s+deploy(?:ing|ment)?)|wait\s+(?:to|before)\s+deploy(?:ing)?|deploy\s+only\s+after\s+(?:i|owner)\s+approve)\b/i;
 
 const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|lookup|probe|unblock|rebase|sync)|check\s+succeeded|i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|unblocked\s+(?:it|the\s+check))\b/i;
-const DEPLOYED_EVIDENCE_RE = /\b(?:deployed\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod))\b/i;
+const DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|redeployed\b|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod))\b/i;
+const DEPLOY_NOT_STARTED_RE = /\b(?:deploy(?:ment)?\s+(?:has\s+not\s+started|hasn['’]?t\s+started|never\s+started|not\s+(?:yet\s+)?(?:started|done|run|completed))|not\s+(?:yet\s+)?deployed|qa\s+passed\s+locally|tested\s+locally\s+only)\b/i;
 const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|verified\s+(?:end[- ]to[- ]end|on\s+staging|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
 const QA_BUGS_FOUND_RE = /\b(?:qa\s+(?:found|caught|failed|hit)|bugs?\s+(?:found|remaining|during\s+qa)|failed\s+(?:on\s+staging|during\s+qa|live\s+qa)|still\s+broken\s+on\s+staging|regression\s+found\s+in\s+qa)\b/i;
 const GLOBAL_ROLLOUT_DONE_RE = /\b(?:enabled|turned\s+on|rolled\s+out)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)\b/i;
@@ -45,7 +47,7 @@ const OWNER_UNLOCK_BLOCK_RE = new RegExp([
 const FULL_GOAL_DONE_RE = /\b(?:all\s+(?:in[- ]scope\s+)?(?:goals?|milestones?|benchmarks?|stages?|checks?|requirements?)\s+(?:are|have\s+been)\s+(?:met|complete|completed|verified|done|passed)|definition\s+of\s+done\s+(?:is|has\s+been)\s+(?:met|satisfied|completed)|100%\s+(?:complete|done|verified)|nothing\s+(?:else|more|left)\s+(?:is\s+)?(?:needed|remaining|to\s+do))\b/i;
 
 const OPEN_MILESTONE_SIGNAL_RE = /\b(?:remains?\s+(?:stopped|open|no[- ]?go|pending|blocked|unfinished|incomplete)|has\s+not\s+started|not\s+(?:yet\s+)?(?:started|begun|complete|completed|verified|done|trained|deployed|qa'?d)|no\s+real\s+training|0\/\d+|still\s+(?:open|pending|failing|unfinished|failing\s+gates)|failed\s+.*gates?)\b/i;
-const DONE_MILESTONE_SIGNAL_RE = /\b(?:loaded\s+and\s+serving|passed\s+(?:holdout\s+)?checks?|merged\s+and\s+installed|verified\s+with\s+\d+|completed\s+successfully|all\s+\d+\s+tests?\s+pass(?:ed)?|done\b|green\b)\b/i;
+const DONE_MILESTONE_SIGNAL_RE = /\b(?:loaded\s+and\s+serving|passed\s+(?:holdout\s+)?checks?|\d+\/\d+\s+pass(?:ed|ing)?|merged\s+and\s+installed|verified\s+with\s+\d+|completed\s+successfully|succeeded\b|all\s+\d+\s+tests?\s+pass(?:ed)?|done\b|green\b)\b/i;
 
 function cleanLine(raw, max = 220) {
   return clampText(redactSecrets(String(raw ?? "").replace(/\s+/g, " ").trim()), max);
@@ -91,7 +93,7 @@ export function extractMilestonesFromText(text) {
     if (seen.has(key)) continue;
     seen.add(key);
 
-    let status = "open";
+    let status = "noted";
     if (OWNER_UNLOCK_BLOCK_RE.test(detail)) status = "blocked_on_owner";
     else if (OPEN_MILESTONE_SIGNAL_RE.test(detail)) status = "open";
     else if (DONE_MILESTONE_SIGNAL_RE.test(detail)) status = "done";
@@ -174,14 +176,30 @@ export function deriveGoalContract(
     else workflowKind = "general";
   }
 
-  const deployAuthorized = Boolean(
-    existingContract?.deployAuthorized
-    || (AUTHORIZED_DEPLOY_RE.test(combinedIntent) && !NO_DEPLOY_APPROVED_RE.test(combinedIntent))
-  );
+  const latestOwnerText = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
+    ? String(thread?.lastUserText ?? "")
+    : "";
+  const deployRevoked = NO_DEPLOY_APPROVED_RE.test(latestOwnerText)
+    || NO_DEPLOY_APPROVED_RE.test(activeGoal?.goal ?? "")
+    || NO_DEPLOY_APPROVED_RE.test(activeGoal?.doneCriteria ?? "");
+  const deployAuthorized = deployRevoked
+    ? false
+    : Boolean(
+      (AUTHORIZED_DEPLOY_RE.test(latestOwnerText) && !NO_DEPLOY_APPROVED_RE.test(latestOwnerText))
+      || existingContract?.deployAuthorized
+      || (AUTHORIZED_DEPLOY_RE.test(combinedIntent) && !NO_DEPLOY_APPROVED_RE.test(combinedIntent))
+    );
 
   const stages = stagesForWorkflow(workflowKind, { featureFlagRollout });
   const latestReport = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "");
   const extractedMilestones = extractMilestonesFromText(latestReport);
+
+  // Persist confirmed deployment evidence across turns unless the report explicitly
+  // says deployment has not started yet (or a new open PR started a fresh cycle).
+  const deployedNow = DEPLOYED_EVIDENCE_RE.test(latestReport) && !DEPLOY_NOT_STARTED_RE.test(latestReport);
+  const deployedConfirmed = DEPLOY_NOT_STARTED_RE.test(latestReport)
+    ? false
+    : Boolean(deployedNow || (existingContract?.deployedConfirmed && pr?.state !== "OPEN"));
 
   // Merge extracted milestones onto existing milestones (preserving previously tracked milestones).
   const milestoneMap = new Map((existingContract?.milestones ?? []).map((m) => [m.label.toLowerCase(), { ...m }]));
@@ -217,6 +235,7 @@ export function deriveGoalContract(
     milestones,
     featureFlagRollout,
     deployAuthorized,
+    deployedConfirmed,
     autoContinue,
     continuationCount: Number(existingContract?.continuationCount ?? 0),
     lastContinuationAt: existingContract?.lastContinuationAt ?? null,
@@ -258,7 +277,7 @@ export function evaluateGoalCompletion(
   { pr = null, diagnosis = null, now = Date.now(), maxContinuations = DEFAULT_MAX_GOAL_CONTINUATIONS } = {}
 ) {
   if (!contract || !thread) return { verdict: "waiting", reason: "missing contract or thread" };
-  if (thread.archived || thread.excluded || thread.meta?.deliberateStop || !contract.autoContinue) {
+  if (thread.archived || thread.excluded || deliberateStop(thread) || !contract.autoContinue) {
     return { verdict: "waiting", reason: "session not eligible for auto-continuation" };
   }
   const status = String(thread.agentStatus ?? "").toLowerCase();
@@ -309,12 +328,14 @@ export function evaluateGoalCompletion(
   if (contract.workflowKind === "ship_and_qa") {
     const prMerged = pr?.state === "MERGED" || PR_MERGED_TEXT_RE.test(latestText);
     const prOpenGreen = pr?.state === "OPEN" && pr?.ci?.state === "SUCCESS" && Number(pr?.unresolvedThreads ?? 0) === 0;
-    const deployed = DEPLOYED_EVIDENCE_RE.test(latestText);
+    const deployNotStarted = DEPLOY_NOT_STARTED_RE.test(latestText);
+    const deployedNow = DEPLOYED_EVIDENCE_RE.test(latestText) && !deployNotStarted;
+    const deployed = (Boolean(contract.deployedConfirmed) || deployedNow) && !deployNotStarted;
     const qaPassed = QA_PASSED_RE.test(latestText);
     const qaBugs = QA_BUGS_FOUND_RE.test(latestText);
 
-    // 2a. Global rollout already completed -> verified_done!
-    if (GLOBAL_ROLLOUT_DONE_RE.test(latestText) && !qaBugs) {
+    // 2a. Global rollout already completed (requires deployment evidence) -> verified_done!
+    if (GLOBAL_ROLLOUT_DONE_RE.test(latestText) && deployed && !qaBugs) {
       return {
         verdict: "verified_done",
         currentStage: "verified_done",
@@ -334,8 +355,8 @@ export function evaluateGoalCompletion(
       });
     }
 
-    // 2b. QA passed cleanly!
-    if (qaPassed) {
+    // 2c. QA passed cleanly AGAINST A DEPLOYED BUILD!
+    if (qaPassed && deployed) {
       if (contract.featureFlagRollout) {
         return {
           verdict: "awaiting_owner_gate",
@@ -343,7 +364,7 @@ export function evaluateGoalCompletion(
           ownerGate: "global_flag_rollout",
           openMilestones: [],
           blockedReason: `Deployed & QA passed cleanly for "${cleanLine(contract.title, 60)}". Ready to enable the feature flag globally?`,
-          reason: "QA passed cleanly; ready for owner decision on global feature-flag rollout",
+          reason: "QA passed cleanly on deployed build; ready for owner decision on global feature-flag rollout",
           ownerBlocker: true
         };
       }

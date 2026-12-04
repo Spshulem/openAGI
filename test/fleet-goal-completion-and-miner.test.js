@@ -208,9 +208,167 @@ test("GoalContract drives ship_and_qa end-to-end: fix -> CI -> owner merge -> de
   assert.equal(vNoDeploy.verdict, "awaiting_owner_gate");
   assert.equal(vNoDeploy.ownerGate, "deploy_approval");
 
-  // Deliberate owner stop suppresses auto-continuation.
-  const stoppedVerdict = evaluateGoalCompletion(c4, { ...t4, meta: { deliberateStop: true } }, { pr: prMerged });
+  // Deliberate owner stop suppresses auto-continuation (using classify.js deliberateStop contract).
+  const nowStop = Date.now();
+  const stoppedVerdict = evaluateGoalCompletion(c4, {
+    ...t4,
+    agentStatus: "aborted",
+    lastUserAt: new Date(nowStop - 2000).toISOString(),
+    meta: { abortReason: "interrupted", abortedAt: new Date(nowStop).toISOString() }
+  }, { pr: prMerged });
   assert.equal(stoppedVerdict.verdict, "waiting");
+});
+
+test("PR #459 Round 1 regressions: deliberateStop, deploy revocation, noted status bullets, ActiveWork permissions, deployed-build QA guard, negated habit exclusion, and mined habit execution", async (t) => {
+  const dir = tmpDir("openagi-goal-r1-");
+  const home = tmpDir("openagi-goal-r1-home-");
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const store = new GoalContractStore({ dir });
+
+  // 1. Deploy revocation clears persisted deployAuthorized immediately.
+  const prMerged = { ref: "acme/app#77", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const tAuth = {
+    key: "paseo:srv_local.revoke_deploy",
+    title: "Checkout Ship",
+    lastUserText: "Merge it and ship it, deploy to staging and QA it.",
+    lastAgentFull: "PR #77 is merged into main.",
+    agentStatus: "idle"
+  };
+  const cAuth = store.syncThread(tAuth, { pr: prMerged });
+  assert.equal(cAuth.deployAuthorized, true);
+
+  const tRevoked = {
+    ...tAuth,
+    lastUserText: "Do not deploy; hold until I approve.",
+    lastAgentFull: "PR #77 is merged into main; standing by."
+  };
+  const cRevoked = store.syncThread(tRevoked, { pr: prMerged });
+  assert.equal(cRevoked.deployAuthorized, false, "revoking deploy must clear persisted deployAuthorized");
+  const vRevoked = evaluateGoalCompletion(cRevoked, tRevoked, { pr: prMerged });
+  assert.equal(vRevoked.verdict, "awaiting_owner_gate");
+  assert.equal(vRevoked.ownerGate, "deploy_approval");
+
+  // 2. Unrecognized / passing status bullets must NOT become open milestones; "All requirements are complete" resolves verified_done.
+  const tDone = {
+    key: "paseo:srv_local.bullets_done",
+    title: "Refactor auth helper",
+    lastUserText: "Refactor the auth helper and verify tests.",
+    lastAgentFull: [
+      "All requirements are complete.",
+      "- **Tests:** 12/12 passed.",
+      "- **Validation:** npm test succeeded.",
+      "- **Summary:** Cleaned up token helper."
+    ].join("\n"),
+    agentStatus: "idle"
+  };
+  const cDone = store.syncThread(tDone);
+  assert.equal(cDone.milestones.filter((m) => m.status === "open").length, 0);
+  const vDone = evaluateGoalCompletion(cDone, tDone);
+  assert.equal(vDone.verdict, "verified_done");
+
+  // 3. "QA passed locally. Deployment has not started." must NOT mark ship_and_qa verified_done or prompt global rollout!
+  const tLocalQa = {
+    key: "paseo:srv_local.local_qa_only",
+    title: "Search Ranking Flag Rollout",
+    lastUserText: "Merge it and ship it, deploy to staging, QA it, and let me know when ready to turn on the feature flag globally.",
+    lastAgentFull: "PR #77 is merged into main. QA passed locally. Deployment has not started.",
+    agentStatus: "idle"
+  };
+  const cLocalQa = store.syncThread(tLocalQa, { pr: prMerged });
+  assert.equal(cLocalQa.deployedConfirmed, false);
+  const vLocalQa = evaluateGoalCompletion(cLocalQa, tLocalQa, { pr: prMerged });
+  assert.equal(vLocalQa.verdict, "continue_goal");
+  assert.equal(vLocalQa.nextStage, "deploy");
+
+  // 4. Negated owner directives ("Do not continue. Stop working on this", "Do not run the tests or open a PR") must NOT mine positive habits!
+  const negatedHits = mineTurnPairsForHabits([
+    { role: "assistant", text: "Finished the refresh; E0 remains no-go." },
+    { role: "user", text: "Do not continue. Stop working on this." },
+    { role: "assistant", text: "I applied the fix to auth.js." },
+    { role: "user", text: "Do not run the tests or open a PR yet." }
+  ]);
+  assert.equal(negatedHits.length, 0, "negated owner directives must never be mined as affirmative habits");
+
+  // 5. Supervisor honors ActiveWork permittedNudges: "none" AND executes mined non-advisory habits on permitted sessions!
+  const MIN = 60_000;
+  const clock = Date.parse("2026-12-04T21:30:00.000Z");
+  const supDir = tmpDir("openagi-goal-r1-sup-");
+  t.after(() => fs.rmSync(supDir, { recursive: true, force: true }));
+
+  // Prepare 2 real Codex files so HistoryPrecedentMiner mines `mined_after_fix_verify_and_pr`.
+  const codexDir = path.join(home, ".codex", "sessions", "2026", "12", "04");
+  fs.mkdirSync(codexDir, { recursive: true });
+  for (const sid of ["11111111-aaaa-bbbb-cccc-111111111111", "22222222-aaaa-bbbb-cccc-222222222222"]) {
+    fs.writeFileSync(path.join(codexDir, `rollout-${sid}.jsonl`), [
+      JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "I updated the code in billing.ts." } }),
+      JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Run the tests and open a PR so CI is green." } })
+    ].join("\n") + "\n");
+  }
+
+  const delivered = [];
+  const restrictedThread = {
+    key: "paseo:srv_local.aw_none_1",
+    kind: "paseo",
+    id: "aw_none_1",
+    title: "Restricted training session",
+    cwd: "/home/dev/openAGI",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Train custom small model across Reflex and E0 benchmarks.",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Finished the refresh. E0 remains no-go.",
+    lastAgentFull: "Finished the refresh.\n- **Executive adapter:** E0 remains no-go.",
+    meta: { serverId: "srv_local" }
+  };
+  const habitThread = {
+    key: "paseo:srv_local.local_fix_1",
+    kind: "paseo",
+    id: "local_fix_1",
+    title: "Billing bugfix",
+    cwd: "/home/dev/openAGI",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Fix duplicate tax calculation in billing.",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Updated the code in billing.ts to dedupe tax lines.",
+    lastAgentFull: "Updated the code in billing.ts to dedupe tax lines.",
+    meta: { serverId: "srv_local" }
+  };
+
+  const sup = makeSupervisor(t, supDir, { threads: [restrictedThread, habitThread], delivered, homeDir: home, clock });
+  // Link restrictedThread to an ActiveWork goal with permittedNudges: "none".
+  sup.activeWork.trackWork({
+    goal: "Train custom small model",
+    threadKey: restrictedThread.key,
+    permittedNudges: "none"
+  });
+  // Mine the two Codex sessions so `mined_after_fix_verify_and_pr` is active.
+  const mined = sup.minePrecedentHistory({ force: true, minSessions: 2 });
+  assert.ok(mined.habits.some((h) => h.id === "mined_after_fix_verify_and_pr"));
+
+  await sup.tick({ reason: "test" });
+  assert.equal(
+    delivered.some((d) => d.thread?.key === restrictedThread.key),
+    false,
+    "ActiveWork item with permittedNudges: 'none' must NEVER receive automatic goal-contract continuation"
+  );
+  const habitSend = delivered.find((d) => d.thread?.key === habitThread.key);
+  assert.ok(habitSend, "mined non-advisory after-fix verify/PR habit must trigger continuation on idle code fix");
+  assert.equal(habitSend.playbook, "precedent:mined_after_fix_verify_and_pr");
+  assert.match(habitSend.message, /Run the focused tests, push to the PR branch/i);
+  assert.ok(
+    sup.precedentMemory.applications(5).some((a) => a.precedentId === "mined_after_fix_verify_and_pr"),
+    "mined habit application must be recorded in precedentMemory audit trail"
+  );
 });
 
 test("HistoryPrecedentMiner incrementally scrapes Codex & Claude JSONL with mtime caching, redacts secrets, enforces Hard Red Line, and respects owner vetoes", (t) => {

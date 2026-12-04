@@ -26,6 +26,24 @@ const MIN_SESSIONS_FOR_PRECEDENT = 2;
 
 const SYNTHETIC_AUTO_PROMPT_RE = /^(?:The previous turn stopped because of a temporary provider|Active goal continuation\b|\[OpenAGI Supervisor\])/i;
 
+// Negated / prohibitive owner responses that must NEVER be counted as positive
+// workflow-continuation evidence (while allowing affirmative "don't stop").
+const NEGATED_OWNER_DIRECTIVE_RE = new RegExp([
+  String.raw`\b(?:do\s+not|don['’]?t|never|stop)\s+(?:continue|keep\s+going|working|proceed(?:ing)?|run(?:ning)?|open(?:ing)?|push(?:ing)?|deploy(?:ing)?|qa|fix(?:ing)?|retest(?:ing)?|merge|merging|enable|enabling|turn(?:ing)?\s+on|touch(?:ing)?)\b`,
+  String.raw`\b(?:stop\s+working\s+on\s+this|hold\s+off|wait\s+for\s+me|leave\s+it\s+(?:alone|paused)|abort\s+(?:this|now)?)\b`
+].join("|"), "i");
+
+function isNegatedFollowupMatch(text, regex) {
+  const s = String(text ?? "");
+  if (NEGATED_OWNER_DIRECTIVE_RE.test(s)) return true;
+  const m = regex.exec(s);
+  if (!m) return true;
+  // "don't stop" is itself an explicit affirmative continuation rule; don't treat it as negated.
+  if (/^don['’]?t\s+stop$/i.test(m[0].trim())) return false;
+  const before = s.slice(Math.max(0, m.index - 40), m.index);
+  return /\b(?:do\s+not|don['’]?t|not\s+to|never|no\s+need\s+to|skip|stop|avoid|hold\s+off\s+on)\s+(?:[a-z]+\s+){0,4}$/i.test(before);
+}
+
 export const WORKFLOW_HABIT_RULES = Object.freeze([
   {
     id: "mined_finish_full_goal",
@@ -262,7 +280,7 @@ export function mineTurnPairsForHabits(turns = []) {
     if (curr.text.length > 600) continue; // skip huge pasted specs/logs
     for (const rule of WORKFLOW_HABIT_RULES) {
       if (hits.has(rule.id)) continue;
-      if (rule.agentContextRe.test(prev.text) && rule.ownerFollowupRe.test(curr.text)) {
+      if (rule.agentContextRe.test(prev.text) && rule.ownerFollowupRe.test(curr.text) && !isNegatedFollowupMatch(curr.text, rule.ownerFollowupRe)) {
         const redLine = checkHardRedLine({ title: rule.patternSummary, body: curr.text });
         hits.set(rule.id, {
           ruleId: rule.id,
@@ -303,6 +321,46 @@ export class HistoryPrecedentMiner {
 
   listHabits() {
     return this.cache.habits ?? [];
+  }
+
+  /**
+   * Matches an idle session's latest agent report against active non-advisory
+   * mined workflow habits (skipping any habit vetoed by the owner in
+   * `precedentStore` and enforcing the unconditional Hard Red-Line Firewall).
+   */
+  matchHabitForThread(thread, { precedentStore = null } = {}) {
+    if (!thread) return null;
+    const latestText = String(thread.lastAgentFull || thread.lastAgentTail || thread.lastAgentText || "").trim();
+    if (!latestText) return null;
+    const redLine = checkHardRedLine({ title: thread.title ?? "", body: latestText });
+    if (redLine.blocked) return null;
+
+    const habits = this.listHabits();
+    const precById = new Map(
+      (Array.isArray(precedentStore?.state?.precedents) ? precedentStore.state.precedents : [])
+        .filter((p) => p?.id)
+        .map((p) => [p.id, p])
+    );
+
+    for (const habit of habits) {
+      if (!habit || habit.advisoryOnly || habit.action !== "nudge" || !habit.directive) continue;
+      const storedPrec = precById.get(habit.id);
+      if (storedPrec && Number(storedPrec.vetoCount ?? 0) > 0) continue;
+      const rule = WORKFLOW_HABIT_RULES.find((r) => r.id === habit.id);
+      if (!rule || rule.advisoryOnly) continue;
+      if (!rule.agentContextRe.test(latestText)) continue;
+      return {
+        matched: true,
+        source: "chat_history_miner",
+        precedentId: habit.id,
+        category: habit.category,
+        confidence: habit.confidence,
+        action: "nudge",
+        directive: `${SUPERVISOR_PREFIX} ${habit.directive}`,
+        summary: `Applied mined owner habit (${habit.sessionCount} prior sessions): ${habit.patternSummary}`
+      };
+    }
+    return null;
   }
 
   /**
