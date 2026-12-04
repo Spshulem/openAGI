@@ -6005,7 +6005,8 @@ export class FleetSupervisor {
             // A recorded continuation was verified archived, so this is an
             // explicit replacement of that terminal owner rather than a
             // duplicate create.
-            replaceArchived: Boolean(owned.archivedKey)
+            replaceArchived: Boolean(owned.archivedKey),
+            archivedLinkKey: owned.archivedKey ?? null
           });
           if (!claim.claimed) {
             throw new Error(`failover claim ${claim.status}; adopting any existing continuation instead of creating another`);

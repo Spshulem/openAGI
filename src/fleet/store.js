@@ -2636,7 +2636,7 @@ export class FleetStore {
   // two successors. A short per-source lock makes the read/claim/save step
   // one durable operation; a competing caller observes the existing pending
   // intent and must adopt the result instead of creating another session.
-  claimFailoverIntent(oldKey, { detail = null, replaceArchived = false } = {}) {
+  claimFailoverIntent(oldKey, { detail = null, replaceArchived = false, archivedLinkKey = null } = {}) {
     const key = String(oldKey ?? "").trim();
     if (!key) return { claimed: false, status: "invalid" };
     const lockPath = path.join(this.dir, `.failover-${shortHash(key)}.lock`);
@@ -2674,8 +2674,20 @@ export class FleetStore {
       const preserveMap = (name) => {
         const live = previous?.[name] && isObject(previous[name]) ? previous[name] : {};
         const next = refreshed?.[name] && isObject(refreshed[name]) ? refreshed[name] : {};
-        for (const field of Object.keys(live)) delete live[field];
-        Object.assign(live, next);
+        const merge = (target, source) => {
+          for (const [field, value] of Object.entries(source)) {
+            if (!(field in target)) {
+              target[field] = structuredClone(value);
+            } else if (isObject(target[field]) && isObject(value)) {
+              merge(target[field], value);
+            } else if (typeof target[field] === "number" && typeof value === "number") {
+              // Usage counters only move forward. Keep local unflushed calls
+              // while also retaining a larger value committed by a peer.
+              target[field] = Math.max(target[field], value);
+            }
+          }
+        };
+        merge(live, next);
         refreshed[name] = live;
         return live;
       };
@@ -2683,7 +2695,10 @@ export class FleetStore {
       preserveMap("usage");
       this.state = refreshed;
       if (this.providerFailoverFor(key)) {
-        if (!replaceArchived) return { claimed: false, status: "linked" };
+        const link = this.providerFailoverFor(key);
+        if (!replaceArchived || !archivedLinkKey || link.newKey !== String(archivedLinkKey)) {
+          return { claimed: false, status: "linked" };
+        }
         delete this.state.providerFailovers[key];
       }
       const existing = this.failoverIntent(key);
