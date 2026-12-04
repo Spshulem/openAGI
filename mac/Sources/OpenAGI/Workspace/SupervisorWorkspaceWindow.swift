@@ -1260,11 +1260,11 @@ struct SupervisorWorkspaceView: View {
             }
           }
           let currentNudges = fleet.status?.defaultPermittedNudges ?? "propose_only"
-          Menu("Idle Session Nudges (\(currentNudges == "resume_owner" ? "Auto-Resume" : currentNudges == "none" ? "Off" : "Propose"))") {
+          Menu("New Goal Nudges (\(currentNudges == "resume_owner" ? "Auto-Resume" : currentNudges == "none" ? "Off" : "Propose"))") {
             ForEach([
-              ("resume_owner", "Auto-Resume (Recommended)"),
-              ("propose_only", "Propose Only"),
-              ("none", "Off")
+              ("resume_owner", "Auto-Resume New Goals (Recommended)"),
+              ("propose_only", "Propose Only for New Goals"),
+              ("none", "Off for New Goals")
             ], id: \.0) { id, label in
               Button {
                 Task { await supervisor.setFleetPreferences(["defaultPermittedNudges": id]) }

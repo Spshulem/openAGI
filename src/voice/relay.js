@@ -263,6 +263,9 @@ export function attachVoiceRelay({ nodeRegistry, getAuthToken = () => null, crea
     path: VOICE_PATH,
     upgrade,
     active: () => [...active.values()].map((connection) => connection.device.key),
+    disconnectAll(reason = "Voice was turned off on the hub.") {
+      for (const connection of [...active.values()]) connection.end(reason, 1000, "disabled");
+    },
     close() {
       closing = true;
       for (const connection of [...active.values()]) connection.end("The hub is shutting down.", 1001, "shutdown");

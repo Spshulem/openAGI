@@ -3,10 +3,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { once } from "node:events";
+import WebSocket from "ws";
 import { createDurableRuntime, createHostedInterface } from "../src/index.js";
 import { renderAdvancedWizard, renderWizard, SETUP_FIELDS } from "../src/setup-wizard.js";
-import { defaultPreferences, parseAutoSlicesEnv } from "../src/fleet/preferences.js";
+import { applyPreferencePatch, defaultPreferences, parseAutoSlicesEnv } from "../src/fleet/preferences.js";
 import { FleetStore } from "../src/fleet/store.js";
+import { VOICE_PROTOCOL } from "../src/voice/relay.js";
 
 test("parseAutoSlicesEnv and defaultPreferences honor recommended env options while keeping empty-env defaults safe", () => {
   const baseline = defaultPreferences({});
@@ -178,4 +181,115 @@ test("/setup/save persists and applies autoSlices, cadence, nudges, and OPENAGI_
   assert.equal(prefs.cadence, "quiet_until_ready");
   assert.equal(prefs.defaultPermittedNudges, "resume_owner");
   assert.equal(prefs.mergePolicy, "manual_confirm");
+});
+
+test("reopening /setup prefills from persisted FleetStore preferences and /setup/save disconnects active voice when turned off", async (t) => {
+  const keys = [
+    "OPENAGI_AUTH_TOKEN",
+    "OPENAGI_PROVIDER",
+    "OPENAGI_LOCAL_MODEL",
+    "OPENAGI_FLEET_MODE",
+    "OPENAGI_SUPERVISOR_AUTO_APPROVE",
+    "OPENAGI_SUPERVISOR_AUTO_SLICES",
+    "OPENAGI_SUPERVISOR_CADENCE",
+    "OPENAGI_SUPERVISOR_NUDGES",
+    "OPENAGI_VOICE"
+  ];
+  const savedEnv = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of keys) delete process.env[k];
+  t.after(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-setup-prefill-"));
+  const fleetStore = new FleetStore({ dir: path.join(dataDir, "fleet") });
+  fleetStore.setMode("propose");
+  fleetStore.savePreferences(applyPreferencePatch(fleetStore.preferences(), {
+    autoApprove: false,
+    autoSlices: { in_scope_test_fix: "auto", pr_review_followup: "ask", lockfile_rebase: "ask" },
+    cadence: "detailed",
+    defaultPermittedNudges: "none"
+  }));
+
+  const token = "r".repeat(43);
+  process.env.OPENAGI_AUTH_TOKEN = token;
+  process.env.OPENAGI_LOCAL_MODEL = "fixture";
+  const runtime = createDurableRuntime({
+    dataDir,
+    registerDefaults: false,
+    integrations: false,
+    skills: false,
+    autoConnectMcp: false
+  });
+  const app = createHostedInterface(runtime, {
+    dataDir,
+    host: "127.0.0.1",
+    port: 0,
+    tickerMs: 0,
+    authToken: token,
+    nodeControlEnabled: false,
+    voiceSessionFactory: {
+      async create(_params, io) {
+        io.send({ type: "ready" });
+        return { appendAudio: () => true, commit() {}, cancel() {}, barge() {}, playback() {}, setFocus() {}, setHandsFree() {}, close() {} };
+      }
+    }
+  });
+  const { url } = await app.listen();
+  const wsUrl = url.replace(/^http/, "ws");
+  t.after(async () => {
+    await app.close();
+    runtime.observations?.db?.close();
+    runtime.vectorStore?.db?.close();
+    runtime.sessionIndex?.db?.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  // GET /setup and /setup?advanced=1 prefill from persisted FleetStore preferences (not recommended defaults) and keep unset voice Off.
+  const shortRes = await fetch(`${url}/setup`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(shortRes.status, 200);
+  const shortHtml = await shortRes.text();
+  assert.match(shortHtml, /<option value="propose" selected>/);
+  assert.match(shortHtml, /<option value="false" selected>/);
+  assert.match(shortHtml, /<option value="in_scope_test_fix" selected>/);
+  assert.match(shortHtml, /<option value="detailed" selected>/);
+  assert.match(shortHtml, /<option value="none" selected>/);
+  assert.match(shortHtml, /<option value="0" selected>/);
+  assert.match(shortHtml, /Default nudges for new goals/);
+
+  const advRes = await fetch(`${url}/setup?advanced=1`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(advRes.status, 200);
+  const advHtml = await advRes.text();
+  assert.match(advHtml, /name="OPENAGI_SUPERVISOR_AUTO_SLICES"[^>]*value="in_scope_test_fix"/);
+  assert.match(advHtml, /data-auto-slice="in_scope_test_fix"[^>]*checked/);
+  assert.doesNotMatch(advHtml, /data-auto-slice="pr_review_followup"[^>]*checked/);
+  assert.match(advHtml, /<option value="0" selected>/);
+  assert.match(advHtml, /Default nudges for new goals/);
+
+  // Enable voice via /setup/save, connect a live WS voice session, then disable via /setup/save and verify immediate disconnect.
+  assert.equal((await fetch(`${url}/setup/save`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ OPENAGI_VOICE: "1" })
+  })).status, 200);
+
+  const ws = new WebSocket(`${wsUrl}/nodes/voice`, [VOICE_PROTOCOL, token]);
+  const events = [];
+  ws.on("message", (data) => events.push(JSON.parse(data.toString())));
+  await once(ws, "open");
+  ws.send(JSON.stringify({ type: "start", gesture: "mic" }));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(events.some((e) => e.type === "ready"), true);
+
+  const closed = new Promise((resolve) => ws.on("close", (code) => resolve(code)));
+  assert.equal((await fetch(`${url}/setup/save`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ OPENAGI_VOICE: "0" })
+  })).status, 200);
+  await closed;
+  assert.equal(events.some((e) => e.type === "end" && e.code === "disabled"), true);
 });

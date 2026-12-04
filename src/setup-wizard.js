@@ -136,7 +136,7 @@ export function renderWizard(options = {}) {
   return renderModelSetup({ ...options, proposedToken: options.proposedToken || options.existingEnv?.OPENAGI_AUTH_TOKEN?.trim() || generateToken(32) });
 }
 
-export function renderAdvancedWizard({ proposedToken, existingEnv = {} } = {}) {
+export function renderAdvancedWizard({ proposedToken, existingEnv = {}, existingFleet = null } = {}) {
   // Re-running /setup must NOT rotate the auth token: every save used to
   // overwrite OPENAGI_AUTH_TOKEN with a fresh value because the hidden field
   // always submitted. Keep the existing token when there is one.
@@ -146,31 +146,45 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {} } = {}) {
   const existingToken = (existingEnv.OPENAGI_AUTH_TOKEN ?? "").trim() || null;
   const token = proposedToken ?? existingToken ?? generateToken(32);
   const hasExistingToken = Boolean(existingToken);
+  const hasExistingInstall = Boolean(hasExistingToken || existingFleet);
+  const savedPrefs = existingFleet?.preferences ?? null;
   const val = (key, fallback = "") => escapeHtml(existingEnv[key] ?? fallback);
   // "✓ saved" marker for secret fields that already have a value — blank
   // means "keep what's saved", so the user can see what's configured
   // without us echoing the secret back into the page.
   const saved = (key) => (existingEnv[key] ? ' <span class="pill">✓ saved — blank keeps it</span>' : "");
   const providerChecked = (p) => ((existingEnv.OPENAGI_PROVIDER ?? "auto") === p ? "checked" : "");
-  const parsedExistingSlices = parseAutoSlicesEnv(existingEnv.OPENAGI_SUPERVISOR_AUTO_SLICES);
-  const initialSlices = parsedExistingSlices ?? {
-    in_scope_test_fix: "auto",
-    pr_review_followup: "auto",
-    lockfile_rebase: "auto"
-  };
+  const initialFleetMode = (typeof existingFleet?.mode === "string" && ["observe", "propose", "auto"].includes(existingFleet.mode))
+    ? existingFleet.mode
+    : (["observe", "propose", "auto"].includes(String(existingEnv.OPENAGI_FLEET_MODE ?? "").trim().toLowerCase())
+      ? String(existingEnv.OPENAGI_FLEET_MODE).trim().toLowerCase()
+      : "auto");
+  const initialAutoApprove = typeof savedPrefs?.autoApprove === "boolean"
+    ? (savedPrefs.autoApprove ? "true" : "false")
+    : (["false", "0", "no", "off", "ask"].includes(String(existingEnv.OPENAGI_SUPERVISOR_AUTO_APPROVE ?? "").trim().toLowerCase()) ? "false" : "true");
+  const persistedSlices = savedPrefs?.autoSlices && typeof savedPrefs.autoSlices === "object"
+    ? savedPrefs.autoSlices
+    : parseAutoSlicesEnv(existingEnv.OPENAGI_SUPERVISOR_AUTO_SLICES);
+  const initialSlices = persistedSlices ?? (hasExistingInstall
+    ? { in_scope_test_fix: "ask", pr_review_followup: "ask", lockfile_rebase: "ask" }
+    : { in_scope_test_fix: "auto", pr_review_followup: "auto", lockfile_rebase: "auto" });
   const initialSlicesValue = Object.entries(initialSlices)
     .filter(([, mode]) => mode === "auto")
     .map(([key]) => key)
     .join(",") || "none";
-  const initialCadence = ["off", "quiet_until_ready", "balanced", "detailed"].includes(String(existingEnv.OPENAGI_SUPERVISOR_CADENCE ?? "").trim().toLowerCase())
-    ? String(existingEnv.OPENAGI_SUPERVISOR_CADENCE).trim().toLowerCase()
-    : "quiet_until_ready";
-  const initialNudges = ["none", "propose_only", "resume_owner"].includes(String(existingEnv.OPENAGI_SUPERVISOR_NUDGES ?? "").trim().toLowerCase())
-    ? String(existingEnv.OPENAGI_SUPERVISOR_NUDGES).trim().toLowerCase()
-    : "resume_owner";
+  const initialCadence = (typeof savedPrefs?.cadence === "string" && ["off", "quiet_until_ready", "balanced", "detailed"].includes(savedPrefs.cadence))
+    ? savedPrefs.cadence
+    : (["off", "quiet_until_ready", "balanced", "detailed"].includes(String(existingEnv.OPENAGI_SUPERVISOR_CADENCE ?? "").trim().toLowerCase())
+      ? String(existingEnv.OPENAGI_SUPERVISOR_CADENCE).trim().toLowerCase()
+      : (hasExistingInstall ? "balanced" : "quiet_until_ready"));
+  const initialNudges = (typeof savedPrefs?.defaultPermittedNudges === "string" && ["none", "propose_only", "resume_owner"].includes(savedPrefs.defaultPermittedNudges))
+    ? savedPrefs.defaultPermittedNudges
+    : (["none", "propose_only", "resume_owner"].includes(String(existingEnv.OPENAGI_SUPERVISOR_NUDGES ?? "").trim().toLowerCase())
+      ? String(existingEnv.OPENAGI_SUPERVISOR_NUDGES).trim().toLowerCase()
+      : (hasExistingInstall ? "propose_only" : "resume_owner"));
   const rawExistingVoice = String(existingEnv.OPENAGI_VOICE ?? "").trim().toLowerCase();
   const initialVoice = rawExistingVoice === ""
-    ? "1"
+    ? (hasExistingInstall ? "0" : "1")
     : (["1", "true", "on", "yes"].includes(rawExistingVoice) ? "1" : "0");
   return `<!doctype html>
 <html lang="en">
@@ -444,14 +458,14 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {} } = {}) {
       </div>
       <label>Background scans (<code>OPENAGI_FLEET_MODE</code>)</label>
       <select name="OPENAGI_FLEET_MODE" id="fleetModeSelect">
-        <option value="auto" ${val("OPENAGI_FLEET_MODE", "auto") === "auto" ? "selected" : ""}>Auto (Recommended) — progress routine work, precedents, and nudges automatically</option>
-        <option value="propose" ${val("OPENAGI_FLEET_MODE", "auto") === "propose" ? "selected" : ""}>Propose — plan nudges for your review before sending</option>
-        <option value="observe" ${val("OPENAGI_FLEET_MODE", "auto") === "observe" ? "selected" : ""}>Observe — read-only monitoring</option>
+        <option value="auto" ${initialFleetMode === "auto" ? "selected" : ""}>Auto (Recommended) — progress routine work, precedents, and nudges automatically</option>
+        <option value="propose" ${initialFleetMode === "propose" ? "selected" : ""}>Propose — plan nudges for your review before sending</option>
+        <option value="observe" ${initialFleetMode === "observe" ? "selected" : ""}>Observe — read-only monitoring</option>
       </select>
       <label style="margin-top:10px;">Direct chat actions (<code>OPENAGI_SUPERVISOR_AUTO_APPROVE</code>)</label>
       <select name="OPENAGI_SUPERVISOR_AUTO_APPROVE" id="autoApproveSelect">
-        <option value="true" ${val("OPENAGI_SUPERVISOR_AUTO_APPROVE", "true") !== "false" ? "selected" : ""}>Auto (Recommended) — run your direct chat commands immediately without 'yes NN'</option>
-        <option value="false" ${val("OPENAGI_SUPERVISOR_AUTO_APPROVE", "true") === "false" ? "selected" : ""}>Ask ('yes NN') — require confirmation codes before running chat actions</option>
+        <option value="true" ${initialAutoApprove !== "false" ? "selected" : ""}>Auto (Recommended) — run your direct chat commands immediately without 'yes NN'</option>
+        <option value="false" ${initialAutoApprove === "false" ? "selected" : ""}>Ask ('yes NN') — require confirmation codes before running chat actions</option>
       </select>
 
       <label style="margin-top:12px;">Routine auto-fixes (<code>OPENAGI_SUPERVISOR_AUTO_SLICES</code>) <span class="sub">— bounded, non-red-line follow-ups that clear routine cards automatically</span></label>
@@ -464,11 +478,11 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {} } = {}) {
 
       <div class="row" style="margin-top:10px;">
         <div>
-          <label>Idle session follow-ups (<code>OPENAGI_SUPERVISOR_NUDGES</code>)</label>
+          <label>Default nudges for new goals (<code>OPENAGI_SUPERVISOR_NUDGES</code>)</label>
           <select name="OPENAGI_SUPERVISOR_NUDGES" id="nudgesSelect">
-            <option value="resume_owner" ${initialNudges === "resume_owner" ? "selected" : ""}>Auto-resume (Recommended) — nudge stalled sessions</option>
-            <option value="propose_only" ${initialNudges === "propose_only" ? "selected" : ""}>Propose only — draft follow-ups for review</option>
-            <option value="none" ${initialNudges === "none" ? "selected" : ""}>Off — never nudge idle sessions</option>
+            <option value="resume_owner" ${initialNudges === "resume_owner" ? "selected" : ""}>Auto-resume new goals (Recommended)</option>
+            <option value="propose_only" ${initialNudges === "propose_only" ? "selected" : ""}>Propose only for new goals</option>
+            <option value="none" ${initialNudges === "none" ? "selected" : ""}>Off for new goals (existing goals keep their setting)</option>
           </select>
         </div>
         <div>

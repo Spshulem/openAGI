@@ -1523,11 +1523,26 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       // Setup wizard handlers — work both during first-run (auth-bypassed)
       // and after-auth (so users can re-edit env from the dashboard's Settings).
       if (method === "GET" && pathname === "/setup") {
-        // Re-runs prefill from the live env: the existing auth token is
-        // KEPT (a re-run used to silently rotate it on save), provider/
-        // model/budget show their current values, and already-set secrets
-        // get a "saved" marker instead of looking unconfigured.
-        return sendHtml(res, 200, (url.searchParams.get("advanced") === "1" ? renderAdvancedWizard : renderWizard)({ existingEnv: process.env }), extraCookies);
+        // Re-runs prefill from live env AND persisted Supervisor preferences so
+        // reopening /setup to change a model never overwrites choices made in
+        // the web or Mac controls. Recommended defaults apply to fresh setup.
+        let existingFleet = null;
+        if (!setupActive) {
+          try {
+            if (typeof runtime.fleetSupervisor?.getState === "function") {
+              const fleetState = runtime.fleetSupervisor.getState();
+              existingFleet = { mode: fleetState?.mode ?? null, preferences: fleetState?.preferences ?? null };
+            } else if (dataDir) {
+              const fleetDir = path.join(dataDir, "fleet");
+              if (fsSync.existsSync(path.join(fleetDir, "state.json"))) {
+                const { FleetStore } = await import("./fleet/store.js");
+                const fleetStore = new FleetStore({ dir: fleetDir });
+                existingFleet = { mode: fleetStore.mode, preferences: fleetStore.preferences() };
+              }
+            }
+          } catch { /* fallback to existingEnv */ }
+        }
+        return sendHtml(res, 200, (url.searchParams.get("advanced") === "1" ? renderAdvancedWizard : renderWizard)({ existingEnv: process.env, existingFleet }), extraCookies);
       }
       if (method === "GET" && pathname === "/setup/status") {
         return sendJson(res, 200, { onDevice: Boolean(deviceModelHub.connected && deviceModelHub.info && deviceModelHub.info.model !== "unavailable"), availability: deviceModelHub.connected ? deviceModelHub.info?.availability ?? "connecting" : "disconnected" });
