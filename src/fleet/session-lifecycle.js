@@ -289,11 +289,15 @@ export function buildSessionLifecycleAudit(
         queuedOwnerMessages: (k) => supervisor.store.queuedOwnerMessages?.(k) ?? []
       }
     : null;
-  const activeWorkItems = supervisor?.activeWork?.getActiveWork?.({ limit: 200 })?.items ?? [];
+  const activeWorkItems = supervisor?.activeWork?.getActiveWork?.({ includeSnoozed: true, limit: 200 })?.items ?? [];
   const goalByThread = new Map();
   for (const item of activeWorkItems) {
     const tk = item?.owner?.threadKey;
-    if (tk && !goalByThread.has(tk)) goalByThread.set(tk, item);
+    if (!tk) continue;
+    const prev = goalByThread.get(tk);
+    if (!prev || (item.kind === "standing" && prev.kind !== "standing")) {
+      goalByThread.set(tk, item);
+    }
   }
   const prsByRef = new Map();
   for (const [ref, pr] of supervisor?.lastPrReads ?? []) {

@@ -16,6 +16,7 @@ import { classifyThread } from "../src/fleet/classify.js";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
 import { createDecisionsKeepAliveGate } from "../src/fleet/decisions-gate.js";
 import { FleetStore } from "../src/fleet/store.js";
+import { ActiveWorkManager } from "../src/fleet/active-work.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { reviewQuestions } from "../src/fleet/review.js";
 import { reconcileOrphanedDecisions } from "../src/fleet/portfolio.js";
@@ -384,7 +385,7 @@ test("dead failed-over source sessions never reopen limit cards after mute expir
   assert.equal(sup.store.openQuestions().filter((q) => q.kind === "limit").length, 0, "no new limit card may reopen for failed-over thread");
 });
 
-test("session lifecycle audit classifies every unarchived session with zero purgatory and respects standing_project tags", (t) => {
+test("session lifecycle audit classifies every unarchived session with zero purgatory and respects standing_project tags", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lifecycle-audit-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const nowMs = Date.parse("2026-12-04T20:00:00.000Z");
@@ -510,6 +511,34 @@ test("session lifecycle audit classifies every unarchived session with zero purg
   });
   assert.equal(revalAudit.counts.ready_to_archive, 0, "new work after closeout must invalidate stored ready_to_archive verdict");
   assert.equal(revalAudit.counts.stalled_needs_nudge, 1);
+
+  // Snoozed standing Active Work goal on a 20d dormant session must remain `standing_project`, never `ready_to_archive`!
+  const awDir = fs.mkdtempSync(path.join(os.tmpdir(), "aw-snoozed-standing-"));
+  t.after(() => fs.rmSync(awDir, { recursive: true, force: true }));
+  const awStore = new FleetStore({ dir: awDir, now: () => nowMs });
+  const aw = new ActiveWorkManager({ dir: awDir, store: awStore, now: () => nowMs });
+  const standing = aw.trackWork({
+    project: "Infra",
+    kind: "standing",
+    goal: "Keep disk usage healthy",
+    threadKey: "paseo:srv.dormant-20d"
+  });
+  await aw.actOnWork(standing.item.id, { op: "snooze", snoozeHours: 24 });
+  assert.equal(aw.getActiveWork({ limit: 50 }).items.length, 0, "default getActiveWork omits snoozed item");
+  assert.equal(aw.getActiveWork({ includeSnoozed: true, limit: 50 }).items.length, 1, "includeSnoozed exposes snoozed standing item");
+  const snoozedAudit = buildSessionLifecycleAudit({
+    store: awStore,
+    allDiscoveredThreads: new Map([["paseo:srv.dormant-20d", allDiscoveredThreads.get("paseo:srv.dormant-20d")]]),
+    knownThreads: new Map(),
+    lastThreads: new Map(),
+    lastPrReads: new Map(),
+    lastPrs: new Map(),
+    activeWork: aw,
+    config: {},
+    now: () => nowMs
+  });
+  assert.equal(snoozedAudit.counts.standing_project, 1, "snoozed standing goal keeps dormant session in standing_project");
+  assert.equal(snoozedAudit.counts.ready_to_archive, 0);
 });
 
 test("Auto tick auto-approves already-open safe CodexBash prompts and filters passive wait-only cards", async (t) => {
