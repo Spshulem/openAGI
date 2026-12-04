@@ -1072,6 +1072,16 @@ export class FleetSessionIndex {
       if (prev?.key && prev.key !== key) obsoleteKeys.push(prev.key);
       if (linked && oldRow && oldRow.key !== key && !obsoleteKeys.includes(oldRow.key)) obsoleteKeys.push(oldRow.key);
       const mergedPrRefs = [...new Set([...prRefs, ...(prevRow?.prRefs ?? []), ...(oldRow?.prRefs ?? [])])].slice(0, 10);
+      const linkedStatus = linked?.status ? normalizeLifecycleStatus({ state: linked.status, archived: linked.archived }) : null;
+      const existingStatus = prevRow?.status || oldRow?.status || null;
+      const preservedClassified = new Set(["ready_to_merge", "needs_human", "done"]);
+      const resolvedState = (linked?.archived || file.archived)
+        ? "archived"
+        : (linkedStatus && linkedStatus !== "idle"
+          ? linkedStatus
+          : (existingStatus && preservedClassified.has(existingStatus)
+            ? existingStatus
+            : (linkedStatus || existingStatus || "idle")));
       const thread = {
         key,
         kind: linked ? "paseo" : (prevRow?.kind || oldRow?.kind || file.provider),
@@ -1082,8 +1092,8 @@ export class FleetSessionIndex {
         branch: prevRow?.branch ?? oldRow?.branch ?? null,
         pr: (prevRow?.prTitle || oldRow?.prTitle) && mergedPrRefs[0] ? { ref: mergedPrRefs[0], title: prevRow?.prTitle || oldRow?.prTitle } : null,
         prRefs: mergedPrRefs,
-        state: linked?.archived || file.archived ? "archived" : (linked?.status || prevRow?.status || oldRow?.status || "idle"),
-        live: Boolean(linked?.status === "running" || prevRow?.live || oldRow?.live),
+        state: resolvedState,
+        live: resolvedState === "running",
         archived: Boolean(linked?.archived || file.archived),
         lastActivityAt: linked?.updatedAt ?? prevRow?.lastActivityAt ?? oldRow?.lastActivityAt ?? new Date(file.mtimeMs).toISOString(),
         lastUserText: firstMsg,

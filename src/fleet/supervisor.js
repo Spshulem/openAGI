@@ -5298,7 +5298,7 @@ export class FleetSupervisor {
         provider: thread.meta?.provider ?? thread.provider ?? "codex",
         cwd: thread.meta?.paseoCwd ?? thread.cwd ?? null,
         workspaceName: thread.workspace ?? null,
-        status: thread.agentStatus ?? thread.state ?? "idle",
+        status: thread.state ?? thread.agentStatus ?? "idle",
         archived: Boolean(thread.archived),
         updatedAt: thread.lastActivityAt ?? null
       };
@@ -5319,27 +5319,28 @@ export class FleetSupervisor {
     }
   }
 
+  _isArchivedSearchRow(row, threads = null) {
+    if (!row) return false;
+    const underlying = threads?.get?.(row.key);
+    return Boolean(
+      row.archived === true
+      || row.state === "archived"
+      || underlying?.archived === true
+      || underlying?.state === "archived"
+    );
+  }
+
   _mergeHybridAndLexicalResults({ indexRes, lexicalRes, threads = null, limit, includeArchived = true, includeScores = false, searchTier = "index", deepFallbackUsed = false, indexStats = null }) {
     const byKey = new Map();
-    const isArchivedRow = (row) => {
-      if (!row) return false;
-      const underlying = threads?.get?.(row.key);
-      return Boolean(
-        row.archived === true
-        || row.state === "archived"
-        || underlying?.archived === true
-        || underlying?.state === "archived"
-      );
-    };
     const lexicalScored = lexicalRes?.scoredResults ?? (lexicalRes?.results ?? []).map((r, i) => ({ ...r, score: Math.max(0.5, 5 - i * 0.2) }));
     for (const row of indexRes?.results ?? []) {
       if (!row?.key) continue;
-      if (!includeArchived && isArchivedRow(row)) continue;
+      if (!includeArchived && this._isArchivedSearchRow(row, threads)) continue;
       byKey.set(row.key, { ...row, _rankScore: Number(row.score ?? 0) });
     }
     for (const row of lexicalScored) {
       if (!row?.key) continue;
-      if (!includeArchived && isArchivedRow(row)) continue;
+      if (!includeArchived && this._isArchivedSearchRow(row, threads)) continue;
       const existing = byKey.get(row.key);
       const lexScore = Number(row.score ?? 0);
       if (existing) {
@@ -5497,7 +5498,10 @@ export class FleetSupervisor {
     // Tier 1: fast hybrid (FTS5 + semantic cosine) index search + in-memory BM25, zero disk/SSH I/O.
     const tier1Index = await this.sessionIndex.searchHybrid(options?.query ?? "", { limit, includeArchived });
     const tier1Lexical = searchFleet(state, { natural: true, ...options, limit, includeScores: true }, threads);
-    const tier1TopLexScore = tier1Lexical?.scoredResults?.[0]?.score ?? 0;
+    const eligibleTier1Lexical = includeArchived
+      ? (tier1Lexical?.scoredResults ?? [])
+      : (tier1Lexical?.scoredResults ?? []).filter((row) => !this._isArchivedSearchRow(row, threads));
+    const tier1TopLexScore = eligibleTier1Lexical[0]?.score ?? 0;
     const tier1Confident = Boolean(tier1Index.confident || tier1TopLexScore >= 8);
 
     if (!forceDeep && (!useDisk || tier1Confident)) {

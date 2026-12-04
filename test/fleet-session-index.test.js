@@ -662,3 +662,82 @@ test("PR #455 Round 4 regressions: live Claude process preserves classified stat
   assert.equal(resNum.confident, false);
   assert.equal(resNum.results.some((r) => r.matchSignals.includes("exact_pr")), false);
 });
+
+test("PR #455 Round 5 regressions: archived lexical hit does not block Tier 2 deep fallback and linked Paseo refresh preserves classified state", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r5-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r5-home-"));
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const codexDir = path.join(home, ".codex", "sessions", "2026", "12", "04");
+  fs.mkdirSync(codexDir, { recursive: true });
+  const diskId = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+  const linkedId = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
+  fs.writeFileSync(path.join(codexDir, `rollout-2026-12-04-${diskId}.jsonl`), [
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Audit sentinel invoice pipeline" } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Fixed sentinel invoice reconciliation" } })
+  ].join("\n") + "\n");
+  fs.writeFileSync(path.join(codexDir, `rollout-2026-12-04-${linkedId}.jsonl`), [
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Prepare opal_linked_ready release PR" } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Ready to merge Spshulem/openAGI#888" } })
+  ].join("\n") + "\n");
+
+  const supervisor = new FleetSupervisor({ dataDir });
+  t.after(() => supervisor.stop());
+
+  // 1. Archived high-scoring lexical hit must NOT suppress Tier 2 fallback when includeArchived: false.
+  supervisor.recordDiscoveredThread({
+    key: "paseo:srv.arch_inv",
+    kind: "paseo",
+    id: "arch_inv",
+    title: "sentinel invoice",
+    state: "archived",
+    archived: true,
+    live: false,
+    lastActivityAt: "2026-11-01T10:00:00.000Z"
+  });
+  const activeRes = await supervisor.searchThreads({
+    query: "sentinel invoice",
+    includeArchived: false,
+    homeDir: home,
+    includeDisk: true,
+    includeRemotePaseoHosts: false
+  });
+  assert.equal(activeRes.deepFallbackUsed, true);
+  assert.equal(activeRes.results.some((r) => r.key === `codex:${diskId}`), true);
+  assert.equal(activeRes.results.some((r) => r.key === "paseo:srv.arch_inv"), false);
+
+  // 2. Linked Paseo thread with raw agentStatus: "idle" and classified state: "ready-needs-human"
+  // must retain ready_to_merge across deep transcript refresh.
+  supervisor.lastThreads.set("paseo:srv.linked1", {
+    key: "paseo:srv.linked1",
+    kind: "paseo",
+    id: "linked1",
+    title: "Opal Linked Release",
+    agentStatus: "idle",
+    meta: { serverId: "srv", provider: "codex", aliases: [`codex:${linkedId}`] }
+  });
+  supervisor.store.recordSnapshot({
+    at: "2026-12-04T18:40:00.000Z",
+    threads: [{
+      key: "paseo:srv.linked1",
+      kind: "paseo",
+      id: "linked1",
+      title: "Opal Linked Release",
+      state: "ready-needs-human",
+      pr: { ref: "Spshulem/openAGI#888", title: "Opal Linked Release", state: "OPEN" }
+    }]
+  });
+
+  await supervisor.reindexSearchIndex({ includeLocalTranscripts: true, force: true, homeDir: home });
+  const linkedSearch = await supervisor.searchThreads({
+    query: "opal_linked_ready",
+    homeDir: home,
+    includeDisk: false,
+    includeRemotePaseoHosts: false
+  });
+  assert.equal(linkedSearch.results[0]?.key, "paseo:srv.linked1");
+  assert.equal(linkedSearch.results[0]?.audit?.status, "ready_to_merge");
+});
