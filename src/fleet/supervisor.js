@@ -5400,9 +5400,10 @@ export class FleetSupervisor {
 
   _threadFromIndexRecord(rec) {
     if (!rec?.key) return null;
+    const parsedPaseo = parsePaseoThreadKey(rec.key);
     const colon = rec.key.indexOf(":");
-    const kind = rec.kind || (colon > 0 ? rec.key.slice(0, colon) : "unknown");
-    const id = colon > 0 ? rec.key.slice(colon + 1) : rec.key;
+    const kind = parsedPaseo ? "paseo" : (rec.kind || (colon > 0 ? rec.key.slice(0, colon) : "unknown"));
+    const id = parsedPaseo ? parsedPaseo.agentId : (colon > 0 ? rec.key.slice(colon + 1) : rec.key);
     const searchState = toSearchState(rec.status);
     return {
       key: rec.key,
@@ -5426,6 +5427,7 @@ export class FleetSupervisor {
       openChat: rec.openChat ?? null,
       meta: {
         ...(rec.meta ?? {}),
+        ...(parsedPaseo ? { serverId: rec.meta?.serverId ?? parsedPaseo.serverId } : {}),
         provider: rec.provider ?? rec.meta?.provider ?? kind,
         ...(rec.transcriptPath ? { file: rec.transcriptPath } : {})
       }

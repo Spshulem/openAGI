@@ -768,3 +768,61 @@ test("PR #455 Round 5 regressions: archived lexical hit does not block Tier 2 de
   assert.equal(deepLinked.results[0]?.audit?.status, "ready_to_merge");
   assert.ok(deepLinked.results[0]?.audit?.deliverables?.some((d) => d.includes("Spshulem/openAGI#888")));
 });
+
+test("PR #455 Round 8 regressions: Paseo agentId hydration, unarchiving restored transcript, and last assistant outcome selection", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r8-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r8-home-"));
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  // 1. Hydrating a persisted index-only Paseo session parses agentId and serverId separately via parsePaseoThreadKey.
+  const supervisor = new FleetSupervisor({ dataDir });
+  t.after(() => supervisor.stop());
+  await supervisor.sessionIndex.indexThreads([{
+    key: "paseo:server1.agent42",
+    kind: "paseo",
+    id: "agent42",
+    title: "Persisted Paseo Agent 42",
+    state: "idle",
+    meta: { serverId: "server1", provider: "codex" }
+  }]);
+  const hydrated = supervisor._threadFromIndexRecord(await supervisor.sessionIndex.getSession("paseo:server1.agent42"));
+  assert.equal(hydrated.id, "agent42");
+  assert.equal(hydrated.meta.serverId, "server1");
+  const detail = supervisor.threadDetail("paseo:server1.agent42");
+  assert.equal(detail.openChat?.agentId, "agent42");
+  assert.equal(detail.openChat?.serverId, "server1");
+
+  // 2. Unarchiving a Codex transcript (moving from archived_sessions -> sessions) clears persisted archived state,
+  // and ending a transcript with a pending user message still uses the last assistant reply for outcome.
+  const archDir = path.join(home, ".codex", "archived_sessions");
+  const activeDir = path.join(home, ".codex", "sessions", "2026", "12", "04");
+  fs.mkdirSync(archDir, { recursive: true });
+  fs.mkdirSync(activeDir, { recursive: true });
+  const moveId = "88888888-9999-aaaa-bbbb-cccccccccccc";
+  const archFile = path.join(archDir, `rollout-2026-12-04-${moveId}.jsonl`);
+  const activeFile = path.join(activeDir, `rollout-2026-12-04-${moveId}.jsonl`);
+  const transcriptBody = [
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Fix garnet_billing_retries" } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Fixed garnet_billing_retries exponential backoff." } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Now investigate the unrelated audio dropout" } })
+  ].join("\n") + "\n";
+  fs.writeFileSync(archFile, transcriptBody);
+
+  await supervisor.sessionIndex.refreshLocalTranscripts({ homeDir: home, force: true });
+  const archivedRec = await supervisor.sessionIndex.getSession(`codex:${moveId}`);
+  assert.equal(archivedRec.archived, true);
+  assert.match(archivedRec.outcome, /garnet_billing_retries exponential backoff/i);
+  assert.doesNotMatch(archivedRec.outcome, /unrelated audio dropout/i);
+
+  // Move transcript from archived_sessions back to active sessions and re-scan.
+  fs.renameSync(archFile, activeFile);
+  await supervisor.sessionIndex.refreshLocalTranscripts({ homeDir: home, force: true });
+  const restoredRec = await supervisor.sessionIndex.getSession(`codex:${moveId}`);
+  assert.equal(restoredRec.archived, false);
+  assert.equal(restoredRec.status, "idle");
+  const activeHit = await supervisor.sessionIndex.searchHybrid("garnet_billing_retries", { limit: 5, includeArchived: false });
+  assert.equal(activeHit.results[0]?.key, `codex:${moveId}`);
+});

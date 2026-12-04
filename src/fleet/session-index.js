@@ -381,7 +381,7 @@ export function auditSessionRecord(thread, { cards = [], activeWork = [], transc
 // lines (inspired by Paseo's conversation-search server/messages.ts), preserving
 // the initial user prompt even when a long session exceeds MAX_TRANSCRIPT_MESSAGES.
 export function extractTranscriptParts(rawText, { isMarkdown = false } = {}) {
-  if (!rawText) return { initialUserPrompt: "", messages: [], lastMessage: "" };
+  if (!rawText) return { initialUserPrompt: "", messages: [], lastMessage: "", lastAssistantMessage: "" };
   if (isMarkdown) {
     const entries = [];
     const re = /^## (User|Assistant)\s*$/gm;
@@ -394,8 +394,9 @@ export function extractTranscriptParts(rawText, { isMarkdown = false } = {}) {
       if (clean && entries.at(-1)?.text !== clean) entries.push({ role, text: clean });
     }
     const initialUserPrompt = entries.find((e) => e.role === "user")?.text ?? entries[0]?.text ?? "";
+    const lastAssistantMessage = entries.findLast((e) => e.role === "assistant")?.text ?? "";
     const recent = entries.slice(-MAX_TRANSCRIPT_MESSAGES).map((e) => e.text);
-    return { initialUserPrompt, messages: recent, lastMessage: recent.at(-1) ?? "" };
+    return { initialUserPrompt, messages: recent, lastMessage: recent.at(-1) ?? "", lastAssistantMessage };
   }
   const entries = [];
   for (const line of String(rawText).split(/\r?\n/)) {
@@ -456,8 +457,9 @@ export function extractTranscriptParts(rawText, { isMarkdown = false } = {}) {
     if (entries.at(-1)?.text !== clean) entries.push({ role: role ?? "assistant", text: clean });
   }
   const initialUserPrompt = entries.find((e) => e.role === "user")?.text ?? entries[0]?.text ?? "";
+  const lastAssistantMessage = entries.findLast((e) => e.role === "assistant")?.text ?? "";
   const recent = entries.slice(-MAX_TRANSCRIPT_MESSAGES).map((e) => e.text);
-  return { initialUserPrompt, messages: recent, lastMessage: recent.at(-1) ?? "" };
+  return { initialUserPrompt, messages: recent, lastMessage: recent.at(-1) ?? "", lastAssistantMessage };
 }
 
 export function extractTranscriptMessages(rawText, options = {}) {
@@ -1074,10 +1076,10 @@ export class FleetSessionIndex {
       }
       const sample = readBoundedTail(file.filePath);
       if (!sample?.text) continue;
-      const { initialUserPrompt, messages, lastMessage } = extractTranscriptParts(sample.text);
+      const { initialUserPrompt, messages, lastAssistantMessage } = extractTranscriptParts(sample.text);
       if (messages.length === 0 && !initialUserPrompt) continue;
       const firstMsg = initialUserPrompt || messages[0] || "";
-      const lastMsg = lastMessage || messages.at(-1) || "";
+      const lastAgentMsg = lastAssistantMessage || "";
       const recentJoined = messages.join("\n");
       let excerpt;
       if (firstMsg && !recentJoined.includes(firstMsg)) {
@@ -1096,10 +1098,12 @@ export class FleetSessionIndex {
       if (prev?.key && prev.key !== key) obsoleteKeys.push(prev.key);
       if (linked && oldRow && oldRow.key !== key && !obsoleteKeys.includes(oldRow.key)) obsoleteKeys.push(oldRow.key);
       const mergedPrRefs = [...new Set([...prRefs, ...(prevRow?.prRefs ?? []), ...(oldRow?.prRefs ?? [])])].slice(0, 10);
+      const isArchived = Boolean(linked?.archived || file.archived);
       const linkedStatus = linked?.status ? normalizeLifecycleStatus({ state: linked.status, archived: linked.archived }) : null;
-      const existingStatus = prevRow?.status || oldRow?.status || null;
+      const rawExistingStatus = prevRow?.status || oldRow?.status || null;
+      const existingStatus = !isArchived && rawExistingStatus === "archived" ? null : rawExistingStatus;
       const preservedClassified = new Set(["ready_to_merge", "needs_human", "done"]);
-      const resolvedState = (linked?.archived || file.archived)
+      const resolvedState = isArchived
         ? "archived"
         : (linkedStatus && linkedStatus !== "idle"
           ? linkedStatus
@@ -1118,11 +1122,11 @@ export class FleetSessionIndex {
         prRefs: mergedPrRefs,
         state: resolvedState,
         live: resolvedState === "running",
-        archived: Boolean(linked?.archived || file.archived),
+        archived: isArchived,
         lastActivityAt: linked?.updatedAt ?? prevRow?.lastActivityAt ?? oldRow?.lastActivityAt ?? new Date(file.mtimeMs).toISOString(),
         lastUserText: firstMsg,
         lastOwnerText: firstMsg,
-        lastAgentText: lastMsg,
+        lastAgentText: lastAgentMsg,
         lastAgentFull: excerpt,
         openChat: prevRow?.openChat ?? oldRow?.openChat ?? null,
         meta: {
