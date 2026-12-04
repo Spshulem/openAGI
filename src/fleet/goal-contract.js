@@ -61,7 +61,7 @@ const OWNER_UNLOCK_BLOCK_RE = new RegExp([
 
 const FULL_GOAL_DONE_RE = /\b(?:all\s+(?:in[- ]scope\s+)?(?:goals?|milestones?|benchmarks?|stages?|checks?|requirements?)\s+(?:are|have\s+been)\s+(?:met|complete|completed|verified|done|passed)|definition\s+of\s+done\s+(?:is|has\s+been)\s+(?:met|satisfied|completed)|100%\s+(?:complete|done|verified)|nothing\s+(?:else|more|left)\s+(?:is\s+)?(?:needed|remaining|to\s+do))\b/i;
 
-const OPEN_MILESTONE_SIGNAL_RE = /\b(?:remains?\s+(?:stopped|open|no[- ]?go|pending|blocked|unfinished|incomplete)|has\s+not\s+started|not\s+(?:yet\s+)?(?:started|begun|complete|completed|verified|done|trained|deployed|qa'?d)|no\s+real\s+training|0\/[1-9]\d*|still\s+(?:open|pending|failing|unfinished|failing\s+gates|needs?\s+(?:a\s+|to\s+)?(?:training|run|work|fix|verification|qa|deploy|benchmark|test))|failed\s+.*gates?)\b/i;
+const OPEN_MILESTONE_SIGNAL_RE = /\b(?:remains?\s+(?:stopped|open|no[- ]?go|pending|blocked|unfinished|incomplete)|(?:has|have|did)\s+not\s+(?:yet\s+)?(?:started|begun|pass(?:ed)?|succeed(?:ed)?|complete(?:d)?|verified)|not\s+(?:yet\s+)?(?:started|begun|complete|completed|verified|done|trained|deployed|qa'?d|green|passing|passed)|no\s+real\s+training|0\/[1-9]\d*|still\s+(?:open|pending|failing|unfinished|failing\s+gates|needs?\s+(?:a\s+|to\s+)?(?:training|run|work|fix|verification|qa|deploy|benchmark|test))|failed\s+.*gates?)\b/i;
 const DONE_MILESTONE_SIGNAL_RE = /\b(?:loaded\s+and\s+serving|passed\s+(?:holdout\s+)?checks?|merged\s+and\s+installed|verified\s+with\s+\d+|completed\s+successfully|succeeded\b|all\s+\d+\s+tests?\s+pass(?:ed)?|done\b|green\b)\b/i;
 const PASS_FRACTION_RE = /\b(\d+)\s*\/\s*(\d+)\s+(?:(?:[a-z0-9_-]+\s+){0,3})?(?:pass(?:ed|ing)?|complete(?:d)?|done|green|verified|met|succeeded)\b/gi;
 const GENERIC_BLOCKED_RE = /\b(?:still\s+blocked|blocked\s+(?:on|by)\b|remains?\s+blocked)\b/i;
@@ -162,10 +162,12 @@ export function extractMilestonesFromText(text) {
     seen.add(key);
 
     const frac = analyzePassFractions(detail);
+    const doneAffirmative = hasAffirmativeSentenceMatch(detail, DONE_MILESTONE_SIGNAL_RE);
+    const doneNegated = DONE_MILESTONE_SIGNAL_RE.test(detail) && !doneAffirmative;
     let status = "noted";
     if (OWNER_UNLOCK_BLOCK_RE.test(detail)) status = "blocked_on_owner";
-    else if (frac.hasPartial || OPEN_MILESTONE_SIGNAL_RE.test(detail)) status = "open";
-    else if (frac.hasFull || DONE_MILESTONE_SIGNAL_RE.test(detail)) status = "done";
+    else if (frac.hasPartial || doneNegated || OPEN_MILESTONE_SIGNAL_RE.test(detail)) status = "open";
+    else if (frac.hasFull || doneAffirmative) status = "done";
 
     out.push({
       id: `ms_${shortHash(key)}`,
@@ -279,36 +281,42 @@ export function deriveGoalContract(
   const ownerTextIsFreshForGoal = !goalChanged && (!goalBoundaryOwnerDigest || currentOwnerDigest !== goalBoundaryOwnerDigest);
 
   // Persist follow-up owner scope restrictions across neutral messages (e.g.
-  // "What is the current status?") until explicitly lifted or the goal changes.
-  const freshOwnerScopeText = [
-    goalChanged ? intentForWorkflow : combinedIntent,
-    ownerTextIsFreshForGoal ? latestOwnerText : ""
-  ].filter(Boolean).join("\n");
-  const localOnlyExplicitNow = LOCAL_ONLY_OWNER_SCOPE_RE.test(freshOwnerScopeText);
-  const liftLocalOnlyNow = !localOnlyExplicitNow && ownerTextIsFreshForGoal && LIFT_LOCAL_ONLY_RE.test(latestOwnerText);
-  const localOnly = localOnlyExplicitNow
-    ? true
-    : (goalChanged || liftLocalOnlyNow)
-      ? false
-      : Boolean(existingContract?.localOnly);
+  // "What is the current status?") while allowing a fresh explicit owner
+  // authorization (e.g. "Go ahead and push the branch and open a PR") to lift
+  // an earlier initial restriction without the anchored goal re-imposing it.
+  const scopeCheckText = (!existingContract || goalChanged)
+    ? [goalChanged ? intentForWorkflow : combinedIntent, ownerTextIsFreshForGoal ? latestOwnerText : ""].filter(Boolean).join("\n")
+    : (ownerTextIsFreshForGoal ? latestOwnerText : "");
+  const localOnlyExplicitNow = LOCAL_ONLY_OWNER_SCOPE_RE.test(scopeCheckText);
+  const liftLocalOnlyNow = ownerTextIsFreshForGoal && LIFT_LOCAL_ONLY_RE.test(latestOwnerText) && !LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerText);
+  const localOnly = liftLocalOnlyNow
+    ? false
+    : localOnlyExplicitNow
+      ? true
+      : goalChanged
+        ? false
+        : Boolean(existingContract?.localOnly);
 
-  const reportOnlyExplicitNow = REPORT_ONLY_OWNER_SCOPE_RE.test(freshOwnerScopeText);
-  const liftReportOnlyNow = !reportOnlyExplicitNow && ownerTextIsFreshForGoal && LIFT_REPORT_ONLY_RE.test(latestOwnerText);
-  const reportOnly = reportOnlyExplicitNow
-    ? true
-    : (goalChanged || liftReportOnlyNow)
-      ? false
-      : Boolean(existingContract?.reportOnly);
+  const reportOnlyExplicitNow = REPORT_ONLY_OWNER_SCOPE_RE.test(scopeCheckText);
+  const liftReportOnlyNow = ownerTextIsFreshForGoal && LIFT_REPORT_ONLY_RE.test(latestOwnerText) && !REPORT_ONLY_OWNER_SCOPE_RE.test(latestOwnerText);
+  const reportOnly = liftReportOnlyNow
+    ? false
+    : reportOnlyExplicitNow
+      ? true
+      : goalChanged
+        ? false
+        : Boolean(existingContract?.reportOnly);
 
   const stopExplicitNow = (ownerTextIsFreshForGoal && OWNER_STOP_CONTINUATION_RE.test(latestOwnerText))
-    || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.goal ?? "")
-    || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.doneCriteria ?? "");
-  const liftStopNow = !stopExplicitNow && ownerTextIsFreshForGoal && LIFT_OWNER_STOP_RE.test(latestOwnerText);
-  const ownerStoppedContinuation = stopExplicitNow
-    ? true
-    : (goalChanged || liftStopNow)
-      ? false
-      : Boolean(existingContract?.ownerStoppedContinuation);
+    || ((!existingContract || goalChanged) && (OWNER_STOP_CONTINUATION_RE.test(activeGoal?.goal ?? "") || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.doneCriteria ?? "")));
+  const liftStopNow = ownerTextIsFreshForGoal && LIFT_OWNER_STOP_RE.test(latestOwnerText) && !OWNER_STOP_CONTINUATION_RE.test(latestOwnerText);
+  const ownerStoppedContinuation = liftStopNow
+    ? false
+    : stopExplicitNow
+      ? true
+      : goalChanged
+        ? false
+        : Boolean(existingContract?.ownerStoppedContinuation);
   const explicitDeployRevokeNow = localOnly
     || (ownerTextIsFreshForGoal && NO_DEPLOY_APPROVED_RE.test(latestOwnerText))
     || NO_DEPLOY_APPROVED_RE.test(activeGoal?.goal ?? "")
@@ -596,14 +604,22 @@ export function evaluateGoalCompletion(
   if (OWNER_STOP_CONTINUATION_RE.test(latestOwnerMsg)) {
     return { verdict: "waiting", scopeRestricted: true, reason: "owner restricted automatic continuation" };
   }
-  const localOnlyScope = Boolean(
-    contract.localOnly
-    || LOCAL_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}\n${latestOwnerMsg}`)
-  );
-  const reportOnlyScope = Boolean(
-    contract.reportOnly
-    || REPORT_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}\n${latestOwnerMsg}`)
-  );
+  const liftedLocalNow = LIFT_LOCAL_ONLY_RE.test(latestOwnerMsg) && !LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg);
+  const localOnlyScope = liftedLocalNow
+    ? false
+    : Boolean(
+      contract.localOnly
+      || LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg)
+      || (contract.localOnly === undefined && LOCAL_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}`))
+    );
+  const liftedReportOnlyNow = LIFT_REPORT_ONLY_RE.test(latestOwnerMsg) && !REPORT_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg);
+  const reportOnlyScope = liftedReportOnlyNow
+    ? false
+    : Boolean(
+      contract.reportOnly
+      || REPORT_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg)
+      || (contract.reportOnly === undefined && REPORT_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}`))
+    );
 
   // 2. Workflow-stage verification for `store_submission` pipelines
   //    (Screenshots/Assets -> Build & Upload -> Owner Submit Gate -> Waiting for Review).
@@ -821,6 +837,15 @@ export function evaluateGoalCompletion(
 
   // 3. Long-horizon / Training / Benchmark / General milestone verification!
   if (openMilestones.length > 0) {
+    if (reportOnlyScope) {
+      return {
+        verdict: "waiting",
+        scopeRestricted: true,
+        currentStage: contract.currentStage,
+        openMilestones,
+        reason: "open milestones held under owner's report-only scope"
+      };
+    }
     return makeContinuationOrEscalate(contract, {
       currentStage: contract.currentStage,
       nextStage: contract.workflowKind === "training_benchmark" ? "train_and_eval" : "remaining_milestones",
@@ -874,23 +899,28 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
   // title, which may legitimately name a later owner-gated step like "Deploy to prod
   // and QA" or "Merge PR and verify" while the proposed step itself is safe QA/testing).
   const continuationMessage = buildGoalContinuationMessage(contract, { nextStage, openMilestones, reason });
-  let redLine = checkHardRedLine({ title: nextStage.replace(/_/g, " "), body: reason });
-  if (!redLine.blocked && Array.isArray(openMilestones) && openMilestones.length > 0) {
+  const isUnapprovedRedLine = (check) => Boolean(
+    check?.blocked
+    && !(nextStage === "deploy" && contract.deployAuthorized && check.id === "prod_deploy_or_release")
+  );
+  let blockingRedLine = null;
+  const stageRedLine = checkHardRedLine({ title: nextStage.replace(/_/g, " "), body: reason });
+  if (isUnapprovedRedLine(stageRedLine)) blockingRedLine = stageRedLine;
+  if (!blockingRedLine && Array.isArray(openMilestones) && openMilestones.length > 0) {
     for (const ms of openMilestones) {
       const msCheck = checkHardRedLine({ title: ms.label ?? "", body: `${ms.label ?? ""} ${ms.detail ?? ""}` });
-      if (msCheck.blocked) {
-        redLine = msCheck;
+      if (isUnapprovedRedLine(msCheck)) {
+        blockingRedLine = msCheck;
         break;
       }
     }
   }
-  const allowAuthorizedDeploy = nextStage === "deploy" && contract.deployAuthorized && redLine.id === "prod_deploy_or_release";
-  if ((nextStage === "deploy" && !contract.deployAuthorized) || (redLine.blocked && !allowAuthorizedDeploy)) {
+  if ((nextStage === "deploy" && !contract.deployAuthorized) || blockingRedLine) {
     return {
       verdict: "blocked_on_owner",
       currentStage,
       openMilestones,
-      blockedReason: `Next step (${nextStage}) requires owner approval: ${redLine.label || "deployment approval"}.`,
+      blockedReason: `Next step (${nextStage}) requires owner approval: ${blockingRedLine?.label || "deployment approval"}.`,
       reason: `Hard Red Line prevents auto-continuing ${nextStage}`,
       ownerBlocker: true
     };

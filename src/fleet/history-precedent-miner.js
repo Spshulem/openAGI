@@ -65,19 +65,31 @@ function collectCurrentOwnerInstructions(thread, { contract = null, activeGoal =
   return parts.join("\n");
 }
 
-function habitViolatesOwnerRestriction(ruleId, ownerText, { contract = null } = {}) {
-  if (contract?.reportOnly && (ruleId === "mined_after_qa_fix_bugs_and_retest" || ruleId === "mined_after_fix_verify_and_pr")) {
+function habitViolatesOwnerRestriction(ruleId, ownerText, { contract = null, thread = null } = {}) {
+  if (contract?.reportOnly === true && (ruleId === "mined_after_qa_fix_bugs_and_retest" || ruleId === "mined_after_fix_verify_and_pr")) {
     return true;
   }
-  if (contract?.localOnly && (ruleId === "mined_after_fix_verify_and_pr" || ruleId === "mined_after_merge_deploy_and_qa")) {
+  if (contract?.localOnly === true && (ruleId === "mined_after_fix_verify_and_pr" || ruleId === "mined_after_merge_deploy_and_qa")) {
     return true;
   }
-  const text = String(ownerText ?? "");
-  if (!text) return false;
-  if (GENERAL_OWNER_STOP_RESTRICTION_RE.test(text)) return true;
+  const latestUser = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
+    ? String(thread?.lastUserText ?? "")
+    : "";
+  // If a derived GoalContract explicitly resolved localOnly/reportOnly to false
+  // (e.g. owner later authorized pushing/fixing), evaluate the restriction
+  // against the latest owner turn rather than letting the superseded initial
+  // anchored goal permanently override the newer authorization.
+  const textToCheck = (
+    (contract?.localOnly === false && ruleId === "mined_after_fix_verify_and_pr")
+    || (contract?.reportOnly === false && ruleId === "mined_after_qa_fix_bugs_and_retest")
+  )
+    ? latestUser
+    : String(ownerText ?? "");
+  if (!textToCheck) return false;
+  if (GENERAL_OWNER_STOP_RESTRICTION_RE.test(textToCheck)) return true;
   const specific = RULE_OWNER_RESTRICTION_RE[ruleId];
-  if (specific && specific.test(text)) return true;
-  if (ruleId === "mined_after_merge_deploy_and_qa" && contract && contract.deployAuthorized === false && /\b(?:do\s+not|don['’]?t|never|without|hold|wait)\b[^.\n]{0,40}\bdeploy/i.test(text)) {
+  if (specific && specific.test(textToCheck)) return true;
+  if (ruleId === "mined_after_merge_deploy_and_qa" && contract && contract.deployAuthorized === false && /\b(?:do\s+not|don['’]?t|never|without|hold|wait)\b[^.\n]{0,40}\bdeploy/i.test(textToCheck)) {
     return true;
   }
   return false;
@@ -475,7 +487,7 @@ export class HistoryPrecedentMiner {
       if (storedPrec && Number(storedPrec.vetoCount ?? 0) > 0) continue;
       const rule = WORKFLOW_HABIT_RULES.find((r) => r.id === habit.id);
       if (!rule || rule.advisoryOnly) continue;
-      if (habitViolatesOwnerRestriction(habit.id, ownerInstructions, { contract })) continue;
+      if (habitViolatesOwnerRestriction(habit.id, ownerInstructions, { contract, thread })) continue;
       if (!rule.agentContextRe.test(latestText)) continue;
       return {
         matched: true,

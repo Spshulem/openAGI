@@ -1855,3 +1855,58 @@ test("PR #459 Round 13 regressions: persistent follow-up reportOnly, red-line ch
   assert.equal(cRoll2.globalRolloutConfirmed, true, "neutral follow-up must preserve globalRolloutConfirmed");
   assert.equal(evaluateGoalCompletion(cRoll2, neutralAfterRoll).verdict, "verified_done");
 });
+
+test("PR #459 Round 14 regressions: reportOnly blocks open milestone continuations, fresh owner authorization lifts anchored localOnly, negated milestone success stays open, and authorized deploy still blocks destructive later milestone", () => {
+  // 1. Report-only scope holds open milestone ("- **Checkout fix:** not yet started.") instead of emitting remaining_milestones!
+  const roMsThread = {
+    key: "paseo:srv_local.ro_open_ms",
+    title: "QA staging checkout",
+    agentStatus: "idle",
+    lastUserText: "Run QA on staging and report bugs only. Do not edit or fix anything.",
+    lastAgentFull: "- **Checkout fix:** not yet started."
+  };
+  const cRoMs = deriveGoalContract(roMsThread);
+  assert.equal(cRoMs.reportOnly, true);
+  const vRoMs = evaluateGoalCompletion(cRoMs, roMsThread);
+  assert.equal(vRoMs.verdict, "waiting");
+  assert.equal(vRoMs.scopeRestricted, true);
+
+  // 2. Fresh owner permission ("Go ahead and push the branch and open a PR.") lifts an initial anchored localOnly restriction!
+  const liftBase = {
+    key: "paseo:srv_local.lift_local_only",
+    title: "Fix QA bug locally only",
+    agentStatus: "idle",
+    lastUserText: "Fix the QA bug locally only. Do not push or open a PR.",
+    lastAgentFull: "I fixed the bug."
+  };
+  const cLift1 = deriveGoalContract(liftBase);
+  assert.equal(cLift1.localOnly, true);
+  const liftTurn = { ...liftBase, lastUserText: "Go ahead and push the branch and open a PR." };
+  const cLift2 = deriveGoalContract(liftTurn, { existingContract: cLift1 });
+  assert.equal(cLift2.localOnly, false, "fresh explicit owner authorization must lift anchored localOnly restriction");
+  const vLift2 = evaluateGoalCompletion(cLift2, liftTurn);
+  assert.equal(vLift2.verdict, "continue_goal");
+  assert.equal(vLift2.nextStage, "implement_and_verify");
+
+  // 3. Negated milestone success ("- **E3:** has not passed holdout checks." / "not green") classifies as open (never done)!
+  const negHoldout = extractMilestonesFromText("- **E3:** has not passed holdout checks.\n- **CI:** not green.");
+  assert.equal(negHoldout.find((m) => m.label === "E3")?.status, "open");
+  assert.equal(negHoldout.find((m) => m.label === "CI")?.status, "open");
+
+  // 4. Authorized deploy continuation still blocks when a later open milestone is destructive ("Delete database volumes")!
+  const deployPlusDelete = {
+    key: "paseo:srv_local.deploy_plus_delete",
+    title: "Deploy to prod and QA",
+    agentStatus: "idle",
+    lastUserText: "Merge and deploy to prod and QA.",
+    lastAgentFull: [
+      "PR #90 is merged into main.",
+      "- **Production deployment:** not yet started.",
+      "- **Delete database volumes:** not yet started."
+    ].join("\n")
+  };
+  const cDepDel = deriveGoalContract(deployPlusDelete, { pr: { ref: "acme/app#90", state: "MERGED" } });
+  assert.equal(cDepDel.deployAuthorized, true);
+  const vDepDel = evaluateGoalCompletion(cDepDel, deployPlusDelete, { pr: { ref: "acme/app#90", state: "MERGED" } });
+  assert.equal(vDepDel.verdict, "blocked_on_owner", "destructive later milestone must still be blocked during authorized deploy");
+});
