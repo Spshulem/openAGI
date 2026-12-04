@@ -3497,4 +3497,69 @@ test("PR #429 round-23 regression: direct user prompts reconcile cleanly with na
     store.readAllEvents(cancelInitChat.chatId).filter((e) => e.role === "user").map((e) => e.text),
     ["Run migration", "Run migration"]
   );
+
+  // Also verify Claude post-submission error result (is_error: true after session accepted prompt)
+  // DOES grant native reconciliation allowance, while genuine Claude spawn failure does NOT!
+  const claudeErrSid = "claude-err-submit-24";
+  const claudeErrChat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Claude Post-Submit Error Reconciliation",
+    provider: "claude",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", externalRef: `direct:claude:${claudeErrSid}`, mode: "direct_owned", nativeSessionId: claudeErrSid },
+    provenance: [{ sourceKind: "claude", hostNodeId: "local", externalId: claudeErrSid, role: "primary_writer" }]
+  });
+  const claudeErrDriver = new ClaudeDirectDriver({
+    transportFactory: async () => {
+      let onMsg = null;
+      return {
+        send: () => {},
+        onMessage: (fn) => {
+          onMsg = fn;
+          queueMicrotask(() => {
+            onMsg?.({ type: "assistant", session_id: claudeErrSid, uuid: "a-err-1", message: { content: [{ type: "text", text: "Starting tool..." }] } });
+            onMsg?.({ type: "result", session_id: claudeErrSid, is_error: true, result: "usage_limit_reached" });
+          });
+          return () => { onMsg = null; };
+        },
+        onError: () => () => {},
+        onExit: () => () => {},
+        close: async () => {}
+      };
+    }
+  });
+  const claudeErrMgr = new DirectRunnerManager({
+    store,
+    approvalStore: new CodingApprovalStore({ dir: path.join(tmp, "apr-claude-err") }),
+    dataDir: path.join(tmp, "data"),
+    getAllowedNodes: () => new Set(["local"]),
+    claudeDriver: claudeErrDriver
+  });
+  const claudeErrRouter = new CodingWriteRouter({
+    store,
+    leaseManager: new WriterLeaseManager({ dir: path.join(tmp, "leases-claude-err") }),
+    runners: { direct: claudeErrMgr.asWriteRunner() }
+  });
+  await assert.rejects(
+    () => claudeErrRouter.sendTurn({ chatId: claudeErrChat.chatId, requestId: "req_cl_err_24", text: "Run Claude audit" }),
+    /usage_limit_reached/
+  );
+  // Importing native Claude transcript 35s later must reconcile the user prompt (0 duplicate user messages!)
+  const claudeHome24 = path.join(tmp, "claude-err-home-24");
+  const claudeProj24 = path.join(claudeHome24, "projects", "-tmp-repo-err24");
+  fs.mkdirSync(claudeProj24, { recursive: true });
+  const skewedClaudeTs = new Date(Date.now() + 35_000).toISOString();
+  fs.writeFileSync(
+    path.join(claudeProj24, `${claudeErrSid}.jsonl`),
+    `${JSON.stringify({ type: "user", uuid: "u-cl-err-1", cwd: workDir, timestamp: skewedClaudeTs, message: { content: "Run Claude audit" } })}\n`,
+    "utf8"
+  );
+  const claudeErrImp = await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome: claudeHome24 }, claudeBinaryAvailable: true });
+  assert.equal(claudeErrImp.counts.eventsAppended, 0, "post-submission Claude error result must reconcile native user prompt across >10s skew");
+  assert.deepEqual(
+    store.readAllEvents(claudeErrChat.chatId).filter((e) => e.role === "user").map((e) => e.text),
+    ["Run Claude audit"]
+  );
 });

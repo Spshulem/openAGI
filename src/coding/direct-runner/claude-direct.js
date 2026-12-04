@@ -241,6 +241,7 @@ export class ClaudeDirectDriver {
     };
     let finished = false;
     let interrupted = Boolean(signal?.aborted);
+    let promptConfirmed = false;
     let resolveTurn;
     let rejectTurn;
     const turnDone = new Promise((resolve, reject) => {
@@ -279,11 +280,16 @@ export class ClaudeDirectDriver {
       if (!msg || typeof msg !== "object" || finished) return;
       if (msg.session_id) {
         activeSessionId = msg.session_id;
+        promptConfirmed = true;
         reportSessionId(activeSessionId);
       }
       if (msg.sessionId) {
         activeSessionId = msg.sessionId;
+        promptConfirmed = true;
         reportSessionId(activeSessionId);
+      }
+      if (msg.type === "assistant" || msg.type === "stream_event" || msg.type === "control_request" || msg.type === "can_use_tool" || msg.type === "result") {
+        promptConfirmed = true;
       }
 
       // Official Claude Agent SDK bidirectional control protocol:
@@ -434,7 +440,9 @@ export class ClaudeDirectDriver {
         if (isErrorResult) {
           finished = true;
           const errText = redactCodingText(String(msg.result ?? msg.error ?? msg.subtype ?? "claude_turn_failed")).text;
-          rejectTurn(new Error(errText || "claude_turn_failed"));
+          const err = new Error(errText || "claude_turn_failed");
+          err.promptSubmitted = true;
+          rejectTurn(err);
           return;
         }
         if (typeof msg.result === "string" && !redactor.raw) {
@@ -458,13 +466,17 @@ export class ClaudeDirectDriver {
 
       if (msg.type === "error") {
         finished = true;
-        rejectTurn(new Error(redactCodingText(String(msg.message || "claude_turn_failed")).text));
+        const err = new Error(redactCodingText(String(msg.message || "claude_turn_failed")).text);
+        if (promptConfirmed) err.promptSubmitted = true;
+        rejectTurn(err);
       }
       } catch (err) {
         if (finished) return;
         finished = true;
         try { transport.interrupt?.(); } catch {}
-        rejectTurn(err instanceof Error ? err : new Error(String(err)));
+        const wrapped = err instanceof Error ? err : new Error(String(err));
+        if (promptConfirmed) wrapped.promptSubmitted = true;
+        rejectTurn(wrapped);
       }
     });
 
@@ -483,12 +495,14 @@ export class ClaudeDirectDriver {
             nativeSessionId: activeSessionId,
             resumeCommand: activeSessionId ? `claude --resume ${activeSessionId}` : null,
             interrupted,
-            promptSubmitted: true
+            promptSubmitted: code === 0 ? true : promptConfirmed
           });
         } else {
           const safeStderr = stderrTail ? redactCodingText(String(stderrTail)).text : "";
           const detail = safeStderr ? ` (${safeStderr.slice(0, 160)})` : "";
-          rejectTurn(new Error(`claude_exited_${code ?? sig ?? "unknown"}${detail}`));
+          const err = new Error(`claude_exited_${code ?? sig ?? "unknown"}${detail}`);
+          if (promptConfirmed) err.promptSubmitted = true;
+          rejectTurn(err);
         }
       } catch (err) {
         rejectTurn(err instanceof Error ? err : new Error(String(err)));
@@ -519,7 +533,7 @@ export class ClaudeDirectDriver {
             nativeSessionId: activeSessionId,
             resumeCommand: activeSessionId ? `claude --resume ${activeSessionId}` : null,
             interrupted: true,
-            promptSubmitted: true
+            promptSubmitted: promptConfirmed
           });
         }, grace);
       }
