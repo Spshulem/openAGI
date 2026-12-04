@@ -1,6 +1,6 @@
 # Supervisor activity verification
 
-Open **Computer history** (the Activity tab) and look for **Supervisor activity** below capture status. The existing history search, pagination and capture controls are still available. The screenshots use generated data in a temporary local daemon:
+Open **Computer history** (the Activity tab) and look for **Supervisor activity** below capture status. The existing history search, pagination and capture controls are still available. The screenshots use generated data in a temporary local daemon. Fresh browser QA was rerun on BuildBot3 at exact head `43c4c163` after merging the latest `main`:
 
 - [Desktop: summary, expanded PR link, and computer history](supervisor-activity/desktop.png)
 - [Narrow layout: Supervisor activity](supervisor-activity/narrow.png)
