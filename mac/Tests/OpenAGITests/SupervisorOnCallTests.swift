@@ -390,6 +390,73 @@ final class SupervisorOnCallTests: XCTestCase {
     XCTAssertTrue(call.muted, "Manual mute must remain muted after unlock")
   }
 
+  func testHandsFreeBargeReportsPlayedMsKeepsSelfCapturingAndIgnoresStalePTTRelease() async throws {
+    var observedSelfCapturing: [Bool] = []
+    let detector = TestLocalKeywordDetector()
+    let fixture = OnCallFixture(
+      isOtherAppUsingMic: { selfCap in
+        observedSelfCapturing.append(selfCap)
+        return false
+      },
+      keywordDetector: detector,
+      handsFreeSilenceTimeout: .milliseconds(250),
+      stayOnAllDay: true,
+      wakeWordEnabled: true
+    )
+    fixture.focusAllowsSpeech = true
+    let q = try question("pr-456")
+    fixture.questions = [q]
+    fixture.items = [try item("pr-456", seq: 1)]
+    let call = fixture.call
+    defer { call.end() }
+
+    call.start()
+    try await waitUntil { detector.isRunning && call.status == "Wake Word" }
+
+    // Canceling a spoken alert via setAlertMode must immediately re-arm local wake word.
+    call.setAlertMode(.speak)
+    call.outreachChanged()
+    try await waitUntil { fixture.speech.prompts.count == 1 && call.status == "Speaking" }
+    XCTAssertFalse(detector.isRunning)
+    call.setAlertMode(.ping)
+    try await waitUntil { detector.isRunning && call.status == "Wake Word" }
+
+    // Start hands-free and verify stale PTT release cannot overwrite live hands-free state.
+    call.toggleHandsFree()
+    try await waitUntil { fixture.sockets.count == 1 && fixture.sockets[0].types == ["start"] }
+    let socket = try XCTUnwrap(fixture.sockets.first)
+    socket.push(.string(#"{"type":"ready"}"#))
+    try await waitUntil { call.status == "Hands-Free" }
+    call.release(.hotkey)
+    XCTAssertEqual(call.status, "Hands-Free")
+    XCTAssertTrue(call.voice.handsFree)
+
+    // During waiting & replying, selfCapturing must remain true so fallback mic detection never trips Busy.
+    socket.push(.string(#"{"type":"transcript","text":"Check status"}"#))
+    try await waitUntil { call.status == "Thinking" }
+    observedSelfCapturing.removeAll()
+    call.refreshCallState()
+    XCTAssertEqual(observedSelfCapturing.last, true)
+
+    socket.push(.data(Data(repeating: 2, count: 2400)))
+    try await waitUntil { call.status == "Speaking" }
+    observedSelfCapturing.removeAll()
+    call.refreshCallState()
+    XCTAssertEqual(observedSelfCapturing.last, true)
+
+    // Speaking over a hands-free reply must report playedMs via a barge control frame.
+    socket.push(.string(#"{"type":"speech_started"}"#))
+    try await waitUntil { socket.types.contains("barge") }
+    let bargeFrame = socket.messages.compactMap { msg -> String? in
+      if case .string(let text) = msg, text.contains(#""type":"barge""#) { return text }
+      return nil
+    }.first
+    XCTAssertNotNil(bargeFrame)
+    XCTAssertTrue(bargeFrame?.contains("playedMs") == true)
+    socket.push(.string(#"{"type":"barged"}"#))
+    try await waitUntil { call.status == "Hands-Free" }
+  }
+
   private func question(_ id: String, needsYou: Bool = true) throws -> FleetQuestion {
     try JSONDecoder().decode(FleetQuestion.self,
       from: JSONSerialization.data(withJSONObject: [

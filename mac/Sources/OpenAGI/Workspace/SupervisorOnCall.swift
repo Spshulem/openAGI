@@ -335,7 +335,7 @@ final class SupervisorOnCall: ObservableObject {
       if busyOnCall { busyOnCall = false; updateStatus() }
       return
     }
-    let selfCapturing = voice.recording || (keywordDetector?.isRunning == true)
+    let selfCapturing = voice.capturingAudio || (keywordDetector?.isRunning == true)
     let otherMic = isOtherAppUsingMic(selfCapturing)
     guard otherMic != busyOnCall else { return }
     busyOnCall = otherMic
@@ -489,6 +489,7 @@ final class SupervisorOnCall: ObservableObject {
     guard alertMode != mode else { return }
     alertMode = mode
     cancelSpeech()
+    syncWakeWordState()
     monitor?.cancel()
     polling?.cancel()
     refreshFeed?.finish()

@@ -112,6 +112,7 @@ final class AppleLocalKeywordListener: LocalKeywordDetector {
   private var matcher = LocalKeywordMatcher(keywords: [])
   private var activeKeywords: [String] = []
   private var generation: UInt = 0
+  private var cycleID: UInt = 0
   private var consecutiveErrors = 0
 
   func start(keywords: [String]) async -> Bool {
@@ -149,6 +150,7 @@ final class AppleLocalKeywordListener: LocalKeywordDetector {
 
   func stop() {
     generation &+= 1
+    cycleID &+= 1
     rotateTimer?.cancel()
     rotateTimer = nil
     task?.cancel()
@@ -165,6 +167,8 @@ final class AppleLocalKeywordListener: LocalKeywordDetector {
 
   private func beginRecognitionCycle(generation mine: UInt) -> Bool {
     guard mine == generation, let speechRecognizer = recognizer else { return false }
+    cycleID &+= 1
+    let cycle = cycleID
     rotateTimer?.cancel()
     task?.cancel()
     request?.endAudio()
@@ -211,7 +215,7 @@ final class AppleLocalKeywordListener: LocalKeywordDetector {
       let isFinal = result?.isFinal ?? false
       let errorDescription = error?.localizedDescription
       Task { @MainActor [weak self] in
-        guard let self, mine == self.generation, self.isRunning else { return }
+        guard let self, mine == self.generation, cycle == self.cycleID, self.isRunning else { return }
         if let transcript {
           self.consecutiveErrors = 0
           if let matched = self.matcher.match(transcript: transcript) {
@@ -235,7 +239,7 @@ final class AppleLocalKeywordListener: LocalKeywordDetector {
           // rotate with bounded backoff while Local Wake Word remains armed.
           let backoffMs = self.consecutiveErrors == 0 ? 250 : (self.consecutiveErrors == 1 ? 1000 : 3000)
           try? await Task.sleep(for: .milliseconds(backoffMs))
-          guard mine == self.generation, self.isRunning else { return }
+          guard mine == self.generation, cycle == self.cycleID, self.isRunning else { return }
           if !self.beginRecognitionCycle(generation: mine) {
             self.stop()
           }
@@ -246,7 +250,7 @@ final class AppleLocalKeywordListener: LocalKeywordDetector {
     // Rotate proactively before Apple's 60-second recognition task limit.
     rotateTimer = Task { [weak self] in
       try? await Task.sleep(for: .seconds(50))
-      guard let self, !Task.isCancelled, mine == self.generation, self.isRunning else { return }
+      guard let self, !Task.isCancelled, mine == self.generation, cycle == self.cycleID, self.isRunning else { return }
       self.consecutiveErrors = 0
       if !self.beginRecognitionCycle(generation: mine) {
         self.stop()

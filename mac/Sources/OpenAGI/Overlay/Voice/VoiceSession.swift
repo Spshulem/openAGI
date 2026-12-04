@@ -228,6 +228,9 @@ final class VoiceSession: ObservableObject {
   var active: Bool { phase != .idle }
   var isHeld: Bool { !ptt.held.isEmpty }
   var recording: Bool { phase == .recording }
+  /// True whenever OpenAGI itself is actively capturing microphone audio
+  /// (including hands-free server-VAD waiting and reply playback).
+  var capturingAudio: Bool { recording || (handsFree && (phase == .waiting || phase == .replying)) }
 
   func press(_ source: VoicePTT.Source, focus: VoiceFocus) {
     if handsFree { stop(sendControl: false) }
@@ -261,6 +264,7 @@ final class VoiceSession: ObservableObject {
   }
 
   func release(_ source: VoicePTT.Source) {
+    guard !handsFree else { return }
     if recording, ptt.held == [source] {
       // Drain the audio queue while this turn still accepts PCM.
       capturePendingPCM(stopping: true)
@@ -414,12 +418,17 @@ final class VoiceSession: ObservableObject {
             guard handsFree else { continue }
             silenceTimer?.cancel()
             if replyStarted || phase == .replying {
-              _ = audio.interrupt()
+              let played = audio.interrupt()
               replyStarted = false
               replyFinished = false
+              ignoreReply = true
+              awaitingBarge = true
+              waitingForReplyAudio = true
+              enqueue(VoiceControl(type: "barge", playedMs: Double(played)))
+            } else {
+              ignoreReply = false
+              waitingForReplyAudio = false
             }
-            ignoreReply = false
-            waitingForReplyAudio = false
             phase = .recording
           case "transcript":
             if handsFree {

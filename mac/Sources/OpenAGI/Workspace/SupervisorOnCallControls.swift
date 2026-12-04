@@ -20,7 +20,7 @@ struct SupervisorOnCallControls: View {
           Button(voice.handsFree && voice.active ? "Stop Hands-Free" : "Hands-Free (30s)") {
             call.toggleHandsFree()
           }
-          .disabled(call.muted || call.speakingAlert || call.manuallyHolding)
+          .disabled(call.muted || call.speakingAlert || call.manuallyHolding || voice.isHeld)
           .help("Continuous back-and-forth voice conversation. Returns automatically to zero-token standby after 30s of quiet.")
           Menu("Needs You: \(call.alertMode.rawValue)") {
             ForEach(OnCallAlertMode.allCases, id: \.self) { mode in
