@@ -1233,23 +1233,88 @@ export async function dispatchManagerGoal(
         natural: true,
         includeScores: true
       }, knownPool);
+      const normalizeRepoSlug = (raw) => {
+        if (typeof raw !== "string") return null;
+        const cleaned = raw
+          .trim()
+          .replace(/^https?:\/\/github\.com\//i, "")
+          .replace(/\.git$/i, "")
+          .replace(/^\/+|\/+$/g, "");
+        const match = cleaned.match(/^([a-z0-9_.-]+\/[a-z0-9_.-]+)$/i);
+        return match ? match[1].toLowerCase() : null;
+      };
+      const sessionCanonicalRepo = (th, hitRow = null) => {
+        const direct = normalizeRepoSlug(th?.repo ?? th?.meta?.repo ?? hitRow?.repo ?? null);
+        if (direct) return direct;
+        const refRepos = new Set();
+        for (const ref of Array.isArray(th?.prRefs) ? th.prRefs : []) {
+          const slug = normalizeRepoSlug(String(ref ?? "").split("#")[0]);
+          if (slug) refRepos.add(slug);
+        }
+        return refRepos.size === 1 ? [...refRepos][0] : null;
+      };
+      const targetRepos = new Set();
+      const addRepo = (raw) => {
+        const slug = normalizeRepoSlug(raw);
+        if (slug) targetRepos.add(slug);
+      };
+      addRepo(targetProject.repo);
+      for (const pr of Array.isArray(targetProject.referencedPrs) ? targetProject.referencedPrs : []) {
+        addRepo(String(typeof pr === "string" ? pr : pr?.ref ?? "").split("#")[0]);
+      }
+      for (const s of [...allSessions, ...waitingSessions]) {
+        addRepo(s?.repo);
+        const k = s?.key ? knownPool.get(s.key) : null;
+        if (k) addRepo(sessionCanonicalRepo(k));
+      }
+      const otherProjectRepos = new Set();
+      const foreignProjectKeys = new Set();
+      for (const p of Array.isArray(hierarchy.projects) ? hierarchy.projects : []) {
+        if (!p || p.id === targetProject.id) continue;
+        const pRepo = normalizeRepoSlug(p.repo);
+        if (pRepo) otherProjectRepos.add(pRepo);
+        for (const t of Array.isArray(p.themes) ? p.themes : []) {
+          for (const s of Array.isArray(t?.sessions) ? t.sessions : []) {
+            if (s?.key) {
+              foreignProjectKeys.add(s.key);
+              const fk = knownPool.get(s.key);
+              const fRepo = fk ? sessionCanonicalRepo(fk) : null;
+              if (fRepo && !targetRepos.has(fRepo)) otherProjectRepos.add(fRepo);
+            }
+          }
+        }
+      }
       const targetNames = new Set(
-        [targetProject.id, targetProject.name, targetProject.repo ? String(targetProject.repo).split("/").pop() : null]
+        [
+          targetProject.id,
+          targetProject.name,
+          ...[...targetRepos].map((r) => r.split("/").pop())
+        ]
           .filter(Boolean)
           .map((v) => String(v).trim().toLowerCase())
       );
       for (const hit of searchHit?.scoredResults ?? []) {
-        if (!hit?.key || waitingKeys.has(hit.key)) continue;
+        if (!hit?.key || waitingKeys.has(hit.key) || foreignProjectKeys.has(hit.key)) continue;
         const known = knownPool.get(hit.key) ?? null;
         if (!known) continue;
-        const hitProjNames = [
-          hit.project,
-          hit.workspace,
-          known.project,
-          known.workspace,
-          known.repo ? String(known.repo).split("/").pop() : null
-        ].filter(Boolean).map((v) => String(v).trim().toLowerCase());
-        if (!hitProjNames.some((n) => targetNames.has(n))) continue;
+        const knownRepo = sessionCanonicalRepo(known, hit);
+        // Reject sessions with a conflicting canonical repository before applying
+        // workspace-name matching (e.g. a session in `other/website` whose workspace
+        // happens to be named `api` must never be recalled for `acme/api`).
+        if (targetRepos.size > 0 && knownRepo && !targetRepos.has(knownRepo)) continue;
+        if (targetRepos.size === 0 && knownRepo && otherProjectRepos.has(knownRepo)) continue;
+        const repoMatched = Boolean(targetRepos.size > 0 && knownRepo && targetRepos.has(knownRepo));
+        if (!repoMatched) {
+          const explicitProj = String(known.project ?? hit.project ?? "").trim().toLowerCase();
+          if (explicitProj && !targetNames.has(explicitProj)) continue;
+          const hitProjNames = [
+            explicitProj || null,
+            hit.workspace,
+            known.workspace,
+            knownRepo ? knownRepo.split("/").pop() : null
+          ].filter(Boolean).map((v) => String(v).trim().toLowerCase());
+          if (!hitProjNames.some((n) => targetNames.has(n))) continue;
+        }
         const routability = evaluateSessionRoutability(known, supervisor);
         if (routability.archived || !routability.wakeable || routability.state === "error") continue;
         if (themeFilter) {

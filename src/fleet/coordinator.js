@@ -873,6 +873,12 @@ export async function readChatTranscript(supervisor, { key, limit = 20, factory 
             };
           });
 
+        const effectiveStatus = agent.archivedAt
+          ? "archived"
+          : (freshThread.agentStatus && freshThread.agentStatus !== "unknown"
+              ? freshThread.agentStatus
+              : (agent.status ?? "idle"));
+
         return {
           key: cleanKey,
           kind: "paseo",
@@ -882,7 +888,9 @@ export async function readChatTranscript(supervisor, { key, limit = 20, factory 
           prRefs: freshThread.prRefs ?? [],
           serverId: parsed.serverId,
           cwd: agent.cwd ?? null,
-          status: agent.archivedAt ? "archived" : (agent.status ?? "idle"),
+          status: effectiveStatus,
+          agentStatus: freshThread.agentStatus ?? effectiveStatus,
+          archived: Boolean(agent.archivedAt),
           wakeable: !agent.archivedAt,
           pendingCard: freshThread.meta?.pendingCard ?? null,
           pendingPermission: freshThread.meta?.pendingPermission ?? null,
@@ -1564,8 +1572,35 @@ const REUSE_STOP_WORDS = new Set([
   "there", "still", "more", "some", "all", "any", "not", "but", "are", "was", "were"
 ]);
 
+function extractPrRefs(text) {
+  const raw = String(text ?? "");
+  const numbers = new Set();
+  const repos = new Set();
+  const qualified = new Set();
+
+  for (const m of raw.matchAll(/github\.com\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/pull\/(\d{1,6})\b/gi)) {
+    const repo = m[1].toLowerCase();
+    const num = m[2];
+    numbers.add(num);
+    repos.add(repo);
+    qualified.add(`${repo}#${num}`);
+  }
+  for (const m of raw.matchAll(/(?:^|[\s([{"'`,;])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d{1,6})\b/gi)) {
+    const repo = m[1].toLowerCase();
+    const num = m[2];
+    numbers.add(num);
+    repos.add(repo);
+    qualified.add(`${repo}#${num}`);
+  }
+  for (const m of raw.matchAll(/(?:^|[\s([{"'`,;/])(?:(?:pr|pull\s+request)\s*#?(\d{1,6})|#(\d{2,6}))\b/gi)) {
+    const num = m[1] || m[2];
+    if (num) numbers.add(num);
+  }
+  return { numbers, repos, qualified };
+}
+
 function extractPrNumbers(text) {
-  return new Set([...String(text ?? "").matchAll(/(?:^|[\s(/])(?:pr\s*)?#(\d{2,6})\b/gi)].map((m) => m[1]));
+  return extractPrRefs(text).numbers;
 }
 
 function reuseDomainTokens(text, excludeWords = new Set()) {
@@ -1663,8 +1698,9 @@ export function findReusablePaseoSession(
   const cleanFromKey = typeof fromThreadKey === "string" && fromThreadKey.trim() ? fromThreadKey.trim() : null;
 
   const continueLike = /^(?:continu(?:e|ing)|resum(?:e|ing)|failover|recover\s+idle)\b|\bafter\s+failover\b/i.test(cleanTitle || "")
-    || /^(?:continu(?:e|ing)|resum(?:e|ing))\s+(?:the\s+|this\s+|where\s+|work\b|active\s+work\b|pr\s*#\d+)/i.test(cleanPrompt);
-  const reqPrNums = extractPrNumbers(`${cleanTitle ?? ""} ${cleanPrompt}`);
+    || /^(?:continu(?:e|ing)|resum(?:e|ing))\s+(?:the\s+|this\s+|where\s+|work\b|active\s+work\b|pr\s*#?\d+|https?:\/\/github\.com\/[^\s]+\/pull\/\d+|[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+)/i.test(cleanPrompt);
+  const reqPrRefs = extractPrRefs(`${cleanTitle ?? ""} ${cleanPrompt}`);
+  const reqPrNums = reqPrRefs.numbers;
   const exactNorm = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 
   const excludeWords = new Set([
@@ -1724,11 +1760,11 @@ export function findReusablePaseoSession(
     });
     if (!scope.match) continue;
 
-    const tPrNums = new Set([
-      ...extractPrNumbers(t.title),
-      ...extractPrNumbers(t.branch),
-      ...(t.prRefs ?? []).map((r) => String(r).split("#")[1]).filter(Boolean)
-    ]);
+    const tPrExtracted = extractPrRefs([t.title, t.branch, ...(t.prRefs ?? [])].filter(Boolean).join(" "));
+    const tPrNums = tPrExtracted.numbers;
+    const tCanonicalRepo = threadRepoSlug(t);
+    // Never reuse a session whose verified repo conflicts with an explicit repo-qualified PR in the prompt.
+    if (reqPrRefs.repos.size > 0 && tCanonicalRepo && !reqPrRefs.repos.has(tCanonicalRepo)) continue;
     const sharedPrs = [...reqPrNums].filter((num) => tPrNums.has(num));
     // Never reuse a chat pinned to a different PR when the request explicitly names another PR.
     if (reqPrNums.size > 0 && tPrNums.size > 0 && sharedPrs.length === 0) continue;

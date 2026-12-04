@@ -160,11 +160,58 @@ function normalizedAgentStatus(thread) {
   if (thread.archived || thread.state === "archived") return "archived";
   const raw = String(thread.agentStatus ?? thread.state ?? "unknown").trim().toLowerCase();
   if (raw === "closed" || thread.meta?.paseoClosed) return "sleeping";
-  if (raw === "running" || thread.live) return "running";
+  if (raw === "running" || thread.live || thread.meta?.settings?.busy === true) return "running";
   if (raw === "waiting" || thread.meta?.pendingPermission || thread.meta?.pendingCard || thread.meta?.blockedOnOwner) return "waiting";
   if (raw === "error" || thread.error) return "error";
   if (raw === "idle" || raw === "done" || raw === "idle-no-pr") return "idle";
   return raw || "unknown";
+}
+
+function mergeHydratedThread(baseThread, refreshedKnown, transcript, key) {
+  const merged = {
+    ...(baseThread ?? { key }),
+    ...(refreshedKnown ?? {})
+  };
+  if (!transcript || typeof transcript !== "object") return merged;
+  const liveStatusRaw = transcript.agentStatus ?? transcript.status ?? transcript.state ?? null;
+  const liveStatus = typeof liveStatusRaw === "string" && liveStatusRaw.trim()
+    ? liveStatusRaw.trim().toLowerCase()
+    : null;
+  const refreshedStatus = refreshedKnown ? normalizedAgentStatus(refreshedKnown) : "unknown";
+  // Preserve stronger normalized active/waiting/archived states from refreshedKnown
+  // (e.g. Paseo status="idle" with an activeTurn normalized to agentStatus="running")
+  // rather than letting a raw weaker transcript status downgrade it.
+  const shouldApplyLiveStatus = Boolean(
+    liveStatus
+    && (
+      !refreshedKnown
+      || liveStatus === "archived"
+      || liveStatus === "running"
+      || liveStatus === "waiting"
+      || !["running", "waiting", "archived"].includes(refreshedStatus)
+    )
+  );
+  const extraMessages = Array.isArray(transcript.messages) ? transcript.messages : [];
+  const newestMsgMs = extraMessages.reduce(
+    (max, m) => Math.max(max, toMs(m?.at ?? m?.timestamp ?? m?.createdAt, 0)),
+    0
+  );
+  return {
+    ...merged,
+    ...(shouldApplyLiveStatus ? { agentStatus: liveStatus } : {}),
+    ...(transcript.archived === true || liveStatus === "archived" ? { archived: true } : {}),
+    ...(transcript.pendingPermission || transcript.pendingCard
+      ? {
+          meta: {
+            ...(baseThread?.meta ?? {}),
+            ...(refreshedKnown?.meta ?? {}),
+            pendingPermission: transcript.pendingPermission ?? refreshedKnown?.meta?.pendingPermission ?? null,
+            pendingCard: transcript.pendingCard ?? refreshedKnown?.meta?.pendingCard ?? null
+          }
+        }
+      : {}),
+    ...(newestMsgMs > toMs(merged.lastActivityAt, 0) ? { lastActivityAt: new Date(newestMsgMs).toISOString() } : {})
+  };
 }
 
 function latestAssistantReplyAfter(thread, sinceMs, extraMessages = null) {
@@ -453,15 +500,8 @@ export async function listCleanupCandidates(
             hydratedMessagesByKey.set(key, transcript.messages);
           }
           const updatedThread = supervisor?.lastThreads?.get?.(key) ?? supervisor?.knownThreads?.get?.(key) ?? null;
-          const liveStatus = transcript?.agentStatus ?? transcript?.status ?? transcript?.state ?? null;
-          if (updatedThread || liveStatus) {
-            byKey.set(key, {
-              ...(byKey.get(key) ?? { key }),
-              ...(updatedThread ?? {}),
-              ...(typeof liveStatus === "string" && liveStatus.trim() ? { agentStatus: liveStatus.trim().toLowerCase() } : {}),
-              ...(transcript?.archived === true ? { archived: true } : {}),
-              ...(transcript?.pendingPermission || transcript?.pendingCard ? { meta: { ...(byKey.get(key)?.meta ?? {}), ...(updatedThread?.meta ?? {}), pendingPermission: transcript.pendingPermission ?? null, pendingCard: transcript.pendingCard ?? null } } : {})
-            });
+          if (updatedThread || (transcript && typeof transcript === "object")) {
+            byKey.set(key, mergeHydratedThread(byKey.get(key), updatedThread, transcript, key));
           }
         } catch { /* best-effort live check */ }
       })
@@ -816,22 +856,11 @@ export async function archiveSessions(
       try {
         const transcript = await supervisor.readChatTranscript({ key, limit: 8 });
         const refreshedKnown = supervisor?.lastThreads?.get?.(key) ?? supervisor?.knownThreads?.get?.(key) ?? null;
-        if (transcript && typeof transcript === "object") {
-          if (Array.isArray(transcript.messages)) extraMessages = transcript.messages;
-          const liveStatus = transcript.agentStatus ?? transcript.status ?? transcript.state ?? null;
-          const newestMsgMs = (extraMessages ?? []).reduce((max, m) => Math.max(max, toMs(m?.at ?? m?.timestamp ?? m?.createdAt, 0)), 0);
-          effectiveThread = {
-            ...(thread ?? { key }),
-            ...(refreshedKnown ?? {}),
-            ...(typeof liveStatus === "string" && liveStatus.trim() ? { agentStatus: liveStatus.trim().toLowerCase() } : {}),
-            ...(transcript.archived === true ? { archived: true } : {}),
-            ...(transcript.pendingPermission || transcript.pendingCard
-              ? { meta: { ...(thread?.meta ?? {}), ...(refreshedKnown?.meta ?? {}), pendingPermission: transcript.pendingPermission ?? null, pendingCard: transcript.pendingCard ?? null } }
-              : {}),
-            ...(newestMsgMs > toMs(thread?.lastActivityAt, 0) ? { lastActivityAt: new Date(newestMsgMs).toISOString() } : {})
-          };
-        } else if (refreshedKnown) {
-          effectiveThread = { ...(thread ?? { key }), ...refreshedKnown };
+        if (transcript && typeof transcript === "object" && Array.isArray(transcript.messages)) {
+          extraMessages = transcript.messages;
+        }
+        if (refreshedKnown || (transcript && typeof transcript === "object")) {
+          effectiveThread = mergeHydratedThread(thread, refreshedKnown, transcript, key);
         }
       } catch { /* fall back to cached thread state when live read is unavailable */ }
     }

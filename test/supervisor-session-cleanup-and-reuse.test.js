@@ -21,7 +21,7 @@ import {
   listCleanupCandidates,
   requestSessionCloseout
 } from "../src/fleet/cleanup.js";
-import { findReusablePaseoSession, startPaseoSession } from "../src/fleet/coordinator.js";
+import { findReusablePaseoSession, readChatTranscript, startPaseoSession } from "../src/fleet/coordinator.js";
 import { dispatchManagerGoal } from "../src/fleet/themes.js";
 import { searchFleet } from "../src/fleet/search.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
@@ -1075,4 +1075,236 @@ test("Codex #449 Round 2 fixes: unknown PR state blocks safe archive, mixed-clau
   assert.equal(createdCalls.length, 1);
   assert.equal(createdCalls[0].cwd, "/srv/my-org/web");
   assert.equal(supScope.sentMessages.length, 0);
+});
+
+test("Codex #449 Round 3 fixes: BM25 recall rejects conflicting repos, transcript hydration preserves activeTurn running state, and PR URLs/qualified refs guard contextual reuse", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const nowMs = Date.parse("2026-12-04T12:00:00Z");
+
+  // 1. BM25 recall in dispatchManagerGoal MUST reject a session whose verified canonical repo
+  //    conflicts with targetProject.repo even when its workspace label collides ("api").
+  const acmeSeedKey = "paseo:srv_1.acme_seed";
+  const foreignKey = "paseo:srv_1.other_website_chat";
+  const supBm25 = makeMockSupervisor(dir, {
+    threads: [
+      {
+        key: acmeSeedKey,
+        kind: "paseo",
+        id: "acme_seed",
+        workspace: "api",
+        project: "api",
+        repo: "acme/api",
+        title: "acme api setup",
+        lastUserText: "Bootstrap acme api health route",
+        lastAgentText: "Bootstrapped acme api health route",
+        lastActivityAt: new Date(nowMs - 60 * 60_000).toISOString(),
+        meta: { serverId: "srv_1", paseoCwd: "/srv/acme/api" }
+      },
+      {
+        key: foreignKey,
+        kind: "paseo",
+        id: "other_website_chat",
+        workspace: "api",
+        project: "api",
+        repo: "other/website",
+        title: "billing webhook idempotency handler",
+        lastUserText: "Implement billing webhook idempotency handler for stripe invoices",
+        lastAgentText: "Implemented billing webhook idempotency handler in other/website",
+        lastActivityAt: new Date(nowMs - 15 * 60_000).toISOString(),
+        meta: { serverId: "srv_1", paseoCwd: "/srv/other/website" }
+      }
+    ]
+  });
+  const bm25Host = {
+    projects: {
+      list: async () => ({
+        projects: [
+          { projectId: "prj_api", projectDisplayName: "api", projectRootPath: "/srv/acme/api", projectKey: "remote:github.com/acme/api" },
+          { projectId: "prj_web", projectDisplayName: "website", projectRootPath: "/srv/other/website", projectKey: "remote:github.com/other/website" }
+        ]
+      })
+    },
+    workspaces: {
+      list: async () => ({
+        entries: [
+          { id: "ws_api", projectId: "prj_api", projectDisplayName: "api", projectRootPath: "/srv/acme/api", name: "api" },
+          { id: "ws_web", projectId: "prj_web", projectDisplayName: "website", projectRootPath: "/srv/other/website", name: "api" }
+        ]
+      })
+    },
+    agents: {
+      list: async () => ({
+        entries: [
+          {
+            id: "acme_seed",
+            workspaceId: "ws_api",
+            title: "acme api setup",
+            cwd: "/srv/acme/api",
+            status: "idle",
+            updatedAt: new Date(nowMs - 60 * 60_000).toISOString()
+          },
+          {
+            id: "other_website_chat",
+            workspaceId: "ws_web",
+            title: "billing webhook idempotency handler",
+            cwd: "/srv/other/website",
+            status: "idle",
+            updatedAt: new Date(nowMs - 15 * 60_000).toISOString()
+          }
+        ]
+      }),
+      ref: () => ({ timeline: async () => ({ entries: [] }) })
+    }
+  };
+  const bm25Factory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "srv_1" }, hosts: [] }), client: () => bm25Host },
+    ...bm25Host
+  });
+  const preview = await dispatchManagerGoal(supBm25, {
+    project: "api",
+    goal: "Follow up on billing webhook idempotency handler for stripe invoices",
+    mode: "preview",
+    factory: bm25Factory
+  });
+  assert.notEqual(preview.matchedSession?.key, foreignKey);
+  assert.equal(preview.status, "suggest_new");
+
+  // 2. End-to-end hydration through real readChatTranscript when Paseo reports status="idle"
+  //    alongside a non-null activeTurn MUST preserve normalized running state and block archiving!
+  const activeTurnKey = "paseo:srv_1.active_turn_chat";
+  const supHydrate = makeMockSupervisor(dir, {
+    threads: [{
+      key: activeTurnKey,
+      kind: "paseo",
+      id: "active_turn_chat",
+      workspace: "openAGI",
+      title: "Verified chat now running activeTurn",
+      agentStatus: "idle",
+      state: "done",
+      lastActivityAt: new Date(nowMs - 10 * 60_000).toISOString(),
+      meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI" }
+    }]
+  });
+  const baseChecklist = resolveCloseoutChecklist(supHydrate.store.preferences());
+  supHydrate.store.recordCloseoutRequest(activeTurnKey, { checklist: baseChecklist, at: nowMs - 120_000 });
+  supHydrate.store.recordCloseoutVerdict(activeTurnKey, {
+    status: "ready_to_archive",
+    repliedAt: nowMs - 90_000,
+    replySnippet: "All complete. CLOSEOUT_STATUS: READY_TO_ARCHIVE",
+    at: nowMs - 85_000
+  });
+  const activeTurnFactory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "srv_1" }, hosts: [] }) },
+    agents: {
+      ref: () => ({
+        refresh: async () => {},
+        current: () => ({
+          id: "active_turn_chat",
+          title: "Verified chat now running activeTurn",
+          cwd: "/home/dev/openAGI",
+          status: "idle",
+          activeTurn: { id: "turn_live_1", startedAt: new Date(nowMs - 5_000).toISOString() },
+          updatedAt: new Date(nowMs - 5_000).toISOString()
+        }),
+        timeline: {
+          refetch: async () => ({
+            agent: {
+              id: "active_turn_chat",
+              title: "Verified chat now running activeTurn",
+              cwd: "/home/dev/openAGI",
+              status: "idle",
+              activeTurn: { id: "turn_live_1", startedAt: new Date(nowMs - 5_000).toISOString() },
+              updatedAt: new Date(nowMs - 5_000).toISOString()
+            },
+            entries: [
+              { timestamp: new Date(nowMs - 90_000).toISOString(), item: { type: "assistant_message", text: "All complete. CLOSEOUT_STATUS: READY_TO_ARCHIVE" } }
+            ]
+          })
+        }
+      })
+    }
+  });
+  supHydrate.readChatTranscript = (opts) => readChatTranscript(supHydrate, { ...opts, factory: activeTurnFactory });
+
+  const transcript = await supHydrate.readChatTranscript({ key: activeTurnKey, limit: 8 });
+  assert.equal(transcript.status, "running");
+  assert.equal(transcript.agentStatus, "running");
+
+  const blockedActiveTurn = await supHydrate.archiveSessions({ keys: [activeTurnKey], confirmed: true });
+  assert.equal(blockedActiveTurn.ok, false);
+  assert.equal(blockedActiveTurn.results[0].status, "blocked_running");
+  assert.equal(supHydrate.archivedKeys.has(activeTurnKey), false);
+
+  // Even if a custom/remote transcript stub returns raw status="idle" while refreshedKnown
+  // carries normalized agentStatus="running", archiveSessions STILL preserves running and blocks!
+  supHydrate.readChatTranscript = async () => {
+    supHydrate.lastThreads.set(activeTurnKey, {
+      ...supHydrate.lastThreads.get(activeTurnKey),
+      agentStatus: "running",
+      meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI", settings: { busy: true } }
+    });
+    return { key: activeTurnKey, status: "idle", messages: [] };
+  };
+  const blockedRawDowngrade = await supHydrate.archiveSessions({ keys: [activeTurnKey], confirmed: true });
+  assert.equal(blockedRawDowngrade.ok, false);
+  assert.equal(blockedRawDowngrade.results[0].status, "blocked_running");
+
+  // 3. GitHub PR URLs and canonical owner/repo#123 refs MUST enforce the distinct-PR guard
+  //    before contextual topic reuse runs!
+  const pr456Key = "paseo:srv_1.checkout_456";
+  const supPrUrl = makeMockSupervisor(dir, {
+    threads: [{
+      key: pr456Key,
+      kind: "paseo",
+      id: "checkout_456",
+      workspace: "api",
+      project: "api",
+      repo: "acme/api",
+      title: "Fix flaky checkout validation retries",
+      prRefs: ["acme/api#456"],
+      agentStatus: "idle",
+      lastActivityAt: new Date(nowMs - 10 * 60_000).toISOString(),
+      meta: { serverId: "srv_1", paseoCwd: "/srv/acme/api" }
+    }]
+  });
+
+  // Different PR supplied as a GitHub URL -> MUST NOT reuse PR #456's session!
+  assert.equal(
+    findReusablePaseoSession(supPrUrl, {
+      serverId: "srv_1",
+      cwd: "/srv/acme/api",
+      prompt: "Fix flaky checkout validation retries on https://github.com/acme/api/pull/123"
+    }),
+    null
+  );
+  // Different PR supplied as canonical owner/repo#123 -> MUST NOT reuse PR #456's session!
+  assert.equal(
+    findReusablePaseoSession(supPrUrl, {
+      serverId: "srv_1",
+      cwd: "/srv/acme/api",
+      prompt: "Fix flaky checkout validation retries on acme/api#123"
+    }),
+    null
+  );
+  // Same PR number in a DIFFERENT repo -> MUST NOT reuse acme/api#456!
+  assert.equal(
+    findReusablePaseoSession(supPrUrl, {
+      serverId: "srv_1",
+      cwd: "/srv/acme/api",
+      prompt: "Fix flaky checkout validation retries on https://github.com/other/api/pull/456"
+    }),
+    null
+  );
+  // Matching PR supplied as a GitHub URL -> DOES reuse PR #456's session!
+  const matchingUrlHit = findReusablePaseoSession(supPrUrl, {
+    serverId: "srv_1",
+    cwd: "/srv/acme/api",
+    prompt: "Check CI on https://github.com/acme/api/pull/456"
+  });
+  assert.equal(matchingUrlHit?.thread?.key, pr456Key);
 });
