@@ -1169,4 +1169,37 @@ test("PR #455 Round 14 regressions: hydrated Paseo sessions read native linked t
   assert.ok(afterRefresh.deliverables.some((d) => d.includes("acme/app#455") && /\(merged\)/i.test(d)));
   assert.equal(afterRefresh.meta?.prState, "MERGED");
   assert.equal(afterRefresh.meta?.prRef, "acme/app#455");
+
+  // 3. Round 15: live partial indexThreads() update with a follow-up lastUserText ("Thanks, now check CI")
+  // must preserve the disk-derived initial owner request in jobToBeDone & description while updating status/outcome.
+  const liveDiskId = "56565656-7878-9090-1212-dededededede";
+  const liveDiskFile = path.join(codexDir, `rollout-2026-12-04-${liveDiskId}.jsonl`);
+  fs.writeFileSync(liveDiskFile, [
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Fix duplicate invoice charging" } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Implemented idempotency keys for invoice charging." } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Thanks, now check CI" } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "CI is now green on all jobs." } })
+  ].join("\n") + "\n");
+
+  await supervisor.sessionIndex.refreshLocalTranscripts({ homeDir: home, force: true });
+  const diskBefore = await supervisor.sessionIndex.getSession(`codex:${liveDiskId}`);
+  assert.equal(diskBefore.jobToBeDone, "Fix duplicate invoice charging");
+  assert.equal(diskBefore.meta?.initialOwnerPrompt, "Fix duplicate invoice charging");
+
+  // Simulate partial live Codex thread exposing only latest user turn ("Thanks, now check CI") + new outcome.
+  await supervisor.sessionIndex.indexThreads([{
+    key: `codex:${liveDiskId}`,
+    kind: "codex",
+    id: liveDiskId,
+    title: "Invoice charging fix",
+    state: "ready-needs-human",
+    lastUserText: "Thanks, now check CI",
+    lastAgentText: "CI is green and ready to merge.",
+    lastActivityAt: "2026-12-04T20:05:00.000Z"
+  }]);
+  const afterLive = await supervisor.sessionIndex.getSession(`codex:${liveDiskId}`);
+  assert.equal(afterLive.jobToBeDone, "Fix duplicate invoice charging");
+  assert.equal(afterLive.status, "ready_to_merge");
+  assert.match(afterLive.description, /Fix duplicate invoice charging/);
+  assert.doesNotMatch(afterLive.jobToBeDone, /Thanks, now check CI/);
 });

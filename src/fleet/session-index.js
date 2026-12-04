@@ -204,10 +204,12 @@ function extractDeliverables(thread, { cards = [], transcriptExcerpt = "" } = {}
   return deliverables.slice(0, 8);
 }
 
-function firstOwnerPrompt(thread) {
+function firstOwnerPrompt(thread, preservedInitialPrompt = "") {
   const convo = Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
   const firstUser = convo.find((m) => m && ["user", "owner"].includes(String(m.role ?? "").toLowerCase()) && typeof m.text === "string" && m.text.trim());
   if (firstUser) return cleanLine(firstUser.text, 240);
+  if (preservedInitialPrompt) return cleanLine(preservedInitialPrompt, 240);
+  if (thread?.meta?.initialOwnerPrompt) return cleanLine(thread.meta.initialOwnerPrompt, 240);
   if (thread?.lastUserText) return cleanLine(thread.lastUserText, 240);
   if (thread?.lastOwnerText) return cleanLine(thread.lastOwnerText, 240);
   return "";
@@ -228,7 +230,7 @@ function lastAssistantTakeaway(thread) {
 
 // Deterministic, fast, secret-redacted per-session audit card summarizing
 // job-to-be-done, goal, task types, current status, outcome, and deliverables.
-export function auditSessionRecord(thread, { cards = [], activeWork = [], transcriptExcerpt = "" } = {}) {
+export function auditSessionRecord(thread, { cards = [], activeWork = [], transcriptExcerpt = "", preservedInitialPrompt = "" } = {}) {
   const key = String(thread?.key ?? "").trim();
   const title = cleanLine(thread?.title || thread?.workspace || key, 180);
   const matchingCards = (cards ?? []).filter(
@@ -240,7 +242,7 @@ export function auditSessionRecord(thread, { cards = [], activeWork = [], transc
   const status = normalizeLifecycleStatus(thread);
   const prTitle = cleanLine(thread?.pr?.title || matchingCards.find((c) => c.prContext?.title)?.prContext?.title || "", 180);
   const activeGoal = cleanLine(matchingWork[0]?.goal || matchingWork[0]?.title || "", 220);
-  const ownerAsk = firstOwnerPrompt(thread);
+  const ownerAsk = firstOwnerPrompt(thread, preservedInitialPrompt);
   const assistantSummary = cleanLine(
     matchingCards[0]?.agentSummary || matchingCards[0]?.summary || lastAssistantTakeaway(thread),
     280
@@ -326,6 +328,7 @@ export function auditSessionRecord(thread, { cards = [], activeWork = [], transc
     : [];
   const primaryPrRef = thread?.pr?.ref || prRefs[0] || null;
   const primaryPrState = thread?.pr?.state ? String(thread.pr.state).trim().toUpperCase() : null;
+  const initialOwnerPrompt = cleanLine(preservedInitialPrompt || thread?.meta?.initialOwnerPrompt || "", 240);
   const meta = {
     source: thread?.source ?? thread?.meta?.source ?? kind,
     host: thread?.host ?? thread?.meta?.host ?? null,
@@ -335,6 +338,7 @@ export function auditSessionRecord(thread, { cards = [], activeWork = [], transc
     ...(aliases.length ? { aliases } : {}),
     ...(primaryPrRef ? { prRef: primaryPrRef } : {}),
     ...(primaryPrState ? { prState: primaryPrState } : {}),
+    ...(initialOwnerPrompt ? { initialOwnerPrompt } : {}),
     ...(thread?.meta?.conductorWorkspaceId ? { conductorWorkspaceId: thread.meta.conductorWorkspaceId } : {}),
     ...(thread?.meta?.conductorSessionId ? { conductorSessionId: thread.meta.conductorSessionId } : {}),
     ...(thread?.meta?.conductorHost ? { conductorHost: thread.meta.conductorHost } : {}),
@@ -1032,10 +1036,20 @@ export class FleetSessionIndex {
         ? threadsIterable
         : [...(threadsIterable ?? [])];
 
+    const readRow = (k) => (this.fallback || !this.db
+      ? this.memoryRows.get(k)
+      : this._rowFromDb(this.db.prepare(`SELECT * FROM sessions WHERE key = ?`).get(k)));
     const records = [];
     for (const thread of list) {
       if (!thread?.key) continue;
-      records.push(auditSessionRecord(thread, { cards, activeWork }));
+      const existing = readRow(thread.key);
+      const preservedInitialPrompt = existing?.meta?.initialOwnerPrompt
+        || (existing?.transcriptPath ? existing.jobToBeDone : "")
+        || "";
+      const mergedThread = existing?.meta?.aliases?.length && !thread?.meta?.aliases?.length
+        ? { ...thread, meta: { ...(thread.meta ?? {}), aliases: existing.meta.aliases } }
+        : thread;
+      records.push(auditSessionRecord(mergedThread, { cards, activeWork, preservedInitialPrompt }));
     }
 
     let updated = 0;
@@ -1210,6 +1224,7 @@ export class FleetSessionIndex {
           provider: linked?.provider || prevRow?.provider || oldRow?.provider || file.provider,
           serverId: linked?.serverId ?? prevRow?.meta?.serverId ?? oldRow?.meta?.serverId ?? null,
           file: file.filePath,
+          ...(firstMsg ? { initialOwnerPrompt: cleanLine(firstMsg, 240) } : {}),
           aliases: [...new Set([
             nativeKey,
             ...(Array.isArray(prevRow?.meta?.aliases) ? prevRow.meta.aliases : []),
@@ -1217,7 +1232,10 @@ export class FleetSessionIndex {
           ])].slice(0, 8)
         }
       };
-      const record = auditSessionRecord(thread, { transcriptExcerpt: excerpt });
+      const record = auditSessionRecord(thread, {
+        transcriptExcerpt: excerpt,
+        preservedInitialPrompt: firstMsg ? cleanLine(firstMsg, 240) : ""
+      });
       pendingWrites.push({
         record,
         fileMeta: { transcriptPath: file.filePath, transcriptMtimeMs: sample.mtimeMs, transcriptSize: sample.size },
