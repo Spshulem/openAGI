@@ -84,7 +84,7 @@ export function classifySessionLifecycle(
   // 2. Dead failover source superseded by a live continuation (with no newer owner message).
   if (failover?.newKey && failover.newKey !== key) {
     const linkMs = toMs(failover.at);
-    const ownerMs = toMs(thread?.lastUserAt);
+    const ownerMs = toMs(thread?.lastOwnerAt) ?? toMs(thread?.lastUserAt);
     if (!linkMs || !ownerMs || ownerMs <= linkMs) {
       return {
         status: "ready_to_archive",
@@ -326,11 +326,18 @@ export function buildSessionLifecycleAudit(
         queuedOwnerMessages: (k) => supervisor.store.queuedOwnerMessages?.(k) ?? []
       }
     : null;
-  const activeWorkItems = supervisor?.activeWork?.getActiveWork?.({ includeSnoozed: true, limit: 200 })?.items ?? [];
+  // Inspect all tracked Active Work items from backing state (up to 400) rather
+  // than the presentation-capped `getActiveWork()` query (200), falling back to
+  // `getActiveWork({ includeSnoozed: true, limit: 200 })` for mock providers.
+  const activeWorkItems = Array.isArray(supervisor?.activeWork?.state?.items)
+    ? supervisor.activeWork.state.items
+    : (supervisor?.activeWork?.getActiveWork?.({ includeSnoozed: true, limit: 200 })?.items ?? []);
   const goalByThread = new Map();
   for (const item of activeWorkItems) {
-    const tk = item?.owner?.threadKey;
-    if (!tk) continue;
+    const tk = item?.owner?.threadKey ?? item?.threadKey ?? null;
+    if (!tk || item?.archivedAt) continue;
+    const itemState = String(item?.state ?? item?.status ?? "").trim().toLowerCase();
+    if (itemState === "done" && item?.outcomeVerified) continue;
     const prev = goalByThread.get(tk);
     if (!prev || (item.kind === "standing" && prev.kind !== "standing")) {
       goalByThread.set(tk, item);

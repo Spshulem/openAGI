@@ -313,7 +313,8 @@ test("review.js allows closing stale idle-report cards on merged PRs and portfol
   // portfolio.js reconcileOrphanedDecisions must skip merged PR threads and self threads.
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "portfolio-reconcile-"));
   try {
-    const store = new FleetStore({ dir: tmpDir });
+    let clockMs = Date.parse("2026-12-03T10:00:00Z");
+    const store = new FleetStore({ dir: tmpDir, now: () => clockMs });
     store.state.snapshot = {
       threads: [
         {
@@ -332,8 +333,30 @@ test("review.js allows closing stale idle-report cards on merged PRs and portfol
         }
       ]
     };
-    const res = reconcileOrphanedDecisions({ store, config: { selfSessionIds: ["paseo:srv.self"] } });
+    const res = reconcileOrphanedDecisions({ store, config: { selfSessionIds: ["paseo:srv.self"] } }, { now: Date.parse("2026-12-04T20:00:00Z") });
     assert.equal(res.surfaced.length, 0);
+
+    // If owner returned to a previously failed-over source session AFTER the
+    // failover timestamp and the agent asks a new question, reconcile MUST still surface it.
+    store.recordProviderFailover("paseo:srv.resumed-src", {
+      newKey: "paseo:srv.cont",
+      failureSig: "sig"
+    });
+    clockMs = Date.parse("2026-12-04T20:00:00Z");
+    store.state.snapshot = {
+      threads: [
+        {
+          key: "paseo:srv.resumed-src",
+          title: "Resumed source session",
+          state: "needs-human",
+          lastOwnerAt: "2026-12-04T12:00:00Z",
+          lastAgentAt: "2026-12-04T12:05:00Z",
+          lastAgentText: "Should I proceed with option A or B?"
+        }
+      ]
+    };
+    const resumedRes = reconcileOrphanedDecisions({ store, config: {} }, { now: clockMs });
+    assert.equal(resumedRes.surfaced.length, 1, "resumed failed-over source session with post-failover owner message must surface new decisions");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -582,6 +605,37 @@ test("session lifecycle audit classifies every unarchived session with zero purg
   });
   assert.equal(unknownPrAudit.counts.ready_to_archive, 0, "unverified secondary PR state blocks archive recommendation");
   assert.equal(unknownPrAudit.counts.stalled_needs_nudge, 1);
+
+  // Over 200 tracked standing goals (up to 400 backing store capacity) must still protect dormant sessions!
+  const bigAwDir = fs.mkdtempSync(path.join(os.tmpdir(), "aw-201-standing-"));
+  t.after(() => fs.rmSync(bigAwDir, { recursive: true, force: true }));
+  const bigAwStore = new FleetStore({ dir: bigAwDir, now: () => nowMs });
+  const bigAw = new ActiveWorkManager({ dir: bigAwDir, store: bigAwStore, now: () => nowMs });
+  for (let i = 0; i < 201; i += 1) {
+    bigAw.state.items.push({
+      id: `aw_standing_${i}`,
+      kind: "standing",
+      project: `Proj${i}`,
+      goal: `Standing responsibility ${i}`,
+      state: "active",
+      outcomeVerified: false,
+      archivedAt: null,
+      owner: { threadKey: i === 200 ? "paseo:srv.dormant-20d" : `paseo:srv.other-${i}` }
+    });
+  }
+  const bigAudit = buildSessionLifecycleAudit({
+    store: bigAwStore,
+    allDiscoveredThreads: new Map([["paseo:srv.dormant-20d", allDiscoveredThreads.get("paseo:srv.dormant-20d")]]),
+    knownThreads: new Map(),
+    lastThreads: new Map(),
+    lastPrReads: new Map(),
+    lastPrs: new Map(),
+    activeWork: bigAw,
+    config: {},
+    now: () => nowMs
+  });
+  assert.equal(bigAudit.counts.standing_project, 1, "201st standing goal beyond 200-item presentation cap still protects dormant session");
+  assert.equal(bigAudit.counts.ready_to_archive, 0);
 });
 
 test("Auto tick auto-approves already-open safe CodexBash prompts and filters passive wait-only cards", async (t) => {

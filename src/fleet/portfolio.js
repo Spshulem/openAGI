@@ -426,7 +426,12 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
   for (const thread of threads) {
     if (!thread?.key || thread.excluded || thread.archived) continue;
     if (isSelfThread(thread, supervisor?.config)) continue;
-    if (store.providerFailoverFor?.(thread.key)?.newKey) continue;
+    const failover = store.providerFailoverFor?.(thread.key) ?? null;
+    if (failover?.newKey && failover.newKey !== thread.key) {
+      const linkMs = toMs(failover.at);
+      const ownerMs = toMs(thread.lastOwnerAt) ?? toMs(thread.lastUserAt);
+      if (!linkMs || !ownerMs || ownerMs <= linkMs) continue;
+    }
     if (!needsHumanThread(thread)) continue;
     if (isMutedThread(muted, thread.key, now)) continue;
     checked += 1;
