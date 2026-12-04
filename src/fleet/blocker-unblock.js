@@ -33,7 +33,7 @@ const STANDING_OR_OWNER_TITLE_RE = /^(?:remote-dev|ops|infra(?:structure)?|devop
 const MAIN_GREEN_OWNER_RE = /\b(?:restore|fix|unblock|keep)\b[^.\n]{0,45}\bmain\b[^.\n]{0,25}\b(?:green|ci|passing|healthy)\b/i;
 
 const AWS_ACTION_RE = /\b([a-z][a-z0-9-]{1,20}:[A-Z][A-Za-z0-9]{2,48})\b/g;
-const PR_REF_RE = /\b(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d{1,7})\b/g;
+const PR_REF_RE = /(?:^|[\s([{"'`])([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#(\d{1,7})\b/g;
 const RESOURCE_SLUG_RE = /\b([a-z][a-z0-9]+(?:-[a-z0-9]+){2,6})\b/g;
 
 const STOPWORDS = new Set([

@@ -608,3 +608,143 @@ test("FleetSupervisor promotes sibling-confirmed operator wall straight into Nee
   assert.match(blockedAlert.body, /ec2:CreateLaunchTemplate/i);
   assert.match(blockedAlert.body, /confirmed by remote-dev: BuildBot3 Pulumi \+ EKS hardening/i);
 });
+
+test("PR #458 Round 1 regressions: bare #PR refs, completion receipts, busy sibling deferral, and owner stop cancelling unblock watch", async (t) => {
+  // 1. Bare "#123" after whitespace matches owning sibling in the same repo.
+  const prBlocked = {
+    key: "paseo:srv_1.downstream",
+    kind: "paseo",
+    title: "Downstream API consumer",
+    repo: "acme/project",
+    agentStatus: "idle",
+    meta: { serverId: "srv_1" }
+  };
+  const prOwner = {
+    key: "paseo:srv_1.pr123_owner",
+    kind: "paseo",
+    title: "Schema migration PR",
+    repo: "acme/project",
+    prRefs: ["acme/project#123"],
+    agentStatus: "idle",
+    meta: { serverId: "srv_1" }
+  };
+  const prMatch = findUnblockingSiblings({
+    blockerText: "I couldn't complete verification because this branch is blocked on another PR #123.",
+    blockedThread: prBlocked,
+    threadsByKey: new Map([[prBlocked.key, prBlocked], [prOwner.key, prOwner]])
+  });
+  assert.deepEqual(prMatch.signals.prRefs, ["acme/project#123"]);
+  assert.equal(prMatch.siblings[0]?.threadKey, prOwner.key);
+
+  // 2. Paseo completion receipt (requiresAttention=true, attentionReason="finished") must NOT suppress sibling coordination,
+  // running sibling defers delegation cleanly instead of paging owner, and owner stop cancels resume watch!
+  const dataDir = makeTempDir(t, "openagi-r1-regs-");
+  let clock = Date.parse("2026-12-04T20:00:00.000Z");
+  const delivered = [];
+  const pushed = [];
+
+  let blockedThread = {
+    key: "paseo:srv_1.blocked_finished",
+    kind: "paseo",
+    id: "blocked_finished",
+    title: "Billing export",
+    repo: "acme/project",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 40 * MIN).toISOString(),
+    lastUserText: "Verify export against PR #123",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "I couldn't complete verification because this branch is blocked on another PR #123.",
+    lastAgentFull: "I couldn't complete verification because this branch is blocked on another PR #123.",
+    meta: { serverId: "srv_1", requiresAttention: true, attentionReason: "finished" }
+  };
+  let busySibling = {
+    key: "paseo:srv_1.pr123_owner",
+    kind: "paseo",
+    id: "pr123_owner",
+    title: "Schema migration PR",
+    repo: "acme/project",
+    prLookedUp: true,
+    prRefs: ["acme/project#123"],
+    agentStatus: "running",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Working on #123.",
+    meta: { serverId: "srv_1" }
+  };
+
+  const supervisor = new FleetSupervisor({
+    dataDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [blockedThread, busySibling],
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          pushed.push(q);
+          return { outreachId: "o_r1", pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => supervisor.stop());
+  supervisor.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  // Tick 1: sibling is running -> defers delegation cleanly (does NOT send to blocked session, does NOT prematurely page owner!).
+  await supervisor.tick({ reason: "test" });
+  assert.equal(delivered.length, 0);
+  assert.equal(pushed.filter((q) => q.kind !== "completed").length, 0);
+
+  // Tick 2: sibling goes idle -> deferred delegation is delivered to sibling (never to blocked session!).
+  clock += 5 * MIN;
+  busySibling = { ...busySibling, agentStatus: "idle", lastActivityAt: new Date(clock - MIN).toISOString() };
+  await supervisor.tick({ reason: "test" });
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].thread.key, busySibling.key);
+  assert.equal(delivered[0].playbook, "blocker-delegate");
+
+  // Tick 3: owner intervenes on blockedThread ("Stop. Do not continue this task.") BEFORE sibling responds -> watch cancels & NO resume is sent!
+  clock += 6 * MIN;
+  blockedThread = {
+    ...blockedThread,
+    lastUserAt: new Date(clock - 3 * MIN).toISOString(),
+    lastUserText: "Stop. Do not continue this task.",
+    meta: { ...blockedThread.meta, conversation: [{ role: "user", text: "Stop. Do not continue this task.", at: new Date(clock - 3 * MIN).toISOString() }] }
+  };
+  busySibling = {
+    ...busySibling,
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "PR #123 is fixed."
+  };
+  await supervisor.tick({ reason: "test" });
+  assert.equal(delivered.length, 1, "owner stop instruction must cancel pending unblock watch and prevent automatic resume");
+});

@@ -20,7 +20,7 @@ import { readNodeConfig } from "../cli-client.js";
 import { readOrCreateIdentity } from "../node-registry.js";
 import { appendSharedThreadMessages } from "../shared-conversations.js";
 import { isSelfThread, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parsePrRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
-import { WATCH_GROUPS, classifyThread, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
+import { WATCH_GROUPS, classifyThread, deliberateStop, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
 import { diagnoseAgentBlocker, estimateExpectedCheckIn } from "./watchdog.js";
 import { findUnblockingSiblings, planBlockerUnblock } from "./blocker-unblock.js";
 import { createExecutor, isPresenceBlock } from "./executor.js";
@@ -1911,7 +1911,23 @@ export class FleetSupervisor {
       }
     };
 
-    // 1. Reconcile active sibling unblock watches.
+    const ownerIntervenedSince = (thread, sinceMs) => {
+      if (!thread) return false;
+      if (deliberateStop(thread)) return true;
+      if (this.ownerAnswerThreads(started).has(thread.key)) return true;
+      const ownerIso = ownerTurnAt(thread) ?? (!String(thread.lastUserText ?? "").startsWith(SUPERVISOR_PREFIX) ? thread.lastUserAt : null);
+      const ownerMs = Date.parse(ownerIso ?? "") || 0;
+      return ownerMs > sinceMs;
+    };
+    const dropPassiveCompletionAsk = (threadKey) => {
+      for (let idx = asks.length - 1; idx >= 0; idx -= 1) {
+        const a = asks[idx];
+        const k = a?.threadKey ?? a?.question?.threadKey ?? null;
+        if (k === threadKey && a?.question?.kind === "completed") asks.splice(idx, 1);
+      }
+    };
+
+    // 1. Reconcile active sibling unblock watches (and deferred sends to busy siblings).
     for (const [blockedKey, watch] of [...this.blockerCoordinations.entries()]) {
       const blockedThread = byKey.get(blockedKey) ?? this.knownThreads.get(blockedKey) ?? null;
       if (!blockedThread || started >= watch.expiresAt) {
@@ -1920,13 +1936,67 @@ export class FleetSupervisor {
       }
       const blockedStatus = String(blockedThread.agentStatus ?? "").toLowerCase();
       const blockedReplyMs = Date.parse(blockedThread.lastAgentAt ?? "") || 0;
-      if (blockedStatus === "running" || blockedReplyMs > watch.startedAt) {
+      if (blockedStatus === "running" || blockedReplyMs > watch.startedAt || ownerIntervenedSince(blockedThread, watch.startedAt)) {
         this.blockerCoordinations.delete(blockedKey);
+        if (ownerIntervenedSince(blockedThread, watch.startedAt)) {
+          suppressDependencyNudge(blockedKey, "wait", "owner intervened during sibling unblock coordination");
+        }
         continue;
       }
       const siblingThread = byKey.get(watch.siblingThreadKey) ?? this.knownThreads.get(watch.siblingThreadKey) ?? null;
       if (!siblingThread) continue;
       const siblingStatus = String(siblingThread.agentStatus ?? "").toLowerCase();
+
+      // Deferred delegation waiting for a busy sibling to finish its active turn.
+      if (watch.pendingSiblingSend) {
+        if (siblingStatus === "running") {
+          dropPassiveCompletionAsk(blockedKey);
+          suppressDependencyNudge(blockedKey, "wait", `waiting for busy sibling ${watch.siblingLabel} to accept unblock delegation`);
+          continue;
+        }
+        const route = !siblingThread.watchOnly
+          && !siblingThread.meta?.watchOnly
+          && !this.store.mutedUntil(siblingThread.key)
+          && allowsAutonomousPaseoAction(siblingThread, config)
+          ? chooseRoute(siblingThread, "auto", this.lastDelivery)
+          : null;
+        const uiKey = route === "computer-use" ? uiTargetFor(siblingThread)?.targetKey ?? null : null;
+        if (this.mode === "auto" && sends < config.limits.maxSendsPerTick && route && !(deferUi && route === "computer-use") && !(uiKey && typedInto.has(uiKey))) {
+          try {
+            const delivery = await this.executor.deliver({
+              thread: siblingThread,
+              message: watch.siblingMessage,
+              route,
+              playbook: "blocker-delegate"
+            });
+            if (delivery?.status === "sent") {
+              sends += 1;
+              attempted.add(siblingThread.key);
+              if (uiKey) typedInto.add(uiKey);
+              watch.pendingSiblingSend = false;
+              watch.startedAt = started;
+              watch.expiresAt = started + WATCH_TTL_MS;
+              this.blockerCoordinationHistory.set(`${blockedKey}|${siblingThread.key}|${watch.blockerFingerprint}`, started);
+              this._lastTickAutoResolved?.push(clampText(`Coordinated blocker with ${watch.siblingLabel}`, 110));
+              this.store.recordAction({
+                kind: "blocker-coordination",
+                playbook: "blocker-delegate",
+                threadKey: siblingThread.key,
+                route: delivery.route ?? route,
+                status: "sent",
+                reason: clampText(`coordinated unblock for ${blockedThread.title || blockedKey} via ${watch.siblingLabel}`, 240),
+                at: new Date(started).toISOString()
+              });
+              dropPassiveCompletionAsk(blockedKey);
+              suppressDependencyNudge(blockedKey, "wait", `coordinating unblock with ${watch.siblingLabel}`);
+              continue;
+            }
+          } catch { /* fall through to drop pending watch and alert owner */ }
+        }
+        this.blockerCoordinations.delete(blockedKey);
+        continue;
+      }
+
       const siblingReplyMs = Date.parse(siblingThread.lastAgentAt ?? siblingThread.lastActivityAt ?? "") || 0;
       if (siblingStatus === "running" || siblingReplyMs <= watch.startedAt) continue;
 
@@ -1955,6 +2025,7 @@ export class FleetSupervisor {
             siblingLabel: watch.siblingLabel
           }
         };
+        dropPassiveCompletionAsk(blockedKey);
         asks.push({
           threadKey: blockedKey,
           action: "ask-user",
@@ -2003,6 +2074,7 @@ export class FleetSupervisor {
                 reason: clampText(`resumed after sibling ${safeSibling} responded`, 240),
                 at: new Date(started).toISOString()
               });
+              dropPassiveCompletionAsk(blockedKey);
               suppressDependencyNudge(blockedKey, "wait", `resumed after sibling ${safeSibling} responded`);
             }
           } catch { /* resume check is best-effort */ }
@@ -2016,11 +2088,20 @@ export class FleetSupervisor {
       const decision = decisions[i];
       if (!decision || decision.action !== "nudge" || decision.playbook !== "unblock-dependency") continue;
       const blockedKey = decision.threadKey;
-      if (!blockedKey || askedThreadKeys.has(blockedKey)) continue;
+      if (!blockedKey) continue;
+      // Only skip if an actionable (non-completed) owner ask or precedent nudge already handled this thread.
+      const hasActionableAsk = asks.some(
+        (a) => (a?.threadKey ?? a?.question?.threadKey) === blockedKey && a?.question?.kind !== "completed"
+      );
+      const hasPrecedentNudge = decisions.some(
+        (d) => d?.threadKey === blockedKey && d.action === "nudge" && String(d.playbook ?? "").startsWith("precedent:")
+      );
+      if (hasActionableAsk || hasPrecedentNudge) continue;
       const blockedThread = byKey.get(blockedKey) ?? this.knownThreads.get(blockedKey) ?? null;
       if (!blockedThread) continue;
       const activeWatch = this.blockerCoordinations.get(blockedKey);
       if (activeWatch && started < activeWatch.expiresAt) {
+        dropPassiveCompletionAsk(blockedKey);
         decisions[i] = {
           ...decision,
           action: "wait",
@@ -2074,49 +2155,76 @@ export class FleetSupervisor {
           ? chooseRoute(siblingThread, "auto", this.lastDelivery)
           : null;
         const uiKey = route === "computer-use" && siblingThread ? uiTargetFor(siblingThread)?.targetKey ?? null : null;
-        if (siblingThread && route && !(deferUi && route === "computer-use") && !(uiKey && typedInto.has(uiKey))) {
-          try {
-            const delivery = await this.executor.deliver({
-              thread: siblingThread,
-              message: plan.siblingMessage,
-              route,
-              playbook: "blocker-delegate",
-              queueBehindTurn: String(siblingThread.agentStatus ?? "").toLowerCase() === "running"
+        if (siblingThread && route) {
+          const siblingBusy = String(siblingThread.agentStatus ?? "").toLowerCase() === "running";
+          if (siblingBusy) {
+            // Defer delegation until the running sibling finishes its current turn
+            // rather than attempting a rejected Paseo send or prematurely paging the owner.
+            delegated = true;
+            this.blockerCoordinations.set(blockedKey, {
+              blockedThreadKey: blockedKey,
+              siblingThreadKey: siblingThread.key,
+              siblingLabel: plan.sibling.label,
+              blockerFingerprint: signals.fingerprint,
+              blockerSummary: clampText(redactSecrets(diagnosis?.summary || decision.reason || ""), 220),
+              siblingMessage: plan.siblingMessage,
+              pendingSiblingSend: true,
+              startedAt: started,
+              expiresAt: started + WATCH_TTL_MS
             });
-            if (delivery?.status === "sent") {
-              delegated = true;
-              sends += 1;
-              attempted.add(siblingThread.key);
-              if (uiKey) typedInto.add(uiKey);
-              this.blockerCoordinations.set(blockedKey, {
-                blockedThreadKey: blockedKey,
-                siblingThreadKey: siblingThread.key,
-                siblingLabel: plan.sibling.label,
-                blockerFingerprint: signals.fingerprint,
-                blockerSummary: clampText(redactSecrets(diagnosis?.summary || decision.reason || ""), 220),
-                startedAt: started,
-                expiresAt: started + WATCH_TTL_MS
+            dropPassiveCompletionAsk(blockedKey);
+            decisions[i] = {
+              ...decision,
+              action: "wait",
+              playbook: null,
+              message: null,
+              reason: `waiting for busy sibling ${plan.sibling.label} to finish current turn before delegating unblock`
+            };
+          } else if (!(deferUi && route === "computer-use") && !(uiKey && typedInto.has(uiKey))) {
+            try {
+              const delivery = await this.executor.deliver({
+                thread: siblingThread,
+                message: plan.siblingMessage,
+                route,
+                playbook: "blocker-delegate"
               });
-              this.blockerCoordinationHistory.set(`${blockedKey}|${siblingThread.key}|${signals.fingerprint}`, started);
-              this._lastTickAutoResolved?.push(clampText(`Coordinated blocker with ${plan.sibling.label}`, 110));
-              this.store.recordAction({
-                kind: "blocker-coordination",
-                playbook: "blocker-delegate",
-                threadKey: siblingThread.key,
-                route: delivery.route ?? route,
-                status: "sent",
-                reason: clampText(`coordinated unblock for ${blockedThread.title || blockedKey} via ${plan.sibling.label}`, 240),
-                at: new Date(started).toISOString()
-              });
-              decisions[i] = {
-                ...decision,
-                action: "wait",
-                playbook: null,
-                message: null,
-                reason: plan.reason
-              };
-            }
-          } catch { /* fall through to owner alert */ }
+              if (delivery?.status === "sent") {
+                delegated = true;
+                sends += 1;
+                attempted.add(siblingThread.key);
+                if (uiKey) typedInto.add(uiKey);
+                this.blockerCoordinations.set(blockedKey, {
+                  blockedThreadKey: blockedKey,
+                  siblingThreadKey: siblingThread.key,
+                  siblingLabel: plan.sibling.label,
+                  blockerFingerprint: signals.fingerprint,
+                  blockerSummary: clampText(redactSecrets(diagnosis?.summary || decision.reason || ""), 220),
+                  pendingSiblingSend: false,
+                  startedAt: started,
+                  expiresAt: started + WATCH_TTL_MS
+                });
+                this.blockerCoordinationHistory.set(`${blockedKey}|${siblingThread.key}|${signals.fingerprint}`, started);
+                this._lastTickAutoResolved?.push(clampText(`Coordinated blocker with ${plan.sibling.label}`, 110));
+                this.store.recordAction({
+                  kind: "blocker-coordination",
+                  playbook: "blocker-delegate",
+                  threadKey: siblingThread.key,
+                  route: delivery.route ?? route,
+                  status: "sent",
+                  reason: clampText(`coordinated unblock for ${blockedThread.title || blockedKey} via ${plan.sibling.label}`, 240),
+                  at: new Date(started).toISOString()
+                });
+                dropPassiveCompletionAsk(blockedKey);
+                decisions[i] = {
+                  ...decision,
+                  action: "wait",
+                  playbook: null,
+                  message: null,
+                  reason: plan.reason
+                };
+              }
+            } catch { /* fall through to owner alert */ }
+          }
         }
       }
 
@@ -2142,6 +2250,7 @@ export class FleetSupervisor {
             ...(plan.precedentHint?.id ? { precedentId: plan.precedentHint.id } : {})
           }
         };
+        dropPassiveCompletionAsk(blockedKey);
         asks.push({
           threadKey: blockedKey,
           action: "ask-user",
