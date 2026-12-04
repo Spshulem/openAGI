@@ -9546,10 +9546,16 @@ export class FleetSupervisor {
       }
       const uiKey = decision.route === "computer-use" ? uiTargetFor(target)?.targetKey ?? null : null;
       if (uiKey && typedInto.has(uiKey)) continue;
+      const item = items.find((entry) => entry.thread.key === decision.threadKey);
       const postMergeGoalContinue = decision.playbook === "goal-contract-continue"
-        && ["deploy", "qa", "fix_qa_bugs"].includes(decision.goalContractMeta?.nextStage);
+        && (
+          ["deploy", "qa", "fix_qa_bugs"].includes(decision.goalContractMeta?.nextStage)
+          || (
+            ["remaining_milestones", "train_and_eval", "verify_benchmarks", "prepare_assets_and_screenshots", "build_and_upload"].includes(decision.goalContractMeta?.nextStage)
+            && (!item?.pr || item.pr.state === "MERGED")
+          )
+        );
       if (decision.action === "nudge" && !postMergeGoalContinue) {
-        const item = items.find((entry) => entry.thread.key === decision.threadKey);
         const settled = await this.prSettledBeforeSend(item?.thread ?? target, item?.pr ?? null, decision);
         if (settled) {
           const detail = `not sent: ${settled}`;

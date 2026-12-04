@@ -1513,3 +1513,108 @@ test("PR #459 Round 10 regressions: 'QA found 0 bugs' is not a QA failure, goal 
   assert.equal(docsVerdict.verdict, "continue_goal");
   assert.equal(docsVerdict.nextStage, "remaining_milestones");
 });
+
+test("PR #459 Round 11 regressions: new PR head invalidates unchanged QA report, goal edit ignores unchanged pre-edit report milestones, and post-merge remaining_milestones bypasses prSettledBeforeSend", async () => {
+  // 1. Unchanged QA-passed report from head-A must NOT verify head-B!
+  const headAThread = {
+    key: "paseo:srv_local.head_change_qa",
+    title: "Ship feature and QA",
+    agentStatus: "idle",
+    lastUserText: "Merge and ship to staging and QA it.",
+    lastAgentAt: "2026-12-05T00:00:00.000Z",
+    lastAgentFull: "Deployed to staging. QA passed cleanly."
+  };
+  const prHeadA = { ref: "acme/app#400", state: "MERGED", headOid: "aaaa1111" };
+  const cHeadA = deriveGoalContract(headAThread, { pr: prHeadA });
+  assert.equal(cHeadA.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(cHeadA, headAThread, { pr: prHeadA }).verdict, "verified_done");
+
+  const prHeadB = { ref: "acme/app#400", state: "MERGED", headOid: "bbbb2222" };
+  const cHeadB = deriveGoalContract(headAThread, { existingContract: cHeadA, pr: prHeadB });
+  assert.equal(cHeadB.qaConfirmed, false, "new PR head with unchanged old report must invalidate qaConfirmed");
+  assert.notEqual(evaluateGoalCompletion(cHeadB, headAThread, { pr: prHeadB }).verdict, "verified_done");
+
+  // 2. Replacing goal while last agent report is STILL the pre-edit report with open E0 must NOT re-import E0!
+  const preEditThread = {
+    key: "paseo:srv_local.goal_edit_same_report",
+    title: "Benchmarks",
+    agentStatus: "idle",
+    lastUserText: "Train all benchmarks",
+    lastAgentAt: "2026-12-05T00:00:00.000Z",
+    lastAgentFull: "- **E0:** not yet started."
+  };
+  const cBeforeEdit = deriveGoalContract(preEditThread, {
+    activeGoal: { goal: "Train all benchmarks", goalUpdatedAt: "2026-12-05T00:00:00.000Z" }
+  });
+  assert.equal(cBeforeEdit.milestones.length, 1);
+  const cAfterEditSameReport = deriveGoalContract(preEditThread, {
+    existingContract: cBeforeEdit,
+    activeGoal: { goal: "Investigate the parser and deliver an audit report", goalUpdatedAt: "2026-12-05T01:00:00.000Z" }
+  });
+  assert.equal(cAfterEditSameReport.workflowKind, "research_report");
+  assert.equal(cAfterEditSameReport.milestones.length, 0, "unchanged pre-edit report must not re-import E0 under the new goal");
+  assert.equal(evaluateGoalCompletion(cAfterEditSameReport, preEditThread).verdict, "waiting");
+
+  // 3. Post-merge remaining_milestones (e.g. Operator documentation open after PR #123 merged + QA passed) delivers despite merged PR #123!
+  const now = Date.parse("2026-12-05T03:00:00.000Z");
+  const pmDir = tmpDir("round11-postmerge-ms-");
+  const pmDelivered = [];
+  const pmThread = {
+    key: "paseo:srv_local.postmerge_docs",
+    kind: "paseo",
+    id: "postmerge_docs",
+    title: "Deploy PR #123, QA, and update operator docs",
+    repo: "acme/app",
+    agentStatus: "idle",
+    prRefs: ["acme/app#123"],
+    lastUserAt: new Date(now - 90 * 60_000).toISOString(),
+    lastUserText: "Deploy PR #123 to staging, run QA, and update operator documentation.",
+    lastAgentAt: new Date(now - 20 * 60_000).toISOString(),
+    lastActivityAt: new Date(now - 20 * 60_000).toISOString(),
+    lastAgentText: "Deployed to staging. QA passed cleanly.\n- **Operator documentation:** not yet started.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly.\n- **Operator documentation:** not yet started.",
+    meta: { serverId: "srv_local", historyKnown: true }
+  };
+  const mergedPr123 = {
+    ref: "acme/app#123",
+    repo: "acme/app",
+    number: 123,
+    state: "MERGED",
+    mergedAt: new Date(now - 40 * 60_000).toISOString(),
+    headOid: "cccc3333"
+  };
+  const pmSup = new FleetSupervisor({
+    dataDir: pmDir,
+    config: {
+      enabled: true,
+      mode: "auto",
+      paseo: { enabled: true, only: true },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false }
+    },
+    skip: { bb3: true, storage: true },
+    deps: {
+      now: () => now,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [pmThread],
+      fetchPrStates: async () => new Map([["acme/app#123", mergedPr123]]),
+      executor: {
+        deliver: async (req) => { pmDelivered.push(req); return { status: "sent", route: req.route }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  pmSup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(now).toISOString() });
+  await pmSup.tick({ reason: "test" });
+  assert.equal(pmDelivered.length, 1, "post-merge remaining_milestones continuation must bypass prSettledBeforeSend");
+  assert.equal(pmDelivered[0].playbook, "goal-contract-continue");
+  pmSup.stop();
+});

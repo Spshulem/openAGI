@@ -108,6 +108,12 @@ function hasAffirmativeSentenceMatch(text, targetRe, negatedPrefixRe = GLOBAL_RO
   return lastAffirmativeIdx >= 0 && lastAffirmativeIdx > lastNegatedIdx;
 }
 
+function reportDigestFor(thread, latestReport) {
+  return shortHash(JSON.stringify({
+    at: thread?.lastAgentAt ?? null,
+    text: String(latestReport ?? "").slice(-400)
+  }));
+}
 function cleanLine(raw, max = 220) {
   return clampText(redactSecrets(String(raw ?? "").replace(/\s+/g, " ").trim()), max);
 }
@@ -280,35 +286,72 @@ export function deriveGoalContract(
 
   const stages = stagesForWorkflow(workflowKind, { featureFlagRollout });
   const latestReport = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "");
-  const extractedMilestones = extractMilestonesFromText(latestReport);
+  const currentReportDigest = reportDigestFor(thread, latestReport);
+
+  // Guard against re-importing a pre-edit agent report after an authoritative goal edit.
+  const goalUpdatedAtMs = Date.parse(activeGoal?.goalUpdatedAt ?? existingContract?.goalUpdatedAt ?? "") || 0;
+  const lastAgentAtMs = Date.parse(thread?.lastAgentAt ?? "") || 0;
+  let goalBoundaryReportDigest = existingContract?.goalBoundaryReportDigest ?? null;
+  if (goalChanged) {
+    if (
+      (existingContract?.lastReportDigest && currentReportDigest === existingContract.lastReportDigest)
+      || (goalUpdatedAtMs > 0 && lastAgentAtMs > 0 && lastAgentAtMs <= goalUpdatedAtMs)
+    ) {
+      goalBoundaryReportDigest = currentReportDigest;
+    } else {
+      goalBoundaryReportDigest = null;
+    }
+  } else if (goalBoundaryReportDigest && currentReportDigest !== goalBoundaryReportDigest) {
+    goalBoundaryReportDigest = null;
+  }
+  const reportPreDatesGoalEdit = Boolean(goalBoundaryReportDigest && currentReportDigest === goalBoundaryReportDigest);
+
+  // Guard against reusing a stale agent report from an earlier PR head after new commits land.
+  const prHead = pr?.headOid ?? null;
+  const prHeadChanged = Boolean(prHead && existingContract?.lastReportPrHead && prHead !== existingContract.lastReportPrHead);
+  let stalePrHeadReportDigest = goalChanged ? null : (existingContract?.stalePrHeadReportDigest ?? null);
+  if (prHeadChanged && existingContract?.lastReportDigest && currentReportDigest === existingContract.lastReportDigest) {
+    stalePrHeadReportDigest = currentReportDigest;
+  } else if (stalePrHeadReportDigest && currentReportDigest !== stalePrHeadReportDigest) {
+    stalePrHeadReportDigest = null;
+  }
+  const reportPreDatesPrHead = Boolean(stalePrHeadReportDigest && currentReportDigest === stalePrHeadReportDigest);
+  const reportStaleForCurrentContext = reportPreDatesGoalEdit || reportPreDatesPrHead;
+
+  const extractedMilestones = reportPreDatesGoalEdit ? [] : extractMilestonesFromText(latestReport);
 
   // Persist confirmed deployment & QA evidence across turns, bound to the
-  // verified deploy/build identity so any subsequent redeploy or new PR head
-  // invalidates cached QA confirmation until the new build is QA'd.
-  const deployedNow = DEPLOYED_EVIDENCE_RE.test(latestReport) && !DEPLOY_NOT_STARTED_RE.test(latestReport);
-  const deployedConfirmed = DEPLOY_NOT_STARTED_RE.test(latestReport)
+  // verified deploy/build identity and PR head so any subsequent redeploy or
+  // new PR head invalidates cached QA confirmation until the new build is QA'd.
+  const deployedNow = !reportStaleForCurrentContext
+    && DEPLOYED_EVIDENCE_RE.test(latestReport)
+    && !DEPLOY_NOT_STARTED_RE.test(latestReport);
+  const deployedConfirmed = (DEPLOY_NOT_STARTED_RE.test(latestReport) || reportPreDatesPrHead)
     ? false
     : Boolean(deployedNow || (!goalChanged && existingContract?.deployedConfirmed && pr?.state !== "OPEN"));
-  const qaNotStartedNow = QA_NOT_STARTED_RE.test(latestReport);
-  const qaUnresolvedNow = hasUnresolvedQaBugsIn(latestReport);
-  const qaPassedNow = hasAffirmativeSentenceMatch(latestReport, QA_PASSED_RE) && !qaNotStartedNow && !qaUnresolvedNow;
+  const qaNotStartedNow = !reportStaleForCurrentContext && QA_NOT_STARTED_RE.test(latestReport);
+  const qaUnresolvedNow = !reportStaleForCurrentContext && hasUnresolvedQaBugsIn(latestReport);
+  const qaPassedNow = !reportStaleForCurrentContext
+    && hasAffirmativeSentenceMatch(latestReport, QA_PASSED_RE)
+    && !qaNotStartedNow
+    && !qaUnresolvedNow;
   const currentDeployMarker = deployedNow
-    ? shortHash(JSON.stringify({ prHead: pr?.headOid ?? null, at: thread?.lastAgentAt ?? null, report: latestReport.slice(0, 300) }))
-    : (goalChanged ? null : (existingContract?.lastDeployMarker ?? null));
+    ? shortHash(JSON.stringify({ prHead, at: thread?.lastAgentAt ?? null, report: latestReport.slice(0, 300) }))
+    : (goalChanged || reportPreDatesPrHead ? null : (existingContract?.lastDeployMarker ?? null));
   const prHeadChangedSinceQa = Boolean(
-    !goalChanged && pr?.headOid && existingContract?.qaVerifiedPrHead && pr.headOid !== existingContract.qaVerifiedPrHead
+    !goalChanged && prHead && existingContract?.qaVerifiedPrHead && prHead !== existingContract.qaVerifiedPrHead
   );
   const redeployedWithoutQa = Boolean(
     deployedNow && !qaPassedNow && currentDeployMarker !== (goalChanged ? null : existingContract?.qaVerifiedDeployMarker)
   );
-  const qaConfirmed = (qaNotStartedNow || qaUnresolvedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN" || prHeadChangedSinceQa || redeployedWithoutQa)
+  const qaConfirmed = (qaNotStartedNow || qaUnresolvedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN" || prHeadChangedSinceQa || redeployedWithoutQa || reportStaleForCurrentContext)
     ? false
     : Boolean((qaPassedNow && deployedConfirmed) || (!goalChanged && existingContract?.qaConfirmed && deployedConfirmed));
   const qaVerifiedDeployMarker = qaConfirmed
     ? (qaPassedNow ? currentDeployMarker : (existingContract?.qaVerifiedDeployMarker ?? currentDeployMarker))
     : null;
   const qaVerifiedPrHead = qaConfirmed
-    ? (qaPassedNow ? (pr?.headOid ?? existingContract?.qaVerifiedPrHead ?? null) : (existingContract?.qaVerifiedPrHead ?? null))
+    ? (qaPassedNow ? (prHead ?? existingContract?.qaVerifiedPrHead ?? null) : (existingContract?.qaVerifiedPrHead ?? null))
     : null;
 
   // Merge extracted milestones onto existing milestones (discarding obsolete
@@ -322,13 +365,13 @@ export function deriveGoalContract(
   // When a subsequent report explicitly declares affirmative full goal completion
   // without naming any open/blocked milestone, reconcile previously open or
   // resolved owner-blocked milestones to done.
-  const reportFractions = analyzePassFractions(latestReport);
+  const reportFractions = reportPreDatesGoalEdit ? { hasPartial: false, hasFull: false } : analyzePassFractions(latestReport);
   const hasNewOpenOrBlocked = extractedMilestones.some((m) => m.status === "open" || m.status === "blocked_on_owner")
     || reportFractions.hasPartial
-    || OPEN_MILESTONE_SIGNAL_RE.test(latestReport)
-    || OWNER_UNLOCK_BLOCK_RE.test(latestReport)
-    || GENERIC_BLOCKED_RE.test(latestReport);
-  if (hasAffirmativeSentenceMatch(latestReport, FULL_GOAL_DONE_RE) && !hasNewOpenOrBlocked) {
+    || (!reportPreDatesGoalEdit && OPEN_MILESTONE_SIGNAL_RE.test(latestReport))
+    || (!reportPreDatesGoalEdit && OWNER_UNLOCK_BLOCK_RE.test(latestReport))
+    || (!reportPreDatesGoalEdit && GENERIC_BLOCKED_RE.test(latestReport));
+  if (!reportStaleForCurrentContext && hasAffirmativeSentenceMatch(latestReport, FULL_GOAL_DONE_RE) && !hasNewOpenOrBlocked) {
     for (const [k, ms] of milestoneMap.entries()) {
       if (ms.status === "open" || ms.status === "blocked_on_owner") {
         milestoneMap.set(k, { ...ms, status: "done", detail: "Completed per explicit goal verification report." });
@@ -382,6 +425,10 @@ export function deriveGoalContract(
     qaConfirmed,
     qaVerifiedDeployMarker,
     qaVerifiedPrHead,
+    lastReportDigest: currentReportDigest,
+    lastReportPrHead: reportPreDatesPrHead ? (existingContract?.lastReportPrHead ?? prHead) : prHead,
+    goalBoundaryReportDigest,
+    stalePrHeadReportDigest,
     autoContinue,
     continuationCount: goalChanged ? 0 : Number(existingContract?.continuationCount ?? 0),
     lastContinuationAt: goalChanged ? null : (existingContract?.lastContinuationAt ?? null),
@@ -437,15 +484,25 @@ export function evaluateGoalCompletion(
   const latestText = String(thread.lastAgentFull || thread.lastAgentTail || thread.lastAgentText || "").trim();
   if (!latestText) return { verdict: "waiting", reason: "no agent reply yet" };
 
+  const currentReportDigest = reportDigestFor(thread, latestText);
+  const reportPreDatesGoalEdit = Boolean(
+    contract.goalBoundaryReportDigest && currentReportDigest === contract.goalBoundaryReportDigest
+  );
+  const effectiveText = reportPreDatesGoalEdit ? "" : latestText;
+  const reportStaleForPrHead = Boolean(
+    (contract.stalePrHeadReportDigest && currentReportDigest === contract.stalePrHeadReportDigest)
+    || (pr?.headOid && contract.qaVerifiedPrHead && pr.headOid !== contract.qaVerifiedPrHead && currentReportDigest === contract.lastReportDigest)
+  );
+
   const openMilestones = (contract.milestones ?? []).filter((m) => m.status === "open");
   const blockedMilestones = (contract.milestones ?? []).filter((m) => m.status === "blocked_on_owner");
   const hasOwnerUnlockBlocker = diagnosis?.kind === "owner-wall"
     || blockedMilestones.length > 0
-    || OWNER_UNLOCK_BLOCK_RE.test(latestText);
+    || (Boolean(effectiveText) && OWNER_UNLOCK_BLOCK_RE.test(effectiveText));
 
   // 1. Confused / frustrated / explicit owner-only unlock blocker -> alert owner immediately!
   if (hasOwnerUnlockBlocker) {
-    const matchLine = latestText
+    const matchLine = effectiveText
       .split(/\r?\n|(?<=[.!?])\s+/)
       .map((s) => cleanLine(stripMarkdown(s), 200))
       .find((s) => OWNER_UNLOCK_BLOCK_RE.test(s))
@@ -462,12 +519,12 @@ export function evaluateGoalCompletion(
     };
   }
 
-  if (CONFUSED_OR_FRUSTRATED_RE.test(latestText)) {
+  if (effectiveText && CONFUSED_OR_FRUSTRATED_RE.test(effectiveText)) {
     return {
       verdict: "blocked_on_owner",
       currentStage: contract.currentStage,
       openMilestones,
-      blockedReason: cleanLine(stripMarkdown(latestText.slice(-260)), 200),
+      blockedReason: cleanLine(stripMarkdown(effectiveText.slice(-260)), 200),
       reason: "agent requested owner clarification / direction",
       ownerBlocker: true
     };
@@ -490,13 +547,13 @@ export function evaluateGoalCompletion(
 
   // 2. Workflow-stage verification for `store_submission` pipelines
   //    (Screenshots/Assets -> Build & Upload -> Owner Submit Gate -> Waiting for Review).
-  if (contract.workflowKind === "store_submission") {
-    const publicStoreSubmitted = hasAffirmativeSentenceMatch(latestText, PUBLIC_STORE_SUBMITTED_RE);
-    const testflightValid = hasAffirmativeSentenceMatch(latestText, TESTFLIGHT_UPLOAD_VALID_RE);
-    const prepIncomplete = SUBMISSION_PREP_INCOMPLETE_RE.test(latestText);
-    const unsubmitted = SUBMISSION_UNSUBMITTED_RE.test(latestText);
+  if (contract.workflowKind === "store_submission" && effectiveText) {
+    const publicStoreSubmitted = hasAffirmativeSentenceMatch(effectiveText, PUBLIC_STORE_SUBMITTED_RE);
+    const testflightValid = hasAffirmativeSentenceMatch(effectiveText, TESTFLIGHT_UPLOAD_VALID_RE);
+    const prepIncomplete = SUBMISSION_PREP_INCOMPLETE_RE.test(effectiveText);
+    const unsubmitted = SUBMISSION_UNSUBMITTED_RE.test(effectiveText);
     const incompleteSubmission = prepIncomplete || unsubmitted;
-    const readyToSubmit = SUBMISSION_READY_TO_SUBMIT_RE.test(latestText);
+    const readyToSubmit = SUBMISSION_READY_TO_SUBMIT_RE.test(effectiveText);
     const wantsPublicReview = Boolean(
       contract.requiresPublicStoreReview
       || (!contract.testflightOnly && PUBLIC_STORE_INTENT_RE.test(`${contract.goal ?? ""} ${contract.doneCriteria ?? ""}`))
@@ -521,7 +578,7 @@ export function evaluateGoalCompletion(
     }
 
     if (prepIncomplete) {
-      const nextStage = /\b(?:screenshot|recording|demo\s+video|listing|metadata)\b/i.test(latestText)
+      const nextStage = /\b(?:screenshot|recording|demo\s+video|listing|metadata)\b/i.test(effectiveText)
         ? "prepare_assets_and_screenshots"
         : "build_and_upload";
       return makeContinuationOrEscalate(contract, {
@@ -548,7 +605,7 @@ export function evaluateGoalCompletion(
     }
 
     if (unsubmitted) {
-      const nextStage = /\b(?:screenshot|recording|demo\s+video|listing|metadata)\b/i.test(latestText)
+      const nextStage = /\b(?:screenshot|recording|demo\s+video|listing|metadata)\b/i.test(effectiveText)
         ? "prepare_assets_and_screenshots"
         : "build_and_upload";
       return makeContinuationOrEscalate(contract, {
@@ -565,24 +622,27 @@ export function evaluateGoalCompletion(
 
   // 3. Workflow-stage verification for `ship_and_qa` pipelines (Fix -> CI -> Merge -> Deploy -> QA -> Fix QA Bugs -> Global Rollout).
   if (contract.workflowKind === "ship_and_qa") {
-    const prMerged = pr?.state === "MERGED" || PR_MERGED_TEXT_RE.test(latestText);
+    const prMerged = pr?.state === "MERGED" || (Boolean(effectiveText) && PR_MERGED_TEXT_RE.test(effectiveText));
     const prOpenGreen = pr?.state === "OPEN"
       ? Boolean(classified?.readiness ? classified.readiness.ready : prReadiness(pr).ready)
       : false;
-    const deployNotStarted = DEPLOY_NOT_STARTED_RE.test(latestText);
-    const deployedNow = DEPLOYED_EVIDENCE_RE.test(latestText) && !deployNotStarted;
-    const deployed = (Boolean(contract.deployedConfirmed) || deployedNow) && !deployNotStarted;
-    const qaNotStarted = QA_NOT_STARTED_RE.test(latestText);
-    const hasUnresolvedQaBugs = hasUnresolvedQaBugsIn(latestText);
-    const qaPassedNow = hasAffirmativeSentenceMatch(latestText, QA_PASSED_RE) && !qaNotStarted;
+    const deployNotStarted = Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText);
+    const deployedNow = !reportStaleForPrHead && Boolean(effectiveText) && DEPLOYED_EVIDENCE_RE.test(effectiveText) && !deployNotStarted;
+    const deployed = !reportStaleForPrHead && (Boolean(contract.deployedConfirmed) || deployedNow) && !deployNotStarted;
+    const qaNotStarted = !reportStaleForPrHead && Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText);
+    const hasUnresolvedQaBugs = !reportStaleForPrHead && Boolean(effectiveText) && hasUnresolvedQaBugsIn(effectiveText);
+    const qaPassedNow = !reportStaleForPrHead && Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, QA_PASSED_RE) && !qaNotStarted;
     const freshDeployUnverified = deployedNow && !qaPassedNow && (
       !contract.qaConfirmed
-      || shortHash(JSON.stringify({ prHead: pr?.headOid ?? null, at: thread?.lastAgentAt ?? null, report: latestText.slice(0, 300) })) !== contract.qaVerifiedDeployMarker
+      || shortHash(JSON.stringify({ prHead: pr?.headOid ?? null, at: thread?.lastAgentAt ?? null, report: effectiveText.slice(0, 300) })) !== contract.qaVerifiedDeployMarker
     );
-    const qaVerified = (qaPassedNow || (Boolean(contract.qaConfirmed) && !freshDeployUnverified)) && !qaNotStarted && !hasUnresolvedQaBugs;
+    const qaVerified = !reportStaleForPrHead
+      && (qaPassedNow || (Boolean(contract.qaConfirmed) && !freshDeployUnverified))
+      && !qaNotStarted
+      && !hasUnresolvedQaBugs;
 
     // 3a. Global rollout already completed (requires affirmative non-negated rollout, deployment evidence, confirmed QA, AND zero remaining open milestones) -> verified_done!
-    if (hasAffirmativeSentenceMatch(latestText, GLOBAL_ROLLOUT_DONE_RE) && deployed && qaVerified && openMilestones.length === 0) {
+    if (Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, GLOBAL_ROLLOUT_DONE_RE) && deployed && qaVerified && openMilestones.length === 0) {
       return {
         verdict: "verified_done",
         currentStage: "verified_done",
@@ -680,7 +740,7 @@ export function evaluateGoalCompletion(
     }
 
     // 2f. Reported a local fix without verification yet -> keep going (honoring local-only owner scope)!
-    if (SUBSTEP_FINISH_RE.test(latestText) && !CI_VERIFIED_RE.test(latestText)) {
+    if (Boolean(effectiveText) && SUBSTEP_FINISH_RE.test(effectiveText) && !CI_VERIFIED_RE.test(effectiveText)) {
       const nextStage = localOnlyScope ? "verify_local" : "implement_and_verify";
       return makeContinuationOrEscalate(contract, {
         currentStage: nextStage,
@@ -706,8 +766,8 @@ export function evaluateGoalCompletion(
   }
 
   // Sub-step finished on an unfinished non-PR goal (e.g. "Finished the refresh" with no full-goal completion signal).
-  const fullGoalConfirmed = hasAffirmativeSentenceMatch(latestText, FULL_GOAL_DONE_RE);
-  if (SUBSTEP_FINISH_RE.test(latestText) && !fullGoalConfirmed && !CI_VERIFIED_RE.test(latestText)) {
+  const fullGoalConfirmed = Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, FULL_GOAL_DONE_RE);
+  if (Boolean(effectiveText) && SUBSTEP_FINISH_RE.test(effectiveText) && !fullGoalConfirmed && !CI_VERIFIED_RE.test(effectiveText)) {
     return makeContinuationOrEscalate(contract, {
       currentStage: contract.currentStage,
       nextStage: contract.workflowKind === "training_benchmark" ? "train_and_eval" : "execute_goal",
@@ -719,8 +779,8 @@ export function evaluateGoalCompletion(
 
   const hasPendingMandatoryStage = (contract.workflowKind === "ship_and_qa" && !localOnlyScope)
     || contract.workflowKind === "store_submission"
-    || DEPLOY_NOT_STARTED_RE.test(latestText)
-    || QA_NOT_STARTED_RE.test(latestText);
+    || (Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText))
+    || (Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText));
   if (fullGoalConfirmed && openMilestones.length === 0 && !hasPendingMandatoryStage) {
     return {
       verdict: "verified_done",
