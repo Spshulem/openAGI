@@ -1052,14 +1052,21 @@ export class CodingStore {
     }
     const directMatches = {};
     if (matchedDirectKeys) {
-      for (const [dk, keySet] of matchedDirectKeys.entries()) {
-        if (keySet && keySet.size > 0) directMatches[dk] = [...keySet];
+      for (const [dk, matchMap] of matchedDirectKeys.entries()) {
+        if (matchMap && matchMap.size > 0) {
+          directMatches[dk] = Object.fromEntries(matchMap.entries());
+        }
       }
     }
     const allowances = {};
     if (directAllowances) {
-      for (const [dk, keySet] of directAllowances.entries()) {
-        if (keySet && keySet.size > 0) allowances[dk] = [...keySet];
+      for (const [dk, slotMap] of directAllowances.entries()) {
+        if (slotMap && slotMap.size > 0) {
+          allowances[dk] = [...slotMap.entries()].map(([keyId, tsMs]) => ({
+            keyId,
+            ...(Number.isFinite(tsMs) ? { tsMs } : {})
+          }));
+        }
       }
     }
     const filePath = this._chatDedupMatchesPath(chatId);
@@ -1072,7 +1079,7 @@ export class CodingStore {
     chmodOwnerOnly(filePath);
   }
 
-  recordDirectReconciliation(chatId, { provider, role = "user", text = "", toolCalls = null, sourceEventKey = null } = {}) {
+  recordDirectReconciliation(chatId, { provider, role = "user", text = "", toolCalls = null, sourceEventKey = null, ts = null } = {}) {
     const prov = String(provider ?? "").trim().toLowerCase();
     if (!chatId || !prov) return false;
     const safeText = redactCodingText(String(text ?? "")).text;
@@ -1082,15 +1089,22 @@ export class CodingStore {
     const th = crypto.createHash("sha256").update(`${normText}\0${toolSig}`).digest("hex").slice(0, 24);
     const dk = `${prov}:${String(role || "user")}:${th}`;
     const entry = this._existingEventKeys(chatId);
-    let set = entry.directAllowances.get(dk);
-    if (!set) {
-      set = new Set();
-      entry.directAllowances.set(dk, set);
+    let slotMap = entry.directAllowances.get(dk);
+    if (!slotMap) {
+      slotMap = new Map();
+      entry.directAllowances.set(dk, slotMap);
     }
-    const keyId = String(sourceEventKey || `direct:${prov}:${role}:${set.size}`);
-    if (set.has(keyId)) return false;
-    set.add(keyId);
-    entry.directMessageCounts.set(dk, (entry.directMessageCounts.get(dk) ?? 0) + 1);
+    const keyId = String(sourceEventKey || `direct:${prov}:${role}:${slotMap.size}`);
+    if (slotMap.has(keyId)) return false;
+    const parsedTs = ts != null ? Date.parse(ts) : NaN;
+    const tsMs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
+    slotMap.set(keyId, tsMs);
+    let slots = entry.directSlots.get(dk);
+    if (!slots) {
+      slots = [];
+      entry.directSlots.set(dk, slots);
+    }
+    slots.push({ keyId, tsMs });
     this._persistDedupMatches(chatId, entry.contentFingerprints, entry.matchedDirectKeys, entry.directAllowances);
     return true;
   }
@@ -1100,15 +1114,27 @@ export class CodingStore {
     if (cached) return cached;
     const keys = new Set();
     const contentFingerprints = new Map();
-    const directMessageCounts = new Map();
+    const directSlots = new Map();
     const matchedDirectKeys = new Map();
     const directAllowances = new Map();
+    const addSlot = (dk, keyId, tsMs) => {
+      let slots = directSlots.get(dk);
+      if (!slots) {
+        slots = [];
+        directSlots.set(dk, slots);
+      }
+      if (!slots.some((s) => s.keyId === keyId)) {
+        slots.push({ keyId, tsMs });
+      }
+    };
     const file = this._chatEventsPath(chatId);
     let raw = null;
     try { raw = fs.readFileSync(file, "utf8"); } catch { /* no log yet */ }
     if (raw) {
+      let lineIdx = 0;
       for (const line of raw.split("\n")) {
         if (!line.trim()) continue;
+        lineIdx += 1;
         try {
           const ev = JSON.parse(line);
           if (ev.sourceEventKey) keys.add(ev.sourceEventKey);
@@ -1128,7 +1154,9 @@ export class CodingStore {
               const toolSig = Array.isArray(ev.toolCalls) && ev.toolCalls.length > 0 ? JSON.stringify(ev.toolCalls) : "";
               const th = crypto.createHash("sha256").update(`${normText}\0${toolSig}`).digest("hex").slice(0, 24);
               const dk = `${provider}:${ev.role ?? "assistant"}:${th}`;
-              directMessageCounts.set(dk, (directMessageCounts.get(dk) ?? 0) + 1);
+              const slotKey = ev.sourceEventKey ?? `log:${dk}:${lineIdx}`;
+              const evTsMs = Date.parse(ev.ts ?? ev.at ?? "");
+              addSlot(dk, slotKey, Number.isFinite(evTsMs) ? evTsMs : NaN);
             }
           }
         } catch { /* skip malformed */ }
@@ -1153,35 +1181,48 @@ export class CodingStore {
       }
     }
     if (persistedMatches?.directMatches && typeof persistedMatches.directMatches === "object") {
-      for (const [dk, keyList] of Object.entries(persistedMatches.directMatches)) {
-        if (!Array.isArray(keyList) || keyList.length === 0) continue;
-        let set = matchedDirectKeys.get(dk);
-        if (!set) {
-          set = new Set();
-          matchedDirectKeys.set(dk, set);
+      for (const [dk, entryVal] of Object.entries(persistedMatches.directMatches)) {
+        if (!entryVal) continue;
+        let matchMap = matchedDirectKeys.get(dk);
+        if (!matchMap) {
+          matchMap = new Map();
+          matchedDirectKeys.set(dk, matchMap);
         }
-        for (const k of keyList) {
-          if (typeof k === "string" && k) set.add(k);
+        if (Array.isArray(entryVal)) {
+          for (let i = 0; i < entryVal.length; i += 1) {
+            const k = entryVal[i];
+            if (typeof k === "string" && k) matchMap.set(k, `legacy:${i}`);
+          }
+        } else if (typeof entryVal === "object") {
+          for (const [nativeKey, slotKey] of Object.entries(entryVal)) {
+            if (typeof nativeKey === "string" && nativeKey && typeof slotKey === "string" && slotKey) {
+              matchMap.set(nativeKey, slotKey);
+            }
+          }
         }
       }
     }
     if (persistedMatches?.directAllowances && typeof persistedMatches.directAllowances === "object") {
       for (const [dk, keyList] of Object.entries(persistedMatches.directAllowances)) {
         if (!Array.isArray(keyList) || keyList.length === 0) continue;
-        let set = directAllowances.get(dk);
-        if (!set) {
-          set = new Set();
-          directAllowances.set(dk, set);
+        let slotMap = directAllowances.get(dk);
+        if (!slotMap) {
+          slotMap = new Map();
+          directAllowances.set(dk, slotMap);
         }
-        for (const k of keyList) {
-          if (typeof k === "string" && k) set.add(k);
-        }
-        if (set.size > 0) {
-          directMessageCounts.set(dk, (directMessageCounts.get(dk) ?? 0) + set.size);
+        for (const item of keyList) {
+          if (typeof item === "string" && item) {
+            slotMap.set(item, NaN);
+            addSlot(dk, item, NaN);
+          } else if (item && typeof item === "object" && typeof item.keyId === "string" && item.keyId) {
+            const tsMs = Number.isFinite(item.tsMs) ? item.tsMs : NaN;
+            slotMap.set(item.keyId, tsMs);
+            addSlot(dk, item.keyId, tsMs);
+          }
         }
       }
     }
-    const entry = { keys, contentFingerprints, directMessageCounts, matchedDirectKeys, directAllowances };
+    const entry = { keys, contentFingerprints, directSlots, matchedDirectKeys, directAllowances };
     this.eventDedupCache.set(chatId, entry);
     return entry;
   }
@@ -1203,7 +1244,16 @@ export class CodingStore {
         const toolSig = Array.isArray(record.toolCalls) && record.toolCalls.length > 0 ? JSON.stringify(record.toolCalls) : "";
         const th = crypto.createHash("sha256").update(`${normText}\0${toolSig}`).digest("hex").slice(0, 24);
         const dk = `${provider}:${record.role ?? "assistant"}:${th}`;
-        cached.directMessageCounts.set(dk, (cached.directMessageCounts.get(dk) ?? 0) + 1);
+        let slots = cached.directSlots.get(dk);
+        if (!slots) {
+          slots = [];
+          cached.directSlots.set(dk, slots);
+        }
+        const slotKey = record.sourceEventKey ?? `mem:${dk}:${slots.length}`;
+        if (!slots.some((s) => s.keyId === slotKey)) {
+          const evTsMs = Date.parse(record.ts ?? record.at ?? "");
+          slots.push({ keyId: slotKey, tsMs: Number.isFinite(evTsMs) ? evTsMs : NaN });
+        }
       }
     }
   }
@@ -1231,7 +1281,7 @@ export class CodingStore {
       : null;
 
     if (dedupe && (cleanEvent.sourceEventKey || contentFingerprint)) {
-      const { keys, contentFingerprints, directMessageCounts, matchedDirectKeys, directAllowances } = this._existingEventKeys(chatId);
+      const { keys, contentFingerprints, directSlots, matchedDirectKeys, directAllowances } = this._existingEventKeys(chatId);
       if (cleanEvent.sourceEventKey && keys.has(cleanEvent.sourceEventKey)) {
         if (this.chatsNeedingMetaReconcile.has(chatId)) {
           this._reconcileChatMetaFromLog(chat);
@@ -1246,10 +1296,9 @@ export class CodingStore {
       if (contentFingerprint) {
         const incomingSource = this._eventSourceBucket(cleanEvent);
         // Reconcile native provider transcript imports (codex/claude) against
-        // direct-runner messages in the same chat even when streaming took >10s
-        // (shifting the native completion timestamp outside the 5s bucket window).
-        // Persist consumed match identities so reopening the store does not reset
-        // the reconciliation allowance for later native messages with identical text.
+        // direct-runner messages in the same chat within a turn-correlated
+        // timestamp window so streaming/startup skew dedupes cleanly without
+        // ever consuming an earlier native CLI turn's identical message.
         const incomingProvider = typeof cleanEvent.sourceChannel === "string" && cleanEvent.sourceChannel.includes(":")
           ? cleanEvent.sourceChannel.split(":")[0]
           : (typeof cleanEvent.sourceEventKey === "string" && cleanEvent.sourceEventKey.includes(":")
@@ -1264,19 +1313,42 @@ export class CodingStore {
         );
         const dk = isNativeReconcilable ? `${incomingProvider}:${role}:${textHash}` : null;
         if (isNativeReconcilable) {
-          const directCount = directMessageCounts.get(dk) ?? 0;
-          if (directCount > 0) {
+          const slots = directSlots.get(dk);
+          if (slots && slots.length > 0) {
             const matchBucketKey = `${incomingProvider}|${incomingSource}|${role}|${textHash}`;
-            let matchedSet = matchedDirectKeys.get(matchBucketKey);
-            if (!matchedSet) {
-              matchedSet = new Set();
-              matchedDirectKeys.set(matchBucketKey, matchedSet);
+            let matchedMap = matchedDirectKeys.get(matchBucketKey);
+            if (!matchedMap) {
+              matchedMap = new Map();
+              matchedDirectKeys.set(matchBucketKey, matchedMap);
             }
-            const keyId = cleanEvent.sourceEventKey ?? `${ts}:${matchedSet.size}`;
-            const alreadyMatched = matchedSet.has(keyId);
-            if (alreadyMatched || matchedSet.size < directCount) {
-              if (!alreadyMatched) {
-                matchedSet.add(keyId);
+            const keyId = cleanEvent.sourceEventKey ?? `${ts}:${matchedMap.size}`;
+            const alreadyMatched = matchedMap.has(keyId);
+            let matchedSlot = null;
+            if (!alreadyMatched) {
+              const usedSlotKeys = new Set(matchedMap.values());
+              const incomingTsMs = Date.parse(ts);
+              const preSkewMs = role === "user" ? 2_000 : 15 * 60_000;
+              const postSkewMs = 15 * 60_000;
+              let bestDist = Infinity;
+              for (const slot of slots) {
+                if (usedSlotKeys.has(slot.keyId)) continue;
+                if (Number.isFinite(incomingTsMs) && Number.isFinite(slot.tsMs)) {
+                  if (incomingTsMs < slot.tsMs - preSkewMs || incomingTsMs > slot.tsMs + postSkewMs) {
+                    continue;
+                  }
+                  const dist = Math.abs(incomingTsMs - slot.tsMs);
+                  if (dist < bestDist) {
+                    bestDist = dist;
+                    matchedSlot = slot;
+                  }
+                } else if (!matchedSlot) {
+                  matchedSlot = slot;
+                }
+              }
+            }
+            if (alreadyMatched || matchedSlot) {
+              if (!alreadyMatched && matchedSlot) {
+                matchedMap.set(keyId, matchedSlot.keyId);
                 this._persistDedupMatches(chatId, contentFingerprints, matchedDirectKeys, directAllowances);
               }
               if (this.chatsNeedingMetaReconcile.has(chatId)) {

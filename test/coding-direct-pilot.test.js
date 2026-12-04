@@ -2956,11 +2956,14 @@ test("PR #429 round-18 regressions: shutdown cancellation resolving with interru
   const skewCodexHome = path.join(tmp, "codex-skew-18");
   const skewRolloutDir = path.join(skewCodexHome, "sessions", "2026", "12", "03");
   fs.mkdirSync(skewRolloutDir, { recursive: true });
+  const skewBaseMs = Date.now();
+  const skewStartIso = new Date(skewBaseMs).toISOString();
+  const skewReplyIso = new Date(skewBaseMs + 45_000).toISOString();
   fs.writeFileSync(
     path.join(skewRolloutDir, `rollout-2026-12-03T23-00-45-${skewTid}.jsonl`),
     [
-      JSON.stringify({ type: "session_meta", timestamp: "2026-12-03T23:00:00.000Z", payload: { id: skewTid, cwd: workDir } }),
-      JSON.stringify({ type: "response_item", timestamp: "2026-12-03T23:00:45.000Z", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Long streamed answer." }] } })
+      JSON.stringify({ type: "session_meta", timestamp: skewStartIso, payload: { id: skewTid, cwd: workDir } }),
+      JSON.stringify({ type: "response_item", timestamp: skewReplyIso, payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Long streamed answer." }] } })
     ].join("\n") + "\n",
     "utf8"
   );
@@ -4057,4 +4060,95 @@ test("PR #429 round-26 regressions: remote recovery polls preserve promptSubmitt
     store.readAllEvents(remChat.chatId).filter((e) => e.role === "user").map((e) => e.text),
     ["Verify remote backup"]
   );
+});
+
+test("PR #429 round-27 regression: direct reconciliation allowances do not consume earlier unimported native CLI prompts with identical text", async (t) => {
+  const { runImport } = await import("../src/coding/importers/index.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-direct-r27-"));
+  const workDir = path.join(tmp, "repo");
+  fs.mkdirSync(workDir, { recursive: true });
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "TurnBoundAllowance27", rootPath: workDir, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: workDir });
+  const tid = "019b0000-0000-7000-8000-000000000930";
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "CLI Continuation + OpenAGI Direct",
+    provider: "codex",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", externalRef: `direct:codex:${tid}`, mode: "direct_owned", nativeSessionId: tid },
+    provenance: [{ sourceKind: "codex", hostNodeId: "local", externalId: tid, role: "primary_writer" }]
+  });
+
+  // User submits "Run checks" through OpenAGI direct runner TODAY (day 2) BEFORE importing yesterday's native CLI "Run checks" (day 1)
+  const driver = new CodexDirectDriver({
+    transportFactory: async () => {
+      let onMsg = null;
+      return {
+        send: (msg) => {
+          if (msg.method === "initialize") {
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2 } }));
+          } else if (msg.method === "thread/resume" || msg.method === "thread/start") {
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { threadId: tid } }));
+          } else if (msg.method === "turn/start") {
+            queueMicrotask(() => {
+              onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { turnId: "t_27" } });
+              onMsg?.({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: tid, turnId: "t_27", text: "Day 2 checks passed." } });
+            });
+          }
+        },
+        onMessage: (fn) => { onMsg = fn; return () => { onMsg = null; }; },
+        onError: () => () => {},
+        onExit: () => () => {},
+        close: async () => {}
+      };
+    }
+  });
+  const mgr = new DirectRunnerManager({
+    store,
+    approvalStore: new CodingApprovalStore({ dir: path.join(tmp, "apr-27") }),
+    dataDir: path.join(tmp, "data"),
+    getAllowedNodes: () => new Set(["local"]),
+    codexDriver: driver
+  });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: new WriterLeaseManager({ dir: path.join(tmp, "leases-27") }),
+    runners: { direct: mgr.asWriteRunner() }
+  });
+  await router.sendTurn({ chatId: chat.chatId, requestId: "req_day2_27", text: "Run checks" });
+
+  // Native rollout contains BOTH yesterday's unimported CLI turn AND today's OpenAGI direct turn!
+  const day1Ts = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const day1ReplyTs = new Date(Date.now() - 24 * 60 * 60 * 1000 + 5_000).toISOString();
+  const day2Ts = new Date(Date.now() + 15_000).toISOString();
+  const codexHome = path.join(tmp, "codex-27");
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "04");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(rolloutDir, `rollout-2026-12-04T03-55-00-${tid}.jsonl`),
+    [
+      JSON.stringify({ type: "session_meta", timestamp: day1Ts, payload: { id: tid, cwd: workDir } }),
+      JSON.stringify({ type: "response_item", timestamp: day1Ts, payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Run checks" }] } }),
+      JSON.stringify({ type: "response_item", timestamp: day1ReplyTs, payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Day 1 checks passed." }] } }),
+      JSON.stringify({ type: "response_item", timestamp: day2Ts, payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Run checks" }] } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const imp = await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  // Day 1 user prompt + Day 1 assistant reply MUST append (2 events); Day 2 user prompt MUST dedupe against OpenAGI's Day 2 allowance!
+  assert.equal(imp.counts.eventsAppended, 2, "Day 1 native CLI turn must append cleanly while Day 2 native prompt reconciles against Day 2 direct allowance");
+  const users = store.readAllEvents(chat.chatId).filter((e) => e.role === "user");
+  assert.equal(users.length, 2, "must retain exactly 2 'Run checks' prompts (Day 1 native + Day 2 OpenAGI)");
+  assert.ok(users.some((u) => u.ts === day1Ts), "Day 1 native CLI prompt must NOT be dropped");
+  assert.ok(!users.some((u) => u.ts === day2Ts), "Day 2 duplicate native prompt must be reconciled/deduped");
 });

@@ -253,7 +253,7 @@ export class CodingWriteRouter {
       // native-reconciliation allowance yet; only confirmed submissions become
       // eligible so pre-submit failures (e.g., auth/init errors) cannot suppress
       // later identical native messages.
-      await this.store.appendEvent(chatId, {
+      const userAppended = await this.store.appendEvent(chatId, {
         type: "message",
         role: "user",
         text,
@@ -319,7 +319,8 @@ export class CodingWriteRouter {
             provider: userProviderNorm,
             role: "user",
             text,
-            sourceEventKey: userEventKey
+            sourceEventKey: userEventKey,
+            ts: userAppended?.event?.ts ?? new Date().toISOString()
           });
         }
       };
