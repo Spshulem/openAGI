@@ -452,14 +452,24 @@ function classifyRest(thread, { pr, infra, now, config, limits, readiness, resul
   // nothing.
   const prKnown = pr ? pr.state === "MERGED" : !thread.prRefs?.length && (!thread.branch || thread.prLookedUp === true);
   const idle = text && prKnown && thread.agentStatus !== "error" ? { promised: promisedWork(text) } : null;
-  if (!idle?.promised && !settled) {
+  if (!settled) {
     const wall = diagnoseAgentBlocker(thread, { pr, now, limits });
     if (wall?.kind === "owner-wall") {
       return result("needs-human", `agent blocked: ${wall.snagLabel}`, {
-        ask: { topic: wall.topic ?? "credentials", options: wall.options ?? ["retry", "later"], text: wall.summary, wall: true }
+        ask: {
+          topic: wall.topic ?? "credentials",
+          options: wall.options ?? ["retry", "later"],
+          text: wall.summary,
+          wall: true,
+          ownerBlocker: true,
+          ...(wall.subkind ? { blockerKind: wall.subkind } : {})
+        }
       });
     }
-    if (wall?.kind === "agent-snag") {
+    if (wall?.kind === "dependency-blocker") {
+      return result("stopped", `blocked on ${wall.snagLabel}`, { snag: wall });
+    }
+    if (!idle?.promised && wall?.kind === "agent-snag") {
       return result("stopped", `stopped on ${wall.snagLabel}`, { snag: wall });
     }
   }
