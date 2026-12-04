@@ -20,8 +20,25 @@ const CLOSEOUT_HYDRATE_LIMIT = 8;
 const MAX_CLOSEOUT_BATCH = 10;
 const MAX_ARCHIVE_BATCH = 20;
 
-const CLOSEOUT_REMAINING_RE = /\b(?:not\s+(?:yet\s+)?(?:merged|uploaded|complete|completed|done|ready|finished|verified|pushed)|still\s+(?:pending|running|open|failing|waiting|working|in\s+progress|needed|left|remaining|unmerged|unpushed)|unpushed\s+commits?|uncommitted\s+changes?|remaining\s+(?:work|tasks?|items?|follow-?ups?|issues?|blockers?)|left\s+to\s+do|blockers?\s+remain|do\s+not\s+archive|don['’]t\s+archive|cannot\s+(?:be\s+)?archived?|should\s+not\s+(?:be\s+)?archived?|hold\s+off\s+on\s+archiving)\b/i;
+const CLOSEOUT_HARD_REMAINING_RE = /\b(?:not\s+(?:yet\s+)?(?:merged|uploaded|complete|completed|done|ready|finished|verified|pushed)|still\s+(?:pending|running|open|failing|waiting|working|in\s+progress|needed|left|remaining|unmerged|unpushed)|do\s+not\s+archive|don['’]t\s+archive|cannot\s+(?:be\s+)?archived?|should\s+not\s+(?:be\s+)?archived?|hold\s+off\s+on\s+archiving)\b/i;
+const CLOSEOUT_NOUN_REMAINING_RE = /\b(?:unpushed\s+(?:local\s+)?commits?|uncommitted\s+(?:local\s+)?changes?|remaining\s+(?:work|tasks?|items?|follow-?ups?|issues?|blockers?)|left\s+to\s+do|blockers?\s+remain)\b/i;
+const CLOSEOUT_CLAUSE_NEGATOR_RE = /\b(?:no|zero|0|without|nothing(?:\s+else)?|none|neither|nor|free\s+of)\b/i;
 const CLOSEOUT_POSITIVE_RE = /\b(?:ready\s+to\s+(?:be\s+)?archived?|good\s+to\s+(?:be\s+)?archived?|safe\s+to\s+archive|can\s+(?:be\s+)?archived?|nothing\s+(?:else\s+)?(?:remaining|left(?:\s+to\s+do)?)|all\s+(?:checks?|items?|tasks?|work)\s+(?:are\s+)?(?:complete|completed|done|verified|merged))\b/i;
+
+function hasUnnegatedRemainingWork(text) {
+  const clean = String(text ?? "");
+  if (!clean) return false;
+  if (CLOSEOUT_HARD_REMAINING_RE.test(clean)) return true;
+  const clauses = clean.split(/[.!?\n;,]+/);
+  for (const clause of clauses) {
+    const match = CLOSEOUT_NOUN_REMAINING_RE.exec(clause);
+    if (!match) continue;
+    const prefix = clause.slice(0, match.index);
+    if (CLOSEOUT_CLAUSE_NEGATOR_RE.test(prefix)) continue;
+    return true;
+  }
+  return false;
+}
 
 function toMs(value, fallback = 0) {
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -164,10 +181,14 @@ function latestUserMessageAfter(thread, sinceMs, extraMessages = null) {
   };
   note(thread?.lastUserAt, thread?.lastUserText);
   for (const msg of Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : []) {
-    if (msg?.role === "user") note(msg.at ?? msg.timestamp ?? msg.createdAt, msg.text ?? msg.content);
+    if (["user", "supervisor"].includes(String(msg?.role ?? "").toLowerCase())) {
+      note(msg.at ?? msg.timestamp ?? msg.createdAt, msg.text ?? msg.content);
+    }
   }
   for (const msg of Array.isArray(extraMessages) ? extraMessages : []) {
-    if (msg?.role === "user") note(msg.at ?? msg.timestamp ?? msg.createdAt, msg.text ?? msg.content);
+    if (["user", "supervisor"].includes(String(msg?.role ?? "").toLowerCase())) {
+      note(msg.at ?? msg.timestamp ?? msg.createdAt, msg.text ?? msg.content);
+    }
   }
   return newestMs;
 }
@@ -224,9 +245,9 @@ export function classifyCloseoutReply(rawText) {
     if (verdict === "NOT_READY") {
       return { status: "has_remaining_work", explicit: true, reason: "Agent reported CLOSEOUT_STATUS: NOT_READY." };
     }
-    // Fail closed if the agent contradicts its own READY_TO_ARCHIVE marker with remaining-work caveats.
+    // Fail closed if the agent contradicts its own READY_TO_ARCHIVE marker with unnegated remaining-work caveats.
     const bodyWithoutMarker = cleaned.replace(/CLOSEOUT_STATUS\s*:\s*READY_TO_ARCHIVE\b/gi, "");
-    if (CLOSEOUT_REMAINING_RE.test(bodyWithoutMarker)) {
+    if (hasUnnegatedRemainingWork(bodyWithoutMarker)) {
       return {
         status: "has_remaining_work",
         explicit: true,
@@ -236,7 +257,7 @@ export function classifyCloseoutReply(rawText) {
     return { status: "ready_to_archive", explicit: true, reason: "Agent explicitly confirmed CLOSEOUT_STATUS: READY_TO_ARCHIVE." };
   }
 
-  if (CLOSEOUT_REMAINING_RE.test(cleaned)) {
+  if (hasUnnegatedRemainingWork(cleaned)) {
     return { status: "has_remaining_work", explicit: false, reason: "Agent indicated remaining or unverified work." };
   }
   if (CLOSEOUT_POSITIVE_RE.test(cleaned)) {
@@ -388,23 +409,35 @@ export async function listCleanupCandidates(
   const byKey = collectKnownThreads(supervisor);
   const prsByRef = prMapFromSupervisor(supervisor);
 
-  // Hydrate fresh transcripts for a bounded subset of awaiting_reply chats so
-  // fresh close-out replies are detected immediately between background ticks.
+  // Hydrate fresh transcripts for a bounded subset of awaiting_reply /
+  // ready_to_archive chats so fresh close-out replies AND post-verification
+  // activity are detected immediately between background ticks.
   const hydratedMessagesByKey = new Map();
   if (refreshAwaiting && typeof supervisor?.readChatTranscript === "function") {
-    const awaitingKeys = [];
+    const hydrateKeys = [];
     for (const [key, thread] of byKey.entries()) {
       if (!parsePaseoThreadKey(key) || thread.archived || isProtectedSelfThread(thread, supervisor)) continue;
       const rec = supervisor?.store?.closeoutStatus?.(key);
-      if (rec?.status === "awaiting_reply") awaitingKeys.push(key);
-      if (awaitingKeys.length >= CLOSEOUT_HYDRATE_LIMIT) break;
+      if (rec?.status === "awaiting_reply" || rec?.status === "ready_to_archive") hydrateKeys.push(key);
+      if (hydrateKeys.length >= CLOSEOUT_HYDRATE_LIMIT) break;
     }
     await Promise.all(
-      awaitingKeys.map(async (key) => {
+      hydrateKeys.map(async (key) => {
         try {
           const transcript = await supervisor.readChatTranscript({ key, limit: 8 });
           if (Array.isArray(transcript?.messages)) {
             hydratedMessagesByKey.set(key, transcript.messages);
+          }
+          const updatedThread = supervisor?.lastThreads?.get?.(key) ?? supervisor?.knownThreads?.get?.(key) ?? null;
+          const liveStatus = transcript?.agentStatus ?? transcript?.status ?? transcript?.state ?? null;
+          if (updatedThread || liveStatus) {
+            byKey.set(key, {
+              ...(byKey.get(key) ?? { key }),
+              ...(updatedThread ?? {}),
+              ...(typeof liveStatus === "string" && liveStatus.trim() ? { agentStatus: liveStatus.trim().toLowerCase() } : {}),
+              ...(transcript?.archived === true ? { archived: true } : {}),
+              ...(transcript?.pendingPermission || transcript?.pendingCard ? { meta: { ...(byKey.get(key)?.meta ?? {}), ...(updatedThread?.meta ?? {}), pendingPermission: transcript.pendingPermission ?? null, pendingCard: transcript.pendingCard ?? null } } : {})
+            });
           }
         } catch { /* best-effort live check */ }
       })
@@ -735,13 +768,55 @@ export async function archiveSessions(
       continue;
     }
 
-    const status = normalizedAgentStatus(thread);
-    if (status === "running" && !force) {
-      results.push({ key, ok: false, status: "blocked_running", detail: "Session is actively running a turn. Wait for it to finish or pass force=true." });
+    // Refresh live session state & recent messages BEFORE applying running and
+    // close-out guards (including already-verified sessions), so a session that
+    // started a new turn or received new user/supervisor work after verification
+    // is never archived from a stale cached snapshot.
+    let effectiveThread = thread;
+    let extraMessages = null;
+    if (!force && typeof supervisor?.readChatTranscript === "function") {
+      try {
+        const transcript = await supervisor.readChatTranscript({ key, limit: 8 });
+        const refreshedKnown = supervisor?.lastThreads?.get?.(key) ?? supervisor?.knownThreads?.get?.(key) ?? null;
+        if (transcript && typeof transcript === "object") {
+          if (Array.isArray(transcript.messages)) extraMessages = transcript.messages;
+          const liveStatus = transcript.agentStatus ?? transcript.status ?? transcript.state ?? null;
+          const newestMsgMs = (extraMessages ?? []).reduce((max, m) => Math.max(max, toMs(m?.at ?? m?.timestamp ?? m?.createdAt, 0)), 0);
+          effectiveThread = {
+            ...(thread ?? { key }),
+            ...(refreshedKnown ?? {}),
+            ...(typeof liveStatus === "string" && liveStatus.trim() ? { agentStatus: liveStatus.trim().toLowerCase() } : {}),
+            ...(transcript.archived === true ? { archived: true } : {}),
+            ...(transcript.pendingPermission || transcript.pendingCard
+              ? { meta: { ...(thread?.meta ?? {}), ...(refreshedKnown?.meta ?? {}), pendingPermission: transcript.pendingPermission ?? null, pendingCard: transcript.pendingCard ?? null } }
+              : {}),
+            ...(newestMsgMs > toMs(thread?.lastActivityAt, 0) ? { lastActivityAt: new Date(newestMsgMs).toISOString() } : {})
+          };
+        } else if (refreshedKnown) {
+          effectiveThread = { ...(thread ?? { key }), ...refreshedKnown };
+        }
+      } catch { /* fall back to cached thread state when live read is unavailable */ }
+    }
+
+    if (effectiveThread && (effectiveThread.archived || effectiveThread.state === "archived")) {
+      results.push({ key, ok: true, status: "already_archived", detail: "Session is already archived." });
       continue;
     }
 
-    const prStates = threadPrStates(thread, prsByRef);
+    const status = normalizedAgentStatus(effectiveThread);
+    if ((status === "running" || status === "waiting") && !force) {
+      results.push({
+        key,
+        ok: false,
+        status: status === "waiting" ? "blocked_waiting" : "blocked_running",
+        detail: status === "waiting"
+          ? "Session is waiting on an open permission/decision prompt. Resolve it first or pass force=true."
+          : "Session is actively running a turn. Wait for it to finish or pass force=true."
+      });
+      continue;
+    }
+
+    const prStates = threadPrStates(effectiveThread, prsByRef);
     const openPrs = prStates.filter((p) => p.state === "OPEN");
     if (openPrs.length > 0 && !force) {
       results.push({
@@ -755,15 +830,7 @@ export async function archiveSessions(
     }
 
     if (requireCloseout !== false && !force) {
-      let extraMessages = null;
-      const existingRec = supervisor?.store?.closeoutStatus?.(key);
-      if (existingRec?.status === "awaiting_reply" && typeof supervisor?.readChatTranscript === "function") {
-        try {
-          const transcript = await supervisor.readChatTranscript({ key, limit: 8 });
-          if (Array.isArray(transcript?.messages)) extraMessages = transcript.messages;
-        } catch { /* fall back to cached thread */ }
-      }
-      const closeout = evaluateCloseoutForThread(thread ?? { key }, supervisor?.store, {
+      const closeout = evaluateCloseoutForThread(effectiveThread ?? { key }, supervisor?.store, {
         livePrStates: prStates,
         requiredChecklist: closeoutChecklist,
         extraMessages,

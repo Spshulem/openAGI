@@ -28,6 +28,7 @@ export const DEFAULT_CLOSEOUT_CHECKS = Object.freeze([
 ]);
 const CLOSEOUT_CHECK_MAX_ITEMS = 10;
 const CLOSEOUT_CHECK_MAX_CHARS = 240;
+export const CLOSEOUT_COMBINED_MAX_ITEMS = DEFAULT_CLOSEOUT_CHECKS.length + CLOSEOUT_CHECK_MAX_ITEMS * 2;
 
 function normalizeCloseoutCheckList(raw) {
   if (!Array.isArray(raw)) return [];
@@ -75,7 +76,7 @@ export function resolveCloseoutChecklist(rawPrefs = null, extraChecks = []) {
     if (seen.has(key)) continue;
     seen.add(key);
     combined.push(item);
-    if (combined.length >= CLOSEOUT_CHECK_MAX_ITEMS + DEFAULT_CLOSEOUT_CHECKS.length) break;
+    if (combined.length >= CLOSEOUT_COMBINED_MAX_ITEMS) break;
   }
   return combined;
 }

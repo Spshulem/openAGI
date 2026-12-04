@@ -764,3 +764,97 @@ test("authority, red-line guards, target binding, HTTP routes, remote capability
   skills.reload();
   assert.match(skills.skills.get("session-cleanup").body, /team MCP upload/i);
 });
+
+test("Codex #449 fixes: negated checklist confirmations pass, full 10-custom + extraChecks persist, and archive refreshes verified sessions live", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Negated confirmations of the default checklist ("No unpushed commits or uncommitted changes. No remaining work.")
+  //    must classify as ready_to_archive, while unnegated caveats still fail closed.
+  assert.equal(
+    classifyCloseoutReply("All changes merged. No unpushed commits or uncommitted changes. No remaining work. Nothing left to do.\nCLOSEOUT_STATUS: READY_TO_ARCHIVE").status,
+    "ready_to_archive"
+  );
+  assert.equal(
+    classifyCloseoutReply("All changes merged with 0 remaining tasks and without any unpushed local commits.\nCLOSEOUT_STATUS: READY_TO_ARCHIVE").status,
+    "ready_to_archive"
+  );
+  assert.equal(
+    classifyCloseoutReply("No, there are unpushed commits remaining.\nCLOSEOUT_STATUS: READY_TO_ARCHIVE").status,
+    "has_remaining_work"
+  );
+  assert.equal(
+    classifyCloseoutReply("PR merged, but uncommitted changes remain locally.\nCLOSEOUT_STATUS: READY_TO_ARCHIVE").status,
+    "has_remaining_work"
+  );
+
+  // 2. When 10 saved custom checks are configured (14 base items with defaults), one-off extraChecks
+  //    are preserved end-to-end through resolveCloseoutChecklist and FleetStore persistence!
+  const tenCustom = Array.from({ length: 10 }, (_, i) => `Custom workspace requirement ${i + 1}`);
+  const prefs = normalizePreferences({ sessionCleanup: { closeoutChecks: tenCustom } });
+  const extraChecks = ["One-off release upload check", "One-off changelog confirmation"];
+  const combined = resolveCloseoutChecklist(prefs, extraChecks);
+  assert.equal(combined.length, DEFAULT_CLOSEOUT_CHECKS.length + 10 + 2);
+  assert.ok(combined.includes("One-off release upload check"));
+  assert.ok(combined.includes("One-off changelog confirmation"));
+
+  const store = new FleetStore({ dir });
+  store.recordCloseoutRequest("paseo:srv_1.full_list", { checklist: combined, extraChecks });
+  const reloaded = new FleetStore({ dir });
+  assert.equal(reloaded.closeoutStatus("paseo:srv_1.full_list")?.checklist?.length, combined.length);
+  assert.ok(reloaded.closeoutStatus("paseo:srv_1.full_list")?.checklist?.includes("One-off release upload check"));
+
+  // 3. archiveSessions refreshes ALREADY-VERIFIED sessions live before checking running status & close-out validity!
+  const nowMs = Date.parse("2026-12-04T12:00:00Z");
+  const verifiedKey = "paseo:srv_1.verified_stale";
+  const sup = makeMockSupervisor(dir, {
+    threads: [{
+      key: verifiedKey,
+      kind: "paseo",
+      id: "verified_stale",
+      workspace: "openAGI",
+      title: "Verified chat that later received new work",
+      agentStatus: "idle",
+      state: "done",
+      lastActivityAt: new Date(nowMs - 10 * 60_000).toISOString(),
+      meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI" }
+    }]
+  });
+  const baseChecklist = resolveCloseoutChecklist(sup.store.preferences());
+  sup.store.recordCloseoutRequest(verifiedKey, { checklist: baseChecklist, at: nowMs - 120_000 });
+  sup.store.recordCloseoutVerdict(verifiedKey, {
+    status: "ready_to_archive",
+    repliedAt: nowMs - 90_000,
+    replySnippet: "CLOSEOUT_STATUS: READY_TO_ARCHIVE",
+    at: nowMs - 85_000
+  });
+
+  // Case A: live readChatTranscript shows the session is now actively running a new turn!
+  sup.readChatTranscript = async () => ({
+    key: verifiedKey,
+    status: "running",
+    messages: [
+      { role: "supervisor", text: "[OpenAGI supervisor] Owner says: Also patch the retry backoff", at: new Date(nowMs - 20_000).toISOString() }
+    ]
+  });
+  const blockedRunning = await sup.archiveSessions({ keys: [verifiedKey], confirmed: true });
+  assert.equal(blockedRunning.ok, false);
+  assert.equal(blockedRunning.results[0].status, "blocked_running");
+  assert.equal(sup.archivedKeys.has(verifiedKey), false);
+
+  // Case B: live readChatTranscript shows the session finished a NEW user/supervisor turn (now idle again),
+  //         which MUST invalidate the stale prior READY verdict!
+  sup.readChatTranscript = async () => ({
+    key: verifiedKey,
+    status: "idle",
+    messages: [
+      { role: "supervisor", text: "[OpenAGI supervisor] Owner says: Also patch the retry backoff", at: new Date(nowMs - 20_000).toISOString() },
+      { role: "assistant", text: "Patched retry backoff and pushed.", at: new Date(nowMs - 5_000).toISOString() }
+    ]
+  });
+  const blockedNewWork = await sup.archiveSessions({ keys: [verifiedKey], confirmed: true });
+  assert.equal(blockedNewWork.ok, false);
+  assert.equal(blockedNewWork.results[0].status, "blocked_needs_closeout");
+  assert.equal(blockedNewWork.results[0].staleReason, "new_activity_after_closeout");
+  assert.equal(sup.archivedKeys.has(verifiedKey), false);
+});

@@ -13,7 +13,7 @@ import { REMEDIES, suggestionPlan } from "./remedies.js";
 import { DEFAULTS, DELIVERED_NOTHING_RE, MODES, UNCERTAIN_DELIVERY_RE, UNDELIVERED_RETRY_MS, clampTail, clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
 import { feedbackPatch, fixRevision, normalizeFeedback, normalizeFixRequest } from "./feedback.js";
 import { ACTION_LOG_MAX, DAY_MS, foldActions } from "./diagnose.js";
-import { defaultPreferences, normalizePreferences } from "./preferences.js";
+import { CLOSEOUT_COMBINED_MAX_ITEMS, defaultPreferences, normalizePreferences } from "./preferences.js";
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry, prune as pruneTerminalPrs } from "./terminal-prs.js";
 
 // A question lives this long from when it was first put to the owner, asked
@@ -159,7 +159,7 @@ function normalizeCloseoutChecks(raw) {
     const status = CLOSEOUT_STATUSES.has(val.status) ? val.status : "awaiting_reply";
     out[key] = {
       requestedAt: Number.isFinite(Date.parse(val.requestedAt)) ? val.requestedAt : iso(Date.now()),
-      checklist: Array.isArray(val.checklist) ? val.checklist.filter((s) => typeof s === "string" && s.trim()).slice(0, 14).map((s) => clampText(redactSecrets(s), 240)) : [],
+      checklist: Array.isArray(val.checklist) ? val.checklist.filter((s) => typeof s === "string" && s.trim()).slice(0, CLOSEOUT_COMBINED_MAX_ITEMS).map((s) => clampText(redactSecrets(s), 240)) : [],
       extraChecks: Array.isArray(val.extraChecks) ? val.extraChecks.filter((s) => typeof s === "string" && s.trim()).slice(0, 10).map((s) => clampText(redactSecrets(s), 240)) : [],
       status,
       repliedAt: typeof val.repliedAt === "string" && Number.isFinite(Date.parse(val.repliedAt)) ? val.repliedAt : null,
@@ -1957,7 +1957,7 @@ export class FleetStore {
     this.state.closeoutChecks ??= {};
     const cleanChecklist = (Array.isArray(checklist) ? checklist : [])
       .filter((s) => typeof s === "string" && s.trim())
-      .slice(0, 14)
+      .slice(0, CLOSEOUT_COMBINED_MAX_ITEMS)
       .map((s) => clampText(redactSecrets(s.trim()), 240));
     const cleanExtra = (Array.isArray(extraChecks) ? extraChecks : [])
       .filter((s) => typeof s === "string" && s.trim())
