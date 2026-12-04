@@ -882,3 +882,59 @@ test("PR #459 Round 3 regressions: owner restrictions, blocked-milestone reconci
   subMiner.mine({ homeDir: subHome, minSessions: 2 });
   assert.equal(subMiner.listHabits().length, 0);
 });
+
+test("PR #459 Round 4 regressions: local-only structured continuation, ready-but-unsubmitted App Store gate, config.historyMiner preservation, and stage-scoped red-line check", () => {
+  // 1. Local-only owner scope never emits an implement_and_verify prompt asking to push/open a PR.
+  const localOnlyThread = {
+    key: "paseo:local:local-only-qa",
+    title: "Fix QA bug locally only",
+    agentStatus: "idle",
+    lastUserText: "Fix the QA bug locally only. Do not push or open a PR.",
+    lastAgentFull: "I fixed the bug."
+  };
+  const localContract = deriveGoalContract(localOnlyThread);
+  assert.equal(localContract.localOnly, true);
+  const localVerdict = evaluateGoalCompletion(localContract, localOnlyThread);
+  assert.equal(localVerdict.verdict, "continue_goal");
+  assert.equal(localVerdict.nextStage, "verify_local");
+  assert.doesNotMatch(localVerdict.continuationMessage, /open\/update the PR/i);
+  assert.match(localVerdict.continuationMessage, /local-only scope/i);
+
+  // 2. Ready screenshots + ready build + "Not yet submitted" reaches the owner store_submit gate (not build_and_upload).
+  const readyStoreThread = {
+    key: "paseo:local:ready-unsubmitted",
+    title: "Submit BB Recorder to App Store review",
+    agentStatus: "idle",
+    lastUserText: "Update App Store screenshots, upload the build, and submit for App Store review.",
+    lastAgentFull: "Screenshots are ready and build is ready for review. Not yet submitted."
+  };
+  const readyStoreContract = deriveGoalContract(readyStoreThread);
+  const readyStoreVerdict = evaluateGoalCompletion(readyStoreContract, readyStoreThread);
+  assert.equal(readyStoreVerdict.verdict, "awaiting_owner_gate");
+  assert.equal(readyStoreVerdict.ownerGate, "store_submit");
+
+  // 3. resolveFleetConfig() preserves historyMiner.enabled === false and custom intervalMs.
+  const supDir = tmpDir("round4-sup-");
+  const sup = new FleetSupervisor({
+    dataDir: supDir,
+    config: { mode: "observe", historyMiner: { enabled: false, intervalMs: 120_000 } },
+    skip: { github: true, bb3: true, storage: true }
+  });
+  assert.equal(sup.config.historyMiner.enabled, false);
+  assert.equal(sup.config.historyMiner.intervalMs, 120_000);
+  assert.equal(sup.maybeMinePrecedentHistory(Date.now()), null);
+  sup.stop();
+
+  // 4. Hard Red-Line check evaluates the proposed stage (qa), NOT the overall title ("Deploy to prod and QA").
+  const prodQaThread = {
+    key: "paseo:local:prod-deploy-qa",
+    title: "Deploy to prod and QA the new build",
+    agentStatus: "idle",
+    lastUserText: "Deploy to prod and QA the new build end-to-end.",
+    lastAgentFull: "Deployed to production cleanly. New build is live."
+  };
+  const prodQaContract = deriveGoalContract(prodQaThread);
+  const prodQaVerdict = evaluateGoalCompletion(prodQaContract, prodQaThread);
+  assert.equal(prodQaVerdict.verdict, "continue_goal");
+  assert.equal(prodQaVerdict.nextStage, "qa");
+});

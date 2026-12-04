@@ -26,6 +26,8 @@ const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|
 
 const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it|to\s+staging|to\s+prod|and\s+qa|and\s+verify)|ship\s+and\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
 const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|(?:do\s+not|don['’]?t|never)\s+(?:merge|deploy|ship)|without\s+(?:merging|deploying)|hold\s+(?:deploy(?:ment)?|off\s+on\s+deploy(?:ing|ment)?)|wait\s+(?:to|before)\s+deploy(?:ing)?|deploy\s+only\s+after\s+(?:i|owner)\s+approve)\b/i;
+const LOCAL_ONLY_OWNER_SCOPE_RE = /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:push(?:ing)?|pr\b|pull\s+request|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr)|no\s+(?:pr\b|pull\s+request|push))\b/i;
+const OWNER_STOP_CONTINUATION_RE = /\b(?:(?:do\s+not|don['’]?t|never|stop)\s+(?:continue|keep\s+going|auto[- ]?continue|proceed(?:ing)?|working\s+on\s+this)|stop\s+(?:after\s+this|here)|only\s+do\s+this\s+step|one\s+step\s+at\s+a\s+time|hold\s+off|wait\s+for\s+me)\b/i;
 
 const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|lookup|probe|unblock|rebase|sync)|check\s+succeeded|i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|unblocked\s+(?:it|the\s+check))\b/i;
 const DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|redeployed\b|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod))\b/i;
@@ -37,7 +39,8 @@ const GLOBAL_ROLLOUT_NEGATED_PREFIX_RE = /\b(?:not(?:\s+yet)?|hasn['’]?t|haven
 const PUBLIC_STORE_INTENT_RE = /\b(?:app\s+store|play\s+store|slack\s+(?:marketplace|app\s+directory|submission)|resubmit\s+(?:your\s+)?app|submit\s+(?:for|to)\s+(?:app\s+store\s+|play\s+store\s+|slack\s+)?review|waiting\s+for\s+review)\b/i;
 const PUBLIC_STORE_SUBMITTED_RE = /\b(?:waiting\s+for\s+review|submitted\s+(?:for|to)\s+(?:app\s+store|play\s+store|slack)\s*review|submitted\s+for\s+review|resubmitted\s+(?:to|for)\s+(?:slack|app\s+store|play\s+store))\b/i;
 const TESTFLIGHT_UPLOAD_VALID_RE = /\buploaded\s+to\s+testflight\b[^.!?\n]{0,80}\b(?:valid|ready|distributed|internal)\b/i;
-const SUBMISSION_INCOMPLETE_RE = /\b(?:jobs?\s+were\s+skipped|no\s+(?:retry\s+)?upload\s+occurred|still\s+shows?\s+[“"'`]?resubmit\s+your\s+app|not\s+(?:yet\s+)?submitted|screenshots?\s+(?:are\s+)?(?:missing|not\s+(?:yet\s+)?(?:captured|updated|uploaded))|archive\s+(?:was\s+)?skipped|upload\s+(?:was\s+)?skipped|has\s+not\s+been\s+(?:submitted|uploaded|resubmitted)|remains?\s+unsubmitted)\b/i;
+const SUBMISSION_PREP_INCOMPLETE_RE = /\b(?:jobs?\s+were\s+skipped|no\s+(?:retry\s+)?upload\s+occurred|screenshots?\s+(?:are\s+)?(?:missing|not\s+(?:yet\s+)?(?:captured|updated|uploaded))|archive\s+(?:was\s+)?skipped|upload\s+(?:was\s+)?skipped|has\s+not\s+been\s+uploaded)\b/i;
+const SUBMISSION_UNSUBMITTED_RE = /\b(?:still\s+shows?\s+[“"'`]?resubmit\s+your\s+app|not\s+(?:yet\s+)?submitted|has\s+not\s+been\s+(?:submitted|resubmitted)|remains?\s+unsubmitted)\b/i;
 const SUBMISSION_READY_TO_SUBMIT_RE = /\b(?:screenshots?\s+(?:are\s+)?(?:ready|uploaded|updated)\s+and\s+(?:build|package)\s+(?:is\s+)?ready|build\s+(?:is\s+)?(?:ready|uploaded|valid)\s+for\s+(?:store\s+)?(?:submission|review)|ready\s+to\s+(?:submit|resubmit)\s+(?:for|to)\s+(?:app\s+store|play\s+store|slack)?\s*review|(?:app\s+store|play\s+store|slack|store)\s+(?:re)?submission\s+(?:still\s+)?(?:requires?|needs?|awaits?)\s+(?:your|owner)\s+(?:approval|sign-?off|review|go[- ]?ahead))\b/i;
 const PR_MERGED_TEXT_RE = /\b(?:squash[- ]?merged|merged\s+(?:into\s+main|cleanly|pr\s*#?\d+)|pr\s*#?\d+\s+(?:is\s+)?merged)\b/i;
 const CI_VERIFIED_RE = /\b(?:ci\s+(?:is\s+)?green|all\s+(?:\d+\s+)?(?:tests?|checks?|suites?)\s+pass(?:ed|ing)?|pr\s*#?\d+\s+(?:opened|updated|ready))\b/i;
@@ -230,7 +233,13 @@ export function deriveGoalContract(
   const latestOwnerText = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
     ? String(thread?.lastUserText ?? "")
     : "";
-  const deployRevoked = NO_DEPLOY_APPROVED_RE.test(latestOwnerText)
+  const ownerScopeText = [combinedIntent, latestOwnerText].filter(Boolean).join("\n");
+  const localOnly = LOCAL_ONLY_OWNER_SCOPE_RE.test(ownerScopeText);
+  const ownerStoppedContinuation = OWNER_STOP_CONTINUATION_RE.test(latestOwnerText)
+    || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.goal ?? "")
+    || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.doneCriteria ?? "");
+  const deployRevoked = localOnly
+    || NO_DEPLOY_APPROVED_RE.test(latestOwnerText)
     || NO_DEPLOY_APPROVED_RE.test(activeGoal?.goal ?? "")
     || NO_DEPLOY_APPROVED_RE.test(activeGoal?.doneCriteria ?? "");
   const deployAuthorized = deployRevoked
@@ -275,7 +284,7 @@ export function deriveGoalContract(
   }
   const milestones = [...milestoneMap.values()].slice(0, 12);
 
-  const autoContinue = existingContract?.autoContinue === false
+  const autoContinue = existingContract?.autoContinue === false || ownerStoppedContinuation
     ? false
     : !(thread?.watchOnly || thread?.meta?.watchOnly || activeGoal?.state === "paused");
 
@@ -305,6 +314,7 @@ export function deriveGoalContract(
     featureFlagRollout,
     requiresPublicStoreReview,
     testflightOnly,
+    localOnly,
     deployAuthorized,
     deployedConfirmed,
     autoContinue,
@@ -321,6 +331,7 @@ function buildGoalContinuationMessage(contract, { nextStage, openMilestones = []
   const safeGoal = cleanLine(contract?.goal || contract?.title || "the requested goal", 200);
   const stageInstructions = {
     implement_and_verify: "You reported a partial code fix, but required verification / CI / PR readiness is not finished yet. Run the relevant tests, open/update the PR, and verify checks pass cleanly.",
+    verify_local: "You reported a local fix. Respect the owner's local-only scope (do not push, open a PR, or deploy) and run the relevant local tests/verification to confirm the fix cleanly.",
     deploy: "The merged change still needs to be deployed per the authorized goal. Complete the deployment step and confirm the new build/version is live before stopping.",
     qa: "Deployment is live, but QA verification has not been completed yet. Run end-to-end QA against the deployed build and report exact pass/fail evidence.",
     fix_qa_bugs: "QA uncovered bugs or failures. Diagnose and fix those bugs, re-verify, and re-run QA until everything passes cleanly.",
@@ -397,12 +408,25 @@ export function evaluateGoalCompletion(
     };
   }
 
+  const latestOwnerMsg = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
+    ? String(thread?.lastUserText ?? "")
+    : "";
+  if (OWNER_STOP_CONTINUATION_RE.test(latestOwnerMsg)) {
+    return { verdict: "waiting", reason: "owner restricted automatic continuation" };
+  }
+  const localOnlyScope = Boolean(
+    contract.localOnly
+    || LOCAL_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}\n${latestOwnerMsg}`)
+  );
+
   // 2. Workflow-stage verification for `store_submission` pipelines
   //    (Screenshots/Assets -> Build & Upload -> Owner Submit Gate -> Waiting for Review).
   if (contract.workflowKind === "store_submission") {
     const publicStoreSubmitted = hasAffirmativeSentenceMatch(latestText, PUBLIC_STORE_SUBMITTED_RE);
     const testflightValid = hasAffirmativeSentenceMatch(latestText, TESTFLIGHT_UPLOAD_VALID_RE);
-    const incompleteSubmission = SUBMISSION_INCOMPLETE_RE.test(latestText);
+    const prepIncomplete = SUBMISSION_PREP_INCOMPLETE_RE.test(latestText);
+    const unsubmitted = SUBMISSION_UNSUBMITTED_RE.test(latestText);
+    const incompleteSubmission = prepIncomplete || unsubmitted;
     const readyToSubmit = SUBMISSION_READY_TO_SUBMIT_RE.test(latestText);
     const wantsPublicReview = Boolean(
       contract.requiresPublicStoreReview
@@ -427,7 +451,7 @@ export function evaluateGoalCompletion(
       };
     }
 
-    if (incompleteSubmission) {
+    if (prepIncomplete) {
       const nextStage = /\b(?:screenshot|recording|demo\s+video|listing|metadata)\b/i.test(latestText)
         ? "prepare_assets_and_screenshots"
         : "build_and_upload";
@@ -452,6 +476,21 @@ export function evaluateGoalCompletion(
         reason: "submission package ready; awaiting owner sign-off to submit for public review",
         ownerBlocker: true
       };
+    }
+
+    if (unsubmitted) {
+      const nextStage = /\b(?:screenshot|recording|demo\s+video|listing|metadata)\b/i.test(latestText)
+        ? "prepare_assets_and_screenshots"
+        : "build_and_upload";
+      return makeContinuationOrEscalate(contract, {
+        currentStage: nextStage,
+        nextStage,
+        openMilestones,
+        maxContinuations,
+        reason: nextStage === "prepare_assets_and_screenshots"
+          ? "submission screenshots/assets are still missing or unsubmitted"
+          : "submission is still unsubmitted and preparation is not verified ready"
+      });
     }
   }
 
@@ -562,14 +601,17 @@ export function evaluateGoalCompletion(
       };
     }
 
-    // 2f. Reported a local fix without CI/PR verification yet -> keep going!
+    // 2f. Reported a local fix without verification yet -> keep going (honoring local-only owner scope)!
     if (SUBSTEP_FINISH_RE.test(latestText) && !CI_VERIFIED_RE.test(latestText)) {
+      const nextStage = localOnlyScope ? "verify_local" : "implement_and_verify";
       return makeContinuationOrEscalate(contract, {
-        currentStage: "implement_and_verify",
-        nextStage: "implement_and_verify",
+        currentStage: nextStage,
+        nextStage,
         openMilestones,
         maxContinuations,
-        reason: "reported a local fix without completing CI/PR verification"
+        reason: localOnlyScope
+          ? "reported a local fix without completing local test verification"
+          : "reported a local fix without completing CI/PR verification"
       });
     }
   }
@@ -609,16 +651,18 @@ export function evaluateGoalCompletion(
 }
 
 function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMilestones, maxContinuations, reason }) {
-  // Never emit a continuation that crosses a Hard Red Line (only explicitly owner-authorized deploy stage may proceed to deploy).
+  // Evaluate Hard Red Line against the proposed stage/action (NOT the overall goal
+  // title, which may legitimately name a later owner-gated step like "Deploy to prod
+  // and QA" or "Merge PR and verify" while the proposed step itself is safe QA/testing).
   const continuationMessage = buildGoalContinuationMessage(contract, { nextStage, openMilestones, reason });
-  const redLine = checkHardRedLine({ title: contract.title, body: `${nextStage} ${reason}` });
+  const redLine = checkHardRedLine({ title: nextStage.replace(/_/g, " "), body: reason });
   const allowAuthorizedDeploy = nextStage === "deploy" && contract.deployAuthorized && redLine.id === "prod_deploy_or_release";
-  if (redLine.blocked && !allowAuthorizedDeploy) {
+  if ((nextStage === "deploy" && !contract.deployAuthorized) || (redLine.blocked && !allowAuthorizedDeploy)) {
     return {
       verdict: "blocked_on_owner",
       currentStage,
       openMilestones,
-      blockedReason: `Next step (${nextStage}) requires owner approval: ${redLine.label}.`,
+      blockedReason: `Next step (${nextStage}) requires owner approval: ${redLine.label || "deployment approval"}.`,
       reason: `Hard Red Line prevents auto-continuing ${nextStage}`,
       ownerBlocker: true
     };

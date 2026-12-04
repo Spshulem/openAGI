@@ -566,6 +566,12 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
     antigravity: {
       enabled: overrides.antigravity?.enabled ?? !envOff(env.OPENAGI_FLEET_ANTIGRAVITY)
     },
+    historyMiner: {
+      enabled: overrides.historyMiner?.enabled ?? !envOff(env.OPENAGI_FLEET_HISTORY_MINER),
+      intervalMs: Number.isFinite(Number(overrides.historyMiner?.intervalMs)) && Number(overrides.historyMiner.intervalMs) > 0
+        ? Number(overrides.historyMiner.intervalMs)
+        : Math.max(MIN, envNumber(env.OPENAGI_FLEET_HISTORY_MINER_INTERVAL_MS, 6 * 60 * MIN))
+    },
     limits: {
       ...DEFAULTS,
       ...(Number.isFinite(Number(env.OPENAGI_FLEET_LIVE_STALL_MIN)) && Number(env.OPENAGI_FLEET_LIVE_STALL_MIN) > 0
