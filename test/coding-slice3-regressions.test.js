@@ -3303,3 +3303,123 @@ test("PR #428 round-25 regression: authoritative Paseo permission snapshots, per
   await bridge.asWriteRunner().interruptTurn({ chat });
   assert.equal(aprStore.get("apr_paseo_perm_rel_3")?.status, "expired", "reload returning empty pendingPermissions must expire stale card");
 });
+
+test("PR #428 round-26 regressions: bounded compacted terminal queue broadcasts and Paseo sendTurn waits for provider completion", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r26-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. 30 completed 40KB turns stay bounded in persisted file & broadcasts, while evicted requestIds preserve idempotency!
+  const broadcasts = [];
+  const qDir = path.join(tmp, "queue-r26");
+  const bigQueue = new CodingChatQueue({
+    dir: qDir,
+    writeRouter: { sendTurn: async () => ({ ok: true }) },
+    onChange: (ev) => broadcasts.push(JSON.stringify(ev).length)
+  });
+  t.after(() => bigQueue.close());
+  const bigBody = "X".repeat(40_000);
+  for (let i = 0; i < 30; i += 1) {
+    bigQueue.enqueue("chat_big_26", { requestId: `req_big_${i}`, text: `Turn ${i}: ${bigBody}` });
+    await bigQueue.drain("chat_big_26");
+  }
+  broadcasts.length = 0;
+  bigQueue.enqueue("chat_big_26", { requestId: "req_short_final", text: "Short follow-up" });
+  await bigQueue.drain("chat_big_26");
+  const maxBroadcastBytes = Math.max(...broadcasts);
+  assert.ok(maxBroadcastBytes < 20_000, `routine queue broadcast must stay compact, got ${maxBroadcastBytes} bytes`);
+  const listed = bigQueue.list("chat_big_26");
+  assert.ok(listed.length <= 20, `terminal receipts in list must be bounded to <= 20, got ${listed.length}`);
+  const queueFileBytes = fs.statSync(path.join(qDir, "chat_big_26.json")).size;
+  assert.ok(queueFileBytes < 40_000, `persisted queue file must stay compact, got ${queueFileBytes} bytes`);
+  // Evicted requestId req_big_0 still honors idempotency & 409 conflict!
+  const dupOld = bigQueue.enqueue("chat_big_26", { requestId: "req_big_0", text: `Turn 0: ${bigBody}` });
+  assert.equal(dupOld.deduped, true, "evicted terminal requestId must still dedupe matching submission");
+  assert.throws(
+    () => bigQueue.enqueue("chat_big_26", { requestId: "req_big_0", text: "Different text" }),
+    (err) => err.code === "request_id_conflict" && err.status === 409
+  );
+
+  // 2. Void-returning handle.send() keeps CodingChatQueue turn dispatching until turn_completed,
+  //    leaving 2nd queued turn editable and propagating turn_failed as failed_recoverable!
+  const proj = store.upsertProject({ name: "PaseoWait26", rootPath: tmp, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Await Paseo Turn Completion",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_wait_26", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_wait_26", role: "primary_writer" }]
+  });
+  const timelineHandlers = new Map();
+  const sentTexts = [];
+  const aprStore = new CodingApprovalStore({ dir: path.join(tmp, "apr-26") });
+  const bridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        ref: (id) => ({
+          send: async (text) => { sentTexts.push(text); },
+          timeline: {
+            subscribe: (handler) => {
+              timelineHandlers.set(id, handler);
+              return Object.assign(() => { timelineHandlers.delete(id); }, { ready: Promise.resolve(), release: async () => {} });
+            }
+          }
+        })
+      }
+    })
+  });
+  await bridge.connect();
+  t.after(() => bridge.close());
+
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-26") });
+  const router = new CodingWriteRouter({ store, leaseManager: leases, runners: { paseo: bridge.asWriteRunner() } });
+  const queue = new CodingChatQueue({ dir: path.join(tmp, "queue-wait-26"), writeRouter: router });
+  t.after(() => queue.close());
+
+  queue.enqueue(chat.chatId, { requestId: "req_w1", text: "First live turn" });
+  const enq2 = queue.enqueue(chat.chatId, { requestId: "req_w2", text: "Second editable turn" });
+  const drainPromise = queue.drain(chat.chatId);
+  await new Promise((r) => setTimeout(r, 40));
+
+  // Turn 1 must still be dispatching; Turn 2 must still be queued and editable!
+  assert.deepEqual(sentTexts, ["First live turn"], "second turn must NOT be dispatched while first Paseo turn is still running");
+  const mid = queue.list(chat.chatId);
+  assert.equal(mid.find((i) => i.requestId === "req_w1")?.status, "dispatching");
+  assert.equal(mid.find((i) => i.requestId === "req_w2")?.status, "queued");
+
+  const edited = queue.edit(chat.chatId, "req_w2", { text: "Second EDITED turn", expectedRevision: enq2.receipt.revision });
+  assert.equal(edited.text, "Second EDITED turn");
+
+  // Complete turn 1 via timeline event -> turn 2 dispatches with edited text
+  timelineHandlers.get("ag_wait_26")({
+    agentId: "ag_wait_26",
+    event: { type: "turn_completed", provider: "codex", turnId: "t_1" }
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(sentTexts, ["First live turn", "Second EDITED turn"]);
+
+  // Fail turn 2 via turn_failed -> queue marks req_w2 failed_recoverable
+  timelineHandlers.get("ag_wait_26")({
+    agentId: "ag_wait_26",
+    event: { type: "turn_failed", provider: "codex", turnId: "t_2", error: "provider_quota_exceeded" }
+  });
+  await drainPromise;
+  const finalItems = queue.list(chat.chatId);
+  assert.equal(finalItems.find((i) => i.requestId === "req_w1")?.status, "completed");
+  assert.equal(finalItems.find((i) => i.requestId === "req_w2")?.status, "failed_recoverable");
+  assert.match(String(finalItems.find((i) => i.requestId === "req_w2")?.error ?? ""), /provider_quota_exceeded/);
+});

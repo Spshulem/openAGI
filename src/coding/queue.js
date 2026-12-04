@@ -12,8 +12,25 @@ import { redactCodingText } from "./redact.js";
 import { WriteRouteRefusedError } from "./write-router.js";
 
 export const CODING_QUEUE_LIMIT = 50;
+export const CODING_QUEUE_TERMINAL_LIMIT = 20;
+export const CODING_QUEUE_TOMBSTONE_LIMIT = 200;
+export const CODING_TERMINAL_PREVIEW_CHARS = 240;
 export const CODING_EDIT_HOLD_MS = 90_000;
 export const CODING_HOST_RETRY_MS = 5_000;
+
+const TERMINAL_STATUSES = new Set([
+  "completed",
+  "cancelled",
+  "failed_recoverable",
+  "interrupted",
+  "interrupted_by_restart"
+]);
+
+function compactTerminalPreview(rawText) {
+  const safe = redactCodingText(String(rawText ?? "")).text;
+  if (safe.length <= CODING_TERMINAL_PREVIEW_CHARS) return safe;
+  return `${safe.slice(0, CODING_TERMINAL_PREVIEW_CHARS - 1)}…`;
+}
 
 export class CodingQueueError extends Error {
   constructor(code, status, message, extra = {}) {
@@ -48,6 +65,7 @@ export class CodingChatQueue {
     this.hostRetryMs = Math.max(25, Number(hostRetryMs) || CODING_HOST_RETRY_MS);
     this.onChange = onChange;
     this.queues = new Map();
+    this.tombstones = new Map();
     this.draining = new Map();
     this.activeControllers = new Map();
     this.interrupting = new Map();
@@ -170,6 +188,9 @@ export class CodingChatQueue {
       const saved = readJsonFile(path.join(this.dir, name), null);
       if (saved?.chatId && Array.isArray(saved.items)) {
         this.queues.set(saved.chatId, saved.items);
+        if (Array.isArray(saved.tombstones)) {
+          this.tombstones.set(saved.chatId, saved.tombstones);
+        }
         if (saved.interruptBlocked && typeof saved.interruptBlocked === "object") {
           this.interruptFailed.set(
             saved.chatId,
@@ -185,19 +206,79 @@ export class CodingChatQueue {
     return this.queues.get(chatId);
   }
 
+  _tombstones(chatId) {
+    if (!this.tombstones.has(chatId)) this.tombstones.set(chatId, []);
+    return this.tombstones.get(chatId);
+  }
+
+  _buildCompactedState(chatId) {
+    const rawItems = this._items(chatId);
+    const existingTombstones = [...this._tombstones(chatId)];
+    const compactedItems = rawItems.map((item) => {
+      if (!TERMINAL_STATUSES.has(item.status)) return item;
+      const preview = compactTerminalPreview(item.text);
+      const safeError = item.error == null ? null : redactCodingText(String(item.error)).text;
+      if (item.text === preview && item.error === safeError) return item;
+      return { ...item, text: preview, error: safeError };
+    });
+
+    const terminalIndices = [];
+    for (let i = 0; i < compactedItems.length; i += 1) {
+      if (TERMINAL_STATUSES.has(compactedItems[i].status)) terminalIndices.push(i);
+    }
+    const overflowCount = terminalIndices.length - CODING_QUEUE_TERMINAL_LIMIT;
+    let nextItems = compactedItems;
+    if (overflowCount > 0) {
+      const evictSet = new Set(terminalIndices.slice(0, overflowCount));
+      nextItems = [];
+      for (let i = 0; i < compactedItems.length; i += 1) {
+        const it = compactedItems[i];
+        if (evictSet.has(i)) {
+          existingTombstones.push({
+            requestId: it.requestId,
+            chatId: it.chatId,
+            digest: it.digest,
+            submissionDigest: it.submissionDigest ?? it.digest,
+            status: it.status,
+            revision: it.revision,
+            senderDevice: it.senderDevice,
+            error: it.error ?? null,
+            createdAt: it.createdAt,
+            updatedAt: it.updatedAt
+          });
+        } else {
+          nextItems.push(it);
+        }
+      }
+    }
+    const nextTombstones = existingTombstones.length > CODING_QUEUE_TOMBSTONE_LIMIT
+      ? existingTombstones.slice(-CODING_QUEUE_TOMBSTONE_LIMIT)
+      : existingTombstones;
+    return { nextItems, nextTombstones };
+  }
+
   _save(chatId) {
     const failErr = this.interruptFailed.get(chatId);
+    const { nextItems, nextTombstones } = this._buildCompactedState(chatId);
     writeJsonAtomic(this._filePath(chatId), {
       version: 1,
       chatId,
       updatedAt: new Date(this.now()).toISOString(),
       interruptBlocked: failErr ? { message: failErr.message ?? String(failErr) } : null,
-      items: this._items(chatId)
+      items: nextItems,
+      ...(nextTombstones.length > 0 ? { tombstones: nextTombstones } : {})
     }, 0o600);
+    // Commit compacted & pruned state only after atomic persistence succeeds so
+    // callers' in-memory rollback on write failure remains exact.
+    this.queues.set(chatId, nextItems);
+    if (nextTombstones.length > 0) this.tombstones.set(chatId, nextTombstones);
+    else this.tombstones.delete(chatId);
   }
 
   _publicItem(item, queuePosition = undefined) {
-    const safeText = redactCodingText(String(item.text ?? "")).text;
+    const safeText = TERMINAL_STATUSES.has(item.status)
+      ? compactTerminalPreview(item.text)
+      : redactCodingText(String(item.text ?? "")).text;
     const safeError = item.error == null ? null : redactCodingText(String(item.error)).text;
     const projected = { ...item, text: safeText, error: safeError };
     if (queuePosition !== undefined) projected.queuePosition = queuePosition;
@@ -277,6 +358,14 @@ export class CodingChatQueue {
         throw new CodingQueueError("request_id_conflict", 409, "requestId already used for different message text.");
       }
       return { receipt: this.list(chatId).find((i) => i.requestId === requestId), deduped: true };
+    }
+    const tombstone = this._tombstones(chatId).find((t) => t.requestId === requestId);
+    if (tombstone) {
+      const originalDigest = tombstone.submissionDigest ?? tombstone.digest;
+      if (originalDigest !== digest) {
+        throw new CodingQueueError("request_id_conflict", 409, "requestId already used for different message text.");
+      }
+      return { receipt: { ...tombstone, text: "", queuePosition: null }, deduped: true };
     }
 
     const activeQueued = items.filter((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));

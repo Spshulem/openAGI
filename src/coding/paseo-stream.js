@@ -150,6 +150,7 @@ export class PaseoStreamBridge {
     this.permissionEventsObservation = null;
     this.permissionEventsUnsub = null;
     this.timelineSubscriptions = new Map();
+    this.activeTurnWaiters = new Map();
     this.streamRedactors = new Map();
     this.activeProvisioningCount = 0;
     this.preCreateFrames = new Map();
@@ -246,6 +247,72 @@ export class PaseoStreamBridge {
     return null;
   }
 
+  _handleTimelineLifecycle(agentId, payload) {
+    if (!payload || typeof payload !== "object") return;
+    const resolvedAgentId = payload.agentId ?? agentId;
+    const waiters = this.activeTurnWaiters.get(resolvedAgentId);
+    if (!waiters || waiters.size === 0) return;
+    const ev = payload.event;
+    if (!ev || typeof ev !== "object") return;
+
+    if (ev.type === "timeline" && ev.item?.type === "user_message") {
+      const msgId = ev.item.clientMessageId ?? ev.item.messageId ?? null;
+      if (msgId && ev.turnId) {
+        for (const w of waiters) {
+          if (w.requestId && w.requestId === msgId) {
+            w.turnId = ev.turnId;
+          }
+        }
+      }
+      return;
+    }
+
+    if (ev.type === "turn_started" && ev.turnId) {
+      for (const w of waiters) {
+        if (!w.turnId) {
+          w.turnId = ev.turnId;
+          break;
+        }
+      }
+      return;
+    }
+
+    const matchingWaiters = () => {
+      const matched = [];
+      for (const w of waiters) {
+        if (!w.turnId || !ev.turnId || w.turnId === ev.turnId) matched.push(w);
+      }
+      return matched;
+    };
+
+    if (ev.type === "turn_completed") {
+      for (const w of matchingWaiters()) {
+        w.resolve({
+          receipt: { accepted: true, agentId: resolvedAgentId, ...(ev.turnId ?? w.turnId ? { turnId: ev.turnId ?? w.turnId } : {}) },
+          replyText: null
+        });
+      }
+      return;
+    }
+
+    if (ev.type === "turn_failed") {
+      const msg = redactCodingText(String(ev.error || ev.code || "paseo_turn_failed")).text || "paseo_turn_failed";
+      for (const w of matchingWaiters()) {
+        w.reject(new Error(msg));
+      }
+      return;
+    }
+
+    if (ev.type === "turn_canceled") {
+      const msg = redactCodingText(String(ev.reason || "paseo_turn_canceled")).text || "paseo_turn_canceled";
+      const err = new Error(msg);
+      err.code = "paseo_turn_canceled";
+      for (const w of matchingWaiters()) {
+        w.reject(err);
+      }
+    }
+  }
+
   async _ensureAgentTimelineSubscription(agentId) {
     if (!agentId || !this.connected || !this.client) return;
     const existing = this.timelineSubscriptions.get(agentId);
@@ -256,6 +323,7 @@ export class PaseoStreamBridge {
     const handle = typeof this.client.agents?.ref === "function" ? this.client.agents.ref(agentId) : null;
     if (typeof handle?.timeline?.subscribe !== "function") return;
     const sub = handle.timeline.subscribe((payload) => {
+      this._handleTimelineLifecycle(agentId, payload);
       const frame = this._translateTimelineEvent(agentId, payload);
       if (frame) this.handleStreamFrame(frame).catch(() => {});
     });
@@ -628,8 +696,13 @@ export class PaseoStreamBridge {
   asWriteRunner() {
     return {
       canHandle: (chat) => this.canHandleChat(chat),
-      sendTurn: async ({ chat, requestId, text, activeTurnBehavior = "queue" }) => {
+      sendTurn: async ({ chat, requestId, text, activeTurnBehavior = "queue", signal = null }) => {
         const agentId = this._extractAgentId(chat);
+        if (signal?.aborted) {
+          const err = new Error("Turn aborted before Paseo dispatch.");
+          err.name = "AbortError";
+          throw err;
+        }
         if (!this.connected && this.defaultUrl) {
           await this.connect({ url: this.defaultUrl, password: this.defaultPassword });
         }
@@ -644,8 +717,114 @@ export class PaseoStreamBridge {
               activeTurnBehavior,
               ...(requestId ? { messageId: requestId } : {})
             };
-            const res = await handle.send(text, sendOpts);
-            return { receipt: res ?? { accepted: true, agentId }, replyText: res?.replyText ?? res?.text ?? null };
+            const canWait = this.timelineSubscriptions.has(agentId) || typeof handle.waitForFinish === "function";
+            let waiter = null;
+            if (canWait) {
+              let resolveFn;
+              let rejectFn;
+              const promise = new Promise((resolve, reject) => {
+                resolveFn = resolve;
+                rejectFn = reject;
+              });
+              // Prevent unhandled rejection if waiter settles before being awaited
+              promise.catch(() => {});
+              const cleanupWaiter = () => {
+                const set = this.activeTurnWaiters.get(agentId);
+                if (set) {
+                  set.delete(waiter);
+                  if (set.size === 0) this.activeTurnWaiters.delete(agentId);
+                }
+                if (signal && onAbort) {
+                  signal.removeEventListener("abort", onAbort);
+                }
+              };
+              const onAbort = () => {
+                const err = new Error("Paseo turn aborted.");
+                err.name = "AbortError";
+                waiter.reject(err);
+              };
+              waiter = {
+                requestId: requestId ?? null,
+                turnId: null,
+                settled: false,
+                promise,
+                resolve: (value) => {
+                  if (waiter.settled) return;
+                  waiter.settled = true;
+                  cleanupWaiter();
+                  resolveFn(value);
+                },
+                reject: (err) => {
+                  if (waiter.settled) return;
+                  waiter.settled = true;
+                  cleanupWaiter();
+                  rejectFn(err);
+                }
+              };
+              if (!this.activeTurnWaiters.has(agentId)) {
+                this.activeTurnWaiters.set(agentId, new Set());
+              }
+              this.activeTurnWaiters.get(agentId).add(waiter);
+              if (signal) {
+                if (signal.aborted) onAbort();
+                else signal.addEventListener("abort", onAbort, { once: true });
+              }
+            }
+
+            let res;
+            try {
+              res = await handle.send(text, sendOpts);
+            } catch (err) {
+              if (waiter) waiter.reject(err);
+              throw err;
+            }
+            if (res && (typeof res.replyText === "string" || typeof res.text === "string" || res.completed === true)) {
+              if (waiter) {
+                waiter.resolve({ receipt: res, replyText: res.replyText ?? res.text ?? null });
+              }
+              return { receipt: res, replyText: res.replyText ?? res.text ?? null };
+            }
+            if (!waiter) {
+              return { receipt: res ?? { accepted: true, agentId }, replyText: null };
+            }
+            if (typeof handle.waitForFinish === "function" && !waiter.settled) {
+              (async () => {
+                while (!waiter.settled && this.connected) {
+                  try {
+                    const wf = await handle.waitForFinish();
+                    if (waiter.settled) return;
+                    if (wf?.status === "permission") {
+                      await new Promise((r) => {
+                        const t = setTimeout(r, 50);
+                        t.unref?.();
+                      });
+                      continue;
+                    }
+                    if (wf?.status === "idle") {
+                      waiter.resolve({
+                        receipt: { accepted: true, agentId, ...(waiter.turnId ? { turnId: waiter.turnId } : {}) },
+                        replyText: null
+                      });
+                      return;
+                    }
+                    if (wf?.status === "error") {
+                      const errText = redactCodingText(String(wf.error || wf.final?.lastError?.message || "paseo_turn_failed")).text || "paseo_turn_failed";
+                      waiter.reject(new Error(errText));
+                      return;
+                    }
+                    if (wf?.status === "timeout") {
+                      waiter.reject(new Error("paseo_turn_timeout"));
+                      return;
+                    }
+                    return;
+                  } catch (err) {
+                    waiter.reject(err);
+                    return;
+                  }
+                }
+              })();
+            }
+            return await waiter.promise;
           }
         }
         if (typeof this.client.agents?.sendPrompt === "function") {
@@ -811,6 +990,12 @@ export class PaseoStreamBridge {
     this.activeProvisioningCount = 0;
     this.preCreateFrames.clear();
     this.provisioningSuccessors.clear();
+    for (const waiters of this.activeTurnWaiters.values()) {
+      for (const w of [...waiters]) {
+        w.reject(new Error("paseo_bridge_closed"));
+      }
+    }
+    this.activeTurnWaiters.clear();
     try { this.unsubscribe?.(); } catch { /* ignore */ }
     this.unsubscribe = null;
     try { this.agentUpdateUnsub?.(); } catch { /* ignore */ }
