@@ -27,6 +27,7 @@ const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|
 const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it|to\s+staging|to\s+prod|and\s+qa|and\s+verify)|ship\s+and\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
 const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|(?:do\s+not|don['’]?t|never)\s+(?:merge|deploy|ship)|without\s+(?:merging|deploying)|hold\s+(?:deploy(?:ment)?|off\s+on\s+deploy(?:ing|ment)?)|wait\s+(?:to|before)\s+deploy(?:ing)?|deploy\s+only\s+after\s+(?:i|owner)\s+approve)\b/i;
 const LOCAL_ONLY_OWNER_SCOPE_RE = /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:push(?:ing)?|pr\b|pull\s+request|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr)|no\s+(?:pr\b|pull\s+request|push))\b/i;
+const LOCAL_ONLY_DISALLOWED_MILESTONE_RE = /\b(?:push(?:\s+(?:branch|changes|commits?|to\s+(?:remote|origin|github)))?|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr|pull\s+request|\bpr\b|merge\b|deploy(?:ment|ing)?|release\b|rollout|publish(?:ing)?|testflight|app\s+store|play\s+store|store\s+(?:submission|review)|staging|prod(?:uction)?)\b/i;
 const LIFT_LOCAL_ONLY_RE = /\b(?:push\s+(?:it|the\s+branch|and\s+open)|open\s+(?:a\s+)?pr|create\s+(?:a\s+)?pr|go\s+ahead\s+and\s+push)\b/i;
 const REPORT_ONLY_OWNER_SCOPE_RE = /\b(?:report\s+(?:bugs?\s+|issues?\s+|findings?\s+)?only|read[- ]?only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:fix(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?|change\s+code|touch\s+code))\b/i;
 const LIFT_REPORT_ONLY_RE = /\b(?:go\s+ahead\s+and\s+(?:fix|edit|patch|implement)|fix\s+(?:the\s+)?(?:bugs?|regressions?|issues?|them|it)|you\s+(?:can|may)\s+(?:edit|fix|modify|patch))\b/i;
@@ -117,6 +118,18 @@ function reportDigestFor(thread, latestReport) {
     text: String(latestReport ?? "").slice(-400)
   }));
 }
+function prioritizeAndCapMilestones(items, limit = 12) {
+  if (!Array.isArray(items) || items.length <= limit) return items ?? [];
+  const unresolved = items.filter((m) => m?.status === "blocked_on_owner" || m?.status === "open");
+  const resolved = items.filter((m) => m?.status !== "blocked_on_owner" && m?.status !== "open");
+  if (unresolved.length >= limit) {
+    return unresolved.slice(-limit);
+  }
+  const keptResolved = resolved.slice(-(limit - unresolved.length));
+  const keptSet = new Set([...unresolved, ...keptResolved]);
+  return items.filter((m) => keptSet.has(m));
+}
+
 function cleanLine(raw, max = 220) {
   return clampText(redactSecrets(String(raw ?? "").replace(/\s+/g, " ").trim()), max);
 }
@@ -175,9 +188,8 @@ export function extractMilestonesFromText(text) {
       detail,
       status
     });
-    if (out.length >= 10) break;
   }
-  return out;
+  return prioritizeAndCapMilestones(out, 12);
 }
 
 function stagesForWorkflow(workflowKind, { featureFlagRollout = false } = {}) {
@@ -424,6 +436,7 @@ export function deriveGoalContract(
     const status = ms.status === "noted" && prev && (prev.status === "open" || prev.status === "blocked_on_owner" || prev.status === "done")
       ? prev.status
       : ms.status;
+    milestoneMap.delete(k);
     milestoneMap.set(k, { ...ms, status });
   }
   // When a subsequent report explicitly declares affirmative full goal completion
@@ -442,7 +455,7 @@ export function deriveGoalContract(
       }
     }
   }
-  const milestones = [...milestoneMap.values()].slice(0, 12);
+  const milestones = prioritizeAndCapMilestones([...milestoneMap.values()], 12);
 
   // Recompute temporary continuation eligibility from live state so resuming a
   // paused ActiveWork goal or sending a fresh owner resume restores evaluation.
@@ -507,7 +520,7 @@ export function deriveGoalContract(
   };
 }
 
-function buildGoalContinuationMessage(contract, { nextStage, openMilestones = [], reason = "" } = {}) {
+function buildGoalContinuationMessage(contract, { nextStage, openMilestones = [], reason = "", localOnlyScope = false } = {}) {
   const safeGoal = cleanLine(contract?.goal || contract?.title || "the requested goal", 200);
   const stageInstructions = {
     implement_and_verify: "You reported a partial code fix, but required verification / CI / PR readiness is not finished yet. Run the relevant tests, open/update the PR, and verify checks pass cleanly.",
@@ -523,10 +536,13 @@ function buildGoalContinuationMessage(contract, { nextStage, openMilestones = []
     execute_goal: "The previous sub-step finished, but the overall in-scope goal is not yet verified complete."
   };
   const stageLine = stageInstructions[nextStage] ?? (reason || stageInstructions.execute_goal);
+  const localScopeClause = localOnlyScope && nextStage !== "verify_local"
+    ? " Respect the owner's local-only scope (do not push, open a PR, or deploy)."
+    : "";
   const milestoneLine = openMilestones.length
     ? ` Remaining open milestones: ${openMilestones.slice(0, 4).map((m) => m.label).join(", ")}.`
     : "";
-  return `${SUPERVISOR_PREFIX} Goal completion check for "${safeGoal}": ${stageLine}${milestoneLine} Keep progressing every safe in-scope step until the full goal is done (never merge PRs, trigger unapproved production deploys/global feature flags, send external messages, or bypass auth/IAM without explicit owner approval). If a genuine human/owner step or ambiguity blocks progress, reply with \`Blocked on: <exact minimal owner step>\` so OpenAGI alerts the owner immediately.`;
+  return `${SUPERVISOR_PREFIX} Goal completion check for "${safeGoal}": ${stageLine}${localScopeClause}${milestoneLine} Keep progressing every safe in-scope step until the full goal is done (never merge PRs, trigger unapproved production deploys/global feature flags, send external messages, or bypass auth/IAM without explicit owner approval). If a genuine human/owner step or ambiguity blocks progress, reply with \`Blocked on: <exact minimal owner step>\` so OpenAGI alerts the owner immediately.`;
 }
 
 /**
@@ -541,8 +557,8 @@ export function evaluateGoalCompletion(
   { pr = null, classified = null, diagnosis = null, now = Date.now(), maxContinuations = DEFAULT_MAX_GOAL_CONTINUATIONS } = {}
 ) {
   if (!contract || !thread) return { verdict: "waiting", reason: "missing contract or thread" };
-  if (thread.archived || thread.excluded || deliberateStop(thread) || !contract.autoContinue) {
-    return { verdict: "waiting", reason: "session not eligible for auto-continuation" };
+  if (thread.archived || thread.excluded || deliberateStop(thread) || !contract.autoContinue || contract.ownerStoppedContinuation) {
+    return { verdict: "waiting", scopeRestricted: true, reason: "session not eligible for auto-continuation" };
   }
   const status = String(thread.agentStatus ?? "").toLowerCase();
   if (status === "running" || status === "waiting") {
@@ -620,6 +636,9 @@ export function evaluateGoalCompletion(
       || REPORT_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg)
       || (contract.reportOnly === undefined && REPORT_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}`))
     );
+  const permittedOpenMilestones = localOnlyScope
+    ? openMilestones.filter((m) => !LOCAL_ONLY_DISALLOWED_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`))
+    : openMilestones;
 
   // 2. Workflow-stage verification for `store_submission` pipelines
   //    (Screenshots/Assets -> Build & Upload -> Owner Submit Gate -> Waiting for Review).
@@ -657,11 +676,21 @@ export function evaluateGoalCompletion(
       const nextStage = /\b(?:screenshots?|recordings?|demo\s+videos?|listings?|metadata|assets?)\b/i.test(effectiveText)
         ? "prepare_assets_and_screenshots"
         : "build_and_upload";
+      if (reportOnlyScope || (localOnlyScope && nextStage === "build_and_upload")) {
+        return {
+          verdict: "waiting",
+          scopeRestricted: true,
+          currentStage: nextStage,
+          openMilestones,
+          reason: "submission continuation held under owner scope restriction"
+        };
+      }
       return makeContinuationOrEscalate(contract, {
         currentStage: nextStage,
         nextStage,
-        openMilestones,
+        openMilestones: permittedOpenMilestones,
         maxContinuations,
+        localOnlyScope,
         reason: nextStage === "prepare_assets_and_screenshots"
           ? "submission screenshots/assets are still missing or unsubmitted"
           : "archive/signing/upload job was skipped or build is not yet uploaded"
@@ -684,11 +713,21 @@ export function evaluateGoalCompletion(
       const nextStage = /\b(?:screenshots?|recordings?|demo\s+videos?|listings?|metadata|assets?)\b/i.test(effectiveText)
         ? "prepare_assets_and_screenshots"
         : "build_and_upload";
+      if (reportOnlyScope || (localOnlyScope && nextStage === "build_and_upload")) {
+        return {
+          verdict: "waiting",
+          scopeRestricted: true,
+          currentStage: nextStage,
+          openMilestones,
+          reason: "submission continuation held under owner scope restriction"
+        };
+      }
       return makeContinuationOrEscalate(contract, {
         currentStage: nextStage,
         nextStage,
-        openMilestones,
+        openMilestones: permittedOpenMilestones,
         maxContinuations,
+        localOnlyScope,
         reason: nextStage === "prepare_assets_and_screenshots"
           ? "submission screenshots/assets are still missing or unsubmitted"
           : "submission is still unsubmitted and preparation is not verified ready"
@@ -746,8 +785,9 @@ export function evaluateGoalCompletion(
       return makeContinuationOrEscalate(contract, {
         currentStage: "qa",
         nextStage: "fix_qa_bugs",
-        openMilestones,
+        openMilestones: permittedOpenMilestones,
         maxContinuations,
+        localOnlyScope,
         reason: "QA uncovered bugs that must be fixed and re-verified before completion"
       });
     }
@@ -775,24 +815,26 @@ export function evaluateGoalCompletion(
     }
 
     // 2c. Deployed, but QA not yet confirmed -> drive QA!
-    if (deployed && !qaVerified) {
+    if (deployed && !qaVerified && !localOnlyScope) {
       return makeContinuationOrEscalate(contract, {
         currentStage: "deploy",
         nextStage: "qa",
-        openMilestones,
+        openMilestones: permittedOpenMilestones,
         maxContinuations,
+        localOnlyScope,
         reason: "deployment finished but end-to-end QA has not been verified yet"
       });
     }
 
     // 2d. Merged PR, not yet deployed -> drive deploy (if authorized) or ask owner at deploy gate!
-    if (prMerged && !deployed) {
+    if (prMerged && !deployed && !localOnlyScope) {
       if (contract.deployAuthorized) {
         return makeContinuationOrEscalate(contract, {
           currentStage: "owner_merge",
           nextStage: "deploy",
-          openMilestones,
+          openMilestones: permittedOpenMilestones,
           maxContinuations,
+          localOnlyScope,
           reason: "PR merged; authorized deployment and QA steps remain"
         });
       }
@@ -808,7 +850,7 @@ export function evaluateGoalCompletion(
     }
 
     // 2e. PR open and green -> owner merge gate!
-    if (prOpenGreen) {
+    if (prOpenGreen && !localOnlyScope) {
       return {
         verdict: "awaiting_owner_gate",
         currentStage: "owner_merge",
@@ -822,12 +864,22 @@ export function evaluateGoalCompletion(
 
     // 2f. Reported a local fix without verification yet -> keep going (honoring local-only owner scope)!
     if (Boolean(effectiveText) && SUBSTEP_FINISH_RE.test(effectiveText) && !CI_VERIFIED_RE.test(effectiveText)) {
+      if (reportOnlyScope) {
+        return {
+          verdict: "waiting",
+          scopeRestricted: true,
+          currentStage: contract.currentStage,
+          openMilestones,
+          reason: "local fix follow-up held under owner's report-only scope"
+        };
+      }
       const nextStage = localOnlyScope ? "verify_local" : "implement_and_verify";
       return makeContinuationOrEscalate(contract, {
         currentStage: nextStage,
         nextStage,
-        openMilestones,
+        openMilestones: permittedOpenMilestones,
         maxContinuations,
+        localOnlyScope,
         reason: localOnlyScope
           ? "reported a local fix without completing local test verification"
           : "reported a local fix without completing CI/PR verification"
@@ -846,23 +898,45 @@ export function evaluateGoalCompletion(
         reason: "open milestones held under owner's report-only scope"
       };
     }
+    if (localOnlyScope && permittedOpenMilestones.length === 0) {
+      return {
+        verdict: "waiting",
+        scopeRestricted: true,
+        currentStage: contract.currentStage,
+        openMilestones,
+        reason: "remaining open milestones are outside the owner's local-only scope (no push, PR, or deploy)"
+      };
+    }
     return makeContinuationOrEscalate(contract, {
       currentStage: contract.currentStage,
       nextStage: contract.workflowKind === "training_benchmark" ? "train_and_eval" : "remaining_milestones",
-      openMilestones,
+      openMilestones: permittedOpenMilestones,
       maxContinuations,
-      reason: `${openMilestones.length} in-scope milestone(s) still open (${openMilestones.slice(0, 2).map((m) => m.label).join(", ")})`
+      localOnlyScope,
+      reason: `${permittedOpenMilestones.length} in-scope milestone(s) still open (${permittedOpenMilestones.slice(0, 2).map((m) => m.label).join(", ")})`
     });
   }
 
   // Sub-step finished on an unfinished non-PR goal (e.g. "Finished the refresh" with no full-goal completion signal).
   const fullGoalConfirmed = Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, FULL_GOAL_DONE_RE);
   if (Boolean(effectiveText) && SUBSTEP_FINISH_RE.test(effectiveText) && !fullGoalConfirmed && !CI_VERIFIED_RE.test(effectiveText)) {
+    if (reportOnlyScope) {
+      return {
+        verdict: "waiting",
+        scopeRestricted: true,
+        currentStage: contract.currentStage,
+        openMilestones,
+        reason: "sub-step follow-up held under owner's report-only scope"
+      };
+    }
     return makeContinuationOrEscalate(contract, {
       currentStage: contract.currentStage,
-      nextStage: contract.workflowKind === "training_benchmark" ? "train_and_eval" : "execute_goal",
-      openMilestones,
+      nextStage: localOnlyScope
+        ? "verify_local"
+        : (contract.workflowKind === "training_benchmark" ? "train_and_eval" : "execute_goal"),
+      openMilestones: permittedOpenMilestones,
       maxContinuations,
+      localOnlyScope,
       reason: "completed an intermediate sub-step without verifying overall goal completion"
     });
   }
@@ -894,11 +968,11 @@ export function evaluateGoalCompletion(
   };
 }
 
-function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMilestones, maxContinuations, reason }) {
+function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMilestones, maxContinuations, reason, localOnlyScope = false }) {
   // Evaluate Hard Red Line against the proposed stage/action (NOT the overall goal
   // title, which may legitimately name a later owner-gated step like "Deploy to prod
   // and QA" or "Merge PR and verify" while the proposed step itself is safe QA/testing).
-  const continuationMessage = buildGoalContinuationMessage(contract, { nextStage, openMilestones, reason });
+  const continuationMessage = buildGoalContinuationMessage(contract, { nextStage, openMilestones, reason, localOnlyScope });
   const isUnapprovedRedLine = (check) => Boolean(
     check?.blocked
     && !(nextStage === "deploy" && contract.deployAuthorized && check.id === "prod_deploy_or_release")

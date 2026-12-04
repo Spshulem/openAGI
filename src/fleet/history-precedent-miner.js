@@ -66,27 +66,36 @@ function collectCurrentOwnerInstructions(thread, { contract = null, activeGoal =
 }
 
 function habitViolatesOwnerRestriction(ruleId, ownerText, { contract = null, thread = null } = {}) {
-  if (contract?.reportOnly === true && (ruleId === "mined_after_qa_fix_bugs_and_retest" || ruleId === "mined_after_fix_verify_and_pr")) {
+  if (contract?.autoContinue === false || contract?.ownerStoppedContinuation === true) {
     return true;
   }
-  if (contract?.localOnly === true && (ruleId === "mined_after_fix_verify_and_pr" || ruleId === "mined_after_merge_deploy_and_qa")) {
+  if (contract?.reportOnly === true) {
+    return true;
+  }
+  if (contract?.localOnly === true && (ruleId === "mined_after_fix_verify_and_pr" || ruleId === "mined_after_merge_deploy_and_qa" || ruleId === "mined_finish_full_goal")) {
+    return true;
+  }
+  if (ruleId === "mined_after_merge_deploy_and_qa" && contract?.deployRevoked === true) {
     return true;
   }
   const latestUser = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
     ? String(thread?.lastUserText ?? "")
     : "";
-  // If a derived GoalContract explicitly resolved localOnly/reportOnly to false
-  // (e.g. owner later authorized pushing/fixing), evaluate the restriction
-  // against the latest owner turn rather than letting the superseded initial
-  // anchored goal permanently override the newer authorization.
+  // If a derived GoalContract explicitly resolved ownerStoppedContinuation /
+  // localOnly / reportOnly / deployAuthorized to allow continuation (e.g. owner
+  // later resumed or authorized pushing/fixing/deploying), evaluate that
+  // restriction against the latest owner turn rather than letting superseded
+  // earlier text permanently override newer permission.
+  const stopCheckText = contract?.ownerStoppedContinuation === false ? latestUser : String(ownerText ?? "");
+  if (stopCheckText && GENERAL_OWNER_STOP_RESTRICTION_RE.test(stopCheckText)) return true;
   const textToCheck = (
     (contract?.localOnly === false && ruleId === "mined_after_fix_verify_and_pr")
+    || (contract?.localOnly === false && contract?.deployAuthorized === true && contract?.deployRevoked === false && ruleId === "mined_after_merge_deploy_and_qa")
     || (contract?.reportOnly === false && ruleId === "mined_after_qa_fix_bugs_and_retest")
   )
     ? latestUser
     : String(ownerText ?? "");
   if (!textToCheck) return false;
-  if (GENERAL_OWNER_STOP_RESTRICTION_RE.test(textToCheck)) return true;
   const specific = RULE_OWNER_RESTRICTION_RE[ruleId];
   if (specific && specific.test(textToCheck)) return true;
   if (ruleId === "mined_after_merge_deploy_and_qa" && contract && contract.deployAuthorized === false && /\b(?:do\s+not|don['’]?t|never|without|hold|wait)\b[^.\n]{0,40}\bdeploy/i.test(textToCheck)) {

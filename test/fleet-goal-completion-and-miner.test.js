@@ -1910,3 +1910,180 @@ test("PR #459 Round 14 regressions: reportOnly blocks open milestone continuatio
   const vDepDel = evaluateGoalCompletion(cDepDel, deployPlusDelete, { pr: { ref: "acme/app#90", state: "MERGED" } });
   assert.equal(vDepDel.verdict, "blocked_on_owner", "destructive later milestone must still be blocked during authorized deploy");
 });
+
+test("PR #459 Round 15 regressions: owner stop blocks mined habits after neutral follow-up, localOnly filters milestone continuations, and unresolved milestones survive the 12-item cap", async () => {
+  // 1. Owner says "Do not continue. Stop working on this." then asks "What is the current status?"
+  //    In Auto mode, persisted ownerStoppedContinuation/autoContinue=false must block mined habits!
+  const stopTmp = tmpDir("openagi-r15-stop-");
+  const stopHome = tmpDir("openagi-r15-home-");
+  const stopClaudeDir = path.join(stopHome, ".claude", "projects", "proj-stop");
+  fs.mkdirSync(stopClaudeDir, { recursive: true });
+  for (let i = 1; i <= 2; i += 1) {
+    fs.writeFileSync(
+      path.join(stopClaudeDir, `sess-${i}.jsonl`),
+      [
+        JSON.stringify({ type: "assistant", message: { content: "Updated the code in parser.js." } }),
+        JSON.stringify({ type: "user", message: { content: "Run the tests, push it, and open a PR with green CI." } })
+      ].join("\n") + "\n"
+    );
+  }
+  const now = Date.parse("2026-12-05T12:00:00.000Z");
+  const stopDelivered = [];
+  const stopThread = {
+    key: "paseo:srv_local.stop_blocks_habit",
+    kind: "paseo",
+    id: "stop_blocks_habit",
+    title: "Fix parser bug",
+    workspace: "/tmp/app",
+    repo: "acme/app",
+    agentStatus: "idle",
+    prRefs: [],
+    lastUserAt: "2026-12-05T11:30:00.000Z",
+    lastAgentAt: "2026-12-05T11:35:00.000Z",
+    lastActivityAt: "2026-12-05T11:35:00.000Z",
+    lastUserText: "Do not continue. Stop working on this.",
+    lastAgentText: "Updated the code in parser.js.",
+    lastAgentFull: "Updated the code in parser.js.",
+    meta: { serverId: "srv_local", historyKnown: true }
+  };
+  let liveThread = stopThread;
+  const stopSup = new FleetSupervisor({
+    dataDir: stopTmp,
+    config: {
+      enabled: true,
+      mode: "auto",
+      paseo: { enabled: true, only: true },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => now,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [liveThread],
+      executor: {
+        deliver: async (req) => { stopDelivered.push(req); return { status: "sent", route: req.route }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  stopSup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(now).toISOString() });
+  stopSup.historyMiner.mine({ homeDir: stopHome, minSessions: 2 });
+  assert.ok(stopSup.historyMiner.listHabits().some((h) => h.id === "mined_after_fix_verify_and_pr"));
+  stopSup.knownThreads.set(stopThread.key, stopThread);
+  stopSup.trackWork({
+    project: "app",
+    goal: "Fix the parser bug",
+    doneCriteria: "Parser fixed",
+    threadKey: stopThread.key,
+    permittedNudges: "resume_owner"
+  });
+  const stoppedContract = stopSup.goalContracts.syncThread(stopThread, { activeGoal: stopSup.activeWork.state.items[0] });
+  assert.equal(stoppedContract.ownerStoppedContinuation, true);
+  assert.equal(stoppedContract.autoContinue, false);
+
+  // Subsequent neutral question: contract retains ownerStoppedContinuation=true & autoContinue=false,
+  // and Auto-mode tick MUST NOT fire mined_after_fix_verify_and_pr!
+  liveThread = {
+    ...stopThread,
+    lastUserAt: "2026-12-05T11:45:00.000Z",
+    lastUserText: "What is the current status?"
+  };
+  stopSup.knownThreads.set(liveThread.key, liveThread);
+  await stopSup.tick({ reason: "test" });
+  assert.equal(
+    stopDelivered.filter((d) => String(d.playbook ?? "").startsWith("precedent:")).length,
+    0,
+    "persisted owner stop must block mined habit fallback after neutral follow-up"
+  );
+  stopSup.stop();
+
+  // 2. Local-only scope filters open milestones: "Open PR" alone is held (waiting/scopeRestricted),
+  //    while mixed ["Open PR", "Local unit tests"] continues ONLY "Local unit tests" with local-only clause!
+  const loBase = {
+    key: "paseo:srv_local.local_only_milestones",
+    title: "Refactor config loader",
+    agentStatus: "idle",
+    lastUserText: "Refactor the config loader and open a PR.",
+    lastAgentFull: "- **Open PR:** not yet started."
+  };
+  const cLo1 = deriveGoalContract(loBase);
+  const cLo2 = deriveGoalContract(
+    { ...loBase, lastUserText: "Keep the changes locally only. Do not push or open a PR." },
+    { existingContract: cLo1 }
+  );
+  assert.equal(cLo2.localOnly, true);
+  const loNeutral = { ...loBase, lastUserText: "What is the current status?" };
+  const cLo3 = deriveGoalContract(loNeutral, { existingContract: cLo2 });
+  assert.equal(cLo3.localOnly, true);
+  const vLoOnlyPr = evaluateGoalCompletion(cLo3, loNeutral);
+  assert.equal(vLoOnlyPr.verdict, "waiting", "Open PR milestone must not be continued under localOnly");
+  assert.equal(vLoOnlyPr.scopeRestricted, true);
+
+  const loMixed = {
+    ...loNeutral,
+    lastAgentFull: "- **Open PR:** not yet started.\n- **Local unit tests:** 1/3 passing."
+  };
+  const cLoMixed = deriveGoalContract(loMixed, { existingContract: cLo3 });
+  const vLoMixed = evaluateGoalCompletion(cLoMixed, loMixed);
+  assert.equal(vLoMixed.verdict, "continue_goal");
+  assert.doesNotMatch(vLoMixed.continuationMessage, /Open PR/i, "disallowed Open PR milestone must be excluded");
+  assert.match(vLoMixed.continuationMessage, /Local unit tests/i, "permitted local verification milestone should continue");
+  assert.match(vLoMixed.continuationMessage, /local-only scope/i, "continuation must carry the local-only restriction");
+
+  // 3. After 12 completed milestones, a 13th open milestone ("Operator documentation: not yet started.")
+  //    must survive the saved checklist cap and prevent verified_done!
+  const capThreadBase = {
+    key: "paseo:srv_local.milestone_cap",
+    title: "Deploy and QA platform update",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and QA platform update.",
+    lastAgentAt: "2026-12-05T10:00:00.000Z",
+    lastAgentFull: [
+      "- **Check 1:** done.",
+      "- **Check 2:** done.",
+      "- **Check 3:** done.",
+      "- **Check 4:** done.",
+      "- **Check 5:** done.",
+      "- **Check 6:** done."
+    ].join("\n")
+  };
+  const cCap1 = deriveGoalContract(capThreadBase);
+  const capReport2 = {
+    ...capThreadBase,
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: [
+      "- **Check 7:** done.",
+      "- **Check 8:** done.",
+      "- **Check 9:** done.",
+      "- **Check 10:** done.",
+      "- **Check 11:** done.",
+      "- **Check 12:** done."
+    ].join("\n")
+  };
+  const cCap2 = deriveGoalContract(capReport2, { existingContract: cCap1 });
+  assert.equal(cCap2.milestones.length, 12);
+  const capReport3 = {
+    ...capThreadBase,
+    lastAgentAt: "2026-12-05T10:10:00.000Z",
+    lastAgentFull: "Deployed to staging. QA passed cleanly.\n- **Operator documentation:** not yet started."
+  };
+  const cCap3 = deriveGoalContract(capReport3, { existingContract: cCap2 });
+  assert.equal(cCap3.milestones.length, 12);
+  assert.ok(
+    cCap3.milestones.some((m) => m.label === "Operator documentation" && m.status === "open"),
+    "newly reported open milestone must be preserved even after 12 completed items"
+  );
+  const vCap3 = evaluateGoalCompletion(cCap3, capReport3);
+  assert.notEqual(vCap3.verdict, "verified_done", "open 13th milestone must prevent premature verified_done");
+  assert.equal(vCap3.verdict, "continue_goal");
+  assert.match(vCap3.continuationMessage, /Operator documentation/i);
+});
