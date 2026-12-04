@@ -32,7 +32,7 @@ const OWNER_STOP_CONTINUATION_RE = /\b(?:(?:do\s+not|don['’]?t|never|stop)\s+(
 
 const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|lookup|probe|unblock|rebase|sync)|check\s+succeeded|i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|unblocked\s+(?:it|the\s+check))\b/i;
 const DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|redeployed\b|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod))\b/i;
-const DEPLOY_NOT_STARTED_RE = /\b(?:deploy(?:ment)?\s+(?:has\s+not\s+started|hasn['’]?t\s+started|never\s+started|not\s+(?:yet\s+)?(?:started|done|run|completed))|not\s+(?:yet\s+)?deployed|qa\s+passed\s+locally|tested\s+locally\s+only)\b/i;
+const DEPLOY_NOT_STARTED_RE = /\b(?:deploy(?:ment)?\s+(?:has\s+not\s+started|hasn['’]?t\s+started|never\s+started|not\s+(?:yet\s+)?(?:started|done|run|completed))|(?:has|have|was|is)\s+not\s+(?:yet\s+)?been\s+(?:re)?deployed|not\s+(?:yet\s+)?deployed|qa\s+passed\s+locally|tested\s+locally\s+only)\b/i;
 const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|qa\s+(?:found|caught|hit)\s+(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)|verified\s+(?:end[- ]to[- ]end|on\s+staging|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
 const QA_NOT_STARTED_RE = /\bqa\s+(?:has\s+not|hasn['’]?t|not\s+yet)\s+(?:started|begun|run|completed|passed|been\s+(?:run|started|completed))\b/i;
 const QA_BUGS_FOUND_RE = /\b(?:qa\s+(?:failed\b|(?:found|caught|hit)(?!\s+(?:0|zero|no)\b))|(?<!\b(?:0|zero|no)\s+)(?:bugs?|regressions?)\s+(?:found|remaining|during\s+qa)|failed\s+(?:on\s+staging|during\s+qa|live\s+qa)|still\s+broken\s+on\s+staging|regression\s+found\s+in\s+qa)\b/i;
@@ -272,16 +272,32 @@ export function deriveGoalContract(
     || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.goal ?? "")
     || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.doneCriteria ?? "");
   const deployScopeText = goalChanged && activeGoal?.goal ? intentForWorkflow : combinedIntent;
-  const deployRevoked = localOnly
-    || NO_DEPLOY_APPROVED_RE.test(latestOwnerText)
+  const currentOwnerDigest = shortHash(JSON.stringify({ at: thread?.lastUserAt ?? null, text: latestOwnerText }));
+  let goalBoundaryOwnerDigest = existingContract?.goalBoundaryOwnerDigest ?? null;
+  if (goalChanged) {
+    goalBoundaryOwnerDigest = currentOwnerDigest;
+  } else if (goalBoundaryOwnerDigest && currentOwnerDigest !== goalBoundaryOwnerDigest) {
+    goalBoundaryOwnerDigest = null;
+  }
+  const ownerTextIsFreshForGoal = !goalChanged && (!goalBoundaryOwnerDigest || currentOwnerDigest !== goalBoundaryOwnerDigest);
+  const explicitDeployRevokeNow = localOnly
+    || (ownerTextIsFreshForGoal && NO_DEPLOY_APPROVED_RE.test(latestOwnerText))
     || NO_DEPLOY_APPROVED_RE.test(activeGoal?.goal ?? "")
     || NO_DEPLOY_APPROVED_RE.test(activeGoal?.doneCriteria ?? "");
+  const explicitDeployReauthNow = !explicitDeployRevokeNow
+    && ownerTextIsFreshForGoal
+    && AUTHORIZED_DEPLOY_RE.test(latestOwnerText);
+  const deployRevoked = explicitDeployRevokeNow
+    ? true
+    : (goalChanged || explicitDeployReauthNow)
+      ? false
+      : Boolean(existingContract?.deployRevoked);
   const deployAuthorized = deployRevoked
     ? false
     : Boolean(
-      (!goalChanged && AUTHORIZED_DEPLOY_RE.test(latestOwnerText) && !NO_DEPLOY_APPROVED_RE.test(latestOwnerText))
+      explicitDeployReauthNow
       || (!goalChanged && existingContract?.deployAuthorized)
-      || (AUTHORIZED_DEPLOY_RE.test(deployScopeText) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
+      || ((!existingContract || goalChanged) && AUTHORIZED_DEPLOY_RE.test(deployScopeText) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
     );
 
   const stages = stagesForWorkflow(workflowKind, { featureFlagRollout });
@@ -324,7 +340,7 @@ export function deriveGoalContract(
   // verified deploy/build identity and PR head so any subsequent redeploy or
   // new PR head invalidates cached QA confirmation until the new build is QA'd.
   const deployedNow = !reportStaleForCurrentContext
-    && DEPLOYED_EVIDENCE_RE.test(latestReport)
+    && hasAffirmativeSentenceMatch(latestReport, DEPLOYED_EVIDENCE_RE)
     && !DEPLOY_NOT_STARTED_RE.test(latestReport);
   const deployedConfirmed = (DEPLOY_NOT_STARTED_RE.test(latestReport) || reportPreDatesPrHead)
     ? false
@@ -355,12 +371,18 @@ export function deriveGoalContract(
     : null;
 
   // Merge extracted milestones onto existing milestones (discarding obsolete
-  // milestones from a previous goal when the authoritative goal changes).
+  // milestones from a previous goal when the authoritative goal changes, and
+  // preserving existing status across purely informational "noted" updates).
   const milestoneMap = new Map(
     goalChanged ? [] : (existingContract?.milestones ?? []).map((m) => [m.label.toLowerCase(), { ...m }])
   );
   for (const ms of extractedMilestones) {
-    milestoneMap.set(ms.label.toLowerCase(), ms);
+    const k = ms.label.toLowerCase();
+    const prev = milestoneMap.get(k);
+    const status = ms.status === "noted" && prev && (prev.status === "open" || prev.status === "blocked_on_owner" || prev.status === "done")
+      ? prev.status
+      : ms.status;
+    milestoneMap.set(k, { ...ms, status });
   }
   // When a subsequent report explicitly declares affirmative full goal completion
   // without naming any open/blocked milestone, reconcile previously open or
@@ -419,6 +441,7 @@ export function deriveGoalContract(
     testflightOnly,
     localOnly,
     reportOnly,
+    deployRevoked,
     deployAuthorized,
     deployedConfirmed,
     lastDeployMarker: currentDeployMarker,
@@ -428,6 +451,7 @@ export function deriveGoalContract(
     lastReportDigest: currentReportDigest,
     lastReportPrHead: reportPreDatesPrHead ? (existingContract?.lastReportPrHead ?? prHead) : prHead,
     goalBoundaryReportDigest,
+    goalBoundaryOwnerDigest,
     stalePrHeadReportDigest,
     autoContinue,
     continuationCount: goalChanged ? 0 : Number(existingContract?.continuationCount ?? 0),
@@ -627,7 +651,7 @@ export function evaluateGoalCompletion(
       ? Boolean(classified?.readiness ? classified.readiness.ready : prReadiness(pr).ready)
       : false;
     const deployNotStarted = Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText);
-    const deployedNow = !reportStaleForPrHead && Boolean(effectiveText) && DEPLOYED_EVIDENCE_RE.test(effectiveText) && !deployNotStarted;
+    const deployedNow = !reportStaleForPrHead && Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, DEPLOYED_EVIDENCE_RE) && !deployNotStarted;
     const deployed = !reportStaleForPrHead && (Boolean(contract.deployedConfirmed) || deployedNow) && !deployNotStarted;
     const qaNotStarted = !reportStaleForPrHead && Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText);
     const hasUnresolvedQaBugs = !reportStaleForPrHead && Boolean(effectiveText) && hasUnresolvedQaBugsIn(effectiveText);
@@ -790,7 +814,13 @@ export function evaluateGoalCompletion(
     };
   }
 
-  return { verdict: "waiting", currentStage: contract.currentStage, openMilestones, reason: "no unfinished milestone trigger" };
+  return {
+    verdict: "waiting",
+    ...(reportPreDatesGoalEdit || reportStaleForPrHead ? { staleReport: true } : {}),
+    currentStage: contract.currentStage,
+    openMilestones,
+    reason: "no unfinished milestone trigger"
+  };
 }
 
 function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMilestones, maxContinuations, reason }) {

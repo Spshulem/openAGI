@@ -1618,3 +1618,150 @@ test("PR #459 Round 11 regressions: new PR head invalidates unchanged QA report,
   assert.equal(pmDelivered[0].playbook, "goal-contract-continue");
   pmSup.stop();
 });
+
+test("PR #459 Round 12 regressions: persistent deploy revocation across neutral follow-ups, negated deployment evidence, informational milestone status preservation, and goal-boundary suppression of mined habits", async () => {
+  // 1. Deploy revocation persists across neutral follow-ups ("What is the current status?") until owner explicitly reauthorizes!
+  const revBase = {
+    key: "paseo:srv_local.revoke_persist",
+    title: "Deploy to staging and QA",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and QA.",
+    lastAgentFull: "PR #55 merged."
+  };
+  const cRev1 = deriveGoalContract(revBase);
+  assert.equal(cRev1.deployAuthorized, true);
+  const cRev2 = deriveGoalContract(
+    { ...revBase, lastUserText: "Do not deploy. Only report the current status." },
+    { existingContract: cRev1 }
+  );
+  assert.equal(cRev2.deployRevoked, true);
+  assert.equal(cRev2.deployAuthorized, false);
+  const cRev3 = deriveGoalContract(
+    { ...revBase, lastUserText: "What is the current status?" },
+    { existingContract: cRev2 }
+  );
+  assert.equal(cRev3.deployRevoked, true, "neutral follow-up must preserve explicit deploy revocation");
+  assert.equal(cRev3.deployAuthorized, false);
+  const vRev3 = evaluateGoalCompletion(cRev3, { ...revBase, lastUserText: "What is the current status?" }, { pr: { ref: "acme/app#55", state: "MERGED" } });
+  assert.equal(vRev3.verdict, "awaiting_owner_gate");
+  assert.equal(vRev3.ownerGate, "deploy_approval");
+  // Explicit owner reauthorization restores deployAuthorized!
+  const cRev4 = deriveGoalContract(
+    { ...revBase, lastUserText: "Approved — deploy to staging and QA now." },
+    { existingContract: cRev3 }
+  );
+  assert.equal(cRev4.deployRevoked, false);
+  assert.equal(cRev4.deployAuthorized, true);
+
+  // 2. "The build has not been deployed to staging. QA passed cleanly." must NOT set deployedConfirmed/qaConfirmed or verified_done!
+  const negDeployThread = {
+    key: "paseo:srv_local.neg_deploy_ev",
+    title: "Deploy to staging and QA",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and QA.",
+    lastAgentFull: "The build has not been deployed to staging. QA passed cleanly."
+  };
+  const cNegDep = deriveGoalContract(negDeployThread);
+  assert.equal(cNegDep.deployedConfirmed, false);
+  assert.equal(cNegDep.qaConfirmed, false);
+  assert.notEqual(evaluateGoalCompletion(cNegDep, negDeployThread).verdict, "verified_done");
+
+  // 3. Informational milestone update ("- **E0:** dataset path is /tmp/e0.jsonl.") preserves prior `open` status!
+  const infoBase = {
+    key: "paseo:srv_local.info_ms",
+    title: "Training E0",
+    agentStatus: "idle",
+    lastUserText: "Train E0 benchmark.",
+    lastAgentFull: "- **E0:** not yet started."
+  };
+  const cInfo1 = deriveGoalContract(infoBase);
+  assert.equal(cInfo1.milestones.find((m) => m.label === "E0")?.status, "open");
+  const infoTurn2 = { ...infoBase, lastAgentFull: "- **E0:** dataset path is /tmp/e0.jsonl." };
+  const cInfo2 = deriveGoalContract(infoTurn2, { existingContract: cInfo1 });
+  assert.equal(cInfo2.milestones.find((m) => m.label === "E0")?.status, "open", "informational update must preserve open milestone status");
+  assert.equal(evaluateGoalCompletion(cInfo2, infoTurn2).verdict, "continue_goal");
+
+  // 4. Pre-edit report after ActiveWork goal replacement must NOT trigger mined_after_fix_verify_and_pr habit!
+  const now = Date.parse("2026-12-05T04:00:00.000Z");
+  const hbDir = tmpDir("round12-habit-boundary-");
+  const hbHome = tmpDir("round12-habit-home-");
+  const claudeDir = path.join(hbHome, ".claude", "projects", "demo");
+  fs.mkdirSync(claudeDir, { recursive: true });
+  for (const sid of ["f1", "f2"]) {
+    fs.writeFileSync(
+      path.join(claudeDir, `${sid}.jsonl`),
+      [
+        JSON.stringify({ type: "assistant", message: { content: "Updated the code in parser.js." } }),
+        JSON.stringify({ type: "user", message: { content: "Run the tests and open a PR." } })
+      ].join("\n") + "\n"
+    );
+  }
+  const hbDelivered = [];
+  const hbThread = {
+    key: "paseo:srv_local.habit_boundary",
+    kind: "paseo",
+    id: "habit_boundary",
+    title: "Parser work",
+    repo: "acme/app",
+    agentStatus: "idle",
+    prRefs: [],
+    lastUserAt: new Date(now - 90 * 60_000).toISOString(),
+    lastUserText: "Fix the parser.",
+    lastAgentAt: new Date(now - 30 * 60_000).toISOString(),
+    lastActivityAt: new Date(now - 30 * 60_000).toISOString(),
+    lastAgentText: "Updated the code in parser.js.",
+    lastAgentFull: "Updated the code in parser.js.",
+    meta: { serverId: "srv_local", historyKnown: true }
+  };
+  const hbSup = new FleetSupervisor({
+    dataDir: hbDir,
+    config: {
+      enabled: true,
+      mode: "auto",
+      paseo: { enabled: true, only: true },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => now,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [hbThread],
+      executor: {
+        deliver: async (req) => { hbDelivered.push(req); return { status: "sent", route: req.route }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  hbSup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(now).toISOString() });
+  hbSup.historyMiner.mine({ homeDir: hbHome, minSessions: 2 });
+  assert.ok(hbSup.historyMiner.listHabits().some((h) => h.id === "mined_after_fix_verify_and_pr"));
+  hbSup.knownThreads.set(hbThread.key, hbThread);
+  hbSup.trackWork({
+    project: "app",
+    goal: "Fix the parser",
+    doneCriteria: "Parser fixed",
+    threadKey: hbThread.key,
+    permittedNudges: "resume_owner"
+  });
+  hbSup.goalContracts.syncThread(hbThread, { activeGoal: hbSup.activeWork.state.items[0] });
+  // Owner replaces the goal BEFORE agent posts a new reply!
+  hbSup.activeWork.state.items[0].goal = "Investigate memory usage and deliver an audit report";
+  hbSup.activeWork.state.items[0].goalUpdatedAt = new Date(now - 5 * 60_000).toISOString();
+  hbSup.activeWork._save?.();
+  await hbSup.tick({ reason: "test" });
+  assert.equal(
+    hbDelivered.filter((d) => String(d.playbook ?? "").startsWith("precedent:")).length,
+    0,
+    "pre-edit report must not trigger mined habit after authoritative goal replacement"
+  );
+  hbSup.stop();
+});

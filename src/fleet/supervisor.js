@@ -5931,7 +5931,7 @@ export class FleetSupervisor {
       // If no structured GoalContract stage fired, consult active non-advisory
       // mined owner workflow habits (e.g. after-fix verify/PR, QA bugfix loop)
       // while honoring ActiveWork permissions, cooldowns, and Hard Red Lines.
-      if (verdict.verdict === "waiting" && !verdict.scopeRestricted && activeGoalAllowsAutoContinue && this.mode === "auto" && allowsAutonomousPaseoAction(thread, config)) {
+      if (verdict.verdict === "waiting" && !verdict.scopeRestricted && !verdict.staleReport && activeGoalAllowsAutoContinue && this.mode === "auto" && allowsAutonomousPaseoAction(thread, config)) {
         if (decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action))) continue;
         const matchedHabit = this.historyMiner.matchHabitForThread(thread, {
           precedentStore: this.precedentMemory,
