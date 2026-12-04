@@ -78,4 +78,70 @@ final class CodingWorkspaceModelsTests: XCTestCase {
             "5 new · 1 updated · 2 deduped · 3 secrets redacted"
         )
     }
+
+    func testDecodesSlice3LiveControlEnvelopes() throws {
+        let queueJSON = """
+        {
+          "chatId": "chat_019ad500-1111-7000-8000-000000000001",
+          "items": [
+            {
+              "requestId": "req_1",
+              "chatId": "chat_019ad500-1111-7000-8000-000000000001",
+              "text": "Run tests",
+              "senderDevice": "iphone",
+              "status": "queued",
+              "revision": 2,
+              "queuePosition": 1,
+              "heldBy": null,
+              "error": null
+            }
+          ]
+        }
+        """
+        let queue = try JSONDecoder().decode(CodingQueueResponse.self, from: Data(queueJSON.utf8))
+        XCTAssertEqual(queue.items.count, 1)
+        XCTAssertEqual(queue.items[0].status, "queued")
+        XCTAssertEqual(queue.items[0].revision, 2)
+
+        let approvalsJSON = """
+        {
+          "approvals": [
+            {
+              "approvalId": "apr_01",
+              "chatId": "chat_019ad500-1111-7000-8000-000000000001",
+              "sourceKind": "paseo",
+              "kind": "tool",
+              "title": "Run npm test",
+              "command": "npm test",
+              "filePath": null,
+              "options": ["approve", "deny"],
+              "readOnlyExternal": false,
+              "externalGuidance": null,
+              "status": "pending",
+              "revision": 1
+            }
+          ]
+        }
+        """
+        let approvals = try JSONDecoder().decode(CodingApprovalsResponse.self, from: Data(approvalsJSON.utf8))
+        XCTAssertEqual(approvals.approvals.count, 1)
+        XCTAssertFalse(approvals.approvals[0].readOnlyExternal)
+
+        let diffJSON = """
+        {
+          "ok": true,
+          "branch": "fix/idem",
+          "files": [
+            { "path": "src/app.js", "status": "M", "additions": 4, "deletions": 1, "binary": false }
+          ],
+          "fileCount": 1,
+          "diff": "+const x = 1;",
+          "truncated": false
+        }
+        """
+        let diff = try JSONDecoder().decode(CodingWorktreeDiff.self, from: Data(diffJSON.utf8))
+        XCTAssertTrue(diff.ok)
+        XCTAssertEqual(diff.fileCount, 1)
+        XCTAssertEqual(diff.files.first?.path, "src/app.js")
+    }
 }

@@ -1,0 +1,369 @@
+// Single-writer CodingWriteRouter: every live turn to a canonical coding chat
+// passes through here. Performs fail-closed external writer preflight (Codex
+// locks, codexAppOwned/codexExecBarred, Claude peer/Conductor, Paseo ownership,
+// host reachability) and enforces monotonic WriterLeaseManager fencing tokens.
+
+import fs from "node:fs";
+import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred } from "../fleet/contracts.js";
+import { LeaseConflictError } from "./leases.js";
+import { StreamingSecretRedactor, redactCodingText, stripSecretFields } from "./redact.js";
+
+export class WriteRouteRefusedError extends Error {
+  constructor(code, message, { status = 409, retryable = false, detail = null } = {}) {
+    super(message);
+    this.name = "WriteRouteRefusedError";
+    this.code = code;
+    this.status = status;
+    this.retryable = retryable;
+    this.detail = detail;
+  }
+}
+
+export class CodingWriteRouter {
+  constructor({
+    store,
+    leaseManager,
+    runners = {},
+    isHostOnline = () => true,
+    readCodexWriterLocks = () => new Set(),
+    readClaudeLivePeers = () => new Map(),
+    isDirectory = (dir) => { try { return Boolean(dir && fs.statSync(dir).isDirectory()); } catch { return false; } },
+    onEvent = () => {}
+  } = {}) {
+    if (!store) throw new Error("CodingWriteRouter requires store.");
+    if (!leaseManager) throw new Error("CodingWriteRouter requires leaseManager.");
+    this.store = store;
+    this.leaseManager = leaseManager;
+    this.runners = new Map(Object.entries(runners));
+    this.isHostOnline = isHostOnline;
+    this.readCodexWriterLocks = readCodexWriterLocks;
+    this.readClaudeLivePeers = readClaudeLivePeers;
+    this.isDirectory = isDirectory;
+    this.onEvent = onEvent;
+    this.inFlightRequests = new Map();
+  }
+
+  registerRunner(name, runner) {
+    this.runners.set(String(name).toLowerCase(), runner);
+  }
+
+  hasRunner(chat) {
+    const runnerKey = String(chat?.executionBinding?.runner ?? chat?.provider ?? "").toLowerCase();
+    const runner = this.runners.get(runnerKey);
+    if (!runner || typeof runner.sendTurn !== "function") return false;
+    if (typeof runner.canHandle === "function" && !runner.canHandle(chat)) return false;
+    return true;
+  }
+
+  async preflight(chat) {
+    if (!chat) {
+      throw new WriteRouteRefusedError("chat_not_found", "Chat not found.", { status: 404 });
+    }
+    if (chat.executionState === "history_only") {
+      throw new WriteRouteRefusedError(
+        "history_only",
+        "Chat is read-only imported history; verify resume or start a follow-up chat.",
+        { status: 409, detail: chat.historyOnlyReason ?? "unverified" }
+      );
+    }
+
+    const hostNodeId = chat.executionBinding?.hostNodeId ?? chat.hostNodeId ?? "local";
+    if (!this.isHostOnline(hostNodeId)) {
+      throw new WriteRouteRefusedError(
+        "host_offline",
+        `Host ${hostNodeId} is currently offline; turn held safely in hub queue.`,
+        { status: 503, retryable: true }
+      );
+    }
+
+    const runnerKey = String(chat.executionBinding?.runner ?? chat.provider ?? "").toLowerCase();
+    const externalRef = chat.executionBinding?.externalRef ?? null;
+    const workspace = chat.workspaceId
+      ? this.store.listWorkspaces().find((w) => w.workspaceId === chat.workspaceId) ?? null
+      : null;
+
+    if (runnerKey === "codex") {
+      const locks = await this.readCodexWriterLocks(hostNodeId);
+      if (locks instanceof Set ? locks.has(externalRef) : Boolean(locks?.[externalRef])) {
+        throw new WriteRouteRefusedError("writer_locked", "Codex session is locked by another writer.", { status: 409 });
+      }
+      const shape = { kind: "codex", meta: chat.metadata ?? {} };
+      if (chat.metadata?.originator === CONDUCTOR_CODEX_ORIGINATOR) {
+        throw new WriteRouteRefusedError("writer_locked", "Conductor-owned Codex thread cannot be resumed directly.", { status: 409 });
+      }
+      if (codexAppOwned(shape) || codexExecBarred(shape)) {
+        throw new WriteRouteRefusedError("writer_locked", "Codex CLI ownership is unverified or app-owned.", { status: 409 });
+      }
+      if (workspace?.cwd && !(await this.isDirectory(workspace.cwd, hostNodeId))) {
+        throw new WriteRouteRefusedError("cwd_missing", "Workspace directory no longer exists on host.", { status: 409 });
+      }
+    }
+
+    if (runnerKey === "claude") {
+      if (chat.metadata?.conductorHosted === true || chat.metadata?.entrypoint === "sdk-ts") {
+        throw new WriteRouteRefusedError("writer_locked", "Conductor-hosted Claude session cannot be resumed directly.", { status: 409 });
+      }
+      const peers = await this.readClaudeLivePeers(hostNodeId);
+      if (chat.executionState === "verified_resumable" && peers instanceof Map && peers.has(externalRef)) {
+        throw new WriteRouteRefusedError("writer_locked", "A live Claude process already holds this session; use peer-relay.", { status: 409 });
+      }
+    }
+
+    if (runnerKey === "direct") {
+      // Direct runner must never collide with an external writer lock on the
+      // same native session id.
+      const nativeCodexId = chat.metadata?.nativeSessionId ?? externalRef;
+      const locks = await this.readCodexWriterLocks(hostNodeId);
+      if (nativeCodexId && (locks instanceof Set ? locks.has(nativeCodexId) : Boolean(locks?.[nativeCodexId]))) {
+        throw new WriteRouteRefusedError("writer_locked", "External writer active on native session; direct write refused.", { status: 409 });
+      }
+    }
+
+    const runner = this.runners.get(runnerKey);
+    if (!runner || typeof runner.sendTurn !== "function") {
+      throw new WriteRouteRefusedError(
+        "runner_unavailable",
+        `No live runner registered for '${runnerKey || "unknown"}'.`,
+        { status: 501 }
+      );
+    }
+    if (typeof runner.canHandle === "function" && !runner.canHandle(chat)) {
+      throw new WriteRouteRefusedError(
+        "runner_host_mismatch",
+        `Live runner '${runnerKey}' cannot target host '${hostNodeId}' (${externalRef ?? "unbound"}).`,
+        { status: 501 }
+      );
+    }
+    return { runnerKey, runner, hostNodeId, workspace };
+  }
+
+  async sendTurn({ chatId, requestId, text, senderDevice = "mac", activeTurnBehavior = "queue", signal = null } = {}) {
+    const inflightKey = chatId && requestId ? `${chatId}\0${requestId}` : null;
+    if (inflightKey && this.inFlightRequests.has(inflightKey)) {
+      return await this.inFlightRequests.get(inflightKey);
+    }
+    const work = this._executeTurn({ chatId, requestId, text, senderDevice, activeTurnBehavior, signal });
+    if (inflightKey) this.inFlightRequests.set(inflightKey, work);
+    try {
+      return await work;
+    } finally {
+      if (inflightKey && this.inFlightRequests.get(inflightKey) === work) {
+        this.inFlightRequests.delete(inflightKey);
+      }
+    }
+  }
+
+  async _executeTurn({ chatId, requestId, text, senderDevice = "mac", activeTurnBehavior = "queue", signal = null } = {}) {
+    let chat = this.store.getChat(chatId);
+    let { runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat);
+
+    const lease = this.leaseManager.acquire({
+      chatId,
+      holderKind: `${chat.executionState}:${runnerKey}`,
+      hostNodeId,
+      requestId
+    });
+    if (lease?.reentrant) {
+      throw new LeaseConflictError(
+        "lease_held",
+        `Writer lease for chat ${chatId} is already active for request ${requestId}.`,
+        { holder: lease, retryable: true }
+      );
+    }
+
+    const turnController = new AbortController();
+    const forwardCallerAbort = () => turnController.abort(signal?.reason);
+    if (signal) {
+      if (signal.aborted) turnController.abort(signal.reason);
+      else signal.addEventListener("abort", forwardCallerAbort, { once: true });
+    }
+
+    let leaseLostError = null;
+    let leaseInterruptPromise = null;
+    let leaseInterruptError = null;
+    const ttlMs = Math.max(1000, Number(this.leaseManager.defaultTtlMs) || 600_000);
+    const renewEveryMs = Math.max(25, Math.floor(ttlMs / 4));
+    const renewTimer = setInterval(() => {
+      try {
+        this.leaseManager.renew({ chatId, leaseId: lease.leaseId, ttlMs });
+      } catch (err) {
+        leaseLostError = err;
+        clearInterval(renewTimer);
+        if (typeof runner.interruptTurn === "function") {
+          leaseInterruptPromise = Promise.resolve()
+            .then(() => runner.interruptTurn({ chat }))
+            .then((res) => {
+              if (res && res.ok === false) {
+                throw new Error(`interruption_failed: ${res.reason ?? "unconfirmed"}`);
+              }
+            })
+            .catch((iErr) => {
+              leaseInterruptError = iErr instanceof Error ? iErr : new Error(String(iErr));
+            });
+        } else if (typeof runner.interrupt === "function") {
+          leaseInterruptPromise = Promise.resolve()
+            .then(() => runner.interrupt(chatId))
+            .catch((iErr) => {
+              leaseInterruptError = iErr instanceof Error ? iErr : new Error(String(iErr));
+            });
+        }
+        turnController.abort(err);
+      }
+    }, renewEveryMs);
+    renewTimer.unref?.();
+
+    try {
+      // Revalidate binding AFTER acquiring write authority so a failover that
+      // completed during async preflight never dispatches to a parked predecessor.
+      const freshChat = this.store.getChat(chatId);
+      if (!freshChat) {
+        throw new WriteRouteRefusedError("chat_not_found", `Unknown chatId: ${chatId}`, { status: 404 });
+      }
+      const bindingChanged = JSON.stringify(freshChat.executionBinding ?? null) !== JSON.stringify(chat.executionBinding ?? null)
+        || freshChat.executionState !== chat.executionState
+        || freshChat.workspaceId !== chat.workspaceId;
+      if (bindingChanged) {
+        chat = freshChat;
+        ({ runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat));
+      }
+      await this.store.appendEvent(chatId, {
+        type: "message",
+        role: "user",
+        text,
+        executedBy: `${chat.executionState}:${runnerKey}`,
+        sourceEventKey: `openagi:${chatId}:${requestId}:user`
+      }, { dedupe: true });
+
+      if (turnController.signal.aborted) {
+        const err = new Error("Turn cancelled before runner dispatch.");
+        err.code = "turn_cancelled";
+        throw err;
+      }
+      if (leaseLostError) throw leaseLostError;
+      this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
+
+      const deltaRedactor = new StreamingSecretRedactor();
+      let lastDeltaShape = "string";
+      const emitSafeDelta = (rawDelta) => {
+        if (typeof rawDelta === "string") {
+          lastDeltaShape = "string";
+          const safe = deltaRedactor.push(rawDelta);
+          if (safe) this.onEvent("coding-event", { chatId, requestId, delta: safe });
+          return;
+        }
+        if (rawDelta && typeof rawDelta === "object") {
+          if (typeof rawDelta.delta === "string") {
+            lastDeltaShape = "delta_obj";
+            const safe = deltaRedactor.push(rawDelta.delta);
+            if (safe) {
+              const sanitized = stripSecretFields(rawDelta).value;
+              this.onEvent("coding-event", {
+                chatId,
+                requestId,
+                delta: {
+                  ...sanitized,
+                  delta: safe,
+                  ...(typeof rawDelta.text === "string" ? { text: deltaRedactor.emittedText() } : {})
+                }
+              });
+            }
+            return;
+          }
+          if (typeof rawDelta.text === "string") {
+            lastDeltaShape = "text_obj";
+            const safe = deltaRedactor.push(rawDelta.text);
+            if (safe) {
+              const sanitized = stripSecretFields(rawDelta).value;
+              this.onEvent("coding-event", { chatId, requestId, delta: { ...sanitized, text: safe } });
+            }
+            return;
+          }
+          this.onEvent("coding-event", { chatId, requestId, delta: stripSecretFields(rawDelta).value });
+        }
+      };
+
+      const result = await runner.sendTurn({
+        chat,
+        workspace,
+        requestId,
+        text,
+        senderDevice,
+        activeTurnBehavior,
+        fencingToken: lease.fencingToken,
+        signal: turnController.signal,
+        onDelta: (delta) => {
+          if (leaseLostError) throw leaseLostError;
+          this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
+          emitSafeDelta(delta);
+        }
+      });
+
+      if (leaseLostError) throw leaseLostError;
+      this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
+
+      const flushedDelta = deltaRedactor.flush();
+      if (flushedDelta.delta) {
+        const finalPayload = lastDeltaShape === "delta_obj"
+          ? { delta: flushedDelta.delta, text: flushedDelta.text }
+          : (lastDeltaShape === "text_obj" ? { text: flushedDelta.delta } : flushedDelta.delta);
+        this.onEvent("coding-event", { chatId, requestId, delta: finalPayload });
+      }
+
+      if (result?.replyText) {
+        await this.store.appendEvent(chatId, {
+          type: "message",
+          role: "assistant",
+          text: result.replyText,
+          executedBy: `${chat.executionState}:${runnerKey}`,
+          sourceEventKey: `openagi:${chatId}:${requestId}:assistant`,
+          ...(Array.isArray(result.toolCalls) ? { toolCalls: result.toolCalls } : {})
+        }, { dedupe: true });
+      }
+
+      const safeResult = result && typeof result === "object"
+        ? stripSecretFields(result).value
+        : (typeof result === "string" ? redactCodingText(result).text : result);
+
+      return {
+        ok: true,
+        chatId,
+        requestId,
+        fencingToken: lease.fencingToken,
+        runner: runnerKey,
+        result: safeResult
+      };
+    } catch (err) {
+      if (leaseInterruptPromise) {
+        await leaseInterruptPromise;
+      }
+      if (leaseLostError) {
+        if (leaseInterruptError && typeof leaseLostError === "object") {
+          leaseLostError.interruptionFailed = true;
+          leaseLostError.interruptionError = leaseInterruptError;
+        }
+        throw leaseLostError;
+      }
+      if (err instanceof LeaseConflictError || err instanceof WriteRouteRefusedError) throw err;
+      throw err;
+    } finally {
+      clearInterval(renewTimer);
+      if (signal) signal.removeEventListener("abort", forwardCallerAbort);
+      if (leaseInterruptPromise) {
+        await leaseInterruptPromise;
+      }
+      this.leaseManager.release({ chatId, leaseId: lease.leaseId });
+    }
+  }
+
+  async interruptActiveTurn(chatId) {
+    const chat = this.store.getChat(chatId);
+    if (!chat) return { ok: false, reason: "not_found" };
+    const runnerKey = String(chat.executionBinding?.runner ?? chat.provider ?? "").toLowerCase();
+    const runner = this.runners.get(runnerKey);
+    if (typeof runner?.interruptTurn === "function") {
+      await runner.interruptTurn({ chat });
+      return { ok: true };
+    }
+    return { ok: false, reason: "interrupt_unsupported" };
+  }
+}
