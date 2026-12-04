@@ -360,8 +360,10 @@ export class CodexDirectDriver {
       const cancelErr = Object.assign(new Error("codex_cancelled"), { code: "codex_cancelled" });
       for (const entry of pendingRpc.values()) entry.reject(cancelErr);
       pendingRpc.clear();
+      const assistantMessages = buildAssistantMessages();
       resolveTurn({
         text: flushed.text,
+        ...(assistantMessages.length > 0 ? { assistantMessages } : {}),
         nativeSessionId: activeThreadId,
         resumeCommand: activeThreadId ? `codex resume ${activeThreadId}` : null,
         interrupted: true,

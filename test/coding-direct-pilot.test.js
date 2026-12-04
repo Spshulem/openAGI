@@ -3167,3 +3167,101 @@ test("PR #429 round-21 regression: native-keyed direct Claude replies do not inf
     ["Done.", "Done.", "Done."]
   );
 });
+
+test("PR #429 round-22 regression: escalated Codex cancellation preserves constituent assistantMessages for native import reconciliation", async (t) => {
+  const { runImport } = await import("../src/coding/importers/index.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-direct-r22-"));
+  const workDir = path.join(tmp, "repo");
+  fs.mkdirSync(workDir, { recursive: true });
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const tid = "019b0000-0000-7000-8000-000000000922";
+  const proj = store.upsertProject({ name: "CodexCancel22", rootPath: workDir, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: workDir });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Escalated Cancel Constituent Messages",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", externalRef: `direct:codex:${tid}`, mode: "direct_owned", nativeSessionId: tid },
+    provenance: [{ sourceKind: "codex", hostNodeId: "local", externalId: tid, role: "primary_writer" }]
+  });
+
+  const ac = new AbortController();
+  const driver = new CodexDirectDriver({
+    killGraceMs: 60,
+    transportFactory: async () => {
+      let onMsg = null;
+      return {
+        send: (msg) => {
+          if (msg.method === "initialize") {
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2 } }));
+          } else if (msg.method === "thread/resume" || msg.method === "thread/start") {
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { threadId: tid } }));
+          } else if (msg.method === "turn/start") {
+            queueMicrotask(() => {
+              onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { turnId: "t_22" } });
+              onMsg?.({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { itemId: "m1", delta: "Inspecting." } });
+              onMsg?.({ jsonrpc: "2.0", method: "item/completed", params: { item: { id: "m1", type: "agentMessage", text: "Inspecting." }, timestamp: "2026-12-04T01:20:00.000Z" } });
+              onMsg?.({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { itemId: "m2", delta: "Changing files." } });
+              onMsg?.({ jsonrpc: "2.0", method: "item/completed", params: { item: { id: "m2", type: "agentMessage", text: "Changing files." }, timestamp: "2026-12-04T01:20:02.000Z" } });
+              // Abort while child ignores turn/interrupt so escalation timer calls resolveInterrupted()
+              ac.abort();
+            });
+          }
+        },
+        onMessage: (fn) => { onMsg = fn; return () => { onMsg = null; }; },
+        onError: () => () => {},
+        onExit: () => () => {},
+        close: async () => {}
+      };
+    }
+  });
+
+  const mgr = new DirectRunnerManager({
+    store,
+    approvalStore: new CodingApprovalStore({ dir: path.join(tmp, "apr-22") }),
+    dataDir: path.join(tmp, "data"),
+    getAllowedNodes: () => new Set(["local"]),
+    codexDriver: driver
+  });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: new WriterLeaseManager({ dir: path.join(tmp, "leases-22") }),
+    runners: { direct: mgr.asWriteRunner() }
+  });
+
+  const turnRes = await router.sendTurn({ chatId: chat.chatId, requestId: "req_cancel_22", text: "Do two steps", signal: ac.signal });
+  assert.equal(turnRes.result?.interrupted, true);
+  assert.deepEqual(
+    store.readAllEvents(chat.chatId).filter((e) => e.role === "assistant").map((e) => e.text),
+    ["Inspecting.", "Changing files."],
+    "escalated cancellation must preserve constituent assistant message boundaries"
+  );
+
+  // Native Codex rollout import must reconcile cleanly with 0 duplicates!
+  const codexHome = path.join(tmp, "codex-r22");
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "04");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(rolloutDir, `rollout-2026-12-04T01-20-00-${tid}.jsonl`),
+    [
+      JSON.stringify({ type: "session_meta", timestamp: "2026-12-04T01:20:00.000Z", payload: { id: tid, cwd: workDir } }),
+      JSON.stringify({ type: "response_item", timestamp: "2026-12-04T01:20:00.000Z", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Inspecting." }] } }),
+      JSON.stringify({ type: "response_item", timestamp: "2026-12-04T01:20:02.000Z", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Changing files." }] } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const imp = await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  assert.equal(imp.counts.eventsAppended, 0, "native rollout import after escalated cancellation must append 0 duplicate assistant messages");
+  assert.deepEqual(
+    store.readAllEvents(chat.chatId).filter((e) => e.role === "assistant").map((e) => e.text),
+    ["Inspecting.", "Changing files."]
+  );
+});
