@@ -511,21 +511,27 @@ struct FleetPreferences: Decodable, Equatable {
   let mergePolicy: String?
   let allowAdminMergeOnOwnerApproval: Bool
   let cadence: String?
+  let defaultPermittedNudges: String?
+  let autoSlices: [String: String]
 
   enum CodingKeys: String, CodingKey {
-    case autoApprove, mergePolicy, allowAdminMergeOnOwnerApproval, cadence
+    case autoApprove, mergePolicy, allowAdminMergeOnOwnerApproval, cadence, defaultPermittedNudges, autoSlices
   }
 
   init(
     autoApprove: Bool = true,
     mergePolicy: String? = nil,
     allowAdminMergeOnOwnerApproval: Bool = false,
-    cadence: String? = nil
+    cadence: String? = nil,
+    defaultPermittedNudges: String? = nil,
+    autoSlices: [String: String] = [:]
   ) {
     self.autoApprove = autoApprove
     self.mergePolicy = mergePolicy
     self.allowAdminMergeOnOwnerApproval = allowAdminMergeOnOwnerApproval
     self.cadence = cadence
+    self.defaultPermittedNudges = defaultPermittedNudges
+    self.autoSlices = autoSlices
   }
 
   init(from decoder: Decoder) throws {
@@ -535,6 +541,8 @@ struct FleetPreferences: Decodable, Equatable {
     let explicitAdmin = try? c.decodeIfPresent(Bool.self, forKey: .allowAdminMergeOnOwnerApproval)
     allowAdminMergeOnOwnerApproval = explicitAdmin ?? (mergePolicy == "admin_when_owner_approves")
     cadence = try? c.decodeIfPresent(String.self, forKey: .cadence)
+    defaultPermittedNudges = try? c.decodeIfPresent(String.self, forKey: .defaultPermittedNudges)
+    autoSlices = (try? c.decodeIfPresent([String: String].self, forKey: .autoSlices)) ?? [:]
   }
 }
 
@@ -552,6 +560,9 @@ struct FleetStatus: Equatable {
   let freshness: [String]
   let autoApprove: Bool?
   let allowAdminMergeOnOwnerApproval: Bool
+  let cadence: String?
+  let defaultPermittedNudges: String?
+  let autoSlices: [String: String]
 
   init(
     mode: String,
@@ -562,7 +573,10 @@ struct FleetStatus: Equatable {
     nextTickAt: String? = nil,
     freshness: [String] = [],
     autoApprove: Bool? = nil,
-    allowAdminMergeOnOwnerApproval: Bool = false
+    allowAdminMergeOnOwnerApproval: Bool = false,
+    cadence: String? = nil,
+    defaultPermittedNudges: String? = nil,
+    autoSlices: [String: String] = [:]
   ) {
     self.mode = mode
     self.enabled = enabled
@@ -573,6 +587,9 @@ struct FleetStatus: Equatable {
     self.freshness = freshness
     self.autoApprove = autoApprove
     self.allowAdminMergeOnOwnerApproval = allowAdminMergeOnOwnerApproval
+    self.cadence = cadence
+    self.defaultPermittedNudges = defaultPermittedNudges
+    self.autoSlices = autoSlices
   }
 }
 
@@ -627,7 +644,10 @@ struct FleetState: Decodable, Equatable {
       nextTickAt: nextTickAt,
       freshness: freshnessBanner?.text ?? [],
       autoApprove: preferences?.autoApprove,
-      allowAdminMergeOnOwnerApproval: preferences?.allowAdminMergeOnOwnerApproval ?? false
+      allowAdminMergeOnOwnerApproval: preferences?.allowAdminMergeOnOwnerApproval ?? false,
+      cadence: preferences?.cadence,
+      defaultPermittedNudges: preferences?.defaultPermittedNudges,
+      autoSlices: preferences?.autoSlices ?? [:]
     )
   }
 }

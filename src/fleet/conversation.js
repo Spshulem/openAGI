@@ -164,10 +164,22 @@ export async function readThreadConversation(thread, config) {
     const conv = thread.meta?.conversation ?? [];
     if (conv.length) return boundConversation(conv, true);
     const linked = findLinkedTranscript(thread, config);
-    if (linked) {
-      const text = readTail(linked.file, READ_BYTES);
-      const messages = linked.kind === "codex" ? codexConversation(text) : claudeConversation(text);
-      if (messages.length) return boundConversation(messages, fs.statSync(linked.file).size > READ_BYTES);
+    const directFile = !linked && typeof thread.meta?.file === "string" && thread.meta.file.trim()
+      ? thread.meta.file.trim()
+      : null;
+    const providerHint = String(thread.meta?.provider ?? "").toLowerCase();
+    const directKind = ["codex", "claude"].includes(providerHint)
+      ? providerHint
+      : directFile?.includes(`${path.sep}.codex${path.sep}`)
+        ? "codex"
+        : directFile?.includes(`${path.sep}.claude${path.sep}`)
+          ? "claude"
+          : null;
+    const resolved = linked || (directFile && directKind && fs.existsSync(directFile) ? { kind: directKind, file: directFile } : null);
+    if (resolved) {
+      const text = readTail(resolved.file, READ_BYTES);
+      const messages = resolved.kind === "codex" ? codexConversation(text) : claudeConversation(text);
+      if (messages.length) return boundConversation(messages, fs.statSync(resolved.file).size > READ_BYTES);
     }
     if (thread.lastUserText || thread.lastAgentFull || thread.lastAgentText) {
       return lastExchange(thread, null);

@@ -121,13 +121,37 @@ function emptyState() {
     usage: {},
     lastPrReads: {},
     createdSessions: {},
-    closeoutChecks: {}
+    closeoutChecks: {},
+    sessionTags: {}
   };
 }
 
 const CREATED_SESSIONS_MAX = 500;
 const CLOSEOUT_CHECKS_MAX = 500;
+const SESSION_TAGS_MAX = 1000;
+const SESSION_TAG_VALUES = new Set(["standing_project", "finite"]);
 const CLOSEOUT_STATUSES = new Set(["awaiting_reply", "ready_to_archive", "has_remaining_work"]);
+
+function normalizeSessionTags(raw) {
+  if (!isObject(raw)) return {};
+  const entries = Object.entries(raw)
+    .filter(([key, val]) => Boolean(key) && isObject(val) && SESSION_TAG_VALUES.has(String(val.tag ?? "").trim().toLowerCase()))
+    .sort((a, b) => String(a[1].updatedAt ?? "").localeCompare(String(b[1].updatedAt ?? "")))
+    .slice(-SESSION_TAGS_MAX);
+  const out = {};
+  for (const [key, val] of entries) {
+    const cleanKey = String(key).trim();
+    if (!cleanKey) continue;
+    out[cleanKey] = {
+      key: cleanKey,
+      tag: String(val.tag).trim().toLowerCase(),
+      note: typeof val.note === "string" && val.note.trim() ? clampText(redactSecrets(val.note.trim()), 200) : null,
+      updatedBy: clampText(String(val.updatedBy ?? "owner"), 40),
+      updatedAt: typeof val.updatedAt === "string" && Number.isFinite(Date.parse(val.updatedAt)) ? val.updatedAt : null
+    };
+  }
+  return out;
+}
 
 function normalizeCreatedSessions(raw) {
   if (!isObject(raw)) return {};
@@ -1923,7 +1947,8 @@ export class FleetStore {
       usage: isObject(raw.usage) ? raw.usage : {},
       lastPrReads: isObject(raw.lastPrReads) ? raw.lastPrReads : {},
       createdSessions: normalizeCreatedSessions(raw.createdSessions),
-      closeoutChecks: normalizeCloseoutChecks(raw.closeoutChecks)
+      closeoutChecks: normalizeCloseoutChecks(raw.closeoutChecks),
+      sessionTags: normalizeSessionTags(raw.sessionTags)
     };
   }
 
@@ -2851,6 +2876,49 @@ export class FleetStore {
     }
     if (changed) this._save();
     return changed;
+  }
+
+  sessionTags() {
+    if (!isObject(this.state.sessionTags)) this.state.sessionTags = {};
+    return structuredClone(this.state.sessionTags);
+  }
+
+  sessionTagFor(threadKey) {
+    const key = String(threadKey ?? "").trim();
+    if (!key || !isObject(this.state.sessionTags)) return null;
+    const entry = this.state.sessionTags[key];
+    return isObject(entry) ? structuredClone(entry) : null;
+  }
+
+  setSessionTag(threadKey, tag, { note = null, updatedBy = "owner" } = {}) {
+    const key = String(threadKey ?? "").trim();
+    if (!key) return null;
+    if (!isObject(this.state.sessionTags)) this.state.sessionTags = {};
+    const cleanTag = tag === null || tag === undefined || String(tag).trim() === "" || String(tag).trim().toLowerCase() === "clear"
+      ? null
+      : String(tag).trim().toLowerCase();
+    if (!cleanTag) {
+      delete this.state.sessionTags[key];
+      this._save();
+      return { key, tag: null };
+    }
+    if (!["standing_project", "finite"].includes(cleanTag)) {
+      throw new Error(`Invalid session lifecycle tag "${cleanTag}". Use 'standing_project', 'finite', or null to clear.`);
+    }
+    const entry = {
+      key,
+      tag: cleanTag,
+      note: typeof note === "string" && note.trim() ? clampText(redactSecrets(note.trim()), 200) : null,
+      updatedBy: String(updatedBy || "owner").slice(0, 40),
+      updatedAt: new Date(this.now()).toISOString()
+    };
+    this.state.sessionTags[key] = entry;
+    const keys = Object.keys(this.state.sessionTags);
+    if (keys.length > 1000) {
+      for (const old of keys.slice(0, keys.length - 1000)) delete this.state.sessionTags[old];
+    }
+    this._save();
+    return structuredClone(entry);
   }
 
   _save() {

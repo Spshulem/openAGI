@@ -48,7 +48,9 @@ protocol VoiceAudioDevice: AnyObject {
   var onDrained: () -> Void { get set }
   var onFailure: () -> Void { get set }
   var drained: Bool { get }
+  var echoCancellationEnabled: Bool { get }
   func startCapture(onPCM: @escaping () -> Void) throws
+  func startCapture(echoCancelled: Bool, onPCM: @escaping () -> Void) throws
   func drainCapturedPCM(stopping: Bool) -> [Data]
   func beginReply()
   func play(_ pcm: Data) throws
@@ -56,6 +58,13 @@ protocol VoiceAudioDevice: AnyObject {
   func playbackAcknowledgements() -> [VoiceControl]
   func interrupt() -> Int
   func stop()
+}
+
+extension VoiceAudioDevice {
+  var echoCancellationEnabled: Bool { false }
+  func startCapture(echoCancelled: Bool, onPCM: @escaping () -> Void) throws {
+    try startCapture(onPCM: onPCM)
+  }
 }
 
 final class VoiceAudio: VoiceAudioDevice {
@@ -72,8 +81,11 @@ final class VoiceAudio: VoiceAudioDevice {
   private var playback = VoicePlayback()
   private var renderedFrameOffset: Int64 = 0
   private var playbackGeneration: UInt = 0
+  private var echoCancellationActive = false
   var onDrained: () -> Void = {}
   var onFailure: () -> Void = {}
+
+  var echoCancellationEnabled: Bool { queue.sync { echoCancellationActive } }
 
   private let wireFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000, channels: 1, interleaved: true)!
   private let playFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
@@ -106,7 +118,19 @@ final class VoiceAudio: VoiceAudioDevice {
   }
 
   func startCapture(onPCM: @escaping () -> Void) throws {
+    try startCapture(echoCancelled: false, onPCM: onPCM)
+  }
+
+  func startCapture(echoCancelled: Bool, onPCM: @escaping () -> Void) throws {
     try queue.sync {
+      if echoCancelled {
+        if startDuplexVoiceProcessedCapture(onPCM: onPCM) {
+          return
+        }
+        // Fall back to standard capture with echoCancellationActive = false;
+        // VoiceSession suppresses mic upload during playback when AEC is unavailable.
+      }
+      echoCancellationActive = false
       let engine = AVAudioEngine()
       let input = engine.inputNode
       let format = input.outputFormat(forBus: 0)
@@ -117,27 +141,7 @@ final class VoiceAudio: VoiceAudioDevice {
       self.converter = converter
       inputEngine = engine
       inputObserver = observe(engine: engine, input: true)
-      input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self, weak engine] buffer, _ in
-        guard let self, let engine,
-              let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return }
-        copy.frameLength = buffer.frameLength
-        let source = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
-        let target = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
-        for index in source.indices {
-          if let from = source[index].mData, let to = target[index].mData {
-            memcpy(to, from, Int(source[index].mDataByteSize))
-          }
-        }
-        self.queue.async {
-          guard self.inputEngine === engine else { return }
-          self.convert(copy) { pcm in
-            // Bound the handoff if the UI thread stalls.
-            guard self.capturedPCM.count < 64 else { self.failEngine(); return }
-            self.capturedPCM.append(pcm)
-            onPCM()
-          }
-        }
-      }
+      installInputTap(on: input, engine: engine, format: format, onPCM: onPCM)
       do {
         engine.prepare()
         try engine.start()
@@ -149,15 +153,79 @@ final class VoiceAudio: VoiceAudioDevice {
     }
   }
 
+  /// Configures a single shared AVAudioEngine with Apple VoiceProcessingIO enabled
+  /// on both inputNode and outputNode so CoreAudio subtracts playback echo from
+  /// the microphone signal during hands-free duplex conversations.
+  private func startDuplexVoiceProcessedCapture(onPCM: @escaping () -> Void) -> Bool {
+    stopEngine()
+    let engine = AVAudioEngine()
+    do {
+      try engine.inputNode.setVoiceProcessingEnabled(true)
+      try engine.outputNode.setVoiceProcessingEnabled(true)
+      attachOutput(engine)
+      engine.attach(player)
+      playerAttached = true
+      engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+      let input = engine.inputNode
+      let format = input.outputFormat(forBus: 0)
+      guard format.sampleRate > 0, format.channelCount > 0,
+            let converter = AVAudioConverter(from: format, to: wireFormat) else {
+        stopEngine()
+        return false
+      }
+      self.converter = converter
+      self.inputEngine = engine
+      installInputTap(on: input, engine: engine, format: format, onPCM: onPCM)
+      engine.prepare()
+      try engine.start()
+      guard engine.isRunning else {
+        stopEngine()
+        return false
+      }
+      echoCancellationActive = true
+      return true
+    } catch {
+      stopEngine()
+      return false
+    }
+  }
+
+  private func installInputTap(on input: AVAudioInputNode, engine: AVAudioEngine, format: AVAudioFormat, onPCM: @escaping () -> Void) {
+    input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self, weak engine] buffer, _ in
+      guard let self, let engine,
+            let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return }
+      copy.frameLength = buffer.frameLength
+      let source = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+      let target = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+      for index in source.indices {
+        if let from = source[index].mData, let to = target[index].mData {
+          memcpy(to, from, Int(source[index].mDataByteSize))
+        }
+      }
+      self.queue.async {
+        guard self.inputEngine === engine else { return }
+        self.convert(copy) { pcm in
+          // Bound the handoff if the UI thread stalls.
+          guard self.capturedPCM.count < 64 else { self.failEngine(); return }
+          self.capturedPCM.append(pcm)
+          onPCM()
+        }
+      }
+    }
+  }
+
   private func stopInput() {
     if let inputObserver { notificationCenter.removeObserver(inputObserver) }
     inputObserver = nil
-    if let engine = inputEngine {
-      engine.inputNode.removeTap(onBus: 0)
-      engine.stop()
+    if let inEngine = inputEngine {
+      inEngine.inputNode.removeTap(onBus: 0)
+      if inEngine !== engine {
+        inEngine.stop()
+      }
     }
     inputEngine = nil
     converter = nil
+    echoCancellationActive = false
   }
 
   private func startOutputIfNeeded() throws {

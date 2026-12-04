@@ -1,11 +1,47 @@
 import { designTokens } from "./app-shell.js";
 import { DEFAULT_OPENAI_MODEL } from "./model-router.js";
+import { parseAutoSlicesEnv } from "./fleet/preferences.js";
 
 const escape = value => String(value ?? "").replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c]);
 
-export function renderModelSetup({ proposedToken, existingEnv = {} }) {
+export function renderModelSetup({ proposedToken, existingEnv = {}, existingFleet = null }) {
   const value = (key, fallback = "") => escape(existingEnv[key] ?? fallback);
   const saved = key => existingEnv[key] ? '<span class="saved">Saved key · leave blank to keep</span>' : '';
+  const hasExistingInstall = Boolean((existingEnv.OPENAGI_AUTH_TOKEN ?? '').trim() || existingFleet);
+  const savedPrefs = existingFleet?.preferences ?? null;
+  const savedMode = typeof existingFleet?.mode === 'string' && ['observe', 'propose', 'auto'].includes(existingFleet.mode) ? existingFleet.mode : null;
+  const envFleetMode = ['observe', 'propose', 'auto'].includes(String(existingEnv.OPENAGI_FLEET_MODE ?? '').trim().toLowerCase())
+    ? String(existingEnv.OPENAGI_FLEET_MODE).trim().toLowerCase() : null;
+  const initialFleetMode = savedMode ?? envFleetMode ?? 'auto';
+  const rawAutoApprove = String(existingEnv.OPENAGI_SUPERVISOR_AUTO_APPROVE ?? '').trim().toLowerCase();
+  const initialAutoApprove = typeof savedPrefs?.autoApprove === 'boolean'
+    ? (savedPrefs.autoApprove ? 'true' : 'false')
+    : (['false', '0', 'no', 'off', 'ask'].includes(rawAutoApprove) ? 'false' : 'true');
+  const sliceMap = savedPrefs?.autoSlices && typeof savedPrefs.autoSlices === 'object'
+    ? savedPrefs.autoSlices
+    : parseAutoSlicesEnv(existingEnv.OPENAGI_SUPERVISOR_AUTO_SLICES);
+  const sliceKeys = ['in_scope_test_fix', 'pr_review_followup', 'lockfile_rebase'];
+  const enabledSlices = sliceMap
+    ? sliceKeys.filter(k => sliceMap[k] === 'auto')
+    : (hasExistingInstall ? [] : sliceKeys);
+  const initialAutoSlices = enabledSlices.length === sliceKeys.length
+    ? 'all'
+    : (enabledSlices.length === 0 ? 'none' : enabledSlices.join(','));
+  const savedCadence = typeof savedPrefs?.cadence === 'string' && ['off', 'quiet_until_ready', 'balanced', 'detailed'].includes(savedPrefs.cadence)
+    ? savedPrefs.cadence : null;
+  const envCadence = ['off', 'quiet_until_ready', 'balanced', 'detailed'].includes(String(existingEnv.OPENAGI_SUPERVISOR_CADENCE ?? '').trim().toLowerCase())
+    ? String(existingEnv.OPENAGI_SUPERVISOR_CADENCE).trim().toLowerCase() : null;
+  const initialCadence = savedCadence ?? envCadence ?? (hasExistingInstall ? 'balanced' : 'quiet_until_ready');
+  const savedNudges = typeof savedPrefs?.defaultPermittedNudges === 'string' && ['none', 'propose_only', 'resume_owner'].includes(savedPrefs.defaultPermittedNudges)
+    ? savedPrefs.defaultPermittedNudges : null;
+  const envNudges = ['none', 'propose_only', 'resume_owner'].includes(String(existingEnv.OPENAGI_SUPERVISOR_NUDGES ?? '').trim().toLowerCase())
+    ? String(existingEnv.OPENAGI_SUPERVISOR_NUDGES).trim().toLowerCase() : null;
+  const initialNudges = savedNudges ?? envNudges ?? (hasExistingInstall ? 'propose_only' : 'resume_owner');
+  const rawVoice = String(existingEnv.OPENAGI_VOICE ?? '').trim().toLowerCase();
+  const initialVoice = rawVoice === ''
+    ? (hasExistingInstall ? '0' : '1')
+    : (['1', 'true', 'on', 'yes'].includes(rawVoice) ? '1' : '0');
+  const isConservative = initialFleetMode !== 'auto' && initialAutoApprove === 'false' && initialAutoSlices === 'none';
   // claude-cli / codex-cli: a subscription signed in through the local CLI
   // (`claude auth login`, `codex login`), e.g. by `openagi provider use`. Keep
   // it selected so saving the dashboard login never asks for another model.
@@ -39,7 +75,7 @@ a { color:var(--accent); text-decoration:none; } a:hover { text-decoration:under
 .model-choice small { display:block; color:var(--muted); font-size:12px; margin-top:3px; }
 .choice-badge { font-size:10px; color:var(--muted); margin-left:auto; white-space:nowrap; }
 .field { display:block; font-size:12px; font-weight:600; margin:20px 0 7px; }
-input[type=password],input[type=text],input[type=url],input[type=number] { width:100%; background:var(--bg); border:1px solid var(--line); border-radius:7px; padding:11px 12px; color:var(--text); font-size:13px; }
+input[type=password],input[type=text],input[type=url],input[type=number],select { width:100%; background:var(--bg); border:1px solid var(--line); border-radius:7px; padding:11px 12px; color:var(--text); font-size:13px; }
 .saved { color:var(--muted); display:block; font-size:11px; font-weight:400; margin:4px 0; }
 .hint { color:var(--muted); font-size:12px; margin:8px 0; }
 .note { background:var(--panel); border-radius:8px; padding:16px; margin:20px 0; color:var(--muted); font-size:12px; line-height:1.7; }
@@ -74,6 +110,7 @@ ${choice('anthropic','Anthropic','Claude with your API key','Cloud')}${choice('o
 <fieldset data-provider="codex-cli" disabled hidden><div class="note">Uses your Codex sign-in on this computer. No API key. In a terminal, as the same user OpenAGI runs as, run <code>codex login</code>, then choose <strong>Connect &amp; verify</strong>. Your plan’s usage limits apply.</div><p class="hint">Already set up with <code>openagi provider use codex-cli</code>? Connect &amp; verify checks it again and saves your dashboard login.</p></fieldset>
 <fieldset data-provider="chatgpt" disabled hidden><div class="note">Sign in to connect your eligible ChatGPT plan. No API key required. Your plan’s usage limits apply.</div><button type="button" id="chatgptSignIn">Continue with ChatGPT</button><p class="hint" id="signInStatus">Return here after signing in, then check the connection.</p></fieldset>
 ${!existingEnv.OPENAGI_AUTH_TOKEN ? `<details id="bootstrapAccess" hidden open><summary>Save your dashboard login</summary><p class="hint">Native models and ChatGPT sign-in need a dashboard login before model verification. Copy this token now so you can return even if the connection fails. Keep it private.</p><div class="token-actions"><input type="password" readonly value="${escape(proposedToken)}" aria-label="Dashboard access token"><button type="button" data-copy-token>Copy</button></div></details>` : ''}
+<div class="note"><strong>Supervisor autonomy &amp; shared Hub Voice</strong><br>Choose how much routine work runs automatically and whether Voice is shared across all paired Macs, phones, and Even G2 glasses. <strong>Hard Red Lines</strong> (PR merges, deploys, external sends, spend, destructive deletes, credentials) always ask first.<label class="field" for="setupPreset" style="margin-top:12px;">Default profile</label><select id="setupPreset"><option value="recommended" ${!isConservative ? 'selected' : ''}>Recommended — Autonomous routine fixes, quiet-until-ready &amp; shared Hub Voice</option><option value="conservative" ${isConservative ? 'selected' : ''}>Conservative — Ask before every follow-up &amp; Hub Voice off</option></select><details style="margin-top:12px;"><summary>Customize autonomy &amp; voice options</summary><label class="field" for="setupFleetMode">Background scans</label><select id="setupFleetMode" name="OPENAGI_FLEET_MODE"><option value="auto" ${initialFleetMode === 'auto' ? 'selected' : ''}>Auto (Recommended)</option><option value="propose" ${initialFleetMode === 'propose' ? 'selected' : ''}>Propose</option><option value="observe" ${initialFleetMode === 'observe' ? 'selected' : ''}>Observe (read-only)</option></select><label class="field" for="setupAutoApprove">Direct chat actions</label><select id="setupAutoApprove" name="OPENAGI_SUPERVISOR_AUTO_APPROVE"><option value="true" ${initialAutoApprove === 'true' ? 'selected' : ''}>Auto (Recommended — no 'yes NN')</option><option value="false" ${initialAutoApprove === 'false' ? 'selected' : ''}>Ask ('yes NN' confirmation)</option></select><label class="field" for="setupAutoSlices">Routine auto-fixes (CI/tests, PR review, lockfile rebases)</label><select id="setupAutoSlices" name="OPENAGI_SUPERVISOR_AUTO_SLICES"><option value="all" ${initialAutoSlices === 'all' ? 'selected' : ''}>Auto for all 3 routine slices (Recommended)</option>${!['all', 'none'].includes(initialAutoSlices) ? `<option value="${escape(initialAutoSlices)}" selected>Custom (${escape(initialAutoSlices)})</option>` : ''}<option value="none" ${initialAutoSlices === 'none' ? 'selected' : ''}>Ask before routine fixes</option></select><label class="field" for="setupNudges">Default nudges for new goals</label><select id="setupNudges" name="OPENAGI_SUPERVISOR_NUDGES"><option value="resume_owner" ${initialNudges === 'resume_owner' ? 'selected' : ''}>Auto-resume new goals (Recommended)</option><option value="propose_only" ${initialNudges === 'propose_only' ? 'selected' : ''}>Propose only for new goals</option><option value="none" ${initialNudges === 'none' ? 'selected' : ''}>Off for new goals (existing goals keep their setting)</option></select><label class="field" for="setupCadence">Check-in cadence</label><select id="setupCadence" name="OPENAGI_SUPERVISOR_CADENCE"><option value="quiet_until_ready" ${initialCadence === 'quiet_until_ready' ? 'selected' : ''}>Quiet until ready (Recommended)</option><option value="balanced" ${initialCadence === 'balanced' ? 'selected' : ''}>Balanced</option><option value="detailed" ${initialCadence === 'detailed' ? 'selected' : ''}>Detailed</option><option value="off" ${initialCadence === 'off' ? 'selected' : ''}>Off</option></select><label class="field" for="setupHubVoice">Shared Hub Voice (Mac, iPhone, Android &amp; Even G2)</label><select id="setupHubVoice" name="OPENAGI_VOICE"><option value="1" ${initialVoice === '1' ? 'selected' : ''}>On (Recommended — shared across paired devices)</option><option value="0" ${initialVoice === '0' ? 'selected' : ''}>Off</option></select></details></div>
 <div class="actions"><button class="back" type="button" id="connectBack">← Back</button><button class="primary" type="submit" id="saveBtn">Connect & verify →</button></div><p class="hint">Verification sends one short test message to your selected model.</p></section>
 <section data-step="2" hidden><div class="ready-mark" aria-hidden="true">✓</div><h2>Your agent is ready.</h2><p class="subtext" id="verifiedModel"></p><div class="ready-list"><div><strong>Start with one useful result</strong>Tell your agent what you’re working on. It will guide you from there.</div><div><strong>Make it yours over time</strong>Add memory, tools, coding agents, or other devices when you need them.</div></div><details open><summary>Save your dashboard access</summary><p class="hint">We auto-generated a strong one for this dashboard. Save this token to sign in from another browser. Keep it private; don’t paste it into chat. You can find it again in Model &amp; settings while signed in.</p><div class="token-actions"><input id="tokenView" type="password" readonly value="${escape(proposedToken)}" aria-label="Dashboard access token"><button id="copyToken" data-copy-token type="button">Copy</button></div></details><div class="actions"><button class="back" type="button" id="readyBack">← Change model</button><a class="primary-link" href="/?tab=chat&onboarding=1">Meet your agent →</a></div></section>
 <div id="output" role="status" aria-live="polite" hidden></div></form><p class="footnote">Screen access and connected accounts are optional.</p>${existingEnv.OPENAGI_AUTH_TOKEN ? '<p class="footnote"><a href="/">Back to workspace</a> · <a href="/setup?advanced=1">Advanced settings</a></p>' : ''}</div></main>
@@ -135,6 +172,19 @@ function setupClient() {
   document.getElementById('chooseNext').onclick = configure;
   document.getElementById('connectBack').onclick = () => { if (!busy) show(0); };
   document.getElementById('readyBack').onclick = () => show(0);
+  const setupPreset = document.getElementById('setupPreset');
+  if (setupPreset) {
+    setupPreset.onchange = () => {
+      const rec = setupPreset.value !== 'conservative';
+      const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+      setVal('setupFleetMode', rec ? 'auto' : 'propose');
+      setVal('setupAutoApprove', rec ? 'true' : 'false');
+      setVal('setupAutoSlices', rec ? 'all' : 'none');
+      setVal('setupNudges', rec ? 'resume_owner' : 'propose_only');
+      setVal('setupCadence', rec ? 'quiet_until_ready' : 'balanced');
+      setVal('setupHubVoice', rec ? '1' : '0');
+    };
+  }
   form.querySelectorAll('h2').forEach(el => { el.tabIndex = -1; });
   form.onsubmit = async event => {
     event.preventDefault(); if (busy) return;

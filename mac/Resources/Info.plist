@@ -86,6 +86,8 @@
   <!-- Capture permission usage strings. macOS shows these when prompting. -->
   <key>NSMicrophoneUsageDescription</key>
   <string>OpenAGI sends your speech to your Supervisor hub only while you use Talk or hold the voice shortcut.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>OpenAGI uses free on-device speech recognition only when you enable Local Wake Word in On Call, so no audio leaves your Mac until you say a wake keyword.</string>
   <key>NSFocusStatusUsageDescription</key>
   <string>OpenAGI checks whether notifications are silenced before speaking a Supervisor decision alert.</string>
   <key>NSUserActivityTypes</key>

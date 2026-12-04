@@ -800,7 +800,7 @@ test("Codex PR #442 fixes: refined approval binds to exact target, chronological
     ownerIntent: "defer these 2 cards"
   });
   const batchRefined = await host.confirmSpokenWithRefinement(
-    { decision: "approve", code: "77", refinement: "but skip fq_2" },
+    { decision: "approve", code: pendingBatch.confirmCode, refinement: "but skip fq_2" },
     { sessionId, principal: ownerPrincipal("owner") }
   );
   assert.equal(batchRefined?.status, "superseded_with_refinement", "safe batch cards action supports refinement");

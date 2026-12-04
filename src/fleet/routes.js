@@ -353,13 +353,30 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         if (method !== "GET") return fail(405, "Use GET.");
         const query = url?.searchParams?.get("query") ?? url?.searchParams?.get("q") ?? "";
         const limit = Number(url?.searchParams?.get("limit") ?? 20);
+        const deep = ["1", "true", "yes"].includes(String(url?.searchParams?.get("deep") ?? "").toLowerCase());
+        const includeArchived = url?.searchParams?.get("includeArchived") !== "false";
+        const includeScores = ["1", "true", "yes"].includes(String(url?.searchParams?.get("includeScores") ?? "").toLowerCase());
         if (!query.trim() || query.length > 300 || !Number.isInteger(limit) || limit < 1 || limit > 50) {
           return fail(400, "Pass a query of 1-300 characters and a limit of 1-50.");
         }
         if (typeof supervisor.searchThreads !== "function") {
           return fail(503, "Update OpenAGI on the fleet computer to search conversations.");
         }
-        return ok(await supervisor.searchThreads({ query, limit }));
+        return ok(await supervisor.searchThreads({ query, limit, deep, includeArchived, includeScores }));
+      }
+      if (parts.length === 2 && parts[0] === "search" && parts[1] === "index") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (typeof supervisor.getSearchIndexStats !== "function") {
+          return fail(503, "Session search index is not available.");
+        }
+        return ok(await supervisor.getSearchIndexStats());
+      }
+      if (parts.length === 2 && parts[0] === "search" && parts[1] === "reindex") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (typeof supervisor.reindexSearchIndex !== "function") {
+          return fail(503, "Session search index is not available.");
+        }
+        return ok(await supervisor.reindexSearchIndex({ includeLocalTranscripts: true, force: true }));
       }
       if (parts.length === 1 && parts[0] === "workspaces") {
         if (method !== "GET") return fail(405, "Use GET.");
@@ -817,6 +834,36 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         } catch (err) {
           return fail(400, String(err?.message ?? "Batch card action failed.").slice(0, 220));
         }
+      }
+      if (parts.length === 2 && parts[0] === "sessions" && parts[1] === "lifecycle") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (typeof supervisor.getSessionLifecycleAudit !== "function") {
+          return fail(503, "Session lifecycle audit is not available.");
+        }
+        const statusParam = url.searchParams.get("status") || null;
+        const hostParam = url.searchParams.get("host") || null;
+        const includeArchived = url.searchParams.get("includeArchived") === "1" || url.searchParams.get("includeArchived") === "true";
+        const rawLimit = Number(url.searchParams.get("limit"));
+        const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(200, rawLimit) : 60;
+        return ok(await supervisor.getSessionLifecycleAudit({ status: statusParam, host: hostParam, includeArchived, limit }));
+      }
+      if (parts.length === 2 && parts[0] === "sessions" && parts[1] === "tag") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (typeof supervisor.setSessionLifecycleTag !== "function") {
+          return fail(503, "Session lifecycle tagging is not available.");
+        }
+        const body = await readObject(readBody);
+        const key = typeof body?.key === "string" ? body.key.trim() : "";
+        if (!key || !THREAD_KEY.test(key)) return fail(400, "Pass a valid session thread key.");
+        const tag = body?.tag === null || body?.tag === "" || body?.tag === "clear"
+          ? null
+          : (typeof body?.tag === "string" ? body.tag.trim().toLowerCase() : undefined);
+        if (tag === undefined || (tag !== null && !["standing_project", "finite"].includes(tag))) {
+          return fail(400, "tag must be 'standing_project', 'finite', or null/'clear'.");
+        }
+        const note = typeof body?.note === "string" ? body.note.slice(0, 200) : null;
+        const entry = await supervisor.setSessionLifecycleTag(key, tag, { note, updatedBy: resolvedActor });
+        return ok({ tag: entry, state: state() });
       }
       if (parts.length === 1 && parts[0] === "preferences") {
         if (method !== "POST") return fail(405, "Use POST.");
