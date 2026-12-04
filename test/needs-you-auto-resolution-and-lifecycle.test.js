@@ -539,6 +539,49 @@ test("session lifecycle audit classifies every unarchived session with zero purg
   });
   assert.equal(snoozedAudit.counts.standing_project, 1, "snoozed standing goal keeps dormant session in standing_project");
   assert.equal(snoozedAudit.counts.ready_to_archive, 0);
+
+  // Dormant session with prRefs: [mergedRef, openDraftRef] or [mergedRef, unknownRef] must NOT recommend archive!
+  const multiPrThread = {
+    key: "paseo:srv.multi-pr",
+    title: "Multi-PR session",
+    agentStatus: "idle",
+    lastActivityAt: "2026-11-10T10:00:00Z",
+    prRefs: ["acme/app#10", "acme/app#11"],
+    meta: { serverId: "srv", paseoClosed: true }
+  };
+  const multiPrAudit = buildSessionLifecycleAudit({
+    store: awStore,
+    allDiscoveredThreads: new Map([["paseo:srv.multi-pr", multiPrThread]]),
+    knownThreads: new Map(),
+    lastThreads: new Map(),
+    lastPrReads: new Map([
+      ["acme/app#10", { ref: "acme/app#10", state: "MERGED", mergedAt: "2026-11-10T12:00:00Z" }],
+      ["acme/app#11", { ref: "acme/app#11", state: "OPEN", isDraft: true }]
+    ]),
+    lastPrs: new Map(),
+    activeWork: { getActiveWork: () => ({ items: [] }) },
+    config: {},
+    now: () => nowMs
+  });
+  assert.equal(multiPrAudit.counts.ready_to_archive, 0, "secondary open draft PR blocks archive recommendation");
+  assert.equal(multiPrAudit.counts.stalled_needs_nudge, 1);
+  assert.equal(multiPrAudit.sessions[0]?.prRef, "acme/app#11");
+
+  const unknownPrAudit = buildSessionLifecycleAudit({
+    store: awStore,
+    allDiscoveredThreads: new Map([["paseo:srv.multi-pr", multiPrThread]]),
+    knownThreads: new Map(),
+    lastThreads: new Map(),
+    lastPrReads: new Map([
+      ["acme/app#10", { ref: "acme/app#10", state: "MERGED", mergedAt: "2026-11-10T12:00:00Z" }]
+    ]),
+    lastPrs: new Map(),
+    activeWork: { getActiveWork: () => ({ items: [] }) },
+    config: {},
+    now: () => nowMs
+  });
+  assert.equal(unknownPrAudit.counts.ready_to_archive, 0, "unverified secondary PR state blocks archive recommendation");
+  assert.equal(unknownPrAudit.counts.stalled_needs_nudge, 1);
 });
 
 test("Auto tick auto-approves already-open safe CodexBash prompts and filters passive wait-only cards", async (t) => {

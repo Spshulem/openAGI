@@ -44,6 +44,7 @@ export function classifySessionLifecycle(
     openQuestions = [],
     allQuestions = [],
     pr = null,
+    prs = null,
     activeGoal = null,
     failover = null,
     closeout = null,
@@ -93,27 +94,60 @@ export function classifySessionLifecycle(
     }
   }
 
-  // 3. Open PR readiness takes priority for non-archived code sessions — reuse
-  // canonical `prReadiness()` checks (CI, gates, unresolved review threads,
-  // CHANGES_REQUESTED, mergeability, Codex review, UI QA, draft) so unfinished
-  // PRs are never recommended for merge.
-  const effectivePr = pr ?? thread?.pr ?? null;
+  // 3. Open PR readiness takes priority for non-archived code sessions — check
+  // ALL tracked PRs on the session and reuse canonical `prReadiness()` checks
+  // (CI, gates, unresolved review threads, CHANGES_REQUESTED, mergeability,
+  // Codex review, UI QA, draft) so unfinished PRs are never recommended for
+  // merge and sessions with any open/unknown secondary PR are never archived.
+  const trackedPrMap = new Map();
+  const addTrackedPr = (candidate) => {
+    if (!candidate) return;
+    if (typeof candidate === "string") {
+      const k = candidate.trim().toLowerCase();
+      if (k && !trackedPrMap.has(k)) trackedPrMap.set(k, { ref: candidate.trim(), state: "UNKNOWN" });
+      return;
+    }
+    if (typeof candidate !== "object") return;
+    const refKey = String(candidate.ref ?? "").trim().toLowerCase() || `__anon_${trackedPrMap.size}`;
+    const existing = trackedPrMap.get(refKey);
+    const candState = String(candidate.state ?? "").toUpperCase();
+    if (!existing || (String(existing.state ?? "").toUpperCase() === "UNKNOWN" && candState && candState !== "UNKNOWN")) {
+      trackedPrMap.set(refKey, candidate);
+    }
+  };
+  for (const item of Array.isArray(prs) ? prs : []) addTrackedPr(item);
+  addTrackedPr(pr);
+  addTrackedPr(thread?.pr);
+  for (const ref of Array.isArray(thread?.prRefs) ? thread.prRefs : []) addTrackedPr(ref);
+  const trackedPrs = [...trackedPrMap.values()];
+  const openPrEntries = trackedPrs
+    .filter((p) => String(p?.state ?? "").toUpperCase() === "OPEN")
+    .map((p) => ({ pr: p, readiness: prReadiness(p) }));
+  const unknownPr = trackedPrs.find((p) => {
+    const s = String(p?.state ?? "").toUpperCase();
+    return !s || s === "UNKNOWN";
+  }) ?? null;
+  const readyPrEntry = openPrEntries.find(({ pr: p, readiness: r }) =>
+    !p.isDraft && Boolean(r && (r.ready || r.onlyHumanLeft))
+  ) ?? null;
+  const openPrEntry = readyPrEntry ?? openPrEntries[0] ?? null;
+  const terminalPr = trackedPrs.find((p) => ["MERGED", "CLOSED"].includes(String(p?.state ?? "").toUpperCase())) ?? null;
+  const effectivePr = openPrEntry?.pr ?? unknownPr ?? terminalPr ?? null;
   const prState = String(effectivePr?.state ?? "").toUpperCase();
   const prIsDraft = Boolean(effectivePr?.isDraft);
   const prBlockers = Array.isArray(thread?.blockers) ? thread.blockers : [];
-  const readiness = effectivePr ? prReadiness(effectivePr) : null;
+  const readiness = openPrEntry?.readiness ?? (effectivePr && prState !== "UNKNOWN" ? prReadiness(effectivePr) : null);
   if (
-    (threadState === "ready-needs-human" && (!readiness || readiness.ready || readiness.onlyHumanLeft))
+    (threadState === "ready-needs-human" && (!openPrEntry || Boolean(readyPrEntry)) && !unknownPr)
     || (
-      prState === "OPEN"
-      && !prIsDraft
+      Boolean(readyPrEntry)
       && prBlockers.length === 0
-      && Boolean(readiness && (readiness.ready || readiness.onlyHumanLeft))
     )
   ) {
+    const targetRef = readyPrEntry?.pr?.ref ?? effectivePr?.ref ?? null;
     return {
       status: "ready_to_merge",
-      reason: effectivePr?.ref ? `${effectivePr.ref} is green and ready for review/merge` : "open PR ready for review/merge",
+      reason: targetRef ? `${targetRef} is green and ready for review/merge` : "open PR ready for review/merge",
       recommendedAction: "review_and_merge"
     };
   }
@@ -168,7 +202,8 @@ export function classifySessionLifecycle(
     || threadState === "stopped"
     || threadState === "pr-not-ready"
     || threadState === "infra-blocked"
-    || prState === "OPEN"
+    || openPrEntries.length > 0
+    || Boolean(unknownPr)
     || (goalOpen && !activeGoal.outcomeVerified)
   ) {
     const reason = thread?.meta?.interruptedTool || agentStatus === "aborted"
@@ -177,9 +212,11 @@ export function classifySessionLifecycle(
         ? clampText(thread?.reason || "open PR has blockers/CI failures", 120)
         : agentStatus === "error"
           ? clampText(thread?.error?.kind ? `stopped on ${thread.error.kind}` : "stopped on error", 120)
-          : prState === "OPEN"
+          : openPrEntries.length > 0
             ? `${prIsDraft ? "open draft PR" : "open PR"} ${effectivePr?.ref ?? ""} ${readiness?.blockers?.length ? `(${readiness.blockers.slice(0, 2).join("; ")})` : "still in progress"}`.trim()
-            : "active unverified goal idle";
+            : unknownPr
+              ? `tracked PR ${unknownPr.ref ?? ""} state unknown — verify before archiving`.trim()
+              : "active unverified goal idle";
     return {
       status: "stalled_needs_nudge",
       reason,
@@ -300,6 +337,12 @@ export function buildSessionLifecycleAudit(
     }
   }
   const prsByRef = new Map();
+  for (const [ref, pr] of Object.entries(supervisor?.store?.state?.terminalPrs ?? {})) {
+    if (ref && pr && typeof pr === "object") prsByRef.set(String(ref).toLowerCase(), { ref, ...pr });
+  }
+  for (const [ref, pr] of Object.entries(supervisor?.store?.state?.lastPrReads ?? {})) {
+    if (ref && pr && typeof pr === "object") prsByRef.set(String(ref).toLowerCase(), { ref, ...pr });
+  }
   for (const [ref, pr] of supervisor?.lastPrReads ?? []) {
     if (ref && pr) prsByRef.set(String(ref).toLowerCase(), pr);
   }
@@ -321,14 +364,27 @@ export function buildSessionLifecycleAudit(
     if (hostNeedle && !String(serverId ?? "").toLowerCase().includes(hostNeedle) && !key.toLowerCase().includes(hostNeedle)) {
       continue;
     }
-    const prRef = thread?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
-    const pr = (prRef ? prsByRef.get(String(prRef).toLowerCase()) : null) ?? prsByRef.get(key) ?? thread?.pr ?? null;
-    const failover = supervisor?.store?.providerFailoverFor?.(key) ?? null;
     const allRefs = [...new Set([thread?.pr?.ref, ...(Array.isArray(thread?.prRefs) ? thread.prRefs : [])].filter(Boolean))];
-    const livePrStates = allRefs.map((ref) => {
+    const resolvedPrs = allRefs.map((ref) => {
       const found = prsByRef.get(String(ref).toLowerCase()) ?? (thread?.pr?.ref === ref ? thread.pr : null);
-      return { ref, state: found?.state ? String(found.state).toUpperCase() : "UNKNOWN" };
+      return found ? { ...found, ref: found.ref ?? ref } : { ref, state: "UNKNOWN" };
     });
+    const keyPr = prsByRef.get(key) ?? null;
+    if (keyPr && !resolvedPrs.some((p) => p.ref && keyPr.ref && p.ref.toLowerCase() === keyPr.ref.toLowerCase())) {
+      resolvedPrs.push(keyPr);
+    }
+    const primaryPr = resolvedPrs.find((p) => String(p.state ?? "").toUpperCase() === "OPEN")
+      ?? resolvedPrs.find((p) => !p.state || String(p.state).toUpperCase() === "UNKNOWN")
+      ?? resolvedPrs[0]
+      ?? thread?.pr
+      ?? null;
+    const prRef = primaryPr?.ref ?? allRefs[0] ?? null;
+    const pr = primaryPr;
+    const failover = supervisor?.store?.providerFailoverFor?.(key) ?? null;
+    const livePrStates = resolvedPrs.map((p) => ({
+      ref: p.ref ?? null,
+      state: p?.state ? String(p.state).toUpperCase() : "UNKNOWN"
+    }));
     const closeout = readOnlyCloseoutStore
       ? evaluateCloseoutForThread(thread, readOnlyCloseoutStore, { livePrStates, requiredChecklist, nowMs: now })
       : null;
@@ -339,6 +395,7 @@ export function buildSessionLifecycleAudit(
       openQuestions,
       allQuestions,
       pr,
+      prs: resolvedPrs,
       activeGoal,
       failover,
       closeout,
