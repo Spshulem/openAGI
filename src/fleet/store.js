@@ -2630,6 +2630,69 @@ export class FleetStore {
     return { ...entry };
   }
 
+  // Claim the right to provision one continuation across concurrent
+  // Supervisor processes. The state file is atomically replaced, but two
+  // processes can otherwise both read the same pre-claim state and create
+  // two successors. A short per-source lock makes the read/claim/save step
+  // one durable operation; a competing caller observes the existing pending
+  // intent and must adopt the result instead of creating another session.
+  claimFailoverIntent(oldKey, { detail = null } = {}) {
+    const key = String(oldKey ?? "").trim();
+    if (!key) return { claimed: false, status: "invalid" };
+    const lockPath = path.join(this.dir, `.failover-${shortHash(key)}.lock`);
+    let fd = null;
+    try {
+      ensureDir(this.dir);
+      try {
+        fd = fs.openSync(lockPath, "wx", 0o600);
+      } catch (error) {
+        if (error?.code === "EEXIST") {
+          // A crashed process can leave only the lock behind. Reclaim locks
+          // older than one bounded operation window; a live claimant is
+          // observed as pending and remains authoritative.
+          try {
+            const age = this.now() - fs.statSync(lockPath).mtimeMs;
+            if (age > 5 * 60_000) {
+              fs.unlinkSync(lockPath);
+              fd = fs.openSync(lockPath, "wx", 0o600);
+            } else {
+              return { claimed: false, status: "pending" };
+            }
+          } catch (reclaimError) {
+            if (reclaimError?.code === "EEXIST") return { claimed: false, status: "pending" };
+            throw reclaimError;
+          }
+        }
+        if (fd === null && error?.code !== "EEXIST") throw error;
+      }
+      // Reload under the lock so this process sees a claim committed by a
+      // different Supervisor instance after this store was constructed.
+      this.state = this._load();
+      if (this.providerFailoverFor(key)) return { claimed: false, status: "linked" };
+      const existing = this.failoverIntent(key);
+      if (existing && existing.status !== "owner-approved") return { claimed: false, status: existing.status };
+      this.state.failoverIntents ??= {};
+      this.state.failoverIntents[key] = {
+        status: "pending",
+        at: iso(this.now()),
+        ...(detail ? { detail: clampText(detail, 200) } : {})
+      };
+      const keys = Object.keys(this.state.failoverIntents);
+      if (keys.length > 300) delete this.state.failoverIntents[keys[0]];
+      this._save();
+      if (this.lastWriteError) return { claimed: false, status: "write-failed" };
+      return { claimed: true, status: "pending" };
+    } catch (error) {
+      this.lastWriteError = error?.message ?? String(error);
+      return { claimed: false, status: "write-failed" };
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* best effort */ }
+        try { fs.unlinkSync(lockPath); } catch { /* best effort */ }
+      }
+    }
+  }
+
   clearFailoverIntent(oldKey) {
     const key = String(oldKey ?? "");
     if (!this.state.failoverIntents?.[key]) return false;

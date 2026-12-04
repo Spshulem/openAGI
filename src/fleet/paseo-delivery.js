@@ -473,6 +473,7 @@ export async function failoverPaseoSessionProvider({
 
     const currentProviderRaw = String(agent?.provider ?? thread?.meta?.provider ?? "").trim().toLowerCase();
     const exhaustedProvider = currentProviderRaw.split("/")[0] || "codex";
+    const exhaustedModel = String(agent?.model ?? thread?.meta?.model ?? "").trim().toLowerCase();
 
     let timelineEntries = [];
     try {
@@ -483,34 +484,58 @@ export async function failoverPaseoSessionProvider({
 
     const snap = await api.providers.waitForReady({ cwd, timeoutMs: 8000 });
     const entries = Array.isArray(snap?.entries) ? snap.entries : [];
+    const readySameProvider = entries.filter(
+      (e) => e?.status === "ready" && e?.provider && String(e.provider).toLowerCase() === exhaustedProvider
+    );
     const readyAlternates = entries.filter(
       (e) => e?.status === "ready" && e?.provider && String(e.provider).toLowerCase() !== exhaustedProvider
     );
-    if (!readyAlternates.length) {
-      return {
-        ok: false,
-        exhaustedProvider,
-        detail: `No healthy alternate Paseo provider is ready on ${serverId} (exhausted: ${exhaustedProvider}).`
-      };
-    }
-
+    const usageCounts = await readHostModelUsageCounts(api);
+    const routeScopedFailure = /model|capacity|overload|route|unknown provider|unavailable/i.test(String(reason))
+      && !/usage|weekly|daily|session\s+limit|quota|rate\s+limit|logged\s*out|auth/i.test(String(reason));
+    // Prefer a different ready model on the same provider first. This keeps
+    // a per-model outage from needlessly crossing providers, while avoiding
+    // a loop when the catalog only offers the model that just failed.
     let chosen = null;
-    for (const pref of preferredProviders) {
-      const match = readyAlternates.find((e) => String(e.provider).toLowerCase() === String(pref).toLowerCase());
-      if (match) {
-        chosen = match;
+    let chosenModel = null;
+    for (const entry of routeScopedFailure ? readySameProvider : []) {
+      const alternateModels = Array.isArray(entry.models)
+        ? entry.models.filter((model) => String(model?.id ?? "").toLowerCase() !== exhaustedModel)
+        : [];
+      const model = alternateModels.length
+        ? selectPreferredModel({ ...entry, models: alternateModels }, usageCounts, null)
+        : null;
+      if (model?.id) {
+        chosen = entry;
+        chosenModel = model;
         break;
       }
     }
-    chosen ??= readyAlternates[0];
-    const usageCounts = await readHostModelUsageCounts(api);
-    const chosenProviderLower = String(chosen?.provider ?? "").toLowerCase();
-    const defaultPreferredModel = chosenProviderLower === "claude"
-      ? "claude-opus-5-5"
-      : chosenProviderLower === "codex"
-        ? "gpt-6.2-sol"
-        : null;
-    const chosenModel = selectPreferredModel(chosen, usageCounts, defaultPreferredModel);
+    if (!chosen && !readyAlternates.length) {
+      return {
+        ok: false,
+        exhaustedProvider,
+        detail: `No ready alternate model or provider is available on ${serverId} (exhausted: ${exhaustedProvider}).`
+      };
+    }
+
+    if (!chosen) {
+      for (const pref of preferredProviders) {
+        const match = readyAlternates.find((e) => String(e.provider).toLowerCase() === String(pref).toLowerCase());
+        if (match) {
+          chosen = match;
+          break;
+        }
+      }
+      chosen ??= readyAlternates[0];
+      const chosenProviderLower = String(chosen?.provider ?? "").toLowerCase();
+      const defaultPreferredModel = chosenProviderLower === "claude"
+        ? "claude-opus-5-5"
+        : chosenProviderLower === "codex"
+          ? "gpt-6.2-sol"
+          : null;
+      chosenModel = selectPreferredModel(chosen, usageCounts, defaultPreferredModel);
+    }
     if (!chosen?.provider || !chosenModel?.id) {
       return { ok: false, exhaustedProvider, detail: `Alternate provider ${chosen?.provider ?? "?"} has no selectable model.` };
     }
