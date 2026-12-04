@@ -5807,6 +5807,14 @@ export class FleetSupervisor {
       }
     };
 
+    const removeGenericGoalContinuation = (threadKey) => {
+      for (let i = decisions.length - 1; i >= 0; i -= 1) {
+        if (decisions[i]?.threadKey === threadKey && decisions[i]?.action === "nudge" && decisions[i]?.playbook === "goal-continuation") {
+          decisions.splice(i, 1);
+        }
+      }
+    };
+
     for (const { thread, classified, pr: itemPr } of items) {
       if (!thread?.key || thread.excluded || thread.archived) continue;
       if (thread.watchOnly || thread.meta?.watchOnly) continue;
@@ -5822,7 +5830,8 @@ export class FleetSupervisor {
       if (classified.state === "infra-blocked") continue;
       if (deliberateStop(thread)) continue;
       if (store.mutedUntil(thread.key) || ownerAnswers.has(thread.key)) continue;
-      if (decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action))) continue;
+      const hasNonGenericSend = decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action) && d.playbook !== "goal-continuation");
+      if (hasNonGenericSend) continue;
       const hasRealAsk = asks.some((a) => a?.threadKey === thread.key && a?.question?.kind !== "completed");
       if (hasRealAsk) continue;
 
@@ -5838,6 +5847,7 @@ export class FleetSupervisor {
 
       const verdict = evaluateGoalCompletion(contract, thread, { pr, now: started });
       if (verdict.verdict === "verified_done") {
+        removeGenericGoalContinuation(thread.key);
         this.goalContracts.markStatus(thread.key, "verified_done", { currentStage: "verified_done", at: started });
         continue;
       }
@@ -5856,6 +5866,7 @@ export class FleetSupervisor {
         const route = cooldownOk ? chooseRoute(thread, "auto", this.lastDelivery) : null;
         if (!route) continue;
         removePassiveCompletionAsk(thread.key);
+        removeGenericGoalContinuation(thread.key);
         const matchedHabit = this.historyMiner.matchHabitForThread(thread, {
           precedentStore: this.precedentMemory,
           contract,
@@ -5891,6 +5902,7 @@ export class FleetSupervisor {
       // mined owner workflow habits (e.g. after-fix verify/PR, QA bugfix loop)
       // while honoring ActiveWork permissions, cooldowns, and Hard Red Lines.
       if (verdict.verdict === "waiting" && activeGoalAllowsAutoContinue && this.mode === "auto" && allowsAutonomousPaseoAction(thread, config)) {
+        if (decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action))) continue;
         const matchedHabit = this.historyMiner.matchHabitForThread(thread, {
           precedentStore: this.precedentMemory,
           contract,
@@ -5945,6 +5957,7 @@ export class FleetSupervisor {
           ownerBlockedOn: verdict.blockedReason,
           at: started
         });
+        removeGenericGoalContinuation(thread.key);
         removePassiveCompletionAsk(thread.key);
         const label = clampText(redactSecrets(contract.title || thread.title || thread.key), 64);
         const isMergeGate = verdict.ownerGate === "pr_merge" && pr?.ref;
@@ -9541,10 +9554,23 @@ export class FleetSupervisor {
           });
         }
         if (delivery.status === "sent" && decision.goalContractMeta) {
+          const prevRec = this.goalContracts.get(decision.threadKey);
+          const prevStage = prevRec?.currentStage ?? null;
+          const prevContinuationAt = prevRec?.lastContinuationAt ?? null;
           this.goalContracts.recordContinuation(decision.threadKey, {
             nextStage: decision.goalContractMeta.nextStage,
             at: this.now()
           });
+          if (delivery.done && typeof delivery.done.then === "function") {
+            delivery.done.then((reached) => {
+              if (reached) return;
+              this.goalContracts.refundContinuation(decision.threadKey, {
+                prevStage,
+                prevContinuationAt,
+                at: this.now()
+              });
+            }).catch(() => { /* best-effort */ });
+          }
         }
         if (decision.route === "computer-use" && UI_STALLED.test(String(delivery.detail ?? ""))) uiStalled = true;
         if (!existing && !delivery.actionId) store.recordAction({ ...record, status: delivery.status, detail: delivery.detail, at });

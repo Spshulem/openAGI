@@ -33,6 +33,7 @@ const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|loo
 const DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|redeployed\b|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod))\b/i;
 const DEPLOY_NOT_STARTED_RE = /\b(?:deploy(?:ment)?\s+(?:has\s+not\s+started|hasn['’]?t\s+started|never\s+started|not\s+(?:yet\s+)?(?:started|done|run|completed))|not\s+(?:yet\s+)?deployed|qa\s+passed\s+locally|tested\s+locally\s+only)\b/i;
 const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|verified\s+(?:end[- ]to[- ]end|on\s+staging|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
+const QA_NOT_STARTED_RE = /\bqa\s+(?:has\s+not|hasn['’]?t|not\s+yet)\s+(?:started|begun|run|completed|passed|been\s+(?:run|started|completed))\b/i;
 const QA_BUGS_FOUND_RE = /\b(?:qa\s+(?:found|caught|failed|hit)|(?<!\b(?:0|zero|no)\s+)(?:bugs?|regressions?)\s+(?:found|remaining|during\s+qa)|failed\s+(?:on\s+staging|during\s+qa|live\s+qa)|still\s+broken\s+on\s+staging|regression\s+found\s+in\s+qa)\b/i;
 const GLOBAL_ROLLOUT_DONE_RE = /\b(?:enabled|turned\s+on|rolled\s+out)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)\b/i;
 const GLOBAL_ROLLOUT_NEGATED_PREFIX_RE = /\b(?:not(?:\s+yet)?|hasn['’]?t|haven['’]?t|wasn['’]?t|isn['’]?t|aren['’]?t|won['’]?t|didn['’]?t|never|cannot|can['’]?t|awaiting|pending|ready\s+to|before|still\s+needs?\s+to|needs?\s+(?:owner\s+)?(?:approval|sign-?off)|should\s+not|will\s+not)\b/i;
@@ -56,7 +57,7 @@ const OWNER_UNLOCK_BLOCK_RE = new RegExp([
 
 const FULL_GOAL_DONE_RE = /\b(?:all\s+(?:in[- ]scope\s+)?(?:goals?|milestones?|benchmarks?|stages?|checks?|requirements?)\s+(?:are|have\s+been)\s+(?:met|complete|completed|verified|done|passed)|definition\s+of\s+done\s+(?:is|has\s+been)\s+(?:met|satisfied|completed)|100%\s+(?:complete|done|verified)|nothing\s+(?:else|more|left)\s+(?:is\s+)?(?:needed|remaining|to\s+do))\b/i;
 
-const OPEN_MILESTONE_SIGNAL_RE = /\b(?:remains?\s+(?:stopped|open|no[- ]?go|pending|blocked|unfinished|incomplete)|has\s+not\s+started|not\s+(?:yet\s+)?(?:started|begun|complete|completed|verified|done|trained|deployed|qa'?d)|no\s+real\s+training|0\/[1-9]\d*|still\s+(?:open|pending|failing|unfinished|failing\s+gates)|failed\s+.*gates?)\b/i;
+const OPEN_MILESTONE_SIGNAL_RE = /\b(?:remains?\s+(?:stopped|open|no[- ]?go|pending|blocked|unfinished|incomplete)|has\s+not\s+started|not\s+(?:yet\s+)?(?:started|begun|complete|completed|verified|done|trained|deployed|qa'?d)|no\s+real\s+training|0\/[1-9]\d*|still\s+(?:open|pending|failing|unfinished|failing\s+gates|needs?\s+(?:a\s+|to\s+)?(?:training|run|work|fix|verification|qa|deploy|benchmark|test))|failed\s+.*gates?)\b/i;
 const DONE_MILESTONE_SIGNAL_RE = /\b(?:loaded\s+and\s+serving|passed\s+(?:holdout\s+)?checks?|merged\s+and\s+installed|verified\s+with\s+\d+|completed\s+successfully|succeeded\b|all\s+\d+\s+tests?\s+pass(?:ed)?|done\b|green\b)\b/i;
 const PASS_FRACTION_RE = /\b(\d+)\s*\/\s*(\d+)\s+(?:(?:[a-z0-9_-]+\s+){0,3})?(?:pass(?:ed|ing)?|complete(?:d)?|done|green|verified|met|succeeded)\b/gi;
 const GENERIC_BLOCKED_RE = /\b(?:still\s+blocked|blocked\s+(?:on|by)\b|remains?\s+blocked)\b/i;
@@ -75,6 +76,20 @@ function analyzePassFractions(text) {
     else if (num >= den) hasFull = true;
   }
   return { hasPartial, hasFull };
+}
+
+function hasUnresolvedQaBugsIn(text) {
+  const s = String(text ?? "");
+  if (!QA_BUGS_FOUND_RE.test(s)) return false;
+  const qaSentences = s.split(/\r?\n|(?<=[.!?])\s+/).map((line) => line.trim()).filter(Boolean);
+  let lastQaBugIdx = -1;
+  let lastQaCleanIdx = -1;
+  for (let idx = 0; idx < qaSentences.length; idx += 1) {
+    if (QA_BUGS_FOUND_RE.test(qaSentences[idx])) lastQaBugIdx = idx;
+    if (QA_PASSED_RE.test(qaSentences[idx]) && !QA_BUGS_FOUND_RE.test(qaSentences[idx])) lastQaCleanIdx = idx;
+  }
+  const zeroBugsConfirmed = /\b(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)\s+(?:found|remaining|left)\b/i.test(s);
+  return !(lastQaCleanIdx > lastQaBugIdx && zeroBugsConfirmed);
 }
 
 function hasAffirmativeSentenceMatch(text, targetRe, negatedPrefixRe = GLOBAL_ROLLOUT_NEGATED_PREFIX_RE) {
@@ -254,28 +269,34 @@ export function deriveGoalContract(
   const latestReport = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "");
   const extractedMilestones = extractMilestonesFromText(latestReport);
 
-  // Persist confirmed deployment evidence across turns unless the report explicitly
-  // says deployment has not started yet (or a new open PR started a fresh cycle).
+  // Persist confirmed deployment & QA evidence across turns unless the report
+  // explicitly says deployment/QA has not started yet (or a new open PR started).
   const deployedNow = DEPLOYED_EVIDENCE_RE.test(latestReport) && !DEPLOY_NOT_STARTED_RE.test(latestReport);
   const deployedConfirmed = DEPLOY_NOT_STARTED_RE.test(latestReport)
     ? false
     : Boolean(deployedNow || (existingContract?.deployedConfirmed && pr?.state !== "OPEN"));
+  const qaNotStartedNow = QA_NOT_STARTED_RE.test(latestReport);
+  const qaUnresolvedNow = hasUnresolvedQaBugsIn(latestReport);
+  const qaPassedNow = hasAffirmativeSentenceMatch(latestReport, QA_PASSED_RE) && !qaNotStartedNow && !qaUnresolvedNow;
+  const qaConfirmed = (qaNotStartedNow || qaUnresolvedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN")
+    ? false
+    : Boolean((qaPassedNow && deployedConfirmed) || (existingContract?.qaConfirmed && deployedConfirmed));
 
   // Merge extracted milestones onto existing milestones (preserving previously tracked milestones).
   const milestoneMap = new Map((existingContract?.milestones ?? []).map((m) => [m.label.toLowerCase(), { ...m }]));
   for (const ms of extractedMilestones) {
     milestoneMap.set(ms.label.toLowerCase(), ms);
   }
-  // When a subsequent report explicitly declares full goal completion without
-  // naming any open/blocked milestone, reconcile previously open or resolved
-  // owner-blocked milestones to done.
+  // When a subsequent report explicitly declares affirmative full goal completion
+  // without naming any open/blocked milestone, reconcile previously open or
+  // resolved owner-blocked milestones to done.
   const reportFractions = analyzePassFractions(latestReport);
   const hasNewOpenOrBlocked = extractedMilestones.some((m) => m.status === "open" || m.status === "blocked_on_owner")
     || reportFractions.hasPartial
     || OPEN_MILESTONE_SIGNAL_RE.test(latestReport)
     || OWNER_UNLOCK_BLOCK_RE.test(latestReport)
     || GENERIC_BLOCKED_RE.test(latestReport);
-  if (FULL_GOAL_DONE_RE.test(latestReport) && !hasNewOpenOrBlocked) {
+  if (hasAffirmativeSentenceMatch(latestReport, FULL_GOAL_DONE_RE) && !hasNewOpenOrBlocked) {
     for (const [k, ms] of milestoneMap.entries()) {
       if (ms.status === "open" || ms.status === "blocked_on_owner") {
         milestoneMap.set(k, { ...ms, status: "done", detail: "Completed per explicit goal verification report." });
@@ -284,9 +305,13 @@ export function deriveGoalContract(
   }
   const milestones = [...milestoneMap.values()].slice(0, 12);
 
-  const autoContinue = existingContract?.autoContinue === false || ownerStoppedContinuation
-    ? false
-    : !(thread?.watchOnly || thread?.meta?.watchOnly || activeGoal?.state === "paused");
+  // Recompute temporary continuation eligibility from live state so resuming a
+  // paused ActiveWork goal or sending a fresh owner resume restores evaluation.
+  const autoContinue = !ownerStoppedContinuation
+    && !thread?.watchOnly
+    && !thread?.meta?.watchOnly
+    && activeGoal?.state !== "paused"
+    && existingContract?.autoContinueLockedOff !== true;
 
   return {
     threadKey: thread.key,
@@ -317,6 +342,7 @@ export function deriveGoalContract(
     localOnly,
     deployAuthorized,
     deployedConfirmed,
+    qaConfirmed,
     autoContinue,
     continuationCount: Number(existingContract?.continuationCount ?? 0),
     lastContinuationAt: existingContract?.lastContinuationAt ?? null,
@@ -501,20 +527,13 @@ export function evaluateGoalCompletion(
     const deployNotStarted = DEPLOY_NOT_STARTED_RE.test(latestText);
     const deployedNow = DEPLOYED_EVIDENCE_RE.test(latestText) && !deployNotStarted;
     const deployed = (Boolean(contract.deployedConfirmed) || deployedNow) && !deployNotStarted;
-    const qaPassed = QA_PASSED_RE.test(latestText);
-    const qaBugs = QA_BUGS_FOUND_RE.test(latestText);
-    const qaSentences = latestText.split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
-    let lastQaBugIdx = -1;
-    let lastQaCleanIdx = -1;
-    for (let idx = 0; idx < qaSentences.length; idx += 1) {
-      if (QA_BUGS_FOUND_RE.test(qaSentences[idx])) lastQaBugIdx = idx;
-      if (QA_PASSED_RE.test(qaSentences[idx]) && !QA_BUGS_FOUND_RE.test(qaSentences[idx])) lastQaCleanIdx = idx;
-    }
-    const zeroBugsConfirmed = /\b(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)\s+(?:found|remaining|left)\b/i.test(latestText);
-    const hasUnresolvedQaBugs = qaBugs && !(lastQaCleanIdx > lastQaBugIdx && zeroBugsConfirmed);
+    const qaNotStarted = QA_NOT_STARTED_RE.test(latestText);
+    const hasUnresolvedQaBugs = hasUnresolvedQaBugsIn(latestText);
+    const qaPassedNow = hasAffirmativeSentenceMatch(latestText, QA_PASSED_RE) && !qaNotStarted;
+    const qaVerified = (qaPassedNow || Boolean(contract.qaConfirmed)) && !qaNotStarted && !hasUnresolvedQaBugs;
 
-    // 3a. Global rollout already completed (requires affirmative non-negated rollout, deployment evidence, and no unresolved QA failures) -> verified_done!
-    if (hasAffirmativeSentenceMatch(latestText, GLOBAL_ROLLOUT_DONE_RE) && deployed && !hasUnresolvedQaBugs) {
+    // 3a. Global rollout already completed (requires affirmative non-negated rollout, deployment evidence, AND confirmed QA verification) -> verified_done!
+    if (hasAffirmativeSentenceMatch(latestText, GLOBAL_ROLLOUT_DONE_RE) && deployed && qaVerified) {
       return {
         verdict: "verified_done",
         currentStage: "verified_done",
@@ -535,7 +554,7 @@ export function evaluateGoalCompletion(
     }
 
     // 3c. QA passed cleanly AGAINST A DEPLOYED BUILD with no unresolved failures!
-    if (qaPassed && deployed && !hasUnresolvedQaBugs) {
+    if (qaPassedNow && deployed && !hasUnresolvedQaBugs) {
       if (contract.featureFlagRollout) {
         return {
           verdict: "awaiting_owner_gate",
@@ -556,7 +575,7 @@ export function evaluateGoalCompletion(
     }
 
     // 2c. Deployed, but QA not yet confirmed -> drive QA!
-    if (deployed && !qaPassed) {
+    if (deployed && !qaVerified) {
       return makeContinuationOrEscalate(contract, {
         currentStage: "deploy",
         nextStage: "qa",
@@ -628,7 +647,8 @@ export function evaluateGoalCompletion(
   }
 
   // Sub-step finished on an unfinished non-PR goal (e.g. "Finished the refresh" with no full-goal completion signal).
-  if (SUBSTEP_FINISH_RE.test(latestText) && !FULL_GOAL_DONE_RE.test(latestText) && !CI_VERIFIED_RE.test(latestText)) {
+  const fullGoalConfirmed = hasAffirmativeSentenceMatch(latestText, FULL_GOAL_DONE_RE);
+  if (SUBSTEP_FINISH_RE.test(latestText) && !fullGoalConfirmed && !CI_VERIFIED_RE.test(latestText)) {
     return makeContinuationOrEscalate(contract, {
       currentStage: contract.currentStage,
       nextStage: contract.workflowKind === "training_benchmark" ? "train_and_eval" : "execute_goal",
@@ -638,7 +658,7 @@ export function evaluateGoalCompletion(
     });
   }
 
-  if (FULL_GOAL_DONE_RE.test(latestText) && openMilestones.length === 0) {
+  if (fullGoalConfirmed && openMilestones.length === 0) {
     return {
       verdict: "verified_done",
       currentStage: "verified_done",
@@ -759,6 +779,17 @@ export class GoalContractStore {
     rec.lastContinuationAt = new Date(at).toISOString();
     if (nextStage) rec.currentStage = nextStage;
     rec.status = "active";
+    rec.updatedAt = new Date(at).toISOString();
+    this._save();
+    return rec;
+  }
+
+  refundContinuation(threadKey, { prevStage = null, prevContinuationAt = undefined, at = this.now() } = {}) {
+    const rec = this.get(threadKey);
+    if (!rec) return null;
+    rec.continuationCount = Math.max(0, Number(rec.continuationCount ?? 0) - 1);
+    if (prevStage) rec.currentStage = prevStage;
+    if (prevContinuationAt !== undefined) rec.lastContinuationAt = prevContinuationAt;
     rec.updatedAt = new Date(at).toISOString();
     this._save();
     return rec;

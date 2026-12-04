@@ -938,3 +938,172 @@ test("PR #459 Round 4 regressions: local-only structured continuation, ready-but
   assert.equal(prodQaVerdict.verdict, "continue_goal");
   assert.equal(prodQaVerdict.nextStage, "qa");
 });
+
+test("PR #459 Round 5 regressions: negated full-goal completion, paused->active recovery, global rollout requiring QA, contract gates superseding generic ActiveWork continuation, and undelivered continuation refund", async () => {
+  // 1. Negated full-goal completion ("Not all benchmarks are complete") neither marks done nor closes open milestones.
+  const trainBase = {
+    key: "paseo:local:negated-done",
+    title: "Training benchmarks",
+    agentStatus: "idle",
+    lastUserText: "Complete all training benchmarks E0-E3",
+    lastAgentFull: "- **E3:** has not started."
+  };
+  const cOpen = deriveGoalContract(trainBase);
+  assert.equal(cOpen.milestones.find((m) => m.label === "E3")?.status, "open");
+  const negatedReport = "Not all benchmarks are complete; E3 still needs a training run.";
+  const cAfterNeg = deriveGoalContract({ ...trainBase, lastAgentFull: negatedReport }, { existingContract: cOpen });
+  assert.equal(cAfterNeg.milestones.find((m) => m.label === "E3")?.status, "open");
+  const negVerdict = evaluateGoalCompletion(cAfterNeg, { ...trainBase, lastAgentFull: negatedReport });
+  assert.equal(negVerdict.verdict, "continue_goal");
+
+  // 2. Pausing and then resuming an ActiveWork goal restores autoContinue=true on the GoalContract.
+  const cPaused = deriveGoalContract(trainBase, { activeGoal: { state: "paused", goal: trainBase.lastUserText } });
+  assert.equal(cPaused.autoContinue, false);
+  const cResumed = deriveGoalContract(trainBase, { existingContract: cPaused, activeGoal: { state: "active", goal: trainBase.lastUserText } });
+  assert.equal(cResumed.autoContinue, true);
+
+  // 3. Global rollout without QA ("Deployed to staging. Enabled globally. QA has not started.") continues to QA!
+  const rolloutNoQa = {
+    key: "paseo:local:rollout-no-qa",
+    title: "Ship feature flag and QA",
+    agentStatus: "idle",
+    lastUserText: "Merge and ship to staging, QA it, and roll out the feature flag globally.",
+    lastAgentFull: "Deployed to staging. Enabled globally. QA has not started."
+  };
+  const cNoQa = deriveGoalContract(rolloutNoQa);
+  const vNoQa = evaluateGoalCompletion(cNoQa, rolloutNoQa);
+  assert.equal(vNoQa.verdict, "continue_goal");
+  assert.equal(vNoQa.nextStage, "qa");
+  // Conversely, once QA passed cleanly on staging and then flag is enabled globally on a later turn, verified_done succeeds!
+  const cQaPassed = deriveGoalContract(
+    { ...rolloutNoQa, lastAgentFull: "Deployed to staging. QA passed cleanly with 0 bugs remaining." },
+    { existingContract: cNoQa }
+  );
+  assert.equal(cQaPassed.qaConfirmed, true);
+  const cRolledOut = deriveGoalContract(
+    { ...rolloutNoQa, lastAgentFull: "Feature flag enabled globally to 100%." },
+    { existingContract: cQaPassed }
+  );
+  assert.equal(evaluateGoalCompletion(cRolledOut, { ...rolloutNoQa, lastAgentFull: "Feature flag enabled globally to 100%." }).verdict, "verified_done");
+
+  // 4. Contract owner gate (global_flag_rollout) supersedes generic ActiveWork goal-continuation in an end-to-end tick!
+  const now = Date.parse("2026-12-05T00:00:00.000Z");
+  const gateDir = tmpDir("round5-gate-");
+  const gateDelivered = [];
+  const gateThread = {
+    key: "paseo:srv_local.flag_aw",
+    kind: "paseo",
+    id: "flag_aw",
+    title: "Ship Brex feature flag and QA",
+    repo: "acme/app",
+    agentStatus: "idle",
+    prRefs: [],
+    lastUserAt: new Date(now - 90 * 60_000).toISOString(),
+    lastUserText: "Merge and ship to staging, QA it, then ask me before turning on the feature flag globally.",
+    lastAgentAt: new Date(now - 20 * 60_000).toISOString(),
+    lastActivityAt: new Date(now - 20 * 60_000).toISOString(),
+    lastAgentText: "Deployed to staging and QA passed cleanly with 0 bugs remaining.",
+    lastAgentFull: "Deployed to staging and QA passed cleanly with 0 bugs remaining.",
+    meta: { serverId: "srv_local", historyKnown: true }
+  };
+  const gateSup = new FleetSupervisor({
+    dataDir: gateDir,
+    config: {
+      enabled: true,
+      mode: "auto",
+      paseo: { enabled: true, only: true },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => now,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [gateThread],
+      executor: {
+        deliver: async (req) => { gateDelivered.push(req); return { status: "sent", route: req.route }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  gateSup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(now).toISOString() });
+  gateSup.knownThreads.set(gateThread.key, gateThread);
+  gateSup.trackWork({
+    project: "app",
+    goal: "Merge and ship to staging, QA it, then ask me before turning on the feature flag globally.",
+    doneCriteria: "Deployed, QA clean, owner approves global feature flag rollout",
+    threadKey: gateThread.key,
+    permittedNudges: "resume_owner"
+  });
+  await gateSup.tick({ reason: "test" });
+  assert.equal(gateDelivered.length, 0, "generic ActiveWork continuation must not fire when GoalContract reached global_flag_rollout owner gate");
+  assert.ok(
+    gateSup.store.openQuestions().some((q) => q.threadKey === gateThread.key && q.meta?.ownerGate === "global_flag_rollout"),
+    "global_flag_rollout owner gate card must be raised"
+  );
+  gateSup.stop();
+
+  // 5. Undelivered background continuation (delivery.done resolves false) refunds contract.continuationCount!
+  const refundDir = tmpDir("round5-refund-");
+  let resolveDone;
+  const donePromise = new Promise((r) => { resolveDone = r; });
+  const refundThread = {
+    key: "paseo:srv_local.train_refund",
+    kind: "paseo",
+    id: "train_refund",
+    title: "Training benchmark suite",
+    repo: "acme/app",
+    agentStatus: "idle",
+    prRefs: [],
+    lastUserAt: new Date(now - 90 * 60_000).toISOString(),
+    lastUserText: "Complete all training benchmarks E0-E3",
+    lastAgentAt: new Date(now - 20 * 60_000).toISOString(),
+    lastActivityAt: new Date(now - 20 * 60_000).toISOString(),
+    lastAgentText: "- **E3:** has not started.",
+    lastAgentFull: "- **E3:** has not started.",
+    meta: { serverId: "srv_local", historyKnown: true }
+  };
+  const refundSup = new FleetSupervisor({
+    dataDir: refundDir,
+    config: {
+      enabled: true,
+      mode: "auto",
+      paseo: { enabled: true, only: true },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => now,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [refundThread],
+      executor: {
+        deliver: async (req) => ({ status: "sent", route: req.route, done: donePromise }),
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  refundSup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(now).toISOString() });
+  await refundSup.tick({ reason: "test" });
+  assert.equal(refundSup.goalContracts.get(refundThread.key)?.continuationCount, 1);
+  resolveDone(false);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(refundSup.goalContracts.get(refundThread.key)?.continuationCount, 0, "confirmed non-delivery must refund contract continuationCount");
+  refundSup.stop();
+});
