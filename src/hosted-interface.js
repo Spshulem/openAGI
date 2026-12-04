@@ -32,7 +32,7 @@ import { createFleetRoute, resolveFleetRequestActor } from "./fleet/routes.js";
 import { createFleetCapability } from "./fleet/remote.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
-import { resolveQuietTimeZone } from "./fleet/notify.js";
+import { isQuietHour, resolveQuietTimeZone } from "./fleet/notify.js";
 import { fleetPage } from "./fleet/page.js";
 import { resolveDataDir } from "./data-dir.js";
 import { readJsonFile, writeJsonAtomic, writeTextAtomic } from "./file-utils.js";
@@ -3834,9 +3834,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "GET" && pathname === "/outreach/config") {
         const c = runtime.outreachConfig;
+        const fleet = runtime.fleetSupervisor;
+        const now = new Date(proactiveNow());
+        const timeZone = options.proactiveTimeZone ?? resolveQuietTimeZone(runtime, fleet?.config);
+        const quietNow = isQuietHour(now, c?.quietHours, timeZone)
+          || isQuietHour(now, fleet?.proactiveQuietHours ?? fleet?.config?.notify?.quietHours ?? fleet?.config?.limits?.quietHours, timeZone);
         return sendJson(res, 200, c
-          ? { enabled: c.enabled, destination: c.destination, cadenceHours: c.cadenceHours, quietHours: c.quietHours, stalledDays: c.stalledDays }
-          : { enabled: false });
+          ? { enabled: c.enabled, destination: c.destination, cadenceHours: c.cadenceHours, quietHours: c.quietHours, stalledDays: c.stalledDays, quietNow }
+          : { enabled: false, quietNow });
       }
       if (method === "POST" && pathname.startsWith("/outreach/") && pathname.endsWith("/act")) {
         const id = decodeURIComponent(pathname.slice("/outreach/".length, -"/act".length));

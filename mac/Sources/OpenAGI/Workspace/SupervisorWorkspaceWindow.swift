@@ -43,6 +43,10 @@ final class SupervisorWindowController {
   private var window: NSWindow?
   private let navigation = SupervisorWorkspaceNavigation()
 
+  func showQuestion(_ id: String) {
+    navigation.requestedQuestionID = id
+  }
+
   func show(channel: WorkspaceChannel? = nil) {
     if let channel {
       navigation.selectedChannel = channel
@@ -955,6 +959,7 @@ struct SupervisorWorkspaceView: View {
             onStep: { delta in stepInspector(delta) },
             onClose: { isInspectorOpen = false },
             onOpenQuestionInChat: { q in
+              SupervisorOnCall.shared.selectTarget(q)
               composerMode = .chat
               composerText = "About \"\(q.title)\": "
               inlineChatOpen = true
@@ -2765,6 +2770,18 @@ struct SupervisorWorkspaceView: View {
 
   private var floatingBottomDock: some View {
     VStack(spacing: WorkspaceTheme.Spacing.x2) {
+      if activeChannel == .general {
+        SupervisorOnCallControls()
+          .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            if (note.object as? NSWindow) === hostWindow { SupervisorOnCall.shared.cancelManualHold() }
+          }
+          .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { note in
+            if (note.object as? NSWindow) === hostWindow { SupervisorOnCall.shared.cancelManualHold() }
+          }
+          .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if (note.object as? NSWindow) === hostWindow { SupervisorOnCall.shared.cancelManualHold() }
+          }
+      }
       if activeChannel != .general && inlineChatOpen {
         inlineSupervisorSheet
       }

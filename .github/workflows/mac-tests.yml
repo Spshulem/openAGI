@@ -7,6 +7,8 @@ on:
       - "shared/SupervisorChannelsKit/**"
       - "src/phone-pairing-page.js"
       - "src/hosted-interface.js"
+      - "src/voice/**"
+      - "qa/supervisor-on-call/**"
       - "src/chatgpt-auth.js"
       - "src/model-setup-ui.js"
       - "test/phone-pairing-page.test.js"
@@ -27,6 +29,15 @@ jobs:
         # The snapshot directory makes FleetNeedsYouSnapshotTests and
         # MenuBarIconTests write review screenshots; nothing else reads it.
         run: OPENAGI_UI_SNAPSHOT_DIR="$RUNNER_TEMP/needs-you-shots" swift test --package-path mac --filter 'Fleet|AppLink|PhonePairing|PendingApproval|AttentionBadge|MenuBarIcon|MacPendingQueue|SupervisorQueueControlsTests/testPartialText'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test Supervisor voice lifecycle, outreach and native app-to-hub loopback
+        env:
+          OPENAGI_UI_SNAPSHOT_DIR: ${{ runner.temp }}/needs-you-shots
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          qa/supervisor-on-call/run-loopback.sh
       # The package the iPhone, the Watch and the Mac share: device actions,
       # the outbox and the Watch link (it runs on macOS and watchOS too).
       - name: Shared Supervisor package tests
