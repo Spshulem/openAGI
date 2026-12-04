@@ -1281,3 +1281,76 @@ test("PR #459 Round 7 regressions: report-only QA scope, redeploy invalidates ca
   assert.equal(doneSup.goalContracts.get(doneThread.key)?.status, "verified_done");
   doneSup.stop();
 });
+
+test("PR #459 Round 8 regressions: report-only blocks mined QA-fix habit, ActiveWork goal edit reclassifies workflow, and ownerDelivery wrapper excluded from mining", () => {
+  // 1. Report-only scope ("report bugs only") blocks mined_after_qa_fix_bugs_and_retest habit!
+  const minerDir = tmpDir("round8-miner-");
+  const home = tmpDir("round8-home-");
+  const claudeDir = path.join(home, ".claude", "projects", "demo");
+  fs.mkdirSync(claudeDir, { recursive: true });
+  for (const sid of ["qa1", "qa2"]) {
+    fs.writeFileSync(
+      path.join(claudeDir, `${sid}.jsonl`),
+      [
+        JSON.stringify({ type: "assistant", message: { content: "QA found 2 bugs in checkout." } }),
+        JSON.stringify({ type: "user", message: { content: "Fix the bugs and retest." } })
+      ].join("\n") + "\n"
+    );
+  }
+  const miner = new HistoryPrecedentMiner({ dir: minerDir });
+  miner.mine({ homeDir: home, minSessions: 2 });
+  assert.ok(miner.listHabits().some((h) => h.id === "mined_after_qa_fix_bugs_and_retest"));
+
+  const roThread = {
+    key: "paseo:srv_local.qa_ro_habit",
+    title: "QA staging checkout",
+    agentStatus: "idle",
+    lastUserText: "Run QA on staging and report bugs only.",
+    lastAgentFull: "QA found 2 regressions in checkout."
+  };
+  const roContract = deriveGoalContract(roThread);
+  assert.equal(roContract.reportOnly, true);
+  const roVerdict = evaluateGoalCompletion(roContract, roThread);
+  assert.equal(roVerdict.verdict, "waiting");
+  assert.equal(roVerdict.scopeRestricted, true);
+  assert.equal(miner.matchHabitForThread(roThread, { contract: roContract }), null, "report-only contract must block mined QA-fix habit");
+
+  // 2. Updating linked ActiveWork goal from code_pr -> ship_and_qa reclassifies workflow & stages!
+  const evolveThread = {
+    key: "paseo:srv_local.evolve_goal",
+    title: "Parser work",
+    agentStatus: "idle",
+    lastUserText: "Fix the parser and open a PR.",
+    lastAgentFull: "PR opened."
+  };
+  const cOld = deriveGoalContract(evolveThread, {
+    activeGoal: { goal: "Fix the parser and open a PR", goalUpdatedAt: "2026-12-05T00:00:00.000Z" }
+  });
+  assert.equal(cOld.workflowKind, "code_pr");
+  const evolveAfter = { ...evolveThread, lastAgentFull: "Deployed to staging. QA has not started." };
+  const cNew = deriveGoalContract(evolveAfter, {
+    existingContract: cOld,
+    activeGoal: { goal: "Deploy to staging and QA the new build", goalUpdatedAt: "2026-12-05T01:00:00.000Z" }
+  });
+  assert.equal(cNew.workflowKind, "ship_and_qa");
+  const vNew = evaluateGoalCompletion(cNew, evolveAfter);
+  assert.equal(vNew.verdict, "continue_goal");
+  assert.equal(vNew.nextStage, "qa");
+
+  // 3. Generated ownerDelivery wrapper ("Owner answer: wait. Continue with that.") is excluded from mining!
+  const wrapHome = tmpDir("round8-wrap-home-");
+  const wrapClaude = path.join(wrapHome, ".claude", "projects", "demo");
+  fs.mkdirSync(wrapClaude, { recursive: true });
+  for (const sid of ["w1", "w2"]) {
+    fs.writeFileSync(
+      path.join(wrapClaude, `${sid}.jsonl`),
+      [
+        JSON.stringify({ type: "assistant", message: { content: "Finished the check, partial progress remains open." } }),
+        JSON.stringify({ type: "user", message: { content: "Owner answer: wait. Continue with that." } })
+      ].join("\n") + "\n"
+    );
+  }
+  const wrapMiner = new HistoryPrecedentMiner({ dir: tmpDir("round8-wrap-cache-") });
+  wrapMiner.mine({ homeDir: wrapHome, minSessions: 2 });
+  assert.equal(wrapMiner.listHabits().length, 0, "ownerDelivery wrapper boilerplate must not promote mined habits");
+});

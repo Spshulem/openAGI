@@ -229,20 +229,30 @@ export function deriveGoalContract(
     indexedSession?.goal
   ].filter(Boolean).join(" \n ");
 
-  const featureFlagRollout = Boolean(existingContract?.featureFlagRollout || FEATURE_FLAG_RE.test(combinedIntent));
-  const requiresPublicStoreReview = Boolean(
-    existingContract?.requiresPublicStoreReview || PUBLIC_STORE_INTENT_RE.test(combinedIntent)
+  const goalChanged = Boolean(
+    (existingContract?.goal && anchoredGoal && existingContract.goal !== anchoredGoal)
+    || (activeGoal?.goalUpdatedAt && existingContract?.goalUpdatedAt && activeGoal.goalUpdatedAt !== existingContract.goalUpdatedAt)
   );
-  const testflightOnly = Boolean(
-    !requiresPublicStoreReview && (existingContract?.testflightOnly || /\btestflight\b/i.test(combinedIntent))
-  );
-  let workflowKind = existingContract?.workflowKind ?? null;
+  const intentForWorkflow = goalChanged && activeGoal?.goal
+    ? [anchoredGoal, activeGoal.doneCriteria].filter(Boolean).join(" \n ")
+    : combinedIntent;
+
+  const featureFlagRollout = goalChanged
+    ? FEATURE_FLAG_RE.test(intentForWorkflow)
+    : Boolean(existingContract?.featureFlagRollout || FEATURE_FLAG_RE.test(combinedIntent));
+  const requiresPublicStoreReview = goalChanged
+    ? PUBLIC_STORE_INTENT_RE.test(intentForWorkflow)
+    : Boolean(existingContract?.requiresPublicStoreReview || PUBLIC_STORE_INTENT_RE.test(combinedIntent));
+  const testflightOnly = goalChanged
+    ? (!requiresPublicStoreReview && /\btestflight\b/i.test(intentForWorkflow))
+    : Boolean(!requiresPublicStoreReview && (existingContract?.testflightOnly || /\btestflight\b/i.test(combinedIntent)));
+  let workflowKind = goalChanged ? null : (existingContract?.workflowKind ?? null);
   if (!workflowKind || workflowKind === "general") {
-    if (TRAINING_RE.test(combinedIntent)) workflowKind = "training_benchmark";
-    else if (STORE_SUBMISSION_RE.test(combinedIntent)) workflowKind = "store_submission";
-    else if (SHIP_AND_QA_RE.test(combinedIntent)) workflowKind = "ship_and_qa";
-    else if (pr || thread?.prRefs?.length || CODE_PR_RE.test(combinedIntent)) workflowKind = "code_pr";
-    else if (RESEARCH_RE.test(combinedIntent)) workflowKind = "research_report";
+    if (TRAINING_RE.test(intentForWorkflow)) workflowKind = "training_benchmark";
+    else if (STORE_SUBMISSION_RE.test(intentForWorkflow)) workflowKind = "store_submission";
+    else if (SHIP_AND_QA_RE.test(intentForWorkflow)) workflowKind = "ship_and_qa";
+    else if (pr || thread?.prRefs?.length || CODE_PR_RE.test(intentForWorkflow)) workflowKind = "code_pr";
+    else if (RESEARCH_RE.test(intentForWorkflow)) workflowKind = "research_report";
     else workflowKind = "general";
   }
 
@@ -352,7 +362,10 @@ export function deriveGoalContract(
     ),
     workflowKind,
     stages,
-    currentStage: existingContract?.currentStage ?? stages[0],
+    currentStage: (goalChanged && existingContract?.workflowKind !== workflowKind)
+      ? stages[0]
+      : (existingContract?.currentStage ?? stages[0]),
+    goalUpdatedAt: activeGoal?.goalUpdatedAt ?? existingContract?.goalUpdatedAt ?? null,
     milestones,
     featureFlagRollout,
     requiresPublicStoreReview,
@@ -460,7 +473,7 @@ export function evaluateGoalCompletion(
     ? String(thread?.lastUserText ?? "")
     : "";
   if (OWNER_STOP_CONTINUATION_RE.test(latestOwnerMsg)) {
-    return { verdict: "waiting", reason: "owner restricted automatic continuation" };
+    return { verdict: "waiting", scopeRestricted: true, reason: "owner restricted automatic continuation" };
   }
   const localOnlyScope = Boolean(
     contract.localOnly
@@ -579,6 +592,7 @@ export function evaluateGoalCompletion(
       if (reportOnlyScope) {
         return {
           verdict: "waiting",
+          scopeRestricted: true,
           currentStage: "qa",
           openMilestones,
           reason: "QA bugs reported under owner's report-only scope; not auto-fixing"

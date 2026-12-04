@@ -20,7 +20,7 @@ import { isOwnerText } from "./sources/claude.js";
 import { cleanCodexUserText, userInputKind } from "./sources/codex.js";
 
 const CACHE_FILE = "history-miner-cache.json";
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 const MAX_SCAN_FILES = 300;
 const HEAD_READ_BYTES = 32 * 1024;
 const TAIL_READ_BYTES = 1024 * 1024;
@@ -30,7 +30,7 @@ const CODEX_EXCLUDED_SOURCES = new Set(["guardian_review", "subagent", "automati
 const CODEX_HEARTBEAT_RE = /<heartbeat>|<automation_id>/;
 const CODEX_CHAT_CHECKER_RE = /\bchecking the user['’]s existing agent chats\b/i;
 
-const SYNTHETIC_AUTO_PROMPT_RE = /^(?:The previous turn stopped because of a temporary provider|Active goal continuation\b|\[OpenAGI Supervisor\])/i;
+const SYNTHETIC_AUTO_PROMPT_RE = /^(?:The previous turn stopped because of a temporary provider|Active goal continuation\b|\[OpenAGI Supervisor\]|Owner\s+answer:|Owner\s+fixed\s+the\s+blocker\b|Owner\s+added\s+account\s+capacity\b)/i;
 
 // Current-session owner restriction patterns that must prevent historical habits
 // from overriding explicit instructions for the active task.
@@ -42,7 +42,7 @@ const GENERAL_OWNER_STOP_RESTRICTION_RE = new RegExp([
 const RULE_OWNER_RESTRICTION_RE = Object.freeze({
   mined_after_fix_verify_and_pr: /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:push(?:ing)?|pr\b|pull\s+request|commit(?:ting)?|ci\b|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr)|no\s+(?:pr\b|pull\s+request|push))\b/i,
   mined_after_merge_deploy_and_qa: /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid|hold\s+off\s+on)\s+(?:[a-z]+\s+){0,5}(?:deploy(?:ing|ment)?|ship(?:ping)?|qa\b|staging|prod(?:uction)?)|no\s+(?:specific\s+)?deploy(?:ment)?\s+(?:is\s+)?approved)\b/i,
-  mined_after_qa_fix_bugs_and_retest: /\b(?:(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:fix(?:ing)?|retest(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?)|report\s+only|read[- ]?only)\b/i,
+  mined_after_qa_fix_bugs_and_retest: /\b(?:(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:fix(?:ing)?|retest(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?|change\s+code|touch\s+code)|report\s+(?:bugs?\s+|issues?\s+|findings?\s+)?only|read[- ]?only)\b/i,
   mined_after_blocker_coordinate_sibling: /\b(?:(?:do\s+not|don['’]?t|never|without|avoid)\s+(?:[a-z]+\s+){0,5}(?:coordinate|delegate|contact|ping|ask\s+other\s+agents?)|work\s+alone)\b/i
 });
 
@@ -66,6 +66,12 @@ function collectCurrentOwnerInstructions(thread, { contract = null, activeGoal =
 }
 
 function habitViolatesOwnerRestriction(ruleId, ownerText, { contract = null } = {}) {
+  if (contract?.reportOnly && (ruleId === "mined_after_qa_fix_bugs_and_retest" || ruleId === "mined_after_fix_verify_and_pr")) {
+    return true;
+  }
+  if (contract?.localOnly && (ruleId === "mined_after_fix_verify_and_pr" || ruleId === "mined_after_merge_deploy_and_qa")) {
+    return true;
+  }
   const text = String(ownerText ?? "");
   if (!text) return false;
   if (GENERAL_OWNER_STOP_RESTRICTION_RE.test(text)) return true;
