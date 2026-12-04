@@ -33,6 +33,7 @@ const STANDING_OR_OWNER_TITLE_RE = /^(?:remote-dev|ops|infra(?:structure)?|devop
 const MAIN_GREEN_OWNER_RE = /\b(?:restore|fix|unblock|keep)\b[^.\n]{0,45}\bmain\b[^.\n]{0,25}\b(?:green|ci|passing|healthy)\b/i;
 
 const AWS_ACTION_RE = /\b([a-z][a-z0-9-]{1,20}:[A-Z][A-Za-z0-9]{2,48})\b/g;
+const PR_URL_RE = /github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d{1,7})\b/gi;
 const PR_REF_RE = /(?:^|[\s([{"'`])([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#(\d{1,7})\b/g;
 const RESOURCE_SLUG_RE = /\b([a-z][a-z0-9]+(?:-[a-z0-9]+){2,6})\b/g;
 
@@ -80,10 +81,18 @@ export function extractBlockerSignals(text, { thread = null, pr = null } = {}) {
   const ownRepo = thread?.repo ?? pr?.repo ?? null;
 
   const prRefs = [];
+  const pushPrRef = (ref) => {
+    if (!ref || ownPrRefs.has(ref.toLowerCase())) return;
+    if (!prRefs.some((existing) => existing.toLowerCase() === ref.toLowerCase())) {
+      prRefs.push(ref);
+    }
+  };
+  for (const match of raw.matchAll(PR_URL_RE)) {
+    pushPrRef(`${match[1]}#${match[2]}`);
+  }
   for (const match of raw.matchAll(PR_REF_RE)) {
     const ref = match[1] ? `${match[1]}#${match[2]}` : (ownRepo ? `${ownRepo}#${match[2]}` : `#${match[2]}`);
-    if (ownPrRefs.has(ref.toLowerCase())) continue;
-    if (!prRefs.includes(ref)) prRefs.push(ref);
+    pushPrRef(ref);
   }
 
   const alreadyConsultedSibling = ALREADY_CONSULTED_SIBLING_RE.test(raw);

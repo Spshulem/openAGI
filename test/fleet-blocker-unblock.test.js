@@ -1475,3 +1475,150 @@ test("PR #458 Round 5 regressions: unrelated passing tests never clear auth wall
   assert.equal(sendsToSibling.length, 1, "sibling must not receive both blocker-delegate and idle-report in the same scan");
   assert.equal(sendsToSibling[0].playbook, "blocker-delegate");
 });
+
+test("PR #458 Round 6 regressions: unrelated passing tests never clear dependency blocker, GitHub PR URL extraction, and merged/done blocked PR cancels active unblock watch", async (t) => {
+  const MIN = 60_000;
+  let clock = Date.parse("2026-12-04T23:45:00.000Z");
+
+  // 1. Passing local unit tests must NOT clear an upstream PR dependency blocker.
+  const depStillBlocked = diagnoseAgentBlocker({
+    key: "paseo:srv_1.dep_with_unit_tests",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Blocked on another PR acme/schema#123.\nMy unit tests are now passing."
+  }, { now: clock });
+  assert.equal(depStillBlocked?.kind, "dependency-blocker", "unrelated passing unit tests must not clear upstream PR dependency blocker");
+
+  // 2. GitHub pull-request URLs are normalized into PR refs so owning siblings match cleanly.
+  const blockedApp = {
+    key: "paseo:srv_1.app_consumer",
+    kind: "paseo",
+    title: "App integration",
+    repo: "acme/app",
+    agentStatus: "idle",
+    meta: { serverId: "srv_1" }
+  };
+  const schemaOwner = {
+    key: "paseo:srv_1.schema_owner",
+    kind: "paseo",
+    title: "Schema migration",
+    repo: "acme/schema",
+    prRefs: ["acme/schema#123"],
+    agentStatus: "idle",
+    lastAgentText: "Finishing schema PR.",
+    meta: { serverId: "srv_1" }
+  };
+  const urlSignals = extractBlockerSignals("Blocked on another PR https://github.com/acme/schema/pull/123.", { thread: blockedApp });
+  assert.deepEqual(urlSignals.prRefs, ["acme/schema#123"]);
+  const urlSiblings = findUnblockingSiblings({
+    blockerText: "Blocked on another PR https://github.com/acme/schema/pull/123.",
+    blockedThread: blockedApp,
+    threadsByKey: new Map([[blockedApp.key, blockedApp], [schemaOwner.key, schemaOwner]])
+  });
+  const urlPlan = planBlockerUnblock({
+    diagnosis: { kind: "dependency-blocker", summary: "Blocked on another PR https://github.com/acme/schema/pull/123." },
+    blockerText: "Blocked on another PR https://github.com/acme/schema/pull/123.",
+    blockedThread: blockedApp,
+    siblings: urlSiblings.siblings,
+    signals: urlSiblings.signals
+  });
+  assert.equal(urlPlan.strategy, "delegate_sibling");
+  assert.equal(urlPlan.sibling?.threadKey, schemaOwner.key);
+
+  // 3. If the blocked session's tracked PR merges while a sibling watch is active, cancel the watch instead of sending unblock-dependency.
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-blocker-r6-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const delivered = [];
+  let prState = "CLOSED_UNTRACKED";
+  const blockedWithPr = {
+    key: "paseo:srv_1.blocked_pr_done",
+    kind: "paseo",
+    id: "blocked_pr_done",
+    title: "App PR",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: ["acme/app#42"],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Finish PR #42",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because origin/main is red.",
+    lastAgentFull: "Cannot proceed because origin/main is red.",
+    meta: { serverId: "srv_1" }
+  };
+  let mainFixer = {
+    key: "paseo:srv_1.main_fixer_r6",
+    kind: "paseo",
+    id: "main_fixer_r6",
+    title: "Fix red main-health CI",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 240 * MIN).toISOString(),
+    lastUserText: "Keep main green",
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
+    lastAgentText: "Monitoring main.",
+    meta: { serverId: "srv_1" }
+  };
+  const sup = new FleetSupervisor({
+    dataDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [blockedWithPr, mainFixer],
+      fetchPrStates: async () => {
+        if (prState !== "MERGED") return new Map();
+        return new Map([["acme/app#42", { ref: "acme/app#42", repo: "acme/app", number: 42, state: "MERGED", mergedAt: new Date(clock - MIN).toISOString() }]]);
+      },
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion() { return { outreachId: "o_r6", pushed: true, skipped: null }; }
+      }
+    }
+  });
+  t.after(() => sup.stop());
+  sup.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  // Tick 1: delegates to mainFixer and creates active watch.
+  await sup.tick({ reason: "test" });
+  assert.equal(sup.blockerCoordinations.size, 1);
+
+  // Tick 2: blockedWithPr's PR merges while mainFixer also replies -> watch MUST cancel with ZERO unblock-dependency sent!
+  clock += 5 * MIN;
+  prState = "MERGED";
+  mainFixer = {
+    ...mainFixer,
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Main is now green."
+  };
+  await sup.tick({ reason: "test" });
+  assert.equal(sup.blockerCoordinations.size, 0, "merged PR must cancel active unblock watch");
+  assert.equal(delivered.filter((d) => d.playbook === "unblock-dependency").length, 0, "must not send unblock-dependency after blocked PR already merged");
+});

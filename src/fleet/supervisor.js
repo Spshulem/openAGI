@@ -2011,15 +2011,28 @@ export class FleetSupervisor {
     };
 
     // 1. Reconcile active sibling unblock watches (and deferred sends to busy siblings).
+    const itemByKey = new Map(items.filter((it) => it?.thread?.key).map((it) => [it.thread.key, it]));
     for (const [blockedKey, watch] of [...this.blockerCoordinations.entries()]) {
       const blockedThread = byKey.get(blockedKey) ?? this.knownThreads.get(blockedKey) ?? null;
-      if (!blockedThread || started >= watch.expiresAt) {
+      const blockedItem = itemByKey.get(blockedKey) ?? null;
+      const blockedPr = blockedItem?.pr ?? null;
+      const baselineAt = watch.blockedBaselineAt ?? watch.startedAt;
+      const prSettledAt = Date.parse(blockedPr?.mergedAt ?? blockedPr?.closedAt ?? "") || 0;
+      const blockedPrSettledAfter = Boolean(
+        (blockedPr?.state === "MERGED" || blockedPr?.state === "CLOSED")
+        && (prSettledAt === 0 || prSettledAt >= baselineAt)
+      );
+      const blockedWorkDone = !blockedThread
+        || blockedThread.archived
+        || blockedThread.excluded
+        || blockedItem?.classified?.state === "done"
+        || blockedPrSettledAfter;
+      if (blockedWorkDone || started >= watch.expiresAt) {
         this.blockerCoordinations.delete(blockedKey);
         continue;
       }
       const blockedStatus = String(blockedThread.agentStatus ?? "").toLowerCase();
       const blockedReplyMs = Date.parse(blockedThread.lastAgentAt ?? "") || 0;
-      const baselineAt = watch.blockedBaselineAt ?? watch.startedAt;
       if (blockedStatus === "running" || blockedReplyMs > baselineAt || ownerIntervenedSince(blockedThread, baselineAt)) {
         this.blockerCoordinations.delete(blockedKey);
         if (ownerIntervenedSince(blockedThread, baselineAt)) {
@@ -2200,7 +2213,6 @@ export class FleetSupervisor {
     }
 
     // 2. Coordinate dependency-blocker decisions with owning siblings or escalate immediately.
-    const itemByKey = new Map(items.filter((it) => it?.thread?.key).map((it) => [it.thread.key, it]));
     for (let i = 0; i < decisions.length; i += 1) {
       const decision = decisions[i];
       if (!decision || decision.action !== "nudge" || decision.playbook !== "unblock-dependency") continue;
