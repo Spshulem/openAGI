@@ -2,6 +2,7 @@
 // & optional RPC timeline hydration). Strictly read-only against $PASEO_HOME.
 // Never opens daemon-keypair.json; always drops launchEnv and secret fields.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -286,9 +287,8 @@ export async function scanPaseoSource({
           const rows = await timelineFetcher({ serverId, agentId: sanitized.id, record: sanitized });
           const events = [];
           let localRedacted = 0;
-          let idx = 0;
+          const fallbackCounts = new Map();
           for (const row of rows ?? []) {
-            idx += 1;
             const item = row?.item ?? row;
             if (!item || typeof item !== "object") continue;
             const type = item.type;
@@ -297,13 +297,29 @@ export async function scanPaseoSource({
             const rawText = String(item.text ?? item.message ?? "");
             const red = redactCodingText(rawText);
             localRedacted += red.redactedCount;
+            const ts = row.timestamp ?? item.timestamp ?? updatedAt;
+            const seqStart = row?.seqStart ?? item?.seqStart ?? row?.seq ?? item?.seq;
+            const seqEnd = row?.seqEnd ?? item?.seqEnd;
+            const seqToken = seqStart !== undefined && seqStart !== null
+              ? (seqEnd !== undefined && seqEnd !== null && seqEnd !== seqStart ? `seq:${seqStart}-${seqEnd}` : `seq:${seqStart}`)
+              : null;
+            let eventIdToken = row?.id ?? item?.id ?? item?.clientMessageId ?? row?.clientMessageId ?? seqToken;
+            if (eventIdToken === undefined || eventIdToken === null || String(eventIdToken).trim() === "") {
+              const digest = crypto.createHash("sha256")
+                .update(`${type}\0${ts ?? ""}\0${red.text}`)
+                .digest("hex")
+                .slice(0, 16);
+              const dupIndex = (fallbackCounts.get(digest) ?? 0) + 1;
+              fallbackCounts.set(digest, dupIndex);
+              eventIdToken = dupIndex > 1 ? `h:${digest}:${dupIndex}` : `h:${digest}`;
+            }
             events.push({
               type: type === "error" ? "error" : "message",
               role,
               text: red.text,
               executedBy: `linked:paseo:${sanitized.provider ?? "agent"}`,
-              sourceEventKey: `paseo:${serverId}.${sanitized.id}:${row.id ?? item.clientMessageId ?? idx}`,
-              ts: row.timestamp ?? item.timestamp ?? updatedAt
+              sourceEventKey: `paseo:${serverId}.${sanitized.id}:${eventIdToken}`,
+              ts
             });
           }
           return { events, redactedTokens: localRedacted };

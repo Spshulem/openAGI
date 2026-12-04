@@ -2009,3 +2009,135 @@ test("PR #426 round-20 regressions: distinct standalone sessions preserve shared
   assert.equal(impBody.job?.status, "completed");
   assert.equal(impBody.job?.counts?.newChats, 2);
 });
+
+test("PR #426 round-21 regressions: one-to-one cross-source fingerprint matching and stable Paseo timeline sequence IDs", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r21-"));
+  const dataDir = path.join(tmp, "data");
+  const store = new CodingStore({ dataDir });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Cross-source fingerprint matching must be one-to-one (and survive restart):
+  //    Paseo has 1 "continue" message; aliased Claude has 2 distinct "continue" messages
+  //    in the same 5-second bucket -> 1 suppressed, 2nd appended (2 total); replay adds 0.
+  const proj = store.upsertProject({ name: "OneToOne21", rootPath: path.join(tmp, "repo"), hostNodeId: "local" });
+  const chat = store.createChat({ projectId: proj.projectId, hostNodeId: "local", title: "One-to-one dedup", executionState: "history_only" });
+  const ts1 = "2026-12-04T00:10:01.000Z";
+  const ts2 = "2026-12-04T00:10:02.000Z";
+  const ts3 = "2026-12-04T00:10:03.000Z";
+
+  const p1 = await store.appendEvent(chat.chatId, {
+    type: "message",
+    role: "user",
+    text: "continue",
+    sourceEventKey: "paseo:local.a21:seq:1",
+    provenanceId: "paseo|local|local.a21",
+    ts: ts1
+  });
+  assert.equal(p1.appended, true);
+
+  const c1 = await store.appendEvent(chat.chatId, {
+    type: "message",
+    role: "user",
+    text: "continue",
+    sourceEventKey: "claude:sid21:uuid-1",
+    provenanceId: "claude|local|sid21",
+    ts: ts1
+  });
+  assert.equal(c1.appended, false, "first aliased Claude 'continue' should match the 1 Paseo event");
+
+  const c2 = await store.appendEvent(chat.chatId, {
+    type: "message",
+    role: "user",
+    text: "continue",
+    sourceEventKey: "claude:sid21:uuid-2",
+    provenanceId: "claude|local|sid21",
+    ts: ts2
+  });
+  assert.equal(c2.appended, true, "second distinct Claude 'continue' must NOT be consumed by the same Paseo event");
+  assert.equal(store.readAllEvents(chat.chatId).length, 2);
+
+  // Reopen store from disk: replaying c1 & c2 must add 0, while a genuinely new c3 must append!
+  const reopened = new CodingStore({ dataDir });
+  await reopened.ready;
+  t.after(() => reopened.close());
+  const c1Replay = await reopened.appendEvent(chat.chatId, {
+    type: "message",
+    role: "user",
+    text: "continue",
+    sourceEventKey: "claude:sid21:uuid-1",
+    provenanceId: "claude|local|sid21",
+    ts: ts1
+  });
+  const c2Replay = await reopened.appendEvent(chat.chatId, {
+    type: "message",
+    role: "user",
+    text: "continue",
+    sourceEventKey: "claude:sid21:uuid-2",
+    provenanceId: "claude|local|sid21",
+    ts: ts2
+  });
+  assert.equal(c1Replay.appended, false, "replayed already-matched c1 must remain suppressed after reload");
+  assert.equal(c2Replay.appended, false, "replayed appended c2 must remain deduped by exact key after reload");
+  const c3 = await reopened.appendEvent(chat.chatId, {
+    type: "message",
+    role: "user",
+    text: "continue",
+    sourceEventKey: "claude:sid21:uuid-3",
+    provenanceId: "claude|local|sid21",
+    ts: ts3
+  });
+  assert.equal(c3.appended, true, "brand-new 3rd Claude 'continue' after reload must append");
+  assert.equal(reopened.readAllEvents(chat.chatId).length, 3);
+
+  // 2. Moving tail windows in Paseo RPC timeline hydration must derive stable keys from seqStart/seqEnd
+  //    (or content hash when no ID/seq exists), never array position!
+  const paseoHome = path.join(tmp, "paseo-r21");
+  const agentsDir = path.join(paseoHome, "agents", "local");
+  fs.mkdirSync(agentsDir, { recursive: true });
+  const workDir = path.join(tmp, "paseo-work-r21");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(agentsDir, "agt_tail_21.json"),
+    JSON.stringify({
+      id: "agt_tail_21",
+      provider: "codex",
+      cwd: workDir,
+      title: "Moving Tail Window",
+      status: "running",
+      updatedAt: "2026-12-04T00:12:00.000Z"
+    }),
+    "utf8"
+  );
+
+  let fetchCount = 0;
+  const timelineFetcher = async () => {
+    fetchCount += 1;
+    if (fetchCount === 1) {
+      return [
+        { seqStart: 101, seqEnd: 101, timestamp: "2026-12-04T00:11:00.000Z", item: { type: "assistant_message", text: "First window reply at seq 101" } },
+        { timestamp: "2026-12-04T00:11:05.000Z", item: { type: "error", message: "Transient warning A" } }
+      ];
+    }
+    return [
+      { seqStart: 201, seqEnd: 202, timestamp: "2026-12-04T00:12:00.000Z", item: { type: "assistant_message", text: "Second window reply at seq 201" } },
+      { timestamp: "2026-12-04T00:12:05.000Z", item: { type: "error", message: "Transient warning B" } }
+    ];
+  };
+
+  await runImport({ store, hostNodeId: "local", sources: ["paseo"], roots: { paseoHome }, timelineFetcher });
+  await runImport({ store, hostNodeId: "local", sources: ["paseo"], roots: { paseoHome }, timelineFetcher });
+  const paseoChatId = store.resolveProvenance("paseo", "local", "local.agt_tail_21");
+  assert.ok(paseoChatId);
+  const paseoEvents = store.readAllEvents(paseoChatId);
+  assert.equal(paseoEvents.length, 4, `moving tail window must append all 4 distinct entries, got ${paseoEvents.length}`);
+  assert.ok(paseoEvents.some((e) => e.sourceEventKey === "paseo:local.agt_tail_21:seq:101"));
+  assert.ok(paseoEvents.some((e) => e.sourceEventKey === "paseo:local.agt_tail_21:seq:201-202"));
+  assert.ok(paseoEvents.some((e) => e.text === "First window reply at seq 101"));
+  assert.ok(paseoEvents.some((e) => e.text === "Second window reply at seq 201"));
+  assert.ok(paseoEvents.some((e) => e.text === "Transient warning A"));
+  assert.ok(paseoEvents.some((e) => e.text === "Transient warning B"));
+});

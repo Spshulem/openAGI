@@ -784,6 +784,10 @@ export class CodingStore {
     return path.join(this._chatDir(chatId), "events.jsonl");
   }
 
+  _chatDedupMatchesPath(chatId) {
+    return path.join(this._chatDir(chatId), "dedup-matches.json");
+  }
+
   _chatArtifactsDir(chatId) {
     return path.join(this._chatDir(chatId), "artifacts");
   }
@@ -1027,32 +1031,69 @@ export class CodingStore {
     return String(ev?.executedBy ?? "unknown");
   }
 
+  _getOrCreateFingerprintEntry(contentFingerprints, fp) {
+    let entry = contentFingerprints.get(fp);
+    if (!entry) {
+      entry = { bySource: new Map(), matchedBySource: new Map() };
+      contentFingerprints.set(fp, entry);
+    }
+    return entry;
+  }
+
+  _persistDedupMatches(chatId, contentFingerprints) {
+    const matches = {};
+    for (const [fp, entry] of contentFingerprints.entries()) {
+      if (!entry.matchedBySource || entry.matchedBySource.size === 0) continue;
+      const bySrc = {};
+      for (const [src, keySet] of entry.matchedBySource.entries()) {
+        if (keySet.size > 0) bySrc[src] = [...keySet];
+      }
+      if (Object.keys(bySrc).length > 0) matches[fp] = bySrc;
+    }
+    const filePath = this._chatDedupMatchesPath(chatId);
+    writeJsonAtomic(filePath, { version: 1, matches });
+    chmodOwnerOnly(filePath);
+  }
+
   _existingEventKeys(chatId) {
     const cached = this.eventDedupCache.get(chatId);
     if (cached) return cached;
     const keys = new Set();
     const contentFingerprints = new Map();
     const file = this._chatEventsPath(chatId);
-    let raw;
-    try { raw = fs.readFileSync(file, "utf8"); } catch {
-      const empty = { keys, contentFingerprints };
-      this.eventDedupCache.set(chatId, empty);
-      return empty;
-    }
-    for (const line of raw.split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        const ev = JSON.parse(line);
-        if (ev.sourceEventKey) keys.add(ev.sourceEventKey);
-        if (ev.contentFingerprint) {
-          let sources = contentFingerprints.get(ev.contentFingerprint);
-          if (!sources) {
-            sources = new Set();
-            contentFingerprints.set(ev.contentFingerprint, sources);
+    let raw = null;
+    try { raw = fs.readFileSync(file, "utf8"); } catch { /* no log yet */ }
+    if (raw) {
+      for (const line of raw.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const ev = JSON.parse(line);
+          if (ev.sourceEventKey) keys.add(ev.sourceEventKey);
+          if (ev.contentFingerprint) {
+            const fpEntry = this._getOrCreateFingerprintEntry(contentFingerprints, ev.contentFingerprint);
+            const src = this._eventSourceBucket(ev);
+            fpEntry.bySource.set(src, (fpEntry.bySource.get(src) ?? 0) + 1);
           }
-          sources.add(this._eventSourceBucket(ev));
+        } catch { /* skip malformed */ }
+      }
+    }
+    const persistedMatches = readJsonFile(this._chatDedupMatchesPath(chatId), null);
+    if (persistedMatches?.matches && typeof persistedMatches.matches === "object") {
+      for (const [fp, bySrc] of Object.entries(persistedMatches.matches)) {
+        if (!bySrc || typeof bySrc !== "object") continue;
+        const fpEntry = this._getOrCreateFingerprintEntry(contentFingerprints, fp);
+        for (const [src, keyList] of Object.entries(bySrc)) {
+          if (!Array.isArray(keyList) || keyList.length === 0) continue;
+          let set = fpEntry.matchedBySource.get(src);
+          if (!set) {
+            set = new Set();
+            fpEntry.matchedBySource.set(src, set);
+          }
+          for (const k of keyList) {
+            if (typeof k === "string" && k) set.add(k);
+          }
         }
-      } catch { /* skip malformed */ }
+      }
     }
     const entry = { keys, contentFingerprints };
     this.eventDedupCache.set(chatId, entry);
@@ -1064,12 +1105,9 @@ export class CodingStore {
     if (!cached) return;
     if (record.sourceEventKey) cached.keys.add(record.sourceEventKey);
     if (record.contentFingerprint) {
-      let sources = cached.contentFingerprints.get(record.contentFingerprint);
-      if (!sources) {
-        sources = new Set();
-        cached.contentFingerprints.set(record.contentFingerprint, sources);
-      }
-      sources.add(this._eventSourceBucket(record));
+      const fpEntry = this._getOrCreateFingerprintEntry(cached.contentFingerprints, record.contentFingerprint);
+      const src = this._eventSourceBucket(record);
+      fpEntry.bySource.set(src, (fpEntry.bySource.get(src) ?? 0) + 1);
     }
   }
 
@@ -1109,12 +1147,40 @@ export class CodingStore {
         return { appended: false, deduped: true, redactedCount, droppedFields };
       }
       if (contentFingerprint && contentFingerprints.has(contentFingerprint)) {
-        const existingSources = contentFingerprints.get(contentFingerprint);
+        const fpEntry = contentFingerprints.get(contentFingerprint);
         const incomingSource = this._eventSourceBucket(cleanEvent);
-        // Only heuristically collapse across DIFFERENT sources (e.g. Paseo + Codex
-        // backfill) or when no sourceEventKey identifies distinct same-source events.
-        const sameSourceDistinctKey = Boolean(cleanEvent.sourceEventKey) && existingSources.has(incomingSource);
-        if (!sameSourceDistinctKey) {
+        // Enforce one-to-one cross-source matching when sourceEventKey identifies
+        // distinct events, so one Paseo event cannot consume multiple distinct
+        // identical messages from an aliased Claude/Codex transcript.
+        let suppress = false;
+        let recordedNewMatch = false;
+        if (!cleanEvent.sourceEventKey) {
+          suppress = fpEntry.bySource.size > 0;
+        } else {
+          let matchedSet = fpEntry.matchedBySource.get(incomingSource);
+          if (matchedSet?.has(cleanEvent.sourceEventKey)) {
+            suppress = true;
+          } else {
+            let otherSourceCount = 0;
+            for (const [src, count] of fpEntry.bySource.entries()) {
+              if (src !== incomingSource) otherSourceCount += count;
+            }
+            const alreadyMatchedCount = matchedSet ? matchedSet.size : 0;
+            if (alreadyMatchedCount < otherSourceCount) {
+              suppress = true;
+              if (!matchedSet) {
+                matchedSet = new Set();
+                fpEntry.matchedBySource.set(incomingSource, matchedSet);
+              }
+              matchedSet.add(cleanEvent.sourceEventKey);
+              recordedNewMatch = true;
+            }
+          }
+        }
+        if (suppress) {
+          if (recordedNewMatch) {
+            this._persistDedupMatches(chatId, contentFingerprints);
+          }
           if (this.chatsNeedingMetaReconcile.has(chatId)) {
             this._reconcileChatMetaFromLog(chat);
             this.chatsNeedingMetaReconcile.delete(chatId);
