@@ -317,7 +317,13 @@ export class CodexDirectDriver {
       }
     };
     let activeTurnId = null;
+    let turnStartDispatched = false;
     let turnSubmitted = false;
+    const markTurnSubmitted = () => {
+      if (turnSubmitted) return;
+      turnSubmitted = true;
+      try { onPromptSubmitted(); } catch { /* ignore listener errors */ }
+    };
     let cancelled = Boolean(signal?.aborted);
     let finished = false;
     let resolveTurn;
@@ -433,6 +439,7 @@ export class CodexDirectDriver {
       const isV2FileApproval = msg.method === "item/fileChange/requestApproval";
       const isLegacyApproval = msg.method === "approval/request" || msg.method === "execCommandApproval";
       if (msg.id != null && (isV2CommandApproval || isV2FileApproval || isLegacyApproval)) {
+        if (turnStartDispatched) markTurnSubmitted();
         let approved = false;
         let decision = "deny";
         try {
@@ -474,14 +481,23 @@ export class CodexDirectDriver {
         return;
       }
 
+      if (msg.method === "turn/started") {
+        const startedTurnId = msg.params?.turn?.id ?? msg.params?.turnId ?? null;
+        if (startedTurnId && !activeTurnId) activeTurnId = startedTurnId;
+        if (turnStartDispatched) markTurnSubmitted();
+        return;
+      }
+
       // Item lifecycle notifications separate constituent assistant messages (e.g.
       // narration before a tool call followed by a final answer).
       if (msg.method === "item/started") {
+        if (turnStartDispatched) markTurnSubmitted();
         flushAnonMessage();
         return;
       }
 
       if (msg.method === "item/completed" || msg.method === "item/agentMessage/completed") {
+        if (turnStartDispatched) markTurnSubmitted();
         const item = msg.params?.item ?? msg.params;
         const isAssistantItem = msg.method === "item/agentMessage/completed"
           || item?.type === "agentMessage"
@@ -505,6 +521,7 @@ export class CodexDirectDriver {
 
       // Streaming notifications (boundary-aware redaction!)
       if (msg.method === "turn/delta" || msg.method === "item/agentMessage/delta") {
+        if (turnStartDispatched) markTurnSubmitted();
         const chunk = String(msg.params?.delta ?? msg.params?.text ?? "");
         if (chunk) {
           const itemId = msg.params?.itemId ?? msg.params?.item_id ?? msg.params?.messageId ?? null;
@@ -518,6 +535,7 @@ export class CodexDirectDriver {
       }
 
       if (msg.method === "turn/completed") {
+        if (turnStartDispatched) markTurnSubmitted();
         if (msg.params?.threadId) {
           activeThreadId = msg.params.threadId;
           reportThreadId(activeThreadId);
@@ -660,14 +678,14 @@ export class CodexDirectDriver {
           turnId: null
         };
       }
-      turnSubmitted = true;
-      try { onPromptSubmitted(); } catch { /* ignore listener errors */ }
+      turnStartDispatched = true;
       const turn = await callRpc("turn/start", {
         threadId: activeThreadId,
         cwd,
         input: [{ type: "text", text: String(text ?? "") }]
       });
       activeTurnId = turn?.turn?.id ?? turn?.turnId ?? turn?.id ?? null;
+      markTurnSubmitted();
       if (cancelled && activeThreadId && activeTurnId) {
         try {
           transport.send({

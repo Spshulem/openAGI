@@ -134,7 +134,8 @@ export function createCodingRoute({
           const enq = chatQueue.enqueue(started.chat.chatId, {
             requestId,
             text: body.prompt,
-            senderDevice: body.senderDevice ?? actor ?? "mac"
+            senderDevice: body.senderDevice ?? actor ?? "mac",
+            senderPrincipal: principal
           });
           if (body.wait === true) {
             await chatQueue.drain(started.chat.chatId);

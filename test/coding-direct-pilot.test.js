@@ -3739,3 +3739,101 @@ test("PR #429 round-24 regressions: direct Claude AskUserQuestion returns update
     ["Run checks", "Run checks"]
   );
 });
+
+test("PR #429 round-25 regression: rejected Codex turn/start RPC never grants prompt reconciliation allowance", async (t) => {
+  const { runImport } = await import("../src/coding/importers/index.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-direct-r25-"));
+  const workDir = path.join(tmp, "repo");
+  fs.mkdirSync(workDir, { recursive: true });
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "RejectTurnStart25", rootPath: workDir, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: workDir });
+  const rejTid = "019b0000-0000-7000-8000-000000000927";
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Rejected Turn Start",
+    provider: "codex",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", externalRef: `direct:codex:${rejTid}`, mode: "direct_owned", nativeSessionId: rejTid },
+    provenance: [{ sourceKind: "codex", hostNodeId: "local", externalId: rejTid, role: "primary_writer" }]
+  });
+
+  let submittedCallbacks = 0;
+  const rejDriver = new CodexDirectDriver({
+    transportFactory: async () => {
+      let onMsg = null;
+      return {
+        send: (msg) => {
+          if (msg.method === "initialize") {
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2 } }));
+          } else if (msg.method === "thread/resume" || msg.method === "thread/start") {
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { threadId: rejTid } }));
+          } else if (msg.method === "turn/start") {
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "turn_rejected_busy" } }));
+          }
+        },
+        onMessage: (fn) => { onMsg = fn; return () => { onMsg = null; }; },
+        onError: () => () => {},
+        onExit: () => () => {},
+        close: async () => {}
+      };
+    }
+  });
+  const baseMgr = new DirectRunnerManager({
+    store,
+    approvalStore: new CodingApprovalStore({ dir: path.join(tmp, "apr-rej-25") }),
+    dataDir: path.join(tmp, "data"),
+    getAllowedNodes: () => new Set(["local"]),
+    codexDriver: rejDriver
+  });
+  const baseRunner = baseMgr.asWriteRunner();
+  const wrappedRunner = {
+    ...baseRunner,
+    sendTurn: (args) => baseRunner.sendTurn({
+      ...args,
+      onPromptSubmitted: () => {
+        submittedCallbacks += 1;
+        args.onPromptSubmitted?.();
+      }
+    })
+  };
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: new WriterLeaseManager({ dir: path.join(tmp, "leases-rej-25") }),
+    runners: { direct: wrappedRunner }
+  });
+
+  await assert.rejects(
+    () => router.sendTurn({ chatId: chat.chatId, requestId: "req_rej_25", text: "Deploy release" }),
+    /turn_rejected_busy/
+  );
+  assert.equal(submittedCallbacks, 0, "rejected turn/start must NOT invoke onPromptSubmitted");
+
+  // A distinct next-day identical native prompt must NOT be suppressed as deduped!
+  const codexHome = path.join(tmp, "codex-rej-25");
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "05");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  const nextDayTs = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+  fs.writeFileSync(
+    path.join(rolloutDir, `rollout-2026-12-05T10-00-00-${rejTid}.jsonl`),
+    [
+      JSON.stringify({ type: "session_meta", timestamp: nextDayTs, payload: { id: rejTid, cwd: workDir } }),
+      JSON.stringify({ type: "response_item", timestamp: nextDayTs, payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Deploy release" }] } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const imp = await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  assert.equal(imp.counts.eventsAppended, 1, "distinct next-day native prompt must append because rejected turn/start granted no reconciliation allowance");
+  assert.deepEqual(
+    store.readAllEvents(chat.chatId).filter((e) => e.role === "user").map((e) => e.text),
+    ["Deploy release", "Deploy release"]
+  );
+});
