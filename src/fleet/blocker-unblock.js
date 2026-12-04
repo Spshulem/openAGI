@@ -70,9 +70,12 @@ export function extractBlockerSignals(text, { thread = null, pr = null } = {}) {
     .filter((slug) => !/^(?:non-interactive|read-only|pull-request|end-to-end|follow-up)$/i.test(slug))
     .slice(0, 4);
 
+  // Exclude only the session's verified own PR (`pr?.ref` / `thread?.pr?.ref`),
+  // NOT every conversational reference scraped into `thread.prRefs` by Paseo's
+  // transcript scanner (which includes dependency PRs mentioned in blocker text).
   const ownPrRefs = new Set([
-    ...(Array.isArray(thread?.prRefs) ? thread.prRefs : []),
-    pr?.ref
+    pr?.ref,
+    thread?.pr?.ref
   ].filter(Boolean).map((r) => String(r).toLowerCase()));
   const ownRepo = thread?.repo ?? pr?.repo ?? null;
 

@@ -48,6 +48,11 @@ const DEPENDENCY_RESOLVED_RE = new RegExp([
   String.raw`\b(?:(?:origin\/)?main|master|pipeline|deploy(?:ment)?|pulumi|terraform|infra(?:structure)?|pr\s*#?\d+|branch)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|are\s+now\s+|now\s+|back\s+to\s+)?(?:green|fixed|resolved|passing|healthy|unblocked|merged|applied|cleared)\b`,
   String.raw`\b(?:is\s+now\s+unblocked|repaired\s+(?:origin\/)?main|blocker\s+(?:is\s+|has\s+been\s+)?(?:resolved|cleared|fixed))\b`
 ].join("|"), "i");
+const AUTH_RESOLVED_RE = new RegExp([
+  CI_FIXED_RE.source,
+  String.raw`\b(?:auth(?:entication|orization)?|login|sign[- ]?in|credentials?|token|access|iam|aws|gcp|pulumi|terraform|check)\b[^.!?\n]{0,40}\b(?:succeeded|successful(?:ly)?|now\s+works?|working|fixed|resolved|cleared|granted|restored|verified|passing|green)\b`,
+  String.raw`\b(?:successfully\s+(?:authenticated|logged\s+in|signed\s+in|authorized|applied|verified|completed)|successful\s+(?:auth(?:entication)?|aws|gcp|pulumi|terraform|iam)\s+\w+|(?:aws|gcp|auth|login)\s+check\s+(?:passed|succeeded))\b`
+].join("|"), "i");
 
 const ENV_OR_TOOL_SNAG_RE = new RegExp([
   String.raw`\b(?:couldn['’]?t|could not|unable to|failed to)\s+(?:get past|complete|finish|run|execute|connect|reach|resolve|build|compile|install|push|rebase|start)\b`,
@@ -259,9 +264,21 @@ export function diagnoseAgentBlocker(thread, { pr = null, now = Date.now(), limi
   }
 
   // 2. Genuine human-only credential / login / 2FA / external access gate.
-  const authLine = statements.find((line) => HUMAN_AUTH_WALL_RE.test(line))
-    ?? statements.find((line) => ACCESS_CLAIM_RE.test(line) && EXTERNAL_HUMAN_GATE_NOUN_RE.test(line));
-  if (authLine) {
+  // Honor subsequent recovery evidence so historical auth failures resolved
+  // later in the same report never trigger a spurious credential wall.
+  let authIdx = -1;
+  for (let i = 0; i < statements.length; i += 1) {
+    const line = statements[i];
+    if (HUMAN_AUTH_WALL_RE.test(line) || (ACCESS_CLAIM_RE.test(line) && EXTERNAL_HUMAN_GATE_NOUN_RE.test(line))) {
+      authIdx = i;
+    }
+  }
+  const authLine = authIdx >= 0 ? statements[authIdx] : null;
+  const authResolvedAfter = authIdx >= 0 && (
+    statements.slice(authIdx + 1).some((line) => AUTH_RESOLVED_RE.test(line))
+    || AUTH_RESOLVED_RE.test(statements[authIdx].replace(HUMAN_AUTH_WALL_RE, " ").replace(ACCESS_CLAIM_RE, " "))
+  );
+  if (authLine && !authResolvedAfter) {
     return {
       kind: "owner-wall",
       subkind: "credentials-or-access",
@@ -276,8 +293,16 @@ export function diagnoseAgentBlocker(thread, { pr = null, now = Date.now(), limi
 
   // 2b. Confirmed operator / IAM / shared-infrastructure authorization wall
   // (e.g. BuildBot3 lacks ec2:CreateLaunchTemplate; operator/CI role must apply).
-  const operatorLines = statements.filter((line) => OPERATOR_INFRA_WALL_RE.test(line));
-  if (operatorLines.length) {
+  let lastOpIdx = -1;
+  const operatorLines = [];
+  for (let i = 0; i < statements.length; i += 1) {
+    if (OPERATOR_INFRA_WALL_RE.test(statements[i])) {
+      operatorLines.push(statements[i]);
+      lastOpIdx = i;
+    }
+  }
+  const opResolvedAfter = lastOpIdx >= 0 && statements.slice(lastOpIdx + 1).some((line) => AUTH_RESOLVED_RE.test(line));
+  if (operatorLines.length && !opResolvedAfter) {
     const actionableOp = operatorLines.find((line) => !/:$/.test(line.trim())) ?? operatorLines[0];
     const specificPerm = operatorLines.find((line) => line !== actionableOp && !/:$/.test(line.trim()) && /\blacks\b/i.test(line));
     const leadBlocked = statements.find((line) => DEPENDENCY_BLOCKER_RE.test(line) && line !== actionableOp && line !== specificPerm);

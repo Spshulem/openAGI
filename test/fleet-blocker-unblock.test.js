@@ -1164,3 +1164,187 @@ test("PR #458 Round 3 regressions: resolved dependency, blocked-consumer non-del
   assert.ok(secondAlert, "new blocker episode after prior answered alert must open a fresh Needs You card");
   assert.notEqual(secondAlert.dedupeKey, firstAlert.dedupeKey);
 });
+
+test("PR #458 Round 4 regressions: resolved auth failure, Paseo conversational prRefs, unmanaged remote sibling fallback, and reused-watch baseline separation", async (t) => {
+  const MIN = 60_000;
+  let clock = Date.parse("2026-12-04T23:00:00.000Z");
+
+  // 1. Resolved historical auth failure in a multi-line report must NOT raise an owner-wall.
+  const resolvedAuth = diagnoseAgentBlocker({
+    key: "paseo:srv_1.auth_recovered",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: [
+      "Initially missing AWS credentials prevented the check.",
+      "Switched to the configured staging profile.",
+      "Authentication succeeded and the AWS check passed cleanly.",
+      "Updated the verification log.",
+      "No remaining errors.",
+      "Summary posted."
+    ].join("\n")
+  }, { now: clock });
+  assert.equal(resolvedAuth, null, "resolved historical AWS credential failure must not raise an owner-wall");
+
+  // 2. Real Paseo thread whose conversational thread.prRefs includes the cited dependency PR must NOT filter it out!
+  const paseoBlocked = {
+    key: "paseo:srv_1.consumer",
+    kind: "paseo",
+    title: "App integration",
+    repo: "acme/app",
+    prRefs: ["acme/schema#123"], // scraped from assistant's blocker message by paseoThread()
+    agentStatus: "idle",
+    meta: { serverId: "srv_1" }
+  };
+  const schemaOwner = {
+    key: "paseo:srv_1.schema_owner",
+    kind: "paseo",
+    title: "Schema migration PR",
+    repo: "acme/schema",
+    prRefs: ["acme/schema#123"],
+    agentStatus: "idle",
+    lastAgentText: "Finishing acme/schema#123.",
+    meta: { serverId: "srv_1" }
+  };
+  const paseoDepMatch = findUnblockingSiblings({
+    blockerText: "Blocked on another PR acme/schema#123.",
+    blockedThread: paseoBlocked,
+    threadsByKey: new Map([[paseoBlocked.key, paseoBlocked], [schemaOwner.key, schemaOwner]])
+  });
+  assert.equal(paseoDepMatch.siblings[0]?.threadKey, schemaOwner.key, "conversational thread.prRefs must not discard explicit dependency PR");
+
+  // 3. Unmanaged remote sibling (manageRemoteHosts: false) is excluded before delegate selection so a local owner gets delegated,
+  //    AND a second blocked session joining an already-active watch keeps its own blockedBaselineAt so it is NOT dropped before the sibling replies!
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-blocker-r4-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const delivered = [];
+  const pushed = [];
+
+  const remoteStandingOwner = {
+    key: "paseo:srv_remote.remote_main_owner",
+    kind: "paseo",
+    id: "remote_main_owner",
+    title: "Standing BuildBot Main Green Steward — fix main-health",
+    repo: "acme/app",
+    branch: "fix-main-health",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 240 * MIN).toISOString(),
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
+    lastAgentText: "Standing by on remote host.",
+    meta: { serverId: "srv_remote", remoteHost: true }
+  };
+  let localOwner = {
+    key: "paseo:srv_local.local_main_owner",
+    kind: "paseo",
+    id: "local_main_owner",
+    title: "Fix red main-health CI",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 240 * MIN).toISOString(),
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
+    lastAgentText: "Checking main-health.",
+    meta: { serverId: "srv_local" }
+  };
+  let firstBlocked = {
+    key: "paseo:srv_local.b1",
+    kind: "paseo",
+    id: "b1",
+    title: "Feature B1",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Ship B1",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because origin/main is red.",
+    lastAgentFull: "Cannot proceed because origin/main is red.",
+    meta: { serverId: "srv_local" }
+  };
+  let secondBlocked = null;
+
+  const sup = new FleetSupervisor({
+    dataDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true, manageRemoteHosts: false }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [remoteStandingOwner, localOwner, firstBlocked, ...(secondBlocked ? [secondBlocked] : [])],
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          pushed.push(q);
+          return { outreachId: `o_r4_${pushed.length}`, pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => sup.stop());
+  sup.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  // Tick 1 (23:00): remoteStandingOwner scores higher but is unmanaged remote -> MUST delegate to localOwner!
+  await sup.tick({ reason: "test" });
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].thread.key, localOwner.key, "must skip unmanaged remote sibling and delegate to local owner");
+  localOwner = { ...localOwner, agentStatus: "running" };
+
+  // Tick 2 (23:02): secondBlocked reports red main at 23:01 (AFTER Tick 1's 23:00 send) -> reuses localOwner watch with blockedBaselineAt=23:02!
+  clock += 2 * MIN;
+  secondBlocked = {
+    ...firstBlocked,
+    key: "paseo:srv_local.b2",
+    id: "b2",
+    title: "Feature B2",
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString()
+  };
+  await sup.tick({ reason: "test" });
+  assert.equal(sup.blockerCoordinations.size, 2, "secondBlocked must join active localOwner watch");
+
+  // Tick 3 (23:03): localOwner still running -> secondBlocked watch must NOT be deleted as 'new progress' and must NOT page owner!
+  clock += MIN;
+  await sup.tick({ reason: "test" });
+  assert.equal(sup.blockerCoordinations.has(secondBlocked.key), true, "reused watch must preserve separate blockedBaselineAt while sibling is working");
+  assert.equal(pushed.length, 0);
+
+  // Tick 4 (23:05): localOwner finishes -> BOTH firstBlocked and secondBlocked resume cleanly!
+  clock += 2 * MIN;
+  localOwner = {
+    ...localOwner,
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 30_000).toISOString(),
+    lastActivityAt: new Date(clock - 30_000).toISOString(),
+    lastAgentText: "Fixed workflow; main is now green."
+  };
+  await sup.tick({ reason: "test" });
+  const resumedKeys = delivered.filter((d) => d.playbook === "unblock-dependency").map((d) => d.thread.key).sort();
+  assert.deepEqual(resumedKeys, [firstBlocked.key, secondBlocked.key]);
+});

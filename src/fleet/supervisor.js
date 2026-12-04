@@ -2011,9 +2011,10 @@ export class FleetSupervisor {
       }
       const blockedStatus = String(blockedThread.agentStatus ?? "").toLowerCase();
       const blockedReplyMs = Date.parse(blockedThread.lastAgentAt ?? "") || 0;
-      if (blockedStatus === "running" || blockedReplyMs > watch.startedAt || ownerIntervenedSince(blockedThread, watch.startedAt)) {
+      const baselineAt = watch.blockedBaselineAt ?? watch.startedAt;
+      if (blockedStatus === "running" || blockedReplyMs > baselineAt || ownerIntervenedSince(blockedThread, baselineAt)) {
         this.blockerCoordinations.delete(blockedKey);
-        if (ownerIntervenedSince(blockedThread, watch.startedAt)) {
+        if (ownerIntervenedSince(blockedThread, baselineAt)) {
           suppressDependencyNudge(blockedKey, "wait", "owner intervened during sibling unblock coordination");
         }
         continue;
@@ -2236,12 +2237,22 @@ export class FleetSupervisor {
         mutedKeys,
         limit: 4
       });
-      // Siblings currently held by owner activity/stop remain visible for owner-alert
-      // context enrichment, but are never eligible for autonomous delegation.
+      // Siblings that are owner-held, watch-only, muted, or on unmanaged remote
+      // Paseo hosts remain visible for owner-alert enrichment only — never eligible
+      // for autonomous delegation or selected-sibling cooldown.
       const siblings = rawSiblings.map((sib) => {
         if (!sib.routable) return sib;
         const sibThread = byKey.get(sib.threadKey) ?? this.knownThreads.get(sib.threadKey) ?? null;
-        return siblingOwnerHoldReason(sibThread) ? { ...sib, routable: false } : sib;
+        const eligible = Boolean(
+          sibThread
+          && !siblingOwnerHoldReason(sibThread)
+          && !sibThread.watchOnly
+          && !sibThread.meta?.watchOnly
+          && !this.store.mutedUntil(sibThread.key)
+          && allowsAutonomousPaseoAction(sibThread, config)
+          && chooseRoute(sibThread, "auto", this.lastDelivery)
+        );
+        return eligible ? sib : { ...sib, routable: false };
       });
       const targetSibling = siblings.find((s) => s.routable) ?? siblings[0] ?? null;
       const coordKey = targetSibling ? `${blockedKey}|${targetSibling.threadKey}|${signals.fingerprint}` : null;
@@ -2289,6 +2300,7 @@ export class FleetSupervisor {
               blockerSummary: clampText(redactSecrets(diagnosis?.summary || decision.reason || ""), 220),
               pendingSiblingSend: false,
               startedAt: existingSameSiblingWatch.startedAt,
+              blockedBaselineAt: started,
               expiresAt: existingSameSiblingWatch.expiresAt
             });
             this.blockerCoordinationHistory.set(`${blockedKey}|${siblingThread.key}|${signals.fingerprint}`, started);
