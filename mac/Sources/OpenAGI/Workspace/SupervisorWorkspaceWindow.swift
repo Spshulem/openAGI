@@ -1200,6 +1200,83 @@ struct SupervisorWorkspaceView: View {
               }
             }
           }
+          let slices = fleet.status?.autoSlices ?? [:]
+          let sliceEntries: [(id: String, label: String)] = [
+            ("in_scope_test_fix", "In-Scope Test & Lint Fixes"),
+            ("pr_review_followup", "PR Review Follow-Ups"),
+            ("lockfile_rebase", "Branch Rebases & Lockfile Sync")
+          ]
+          let activeSlices = sliceEntries.filter { slices[$0.id] == "auto" }.count
+          Menu("Routine Auto-Fixes (\(activeSlices)/\(sliceEntries.count) Auto)") {
+            ForEach(sliceEntries, id: \.id) { slice in
+              let isAuto = slices[slice.id] == "auto"
+              Button {
+                Task { await supervisor.setFleetAutoSlices([slice.id: isAuto ? "ask" : "auto"]) }
+              } label: {
+                if isAuto {
+                  Label(slice.label, systemImage: "checkmark")
+                } else {
+                  Text(slice.label)
+                }
+              }
+            }
+            Divider()
+            Button("Enable All Routine Auto-Fixes (Recommended)") {
+              Task {
+                await supervisor.setFleetAutoSlices([
+                  "in_scope_test_fix": "auto",
+                  "pr_review_followup": "auto",
+                  "lockfile_rebase": "auto"
+                ])
+              }
+            }
+            Button("Ask for All Routine Fixes") {
+              Task {
+                await supervisor.setFleetAutoSlices([
+                  "in_scope_test_fix": "ask",
+                  "pr_review_followup": "ask",
+                  "lockfile_rebase": "ask"
+                ])
+              }
+            }
+          }
+          let currentCadence = fleet.status?.cadence ?? "balanced"
+          Menu("Check-In Cadence (\(currentCadence.replacingOccurrences(of: "_", with: " ").capitalized))") {
+            ForEach([
+              ("quiet_until_ready", "Quiet Until Ready (Recommended)"),
+              ("balanced", "Balanced"),
+              ("detailed", "Detailed"),
+              ("off", "Off")
+            ], id: \.0) { id, label in
+              Button {
+                Task { await supervisor.setFleetPreferences(["cadence": id]) }
+              } label: {
+                if currentCadence == id {
+                  Label(label, systemImage: "checkmark")
+                } else {
+                  Text(label)
+                }
+              }
+            }
+          }
+          let currentNudges = fleet.status?.defaultPermittedNudges ?? "propose_only"
+          Menu("Idle Session Nudges (\(currentNudges == "resume_owner" ? "Auto-Resume" : currentNudges == "none" ? "Off" : "Propose"))") {
+            ForEach([
+              ("resume_owner", "Auto-Resume (Recommended)"),
+              ("propose_only", "Propose Only"),
+              ("none", "Off")
+            ], id: \.0) { id, label in
+              Button {
+                Task { await supervisor.setFleetPreferences(["defaultPermittedNudges": id]) }
+              } label: {
+                if currentNudges == id {
+                  Label(label, systemImage: "checkmark")
+                } else {
+                  Text(label)
+                }
+              }
+            }
+          }
         }
         Menu {
           if let b = supervisor.budgetStatus {

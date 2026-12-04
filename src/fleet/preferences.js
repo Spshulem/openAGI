@@ -267,17 +267,41 @@ function iso(ms) {
   return new Date(typeof ms === "number" ? ms : Date.now()).toISOString();
 }
 
+export function parseAutoSlicesEnv(raw) {
+  if (raw === undefined || raw === null) return null;
+  const text = String(raw).trim().toLowerCase();
+  if (!text) return null;
+  const keys = Object.keys(SAFE_SLICES);
+  if (["all", "auto", "true", "1", "yes", "on"].includes(text)) {
+    return Object.fromEntries(keys.map((key) => [key, "auto"]));
+  }
+  if (["none", "ask", "false", "0", "no", "off"].includes(text)) {
+    return Object.fromEntries(keys.map((key) => [key, "ask"]));
+  }
+  const tokens = text.split(/[,\s]+/).map((token) => token.trim()).filter(Boolean);
+  const matched = tokens.filter((token) => Object.hasOwn(SAFE_SLICES, token));
+  if (matched.length === 0) return null;
+  const enabled = new Set(matched);
+  return Object.fromEntries(keys.map((key) => [key, enabled.has(key) ? "auto" : "ask"]));
+}
+
 export function defaultPreferences(env = process.env) {
   const rawAuto = String(env?.OPENAGI_SUPERVISOR_AUTO_APPROVE ?? "").trim().toLowerCase();
   const autoApprove = !["0", "false", "no", "off", "ask"].includes(rawAuto);
+  const rawCadence = String(env?.OPENAGI_SUPERVISOR_CADENCE ?? "").trim().toLowerCase();
+  const cadence = CADENCE_MODES.includes(rawCadence) ? rawCadence : "balanced";
+  const rawNudges = String(env?.OPENAGI_SUPERVISOR_NUDGES ?? "").trim().toLowerCase();
+  const defaultPermittedNudges = DEFAULT_NUDGE_MODES.includes(rawNudges) ? rawNudges : "propose_only";
+  const autoSlices = parseAutoSlicesEnv(env?.OPENAGI_SUPERVISOR_AUTO_SLICES)
+    ?? Object.fromEntries(Object.keys(SAFE_SLICES).map((key) => [key, "ask"]));
   return {
     autoApprove,
     autoApproveCategories: Object.fromEntries(Object.keys(AUTO_APPROVE_CATEGORIES).map((key) => [key, "default"])),
     mergePolicy: "manual_confirm",
     allowAdminMergeOnOwnerApproval: false,
-    defaultPermittedNudges: "propose_only",
+    defaultPermittedNudges,
     followupReminderHours: null,
-    cadence: "balanced",
+    cadence,
     checkinCooldownMinutes: null,
     checkinFormat: null,
     defaultProvider: "claude",
@@ -285,7 +309,7 @@ export function defaultPreferences(env = process.env) {
     defaultEffort: "high",
     defaultModels: { ...DEFAULT_PASEO_MODELS },
     sessionCleanup: normalizeSessionCleanup(null),
-    autoSlices: Object.fromEntries(Object.keys(SAFE_SLICES).map((key) => [key, "ask"])),
+    autoSlices,
     streaks: {
       dismissals: 0,
       slices: Object.fromEntries(Object.keys(SAFE_SLICES).map((key) => [key, { approvals: 0, vetoes: 0 }]))

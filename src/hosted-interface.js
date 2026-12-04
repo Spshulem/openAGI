@@ -1570,24 +1570,45 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             if (["true", "1", "yes", "on"].includes(rawAuto)) wizardAutoApprove = true;
             else if (["false", "0", "no", "off"].includes(rawAuto)) wizardAutoApprove = false;
           }
-          if (wizardFleetMode || wizardAutoApprove !== null) {
+          const { CADENCE_MODES, DEFAULT_NUDGE_MODES, applyPreferencePatch, parseAutoSlicesEnv } = await import("./fleet/preferences.js");
+          const wizardAutoSlices = body.OPENAGI_SUPERVISOR_AUTO_SLICES !== undefined
+            ? parseAutoSlicesEnv(body.OPENAGI_SUPERVISOR_AUTO_SLICES)
+            : null;
+          const rawCadence = body.OPENAGI_SUPERVISOR_CADENCE !== undefined
+            ? String(body.OPENAGI_SUPERVISOR_CADENCE).trim().toLowerCase()
+            : "";
+          const wizardCadence = CADENCE_MODES.includes(rawCadence) ? rawCadence : null;
+          const rawNudges = body.OPENAGI_SUPERVISOR_NUDGES !== undefined
+            ? String(body.OPENAGI_SUPERVISOR_NUDGES).trim().toLowerCase()
+            : "";
+          const wizardNudges = DEFAULT_NUDGE_MODES.includes(rawNudges) ? rawNudges : null;
+          const prefPatch = {};
+          if (wizardAutoApprove !== null) prefPatch.autoApprove = wizardAutoApprove;
+          if (wizardAutoSlices) prefPatch.autoSlices = wizardAutoSlices;
+          if (wizardCadence) prefPatch.cadence = wizardCadence;
+          if (wizardNudges) prefPatch.defaultPermittedNudges = wizardNudges;
+          const hasPrefPatch = Object.keys(prefPatch).length > 0;
+          if (wizardFleetMode || hasPrefPatch) {
             if (runtime.fleetSupervisor) {
               if (wizardFleetMode && typeof runtime.fleetSupervisor.setMode === "function") {
                 await Promise.resolve(runtime.fleetSupervisor.setMode(wizardFleetMode, { syncAutoApprove: wizardAutoApprove === null }));
               }
-              if (wizardAutoApprove !== null && typeof runtime.fleetSupervisor.updatePreferences === "function") {
-                await Promise.resolve(runtime.fleetSupervisor.updatePreferences({ autoApprove: wizardAutoApprove }));
+              if (hasPrefPatch && typeof runtime.fleetSupervisor.updatePreferences === "function") {
+                await Promise.resolve(runtime.fleetSupervisor.updatePreferences(prefPatch));
               }
             } else if (dataDir) {
-              const [{ FleetStore }, { applyPreferencePatch }] = await Promise.all([
-                import("./fleet/store.js"),
-                import("./fleet/preferences.js")
-              ]);
+              const { FleetStore } = await import("./fleet/store.js");
               const fleetStore = new FleetStore({ dir: path.join(dataDir, "fleet") });
               if (wizardFleetMode) fleetStore.setMode(wizardFleetMode);
-              if (wizardAutoApprove !== null) {
-                fleetStore.savePreferences(applyPreferencePatch(fleetStore.preferences(), { autoApprove: wizardAutoApprove }));
+              if (hasPrefPatch) {
+                fleetStore.savePreferences(applyPreferencePatch(fleetStore.preferences(), prefPatch));
               }
+            }
+          }
+          if (body.OPENAGI_VOICE !== undefined) {
+            const rawVoice = String(body.OPENAGI_VOICE).trim().toLowerCase();
+            if (["0", "false", "no", "off"].includes(rawVoice)) {
+              voiceRelay?.disconnectAll?.("Voice was turned off during setup.");
             }
           }
           const { createModelProvider } = await import("./model-provider.js");
