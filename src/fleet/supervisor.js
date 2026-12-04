@@ -7185,11 +7185,12 @@ export class FleetSupervisor {
   async threadConversation(threadKey) {
     const state = this.getState();
     const matchingQ = state.questions.find((q) => q.threadKey === threadKey || (q.threadKeys ?? []).includes(threadKey)) ?? null;
+    const persistedIndexRec = this.sessionIndex ? await this.sessionIndex.getSession(threadKey) : null;
     const thread = this.lastThreads.get(threadKey)
       ?? this.knownThreads.get(threadKey)
       ?? state.snapshot?.threads?.find((row) => row.key === threadKey)
       ?? this.knownRows.get(threadKey)
-      ?? this._threadFromIndexRecord(this.sessionIndex?.getSessionSync?.(threadKey))
+      ?? this._threadFromIndexRecord(persistedIndexRec)
       ?? (matchingQ ? this.syntheticPaseoThread(threadKey, matchingQ) ?? {
         key: threadKey,
         kind: String(threadKey ?? "").split(":")[0] || "unknown",

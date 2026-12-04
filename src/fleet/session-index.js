@@ -9,12 +9,13 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { chmodOwnerOnly, ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import { cosine, createEmbedder, HashBagEmbedder } from "../embeddings.js";
 import { nowIso } from "../utils.js";
-import { clampText, openChatFor, redactSecrets } from "./contracts.js";
+import { clampText, openChatFor, parsePaseoThreadKey, redactSecrets } from "./contracts.js";
 import { isOwnerText } from "./sources/claude.js";
 import { cleanCodexUserText, userInputKind } from "./sources/codex.js";
 
@@ -46,11 +47,12 @@ const STOP_WORDS = new Set([
   "stuff", "did", "does", "done", "has", "have", "had", "about", "there", "some", "any"
 ]);
 
+const require = createRequire(import.meta.url);
 let sqliteModule = null;
-async function loadSqlite() {
+function loadSqliteSync() {
   if (sqliteModule !== null) return sqliteModule || null;
   try {
-    sqliteModule = await import("node:sqlite");
+    sqliteModule = require("node:sqlite");
     return sqliteModule;
   } catch {
     sqliteModule = false;
@@ -618,11 +620,12 @@ export class FleetSessionIndex {
     this.lastLocalScanAt = 0;
     this.closed = false;
     ensureDir(this.dir);
-    this.ready = this.init();
+    this._initSync();
+    this.ready = Promise.resolve();
   }
 
-  async init() {
-    const sqlite = await loadSqlite();
+  _initSync() {
+    const sqlite = loadSqliteSync();
     if (!sqlite) {
       this.fallback = true;
       this._loadFallback();
@@ -1087,15 +1090,30 @@ export class FleetSessionIndex {
     }
     const files = collectLocalTranscriptFiles(homeDir, maxFiles);
     const cachedMeta = new Map();
+    const persistedPaseoByNativeKey = new Map();
     if (this.fallback || !this.db) {
       for (const row of this.memoryRows.values()) {
         if (row.transcriptPath) {
           cachedMeta.set(row.transcriptPath, { key: row.key, mtimeMs: row.transcriptMtimeMs, size: row.transcriptSize });
         }
+        if (row.key?.startsWith("paseo:")) {
+          for (const alias of row.meta?.aliases ?? []) {
+            if (typeof alias === "string" && alias.trim()) persistedPaseoByNativeKey.set(alias.trim(), row.key);
+          }
+        }
       }
     } else {
-      for (const row of this.db.prepare(`SELECT key, transcript_path, transcript_mtime_ms, transcript_size FROM sessions WHERE transcript_path IS NOT NULL`).all()) {
-        cachedMeta.set(row.transcript_path, { key: row.key, mtimeMs: row.transcript_mtime_ms, size: row.transcript_size });
+      for (const row of this.db.prepare(`SELECT key, transcript_path, transcript_mtime_ms, transcript_size, meta_json FROM sessions`).all()) {
+        if (row.transcript_path) {
+          cachedMeta.set(row.transcript_path, { key: row.key, mtimeMs: row.transcript_mtime_ms, size: row.transcript_size });
+        }
+        if (row.key?.startsWith("paseo:")) {
+          let parsedMeta = {};
+          try { parsedMeta = JSON.parse(row.meta_json || "{}"); } catch { parsedMeta = {}; }
+          for (const alias of parsedMeta?.aliases ?? []) {
+            if (typeof alias === "string" && alias.trim()) persistedPaseoByNativeKey.set(alias.trim(), row.key);
+          }
+        }
       }
     }
 
@@ -1125,8 +1143,11 @@ export class FleetSessionIndex {
     for (const file of files) {
       const linked = paseoByNativeId.get(file.sessionId) ?? null;
       const nativeKey = `${file.provider}:${file.sessionId}`;
-      const key = linked ? `paseo:${linked.serverId}.${linked.id}` : nativeKey;
       const prev = cachedMeta.get(file.filePath);
+      const preservedPaseoKey = !linked
+        ? ((prev?.key && prev.key.startsWith("paseo:")) ? prev.key : (persistedPaseoByNativeKey.get(nativeKey) ?? null))
+        : null;
+      const key = linked ? `paseo:${linked.serverId}.${linked.id}` : (preservedPaseoKey || nativeKey);
       if (prev && prev.key === key && prev.mtimeMs === file.mtimeMs && prev.size === file.size) {
         skippedCached += 1;
         continue;
@@ -1199,10 +1220,11 @@ export class FleetSessionIndex {
           if (!best || ms > best.ms) return { ms, iso: new Date(ms).toISOString() };
           return best;
         }, null)?.iso ?? fileActivityIso;
+      const parsedPreserved = !linked && preservedPaseoKey ? parsePaseoThreadKey(preservedPaseoKey) : null;
       const thread = {
         key,
-        kind: linked ? "paseo" : (prevRow?.kind || oldRow?.kind || file.provider),
-        id: linked ? linked.id : file.sessionId,
+        kind: (linked || parsedPreserved) ? "paseo" : (prevRow?.kind || oldRow?.kind || file.provider),
+        id: linked ? linked.id : (parsedPreserved ? parsedPreserved.agentId : file.sessionId),
         title: linked?.title || prevRow?.title || oldRow?.title || cleanLine(firstMsg, 110) || `${file.provider} session ${file.sessionId.slice(0, 8)}`,
         workspace: linked?.workspaceName || prevRow?.workspace || oldRow?.workspace || (linked?.cwd ? path.basename(linked.cwd) : null),
         repo: prRefs[0]?.split("#")[0] ?? prevRow?.repo ?? oldRow?.repo ?? null,
@@ -1222,7 +1244,7 @@ export class FleetSessionIndex {
           ...(linked ? {} : (oldRow?.meta ?? {})),
           ...(prevRow?.meta ?? {}),
           provider: linked?.provider || prevRow?.provider || oldRow?.provider || file.provider,
-          serverId: linked?.serverId ?? prevRow?.meta?.serverId ?? oldRow?.meta?.serverId ?? null,
+          serverId: linked?.serverId ?? parsedPreserved?.serverId ?? prevRow?.meta?.serverId ?? oldRow?.meta?.serverId ?? null,
           file: file.filePath,
           ...(firstMsg ? { initialOwnerPrompt: cleanLine(firstMsg, 240) } : {}),
           aliases: [...new Set([

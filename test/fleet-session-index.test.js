@@ -1202,4 +1202,42 @@ test("PR #455 Round 14 regressions: hydrated Paseo sessions read native linked t
   assert.equal(afterLive.status, "ready_to_merge");
   assert.match(afterLive.description, /Fix duplicate invoice charging/);
   assert.doesNotMatch(afterLive.jobToBeDone, /Thanks, now check CI/);
+
+  // 4. Round 16: (a) refreshLocalTranscripts with empty paseoByNativeId (e.g. after restart / offline host)
+  // preserves persisted Paseo ownership & openChat.agentId even when transcript grows, and
+  // (b) a freshly instantiated FleetSupervisor synchronously resolves persisted index-only threadDetail & threadConversation immediately.
+  const offlineRes = await supervisor.sessionIndex.refreshLocalTranscripts({
+    homeDir: home,
+    paseoByNativeId: new Map(),
+    force: true
+  });
+  assert.equal(offlineRes.updated, 0, "unchanged Paseo-linked file must stay cached even when paseoByNativeId is empty");
+  assert.ok(await supervisor.sessionIndex.getSession("paseo:srv1.paseo_agent_r14"));
+  assert.equal(await supervisor.sessionIndex.getSession(`claude:${claudeId}`), null);
+
+  // Append a new turn while Paseo host is still offline: key & openChat.agentId must remain paseo_agent_r14!
+  fs.appendFileSync(claudeFile, JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Third turn while host offline." }] } }) + "\n");
+  const bumpedOffline = new Date(Date.now() + 8000);
+  fs.utimesSync(claudeFile, bumpedOffline, bumpedOffline);
+  await supervisor.sessionIndex.refreshLocalTranscripts({
+    homeDir: home,
+    paseoByNativeId: new Map(),
+    force: true
+  });
+  const stillPaseo = await supervisor.sessionIndex.getSession("paseo:srv1.paseo_agent_r14");
+  assert.ok(stillPaseo);
+  assert.equal(stillPaseo.openChat?.agentId, "paseo_agent_r14");
+  assert.equal(await supervisor.sessionIndex.getSession(`claude:${claudeId}`), null);
+
+  // Brand-new FleetSupervisor instance after restart resolves persisted threadDetail synchronously on first call!
+  const restarted = new FleetSupervisor({
+    dataDir,
+    config: { paths: { home } }
+  });
+  t.after(() => restarted.stop());
+  const firstDetail = restarted.threadDetail("paseo:srv1.paseo_agent_r14");
+  assert.ok(firstDetail, "threadDetail must immediately find persisted index record on cold startup");
+  assert.equal(firstDetail.openChat?.agentId, "paseo_agent_r14");
+  const firstConvo = await restarted.threadConversation("paseo:srv1.paseo_agent_r14");
+  assert.equal(firstConvo.messages.length, 5);
 });
