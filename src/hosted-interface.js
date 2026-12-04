@@ -5330,11 +5330,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         Promise.resolve(channelsStopped)
           .then(() => computerExecutor?.close?.())
           .catch(() => {})
-          .then(() => codingChatQueue?.close?.())
-          .catch(() => {})
-          .then(() => codingDirectRunner?.close?.())
-          .catch(() => {})
-          .then(() => codingDirectCapability?.close?.())
+          .then(() => Promise.allSettled([
+            Promise.resolve(codingChatQueue?.close?.()),
+            Promise.resolve(codingDirectRunner?.close?.()),
+            Promise.resolve(codingDirectCapability?.close?.())
+          ]))
           .catch(() => {})
           .then(() => codingPaseoBridge?.close?.())
           .catch(() => {})
