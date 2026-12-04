@@ -128,7 +128,7 @@ export function classifySessionLifecycle(
     return !s || s === "UNKNOWN";
   }) ?? null;
   const readyPrEntry = openPrEntries.find(({ pr: p, readiness: r }) =>
-    !p.isDraft && Boolean(r && (r.ready || r.onlyHumanLeft))
+    !p.isDraft && p._persistedPartial !== true && Boolean(r && (r.ready || r.onlyHumanLeft))
   ) ?? null;
   const openPrEntry = readyPrEntry ?? openPrEntries[0] ?? null;
   const terminalPr = trackedPrs.find((p) => ["MERGED", "CLOSED"].includes(String(p?.state ?? "").toUpperCase())) ?? null;
@@ -345,10 +345,10 @@ export function buildSessionLifecycleAudit(
   }
   const prsByRef = new Map();
   for (const [ref, pr] of Object.entries(supervisor?.store?.state?.terminalPrs ?? {})) {
-    if (ref && pr && typeof pr === "object") prsByRef.set(String(ref).toLowerCase(), { ref, ...pr });
+    if (ref && pr && typeof pr === "object") prsByRef.set(String(ref).toLowerCase(), { ref, ...pr, _persistedPartial: true });
   }
   for (const [ref, pr] of Object.entries(supervisor?.store?.state?.lastPrReads ?? {})) {
-    if (ref && pr && typeof pr === "object") prsByRef.set(String(ref).toLowerCase(), { ref, ...pr });
+    if (ref && pr && typeof pr === "object") prsByRef.set(String(ref).toLowerCase(), { ref, ...pr, _persistedPartial: true });
   }
   for (const [ref, pr] of supervisor?.lastPrReads ?? []) {
     if (ref && pr) prsByRef.set(String(ref).toLowerCase(), pr);

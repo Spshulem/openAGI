@@ -357,6 +357,22 @@ test("review.js allows closing stale idle-report cards on merged PRs and portfol
     };
     const resumedRes = reconcileOrphanedDecisions({ store, config: {} }, { now: clockMs });
     assert.equal(resumedRes.surfaced.length, 1, "resumed failed-over source session with post-failover owner message must surface new decisions");
+
+    // When a terminal PR lacks mergedAt/closedAt, reconciliation must NOT suppress a fresh agent question.
+    store.state.snapshot = {
+      threads: [
+        {
+          key: "paseo:srv.unknown-close-ts",
+          title: "Reused chat with unknown PR close time",
+          state: "needs-human",
+          lastAgentAt: "2026-12-04T19:00:00Z",
+          lastAgentText: "Need your decision on next step.",
+          pr: { ref: "acme/app#500", state: "MERGED", mergedAt: null, closedAt: null }
+        }
+      ]
+    };
+    const unknownTsRes = reconcileOrphanedDecisions({ store, config: {} }, { now: clockMs });
+    assert.equal(unknownTsRes.surfaced.length, 1, "terminal PR without closure timestamp must not suppress unanswered decisions");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -636,6 +652,41 @@ test("session lifecycle audit classifies every unarchived session with zero purg
   });
   assert.equal(bigAudit.counts.standing_project, 1, "201st standing goal beyond 200-item presentation cap still protects dormant session");
   assert.equal(bigAudit.counts.ready_to_archive, 0);
+
+  // Persisted partial lastPrReads (stripped of gates/unresolvedThreads/codexReview/qa) must NOT declare ready_to_merge.
+  const partialStore = new FleetStore({ dir: fs.mkdtempSync(path.join(os.tmpdir(), "partial-pr-")), now: () => nowMs });
+  t.after(() => fs.rmSync(partialStore.dir, { recursive: true, force: true }));
+  partialStore.state.lastPrReads = {
+    "acme/app#777": {
+      ref: "acme/app#777",
+      state: "OPEN",
+      isDraft: false,
+      ci: { state: "SUCCESS" },
+      mergeable: "MERGEABLE",
+      mergeState: "CLEAN",
+      reviewDecision: "APPROVED"
+    }
+  };
+  const partialPrAudit = buildSessionLifecycleAudit({
+    store: partialStore,
+    allDiscoveredThreads: new Map([["paseo:srv.partial-pr", {
+      key: "paseo:srv.partial-pr",
+      title: "Dormant open PR after restart",
+      agentStatus: "idle",
+      lastActivityAt: "2026-11-10T10:00:00Z",
+      prRefs: ["acme/app#777"],
+      meta: { serverId: "srv", paseoClosed: true }
+    }]]),
+    knownThreads: new Map(),
+    lastThreads: new Map(),
+    lastPrReads: new Map(),
+    lastPrs: new Map(),
+    activeWork: { getActiveWork: () => ({ items: [] }) },
+    config: {},
+    now: () => nowMs
+  });
+  assert.equal(partialPrAudit.counts.ready_to_merge, 0, "persisted partial PR record must not claim ready_to_merge");
+  assert.equal(partialPrAudit.counts.stalled_needs_nudge, 1);
 });
 
 test("Auto tick auto-approves already-open safe CodexBash prompts and filters passive wait-only cards", async (t) => {

@@ -439,12 +439,13 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
 
     if (isThreadSettledOrHeld(thread, { allQuestions, now, followupReminderHours })) continue;
     // Never surface a stale post-merge card from portfolio reconciliation when
-    // the thread's only attached PR is already merged/closed and the agent did
-    // not ask again after it closed.
+    // the thread's only attached PR has a known merged/closed timestamp and the
+    // agent did not ask again after it closed. When closure time is unknown,
+    // preserve the decision rather than suppressing fresh work on a reused chat.
     if (thread.pr && ["MERGED", "CLOSED"].includes(String(thread.pr.state ?? "").toUpperCase())) {
       const prClosedMs = toMs(thread.pr.mergedAt) ?? toMs(thread.pr.closedAt);
       const lastAgentMs = toMs(thread.lastAgentAt);
-      if (!prClosedMs || !lastAgentMs || lastAgentMs <= prClosedMs) continue;
+      if (prClosedMs !== null && (!lastAgentMs || lastAgentMs <= prClosedMs)) continue;
     }
 
     const agentMs = toMs(thread.lastAgentAt) ?? toMs(thread.lastActivityAt);
