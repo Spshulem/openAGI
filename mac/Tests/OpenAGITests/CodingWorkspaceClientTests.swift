@@ -34,6 +34,7 @@ final class CodingWorkspaceClientTests: XCTestCase {
     config.protocolClasses = [CodingMockURLProtocol.self]
     let session = URLSession(configuration: config)
 
+    var capturedSearchQuery: String?
     CodingMockURLProtocol.handler = { req in
       let url = req.url!
       let status = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
@@ -46,7 +47,8 @@ final class CodingWorkspaceClientTests: XCTestCase {
         return (status, Data(body.utf8))
       }
       if url.path == "/coding/api/search" {
-        let body = #"{"query":"tests","hits":[{"eventId":"evt_1","chatId":"chat_019ad500-1111-7000-8000-000000000001","projectId":"prj_1","hostNodeId":"local","sourceKind":"codex","archived":false,"role":"assistant","snippet":"Tests pass"}]}"#
+        capturedSearchQuery = url.query
+        let body = #"{"query":"C++","hits":[{"eventId":"evt_1","chatId":"chat_019ad500-1111-7000-8000-000000000001","projectId":"prj_1","hostNodeId":"local","sourceKind":"codex","archived":false,"role":"assistant","snippet":"C++ tests pass"}]}"#
         return (status, Data(body.utf8))
       }
       return (status, Data("{}".utf8))
@@ -58,8 +60,9 @@ final class CodingWorkspaceClientTests: XCTestCase {
     XCTAssertEqual(client.chats.count, 1)
     XCTAssertEqual(client.chats[0].executionState, .verifiedResumable)
 
-    await client.search(query: "tests")
+    await client.search(query: "C++")
     XCTAssertEqual(client.searchHits.count, 1)
     XCTAssertEqual(client.searchHits[0].chatId, "chat_019ad500-1111-7000-8000-000000000001")
+    XCTAssertTrue(capturedSearchQuery?.contains("query=C%2B%2B") == true, "literal + must be percent-encoded as %2B")
   }
 }

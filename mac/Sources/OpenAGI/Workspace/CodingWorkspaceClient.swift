@@ -77,7 +77,7 @@ final class CodingWorkspaceClient: ObservableObject {
     if let projectId, !projectId.isEmpty {
       comps.queryItems?.append(URLQueryItem(name: "projectId", value: projectId))
     }
-    let query = comps.percentEncodedQuery ?? ""
+    let query = (comps.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
     return "/coding/api/chats?\(query)"
   }
 
@@ -266,7 +266,7 @@ final class CodingWorkspaceClient: ObservableObject {
       if let projectId {
         comps.queryItems?.append(URLQueryItem(name: "projectId", value: projectId))
       }
-      let q = comps.percentEncodedQuery ?? ""
+      let q = (comps.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
       let res = try await request(CodingSearchResponse.self, path: "/coding/api/search?\(q)")
       guard generation == searchRequestGeneration else { return }
       searchHits = res.hits

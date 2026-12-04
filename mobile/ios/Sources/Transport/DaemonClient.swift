@@ -1254,6 +1254,7 @@ public actor DaemonClient {
                 throw DaemonError.malformedResponse
             }
             components.queryItems = queryItems
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
             guard let composed = components.url else { throw DaemonError.malformedResponse }
             url = composed
         }
