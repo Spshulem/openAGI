@@ -982,11 +982,11 @@ const READ_THE_APP = /^(turn running|draft in composer|could not verify thread|t
 
 export class FleetSupervisor {
   // forceMode pins the mode over the owner's saved choice (the dry-run CLI).
-  constructor({ dataDir, runtime = null, config = null, deps = {}, skip = {}, forceMode = null } = {}) {
+  constructor({ dataDir, runtime = null, config = null, deps = {}, executor = null, skip = {}, forceMode = null } = {}) {
     this.dataDirOption = dataDir ?? null;
     this.forceMode = MODES.includes(forceMode) ? forceMode : null;
     this.runtime = runtime;
-    this.deps = deps ?? {};
+    this.deps = { ...(deps ?? {}), ...(executor ? { executor } : {}) };
     this.skip = { bb3: false, github: false, ...skip };
     // Background item sends from before this time belong to an earlier
     // process, whose settlement callbacks are gone.
