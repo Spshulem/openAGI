@@ -4002,8 +4002,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const codingPrincipalSpec = (mobileNodeRoute && nodeScopedAuth && requestNodeId)
           ? { via: "phone", nodeId: requestNodeId }
           : ((ownerProxyRoute && requestNodeId)
-              ? { via: "mac", nodeId: requestNodeId }
-              : { via: "local", nodeId: null });
+              ? { via: "owner", nodeId: requestNodeId }
+              : { via: "owner", nodeId: null });
         const result = await codingRoute(method, pathname, url, () => readJsonLimited(req, 256 * 1024), {
           actor: codingActor.by,
           principal: codingPrincipalSpec

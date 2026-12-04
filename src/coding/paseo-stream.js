@@ -145,6 +145,7 @@ export class PaseoStreamBridge {
     this.client = null;
     this.connected = false;
     this.connecting = null;
+    this.closeEpoch = 0;
     this.unsubscribe = null;
     this.agentUpdateUnsub = null;
     this.agentsListSubscription = null;
@@ -461,20 +462,34 @@ export class PaseoStreamBridge {
     if (this.connected) return;
     if (this.connecting) return this.connecting;
     const safeUrl = validatePaseoEndpoint(url);
+    const epoch = this.closeEpoch;
     this.connecting = (async () => {
       const factory = this.clientFactory ?? (await import("@getpaseo/client")).createPaseoClient;
-      this.client = factory({ url: safeUrl, password, reconnect: { enabled: true }, connectTimeoutMs: 5000 });
-      await this.client.connect();
+      if (this.closeEpoch !== epoch) return;
+      const client = factory({ url: safeUrl, password, reconnect: { enabled: true }, connectTimeoutMs: 5000 });
+      this.client = client;
+      try {
+        await client.connect();
+      } catch (err) {
+        if (this.client === client) this.client = null;
+        try { await client.close?.(); } catch { /* ignore */ }
+        throw err;
+      }
+      if (this.closeEpoch !== epoch) {
+        if (this.client === client) this.client = null;
+        try { await client.close?.(); } catch { /* ignore */ }
+        return;
+      }
       this.connected = true;
 
-      if (typeof this.client.onStream === "function") {
-        this.unsubscribe = this.client.onStream((frame) => {
+      if (typeof client.onStream === "function") {
+        this.unsubscribe = client.onStream((frame) => {
           this.handleStreamFrame(frame).catch(() => {});
         });
       }
 
-      if (typeof this.client.observeEvents === "function") {
-        const obs = this.client.observeEvents(["agent_permission_request", "agent_permission_resolved"]);
+      if (typeof client.observeEvents === "function") {
+        const obs = client.observeEvents(["agent_permission_request", "agent_permission_resolved"]);
         this.permissionEventsObservation = obs;
         if (typeof obs?.subscribe === "function") {
           this.permissionEventsUnsub = obs.subscribe({
@@ -499,10 +514,11 @@ export class PaseoStreamBridge {
         if (obs?.ready && typeof obs.ready.then === "function") {
           await obs.ready.catch(() => {});
         }
+        if (this.closeEpoch !== epoch) return;
       }
 
-      if (typeof this.client.agents?.subscribe === "function") {
-        this.agentUpdateUnsub = this.client.agents.subscribe((update) => {
+      if (typeof client.agents?.subscribe === "function") {
+        this.agentUpdateUnsub = client.agents.subscribe((update) => {
           if (update?.kind === "upsert" && update.agent) {
             this._handleAgentSnapshot(update.agent);
           } else if (update?.kind === "remove" && update.agentId) {
@@ -512,9 +528,13 @@ export class PaseoStreamBridge {
         });
       }
 
-      if (typeof this.client.agents?.list === "function") {
+      if (typeof client.agents?.list === "function") {
         try {
-          const listed = await this.client.agents.list({ subscribe: {} });
+          const listed = await client.agents.list({ subscribe: {} });
+          if (this.closeEpoch !== epoch) {
+            try { await listed?.subscription?.release?.(); } catch { /* ignore */ }
+            return;
+          }
           this.agentsListSubscription = listed?.subscription ?? null;
           for (const entry of listed?.entries ?? []) {
             this._handleAgentSnapshot(entry?.agent ?? entry);
@@ -524,7 +544,9 @@ export class PaseoStreamBridge {
         }
       }
 
+      if (this.closeEpoch !== epoch) return;
       for (const chat of this.store?.listChats?.({ includeArchived: false }) ?? []) {
+        if (this.closeEpoch !== epoch) return;
         if (chat?.executionBinding?.runner === "paseo" && this.canHandleChat(chat)) {
           const agentId = this._extractAgentId(chat);
           if (agentId) await this._ensureAgentTimelineSubscription(agentId);
@@ -1058,8 +1080,32 @@ export class PaseoStreamBridge {
     };
   }
 
+  async _teardownSubscriptionsAndClient() {
+    try { this.unsubscribe?.(); } catch { /* ignore */ }
+    this.unsubscribe = null;
+    try { this.agentUpdateUnsub?.(); } catch { /* ignore */ }
+    this.agentUpdateUnsub = null;
+    try { this.permissionEventsUnsub?.(); } catch { /* ignore */ }
+    this.permissionEventsUnsub = null;
+    const obs = this.permissionEventsObservation;
+    this.permissionEventsObservation = null;
+    try { await obs?.release?.(); } catch { /* ignore */ }
+    const listSub = this.agentsListSubscription;
+    this.agentsListSubscription = null;
+    try { await listSub?.release?.(); } catch { /* ignore */ }
+    const timelineIds = [...this.timelineSubscriptions.keys()];
+    for (const aid of timelineIds) {
+      await this._releaseAgentTimelineSubscription(aid);
+    }
+    const client = this.client;
+    this.client = null;
+    try { await client?.close?.(); } catch { /* ignore */ }
+  }
+
   async close() {
+    this.closeEpoch += 1;
     this.connected = false;
+    const pendingConnect = this.connecting;
     this.streamRedactors.clear();
     this.activeProvisioningCount = 0;
     this.preCreateFrames.clear();
@@ -1070,21 +1116,10 @@ export class PaseoStreamBridge {
       }
     }
     this.activeTurnWaiters.clear();
-    try { this.unsubscribe?.(); } catch { /* ignore */ }
-    this.unsubscribe = null;
-    try { this.agentUpdateUnsub?.(); } catch { /* ignore */ }
-    this.agentUpdateUnsub = null;
-    try { this.permissionEventsUnsub?.(); } catch { /* ignore */ }
-    this.permissionEventsUnsub = null;
-    try { await this.permissionEventsObservation?.release?.(); } catch { /* ignore */ }
-    this.permissionEventsObservation = null;
-    try { await this.agentsListSubscription?.release?.(); } catch { /* ignore */ }
-    this.agentsListSubscription = null;
-    const timelineIds = [...this.timelineSubscriptions.keys()];
-    for (const aid of timelineIds) {
-      await this._releaseAgentTimelineSubscription(aid);
+    await this._teardownSubscriptionsAndClient();
+    if (pendingConnect) {
+      try { await pendingConnect; } catch { /* ignore */ }
+      await this._teardownSubscriptionsAndClient();
     }
-    try { await this.client?.close?.(); } catch { /* ignore */ }
-    this.client = null;
   }
 }

@@ -3727,3 +3727,135 @@ test("PR #428 round-29 regressions: punctuated assignment names stay held across
   assert.equal(finalItem?.status, "cancelled");
   assert.match(String(finalItem?.error ?? ""), /no longer paired/i);
 });
+
+test("PR #428 round-30 regression: POST /queue and PATCH /queue/:requestId preserve authenticated senderPrincipal for revocation checks", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r30-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "QueuePrincipal30", rootPath: tmp, hostNodeId: "mac-remote" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "mac-remote", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "mac-remote",
+    title: "Queue Endpoint Principal Guard",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "mac-remote", externalRef: "mac-remote.ag_30", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "mac-remote", externalId: "mac-remote.ag_30", role: "primary_writer" }]
+  });
+
+  let hostOnline = false;
+  const enrolledPhones = new Set(["phone-a", "phone-b"]);
+  const authChecks = [];
+  let runnerCalls = 0;
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-30") });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    isHostOnline: () => hostOnline,
+    runners: {
+      paseo: {
+        sendTurn: async () => {
+          runnerCalls += 1;
+          return { replyText: "should never run" };
+        }
+      }
+    }
+  });
+  const qDir = path.join(tmp, "queue-30");
+  const authorize = (spec) => {
+    authChecks.push(spec);
+    return spec.via === "local" || (spec.via === "phone" && enrolledPhones.has(spec.nodeId));
+  };
+  const q1 = new CodingChatQueue({ dir: qDir, writeRouter: router, authorizeSender: authorize });
+  t.after(() => q1.close());
+  const route = createCodingRoute({ store, leaseManager: leases, writeRouter: router, chatQueue: q1 });
+
+  // 1. Submit via POST /coding/api/chats/:chatId/queue while host is offline
+  const qRes = await route(
+    "POST",
+    `/coding/api/chats/${chat.chatId}/queue`,
+    new URL(`http://127.0.0.1/coding/api/chats/${chat.chatId}/queue`),
+    async () => ({ requestId: "req_queue_30", text: "Run migration", senderDevice: "iphone", autoDrain: false }),
+    { actor: "phone-a", principal: { via: "phone", nodeId: "phone-a" } }
+  );
+  assert.equal(qRes.status, 202);
+
+  // 2. Also submit a local item and have phone-b edit its text before phone-b is unpaired
+  const qRes2 = await route(
+    "POST",
+    `/coding/api/chats/${chat.chatId}/queue`,
+    new URL(`http://127.0.0.1/coding/api/chats/${chat.chatId}/queue`),
+    async () => ({ requestId: "req_queue_edit_30", text: "Safe command", senderDevice: "mac", autoDrain: false }),
+    { actor: "owner", principal: { via: "local", nodeId: null } }
+  );
+  assert.equal(qRes2.status, 202);
+  const editRes = await route(
+    "PATCH",
+    `/coding/api/chats/${chat.chatId}/queue/req_queue_edit_30`,
+    new URL(`http://127.0.0.1/coding/api/chats/${chat.chatId}/queue/req_queue_edit_30`),
+    async () => ({ text: "Edited by phone-b", expectedRevision: qRes2.body.receipt.revision, autoDrain: false }),
+    { actor: "phone-b", principal: { via: "phone", nodeId: "phone-b" } }
+  );
+  assert.equal(editRes.status, 200);
+  q1.close();
+
+  // Revoke both phone-a and phone-b, reload persisted queue, bring host online, and drain
+  enrolledPhones.clear();
+  hostOnline = true;
+  const q2 = new CodingChatQueue({ dir: qDir, writeRouter: router, authorizeSender: authorize });
+  t.after(() => q2.close());
+  await q2.drain(chat.chatId);
+
+  assert.equal(runnerCalls, 0, "revoked senders on POST /queue and PATCH /queue must not execute");
+  assert.ok(authChecks.some((c) => c.via === "phone" && c.nodeId === "phone-a"), "POST /queue must forward principal to authorizeSender");
+  assert.ok(authChecks.some((c) => c.via === "phone" && c.nodeId === "phone-b"), "PATCH /queue must forward editor principal to authorizeSender");
+  assert.equal(q2.list(chat.chatId).find((i) => i.requestId === "req_queue_30")?.status, "cancelled");
+  assert.equal(q2.list(chat.chatId).find((i) => i.requestId === "req_queue_edit_30")?.status, "cancelled");
+
+  // 3. PaseoStreamBridge.close() during an in-flight connect() and after failed connect() always closes the client
+  let closedInFlight = 0;
+  let resolveConnect;
+  const raceBridge = new PaseoStreamBridge({
+    store,
+    approvalStore: new CodingApprovalStore({ dir: path.join(tmp, "apr-race-30") }),
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: () => new Promise((resolve) => { resolveConnect = resolve; }),
+      close: async () => {
+        closedInFlight += 1;
+        resolveConnect?.();
+      }
+    })
+  });
+  const pendingConn = raceBridge.connect();
+  await new Promise((r) => setTimeout(r, 15));
+  await raceBridge.close();
+  await pendingConn;
+  assert.ok(closedInFlight >= 1, "closing bridge during in-flight connect must close the underlying Paseo client");
+  assert.equal(raceBridge.connected, false);
+  assert.equal(raceBridge.client, null);
+
+  let closedOnFail = 0;
+  const failBridge = new PaseoStreamBridge({
+    store,
+    approvalStore: new CodingApprovalStore({ dir: path.join(tmp, "apr-fail-30") }),
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => { throw new Error("connect_refused"); },
+      close: async () => { closedOnFail += 1; }
+    })
+  });
+  await assert.rejects(() => failBridge.connect(), /connect_refused/);
+  assert.equal(closedOnFail, 1, "failed connect() must close client so reconnect timers never leak");
+  assert.equal(failBridge.client, null);
+});

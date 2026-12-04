@@ -245,6 +245,7 @@ export function createCodingRoute({
                 requestId,
                 text: body.text,
                 senderDevice: body.senderDevice ?? actor ?? "mac",
+                senderPrincipal: principal,
                 sendNow: body.sendNow === true
               });
               let receipt = enq.receipt;
@@ -266,7 +267,11 @@ export function createCodingRoute({
               if (body.hold === true) {
                 return ok({ item: chatQueue.holdForEdit(chatId, requestId, { editorDevice: body.editorDevice ?? actor ?? "mac" }) });
               }
-              const edited = chatQueue.edit(chatId, requestId, { text: body.text, expectedRevision: body.expectedRevision });
+              const edited = chatQueue.edit(chatId, requestId, {
+                text: body.text,
+                expectedRevision: body.expectedRevision,
+                ...(principal ? { senderPrincipal: principal } : {})
+              });
               if (body.autoDrain !== false) chatQueue.drain(chatId).catch(() => {});
               return ok({ item: edited });
             }

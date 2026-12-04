@@ -440,7 +440,7 @@ export class CodingChatQueue {
     return this._publicItem(item);
   }
 
-  edit(chatId, requestId, { text, expectedRevision } = {}) {
+  edit(chatId, requestId, { text, expectedRevision, senderPrincipal = undefined } = {}) {
     const item = this._items(chatId).find((i) => i.requestId === requestId);
     if (!item) throw new CodingQueueError("not_found", 404, "Queued item not found.");
     if (!["queued", "editing", "waiting_for_host"].includes(item.status)) {
@@ -461,6 +461,9 @@ export class CodingChatQueue {
     if (!item.submissionDigest) item.submissionDigest = item.digest;
     item.text = cleanText;
     item.digest = digestFor(cleanText);
+    if (senderPrincipal && typeof senderPrincipal === "object") {
+      item.senderPrincipal = { via: String(senderPrincipal.via ?? ""), nodeId: senderPrincipal.nodeId ?? null };
+    }
     item.status = "queued";
     item.heldBy = null;
     item.heldUntil = null;
