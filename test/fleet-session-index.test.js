@@ -1301,4 +1301,58 @@ test("PR #455 Round 14 regressions: hydrated Paseo sessions read native linked t
   assert.equal(s2.results[0]?.key, "paseo:srv1.lexical_hit");
   assert.ok(elapsedMs < 1500, `consecutive lexical searches during embedder outage must return fast (took ${elapsedMs}ms)`);
   assert.ok(remoteEmbedCalls <= 1, "background backfill must not stack repeated hanging remote calls per search");
+
+  // 6. Round 18: Migrated Paseo session exposing two distinct native aliases (migration.sourceId
+  // and persistence.sessionId) must deduplicate by resolved Paseo key so the older transcript
+  // never overwrites the current outcome and consecutive forced scans stay stable & cached.
+  const oldSourceId = "aaaaaaaa-1111-2222-3333-444444444444";
+  const newPersistId = "bbbbbbbb-1111-2222-3333-444444444444";
+  const oldMigratedFile = path.join(codexDir, `rollout-2026-12-03-${oldSourceId}.jsonl`);
+  const newMigratedFile = path.join(codexDir, `rollout-2026-12-04-${newPersistId}.jsonl`);
+  fs.writeFileSync(oldMigratedFile, [
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Fix duplicate charges in billing" } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Still investigating duplicate charges." } })
+  ].join("\n") + "\n");
+  fs.writeFileSync(newMigratedFile, [
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Fix duplicate charges in billing" } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Fixed duplicate charges; tests passed." } })
+  ].join("\n") + "\n");
+  const tOld = new Date(Date.now() - 60_000);
+  const tNew = new Date(Date.now() + 12_000);
+  fs.utimesSync(oldMigratedFile, tOld, tOld);
+  fs.utimesSync(newMigratedFile, tNew, tNew);
+  const migratedPaseo = {
+    serverId: "srv1",
+    id: "paseo_migrated_r18",
+    title: "Fix duplicate charges",
+    provider: "codex",
+    status: "idle"
+  };
+  const migratedMap = new Map([
+    [oldSourceId, migratedPaseo],
+    [newPersistId, migratedPaseo]
+  ]);
+  const r18First = await supervisor.sessionIndex.refreshLocalTranscripts({
+    homeDir: home,
+    paseoByNativeId: migratedMap,
+    force: true
+  });
+  assert.ok(r18First.updated >= 1);
+  const recAfterFirst = await supervisor.sessionIndex.getSession("paseo:srv1.paseo_migrated_r18");
+  assert.ok(recAfterFirst);
+  assert.match(recAfterFirst.outcome, /Fixed duplicate charges; tests passed/);
+  assert.equal(recAfterFirst.transcriptPath, newMigratedFile);
+  assert.ok(recAfterFirst.meta?.aliases?.includes(`codex:${newPersistId}`));
+  assert.ok(recAfterFirst.meta?.aliases?.includes(`codex:${oldSourceId}`));
+
+  // Consecutive forced scan must NOT overwrite with "Still investigating" or churn!
+  const r18Second = await supervisor.sessionIndex.refreshLocalTranscripts({
+    homeDir: home,
+    paseoByNativeId: migratedMap,
+    force: true
+  });
+  assert.equal(r18Second.updated, 0, "second forced scan with unchanged migrated aliases must skip cached with 0 writes");
+  const recAfterSecond = await supervisor.sessionIndex.getSession("paseo:srv1.paseo_migrated_r18");
+  assert.match(recAfterSecond.outcome, /Fixed duplicate charges; tests passed/);
+  assert.equal(recAfterSecond.transcriptPath, newMigratedFile);
 });

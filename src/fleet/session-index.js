@@ -1158,7 +1158,18 @@ export class FleetSessionIndex {
       touchedRecords.push(rec);
     };
 
-    const pendingWrites = [];
+    const readRow = (k) => (this.fallback || !this.db
+      ? this.memoryRows.get(k)
+      : this._rowFromDb(this.db.prepare(`SELECT * FROM sessions WHERE key = ?`).get(k)));
+
+    // Deduplicate local transcripts by resolved owning key (e.g. a migrated Paseo
+    // session exposing both migration.sourceId and persistence.sessionId). Because
+    // `files` is already sorted newest-first (non-archived before archived), the
+    // first file per resolved key is the canonical current transcript; sibling
+    // aliases contribute only their alias keys / obsolete native row cleanup so an
+    // older migrated transcript can never overwrite the current outcome or cause
+    // consecutive scans to alternate.
+    const groupsByKey = new Map();
     for (const file of files) {
       const linked = paseoByNativeId.get(file.sessionId) ?? null;
       const nativeKey = `${file.provider}:${file.sessionId}`;
@@ -1167,7 +1178,41 @@ export class FleetSessionIndex {
         ? ((prev?.key && prev.key.startsWith("paseo:")) ? prev.key : (persistedPaseoByNativeKey.get(nativeKey) ?? null))
         : null;
       const key = linked ? `paseo:${linked.serverId}.${linked.id}` : (preservedPaseoKey || nativeKey);
-      if (prev && prev.key === key && prev.mtimeMs === file.mtimeMs && prev.size === file.size) {
+      const existingGroup = groupsByKey.get(key);
+      if (!existingGroup) {
+        groupsByKey.set(key, {
+          key,
+          primary: { file, linked, nativeKey, prev, preservedPaseoKey },
+          siblingNativeKeys: [nativeKey],
+          siblingPrevKeys: prev?.key && prev.key !== key ? [prev.key] : []
+        });
+      } else {
+        if (!existingGroup.siblingNativeKeys.includes(nativeKey)) existingGroup.siblingNativeKeys.push(nativeKey);
+        if (prev?.key && prev.key !== key && !existingGroup.siblingPrevKeys.includes(prev.key)) {
+          existingGroup.siblingPrevKeys.push(prev.key);
+        }
+      }
+    }
+
+    const pendingWrites = [];
+    for (const group of groupsByKey.values()) {
+      const { key, siblingNativeKeys, siblingPrevKeys } = group;
+      const { file, linked, nativeKey, prev, preservedPaseoKey } = group.primary;
+      const prevRow = readRow(key);
+      const siblingOldRows = [...new Set([...siblingPrevKeys, ...(linked ? siblingNativeKeys : [])])]
+        .filter((k) => k && k !== key)
+        .map((k) => readRow(k))
+        .filter(Boolean);
+      const existingAliases = new Set(Array.isArray(prevRow?.meta?.aliases) ? prevRow.meta.aliases : []);
+      const missingAlias = siblingNativeKeys.some((ak) => !existingAliases.has(ak));
+      if (
+        prev
+        && prev.key === key
+        && prev.mtimeMs === file.mtimeMs
+        && prev.size === file.size
+        && siblingOldRows.length === 0
+        && !missingAlias
+      ) {
         skippedCached += 1;
         continue;
       }
@@ -1186,14 +1231,11 @@ export class FleetSessionIndex {
         excerpt = recentJoined.slice(-MAX_TRANSCRIPT_EXCERPT_CHARS);
       }
       const prRefs = extractPrRefsFromText(sample.text);
-      const readRow = (k) => (this.fallback || !this.db
-        ? this.memoryRows.get(k)
-        : this._rowFromDb(this.db.prepare(`SELECT * FROM sessions WHERE key = ?`).get(k)));
-      const prevRow = readRow(key);
-      const oldRow = prev?.key && prev.key !== key ? readRow(prev.key) : (linked ? readRow(nativeKey) : null);
-      const obsoleteKeys = [];
-      if (prev?.key && prev.key !== key) obsoleteKeys.push(prev.key);
-      if (linked && oldRow && oldRow.key !== key && !obsoleteKeys.includes(oldRow.key)) obsoleteKeys.push(oldRow.key);
+      const oldRow = siblingOldRows[0] ?? null;
+      const obsoleteKeys = [...new Set([
+        ...siblingPrevKeys,
+        ...siblingOldRows.map((r) => r.key)
+      ])].filter((k) => k && k !== key);
       const prevPrRef = prevRow?.meta?.prRef || oldRow?.meta?.prRef || prevRow?.prRefs?.[0] || oldRow?.prRefs?.[0] || null;
       const prevPrTitle = prevRow?.prTitle || oldRow?.prTitle || null;
       const inferPrState = (row) => {
@@ -1208,7 +1250,7 @@ export class FleetSessionIndex {
         ...(prevPrState === "MERGED" && prevPrRef ? [prevPrRef] : []),
         ...prRefs,
         ...(prevRow?.prRefs ?? []),
-        ...(oldRow?.prRefs ?? [])
+        ...siblingOldRows.flatMap((r) => r.prRefs ?? [])
       ])].slice(0, 10);
       const reconstructedPrRef = (prevPrState || prevPrTitle) ? (prevPrRef || mergedPrRefs[0] || null) : null;
       const reconstructedPr = reconstructedPrRef
@@ -1267,9 +1309,9 @@ export class FleetSessionIndex {
           file: file.filePath,
           ...(firstMsg ? { initialOwnerPrompt: cleanLine(firstMsg, 240) } : {}),
           aliases: [...new Set([
-            nativeKey,
+            ...siblingNativeKeys,
             ...(Array.isArray(prevRow?.meta?.aliases) ? prevRow.meta.aliases : []),
-            ...(Array.isArray(oldRow?.meta?.aliases) ? oldRow.meta.aliases : [])
+            ...siblingOldRows.flatMap((r) => (Array.isArray(r.meta?.aliases) ? r.meta.aliases : []))
           ])].slice(0, 8)
         }
       };
