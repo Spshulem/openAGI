@@ -2187,3 +2187,78 @@ test("PR #426 round-22 regression: Codex mirrored pairs + incremental event-only
   const chatId = store.resolveProvenance("codex", "local", sid);
   assert.equal(store.readAllEvents(chatId).length, 3);
 });
+
+test("PR #426 round-23 regression: migrated Paseo agent hydrates active provider transcript before historical migration alias", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r23-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const workDir = path.join(tmp, "repo-r23");
+  fs.mkdirSync(workDir, { recursive: true });
+  const codexHome = path.join(tmp, "codex-r23");
+  const claudeHome = path.join(tmp, "claude-r23");
+  const paseoHome = path.join(tmp, "paseo-r23");
+
+  // Historical Codex rollout from before migration
+  const oldCodexSid = "019b0000-0000-7000-8000-000000000023";
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "03");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(rolloutDir, `rollout-2026-12-03T10-00-00-${oldCodexSid}.jsonl`),
+    [
+      JSON.stringify({ type: "session_meta", timestamp: "2026-12-03T10:00:00.000Z", payload: { id: oldCodexSid, cwd: workDir } }),
+      JSON.stringify({ type: "response_item", timestamp: "2026-12-03T10:00:01.000Z", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Old Codex prompt" }] } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  // Active Claude session after migration
+  const activeClaudeSid = "claude-active-r23";
+  const claudeProjDir = path.join(claudeHome, "projects", "-tmp-repo-r23");
+  fs.mkdirSync(claudeProjDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeProjDir, `${activeClaudeSid}.jsonl`),
+    [
+      JSON.stringify({ type: "user", uuid: "u-r23-1", cwd: workDir, timestamp: "2026-12-04T01:00:00.000Z", message: { content: "Current Claude question" } }),
+      JSON.stringify({ type: "assistant", uuid: "a-r23-1", cwd: workDir, timestamp: "2026-12-04T01:00:02.000Z", message: { content: [{ type: "text", text: "Current Claude answer" }] } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  // Migrated Paseo agent record referencing both old Codex migration.source and active Claude persistence.sessionId
+  const agentsDir = path.join(paseoHome, "agents", "local");
+  fs.mkdirSync(agentsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(agentsDir, "agt_mig_23.json"),
+    JSON.stringify({
+      id: "agt_mig_23",
+      provider: "claude",
+      cwd: workDir,
+      title: "Migrated Claude Agent",
+      status: "idle",
+      labels: { "migration.source": "codex", "migration.sourceId": oldCodexSid },
+      persistence: { provider: "claude", sessionId: activeClaudeSid },
+      updatedAt: "2026-12-04T01:00:05.000Z"
+    }),
+    "utf8"
+  );
+
+  const imp = await runImport({
+    store,
+    hostNodeId: "local",
+    sources: ["paseo"],
+    roots: { paseoHome, codexHome, claudeHome },
+    claudeBinaryAvailable: true
+  });
+  assert.equal(imp.status, "completed");
+  const chatId = store.resolveProvenance("paseo", "local", "local.agt_mig_23");
+  assert.ok(chatId);
+  const texts = store.readAllEvents(chatId).map((e) => e.text);
+  assert.ok(texts.includes("Current Claude answer"), `migrated Paseo import must hydrate active Claude transcript, got: ${JSON.stringify(texts)}`);
+  // Historical alias must still remain registered on the canonical chat!
+  assert.equal(store.resolveProvenance("codex", "local", oldCodexSid), chatId);
+});

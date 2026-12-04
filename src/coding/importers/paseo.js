@@ -52,13 +52,8 @@ export function extractPaseoAliases(record) {
     aliases.push({ sourceKind: kind, externalId: id });
   };
 
-  const labels = record?.labels && typeof record.labels === "object" ? record.labels : {};
-  const migSrc = labels["migration.source"];
-  const migId = labels["migration.sourceId"];
-  if (["codex", "claude", "conductor", "antigravity"].includes(String(migSrc ?? "").toLowerCase()) && migId) {
-    push(migSrc, migId);
-  }
-
+  // Prioritize the active persistence/runtime session before historical
+  // migration aliases so fallback hydration reads the live provider transcript.
   const rawProvider = String(record?.provider ?? record?.persistence?.provider ?? record?.runtimeInfo?.provider ?? "").toLowerCase();
   const candidates = [record?.persistence?.sessionId, record?.runtimeInfo?.sessionId].filter(Boolean);
   for (const rawId of candidates) {
@@ -69,6 +64,13 @@ export function extractPaseoAliases(record) {
     } else if (["codex", "claude"].includes(rawProvider)) {
       push(rawProvider, rawId);
     }
+  }
+
+  const labels = record?.labels && typeof record.labels === "object" ? record.labels : {};
+  const migSrc = labels["migration.source"];
+  const migId = labels["migration.sourceId"];
+  if (["codex", "claude", "conductor", "antigravity"].includes(String(migSrc ?? "").toLowerCase()) && migId) {
+    push(migSrc, migId);
   }
   return aliases;
 }
