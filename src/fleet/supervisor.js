@@ -49,6 +49,7 @@ import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEv
 import { UsageMeter } from "./usage-meter.js";
 import { mergeCardBlocked, reconcileTerminalRead, terminalPrView } from "./terminal-prs.js";
 import { buildBugDispatchMessage, collectArchiveThreads, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
+import { FleetSessionIndex, toSearchState } from "./session-index.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
@@ -1000,6 +1001,8 @@ export class FleetSupervisor {
     this.proactiveTimeZone = config?.notify?.timeZone ?? config?.timeZone ?? null;
     this.config = config?.paths && config?.limits ? config : resolveFleetConfig(process.env, config ?? {});
     this._store = null;
+    this._sessionIndex = null;
+    this._indexingPromise = null;
     this._executor = null;
     this._notifier = null;
     this._playbooks = null;
@@ -1112,6 +1115,23 @@ export class FleetSupervisor {
       this._store.migrateJudgeAskKeys(agentAskKey);
     }
     return this._store;
+  }
+
+  get sessionIndex() {
+    if (!this._sessionIndex) {
+      if (this.deps.sessionIndex) {
+        this._sessionIndex = this.deps.sessionIndex;
+      } else {
+        const tmpRoot = os.tmpdir();
+        const inTempTestDir = Boolean(this.dataDir && path.resolve(this.dataDir).startsWith(path.resolve(tmpRoot) + path.sep));
+        this._sessionIndex = new FleetSessionIndex({
+          dir: path.join(this.dataDir, "fleet"),
+          budgetGuard: this.runtime?.budget ?? null,
+          forceHash: inTempTestDir
+        });
+      }
+    }
+    return this._sessionIndex;
   }
 
   get mode() {
@@ -1883,6 +1903,8 @@ export class FleetSupervisor {
     this.idleTimer = null;
     this.queuedOwnerTimer = null;
     this._storage?.stop();
+    try { this._sessionIndex?.close?.(); } catch { /* best effort */ }
+    this._sessionIndex = null;
     // Usage recorded since the last scan (an owner's preview, a routing call).
     try { this._usage?.flush(); } catch { /* best effort */ }
   }
@@ -5244,6 +5266,9 @@ export class FleetSupervisor {
       if (!thread.meta.pendingPermission) delete mergedMeta.pendingPermission;
       if (!thread.meta.pendingCard) delete mergedMeta.pendingCard;
     }
+    if (!thread.meta?.fromSessionIndex && mergedMeta.fromSessionIndex) {
+      delete mergedMeta.fromSessionIndex;
+    }
     const merged = {
       ...prev,
       ...thread,
@@ -5265,23 +5290,356 @@ export class FleetSupervisor {
     return merged;
   }
 
+  _paseoByNativeIdMap(threads) {
+    const map = new Map();
+    for (const thread of threads?.values?.() ?? []) {
+      if (thread?.kind !== "paseo" || !thread?.id) continue;
+      const entry = {
+        id: thread.id,
+        serverId: thread.meta?.serverId ?? "local",
+        title: thread.title,
+        provider: thread.meta?.provider ?? thread.provider ?? "codex",
+        cwd: thread.meta?.paseoCwd ?? thread.cwd ?? null,
+        workspaceName: thread.workspace ?? null,
+        status: thread.state ?? thread.agentStatus ?? "idle",
+        archived: Boolean(thread.archived),
+        updatedAt: thread.lastActivityAt ?? null
+      };
+      for (const alias of thread.meta?.aliases ?? []) {
+        const colon = String(alias).indexOf(":");
+        if (colon > 0) map.set(String(alias).slice(colon + 1), entry);
+      }
+    }
+    return map;
+  }
+
+  _activeWorkItems() {
+    try {
+      const res = this.activeWork?.getActiveWork?.({ includeDone: true, includeSnoozed: true, limit: 200 });
+      return Array.isArray(res?.items) ? res.items : [];
+    } catch {
+      return [];
+    }
+  }
+
+  _isArchivedSearchRow(row, threads = null) {
+    if (!row) return false;
+    const underlying = threads?.get?.(row.key);
+    return Boolean(
+      row.archived === true
+      || row.state === "archived"
+      || underlying?.archived === true
+      || underlying?.state === "archived"
+    );
+  }
+
+  _mergeHybridAndLexicalResults({ indexRes, lexicalRes, threads = null, limit, includeArchived = true, includeScores = false, searchTier = "index", deepFallbackUsed = false, indexStats = null }) {
+    const byKey = new Map();
+    const lexicalScored = lexicalRes?.scoredResults ?? (lexicalRes?.results ?? []).map((r, i) => ({ ...r, score: Math.max(0.5, 5 - i * 0.2) }));
+    for (const row of indexRes?.results ?? []) {
+      if (!row?.key) continue;
+      if (!includeArchived && this._isArchivedSearchRow(row, threads)) continue;
+      byKey.set(row.key, { ...row, _rankScore: Number(row.score ?? 0) });
+    }
+    for (const row of lexicalScored) {
+      if (!row?.key) continue;
+      if (!includeArchived && this._isArchivedSearchRow(row, threads)) continue;
+      const existing = byKey.get(row.key);
+      const lexScore = Number(row.score ?? 0);
+      if (existing) {
+        const signals = [...new Set([...(existing.matchSignals ?? []), "bm25"])];
+        byKey.set(row.key, {
+          ...row,
+          ...existing,
+          snippet: existing.snippet || row.snippet,
+          openChat: existing.openChat ?? row.openChat ?? null,
+          prRef: existing.prRef ?? row.prRef ?? null,
+          prTitle: existing.prTitle ?? row.prTitle ?? null,
+          source: existing.source ?? row.source,
+          host: existing.host ?? row.host ?? null,
+          project: existing.project ?? row.project ?? null,
+          createdBySupervisor: Boolean(existing.createdBySupervisor || row.createdBySupervisor),
+          matchTier: searchTier,
+          matchSignals: signals,
+          _rankScore: Math.max(existing._rankScore, lexScore) + Math.min(2.0, Math.min(existing._rankScore, lexScore) * 0.35)
+        });
+      } else {
+        const { score: _s, matchedTerms: _m, ...clean } = row;
+        byKey.set(row.key, {
+          ...clean,
+          matchTier: searchTier,
+          matchSignals: ["bm25"],
+          _rankScore: lexScore
+        });
+      }
+    }
+    const ordered = [...byKey.values()].sort(
+      (a, b) =>
+        b._rankScore - a._rankScore
+        || String(b.lastActivityAt ?? "").localeCompare(String(a.lastActivityAt ?? ""))
+        || a.key.localeCompare(b.key)
+    );
+    const results = ordered.slice(0, limit).map(({ _rankScore, score, ...row }) => (includeScores ? { ...row, score: Number(_rankScore.toFixed(3)) } : row));
+    return {
+      query: lexicalRes?.query ?? indexRes?.query ?? "",
+      results,
+      ...(includeScores ? { scoredResults: ordered.slice(0, limit).map(({ _rankScore, ...row }) => ({ ...row, score: Number(_rankScore.toFixed(3)) })) } : {}),
+      total: ordered.length,
+      searchTier,
+      deepFallbackUsed,
+      elapsedMs: indexRes?.elapsedMs ?? null,
+      scannedAt: lexicalRes?.scannedAt ?? null,
+      coverage: {
+        ...(lexicalRes?.coverage ?? {}),
+        indexed: indexStats?.total ?? indexRes?.indexedCount ?? 0,
+        embedded: indexStats?.embedded ?? 0,
+        withTranscript: indexStats?.withTranscript ?? 0
+      },
+      scope: deepFallbackUsed
+        ? "Two-tier hybrid audit index + deep transcript & archive fallback (Paseo, Codex, Claude, Conductor, Antigravity)."
+        : "Fast hybrid audit index (FTS5 + semantic embeddings over audited session goals, outcomes & deliverables)."
+    };
+  }
+
+  _threadFromIndexRecord(rec) {
+    if (!rec?.key) return null;
+    const parsedPaseo = parsePaseoThreadKey(rec.key);
+    const colon = rec.key.indexOf(":");
+    const kind = parsedPaseo ? "paseo" : (rec.kind || (colon > 0 ? rec.key.slice(0, colon) : "unknown"));
+    const id = parsedPaseo ? parsedPaseo.agentId : (colon > 0 ? rec.key.slice(colon + 1) : rec.key);
+    const searchState = toSearchState(rec.status);
+    const primaryPrRef = rec.meta?.prRef ?? rec.prRefs?.[0] ?? null;
+    return {
+      key: rec.key,
+      kind,
+      id,
+      title: rec.title,
+      workspace: rec.workspace ?? null,
+      repo: rec.repo ?? null,
+      branch: rec.branch ?? null,
+      prRefs: rec.prRefs ?? [],
+      pr: primaryPrRef ? {
+        ref: primaryPrRef,
+        title: rec.prTitle ?? null,
+        ...(rec.meta?.prState ? { state: rec.meta.prState } : {})
+      } : null,
+      state: searchState,
+      agentStatus: searchState,
+      live: Boolean(rec.live),
+      archived: Boolean(rec.archived),
+      lastActivityAt: rec.lastActivityAt ?? null,
+      lastUserText: rec.jobToBeDone || "",
+      lastOwnerText: rec.jobToBeDone || "",
+      lastAgentText: rec.outcome || "",
+      lastAgentFull: rec.transcriptExcerpt || rec.description || "",
+      openChat: rec.openChat ?? null,
+      meta: {
+        ...(rec.meta ?? {}),
+        ...(parsedPaseo ? { serverId: rec.meta?.serverId ?? parsedPaseo.serverId } : {}),
+        provider: rec.provider ?? rec.meta?.provider ?? kind,
+        fromSessionIndex: true,
+        ...(rec.transcriptPath ? { file: rec.transcriptPath } : {})
+      }
+    };
+  }
+
+  async _hydrateIndexSearchResults(results = []) {
+    for (const row of results) {
+      if (!row?.key) continue;
+      if (this.lastThreads.has(row.key)) continue;
+      const existing = this.knownThreads.get(row.key);
+      if (existing && !existing.meta?.fromSessionIndex) continue;
+      const rec = await this.sessionIndex.getSession(row.key);
+      const thread = this._threadFromIndexRecord(rec);
+      if (thread) setBounded(this.knownThreads, thread.key, thread);
+    }
+  }
+
+  _collectIndexThreads(state) {
+    const threads = new Map();
+    for (const [key, row] of this.knownThreads) {
+      if (!row?.meta?.fromSessionIndex) threads.set(key, row);
+    }
+    for (const [key, row] of this.lastThreads) {
+      threads.set(key, row);
+    }
+    for (const row of state?.snapshot?.threads ?? []) {
+      if (!row?.key) continue;
+      const existing = threads.get(row.key);
+      if (!existing) {
+        threads.set(row.key, row);
+      } else {
+        // Merge classified snapshot state & fetched PR details onto the cached
+        // raw thread while preserving raw transcript fields (lastUserText, lastAgentFull, meta).
+        threads.set(row.key, {
+          ...existing,
+          state: row.state ?? existing.state,
+          archived: row.archived ?? existing.archived,
+          live: row.live ?? existing.live,
+          pr: row.pr ?? existing.pr,
+          prRefs: Array.isArray(row.prRefs) && row.prRefs.length ? row.prRefs : existing.prRefs,
+          branch: row.branch ?? existing.branch,
+          repo: row.repo ?? existing.repo,
+          workspace: row.workspace ?? existing.workspace,
+          title: row.title ?? existing.title,
+          lastActivityAt: row.lastActivityAt ?? existing.lastActivityAt
+        });
+      }
+    }
+    return threads;
+  }
+
+  _refreshSessionIndexBackground() {
+    if (this._indexingPromise || this.stops > 0 && !this.timer) return null;
+    this._indexingPromise = (async () => {
+      try {
+        const state = this.getState();
+        const threads = this._collectIndexThreads(state);
+        await this.sessionIndex.indexThreads(threads, {
+          cards: state?.cards ?? [],
+          activeWork: this._activeWorkItems(),
+          embedBudget: 30
+        });
+      } catch { /* background indexing never breaks supervisor */ }
+      finally { this._indexingPromise = null; }
+    })();
+    return this._indexingPromise;
+  }
+
+  async getSearchIndexStats() {
+    const state = this.getState();
+    const threads = this._collectIndexThreads(state);
+    await this.sessionIndex.indexThreads(threads, {
+      cards: state?.cards ?? [],
+      activeWork: this._activeWorkItems(),
+      embedBudget: 15
+    });
+    return this.sessionIndex.stats();
+  }
+
+  async reindexSearchIndex({ includeLocalTranscripts = true, force = false, homeDir = null } = {}) {
+    const tmpRoot = os.tmpdir();
+    const inTempTestDir = Boolean(this.dataDir && path.resolve(this.dataDir).startsWith(path.resolve(tmpRoot) + path.sep));
+    const state = this.getState();
+    const threads = this._collectIndexThreads(state);
+    const threadResult = await this.sessionIndex.indexThreads(threads, {
+      cards: state?.cards ?? [],
+      activeWork: this._activeWorkItems(),
+      embedBudget: 120
+    });
+    let transcriptResult = null;
+    if (includeLocalTranscripts && (!inTempTestDir || Boolean(homeDir))) {
+      transcriptResult = await this.sessionIndex.refreshLocalTranscripts({
+        homeDir: homeDir ?? os.homedir(),
+        paseoByNativeId: this._paseoByNativeIdMap(threads),
+        force,
+        embedBudget: 60
+      });
+    }
+    const stats = await this.sessionIndex.stats();
+    return { ok: true, threads: threadResult, transcripts: transcriptResult, stats };
+  }
+
   async searchThreads(options = {}) {
     const tmpRoot = os.tmpdir();
     const inTempTestDir = Boolean(this.dataDir && path.resolve(this.dataDir).startsWith(path.resolve(tmpRoot) + path.sep));
     const useDisk = options?.includeDisk === true || (options?.includeDisk !== false && (!inTempTestDir || Boolean(options?.homeDir)));
-    let threads = new Map([...this.knownThreads, ...this.lastThreads]);
+    const forceDeep = options?.deep === true;
+    const includeArchived = options?.includeArchived !== false;
+    const limit = Number.isInteger(options?.limit) ? Math.min(50, Math.max(1, options.limit)) : 20;
+    const state = this.getState();
+    let threads = this._collectIndexThreads(state);
+
+    // Incrementally sync live in-memory threads into the persistent audit index (skips unchanged rows in O(1)).
+    // Keep remote embedding backfill off the lexical search critical path so a slow/unavailable
+    // embedding endpoint never delays search responses; backfill runs asynchronously in the background.
+    const activeWork = this._activeWorkItems();
+    await this.sessionIndex.indexThreads(threads, {
+      cards: state?.cards ?? [],
+      activeWork,
+      embedBudget: 0
+    });
+    void this._refreshSessionIndexBackground();
+
+    // Tier 1: fast hybrid (FTS5 + semantic cosine) index search + in-memory BM25, zero disk/SSH I/O.
+    const tier1Index = await this.sessionIndex.searchHybrid(options?.query ?? "", { limit, includeArchived });
+    const tier1Lexical = searchFleet(state, { natural: true, ...options, limit, includeScores: true }, threads);
+    const eligibleTier1Lexical = includeArchived
+      ? (tier1Lexical?.scoredResults ?? [])
+      : (tier1Lexical?.scoredResults ?? []).filter((row) => !this._isArchivedSearchRow(row, threads));
+    const tier1TopLexScore = eligibleTier1Lexical[0]?.score ?? 0;
+    const tier1Confident = Boolean(tier1Index.confident || tier1TopLexScore >= 8);
+
+    if (!forceDeep && (!useDisk || tier1Confident)) {
+      const indexStats = await this.sessionIndex.stats();
+      const merged = this._mergeHybridAndLexicalResults({
+        indexRes: tier1Index,
+        lexicalRes: tier1Lexical,
+        threads,
+        limit,
+        includeArchived,
+        includeScores: options?.includeScores === true,
+        searchTier: "index",
+        deepFallbackUsed: false,
+        indexStats
+      });
+      await this._hydrateIndexSearchResults(merged.results);
+      return merged;
+    }
+
+    // Tier 2: deep transcript fallback (Paseo-inspired mtime-cached local transcript index + archive scan).
     if (useDisk && typeof options?.query === "string" && options.query.trim()) {
+      const homeDir = options.homeDir ?? os.homedir();
+      await this.sessionIndex.refreshLocalTranscripts({
+        homeDir,
+        paseoByNativeId: this._paseoByNativeIdMap(threads),
+        force: forceDeep,
+        embedBudget: 0
+      });
       const archives = await collectArchiveThreads({
         query: options.query,
-        homeDir: options.homeDir ?? os.homedir(),
+        homeDir,
         includeRemotePaseoHosts: options.includeRemotePaseoHosts ?? Boolean(this.config?.paseo?.enabled)
       });
-      for (const arch of archives.values()) {
-        this.recordDiscoveredThread(arch);
-      }
       threads = mergeThreadsWithArchives(threads, archives);
+      const mergedDiscovered = [];
+      for (const key of archives.keys()) {
+        const mergedThread = threads.get(key);
+        if (!mergedThread) continue;
+        // Preserve structured disk-derived audits written by refreshLocalTranscripts()
+        // instead of overwriting them with generic query-excerpt archive rows.
+        const existingIndexed = this.sessionIndex.getSessionSync(key);
+        const isLive = this.lastThreads.has(key) || (state?.snapshot?.threads ?? []).some((t) => t?.key === key);
+        if (!isLive && existingIndexed?.transcriptPath) continue;
+        this.recordDiscoveredThread(mergedThread);
+        mergedDiscovered.push(mergedThread);
+      }
+      if (mergedDiscovered.length > 0) {
+        await this.sessionIndex.indexThreads(mergedDiscovered, {
+          cards: state?.cards ?? [],
+          activeWork,
+          embedBudget: 0
+        });
+      }
+      void this._refreshSessionIndexBackground();
     }
-    return searchFleet(this.getState(), { natural: true, ...options }, threads);
+
+    const tier2Index = await this.sessionIndex.searchHybrid(options?.query ?? "", { limit, includeArchived });
+    const tier2Lexical = searchFleet(state, { natural: true, ...options, limit, includeScores: true }, threads);
+    const indexStats = await this.sessionIndex.stats();
+    const merged = this._mergeHybridAndLexicalResults({
+      indexRes: tier2Index,
+      lexicalRes: tier2Lexical,
+      threads,
+      limit,
+      includeArchived,
+      includeScores: options?.includeScores === true,
+      searchTier: "deep",
+      deepFallbackUsed: true,
+      indexStats
+    });
+    await this._hydrateIndexSearchResults(merged.results);
+    return merged;
   }
 
   async listWorkspaces(options = {}) {
@@ -5610,7 +5968,8 @@ export class FleetSupervisor {
       return { ok: false, status: "blocked", detail: archRes?.detail || "Could not archive coding chat in Paseo." };
     }
     const prev = this.knownThreads.get(threadKey) ?? this.lastThreads.get(threadKey) ?? null;
-    if (prev) this.recordDiscoveredThread({ ...prev, archived: true });
+    if (prev) this.recordDiscoveredThread({ ...prev, archived: true, state: "archived" });
+    try { this.sessionIndex.setArchived(threadKey, true); } catch { /* best-effort index persistence */ }
     for (const q of this.store.openQuestions()) {
       if (q.threadKey === threadKey) {
         this.store.resolveQuestion(q.id, "session archived by owner");
@@ -5636,7 +5995,8 @@ export class FleetSupervisor {
       return { ok: false, status: "blocked", detail: restoreRes?.detail || "Could not restore coding chat in Paseo." };
     }
     const prev = this.knownThreads.get(threadKey) ?? this.lastThreads.get(threadKey) ?? null;
-    if (prev) this.recordDiscoveredThread({ ...prev, archived: false });
+    if (prev) this.recordDiscoveredThread({ ...prev, archived: false, state: prev.state === "archived" ? "idle" : prev.state });
+    try { this.sessionIndex.setArchived(threadKey, false); } catch { /* best-effort index persistence */ }
     this.emitFleet("thread-unarchived");
     return { ok: true, status: "unarchived_session", threadKey, detail: restoreRes.detail || "Restored coding chat in Paseo." };
   }
@@ -6840,10 +7200,12 @@ export class FleetSupervisor {
   async threadConversation(threadKey) {
     const state = this.getState();
     const matchingQ = state.questions.find((q) => q.threadKey === threadKey || (q.threadKeys ?? []).includes(threadKey)) ?? null;
+    const persistedIndexRec = this.sessionIndex ? await this.sessionIndex.getSession(threadKey) : null;
     const thread = this.lastThreads.get(threadKey)
       ?? this.knownThreads.get(threadKey)
       ?? state.snapshot?.threads?.find((row) => row.key === threadKey)
       ?? this.knownRows.get(threadKey)
+      ?? this._threadFromIndexRecord(persistedIndexRec)
       ?? (matchingQ ? this.syntheticPaseoThread(threadKey, matchingQ) ?? {
         key: threadKey,
         kind: String(threadKey ?? "").split(":")[0] || "unknown",
@@ -6879,7 +7241,10 @@ export class FleetSupervisor {
 
   threadDetail(threadKey) {
     const state = this.getState();
-    const thread = this.lastThreads.get(threadKey) ?? this.knownThreads.get(threadKey) ?? null;
+    const thread = this.lastThreads.get(threadKey)
+      ?? this.knownThreads.get(threadKey)
+      ?? this._threadFromIndexRecord(this.sessionIndex?.getSessionSync?.(threadKey))
+      ?? null;
     const matchingQuestions = state.questions.filter((question) => question.threadKey === threadKey || (question.threadKeys ?? []).includes(threadKey));
     const snap = matchingQuestions[0]?.contextSnapshot ?? null;
     const row = (state.snapshot?.threads ?? []).find((entry) => entry?.key === threadKey)
@@ -6888,7 +7253,7 @@ export class FleetSupervisor {
         ...thread,
         state: thread.excluded || thread.agentStatus || "idle",
         health: thread.error ? "red" : (matchingQuestions.length ? "yellow" : "gray"),
-        openChat: openChatFor(thread)
+        openChat: (thread.meta?.fromSessionIndex && thread.openChat) ? thread.openChat : openChatFor(thread)
       } : null)
       ?? (matchingQuestions.length ? {
         key: threadKey,
@@ -7507,6 +7872,7 @@ export class FleetSupervisor {
       store.saveDiagnosis({ error: clampText(redactSecrets(error?.message), 200) });
     }
     try { this.runtime?.events?.emit?.("fleet", { at: snapshot.at, reason, counts: snapshot.counts }); } catch { /* listeners never break a tick */ }
+    void this._refreshSessionIndexBackground();
     // Due one-shot rechecks and periodic 15-minute inventory sweeps are
     // serialized through the single awaited Active Work pass so two scans never
     // overlap on the same goal or write stale marks out of order.
