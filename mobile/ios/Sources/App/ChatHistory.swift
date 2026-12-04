@@ -4,11 +4,13 @@ struct ChatToolStep: Equatable, Sendable {
     var name: String
     // nil: seen while the reply streamed; main has not said how it went.
     var ok: Bool?
+    // It asked the owner for approval instead of running: never "done".
+    var approval = false
 }
 
 extension ChatToolStep {
     static func from(_ tools: [ConversationTool]?) -> [ChatToolStep] {
-        (tools ?? []).map { ChatToolStep(name: $0.name, ok: $0.ok) }
+        (tools ?? []).map { ChatToolStep(name: $0.name, ok: $0.approval == true ? nil : $0.ok, approval: $0.approval == true) }
     }
 }
 
@@ -126,7 +128,7 @@ enum ChatHistoryCodec {
     }
 
     private static func savedTools(_ message: ChatMessage) -> [SavedChatTool]? {
-        message.tools.isEmpty ? nil : message.tools.map { SavedChatTool(name: $0.name, ok: $0.ok) }
+        message.tools.isEmpty ? nil : message.tools.map { SavedChatTool(name: $0.name, ok: $0.ok, approval: $0.approval ? true : nil) }
     }
 
     static func message(_ entry: SavedChatEntry) -> ChatMessage {
@@ -146,7 +148,7 @@ enum ChatHistoryCodec {
         message.autoRetry = entry.autoRetry ?? false
         message.newRequestOnRetry = entry.newRequestOnRetry ?? false
         message.receiptCheck = entry.receiptCheck ?? false
-        message.tools = (entry.tools ?? []).map { ChatToolStep(name: $0.name, ok: $0.ok) }
+        message.tools = (entry.tools ?? []).map { ChatToolStep(name: $0.name, ok: $0.ok, approval: $0.approval == true) }
         if entry.deliveryUnknown == true, entry.requestID != nil {
             message.deliveryUnknown = true
             message.isFailed = false

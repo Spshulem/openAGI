@@ -68,9 +68,12 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
 public struct ConversationTool: Codable, Sendable, Equatable {
     public let name: String
     public let ok: Bool
-    public init(name: String, ok: Bool) {
+    // Queued for the owner's approval instead of running (`ok` is then false).
+    public let approval: Bool?
+    public init(name: String, ok: Bool, approval: Bool? = nil) {
         self.name = name
         self.ok = ok
+        self.approval = approval
     }
 }
 

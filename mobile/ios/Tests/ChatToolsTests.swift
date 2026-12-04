@@ -24,6 +24,21 @@ final class ChatToolsTests: XCTestCase {
         XCTAssertEqual(ChatToolSummary.label(mixed), "Used fleet status and web search · 1 didn't work")
     }
 
+    func testACallHeldForApprovalIsNeverShownAsDone() {
+        let held = ChatToolStep(name: "send_message", ok: nil, approval: true)
+        XCTAssertEqual(ChatToolSummary.label([ChatToolStep(name: "fleet_status", ok: true), held]),
+                       "Used fleet status and send message · 1 asked for your OK", "not counted as failed either")
+        XCTAssertEqual(ChatToolSummary.stepIcon(held), "hand.raised")
+        XCTAssertEqual(ChatToolSummary.stepState(held), ", asked for your OK")
+        XCTAssertEqual(ChatToolSummary.stepState(ChatToolStep(name: "x", ok: true)), ", done")
+        // From history: approval wins over the record's ok.
+        let decoded = ChatToolStep.from([ConversationTool(name: "send_message", ok: false, approval: true)])
+        XCTAssertEqual(decoded, [held])
+        var reply = ChatMessage(role: .assistant, text: "Asked you first.")
+        reply.tools = [held]
+        XCTAssertEqual(ChatHistoryCodec.message(ChatHistoryCodec.saved(reply)).tools, [held], "kept across a relaunch")
+    }
+
     func testWhileStreamingTheStepRunningNowIsTheWorkingLines() {
         var reply = ChatMessage(role: .assistant, text: "", isStreaming: true)
         reply.tools = steps(["fleet_status", "web_search"], ok: nil)
@@ -36,8 +51,10 @@ final class ChatToolsTests: XCTestCase {
     }
 
     func testTableCellsShareTheScreenWithinReadableBounds() {
-        // Three columns on a 390pt phone: each may grow to about a third.
-        XCTAssertEqual(MarkdownTableLayout.cellMaxWidth(available: 362, columns: 3), 120, accuracy: 0.5)
+        // Three columns on a 390pt phone: each cell's text may grow to a
+        // third of the width less its padding, so the table fits.
+        XCTAssertEqual(MarkdownTableLayout.cellMaxWidth(available: 362, columns: 3), 100, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(3 * (MarkdownTableLayout.cellMaxWidth(available: 362, columns: 3) + MarkdownTableLayout.cellPadding) + 2, 362)
         // Two columns on a wide screen: capped, long text wraps.
         XCTAssertEqual(MarkdownTableLayout.cellMaxWidth(available: 1000, columns: 2), 300)
         // Eight columns on a phone: never unreadably narrow; the table scrolls.

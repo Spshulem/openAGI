@@ -118,6 +118,8 @@ test("an owner turn that hits a gated tool records the card on the reply", async
     id: action.id, code: "42", summary: "Click Allow", toolName: "fleet_click", expiresAt: action.expiresAt
   }]);
   assert.ok(action.expiresAt, "chat cards carry an expiry");
+  // The call only asked: its record says so, so no client shows it as done.
+  assert.deepEqual(reply.metadata.toolCalls.map((c) => [c.name, c.ok, c.approval]), [["fleet_click", true, true]]);
 
   // A turn with no held tool records nothing.
   const quiet = new AgentHost({ runtime, modelProvider: { isConfigured: () => true, generate: async () => ({ text: "hi", provider: "stub", model: "stub", toolCalls: [] }) } });

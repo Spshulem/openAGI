@@ -227,17 +227,24 @@ function projectMessage(m) {
     // reply to it by this, never by text.
     ...(typeof m.metadata?.requestId === "string" && /^[A-Za-z0-9_.:-]{1,200}$/.test(m.metadata.requestId) ? { requestId: m.metadata.requestId } : {}),
     ...(!user && m.metadata?.status === "failed" ? { status: "failed" } : {}),
-    ...(!user ? projectTools(m.metadata?.toolCalls) : {})
+    ...(!user ? projectTools(m.metadata?.toolCalls, m.metadata?.pendingApprovals) : {})
   };
 }
 
 // A reply's tool use, names and outcome only: never arguments or results.
+// `approval`: the call queued an approval for the owner instead of running
+// (records stored before the flag existed: named in the reply's
+// pendingApprovals), so it is never shown as done.
 const TOOL_NAME = /^[A-Za-z0-9_.:-]{1,80}$/;
 const MAX_TOOLS = 40;
-function projectTools(calls) {
+function projectTools(calls, pendingApprovals) {
   if (!Array.isArray(calls)) return {};
+  const held = new Set((Array.isArray(pendingApprovals) ? pendingApprovals : []).map(p => p?.toolName).filter(n => typeof n === "string"));
   const tools = calls.filter(c => typeof c?.name === "string" && TOOL_NAME.test(c.name))
-    .slice(0, MAX_TOOLS).map(c => ({ name: c.name, ok: c.ok === true }));
+    .slice(0, MAX_TOOLS).map(c => {
+      const approval = c.approval === true || (c.approval === undefined && c.ok === true && held.has(c.name));
+      return approval ? { name: c.name, ok: false, approval: true } : { name: c.name, ok: c.ok === true };
+    });
   return tools.length ? { tools } : {};
 }
 

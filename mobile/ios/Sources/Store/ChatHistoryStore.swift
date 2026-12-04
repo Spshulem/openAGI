@@ -60,9 +60,12 @@ public struct SavedChatEntry: Codable, Sendable, Equatable {
 public struct SavedChatTool: Codable, Sendable, Equatable {
     public var name: String
     public var ok: Bool?
-    public init(name: String, ok: Bool?) {
+    // It asked the owner for approval instead of running.
+    public var approval: Bool?
+    public init(name: String, ok: Bool?, approval: Bool? = nil) {
         self.name = name
         self.ok = ok
+        self.approval = approval
     }
 }
 

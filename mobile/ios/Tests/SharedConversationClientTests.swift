@@ -413,7 +413,7 @@ final class SharedConversationClientTests: XCTestCase {
         conversation.pauseRecovery()
     }
 
-    // Each tool a turn runs shows up as it runs, and stays under the reply;
+    // Each tool call a turn makes shows up as it runs, and stays with the reply;
     // main's stored record then says whether each worked.
     @MainActor
     func testToolsAppearAsTheyRunAndHistorySaysHowEachWent() async throws {
@@ -439,7 +439,7 @@ final class SharedConversationClientTests: XCTestCase {
                 return (ok, Data(#"{"thread":"agent","messages":[],"nextBefore":null,"inFlight":[]}"#.utf8))
             }
             let user = #"{"id":"m1","role":"user","text":"check the fleet","at":"2026-12-04T10:00:00.000Z","requestId":"\#(state.turn)"}"#
-            let reply = #"{"id":"m2","role":"assistant","text":"All green.","at":"2026-12-04T10:00:05.000Z","requestId":"\#(state.turn)","tools":[{"name":"fleet_status","ok":true},{"name":"web_search","ok":false}]}"#
+            let reply = #"{"id":"m2","role":"assistant","text":"All green.","at":"2026-12-04T10:00:05.000Z","requestId":"\#(state.turn)","tools":[{"name":"fleet_status","ok":true},{"name":"fleet_status","ok":true},{"name":"web_search","ok":false}]}"#
             return (ok, Data(#"{"thread":"agent","messages":[\#(user),\#(reply)],"nextBefore":null,"inFlight":[]}"#.utf8))
         }
         let conversation = ChatConversation(thread: .agent, client: makeClient(),
@@ -448,12 +448,13 @@ final class SharedConversationClientTests: XCTestCase {
         let live = try XCTUnwrap(conversation.messages.last)
         XCTAssertEqual(live.text, "All green.")
         // (A refresh after the reply may already have brought main's record.)
-        XCTAssertEqual(live.tools.map(\.name), ["fleet_status", "web_search"],
-                       "one step per tool run, in order, as the stream reported them")
+        XCTAssertEqual(live.tools.map(\.name), ["fleet_status", "fleet_status", "web_search"],
+                       "one step per call, in order, as the stream reported them (a repeat is another call)")
         await conversation.refresh()
         let stored = try XCTUnwrap(conversation.messages.last)
         XCTAssertEqual(stored.text, "All green.")
-        XCTAssertEqual(stored.tools, [ChatToolStep(name: "fleet_status", ok: true), ChatToolStep(name: "web_search", ok: false)])
+        XCTAssertEqual(stored.tools, [ChatToolStep(name: "fleet_status", ok: true), ChatToolStep(name: "fleet_status", ok: true),
+                                      ChatToolStep(name: "web_search", ok: false)])
         conversation.pauseRecovery()
     }
 

@@ -358,8 +358,19 @@ test("history names the tools a reply used, never their arguments or results", (
     { name: 42, ok: true }
   ] } });
   store.appendMessage("devices:agent:main", { role: "assistant", content: "Nothing to run.", metadata: { toolCalls: [] } });
+  // Held for the owner's approval: accepted, not run.
+  store.appendMessage("devices:agent:main", { role: "assistant", content: "Asked you first.", metadata: { toolCalls: [
+    { name: "send_message", arguments: {}, ok: true, approval: true },
+    { name: "fleet_status", arguments: {}, ok: true }
+  ] } });
+  // Stored before the flag: the reply's pendingApprovals names it.
+  store.appendMessage("devices:agent:main", { role: "assistant", content: "Asked earlier.", metadata: {
+    toolCalls: [{ name: "add_task", arguments: {}, ok: true }],
+    pendingApprovals: [{ id: "act_1", toolName: "add_task", summary: "Add a synthetic task" }] } });
   const page = sharedThreadHistory(store, "agent", { limit: 10 });
-  const [user, used, none] = page.messages;
+  const [user, used, none, held, older] = page.messages;
+  assert.deepEqual(held.tools, [{ name: "send_message", ok: false, approval: true }, { name: "fleet_status", ok: true }]);
+  assert.deepEqual(older.tools, [{ name: "add_task", ok: false, approval: true }]);
   assert.equal(user.tools, undefined, "only replies carry tools");
   assert.deepEqual(used.tools, [{ name: "fleet_status", ok: true }, { name: "web_search", ok: false }]);
   assert.equal(none.tools, undefined, "no tools, no field");

@@ -385,11 +385,16 @@ enum MarkdownMetrics {
 // can, but never narrower than a readable column (then the table scrolls
 // sideways) and never wider than 300pt (long text wraps).
 enum MarkdownTableLayout {
+    // Caps on a cell's text; each cell adds `cellPadding` around it.
     static let minColumn: CGFloat = 90
     static let maxColumn: CGFloat = 300
+    static let cellPadding: CGFloat = 20
     static func cellMaxWidth(available: CGFloat, columns: Int) -> CGFloat {
         guard available > 0, columns > 0 else { return maxColumn }
-        return min(maxColumn, max(minColumn, (available - 2) / CGFloat(columns)))
+        // The table's border (2) and every cell's padding come out first, so
+        // columns that all reach the cap still fit.
+        let perColumn = (available - 2) / CGFloat(columns) - cellPadding
+        return min(maxColumn, max(minColumn, perColumn))
     }
 }
 
@@ -424,7 +429,7 @@ private struct MarkdownTableView: View {
                 .foregroundStyle(Theme.ink)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, MarkdownTableLayout.cellPadding / 2)
         .padding(.vertical, header ? 7 : 6)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
