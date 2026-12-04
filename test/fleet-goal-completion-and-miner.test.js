@@ -2087,3 +2087,78 @@ test("PR #459 Round 15 regressions: owner stop blocks mined habits after neutral
   assert.equal(vCap3.verdict, "continue_goal");
   assert.match(vCap3.continuationMessage, /Operator documentation/i);
 });
+
+test("PR #459 Round 16 regressions: read-only holds authorized deployment, partial QA pass counts reject clean QA, and authoritative OPEN/CLOSED PR state overrides unrelated merge prose", () => {
+  // 1. Read-only follow-up after authorized deploy ("Deploy to staging and QA" -> "Read-only from now on...") holds deployment!
+  const deployPr = { ref: "acme/app#210", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const roDeployBase = {
+    key: "paseo:srv_local.ro_holds_deploy",
+    title: "Deploy to staging and QA",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy to staging and QA.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "PR #210 is merged into main. Deployment has not started."
+  };
+  const cDep1 = deriveGoalContract(roDeployBase, { pr: deployPr });
+  assert.equal(cDep1.deployAuthorized, true);
+  const roDeployTurn = {
+    ...roDeployBase,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "Read-only from now on. Do not edit or fix anything. Only report the current status."
+  };
+  const cDep2 = deriveGoalContract(roDeployTurn, { existingContract: cDep1, pr: deployPr });
+  assert.equal(cDep2.reportOnly, true);
+  assert.equal(cDep2.deployAuthorized, false, "read-only scope must revoke prior deploy authorization");
+  const vDep2 = evaluateGoalCompletion(cDep2, roDeployTurn, { pr: deployPr });
+  assert.equal(vDep2.verdict, "waiting", "read-only scope must hold deployment");
+  assert.equal(vDep2.scopeRestricted, true);
+
+  // 2. Partial QA pass count + failed scenarios ("QA passed 8/10 checks; two checkout scenarios failed.") must NOT confirm QA!
+  const partialQaThread = {
+    key: "paseo:srv_local.partial_qa_count",
+    title: "Deploy and QA checkout",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and QA checkout.",
+    lastAgentFull: "Deployed to staging. QA passed 8/10 checks; two checkout scenarios failed."
+  };
+  const cPartialQa = deriveGoalContract(partialQaThread);
+  assert.equal(cPartialQa.qaConfirmed, false, "8/10 checks with failed scenarios must not confirm QA");
+  const vPartialQa = evaluateGoalCompletion(cPartialQa, partialQaThread);
+  assert.notEqual(vPartialQa.verdict, "verified_done");
+  assert.equal(vPartialQa.verdict, "continue_goal");
+  assert.equal(vPartialQa.nextStage, "fix_qa_bugs");
+
+  const fullQaThread = {
+    ...partialQaThread,
+    lastAgentFull: "Deployed to staging. QA passed 10/10 checks; 0 checkout scenarios failed."
+  };
+  const cFullQa = deriveGoalContract(fullQaThread, { existingContract: cPartialQa });
+  assert.equal(cFullQa.qaConfirmed, true, "10/10 checks with 0 failed scenarios confirms clean QA");
+  assert.equal(evaluateGoalCompletion(cFullQa, fullQaThread).verdict, "verified_done");
+
+  // 3. Authoritative OPEN / CLOSED PR #123 overrides unrelated "PR #122 merged cleanly" prose!
+  const openPr123 = { ref: "acme/app#123", state: "OPEN", ci: { state: "PENDING" }, unresolvedThreads: 0 };
+  const closedPr123 = { ref: "acme/app#123", state: "CLOSED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const unrelatedMergeThread = {
+    key: "paseo:srv_local.unrelated_merge_prose",
+    title: "Merge and deploy follow-up PR #123",
+    prRefs: ["acme/app#123"],
+    agentStatus: "idle",
+    lastUserText: "Merge it and deploy to staging and QA.",
+    lastAgentFull: "PR #122 merged cleanly. Opened follow-up PR #123. Deployment has not started."
+  };
+  const cOpen123 = deriveGoalContract(unrelatedMergeThread, { pr: openPr123 });
+  const vOpen123 = evaluateGoalCompletion(cOpen123, unrelatedMergeThread, { pr: openPr123 });
+  assert.notEqual(vOpen123.nextStage, "deploy", "OPEN linked PR #123 must not trigger deploy from unrelated PR #122 merge prose");
+  assert.notEqual(vOpen123.verdict, "continue_goal");
+
+  const cClosed123 = deriveGoalContract(unrelatedMergeThread, { pr: closedPr123 });
+  const vClosed123 = evaluateGoalCompletion(cClosed123, unrelatedMergeThread, { pr: closedPr123 });
+  assert.notEqual(vClosed123.nextStage, "deploy", "CLOSED linked PR #123 must not trigger deploy from unrelated PR #122 merge prose");
+
+  // Even without authoritative pr object, unrelated PR #122 merge prose must not satisfy linked PR #123!
+  const cNoPrObj = deriveGoalContract(unrelatedMergeThread);
+  const vNoPrObj = evaluateGoalCompletion(cNoPrObj, unrelatedMergeThread);
+  assert.notEqual(vNoPrObj.nextStage, "deploy", "unrelated PR #122 merge prose must not treat linked follow-up PR #123 as merged");
+});

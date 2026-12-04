@@ -9548,13 +9548,17 @@ export class FleetSupervisor {
       if (uiKey && typedInto.has(uiKey)) continue;
       const item = items.find((entry) => entry.thread.key === decision.threadKey);
       const postMergeGoalContinue = decision.playbook === "goal-contract-continue"
-        && (
-          ["deploy", "qa", "fix_qa_bugs"].includes(decision.goalContractMeta?.nextStage)
-          || (
-            ["remaining_milestones", "train_and_eval", "verify_benchmarks", "prepare_assets_and_screenshots", "build_and_upload"].includes(decision.goalContractMeta?.nextStage)
-            && (!item?.pr || item.pr.state === "MERGED")
-          )
-        );
+        && (!item?.pr || item.pr.state === "MERGED")
+        && [
+          "deploy",
+          "qa",
+          "fix_qa_bugs",
+          "remaining_milestones",
+          "train_and_eval",
+          "verify_benchmarks",
+          "prepare_assets_and_screenshots",
+          "build_and_upload"
+        ].includes(decision.goalContractMeta?.nextStage);
       if (decision.action === "nudge" && !postMergeGoalContinue) {
         const settled = await this.prSettledBeforeSend(item?.thread ?? target, item?.pr ?? null, decision);
         if (settled) {

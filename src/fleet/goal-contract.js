@@ -30,7 +30,7 @@ const LOCAL_ONLY_OWNER_SCOPE_RE = /\b(?:locally\s+only|local\s+only|(?:do\s+not|
 const LOCAL_ONLY_DISALLOWED_MILESTONE_RE = /\b(?:push(?:\s+(?:branch|changes|commits?|to\s+(?:remote|origin|github)))?|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr|pull\s+request|\bpr\b|merge\b|deploy(?:ment|ing)?|release\b|rollout|publish(?:ing)?|testflight|app\s+store|play\s+store|store\s+(?:submission|review)|staging|prod(?:uction)?)\b/i;
 const LIFT_LOCAL_ONLY_RE = /\b(?:push\s+(?:it|the\s+branch|and\s+open)|open\s+(?:a\s+)?pr|create\s+(?:a\s+)?pr|go\s+ahead\s+and\s+push)\b/i;
 const REPORT_ONLY_OWNER_SCOPE_RE = /\b(?:report\s+(?:bugs?\s+|issues?\s+|findings?\s+)?only|read[- ]?only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:fix(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?|change\s+code|touch\s+code))\b/i;
-const LIFT_REPORT_ONLY_RE = /\b(?:go\s+ahead\s+and\s+(?:fix|edit|patch|implement)|fix\s+(?:the\s+)?(?:bugs?|regressions?|issues?|them|it)|you\s+(?:can|may)\s+(?:edit|fix|modify|patch))\b/i;
+const LIFT_REPORT_ONLY_RE = /\b(?:go\s+ahead\s+and\s+(?:fix|edit|patch|implement|deploy)|fix\s+(?:the\s+)?(?:bugs?|regressions?|issues?|them|it)|you\s+(?:can|may)\s+(?:edit|fix|modify|patch|deploy)|approved\s*[—:-]\s*deploy)\b/i;
 const OWNER_STOP_CONTINUATION_RE = /\b(?:(?:do\s+not|don['’]?t|never|stop)\s+(?:continue|keep\s+going|auto[- ]?continue|proceed(?:ing)?|working\s+on\s+this)|stop\s+(?:after\s+this|here)|only\s+do\s+this\s+step|one\s+step\s+at\s+a\s+time|hold\s+off|wait\s+for\s+me)\b/i;
 const LIFT_OWNER_STOP_RE = /\b(?:continue|keep\s+going|resume(?:\s+working)?|proceed|go\s+ahead|finish\s+(?:it|the\s+goal))\b/i;
 
@@ -65,36 +65,78 @@ const FULL_GOAL_DONE_RE = /\b(?:all\s+(?:in[- ]scope\s+)?(?:goals?|milestones?|b
 const OPEN_MILESTONE_SIGNAL_RE = /\b(?:remains?\s+(?:stopped|open|no[- ]?go|pending|blocked|unfinished|incomplete)|(?:has|have|did)\s+not\s+(?:yet\s+)?(?:started|begun|pass(?:ed)?|succeed(?:ed)?|complete(?:d)?|verified)|not\s+(?:yet\s+)?(?:started|begun|complete|completed|verified|done|trained|deployed|qa'?d|green|passing|passed)|no\s+real\s+training|0\/[1-9]\d*|still\s+(?:open|pending|failing|unfinished|failing\s+gates|needs?\s+(?:a\s+|to\s+)?(?:training|run|work|fix|verification|qa|deploy|benchmark|test))|failed\s+.*gates?)\b/i;
 const DONE_MILESTONE_SIGNAL_RE = /\b(?:loaded\s+and\s+serving|passed\s+(?:holdout\s+)?checks?|merged\s+and\s+installed|verified\s+with\s+\d+|completed\s+successfully|succeeded\b|all\s+\d+\s+tests?\s+pass(?:ed)?|done\b|green\b)\b/i;
 const PASS_FRACTION_RE = /\b(\d+)\s*\/\s*(\d+)\s+(?:(?:[a-z0-9_-]+\s+){0,3})?(?:pass(?:ed|ing)?|complete(?:d)?|done|green|verified|met|succeeded)\b/gi;
+const PASS_FRACTION_AFTER_VERB_RE = /\b(?:pass(?:ed|ing)?|complete(?:d)?|verified|met|succeeded)\s+(\d+)\s*\/\s*(\d+)(?:\s+[a-z0-9_-]+){0,3}\b/gi;
+const FAILED_SCENARIO_RE = /\b(?:scenarios?|checks?|flows?|tests?|cases?|suites?|steps?)\s+(?:failed|failing)\b/i;
+const ZERO_FAILED_SCENARIO_RE = /\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,2}(?:scenarios?|checks?|flows?|tests?|cases?|suites?|steps?)\s+(?:failed|failing)\b/i;
 const GENERIC_BLOCKED_RE = /\b(?:still\s+blocked|blocked\s+(?:on|by)\b|remains?\s+blocked)\b/i;
 
 function analyzePassFractions(text) {
   let hasPartial = false;
   let hasFull = false;
   const s = String(text ?? "");
-  PASS_FRACTION_RE.lastIndex = 0;
-  let m;
-  while ((m = PASS_FRACTION_RE.exec(s)) !== null) {
-    const num = Number(m[1]);
-    const den = Number(m[2]);
-    if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0) continue;
-    if (num < den) hasPartial = true;
-    else if (num >= den) hasFull = true;
+  for (const re of [PASS_FRACTION_RE, PASS_FRACTION_AFTER_VERB_RE]) {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      const num = Number(m[1]);
+      const den = Number(m[2]);
+      if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0) continue;
+      if (num < den) hasPartial = true;
+      else if (num >= den) hasFull = true;
+    }
   }
   return { hasPartial, hasFull };
 }
 
+function sentenceHasQaFailure(sentence) {
+  const s = String(sentence ?? "");
+  if (QA_BUGS_FOUND_RE.test(s)) return true;
+  if (analyzePassFractions(s).hasPartial) return true;
+  if (FAILED_SCENARIO_RE.test(s) && !ZERO_FAILED_SCENARIO_RE.test(s)) return true;
+  return false;
+}
+
 function hasUnresolvedQaBugsIn(text) {
   const s = String(text ?? "");
-  if (!QA_BUGS_FOUND_RE.test(s)) return false;
   const qaSentences = s.split(/\r?\n|(?<=[.!?])\s+/).map((line) => line.trim()).filter(Boolean);
   let lastQaBugIdx = -1;
   let lastQaCleanIdx = -1;
   for (let idx = 0; idx < qaSentences.length; idx += 1) {
-    if (QA_BUGS_FOUND_RE.test(qaSentences[idx])) lastQaBugIdx = idx;
-    if (QA_PASSED_RE.test(qaSentences[idx]) && !QA_BUGS_FOUND_RE.test(qaSentences[idx])) lastQaCleanIdx = idx;
+    const failed = sentenceHasQaFailure(qaSentences[idx]);
+    if (failed) lastQaBugIdx = idx;
+    if (!failed && hasAffirmativeSentenceMatch(qaSentences[idx], QA_PASSED_RE)) lastQaCleanIdx = idx;
   }
+  if (lastQaBugIdx < 0) return false;
   const zeroBugsConfirmed = /\b(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)\s+(?:found|remaining|left)\b/i.test(s);
   return !(lastQaCleanIdx > lastQaBugIdx && zeroBugsConfirmed);
+}
+
+function proseConfirmsTargetPrMerged(text, { contractPrRef = null, threadPrRefs = [] } = {}) {
+  const s = String(text ?? "");
+  if (!s || !hasAffirmativeSentenceMatch(s, PR_MERGED_TEXT_RE)) return false;
+  const refStr = String(contractPrRef || threadPrRefs?.[0] || "");
+  const targetNumMatch = /#(\d+)\b/.exec(refStr);
+  const targetNum = targetNumMatch ? targetNumMatch[1] : null;
+  // If the report explicitly mentions opening a new/follow-up PR, do not treat
+  // an earlier PR's merge prose as merging the follow-up PR unless that PR is
+  // itself affirmatively reported merged.
+  const openedFollowupMatch = /\b(?:opened|created)\s+(?:a\s+)?(?:follow[- ]?up\s+|new\s+)?pr\s*#?(\d+)\b/i.exec(s);
+  const requiredNum = targetNum || openedFollowupMatch?.[1] || null;
+  const sentences = s.split(/\r?\n|(?<=[.!?])\s+/).map((line) => line.trim()).filter(Boolean);
+  for (const sentence of sentences) {
+    if (!hasAffirmativeSentenceMatch(sentence, PR_MERGED_TEXT_RE)) continue;
+    const nums = [...sentence.matchAll(/\bpr\s*#?(\d+)\b|#(\d+)\b/gi)].map((m) => m[1] || m[2]).filter(Boolean);
+    if (requiredNum) {
+      if (nums.length === 0) {
+        if (!openedFollowupMatch) return true;
+        continue;
+      }
+      if (nums.includes(requiredNum)) return true;
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 function hasAffirmativeSentenceMatch(text, targetRe, negatedPrefixRe = GLOBAL_ROLLOUT_NEGATED_PREFIX_RE) {
@@ -330,6 +372,7 @@ export function deriveGoalContract(
         ? false
         : Boolean(existingContract?.ownerStoppedContinuation);
   const explicitDeployRevokeNow = localOnly
+    || reportOnly
     || (ownerTextIsFreshForGoal && NO_DEPLOY_APPROVED_RE.test(latestOwnerText))
     || NO_DEPLOY_APPROVED_RE.test(activeGoal?.goal ?? "")
     || NO_DEPLOY_APPROVED_RE.test(activeGoal?.doneCriteria ?? "");
@@ -577,6 +620,7 @@ export function evaluateGoalCompletion(
     (contract.stalePrHeadReportDigest && currentReportDigest === contract.stalePrHeadReportDigest)
     || (pr?.headOid && contract.qaVerifiedPrHead && pr.headOid !== contract.qaVerifiedPrHead && currentReportDigest === contract.lastReportDigest)
   );
+  const reportStaleForCurrentContext = reportPreDatesGoalEdit || reportStaleForPrHead;
 
   const openMilestones = (contract.milestones ?? []).filter((m) => m.status === "open");
   const blockedMilestones = (contract.milestones ?? []).filter((m) => m.status === "blocked_on_owner");
@@ -698,6 +742,15 @@ export function evaluateGoalCompletion(
     }
 
     if (readyToSubmit || (wantsPublicReview && testflightValid)) {
+      if (reportOnlyScope || localOnlyScope) {
+        return {
+          verdict: "waiting",
+          scopeRestricted: true,
+          currentStage: "submit_for_review",
+          openMilestones,
+          reason: "submission gate held under owner scope restriction"
+        };
+      }
       return {
         verdict: "awaiting_owner_gate",
         currentStage: "submit_for_review",
@@ -737,21 +790,26 @@ export function evaluateGoalCompletion(
 
   // 3. Workflow-stage verification for `ship_and_qa` pipelines (Fix -> CI -> Merge -> Deploy -> QA -> Fix QA Bugs -> Global Rollout).
   if (contract.workflowKind === "ship_and_qa") {
-    const prMerged = pr?.state === "MERGED" || (Boolean(effectiveText) && PR_MERGED_TEXT_RE.test(effectiveText));
+    const prMerged = pr?.state
+      ? pr.state === "MERGED"
+      : (Boolean(effectiveText) && proseConfirmsTargetPrMerged(effectiveText, {
+        contractPrRef: contract.prRef,
+        threadPrRefs: thread?.prRefs
+      }));
     const prOpenGreen = pr?.state === "OPEN"
       ? Boolean(classified?.readiness ? classified.readiness.ready : prReadiness(pr).ready)
       : false;
     const deployNotStarted = Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText);
-    const deployedNow = !reportStaleForPrHead && Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, DEPLOYED_EVIDENCE_RE) && !deployNotStarted;
-    const deployed = !reportStaleForPrHead && (Boolean(contract.deployedConfirmed) || deployedNow) && !deployNotStarted;
-    const qaNotStarted = !reportStaleForPrHead && Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText);
-    const hasUnresolvedQaBugs = !reportStaleForPrHead && Boolean(effectiveText) && hasUnresolvedQaBugsIn(effectiveText);
-    const qaPassedNow = !reportStaleForPrHead && Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, QA_PASSED_RE) && !qaNotStarted;
+    const deployedNow = !reportStaleForCurrentContext && Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, DEPLOYED_EVIDENCE_RE) && !deployNotStarted;
+    const deployed = !reportStaleForCurrentContext && (Boolean(contract.deployedConfirmed) || deployedNow) && !deployNotStarted;
+    const qaNotStarted = !reportStaleForCurrentContext && Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText);
+    const hasUnresolvedQaBugs = !reportStaleForCurrentContext && Boolean(effectiveText) && hasUnresolvedQaBugsIn(effectiveText);
+    const qaPassedNow = !reportStaleForCurrentContext && Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, QA_PASSED_RE) && !qaNotStarted && !hasUnresolvedQaBugs;
     const freshDeployUnverified = deployedNow && !qaPassedNow && (
       !contract.qaConfirmed
       || shortHash(JSON.stringify({ prHead: pr?.headOid ?? null, at: thread?.lastAgentAt ?? null, report: effectiveText.slice(0, 300) })) !== contract.qaVerifiedDeployMarker
     );
-    const qaVerified = !reportStaleForPrHead
+    const qaVerified = !reportStaleForCurrentContext
       && (qaPassedNow || (Boolean(contract.qaConfirmed) && !freshDeployUnverified))
       && !qaNotStarted
       && !hasUnresolvedQaBugs;
@@ -796,6 +854,15 @@ export function evaluateGoalCompletion(
     //     Only mark full goal verified_done (or ask for global rollout) when no remaining open milestones are left.
     if (qaVerified && deployed && !hasUnresolvedQaBugs && openMilestones.length === 0) {
       if (contract.featureFlagRollout) {
+        if (reportOnlyScope || localOnlyScope) {
+          return {
+            verdict: "waiting",
+            scopeRestricted: true,
+            currentStage: "owner_global_rollout",
+            openMilestones: [],
+            reason: "global rollout gate held under owner scope restriction"
+          };
+        }
         return {
           verdict: "awaiting_owner_gate",
           currentStage: "owner_global_rollout",
@@ -816,18 +883,37 @@ export function evaluateGoalCompletion(
 
     // 2c. Deployed, but QA not yet confirmed -> drive QA!
     if (deployed && !qaVerified && !localOnlyScope) {
+      if (reportOnlyScope) {
+        return {
+          verdict: "waiting",
+          scopeRestricted: true,
+          currentStage: "deploy",
+          openMilestones,
+          reason: "QA continuation held under owner's read-only / report-only scope"
+        };
+      }
       return makeContinuationOrEscalate(contract, {
         currentStage: "deploy",
         nextStage: "qa",
         openMilestones: permittedOpenMilestones,
         maxContinuations,
         localOnlyScope,
+        reportOnlyScope,
         reason: "deployment finished but end-to-end QA has not been verified yet"
       });
     }
 
     // 2d. Merged PR, not yet deployed -> drive deploy (if authorized) or ask owner at deploy gate!
     if (prMerged && !deployed && !localOnlyScope) {
+      if (reportOnlyScope) {
+        return {
+          verdict: "waiting",
+          scopeRestricted: true,
+          currentStage: "deploy",
+          openMilestones,
+          reason: "deployment held under owner's read-only / report-only scope"
+        };
+      }
       if (contract.deployAuthorized) {
         return makeContinuationOrEscalate(contract, {
           currentStage: "owner_merge",
@@ -835,6 +921,7 @@ export function evaluateGoalCompletion(
           openMilestones: permittedOpenMilestones,
           maxContinuations,
           localOnlyScope,
+          reportOnlyScope,
           reason: "PR merged; authorized deployment and QA steps remain"
         });
       }
@@ -851,6 +938,15 @@ export function evaluateGoalCompletion(
 
     // 2e. PR open and green -> owner merge gate!
     if (prOpenGreen && !localOnlyScope) {
+      if (reportOnlyScope) {
+        return {
+          verdict: "waiting",
+          scopeRestricted: true,
+          currentStage: "owner_merge",
+          openMilestones,
+          reason: "PR merge gate held under owner's read-only / report-only scope"
+        };
+      }
       return {
         verdict: "awaiting_owner_gate",
         currentStage: "owner_merge",
@@ -968,7 +1064,16 @@ export function evaluateGoalCompletion(
   };
 }
 
-function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMilestones, maxContinuations, reason, localOnlyScope = false }) {
+function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMilestones, maxContinuations, reason, localOnlyScope = false, reportOnlyScope = false }) {
+  if (reportOnlyScope) {
+    return {
+      verdict: "waiting",
+      scopeRestricted: true,
+      currentStage,
+      openMilestones,
+      reason: `${nextStage} held under owner's read-only / report-only scope`
+    };
+  }
   // Evaluate Hard Red Line against the proposed stage/action (NOT the overall goal
   // title, which may legitimately name a later owner-gated step like "Deploy to prod
   // and QA" or "Merge PR and verify" while the proposed step itself is safe QA/testing).
