@@ -360,7 +360,7 @@ final class VoiceSession: ObservableObject {
     ignoreReply = false; awaitingBarge = false; waitingForReplyAudio = false; handsFreeAwaitingSpeech = false
     phase = .recording
     do {
-      try audio.startCapture { [weak self] in
+      try audio.startCapture(echoCancelled: true) { [weak self] in
         Task { @MainActor in
           guard let self, mine == self.generation, self.handsFree, self.active else { return }
           self.captureHandsFreePCM()
@@ -374,7 +374,13 @@ final class VoiceSession: ObservableObject {
   }
 
   private func captureHandsFreePCM() {
-    for pcm in audio.drainCapturedPCM(stopping: false) {
+    let chunks = audio.drainCapturedPCM(stopping: false)
+    // If hardware/OS echo cancellation could not be enabled, avoid uploading
+    // microphone audio while reply audio is playing through speakers.
+    if !audio.echoCancellationEnabled && (replyStarted || phase == .replying) {
+      return
+    }
+    for pcm in chunks {
       enqueue(.data(pcm))
     }
   }
@@ -419,7 +425,7 @@ final class VoiceSession: ObservableObject {
             guard handsFree else { continue }
             silenceTimer?.cancel()
             handsFreeAwaitingSpeech = false
-            if replyStarted || phase == .replying {
+            if replyStarted || phase == .replying || phase == .waiting {
               let played = audio.interrupt()
               replyStarted = false
               replyFinished = false

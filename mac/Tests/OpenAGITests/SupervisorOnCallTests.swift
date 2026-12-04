@@ -517,6 +517,39 @@ final class SupervisorOnCallTests: XCTestCase {
     try await waitUntil { call.status == "Wake Word" && hfSocket.closed && detector.isRunning }
   }
 
+  func testRound3RegressionsEchoCancelledHandsFreeFallbackGateAndWaitingTurnBarge() async throws {
+    let fixture = OnCallFixture(handsFreeSilenceTimeout: .seconds(5))
+    let call = fixture.call
+    defer { call.end() }
+
+    call.start()
+    call.toggleHandsFree()
+    try await waitUntil { fixture.sockets.count == 1 && fixture.sockets[0].types == ["start"] }
+    let socket = try XCTUnwrap(fixture.sockets.first)
+    socket.push(.string(#"{"type":"ready"}"#))
+    try await waitUntil { call.status == "Hands-Free" }
+    XCTAssertTrue(fixture.audio.lastRequestedEchoCancellation, "Hands-free capture must request duplex echo cancellation")
+
+    // 1. Speaking while a previous turn is still .waiting (before playback starts) must send barge.
+    socket.push(.string(#"{"type":"transcript","text":"Run a slow tool"}"#))
+    try await waitUntil { call.status == "Thinking" }
+    socket.push(.string(#"{"type":"speech_started"}"#))
+    try await waitUntil { socket.types.contains("barge") }
+    socket.push(.string(#"{"type":"barged"}"#))
+    try await waitUntil { call.status == "Hands-Free" }
+
+    // 2. When AEC is unavailable (fallback), mic PCM captured during reply playback must be dropped instead of uploaded.
+    fixture.audio.echoCancellationEnabled = false
+    socket.push(.data(Data(repeating: 4, count: 2400)))
+    try await waitUntil { call.status == "Speaking" }
+    let pcmBefore = socket.types.filter { $0 == "pcm" }.count
+    fixture.audio.pendingPCM = [Data(repeating: 9, count: 480)]
+    fixture.audio.onPCM?()
+    try await Task.sleep(for: .milliseconds(25))
+    XCTAssertEqual(socket.types.filter { $0 == "pcm" }.count, pcmBefore, "Un-cancelled playback must not upload mic echo")
+    XCTAssertTrue(fixture.audio.pendingPCM.isEmpty)
+  }
+
   private func question(_ id: String, needsYou: Bool = true) throws -> FleetQuestion {
     try JSONDecoder().decode(FleetQuestion.self,
       from: JSONSerialization.data(withJSONObject: [

@@ -98,6 +98,13 @@ enum CallAudioActivity {
       return false
     }
 
+    // kAudioDevicePropertyDeviceIsRunningSomewhere reports whole-device activity
+    // (output OR input). Never treat a duplex device (e.g. USB interface or AirPods)
+    // as confirmed microphone capture when per-process input inspection is unavailable.
+    if deviceHasOutputChannels(deviceID) {
+      return false
+    }
+
     var runningAddress = AudioObjectPropertyAddress(
       mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
       mScope: kAudioObjectPropertyScopeGlobal,
@@ -109,5 +116,28 @@ enum CallAudioActivity {
       return false
     }
     return running != 0
+  }
+
+  private static func deviceHasOutputChannels(_ deviceID: AudioDeviceID) -> Bool {
+    var address = AudioObjectPropertyAddress(
+      mSelector: kAudioDevicePropertyStreamConfiguration,
+      mScope: kAudioObjectPropertyScopeOutput,
+      mElement: kAudioObjectPropertyElementMain
+    )
+    var dataSize: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &dataSize) == noErr,
+          dataSize >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+      return false
+    }
+    let raw = UnsafeMutableRawPointer.allocate(
+      byteCount: Int(dataSize),
+      alignment: MemoryLayout<AudioBufferList>.alignment
+    )
+    defer { raw.deallocate() }
+    guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &dataSize, raw) == noErr else {
+      return true
+    }
+    let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+    return list.contains { $0.mNumberChannels > 0 }
   }
 }
