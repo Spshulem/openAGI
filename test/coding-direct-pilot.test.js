@@ -3100,3 +3100,70 @@ test("PR #429 round-20 regression: one direct reply suppresses at most one nativ
     ["Done.", "Done."]
   );
 });
+
+test("PR #429 round-21 regression: native-keyed direct Claude replies do not inflate text reconciliation allowance for later identical messages", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-direct-r21-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "NativeKeyDirect21", rootPath: tmp, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const sid = "claude-direct-r21";
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Native-Keyed Direct Claude",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", externalRef: `direct:claude:${sid}`, mode: "direct_owned", nativeSessionId: sid },
+    provenance: [{ sourceKind: "claude", hostNodeId: "local", externalId: sid, role: "primary_writer" }]
+  });
+
+  // 1. Direct Claude turn stored with its native key `claude:<sid>:<uuid-1>`
+  const d1 = await store.appendEvent(chat.chatId, {
+    type: "message",
+    role: "assistant",
+    text: "Done.",
+    sourceChannel: "direct:claude",
+    sourceEventKey: `claude:${sid}:uuid-1`,
+    ts: "2026-12-03T12:00:00.000Z"
+  });
+  assert.equal(d1.appended, true);
+
+  // 2. Native import replays exact-key counterpart `claude:<sid>:uuid-1` -> deduped by exact key
+  const n1 = await store.appendEvent(chat.chatId, {
+    type: "message",
+    role: "assistant",
+    text: "Done.",
+    sourceEventKey: `claude:${sid}:uuid-1`,
+    ts: "2026-12-03T12:00:01.000Z"
+  });
+  assert.equal(n1.appended, false);
+
+  // 3. Distinct native `Done.` the next day (and also another one in same 5s bucket) must append!
+  const n2 = await store.appendEvent(chat.chatId, {
+    type: "message",
+    role: "assistant",
+    text: "Done.",
+    sourceEventKey: `claude:${sid}:uuid-2`,
+    ts: "2026-12-04T12:00:00.000Z"
+  });
+  assert.equal(n2.appended, true, "distinct native Claude 'Done.' the following day must NOT be consumed by native-keyed direct reply");
+
+  const n3 = await store.appendEvent(chat.chatId, {
+    type: "message",
+    role: "assistant",
+    text: "Done.",
+    sourceEventKey: `claude:${sid}:uuid-3`,
+    ts: "2026-12-03T12:00:02.000Z"
+  });
+  assert.equal(n3.appended, true, "distinct native Claude 'Done.' with different UUID in same 5s bucket must also append");
+  assert.deepEqual(
+    store.readAllEvents(chat.chatId).filter((e) => e.role === "assistant").map((e) => e.text),
+    ["Done.", "Done.", "Done."]
+  );
+});

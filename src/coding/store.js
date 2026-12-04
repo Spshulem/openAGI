@@ -1084,11 +1084,17 @@ export class CodingStore {
           }
           if (ev.type === "message" && typeof ev.sourceChannel === "string" && ev.sourceChannel.startsWith("direct:")) {
             const provider = ev.sourceChannel.slice("direct:".length);
-            const normText = String(ev.text ?? "").replace(/\s+/g, " ").trim();
-            const toolSig = Array.isArray(ev.toolCalls) && ev.toolCalls.length > 0 ? JSON.stringify(ev.toolCalls) : "";
-            const th = crypto.createHash("sha256").update(`${normText}\0${toolSig}`).digest("hex").slice(0, 24);
-            const dk = `${provider}:${ev.role ?? "assistant"}:${th}`;
-            directMessageCounts.set(dk, (directMessageCounts.get(dk) ?? 0) + 1);
+            // Direct records already stored under their native provider key
+            // (e.g. `claude:<sessionId>:<uuid>`) deduplicate via the exact-key
+            // fast path and must not inflate text-based reconciliation counts.
+            const hasNativeProviderKey = typeof ev.sourceEventKey === "string" && ev.sourceEventKey.startsWith(`${provider}:`);
+            if (!hasNativeProviderKey) {
+              const normText = String(ev.text ?? "").replace(/\s+/g, " ").trim();
+              const toolSig = Array.isArray(ev.toolCalls) && ev.toolCalls.length > 0 ? JSON.stringify(ev.toolCalls) : "";
+              const th = crypto.createHash("sha256").update(`${normText}\0${toolSig}`).digest("hex").slice(0, 24);
+              const dk = `${provider}:${ev.role ?? "assistant"}:${th}`;
+              directMessageCounts.set(dk, (directMessageCounts.get(dk) ?? 0) + 1);
+            }
           }
         } catch { /* skip malformed */ }
       }
@@ -1140,11 +1146,14 @@ export class CodingStore {
     }
     if (record.type === "message" && typeof record.sourceChannel === "string" && record.sourceChannel.startsWith("direct:")) {
       const provider = record.sourceChannel.slice("direct:".length);
-      const normText = String(record.text ?? "").replace(/\s+/g, " ").trim();
-      const toolSig = Array.isArray(record.toolCalls) && record.toolCalls.length > 0 ? JSON.stringify(record.toolCalls) : "";
-      const th = crypto.createHash("sha256").update(`${normText}\0${toolSig}`).digest("hex").slice(0, 24);
-      const dk = `${provider}:${record.role ?? "assistant"}:${th}`;
-      cached.directMessageCounts.set(dk, (cached.directMessageCounts.get(dk) ?? 0) + 1);
+      const hasNativeProviderKey = typeof record.sourceEventKey === "string" && record.sourceEventKey.startsWith(`${provider}:`);
+      if (!hasNativeProviderKey) {
+        const normText = String(record.text ?? "").replace(/\s+/g, " ").trim();
+        const toolSig = Array.isArray(record.toolCalls) && record.toolCalls.length > 0 ? JSON.stringify(record.toolCalls) : "";
+        const th = crypto.createHash("sha256").update(`${normText}\0${toolSig}`).digest("hex").slice(0, 24);
+        const dk = `${provider}:${record.role ?? "assistant"}:${th}`;
+        cached.directMessageCounts.set(dk, (cached.directMessageCounts.get(dk) ?? 0) + 1);
+      }
     }
   }
 
