@@ -1480,12 +1480,17 @@ export class CodingStore {
         // Check current and adjacent 5-second buckets with one-to-one cross-source
         // matching so cross-source imports straddling a 5s boundary deduplicate
         // without consuming multiple distinct messages from another source.
-        // Exclude `direct:<provider>` (and `openagi` when confirmed in directAllowances)
-        // for native `<provider>` imports because those pairs are reconciled exclusively
-        // by `matchedDirectKeys` above.
+        // Exclude `direct:<provider>` <-> `<provider>[:*]` pairs (and `openagi`
+        // when confirmed in directAllowances) because those pairs are reconciled
+        // exclusively by the symmetric `matchedDirectKeys` paths above.
         const excludedDirectSource = isNativeReconcilable ? `direct:${incomingProvider}` : null;
+        const excludedNativeProvider = (typeof cleanEvent.sourceChannel === "string" && cleanEvent.sourceChannel.startsWith("direct:"))
+          ? cleanEvent.sourceChannel.slice("direct:".length)
+          : null;
         const excludeOpenagiDirectAllowance = Boolean(dk && (directAllowances.get(dk)?.size ?? 0) > 0);
-        const isExcludedDirectBucket = (src) => src === excludedDirectSource || (excludeOpenagiDirectAllowance && src === "openagi");
+        const isExcludedDirectBucket = (src) => src === excludedDirectSource
+          || (excludeOpenagiDirectAllowance && src === "openagi")
+          || (Boolean(excludedNativeProvider) && (src === excludedNativeProvider || src.startsWith(`${excludedNativeProvider}:`)));
         const candidateFps = [
           contentFingerprint,
           `${role}:${bucketSec - 1}:${textHash}`,

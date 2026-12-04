@@ -4287,3 +4287,69 @@ test("PR #429 round-28 regression: in-flight imported native assistant items rec
     2
   );
 });
+
+test("PR #429 round-29 regression: one pre-imported native assistant item reconciles at most one direct reply even within the same 5-second bucket", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-direct-r29-"));
+  const workDir = path.join(tmp, "repo");
+  fs.mkdirSync(workDir, { recursive: true });
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "ReverseBucket29", rootPath: workDir, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: workDir });
+  const sid = "019b0000-0000-7000-8000-000000000932";
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Reverse Same-Bucket Direct Dedup",
+    provider: "codex",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", externalRef: `direct:codex:${sid}`, mode: "direct_owned", nativeSessionId: sid },
+    provenance: [{ sourceKind: "codex", hostNodeId: "local", externalId: sid, role: "primary_writer" }]
+  });
+
+  const baseMs = Date.now();
+  const turnStartIso = new Date(baseMs).toISOString();
+  // 1. One native "Done." imported in-flight before direct completion
+  const nativeRes = await store.appendEvent(chat.chatId, {
+    type: "message",
+    role: "assistant",
+    text: "Done.",
+    sourceChannel: "codex:response_item",
+    sourceEventKey: `codex:${sid}:r29_native_1`,
+    ts: new Date(baseMs + 500).toISOString()
+  });
+  assert.equal(nativeRes.appended, true);
+
+  // 2. Two distinct direct "Done." items 1 second apart within the SAME 5-second bucket:
+  //    1st matches the 1 pre-imported native record; 2nd MUST append (2 total)!
+  const dir1 = await store.appendEvent(chat.chatId, {
+    type: "message",
+    role: "assistant",
+    text: "Done.",
+    sourceChannel: "direct:codex",
+    sourceEventKey: `openagi:${chat.chatId}:req_r29:assistant:0`,
+    ts: new Date(baseMs + 1000).toISOString()
+  }, { dedupe: true, turnStartedAt: turnStartIso });
+  assert.equal(dir1.appended, false, "first direct item should reconcile against pre-imported native record");
+
+  const dir2 = await store.appendEvent(chat.chatId, {
+    type: "message",
+    role: "assistant",
+    text: "Done.",
+    sourceChannel: "direct:codex",
+    sourceEventKey: `openagi:${chat.chatId}:req_r29:assistant:1`,
+    ts: new Date(baseMs + 2000).toISOString()
+  }, { dedupe: true, turnStartedAt: turnStartIso });
+  assert.equal(dir2.appended, true, "second distinct direct item 1s later must NOT be double-suppressed by reverse fingerprint fallback");
+
+  assert.deepEqual(
+    store.readAllEvents(chat.chatId).filter((e) => e.role === "assistant").map((e) => e.text),
+    ["Done.", "Done."]
+  );
+});
