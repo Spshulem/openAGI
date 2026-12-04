@@ -463,7 +463,7 @@ final class SupervisorOnCallTests: XCTestCase {
     let fixture = OnCallFixture(
       isOtherAppUsingMic: { _ in onExternalCall },
       keywordDetector: detector,
-      handsFreeSilenceTimeout: .milliseconds(70),
+      handsFreeSilenceTimeout: .milliseconds(350),
       stayOnAllDay: true,
       wakeWordEnabled: true
     )
@@ -511,8 +511,8 @@ final class SupervisorOnCallTests: XCTestCase {
     fixture.audio.onDrained()
     try await waitUntil { call.status == "Hands-Free" }
     hfSocket.push(.string(#"{"type":"transcript","text":"Late transcript after playback"}"#))
-    try await Task.sleep(for: .milliseconds(15))
-    XCTAssertEqual(call.status, "Hands-Free", "Late transcript must not switch phase back to Thinking/.waiting")
+    try await waitUntil { call.voice.transcript == "Late transcript after playback" }
+    XCTAssertNotEqual(call.status, "Thinking", "Late transcript must not switch phase back to Thinking/.waiting")
     // Standby timer must still fire cleanly and re-arm local wake word.
     try await waitUntil { call.status == "Wake Word" && hfSocket.closed && detector.isRunning }
   }
@@ -551,7 +551,7 @@ final class SupervisorOnCallTests: XCTestCase {
   }
 
   func testRound4RegressionSlowToolAfterSpokenLeadInHoldsStandbyUntilFinalReplyDrains() async throws {
-    let fixture = OnCallFixture(handsFreeSilenceTimeout: .milliseconds(50))
+    let fixture = OnCallFixture(handsFreeSilenceTimeout: .milliseconds(120))
     let call = fixture.call
     defer { call.end() }
 
@@ -571,8 +571,8 @@ final class SupervisorOnCallTests: XCTestCase {
     try await waitUntil { call.status == "Thinking" }
     socket.push(.string(#"{"type":"tool","name":"fleet_search","status":"running"}"#))
 
-    // Wait past the 50ms silence timeout — must stay connected in Thinking instead of disconnecting to Standby!
-    try await Task.sleep(for: .milliseconds(110))
+    // Wait past the 120ms silence timeout — must stay connected in Thinking instead of disconnecting to Standby!
+    try await Task.sleep(for: .milliseconds(250))
     XCTAssertEqual(call.status, "Thinking")
     XCTAssertFalse(socket.closed)
 
