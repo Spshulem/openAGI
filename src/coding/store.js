@@ -1,0 +1,1552 @@
+// Canonical OpenAGI coding workspace store.
+// Owns stable projectId / workspaceId / chatId (UUIDv7) identities, append-only
+// canonical events.jsonl transcripts, provenance mappings, import watermarks,
+// and a rebuildable SQLite FTS5 search index (with JSONL fallback).
+// All state defaults through resolveDataDir() with owner-only permissions.
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { resolveDataDir } from "../data-dir.js";
+import { appendJsonLine, chmodOwnerOnly, ensureDir, readJsonFile, safeFilename, writeJsonAtomic } from "../file-utils.js";
+import { nowIso } from "../utils.js";
+import { redactCodingEvent, redactCodingText, stripSecretFields } from "./redact.js";
+
+export const EXECUTION_STATES = Object.freeze(["history_only", "linked_live", "verified_resumable", "direct_owned"]);
+export const SOURCE_KINDS = Object.freeze(["paseo", "codex", "claude", "antigravity", "conductor", "direct"]);
+
+const SNIPPET_CAP = 200;
+const CHAT_ID_RE = /^chat_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+let lastV7Ms = 0;
+let lastV7Seq = 0;
+
+export function generateUuidV7(nowMs = Date.now()) {
+  let ts = Math.max(0, Math.floor(nowMs));
+  if (ts <= lastV7Ms) {
+    lastV7Seq += 1;
+    if (lastV7Seq > 0x0fff) {
+      ts = lastV7Ms + 1;
+      lastV7Seq = 0;
+    } else {
+      ts = lastV7Ms;
+    }
+  } else {
+    lastV7Ms = ts;
+    lastV7Seq = 0;
+  }
+
+  const bytes = crypto.randomBytes(16);
+  // 48-bit big-endian unix epoch ms
+  bytes[0] = (ts / 0x10000000000) & 0xff;
+  bytes[1] = (ts / 0x100000000) & 0xff;
+  bytes[2] = (ts >>> 24) & 0xff;
+  bytes[3] = (ts >>> 16) & 0xff;
+  bytes[4] = (ts >>> 8) & 0xff;
+  bytes[5] = ts & 0xff;
+  // version 7 + 12-bit monotonic seq
+  bytes[6] = 0x70 | ((lastV7Seq >>> 8) & 0x0f);
+  bytes[7] = lastV7Seq & 0xff;
+  // RFC 9562 variant 10xx
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export function createCanonicalId(prefix, nowMs = Date.now()) {
+  return `${prefix}_${generateUuidV7(nowMs)}`;
+}
+
+export function isValidChatId(value) {
+  return typeof value === "string" && CHAT_ID_RE.test(value);
+}
+
+export function provenanceKey(sourceKind, hostNodeId, externalId) {
+  return `${String(sourceKind ?? "").trim().toLowerCase()}|${String(hostNodeId ?? "local").trim()}|${String(externalId ?? "").trim()}`;
+}
+
+export function normalizeProjectSlug(raw) {
+  const clean = String(raw ?? "").trim().replace(/^#/, "");
+  if (!clean) return "general";
+  return clean.toLowerCase().replace(/[^a-z0-9/_-]+/g, "-").replace(/^-+|-+$/g, "") || "general";
+}
+
+function capSnippet(text) {
+  const s = String(text ?? "");
+  return s.length > SNIPPET_CAP ? `${s.slice(0, SNIPPET_CAP - 1)}…` : s;
+}
+
+function chmodDirOwnerOnly(dirPath) {
+  ensureDir(dirPath);
+  try {
+    fs.chmodSync(dirPath, 0o700);
+  } catch { /* ignore on non-POSIX */ }
+}
+
+let sqlite3Module = null;
+async function loadSqlite() {
+  if (sqlite3Module !== null) return sqlite3Module;
+  try {
+    sqlite3Module = await import("node:sqlite");
+    return sqlite3Module;
+  } catch {
+    sqlite3Module = false;
+    return false;
+  }
+}
+
+export class CodingStore {
+  constructor(options = {}) {
+    this.dir = options.dir ?? path.join(options.dataDir ?? resolveDataDir(), "coding");
+    this.chatsDir = path.join(this.dir, "chats");
+    this.indexesDir = path.join(this.dir, "indexes");
+    this.importsDir = path.join(this.dir, "imports");
+    this.leasesDir = path.join(this.dir, "leases");
+
+    chmodDirOwnerOnly(this.dir);
+    chmodDirOwnerOnly(this.chatsDir);
+    chmodDirOwnerOnly(this.indexesDir);
+    chmodDirOwnerOnly(this.importsDir);
+    chmodDirOwnerOnly(this.leasesDir);
+
+    this.projectsPath = path.join(this.dir, "projects.json");
+    this.workspacesPath = path.join(this.dir, "workspaces.json");
+    this.provenancePath = path.join(this.indexesDir, "provenance-map.json");
+    this.jobsPath = path.join(this.importsDir, "jobs.json");
+    this.watermarksPath = path.join(this.importsDir, "watermarks.json");
+    this.dbPath = path.join(this.indexesDir, "coding-fts.db");
+    this.fallbackIndexPath = path.join(this.indexesDir, "coding-fts.jsonl");
+
+    this.projects = new Map();
+    this.workspaces = new Map();
+    this.provenanceMap = new Map();
+    this.jobs = new Map();
+    this.watermarks = new Map();
+    this.chatsCache = new Map();
+    this.eventDedupCache = new Map();
+    this.chatsNeedingMetaReconcile = new Set();
+    this.chatsNeedingIndexReconcile = new Set();
+
+    this._loadRegistries();
+
+    this.db = null;
+    this.fallback = false;
+    this.closed = false;
+    this.ready = this._initIndex();
+  }
+
+  _loadRegistries() {
+    const proj = readJsonFile(this.projectsPath, { version: 1, projects: [] });
+    for (const p of proj?.projects ?? []) {
+      if (p?.projectId) this.projects.set(p.projectId, p);
+    }
+    const wks = readJsonFile(this.workspacesPath, { version: 1, workspaces: [] });
+    for (const w of wks?.workspaces ?? []) {
+      if (w?.workspaceId) this.workspaces.set(w.workspaceId, w);
+    }
+    const prov = readJsonFile(this.provenancePath, { version: 1, entries: {} });
+    for (const [k, chatId] of Object.entries(prov?.entries ?? {})) {
+      if (k && typeof chatId === "string") this.provenanceMap.set(k, chatId);
+    }
+    const jobs = readJsonFile(this.jobsPath, { version: 1, jobs: [] });
+    for (const j of jobs?.jobs ?? []) {
+      if (j?.jobId) this.jobs.set(j.jobId, j);
+    }
+    const wms = readJsonFile(this.watermarksPath, { version: 1, entries: {} });
+    for (const [k, wm] of Object.entries(wms?.entries ?? {})) {
+      if (k && wm) this.watermarks.set(k, wm);
+    }
+    // Load chat metadata index into memory for fast listing & lookups.
+    let entries = [];
+    try { entries = fs.readdirSync(this.chatsDir, { withFileTypes: true }); } catch { entries = []; }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const meta = readJsonFile(path.join(this.chatsDir, entry.name, "meta.json"), null);
+      if (meta?.chatId) {
+        this.chatsCache.set(meta.chatId, meta);
+        this._reconcileChatMetaFromLog(meta);
+      }
+    }
+    // Reconcile any missing provenance mappings from persisted chat metadata
+    // (for example, if a crash happened between writing meta.json and saving
+    // provenance-map.json) while preserving all authoritative mappings already present.
+    let provenanceRecovered = false;
+    const loadedChats = [...this.chatsCache.values()].sort((a, b) =>
+      String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? ""))
+      || String(a.chatId).localeCompare(String(b.chatId))
+    );
+    for (const meta of loadedChats) {
+      for (const p of Array.isArray(meta.provenance) ? meta.provenance : []) {
+        if (!p?.sourceKind || !p?.externalId) continue;
+        const key = provenanceKey(p.sourceKind, p.hostNodeId ?? meta.hostNodeId ?? "local", p.externalId);
+        if (!this.provenanceMap.has(key)) {
+          this.provenanceMap.set(key, meta.chatId);
+          provenanceRecovered = true;
+        }
+      }
+    }
+    if (provenanceRecovered) {
+      try { this._saveProvenanceMap(); } catch { /* best-effort startup repair */ }
+    }
+  }
+
+  _repairEventsLogTail(eventsPath) {
+    if (!fs.existsSync(eventsPath)) return false;
+    let buf;
+    try { buf = fs.readFileSync(eventsPath); } catch { return false; }
+    if (buf.length === 0) return false;
+
+    let tailNeedsRepair = buf[buf.length - 1] !== 0x0a;
+    if (!tailNeedsRepair) {
+      let end = buf.length - 1;
+      while (end > 0 && (buf[end - 1] === 0x0a || buf[end - 1] === 0x0d)) end -= 1;
+      const prevNl = end > 0 ? buf.lastIndexOf(0x0a, end - 1) : -1;
+      const lastLine = buf.subarray(prevNl + 1, end).toString("utf8").trim();
+      if (lastLine) {
+        try { JSON.parse(lastLine); } catch { tailNeedsRepair = true; }
+      }
+    }
+    if (!tailNeedsRepair) return false;
+
+    let pos = 0;
+    let lastValidEnd = 0;
+    let lastValidHasNewline = false;
+    while (pos < buf.length) {
+      const nl = buf.indexOf(0x0a, pos);
+      const lineEnd = nl === -1 ? buf.length : nl;
+      const nextPos = nl === -1 ? buf.length : nl + 1;
+      const lineStr = buf.subarray(pos, lineEnd).toString("utf8").trim();
+      if (lineStr) {
+        try {
+          JSON.parse(lineStr);
+          lastValidEnd = lineEnd;
+          lastValidHasNewline = nl !== -1;
+        } catch {
+          // Malformed or truncated line; do not advance lastValidEnd.
+        }
+      }
+      pos = nextPos;
+    }
+
+    if (lastValidEnd === 0) {
+      fs.truncateSync(eventsPath, 0);
+    } else if (lastValidHasNewline) {
+      fs.truncateSync(eventsPath, lastValidEnd + 1);
+    } else {
+      fs.truncateSync(eventsPath, lastValidEnd);
+      fs.appendFileSync(eventsPath, "\n", { mode: 0o600 });
+    }
+    return true;
+  }
+
+  _ensureCleanEventsTail(eventsPath) {
+    let fd = null;
+    try {
+      const stat = fs.statSync(eventsPath);
+      if (stat.size === 0) return;
+      fd = fs.openSync(eventsPath, "r");
+      const lastByte = Buffer.allocUnsafe(1);
+      fs.readSync(fd, lastByte, 0, 1, stat.size - 1);
+      fs.closeSync(fd);
+      fd = null;
+      if (lastByte[0] !== 0x0a) {
+        this._repairEventsLogTail(eventsPath);
+      }
+    } catch {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  _reconcileChatMetaFromLog(chat) {
+    if (!chat?.chatId) return chat;
+    const eventsPath = this._chatEventsPath(chat.chatId);
+    if (!fs.existsSync(eventsPath)) return chat;
+    this._repairEventsLogTail(eventsPath);
+    let raw = "";
+    try { raw = fs.readFileSync(eventsPath, "utf8"); } catch { return chat; }
+    let maxSeq = 0;
+    let count = 0;
+    let latestPreview = null;
+    let latestTs = null;
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const ev = JSON.parse(line);
+        count += 1;
+        const seq = Number(ev.seq);
+        if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
+        if (ev.text && (ev.role === "user" || ev.role === "assistant")) {
+          latestPreview = capSnippet(ev.text);
+        }
+        if (ev.ts && (!latestTs || String(ev.ts) > String(latestTs))) {
+          latestTs = ev.ts;
+        }
+      } catch { /* ignore truncated line */ }
+    }
+    const targetSeq = Math.max(maxSeq, count);
+    let dirty = false;
+    if (targetSeq > (chat.lastSeq ?? 0)) {
+      chat.lastSeq = targetSeq;
+      dirty = true;
+    }
+    if (count > (chat.eventCount ?? 0)) {
+      chat.eventCount = count;
+      dirty = true;
+    }
+    if (latestPreview && !chat.lastMessagePreview) {
+      chat.lastMessagePreview = latestPreview;
+      dirty = true;
+    }
+    if (latestTs && String(latestTs) > String(chat.updatedAt ?? "")) {
+      chat.updatedAt = latestTs;
+      dirty = true;
+    }
+    if (dirty) {
+      this._writeChatMeta(chat);
+    }
+    return chat;
+  }
+
+  _hasCanonicalEvents() {
+    for (const chat of this.chatsCache.values()) {
+      if ((chat.eventCount ?? 0) > 0 || fs.existsSync(this._chatEventsPath(chat.chatId))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _backfillSqliteIndexSync() {
+    if (!this.db || this.fallback) return 0;
+    this.db.exec("DELETE FROM coding_events;");
+    this.db.exec("BEGIN;");
+    try {
+      const stmt = this.db.prepare(`
+        INSERT INTO coding_events (event_id, chat_id, project_id, host_node_id, source_kind, archived, ts, role, text)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      let count = 0;
+      for (const chat of this.chatsCache.values()) {
+        const archivedVal = chat.archivedAt ? "1" : "0";
+        const events = this.readAllEvents(chat.chatId);
+        for (const ev of events) {
+          const indexedText = this._searchableEventText(ev);
+          if (!indexedText) continue;
+          stmt.run(
+            ev.eventId,
+            chat.chatId,
+            chat.projectId ?? "",
+            chat.hostNodeId ?? "local",
+            this._eventSourceKind(chat, ev),
+            archivedVal,
+            ev.ts ?? nowIso(),
+            ev.role ?? "user",
+            indexedText
+          );
+          count += 1;
+        }
+      }
+      this.db.exec("COMMIT;");
+      return count;
+    } catch (err) {
+      try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  _backfillFallbackIndexSync() {
+    fs.rmSync(this.fallbackIndexPath, { force: true });
+    let count = 0;
+    for (const chat of this.chatsCache.values()) {
+      const archivedVal = chat.archivedAt ? "1" : "0";
+      const events = this.readAllEvents(chat.chatId);
+      for (const ev of events) {
+        const indexedText = this._searchableEventText(ev);
+        if (!indexedText) continue;
+        appendJsonLine(this.fallbackIndexPath, {
+          eventId: ev.eventId,
+          chatId: chat.chatId,
+          projectId: chat.projectId ?? "",
+          hostNodeId: chat.hostNodeId ?? "local",
+          sourceKind: this._eventSourceKind(chat, ev),
+          archived: archivedVal,
+          ts: ev.ts ?? nowIso(),
+          role: ev.role ?? "user",
+          text: indexedText
+        }, 0o600);
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  _reconcileMissingSqliteIndexRowsSync(onlyChatId = null) {
+    if (!this.db || this.fallback) return 0;
+    const indexedIds = new Set(
+      (onlyChatId
+        ? this.db.prepare("SELECT event_id FROM coding_events WHERE chat_id = ?").all(onlyChatId)
+        : this.db.prepare("SELECT event_id FROM coding_events").all()
+      ).map((r) => r.event_id)
+    );
+    const chats = onlyChatId
+      ? (this.chatsCache.has(onlyChatId) ? [this.chatsCache.get(onlyChatId)] : [])
+      : [...this.chatsCache.values()];
+    const toInsert = [];
+    for (const chat of chats) {
+      const archivedVal = chat.archivedAt ? "1" : "0";
+      for (const ev of this.readAllEvents(chat.chatId)) {
+        const indexedText = this._searchableEventText(ev);
+        if (!ev?.eventId || !indexedText) continue;
+        if (indexedIds.has(ev.eventId)) continue;
+        toInsert.push({ chat, archivedVal, ev, indexedText });
+        indexedIds.add(ev.eventId);
+      }
+    }
+    if (toInsert.length === 0) return 0;
+    this.db.exec("BEGIN;");
+    try {
+      const stmt = this.db.prepare(`
+        INSERT INTO coding_events (event_id, chat_id, project_id, host_node_id, source_kind, archived, ts, role, text)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const { chat, archivedVal, ev, indexedText } of toInsert) {
+        stmt.run(
+          ev.eventId,
+          chat.chatId,
+          chat.projectId ?? "",
+          chat.hostNodeId ?? "local",
+          this._eventSourceKind(chat, ev),
+          archivedVal,
+          ev.ts ?? nowIso(),
+          ev.role ?? "user",
+          indexedText
+        );
+      }
+      this.db.exec("COMMIT;");
+      return toInsert.length;
+    } catch (err) {
+      try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  _reconcileMissingFallbackIndexRowsSync(onlyChatId = null) {
+    const indexedIds = new Set();
+    if (fs.existsSync(this.fallbackIndexPath)) {
+      const validLines = [];
+      let hadMalformed = false;
+      try {
+        const raw = fs.readFileSync(this.fallbackIndexPath, "utf8");
+        for (const line of raw.split("\n")) {
+          if (!line.trim()) continue;
+          try {
+            const row = JSON.parse(line);
+            if (row && typeof row === "object" && row.eventId) {
+              indexedIds.add(row.eventId);
+              validLines.push(line);
+            } else {
+              hadMalformed = true;
+            }
+          } catch {
+            hadMalformed = true;
+          }
+        }
+        if (hadMalformed || (raw.length > 0 && !raw.endsWith("\n"))) {
+          const repaired = validLines.length > 0 ? `${validLines.join("\n")}\n` : "";
+          fs.writeFileSync(this.fallbackIndexPath, repaired, { mode: 0o600 });
+        }
+      } catch { /* ignore */ }
+    }
+    const chats = onlyChatId
+      ? (this.chatsCache.has(onlyChatId) ? [this.chatsCache.get(onlyChatId)] : [])
+      : [...this.chatsCache.values()];
+    let count = 0;
+    for (const chat of chats) {
+      const archivedVal = chat.archivedAt ? "1" : "0";
+      for (const ev of this.readAllEvents(chat.chatId)) {
+        const indexedText = this._searchableEventText(ev);
+        if (!ev?.eventId || !indexedText) continue;
+        if (indexedIds.has(ev.eventId)) continue;
+        appendJsonLine(this.fallbackIndexPath, {
+          eventId: ev.eventId,
+          chatId: chat.chatId,
+          projectId: chat.projectId ?? "",
+          hostNodeId: chat.hostNodeId ?? "local",
+          sourceKind: this._eventSourceKind(chat, ev),
+          archived: archivedVal,
+          ts: ev.ts ?? nowIso(),
+          role: ev.role ?? "user",
+          text: indexedText
+        }, 0o600);
+        indexedIds.add(ev.eventId);
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  _reconcileChatIndexRowsSync(chatId) {
+    if (this.closed) return 0;
+    if (this.db && !this.fallback) {
+      return this._reconcileMissingSqliteIndexRowsSync(chatId);
+    }
+    return this._reconcileMissingFallbackIndexRowsSync(chatId);
+  }
+
+  async _initIndex() {
+    const sqlite = await loadSqlite();
+    if (!sqlite) {
+      this.fallback = true;
+      if (this._hasCanonicalEvents()) {
+        this._reconcileMissingFallbackIndexRowsSync();
+      }
+      return;
+    }
+    try {
+      this.db = new sqlite.DatabaseSync(this.dbPath);
+      chmodOwnerOnly(this.dbPath);
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS coding_events USING fts5(
+          event_id UNINDEXED,
+          chat_id UNINDEXED,
+          project_id UNINDEXED,
+          host_node_id UNINDEXED,
+          source_kind UNINDEXED,
+          archived UNINDEXED,
+          ts UNINDEXED,
+          role UNINDEXED,
+          text,
+          tokenize='porter unicode61'
+        );
+      `);
+      if (this._hasCanonicalEvents()) {
+        this._reconcileMissingSqliteIndexRowsSync();
+      }
+    } catch {
+      this.db = null;
+      this.fallback = true;
+      if (this._hasCanonicalEvents()) {
+        this._reconcileMissingFallbackIndexRowsSync();
+      }
+    }
+  }
+
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    await this.ready.catch(() => {});
+    if (this.db) {
+      try { this.db.close(); } catch { /* ignore */ }
+      this.db = null;
+    }
+  }
+
+  _saveProjects() {
+    writeJsonAtomic(this.projectsPath, {
+      version: 1,
+      updatedAt: nowIso(),
+      projects: [...this.projects.values()].sort((a, b) => a.name.localeCompare(b.name))
+    }, 0o600);
+  }
+
+  _saveWorkspaces() {
+    writeJsonAtomic(this.workspacesPath, {
+      version: 1,
+      updatedAt: nowIso(),
+      workspaces: [...this.workspaces.values()].sort((a, b) => String(a.workspaceId).localeCompare(String(b.workspaceId)))
+    }, 0o600);
+  }
+
+  _saveProvenanceMap() {
+    writeJsonAtomic(this.provenancePath, {
+      version: 1,
+      updatedAt: nowIso(),
+      entries: Object.fromEntries(this.provenanceMap.entries())
+    }, 0o600);
+  }
+
+  _saveJobs() {
+    writeJsonAtomic(this.jobsPath, {
+      version: 1,
+      updatedAt: nowIso(),
+      jobs: [...this.jobs.values()].sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? ""))).slice(0, 100)
+    }, 0o600);
+  }
+
+  _saveWatermarks() {
+    writeJsonAtomic(this.watermarksPath, {
+      version: 1,
+      updatedAt: nowIso(),
+      entries: Object.fromEntries(this.watermarks.entries())
+    }, 0o600);
+  }
+
+  // ---------- Projects & Workspaces ----------
+
+  upsertProject({ projectId = null, repoSlug = null, name, rootPath = null, hostNodeId = null, aliases = [] } = {}) {
+    const cleanRepo = typeof repoSlug === "string" && repoSlug.trim() ? redactCodingText(repoSlug.trim()).text : null;
+    const cleanName = redactCodingText(String(name ?? cleanRepo?.split("/").pop() ?? "General").trim() || "General").text;
+    const cleanRoot = typeof rootPath === "string" && rootPath.trim()
+      ? rootPath.trim().replace(/[\\/]+$/, "") || rootPath.trim()
+      : null;
+    const rootKey = cleanRoot ? `${hostNodeId ?? "local"}:${cleanRoot}` : null;
+    let slug = normalizeProjectSlug(cleanRepo ?? cleanName);
+
+    let existing = projectId ? this.projects.get(projectId) : null;
+    if (!existing && cleanRepo) {
+      existing = [...this.projects.values()].find((p) => p.repoSlug && p.repoSlug.toLowerCase() === cleanRepo.toLowerCase()) ?? null;
+    }
+    if (!existing && rootKey) {
+      existing = [...this.projects.values()].find((p) => Array.isArray(p.roots) && p.roots.includes(rootKey)) ?? null;
+    }
+    // Only fall back to bare display-name slug when there is neither a remote repoSlug
+    // nor a concrete rootPath (otherwise distinct local repos sharing a basename like
+    // `/clients/one/api` and `/clients/two/api` would wrongly collapse into one project).
+    if (!existing && !cleanRepo && !rootKey) {
+      existing = [...this.projects.values()].find((p) => !p.repoSlug && (!p.roots || p.roots.length === 0) && p.slug === slug) ?? null;
+    }
+    if (!existing && rootKey) {
+      const slugTaken = [...this.projects.values()].some((p) => p.slug === slug);
+      if (slugTaken) {
+        const suffix = crypto.createHash("sha256").update(rootKey).digest("hex").slice(0, 6);
+        slug = `${slug}-${suffix}`;
+      }
+    }
+
+    const now = nowIso();
+    const record = existing ? {
+      ...existing,
+      repoSlug: existing.repoSlug ?? cleanRepo,
+      name: /[A-Z]/.test(cleanName) && !/[A-Z]/.test(existing.name) ? cleanName : existing.name,
+      roots: mergeUnique(existing.roots ?? [], rootKey ? [rootKey] : []),
+      aliases: mergeUnique(existing.aliases ?? [], aliases),
+      updatedAt: now
+    } : {
+      projectId: projectId ?? createCanonicalId("prj"),
+      slug,
+      name: cleanName,
+      repoSlug: cleanRepo,
+      roots: rootKey ? [rootKey] : [],
+      aliases: mergeUnique([], aliases),
+      createdAt: now,
+      updatedAt: now
+    };
+    this.projects.set(record.projectId, record);
+    this._saveProjects();
+    return record;
+  }
+
+  listProjects({ includeArchived = false } = {}) {
+    const countsByProject = new Map();
+    for (const chat of this.chatsCache.values()) {
+      if (!includeArchived && chat.archivedAt) continue;
+      const entry = countsByProject.get(chat.projectId) ?? { total: 0, active: 0, archived: 0, waiting: 0, lastActivityAt: null };
+      entry.total += 1;
+      if (chat.archivedAt) entry.archived += 1;
+      else entry.active += 1;
+      if (chat.status === "waiting") entry.waiting += 1;
+      if (!entry.lastActivityAt || String(chat.updatedAt ?? "") > entry.lastActivityAt) {
+        entry.lastActivityAt = chat.updatedAt ?? chat.createdAt ?? null;
+      }
+      countsByProject.set(chat.projectId, entry);
+    }
+
+    return [...this.projects.values()]
+      .map((project) => ({
+        ...project,
+        stats: countsByProject.get(project.projectId) ?? { total: 0, active: 0, archived: 0, waiting: 0, lastActivityAt: null }
+      }))
+      .sort((a, b) => String(b.stats.lastActivityAt ?? b.updatedAt ?? "").localeCompare(String(a.stats.lastActivityAt ?? a.updatedAt ?? "")));
+  }
+
+  findWorkspace({ hostNodeId = "local", cwd = null, externalWorkspaceId = null } = {}) {
+    const cleanHost = String(hostNodeId || "local").trim();
+    const cleanCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim() : null;
+    if (externalWorkspaceId) {
+      const byExt = [...this.workspaces.values()].find(
+        (w) => w.hostNodeId === cleanHost && w.externalWorkspaceId === externalWorkspaceId
+      );
+      if (byExt) return byExt;
+    }
+    if (cleanCwd) {
+      return [...this.workspaces.values()].find(
+        (w) => w.hostNodeId === cleanHost && w.cwd === cleanCwd
+      ) ?? null;
+    }
+    return null;
+  }
+
+  resolveSharedWorkspaceOwner({ hostNodeId = "local", cwd = null, externalWorkspaceId = null, excludeChatId = null } = {}) {
+    const existingWs = this.findWorkspace({ hostNodeId, cwd, externalWorkspaceId });
+    if (!existingWs?.projectId) return null;
+    const project = this.projects.get(existingWs.projectId) ?? null;
+    if (!project) return null;
+    const ownedByOtherChat = [...this.chatsCache.values()].some(
+      (other) => other.workspaceId === existingWs.workspaceId
+        && other.projectId === existingWs.projectId
+        && (!excludeChatId || other.chatId !== excludeChatId)
+    );
+    return ownedByOtherChat ? { workspace: existingWs, project } : null;
+  }
+
+  upsertWorkspace({
+    workspaceId = null,
+    projectId,
+    hostNodeId = "local",
+    cwd,
+    worktreeRoot = null,
+    kind = "local_checkout",
+    branch = null,
+    baseBranch = null,
+    displayName = null,
+    externalWorkspaceId = null,
+    prRefs = [],
+    reparentForChatId = null
+  } = {}) {
+    const cleanHost = String(hostNodeId || "local").trim();
+    const cleanCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim() : null;
+    const safeBranch = typeof branch === "string" ? redactCodingText(branch).text : branch;
+    const safeBaseBranch = typeof baseBranch === "string" ? redactCodingText(baseBranch).text : baseBranch;
+    const safeDisplayName = typeof displayName === "string" ? redactCodingText(displayName).text : displayName;
+    let existing = workspaceId ? this.workspaces.get(workspaceId) : null;
+    if (!existing) {
+      existing = this.findWorkspace({ hostNodeId: cleanHost, cwd: cleanCwd, externalWorkspaceId });
+    }
+
+    let resolvedProjectId = projectId ?? existing?.projectId ?? null;
+    if (existing && resolvedProjectId && existing.projectId && resolvedProjectId !== existing.projectId) {
+      const referencedByOtherChat = [...this.chatsCache.values()].some(
+        (c) => c.workspaceId === existing.workspaceId
+          && c.projectId === existing.projectId
+          && (!reparentForChatId || c.chatId !== reparentForChatId)
+      );
+      if (referencedByOtherChat) {
+        resolvedProjectId = existing.projectId;
+      }
+    }
+
+    const now = nowIso();
+    const record = existing ? {
+      ...existing,
+      projectId: resolvedProjectId,
+      cwd: cleanCwd ?? existing.cwd,
+      worktreeRoot: worktreeRoot ?? existing.worktreeRoot,
+      kind: kind ?? existing.kind,
+      branch: safeBranch ?? existing.branch,
+      baseBranch: safeBaseBranch ?? existing.baseBranch,
+      displayName: safeDisplayName ?? existing.displayName,
+      externalWorkspaceId: externalWorkspaceId ?? existing.externalWorkspaceId,
+      prRefs: mergeUnique(existing.prRefs ?? [], prRefs),
+      updatedAt: now
+    } : {
+      workspaceId: workspaceId ?? createCanonicalId("wks"),
+      projectId: resolvedProjectId,
+      hostNodeId: cleanHost,
+      cwd: cleanCwd,
+      worktreeRoot,
+      kind,
+      branch: safeBranch,
+      baseBranch: safeBaseBranch,
+      displayName: safeDisplayName ?? (safeBranch || (cleanCwd ? path.basename(cleanCwd) : "Workspace")),
+      externalWorkspaceId,
+      prRefs: mergeUnique([], prRefs),
+      createdAt: now,
+      updatedAt: now
+    };
+    this.workspaces.set(record.workspaceId, record);
+    this._saveWorkspaces();
+    return record;
+  }
+
+  listWorkspaces({ projectId = null, hostNodeId = null } = {}) {
+    return [...this.workspaces.values()].filter((w) => {
+      if (projectId && w.projectId !== projectId) return false;
+      if (hostNodeId && w.hostNodeId !== hostNodeId) return false;
+      return true;
+    });
+  }
+
+  // ---------- Chats & Provenance ----------
+
+  _chatDir(chatId) {
+    return path.join(this.chatsDir, safeFilename(chatId));
+  }
+
+  _chatMetaPath(chatId) {
+    return path.join(this._chatDir(chatId), "meta.json");
+  }
+
+  _chatEventsPath(chatId) {
+    return path.join(this._chatDir(chatId), "events.jsonl");
+  }
+
+  _chatDedupMatchesPath(chatId) {
+    return path.join(this._chatDir(chatId), "dedup-matches.json");
+  }
+
+  _chatArtifactsDir(chatId) {
+    return path.join(this._chatDir(chatId), "artifacts");
+  }
+
+  resolveProvenance(sourceKind, hostNodeId, externalId) {
+    if (!sourceKind || !externalId) return null;
+    return this.provenanceMap.get(provenanceKey(sourceKind, hostNodeId, externalId)) ?? null;
+  }
+
+  linkProvenance(chatId, link, { preserveUpdatedAt = true } = {}) {
+    const chat = this.getChat(chatId);
+    if (!chat) return null;
+    const key = provenanceKey(link.sourceKind, link.hostNodeId, link.externalId);
+    const { value: safeLink } = stripSecretFields(link);
+    const list = Array.isArray(chat.provenance) ? [...chat.provenance] : [];
+    const idx = list.findIndex((p) => provenanceKey(p.sourceKind, p.hostNodeId, p.externalId) === key);
+    const mergedLink = {
+      ...(idx >= 0 ? list[idx] : {}),
+      ...safeLink,
+      importedAt: safeLink.importedAt ?? nowIso()
+    };
+    if (idx >= 0) list[idx] = mergedLink;
+    else list.push(mergedLink);
+
+    chat.provenance = list;
+    if (!preserveUpdatedAt) {
+      chat.updatedAt = nowIso();
+    }
+    this._writeChatMeta(chat);
+    this.provenanceMap.set(key, chatId);
+    this._saveProvenanceMap();
+    return chat;
+  }
+
+  createChat({
+    chatId = null,
+    projectId,
+    workspaceId = null,
+    hostNodeId = "local",
+    title = "Untitled chat",
+    executionState = "history_only",
+    historyOnlyReason = null,
+    executionBinding = null,
+    provenance = [],
+    prRefs = [],
+    branch = null,
+    model = null,
+    provider = null,
+    status = "idle",
+    archivedAt = null,
+    createdAt = null,
+    updatedAt = null,
+    possibleDuplicateOf = null,
+    metadata = {}
+  } = {}) {
+    if (!EXECUTION_STATES.includes(executionState)) {
+      throw new Error(`Invalid executionState: ${executionState}`);
+    }
+    const id = chatId && isValidChatId(chatId) ? chatId : createCanonicalId("chat");
+    const { text: cleanTitle } = redactCodingText(title || "Untitled chat");
+    const { value: cleanMeta } = stripSecretFields(metadata ?? {});
+    const { value: cleanBinding } = stripSecretFields(executionBinding ?? {
+      mode: executionState,
+      runner: provider ?? "unknown",
+      hostNodeId: String(hostNodeId || "local"),
+      externalRef: null
+    });
+    const cleanProvenance = (provenance ?? []).map((p) => stripSecretFields(p).value);
+    const now = nowIso();
+
+    const record = {
+      schemaVersion: 1,
+      chatId: id,
+      projectId,
+      workspaceId,
+      hostNodeId: String(hostNodeId || "local"),
+      title: cleanTitle.slice(0, 200),
+      executionState,
+      historyOnlyReason: executionState === "history_only" ? (historyOnlyReason ?? "unverified") : null,
+      executionBinding: cleanBinding,
+      provenance: cleanProvenance,
+      prRefs: mergeUnique([], prRefs),
+      branch: typeof branch === "string" ? redactCodingText(branch).text : null,
+      provider: provider ?? null,
+      model: model ?? null,
+      status,
+      archivedAt: archivedAt ?? null,
+      possibleDuplicateOf: possibleDuplicateOf ?? null,
+      eventCount: 0,
+      lastSeq: 0,
+      lastMessagePreview: "",
+      createdAt: createdAt ?? now,
+      updatedAt: updatedAt ?? createdAt ?? now,
+      metadata: cleanMeta
+    };
+
+    chmodDirOwnerOnly(this._chatDir(id));
+    chmodDirOwnerOnly(this._chatArtifactsDir(id));
+    this._writeChatMeta(record);
+
+    for (const link of cleanProvenance) {
+      if (link?.sourceKind && link?.externalId) {
+        this.provenanceMap.set(provenanceKey(link.sourceKind, link.hostNodeId ?? record.hostNodeId, link.externalId), id);
+      }
+    }
+    this._saveProvenanceMap();
+    return record;
+  }
+
+  _writeChatMeta(meta) {
+    chmodDirOwnerOnly(this._chatDir(meta.chatId));
+    writeJsonAtomic(this._chatMetaPath(meta.chatId), meta, 0o600);
+    this.chatsCache.set(meta.chatId, meta);
+  }
+
+  getChat(chatId) {
+    if (!chatId) return null;
+    if (this.chatsCache.has(chatId)) return { ...this.chatsCache.get(chatId) };
+    const meta = readJsonFile(this._chatMetaPath(chatId), null);
+    if (meta?.chatId) {
+      this.chatsCache.set(meta.chatId, meta);
+      return { ...meta };
+    }
+    return null;
+  }
+
+  updateChat(chatId, patch = {}, { preserveUpdatedAt = false } = {}) {
+    const existing = this.getChat(chatId);
+    if (!existing) return null;
+    const { value: cleanPatch } = stripSecretFields(patch);
+    if (cleanPatch.executionState && !EXECUTION_STATES.includes(cleanPatch.executionState)) {
+      throw new Error(`Invalid executionState: ${cleanPatch.executionState}`);
+    }
+    const next = {
+      ...existing,
+      ...cleanPatch,
+      chatId: existing.chatId,
+      prRefs: mergeUnique(existing.prRefs ?? [], cleanPatch.prRefs ?? []),
+      updatedAt: cleanPatch.updatedAt ?? (preserveUpdatedAt ? existing.updatedAt : nowIso())
+    };
+    if (typeof cleanPatch.title === "string") {
+      next.title = redactCodingText(cleanPatch.title).text.slice(0, 200);
+    }
+    this._writeChatMeta(next);
+    if (Boolean(existing.archivedAt) !== Boolean(next.archivedAt) || existing.projectId !== next.projectId) {
+      this._syncChatArchiveInIndex(next);
+    }
+    return next;
+  }
+
+  _syncChatArchiveInIndex(chat) {
+    if (!chat?.chatId || this.closed) return;
+    const archivedVal = chat.archivedAt ? "1" : "0";
+    if (this.db && !this.fallback) {
+      try {
+        const events = this.readAllEvents(chat.chatId);
+        this.db.exec("BEGIN;");
+        try {
+          this.db.prepare("DELETE FROM coding_events WHERE chat_id = ?").run(chat.chatId);
+          const stmt = this.db.prepare(`
+            INSERT INTO coding_events (event_id, chat_id, project_id, host_node_id, source_kind, archived, ts, role, text)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          for (const ev of events) {
+            const indexedText = this._searchableEventText(ev);
+            if (!indexedText) continue;
+            stmt.run(
+              ev.eventId,
+              chat.chatId,
+              chat.projectId ?? "",
+              chat.hostNodeId ?? "local",
+              this._eventSourceKind(chat, ev),
+              archivedVal,
+              ev.ts ?? nowIso(),
+              ev.role ?? "system",
+              indexedText
+            );
+          }
+          this.db.exec("COMMIT;");
+        } catch (err) {
+          try { this.db.exec("ROLLBACK;"); } catch { /* ignore */ }
+          throw err;
+        }
+      } catch { /* best-effort; search also cross-checks chatsCache */ }
+    } else if (fs.existsSync(this.fallbackIndexPath)) {
+      try {
+        const lines = fs.readFileSync(this.fallbackIndexPath, "utf8").split("\n").filter(Boolean);
+        const updated = lines.map((line) => {
+          try {
+            const row = JSON.parse(line);
+            if (row.chatId === chat.chatId) {
+              row.archived = archivedVal;
+              row.projectId = chat.projectId ?? "";
+            }
+            return JSON.stringify(row);
+          } catch { return line; }
+        });
+        fs.writeFileSync(this.fallbackIndexPath, updated.join("\n") + (updated.length ? "\n" : ""), { mode: 0o600 });
+      } catch { /* ignore */ }
+    }
+  }
+
+  listChats({ projectId = null, hostNodeId = null, sourceKind = null, executionState = null, includeArchived = false, limit = 200 } = {}) {
+    const out = [];
+    for (const chat of this.chatsCache.values()) {
+      if (!includeArchived && chat.archivedAt) continue;
+      if (projectId && chat.projectId !== projectId) continue;
+      if (hostNodeId && chat.hostNodeId !== hostNodeId) continue;
+      if (executionState && chat.executionState !== executionState) continue;
+      if (sourceKind) {
+        const matchesSource = chat.executionBinding?.runner === sourceKind
+          || (chat.provenance ?? []).some((p) => p.sourceKind === sourceKind);
+        if (!matchesSource) continue;
+      }
+      out.push({ ...chat });
+    }
+    return out
+      .sort((a, b) => String(b.updatedAt ?? b.createdAt ?? "").localeCompare(String(a.updatedAt ?? a.createdAt ?? "")))
+      .slice(0, Math.max(1, Math.min(1000, Number(limit) || 200)));
+  }
+
+  listAllChats({ includeArchived = true } = {}) {
+    return [...this.chatsCache.values()]
+      .filter((c) => includeArchived || !c.archivedAt)
+      .map((c) => ({ ...c }))
+      .sort((a, b) => String(b.updatedAt ?? b.createdAt ?? "").localeCompare(String(a.updatedAt ?? a.createdAt ?? "")));
+  }
+
+  // ---------- Events, Artifacts & FTS5 ----------
+
+  _eventSourceBucket(ev) {
+    if (typeof ev?.sourceChannel === "string" && ev.sourceChannel) {
+      return ev.sourceChannel;
+    }
+    if (typeof ev?.provenanceId === "string" && ev.provenanceId) {
+      return ev.provenanceId.split("|")[0];
+    }
+    if (typeof ev?.sourceEventKey === "string" && ev.sourceEventKey.includes(":")) {
+      return ev.sourceEventKey.split(":")[0];
+    }
+    return String(ev?.executedBy ?? "unknown");
+  }
+
+  _getOrCreateFingerprintEntry(contentFingerprints, fp) {
+    let entry = contentFingerprints.get(fp);
+    if (!entry) {
+      entry = { bySource: new Map(), matchedBySource: new Map() };
+      contentFingerprints.set(fp, entry);
+    }
+    return entry;
+  }
+
+  _persistDedupMatches(chatId, contentFingerprints) {
+    const matches = {};
+    for (const [fp, entry] of contentFingerprints.entries()) {
+      if (!entry.matchedBySource || entry.matchedBySource.size === 0) continue;
+      const bySrc = {};
+      for (const [src, keySet] of entry.matchedBySource.entries()) {
+        if (keySet.size > 0) bySrc[src] = [...keySet];
+      }
+      if (Object.keys(bySrc).length > 0) matches[fp] = bySrc;
+    }
+    const filePath = this._chatDedupMatchesPath(chatId);
+    writeJsonAtomic(filePath, { version: 1, matches });
+    chmodOwnerOnly(filePath);
+  }
+
+  _existingEventKeys(chatId) {
+    const cached = this.eventDedupCache.get(chatId);
+    if (cached) return cached;
+    const keys = new Set();
+    const contentFingerprints = new Map();
+    const file = this._chatEventsPath(chatId);
+    let raw = null;
+    try { raw = fs.readFileSync(file, "utf8"); } catch { /* no log yet */ }
+    if (raw) {
+      for (const line of raw.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const ev = JSON.parse(line);
+          if (ev.sourceEventKey) keys.add(ev.sourceEventKey);
+          if (ev.contentFingerprint) {
+            const fpEntry = this._getOrCreateFingerprintEntry(contentFingerprints, ev.contentFingerprint);
+            const src = this._eventSourceBucket(ev);
+            fpEntry.bySource.set(src, (fpEntry.bySource.get(src) ?? 0) + 1);
+          }
+        } catch { /* skip malformed */ }
+      }
+    }
+    const persistedMatches = readJsonFile(this._chatDedupMatchesPath(chatId), null);
+    if (persistedMatches?.matches && typeof persistedMatches.matches === "object") {
+      for (const [fp, bySrc] of Object.entries(persistedMatches.matches)) {
+        if (!bySrc || typeof bySrc !== "object") continue;
+        const fpEntry = this._getOrCreateFingerprintEntry(contentFingerprints, fp);
+        for (const [src, keyList] of Object.entries(bySrc)) {
+          if (!Array.isArray(keyList) || keyList.length === 0) continue;
+          let set = fpEntry.matchedBySource.get(src);
+          if (!set) {
+            set = new Set();
+            fpEntry.matchedBySource.set(src, set);
+          }
+          for (const k of keyList) {
+            if (typeof k === "string" && k) set.add(k);
+          }
+        }
+      }
+    }
+    const entry = { keys, contentFingerprints };
+    this.eventDedupCache.set(chatId, entry);
+    return entry;
+  }
+
+  _recordEventInDedupCache(chatId, record) {
+    const cached = this.eventDedupCache.get(chatId);
+    if (!cached) return;
+    if (record.sourceEventKey) cached.keys.add(record.sourceEventKey);
+    if (record.contentFingerprint) {
+      const fpEntry = this._getOrCreateFingerprintEntry(cached.contentFingerprints, record.contentFingerprint);
+      const src = this._eventSourceBucket(record);
+      fpEntry.bySource.set(src, (fpEntry.bySource.get(src) ?? 0) + 1);
+    }
+  }
+
+  async appendEvent(chatId, rawEvent, { dedupe = true } = {}) {
+    await this.ready;
+    const chat = this.getChat(chatId);
+    if (!chat) throw new Error(`Unknown chatId: ${chatId}`);
+
+    const { event: cleanEvent, redactedCount, droppedFields } = redactCodingEvent(rawEvent);
+    const role = String(cleanEvent.role ?? "system");
+    const text = typeof cleanEvent.text === "string" ? cleanEvent.text : "";
+    const ts = cleanEvent.ts ?? cleanEvent.at ?? nowIso();
+    const normText = text.replace(/\s+/g, " ").trim();
+    const toolSig = Array.isArray(cleanEvent.toolCalls) && cleanEvent.toolCalls.length > 0
+      ? JSON.stringify(cleanEvent.toolCalls)
+      : "";
+    // 5-second bucketed content fingerprint prevents cross-source overlapping
+    // transcript lines (e.g., Paseo RPC + Codex JSONL) from duplicating, while
+    // preserving distinct same-source events and distinct tool payloads.
+    const bucketSec = Number.isFinite(Date.parse(ts)) ? Math.floor(Date.parse(ts) / 5000) : 0;
+    const textHash = crypto.createHash("sha256").update(`${normText}\0${toolSig}`).digest("hex").slice(0, 24);
+    const contentFingerprint = cleanEvent.type === "message" && (normText || toolSig)
+      ? `${role}:${bucketSec}:${textHash}`
+      : null;
+
+    if (dedupe && (cleanEvent.sourceEventKey || contentFingerprint)) {
+      const { keys, contentFingerprints } = this._existingEventKeys(chatId);
+      if (cleanEvent.sourceEventKey && keys.has(cleanEvent.sourceEventKey)) {
+        if (this.chatsNeedingMetaReconcile.has(chatId)) {
+          this._reconcileChatMetaFromLog(chat);
+          this.chatsNeedingMetaReconcile.delete(chatId);
+        }
+        if (normText && this.chatsNeedingIndexReconcile.has(chatId)) {
+          this._reconcileChatIndexRowsSync(chatId);
+          this.chatsNeedingIndexReconcile.delete(chatId);
+        }
+        return { appended: false, deduped: true, redactedCount, droppedFields };
+      }
+      if (contentFingerprint && contentFingerprints.has(contentFingerprint)) {
+        const fpEntry = contentFingerprints.get(contentFingerprint);
+        const incomingSource = this._eventSourceBucket(cleanEvent);
+        // Enforce one-to-one cross-source matching when sourceEventKey identifies
+        // distinct events, so one Paseo event cannot consume multiple distinct
+        // identical messages from an aliased Claude/Codex transcript.
+        let suppress = false;
+        let recordedNewMatch = false;
+        if (!cleanEvent.sourceEventKey) {
+          suppress = fpEntry.bySource.size > 0;
+        } else {
+          let matchedSet = fpEntry.matchedBySource.get(incomingSource);
+          if (matchedSet?.has(cleanEvent.sourceEventKey)) {
+            suppress = true;
+          } else {
+            let otherSourceCount = 0;
+            for (const [src, count] of fpEntry.bySource.entries()) {
+              if (src !== incomingSource) otherSourceCount += count;
+            }
+            const alreadyMatchedCount = matchedSet ? matchedSet.size : 0;
+            if (alreadyMatchedCount < otherSourceCount) {
+              suppress = true;
+              if (!matchedSet) {
+                matchedSet = new Set();
+                fpEntry.matchedBySource.set(incomingSource, matchedSet);
+              }
+              matchedSet.add(cleanEvent.sourceEventKey);
+              recordedNewMatch = true;
+            }
+          }
+        }
+        if (suppress) {
+          if (recordedNewMatch) {
+            this._persistDedupMatches(chatId, contentFingerprints);
+          }
+          if (this.chatsNeedingMetaReconcile.has(chatId)) {
+            this._reconcileChatMetaFromLog(chat);
+            this.chatsNeedingMetaReconcile.delete(chatId);
+          }
+          if (normText && this.chatsNeedingIndexReconcile.has(chatId)) {
+            this._reconcileChatIndexRowsSync(chatId);
+            this.chatsNeedingIndexReconcile.delete(chatId);
+          }
+          return { appended: false, deduped: true, redactedCount, droppedFields };
+        }
+      }
+    }
+
+    const seq = (chat.lastSeq ?? 0) + 1;
+    const record = {
+      eventId: cleanEvent.eventId ?? createCanonicalId("evt"),
+      chatId,
+      seq,
+      type: cleanEvent.type ?? "message",
+      role,
+      text,
+      turnId: cleanEvent.turnId ?? null,
+      executedBy: cleanEvent.executedBy ?? null,
+      provenanceId: cleanEvent.provenanceId ?? null,
+      ...(cleanEvent.sourceChannel ? { sourceChannel: cleanEvent.sourceChannel } : {}),
+      sourceEventKey: cleanEvent.sourceEventKey ?? null,
+      contentFingerprint,
+      toolCalls: Array.isArray(cleanEvent.toolCalls) ? cleanEvent.toolCalls : undefined,
+      artifacts: Array.isArray(cleanEvent.artifacts) ? cleanEvent.artifacts : undefined,
+      ts,
+      redactedCount
+    };
+
+    const eventsPath = this._chatEventsPath(chatId);
+    this._ensureCleanEventsTail(eventsPath);
+    appendJsonLine(eventsPath, record, 0o600);
+    this._recordEventInDedupCache(chatId, record);
+    this.chatsNeedingMetaReconcile.add(chatId);
+    chat.lastSeq = seq;
+    chat.eventCount = (chat.eventCount ?? 0) + 1;
+    if (text && (role === "user" || role === "assistant")) {
+      chat.lastMessagePreview = capSnippet(text);
+    }
+    if (String(ts) > String(chat.updatedAt ?? "")) {
+      chat.updatedAt = ts;
+    }
+    this._writeChatMeta(chat);
+    this.chatsNeedingMetaReconcile.delete(chatId);
+
+    if (this._searchableEventText(record)) {
+      this.chatsNeedingIndexReconcile.add(chatId);
+      await this._indexEventRow(chat, record);
+      this.chatsNeedingIndexReconcile.delete(chatId);
+    }
+
+    return { appended: true, event: record, redactedCount, droppedFields };
+  }
+
+  writeArtifact(chatId, artifactName, content) {
+    const chat = this.getChat(chatId);
+    if (!chat) throw new Error(`Unknown chatId: ${chatId}`);
+    const dir = this._chatArtifactsDir(chatId);
+    chmodDirOwnerOnly(dir);
+    const safeName = safeFilename(artifactName || createCanonicalId("art"));
+    const target = path.join(dir, safeName);
+    let finalContent = content;
+    // Preserve previously imported events (such as thinking blocks) when refreshing
+    // structured subagent transcript artifacts with narrower options (e.g. includeThinking: false).
+    if (
+      finalContent
+      && typeof finalContent === "object"
+      && !Array.isArray(finalContent)
+      && Array.isArray(finalContent.events)
+      && fs.existsSync(target)
+    ) {
+      const prev = readJsonFile(target, null);
+      if (prev && typeof prev === "object" && Array.isArray(prev.events) && prev.events.length > 0) {
+        const incomingKeys = new Set(
+          finalContent.events
+            .map((e) => e?.sourceEventKey)
+            .filter((k) => typeof k === "string" && k.length > 0)
+        );
+        const retained = prev.events.filter(
+          (e) => e && typeof e === "object" && e.type === "thinking"
+            && (!e.sourceEventKey || !incomingKeys.has(e.sourceEventKey))
+        );
+        if (retained.length > 0) {
+          const mergedEvents = [...retained, ...finalContent.events].sort((a, b) => {
+            const ta = String(a?.ts ?? "");
+            const tb = String(b?.ts ?? "");
+            if (ta !== tb) return ta.localeCompare(tb);
+            if (a?.type === "thinking" && b?.type !== "thinking") return -1;
+            if (a?.type !== "thinking" && b?.type === "thinking") return 1;
+            return 0;
+          });
+          finalContent = {
+            ...finalContent,
+            eventCount: mergedEvents.length,
+            events: mergedEvents
+          };
+        }
+      }
+    }
+    const payload = typeof finalContent === "string"
+      ? redactCodingText(finalContent).text
+      : JSON.stringify(stripSecretFields(finalContent).value, null, 2);
+    fs.writeFileSync(target, payload, { mode: 0o600 });
+    return { name: safeName, path: target, bytes: Buffer.byteLength(payload, "utf8") };
+  }
+
+  readEvents(chatId, { beforeSeq = null, afterSeq = null, limit = 100 } = {}) {
+    const file = this._chatEventsPath(chatId);
+    let raw;
+    try { raw = fs.readFileSync(file, "utf8"); } catch { return { events: [], hasMore: false }; }
+    const all = [];
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try { all.push(JSON.parse(line)); } catch { /* skip corrupt */ }
+    }
+    let filtered = all;
+    if (Number.isInteger(beforeSeq)) filtered = filtered.filter((e) => e.seq < beforeSeq);
+    if (Number.isInteger(afterSeq)) filtered = filtered.filter((e) => e.seq > afterSeq);
+    const cap = Math.max(1, Math.min(500, Number(limit) || 100));
+    const hasMore = filtered.length > cap;
+    const events = Number.isInteger(afterSeq) ? filtered.slice(0, cap) : filtered.slice(-cap);
+    return { events, hasMore };
+  }
+
+  readAllEvents(chatId) {
+    const file = this._chatEventsPath(chatId);
+    let raw;
+    try { raw = fs.readFileSync(file, "utf8"); } catch { return []; }
+    const all = [];
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try { all.push(JSON.parse(line)); } catch { /* skip corrupt */ }
+    }
+    return all;
+  }
+
+  _eventSourceKind(chat, ev) {
+    if (typeof ev?.provenanceId === "string" && ev.provenanceId.includes("|")) {
+      const kind = ev.provenanceId.split("|")[0].trim();
+      if (kind) return kind;
+    }
+    if (typeof ev?.sourceEventKey === "string" && ev.sourceEventKey.includes(":")) {
+      const kind = ev.sourceEventKey.split(":")[0].trim();
+      if (kind) return kind;
+    }
+    return chat.executionBinding?.runner ?? chat.provenance?.[0]?.sourceKind ?? chat.provider ?? "unknown";
+  }
+
+  _searchableEventText(ev) {
+    const parts = [];
+    const baseText = typeof ev?.text === "string" ? ev.text.trim() : "";
+    if (baseText) parts.push(baseText);
+    if (Array.isArray(ev?.toolCalls)) {
+      for (const tc of ev.toolCalls) {
+        if (!tc || typeof tc !== "object") continue;
+        if (typeof tc.name === "string" && tc.name.trim() && !baseText.includes(tc.name.trim())) {
+          parts.push(tc.name.trim());
+        }
+        if (typeof tc.argumentsPreview === "string" && tc.argumentsPreview.trim() && !baseText.includes(tc.argumentsPreview.trim())) {
+          parts.push(tc.argumentsPreview.trim());
+        }
+        if (typeof tc.outputPreview === "string" && tc.outputPreview.trim() && !baseText.includes(tc.outputPreview.trim())) {
+          parts.push(tc.outputPreview.trim());
+        }
+      }
+    }
+    return parts.join("\n").trim();
+  }
+
+  async _indexEventRow(chat, ev) {
+    await this.ready;
+    const indexedText = this._searchableEventText(ev);
+    if (!indexedText) return;
+    const sourceKind = this._eventSourceKind(chat, ev);
+    const row = {
+      eventId: ev.eventId,
+      chatId: chat.chatId,
+      projectId: chat.projectId ?? "",
+      hostNodeId: chat.hostNodeId ?? "local",
+      sourceKind,
+      archived: chat.archivedAt ? "1" : "0",
+      ts: ev.ts ?? nowIso(),
+      role: ev.role ?? "user",
+      text: indexedText
+    };
+    if (this.fallback || !this.db) {
+      appendJsonLine(this.fallbackIndexPath, row, 0o600);
+      return;
+    }
+    this.db.prepare(`
+      INSERT INTO coding_events (event_id, chat_id, project_id, host_node_id, source_kind, archived, ts, role, text)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(row.eventId, row.chatId, row.projectId, row.hostNodeId, row.sourceKind, row.archived, row.ts, row.role, row.text);
+  }
+
+  async rebuildIndexFromEvents() {
+    await this.ready;
+    if (this.db && !this.fallback) {
+      this.db.exec("DELETE FROM coding_events;");
+      this.db.exec("BEGIN;");
+      try {
+        let count = 0;
+        for (const chat of this.chatsCache.values()) {
+          const events = this.readAllEvents(chat.chatId);
+          for (const ev of events) {
+            if (!this._searchableEventText(ev)) continue;
+            await this._indexEventRow(chat, ev);
+            count += 1;
+          }
+        }
+        this.db.exec("COMMIT;");
+        return { indexed: count, mode: "sqlite" };
+      } catch (err) {
+        this.db.exec("ROLLBACK;");
+        throw err;
+      }
+    }
+    fs.rmSync(this.fallbackIndexPath, { force: true });
+    let count = 0;
+    for (const chat of this.chatsCache.values()) {
+      const events = this.readAllEvents(chat.chatId);
+      for (const ev of events) {
+        if (!this._searchableEventText(ev)) continue;
+        await this._indexEventRow(chat, ev);
+        count += 1;
+      }
+    }
+    return { indexed: count, mode: "fallback-jsonl" };
+  }
+
+  async search(query, { projectId = null, hostNodeId = null, sourceKind = null, includeArchived = true, limit = 25 } = {}) {
+    await this.ready;
+    const q = String(query ?? "").trim();
+    if (!q) return [];
+    const cap = Math.max(1, Math.min(100, Number(limit) || 25));
+
+    if (this.fallback || !this.db) {
+      const rows = [];
+      try {
+        const raw = fs.readFileSync(this.fallbackIndexPath, "utf8");
+        for (const line of raw.split("\n")) {
+          if (!line.trim()) continue;
+          try {
+            const parsed = JSON.parse(line);
+            if (parsed && typeof parsed === "object") rows.push(parsed);
+          } catch {
+            // Isolate malformed lines so one interrupted append cannot disable search.
+          }
+        }
+      } catch {
+        return [];
+      }
+      const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+      return rows
+        .filter((r) => {
+          const curChat = this.chatsCache.get(r.chatId);
+          const isArchived = curChat ? Boolean(curChat.archivedAt) : r.archived === "1";
+          if (projectId && r.projectId !== projectId) return false;
+          if (hostNodeId && r.hostNodeId !== hostNodeId) return false;
+          if (sourceKind && r.sourceKind !== sourceKind) return false;
+          if (!includeArchived && isArchived) return false;
+          const lower = String(r.text ?? "").toLowerCase();
+          return terms.every((t) => lower.includes(t));
+        })
+        .sort((a, b) => String(b.ts ?? "").localeCompare(String(a.ts ?? "")))
+        .slice(0, cap)
+        .map((r) => {
+          const curChat = this.chatsCache.get(r.chatId);
+          const isArchived = curChat ? Boolean(curChat.archivedAt) : r.archived === "1";
+          return {
+            eventId: r.eventId,
+            chatId: r.chatId,
+            projectId: r.projectId,
+            hostNodeId: r.hostNodeId,
+            sourceKind: r.sourceKind,
+            archived: isArchived,
+            ts: r.ts,
+            role: r.role,
+            snippet: capSnippet(r.text)
+          };
+        });
+    }
+
+    const matchExpr = q.split(/\s+/).filter(Boolean)
+      .map((term) => `"${term.replace(/"/g, '""')}"`)
+      .join(" ");
+    const where = ["coding_events MATCH ?"];
+    const params = [matchExpr];
+    if (projectId) { where.push("project_id = ?"); params.push(projectId); }
+    if (hostNodeId) { where.push("host_node_id = ?"); params.push(hostNodeId); }
+    if (sourceKind) { where.push("source_kind = ?"); params.push(sourceKind); }
+    if (!includeArchived) { where.push("archived = '0'"); }
+    params.push(cap);
+
+    const rows = this.db.prepare(`
+      SELECT event_id, chat_id, project_id, host_node_id, source_kind, archived, ts, role,
+             snippet(coding_events, 8, '<mark>', '</mark>', '…', 14) AS snippet
+      FROM coding_events
+      WHERE ${where.join(" AND ")}
+      ORDER BY ts DESC
+      LIMIT ?
+    `).all(...params);
+
+    return rows
+      .filter((r) => {
+        const curChat = this.chatsCache.get(r.chat_id);
+        const isArchived = curChat ? Boolean(curChat.archivedAt) : r.archived === "1";
+        return includeArchived || !isArchived;
+      })
+      .map((r) => {
+        const curChat = this.chatsCache.get(r.chat_id);
+        const isArchived = curChat ? Boolean(curChat.archivedAt) : r.archived === "1";
+        return {
+          eventId: r.event_id,
+          chatId: r.chat_id,
+          projectId: r.project_id,
+          hostNodeId: r.host_node_id,
+          sourceKind: r.source_kind,
+          archived: isArchived,
+          ts: r.ts,
+          role: r.role,
+          snippet: capSnippet(r.snippet)
+        };
+      });
+  }
+
+  // ---------- Import Jobs & Watermarks ----------
+
+  getWatermark(key) {
+    return this.watermarks.get(key) ?? null;
+  }
+
+  saveWatermark(key, watermark) {
+    this.watermarks.set(key, { ...watermark, updatedAt: nowIso() });
+    this._saveWatermarks();
+  }
+
+  saveImportJob(job) {
+    const record = {
+      ...job,
+      jobId: job.jobId ?? createCanonicalId("imp"),
+      updatedAt: nowIso(),
+      createdAt: job.createdAt ?? nowIso()
+    };
+    this.jobs.set(record.jobId, record);
+    this._saveJobs();
+    return record;
+  }
+
+  getImportJob(jobId) {
+    return this.jobs.get(jobId) ?? null;
+  }
+
+  listImportJobs() {
+    return [...this.jobs.values()].sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")));
+  }
+}
+
+function mergeUnique(existing, additions) {
+  const out = [...(existing ?? [])];
+  for (const item of additions ?? []) {
+    if (item && !out.includes(item)) out.push(item);
+  }
+  return out;
+}

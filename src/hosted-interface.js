@@ -30,6 +30,9 @@ import { createVocaleoRoute } from "./vocaleo-routes.js";
 import { vocaleoUi } from "./vocaleo-ui.js";
 import { createFleetRoute, resolveFleetRequestActor } from "./fleet/routes.js";
 import { createFleetCapability } from "./fleet/remote.js";
+import { CodingStore } from "./coding/store.js";
+import { createCodingRoute } from "./coding/routes.js";
+import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability } from "./coding/remote-import.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { isQuietHour, resolveQuietTimeZone } from "./fleet/notify.js";
@@ -185,6 +188,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   };
   const vocaleoRoute = createVocaleoRoute({ runtime, dataDir, client: options.vocaleoClient ?? runtime.vocaleo ?? new VocaleoClient({ dataDir }) });
   const fleetRoute = createFleetRoute({ supervisor: runtime.fleetSupervisor, dataDir });
+  let codingStore = options.codingStore ?? null;
+  const getCodingStore = () => {
+    if (!codingStore) {
+      codingStore = new CodingStore({ dataDir, ...(options.codingStoreOptions ?? {}) });
+    }
+    return codingStore;
+  };
   const nodeRegistry = options.nodeRegistry ?? new NodeRegistry({ dir: options.nodesDir ?? path.join(dataDir, "nodes") });
   const nodeEnrollment = options.nodeEnrollment
     ?? new NodeEnrollmentCodes({ platforms: [EVEN_G2_PLATFORM, MOBILE_PLATFORM] });
@@ -210,6 +220,20 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     getOrigin: () => getPublicUrl() ? new URL(getPublicUrl()).origin : `http://127.0.0.1:${server.address()?.port ?? port}` });
   const nodeControlBroker = options.nodeControlBroker ?? new NodeControlBroker(options.nodeControlOptions);
   const localIdentity = readOrCreateIdentity(dataDir);
+  const lazyCodingStore = new Proxy({}, {
+    get(_target, prop) {
+      const target = getCodingStore();
+      const value = target[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+  });
+  const codingRoute = createCodingRoute({
+    store: lazyCodingStore,
+    dataDir,
+    nodeDispatch: (nodeId, capability, operation, payload, opts) => nodeControlBroker.dispatch(nodeId, capability, operation, payload, opts),
+    localHostNodeId: () => localIdentity.nodeId,
+    importerOptions: () => options.codingImporterOptions ?? {}
+  });
   const nodeReconnect = options.nodeReconnect ?? new NodeReconnectManager({
     mainNodeId: localIdentity.nodeId,
     nodeRegistry
@@ -956,11 +980,17 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     }
   };
   let localFilesNode = null;
+  let codingImportCapability = null;
   const activeNodeCapabilityProviders = () => {
     const providers = new Map();
     if (mobileProfile) return providers;
     if (codingNodeEnabledHere()) {
       providers.set(CODING_CAPABILITY, codingNodeProvider());
+      codingImportCapability ??= createCodingImportCapability({
+        hostNodeId: localIdentity.nodeId,
+        ...(options.codingImporterOptions ?? {})
+      });
+      providers.set(CODING_IMPORT_CAPABILITY_ID, codingImportCapability);
       if (process.platform === "darwin") providers.set("self-fix", selfFixProvider);
     }
     if (process.env.OPENAGI_FLEET_SUPERVISOR === "1" && !process.env.OPENAGI_FLEET_NODE && runtime.fleetSupervisor) {
@@ -3801,6 +3831,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           authEnabled: Boolean(authToken)
         });
       };
+      if (pathname.startsWith("/coding/api/")) {
+        res.setHeader("Cache-Control", "no-store");
+        const codingActor = resolveRequestActor();
+        const result = await codingRoute(method, pathname, url, () => readJsonLimited(req, 256 * 1024), {
+          actor: codingActor.by
+        });
+        return sendJson(res, result.status, result.body);
+      }
       if (pathname.startsWith("/fleet/api/")) {
         res.setHeader("Cache-Control", "no-store");
         const acceptsImages = method === "POST" && (
@@ -5086,6 +5124,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         runtime.mcp?.disconnectAll?.().catch(() => {});
         Promise.resolve(channelsStopped)
           .then(() => computerExecutor?.close?.())
+          .catch(() => {})
+          .then(() => codingStore?.close?.())
           .catch(() => {})
           .then(() => stopNodeControlWorker())
           .catch(() => {})

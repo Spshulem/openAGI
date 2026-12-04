@@ -147,7 +147,16 @@ const EXACT = new Set([
   // Sign in with ChatGPT on the daemon in this app (phone-only mode).
   "POST /auth/chatgpt/start",
   "GET /auth/chatgpt/status",
-  "POST /auth/chatgpt/signout"
+  "POST /auth/chatgpt/signout",
+  // Unified Coding Workspace (Phase 1: Projects -> Chats, search, history, import preview/run).
+  // POST /coding/api/export stays owner-only and is deliberately absent here.
+  "GET /coding/api/projects",
+  "GET /coding/api/workspaces",
+  "GET /coding/api/chats",
+  "GET /coding/api/search",
+  "GET /coding/api/import/jobs",
+  "POST /coding/api/import/preview",
+  "POST /coding/api/import/run"
 ]);
 
 const PATTERNS = [
@@ -179,7 +188,10 @@ const PATTERNS = [
   // One fleet thread's detail/transcript, and the owner's Push now, Mute, Unmute, and OpenAGI Project/Theme organization.
   { method: "DELETE", re: /^\/fleet\/api\/projects\/[A-Za-z0-9_-]{1,80}$/ },
   { method: "GET", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}(?:/transcript)?$`) },
-  { method: "POST", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}/(?:push|mute|unmute|organize|archive|unarchive)$`) }
+  { method: "POST", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}/(?:push|mute|unmute|organize|archive|unarchive)$`) },
+  // Canonical coding chat detail, paginated history, verify-resumable, and reply guard.
+  { method: "GET", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}(?:\/events)?$/i },
+  { method: "POST", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/(?:verify-resumable|reply)$/i }
 ];
 
 export function isMobileRouteAllowed(method, pathname) {

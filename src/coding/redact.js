@@ -1,0 +1,199 @@
+// Secret exclusion & structured redaction pipeline for OpenAGI canonical coding
+// storage, importers (local + remote), FTS indexing, and lossless exports.
+// Never opens denylisted secret files; always drops secret metadata fields
+// (such as Paseo StoredAgentRecord.launchEnv) before persistence or transit.
+
+import path from "node:path";
+import { redactSecrets } from "../fleet/contracts.js";
+
+// Files that must NEVER be opened or read by any importer.
+const SECRET_FILE_BASENAMES = new Set([
+  "auth.json",
+  "daemon-keypair.json",
+  "codex-lb.env",
+  ".env",
+  ".credentials.json",
+  "credentials.json",
+  "keypair.json",
+  "chatgpt-auth.json"
+]);
+
+const SECRET_FILE_PATTERNS = [
+  /\.key$/i,
+  /\.pem$/i,
+  /\.p8$/i,
+  /\.p12$/i,
+  /\.pfx$/i,
+  /^\.env(?:\..+)?$/i,
+  /keypair.*\.json$/i,
+  /credentials.*\.json$/i,
+  /(?:^|[._-])token(?:s)?(?:\.json|\.txt|\.env)?$/i
+];
+
+// Metadata keys always stripped before persistence or transport.
+export const DROPPED_SECRET_FIELDS = Object.freeze([
+  "launchEnv",
+  "authorization",
+  "Authorization",
+  "x-api-key",
+  "X-Api-Key",
+  "apiKey",
+  "api_key",
+  "accessToken",
+  "access_token",
+  "refreshToken",
+  "refresh_token",
+  "clientSecret",
+  "client_secret",
+  "password",
+  "privateKey",
+  "private_key"
+]);
+
+const DROPPED_FIELD_SET = new Set(DROPPED_SECRET_FIELDS.map((k) => k.toLowerCase()));
+
+// Ordered high-confidence secret patterns -> deterministic [REDACTED:<KIND>] tags.
+const SECRET_PATTERNS = [
+  { kind: "PRIVATE_KEY", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g },
+  { kind: "ANTHROPIC_KEY", re: /\bsk-ant-[A-Za-z0-9_-]{12,}\b/g },
+  { kind: "OPENAI_KEY", re: /\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{16,}\b/g },
+  { kind: "GITHUB_TOKEN", re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/g },
+  { kind: "GITHUB_TOKEN", re: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g },
+  { kind: "AWS_ACCESS_KEY", re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
+  { kind: "SLACK_TOKEN", re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
+  { kind: "JWT", re: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g },
+  { kind: "BEARER_TOKEN", re: /(Authorization:\s*Bearer\s+)(?!\[REDACTED:[A-Z0-9_]+\])([A-Za-z0-9._~+/=-]{12,})/gi },
+  { kind: "FERNET_BLOB", re: /\bgAAAAA[A-Za-z0-9_=-]{20,}\b/g }
+];
+
+export function isSecretFile(filePath) {
+  const base = path.basename(String(filePath ?? "")).trim();
+  if (!base) return false;
+  if (SECRET_FILE_BASENAMES.has(base.toLowerCase())) return true;
+  return SECRET_FILE_PATTERNS.some((re) => re.test(base));
+}
+
+export function redactCodingText(raw) {
+  if (raw == null) return { text: "", redactedCount: 0, kinds: [] };
+  let text = String(raw);
+  let redactedCount = 0;
+  const kinds = new Set();
+
+  for (const { kind, re } of SECRET_PATTERNS) {
+    re.lastIndex = 0;
+    if (kind === "BEARER_TOKEN") {
+      text = text.replace(re, (_, prefix) => {
+        redactedCount += 1;
+        kinds.add(kind);
+        return `${prefix}[REDACTED:${kind}]`;
+      });
+    } else {
+      text = text.replace(re, () => {
+        redactedCount += 1;
+        kinds.add(kind);
+        return `[REDACTED:${kind}]`;
+      });
+    }
+  }
+
+  // Secondary pass through OpenAGI's existing fleet redactor for any remaining
+  // env-style assignments or webhook tokens.
+  const afterFleet = redactSecrets(text);
+  if (afterFleet !== text) {
+    redactedCount += 1;
+    kinds.add("FLEET_SECRET");
+    text = afterFleet;
+  }
+
+  return { text, redactedCount, kinds: [...kinds] };
+}
+
+export function stripSecretFields(value, { droppedFields = new Set(), stats = { redactedCount: 0 }, depth = 0 } = {}) {
+  if (value == null) {
+    return { value, droppedFields: [...droppedFields], redactedCount: stats.redactedCount };
+  }
+  if (depth > 12) {
+    stats.redactedCount += 1;
+    return { value: "[REDACTED:DEPTH_LIMIT]", droppedFields: [...droppedFields], redactedCount: stats.redactedCount };
+  }
+  if (typeof value === "string") {
+    const { text, redactedCount } = redactCodingText(value);
+    stats.redactedCount += redactedCount;
+    return { value: text, droppedFields: [...droppedFields], redactedCount: stats.redactedCount };
+  }
+  if (Array.isArray(value)) {
+    const out = value.map((item) => stripSecretFields(item, { droppedFields, stats, depth: depth + 1 }).value);
+    return { value: out, droppedFields: [...droppedFields], redactedCount: stats.redactedCount };
+  }
+  if (typeof value !== "object") {
+    return { value, droppedFields: [...droppedFields], redactedCount: stats.redactedCount };
+  }
+
+  const out = {};
+  for (const [key, rawVal] of Object.entries(value)) {
+    const lower = key.toLowerCase();
+    if (DROPPED_FIELD_SET.has(lower)) {
+      droppedFields.add(key);
+      continue;
+    }
+    // Strip mcpServers.<name>.env and mcpServers.<name>.headers unconditionally.
+    if (key === "mcpServers" && rawVal && typeof rawVal === "object" && !Array.isArray(rawVal)) {
+      const sanitizedServers = {};
+      for (const [srvName, srvCfg] of Object.entries(rawVal)) {
+        if (!srvCfg || typeof srvCfg !== "object") continue;
+        const copy = { ...srvCfg };
+        if ("env" in copy) {
+          droppedFields.add(`mcpServers.${srvName}.env`);
+          delete copy.env;
+        }
+        if ("headers" in copy) {
+          droppedFields.add(`mcpServers.${srvName}.headers`);
+          delete copy.headers;
+        }
+        sanitizedServers[srvName] = stripSecretFields(copy, { droppedFields, stats, depth: depth + 2 }).value;
+      }
+      out[key] = sanitizedServers;
+      continue;
+    }
+    out[key] = stripSecretFields(rawVal, { droppedFields, stats, depth: depth + 1 }).value;
+  }
+  return { value: out, droppedFields: [...droppedFields], redactedCount: stats.redactedCount };
+}
+
+export function redactCodingEvent(event) {
+  if (!event || typeof event !== "object") {
+    return { event, redactedCount: 0, droppedFields: [] };
+  }
+  let redactedCount = 0;
+  const droppedSet = new Set();
+
+  const walk = (val, depth = 0) => {
+    if (val == null) return val;
+    if (depth > 10) {
+      redactedCount += 1;
+      return "[REDACTED:DEPTH_LIMIT]";
+    }
+    if (typeof val === "string") {
+      const res = redactCodingText(val);
+      redactedCount += res.redactedCount;
+      return res.text;
+    }
+    if (Array.isArray(val)) return val.map((item) => walk(item, depth + 1));
+    if (typeof val !== "object") return val;
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (DROPPED_FIELD_SET.has(k.toLowerCase())) {
+        droppedSet.add(k);
+        continue;
+      }
+      out[k] = walk(v, depth + 1);
+    }
+    return out;
+  };
+
+  return {
+    event: walk(event),
+    redactedCount,
+    droppedFields: [...droppedSet]
+  };
+}
