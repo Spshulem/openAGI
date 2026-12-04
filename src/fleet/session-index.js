@@ -437,11 +437,22 @@ export function extractTranscriptParts(rawText, { isMarkdown = false } = {}) {
     if (typeof content === "string") {
       text = content.trim();
     } else if (Array.isArray(content)) {
-      text = content
+      // Match claudeAssistantText() in src/fleet/conversation.js: include owner-visible
+      // SendMessage tool_use replies addressed to a uds: session socket (never subagents).
+      const relayed = obj.type === "assistant"
+        ? content.find(
+          (part) => part?.type === "tool_use"
+            && part.name === "SendMessage"
+            && /^uds:/.test(String(part.input?.to ?? ""))
+            && typeof part.input?.message === "string"
+        )?.input.message.trim()
+        : "";
+      const plain = content
         .filter((part) => typeof part?.text === "string" && ["text", "Text", "input_text", "output_text", undefined].includes(part.type))
         .map((part) => part.text.trim())
         .filter(Boolean)
         .join("\n");
+      text = relayed || plain;
     }
     if (!text) continue;
     if (role === "user") {

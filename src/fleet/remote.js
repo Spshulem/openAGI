@@ -45,6 +45,7 @@ export function createFleetCapability(supervisor) {
         if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
         if (payload.body?.deep !== undefined) url.searchParams.set('deep', String(Boolean(payload.body.deep)));
         if (payload.body?.includeArchived !== undefined) url.searchParams.set('includeArchived', String(Boolean(payload.body.includeArchived)));
+        if (payload.body?.includeScores !== undefined) url.searchParams.set('includeScores', String(Boolean(payload.body.includeScores)));
       }
       if (payload.path === '/fleet/api/workspaces') {
         if (typeof payload.body?.query === 'string') url.searchParams.set('query', payload.body.query);
@@ -909,7 +910,11 @@ export class RemoteFleetSupervisor {
     const peerNodes = (this.runtime?.nodeCapabilities?.list?.('fleet-supervisor') ?? [])
       .filter((n) => n?.nodeId && n.nodeId !== this.nodeId && typeof this.runtime?.nodeCapabilities?.dispatch === 'function');
     const fetchLimit = peerNodes.length > 0 ? Math.min(50, Math.max(limit, 30)) : limit;
-    const fetchOptions = { ...options, limit: fetchLimit };
+    const fetchOptions = {
+      ...options,
+      limit: fetchLimit,
+      ...(peerNodes.length > 0 ? { includeScores: true } : {})
+    };
     let primaryRes = null;
     let primaryError = null;
     try {
@@ -945,7 +950,7 @@ export class RemoteFleetSupervisor {
         );
         if (res?.response?.status === 200 && Array.isArray(res.response.body?.results)) {
           peerResponded = true;
-          return res.response.body.results;
+          return res.response.body.scoredResults ?? res.response.body.results;
         }
       } catch { /* fall through to state search for older node versions */ }
       try {
@@ -981,14 +986,15 @@ export class RemoteFleetSupervisor {
     }
 
     const ranked = rankCombinedSearchResults(
-      [...(primaryRes?.results ?? fallbackCachedResults), ...peerLists.flat()],
+      [...(primaryRes?.scoredResults ?? primaryRes?.results ?? fallbackCachedResults), ...peerLists.flat()],
       options?.query ?? ''
     );
+    const { scoredResults: _droppedScores, ...cleanPrimary } = primaryRes ?? {};
     return {
       query: String(options?.query ?? '').trim(),
       scannedAt: primaryRes?.scannedAt ?? this.state.snapshot?.at ?? null,
       scope: primaryRes?.scope ?? 'Peer fleet search (primary fleet computer offline).',
-      ...primaryRes,
+      ...cleanPrimary,
       results: ranked.slice(0, limit),
       total: ranked.length,
       ...(primaryError ? { partial: true, primaryError: primaryError.message } : {})

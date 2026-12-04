@@ -909,3 +909,51 @@ test("PR #455 Round 9 regressions: relocated Claude duplicate copies keep newest
   assert.match(nextOrdinary.results[0]?.audit?.outcome ?? "", /Fixed onyx_evolve_outcome permanently/);
   assert.match(supervisor.threadDetail(`codex:${evolveId}`)?.lastAgentMessage?.text ?? "", /Fixed onyx_evolve_outcome permanently/);
 });
+
+test("PR #455 Round 10 regressions: Claude uds: SendMessage extraction, deep archive preserves disk Claude audit, and federated search preserves hybrid semantic scores", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r10-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r10-home-"));
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  // 1. Claude transcript with uds: SendMessage final reply (and a subagent SendMessage that must be ignored)
+  // keeps accurate jobToBeDone & socket-delivered outcome even after deep search archive ingestion!
+  const claudeDir = path.join(home, ".claude", "projects", "-tmp-billing");
+  fs.mkdirSync(claudeDir, { recursive: true });
+  const sockId = "ffffffff-0000-1111-2222-333333333333";
+  fs.writeFileSync(path.join(claudeDir, `${sockId}.jsonl`), [
+    JSON.stringify({ type: "user", message: { content: "Reconcile topaz_duplicate_invoices ledger mismatch" } }),
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "I will investigate now." }] } }),
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "SendMessage", input: { to: "subagent:helper", message: "Internal subagent note must be ignored" } }] } }),
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "SendMessage", input: { to: "uds:/tmp/session.sock", message: "Duplicate topaz_duplicate_invoices fixed and reconciled." } }] } })
+  ].join("\n") + "\n");
+
+  const supervisor = new FleetSupervisor({ dataDir });
+  t.after(() => supervisor.stop());
+
+  const deepClaude = await supervisor.searchThreads({
+    query: "topaz_duplicate_invoices",
+    deep: true,
+    homeDir: home,
+    includeDisk: true,
+    includeRemotePaseoHosts: false
+  });
+  const hit = deepClaude.results.find((r) => r.key === `claude:${sockId}`);
+  assert.ok(hit);
+  assert.match(hit.audit.jobToBeDone, /Reconcile topaz_duplicate_invoices/i);
+  assert.match(hit.audit.outcome, /Duplicate topaz_duplicate_invoices fixed and reconciled/i);
+  assert.doesNotMatch(hit.audit.outcome, /Internal subagent note/i);
+
+  // 2. includeScores flows through createFleetCapability -> routes.js -> supervisor.searchThreads so federated search preserves semantic ranking.
+  const cap = createFleetCapability(supervisor);
+  const scoredRes = await cap.invoke("request", {
+    method: "GET",
+    path: "/fleet/api/search",
+    body: { query: "topaz_duplicate_invoices", includeScores: true, limit: 5 }
+  });
+  assert.equal(scoredRes.response.status, 200);
+  assert.equal(typeof scoredRes.response.body.results[0]?.score, "number");
+  assert.ok(scoredRes.response.body.results[0].score > 0);
+});

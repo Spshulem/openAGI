@@ -355,13 +355,14 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         const limit = Number(url?.searchParams?.get("limit") ?? 20);
         const deep = ["1", "true", "yes"].includes(String(url?.searchParams?.get("deep") ?? "").toLowerCase());
         const includeArchived = url?.searchParams?.get("includeArchived") !== "false";
+        const includeScores = ["1", "true", "yes"].includes(String(url?.searchParams?.get("includeScores") ?? "").toLowerCase());
         if (!query.trim() || query.length > 300 || !Number.isInteger(limit) || limit < 1 || limit > 50) {
           return fail(400, "Pass a query of 1-300 characters and a limit of 1-50.");
         }
         if (typeof supervisor.searchThreads !== "function") {
           return fail(503, "Update OpenAGI on the fleet computer to search conversations.");
         }
-        return ok(await supervisor.searchThreads({ query, limit, deep, includeArchived }));
+        return ok(await supervisor.searchThreads({ query, limit, deep, includeArchived, includeScores }));
       }
       if (parts.length === 2 && parts[0] === "search" && parts[1] === "index") {
         if (method !== "GET") return fail(405, "Use GET.");

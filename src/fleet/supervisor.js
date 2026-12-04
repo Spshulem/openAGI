@@ -5598,6 +5598,11 @@ export class FleetSupervisor {
       for (const key of archives.keys()) {
         const mergedThread = threads.get(key);
         if (!mergedThread) continue;
+        // Preserve structured disk-derived audits written by refreshLocalTranscripts()
+        // instead of overwriting them with generic query-excerpt archive rows.
+        const existingIndexed = this.sessionIndex.getSessionSync(key);
+        const isLive = this.lastThreads.has(key) || (state?.snapshot?.threads ?? []).some((t) => t?.key === key);
+        if (!isLive && existingIndexed?.transcriptPath) continue;
         this.recordDiscoveredThread(mergedThread);
         mergedDiscovered.push(mergedThread);
       }
