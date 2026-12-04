@@ -15,6 +15,7 @@ import { chmodOwnerOnly, ensureDir, readJsonFile, writeJsonAtomic } from "../fil
 import { cosine, createEmbedder, HashBagEmbedder } from "../embeddings.js";
 import { nowIso } from "../utils.js";
 import { clampText, openChatFor, redactSecrets } from "./contracts.js";
+import { isOwnerText } from "./sources/claude.js";
 import { cleanCodexUserText, userInputKind } from "./sources/codex.js";
 
 const TRANSCRIPT_WINDOW_BYTES = 2 * 1024 * 1024; // Bounded tail window like Paseo deep search
@@ -404,8 +405,15 @@ export function extractTranscriptParts(rawText, { isMarkdown = false } = {}) {
     try { obj = JSON.parse(trimmed); } catch { continue; }
     let content = null;
     let role = null;
-    if ((obj.type === "user" || obj.type === "assistant") && obj.message) {
-      role = obj.type;
+    let isClaudeUser = false;
+    if (obj.type === "assistant" && obj.message) {
+      role = "assistant";
+      content = obj.message.content;
+    } else if (obj.type === "user" && obj.message) {
+      // Match claudeConversation() in src/fleet/conversation.js: skip meta/compact-summary rows.
+      if (obj.isMeta || obj.isCompactSummary) continue;
+      role = "user";
+      isClaudeUser = true;
       content = obj.message.content;
     } else if (obj.type === "response_item" && obj.payload?.type === "message" && obj.payload.role === "assistant") {
       // Match src/fleet/sources/codex.js: response_item user rows carry injected
@@ -436,9 +444,13 @@ export function extractTranscriptParts(rawText, { isMarkdown = false } = {}) {
     }
     if (!text) continue;
     if (role === "user") {
-      if (userInputKind(text) !== "owner") continue;
-      text = cleanCodexUserText(text);
-      if (!text) continue;
+      if (isClaudeUser) {
+        if (!isOwnerText(obj, text)) continue;
+      } else {
+        if (userInputKind(text) !== "owner") continue;
+        text = cleanCodexUserText(text);
+        if (!text) continue;
+      }
     }
     const clean = redactSecrets(text).slice(0, 2000);
     if (entries.at(-1)?.text !== clean) entries.push({ role: role ?? "assistant", text: clean });

@@ -162,6 +162,9 @@ test("refreshLocalTranscripts indexes Codex + Claude JSONL with mtime caching an
     JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Patched LRU eviction in nebula_quantum_cache and opened org/repo#909" }] } })
   ].join("\n") + "\n");
   fs.writeFileSync(claudeFile, [
+    JSON.stringify({ type: "user", isMeta: true, message: { content: "Injected meta context that must not become jobToBeDone" } }),
+    JSON.stringify({ type: "user", isCompactSummary: true, message: { content: "Compacted session summary" } }),
+    JSON.stringify({ type: "user", message: { content: "<command-name>/clear</command-name>" } }),
     JSON.stringify({ type: "user", message: { content: "Investigate zephyr_oauth_pkce mobile sign-in loop" } }),
     JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Fixed PKCE verifier reuse on retry." }] } })
   ].join("\n") + "\n");
@@ -206,6 +209,9 @@ test("refreshLocalTranscripts indexes Codex + Claude JSONL with mtime caching an
   assert.equal(hit1.results[0]?.key, "paseo:srv.agent1");
   const hit2 = await index.searchHybrid("zephyr_oauth_pkce", { limit: 5 });
   assert.equal(hit2.results[0]?.key, `claude:${claudeId}`);
+  const claudeStored = await index.getSession(`claude:${claudeId}`);
+  assert.match(claudeStored.jobToBeDone, /zephyr_oauth_pkce/i);
+  assert.doesNotMatch(claudeStored.jobToBeDone, /Injected meta context/i);
 });
 
 test("FleetSupervisor.searchThreads uses fast Tier 1 index first, falls back to Tier 2 deep transcript search, and caches results for next Tier 1 hit", async (t) => {
