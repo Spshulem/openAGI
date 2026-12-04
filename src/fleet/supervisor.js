@@ -5199,6 +5199,21 @@ export class FleetSupervisor {
       return normalized;
     }
     const mergedPrRefs = [...new Set([...(thread.prRefs ?? []), ...(prev.prRefs ?? [])])];
+    const mergedMeta = {
+      ...(prev.meta ?? {}),
+      ...(thread.meta ?? {}),
+      aliases: [...new Set([...(prev.meta?.aliases ?? []), ...(thread.meta?.aliases ?? [])])],
+      conversation: (thread.meta?.conversation?.length ? thread.meta.conversation : prev.meta?.conversation) ?? []
+    };
+    // Clear stale sleeping marker when a fresh Paseo snapshot reports the session woke up.
+    if (
+      thread.kind === "paseo"
+      && thread.meta
+      && "updatedAt" in thread.meta
+      && !thread.meta.paseoClosed
+    ) {
+      delete mergedMeta.paseoClosed;
+    }
     const merged = {
       ...prev,
       ...thread,
@@ -5209,12 +5224,7 @@ export class FleetSupervisor {
       prRefs: mergedPrRefs,
       lastAgentText: thread.lastAgentText || prev.lastAgentText || "",
       lastAgentFull: thread.lastAgentFull || prev.lastAgentFull || "",
-      meta: {
-        ...(prev.meta ?? {}),
-        ...(thread.meta ?? {}),
-        aliases: [...new Set([...(prev.meta?.aliases ?? []), ...(thread.meta?.aliases ?? [])])],
-        conversation: (thread.meta?.conversation?.length ? thread.meta.conversation : prev.meta?.conversation) ?? []
-      }
+      meta: mergedMeta
     };
     setBounded(this.knownThreads, thread.key, merged);
     // Live inventory refreshes can arrive through listWorkspaces while the

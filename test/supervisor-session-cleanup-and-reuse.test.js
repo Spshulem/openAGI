@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { FleetStore } from "../src/fleet/store.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import {
   DEFAULT_CLOSEOUT_CHECKS,
   applyPreferencePatch,
@@ -1613,4 +1614,66 @@ test("Codex #449 Round 6 fix: require successful live refresh before safe archiv
   const forced = await sup.archiveSessions({ keys: [chatKey], force: true, confirmed: true });
   assert.equal(forced.ok, true);
   assert.equal(sup.archivedKeys.has(chatKey), true);
+});
+
+test("Codex #449 Round 7 fix: live running/waiting state takes precedence over cached paseoClosed sleeping marker", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const nowMs = Date.parse("2026-12-04T12:00:00Z");
+  const wokeKey = "paseo:srv_1.woken_from_sleep";
+
+  const sup = makeMockSupervisor(dir, {
+    threads: [{
+      key: wokeKey,
+      kind: "paseo",
+      id: "woken_from_sleep",
+      workspace: "openAGI",
+      title: "Previously sleeping session that woke up",
+      agentStatus: "idle",
+      state: "idle",
+      lastActivityAt: new Date(nowMs - 30 * 60_000).toISOString(),
+      meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI", paseoClosed: true }
+    }]
+  });
+  // Use real FleetSupervisor.prototype.recordDiscoveredThread cache merge semantics!
+  sup.recordDiscoveredThread = FleetSupervisor.prototype.recordDiscoveredThread.bind(sup);
+
+  const wakingFactory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "srv_1" }, hosts: [] }) },
+    agents: {
+      ref: () => ({
+        timeline: {
+          refetch: async () => ({
+            agent: {
+              id: "woken_from_sleep",
+              title: "Previously sleeping session that woke up",
+              cwd: "/home/dev/openAGI",
+              status: "running",
+              activeTurn: { id: "turn_woke_1", startedAt: new Date(nowMs - 3_000).toISOString() },
+              updatedAt: new Date(nowMs - 3_000).toISOString()
+            },
+            entries: [
+              { timestamp: new Date(nowMs - 4_000).toISOString(), item: { type: "user_message", text: "Resume work" } }
+            ]
+          })
+        }
+      })
+    }
+  });
+  sup.readChatTranscript = (opts) => readChatTranscript(sup, { ...opts, factory: wakingFactory });
+
+  // Even when requireCloseout=false is explicitly waived, non-forced archive MUST STILL block
+  // on the running guard rather than seeing the stale paseoClosed sleeping flag!
+  const blockedWoken = await sup.archiveSessions({
+    keys: [wokeKey],
+    requireCloseout: false,
+    force: false,
+    confirmed: true
+  });
+  assert.equal(blockedWoken.ok, false);
+  assert.equal(blockedWoken.results[0].status, "blocked_running");
+  assert.equal(sup.archivedKeys.has(wokeKey), false);
+  assert.equal(sup.knownThreads.get(wokeKey)?.meta?.paseoClosed, undefined);
 });

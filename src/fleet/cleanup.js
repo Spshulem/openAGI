@@ -182,9 +182,9 @@ function normalizedAgentStatus(thread) {
   if (!thread) return "unknown";
   if (thread.archived || thread.state === "archived") return "archived";
   const raw = String(thread.agentStatus ?? thread.state ?? "unknown").trim().toLowerCase();
-  if (raw === "closed" || thread.meta?.paseoClosed) return "sleeping";
   if (raw === "running" || thread.live || thread.meta?.settings?.busy === true) return "running";
   if (raw === "waiting" || thread.meta?.pendingPermission || thread.meta?.pendingCard || thread.meta?.blockedOnOwner) return "waiting";
+  if (raw === "closed" || thread.meta?.paseoClosed) return "sleeping";
   if (raw === "error" || thread.error) return "error";
   if (raw === "idle" || raw === "done" || raw === "idle-no-pr") return "idle";
   return raw || "unknown";
@@ -219,20 +219,30 @@ function mergeHydratedThread(baseThread, refreshedKnown, transcript, key) {
     (max, m) => Math.max(max, toMs(m?.at ?? m?.timestamp ?? m?.createdAt, 0)),
     0
   );
+  const clearStaleClosed = Boolean(
+    liveStatus && ["running", "waiting", "idle", "error", "stalled"].includes(liveStatus)
+  );
+  const nextMeta = (transcript.pendingPermission || transcript.pendingCard || (clearStaleClosed && merged.meta?.paseoClosed))
+    ? (() => {
+        const meta = {
+          ...(baseThread?.meta ?? {}),
+          ...(refreshedKnown?.meta ?? {}),
+          ...(transcript.pendingPermission || transcript.pendingCard
+            ? {
+                pendingPermission: transcript.pendingPermission ?? refreshedKnown?.meta?.pendingPermission ?? null,
+                pendingCard: transcript.pendingCard ?? refreshedKnown?.meta?.pendingCard ?? null
+              }
+            : {})
+        };
+        if (clearStaleClosed) delete meta.paseoClosed;
+        return meta;
+      })()
+    : null;
   return {
     ...merged,
     ...(shouldApplyLiveStatus ? { agentStatus: liveStatus } : {}),
     ...(transcript.archived === true || liveStatus === "archived" ? { archived: true } : {}),
-    ...(transcript.pendingPermission || transcript.pendingCard
-      ? {
-          meta: {
-            ...(baseThread?.meta ?? {}),
-            ...(refreshedKnown?.meta ?? {}),
-            pendingPermission: transcript.pendingPermission ?? refreshedKnown?.meta?.pendingPermission ?? null,
-            pendingCard: transcript.pendingCard ?? refreshedKnown?.meta?.pendingCard ?? null
-          }
-        }
-      : {}),
+    ...(nextMeta ? { meta: nextMeta } : {}),
     ...(newestMsgMs > toMs(merged.lastActivityAt, 0) ? { lastActivityAt: new Date(newestMsgMs).toISOString() } : {})
   };
 }
