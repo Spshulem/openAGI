@@ -1308,3 +1308,129 @@ test("Codex #449 Round 3 fixes: BM25 recall rejects conflicting repos, transcrip
   });
   assert.equal(matchingUrlHit?.thread?.key, pr456Key);
 });
+
+test("Codex #449 Round 4 fixes: prefer complete reply on equal timestamps and block safe archiving with queued owner instructions", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const nowMs = Date.parse("2026-12-04T12:00:00Z");
+
+  // 1. Long reply (>900 chars) where lastAgentText only keeps the tail ("CLOSEOUT_STATUS: READY_TO_ARCHIVE")
+  //    while meta.conversation / hydrated messages hold the complete reply beginning with a caveat
+  //    at the exact same timestamp MUST prefer the complete copy and classify as has_remaining_work!
+  const longKey = "paseo:srv_1.long_reply";
+  const replyAtIso = new Date(nowMs - 60_000).toISOString();
+  const filler = "Verified unit tests and merged PR cleanly. ".repeat(35);
+  const fullReply = `Still pending release artifact upload.\n${filler}\nCLOSEOUT_STATUS: READY_TO_ARCHIVE`;
+  const truncatedTail = fullReply.slice(-900);
+  assert.doesNotMatch(truncatedTail, /Still pending release artifact upload/i);
+
+  const supLong = makeMockSupervisor(dir, {
+    threads: [{
+      key: longKey,
+      kind: "paseo",
+      id: "long_reply",
+      workspace: "openAGI",
+      title: "Long reply close-out",
+      agentStatus: "idle",
+      state: "done",
+      lastAgentAt: replyAtIso,
+      lastAgentText: truncatedTail,
+      lastActivityAt: replyAtIso,
+      meta: {
+        serverId: "srv_1",
+        paseoCwd: "/home/dev/openAGI",
+        conversation: [
+          { role: "assistant", at: replyAtIso, text: fullReply }
+        ]
+      }
+    }]
+  });
+  const baseChecklist = resolveCloseoutChecklist(supLong.store.preferences());
+  supLong.store.recordCloseoutRequest(longKey, { checklist: baseChecklist, at: nowMs - 120_000 });
+
+  const evalLong = evaluateCloseoutForThread(supLong.knownThreads.get(longKey), supLong.store, {
+    requiredChecklist: baseChecklist,
+    nowMs
+  });
+  assert.equal(evalLong.status, "has_remaining_work");
+
+  // Also verify same-timestamp hydration downgrade: if a prior READY verdict was cached from a
+  // truncated snapshot before hydration, hydrating the fuller text at the same timestamp downgrades it!
+  const hydrateKey = "paseo:srv_1.long_hydrate";
+  const supHydrateLong = makeMockSupervisor(dir, {
+    threads: [{
+      key: hydrateKey,
+      kind: "paseo",
+      id: "long_hydrate",
+      workspace: "openAGI",
+      title: "Hydrated long reply",
+      agentStatus: "idle",
+      state: "done",
+      lastAgentAt: replyAtIso,
+      lastAgentText: truncatedTail,
+      lastActivityAt: replyAtIso,
+      meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI" }
+    }]
+  });
+  supHydrateLong.store.recordCloseoutRequest(hydrateKey, { checklist: baseChecklist, at: nowMs - 120_000 });
+  supHydrateLong.store.recordCloseoutVerdict(hydrateKey, {
+    status: "ready_to_archive",
+    repliedAt: replyAtIso,
+    replySnippet: truncatedTail,
+    at: nowMs - 50_000
+  });
+  supHydrateLong.readChatTranscript = async () => ({
+    key: hydrateKey,
+    status: "idle",
+    messages: [{ role: "assistant", at: replyAtIso, text: fullReply }]
+  });
+  const blockedLong = await supHydrateLong.archiveSessions({ keys: [hydrateKey], confirmed: true });
+  assert.equal(blockedLong.ok, false);
+  assert.equal(blockedLong.results[0].status, "blocked_remaining_work");
+  assert.equal(supHydrateLong.archivedKeys.has(hydrateKey), false);
+
+  // 2. Queued owner follow-up instructions pending drain MUST exclude the session from cleanup
+  //    candidates and block non-forced archiveSessions with blocked_queued_owner_messages!
+  const queuedKey = "paseo:srv_1.queued_owner_work";
+  const supQueued = makeMockSupervisor(dir, {
+    threads: [{
+      key: queuedKey,
+      kind: "paseo",
+      id: "queued_owner_work",
+      workspace: "openAGI",
+      title: "Chat with queued follow-up",
+      agentStatus: "idle",
+      state: "done",
+      lastAgentAt: replyAtIso,
+      lastAgentText: "Everything done.\nCLOSEOUT_STATUS: READY_TO_ARCHIVE",
+      lastActivityAt: replyAtIso,
+      meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI" }
+    }]
+  });
+  supQueued.store.markSessionCreated(queuedKey, { source: "supervisor-start", workspace: "openAGI" });
+  supQueued.store.recordCloseoutRequest(queuedKey, { checklist: baseChecklist, at: nowMs - 120_000 });
+  supQueued.store.recordCloseoutVerdict(queuedKey, {
+    status: "ready_to_archive",
+    repliedAt: replyAtIso,
+    replySnippet: "Everything done. CLOSEOUT_STATUS: READY_TO_ARCHIVE",
+    at: nowMs - 50_000
+  });
+  supQueued.store.enqueueOwnerMessage({
+    threadKey: queuedKey,
+    message: "Before finishing, also backport the fix to the v1.2 branch."
+  });
+
+  const candsWithQueue = await supQueued.listCleanupCandidates();
+  assert.equal(candsWithQueue.candidates.length, 0);
+
+  const blockedQueued = await supQueued.archiveSessions({ keys: [queuedKey], confirmed: true });
+  assert.equal(blockedQueued.ok, false);
+  assert.equal(blockedQueued.results[0].status, "blocked_queued_owner_messages");
+  assert.equal(blockedQueued.results[0].queuedCount, 1);
+  assert.equal(supQueued.archivedKeys.has(queuedKey), false);
+
+  // Explicit force=true still overrides when confirmed by the owner.
+  const forcedQueued = await supQueued.archiveSessions({ keys: [queuedKey], force: true, confirmed: true });
+  assert.equal(forcedQueued.ok, true);
+  assert.equal(supQueued.archivedKeys.has(queuedKey), true);
+});

@@ -222,8 +222,10 @@ function latestAssistantReplyAfter(thread, sinceMs, extraMessages = null) {
     if (!clean || ms <= sinceMs) return;
     candidates.push({ ms, at: new Date(ms).toISOString(), text: clean });
   };
-  if (thread?.lastAgentText && thread?.lastAgentAt) {
-    push(thread.lastAgentAt, thread.lastAgentText);
+  if (thread?.lastAgentAt) {
+    if (thread?.lastAgentFull) push(thread.lastAgentAt, thread.lastAgentFull);
+    if (thread?.lastAgentTail) push(thread.lastAgentAt, thread.lastAgentTail);
+    if (thread?.lastAgentText) push(thread.lastAgentAt, thread.lastAgentText);
   }
   const conv = Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
   for (const msg of conv) {
@@ -234,8 +236,23 @@ function latestAssistantReplyAfter(thread, sinceMs, extraMessages = null) {
     if (!msg || !["assistant", "agent"].includes(String(msg.role ?? "").toLowerCase())) continue;
     push(msg.at ?? msg.timestamp ?? msg.createdAt, msg.text ?? msg.content);
   }
-  candidates.sort((a, b) => b.ms - a.ms);
+  // Prefer the newest reply; when timestamps tie (e.g. truncated lastAgentText vs
+  // complete lastAgentFull / meta.conversation / hydrated transcript), prefer the
+  // longest/most complete copy so early caveats are never dropped.
+  candidates.sort((a, b) => (b.ms - a.ms) || (b.text.length - a.text.length));
   return candidates[0] ?? null;
+}
+
+function queuedOwnerMessagesForThread(store, key) {
+  if (!key || typeof store?.queuedOwnerMessages !== "function") return [];
+  const list = store.queuedOwnerMessages(key);
+  return Array.isArray(list) ? list : [];
+}
+
+function hasQueuedOwnerFollowup(store, key) {
+  return queuedOwnerMessagesForThread(store, key).some(
+    (entry) => !/Close-out check before archiving this chat/i.test(String(entry?.message ?? ""))
+  );
 }
 
 function latestUserMessageAfter(thread, sinceMs, extraMessages = null) {
@@ -384,38 +401,48 @@ export function evaluateCloseoutForThread(
     };
   }
 
-  // Check for a fresh reply when awaiting one (or if a newer reply arrived after an earlier verdict).
-  const replyCutoff = Math.max(reqMs, toMs(record.repliedAt, 0));
-  const freshReply = latestAssistantReplyAfter(thread, replyCutoff, extraMessages);
-  if (freshReply) {
-    const classified = classifyCloseoutReply(freshReply.text);
-    const updated = store?.recordCloseoutVerdict?.(key, {
-      status: classified.status,
-      repliedAt: freshReply.at,
-      replySnippet: freshReply.text,
-      at: nowMs
-    });
-    if (updated) effective = updated;
-    else {
-      effective = {
-        ...effective,
+  // Check for a fresh reply when awaiting one (or if a newer/more complete copy
+  // arrived after an earlier verdict).
+  const prevRepliedMs = toMs(record.repliedAt, 0);
+  const bestReply = latestAssistantReplyAfter(thread, reqMs, extraMessages);
+  const isNewerReply = Boolean(bestReply && bestReply.ms > prevRepliedMs);
+  const isSameTimestampRecheck = Boolean(
+    bestReply && bestReply.ms === prevRepliedMs && effective.status === "ready_to_archive"
+  );
+  if (isNewerReply || isSameTimestampRecheck) {
+    const classified = classifyCloseoutReply(bestReply.text);
+    if (isNewerReply || classified.status !== "ready_to_archive") {
+      const updated = store?.recordCloseoutVerdict?.(key, {
         status: classified.status,
-        repliedAt: freshReply.at,
-        replySnippet: clampText(redactSecrets(freshReply.text), 400),
-        verifiedAt: classified.status === "ready_to_archive" ? new Date(nowMs).toISOString() : null
-      };
+        repliedAt: bestReply.at,
+        replySnippet: bestReply.text,
+        at: nowMs
+      });
+      if (updated) effective = updated;
+      else {
+        effective = {
+          ...effective,
+          status: classified.status,
+          repliedAt: bestReply.at,
+          replySnippet: clampText(redactSecrets(bestReply.text), 400),
+          verifiedAt: classified.status === "ready_to_archive" ? new Date(nowMs).toISOString() : null
+        };
+      }
     }
   }
 
   // Invalidate a prior READY verdict if the chat received new user work after the
-  // close-out reply or if the owner added new required close-out checks since the
-  // check was requested. Use `repliedAt` (not observation time `verifiedAt`) so
-  // user activity between the agent's reply and our poll is always detected.
+  // close-out reply, still has queued owner follow-ups pending delivery, or if
+  // the owner added new required close-out checks since the check was requested.
+  // Use `repliedAt` (not observation time `verifiedAt`) so user activity between
+  // the agent's reply and our poll is always detected.
   let staleReason = null;
   if (effective.status === "ready_to_archive") {
     const replyMs = toMs(effective.repliedAt, 0) || reqMs;
     const newerActivityMs = latestActivityAfter(thread, replyMs + CLOSEOUT_ACTIVITY_SKEW_MS, extraMessages);
-    if (newerActivityMs > 0) {
+    if (hasQueuedOwnerFollowup(store, key)) {
+      staleReason = "queued_owner_messages";
+    } else if (newerActivityMs > 0) {
       staleReason = "new_activity_after_closeout";
     } else if (!checklistCoversRequired(effective.checklist, requiredChecklist)) {
       staleReason = "checklist_updated";
@@ -516,6 +543,7 @@ export async function listCleanupCandidates(
 
     const status = normalizedAgentStatus(thread);
     if (status === "running" || status === "waiting") continue;
+    if (hasQueuedOwnerFollowup(supervisor?.store, key)) continue;
 
     const createdBySupervisor = isSupervisorCreatedThread(thread, supervisor?.store);
     if (onlyCreatedBySupervisor && !createdBySupervisor) continue;
@@ -646,6 +674,7 @@ export function summarizeCleanupForStatus(supervisor) {
     if (isProtectedSelfThread(thread, supervisor)) continue;
     const status = normalizedAgentStatus(thread);
     if (status === "running" || status === "waiting") continue;
+    if (hasQueuedOwnerFollowup(supervisor?.store, key)) continue;
 
     const prStates = threadPrStates(thread, prsByRef);
     const openOrUnknownPrs = prStates.filter((p) => p.state === "OPEN" || p.state === "UNKNOWN");
@@ -879,6 +908,18 @@ export async function archiveSessions(
         detail: status === "waiting"
           ? "Session is waiting on an open permission/decision prompt. Resolve it first or pass force=true."
           : "Session is actively running a turn. Wait for it to finish or pass force=true."
+      });
+      continue;
+    }
+
+    const queuedOwnerMsgs = queuedOwnerMessagesForThread(supervisor?.store, key);
+    if (queuedOwnerMsgs.length > 0 && !force) {
+      results.push({
+        key,
+        ok: false,
+        status: "blocked_queued_owner_messages",
+        queuedCount: queuedOwnerMsgs.length,
+        detail: `${queuedOwnerMsgs.length} queued owner instruction(s) are still pending delivery to this session. Deliver or cancel them first, or pass force=true.`
       });
       continue;
     }
