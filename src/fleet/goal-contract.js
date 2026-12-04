@@ -18,6 +18,7 @@ const MAX_CONTRACTS = 300;
 export const DEFAULT_MAX_GOAL_CONTINUATIONS = 2;
 
 const TRAINING_RE = /\b(?:train(?:ing)?|fine[- ]?tun\w*|custom\s+(?:small\s+)?model|benchmark\w*|eval(?:uation)?|holdout|adapter|thesis\s+(?:goal|milestone)|self[- ]?directed\s+controller|\bE[0-4]\b)\b/i;
+const STORE_SUBMISSION_RE = /\b(?:app\s+store|play\s+store|testflight|slack\s+(?:marketplace|app\s+directory|submission)|resubmit\s+(?:your\s+)?app|submit\s+(?:for|to)\s+(?:app\s+store\s+|play\s+store\s+|slack\s+)?review|waiting\s+for\s+review|(?:app\s+store|play\s+store|store)\s+screenshots?)\b/i;
 const SHIP_AND_QA_RE = /\b(?:deploy(?:\s+it|\s+to\s+(?:staging|prod(?:uction)?))?|qa\b|test\s+(?:it\s+)?(?:on\s+)?(?:staging|prod|live)|end[- ]to[- ]end|broad\s+production\s+launch|merge\s+(?:it\s+)?and\s+ship|ship\s+it|rollout|feature\s+flag|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?globally)\b/i;
 const FEATURE_FLAG_RE = /\b(?:feature\s+flag|flag\s+(?:rollout|enablement|change)|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?(?:globally|for\s+everyone)|broad\s+(?:production\s+)?(?:launch|enablement|rollout))\b/i;
 const RESEARCH_RE = /\b(?:research|comparison\s+guide|audit\s+report|roadmap\s+report|patentability|draft\s+doc|spec\s+review|investigat(?:e|ion))\b/i;
@@ -30,8 +31,11 @@ const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|loo
 const DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|redeployed\b|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod))\b/i;
 const DEPLOY_NOT_STARTED_RE = /\b(?:deploy(?:ment)?\s+(?:has\s+not\s+started|hasn['’]?t\s+started|never\s+started|not\s+(?:yet\s+)?(?:started|done|run|completed))|not\s+(?:yet\s+)?deployed|qa\s+passed\s+locally|tested\s+locally\s+only)\b/i;
 const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|verified\s+(?:end[- ]to[- ]end|on\s+staging|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
-const QA_BUGS_FOUND_RE = /\b(?:qa\s+(?:found|caught|failed|hit)|bugs?\s+(?:found|remaining|during\s+qa)|failed\s+(?:on\s+staging|during\s+qa|live\s+qa)|still\s+broken\s+on\s+staging|regression\s+found\s+in\s+qa)\b/i;
+const QA_BUGS_FOUND_RE = /\b(?:qa\s+(?:found|caught|failed|hit)|(?<!\b(?:0|zero|no)\s+)(?:bugs?|regressions?)\s+(?:found|remaining|during\s+qa)|failed\s+(?:on\s+staging|during\s+qa|live\s+qa)|still\s+broken\s+on\s+staging|regression\s+found\s+in\s+qa)\b/i;
 const GLOBAL_ROLLOUT_DONE_RE = /\b(?:enabled|turned\s+on|rolled\s+out)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)\b/i;
+const SUBMISSION_WAITING_FOR_REVIEW_RE = /\b(?:waiting\s+for\s+review|submitted\s+(?:for|to)\s+(?:app\s+store|play\s+store|slack|testflight)?\s*review|resubmitted\s+(?:to|for)\s+(?:slack|app\s+store|play\s+store)|uploaded\s+to\s+testflight\b[^.!?\n]{0,60}\b(?:valid|ready|distributed|internal))\b/i;
+const SUBMISSION_INCOMPLETE_RE = /\b(?:jobs?\s+were\s+skipped|no\s+(?:retry\s+)?upload\s+occurred|still\s+shows?\s+[“"'`]?resubmit\s+your\s+app|not\s+(?:yet\s+)?submitted|screenshots?\s+(?:are\s+)?(?:missing|not\s+(?:yet\s+)?(?:captured|updated|uploaded))|archive\s+(?:was\s+)?skipped|upload\s+(?:was\s+)?skipped|has\s+not\s+been\s+(?:submitted|uploaded|resubmitted)|remains?\s+unsubmitted)\b/i;
+const SUBMISSION_READY_TO_SUBMIT_RE = /\b(?:screenshots?\s+(?:are\s+)?(?:ready|uploaded|updated)\s+and\s+(?:build|package)\s+(?:is\s+)?ready|build\s+(?:is\s+)?(?:ready|uploaded|valid)\s+for\s+(?:store\s+)?(?:submission|review)|ready\s+to\s+(?:submit|resubmit)\s+(?:for|to)\s+(?:app\s+store|play\s+store|slack)?\s*review)\b/i;
 const PR_MERGED_TEXT_RE = /\b(?:squash[- ]?merged|merged\s+(?:into\s+main|cleanly|pr\s*#?\d+)|pr\s*#?\d+\s+(?:is\s+)?merged)\b/i;
 const CI_VERIFIED_RE = /\b(?:ci\s+(?:is\s+)?green|all\s+(?:\d+\s+)?(?:tests?|checks?|suites?)\s+pass(?:ed|ing)?|pr\s*#?\d+\s+(?:opened|updated|ready))\b/i;
 const CONFUSED_OR_FRUSTRATED_RE = /\b(?:i['’]?m\s+(?:confused|unsure|stuck|not\s+sure\s+which)|unclear\s+which\s+(?:direction|approach|option)|contradictory\s+requirements?|need\s+(?:your|owner)\s+(?:clarification|guidance|direction)\s+before\s+continuing)\b/i;
@@ -126,6 +130,9 @@ function stagesForWorkflow(workflowKind, { featureFlagRollout = false } = {}) {
   if (workflowKind === "training_benchmark") {
     return ["train_and_eval", "verify_benchmarks"];
   }
+  if (workflowKind === "store_submission") {
+    return ["prepare_assets_and_screenshots", "build_and_upload", "submit_for_review", "waiting_for_review"];
+  }
   return ["execute_goal", "verify_completion"];
 }
 
@@ -170,6 +177,7 @@ export function deriveGoalContract(
   let workflowKind = existingContract?.workflowKind ?? null;
   if (!workflowKind || workflowKind === "general") {
     if (TRAINING_RE.test(combinedIntent)) workflowKind = "training_benchmark";
+    else if (STORE_SUBMISSION_RE.test(combinedIntent)) workflowKind = "store_submission";
     else if (SHIP_AND_QA_RE.test(combinedIntent)) workflowKind = "ship_and_qa";
     else if (pr || thread?.prRefs?.length || CODE_PR_RE.test(combinedIntent)) workflowKind = "code_pr";
     else if (RESEARCH_RE.test(combinedIntent)) workflowKind = "research_report";
@@ -206,6 +214,18 @@ export function deriveGoalContract(
   for (const ms of extractedMilestones) {
     milestoneMap.set(ms.label.toLowerCase(), ms);
   }
+  // When a subsequent report explicitly declares full goal completion without
+  // naming any open/blocked milestone, reconcile previously open milestones to done.
+  const hasNewOpenOrBlocked = extractedMilestones.some((m) => m.status === "open" || m.status === "blocked_on_owner")
+    || OPEN_MILESTONE_SIGNAL_RE.test(latestReport)
+    || OWNER_UNLOCK_BLOCK_RE.test(latestReport);
+  if (FULL_GOAL_DONE_RE.test(latestReport) && !hasNewOpenOrBlocked) {
+    for (const [k, ms] of milestoneMap.entries()) {
+      if (ms.status === "open") {
+        milestoneMap.set(k, { ...ms, status: "done", detail: "Completed per explicit goal verification report." });
+      }
+    }
+  }
   const milestones = [...milestoneMap.values()].slice(0, 12);
 
   const autoContinue = existingContract?.autoContinue === false
@@ -226,7 +246,9 @@ export function deriveGoalContract(
             ? `Complete implementation, CI/review, owner-approved merge, deploy, QA verification, and fix any QA bugs${featureFlagRollout ? " before asking owner to enable the feature flag globally" : ""}.`
             : workflowKind === "training_benchmark"
               ? "Complete all in-scope training runs, benchmarks, and target milestones (or surface the exact owner unlock if blocked)."
-              : "Complete all in-scope work and verification until ready for owner review/sign-off."),
+              : workflowKind === "store_submission"
+                ? "Prepare required screenshots/assets, complete build/archive/upload, and drive submission through to Waiting for Review (asking owner before public store submission)."
+                : "Complete all in-scope work and verification until ready for owner review/sign-off."),
       280
     ),
     workflowKind,
@@ -255,6 +277,8 @@ function buildGoalContinuationMessage(contract, { nextStage, openMilestones = []
     fix_qa_bugs: "QA uncovered bugs or failures. Diagnose and fix those bugs, re-verify, and re-run QA until everything passes cleanly.",
     train_and_eval: "The previous sub-step finished, but the overall training/benchmark goal is still incomplete.",
     verify_benchmarks: "Verify all remaining in-scope benchmarks and gates end to end.",
+    prepare_assets_and_screenshots: "Required screenshots, demo recordings, or listing assets for this submission are still incomplete. Capture, verify, and upload the missing assets before stopping.",
+    build_and_upload: "The archive, signing, or build upload step was skipped or incomplete. Complete the build and upload so the submission package is verified ready for review.",
     remaining_milestones: "The previous sub-step finished, but in-scope milestones are still open.",
     execute_goal: "The previous sub-step finished, but the overall in-scope goal is not yet verified complete."
   };
@@ -324,7 +348,51 @@ export function evaluateGoalCompletion(
     };
   }
 
-  // 2. Workflow-stage verification for `ship_and_qa` pipelines (Fix -> CI -> Merge -> Deploy -> QA -> Fix QA Bugs -> Global Rollout).
+  // 2. Workflow-stage verification for `store_submission` pipelines
+  //    (Screenshots/Assets -> Build & Upload -> Owner Submit Gate -> Waiting for Review).
+  if (contract.workflowKind === "store_submission") {
+    const waitingForReview = SUBMISSION_WAITING_FOR_REVIEW_RE.test(latestText);
+    const incompleteSubmission = SUBMISSION_INCOMPLETE_RE.test(latestText);
+    const readyToSubmit = SUBMISSION_READY_TO_SUBMIT_RE.test(latestText);
+
+    if (waitingForReview && !incompleteSubmission) {
+      return {
+        verdict: "verified_done",
+        currentStage: "waiting_for_review",
+        openMilestones: [],
+        reason: "submission is uploaded and waiting for store review"
+      };
+    }
+
+    if (incompleteSubmission) {
+      const nextStage = /\b(?:screenshot|recording|demo\s+video|listing|metadata)\b/i.test(latestText)
+        ? "prepare_assets_and_screenshots"
+        : "build_and_upload";
+      return makeContinuationOrEscalate(contract, {
+        currentStage: nextStage,
+        nextStage,
+        openMilestones,
+        maxContinuations,
+        reason: nextStage === "prepare_assets_and_screenshots"
+          ? "submission screenshots/assets are still missing or unsubmitted"
+          : "archive/signing/upload job was skipped or build is not yet uploaded"
+      });
+    }
+
+    if (readyToSubmit) {
+      return {
+        verdict: "awaiting_owner_gate",
+        currentStage: "submit_for_review",
+        ownerGate: "store_submit",
+        openMilestones: [],
+        blockedReason: `Assets and build are ready for "${cleanLine(contract.title, 60)}". Submit for store review now?`,
+        reason: "submission package ready; awaiting owner sign-off to submit for public review",
+        ownerBlocker: true
+      };
+    }
+  }
+
+  // 3. Workflow-stage verification for `ship_and_qa` pipelines (Fix -> CI -> Merge -> Deploy -> QA -> Fix QA Bugs -> Global Rollout).
   if (contract.workflowKind === "ship_and_qa") {
     const prMerged = pr?.state === "MERGED" || PR_MERGED_TEXT_RE.test(latestText);
     const prOpenGreen = pr?.state === "OPEN" && pr?.ci?.state === "SUCCESS" && Number(pr?.unresolvedThreads ?? 0) === 0;
@@ -333,9 +401,18 @@ export function evaluateGoalCompletion(
     const deployed = (Boolean(contract.deployedConfirmed) || deployedNow) && !deployNotStarted;
     const qaPassed = QA_PASSED_RE.test(latestText);
     const qaBugs = QA_BUGS_FOUND_RE.test(latestText);
+    const qaSentences = latestText.split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+    let lastQaBugIdx = -1;
+    let lastQaCleanIdx = -1;
+    for (let idx = 0; idx < qaSentences.length; idx += 1) {
+      if (QA_BUGS_FOUND_RE.test(qaSentences[idx])) lastQaBugIdx = idx;
+      if (QA_PASSED_RE.test(qaSentences[idx]) && !QA_BUGS_FOUND_RE.test(qaSentences[idx])) lastQaCleanIdx = idx;
+    }
+    const zeroBugsConfirmed = /\b(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)\s+(?:found|remaining|left)\b/i.test(latestText);
+    const hasUnresolvedQaBugs = qaBugs && !(lastQaCleanIdx > lastQaBugIdx && zeroBugsConfirmed);
 
-    // 2a. Global rollout already completed (requires deployment evidence) -> verified_done!
-    if (GLOBAL_ROLLOUT_DONE_RE.test(latestText) && deployed && !qaBugs) {
+    // 3a. Global rollout already completed (requires deployment evidence and no unresolved QA failures) -> verified_done!
+    if (GLOBAL_ROLLOUT_DONE_RE.test(latestText) && deployed && !hasUnresolvedQaBugs) {
       return {
         verdict: "verified_done",
         currentStage: "verified_done",
@@ -344,8 +421,8 @@ export function evaluateGoalCompletion(
       };
     }
 
-    // 2b. QA found bugs -> keep going to fix bugs & re-QA!
-    if (qaBugs && !qaPassed) {
+    // 3b. QA found unresolved bugs (even if another part of QA passed!) -> keep going to fix bugs & re-QA!
+    if (hasUnresolvedQaBugs) {
       return makeContinuationOrEscalate(contract, {
         currentStage: "qa",
         nextStage: "fix_qa_bugs",
@@ -355,8 +432,8 @@ export function evaluateGoalCompletion(
       });
     }
 
-    // 2c. QA passed cleanly AGAINST A DEPLOYED BUILD!
-    if (qaPassed && deployed) {
+    // 3c. QA passed cleanly AGAINST A DEPLOYED BUILD with no unresolved failures!
+    if (qaPassed && deployed && !hasUnresolvedQaBugs) {
       if (contract.featureFlagRollout) {
         return {
           verdict: "awaiting_owner_gate",

@@ -371,6 +371,205 @@ test("PR #459 Round 1 regressions: deliberateStop, deploy revocation, noted stat
   );
 });
 
+test("GoalContract drives store_submission pipelines (BB Recorder TestFlight, Defense Chronicles screenshots, Slack resubmit) and stops only at Waiting for Review or Hard Red-Line store submit gate", (t) => {
+  const dir = tmpDir("openagi-goal-store-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new GoalContractStore({ dir });
+
+  // 1. BB Recorder skipped TestFlight upload -> MUST continue build_and_upload instead of stopping as "Got it"!
+  const bbThread = {
+    key: "paseo:srv_local.bb_rec_1",
+    title: "Coordinate BB Recorder TestFlight submission",
+    lastUserText: "Build, sign, and upload BB Recorder to TestFlight and submit for App Store review.",
+    lastAgentFull: "Inventory updated; archive, sign/upload, and finalize-TestFlight jobs were skipped. No retry upload occurred.",
+    agentStatus: "idle"
+  };
+  const bbContract = store.syncThread(bbThread);
+  assert.equal(bbContract.workflowKind, "store_submission");
+  const bbVerdict = evaluateGoalCompletion(bbContract, bbThread);
+  assert.equal(bbVerdict.verdict, "continue_goal");
+  assert.equal(bbVerdict.nextStage, "build_and_upload");
+
+  // 2. Slack Marketplace still showing "Resubmit your app" + missing demo recording -> continue prepare_assets_and_screenshots!
+  const slackThread = {
+    key: "paseo:srv_local.slack_sub_1",
+    title: "Fix Slack marketplace submission",
+    lastUserText: "Fix and resubmit the Slack marketplace app submission with updated demo recording.",
+    lastAgentFull: "Slack still shows \"Resubmit your app.\" The recording has not been submitted yet.",
+    agentStatus: "idle"
+  };
+  const slackContract = store.syncThread(slackThread);
+  assert.equal(slackContract.workflowKind, "store_submission");
+  const slackVerdict = evaluateGoalCompletion(slackContract, slackThread);
+  assert.equal(slackVerdict.verdict, "continue_goal");
+  assert.equal(slackVerdict.nextStage, "prepare_assets_and_screenshots");
+
+  // 3. Defense Chronicles screenshots & build ready -> Hard Red Line owner store_submit gate (never silently submits publicly)!
+  const defReady = {
+    key: "paseo:srv_local.defense_sub_1",
+    title: "Defense Chronicles App Store Submission",
+    lastUserText: "Update Defense Chronicles App Store screenshots and submit for App Store review.",
+    lastAgentFull: "App Store screenshots are uploaded and build is valid for store submission. Ready to submit for App Store review.",
+    agentStatus: "idle"
+  };
+  const defContract = store.syncThread(defReady);
+  const defGate = evaluateGoalCompletion(defContract, defReady);
+  assert.equal(defGate.verdict, "awaiting_owner_gate");
+  assert.equal(defGate.ownerGate, "store_submit");
+  assert.equal(defGate.ownerBlocker, true);
+
+  // 4. Submitted & Waiting for Review -> verified_done!
+  const defDone = { ...defReady, lastAgentFull: "Defense Chronicles 1.4 (210) is submitted for App Store review and now Waiting for Review." };
+  const defDoneVerdict = evaluateGoalCompletion(store.syncThread(defDone), defDone);
+  assert.equal(defDoneVerdict.verdict, "verified_done");
+});
+
+test("PR #459 Round 2 regressions: mixed QA pass+fail, persisted milestone reconciliation, post-merge settled-PR exemption, and Decisions firewall on owner gates", async (t) => {
+  const dir = tmpDir("openagi-goal-r2-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new GoalContractStore({ dir });
+
+  // 1. Mixed deployed QA report ("QA passed for login. QA found 2 regressions in checkout.") MUST continue to fix_qa_bugs (NEVER verified_done or global rollout!).
+  const prMerged = { ref: "acme/app#123", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const mixedQaThread = {
+    key: "paseo:srv_local.mixed_qa",
+    title: "Checkout Search Rollout",
+    lastUserText: "Merge it and ship it, deploy to staging and QA PR #123, then ask me before turning on the feature flag globally.",
+    lastAgentFull: "Deployed to staging. QA passed for login. QA found 2 regressions in checkout.",
+    agentStatus: "idle"
+  };
+  const mixedContract = store.syncThread(mixedQaThread, { pr: prMerged });
+  const mixedVerdict = evaluateGoalCompletion(mixedContract, mixedQaThread, { pr: prMerged });
+  assert.equal(mixedVerdict.verdict, "continue_goal");
+  assert.equal(mixedVerdict.nextStage, "fix_qa_bugs");
+
+  // 2. Persisted open milestone ("- **E0:** not yet started") reconciles to done when a later report declares full completion without repeating bullets.
+  const msThread1 = {
+    key: "paseo:srv_local.ms_reconcile",
+    title: "OpenAGI custom model training",
+    lastUserText: "Train custom model across E0 and E3 benchmarks.",
+    lastAgentFull: "Finished the refresh.\n- **E0:** not yet started.",
+    agentStatus: "idle"
+  };
+  const cOpen = store.syncThread(msThread1);
+  assert.equal(cOpen.milestones.find((m) => m.label === "E0")?.status, "open");
+  const msThread2 = {
+    ...msThread1,
+    lastAgentFull: "All milestones are complete. All benchmarks are verified. Nothing more is needed."
+  };
+  const cReconciled = store.syncThread(msThread2);
+  assert.equal(cReconciled.milestones.find((m) => m.label === "E0")?.status, "done");
+  assert.equal(evaluateGoalCompletion(cReconciled, msThread2).verdict, "verified_done");
+
+  // 3. Post-merge goal continuation for "Deploy to staging and QA PR #123" MUST NOT be dropped by prSettledBeforeSend(),
+  //    AND explicit owner gates (global_flag_rollout) MUST NEVER be auto-answered even when Decisions API returns 0.99 confidence!
+  const supDir = tmpDir("openagi-goal-r2-sup-");
+  t.after(() => fs.rmSync(supDir, { recursive: true, force: true }));
+  const MIN = 60_000;
+  const clock = Date.parse("2026-12-04T22:00:00.000Z");
+  const delivered = [];
+  let decisionsCalls = 0;
+
+  const postMergeThread = {
+    key: "paseo:srv_local.post_merge_123",
+    kind: "paseo",
+    id: "post_merge_123",
+    title: "Deploy & QA PR #123",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: ["acme/app#123"],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Merge it and ship it, deploy to staging and QA acme/app#123.",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "PR #123 is merged into main.",
+    lastAgentFull: "PR #123 is merged into main.",
+    meta: { serverId: "srv_local" }
+  };
+  const flagGateThread = {
+    key: "paseo:srv_local.flag_gate_1",
+    kind: "paseo",
+    id: "flag_gate_1",
+    title: "Global Feature Flag Rollout",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Merge it and ship it, deploy, QA it, and let me know when ready to turn on the feature flag globally.",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Deployed to staging and QA passed cleanly with 0 bugs remaining.",
+    lastAgentFull: "Deployed to staging and QA passed cleanly with 0 bugs remaining.",
+    meta: { serverId: "srv_local" }
+  };
+
+  const sup = new FleetSupervisor({
+    dataDir: supDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: true, apiKey: "sk-test-fake" },
+      storage: { enabled: false },
+      historyMiner: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: false, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: { OPENAI_API_KEY: "sk-test-fake" },
+      fetchImpl: async () => new Response("{}", { status: 200 }),
+      decisionsFetch: async () => {
+        decisionsCalls += 1;
+        return new Response(JSON.stringify({
+          output: [
+            { name: "opt_0_routine_hygiene", probability: 0.99 },
+            { name: "requires_owner_judgment", probability: 0.01 },
+            { name: "crosses_red_line", probability: 0.01 }
+          ]
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      },
+      skipHistoryMine: true,
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [postMergeThread, flagGateThread],
+      fetchPrStates: async () => new Map([["acme/app#123", prMerged]]),
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion() { return { outreachId: "o_r2", pushed: true, skipped: null }; }
+      }
+    }
+  });
+  sup.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+  t.after(() => sup.stop());
+
+  await sup.tick({ reason: "test" });
+
+  // Post-merge deploy continuation MUST be delivered (NOT marked stale as "#123 merged")!
+  const deploySend = delivered.find((d) => d.thread?.key === postMergeThread.key && d.playbook === "goal-contract-continue");
+  assert.ok(deploySend, "post-merge authorized deploy continuation must bypass prSettledBeforeSend and deliver");
+  assert.match(deploySend.message, /deployment step/i);
+
+  // Global feature-flag owner gate MUST remain open and NEVER be auto-answered by Decisions!
+  assert.equal(delivered.some((d) => d.thread?.key === flagGateThread.key), false, "ownerGate must never be auto-answered");
+  const openGate = sup.store.openQuestions().find((q) => q.threadKey === flagGateThread.key);
+  assert.ok(openGate, "global_flag_rollout owner gate must stay open for owner");
+  assert.equal(openGate.meta?.ownerGate, "global_flag_rollout");
+  assert.equal(decisionsCalls, 0, "Decisions auto-answer must not even run on explicit ownerGate cards");
+});
+
 test("HistoryPrecedentMiner incrementally scrapes Codex & Claude JSONL with mtime caching, redacts secrets, enforces Hard Red Line, and respects owner vetoes", (t) => {
   const home = tmpDir("openagi-miner-home-");
   const fleetDir = tmpDir("openagi-miner-fleet-");

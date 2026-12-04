@@ -1449,12 +1449,6 @@ export class FleetSupervisor {
     const thread = key ? (this.lastThreads?.get?.(key) ?? this.knownThreads.get(key) ?? null) : null;
     let activeGoal = null;
     try { activeGoal = key || question.prRef ? this.activeWork.findActiveGoalForThread(key, question.prRef ?? null) : null; } catch { activeGoal = null; }
-    if (!activeGoal && key) {
-      try {
-        const contract = this.goalContracts.get(key);
-        if (contract) activeGoal = { goal: contract.goal, doneCriteria: contract.doneCriteria, prRef: contract.prRef };
-      } catch { /* best-effort */ }
-    }
     const itemName = key ? null : groupItemName(question, (k) => this.lastThreads?.get?.(k) ?? this.knownThreads.get(k) ?? null);
     return decisionContextFromQuestion(question, { activeGoal, thread, now: this.now(), itemName });
   }
@@ -5955,14 +5949,18 @@ export class FleetSupervisor {
             ? ["Enable globally", "Keep staged", "open thread"]
             : verdict.ownerGate === "deploy_approval"
               ? ["Deploy & QA", "Hold deploy", "open thread"]
-              : ["Unblocked — resume", "open thread"];
+              : verdict.ownerGate === "store_submit"
+                ? ["Submit for review", "Hold submission", "open thread"]
+                : ["Unblocked — resume", "open thread"];
         const title = isMergeGate
           ? `PR ready for merge review: ${label}`
           : verdict.ownerGate === "global_flag_rollout"
             ? `Enable feature flag globally? ${label}`
             : verdict.ownerGate === "deploy_approval"
               ? `Ready to deploy & QA? ${label}`
-              : `Owner unblock needed: ${label}`;
+              : verdict.ownerGate === "store_submit"
+                ? `Submit for store review? ${label}`
+                : `Owner unblock needed: ${label}`;
         const progressSummary = clampText(redactSecrets(thread.lastAgentText || thread.lastAgentFull || ""), 100);
         const blockerSummary = clampText(redactSecrets(verdict.blockedReason || verdict.reason || "Owner approval needed."), 140);
         const body = clampText(
@@ -5984,6 +5982,7 @@ export class FleetSupervisor {
             title,
             body,
             options,
+            risky: true,
             askContext: clampTail(
               redactSecrets(
                 `${thread.lastAgentFull || thread.lastAgentText || ""}\nBlocked on: ${blockerSummary}`
@@ -9078,6 +9077,8 @@ export class FleetSupervisor {
         && ["prompt", "agent-ask", "agent-card", "stuck"].includes(fields.kind)
         && fields.threadKey
         && !fields.mergeAsk
+        && !fields.meta?.ownerGate
+        && fields.meta?.ownerBlocker !== "true"
         && !store.mutedUntil(fields.threadKey)
         // Precedents never answer a watch-only session on the owner's behalf,
         // and never race a peer supervisor on a remote Paseo host.
@@ -9189,6 +9190,7 @@ export class FleetSupervisor {
         const decided = decisions.find((decision) => decision.threadKey === openQ.threadKey) ?? null;
         if (decided?.judgePending && openQ.askedBy === "judge") continue;
         const targetThread = byKey.get(openQ.threadKey) ?? null;
+        if (openQ.meta?.ownerGate || openQ.meta?.ownerBlocker === "true") continue;
         const cardSettled = openQ.kind === "agent-card" && cardScanned.has(openQ.threadKey);
         const evictable = cappedKinds.has(String(openQ.threadKey ?? "").split(":")[0]) && !cardSettled;
         const threadGone = Boolean(openQ.threadKey) && (targetThread ? Boolean(targetThread.excluded) : !evictable);
@@ -9483,7 +9485,9 @@ export class FleetSupervisor {
       }
       const uiKey = decision.route === "computer-use" ? uiTargetFor(target)?.targetKey ?? null : null;
       if (uiKey && typedInto.has(uiKey)) continue;
-      if (decision.action === "nudge") {
+      const postMergeGoalContinue = decision.playbook === "goal-contract-continue"
+        && ["deploy", "qa", "fix_qa_bugs"].includes(decision.goalContractMeta?.nextStage);
+      if (decision.action === "nudge" && !postMergeGoalContinue) {
         const item = items.find((entry) => entry.thread.key === decision.threadKey);
         const settled = await this.prSettledBeforeSend(item?.thread ?? target, item?.pr ?? null, decision);
         if (settled) {

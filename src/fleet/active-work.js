@@ -2607,7 +2607,7 @@ export class ActiveWorkManager {
                   goalUpdatedAt: nowIso,
                   nextAction: `Assign an owner to ${openPr.ref}`,
                   cadence: normalizeCadence("daily"),
-                  permittedNudges: "propose_only",
+                  permittedNudges: normalizePermittedNudges(this.supervisor?.store?.preferences?.()?.defaultPermittedNudges).permittedNudges,
                   owner: { kind: "unassigned", threadKey: null, label: null, host: null },
                   prRef: openPr.ref,
                   evidenceLinks: mergeEvidenceLinks([], [{
@@ -3098,7 +3098,7 @@ export class ActiveWorkManager {
         goal: input.goal || `Track active work in ${proposal.project}`,
         doneCriteria: input.doneCriteria || `Outcome verified for ${proposal.project}`,
         cadence: input.cadence ?? "daily",
-        permittedNudges: input.permittedNudges ?? "propose_only",
+        ...(input.permittedNudges !== undefined ? { permittedNudges: input.permittedNudges } : {}),
         threadKey: proposal.sampleSessionKeys?.[0] ?? null
       });
       proposal.status = "enrolled";
