@@ -15,6 +15,7 @@ import { chmodOwnerOnly, ensureDir, readJsonFile, writeJsonAtomic } from "../fil
 import { cosine, createEmbedder, HashBagEmbedder } from "../embeddings.js";
 import { nowIso } from "../utils.js";
 import { clampText, openChatFor, redactSecrets } from "./contracts.js";
+import { cleanCodexUserText, userInputKind } from "./sources/codex.js";
 
 const TRANSCRIPT_WINDOW_BYTES = 2 * 1024 * 1024; // Bounded tail window like Paseo deep search
 const MAX_TRANSCRIPT_MESSAGES = 48;
@@ -371,24 +372,39 @@ export function extractTranscriptParts(rawText, { isMarkdown = false } = {}) {
     if ((obj.type === "user" || obj.type === "assistant") && obj.message) {
       role = obj.type;
       content = obj.message.content;
-    } else if (obj.type === "response_item" && obj.payload?.type === "message" && ["user", "assistant"].includes(obj.payload.role ?? "")) {
-      role = obj.payload.role;
+    } else if (obj.type === "response_item" && obj.payload?.type === "message" && obj.payload.role === "assistant") {
+      // Match src/fleet/sources/codex.js: response_item user rows carry injected
+      // AGENTS.md / environment context, so only event_msg rows count as Codex owner input.
+      role = "assistant";
       content = obj.payload.content;
     } else if (obj.type === "event_msg" && ["user_message", "agent_message"].includes(obj.payload?.type ?? "")) {
       role = obj.payload.type === "user_message" ? "user" : "assistant";
       content = obj.payload.message;
+    } else if (obj.type === "event_msg" && obj.payload?.type === "item_completed" && obj.payload?.item) {
+      if (obj.payload.item.type === "UserMessage") {
+        role = "user";
+        content = obj.payload.item.content;
+      } else if (obj.payload.item.type === "AgentMessage" && obj.payload.item.delivery !== "async") {
+        role = "assistant";
+        content = obj.payload.item.content;
+      }
     }
     let text = "";
     if (typeof content === "string") {
       text = content.trim();
     } else if (Array.isArray(content)) {
       text = content
-        .filter((part) => typeof part?.text === "string" && ["text", "input_text", "output_text", undefined].includes(part.type))
+        .filter((part) => typeof part?.text === "string" && ["text", "Text", "input_text", "output_text", undefined].includes(part.type))
         .map((part) => part.text.trim())
         .filter(Boolean)
         .join("\n");
     }
     if (!text) continue;
+    if (role === "user") {
+      if (userInputKind(text) !== "owner") continue;
+      text = cleanCodexUserText(text);
+      if (!text) continue;
+    }
     const clean = redactSecrets(text).slice(0, 2000);
     if (entries.at(-1)?.text !== clean) entries.push({ role: role ?? "assistant", text: clean });
   }
@@ -1123,9 +1139,11 @@ export class FleetSessionIndex {
         if (!ftsExpr) return [];
         try {
           return this.db.prepare(`
-            SELECT key, bm25(sessions_fts, 0.0, 4.0, 3.0, 2.5, 2.0, 2.5, 3.0, 2.0, 2.0, 2.0, 3.5, 2.0, 1.0) AS rank_score
+            SELECT sessions_fts.key, bm25(sessions_fts, 0.0, 4.0, 3.0, 2.5, 2.0, 2.5, 3.0, 2.0, 2.0, 2.0, 3.5, 2.0, 1.0) AS rank_score
             FROM sessions_fts
+            JOIN sessions ON sessions.key = sessions_fts.key
             WHERE sessions_fts MATCH ?
+              ${includeArchived ? "" : "AND sessions.archived = 0"}
             ORDER BY rank_score ASC
             LIMIT ?
           `).all(ftsExpr, Math.max(limit * 4, 40));

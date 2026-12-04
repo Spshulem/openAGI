@@ -5397,15 +5397,40 @@ export class FleetSupervisor {
     };
   }
 
+  _collectIndexThreads(state) {
+    const threads = new Map([...this.knownThreads, ...this.lastThreads]);
+    for (const row of state?.snapshot?.threads ?? []) {
+      if (!row?.key) continue;
+      const existing = threads.get(row.key);
+      if (!existing) {
+        threads.set(row.key, row);
+      } else {
+        // Merge classified snapshot state & fetched PR details onto the cached
+        // raw thread while preserving raw transcript fields (lastUserText, lastAgentFull, meta).
+        threads.set(row.key, {
+          ...existing,
+          state: row.state ?? existing.state,
+          archived: row.archived ?? existing.archived,
+          live: row.live ?? existing.live,
+          pr: row.pr ?? existing.pr,
+          prRefs: Array.isArray(row.prRefs) && row.prRefs.length ? row.prRefs : existing.prRefs,
+          branch: row.branch ?? existing.branch,
+          repo: row.repo ?? existing.repo,
+          workspace: row.workspace ?? existing.workspace,
+          title: row.title ?? existing.title,
+          lastActivityAt: row.lastActivityAt ?? existing.lastActivityAt
+        });
+      }
+    }
+    return threads;
+  }
+
   _refreshSessionIndexBackground() {
     if (this._indexingPromise || this.stops > 0 && !this.timer) return null;
     this._indexingPromise = (async () => {
       try {
         const state = this.getState();
-        const threads = new Map([...this.knownThreads, ...this.lastThreads]);
-        for (const row of state?.snapshot?.threads ?? []) {
-          if (row?.key && !threads.has(row.key)) threads.set(row.key, row);
-        }
+        const threads = this._collectIndexThreads(state);
         await this.sessionIndex.indexThreads(threads, {
           cards: state?.cards ?? [],
           activeWork: this._activeWorkItems(),
@@ -5419,10 +5444,7 @@ export class FleetSupervisor {
 
   async getSearchIndexStats() {
     const state = this.getState();
-    const threads = new Map([...this.knownThreads, ...this.lastThreads]);
-    for (const row of state?.snapshot?.threads ?? []) {
-      if (row?.key && !threads.has(row.key)) threads.set(row.key, row);
-    }
+    const threads = this._collectIndexThreads(state);
     await this.sessionIndex.indexThreads(threads, {
       cards: state?.cards ?? [],
       activeWork: this._activeWorkItems(),
@@ -5435,10 +5457,7 @@ export class FleetSupervisor {
     const tmpRoot = os.tmpdir();
     const inTempTestDir = Boolean(this.dataDir && path.resolve(this.dataDir).startsWith(path.resolve(tmpRoot) + path.sep));
     const state = this.getState();
-    const threads = new Map([...this.knownThreads, ...this.lastThreads]);
-    for (const row of state?.snapshot?.threads ?? []) {
-      if (row?.key && !threads.has(row.key)) threads.set(row.key, row);
-    }
+    const threads = this._collectIndexThreads(state);
     const threadResult = await this.sessionIndex.indexThreads(threads, {
       cards: state?.cards ?? [],
       activeWork: this._activeWorkItems(),
@@ -5465,10 +5484,7 @@ export class FleetSupervisor {
     const includeArchived = options?.includeArchived !== false;
     const limit = Number.isInteger(options?.limit) ? Math.min(50, Math.max(1, options.limit)) : 20;
     const state = this.getState();
-    let threads = new Map([...this.knownThreads, ...this.lastThreads]);
-    for (const row of state?.snapshot?.threads ?? []) {
-      if (row?.key && !threads.has(row.key)) threads.set(row.key, row);
-    }
+    let threads = this._collectIndexThreads(state);
 
     // Incrementally sync live in-memory threads into the persistent audit index (skips unchanged rows in O(1)).
     const activeWork = this._activeWorkItems();

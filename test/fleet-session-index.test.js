@@ -157,7 +157,8 @@ test("refreshLocalTranscripts indexes Codex + Claude JSONL with mtime caching an
   const claudeFile = path.join(claudeDir, `${claudeId}.jsonl`);
 
   fs.writeFileSync(codexFile, [
-    JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Fix nebula_quantum_cache eviction bug" }] } }),
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "# AGENTS.md instructions\n<environment_context>cwd=/tmp</environment_context>" }] } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Fix nebula_quantum_cache eviction bug" } }),
     JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Patched LRU eviction in nebula_quantum_cache and opened org/repo#909" }] } })
   ].join("\n") + "\n");
   fs.writeFileSync(claudeFile, [
@@ -316,15 +317,15 @@ test("PR #455 regressions: preserves disk transcript across live updates, backfi
   const fileB = path.join(codexDir, `rollout-2026-12-04-${idB}.jsonl`);
   const fileC = path.join(codexDir, `rollout-2026-12-04-${idC}.jsonl`);
   fs.writeFileSync(fileA, [
-    JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Fix cobalt_archive_compaction leak" }] } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Fix cobalt_archive_compaction leak" } }),
     JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Resolved cobalt_archive_compaction leak." }] } })
   ].join("\n") + "\n");
   fs.writeFileSync(fileB, [
-    JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Audit amber_webhook_retry latency" }] } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Audit amber_webhook_retry latency" } }),
     JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Tuned retry jitter." }] } })
   ].join("\n") + "\n");
   fs.writeFileSync(fileC, [
-    JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Verify quartz_billing_export CSV" }] } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Verify quartz_billing_export CSV" } }),
     JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Verified CSV totals." }] } })
   ].join("\n") + "\n");
 
@@ -454,10 +455,15 @@ test("PR #455 Round 2 regressions: initial user request >48 messages, Paseo owne
   const longId = "55555555-6666-7777-8888-999999999999";
   const longFile = path.join(codexDir, `rollout-2026-12-04-${longId}.jsonl`);
   const lines = [
-    JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Build invoice_reconciliation_ledger nightly audit" }] } })
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "# AGENTS.md instructions for repo\nAlways follow repository conventions." }] } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "<environment_context>cwd=/repo</environment_context>\n## My request for Codex:\nBuild invoice_reconciliation_ledger nightly audit" } })
   ];
   for (let i = 0; i < 55; i += 1) {
-    lines.push(JSON.stringify({ type: "response_item", payload: { type: "message", role: i % 2 === 0 ? "assistant" : "user", content: [{ type: i % 2 === 0 ? "output_text" : "input_text", text: `Follow-up status message ${i}` }] } }));
+    if (i % 2 === 0) {
+      lines.push(JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `Follow-up status message ${i}` }] } }));
+    } else {
+      lines.push(JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: `Follow-up status message ${i}` } }));
+    }
   }
   fs.writeFileSync(longFile, lines.join("\n") + "\n");
 
@@ -510,4 +516,79 @@ test("PR #455 Round 2 regressions: initial user request >48 messages, Paseo owne
   const semAfterModelChange = await index2.searchHybrid("customer payment", { limit: 5 });
   assert.equal(semAfterModelChange.results[0]?.key, "paseo:srv1.agent_inv");
   assert.ok(semAfterModelChange.results[0].matchSignals.includes("semantic_openai"));
+});
+
+test("PR #455 Round 3 regressions: FTS excludes archived before LIMIT and supervisor merges classified snapshot facts onto cached raw threads", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-session-r3-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r3-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r3-home-"));
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  // 1. 45 archived title matches must not crowd out an active transcript-only match when includeArchived: false.
+  const index = new FleetSessionIndex({ dir, forceHash: true });
+  t.after(() => index.close());
+  const batch = [];
+  for (let i = 0; i < 45; i += 1) {
+    batch.push({
+      key: `codex:arch-${i}`,
+      kind: "codex",
+      title: `zephyr_limit_probe archived task ${i}`,
+      state: "archived",
+      archived: true,
+      lastActivityAt: `2026-11-01T00:00:${String(i).padStart(2, "0")}Z`
+    });
+  }
+  batch.push({
+    key: "codex:active-needle",
+    kind: "codex",
+    title: "Unrelated generic session title",
+    state: "running",
+    live: true,
+    archived: false,
+    lastActivityAt: "2026-12-04T18:00:00.000Z",
+    lastAgentFull: "Deep transcript mentions zephyr_limit_probe only in transcript excerpt"
+  });
+  await index.indexThreads(batch, { embedBudget: 0 });
+  const activeRes = await index.searchHybrid("zephyr_limit_probe", { limit: 5, includeArchived: false });
+  assert.equal(activeRes.results[0]?.key, "codex:active-needle");
+
+  // 2. FleetSupervisor merges classified snapshot state & fetched PR details onto raw lastThreads entries.
+  const supervisor = new FleetSupervisor({ dataDir });
+  t.after(() => supervisor.stop());
+  supervisor.lastThreads.set("codex:snap1", {
+    key: "codex:snap1",
+    kind: "codex",
+    id: "snap1",
+    title: "Ship prism_snapshot_merge PR",
+    agentStatus: "idle",
+    lastUserText: "Prepare prism_snapshot_merge for review",
+    lastAgentText: "All checks green"
+  });
+  supervisor.store.recordSnapshot({
+    at: "2026-12-04T18:10:00.000Z",
+    threads: [{
+      key: "codex:snap1",
+      kind: "codex",
+      id: "snap1",
+      title: "Ship prism_snapshot_merge PR",
+      state: "ready-needs-human",
+      pr: { ref: "Spshulem/openAGI#999", title: "Prism snapshot merge", state: "OPEN" },
+      lastActivityAt: "2026-12-04T18:10:00.000Z"
+    }]
+  });
+
+  const snapSearch = await supervisor.searchThreads({
+    query: "prism_snapshot_merge",
+    homeDir: home,
+    includeDisk: false,
+    includeRemotePaseoHosts: false
+  });
+  assert.equal(snapSearch.results[0]?.key, "codex:snap1");
+  assert.equal(snapSearch.results[0]?.audit?.status, "ready_to_merge");
+  assert.ok(snapSearch.results[0]?.audit?.deliverables?.some((d) => d.includes("Spshulem/openAGI#999")));
+  assert.match(snapSearch.results[0]?.audit?.jobToBeDone ?? "", /prism_snapshot_merge/i);
 });
