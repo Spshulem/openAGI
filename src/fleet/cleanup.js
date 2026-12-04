@@ -20,13 +20,36 @@ const CLOSEOUT_HYDRATE_LIMIT = 8;
 const MAX_CLOSEOUT_BATCH = 10;
 const MAX_ARCHIVE_BATCH = 20;
 
-const CLOSEOUT_HARD_REMAINING_RE = /\b(?:not\s+(?:yet\s+)?(?:merged|uploaded|complete|completed|done|ready|finished|verified|pushed)|still\s+(?:pending|running|open|failing|waiting|working|in\s+progress|needed|left|remaining|unmerged|unpushed)|do\s+not\s+archive|don['’]t\s+archive|cannot\s+(?:be\s+)?archived?|should\s+not\s+(?:be\s+)?archived?|hold\s+off\s+on\s+archiving)\b/i;
+const CLOSEOUT_HARD_REMAINING_RE = /\b(?:(?:not|n['’]t)\s+(?:yet\s+)?(?:been\s+)?(?:merged|uploaded|complete|completed|done|ready|finished|verified|pushed|safe|good)|still\s+(?:pending|running|open|failing|waiting|working|in\s+progress|needed|left|remaining|unmerged|unpushed)|(?:do|does|did|should|must|can|could|would|will)\s*n['’]t\s+(?:be\s+)?archived?|(?:do\s+not|should\s+not|must\s+not|cannot|can\s+not|not\s+safe\s+to|not\s+good\s+to|not\s+ready\s+to|unsafe\s+to)\s+(?:be\s+)?archived?|hold\s+off\s+on\s+archiving)\b/i;
 const CLOSEOUT_CLAUSE_SPLIT_RE = /[.!?\n;]+|\b(?:but|however|except|though|although|yet|while|whereas|other\s+than)\b/i;
 const CLOSEOUT_NOUN_REMAINING_RE = /\b(?:unpushed\s+(?:local\s+)?commits?|uncommitted\s+(?:local\s+)?changes?|remaining\s+(?:work|tasks?|items?|follow-?ups?|issues?|blockers?)|left\s+to\s+do|blockers?\s+remain)\b/gi;
 const CLOSEOUT_LOCAL_NEGATOR_RE = /\b(?:(?:no|zero|0|without|neither|nor|free\s+of)(?:\s+(?:any|local|further|other|more|additional|open|pending|known))*|nothing(?:\s+else)?(?:\s+(?:is|are))?)\s*$/i;
 const CLOSEOUT_DISJUNCTION_RE = /^(?:\s*,?\s*(?:or|nor)\s+|\s*\/\s*)(?:any\s+|local\s+|further\s+|other\s+|more\s+)*$/i;
 const CLOSEOUT_EMPTY_VALUE_SUFFIX_RE = /^\s*[:\-–—=]\s*(?:none|no|zero|0|n\/a)\s*$/i;
-const CLOSEOUT_POSITIVE_RE = /\b(?:ready\s+to\s+(?:be\s+)?archived?|good\s+to\s+(?:be\s+)?archived?|safe\s+to\s+archive|can\s+(?:be\s+)?archived?|nothing\s+(?:else\s+)?(?:remaining|left(?:\s+to\s+do)?)|all\s+(?:checks?|items?|tasks?|work)\s+(?:are\s+)?(?:complete|completed|done|verified|merged))\b/i;
+const CLOSEOUT_POSITIVE_RE = /\b(?:ready\s+to\s+(?:be\s+)?archived?|good\s+to\s+(?:be\s+)?archived?|safe\s+to\s+archive|can\s+(?:be\s+)?archived?|nothing\s+(?:else\s+)?(?:remaining|left(?:\s+to\s+do)?)|all\s+(?:checks?|items?|tasks?|work)\s+(?:are\s+)?(?:complete|completed|done|verified|merged))\b/gi;
+const CLOSEOUT_POSITIVE_NEGATOR_RE = /\b(?:not|never|cannot|no\s+longer|hardly|scarcely|barely|unsafe|unready|incomplete|unverified)\b|n['’]t\b/i;
+const CLOSEOUT_PROMPT_HEADER_RE = /Close-out check before archiving this chat/i;
+const CLOSEOUT_PROMPT_FOOTER_RE = /End your reply with exactly one status line:\s*-\s*`CLOSEOUT_STATUS:\s*READY_TO_ARCHIVE`[\s\S]*`CLOSEOUT_STATUS:\s*NOT_READY`/i;
+
+function isCloseoutPromptText(text) {
+  const s = String(text ?? "");
+  if (!s) return false;
+  return CLOSEOUT_PROMPT_HEADER_RE.test(s) || CLOSEOUT_PROMPT_FOOTER_RE.test(s);
+}
+
+function hasUnnegatedPositiveReadiness(text) {
+  const clean = String(text ?? "");
+  if (!clean) return false;
+  const clauses = clean.split(/[.!?\n;,]+|\b(?:but|however|except|though|although|yet|while|whereas)\b/i);
+  for (const clause of clauses) {
+    for (const match of clause.matchAll(CLOSEOUT_POSITIVE_RE)) {
+      const prefix = clause.slice(0, match.index ?? 0);
+      if (CLOSEOUT_POSITIVE_NEGATOR_RE.test(prefix)) continue;
+      return true;
+    }
+  }
+  return false;
+}
 
 function hasUnnegatedRemainingWork(text) {
   const clean = String(text ?? "");
@@ -251,7 +274,7 @@ function queuedOwnerMessagesForThread(store, key) {
 
 function hasQueuedOwnerFollowup(store, key) {
   return queuedOwnerMessagesForThread(store, key).some(
-    (entry) => !/Close-out check before archiving this chat/i.test(String(entry?.message ?? ""))
+    (entry) => !isCloseoutPromptText(entry?.message)
   );
 }
 
@@ -260,7 +283,7 @@ function latestUserMessageAfter(thread, sinceMs, extraMessages = null) {
   const note = (at, text = "") => {
     const ms = toMs(at, 0);
     if (ms <= sinceMs) return;
-    if (/Close-out check before archiving this chat/i.test(String(text ?? ""))) return;
+    if (isCloseoutPromptText(text)) return;
     if (ms > newestMs) newestMs = ms;
   };
   note(thread?.lastUserAt, thread?.lastUserText);
@@ -344,7 +367,7 @@ export function classifyCloseoutReply(rawText) {
   if (hasUnnegatedRemainingWork(cleaned)) {
     return { status: "has_remaining_work", explicit: false, reason: "Agent indicated remaining or unverified work." };
   }
-  if (CLOSEOUT_POSITIVE_RE.test(cleaned)) {
+  if (hasUnnegatedPositiveReadiness(cleaned)) {
     return { status: "ready_to_archive", explicit: false, reason: "Agent confirmed work is complete and ready to archive." };
   }
   return {
@@ -755,9 +778,11 @@ export async function requestSessionCloseout(
       prRefs: thread?.prRefs ?? [],
       note
     });
-    const sent = await supervisor.sendOwnerMessage(key, prompt, { queue: true });
+    const sent = await supervisor.sendOwnerMessage(key, prompt, { queue: true, exactThread: true });
     const deliveryStatus = sent?.delivery?.status ?? "blocked";
-    const ok = deliveryStatus === "sent" || deliveryStatus === "queued";
+    const redirected = Boolean(sent?.delivery?.redirectedFrom);
+    const replacedBy = sent?.delivery?.replacedBy ?? null;
+    const ok = !redirected && (deliveryStatus === "sent" || deliveryStatus === "queued");
     if (ok) {
       supervisor?.store?.recordCloseoutRequest?.(key, {
         checklist,
@@ -779,10 +804,13 @@ export async function requestSessionCloseout(
       title: thread?.title ? clampText(redactSecrets(thread.title), 100) : key,
       createdBySupervisor: isSupervisorCreatedThread(thread, supervisor?.store),
       ok,
-      status: ok ? "closeout_requested" : "blocked",
+      status: ok ? "closeout_requested" : (replacedBy ? "blocked_replaced" : "blocked"),
+      ...(replacedBy ? { replacedBy } : {}),
       delivery: sent?.delivery ?? null,
       detail: ok
         ? "Close-out checklist sent. Wait for the agent's reply, then check fleet_cleanup_candidates before archiving."
+        : replacedBy
+        ? `Session was replaced by ${clampText(replacedBy, 100)} after provider failover; close-out check was not redirected to the replacement.`
         : clampText(sent?.delivery?.detail || "Could not deliver close-out check.", 200)
     });
   }

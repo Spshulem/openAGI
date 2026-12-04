@@ -1434,3 +1434,112 @@ test("Codex #449 Round 4 fixes: prefer complete reply on equal timestamps and bl
   assert.equal(forcedQueued.ok, true);
   assert.equal(supQueued.archivedKeys.has(queuedKey), true);
 });
+
+test("Codex #449 Round 5 fixes: reject negated readiness statements, pin close-out sends to exactThread, and recognize tail-truncated >3000-char close-out prompts", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const nowMs = Date.parse("2026-12-04T12:00:00Z");
+
+  // 1. Negated readiness statements without a status marker MUST fail closed (has_remaining_work).
+  assert.equal(
+    classifyCloseoutReply("The deployment has not been verified, so this chat is not safe to archive.").status,
+    "has_remaining_work"
+  );
+  assert.equal(
+    classifyCloseoutReply("I do not think this session is safe to archive yet.").status,
+    "has_remaining_work"
+  );
+  assert.equal(
+    classifyCloseoutReply("Not all checks are complete.").status,
+    "has_remaining_work"
+  );
+  assert.equal(
+    classifyCloseoutReply("This chat isn't ready to be archived.").status,
+    "has_remaining_work"
+  );
+  assert.equal(
+    classifyCloseoutReply("There are no unpushed commits and this chat is safe to archive.").status,
+    "ready_to_archive"
+  );
+
+  // 2. requestSessionCloseout passes exactThread: true and reports blocked_replaced (never recording
+  //    close-out under the old key when delivery is blocked due to provider-failover replacement).
+  const oldKey = "paseo:srv_1.old_failed";
+  const replacementKey = "paseo:srv_1.new_replacement";
+  const supPin = makeMockSupervisor(dir, {
+    threads: [{
+      key: oldKey,
+      kind: "paseo",
+      id: "old_failed",
+      workspace: "openAGI",
+      title: "Failed-over session",
+      agentStatus: "error",
+      state: "error",
+      meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI" }
+    }]
+  });
+  let observedOpts = null;
+  supPin.sendOwnerMessage = async (_key, _msg, opts = {}) => {
+    observedOpts = opts;
+    if (opts.exactThread) {
+      return {
+        delivery: {
+          status: "blocked",
+          route: null,
+          replacedBy: replacementKey,
+          detail: `replaced by ${replacementKey}`
+        }
+      };
+    }
+    return { delivery: { status: "queued", route: "paseo-queue", redirectedFrom: oldKey } };
+  };
+  const pinRes = await supPin.requestSessionCloseout({ keys: [oldKey] });
+  assert.equal(observedOpts?.exactThread, true);
+  assert.equal(pinRes.ok, false);
+  assert.equal(pinRes.requestedCount, 0);
+  assert.equal(pinRes.results[0].status, "blocked_replaced");
+  assert.equal(pinRes.results[0].replacedBy, replacementKey);
+  assert.equal(supPin.store.closeoutStatus(oldKey), null);
+
+  // 3. Long customized close-out prompt (>3,000 chars) truncated via .slice(-3000) in readChatTranscript
+  //    and delivered >10s after requestedAt is STILL recognized as the close-out prompt (NOT new work)!
+  const longCheckKey = "paseo:srv_1.long_checklist";
+  const longChecks = Array.from({ length: 16 }, (_, i) => `Custom verification step #${i + 1}: ${"confirm live state and deployment artifacts ".repeat(4)}`);
+  const fullLongPrompt = buildCloseoutPrompt({ checklist: longChecks, sessionTitle: "Long checklist chat" });
+  assert.ok(fullLongPrompt.length > 3100);
+  const truncatedPrompt = fullLongPrompt.slice(-3000);
+  assert.doesNotMatch(truncatedPrompt, /Close-out check before archiving this chat/i);
+
+  const reqAtMs = nowMs - 120_000;
+  const replyAtIsoLong = new Date(reqAtMs + 50_000).toISOString();
+  const supLongPrompt = makeMockSupervisor(dir, {
+    threads: [{
+      key: longCheckKey,
+      kind: "paseo",
+      id: "long_checklist",
+      workspace: "openAGI",
+      title: "Long checklist chat",
+      agentStatus: "idle",
+      state: "done",
+      lastActivityAt: replyAtIsoLong,
+      meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI" }
+    }]
+  });
+  supLongPrompt.store.recordCloseoutRequest(longCheckKey, { checklist: longChecks, at: reqAtMs });
+  const evalLongPrompt = evaluateCloseoutForThread(
+    supLongPrompt.knownThreads.get(longCheckKey),
+    supLongPrompt.store,
+    {
+      requiredChecklist: longChecks,
+      extraMessages: [
+        // Delivered 35s after reqAtMs (>10s skew window) and tail-truncated to 3,000 chars!
+        { role: "supervisor", at: new Date(reqAtMs + 35_000).toISOString(), text: truncatedPrompt },
+        { role: "assistant", at: replyAtIsoLong, text: "All 16 items verified.\nCLOSEOUT_STATUS: READY_TO_ARCHIVE" }
+      ],
+      nowMs
+    }
+  );
+  assert.equal(evalLongPrompt.status, "ready_to_archive");
+  assert.equal(evalLongPrompt.repliedAt, replyAtIsoLong);
+  assert.equal(evalLongPrompt.staleReason, null);
+});
