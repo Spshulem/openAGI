@@ -663,6 +663,23 @@ export class CodingStore {
       .sort((a, b) => String(b.stats.lastActivityAt ?? b.updatedAt ?? "").localeCompare(String(a.stats.lastActivityAt ?? a.updatedAt ?? "")));
   }
 
+  findWorkspace({ hostNodeId = "local", cwd = null, externalWorkspaceId = null } = {}) {
+    const cleanHost = String(hostNodeId || "local").trim();
+    const cleanCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim() : null;
+    if (externalWorkspaceId) {
+      const byExt = [...this.workspaces.values()].find(
+        (w) => w.hostNodeId === cleanHost && w.externalWorkspaceId === externalWorkspaceId
+      );
+      if (byExt) return byExt;
+    }
+    if (cleanCwd) {
+      return [...this.workspaces.values()].find(
+        (w) => w.hostNodeId === cleanHost && w.cwd === cleanCwd
+      ) ?? null;
+    }
+    return null;
+  }
+
   upsertWorkspace({
     workspaceId = null,
     projectId,
@@ -674,7 +691,8 @@ export class CodingStore {
     baseBranch = null,
     displayName = null,
     externalWorkspaceId = null,
-    prRefs = []
+    prRefs = [],
+    reparentForChatId = null
   } = {}) {
     const cleanHost = String(hostNodeId || "local").trim();
     const cleanCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim() : null;
@@ -682,21 +700,26 @@ export class CodingStore {
     const safeBaseBranch = typeof baseBranch === "string" ? redactCodingText(baseBranch).text : baseBranch;
     const safeDisplayName = typeof displayName === "string" ? redactCodingText(displayName).text : displayName;
     let existing = workspaceId ? this.workspaces.get(workspaceId) : null;
-    if (!existing && externalWorkspaceId) {
-      existing = [...this.workspaces.values()].find(
-        (w) => w.hostNodeId === cleanHost && w.externalWorkspaceId === externalWorkspaceId
-      ) ?? null;
+    if (!existing) {
+      existing = this.findWorkspace({ hostNodeId: cleanHost, cwd: cleanCwd, externalWorkspaceId });
     }
-    if (!existing && cleanCwd) {
-      existing = [...this.workspaces.values()].find(
-        (w) => w.hostNodeId === cleanHost && w.cwd === cleanCwd
-      ) ?? null;
+
+    let resolvedProjectId = projectId ?? existing?.projectId ?? null;
+    if (existing && resolvedProjectId && existing.projectId && resolvedProjectId !== existing.projectId) {
+      const referencedByOtherChat = [...this.chatsCache.values()].some(
+        (c) => c.workspaceId === existing.workspaceId
+          && c.projectId === existing.projectId
+          && (!reparentForChatId || c.chatId !== reparentForChatId)
+      );
+      if (referencedByOtherChat) {
+        resolvedProjectId = existing.projectId;
+      }
     }
 
     const now = nowIso();
     const record = existing ? {
       ...existing,
-      projectId: projectId ?? existing.projectId,
+      projectId: resolvedProjectId,
       cwd: cleanCwd ?? existing.cwd,
       worktreeRoot: worktreeRoot ?? existing.worktreeRoot,
       kind: kind ?? existing.kind,
@@ -708,7 +731,7 @@ export class CodingStore {
       updatedAt: now
     } : {
       workspaceId: workspaceId ?? createCanonicalId("wks"),
-      projectId,
+      projectId: resolvedProjectId,
       hostNodeId: cleanHost,
       cwd: cleanCwd,
       worktreeRoot,

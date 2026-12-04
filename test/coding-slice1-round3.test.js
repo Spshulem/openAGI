@@ -1894,3 +1894,91 @@ test("PR #426 round-19 regressions: JSON-encoded Claude tool_result strings and 
   assert.match(serialized, /ok-direct-json/);
   assert.match(serialized, /ok-block-json/);
 });
+
+test("PR #426 round-20 regressions: distinct standalone sessions preserve shared workspace project ownership, and export preserves complete redacted chat metadata", async (t) => {
+  const { exportCodingBundle } = await import("../src/coding/export.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r20-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Paseo chat owns a worktree under repo root; importing a DIFFERENT standalone Claude session in the same worktree preserves Paseo workspace ownership!
+  const repoRoot = path.join(tmp, "repo-root-20");
+  const wtDir = path.join(tmp, "worktrees", "wt-shared-20");
+  fs.mkdirSync(repoRoot, { recursive: true });
+  fs.mkdirSync(wtDir, { recursive: true });
+  const paseoHome = path.join(tmp, "paseo-r20");
+  fs.mkdirSync(path.join(paseoHome, "agents", "ag_paseo_20"), { recursive: true });
+  fs.writeFileSync(
+    path.join(paseoHome, "agents", "ag_paseo_20", "state.json"),
+    JSON.stringify({
+      id: "ag_paseo_20",
+      title: "Paseo Worktree Chat",
+      provider: "claude",
+      cwd: wtDir,
+      worktreeRoot: repoRoot,
+      projectSlug: "org/repo-root-20",
+      status: "running",
+      createdAt: "2026-12-03T23:10:00.000Z",
+      updatedAt: "2026-12-03T23:10:05.000Z"
+    }),
+    "utf8"
+  );
+  await runImport({ store, hostNodeId: "local", sources: ["paseo"], roots: { paseoHome } });
+  const paseoChatId = store.resolveProvenance("paseo", "local", "local.ag_paseo_20");
+  const paseoChat = store.getChat(paseoChatId);
+  assert.equal(store.listWorkspaces({ projectId: paseoChat.projectId }).length, 1);
+
+  const claudeHome = path.join(tmp, "claude-r20");
+  fs.mkdirSync(path.join(claudeHome, "projects", "wt-shared-20"), { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeHome, "projects", "wt-shared-20", "unrelated-claude-20.jsonl"),
+    JSON.stringify({
+      type: "user",
+      uuid: "u-unrel-20",
+      cwd: wtDir,
+      timestamp: "2026-12-03T23:11:00.000Z",
+      message: { content: "Unrelated standalone Claude session in same worktree" }
+    }) + "\n",
+    "utf8"
+  );
+  await runImport({ store, hostNodeId: "local", sources: ["claude"], roots: { claudeHome }, claudeBinaryAvailable: true });
+  const claudeChatId = store.resolveProvenance("claude", "local", "unrelated-claude-20");
+  const claudeChat = store.getChat(claudeChatId);
+  assert.equal(store.listWorkspaces({ projectId: paseoChat.projectId }).length, 1, "shared workspace must stay owned by original Paseo project");
+  assert.equal(claudeChat.projectId, paseoChat.projectId, "distinct session in existing worktree must inherit workspace's authoritative project");
+  assert.equal(claudeChat.workspaceId, paseoChat.workspaceId);
+
+  // 2. Lossless export preserves complete redacted chat metadata (executionBinding, historyOnlyReason, provider, model, timestamps, metadata)!
+  const richChat = store.createChat({
+    projectId: paseoChat.projectId,
+    workspaceId: paseoChat.workspaceId,
+    hostNodeId: "local",
+    title: "Rich Metadata Export",
+    executionState: "history_only",
+    historyOnlyReason: "archived",
+    executionBinding: { mode: "history_only", runner: "codex", hostNodeId: "local", externalRef: "ext_20" },
+    provider: "codex",
+    model: "gpt-5.4-codex",
+    branch: "feat/export-meta-20",
+    metadata: { failoverSuccessorRef: "local.succ_20", customFlag: "keep-me-20", apiKey: "strip_export_secret_20" }
+  });
+  const outDir = path.join(tmp, "export-out-20");
+  const exp = exportCodingBundle({ store, outDir, includeArchived: true, redact: true });
+  const exportedChat = exp.manifest.chats.find((c) => c.chatId === richChat.chatId);
+  assert.ok(exportedChat);
+  assert.equal(exportedChat.model, "gpt-5.4-codex");
+  assert.equal(exportedChat.provider, "codex");
+  assert.equal(exportedChat.historyOnlyReason, "archived");
+  assert.equal(exportedChat.executionBinding?.externalRef, "ext_20");
+  assert.equal(exportedChat.metadata?.failoverSuccessorRef, "local.succ_20");
+  assert.equal(exportedChat.metadata?.customFlag, "keep-me-20");
+  assert.ok(!JSON.stringify(exportedChat).includes("strip_export_secret_20"), "secret field must be stripped from exported metadata");
+  assert.ok(exportedChat.files?.meta, "manifest must reference per-chat meta.json");
+  const metaFile = JSON.parse(fs.readFileSync(path.join(outDir, exportedChat.files.meta), "utf8"));
+  assert.equal(metaFile.model, "gpt-5.4-codex");
+  assert.equal(metaFile.metadata?.customFlag, "keep-me-20");
+});

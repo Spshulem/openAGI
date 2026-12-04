@@ -133,10 +133,12 @@ export function exportCodingBundle({
 
     const safeMeta = redact ? stripSecretFields(chat).value : chat;
     const baseName = safeFilename(chat.chatId);
+    const metaPath = path.join(chatsOut, `${baseName}.meta.json`);
     const jsonlPath = path.join(chatsOut, `${baseName}.jsonl`);
     const mdPath = path.join(chatsOut, `${baseName}.md`);
 
     const jsonlContent = events.map((ev) => JSON.stringify(ev)).join("\n") + (events.length ? "\n" : "");
+    fs.writeFileSync(metaPath, `${JSON.stringify(safeMeta, null, 2)}\n`, { mode: 0o600 });
     fs.writeFileSync(jsonlPath, jsonlContent, { mode: 0o600 });
     fs.writeFileSync(mdPath, renderChatMarkdown(safeMeta, events, project, workspace), { mode: 0o600 });
     totalEvents += events.length;
@@ -158,16 +160,11 @@ export function exportCodingBundle({
     }
 
     manifestChats.push({
-      chatId: safeMeta.chatId,
-      projectId: safeMeta.projectId,
-      workspaceId: safeMeta.workspaceId,
-      hostNodeId: safeMeta.hostNodeId,
-      title: safeMeta.title,
-      executionState: safeMeta.executionState,
-      archivedAt: safeMeta.archivedAt,
+      ...safeMeta,
       eventCount: events.length,
       provenance: safeMeta.provenance ?? [],
       files: {
+        meta: `chats/${baseName}.meta.json`,
         jsonl: `chats/${baseName}.jsonl`,
         markdown: `chats/${baseName}.md`,
         artifacts: copiedArtifacts
