@@ -826,3 +826,86 @@ test("PR #455 Round 8 regressions: Paseo agentId hydration, unarchiving restored
   const activeHit = await supervisor.sessionIndex.searchHybrid("garnet_billing_retries", { limit: 5, includeArchived: false });
   assert.equal(activeHit.results[0]?.key, `codex:${moveId}`);
 });
+
+test("PR #455 Round 9 regressions: relocated Claude duplicate copies keep newest only, and hydrated index-only threads refresh without overwriting disk updates", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r9-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r9-home-"));
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  // 1. Relocated Claude session with two project-slug copies must retain only the newest copy across scans.
+  const oldProj = path.join(home, ".claude", "projects", "-old-repo");
+  const newProj = path.join(home, ".claude", "projects", "-new-repo");
+  fs.mkdirSync(oldProj, { recursive: true });
+  fs.mkdirSync(newProj, { recursive: true });
+  const dupId = "dddddddd-eeee-ffff-0000-111111111111";
+  const oldCopy = path.join(oldProj, `${dupId}.jsonl`);
+  const newCopy = path.join(newProj, `${dupId}.jsonl`);
+  fs.writeFileSync(oldCopy, [
+    JSON.stringify({ type: "user", message: { content: "Outdated relocated_claude_dup request" } }),
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Old outdated copy." }] } })
+  ].join("\n") + "\n");
+  fs.writeFileSync(newCopy, [
+    JSON.stringify({ type: "user", message: { content: "Current relocated_claude_dup request" } }),
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Completed current copy cleanly." }] } })
+  ].join("\n") + "\n");
+  fs.utimesSync(oldCopy, new Date("2026-12-01T00:00:00Z"), new Date("2026-12-01T00:00:00Z"));
+  fs.utimesSync(newCopy, new Date("2026-12-04T19:00:00Z"), new Date("2026-12-04T19:00:00Z"));
+
+  const supervisor = new FleetSupervisor({ dataDir });
+  t.after(() => supervisor.stop());
+
+  const scanA = await supervisor.sessionIndex.refreshLocalTranscripts({ homeDir: home, force: true });
+  assert.equal(scanA.scanned, 1);
+  const recA = await supervisor.sessionIndex.getSession(`claude:${dupId}`);
+  assert.match(recA.jobToBeDone, /Current relocated_claude_dup/);
+  const scanB = await supervisor.sessionIndex.refreshLocalTranscripts({ homeDir: home, force: true });
+  assert.equal(scanB.updated, 0);
+  assert.equal(scanB.skippedCached, 1);
+
+  // 2. Hydrated index-only thread must refresh after a disk transcript update and never overwrite the updated outcome on the next search.
+  const codexDir = path.join(home, ".codex", "sessions", "2026", "12", "04");
+  fs.mkdirSync(codexDir, { recursive: true });
+  const evolveId = "eeeeeeee-ffff-0000-1111-222222222222";
+  const evolveFile = path.join(codexDir, `rollout-2026-12-04-${evolveId}.jsonl`);
+  fs.writeFileSync(evolveFile, [
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Investigate onyx_evolve_outcome bug" } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Still investigating" } })
+  ].join("\n") + "\n");
+
+  // First search discovers & hydrates onyx_evolve_outcome into knownThreads.
+  const firstSearch = await supervisor.searchThreads({
+    query: "onyx_evolve_outcome",
+    deep: true,
+    homeDir: home,
+    includeDisk: true,
+    includeRemotePaseoHosts: false
+  });
+  assert.match(firstSearch.results[0]?.audit?.outcome ?? "", /Still investigating/);
+
+  // Append fixed outcome on disk (bump mtime & size) and run a deep search.
+  fs.appendFileSync(evolveFile, JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Fixed onyx_evolve_outcome permanently." } }) + "\n");
+  const bumped = new Date(Date.now() + 5000);
+  fs.utimesSync(evolveFile, bumped, bumped);
+
+  const deepUpdated = await supervisor.searchThreads({
+    query: "onyx_evolve_outcome",
+    deep: true,
+    homeDir: home,
+    includeDisk: true,
+    includeRemotePaseoHosts: false
+  });
+  assert.match(deepUpdated.results[0]?.audit?.outcome ?? "", /Fixed onyx_evolve_outcome permanently/);
+
+  // Subsequent ordinary Tier 1 search must KEEP the fixed outcome (not revert to "Still investigating"!).
+  const nextOrdinary = await supervisor.searchThreads({
+    query: "onyx_evolve_outcome",
+    homeDir: home,
+    includeDisk: true,
+    includeRemotePaseoHosts: false
+  });
+  assert.match(nextOrdinary.results[0]?.audit?.outcome ?? "", /Fixed onyx_evolve_outcome permanently/);
+  assert.match(supervisor.threadDetail(`codex:${evolveId}`)?.lastAgentMessage?.text ?? "", /Fixed onyx_evolve_outcome permanently/);
+});

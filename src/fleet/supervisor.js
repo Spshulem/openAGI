@@ -5266,6 +5266,9 @@ export class FleetSupervisor {
       if (!thread.meta.pendingPermission) delete mergedMeta.pendingPermission;
       if (!thread.meta.pendingCard) delete mergedMeta.pendingCard;
     }
+    if (!thread.meta?.fromSessionIndex && mergedMeta.fromSessionIndex) {
+      delete mergedMeta.fromSessionIndex;
+    }
     const merged = {
       ...prev,
       ...thread,
@@ -5429,6 +5432,7 @@ export class FleetSupervisor {
         ...(rec.meta ?? {}),
         ...(parsedPaseo ? { serverId: rec.meta?.serverId ?? parsedPaseo.serverId } : {}),
         provider: rec.provider ?? rec.meta?.provider ?? kind,
+        fromSessionIndex: true,
         ...(rec.transcriptPath ? { file: rec.transcriptPath } : {})
       }
     };
@@ -5437,15 +5441,23 @@ export class FleetSupervisor {
   async _hydrateIndexSearchResults(results = []) {
     for (const row of results) {
       if (!row?.key) continue;
-      if (this.lastThreads.has(row.key) || this.knownThreads.has(row.key)) continue;
+      if (this.lastThreads.has(row.key)) continue;
+      const existing = this.knownThreads.get(row.key);
+      if (existing && !existing.meta?.fromSessionIndex) continue;
       const rec = await this.sessionIndex.getSession(row.key);
       const thread = this._threadFromIndexRecord(rec);
-      if (thread) this.recordDiscoveredThread(thread);
+      if (thread) setBounded(this.knownThreads, thread.key, thread);
     }
   }
 
   _collectIndexThreads(state) {
-    const threads = new Map([...this.knownThreads, ...this.lastThreads]);
+    const threads = new Map();
+    for (const [key, row] of this.knownThreads) {
+      if (!row?.meta?.fromSessionIndex) threads.set(key, row);
+    }
+    for (const [key, row] of this.lastThreads) {
+      threads.set(key, row);
+    }
     for (const row of state?.snapshot?.threads ?? []) {
       if (!row?.key) continue;
       const existing = threads.get(row.key);

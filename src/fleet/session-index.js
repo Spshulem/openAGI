@@ -527,8 +527,17 @@ function collectLocalTranscriptFiles(homeDir, maxFiles = MAX_LOCAL_FILES_DEFAULT
     }
   };
   for (const r of roots) walk(r.dir, r.provider, r.archived, 0);
-  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return files.slice(0, maxFiles);
+  files.sort((a, b) => (b.mtimeMs - a.mtimeMs) || (Number(a.archived) - Number(b.archived)) || (b.size - a.size));
+  const deduped = [];
+  const seenIds = new Set();
+  for (const f of files) {
+    const idKey = `${f.provider}:${f.sessionId}`;
+    if (seenIds.has(idKey)) continue;
+    seenIds.add(idKey);
+    deduped.push(f);
+    if (deduped.length >= maxFiles) break;
+  }
+  return deduped;
 }
 
 function extractMatchSnippet(record, terms) {
