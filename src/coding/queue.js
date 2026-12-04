@@ -75,6 +75,7 @@ export class CodingChatQueue {
     this.holdTimers = new Map();
     this.leaseRetryTimers = new Map();
     this.hostRetryTimers = new Map();
+    this.closed = false;
     this._loadAll();
   }
 
@@ -170,12 +171,29 @@ export class CodingChatQueue {
   }
 
   close() {
+    this.closed = true;
     for (const timer of this.holdTimers.values()) clearTimeout(timer);
     this.holdTimers.clear();
     for (const timer of this.leaseRetryTimers.values()) clearTimeout(timer);
     this.leaseRetryTimers.clear();
     for (const timer of this.hostRetryTimers.values()) clearTimeout(timer);
     this.hostRetryTimers.clear();
+    for (const controller of this.activeControllers.values()) {
+      if (!controller.signal.aborted) {
+        try { controller.abort(); } catch { /* ignore */ }
+      }
+    }
+    const activeDrains = [...this.draining.values()];
+    if (activeDrains.length === 0) return Promise.resolve();
+    let timer = null;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(resolve, 2000);
+      timer.unref?.();
+    });
+    return Promise.race([
+      Promise.allSettled(activeDrains).finally(() => { if (timer) clearTimeout(timer); }),
+      timeout
+    ]).then(() => {});
   }
 
   _filePath(chatId) {
@@ -580,16 +598,18 @@ export class CodingChatQueue {
   }
 
   drain(chatId) {
+    if (this.closed) return Promise.resolve();
     const existing = this.draining.get(chatId);
     if (existing) return existing;
     let settled = false;
     let promise;
     promise = (async () => {
       try {
-        while (true) {
+        while (!this.closed) {
           while (this.interrupting.has(chatId)) {
             try { await this.interrupting.get(chatId); } catch { /* handled via interruptFailed below */ }
           }
+          if (this.closed) break;
           if (this.interruptFailed.has(chatId)) {
             const failErr = this.interruptFailed.get(chatId);
             const waiting = this._items(chatId).find((i) => ["queued", "editing", "waiting_for_host"].includes(i.status));
@@ -621,9 +641,10 @@ export class CodingChatQueue {
           // An active edit hold blocks the queue head so old text never dispatches.
           // Schedule an automatic wake-up at heldUntil so abandoned edits auto-release.
           if (next.status === "editing") {
-            this._scheduleHoldWakeup(chatId, next.heldUntil);
+            if (!this.closed) this._scheduleHoldWakeup(chatId, next.heldUntil);
             break;
           }
+          if (this.closed) break;
           this._clearHoldTimer(chatId);
           this._clearLeaseRetryTimer(chatId);
           this._clearHostRetryTimer(chatId);
@@ -662,7 +683,7 @@ export class CodingChatQueue {
           const controller = new AbortController();
           this.activeControllers.set(chatId, controller);
           try {
-            await this.writeRouter.sendTurn({
+            const sendRes = await this.writeRouter.sendTurn({
               chatId,
               requestId: next.requestId,
               text: next.text,
@@ -670,13 +691,27 @@ export class CodingChatQueue {
               activeTurnBehavior: next.priority > 0 ? "interrupt" : "queue",
               signal: controller.signal
             });
-            next.status = "completed";
+            const wasInterrupted = controller.signal.aborted
+              || sendRes?.interrupted === true
+              || sendRes?.result?.interrupted === true;
+            if (this.closed && wasInterrupted) {
+              next.status = "interrupted_by_restart";
+              next.error = "Daemon shut down while turn was in flight; review before resending.";
+            } else if (wasInterrupted) {
+              next.status = "interrupted";
+              next.error = "Turn was interrupted before completion.";
+            } else {
+              next.status = "completed";
+            }
             next.revision += 1;
             next.updatedAt = new Date(this.now()).toISOString();
             this._save(chatId);
             this._emit(chatId);
           } catch (err) {
-            if (controller.signal.aborted) {
+            if (this.closed) {
+              next.status = "interrupted_by_restart";
+              next.error = "Daemon shut down while turn was in flight; review before resending.";
+            } else if (controller.signal.aborted) {
               next.status = "interrupted";
               next.error = "Interrupted by newer Send Now message.";
             } else if (err instanceof WriteRouteRefusedError && err.code === "host_offline") {
@@ -686,7 +721,7 @@ export class CodingChatQueue {
               next.updatedAt = new Date(this.now()).toISOString();
               this._save(chatId);
               this._emit(chatId);
-              this._scheduleHostRetry(chatId);
+              if (!this.closed) this._scheduleHostRetry(chatId);
               break;
             } else if (err?.code === "lease_held") {
               next.status = "queued";
@@ -695,7 +730,7 @@ export class CodingChatQueue {
               next.updatedAt = new Date(this.now()).toISOString();
               this._save(chatId);
               this._emit(chatId);
-              this._scheduleLeaseRetry(chatId);
+              if (!this.closed) this._scheduleLeaseRetry(chatId);
               break;
             } else if (err instanceof LeaseConflictError) {
               // Mid-execution lease loss (lease_lost / stale_fencing_token): side effects may

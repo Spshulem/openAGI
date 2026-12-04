@@ -5248,10 +5248,13 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             // daemon as soon as that daemon is listening.
             ensureImessageBridge();
           }
-          // Connect configured Paseo stream bridge immediately on startup so
-          // live agent deltas and pending permission cards surface without waiting for a write.
+          // Connect configured Paseo stream bridge immediately on startup (with bounded
+          // retry if Paseo starts after OpenAGI) so live deltas and permission cards
+          // surface without waiting for a write.
           if (options.codingPaseoAutoConnect !== false) {
-            getCodingPaseoBridge()?.connect().catch(() => {});
+            getCodingPaseoBridge()?.startAutoConnect?.({
+              ...(Number.isFinite(options.codingPaseoRetryDelayMs) ? { retryDelayMs: options.codingPaseoRetryDelayMs } : {})
+            });
           }
           // Resume durable coding chat queues persisted prior to restart (marking
           // previously in-flight items interrupted_by_restart without replaying,

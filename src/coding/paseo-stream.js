@@ -146,6 +146,7 @@ export class PaseoStreamBridge {
     this.connected = false;
     this.connecting = null;
     this.closeEpoch = 0;
+    this.reconnectTimer = null;
     this.unsubscribe = null;
     this.agentUpdateUnsub = null;
     this.agentsListSubscription = null;
@@ -339,11 +340,18 @@ export class PaseoStreamBridge {
     }
   }
 
-  async _ensureAgentTimelineSubscription(agentId) {
+  async _ensureAgentTimelineSubscription(agentId, { strict = false } = {}) {
     if (!agentId || !this.connected || !this.client) return;
     const existing = this.timelineSubscriptions.get(agentId);
     if (existing) {
-      if (existing.ready) await existing.ready.catch(() => {});
+      if (existing.ready) {
+        try {
+          await existing.ready;
+        } catch (err) {
+          this.timelineSubscriptions.delete(agentId);
+          if (strict) throw err;
+        }
+      }
       return;
     }
     const handle = typeof this.client.agents?.ref === "function" ? this.client.agents.ref(agentId) : null;
@@ -358,8 +366,13 @@ export class PaseoStreamBridge {
     if (ready) {
       try {
         await ready;
-      } catch {
+      } catch (err) {
         this.timelineSubscriptions.delete(agentId);
+        try {
+          if (typeof sub?.release === "function") await sub.release();
+          else if (typeof sub === "function") sub();
+        } catch { /* ignore */ }
+        if (strict) throw err;
       }
     }
   }
@@ -481,6 +494,10 @@ export class PaseoStreamBridge {
         return;
       }
       this.connected = true;
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
 
       if (typeof client.onStream === "function") {
         this.unsubscribe = client.onStream((frame) => {
@@ -558,6 +575,33 @@ export class PaseoStreamBridge {
     } finally {
       this.connecting = null;
     }
+  }
+
+  startAutoConnect({
+    url = this.defaultUrl ?? "ws://127.0.0.1:6767/ws",
+    password = this.defaultPassword ?? null,
+    retryDelayMs = 3000,
+    maxRetryDelayMs = 30000
+  } = {}) {
+    if (this.connected) return;
+    const epoch = this.closeEpoch;
+    let delay = Math.max(25, Number(retryDelayMs) || 3000);
+    const maxDelay = Math.max(delay, Number(maxRetryDelayMs) || 30000);
+    const attempt = () => {
+      if (this.closeEpoch !== epoch || this.connected) return;
+      this.connect({ url, password }).catch(() => {
+        if (this.closeEpoch !== epoch || this.connected) return;
+        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+        const nextDelay = delay;
+        delay = Math.min(maxDelay, Math.round(delay * 1.5));
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          attempt();
+        }, nextDelay);
+        this.reconnectTimer.unref?.();
+      });
+    };
+    attempt();
   }
 
   async handleStreamFrame(frame) {
@@ -782,7 +826,9 @@ export class PaseoStreamBridge {
         if (!this.client || !this.connected) {
           throw new Error("Paseo stream client is not connected.");
         }
-        await this._ensureAgentTimelineSubscription(agentId);
+        const agentHandle = typeof this.client.agents?.ref === "function" ? this.client.agents.ref(agentId) : null;
+        const hasWaitForFinish = typeof agentHandle?.waitForFinish === "function";
+        await this._ensureAgentTimelineSubscription(agentId, { strict: !hasWaitForFinish });
         // Recheck cancellation after connect/subscription readiness so an abort
         // during async setup never dispatches a cancelled request to Paseo.
         if (signal?.aborted) {
@@ -790,8 +836,8 @@ export class PaseoStreamBridge {
           err.name = "AbortError";
           throw err;
         }
-        if (typeof this.client.agents?.ref === "function") {
-          const handle = this.client.agents.ref(agentId);
+        if (agentHandle) {
+          const handle = agentHandle;
           if (typeof handle?.send === "function") {
             const sendOpts = {
               activeTurnBehavior,
@@ -1105,6 +1151,10 @@ export class PaseoStreamBridge {
   async close() {
     this.closeEpoch += 1;
     this.connected = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     const pendingConnect = this.connecting;
     this.streamRedactors.clear();
     this.activeProvisioningCount = 0;

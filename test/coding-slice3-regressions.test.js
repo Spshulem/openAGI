@@ -3879,3 +3879,134 @@ test("PR #428 round-31 regression: StreamingSecretRedactor retains Markdown-punc
   assert.ok(!out2.includes("opaque_part1_part2_secret987654321"), `combined output must redact bold Bearer token, got: ${out2}`);
   assert.match(out2, /\[redacted/i);
 });
+
+test("PR #428 round-32 regressions: timeline readiness fails closed, startup Paseo bridge retries transient failure, and queue close stops dispatch before bridge teardown", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r32-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "Round32", rootPath: tmp, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Round 32 Paseo Lifecycle",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_r32", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_r32", role: "primary_writer" }]
+  });
+
+  // 1. Rejected timeline subscription readiness without waitForFinish fails closed before handle.send()
+  let sendCallsOnBadSub = 0;
+  const badSubBridge = new PaseoStreamBridge({
+    store,
+    approvalStore: new CodingApprovalStore({ dir: path.join(tmp, "apr-badsub") }),
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        ref: () => ({
+          timeline: {
+            subscribe: () => ({ ready: Promise.reject(new Error("timeline_subscribe_denied")), release: async () => {} })
+          },
+          send: async () => {
+            sendCallsOnBadSub += 1;
+            return { messageId: "m1" };
+          }
+        })
+      }
+    })
+  });
+  await badSubBridge.connect();
+  t.after(() => badSubBridge.close());
+  await assert.rejects(
+    () => badSubBridge.asWriteRunner().sendTurn({ chat, requestId: "req_badsub", text: "Hello" }),
+    /timeline_subscribe_denied/
+  );
+  assert.equal(sendCallsOnBadSub, 0, "failed timeline readiness without waitForFinish must NOT send prompt");
+
+  // 2. Hosted startup retries transient initial Paseo connection failure automatically
+  let connectAttempts = 0;
+  const hostedDir = path.join(tmp, "hosted-r32");
+  const rt = createDurableRuntime({ dataDir: hostedDir, registerDefaults: false, integrations: false, skills: false, autoConnectMcp: false });
+  const app = createHostedInterface(rt, {
+    host: "127.0.0.1",
+    port: 0,
+    tickerMs: 0,
+    dataDir: hostedDir,
+    authToken: "tok-r32",
+    nodeControlEnabled: false,
+    codingPaseoUrl: "ws://127.0.0.1:6767/ws",
+    codingPaseoRetryDelayMs: 30,
+    codingPaseoClientFactory: () => ({
+      connect: async () => {
+        connectAttempts += 1;
+        if (connectAttempts === 1) throw new Error("paseo_starting_up");
+      },
+      close: async () => {}
+    })
+  });
+  await app.listen();
+  await new Promise((r) => setTimeout(r, 120));
+  assert.ok(connectAttempts >= 2, `expected startup retry after transient Paseo failure, got ${connectAttempts} attempts`);
+  await app.close();
+
+  // 3. Closing queue with active turn + 2nd queued turn stops dispatch, never sends 2nd message, and never reconnects bridge
+  let bridgeConnects = 0;
+  const sentPrompts = [];
+  const shutBridge = new PaseoStreamBridge({
+    store,
+    approvalStore: new CodingApprovalStore({ dir: path.join(tmp, "apr-shut") }),
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => { bridgeConnects += 1; },
+      close: async () => {},
+      agents: {
+        ref: () => ({
+          timeline: {
+            subscribe: () => ({ ready: Promise.resolve(), release: async () => {} })
+          },
+          send: async (text) => {
+            sentPrompts.push(text);
+            return { messageId: "m_shut" };
+          }
+        })
+      }
+    })
+  });
+  await shutBridge.connect();
+  const shutLeases = new WriterLeaseManager({ dir: path.join(tmp, "leases-shut") });
+  const shutRouter = new CodingWriteRouter({
+    store,
+    leaseManager: shutLeases,
+    runners: { paseo: shutBridge.asWriteRunner() }
+  });
+  const shutQueue = new CodingChatQueue({ dir: path.join(tmp, "queue-shut"), writeRouter: shutRouter });
+  shutQueue.enqueue(chat.chatId, { requestId: "req_shut_1", text: "First active turn" });
+  shutQueue.enqueue(chat.chatId, { requestId: "req_shut_2", text: "Second queued turn must not run" });
+  const drainPromise = shutQueue.drain(chat.chatId);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(sentPrompts, ["First active turn"]);
+
+  // Simulate hosted shutdown order: close queue (awaits active drains), then close bridge
+  await shutQueue.close();
+  await shutBridge.close();
+  await drainPromise;
+
+  assert.deepEqual(sentPrompts, ["First active turn"], "second queued turn must NOT dispatch during shutdown");
+  assert.equal(bridgeConnects, 1, "closed bridge must NOT be reconnected during shutdown");
+  assert.equal(shutBridge.connected, false);
+  const itemsAfter = shutQueue.list(chat.chatId);
+  assert.equal(itemsAfter.find((i) => i.requestId === "req_shut_1")?.status, "interrupted_by_restart");
+  assert.equal(itemsAfter.find((i) => i.requestId === "req_shut_2")?.status, "queued");
+});
