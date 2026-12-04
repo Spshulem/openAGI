@@ -366,3 +366,22 @@ test("device playback acknowledgements reach the broker with their audio item", 
   client.send({ type: "stop" });
   await client.closed;
 });
+
+test("OPENAGI_VOICE_WAKE_WORD=1 opts in owner wake gesture while keeping phone/G2 and default env strict", { timeout: 3000 }, async (t) => {
+  const f = await fixture(t, { env: { OPENAGI_VOICE: "1", OPENAGI_VOICE_WAKE_WORD: "1" } });
+  const owner = connect(f.origin, OWNER, "?rate=24000&mode=handsfree");
+  await owner.opened;
+  owner.send({ type: "start", gesture: "wake", mode: "handsfree" });
+  await until(() => f.sessions.length === 1);
+  assert.equal(f.sessions[0].params.device.kind, "owner");
+  assert.equal(f.sessions[0].params.handsFree, true);
+  assert.equal(f.sessions[0].params.gesture, "wake");
+  owner.send({ type: "stop" });
+  await owner.closed;
+
+  const phone = connect(f.origin, PHONE, "?rate=24000&mode=handsfree");
+  await phone.opened;
+  phone.send({ type: "start", gesture: "wake", mode: "handsfree" });
+  assert.equal((await phone.next()).code, "gesture");
+  assert.equal((await phone.closed).code, 1008);
+});

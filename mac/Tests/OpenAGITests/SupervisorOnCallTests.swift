@@ -273,6 +273,320 @@ final class SupervisorOnCallTests: XCTestCase {
     }
   }
 
+  func testLocalKeywordMatcherNormalizesWordBoundariesAndDeduplicates() {
+    var matcher = LocalKeywordMatcher(rawKeywords: "Open AGI, supervisor", cooldown: 5.0)
+    let t0 = Date(timeIntervalSince1970: 1_000)
+    XCTAssertNil(matcher.match(transcript: "listening to a podcast about agility", now: t0))
+    XCTAssertEqual(matcher.match(transcript: "hey Open AGI! what is waiting?", now: t0), "open agi")
+    // Partial transcript continuation within cooldown must not re-fire.
+    XCTAssertNil(matcher.match(transcript: "hey Open AGI what is waiting supervisor", now: t0.addingTimeInterval(1)))
+    // Stale words from during cooldown must not re-fire later when unrelated words appear.
+    XCTAssertNil(matcher.match(transcript: "hey Open AGI what is waiting supervisor check PR", now: t0.addingTimeInterval(6)))
+    // Fresh wake keyword spoken after cooldown triggers cleanly.
+    XCTAssertEqual(matcher.match(transcript: "hey Open AGI what is waiting supervisor check PR supervisor", now: t0.addingTimeInterval(6)), "supervisor")
+  }
+
+  func testHandsFreeTimeoutReturnsToStandbyAndAutoListensAfterSpokenAlert() async throws {
+    let fixture = OnCallFixture(
+      handsFreeSilenceTimeout: .milliseconds(60),
+      autoListenAfterAlert: true
+    )
+    fixture.focusAllowsSpeech = true
+    let q = try question("pr-452")
+    fixture.questions = [q]
+    fixture.items = [try item("pr-452", seq: 1)]
+    let call = fixture.call
+    defer { call.end() }
+
+    call.start()
+    call.setAlertMode(.speak)
+    call.outreachChanged()
+    try await waitUntil { fixture.speech.prompts.count == 1 }
+    XCTAssertEqual(call.status, "Speaking")
+
+    // Finishing the spoken alert automatically opens hands-free listening focused on that decision.
+    fixture.speech.onDone(true)
+    try await waitUntil { fixture.sockets.count == 1 && fixture.sockets[0].types == ["start"] }
+    XCTAssertTrue(call.voice.handsFree)
+    XCTAssertEqual(fixture.lastConnectionMode, "handsfree")
+    let socket = try XCTUnwrap(fixture.sockets.first)
+    socket.push(.string(#"{"type":"ready"}"#))
+    try await waitUntil { call.status == "Hands-Free" }
+    XCTAssertTrue(fixture.audio.capturing)
+
+    // Back-and-forth turn: reply plays, drains, then silence window closes socket back to zero-token Standby.
+    socket.push(.data(Data(repeating: 1, count: 2400)))
+    try await waitUntil { call.status == "Speaking" }
+    socket.push(.string(#"{"type":"reply.done","text":"Shipped it.","itemId":"hf_1","audioMs":80}"#))
+    fixture.audio.drained = true
+    fixture.audio.onDrained()
+    try await waitUntil { call.status == "Hands-Free" }
+
+    // After silence timeout elapses with no new speech, socket closes and returns to Standby.
+    try await waitUntil { call.status == "Standby" && socket.closed }
+    XCTAssertFalse(call.voice.handsFree)
+    XCTAssertFalse(fixture.audio.capturing)
+  }
+
+  func testCallAwareAllDayModeDefersDuringAnotherCallResumesAfterUnlockAndRearmsLocalWakeWord() async throws {
+    let detector = TestLocalKeywordDetector()
+    var onExternalCall = false
+    let fixture = OnCallFixture(
+      isOtherAppUsingMic: { _ in onExternalCall },
+      keywordDetector: detector,
+      handsFreeSilenceTimeout: .milliseconds(50),
+      stayOnAllDay: true,
+      wakeWordEnabled: true,
+      wakeKeywords: "open agi, supervisor"
+    )
+    let call = fixture.call
+    defer { call.end() }
+    let lock = NotificationCenter()
+    let workspace = NotificationCenter()
+    call.observeSession(workspace: workspace, lockCenter: lock)
+
+    call.start()
+    try await waitUntil { detector.isRunning && call.status == "Wake Word" }
+
+    // Joining a Zoom/Meet call pauses local wake word and shows Busy (on a call).
+    onExternalCall = true
+    call.refreshCallState()
+    XCTAssertTrue(call.busyOnCall)
+    XCTAssertEqual(call.status, "Busy (on a call)")
+    XCTAssertFalse(detector.isRunning)
+
+    // Ending the call restores local wake word automatically.
+    onExternalCall = false
+    call.refreshCallState()
+    try await waitUntil { !call.busyOnCall && detector.isRunning && call.status == "Wake Word" }
+
+    // Hearing the local wake keyword starts hands-free with gesture "wake", then re-arms after silence.
+    detector.trigger("open agi")
+    try await waitUntil { fixture.sockets.count == 1 && fixture.sockets[0].types == ["start"] }
+    XCTAssertFalse(detector.isRunning)
+    let startFrame = try XCTUnwrap(fixture.sockets[0].messages.first)
+    if case .string(let text) = startFrame {
+      XCTAssertTrue(text.contains(#""gesture":"wake""#))
+      XCTAssertTrue(text.contains(#""mode":"handsfree""#))
+    } else {
+      XCTFail("Expected JSON start frame")
+    }
+    fixture.sockets[0].push(.string(#"{"type":"ready"}"#))
+    try await waitUntil { call.status == "Hands-Free" }
+    try await waitUntil { call.status == "Wake Word" && detector.isRunning }
+
+    // Screen lock pauses; unlock auto-resumes in All-Day mode.
+    lock.post(name: .init("com.apple.screenIsLocked"), object: nil)
+    XCTAssertTrue(call.muted)
+    XCTAssertFalse(detector.isRunning)
+    lock.post(name: .init("com.apple.screenIsUnlocked"), object: nil)
+    try await waitUntil { !call.muted && detector.isRunning && call.status == "Wake Word" }
+
+    // Explicit manual mute must NOT be overridden by unlock.
+    call.toggleMute()
+    XCTAssertTrue(call.muted)
+    lock.post(name: .init("com.apple.screenIsLocked"), object: nil)
+    lock.post(name: .init("com.apple.screenIsUnlocked"), object: nil)
+    XCTAssertTrue(call.muted, "Manual mute must remain muted after unlock")
+  }
+
+  func testHandsFreeBargeReportsPlayedMsKeepsSelfCapturingAndIgnoresStalePTTRelease() async throws {
+    var observedSelfCapturing: [Bool] = []
+    let detector = TestLocalKeywordDetector()
+    let fixture = OnCallFixture(
+      isOtherAppUsingMic: { selfCap in
+        observedSelfCapturing.append(selfCap)
+        return false
+      },
+      keywordDetector: detector,
+      handsFreeSilenceTimeout: .milliseconds(250),
+      stayOnAllDay: true,
+      wakeWordEnabled: true
+    )
+    fixture.focusAllowsSpeech = true
+    let q = try question("pr-456")
+    fixture.questions = [q]
+    fixture.items = [try item("pr-456", seq: 1)]
+    let call = fixture.call
+    defer { call.end() }
+
+    call.start()
+    try await waitUntil { detector.isRunning && call.status == "Wake Word" }
+
+    // Canceling a spoken alert via setAlertMode must immediately re-arm local wake word.
+    call.setAlertMode(.speak)
+    call.outreachChanged()
+    try await waitUntil { fixture.speech.prompts.count == 1 && call.status == "Speaking" }
+    XCTAssertFalse(detector.isRunning)
+    call.setAlertMode(.ping)
+    try await waitUntil { detector.isRunning && call.status == "Wake Word" }
+
+    // Start hands-free and verify stale PTT release cannot overwrite live hands-free state.
+    call.toggleHandsFree()
+    try await waitUntil { fixture.sockets.count == 1 && fixture.sockets[0].types == ["start"] }
+    let socket = try XCTUnwrap(fixture.sockets.first)
+    socket.push(.string(#"{"type":"ready"}"#))
+    try await waitUntil { call.status == "Hands-Free" }
+    call.release(.hotkey)
+    XCTAssertEqual(call.status, "Hands-Free")
+    XCTAssertTrue(call.voice.handsFree)
+
+    // During waiting & replying, selfCapturing must remain true so fallback mic detection never trips Busy.
+    socket.push(.string(#"{"type":"transcript","text":"Check status"}"#))
+    try await waitUntil { call.status == "Thinking" }
+    observedSelfCapturing.removeAll()
+    call.refreshCallState()
+    XCTAssertEqual(observedSelfCapturing.last, true)
+
+    socket.push(.data(Data(repeating: 2, count: 2400)))
+    try await waitUntil { call.status == "Speaking" }
+    observedSelfCapturing.removeAll()
+    call.refreshCallState()
+    XCTAssertEqual(observedSelfCapturing.last, true)
+
+    // Speaking over a hands-free reply must report playedMs via a barge control frame.
+    socket.push(.string(#"{"type":"speech_started"}"#))
+    try await waitUntil { socket.types.contains("barge") }
+    let bargeFrame = socket.messages.compactMap { msg -> String? in
+      if case .string(let text) = msg, text.contains(#""type":"barge""#) { return text }
+      return nil
+    }.first
+    XCTAssertNotNil(bargeFrame)
+    XCTAssertTrue(bargeFrame?.contains("playedMs") == true)
+    socket.push(.string(#"{"type":"barged"}"#))
+    try await waitUntil { call.status == "Hands-Free" }
+  }
+
+  func testRound2RegressionsLateTranscriptStandbyPTTToHandsFreeWakeGuardAndInterruptedAlertReplay() async throws {
+    var onExternalCall = false
+    let detector = TestLocalKeywordDetector()
+    let fixture = OnCallFixture(
+      isOtherAppUsingMic: { _ in onExternalCall },
+      keywordDetector: detector,
+      handsFreeSilenceTimeout: .milliseconds(350),
+      stayOnAllDay: true,
+      wakeWordEnabled: true
+    )
+    fixture.focusAllowsSpeech = true
+    let q = try question("pr-456-replay")
+    fixture.questions = [q]
+    fixture.items = [try item("pr-456-replay", seq: 1)]
+    let call = fixture.call
+    defer { call.end() }
+
+    call.start()
+    try await waitUntil { detector.isRunning && call.status == "Wake Word" }
+
+    // 1. Spoken alert interrupted by an incoming Zoom/Meet call must replay once the call ends.
+    call.setAlertMode(.speak)
+    call.outreachChanged()
+    try await waitUntil { fixture.speech.prompts.count == 1 && call.status == "Speaking" }
+    onExternalCall = true
+    call.refreshCallState()
+    XCTAssertTrue(call.busyOnCall)
+    XCTAssertEqual(call.status, "Busy (on a call)")
+    XCTAssertFalse(call.speakingAlert)
+
+    onExternalCall = false
+    call.refreshCallState()
+    try await waitUntil { fixture.speech.prompts.count == 2 && call.status == "Speaking" }
+    call.setAlertMode(.off)
+    try await waitUntil { detector.isRunning && call.status == "Wake Word" }
+
+    // 2. Switching from active PTT to Hands-Free must never leave local wake word running alongside live voice.
+    call.press(.mic)
+    try await waitUntil { fixture.sockets.count == 1 }
+    call.toggleHandsFree()
+    try await waitUntil { fixture.sockets.count == 2 && fixture.sockets[1].types == ["start"] }
+    let hfSocket = fixture.sockets[1]
+    hfSocket.push(.string(#"{"type":"ready"}"#))
+    try await waitUntil { call.status == "Hands-Free" }
+    XCTAssertFalse(detector.isRunning, "Wake word must never run alongside an active hands-free session")
+
+    // 3. A late transcript arriving AFTER reply audio finishes draining must NOT cancel standby or reopen .waiting.
+    hfSocket.push(.data(Data(repeating: 3, count: 2400)))
+    try await waitUntil { call.status == "Speaking" }
+    hfSocket.push(.string(#"{"type":"reply.done","text":"Done.","itemId":"hf_late","audioMs":80}"#))
+    fixture.audio.drained = true
+    fixture.audio.onDrained()
+    try await waitUntil { call.status == "Hands-Free" }
+    hfSocket.push(.string(#"{"type":"transcript","text":"Late transcript after playback"}"#))
+    try await waitUntil { call.voice.transcript == "Late transcript after playback" }
+    XCTAssertNotEqual(call.status, "Thinking", "Late transcript must not switch phase back to Thinking/.waiting")
+    // Standby timer must still fire cleanly and re-arm local wake word.
+    try await waitUntil { call.status == "Wake Word" && hfSocket.closed && detector.isRunning }
+  }
+
+  func testRound3RegressionsEchoCancelledHandsFreeFallbackGateAndWaitingTurnBarge() async throws {
+    let fixture = OnCallFixture(handsFreeSilenceTimeout: .seconds(5))
+    let call = fixture.call
+    defer { call.end() }
+
+    call.start()
+    call.toggleHandsFree()
+    try await waitUntil { fixture.sockets.count == 1 && fixture.sockets[0].types == ["start"] }
+    let socket = try XCTUnwrap(fixture.sockets.first)
+    socket.push(.string(#"{"type":"ready"}"#))
+    try await waitUntil { call.status == "Hands-Free" }
+    XCTAssertTrue(fixture.audio.lastRequestedEchoCancellation, "Hands-free capture must request duplex echo cancellation")
+
+    // 1. Speaking while a previous turn is still .waiting (before playback starts) must send barge.
+    socket.push(.string(#"{"type":"transcript","text":"Run a slow tool"}"#))
+    try await waitUntil { call.status == "Thinking" }
+    socket.push(.string(#"{"type":"speech_started"}"#))
+    try await waitUntil { socket.types.contains("barge") }
+    socket.push(.string(#"{"type":"barged"}"#))
+    try await waitUntil { call.status == "Hands-Free" }
+
+    // 2. When AEC is unavailable (fallback), mic PCM captured during reply playback must be dropped instead of uploaded.
+    fixture.audio.echoCancellationEnabled = false
+    socket.push(.data(Data(repeating: 4, count: 2400)))
+    try await waitUntil { call.status == "Speaking" }
+    let pcmBefore = socket.types.filter { $0 == "pcm" }.count
+    fixture.audio.pendingPCM = [Data(repeating: 9, count: 480)]
+    fixture.audio.onPCM?()
+    try await Task.sleep(for: .milliseconds(25))
+    XCTAssertEqual(socket.types.filter { $0 == "pcm" }.count, pcmBefore, "Un-cancelled playback must not upload mic echo")
+    XCTAssertTrue(fixture.audio.pendingPCM.isEmpty)
+  }
+
+  func testRound4RegressionSlowToolAfterSpokenLeadInHoldsStandbyUntilFinalReplyDrains() async throws {
+    let fixture = OnCallFixture(handsFreeSilenceTimeout: .milliseconds(120))
+    let call = fixture.call
+    defer { call.end() }
+
+    call.start()
+    call.toggleHandsFree()
+    try await waitUntil { fixture.sockets.count == 1 && fixture.sockets[0].types == ["start"] }
+    let socket = try XCTUnwrap(fixture.sockets.first)
+    socket.push(.string(#"{"type":"ready"}"#))
+    try await waitUntil { call.status == "Hands-Free" }
+
+    // Lead-in audio + reply.done flagged with hasToolCalls: true + slow tool (> standby timeout).
+    socket.push(.data(Data(repeating: 5, count: 2400)))
+    try await waitUntil { call.status == "Speaking" }
+    socket.push(.string(#"{"type":"reply.done","text":"Checking that now.","itemId":"lead_1","audioMs":80,"hasToolCalls":true}"#))
+    fixture.audio.drained = true
+    fixture.audio.onDrained()
+    try await waitUntil { call.status == "Thinking" }
+    socket.push(.string(#"{"type":"tool","name":"fleet_search","status":"running"}"#))
+
+    // Wait past the 120ms silence timeout — must stay connected in Thinking instead of disconnecting to Standby!
+    try await Task.sleep(for: .milliseconds(250))
+    XCTAssertEqual(call.status, "Thinking")
+    XCTAssertFalse(socket.closed)
+
+    // Tool finishes and final spoken answer drains -> now standby timer arms and disconnects cleanly.
+    socket.push(.string(#"{"type":"tool","name":"fleet_search","status":"done"}"#))
+    socket.push(.data(Data(repeating: 6, count: 2400)))
+    try await waitUntil { call.status == "Speaking" }
+    socket.push(.string(#"{"type":"reply.done","text":"All checks are green.","itemId":"final_1","audioMs":80}"#))
+    fixture.audio.drained = true
+    fixture.audio.onDrained()
+    try await waitUntil { call.status == "Hands-Free" }
+    try await waitUntil { call.status == "Standby" && socket.closed }
+  }
+
   private func question(_ id: String, needsYou: Bool = true) throws -> FleetQuestion {
     try JSONDecoder().decode(FleetQuestion.self,
       from: JSONSerialization.data(withJSONObject: [
@@ -295,6 +609,7 @@ private final class OnCallFixture {
   let audio = VoiceTestAudio()
   let speech = TestOnCallSpeech()
   var sockets: [VoiceTestSocket] = []
+  var lastConnectionMode: String?
   var items: [OutreachItem] = []
   var questions: [FleetQuestion] = []
   var pings: [String] = []
@@ -302,12 +617,39 @@ private final class OnCallFixture {
   var permissionGranted = true
   var focusAllowsSpeech = false
   var quiet = false
+  private let isOtherAppUsingMic: (Bool) -> Bool
+  private let keywordDetector: (any LocalKeywordDetector)?
+  private let handsFreeSilenceTimeout: Duration
+  private let stayOnAllDay: Bool
+  private let autoListenAfterAlert: Bool
+  private let wakeWordEnabled: Bool
+  private let wakeKeywords: String
+
+  init(
+    isOtherAppUsingMic: @escaping (Bool) -> Bool = { _ in false },
+    keywordDetector: (any LocalKeywordDetector)? = nil,
+    handsFreeSilenceTimeout: Duration = .seconds(30),
+    stayOnAllDay: Bool = false,
+    autoListenAfterAlert: Bool = false,
+    wakeWordEnabled: Bool = false,
+    wakeKeywords: String = LocalKeywordMatcher.defaultKeywords
+  ) {
+    self.isOtherAppUsingMic = isOtherAppUsingMic
+    self.keywordDetector = keywordDetector
+    self.handsFreeSilenceTimeout = handsFreeSilenceTimeout
+    self.stayOnAllDay = stayOnAllDay
+    self.autoListenAfterAlert = autoListenAfterAlert
+    self.wakeWordEnabled = wakeWordEnabled
+    self.wakeKeywords = wakeKeywords
+  }
 
   lazy var call = SupervisorOnCall(
     voice: VoiceSession(audio: audio,
       connection: { try VoiceConnection(base: "https://fixture.invalid", token: "test-daemon-token-1234") },
       microphoneAccess: { [weak self] in self?.permissionGranted ?? false },
-      makeSocket: { [unowned self] _ in
+      makeSocket: { [unowned self] config in
+        lastConnectionMode = URLComponents(url: config.url, resolvingAgainstBaseURL: false)?
+          .queryItems?.first(where: { $0.name == "mode" })?.value
         let socket = VoiceTestSocket()
         sockets.append(socket)
         return socket
@@ -320,7 +662,40 @@ private final class OnCallFixture {
     inQuietHours: { [unowned self] in quiet },
     focusAllowsSpeech: { [unowned self] in focusAllowsSpeech },
     deliver: { [unowned self] question in pings.append(question.id) },
-    speech: speech, idleDelay: .milliseconds(25), pollDelay: .milliseconds(10))
+    speech: speech,
+    isOtherAppUsingMic: isOtherAppUsingMic,
+    keywordDetector: keywordDetector,
+    idleDelay: .milliseconds(25),
+    pollDelay: .milliseconds(10),
+    callPollDelay: .seconds(60),
+    handsFreeSilenceTimeout: handsFreeSilenceTimeout,
+    stayOnAllDay: stayOnAllDay,
+    autoListenAfterAlert: autoListenAfterAlert,
+    wakeWordEnabled: wakeWordEnabled,
+    wakeKeywords: wakeKeywords)
+}
+
+@MainActor
+private final class TestLocalKeywordDetector: LocalKeywordDetector {
+  private(set) var isRunning = false
+  private(set) var lastKeywords: [String] = []
+  var onKeyword: ((String) -> Void)?
+  var onError: ((String) -> Void)?
+
+  func start(keywords: [String]) async -> Bool {
+    lastKeywords = keywords
+    isRunning = true
+    return true
+  }
+
+  func stop() {
+    isRunning = false
+  }
+
+  func trigger(_ keyword: String) {
+    isRunning = false
+    onKeyword?(keyword)
+  }
 }
 
 @MainActor

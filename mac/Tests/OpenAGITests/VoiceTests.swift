@@ -567,10 +567,16 @@ final class VoiceTestAudio: VoiceAudioDevice {
   var onPCM: (() -> Void)?
   var drained = true
   var capturing = false
+  var echoCancellationEnabled = true
+  var lastRequestedEchoCancellation = false
   var pendingPCM: [Data] = []
   var finishedItems: [String] = []
 
   func startCapture(onPCM: @escaping () -> Void) throws {
+    try startCapture(echoCancelled: false, onPCM: onPCM)
+  }
+  func startCapture(echoCancelled: Bool, onPCM: @escaping () -> Void) throws {
+    self.lastRequestedEchoCancellation = echoCancelled
     self.onPCM = onPCM
     capturing = true
   }
