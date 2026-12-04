@@ -288,7 +288,7 @@ export class CodexDirectDriver {
       messageBuffers.set(key, {
         id: itemId ? String(itemId) : (existing?.id ?? null),
         raw: text,
-        ts: item.timestamp ?? item.ts ?? fallbackTs ?? existing?.ts ?? new Date().toISOString()
+        ts: item.timestamp ?? item.ts ?? fallbackTs ?? new Date().toISOString()
       });
       currentAnonKey = null;
       return true;

@@ -1040,7 +1040,7 @@ export class CodingStore {
     return entry;
   }
 
-  _persistDedupMatches(chatId, contentFingerprints) {
+  _persistDedupMatches(chatId, contentFingerprints, matchedDirectKeys = null) {
     const matches = {};
     for (const [fp, entry] of contentFingerprints.entries()) {
       if (!entry.matchedBySource || entry.matchedBySource.size === 0) continue;
@@ -1050,8 +1050,14 @@ export class CodingStore {
       }
       if (Object.keys(bySrc).length > 0) matches[fp] = bySrc;
     }
+    const directMatches = {};
+    if (matchedDirectKeys) {
+      for (const [dk, keySet] of matchedDirectKeys.entries()) {
+        if (keySet && keySet.size > 0) directMatches[dk] = [...keySet];
+      }
+    }
     const filePath = this._chatDedupMatchesPath(chatId);
-    writeJsonAtomic(filePath, { version: 1, matches });
+    writeJsonAtomic(filePath, { version: 1, matches, directMatches });
     chmodOwnerOnly(filePath);
   }
 
@@ -1060,6 +1066,8 @@ export class CodingStore {
     if (cached) return cached;
     const keys = new Set();
     const contentFingerprints = new Map();
+    const directMessageCounts = new Map();
+    const matchedDirectKeys = new Map();
     const file = this._chatEventsPath(chatId);
     let raw = null;
     try { raw = fs.readFileSync(file, "utf8"); } catch { /* no log yet */ }
@@ -1073,6 +1081,14 @@ export class CodingStore {
             const fpEntry = this._getOrCreateFingerprintEntry(contentFingerprints, ev.contentFingerprint);
             const src = this._eventSourceBucket(ev);
             fpEntry.bySource.set(src, (fpEntry.bySource.get(src) ?? 0) + 1);
+          }
+          if (ev.type === "message" && typeof ev.sourceChannel === "string" && ev.sourceChannel.startsWith("direct:")) {
+            const provider = ev.sourceChannel.slice("direct:".length);
+            const normText = String(ev.text ?? "").replace(/\s+/g, " ").trim();
+            const toolSig = Array.isArray(ev.toolCalls) && ev.toolCalls.length > 0 ? JSON.stringify(ev.toolCalls) : "";
+            const th = crypto.createHash("sha256").update(`${normText}\0${toolSig}`).digest("hex").slice(0, 24);
+            const dk = `${provider}:${ev.role ?? "assistant"}:${th}`;
+            directMessageCounts.set(dk, (directMessageCounts.get(dk) ?? 0) + 1);
           }
         } catch { /* skip malformed */ }
       }
@@ -1095,7 +1111,20 @@ export class CodingStore {
         }
       }
     }
-    const entry = { keys, contentFingerprints };
+    if (persistedMatches?.directMatches && typeof persistedMatches.directMatches === "object") {
+      for (const [dk, keyList] of Object.entries(persistedMatches.directMatches)) {
+        if (!Array.isArray(keyList) || keyList.length === 0) continue;
+        let set = matchedDirectKeys.get(dk);
+        if (!set) {
+          set = new Set();
+          matchedDirectKeys.set(dk, set);
+        }
+        for (const k of keyList) {
+          if (typeof k === "string" && k) set.add(k);
+        }
+      }
+    }
+    const entry = { keys, contentFingerprints, directMessageCounts, matchedDirectKeys };
     this.eventDedupCache.set(chatId, entry);
     return entry;
   }
@@ -1108,6 +1137,14 @@ export class CodingStore {
       const fpEntry = this._getOrCreateFingerprintEntry(cached.contentFingerprints, record.contentFingerprint);
       const src = this._eventSourceBucket(record);
       fpEntry.bySource.set(src, (fpEntry.bySource.get(src) ?? 0) + 1);
+    }
+    if (record.type === "message" && typeof record.sourceChannel === "string" && record.sourceChannel.startsWith("direct:")) {
+      const provider = record.sourceChannel.slice("direct:".length);
+      const normText = String(record.text ?? "").replace(/\s+/g, " ").trim();
+      const toolSig = Array.isArray(record.toolCalls) && record.toolCalls.length > 0 ? JSON.stringify(record.toolCalls) : "";
+      const th = crypto.createHash("sha256").update(`${normText}\0${toolSig}`).digest("hex").slice(0, 24);
+      const dk = `${provider}:${record.role ?? "assistant"}:${th}`;
+      cached.directMessageCounts.set(dk, (cached.directMessageCounts.get(dk) ?? 0) + 1);
     }
   }
 
@@ -1134,7 +1171,7 @@ export class CodingStore {
       : null;
 
     if (dedupe && (cleanEvent.sourceEventKey || contentFingerprint)) {
-      const { keys, contentFingerprints } = this._existingEventKeys(chatId);
+      const { keys, contentFingerprints, directMessageCounts, matchedDirectKeys } = this._existingEventKeys(chatId);
       if (cleanEvent.sourceEventKey && keys.has(cleanEvent.sourceEventKey)) {
         if (this.chatsNeedingMetaReconcile.has(chatId)) {
           this._reconcileChatMetaFromLog(chat);
@@ -1148,6 +1185,50 @@ export class CodingStore {
       }
       if (contentFingerprint) {
         const incomingSource = this._eventSourceBucket(cleanEvent);
+        // Reconcile native provider transcript imports (codex/claude) against
+        // direct-runner messages in the same chat even when streaming took >10s
+        // (shifting the native completion timestamp outside the 5s bucket window).
+        // Persist consumed match identities so reopening the store does not reset
+        // the reconciliation allowance for later native messages with identical text.
+        const incomingProvider = typeof cleanEvent.sourceChannel === "string" && cleanEvent.sourceChannel.includes(":")
+          ? cleanEvent.sourceChannel.split(":")[0]
+          : (typeof cleanEvent.sourceEventKey === "string" && cleanEvent.sourceEventKey.includes(":")
+              ? cleanEvent.sourceEventKey.split(":")[0]
+              : null);
+        if (
+          cleanEvent.type === "message"
+          && incomingProvider
+          && incomingProvider !== "direct"
+          && incomingProvider !== "openagi"
+          && (!cleanEvent.sourceChannel || !cleanEvent.sourceChannel.startsWith("direct:"))
+        ) {
+          const dk = `${incomingProvider}:${role}:${textHash}`;
+          const directCount = directMessageCounts.get(dk) ?? 0;
+          if (directCount > 0) {
+            let matchedSet = matchedDirectKeys.get(dk);
+            if (!matchedSet) {
+              matchedSet = new Set();
+              matchedDirectKeys.set(dk, matchedSet);
+            }
+            const keyId = cleanEvent.sourceEventKey ?? `${ts}:${matchedSet.size}`;
+            const alreadyMatched = matchedSet.has(keyId);
+            if (alreadyMatched || matchedSet.size < directCount) {
+              if (!alreadyMatched) {
+                matchedSet.add(keyId);
+                this._persistDedupMatches(chatId, contentFingerprints, matchedDirectKeys);
+              }
+              if (this.chatsNeedingMetaReconcile.has(chatId)) {
+                this._reconcileChatMetaFromLog(chat);
+                this.chatsNeedingMetaReconcile.delete(chatId);
+              }
+              if (normText && this.chatsNeedingIndexReconcile.has(chatId)) {
+                this._reconcileChatIndexRowsSync(chatId);
+                this.chatsNeedingIndexReconcile.delete(chatId);
+              }
+              return { appended: false, deduped: true, redactedCount, droppedFields };
+            }
+          }
+        }
         // Check current and adjacent 5-second buckets with one-to-one cross-source
         // matching so cross-source imports straddling a 5s boundary deduplicate
         // without consuming multiple distinct messages from another source.
@@ -1199,7 +1280,7 @@ export class CodingStore {
         }
         if (suppress) {
           if (recordedNewMatch) {
-            this._persistDedupMatches(chatId, contentFingerprints);
+            this._persistDedupMatches(chatId, contentFingerprints, matchedDirectKeys);
           }
           if (this.chatsNeedingMetaReconcile.has(chatId)) {
             this._reconcileChatMetaFromLog(chat);

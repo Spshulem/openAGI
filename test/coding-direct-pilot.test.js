@@ -2904,4 +2904,70 @@ test("PR #429 round-18 regressions: shutdown cancellation resolving with interru
   const turn2Res = await recMgr.sendTurn({ chat: afterDrop, workspace: recWs, text: "second remote turn", requestId: "req_rec_2" });
   assert.equal(turn2Res.ok, true);
   assert.deepEqual(seenThreadIds, [null, "thr_recovered_remote_18"], "follow-up remote turn must receive recovered nativeSessionId");
+
+  // 5. Long-streamed Codex answer (>30s between first delta and native rollout completion) dedupes cleanly on native import!
+  const { runImport } = await import("../src/coding/importers/index.js");
+  const skewTid = "019b0000-0000-7000-8000-000000000430";
+  const skewDriver = new CodexDirectDriver({
+    transportFactory: async () => {
+      const listeners = new Set();
+      return {
+        send(msg) {
+          queueMicrotask(() => {
+            for (const l of listeners) {
+              if (msg.method === "initialize") l({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
+              else if (msg.method === "thread/start") l({ jsonrpc: "2.0", id: msg.id, result: { threadId: skewTid } });
+              else if (msg.method === "turn/start") {
+                l({ jsonrpc: "2.0", id: msg.id, result: { turnId: "turn_skew_18" } });
+                l({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { itemId: "am_skew", delta: "Long streamed answer.", timestamp: "2026-12-03T23:00:00.000Z" } });
+                l({ jsonrpc: "2.0", method: "item/completed", params: { item: { id: "am_skew", type: "agentMessage", text: "Long streamed answer." } } });
+                l({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: skewTid, turn: { status: "completed" } } });
+              }
+            }
+          });
+        },
+        onMessage(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        onExit() { return () => {}; },
+        close() {}
+      };
+    }
+  });
+  const skewMgr = new DirectRunnerManager({
+    store,
+    dataDir: path.join(tmp, "mgr-skew-18"),
+    codexDriver: skewDriver,
+    getAllowedNodes: () => new Set(["local"])
+  });
+  const skewRouter = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    runners: { direct: skewMgr.asWriteRunner() }
+  });
+  const skewChat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Long Streamed Codex",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", mode: "direct_owned", provider: "codex", cwd: workDir },
+    provider: "codex"
+  });
+  await skewRouter.sendTurn({ chatId: skewChat.chatId, requestId: "req_skew_18", text: "Explain everything" });
+  const skewCodexHome = path.join(tmp, "codex-skew-18");
+  const skewRolloutDir = path.join(skewCodexHome, "sessions", "2026", "12", "03");
+  fs.mkdirSync(skewRolloutDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(skewRolloutDir, `rollout-2026-12-03T23-00-45-${skewTid}.jsonl`),
+    [
+      JSON.stringify({ type: "session_meta", timestamp: "2026-12-03T23:00:00.000Z", payload: { id: skewTid, cwd: workDir } }),
+      JSON.stringify({ type: "response_item", timestamp: "2026-12-03T23:00:45.000Z", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Long streamed answer." }] } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const skewImp = await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome: skewCodexHome }, codexBinaryAvailable: true });
+  assert.equal(skewImp.counts.eventsAppended, 0, "native rollout with 45s timestamp gap must dedupe against direct Codex answer");
+  assert.deepEqual(
+    store.readAllEvents(skewChat.chatId).filter((e) => e.role === "assistant").map((e) => e.text),
+    ["Long streamed answer."]
+  );
 });
