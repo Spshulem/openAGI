@@ -457,6 +457,66 @@ final class SupervisorOnCallTests: XCTestCase {
     try await waitUntil { call.status == "Hands-Free" }
   }
 
+  func testRound2RegressionsLateTranscriptStandbyPTTToHandsFreeWakeGuardAndInterruptedAlertReplay() async throws {
+    var onExternalCall = false
+    let detector = TestLocalKeywordDetector()
+    let fixture = OnCallFixture(
+      isOtherAppUsingMic: { _ in onExternalCall },
+      keywordDetector: detector,
+      handsFreeSilenceTimeout: .milliseconds(70),
+      stayOnAllDay: true,
+      wakeWordEnabled: true
+    )
+    fixture.focusAllowsSpeech = true
+    let q = try question("pr-456-replay")
+    fixture.questions = [q]
+    fixture.items = [try item("pr-456-replay", seq: 1)]
+    let call = fixture.call
+    defer { call.end() }
+
+    call.start()
+    try await waitUntil { detector.isRunning && call.status == "Wake Word" }
+
+    // 1. Spoken alert interrupted by an incoming Zoom/Meet call must replay once the call ends.
+    call.setAlertMode(.speak)
+    call.outreachChanged()
+    try await waitUntil { fixture.speech.prompts.count == 1 && call.status == "Speaking" }
+    onExternalCall = true
+    call.refreshCallState()
+    XCTAssertTrue(call.busyOnCall)
+    XCTAssertEqual(call.status, "Busy (on a call)")
+    XCTAssertFalse(call.speakingAlert)
+
+    onExternalCall = false
+    call.refreshCallState()
+    try await waitUntil { fixture.speech.prompts.count == 2 && call.status == "Speaking" }
+    call.setAlertMode(.off)
+    try await waitUntil { detector.isRunning && call.status == "Wake Word" }
+
+    // 2. Switching from active PTT to Hands-Free must never leave local wake word running alongside live voice.
+    call.press(.mic)
+    try await waitUntil { fixture.sockets.count == 1 }
+    call.toggleHandsFree()
+    try await waitUntil { fixture.sockets.count == 2 && fixture.sockets[1].types == ["start"] }
+    let hfSocket = fixture.sockets[1]
+    hfSocket.push(.string(#"{"type":"ready"}"#))
+    try await waitUntil { call.status == "Hands-Free" }
+    XCTAssertFalse(detector.isRunning, "Wake word must never run alongside an active hands-free session")
+
+    // 3. A late transcript arriving AFTER reply audio finishes draining must NOT cancel standby or reopen .waiting.
+    hfSocket.push(.data(Data(repeating: 3, count: 2400)))
+    try await waitUntil { call.status == "Speaking" }
+    hfSocket.push(.string(#"{"type":"reply.done","text":"Done.","itemId":"hf_late","audioMs":80}"#))
+    fixture.audio.drained = true
+    fixture.audio.onDrained()
+    try await waitUntil { call.status == "Hands-Free" }
+    hfSocket.push(.string(#"{"type":"transcript","text":"Late transcript after playback"}"#))
+    try await Task.sleep(for: .milliseconds(15))
+    XCTAssertEqual(call.status, "Hands-Free", "Late transcript must not switch phase back to Thinking/.waiting")
+    // Standby timer must still fire cleanly and re-arm local wake word.
+    try await waitUntil { call.status == "Wake Word" && hfSocket.closed && detector.isRunning }
+  }
+
   private func question(_ id: String, needsYou: Bool = true) throws -> FleetQuestion {
     try JSONDecoder().decode(FleetQuestion.self,
       from: JSONSerialization.data(withJSONObject: [

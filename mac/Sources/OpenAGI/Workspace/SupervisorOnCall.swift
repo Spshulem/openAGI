@@ -36,6 +36,15 @@ struct OnCallInbox {
 
   var pendingIDs: [String] { pending.map(\.id) }
 
+  func createdDate(for id: String) -> Date? {
+    pending.first(where: { $0.id == id })?.created
+  }
+
+  mutating func requeue(_ id: String, createdAt: Date) {
+    guard !pending.contains(where: { $0.id == id }) else { return }
+    pending.insert((id, createdAt), at: 0)
+  }
+
   mutating func remove(_ ids: Set<String>) { pending.removeAll { ids.contains($0.id) } }
 
   mutating func discardPending() { pending.removeAll() }
@@ -129,6 +138,7 @@ final class SupervisorOnCall: ObservableObject {
   private var observerTokens: [(NotificationCenter, NSObjectProtocol)] = []
   private var lockObserverTokens: [NSObjectProtocol] = []
   private var spokenCandidate: FleetQuestion?
+  private var spokenCandidateCreatedAt: Date?
   private var pausedBySystem = false
   private var sessionInactive = false
   private var screenLocked = false
@@ -178,6 +188,7 @@ final class SupervisorOnCall: ObservableObject {
       let finishedCandidate = self.spokenCandidate
       if heard, self.target == nil { self.target = finishedCandidate }
       self.spokenCandidate = nil
+      self.spokenCandidateCreatedAt = nil
       self.speakingAlert = false
       self.updateStatus()
       if heard, self.autoListenAfterAlert, self.enabled, !self.muted, !self.busyOnCall, !self.sessionUnavailable, !self.voice.active {
@@ -341,7 +352,12 @@ final class SupervisorOnCall: ObservableObject {
     busyOnCall = otherMic
     if otherMic {
       stopWakeWord()
-      if speakingAlert { cancelSpeech() }
+      if speakingAlert {
+        if let interrupted = spokenCandidate {
+          inbox?.requeue(interrupted.id, createdAt: spokenCandidateCreatedAt ?? Date())
+        }
+        cancelSpeech()
+      }
       if voice.handsFree && voice.active { voice.stop(sendControl: true) }
       interruption = "Paused alerts while you're on another call."
     } else {
@@ -367,10 +383,17 @@ final class SupervisorOnCall: ObservableObject {
     }
     let keywords = LocalKeywordMatcher.parseKeywords(wakeKeywords)
     wakeSyncTask = Task { [weak self] in
-      guard let self, !Task.isCancelled else { return }
+      guard let self, !Task.isCancelled,
+            self.enabled, self.wakeWordEnabled, !self.muted, !self.busyOnCall,
+            !self.sessionUnavailable, !self.voice.active, !self.speakingAlert else {
+        return
+      }
       let started = await detector.start(keywords: keywords)
-      guard !Task.isCancelled else {
+      guard !Task.isCancelled,
+            self.enabled, self.wakeWordEnabled, !self.muted, !self.busyOnCall,
+            !self.sessionUnavailable, !self.voice.active, !self.speakingAlert else {
         detector.stop()
+        self.wakeWordListening = false
         return
       }
       self.wakeWordListening = started
@@ -439,6 +462,8 @@ final class SupervisorOnCall: ObservableObject {
       syncWakeWordState(phase: .idle)
       return
     }
+    // Cancel any pending wake-word startup whenever a voice session becomes active.
+    stopWakeWord()
     // Hands-free sessions manage their own 30-second silence auto-standby timer.
     if voice.handsFree {
       if phase == .waiting || phase == .replying {
@@ -566,9 +591,11 @@ final class SupervisorOnCall: ObservableObject {
       // Speak one decision, then reconsider the other still-open items once
       // the prompt finishes. A pinned follow-up is never replaced by a ping.
       if target == nil, alertMode == .speak, focusAllowsSpeech() {
+        let created = self.inbox?.createdDate(for: first.id) ?? Date()
         self.inbox?.remove([first.id])
         stopWakeWord()
         spokenCandidate = first
+        spokenCandidateCreatedAt = created
         speakingAlert = true
         updateStatus()
         speech.say("Supervisor needs a decision. \(String(first.title.prefix(120)))")
@@ -587,6 +614,7 @@ final class SupervisorOnCall: ObservableObject {
   private func cancelSpeech() {
     speech.stop()
     spokenCandidate = nil
+    spokenCandidateCreatedAt = nil
     speakingAlert = false
     updateStatus()
   }

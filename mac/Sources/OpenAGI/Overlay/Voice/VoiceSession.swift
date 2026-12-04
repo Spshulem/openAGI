@@ -191,6 +191,7 @@ final class VoiceSession: ObservableObject {
   private var replyStarted = false
   private var replyFinished = false
   private var waitingForReplyAudio = false
+  private var handsFreeAwaitingSpeech = false
   private var lastServerError: String? = nil
   var onTurnSaved: () -> Void = {}
   var onDeviceFailure: () -> Void = {}
@@ -356,7 +357,7 @@ final class VoiceSession: ObservableObject {
     guard socket != nil, handsFree, mine == generation else { return }
     transcript = ""; reply = ""; notice = nil
     replyStarted = false; replyFinished = false
-    ignoreReply = false; awaitingBarge = false; waitingForReplyAudio = false
+    ignoreReply = false; awaitingBarge = false; waitingForReplyAudio = false; handsFreeAwaitingSpeech = false
     phase = .recording
     do {
       try audio.startCapture { [weak self] in
@@ -417,6 +418,7 @@ final class VoiceSession: ObservableObject {
           case "speech_started":
             guard handsFree else { continue }
             silenceTimer?.cancel()
+            handsFreeAwaitingSpeech = false
             if replyStarted || phase == .replying {
               let played = audio.interrupt()
               replyStarted = false
@@ -431,9 +433,9 @@ final class VoiceSession: ObservableObject {
             }
             phase = .recording
           case "transcript":
-            if handsFree {
+            if handsFree, !handsFreeAwaitingSpeech, phase == .recording {
               silenceTimer?.cancel()
-              if phase == .recording { phase = .waiting }
+              phase = .waiting
             }
             transcript = String((event["text"] as? String ?? "").prefix(4000))
             onTurnSaved()
@@ -530,6 +532,7 @@ final class VoiceSession: ObservableObject {
     guard replyFinished, audio.drained else { return }
     replyStarted = false; replyFinished = false
     if handsFree {
+      handsFreeAwaitingSpeech = true
       phase = .recording
       armHandsFreeSilenceTimer(generation: generation)
     } else {
@@ -563,7 +566,7 @@ final class VoiceSession: ObservableObject {
     outbox = []; queuedBytes = 0
     audio.stop()
     ptt.reset(); handsFree = false; ignoreReply = false; awaitingBarge = false; micHeld = false
-    replyStarted = false; replyFinished = false; waitingForReplyAudio = false; lastServerError = nil
+    replyStarted = false; replyFinished = false; waitingForReplyAudio = false; handsFreeAwaitingSpeech = false; lastServerError = nil
     phase = .idle
   }
 
