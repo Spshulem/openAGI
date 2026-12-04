@@ -101,14 +101,38 @@ function inferTaskTypes(parts = []) {
   return matched.slice(0, 4);
 }
 
+function isLiveTurnActive(live) {
+  if (live === true) return true;
+  if (live && typeof live === "object") {
+    const s = String(live.status ?? "").trim().toLowerCase();
+    return s === "busy" || s === "running" || s === "working";
+  }
+  return false;
+}
+
 function normalizeLifecycleStatus(thread) {
   const state = String(thread?.state ?? thread?.agentStatus ?? "").trim().toLowerCase();
   if (thread?.archived || state === "archived") return "archived";
-  if (thread?.live || state === "running" || state === "working") return "running";
   if (state === "ready_to_merge" || state === "ready-needs-human" || state === "merge_ready") return "ready_to_merge";
   if (state === "needs_human" || state === "needs-human" || state === "waiting" || state === "blocked") return "needs_human";
   if (state === "done" || state === "closed" || state === "completed") return "done";
+  if (state === "running" || state === "working") return "running";
+  if (state === "idle") return "idle";
+  if (isLiveTurnActive(thread?.live)) return "running";
   return "idle";
+}
+
+function matchesExactPr(recPrRefs, queryPrRefs, prNumberToken) {
+  const normalizedRefs = (recPrRefs ?? []).map((r) => String(r ?? "").trim().toLowerCase()).filter(Boolean);
+  if (normalizedRefs.length === 0) return false;
+  if (queryPrRefs.length > 0) {
+    return queryPrRefs.some((qRef) => normalizedRefs.includes(qRef));
+  }
+  if (prNumberToken) {
+    const suffix = prNumberToken.toLowerCase();
+    return normalizedRefs.some((r) => r === suffix || r.endsWith(suffix));
+  }
+  return false;
 }
 
 function embedderIdentity(embedder) {
@@ -254,7 +278,7 @@ export function auditSessionRecord(thread, { cards = [], activeWork = [], transc
   const kind = thread?.kind ?? (key.includes(":") ? key.split(":")[0] : "unknown");
   const lastActivityAt = thread?.lastActivityAt ?? matchingCards[0]?.noticedAt ?? null;
   const archived = Boolean(thread?.archived || status === "archived");
-  const live = Boolean(thread?.live || status === "running");
+  const live = Boolean(status === "running" || (isLiveTurnActive(thread?.live) && !archived));
 
   const descParts = [
     `Title: ${title}`,
@@ -283,6 +307,15 @@ export function auditSessionRecord(thread, { cards = [], activeWork = [], transc
       .join("\n")
   ).slice(-MAX_TRANSCRIPT_EXCERPT_CHARS);
 
+  const openChat = thread?.openChat ?? openChatFor(thread) ?? null;
+  const meta = {
+    source: thread?.source ?? thread?.meta?.source ?? kind,
+    host: thread?.host ?? thread?.meta?.host ?? null,
+    project: thread?.project ?? thread?.meta?.project ?? null,
+    serverId: thread?.meta?.serverId ?? null,
+    createdBySupervisor: Boolean(thread?.createdBySupervisor || thread?.meta?.createdBySupervisor)
+  };
+
   const fingerprint = crypto
     .createHash("sha256")
     .update(JSON.stringify({
@@ -300,13 +333,13 @@ export function auditSessionRecord(thread, { cards = [], activeWork = [], transc
       taskTypes,
       outcome,
       deliverables,
+      openChat,
+      meta,
       excerptLen: combinedExcerpt.length,
       excerptTail: combinedExcerpt.slice(-240)
     }))
     .digest("hex")
     .slice(0, 24);
-
-  const openChat = thread?.openChat ?? openChatFor(thread) ?? null;
 
   return {
     key,
@@ -331,13 +364,7 @@ export function auditSessionRecord(thread, { cards = [], activeWork = [], transc
     description,
     transcriptExcerpt: combinedExcerpt,
     openChat,
-    meta: {
-      source: thread?.source ?? thread?.meta?.source ?? kind,
-      host: thread?.host ?? thread?.meta?.host ?? null,
-      project: thread?.project ?? thread?.meta?.project ?? null,
-      serverId: thread?.meta?.serverId ?? null,
-      createdBySupervisor: Boolean(thread?.createdBySupervisor || thread?.meta?.createdBySupervisor)
-    }
+    meta
   };
 }
 
@@ -1240,12 +1267,10 @@ export class FleetSessionIndex {
 
     // 3. Hybrid fusion (Reciprocal Rank Fusion + field-exact boosts + live/recency tie-break).
     const candidateKeys = new Set([...ftsRanks.keys(), ...semanticScores.keys()]);
-    // Also catch exact PR number / branch substring hits even if FTS tokenized punctuation differently.
+    // Also catch exact PR number / ref hits even if FTS tokenized punctuation differently.
     if (queryPrRefs.length > 0 || prNumberToken) {
       for (const [key, rec] of allRowsByKey) {
-        const prText = (rec.prRefs ?? []).join(" ").toLowerCase();
-        if ((queryPrRefs.length > 0 && queryPrRefs.some((r) => prText.includes(r)))
-            || (prNumberToken && prText.includes(prNumberToken))) {
+        if (matchesExactPr(rec.prRefs, queryPrRefs, prNumberToken)) {
           candidateKeys.add(key);
         }
       }
@@ -1287,8 +1312,7 @@ export class FleetSessionIndex {
       }
 
       let exactHit = false;
-      if ((queryPrRefs.length > 0 && queryPrRefs.some((r) => prLower.includes(r)))
-          || (prNumberToken && prLower.includes(prNumberToken))) {
+      if (matchesExactPr(rec.prRefs, queryPrRefs, prNumberToken)) {
         signals.push("exact_pr");
         score += 6.0;
         exactHit = true;

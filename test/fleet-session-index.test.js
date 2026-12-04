@@ -592,3 +592,73 @@ test("PR #455 Round 3 regressions: FTS excludes archived before LIMIT and superv
   assert.ok(snapSearch.results[0]?.audit?.deliverables?.some((d) => d.includes("Spshulem/openAGI#999")));
   assert.match(snapSearch.results[0]?.audit?.jobToBeDone ?? "", /prism_snapshot_merge/i);
 });
+
+test("PR #455 Round 4 regressions: live Claude process preserves classified state, openChat deep-link change invalidates cache, and PR #455 does not exact-match #4550", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-session-r4-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Live Claude peer process waiting on permission prompt keeps needs_human (never overwritten to running).
+  const blockedClaude = auditSessionRecord({
+    key: "claude:c1",
+    kind: "claude",
+    title: "Claude permission prompt",
+    state: "needs-human",
+    live: { pid: 4321, status: "waiting" }
+  });
+  assert.equal(blockedClaude.status, "needs_human");
+  assert.equal(blockedClaude.live, false);
+  const idleClaude = auditSessionRecord({
+    key: "claude:c2",
+    kind: "claude",
+    title: "Claude idle peer",
+    state: "idle",
+    live: { pid: 4322, status: "idle" }
+  });
+  assert.equal(idleClaude.status, "idle");
+  assert.equal(idleClaude.live, false);
+  const busyClaude = auditSessionRecord({
+    key: "claude:c3",
+    kind: "claude",
+    title: "Claude active turn",
+    live: { pid: 4323, status: "busy" }
+  });
+  assert.equal(busyClaude.status, "running");
+  assert.equal(busyClaude.live, true);
+
+  // 2. openChat deep-link discovery updates persisted record even when audit text is unchanged.
+  const index = new FleetSessionIndex({ dir, forceHash: true });
+  t.after(() => index.close());
+  const first = await index.indexThreads([{
+    key: "codex:cond1",
+    kind: "codex",
+    title: "Conductor hosted session",
+    state: "idle",
+    openChat: { label: "Open in Conductor", url: null }
+  }]);
+  assert.equal(first.updated, 1);
+  const second = await index.indexThreads([{
+    key: "codex:cond1",
+    kind: "codex",
+    title: "Conductor hosted session",
+    state: "idle",
+    openChat: { label: "Open in Conductor", url: "conductor://workspace/abc/tab/1" }
+  }]);
+  assert.equal(second.updated, 1);
+  const stored = await index.getSession("codex:cond1");
+  assert.equal(stored.openChat?.url, "conductor://workspace/abc/tab/1");
+
+  // 3. Searching for PR #455 must NOT exact-match PR #4550 or set confident: true!
+  await index.indexThreads([{
+    key: "paseo:s1.pr4550",
+    kind: "paseo",
+    title: "Unrelated future PR",
+    pr: { ref: "acme/app#4550", title: "Unrelated PR 4550" },
+    state: "idle"
+  }]);
+  const resUrl = await index.searchHybrid("https://github.com/acme/app/pull/455", { limit: 5 });
+  assert.equal(resUrl.confident, false);
+  assert.equal(resUrl.results.some((r) => r.matchSignals.includes("exact_pr")), false);
+  const resNum = await index.searchHybrid("#455", { limit: 5 });
+  assert.equal(resNum.confident, false);
+  assert.equal(resNum.results.some((r) => r.matchSignals.includes("exact_pr")), false);
+});
