@@ -260,6 +260,7 @@ export class CodingWriteRouter {
         executedBy: `${chat.executionState}:${runnerKey}`,
         sourceEventKey: userEventKey
       }, { dedupe: true });
+      const turnStartedAt = userAppended?.event?.ts ?? new Date().toISOString();
 
       if (turnController.signal.aborted) {
         const err = new Error("Turn cancelled before runner dispatch.");
@@ -388,7 +389,7 @@ export class CodingWriteRouter {
             sourceEventKey: nativeKey,
             ...(msg.ts ? { ts: msg.ts } : {}),
             ...(mergedTools ? { toolCalls: mergedTools } : {})
-          }, { dedupe: true });
+          }, { dedupe: true, turnStartedAt });
         }
       } else if (result?.replyText) {
         const providerNorm = String(chat.provider ?? runnerKey ?? "").toLowerCase();
@@ -403,7 +404,7 @@ export class CodingWriteRouter {
           ...(provId ? { provenanceId: provId } : {}),
           sourceEventKey: `openagi:${chatId}:${requestId}:assistant`,
           ...(Array.isArray(result.toolCalls) ? { toolCalls: result.toolCalls } : {})
-        }, { dedupe: true });
+        }, { dedupe: true, turnStartedAt });
       }
 
       const safeResult = result && typeof result === "object"

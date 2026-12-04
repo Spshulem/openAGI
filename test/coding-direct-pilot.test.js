@@ -4152,3 +4152,138 @@ test("PR #429 round-27 regression: direct reconciliation allowances do not consu
   assert.ok(users.some((u) => u.ts === day1Ts), "Day 1 native CLI prompt must NOT be dropped");
   assert.ok(!users.some((u) => u.ts === day2Ts), "Day 2 duplicate native prompt must be reconciled/deduped");
 });
+
+test("PR #429 round-28 regression: in-flight imported native assistant items reconcile cleanly when direct turn completes without leaving unused slots", async (t) => {
+  const { runImport } = await import("../src/coding/importers/index.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-direct-r28-"));
+  const workDir = path.join(tmp, "repo");
+  fs.mkdirSync(workDir, { recursive: true });
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "InFlightAssistant28", rootPath: workDir, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: workDir });
+  const tid = "019b0000-0000-7000-8000-000000000931";
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "In-Flight Assistant Import",
+    provider: "codex",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", externalRef: `direct:codex:${tid}`, mode: "direct_owned", nativeSessionId: tid },
+    provenance: [{ sourceKind: "codex", hostNodeId: "local", externalId: tid, role: "primary_writer" }]
+  });
+
+  // Seed an earlier native CLI "Done." from 5 minutes BEFORE the direct turn starts
+  const earlierTs = new Date(Date.now() - 5 * 60_000).toISOString();
+  await store.appendEvent(chat.chatId, {
+    type: "message",
+    role: "assistant",
+    text: "Done.",
+    sourceChannel: "codex:response_item",
+    sourceEventKey: `codex:${tid}:earlier_done`,
+    ts: earlierTs
+  });
+
+  let finishTurn;
+  const driver = new CodexDirectDriver({
+    transportFactory: async () => {
+      let onMsg = null;
+      return {
+        send: (msg) => {
+          if (msg.method === "initialize") {
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2 } }));
+          } else if (msg.method === "thread/resume" || msg.method === "thread/start") {
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { threadId: tid } }));
+          } else if (msg.method === "turn/start") {
+            queueMicrotask(() => {
+              onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { turnId: "t_28" } });
+              onMsg?.({
+                jsonrpc: "2.0",
+                method: "item/completed",
+                params: { item: { id: "it_step1", type: "agentMessage", text: "Step 1 complete." } }
+              });
+              finishTurn = () => {
+                onMsg?.({
+                  jsonrpc: "2.0",
+                  method: "item/completed",
+                  params: { item: { id: "it_done", type: "agentMessage", text: "Done." } }
+                });
+                onMsg?.({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: tid, turnId: "t_28" } });
+              };
+            });
+          }
+        },
+        onMessage: (fn) => { onMsg = fn; return () => { onMsg = null; }; },
+        onError: () => () => {},
+        onExit: () => () => {},
+        close: async () => {}
+      };
+    }
+  });
+  const mgr = new DirectRunnerManager({
+    store,
+    approvalStore: new CodingApprovalStore({ dir: path.join(tmp, "apr-28") }),
+    dataDir: path.join(tmp, "data"),
+    getAllowedNodes: () => new Set(["local"]),
+    codexDriver: driver
+  });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: new WriterLeaseManager({ dir: path.join(tmp, "leases-28") }),
+    runners: { direct: mgr.asWriteRunner() }
+  });
+
+  const turnPromise = router.sendTurn({ chatId: chat.chatId, requestId: "req_inf_ast_28", text: "Do steps" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(typeof finishTurn === "function", "direct turn must be in flight");
+
+  // Import native Codex rollout containing "Step 1 complete." with 30s skew BEFORE direct turn finishes!
+  const codexHome = path.join(tmp, "codex-28");
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "04");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  const rolloutPath = path.join(rolloutDir, `rollout-2026-12-04T04-30-00-${tid}.jsonl`);
+  const skewTs = new Date(Date.now() + 30_000).toISOString();
+  fs.writeFileSync(
+    rolloutPath,
+    [
+      JSON.stringify({ type: "session_meta", timestamp: skewTs, payload: { id: tid, cwd: workDir } }),
+      JSON.stringify({ type: "response_item", timestamp: skewTs, payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Do steps" }] } }),
+      JSON.stringify({ type: "response_item", timestamp: skewTs, payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Step 1 complete." }] } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const impMid = await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  assert.equal(impMid.counts.eventsAppended, 1, "only in-flight 'Step 1 complete.' should append during mid-turn import");
+
+  // Now complete the direct turn:
+  // - "Step 1 complete." must reconcile against the already-imported native item (0 duplicates, 0 unused slots!)
+  // - "Done." must STILL append (must NOT be suppressed by the 5-minute-earlier native CLI "Done.")!
+  finishTurn();
+  await turnPromise;
+  const astAfterFinish = store.readAllEvents(chat.chatId).filter((e) => e.role === "assistant").map((e) => e.text);
+  assert.deepEqual(
+    astAfterFinish,
+    ["Done.", "Step 1 complete.", "Done."],
+    `expected earlier native Done + single reconciled Step 1 + new direct Done, got: ${JSON.stringify(astAfterFinish)}`
+  );
+
+  // Later distinct identical native "Step 1 complete." MUST append (no unused direct slot left behind!)
+  const laterTs = new Date(Date.now() + 60_000).toISOString();
+  fs.appendFileSync(
+    rolloutPath,
+    `${JSON.stringify({ type: "response_item", timestamp: laterTs, payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Step 1 complete." }] } })}\n`,
+    "utf8"
+  );
+  const impLater = await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  assert.equal(impLater.counts.eventsAppended, 1, "distinct subsequent native 'Step 1 complete.' must NOT be suppressed by an unused slot");
+  assert.equal(
+    store.readAllEvents(chat.chatId).filter((e) => e.role === "assistant" && e.text === "Step 1 complete.").length,
+    2
+  );
+});
