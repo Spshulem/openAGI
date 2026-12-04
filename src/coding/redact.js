@@ -268,12 +268,12 @@ export class StreamingSecretRedactor {
     );
     const winStart = Math.max(0, (lastWs >= 0 ? lastWs : 0) - this.holdbackChars);
     const tail = redactedText.slice(winStart);
-    const authMatch = /(?:^|[\s"'`({[<,;])(authorization(?:\s*:?(?:\s*bearer)?(?:\s+[A-Za-z0-9._~+/=-]*)?)?|bearer(?:\s+[A-Za-z0-9._~+/=-]*)?)\s*$/i.exec(tail);
+    const authMatch = /(?:^|[^A-Za-z0-9])(authorization(?:\s*:?(?:\s*bearer)?(?:\s+[A-Za-z0-9._~+/=-]*)?)?|bearer(?:\s+[A-Za-z0-9._~+/=-]*)?)\s*$/i.exec(tail);
     if (authMatch) {
       const prefixLen = authMatch[0].length - authMatch[1].length - (authMatch[0].length - authMatch[0].trimEnd().length);
       cut = Math.min(cut, winStart + authMatch.index + Math.max(0, prefixLen));
     }
-    const envMatch = /(?:^|[\s"'`({[<,;])([A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|password|passwd|auth)[A-Za-z0-9_.-]*(?:\s*[:=]\s*[^\s\n]*|\s*))$/i.exec(tail);
+    const envMatch = /(?:^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|password|passwd|auth)[A-Za-z0-9_.-]*(?:\s*[:=]\s*[^\s\n]*|\s*))$/i.exec(tail);
     if (envMatch) {
       const leadingBoundary = envMatch[0].length - envMatch[1].length;
       cut = Math.min(cut, winStart + envMatch.index + leadingBoundary);

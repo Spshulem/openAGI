@@ -3859,3 +3859,23 @@ test("PR #428 round-30 regression: POST /queue and PATCH /queue/:requestId prese
   assert.equal(closedOnFail, 1, "failed connect() must close client so reconnect timers never leak");
   assert.equal(failBridge.client, null);
 });
+
+test("PR #428 round-31 regression: StreamingSecretRedactor retains Markdown-punctuated assignment and Bearer context when split inside value", () => {
+  const r1 = new StreamingSecretRedactor();
+  const a1 = r1.push("**SERVICE_TOKEN=opaque");
+  const a2 = r1.push("credential123456789** next");
+  const af = r1.flush();
+  const out1 = `${a1}${a2}${af.delta}`;
+  assert.ok(!a1.includes("opaque"), `first chunk must hold back bold assignment value, got: ${a1}`);
+  assert.ok(!out1.includes("opaquecredential123456789"), `combined output must redact bold assignment secret, got: ${out1}`);
+  assert.match(out1, /\[redacted/i);
+
+  const r2 = new StreamingSecretRedactor();
+  const b1 = r2.push("**Bearer opaque_part1_");
+  const b2 = r2.push("part2_secret987654321** done");
+  const bf = r2.flush();
+  const out2 = `${b1}${b2}${bf.delta}`;
+  assert.ok(!b1.includes("opaque_part1_"), `first chunk must hold back bold Bearer value, got: ${b1}`);
+  assert.ok(!out2.includes("opaque_part1_part2_secret987654321"), `combined output must redact bold Bearer token, got: ${out2}`);
+  assert.match(out2, /\[redacted/i);
+});
