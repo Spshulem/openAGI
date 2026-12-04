@@ -25,6 +25,36 @@ test("FleetStore requires a dir", () => {
   assert.throws(() => new FleetStore({}), /dir/);
 });
 
+test("failover claims consume owner approval and can replace a verified archived link", (t) => {
+  const dir = tempDir(t);
+  const store = new FleetStore({ dir });
+  const source = "paseo:srv.source";
+  store.setFailoverIntent(source, { status: "owner-approved" });
+  assert.equal(store.claimFailoverIntent(source).claimed, true);
+  assert.equal(store.failoverIntent(source)?.status, "pending");
+
+  store.clearFailoverIntent(source);
+  store.recordProviderFailover(source, { newKey: "paseo:srv.archived", failureSig: "old" });
+  assert.equal(store.claimFailoverIntent(source).claimed, false);
+  assert.equal(store.claimFailoverIntent(source, { replaceArchived: true }).claimed, true);
+  assert.equal(store.providerFailoverFor(source), null);
+});
+
+test("refreshing a failover claim preserves sourceHealth and usage references", (t) => {
+  const dir = tempDir(t);
+  const first = new FleetStore({ dir });
+  first.sourceHealthState().buildbot = { checkedAt: "before" };
+  first.usageState().codex = { used: 1 };
+  first.saveSoon();
+  const healthRef = first.sourceHealthState();
+  const usageRef = first.usageState();
+  assert.equal(first.claimFailoverIntent("paseo:srv.refs").claimed, true);
+  assert.equal(first.sourceHealthState(), healthRef);
+  assert.equal(first.usageState(), usageRef);
+  assert.deepEqual(healthRef.buildbot, { checkedAt: "before" });
+  assert.deepEqual(usageRef.codex, { used: 1 });
+});
+
 test("mode is null until set, rejects unknown modes, and survives reload", (t) => {
   const dir = tempDir(t);
   const store = new FleetStore({ dir });

@@ -6000,7 +6000,13 @@ export class FleetSupervisor {
         excludeAgentIds: [...this.store.failoverAncestors(cleanKey)].map((key) => parsePaseoThreadKey(key)?.agentId).filter(Boolean),
         ownerApproved: owned.approved === true,
         beforeCreate: () => {
-          const claim = this.store.claimFailoverIntent(cleanKey, { detail: `creating a continuation for ${cleanKey}` });
+          const claim = this.store.claimFailoverIntent(cleanKey, {
+            detail: `creating a continuation for ${cleanKey}`,
+            // A recorded continuation was verified archived, so this is an
+            // explicit replacement of that terminal owner rather than a
+            // duplicate create.
+            replaceArchived: Boolean(owned.archivedKey)
+          });
           if (!claim.claimed) {
             throw new Error(`failover claim ${claim.status}; adopting any existing continuation instead of creating another`);
           }

@@ -2636,7 +2636,7 @@ export class FleetStore {
   // two successors. A short per-source lock makes the read/claim/save step
   // one durable operation; a competing caller observes the existing pending
   // intent and must adopt the result instead of creating another session.
-  claimFailoverIntent(oldKey, { detail = null } = {}) {
+  claimFailoverIntent(oldKey, { detail = null, replaceArchived = false } = {}) {
     const key = String(oldKey ?? "").trim();
     if (!key) return { claimed: false, status: "invalid" };
     const lockPath = path.join(this.dir, `.failover-${shortHash(key)}.lock`);
@@ -2666,9 +2666,26 @@ export class FleetStore {
         if (fd === null && error?.code !== "EEXIST") throw error;
       }
       // Reload under the lock so this process sees a claim committed by a
-      // different Supervisor instance after this store was constructed.
-      this.state = this._load();
-      if (this.providerFailoverFor(key)) return { claimed: false, status: "linked" };
+      // different Supervisor instance after this store was constructed. Keep
+      // the two live state maps in place: freshness/usage writers retain
+      // references to them while a claim is being refreshed.
+      const previous = this.state;
+      const refreshed = this._load();
+      const preserveMap = (name) => {
+        const live = previous?.[name] && isObject(previous[name]) ? previous[name] : {};
+        const next = refreshed?.[name] && isObject(refreshed[name]) ? refreshed[name] : {};
+        for (const field of Object.keys(live)) delete live[field];
+        Object.assign(live, next);
+        refreshed[name] = live;
+        return live;
+      };
+      preserveMap("sourceHealth");
+      preserveMap("usage");
+      this.state = refreshed;
+      if (this.providerFailoverFor(key)) {
+        if (!replaceArchived) return { claimed: false, status: "linked" };
+        delete this.state.providerFailovers[key];
+      }
       const existing = this.failoverIntent(key);
       if (existing && existing.status !== "owner-approved") return { claimed: false, status: existing.status };
       this.state.failoverIntents ??= {};

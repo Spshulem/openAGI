@@ -473,7 +473,11 @@ export async function failoverPaseoSessionProvider({
 
     const currentProviderRaw = String(agent?.provider ?? thread?.meta?.provider ?? "").trim().toLowerCase();
     const exhaustedProvider = currentProviderRaw.split("/")[0] || "codex";
-    const exhaustedModel = String(agent?.model ?? thread?.meta?.model ?? "").trim().toLowerCase();
+    // Paseo may expose a combined route (`codex/gpt-6.2-sol`) while leaving
+    // `agent.model` unset. Keep the model so a same-provider recovery does
+    // not adopt the exact route that just failed.
+    const exhaustedModel = String(agent?.model ?? thread?.meta?.model ?? "").trim().toLowerCase()
+      || currentProviderRaw.split("/").slice(1).join("/").trim();
 
     let timelineEntries = [];
     try {
@@ -572,8 +576,15 @@ export async function failoverPaseoSessionProvider({
     const existing = existingEntries.find((cand) => {
       if (!cand?.id || cand.id === agentId || cand.archivedAt || excluded.has(String(cand.id))) return false;
       if (String(cand.cwd ?? "").trim() !== cwd) return false;
-      const candProv = String(cand.provider ?? "").trim().toLowerCase().split("/")[0];
-      if (!candProv || candProv === exhaustedProvider) return false;
+      const candRoute = String(cand.provider ?? "").trim().toLowerCase();
+      const candParts = candRoute.split("/");
+      const candProv = candParts[0];
+      const candModel = String(cand.model ?? "").trim().toLowerCase() || candParts.slice(1).join("/").trim();
+      const sameProviderAlternate = candProv === exhaustedProvider
+        && routeScopedFailure
+        && candModel
+        && candModel !== exhaustedModel;
+      if (!candProv || (candProv === exhaustedProvider && !sameProviderAlternate)) return false;
       if (!titlesMatchForFailover(baseTitle, cand.title)) return false;
       const candCreatedMs = Date.parse(cand.createdAt ?? cand.updatedAt ?? "") || 0;
       if (minCreatedMs > 0 && candCreatedMs > 0 && candCreatedMs < minCreatedMs) return false;

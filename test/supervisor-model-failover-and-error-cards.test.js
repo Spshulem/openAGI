@@ -291,6 +291,56 @@ test("provider failover reroutes to a different ready model on the same Codex pr
   assert.equal(createdConfig.provider, "codex/gpt-5.4");
 });
 
+test("provider failover adopts a same-provider alternate successor from a combined route", async () => {
+  let creates = 0;
+  const source = {
+    id: "ag_codex_combined",
+    status: "error",
+    cwd: "/home/dev/buildbetter",
+    title: "Combined route recovery",
+    provider: "codex/gpt-6.2-sol",
+    updatedAt: "2026-12-04T00:00:00.000Z"
+  };
+  const alternate = {
+    id: "ag_codex_recovered",
+    status: "idle",
+    cwd: source.cwd,
+    title: source.title,
+    provider: "codex/gpt-5.4",
+    createdAt: "2026-12-04T00:01:00.000Z"
+  };
+  const api = {
+    agents: {
+      ref: (id) => ({
+        current: () => id === source.id ? source : alternate,
+        refresh: async () => {},
+        timeline: { refetch: async () => ({ entries: [] }) }
+      }),
+      list: async () => ({ entries: [{ agent: source }, { agent: alternate }] }),
+      create: async () => { creates += 1; return { id: "unexpected" }; }
+    },
+    providers: { waitForReady: async () => ({ entries: [
+      { provider: "codex", status: "ready", models: [{ id: "gpt-6.2-sol" }, { id: "gpt-5.4" }] },
+      { provider: "claude", status: "ready", models: [{ id: "claude-opus-5-5" }] }
+    ] }) }
+  };
+  const result = await failoverPaseoSessionProvider({
+    config: { paseo: { enabled: true } },
+    thread: {
+      key: "paseo:srv_local.ag_codex_combined", kind: "paseo", id: source.id, title: source.title,
+      meta: { serverId: "srv_local", paseoCwd: source.cwd, provider: source.provider },
+      error: { kind: "model-limit", text: "model route unavailable", at: source.updatedAt }
+    },
+    reason: "model route unavailable",
+    factory: () => ({ ...api, info: { serverId: "srv_local" }, connect: async () => {}, close: async () => {},
+      hosts: { list: async () => ({ self: { serverId: "srv_local" }, hosts: [] }), client: async () => api } })
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.reused, true);
+  assert.equal(result.agentId, alternate.id);
+  assert.equal(creates, 0);
+});
+
 test("failover intent claim is durable and single-owner across store reloads", (t) => {
   const dir = makeTempDir(t, "openagi-failover-claim-");
   const first = new FleetStore({ dir });
