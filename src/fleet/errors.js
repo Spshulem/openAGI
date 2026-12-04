@@ -9,10 +9,11 @@ const PROVIDER_AUTH = /\bauth_not_found\b|\bno auth available\b/i;
 
 const RULES = [
   // Order matters: the most specific signal wins.
-  // A per-model cap ("You've reached your Fable limit"): resending on the
-  // same model fails until the owner switches. Capacity is not a cap: see
-  // "overloaded" below.
-  { kind: "model-limit", pattern: /You've reached your \w[\w .-]* limit|Switch to another model/i },
+  // A per-model cap ("You've reached your Fable limit") or model/provider
+  // routing error ("400 unknown provider for model claude-opus-5-5"): resending
+  // on the same model fails identically until switched. Capacity is transient,
+  // not a cap: see "overloaded" below.
+  { kind: "model-limit", pattern: /You've reached your \w[\w .-]* limit|Switch to another model|\bunknown provider for model\b|\bmodel_not_found\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b|\bmodel\s+[`"']?[A-Za-z0-9._:/-]{2,64}[`"']?\s+(?:is\s+)?(?:not\s+(?:found|available|supported)|does not exist|unavailable)/i },
   { kind: "session-limit", pattern: /You've hit your (?:session|weekly|daily) limit/i },
   { kind: "usage-limit", pattern: /You've hit your usage limit|usage_limit_exceeded|usageLimitExceeded|out of usage credits|usage_limit_reached|You're out of extra usage/i },
   // Antigravity (Gemini) quota: "Individual quota reached. ... Resets in
@@ -32,7 +33,7 @@ const RULES = [
   // the provider is short of capacity right now, not capped. On 2026-11-24 a
   // 15-minute schedule on gpt-6.2-sol got it 18 times in 27 runs and the
   // other 9 succeeded on the same model, so it backs off and retries.
-  { kind: "overloaded", pattern: /\b529\b|Overloaded|Selected model is at capacity|model is at capacity|MODEL_CAPACITY_EXHAUSTED|PREFILL_QUEUE_OVERLOADED|servers are experiencing high traffic|server_overloaded|serverOverloaded|\b50[0234]\b.*(?:error|Internal|Bad Gateway|Unavailable)|Internal server error|rate_limit_error|\b429\b/i },
+  { kind: "overloaded", pattern: /\b529\b|Overloaded|Selected model is at capacity|model is (?:currently )?at capacity|MODEL_CAPACITY_EXHAUSTED|PREFILL_QUEUE_OVERLOADED|capacity exhausted|servers are experiencing high traffic|server_overloaded|serverOverloaded|\b50[0234]\b.*(?:error|Internal|Bad Gateway|Unavailable)|Internal server error|rate_limit_error|\b429\b/i },
   { kind: "network", pattern: /ENOTFOUND|ECONNRESET|ETIMEDOUT|Can't reach the API server|Unable to connect to API|Connection (?:failed|closed mid-response)|stream disconnected|request timed out|error sending request/i }
 ];
 
