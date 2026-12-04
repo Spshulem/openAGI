@@ -145,6 +145,11 @@ export class PaseoStreamBridge {
     this.connected = false;
     this.connecting = null;
     this.unsubscribe = null;
+    this.agentUpdateUnsub = null;
+    this.agentsListSubscription = null;
+    this.permissionEventsObservation = null;
+    this.permissionEventsUnsub = null;
+    this.timelineSubscriptions = new Map();
     this.streamRedactors = new Map();
     this.activeProvisioningCount = 0;
     this.preCreateFrames = new Map();
@@ -177,6 +182,144 @@ export class PaseoStreamBridge {
     return rawRef.includes(".") ? rawRef.split(".").slice(1).join(".") : rawRef;
   }
 
+  _translateTimelineEvent(agentId, payload) {
+    if (!payload || typeof payload !== "object") return null;
+    const resolvedAgentId = payload.agentId ?? agentId;
+    const ev = payload.event;
+    if (!ev || typeof ev !== "object") return null;
+    const ts = payload.timestamp ?? ev.timestamp ?? nowIso();
+    const seqFallback = payload.seq !== undefined && payload.seq !== null ? `seq:${payload.seq}` : undefined;
+    if (ev.type === "timeline" && ev.item && typeof ev.item === "object") {
+      const item = ev.item;
+      if (item.type === "assistant_message" && typeof item.text === "string") {
+        return {
+          agentId: resolvedAgentId,
+          type: "assistant_message",
+          text: item.text,
+          messageId: item.messageId ?? item.id ?? seqFallback,
+          timestamp: ts
+        };
+      }
+      if ((item.type === "assistant_delta" || item.type === "delta") && typeof (item.text ?? item.delta) === "string") {
+        return {
+          agentId: resolvedAgentId,
+          type: "delta",
+          text: item.text ?? item.delta,
+          timestamp: ts
+        };
+      }
+      return null;
+    }
+    if (ev.type === "permission_requested" && ev.request) {
+      return {
+        agentId: resolvedAgentId,
+        type: "permission_request",
+        permission: ev.request,
+        timestamp: ts
+      };
+    }
+    if ((ev.type === "delta" || ev.type === "assistant_delta") && typeof (ev.text ?? ev.delta) === "string") {
+      return {
+        agentId: resolvedAgentId,
+        type: "delta",
+        text: ev.text ?? ev.delta,
+        timestamp: ts
+      };
+    }
+    if (ev.type === "assistant_message" && typeof ev.text === "string") {
+      return {
+        agentId: resolvedAgentId,
+        type: "assistant_message",
+        text: ev.text,
+        messageId: ev.messageId ?? ev.id ?? seqFallback,
+        timestamp: ts
+      };
+    }
+    return null;
+  }
+
+  async _ensureAgentTimelineSubscription(agentId) {
+    if (!agentId || !this.connected || !this.client) return;
+    const existing = this.timelineSubscriptions.get(agentId);
+    if (existing) {
+      if (existing.ready) await existing.ready.catch(() => {});
+      return;
+    }
+    const handle = typeof this.client.agents?.ref === "function" ? this.client.agents.ref(agentId) : null;
+    if (typeof handle?.timeline?.subscribe !== "function") return;
+    const sub = handle.timeline.subscribe((payload) => {
+      const frame = this._translateTimelineEvent(agentId, payload);
+      if (frame) this.handleStreamFrame(frame).catch(() => {});
+    });
+    const ready = sub?.ready && typeof sub.ready.then === "function" ? sub.ready : null;
+    this.timelineSubscriptions.set(agentId, { sub, ready });
+    if (ready) {
+      try {
+        await ready;
+      } catch {
+        this.timelineSubscriptions.delete(agentId);
+      }
+    }
+  }
+
+  async _releaseAgentTimelineSubscription(agentId) {
+    const entry = this.timelineSubscriptions.get(agentId);
+    if (!entry) return;
+    this.timelineSubscriptions.delete(agentId);
+    try {
+      if (typeof entry.sub?.release === "function") await entry.sub.release();
+      else if (typeof entry.sub === "function") entry.sub();
+    } catch { /* ignore */ }
+  }
+
+  _handleAgentSnapshot(agent) {
+    if (!agent || typeof agent !== "object" || !agent.id) return;
+    const externalId = `${this.serverId}.${agent.id}`;
+    const isBound = Boolean(this.store?.resolveProvenance?.("paseo", this.hostNodeId, externalId));
+    const isProvisioning = this.provisioningSuccessors.has(externalId) || this.activeProvisioningCount > 0;
+    const hasPendingPermissions = Array.isArray(agent.pendingPermissions) && agent.pendingPermissions.length > 0;
+    if (isBound || isProvisioning || (!agent.archivedAt && (agent.status === "running" || hasPendingPermissions))) {
+      this._ensureAgentTimelineSubscription(agent.id).catch(() => {});
+    }
+    if (hasPendingPermissions) {
+      for (const perm of agent.pendingPermissions) {
+        if (!perm || !perm.id) continue;
+        this.handleStreamFrame({
+          agentId: agent.id,
+          type: "permission_request",
+          permission: perm
+        }).catch(() => {});
+      }
+    }
+  }
+
+  async _stopOrReloadAgent(agentId, { mode = "reload" } = {}) {
+    const handle = typeof this.client?.agents?.ref === "function" ? this.client.agents.ref(agentId) : null;
+    if (mode === "archive" && typeof handle?.archive === "function") {
+      await handle.archive();
+      return { method: "archive", status: "archived" };
+    }
+    if (typeof handle?.reload === "function") {
+      const refreshed = await handle.reload();
+      const status = refreshed?.agent?.status ?? handle.status ?? null;
+      if (status === "running" || status === "initializing") {
+        const err = new Error(`Paseo agent '${agentId}' remained '${status}' after reload.`);
+        err.code = "paseo_interrupt_still_running";
+        throw err;
+      }
+      return { method: "reload", status: status ?? "idle" };
+    }
+    if (mode === "park" && typeof handle?.archive === "function") {
+      await handle.archive();
+      return { method: "archive", status: "archived" };
+    }
+    if (typeof this.client?.agents?.interrupt === "function") {
+      await this.client.agents.interrupt(agentId);
+      return { method: "interrupt", status: "interrupted" };
+    }
+    return null;
+  }
+
   async connect({ url = this.defaultUrl ?? "ws://127.0.0.1:6767/ws", password = this.defaultPassword ?? null } = {}) {
     if (this.connected) return;
     if (this.connecting) return this.connecting;
@@ -191,6 +334,57 @@ export class PaseoStreamBridge {
         this.unsubscribe = this.client.onStream((frame) => {
           this.handleStreamFrame(frame).catch(() => {});
         });
+      }
+
+      if (typeof this.client.observeEvents === "function") {
+        const obs = this.client.observeEvents(["agent_permission_request"]);
+        this.permissionEventsObservation = obs;
+        if (typeof obs?.subscribe === "function") {
+          this.permissionEventsUnsub = obs.subscribe({
+            snapshot: () => {},
+            update: (message) => {
+              if (message?.type === "agent_permission_request" && message.payload?.agentId && message.payload?.request) {
+                this.handleStreamFrame({
+                  agentId: message.payload.agentId,
+                  type: "permission_request",
+                  permission: message.payload.request
+                }).catch(() => {});
+              }
+            }
+          });
+        }
+        if (obs?.ready && typeof obs.ready.then === "function") {
+          await obs.ready.catch(() => {});
+        }
+      }
+
+      if (typeof this.client.agents?.subscribe === "function") {
+        this.agentUpdateUnsub = this.client.agents.subscribe((update) => {
+          if (update?.kind === "upsert" && update.agent) {
+            this._handleAgentSnapshot(update.agent);
+          } else if (update?.kind === "remove" && update.agentId) {
+            this._releaseAgentTimelineSubscription(update.agentId).catch(() => {});
+          }
+        });
+      }
+
+      if (typeof this.client.agents?.list === "function") {
+        try {
+          const listed = await this.client.agents.list({ subscribe: {} });
+          this.agentsListSubscription = listed?.subscription ?? null;
+          for (const entry of listed?.entries ?? []) {
+            this._handleAgentSnapshot(entry?.agent ?? entry);
+          }
+        } catch {
+          // Allow connection to proceed even if directory listing fails transiently.
+        }
+      }
+
+      for (const chat of this.store?.listChats?.({ includeArchived: false }) ?? []) {
+        if (chat?.executionBinding?.runner === "paseo" && this.canHandleChat(chat)) {
+          const agentId = this._extractAgentId(chat);
+          if (agentId) await this._ensureAgentTimelineSubscription(agentId);
+        }
       }
     })();
     try {
@@ -383,6 +577,7 @@ export class PaseoStreamBridge {
         if (!this.client || !this.connected) {
           throw new Error("Paseo stream client is not connected.");
         }
+        await this._ensureAgentTimelineSubscription(agentId);
         if (typeof this.client.agents?.ref === "function") {
           const handle = this.client.agents.ref(agentId);
           if (typeof handle?.send === "function") {
@@ -414,11 +609,11 @@ export class PaseoStreamBridge {
         if (!this.client || !this.connected) {
           throw new Error("paseo_interrupt_unavailable: Paseo stream client is not connected.");
         }
-        if (typeof this.client.agents?.interrupt !== "function") {
-          throw new Error("paseo_interrupt_unsupported: Paseo client does not support agents.interrupt.");
-        }
         const agentId = this._extractAgentId(chat);
-        await this.client.agents.interrupt(agentId);
+        const stopped = await this._stopOrReloadAgent(agentId, { mode: "reload" });
+        if (!stopped) {
+          throw new Error("paseo_interrupt_unsupported: Paseo client does not support agents.ref(id).reload or agents.interrupt.");
+        }
       }
     };
   }
@@ -464,18 +659,33 @@ export class PaseoStreamBridge {
         if (!this.connected && this.defaultUrl) {
           await this.connect({ url: this.defaultUrl, password: this.defaultPassword });
         }
-        if (!this.connected || typeof this.client?.agents?.interrupt !== "function") {
+        if (!this.connected || !this.client) {
           throw new FailoverError(
             "failover_park_unavailable",
             503,
-            "Paseo interrupt RPC is unavailable; original session was left unchanged."
+            "Paseo client is disconnected; original session was left unchanged."
           );
         }
         const agentId = this._extractAgentId({ ...chat, executionBinding: oldBinding });
         if (!agentId) {
           throw new FailoverError("failover_park_invalid_ref", 409, "Predecessor Paseo binding lacks an agent ID.");
         }
-        await this.client.agents.interrupt(agentId);
+        let stopped;
+        try {
+          stopped = await this._stopOrReloadAgent(agentId, { mode: "park" });
+        } catch (err) {
+          if (err?.code === "paseo_interrupt_still_running") {
+            throw new FailoverError("failover_park_still_running", 409, err.message);
+          }
+          throw err;
+        }
+        if (!stopped) {
+          throw new FailoverError(
+            "failover_park_unavailable",
+            503,
+            "Paseo stop/reload RPC is unavailable; original session was left unchanged."
+          );
+        }
       },
       createSuccessor: async ({ chat, targetRunner, targetProvider, targetModel, hostNodeId, brief }) => {
         if (targetRunner !== "paseo") return null;
@@ -510,6 +720,7 @@ export class PaseoStreamBridge {
         this.preCreateFrames.delete(externalRef);
         if (this.activeProvisioningCount === 0) this.preCreateFrames.clear();
         this.provisioningSuccessors.set(externalRef, earlyFrames);
+        await this._ensureAgentTimelineSubscription(newId);
         return { externalRef, mode: "linked_live" };
       },
       commitSuccessor: async ({ successorBinding }) => {
@@ -527,9 +738,10 @@ export class PaseoStreamBridge {
         if (externalRef) this.provisioningSuccessors.delete(externalRef);
         if (!successorBinding?.runner) return;
         if (successorBinding.runner !== "paseo") return;
-        if (!this.connected || typeof this.client?.agents?.interrupt !== "function") return;
         const agentId = this._extractAgentId({ ...chat, executionBinding: successorBinding });
-        if (agentId) await this.client.agents.interrupt(agentId);
+        if (agentId) await this._releaseAgentTimelineSubscription(agentId);
+        if (!this.connected || !this.client || !agentId) return;
+        await this._stopOrReloadAgent(agentId, { mode: "archive" });
       }
     };
   }
@@ -542,6 +754,18 @@ export class PaseoStreamBridge {
     this.provisioningSuccessors.clear();
     try { this.unsubscribe?.(); } catch { /* ignore */ }
     this.unsubscribe = null;
+    try { this.agentUpdateUnsub?.(); } catch { /* ignore */ }
+    this.agentUpdateUnsub = null;
+    try { this.permissionEventsUnsub?.(); } catch { /* ignore */ }
+    this.permissionEventsUnsub = null;
+    try { await this.permissionEventsObservation?.release?.(); } catch { /* ignore */ }
+    this.permissionEventsObservation = null;
+    try { await this.agentsListSubscription?.release?.(); } catch { /* ignore */ }
+    this.agentsListSubscription = null;
+    const timelineIds = [...this.timelineSubscriptions.keys()];
+    for (const aid of timelineIds) {
+      await this._releaseAgentTimelineSubscription(aid);
+    }
     try { await this.client?.close?.(); } catch { /* ignore */ }
     this.client = null;
   }

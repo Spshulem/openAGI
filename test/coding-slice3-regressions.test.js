@@ -3045,3 +3045,162 @@ test("PR #428 round-23 regressions: subdirectory non-ASCII secret diffs excluded
     (err) => err.code === "request_id_conflict" && err.status === 409
   );
 });
+
+test("PR #428 round-24 regressions: pinned @getpaseo/client@0.18.1 timeline/agent/permission subscriptions and reload/archive stop operations", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r24-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "PaseoSdk24", rootPath: tmp, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Pinned SDK Subscriptions & Reload",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_sdk_24", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_sdk_24", role: "primary_writer" }]
+  });
+
+  // Strict @getpaseo/client@0.18.1 surface: NO onStream, NO sendPrompt, NO agents.interrupt!
+  const timelineHandlers = new Map();
+  const agentUpdateHandlers = new Set();
+  const observedEventHandlers = new Set();
+  const sdkOps = [];
+  let reloadReturnsStatus = "idle";
+  let releasedSubs = 0;
+
+  const aprStore = new CodingApprovalStore({ dir: path.join(tmp, "apr-24") });
+  const emitted = [];
+  const bridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    onEvent: (ev, payload) => emitted.push({ ev, payload }),
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      observeEvents: (events) => {
+        sdkOps.push({ op: "observeEvents", events });
+        return {
+          ready: Promise.resolve(),
+          subscribe: ({ update }) => {
+            observedEventHandlers.add(update);
+            return () => observedEventHandlers.delete(update);
+          },
+          release: async () => { releasedSubs += 1; }
+        };
+      },
+      agents: {
+        list: async (opts) => {
+          sdkOps.push({ op: "list", opts });
+          return {
+            entries: [{ agent: { id: "ag_sdk_24", status: "running", pendingPermissions: [] } }],
+            subscription: { release: async () => { releasedSubs += 1; } }
+          };
+        },
+        subscribe: (handler) => {
+          agentUpdateHandlers.add(handler);
+          return () => agentUpdateHandlers.delete(handler);
+        },
+        create: async (opts) => {
+          sdkOps.push({ op: "create", opts });
+          return { id: "ag_sdk_24_succ" };
+        },
+        ref: (id) => ({
+          send: async (text, opts) => { sdkOps.push({ op: "send", id, text, opts }); },
+          reload: async () => {
+            sdkOps.push({ op: "reload", id });
+            return { agent: { id, status: reloadReturnsStatus }, project: null };
+          },
+          archive: async () => {
+            sdkOps.push({ op: "archive", id });
+            return { archivedAt: new Date().toISOString() };
+          },
+          respondToPermission: async (payload) => { sdkOps.push({ op: "perm", id, payload }); },
+          timeline: {
+            subscribe: (handler) => {
+              timelineHandlers.set(id, handler);
+              const unsub = () => { timelineHandlers.delete(id); };
+              unsub.ready = Promise.resolve();
+              unsub.subscriptionId = `sub_${id}`;
+              unsub.release = async () => { timelineHandlers.delete(id); releasedSubs += 1; };
+              return unsub;
+            }
+          }
+        })
+      }
+    })
+  });
+
+  await bridge.connect();
+  assert.ok(timelineHandlers.has("ag_sdk_24"), "connect must subscribe to bound agent timeline via agents.ref(id).timeline.subscribe");
+
+  // 1. Live timeline assistant_message + permission_requested translate into canonical store & approvals
+  timelineHandlers.get("ag_sdk_24")({
+    agentId: "ag_sdk_24",
+    seq: 77,
+    timestamp: "2026-12-04T00:30:00.000Z",
+    event: {
+      type: "timeline",
+      provider: "codex",
+      item: { type: "assistant_message", text: "Live reply from pinned SDK timeline" }
+    }
+  });
+  // Also deliver permission via observeEvents("agent_permission_request")
+  for (const fn of observedEventHandlers) {
+    fn({
+      type: "agent_permission_request",
+      payload: {
+        agentId: "ag_sdk_24",
+        request: { id: "perm_obs_24", kind: "tool", title: "Run npm test", command: "npm test" }
+      }
+    });
+  }
+  await new Promise((r) => setTimeout(r, 40));
+
+  const events = store.readAllEvents(chat.chatId);
+  assert.ok(
+    events.some((e) => e.role === "assistant" && e.text === "Live reply from pinned SDK timeline" && e.sourceEventKey === "paseo:local.ag_sdk_24:seq:77"),
+    "pinned SDK timeline assistant_message must persist to CodingStore with stable seq key"
+  );
+  const pendingCards = aprStore.list({ chatId: chat.chatId, status: "pending" });
+  assert.ok(pendingCards.some((c) => c.approvalId === "apr_paseo_perm_obs_24"), "observeEvents agent_permission_request must raise approval card");
+
+  // 2. Send Now interruptTurn uses agents.ref(id).reload() and fails if agent stays running
+  const runner = bridge.asWriteRunner();
+  await runner.interruptTurn({ chat });
+  assert.ok(sdkOps.some((o) => o.op === "reload" && o.id === "ag_sdk_24"), "interruptTurn must call handle.reload()");
+  reloadReturnsStatus = "running";
+  await assert.rejects(() => runner.interruptTurn({ chat }), /remained 'running'/);
+  reloadReturnsStatus = "idle";
+
+  // 3. Failover parkOldWriter uses handle.reload(), createSuccessor subscribes successor timeline,
+  //    and cleanupSuccessor archives orphan via handle.archive()!
+  const callbacks = bridge.createFailoverCallbacks();
+  await callbacks.parkOldWriter({ chat, oldBinding: chat.executionBinding });
+  const succ = await callbacks.createSuccessor({
+    chat,
+    targetRunner: "paseo",
+    targetProvider: "claude",
+    targetModel: "sonnet",
+    hostNodeId: "local",
+    brief: "Continue task"
+  });
+  assert.equal(succ.externalRef, "local.ag_sdk_24_succ");
+  assert.ok(timelineHandlers.has("ag_sdk_24_succ"), "createSuccessor must subscribe to successor timeline");
+
+  await callbacks.cleanupSuccessor({ chat, successorBinding: { runner: "paseo", hostNodeId: "local", externalRef: succ.externalRef } });
+  assert.ok(sdkOps.some((o) => o.op === "archive" && o.id === "ag_sdk_24_succ"), "cleanupSuccessor must archive orphan via handle.archive()");
+  assert.ok(!timelineHandlers.has("ag_sdk_24_succ"), "cleanupSuccessor must release orphan timeline subscription");
+
+  await bridge.close();
+  assert.ok(releasedSubs >= 3, "close must release observeEvents, agents list, and timeline subscriptions");
+});
