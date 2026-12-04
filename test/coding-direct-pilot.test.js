@@ -3837,3 +3837,224 @@ test("PR #429 round-25 regression: rejected Codex turn/start RPC never grants pr
     ["Deploy release", "Deploy release"]
   );
 });
+
+test("PR #429 round-26 regressions: remote recovery polls preserve promptSubmitted and Codex item/tool/requestUserInput forwards structured answers", async (t) => {
+  const { runImport } = await import("../src/coding/importers/index.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-direct-r26-"));
+  const workDir = path.join(tmp, "repo");
+  fs.mkdirSync(workDir, { recursive: true });
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "Round26Direct", rootPath: workDir, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: workDir });
+
+  // 1. Codex blocking `item/tool/requestUserInput` raises a question approval card and returns `{ answers: { [id]: { answers: [...] } } }` under the original JSON-RPC id
+  const qTid = "019b0000-0000-7000-8000-000000000928";
+  const qChat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Codex User Input Clarification",
+    provider: "codex",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", externalRef: `direct:codex:${qTid}`, mode: "direct_owned", nativeSessionId: qTid },
+    provenance: [{ sourceKind: "codex", hostNodeId: "local", externalId: qTid, role: "primary_writer" }]
+  });
+  const sentRpcResponses = [];
+  const qDriver = new CodexDirectDriver({
+    transportFactory: async () => {
+      let onMsg = null;
+      return {
+        send: (msg) => {
+          if (msg.method === "initialize") {
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2 } }));
+          } else if (msg.method === "thread/resume" || msg.method === "thread/start") {
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { threadId: qTid } }));
+          } else if (msg.method === "turn/start") {
+            queueMicrotask(() => {
+              onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { turnId: "t_q26" } });
+              onMsg?.({
+                jsonrpc: "2.0",
+                id: "srv_req_26",
+                method: "item/tool/requestUserInput",
+                params: {
+                  threadId: qTid,
+                  turnId: "t_q26",
+                  itemId: "item_q26",
+                  isBlocking: true,
+                  autoResolutionMs: null,
+                  questions: [
+                    {
+                      id: "q_env",
+                      header: "Environment",
+                      question: "Which target environment?",
+                      isOther: false,
+                      isSecret: false,
+                      options: [
+                        { label: "Staging", description: "Pre-prod" },
+                        { label: "Prod", description: "Production" }
+                      ]
+                    },
+                    {
+                      id: "q_region",
+                      header: "Region",
+                      question: "Which cloud region?",
+                      isOther: true,
+                      isSecret: false,
+                      options: null
+                    }
+                  ]
+                }
+              });
+            });
+          } else if (msg.id === "srv_req_26" && msg.result) {
+            sentRpcResponses.push(msg);
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: qTid, turnId: "t_q26", text: "Configured Staging in us-west-2." } }));
+          }
+        },
+        onMessage: (fn) => { onMsg = fn; return () => { onMsg = null; }; },
+        onError: () => () => {},
+        onExit: () => () => {},
+        close: async () => {}
+      };
+    }
+  });
+  const qAprStore = new CodingApprovalStore({ dir: path.join(tmp, "apr-codex-q26") });
+  const qMgr = new DirectRunnerManager({
+    store,
+    approvalStore: qAprStore,
+    dataDir: path.join(tmp, "data"),
+    getAllowedNodes: () => new Set(["local"]),
+    codexDriver: qDriver
+  });
+  const qRouter = new CodingWriteRouter({
+    store,
+    leaseManager: new WriterLeaseManager({ dir: path.join(tmp, "leases-codex-q26") }),
+    runners: { direct: qMgr.asWriteRunner() }
+  });
+  const qTurnPromise = qRouter.sendTurn({ chatId: qChat.chatId, requestId: "req_codex_q26", text: "Deploy service" });
+  await new Promise((r) => setTimeout(r, 30));
+  const pendingCards = qAprStore.list({ chatId: qChat.chatId, status: "pending" });
+  assert.equal(pendingCards.length, 1);
+  assert.equal(pendingCards[0].kind, "question");
+  assert.equal(pendingCards[0].questions?.length, 2);
+  assert.equal(pendingCards[0].questions[0].id, "q_env");
+  assert.equal(pendingCards[0].questions[1].id, "q_region");
+  await qAprStore.resolve(pendingCards[0].approvalId, {
+    decision: "approve",
+    answer: "1: Staging\n2: us-west-2",
+    decidedBy: "owner"
+  });
+  const qResult = await qTurnPromise;
+  assert.match(qResult.result?.replyText ?? "", /Staging in us-west-2/);
+  assert.equal(sentRpcResponses.length, 1);
+  assert.equal(sentRpcResponses[0].id, "srv_req_26");
+  assert.deepEqual(sentRpcResponses[0].result, {
+    answers: {
+      q_env: { answers: ["Staging"] },
+      q_region: { answers: ["us-west-2"] }
+    }
+  });
+
+  // 2. Remote initial poll failure followed by recovery poll reporting promptSubmitted:true preserves prompt reconciliation allowance
+  const remTid = "019b0000-0000-7000-8000-000000000929";
+  const remProj = store.upsertProject({ name: "RemoteRecovery26", rootPath: workDir, hostNodeId: "mac-rem-26" });
+  const remWs = store.upsertWorkspace({ projectId: remProj.projectId, hostNodeId: "mac-rem-26", cwd: workDir });
+  const remChat = store.createChat({
+    projectId: remProj.projectId,
+    workspaceId: remWs.workspaceId,
+    hostNodeId: "mac-rem-26",
+    title: "Remote Recovery Prompt Submission",
+    provider: "codex",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "mac-rem-26", externalRef: `direct:codex:${remTid}`, mode: "direct_owned", nativeSessionId: remTid },
+    provenance: [{ sourceKind: "codex", hostNodeId: "mac-rem-26", externalId: remTid, role: "primary_writer" }]
+  });
+
+  let resolveTurnAccepted;
+  const turnAccepted = new Promise((resolve) => { resolveTurnAccepted = resolve; });
+  const remCap = createCodingDirectCapability({
+    hostNodeId: "mac-rem-26",
+    dataDir: path.join(tmp, "rem-data-26"),
+    getAllowedNodes: () => new Set(["mac-rem-26"]),
+    codexDriver: new CodexDirectDriver({
+      transportFactory: async () => {
+        let onMsg = null;
+        return {
+          send: (msg) => {
+            if (msg.method === "initialize") {
+              queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2 } }));
+            } else if (msg.method === "thread/resume" || msg.method === "thread/start") {
+              queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { threadId: remTid } }));
+            } else if (msg.method === "turn/start") {
+              queueMicrotask(() => {
+                onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { turnId: "t_rem_26" } });
+                queueMicrotask(() => resolveTurnAccepted?.());
+                setTimeout(() => onMsg?.({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: remTid, turnId: "t_rem_26", text: "Done remotely." } }), 25);
+              });
+            }
+          },
+          onMessage: (fn) => { onMsg = fn; return () => { onMsg = null; }; },
+          onError: () => () => {},
+          onExit: () => () => {},
+          close: async () => {}
+        };
+      }
+    })
+  });
+  t.after(() => remCap.close());
+
+  let pollCount = 0;
+  const remMgr = new DirectRunnerManager({
+    store,
+    approvalStore: new CodingApprovalStore({ dir: path.join(tmp, "apr-rem-26") }),
+    dataDir: path.join(tmp, "data"),
+    getAllowedNodes: () => new Set(["mac-rem-26"]),
+    remotePollIntervalMs: 10,
+    nodeDispatch: async (_nodeId, _capability, operation, payload) => {
+      if (operation === "poll_turn") {
+        pollCount += 1;
+        if (pollCount === 1) {
+          await turnAccepted;
+          throw new Error("transient_poll_disconnect");
+        }
+      }
+      return remCap.invoke(operation, payload);
+    }
+  });
+  const remRouter = new CodingWriteRouter({
+    store,
+    leaseManager: new WriterLeaseManager({ dir: path.join(tmp, "leases-rem-26") }),
+    runners: { direct: remMgr.asWriteRunner() }
+  });
+
+  await assert.rejects(
+    () => remRouter.sendTurn({ chatId: remChat.chatId, requestId: "req_rem_26", text: "Verify remote backup" }),
+    /transient_poll_disconnect/
+  );
+
+  // Import native rollout with 30s skew on mac-rem-26: must reconcile cleanly without duplicating the prompt!
+  const remCodexHome = path.join(tmp, "codex-rem-26");
+  const remRolloutDir = path.join(remCodexHome, "sessions", "2026", "12", "04");
+  fs.mkdirSync(remRolloutDir, { recursive: true });
+  const skewTs = new Date(Date.now() + 30_000).toISOString();
+  fs.writeFileSync(
+    path.join(remRolloutDir, `rollout-2026-12-04T03-35-00-${remTid}.jsonl`),
+    [
+      JSON.stringify({ type: "session_meta", timestamp: skewTs, payload: { id: remTid, cwd: workDir } }),
+      JSON.stringify({ type: "response_item", timestamp: skewTs, payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Verify remote backup" }] } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const remImp = await runImport({ store, hostNodeId: "mac-rem-26", sources: ["codex"], roots: { codexHome: remCodexHome }, codexBinaryAvailable: true });
+  assert.equal(remImp.counts.eventsAppended, 0, "confirmed promptSubmitted from remote recovery poll must reconcile native user prompt without duplicating");
+  assert.deepEqual(
+    store.readAllEvents(remChat.chatId).filter((e) => e.role === "user").map((e) => e.text),
+    ["Verify remote backup"]
+  );
+});

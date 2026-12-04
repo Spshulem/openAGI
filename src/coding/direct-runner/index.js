@@ -191,6 +191,12 @@ export class DirectRunnerManager {
             try { onSession(observedSessionId); } catch {}
           }
         }
+        if (status?.promptSubmitted === true || status?.result?.promptSubmitted === true) {
+          stuck.promptSubmitted = true;
+          if (typeof stuck.onPromptSubmitted === "function") {
+            try { stuck.onPromptSubmitted(); } catch { /* ignore listener errors */ }
+          }
+        }
         if (status?.status && status.status !== "running") {
           this.unconfirmedRemoteTurns.delete(chatId);
           return;
@@ -314,6 +320,12 @@ export class DirectRunnerManager {
     let deltaCursor = 0;
     let accumulatedText = "";
     let confirmedTerminal = false;
+    let observedPromptSubmitted = false;
+    const notifyPromptSubmitted = () => {
+      if (observedPromptSubmitted) return;
+      observedPromptSubmitted = true;
+      try { onPromptSubmitted(); } catch { /* ignore listener errors */ }
+    };
     try {
       dispatchStarted = true;
       await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "start_turn", {
@@ -345,8 +357,8 @@ export class DirectRunnerManager {
         if (observedSessionId) {
           onSession(observedSessionId);
         }
-        if (poll?.promptSubmitted === true) {
-          try { onPromptSubmitted(); } catch { /* ignore listener errors */ }
+        if (poll?.promptSubmitted === true || poll?.result?.promptSubmitted === true) {
+          notifyPromptSubmitted();
         }
 
         for (const pending of poll?.pendingApprovals ?? []) {
@@ -413,12 +425,20 @@ export class DirectRunnerManager {
       }
     } catch (err) {
       if (!confirmedTerminal) {
-        this.unconfirmedRemoteTurns.set(chatId, { hostNodeId, turnId, provider });
+        this.unconfirmedRemoteTurns.set(chatId, {
+          hostNodeId,
+          turnId,
+          provider,
+          onPromptSubmitted: notifyPromptSubmitted
+        });
         try {
           await this._confirmRemoteTermination(chatId, { provider, onSession: trackSession });
         } catch {
           // Keep fence in place until remote node confirms termination on reconnect.
         }
+      }
+      if (observedPromptSubmitted && err && typeof err === "object") {
+        err.promptSubmitted = true;
       }
       throw err;
     } finally {
@@ -937,7 +957,7 @@ export function createCodingDirectCapability({
           }
         }).catch((err) => {
           state.status = "failed";
-          state.promptSubmitted = err?.promptSubmitted === true;
+          state.promptSubmitted = state.promptSubmitted === true || err?.promptSubmitted === true;
           state.error = redactCodingText(String(err?.message ?? err ?? "direct_turn_failed")).text || "direct_turn_failed";
           if (payload.chatId && activeTurnsByChat.get(payload.chatId) === state) {
             activeTurnsByChat.delete(payload.chatId);

@@ -434,6 +434,106 @@ export class CodexDirectDriver {
         return;
       }
 
+      // Server-initiated user clarification request (Codex app-server v2 `item/tool/requestUserInput`)
+      if (msg.id != null && msg.method === "item/tool/requestUserInput") {
+        if (turnStartDispatched) markTurnSubmitted();
+        const rawQuestions = Array.isArray(msg.params?.questions) ? msg.params.questions : [];
+        const questions = rawQuestions
+          .filter((q) => q && typeof q === "object")
+          .slice(0, 8)
+          .map((q, idx) => ({
+            id: String(q.id || `q_${idx + 1}`),
+            header: redactCodingText(String(q.header || `Question ${idx + 1}`)).text.slice(0, 80),
+            question: redactCodingText(String(q.question || q.prompt || q.text || "")).text.slice(0, 400),
+            options: Array.isArray(q.options)
+              ? q.options.slice(0, 8).map((opt) => (
+                  typeof opt === "string"
+                    ? { label: redactCodingText(opt).text.slice(0, 120) }
+                    : {
+                        label: redactCodingText(String(opt?.label ?? opt?.value ?? "")).text.slice(0, 120),
+                        ...(opt?.description ? { description: redactCodingText(String(opt.description)).text.slice(0, 240) } : {})
+                      }
+                )).filter((o) => o.label)
+              : [],
+            multiSelect: Boolean(q.multiSelect),
+            ...(q.isSecret ? { isSecret: true } : {})
+          }));
+        const cardTitle = questions[0]?.question || questions[0]?.header || "Codex question";
+        const cardOptions = questions.length === 1 && questions[0].options.length > 0
+          ? questions[0].options.map((o) => o.label)
+          : ["approve", "deny"];
+
+        let approvalRes = null;
+        try {
+          if (typeof onApproval === "function") {
+            approvalRes = await onApproval({
+              kind: "question",
+              title: cardTitle,
+              command: null,
+              filePath: null,
+              diffPreview: null,
+              options: cardOptions,
+              ...(questions.length > 0 ? { questions } : {})
+            });
+          }
+        } catch {
+          approvalRes = null;
+        }
+
+        const answers = {};
+        const cleanDecision = String(approvalRes?.decision ?? "").trim();
+        const rawAnswer = approvalRes?.answer;
+        const cleanAnswer = typeof rawAnswer === "string" ? rawAnswer.trim() : rawAnswer;
+        const isDenied = /^(?:deny|denied|decline|declined|reject|cancel|no)$/i.test(cleanDecision) && !cleanAnswer;
+        if (!isDenied && questions.length > 0) {
+          if (cleanAnswer && typeof cleanAnswer === "object" && !Array.isArray(cleanAnswer)) {
+            for (let idx = 0; idx < questions.length; idx += 1) {
+              const q = questions[idx];
+              const rawQ = rawQuestions[idx];
+              const val = cleanAnswer[q.id]
+                ?? cleanAnswer[q.header]
+                ?? (rawQ?.header ? cleanAnswer[rawQ.header] : undefined)
+                ?? (rawQ?.question ? cleanAnswer[rawQ.question] : undefined);
+              if (Array.isArray(val)) {
+                const list = val.map((v) => String(v ?? "").trim()).filter(Boolean);
+                if (list.length > 0) answers[q.id] = { answers: list };
+              } else if (val && typeof val === "object" && Array.isArray(val.answers)) {
+                const list = val.answers.map((v) => String(v ?? "").trim()).filter(Boolean);
+                if (list.length > 0) answers[q.id] = { answers: list };
+              } else if (typeof val === "string" && val.trim()) {
+                answers[q.id] = { answers: [val.trim()] };
+              }
+            }
+          } else {
+            const isGenericApprove = /^(?:approve|approved|allow|accept)$/i.test(cleanDecision);
+            const answerText = typeof cleanAnswer === "string" && cleanAnswer
+              ? cleanAnswer
+              : (isGenericApprove ? "" : cleanDecision);
+            if (questions.length === 1) {
+              if (answerText) answers[questions[0].id] = { answers: [answerText] };
+            } else if (answerText) {
+              const lines = answerText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+              const byNum = new Map();
+              for (const line of lines) {
+                const m = /^(?:Q(?:uestion)?\s*)?(\d+)\s*[.):-]\s*(.+)$/i.exec(line);
+                if (m) byNum.set(Number(m[1]), m[2].trim());
+              }
+              const useLinePosition = byNum.size === 0 && lines.length === questions.length;
+              for (let idx = 0; idx < questions.length; idx += 1) {
+                const specific = byNum.get(idx + 1) ?? (useLinePosition ? lines[idx] : null);
+                if (specific) answers[questions[idx].id] = { answers: [specific] };
+              }
+            }
+          }
+        }
+        transport.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { answers }
+        });
+        return;
+      }
+
       // Server-initiated approval request (Codex app-server v2 + legacy methods)
       const isV2CommandApproval = msg.method === "item/commandExecution/requestApproval";
       const isV2FileApproval = msg.method === "item/fileChange/requestApproval";
