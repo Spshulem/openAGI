@@ -3404,7 +3404,24 @@ test("PR #428 round-26 regressions: bounded compacted terminal queue broadcasts 
   const edited = queue.edit(chat.chatId, "req_w2", { text: "Second EDITED turn", expectedRevision: enq2.receipt.revision });
   assert.equal(edited.text, "Second EDITED turn");
 
-  // Complete turn 1 via timeline event -> turn 2 dispatches with edited text
+  // Unrelated predecessor turn_completed / turn_started must NOT prematurely settle req_w1!
+  timelineHandlers.get("ag_wait_26")({
+    agentId: "ag_wait_26",
+    event: { type: "turn_started", provider: "codex", turnId: "t_prior" }
+  });
+  timelineHandlers.get("ag_wait_26")({
+    agentId: "ag_wait_26",
+    event: { type: "turn_completed", provider: "codex", turnId: "t_prior" }
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(sentTexts, ["First live turn"], "unrelated predecessor turn_completed must NOT settle uncorrelated waiter");
+  assert.equal(queue.list(chat.chatId).find((i) => i.requestId === "req_w1")?.status, "dispatching");
+
+  // Correlate req_w1 via user_message timeline entry, then complete turn 1 -> turn 2 dispatches with edited text
+  timelineHandlers.get("ag_wait_26")({
+    agentId: "ag_wait_26",
+    event: { type: "timeline", provider: "codex", turnId: "t_1", item: { type: "user_message", clientMessageId: "req_w1", text: "First live turn" } }
+  });
   timelineHandlers.get("ag_wait_26")({
     agentId: "ag_wait_26",
     event: { type: "turn_completed", provider: "codex", turnId: "t_1" }
@@ -3412,7 +3429,11 @@ test("PR #428 round-26 regressions: bounded compacted terminal queue broadcasts 
   await new Promise((r) => setTimeout(r, 40));
   assert.deepEqual(sentTexts, ["First live turn", "Second EDITED turn"]);
 
-  // Fail turn 2 via turn_failed -> queue marks req_w2 failed_recoverable
+  // Correlate req_w2 and fail turn 2 via turn_failed -> queue marks req_w2 failed_recoverable
+  timelineHandlers.get("ag_wait_26")({
+    agentId: "ag_wait_26",
+    event: { type: "timeline", provider: "codex", turnId: "t_2", item: { type: "user_message", clientMessageId: "req_w2", text: "Second EDITED turn" } }
+  });
   timelineHandlers.get("ag_wait_26")({
     agentId: "ag_wait_26",
     event: { type: "turn_failed", provider: "codex", turnId: "t_2", error: "provider_quota_exceeded" }
@@ -3422,4 +3443,48 @@ test("PR #428 round-26 regressions: bounded compacted terminal queue broadcasts 
   assert.equal(finalItems.find((i) => i.requestId === "req_w1")?.status, "completed");
   assert.equal(finalItems.find((i) => i.requestId === "req_w2")?.status, "failed_recoverable");
   assert.match(String(finalItems.find((i) => i.requestId === "req_w2")?.error ?? ""), /provider_quota_exceeded/);
+
+  // 3. Aborting while timeline subscription readiness is pending must NOT call handle.send()!
+  let sendCalledAfterAbort = 0;
+  let releaseReady;
+  const readyPromise = new Promise((r) => { releaseReady = r; });
+  const abortBridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        ref: () => ({
+          send: async () => { sendCalledAfterAbort += 1; },
+          timeline: {
+            subscribe: () => Object.assign(() => {}, { ready: readyPromise, release: async () => {} })
+          }
+        })
+      }
+    })
+  });
+  const abortChat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Abort During Readiness",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_abort_26", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_abort_26", role: "primary_writer" }]
+  });
+  // Connect without waiting on abortChat (connect first, then subscribe lazily in sendTurn)
+  abortBridge.store = { ...store, listChats: () => [] };
+  await abortBridge.connect();
+  t.after(() => abortBridge.close());
+  const ac = new AbortController();
+  const sendPromise = abortBridge.asWriteRunner().sendTurn({ chat: abortChat, requestId: "req_ab_26", text: "Should never send", signal: ac.signal });
+  await new Promise((r) => setTimeout(r, 15));
+  ac.abort();
+  releaseReady();
+  await assert.rejects(() => sendPromise, (err) => err?.name === "AbortError");
+  assert.equal(sendCalledAfterAbort, 0, "abort during subscription readiness must prevent handle.send()");
 });

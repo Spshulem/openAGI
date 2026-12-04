@@ -257,9 +257,25 @@ export class PaseoStreamBridge {
 
     if (ev.type === "timeline" && ev.item?.type === "user_message") {
       const msgId = ev.item.clientMessageId ?? ev.item.messageId ?? null;
-      if (msgId && ev.turnId) {
+      if (msgId) {
         for (const w of waiters) {
           if (w.requestId && w.requestId === msgId) {
+            w.correlated = true;
+            if (ev.turnId) {
+              w.turnId = ev.turnId;
+              w.turnIds.add(ev.turnId);
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    if (ev.type === "turn_started") {
+      if (ev.turnId) {
+        for (const w of waiters) {
+          if (w.turnIds.has(ev.turnId)) {
+            w.correlated = true;
             w.turnId = ev.turnId;
           }
         }
@@ -267,20 +283,17 @@ export class PaseoStreamBridge {
       return;
     }
 
-    if (ev.type === "turn_started" && ev.turnId) {
-      for (const w of waiters) {
-        if (!w.turnId) {
-          w.turnId = ev.turnId;
-          break;
-        }
-      }
-      return;
-    }
-
+    // Require positive correlation to the submitted message/turn before settling
+    // a waiter so an already-running predecessor turn's completion or failure
+    // never prematurely resolves a newly queued request.
     const matchingWaiters = () => {
       const matched = [];
       for (const w of waiters) {
-        if (!w.turnId || !ev.turnId || w.turnId === ev.turnId) matched.push(w);
+        const matchesTurnId = Boolean(ev.turnId && w.turnIds.has(ev.turnId));
+        const matchesCorrelatedWithoutTurnId = Boolean(w.correlated && !w.turnId);
+        if (matchesTurnId || matchesCorrelatedWithoutTurnId) {
+          matched.push(w);
+        }
       }
       return matched;
     };
@@ -710,6 +723,13 @@ export class PaseoStreamBridge {
           throw new Error("Paseo stream client is not connected.");
         }
         await this._ensureAgentTimelineSubscription(agentId);
+        // Recheck cancellation after connect/subscription readiness so an abort
+        // during async setup never dispatches a cancelled request to Paseo.
+        if (signal?.aborted) {
+          const err = new Error("Turn aborted before Paseo dispatch.");
+          err.name = "AbortError";
+          throw err;
+        }
         if (typeof this.client.agents?.ref === "function") {
           const handle = this.client.agents.ref(agentId);
           if (typeof handle?.send === "function") {
@@ -745,7 +765,9 @@ export class PaseoStreamBridge {
               };
               waiter = {
                 requestId: requestId ?? null,
+                correlated: false,
                 turnId: null,
+                turnIds: new Set(requestId ? [`acp:${requestId}`] : []),
                 settled: false,
                 promise,
                 resolve: (value) => {
@@ -766,17 +788,31 @@ export class PaseoStreamBridge {
               }
               this.activeTurnWaiters.get(agentId).add(waiter);
               if (signal) {
-                if (signal.aborted) onAbort();
-                else signal.addEventListener("abort", onAbort, { once: true });
+                if (signal.aborted) {
+                  onAbort();
+                  return await waiter.promise;
+                }
+                signal.addEventListener("abort", onAbort, { once: true });
               }
             }
 
+            if (signal?.aborted) {
+              const err = new Error("Turn aborted before Paseo dispatch.");
+              err.name = "AbortError";
+              if (waiter) waiter.reject(err);
+              throw err;
+            }
             let res;
             try {
               res = await handle.send(text, sendOpts);
             } catch (err) {
               if (waiter) waiter.reject(err);
               throw err;
+            }
+            if (waiter && res && typeof res === "object" && typeof res.turnId === "string" && res.turnId) {
+              waiter.correlated = true;
+              waiter.turnId = res.turnId;
+              waiter.turnIds.add(res.turnId);
             }
             if (res && (typeof res.replyText === "string" || typeof res.text === "string" || res.completed === true)) {
               if (waiter) {
