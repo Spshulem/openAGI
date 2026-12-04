@@ -121,7 +121,8 @@ function emptyState() {
     usage: {},
     lastPrReads: {},
     createdSessions: {},
-    closeoutChecks: {}
+    closeoutChecks: {},
+    sessionTags: {}
   };
 }
 
@@ -2851,6 +2852,49 @@ export class FleetStore {
     }
     if (changed) this._save();
     return changed;
+  }
+
+  sessionTags() {
+    if (!isObject(this.state.sessionTags)) this.state.sessionTags = {};
+    return structuredClone(this.state.sessionTags);
+  }
+
+  sessionTagFor(threadKey) {
+    const key = String(threadKey ?? "").trim();
+    if (!key || !isObject(this.state.sessionTags)) return null;
+    const entry = this.state.sessionTags[key];
+    return isObject(entry) ? structuredClone(entry) : null;
+  }
+
+  setSessionTag(threadKey, tag, { note = null, updatedBy = "owner" } = {}) {
+    const key = String(threadKey ?? "").trim();
+    if (!key) return null;
+    if (!isObject(this.state.sessionTags)) this.state.sessionTags = {};
+    const cleanTag = tag === null || tag === undefined || String(tag).trim() === "" || String(tag).trim().toLowerCase() === "clear"
+      ? null
+      : String(tag).trim().toLowerCase();
+    if (!cleanTag) {
+      delete this.state.sessionTags[key];
+      this._save();
+      return { key, tag: null };
+    }
+    if (!["standing_project", "finite"].includes(cleanTag)) {
+      throw new Error(`Invalid session lifecycle tag "${cleanTag}". Use 'standing_project', 'finite', or null to clear.`);
+    }
+    const entry = {
+      key,
+      tag: cleanTag,
+      note: typeof note === "string" && note.trim() ? note.trim().slice(0, 200) : null,
+      updatedBy: String(updatedBy || "owner").slice(0, 40),
+      updatedAt: new Date(this.now()).toISOString()
+    };
+    this.state.sessionTags[key] = entry;
+    const keys = Object.keys(this.state.sessionTags);
+    if (keys.length > 1000) {
+      for (const old of keys.slice(0, keys.length - 1000)) delete this.state.sessionTags[old];
+    }
+    this._save();
+    return structuredClone(entry);
   }
 
   _save() {

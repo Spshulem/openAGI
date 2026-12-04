@@ -409,11 +409,17 @@ export class ToolRegistry {
       || isPreferenceCardMutation;
     const isSafeActiveWorkBookkeeping = tool.name === "fleet_act_active_work"
       && SAFE_ACTIVE_WORK_BOOKKEEPING_OPS.has(String(args?.op ?? "").trim().toLowerCase());
+    const SAFE_CARD_HOUSEKEEPING_OPS = new Set(["dismiss", "snooze", "clear_completed"]);
+    const cardOp = String(args?.op ?? "").trim().toLowerCase();
+    const isSafeCardHousekeeping = !isPreferenceCardMutation
+      && ((tool.name === "fleet_act_card" && SAFE_CARD_HOUSEKEEPING_OPS.has(cardOp))
+        || (tool.name === "fleet_batch_cards" && SAFE_CARD_HOUSEKEEPING_OPS.has(cardOp)));
     const isNonDestructiveOwnerBookkeeping = isOwnerNonVoiceSupervisor && !categoryAlwaysAsk && (
       isSafePreferenceBookkeeping
       || (!hardRedLine && (
-        ["fleet_track_work", "fleet_organize_project", "fleet_sync_themes"].includes(tool.name)
+        ["fleet_track_work", "fleet_organize_project", "fleet_sync_themes", "fleet_session_lifecycle"].includes(tool.name)
         || isSafeActiveWorkBookkeeping
+        || isSafeCardHousekeeping
       ))
     );
     const unquotedProposalTail = extractUnquotedProposalTail(prevAssistant);

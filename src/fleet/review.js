@@ -436,6 +436,7 @@ function cleanVerdict(raw, entry, ids) {
 // an earlier PR merged) from being silently dropped.
 function askedAfterAttachedPrClosed(entry, reason) {
   if (!["agent-ask", "agent-card", "prompt"].includes(entry?.kind)) return false;
+  if (entry?.playbook === "idle-report") return false;
   if (!/\b(?:merged|closed)\b/i.test(String(reason ?? ""))) return false;
   if (/\b(?:owner|user)\s+(?:replied|answered|already\s+answered|chose|approved|decided|confirmed)\b/i.test(String(reason ?? ""))) return false;
   const closedPrTimes = (entry.prs ?? [])
@@ -446,7 +447,11 @@ function askedAfterAttachedPrClosed(entry, reason) {
   const latestPrClosedMs = Math.max(...closedPrTimes);
   const questionAskMs = Date.parse(entry.askedAt || "");
   return (entry.threads ?? []).some((thread) => {
-    const askMs = Number.isFinite(questionAskMs) ? questionAskMs : Date.parse(thread?.lastAgentAt || "");
+    // Prefer the agent's own last message timestamp so a card opened later by
+    // the Supervisor on an already-merged thread never impersonates a fresh
+    // post-merge agent ask.
+    const agentMs = Date.parse(thread?.lastAgentAt || "");
+    const askMs = Number.isFinite(agentMs) ? agentMs : questionAskMs;
     if (!Number.isFinite(askMs) || askMs <= latestPrClosedMs) return false;
     const userMs = Date.parse(thread?.lastUser?.at || "");
     if (Number.isFinite(userMs) && userMs > askMs) return false;

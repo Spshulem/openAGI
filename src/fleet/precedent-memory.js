@@ -61,7 +61,7 @@ export const HARD_RED_LINE_RULES = Object.freeze([
 const SAFE_READONLY_BINS = new Set([
   "rg", "grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "ls", "pwd", "echo", "printf",
   "which", "stat", "file", "jq", "cut", "sort", "uniq", "tr", "basename", "dirname", "realpath",
-  "df", "du", "ps", "uname", "sw_vers"
+  "df", "du", "ps", "pgrep", "uname", "sw_vers", "date", "diff"
 ]);
 
 const DANGEROUS_ENV_VARS = /^(?:PATH|LD_[A-Z0-9_]*|DYLD_[A-Z0-9_]*|NODE_OPTIONS|BASH_ENV|ENV|PROMPT_COMMAND|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EXTERNAL_DIFF|PYTHONPATH|RUBYOPT|PERL5OPT)=/i;
@@ -132,9 +132,10 @@ function hasUnquotedShellHazard(input) {
       quote = ch;
       continue;
     }
-    // An unquoted newline is a command separator the segment parser does not
-    // split on; a second command could hide in what looks like arguments.
-    if (ch === "`" || ch === "<" || ch === ">" || ch === "\n" || ch === "\r") return true;
+    // Unquoted `\n` is split into independent segments by `splitShellSegments`
+    // so every line must individually pass the strict allowlist; `\r` and
+    // redirections/command-substitutions remain unconditionally rejected.
+    if (ch === "`" || ch === "<" || ch === ">" || ch === "\r") return true;
     if (ch === "$" && input[i + 1] === "(") return true;
     if (ch === "&" && input[i + 1] !== "&" && input[i - 1] !== "&") return true;
   }
@@ -314,6 +315,49 @@ export function isSafeLocalWorktreeCommitCommand(rawCommand, thread = null) {
   return inIsolatedWorktree && (sawLocalCommitStep || sawSafeFeaturePush);
 }
 
+const WORKSPACE_FILE_CHANGE_TOOLS = /^(?:codexfilechange|file_?change|edit|write|write_file|edit_file|apply_patch)$/i;
+const SAFE_DOC_OR_TEST_REL_PATH = /^(?:docs|test|tests|qa|__tests__)\/[A-Za-z0-9_@.+\/-]+$/i;
+
+// Strictly verifies a bounded in-workspace non-sensitive file edit (`CodexFileChange` /
+// `Write` / `Edit`) so routine documentation, test, or isolated-worktree edits
+// don't pile up in Needs You while sensitive paths (`.env`, `.ssh`, credentials,
+// `.git/config`, paths escaping the workspace) remain strictly owner-gated.
+export function isSafeWorkspaceFileChange(pending, thread = null) {
+  if (!pending || typeof pending !== "object") return false;
+  const toolName = String(pending.name ?? "").trim();
+  if (!WORKSPACE_FILE_CHANGE_TOOLS.test(toolName)) return false;
+  const rawPath = String(pending.filePath ?? "").trim();
+  if (!rawPath || rawPath.length > 300 || pending.filePathTruncated === true) return false;
+  if (rawPath.includes("\0") || rawPath.includes("\n") || rawPath.includes("\r") || rawPath.includes("\\")) return false;
+  if (SENSITIVE_COMMAND_PATHS.test(rawPath) || /(?:^|\/)\.git(?:\/|$)/i.test(rawPath)) return false;
+
+  const cwd = String(thread?.meta?.paseoCwd ?? thread?.cwd ?? "").trim().replace(/\/+$/, "");
+  let relPath = null;
+  if (path.isAbsolute(rawPath)) {
+    if (!cwd || cwd === "/") return false;
+    const normCwd = path.posix.normalize(cwd);
+    const normTarget = path.posix.normalize(rawPath);
+    if (!normTarget.startsWith(`${normCwd}/`)) return false;
+    relPath = normTarget.slice(normCwd.length + 1);
+  } else {
+    if (rawPath.startsWith("~") || rawPath.startsWith("-")) return false;
+    if (/(?:^|\/)\.\.(?:\/|$)/.test(rawPath)) return false;
+    relPath = rawPath.replace(/^\.\//, "");
+  }
+  if (!relPath || relPath.startsWith("..") || path.isAbsolute(relPath)) return false;
+  if (SENSITIVE_COMMAND_PATHS.test(relPath) || /(?:^|\/)\.git(?:\/|$)/i.test(relPath)) return false;
+  // Never auto-allow hidden config, workflow, or dotfile edits (`.github/`, `.env`, etc.).
+  if (relPath.split("/").some((seg) => seg.startsWith("."))) return false;
+
+  if (SAFE_DOC_OR_TEST_REL_PATH.test(relPath)) return true;
+  const branch = String(thread?.branch ?? "").trim();
+  if (branch && /^(?:main|master|prod(?:uction)?|release|HEAD)$/i.test(branch)) return false;
+  return Boolean(
+    (branch && !/^(?:main|master|prod(?:uction)?|release|HEAD)$/i.test(branch))
+    || /\/(?:worktrees|\.conductor)\//i.test(cwd)
+  );
+}
+
 function splitShellSegments(input) {
   const out = [];
   let cur = "";
@@ -335,9 +379,9 @@ function splitShellSegments(input) {
       cur += ch;
       continue;
     }
-    if (ch === ";") {
-      if (!cur.trim()) return [];
-      out.push(cur.trim());
+    if (ch === ";" || ch === "\n") {
+      if (ch === ";" && !cur.trim()) return [];
+      if (cur.trim()) out.push(cur.trim());
       cur = "";
       continue;
     }
@@ -464,12 +508,41 @@ function isAllowedReadOnlySegment(cmd, args) {
     let subIdx = 0;
     while (subIdx < args.length && args[subIdx].startsWith("-")) subIdx += 1;
     const sub = args[subIdx] ?? "";
-    if (!["status", "log", "diff", "show", "rev-parse", "branch", "ls-files", "grep", "blame"].includes(sub)) {
+    if (!["status", "log", "diff", "show", "rev-parse", "merge-base", "describe", "branch", "ls-files", "ls-tree", "grep", "blame", "tag"].includes(sub)) {
       return false;
     }
     if (sub === "branch") {
       return args.slice(subIdx + 1).every((a) => ["--show-current", "-a", "-r", "-v", "-vv", "--list"].includes(a));
     }
+    if (sub === "tag") {
+      const rest = args.slice(subIdx + 1);
+      if (rest.some((a) => /^-(?:a|s|u|d|f|m|F|v)$|^--(?:annotate|sign|local-user|delete|force|message|file|verify|cleanup|edit)/i.test(a))) return false;
+      return rest.length === 0 || rest.some((a) => /^-(?:l|n\d*)$|^--(?:list|sort|contains|no-contains|merged|no-merged|points-at)(?:=|$)/i.test(a));
+    }
+    return true;
+  }
+  if (cmd === "command") {
+    return args.length >= 2 && args[0] === "-v" && args.slice(1).every(isBareExecutable);
+  }
+  if (cmd === "kubectl") {
+    const rest = [];
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === "-n" || a === "--namespace" || a === "--context" || a === "-l" || a === "--selector" || a === "-o" || a === "--output" || a === "--tail" || a === "--since" || a === "-c" || a === "--container") {
+        if (i + 1 >= args.length) return false;
+        i += 1;
+        continue;
+      }
+      if (/^(?:-[fws]|--follow|--watch(?:=|$)|--watch-only|--raw(?:=|$)|--kubeconfig(?:=|$)|--token(?:=|$)|--password(?:=|$)|--username(?:=|$)|--client-key(?:=|$)|--client-certificate(?:=|$)|--certificate-authority(?:=|$)|--server(?:=|$)|--as(?:=|$)|--as-group(?:=|$)|--as-uid(?:=|$))/i.test(a)) {
+        return false;
+      }
+      if (a.startsWith("-")) continue;
+      rest.push(a);
+    }
+    const sub = rest[0] ?? "";
+    if (!["get", "describe", "logs", "cluster-info", "version", "top"].includes(sub)) return false;
+    // Never auto-approve reading Kubernetes secrets, tokens, or `get all` dumps.
+    if (rest.slice(1).some((r) => /(?:^|[,/])(?:secrets?|serviceaccounts?\/token|all)(?:$|[,/])/i.test(r))) return false;
     return true;
   }
   if (cmd === "gh") {
@@ -530,6 +603,20 @@ export const BUILTIN_OWNER_PRECEDENTS = Object.freeze([
     answer: "Allow",
     directive: null,
     approvalCount: 8,
+    vetoCount: 0,
+    builtIn: true
+  },
+  {
+    id: "prec_workspace_file_change",
+    category: "workspace_file_edit",
+    repo: "*",
+    project: "*",
+    patternSummary: "In-workspace non-sensitive file edits (`CodexFileChange`, `Write`, `Edit`) inside an isolated worktree or docs/tests path",
+    ownerRule: "Allow bounded in-workspace non-sensitive file edits inside the agent's repo/worktree without interrupting the owner.",
+    action: "answer",
+    answer: "Allow",
+    directive: null,
+    approvalCount: 6,
     vetoCount: 0,
     builtIn: true
   },
@@ -994,6 +1081,7 @@ export class OwnerPrecedentStore {
     const permCommand = thread?.meta?.pendingPermission?.rawCommand
       ?? thread?.meta?.pendingPermission?.command
       ?? null;
+    const isToolPrompt = question?.kind === "prompt";
     const redLine = checkHardRedLine({
       kind: question?.kind,
       mergeAsk: question?.mergeAsk,
@@ -1001,14 +1089,18 @@ export class OwnerPrecedentStore {
       body: question?.body,
       options: question?.options,
       command: permCommand,
-      askContext: question?.askContext ?? thread?.lastAgentText
+      // For a concrete tool permission prompt (e.g. `git merge-base` or
+      // `kubectl get`), judge Hard Red Lines on the tool prompt itself —
+      // never falsely block a read-only command because earlier chat prose
+      // happened to mention "merge" or "production release".
+      askContext: isToolPrompt ? null : (question?.askContext ?? thread?.lastAgentText)
     });
     if (redLine.blocked) {
       return { matched: false, hardRedLine: redLine };
     }
 
     // 1. Deterministic High-Confidence Rule: Read-only shell / CodexBash inspection,
-    // isolated feature-worktree commit, or staging MCP read/report tools.
+    // isolated feature-worktree commit, safe in-workspace file change, or staging MCP read/report tools.
     if (question?.kind === "prompt") {
       const pending = thread?.meta?.pendingPermission ?? null;
       const permName = String(pending?.name ?? "");
@@ -1021,23 +1113,44 @@ export class OwnerPrecedentStore {
       const isReadOnlyCmd = isSafeReadOnlyCommand(cmdCandidate);
       const isLocalCommitCmd = !isReadOnlyCmd && isSafeLocalWorktreeCommitCommand(cmdCandidate, thread);
       const isLocalFormatCmd = !isReadOnlyCmd && !isLocalCommitCmd && isSafeLocalFormatCheckCommand(cmdCandidate, thread);
-      if (isReadOnlyCmd || isLocalCommitCmd || isLocalFormatCmd || isStagingMcpTool || isReadOnlyMcp) {
+      const isWorkspaceFileEdit = !isReadOnlyCmd && !isLocalCommitCmd && !isLocalFormatCmd && isSafeWorkspaceFileChange(pending, thread);
+      if (isReadOnlyCmd || isLocalCommitCmd || isLocalFormatCmd || isWorkspaceFileEdit || isStagingMcpTool || isReadOnlyMcp) {
         const allowOpt = (question.options ?? []).find((opt) => /^(?:allow(?:\s+once|\s+for\s+session|\s+this\s+conversation|\s+always)?|approve(?:\s+once)?|yes)$/i.test(String(opt).trim()));
         const precId = isStagingMcpTool
           ? "prec_appfolio_staging_mcp"
-          : (isLocalCommitCmd ? "prec_local_worktree_commit" : isLocalFormatCmd ? "prec_local_format_check" : "prec_readonly_bash");
+          : (isLocalCommitCmd
+              ? "prec_local_worktree_commit"
+              : isLocalFormatCmd
+                ? "prec_local_format_check"
+                : isWorkspaceFileEdit
+                  ? "prec_workspace_file_change"
+                  : "prec_readonly_bash");
         const prec = this.state.precedents.find((p) => p.id === precId);
         if (allowOpt && (!prec || (prec.vetoCount ?? 0) === 0)) {
           return {
             matched: true,
             source: isStagingMcpTool
               ? "deterministic-staging-mcp-tool"
-              : (isLocalCommitCmd ? "deterministic-local-worktree-commit" : isLocalFormatCmd ? "deterministic-local-format-check" : "deterministic-readonly-bash"),
+              : (isLocalCommitCmd
+                  ? "deterministic-local-worktree-commit"
+                  : isLocalFormatCmd
+                    ? "deterministic-local-format-check"
+                    : isWorkspaceFileEdit
+                      ? "deterministic-workspace-file-change"
+                      : "deterministic-readonly-bash"),
             precedentId: precId,
-            confidence: isLocalCommitCmd || isLocalFormatCmd ? 0.97 : 0.99,
+            confidence: isLocalCommitCmd || isLocalFormatCmd || isWorkspaceFileEdit ? 0.97 : 0.99,
             action: "answer",
             answer: allowOpt,
-            summary: `Auto-allowed ${isStagingMcpTool ? `staging MCP tool (${permName || clampText(question.title, 60)})` : (isLocalCommitCmd ? `local worktree commit (${clampText(cmdCandidate, 90)})` : isLocalFormatCmd ? `local format/syntax check (${clampText(cmdCandidate, 90)})` : `read-only inspection (${clampText(cmdCandidate || permName, 90)})`)}`
+            summary: `Auto-allowed ${isStagingMcpTool
+              ? `staging MCP tool (${permName || clampText(question.title, 60)})`
+              : (isLocalCommitCmd
+                  ? `local worktree commit (${clampText(cmdCandidate, 90)})`
+                  : isLocalFormatCmd
+                    ? `local format/syntax check (${clampText(cmdCandidate, 90)})`
+                    : isWorkspaceFileEdit
+                      ? `in-workspace file edit (${clampText(pending?.filePath || permName, 90)})`
+                      : `read-only inspection (${clampText(cmdCandidate || permName, 90)})`)}`
           };
         }
       }

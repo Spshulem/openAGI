@@ -41,6 +41,7 @@ import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effec
 import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
 import { archiveSessions, listCleanupCandidates, requestSessionCloseout, summarizeCleanupForStatus } from "./cleanup.js";
+import { buildSessionLifecycleAudit } from "./session-lifecycle.js";
 import { deliverSecretToSession } from "./secret-handoff.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
@@ -1013,6 +1014,7 @@ export class FleetSupervisor {
     this.lastError = null;
     this.lastThreads = new Map();
     this.knownThreads = new Map();
+    this.allDiscoveredThreads = new Map();
     this.knownRows = new Map();
     this.lastPrs = new Map();
     // threadKey -> scan ordinal. Activity alone must not keep quiet chats
@@ -5673,6 +5675,16 @@ export class FleetSupervisor {
     });
   }
 
+  getSessionLifecycleAudit(options = {}) {
+    return buildSessionLifecycleAudit(this, options);
+  }
+
+  setSessionLifecycleTag(threadKey, tag, options = {}) {
+    const entry = this.store.setSessionTag(threadKey, tag, options);
+    this.emitFleet("session-tag");
+    return entry;
+  }
+
   async startPaseoSession(options = {}) {
     return startPaseoSession(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
   }
@@ -7607,6 +7619,17 @@ export class FleetSupervisor {
     // holds the others back (freshness.js).
     try { this.noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes, offlineHosts: paseoThreads?.offlineHosts ?? null, readHosts: paseoThreads?.readHosts ?? null, probes: { bb3, lb }, at: started }); } catch { /* never breaks a scan */ }
     const threads = linkUiHosts(mergeThreads({ codex: codexThreads ?? [], claude: claudeThreads ?? [], conductor: conductorThreads ?? [], antigravity: antigravityThreads ?? [], paseo: paseoThreads ?? [] }));
+    // Keep a full discovered-session inventory (including older sleeping Paseo
+    // sessions outside the 7-day active window) so lifecycle auditing accounts
+    // for every unarchived session with zero purgatory.
+    const nextDiscovered = new Map();
+    for (const t of threads) {
+      if (t?.key && t.excluded !== "paseo-migrated") nextDiscovered.set(t.key, t);
+    }
+    for (const [k, prev] of this.allDiscoveredThreads) {
+      if (!nextDiscovered.has(k) && isUnknownPrefixKey(k)) nextDiscovered.set(k, prev);
+    }
+    this.allDiscoveredThreads = nextDiscovered;
     const threadFacts = new Map(threads.map((thread) => [thread.key, discoveredFacts(thread)]));
     if (config.paseo?.enabled && config.paseo.only) for (const t of threads) if (t.kind !== "paseo") t.excluded = "paseo-migrated";
     // With migration discovery unavailable, legacy identities are not safe to resume.
@@ -8770,11 +8793,61 @@ export class FleetSupervisor {
       }
     }
 
+    // Dead failed-over source sessions never re-open "Switch model?" / limit /
+    // error cards once their 12h mute expires unless the owner spoke there after
+    // the failover. Retire any lingering open limit/error/stuck cards for them.
+    const isSupersededByFailover = (threadKey) => {
+      if (!threadKey) return null;
+      const link = store.providerFailoverFor?.(threadKey) ?? null;
+      if (!link?.newKey || link.newKey === threadKey) return null;
+      const src = byKey.get(threadKey) ?? this.knownThreads.get(threadKey) ?? null;
+      const linkMs = Date.parse(link.at ?? "");
+      const ownerMs = Date.parse(src?.lastUserAt ?? "");
+      if (Number.isFinite(linkMs) && Number.isFinite(ownerMs) && ownerMs > linkMs) return null;
+      return link;
+    };
+    const isPassiveWaitOnlyQuestion = (q) => {
+      if (!q || q.kind !== "agent-ask" || q.mergeAsk || q.risky) return false;
+      const opts = Array.isArray(q.options) ? q.options.map((o) => String(o ?? "").trim()).filter(Boolean) : [];
+      if (!opts.length) return false;
+      const passiveOpt = (o) => /^(?:wait(?:\s+(?:for|on|until)\b.*)?|keep\s+waiting|open\s+thread|later|dismiss|got\s+it)$/i.test(o);
+      if (!opts.every(passiveOpt)) return false;
+      const explicitWaitOpt = opts.some((o) => /^(?:wait\s+(?:for|on|until)\s+\S|keep\s+waiting\b)/i.test(o));
+      if (explicitWaitOpt) return true;
+      return opts.some((o) => /^wait$/i.test(o))
+        && /\b(?:wait(?:ing)?\s+(?:for|on|until)\b|keep\s+waiting\b)/i.test(String(q.title ?? ""));
+    };
+    for (const decision of decisions) {
+      if (decision.action !== "ask-user" || !decision.question) continue;
+      if (["limit", "session-error", "stuck"].includes(decision.question.kind)) {
+        const link = isSupersededByFailover(decision.threadKey);
+        if (link) failedOverKeys.add(decision.threadKey);
+      }
+    }
+    for (const openQ of store.openQuestions()) {
+      const allKeys = openQ.threadKey
+        ? [openQ.threadKey]
+        : (Array.isArray(openQ.threadKeys) ? openQ.threadKeys.filter(Boolean) : []);
+      if (allKeys.length && ["limit", "session-error", "stuck"].includes(openQ.kind)) {
+        const links = allKeys.map((k) => isSupersededByFailover(k));
+        if (links.every(Boolean)) {
+          const targets = [...new Set(links.map((l) => l.newKey))].slice(0, 3).join(", ");
+          store.resolveQuestion(openQ.id, `provider failover already continued in ${targets}`);
+          this.resolveOutreach(openQ, "failover", "acted");
+          continue;
+        }
+      }
+      if ((!openQ.threadKey || !deferred.has(openQ.threadKey)) && isPassiveWaitOnlyQuestion(openQ)) {
+        store.resolveQuestion(openQ.id, "passive wait-only notice without owner decision");
+        this.resolveOutreach(openQ, "passive-wait", "acted");
+      }
+    }
+
     // A Codex question card is asked beside the thread's own decision.
     const asks = decisions
       .filter((decision) => !failedOverKeys.has(decision.threadKey))
       .flatMap((decision) => [
-        ...(decision.action === "ask-user" && decision.question ? [decision] : []),
+        ...(decision.action === "ask-user" && decision.question && !isPassiveWaitOnlyQuestion(decision.question) ? [decision] : []),
         ...(decision.cardQuestion ? [{ ...decision, action: "ask-user", question: decision.cardQuestion, playbook: null }] : [])
       ]);
     asks.push(...failoverAsks);
@@ -9247,7 +9320,7 @@ export class FleetSupervisor {
         if (this.mode !== "auto" || existingPrecEvaluated >= 3 || sends >= config.limits.maxSendsPerTick) break;
         if (asked.has(openQ.dedupeKey)) continue;
         if (unknown(openQ.threadKeys ?? [openQ.threadKey])) continue;
-        if (!["agent-ask", "agent-card", "stuck"].includes(openQ.kind)) continue;
+        if (!["prompt", "agent-ask", "agent-card", "stuck"].includes(openQ.kind)) continue;
         if (openQ.mergeAsk || !openQ.threadKey || isQuestionSnoozed(openQ, started)) continue;
         if (autoAnsweredThreads.has(openQ.threadKey) || attempted.has(openQ.threadKey)) continue;
         if (store.mutedUntil(openQ.threadKey) || this.ownerAnswerThreads(started).has(openQ.threadKey)) continue;
@@ -9275,14 +9348,16 @@ export class FleetSupervisor {
         // Skip obsolete/settled asks here so the end-of-tick settlement loop
         // closes them cleanly without restarting completed sessions or racing
         // mid-review owner answers.
-        if (settledReason || (!standing(openQ) && decided)) continue;
+        if (settledReason || (openQ.kind !== "prompt" && !standing(openQ) && decided)) continue;
         const ledger = store.ledgerFor(targetThread.key);
         const lastNudgeMs = Math.max(
           Date.parse(ledger.lastNudgeAt ?? "") || 0,
           Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0
         );
-        if (started - lastNudgeMs < config.limits.nudgeCooldownMs) continue;
-        if ((ledger.attemptsWithoutProgress ?? 0) >= config.limits.maxNudgesWithoutProgress) continue;
+        if (openQ.kind !== "prompt") {
+          if (started - lastNudgeMs < config.limits.nudgeCooldownMs) continue;
+          if ((ledger.attemptsWithoutProgress ?? 0) >= config.limits.maxNudgesWithoutProgress) continue;
+        }
         const route = chooseRoute(targetThread, "auto", this.lastDelivery);
         if (!route) continue;
         const uiKey = route === "computer-use" ? uiTargetFor(targetThread)?.targetKey ?? null : null;
@@ -9309,7 +9384,7 @@ export class FleetSupervisor {
           : "";
         const precResponse = precMatch?.matched
           ? (precMatch.action === "answer" && precMatch.answer
-              ? { choice: precMatch.answer, message: ownerDelivery(precMatch.answer) }
+              ? { choice: precMatch.answer, message: openQ.kind === "prompt" ? precMatch.answer : ownerDelivery(precMatch.answer) }
               : (openDirective
                   ? { choice: openDirective, message: precMatch.directive }
                   : null))

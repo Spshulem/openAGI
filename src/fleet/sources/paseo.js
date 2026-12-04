@@ -270,6 +270,7 @@ function extractPaseoPendingPermission(agent) {
     rawCommand: command ? redactSecrets(String(command)).slice(0, 2000) : null,
     ...(command && String(command).length > 2000 ? { rawCommandTruncated: true } : {}),
     filePath: filePath ? clampText(redactSecrets(String(filePath)), 200) : null,
+    ...(filePath && String(filePath).length > 200 ? { filePathTruncated: true } : {}),
     actions: Array.isArray(blocking.actions)
       ? blocking.actions
           .slice(0, 4)
@@ -376,12 +377,57 @@ function currentError(agent, entries) {
   };
 }
 
+const INTERRUPTED_USER_RE = /^\[Request interrupted\b/i;
+const INTERRUPTED_TOOL_ERROR_RE = /\b(?:tool use was rejected|doesn['’]t want to proceed with this tool use|request interrupted by user)\b/i;
+
+// Detects a Paseo turn that aborted mid-tool (e.g. Claude's "[Request
+// interrupted by user for tool use]" or a rejected trailing tool call with no
+// subsequent assistant summary) so classifyThread treats it as "stopped"
+// rather than passive "idle-no-pr".
+function detectInterruptedTurn(agent, entries) {
+  if (!Array.isArray(entries) || !entries.length) return null;
+  if (agent?.archivedAt || agent?.activeTurn || ["running", "initializing"].includes(agent?.status)) return null;
+  let lastInterrupt = null;
+  for (const entry of entries) {
+    const item = entry?.item;
+    if (!item || typeof item !== "object") continue;
+    if (item.type === "user_message") {
+      const txt = String(item.text ?? "").trim();
+      if (INTERRUPTED_USER_RE.test(txt)) {
+        lastInterrupt = { abortedAt: entry.timestamp ?? agent.updatedAt ?? null, abortReason: "interrupted", interruptedTool: true };
+      } else {
+        lastInterrupt = null;
+      }
+      continue;
+    }
+    if (item.type === "assistant_message") {
+      if (String(item.text ?? "").trim()) lastInterrupt = null;
+      continue;
+    }
+    const status = String(item.status ?? "").toLowerCase();
+    const errText = String(item.error ?? item.message ?? item.text ?? item.output ?? "");
+    if (
+      ["tool_call", "tool_use", "tool_result"].includes(item.type)
+      && (["cancelled", "canceled", "rejected", "interrupted"].includes(status) || INTERRUPTED_TOOL_ERROR_RE.test(errText))
+    ) {
+      lastInterrupt = { abortedAt: entry.timestamp ?? agent.updatedAt ?? null, abortReason: "interrupted", interruptedTool: true };
+    }
+  }
+  if (!lastInterrupt) return null;
+  const interruptMs = Date.parse(lastInterrupt.abortedAt ?? "");
+  const lastUserMs = Date.parse(agent?.lastUserMessageAt ?? "");
+  if (Number.isFinite(interruptMs) && Number.isFinite(lastUserMs) && lastUserMs > interruptMs + 2000) return null;
+  return lastInterrupt;
+}
+
 export function paseoThread(agent, serverId, entries = [], historyKnown = true, { planArtifactPath = null, workspaceMeta = null, sleepingActive = false, silentStuck = false, lastProgressAt = null } = {}) {
   const messages = entries.filter(e => ["user_message", "assistant_message"].includes(e.item?.type));
-  const users = messages.filter(e => e.item.type === "user_message");
+  const users = messages.filter(e => e.item.type === "user_message" && !INTERRUPTED_USER_RE.test(String(e.item.text ?? "").trim()));
   const owner = users.findLast(e => !e.item.text?.startsWith(SUPERVISOR_PREFIX));
+  const firstOwner = users.find(e => !e.item.text?.startsWith(SUPERVISOR_PREFIX));
   const supervisor = users.findLast(e => e.item.text?.startsWith(SUPERVISOR_PREFIX));
   const assistant = messages.findLast(e => e.item.type === "assistant_message");
+  const interruptedTurn = detectInterruptedTurn(agent, entries);
   const aliases = [];
   const rawSource = String(agent.labels?.["migration.source"] ?? "").trim().toLowerCase();
   const sourceId = agent.labels?.["migration.sourceId"];
@@ -415,7 +461,7 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
     : [];
   const conversation = dedupeConsecutiveMessages(
     messages
-      .filter(e => e.item.type !== "user_message" || !e.item.text?.startsWith(SUPERVISOR_PREFIX))
+      .filter(e => e.item.type !== "user_message" || (!e.item.text?.startsWith(SUPERVISOR_PREFIX) && !INTERRUPTED_USER_RE.test(String(e.item.text ?? "").trim())))
       .map(e => ({ role: e.item.type === "user_message" ? "user" : "assistant", text: redactSecrets(e.item.text ?? "").slice(-8000), at: e.timestamp }))
   );
   const detectedError = currentError(agent, entries);
@@ -434,6 +480,7 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
     // registered host may use the same path for a different repository.
     cwd: null, workspace: cleanWorkspace, repo: parsePrRef(prRefs[0])?.repo ?? workspaceMeta?.repo ?? null, branch: workspaceMeta?.branch ?? null,
     agentStatus: hasBlockingPermission ? "waiting" : hardTerminalError ? "error" : silentStuck ? "stalled" : agent.activeTurn || agent.status === "initializing" ? "running"
+      : interruptedTurn ? "aborted"
       : ["running", "idle", "error"].includes(agent.status) ? agent.status
       : (sleepingActive && !agent.archivedAt && agent.status === "closed") ? "idle" : "unknown",
     archived: Boolean(agent.archivedAt),
@@ -462,6 +509,8 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
       aliases, createdAt: agent.createdAt ?? null, updatedAt: agent.updatedAt, blockedOnOwner: hasBlockingPermission,
       ...(!agent.archivedAt && agent.status === "closed" ? { paseoClosed: true } : {}),
       ...(silentStuck ? { silentStuck: true } : {}),
+      ...(interruptedTurn ? { abortReason: interruptedTurn.abortReason, abortedAt: interruptedTurn.abortedAt, interruptedTool: true } : {}),
+      ...(firstOwner?.item?.text ? { firstUserText: clampText(stripAgentInternalMarkup(redactSecrets(firstOwner.item.text)), 400) } : {}),
       requiresAttention: Boolean(agent.requiresAttention), attentionReason: agent.attentionReason ?? null,
       ...(Object.keys(agentLabels).length ? { agentLabels } : {}),
       ...(agentLabels.theme ? { theme: agentLabels.theme } : {}),
@@ -590,10 +639,16 @@ export function createPaseoSource({ factory } = {}) {
         && cache.get(key)?.stamp !== a.updatedAt
         && scanStartedAt - (cache.get(key)?.attempted ?? 0) >= runningRefreshMs
       );
+      const recentSleepWindowMs = 48 * 3600_000;
+      const isDeprioritizedClosed = (a) => Boolean(
+        a.status === "closed"
+        && !a.requiresAttention
+        && (scanStartedAt - (Date.parse(a.updatedAt ?? "") || 0)) > recentSleepWindowMs
+      );
       const candidates = inventory.filter(({ agent: a, key }) => !a.archivedAt
         && (["idle", "error"].includes(a.status) || isRecentSleeping(a) || isSilentRunning(a) || isRunningNeedsErrorProbe(a, key))
         && cache.get(key)?.stamp !== a.updatedAt).sort((a, b) =>
-          (Number(a.agent.status === "closed") - Number(b.agent.status === "closed"))
+          (Number(isDeprioritizedClosed(a.agent)) - Number(isDeprioritizedClosed(b.agent)))
           || ((cache.get(a.key)?.attempted ?? 0) - (cache.get(b.key)?.attempted ?? 0))
           || (Number(Boolean(b.agent.requiresAttention)) - Number(Boolean(a.agent.requiresAttention)))
           || ((Date.parse(b.agent.updatedAt ?? "") || 0) - (Date.parse(a.agent.updatedAt ?? "") || 0)));

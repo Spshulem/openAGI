@@ -442,7 +442,10 @@ export class AgentHost {
     const contextUntrusted = Boolean(attachments.length || untrustedMemoryHits.length || intuitions.length
       || ambientContext?.snippets?.length || metadata.screenContext || briefContext)
       || !cleanOwnerHistory(priorHistory);
-    const isSupervisorThread = metadata.thread === "supervisor" || sessionBefore.metadata?.thread === "supervisor" || agent?.id === "supervisor";
+    const isSupervisorThread = metadata.thread === "supervisor"
+      || sessionBefore.metadata?.thread === "supervisor"
+      || agent?.id === "supervisor"
+      || sessionId === "devices:supervisor:main";
     // The owner's standing rules and Supervisor procedures, read whole from
     // memory and skills on every Supervisor (or owner) turn: similarity
     // recall alone misses a rule a fresh chat never words the same way.
