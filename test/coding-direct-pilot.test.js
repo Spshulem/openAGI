@@ -2801,4 +2801,48 @@ test("PR #429 round-18 regressions: shutdown cancellation resolving with interru
   assert.equal(verRes.status, 200);
   assert.equal(verRes.body.chat.executionState, "direct_owned", "remote verify-resumable must preserve healthy direct_owned binding");
   assert.equal(verRes.body.chat.historyOnlyReason, null);
+
+  // 3. Interrupting a direct turn awaiting tool approval expires its pending approval card and detaches its handler!
+  const aprStore18 = new CodingApprovalStore({ dir: path.join(tmp, "apr-cancel-18") });
+  let approvalRaisedResolve;
+  const approvalRaised = new Promise((r) => { approvalRaisedResolve = r; });
+  const waitingApprovalDriver = {
+    runTurn: async ({ onApproval }) => {
+      const p = onApproval({
+        approvalId: "apr_obsolete_turn_18",
+        kind: "command",
+        title: "Run obsolete command",
+        command: "rm -rf /tmp/unused"
+      });
+      approvalRaisedResolve();
+      const res = await p;
+      return { text: "", interrupted: res.decision === "deny" };
+    },
+    interrupt: () => {}
+  };
+  const mgrCancel = new DirectRunnerManager({
+    store,
+    approvalStore: aprStore18,
+    dataDir: path.join(tmp, "mgr-cancel-18"),
+    codexDriver: waitingApprovalDriver,
+    getAllowedNodes: () => new Set(["local"])
+  });
+  const ac18 = new AbortController();
+  const turnP = mgrCancel.sendTurn({
+    chat,
+    workspace: ws,
+    text: "trigger tool approval",
+    requestId: "req_apr_cancel_18",
+    signal: ac18.signal
+  });
+  await approvalRaised;
+  assert.equal(aprStore18.list({ chatId: chat.chatId, status: "pending" }).length, 1);
+
+  ac18.abort();
+  const turnRes = await turnP;
+  assert.equal(turnRes.interrupted, true);
+  assert.equal(aprStore18.list({ chatId: chat.chatId, status: "pending" }).length, 0, "obsolete pending approval card must expire when direct turn terminates");
+  const expiredCard = aprStore18.get("apr_obsolete_turn_18");
+  assert.equal(expiredCard.status, "expired");
+  assert.equal(aprStore18.handlers.has("apr_obsolete_turn_18"), false, "handler must be detached when direct turn terminates");
 });

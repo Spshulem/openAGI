@@ -111,10 +111,22 @@ export class DirectRunnerManager {
     throw new DirectRunnerError("unsupported_direct_provider", 400, `Unsupported direct runner provider: ${provider}`);
   }
 
-  async _bridgeApproval(chatId, provider, req) {
-    if (!this.approvalStore) return { decision: "deny" };
+  async _bridgeApproval(chatId, provider, req, { signal = null, turnApprovalIds = null, isTerminated = () => false } = {}) {
+    if (!this.approvalStore || isTerminated() || signal?.aborted) {
+      return { decision: "deny", answer: null };
+    }
     return new Promise((resolve) => {
-      this.approvalStore.raise({
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      };
+      const onAbort = () => finish({ decision: "deny", answer: null });
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+
+      const card = this.approvalStore.raise({
         approvalId: req.approvalId ?? null,
         chatId,
         sourceKind: `direct:${provider}`,
@@ -126,9 +138,21 @@ export class DirectRunnerManager {
         options: req.options ?? ["approve", "deny"],
         readOnlyExternal: false,
         onResolve: async ({ decision, answer }) => {
-          resolve({ decision, answer });
+          if (isTerminated() || signal?.aborted) {
+            const err = new Error("Direct turn has already terminated; approval is no longer actionable.");
+            err.code = "approval_turn_terminated";
+            err.status = 409;
+            throw err;
+          }
+          finish({ decision, answer });
         }
       });
+      if (card?.approvalId && turnApprovalIds) {
+        turnApprovalIds.add(card.approvalId);
+      }
+      if (isTerminated() || signal?.aborted) {
+        finish({ decision: "deny", answer: null });
+      }
     });
   }
 
@@ -232,7 +256,9 @@ export class DirectRunnerManager {
     requestId,
     signal,
     emitDelta,
-    onSession = () => {}
+    onSession = () => {},
+    turnApprovalIds = null,
+    isTerminated = () => false
   }) {
     const buildInterruptedResult = () => ({
       text: "",
@@ -303,7 +329,7 @@ export class DirectRunnerManager {
           if (!pending?.approvalId || raisedApprovals.has(pending.approvalId)) continue;
           raisedApprovals.add(pending.approvalId);
           if (this.approvalStore) {
-            this.approvalStore.raise({
+            const raisedCard = this.approvalStore.raise({
               approvalId: pending.approvalId,
               chatId,
               sourceKind: `direct:${provider}`,
@@ -315,6 +341,12 @@ export class DirectRunnerManager {
               options: pending.options ?? ["approve", "deny"],
               readOnlyExternal: false,
               onResolve: async ({ decision, answer }) => {
+                if (isTerminated() || signal?.aborted) {
+                  const err = new Error("Direct turn has already terminated; approval is no longer actionable.");
+                  err.code = "approval_turn_terminated";
+                  err.status = 409;
+                  throw err;
+                }
                 await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "resolve_approval", {
                   turnId,
                   approvalId: pending.approvalId,
@@ -323,6 +355,9 @@ export class DirectRunnerManager {
                 });
               }
             });
+            if (raisedCard?.approvalId && turnApprovalIds) {
+              turnApprovalIds.add(raisedCard.approvalId);
+            }
           } else {
             await this.nodeDispatch(hostNodeId, CODING_DIRECT_CAPABILITY_ID, "resolve_approval", {
               turnId,
@@ -518,7 +553,21 @@ export class DirectRunnerManager {
       }
     };
 
-    const onApproval = (req) => this._bridgeApproval(latestChat.chatId, provider, req);
+    const turnController = new AbortController();
+    const forwardCallerAbort = () => turnController.abort();
+    if (signal) {
+      if (signal.aborted) turnController.abort();
+      else signal.addEventListener("abort", forwardCallerAbort, { once: true });
+    }
+    const turnApprovalIds = new Set();
+    let turnTerminated = false;
+    const isTerminated = () => turnTerminated;
+
+    const onApproval = (req) => this._bridgeApproval(latestChat.chatId, provider, req, {
+      signal: turnController.signal,
+      turnApprovalIds,
+      isTerminated
+    });
 
     let observedNativeSessionId = binding.nativeSessionId ?? null;
     const handleObservedSession = (sid) => {
@@ -531,13 +580,6 @@ export class DirectRunnerManager {
         nativeSessionId: sid
       });
     };
-
-    const turnController = new AbortController();
-    const forwardCallerAbort = () => turnController.abort();
-    if (signal) {
-      if (signal.aborted) turnController.abort();
-      else signal.addEventListener("abort", forwardCallerAbort, { once: true });
-    }
 
     const turnPromise = (async () => {
       if (isRemote && typeof this.nodeDispatch === "function") {
@@ -552,7 +594,9 @@ export class DirectRunnerManager {
           requestId,
           signal: turnController.signal,
           emitDelta,
-          onSession: handleObservedSession
+          onSession: handleObservedSession,
+          turnApprovalIds,
+          isTerminated
         });
       }
       return driver.runTurn({
@@ -581,9 +625,17 @@ export class DirectRunnerManager {
     try {
       result = await turnPromise;
     } finally {
+      turnTerminated = true;
       if (signal) signal.removeEventListener("abort", forwardCallerAbort);
       if (this.activeTurns.get(latestChat.chatId) === activeEntry) {
         this.activeTurns.delete(latestChat.chatId);
+      }
+      if (turnApprovalIds.size > 0 && this.approvalStore) {
+        if (typeof this.approvalStore.invalidateByIds === "function") {
+          try { this.approvalStore.invalidateByIds(turnApprovalIds, { reason: "direct_turn_terminated" }); } catch {}
+        } else if (typeof this.approvalStore.invalidateForChat === "function") {
+          try { this.approvalStore.invalidateForChat(latestChat.chatId, { reason: "direct_turn_terminated" }); } catch {}
+        }
       }
     }
 
