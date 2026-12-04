@@ -2845,4 +2845,63 @@ test("PR #429 round-18 regressions: shutdown cancellation resolving with interru
   const expiredCard = aprStore18.get("apr_obsolete_turn_18");
   assert.equal(expiredCard.status, "expired");
   assert.equal(aprStore18.handlers.has("apr_obsolete_turn_18"), false, "handler must be detached when direct turn terminates");
+
+  // 4. Remote turn whose first poll fails persists nativeSessionId observed during recovery poll and passes it to turn 2!
+  const seenThreadIds = [];
+  const recDriver = {
+    runTurn: async ({ threadId, onSession, signal }) => {
+      seenThreadIds.push(threadId ?? null);
+      const sid = threadId ?? "thr_recovered_remote_18";
+      onSession?.(sid);
+      if (seenThreadIds.length === 1) {
+        return new Promise((resolve) => {
+          const finish = () => resolve({ text: "", nativeSessionId: sid, interrupted: true });
+          if (signal?.aborted) finish();
+          else signal?.addEventListener("abort", finish, { once: true });
+        });
+      }
+      return { text: "follow-up ok", nativeSessionId: sid, interrupted: false };
+    },
+    interrupt: () => {}
+  };
+  const recCap = createCodingDirectCapability({
+    hostNodeId: "node_rec_18",
+    dataDir: path.join(tmp, "cap-rec-18"),
+    codexDriver: recDriver,
+    getAllowedNodes: () => new Set(["node_rec_18"])
+  });
+  let failFirstPoll = true;
+  const recMgr = new DirectRunnerManager({
+    store,
+    dataDir: path.join(tmp, "mgr-rec-18"),
+    localHostNodeId: "hub_rec_18",
+    remotePollIntervalMs: 10,
+    getAllowedNodes: () => new Set(["node_rec_18"]),
+    nodeDispatch: async (nodeId, capId, op, payload) => {
+      if (op === "poll_turn" && failFirstPoll) {
+        failFirstPoll = false;
+        throw new Error("transient_poll_drop_18");
+      }
+      return recCap.invoke(op, payload);
+    }
+  });
+  const recWs = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "node_rec_18", cwd: workDir, kind: "direct_worktree" });
+  const recChat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: recWs.workspaceId,
+    hostNodeId: "node_rec_18",
+    title: "Remote Session Recovery",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "node_rec_18", mode: "direct_owned", provider: "codex", cwd: workDir, nativeSessionId: null },
+    provider: "codex"
+  });
+  await assert.rejects(
+    () => recMgr.sendTurn({ chat: recChat, workspace: recWs, text: "first remote turn", requestId: "req_rec_1" }),
+    /transient_poll_drop_18/
+  );
+  const afterDrop = store.getChat(recChat.chatId);
+  assert.equal(afterDrop.executionBinding?.nativeSessionId, "thr_recovered_remote_18", "recovery poll must persist nativeSessionId");
+  const turn2Res = await recMgr.sendTurn({ chat: afterDrop, workspace: recWs, text: "second remote turn", requestId: "req_rec_2" });
+  assert.equal(turn2Res.ok, true);
+  assert.deepEqual(seenThreadIds, [null, "thr_recovered_remote_18"], "follow-up remote turn must receive recovered nativeSessionId");
 });

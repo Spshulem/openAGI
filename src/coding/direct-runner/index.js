@@ -156,7 +156,7 @@ export class DirectRunnerManager {
     });
   }
 
-  async _confirmRemoteTermination(chatId) {
+  async _confirmRemoteTermination(chatId, { provider = null, onSession = null } = {}) {
     const stuck = this.unconfirmedRemoteTurns.get(chatId);
     if (!stuck) return;
     try {
@@ -177,6 +177,19 @@ export class DirectRunnerManager {
           turnId: stuck.turnId,
           deltaCursor: 0
         });
+        const observedSessionId = status?.nativeSessionId ?? status?.result?.nativeSessionId ?? null;
+        if (observedSessionId) {
+          const resolvedProvider = provider ?? stuck.provider ?? this.store.getChat(chatId)?.provider ?? "codex";
+          this._persistNativeSessionHandle({
+            chatId,
+            provider: resolvedProvider,
+            hostNodeId: stuck.hostNodeId,
+            nativeSessionId: observedSessionId
+          });
+          if (typeof onSession === "function") {
+            try { onSession(observedSessionId); } catch {}
+          }
+        }
         if (status?.status && status.status !== "running") {
           this.unconfirmedRemoteTurns.delete(chatId);
           return;
@@ -260,16 +273,22 @@ export class DirectRunnerManager {
     turnApprovalIds = null,
     isTerminated = () => false
   }) {
+    let effectiveNativeSessionId = nativeSessionId ?? null;
+    const trackSession = (sid) => {
+      if (sid) effectiveNativeSessionId = sid;
+      onSession(sid);
+    };
     const buildInterruptedResult = () => ({
       text: "",
-      nativeSessionId: nativeSessionId ?? null,
-      resumeCommand: nativeSessionId
-        ? (String(provider).toLowerCase() === "claude" ? `claude --resume ${nativeSessionId}` : `codex resume ${nativeSessionId}`)
+      nativeSessionId: effectiveNativeSessionId,
+      resumeCommand: effectiveNativeSessionId
+        ? (String(provider).toLowerCase() === "claude" ? `claude --resume ${effectiveNativeSessionId}` : `codex resume ${effectiveNativeSessionId}`)
         : null,
       interrupted: true
     });
     if (signal?.aborted) return buildInterruptedResult();
-    await this._confirmRemoteTermination(chatId);
+    await this._confirmRemoteTermination(chatId, { provider, onSession: trackSession });
+    effectiveNativeSessionId = this.store.getChat(chatId)?.executionBinding?.nativeSessionId ?? effectiveNativeSessionId;
     if (signal?.aborted) return buildInterruptedResult();
 
     const turnId = createCanonicalId("dturn");
@@ -302,7 +321,7 @@ export class DirectRunnerManager {
         cwd,
         text,
         model,
-        nativeSessionId,
+        nativeSessionId: effectiveNativeSessionId,
         requestId
       });
       if (aborted) sendInterrupt();
@@ -380,9 +399,9 @@ export class DirectRunnerManager {
       }
     } catch (err) {
       if (!confirmedTerminal) {
-        this.unconfirmedRemoteTurns.set(chatId, { hostNodeId, turnId });
+        this.unconfirmedRemoteTurns.set(chatId, { hostNodeId, turnId, provider });
         try {
-          await this._confirmRemoteTermination(chatId);
+          await this._confirmRemoteTermination(chatId, { provider, onSession: trackSession });
         } catch {
           // Keep fence in place until remote node confirms termination on reconnect.
         }
