@@ -27,8 +27,11 @@ const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|
 const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it|to\s+staging|to\s+prod|and\s+qa|and\s+verify)|ship\s+and\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
 const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|(?:do\s+not|don['’]?t|never)\s+(?:merge|deploy|ship)|without\s+(?:merging|deploying)|hold\s+(?:deploy(?:ment)?|off\s+on\s+deploy(?:ing|ment)?)|wait\s+(?:to|before)\s+deploy(?:ing)?|deploy\s+only\s+after\s+(?:i|owner)\s+approve)\b/i;
 const LOCAL_ONLY_OWNER_SCOPE_RE = /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:push(?:ing)?|pr\b|pull\s+request|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr)|no\s+(?:pr\b|pull\s+request|push))\b/i;
+const LIFT_LOCAL_ONLY_RE = /\b(?:push\s+(?:it|the\s+branch|and\s+open)|open\s+(?:a\s+)?pr|create\s+(?:a\s+)?pr|go\s+ahead\s+and\s+push)\b/i;
 const REPORT_ONLY_OWNER_SCOPE_RE = /\b(?:report\s+(?:bugs?\s+|issues?\s+|findings?\s+)?only|read[- ]?only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:fix(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?|change\s+code|touch\s+code))\b/i;
+const LIFT_REPORT_ONLY_RE = /\b(?:go\s+ahead\s+and\s+(?:fix|edit|patch|implement)|fix\s+(?:the\s+)?(?:bugs?|regressions?|issues?|them|it)|you\s+(?:can|may)\s+(?:edit|fix|modify|patch))\b/i;
 const OWNER_STOP_CONTINUATION_RE = /\b(?:(?:do\s+not|don['’]?t|never|stop)\s+(?:continue|keep\s+going|auto[- ]?continue|proceed(?:ing)?|working\s+on\s+this)|stop\s+(?:after\s+this|here)|only\s+do\s+this\s+step|one\s+step\s+at\s+a\s+time|hold\s+off|wait\s+for\s+me)\b/i;
+const LIFT_OWNER_STOP_RE = /\b(?:continue|keep\s+going|resume(?:\s+working)?|proceed|go\s+ahead|finish\s+(?:it|the\s+goal))\b/i;
 
 const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|lookup|probe|unblock|rebase|sync)|check\s+succeeded|i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|unblocked\s+(?:it|the\s+check))\b/i;
 const DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|redeployed\b|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod))\b/i;
@@ -265,12 +268,6 @@ export function deriveGoalContract(
   const latestOwnerText = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
     ? String(thread?.lastUserText ?? "")
     : "";
-  const ownerScopeText = [combinedIntent, latestOwnerText].filter(Boolean).join("\n");
-  const localOnly = LOCAL_ONLY_OWNER_SCOPE_RE.test(ownerScopeText);
-  const reportOnly = REPORT_ONLY_OWNER_SCOPE_RE.test(ownerScopeText);
-  const ownerStoppedContinuation = OWNER_STOP_CONTINUATION_RE.test(latestOwnerText)
-    || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.goal ?? "")
-    || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.doneCriteria ?? "");
   const deployScopeText = goalChanged && activeGoal?.goal ? intentForWorkflow : combinedIntent;
   const currentOwnerDigest = shortHash(JSON.stringify({ at: thread?.lastUserAt ?? null, text: latestOwnerText }));
   let goalBoundaryOwnerDigest = existingContract?.goalBoundaryOwnerDigest ?? null;
@@ -280,6 +277,38 @@ export function deriveGoalContract(
     goalBoundaryOwnerDigest = null;
   }
   const ownerTextIsFreshForGoal = !goalChanged && (!goalBoundaryOwnerDigest || currentOwnerDigest !== goalBoundaryOwnerDigest);
+
+  // Persist follow-up owner scope restrictions across neutral messages (e.g.
+  // "What is the current status?") until explicitly lifted or the goal changes.
+  const freshOwnerScopeText = [
+    goalChanged ? intentForWorkflow : combinedIntent,
+    ownerTextIsFreshForGoal ? latestOwnerText : ""
+  ].filter(Boolean).join("\n");
+  const localOnlyExplicitNow = LOCAL_ONLY_OWNER_SCOPE_RE.test(freshOwnerScopeText);
+  const liftLocalOnlyNow = !localOnlyExplicitNow && ownerTextIsFreshForGoal && LIFT_LOCAL_ONLY_RE.test(latestOwnerText);
+  const localOnly = localOnlyExplicitNow
+    ? true
+    : (goalChanged || liftLocalOnlyNow)
+      ? false
+      : Boolean(existingContract?.localOnly);
+
+  const reportOnlyExplicitNow = REPORT_ONLY_OWNER_SCOPE_RE.test(freshOwnerScopeText);
+  const liftReportOnlyNow = !reportOnlyExplicitNow && ownerTextIsFreshForGoal && LIFT_REPORT_ONLY_RE.test(latestOwnerText);
+  const reportOnly = reportOnlyExplicitNow
+    ? true
+    : (goalChanged || liftReportOnlyNow)
+      ? false
+      : Boolean(existingContract?.reportOnly);
+
+  const stopExplicitNow = (ownerTextIsFreshForGoal && OWNER_STOP_CONTINUATION_RE.test(latestOwnerText))
+    || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.goal ?? "")
+    || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.doneCriteria ?? "");
+  const liftStopNow = !stopExplicitNow && ownerTextIsFreshForGoal && LIFT_OWNER_STOP_RE.test(latestOwnerText);
+  const ownerStoppedContinuation = stopExplicitNow
+    ? true
+    : (goalChanged || liftStopNow)
+      ? false
+      : Boolean(existingContract?.ownerStoppedContinuation);
   const explicitDeployRevokeNow = localOnly
     || (ownerTextIsFreshForGoal && NO_DEPLOY_APPROVED_RE.test(latestOwnerText))
     || NO_DEPLOY_APPROVED_RE.test(activeGoal?.goal ?? "")
@@ -369,6 +398,11 @@ export function deriveGoalContract(
   const qaVerifiedPrHead = qaConfirmed
     ? (qaPassedNow ? (prHead ?? existingContract?.qaVerifiedPrHead ?? null) : (existingContract?.qaVerifiedPrHead ?? null))
     : null;
+  const globalRolloutNow = !reportStaleForCurrentContext && hasAffirmativeSentenceMatch(latestReport, GLOBAL_ROLLOUT_DONE_RE);
+  const globalRolloutNegatedNow = !reportStaleForCurrentContext && GLOBAL_ROLLOUT_DONE_RE.test(latestReport) && !globalRolloutNow;
+  const globalRolloutConfirmed = (goalChanged || globalRolloutNegatedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN" || prHeadChangedSinceQa || redeployedWithoutQa || reportStaleForCurrentContext)
+    ? false
+    : Boolean((globalRolloutNow && deployedConfirmed && qaConfirmed) || (existingContract?.globalRolloutConfirmed && deployedConfirmed && qaConfirmed));
 
   // Merge extracted milestones onto existing milestones (discarding obsolete
   // milestones from a previous goal when the authoritative goal changes, and
@@ -441,6 +475,7 @@ export function deriveGoalContract(
     testflightOnly,
     localOnly,
     reportOnly,
+    ownerStoppedContinuation,
     deployRevoked,
     deployAuthorized,
     deployedConfirmed,
@@ -448,6 +483,7 @@ export function deriveGoalContract(
     qaConfirmed,
     qaVerifiedDeployMarker,
     qaVerifiedPrHead,
+    globalRolloutConfirmed,
     lastReportDigest: currentReportDigest,
     lastReportPrHead: reportPreDatesPrHead ? (existingContract?.lastReportPrHead ?? prHead) : prHead,
     goalBoundaryReportDigest,
@@ -602,7 +638,7 @@ export function evaluateGoalCompletion(
     }
 
     if (prepIncomplete) {
-      const nextStage = /\b(?:screenshot|recording|demo\s+video|listing|metadata)\b/i.test(effectiveText)
+      const nextStage = /\b(?:screenshots?|recordings?|demo\s+videos?|listings?|metadata|assets?)\b/i.test(effectiveText)
         ? "prepare_assets_and_screenshots"
         : "build_and_upload";
       return makeContinuationOrEscalate(contract, {
@@ -629,7 +665,7 @@ export function evaluateGoalCompletion(
     }
 
     if (unsubmitted) {
-      const nextStage = /\b(?:screenshot|recording|demo\s+video|listing|metadata)\b/i.test(effectiveText)
+      const nextStage = /\b(?:screenshots?|recordings?|demo\s+videos?|listings?|metadata|assets?)\b/i.test(effectiveText)
         ? "prepare_assets_and_screenshots"
         : "build_and_upload";
       return makeContinuationOrEscalate(contract, {
@@ -665,8 +701,13 @@ export function evaluateGoalCompletion(
       && !qaNotStarted
       && !hasUnresolvedQaBugs;
 
-    // 3a. Global rollout already completed (requires affirmative non-negated rollout, deployment evidence, confirmed QA, AND zero remaining open milestones) -> verified_done!
-    if (Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, GLOBAL_ROLLOUT_DONE_RE) && deployed && qaVerified && openMilestones.length === 0) {
+    // 3a. Global rollout already completed (current or build-bound persisted confirmation, affirmative non-negated rollout, deployment evidence, confirmed QA, AND zero remaining open milestones) -> verified_done!
+    const globalRolloutDoneNow = Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, GLOBAL_ROLLOUT_DONE_RE);
+    const globalRolloutNegatedNow = Boolean(effectiveText) && GLOBAL_ROLLOUT_DONE_RE.test(effectiveText) && !globalRolloutDoneNow;
+    const globalRolloutDone = !reportStaleForPrHead
+      && !globalRolloutNegatedNow
+      && (globalRolloutDoneNow || Boolean(contract.globalRolloutConfirmed));
+    if (globalRolloutDone && deployed && qaVerified && openMilestones.length === 0) {
       return {
         verdict: "verified_done",
         currentStage: "verified_done",
@@ -801,11 +842,16 @@ export function evaluateGoalCompletion(
     });
   }
 
+  const proseHasUnfinishedWork = Boolean(effectiveText) && (
+    analyzePassFractions(effectiveText).hasPartial
+    || OPEN_MILESTONE_SIGNAL_RE.test(effectiveText)
+    || GENERIC_BLOCKED_RE.test(effectiveText)
+  );
   const hasPendingMandatoryStage = (contract.workflowKind === "ship_and_qa" && !localOnlyScope)
     || contract.workflowKind === "store_submission"
     || (Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText))
     || (Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText));
-  if (fullGoalConfirmed && openMilestones.length === 0 && !hasPendingMandatoryStage) {
+  if (fullGoalConfirmed && openMilestones.length === 0 && !hasPendingMandatoryStage && !proseHasUnfinishedWork) {
     return {
       verdict: "verified_done",
       currentStage: "verified_done",
@@ -828,7 +874,16 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
   // title, which may legitimately name a later owner-gated step like "Deploy to prod
   // and QA" or "Merge PR and verify" while the proposed step itself is safe QA/testing).
   const continuationMessage = buildGoalContinuationMessage(contract, { nextStage, openMilestones, reason });
-  const redLine = checkHardRedLine({ title: nextStage.replace(/_/g, " "), body: reason });
+  let redLine = checkHardRedLine({ title: nextStage.replace(/_/g, " "), body: reason });
+  if (!redLine.blocked && Array.isArray(openMilestones) && openMilestones.length > 0) {
+    for (const ms of openMilestones) {
+      const msCheck = checkHardRedLine({ title: ms.label ?? "", body: `${ms.label ?? ""} ${ms.detail ?? ""}` });
+      if (msCheck.blocked) {
+        redLine = msCheck;
+        break;
+      }
+    }
+  }
   const allowAuthorizedDeploy = nextStage === "deploy" && contract.deployAuthorized && redLine.id === "prod_deploy_or_release";
   if ((nextStage === "deploy" && !contract.deployAuthorized) || (redLine.blocked && !allowAuthorizedDeploy)) {
     return {

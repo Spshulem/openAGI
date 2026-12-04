@@ -1765,3 +1765,93 @@ test("PR #459 Round 12 regressions: persistent deploy revocation across neutral 
   );
   hbSup.stop();
 });
+
+test("PR #459 Round 13 regressions: persistent follow-up reportOnly, red-line check across all open milestones, prose unfinished benchmarks, plural screenshots stage, and retained globalRolloutConfirmed", () => {
+  // 1. Follow-up reportOnly ("Report bugs only. Do not edit or fix anything.") persists across neutral "What is the current status?"!
+  const shipBase = {
+    key: "paseo:srv_local.persist_ro",
+    title: "Deploy and QA checkout",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and QA checkout.",
+    lastAgentFull: "QA found 2 regressions in checkout."
+  };
+  const cRo1 = deriveGoalContract(shipBase);
+  assert.equal(cRo1.reportOnly, false);
+  const cRo2 = deriveGoalContract(
+    { ...shipBase, lastUserText: "Report bugs only. Do not edit or fix anything." },
+    { existingContract: cRo1 }
+  );
+  assert.equal(cRo2.reportOnly, true);
+  const neutralTurn = { ...shipBase, lastUserText: "What is the current status?" };
+  const cRo3 = deriveGoalContract(neutralTurn, { existingContract: cRo2 });
+  assert.equal(cRo3.reportOnly, true, "neutral follow-up must preserve reportOnly restriction");
+  const vRo3 = evaluateGoalCompletion(cRo3, neutralTurn);
+  assert.equal(vRo3.verdict, "waiting");
+  assert.equal(vRo3.scopeRestricted, true);
+
+  // 2. Destructive 3rd open milestone ("Delete database volumes") triggers Hard Red Line owner gate (not continue_goal)!
+  const threeMsThread = {
+    key: "paseo:srv_local.third_ms_redline",
+    title: "Post-deploy checklist",
+    agentStatus: "idle",
+    lastUserText: "Complete post-deploy checklist.",
+    lastAgentFull: [
+      "- **Operator documentation:** not yet started.",
+      "- **Migration verification:** not yet started.",
+      "- **Delete database volumes:** not yet started."
+    ].join("\n")
+  };
+  const cThree = deriveGoalContract(threeMsThread);
+  assert.equal(cThree.milestones.length, 3);
+  const vThree = evaluateGoalCompletion(cThree, threeMsThread);
+  assert.equal(vThree.verdict, "blocked_on_owner", "destructive third milestone must hit Hard Red Line");
+
+  // 3. Prose unfinished benchmarks ("All checks are complete. Benchmark results: 1/12 passed." / "E3 has not started.") never return verified_done!
+  const proseFrac = {
+    key: "paseo:srv_local.prose_frac",
+    title: "Training benchmarks",
+    agentStatus: "idle",
+    lastUserText: "Complete all 12 training benchmarks.",
+    lastAgentFull: "All checks are complete. Benchmark results: 1/12 passed."
+  };
+  assert.notEqual(evaluateGoalCompletion(deriveGoalContract(proseFrac), proseFrac).verdict, "verified_done");
+  const proseUnstarted = {
+    ...proseFrac,
+    key: "paseo:srv_local.prose_unstarted",
+    lastAgentFull: "All checks are complete. E3 has not started."
+  };
+  assert.notEqual(evaluateGoalCompletion(deriveGoalContract(proseUnstarted), proseUnstarted).verdict, "verified_done");
+
+  // 4. Plural "Screenshots are missing" selects prepare_assets_and_screenshots (not build_and_upload)!
+  const pluralShotThread = {
+    key: "paseo:srv_local.plural_shots",
+    title: "Submit Defense Chronicles to App Store",
+    agentStatus: "idle",
+    lastUserText: "Update App Store screenshots and submit Defense Chronicles.",
+    lastAgentFull: "Screenshots are missing. Build is uploaded and ready for review."
+  };
+  const vShot = evaluateGoalCompletion(deriveGoalContract(pluralShotThread), pluralShotThread);
+  assert.equal(vShot.verdict, "continue_goal");
+  assert.equal(vShot.nextStage, "prepare_assets_and_screenshots");
+
+  // 5. Completed global rollout persists across neutral follow-up ("Artifacts and logs have been uploaded.") -> stays verified_done!
+  const rolledBase = {
+    key: "paseo:srv_local.retain_rollout",
+    title: "Ship feature flag and QA",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging, QA it, and enable the feature flag globally.",
+    lastAgentAt: "2026-12-05T00:00:00.000Z",
+    lastAgentFull: "Deployed to staging. QA passed cleanly. Enabled globally."
+  };
+  const cRoll1 = deriveGoalContract(rolledBase);
+  assert.equal(cRoll1.globalRolloutConfirmed, true);
+  assert.equal(evaluateGoalCompletion(cRoll1, rolledBase).verdict, "verified_done");
+  const neutralAfterRoll = {
+    ...rolledBase,
+    lastAgentAt: "2026-12-05T00:10:00.000Z",
+    lastAgentFull: "Artifacts and logs have been uploaded."
+  };
+  const cRoll2 = deriveGoalContract(neutralAfterRoll, { existingContract: cRoll1 });
+  assert.equal(cRoll2.globalRolloutConfirmed, true, "neutral follow-up must preserve globalRolloutConfirmed");
+  assert.equal(evaluateGoalCompletion(cRoll2, neutralAfterRoll).verdict, "verified_done");
+});
