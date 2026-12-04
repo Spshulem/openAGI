@@ -403,7 +403,7 @@ test("session lifecycle audit classifies every unarchived session with zero purg
   const allDiscoveredThreads = new Map([
     ["paseo:srv.running", { key: "paseo:srv.running", title: "Active PR", agentStatus: "running", lastActivityAt: "2026-12-04T19:59:00Z", meta: { serverId: "srv" } }],
     ["paseo:srv.needs-me", { key: "paseo:srv.needs-me", title: "OAuth decision", agentStatus: "idle", lastActivityAt: "2026-12-04T18:00:00Z", meta: { serverId: "srv" } }],
-    ["paseo:srv.ready-pr", { key: "paseo:srv.ready-pr", title: "Green PR", agentStatus: "idle", state: "ready-needs-human", pr: { ref: "org/repo#1", state: "OPEN", ci: { state: "SUCCESS" } }, lastActivityAt: "2026-12-04T17:00:00Z", meta: { serverId: "srv" } }],
+    ["paseo:srv.ready-pr", { key: "paseo:srv.ready-pr", title: "Green PR", agentStatus: "idle", state: "ready-needs-human", pr: { ref: "org/repo#1", state: "OPEN", ci: { state: "SUCCESS" }, mergeable: "MERGEABLE", mergeState: "CLEAN", reviewDecision: "APPROVED", unresolvedThreads: 0 }, lastActivityAt: "2026-12-04T17:00:00Z", meta: { serverId: "srv" } }],
     ["paseo:srv.ongoing", { key: "paseo:srv.ongoing", title: "OpenAGI Ongoing Chat", agentStatus: "idle", lastActivityAt: "2026-11-15T10:00:00Z", meta: { serverId: "srv" } }],
     ["paseo:srv.interrupted", { key: "paseo:srv.interrupted", title: "Investigation thread", agentStatus: "aborted", lastActivityAt: "2026-12-02T10:00:00Z", meta: { serverId: "srv", interruptedTool: true } }],
     ["paseo:srv.dead-src", { key: "paseo:srv.dead-src", title: "Old Claude", agentStatus: "error", lastActivityAt: "2026-12-03T19:00:00Z", meta: { serverId: "srv" } }],
@@ -452,6 +452,64 @@ test("session lifecycle audit classifies every unarchived session with zero purg
   });
   assert.equal(dormantWithDraftPr.status, "stalled_needs_nudge");
   assert.match(dormantWithDraftPr.reason, /open draft PR/i);
+
+  // Open green PR with CHANGES_REQUESTED or unknown mergeability must NOT be ready_to_merge.
+  const changesRequestedPr = classifySessionLifecycle(
+    { key: "paseo:srv.cr", title: "PR with changes requested", agentStatus: "idle", lastActivityAt: "2026-12-04T19:00:00Z" },
+    {
+      pr: { ref: "acme/app#99", state: "OPEN", isDraft: false, ci: { state: "SUCCESS" }, mergeable: "MERGEABLE", mergeState: "BLOCKED", reviewDecision: "CHANGES_REQUESTED", unresolvedThreads: 0 },
+      now: nowMs
+    }
+  );
+  assert.equal(changesRequestedPr.status, "stalled_needs_nudge");
+  assert.match(changesRequestedPr.reason, /changes requested/i);
+
+  const cleanGreenPr = classifySessionLifecycle(
+    { key: "paseo:srv.clean", title: "Ready green PR", agentStatus: "idle", lastActivityAt: "2026-12-04T19:00:00Z" },
+    {
+      pr: { ref: "acme/app#100", state: "OPEN", isDraft: false, ci: { state: "SUCCESS" }, mergeable: "MERGEABLE", mergeState: "CLEAN", reviewDecision: "APPROVED", unresolvedThreads: 0 },
+      now: nowMs
+    }
+  );
+  assert.equal(cleanGreenPr.status, "ready_to_merge");
+
+  // Stale close-out verdict invalidated by newer user activity must NOT recommend archive!
+  const closeoutStore = new FleetStore({ dir: fs.mkdtempSync(path.join(os.tmpdir(), "closeout-reval-")), now: () => nowMs });
+  t.after(() => fs.rmSync(closeoutStore.dir, { recursive: true, force: true }));
+  closeoutStore.recordCloseoutRequest("paseo:srv.reused", {
+    checklist: ["Uncommitted changes"],
+    at: Date.parse("2026-12-04T15:00:00Z")
+  });
+  closeoutStore.recordCloseoutVerdict("paseo:srv.reused", {
+    status: "ready_to_archive",
+    repliedAt: "2026-12-04T15:05:00Z",
+    replySnippet: "CLOSEOUT_STATUS: READY_TO_ARCHIVE",
+    at: Date.parse("2026-12-04T15:05:00Z")
+  });
+  const reusedAfterCloseout = new Map([
+    ["paseo:srv.reused", {
+      key: "paseo:srv.reused",
+      title: "Reused session after closeout",
+      agentStatus: "idle",
+      lastUserAt: "2026-12-04T18:00:00Z",
+      lastAgentAt: "2026-12-04T18:10:00Z",
+      lastActivityAt: "2026-12-04T18:10:00Z",
+      meta: { serverId: "srv" }
+    }]
+  ]);
+  const revalAudit = buildSessionLifecycleAudit({
+    store: closeoutStore,
+    allDiscoveredThreads: reusedAfterCloseout,
+    knownThreads: new Map(),
+    lastThreads: new Map(),
+    lastPrReads: new Map(),
+    lastPrs: new Map(),
+    activeWork: { getActiveWork: () => ({ items: [] }) },
+    config: {},
+    now: () => nowMs
+  });
+  assert.equal(revalAudit.counts.ready_to_archive, 0, "new work after closeout must invalidate stored ready_to_archive verdict");
+  assert.equal(revalAudit.counts.stalled_needs_nudge, 1);
 });
 
 test("Auto tick auto-approves already-open safe CodexBash prompts and filters passive wait-only cards", async (t) => {

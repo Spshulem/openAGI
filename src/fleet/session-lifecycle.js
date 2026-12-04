@@ -13,6 +13,9 @@
 
 import { clampText, isSelfThread, redactSecrets } from "./contracts.js";
 import { needsOwnerDecision } from "./cards.js";
+import { prReadiness } from "./classify.js";
+import { evaluateCloseoutForThread } from "./cleanup.js";
+import { resolveCloseoutChecklist } from "./preferences.js";
 
 export const SESSION_LIFECYCLE_STATUSES = Object.freeze([
   "active",
@@ -90,19 +93,27 @@ export function classifySessionLifecycle(
     }
   }
 
-  // 3. Open PR readiness takes priority for non-archived code sessions.
-  const prState = String(pr?.state ?? thread?.pr?.state ?? "").toUpperCase();
-  const prIsDraft = Boolean(pr?.isDraft ?? thread?.pr?.isDraft);
-  const prCi = String(pr?.ci?.state ?? thread?.pr?.ci?.state ?? "").toUpperCase();
-  const prMergeable = String(pr?.mergeable ?? thread?.pr?.mergeable ?? "").toUpperCase();
+  // 3. Open PR readiness takes priority for non-archived code sessions — reuse
+  // canonical `prReadiness()` checks (CI, gates, unresolved review threads,
+  // CHANGES_REQUESTED, mergeability, Codex review, UI QA, draft) so unfinished
+  // PRs are never recommended for merge.
+  const effectivePr = pr ?? thread?.pr ?? null;
+  const prState = String(effectivePr?.state ?? "").toUpperCase();
+  const prIsDraft = Boolean(effectivePr?.isDraft);
   const prBlockers = Array.isArray(thread?.blockers) ? thread.blockers : [];
+  const readiness = effectivePr ? prReadiness(effectivePr) : null;
   if (
-    threadState === "ready-needs-human"
-    || (prState === "OPEN" && !prIsDraft && prCi === "SUCCESS" && prMergeable !== "CONFLICTING" && prBlockers.length === 0)
+    (threadState === "ready-needs-human" && (!readiness || readiness.ready || readiness.onlyHumanLeft))
+    || (
+      prState === "OPEN"
+      && !prIsDraft
+      && prBlockers.length === 0
+      && Boolean(readiness && (readiness.ready || readiness.onlyHumanLeft))
+    )
   ) {
     return {
       status: "ready_to_merge",
-      reason: pr?.ref || thread?.pr?.ref ? `${pr?.ref ?? thread?.pr?.ref} is green and ready for review/merge` : "open PR ready for review/merge",
+      reason: effectivePr?.ref ? `${effectivePr.ref} is green and ready for review/merge` : "open PR ready for review/merge",
       recommendedAction: "review_and_merge"
     };
   }
@@ -167,7 +178,7 @@ export function classifySessionLifecycle(
         : agentStatus === "error"
           ? clampText(thread?.error?.kind ? `stopped on ${thread.error.kind}` : "stopped on error", 120)
           : prState === "OPEN"
-            ? `${prIsDraft ? "open draft PR" : "open PR"} ${pr?.ref ?? thread?.pr?.ref ?? ""} still in progress`.trim()
+            ? `${prIsDraft ? "open draft PR" : "open PR"} ${effectivePr?.ref ?? ""} ${readiness?.blockers?.length ? `(${readiness.blockers.slice(0, 2).join("; ")})` : "still in progress"}`.trim()
             : "active unverified goal idle";
     return {
       status: "stalled_needs_nudge",
@@ -176,8 +187,22 @@ export function classifySessionLifecycle(
     };
   }
 
-  // 7. Verified close-out or finite completed/dormant session -> ready to archive.
-  if (closeout?.status === "ready_to_archive") {
+  // 7. Verified close-out (revalidated for post-closeout activity, queued
+  // owner follow-ups, and checklist drift) or finite completed/dormant session
+  // -> ready to archive.
+  const closeoutAnchorMs = toMs(closeout?.repliedAt) ?? toMs(closeout?.requestedAt);
+  const newestThreadMs = Math.max(
+    toMs(thread?.lastUserAt) ?? 0,
+    toMs(thread?.lastAgentAt) ?? 0,
+    toMs(thread?.lastActivityAt) ?? 0
+  );
+  const closeoutFresh = Boolean(
+    closeout?.status === "ready_to_archive"
+    && !closeout.staleReason
+    && !closeout.mismatch
+    && (closeoutAnchorMs === null || newestThreadMs <= closeoutAnchorMs + 10_000)
+  );
+  if (closeoutFresh) {
     return {
       status: "ready_to_archive",
       reason: "passed close-out verification",
@@ -255,6 +280,15 @@ export function buildSessionLifecycleAudit(
   const openQuestions = supervisor?.store?.openQuestions?.() ?? [];
   const allQuestions = Array.isArray(supervisor?.store?.state?.questions) ? supervisor.store.state.questions : openQuestions;
   const sessionTags = supervisor?.store?.sessionTags?.() ?? {};
+  const requiredChecklist = resolveCloseoutChecklist(supervisor?.store?.preferences?.() ?? {});
+  // Read-only store facade so GET /fleet/api/sessions/lifecycle revalidates
+  // stored close-out verdicts via cleanup.js without mutating store on disk.
+  const readOnlyCloseoutStore = supervisor?.store
+    ? {
+        closeoutStatus: (k) => supervisor.store.closeoutStatus?.(k) ?? null,
+        queuedOwnerMessages: (k) => supervisor.store.queuedOwnerMessages?.(k) ?? []
+      }
+    : null;
   const activeWorkItems = supervisor?.activeWork?.getActiveWork?.({ limit: 200 })?.items ?? [];
   const goalByThread = new Map();
   for (const item of activeWorkItems) {
@@ -286,7 +320,14 @@ export function buildSessionLifecycleAudit(
     const prRef = thread?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
     const pr = (prRef ? prsByRef.get(String(prRef).toLowerCase()) : null) ?? prsByRef.get(key) ?? thread?.pr ?? null;
     const failover = supervisor?.store?.providerFailoverFor?.(key) ?? null;
-    const closeout = supervisor?.store?.closeoutStatus?.(key) ?? null;
+    const allRefs = [...new Set([thread?.pr?.ref, ...(Array.isArray(thread?.prRefs) ? thread.prRefs : [])].filter(Boolean))];
+    const livePrStates = allRefs.map((ref) => {
+      const found = prsByRef.get(String(ref).toLowerCase()) ?? (thread?.pr?.ref === ref ? thread.pr : null);
+      return { ref, state: found?.state ? String(found.state).toUpperCase() : "UNKNOWN" };
+    });
+    const closeout = readOnlyCloseoutStore
+      ? evaluateCloseoutForThread(thread, readOnlyCloseoutStore, { livePrStates, requiredChecklist, nowMs: now })
+      : null;
     const ownerTag = sessionTags[key] ?? null;
     const activeGoal = goalByThread.get(key) ?? null;
 
