@@ -43,6 +43,11 @@ const LOCAL_PERMISSION_SNAG_RE = /\b(?:i\s+(?:do not|don['’]?t)\s+have\s+(?:wr
 
 const CI_OR_BUILD_SNAG_RE = /\b(?:ci|checks?|unit tests?|integration tests?|test suite|xcodebuild|swift build|swift test|npm test|build|compile|typecheck|lint)\b[^.!?\n]{0,50}\b(?:failed|is failing|are failing|is red|timed out|errored|broken)\b/i;
 const CI_FIXED_RE = /\b(?:fixed|resolved|cleared)\s+(?:the\s+)?(?:failing|red|broken)\b|\b(?:now|all)\s+(?:green|passing|passes|succeeded)\b/i;
+const DEPENDENCY_RESOLVED_RE = new RegExp([
+  CI_FIXED_RE.source,
+  String.raw`\b(?:(?:origin\/)?main|master|pipeline|deploy(?:ment)?|pulumi|terraform|infra(?:structure)?|pr\s*#?\d+|branch)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|are\s+now\s+|now\s+|back\s+to\s+)?(?:green|fixed|resolved|passing|healthy|unblocked|merged|applied|cleared)\b`,
+  String.raw`\b(?:is\s+now\s+unblocked|repaired\s+(?:origin\/)?main|blocker\s+(?:is\s+|has\s+been\s+)?(?:resolved|cleared|fixed))\b`
+].join("|"), "i");
 
 const ENV_OR_TOOL_SNAG_RE = new RegExp([
   String.raw`\b(?:couldn['’]?t|could not|unable to|failed to)\s+(?:get past|complete|finish|run|execute|connect|reach|resolve|build|compile|install|push|rebase|start)\b`,
@@ -292,9 +297,19 @@ export function diagnoseAgentBlocker(thread, { pr = null, now = Date.now(), limi
 
   // 2c. External or cross-session dependency blocker (main is red, shared Pulumi,
   // another PR/agent) where Supervisor should first try precedents or an owning
-  // sibling Paseo agent before escalating to the owner.
-  const depLine = statements.find((line) => DEPENDENCY_BLOCKER_RE.test(line));
-  if (depLine) {
+  // sibling Paseo agent before escalating to the owner. Honor subsequent
+  // resolution statements so historical failures repaired in the same report
+  // are never treated as active blockers.
+  let depIdx = -1;
+  for (let i = 0; i < statements.length; i += 1) {
+    if (DEPENDENCY_BLOCKER_RE.test(statements[i])) depIdx = i;
+  }
+  const depLine = depIdx >= 0 ? statements[depIdx] : null;
+  const depResolvedAfter = depIdx >= 0 && (
+    statements.slice(depIdx + 1).some((line) => DEPENDENCY_RESOLVED_RE.test(line))
+    || DEPENDENCY_RESOLVED_RE.test(statements[depIdx].replace(DEPENDENCY_BLOCKER_RE, " "))
+  );
+  if (depLine && !depResolvedAfter) {
     return {
       kind: "dependency-blocker",
       subkind: /\bmain\b.*\b(?:red|broken|failing)\b|\bred\s+main\b/i.test(depLine)

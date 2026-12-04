@@ -305,7 +305,7 @@ export function findUnblockingSiblings({
       if (!sameHostStanding) continue;
     }
 
-    const searchBlob = [
+    const ownershipBlob = [
       cand.title,
       cand.branch,
       cand.prTitle,
@@ -313,8 +313,12 @@ export function findUnblockingSiblings({
       cand.outcome,
       cand.prFiles.join(" "),
       cand.deliverables.join(" "),
-      cand.responsibilities.join(" "),
-      cand.lastAgentText.slice(0, 600)
+      cand.responsibilities.join(" ")
+    ].filter(Boolean).join(" \n ");
+    const candidateIsBlockedConsumer = /\b(?:blocked\s+(?:on|by|because)|waiting\s+(?:on|for)\s+(?:main|pulumi|terraform|infra|upstream|another)|(?:cannot|can['’]?t|couldn['’]?t|unable\s+to)\s+(?:proceed|complete|deploy|ship|merge)\s+(?:because|while|until))\b/i.test(cand.lastAgentText);
+    const searchBlob = [
+      ownershipBlob,
+      candidateIsBlockedConsumer ? "" : cand.lastAgentText.slice(0, 600)
     ].filter(Boolean).join(" \n ");
     const lowerBlob = searchBlob.toLowerCase();
 
@@ -332,6 +336,9 @@ export function findUnblockingSiblings({
     for (const tag of signals.domains) {
       const spec = DOMAIN_SPEC.find((d) => d.tag === tag);
       if (!spec) continue;
+      // For `main_red`, mentioning a broken main branch does not imply ownership;
+      // ownership requires explicit main-green / fix-main evidence below.
+      if (tag === "main_red") continue;
       if (spec.re.test(searchBlob)) {
         domainHits.push(tag);
         score += spec.weight;
@@ -363,6 +370,17 @@ export function findUnblockingSiblings({
     }
 
     if (!strongMatch) continue;
+    // Another blocked consumer without explicit ownership evidence (PR match,
+    // standing infra/ops title, main-green repair title, or domain ownership
+    // metadata) must never be selected as a delegation target.
+    const hasOwnershipEvidence = prHits.length > 0
+      || isStanding
+      || MAIN_GREEN_OWNER_RE.test(ownershipBlob)
+      || domainHits.some((tag) => {
+        const spec = DOMAIN_SPEC.find((d) => d.tag === tag);
+        return Boolean(spec?.re.test(ownershipBlob));
+      });
+    if (candidateIsBlockedConsumer && !hasOwnershipEvidence) continue;
 
     if (blockedRepo && candRepo === blockedRepo) {
       score += 20;

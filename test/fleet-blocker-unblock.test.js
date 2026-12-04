@@ -943,3 +943,224 @@ test("PR #458 Round 2 regressions: local patch snag, cross-repo PR owner, siblin
   const sibDeliveries2 = delivered.filter((d) => d.thread.key === paseoMainOwner.key && d.playbook === "blocker-delegate");
   assert.equal(sibDeliveries2.length, 1, "cooldown must prevent re-delegating to the selected routable sibling within 60m");
 });
+
+test("PR #458 Round 3 regressions: resolved dependency, blocked-consumer non-delegation, shared-sibling reuse, send-cap watch retention, and new blocker episodes", async (t) => {
+  const MIN = 60_000;
+  let clock = Date.parse("2026-12-04T22:00:00.000Z");
+
+  // 1. Subsequent resolution statement prevents flagging historical failure as active dependency blocker.
+  const resolvedDiag = diagnoseAgentBlocker({
+    key: "paseo:srv_1.repaired_main",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Initially origin/main is red. I fixed the failing workflow; main is now green."
+  }, { now: clock });
+  assert.equal(resolvedDiag, null, "resolved dependency report must not be diagnosed as active blocker");
+
+  // 2. Two ordinary feature sessions both reporting "Blocked because origin/main is red." must NOT delegate to each other.
+  const featA = {
+    key: "paseo:srv_1.feat_a",
+    kind: "paseo",
+    title: "Implement billing page",
+    repo: "acme/app",
+    agentStatus: "idle",
+    lastAgentText: "Blocked because origin/main is red.",
+    meta: { serverId: "srv_1" }
+  };
+  const featB = {
+    key: "paseo:srv_1.feat_b",
+    kind: "paseo",
+    title: "Implement account settings",
+    repo: "acme/app",
+    agentStatus: "idle",
+    lastAgentText: "Blocked because origin/main is red.",
+    meta: { serverId: "srv_1" }
+  };
+  const peerBlockedMatch = findUnblockingSiblings({
+    blockerText: featA.lastAgentText,
+    blockedThread: featA,
+    threadsByKey: new Map([[featA.key, featA], [featB.key, featB]])
+  });
+  assert.equal(peerBlockedMatch.siblings.length, 0, "another blocked feature consumer must not be matched as a main-green owner");
+
+  // 3. Multiple blockers selecting the same idle sibling in one scan reuse the coordination (only 1 sibling send),
+  //    AND when continuation delivery hits maxSendsPerTick, the watch is retained and delivered on the next tick!
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-blocker-r3-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const delivered = [];
+  const pushed = [];
+
+  let blocked1 = {
+    key: "paseo:srv_bb3.feat_1",
+    kind: "paseo",
+    id: "feat_1",
+    title: "Feature 1",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Ship feature 1",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because origin/main is red.",
+    lastAgentFull: "Cannot proceed because origin/main is red.",
+    meta: { serverId: "srv_bb3" }
+  };
+  let blocked2 = {
+    ...blocked1,
+    key: "paseo:srv_bb3.feat_2",
+    id: "feat_2",
+    title: "Feature 2"
+  };
+  let mainOwner = {
+    key: "paseo:srv_bb3.main_fixer",
+    kind: "paseo",
+    id: "main_fixer",
+    title: "Fix red main-health CI",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 240 * MIN).toISOString(),
+    lastUserText: "Keep main green",
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
+    lastAgentText: "Monitoring main.",
+    meta: { serverId: "srv_bb3" }
+  };
+
+  const supervisor = new FleetSupervisor({
+    dataDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      limits: { maxSendsPerTick: 1 },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [blocked1, blocked2, mainOwner],
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          pushed.push(q);
+          return { outreachId: `o_${pushed.length}`, pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => supervisor.stop());
+  supervisor.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  // Tick 1: BOTH blocked1 & blocked2 need mainOwner -> ONLY 1 delegation sent to mainOwner (second reuses the watch)!
+  await supervisor.tick({ reason: "test" });
+  assert.equal(delivered.filter((d) => d.thread.key === mainOwner.key && d.playbook === "blocker-delegate").length, 1);
+  assert.equal(supervisor.blockerCoordinations.size, 2, "both blocked sessions share active watch on mainOwner");
+
+  // Tick 2: mainOwner replies ("main is now green"), maxSendsPerTick === 1 -> blocked1 resumes on Tick 2, blocked2 RETAINS its watch!
+  clock += 5 * MIN;
+  mainOwner = {
+    ...mainOwner,
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Fixed workflow; main is now green."
+  };
+  await supervisor.tick({ reason: "test" });
+  const resumesAfterTick2 = delivered.filter((d) => d.playbook === "unblock-dependency");
+  assert.equal(resumesAfterTick2.length, 1, "first blocked session resumes within maxSendsPerTick=1");
+  assert.equal(supervisor.blockerCoordinations.size, 1, "second blocked session retains watch instead of dropping under send cap");
+  assert.equal(pushed.length, 0, "must not prematurely page owner when continuation was only deferred by send cap");
+
+  // Tick 3: blocked2 now resumes cleanly once send budget resets!
+  clock += 5 * MIN;
+  await supervisor.tick({ reason: "test" });
+  const resumesAfterTick3 = delivered.filter((d) => d.playbook === "unblock-dependency");
+  assert.equal(resumesAfterTick3.length, 2, "deferred blocked session must resume cleanly on next tick");
+  assert.equal(supervisor.blockerCoordinations.size, 0);
+
+  // 4. New blocker episode after owner answered earlier alert must NOT be suppressed by old dedupeKey.
+  const epDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-blocker-ep-"));
+  t.after(() => fs.rmSync(epDir, { recursive: true, force: true }));
+  let soloBlocked = {
+    ...blocked1,
+    key: "paseo:srv_bb3.solo_ep",
+    id: "solo_ep",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString()
+  };
+  const epPushed = [];
+  const epSup = new FleetSupervisor({
+    dataDir: epDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [soloBlocked],
+      executor: {
+        async deliver() { return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          epPushed.push(q);
+          return { outreachId: `o_ep_${epPushed.length}`, pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => epSup.stop());
+  epSup.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  await epSup.tick({ reason: "test" });
+  const firstAlert = epSup.store.openQuestions().find((q) => q.threadKey === soloBlocked.key);
+  assert.ok(firstAlert);
+  epSup.store.answerQuestion(firstAlert.id, "retry");
+
+  // 2 hours later: new agent message reports red main again -> MUST open a fresh card & notify!
+  clock += 120 * MIN;
+  soloBlocked = {
+    ...soloBlocked,
+    lastAgentAt: new Date(clock - 2 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 2 * MIN).toISOString()
+  };
+  await epSup.tick({ reason: "test" });
+  const secondAlert = epSup.store.openQuestions().find((q) => q.threadKey === soloBlocked.key);
+  assert.ok(secondAlert, "new blocker episode after prior answered alert must open a fresh Needs You card");
+  assert.notEqual(secondAlert.dedupeKey, firstAlert.dedupeKey);
+});
