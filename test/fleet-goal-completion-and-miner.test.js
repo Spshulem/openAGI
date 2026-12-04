@@ -1,0 +1,390 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  GoalContractStore,
+  deriveGoalContract,
+  evaluateGoalCompletion,
+  extractMilestonesFromText
+} from "../src/fleet/goal-contract.js";
+import {
+  HistoryPrecedentMiner,
+  extractConversationTurns,
+  mineTurnPairsForHabits
+} from "../src/fleet/history-precedent-miner.js";
+import { OwnerPrecedentStore } from "../src/fleet/precedent-memory.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { createFleetRoute } from "../src/fleet/routes.js";
+
+function tmpDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeSupervisor(t, dataDir, { threads = [], delivered = [], pushed = [], homeDir = null, clock = Date.parse("2026-12-04T21:00:00.000Z") } = {}) {
+  const sup = new FleetSupervisor({
+    dataDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      paths: homeDir ? { home: homeDir } : undefined,
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      skipHistoryMine: true,
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => threads,
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          pushed.push(q);
+          return { outreachId: `o_${pushed.length}`, pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  sup.store.saveDiagnosis({
+    dailyDay: new Date(clock).toISOString().slice(0, 10),
+    hourlyAt: new Date(clock).toISOString()
+  });
+  t.after(() => sup.stop());
+  return sup;
+}
+
+test("GoalContract tracks training/benchmark milestones: continues open E0/E3 milestones and alerts owner on 1-step consequence unlock", (t) => {
+  const dir = tmpDir("openagi-goal-train-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new GoalContractStore({ dir });
+
+  // Case A: Training session finishes a sub-step ("Finished the refresh") while E0 & Controller are still open (no owner blocker).
+  const threadOpen = {
+    key: "paseo:srv_local.661fed6f",
+    title: "OpenAGI — train custom small model (Nikhil)",
+    lastUserText: "Train the custom small model across Reflex, E0, E3, and Controller benchmarks until done.",
+    lastAgentText: "Finished the refresh. Reflex is loaded and serving. E0 remains no-go; E3 has not started.",
+    lastAgentFull: [
+      "Finished the refresh.",
+      "- **Reflex:** loaded and serving (passed holdout checks).",
+      "- **Executive adapter:** E0 remains no-go; E3 has not started.",
+      "- **Controller:** offline verified; no real training, replay, or live trial has begun."
+    ].join("\n"),
+    agentStatus: "idle"
+  };
+
+  const contractA = store.syncThread(threadOpen);
+  assert.equal(contractA.workflowKind, "training_benchmark");
+  assert.equal(contractA.milestones.find((m) => m.label === "Reflex")?.status, "done");
+  assert.equal(contractA.milestones.find((m) => m.label === "Executive adapter")?.status, "open");
+  assert.equal(contractA.milestones.find((m) => m.label === "Controller")?.status, "open");
+
+  const verdictA = evaluateGoalCompletion(contractA, threadOpen);
+  assert.equal(verdictA.verdict, "continue_goal");
+  assert.equal(verdictA.nextStage, "train_and_eval");
+  assert.match(verdictA.continuationMessage, /Executive adapter/);
+  assert.match(verdictA.continuationMessage, /Controller/);
+
+  // Case B: Exact real-world 661fed6f blocker ("blocked only by missing consequence data. One normal review of a pending draft...").
+  const threadOwnerUnlock = {
+    ...threadOpen,
+    key: "paseo:srv_local.661fed6f_owner_unlock",
+    lastAgentFull: [
+      "Finished the refresh.",
+      "- **Reflex:** loaded and serving (passed holdout checks).",
+      "- **Executive adapter:** E0 remains no-go; E3 has not started — blocked only by missing consequence data. One normal review of a pending draft will verify the receipt path."
+    ].join("\n")
+  };
+  const contractB = store.syncThread(threadOwnerUnlock);
+  const verdictB = evaluateGoalCompletion(contractB, threadOwnerUnlock);
+  assert.equal(verdictB.verdict, "blocked_on_owner");
+  assert.equal(verdictB.ownerBlocker, true);
+  assert.match(verdictB.blockedReason, /missing consequence data/i);
+
+  // Case C: Continuation cap escalates cleanly instead of looping forever.
+  store.recordContinuation(threadOpen.key, { nextStage: "train_and_eval" });
+  store.recordContinuation(threadOpen.key, { nextStage: "train_and_eval" });
+  const cappedVerdict = evaluateGoalCompletion(store.get(threadOpen.key), threadOpen);
+  assert.equal(cappedVerdict.verdict, "blocked_on_owner");
+  assert.match(cappedVerdict.blockedReason, /Paused after 2 goal continuations/);
+});
+
+test("GoalContract drives ship_and_qa end-to-end: fix -> CI -> owner merge -> deploy -> QA -> fix QA bugs -> QA clean -> global feature flag gate -> done", (t) => {
+  const dir = tmpDir("openagi-goal-ship-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new GoalContractStore({ dir });
+
+  const baseThread = {
+    key: "paseo:srv_local.bob_ship_1",
+    title: "BoB Smart Search Launch",
+    lastUserText: "Fix the search ranking bug, merge it and ship it, deploy to staging, QA it, fix any bugs, and let me know when ready to turn on the feature flag globally.",
+    agentStatus: "idle"
+  };
+
+  // Stage 1: Agent reports local fix without CI/PR verification -> continue_goal (implement_and_verify).
+  const t1 = { ...baseThread, lastAgentFull: "I fixed the bug in search-ranker.ts." };
+  const c1 = store.syncThread(t1);
+  assert.equal(c1.workflowKind, "ship_and_qa");
+  assert.equal(c1.featureFlagRollout, true);
+  assert.equal(c1.deployAuthorized, true);
+  const v1 = evaluateGoalCompletion(c1, t1);
+  assert.equal(v1.verdict, "continue_goal");
+  assert.equal(v1.nextStage, "implement_and_verify");
+
+  // Stage 2: PR open & green -> Hard Red Line owner merge gate (NEVER auto-merged!).
+  const prOpenGreen = { ref: "buildbetter-app/buildbetter#11200", state: "OPEN", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const t2 = { ...baseThread, lastAgentFull: "PR #11200 opened and CI is green." };
+  const c2 = store.syncThread(t2, { pr: prOpenGreen });
+  const v2 = evaluateGoalCompletion(c2, t2, { pr: prOpenGreen });
+  assert.equal(v2.verdict, "awaiting_owner_gate");
+  assert.equal(v2.ownerGate, "pr_merge");
+
+  // Stage 3: PR merged, authorized deploy not done yet -> continue_goal (deploy).
+  const prMerged = { ref: "buildbetter-app/buildbetter#11200", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const t3 = { ...baseThread, lastAgentFull: "PR #11200 is merged into main." };
+  const c3 = store.syncThread(t3, { pr: prMerged });
+  const v3 = evaluateGoalCompletion(c3, t3, { pr: prMerged });
+  assert.equal(v3.verdict, "continue_goal");
+  assert.equal(v3.nextStage, "deploy");
+
+  // Stage 4: Deployed to staging, QA not run yet -> continue_goal (qa).
+  const t4 = { ...baseThread, lastAgentFull: "Deployed to staging cleanly (v1.324.0)." };
+  const c4 = store.syncThread(t4, { pr: prMerged });
+  const v4 = evaluateGoalCompletion(c4, t4, { pr: prMerged });
+  assert.equal(v4.verdict, "continue_goal");
+  assert.equal(v4.nextStage, "qa");
+
+  // Stage 5: QA found bugs -> continue_goal (fix_qa_bugs).
+  const t5 = { ...baseThread, lastAgentFull: "QA found 2 regressions on staging pagination." };
+  const c5 = store.syncThread(t5, { pr: prMerged });
+  const v5 = evaluateGoalCompletion(c5, t5, { pr: prMerged });
+  assert.equal(v5.verdict, "continue_goal");
+  assert.equal(v5.nextStage, "fix_qa_bugs");
+
+  // Stage 6: QA passed cleanly -> Hard Red Line owner gate for global feature flag rollout!
+  const t6 = { ...baseThread, lastAgentFull: "Fixed pagination bugs, redeployed, and QA passed cleanly with 0 bugs remaining." };
+  const c6 = store.syncThread(t6, { pr: prMerged });
+  const v6 = evaluateGoalCompletion(c6, t6, { pr: prMerged });
+  assert.equal(v6.verdict, "awaiting_owner_gate");
+  assert.equal(v6.ownerGate, "global_flag_rollout");
+  assert.equal(v6.ownerBlocker, true);
+
+  // Stage 7: Owner approved & agent turned flag on globally -> verified_done!
+  const t7 = { ...baseThread, lastAgentFull: "Enabled the feature flag globally for everyone; QA passed and rollout is verified." };
+  const c7 = store.syncThread(t7, { pr: prMerged });
+  const v7 = evaluateGoalCompletion(c7, t7, { pr: prMerged });
+  assert.equal(v7.verdict, "verified_done");
+
+  // Hard Red Line guard: if owner did NOT authorize deploy, merged PR pauses at deploy_approval gate!
+  const tNoDeploy = {
+    key: "paseo:srv_local.no_deploy_auth",
+    title: "Careful Staging Fix",
+    lastUserText: "Fix the bug and QA it; do not deploy without my sign-off.",
+    lastAgentFull: "PR #11201 is merged into main.",
+    agentStatus: "idle"
+  };
+  const cNoDeploy = store.syncThread(tNoDeploy, { pr: prMerged });
+  assert.equal(cNoDeploy.deployAuthorized, false);
+  const vNoDeploy = evaluateGoalCompletion(cNoDeploy, tNoDeploy, { pr: prMerged });
+  assert.equal(vNoDeploy.verdict, "awaiting_owner_gate");
+  assert.equal(vNoDeploy.ownerGate, "deploy_approval");
+
+  // Deliberate owner stop suppresses auto-continuation.
+  const stoppedVerdict = evaluateGoalCompletion(c4, { ...t4, meta: { deliberateStop: true } }, { pr: prMerged });
+  assert.equal(stoppedVerdict.verdict, "waiting");
+});
+
+test("HistoryPrecedentMiner incrementally scrapes Codex & Claude JSONL with mtime caching, redacts secrets, enforces Hard Red Line, and respects owner vetoes", (t) => {
+  const home = tmpDir("openagi-miner-home-");
+  const fleetDir = tmpDir("openagi-miner-fleet-");
+  t.after(() => {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(fleetDir, { recursive: true, force: true });
+  });
+
+  const codexDir = path.join(home, ".codex", "sessions", "2026", "12", "04");
+  const claudeDir = path.join(home, ".claude", "projects", "-home-dev-openAGI");
+  fs.mkdirSync(codexDir, { recursive: true });
+  fs.mkdirSync(claudeDir, { recursive: true });
+
+  // Session 1 (Codex): stopped after sub-step + owner says "finish the goal" + synthetic auto-resume ignored.
+  fs.writeFileSync(path.join(codexDir, "rollout-11111111-1111-1111-1111-111111111111.jsonl"), [
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Finished the refresh; E0 remains no-go and E3 has not started." } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Keep going and finish the goal end to end." } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "QA found 2 bugs on staging." } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Fix all the bugs and retest staging." } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Still waiting on checks." } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "The previous turn stopped because of a temporary provider capacity or usage limit. Resume the unfinished work." } })
+  ].join("\n") + "\n");
+
+  // Session 2 (Claude): sub-step + QA bugfix + Red-Line admin merge + secret in text redacted.
+  fs.writeFileSync(path.join(claudeDir, "22222222-2222-2222-2222-222222222222.jsonl"), [
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Verification isn't finished yet." }] } }),
+    JSON.stringify({ type: "user", message: { content: "Resume working and finish it (token sk-ant-api03-SECRETVALUE123456789012345)." } }),
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "QA failed on staging with broken checkout." }] } }),
+    JSON.stringify({ type: "user", message: { content: "Fix them and re-qa until green." } }),
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "The merge still waits on Nikhil's review, with no admin merge." }] } }),
+    JSON.stringify({ type: "user", message: { content: "you can admin merge and deploy if ready" } })
+  ].join("\n") + "\n");
+
+  // Session 3 (Claude): second session hitting admin-merge red line.
+  fs.writeFileSync(path.join(claudeDir, "33333333-3333-3333-3333-333333333333.jsonl"), [
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Blocked on approving review; no admin merge." }] } }),
+    JSON.stringify({ type: "user", message: { content: "Yeah. Let's get these merged and deployed." } })
+  ].join("\n") + "\n");
+
+  const precedentStore = new OwnerPrecedentStore({ dir: fleetDir });
+  // Simulate an owner veto on qa_bugfix_loop to prove miner NEVER overwrites vetoed rules!
+  precedentStore.state.precedents.push({
+    id: "mined_after_qa_fix_bugs_and_retest",
+    category: "qa_bugfix_loop",
+    repo: "*",
+    project: "*",
+    patternSummary: "Vetoed test rule",
+    ownerRule: "Vetoed by owner",
+    action: "advisory",
+    directive: null,
+    approvalCount: 0,
+    vetoCount: 1,
+    builtIn: false
+  });
+  precedentStore._save();
+
+  const miner = new HistoryPrecedentMiner({ dir: fleetDir });
+  const r1 = miner.mine({ homeDir: home, minSessions: 2, precedentStore });
+  assert.equal(r1.scannedFiles, 3);
+  assert.equal(r1.parsedFiles, 3);
+  assert.equal(r1.skippedCached, 0);
+
+  const finishHabit = r1.habits.find((h) => h.id === "mined_finish_full_goal");
+  assert.ok(finishHabit, "must mine recurring finish-full-goal habit across 2 sessions");
+  assert.equal(finishHabit.advisoryOnly, false);
+  assert.equal(finishHabit.sessionCount, 2);
+  assert.ok(!JSON.stringify(finishHabit).includes("SECRETVALUE123456789012345"), "secrets must be redacted from mined examples");
+
+  const mergeHabit = r1.habits.find((h) => h.id === "mined_owner_is_reviewer_and_admin_merge");
+  assert.ok(mergeHabit, "must mine recurring reviewer/merge habit across 2 sessions");
+  assert.equal(mergeHabit.advisoryOnly, true, "Hard Red-Line merge/deploy habit MUST stay advisoryOnly");
+  assert.equal(mergeHabit.directive, null);
+
+  // Vetoed rule must NOT have been overwritten in precedentStore.
+  const vetoedRec = precedentStore.state.precedents.find((p) => p.id === "mined_after_qa_fix_bugs_and_retest");
+  assert.equal(vetoedRec.vetoCount, 1);
+  assert.equal(vetoedRec.ownerRule, "Vetoed by owner");
+
+  // Second run skips 100% of unchanged files via mtime/size cache!
+  const r2 = miner.mine({ homeDir: home, minSessions: 2, precedentStore });
+  assert.equal(r2.parsedFiles, 0);
+  assert.equal(r2.skippedCached, 3);
+});
+
+test("FleetSupervisor end-to-end tick enforces Goal Contracts, sends continuation, raises global feature-flag owner gate, and exposes /goals + /precedents/mine routes", async (t) => {
+  const dataDir = tmpDir("openagi-goal-sup-");
+  const homeDir = tmpDir("openagi-goal-home-");
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  });
+
+  const MIN = 60_000;
+  const clock = Date.parse("2026-12-04T21:00:00.000Z");
+  const delivered = [];
+  const pushed = [];
+  const threads = [
+    {
+      key: "paseo:srv_local.train_unfinished_1",
+      kind: "paseo",
+      id: "train_unfinished_1",
+      title: "OpenAGI — train custom small model",
+      cwd: "/home/dev/openAGI",
+      prLookedUp: true,
+      prRefs: [],
+      agentStatus: "idle",
+      lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+      lastUserText: "Train custom small model across Reflex, E0, and Controller benchmarks until done.",
+      lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+      lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+      lastAgentText: "Finished the refresh. Reflex is loaded and serving. E0 remains no-go; E3 has not started.",
+      lastAgentFull: [
+        "Finished the refresh.",
+        "- **Reflex:** loaded and serving (passed holdout checks).",
+        "- **Executive adapter:** E0 remains no-go; E3 has not started."
+      ].join("\n"),
+      meta: { serverId: "srv_local", requiresAttention: true, attentionReason: "finished" }
+    },
+    {
+      key: "paseo:srv_local.bob_qa_clean_1",
+      kind: "paseo",
+      id: "bob_qa_clean_1",
+      title: "BoB Feature Flag Rollout",
+      cwd: "/home/dev/buildbetter",
+      prLookedUp: true,
+      prRefs: [],
+      agentStatus: "idle",
+      lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+      lastUserText: "Fix search, merge it and ship it, deploy, QA it, and let me know when ready to turn on the feature flag globally.",
+      lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+      lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+      lastAgentText: "Deployed to staging and QA passed cleanly with 0 bugs remaining.",
+      lastAgentFull: "Deployed to staging and QA passed cleanly with 0 bugs remaining.",
+      meta: { serverId: "srv_local", requiresAttention: true, attentionReason: "finished" }
+    }
+  ];
+
+  const sup = makeSupervisor(t, dataDir, { threads, delivered, pushed, homeDir, clock });
+  await sup.tick({ reason: "test" });
+
+  // 1. Unfinished training session MUST receive an automatic goal continuation (NOT silently stop with "Got it")!
+  const trainSend = delivered.find((d) => d.thread?.key === "paseo:srv_local.train_unfinished_1");
+  assert.ok(trainSend, "unfinished training session should receive automatic goal-contract continuation");
+  assert.match(trainSend.message, /Goal completion check/);
+  assert.match(trainSend.message, /Executive adapter/);
+  assert.equal(sup.goalContracts.get("paseo:srv_local.train_unfinished_1")?.continuationCount, 1);
+
+  // 2. QA-passed feature-flag session MUST NOT auto-enable globally — MUST raise an immediate Needs You decision card!
+  assert.equal(delivered.some((d) => d.thread?.key === "paseo:srv_local.bob_qa_clean_1"), false, "global feature-flag rollout must NEVER auto-execute");
+  const openQs = sup.store.openQuestions();
+  const flagQ = openQs.find((q) => q.threadKey === "paseo:srv_local.bob_qa_clean_1");
+  assert.ok(flagQ, "QA-clean feature-flag rollout must open a Needs You decision card");
+  assert.equal(flagQ.meta?.ownerBlocker, "true");
+  assert.equal(flagQ.meta?.ownerGate, "global_flag_rollout");
+  assert.ok(flagQ.options.includes("Enable globally"));
+
+  // Passive "Got it" completion cards must have been suppressed for both sessions.
+  assert.equal(openQs.some((q) => q.kind === "completed" && q.threadKey === "paseo:srv_local.train_unfinished_1"), false);
+  assert.equal(openQs.some((q) => q.kind === "completed" && q.threadKey === "paseo:srv_local.bob_qa_clean_1"), false);
+
+  // 3. HTTP routes expose GET /fleet/api/goals, GET /fleet/api/precedents/habits, and POST /fleet/api/precedents/mine cleanly!
+  const route = createFleetRoute({ supervisor: sup, dataDir });
+  const goalsRes = await route("GET", "/fleet/api/goals", new URL("http://localhost/fleet/api/goals"), async () => ({}));
+  assert.equal(goalsRes.status, 200);
+  assert.equal(goalsRes.body.contracts.length, 2);
+  assert.equal(goalsRes.body.summary.awaitingOwner, 1);
+
+  const mineRes = await route("POST", "/fleet/api/precedents/mine", new URL("http://localhost/fleet/api/precedents/mine"), async () => ({ maxFiles: 50, minSessions: 2 }));
+  assert.equal(mineRes.status, 200);
+  assert.equal(mineRes.body.result.scannedFiles, 0);
+
+  const habitsRes = await route("GET", "/fleet/api/precedents/habits", new URL("http://localhost/fleet/api/precedents/habits"), async () => ({}));
+  assert.equal(habitsRes.status, 200);
+  assert.ok(Array.isArray(habitsRes.body.habits));
+});

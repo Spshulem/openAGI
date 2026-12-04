@@ -1,0 +1,572 @@
+// Per-session Goal Contract store and deterministic Goal-Completion Verification
+// Loop for the OpenAGI Fleet Supervisor.
+//
+// Ensures every active session has a persisted, queryable goal + workflow pipeline
+// + milestone checklist so an agent that finishes a sub-step or clears one blocker
+// does NOT stop silently before accomplishing the actual in-scope goal.
+// Always respects Hard Red Lines (PR merges, production deploys unless explicitly
+// authorized, global feature-flag rollouts, external messages, spend, deletes, SSO).
+
+import path from "node:path";
+import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
+import { SUPERVISOR_PREFIX, clampText, redactSecrets, shortHash } from "./contracts.js";
+import { checkHardRedLine } from "./precedent-memory.js";
+
+const CONTRACTS_FILE = "goal-contracts.json";
+const MAX_CONTRACTS = 300;
+export const DEFAULT_MAX_GOAL_CONTINUATIONS = 2;
+
+const TRAINING_RE = /\b(?:train(?:ing)?|fine[- ]?tun\w*|custom\s+(?:small\s+)?model|benchmark\w*|eval(?:uation)?|holdout|adapter|thesis\s+(?:goal|milestone)|self[- ]?directed\s+controller|\bE[0-4]\b)\b/i;
+const SHIP_AND_QA_RE = /\b(?:deploy(?:\s+it|\s+to\s+(?:staging|prod(?:uction)?))?|qa\b|test\s+(?:it\s+)?(?:on\s+)?(?:staging|prod|live)|end[- ]to[- ]end|broad\s+production\s+launch|merge\s+(?:it\s+)?and\s+ship|ship\s+it|rollout|feature\s+flag|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?globally)\b/i;
+const FEATURE_FLAG_RE = /\b(?:feature\s+flag|flag\s+(?:rollout|enablement|change)|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?(?:globally|for\s+everyone)|broad\s+(?:production\s+)?(?:launch|enablement|rollout))\b/i;
+const RESEARCH_RE = /\b(?:research|comparison\s+guide|audit\s+report|roadmap\s+report|patentability|draft\s+doc|spec\s+review|investigat(?:e|ion))\b/i;
+const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|add\s+(?:support|feature|test)|bug\b|branch\b|merge\b)\b/i;
+
+const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it|to\s+staging|to\s+prod|and\s+qa|and\s+verify)|ship\s+and\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
+const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|do\s+not\s+(?:merge|deploy)|without\s+(?:merging|deploying))\b/i;
+
+const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|lookup|probe|unblock|rebase|sync)|check\s+succeeded|i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|unblocked\s+(?:it|the\s+check))\b/i;
+const DEPLOYED_EVIDENCE_RE = /\b(?:deployed\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod))\b/i;
+const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|verified\s+(?:end[- ]to[- ]end|on\s+staging|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
+const QA_BUGS_FOUND_RE = /\b(?:qa\s+(?:found|caught|failed|hit)|bugs?\s+(?:found|remaining|during\s+qa)|failed\s+(?:on\s+staging|during\s+qa|live\s+qa)|still\s+broken\s+on\s+staging|regression\s+found\s+in\s+qa)\b/i;
+const GLOBAL_ROLLOUT_DONE_RE = /\b(?:enabled|turned\s+on|rolled\s+out)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)\b/i;
+const PR_MERGED_TEXT_RE = /\b(?:squash[- ]?merged|merged\s+(?:into\s+main|cleanly|pr\s*#?\d+)|pr\s*#?\d+\s+(?:is\s+)?merged)\b/i;
+const CI_VERIFIED_RE = /\b(?:ci\s+(?:is\s+)?green|all\s+(?:\d+\s+)?(?:tests?|checks?|suites?)\s+pass(?:ed|ing)?|pr\s*#?\d+\s+(?:opened|updated|ready))\b/i;
+const CONFUSED_OR_FRUSTRATED_RE = /\b(?:i['’]?m\s+(?:confused|unsure|stuck|not\s+sure\s+which)|unclear\s+which\s+(?:direction|approach|option)|contradictory\s+requirements?|need\s+(?:your|owner)\s+(?:clarification|guidance|direction)\s+before\s+continuing)\b/i;
+const OWNER_UNLOCK_BLOCK_RE = new RegExp([
+  String.raw`\bblocked\s+(?:only\s+)?by\s+missing\s+consequence\s+data\b`,
+  String.raw`\bone\s+(?:normal|ordinary)\s+review\s+of\s+a\s+pending\s+draft\b`,
+  String.raw`\b(?:tailscale\s+(?:ssh\s+)?check|approve\s+the\s+new\s+.*check|to\s+authenticate,\s*visit:\s*https?:\/\/)\b`,
+  String.raw`\b(?:an?\s+)?(?:authorized\s+)?(?:infrastructure\s+|infra\s+)?(?:ci\s*\/\s*operator|operator(?:\s+or\s+ci\s+role)?|ci\s+role)\s+must\s+(?:apply|run|approve|grant|unlock|deploy)\b`,
+  String.raw`\b[a-z0-9_.-]+\s+lacks\s+[` + "`'\"?" + String.raw`]?(?:[a-z0-9-]+:[A-Z][A-Za-z0-9]+|iam|eks|ec2)\b`,
+  String.raw`\b(?:2fa|two[- ]factor|captcha|verify\s+you\s+are\s+human|owner\s+action\s+(?:needed|required))\b`
+].join("|"), "i");
+
+const FULL_GOAL_DONE_RE = /\b(?:all\s+(?:in[- ]scope\s+)?(?:goals?|milestones?|benchmarks?|stages?|checks?|requirements?)\s+(?:are|have\s+been)\s+(?:met|complete|completed|verified|done|passed)|definition\s+of\s+done\s+(?:is|has\s+been)\s+(?:met|satisfied|completed)|100%\s+(?:complete|done|verified)|nothing\s+(?:else|more|left)\s+(?:is\s+)?(?:needed|remaining|to\s+do))\b/i;
+
+const OPEN_MILESTONE_SIGNAL_RE = /\b(?:remains?\s+(?:stopped|open|no[- ]?go|pending|blocked|unfinished|incomplete)|has\s+not\s+started|not\s+(?:yet\s+)?(?:started|begun|complete|completed|verified|done|trained|deployed|qa'?d)|no\s+real\s+training|0\/\d+|still\s+(?:open|pending|failing|unfinished|failing\s+gates)|failed\s+.*gates?)\b/i;
+const DONE_MILESTONE_SIGNAL_RE = /\b(?:loaded\s+and\s+serving|passed\s+(?:holdout\s+)?checks?|merged\s+and\s+installed|verified\s+with\s+\d+|completed\s+successfully|all\s+\d+\s+tests?\s+pass(?:ed)?|done\b|green\b)\b/i;
+
+function cleanLine(raw, max = 220) {
+  return clampText(redactSecrets(String(raw ?? "").replace(/\s+/g, " ").trim()), max);
+}
+
+function stripMarkdown(raw) {
+  return String(raw ?? "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/\*\*|__|`/g, "")
+    .trim();
+}
+
+function isTrivialFollowup(text) {
+  const s = String(text ?? "").trim();
+  if (!s || s.startsWith(SUPERVISOR_PREFIX)) return true;
+  if (s.length < 18 && /^(?:finish|continue|keep going|go|yes|ok|okay|do it|proceed|retry|fix it|lgtm|approved?)[.!?]*$/i.test(s)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts concrete milestone bullets from structured status reports such as:
+ *   - **Reflex:** loaded and serving...
+ *   - **Executive adapter:** E0 remains no-go; E3 has not started.
+ *   - **Controller:** offline verified; no real training, replay, or live trial has begun.
+ */
+export function extractMilestonesFromText(text) {
+  const raw = String(text ?? "");
+  if (!raw.trim()) return [];
+  const lines = raw.split(/\r?\n/);
+  const out = [];
+  const seen = new Set();
+  for (const line of lines) {
+    const m = /^\s*[-*•]\s+\*\*([^*\n]{2,64}?):?\*\*:?\s*(.+)$/.exec(line)
+      ?? /^\s*[-*•]\s+([A-Z][A-Za-z0-9 /_-]{2,42}):\s+(.+)$/.exec(line);
+    if (!m) continue;
+    const label = cleanLine(m[1].replace(/:$/, ""), 64);
+    const detail = cleanLine(stripMarkdown(m[2]), 180);
+    if (!label || !detail) continue;
+    if (/^(?:release|target\s+sha|pr|branch|head|mcp\s+health|url|link|evidence|note)$/i.test(label)) continue;
+    const key = label.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    let status = "open";
+    if (OWNER_UNLOCK_BLOCK_RE.test(detail)) status = "blocked_on_owner";
+    else if (OPEN_MILESTONE_SIGNAL_RE.test(detail)) status = "open";
+    else if (DONE_MILESTONE_SIGNAL_RE.test(detail)) status = "done";
+
+    out.push({
+      id: `ms_${shortHash(key)}`,
+      label,
+      detail,
+      status
+    });
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+function stagesForWorkflow(workflowKind, { featureFlagRollout = false } = {}) {
+  if (workflowKind === "ship_and_qa") {
+    return [
+      "implement_and_verify",
+      "owner_merge",
+      "deploy",
+      "qa",
+      "fix_qa_bugs",
+      ...(featureFlagRollout ? ["owner_global_rollout"] : [])
+    ];
+  }
+  if (workflowKind === "code_pr") {
+    return ["implement_and_verify", "owner_merge"];
+  }
+  if (workflowKind === "training_benchmark") {
+    return ["train_and_eval", "verify_benchmarks"];
+  }
+  return ["execute_goal", "verify_completion"];
+}
+
+/**
+ * Derives or updates a durable per-session Goal Contract from the session's
+ * initial owner request, linked ActiveWork item, PR state, and indexed audit.
+ */
+export function deriveGoalContract(
+  thread,
+  { activeGoal = null, pr = null, existingContract = null, indexedSession = null, now = Date.now() } = {}
+) {
+  if (!thread?.key) return null;
+  const convo = Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
+  const firstUserMsg = convo.find(
+    (m) => m && ["user", "owner"].includes(String(m.role ?? "").toLowerCase()) && !isTrivialFollowup(m.text)
+  )?.text ?? "";
+  const rawUserPrompt = !isTrivialFollowup(thread?.lastUserText) ? thread.lastUserText : "";
+
+  const anchoredGoal = cleanLine(
+    activeGoal?.goal
+    || existingContract?.goal
+    || indexedSession?.meta?.initialOwnerPrompt
+    || indexedSession?.jobToBeDone
+    || firstUserMsg
+    || rawUserPrompt
+    || thread?.title
+    || thread?.workspace
+    || thread.key,
+    360
+  );
+
+  const combinedIntent = [
+    anchoredGoal,
+    activeGoal?.doneCriteria,
+    thread?.title,
+    firstUserMsg,
+    rawUserPrompt,
+    indexedSession?.goal
+  ].filter(Boolean).join(" \n ");
+
+  const featureFlagRollout = Boolean(existingContract?.featureFlagRollout || FEATURE_FLAG_RE.test(combinedIntent));
+  let workflowKind = existingContract?.workflowKind ?? null;
+  if (!workflowKind || workflowKind === "general") {
+    if (TRAINING_RE.test(combinedIntent)) workflowKind = "training_benchmark";
+    else if (SHIP_AND_QA_RE.test(combinedIntent)) workflowKind = "ship_and_qa";
+    else if (pr || thread?.prRefs?.length || CODE_PR_RE.test(combinedIntent)) workflowKind = "code_pr";
+    else if (RESEARCH_RE.test(combinedIntent)) workflowKind = "research_report";
+    else workflowKind = "general";
+  }
+
+  const deployAuthorized = Boolean(
+    existingContract?.deployAuthorized
+    || (AUTHORIZED_DEPLOY_RE.test(combinedIntent) && !NO_DEPLOY_APPROVED_RE.test(combinedIntent))
+  );
+
+  const stages = stagesForWorkflow(workflowKind, { featureFlagRollout });
+  const latestReport = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "");
+  const extractedMilestones = extractMilestonesFromText(latestReport);
+
+  // Merge extracted milestones onto existing milestones (preserving previously tracked milestones).
+  const milestoneMap = new Map((existingContract?.milestones ?? []).map((m) => [m.label.toLowerCase(), { ...m }]));
+  for (const ms of extractedMilestones) {
+    milestoneMap.set(ms.label.toLowerCase(), ms);
+  }
+  const milestones = [...milestoneMap.values()].slice(0, 12);
+
+  const autoContinue = existingContract?.autoContinue === false
+    ? false
+    : !(thread?.watchOnly || thread?.meta?.watchOnly || activeGoal?.state === "paused");
+
+  return {
+    threadKey: thread.key,
+    title: cleanLine(thread?.title || thread?.workspace || thread.key, 120),
+    repo: thread?.repo ?? activeGoal?.repo ?? pr?.repo ?? existingContract?.repo ?? null,
+    prRef: pr?.ref ?? activeGoal?.prRef ?? thread?.prRefs?.[0] ?? existingContract?.prRef ?? null,
+    goal: anchoredGoal,
+    doneCriteria: cleanLine(
+      activeGoal?.doneCriteria && !/^Owner evidence confirms the requested outcome/i.test(activeGoal.doneCriteria)
+        ? activeGoal.doneCriteria
+        : existingContract?.doneCriteria
+          || (workflowKind === "ship_and_qa"
+            ? `Complete implementation, CI/review, owner-approved merge, deploy, QA verification, and fix any QA bugs${featureFlagRollout ? " before asking owner to enable the feature flag globally" : ""}.`
+            : workflowKind === "training_benchmark"
+              ? "Complete all in-scope training runs, benchmarks, and target milestones (or surface the exact owner unlock if blocked)."
+              : "Complete all in-scope work and verification until ready for owner review/sign-off."),
+      280
+    ),
+    workflowKind,
+    stages,
+    currentStage: existingContract?.currentStage ?? stages[0],
+    milestones,
+    featureFlagRollout,
+    deployAuthorized,
+    autoContinue,
+    continuationCount: Number(existingContract?.continuationCount ?? 0),
+    lastContinuationAt: existingContract?.lastContinuationAt ?? null,
+    lastProgressDigest: existingContract?.lastProgressDigest ?? null,
+    status: existingContract?.status ?? "active",
+    updatedAt: new Date(now).toISOString(),
+    createdAt: existingContract?.createdAt ?? new Date(now).toISOString()
+  };
+}
+
+function buildGoalContinuationMessage(contract, { nextStage, openMilestones = [], reason = "" } = {}) {
+  const safeGoal = cleanLine(contract?.goal || contract?.title || "the requested goal", 200);
+  const stageInstructions = {
+    implement_and_verify: "You reported a partial code fix, but required verification / CI / PR readiness is not finished yet. Run the relevant tests, open/update the PR, and verify checks pass cleanly.",
+    deploy: "The merged change still needs to be deployed per the authorized goal. Complete the deployment step and confirm the new build/version is live before stopping.",
+    qa: "Deployment is live, but QA verification has not been completed yet. Run end-to-end QA against the deployed build and report exact pass/fail evidence.",
+    fix_qa_bugs: "QA uncovered bugs or failures. Diagnose and fix those bugs, re-verify, and re-run QA until everything passes cleanly.",
+    train_and_eval: "The previous sub-step finished, but the overall training/benchmark goal is still incomplete.",
+    verify_benchmarks: "Verify all remaining in-scope benchmarks and gates end to end.",
+    remaining_milestones: "The previous sub-step finished, but in-scope milestones are still open.",
+    execute_goal: "The previous sub-step finished, but the overall in-scope goal is not yet verified complete."
+  };
+  const stageLine = stageInstructions[nextStage] ?? (reason || stageInstructions.execute_goal);
+  const milestoneLine = openMilestones.length
+    ? ` Remaining open milestones: ${openMilestones.slice(0, 4).map((m) => m.label).join(", ")}.`
+    : "";
+  return `${SUPERVISOR_PREFIX} Goal completion check for "${safeGoal}": ${stageLine}${milestoneLine} Keep progressing every safe in-scope step until the full goal is done (never merge PRs, trigger unapproved production deploys/global feature flags, send external messages, or bypass auth/IAM without explicit owner approval). If a genuine human/owner step or ambiguity blocks progress, reply with \`Blocked on: <exact minimal owner step>\` so OpenAGI alerts the owner immediately.`;
+}
+
+/**
+ * Deterministic Goal-Completion Verification Gate.
+ * Checks whether an idle session actually accomplished its full Goal Contract,
+ * needs to keep driving to the next stage/milestone, reached a Hard Red Line
+ * owner gate (merge / global feature flag), or is genuinely blocked on the owner.
+ */
+export function evaluateGoalCompletion(
+  contract,
+  thread,
+  { pr = null, diagnosis = null, now = Date.now(), maxContinuations = DEFAULT_MAX_GOAL_CONTINUATIONS } = {}
+) {
+  if (!contract || !thread) return { verdict: "waiting", reason: "missing contract or thread" };
+  if (thread.archived || thread.excluded || thread.meta?.deliberateStop || !contract.autoContinue) {
+    return { verdict: "waiting", reason: "session not eligible for auto-continuation" };
+  }
+  const status = String(thread.agentStatus ?? "").toLowerCase();
+  if (status === "running" || status === "waiting") {
+    return { verdict: "waiting", reason: `session is ${status}` };
+  }
+
+  const latestText = String(thread.lastAgentFull || thread.lastAgentTail || thread.lastAgentText || "").trim();
+  if (!latestText) return { verdict: "waiting", reason: "no agent reply yet" };
+
+  const openMilestones = (contract.milestones ?? []).filter((m) => m.status === "open");
+  const blockedMilestones = (contract.milestones ?? []).filter((m) => m.status === "blocked_on_owner");
+  const hasOwnerUnlockBlocker = diagnosis?.kind === "owner-wall"
+    || blockedMilestones.length > 0
+    || OWNER_UNLOCK_BLOCK_RE.test(latestText);
+
+  // 1. Confused / frustrated / explicit owner-only unlock blocker -> alert owner immediately!
+  if (hasOwnerUnlockBlocker) {
+    const matchLine = latestText
+      .split(/\r?\n|(?<=[.!?])\s+/)
+      .map((s) => cleanLine(stripMarkdown(s), 200))
+      .find((s) => OWNER_UNLOCK_BLOCK_RE.test(s))
+      || diagnosis?.summary
+      || blockedMilestones[0]?.detail
+      || "Requires owner action to unblock goal.";
+    return {
+      verdict: "blocked_on_owner",
+      currentStage: contract.currentStage,
+      openMilestones,
+      blockedReason: matchLine,
+      reason: "goal is blocked on a genuine owner-only unlock step",
+      ownerBlocker: true
+    };
+  }
+
+  if (CONFUSED_OR_FRUSTRATED_RE.test(latestText)) {
+    return {
+      verdict: "blocked_on_owner",
+      currentStage: contract.currentStage,
+      openMilestones,
+      blockedReason: cleanLine(stripMarkdown(latestText.slice(-260)), 200),
+      reason: "agent requested owner clarification / direction",
+      ownerBlocker: true
+    };
+  }
+
+  // 2. Workflow-stage verification for `ship_and_qa` pipelines (Fix -> CI -> Merge -> Deploy -> QA -> Fix QA Bugs -> Global Rollout).
+  if (contract.workflowKind === "ship_and_qa") {
+    const prMerged = pr?.state === "MERGED" || PR_MERGED_TEXT_RE.test(latestText);
+    const prOpenGreen = pr?.state === "OPEN" && pr?.ci?.state === "SUCCESS" && Number(pr?.unresolvedThreads ?? 0) === 0;
+    const deployed = DEPLOYED_EVIDENCE_RE.test(latestText);
+    const qaPassed = QA_PASSED_RE.test(latestText);
+    const qaBugs = QA_BUGS_FOUND_RE.test(latestText);
+
+    // 2a. Global rollout already completed -> verified_done!
+    if (GLOBAL_ROLLOUT_DONE_RE.test(latestText) && !qaBugs) {
+      return {
+        verdict: "verified_done",
+        currentStage: "verified_done",
+        openMilestones: [],
+        reason: "feature flag rolled out globally and verified complete"
+      };
+    }
+
+    // 2b. QA found bugs -> keep going to fix bugs & re-QA!
+    if (qaBugs && !qaPassed) {
+      return makeContinuationOrEscalate(contract, {
+        currentStage: "qa",
+        nextStage: "fix_qa_bugs",
+        openMilestones,
+        maxContinuations,
+        reason: "QA uncovered bugs that must be fixed and re-verified before completion"
+      });
+    }
+
+    // 2b. QA passed cleanly!
+    if (qaPassed) {
+      if (contract.featureFlagRollout) {
+        return {
+          verdict: "awaiting_owner_gate",
+          currentStage: "owner_global_rollout",
+          ownerGate: "global_flag_rollout",
+          openMilestones: [],
+          blockedReason: `Deployed & QA passed cleanly for "${cleanLine(contract.title, 60)}". Ready to enable the feature flag globally?`,
+          reason: "QA passed cleanly; ready for owner decision on global feature-flag rollout",
+          ownerBlocker: true
+        };
+      }
+      return {
+        verdict: "verified_done",
+        currentStage: "verified_done",
+        openMilestones: [],
+        reason: "deployed and QA verified clean"
+      };
+    }
+
+    // 2c. Deployed, but QA not yet confirmed -> drive QA!
+    if (deployed && !qaPassed) {
+      return makeContinuationOrEscalate(contract, {
+        currentStage: "deploy",
+        nextStage: "qa",
+        openMilestones,
+        maxContinuations,
+        reason: "deployment finished but end-to-end QA has not been verified yet"
+      });
+    }
+
+    // 2d. Merged PR, not yet deployed -> drive deploy (if authorized) or ask owner at deploy gate!
+    if (prMerged && !deployed) {
+      if (contract.deployAuthorized) {
+        return makeContinuationOrEscalate(contract, {
+          currentStage: "owner_merge",
+          nextStage: "deploy",
+          openMilestones,
+          maxContinuations,
+          reason: "PR merged; authorized deployment and QA steps remain"
+        });
+      }
+      return {
+        verdict: "awaiting_owner_gate",
+        currentStage: "deploy",
+        ownerGate: "deploy_approval",
+        openMilestones,
+        blockedReason: `PR merged for "${cleanLine(contract.title, 60)}". Ready to deploy and run QA?`,
+        reason: "PR merged; awaiting owner sign-off to deploy before QA",
+        ownerBlocker: true
+      };
+    }
+
+    // 2e. PR open and green -> owner merge gate!
+    if (prOpenGreen) {
+      return {
+        verdict: "awaiting_owner_gate",
+        currentStage: "owner_merge",
+        ownerGate: "pr_merge",
+        openMilestones,
+        blockedReason: `${pr.ref} is green with 0 open threads. Ready to merge before deploy & QA?`,
+        reason: "PR ready for owner merge before deploy/QA",
+        ownerBlocker: true
+      };
+    }
+
+    // 2f. Reported a local fix without CI/PR verification yet -> keep going!
+    if (SUBSTEP_FINISH_RE.test(latestText) && !CI_VERIFIED_RE.test(latestText)) {
+      return makeContinuationOrEscalate(contract, {
+        currentStage: "implement_and_verify",
+        nextStage: "implement_and_verify",
+        openMilestones,
+        maxContinuations,
+        reason: "reported a local fix without completing CI/PR verification"
+      });
+    }
+  }
+
+  // 3. Long-horizon / Training / Benchmark / General milestone verification!
+  if (openMilestones.length > 0) {
+    return makeContinuationOrEscalate(contract, {
+      currentStage: contract.currentStage,
+      nextStage: contract.workflowKind === "training_benchmark" ? "train_and_eval" : "remaining_milestones",
+      openMilestones,
+      maxContinuations,
+      reason: `${openMilestones.length} in-scope milestone(s) still open (${openMilestones.slice(0, 2).map((m) => m.label).join(", ")})`
+    });
+  }
+
+  // Sub-step finished on an unfinished non-PR goal (e.g. "Finished the refresh" with no full-goal completion signal).
+  if (SUBSTEP_FINISH_RE.test(latestText) && !FULL_GOAL_DONE_RE.test(latestText) && !CI_VERIFIED_RE.test(latestText)) {
+    return makeContinuationOrEscalate(contract, {
+      currentStage: contract.currentStage,
+      nextStage: contract.workflowKind === "training_benchmark" ? "train_and_eval" : "execute_goal",
+      openMilestones,
+      maxContinuations,
+      reason: "completed an intermediate sub-step without verifying overall goal completion"
+    });
+  }
+
+  if (FULL_GOAL_DONE_RE.test(latestText) && openMilestones.length === 0) {
+    return {
+      verdict: "verified_done",
+      currentStage: "verified_done",
+      openMilestones: [],
+      reason: "all in-scope milestones and goal criteria reported complete"
+    };
+  }
+
+  return { verdict: "waiting", currentStage: contract.currentStage, openMilestones, reason: "no unfinished milestone trigger" };
+}
+
+function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMilestones, maxContinuations, reason }) {
+  // Never emit a continuation that crosses a Hard Red Line (only explicitly owner-authorized deploy stage may proceed to deploy).
+  const continuationMessage = buildGoalContinuationMessage(contract, { nextStage, openMilestones, reason });
+  const redLine = checkHardRedLine({ title: contract.title, body: `${nextStage} ${reason}` });
+  const allowAuthorizedDeploy = nextStage === "deploy" && contract.deployAuthorized && redLine.id === "prod_deploy_or_release";
+  if (redLine.blocked && !allowAuthorizedDeploy) {
+    return {
+      verdict: "blocked_on_owner",
+      currentStage,
+      openMilestones,
+      blockedReason: `Next step (${nextStage}) requires owner approval: ${redLine.label}.`,
+      reason: `Hard Red Line prevents auto-continuing ${nextStage}`,
+      ownerBlocker: true
+    };
+  }
+  if (Number(contract.continuationCount ?? 0) >= maxContinuations) {
+    return {
+      verdict: "blocked_on_owner",
+      currentStage,
+      openMilestones,
+      blockedReason: `Paused after ${contract.continuationCount} goal continuations without finishing ${nextStage.replace(/_/g, " ")} (${reason}).`,
+      reason: "goal continuation cap reached without progress",
+      ownerBlocker: true
+    };
+  }
+  return {
+    verdict: "continue_goal",
+    currentStage,
+    nextStage,
+    openMilestones,
+    continuationMessage,
+    reason,
+    ownerBlocker: false
+  };
+}
+
+export class GoalContractStore {
+  constructor({ dir, now = () => Date.now() } = {}) {
+    this.dir = dir;
+    this.filePath = path.join(dir, CONTRACTS_FILE);
+    this.now = now;
+    this.state = { version: 1, contracts: {} };
+    ensureDir(dir);
+    this._load();
+  }
+
+  _load() {
+    const data = readJsonFile(this.filePath, null);
+    if (data && typeof data === "object" && data.contracts && typeof data.contracts === "object") {
+      this.state = { version: 1, contracts: data.contracts };
+    }
+  }
+
+  _save() {
+    const entries = Object.entries(this.state.contracts);
+    if (entries.length > MAX_CONTRACTS) {
+      entries.sort((a, b) => String(b[1]?.updatedAt ?? "").localeCompare(String(a[1]?.updatedAt ?? "")));
+      this.state.contracts = Object.fromEntries(entries.slice(0, MAX_CONTRACTS));
+    }
+    writeJsonAtomic(this.filePath, this.state, 0o600);
+  }
+
+  get(threadKey) {
+    return this.state.contracts[threadKey] ?? null;
+  }
+
+  list({ status = null, limit = 100 } = {}) {
+    let rows = Object.values(this.state.contracts);
+    if (status) rows = rows.filter((r) => r.status === status);
+    rows.sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")));
+    return rows.slice(0, Math.max(1, limit));
+  }
+
+  syncThread(thread, { activeGoal = null, pr = null, indexedSession = null } = {}) {
+    if (!thread?.key || thread.archived || thread.excluded) return null;
+    const existing = this.get(thread.key);
+    const derived = deriveGoalContract(thread, {
+      activeGoal,
+      pr,
+      existingContract: existing,
+      indexedSession,
+      now: this.now()
+    });
+    if (!derived) return null;
+    // Reset continuationCount when the agent produces fresh progress (new milestone done or PR/stage moved).
+    const progressDigest = shortHash(JSON.stringify({
+      prState: pr?.state ?? null,
+      prHead: pr?.headOid ?? null,
+      doneMilestones: derived.milestones.filter((m) => m.status === "done").map((m) => m.label).sort(),
+      stage: derived.currentStage
+    }));
+    if (existing?.lastProgressDigest && existing.lastProgressDigest !== progressDigest) {
+      derived.continuationCount = 0;
+    }
+    derived.lastProgressDigest = progressDigest;
+    this.state.contracts[thread.key] = derived;
+    this._save();
+    return derived;
+  }
+
+  recordContinuation(threadKey, { nextStage = null, at = this.now() } = {}) {
+    const rec = this.get(threadKey);
+    if (!rec) return null;
+    rec.continuationCount = Number(rec.continuationCount ?? 0) + 1;
+    rec.lastContinuationAt = new Date(at).toISOString();
+    if (nextStage) rec.currentStage = nextStage;
+    rec.status = "active";
+    rec.updatedAt = new Date(at).toISOString();
+    this._save();
+    return rec;
+  }
+
+  markStatus(threadKey, status, { currentStage = null, ownerBlockedOn = null, at = this.now() } = {}) {
+    const rec = this.get(threadKey);
+    if (!rec) return null;
+    rec.status = status;
+    if (currentStage) rec.currentStage = currentStage;
+    rec.ownerBlockedOn = ownerBlockedOn ? cleanLine(ownerBlockedOn, 200) : null;
+    rec.updatedAt = new Date(at).toISOString();
+    this._save();
+    return rec;
+  }
+}

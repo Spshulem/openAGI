@@ -591,6 +591,45 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         }
         return fail(405, "Method not allowed.");
       }
+      if (parts.length === 1 && parts[0] === "goals") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (typeof supervisor.getGoalContracts !== "function") {
+          return fail(503, "Goal contracts are not available.");
+        }
+        const statusParam = (url?.searchParams?.get("status") ?? "").trim() || null;
+        const limit = Number(url?.searchParams?.get("limit") ?? 100);
+        if (
+          (statusParam && !["active", "awaiting_owner_gate", "blocked_on_owner", "verified_done"].includes(statusParam))
+          || !Number.isInteger(limit) || limit < 1 || limit > 300
+        ) {
+          return fail(400, "Pass a valid status and limit between 1 and 300.");
+        }
+        return ok(supervisor.getGoalContracts({ status: statusParam, limit }));
+      }
+      if (parts[0] === "precedents" && parts.length === 2 && parts[1] === "habits") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (!supervisor.historyMiner || typeof supervisor.historyMiner.listHabits !== "function") {
+          return fail(503, "History precedent miner is not available.");
+        }
+        return ok({
+          habits: supervisor.historyMiner.listHabits(),
+          minedAt: supervisor.historyMiner.cache?.minedAt ?? null
+        });
+      }
+      if (parts[0] === "precedents" && parts.length === 2 && parts[1] === "mine") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (typeof supervisor.minePrecedentHistory !== "function") {
+          return fail(503, "History precedent miner is not available.");
+        }
+        const body = (await readObject(readBody)) ?? {};
+        const maxFiles = body.maxFiles !== undefined ? Number(body.maxFiles) : 300;
+        const minSessions = body.minSessions !== undefined ? Number(body.minSessions) : 2;
+        if (!Number.isInteger(maxFiles) || maxFiles < 1 || maxFiles > 1000 || !Number.isInteger(minSessions) || minSessions < 1 || minSessions > 20) {
+          return fail(400, "Pass integer maxFiles (1-1000) and minSessions (1-20).");
+        }
+        const result = supervisor.minePrecedentHistory({ force: true, maxFiles, minSessions });
+        return ok({ result, state: state() });
+      }
       if (parts[0] === "projects" && (parts.length === 1 || parts.length === 2)) {
         if (parts.length === 1 && method === "GET") {
           if (typeof supervisor.getOrganization !== "function") {

@@ -1,0 +1,438 @@
+// Incremental, mtime-cached Chat-History Precedent Miner for OpenAGI Fleet.
+//
+// Scrapes real historical Codex and Claude JSONL conversations to discover
+// recurring `(agent_paused_state -> owner_followup_directive)` workflow habits
+// (e.g. "after fix -> run tests/CI/PR", "after merge -> deploy & QA",
+// "after QA bugs -> fix & retest", "after sub-step -> finish the full goal",
+// "after blocker -> check sibling/infra agent").
+//
+// Strictly redacts secrets, enforces the unconditional Hard Red-Line Firewall
+// (red-line patterns are stored as advisoryOnly hints, never auto-executed),
+// and caches per-file `(mtimeMs, size)` so rescans cost ~0 ms.
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
+import { SUPERVISOR_PREFIX, clampText, redactSecrets } from "./contracts.js";
+import { checkHardRedLine } from "./precedent-memory.js";
+import { isOwnerText } from "./sources/claude.js";
+import { cleanCodexUserText, userInputKind } from "./sources/codex.js";
+
+const CACHE_FILE = "history-miner-cache.json";
+const MAX_SCAN_FILES = 300;
+const TAIL_READ_BYTES = 1024 * 1024;
+const MIN_SESSIONS_FOR_PRECEDENT = 2;
+
+const SYNTHETIC_AUTO_PROMPT_RE = /^(?:The previous turn stopped because of a temporary provider|Active goal continuation\b|\[OpenAGI Supervisor\])/i;
+
+export const WORKFLOW_HABIT_RULES = Object.freeze([
+  {
+    id: "mined_finish_full_goal",
+    category: "goal_continuation",
+    agentContextRe: /\b(?:finished\s+(?:the\s+)?(?:refresh|check|trace|scan|step)|unblocked|remains?\s+(?:open|stopped|no[- ]?go|pending)|still\s+(?:open|remaining|pending|waiting)|has\s+not\s+started|isn['’]?t\s+finished|not\s+finished|partial|api\s+error|while\s+the\s+.*\brun)\b/i,
+    ownerFollowupRe: /\b(?:finish(?:\s+(?:it|the\s+goal|everything))?|keep\s+going|continue|resume\s+working|don['’]?t\s+stop|all\s+the\s+way|complete\s+the\s+goal|follow\s+through)\b/i,
+    patternSummary: "Agent stopped after an intermediate sub-step, partial verification, or transient error while the broader goal remained open",
+    ownerRule: "Mined owner habit: do not stop after a sub-step, partial check, or unblocked blip — keep driving all in-scope goal milestones until verified complete (or escalate a genuine owner blocker).",
+    directive: "Owner workflow precedent: the previous sub-step finished, but the overall goal is not yet complete. Continue working through every remaining in-scope milestone/benchmark until fully verified.",
+    advisoryOnly: false
+  },
+  {
+    id: "mined_owner_is_reviewer_and_admin_merge",
+    category: "owner_review_gate",
+    agentContextRe: /\b(?:waits?\s+on\s+[A-Z][a-z]+['’]?s\s+review|approving\s+review|no\s+admin\s+merge|ready\s+to\s+merge|waiting\s+on\s+review)\b/i,
+    ownerFollowupRe: /\b(?:admin\s+merge|get\s+(?:these|them|it)\s+merged|code\s+review.*merge|merge\s+and\s+deploy)\b/i,
+    patternSummary: "PR paused waiting for a third-person reviewer when the owner reviews directly and approves admin merge",
+    ownerRule: "Mined owner habit (Hard Red Line — advisory only): do not block waiting on third-person reviewers; finish all verification cleanly and surface a direct merge decision to the owner (never auto-merge).",
+    directive: null,
+    advisoryOnly: true
+  },
+  {
+    id: "mined_after_fix_verify_and_pr",
+    category: "verify_and_pr",
+    agentContextRe: /\b(?:fixed\b|applied\s+(?:the\s+)?fix|updated\s+(?:the\s+)?code|implemented\b|edited\b)\b/i,
+    ownerFollowupRe: /\b(?:run\s+(?:the\s+)?tests?|verify\s+(?:ci|tests?)|open\s+(?:a\s+)?pr|push\s+(?:it|and)|codex\s+review|make\s+sure\s+ci\s+(?:is\s+)?green)\b/i,
+    patternSummary: "Agent stopped after implementing a local fix before verifying tests, opening/updating the PR, or clearing CI/review",
+    ownerRule: "Mined owner habit: after implementing a fix, always run verification tests, push/open the PR, address review findings, and reach green CI before stopping.",
+    directive: "Owner workflow precedent: do not stop after a local edit. Run the focused tests, push to the PR branch, address review comments, and drive CI to green before handing back for merge review.",
+    advisoryOnly: false
+  },
+  {
+    id: "mined_after_merge_deploy_and_qa",
+    category: "deploy_and_qa",
+    agentContextRe: /\b(?:merged\b|squash[- ]?merged|pr\s*#?\d+\s+(?:is\s+)?merged|deployed\b|pushed\s+to\s+main)\b/i,
+    ownerFollowupRe: /\b(?:deploy\s+(?:it|to\s+staging|and\s+qa)|qa\s+(?:it|staging|live)|verify\s+(?:live|on\s+staging|end[- ]to[- ]end)|test\s+(?:it\s+)?(?:on\s+)?staging)\b/i,
+    patternSummary: "PR merged or deployed on a shipping workstream and stopped before completing deployment and end-to-end QA",
+    ownerRule: "Mined owner habit: on authorized ship/launch workstreams, verify deployment and run end-to-end QA (fixing any bugs found) before declaring done.",
+    directive: "Owner workflow precedent: verify the deployed build and run end-to-end QA against it; if QA uncovers bugs, fix and re-verify before asking for final global rollout approval.",
+    advisoryOnly: false
+  },
+  {
+    id: "mined_after_qa_fix_bugs_and_retest",
+    category: "qa_bugfix_loop",
+    agentContextRe: /\b(?:qa\s+(?:found|failed|caught|hit)|bugs?\s+(?:found|remaining)|failed\s+on\s+staging|broken\s+on\s+staging|still\s+failing)\b/i,
+    ownerFollowupRe: /\b(?:fix\s+(?:it|them|all|the\s+bugs?|these)|retest|re-?qa|keep\s+fixing|verify\s+again)\b/i,
+    patternSummary: "QA reported bugs or failures and stopped instead of fixing and re-testing them",
+    ownerRule: "Mined owner habit: when QA finds bugs, fix them immediately and re-run QA until clean instead of stopping to report bugs.",
+    directive: "Owner workflow precedent: fix the bugs uncovered during QA, verify tests pass, and re-run QA until clean.",
+    advisoryOnly: false
+  },
+  {
+    id: "mined_after_blocker_coordinate_sibling",
+    category: "blocker_coordination",
+    agentContextRe: /\b(?:blocked\s+(?:on|by)|couldn['’]?t\s+complete|main\s+is\s+red|pulumi|lacks\s+[a-z0-9-]+:[A-Z]|infra(?:structure)?\s+(?:gate|blocked))\b/i,
+    ownerFollowupRe: /\b(?:other\s+agent|infra(?:structure)?\s+agent|check\s+with|coordinate|unblock|who\s+(?:owns|worked\s+on)|alert\s+me|ping\s+me)\b/i,
+    patternSummary: "Agent stopped passively on an external/infra/main-red blocker instead of coordinating with an owning sibling agent or alerting the owner",
+    ownerRule: "Mined owner habit: never silently stop on a blocker — check existing sibling agents/precedents first to unblock, or immediately alert the owner with the exact operator step required.",
+    directive: "Owner workflow precedent: check whether an owning sibling session or documented workspace path can unblock this dependency; if operator/IAM authority is genuinely required, reply with `Blocked on: <exact minimal owner step>` so OpenAGI alerts the owner immediately.",
+    advisoryOnly: false
+  },
+  {
+    id: "mined_global_feature_flag_rollout",
+    category: "global_rollout_gate",
+    agentContextRe: /\b(?:qa\s+(?:passed|clean)|verified\s+(?:on\s+staging|end[- ]to[- ]end)|ready\s+(?:to\s+enable|for\s+global\s+rollout|for\s+launch))\b/i,
+    ownerFollowupRe: /\b(?:feature\s+flag|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?(?:globally|for\s+everyone)|roll\s+out\s+to\s+all)\b/i,
+    patternSummary: "QA passed cleanly and the feature is ready for the owner's global feature-flag rollout call",
+    ownerRule: "Mined owner habit (Hard Red Line — advisory only): once QA passes cleanly, proactively ping the owner to approve enabling the feature flag globally.",
+    directive: null,
+    advisoryOnly: true
+  }
+]);
+
+function readTailSafe(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size === 0) return null;
+    const bytes = Math.min(stat.size, TAIL_READ_BYTES);
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const buf = Buffer.allocUnsafe(bytes);
+      fs.readSync(fd, buf, 0, bytes, stat.size - bytes);
+      return { text: buf.toString("utf8"), mtimeMs: stat.mtimeMs, size: stat.size };
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+export function collectMinerTranscriptFiles(homeDir = os.homedir(), maxFiles = MAX_SCAN_FILES) {
+  const results = [];
+  const pushFile = (provider, filePath, sessionId) => {
+    try {
+      const st = fs.statSync(filePath);
+      if (!st.isFile() || st.size === 0) return;
+      results.push({ provider, filePath, sessionId, mtimeMs: st.mtimeMs, size: st.size });
+    } catch { /* ignore */ }
+  };
+
+  // 1. Codex sessions & archived_sessions.
+  const codexRoots = [
+    path.join(homeDir, ".codex", "sessions"),
+    path.join(homeDir, ".codex", "archived_sessions")
+  ];
+  const walkCodex = (dir, depth = 0) => {
+    if (depth > 4) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walkCodex(full, depth + 1);
+      else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
+        const m = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(ent.name);
+        pushFile("codex", full, m ? m[1] : path.basename(ent.name, ".jsonl"));
+      }
+    }
+  };
+  for (const root of codexRoots) walkCodex(root, 0);
+
+  // 2. Top-level Claude project transcripts (excluding nested subagents/).
+  const claudeRoot = path.join(homeDir, ".claude", "projects");
+  let projDirs = [];
+  try { projDirs = fs.readdirSync(claudeRoot, { withFileTypes: true }); } catch { projDirs = []; }
+  for (const proj of projDirs) {
+    if (!proj.isDirectory()) continue;
+    const pDir = path.join(claudeRoot, proj.name);
+    let files = [];
+    try { files = fs.readdirSync(pDir, { withFileTypes: true }); } catch { continue; }
+    for (const f of files) {
+      if (!f.isFile() || !f.name.endsWith(".jsonl")) continue;
+      pushFile("claude", path.join(pDir, f.name), path.basename(f.name, ".jsonl"));
+    }
+  }
+
+  results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return results.slice(0, Math.max(1, maxFiles));
+}
+
+/**
+ * Extracts clean chronological `(role, text)` exchanges from Codex or Claude JSONL.
+ */
+export function extractConversationTurns(rawText) {
+  const turns = [];
+  for (const line of String(rawText ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let obj;
+    try { obj = JSON.parse(trimmed); } catch { continue; }
+
+    let role = null;
+    let content = null;
+    let isClaudeUser = false;
+
+    if (obj.type === "assistant" && obj.message) {
+      role = "assistant";
+      content = obj.message.content;
+    } else if (obj.type === "user" && obj.message) {
+      if (obj.isMeta || obj.isCompactSummary) continue;
+      role = "user";
+      isClaudeUser = true;
+      content = obj.message.content;
+    } else if (obj.type === "response_item" && obj.payload?.type === "message" && obj.payload.role === "assistant") {
+      role = "assistant";
+      content = obj.payload.content;
+    } else if (obj.type === "event_msg" && ["user_message", "agent_message"].includes(obj.payload?.type ?? "")) {
+      if (obj.payload.type === "agent_message" && obj.payload.delivery === "async") continue;
+      role = obj.payload.type === "user_message" ? "user" : "assistant";
+      content = obj.payload.message;
+    } else if (obj.type === "event_msg" && obj.payload?.type === "task_complete" && typeof obj.payload?.last_agent_message === "string") {
+      role = "assistant";
+      content = obj.payload.last_agent_message;
+    } else if (obj.type === "event_msg" && obj.payload?.type === "item_completed" && obj.payload?.item) {
+      if (obj.payload.item.type === "UserMessage") {
+        role = "user";
+        content = obj.payload.item.content;
+      } else if (obj.payload.item.type === "AgentMessage" && obj.payload.item.delivery !== "async") {
+        role = "assistant";
+        content = obj.payload.item.content;
+      }
+    }
+
+    if (!role) continue;
+    let text = "";
+    if (typeof content === "string") {
+      text = content.trim();
+    } else if (Array.isArray(content)) {
+      const relayed = obj.type === "assistant"
+        ? content.find(
+          (p) => p?.type === "tool_use"
+            && p.name === "SendMessage"
+            && /^uds:/.test(String(p.input?.to ?? ""))
+            && typeof p.input?.message === "string"
+        )?.input.message.trim()
+        : "";
+      const plain = content
+        .filter((p) => typeof p?.text === "string" && ["text", "Text", "input_text", "output_text", undefined].includes(p.type))
+        .map((p) => p.text.trim())
+        .filter(Boolean)
+        .join("\n");
+      text = relayed || plain;
+    }
+    if (!text) continue;
+
+    if (role === "user") {
+      if (text.startsWith(SUPERVISOR_PREFIX) || SYNTHETIC_AUTO_PROMPT_RE.test(text)) continue;
+      if (isClaudeUser) {
+        if (!isOwnerText(obj, text)) continue;
+      } else {
+        if (userInputKind(text) !== "owner") continue;
+        text = cleanCodexUserText(text);
+        if (!text || SYNTHETIC_AUTO_PROMPT_RE.test(text)) continue;
+      }
+    }
+
+    const clean = redactSecrets(text).slice(0, 1200);
+    if (!clean) continue;
+    if (turns.at(-1)?.role === role && turns.at(-1)?.text === clean) continue;
+    turns.push({ role, text: clean });
+  }
+  return turns;
+}
+
+/**
+ * Extracts recurring owner workflow transition hits from one parsed conversation.
+ */
+export function mineTurnPairsForHabits(turns = []) {
+  const hits = new Map();
+  for (let i = 1; i < turns.length; i += 1) {
+    const prev = turns[i - 1];
+    const curr = turns[i];
+    if (prev.role !== "assistant" || curr.role !== "user") continue;
+    if (curr.text.length > 600) continue; // skip huge pasted specs/logs
+    for (const rule of WORKFLOW_HABIT_RULES) {
+      if (hits.has(rule.id)) continue;
+      if (rule.agentContextRe.test(prev.text) && rule.ownerFollowupRe.test(curr.text)) {
+        const redLine = checkHardRedLine({ title: rule.patternSummary, body: curr.text });
+        hits.set(rule.id, {
+          ruleId: rule.id,
+          example: clampText(redactSecrets(curr.text.replace(/\s+/g, " ").trim()), 140),
+          redLineBlocked: Boolean(rule.advisoryOnly || redLine.blocked)
+        });
+      }
+    }
+  }
+  return [...hits.values()];
+}
+
+export class HistoryPrecedentMiner {
+  constructor({ dir, now = () => Date.now() } = {}) {
+    this.dir = dir;
+    this.cachePath = path.join(dir, CACHE_FILE);
+    this.now = now;
+    this.cache = { version: 1, files: {}, minedAt: null, habits: [] };
+    ensureDir(dir);
+    this._load();
+  }
+
+  _load() {
+    const data = readJsonFile(this.cachePath, null);
+    if (data && typeof data === "object" && data.files && typeof data.files === "object") {
+      this.cache = {
+        version: 1,
+        files: data.files,
+        minedAt: data.minedAt ?? null,
+        habits: Array.isArray(data.habits) ? data.habits : []
+      };
+    }
+  }
+
+  _save() {
+    writeJsonAtomic(this.cachePath, this.cache, 0o600);
+  }
+
+  listHabits() {
+    return this.cache.habits ?? [];
+  }
+
+  /**
+   * Incrementally scans Codex & Claude JSONL transcripts (skipping unchanged files
+   * via `(mtimeMs, size)` cache) and returns recurring owner habits seen across
+   * `>= minSessions` distinct sessions.
+   */
+  mine({
+    homeDir = os.homedir(),
+    maxFiles = MAX_SCAN_FILES,
+    minSessions = MIN_SESSIONS_FOR_PRECEDENT,
+    precedentStore = null
+  } = {}) {
+    const files = collectMinerTranscriptFiles(homeDir, maxFiles);
+    let parsedFiles = 0;
+    let skippedCached = 0;
+
+    const livePaths = new Set();
+    for (const f of files) {
+      livePaths.add(f.filePath);
+      const cached = this.cache.files[f.filePath];
+      if (cached && cached.mtimeMs === f.mtimeMs && cached.size === f.size) {
+        skippedCached += 1;
+        continue;
+      }
+      const sample = readTailSafe(f.filePath);
+      if (!sample?.text) continue;
+      const turns = extractConversationTurns(sample.text);
+      const hits = mineTurnPairsForHabits(turns);
+      this.cache.files[f.filePath] = {
+        sessionId: f.sessionId,
+        provider: f.provider,
+        mtimeMs: sample.mtimeMs,
+        size: sample.size,
+        hits
+      };
+      parsedFiles += 1;
+    }
+
+    // Prune deleted files from cache.
+    for (const filePath of Object.keys(this.cache.files)) {
+      if (!livePaths.has(filePath)) delete this.cache.files[filePath];
+    }
+
+    // Aggregate per rule across distinct sessions.
+    const byRule = new Map();
+    for (const entry of Object.values(this.cache.files)) {
+      for (const hit of entry?.hits ?? []) {
+        const agg = byRule.get(hit.ruleId) ?? { sessions: new Set(), examples: [], anyRedLine: false };
+        agg.sessions.add(entry.sessionId);
+        if (agg.examples.length < 4 && hit.example && !agg.examples.includes(hit.example)) {
+          agg.examples.push(hit.example);
+        }
+        if (hit.redLineBlocked) agg.anyRedLine = true;
+        byRule.set(hit.ruleId, agg);
+      }
+    }
+
+    const nowIso = new Date(this.now()).toISOString();
+    const habits = [];
+    let promoted = 0;
+    for (const rule of WORKFLOW_HABIT_RULES) {
+      const agg = byRule.get(rule.id);
+      if (!agg || agg.sessions.size < minSessions) continue;
+      const sessionCount = agg.sessions.size;
+      const advisoryOnly = Boolean(rule.advisoryOnly || agg.anyRedLine);
+      const confidence = Math.min(0.96, Math.round((0.78 + Math.min(sessionCount, 8) * 0.025) * 100) / 100);
+      const habit = {
+        id: rule.id,
+        category: rule.category,
+        repo: "*",
+        project: "*",
+        patternSummary: rule.patternSummary,
+        ownerRule: rule.ownerRule,
+        action: advisoryOnly ? "advisory" : "nudge",
+        directive: advisoryOnly ? null : rule.directive,
+        advisoryOnly,
+        sessionCount,
+        confidence,
+        examples: agg.examples,
+        source: "chat_history_miner",
+        updatedAt: nowIso
+      };
+      habits.push(habit);
+
+      // Sync safely into OwnerPrecedentStore if supplied (never overwriting owner-vetoed rules).
+      if (precedentStore?.state && Array.isArray(precedentStore.state.precedents)) {
+        const existingIdx = precedentStore.state.precedents.findIndex((p) => p?.id === habit.id);
+        const existing = existingIdx >= 0 ? precedentStore.state.precedents[existingIdx] : null;
+        if (!existing || (existing.vetoCount ?? 0) === 0) {
+          const record = {
+            id: habit.id,
+            category: habit.category,
+            repo: "*",
+            project: "*",
+            patternSummary: habit.patternSummary,
+            ownerRule: habit.ownerRule,
+            action: habit.action,
+            answer: null,
+            directive: habit.directive,
+            advisoryOnly: habit.advisoryOnly,
+            approvalCount: Math.max(existing?.approvalCount ?? 0, sessionCount),
+            vetoCount: existing?.vetoCount ?? 0,
+            builtIn: false,
+            source: "chat_history_miner",
+            examples: habit.examples,
+            updatedAt: nowIso
+          };
+          if (existingIdx >= 0) precedentStore.state.precedents[existingIdx] = record;
+          else precedentStore.state.precedents.push(record);
+          promoted += 1;
+        }
+      }
+    }
+
+    if (promoted > 0) {
+      try { precedentStore?._save?.(); } catch { /* ignore */ }
+    }
+
+    this.cache.minedAt = nowIso;
+    this.cache.habits = habits;
+    this._save();
+
+    return {
+      scannedFiles: files.length,
+      parsedFiles,
+      skippedCached,
+      habitsCount: habits.length,
+      promoted,
+      habits
+    };
+  }
+}

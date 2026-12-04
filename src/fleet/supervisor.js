@@ -66,6 +66,8 @@ import * as github from "./sources/github.js";
 import { PrReadCache } from "./pr-read-cache.js";
 import * as processes from "./sources/processes.js";
 import { ActiveWorkManager, classifyOperationalBlockerDomain } from "./active-work.js";
+import { GoalContractStore, evaluateGoalCompletion } from "./goal-contract.js";
+import { HistoryPrecedentMiner } from "./history-precedent-miner.js";
 
 const MIN = 60_000;
 const SOURCE_TIMEOUT_MS = 90_000;
@@ -1447,6 +1449,12 @@ export class FleetSupervisor {
     const thread = key ? (this.lastThreads?.get?.(key) ?? this.knownThreads.get(key) ?? null) : null;
     let activeGoal = null;
     try { activeGoal = key || question.prRef ? this.activeWork.findActiveGoalForThread(key, question.prRef ?? null) : null; } catch { activeGoal = null; }
+    if (!activeGoal && key) {
+      try {
+        const contract = this.goalContracts.get(key);
+        if (contract) activeGoal = { goal: contract.goal, doneCriteria: contract.doneCriteria, prRef: contract.prRef };
+      } catch { /* best-effort */ }
+    }
     const itemName = key ? null : groupItemName(question, (k) => this.lastThreads?.get?.(k) ?? this.knownThreads.get(k) ?? null);
     return decisionContextFromQuestion(question, { activeGoal, thread, now: this.now(), itemName });
   }
@@ -2176,8 +2184,18 @@ export class FleetSupervisor {
     const watchdog = part("watchdog", () => this.buildWatchdogSummary(snapshot), null);
     const precedentsSummary = part("precedents", () => ({
       total: this.precedentMemory.list().length,
+      minedHabits: this.historyMiner.listHabits().length,
       recentApplications: this.precedentMemory.applications(5)
     }), null);
+    const goalContractsSummary = part("goal-contracts", () => {
+      const list = this.goalContracts.list({ limit: 300 });
+      return {
+        total: list.length,
+        active: list.filter((c) => c.status === "active").length,
+        awaitingOwner: list.filter((c) => c.status === "awaiting_owner_gate" || c.status === "blocked_on_owner").length,
+        verifiedDone: list.filter((c) => c.status === "verified_done").length
+      };
+    }, null);
     const handoffs = part("handoffs", () => this.handoffs.summary(), []);
     // Recent verified merges, so the main's mirror can hold them too.
     const terminalPrs = part("terminal-prs", () => Object.fromEntries(Object.entries(store.terminalPrs())
@@ -2185,7 +2203,7 @@ export class FleetSupervisor {
       .sort(([, a], [, b]) => String(b.verifiedAt).localeCompare(String(a.verifiedAt)))
       .slice(0, 100)), {});
     const createdSessions = part("created-sessions", () => store.createdSessions?.() ?? {}, {});
-    return { ...baseState, ...deck, freshness, usage, terminalPrs, createdSessions, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, handoffs,
+    return { ...baseState, ...deck, freshness, usage, terminalPrs, createdSessions, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, goalContractsSummary, handoffs,
       ...(degraded.length ? { degraded: degraded.slice(0, 20) } : {}) };
   }
 
@@ -5713,6 +5731,216 @@ export class FleetSupervisor {
     return this._activeWork;
   }
 
+  get goalContracts() {
+    this._goalContracts ??= new GoalContractStore({
+      dir: this.store.dir,
+      now: () => this.now()
+    });
+    return this._goalContracts;
+  }
+
+  get historyMiner() {
+    this._historyMiner ??= new HistoryPrecedentMiner({
+      dir: this.store.dir,
+      now: () => this.now()
+    });
+    return this._historyMiner;
+  }
+
+  getGoalContracts({ status = null, limit = 100 } = {}) {
+    const contracts = this.goalContracts.list({ status, limit });
+    return {
+      contracts,
+      summary: {
+        total: this.goalContracts.list({ limit: 300 }).length,
+        active: contracts.filter((c) => c.status === "active").length,
+        awaitingOwner: contracts.filter((c) => c.status === "awaiting_owner_gate" || c.status === "blocked_on_owner").length,
+        verifiedDone: contracts.filter((c) => c.status === "verified_done").length
+      }
+    };
+  }
+
+  minePrecedentHistory({ force = false, maxFiles = 300, minSessions = 2 } = {}) {
+    if (!force && this.config?.historyMiner?.enabled === false) {
+      return { skipped: true, habits: this.historyMiner.listHabits() };
+    }
+    const homeDir = this.config?.paths?.home ?? os.homedir();
+    return this.historyMiner.mine({
+      homeDir,
+      maxFiles,
+      minSessions,
+      precedentStore: this.precedentMemory
+    });
+  }
+
+  maybeMinePrecedentHistory(now = this.now()) {
+    if (this.config?.historyMiner?.enabled === false || this.deps?.skipHistoryMine === true) return null;
+    const intervalMs = Number(this.config?.historyMiner?.intervalMs) || (6 * 60 * MIN);
+    if (this._lastHistoryMineAt && now - this._lastHistoryMineAt < intervalMs) return null;
+    this._lastHistoryMineAt = now;
+    try {
+      return this.minePrecedentHistory({ force: false });
+    } catch {
+      return null;
+    }
+  }
+
+  // Persists a queryable Goal Contract for every active session and verifies
+  // whether idle/finished sessions actually completed their full in-scope goal
+  // (continuing safe unfinished milestones/stages or raising an immediate owner
+  // decision alert on Hard Red-Line gates and genuine owner-only blockers).
+  processGoalCompletionContracts({
+    items = [],
+    decisions = [],
+    asks = [],
+    askedThreadKeys = new Set(),
+    prs = new Map(),
+    started = this.now(),
+    config = this.config
+  } = {}) {
+    const store = this.store;
+    const ownerAnswers = this.ownerAnswerThreads(started);
+    const removePassiveCompletionAsk = (threadKey) => {
+      let removed = false;
+      for (let i = asks.length - 1; i >= 0; i -= 1) {
+        if (asks[i]?.threadKey === threadKey && asks[i]?.question?.kind === "completed") {
+          asks.splice(i, 1);
+          removed = true;
+        }
+      }
+      if (removed && !asks.some((a) => a?.threadKey === threadKey)) {
+        askedThreadKeys.delete(threadKey);
+      }
+    };
+
+    for (const { thread, classified, pr: itemPr } of items) {
+      if (!thread?.key || thread.excluded || thread.archived) continue;
+      if (thread.watchOnly || thread.meta?.watchOnly) continue;
+      const activeGoal = (() => {
+        try { return this.activeWork.findActiveGoalForThread(thread.key, itemPr?.ref ?? thread.prRefs?.[0] ?? null); }
+        catch { return null; }
+      })();
+      const pr = itemPr ?? (thread.prRefs?.[0] ? prs.get(thread.prRefs[0]) ?? null : null);
+      const contract = this.goalContracts.syncThread(thread, { activeGoal, pr });
+      if (!contract) continue;
+
+      if (!classified || classified.state === "running" || classified.state === "waiting-ci") continue;
+      if (classified.state === "infra-blocked") continue;
+      if (store.mutedUntil(thread.key) || ownerAnswers.has(thread.key)) continue;
+      if (decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action))) continue;
+      const hasRealAsk = asks.some((a) => a?.threadKey === thread.key && a?.question?.kind !== "completed");
+      if (hasRealAsk) continue;
+
+      // Do not continue over an owner message sent after the agent's last reply.
+      const lastUserMs = Date.parse(thread.lastUserAt ?? "") || 0;
+      const lastAgentMs = Date.parse(thread.lastAgentAt ?? "") || 0;
+      if (lastUserMs > 0 && lastAgentMs > 0 && lastUserMs > lastAgentMs + 1000) continue;
+
+      const verdict = evaluateGoalCompletion(contract, thread, { pr, now: started });
+      if (verdict.verdict === "verified_done") {
+        this.goalContracts.markStatus(thread.key, "verified_done", { currentStage: "verified_done", at: started });
+        continue;
+      }
+
+      if (verdict.verdict === "continue_goal") {
+        if (this.mode !== "auto" || !allowsAutonomousPaseoAction(thread, config)) continue;
+        const ledger = store.ledgerFor(thread.key);
+        const lastNudgeMs = Math.max(
+          Date.parse(ledger.lastNudgeAt ?? "") || 0,
+          Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0,
+          Date.parse(contract.lastContinuationAt ?? "") || 0
+        );
+        const cooldownOk = started - lastNudgeMs >= config.limits.nudgeCooldownMs
+          && (ledger.attemptsWithoutProgress ?? 0) < config.limits.maxNudgesWithoutProgress;
+        const route = cooldownOk ? chooseRoute(thread, "auto", this.lastDelivery) : null;
+        if (!route) continue;
+        removePassiveCompletionAsk(thread.key);
+        const messageHash = shortHash(verdict.continuationMessage);
+        decisions.push({
+          threadKey: thread.key,
+          state: classified.state,
+          action: "nudge",
+          playbook: "goal-contract-continue",
+          route,
+          judged: true,
+          reason: `goal incomplete (${verdict.nextStage}): ${verdict.reason}`,
+          message: verdict.continuationMessage,
+          messageHash,
+          progressMark: nudgeProgressMark(pr, activeGoal),
+          goalContractMeta: { nextStage: verdict.nextStage }
+        });
+        askedThreadKeys.add(thread.key);
+        continue;
+      }
+
+      if (verdict.verdict === "awaiting_owner_gate" || verdict.verdict === "blocked_on_owner") {
+        this.goalContracts.markStatus(thread.key, verdict.verdict, {
+          currentStage: verdict.currentStage,
+          ownerBlockedOn: verdict.blockedReason,
+          at: started
+        });
+        removePassiveCompletionAsk(thread.key);
+        const label = clampText(redactSecrets(contract.title || thread.title || thread.key), 64);
+        const isMergeGate = verdict.ownerGate === "pr_merge" && pr?.ref;
+        if (isMergeGate && asks.some((a) => a?.question?.kind === "ready" && String(a?.question?.prRef ?? "").toLowerCase() === String(pr.ref).toLowerCase())) {
+          continue;
+        }
+        const options = isMergeGate
+          ? ["Check PR", "skip"]
+          : verdict.ownerGate === "global_flag_rollout"
+            ? ["Enable globally", "Keep staged", "open thread"]
+            : verdict.ownerGate === "deploy_approval"
+              ? ["Deploy & QA", "Hold deploy", "open thread"]
+              : ["Unblocked — resume", "open thread"];
+        const title = isMergeGate
+          ? `PR ready for merge review: ${label}`
+          : verdict.ownerGate === "global_flag_rollout"
+            ? `Enable feature flag globally? ${label}`
+            : verdict.ownerGate === "deploy_approval"
+              ? `Ready to deploy & QA? ${label}`
+              : `Owner unblock needed: ${label}`;
+        const progressSummary = clampText(redactSecrets(thread.lastAgentText || thread.lastAgentFull || ""), 100);
+        const blockerSummary = clampText(redactSecrets(verdict.blockedReason || verdict.reason || "Owner approval needed."), 140);
+        const body = clampText(
+          redactSecrets(
+            `Blocked on: ${blockerSummary}`
+            + (progressSummary ? ` Progress: ${progressSummary}` : "")
+          ),
+          config.limits.bodyMax || 220
+        );
+        asks.push({
+          threadKey: thread.key,
+          action: "ask-user",
+          playbook: null,
+          question: {
+            kind: isMergeGate ? "ready" : "agent-ask",
+            dedupeKey: `goal-gate:${thread.key}:${verdict.ownerGate || verdict.currentStage || "blocked"}:${shortHash(verdict.blockedReason || verdict.reason || "")}`,
+            threadKey: thread.key,
+            prRef: pr?.ref ?? contract.prRef ?? null,
+            title,
+            body,
+            options,
+            askContext: clampTail(
+              redactSecrets(
+                `${thread.lastAgentFull || thread.lastAgentText || ""}\nBlocked on: ${blockerSummary}`
+              ),
+              config.limits.excerptMax
+            ),
+            agentAskedAt: thread.lastAgentAt ?? null,
+            meta: {
+              wall: "true",
+              ownerBlocker: "true",
+              goalContractId: contract.threadKey,
+              goalStage: String(verdict.currentStage ?? ""),
+              ...(verdict.ownerGate ? { ownerGate: String(verdict.ownerGate) } : {})
+            }
+          }
+        });
+        askedThreadKeys.add(thread.key);
+      }
+    }
+  }
+
   getActiveWork(options = {}) {
     return this.activeWork.getActiveWork(options);
   }
@@ -8629,6 +8857,15 @@ export class FleetSupervisor {
         coveredPrRefs.add(lowerRef);
       }
     } catch { /* ActiveWork ready-PR surfacing is best-effort */ }
+
+    // Enforce per-session Goal Contracts (continue incomplete in-scope goals or
+    // alert the owner on Red-Line gates / owner-only blockers) and incrementally
+    // refresh mined owner workflow habits on a 6-hour mtime-cached cadence.
+    try {
+      this.processGoalCompletionContracts({ items, decisions, asks, askedThreadKeys, prs, started, config });
+    } catch { /* goal-contract verification never blocks tick */ }
+    this.maybeMinePrecedentHistory(started);
+
     // One the last review could not settle yet is still new.
     const shownBefore = new Set(store.openQuestions().map((question) => question.id).filter((id) => !this.awaitingReview.has(id)));
     const toNotify = [];
@@ -9079,11 +9316,15 @@ export class FleetSupervisor {
       if (keys.length && keys.every((key) => store.mutedUntil(key))) continue;
       // Context first: a new decision missing its goal, assignment, progress,
       // blocker, or options waits while its owning agent fills them in.
-      try {
-        const gate = await this.gateDecisionContext(question, { byKey, budgetLeft: config.limits.maxSendsPerTick - sends, started });
-        if (gate.sent) sends += 1;
-        if (gate.hold) continue;
-      } catch { /* the context gate never blocks a notification on its own failure */ }
+      // Goal-Contract owner gates/blockers already carry structured Goal + Progress +
+      // Blocker context and must alert the owner immediately without re-prompting the agent.
+      if (!(question.meta?.goalContractId && question.meta?.ownerBlocker === "true")) {
+        try {
+          const gate = await this.gateDecisionContext(question, { byKey, budgetLeft: config.limits.maxSendsPerTick - sends, started });
+          if (gate.sent) sends += 1;
+          if (gate.hold) continue;
+        } catch { /* the context gate never blocks a notification on its own failure */ }
+      }
       // A blip closed it: its own outreach copy comes back, not a new one.
       if (reopened) this.reopenOutreach(question);
       try { await this.notifier.notifyQuestion(question); } catch { /* notification is best-effort */ }
@@ -9221,6 +9462,12 @@ export class FleetSupervisor {
           this.precedentMemory.recordApplication({
             ...decision.precedentMeta,
             threadKey: decision.threadKey
+          });
+        }
+        if (delivery.status === "sent" && decision.goalContractMeta) {
+          this.goalContracts.recordContinuation(decision.threadKey, {
+            nextStage: decision.goalContractMeta.nextStage,
+            at: this.now()
           });
         }
         if (decision.route === "computer-use" && UI_STALLED.test(String(delivery.detail ?? ""))) uiStalled = true;
