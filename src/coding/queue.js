@@ -53,6 +53,7 @@ export class CodingChatQueue {
     now = () => Date.now(),
     holdMs = CODING_EDIT_HOLD_MS,
     hostRetryMs = CODING_HOST_RETRY_MS,
+    authorizeSender = null,
     onChange = () => {}
   } = {}) {
     if (!dir) throw new Error("CodingChatQueue requires a persistent dir.");
@@ -63,6 +64,7 @@ export class CodingChatQueue {
     this.now = now;
     this.holdMs = holdMs;
     this.hostRetryMs = Math.max(25, Number(hostRetryMs) || CODING_HOST_RETRY_MS);
+    this.authorizeSender = typeof authorizeSender === "function" ? authorizeSender : null;
     this.onChange = onChange;
     this.queues = new Map();
     this.tombstones = new Map();
@@ -338,7 +340,7 @@ export class CodingChatQueue {
     });
   }
 
-  enqueue(chatId, { requestId, text, senderDevice = "mac", sendNow = false } = {}) {
+  enqueue(chatId, { requestId, text, senderDevice = "mac", senderPrincipal = null, sendNow = false } = {}) {
     if (!requestId || typeof requestId !== "string") {
       throw new CodingQueueError("invalid_request_id", 400, "requestId is required.");
     }
@@ -381,6 +383,9 @@ export class CodingChatQueue {
       digest,
       submissionDigest: digest,
       senderDevice,
+      ...(senderPrincipal && typeof senderPrincipal === "object"
+        ? { senderPrincipal: { via: String(senderPrincipal.via ?? ""), nodeId: senderPrincipal.nodeId ?? null } }
+        : {}),
       status: "queued",
       revision: 1,
       heldBy: null,
@@ -619,6 +624,18 @@ export class CodingChatQueue {
           this._clearHoldTimer(chatId);
           this._clearLeaseRetryTimer(chatId);
           this._clearHostRetryTimer(chatId);
+
+          // Revalidate the queued sender's device enrollment / owner-proxy grant
+          // before executing so revoked devices cannot leave executable commands behind.
+          if (next.senderPrincipal && typeof this.authorizeSender === "function" && !this.authorizeSender(next.senderPrincipal)) {
+            next.status = "cancelled";
+            next.error = "The device that sent this message is no longer paired.";
+            next.revision += 1;
+            next.updatedAt = new Date(this.now()).toISOString();
+            this._save(chatId);
+            this._emit(chatId);
+            continue;
+          }
 
           const prevStatus = next.status;
           const prevError = next.error;

@@ -3642,3 +3642,88 @@ test("PR #428 round-28 regressions: Markdown-punctuated streaming secret prefix 
   assert.equal(runnerCalls, 1, "subsequent drain after ENOSPC recovery must dispatch the rolled-back item");
   assert.equal(q.list("chat_disp_28").find((i) => i.requestId === "req_disp_28")?.status, "completed");
 });
+
+test("PR #428 round-29 regressions: punctuated assignment names stay held across chunks and revoked paired senders cannot execute queued turns", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r29-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Split Markdown backtick-wrapped assignment name redacts completely across chunks!
+  const redactor = new StreamingSecretRedactor();
+  const c1 = redactor.push("Set `SERVICE_TOK");
+  const c2 = redactor.push("EN=opaquecredential123456789` now.");
+  const fl = redactor.flush();
+  const out = `${c1}${c2}${fl.delta}`;
+  assert.ok(!out.includes("opaquecredential123456789"), `punctuated split assignment must be redacted, got: ${out}`);
+  assert.match(out, /\[redacted/i);
+
+  // 2. Paired phone submits turn while host is offline, then phone is unpaired & queue restarts -> runner is NEVER invoked!
+  const proj = store.upsertProject({ name: "RevokeSender29", rootPath: tmp, hostNodeId: "mac-remote" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "mac-remote", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "mac-remote",
+    title: "Revoked Phone Queue Guard",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "mac-remote", externalRef: "mac-remote.ag_29", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "mac-remote", externalId: "mac-remote.ag_29", role: "primary_writer" }]
+  });
+
+  let hostOnline = false;
+  const enrolledPhones = new Set(["phone-node-29"]);
+  let runnerInvocations = 0;
+  const leases = new WriterLeaseManager({ dir: path.join(tmp, "leases-29") });
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: leases,
+    isHostOnline: () => hostOnline,
+    runners: {
+      paseo: {
+        sendTurn: async () => {
+          runnerInvocations += 1;
+          return { replyText: "should never run" };
+        }
+      }
+    }
+  });
+  const qDir = path.join(tmp, "queue-29");
+  const q1 = new CodingChatQueue({
+    dir: qDir,
+    writeRouter: router,
+    authorizeSender: (spec) => spec.via === "local" || (spec.via === "phone" && enrolledPhones.has(spec.nodeId))
+  });
+  t.after(() => q1.close());
+  const route = createCodingRoute({ store, leaseManager: leases, writeRouter: router, chatQueue: q1 });
+
+  const accepted = await route(
+    "POST",
+    `/coding/api/chats/${chat.chatId}/reply`,
+    new URL(`http://127.0.0.1/coding/api/chats/${chat.chatId}/reply`),
+    async () => ({ requestId: "req_revoked_29", text: "Deploy to prod", senderDevice: "iphone" }),
+    { actor: "phone-node-29", principal: { via: "phone", nodeId: "phone-node-29" } }
+  );
+  assert.equal(accepted.status, 202);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(q1.list(chat.chatId).find((i) => i.requestId === "req_revoked_29")?.status, "waiting_for_host");
+  q1.close();
+
+  // Revoke phone enrollment, bring host online, and reload queue from disk (simulating restart)!
+  enrolledPhones.delete("phone-node-29");
+  hostOnline = true;
+  const q2 = new CodingChatQueue({
+    dir: qDir,
+    writeRouter: router,
+    authorizeSender: (spec) => spec.via === "local" || (spec.via === "phone" && enrolledPhones.has(spec.nodeId))
+  });
+  t.after(() => q2.close());
+  await q2.drain(chat.chatId);
+  assert.equal(runnerInvocations, 0, "revoked paired phone must NOT execute queued coding turn");
+  const finalItem = q2.list(chat.chatId).find((i) => i.requestId === "req_revoked_29");
+  assert.equal(finalItem?.status, "cancelled");
+  assert.match(String(finalItem?.error ?? ""), /no longer paired/i);
+});

@@ -312,8 +312,13 @@ export class StreamingSecretRedactor {
           cut = Math.min(cut, tokStart + offset);
           break;
         }
+        const rawSub = tok.slice(offset);
+        if (rawSub.length <= this.holdbackChars && /^[A-Za-z0-9_.-]+$/.test(rawSub)) {
+          cut = Math.min(cut, tokStart + offset);
+          break;
+        }
       }
-      if (/=$|:$|\/$/.test(tokLower) || (tok.length <= this.holdbackChars && /^[A-Za-z0-9_.-]+$/.test(tok))) {
+      if (/=$|:$|\/$/.test(tokLower)) {
         cut = Math.min(cut, tokStart);
       }
     }

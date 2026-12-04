@@ -32,7 +32,7 @@ export function createCodingRoute({
   importerOptions = () => ({}),
   failoverCallbacks = () => ({})
 } = {}) {
-  return async function codingRoute(method, pathname, url, readBody, { actor = "owner" } = {}) {
+  return async function codingRoute(method, pathname, url, readBody, { actor = "owner", principal = null } = {}) {
     if (!pathname.startsWith(PREFIX)) return null;
     if (!store) return fail(503, "Coding workspace store is unavailable.");
 
@@ -308,6 +308,7 @@ export function createCodingRoute({
               requestId,
               text: body.text,
               senderDevice: body.senderDevice ?? actor ?? "mac",
+              senderPrincipal: principal,
               sendNow: body.sendNow === true
             });
             let receipt = enq.receipt;

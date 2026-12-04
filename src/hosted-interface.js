@@ -309,6 +309,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       codingChatQueue = new CodingChatQueue({
         dir: path.join(getCodingStore().dir, "queues"),
         writeRouter: getCodingWriteRouter(),
+        authorizeSender: (spec) => Boolean(mintQueuedPrincipal(spec)),
         onChange: (payload) => events.emit("coding-queue", payload)
       });
       codingChatQueue.restoreOnBoot({ autoDrain: true });
@@ -3998,8 +3999,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (pathname.startsWith("/coding/api/")) {
         res.setHeader("Cache-Control", "no-store");
         const codingActor = resolveRequestActor();
+        const codingPrincipalSpec = (mobileNodeRoute && nodeScopedAuth && requestNodeId)
+          ? { via: "phone", nodeId: requestNodeId }
+          : ((ownerProxyRoute && requestNodeId)
+              ? { via: "mac", nodeId: requestNodeId }
+              : { via: "local", nodeId: null });
         const result = await codingRoute(method, pathname, url, () => readJsonLimited(req, 256 * 1024), {
-          actor: codingActor.by
+          actor: codingActor.by,
+          principal: codingPrincipalSpec
         });
         return sendJson(res, result.status, result.body);
       }
