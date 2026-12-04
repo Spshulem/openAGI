@@ -224,21 +224,6 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
   const prRefs = [];
   const meta = { cwd: null, branch: null, repoSlug: null, model: null, originator: null, source: null, firstUserPrompt: null };
   let redactedTokens = 0;
-  // Collapse mirrored Codex record pairs (`response_item` + `event_msg`) that
-  // describe the same message while keeping distinct same-kind messages intact.
-  const seenMirrors = new Map();
-  const isMirroredDuplicate = (recordKind, role, text, ts) => {
-    const bucket = Number.isFinite(Date.parse(ts)) ? Math.floor(Date.parse(ts) / 5000) : 0;
-    const norm = String(text ?? "").replace(/\s+/g, " ").trim();
-    const key = `${role}:${bucket}:${norm}`;
-    const existing = seenMirrors.get(key);
-    if (existing && !existing.has(recordKind)) {
-      existing.add(recordKind);
-      return true;
-    }
-    if (!existing) seenMirrors.set(key, new Set([recordKind]));
-    return false;
-  };
 
   let pos = 0;
   let committedByteOffset = safeOffset;
@@ -310,7 +295,6 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
         const red = redactCodingText(text);
         redactedTokens += red.redactedCount;
         if (roleRaw === "user" && !meta.firstUserPrompt) meta.firstUserPrompt = red.text;
-        if (isMirroredDuplicate("response_item", roleRaw, red.text, ts)) continue;
         events.push({
           type: "message",
           role: roleRaw,
@@ -382,7 +366,6 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
         const red = redactCodingText(cleaned);
         redactedTokens += red.redactedCount;
         if (!meta.firstUserPrompt) meta.firstUserPrompt = red.text;
-        if (isMirroredDuplicate("event_msg", "user", red.text, ts)) continue;
         events.push({
           type: "message",
           role: "user",
@@ -395,7 +378,6 @@ export function parseCodexRolloutChunk(filePath, { startByteOffset = 0, expected
       } else if (payload.type === "agent_message" && typeof payload.message === "string") {
         const red = redactCodingText(payload.message);
         redactedTokens += red.redactedCount;
-        if (isMirroredDuplicate("event_msg", "assistant", red.text, ts)) continue;
         events.push({
           type: "message",
           role: "assistant",

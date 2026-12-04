@@ -2141,3 +2141,49 @@ test("PR #426 round-21 regressions: one-to-one cross-source fingerprint matching
   assert.ok(paseoEvents.some((e) => e.text === "Transient warning A"));
   assert.ok(paseoEvents.some((e) => e.text === "Transient warning B"));
 });
+
+test("PR #426 round-22 regression: Codex mirrored pairs + incremental event-only message keep consistent 1-to-1 store counts", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-s1-r22-"));
+  const dataDir = path.join(tmp, "data");
+  const store = new CodingStore({ dataDir });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const workDir = path.join(tmp, "repo-r22");
+  fs.mkdirSync(workDir, { recursive: true });
+  const codexHome = path.join(tmp, "codex-r22");
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "04");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  const sid = "019b0000-0000-7000-8000-000000000022";
+  const rolloutPath = path.join(rolloutDir, `rollout-2026-12-04T00-50-00-${sid}.jsonl`);
+
+  // Two identical response_item/event_msg pairs within one 5-second bucket
+  fs.writeFileSync(
+    rolloutPath,
+    [
+      JSON.stringify({ type: "session_meta", timestamp: "2026-12-04T00:50:00.000Z", payload: { id: sid, cwd: workDir } }),
+      JSON.stringify({ type: "response_item", timestamp: "2026-12-04T00:50:01.000Z", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] } }),
+      JSON.stringify({ type: "event_msg", timestamp: "2026-12-04T00:50:01.100Z", payload: { type: "agent_message", message: "ok" } }),
+      JSON.stringify({ type: "response_item", timestamp: "2026-12-04T00:50:02.000Z", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] } }),
+      JSON.stringify({ type: "event_msg", timestamp: "2026-12-04T00:50:02.100Z", payload: { type: "agent_message", message: "ok" } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const imp1 = await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  assert.equal(imp1.counts.eventsAppended, 2, "two mirrored pairs must retain 2 messages");
+
+  // Incremental import appends a 3rd identical event-only message in the same 5-second bucket
+  fs.appendFileSync(
+    rolloutPath,
+    `${JSON.stringify({ type: "event_msg", timestamp: "2026-12-04T00:50:03.000Z", payload: { type: "agent_message", message: "ok" } })}\n`,
+    "utf8"
+  );
+  const imp2 = await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  assert.equal(imp2.counts.eventsAppended, 1, "3rd event-only message must append instead of being consumed by an already-paired mirror");
+  const chatId = store.resolveProvenance("codex", "local", sid);
+  assert.equal(store.readAllEvents(chatId).length, 3);
+});

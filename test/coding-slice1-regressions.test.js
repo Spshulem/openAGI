@@ -248,7 +248,7 @@ test("PR #426 round-2 regressions: rebuildIndex >500, async Codex state_5.sqlite
   assert.equal(hits.length, 1);
   assert.equal(hits[0].chatId, bigChat.chatId);
 
-  // 2. Codex mirrored response_item + event_msg collapses into one event while distinct same-kind stays
+  // 2. Codex mirrored response_item + event_msg collapses cleanly in CodingStore while distinct same-kind stays
   const mirrorFile = path.join(tmp, "rollout-mirror.jsonl");
   fs.writeFileSync(mirrorFile, [
     JSON.stringify({ type: "response_item", timestamp: "2026-12-01T12:00:00Z", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Deploy now" }] } }),
@@ -258,8 +258,11 @@ test("PR #426 round-2 regressions: rebuildIndex >500, async Codex state_5.sqlite
     JSON.stringify({ type: "event_msg", timestamp: "2026-12-01T12:00:02Z", payload: { type: "agent_message", message: "Second distinct update" } })
   ].join("\n") + "\n", "utf8");
   const mirrorParsed = parseCodexRolloutChunk(mirrorFile, { startByteOffset: 0, sessionId: "s_mir" });
-  assert.equal(mirrorParsed.events.length, 3);
-  assert.deepEqual(mirrorParsed.events.map((e) => e.text), ["Deploy now", "Deployed ok", "Second distinct update"]);
+  const mirrorChat = store.createChat({ projectId: proj.projectId, hostNodeId: "local", title: "Mirror Dedup", executionState: "history_only" });
+  for (const ev of mirrorParsed.events) await store.appendEvent(mirrorChat.chatId, ev);
+  const mirrorEvents = store.readAllEvents(mirrorChat.chatId);
+  assert.equal(mirrorEvents.length, 3);
+  assert.deepEqual(mirrorEvents.map((e) => e.text), ["Deploy now", "Deployed ok", "Second distinct update"]);
 
   // 3. Async readStateCatalog reads real SQLite state_5.sqlite catalog
   const codexHome = path.join(tmp, "codex-sql");
