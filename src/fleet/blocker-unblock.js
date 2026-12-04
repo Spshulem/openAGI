@@ -270,7 +270,7 @@ export function findUnblockingSiblings({
       repo: item.repo ?? null,
       prRefs: item.prRef ? [item.prRef] : [],
       goal: item.goal ?? null,
-      workKind: item.workKind ?? null,
+      workKind: item.workKind ?? item.kind ?? null,
       responsibilities: Array.isArray(item.responsibilities) ? item.responsibilities : []
     });
   }

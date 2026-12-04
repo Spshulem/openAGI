@@ -1892,6 +1892,14 @@ export class FleetSupervisor {
         }
       }
     };
+    const suppressPendingSendsFor = (threadKey, reason) => {
+      for (let idx = 0; idx < decisions.length; idx += 1) {
+        const d = decisions[idx];
+        if (d?.threadKey === threadKey && SENDING.has(d.action)) {
+          decisions[idx] = { ...d, action: "wait", playbook: null, message: null, reason };
+        }
+      }
+    };
     const mutedKeys = new Set(
       [...(byKey?.keys?.() ?? [])].filter((key) => Boolean(this.store.mutedUntil(key)))
     );
@@ -2068,6 +2076,7 @@ export class FleetSupervisor {
           if (delivery?.status === "sent") {
             sends += 1;
             attempted.add(siblingThread.key);
+            suppressPendingSendsFor(siblingThread.key, "already received blocker-delegate coordination on this scan");
             if (uiKey) typedInto.add(uiKey);
             watch.pendingSiblingSend = false;
             watch.startedAt = started;
@@ -2347,6 +2356,7 @@ export class FleetSupervisor {
                 delegated = true;
                 sends += 1;
                 attempted.add(siblingThread.key);
+                suppressPendingSendsFor(siblingThread.key, "already received blocker-delegate coordination on this scan");
                 if (uiKey) typedInto.add(uiKey);
                 this.blockerCoordinations.set(blockedKey, {
                   blockedThreadKey: blockedKey,

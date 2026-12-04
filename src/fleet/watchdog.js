@@ -49,9 +49,8 @@ const DEPENDENCY_RESOLVED_RE = new RegExp([
   String.raw`\b(?:is\s+now\s+unblocked|repaired\s+(?:origin\/)?main|blocker\s+(?:is\s+|has\s+been\s+)?(?:resolved|cleared|fixed))\b`
 ].join("|"), "i");
 const AUTH_RESOLVED_RE = new RegExp([
-  CI_FIXED_RE.source,
-  String.raw`\b(?:auth(?:entication|orization)?|login|sign[- ]?in|credentials?|token|access|iam|aws|gcp|pulumi|terraform|check)\b[^.!?\n]{0,40}\b(?:succeeded|successful(?:ly)?|now\s+works?|working|fixed|resolved|cleared|granted|restored|verified|passing|green)\b`,
-  String.raw`\b(?:successfully\s+(?:authenticated|logged\s+in|signed\s+in|authorized|applied|verified|completed)|successful\s+(?:auth(?:entication)?|aws|gcp|pulumi|terraform|iam)\s+\w+|(?:aws|gcp|auth|login)\s+check\s+(?:passed|succeeded))\b`
+  String.raw`\b(?:auth(?:entication|orization)?|login|sign[- ]?in|credentials?|token|access|iam|aws|gcp|pulumi|terraform)\b[^.!?\n]{0,40}\b(?:succeeded|successful(?:ly)?|now\s+works?|working|fixed|resolved|cleared|granted|restored|verified|passed|passing)\b`,
+  String.raw`\b(?:successfully\s+(?:authenticated|logged\s+in|signed\s+in|authorized|applied\s+(?:the\s+)?(?:shared\s+)?(?:pulumi|terraform|infra)|verified\s+(?:aws|gcp|iam|auth))|successful\s+(?:auth(?:entication)?|aws|gcp|pulumi|terraform|iam)\s+\w+|(?:aws|gcp|auth|login)\s+check\s+(?:passed|succeeded))\b`
 ].join("|"), "i");
 
 const ENV_OR_TOOL_SNAG_RE = new RegExp([
