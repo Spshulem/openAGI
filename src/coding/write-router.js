@@ -242,11 +242,18 @@ export class CodingWriteRouter {
         chat = freshChat;
         ({ runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat));
       }
+      const userProviderNorm = String(
+        chat.provider
+        ?? (typeof chat.executionBinding?.externalRef === "string" && chat.executionBinding.externalRef.startsWith("direct:")
+            ? chat.executionBinding.externalRef.split(":")[1]
+            : "")
+      ).toLowerCase();
       await this.store.appendEvent(chatId, {
         type: "message",
         role: "user",
         text,
         executedBy: `${chat.executionState}:${runnerKey}`,
+        ...(runnerKey === "direct" && userProviderNorm ? { sourceChannel: `direct:${userProviderNorm}` } : {}),
         sourceEventKey: `openagi:${chatId}:${requestId}:user`
       }, { dedupe: true });
 
