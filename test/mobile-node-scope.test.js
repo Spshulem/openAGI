@@ -99,7 +99,9 @@ test("every route the phone app needs is allowed", () => {
     ["GET", "/conversations/supervisor/messages"],
     ["GET", "/conversations/agent/turns"],
     ["GET", "/conversations/supervisor/turns"],
-    ["GET", "/lifelog/moments"]
+    ["GET", "/lifelog/moments"],
+    ["GET", "/voice/status"],
+    ["POST", "/voice/toggle"]
   ];
   for (const [method, pathname] of allowed) {
     assert.equal(isMobileRouteAllowed(method, pathname), true, `${method} ${pathname} should be allowed`);

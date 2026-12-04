@@ -131,7 +131,7 @@ test("mobile profile turns off a persisted copy of a dropped job", async () => {
 
 test("computer-use and coding routes are refused under mobile, served on desktop", async () => {
   await withApp({ OPENAGI_PROFILE: "mobile" }, async (base) => {
-    for (const [method, route] of [["GET", "/computer-use/log"], ["POST", "/computer-use/toggle"], ["GET", "/coding-agents"], ["POST", "/control/update"]]) {
+    for (const [method, route] of [["GET", "/computer-use/log"], ["POST", "/computer-use/toggle"], ["GET", "/voice/status"], ["POST", "/voice/toggle"], ["GET", "/coding-agents"], ["POST", "/control/update"]]) {
       const res = await fetch(`${base}${route}`, {
         method, headers: { "content-type": "application/json" }, body: method === "POST" ? "{}" : undefined
       });

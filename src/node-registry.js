@@ -311,6 +311,21 @@ export class NodeRegistry {
     return null;
   }
 
+  enrollmentForOwnerProxyToken(token) {
+    if (typeof token !== "string" || !/^[a-zA-Z0-9_-]{43}$/.test(token)) return null;
+    const actualHash = crypto.createHash("sha256").update(token, "utf8").digest("hex");
+    const actual = Buffer.from(actualHash, "hex");
+    const store = this._read();
+    for (const [nodeId, credential] of Object.entries(store.credentials)) {
+      if (typeof credential?.ownerProxyTokenHash !== "string") continue;
+      const expected = Buffer.from(credential.ownerProxyTokenHash, "hex");
+      if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) continue;
+      const { tokenHash: _tokenHash, ownerProxyTokenHash: _proxyHash, ...safe } = credential;
+      return { nodeId, ...safe, capabilities: sanitizeNodeCapabilities(safe.capabilities) };
+    }
+    return null;
+  }
+
   revoke(nodeId) {
     if (typeof nodeId !== "string" || !nodeId) return false;
     const store = this._read();
