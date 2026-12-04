@@ -41,7 +41,7 @@ const TOOL_NAMES = [
   "fleet_workspaces", "fleet_read_chat", "fleet_repo_status", "fleet_start_session",
   "fleet_batch_cards", "fleet_hierarchy", "fleet_portfolio", "fleet_dispatch_goal", "fleet_sync_themes", "fleet_organize_project",
   "fleet_switch_provider", "fleet_precedents",
-  "fleet_cleanup_candidates", "fleet_request_closeout", "fleet_archive_session", "fleet_deliver_secret",
+  "fleet_cleanup_candidates", "fleet_request_closeout", "fleet_archive_session", "fleet_session_lifecycle", "fleet_deliver_secret",
   ...ACTIVE_WORK_TOOL_NAMES
 ];
 const APPS = { conductor: "Conductor", codex: "Codex" };
@@ -995,6 +995,52 @@ export function registerFleetTools(registry, supervisor) {
           keys: args.keys,
           extraChecks: args.extraChecks ?? [],
           note: args.note ?? null
+        });
+      }
+    });
+  }
+  if (typeof supervisor.getSessionLifecycleAudit === "function") {
+    registry.register({
+      name: "fleet_session_lifecycle",
+      source: SOURCE,
+      needsConfirmation: true,
+      confirmationRequired: (args) => args?.action === "tag",
+      supervisorAutoApprove: true,
+      description:
+        "Audit or tag every discovered Paseo/coding session across the entire fleet (including dormant sessions older than 7 days) with an explicit lifecycle status (`active`, `needs_you`, `ready_to_merge`, `standing_project`, `stalled_needs_nudge`, `ready_to_archive`, `archived`) so zero sessions sit untagged in purgatory. Use `action: 'audit'` (default) to inspect counts and sessions by status, or `action: 'tag'` to mark a session as `standing_project` (keep open indefinitely), `finite`, or `clear`.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["audit", "tag"], description: "'audit' (default) or 'tag' to set/clear a session's lifecycle tag." },
+          status: { type: "string", enum: ["active", "needs_you", "ready_to_merge", "standing_project", "stalled_needs_nudge", "ready_to_archive", "archived"], description: "Filter audit rows to one lifecycle status." },
+          host: { type: "string", maxLength: 80, description: "Optional Paseo host/serverId filter." },
+          includeArchived: { type: "boolean", description: "Include already-archived sessions in audit output (default false)." },
+          limit: { type: "integer", minimum: 1, maximum: 200, description: "Max session rows returned (default 40)." },
+          key: { type: "string", maxLength: KEY_MAX, description: "Target session thread key (required for action='tag')." },
+          tag: { type: "string", enum: ["standing_project", "finite", "clear"], description: "Lifecycle tag to apply when action='tag'." },
+          note: { type: "string", maxLength: 200, description: "Optional note explaining why the session is a standing project." }
+        },
+        additionalProperties: false
+      },
+      handler: async (args = {}) => {
+        if (args.action === "tag") {
+          if (typeof supervisor.setSessionLifecycleTag !== "function") {
+            return { ok: false, error: "Session lifecycle tagging is not available." };
+          }
+          const key = String(args.key ?? "").trim();
+          if (!key) return { ok: false, error: "Pass `key` when action='tag'." };
+          if (!["standing_project", "finite", "clear"].includes(args.tag)) {
+            return { ok: false, error: "Pass `tag` as 'standing_project', 'finite', or 'clear'." };
+          }
+          const tag = args.tag === "clear" ? null : args.tag;
+          const entry = await supervisor.setSessionLifecycleTag(key, tag, { note: args.note ?? null, updatedBy: "owner" });
+          return { ok: true, tag: entry };
+        }
+        return await supervisor.getSessionLifecycleAudit({
+          status: args.status ?? null,
+          host: args.host ?? null,
+          includeArchived: args.includeArchived === true,
+          limit: Number.isInteger(args.limit) ? args.limit : 40
         });
       }
     });
