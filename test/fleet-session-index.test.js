@@ -433,3 +433,81 @@ test("PR #455 regressions: includeArchived=false filters lexical archived matche
   assert.equal(capReindex.response.status, 200);
   assert.equal(capReindex.response.body.ok, true);
 });
+
+test("PR #455 Round 2 regressions: initial user request >48 messages, Paseo ownership migration, embedder model invalidation, and persisted lifecycle roundtrip", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-session-r2-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-session-r2-home-"));
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  // 1. Persisted lifecycle states (ready_to_merge, needs_human) round-trip cleanly when re-audited.
+  const readyAudited = auditSessionRecord({ key: "codex:r1", title: "Ready PR", state: "ready_to_merge" });
+  assert.equal(readyAudited.status, "ready_to_merge");
+  const humanAudited = auditSessionRecord({ key: "codex:r2", title: "Needs decision", state: "needs_human" });
+  assert.equal(humanAudited.status, "needs_human");
+
+  // 2. Transcript with >48 messages preserves the initial user request in jobToBeDone & searchable excerpt.
+  const codexDir = path.join(home, ".codex", "sessions", "2026", "12", "04");
+  fs.mkdirSync(codexDir, { recursive: true });
+  const longId = "55555555-6666-7777-8888-999999999999";
+  const longFile = path.join(codexDir, `rollout-2026-12-04-${longId}.jsonl`);
+  const lines = [
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Build invoice_reconciliation_ledger nightly audit" }] } })
+  ];
+  for (let i = 0; i < 55; i += 1) {
+    lines.push(JSON.stringify({ type: "response_item", payload: { type: "message", role: i % 2 === 0 ? "assistant" : "user", content: [{ type: i % 2 === 0 ? "output_text" : "input_text", text: `Follow-up status message ${i}` }] } }));
+  }
+  fs.writeFileSync(longFile, lines.join("\n") + "\n");
+
+  const makeEmbedder = (model, dim) => ({
+    name: "openai",
+    model,
+    dim,
+    async embed(text) { return (await this.embedMany([text]))[0]; },
+    async embedMany(texts) {
+      return texts.map((text) => {
+        const vec = new Array(dim).fill(0);
+        const lower = String(text).toLowerCase();
+        if (/invoice|reconciliation|billing|payment/.test(lower)) vec[0] = 1;
+        else vec[dim - 1] = 1;
+        return vec;
+      });
+    }
+  });
+
+  const index1 = new FleetSessionIndex({ dir, embedder: makeEmbedder("text-embedding-3-small", 4) });
+  // Pre-seed native session with ready-needs-human status to confirm refresh preserves ready_to_merge.
+  await index1.indexThreads([{ key: `codex:${longId}`, kind: "codex", id: longId, title: "Invoice audit", state: "ready-needs-human" }]);
+
+  // First transcript scan stores under native key codex:<longId> and preserves initial user request + ready_to_merge.
+  const scanNative = await index1.refreshLocalTranscripts({ homeDir: home, force: true });
+  assert.equal(scanNative.updated, 1);
+  const nativeRec = await index1.getSession(`codex:${longId}`);
+  assert.equal(nativeRec.status, "ready_to_merge");
+  assert.match(nativeRec.jobToBeDone, /invoice_reconciliation_ledger/i);
+  const longHit = await index1.searchHybrid("invoice_reconciliation_ledger", { limit: 5 });
+  assert.equal(longHit.results[0]?.key, `codex:${longId}`);
+
+  // 3. Reconcile ownership when Paseo mapping later appears for an unchanged transcript file:
+  // must NOT skip via mtime cache, and must migrate/delete the obsolete native record.
+  const paseoMap = new Map([[longId, { id: "agent_inv", serverId: "srv1", title: "Invoice Ledger", provider: "codex", status: "idle", archived: false }]]);
+  const scanMigrated = await index1.refreshLocalTranscripts({ homeDir: home, paseoByNativeId: paseoMap, force: true });
+  assert.equal(scanMigrated.skippedCached, 0);
+  assert.equal(scanMigrated.updated, 1);
+  assert.equal(await index1.getSession(`codex:${longId}`), null, "obsolete native key must be removed after Paseo link migration");
+  const migratedRec = await index1.getSession("paseo:srv1.agent_inv");
+  assert.ok(migratedRec);
+  assert.match(migratedRec.jobToBeDone, /invoice_reconciliation_ledger/i);
+  index1.close();
+
+  // 4. Reopening with a different embedding model/dimension invalidates old vectors and re-embeds cleanly.
+  const index2 = new FleetSessionIndex({ dir, embedder: makeEmbedder("text-embedding-3-large", 8) });
+  t.after(() => index2.close());
+  const reembedded = await index2.indexThreads([], { embedBudget: 10 });
+  assert.equal(reembedded.embedded, 1);
+  const semAfterModelChange = await index2.searchHybrid("customer payment", { limit: 5 });
+  assert.equal(semAfterModelChange.results[0]?.key, "paseo:srv1.agent_inv");
+  assert.ok(semAfterModelChange.results[0].matchSignals.includes("semantic_openai"));
+});

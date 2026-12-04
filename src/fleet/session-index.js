@@ -104,10 +104,20 @@ function normalizeLifecycleStatus(thread) {
   const state = String(thread?.state ?? thread?.agentStatus ?? "").trim().toLowerCase();
   if (thread?.archived || state === "archived") return "archived";
   if (thread?.live || state === "running" || state === "working") return "running";
-  if (state === "ready-needs-human" || state === "merge_ready") return "ready_to_merge";
-  if (state === "needs-human" || state === "waiting" || state === "blocked") return "needs_human";
+  if (state === "ready_to_merge" || state === "ready-needs-human" || state === "merge_ready") return "ready_to_merge";
+  if (state === "needs_human" || state === "needs-human" || state === "waiting" || state === "blocked") return "needs_human";
   if (state === "done" || state === "closed" || state === "completed") return "done";
   return "idle";
+}
+
+function embedderIdentity(embedder) {
+  const base = String(embedder?.name ?? "hash-bag").trim() || "hash-bag";
+  const model = typeof embedder?.model === "string" && embedder.model.trim() ? embedder.model.trim() : null;
+  const dim = Number.isInteger(embedder?.dim) && embedder.dim > 0 ? embedder.dim : null;
+  const parts = [base];
+  if (model) parts.push(model);
+  if (dim) parts.push(`d${dim}`);
+  return parts.join(":");
 }
 
 function extractPrRefsFromText(text) {
@@ -331,30 +341,41 @@ export function auditSessionRecord(thread, { cards = [], activeWork = [], transc
 }
 
 // Extract human-readable user/assistant messages from Claude / Codex / Paseo JSONL
-// lines (inspired by Paseo's conversation-search server/messages.ts).
-export function extractTranscriptMessages(rawText, { isMarkdown = false } = {}) {
-  if (!rawText) return [];
+// lines (inspired by Paseo's conversation-search server/messages.ts), preserving
+// the initial user prompt even when a long session exceeds MAX_TRANSCRIPT_MESSAGES.
+export function extractTranscriptParts(rawText, { isMarkdown = false } = {}) {
+  if (!rawText) return { initialUserPrompt: "", messages: [], lastMessage: "" };
   if (isMarkdown) {
-    return String(rawText)
-      .split(/^## (?:User|Assistant)\s*$/m)
-      .slice(1)
-      .map((part) => redactSecrets(part.trim()))
-      .filter(Boolean)
-      .slice(-MAX_TRANSCRIPT_MESSAGES)
-      .map((text) => text.slice(0, 2000));
+    const entries = [];
+    const re = /^## (User|Assistant)\s*$/gm;
+    const matches = [...String(rawText).matchAll(re)];
+    for (let i = 0; i < matches.length; i += 1) {
+      const role = matches[i][1].toLowerCase();
+      const start = matches[i].index + matches[i][0].length;
+      const end = i + 1 < matches.length ? matches[i + 1].index : String(rawText).length;
+      const clean = redactSecrets(String(rawText).slice(start, end).trim()).slice(0, 2000);
+      if (clean && entries.at(-1)?.text !== clean) entries.push({ role, text: clean });
+    }
+    const initialUserPrompt = entries.find((e) => e.role === "user")?.text ?? entries[0]?.text ?? "";
+    const recent = entries.slice(-MAX_TRANSCRIPT_MESSAGES).map((e) => e.text);
+    return { initialUserPrompt, messages: recent, lastMessage: recent.at(-1) ?? "" };
   }
-  const messages = [];
+  const entries = [];
   for (const line of String(rawText).split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) continue;
     let obj;
     try { obj = JSON.parse(trimmed); } catch { continue; }
     let content = null;
+    let role = null;
     if ((obj.type === "user" || obj.type === "assistant") && obj.message) {
+      role = obj.type;
       content = obj.message.content;
     } else if (obj.type === "response_item" && obj.payload?.type === "message" && ["user", "assistant"].includes(obj.payload.role ?? "")) {
+      role = obj.payload.role;
       content = obj.payload.content;
     } else if (obj.type === "event_msg" && ["user_message", "agent_message"].includes(obj.payload?.type ?? "")) {
+      role = obj.payload.type === "user_message" ? "user" : "assistant";
       content = obj.payload.message;
     }
     let text = "";
@@ -369,9 +390,15 @@ export function extractTranscriptMessages(rawText, { isMarkdown = false } = {}) 
     }
     if (!text) continue;
     const clean = redactSecrets(text).slice(0, 2000);
-    if (messages.at(-1) !== clean) messages.push(clean);
+    if (entries.at(-1)?.text !== clean) entries.push({ role: role ?? "assistant", text: clean });
   }
-  return messages.slice(-MAX_TRANSCRIPT_MESSAGES);
+  const initialUserPrompt = entries.find((e) => e.role === "user")?.text ?? entries[0]?.text ?? "";
+  const recent = entries.slice(-MAX_TRANSCRIPT_MESSAGES).map((e) => e.text);
+  return { initialUserPrompt, messages: recent, lastMessage: recent.at(-1) ?? "" };
+}
+
+export function extractTranscriptMessages(rawText, options = {}) {
+  return extractTranscriptParts(rawText, options).messages;
 }
 
 function readBoundedTail(filePath, maxBytes = TRANSCRIPT_WINDOW_BYTES) {
@@ -616,7 +643,8 @@ export class FleetSessionIndex {
 
   async stats() {
     await this.ready;
-    if (this.closed) return { total: 0, embedded: 0, withTranscript: 0, embedder: this.embedder?.name ?? "hash-bag", backend: "closed" };
+    const embedder = embedderIdentity(this.embedder ?? this.hashFallback);
+    if (this.closed) return { total: 0, embedded: 0, withTranscript: 0, embedder, backend: "closed" };
     if (this.fallback || !this.db) {
       const rows = [...this.memoryRows.values()];
       return {
@@ -624,7 +652,7 @@ export class FleetSessionIndex {
         embedded: this.memoryEmbeddings.size,
         withTranscript: rows.filter((r) => r.transcriptExcerpt?.length > 0).length,
         lastLocalScanAt: this.lastLocalScanAt ? new Date(this.lastLocalScanAt).toISOString() : null,
-        embedder: this.embedder?.name ?? "hash-bag",
+        embedder,
         backend: "json"
       };
     }
@@ -642,7 +670,7 @@ export class FleetSessionIndex {
       withTranscript: Number(row?.with_transcript ?? 0),
       lastIndexedAt: row?.last_indexed_at ?? null,
       lastLocalScanAt: this.lastLocalScanAt ? new Date(this.lastLocalScanAt).toISOString() : null,
-      embedder: this.embedder?.name ?? "hash-bag",
+      embedder,
       backend: "sqlite"
     };
   }
@@ -790,7 +818,7 @@ export class FleetSessionIndex {
   async _ensureEmbeddings(records, { embedBudget = 40, includePersistedMissing = true } = {}) {
     if (this.closed || embedBudget <= 0) return 0;
     const activeEmbedder = this.embedder ?? this.hashFallback;
-    const embedderName = activeEmbedder.name ?? "hash-bag";
+    const embedderName = embedderIdentity(activeEmbedder);
 
     const existing = new Map();
     if (this.fallback || !this.db) {
@@ -841,7 +869,7 @@ export class FleetSessionIndex {
       vectors = await activeEmbedder.embedMany(needed.map((n) => n.text));
     } catch {
       // Never block indexing if remote embeddings fail or hit budget; fall back to local hash embeddings.
-      usedEmbedderName = this.hashFallback.name;
+      usedEmbedderName = embedderIdentity(this.hashFallback);
       vectors = await this.hashFallback.embedMany(needed.map((n) => n.text));
     }
     if (!Array.isArray(vectors) || vectors.length !== needed.length || this.closed) return 0;
@@ -935,85 +963,116 @@ export class FleetSessionIndex {
     const cachedMeta = new Map();
     if (this.fallback || !this.db) {
       for (const row of this.memoryRows.values()) {
-        if (row.transcriptPath) cachedMeta.set(row.transcriptPath, { mtimeMs: row.transcriptMtimeMs, size: row.transcriptSize });
+        if (row.transcriptPath) {
+          cachedMeta.set(row.transcriptPath, { key: row.key, mtimeMs: row.transcriptMtimeMs, size: row.transcriptSize });
+        }
       }
     } else {
-      for (const row of this.db.prepare(`SELECT transcript_path, transcript_mtime_ms, transcript_size FROM sessions WHERE transcript_path IS NOT NULL`).all()) {
-        cachedMeta.set(row.transcript_path, { mtimeMs: row.transcript_mtime_ms, size: row.transcript_size });
+      for (const row of this.db.prepare(`SELECT key, transcript_path, transcript_mtime_ms, transcript_size FROM sessions WHERE transcript_path IS NOT NULL`).all()) {
+        cachedMeta.set(row.transcript_path, { key: row.key, mtimeMs: row.transcript_mtime_ms, size: row.transcript_size });
       }
     }
 
     let updated = 0;
     let skippedCached = 0;
     const touchedRecords = [];
-    const writeRecord = (rec, fileMeta) => {
+    const deleteObsoleteKeySync = (oldKey) => {
+      if (!oldKey) return;
+      if (this.fallback || !this.db) {
+        this.memoryRows.delete(oldKey);
+        this.memoryEmbeddings.delete(oldKey);
+      } else {
+        this.db.prepare(`DELETE FROM sessions WHERE key = ?`).run(oldKey);
+        this.db.prepare(`DELETE FROM sessions_fts WHERE key = ?`).run(oldKey);
+        this.db.prepare(`DELETE FROM session_embeddings WHERE key = ?`).run(oldKey);
+      }
+    };
+    const writeRecord = (rec, fileMeta, obsoleteKeys = []) => {
+      for (const oldKey of obsoleteKeys) {
+        if (oldKey && oldKey !== rec.key) deleteObsoleteKeySync(oldKey);
+      }
       if (this._upsertRowSync(rec, fileMeta)) updated += 1;
       touchedRecords.push(rec);
     };
 
     const pendingWrites = [];
     for (const file of files) {
+      const linked = paseoByNativeId.get(file.sessionId) ?? null;
+      const nativeKey = `${file.provider}:${file.sessionId}`;
+      const key = linked ? `paseo:${linked.serverId}.${linked.id}` : nativeKey;
       const prev = cachedMeta.get(file.filePath);
-      if (prev && prev.mtimeMs === file.mtimeMs && prev.size === file.size) {
+      if (prev && prev.key === key && prev.mtimeMs === file.mtimeMs && prev.size === file.size) {
         skippedCached += 1;
         continue;
       }
       const sample = readBoundedTail(file.filePath);
       if (!sample?.text) continue;
-      const messages = extractTranscriptMessages(sample.text);
-      if (messages.length === 0) continue;
-      const excerpt = messages.join("\n").slice(-MAX_TRANSCRIPT_EXCERPT_CHARS);
+      const { initialUserPrompt, messages, lastMessage } = extractTranscriptParts(sample.text);
+      if (messages.length === 0 && !initialUserPrompt) continue;
+      const firstMsg = initialUserPrompt || messages[0] || "";
+      const lastMsg = lastMessage || messages.at(-1) || "";
+      const recentJoined = messages.join("\n");
+      let excerpt;
+      if (firstMsg && !recentJoined.includes(firstMsg)) {
+        const tailBudget = Math.max(1000, MAX_TRANSCRIPT_EXCERPT_CHARS - firstMsg.length - 1);
+        excerpt = `${firstMsg}\n${recentJoined.slice(-tailBudget)}`.slice(0, MAX_TRANSCRIPT_EXCERPT_CHARS);
+      } else {
+        excerpt = recentJoined.slice(-MAX_TRANSCRIPT_EXCERPT_CHARS);
+      }
       const prRefs = extractPrRefsFromText(sample.text);
-      const linked = paseoByNativeId.get(file.sessionId) ?? null;
-      const key = linked ? `paseo:${linked.serverId}.${linked.id}` : `${file.provider}:${file.sessionId}`;
-      const firstMsg = messages[0] ?? "";
-      const lastMsg = messages.at(-1) ?? "";
-      const prevRow = this.fallback || !this.db
-        ? this.memoryRows.get(key)
-        : this._rowFromDb(this.db.prepare(`SELECT * FROM sessions WHERE key = ?`).get(key));
-      const mergedPrRefs = [...new Set([...prRefs, ...(prevRow?.prRefs ?? [])])].slice(0, 10);
+      const readRow = (k) => (this.fallback || !this.db
+        ? this.memoryRows.get(k)
+        : this._rowFromDb(this.db.prepare(`SELECT * FROM sessions WHERE key = ?`).get(k)));
+      const prevRow = readRow(key);
+      const oldRow = prev?.key && prev.key !== key ? readRow(prev.key) : (linked ? readRow(nativeKey) : null);
+      const obsoleteKeys = [];
+      if (prev?.key && prev.key !== key) obsoleteKeys.push(prev.key);
+      if (linked && oldRow && oldRow.key !== key && !obsoleteKeys.includes(oldRow.key)) obsoleteKeys.push(oldRow.key);
+      const mergedPrRefs = [...new Set([...prRefs, ...(prevRow?.prRefs ?? []), ...(oldRow?.prRefs ?? [])])].slice(0, 10);
       const thread = {
         key,
-        kind: linked ? "paseo" : (prevRow?.kind || file.provider),
+        kind: linked ? "paseo" : (prevRow?.kind || oldRow?.kind || file.provider),
         id: linked ? linked.id : file.sessionId,
-        title: linked?.title || prevRow?.title || cleanLine(firstMsg, 110) || `${file.provider} session ${file.sessionId.slice(0, 8)}`,
-        workspace: linked?.workspaceName || prevRow?.workspace || (linked?.cwd ? path.basename(linked.cwd) : null),
-        repo: prRefs[0]?.split("#")[0] ?? prevRow?.repo ?? null,
-        branch: prevRow?.branch ?? null,
-        pr: prevRow?.prTitle && mergedPrRefs[0] ? { ref: mergedPrRefs[0], title: prevRow.prTitle } : null,
+        title: linked?.title || prevRow?.title || oldRow?.title || cleanLine(firstMsg, 110) || `${file.provider} session ${file.sessionId.slice(0, 8)}`,
+        workspace: linked?.workspaceName || prevRow?.workspace || oldRow?.workspace || (linked?.cwd ? path.basename(linked.cwd) : null),
+        repo: prRefs[0]?.split("#")[0] ?? prevRow?.repo ?? oldRow?.repo ?? null,
+        branch: prevRow?.branch ?? oldRow?.branch ?? null,
+        pr: (prevRow?.prTitle || oldRow?.prTitle) && mergedPrRefs[0] ? { ref: mergedPrRefs[0], title: prevRow?.prTitle || oldRow?.prTitle } : null,
         prRefs: mergedPrRefs,
-        state: linked?.archived || file.archived ? "archived" : (linked?.status || prevRow?.status || "idle"),
-        live: Boolean(linked?.status === "running" || prevRow?.live),
+        state: linked?.archived || file.archived ? "archived" : (linked?.status || prevRow?.status || oldRow?.status || "idle"),
+        live: Boolean(linked?.status === "running" || prevRow?.live || oldRow?.live),
         archived: Boolean(linked?.archived || file.archived),
-        lastActivityAt: linked?.updatedAt ?? prevRow?.lastActivityAt ?? new Date(file.mtimeMs).toISOString(),
+        lastActivityAt: linked?.updatedAt ?? prevRow?.lastActivityAt ?? oldRow?.lastActivityAt ?? new Date(file.mtimeMs).toISOString(),
         lastUserText: firstMsg,
         lastOwnerText: firstMsg,
         lastAgentText: lastMsg,
         lastAgentFull: excerpt,
-        openChat: prevRow?.openChat ?? null,
+        openChat: prevRow?.openChat ?? oldRow?.openChat ?? null,
         meta: {
+          ...(oldRow?.meta ?? {}),
           ...(prevRow?.meta ?? {}),
-          provider: linked?.provider || prevRow?.provider || file.provider,
-          serverId: linked?.serverId ?? prevRow?.meta?.serverId ?? null,
+          provider: linked?.provider || prevRow?.provider || oldRow?.provider || file.provider,
+          serverId: linked?.serverId ?? prevRow?.meta?.serverId ?? oldRow?.meta?.serverId ?? null,
           file: file.filePath,
-          aliases: [`${file.provider}:${file.sessionId}`]
+          aliases: [nativeKey]
         }
       };
       const record = auditSessionRecord(thread, { transcriptExcerpt: excerpt });
       pendingWrites.push({
         record,
-        fileMeta: { transcriptPath: file.filePath, transcriptMtimeMs: sample.mtimeMs, transcriptSize: sample.size }
+        fileMeta: { transcriptPath: file.filePath, transcriptMtimeMs: sample.mtimeMs, transcriptSize: sample.size },
+        obsoleteKeys
       });
     }
 
     if (pendingWrites.length > 0) {
       if (this.fallback || !this.db) {
-        for (const item of pendingWrites) writeRecord(item.record, item.fileMeta);
-        if (updated > 0) this._persistFallback();
+        for (const item of pendingWrites) writeRecord(item.record, item.fileMeta, item.obsoleteKeys);
+        if (updated > 0 || pendingWrites.some((w) => w.obsoleteKeys.length > 0)) this._persistFallback();
       } else {
         this.db.exec("BEGIN");
         try {
-          for (const item of pendingWrites) writeRecord(item.record, item.fileMeta);
+          for (const item of pendingWrites) writeRecord(item.record, item.fileMeta, item.obsoleteKeys);
           this.db.exec("COMMIT");
         } catch (err) {
           try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
@@ -1095,7 +1154,8 @@ export class FleetSessionIndex {
     // 2. Semantic cosine retrieval over indexed description embeddings.
     const semanticScores = new Map();
     const activeEmbedder = this.embedder ?? this.hashFallback;
-    const preferredName = activeEmbedder.name ?? "hash-bag";
+    const preferredName = embedderIdentity(activeEmbedder);
+    const hashName = embedderIdentity(this.hashFallback);
     let storedEmbeddings = [];
     if (allRowsByKey.size > 0) {
       if (this.fallback || !this.db) {
@@ -1117,14 +1177,15 @@ export class FleetSessionIndex {
       try { queryVecPreferred = await activeEmbedder.embed(cleanQuery); } catch { queryVecPreferred = null; }
     }
     let queryVecHash = null;
-    if (byEmbedder.has(this.hashFallback.name) || !queryVecPreferred) {
+    if (byEmbedder.has(hashName) || byEmbedder.has(this.hashFallback.name) || !queryVecPreferred) {
       queryVecHash = await this.hashFallback.embed(cleanQuery);
     }
 
     const semanticRanked = [];
+    const scoredKeys = new Set();
     for (const [embName, rows] of byEmbedder.entries()) {
       const qVec = embName === preferredName && queryVecPreferred ? queryVecPreferred
-        : embName === this.hashFallback.name ? queryVecHash
+        : (embName === hashName || embName === this.hashFallback.name) ? queryVecHash
         : null;
       if (!qVec) continue;
       for (const row of rows) {
@@ -1133,21 +1194,21 @@ export class FleetSessionIndex {
           try { vec = JSON.parse(row.vector_json); } catch { continue; }
         }
         if (!Array.isArray(vec) || vec.length !== qVec.length) continue;
+        scoredKeys.add(row.key);
         const sim = cosine(qVec, vec);
         if (sim >= minSemanticScore) {
           semanticRanked.push({ key: row.key, sim, embedder: embName });
         }
       }
     }
-    // Also compute lightweight local hash similarity for any indexed row not yet embedded.
+    // Also compute lightweight local hash similarity for any indexed row not yet embedded with a compatible vector.
     if (queryVecHash && allRowsByKey.size <= 1500) {
-      const hasAnyEmb = new Set(storedEmbeddings.map((e) => e.key));
       for (const [key, rec] of allRowsByKey) {
-        if (hasAnyEmb.has(key)) continue;
+        if (scoredKeys.has(key)) continue;
         const vec = await this.hashFallback.embed(rec.description || rec.title);
         const sim = cosine(queryVecHash, vec);
         if (sim >= minSemanticScore) {
-          semanticRanked.push({ key, sim, embedder: this.hashFallback.name });
+          semanticRanked.push({ key, sim, embedder: hashName });
         }
       }
     }
@@ -1186,8 +1247,9 @@ export class FleetSessionIndex {
         score += 1.0 / (25 + fts.rank) * 40 + (fts.lexicalScore ?? 0.4) * 3.0;
       }
       if (sem) {
-        signals.push(sem.embedder === "openai" ? "semantic_openai" : "semantic");
-        const semWeight = sem.embedder === "openai" ? 5.5 : 3.2;
+        const isOpenAi = sem.embedder === "openai" || String(sem.embedder).startsWith("openai:");
+        signals.push(isOpenAi ? "semantic_openai" : "semantic");
+        const semWeight = isOpenAi ? 5.5 : 3.2;
         score += (1.0 / (25 + sem.rank) * 30) + sem.sim * semWeight;
       }
 
