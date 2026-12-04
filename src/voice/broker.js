@@ -53,6 +53,11 @@ export function voiceEnabled(env = process.env) {
   return ["1", "true", "on", "yes"].includes(String(env.OPENAGI_VOICE ?? "").trim().toLowerCase());
 }
 
+// Opt-in local wake-word trigger for owner Mac On Call (stays off by default).
+export function voiceWakeWordEnabled(env = process.env) {
+  return ["1", "true", "on", "yes"].includes(String(env.OPENAGI_VOICE_WAKE_WORD ?? "").trim().toLowerCase());
+}
+
 // The mini realtime model calls tools unreliably, so it is never used.
 export function voiceModel(env = process.env) {
   const name = String(env.OPENAGI_VOICE_MODEL ?? "").trim();

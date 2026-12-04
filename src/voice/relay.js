@@ -17,7 +17,7 @@ import { ownerPrincipal } from "../owner-authority.js";
 import { EVEN_G2_PLATFORM } from "../integrations/g2-channel.js";
 import { MOBILE_PLATFORM } from "../mobile-node.js";
 import { createResampler } from "./audio.js";
-import { VOICE_RATE, voiceEnabled } from "./broker.js";
+import { VOICE_RATE, voiceEnabled, voiceWakeWordEnabled } from "./broker.js";
 
 export const VOICE_PATH = "/nodes/voice";
 export const VOICE_PROTOCOL = "openagi-voice";
@@ -153,8 +153,16 @@ export function attachVoiceRelay({ nodeRegistry, getAuthToken = () => null, crea
 
     async function start(control) {
       if (session || starting) return fail("Voice session already started.");
-      if (control.gesture === "wake") return fail("A wake word never opens a voice session; use the hotkey, mic button or a tap.", "gesture");
-      if (!GESTURES.has(control.gesture)) return fail("Start needs the owner's gesture: hotkey, mic, button or tap.", "gesture");
+      if (control.gesture === "wake") {
+        if (device.kind !== "owner") {
+          return fail("A wake word never opens a voice session; use the hotkey, mic button or a tap.", "gesture");
+        }
+        if (!voiceWakeWordEnabled(env)) {
+          return fail("Local wake word is off on the hub. Set OPENAGI_VOICE_WAKE_WORD=1 on the hub, or use Talk / Hands-Free.", "gesture");
+        }
+      } else if (!GESTURES.has(control.gesture)) {
+        return fail("Start needs the owner's gesture: hotkey, mic, button or tap.", "gesture");
+      }
       const wantsHandsFree = control.mode === undefined ? handsFree : control.mode === "handsfree";
       if (wantsHandsFree && !device.handsFreeAllowed) return fail("Hands-free is not available on this device.", "mode");
       starting = true;
