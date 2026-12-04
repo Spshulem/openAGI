@@ -220,34 +220,15 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     getOrigin: () => getPublicUrl() ? new URL(getPublicUrl()).origin : `http://127.0.0.1:${server.address()?.port ?? port}` });
   const nodeControlBroker = options.nodeControlBroker ?? new NodeControlBroker(options.nodeControlOptions);
   const localIdentity = readOrCreateIdentity(dataDir);
+  const lazyCodingStore = new Proxy({}, {
+    get(_target, prop) {
+      const target = getCodingStore();
+      const value = target[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+  });
   const codingRoute = createCodingRoute({
-    store: {
-      listProjects: (...a) => getCodingStore().listProjects(...a),
-      listWorkspaces: (...a) => getCodingStore().listWorkspaces(...a),
-      listChats: (...a) => getCodingStore().listChats(...a),
-      listAllChats: (...a) => getCodingStore().listAllChats(...a),
-      getChat: (...a) => getCodingStore().getChat(...a),
-      updateChat: (...a) => getCodingStore().updateChat(...a),
-      createChat: (...a) => getCodingStore().createChat(...a),
-      upsertProject: (...a) => getCodingStore().upsertProject(...a),
-      upsertWorkspace: (...a) => getCodingStore().upsertWorkspace(...a),
-      resolveProvenance: (...a) => getCodingStore().resolveProvenance(...a),
-      linkProvenance: (...a) => getCodingStore().linkProvenance(...a),
-      appendEvent: (...a) => getCodingStore().appendEvent(...a),
-      readEvents: (...a) => getCodingStore().readEvents(...a),
-      readAllEvents: (...a) => getCodingStore().readAllEvents(...a),
-      writeArtifact: (...a) => getCodingStore().writeArtifact(...a),
-      search: (...a) => getCodingStore().search(...a),
-      getWatermark: (...a) => getCodingStore().getWatermark(...a),
-      saveWatermark: (...a) => getCodingStore().saveWatermark(...a),
-      saveImportJob: (...a) => getCodingStore().saveImportJob(...a),
-      getImportJob: (...a) => getCodingStore().getImportJob(...a),
-      listImportJobs: (...a) => getCodingStore().listImportJobs(...a),
-      get chatsDir() { return getCodingStore().chatsDir; },
-      get provenanceMap() { return getCodingStore().provenanceMap; },
-      get watermarks() { return getCodingStore().watermarks; },
-      _saveProvenanceMap: () => getCodingStore()._saveProvenanceMap()
-    },
+    store: lazyCodingStore,
     dataDir,
     nodeDispatch: (nodeId, capability, operation, payload, opts) => nodeControlBroker.dispatch(nodeId, capability, operation, payload, opts),
     localHostNodeId: () => localIdentity.nodeId,

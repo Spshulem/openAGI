@@ -696,30 +696,21 @@ export async function pullRemoteImport({
       let project = null;
       let workspace = null;
       const upsertOwnership = () => {
-        const existingWs = (m.workspace?.cwd || m.workspace?.externalWorkspaceId)
-          ? store.findWorkspace({
+        const sharedOwner = (m.workspace?.cwd || m.workspace?.externalWorkspaceId)
+          ? store.resolveSharedWorkspaceOwner?.({
               hostNodeId,
               cwd: m.workspace.cwd ?? null,
-              externalWorkspaceId: m.workspace.externalWorkspaceId ?? null
-            })
+              externalWorkspaceId: m.workspace.externalWorkspaceId ?? null,
+              excludeChatId: chatId
+            }) ?? null
           : null;
-        const existingWsProject = existingWs?.projectId ? store.projects.get(existingWs.projectId) ?? null : null;
-        const wsOwnedByOtherChat = Boolean(
-          existingWs && existingWsProject && [...store.chatsCache.values()].some(
-            (other) => other.workspaceId === existingWs.workspaceId
-              && other.projectId === existingWs.projectId
-              && (!chatId || other.chatId !== chatId)
-          )
-        );
 
-        project = wsOwnedByOtherChat
-          ? existingWsProject
-          : store.upsertProject({
-              repoSlug: m.project?.repoSlug ?? null,
-              name: m.project?.name ?? "General",
-              rootPath: m.project?.rootPath ?? null,
-              hostNodeId
-            });
+        project = sharedOwner?.project ?? store.upsertProject({
+          repoSlug: m.project?.repoSlug ?? null,
+          name: m.project?.name ?? "General",
+          rootPath: m.project?.rootPath ?? null,
+          hostNodeId
+        });
         workspace = m.workspace?.cwd || m.workspace?.externalWorkspaceId
           ? store.upsertWorkspace({
               projectId: project.projectId,

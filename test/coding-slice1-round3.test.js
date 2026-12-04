@@ -1981,4 +1981,31 @@ test("PR #426 round-20 regressions: distinct standalone sessions preserve shared
   const metaFile = JSON.parse(fs.readFileSync(path.join(outDir, exportedChat.files.meta), "utf8"));
   assert.equal(metaFile.model, "gpt-5.4-codex");
   assert.equal(metaFile.metadata?.customFlag, "keep-me-20");
+
+  // 3. Hosted HTTP POST /coding/api/import/run works end-to-end through the lazy hosted store proxy!
+  const { createHostedInterface } = await import("../src/hosted-interface.js");
+  const hostedDataDir = path.join(tmp, "hosted-imp-20");
+  fs.mkdirSync(hostedDataDir, { recursive: true });
+  const hostedRuntime = { tools: { register() {}, unregister() {} } };
+  const app = createHostedInterface(hostedRuntime, {
+    host: "127.0.0.1",
+    port: 0,
+    tickerMs: 0,
+    dataDir: hostedDataDir,
+    authToken: "tok-s1-20",
+    nodeControlEnabled: false,
+    codingImporterOptions: { roots: { paseoHome, claudeHome }, claudeBinaryAvailable: true }
+  });
+  const srv = await app.listen();
+  t.after(() => app.close());
+  const baseUrl = srv.url ?? `http://127.0.0.1:${srv.port}`;
+  const imp1 = await fetch(`${baseUrl}/coding/api/import/run`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer tok-s1-20" },
+    body: JSON.stringify({ sources: ["paseo", "claude"] })
+  });
+  assert.equal(imp1.status, 200, `hosted import/run must return 200, got ${imp1.status}`);
+  const impBody = await imp1.json();
+  assert.equal(impBody.job?.status, "completed");
+  assert.equal(impBody.job?.counts?.newChats, 2);
 });

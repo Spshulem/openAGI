@@ -680,6 +680,19 @@ export class CodingStore {
     return null;
   }
 
+  resolveSharedWorkspaceOwner({ hostNodeId = "local", cwd = null, externalWorkspaceId = null, excludeChatId = null } = {}) {
+    const existingWs = this.findWorkspace({ hostNodeId, cwd, externalWorkspaceId });
+    if (!existingWs?.projectId) return null;
+    const project = this.projects.get(existingWs.projectId) ?? null;
+    if (!project) return null;
+    const ownedByOtherChat = [...this.chatsCache.values()].some(
+      (other) => other.workspaceId === existingWs.workspaceId
+        && other.projectId === existingWs.projectId
+        && (!excludeChatId || other.chatId !== excludeChatId)
+    );
+    return ownedByOtherChat ? { workspace: existingWs, project } : null;
+  }
+
   upsertWorkspace({
     workspaceId = null,
     projectId,
