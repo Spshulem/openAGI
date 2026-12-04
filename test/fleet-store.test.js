@@ -53,6 +53,19 @@ test("an archived replacement claim cannot delete a newer live link", (t) => {
   assert.equal(store.providerFailoverFor(source)?.newKey, "paseo:srv.old");
 });
 
+test("an archived replacement claim validates the terminal continuation in a chain", (t) => {
+  const dir = tempDir(t);
+  const store = new FleetStore({ dir });
+  const source = "paseo:srv.chain-a";
+  store.recordProviderFailover(source, { newKey: "paseo:srv.chain-b", failureSig: "a" });
+  store.recordProviderFailover("paseo:srv.chain-b", { newKey: "paseo:srv.chain-c", failureSig: "b" });
+  assert.equal(store.claimFailoverIntent(source, {
+    replaceArchived: true,
+    archivedLinkKey: "paseo:srv.chain-c"
+  }).claimed, true);
+  assert.equal(store.providerFailoverFor(source), null);
+});
+
 test("refreshing a failover claim preserves sourceHealth and usage references", (t) => {
   const dir = tempDir(t);
   const first = new FleetStore({ dir });

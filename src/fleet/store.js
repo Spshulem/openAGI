@@ -2695,8 +2695,15 @@ export class FleetStore {
       preserveMap("usage");
       this.state = refreshed;
       if (this.providerFailoverFor(key)) {
-        const link = this.providerFailoverFor(key);
-        if (!replaceArchived || !archivedLinkKey || link.newKey !== String(archivedLinkKey)) {
+        let terminalKey = key;
+        const visited = new Set([key]);
+        while (this.providerFailoverFor(terminalKey)?.newKey) {
+          const next = String(this.providerFailoverFor(terminalKey).newKey);
+          if (visited.has(next)) break;
+          visited.add(next);
+          terminalKey = next;
+        }
+        if (!replaceArchived || !archivedLinkKey || terminalKey !== String(archivedLinkKey)) {
           return { claimed: false, status: "linked" };
         }
         delete this.state.providerFailovers[key];

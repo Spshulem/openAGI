@@ -198,7 +198,7 @@ export async function readHostModelUsageCounts(api) {
   return counts;
 }
 
-export function selectBestPaseoModel(providerEntry, { usageCounts = null, preferredModelId = null } = {}) {
+export function selectBestPaseoModel(providerEntry, { usageCounts = null, preferredModelId = null, excludeModelIds = [] } = {}) {
   const rawModels = Array.isArray(providerEntry?.models)
     ? providerEntry.models.filter((m) => m?.id && m?.isSelectable !== false)
     : [];
@@ -209,9 +209,12 @@ export function selectBestPaseoModel(providerEntry, { usageCounts = null, prefer
   // when 5.x+ models exist in the catalog, even if an older CLI marks 4.7 isDefault.
   const hasGen5PlusClaude = provider === "claude"
     && rawModels.some((m) => /(?:opus|sonnet|haiku|fable)-[5-9]\b/.test(String(m.id).toLowerCase()));
-  const candidates = hasGen5PlusClaude
+  const deprecatedFiltered = hasGen5PlusClaude
     ? rawModels.filter((m) => !/(?:opus|sonnet|haiku)-4\b/.test(String(m.id).toLowerCase()))
     : rawModels;
+  const excluded = new Set((Array.isArray(excludeModelIds) ? excludeModelIds : [excludeModelIds])
+    .map((id) => String(id ?? "").trim().toLowerCase()).filter(Boolean));
+  const candidates = deprecatedFiltered.filter((m) => !excluded.has(String(m.id).toLowerCase()));
 
   const pref = typeof preferredModelId === "string" ? preferredModelId.trim().toLowerCase() : "";
   if (pref) {
@@ -319,8 +322,8 @@ export function resolveModelThinkingOptionId(modelObj, requestedEffort, fallback
   return fuzzy?.id ? String(fuzzy.id) : String(opts[opts.length - 1].id);
 }
 
-function selectPreferredModel(providerEntry, usageCounts = null, preferredModelId = null) {
-  return selectBestPaseoModel(providerEntry, { usageCounts, preferredModelId });
+function selectPreferredModel(providerEntry, usageCounts = null, preferredModelId = null, options = {}) {
+  return selectBestPaseoModel(providerEntry, { usageCounts, preferredModelId, ...options });
 }
 
 // A replacement or recovered session keeps the owner's saved permission
@@ -503,12 +506,7 @@ export async function failoverPaseoSessionProvider({
     let chosen = null;
     let chosenModel = null;
     for (const entry of routeScopedFailure ? readySameProvider : []) {
-      const alternateModels = Array.isArray(entry.models)
-        ? entry.models.filter((model) => String(model?.id ?? "").toLowerCase() !== exhaustedModel)
-        : [];
-      const model = alternateModels.length
-        ? selectPreferredModel({ ...entry, models: alternateModels }, usageCounts, null)
-        : null;
+      const model = selectPreferredModel(entry, usageCounts, null, { excludeModelIds: [exhaustedModel] });
       if (model?.id) {
         chosen = entry;
         chosenModel = model;

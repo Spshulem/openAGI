@@ -341,6 +341,44 @@ test("provider failover adopts a same-provider alternate successor from a combin
   assert.equal(creates, 0);
 });
 
+test("same-provider failover keeps the deprecated Claude model guard", async () => {
+  let createdConfig = null;
+  const agent = {
+    id: "ag_claude_deprecated",
+    status: "error",
+    cwd: "/home/dev/buildbetter",
+    title: "Deprecated Claude route",
+    provider: "claude",
+    model: "claude-opus-5-5",
+    updatedAt: "2026-12-04T00:00:00.000Z"
+  };
+  const api = {
+    agents: {
+      ref: () => ({ current: () => agent, refresh: async () => {}, timeline: { refetch: async () => ({ entries: [] }) } }),
+      list: async () => ({ entries: [{ agent }] }),
+      create: async (input) => { createdConfig = input.config; return { id: "ag_codex_fallback" }; }
+    },
+    providers: { waitForReady: async () => ({ entries: [
+      { provider: "claude", status: "ready", models: [{ id: "claude-opus-5-5" }, { id: "claude-opus-4-7" }] },
+      { provider: "codex", status: "ready", models: [{ id: "gpt-6.2-sol" }] }
+    ] }) }
+  };
+  const result = await failoverPaseoSessionProvider({
+    config: { paseo: { enabled: true } },
+    thread: {
+      key: "paseo:srv_local.ag_claude_deprecated", kind: "paseo", id: agent.id, title: agent.title,
+      meta: { serverId: "srv_local", paseoCwd: agent.cwd, provider: agent.provider, model: agent.model },
+      error: { kind: "model-limit", text: "model route unavailable", at: agent.updatedAt }
+    },
+    reason: "model route unavailable",
+    preferredProviders: ["codex", "claude"],
+    factory: () => ({ ...api, info: { serverId: "srv_local" }, connect: async () => {}, close: async () => {},
+      hosts: { list: async () => ({ self: { serverId: "srv_local" }, hosts: [] }), client: async () => api } })
+  });
+  assert.equal(result.ok, true);
+  assert.equal(createdConfig.provider, "codex/gpt-6.2-sol");
+});
+
 test("failover intent claim is durable and single-owner across store reloads", (t) => {
   const dir = makeTempDir(t, "openagi-failover-claim-");
   const first = new FleetStore({ dir });
