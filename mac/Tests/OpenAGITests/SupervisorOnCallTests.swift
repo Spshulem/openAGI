@@ -550,6 +550,43 @@ final class SupervisorOnCallTests: XCTestCase {
     XCTAssertTrue(fixture.audio.pendingPCM.isEmpty)
   }
 
+  func testRound4RegressionSlowToolAfterSpokenLeadInHoldsStandbyUntilFinalReplyDrains() async throws {
+    let fixture = OnCallFixture(handsFreeSilenceTimeout: .milliseconds(50))
+    let call = fixture.call
+    defer { call.end() }
+
+    call.start()
+    call.toggleHandsFree()
+    try await waitUntil { fixture.sockets.count == 1 && fixture.sockets[0].types == ["start"] }
+    let socket = try XCTUnwrap(fixture.sockets.first)
+    socket.push(.string(#"{"type":"ready"}"#))
+    try await waitUntil { call.status == "Hands-Free" }
+
+    // Lead-in audio + reply.done flagged with hasToolCalls: true + slow tool (> standby timeout).
+    socket.push(.data(Data(repeating: 5, count: 2400)))
+    try await waitUntil { call.status == "Speaking" }
+    socket.push(.string(#"{"type":"reply.done","text":"Checking that now.","itemId":"lead_1","audioMs":80,"hasToolCalls":true}"#))
+    fixture.audio.drained = true
+    fixture.audio.onDrained()
+    try await waitUntil { call.status == "Thinking" }
+    socket.push(.string(#"{"type":"tool","name":"fleet_search","status":"running"}"#))
+
+    // Wait past the 50ms silence timeout — must stay connected in Thinking instead of disconnecting to Standby!
+    try await Task.sleep(for: .milliseconds(110))
+    XCTAssertEqual(call.status, "Thinking")
+    XCTAssertFalse(socket.closed)
+
+    // Tool finishes and final spoken answer drains -> now standby timer arms and disconnects cleanly.
+    socket.push(.string(#"{"type":"tool","name":"fleet_search","status":"done"}"#))
+    socket.push(.data(Data(repeating: 6, count: 2400)))
+    try await waitUntil { call.status == "Speaking" }
+    socket.push(.string(#"{"type":"reply.done","text":"All checks are green.","itemId":"final_1","audioMs":80}"#))
+    fixture.audio.drained = true
+    fixture.audio.onDrained()
+    try await waitUntil { call.status == "Hands-Free" }
+    try await waitUntil { call.status == "Standby" && socket.closed }
+  }
+
   private func question(_ id: String, needsYou: Bool = true) throws -> FleetQuestion {
     try JSONDecoder().decode(FleetQuestion.self,
       from: JSONSerialization.data(withJSONObject: [

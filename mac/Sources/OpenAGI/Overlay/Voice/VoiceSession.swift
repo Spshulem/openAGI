@@ -192,6 +192,7 @@ final class VoiceSession: ObservableObject {
   private var replyFinished = false
   private var waitingForReplyAudio = false
   private var handsFreeAwaitingSpeech = false
+  private var handsFreePendingTools = false
   private var lastServerError: String? = nil
   var onTurnSaved: () -> Void = {}
   var onDeviceFailure: () -> Void = {}
@@ -357,7 +358,8 @@ final class VoiceSession: ObservableObject {
     guard socket != nil, handsFree, mine == generation else { return }
     transcript = ""; reply = ""; notice = nil
     replyStarted = false; replyFinished = false
-    ignoreReply = false; awaitingBarge = false; waitingForReplyAudio = false; handsFreeAwaitingSpeech = false
+    ignoreReply = false; awaitingBarge = false; waitingForReplyAudio = false
+    handsFreeAwaitingSpeech = false; handsFreePendingTools = false
     phase = .recording
     do {
       try audio.startCapture(echoCancelled: true) { [weak self] in
@@ -425,7 +427,9 @@ final class VoiceSession: ObservableObject {
             guard handsFree else { continue }
             silenceTimer?.cancel()
             handsFreeAwaitingSpeech = false
-            if replyStarted || phase == .replying || phase == .waiting {
+            let shouldBarge = replyStarted || phase == .replying || phase == .waiting || handsFreePendingTools
+            handsFreePendingTools = false
+            if shouldBarge {
               let played = audio.interrupt()
               replyStarted = false
               replyFinished = false
@@ -448,9 +452,16 @@ final class VoiceSession: ObservableObject {
           case "reply.delta":
             if handsFree { silenceTimer?.cancel() }
             if !ignoreReply { reply = String((reply + (event["text"] as? String ?? "")).prefix(4000)) }
+          case "tool":
+            if handsFree {
+              handsFreePendingTools = true
+              silenceTimer?.cancel()
+              if phase == .recording { phase = .waiting }
+            }
           case "reply.done":
             // The hub truncates old audio on barge, but its done can arrive later.
             if !ignoreReply, !waitingForReplyAudio {
+              handsFreePendingTools = (event["hasToolCalls"] as? Bool) == true
               reply = String((event["text"] as? String ?? "").prefix(4000))
               audio.finishReply(itemId: event["itemId"] as? String, audioMs: event["audioMs"] as? Double)
               replyStarted = false
@@ -461,6 +472,7 @@ final class VoiceSession: ObservableObject {
           case "confirmation.readback": notice = event["text"] as? String
           case "barged":
             awaitingBarge = false
+            handsFreePendingTools = false
             ignoreReply = !handsFree && recording
             if handsFree {
               _ = audio.interrupt()
@@ -538,9 +550,14 @@ final class VoiceSession: ObservableObject {
     guard replyFinished, audio.drained else { return }
     replyStarted = false; replyFinished = false
     if handsFree {
-      handsFreeAwaitingSpeech = true
-      phase = .recording
-      armHandsFreeSilenceTimer(generation: generation)
+      if handsFreePendingTools {
+        silenceTimer?.cancel()
+        phase = .waiting
+      } else {
+        handsFreeAwaitingSpeech = true
+        phase = .recording
+        armHandsFreeSilenceTimer(generation: generation)
+      }
     } else {
       ptt.replyDone(); phase = ptt.phase
     }
@@ -572,7 +589,8 @@ final class VoiceSession: ObservableObject {
     outbox = []; queuedBytes = 0
     audio.stop()
     ptt.reset(); handsFree = false; ignoreReply = false; awaitingBarge = false; micHeld = false
-    replyStarted = false; replyFinished = false; waitingForReplyAudio = false; handsFreeAwaitingSpeech = false; lastServerError = nil
+    replyStarted = false; replyFinished = false; waitingForReplyAudio = false
+    handsFreeAwaitingSpeech = false; handsFreePendingTools = false; lastServerError = nil
     phase = .idle
   }
 
