@@ -219,21 +219,27 @@ function mergeHydratedThread(baseThread, refreshedKnown, transcript, key) {
     (max, m) => Math.max(max, toMs(m?.at ?? m?.timestamp ?? m?.createdAt, 0)),
     0
   );
+  const hasPendingPermField = Object.prototype.hasOwnProperty.call(transcript, "pendingPermission");
+  const hasPendingCardField = Object.prototype.hasOwnProperty.call(transcript, "pendingCard");
   const clearStaleClosed = Boolean(
     liveStatus && ["running", "waiting", "idle", "error", "stalled"].includes(liveStatus)
   );
-  const nextMeta = (transcript.pendingPermission || transcript.pendingCard || (clearStaleClosed && merged.meta?.paseoClosed))
+  const nextMeta = (hasPendingPermField || hasPendingCardField || (clearStaleClosed && merged.meta?.paseoClosed))
     ? (() => {
         const meta = {
           ...(baseThread?.meta ?? {}),
-          ...(refreshedKnown?.meta ?? {}),
-          ...(transcript.pendingPermission || transcript.pendingCard
-            ? {
-                pendingPermission: transcript.pendingPermission ?? refreshedKnown?.meta?.pendingPermission ?? null,
-                pendingCard: transcript.pendingCard ?? refreshedKnown?.meta?.pendingCard ?? null
-              }
-            : {})
+          ...(refreshedKnown?.meta ?? {})
         };
+        if (hasPendingPermField) meta.pendingPermission = transcript.pendingPermission ?? null;
+        if (hasPendingCardField) meta.pendingCard = transcript.pendingCard ?? null;
+        if (
+          (hasPendingPermField || hasPendingCardField)
+          && !meta.pendingPermission
+          && !meta.pendingCard
+          && liveStatus !== "waiting"
+        ) {
+          meta.blockedOnOwner = false;
+        }
         if (clearStaleClosed) delete meta.paseoClosed;
         return meta;
       })()

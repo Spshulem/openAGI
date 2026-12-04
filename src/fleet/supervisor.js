@@ -5205,14 +5205,12 @@ export class FleetSupervisor {
       aliases: [...new Set([...(prev.meta?.aliases ?? []), ...(thread.meta?.aliases ?? [])])],
       conversation: (thread.meta?.conversation?.length ? thread.meta.conversation : prev.meta?.conversation) ?? []
     };
-    // Clear stale sleeping marker when a fresh Paseo snapshot reports the session woke up.
-    if (
-      thread.kind === "paseo"
-      && thread.meta
-      && "updatedAt" in thread.meta
-      && !thread.meta.paseoClosed
-    ) {
-      delete mergedMeta.paseoClosed;
+    // Clear stale sleeping / resolved-prompt markers when a fresh Paseo snapshot
+    // omits them (paseoThread only attaches these keys while active).
+    if (thread.kind === "paseo" && thread.meta && "updatedAt" in thread.meta) {
+      if (!thread.meta.paseoClosed) delete mergedMeta.paseoClosed;
+      if (!thread.meta.pendingPermission) delete mergedMeta.pendingPermission;
+      if (!thread.meta.pendingCard) delete mergedMeta.pendingCard;
     }
     const merged = {
       ...prev,

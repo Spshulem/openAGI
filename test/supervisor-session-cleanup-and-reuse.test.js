@@ -1677,3 +1677,68 @@ test("Codex #449 Round 7 fix: live running/waiting state takes precedence over c
   assert.equal(sup.archivedKeys.has(wokeKey), false);
   assert.equal(sup.knownThreads.get(wokeKey)?.meta?.paseoClosed, undefined);
 });
+
+test("Codex #449 Round 8 fix: live hydration clears resolved pendingPermission and pendingCard prompts so verified idle sessions can archive", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const nowMs = Date.parse("2026-12-04T12:00:00Z");
+  const replyAtIso = new Date(nowMs - 30_000).toISOString();
+  const resolvedKey = "paseo:srv_1.resolved_prompt_chat";
+
+  const sup = makeMockSupervisor(dir, {
+    threads: [{
+      key: resolvedKey,
+      kind: "paseo",
+      id: "resolved_prompt_chat",
+      workspace: "openAGI",
+      title: "Session whose permission prompt was resolved",
+      agentStatus: "waiting",
+      state: "waiting",
+      lastActivityAt: new Date(nowMs - 10 * 60_000).toISOString(),
+      meta: {
+        serverId: "srv_1",
+        paseoCwd: "/home/dev/openAGI",
+        blockedOnOwner: true,
+        pendingPermission: { id: "perm_1", kind: "tool", title: "Run npm test" },
+        pendingCard: { id: "card_1", kind: "question", title: "Confirm deploy" }
+      }
+    }]
+  });
+  sup.recordDiscoveredThread = FleetSupervisor.prototype.recordDiscoveredThread.bind(sup);
+  const baseChecklist = resolveCloseoutChecklist(sup.store.preferences());
+  sup.store.recordCloseoutRequest(resolvedKey, { checklist: baseChecklist, at: nowMs - 120_000 });
+
+  const resolvedFactory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "srv_1" }, hosts: [] }) },
+    agents: {
+      ref: () => ({
+        timeline: {
+          refetch: async () => ({
+            agent: {
+              id: "resolved_prompt_chat",
+              title: "Session whose permission prompt was resolved",
+              cwd: "/home/dev/openAGI",
+              status: "idle",
+              pendingPermissions: [],
+              updatedAt: replyAtIso
+            },
+            entries: [
+              { timestamp: replyAtIso, item: { type: "assistant_message", text: "All checks verified.\nCLOSEOUT_STATUS: READY_TO_ARCHIVE" } }
+            ]
+          })
+        }
+      })
+    }
+  });
+  sup.readChatTranscript = (opts) => readChatTranscript(sup, { ...opts, factory: resolvedFactory });
+
+  const archRes = await sup.archiveSessions({ keys: [resolvedKey], force: false, confirmed: true });
+  assert.equal(archRes.ok, true);
+  assert.equal(archRes.results[0].status, "archived_session");
+  assert.equal(sup.archivedKeys.has(resolvedKey), true);
+  assert.equal(sup.knownThreads.get(resolvedKey)?.meta?.pendingPermission, undefined);
+  assert.equal(sup.knownThreads.get(resolvedKey)?.meta?.pendingCard, undefined);
+  assert.equal(sup.knownThreads.get(resolvedKey)?.meta?.blockedOnOwner, false);
+});
