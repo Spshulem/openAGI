@@ -295,14 +295,13 @@ export class StreamingSecretRedactor {
       const tok = redactedText.slice(tokStart);
       const tokLower = tok.toLowerCase();
       // Check both the start of the whitespace-delimited token and any sub-token
-      // starting after punctuation/separators (e.g. `value:sk-`, `url=ghp_`, `("xoxb-`)
-      // so prefixed partial secrets never stream before full redaction.
+      // starting after non-alphanumeric punctuation/separators (e.g. `value:sk-`,
+      // `url=ghp_`, `("xoxb-`, Markdown `**sk-proj-`, `_ghp_`, `` `sk- ``) so
+      // prefixed partial secrets never stream before full redaction.
       const candidateOffsets = [0];
       for (let i = 0; i < tokLower.length; i += 1) {
         const ch = tokLower[i];
-        if (ch === ":" || ch === "=" || ch === '"' || ch === "'" || ch === "`"
-          || ch === "(" || ch === "[" || ch === "{" || ch === "<"
-          || ch === "," || ch === ";" || ch === "/" || ch === "|") {
+        if (!/[a-z0-9]/.test(ch)) {
           if (i + 1 < tokLower.length) candidateOffsets.push(i + 1);
         }
       }

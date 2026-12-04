@@ -3594,3 +3594,51 @@ test("PR #428 round-27 regressions: live Paseo native user_message persists (ded
   const acquired = leaseMgr.acquire({ chatId: chat.chatId, holderKind: "turn", hostNodeId: "local", requestId: "req_ok_27" });
   assert.equal(acquired.requestId, "req_ok_27");
 });
+
+test("PR #428 round-28 regressions: Markdown-punctuated streaming secret prefix redaction and pre-dispatch queue save rollback", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r28-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. StreamingSecretRedactor retains complete secret prefixed with Markdown `**` across chunks!
+  const redactor = new StreamingSecretRedactor();
+  const d1 = redactor.push(`Example key: **sk-proj-${"A".repeat(20)}`);
+  const d2 = redactor.push(`${"B".repeat(24)}** next`);
+  const flushed = redactor.flush();
+  const combined = `${d1}${d2}${flushed.delta}`;
+  assert.ok(!combined.includes("A".repeat(10)), `first half of Markdown secret must not leak: ${combined}`);
+  assert.ok(!combined.includes("B".repeat(10)), `second half of Markdown secret must not leak: ${combined}`);
+  assert.match(combined, /\[REDACTED:/);
+  assert.ok(combined.includes("** next"), `trailing text must flush cleanly: ${combined}`);
+
+  // 2. CodingChatQueue.drain() rolls back `dispatching` status if pre-dispatch `_save()` fails!
+  let runnerCalls = 0;
+  const q = new CodingChatQueue({
+    dir: path.join(tmp, "q-r28"),
+    writeRouter: {
+      sendTurn: async () => {
+        runnerCalls += 1;
+        return { ok: true };
+      }
+    }
+  });
+  t.after(() => q.close());
+  q.enqueue("chat_disp_28", { requestId: "req_disp_28", text: "Recoverable after ENOSPC" });
+  const origSave = q._save.bind(q);
+  let failOnce = true;
+  q._save = (cid) => {
+    if (failOnce) {
+      failOnce = false;
+      throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+    }
+    return origSave(cid);
+  };
+  await assert.rejects(() => q.drain("chat_disp_28"), /ENOSPC/);
+  assert.equal(runnerCalls, 0);
+  const afterFail = q.list("chat_disp_28").find((i) => i.requestId === "req_disp_28");
+  assert.equal(afterFail?.status, "queued", "failed pre-dispatch save must roll item back to queued");
+
+  // Once persistence recovers, a subsequent drain must execute the turn normally!
+  await q.drain("chat_disp_28");
+  assert.equal(runnerCalls, 1, "subsequent drain after ENOSPC recovery must dispatch the rolled-back item");
+  assert.equal(q.list("chat_disp_28").find((i) => i.requestId === "req_disp_28")?.status, "completed");
+});

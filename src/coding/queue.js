@@ -620,11 +620,23 @@ export class CodingChatQueue {
           this._clearLeaseRetryTimer(chatId);
           this._clearHostRetryTimer(chatId);
 
+          const prevStatus = next.status;
+          const prevError = next.error;
+          const prevRevision = next.revision;
+          const prevUpdatedAt = next.updatedAt;
           next.status = "dispatching";
           next.error = null;
           next.revision += 1;
           next.updatedAt = new Date(this.now()).toISOString();
-          this._save(chatId);
+          try {
+            this._save(chatId);
+          } catch (err) {
+            next.status = prevStatus;
+            next.error = prevError;
+            next.revision = prevRevision;
+            next.updatedAt = prevUpdatedAt;
+            throw err;
+          }
           this._emit(chatId);
 
           const controller = new AbortController();
