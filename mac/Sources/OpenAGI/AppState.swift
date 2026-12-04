@@ -159,7 +159,11 @@ final class AppState: ObservableObject {
     if !captureURL.isEmpty {
       return try VoiceConnection(base: captureURL, token: captureRemoteToken)
     }
-    return try VoiceConnection(base: outreachRemoteURL.trimmingCharacters(in: .whitespacesAndNewlines), token: outreachToken)
+    let outreachURL = outreachRemoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !outreachURL.isEmpty && !outreachToken.isEmpty {
+      return try VoiceConnection(base: outreachURL, token: outreachToken)
+    }
+    return try VoiceConnection(base: baseURL.absoluteString, token: authToken() ?? "")
   }
 
   static func readEnvFile() -> [String: String] {

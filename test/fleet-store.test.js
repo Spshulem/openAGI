@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { FleetStore, isQuestionSnoozed, snoozeUntilFor } from "../src/fleet/store.js";
+import { UsageMeter } from "../src/fleet/usage-meter.js";
 
 const HOUR = 60 * 60 * 1000;
 const T0 = Date.parse("2026-09-26T12:00:00.000Z");
@@ -23,6 +24,75 @@ function clock(start = T0) {
 
 test("FleetStore requires a dir", () => {
   assert.throws(() => new FleetStore({}), /dir/);
+});
+
+test("failover claims consume owner approval and can replace a verified archived link", (t) => {
+  const dir = tempDir(t);
+  const store = new FleetStore({ dir });
+  const source = "paseo:srv.source";
+  store.setFailoverIntent(source, { status: "owner-approved" });
+  assert.equal(store.claimFailoverIntent(source).claimed, true);
+  assert.equal(store.failoverIntent(source)?.status, "pending");
+
+  store.clearFailoverIntent(source);
+  store.recordProviderFailover(source, { newKey: "paseo:srv.archived", failureSig: "old" });
+  assert.equal(store.claimFailoverIntent(source).claimed, false);
+  assert.equal(store.claimFailoverIntent(source, { replaceArchived: true, archivedLinkKey: "paseo:srv.archived" }).claimed, true);
+  assert.equal(store.providerFailoverFor(source), null);
+});
+
+test("an archived replacement claim cannot delete a newer live link", (t) => {
+  const dir = tempDir(t);
+  const store = new FleetStore({ dir });
+  const source = "paseo:srv.race";
+  store.recordProviderFailover(source, { newKey: "paseo:srv.old", failureSig: "old" });
+  assert.equal(store.claimFailoverIntent(source, {
+    replaceArchived: true,
+    archivedLinkKey: "paseo:srv.other"
+  }).status, "linked");
+  assert.equal(store.providerFailoverFor(source)?.newKey, "paseo:srv.old");
+});
+
+test("an archived replacement claim validates the terminal continuation in a chain", (t) => {
+  const dir = tempDir(t);
+  const store = new FleetStore({ dir });
+  const source = "paseo:srv.chain-a";
+  store.recordProviderFailover(source, { newKey: "paseo:srv.chain-b", failureSig: "a" });
+  store.recordProviderFailover("paseo:srv.chain-b", { newKey: "paseo:srv.chain-c", failureSig: "b" });
+  assert.equal(store.claimFailoverIntent(source, {
+    replaceArchived: true,
+    archivedLinkKey: "paseo:srv.chain-c"
+  }).claimed, true);
+  assert.equal(store.providerFailoverFor(source), null);
+});
+
+test("refreshing a failover claim preserves sourceHealth and usage references", (t) => {
+  const dir = tempDir(t);
+  const first = new FleetStore({ dir });
+  first.sourceHealthState().buildbot = { checkedAt: "before" };
+  first.usageState().codex = { used: 1 };
+  first.saveSoon();
+  const healthRef = first.sourceHealthState();
+  const usageRef = first.usageState();
+  assert.equal(first.claimFailoverIntent("paseo:srv.refs").claimed, true);
+  assert.equal(first.sourceHealthState(), healthRef);
+  assert.equal(first.usageState(), usageRef);
+  assert.deepEqual(healthRef.buildbot, { checkedAt: "before" });
+  assert.deepEqual(usageRef.codex, { used: 1 });
+});
+
+test("refreshing a failover claim keeps unflushed usage increments", (t) => {
+  const dir = tempDir(t);
+  const store = new FleetStore({ dir });
+  store.saveSoon();
+  const usage = store.usageState();
+  const meter = new UsageMeter({ state: usage, autoFlushMs: 0, save: () => store.saveSoon() });
+  meter.model("route", { calls: 1, items: 1, model: "gpt-6.2-sol" });
+  assert.equal(meter.counters().modelCalls, 1);
+  assert.equal(store.claimFailoverIntent("paseo:srv.dirty").claimed, true);
+  assert.equal(store.usageState().lifetime.modelCalls, 1);
+  meter.flush();
+  assert.equal(new FleetStore({ dir }).usageState().lifetime.modelCalls, 1);
 });
 
 test("mode is null until set, rejects unknown modes, and survives reload", (t) => {

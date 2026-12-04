@@ -108,6 +108,21 @@ struct SupervisorOnCallControls: View {
             .font(.caption)
             .foregroundStyle(.secondary)
         }
+        if voice.hubVoiceDisabled {
+          Button {
+            Task {
+              if await voice.enableVoiceOnHub() {
+                call.clearInterruption()
+              }
+            }
+          } label: {
+            Label(voice.enablingHubVoice ? "Enabling Voice on Hub…" : "Enable Voice on Hub", systemImage: "waveform")
+          }
+          .buttonStyle(.borderedProminent)
+          .controlSize(.small)
+          .disabled(voice.enablingHubVoice)
+          .help("Turns Hub Voice on for this hub and all paired Macs, phones, and glasses without restarting.")
+        }
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
