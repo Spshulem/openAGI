@@ -107,7 +107,7 @@ struct SupervisorView: View {
     }
 
     private enum SupervisorSheet: String, Identifiable {
-        case board, sessions, preferences, budget, conversations
+        case board, sessions, preferences, budget, conversations, codingWorkspace
         var id: String { rawValue }
     }
 
@@ -534,6 +534,11 @@ struct SupervisorView: View {
                         }
                     }
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { activeSheet = nil } } }
+                }
+            case .codingWorkspace:
+                NavigationStack {
+                    CodingProjectsView()
+                        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { activeSheet = nil } } }
                 }
             }
         }
@@ -987,6 +992,11 @@ struct SupervisorView: View {
                 }
                 .disabled(batchBusy || busyCardID != nil)
             }
+
+            Button("Projects", systemImage: "folder.badge.gearshape") {
+                activeSheet = .codingWorkspace
+            }
+            .accessibilityIdentifier("supervisor-coding-projects-button")
 
             Button("Board", systemImage: "square.grid.2x2") {
                 initialBrowseMode = .themes
