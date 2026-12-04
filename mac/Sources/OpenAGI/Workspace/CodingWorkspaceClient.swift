@@ -251,9 +251,9 @@ final class CodingWorkspaceClient: ObservableObject {
   func search(query: String, projectId: String? = nil, includeArchived: Bool = true) async {
     searchRequestGeneration += 1
     let generation = searchRequestGeneration
+    searchHits = []
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
-      searchHits = []
       return
     }
     do {
@@ -272,6 +272,7 @@ final class CodingWorkspaceClient: ObservableObject {
       searchHits = res.hits
     } catch {
       if generation == searchRequestGeneration {
+        searchHits = []
         errorMessage = error.localizedDescription
       }
     }

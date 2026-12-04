@@ -249,11 +249,11 @@ struct CodingProjectsView: View {
     private func runSearch() async {
         searchRequestGeneration += 1
         let generation = searchRequestGeneration
+        searchHits = []
         let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let requestedProjectId = selectedProjectId
         let requestedArchived = includeArchived
         guard !trimmed.isEmpty else {
-            searchHits = []
             return
         }
         do {
@@ -275,6 +275,7 @@ struct CodingProjectsView: View {
             }
         } catch {
             if generation == searchRequestGeneration {
+                searchHits = []
                 errorText = error.localizedDescription
             }
         }
