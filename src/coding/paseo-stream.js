@@ -7,6 +7,7 @@ import crypto from "node:crypto";
 import { isLocalPaseoUrl } from "../fleet/sources/paseo.js";
 import { nowIso } from "../utils.js";
 import { FailoverError } from "./failover.js";
+import { paseoTimelineEventIdToken } from "./importers/paseo.js";
 import { StreamingSecretRedactor, redactCodingText } from "./redact.js";
 import { WriteRouteRefusedError } from "./write-router.js";
 
@@ -192,16 +193,16 @@ export class PaseoStreamBridge {
     const ev = payload.event;
     if (!ev || typeof ev !== "object") return null;
     const ts = payload.timestamp ?? ev.timestamp ?? nowIso();
-    const seqFallback = payload.seq !== undefined && payload.seq !== null ? `seq:${payload.seq}` : undefined;
     if (ev.type === "timeline" && ev.item && typeof ev.item === "object") {
       const item = ev.item;
+      const idToken = paseoTimelineEventIdToken(payload, item) ?? paseoTimelineEventIdToken(ev, item);
       if (item.type === "user_message" && typeof item.text === "string") {
-        const clientMessageId = item.clientMessageId ?? item.messageId ?? null;
+        const clientMessageId = item.clientMessageId ?? ev.clientMessageId ?? payload.clientMessageId ?? item.messageId ?? null;
         return {
           agentId: resolvedAgentId,
           type: "user_message",
           text: item.text,
-          messageId: clientMessageId ?? item.id ?? seqFallback,
+          ...(idToken ? { messageId: idToken } : {}),
           clientMessageId,
           timestamp: ts
         };
@@ -211,7 +212,7 @@ export class PaseoStreamBridge {
           agentId: resolvedAgentId,
           type: "assistant_message",
           text: item.text,
-          messageId: item.messageId ?? item.id ?? seqFallback,
+          ...(idToken ? { messageId: idToken } : {}),
           timestamp: ts
         };
       }
@@ -250,11 +251,12 @@ export class PaseoStreamBridge {
       };
     }
     if (ev.type === "assistant_message" && typeof ev.text === "string") {
+      const idToken = paseoTimelineEventIdToken(payload, ev);
       return {
         agentId: resolvedAgentId,
         type: "assistant_message",
         text: ev.text,
-        messageId: ev.messageId ?? ev.id ?? seqFallback,
+        ...(idToken ? { messageId: idToken } : {}),
         timestamp: ts
       };
     }

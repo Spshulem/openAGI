@@ -734,12 +734,19 @@ export class CodingChatQueue {
               break;
             } else if (err instanceof LeaseConflictError) {
               // Mid-execution lease loss (lease_lost / stale_fencing_token): side effects may
-              // already have occurred, so NEVER auto-replay the turn.
+              // already have occurred, so NEVER auto-replay the turn. If provider interruption
+              // could not be confirmed, block subsequent queued turns fail-closed.
               next.status = "interrupted";
               next.error = `Writer lease lost during execution; review before retrying: ${err.message}`;
             } else {
               next.status = "failed_recoverable";
               next.error = err?.message ?? String(err);
+            }
+            if (err?.interruptionFailed) {
+              const failErr = err.interruptionError instanceof Error
+                ? err.interruptionError
+                : new Error(String(err.interruptionError ?? "interruption_failed"));
+              this.interruptFailed.set(chatId, failErr);
             }
             next.revision += 1;
             next.updatedAt = new Date(this.now()).toISOString();

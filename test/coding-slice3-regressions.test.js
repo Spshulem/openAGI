@@ -18,7 +18,7 @@ import { CodingApprovalStore } from "../src/coding/approvals.js";
 import { FailoverError, buildRedactedHandoffBrief, failoverCodingChat } from "../src/coding/failover.js";
 import { createCodingDiffCapability, readWorktreeDiff } from "../src/coding/git-diff.js";
 import { runImport } from "../src/coding/importers/index.js";
-import { WriterLeaseManager } from "../src/coding/leases.js";
+import { LeaseConflictError, WriterLeaseManager } from "../src/coding/leases.js";
 import { PaseoStreamBridge } from "../src/coding/paseo-stream.js";
 import { CodingChatQueue } from "../src/coding/queue.js";
 import { createCodingRoute } from "../src/coding/routes.js";
@@ -4009,4 +4009,197 @@ test("PR #428 round-32 regressions: timeline readiness fails closed, startup Pas
   const itemsAfter = shutQueue.list(chat.chatId);
   assert.equal(itemsAfter.find((i) => i.requestId === "req_shut_1")?.status, "interrupted_by_restart");
   assert.equal(itemsAfter.find((i) => i.requestId === "req_shut_2")?.status, "queued");
+});
+
+test("PR #428 round-33 regressions: aligned live vs imported Paseo event identity and lease-loss awaits provider interruption before releasing authority", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r33-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Live Paseo event identity aligns identically with RPC importer (no duplicate when messageId + seq both present)
+  const paseoHome = path.join(tmp, "paseo-r33");
+  const agentsDir = path.join(paseoHome, "agents");
+  fs.mkdirSync(agentsDir, { recursive: true });
+  const workDir = path.join(tmp, "repo");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(agentsDir, "ag_id_33.json"),
+    JSON.stringify({
+      id: "ag_id_33",
+      title: "Identity Align",
+      cwd: workDir,
+      status: "idle",
+      createdAt: "2026-12-04T04:00:00.000Z",
+      updatedAt: "2026-12-04T04:01:00.000Z"
+    }),
+    "utf8"
+  );
+  const sharedTimelineRow = {
+    seq: 11,
+    timestamp: "2026-12-04T04:00:30.000Z",
+    item: { type: "user_message", messageId: "native_message_1", text: "Run lint" }
+  };
+  await runImport({
+    store,
+    hostNodeId: "local",
+    sources: ["paseo"],
+    roots: { paseoHome, paseoServerId: "local" },
+    timelineFetcher: async () => [sharedTimelineRow]
+  });
+  const importedChat = store.listChats().find((c) => c.title === "Identity Align");
+  assert.ok(importedChat, "expected imported Paseo chat");
+  assert.equal(store.readAllEvents(importedChat.chatId).length, 1);
+
+  let timelineCb = null;
+  const idBridge = new PaseoStreamBridge({
+    store,
+    approvalStore: new CodingApprovalStore({ dir: path.join(tmp, "apr-id33") }),
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        ref: () => ({
+          timeline: {
+            subscribe: (cb) => {
+              timelineCb = cb;
+              return { ready: Promise.resolve(), release: async () => {} };
+            }
+          }
+        })
+      }
+    })
+  });
+  await idBridge.connect();
+  t.after(() => idBridge.close());
+  timelineCb({
+    agentId: "ag_id_33",
+    seq: 11,
+    timestamp: "2026-12-04T04:00:30.000Z",
+    event: { type: "timeline", item: sharedTimelineRow.item }
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(
+    store.readAllEvents(importedChat.chatId).length,
+    1,
+    "live delivery of already-imported Paseo message with messageId + seq must NOT duplicate"
+  );
+
+  // 2. Lease renewal failure awaits delayed provider reload() BEFORE releasing lease & dispatching 2nd queued turn
+  const leaseProj = store.upsertProject({ name: "LeaseLoss33", rootPath: workDir, hostNodeId: "local" });
+  const leaseWs = store.upsertWorkspace({ projectId: leaseProj.projectId, hostNodeId: "local", cwd: workDir });
+  const leaseChat = store.createChat({
+    projectId: leaseProj.projectId,
+    workspaceId: leaseWs.workspaceId,
+    hostNodeId: "local",
+    title: "Lease Loss Serialization",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_lease_33", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_lease_33", role: "primary_writer" }]
+  });
+  const keepAlive = setTimeout(() => {}, 5000);
+  t.after(() => clearTimeout(keepAlive));
+  const order = [];
+  let reloadShouldFail = false;
+  let failNextRenew = false;
+  let timelineSubCb = null;
+  const leaseBridge = new PaseoStreamBridge({
+    store,
+    approvalStore: new CodingApprovalStore({ dir: path.join(tmp, "apr-lease33") }),
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        ref: (aid) => ({
+          timeline: {
+            subscribe: (cb) => {
+              if (aid === "ag_lease_33") timelineSubCb = cb;
+              return { ready: Promise.resolve(), release: async () => {} };
+            }
+          },
+          send: async (text, opts) => {
+            order.push(`send:${text}`);
+            if (text === "First turn" || text === "Third turn") {
+              failNextRenew = true;
+            }
+            if (text === "Second turn") {
+              queueMicrotask(() => {
+                timelineSubCb?.({
+                  agentId: "ag_lease_33",
+                  event: { type: "timeline", turnId: "t_second", item: { type: "user_message", clientMessageId: opts?.messageId, text } }
+                });
+                timelineSubCb?.({
+                  agentId: "ag_lease_33",
+                  event: { type: "turn_completed", turnId: "t_second" }
+                });
+              });
+            }
+            return { messageId: opts?.messageId };
+          },
+          reload: async () => {
+            order.push("reload:start");
+            await new Promise((r) => setTimeout(r, 70));
+            if (reloadShouldFail) {
+              order.push("reload:fail");
+              throw new Error("paseo_reload_failed");
+            }
+            order.push("reload:done");
+            return { agent: { id: "ag_lease_33", status: "idle", pendingPermissions: [] } };
+          }
+        })
+      }
+    })
+  });
+  await leaseBridge.connect();
+  t.after(() => leaseBridge.close());
+
+  const leaseMgr = new WriterLeaseManager({ dir: path.join(tmp, "leases-33"), defaultTtlMs: 1000 });
+  const origRenew = leaseMgr.renew.bind(leaseMgr);
+  leaseMgr.renew = (...args) => {
+    if (failNextRenew) {
+      failNextRenew = false;
+      throw new LeaseConflictError("lease_lost", "Simulated lease renewal loss");
+    }
+    return origRenew(...args);
+  };
+  const router = new CodingWriteRouter({
+    store,
+    leaseManager: leaseMgr,
+    runners: { paseo: leaseBridge.asWriteRunner() }
+  });
+  const q = new CodingChatQueue({ dir: path.join(tmp, "q-33"), writeRouter: router });
+  t.after(() => q.close());
+  q.enqueue(leaseChat.chatId, { requestId: "req_l33_1", text: "First turn" });
+  q.enqueue(leaseChat.chatId, { requestId: "req_l33_2", text: "Second turn" });
+  await q.drain(leaseChat.chatId);
+
+  assert.deepEqual(
+    order,
+    ["send:First turn", "reload:start", "reload:done", "send:Second turn"],
+    `second queued turn must wait for delayed provider reload() to finish, got: ${JSON.stringify(order)}`
+  );
+
+  // 3. When lease renewal fails AND provider reload() fails, subsequent queued turn stays blocked fail-closed
+  order.length = 0;
+  reloadShouldFail = true;
+  q.enqueue(leaseChat.chatId, { requestId: "req_l33_3", text: "Third turn" });
+  q.enqueue(leaseChat.chatId, { requestId: "req_l33_4", text: "Fourth turn must stay blocked" });
+  await q.drain(leaseChat.chatId);
+  clearTimeout(keepAlive);
+
+  assert.deepEqual(
+    order,
+    ["send:Third turn", "reload:start", "reload:fail"],
+    `failed provider reload on lease loss must block subsequent queued turns, got: ${JSON.stringify(order)}`
+  );
+  assert.equal(q.list(leaseChat.chatId).find((i) => i.requestId === "req_l33_4")?.status, "queued");
 });

@@ -179,6 +179,8 @@ export class CodingWriteRouter {
     }
 
     let leaseLostError = null;
+    let leaseInterruptPromise = null;
+    let leaseInterruptError = null;
     const ttlMs = Math.max(1000, Number(this.leaseManager.defaultTtlMs) || 600_000);
     const renewEveryMs = Math.max(25, Math.floor(ttlMs / 4));
     const renewTimer = setInterval(() => {
@@ -187,12 +189,25 @@ export class CodingWriteRouter {
       } catch (err) {
         leaseLostError = err;
         clearInterval(renewTimer);
-        turnController.abort(err);
         if (typeof runner.interruptTurn === "function") {
-          Promise.resolve(runner.interruptTurn({ chat })).catch(() => {});
+          leaseInterruptPromise = Promise.resolve()
+            .then(() => runner.interruptTurn({ chat }))
+            .then((res) => {
+              if (res && res.ok === false) {
+                throw new Error(`interruption_failed: ${res.reason ?? "unconfirmed"}`);
+              }
+            })
+            .catch((iErr) => {
+              leaseInterruptError = iErr instanceof Error ? iErr : new Error(String(iErr));
+            });
         } else if (typeof runner.interrupt === "function") {
-          Promise.resolve(runner.interrupt(chatId)).catch(() => {});
+          leaseInterruptPromise = Promise.resolve()
+            .then(() => runner.interrupt(chatId))
+            .catch((iErr) => {
+              leaseInterruptError = iErr instanceof Error ? iErr : new Error(String(iErr));
+            });
         }
+        turnController.abort(err);
       }
     }, renewEveryMs);
     renewTimer.unref?.();
@@ -318,12 +333,24 @@ export class CodingWriteRouter {
         result: safeResult
       };
     } catch (err) {
-      if (leaseLostError) throw leaseLostError;
+      if (leaseInterruptPromise) {
+        await leaseInterruptPromise;
+      }
+      if (leaseLostError) {
+        if (leaseInterruptError && typeof leaseLostError === "object") {
+          leaseLostError.interruptionFailed = true;
+          leaseLostError.interruptionError = leaseInterruptError;
+        }
+        throw leaseLostError;
+      }
       if (err instanceof LeaseConflictError || err instanceof WriteRouteRefusedError) throw err;
       throw err;
     } finally {
       clearInterval(renewTimer);
       if (signal) signal.removeEventListener("abort", forwardCallerAbort);
+      if (leaseInterruptPromise) {
+        await leaseInterruptPromise;
+      }
       this.leaseManager.release({ chatId, leaseId: lease.leaseId });
     }
   }

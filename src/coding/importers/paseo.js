@@ -96,6 +96,25 @@ function readJsonSafe(filePath) {
   }
 }
 
+export function paseoTimelineEventIdToken(row, item = row?.item ?? row) {
+  const seqStart = row?.seqStart ?? item?.seqStart ?? row?.seq ?? item?.seq;
+  const seqEnd = row?.seqEnd ?? item?.seqEnd;
+  const seqToken = seqStart !== undefined && seqStart !== null
+    ? (seqEnd !== undefined && seqEnd !== null && seqEnd !== seqStart ? `seq:${seqStart}-${seqEnd}` : `seq:${seqStart}`)
+    : null;
+  const candidate = row?.id
+    ?? item?.id
+    ?? item?.clientMessageId
+    ?? row?.clientMessageId
+    ?? item?.messageId
+    ?? row?.messageId
+    ?? seqToken;
+  if (candidate !== undefined && candidate !== null && String(candidate).trim() !== "") {
+    return String(candidate);
+  }
+  return null;
+}
+
 export async function scanPaseoSource({
   paseoHome = process.env.PASEO_HOME || path.join(os.homedir(), ".paseo"),
   codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
@@ -300,12 +319,7 @@ export async function scanPaseoSource({
             const red = redactCodingText(rawText);
             localRedacted += red.redactedCount;
             const ts = row.timestamp ?? item.timestamp ?? updatedAt;
-            const seqStart = row?.seqStart ?? item?.seqStart ?? row?.seq ?? item?.seq;
-            const seqEnd = row?.seqEnd ?? item?.seqEnd;
-            const seqToken = seqStart !== undefined && seqStart !== null
-              ? (seqEnd !== undefined && seqEnd !== null && seqEnd !== seqStart ? `seq:${seqStart}-${seqEnd}` : `seq:${seqStart}`)
-              : null;
-            let eventIdToken = row?.id ?? item?.id ?? item?.clientMessageId ?? row?.clientMessageId ?? seqToken;
+            let eventIdToken = paseoTimelineEventIdToken(row, item);
             if (eventIdToken === undefined || eventIdToken === null || String(eventIdToken).trim() === "") {
               const digest = crypto.createHash("sha256")
                 .update(`${type}\0${ts ?? ""}\0${red.text}`)
