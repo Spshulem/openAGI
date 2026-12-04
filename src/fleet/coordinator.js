@@ -825,84 +825,96 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
   };
 }
 
-export async function readChatTranscript(supervisor, { key, limit = 20, factory } = {}) {
+export async function readChatTranscript(supervisor, { key, limit = 20, requireLive = false, factory } = {}) {
   const cleanKey = typeof key === "string" ? key.trim() : "";
   if (!cleanKey) throw new Error("Pass a session key (e.g. paseo:<serverId>.<agentId>).");
   const maxMessages = Math.min(60, Math.max(1, Number(limit) || 20));
+  let paseoLiveFallback = false;
 
-  if (cleanKey.startsWith("paseo:") && supervisor?.config?.paseo?.enabled) {
-    const parsed = parsePaseoThreadKey(cleanKey);
-    if (!parsed) throw new Error(`Invalid Paseo thread key "${clampText(cleanKey, 120)}".`);
-    try {
-      const readCfg = {
-        ...supervisor.config,
-        paseo: { ...supervisor.config.paseo, timeoutMs: Math.min(supervisor.config.paseo.timeoutMs ?? 20_000, 20_000) }
-      };
-      return await withPaseo(readCfg, async (client, signal) => {
-        const directory = await client.hosts.list();
-        const api = await hostApi(client, parsed.serverId, directory);
-        const ref = api.agents.ref(parsed.agentId);
-        const history = await ref.timeline.refetch({
-          direction: "tail",
-          limit: Math.min(160, Math.max(40, maxMessages * 4))
-        });
-        signal.throwIfAborted();
-        if (history?.error) throw new Error(String(history.error));
-        const agent = history?.agent ?? ref.current() ?? { id: parsed.agentId, status: "idle" };
-        const entries = Array.isArray(history?.entries) ? history.entries : [];
-        const freshThread = paseoThread(agent, parsed.serverId, entries, true);
-        mergeDiscoveredIntoKnown(supervisor, freshThread);
+  if (cleanKey.startsWith("paseo:")) {
+    if (!supervisor?.config?.paseo?.enabled) {
+      if (requireLive) throw new Error("Paseo integration is not enabled to verify live chat state.");
+      paseoLiveFallback = true;
+    } else {
+      const parsed = parsePaseoThreadKey(cleanKey);
+      if (!parsed) throw new Error(`Invalid Paseo thread key "${clampText(cleanKey, 120)}".`);
+      try {
+        const readCfg = {
+          ...supervisor.config,
+          paseo: { ...supervisor.config.paseo, timeoutMs: Math.min(supervisor.config.paseo.timeoutMs ?? 20_000, 20_000) }
+        };
+        return await withPaseo(readCfg, async (client, signal) => {
+          const directory = await client.hosts.list();
+          const api = await hostApi(client, parsed.serverId, directory);
+          const ref = api.agents.ref(parsed.agentId);
+          const history = await ref.timeline.refetch({
+            direction: "tail",
+            limit: Math.min(160, Math.max(40, maxMessages * 4))
+          });
+          signal.throwIfAborted();
+          if (history?.error) throw new Error(String(history.error));
+          const agent = history?.agent ?? ref.current() ?? { id: parsed.agentId, status: "idle" };
+          const entries = Array.isArray(history?.entries) ? history.entries : [];
+          const freshThread = paseoThread(agent, parsed.serverId, entries, true);
+          mergeDiscoveredIntoKnown(supervisor, freshThread);
 
-        const messages = entries
-          .filter((e) => ["user_message", "assistant_message", "error"].includes(e?.item?.type))
-          .slice(-maxMessages)
-          .map((e) => {
-            if (e.item.type === "error") {
+          const messages = entries
+            .filter((e) => ["user_message", "assistant_message", "error"].includes(e?.item?.type))
+            .slice(-maxMessages)
+            .map((e) => {
+              if (e.item.type === "error") {
+                return {
+                  role: "error",
+                  text: clampText(redactSecrets(String(e.item.message ?? "")), 1200),
+                  at: e.timestamp ?? null
+                };
+              }
+              const rawText = String(e.item.text ?? "");
+              const isSup = e.item.type === "user_message" && rawText.startsWith(SUPERVISOR_PREFIX);
               return {
-                role: "error",
-                text: clampText(redactSecrets(String(e.item.message ?? "")), 1200),
+                role: isSup ? "supervisor" : e.item.type === "user_message" ? "user" : "assistant",
+                text: redactSecrets(rawText).slice(-3000),
                 at: e.timestamp ?? null
               };
-            }
-            const rawText = String(e.item.text ?? "");
-            const isSup = e.item.type === "user_message" && rawText.startsWith(SUPERVISOR_PREFIX);
-            return {
-              role: isSup ? "supervisor" : e.item.type === "user_message" ? "user" : "assistant",
-              text: redactSecrets(rawText).slice(-3000),
-              at: e.timestamp ?? null
-            };
-          });
+            });
 
-        const effectiveStatus = agent.archivedAt
-          ? "archived"
-          : (freshThread.agentStatus && freshThread.agentStatus !== "unknown"
-              ? freshThread.agentStatus
-              : (agent.status ?? "idle"));
+          const effectiveStatus = agent.archivedAt
+            ? "archived"
+            : (freshThread.agentStatus && freshThread.agentStatus !== "unknown"
+                ? freshThread.agentStatus
+                : (agent.status ?? "idle"));
 
-        return {
-          key: cleanKey,
-          kind: "paseo",
-          title: freshThread.title,
-          workspace: freshThread.workspace,
-          repo: freshThread.repo,
-          prRefs: freshThread.prRefs ?? [],
-          serverId: parsed.serverId,
-          cwd: agent.cwd ?? null,
-          status: effectiveStatus,
-          agentStatus: freshThread.agentStatus ?? effectiveStatus,
-          archived: Boolean(agent.archivedAt),
-          wakeable: !agent.archivedAt,
-          pendingCard: freshThread.meta?.pendingCard ?? null,
-          pendingPermission: freshThread.meta?.pendingPermission ?? null,
-          messageCount: messages.length,
-          messages,
-          openChat: openChatFor(freshThread)
-        };
-      }, factory);
-    } catch (err) {
-      // Fall back to local/cached transcript if host is temporarily offline.
-      const fallback = supervisor?.lastThreads?.get(cleanKey) ?? supervisor?.knownThreads?.get(cleanKey) ?? null;
-      if (!fallback) throw new Error(`Could not read Paseo chat "${clampText(cleanKey, 120)}": ${clampText(err?.message ?? String(err), 160)}`);
+          return {
+            key: cleanKey,
+            kind: "paseo",
+            title: freshThread.title,
+            workspace: freshThread.workspace,
+            repo: freshThread.repo,
+            prRefs: freshThread.prRefs ?? [],
+            serverId: parsed.serverId,
+            cwd: agent.cwd ?? null,
+            status: effectiveStatus,
+            agentStatus: freshThread.agentStatus ?? effectiveStatus,
+            archived: Boolean(agent.archivedAt),
+            wakeable: !agent.archivedAt,
+            live: true,
+            fresh: true,
+            pendingCard: freshThread.meta?.pendingCard ?? null,
+            pendingPermission: freshThread.meta?.pendingPermission ?? null,
+            messageCount: messages.length,
+            messages,
+            openChat: openChatFor(freshThread)
+          };
+        }, factory);
+      } catch (err) {
+        if (requireLive) {
+          throw new Error(`Could not read live Paseo chat "${clampText(cleanKey, 120)}": ${clampText(err?.message ?? String(err), 160)}`);
+        }
+        // Fall back to local/cached transcript if host is temporarily offline.
+        paseoLiveFallback = true;
+        const fallback = supervisor?.lastThreads?.get(cleanKey) ?? supervisor?.knownThreads?.get(cleanKey) ?? null;
+        if (!fallback) throw new Error(`Could not read Paseo chat "${clampText(cleanKey, 120)}": ${clampText(err?.message ?? String(err), 160)}`);
+      }
     }
   }
 
@@ -951,6 +963,7 @@ export async function readChatTranscript(supervisor, { key, limit = 20, factory 
     cwd: thread.meta?.paseoCwd ?? thread.cwd ?? null,
     status: normalizeSessionState(thread),
     wakeable: !isThreadArchived(thread),
+    ...(paseoLiveFallback ? { live: false, fresh: false } : {}),
     messageCount: messages.length,
     messages,
     openChat: thread.openChat ?? openChatFor(thread)

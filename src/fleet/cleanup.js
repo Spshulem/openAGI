@@ -906,20 +906,39 @@ export async function archiveSessions(
     // Refresh live session state & recent messages BEFORE applying running and
     // close-out guards (including already-verified sessions), so a session that
     // started a new turn or received new user/supervisor work after verification
-    // is never archived from a stale cached snapshot.
+    // is never archived from a stale cached snapshot. Fail closed if live refresh
+    // fails or returns stale cached fallback data.
     let effectiveThread = thread;
     let extraMessages = null;
     if (!force && typeof supervisor?.readChatTranscript === "function") {
       try {
-        const transcript = await supervisor.readChatTranscript({ key, limit: 8 });
+        const transcript = await supervisor.readChatTranscript({ key, limit: 8, requireLive: true });
+        if (!transcript || typeof transcript !== "object" || transcript.live === false || transcript.fresh === false) {
+          results.push({
+            key,
+            ok: false,
+            status: "blocked_refresh_failed",
+            detail: "Could not verify live session state from Paseo before archiving (only cached data was returned). Retry once Paseo is reachable or pass force=true."
+          });
+          continue;
+        }
         const refreshedKnown = supervisor?.lastThreads?.get?.(key) ?? supervisor?.knownThreads?.get?.(key) ?? null;
-        if (transcript && typeof transcript === "object" && Array.isArray(transcript.messages)) {
+        if (Array.isArray(transcript.messages)) {
           extraMessages = transcript.messages;
         }
-        if (refreshedKnown || (transcript && typeof transcript === "object")) {
-          effectiveThread = mergeHydratedThread(thread, refreshedKnown, transcript, key);
-        }
-      } catch { /* fall back to cached thread state when live read is unavailable */ }
+        effectiveThread = mergeHydratedThread(thread, refreshedKnown, transcript, key);
+      } catch (err) {
+        results.push({
+          key,
+          ok: false,
+          status: "blocked_refresh_failed",
+          detail: clampText(
+            `Could not verify live session state from Paseo before archiving (${redactSecrets(String(err?.message ?? "refresh failed"))}). Retry once Paseo is reachable or pass force=true.`,
+            240
+          )
+        });
+        continue;
+      }
     }
 
     if (effectiveThread && (effectiveThread.archived || effectiveThread.state === "archived")) {

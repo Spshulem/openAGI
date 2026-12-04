@@ -1543,3 +1543,74 @@ test("Codex #449 Round 5 fixes: reject negated readiness statements, pin close-o
   assert.equal(evalLongPrompt.repliedAt, replyAtIsoLong);
   assert.equal(evalLongPrompt.staleReason, null);
 });
+
+test("Codex #449 Round 6 fix: require successful live refresh before safe archiving", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const nowMs = Date.parse("2026-12-04T12:00:00Z");
+  const replyAtIso = new Date(nowMs - 60_000).toISOString();
+  const chatKey = "paseo:srv_1.offline_refresh";
+
+  const sup = makeMockSupervisor(dir, {
+    threads: [{
+      key: chatKey,
+      kind: "paseo",
+      id: "offline_refresh",
+      workspace: "openAGI",
+      title: "Previously verified chat whose timeline read fails",
+      agentStatus: "idle",
+      state: "done",
+      lastAgentAt: replyAtIso,
+      lastAgentText: "All done.\nCLOSEOUT_STATUS: READY_TO_ARCHIVE",
+      lastActivityAt: replyAtIso,
+      meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI" }
+    }]
+  });
+  const baseChecklist = resolveCloseoutChecklist(sup.store.preferences());
+  sup.store.recordCloseoutRequest(chatKey, { checklist: baseChecklist, at: nowMs - 120_000 });
+  sup.store.recordCloseoutVerdict(chatKey, {
+    status: "ready_to_archive",
+    repliedAt: replyAtIso,
+    replySnippet: "All done. CLOSEOUT_STATUS: READY_TO_ARCHIVE",
+    at: nowMs - 55_000
+  });
+
+  // Real readChatTranscript when live timeline retrieval fails:
+  // - non-strict read returns cached fallback marked live: false / fresh: false
+  // - strict archiveSessions (requireLive: true) MUST block safe archiving!
+  const failingFactory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "srv_1" }, hosts: [] }) },
+    agents: {
+      ref: () => ({
+        timeline: {
+          refetch: async () => { throw new Error("host temporarily unreachable"); }
+        }
+      })
+    }
+  });
+  sup.readChatTranscript = (opts) => readChatTranscript(sup, { ...opts, factory: failingFactory });
+
+  const cachedFallback = await sup.readChatTranscript({ key: chatKey, limit: 8 });
+  assert.equal(cachedFallback.live, false);
+  assert.equal(cachedFallback.fresh, false);
+
+  const blockedFail = await sup.archiveSessions({ keys: [chatKey], confirmed: true });
+  assert.equal(blockedFail.ok, false);
+  assert.equal(blockedFail.results[0].status, "blocked_refresh_failed");
+  assert.equal(sup.archivedKeys.has(chatKey), false);
+
+  // Even if a wrapper ignores requireLive and returns cached data with live: false,
+  // archiveSessions STILL fails closed!
+  sup.readChatTranscript = async () => ({ key: chatKey, status: "idle", live: false, fresh: false, messages: [] });
+  const blockedStale = await sup.archiveSessions({ keys: [chatKey], confirmed: true });
+  assert.equal(blockedStale.ok, false);
+  assert.equal(blockedStale.results[0].status, "blocked_refresh_failed");
+  assert.equal(sup.archivedKeys.has(chatKey), false);
+
+  // Explicit force=true still overrides when confirmed by the owner.
+  const forced = await sup.archiveSessions({ keys: [chatKey], force: true, confirmed: true });
+  assert.equal(forced.ok, true);
+  assert.equal(sup.archivedKeys.has(chatKey), true);
+});
