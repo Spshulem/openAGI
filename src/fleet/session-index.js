@@ -524,6 +524,9 @@ function collectLocalTranscriptFiles(homeDir, maxFiles = MAX_LOCAL_FILES_DEFAULT
     for (const entry of entries) {
       const full = path.join(dirPath, entry.name);
       if (entry.isDirectory()) {
+        // Match src/fleet/sources/claude.js: only enumerate top-level project transcripts
+        // (~/.claude/projects/<slug>/*.jsonl), never nested <session-id>/subagents/*.jsonl workers.
+        if (provider === "claude" && (depth >= 1 || entry.name === "subagents")) continue;
         walk(full, provider, archived, depth + 1);
       } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
         const match = entry.name.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i);
@@ -1130,6 +1133,15 @@ export class FleetSessionIndex {
           : (existingStatus && preservedClassified.has(existingStatus)
             ? existingStatus
             : (linkedStatus || existingStatus || "idle")));
+      const fileActivityIso = new Date(file.mtimeMs).toISOString();
+      const newestActivityAt = [linked?.updatedAt, prevRow?.lastActivityAt, oldRow?.lastActivityAt, fileActivityIso]
+        .filter(Boolean)
+        .reduce((best, candidate) => {
+          const ms = Date.parse(candidate);
+          if (!Number.isFinite(ms)) return best;
+          if (!best || ms > best.ms) return { ms, iso: new Date(ms).toISOString() };
+          return best;
+        }, null)?.iso ?? fileActivityIso;
       const thread = {
         key,
         kind: linked ? "paseo" : (prevRow?.kind || oldRow?.kind || file.provider),
@@ -1143,7 +1155,7 @@ export class FleetSessionIndex {
         state: resolvedState,
         live: resolvedState === "running",
         archived: isArchived,
-        lastActivityAt: linked?.updatedAt ?? prevRow?.lastActivityAt ?? oldRow?.lastActivityAt ?? new Date(file.mtimeMs).toISOString(),
+        lastActivityAt: newestActivityAt,
         lastUserText: firstMsg,
         lastOwnerText: firstMsg,
         lastAgentText: lastAgentMsg,

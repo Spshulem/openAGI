@@ -957,3 +957,48 @@ test("PR #455 Round 10 regressions: Claude uds: SendMessage extraction, deep arc
   assert.equal(typeof scoredRes.response.body.results[0]?.score, "number");
   assert.ok(scoredRes.response.body.results[0].score > 0);
 });
+
+test("PR #455 Round 11 regressions: ignores nested Claude subagent transcripts and advances lastActivityAt when a transcript grows", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-session-r11-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-session-r11-home-"));
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  // 1. Nested <session-id>/subagents/*.jsonl must NOT be indexed as standalone owner sessions.
+  const parentId = "12121212-3434-5656-7878-909090909090";
+  const projDir = path.join(home, ".claude", "projects", "-tmp-app");
+  const subDir = path.join(projDir, parentId, "subagents");
+  fs.mkdirSync(subDir, { recursive: true });
+  const parentFile = path.join(projDir, `${parentId}.jsonl`);
+  fs.writeFileSync(parentFile, [
+    JSON.stringify({ type: "user", message: { content: "Investigate ruby_parent_task latency" } }),
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Initial parent reply." }] } })
+  ].join("\n") + "\n");
+  fs.writeFileSync(path.join(subDir, "agent-worker.jsonl"), [
+    JSON.stringify({ type: "user", message: { content: "Internal worker_subagent_only instruction" } }),
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Worker done." }] } })
+  ].join("\n") + "\n");
+  const jan = new Date("2026-01-15T10:00:00.000Z");
+  fs.utimesSync(parentFile, jan, jan);
+
+  const index = new FleetSessionIndex({ dir, forceHash: true });
+  t.after(() => index.close());
+
+  const scan1 = await index.refreshLocalTranscripts({ homeDir: home, force: true });
+  assert.equal(scan1.scanned, 1);
+  assert.equal(await index.getSession("claude:agent-worker"), null);
+  const recJan = await index.getSession(`claude:${parentId}`);
+  assert.equal(recJan.lastActivityAt, jan.toISOString());
+
+  // 2. Appending a reply and advancing mtime to December must advance lastActivityAt!
+  fs.appendFileSync(parentFile, JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Resolved ruby_parent_task in December." }] } }) + "\n");
+  const dec = new Date("2026-12-04T19:30:00.000Z");
+  fs.utimesSync(parentFile, dec, dec);
+  const scan2 = await index.refreshLocalTranscripts({ homeDir: home, force: true });
+  assert.equal(scan2.updated, 1);
+  const recDec = await index.getSession(`claude:${parentId}`);
+  assert.equal(recDec.lastActivityAt, dec.toISOString());
+  assert.match(recDec.outcome, /Resolved ruby_parent_task in December/);
+});
