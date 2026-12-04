@@ -20,6 +20,67 @@ export const DEFAULT_PASEO_MODELS = Object.freeze({
   antigravity: "gemini-4-carbon-high"
 });
 
+export const DEFAULT_CLOSEOUT_CHECKS = Object.freeze([
+  "All code changes and PRs for this chat are merged (or intentionally closed/discarded) with no unpushed local commits.",
+  "All requested tasks, follow-ups, and verification steps in this chat are complete, with nothing remaining.",
+  "No active workstreams or downstream sessions still depend on this chat.",
+  "Confirm explicitly whether this chat is ready to be archived."
+]);
+const CLOSEOUT_CHECK_MAX_ITEMS = 10;
+const CLOSEOUT_CHECK_MAX_CHARS = 240;
+export const CLOSEOUT_COMBINED_MAX_ITEMS = DEFAULT_CLOSEOUT_CHECKS.length + CLOSEOUT_CHECK_MAX_ITEMS * 2;
+
+function normalizeCloseoutCheckList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const clean = clampText(redactSecrets(item.replace(/\s+/g, " ").trim()), CLOSEOUT_CHECK_MAX_CHARS);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= CLOSEOUT_CHECK_MAX_ITEMS) break;
+  }
+  return out;
+}
+
+export function normalizeSessionCleanup(raw) {
+  const base = {
+    suggestCleanup: true,
+    closeoutChecks: [],
+    replaceDefaultChecks: false
+  };
+  if (!isObject(raw)) return base;
+  return {
+    suggestCleanup: typeof raw.suggestCleanup === "boolean" ? raw.suggestCleanup : base.suggestCleanup,
+    closeoutChecks: normalizeCloseoutCheckList(raw.closeoutChecks),
+    replaceDefaultChecks: raw.replaceDefaultChecks === true
+  };
+}
+
+export function resolveCloseoutChecklist(rawPrefs = null, extraChecks = []) {
+  const prefs = normalizePreferences(rawPrefs);
+  const cleanup = prefs.sessionCleanup ?? normalizeSessionCleanup(null);
+  const custom = normalizeCloseoutCheckList(cleanup.closeoutChecks);
+  const extra = normalizeCloseoutCheckList(extraChecks);
+  const base = cleanup.replaceDefaultChecks && custom.length > 0
+    ? custom
+    : [...DEFAULT_CLOSEOUT_CHECKS, ...custom];
+  const combined = [];
+  const seen = new Set();
+  for (const item of [...base, ...extra]) {
+    const key = item.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    combined.push(item);
+    if (combined.length >= CLOSEOUT_COMBINED_MAX_ITEMS) break;
+  }
+  return combined;
+}
+
 export const AUTO_APPROVE_CATEGORY_MODES = Object.freeze(["default", "auto", "ask"]);
 
 // Bounded non-red-line action categories that the owner can configure with
@@ -37,6 +98,7 @@ export const AUTO_APPROVE_CATEGORIES = Object.freeze({
       "fleet_send_message",
       "fleet_answer_question",
       "fleet_switch_provider",
+      "fleet_request_closeout",
       "reply_to_coding_agent"
     ])
   },
@@ -76,6 +138,7 @@ const HARD_RED_LINE_ACTIVE_WORK_OPS = new Set(["propose_archive", "confirm_done"
 const HARD_RED_LINE_TOOLS = new Set([
   "fleet_preferences",
   "fleet_app",
+  "fleet_deliver_secret",
   "self_fix_start",
   "self_fix_revise",
   "start_computer_use_session",
@@ -104,6 +167,11 @@ export function isHardRedLineAction(toolName, args = null) {
   }
   if (toolName === "fleet_organize_project") {
     return String(args?.action ?? "").trim().toLowerCase() === "delete_project";
+  }
+  if (toolName === "fleet_archive_session") {
+    const action = String(args?.action ?? "archive").trim().toLowerCase();
+    if (action === "unarchive") return false;
+    return args?.force === true || args?.requireCloseout === false;
   }
   if (toolName === "fleet_act_active_work") {
     return HARD_RED_LINE_ACTIVE_WORK_OPS.has(String(args?.op ?? "").trim().toLowerCase());
@@ -216,6 +284,7 @@ export function defaultPreferences(env = process.env) {
     defaultPermissionMode: "bypass",
     defaultEffort: "high",
     defaultModels: { ...DEFAULT_PASEO_MODELS },
+    sessionCleanup: normalizeSessionCleanup(null),
     autoSlices: Object.fromEntries(Object.keys(SAFE_SLICES).map((key) => [key, "ask"])),
     streaks: {
       dismissals: 0,
@@ -275,6 +344,7 @@ export function normalizePreferences(raw) {
       }
     }
   }
+  const sessionCleanup = normalizeSessionCleanup(raw.sessionCleanup);
   const autoSlices = { ...base.autoSlices };
   if (isObject(raw.autoSlices)) {
     for (const key of Object.keys(SAFE_SLICES)) {
@@ -331,6 +401,7 @@ export function normalizePreferences(raw) {
     defaultPermissionMode,
     defaultEffort,
     defaultModels,
+    sessionCleanup,
     autoSlices,
     streaks,
     dismissedPrompts,
@@ -650,6 +721,29 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
         prefs.defaultModels[key] = clampText(patch.defaultModels[key].trim(), 120);
       }
     }
+  }
+  if (isObject(patch.sessionCleanup)) {
+    const sc = patch.sessionCleanup;
+    const current = normalizeSessionCleanup(prefs.sessionCleanup);
+    let checks = Array.isArray(sc.closeoutChecks)
+      ? normalizeCloseoutCheckList(sc.closeoutChecks)
+      : [...current.closeoutChecks];
+    if (Array.isArray(sc.addCloseoutChecks) && sc.addCloseoutChecks.length > 0) {
+      checks = normalizeCloseoutCheckList([...checks, ...sc.addCloseoutChecks]);
+    }
+    if (Array.isArray(sc.removeCloseoutChecks) && sc.removeCloseoutChecks.length > 0) {
+      const needles = sc.removeCloseoutChecks
+        .filter((s) => typeof s === "string" && s.trim())
+        .map((s) => s.trim().toLowerCase());
+      if (needles.length > 0) {
+        checks = checks.filter((item) => !needles.some((needle) => item.toLowerCase() === needle || item.toLowerCase().includes(needle)));
+      }
+    }
+    prefs.sessionCleanup = normalizeSessionCleanup({
+      suggestCleanup: typeof sc.suggestCleanup === "boolean" ? sc.suggestCleanup : current.suggestCleanup,
+      closeoutChecks: checks,
+      replaceDefaultChecks: typeof sc.replaceDefaultChecks === "boolean" ? sc.replaceDefaultChecks : current.replaceDefaultChecks
+    });
   }
   if (isObject(patch.autoSlices)) {
     for (const [slice, mode] of Object.entries(patch.autoSlices)) {

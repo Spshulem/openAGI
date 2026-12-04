@@ -40,6 +40,8 @@ import { throttleFor } from "./github-throttle.js";
 import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, pickAffirmativeOption, recordAutonomousSliceAction, recordPreferenceSignal } from "./preferences.js";
 import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
+import { archiveSessions, listCleanupCandidates, requestSessionCloseout, summarizeCleanupForStatus } from "./cleanup.js";
+import { deliverSecretToSession } from "./secret-handoff.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
 import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
@@ -2182,7 +2184,8 @@ export class FleetSupervisor {
       .filter(([, entry]) => entry?.state === "MERGED")
       .sort(([, a], [, b]) => String(b.verifiedAt).localeCompare(String(a.verifiedAt)))
       .slice(0, 100)), {});
-    return { ...baseState, ...deck, freshness, usage, terminalPrs, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, handoffs,
+    const createdSessions = part("created-sessions", () => store.createdSessions?.() ?? {}, {});
+    return { ...baseState, ...deck, freshness, usage, terminalPrs, createdSessions, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, handoffs,
       ...(degraded.length ? { degraded: degraded.slice(0, 20) } : {}) };
   }
 
@@ -3864,7 +3867,7 @@ export class FleetSupervisor {
   // message becomes a Markdown file (exact bytes) with a pointer message that
   // says so; nothing is split or cut. Every file must already be complete on
   // this computer, or nothing is sent.
-  prepareHandoffPayload(raw, files) {
+  prepareHandoffPayload(raw, files, { noBlobSpill = false } = {}) {
     const refs = [];
     if (files !== undefined && files !== null) {
       // The owner's files count against the limit; the file a long text
@@ -3882,6 +3885,9 @@ export class FleetSupervisor {
       return { error: `This message is ${raw.length.toLocaleString("en-US")} characters; the most one handoff carries is ${MAX_OWNER_TEXT.toLocaleString("en-US")}. Nothing was sent. Attach it as a file instead.` };
     }
     if (raw.length > INLINE_TEXT_MAX) {
+      if (noBlobSpill) {
+        return { error: "Sensitive message exceeds inline chat length limit; refusing to write secrets to local handoff blobs." };
+      }
       const artifact = longTextArtifact(this.handoffBlobs, raw);
       return { text: artifact.message, files: [artifact.file, ...refs.filter((r) => r.id !== artifact.file.id)] };
     }
@@ -3892,7 +3898,9 @@ export class FleetSupervisor {
     const { idempotencyKey = null, resume = false } = opts ?? {};
     const raw = String(message ?? "").trim();
     let text = raw;
-    const prepared = this.prepareHandoffPayload(raw, opts?.files);
+    const prepared = this.prepareHandoffPayload(raw, opts?.files, {
+      noBlobSpill: opts?.noDurableHold === true || opts?.sensitive === true
+    });
     if (prepared.error) {
       const action = this.store.recordAction({ threadKey: String(threadKey ?? "").trim() || null, playbook: "owner-message", status: "blocked", route: null, detail: prepared.error });
       return { delivery: { status: "blocked", route: null, detail: prepared.error, actionId: action?.id ?? null } };
@@ -3927,7 +3935,9 @@ export class FleetSupervisor {
     return await this._deliverOwnerMessage(threadKey, text, { ...opts, key });
   }
 
-  async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false } = {}) {
+  async _deliverOwnerMessage(threadKey, text, { deadlineAt = null, queue = null, images = null, files = null, recoverDisconnected = false, goalId = null, ownerChoice = null, key = null, resume = false, questionId = null, questionAnswer = null, questionItemIds = null, exactThread = false, noDurableHold = false, sensitive = false } = {}) {
+    const blockDurableText = noDurableHold === true || sensitive === true;
+    const safeDurableText = sensitive === true ? "[sensitive owner handoff delivered — content redacted]" : text;
     const startedAt = Date.now();
     // Capture the approval/send-start boundary before awaiting delivery so any
     // owner cancellation written while the initial attempt is in flight makes
@@ -4022,7 +4032,7 @@ export class FleetSupervisor {
     // with a tool that cannot resend them. Other routes, and a resumed
     // handoff (the handoff queue holds and retries it), refuse as before.
     const paseoChat = Boolean(thread && !thread.archived && (thread.kind === "paseo" || effectiveKey.startsWith("paseo:")));
-    if (permissionPending && ownerChoice == null && paseoChat && !resume) {
+    if (permissionPending && ownerChoice == null && paseoChat && !resume && !blockDurableText) {
       // Text-only evidence: with files attached, the words already being in the
       // chat says nothing about the files, so the attachment-aware delivery
       // receipts decide instead.
@@ -4035,7 +4045,9 @@ export class FleetSupervisor {
       return this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, files, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, exactThread, detail: HELD_BEHIND_PERMISSION, permissionRequired: true });
     }
     if (permissionPending && ownerChoice == null) {
-      const detail = "permission prompt pending; message was not sent. Answer the prompt first, then retry the handoff";
+      const detail = blockDurableText
+        ? "permission prompt pending; sensitive message was not sent or queued on disk. Answer the prompt first, then retry"
+        : "permission prompt pending; message was not sent. Answer the prompt first, then retry the handoff";
       const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: null, detail });
       return { delivery: { status: "blocked", route: null, detail, actionId: action.id, permissionRequired: true } };
     }
@@ -4062,7 +4074,7 @@ export class FleetSupervisor {
     // For Paseo, default to queueing behind an active turn (unless queue: false
     // explicitly asks to steer/interrupt immediately) so we never interrupt mid-turn
     // work or spawn duplicate Continue/Resume agents.
-    const effectiveQueue = isPaseoSend ? (queue !== false) : (queue === true);
+    const effectiveQueue = blockDurableText ? false : (isPaseoSend ? (queue !== false) : (queue === true));
     const enqueueBusyPaseo = () => this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, files, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, exactThread, detail: QUEUED_BEHIND_TURN });
     const pausedForHuman = Boolean(
       thread.state === "needs-human"
@@ -4101,11 +4113,16 @@ export class FleetSupervisor {
       ...(ownerChoice != null ? { ownerChoice } : {}),
       // A prompt that opened after the last scan: the live check holds the
       // words (status busy, permissionRequired) instead of refusing them.
-      ...(isPaseoSend && !resume && ownerChoice == null ? { holdOnPermission: "tool" } : {}),
-      ...(resume ? { noPermissionReply: true } : {})
+      ...(isPaseoSend && !resume && ownerChoice == null ? { holdOnPermission: blockDurableText ? true : "tool" } : {}),
+      ...(resume || blockDurableText ? { noPermissionReply: true } : {})
     }).catch((error) => ({ status: "blocked", unconfirmed: true, route,
       detail: `the send stopped before it was confirmed (${clampText(redactSecrets(String(error?.message ?? error ?? "unknown error")), 120)}); it may have reached the agent. Not sent again so it cannot arrive twice` }));
     if (isPaseoSend && !resume && ownerChoice == null && delivery?.status === "busy" && delivery?.permissionRequired === true) {
+      if (blockDurableText) {
+        const detail = "permission prompt opened before send; sensitive message was not sent or queued on disk. Answer the prompt first, then retry";
+        const action = this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: "blocked", route: "paseo-send", detail });
+        return { delivery: { status: "blocked", route: "paseo-send", detail, actionId: action.id, permissionRequired: true } };
+      }
       return this.holdOwnerMessageForPaseo({ effectiveKey, thread, text, images, files, goalId, ownerChoice, key, questionId, questionAnswer, questionItemIds, approvalStartedAt, redirectedFrom, exactThread, detail: HELD_BEHIND_PERMISSION, permissionRequired: true });
     }
     if (isPaseoSend && effectiveQueue && delivery?.status === "busy") {
@@ -4121,13 +4138,21 @@ export class FleetSupervisor {
       this.store.markCompletionReviewed(thread.key, this.now());
       for (const q of this.store.openQuestions()) {
         if (["completed", "session-error"].includes(q.kind) && q.threadKey === thread.key) {
-          this.store.answerQuestion(q.id, text);
+          this.store.answerQuestion(q.id, safeDurableText);
           this.resolveOutreach(q, "reply", "acted");
         }
       }
       // A send that recovered into a replacement session is verified on the
       // session that actually received it, not the disconnected original.
       const recovered = delivery.recoveredSession?.key ? delivery.recoveredSession : null;
+      if (recovered?.key) {
+        this.store.markSessionCreated?.(recovered.key, {
+          source: "supervisor-recovery",
+          workspace: recovered.workspace ?? thread.workspace ?? null,
+          project: thread.project ?? thread.workspace ?? null,
+          title: recovered.title ?? thread.title ?? null
+        });
+      }
       const watchThread = recovered
         ? (this.lastThreads.get(recovered.key) ?? this.knownThreads.get(recovered.key) ?? {
             key: recovered.key,
@@ -4140,9 +4165,9 @@ export class FleetSupervisor {
         : thread;
       const watchGoalId = goalId
         ?? (recovered ? this.activeWork.findActiveGoalForThread(thread.key, thread.prRefs?.[0] ?? matchingOpen?.prRef ?? null)?.id ?? null : null);
-      followThroughWatch = this.registerFollowThroughWatch(watchThread, text, { source: "owner-message", question: matchingOpen, goalId: watchGoalId });
+      followThroughWatch = this.registerFollowThroughWatch(watchThread, safeDurableText, { source: "owner-message", question: matchingOpen, goalId: watchGoalId });
     }
-    if (key && !resume && thread.kind === "paseo") {
+    if (key && !resume && !blockDurableText && thread.kind === "paseo") {
       const supersededWhileInFlight = sendSeq != null && (this._threadOwnerSendSeq?.get(thread.key) ?? sendSeq) !== sendSeq;
       if (delivery.status === "blocked" && HOST_UNAVAILABLE.test(String(delivery.detail ?? "")) && !delivery.unconfirmed) {
         if (supersededWhileInFlight) {
@@ -5206,6 +5231,19 @@ export class FleetSupervisor {
       return normalized;
     }
     const mergedPrRefs = [...new Set([...(thread.prRefs ?? []), ...(prev.prRefs ?? [])])];
+    const mergedMeta = {
+      ...(prev.meta ?? {}),
+      ...(thread.meta ?? {}),
+      aliases: [...new Set([...(prev.meta?.aliases ?? []), ...(thread.meta?.aliases ?? [])])],
+      conversation: (thread.meta?.conversation?.length ? thread.meta.conversation : prev.meta?.conversation) ?? []
+    };
+    // Clear stale sleeping / resolved-prompt markers when a fresh Paseo snapshot
+    // omits them (paseoThread only attaches these keys while active).
+    if (thread.kind === "paseo" && thread.meta && "updatedAt" in thread.meta) {
+      if (!thread.meta.paseoClosed) delete mergedMeta.paseoClosed;
+      if (!thread.meta.pendingPermission) delete mergedMeta.pendingPermission;
+      if (!thread.meta.pendingCard) delete mergedMeta.pendingCard;
+    }
     const merged = {
       ...prev,
       ...thread,
@@ -5216,12 +5254,7 @@ export class FleetSupervisor {
       prRefs: mergedPrRefs,
       lastAgentText: thread.lastAgentText || prev.lastAgentText || "",
       lastAgentFull: thread.lastAgentFull || prev.lastAgentFull || "",
-      meta: {
-        ...(prev.meta ?? {}),
-        ...(thread.meta ?? {}),
-        aliases: [...new Set([...(prev.meta?.aliases ?? []), ...(thread.meta?.aliases ?? [])])],
-        conversation: (thread.meta?.conversation?.length ? thread.meta.conversation : prev.meta?.conversation) ?? []
-      }
+      meta: mergedMeta
     };
     setBounded(this.knownThreads, thread.key, merged);
     // Live inventory refreshes can arrive through listWorkspaces while the
@@ -5606,6 +5639,29 @@ export class FleetSupervisor {
     if (prev) this.recordDiscoveredThread({ ...prev, archived: false });
     this.emitFleet("thread-unarchived");
     return { ok: true, status: "unarchived_session", threadKey, detail: restoreRes.detail || "Restored coding chat in Paseo." };
+  }
+
+  async listCleanupCandidates(options = {}) {
+    return listCleanupCandidates(this, options);
+  }
+
+  async requestSessionCloseout(options = {}) {
+    return requestSessionCloseout(this, options);
+  }
+
+  async archiveSessions(options = {}) {
+    return archiveSessions(this, options);
+  }
+
+  cleanupSummary() {
+    return summarizeCleanupForStatus(this);
+  }
+
+  async deliverSecretToSession(options = {}) {
+    return deliverSecretToSession(this, {
+      ...options,
+      factory: options.factory ?? this.deps.paseoFactory
+    });
   }
 
   async syncThemes(options = {}) {
@@ -6007,6 +6063,12 @@ export class FleetSupervisor {
     // create's intent is cleared, so a crash between the two leaves a link
     // the next attempt reuses, never a second create.
     this.store.recordProviderFailover(cleanKey, { newKey: switched.newKey, failureSig: sig });
+    this.store.markSessionCreated?.(switched.newKey, {
+      source: "supervisor-failover",
+      workspace: thread.workspace ?? null,
+      project: thread.project ?? thread.workspace ?? null,
+      title: switched.title || thread.title || null
+    });
     this.store.clearFailoverIntent(cleanKey);
 
     for (const q of this.store.openQuestions()) {

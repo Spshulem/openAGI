@@ -757,6 +757,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         }
         try {
           const started = await supervisor.startPaseoSession({
+            fromThreadKey: typeof body?.fromThreadKey === "string" && body.fromThreadKey.trim() ? body.fromThreadKey.trim() : null,
             workspace: workspace || null,
             cwd: cwd || null,
             serverId: typeof body?.serverId === "string" && body.serverId.trim() ? body.serverId.trim() : null,
@@ -765,6 +766,8 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             model: typeof body?.model === "string" && body.model.trim() ? body.model.trim().slice(0, 120) : null,
             effort: typeof body?.effort === "string" && body.effort.trim() ? body.effort.trim().slice(0, 40) : null,
             modeId: typeof body?.modeId === "string" && body.modeId.trim() ? body.modeId.trim().slice(0, 60) : null,
+            ...(body?.forceNew === true ? { forceNew: true } : {}),
+            ...(body?.allowDuplicate === true ? { allowDuplicate: true } : {}),
             ...(Array.isArray(body?.images) ? { images: body.images } : {}),
             prompt
           });
@@ -1315,6 +1318,81 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         if (hours !== undefined && !(Number.isInteger(hours) && hours >= 1 && hours <= MUTE_HOURS_MAX)) return fail(400, `hours must be a whole number from 1 to ${MUTE_HOURS_MAX}.`);
         const muted = await supervisor.muteThread(threadKey, hours === undefined ? {} : { hours });
         return ok({ muted: muted?.until ?? null, state: state() });
+      }
+      if (parts.length === 2 && parts[0] === "cleanup" && parts[1] === "candidates") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (typeof supervisor.listCleanupCandidates !== "function") return fail(503, "Session cleanup listing is not available.");
+        const onlyCreatedBySupervisor = ["1", "true", "yes"].includes(String(url.searchParams.get("onlyCreatedBySupervisor") ?? "").toLowerCase());
+        const includeOpenPrs = ["1", "true", "yes"].includes(String(url.searchParams.get("includeOpenPrs") ?? "").toLowerCase());
+        const refreshAwaiting = !["0", "false", "no"].includes(String(url.searchParams.get("refreshAwaiting") ?? "1").toLowerCase());
+        const project = String(url.searchParams.get("project") ?? "").trim().slice(0, 120) || null;
+        const rawIdle = url.searchParams.get("minIdleMinutes");
+        const minIdleMinutes = rawIdle !== null && rawIdle !== "" && Number.isFinite(Number(rawIdle)) ? Math.max(0, Number(rawIdle)) : 10;
+        const rawLimit = Number(url.searchParams.get("limit") ?? 30);
+        const limit = Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 50 ? rawLimit : 30;
+        const result = await supervisor.listCleanupCandidates({
+          onlyCreatedBySupervisor,
+          includeOpenPrs,
+          refreshAwaiting,
+          project,
+          minIdleMinutes,
+          limit
+        });
+        return ok(result);
+      }
+      if (parts.length === 2 && parts[0] === "cleanup" && parts[1] === "closeout") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (typeof supervisor.requestSessionCloseout !== "function") return fail(503, "Session close-out checks are not available.");
+        const body = (await readObject(readBody)) ?? {};
+        const keys = Array.isArray(body.keys) ? body.keys.filter((k) => typeof k === "string" && k.trim()).slice(0, 10) : [];
+        if (keys.length === 0) return fail(400, "Provide keys: non-empty array of Paseo session keys.");
+        const extraChecks = Array.isArray(body.extraChecks) ? body.extraChecks.filter((s) => typeof s === "string").slice(0, 10) : [];
+        const note = typeof body.note === "string" ? body.note.slice(0, 300) : null;
+        const result = await supervisor.requestSessionCloseout({ keys, extraChecks, note });
+        return ok({ result, state: state() });
+      }
+      if (parts.length === 2 && parts[0] === "cleanup" && parts[1] === "archive") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (typeof supervisor.archiveSessions !== "function") return fail(503, "Session archiving is not available.");
+        const body = (await readObject(readBody)) ?? {};
+        const keys = Array.isArray(body.keys) ? body.keys.filter((k) => typeof k === "string" && k.trim()).slice(0, 20) : [];
+        if (keys.length === 0) return fail(400, "Provide keys: non-empty array of Paseo session keys.");
+        const action = body.action === "unarchive" ? "unarchive" : "archive";
+        const result = await supervisor.archiveSessions({
+          keys,
+          action,
+          force: body.force === true,
+          requireCloseout: body.requireCloseout !== false,
+          confirmed: body.confirmed === true
+        });
+        if (result?.status === "confirmation_required") {
+          return fail(409, result.detail ?? "Confirm archiving these coding chats first.", { status: result.status, state: state() });
+        }
+        return ok({ result, state: state() });
+      }
+      if (parts.length === 2 && parts[0] === "secrets" && parts[1] === "deliver") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (typeof supervisor.deliverSecretToSession !== "function") return fail(503, "Out-of-band secret handoff is not available.");
+        const body = (await readObject(readBody)) ?? {};
+        const key = typeof body.key === "string" ? body.key.trim() : "";
+        if (!key) return fail(400, "Provide key: target Paseo session key.");
+        const secrets = Array.isArray(body.secrets) ? body.secrets : null;
+        if ((!secrets || secrets.length === 0) && (typeof body.envName !== "string" || typeof body.value !== "string")) {
+          return fail(400, "Provide secrets: [{ envName, value }] or envName + value.");
+        }
+        const result = await supervisor.deliverSecretToSession({
+          key,
+          ...(secrets ? { secrets } : { envName: body.envName, value: body.value }),
+          instruction: typeof body.instruction === "string" ? body.instruction : null,
+          queue: body.queue !== false,
+          cleanupAfterUse: body.cleanupAfterUse !== false,
+          allowPlaintextFallback: body.allowPlaintextFallback === true,
+          confirmed: body.confirmed === true
+        });
+        if (result?.status === "confirmation_required") {
+          return fail(409, result.detail ?? "Explicit owner confirmation is required.", { status: result.status, state: state() });
+        }
+        return ok({ result, state: state() });
       }
       if (parts.length === 3 && parts[0] === "actions" && parts[2] === "send") {
         if (method !== "POST") return fail(405, "Use POST.");

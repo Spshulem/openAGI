@@ -109,6 +109,25 @@ export const INTENT_FAMILIES = Object.freeze({
     ].join("|"),
     tools: ["fleet_organize_project"]
   },
+  cleanup: {
+    pattern: [
+      String.raw`(?:clean\s*up|cleanup|tidy(?:\s+up)?|sweep|prune)\b[^.!?\n]{0,80}?\b(?:chats?|sessions?|threads?|agents?)\b`,
+      String.raw`(?:archive|unarchive|restore)\b[^.!?\n]{0,80}?\b(?:chats?|sessions?|threads?|agents?|paseo)\b`,
+      String.raw`(?:(?:run|do|send|start|perform)\s+(?:a\s+|the\s+)?)?(?:close[- ]?out|closeout)\s+(?:check|checks|verify|verification|confirm|confirmation|chats?|sessions?|threads?|agents?)\b`,
+      String.raw`(?:check|verify|ask)\b[^.!?\n]{0,80}?\b(?:ready\s+to\s+archive|good\s+to\s+archive|can\s+be\s+archived)\b`
+    ].join("|"),
+    tools: ["fleet_request_closeout", "fleet_archive_session"]
+  },
+  // Authenticated owner explicitly instructing Supervisor to hand off an API key,
+  // token, secret, or env var to one of their coding sessions (out-of-band).
+  // Evaluated on unquoted owner text only so quoted transcript text never matches.
+  secret_handoff: {
+    pattern: [
+      String.raw`(?:send|give|pass(?:\s+along)?|forward|deliver|inject|provide|hand(?:\s+off|\s+over)?|share|put|set|export|use)\b[^.!?\n]{0,120}?\b(?:api\s*key\w*|keys?|secrets?|tokens?|credentials?|env(?:\s+vars?|\s+variables?|\s+files?)?|environment\s+variables?)\b`,
+      String.raw`(?:use|send|pass|give|forward|deliver|inject)\s+(?:this|that|the|my)\s+(?:api\s*key\w*|key\w*|secret\w*|token\w*|credential\w*)\b`
+    ].join("|"),
+    tools: ["fleet_deliver_secret"]
+  },
   // Messaging needs a recipient, so "write a summary of these results", "tell
   // if this site is legit" or "write a twitter thread" never lets read text
   // message a coding agent: "tell amman to continue", "ask amman to", "reply
@@ -246,7 +265,7 @@ export function intentFamilies(text) {
   const unquoted = stripQuotedText(value);
   return Object.entries(INTENT_FAMILIES)
     .filter(([name, family]) => {
-      const target = (name === "skills" || name === "preferences") ? unquoted : value;
+      const target = (name === "skills" || name === "preferences" || name === "secret_handoff") ? unquoted : value;
       return FAMILY_PATTERNS.get(name).test(target) && (!family.nouns || family.nouns.test(target));
     })
     .map(([name]) => name);
@@ -492,7 +511,10 @@ const TARGET_BOUND_TOOLS = new Set([
   "fleet_start_session",
   "fleet_act_active_work",
   "fleet_track_work",
-  "fleet_organize_project"
+  "fleet_organize_project",
+  "fleet_request_closeout",
+  "fleet_archive_session",
+  "fleet_deliver_secret"
 ]);
 
 const CASE_SENSITIVE_TARGET_FIELDS = new Set([
@@ -536,6 +558,12 @@ function extractBatchTargetIds(args) {
       if (norm) ids.add(norm);
     }
   }
+  if (Array.isArray(args.keys)) {
+    for (const key of args.keys) {
+      const norm = normalizeTargetValue(key, { preserveCase: true });
+      if (norm) ids.add(norm);
+    }
+  }
   if (Array.isArray(args.pinnedTargets)) {
     for (const target of args.pinnedTargets) {
       const raw = typeof target === "object" && target !== null
@@ -569,7 +597,12 @@ export function extractActionTargetBinding(toolName, args) {
     }
   }
   const batchIds = extractBatchTargetIds(args);
-  const op = normalizeTargetValue(args?.op ?? args?.action ?? args?.operation ?? null);
+  const rawOp = normalizeTargetValue(args?.op ?? args?.action ?? args?.operation ?? null);
+  const op = tool === "fleet_archive_session"
+    ? `${rawOp || "archive"}:${args?.force === true ? "force" : "safe"}:${args?.requireCloseout === false ? "skip_closeout" : "closeout"}`
+    : tool === "fleet_deliver_secret"
+    ? `${args?.allowPlaintextFallback === true ? "plaintext" : "out_of_band"}:${(Array.isArray(args?.envNames) ? args.envNames : (args?.envName ? [args.envName] : [])).map((v) => String(v ?? "").trim()).filter(Boolean).sort().join(",")}`
+    : rawOp;
   const requiresTarget = TARGET_BOUND_TOOLS.has(tool)
     && !(tool === "fleet_act_active_work" && op === "scan_inventory");
   const hasTarget = Object.keys(keys).length > 0 || Object.keys(scopes).length > 0 || batchIds.length > 0;

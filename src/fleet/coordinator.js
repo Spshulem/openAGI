@@ -825,76 +825,96 @@ export async function listWorkspaces(supervisor, { query = "", includeArchived =
   };
 }
 
-export async function readChatTranscript(supervisor, { key, limit = 20, factory } = {}) {
+export async function readChatTranscript(supervisor, { key, limit = 20, requireLive = false, factory } = {}) {
   const cleanKey = typeof key === "string" ? key.trim() : "";
   if (!cleanKey) throw new Error("Pass a session key (e.g. paseo:<serverId>.<agentId>).");
   const maxMessages = Math.min(60, Math.max(1, Number(limit) || 20));
+  let paseoLiveFallback = false;
 
-  if (cleanKey.startsWith("paseo:") && supervisor?.config?.paseo?.enabled) {
-    const parsed = parsePaseoThreadKey(cleanKey);
-    if (!parsed) throw new Error(`Invalid Paseo thread key "${clampText(cleanKey, 120)}".`);
-    try {
-      const readCfg = {
-        ...supervisor.config,
-        paseo: { ...supervisor.config.paseo, timeoutMs: Math.min(supervisor.config.paseo.timeoutMs ?? 20_000, 20_000) }
-      };
-      return await withPaseo(readCfg, async (client, signal) => {
-        const directory = await client.hosts.list();
-        const api = await hostApi(client, parsed.serverId, directory);
-        const ref = api.agents.ref(parsed.agentId);
-        const history = await ref.timeline.refetch({
-          direction: "tail",
-          limit: Math.min(160, Math.max(40, maxMessages * 4))
-        });
-        signal.throwIfAborted();
-        if (history?.error) throw new Error(String(history.error));
-        const agent = history?.agent ?? ref.current() ?? { id: parsed.agentId, status: "idle" };
-        const entries = Array.isArray(history?.entries) ? history.entries : [];
-        const freshThread = paseoThread(agent, parsed.serverId, entries, true);
-        mergeDiscoveredIntoKnown(supervisor, freshThread);
+  if (cleanKey.startsWith("paseo:")) {
+    if (!supervisor?.config?.paseo?.enabled) {
+      if (requireLive) throw new Error("Paseo integration is not enabled to verify live chat state.");
+      paseoLiveFallback = true;
+    } else {
+      const parsed = parsePaseoThreadKey(cleanKey);
+      if (!parsed) throw new Error(`Invalid Paseo thread key "${clampText(cleanKey, 120)}".`);
+      try {
+        const readCfg = {
+          ...supervisor.config,
+          paseo: { ...supervisor.config.paseo, timeoutMs: Math.min(supervisor.config.paseo.timeoutMs ?? 20_000, 20_000) }
+        };
+        return await withPaseo(readCfg, async (client, signal) => {
+          const directory = await client.hosts.list();
+          const api = await hostApi(client, parsed.serverId, directory);
+          const ref = api.agents.ref(parsed.agentId);
+          const history = await ref.timeline.refetch({
+            direction: "tail",
+            limit: Math.min(160, Math.max(40, maxMessages * 4))
+          });
+          signal.throwIfAborted();
+          if (history?.error) throw new Error(String(history.error));
+          const agent = history?.agent ?? ref.current() ?? { id: parsed.agentId, status: "idle" };
+          const entries = Array.isArray(history?.entries) ? history.entries : [];
+          const freshThread = paseoThread(agent, parsed.serverId, entries, true);
+          mergeDiscoveredIntoKnown(supervisor, freshThread);
 
-        const messages = entries
-          .filter((e) => ["user_message", "assistant_message", "error"].includes(e?.item?.type))
-          .slice(-maxMessages)
-          .map((e) => {
-            if (e.item.type === "error") {
+          const messages = entries
+            .filter((e) => ["user_message", "assistant_message", "error"].includes(e?.item?.type))
+            .slice(-maxMessages)
+            .map((e) => {
+              if (e.item.type === "error") {
+                return {
+                  role: "error",
+                  text: clampText(redactSecrets(String(e.item.message ?? "")), 1200),
+                  at: e.timestamp ?? null
+                };
+              }
+              const rawText = String(e.item.text ?? "");
+              const isSup = e.item.type === "user_message" && rawText.startsWith(SUPERVISOR_PREFIX);
               return {
-                role: "error",
-                text: clampText(redactSecrets(String(e.item.message ?? "")), 1200),
+                role: isSup ? "supervisor" : e.item.type === "user_message" ? "user" : "assistant",
+                text: redactSecrets(rawText).slice(-3000),
                 at: e.timestamp ?? null
               };
-            }
-            const rawText = String(e.item.text ?? "");
-            const isSup = e.item.type === "user_message" && rawText.startsWith(SUPERVISOR_PREFIX);
-            return {
-              role: isSup ? "supervisor" : e.item.type === "user_message" ? "user" : "assistant",
-              text: redactSecrets(rawText).slice(-3000),
-              at: e.timestamp ?? null
-            };
-          });
+            });
 
-        return {
-          key: cleanKey,
-          kind: "paseo",
-          title: freshThread.title,
-          workspace: freshThread.workspace,
-          repo: freshThread.repo,
-          prRefs: freshThread.prRefs ?? [],
-          serverId: parsed.serverId,
-          cwd: agent.cwd ?? null,
-          status: agent.archivedAt ? "archived" : (agent.status ?? "idle"),
-          wakeable: !agent.archivedAt,
-          pendingCard: freshThread.meta?.pendingCard ?? null,
-          pendingPermission: freshThread.meta?.pendingPermission ?? null,
-          messageCount: messages.length,
-          messages,
-          openChat: openChatFor(freshThread)
-        };
-      }, factory);
-    } catch (err) {
-      // Fall back to local/cached transcript if host is temporarily offline.
-      const fallback = supervisor?.lastThreads?.get(cleanKey) ?? supervisor?.knownThreads?.get(cleanKey) ?? null;
-      if (!fallback) throw new Error(`Could not read Paseo chat "${clampText(cleanKey, 120)}": ${clampText(err?.message ?? String(err), 160)}`);
+          const effectiveStatus = agent.archivedAt
+            ? "archived"
+            : (freshThread.agentStatus && freshThread.agentStatus !== "unknown"
+                ? freshThread.agentStatus
+                : (agent.status ?? "idle"));
+
+          return {
+            key: cleanKey,
+            kind: "paseo",
+            title: freshThread.title,
+            workspace: freshThread.workspace,
+            repo: freshThread.repo,
+            prRefs: freshThread.prRefs ?? [],
+            serverId: parsed.serverId,
+            cwd: agent.cwd ?? null,
+            status: effectiveStatus,
+            agentStatus: freshThread.agentStatus ?? effectiveStatus,
+            archived: Boolean(agent.archivedAt),
+            wakeable: !agent.archivedAt,
+            live: true,
+            fresh: true,
+            pendingCard: freshThread.meta?.pendingCard ?? null,
+            pendingPermission: freshThread.meta?.pendingPermission ?? null,
+            messageCount: messages.length,
+            messages,
+            openChat: openChatFor(freshThread)
+          };
+        }, factory);
+      } catch (err) {
+        if (requireLive) {
+          throw new Error(`Could not read live Paseo chat "${clampText(cleanKey, 120)}": ${clampText(err?.message ?? String(err), 160)}`);
+        }
+        // Fall back to local/cached transcript if host is temporarily offline.
+        paseoLiveFallback = true;
+        const fallback = supervisor?.lastThreads?.get(cleanKey) ?? supervisor?.knownThreads?.get(cleanKey) ?? null;
+        if (!fallback) throw new Error(`Could not read Paseo chat "${clampText(cleanKey, 120)}": ${clampText(err?.message ?? String(err), 160)}`);
+      }
     }
   }
 
@@ -943,6 +963,7 @@ export async function readChatTranscript(supervisor, { key, limit = 20, factory 
     cwd: thread.meta?.paseoCwd ?? thread.cwd ?? null,
     status: normalizeSessionState(thread),
     wakeable: !isThreadArchived(thread),
+    ...(paseoLiveFallback ? { live: false, fresh: false } : {}),
     messageCount: messages.length,
     messages,
     openChat: thread.openChat ?? openChatFor(thread)
@@ -1552,6 +1573,294 @@ export async function resolvePaseoAgentConfig(api, cwd, {
   };
 }
 
+const REUSE_STOP_WORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "into", "onto", "about",
+  "your", "our", "their", "have", "has", "had", "will", "would", "could", "should",
+  "please", "fix", "add", "update", "check", "make", "build", "implement", "work",
+  "continue", "continuing", "resume", "resuming", "follow", "followup", "session",
+  "chat", "chats", "agent", "agents", "paseo", "codex", "claude", "antigravity",
+  "project", "workspace", "repo", "repository", "branch", "issue", "bug", "feature",
+  "code", "task", "tasks", "help", "need", "needs", "want", "start", "new", "open",
+  "run", "get", "set", "use", "can", "let", "lets", "also", "just", "now", "here",
+  "there", "still", "more", "some", "all", "any", "not", "but", "are", "was", "were"
+]);
+
+function extractPrRefs(text) {
+  const raw = String(text ?? "");
+  const numbers = new Set();
+  const repos = new Set();
+  const qualified = new Set();
+
+  for (const m of raw.matchAll(/github\.com\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/pull\/(\d{1,6})\b/gi)) {
+    const repo = m[1].toLowerCase();
+    const num = m[2];
+    numbers.add(num);
+    repos.add(repo);
+    qualified.add(`${repo}#${num}`);
+  }
+  for (const m of raw.matchAll(/(?:^|[\s([{"'`,;])([a-z0-9_.-]+\/[a-z0-9_.-]+)#(\d{1,6})\b/gi)) {
+    const repo = m[1].toLowerCase();
+    const num = m[2];
+    numbers.add(num);
+    repos.add(repo);
+    qualified.add(`${repo}#${num}`);
+  }
+  for (const m of raw.matchAll(/(?:^|[\s([{"'`,;/])(?:(?:pr|pull\s+request)\s*#?(\d{1,6})|#(\d{2,6}))\b/gi)) {
+    const num = m[1] || m[2];
+    if (num) numbers.add(num);
+  }
+  return { numbers, repos, qualified };
+}
+
+function extractPrNumbers(text) {
+  return extractPrRefs(text).numbers;
+}
+
+function reuseDomainTokens(text, excludeWords = new Set()) {
+  const out = new Set();
+  for (const tok of tokenizeMatchQuery(text)) {
+    if (tok.length < 3 || /^\d+$/.test(tok)) continue;
+    if (REUSE_STOP_WORDS.has(tok) || excludeWords.has(tok)) continue;
+    out.add(tok);
+  }
+  return out;
+}
+
+function normalizeRepoSlug(raw) {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw
+    .trim()
+    .replace(/^https?:\/\/github\.com\//i, "")
+    .replace(/\.git$/i, "")
+    .replace(/^\/+|\/+$/g, "");
+  const match = cleaned.match(/^([a-z0-9_.-]+\/[a-z0-9_.-]+)$/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
+function threadRepoSlug(thread) {
+  const direct = normalizeRepoSlug(thread?.repo ?? thread?.meta?.repo ?? null);
+  if (direct) return direct;
+  const refRepos = new Set();
+  for (const ref of Array.isArray(thread?.prRefs) ? thread.prRefs : []) {
+    const slug = normalizeRepoSlug(String(ref ?? "").split("#")[0]);
+    if (slug) refRepos.add(slug);
+  }
+  return refRepos.size === 1 ? [...refRepos][0] : null;
+}
+
+function sameWorkspaceOrProject(thread, {
+  serverId = null,
+  cwd = null,
+  repo = null,
+  explicitServerId = false,
+  explicitCwd = false
+}) {
+  const tServerId = typeof thread?.meta?.serverId === "string" && thread.meta.serverId.trim()
+    ? thread.meta.serverId.trim()
+    : null;
+  const tCwd = String(thread?.meta?.paseoCwd ?? thread?.cwd ?? "").trim().replace(/\/+$/, "");
+  const targetRepo = normalizeRepoSlug(repo);
+  const tRepo = threadRepoSlug(thread);
+
+  // Preserve explicit host/directory boundaries requested by the caller.
+  if (explicitServerId && serverId && tServerId !== serverId) {
+    return { match: false, exactCwd: false };
+  }
+  if (explicitCwd && cwd && tCwd !== cwd) {
+    return { match: false, exactCwd: false };
+  }
+
+  // Never cross verified repository boundaries even if directory basenames collide.
+  if (targetRepo && tRepo && targetRepo !== tRepo) {
+    return { match: false, exactCwd: false };
+  }
+
+  const exactCwd = Boolean(serverId && cwd && tServerId === serverId && tCwd === cwd);
+  if (exactCwd) return { match: true, exactCwd: true };
+
+  // Cross-workspace/worktree reuse is allowed ONLY when neither explicit cwd/host
+  // constraint was violated AND both sides have a verified matching owner/repo slug.
+  if (!explicitCwd && targetRepo && tRepo && targetRepo === tRepo) {
+    return { match: true, exactCwd: false };
+  }
+
+  return { match: false, exactCwd: false };
+}
+
+export function findReusablePaseoSession(
+  supervisor,
+  {
+    serverId = null,
+    cwd = null,
+    workspaceLabel = null,
+    repo = null,
+    explicitServerId,
+    explicitCwd,
+    title = null,
+    prompt = "",
+    fromThreadKey = null
+  } = {}
+) {
+  const normServerId = typeof serverId === "string" && serverId.trim() ? serverId.trim() : null;
+  const normCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim().replace(/\/+$/, "") : null;
+  const strictServerId = explicitServerId === undefined ? Boolean(normServerId) : Boolean(explicitServerId);
+  const strictCwd = explicitCwd === undefined ? Boolean(normCwd) : Boolean(explicitCwd);
+  const derivedProject = normCwd ? deriveProjectInfo({ cwd: normCwd }).name : null;
+  const cleanTitle = typeof title === "string" && title.trim() ? title.trim() : null;
+  const cleanPrompt = typeof prompt === "string" ? prompt.trim() : "";
+  const cleanFromKey = typeof fromThreadKey === "string" && fromThreadKey.trim() ? fromThreadKey.trim() : null;
+
+  const continueLike = /^(?:continu(?:e|ing)|resum(?:e|ing)|failover|recover\s+idle)\b|\bafter\s+failover\b/i.test(cleanTitle || "")
+    || /^(?:continu(?:e|ing)|resum(?:e|ing))\s+(?:the\s+|this\s+|where\s+|work\b|active\s+work\b|pr\s*#?\d+|https?:\/\/github\.com\/[^\s]+\/pull\/\d+|[a-z0-9_.-]+\/[a-z0-9_.-]+#\d+)/i.test(cleanPrompt);
+  const reqPrRefs = extractPrRefs(`${cleanTitle ?? ""} ${cleanPrompt}`);
+  const reqPrNums = reqPrRefs.numbers;
+  const exactNorm = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+
+  const excludeWords = new Set([
+    ...tokenizeMatchQuery(workspaceLabel || ""),
+    ...tokenizeMatchQuery(derivedProject || "")
+  ]);
+  const reqTokens = reuseDomainTokens(`${cleanTitle ?? ""} ${cleanPrompt}`, excludeWords);
+
+  // Map Active Work goals by owning threadKey so context-rich sessions with generic
+  // titles still match relevant follow-up requests.
+  const awGoalsByKey = new Map();
+  const awItems = Array.isArray(supervisor?.activeWork?.state?.items) ? supervisor.activeWork.state.items : [];
+  for (const aw of awItems) {
+    if (!aw || ["cancelled", "archived"].includes(String(aw.state ?? "").toLowerCase())) continue;
+    const key = aw.owner?.threadKey ?? aw.threadKey ?? null;
+    if (!key) continue;
+    const text = [aw.goal, aw.theme, aw.prRef].filter(Boolean).join(" ");
+    awGoalsByKey.set(key, `${awGoalsByKey.get(key) ?? ""} ${text}`.trim());
+  }
+
+  const knownPool = new Map();
+  const snapThreads = supervisor?.store?.snapshot?.threads ?? supervisor?.getState?.()?.snapshot?.threads ?? [];
+  for (const row of Array.isArray(snapThreads) ? snapThreads : []) {
+    if (row?.key) knownPool.set(row.key, row);
+  }
+  for (const [k, v] of supervisor?.knownThreads ?? []) if (k && v) knownPool.set(k, v);
+  for (const [k, v] of supervisor?.lastThreads ?? []) if (k && v) knownPool.set(k, v);
+
+  // Resolve verified canonical owner/repo when available (never guessed by directory basename).
+  let targetRepo = normalizeRepoSlug(repo) ?? normalizeRepoSlug(workspaceLabel);
+  if (!targetRepo && normServerId && normCwd) {
+    const exactRepos = new Set();
+    for (const row of knownPool.values()) {
+      const rServer = typeof row?.meta?.serverId === "string" ? row.meta.serverId.trim() : null;
+      const rCwd = String(row?.meta?.paseoCwd ?? row?.cwd ?? "").trim().replace(/\/+$/, "");
+      if (rServer === normServerId && rCwd === normCwd) {
+        const slug = threadRepoSlug(row);
+        if (slug) exactRepos.add(slug);
+      }
+    }
+    if (exactRepos.size === 1) targetRepo = [...exactRepos][0];
+  }
+
+  const scored = [];
+  for (const t of knownPool.values()) {
+    if (!t?.key || t.kind !== "paseo") continue;
+    const routability = evaluateSessionRoutability(t, supervisor);
+    if (routability.archived || !routability.wakeable) continue;
+    if (routability.state === "error") continue;
+
+    const scope = sameWorkspaceOrProject(t, {
+      serverId: normServerId,
+      cwd: normCwd,
+      repo: targetRepo,
+      explicitServerId: strictServerId,
+      explicitCwd: strictCwd
+    });
+    if (!scope.match) continue;
+
+    const tPrExtracted = extractPrRefs([t.title, t.branch, ...(t.prRefs ?? [])].filter(Boolean).join(" "));
+    const tPrNums = tPrExtracted.numbers;
+    const tCanonicalRepo = threadRepoSlug(t);
+    // Never reuse a session whose verified repo conflicts with an explicit repo-qualified PR in the prompt.
+    if (reqPrRefs.repos.size > 0 && tCanonicalRepo && !reqPrRefs.repos.has(tCanonicalRepo)) continue;
+    const sharedPrs = [...reqPrNums].filter((num) => tPrNums.has(num));
+    // Never reuse a chat pinned to a different PR when the request explicitly names another PR.
+    if (reqPrNums.size > 0 && tPrNums.size > 0 && sharedPrs.length === 0) continue;
+
+    const exactTitleMatch = Boolean(cleanTitle && t.title && exactNorm(cleanTitle) === exactNorm(t.title));
+    const fuzzyTitleMatch = Boolean(continueLike && cleanTitle && t.title && titlesMatchForFailover(cleanTitle, t.title));
+    const promptTitleMatch = Boolean(continueLike && t.title && titlesMatchForFailover(cleanTitle || cleanPrompt.slice(0, 90), t.title));
+    const sameSourceLive = Boolean(continueLike && cleanFromKey && t.key === cleanFromKey);
+
+    let matchScore = 0;
+    let matchReason = null;
+
+    if (sharedPrs.length > 0 && (reqPrNums.size === 1 || sharedPrs.length === reqPrNums.size || continueLike) && (scope.exactCwd || scope.match)) {
+      matchScore = 0.95;
+      matchReason = `matched PR #${sharedPrs[0]}`;
+    } else if (exactTitleMatch && scope.exactCwd) {
+      matchScore = 0.92;
+      matchReason = "matched session title";
+    } else if (scope.exactCwd && (fuzzyTitleMatch || promptTitleMatch || sameSourceLive)) {
+      matchScore = 0.85;
+      matchReason = "matched continuation target";
+    } else if (!routability.blockedOnPermission && routability.state !== "waiting" && reqTokens.size >= 2 && !(cleanFromKey && !continueLike && t.key === cleanFromKey)) {
+      // Contextual reuse: match sessions in the same workspace/project whose title,
+      // branch, Active Work goal, or recent conversation clearly covers this topic,
+      // while keeping distinct leaf features (e.g. "Android production checkout" vs
+      // "Android production login") in separate chats.
+      const candTitleTokens = reuseDomainTokens([t.title, t.branch].filter(Boolean).join(" "), excludeWords);
+      const titleShared = [...reqTokens].filter((tok) => candTitleTokens.has(tok)).length;
+      const titleMin = Math.min(reqTokens.size, candTitleTokens.size);
+      const titleUnion = new Set([...reqTokens, ...candTitleTokens]).size;
+      const titleContainment = titleMin > 0 ? titleShared / titleMin : 0;
+      const titleJaccard = titleUnion > 0 ? titleShared / titleUnion : 0;
+
+      if (candTitleTokens.size >= 2 && titleShared >= 2 && titleContainment >= 0.75 && (titleJaccard >= 0.55 || titleShared >= 3)) {
+        matchScore = Math.min(0.84, 0.55 + titleContainment * 0.2 + titleJaccard * 0.15);
+        matchReason = `matched existing session topic (${titleShared} shared terms)`;
+      } else {
+        const recentConvText = Array.isArray(t.meta?.conversation)
+          ? t.meta.conversation.slice(-6).map((m) => m?.text ?? "").join(" ")
+          : "";
+        const candFullTokens = reuseDomainTokens([
+          t.title,
+          t.branch,
+          t.lastUserText,
+          t.lastAgentText,
+          recentConvText,
+          awGoalsByKey.get(t.key)
+        ].filter(Boolean).join(" "), excludeWords);
+        const fullShared = [...reqTokens].filter((tok) => candFullTokens.has(tok)).length;
+        const fullMin = Math.min(reqTokens.size, candFullTokens.size);
+        const fullContainment = fullMin > 0 ? fullShared / fullMin : 0;
+        if (fullShared >= 3 && fullContainment >= 0.65 && (scope.exactCwd || fullShared >= 4)) {
+          matchScore = Math.min(0.8, 0.5 + fullContainment * 0.25);
+          matchReason = `matched existing session context (${fullShared} shared terms)`;
+        }
+      }
+    }
+
+    if (matchScore <= 0) continue;
+    // Wait-blocked sessions only qualify for explicit PR / exact title / continuation matches.
+    if ((routability.blockedOnPermission || routability.state === "waiting") && matchScore < 0.85) continue;
+
+    const stateRank = routability.state === "running" ? 0
+      : routability.state === "idle" ? 1
+      : routability.state === "sleeping" ? 2
+      : 3;
+    scored.push({
+      thread: t,
+      score: matchScore + (scope.exactCwd ? 0.05 : 0),
+      stateRank,
+      reason: matchReason
+    });
+  }
+
+  scored.sort(
+    (a, b) =>
+      b.score - a.score
+      || a.stateRank - b.stateRank
+      || String(b.thread.lastActivityAt ?? "").localeCompare(String(a.thread.lastActivityAt ?? ""))
+  );
+  return scored[0] ?? null;
+}
+
 export async function startPaseoSession(supervisor, {
   workspace = null,
   fromThreadKey = null,
@@ -1565,6 +1874,7 @@ export async function startPaseoSession(supervisor, {
   modeId = null,
   images = null,
   allowDuplicate = false,
+  forceNew = false,
   factory
 } = {}) {
   if (!supervisor?.config?.paseo?.enabled) {
@@ -1578,9 +1888,12 @@ export async function startPaseoSession(supervisor, {
   const cleanTitle = typeof title === "string" && title.trim() ? clampText(title.trim(), 100) : null;
 
   const cleanFromKey = typeof fromThreadKey === "string" && fromThreadKey.trim() ? fromThreadKey.trim() : null;
-  let explicitServerId = typeof serverId === "string" && serverId.trim() ? serverId.trim() : null;
+  const callerExplicitServerId = typeof serverId === "string" && serverId.trim() ? serverId.trim() : null;
+  const callerExplicitCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim().replace(/\/+$/, "") : null;
+  let explicitServerId = callerExplicitServerId;
   let resolvedServerId = explicitServerId;
-  let resolvedCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim().replace(/\/+$/, "") : null;
+  let resolvedCwd = callerExplicitCwd;
+  let resolvedRepo = null;
   let workspaceLabel = cleanName(workspace);
   let inferredWorkspace = false;
 
@@ -1597,6 +1910,7 @@ export async function startPaseoSession(supervisor, {
       ? String(cached?.meta?.paseoCwd ?? cached?.cwd).trim().replace(/\/+$/, "")
       : null;
     if (!resolvedCwd && cachedCwd) resolvedCwd = cachedCwd;
+    if (!resolvedRepo) resolvedRepo = threadRepoSlug(cached);
     if (!workspaceLabel) {
       workspaceLabel = cleanName(cached?.workspace ?? cached?.title ?? null);
     }
@@ -1651,26 +1965,27 @@ export async function startPaseoSession(supervisor, {
         : null;
       resolvedServerId = explicitServerId ?? matched.defaultTarget.serverId;
       resolvedCwd = hostMatch?.preferredCwd ?? matched.defaultTarget.cwd;
+      resolvedRepo ??= normalizeRepoSlug(matched.repo);
       workspaceLabel = matched.name;
       inferredWorkspace = true;
     } else if (resolvedCwd && !resolvedServerId) {
       const exactHosts = new Map();
       const relatedHosts = new Map();
-      const noteCandidate = (hostId, rawCandidateCwd, wsName) => {
+      const noteCandidate = (hostId, rawCandidateCwd, wsName, wsRepo = null) => {
         const cleanCandidate = typeof rawCandidateCwd === "string" ? rawCandidateCwd.trim().replace(/\/+$/, "") : "";
         if (!hostId || !cleanCandidate) return;
         if (cleanCandidate === resolvedCwd) {
-          if (!exactHosts.has(hostId)) exactHosts.set(hostId, wsName);
+          if (!exactHosts.has(hostId)) exactHosts.set(hostId, { name: wsName, repo: wsRepo });
           return;
         }
         if (cleanCandidate.startsWith(`${resolvedCwd}/`) || resolvedCwd.startsWith(`${cleanCandidate}/`)) {
-          if (!relatedHosts.has(hostId)) relatedHosts.set(hostId, wsName);
+          if (!relatedHosts.has(hostId)) relatedHosts.set(hostId, { name: wsName, repo: wsRepo });
         }
       };
 
       for (const w of inventory.workspaces) {
-        for (const s of w.recentChats ?? []) noteCandidate(s.serverId, s.cwd, w.name);
-        for (const h of w.hosts ?? []) noteCandidate(h.serverId, h.preferredCwd, w.name);
+        for (const s of w.recentChats ?? []) noteCandidate(s.serverId, s.cwd, w.name, w.repo ?? null);
+        for (const h of w.hosts ?? []) noteCandidate(h.serverId, h.preferredCwd, w.name, w.repo ?? null);
       }
 
       if (exactHosts.size > 1) {
@@ -1679,17 +1994,19 @@ export async function startPaseoSession(supervisor, {
         );
       }
       if (exactHosts.size === 1) {
-        const [[hostId, wsName]] = [...exactHosts.entries()];
+        const [[hostId, meta]] = [...exactHosts.entries()];
         resolvedServerId = hostId;
-        workspaceLabel ??= wsName;
+        workspaceLabel ??= meta.name;
+        resolvedRepo ??= normalizeRepoSlug(meta.repo);
       } else if (relatedHosts.size > 1) {
         throw new Error(
           `Directory "${clampText(resolvedCwd, 80)}" matches multiple Paseo hosts (${[...relatedHosts.keys()].join(", ")}). Pass serverId explicitly.`
         );
       } else if (relatedHosts.size === 1) {
-        const [[hostId, wsName]] = [...relatedHosts.entries()];
+        const [[hostId, meta]] = [...relatedHosts.entries()];
         resolvedServerId = hostId;
-        workspaceLabel ??= wsName;
+        workspaceLabel ??= meta.name;
+        resolvedRepo ??= normalizeRepoSlug(meta.repo);
       } else {
         throw new Error(
           `Could not determine which Paseo host owns directory "${clampText(resolvedCwd, 80)}". Pass serverId explicitly or pass workspace.`
@@ -1720,51 +2037,29 @@ export async function startPaseoSession(supervisor, {
         }
         resolvedCwd = hostMatch?.preferredCwd ?? matched.defaultTarget.cwd;
       }
+      resolvedRepo ??= normalizeRepoSlug(matched.repo);
       workspaceLabel ??= matched.name;
     }
   }
 
-  // Anti-clone guard: never spawn duplicate "Continue ..." / "Resume ..." /
-  // "Failover ..." agents or duplicate an active session on the exact same
-  // title/PR in the same workspace when we can queue/send to the existing live
-  // Paseo session instead.
-  if (allowDuplicate !== true && typeof supervisor?.sendOwnerMessage === "function" && resolvedServerId && resolvedCwd) {
-    const continueLike = /^(?:continu(?:e|ing)|resum(?:e|ing)|failover|recover\s+idle)\b|\bafter\s+failover\b/i.test(cleanTitle || "")
-      || /^(?:continu(?:e|ing)|resum(?:e|ing))\s+(?:the\s+|this\s+|where\s+|work\b|active\s+work\b|pr\s*#\d+)/i.test(cleanPrompt);
-    const extractPrNums = (text) => new Set([...String(text ?? "").matchAll(/(?:^|[\s(/])(?:pr\s*)?#(\d{2,6})\b/gi)].map((m) => m[1]));
-    const reqPrNums = extractPrNums(`${cleanTitle ?? ""} ${cleanPrompt}`);
-    const normResolvedCwd = resolvedCwd.replace(/\/+$/, "");
-    const knownPool = new Map([
-      ...(supervisor?.knownThreads ?? []),
-      ...(supervisor?.lastThreads ?? [])
-    ]);
-    const liveExisting = [...knownPool.values()]
-      .filter((t) => {
-        if (!t?.key || t.kind !== "paseo" || t.archived || t.excluded) return false;
-        if (["error", "closed"].includes(String(t.agentStatus ?? "").toLowerCase())) return false;
-        if (t.meta?.serverId !== resolvedServerId) return false;
-        const tCwd = String(t.meta?.paseoCwd ?? t.cwd ?? "").trim().replace(/\/+$/, "");
-        if (!tCwd || tCwd !== normResolvedCwd) return false;
-        const tPrNums = new Set([
-          ...extractPrNums(t.title),
-          ...(t.prRefs ?? []).map((r) => String(r).split("#")[1]).filter(Boolean)
-        ]);
-        const sharedPr = [...reqPrNums].some((num) => tPrNums.has(num));
-        const exactNorm = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-        const exactTitleMatch = Boolean(cleanTitle && t.title && exactNorm(cleanTitle) === exactNorm(t.title));
-        // Only apply fuzzy failover title matching when the request is a
-        // continuation/recovery ("Continue ...", "Resume ...", "Failover ...");
-        // distinct new-work titles (e.g. "Fix Android production checkout" vs
-        // "Fix Android production login") must stay separate sessions.
-        const fuzzyTitleMatch = Boolean(continueLike && cleanTitle && t.title && titlesMatchForFailover(cleanTitle, t.title));
-        const promptTitleMatch = Boolean(continueLike && t.title && titlesMatchForFailover(cleanTitle || cleanPrompt.slice(0, 90), t.title));
-        const sameSourceLive = Boolean(continueLike && cleanFromKey && t.key === cleanFromKey);
-        return exactTitleMatch || fuzzyTitleMatch || promptTitleMatch || sameSourceLive || (continueLike && sharedPr);
-      })
-      .sort((a, b) => {
-        const rank = (s) => (s.agentStatus === "running" ? 0 : s.agentStatus === "idle" ? 1 : 2);
-        return rank(a) - rank(b) || String(b.lastActivityAt ?? "").localeCompare(String(a.lastActivityAt ?? ""));
-      })[0] ?? null;
+  // Reuse-first / anti-clone guard: prefer an existing healthy Paseo session
+  // (running, idle, or wakeable sleeping) in the target workspace/project when
+  // it already owns the same PR, title, continuation, or strong contextual topic
+  // instead of spawning another chat. Pass forceNew/allowDuplicate=true to bypass.
+  const skipReuse = allowDuplicate === true || forceNew === true;
+  if (!skipReuse && typeof supervisor?.sendOwnerMessage === "function" && resolvedServerId && resolvedCwd) {
+    const reuseHit = findReusablePaseoSession(supervisor, {
+      serverId: resolvedServerId,
+      cwd: resolvedCwd,
+      workspaceLabel,
+      repo: resolvedRepo,
+      explicitServerId: Boolean(callerExplicitServerId || cleanFromKey),
+      explicitCwd: Boolean(callerExplicitCwd || cleanFromKey),
+      title: cleanTitle,
+      prompt: cleanPrompt,
+      fromThreadKey: cleanFromKey
+    });
+    const liveExisting = reuseHit?.thread ?? null;
 
     if (liveExisting) {
       const sent = await supervisor.sendOwnerMessage(liveExisting.key, cleanPrompt, {
@@ -1773,6 +2068,7 @@ export async function startPaseoSession(supervisor, {
       });
       const deliveryStatus = sent?.delivery?.status ?? "blocked";
       const alreadyDelivered = sent?.delivery?.duplicate === true;
+      const reuseReason = reuseHit?.reason || "matched existing session";
       if (deliveryStatus === "sent" || deliveryStatus === "queued" || alreadyDelivered) {
         supervisor.store?.recordAction?.({
           kind: "session-reuse",
@@ -1781,19 +2077,20 @@ export async function startPaseoSession(supervisor, {
           route: sent.delivery.route ?? (deliveryStatus === "queued" ? "paseo-queue" : "paseo-send"),
           status: alreadyDelivered ? "reused" : deliveryStatus,
           by: "owner",
-          reason: clampText(`reused existing Paseo session "${liveExisting.title}" instead of creating a duplicate`, 240)
+          reason: clampText(`reused existing Paseo session "${liveExisting.title}" (${reuseReason}) instead of creating a duplicate`, 240)
         });
         return {
           status: deliveryStatus === "queued" ? "queued_existing" : "reused_existing",
           reused: true,
+          reusedReason: reuseReason,
           ...(alreadyDelivered ? { duplicate: true } : {}),
           key: liveExisting.key,
-          serverId: resolvedServerId,
+          serverId: liveExisting.meta?.serverId ?? resolvedServerId,
           agentId: liveExisting.id ?? parsePaseoThreadKey(liveExisting.key)?.agentId ?? null,
           title: liveExisting.title,
           workspace: workspaceLabel ?? liveExisting.workspace ?? deriveProjectInfo({ cwd: resolvedCwd }).name,
           inferredWorkspace,
-          cwd: resolvedCwd,
+          cwd: liveExisting.meta?.paseoCwd ?? liveExisting.cwd ?? resolvedCwd,
           provider: liveExisting.meta?.provider ?? null,
           model: liveExisting.meta?.model ?? null,
           delivery: sent.delivery,
@@ -1806,13 +2103,14 @@ export async function startPaseoSession(supervisor, {
       return {
         status: "blocked",
         reused: true,
+        reusedReason: reuseReason,
         key: liveExisting.key,
-        serverId: resolvedServerId,
+        serverId: liveExisting.meta?.serverId ?? resolvedServerId,
         agentId: liveExisting.id ?? parsePaseoThreadKey(liveExisting.key)?.agentId ?? null,
         title: liveExisting.title,
         workspace: workspaceLabel ?? liveExisting.workspace ?? deriveProjectInfo({ cwd: resolvedCwd }).name,
         inferredWorkspace,
-        cwd: resolvedCwd,
+        cwd: liveExisting.meta?.paseoCwd ?? liveExisting.cwd ?? resolvedCwd,
         provider: liveExisting.meta?.provider ?? null,
         model: liveExisting.meta?.model ?? null,
         delivery: sent?.delivery ?? { status: "blocked", route: null, detail: "Existing session blocked delivery; no duplicate session created." },
@@ -1846,6 +2144,7 @@ export async function startPaseoSession(supervisor, {
       config: agentConfig,
       cwd: resolvedCwd,
       ...(cleanTitle ? { title: cleanTitle } : {}),
+      labels: { "openagi.created_by": "supervisor" },
       prompt: cleanPrompt
     });
     const snap = typeof handle?.current === "function" ? handle.current() : null;
@@ -1881,7 +2180,10 @@ export async function startPaseoSession(supervisor, {
         : {}),
       updatedAt: new Date().toISOString()
     };
-    const thread = paseoThread(agentRecord, resolvedServerId, [
+    const thread = paseoThread({
+      ...agentRecord,
+      labels: { ...(agentRecord.labels && typeof agentRecord.labels === "object" ? agentRecord.labels : {}), "openagi.created_by": "supervisor" }
+    }, resolvedServerId, [
       { item: { type: "user_message", text: cleanPrompt }, timestamp: new Date().toISOString() }
     ], true);
     return {
@@ -1896,6 +2198,12 @@ export async function startPaseoSession(supervisor, {
   }, factory);
 
   mergeDiscoveredIntoKnown(supervisor, created.thread);
+  supervisor.store?.markSessionCreated?.(created.thread.key, {
+    source: "supervisor-start",
+    workspace: workspaceLabel ?? deriveProjectInfo({ cwd: resolvedCwd }).name,
+    project: deriveProjectInfo({ cwd: resolvedCwd }).name,
+    title: created.thread.title
+  });
   supervisor.store?.recordAction?.({
     kind: "session-start",
     playbook: "owner-start-session",
@@ -1913,6 +2221,7 @@ export async function startPaseoSession(supervisor, {
     serverId: resolvedServerId,
     agentId: created.agentId,
     title: created.thread.title,
+    createdBySupervisor: true,
     workspace: workspaceLabel ?? deriveProjectInfo({ cwd: resolvedCwd }).name,
     inferredWorkspace,
     cwd: resolvedCwd,

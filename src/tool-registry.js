@@ -420,8 +420,13 @@ export class ToolRegistry {
     const prefProposalAssent = isAutonomyPreferenceMutation
       && isExplicitOwnerAssent(turn.intent ?? "", unquotedProposalTail)
       && /\b(?:auto[- ]?approve|categor(?:y|ies)|preferences?|always\s+ask|don['’]?t\s+ask|stop\s+asking|confirm(?:ation)?|merge\s+policy|admin[- ]?merge|permission\s+mode|auto[- ]?slices?)\b/i.test(unquotedProposalTail);
+    const secretProposalAssent = tool.name === "fleet_deliver_secret"
+      && args?.allowPlaintextFallback !== true
+      && isExplicitOwnerAssent(turn.intent ?? "", unquotedProposalTail)
+      && /\b(?:api\s*keys?|keys?|secrets?|tokens?|credentials?|env(?:\s+vars?|\s+file)?)\b/i.test(unquotedProposalTail);
     const conversationalCover = !categoryAlwaysAsk && (
       prefProposalAssent
+      || secretProposalAssent
       || (!isAutonomyPreferenceMutation && ((
         tool.supervisorAutoApprove === true
         || intentCovers("approve", tool.name)
