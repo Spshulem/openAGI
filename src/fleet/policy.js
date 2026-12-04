@@ -1155,7 +1155,7 @@ function baseDecision(ctx) {
 // done" too (the audit found five sends inside the hold, the closest 15 min
 // after the owner's word). Only the owner's own "continue" lifts it.
 const CARRY_ON = /^(continue|keep going|go( on| ahead)?|yes|yep|ok(ay)?|proceed|do it|finish( it| up)?|merge( it)?|ship it|get (it|this) (merged|done|across the finish line))\b[\s.!]*$/i;
-function ownerDrivenUntil(ctx) {
+export function ownerDrivenUntil(ctx) {
   const { thread, limits, now, ledger } = ctx;
   const text = String(thread.lastUserText ?? "").trim();
   if (text.startsWith(SUPERVISOR_PREFIX) || CARRY_ON.test(text)) return null;
@@ -1174,7 +1174,7 @@ function lastNudgeStart(ledger) {
   return Date.parse(sentAtOf(last) ?? ledger?.lastNudgeAt ?? "");
 }
 
-function ownerActiveUntil(thread, limits, now) {
+export function ownerActiveUntil(thread, limits, now) {
   if (String(thread.lastUserText ?? "").startsWith(SUPERVISOR_PREFIX)) return null;
   const at = Date.parse(thread.lastUserAt ?? "");
   if (!Number.isFinite(at)) return null;

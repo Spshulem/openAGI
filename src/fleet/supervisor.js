@@ -22,13 +22,13 @@ import { appendSharedThreadMessages } from "../shared-conversations.js";
 import { isSelfThread, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parsePrRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, deliberateStop, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
 import { diagnoseAgentBlocker, estimateExpectedCheckIn } from "./watchdog.js";
-import { findUnblockingSiblings, planBlockerUnblock } from "./blocker-unblock.js";
+import { extractBlockerSignals, findUnblockingSiblings, planBlockerUnblock } from "./blocker-unblock.js";
 import { createExecutor, isPresenceBlock } from "./executor.js";
 import { JUDGED_PLAYBOOKS, agentReply, createNudgeJudge } from "./judge.js";
 import { createNotifier, isQuietHour, resolveQuietTimeZone } from "./notify.js";
 import { buildContextRequestMessage, classifyAsk, decisionContextFromQuestion, groupItemName, renderDecisionContext, shouldHoldForContext, stripInternalIds } from "./decision-context.js";
 import { BUNDLED_PLAYBOOKS_DIR, loadOwnerNotes, loadPlaybooks, renderTemplate, userPlaybooksDir } from "./playbooks.js";
-import { agentAskKey, asksToMergePr, chooseRoute, decideInfra, decideThread, dedupeDecisions, infraHealth, ownerLabel, repeatsLastSend } from "./policy.js";
+import { agentAskKey, asksToMergePr, chooseRoute, decideInfra, decideThread, dedupeDecisions, infraHealth, ownerActiveUntil, ownerDrivenUntil, ownerLabel, repeatsLastSend } from "./policy.js";
 import { REVIEW_MAX_QUESTIONS, createReviewRunner, questionPrRefs, reviewContext, reviewFingerprint, reviewQuestions } from "./review.js";
 import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
@@ -1901,14 +1901,79 @@ export class FleetSupervisor {
     const precedents = (() => {
       try { return this.precedentMemory?.list?.() ?? []; } catch { return []; }
     })();
-    const indexedCandidatesFor = async (blockerText) => {
-      if (typeof this.sessionIndex?.searchHybrid !== "function") return [];
-      try {
-        const res = await this.sessionIndex.searchHybrid(clampText(blockerText, 240), { limit: 6, includeArchived: false });
-        return Array.isArray(res?.results) ? res.results : [];
-      } catch {
-        return [];
+    const extractPrRefsFromSnippet = (text) => {
+      const refs = [];
+      for (const m of String(text ?? "").matchAll(/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d{1,7})|(?:^|[\s([{"'`])([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d{1,7})\b/gi)) {
+        const repo = (m[1] || m[3] || "").toLowerCase();
+        const num = m[2] || m[4];
+        if (repo && num) refs.push(`${repo}#${num}`);
       }
+      return [...new Set(refs)];
+    };
+    const normalizeIndexedHit = (row) => {
+      if (!row || typeof row !== "object") return null;
+      if (row.key) return row;
+      const sid = String(row.sessionId ?? "").trim();
+      if (!sid) return null;
+      const snippet = String(row.snippet ?? "").replace(/<\/?mark>/gi, "").trim();
+      const sessionMeta = (() => {
+        try { return this.runtime?.agentStore?.getSession?.(sid) ?? null; } catch { return null; }
+      })();
+      const title = clampText(redactSecrets(sessionMeta?.title || snippet || sid), 96);
+      return {
+        key: sid.includes(":") ? sid : `session:${sid}`,
+        kind: sid.includes(":") ? sid.split(":")[0] : "session",
+        title,
+        outcome: clampText(redactSecrets(snippet), 240),
+        prRefs: extractPrRefsFromSnippet(`${title} ${snippet}`),
+        lastActivityAt: row.ts ?? sessionMeta?.updatedAt ?? null,
+        archived: false
+      };
+    };
+    const indexedCandidatesFor = async (blockerText, signals = null) => {
+      const out = [];
+      const seen = new Set();
+      const pushNormalized = (rows) => {
+        for (const r of rows ?? []) {
+          const norm = normalizeIndexedHit(r);
+          if (!norm?.key || seen.has(norm.key)) continue;
+          seen.add(norm.key);
+          out.push(norm);
+        }
+      };
+      if (typeof this.sessionIndex?.searchHybrid === "function") {
+        const hybridQuery = clampText(redactSecrets(String(blockerText ?? "")), 240);
+        if (hybridQuery) {
+          try {
+            const res = await this.sessionIndex.searchHybrid(hybridQuery, { limit: 6, includeArchived: false });
+            pushNormalized(res?.results ?? []);
+          } catch { /* best-effort */ }
+        }
+      }
+      if (out.length === 0 && typeof this.runtime?.sessionIndex?.search === "function") {
+        // SessionIndex.search() uses FTS5 AND across all terms, so query focused
+        // high-signal blocker tokens (explicit PR refs, domain terms, top keywords)
+        // rather than a whole multi-sentence paragraph.
+        const focusedQueries = [...new Set([
+          ...(signals?.prRefs ?? []).slice(0, 2),
+          ...(signals?.domains ?? []).slice(0, 2),
+          ...(signals?.keywords ?? []).slice(0, 2)
+        ])].filter(Boolean).slice(0, 3);
+        if (!focusedQueries.length) {
+          const fallbackTerm = clampText(redactSecrets(String(blockerText ?? "")), 80)
+            .split(/\s+/)
+            .find((w) => w.length >= 4);
+          if (fallbackTerm) focusedQueries.push(fallbackTerm);
+        }
+        for (const q of focusedQueries) {
+          if (out.length >= 6) break;
+          try {
+            const rows = await this.runtime.sessionIndex.search(q, { limit: 6 });
+            pushNormalized(rows);
+          } catch { /* best-effort */ }
+        }
+      }
+      return out.slice(0, 6);
     };
 
     const ownerIntervenedSince = (thread, sinceMs) => {
@@ -1918,6 +1983,16 @@ export class FleetSupervisor {
       const ownerIso = ownerTurnAt(thread) ?? (!String(thread.lastUserText ?? "").startsWith(SUPERVISOR_PREFIX) ? thread.lastUserAt : null);
       const ownerMs = Date.parse(ownerIso ?? "") || 0;
       return ownerMs > sinceMs;
+    };
+    const siblingOwnerHoldReason = (siblingThread) => {
+      if (!siblingThread) return "sibling unavailable";
+      if (deliberateStop(siblingThread)) return "owner stopped sibling session";
+      if (this.ownerAnswerThreads(started).has(siblingThread.key)) return "owner answering sibling session";
+      if (ownerActiveUntil(siblingThread, config.limits, started)) return "owner recently active in sibling session";
+      if (ownerDrivenUntil({ thread: siblingThread, limits: config.limits, now: started, ledger: this.store.ledgerFor(siblingThread.key) })) {
+        return "owner driving sibling session";
+      }
+      return null;
     };
     const dropPassiveCompletionAsk = (threadKey) => {
       for (let idx = asks.length - 1; idx >= 0; idx -= 1) {
@@ -1952,6 +2027,11 @@ export class FleetSupervisor {
         if (siblingStatus === "running") {
           dropPassiveCompletionAsk(blockedKey);
           suppressDependencyNudge(blockedKey, "wait", `waiting for busy sibling ${watch.siblingLabel} to accept unblock delegation`);
+          continue;
+        }
+        const siblingHold = siblingOwnerHoldReason(siblingThread);
+        if (siblingHold) {
+          this.blockerCoordinations.delete(blockedKey);
           continue;
         }
         const route = !siblingThread.watchOnly
@@ -2116,8 +2196,9 @@ export class FleetSupervisor {
       const itemPr = item?.pr ?? (blockedThread.prRefs?.[0] ? prs.get(blockedThread.prRefs[0]) ?? null : null);
       const diagnosis = item?.classified?.snag ?? diagnoseAgentBlocker(blockedThread, { pr: itemPr, now: started, limits: config.limits });
       const blockerText = blockedThread.lastAgentFull || blockedThread.lastAgentTail || blockedThread.lastAgentText || diagnosis?.summary || decision.reason || "";
-      const indexedSessions = await indexedCandidatesFor(blockerText);
-      const { signals, siblings } = findUnblockingSiblings({
+      const preSignals = extractBlockerSignals(blockerText, { thread: blockedThread, pr: itemPr });
+      const indexedSessions = await indexedCandidatesFor(blockerText, preSignals);
+      const { signals, siblings: rawSiblings } = findUnblockingSiblings({
         blockerText,
         blockedThread,
         pr: itemPr,
@@ -2126,10 +2207,17 @@ export class FleetSupervisor {
         activeWorkItems,
         indexedSessions,
         mutedKeys,
-        limit: 3
+        limit: 4
       });
-      const topSibling = siblings[0] ?? null;
-      const coordKey = topSibling ? `${blockedKey}|${topSibling.threadKey}|${signals.fingerprint}` : null;
+      // Siblings currently held by owner activity/stop remain visible for owner-alert
+      // context enrichment, but are never eligible for autonomous delegation.
+      const siblings = rawSiblings.map((sib) => {
+        if (!sib.routable) return sib;
+        const sibThread = byKey.get(sib.threadKey) ?? this.knownThreads.get(sib.threadKey) ?? null;
+        return siblingOwnerHoldReason(sibThread) ? { ...sib, routable: false } : sib;
+      });
+      const targetSibling = siblings.find((s) => s.routable) ?? siblings[0] ?? null;
+      const coordKey = targetSibling ? `${blockedKey}|${targetSibling.threadKey}|${signals.fingerprint}` : null;
       const lastCoordAt = coordKey ? (this.blockerCoordinationHistory.get(coordKey) ?? 0) : 0;
       const alreadyCoordinated = Boolean(lastCoordAt > 0 && started - lastCoordAt < COORD_COOLDOWN_MS);
       const plan = planBlockerUnblock({
@@ -2151,7 +2239,8 @@ export class FleetSupervisor {
         && plan.sibling?.threadKey
       ) {
         const siblingThread = byKey.get(plan.sibling.threadKey) ?? this.knownThreads.get(plan.sibling.threadKey) ?? null;
-        const route = siblingThread && !siblingThread.watchOnly && !siblingThread.meta?.watchOnly && !this.store.mutedUntil(siblingThread.key) && allowsAutonomousPaseoAction(siblingThread, config)
+        const siblingHold = siblingOwnerHoldReason(siblingThread);
+        const route = siblingThread && !siblingHold && !siblingThread.watchOnly && !siblingThread.meta?.watchOnly && !this.store.mutedUntil(siblingThread.key) && allowsAutonomousPaseoAction(siblingThread, config)
           ? chooseRoute(siblingThread, "auto", this.lastDelivery)
           : null;
         const uiKey = route === "computer-use" && siblingThread ? uiTargetFor(siblingThread)?.targetKey ?? null : null;
@@ -2284,7 +2373,8 @@ export class FleetSupervisor {
       const prRef = q.prRef ?? blockedThread.prRefs?.[0] ?? null;
       const itemPr = prRef ? prs.get(prRef) ?? null : null;
       const blockerText = blockedThread.lastAgentFull || blockedThread.lastAgentTail || blockedThread.lastAgentText || q.body || "";
-      const indexedSessions = await indexedCandidatesFor(blockerText);
+      const preSignals = extractBlockerSignals(blockerText, { thread: blockedThread, pr: itemPr });
+      const indexedSessions = await indexedCandidatesFor(blockerText, preSignals);
       const { signals, siblings } = findUnblockingSiblings({
         blockerText,
         blockedThread,

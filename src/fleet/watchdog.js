@@ -24,7 +24,7 @@ const HUMAN_AUTH_WALL_RE = new RegExp([
 ].join("|"), "i");
 
 const ACCESS_CLAIM_RE = /\b(?:i\s+(?:do not|don['’]?t|cannot|can['’]?t)\s+have\s+(?:write\s+)?(?:access|permissions?|credentials?)|lack(?:ing)?\s+(?:access|permissions?|credentials?)|blocked\s+(?:by|on)\s+(?:missing\s+)?(?:access|permissions?|credentials?|auth(?:entication)?))\b/i;
-const EXTERNAL_HUMAN_GATE_NOUN_RE = /\b(?:prod(?:uction)?|secret|api[- ]?key|token|account|portal|dashboard|billing|stripe|tailscale|cloudflare|app store|testflight|1password|keychain|sudo|admin|oauth|pulumi|terraform|eks|ec2|iam|aws|gcp|infra(?:structure)?|operator|ci[- ]?role|cluster|node[- ]?group|deploy(?:ment)?|release|apply)\b/i;
+const EXTERNAL_HUMAN_GATE_NOUN_RE = /\b(?:prod(?:uction)?|secret|api[- ]?key|token|account|portal|dashboard|billing|stripe|tailscale|cloudflare|app store|testflight|1password|keychain|sudo|admin|oauth|pulumi|terraform|eks|ec2|iam|aws|gcp|infra(?:structure)?|operator|ci[- ]?role|cluster|node[- ]?group|deploy(?:ment)?|release|apply\s+(?:the\s+)?(?:shared\s+)?(?:pulumi|terraform|infra(?:structure)?|eks|iam|cluster|prod(?:uction)?))\b/i;
 
 const OPERATOR_INFRA_WALL_RE = new RegExp([
   String.raw`\b(?:an?\s+)?(?:authorized\s+)?(?:infrastructure\s+|infra\s+|ops\s+|cloud\s+|aws\s+|human\s+)?(?:ci\s*\/\s*operator|operator(?:\s+or\s+ci\s+role)?|ci\s+role|admin(?:istrator)?)\s+(?:must|needs?\s+to|has\s+to|is\s+required\s+to)\s+(?:apply|run|approve|grant|unlock|deploy|reconcile|create|update|merge|fix)\b`,

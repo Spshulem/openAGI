@@ -296,8 +296,11 @@ export function findUnblockingSiblings({
     if (cand.excluded) continue;
     const candRepo = normalizeRepo(cand.repo);
     const isStanding = cand.workKind === "standing" || STANDING_OR_OWNER_TITLE_RE.test(cand.title);
-    // Reject explicitly unrelated repos unless candidate is a standing host/infra owner on the same host.
-    if (blockedRepo && candRepo && blockedRepo !== candRepo) {
+    const prHits = prRefMatches(cand.prRefs, signals.prRefs);
+    // Reject explicitly unrelated repos unless candidate owns an explicitly
+    // referenced cross-repo dependency PR or is a standing host/infra owner on
+    // the same host.
+    if (prHits.length === 0 && blockedRepo && candRepo && blockedRepo !== candRepo) {
       const sameHostStanding = isStanding && (!blockedHost || !cand.host || blockedHost === cand.host);
       if (!sameHostStanding) continue;
     }
@@ -319,7 +322,6 @@ export function findUnblockingSiblings({
     const reasons = [];
     let strongMatch = false;
 
-    const prHits = prRefMatches(cand.prRefs, signals.prRefs);
     if (prHits.length) {
       score += 65;
       strongMatch = true;

@@ -748,3 +748,198 @@ test("PR #458 Round 1 regressions: bare #PR refs, completion receipts, busy sibl
   await supervisor.tick({ reason: "test" });
   assert.equal(delivered.length, 1, "owner stop instruction must cancel pending unblock watch and prevent automatic resume");
 });
+
+test("PR #458 Round 2 regressions: local patch snag, cross-repo PR owner, sibling owner hold, selected-sibling cooldown, and runtime.sessionIndex", async (t) => {
+  const MIN = 60_000;
+  let clock = Date.parse("2026-12-04T21:00:00.000Z");
+
+  // 1. Local workspace patch permission denied must stay permission-or-sandbox-snag (never owner-wall).
+  const localPatchDiag = diagnoseAgentBlocker({
+    key: "paseo:srv_1.patch_local",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "I don't have write access to apply this patch in the workspace. Permission denied."
+  }, { now: clock });
+  assert.equal(localPatchDiag?.kind, "agent-snag");
+  assert.equal(localPatchDiag?.subkind, "permission-or-sandbox-snag");
+
+  // 2. Explicit cross-repo PR reference ("acme/schema#123") must match sibling in acme/schema despite different repo.
+  const crossRepoBlocked = {
+    key: "paseo:srv_1.app_branch",
+    kind: "paseo",
+    title: "App consumer",
+    repo: "acme/app",
+    agentStatus: "idle",
+    meta: { serverId: "srv_1" }
+  };
+  const crossRepoOwner = {
+    key: "paseo:srv_1.schema_owner",
+    kind: "paseo",
+    title: "Schema migration PR",
+    repo: "acme/schema",
+    prRefs: ["acme/schema#123"],
+    agentStatus: "idle",
+    lastAgentText: "Updating acme/schema#123 protobuf definitions.",
+    meta: { serverId: "srv_1" }
+  };
+  const crossMatch = findUnblockingSiblings({
+    blockerText: "Blocked on upstream PR acme/schema#123.",
+    blockedThread: crossRepoBlocked,
+    threadsByKey: new Map([[crossRepoBlocked.key, crossRepoBlocked], [crossRepoOwner.key, crossRepoOwner]])
+  });
+  assert.equal(crossMatch.siblings[0]?.threadKey, crossRepoOwner.key);
+
+  // 3. Owner stop on selected sibling blocks immediate delegation; cooldown applies to selected routable sibling even when non-routable Codex sits at siblings[0]; runtime.sessionIndex enriches owner alerts.
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-blocker-r2-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const delivered = [];
+  const pushed = [];
+
+  let blockedMain = {
+    key: "paseo:srv_bb3.feature_blocked",
+    kind: "paseo",
+    id: "feature_blocked",
+    title: "Feature PR blocked on red main",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Get this PR green",
+    lastAgentAt: new Date(clock - 4 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 4 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because main is red on main-health.",
+    lastAgentFull: "Cannot proceed because main is red on main-health.",
+    meta: { serverId: "srv_bb3" }
+  };
+  const codexHigherScore = {
+    key: "codex:codex_main_owner",
+    kind: "codex",
+    id: "codex_main_owner",
+    title: "Keep main green — fix main-health buildbot monitor",
+    repo: "buildbetter-app/buildbetter",
+    branch: "fix-main-health",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Tracking main-health failures on main.",
+    meta: {}
+  };
+  let paseoMainOwner = {
+    key: "paseo:srv_bb3.paseo_main_owner",
+    kind: "paseo",
+    id: "paseo_main_owner",
+    title: "Fix red main-health CI",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 1000).toISOString(),
+    lastUserText: "Stop. Do not continue this task.",
+    lastAgentAt: new Date(clock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 10 * MIN).toISOString(),
+    lastAgentText: "Fixing main-health on main.",
+    meta: { serverId: "srv_bb3" }
+  };
+
+  let indexSearchCalls = 0;
+  const fakeRuntime = {
+    sessionIndex: {
+      async search(q) {
+        indexSearchCalls += 1;
+        if (/pulumi|ec2|main/i.test(q)) {
+          return [{
+            sessionId: "hist_infra_001",
+            ts: new Date(clock - 20 * MIN).toISOString(),
+            role: "assistant",
+            snippet: "Pulumi EKS hardening PR buildbetter-app/buildbetter#11015 fixes ec2:CreateLaunchTemplate"
+          }];
+        }
+        return [];
+      }
+    },
+    agentStore: {
+      getSession: (sid) => (sid === "hist_infra_001" ? { id: sid, title: "Historical BuildBot3 Pulumi owner" } : null)
+    }
+  };
+
+  const supervisor = new FleetSupervisor({
+    dataDir,
+    runtime: fakeRuntime,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [blockedMain, codexHigherScore, paseoMainOwner],
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          pushed.push(q);
+          return { outreachId: "o_r2", pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => supervisor.stop());
+  supervisor.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  // Tick 1: owner just sent "Stop. Do not continue this task." to paseoMainOwner -> MUST NOT delegate to paseoMainOwner!
+  await supervisor.tick({ reason: "test" });
+  assert.equal(delivered.some((d) => d.thread.key === paseoMainOwner.key), false, "must not delegate to sibling stopped by owner");
+  assert.ok(indexSearchCalls >= 1, "runtime.sessionIndex.search must be queried for historical sibling discovery");
+
+  // Tick 2: clear owner stop on paseoMainOwner (long-idle) -> delegates ONCE to paseoMainOwner (even though codexHigherScore scored higher).
+  clock += 30 * MIN;
+  paseoMainOwner = {
+    ...paseoMainOwner,
+    lastUserAt: new Date(clock - 4 * 60 * MIN).toISOString(),
+    lastUserText: "Keep main green",
+    lastAgentAt: new Date(clock - 30 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 30 * MIN).toISOString()
+  };
+  blockedMain = {
+    ...blockedMain,
+    lastAgentAt: new Date(clock - 2 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 2 * MIN).toISOString()
+  };
+  await supervisor.tick({ reason: "test" });
+  const sibDeliveries1 = delivered.filter((d) => d.thread.key === paseoMainOwner.key && d.playbook === "blocker-delegate");
+  assert.equal(sibDeliveries1.length, 1, "should delegate once to routable Paseo sibling");
+
+  // Tick 3 (10 minutes later): blockedMain posts another still-blocked reply -> MUST respect 60m cooldown for paseoMainOwner (not re-delegate!).
+  clock += 10 * MIN;
+  blockedMain = {
+    ...blockedMain,
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Still blocked because main is red on main-health.",
+    lastAgentFull: "Still blocked because main is red on main-health."
+  };
+  await supervisor.tick({ reason: "test" });
+  const sibDeliveries2 = delivered.filter((d) => d.thread.key === paseoMainOwner.key && d.playbook === "blocker-delegate");
+  assert.equal(sibDeliveries2.length, 1, "cooldown must prevent re-delegating to the selected routable sibling within 60m");
+});
