@@ -1,0 +1,589 @@
+// Out-of-band secret handoff from the authenticated owner to a Paseo coding session.
+//
+// Lets the owner hand API keys, tokens, or env vars to one of their coding agents
+// directly from Supervisor chat without touching their laptop AND without copying
+// raw secret values into the coding agent's chat transcript or leaving them on
+// disk in Supervisor's chat history, memory, or pending-action journals:
+//   1. Verifies every secret value originated in an authenticated owner message
+//      in this Supervisor session (blocks prompt-injection exfiltration of host
+//      or MCP secrets).
+//   2. Stores pending values ONLY in a bounded, short-lived, in-memory-only
+//      ephemeral vault (never persisted to pending-actions journals or blob stores).
+//   3. Uploads a POSIX single-quoted .env file directly to the target session's
+//      Paseo host via `api.uploadFile`, then sends a zero-secret pointer message
+//      pinned to that exact session (`exactThread: true`) telling the agent to
+//      `chmod 600`, `source`, run the task, and `rm -f` the file.
+//   4. Scrubs the delivered secret values out of Supervisor's persisted session
+//      messages, memory snapshot/journal, and the current turn's reply/outcome.
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { clampText, isSelfThread, parsePaseoThreadKey, redactSecrets, SUPERVISOR_PREFIX } from "./contracts.js";
+import { hostApi, withPaseo } from "./sources/paseo.js";
+import { writeTextAtomic } from "../file-utils.js";
+
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const MAX_SECRETS_PER_HANDOFF = 10;
+const MAX_SECRET_VALUE_BYTES = 16_384;
+const MAX_INSTRUCTION_CHARS = 3_500;
+const EPHEMERAL_VAULT_MAX = 64;
+const EPHEMERAL_VAULT_TTL_MS = 15 * 60_000;
+const OWNER_HISTORY_LOOKBACK = 25;
+
+export function escapePosixSingleQuoted(value) {
+  return String(value ?? "").replace(/'/g, "'\\''");
+}
+
+export function normalizeSecretEntries(input = {}) {
+  const rawList = [];
+  if (Array.isArray(input?.secrets) && input.secrets.length > 0) {
+    for (const item of input.secrets) rawList.push(item);
+  } else if (input?.envName !== undefined || input?.value !== undefined) {
+    rawList.push({ envName: input.envName, value: input.value });
+  }
+  if (rawList.length === 0) {
+    throw new Error("Provide at least one secret (`envName` + `value`, or `secrets: [{ envName, value }]`).");
+  }
+  if (rawList.length > MAX_SECRETS_PER_HANDOFF) {
+    throw new Error(`At most ${MAX_SECRETS_PER_HANDOFF} secrets may be delivered per call.`);
+  }
+  const seen = new Set();
+  const normalized = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("Each secret entry must be an object with `envName` and `value`.");
+    }
+    const envName = typeof item.envName === "string" ? item.envName.trim() : "";
+    if (!ENV_NAME_RE.test(envName)) {
+      throw new Error(`Invalid envName "${clampText(envName || "(empty)", 40)}". Use a POSIX environment variable name like NUANCE_LABS_API_KEY.`);
+    }
+    if (seen.has(envName)) {
+      throw new Error(`Duplicate secret envName "${envName}".`);
+    }
+    if (typeof item.value !== "string" || item.value.length === 0) {
+      throw new Error(`Secret value for ${envName} must be a non-empty string.`);
+    }
+    if (item.value.includes("\0")) {
+      throw new Error(`Secret value for ${envName} cannot contain NUL bytes.`);
+    }
+    if (Buffer.byteLength(item.value, "utf8") > MAX_SECRET_VALUE_BYTES) {
+      throw new Error(`Secret value for ${envName} exceeds the ${MAX_SECRET_VALUE_BYTES}-byte limit.`);
+    }
+    seen.add(envName);
+    normalized.push({ envName, value: item.value });
+  }
+  return normalized;
+}
+
+export function formatSecretEnvFile(secrets) {
+  const entries = normalizeSecretEntries({ secrets });
+  const lines = [
+    "# Ephemeral owner-provided secret handoff (delete after use)"
+  ];
+  for (const { envName, value } of entries) {
+    lines.push(`export ${envName}='${escapePosixSingleQuoted(value)}'`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function secretAppearsInOwnerText(haystack, value) {
+  if (typeof haystack !== "string" || !haystack || typeof value !== "string" || !value) return false;
+  if (value.length >= 8) {
+    return haystack.includes(value);
+  }
+  // For short values (<8 chars), require delimiter boundaries so trivial substrings
+  // inside ordinary words never pass provenance verification.
+  const boundaryRe = new RegExp(`(?:^|[\\s=:'"\`(\\[{,;])${escapeRegExp(value)}(?:$|[\\s'"\`)\\]},;.!?])`);
+  return boundaryRe.test(haystack);
+}
+
+export function verifyOwnerSecretsProvenance({ secrets, currentOwnerText = "", sessionMessages = [] } = {}) {
+  const entries = normalizeSecretEntries({ secrets });
+  const ownerTexts = [];
+  if (typeof currentOwnerText === "string" && currentOwnerText.length > 0) {
+    ownerTexts.push(currentOwnerText);
+  }
+  const recentOwnerMessages = (Array.isArray(sessionMessages) ? sessionMessages : [])
+    .filter((m) => m && m.role === "user" && m.metadata?.authority?.kind === "owner" && typeof m.content === "string" && m.content.length > 0)
+    .slice(-OWNER_HISTORY_LOOKBACK);
+  for (const msg of recentOwnerMessages) {
+    ownerTexts.push(msg.content);
+  }
+  for (const entry of entries) {
+    const matched = ownerTexts.some((txt) => secretAppearsInOwnerText(txt, entry.value));
+    if (!matched) {
+      throw new Error(
+        `Refused: secret for ${entry.envName} was not provided by the authenticated owner in this chat. Only secrets the owner explicitly supplied in this conversation can be handed off.`
+      );
+    }
+  }
+  return true;
+}
+
+export function scrubSecretsFromText(text, secrets = []) {
+  if (typeof text !== "string" || !text) return text;
+  const entries = (Array.isArray(secrets) ? secrets : [])
+    .filter((s) => s && typeof s.value === "string" && s.value.length > 0 && typeof s.envName === "string" && s.envName.trim())
+    .slice()
+    .sort((a, b) => b.value.length - a.value.length);
+  if (entries.length === 0) return text;
+  let out = text;
+  for (const { envName, value } of entries) {
+    const replacement = `[secret handed off as ${envName} — scrubbed]`;
+    if (value.length >= 8) {
+      if (!out.includes(value)) continue;
+      out = out.split(value).join(replacement);
+    } else {
+      const re = new RegExp(`(^|[\\s=:'"\`(\\[{,;])(${escapeRegExp(value)})(?=$|[\\s'"\`)\\]},;.!?])`, "g");
+      out = out.replace(re, `$1${replacement}`);
+    }
+  }
+  return out;
+}
+
+export function replaceSecretValuesWithEnvRef(text, secrets = []) {
+  if (typeof text !== "string" || !text) return "";
+  const entries = (Array.isArray(secrets) ? secrets : [])
+    .filter((s) => s && typeof s.value === "string" && s.value.length > 0 && typeof s.envName === "string" && s.envName.trim())
+    .slice()
+    .sort((a, b) => b.value.length - a.value.length);
+  let out = text;
+  for (const { envName, value } of entries) {
+    if (value.length >= 8) {
+      if (!out.includes(value)) continue;
+      out = out.split(value).join(`$${envName}`);
+    } else {
+      const re = new RegExp(`(^|[\\s=:'"\`(\\[{,;])(${escapeRegExp(value)})(?=$|[\\s'"\`)\\]},;.!?])`, "g");
+      out = out.replace(re, `$1$${envName}`);
+    }
+  }
+  return out;
+}
+
+function scrubObjectStrings(value, entries) {
+  if (typeof value === "string") return scrubSecretsFromText(value, entries);
+  if (Array.isArray(value)) return value.map((item) => scrubObjectStrings(item, entries));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = scrubObjectStrings(v, entries);
+    return out;
+  }
+  return value;
+}
+
+export function scrubSecretsFromSession(agentStore, sessionId, secrets = []) {
+  if (!agentStore || typeof agentStore.getSession !== "function" || typeof agentStore.saveSession !== "function" || !sessionId) {
+    return { scrubbed: false, scrubbedMessagesCount: 0 };
+  }
+  const entries = (Array.isArray(secrets) ? secrets : []).filter((s) => s && typeof s.value === "string" && s.value.length > 0);
+  if (entries.length === 0) return { scrubbed: false, scrubbedMessagesCount: 0 };
+  const session = agentStore.getSession(sessionId);
+  if (!session || !Array.isArray(session.messages) || session.messages.length === 0) {
+    return { scrubbed: false, scrubbedMessagesCount: 0 };
+  }
+  let scrubbedMessagesCount = 0;
+  const nextMessages = session.messages.map((msg) => {
+    if (!msg || typeof msg.content !== "string") return msg;
+    const nextContent = scrubSecretsFromText(msg.content, entries);
+    if (nextContent !== msg.content) {
+      scrubbedMessagesCount += 1;
+      return { ...msg, content: nextContent };
+    }
+    return msg;
+  });
+  if (scrubbedMessagesCount > 0) {
+    agentStore.saveSession({ ...session, messages: nextMessages });
+  }
+  return { scrubbed: scrubbedMessagesCount > 0, scrubbedMessagesCount };
+}
+
+export function scrubSecretsFromMemory(memory, sessionId, secrets = []) {
+  if (!memory || !sessionId) return { scrubbed: false, scrubbedItemsCount: 0 };
+  const entries = (Array.isArray(secrets) ? secrets : []).filter((s) => s && typeof s.value === "string" && s.value.length > 0);
+  if (entries.length === 0) return { scrubbed: false, scrubbedItemsCount: 0 };
+  let scrubbedItemsCount = 0;
+  if (memory.items instanceof Map) {
+    for (const item of memory.items.values()) {
+      if (!item || typeof item.content !== "string") continue;
+      if (item.metadata?.sessionId && item.metadata.sessionId !== sessionId) continue;
+      const nextContent = scrubSecretsFromText(item.content, entries);
+      if (nextContent !== item.content) {
+        item.content = nextContent;
+        scrubbedItemsCount += 1;
+      }
+    }
+    if (scrubbedItemsCount > 0 && typeof memory.saveSnapshot === "function") {
+      try { memory.saveSnapshot(); } catch { /* best-effort snapshot scrub */ }
+    }
+  }
+  if (typeof memory.eventsPath === "string" && memory.eventsPath && fs.existsSync(memory.eventsPath)) {
+    try {
+      const lines = fs.readFileSync(memory.eventsPath, "utf8").split("\n");
+      let changed = false;
+      const nextLines = lines.map((line) => {
+        if (!line.trim()) return line;
+        try {
+          const parsed = JSON.parse(line);
+          const itemSessionId = parsed?.payload?.item?.metadata?.sessionId ?? null;
+          if (itemSessionId && itemSessionId !== sessionId) return line;
+          const scrubbed = scrubObjectStrings(parsed, entries);
+          const serialized = JSON.stringify(scrubbed);
+          if (serialized !== line) changed = true;
+          return serialized;
+        } catch {
+          return line;
+        }
+      });
+      if (changed) {
+        writeTextAtomic(memory.eventsPath, nextLines.join("\n"));
+        if (scrubbedItemsCount === 0) scrubbedItemsCount = 1;
+      }
+    } catch { /* best-effort event log scrub */ }
+  }
+  return { scrubbed: scrubbedItemsCount > 0, scrubbedItemsCount };
+}
+
+export class EphemeralSecretVault {
+  constructor({ now = () => Date.now(), ttlMs = EPHEMERAL_VAULT_TTL_MS, maxEntries = EPHEMERAL_VAULT_MAX } = {}) {
+    this.now = now;
+    this.ttlMs = ttlMs;
+    this.maxEntries = maxEntries;
+    this.entries = new Map();
+    // Per-process ephemeral HMAC key for approval dedupe without persisting raw or
+    // offline-crackable secret digests to disk.
+    this.hmacKey = crypto.randomBytes(32);
+  }
+
+  fingerprint(secrets) {
+    const normalized = normalizeSecretEntries({ secrets });
+    return crypto.createHmac("sha256", this.hmacKey).update(JSON.stringify(normalized)).digest("hex").slice(0, 32);
+  }
+
+  prune() {
+    const nowMs = this.now();
+    for (const [id, entry] of this.entries.entries()) {
+      if (!entry || entry.expiresAt <= nowMs) this.entries.delete(id);
+    }
+  }
+
+  store(secrets, { sessionId = null, key = null } = {}) {
+    this.prune();
+    const normalized = normalizeSecretEntries({ secrets });
+    const fp = this.fingerprint(normalized);
+    for (const [existingHandle, entry] of this.entries.entries()) {
+      if (entry.fingerprint === fp && entry.sessionId === (sessionId ?? null) && entry.key === (key ?? null)) {
+        entry.expiresAt = this.now() + this.ttlMs;
+        return existingHandle;
+      }
+    }
+    while (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (!oldest) break;
+      this.entries.delete(oldest);
+    }
+    const handle = `sec_${crypto.randomBytes(12).toString("hex")}`;
+    this.entries.set(handle, {
+      secrets: normalized,
+      fingerprint: fp,
+      sessionId: sessionId ?? null,
+      key: key ?? null,
+      expiresAt: this.now() + this.ttlMs
+    });
+    return handle;
+  }
+
+  consume(handle, { sessionId = null, key = null } = {}) {
+    this.prune();
+    if (typeof handle !== "string" || !handle.startsWith("sec_")) return null;
+    const entry = this.entries.get(handle);
+    if (!entry) return null;
+    if (entry.sessionId && sessionId && entry.sessionId !== sessionId) return null;
+    if (entry.key && key && entry.key !== key) return null;
+    this.entries.delete(handle);
+    return entry.secrets;
+  }
+
+  clear() {
+    this.entries.clear();
+  }
+}
+
+function effectiveSelfConfig(supervisor) {
+  if (!supervisor?.config) return null;
+  return {
+    ...supervisor.config,
+    selfSessionIds: [
+      ...(supervisor.config.selfSessionIds ?? []),
+      ...(supervisor?.store?.selfSessions?.() ?? [])
+    ]
+  };
+}
+
+function isProtectedSelfThread(thread, supervisor, fallbackKey = null) {
+  const key = thread?.key ?? fallbackKey ?? null;
+  if (!key) return false;
+  if (thread?.excluded === "self") return true;
+  const selfCfg = effectiveSelfConfig(supervisor);
+  if (!selfCfg) return false;
+  if (thread) return Boolean(isSelfThread(thread, selfCfg));
+  const parsed = parsePaseoThreadKey(key);
+  if (!parsed) return false;
+  return Boolean(isSelfThread({ key, kind: "paseo", id: parsed.agentId, meta: { serverId: parsed.serverId } }, selfCfg));
+}
+
+function buildOutOfBandPointerMessage({ remotePath, envNames, instruction = null, cleanupAfterUse = true }) {
+  const escapedPath = escapePosixSingleQuoted(remotePath);
+  const envList = envNames.map((n) => `\`${n}\``).join(", ");
+  const cleanupClause = cleanupAfterUse !== false
+    ? ` After your command finishes, delete the file with \`rm -f '${escapedPath}'\`.`
+    : "";
+  const lines = [
+    `${SUPERVISOR_PREFIX} The owner securely delivered environment variable(s) (${envList}) to this host out-of-band (not in chat transcript):`,
+    `- Path on this host: \`${remotePath}\``,
+    `- Variable(s): ${envList}`,
+    "",
+    `Load in your shell without printing secret values: \`chmod 600 '${escapedPath}' && set -a && source '${escapedPath}' && set +a\`.${cleanupClause} Never echo, log, or commit any secret value.`
+  ];
+  if (typeof instruction === "string" && instruction.trim()) {
+    lines.push("", "Owner instruction:", instruction.trim());
+  }
+  return lines.join("\n");
+}
+
+function buildPlaintextFallbackMessage({ secrets, instruction = null }) {
+  const envBlock = secrets.map(({ envName, value }) => `${envName}=${value}`).join("\n");
+  const lines = [
+    `${SUPERVISOR_PREFIX} Owner-authorized credential handoff (this Paseo host lacks out-of-band file upload; do not log or commit these values):`,
+    envBlock
+  ];
+  if (typeof instruction === "string" && instruction.trim()) {
+    lines.push("", "Owner instruction:", instruction.trim());
+  }
+  return lines.join("\n");
+}
+
+export async function deliverSecretToSession(
+  supervisor,
+  {
+    key = null,
+    secrets = null,
+    envName = null,
+    value = null,
+    instruction = null,
+    queue = true,
+    cleanupAfterUse = true,
+    allowPlaintextFallback = false,
+    confirmed = false,
+    factory
+  } = {}
+) {
+  if (confirmed !== true) {
+    return {
+      ok: false,
+      status: "confirmation_required",
+      detail: "Explicit owner authorization is required before delivering secrets to a coding session."
+    };
+  }
+  const cleanKey = typeof key === "string" ? key.trim() : "";
+  const parsed = parsePaseoThreadKey(cleanKey);
+  if (!parsed) {
+    return {
+      ok: false,
+      status: "unsupported",
+      detail: "Only Paseo sessions (`paseo:<serverId>.<agentId>`) support out-of-band secret handoff."
+    };
+  }
+  const normalizedSecrets = normalizeSecretEntries(
+    Array.isArray(secrets) ? { secrets } : { envName, value }
+  );
+  const envNames = normalizedSecrets.map((s) => s.envName);
+  const thread = supervisor?.lastThreads?.get?.(cleanKey)
+    ?? supervisor?.knownThreads?.get?.(cleanKey)
+    ?? null;
+
+  if (isProtectedSelfThread(thread, supervisor, cleanKey)) {
+    return {
+      ok: false,
+      status: "blocked_self",
+      detail: "Refused: cannot deliver secrets to the Supervisor's own session."
+    };
+  }
+  if (thread && (thread.archived || thread.state === "archived")) {
+    return {
+      ok: false,
+      status: "blocked_archived",
+      detail: "Target Paseo session is archived. Restore it first or target an active session."
+    };
+  }
+  const failover = supervisor?.store?.providerFailoverFor?.(cleanKey) ?? null;
+  if (
+    failover?.newKey
+    && failover.newKey !== cleanKey
+    && thread
+    && (thread.excluded === "closed" || ["error", "closed"].includes(String(thread.agentStatus ?? "").toLowerCase()))
+  ) {
+    return {
+      ok: false,
+      status: "blocked_replaced",
+      replacedBy: failover.newKey,
+      detail: `Target session was replaced by ${clampText(failover.newKey, 100)} after provider failover; secret was not uploaded or redirected.`
+    };
+  }
+
+  const rawInstruction = typeof instruction === "string" && instruction.trim()
+    ? clampText(instruction.trim(), MAX_INSTRUCTION_CHARS)
+    : null;
+  const safeInstruction = rawInstruction ? replaceSecretValuesWithEnvRef(rawInstruction, normalizedSecrets) : null;
+
+  if (!supervisor?.config?.paseo?.enabled) {
+    return {
+      ok: false,
+      status: "unavailable",
+      detail: "Paseo integration is not enabled on this supervisor."
+    };
+  }
+
+  // Attempt out-of-band host file upload first so raw secret bytes NEVER enter
+  // the target coding session's chat transcript or model prompt.
+  const envContent = formatSecretEnvFile(normalizedSecrets);
+  const envBytes = Buffer.from(envContent, "utf8");
+  const fileName = `openagi-secret-${crypto.randomBytes(6).toString("hex")}.env`;
+
+  let uploadOutcome;
+  try {
+    const uploadCfg = {
+      ...supervisor.config,
+      paseo: { ...supervisor.config.paseo, timeoutMs: Math.min(supervisor.config.paseo.timeoutMs ?? 20_000, 20_000) }
+    };
+    uploadOutcome = await withPaseo(uploadCfg, async (client) => {
+      const directory = await client.hosts.list();
+      const api = await hostApi(client, parsed.serverId, directory);
+      // Verify live session is not archived BEFORE uploading secret bytes to the host.
+      if (typeof api?.agents?.ref === "function") {
+        try {
+          const ref = api.agents.ref(parsed.agentId);
+          if (typeof ref?.refresh === "function") await ref.refresh();
+          const liveAgent = typeof ref?.current === "function" ? ref.current() : null;
+          if (liveAgent?.archivedAt) return { archived: true };
+        } catch { /* best-effort pre-upload archive probe */ }
+      }
+      if (typeof api?.uploadFile !== "function") {
+        return { unsupported: true };
+      }
+      const res = await api.uploadFile({
+        fileName,
+        mimeType: "text/plain",
+        bytes: envBytes
+      });
+      const file = res?.file ?? null;
+      if (res?.error || !file?.path) {
+        return { error: clampText(redactSecrets(String(res?.error ?? "no file path returned")), 160) };
+      }
+      if (Number(file.size) !== envBytes.length) {
+        return { error: `uploaded size mismatch (${file.size} != ${envBytes.length})` };
+      }
+      return { path: file.path, size: envBytes.length, uploadId: file.id ?? null };
+    }, factory);
+  } catch (err) {
+    uploadOutcome = { error: clampText(redactSecrets(String(err?.message ?? "host unreachable")), 160) };
+  }
+
+  if (uploadOutcome?.archived) {
+    return {
+      ok: false,
+      status: "blocked_archived",
+      envNames,
+      detail: "Target Paseo session is archived on its host; secret was not uploaded or sent."
+    };
+  }
+
+  let mode = "out_of_band_env_file";
+  let remotePath = null;
+  let messageToSend = null;
+
+  if (uploadOutcome?.path) {
+    remotePath = uploadOutcome.path;
+    messageToSend = buildOutOfBandPointerMessage({
+      remotePath,
+      envNames,
+      instruction: safeInstruction,
+      cleanupAfterUse
+    });
+  } else if (uploadOutcome?.unsupported) {
+    if (allowPlaintextFallback !== true) {
+      return {
+        ok: false,
+        status: "host_upload_unavailable",
+        envNames,
+        detail: "Target Paseo host does not support out-of-band file upload. Confirm `allowPlaintextFallback: true` if the owner explicitly wants plaintext delivery, or update Paseo on that host."
+      };
+    }
+    mode = "plaintext_fallback";
+    messageToSend = buildPlaintextFallbackMessage({
+      secrets: normalizedSecrets,
+      instruction: safeInstruction
+    });
+  } else {
+    return {
+      ok: false,
+      status: "upload_failed",
+      envNames,
+      detail: `Could not upload secret env file to target Paseo host (${uploadOutcome?.error ?? "unknown error"}); nothing was sent.`
+    };
+  }
+
+  // Never queue plaintext fallback into fleet/state.json on disk; only out-of-band
+  // zero-secret pointer messages may queue behind an active turn.
+  const sent = await supervisor.sendOwnerMessage(cleanKey, messageToSend, {
+    queue: mode === "out_of_band_env_file" ? queue !== false : false,
+    exactThread: true
+  });
+  const deliveryStatus = sent?.delivery?.status ?? "blocked";
+  const redirected = Boolean(sent?.delivery?.redirectedFrom);
+  const replacedBy = sent?.delivery?.replacedBy ?? null;
+  const ok = !redirected && (deliveryStatus === "sent" || deliveryStatus === "queued");
+
+  if (!ok) {
+    return {
+      ok: false,
+      status: replacedBy ? "blocked_replaced" : (deliveryStatus || "blocked"),
+      mode,
+      key: cleanKey,
+      envNames,
+      ...(remotePath ? { remotePath } : {}),
+      ...(replacedBy ? { replacedBy } : {}),
+      delivery: sent?.delivery ?? null,
+      detail: replacedBy
+        ? `Target session was replaced by ${clampText(replacedBy, 100)} after provider failover; delivery was blocked.`
+        : clampText(redactSecrets(sent?.delivery?.detail || "Could not deliver secret handoff notice to target session."), 200)
+    };
+  }
+
+  supervisor?.store?.recordAction?.({
+    kind: "secret-handoff",
+    playbook: "secret-handoff",
+    threadKey: cleanKey,
+    route: sent?.delivery?.route ?? "paseo-send",
+    status: deliveryStatus,
+    by: "owner",
+    reason: clampText(`delivered ${envNames.join(", ")} (${mode}) to ${thread?.title || cleanKey}`, 240)
+  });
+  supervisor?.emitFleet?.("secret-delivered");
+
+  return {
+    ok: true,
+    status: mode === "out_of_band_env_file"
+      ? (deliveryStatus === "queued" ? "queued_out_of_band" : "delivered_out_of_band")
+      : (deliveryStatus === "queued" ? "queued_plaintext_fallback" : "delivered_plaintext_fallback"),
+    mode,
+    key: cleanKey,
+    title: thread?.title ? clampText(redactSecrets(thread.title), 100) : cleanKey,
+    envNames,
+    ...(remotePath ? { remotePath } : {}),
+    delivery: sent?.delivery ?? null
+  };
+}

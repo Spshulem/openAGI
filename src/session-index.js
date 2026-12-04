@@ -14,7 +14,7 @@
 
 import path from "node:path";
 import fs from "node:fs";
-import { chmodOwnerOnly, ensureDir } from "./file-utils.js";
+import { chmodOwnerOnly, ensureDir, writeTextAtomic } from "./file-utils.js";
 import { nowIso } from "./utils.js";
 import { resolveDataDir } from "./data-dir.js";
 
@@ -133,6 +133,54 @@ export class SessionIndex {
       `INSERT INTO messages (msg_id, session_id, agent_id, ts, role, text) VALUES (?, ?, ?, ?, ?, ?)`
     ).run(row.msgId, row.sessionId, row.agentId, row.ts, row.role, row.text);
     return { indexed: 1, mode: "sqlite" };
+  }
+
+  async scrubSession(sessionId, scrubFn) {
+    await this.ready;
+    if (!sessionId || typeof scrubFn !== "function") return { scrubbed: 0 };
+    const cleanId = String(sessionId);
+    if (this.fallback) {
+      if (!fs.existsSync(this.fallbackPath)) return { scrubbed: 0 };
+      const lines = fs.readFileSync(this.fallbackPath, "utf8").split("\n");
+      let scrubbed = 0;
+      const next = lines.map((line) => {
+        if (!line.trim()) return line;
+        try {
+          const row = JSON.parse(line);
+          if (row.sessionId !== cleanId || typeof row.text !== "string") return line;
+          const updated = scrubFn(row.text);
+          if (updated === row.text) return line;
+          scrubbed += 1;
+          return JSON.stringify({ ...row, text: updated });
+        } catch { return line; }
+      });
+      if (scrubbed > 0) writeTextAtomic(this.fallbackPath, next.join("\n"));
+      return { scrubbed };
+    }
+    const rows = this.db.prepare(
+      `SELECT rowid, msg_id, session_id, agent_id, ts, role, text FROM messages WHERE session_id = ?`
+    ).all(cleanId);
+    let scrubbed = 0;
+    const del = this.db.prepare(`DELETE FROM messages WHERE rowid = ?`);
+    const ins = this.db.prepare(
+      `INSERT INTO messages (msg_id, session_id, agent_id, ts, role, text) VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    this.db.exec("BEGIN");
+    try {
+      for (const row of rows) {
+        if (typeof row.text !== "string") continue;
+        const updated = scrubFn(row.text);
+        if (updated === row.text) continue;
+        del.run(row.rowid);
+        ins.run(row.msg_id, row.session_id, row.agent_id, row.ts, row.role, updated);
+        scrubbed += 1;
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
+      throw err;
+    }
+    return { scrubbed };
   }
 
   async search(query, { limit = 8 } = {}) {

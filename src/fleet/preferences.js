@@ -138,6 +138,7 @@ const HARD_RED_LINE_ACTIVE_WORK_OPS = new Set(["propose_archive", "confirm_done"
 const HARD_RED_LINE_TOOLS = new Set([
   "fleet_preferences",
   "fleet_app",
+  "fleet_deliver_secret",
   "self_fix_start",
   "self_fix_revise",
   "start_computer_use_session",

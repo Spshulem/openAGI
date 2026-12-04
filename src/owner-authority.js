@@ -118,6 +118,16 @@ export const INTENT_FAMILIES = Object.freeze({
     ].join("|"),
     tools: ["fleet_request_closeout", "fleet_archive_session"]
   },
+  // Authenticated owner explicitly instructing Supervisor to hand off an API key,
+  // token, secret, or env var to one of their coding sessions (out-of-band).
+  // Evaluated on unquoted owner text only so quoted transcript text never matches.
+  secret_handoff: {
+    pattern: [
+      String.raw`(?:send|give|pass(?:\s+along)?|forward|deliver|inject|provide|hand(?:\s+off|\s+over)?|share|put|set|export|use)\b[^.!?\n]{0,120}?\b(?:api\s*key\w*|keys?|secrets?|tokens?|credentials?|env(?:\s+vars?|\s+variables?|\s+files?)?|environment\s+variables?)\b`,
+      String.raw`(?:use|send|pass|give|forward|deliver|inject)\s+(?:this|that|the|my)\s+(?:api\s*key\w*|key\w*|secret\w*|token\w*|credential\w*)\b`
+    ].join("|"),
+    tools: ["fleet_deliver_secret"]
+  },
   // Messaging needs a recipient, so "write a summary of these results", "tell
   // if this site is legit" or "write a twitter thread" never lets read text
   // message a coding agent: "tell amman to continue", "ask amman to", "reply
@@ -255,7 +265,7 @@ export function intentFamilies(text) {
   const unquoted = stripQuotedText(value);
   return Object.entries(INTENT_FAMILIES)
     .filter(([name, family]) => {
-      const target = (name === "skills" || name === "preferences") ? unquoted : value;
+      const target = (name === "skills" || name === "preferences" || name === "secret_handoff") ? unquoted : value;
       return FAMILY_PATTERNS.get(name).test(target) && (!family.nouns || family.nouns.test(target));
     })
     .map(([name]) => name);
@@ -503,7 +513,8 @@ const TARGET_BOUND_TOOLS = new Set([
   "fleet_track_work",
   "fleet_organize_project",
   "fleet_request_closeout",
-  "fleet_archive_session"
+  "fleet_archive_session",
+  "fleet_deliver_secret"
 ]);
 
 const CASE_SENSITIVE_TARGET_FIELDS = new Set([
@@ -589,6 +600,8 @@ export function extractActionTargetBinding(toolName, args) {
   const rawOp = normalizeTargetValue(args?.op ?? args?.action ?? args?.operation ?? null);
   const op = tool === "fleet_archive_session"
     ? `${rawOp || "archive"}:${args?.force === true ? "force" : "safe"}:${args?.requireCloseout === false ? "skip_closeout" : "closeout"}`
+    : tool === "fleet_deliver_secret"
+    ? `${args?.allowPlaintextFallback === true ? "plaintext" : "out_of_band"}:${(Array.isArray(args?.envNames) ? args.envNames : (args?.envName ? [args.envName] : [])).map((v) => String(v ?? "").trim()).filter(Boolean).sort().join(",")}`
     : rawOp;
   const requiresTarget = TARGET_BOUND_TOOLS.has(tool)
     && !(tool === "fleet_act_active_work" && op === "scan_inventory");

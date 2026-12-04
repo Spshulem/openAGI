@@ -1354,6 +1354,30 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         }
         return ok({ result, state: state() });
       }
+      if (parts.length === 2 && parts[0] === "secrets" && parts[1] === "deliver") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (typeof supervisor.deliverSecretToSession !== "function") return fail(503, "Out-of-band secret handoff is not available.");
+        const body = (await readObject(readBody)) ?? {};
+        const key = typeof body.key === "string" ? body.key.trim() : "";
+        if (!key) return fail(400, "Provide key: target Paseo session key.");
+        const secrets = Array.isArray(body.secrets) ? body.secrets : null;
+        if ((!secrets || secrets.length === 0) && (typeof body.envName !== "string" || typeof body.value !== "string")) {
+          return fail(400, "Provide secrets: [{ envName, value }] or envName + value.");
+        }
+        const result = await supervisor.deliverSecretToSession({
+          key,
+          ...(secrets ? { secrets } : { envName: body.envName, value: body.value }),
+          instruction: typeof body.instruction === "string" ? body.instruction : null,
+          queue: body.queue !== false,
+          cleanupAfterUse: body.cleanupAfterUse !== false,
+          allowPlaintextFallback: body.allowPlaintextFallback === true,
+          confirmed: body.confirmed === true
+        });
+        if (result?.status === "confirmation_required") {
+          return fail(409, result.detail ?? "Explicit owner confirmation is required.", { status: result.status, state: state() });
+        }
+        return ok({ result, state: state() });
+      }
       if (parts.length === 3 && parts[0] === "actions" && parts[2] === "send") {
         if (method !== "POST") return fail(405, "Use POST.");
         if (!ID_PATTERN.test(parts[1])) return fail(400, "Bad action id.");

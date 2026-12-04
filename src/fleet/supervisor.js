@@ -41,6 +41,7 @@ import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effec
 import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
 import { archiveSessions, listCleanupCandidates, requestSessionCloseout, summarizeCleanupForStatus } from "./cleanup.js";
+import { deliverSecretToSession } from "./secret-handoff.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
 import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
@@ -5623,6 +5624,13 @@ export class FleetSupervisor {
 
   cleanupSummary() {
     return summarizeCleanupForStatus(this);
+  }
+
+  async deliverSecretToSession(options = {}) {
+    return deliverSecretToSession(this, {
+      ...options,
+      factory: options.factory ?? this.deps.paseoFactory
+    });
   }
 
   async syncThemes(options = {}) {

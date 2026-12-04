@@ -80,6 +80,7 @@ export async function executeApprovedAction(runtime, id, { decidedBy = "user", c
     : null;
   const invokeResult = await runtime.tools.invoke(action.toolName, action.args, {
     ...safeActionContext,
+    runtime,
     __confirmed: true,
     __confirmationActionId: action.id,
     ...(verifiedOwner ? { __owner: verifiedOwner } : {}),
