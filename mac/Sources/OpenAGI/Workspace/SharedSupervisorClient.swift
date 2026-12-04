@@ -1257,12 +1257,20 @@ final class SharedSupervisorClient: ObservableObject {
   }
 
   func setFleetAutoApprove(_ enabled: Bool) async {
+    await setFleetPreferences(["autoApprove": enabled])
+  }
+
+  func setFleetAutoSlices(_ slices: [String: String]) async {
+    await setFleetPreferences(["autoSlices": slices])
+  }
+
+  func setFleetPreferences(_ patch: [String: Any]) async {
     var req = URLRequest(url: AppState.buildURL(
       base: baseURL,
       path: "/fleet/api/preferences"))
     req.httpMethod = "POST"
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    req.httpBody = try? JSONSerialization.data(withJSONObject: ["autoApprove": enabled])
+    req.httpBody = try? JSONSerialization.data(withJSONObject: patch)
     req.timeoutInterval = 15
     authed(&req)
     do {
