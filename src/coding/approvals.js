@@ -100,6 +100,30 @@ export class CodingApprovalStore {
     return c ? { ...c } : null;
   }
 
+  invalidateByIds(approvalIds, { reason = "execution_binding_retired" } = {}) {
+    const idSet = approvalIds instanceof Set
+      ? approvalIds
+      : new Set(Array.isArray(approvalIds) ? approvalIds : []);
+    if (idSet.size === 0) return [];
+    const invalidated = [];
+    const nowIso = new Date(this.now()).toISOString();
+    for (const id of idSet) {
+      const card = this.cards.get(id);
+      if (!card || card.status !== "pending") continue;
+      this.handlers.delete(card.approvalId);
+      card.status = "expired";
+      card.decision = null;
+      card.answer = null;
+      card.decidedBy = reason;
+      card.revision += 1;
+      card.resolvedAt = nowIso;
+      invalidated.push({ ...card });
+      this.onEvent("coding-approval", { op: "expired", card: { ...card } });
+    }
+    if (invalidated.length > 0) this._save();
+    return invalidated;
+  }
+
   invalidateForChat(chatId, { reason = "execution_binding_retired" } = {}) {
     if (!chatId) return [];
     const invalidated = [];

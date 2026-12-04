@@ -3204,3 +3204,102 @@ test("PR #428 round-24 regressions: pinned @getpaseo/client@0.18.1 timeline/agen
   await bridge.close();
   assert.ok(releasedSubs >= 3, "close must release observeEvents, agents list, and timeline subscriptions");
 });
+
+test("PR #428 round-25 regression: authoritative Paseo permission snapshots, permission_resolved events, and reload expire disappeared approval cards", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r25-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "PaseoReconcile25", rootPath: tmp, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Reconcile Disappeared Permissions",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_rec_25", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_rec_25", role: "primary_writer" }]
+  });
+
+  const agentUpdateHandlers = new Set();
+  const observedEventHandlers = new Set();
+  const aprStore = new CodingApprovalStore({ dir: path.join(tmp, "apr-25") });
+  const bridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      observeEvents: () => ({
+        ready: Promise.resolve(),
+        subscribe: ({ update }) => {
+          observedEventHandlers.add(update);
+          return () => observedEventHandlers.delete(update);
+        },
+        release: async () => {}
+      }),
+      agents: {
+        list: async () => ({
+          entries: [{
+            agent: {
+              id: "ag_rec_25",
+              status: "running",
+              pendingPermissions: [{ id: "perm_snap_1", kind: "tool", title: "Approve snap 1" }]
+            }
+          }],
+          subscription: { release: async () => {} }
+        }),
+        subscribe: (handler) => {
+          agentUpdateHandlers.add(handler);
+          return () => agentUpdateHandlers.delete(handler);
+        },
+        ref: (id) => ({
+          reload: async () => ({ agent: { id, status: "idle", pendingPermissions: [] }, project: null }),
+          respondToPermission: async () => {},
+          timeline: { subscribe: () => Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} }) }
+        })
+      }
+    })
+  });
+  await bridge.connect();
+  t.after(() => bridge.close());
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(aprStore.list({ chatId: chat.chatId, status: "pending" }).length, 1);
+
+  // 1. Authoritative snapshot with pendingPermissions: [] expires the disappeared card!
+  for (const fn of agentUpdateHandlers) {
+    fn({ kind: "upsert", agent: { id: "ag_rec_25", status: "running", pendingPermissions: [] } });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(aprStore.list({ chatId: chat.chatId, status: "pending" }).length, 0, "snapshot with empty pendingPermissions must expire stale card");
+  assert.equal(aprStore.get("apr_paseo_perm_snap_1")?.status, "expired");
+
+  // 2. Live agent_permission_resolved event expires that specific approval card!
+  for (const fn of observedEventHandlers) {
+    fn({ type: "agent_permission_request", payload: { agentId: "ag_rec_25", request: { id: "perm_ev_2", kind: "tool", title: "Approve ev 2" } } });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(aprStore.get("apr_paseo_perm_ev_2")?.status, "pending");
+  for (const fn of observedEventHandlers) {
+    fn({ type: "agent_permission_resolved", payload: { agentId: "ag_rec_25", requestId: "perm_ev_2", resolution: { behavior: "allow" } } });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(aprStore.get("apr_paseo_perm_ev_2")?.status, "expired");
+
+  // 3. Reload returning pendingPermissions: [] expires pending approval cleared by reload!
+  for (const fn of observedEventHandlers) {
+    fn({ type: "agent_permission_request", payload: { agentId: "ag_rec_25", request: { id: "perm_rel_3", kind: "tool", title: "Approve reload 3" } } });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(aprStore.get("apr_paseo_perm_rel_3")?.status, "pending");
+  await bridge.asWriteRunner().interruptTurn({ chat });
+  assert.equal(aprStore.get("apr_paseo_perm_rel_3")?.status, "expired", "reload returning empty pendingPermissions must expire stale card");
+});

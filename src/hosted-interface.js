@@ -363,6 +363,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     approvalStore: {
       list: (...a) => getCodingApprovals().list(...a),
       resolve: (...a) => getCodingApprovals().resolve(...a),
+      invalidateByIds: (...a) => getCodingApprovals().invalidateByIds(...a),
       invalidateForChat: (...a) => getCodingApprovals().invalidateForChat(...a)
     },
     writeRouter: {

@@ -218,6 +218,14 @@ export class PaseoStreamBridge {
         timestamp: ts
       };
     }
+    if (ev.type === "permission_resolved" && ev.requestId) {
+      return {
+        agentId: resolvedAgentId,
+        type: "permission_resolved",
+        requestId: ev.requestId,
+        timestamp: ts
+      };
+    }
     if ((ev.type === "delta" || ev.type === "assistant_delta") && typeof (ev.text ?? ev.delta) === "string") {
       return {
         agentId: resolvedAgentId,
@@ -272,6 +280,36 @@ export class PaseoStreamBridge {
     } catch { /* ignore */ }
   }
 
+  _reconcilePendingPermissions(agentId, pendingPermissions, { reason = "provider_permission_cleared" } = {}) {
+    if (!agentId || !Array.isArray(pendingPermissions)) return [];
+    const externalId = `${this.serverId}.${agentId}`;
+    const chatId = this.store?.resolveProvenance?.("paseo", this.hostNodeId, externalId);
+    if (!chatId) return [];
+    const latestChat = this.store?.getChat?.(chatId);
+    const currentBinding = latestChat?.executionBinding ?? null;
+    if (
+      !latestChat
+      || currentBinding?.runner !== "paseo"
+      || currentBinding?.externalRef !== externalId
+    ) {
+      return [];
+    }
+    const activeIds = new Set(
+      pendingPermissions
+        .filter((perm) => perm && perm.id)
+        .map((perm) => `apr_paseo_${perm.id}`)
+    );
+    const pendingCards = this.approvalStore?.list?.({ chatId, status: "pending" }) ?? [];
+    const staleIds = pendingCards
+      .filter((card) => card.sourceKind === "paseo" && card.approvalId.startsWith("apr_paseo_") && !activeIds.has(card.approvalId))
+      .map((card) => card.approvalId);
+    if (staleIds.length === 0) return [];
+    if (typeof this.approvalStore?.invalidateByIds === "function") {
+      return this.approvalStore.invalidateByIds(staleIds, { reason });
+    }
+    return [];
+  }
+
   _handleAgentSnapshot(agent) {
     if (!agent || typeof agent !== "object" || !agent.id) return;
     const externalId = `${this.serverId}.${agent.id}`;
@@ -281,7 +319,7 @@ export class PaseoStreamBridge {
     if (isBound || isProvisioning || (!agent.archivedAt && (agent.status === "running" || hasPendingPermissions))) {
       this._ensureAgentTimelineSubscription(agent.id).catch(() => {});
     }
-    if (hasPendingPermissions) {
+    if (Array.isArray(agent.pendingPermissions)) {
       for (const perm of agent.pendingPermissions) {
         if (!perm || !perm.id) continue;
         this.handleStreamFrame({
@@ -290,6 +328,7 @@ export class PaseoStreamBridge {
           permission: perm
         }).catch(() => {});
       }
+      this._reconcilePendingPermissions(agent.id, agent.pendingPermissions);
     }
   }
 
@@ -297,10 +336,14 @@ export class PaseoStreamBridge {
     const handle = typeof this.client?.agents?.ref === "function" ? this.client.agents.ref(agentId) : null;
     if (mode === "archive" && typeof handle?.archive === "function") {
       await handle.archive();
+      this._reconcilePendingPermissions(agentId, [], { reason: "provider_agent_archived" });
       return { method: "archive", status: "archived" };
     }
     if (typeof handle?.reload === "function") {
       const refreshed = await handle.reload();
+      if (refreshed?.agent) {
+        this._handleAgentSnapshot(refreshed.agent);
+      }
       const status = refreshed?.agent?.status ?? handle.status ?? null;
       if (status === "running" || status === "initializing") {
         const err = new Error(`Paseo agent '${agentId}' remained '${status}' after reload.`);
@@ -311,6 +354,7 @@ export class PaseoStreamBridge {
     }
     if (mode === "park" && typeof handle?.archive === "function") {
       await handle.archive();
+      this._reconcilePendingPermissions(agentId, [], { reason: "provider_agent_archived" });
       return { method: "archive", status: "archived" };
     }
     if (typeof this.client?.agents?.interrupt === "function") {
@@ -337,7 +381,7 @@ export class PaseoStreamBridge {
       }
 
       if (typeof this.client.observeEvents === "function") {
-        const obs = this.client.observeEvents(["agent_permission_request"]);
+        const obs = this.client.observeEvents(["agent_permission_request", "agent_permission_resolved"]);
         this.permissionEventsObservation = obs;
         if (typeof obs?.subscribe === "function") {
           this.permissionEventsUnsub = obs.subscribe({
@@ -348,6 +392,12 @@ export class PaseoStreamBridge {
                   agentId: message.payload.agentId,
                   type: "permission_request",
                   permission: message.payload.request
+                }).catch(() => {});
+              } else if (message?.type === "agent_permission_resolved" && message.payload?.agentId && message.payload?.requestId) {
+                this.handleStreamFrame({
+                  agentId: message.payload.agentId,
+                  type: "permission_resolved",
+                  requestId: message.payload.requestId
                 }).catch(() => {});
               }
             }
@@ -363,6 +413,7 @@ export class PaseoStreamBridge {
           if (update?.kind === "upsert" && update.agent) {
             this._handleAgentSnapshot(update.agent);
           } else if (update?.kind === "remove" && update.agentId) {
+            this._reconcilePendingPermissions(update.agentId, [], { reason: "provider_agent_removed" });
             this._releaseAgentTimelineSubscription(update.agentId).catch(() => {});
           }
         });
@@ -466,6 +517,14 @@ export class PaseoStreamBridge {
       }, { dedupe: true });
       this.onEvent("coding-event", { chatId, type: "message", event: res.event ?? null });
       return { handled: "message", chatId };
+    }
+
+    if (frame.type === "permission_resolved" && frame.requestId) {
+      const approvalId = `apr_paseo_${frame.requestId}`;
+      if (typeof this.approvalStore?.invalidateByIds === "function") {
+        this.approvalStore.invalidateByIds([approvalId], { reason: "provider_permission_resolved" });
+      }
+      return { handled: "permission_resolved", chatId, approvalId };
     }
 
     if (frame.type === "permission_request" && frame.permission) {
