@@ -21,7 +21,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { clampText, isSelfThread, parsePaseoThreadKey, redactSecrets, SUPERVISOR_PREFIX } from "./contracts.js";
 import { hostApi, withPaseo } from "./sources/paseo.js";
-import { writeTextAtomic } from "../file-utils.js";
+import { readJsonFile, safeFilename, writeJsonAtomic, writeTextAtomic } from "../file-utils.js";
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const MAX_SECRETS_PER_HANDOFF = 10;
@@ -176,25 +176,16 @@ function scrubObjectStrings(value, entries) {
   return value;
 }
 
-export function scrubSecretsFromSession(agentStore, sessionId, secrets = []) {
-  if (!agentStore || typeof agentStore.getSession !== "function" || typeof agentStore.saveSession !== "function" || !sessionId) {
-    return { scrubbed: false, scrubbedMessagesCount: 0 };
-  }
-  const entries = (Array.isArray(secrets) ? secrets : []).filter((s) => s && typeof s.value === "string" && s.value.length > 0);
-  if (entries.length === 0) return { scrubbed: false, scrubbedMessagesCount: 0 };
-  const session = agentStore.getSession(sessionId);
-  if (!session || !Array.isArray(session.messages) || session.messages.length === 0) {
-    return { scrubbed: false, scrubbedMessagesCount: 0 };
-  }
-  let scrubbedMessagesCount = 0;
-  const nextMessages = session.messages.map((msg) => {
+function scrubSessionMessagesArray(messages, entries) {
+  let scrubbedCount = 0;
+  const nextMessages = (Array.isArray(messages) ? messages : []).map((msg) => {
     if (!msg || typeof msg !== "object") return msg;
     const nextContent = typeof msg.content === "string" ? scrubSecretsFromText(msg.content, entries) : msg.content;
     const hasToolCalls = Array.isArray(msg.metadata?.toolCalls) && msg.metadata.toolCalls.length > 0;
     const nextToolCalls = hasToolCalls ? scrubObjectStrings(msg.metadata.toolCalls, entries) : msg.metadata?.toolCalls;
     const toolCallsChanged = hasToolCalls && JSON.stringify(nextToolCalls) !== JSON.stringify(msg.metadata.toolCalls);
     if (nextContent !== msg.content || toolCallsChanged) {
-      scrubbedMessagesCount += 1;
+      scrubbedCount += 1;
       return {
         ...msg,
         content: nextContent,
@@ -203,10 +194,45 @@ export function scrubSecretsFromSession(agentStore, sessionId, secrets = []) {
     }
     return msg;
   });
-  if (scrubbedMessagesCount > 0) {
-    agentStore.saveSession({ ...session, messages: nextMessages });
+  return { nextMessages, scrubbedCount };
+}
+
+export function scrubSecretsFromSession(agentStore, sessionId, secrets = []) {
+  if (!agentStore || typeof agentStore.getSession !== "function" || typeof agentStore.saveSession !== "function" || !sessionId) {
+    return { scrubbed: false, scrubbedMessagesCount: 0, scrubbedArchiveChunksCount: 0 };
   }
-  return { scrubbed: scrubbedMessagesCount > 0, scrubbedMessagesCount };
+  const entries = (Array.isArray(secrets) ? secrets : []).filter((s) => s && typeof s.value === "string" && s.value.length > 0);
+  if (entries.length === 0) return { scrubbed: false, scrubbedMessagesCount: 0, scrubbedArchiveChunksCount: 0 };
+  const session = agentStore.getSession(sessionId);
+  let scrubbedMessagesCount = 0;
+  if (session && Array.isArray(session.messages) && session.messages.length > 0) {
+    const active = scrubSessionMessagesArray(session.messages, entries);
+    if (active.scrubbedCount > 0) {
+      scrubbedMessagesCount += active.scrubbedCount;
+      agentStore.saveSession({ ...session, messages: active.nextMessages });
+    }
+  }
+  let scrubbedArchiveChunksCount = 0;
+  if (typeof agentStore.archivesDir === "string" && agentStore.archivesDir) {
+    const archiveDir = path.join(agentStore.archivesDir, `${safeFilename(sessionId)}.history`);
+    if (fs.existsSync(archiveDir)) {
+      try {
+        for (const entry of fs.readdirSync(archiveDir)) {
+          if (!entry.endsWith(".json")) continue;
+          const filePath = path.join(archiveDir, entry);
+          const chunk = readJsonFile(filePath, null);
+          if (chunk?.sessionId !== sessionId || !Array.isArray(chunk.messages)) continue;
+          const archived = scrubSessionMessagesArray(chunk.messages, entries);
+          if (archived.scrubbedCount > 0) {
+            writeJsonAtomic(filePath, { ...chunk, messages: archived.nextMessages });
+            scrubbedMessagesCount += archived.scrubbedCount;
+            scrubbedArchiveChunksCount += 1;
+          }
+        }
+      } catch { /* best-effort archive chunk scrub */ }
+    }
+  }
+  return { scrubbed: scrubbedMessagesCount > 0, scrubbedMessagesCount, scrubbedArchiveChunksCount };
 }
 
 export function scrubSecretsFromMemory(memory, sessionId, secrets = []) {
@@ -299,6 +325,57 @@ export function scrubSecretsFromOutcomes(outcomes, sessionId, secrets = []) {
     } catch { /* best-effort events log scrub */ }
   }
   return { scrubbed: scrubbedOutcomesCount > 0, scrubbedOutcomesCount };
+}
+
+export function scrubSecretsFromTasks(taskStore, sessionId, secrets = []) {
+  if (!taskStore || !sessionId) return { scrubbed: false, scrubbedTasksCount: 0 };
+  const entries = (Array.isArray(secrets) ? secrets : []).filter((s) => s && typeof s.value === "string" && s.value.length > 0);
+  if (entries.length === 0) return { scrubbed: false, scrubbedTasksCount: 0 };
+  let scrubbedTasksCount = 0;
+  if (taskStore.tasks instanceof Map) {
+    for (const [id, task] of taskStore.tasks.entries()) {
+      if (!task || typeof task !== "object") continue;
+      const taskSessionId = task.sourceMeta?.sessionId ?? null;
+      if (taskSessionId && taskSessionId !== sessionId) continue;
+      const scrubbed = scrubObjectStrings(task, entries);
+      if (JSON.stringify(scrubbed) !== JSON.stringify(task)) {
+        taskStore.tasks.set(id, scrubbed);
+        scrubbedTasksCount += 1;
+      }
+    }
+    if (scrubbedTasksCount > 0 && typeof taskStore.snapshot === "function") {
+      try { taskStore.snapshot(); } catch { /* best-effort snapshot scrub */ }
+    }
+  }
+  if (typeof taskStore.taskDir === "string" && taskStore.taskDir && fs.existsSync(taskStore.taskDir)) {
+    for (const fileName of ["user.jsonl", "agent.jsonl"]) {
+      const logPath = path.join(taskStore.taskDir, fileName);
+      if (!fs.existsSync(logPath)) continue;
+      try {
+        const lines = fs.readFileSync(logPath, "utf8").split("\n");
+        let changed = false;
+        const nextLines = lines.map((line) => {
+          if (!line.trim()) return line;
+          try {
+            const parsed = JSON.parse(line);
+            const evSessionId = parsed?.task?.sourceMeta?.sessionId ?? parsed?.patch?.sourceMeta?.sessionId ?? null;
+            if (evSessionId && evSessionId !== sessionId) return line;
+            const scrubbed = scrubObjectStrings(parsed, entries);
+            const serialized = JSON.stringify(scrubbed);
+            if (serialized !== line) changed = true;
+            return serialized;
+          } catch {
+            return line;
+          }
+        });
+        if (changed) {
+          writeTextAtomic(logPath, nextLines.join("\n"));
+          if (scrubbedTasksCount === 0) scrubbedTasksCount = 1;
+        }
+      } catch { /* best-effort task log scrub */ }
+    }
+  }
+  return { scrubbed: scrubbedTasksCount > 0, scrubbedTasksCount };
 }
 
 export class EphemeralSecretVault {

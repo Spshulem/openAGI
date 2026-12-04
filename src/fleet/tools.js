@@ -23,6 +23,7 @@ import {
   scrubSecretsFromMemory,
   scrubSecretsFromOutcomes,
   scrubSecretsFromSession,
+  scrubSecretsFromTasks,
   scrubSecretsFromText,
   verifyOwnerSecretsProvenance
 } from "./secret-handoff.js";
@@ -1169,14 +1170,16 @@ export function registerFleetTools(registry, supervisor) {
           allowPlaintextFallback: args.allowPlaintextFallback === true,
           confirmed: true
         });
-        let scrubbedSession = { scrubbed: false, scrubbedMessagesCount: 0 };
+        let scrubbedSession = { scrubbed: false, scrubbedMessagesCount: 0, scrubbedArchiveChunksCount: 0 };
         let scrubbedMemory = { scrubbed: false, scrubbedItemsCount: 0 };
         let scrubbedOutcomes = { scrubbed: false, scrubbedOutcomesCount: 0 };
+        let scrubbedTasks = { scrubbed: false, scrubbedTasksCount: 0 };
         let scrubbedIndexCount = 0;
         if (res?.ok && args.scrubHistory !== false) {
           scrubbedSession = scrubSecretsFromSession(runtimeRef?.agentHost?.store, sessionId, secrets);
           scrubbedMemory = scrubSecretsFromMemory(runtimeRef?.memory, sessionId, secrets);
           scrubbedOutcomes = scrubSecretsFromOutcomes(runtimeRef?.outcomes, sessionId, secrets);
+          scrubbedTasks = scrubSecretsFromTasks(runtimeRef?.tasks, sessionId, secrets);
           if (sessionId && typeof runtimeRef?.sessionIndex?.scrubSession === "function") {
             try {
               const idxRes = await runtimeRef.sessionIndex.scrubSession(sessionId, (txt) => scrubSecretsFromText(txt, secrets));
@@ -1192,10 +1195,12 @@ export function registerFleetTools(registry, supervisor) {
         }
         return {
           ...res,
-          scrubbedFromSupervisorHistory: scrubbedSession.scrubbed || scrubbedMemory.scrubbed || scrubbedOutcomes.scrubbed || scrubbedIndexCount > 0,
+          scrubbedFromSupervisorHistory: scrubbedSession.scrubbed || scrubbedMemory.scrubbed || scrubbedOutcomes.scrubbed || scrubbedTasks.scrubbed || scrubbedIndexCount > 0,
           scrubbedMessagesCount: scrubbedSession.scrubbedMessagesCount,
+          scrubbedArchiveChunksCount: scrubbedSession.scrubbedArchiveChunksCount ?? 0,
           scrubbedMemoryItemsCount: scrubbedMemory.scrubbedItemsCount,
           scrubbedOutcomesCount: scrubbedOutcomes.scrubbedOutcomesCount,
+          scrubbedTasksCount: scrubbedTasks.scrubbedTasksCount,
           scrubbedIndexRowsCount: scrubbedIndexCount
         };
       }

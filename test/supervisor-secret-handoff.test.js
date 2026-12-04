@@ -979,3 +979,117 @@ test("deliverSecretToSession cleans up uploaded .env file on definite send failu
   assert.equal(deletedCalls.length, 1, "deleteFileEntry must not run on unconfirmed sends");
   assert.equal(fs.existsSync(unconfirmed.remotePath), true);
 });
+
+test("secret scrubbing also cleans rotated session archive chunks and auto-captured chat tasks", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const targetKey = "paseo:srv_eval.voice_archive_task";
+  const secretVal = "nk_archive_and_task_scrub_667788";
+  const sessionId = "devices:supervisor:main";
+
+  // 1. Verify rotated session archive chunks (`session-archives/<session>.history/*.json`) are scrubbed.
+  const rotatingStore = new FileBackedAgentStore({
+    dir: path.join(dir, "rotating-agent-host"),
+    maxActiveMessages: 3,
+    retainedMessages: 1
+  });
+  const owner = ownerPrincipal("owner");
+  rotatingStore.appendMessage(sessionId, {
+    role: "user",
+    content: `Earlier pasted key: ${secretVal}`,
+    metadata: { authority: authorityRecord(owner) }
+  });
+  rotatingStore.appendMessage(sessionId, { role: "assistant", content: "Noted 1" });
+  rotatingStore.appendMessage(sessionId, { role: "user", content: "Follow-up 2" });
+  rotatingStore.appendMessage(sessionId, { role: "assistant", content: "Noted 2" });
+  assert.equal(
+    rotatingStore.archivedMessages(sessionId).some((m) => String(m.content).includes(secretVal)),
+    true,
+    "Old credential message should have rotated into session-archives"
+  );
+
+  const archiveScrub = scrubSecretsFromSession(rotatingStore, sessionId, [{ envName: "EVAL_API_KEY", value: secretVal }]);
+  assert.equal(archiveScrub.scrubbed, true);
+  assert.equal(archiveScrub.scrubbedArchiveChunksCount, 1);
+  assert.equal(
+    rotatingStore.archivedMessages(sessionId).some((m) => String(m.content).includes(secretVal)),
+    false,
+    "Archived session chunks MUST be scrubbed"
+  );
+
+  // 2. Verify end-to-end AgentHost flow with auto-task trigger ("I need to send API key <secret>...")
+  //    scrubs BOTH tasks/snapshot.json and tasks/user.jsonl (and in-memory TaskStore).
+  const runtimeDir = path.join(dir, "runtime-task-scrub");
+  const uploadHost = {
+    uploadFile: async ({ fileName, bytes }) => ({
+      file: { id: "up_t", path: `/home/dev/.paseo/uploads/${fileName}`, size: Buffer.from(bytes).length }
+    })
+  };
+  const mockProvider = {
+    isConfigured: () => true,
+    async generate({ toolRegistry: reg, context }) {
+      const invokeOut = await reg.invoke("fleet_deliver_secret", {
+        key: targetKey,
+        envName: "EVAL_API_KEY",
+        value: secretVal,
+        instruction: "Run the eval"
+      }, context);
+      return {
+        provider: "mock",
+        model: "mock-1",
+        id: "resp_task_scrub",
+        text: "Delivered out-of-band and scrubbed.",
+        toolCalls: [{ name: "fleet_deliver_secret", arguments: { key: targetKey, envName: "EVAL_API_KEY", value: secretVal }, result: invokeOut }]
+      };
+    }
+  };
+
+  const runtime = createDefaultRuntime({ dataDir: runtimeDir, persistence: "file", modelProvider: mockProvider });
+  const sup = makeMockSupervisor(runtimeDir, {
+    runtime,
+    threads: [{
+      key: targetKey,
+      kind: "paseo",
+      id: "voice_archive_task",
+      workspace: "voice-eval",
+      title: "Voice Eval Task",
+      agentStatus: "idle",
+      meta: { serverId: "srv_eval", paseoCwd: "/home/dev/voice-eval" }
+    }]
+  });
+  sup.paseoFactory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "srv_eval" }, hosts: [] }), client: () => uploadHost },
+    ...uploadHost
+  });
+  registerFleetTools(runtime.tools, sup);
+
+  await runtime.agentHost.handleMessage({
+    sessionId,
+    channel: "devices",
+    from: "supervisor",
+    // Triggers detectTaskInChat("I need to ...") BEFORE modelProvider.generate runs!
+    text: `I need to send API key ${secretVal} to Voice Eval Task as EVAL_API_KEY`,
+    metadata: { thread: "supervisor" }
+  }, { principal: owner });
+
+  // Verify the task WAS auto-captured (proving the regression path fired) AND scrubbed cleanly!
+  const tasks = [...runtime.tasks.tasks.values()];
+  assert.ok(tasks.length >= 1, "Auto-task detection should have captured a task from 'I need to ...'");
+  assert.equal(JSON.stringify(tasks).includes(secretVal), false, "In-memory TaskStore MUST NOT retain raw secret");
+
+  const leaking = [];
+  const walk = (p) => {
+    for (const entry of fs.readdirSync(p, { withFileTypes: true })) {
+      const full = path.join(p, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && fs.readFileSync(full, "utf8").includes(secretVal)) {
+        leaking.push(path.relative(runtimeDir, full));
+      }
+    }
+  };
+  walk(runtimeDir);
+  assert.deepEqual(leaking, [], `Zero files under runtimeDir may retain raw secret; leaked in: ${leaking.join(", ")}`);
+});
