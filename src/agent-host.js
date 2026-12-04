@@ -767,7 +767,10 @@ export class AgentHost {
               return {
                 name: call.name,
                 arguments: turnScrubSecrets ? scrubValueStrings(durableArgs, turnScrubSecrets) : durableArgs,
-                ok: call.result?.ok ?? false,
+                // The handler's own verdict: a tool that returns a failure
+                // value ({ok:false, …}) rather than throwing is wrapped in an
+                // outer ok, and must not read as done.
+                ok: (call.result?.ok ?? false) && call.result?.result?.ok !== false,
                 // Queued for the owner's approval instead of running: the
                 // outer ok only says the request was accepted.
                 ...(heldForApproval(call) ? { approval: true } : {})

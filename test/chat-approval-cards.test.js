@@ -127,6 +127,28 @@ test("an owner turn that hits a gated tool records the card on the reply", async
   assert.equal(quiet.store.getSession("chat-b").messages.at(-1).metadata.pendingApprovals, undefined);
 });
 
+test("a tool whose handler reported failure is stored as not done", async (t) => {
+  const tools = new ToolRegistry();
+  const runtime = {
+    tools, pendingActions: null,
+    memory: { remember: () => ({ id: "m" }) },
+    outcomes: null,
+    processSignal: () => ({ id: "out", scrutiny: { action: "act", score: 0.3, reasons: [], dimensions: { novelty: 0.3, risk: 0.3, repetition: 0.3 } }, customContext: [], propagation: {} })
+  };
+  const host = new AgentHost({ runtime, modelProvider: { isConfigured: () => true, generate: async () => ({
+    text: "Tried.", provider: "stub", model: "stub", toolCalls: [
+      // Returned a failure value instead of throwing: the registry still
+      // wraps it in an outer ok.
+      { name: "fleet_act_active_work", arguments: {}, result: { ok: true, result: { ok: false, status: "outcome_unverified" } } },
+      { name: "fleet_status", arguments: {}, result: { ok: true, result: { ok: true } } },
+      { name: "web_search", arguments: {}, result: { ok: false, error: "offline" } }
+    ] }) } });
+  await host.handleMessage({ text: "archive it", sessionId: "chat-fail" }, { principal: ownerPrincipal("owner") });
+  const reply = host.store.getSession("chat-fail").messages.at(-1);
+  assert.deepEqual(reply.metadata.toolCalls.map((c) => [c.name, c.ok]),
+    [["fleet_act_active_work", false], ["fleet_status", true], ["web_search", false]]);
+});
+
 test("a tool result echoing another card's id cannot forge a card or relabel it", async (t) => {
   const pendingActions = new PendingActionStore({ dir: tempDir(t, "openagi-chat-card-forge-") });
   const tools = new ToolRegistry();

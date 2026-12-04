@@ -367,10 +367,22 @@ test("history names the tools a reply used, never their arguments or results", (
   store.appendMessage("devices:agent:main", { role: "assistant", content: "Asked earlier.", metadata: {
     toolCalls: [{ name: "add_task", arguments: {}, ok: true }],
     pendingApprovals: [{ id: "act_1", toolName: "add_task", summary: "Add a synthetic task" }] } });
+  // The same tool ran and was held in one reply: only the held call asked.
+  store.appendMessage("devices:agent:main", { role: "assistant", content: "Restored one, asked about the other.", metadata: {
+    toolCalls: [{ name: "fleet_archive_session", arguments: {}, ok: true },
+                { name: "fleet_archive_session", arguments: {}, ok: true, approval: true }],
+    pendingApprovals: [{ id: "act_2", toolName: "fleet_archive_session", summary: "Force-archive a synthetic session" }] } });
+  // An older reply with the same mix: as many calls as it lists, latest first.
+  store.appendMessage("devices:agent:main", { role: "assistant", content: "Older mix.", metadata: {
+    toolCalls: [{ name: "fleet_archive_session", arguments: {}, ok: true },
+                { name: "fleet_archive_session", arguments: {}, ok: true }],
+    pendingApprovals: [{ id: "act_3", toolName: "fleet_archive_session", summary: "Force-archive another" }] } });
   const page = sharedThreadHistory(store, "agent", { limit: 10 });
-  const [user, used, none, held, older] = page.messages;
+  const [user, used, none, held, older, mixed, olderMixed] = page.messages;
   assert.deepEqual(held.tools, [{ name: "send_message", ok: false, approval: true }, { name: "fleet_status", ok: true }]);
   assert.deepEqual(older.tools, [{ name: "add_task", ok: false, approval: true }]);
+  assert.deepEqual(mixed.tools, [{ name: "fleet_archive_session", ok: true }, { name: "fleet_archive_session", ok: false, approval: true }]);
+  assert.deepEqual(olderMixed.tools, [{ name: "fleet_archive_session", ok: true }, { name: "fleet_archive_session", ok: false, approval: true }]);
   assert.equal(user.tools, undefined, "only replies carry tools");
   assert.deepEqual(used.tools, [{ name: "fleet_status", ok: true }, { name: "web_search", ok: false }]);
   assert.equal(none.tools, undefined, "no tools, no field");

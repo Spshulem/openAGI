@@ -232,19 +232,29 @@ function projectMessage(m) {
 }
 
 // A reply's tool use, names and outcome only: never arguments or results.
-// `approval`: the call queued an approval for the owner instead of running
-// (records stored before the flag existed: named in the reply's
-// pendingApprovals), so it is never shown as done.
+// `approval`: the call queued an approval for the owner instead of running,
+// so it is never shown as done. Replies stored since the flag existed mark
+// each held call; an older reply (no call carries the flag) is read from its
+// pendingApprovals: as many calls of that tool as it lists, latest first, so
+// a call of the same tool that ran is not relabelled.
 const TOOL_NAME = /^[A-Za-z0-9_.:-]{1,80}$/;
 const MAX_TOOLS = 40;
 function projectTools(calls, pendingApprovals) {
   if (!Array.isArray(calls)) return {};
-  const held = new Set((Array.isArray(pendingApprovals) ? pendingApprovals : []).map(p => p?.toolName).filter(n => typeof n === "string"));
-  const tools = calls.filter(c => typeof c?.name === "string" && TOOL_NAME.test(c.name))
-    .slice(0, MAX_TOOLS).map(c => {
-      const approval = c.approval === true || (c.approval === undefined && c.ok === true && held.has(c.name));
-      return approval ? { name: c.name, ok: false, approval: true } : { name: c.name, ok: c.ok === true };
-    });
+  const named = calls.filter(c => typeof c?.name === "string" && TOOL_NAME.test(c.name)).slice(0, MAX_TOOLS);
+  const flagged = calls.some(c => c && typeof c === "object" && "approval" in c);
+  const held = new Set();
+  if (!flagged && Array.isArray(pendingApprovals)) {
+    const owed = new Map();
+    for (const p of pendingApprovals) if (typeof p?.toolName === "string") owed.set(p.toolName, (owed.get(p.toolName) ?? 0) + 1);
+    for (let i = named.length - 1; i >= 0; i--) {
+      const left = owed.get(named[i].name) ?? 0;
+      if (left > 0 && named[i].ok === true) { held.add(i); owed.set(named[i].name, left - 1); }
+    }
+  }
+  const tools = named.map((c, i) => (c.approval === true || held.has(i))
+    ? { name: c.name, ok: false, approval: true }
+    : { name: c.name, ok: c.ok === true });
   return tools.length ? { tools } : {};
 }
 

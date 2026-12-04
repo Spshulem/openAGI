@@ -48,10 +48,17 @@ extension EnvironmentValues {
     }
 }
 
+// One source for the defaults, used by first launch and by "Use defaults".
+enum AppearanceDefaults {
+    static let interfaceSize = 15.0
+    // Compact chat (15pt); a size the owner chose is kept.
+    static let chatSize = 15.0
+}
+
 struct AppAppearanceModifier: ViewModifier {
     @AppStorage("appearance.theme") private var theme = AppAppearance.system
-    @AppStorage("appearance.interfaceSize") private var interfaceSize = 15.0
-    @AppStorage("appearance.chatSize") private var chatSize = 15.0
+    @AppStorage("appearance.interfaceSize") private var interfaceSize = AppearanceDefaults.interfaceSize
+    @AppStorage("appearance.chatSize") private var chatSize = AppearanceDefaults.chatSize
     @ScaledMetric(relativeTo: .body) private var textScale = 1.0
     @Environment(\.colorScheme) private var systemScheme
 
@@ -69,8 +76,8 @@ struct AppAppearanceModifier: ViewModifier {
 
 struct AppearanceView: View {
     @AppStorage("appearance.theme") private var theme = AppAppearance.system
-    @AppStorage("appearance.interfaceSize") private var interfaceSize = 15.0
-    @AppStorage("appearance.chatSize") private var chatSize = 15.0
+    @AppStorage("appearance.interfaceSize") private var interfaceSize = AppearanceDefaults.interfaceSize
+    @AppStorage("appearance.chatSize") private var chatSize = AppearanceDefaults.chatSize
     @Environment(\.chatFont) private var chatFont
     @Environment(\.appCanvas) private var canvas
 
@@ -101,8 +108,8 @@ struct AppearanceView: View {
             Section {
                 Button("Use defaults") {
                     theme = .system
-                    interfaceSize = 15
-                    chatSize = 16
+                    interfaceSize = AppearanceDefaults.interfaceSize
+                    chatSize = AppearanceDefaults.chatSize
                 }
             }
         }

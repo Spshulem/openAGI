@@ -62,6 +62,12 @@ final class ChatToolsTests: XCTestCase {
         XCTAssertEqual(MarkdownTableLayout.cellMaxWidth(available: 0, columns: 3), 300, "before the width is known")
     }
 
+    func testUseDefaultsRestoresTheCompactChatSize() {
+        // First launch and "Use defaults" share one value.
+        XCTAssertEqual(AppearanceDefaults.chatSize, 15)
+        XCTAssertEqual(AppearanceDefaults.interfaceSize, 15)
+    }
+
     func testHeadingsAndTablesScaleFromTheChatSize() {
         XCTAssertEqual(MarkdownMetrics.headingSize(level: 1, body: 15), 19)
         XCTAssertEqual(MarkdownMetrics.headingSize(level: 2, body: 15), 17)
