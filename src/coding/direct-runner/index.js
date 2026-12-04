@@ -136,6 +136,7 @@ export class DirectRunnerManager {
         filePath: req.filePath ?? null,
         diffPreview: req.diffPreview ?? null,
         options: req.options ?? ["approve", "deny"],
+        ...(Array.isArray(req.questions) && req.questions.length > 0 ? { questions: req.questions } : {}),
         readOnlyExternal: false,
         onResolve: async ({ decision, answer }) => {
           if (isTerminated() || signal?.aborted) {
@@ -270,6 +271,7 @@ export class DirectRunnerManager {
     signal,
     emitDelta,
     onSession = () => {},
+    onPromptSubmitted = () => {},
     turnApprovalIds = null,
     isTerminated = () => false
   }) {
@@ -343,6 +345,9 @@ export class DirectRunnerManager {
         if (observedSessionId) {
           onSession(observedSessionId);
         }
+        if (poll?.promptSubmitted === true) {
+          try { onPromptSubmitted(); } catch { /* ignore listener errors */ }
+        }
 
         for (const pending of poll?.pendingApprovals ?? []) {
           if (!pending?.approvalId || raisedApprovals.has(pending.approvalId)) continue;
@@ -358,6 +363,7 @@ export class DirectRunnerManager {
               filePath: pending.filePath ?? null,
               diffPreview: pending.diffPreview ?? null,
               options: pending.options ?? ["approve", "deny"],
+              ...(Array.isArray(pending.questions) && pending.questions.length > 0 ? { questions: pending.questions } : {}),
               readOnlyExternal: false,
               onResolve: async ({ decision, answer }) => {
                 if (isTerminated() || signal?.aborted) {
@@ -539,7 +545,8 @@ export class DirectRunnerManager {
     text,
     requestId = null,
     signal = null,
-    onDelta = null
+    onDelta = null,
+    onPromptSubmitted = () => {}
   } = {}) {
     if (this.closed) {
       throw new DirectRunnerError("direct_runner_closed", 503, "Direct runner is shutting down.");
@@ -622,6 +629,7 @@ export class DirectRunnerManager {
           signal: turnController.signal,
           emitDelta,
           onSession: handleObservedSession,
+          onPromptSubmitted,
           turnApprovalIds,
           isTerminated
         });
@@ -636,7 +644,8 @@ export class DirectRunnerManager {
         signal: turnController.signal,
         onDelta: emitDelta,
         onApproval,
-        onSession: handleObservedSession
+        onSession: handleObservedSession,
+        onPromptSubmitted
       });
     })();
 
@@ -898,6 +907,9 @@ export function createCodingDirectCapability({
           onSession: (sid) => {
             if (sid) state.nativeSessionId = sid;
           },
+          onPromptSubmitted: () => {
+            state.promptSubmitted = true;
+          },
           onDelta: (d) => {
             if (d?.delta) state.deltas.push(d.delta);
           },
@@ -911,7 +923,8 @@ export function createCodingDirectCapability({
                 command: req.command ?? null,
                 filePath: req.filePath ?? null,
                 diffPreview: req.diffPreview ?? null,
-                options: req.options ?? ["approve", "deny"]
+                options: req.options ?? ["approve", "deny"],
+                ...(Array.isArray(req.questions) && req.questions.length > 0 ? { questions: req.questions } : {})
               },
               resolve
             });

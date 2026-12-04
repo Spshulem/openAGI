@@ -216,7 +216,8 @@ export class CodexDirectDriver {
     signal = null,
     onDelta = () => {},
     onApproval = null,
-    onSession = () => {}
+    onSession = () => {},
+    onPromptSubmitted = () => {}
   }) {
     if (signal?.aborted) {
       return {
@@ -660,6 +661,7 @@ export class CodexDirectDriver {
         };
       }
       turnSubmitted = true;
+      try { onPromptSubmitted(); } catch { /* ignore listener errors */ }
       const turn = await callRpc("turn/start", {
         threadId: activeThreadId,
         cwd,

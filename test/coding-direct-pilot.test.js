@@ -3563,3 +3563,179 @@ test("PR #429 round-23 regression: direct user prompts reconcile cleanly with na
     ["Run Claude audit"]
   );
 });
+
+test("PR #429 round-24 regressions: direct Claude AskUserQuestion returns updatedInput.answers and in-flight direct turns reconcile prompts before settling", async (t) => {
+  const { runImport } = await import("../src/coding/importers/index.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-direct-r24-"));
+  const workDir = path.join(tmp, "repo");
+  fs.mkdirSync(workDir, { recursive: true });
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Direct Claude AskUserQuestion preserves question payload on approval card and returns updatedInput.answers!
+  const sentControlResponses = [];
+  const qAprStore = new CodingApprovalStore({ dir: path.join(tmp, "apr-q24") });
+  const proj = store.upsertProject({ name: "ClaudeAsk24", rootPath: workDir, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: workDir });
+  const qChat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Claude AskUserQuestion",
+    provider: "claude",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", externalRef: "direct:claude:cl_q24", mode: "direct_owned", nativeSessionId: "cl_q24" },
+    provenance: [{ sourceKind: "claude", hostNodeId: "local", externalId: "cl_q24", role: "primary_writer" }]
+  });
+  const qDriver = new ClaudeDirectDriver({
+    transportFactory: async () => {
+      let onMsg = null;
+      return {
+        send: (msg) => {
+          sentControlResponses.push(msg);
+          if (msg.type === "control_response") {
+            queueMicrotask(() => onMsg?.({ type: "result", session_id: "cl_q24", result: "Proceeding with Postgres." }));
+          }
+        },
+        onMessage: (fn) => {
+          onMsg = fn;
+          queueMicrotask(() => {
+            onMsg?.({
+              type: "control_request",
+              request_id: "ctrl_ask_24",
+              request: {
+                subtype: "can_use_tool",
+                tool_name: "AskUserQuestion",
+                input: {
+                  questions: [{
+                    header: "Database",
+                    question: "Which database should we configure?",
+                    options: [{ label: "Postgres" }, { label: "SQLite" }]
+                  }]
+                }
+              }
+            });
+          });
+          return () => { onMsg = null; };
+        },
+        onError: () => () => {},
+        onExit: () => () => {},
+        close: async () => {}
+      };
+    }
+  });
+  const qMgr = new DirectRunnerManager({
+    store,
+    approvalStore: qAprStore,
+    dataDir: path.join(tmp, "data"),
+    getAllowedNodes: () => new Set(["local"]),
+    claudeDriver: qDriver
+  });
+  const qRouter = new CodingWriteRouter({
+    store,
+    leaseManager: new WriterLeaseManager({ dir: path.join(tmp, "leases-q24") }),
+    runners: { direct: qMgr.asWriteRunner() }
+  });
+  const qTurnPromise = qRouter.sendTurn({ chatId: qChat.chatId, requestId: "req_ask_24", text: "Set up DB" });
+  await new Promise((r) => setTimeout(r, 30));
+  const pendingCards = qAprStore.list({ chatId: qChat.chatId, status: "pending" });
+  assert.equal(pendingCards.length, 1);
+  assert.equal(pendingCards[0].kind, "question");
+  assert.equal(pendingCards[0].questions?.[0]?.header, "Database");
+  assert.deepEqual(pendingCards[0].options, ["Postgres", "SQLite"]);
+  await qAprStore.resolve(pendingCards[0].approvalId, { decision: "approve", answer: "Postgres", decidedBy: "owner" });
+  await qTurnPromise;
+  assert.equal(sentControlResponses.length, 1);
+  assert.equal(sentControlResponses[0].response.response.behavior, "allow");
+  assert.deepEqual(sentControlResponses[0].response.response.updatedInput.answers, { Database: "Postgres" });
+
+  // 2. Native import WHILE a direct Codex turn is still running reconciles the in-flight prompt immediately,
+  //    AND leaves 0 unused allowance so a next-day identical native prompt STILL appends!
+  const infTid = "019b0000-0000-7000-8000-000000000926";
+  const infChat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "In-Flight Prompt Reconciliation",
+    provider: "codex",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", externalRef: `direct:codex:${infTid}`, mode: "direct_owned", nativeSessionId: infTid },
+    provenance: [{ sourceKind: "codex", hostNodeId: "local", externalId: infTid, role: "primary_writer" }]
+  });
+  let finishInFlight;
+  const infDriver = new CodexDirectDriver({
+    transportFactory: async () => {
+      let onMsg = null;
+      return {
+        send: (msg) => {
+          if (msg.method === "initialize") {
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2 } }));
+          } else if (msg.method === "thread/resume" || msg.method === "thread/start") {
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { threadId: infTid } }));
+          } else if (msg.method === "turn/start") {
+            queueMicrotask(() => {
+              onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { turnId: "t_inf_24" } });
+              finishInFlight = () => onMsg?.({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: infTid, turnId: "t_inf_24", text: "In-flight done." } });
+            });
+          }
+        },
+        onMessage: (fn) => { onMsg = fn; return () => { onMsg = null; }; },
+        onError: () => () => {},
+        onExit: () => () => {},
+        close: async () => {}
+      };
+    }
+  });
+  const infMgr = new DirectRunnerManager({
+    store,
+    approvalStore: new CodingApprovalStore({ dir: path.join(tmp, "apr-inf-24") }),
+    dataDir: path.join(tmp, "data"),
+    getAllowedNodes: () => new Set(["local"]),
+    codexDriver: infDriver
+  });
+  const infRouter = new CodingWriteRouter({
+    store,
+    leaseManager: new WriterLeaseManager({ dir: path.join(tmp, "leases-inf-24") }),
+    runners: { direct: infMgr.asWriteRunner() }
+  });
+  const infTurnPromise = infRouter.sendTurn({ chatId: infChat.chatId, requestId: "req_inf_24", text: "Run checks" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(typeof finishInFlight === "function", "turn/start must have been submitted");
+
+  // Import native rollout with 30s skew WHILE the direct turn is still running!
+  const infCodexHome = path.join(tmp, "codex-inf-24");
+  const infRolloutDir = path.join(infCodexHome, "sessions", "2026", "12", "04");
+  fs.mkdirSync(infRolloutDir, { recursive: true });
+  const infRolloutPath = path.join(infRolloutDir, `rollout-2026-12-04T02-35-00-${infTid}.jsonl`);
+  const inFlightSkewTs = new Date(Date.now() + 30_000).toISOString();
+  fs.writeFileSync(
+    infRolloutPath,
+    [
+      JSON.stringify({ type: "session_meta", timestamp: inFlightSkewTs, payload: { id: infTid, cwd: workDir } }),
+      JSON.stringify({ type: "response_item", timestamp: inFlightSkewTs, payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Run checks" }] } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const impMid = await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome: infCodexHome }, codexBinaryAvailable: true });
+  assert.equal(impMid.counts.eventsAppended, 0, "in-flight native import must reconcile submitted prompt immediately");
+
+  // Now complete the direct turn, then import a brand-new next-day identical native prompt!
+  finishInFlight();
+  await infTurnPromise;
+  const nextDayTs24 = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+  fs.appendFileSync(
+    infRolloutPath,
+    `${JSON.stringify({ type: "response_item", timestamp: nextDayTs24, payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Run checks" }] } })}\n`,
+    "utf8"
+  );
+  const impNextDay = await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome: infCodexHome }, codexBinaryAvailable: true });
+  assert.equal(impNextDay.counts.eventsAppended, 1, "next-day identical native prompt must NOT be suppressed after in-flight prompt already consumed allowance");
+  assert.deepEqual(
+    store.readAllEvents(infChat.chatId).filter((e) => e.role === "user").map((e) => e.text),
+    ["Run checks", "Run checks"]
+  );
+});

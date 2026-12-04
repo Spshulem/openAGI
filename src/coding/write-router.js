@@ -310,6 +310,20 @@ export class CodingWriteRouter {
         }
       };
 
+      let userReconciliationRecorded = false;
+      const markUserPromptSubmitted = () => {
+        if (userReconciliationRecorded) return;
+        userReconciliationRecorded = true;
+        if (runnerKey === "direct" && userProviderNorm) {
+          this.store.recordDirectReconciliation?.(chatId, {
+            provider: userProviderNorm,
+            role: "user",
+            text,
+            sourceEventKey: userEventKey
+          });
+        }
+      };
+
       let result;
       try {
         result = await runner.sendTurn({
@@ -321,6 +335,7 @@ export class CodingWriteRouter {
           activeTurnBehavior,
           fencingToken: lease.fencingToken,
           signal: turnController.signal,
+          onPromptSubmitted: markUserPromptSubmitted,
           onDelta: (delta) => {
             if (leaseLostError) throw leaseLostError;
             this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
@@ -328,24 +343,14 @@ export class CodingWriteRouter {
           }
         });
       } catch (err) {
-        if (runnerKey === "direct" && userProviderNorm && err?.promptSubmitted === true) {
-          this.store.recordDirectReconciliation?.(chatId, {
-            provider: userProviderNorm,
-            role: "user",
-            text,
-            sourceEventKey: userEventKey
-          });
+        if (err?.promptSubmitted === true) {
+          markUserPromptSubmitted();
         }
         throw err;
       }
 
-      if (runnerKey === "direct" && userProviderNorm && result?.promptSubmitted === true) {
-        this.store.recordDirectReconciliation?.(chatId, {
-          provider: userProviderNorm,
-          role: "user",
-          text,
-          sourceEventKey: userEventKey
-        });
+      if (result?.promptSubmitted === true) {
+        markUserPromptSubmitted();
       }
 
       if (leaseLostError) throw leaseLostError;

@@ -10,6 +10,7 @@
 
 import { spawn } from "node:child_process";
 import readline from "node:readline";
+import { buildPaseoPermissionResponse } from "../paseo-stream.js";
 import { redactCodingText, stripSecretFields } from "../redact.js";
 import { StreamingSecretRedactor, buildSafeChildEnv } from "./codex-direct.js";
 
@@ -206,7 +207,8 @@ export class ClaudeDirectDriver {
     signal = null,
     onDelta = () => {},
     onApproval = null,
-    onSession = () => {}
+    onSession = () => {},
+    onPromptSubmitted = () => {}
   }) {
     if (signal?.aborted) {
       return {
@@ -242,6 +244,11 @@ export class ClaudeDirectDriver {
     let finished = false;
     let interrupted = Boolean(signal?.aborted);
     let promptConfirmed = false;
+    const markPromptConfirmed = () => {
+      if (promptConfirmed) return;
+      promptConfirmed = true;
+      try { onPromptSubmitted(); } catch { /* ignore listener errors */ }
+    };
     let resolveTurn;
     let rejectTurn;
     const turnDone = new Promise((resolve, reject) => {
@@ -280,16 +287,16 @@ export class ClaudeDirectDriver {
       if (!msg || typeof msg !== "object" || finished) return;
       if (msg.session_id) {
         activeSessionId = msg.session_id;
-        promptConfirmed = true;
+        markPromptConfirmed();
         reportSessionId(activeSessionId);
       }
       if (msg.sessionId) {
         activeSessionId = msg.sessionId;
-        promptConfirmed = true;
+        markPromptConfirmed();
         reportSessionId(activeSessionId);
       }
       if (msg.type === "assistant" || msg.type === "stream_event" || msg.type === "control_request" || msg.type === "can_use_tool" || msg.type === "result") {
-        promptConfirmed = true;
+        markPromptConfirmed();
       }
 
       // Official Claude Agent SDK bidirectional control protocol:
@@ -298,33 +305,80 @@ export class ClaudeDirectDriver {
         const reqId = msg.request_id ?? msg.id ?? null;
         const toolName = String(msg.request.tool_name ?? "tool");
         const toolInput = msg.request.input && typeof msg.request.input === "object" ? msg.request.input : {};
-        let approved = false;
+        const rawQuestions = Array.isArray(toolInput.questions) ? toolInput.questions : [];
+        const isQuestion = toolName === "AskUserQuestion" || rawQuestions.length > 0;
+        const questions = rawQuestions
+          .filter((q) => q && typeof q === "object")
+          .slice(0, 8)
+          .map((q, idx) => ({
+            header: redactCodingText(String(q.header || `Question ${idx + 1}`)).text.slice(0, 80),
+            question: redactCodingText(String(q.question || q.prompt || q.text || "")).text.slice(0, 400),
+            options: Array.isArray(q.options)
+              ? q.options.slice(0, 8).map((opt) => (
+                  typeof opt === "string"
+                    ? { label: redactCodingText(opt).text.slice(0, 120) }
+                    : {
+                        label: redactCodingText(String(opt?.label ?? opt?.value ?? "")).text.slice(0, 120),
+                        ...(opt?.description ? { description: redactCodingText(String(opt.description)).text.slice(0, 240) } : {})
+                      }
+                )).filter((o) => o.label)
+              : [],
+            multiSelect: Boolean(q.multiSelect)
+          }));
+        const cardTitle = isQuestion
+          ? (questions[0]?.question || questions[0]?.header || "Claude question")
+          : `Claude tool: ${toolName}`;
+        const cardOptions = isQuestion && questions.length === 1 && questions[0].options.length > 0
+          ? questions[0].options.map((o) => o.label)
+          : ["approve", "deny"];
+
+        let approvalRes = null;
         try {
           if (typeof onApproval === "function") {
-            const res = await onApproval({
-              kind: "tool",
-              title: `Claude tool: ${toolName}`,
+            approvalRes = await onApproval({
+              kind: isQuestion ? "question" : "tool",
+              title: cardTitle,
               command: typeof toolInput.command === "string" ? toolInput.command : null,
               filePath: typeof toolInput.file_path === "string"
                 ? toolInput.file_path
                 : (typeof toolInput.path === "string" ? toolInput.path : null),
               diffPreview: null,
-              options: ["approve", "deny"]
+              options: cardOptions,
+              ...(questions.length > 0 ? { questions } : {})
             });
-            const dec = res?.decision ?? "deny";
-            approved = dec === "approve" || dec === "allow" || dec === "accept";
           }
         } catch {
-          approved = false;
+          approvalRes = null;
+        }
+        let controlPayload;
+        if (isQuestion) {
+          try {
+            const built = buildPaseoPermissionResponse(
+              { kind: "question", input: toolInput },
+              { decision: approvalRes?.decision ?? "deny", answer: approvalRes?.answer }
+            );
+            controlPayload = built.behavior === "allow"
+              ? {
+                  behavior: "allow",
+                  updatedInput: { ...toolInput, answers: built.updatedInput?.answers ?? {} }
+                }
+              : { behavior: "deny", message: "Denied by user in OpenAGI" };
+          } catch {
+            controlPayload = { behavior: "deny", message: "Incomplete answer from OpenAGI" };
+          }
+        } else {
+          const dec = approvalRes?.decision ?? "deny";
+          const approved = dec === "approve" || dec === "allow" || dec === "accept";
+          controlPayload = approved
+            ? { behavior: "allow", updatedInput: toolInput }
+            : { behavior: "deny", message: "Denied by user in OpenAGI" };
         }
         transport.send?.({
           type: "control_response",
           response: {
             subtype: "success",
             request_id: reqId,
-            response: approved
-              ? { behavior: "allow", updatedInput: toolInput }
-              : { behavior: "deny", message: "Denied by user in OpenAGI" }
+            response: controlPayload
           }
         });
         return;
