@@ -24,7 +24,20 @@ const HUMAN_AUTH_WALL_RE = new RegExp([
 ].join("|"), "i");
 
 const ACCESS_CLAIM_RE = /\b(?:i\s+(?:do not|don['’]?t|cannot|can['’]?t)\s+have\s+(?:write\s+)?(?:access|permissions?|credentials?)|lack(?:ing)?\s+(?:access|permissions?|credentials?)|blocked\s+(?:by|on)\s+(?:missing\s+)?(?:access|permissions?|credentials?|auth(?:entication)?))\b/i;
-const EXTERNAL_HUMAN_GATE_NOUN_RE = /\b(?:prod(?:uction)?|secret|api[- ]?key|token|account|portal|dashboard|billing|stripe|tailscale|cloudflare|app store|testflight|1password|keychain|sudo|admin|oauth)\b/i;
+const EXTERNAL_HUMAN_GATE_NOUN_RE = /\b(?:prod(?:uction)?|secret|api[- ]?key|token|account|portal|dashboard|billing|stripe|tailscale|cloudflare|app store|testflight|1password|keychain|sudo|admin|oauth|pulumi|terraform|eks|ec2|iam|aws|gcp|infra(?:structure)?|operator|ci[- ]?role|cluster|node[- ]?group|deploy(?:ment)?|release|apply)\b/i;
+
+const OPERATOR_INFRA_WALL_RE = new RegExp([
+  String.raw`\b(?:an?\s+)?(?:authorized\s+)?(?:infrastructure\s+|infra\s+|ops\s+|cloud\s+|aws\s+|human\s+)?(?:ci\s*\/\s*operator|operator(?:\s+or\s+ci\s+role)?|ci\s+role|admin(?:istrator)?)\s+(?:must|needs?\s+to|has\s+to|is\s+required\s+to)\s+(?:apply|run|approve|grant|unlock|deploy|reconcile|create|update|merge|fix)\b`,
+  String.raw`\b(?:blocker\s+is\s+(?:authorization|permissions?|iam|access|credentials?)|no\s+authorized\s+(?:apply|deploy(?:ment)?|infra(?:structure)?|access)\s+route(?:\s+is\s+available)?)\b`,
+  String.raw`\b[a-z0-9_.-]+\s+lacks\s+[` + "`'\"?" + String.raw`]?(?:[a-z0-9-]+:[A-Z][A-Za-z0-9]+|(?:iam|eks|ec2|s3|rds|kms|pulumi|terraform|admin|apply|deploy|write)\b[^.!?\n]{0,40}\bpermissions?)\b`
+].join("|"), "i");
+
+const DEPENDENCY_BLOCKER_RE = new RegExp([
+  String.raw`\b(?:(?:origin\/)?main|master|default\s+branch)\s+(?:is|remains?)\s+(?:red|broken|failing)\b`,
+  String.raw`\b(?:production\s+gate|deploy(?:ment)?|release|pipeline|pr|branch|workstream|task)\s+(?:is\s+)?blocked\s+(?:on|by)\s+(?:shared\s+)?(?:pulumi|terraform|infra(?:structure)?|staging|ci|another\s+(?:agent|pr|branch|session|workstream)|upstream|pr\s*#\d+|buildbot\d?)\b`,
+  String.raw`\b(?:couldn['’]?t|could\s+not|cannot|can['’]?t|unable\s+to)\s+(?:complete|finish|deploy|ship|merge|proceed|continue)\b[^.!?\n]{0,90}\bblocked\s+(?:on|by)\b`,
+  String.raw`\bblocked\s+(?:on|by)\s+(?:another\s+(?:agent|session|pr|branch|workstream)|(?:shared\s+)?(?:pulumi|terraform|infra(?:structure)?)|upstream\s+(?:pr|fix|branch|ci)|red\s+main|main\s+being\s+red)\b`
+].join("|"), "i");
 
 const LOCAL_PERMISSION_SNAG_RE = /\b(?:i\s+(?:do not|don['’]?t)\s+have\s+(?:write\s+)?(?:access|permission)|permission denied|operation not permitted|\beacces\b|\beperm\b|read[- ]only file system|blocked by (?:a |the )?(?:sandbox|hook|guard)|outside (?:your |the )?(?:workspace|allowed|sandbox))\b/i;
 
@@ -53,15 +66,27 @@ function stripMarkdown(raw) {
     .trim();
 }
 
-function closingStatements(raw) {
+function splitStatements(raw) {
   const cleaned = String(raw ?? "")
     .replace(/```[\s\S]*?```/g, "\n")
     .replace(/[\u2018\u2019]/g, "'");
   return cleaned
     .split(/(?<=[^\d\s][.?!])\s+|\n+/)
     .map((line) => line.replace(/^[-*>#\d.)\s]+|\*\*|__|`/g, "").trim())
-    .filter((line) => line && !/^\|/.test(line))
-    .slice(-5);
+    .filter((line) => line && !/^\|/.test(line));
+}
+
+function closingStatements(raw) {
+  return splitStatements(raw).slice(-5);
+}
+
+// Lead + closing statements (deduped) so a bulleted report never drops its
+// opening "I couldn't complete... blocked on..." summary line.
+function reportStatements(raw) {
+  const all = splitStatements(raw);
+  if (all.length <= 12) return all;
+  const picked = [...all.slice(0, 2), ...all.slice(-10)];
+  return [...new Set(picked)];
 }
 
 function agentSpokeLastForWatchdog(thread) {
@@ -207,7 +232,7 @@ export function diagnoseAgentBlocker(thread, { pr = null, now = Date.now(), limi
   // If an open PR already has tracked readiness blockers, let pr-not-ready drive it.
   if (pr?.state === "OPEN") return null;
 
-  const tailSource = thread.lastAgentTail || thread.lastAgentText || thread.lastAgentFull || "";
+  const tailSource = thread.lastAgentFull || thread.lastAgentTail || thread.lastAgentText || "";
   if (!tailSource.trim()) return null;
 
   const closing = closingStatements(tailSource);
@@ -215,14 +240,22 @@ export function diagnoseAgentBlocker(thread, { pr = null, now = Date.now(), limi
   // Explicit questions are handled by detectAsk in classify.js.
   if (closing.some((line) => /\?\s*$/.test(line))) return null;
 
+  const statements = reportStatements(tailSource);
   const closingJoined = closing.join(" ");
-  if (CLEAN_COMPLETION_RE.test(closingJoined) && !HUMAN_AUTH_WALL_RE.test(closingJoined) && !ENV_OR_TOOL_SNAG_RE.test(closingJoined)) {
+  const reportJoined = statements.join(" ");
+  if (
+    CLEAN_COMPLETION_RE.test(closingJoined)
+    && !HUMAN_AUTH_WALL_RE.test(closingJoined)
+    && !OPERATOR_INFRA_WALL_RE.test(closingJoined)
+    && !DEPENDENCY_BLOCKER_RE.test(closingJoined)
+    && !ENV_OR_TOOL_SNAG_RE.test(closingJoined)
+  ) {
     return null;
   }
 
   // 2. Genuine human-only credential / login / 2FA / external access gate.
-  const authLine = closing.find((line) => HUMAN_AUTH_WALL_RE.test(line))
-    ?? closing.find((line) => ACCESS_CLAIM_RE.test(line) && EXTERNAL_HUMAN_GATE_NOUN_RE.test(line));
+  const authLine = statements.find((line) => HUMAN_AUTH_WALL_RE.test(line))
+    ?? statements.find((line) => ACCESS_CLAIM_RE.test(line) && EXTERNAL_HUMAN_GATE_NOUN_RE.test(line));
   if (authLine) {
     return {
       kind: "owner-wall",
@@ -231,7 +264,51 @@ export function diagnoseAgentBlocker(thread, { pr = null, now = Date.now(), limi
       topic: "credentials",
       snagLabel: "login or access wall",
       summary: clampText(redactSecrets(stripMarkdown(authLine)), 220),
-      options: ["retry", "later"]
+      options: ["retry", "later"],
+      ownerBlocker: true
+    };
+  }
+
+  // 2b. Confirmed operator / IAM / shared-infrastructure authorization wall
+  // (e.g. BuildBot3 lacks ec2:CreateLaunchTemplate; operator/CI role must apply).
+  const operatorLines = statements.filter((line) => OPERATOR_INFRA_WALL_RE.test(line));
+  if (operatorLines.length) {
+    const actionableOp = operatorLines.find((line) => !/:$/.test(line.trim())) ?? operatorLines[0];
+    const specificPerm = operatorLines.find((line) => line !== actionableOp && !/:$/.test(line.trim()) && /\blacks\b/i.test(line));
+    const leadBlocked = statements.find((line) => DEPENDENCY_BLOCKER_RE.test(line) && line !== actionableOp && line !== specificPerm);
+    const summaryParts = [leadBlocked, specificPerm, actionableOp].filter(Boolean).map(stripMarkdown);
+    const combinedSummary = [...new Set(summaryParts)].slice(0, 2).join(" ");
+    return {
+      kind: "owner-wall",
+      subkind: "operator-or-infra-wall",
+      resolution: "ask-owner",
+      topic: "operator",
+      snagLabel: "operator or infra authorization wall",
+      summary: clampText(redactSecrets(combinedSummary), 260),
+      options: ["retry", "later"],
+      ownerBlocker: true
+    };
+  }
+
+  // 2c. External or cross-session dependency blocker (main is red, shared Pulumi,
+  // another PR/agent) where Supervisor should first try precedents or an owning
+  // sibling Paseo agent before escalating to the owner.
+  const depLine = statements.find((line) => DEPENDENCY_BLOCKER_RE.test(line));
+  if (depLine) {
+    return {
+      kind: "dependency-blocker",
+      subkind: /\bmain\b.*\b(?:red|broken|failing)\b|\bred\s+main\b/i.test(depLine)
+        ? "main-red"
+        : /\b(?:pulumi|terraform|infra(?:structure)?|staging)\b/i.test(depLine)
+          ? "shared-infra"
+          : "cross-agent-dependency",
+      resolution: "coordinate-or-ask",
+      playbook: "unblock-dependency",
+      snagLabel: /\bmain\b.*\b(?:red|broken|failing)\b|\bred\s+main\b/i.test(depLine)
+        ? "red main branch"
+        : "external or shared-infra blocker",
+      summary: clampText(redactSecrets(stripMarkdown(depLine)), 240),
+      ownerBlocker: true
     };
   }
 

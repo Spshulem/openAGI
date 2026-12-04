@@ -188,7 +188,7 @@ function sourceRequest(messages) {
 
 // The agent's own words for why it stopped, e.g. "Single owner action: run
 // sudo xcodebuild -license accept". Read from its latest message only.
-const BLOCKER_SENTENCE_RE = /\b(?:blocked|cannot|can't|can not|unable to|requires? (?:sudo|admin|your|owner|spencer|credentials?|approval)|needs? (?:your|owner|spencer|sudo|admin|credentials?|approval)|owner action|only you|waiting (?:on|for) (?:you|your|spencer|owner))\b/i;
+const BLOCKER_SENTENCE_RE = /\b(?:blocked|cannot|can't|can not|unable to|lacks\s+[`'"']?[a-z0-9-]+:[A-Z]|blocker\s+is\s+authorization|no\s+authorized\s+(?:apply|deploy|access)|operator(?:\s+or\s+ci\s+role)?\s+must|shared\s+pulumi|main\s+is\s+(?:red|broken|failing)|requires? (?:sudo|admin|your|owner|spencer|credentials?|approval)|needs? (?:your|owner|spencer|sudo|admin|credentials?|approval)|owner action|only you|waiting (?:on|for) (?:you|your|spencer|owner))\b/i;
 // Card state lines that only restate "waiting for you" carry no reason.
 const GENERIC_STATE_RE = /^(?:Paused at a decision checkpoint|Blocked at an external\/environment gate)/i;
 
@@ -484,7 +484,11 @@ export function classifyAsk(question) {
   // continuation cap): an update, not a decision, so it is not pushed or
   // counted as one (Needs You agrees: cards.needsOwnerDecision). A held
   // failover, or a verified owner blocker, still is.
-  const ownerBlocker = question?.meta?.ownerBlocker === true || question?.ownerBlocker === true;
+  const ownerBlocker = question?.meta?.ownerBlocker === true
+    || question?.meta?.ownerBlocker === "true"
+    || question?.meta?.wall === true
+    || question?.meta?.wall === "true"
+    || question?.ownerBlocker === true;
   if (kind === "stuck" && isSupervisorFollowThrough(question) && !ownerBlocker) return "fyi";
   return "decision";
 }

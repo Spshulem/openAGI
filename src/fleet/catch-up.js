@@ -42,6 +42,7 @@ const OWN_ACTIONS = [
   [/^precedent:/, "Handled using your earlier decision"],
   [/^resume$/, "Resumed a stalled session"],
   [/^unblock-snag$/, "Unblocked a stuck session"],
+  [/^unblock-dependency$/, "Coordinated an external blocker unblock"],
   [/^context-request$/, "Asked an agent for missing context"],
   [/^merge-ready$/, "Flagged a pull request ready to merge"],
   [/^auto-merge$|^merge$/, "Merged a pull request"],
