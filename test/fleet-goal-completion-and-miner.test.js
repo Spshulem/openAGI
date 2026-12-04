@@ -1354,3 +1354,113 @@ test("PR #459 Round 8 regressions: report-only blocks mined QA-fix habit, Active
   wrapMiner.mine({ homeDir: wrapHome, minSessions: 2 });
   assert.equal(wrapMiner.listHabits().length, 0, "ownerDelivery wrapper boilerplate must not promote mined habits");
 });
+
+test("PR #459 Round 9 regressions: goal edit clears obsolete milestones, neutral follow-up preserves global-rollout gate via qaVerified, and explicit owner resume renews continuation budget", async () => {
+  // 1. Replacing linked ActiveWork goal clears obsolete open milestones from old goal!
+  const trainOld = {
+    key: "paseo:srv_local.replace_goal_ms",
+    title: "Benchmarks",
+    agentStatus: "idle",
+    lastUserText: "Train all benchmarks",
+    lastAgentFull: "- **E0:** has not started."
+  };
+  const cOldMs = deriveGoalContract(trainOld, {
+    activeGoal: { goal: "Train all benchmarks", goalUpdatedAt: "2026-12-05T00:00:00.000Z" }
+  });
+  assert.equal(cOldMs.milestones.length, 1);
+  const newGoalThread = {
+    ...trainOld,
+    lastAgentFull: "Started reviewing parser files."
+  };
+  const cReplaced = deriveGoalContract(newGoalThread, {
+    existingContract: cOldMs,
+    activeGoal: { goal: "Investigate the parser and deliver an audit report", goalUpdatedAt: "2026-12-05T01:00:00.000Z" }
+  });
+  assert.equal(cReplaced.workflowKind, "research_report");
+  assert.equal(cReplaced.milestones.length, 0, "obsolete milestones from previous goal must be discarded on goalChanged");
+  assert.equal(evaluateGoalCompletion(cReplaced, newGoalThread).verdict, "waiting");
+
+  // 2. Neutral follow-up ("Artifacts and logs have been uploaded.") preserves global_flag_rollout gate via persisted qaConfirmed!
+  const flagBase = {
+    key: "paseo:srv_local.preserve_rollout_gate",
+    title: "Ship feature flag and QA",
+    agentStatus: "idle",
+    lastUserText: "Merge and ship to staging, QA it, then ask me before enabling the feature flag globally.",
+    lastAgentAt: "2026-12-05T00:00:00.000Z",
+    lastAgentFull: "Deployed to staging. QA passed cleanly."
+  };
+  const cFlag1 = deriveGoalContract(flagBase);
+  assert.equal(cFlag1.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(cFlag1, flagBase).ownerGate, "global_flag_rollout");
+  const neutralFollowup = {
+    ...flagBase,
+    lastAgentAt: "2026-12-05T00:05:00.000Z",
+    lastAgentFull: "Artifacts and logs have been uploaded."
+  };
+  const cFlag2 = deriveGoalContract(neutralFollowup, { existingContract: cFlag1 });
+  assert.equal(cFlag2.qaConfirmed, true);
+  const vFlag2 = evaluateGoalCompletion(cFlag2, neutralFollowup);
+  assert.equal(vFlag2.verdict, "awaiting_owner_gate");
+  assert.equal(vFlag2.ownerGate, "global_flag_rollout");
+
+  // 3. Answering "Unblocked — resume" on a capped goal-contract card resets continuationCount to 0!
+  const now = Date.parse("2026-12-05T02:00:00.000Z");
+  const renewDir = tmpDir("round9-renew-");
+  const renewThread = {
+    key: "paseo:srv_local.renew_cap",
+    kind: "paseo",
+    id: "renew_cap",
+    title: "Training benchmark suite",
+    repo: "acme/app",
+    agentStatus: "idle",
+    prRefs: [],
+    lastUserAt: new Date(now - 90 * 60_000).toISOString(),
+    lastUserText: "Complete all training benchmarks E0-E3",
+    lastAgentAt: new Date(now - 20 * 60_000).toISOString(),
+    lastActivityAt: new Date(now - 20 * 60_000).toISOString(),
+    lastAgentText: "- **E3:** has not started.",
+    lastAgentFull: "- **E3:** has not started.",
+    meta: { serverId: "srv_local", historyKnown: true }
+  };
+  const renewSup = new FleetSupervisor({
+    dataDir: renewDir,
+    config: {
+      enabled: true,
+      mode: "auto",
+      paseo: { enabled: true, only: true },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => now,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [renewThread],
+      executor: {
+        deliver: async (req) => ({ status: "sent", route: req.route }),
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  renewSup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(now).toISOString() });
+  renewSup.knownThreads.set(renewThread.key, renewThread);
+  renewSup.goalContracts.syncThread(renewThread);
+  renewSup.goalContracts.recordContinuation(renewThread.key, { nextStage: "train_and_eval" });
+  renewSup.goalContracts.recordContinuation(renewThread.key, { nextStage: "train_and_eval" });
+  assert.equal(renewSup.goalContracts.get(renewThread.key).continuationCount, 2);
+
+  await renewSup.tick({ reason: "test" });
+  const capCard = renewSup.store.openQuestions().find((q) => q.threadKey === renewThread.key && q.meta?.goalContractId === renewThread.key);
+  assert.ok(capCard, "capped goal contract raises unblock card");
+  await renewSup.answerQuestion(capCard.id, "Unblocked — resume");
+  assert.equal(renewSup.goalContracts.get(renewThread.key).continuationCount, 0, "owner resume must renew continuationCount to 0");
+  renewSup.stop();
+});

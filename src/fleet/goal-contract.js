@@ -287,22 +287,22 @@ export function deriveGoalContract(
   const deployedNow = DEPLOYED_EVIDENCE_RE.test(latestReport) && !DEPLOY_NOT_STARTED_RE.test(latestReport);
   const deployedConfirmed = DEPLOY_NOT_STARTED_RE.test(latestReport)
     ? false
-    : Boolean(deployedNow || (existingContract?.deployedConfirmed && pr?.state !== "OPEN"));
+    : Boolean(deployedNow || (!goalChanged && existingContract?.deployedConfirmed && pr?.state !== "OPEN"));
   const qaNotStartedNow = QA_NOT_STARTED_RE.test(latestReport);
   const qaUnresolvedNow = hasUnresolvedQaBugsIn(latestReport);
   const qaPassedNow = hasAffirmativeSentenceMatch(latestReport, QA_PASSED_RE) && !qaNotStartedNow && !qaUnresolvedNow;
   const currentDeployMarker = deployedNow
     ? shortHash(JSON.stringify({ prHead: pr?.headOid ?? null, at: thread?.lastAgentAt ?? null, report: latestReport.slice(0, 300) }))
-    : (existingContract?.lastDeployMarker ?? null);
+    : (goalChanged ? null : (existingContract?.lastDeployMarker ?? null));
   const prHeadChangedSinceQa = Boolean(
-    pr?.headOid && existingContract?.qaVerifiedPrHead && pr.headOid !== existingContract.qaVerifiedPrHead
+    !goalChanged && pr?.headOid && existingContract?.qaVerifiedPrHead && pr.headOid !== existingContract.qaVerifiedPrHead
   );
   const redeployedWithoutQa = Boolean(
-    deployedNow && !qaPassedNow && currentDeployMarker !== existingContract?.qaVerifiedDeployMarker
+    deployedNow && !qaPassedNow && currentDeployMarker !== (goalChanged ? null : existingContract?.qaVerifiedDeployMarker)
   );
   const qaConfirmed = (qaNotStartedNow || qaUnresolvedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN" || prHeadChangedSinceQa || redeployedWithoutQa)
     ? false
-    : Boolean((qaPassedNow && deployedConfirmed) || (existingContract?.qaConfirmed && deployedConfirmed));
+    : Boolean((qaPassedNow && deployedConfirmed) || (!goalChanged && existingContract?.qaConfirmed && deployedConfirmed));
   const qaVerifiedDeployMarker = qaConfirmed
     ? (qaPassedNow ? currentDeployMarker : (existingContract?.qaVerifiedDeployMarker ?? currentDeployMarker))
     : null;
@@ -310,8 +310,11 @@ export function deriveGoalContract(
     ? (qaPassedNow ? (pr?.headOid ?? existingContract?.qaVerifiedPrHead ?? null) : (existingContract?.qaVerifiedPrHead ?? null))
     : null;
 
-  // Merge extracted milestones onto existing milestones (preserving previously tracked milestones).
-  const milestoneMap = new Map((existingContract?.milestones ?? []).map((m) => [m.label.toLowerCase(), { ...m }]));
+  // Merge extracted milestones onto existing milestones (discarding obsolete
+  // milestones from a previous goal when the authoritative goal changes).
+  const milestoneMap = new Map(
+    goalChanged ? [] : (existingContract?.milestones ?? []).map((m) => [m.label.toLowerCase(), { ...m }])
+  );
   for (const ms of extractedMilestones) {
     milestoneMap.set(ms.label.toLowerCase(), ms);
   }
@@ -379,8 +382,8 @@ export function deriveGoalContract(
     qaVerifiedDeployMarker,
     qaVerifiedPrHead,
     autoContinue,
-    continuationCount: Number(existingContract?.continuationCount ?? 0),
-    lastContinuationAt: existingContract?.lastContinuationAt ?? null,
+    continuationCount: goalChanged ? 0 : Number(existingContract?.continuationCount ?? 0),
+    lastContinuationAt: goalChanged ? null : (existingContract?.lastContinuationAt ?? null),
     lastProgressDigest: existingContract?.lastProgressDigest ?? null,
     status: existingContract?.status ?? "active",
     updatedAt: new Date(now).toISOString(),
@@ -607,8 +610,8 @@ export function evaluateGoalCompletion(
       });
     }
 
-    // 3c. QA passed cleanly AGAINST A DEPLOYED BUILD with no unresolved failures!
-    if (qaPassedNow && deployed && !hasUnresolvedQaBugs) {
+    // 3c. QA passed cleanly AGAINST A DEPLOYED BUILD (current or build-bound persisted verification) with no unresolved failures!
+    if (qaVerified && deployed && !hasUnresolvedQaBugs) {
       if (contract.featureFlagRollout) {
         return {
           verdict: "awaiting_owner_gate",
@@ -851,6 +854,18 @@ export class GoalContractStore {
     rec.continuationCount = Math.max(0, Number(rec.continuationCount ?? 0) - 1);
     if (prevStage) rec.currentStage = prevStage;
     if (prevContinuationAt !== undefined) rec.lastContinuationAt = prevContinuationAt;
+    rec.updatedAt = new Date(at).toISOString();
+    this._save();
+    return rec;
+  }
+
+  resetContinuations(threadKey, { at = this.now() } = {}) {
+    const rec = this.get(threadKey);
+    if (!rec) return null;
+    rec.continuationCount = 0;
+    rec.lastContinuationAt = null;
+    rec.ownerBlockedOn = null;
+    rec.status = "active";
     rec.updatedAt = new Date(at).toISOString();
     this._save();
     return rec;

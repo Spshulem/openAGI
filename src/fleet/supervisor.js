@@ -7373,8 +7373,18 @@ export class FleetSupervisor {
         // A goal continuation or precedent that hit its repeat cap may go
         // out again, in a new round that asks anew at its next cap.
         this.store.resetContinuationBudgets(key);
+        this.goalContracts?.resetContinuations?.(key, { at: this.now() });
         // A held failover may create one continuation now.
         if (String(question.dedupeKey ?? "").startsWith("failover-blocked:")) this.store.setFailoverIntent(key, { status: "owner-approved" });
+      }
+      if (
+        (Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:"))
+        && /\b(?:resume|unblocked|keep\s+going|continue|retry|enable|deploy|submit|yes|go|approve)\b/i.test(String(answer ?? ""))
+        && !/\b(?:pause|stop|skip|later|no|dismiss|hold|keep\s+staged)\b/i.test(String(answer ?? ""))
+      ) {
+        this.store.resetAttempts(key);
+        this.store.resetContinuationBudgets(key);
+        this.goalContracts?.resetContinuations?.(key, { at: this.now() });
       }
       // Any answer to a held failover closes its round: the next hold (an
       // approved create that also went unconfirmed, a hold after a mute)
