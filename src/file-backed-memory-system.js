@@ -151,6 +151,32 @@ export class FileBackedMemorySystem extends MemorySystem {
     return result;
   }
 
+  retireSelfPromptNoise(options = {}) {
+    const result = super.retireSelfPromptNoise({
+      ...options,
+      archive: ({ at, item }) => appendJsonLine(this.duplicateArchivePath, {
+        version: 1,
+        op: "retire-self-prompt-noise",
+        at,
+        removedId: item.id,
+        rawContentHash: item.rawContentHash ?? null,
+        tier: item.tier ?? null,
+        source: item.source ?? null,
+        scope: item.scope ?? null,
+        createdAt: item.createdAt ?? null,
+        lastObservedAt: item.lastObservedAt ?? null
+      })
+    });
+    if (result.removed.length > 0) {
+      this.persist("retire-self-prompt-noise", {
+        removed: result.removed.map((item) => item.id),
+        archivePath: path.basename(this.duplicateArchivePath),
+        deferred: result.deferred
+      });
+    }
+    return result;
+  }
+
   compactEventLog() {
     writeTextAtomic(this.eventsPath, `${JSON.stringify({
       version: 1,

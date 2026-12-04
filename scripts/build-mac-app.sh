@@ -139,12 +139,13 @@ tar -xzf "${NODE_TGZ}" -C "${NODE_DEST}" --strip-components=1
 # Keep only what we need
 rm -rf "${NODE_DEST}/include" "${NODE_DEST}/share/doc" "${NODE_DEST}/share/man" "${NODE_DEST}/share/systemtap" 2>/dev/null || true
 
-# Bundle the JS runtime
+# Bundle the JS runtime. bin/ ships the `openagi` CLI (doctor, provider, chat)
+# that guided setup (skills/openagi-setup) runs with the bundled Node.
 JS_DEST="${APP}/Contents/Resources/openAGI"
 mkdir -p "${JS_DEST}"
 rsync -a --exclude '.openagi' --exclude '.git' --exclude 'node_modules' --exclude 'mac' --exclude 'build' \
   --exclude 'docs/verification' --exclude 'logs' --exclude 'test' \
-  "${ROOT}/src" "${ROOT}/examples" "${ROOT}/scripts" "${ROOT}/package.json" "${ROOT}/package-lock.json" "${JS_DEST}/"
+  "${ROOT}/bin" "${ROOT}/src" "${ROOT}/examples" "${ROOT}/scripts" "${ROOT}/skills" "${ROOT}/package.json" "${ROOT}/package-lock.json" "${JS_DEST}/"
 # Install only locked production dependencies inside the distributable runtime.
 # Use its bundled Node, not whichever Node happens to be on the builder's PATH.
 (cd "${JS_DEST}" && PATH="${NODE_DEST}/bin:${PATH}" npm ci --omit=dev --ignore-scripts --no-audit --no-fund)

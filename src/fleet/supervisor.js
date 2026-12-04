@@ -37,7 +37,7 @@ import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorD
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { throttleFor } from "./github-throttle.js";
-import { applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, pickAffirmativeOption, recordAutonomousSliceAction, recordPreferenceSignal } from "./preferences.js";
+import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, pickAffirmativeOption, recordAutonomousSliceAction, recordPreferenceSignal } from "./preferences.js";
 import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
@@ -982,11 +982,11 @@ const READ_THE_APP = /^(turn running|draft in composer|could not verify thread|t
 
 export class FleetSupervisor {
   // forceMode pins the mode over the owner's saved choice (the dry-run CLI).
-  constructor({ dataDir, runtime = null, config = null, deps = {}, skip = {}, forceMode = null } = {}) {
+  constructor({ dataDir, runtime = null, config = null, deps = {}, executor = null, skip = {}, forceMode = null } = {}) {
     this.dataDirOption = dataDir ?? null;
     this.forceMode = MODES.includes(forceMode) ? forceMode : null;
     this.runtime = runtime;
-    this.deps = deps ?? {};
+    this.deps = { ...(deps ?? {}), ...(executor ? { executor } : {}) };
     this.skip = { bb3: false, github: false, ...skip };
     // Background item sends from before this time belong to an earlier
     // process, whose settlement callbacks are gone.
@@ -3382,6 +3382,40 @@ export class FleetSupervisor {
       this.recordOwnerActivity();
       this.store.savePreferences(recordPreferenceSignal(this.store.preferences(), { type: "answer", question, answer, now: this.now() }));
       try {
+        if (typeof this.runtime?.memory?.remember === "function") {
+          const slice = classifyQuestionSlice(question);
+          const normalizedAnswer = String(answer ?? "").trim().toLowerCase();
+          const affirmative = AFFIRMATIVE_ANSWERS.has(normalizedAnswer);
+          const repoTag = question.contextSnapshot?.repo || question.project || "general";
+          const safeTitle = clampText(redactSecrets(String(question.title ?? question.id)), 180);
+          const safeAnswer = clampText(redactSecrets(String(answer ?? "")), 140);
+          this.runtime.memory.remember(
+            {
+              source: "supervisor-decision",
+              kind: "supervisor-decision",
+              scope: "main",
+              content: `Owner Supervisor decision (${slice ?? question.kind ?? "decision"}) on ${repoTag}: "${safeTitle}" -> "${safeAnswer}"`,
+              tags: ["supervisor-decision", slice ?? question.kind ?? "decision", String(repoTag).toLowerCase()].filter(Boolean),
+              specificity: 0.7,
+              repetition: slice ? 0.6 : 0.4,
+              risk: question.mergeAsk || question.risky ? 0.85 : 0.2,
+              metadata: {
+                questionId: question.id,
+                questionKind: question.kind ?? null,
+                slice: slice ?? null,
+                answer: safeAnswer,
+                affirmative,
+                prRef: question.prRef ?? null,
+                mergeAsk: Boolean(question.mergeAsk),
+                risky: Boolean(question.risky),
+                recordedAt: new Date(this.now()).toISOString()
+              }
+            },
+            { source: "supervisor-decision", strength: 0.65, tier: "medium" }
+          );
+        }
+      } catch { /* supervisor decision memory capture never blocks owner answer */ }
+      try {
         this.precedentMemory.recordOwnerDecision({
           question,
           answer,
@@ -3798,6 +3832,7 @@ export class FleetSupervisor {
       // The store keeps the reply clamped; a failed background send reopens
       // the question only while that stored answer stands.
       this.reopenIfUndelivered(id, settling, answered?.answer ?? text);
+      this.emitFleet("question-answered");
       return { question: answered ?? this.store.question(id), delivery: sent.delivery };
     } catch (error) {
       return this.answerFailed(question, text, error, progress, "reply");
@@ -4142,7 +4177,8 @@ export class FleetSupervisor {
     // always says why in the thread's history.
     const actionId = delivery.actionId
       ?? (delivery.status === "sent" ? null : this.store.recordAction({ threadKey: effectiveKey, playbook: "owner-message", status: delivery.status ?? "blocked", route: delivery.route ?? route, detail: delivery.detail ?? null })?.id);
-    return { delivery: { status: delivery.status, route: delivery.route ?? route, detail: delivery.detail ?? null,
+    const outDelivery = {
+      status: delivery.status, route: delivery.route ?? route, detail: delivery.detail ?? null,
       ...(actionId ? { actionId } : {}),
       ...(redirectedFrom ? { redirectedFrom } : {}),
       ...(delivery.messageId ? { messageId: delivery.messageId } : {}),
@@ -4153,7 +4189,13 @@ export class FleetSupervisor {
       ...(delivery.recoveredSession ? { recoveredSession: delivery.recoveredSession } : {}),
       // Where each handed-off file landed on the chat's machine.
       ...(Array.isArray(delivery.uploadedFiles) ? { uploadedFiles: delivery.uploadedFiles } : {}),
-      ...(delivery.unconfirmed === true ? { unconfirmed: true } : {}), ...(card ? { prompt: card } : {}) } };
+      ...(delivery.unconfirmed === true ? { unconfirmed: true } : {}),
+      ...(card ? { prompt: card } : {})
+    };
+    if (delivery.done && typeof delivery.done.then === "function") {
+      Object.defineProperty(outDelivery, "done", { value: delivery.done, enumerable: false, configurable: true });
+    }
+    return { delivery: outDelivery };
   }
 
   // Sends each held handoff whose chat's host is back, once, to that exact
@@ -4917,17 +4959,15 @@ export class FleetSupervisor {
             : "completed";
 
       const detail = errText || blockedAsk || openQ?.title || replyExcerpt || "Turn finished";
-      this.store.resolveFollowThroughWatch(watch.id, { outcome: outcomeKind, detail });
-      outcomes.push({ watchId: watch.id, threadKey: thread.key, outcome: outcomeKind, detail });
-
-      // Honor cadence: "off" mutes all proactive post-send blasts;
-      // "quiet_until_ready" only interrupts on genuine errors.
-      if (notifyPrefs.cadence === "off") continue;
-      if (notifyPrefs.cadence === "quiet_until_ready" && outcomeKind !== "error") continue;
+      const shouldNotify = notifyPrefs.cadence !== "off"
+        && !(notifyPrefs.cadence === "quiet_until_ready" && outcomeKind !== "error")
+        && ["error", "blocked", "unverified"].includes(outcomeKind);
 
       // Whenever an owner-directed session finishes its turn in an error, owner-blocker,
-      // or unverified goal state, report the verified truth back to Supervisor chat immediately.
-      if (["error", "blocked", "unverified"].includes(outcomeKind)) {
+      // or unverified goal state, report the verified truth back to Supervisor chat.
+      // If the hub defers the notice (e.g. while an owner command is awaiting an answer),
+      // keep the watch open so a later scan retries delivery instead of dropping it.
+      if (shouldNotify) {
         const label = clampText(redactSecrets(thread.title || thread.workspace || thread.key), 80);
         const statusHeadline = outcomeKind === "error"
           ? "hit a session error"
@@ -4941,12 +4981,18 @@ export class FleetSupervisor {
           const opts = (openQ.options ?? []).filter((o) => o !== "dismiss").join(" / ");
           lines.push(`- **Action card:** \`${openQ.id}\`${opts ? ` (options: ${opts})` : ""}`);
         }
-        await this.postSupervisorChatUpdate(lines.join("\n"), {
+        const postRes = await this.postSupervisorChatUpdate(lines.join("\n"), {
           dedupeKey: `ftw:${thread.key}:${shortHash(detail)}`,
           minGapMs: 10 * MIN,
           metadata: { kind: "follow_through_verification", threadKey: thread.key, outcome: outcomeKind, goalId: activeGoal?.id ?? null }
         });
+        if (postRes?.deferred === true) {
+          continue;
+        }
       }
+
+      this.store.resolveFollowThroughWatch(watch.id, { outcome: outcomeKind, detail });
+      outcomes.push({ watchId: watch.id, threadKey: thread.key, outcome: outcomeKind, detail });
     }
     return outcomes;
   }
@@ -5850,7 +5896,7 @@ export class FleetSupervisor {
     };
   }
 
-  async switchPaseoProvider(threadKey, { preferredProviders = ["claude", "antigravity"], reason = null, linked = null } = {}) {
+  async switchPaseoProvider(threadKey, { preferredProviders = ["claude", "codex", "antigravity"], reason = null, linked = null } = {}) {
     const cleanKey = typeof threadKey === "string" ? threadKey.trim() : "";
     const parsed = parsePaseoThreadKey(cleanKey);
     if (!parsed) {
@@ -5906,7 +5952,7 @@ export class FleetSupervisor {
         goalContext,
         preferredProviders: Array.isArray(preferredProviders) && preferredProviders.length
           ? preferredProviders
-          : ["claude", "antigravity"],
+          : ["claude", "codex", "antigravity"],
         factory: this.deps.paseoFactory,
         permissionMode: this.store.preferences()?.defaultPermissionMode ?? "bypass",
         // An earlier create whose answer never came back may have made a
@@ -6100,7 +6146,7 @@ export class FleetSupervisor {
       }
 
       // 3. Owner directly followed up in chat after the ask and the agent is now actively working on it.
-      if (q.kind === "agent-ask" && ownerDirect && askedAtMs > 0 && ownerAtMs > askedAtMs && thread.agentStatus === "running") {
+      if (["agent-ask", "agent-card", "ready"].includes(q.kind) && ownerDirect && askedAtMs > 0 && ownerAtMs > askedAtMs && thread.agentStatus === "running") {
         const reason = "owner followed up directly in chat";
         this.store.resolveQuestion(q.id, reason);
         this.resolveOutreach(q, "resolved", "dismissed");
@@ -8222,7 +8268,10 @@ export class FleetSupervisor {
         if (!allowsAutonomousPaseoAction(thread, config)) continue;
         if (store.mutedUntil(thread.key)) continue;
         if (classified?.state !== "infra-blocked") continue;
-        if (!["usage-limit", "session-limit", "model-limit", "logged-out"].includes(String(classified?.infraKind ?? ""))) continue;
+        const infraKind = String(classified?.infraKind ?? "");
+        const exhaustedOverload = infraKind === "overloaded"
+          && decisions.some((d) => d.threadKey === thread.key && d.action === "ask-user" && d.question?.kind === "stuck");
+        if (!["usage-limit", "session-limit", "model-limit", "logged-out"].includes(infraKind) && !exhaustedOverload) continue;
         const resetAtMs = Date.parse(thread.error?.resetAt ?? "");
         if (Number.isFinite(resetAtMs) && resetAtMs > started && resetAtMs - started <= 20 * MIN) continue;
         const sig = failoverSignature(thread);
@@ -8566,11 +8615,33 @@ export class FleetSupervisor {
       // The owner (or an earlier automatic slice) already answered or dismissed this one; stay quiet.
       if (question.suppressed) continue;
       // Progressive preference slices: ONLY when the owner explicitly made a
-      // safe routine slice automatic (never merges or risky asks) and mode is auto.
-      if (this.mode === "auto" && fields.kind === "agent-ask" && fields.threadKey && !fields.mergeAsk && !store.mutedUntil(fields.threadKey)) {
+      // safe routine slice automatic (never merges, risky asks, remote-owned
+      // Paseo hosts when manageRemoteHosts is off, or Hard Red Lines) and mode is auto.
+      if (
+        this.mode === "auto"
+        && ["agent-ask", "agent-card"].includes(fields.kind)
+        && fields.threadKey
+        && !fields.mergeAsk
+        && !fields.risky
+        && !isQuestionSnoozed(question, started)
+        && !store.mutedUntil(fields.threadKey)
+        && allowsAutonomousPaseoAction(byKey.get(fields.threadKey) ?? askThread, config)
+      ) {
         const slice = classifyQuestionSlice(fields);
         const prefs = store.preferences();
-        const autoChoice = slice && prefs.autoSlices?.[slice] === "auto" ? pickAffirmativeOption(fields.options) : null;
+        const sliceAuto = Boolean(slice && prefs.autoSlices?.[slice] === "auto");
+        const sliceRedLine = sliceAuto
+          ? checkHardRedLine({
+              kind: fields.kind,
+              mergeAsk: fields.mergeAsk,
+              title: fields.title,
+              body: [fields.body, fields.card].filter(Boolean).join("\n"),
+              options: fields.options,
+              command: askThread?.meta?.pendingPermission?.rawCommand ?? askThread?.meta?.pendingPermission?.command ?? null,
+              askContext: fields.askContext ?? askThread?.lastAgentText ?? null
+            })
+          : null;
+        const autoChoice = sliceAuto && !sliceRedLine?.blocked ? pickAffirmativeOption(fields.options) : null;
         // Never an automatic answer to a watch-only session: its asks stay
         // the owner's (the owner's own answers still go through).
         const candidate = autoChoice ? byKey.get(fields.threadKey) : null;

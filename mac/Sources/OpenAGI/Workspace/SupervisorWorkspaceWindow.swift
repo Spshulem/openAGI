@@ -26,6 +26,15 @@ final class SupervisorWorkspaceNavigation: ObservableObject {
   /// A Needs You question to select and open in the inspector (a deep link
   /// or the review snapshot); the workspace clears it once opened.
   @Published var requestedQuestionID: String? = nil
+  /// A thread to open in the inspector by its fleet key (a Command-K
+  /// result); the workspace clears it once opened.
+  @Published var requestedSessionKey: String? = nil
+  /// The Command-K palette over this window.
+  let search: FleetSearchPaletteModel
+
+  init(search: FleetSearchPaletteModel? = nil) {
+    self.search = search ?? FleetSearchPaletteModel()
+  }
 }
 
 @MainActor
@@ -33,6 +42,10 @@ final class SupervisorWindowController {
   static let shared = SupervisorWindowController()
   private var window: NSWindow?
   private let navigation = SupervisorWorkspaceNavigation()
+
+  func showQuestion(_ id: String) {
+    navigation.requestedQuestionID = id
+  }
 
   func show(channel: WorkspaceChannel? = nil) {
     if let channel {
@@ -67,6 +80,24 @@ final class SupervisorWindowController {
     self.window = win
     win.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
+  }
+
+  /// Command-K, from any OpenAGI window (View > Search, the app's main
+  /// menu): brings the workspace forward with the palette open. In the
+  /// workspace itself it opens the palette, puts the cursor back in it, or
+  /// closes it when the cursor is already there.
+  func toggleSearch() {
+    let search = navigation.search
+    if let win = window, win.isVisible, win.isKeyWindow {
+      search.handle(.commandK(fieldFocused: search.fieldFocused))
+      return
+    }
+    show()
+    if search.isOpen {
+      search.focusField()
+    } else {
+      search.handle(.commandK(fieldFocused: false))
+    }
   }
 }
 
@@ -285,9 +316,48 @@ struct SupervisorWorkspaceView: View {
     return base
   }
 
+  private static func canonicalSubchannelKey(_ raw: String) -> String {
+    SupervisorChannelGrouping.canonicalSubchannelKey(raw)
+  }
+
+  private static func prefersDisplayLabel(_ candidate: String, over existing: String) -> Bool {
+    let c = candidate.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+    let e = existing.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+    let cIsSlug = c == c.lowercased() && !c.contains(" ")
+    let eIsSlug = e == e.lowercased() && !e.contains(" ")
+    if eIsSlug && !cIsSlug { return true }
+    if !eIsSlug && cIsSlug { return false }
+    return c.count > e.count
+  }
+
   private func mergedSubchannels(forProject projName: String) -> [SupervisorSubchannelSummary] {
-    var base = SupervisorChannelGrouping.subchannels(forProject: projName, from: decisionItems, sessions: sessionBriefs)
-    var seen = Set(base.map { $0.displayName.lowercased() })
+    var byKey: [String: SupervisorSubchannelSummary] = [:]
+    var order: [String] = []
+
+    func upsert(_ item: SupervisorSubchannelSummary) {
+      let leaf = item.displayName.split(separator: "/").last.map(String.init) ?? item.displayName
+      let key = Self.canonicalSubchannelKey(leaf)
+      guard !key.isEmpty else { return }
+      if let prev = byKey[key] {
+        let keepNewLabel = Self.prefersDisplayLabel(item.displayName, over: prev.displayName)
+        byKey[key] = SupervisorSubchannelSummary(
+          id: keepNewLabel ? item.id : prev.id,
+          project: prev.project,
+          subchannel: keepNewLabel ? item.subchannel : prev.subchannel,
+          displayName: keepNewLabel ? item.displayName : prev.displayName,
+          waitingCount: prev.waitingCount + item.waitingCount,
+          runningCount: max(prev.runningCount, item.runningCount),
+          totalCount: max(prev.totalCount, item.totalCount)
+        )
+      } else {
+        byKey[key] = item
+        order.append(key)
+      }
+    }
+
+    for item in SupervisorChannelGrouping.subchannels(forProject: projName, from: decisionItems, sessions: sessionBriefs) {
+      upsert(item)
+    }
     if let hProj = fleet.hierarchyProjects.first(where: {
       $0.name.caseInsensitiveCompare(projName) == .orderedSame
         || SupervisorChannelGrouping.normalizeProject(explicit: $0.name, repo: $0.repo).caseInsensitiveCompare(projName) == .orderedSame
@@ -295,20 +365,18 @@ struct SupervisorWorkspaceView: View {
       for th in hProj.themes {
         guard th.name.caseInsensitiveCompare("General & Standalone") != .orderedSame,
               th.name.caseInsensitiveCompare(projName) != .orderedSame else { continue }
-        let display = "/\(th.name)"
-        guard seen.insert(display.lowercased()).inserted else { continue }
-        base.append(SupervisorSubchannelSummary(
+        upsert(SupervisorSubchannelSummary(
           id: "subchannel:\(projName.lowercased())/\(th.id.lowercased())",
           project: projName,
           subchannel: "\(projName)/\(th.name)",
-          displayName: display,
+          displayName: "/\(th.name)",
           waitingCount: 0,
           runningCount: th.counts?.running ?? 0,
           totalCount: th.counts?.total ?? 0
         ))
       }
     }
-    return base
+    return order.compactMap { byKey[$0] }
   }
 
   private var navigationTitleText: String {
@@ -449,8 +517,7 @@ struct SupervisorWorkspaceView: View {
     return decisionItems.compactMap { item -> FleetQuestion? in
       guard item.project.caseInsensitiveCompare(projName) == .orderedSame else { return nil }
       if let subchannel, !subchannel.isEmpty {
-        let iSub = (item.subchannel ?? "").lowercased()
-        if iSub != subchannel.lowercased() && !iSub.hasSuffix("/\(subchannel.lowercased())") { return nil }
+        if !SupervisorChannelGrouping.subchannelsMatch(item.subchannel, subchannel) { return nil }
       }
       guard let q = byID[item.id] else { return nil }
       guard matchesQuery([item.headline, item.project, q.body]) else { return nil }
@@ -514,6 +581,21 @@ struct SupervisorWorkspaceView: View {
       openInspector(.question(id))
       nav.requestedQuestionID = nil
     }
+    // A Command-K thread: the same inspector the Sessions rows open.
+    .onChange(of: nav.requestedSessionKey, initial: true) { _, key in
+      guard let key else { return }
+      openInspector(.session(key))
+      nav.requestedSessionKey = nil
+    }
+    .overlay {
+      FleetSearchPaletteHost(
+        model: nav.search,
+        fleet: fleet,
+        window: hostWindow,
+        candidates: { searchCandidates },
+        onOpen: { nav.open($0) }
+      )
+    }
     .background(WorkspaceWindowAccessor(window: $hostWindow))
     .onAppear {
       installPasteMonitor()
@@ -521,6 +603,37 @@ struct SupervisorWorkspaceView: View {
     .onDisappear {
       removePasteMonitor()
     }
+  }
+
+  /// What Command-K searches locally: the sidebar's projects and every
+  /// thread the workspace lists (the scan's and the hierarchy's sleeping
+  /// ones), with the project each hub hit is filed under, as here.
+  private var searchCandidates: (projects: [FleetSearchProjectCandidate], threads: [FleetSearchThreadCandidate], projectOf: (FleetSearchHit) -> String?) {
+    let projects = projectChannels.map { summary in
+      FleetSearchProjectCandidate(
+        name: projectName(for: summary),
+        waiting: summary.waitingCount,
+        running: summary.runningCount,
+        total: summary.totalCount
+      )
+    }
+    let scanned = Set(fleet.threads.map(\.key))
+    let threads = sessionBriefs.map { brief in
+      FleetSearchThreadCandidate(
+        key: brief.id,
+        title: brief.title,
+        project: brief.project,
+        host: brief.host,
+        cwd: brief.cwd,
+        state: brief.state,
+        lastActivityAt: brief.lastActivityISO,
+        inScan: scanned.contains(brief.id)
+      )
+    }
+    let projectOf: (FleetSearchHit) -> String? = { hit in
+      SupervisorChannelGrouping.normalizeProject(explicit: hit.project, repo: hit.repo, workspace: hit.workspace)
+    }
+    return (projects, threads, projectOf)
   }
 
   // MARK: - Sidebar (Floating Liquid Glass on macOS 26/27)
@@ -846,6 +959,7 @@ struct SupervisorWorkspaceView: View {
             onStep: { delta in stepInspector(delta) },
             onClose: { isInspectorOpen = false },
             onOpenQuestionInChat: { q in
+              SupervisorOnCall.shared.selectTarget(q)
               composerMode = .chat
               composerText = "About \"\(q.title)\": "
               inlineChatOpen = true
@@ -898,6 +1012,12 @@ struct SupervisorWorkspaceView: View {
   @ToolbarContentBuilder
   private var toolbarItems: some ToolbarContent {
     ToolbarItemGroup(placement: .primaryAction) {
+      Button {
+        nav.search.handle(.commandK(fieldFocused: nav.search.fieldFocused))
+      } label: {
+        Label("Search", systemImage: "magnifyingglass")
+      }
+      .help("Search projects, chats and agent threads (\u{2318}K)")
       Button {
         if inspectorSelection == nil, let first = orderedInspectorSelections.first {
           inspectorSelection = first
@@ -2010,6 +2130,40 @@ struct SupervisorWorkspaceView: View {
     }
   }
 
+  private var hostLabelByServerId: [String: String] {
+    var map: [String: String] = [:]
+    for ws in fleet.workspaces {
+      if let sid = ws.defaultTarget?.serverId, !sid.isEmpty,
+         let label = ws.defaultTarget?.hostLabel, !label.isEmpty, !label.hasPrefix("srv_") {
+        map[sid] = label
+      }
+    }
+    return map
+  }
+
+  private func displayHostLabel(_ rawHost: String?) -> String? {
+    guard let raw = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+    if raw.hasPrefix("srv_") {
+      return hostLabelByServerId[raw]
+    }
+    return raw
+  }
+
+  private func hierarchyActorLabel(for sessionKey: String) -> String? {
+    for proj in fleet.hierarchyProjects {
+      for th in proj.themes {
+        if let s = th.sessions.first(where: { $0.key == sessionKey }) {
+          if let explicit = s.actorLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+          }
+          let parts = [s.provider, s.model].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+          if !parts.isEmpty { return parts.joined(separator: " · ") }
+        }
+      }
+    }
+    return nil
+  }
+
   private func sessionCardView(_ session: SupervisorSessionBrief, showProjectTag: Bool) -> some View {
     let isExpanded = expandedThreadKeys.contains(session.id)
     let thread = fleet.thread(session.id)
@@ -2047,7 +2201,7 @@ struct SupervisorWorkspaceView: View {
                 }
               }
               HStack(spacing: 6) {
-                if let actor = thread?.actorLabel, !actor.isEmpty {
+                if let actor = thread?.actorLabel ?? hierarchyActorLabel(for: session.id), !actor.isEmpty {
                   WorkspaceActorPill(actor: actor)
                 }
                 if let nextLabel = SupervisorQuietCheckFormatter.badge(nextCheckISO: thread?.nextCheckAt ?? fleet.nextTickAt) {
@@ -2060,7 +2214,7 @@ struct SupervisorWorkspaceView: View {
                     .lineLimit(1)
                 }
               }
-              Text([session.state, session.host, session.cwd, thread?.prShortRef].compactMap { $0 }.joined(separator: " · "))
+              Text([session.state, displayHostLabel(session.host), session.cwd, thread?.prShortRef].compactMap { $0 }.joined(separator: " · "))
                 .font(WorkspaceTheme.Typography.dataMono)
                 .foregroundStyle(WorkspaceTheme.muted)
                 .lineLimit(1)
@@ -2616,6 +2770,18 @@ struct SupervisorWorkspaceView: View {
 
   private var floatingBottomDock: some View {
     VStack(spacing: WorkspaceTheme.Spacing.x2) {
+      if activeChannel == .general {
+        SupervisorOnCallControls()
+          .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            if (note.object as? NSWindow) === hostWindow { SupervisorOnCall.shared.cancelManualHold() }
+          }
+          .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { note in
+            if (note.object as? NSWindow) === hostWindow { SupervisorOnCall.shared.cancelManualHold() }
+          }
+          .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if (note.object as? NSWindow) === hostWindow { SupervisorOnCall.shared.cancelManualHold() }
+          }
+      }
       if activeChannel != .general && inlineChatOpen {
         inlineSupervisorSheet
       }

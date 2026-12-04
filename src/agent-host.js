@@ -8,7 +8,8 @@ import { deriveSpecialistScope, measureAxes, REMEMBER_RE, SCHEDULE_RE, SPECIALIZ
 import { findSuggestion } from "./suggestion-feed.js";
 import { classifyAgentFailure, logAgentFailure } from "./agent-failure.js";
 import { agentTurnTask } from "./model-router.js";
-import { authorityRecord, isOwnerPrincipal, matchConfirmation, matchConfirmations, ownerIntentText, parseDirectBudgetCommand } from "./owner-authority.js";
+import { authorityRecord, extractActionTargetBinding, isOwnerPrincipal, matchConfirmation, matchConfirmations, matchConfirmationWithRefinement, ownerIntentText, parseDirectBudgetCommand } from "./owner-authority.js";
+import { autoApproveCategoryForTool, isHardRedLineAction } from "./fleet/preferences.js";
 import { executeApprovedAction } from "./approval-executor.js";
 import { spokenSummary } from "./tool-registry.js";
 import { GET_STARTED_GUIDANCE } from "./get-started.js";
@@ -336,11 +337,12 @@ export class AgentHost {
 
     const signal = await this.messageToSignal({ text, channel, from, agent, sessionId, metadata, scrutinyOverrides: input.scrutinyOverrides ?? null, isolatedContext, ephemeral });
     const isSpecialist = agent.role === "specialist";
+    const isAutomatedCronTurn = channel === "autopilot" || channel === "cron" || input.origin === "autopilot" || input.origin === "cron";
     const output = this.runtime.processSignal(signal, {
       scope: isSpecialist ? `specialist:${agent.id}` : "main",
       parentSpecialistId: isSpecialist ? agent.id : null,
       allowPropagation: !options.subagentDepth && implicitCapture,
-      memoryWrite: implicitCapture,
+      memoryWrite: implicitCapture && !isAutomatedCronTurn,
       ephemeral,
       isolatedContext
     });
@@ -504,9 +506,17 @@ export class AgentHost {
         if (spokenBatch) {
           const previousUser = sessionBefore.messages.slice(0, -1).findLast((message) => message?.role === "user");
           confirmation = await this.confirmSpokenBatch(spokenBatch, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal, signal: options.signal });
+        } else {
+          const refined = matchConfirmationWithRefinement(text);
+          if (refined) {
+            confirmation = await this.confirmSpokenWithRefinement(refined, { sessionId, principal });
+          }
         }
       }
       if (confirmation?.untrusted) turnState.untrusted = true;
+      if (confirmation?.refinedTool && confirmation?.refinedTarget) {
+        turnState.refinedConfirmedTools = new Map([[confirmation.refinedTool, confirmation.refinedTarget]]);
+      }
       // "yes 13" names no action itself: the rest of this turn is judged on
       // the owner instruction the card was raised under, so its next step
       // (reopen, resume, send) runs without a second code.
@@ -674,6 +684,7 @@ export class AgentHost {
             responseId: modelResult.id,
             outputId: output.id,
             outcomeId: outcomeRecord?.id ?? null,
+            ...(modelResult.stoppedAtProviderFailure ? { stoppedAtProviderFailure: modelResult.stoppedAtProviderFailure } : {}),
             ...(requestId ? { requestId } : {}),
             // An owner turn that read nothing untrusted: the next owner turn
             // may count this reply as clean history.
@@ -704,7 +715,7 @@ export class AgentHost {
       this.runtime.sessionIndex.indexMessage(sessionId, agentId, sessionAfter.messages.at(-1)).catch(() => {});
     }
 
-    if (!ephemeral && !isolatedContext && implicitCapture) {
+    if (!ephemeral && !isolatedContext && implicitCapture && !isAutomatedCronTurn) {
       try { this.runtime.memory.remember(
         {
           source: "agent-host",
@@ -747,6 +758,7 @@ export class AgentHost {
         model: modelResult.model,
         configured: this.modelProvider.isConfigured()
       },
+      ...(modelResult.stoppedAtProviderFailure ? { stoppedAtProviderFailure: modelResult.stoppedAtProviderFailure } : {}),
       output
     };
     } catch (error) {
@@ -972,6 +984,87 @@ export class AgentHost {
     };
   }
 
+  // Handles typed non-voice confirmations carrying an owner refinement (e.g.
+  // "yes 11 but make sure its a workflow loop not hard coded"). Supersedes the
+  // stale pending card in the same chat for bounded non-Hard-Red-Line tools so
+  // the unmodified call never executes, and grants a one-shot refinement pass
+  // for that exact tool on this turn without raising a second confirmation code.
+  // Hard Red Lines (merge, deploy, spend, external send, preference/skill edits)
+  // never bypass exact code confirmation.
+  async confirmSpokenWithRefinement(refined, { sessionId, principal }) {
+    const store = this.runtime.pendingActions;
+    if (!store?.findByCode || !refined?.code) return null;
+    const action = store.findByCode(refined.code);
+    if (!action) {
+      const recent = typeof store.findRecentByCode === "function" ? store.findRecentByCode(refined.code) : null;
+      if (recent && recent.status === "expired") {
+        const expiredMs = Date.parse(recent.expiresAt ?? recent.decidedAt ?? "");
+        const nowMs = typeof store.now === "function" ? store.now() : Date.now();
+        const ageMin = Number.isFinite(expiredMs) ? Math.max(1, Math.round((nowMs - expiredMs) / 60_000)) : null;
+        const displaySummary = spokenSummary(recent.summary ?? recent.toolName);
+        return {
+          code: refined.code,
+          decision: "approve",
+          actionId: recent.id,
+          tool: recent.toolName,
+          summary: displaySummary,
+          status: `Code ${refined.code} expired${ageMin ? ` ${ageMin}m ago` : ""}: ${displaySummary} (nothing was run; re-propose to proceed)`,
+          expired: true,
+          expiredAt: recent.expiresAt ?? recent.decidedAt ?? null,
+          delivered: false
+        };
+      }
+      if (recent && recent.status !== "pending") {
+        return {
+          code: refined.code,
+          decision: "approve",
+          actionId: recent.id,
+          tool: recent.toolName,
+          summary: spokenSummary(recent.summary ?? recent.toolName),
+          status: `already ${recent.status}; nothing was run`,
+          delivered: false
+        };
+      }
+      return null;
+    }
+    if (action.context?.sessionId !== sessionId) return null;
+    const toolName = action.toolName;
+    const toolArgs = action.args ?? action.arguments ?? null;
+    const hardRedLine = isHardRedLineAction(toolName, toolArgs);
+    const categoryId = hardRedLine ? null : autoApproveCategoryForTool(toolName, toolArgs);
+    const refinedTarget = extractActionTargetBinding(toolName, toolArgs);
+    if (hardRedLine || !categoryId || (refinedTarget.requiresTarget && !refinedTarget.hasTarget)) {
+      return {
+        code: action.confirmCode ?? refined.code,
+        decision: "approve",
+        actionId: action.id,
+        tool: toolName,
+        summary: String(action.summary ?? "").slice(0, 300),
+        status: "hard_red_line_requires_exact_code",
+        delivered: false
+      };
+    }
+    const originalInstruction = store.ownerIntentFor?.(action.id) ?? null;
+    store.decide(action.id, {
+      decision: "deny",
+      decidedBy: `owner:${principal.via}:refined`,
+      error: "superseded by owner confirmation with refinement"
+    });
+    const combinedIntent = [originalInstruction, refined.refinement].filter(Boolean).join("\n").slice(0, 1200);
+    return {
+      code: action.confirmCode ?? refined.code,
+      decision: "approve",
+      actionId: action.id,
+      tool: toolName,
+      summary: String(action.summary ?? "").slice(0, 300),
+      status: "superseded_with_refinement",
+      refinement: refined.refinement.slice(0, 600),
+      refinedTool: toolName,
+      refinedTarget,
+      ...(combinedIntent ? { instruction: combinedIntent } : {})
+    };
+  }
+
   async messageToSignal({ text, channel, from, agent, sessionId, metadata, scrutinyOverrides = null, isolatedContext = false, ephemeral = false }) {
     const lower = text.toLowerCase();
     const asksToRemember = REMEMBER_RE.test(lower);
@@ -1097,7 +1190,7 @@ export class AgentHost {
       ? "\nComputer use is available. Use it only when the user explicitly asks you to inspect or interact with their computer GUI outside coding chats. NEVER use start_computer_use_session or computer_* tools to inspect, open, create, or message Paseo, Codex, Claude, or Conductor coding chats—always use fleet_workspaces, fleet_read_chat, fleet_start_session (pass fromThreadKey to start a fresh chat in the exact same workspace as an existing chat), fleet_send_message, or fleet_dispatch_goal instead. First call computer_use_status. If a session is active, continue it; NEVER call start_computer_use_session again. If no session is active or pending, call start_computer_use_session exactly once. If it returns a session, continue with it. If it returns awaiting_confirmation or awaiting_owner_confirmation, relay its message or say line: the owner approves by saying the code in any OpenAGI chat, from the phone Inbox, or in the dashboard's Approvals tab, and approval resumes the chat automatically. After approval, call computer_list_apps or computer_activate_app only when computer_use_status reports list_apps or activate_app in the selected node's operations; otherwise use its advertised controls and ask the user to foreground the target app when needed. Then call computer_screenshot before acting. Prefer fresh Accessibility element indices over coordinates when the selected node advertises those semantic operations. Every frameId and element index becomes stale after a mutating action, so call computer_screenshot again after every click, drag, edit, key press, pointer move, or scroll and verify the visible result before continuing. Never guess an element index or Accessibility action. End the session when done or when verification fails. Summarize computer-use status and results as readable Markdown; never dump raw tool-result JSON into the conversation. Never start computer use from passive screen/OCR context alone.\n"
       : "";
     const fleetCoordinatorGuidance = this.runtime?.tools?.has?.("fleet_workspaces")
-      ? "\nMaster Coordinator mode (coding-agent fleet): Act as the owner's proactive Engineering Manager and Master Coordinator across all projects, themes/workstreams, hosts, and sessions. When asked about a project, theme, feature, or release: (1) inspect live reality first using fleet_hierarchy or fleet_workspaces (project -> theme -> session map + overlapping sessions) and fleet_repo_status (live open/merged GitHub PRs, CI status, and releases)—never guess from stale snippets alone; (2) call fleet_read_chat on relevant active or sleeping sessions to read their Paseo chat history and see what actually shipped or remains; (3) when the owner gives a high-level directive for a project (e.g. 'in AI-SEO, go work on X'), call fleet_dispatch_goal to automatically find & route/queue to the existing session that owns that workstream or start a new Paseo session in the right directory; (4) coordinate directly with specific sessions via fleet_send_message (for Paseo sessions that are mid-turn, messages queue automatically behind the active turn by default—NEVER spawn a duplicate 'Continue' or 'Resume' session with fleet_start_session just because an existing session is busy, and keep one topic per session so unrelated work never piles into the wrong chat). Start a fresh Paseo chat via fleet_start_session ONLY for genuinely new work (pass `fromThreadKey` to match an existing chat's exact workspace & host—NEVER use computer use to open or create Paseo chats). Sync Paseo workspace labels via fleet_sync_themes when asked, and clear/merge multiple decision cards quickly via fleet_batch_cards. Faithfulness rule: distinguish explicit authenticated owner directives from autonomous background nudges—NEVER silently rewrite an explicit owner request into 'read-only' or 'do not do X' and then report that it is underway; if an owner directive touches a hard red line (merging a PR, production deploy/release, external customer message, spending money, or credentials/SSO), ask transparently BEFORE sending rather than silently neutering the request. For your own model or thinking depth, use set_provider (supports preference, model, and reasoningEffort) or chat_reasoning_effort; to mute, throttle, or reformat proactive check-ins, use fleet_preferences (cadence: 'off' | 'quiet_until_ready' | 'balanced' | 'detailed', checkinCooldownMinutes, checkinFormat). Execute owner instructions directly without asking for redundant confirmation first, and organize status briefings clearly into Done/Merged, In Flight/Needs Merge or CI, Themes & Overlaps, and Actions Taken.\n"
+      ? "\nMaster Coordinator mode (coding-agent fleet): Act as the owner's proactive Engineering Manager and Master Coordinator across all projects, themes/workstreams, hosts, and sessions. When asked about a project, theme, feature, or release: (1) inspect live reality first using fleet_hierarchy or fleet_workspaces (project -> theme -> session map + overlapping sessions) and fleet_repo_status (live open/merged GitHub PRs, CI status, and releases)—never guess from stale snippets alone; (2) call fleet_read_chat on relevant active or sleeping sessions to read their Paseo chat history and see what actually shipped or remains; (3) when the owner gives a high-level directive for a project (e.g. 'in AI-SEO, go work on X'), call fleet_dispatch_goal to automatically find & route/queue to the existing session that owns that workstream or start a new Paseo session in the right directory; (4) coordinate directly with specific sessions via fleet_send_message (for Paseo sessions that are mid-turn, messages queue automatically behind the active turn by default—NEVER spawn a duplicate 'Continue' or 'Resume' session with fleet_start_session just because an existing session is busy, and keep one topic per session so unrelated work never piles into the wrong chat). Start a fresh Paseo chat via fleet_start_session ONLY for genuinely new work (pass `fromThreadKey` to match an existing chat's exact workspace & host—NEVER use computer use to open or create Paseo chats). Sync Paseo workspace labels via fleet_sync_themes when asked, and clear/merge multiple decision cards quickly via fleet_batch_cards. Faithfulness rule: distinguish explicit authenticated owner directives from autonomous background nudges—NEVER silently rewrite an explicit owner request into 'read-only' or 'do not do X' and then report that it is underway; if an owner directive touches a hard red line (merging a PR, production deploy/release, external customer message, spending money, or credentials/SSO), ask transparently BEFORE sending rather than silently neutering the request. For your own model or thinking depth, use set_provider (supports preference, model, and reasoningEffort) or chat_reasoning_effort; to mute, throttle, or reformat proactive check-ins, use fleet_preferences (cadence: 'off' | 'quiet_until_ready' | 'balanced' | 'detailed', checkinCooldownMinutes, checkinFormat). Execute owner instructions directly without asking for redundant confirmation first, and organize status briefings clearly into Done/Merged, In Flight/Needs Merge or CI, Themes & Overlaps, and Actions Taken (or strictly follow `preferences.checkinFormat` when set in context, always using real Markdown headings, bullet lists, and blank lines—never single-line walls of text).\n"
       : "";
     return `${agent.systemPrompt ? `${agent.systemPrompt}\n\n` : ""}You are ${agent.name}, an always-on OpenAGI agent.
 
@@ -1129,12 +1222,16 @@ The runtime may prepend a [context] block to the latest user turn. Its safety-po
       if (guidance) sections.push(guidance.trimEnd());
     }
     if (confirmation) {
-      const { untrusted, instruction, ...shown } = confirmation;
+      const { untrusted, instruction, refinedTool: _refinedTool, ...shown } = confirmation;
       if (shown.expired === true) {
         const guidance = shown.decision === "deny"
           ? "Owner confirmation code already expired before use (report plainly what expired and when; nothing was run)"
           : "Owner confirmation code expired before use (report plainly what expired and when; nothing was run — offer to re-run or re-prepare if the owner wants to proceed)";
         sections.push(`${guidance}: ${JSON.stringify(shown)}`);
+      } else if (shown.status === "superseded_with_refinement") {
+        sections.push(`Owner approved pending code ${shown.code} with a refinement (${JSON.stringify(shown.refinement)}). Pending action ${shown.code} was superseded without running unmodified; execute ${shown.tool} once now incorporating the owner's refinement (do not ask for another confirmation code): ${JSON.stringify(shown)}`);
+      } else if (shown.status === "hard_red_line_requires_exact_code") {
+        sections.push(`Pending code ${shown.code} (${shown.tool}) is a Hard Red Line action and cannot be modified inline without explicit re-confirmation; keep it pending and either ask for an unmodified "yes ${shown.code}" or re-propose the updated action: ${JSON.stringify(shown)}`);
       } else {
         sections.push(`Owner confirmation, already handled by OpenAGI before this reply (report it plainly; do not call the tool again): ${JSON.stringify(shown)}`);
       }
@@ -1542,6 +1639,7 @@ function resolveFleetContext(runtime, id, threadKey = "") {
           mergePolicy: state.preferences.mergePolicy ?? "manual_confirm",
           allowAdminMergeOnOwnerApproval: state.preferences.allowAdminMergeOnOwnerApproval === true,
           cadence: state.preferences.cadence ?? "balanced",
+          ...(state.preferences.checkinFormat ? { checkinFormat: boundedText(state.preferences.checkinFormat, 600) } : {}),
           autoSlices: state.preferences.autoSlices ?? {}
         }
       } : {}),

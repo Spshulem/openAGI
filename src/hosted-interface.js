@@ -32,7 +32,7 @@ import { createFleetRoute, resolveFleetRequestActor } from "./fleet/routes.js";
 import { createFleetCapability } from "./fleet/remote.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
-import { resolveQuietTimeZone } from "./fleet/notify.js";
+import { isQuietHour, resolveQuietTimeZone } from "./fleet/notify.js";
 import { fleetPage } from "./fleet/page.js";
 import { mountSupervisorActivity, supervisorActivityMarkup, supervisorActivityStyles } from "./fleet/activity-panel.js";
 import { resolveDataDir } from "./data-dir.js";
@@ -3835,9 +3835,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "GET" && pathname === "/outreach/config") {
         const c = runtime.outreachConfig;
+        const fleet = runtime.fleetSupervisor;
+        const now = new Date(proactiveNow());
+        const timeZone = options.proactiveTimeZone ?? resolveQuietTimeZone(runtime, fleet?.config);
+        const quietNow = isQuietHour(now, c?.quietHours, timeZone)
+          || isQuietHour(now, fleet?.proactiveQuietHours ?? fleet?.config?.notify?.quietHours ?? fleet?.config?.limits?.quietHours, timeZone);
         return sendJson(res, 200, c
-          ? { enabled: c.enabled, destination: c.destination, cadenceHours: c.cadenceHours, quietHours: c.quietHours, stalledDays: c.stalledDays }
-          : { enabled: false });
+          ? { enabled: c.enabled, destination: c.destination, cadenceHours: c.cadenceHours, quietHours: c.quietHours, stalledDays: c.stalledDays, quietNow }
+          : { enabled: false, quietNow });
       }
       if (method === "POST" && pathname.startsWith("/outreach/") && pathname.endsWith("/act")) {
         const id = decodeURIComponent(pathname.slice("/outreach/".length, -"/act".length));
@@ -4399,7 +4404,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (method === "PATCH" && pathname.match(/^\/drafts\/[^/]+$/)) {
         if (!runtime.drafts?.edit) return sendJson(res, 503, { error: "no draft store" });
         const id = decodeURIComponent(pathname.split("/")[2]);
-        const body = await readJson(req).catch(() => ({}));
+        const body = await readJson(req).catch(() => null);
+        if (!checkDraftBodyRevision(res, runtime.drafts.get?.(id), body)) return;
         const draft = runtime.drafts.edit(id, body);
         return draft ? sendJson(res, 200, draft) : sendJson(res, 404, { error: "unknown or already-resolved draft" });
       }
@@ -4408,6 +4414,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const parts = pathname.split("/");
         const id = decodeURIComponent(parts[2]);
         const action = parts[3];
+        const body = await readJsonLimited(req, 4096).catch(() => null);
+        if (!checkDraftBodyRevision(res, runtime.drafts.get?.(id), body)) return;
         const draft = action === "approve" ? runtime.drafts.approve(id) : runtime.drafts.discard(id);
         return draft ? sendJson(res, 200, draft) : sendJson(res, 404, { error: "unknown or already-resolved draft" });
       }
@@ -4428,12 +4436,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (method === "POST" && pathname.match(/^\/drafts\/[^/]+\/stop-asking$/)) {
         if (!runtime.drafts?.get || !runtime.drafts?.discard) return sendJson(res, 503, { error: "no draft store" });
         const id = decodeURIComponent(pathname.split("/")[2]);
+        const body = await readJsonLimited(req, 4096).catch(() => null);
         // Read BEFORE discarding: discard() returns null for an already-resolved
         // draft, and the taskId on the stored record is the only way to know
         // what to retire in that case. A second client discarding the same row
         // must not cost the user their "stop asking".
         const existing = runtime.drafts.get(id);
         if (!existing) return sendJson(res, 404, { error: "unknown draft" });
+        if (!checkDraftBodyRevision(res, existing, body)) return;
         const resolved = runtime.drafts.discard(id);
         const retirement = retireGeneratingTask(runtime, existing.taskId ?? null, { draftId: id });
         return sendJson(res, 200, {
@@ -4452,11 +4462,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (!runtime.drafts?.get) return sendJson(res, 503, { error: "no draft store" });
         if (!runtime.channels?.deliver) return sendJson(res, 503, { error: "no outbound channels" });
         const id = decodeURIComponent(pathname.split("/")[2]);
+        const body = await readJson(req).catch(() => null);
         const draft = runtime.drafts.get(id);
         if (!draft) return sendJson(res, 404, { error: "unknown draft" });
         if (draft.status === "sent") return sendJson(res, 409, { error: "draft already sent" });
         if (draft.status === "discarded") return sendJson(res, 409, { error: "draft was discarded" });
-        const body = await readJson(req).catch(() => ({}));
+        if (!checkDraftBodyRevision(res, draft, body)) return;
         const channel = body.channel;
         const target = body.target ?? draft.recipient;
         if (channel !== "telegram") {
@@ -5379,6 +5390,26 @@ function sendHtml(res, status, value, cookies = []) {
   if (cookies.length) headers["Set-Cookie"] = cookies;
   res.writeHead(status, headers);
   res.end(html);
+}
+
+// A reviewer can have the same draft open on two devices. An older client
+// may omit the revision; a supplied precondition must match before any write.
+function checkDraftBodyRevision(res, draft, body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    sendJson(res, 400, { error: "expected a draft review object" });
+    return false;
+  }
+  if (body.expectedBodyRevision === undefined) return true;
+  const expected = body.expectedBodyRevision;
+  if (!Number.isSafeInteger(expected) || expected < 0) {
+    sendJson(res, 400, { error: "invalid draft body revision" });
+    return false;
+  }
+  if (!draft || draft.bodyRevision !== expected) {
+    sendJson(res, 409, { error: "draft body changed since it was displayed" });
+    return false;
+  }
+  return true;
 }
 
 function sendJson(res, status, value) {
@@ -10289,7 +10320,7 @@ async function renderToday() {
         \${drafts.map((d) => \`
           <li class="ui-card" data-draft="\${escapeHtml(d.id)}" style="padding: var(--space-3);">
             <div style="font-weight:600;">\${draftKindIcon[d.kind] || "📝"} \${escapeHtml(d.title)}\${d.recipient ? \` <span class="ui-meta">→ \${escapeHtml(d.recipient)}</span>\` : ""}</div>
-            <textarea class="ui-input" data-draft-body="\${escapeHtml(d.id)}" rows="6" style="width:100%; margin:var(--space-2) 0; font-family:inherit;">\${escapeHtml(d.body)}</textarea>
+            <textarea class="ui-input" data-draft-body="\${escapeHtml(d.id)}" data-body-revision="\${Number.isSafeInteger(d.bodyRevision) ? d.bodyRevision : ''}" rows="6" style="width:100%; margin:var(--space-2) 0; font-family:inherit;">\${escapeHtml(d.body)}</textarea>
             <div class="ui-meta" style="margin-bottom:6px;">Draft only — nothing has been sent. Approving marks it ready; sending transmits via a real channel.</div>
             <div class="ui-row" style="gap: var(--space-2); flex-wrap:wrap; align-items:center;">
               <button class="ui-btn ui-btn-accent" data-draft-action="approve" data-id="\${escapeHtml(d.id)}">Approve</button>
@@ -10389,30 +10420,41 @@ async function renderToday() {
 
   // Draft review actions. "Save edits" PATCHes the body without resolving;
   // approve/discard resolve. Approving never sends — it only marks ready.
+  function displayedRevision(editor) {
+    const v = editor?.dataset.bodyRevision;
+    return v ? { expectedBodyRevision: Number(v) } : {};
+  }
+  async function saveDraftEditor(id, editor) {
+    if (!editor || editor.value === editor.defaultValue) return;
+    const submitted = editor.value;
+    const result = await fetch("/drafts/" + encodeURIComponent(id), {
+      method: "PATCH", headers: { "content-type": "application/json" }, credentials: "include",
+      body: JSON.stringify({ body: submitted, ...displayedRevision(editor) })
+    });
+    if (result.status === 409) throw new Error("The saved draft changed on another device. Copy your edits before refreshing.");
+    if (!result.ok) throw new Error("Couldn't save your edits. They are still in the editor.");
+    const saved = await result.json();
+    if (Number.isSafeInteger(saved.bodyRevision)) editor.dataset.bodyRevision = String(saved.bodyRevision);
+    editor.defaultValue = submitted;
+    if (editor.value !== submitted) throw new Error("The draft changed while saving. Review it and try again.");
+  }
   main.querySelectorAll("[data-draft-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = btn.getAttribute("data-id");
       const action = btn.getAttribute("data-draft-action");
       const bodyEl = main.querySelector('[data-draft-body="' + id + '"]');
       try {
+        if (action === "save" || action === "approve") await saveDraftEditor(id, bodyEl);
         if (action === "save") {
-          await fetch("/drafts/" + encodeURIComponent(id), {
-            method: "PATCH",
-            headers: { "content-type": "application/json" },
-            credentials: "include",
-            body: JSON.stringify({ body: bodyEl ? bodyEl.value : undefined })
-          });
           showToast("Draft saved.", true);
           return; // keep it in the queue for further edits / approval
         }
-        // Approve persists any in-progress edits first, then resolves.
-        if (action === "approve" && bodyEl) {
-          await fetch("/drafts/" + encodeURIComponent(id), {
-            method: "PATCH", headers: { "content-type": "application/json" }, credentials: "include",
-            body: JSON.stringify({ body: bodyEl.value })
-          });
-        }
-        const resolveRes = await fetch("/drafts/" + encodeURIComponent(id) + "/" + action, { method: "POST", credentials: "include" });
+        const resolveRes = await fetch("/drafts/" + encodeURIComponent(id) + "/" + action, {
+          method: "POST", credentials: "include", headers: { "content-type": "application/json" },
+          body: JSON.stringify(displayedRevision(bodyEl))
+        });
+        if (resolveRes.status === 409) throw new Error("The saved draft changed. Refresh and review it before continuing.");
+        if (!resolveRes.ok) throw new Error("Couldn't update the draft. Check its status before retrying.");
         if (action === "stop-asking") {
           // Report the half that actually happened. The draft is always
           // resolvable; the retirement can be skipped (no generating task, an
@@ -10425,8 +10467,8 @@ async function renderToday() {
         } else {
           showToast(action === "approve" ? "Approved — ready to use." : "Discarded.", true);
         }
-      } catch { showToast("Couldn't update the draft.", false); }
-      renderToday();
+        renderToday();
+      } catch (error) { showToast(error.message || "Couldn't update the draft.", false); }
     });
   });
 
@@ -10442,20 +10484,15 @@ async function renderToday() {
       if (!confirm("Send this draft via " + channel + " to " + target + "? This transmits for real.")) return;
       try {
         // Persist any edits to the body first so we send what's on screen.
-        if (bodyEl) {
-          await fetch("/drafts/" + encodeURIComponent(id), {
-            method: "PATCH", headers: { "content-type": "application/json" }, credentials: "include",
-            body: JSON.stringify({ body: bodyEl.value })
-          });
-        }
+        await saveDraftEditor(id, bodyEl);
         const resp = await fetch("/drafts/" + encodeURIComponent(id) + "/send", {
           method: "POST", headers: { "content-type": "application/json" }, credentials: "include",
-          body: JSON.stringify({ channel, target })
+          body: JSON.stringify({ channel, target, ...displayedRevision(bodyEl) })
         });
-        if (resp.ok) showToast("Sent via " + channel + ".", true);
-        else { const e = await resp.json().catch(() => ({})); showToast("Send failed: " + (e.error || resp.status), false); }
-      } catch { showToast("Send failed.", false); }
-      renderToday();
+        if (!resp.ok) { const e = await resp.json().catch(() => ({})); throw new Error("Send failed: " + (e.error || resp.status)); }
+        showToast("Sent via " + channel + ".", true);
+        renderToday();
+      } catch (error) { showToast(error.message || "Send failed.", false); }
     });
   });
   revealDeepLinkedRecord("draft", "[data-draft]", "draft");

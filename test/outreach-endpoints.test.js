@@ -8,11 +8,11 @@ import { createDurableRuntime, createHostedInterface } from "../src/index.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
 
-async function bootApp() {
+async function bootApp(options = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "out-ep-"));
   process.env.OPENAGI_AUTH_TOKEN = ""; // local, no auth for the test
   const runtime = createDurableRuntime({ dataDir });
-  const app = createHostedInterface(runtime, { host: "127.0.0.1", port: 0 });
+  const app = createHostedInterface(runtime, { host: "127.0.0.1", port: 0, ...options });
   const listened = await app.listen();
   const base = listened.url ?? `http://127.0.0.1:${listened.port}`;
   return { runtime, app, base, dataDir };
@@ -57,6 +57,21 @@ test("GET /outreach/feed?since=N returns items after the cursor", async () => {
   assert.deepEqual(json.items.map((i) => i.title), ["C"]);
   assert.equal(json.cursor, runtime.outreach.nextSeq - 1);
   await app.close?.();
+});
+
+test("outreach config reports hub quiet hours in the configured time zone for On Call", async (t) => {
+  // 23:45 and 08:45 on the hub, despite the test process running in UTC.
+  let now = Date.parse("2026-11-20T07:45:00Z");
+  const { app, base, dataDir, runtime } = await bootApp({
+    proactiveNow: () => now, proactiveTimeZone: "America/Los_Angeles"
+  });
+  t.after(async () => { await app.close(); fs.rmSync(dataDir, { recursive: true, force: true }); });
+  const config = async () => (await fetch(`${base}/outreach/config`)).json();
+  assert.equal((await config()).quietNow, true);
+  now = Date.parse("2026-11-20T16:45:00Z");
+  assert.equal((await config()).quietNow, false);
+  runtime.fleetSupervisor.proactiveQuietHours = { start: "08:30", end: "09:00" };
+  assert.equal((await config()).quietNow, true);
 });
 
 test("GET /outreach/digest returns the current rollup or null", async () => {

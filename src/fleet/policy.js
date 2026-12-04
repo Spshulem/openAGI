@@ -303,11 +303,19 @@ function infraIntent(ctx) {
   }
   if (kind === "model-limit") {
     const model = modelName(thread);
+    const unavailable = /\bunknown provider for model\b|\bmodel_not_found\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b|\bnot\s+(?:found|available|supported)\b|\bdoes not exist\b/i.test(String(thread.error?.text ?? ""));
     return {
-      type: "ask", reason: "model limit; continue on the same model fails",
-      question: question(ctx, `${ctx.facts.label}: ${model} capped. Switch model?`,
-        `${model} limit hit on ${ctx.facts.label}. Resending continue on the same model will fail.`, ["switched", "wait"],
-        `limit:${thread.key}:model`, "limit")
+      type: "ask", reason: unavailable ? "model unavailable on provider; continue on the same model fails" : "model limit; continue on the same model fails",
+      question: question(
+        ctx,
+        unavailable ? `${ctx.facts.label}: ${model} unavailable. Switch model?` : `${ctx.facts.label}: ${model} capped. Switch model?`,
+        unavailable
+          ? `${model} is unavailable on this provider for ${ctx.facts.label}. Resending continue on the same model will fail.`
+          : `${model} limit hit on ${ctx.facts.label}. Resending continue on the same model will fail.`,
+        ["switched", "wait"],
+        `limit:${thread.key}:model`,
+        "limit"
+      )
     };
   }
   if (BACKOFF_KINDS.has(kind)) return backoffIntent(ctx, errorAt, kind);
@@ -1562,7 +1570,9 @@ function ciSummary(pr) {
 }
 
 function modelName(thread) {
-  const fromError = /reached your ([A-Za-z][\w.-]{0,20}) limit/i.exec(String(thread.error?.text ?? ""))?.[1];
+  const errText = String(thread.error?.text ?? "");
+  const fromError = /reached your ([A-Za-z][\w.-]{0,20}) limit/i.exec(errText)?.[1]
+    ?? /unknown provider for model\s+[`"']?([A-Za-z0-9._:/-]{2,40})[`"']?/i.exec(errText)?.[1]?.replace(/[.,;:!?]+$/, "");
   return fact(fromError || thread.meta?.model || "Model", 30);
 }
 

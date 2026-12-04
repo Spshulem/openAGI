@@ -508,7 +508,7 @@ final class VoiceTests: XCTestCase {
   }
 }
 
-private final class VoiceTestAudio: VoiceAudioDevice {
+final class VoiceTestAudio: VoiceAudioDevice {
   var onDrained: () -> Void = {}
   var onFailure: () -> Void = {}
   var onPCM: (() -> Void)?
@@ -517,8 +517,10 @@ private final class VoiceTestAudio: VoiceAudioDevice {
   var pendingPCM: [Data] = []
   var finishedItems: [String] = []
 
-  func start(onPCM: @escaping () -> Void) async throws { self.onPCM = onPCM }
-  func setCapturing(_ on: Bool) { capturing = on }
+  func startCapture(onPCM: @escaping () -> Void) throws {
+    self.onPCM = onPCM
+    capturing = true
+  }
   func drainCapturedPCM(stopping: Bool) -> [Data] {
     if stopping { capturing = false }
     let pending = pendingPCM
@@ -536,7 +538,7 @@ private final class VoiceTestAudio: VoiceAudioDevice {
 }
 
 @MainActor
-private final class VoiceTestSocket: VoiceSocket {
+final class VoiceTestSocket: VoiceSocket {
   var response: URLResponse? { nil }
   var messages: [URLSessionWebSocketTask.Message] = []
   var holdStart = false

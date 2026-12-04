@@ -3,12 +3,17 @@ import SwiftUI
 
 struct TrayLabel: View {
   @ObservedObject var state: AppState
+  @ObservedObject private var onCall = SupervisorOnCall.shared
 
   var body: some View {
     HStack(spacing: 2) {
       // Vector, drawn at the menu bar's backing scale; a template image, so
       // macOS tints it for light/dark menu bars like an SF Symbol.
       Image(nsImage: TrayLabel.menuIcon)
+      if onCall.enabled {
+        Image(systemName: onCall.statusIcon)
+          .accessibilityLabel("Supervisor On Call: \(onCall.status)")
+      }
       // Tiny status dot to the right when something needs attention.
       switch state.status {
       case .healthy, .unknown:
@@ -26,6 +31,7 @@ struct TrayLabel: View {
 
 struct TrayMenu: View {
   @ObservedObject var state: AppState
+  @ObservedObject private var onCall = SupervisorOnCall.shared
   @AppStorage(BusySendBehavior.defaultsKey) private var busySendBehavior = BusySendBehavior.default.rawValue
   // Observe CaptureSettings.shared so the Capture submenu re-renders when
   // `enabled` or `pausedUntil` flips — otherwise after Disable the label
@@ -48,6 +54,13 @@ struct TrayMenu: View {
   var body: some View {
     Group {
       headerSection
+      if onCall.enabled {
+        Divider()
+        Text("Supervisor On Call · \(onCall.status)")
+        Button(onCall.muted ? "Unmute Supervisor" : "Mute Supervisor") { onCall.toggleMute() }
+        Button("End On Call") { onCall.end() }
+        Button("Open Supervisor Chat…") { SupervisorWindowController.shared.show(channel: .general) }
+      }
       Divider()
       outreachSection
       tasksSection

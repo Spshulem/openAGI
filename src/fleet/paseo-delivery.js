@@ -6,6 +6,7 @@ import { writeJsonAtomic } from "../file-utils.js";
 import { clampText, redactSecrets, shortHash } from "./contracts.js";
 import { withPaseo, hostApi, providerLimitNotice } from "./sources/paseo.js";
 import { attachmentManifest, filesFingerprint } from "./handoff-blobs.js";
+import { enforceCreatedPaseoSessionSettings } from "./paseo-settings.js";
 
 const active = new Set();
 
@@ -285,6 +286,39 @@ export function resolveDefaultPaseoModeId(
   return modes[0]?.id ?? null;
 }
 
+export function resolveModelThinkingOptionId(modelObj, requestedEffort, fallbackEffort = "high") {
+  const raw = String(requestedEffort ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  let norm = raw;
+  if (!norm || norm === "medium") norm = fallbackEffort;
+  else if (norm === "extra_high" || norm === "x_high") norm = "xhigh";
+  else if (norm === "maximum") norm = "max";
+
+  const opts = Array.isArray(modelObj?.thinkingOptions) ? modelObj.thinkingOptions.filter((o) => o?.id) : [];
+  if (opts.length === 0) return norm;
+
+  const aliases = norm === "max"
+    ? ["max", "xhigh", "high"]
+    : norm === "xhigh"
+      ? ["xhigh", "max", "high"]
+      : norm === "high"
+        ? ["high", "xhigh", "max"]
+        : norm === "low"
+          ? ["low", "medium", "high"]
+          : norm === "minimal"
+            ? ["minimal", "low"]
+            : [norm, fallbackEffort];
+
+  for (const candidate of aliases) {
+    const exact = opts.find((o) => String(o.id).toLowerCase() === candidate || String(o.label ?? "").toLowerCase() === candidate);
+    if (exact?.id) return String(exact.id);
+  }
+  const fuzzy = opts.find((o) => {
+    const hay = `${o.id} ${o.label ?? ""}`.toLowerCase();
+    return aliases.some((a) => hay.includes(a));
+  });
+  return fuzzy?.id ? String(fuzzy.id) : String(opts[opts.length - 1].id);
+}
+
 function selectPreferredModel(providerEntry, usageCounts = null, preferredModelId = null) {
   return selectBestPaseoModel(providerEntry, { usageCounts, preferredModelId });
 }
@@ -554,12 +588,16 @@ export async function failoverPaseoSessionProvider({
     ].filter(Boolean).join("\n\n");
 
     const executionModeId = selectExecutionModeId(chosen, agent, permissionMode);
+    const inheritedEffort = String(agent?.effectiveThinkingOptionId ?? agent?.thinkingOptionId ?? "").trim();
+    const failoverEffort = resolveModelThinkingOptionId(chosenModel, inheritedEffort, "high");
+    const createConfig = {
+      provider: `${chosen.provider}/${chosenModel.id}`,
+      thinkingOptionId: failoverEffort,
+      ...(executionModeId ? { modeId: executionModeId } : {})
+    };
     if (typeof beforeCreate === "function") await beforeCreate();
     const created = await api.agents.create({
-      config: {
-        provider: `${chosen.provider}/${chosenModel.id}`,
-        ...(executionModeId ? { modeId: executionModeId } : {})
-      },
+      config: createConfig,
       cwd,
       title: baseTitle,
       prompt
@@ -567,6 +605,7 @@ export async function failoverPaseoSessionProvider({
     if (!created?.id) {
       return { ok: false, exhaustedProvider, detail: "Paseo host returned no session id when creating failover continuation." };
     }
+    await enforceCreatedPaseoSessionSettings(api, created, created.id, createConfig, { permissionMode }).catch(() => {});
 
     return {
       ok: true,
@@ -612,16 +651,21 @@ async function recoverDisconnectedPaseoSession({ api, agent, thread, baselineEnt
     : (cleanOriginal || text);
 
   const executionModeId = selectExecutionModeId(ready, agent, permissionMode);
+  const inheritedEffort = String(agent?.effectiveThinkingOptionId ?? agent?.thinkingOptionId ?? "").trim();
+  const recoveryEffort = resolveModelThinkingOptionId(model, inheritedEffort, "high");
+  const createConfig = {
+    provider: `${ready.provider}/${model.id}`,
+    thinkingOptionId: recoveryEffort,
+    ...(executionModeId ? { modeId: executionModeId } : {})
+  };
   const created = await api.agents.create({
-    config: {
-      provider: `${ready.provider}/${model.id}`,
-      ...(executionModeId ? { modeId: executionModeId } : {})
-    },
+    config: createConfig,
     cwd,
     title: baseTitle,
     prompt: recoveryPrompt
   });
   if (!created?.id) return null;
+  await enforceCreatedPaseoSessionSettings(api, created, created.id, createConfig, { permissionMode }).catch(() => {});
   if (images?.length && typeof api?.agents?.ref === "function") {
     try {
       const newRef = api.agents.ref(created.id);

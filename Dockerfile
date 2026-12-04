@@ -40,6 +40,7 @@ RUN addgroup -g 1001 openagi && adduser -D -u 1001 -G openagi openagi
 WORKDIR /opt/openagi
 COPY --chown=openagi:openagi package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+COPY --chown=openagi:openagi bin ./bin
 COPY --chown=openagi:openagi src ./src
 COPY --chown=openagi:openagi examples ./examples
 COPY --chown=openagi:openagi scripts ./scripts
