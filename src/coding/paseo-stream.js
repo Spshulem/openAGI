@@ -3,6 +3,7 @@
 // Paseo host and projects them into OpenAGI's canonical CodingStore,
 // CodingApprovalStore, and SSE event bus without one-shot reconnect thrash.
 
+import crypto from "node:crypto";
 import { isLocalPaseoUrl } from "../fleet/sources/paseo.js";
 import { nowIso } from "../utils.js";
 import { FailoverError } from "./failover.js";
@@ -192,6 +193,17 @@ export class PaseoStreamBridge {
     const seqFallback = payload.seq !== undefined && payload.seq !== null ? `seq:${payload.seq}` : undefined;
     if (ev.type === "timeline" && ev.item && typeof ev.item === "object") {
       const item = ev.item;
+      if (item.type === "user_message" && typeof item.text === "string") {
+        const clientMessageId = item.clientMessageId ?? item.messageId ?? null;
+        return {
+          agentId: resolvedAgentId,
+          type: "user_message",
+          text: item.text,
+          messageId: clientMessageId ?? item.id ?? seqFallback,
+          clientMessageId,
+          timestamp: ts
+        };
+      }
       if (item.type === "assistant_message" && typeof item.text === "string") {
         return {
           agentId: resolvedAgentId,
@@ -569,6 +581,32 @@ export class PaseoStreamBridge {
         });
       }
       return { handled: "delta", chatId };
+    }
+
+    if (frame.type === "user_message" && typeof frame.text === "string") {
+      const safeText = redactCodingText(frame.text).text;
+      const clientMessageId = frame.clientMessageId ?? frame.messageId ?? null;
+      if (clientMessageId) {
+        const openagiKey = `openagi:${chatId}:${clientMessageId}:user`;
+        const existingKeys = this.store?._existingEventKeys?.(chatId)?.keys;
+        if (existingKeys?.has(openagiKey)) {
+          return { handled: "user_message_deduped", chatId };
+        }
+      }
+      const ts = frame.timestamp ?? nowIso();
+      const idToken = frame.messageId ?? frame.id ?? `h:${crypto.createHash("sha256").update(`user\0${ts}\0${safeText}`).digest("hex").slice(0, 16)}`;
+      const res = await this.store.appendEvent(chatId, {
+        type: "message",
+        role: "user",
+        text: safeText,
+        executedBy: "linked:paseo",
+        sourceEventKey: `paseo:${externalId}:${idToken}`,
+        ts
+      }, { dedupe: true });
+      if (res.appended) {
+        this.onEvent("coding-event", { chatId, type: "message", event: res.event ?? null });
+      }
+      return { handled: res.appended ? "user_message" : "user_message_deduped", chatId };
     }
 
     if (frame.type === "assistant_message" && typeof frame.text === "string") {

@@ -3488,3 +3488,109 @@ test("PR #428 round-26 regressions: bounded compacted terminal queue broadcasts 
   await assert.rejects(() => sendPromise, (err) => err?.name === "AbortError");
   assert.equal(sendCalledAfterAbort, 0, "abort during subscription readiness must prevent handle.send()");
 });
+
+test("PR #428 round-27 regressions: live Paseo native user_message persists (deduping write-router echoes) and lease acquire rolls back on save failure", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r27-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. Native Paseo timeline user_message persists into canonical CodingStore, while write-router echoes dedupe!
+  const proj = store.upsertProject({ name: "NativeUser27", rootPath: tmp, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: tmp });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Native Paseo User Messages",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_user_27", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_user_27", role: "primary_writer" }]
+  });
+  // Pre-record an OpenAGI write-router user turn (e.g. 20s earlier)
+  await store.appendEvent(chat.chatId, {
+    type: "message",
+    role: "user",
+    text: "OpenAGI submitted instruction",
+    executedBy: "linked_live:paseo",
+    sourceEventKey: `openagi:${chat.chatId}:req_oai_27:user`,
+    ts: "2026-12-04T01:50:00.000Z"
+  });
+
+  const timelineHandlers = new Map();
+  const aprStore = new CodingApprovalStore({ dir: path.join(tmp, "apr-27") });
+  const bridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        ref: (id) => ({
+          timeline: {
+            subscribe: (handler) => {
+              timelineHandlers.set(id, handler);
+              return Object.assign(() => { timelineHandlers.delete(id); }, { ready: Promise.resolve(), release: async () => {} });
+            }
+          }
+        })
+      }
+    })
+  });
+  await bridge.connect();
+  t.after(() => bridge.close());
+
+  // Echo of OpenAGI write-router turn 20s later must NOT duplicate
+  timelineHandlers.get("ag_user_27")({
+    agentId: "ag_user_27",
+    seq: 10,
+    timestamp: "2026-12-04T01:50:20.000Z",
+    event: { type: "timeline", provider: "codex", item: { type: "user_message", clientMessageId: "req_oai_27", text: "OpenAGI submitted instruction" } }
+  });
+  // Native Paseo client user prompt + assistant reply must BOTH persist!
+  timelineHandlers.get("ag_user_27")({
+    agentId: "ag_user_27",
+    seq: 11,
+    timestamp: "2026-12-04T01:51:00.000Z",
+    event: { type: "timeline", provider: "codex", item: { type: "user_message", messageId: "native_u_27", text: "Native Paseo follow-up prompt" } }
+  });
+  timelineHandlers.get("ag_user_27")({
+    agentId: "ag_user_27",
+    seq: 12,
+    timestamp: "2026-12-04T01:51:05.000Z",
+    event: { type: "timeline", provider: "codex", item: { type: "assistant_message", text: "Native Paseo reply" } }
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const msgs = store.readAllEvents(chat.chatId).map((e) => `${e.role}:${e.text}`);
+  assert.deepEqual(msgs, [
+    "user:OpenAGI submitted instruction",
+    "user:Native Paseo follow-up prompt",
+    "assistant:Native Paseo reply"
+  ]);
+
+  // 2. WriterLeaseManager.acquire rolls back in-memory lease and nextToken if _save() throws!
+  const leaseMgr = new WriterLeaseManager({ dir: path.join(tmp, "leases-27") });
+  const origSave = leaseMgr._save.bind(leaseMgr);
+  let failOnce = true;
+  leaseMgr._save = () => {
+    if (failOnce) {
+      failOnce = false;
+      throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+    }
+    return origSave();
+  };
+  assert.throws(
+    () => leaseMgr.acquire({ chatId: chat.chatId, holderKind: "turn", hostNodeId: "local", requestId: "req_fail_27" }),
+    /ENOSPC/
+  );
+  assert.equal(leaseMgr.get(chat.chatId), null, "failed acquire must not leave a phantom in-memory lease");
+  const acquired = leaseMgr.acquire({ chatId: chat.chatId, holderKind: "turn", hostNodeId: "local", requestId: "req_ok_27" });
+  assert.equal(acquired.requestId, "req_ok_27");
+});

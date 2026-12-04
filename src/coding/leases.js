@@ -83,9 +83,18 @@ export class WriterLeaseManager {
       acquiredAt: new Date(nowMs).toISOString(),
       expiresAt: new Date(nowMs + Math.max(1000, ttlMs)).toISOString()
     };
+    const prevLease = this.leases.get(chatId);
+    const prevNextToken = this.nextToken;
     this.nextToken += 1;
     this.leases.set(chatId, lease);
-    this._save();
+    try {
+      this._save();
+    } catch (err) {
+      this.nextToken = prevNextToken;
+      if (prevLease) this.leases.set(chatId, prevLease);
+      else this.leases.delete(chatId);
+      throw err;
+    }
     return { ...lease, reentrant: false };
   }
 
@@ -106,9 +115,15 @@ export class WriterLeaseManager {
     if (!active || active.leaseId !== leaseId) {
       throw new LeaseConflictError("lease_lost", `Lease ${leaseId} is no longer active for chat ${chatId}.`);
     }
+    const prevExpiresAt = active.expiresAt;
     active.expiresAt = new Date(this.now() + Math.max(1000, ttlMs)).toISOString();
     this.leases.set(chatId, active);
-    this._save();
+    try {
+      this._save();
+    } catch (err) {
+      active.expiresAt = prevExpiresAt;
+      throw err;
+    }
     return { ...active };
   }
 
@@ -118,7 +133,12 @@ export class WriterLeaseManager {
     if (leaseId && existing.leaseId !== leaseId) return false;
     if (fencingToken != null && existing.fencingToken !== fencingToken) return false;
     this.leases.delete(chatId);
-    this._save();
+    try {
+      this._save();
+    } catch (err) {
+      this.leases.set(chatId, existing);
+      throw err;
+    }
     return true;
   }
 
