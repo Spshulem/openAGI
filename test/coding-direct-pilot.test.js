@@ -2971,3 +2971,73 @@ test("PR #429 round-18 regressions: shutdown cancellation resolving with interru
     ["Long streamed answer."]
   );
 });
+
+test("PR #429 round-19 regression: direct-to-native reconciliation persists consumed match identities across store restarts", async (t) => {
+  const { runImport } = await import("../src/coding/importers/index.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-direct-r19-"));
+  const dataDir = path.join(tmp, "data");
+  const workDir = path.join(tmp, "repo");
+  fs.mkdirSync(workDir, { recursive: true });
+  const store1 = new CodingStore({ dataDir });
+  await store1.ready;
+  t.after(async () => {
+    await store1.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store1.upsertProject({ name: "DirectPersist19", rootPath: workDir, hostNodeId: "local" });
+  const ws = store1.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: workDir });
+  const sid = "019b0000-0000-7000-8000-000000000919";
+  const chat = store1.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Persist Direct Reconciliation",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", externalRef: `direct:codex:${sid}`, mode: "direct_owned", nativeSessionId: sid },
+    provenance: [{ sourceKind: "codex", hostNodeId: "local", externalId: sid, role: "primary_writer" }]
+  });
+  await store1.appendEvent(chat.chatId, {
+    type: "message",
+    role: "assistant",
+    text: "Done.",
+    sourceChannel: "direct:codex",
+    sourceEventKey: `openagi:${chat.chatId}:req_r19:assistant`,
+    ts: "2026-12-03T10:00:00.000Z"
+  });
+
+  const codexHome = path.join(tmp, "codex-r19");
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "03");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  const rolloutPath = path.join(rolloutDir, `rollout-2026-12-03T10-00-00-${sid}.jsonl`);
+  fs.writeFileSync(
+    rolloutPath,
+    [
+      JSON.stringify({ type: "session_meta", timestamp: "2026-12-03T10:00:00.000Z", payload: { id: sid, cwd: workDir } }),
+      JSON.stringify({ type: "response_item", timestamp: "2026-12-03T10:00:35.000Z", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done." }] } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  // First import reconciles the direct "Done." against the first native rollout entry
+  const imp1 = await runImport({ store: store1, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  assert.equal(imp1.counts.eventsAppended, 0);
+  await store1.close();
+
+  // Reopen store after restart, then append a genuinely new native "Done." a day later
+  const store2 = new CodingStore({ dataDir });
+  await store2.ready;
+  t.after(() => store2.close());
+  fs.appendFileSync(
+    rolloutPath,
+    `${JSON.stringify({ type: "response_item", timestamp: "2026-12-04T10:00:00.000Z", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done." }] } })}\n`,
+    "utf8"
+  );
+
+  const imp2 = await runImport({ store: store2, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  assert.equal(imp2.counts.eventsAppended, 1, "new native 'Done.' a day later after store restart must NOT be consumed by already-reconciled direct reply");
+  assert.deepEqual(
+    store2.readAllEvents(chat.chatId).filter((e) => e.role === "assistant").map((e) => e.text),
+    ["Done.", "Done."]
+  );
+});
