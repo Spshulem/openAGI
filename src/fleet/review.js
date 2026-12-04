@@ -328,6 +328,7 @@ function questionEntry(question, context) {
     options: question.options ?? [],
     prRef: question.prRef ?? null,
     createdAt: question.createdAt ?? null,
+    agentAskedAt: question.agentAskedAt ?? null,
     // When the agent asked (the supervisor's first sight for its own
     // questions): an owner reply before this answers something else.
     askedAt: question.agentAskedAt ?? question.createdAt ?? null,
@@ -445,13 +446,17 @@ function askedAfterAttachedPrClosed(entry, reason) {
     .filter((ms) => Number.isFinite(ms));
   if (!closedPrTimes.length) return false;
   const latestPrClosedMs = Math.max(...closedPrTimes);
-  const questionAskMs = Date.parse(entry.askedAt || "");
+  const explicitAskMs = Date.parse(entry.agentAskedAt || "");
+  const fallbackAskMs = Date.parse(entry.askedAt || "");
   return (entry.threads ?? []).some((thread) => {
-    // Prefer the agent's own last message timestamp so a card opened later by
-    // the Supervisor on an already-merged thread never impersonates a fresh
-    // post-merge agent ask.
+    // Honor an explicit `agentAskedAt` when recorded; otherwise prefer the
+    // agent's own last message timestamp over card creation time so a card
+    // opened later by the Supervisor on an already-merged thread never
+    // impersonates a fresh post-merge agent ask.
     const agentMs = Date.parse(thread?.lastAgentAt || "");
-    const askMs = Number.isFinite(agentMs) ? agentMs : questionAskMs;
+    const askMs = Number.isFinite(explicitAskMs)
+      ? explicitAskMs
+      : (Number.isFinite(agentMs) ? agentMs : fallbackAskMs);
     if (!Number.isFinite(askMs) || askMs <= latestPrClosedMs) return false;
     const userMs = Date.parse(thread?.lastUser?.at || "");
     if (Number.isFinite(userMs) && userMs > askMs) return false;

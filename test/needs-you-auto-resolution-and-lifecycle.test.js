@@ -11,7 +11,7 @@ import {
   isSafeReadOnlyCommand,
   isSafeWorkspaceFileChange
 } from "../src/fleet/precedent-memory.js";
-import { paseoThread } from "../src/fleet/sources/paseo.js";
+import { createPaseoSource, paseoThread } from "../src/fleet/sources/paseo.js";
 import { classifyThread } from "../src/fleet/classify.js";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
 import { createDecisionsKeepAliveGate } from "../src/fleet/decisions-gate.js";
@@ -138,7 +138,16 @@ test("safe read-only multiline, git merge-base, kubectl get, and in-workspace Co
   assert.equal(isSafeReadOnlyCommand("command -v ci-verify || true; ls -l /home/dev/bin/ci-verify 2>/dev/null || true"), true);
   assert.equal(isSafeReadOnlyCommand("command rm -rf /tmp/foo"), false);
   assert.equal(isSafeReadOnlyCommand("git tag -a v0.0.99 -m release"), false);
+  assert.equal(isSafeReadOnlyCommand("git tag --sort=refname v1.2.3"), false);
+  assert.equal(isSafeReadOnlyCommand("git tag v1.2.3"), false);
+  assert.equal(isSafeReadOnlyCommand("git tag"), true);
   assert.equal(isSafeReadOnlyCommand("git tag -l 'v0.0.*'"), true);
+  assert.equal(isSafeReadOnlyCommand("git tag --list --sort=-v:refname 'v0.0.*'"), true);
+  assert.equal(isSafeReadOnlyCommand("date -u +%Y-%m-%dT%H:%M:%SZ"), true);
+  assert.equal(isSafeReadOnlyCommand("date -Iseconds"), true);
+  assert.equal(isSafeReadOnlyCommand("date -s 20300101"), false);
+  assert.equal(isSafeReadOnlyCommand("date --set='2030-01-01'"), false);
+  assert.equal(isSafeReadOnlyCommand("date 010100002030"), false);
 
   // In-workspace file edits: safe docs/tests/worktree pass, sensitive/dotfile/escaping paths fail.
   const wtThread = { branch: "feat/check", meta: { paseoCwd: "/work/worktrees/app/feature-check" } };
@@ -237,6 +246,38 @@ test("paseoThread detects mid-tool interruptions as aborted/stopped and decision
   assert.equal(verdicts.get(thread.key)?.action, "send");
   assert.equal(capturedInput.candidates[0].interrupted_mid_work, true);
   assert.match(capturedInput.candidates[0].initial_goal, /recording pipeline issues/);
+
+  // Verify createPaseoSource preserves rejected-tool interruptions before filtering tool events from cache.
+  const rejectedAgent = {
+    id: "tool-reject-1",
+    title: "Tool rejection scan",
+    status: "idle",
+    provider: "claude",
+    cwd: "/work/webapp",
+    updatedAt: "2026-12-04T19:00:00.000Z",
+    lastUserMessageAt: "2026-12-04T18:50:00.000Z"
+  };
+  const rejectedTimeline = [
+    { timestamp: "2026-12-04T18:50:00.000Z", item: { type: "user_message", text: "Check deployment health" } },
+    { timestamp: "2026-12-04T18:55:00.000Z", item: { type: "assistant_message", text: "Checking now." } },
+    { timestamp: "2026-12-04T19:00:00.000Z", item: { type: "tool_result", status: "rejected", text: "Tool call rejected by user" } }
+  ];
+  const fakeFactory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "srv_local" }, hosts: [] }) },
+    agents: {
+      list: async () => ({ entries: [{ agent: rejectedAgent }], pageInfo: { hasMore: false, nextCursor: null } }),
+      ref: () => ({
+        timeline: { refetch: async () => ({ agent: rejectedAgent, entries: rejectedTimeline }) }
+      })
+    }
+  });
+  const listPaseo = createPaseoSource({ factory: fakeFactory });
+  const scanned = await listPaseo(resolveFleetConfig({ OPENAGI_FLEET_PASEO: "1" }));
+  assert.equal(scanned.length, 1);
+  assert.equal(scanned[0].agentStatus, "aborted");
+  assert.equal(scanned[0].meta.interruptedTool, true);
 });
 
 test("review.js allows closing stale idle-report cards on merged PRs and portfolio.js skips self/merged threads", async () => {
@@ -387,11 +428,16 @@ test("session lifecycle audit classifies every unarchived session with zero purg
   assert.equal(audit.counts.stalled_needs_nudge, 1);
   assert.equal(audit.counts.ready_to_archive, 2);
 
-  // Verify standalone classifySessionLifecycle respects clearing a tag.
+  // Verify standalone classifySessionLifecycle respects clearing a tag and checks Active Work `state` field.
   store.setSessionTag("paseo:srv.ongoing", null);
   assert.equal(store.sessionTagFor("paseo:srv.ongoing"), null);
   const reclass = classifySessionLifecycle(allDiscoveredThreads.get("paseo:srv.ongoing"), { now: nowMs });
   assert.equal(reclass.status, "ready_to_archive");
+  const dormantWithActiveGoal = classifySessionLifecycle(allDiscoveredThreads.get("paseo:srv.dormant-20d"), {
+    activeGoal: { state: "active", outcomeVerified: false, goal: "Ship billing fix" },
+    now: nowMs
+  });
+  assert.equal(dormantWithActiveGoal.status, "stalled_needs_nudge");
 });
 
 test("Auto tick auto-approves already-open safe CodexBash prompts and filters passive wait-only cards", async (t) => {

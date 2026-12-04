@@ -21,8 +21,8 @@ const CODE_RETIRE_MS = 24 * 60 * 60_000;
 const OWNER_INTENT_MAX = 64 * 1024;
 
 export class PendingActionStore {
-  constructor({ dir, now = () => Date.now(), randomInt = crypto.randomInt } = {}) {
-    this.dir = dir ?? path.join(resolveDataDir(), "pending-actions");
+  constructor({ dir, dataDir, now = () => Date.now(), randomInt = crypto.randomInt } = {}) {
+    this.dir = dir ?? (dataDir ? path.join(dataDir, "pending-actions") : path.join(resolveDataDir(), "pending-actions"));
     this.now = now;
     this.randomInt = randomInt;
     ensureDir(this.dir);

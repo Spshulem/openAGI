@@ -420,14 +420,26 @@ function detectInterruptedTurn(agent, entries) {
   return lastInterrupt;
 }
 
-export function paseoThread(agent, serverId, entries = [], historyKnown = true, { planArtifactPath = null, workspaceMeta = null, sleepingActive = false, silentStuck = false, lastProgressAt = null } = {}) {
+export function paseoThread(agent, serverId, entries = [], historyKnown = true, { planArtifactPath = null, workspaceMeta = null, sleepingActive = false, silentStuck = false, lastProgressAt = null, interruptedTurn: precomputedInterruptedTurn = null } = {}) {
   const messages = entries.filter(e => ["user_message", "assistant_message"].includes(e.item?.type));
   const users = messages.filter(e => e.item.type === "user_message" && !INTERRUPTED_USER_RE.test(String(e.item.text ?? "").trim()));
   const owner = users.findLast(e => !e.item.text?.startsWith(SUPERVISOR_PREFIX));
   const firstOwner = users.find(e => !e.item.text?.startsWith(SUPERVISOR_PREFIX));
   const supervisor = users.findLast(e => e.item.text?.startsWith(SUPERVISOR_PREFIX));
   const assistant = messages.findLast(e => e.item.type === "assistant_message");
-  const interruptedTurn = detectInterruptedTurn(agent, entries);
+  const directInterruptedTurn = detectInterruptedTurn(agent, entries);
+  const precomputedValid = Boolean(
+    precomputedInterruptedTurn
+    && !agent?.activeTurn
+    && !["running", "initializing"].includes(agent?.status)
+    && !messages.some((e) => {
+      if (e.item.type === "user_message" && INTERRUPTED_USER_RE.test(String(e.item.text ?? "").trim())) return false;
+      const eMs = Date.parse(e?.timestamp ?? "");
+      const aMs = Date.parse(precomputedInterruptedTurn.abortedAt ?? "");
+      return Number.isFinite(eMs) && Number.isFinite(aMs) && eMs > aMs;
+    })
+  );
+  const interruptedTurn = directInterruptedTurn ?? (precomputedValid ? precomputedInterruptedTurn : null);
   const aliases = [];
   const rawSource = String(agent.labels?.["migration.source"] ?? "").trim().toLowerCase();
   const sourceId = agent.labels?.["migration.sourceId"];
@@ -688,6 +700,10 @@ export function createPaseoSource({ factory } = {}) {
                 }
               }
             }
+            // Detect mid-tool interruptions BEFORE filtering tool events out of
+            // the bounded message cache so rejected/cancelled tool turns are
+            // preserved across cached scans.
+            const interruptedTurn = detectInterruptedTurn(row.agent, history.entries);
             // Cache bounded messages and provider errors, never tool output or
             // images. Dropping error items hides failures from the next scan.
             const entries = history.entries.filter(e => ["user_message", "assistant_message", "error"].includes(e.item?.type))
@@ -698,7 +714,7 @@ export function createPaseoSource({ factory } = {}) {
             // Silence is measured across every fetched event (tool calls
             // included), not just the bounded message excerpts above.
             const latestEventMs = Math.max(0, ...history.entries.map(e => Date.parse(e?.timestamp ?? "") || 0));
-            cache.set(key, { attempted: Date.now(), stamp: row.agent.updatedAt, entries, planArtifactPath, latestEventMs });
+            cache.set(key, { attempted: Date.now(), stamp: row.agent.updatedAt, entries, planArtifactPath, latestEventMs, interruptedTurn });
             if (latestEventMs > 0) progress.set(key, { latestEventMs, fetchedAt: Date.now() });
           } catch { /* uncertain history stays excluded and is tried later */ }
         }));
@@ -738,7 +754,8 @@ export function createPaseoSource({ factory } = {}) {
           workspaceMeta,
           sleepingActive,
           silentStuck,
-          lastProgressAt: lastProgressMs > 0 ? new Date(lastProgressMs).toISOString() : null
+          lastProgressAt: lastProgressMs > 0 ? new Date(lastProgressMs).toISOString() : null,
+          interruptedTurn: known ? history?.interruptedTurn ?? null : null
         });
         row.meta.isLocalHost = Boolean(selfIsLocal && id === directory.self?.serverId);
         return row;

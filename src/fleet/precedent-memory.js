@@ -61,7 +61,7 @@ export const HARD_RED_LINE_RULES = Object.freeze([
 const SAFE_READONLY_BINS = new Set([
   "rg", "grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "ls", "pwd", "echo", "printf",
   "which", "stat", "file", "jq", "cut", "sort", "uniq", "tr", "basename", "dirname", "realpath",
-  "df", "du", "ps", "pgrep", "uname", "sw_vers", "date", "diff"
+  "df", "du", "ps", "pgrep", "uname", "sw_vers", "diff"
 ]);
 
 const DANGEROUS_ENV_VARS = /^(?:PATH|LD_[A-Z0-9_]*|DYLD_[A-Z0-9_]*|NODE_OPTIONS|BASH_ENV|ENV|PROMPT_COMMAND|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EXTERNAL_DIFF|PYTHONPATH|RUBYOPT|PERL5OPT)=/i;
@@ -484,6 +484,25 @@ function isAllowedReadOnlySegment(cmd, args) {
   if (SAFE_READONLY_BINS.has(cmd)) {
     return !(MUTATING_OPTIONS[cmd]?.(args));
   }
+  if (cmd === "date") {
+    // Only display-only forms of `date` are safe: reject `-s`/`--set`,
+    // `-f`/`--file`, and any positional clock-setting timestamp (`MMDDhhmm...`);
+    // positional arguments must start with `+` (`+FORMAT`).
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === "--") return false;
+      if (a === "-d" || a === "--date" || a === "-r" || a === "--reference") {
+        if (i + 1 >= args.length) return false;
+        i += 1;
+        continue;
+      }
+      if (/^--(?:date|reference)=/.test(a)) continue;
+      if (/^(?:-u|--utc|--universal|-R|--rfc-email|--rfc-2822|-I(?:date|hours|minutes|seconds|ns)?|--iso-8601(?:=.*)?|--rfc-3339(?:=.*)?)$/.test(a)) continue;
+      if (a.startsWith("+")) continue;
+      return false;
+    }
+    return true;
+  }
   if (cmd === "sed") {
     if (args.some((a) => /^-(?:[A-Za-z]*[if]|-in-place|-file)/i.test(a))) return false;
     if (!args.includes("-n")) return false;
@@ -516,8 +535,24 @@ function isAllowedReadOnlySegment(cmd, args) {
     }
     if (sub === "tag") {
       const rest = args.slice(subIdx + 1);
-      if (rest.some((a) => /^-(?:a|s|u|d|f|m|F|v)$|^--(?:annotate|sign|local-user|delete|force|message|file|verify|cleanup|edit)/i.test(a))) return false;
-      return rest.length === 0 || rest.some((a) => /^-(?:l|n\d*)$|^--(?:list|sort|contains|no-contains|merged|no-merged|points-at)(?:=|$)/i.test(a));
+      if (rest.length === 0) return true;
+      // Strict allowlist for read-only listing mode: require explicit `-l`/`--list`,
+      // and allow only known display/filter flags (rejecting `-a`, `-d`, `-f`, `-m`,
+      // `-s`, short-flag clusters, or bare `--sort` tag creation).
+      let hasListFlag = false;
+      for (let i = 0; i < rest.length; i += 1) {
+        const a = rest[i];
+        if (a === "-l" || a === "--list") { hasListFlag = true; continue; }
+        if (a === "--") return false;
+        if (["--sort", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format", "-n"].includes(a)) {
+          if (i + 1 >= rest.length) return false;
+          i += 1;
+          continue;
+        }
+        if (/^(?:-n\d+|-i|--ignore-case|--(?:sort|contains|no-contains|merged|no-merged|points-at|format|color)(?:=.*)?)$/.test(a)) continue;
+        if (a.startsWith("-")) return false;
+      }
+      return hasListFlag;
     }
     return true;
   }

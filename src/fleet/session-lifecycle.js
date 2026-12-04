@@ -55,8 +55,10 @@ export function classifySessionLifecycle(
   }
 
   const normalizedTag = String(ownerTag?.tag ?? ownerTag ?? "").trim().toLowerCase();
+  const goalState = String(activeGoal?.state ?? activeGoal?.status ?? "").trim().toLowerCase();
+  const goalOpen = Boolean(activeGoal && !activeGoal.archivedAt && goalState !== "done");
   const isStanding = normalizedTag === "standing_project"
-    || activeGoal?.kind === "standing"
+    || (activeGoal?.kind === "standing" && goalOpen)
     || isSelfThread(thread, config);
 
   // 1. Active / running / waiting on CI always stays "active" (even for standing projects).
@@ -156,7 +158,7 @@ export function classifySessionLifecycle(
     || threadState === "pr-not-ready"
     || threadState === "infra-blocked"
     || (prState === "OPEN" && !prIsDraft)
-    || (activeGoal && activeGoal.status === "active" && !activeGoal.outcomeVerified)
+    || (goalOpen && !activeGoal.outcomeVerified)
   ) {
     const reason = thread?.meta?.interruptedTool || agentStatus === "aborted"
       ? "turn interrupted mid-work"
