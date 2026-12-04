@@ -33,9 +33,9 @@ const OWNER_STOP_CONTINUATION_RE = /\b(?:(?:do\s+not|don['’]?t|never|stop)\s+(
 const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|lookup|probe|unblock|rebase|sync)|check\s+succeeded|i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|unblocked\s+(?:it|the\s+check))\b/i;
 const DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|redeployed\b|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod))\b/i;
 const DEPLOY_NOT_STARTED_RE = /\b(?:deploy(?:ment)?\s+(?:has\s+not\s+started|hasn['’]?t\s+started|never\s+started|not\s+(?:yet\s+)?(?:started|done|run|completed))|not\s+(?:yet\s+)?deployed|qa\s+passed\s+locally|tested\s+locally\s+only)\b/i;
-const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|verified\s+(?:end[- ]to[- ]end|on\s+staging|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
+const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|qa\s+(?:found|caught|hit)\s+(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)|verified\s+(?:end[- ]to[- ]end|on\s+staging|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
 const QA_NOT_STARTED_RE = /\bqa\s+(?:has\s+not|hasn['’]?t|not\s+yet)\s+(?:started|begun|run|completed|passed|been\s+(?:run|started|completed))\b/i;
-const QA_BUGS_FOUND_RE = /\b(?:qa\s+(?:found|caught|failed|hit)|(?<!\b(?:0|zero|no)\s+)(?:bugs?|regressions?)\s+(?:found|remaining|during\s+qa)|failed\s+(?:on\s+staging|during\s+qa|live\s+qa)|still\s+broken\s+on\s+staging|regression\s+found\s+in\s+qa)\b/i;
+const QA_BUGS_FOUND_RE = /\b(?:qa\s+(?:failed\b|(?:found|caught|hit)(?!\s+(?:0|zero|no)\b))|(?<!\b(?:0|zero|no)\s+)(?:bugs?|regressions?)\s+(?:found|remaining|during\s+qa)|failed\s+(?:on\s+staging|during\s+qa|live\s+qa)|still\s+broken\s+on\s+staging|regression\s+found\s+in\s+qa)\b/i;
 const GLOBAL_ROLLOUT_DONE_RE = /\b(?:enabled|turned\s+on|rolled\s+out)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)\b/i;
 const GLOBAL_ROLLOUT_NEGATED_PREFIX_RE = /\b(?:not(?:\s+yet)?|hasn['’]?t|haven['’]?t|wasn['’]?t|isn['’]?t|aren['’]?t|won['’]?t|didn['’]?t|never|cannot|can['’]?t|awaiting|pending|ready\s+to|before|still\s+needs?\s+to|needs?\s+(?:owner\s+)?(?:approval|sign-?off)|should\s+not|will\s+not)\b/i;
 const PUBLIC_STORE_INTENT_RE = /\b(?:app\s+store|play\s+store|slack\s+(?:marketplace|app\s+directory|submission)|resubmit\s+(?:your\s+)?app|submit\s+(?:for|to)\s+(?:app\s+store\s+|play\s+store\s+|slack\s+)?review|waiting\s+for\s+review)\b/i;
@@ -265,6 +265,7 @@ export function deriveGoalContract(
   const ownerStoppedContinuation = OWNER_STOP_CONTINUATION_RE.test(latestOwnerText)
     || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.goal ?? "")
     || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.doneCriteria ?? "");
+  const deployScopeText = goalChanged && activeGoal?.goal ? intentForWorkflow : combinedIntent;
   const deployRevoked = localOnly
     || NO_DEPLOY_APPROVED_RE.test(latestOwnerText)
     || NO_DEPLOY_APPROVED_RE.test(activeGoal?.goal ?? "")
@@ -272,9 +273,9 @@ export function deriveGoalContract(
   const deployAuthorized = deployRevoked
     ? false
     : Boolean(
-      (AUTHORIZED_DEPLOY_RE.test(latestOwnerText) && !NO_DEPLOY_APPROVED_RE.test(latestOwnerText))
-      || existingContract?.deployAuthorized
-      || (AUTHORIZED_DEPLOY_RE.test(combinedIntent) && !NO_DEPLOY_APPROVED_RE.test(combinedIntent))
+      (!goalChanged && AUTHORIZED_DEPLOY_RE.test(latestOwnerText) && !NO_DEPLOY_APPROVED_RE.test(latestOwnerText))
+      || (!goalChanged && existingContract?.deployAuthorized)
+      || (AUTHORIZED_DEPLOY_RE.test(deployScopeText) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
     );
 
   const stages = stagesForWorkflow(workflowKind, { featureFlagRollout });
@@ -501,7 +502,7 @@ export function evaluateGoalCompletion(
       || (!contract.testflightOnly && PUBLIC_STORE_INTENT_RE.test(`${contract.goal ?? ""} ${contract.doneCriteria ?? ""}`))
     );
 
-    if (publicStoreSubmitted && !incompleteSubmission && !readyToSubmit) {
+    if (publicStoreSubmitted && !incompleteSubmission && !readyToSubmit && openMilestones.length === 0) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
@@ -510,7 +511,7 @@ export function evaluateGoalCompletion(
       };
     }
 
-    if (!wantsPublicReview && testflightValid && !incompleteSubmission && !readyToSubmit) {
+    if (!wantsPublicReview && testflightValid && !incompleteSubmission && !readyToSubmit && openMilestones.length === 0) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
@@ -580,8 +581,8 @@ export function evaluateGoalCompletion(
     );
     const qaVerified = (qaPassedNow || (Boolean(contract.qaConfirmed) && !freshDeployUnverified)) && !qaNotStarted && !hasUnresolvedQaBugs;
 
-    // 3a. Global rollout already completed (requires affirmative non-negated rollout, deployment evidence, AND confirmed QA verification on the current deployed build) -> verified_done!
-    if (hasAffirmativeSentenceMatch(latestText, GLOBAL_ROLLOUT_DONE_RE) && deployed && qaVerified) {
+    // 3a. Global rollout already completed (requires affirmative non-negated rollout, deployment evidence, confirmed QA, AND zero remaining open milestones) -> verified_done!
+    if (hasAffirmativeSentenceMatch(latestText, GLOBAL_ROLLOUT_DONE_RE) && deployed && qaVerified && openMilestones.length === 0) {
       return {
         verdict: "verified_done",
         currentStage: "verified_done",
@@ -611,7 +612,8 @@ export function evaluateGoalCompletion(
     }
 
     // 3c. QA passed cleanly AGAINST A DEPLOYED BUILD (current or build-bound persisted verification) with no unresolved failures!
-    if (qaVerified && deployed && !hasUnresolvedQaBugs) {
+    //     Only mark full goal verified_done (or ask for global rollout) when no remaining open milestones are left.
+    if (qaVerified && deployed && !hasUnresolvedQaBugs && openMilestones.length === 0) {
       if (contract.featureFlagRollout) {
         return {
           verdict: "awaiting_owner_gate",

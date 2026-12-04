@@ -1464,3 +1464,52 @@ test("PR #459 Round 9 regressions: goal edit clears obsolete milestones, neutral
   assert.equal(renewSup.goalContracts.get(renewThread.key).continuationCount, 0, "owner resume must renew continuationCount to 0");
   renewSup.stop();
 });
+
+test("PR #459 Round 10 regressions: 'QA found 0 bugs' is not a QA failure, goal edit resets inherited deployAuthorized, and open milestones prevent premature verified_done", () => {
+  // 1. "Deployed to staging. QA found 0 bugs. All QA checks passed." -> verified_done (never fix_qa_bugs!).
+  const zeroBugsThread = {
+    key: "paseo:srv_local.qa_zero_bugs",
+    title: "Deploy and QA checkout",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and QA checkout.",
+    lastAgentFull: "Deployed to staging. QA found 0 bugs. All QA checks passed."
+  };
+  const zbContract = deriveGoalContract(zeroBugsThread);
+  assert.equal(zbContract.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(zbContract, zeroBugsThread).verdict, "verified_done");
+
+  // 2. Replacing an authorized deploy goal with a non-deploy goal resets deployAuthorized to false!
+  const deployAuthOld = {
+    key: "paseo:srv_local.reset_deploy_auth",
+    title: "Launch work",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and QA.",
+    lastAgentFull: "PR merged."
+  };
+  const cAuth1 = deriveGoalContract(deployAuthOld, {
+    activeGoal: { goal: "Deploy to staging and QA", goalUpdatedAt: "2026-12-05T00:00:00.000Z" }
+  });
+  assert.equal(cAuth1.deployAuthorized, true);
+  const cAuth2 = deriveGoalContract(deployAuthOld, {
+    existingContract: cAuth1,
+    activeGoal: { goal: "Implement the production launch changes and prepare QA", goalUpdatedAt: "2026-12-05T01:00:00.000Z" }
+  });
+  assert.equal(cAuth2.deployAuthorized, false, "goalChanged must reset inherited deployAuthorized");
+  const vAuth2 = evaluateGoalCompletion(cAuth2, deployAuthOld, { pr: { ref: "acme/app#50", state: "MERGED" } });
+  assert.equal(vAuth2.verdict, "awaiting_owner_gate");
+  assert.equal(vAuth2.ownerGate, "deploy_approval");
+
+  // 3. Open milestone ("Operator documentation: not yet started") prevents verified_done even after deployed + QA clean!
+  const docsThread = {
+    key: "paseo:srv_local.deploy_qa_plus_docs",
+    title: "Deploy, QA, and update operator documentation",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging, QA, and update operator documentation.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly.\n- **Operator documentation:** not yet started."
+  };
+  const docsContract = deriveGoalContract(docsThread);
+  assert.equal(docsContract.milestones.find((m) => m.label === "Operator documentation")?.status, "open");
+  const docsVerdict = evaluateGoalCompletion(docsContract, docsThread);
+  assert.equal(docsVerdict.verdict, "continue_goal");
+  assert.equal(docsVerdict.nextStage, "remaining_milestones");
+});
