@@ -1622,3 +1622,205 @@ test("PR #458 Round 6 regressions: unrelated passing tests never clear dependenc
   assert.equal(sup.blockerCoordinations.size, 0, "merged PR must cancel active unblock watch");
   assert.equal(delivered.filter((d) => d.playbook === "unblock-dependency").length, 0, "must not send unblock-dependency after blocked PR already merged");
 });
+
+test("PR #458 Round 7 regressions: blocked-consumer conversational prRefs never prove ownership, unroutable Codex blocker still coordinates with Paseo sibling, and verified owner wall bypasses reviewOpenQuestions runModel", async (t) => {
+  const MIN = 60_000;
+  let clock = Date.parse("2026-12-05T00:00:00.000Z");
+
+  // 1. Another blocked consumer citing the same dependency PR in conversational prRefs must NOT be matched as its owner.
+  const consumerA = {
+    key: "paseo:srv_1.consumer_a",
+    kind: "paseo",
+    title: "Implement billing page",
+    repo: "acme/app",
+    prRefs: ["acme/schema#123"],
+    agentStatus: "idle",
+    lastAgentText: "Blocked on another PR acme/schema#123.",
+    meta: { serverId: "srv_1" }
+  };
+  const consumerB = {
+    key: "paseo:srv_1.consumer_b",
+    kind: "paseo",
+    title: "Implement account settings",
+    repo: "acme/app",
+    prRefs: ["acme/schema#123"], // scraped conversationally by paseoThread()
+    agentStatus: "idle",
+    lastAgentText: "Blocked on another PR acme/schema#123.",
+    meta: { serverId: "srv_1" }
+  };
+  const consumerMatch = findUnblockingSiblings({
+    blockerText: consumerA.lastAgentText,
+    blockedThread: consumerA,
+    threadsByKey: new Map([[consumerA.key, consumerA], [consumerB.key, consumerB]])
+  });
+  assert.equal(consumerMatch.siblings.length, 0, "blocked consumer citing the same PR in conversational prRefs must not be selected as PR owner");
+
+  // 2. Writer-locked Codex session (no CLI route) reporting red main still delegates to an eligible Paseo main-recovery sibling!
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-blocker-r7-codex-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const delivered = [];
+  const pushed = [];
+  const codexLocked = {
+    key: "codex:locked_1",
+    kind: "codex",
+    id: "locked_1",
+    title: "Codex Desktop feature",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Finish feature",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because origin/main is red.",
+    lastAgentFull: "Cannot proceed because origin/main is red.",
+    meta: { originator: "Codex Desktop", source: "vscode" }
+  };
+  let paseoMainFixer = {
+    key: "paseo:srv_1.main_fixer_r7",
+    kind: "paseo",
+    id: "main_fixer_r7",
+    title: "Fix red main-health CI",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 240 * MIN).toISOString(),
+    lastUserText: "Keep main green",
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
+    lastAgentText: "Monitoring main.",
+    meta: { serverId: "srv_1" }
+  };
+  const supCodex = new FleetSupervisor({
+    dataDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listCodexThreads: async () => [codexLocked],
+      listClaudeThreads: async () => [],
+      listConductorThreads: async () => [],
+      listAntigravityThreads: async () => [],
+      listPaseoThreads: async () => [paseoMainFixer],
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          pushed.push(q);
+          return { outreachId: `o_r7_${pushed.length}`, pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => supCodex.stop());
+  supCodex.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(clock).toISOString() });
+
+  await supCodex.tick({ reason: "test" });
+  assert.equal(delivered.filter((d) => d.thread.key === paseoMainFixer.key && d.playbook === "blocker-delegate").length, 1, "unroutable writer-locked Codex blocker must still coordinate with eligible Paseo sibling");
+  assert.equal(supCodex.blockerCoordinations.size, 1);
+
+  // Tick 2: Paseo sibling replies -> since Codex Desktop has no CLI route, owner is notified cleanly to resume it!
+  clock += 5 * MIN;
+  paseoMainFixer = {
+    ...paseoMainFixer,
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Fixed workflow; main is now green."
+  };
+  await supCodex.tick({ reason: "test" });
+  assert.equal(supCodex.blockerCoordinations.size, 0);
+  assert.ok(pushed.some((q) => q.threadKey === codexLocked.key && /responded on blocker/i.test(q.title)), "owner should be notified to resume unroutable session once sibling responds");
+
+  // 3. Verified owner-wall alert bypasses reviewOpenQuestions() even when review.enabled=true and runModel returns close!
+  const wallDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-blocker-r7-review-"));
+  t.after(() => fs.rmSync(wallDir, { recursive: true, force: true }));
+  let runModelCalls = 0;
+  const wallPushed = [];
+  const wallThread = {
+    key: "paseo:srv_1.pulumi_wall_r7",
+    kind: "paseo",
+    id: "pulumi_wall_r7",
+    title: "Production deploy v1.323.0",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Deploy production",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Failure: BuildBot3 lacks ec2:CreateLaunchTemplate. An authorized infrastructure CI/operator must apply the shared Pulumi change first.",
+    lastAgentFull: "Failure: BuildBot3 lacks ec2:CreateLaunchTemplate. An authorized infrastructure CI/operator must apply the shared Pulumi change first.",
+    meta: { serverId: "srv_1" }
+  };
+  const wallSup = new FleetSupervisor({
+    dataDir: wallDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: true },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      runModel: async (prompt) => {
+        runModelCalls += 1;
+        // Return a valid close verdict for every id if called — verified owner walls must never reach here!
+        const ids = [...String(prompt ?? "").matchAll(/fq_[a-f0-9]+/g)].map((m) => m[0]);
+        return { ok: true, stdout: JSON.stringify({ verdicts: ids.map((id) => ({ id, action: "close", reason: "closed by mock reviewer" })) }), stderr: "" };
+      },
+      listPaseoThreads: async () => [wallThread],
+      executor: {
+        async deliver() { return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          wallPushed.push(q);
+          return { outreachId: `o_wall_r7_${wallPushed.length}`, pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => wallSup.stop());
+  wallSup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(clock).toISOString() });
+
+  await wallSup.tick({ reason: "test" });
+  assert.equal(runModelCalls, 0, "verified owner-wall alert must be excluded from reviewOpenQuestions() batch");
+  assert.equal(wallPushed.length, 1, "verified owner-wall alert must push immediately even with background review enabled");
+});

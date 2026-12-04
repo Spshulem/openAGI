@@ -223,6 +223,7 @@ export function findUnblockingSiblings({
       branch: patch.branch || prev.branch,
       host: patch.host || prev.host,
       agentStatus: patch.agentStatus || prev.agentStatus,
+      ownedPrRefs: [...new Set([...(prev.ownedPrRefs ?? []), ...(patch.ownedPrRefs ?? [])])],
       prRefs: [...new Set([...prev.prRefs, ...(patch.prRefs ?? [])])],
       prTitle: patch.prTitle || prev.prTitle,
       prFiles: [...new Set([...prev.prFiles, ...(patch.prFiles ?? [])])],
@@ -253,7 +254,12 @@ export function findUnblockingSiblings({
       branch: t.branch ?? null,
       host: hostOfThread(t),
       agentStatus: status || null,
-      prRefs: [...(Array.isArray(t.prRefs) ? t.prRefs : []), ...(t.pr?.ref ? [t.pr.ref] : [])],
+      ownedPrRefs: [
+        ...(t.pr?.ref ? [t.pr.ref] : []),
+        ...(t.branchPrRef ? [t.branchPrRef] : []),
+        ...(Array.isArray(t.createdPrRefs) ? t.createdPrRefs : [])
+      ],
+      prRefs: Array.isArray(t.prRefs) ? t.prRefs : [],
       prTitle: t.pr?.title ?? null,
       prFiles: Array.isArray(t.pr?.files) ? t.pr.files : [],
       lastAgentText: t.lastAgentText ?? "",
@@ -277,6 +283,7 @@ export function findUnblockingSiblings({
     upsert(key, {
       title: item.title || item.goal || "",
       repo: item.repo ?? null,
+      ownedPrRefs: item.prRef ? [item.prRef] : [],
       prRefs: item.prRef ? [item.prRef] : [],
       goal: item.goal ?? null,
       workKind: item.workKind ?? item.kind ?? null,
@@ -308,7 +315,23 @@ export function findUnblockingSiblings({
     if (cand.excluded) continue;
     const candRepo = normalizeRepo(cand.repo);
     const isStanding = cand.workKind === "standing" || STANDING_OR_OWNER_TITLE_RE.test(cand.title);
-    const prHits = prRefMatches(cand.prRefs, signals.prRefs);
+    const candidateIsBlockedConsumer = /\b(?:blocked\s+(?:on|by|because)|waiting\s+(?:on|for)\s+(?:main|pulumi|terraform|infra|upstream|another)|(?:cannot|can['’]?t|couldn['’]?t|unable\s+to)\s+(?:proceed|complete|deploy|ship|merge)\s+(?:because|while|until))\b/i.test(cand.lastAgentText);
+    const verifiedPrHits = prRefMatches(cand.ownedPrRefs, signals.prRefs);
+    // Conversational `thread.prRefs` (scraped by Paseo from assistant messages)
+    // can include dependency PRs cited by another blocked consumer. Never treat
+    // incidental references from a blocked consumer as PR ownership unless backed
+    // by verified work-PR ownership (`ownedPrRefs`).
+    const conversationalPrHits = candidateIsBlockedConsumer
+      ? []
+      : prRefMatches(cand.prRefs, signals.prRefs).filter((ref) => {
+          const refNum = ref.match(/#(\d+)$/)?.[1];
+          if (!refNum) return true;
+          const citedAsBlocker = new RegExp(`\\b(?:blocked\\s+(?:on|by)|waiting\\s+(?:on|for)|depends?\\s+on)\\b[^.!?\n]{0,60}(?:#${refNum}\\b|/pull/${refNum}\\b)`, "i").test(cand.lastAgentText);
+          if (!citedAsBlocker) return true;
+          const refRepo = ref.includes("#") ? normalizeRepo(ref.split("#")[0]) : null;
+          return Boolean(refRepo && candRepo && refRepo === candRepo);
+        });
+    const prHits = [...new Set([...verifiedPrHits, ...conversationalPrHits])];
     // Reject explicitly unrelated repos unless candidate owns an explicitly
     // referenced cross-repo dependency PR or is a standing host/infra owner on
     // the same host.
@@ -327,7 +350,6 @@ export function findUnblockingSiblings({
       cand.deliverables.join(" "),
       cand.responsibilities.join(" ")
     ].filter(Boolean).join(" \n ");
-    const candidateIsBlockedConsumer = /\b(?:blocked\s+(?:on|by|because)|waiting\s+(?:on|for)\s+(?:main|pulumi|terraform|infra|upstream|another)|(?:cannot|can['’]?t|couldn['’]?t|unable\s+to)\s+(?:proceed|complete|deploy|ship|merge)\s+(?:because|while|until))\b/i.test(cand.lastAgentText);
     const searchBlob = [
       ownershipBlob,
       candidateIsBlockedConsumer ? "" : cand.lastAgentText.slice(0, 600)
