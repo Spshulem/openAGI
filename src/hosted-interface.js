@@ -30,6 +30,18 @@ import { createVocaleoRoute } from "./vocaleo-routes.js";
 import { vocaleoUi } from "./vocaleo-ui.js";
 import { createFleetRoute, resolveFleetRequestActor } from "./fleet/routes.js";
 import { createFleetCapability } from "./fleet/remote.js";
+import { CodingStore } from "./coding/store.js";
+import { createCodingRoute } from "./coding/routes.js";
+import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability } from "./coding/remote-import.js";
+import { discoverCodexWriterLocksSync } from "./coding/importers/codex.js";
+import { readLiveClaudePeers } from "./coding/importers/claude.js";
+import { CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability } from "./coding/git-diff.js";
+import { WriterLeaseManager } from "./coding/leases.js";
+import { CodingApprovalStore } from "./coding/approvals.js";
+import { CodingWriteRouter } from "./coding/write-router.js";
+import { CodingChatQueue } from "./coding/queue.js";
+import { PaseoStreamBridge } from "./coding/paseo-stream.js";
+import { CODING_DIRECT_CAPABILITY_ID, DirectRunnerManager, createCodingDirectCapability } from "./coding/direct-runner/index.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { isQuietHour, resolveQuietTimeZone } from "./fleet/notify.js";
@@ -186,6 +198,142 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   };
   const vocaleoRoute = createVocaleoRoute({ runtime, dataDir, client: options.vocaleoClient ?? runtime.vocaleo ?? new VocaleoClient({ dataDir }) });
   const fleetRoute = createFleetRoute({ supervisor: runtime.fleetSupervisor, pendingActions: runtime.pendingActions, dataDir });
+  let codingStore = options.codingStore ?? null;
+  let codingLeases = null;
+  let codingApprovals = null;
+  let codingWriteRouter = null;
+  let codingChatQueue = null;
+  let codingPaseoBridge = null;
+  let codingDirectRunner = null;
+  const getCodingStore = () => {
+    if (!codingStore) {
+      codingStore = new CodingStore({ dataDir, ...(options.codingStoreOptions ?? {}) });
+    }
+    return codingStore;
+  };
+  const getCodingLeases = () => {
+    if (!codingLeases) codingLeases = new WriterLeaseManager({ dir: path.join(getCodingStore().dir, "leases") });
+    return codingLeases;
+  };
+  const getCodingApprovals = () => {
+    if (!codingApprovals) {
+      codingApprovals = new CodingApprovalStore({
+        dir: path.join(getCodingStore().dir, "approvals"),
+        onEvent: (ev, payload) => events.emit(ev, payload)
+      });
+    }
+    return codingApprovals;
+  };
+  const getCodingPaseoBridge = () => {
+    if (!codingPaseoBridge) {
+      const fleetPaseo = runtime.fleetSupervisor?.config?.paseo ?? null;
+      const paseoUrl = options.codingPaseoUrl
+        ?? fleetPaseo?.url
+        ?? process.env.OPENAGI_PASEO_URL
+        ?? process.env.PASEO_URL
+        ?? null;
+      const paseoPassword = options.codingPaseoPassword
+        ?? fleetPaseo?.password
+        ?? process.env.OPENAGI_PASEO_PASSWORD
+        ?? process.env.PASEO_PASSWORD
+        ?? null;
+      if (paseoUrl || options.codingPaseoClientFactory) {
+        codingPaseoBridge = new PaseoStreamBridge({
+          store: getCodingStore(),
+          approvalStore: getCodingApprovals(),
+          hostNodeId: localIdentity?.nodeId ?? "local",
+          serverId: options.codingPaseoServerId
+            ?? options.codingImporterOptions?.roots?.paseoServerId
+            ?? localIdentity?.nodeId
+            ?? "local",
+          url: paseoUrl ?? "ws://127.0.0.1:6767/ws",
+          password: paseoPassword,
+          clientFactory: options.codingPaseoClientFactory ?? null,
+          onEvent: (ev, payload) => events.emit(ev, payload)
+        });
+      }
+    }
+    return codingPaseoBridge;
+  };
+  const getCodingDirectRunner = () => {
+    if (!codingDirectRunner) {
+      codingDirectRunner = new DirectRunnerManager({
+        store: getCodingStore(),
+        approvalStore: getCodingApprovals(),
+        dataDir,
+        localHostNodeId: () => localIdentity.nodeId,
+        nodeDispatch: (nodeId, capability, operation, payload, opts) => nodeControlBroker.dispatch(nodeId, capability, operation, payload, opts),
+        onEvent: (ev, payload) => events.emit(ev, payload),
+        ...(options.codingDirectOptions ?? {})
+      });
+    }
+    return codingDirectRunner;
+  };
+  const getCodingWriteRouter = () => {
+    if (!codingWriteRouter) {
+      const bridge = getCodingPaseoBridge();
+      const runners = {
+        direct: getCodingDirectRunner().asWriteRunner(),
+        ...(bridge ? { paseo: bridge.asWriteRunner() } : {}),
+        ...(options.codingRunners ?? {})
+      };
+      codingWriteRouter = new CodingWriteRouter({
+        store: getCodingStore(),
+        leaseManager: getCodingLeases(),
+        runners,
+        isHostOnline: options.codingIsHostOnline ?? ((hostNodeId) => {
+          if (!hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId) return true;
+          if (typeof nodeControlBroker.lastSeen === "function") {
+            return nodeControlBroker.lastSeen(hostNodeId)?.online === true;
+          }
+          return true;
+        }),
+        isDirectory: options.codingIsDirectory ?? (async (cwd, hostNodeId) => {
+          const isLocal = !hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId;
+          if (isLocal) {
+            try { return Boolean(cwd) && fsSync.statSync(cwd).isDirectory(); } catch { return false; }
+          }
+          const res = await nodeControlBroker.dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "check_writer_locks", { cwd });
+          return res?.cwdExists === true;
+        }),
+        readCodexWriterLocks: options.codingReadCodexWriterLocks ?? (async (hostNodeId) => {
+          const isLocal = !hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId;
+          if (isLocal) {
+            if (options.codingImporterOptions?.writerLocks !== undefined) {
+              return options.codingImporterOptions.writerLocks;
+            }
+            return discoverCodexWriterLocksSync(options.codingImporterOptions?.roots?.codexHome);
+          }
+          const res = await nodeControlBroker.dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "check_writer_locks", {});
+          return new Set(Array.isArray(res?.codexLocks) ? res.codexLocks : []);
+        }),
+        readClaudeLivePeers: options.codingReadClaudeLivePeers ?? (async (hostNodeId) => {
+          const isLocal = !hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId;
+          if (isLocal) {
+            const claudeHome = options.codingImporterOptions?.roots?.claudeHome
+              ?? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"));
+            return readLiveClaudePeers(claudeHome, [], options.codingImporterOptions?.isPidAlive);
+          }
+          const res = await nodeControlBroker.dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "check_writer_locks", {});
+          return new Map(Object.entries(res?.claudePeers ?? {}));
+        }),
+        onEvent: (ev, payload) => events.emit(ev, payload)
+      });
+    }
+    return codingWriteRouter;
+  };
+  const getCodingChatQueue = () => {
+    if (!codingChatQueue) {
+      codingChatQueue = new CodingChatQueue({
+        dir: path.join(getCodingStore().dir, "queues"),
+        writeRouter: getCodingWriteRouter(),
+        authorizeSender: (spec) => Boolean(mintQueuedPrincipal(spec)),
+        onChange: (payload) => events.emit("coding-queue", payload)
+      });
+      codingChatQueue.restoreOnBoot({ autoDrain: true });
+    }
+    return codingChatQueue;
+  };
   const nodeRegistry = options.nodeRegistry ?? new NodeRegistry({ dir: options.nodesDir ?? path.join(dataDir, "nodes") });
   const nodeEnrollment = options.nodeEnrollment
     ?? new NodeEnrollmentCodes({ platforms: [EVEN_G2_PLATFORM, MOBILE_PLATFORM] });
@@ -211,6 +359,60 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     getOrigin: () => getPublicUrl() ? new URL(getPublicUrl()).origin : `http://127.0.0.1:${server.address()?.port ?? port}` });
   const nodeControlBroker = options.nodeControlBroker ?? new NodeControlBroker(options.nodeControlOptions);
   const localIdentity = readOrCreateIdentity(dataDir);
+  const lazyCodingStore = new Proxy({}, {
+    get(_target, prop) {
+      const target = getCodingStore();
+      const value = target[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+  });
+  const codingRoute = createCodingRoute({
+    store: lazyCodingStore,
+    dataDir,
+    leaseManager: {
+      get: (...a) => getCodingLeases().get(...a),
+      acquire: (...a) => getCodingLeases().acquire(...a),
+      renew: (...a) => getCodingLeases().renew(...a),
+      assertValid: (...a) => getCodingLeases().assertValid(...a),
+      release: (...a) => getCodingLeases().release(...a),
+      listActive: (...a) => getCodingLeases().listActive(...a),
+      get defaultTtlMs() { return getCodingLeases().defaultTtlMs; },
+      get now() { return getCodingLeases().now; }
+    },
+    approvalStore: {
+      list: (...a) => getCodingApprovals().list(...a),
+      resolve: (...a) => getCodingApprovals().resolve(...a),
+      invalidateByIds: (...a) => getCodingApprovals().invalidateByIds(...a),
+      invalidateForChat: (...a) => getCodingApprovals().invalidateForChat(...a)
+    },
+    writeRouter: {
+      hasRunner: (...a) => getCodingWriteRouter().hasRunner(...a),
+      sendTurn: (...a) => getCodingWriteRouter().sendTurn(...a),
+      interruptActiveTurn: (...a) => getCodingWriteRouter().interruptActiveTurn(...a)
+    },
+    chatQueue: {
+      list: (...a) => getCodingChatQueue().list(...a),
+      enqueue: (...a) => getCodingChatQueue().enqueue(...a),
+      holdForEdit: (...a) => getCodingChatQueue().holdForEdit(...a),
+      edit: (...a) => getCodingChatQueue().edit(...a),
+      remove: (...a) => getCodingChatQueue().remove(...a),
+      sendNow: (...a) => getCodingChatQueue().sendNow(...a),
+      drain: (...a) => getCodingChatQueue().drain(...a)
+    },
+    directRunner: {
+      status: (...a) => getCodingDirectRunner().status(...a),
+      startChat: (...a) => getCodingDirectRunner().startChat(...a)
+    },
+    nodeDispatch: (nodeId, capability, operation, payload, opts) => nodeControlBroker.dispatch(nodeId, capability, operation, payload, opts),
+    localHostNodeId: () => localIdentity.nodeId,
+    importerOptions: () => options.codingImporterOptions ?? {},
+    failoverCallbacks: () => {
+      if (typeof options.codingFailoverCallbacks === "function") return options.codingFailoverCallbacks();
+      if (options.codingFailoverCallbacks && typeof options.codingFailoverCallbacks === "object") return options.codingFailoverCallbacks;
+      const bridge = getCodingPaseoBridge();
+      return bridge ? bridge.createFailoverCallbacks() : {};
+    }
+  });
   const nodeReconnect = options.nodeReconnect ?? new NodeReconnectManager({
     mainNodeId: localIdentity.nodeId,
     nodeRegistry
@@ -515,6 +717,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   events.on("computer-use", (data) => broadcast("computer-use", data));
   events.on("outreach", (data) => broadcast("outreach", data));
   events.on("outreach-resolved", (data) => broadcast("outreach-resolved", data));
+  events.on("coding-event", (data) => broadcast("coding-event", data));
+  events.on("coding-queue", (data) => broadcast("coding-queue", data));
+  events.on("coding-approval", (data) => broadcast("coding-approval", data));
   events.on("outreach-updated", (data) => broadcast("outreach-updated", data));
   events.on("coding-agents", (data) => broadcast("coding-agents", data));
   events.on("fleet", (data) => broadcast("fleet", data));
@@ -957,11 +1162,27 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     }
   };
   let localFilesNode = null;
+  let codingImportCapability = null;
+  let codingDirectCapability = null;
   const activeNodeCapabilityProviders = () => {
     const providers = new Map();
     if (mobileProfile) return providers;
     if (codingNodeEnabledHere()) {
       providers.set(CODING_CAPABILITY, codingNodeProvider());
+      codingImportCapability ??= createCodingImportCapability({
+        hostNodeId: localIdentity.nodeId,
+        ...(options.codingImporterOptions ?? {})
+      });
+      providers.set(CODING_IMPORT_CAPABILITY_ID, codingImportCapability);
+      providers.set(CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability({
+        hostNodeId: localIdentity.nodeId
+      }));
+      codingDirectCapability ??= createCodingDirectCapability({
+        hostNodeId: localIdentity.nodeId,
+        dataDir,
+        ...(options.codingDirectOptions ?? {})
+      });
+      providers.set(CODING_DIRECT_CAPABILITY_ID, codingDirectCapability);
       if (process.platform === "darwin") providers.set("self-fix", selfFixProvider);
     }
     if (process.env.OPENAGI_FLEET_SUPERVISOR === "1" && !process.env.OPENAGI_FLEET_NODE && runtime.fleetSupervisor) {
@@ -1958,10 +2179,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 409, { error: "node must heartbeat before polling for control work" });
         }
         const timeoutMs = Math.max(1, Math.min(25_000, Number(body.timeoutMs) || 20_000));
-        const command = await nodeControlBroker.poll(body.nodeId, body.capabilities, {
+        const pollPromise = nodeControlBroker.poll(body.nodeId, body.capabilities, {
           timeoutMs,
           revocationsOnly: body.revocationsOnly === true
         });
+        codingChatQueue?.notifyHostOnline?.(body.nodeId);
+        const command = await pollPromise;
         return sendJson(res, 200, { command });
       }
       if (method === "POST" && pathname === "/nodes/control/result") {
@@ -3802,6 +4025,20 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           authEnabled: Boolean(authToken)
         });
       };
+      if (pathname.startsWith("/coding/api/")) {
+        res.setHeader("Cache-Control", "no-store");
+        const codingActor = resolveRequestActor();
+        const codingPrincipalSpec = (mobileNodeRoute && nodeScopedAuth && requestNodeId)
+          ? { via: "phone", nodeId: requestNodeId }
+          : ((ownerProxyRoute && requestNodeId)
+              ? { via: "owner", nodeId: requestNodeId }
+              : { via: "owner", nodeId: null });
+        const result = await codingRoute(method, pathname, url, () => readJsonLimited(req, 256 * 1024), {
+          actor: codingActor.by,
+          principal: codingPrincipalSpec
+        });
+        return sendJson(res, result.status, result.body);
+      }
       if (pathname.startsWith("/fleet/api/")) {
         res.setHeader("Cache-Control", "no-store");
         const acceptsImages = method === "POST" && (
@@ -5051,6 +5288,23 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             // daemon as soon as that daemon is listening.
             ensureImessageBridge();
           }
+          // Connect configured Paseo stream bridge immediately on startup (with bounded
+          // retry if Paseo starts after OpenAGI) so live deltas and permission cards
+          // surface without waiting for a write.
+          if (options.codingPaseoAutoConnect !== false) {
+            getCodingPaseoBridge()?.startAutoConnect?.({
+              ...(Number.isFinite(options.codingPaseoRetryDelayMs) ? { retryDelayMs: options.codingPaseoRetryDelayMs } : {})
+            });
+          }
+          // Resume durable coding chat queues persisted prior to restart (marking
+          // previously in-flight items interrupted_by_restart without replaying,
+          // preserving interruption blocks, and draining safely unstarted queued items).
+          try {
+            const codingQueuesDir = path.join(dataDir, "coding", "queues");
+            if (fsSync.existsSync(codingQueuesDir) && fsSync.readdirSync(codingQueuesDir).some((n) => n.endsWith(".json"))) {
+              getCodingChatQueue();
+            }
+          } catch { /* ignore */ }
           const address = server.address();
           const actualPort = typeof address === "object" && address ? address.port : port;
           resolve({ host, port: actualPort, url: `http://${host}:${actualPort}` });
@@ -5087,6 +5341,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         runtime.mcp?.disconnectAll?.().catch(() => {});
         Promise.resolve(channelsStopped)
           .then(() => computerExecutor?.close?.())
+          .catch(() => {})
+          .then(() => Promise.allSettled([
+            Promise.resolve(codingChatQueue?.close?.()),
+            Promise.resolve(codingDirectRunner?.close?.()),
+            Promise.resolve(codingDirectCapability?.close?.())
+          ]))
+          .catch(() => {})
+          .then(() => codingPaseoBridge?.close?.())
+          .catch(() => {})
+          .then(() => codingStore?.close?.())
           .catch(() => {})
           .then(() => stopNodeControlWorker())
           .catch(() => {})

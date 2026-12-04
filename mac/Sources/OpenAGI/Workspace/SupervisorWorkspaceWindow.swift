@@ -8,6 +8,7 @@ enum WorkspaceChannel: Hashable {
   case needsYou
   case tasks
   case sessions
+  case codingWorkspace
   case activity
   case project(String)
   case subchannel(project: String, subchannel: String)
@@ -141,6 +142,7 @@ struct SupervisorWorkspaceView: View {
   @AppStorage(BusySendBehavior.defaultsKey) private var busySendPreference = BusySendBehavior.default.rawValue
   @ObservedObject private var fleet = FleetConsumer.shared
   @ObservedObject private var approvals = PendingApprovalConsumer.shared
+  @ObservedObject private var codingClient = CodingWorkspaceClient.shared
 
   @State private var columnVisibility: NavigationSplitViewVisibility = .all
   @State private var searchQuery = ""
@@ -385,6 +387,7 @@ struct SupervisorWorkspaceView: View {
     case .needsYou: return "Needs You"
     case .tasks: return "Tasks"
     case .sessions: return "Sessions"
+    case .codingWorkspace: return "Coding Projects"
     case .activity: return "Activity"
     case let .project(name): return "#\(name)"
     case let .subchannel(project, sub):
@@ -404,6 +407,8 @@ struct SupervisorWorkspaceView: View {
     case .sessions:
       let checkSuffix = SupervisorQuietCheckFormatter.badge(nextCheckISO: fleet.nextTickAt).map { " · \($0)" } ?? ""
       return "\(runningCount) running · \(sessionBriefs.count) watched\(checkSuffix)"
+    case .codingWorkspace:
+      return "Canonical Projects → Chats across Paseo, Codex, Claude, and Direct"
     case .activity:
       return "\(fleet.activityEvents.count) recent event\(fleet.activityEvents.count == 1 ? "" : "s")"
     case let .project(name):
@@ -423,7 +428,7 @@ struct SupervisorWorkspaceView: View {
         : "Create Synced Task (\(target))"
     }
     switch activeChannel {
-    case .general, .needsYou, .tasks, .sessions, .activity:
+    case .general, .needsYou, .tasks, .sessions, .codingWorkspace, .activity:
       return "Synced Supervisor (Mac · Paseo · Phone · G2)"
     case let .project(name):
       return "Scoped to #\(name) · Synced Supervisor"
@@ -460,7 +465,7 @@ struct SupervisorWorkspaceView: View {
       return (layout.groups.flatMap(\.questions) + updates).map { .question($0.id) }
     case .tasks:
       return filteredBoardTasks.map { .task($0.id) }
-    case .sessions, .general:
+    case .sessions, .general, .codingWorkspace:
       return sessionBriefs.map { .session($0.id) }
     case .activity:
       return filteredActivityEvents.map { .activity($0.id) }
@@ -652,6 +657,9 @@ struct SupervisorWorkspaceView: View {
 
         sidebarBadgeRow(title: "Sessions", systemImage: "terminal", count: sessionBriefs.count, highlight: false)
           .tag(WorkspaceChannel.sessions)
+
+        sidebarBadgeRow(title: "Coding", systemImage: "folder.badge.gearshape", count: codingClient.chats.count, highlight: false)
+          .tag(WorkspaceChannel.codingWorkspace)
 
         sidebarBadgeRow(title: "Activity", systemImage: "bolt.horizontal.circle", count: fleet.activityEvents.count, highlight: false)
           .tag(WorkspaceChannel.activity)
@@ -881,57 +889,73 @@ struct SupervisorWorkspaceView: View {
   // MARK: - Detail Stage + Unified Liquid Glass Toolbar
 
   private var detailStage: some View {
-    ScrollViewReader { proxy in
-      ScrollView {
-        VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
-          switch activeChannel {
-          case .general:
-            generalStage
-          case .needsYou:
-            needsYouStage
-          case .tasks:
-            tasksStage
-          case .sessions:
-            sessionsStage
-          case .activity:
-            activityStage
-          case let .project(projName):
-            projectStage(projName)
-          case let .subchannel(projName, subName):
-            projectStage(projName, subchannel: subName)
+    Group {
+      if activeChannel == .codingWorkspace {
+        CodingWorkspaceView(client: codingClient)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        ScrollViewReader { proxy in
+          ScrollView {
+            VStack(alignment: .leading, spacing: WorkspaceTheme.Spacing.x4) {
+              switch activeChannel {
+              case .general:
+                generalStage
+              case .needsYou:
+                needsYouStage
+              case .tasks:
+                tasksStage
+              case .sessions:
+                sessionsStage
+              case .codingWorkspace:
+                EmptyView()
+              case .activity:
+                activityStage
+              case let .project(projName):
+                projectStage(projName)
+              case let .subchannel(projName, subName):
+                projectStage(projName, subchannel: subName)
+              }
+              Color.clear
+                .frame(height: 1)
+                .id("workspace-bottom-anchor")
+            }
+            .padding(.horizontal, WorkspaceTheme.Spacing.x6)
+            .padding(.top, WorkspaceTheme.Spacing.x4)
+            .padding(.bottom, WorkspaceTheme.Spacing.x5)
+            .frame(maxWidth: activeChannel == .general ? 760 : 860, alignment: .leading)
+            .frame(maxWidth: .infinity)
           }
-          Color.clear
-            .frame(height: 1)
-            .id("workspace-bottom-anchor")
-        }
-        .padding(.horizontal, WorkspaceTheme.Spacing.x6)
-        .padding(.top, WorkspaceTheme.Spacing.x4)
-        .padding(.bottom, WorkspaceTheme.Spacing.x5)
-        .frame(maxWidth: activeChannel == .general ? 760 : 860, alignment: .leading)
-        .frame(maxWidth: .infinity)
-      }
-      .onChange(of: supervisor.messages.count) { _, _ in
-        if activeChannel == .general {
-          proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
-        }
-      }
-      .onChange(of: supervisor.streamingReplyText) { _, text in
-        if activeChannel == .general, text != nil {
-          proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
-        }
-      }
-      .onChange(of: activeChannel) { _, next in
-        if next == .general {
-          Task { @MainActor in
-            proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+          .onChange(of: supervisor.messages.count) { _, _ in
+            if activeChannel == .general {
+              proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+            }
           }
-        }
-      }
-      // Keyboard selection keeps the selected row in view.
-      .onChange(of: inspectorSelection) { _, selection in
-        if case let .question(id)? = selection {
-          withAnimation(.easeOut(duration: 0.15)) {
-            proxy.scrollTo("needs-you-\(id)")
+          .onChange(of: supervisor.streamingReplyText) { _, text in
+            if activeChannel == .general, text != nil {
+              proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+            }
+          }
+          .onAppear {
+            if activeChannel == .general {
+              Task { @MainActor in
+                proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+              }
+            }
+          }
+          .onChange(of: activeChannel) { _, next in
+            if next == .general {
+              Task { @MainActor in
+                proxy.scrollTo("workspace-bottom-anchor", anchor: .bottom)
+              }
+            }
+          }
+          // Keyboard selection keeps the selected row in view.
+          .onChange(of: inspectorSelection) { _, selection in
+            if case let .question(id)? = selection {
+              withAnimation(.easeOut(duration: 0.15)) {
+                proxy.scrollTo("needs-you-\(id)")
+              }
+            }
           }
         }
       }
@@ -3147,7 +3171,7 @@ struct SupervisorWorkspaceView: View {
     case let .subchannel(project, sub):
       let leaf = sub.split(separator: "/").dropFirst().joined(separator: "/")
       return "Ask Supervisor about #\(project)/\(leaf.isEmpty ? sub : leaf)…"
-    case .needsYou, .tasks, .sessions, .activity:
+    case .needsYou, .tasks, .sessions, .codingWorkspace, .activity:
       return "Ask Supervisor…"
     }
   }
