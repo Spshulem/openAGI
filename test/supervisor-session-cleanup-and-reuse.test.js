@@ -70,9 +70,10 @@ function makeMockSupervisor(dir, { threads = [], prs = [], activeWorkItems = [],
     prs
   });
 
+  let activeWorkSaves = 0;
   const activeWork = {
     state: { items: activeWorkItems },
-    _save() {}
+    _save() { activeWorkSaves += 1; }
   };
 
   const supervisor = {
@@ -143,7 +144,8 @@ function makeMockSupervisor(dir, { threads = [], prs = [], activeWorkItems = [],
     },
     sentMessages,
     archivedKeys,
-    unarchivedKeys
+    unarchivedKeys,
+    getActiveWorkSaves: () => activeWorkSaves
   };
   return supervisor;
 }
@@ -399,17 +401,22 @@ test("end-to-end cleanup flow: candidates, custom closeout prompt, GitHub PR tru
   assert.equal(selfArchive.ok, false);
   assert.equal(selfArchive.results[0].status, "blocked_self");
 
-  // 7. Archive verified merged session, sync Active Work archivedAt, then restore with action='unarchive'.
+  // 7. Archive verified merged session, sync Active Work archivedAt, then restore with action='unarchive'
+  //    and confirm linked Active Work archivedAt is cleared and persisted.
+  const savesBeforeArchive = sup.getActiveWorkSaves();
   const archived = await sup.archiveSessions({ keys: [mergedKey], confirmed: true });
   assert.equal(archived.ok, true);
   assert.equal(archived.succeededCount, 1);
   assert.equal(sup.archivedKeys.has(mergedKey), true);
   assert.ok(sup.activeWork.state.items[0].archivedAt);
+  assert.equal(sup.getActiveWorkSaves(), savesBeforeArchive + 1);
 
   const restored = await sup.archiveSessions({ keys: [mergedKey], action: "unarchive", confirmed: true });
   assert.equal(restored.ok, true);
   assert.equal(sup.unarchivedKeys.has(mergedKey), true);
   assert.equal(sup.store.closeoutStatus(mergedKey), null);
+  assert.equal(sup.activeWork.state.items[0].archivedAt, null);
+  assert.equal(sup.getActiveWorkSaves(), savesBeforeArchive + 2);
 });
 
 test("startPaseoSession reuses matching PR, topic, sleeping, and context sessions while keeping distinct tasks separate", async (t) => {
@@ -857,4 +864,215 @@ test("Codex #449 fixes: negated checklist confirmations pass, full 10-custom + e
   assert.equal(blockedNewWork.results[0].status, "blocked_needs_closeout");
   assert.equal(blockedNewWork.results[0].staleReason, "new_activity_after_closeout");
   assert.equal(sup.archivedKeys.has(verifiedKey), false);
+});
+
+test("Codex #449 Round 2 fixes: unknown PR state blocks safe archive, mixed-clause remaining work fails closed, and explicit workspace/host boundaries are preserved during reuse", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Mixed confirmation + remaining-work clauses fail closed, while clean multi-statement negations pass.
+  assert.equal(
+    classifyCloseoutReply("No unpushed commits but remaining work includes uploading the release artifact. CLOSEOUT_STATUS: READY_TO_ARCHIVE").status,
+    "has_remaining_work"
+  );
+  assert.equal(
+    classifyCloseoutReply("No unpushed commits and remaining work includes uploading the release artifact. CLOSEOUT_STATUS: READY_TO_ARCHIVE").status,
+    "has_remaining_work"
+  );
+  assert.equal(
+    classifyCloseoutReply("No unpushed commits, there are uncommitted changes locally. CLOSEOUT_STATUS: READY_TO_ARCHIVE").status,
+    "has_remaining_work"
+  );
+  assert.equal(
+    classifyCloseoutReply("No unpushed commits or uncommitted changes. Remaining work: none. Nothing else is left to do.\nCLOSEOUT_STATUS: READY_TO_ARCHIVE").status,
+    "ready_to_archive"
+  );
+
+  // 2. Tracked PR with UNKNOWN state (absent from GitHub snapshot) blocks safe archive and candidate readiness,
+  //    unless the owner explicitly passes force=true.
+  const nowMs = Date.parse("2026-12-04T12:00:00Z");
+  const unknownPrKey = "paseo:srv_1.unread_pr";
+  const supUnknown = makeMockSupervisor(dir, {
+    threads: [{
+      key: unknownPrKey,
+      kind: "paseo",
+      id: "unread_pr",
+      workspace: "openAGI",
+      title: "Fix PR #777",
+      prRefs: ["Spshulem/openAGI#777"],
+      agentStatus: "idle",
+      state: "done",
+      lastActivityAt: new Date(nowMs - 30 * 60_000).toISOString(),
+      meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI" }
+    }],
+    prs: [] // GitHub snapshot does not include #777 -> UNKNOWN state!
+  });
+  supUnknown.store.markSessionCreated(unknownPrKey, { source: "supervisor-start", workspace: "openAGI" });
+  const baseChecklist = resolveCloseoutChecklist(supUnknown.store.preferences());
+  supUnknown.store.recordCloseoutRequest(unknownPrKey, { checklist: baseChecklist, at: nowMs - 120_000 });
+  supUnknown.store.recordCloseoutVerdict(unknownPrKey, {
+    status: "ready_to_archive",
+    repliedAt: nowMs - 90_000,
+    replySnippet: "PR #777 merged. CLOSEOUT_STATUS: READY_TO_ARCHIVE",
+    at: nowMs - 85_000
+  });
+
+  // Excluded from default cleanup candidates and status summary while PR state is UNKNOWN.
+  const defaultCands = await supUnknown.listCleanupCandidates();
+  assert.equal(defaultCands.candidates.length, 0);
+  const includedCands = await supUnknown.listCleanupCandidates({ includeOpenPrs: true });
+  assert.equal(includedCands.candidates.length, 1);
+  assert.equal(includedCands.candidates[0].closeout.status, "has_remaining_work");
+  assert.equal(includedCands.candidates[0].closeout.mismatch, "pr_state_unknown");
+
+  // Ordinary confirmed archive (force: false) MUST block on UNKNOWN PR state!
+  const blockedUnknown = await supUnknown.archiveSessions({ keys: [unknownPrKey], confirmed: true });
+  assert.equal(blockedUnknown.ok, false);
+  assert.equal(blockedUnknown.results[0].status, "blocked_unknown_pr");
+  assert.deepEqual(blockedUnknown.results[0].unknownPrs, ["Spshulem/openAGI#777"]);
+  assert.equal(supUnknown.archivedKeys.has(unknownPrKey), false);
+
+  // Explicit force=true still overrides when confirmed by the owner.
+  const forcedUnknown = await supUnknown.archiveSessions({ keys: [unknownPrKey], force: true, confirmed: true });
+  assert.equal(forcedUnknown.ok, true);
+  assert.equal(supUnknown.archivedKeys.has(unknownPrKey), true);
+
+  // 3. Explicit host/cwd boundaries and repository identity prevent cross-repo/cross-host basename collisions!
+  const otherOrgKey = "paseo:other_host.web_123";
+  const sameHostOtherOrgKey = "paseo:requested.other_web_123";
+  const sameRepoWorktreeKey = "paseo:requested.my_web_wt";
+  const supScope = makeMockSupervisor(dir, {
+    threads: [
+      {
+        key: otherOrgKey,
+        kind: "paseo",
+        id: "web_123",
+        workspace: "web",
+        project: "web",
+        repo: "other-org/web",
+        title: "Fix PR #123",
+        prRefs: ["other-org/web#123"],
+        agentStatus: "idle",
+        lastActivityAt: new Date(nowMs - 5 * 60_000).toISOString(),
+        meta: { serverId: "other_host", paseoCwd: "/srv/other-org/web" }
+      },
+      {
+        key: sameHostOtherOrgKey,
+        kind: "paseo",
+        id: "other_web_123",
+        workspace: "web",
+        project: "web",
+        repo: "other-org/web",
+        title: "Fix PR #123",
+        prRefs: ["other-org/web#123"],
+        agentStatus: "idle",
+        lastActivityAt: new Date(nowMs - 6 * 60_000).toISOString(),
+        meta: { serverId: "requested", paseoCwd: "/srv/other-org/web" }
+      },
+      {
+        key: sameRepoWorktreeKey,
+        kind: "paseo",
+        id: "my_web_wt",
+        workspace: "web",
+        project: "web",
+        repo: "my-org/web",
+        title: "Fix PR #456",
+        prRefs: ["my-org/web#456"],
+        agentStatus: "idle",
+        lastActivityAt: new Date(nowMs - 7 * 60_000).toISOString(),
+        meta: { serverId: "requested", paseoCwd: "/srv/my-org/web-wt" }
+      }
+    ]
+  });
+
+  // Explicit serverId + cwd MUST NOT reuse other-org/web on another host or different directory!
+  const collisionHit = findReusablePaseoSession(supScope, {
+    serverId: "requested",
+    cwd: "/srv/my-org/web",
+    prompt: "Fix PR #123"
+  });
+  assert.equal(collisionHit, null);
+
+  // Even same-repo worktree is NOT reused when caller explicitly pinned cwd="/srv/my-org/web"!
+  const pinnedCwdHit = findReusablePaseoSession(supScope, {
+    serverId: "requested",
+    cwd: "/srv/my-org/web",
+    repo: "my-org/web",
+    explicitServerId: true,
+    explicitCwd: true,
+    prompt: "Fix PR #456"
+  });
+  assert.equal(pinnedCwdHit, null);
+
+  // When cwd is NOT explicitly pinned (e.g. resolved from workspace name with verified owner/repo),
+  // a verified same-repo worktree session IS safely reused, while other-org/web is STILL rejected!
+  const verifiedRepoHit = findReusablePaseoSession(supScope, {
+    serverId: "requested",
+    cwd: "/srv/my-org/web",
+    repo: "my-org/web",
+    explicitServerId: true,
+    explicitCwd: false,
+    prompt: "Fix PR #456"
+  });
+  assert.equal(verifiedRepoHit?.thread?.key, sameRepoWorktreeKey);
+
+  const crossOrgUnpinnedHit = findReusablePaseoSession(supScope, {
+    serverId: "requested",
+    cwd: "/srv/my-org/web",
+    repo: "my-org/web",
+    explicitServerId: false,
+    explicitCwd: false,
+    prompt: "Fix PR #123"
+  });
+  assert.equal(crossOrgUnpinnedHit, null);
+
+  // End-to-end startPaseoSession with explicit serverId + cwd creates a new session in /srv/my-org/web
+  // instead of hijacking other-org/web#123!
+  const createdCalls = [];
+  const scopeHostObj = {
+    providers: {
+      waitForReady: async () => ({
+        entries: [{ provider: "codex", status: "ready", models: [{ id: "gpt-6.2-sol", default: true }] }]
+      })
+    },
+    agents: {
+      create: async (opts) => {
+        createdCalls.push(opts);
+        return {
+          id: "my_web_new_1",
+          current: () => ({
+            id: "my_web_new_1",
+            status: "running",
+            cwd: opts.cwd,
+            title: opts.title,
+            provider: "codex",
+            model: "gpt-6.2-sol",
+            labels: opts.labels
+          })
+        };
+      },
+      ref: () => ({ refresh: async () => {}, current: () => null })
+    }
+  };
+  const scopeFactory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: {
+      list: async () => ({ self: { serverId: "requested" }, hosts: [] }),
+      client: () => scopeHostObj
+    },
+    ...scopeHostObj
+  });
+
+  const started = await startPaseoSession(supScope, {
+    serverId: "requested",
+    cwd: "/srv/my-org/web",
+    prompt: "Fix PR #123",
+    factory: scopeFactory
+  });
+  assert.equal(started.status, "started");
+  assert.equal(started.reused, undefined);
+  assert.equal(createdCalls.length, 1);
+  assert.equal(createdCalls[0].cwd, "/srv/my-org/web");
+  assert.equal(supScope.sentMessages.length, 0);
 });

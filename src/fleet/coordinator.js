@@ -1578,32 +1578,85 @@ function reuseDomainTokens(text, excludeWords = new Set()) {
   return out;
 }
 
-function sameWorkspaceOrProject(thread, { serverId, cwd, workspaceLabel, derivedProject }) {
+function normalizeRepoSlug(raw) {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw
+    .trim()
+    .replace(/^https?:\/\/github\.com\//i, "")
+    .replace(/\.git$/i, "")
+    .replace(/^\/+|\/+$/g, "");
+  const match = cleaned.match(/^([a-z0-9_.-]+\/[a-z0-9_.-]+)$/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
+function threadRepoSlug(thread) {
+  const direct = normalizeRepoSlug(thread?.repo ?? thread?.meta?.repo ?? null);
+  if (direct) return direct;
+  const refRepos = new Set();
+  for (const ref of Array.isArray(thread?.prRefs) ? thread.prRefs : []) {
+    const slug = normalizeRepoSlug(String(ref ?? "").split("#")[0]);
+    if (slug) refRepos.add(slug);
+  }
+  return refRepos.size === 1 ? [...refRepos][0] : null;
+}
+
+function sameWorkspaceOrProject(thread, {
+  serverId = null,
+  cwd = null,
+  repo = null,
+  explicitServerId = false,
+  explicitCwd = false
+}) {
+  const tServerId = typeof thread?.meta?.serverId === "string" && thread.meta.serverId.trim()
+    ? thread.meta.serverId.trim()
+    : null;
   const tCwd = String(thread?.meta?.paseoCwd ?? thread?.cwd ?? "").trim().replace(/\/+$/, "");
-  const exactCwd = Boolean(serverId && cwd && thread?.meta?.serverId === serverId && tCwd === cwd);
+  const targetRepo = normalizeRepoSlug(repo);
+  const tRepo = threadRepoSlug(thread);
+
+  // Preserve explicit host/directory boundaries requested by the caller.
+  if (explicitServerId && serverId && tServerId !== serverId) {
+    return { match: false, exactCwd: false };
+  }
+  if (explicitCwd && cwd && tCwd !== cwd) {
+    return { match: false, exactCwd: false };
+  }
+
+  // Never cross verified repository boundaries even if directory basenames collide.
+  if (targetRepo && tRepo && targetRepo !== tRepo) {
+    return { match: false, exactCwd: false };
+  }
+
+  const exactCwd = Boolean(serverId && cwd && tServerId === serverId && tCwd === cwd);
   if (exactCwd) return { match: true, exactCwd: true };
-  const targetNames = new Set(
-    [workspaceLabel, derivedProject]
-      .filter((v) => typeof v === "string" && v.trim())
-      .map((v) => v.trim().toLowerCase())
-  );
-  if (targetNames.size === 0) return { match: false, exactCwd: false };
-  const candNames = [
-    thread?.project,
-    thread?.workspace,
-    thread?.repo ? String(thread.repo).split("/").pop() : null,
-    tCwd ? deriveProjectInfo({ cwd: tCwd }).name : null
-  ]
-    .filter((v) => typeof v === "string" && v.trim())
-    .map((v) => v.trim().toLowerCase());
-  return { match: candNames.some((n) => targetNames.has(n)), exactCwd: false };
+
+  // Cross-workspace/worktree reuse is allowed ONLY when neither explicit cwd/host
+  // constraint was violated AND both sides have a verified matching owner/repo slug.
+  if (!explicitCwd && targetRepo && tRepo && targetRepo === tRepo) {
+    return { match: true, exactCwd: false };
+  }
+
+  return { match: false, exactCwd: false };
 }
 
 export function findReusablePaseoSession(
   supervisor,
-  { serverId = null, cwd = null, workspaceLabel = null, title = null, prompt = "", fromThreadKey = null } = {}
+  {
+    serverId = null,
+    cwd = null,
+    workspaceLabel = null,
+    repo = null,
+    explicitServerId,
+    explicitCwd,
+    title = null,
+    prompt = "",
+    fromThreadKey = null
+  } = {}
 ) {
+  const normServerId = typeof serverId === "string" && serverId.trim() ? serverId.trim() : null;
   const normCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim().replace(/\/+$/, "") : null;
+  const strictServerId = explicitServerId === undefined ? Boolean(normServerId) : Boolean(explicitServerId);
+  const strictCwd = explicitCwd === undefined ? Boolean(normCwd) : Boolean(explicitCwd);
   const derivedProject = normCwd ? deriveProjectInfo({ cwd: normCwd }).name : null;
   const cleanTitle = typeof title === "string" && title.trim() ? title.trim() : null;
   const cleanPrompt = typeof prompt === "string" ? prompt.trim() : "";
@@ -1640,6 +1693,21 @@ export function findReusablePaseoSession(
   for (const [k, v] of supervisor?.knownThreads ?? []) if (k && v) knownPool.set(k, v);
   for (const [k, v] of supervisor?.lastThreads ?? []) if (k && v) knownPool.set(k, v);
 
+  // Resolve verified canonical owner/repo when available (never guessed by directory basename).
+  let targetRepo = normalizeRepoSlug(repo) ?? normalizeRepoSlug(workspaceLabel);
+  if (!targetRepo && normServerId && normCwd) {
+    const exactRepos = new Set();
+    for (const row of knownPool.values()) {
+      const rServer = typeof row?.meta?.serverId === "string" ? row.meta.serverId.trim() : null;
+      const rCwd = String(row?.meta?.paseoCwd ?? row?.cwd ?? "").trim().replace(/\/+$/, "");
+      if (rServer === normServerId && rCwd === normCwd) {
+        const slug = threadRepoSlug(row);
+        if (slug) exactRepos.add(slug);
+      }
+    }
+    if (exactRepos.size === 1) targetRepo = [...exactRepos][0];
+  }
+
   const scored = [];
   for (const t of knownPool.values()) {
     if (!t?.key || t.kind !== "paseo") continue;
@@ -1647,7 +1715,13 @@ export function findReusablePaseoSession(
     if (routability.archived || !routability.wakeable) continue;
     if (routability.state === "error") continue;
 
-    const scope = sameWorkspaceOrProject(t, { serverId, cwd: normCwd, workspaceLabel, derivedProject });
+    const scope = sameWorkspaceOrProject(t, {
+      serverId: normServerId,
+      cwd: normCwd,
+      repo: targetRepo,
+      explicitServerId: strictServerId,
+      explicitCwd: strictCwd
+    });
     if (!scope.match) continue;
 
     const tPrNums = new Set([
@@ -1765,9 +1839,12 @@ export async function startPaseoSession(supervisor, {
   const cleanTitle = typeof title === "string" && title.trim() ? clampText(title.trim(), 100) : null;
 
   const cleanFromKey = typeof fromThreadKey === "string" && fromThreadKey.trim() ? fromThreadKey.trim() : null;
-  let explicitServerId = typeof serverId === "string" && serverId.trim() ? serverId.trim() : null;
+  const callerExplicitServerId = typeof serverId === "string" && serverId.trim() ? serverId.trim() : null;
+  const callerExplicitCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim().replace(/\/+$/, "") : null;
+  let explicitServerId = callerExplicitServerId;
   let resolvedServerId = explicitServerId;
-  let resolvedCwd = typeof cwd === "string" && cwd.trim() ? cwd.trim().replace(/\/+$/, "") : null;
+  let resolvedCwd = callerExplicitCwd;
+  let resolvedRepo = null;
   let workspaceLabel = cleanName(workspace);
   let inferredWorkspace = false;
 
@@ -1784,6 +1861,7 @@ export async function startPaseoSession(supervisor, {
       ? String(cached?.meta?.paseoCwd ?? cached?.cwd).trim().replace(/\/+$/, "")
       : null;
     if (!resolvedCwd && cachedCwd) resolvedCwd = cachedCwd;
+    if (!resolvedRepo) resolvedRepo = threadRepoSlug(cached);
     if (!workspaceLabel) {
       workspaceLabel = cleanName(cached?.workspace ?? cached?.title ?? null);
     }
@@ -1838,26 +1916,27 @@ export async function startPaseoSession(supervisor, {
         : null;
       resolvedServerId = explicitServerId ?? matched.defaultTarget.serverId;
       resolvedCwd = hostMatch?.preferredCwd ?? matched.defaultTarget.cwd;
+      resolvedRepo ??= normalizeRepoSlug(matched.repo);
       workspaceLabel = matched.name;
       inferredWorkspace = true;
     } else if (resolvedCwd && !resolvedServerId) {
       const exactHosts = new Map();
       const relatedHosts = new Map();
-      const noteCandidate = (hostId, rawCandidateCwd, wsName) => {
+      const noteCandidate = (hostId, rawCandidateCwd, wsName, wsRepo = null) => {
         const cleanCandidate = typeof rawCandidateCwd === "string" ? rawCandidateCwd.trim().replace(/\/+$/, "") : "";
         if (!hostId || !cleanCandidate) return;
         if (cleanCandidate === resolvedCwd) {
-          if (!exactHosts.has(hostId)) exactHosts.set(hostId, wsName);
+          if (!exactHosts.has(hostId)) exactHosts.set(hostId, { name: wsName, repo: wsRepo });
           return;
         }
         if (cleanCandidate.startsWith(`${resolvedCwd}/`) || resolvedCwd.startsWith(`${cleanCandidate}/`)) {
-          if (!relatedHosts.has(hostId)) relatedHosts.set(hostId, wsName);
+          if (!relatedHosts.has(hostId)) relatedHosts.set(hostId, { name: wsName, repo: wsRepo });
         }
       };
 
       for (const w of inventory.workspaces) {
-        for (const s of w.recentChats ?? []) noteCandidate(s.serverId, s.cwd, w.name);
-        for (const h of w.hosts ?? []) noteCandidate(h.serverId, h.preferredCwd, w.name);
+        for (const s of w.recentChats ?? []) noteCandidate(s.serverId, s.cwd, w.name, w.repo ?? null);
+        for (const h of w.hosts ?? []) noteCandidate(h.serverId, h.preferredCwd, w.name, w.repo ?? null);
       }
 
       if (exactHosts.size > 1) {
@@ -1866,17 +1945,19 @@ export async function startPaseoSession(supervisor, {
         );
       }
       if (exactHosts.size === 1) {
-        const [[hostId, wsName]] = [...exactHosts.entries()];
+        const [[hostId, meta]] = [...exactHosts.entries()];
         resolvedServerId = hostId;
-        workspaceLabel ??= wsName;
+        workspaceLabel ??= meta.name;
+        resolvedRepo ??= normalizeRepoSlug(meta.repo);
       } else if (relatedHosts.size > 1) {
         throw new Error(
           `Directory "${clampText(resolvedCwd, 80)}" matches multiple Paseo hosts (${[...relatedHosts.keys()].join(", ")}). Pass serverId explicitly.`
         );
       } else if (relatedHosts.size === 1) {
-        const [[hostId, wsName]] = [...relatedHosts.entries()];
+        const [[hostId, meta]] = [...relatedHosts.entries()];
         resolvedServerId = hostId;
-        workspaceLabel ??= wsName;
+        workspaceLabel ??= meta.name;
+        resolvedRepo ??= normalizeRepoSlug(meta.repo);
       } else {
         throw new Error(
           `Could not determine which Paseo host owns directory "${clampText(resolvedCwd, 80)}". Pass serverId explicitly or pass workspace.`
@@ -1907,6 +1988,7 @@ export async function startPaseoSession(supervisor, {
         }
         resolvedCwd = hostMatch?.preferredCwd ?? matched.defaultTarget.cwd;
       }
+      resolvedRepo ??= normalizeRepoSlug(matched.repo);
       workspaceLabel ??= matched.name;
     }
   }
@@ -1921,6 +2003,9 @@ export async function startPaseoSession(supervisor, {
       serverId: resolvedServerId,
       cwd: resolvedCwd,
       workspaceLabel,
+      repo: resolvedRepo,
+      explicitServerId: Boolean(callerExplicitServerId || cleanFromKey),
+      explicitCwd: Boolean(callerExplicitCwd || cleanFromKey),
       title: cleanTitle,
       prompt: cleanPrompt,
       fromThreadKey: cleanFromKey

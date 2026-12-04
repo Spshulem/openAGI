@@ -21,21 +21,41 @@ const MAX_CLOSEOUT_BATCH = 10;
 const MAX_ARCHIVE_BATCH = 20;
 
 const CLOSEOUT_HARD_REMAINING_RE = /\b(?:not\s+(?:yet\s+)?(?:merged|uploaded|complete|completed|done|ready|finished|verified|pushed)|still\s+(?:pending|running|open|failing|waiting|working|in\s+progress|needed|left|remaining|unmerged|unpushed)|do\s+not\s+archive|don['’]t\s+archive|cannot\s+(?:be\s+)?archived?|should\s+not\s+(?:be\s+)?archived?|hold\s+off\s+on\s+archiving)\b/i;
-const CLOSEOUT_NOUN_REMAINING_RE = /\b(?:unpushed\s+(?:local\s+)?commits?|uncommitted\s+(?:local\s+)?changes?|remaining\s+(?:work|tasks?|items?|follow-?ups?|issues?|blockers?)|left\s+to\s+do|blockers?\s+remain)\b/i;
-const CLOSEOUT_CLAUSE_NEGATOR_RE = /\b(?:no|zero|0|without|nothing(?:\s+else)?|none|neither|nor|free\s+of)\b/i;
+const CLOSEOUT_CLAUSE_SPLIT_RE = /[.!?\n;]+|\b(?:but|however|except|though|although|yet|while|whereas|other\s+than)\b/i;
+const CLOSEOUT_NOUN_REMAINING_RE = /\b(?:unpushed\s+(?:local\s+)?commits?|uncommitted\s+(?:local\s+)?changes?|remaining\s+(?:work|tasks?|items?|follow-?ups?|issues?|blockers?)|left\s+to\s+do|blockers?\s+remain)\b/gi;
+const CLOSEOUT_LOCAL_NEGATOR_RE = /\b(?:(?:no|zero|0|without|neither|nor|free\s+of)(?:\s+(?:any|local|further|other|more|additional|open|pending|known))*|nothing(?:\s+else)?(?:\s+(?:is|are))?)\s*$/i;
+const CLOSEOUT_DISJUNCTION_RE = /^(?:\s*,?\s*(?:or|nor)\s+|\s*\/\s*)(?:any\s+|local\s+|further\s+|other\s+|more\s+)*$/i;
+const CLOSEOUT_EMPTY_VALUE_SUFFIX_RE = /^\s*[:\-–—=]\s*(?:none|no|zero|0|n\/a)\s*$/i;
 const CLOSEOUT_POSITIVE_RE = /\b(?:ready\s+to\s+(?:be\s+)?archived?|good\s+to\s+(?:be\s+)?archived?|safe\s+to\s+archive|can\s+(?:be\s+)?archived?|nothing\s+(?:else\s+)?(?:remaining|left(?:\s+to\s+do)?)|all\s+(?:checks?|items?|tasks?|work)\s+(?:are\s+)?(?:complete|completed|done|verified|merged))\b/i;
 
 function hasUnnegatedRemainingWork(text) {
   const clean = String(text ?? "");
   if (!clean) return false;
   if (CLOSEOUT_HARD_REMAINING_RE.test(clean)) return true;
-  const clauses = clean.split(/[.!?\n;,]+/);
+  const clauses = clean.split(CLOSEOUT_CLAUSE_SPLIT_RE);
   for (const clause of clauses) {
-    const match = CLOSEOUT_NOUN_REMAINING_RE.exec(clause);
-    if (!match) continue;
-    const prefix = clause.slice(0, match.index);
-    if (CLOSEOUT_CLAUSE_NEGATOR_RE.test(prefix)) continue;
-    return true;
+    const matches = [...clause.matchAll(CLOSEOUT_NOUN_REMAINING_RE)];
+    if (matches.length === 0) continue;
+    let prevEnd = 0;
+    let prevNegated = false;
+    for (let i = 0; i < matches.length; i += 1) {
+      const match = matches[i];
+      const start = match.index ?? 0;
+      const end = start + match[0].length;
+      const segmentBefore = clause.slice(prevEnd, start);
+      const nextStart = i + 1 < matches.length ? (matches[i + 1].index ?? clause.length) : clause.length;
+      const segmentAfter = clause.slice(end, nextStart);
+      const locallyNegated = CLOSEOUT_LOCAL_NEGATOR_RE.test(segmentBefore)
+        || CLOSEOUT_EMPTY_VALUE_SUFFIX_RE.test(segmentAfter);
+      const inheritedNegation = !locallyNegated
+        && prevNegated
+        && CLOSEOUT_DISJUNCTION_RE.test(segmentBefore);
+      if (!locallyNegated && !inheritedNegation) {
+        return true;
+      }
+      prevEnd = end;
+      prevNegated = true;
+    }
   }
   return false;
 }
@@ -277,7 +297,10 @@ export function evaluateCloseoutForThread(
 ) {
   const key = thread?.key ?? null;
   const record = key ? store?.closeoutStatus?.(key) : null;
-  const hasOpenPr = (Array.isArray(livePrStates) ? livePrStates : []).some((p) => p.state === "OPEN");
+  const prList = Array.isArray(livePrStates) ? livePrStates : [];
+  const hasOpenPr = prList.some((p) => p.state === "OPEN");
+  const hasUnknownPr = prList.some((p) => p.state === "UNKNOWN");
+  const prMismatch = hasOpenPr ? "open_pr_remains" : (hasUnknownPr ? "pr_state_unknown" : null);
 
   if (!record) {
     return {
@@ -287,7 +310,7 @@ export function evaluateCloseoutForThread(
       replySnippet: null,
       verifiedAt: null,
       checklist: requiredChecklist,
-      mismatch: hasOpenPr ? "open_pr_remains" : null,
+      mismatch: prMismatch,
       staleReason: null,
       agentClaimIsUntrusted: true
     };
@@ -308,7 +331,7 @@ export function evaluateCloseoutForThread(
       replySnippet: effective.replySnippet,
       verifiedAt: null,
       checklist: effective.checklist,
-      mismatch: hasOpenPr ? "open_pr_remains" : null,
+      mismatch: prMismatch,
       staleReason: "new_activity_after_closeout",
       agentClaimIsUntrusted: true
     };
@@ -360,19 +383,20 @@ export function evaluateCloseoutForThread(
       replySnippet: effective.replySnippet,
       verifiedAt: null,
       checklist: effective.checklist,
-      mismatch: hasOpenPr ? "open_pr_remains" : null,
+      mismatch: prMismatch,
       staleReason,
       agentClaimIsUntrusted: true
     };
   }
 
-  // Never trust an agent's "merged / ready to archive" claim over live GitHub PR state.
-  if (effective.status === "ready_to_archive" && hasOpenPr) {
+  // Never trust an agent's "merged / ready to archive" claim over live GitHub PR state,
+  // and never treat unreadable/unknown tracked PR state as verified merged.
+  if (effective.status === "ready_to_archive" && (hasOpenPr || hasUnknownPr)) {
     return {
       ...effective,
       status: "has_remaining_work",
       verifiedAt: null,
-      mismatch: "open_pr_remains",
+      mismatch: prMismatch,
       staleReason: null,
       agentClaimIsUntrusted: true
     };
@@ -380,7 +404,7 @@ export function evaluateCloseoutForThread(
 
   return {
     ...effective,
-    mismatch: hasOpenPr ? "open_pr_remains" : null,
+    mismatch: prMismatch,
     staleReason: null,
     agentClaimIsUntrusted: true
   };
@@ -464,9 +488,10 @@ export async function listCleanupCandidates(
 
     const prStates = threadPrStates(thread, prsByRef);
     const openPrs = prStates.filter((p) => p.state === "OPEN");
+    const unknownPrs = prStates.filter((p) => p.state === "UNKNOWN");
     const mergedOrClosedPrs = prStates.filter((p) => p.state === "MERGED" || p.state === "CLOSED");
-    const allPrsClosedOrMerged = prStates.length > 0 && openPrs.length === 0 && mergedOrClosedPrs.length === prStates.length;
-    if (!includeOpenPrs && openPrs.length > 0) continue;
+    const allPrsClosedOrMerged = prStates.length > 0 && openPrs.length === 0 && unknownPrs.length === 0 && mergedOrClosedPrs.length === prStates.length;
+    if (!includeOpenPrs && (openPrs.length > 0 || unknownPrs.length > 0)) continue;
 
     const awItems = activeWorkItemsForThread(supervisor, key);
     const openAw = awItems.filter((it) => !["done", "cancelled", "archived"].includes(String(it.state ?? "").toLowerCase()));
@@ -583,8 +608,8 @@ export function summarizeCleanupForStatus(supervisor) {
     if (status === "running" || status === "waiting") continue;
 
     const prStates = threadPrStates(thread, prsByRef);
-    const openPrs = prStates.filter((p) => p.state === "OPEN");
-    if (openPrs.length > 0) continue;
+    const openOrUnknownPrs = prStates.filter((p) => p.state === "OPEN" || p.state === "UNKNOWN");
+    if (openOrUnknownPrs.length > 0) continue;
 
     const created = isSupervisorCreatedThread(thread, supervisor?.store);
     const allPrsClosed = prStates.length > 0 && prStates.every((p) => p.state === "MERGED" || p.state === "CLOSED");
@@ -738,6 +763,19 @@ export async function archiveSessions(
       }
       const res = await supervisor.unarchiveThread(key);
       if (res?.ok) {
+        // Clear archivedAt on any Active Work items owned by this restored session.
+        const awItems = activeWorkItemsForThread(supervisor, key);
+        if (awItems.length > 0 && supervisor?.activeWork) {
+          let touched = false;
+          for (const item of awItems) {
+            if (item.archivedAt) {
+              item.archivedAt = null;
+              item.updatedAt = nowIso;
+              touched = true;
+            }
+          }
+          if (touched) supervisor.activeWork._save?.();
+        }
         supervisor?.store?.clearCloseout?.(key);
         supervisor?.store?.recordAction?.({
           kind: "session-unarchive",
@@ -828,6 +866,17 @@ export async function archiveSessions(
       });
       continue;
     }
+    const unknownPrs = prStates.filter((p) => p.state === "UNKNOWN");
+    if (unknownPrs.length > 0 && !force) {
+      results.push({
+        key,
+        ok: false,
+        status: "blocked_unknown_pr",
+        unknownPrs: unknownPrs.map((p) => p.ref),
+        detail: `Tracked PR state could not be verified from live GitHub snapshot (${unknownPrs.map((p) => p.ref).join(", ")}). Refresh fleet PR state first or pass force=true.`
+      });
+      continue;
+    }
 
     if (requireCloseout !== false && !force) {
       const closeout = evaluateCloseoutForThread(effectiveThread ?? { key }, supervisor?.store, {
@@ -869,6 +918,8 @@ export async function archiveSessions(
           mismatch: closeout.mismatch ?? null,
           detail: closeout.mismatch === "open_pr_remains"
             ? "Live GitHub state still shows an open PR for this session."
+            : closeout.mismatch === "pr_state_unknown"
+            ? "Live GitHub state for one or more tracked PRs could not be verified."
             : `Close-out check indicated remaining or unverified work${closeout.replySnippet ? `: ${clampText(closeout.replySnippet, 160)}` : "."}`
         });
         continue;
