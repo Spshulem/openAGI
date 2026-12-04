@@ -4,6 +4,7 @@
 
 import { SUPERVISOR_PREFIX, clampText, isThreadKey, parsePaseoThreadKey, redactSecrets, shortHash } from "./contracts.js";
 import { evaluateSessionRoutability, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
+import { searchFleet } from "./search.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, matchGoalWithDecisions } from "./decisions-gate.js";
 import { hostApi, isLocalPaseoUrl, withPaseo } from "./sources/paseo.js";
 
@@ -1214,15 +1215,90 @@ export async function dispatchManagerGoal(
     }
   }
 
+  // Also recall existing sessions via in-memory BM25 search over titles,
+  // metadata, and cached recent messages so sessions with generic titles (or
+  // wakeable sleeping Paseo sessions) that already hold relevant context are
+  // discovered and reused before spawning a new chat.
+  const searchBoosts = new Map();
+  if (normalizedMode !== "force_new" && cleanGoal.trim()) {
+    try {
+      const knownPool = new Map([
+        ...(supervisor?.knownThreads ?? []),
+        ...(supervisor?.lastThreads ?? [])
+      ]);
+      const stateForSearch = supervisor?.getState?.() ?? { snapshot: supervisor?.store?.snapshot ?? null };
+      const searchHit = searchFleet(stateForSearch, {
+        query: cleanGoal.slice(0, 300),
+        limit: 12,
+        natural: true,
+        includeScores: true
+      }, knownPool);
+      const targetNames = new Set(
+        [targetProject.id, targetProject.name, targetProject.repo ? String(targetProject.repo).split("/").pop() : null]
+          .filter(Boolean)
+          .map((v) => String(v).trim().toLowerCase())
+      );
+      for (const hit of searchHit?.scoredResults ?? []) {
+        if (!hit?.key || waitingKeys.has(hit.key)) continue;
+        const known = knownPool.get(hit.key) ?? null;
+        if (!known) continue;
+        const hitProjNames = [
+          hit.project,
+          hit.workspace,
+          known.project,
+          known.workspace,
+          known.repo ? String(known.repo).split("/").pop() : null
+        ].filter(Boolean).map((v) => String(v).trim().toLowerCase());
+        if (!hitProjNames.some((n) => targetNames.has(n))) continue;
+        const routability = evaluateSessionRoutability(known, supervisor);
+        if (routability.archived || !routability.wakeable || routability.state === "error") continue;
+        if (themeFilter) {
+          const candidateTheme = inferSessionTheme(known, targetProject.name);
+          const candId = String(candidateTheme?.id ?? "").toLowerCase();
+          const candName = String(candidateTheme?.name ?? "").toLowerCase();
+          if (!candidateTheme || (candId !== themeFilter && !candName.includes(themeFilter))) continue;
+        }
+        const boost = Math.min(0.24, Math.max(0.06, (Number(hit.score) || 0) * 0.015));
+        searchBoosts.set(hit.key, Math.max(searchBoosts.get(hit.key) ?? 0, boost));
+        if (!seenKeys.has(hit.key)) {
+          const isKnownBlocked = routability.blockedOnPermission || routability.state === "waiting";
+          const recalledSession = {
+            key: hit.key,
+            title: known.title || hit.title || hit.key,
+            workspace: known.workspace || targetProject.name,
+            theme: inferSessionTheme(known, targetProject.name).name || inferredTheme.name,
+            state: isKnownBlocked ? "waiting" : routability.state,
+            blockedOnPermission: isKnownBlocked,
+            host: known.meta?.host || known.meta?.serverId || hit.host || "local",
+            serverId: known.meta?.serverId || "local",
+            cwd: known.cwd || known.meta?.paseoCwd || null,
+            prRefs: known.prRefs ?? (hit.prRef ? [hit.prRef] : []),
+            snippet: hit.snippet || known.lastAgentText || "",
+            lastActivityAt: known.lastActivityAt || hit.lastActivityAt || null
+          };
+          if (isKnownBlocked) {
+            waitingKeys.add(hit.key);
+            waitingSessions.push(recalledSession);
+          } else {
+            seenKeys.add(hit.key);
+            allSessions.push(recalledSession);
+          }
+        }
+      }
+    } catch { /* best-effort BM25 recall */ }
+  }
+
   const preRanked = allSessions
     .map((s) => {
       const surfaceText = [s.title, s.workspace, s.theme, ...(s.prRefs ?? []), s.snippet].filter(Boolean).join(" ");
       const baseSurface = lexicalSimilarity(cleanGoal, goalTerms, surfaceText, s);
       const awBoost = activeWorkBoosts.get(s.key) ?? 0;
+      const searchBoost = searchBoosts.get(s.key) ?? 0;
       return {
         session: s,
-        surfaceScore: Math.min(1, baseSurface + awBoost),
+        surfaceScore: Math.min(1, baseSurface + awBoost + searchBoost),
         activeWorkBoost: awBoost,
+        searchBoost,
         recentContext: s.snippet ?? "",
         transcriptMessages: []
       };
@@ -1253,7 +1329,7 @@ export async function dispatchManagerGoal(
     const prBoost = goalPrNumbers.size > 0 && [...goalPrNumbers].some((n) => sessionPrNumbers.has(n)) ? 0.85 : 0;
     entry.prBoost = prBoost;
     const rawLex = lexicalSimilarity(cleanGoal, goalTerms, combinedText, entry.session);
-    entry.lexicalScore = Math.min(1, Math.max(entry.surfaceScore, rawLex + (entry.activeWorkBoost ?? 0), prBoost));
+    entry.lexicalScore = Math.min(1, Math.max(entry.surfaceScore, rawLex + (entry.activeWorkBoost ?? 0) + (entry.searchBoost ?? 0), prBoost));
     entry.decisionProb = null;
   }
 
@@ -1471,6 +1547,7 @@ export async function dispatchManagerGoal(
         effort,
         modeId,
         images,
+        forceNew: normalizedMode === "force_new",
         factory
       })
     : startPaseoSession(supervisor, {
@@ -1484,7 +1561,8 @@ export async function dispatchManagerGoal(
         effort,
         modeId,
         images,
-      factory
+        forceNew: normalizedMode === "force_new",
+        factory
     }));
 
   if (created?.status === "blocked") {

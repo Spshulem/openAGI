@@ -1,0 +1,766 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { FleetStore } from "../src/fleet/store.js";
+import {
+  DEFAULT_CLOSEOUT_CHECKS,
+  applyPreferencePatch,
+  defaultPreferences,
+  isHardRedLineAction,
+  normalizePreferences,
+  resolveCloseoutChecklist
+} from "../src/fleet/preferences.js";
+import {
+  archiveSessions,
+  buildCloseoutPrompt,
+  classifyCloseoutReply,
+  evaluateCloseoutForThread,
+  listCleanupCandidates,
+  requestSessionCloseout
+} from "../src/fleet/cleanup.js";
+import { findReusablePaseoSession, startPaseoSession } from "../src/fleet/coordinator.js";
+import { dispatchManagerGoal } from "../src/fleet/themes.js";
+import { searchFleet } from "../src/fleet/search.js";
+import { createFleetRoute } from "../src/fleet/routes.js";
+import { createFleetCapability } from "../src/fleet/remote.js";
+import { fleetStatus, registerFleetTools } from "../src/fleet/tools.js";
+import { ToolRegistry } from "../src/tool-registry.js";
+import { SkillRegistry } from "../src/skills.js";
+import {
+  extractActionTargetBinding,
+  intentCovers,
+  matchesActionTargetBinding
+} from "../src/owner-authority.js";
+
+function tmpDir(prefix = "openagi-cleanup-") {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeMockSupervisor(dir, { threads = [], prs = [], activeWorkItems = [], selfSessionIds = [] } = {}) {
+  const store = new FleetStore({ dir });
+  const nowMs = Date.parse("2026-12-04T12:00:00Z");
+  const knownThreads = new Map(threads.map((t) => [t.key, { ...t }]));
+  const lastThreads = new Map(threads.map((t) => [t.key, { ...t }]));
+  const sentMessages = [];
+  const archivedKeys = new Set();
+  const unarchivedKeys = new Set();
+
+  store.recordSnapshot({
+    at: new Date(nowMs).toISOString(),
+    threads: threads.map((t) => ({
+      key: t.key,
+      kind: t.kind ?? "paseo",
+      workspace: t.workspace ?? "openAGI",
+      project: t.project ?? t.workspace ?? "openAGI",
+      title: t.title ?? t.key,
+      repo: t.repo ?? "Spshulem/openAGI",
+      branch: t.branch ?? null,
+      prRefs: t.prRefs ?? [],
+      agentStatus: t.agentStatus ?? "idle",
+      state: t.state ?? "idle",
+      live: t.agentStatus === "running",
+      archived: Boolean(t.archived),
+      excluded: t.excluded ?? null,
+      lastActivityAt: t.lastActivityAt ?? new Date(nowMs - 30 * 60_000).toISOString(),
+      meta: t.meta ?? {}
+    })),
+    prs
+  });
+
+  const activeWork = {
+    state: { items: activeWorkItems },
+    _save() {}
+  };
+
+  const supervisor = {
+    store,
+    config: {
+      enabled: true,
+      selfSessionIds,
+      paseo: { enabled: true, url: "ws://127.0.0.1:6767/ws", timeoutMs: 5000 }
+    },
+    knownThreads,
+    lastThreads,
+    activeWork,
+    now: () => nowMs,
+    emitFleet() {},
+    recordDiscoveredThread(thread) {
+      if (thread?.key) {
+        knownThreads.set(thread.key, { ...thread });
+        lastThreads.set(thread.key, { ...thread });
+      }
+      return thread;
+    },
+    getState() {
+      return {
+        mode: store.mode ?? "propose",
+        snapshot: store.snapshot,
+        questions: store.openQuestions(),
+        actions: store.actions(50),
+        preferences: store.preferences(),
+        createdSessions: store.createdSessions(),
+        cards: []
+      };
+    },
+    updatePreferences(patch) {
+      const next = applyPreferencePatch(store.preferences(), patch, { now: nowMs });
+      return store.savePreferences(next);
+    },
+    async sendOwnerMessage(key, message, opts = {}) {
+      sentMessages.push({ key, message, opts });
+      return { ok: true, delivery: { status: "sent", route: "paseo-send", detail: "delivered" } };
+    },
+    async archiveThread(key, { confirmed = false } = {}) {
+      if (!confirmed) return { ok: false, status: "confirmation_required", detail: "Confirm first." };
+      archivedKeys.add(key);
+      const t = knownThreads.get(key);
+      if (t) {
+        t.archived = true;
+        lastThreads.set(key, { ...t });
+      }
+      return { ok: true, status: "archived_session", threadKey: key, detail: "Archived in Paseo." };
+    },
+    async unarchiveThread(key) {
+      unarchivedKeys.add(key);
+      const t = knownThreads.get(key);
+      if (t) {
+        t.archived = false;
+        lastThreads.set(key, { ...t });
+      }
+      return { ok: true, status: "unarchived_session", threadKey: key, detail: "Restored in Paseo." };
+    },
+    async listCleanupCandidates(options) {
+      return listCleanupCandidates(supervisor, options);
+    },
+    async requestSessionCloseout(options) {
+      return requestSessionCloseout(supervisor, options);
+    },
+    async archiveSessions(options) {
+      return archiveSessions(supervisor, options);
+    },
+    sentMessages,
+    archivedKeys,
+    unarchivedKeys
+  };
+  return supervisor;
+}
+
+test("customizable sessionCleanup preferences merge, add, remove, replace, and redact close-out checks", () => {
+  const base = defaultPreferences();
+  assert.equal(base.sessionCleanup.suggestCleanup, true);
+  assert.deepEqual(base.sessionCleanup.closeoutChecks, []);
+  assert.deepEqual(resolveCloseoutChecklist(base), [...DEFAULT_CLOSEOUT_CHECKS]);
+
+  // Open-source defaults never hardcode any proprietary MCP or team service names.
+  for (const check of DEFAULT_CLOSEOUT_CHECKS) {
+    assert.doesNotMatch(check, /buildbetter|zeroshot/i);
+  }
+
+  // Additive custom check (e.g. a team-specific MCP upload requirement configured per workspace).
+  const added = applyPreferencePatch(base, {
+    sessionCleanup: {
+      addCloseoutChecks: [
+        "Verify this coding session has been uploaded via our team archive MCP before archiving."
+      ]
+    }
+  });
+  const checklist = resolveCloseoutChecklist(added);
+  assert.equal(checklist.length, DEFAULT_CLOSEOUT_CHECKS.length + 1);
+  assert.match(checklist.at(-1), /team archive MCP/i);
+
+  // Removing by substring works without touching other checks.
+  const removed = applyPreferencePatch(added, {
+    sessionCleanup: { removeCloseoutChecks: ["team archive MCP"] }
+  });
+  assert.deepEqual(removed.sessionCleanup.closeoutChecks, []);
+
+  // replaceDefaultChecks replaces defaults only when custom checks are non-empty.
+  const replaced = normalizePreferences({
+    sessionCleanup: {
+      suggestCleanup: false,
+      replaceDefaultChecks: true,
+      closeoutChecks: ["Custom check A", "Custom check B"]
+    }
+  });
+  assert.equal(replaced.sessionCleanup.suggestCleanup, false);
+  assert.deepEqual(resolveCloseoutChecklist(replaced), ["Custom check A", "Custom check B"]);
+});
+
+test("FleetStore persists createdSessions and closeoutChecks across reload", (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const store = new FleetStore({ dir });
+  store.markSessionCreated("paseo:srv_1.a1", {
+    source: "supervisor-start",
+    workspace: "openAGI",
+    project: "openAGI",
+    title: "Fix sidebar badge"
+  });
+  store.recordCloseoutRequest("paseo:srv_1.a1", {
+    checklist: ["Check 1", "Custom check 2"],
+    extraChecks: ["Custom check 2"]
+  });
+  store.recordCloseoutVerdict("paseo:srv_1.a1", {
+    status: "ready_to_archive",
+    replySnippet: "Everything verified. CLOSEOUT_STATUS: READY_TO_ARCHIVE"
+  });
+
+  const reloaded = new FleetStore({ dir });
+  assert.equal(reloaded.isSupervisorCreatedSession("paseo:srv_1.a1"), true);
+  assert.equal(reloaded.isSupervisorCreatedSession("paseo:srv_1.other"), false);
+  assert.equal(reloaded.createdSessionMeta("paseo:srv_1.a1")?.source, "supervisor-start");
+  assert.equal(reloaded.closeoutStatus("paseo:srv_1.a1")?.status, "ready_to_archive");
+  assert.deepEqual(reloaded.closeoutStatus("paseo:srv_1.a1")?.checklist, ["Check 1", "Custom check 2"]);
+});
+
+test("classifyCloseoutReply is fail-closed on caveats and honors last explicit marker", () => {
+  assert.equal(
+    classifyCloseoutReply("1. PR merged.\n2. All checks complete.\nCLOSEOUT_STATUS: READY_TO_ARCHIVE").status,
+    "ready_to_archive"
+  );
+  assert.equal(
+    classifyCloseoutReply("PR is merged, but artifact is not uploaded yet.\nCLOSEOUT_STATUS: READY_TO_ARCHIVE").status,
+    "has_remaining_work"
+  );
+  assert.equal(
+    classifyCloseoutReply("Quoted CLOSEOUT_STATUS: READY_TO_ARCHIVE from prompt.\nStill pending tests.\nCLOSEOUT_STATUS: NOT_READY").status,
+    "has_remaining_work"
+  );
+  assert.equal(
+    classifyCloseoutReply("Thanks, I looked at the files.").status,
+    "has_remaining_work"
+  );
+  assert.equal(
+    classifyCloseoutReply("Everything is merged and complete, ready to archive!").status,
+    "ready_to_archive"
+  );
+});
+
+test("end-to-end cleanup flow: candidates, custom closeout prompt, GitHub PR truth override, checklist drift, post-closeout activity, archive & restore", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const nowMs = Date.parse("2026-12-04T12:00:00Z");
+  const mergedKey = "paseo:srv_1.sup_merged";
+  const openPrKey = "paseo:srv_1.open_pr";
+  const runningKey = "paseo:srv_1.running_1";
+  const selfKey = "paseo:srv_1.self_sup";
+
+  const sup = makeMockSupervisor(dir, {
+    selfSessionIds: ["self_sup"],
+    threads: [
+      {
+        key: mergedKey,
+        kind: "paseo",
+        id: "sup_merged",
+        workspace: "openAGI",
+        project: "openAGI",
+        title: "Ship formatting fix #442",
+        prRefs: ["Spshulem/openAGI#442"],
+        agentStatus: "idle",
+        state: "done",
+        lastActivityAt: new Date(nowMs - 45 * 60_000).toISOString(),
+        meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI" }
+      },
+      {
+        key: openPrKey,
+        kind: "paseo",
+        id: "open_pr",
+        workspace: "openAGI",
+        project: "openAGI",
+        title: "Work on open PR #499",
+        prRefs: ["Spshulem/openAGI#499"],
+        agentStatus: "idle",
+        state: "pr-not-ready",
+        lastActivityAt: new Date(nowMs - 30 * 60_000).toISOString(),
+        meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI" }
+      },
+      {
+        key: runningKey,
+        kind: "paseo",
+        id: "running_1",
+        workspace: "openAGI",
+        project: "openAGI",
+        title: "Actively running chat",
+        agentStatus: "running",
+        state: "running",
+        lastActivityAt: new Date(nowMs - 1 * 60_000).toISOString(),
+        meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI" }
+      },
+      {
+        key: selfKey,
+        kind: "paseo",
+        id: "self_sup",
+        workspace: "openAGI",
+        project: "openAGI",
+        title: "Supervisor self",
+        agentStatus: "idle",
+        excluded: "self",
+        lastActivityAt: new Date(nowMs - 120 * 60_000).toISOString(),
+        meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI" }
+      }
+    ],
+    prs: [
+      { ref: "Spshulem/openAGI#442", state: "MERGED", mergedAt: new Date(nowMs - 60 * 60_000).toISOString() },
+      { ref: "Spshulem/openAGI#499", state: "OPEN" }
+    ],
+    activeWorkItems: [
+      { id: "aw_442", project: "openAGI", goal: "Ship #442", state: "done", outcomeVerified: true, owner: { threadKey: mergedKey }, archivedAt: null }
+    ]
+  });
+
+  sup.store.markSessionCreated(mergedKey, { source: "supervisor-start", workspace: "openAGI", title: "Ship formatting fix #442" });
+  sup.updatePreferences({
+    sessionCleanup: {
+      addCloseoutChecks: ["Verify session transcript was uploaded to workspace archive MCP."]
+    }
+  });
+
+  // 1. Cleanup candidates exclude running, self, and open-PR chats by default.
+  const initial = await sup.listCleanupCandidates({ onlyCreatedBySupervisor: true });
+  assert.equal(initial.candidates.length, 1);
+  assert.equal(initial.candidates[0].key, mergedKey);
+  assert.equal(initial.candidates[0].createdBySupervisor, true);
+  assert.equal(initial.candidates[0].closeout.status, "not_checked");
+  assert.equal(initial.customChecksConfigured, true);
+
+  // Archiving before close-out is blocked when requireCloseout=true.
+  const preArchive = await sup.archiveSessions({ keys: [mergedKey], confirmed: true });
+  assert.equal(preArchive.ok, false);
+  assert.equal(preArchive.results[0].status, "blocked_needs_closeout");
+
+  // 2. Request close-out sends prompt with both default and custom checks.
+  const reqRes = await sup.requestSessionCloseout({ keys: [mergedKey, runningKey, selfKey] });
+  assert.equal(reqRes.requestedCount, 1);
+  assert.equal(reqRes.results.find((r) => r.key === runningKey).status, "skipped_running");
+  assert.equal(reqRes.results.find((r) => r.key === selfKey).status, "blocked_self");
+  assert.equal(sup.sentMessages.length, 1);
+  assert.match(sup.sentMessages[0].message, /workspace archive MCP/i);
+  assert.match(sup.sentMessages[0].message, /CLOSEOUT_STATUS: READY_TO_ARCHIVE/);
+
+  // 3. Simulate agent replying READY_TO_ARCHIVE after requestedAt.
+  const mergedThread = sup.knownThreads.get(mergedKey);
+  mergedThread.lastAgentAt = new Date(nowMs + 30_000).toISOString();
+  mergedThread.lastAgentText = "PR #442 merged, uploaded to workspace archive MCP.\nCLOSEOUT_STATUS: READY_TO_ARCHIVE";
+  sup.lastThreads.set(mergedKey, { ...mergedThread });
+
+  const afterReply = await sup.listCleanupCandidates();
+  assert.equal(afterReply.candidates[0].closeout.status, "ready_to_archive");
+
+  // 4. Checklist drift: adding another custom check invalidates the earlier READY verdict!
+  sup.updatePreferences({
+    sessionCleanup: {
+      addCloseoutChecks: ["Confirm release notes were updated."]
+    }
+  });
+  const afterDrift = await sup.archiveSessions({ keys: [mergedKey], confirmed: true });
+  assert.equal(afterDrift.ok, false);
+  assert.equal(afterDrift.results[0].status, "blocked_needs_closeout");
+  assert.equal(afterDrift.results[0].staleReason, "checklist_updated");
+
+  // Remove the extra check and re-verify ready; also test post-closeout new user activity invalidation!
+  sup.updatePreferences({
+    sessionCleanup: { removeCloseoutChecks: ["release notes"] }
+  });
+  const staleCheck = evaluateCloseoutForThread(
+    {
+      ...mergedThread,
+      lastUserAt: new Date(nowMs + 120_000).toISOString(),
+      lastUserText: "Actually start working on a new feature now",
+      lastAgentAt: new Date(nowMs + 180_000).toISOString(),
+      lastAgentText: "All checks are complete and ready to archive"
+    },
+    sup.store,
+    { requiredChecklist: resolveCloseoutChecklist(sup.store.preferences()), nowMs: nowMs + 200_000 }
+  );
+  assert.equal(staleCheck.status, "not_checked");
+  assert.equal(staleCheck.staleReason, "new_activity_after_closeout");
+
+  // 5. Untrusted agent claiming READY_TO_ARCHIVE while live GitHub PR is OPEN is blocked!
+  sup.store.recordCloseoutRequest(openPrKey, { checklist: resolveCloseoutChecklist(sup.store.preferences()), at: nowMs });
+  const openThread = sup.knownThreads.get(openPrKey);
+  openThread.lastAgentAt = new Date(nowMs + 20_000).toISOString();
+  openThread.lastAgentText = "All merged! CLOSEOUT_STATUS: READY_TO_ARCHIVE";
+  sup.lastThreads.set(openPrKey, { ...openThread });
+  const openEval = evaluateCloseoutForThread(openThread, sup.store, {
+    livePrStates: [{ ref: "Spshulem/openAGI#499", state: "OPEN" }],
+    requiredChecklist: resolveCloseoutChecklist(sup.store.preferences()),
+    nowMs: nowMs + 25_000
+  });
+  assert.equal(openEval.status, "has_remaining_work");
+  assert.equal(openEval.mismatch, "open_pr_remains");
+
+  // 6. Self session is NEVER archivable, even with force=true!
+  const selfArchive = await sup.archiveSessions({ keys: [selfKey], force: true, confirmed: true });
+  assert.equal(selfArchive.ok, false);
+  assert.equal(selfArchive.results[0].status, "blocked_self");
+
+  // 7. Archive verified merged session, sync Active Work archivedAt, then restore with action='unarchive'.
+  const archived = await sup.archiveSessions({ keys: [mergedKey], confirmed: true });
+  assert.equal(archived.ok, true);
+  assert.equal(archived.succeededCount, 1);
+  assert.equal(sup.archivedKeys.has(mergedKey), true);
+  assert.ok(sup.activeWork.state.items[0].archivedAt);
+
+  const restored = await sup.archiveSessions({ keys: [mergedKey], action: "unarchive", confirmed: true });
+  assert.equal(restored.ok, true);
+  assert.equal(sup.unarchivedKeys.has(mergedKey), true);
+  assert.equal(sup.store.closeoutStatus(mergedKey), null);
+});
+
+test("startPaseoSession reuses matching PR, topic, sleeping, and context sessions while keeping distinct tasks separate", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const nowMs = Date.parse("2026-12-04T12:00:00Z");
+  const loginKey = "paseo:srv_1.login_chat";
+  const sleepingPrKey = "paseo:srv_1.pr442_sleep";
+  const genericContextKey = "paseo:srv_1.generic_probe";
+
+  const sup = makeMockSupervisor(dir, {
+    threads: [
+      {
+        key: loginKey,
+        kind: "paseo",
+        id: "login_chat",
+        workspace: "mobile-app",
+        project: "mobile-app",
+        title: "Fix Android production login",
+        agentStatus: "idle",
+        lastActivityAt: new Date(nowMs - 10 * 60_000).toISOString(),
+        meta: { serverId: "srv_1", paseoCwd: "/home/dev/mobile-app" }
+      },
+      {
+        key: sleepingPrKey,
+        kind: "paseo",
+        id: "pr442_sleep",
+        workspace: "openAGI",
+        project: "openAGI",
+        title: "Supervisor memory audit",
+        prRefs: ["Spshulem/openAGI#442"],
+        agentStatus: "idle",
+        lastActivityAt: new Date(nowMs - 60 * 60_000).toISOString(),
+        meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI", paseoClosed: true }
+      },
+      {
+        key: genericContextKey,
+        kind: "paseo",
+        id: "generic_probe",
+        workspace: "openAGI",
+        project: "openAGI",
+        title: "openagi probe",
+        agentStatus: "idle",
+        lastUserText: "Investigate sparkle appcast notarization stapling pipeline",
+        lastAgentText: "Checked sparkle appcast notarization stapling script",
+        lastActivityAt: new Date(nowMs - 20 * 60_000).toISOString(),
+        meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI" }
+      }
+    ]
+  });
+
+  // 1. Reuses sleeping Paseo session matching PR #442 even without "Continue" phrasing!
+  const prHit = findReusablePaseoSession(sup, {
+    serverId: "srv_1",
+    cwd: "/home/dev/openAGI",
+    workspaceLabel: "openAGI",
+    title: "Re-run CI on #442",
+    prompt: "Check failing tests on PR #442"
+  });
+  assert.equal(prHit?.thread?.key, sleepingPrKey);
+  assert.match(prHit?.reason ?? "", /PR #442/);
+
+  // 2. Does NOT reuse #442 chat when request explicitly targets a different PR #500!
+  const diffPrHit = findReusablePaseoSession(sup, {
+    serverId: "srv_1",
+    cwd: "/home/dev/openAGI",
+    workspaceLabel: "openAGI",
+    title: "Supervisor memory audit #500",
+    prompt: "Check PR #500"
+  });
+  assert.equal(diffPrHit, null);
+
+  // 3. Reuses existing session on strong topic coverage ("Android production login")...
+  const topicHit = findReusablePaseoSession(sup, {
+    serverId: "srv_1",
+    cwd: "/home/dev/mobile-app",
+    workspaceLabel: "mobile-app",
+    title: "Android production login timeout",
+    prompt: "Update Android production login error handling"
+  });
+  assert.equal(topicHit?.thread?.key, loginKey);
+
+  // 4. ...while keeping genuinely distinct work ("Android production checkout") separate!
+  const distinctHit = findReusablePaseoSession(sup, {
+    serverId: "srv_1",
+    cwd: "/home/dev/mobile-app",
+    workspaceLabel: "mobile-app",
+    title: "Fix Android production checkout",
+    prompt: "Fix Android production checkout crash"
+  });
+  assert.equal(distinctHit, null);
+
+  // 5. Reuses generic-titled session via deep conversation context overlap!
+  const contextHit = findReusablePaseoSession(sup, {
+    serverId: "srv_1",
+    cwd: "/home/dev/openAGI",
+    workspaceLabel: "openAGI",
+    title: "Sparkle notarization",
+    prompt: "Debug sparkle appcast notarization stapling failure"
+  });
+  assert.equal(contextHit?.thread?.key, genericContextKey);
+
+  // 6. startPaseoSession actually routes to the matched session instead of calling api.agents.create,
+  // and forceNew: true creates a new session tagged with openagi.created_by=supervisor!
+  let createCalls = [];
+  const hostObj = {
+    providers: {
+      waitForReady: async () => ({
+        entries: [{ provider: "codex", status: "ready", models: [{ id: "gpt-6.2-sol", default: true }] }]
+      })
+    },
+    agents: {
+      create: async (opts) => {
+        createCalls.push(opts);
+        return {
+          id: "created_new_1",
+          current: () => ({
+            id: "created_new_1",
+            status: "running",
+            cwd: opts.cwd,
+            title: opts.title,
+            provider: "codex",
+            model: "gpt-6.2-sol",
+            labels: opts.labels
+          })
+        };
+      },
+      ref: () => ({ refresh: async () => {}, current: () => null })
+    }
+  };
+  const mockFactory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: {
+      list: async () => ({ self: { serverId: "srv_1" }, hosts: [] }),
+      client: () => hostObj
+    },
+    ...hostObj
+  });
+
+  const reused = await startPaseoSession(sup, {
+    serverId: "srv_1",
+    cwd: "/home/dev/openAGI",
+    workspace: "openAGI",
+    prompt: "Fix CI check on PR #442",
+    factory: mockFactory
+  });
+  assert.equal(reused.reused, true);
+  assert.equal(reused.key, sleepingPrKey);
+  assert.equal(createCalls.length, 0);
+
+  const forced = await startPaseoSession(sup, {
+    serverId: "srv_1",
+    cwd: "/home/dev/openAGI",
+    workspace: "openAGI",
+    title: "Fresh parallel audit",
+    prompt: "Run a fresh parallel audit on PR #442",
+    forceNew: true,
+    factory: mockFactory
+  });
+  assert.equal(forced.status, "started");
+  assert.equal(forced.createdBySupervisor, true);
+  assert.equal(createCalls.length, 1);
+  assert.equal(createCalls[0].labels?.["openagi.created_by"], "supervisor");
+  assert.equal(sup.store.isSupervisorCreatedSession("paseo:srv_1.created_new_1"), true);
+
+  // searchFleet surfaces createdBySupervisor and reusable signals!
+  const searchRes = searchFleet(sup.getState(), { query: "Fresh parallel audit", natural: true }, sup.knownThreads);
+  const hit = searchRes.results.find((r) => r.key === "paseo:srv_1.created_new_1");
+  assert.ok(hit);
+  assert.equal(hit.createdBySupervisor, true);
+  assert.equal(hit.reusable, true);
+});
+
+test("dispatchManagerGoal recalls generic-titled session via BM25 search instead of spawning a duplicate", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const nowMs = Date.parse("2026-12-04T12:00:00Z");
+  const genericKey = "paseo:srv_1.generic_telemetry";
+  const sup = makeMockSupervisor(dir, {
+    threads: [
+      {
+        key: genericKey,
+        kind: "paseo",
+        id: "generic_telemetry",
+        workspace: "openAGI",
+        project: "openAGI",
+        title: "openagi scratch",
+        agentStatus: "idle",
+        lastUserText: "Implement clickhouse telemetry ingestion pipeline",
+        lastAgentText: "Clickhouse telemetry ingestion batcher is wired and tested",
+        lastActivityAt: new Date(nowMs - 25 * 60_000).toISOString(),
+        meta: {
+          serverId: "srv_1",
+          paseoCwd: "/home/dev/openAGI",
+          conversation: [
+            { role: "user", text: "Implement clickhouse telemetry ingestion pipeline" },
+            { role: "assistant", text: "Clickhouse telemetry ingestion batcher is wired and tested" }
+          ]
+        }
+      }
+    ]
+  });
+  sup.trackWork = (item) => ({ item: { id: "aw_1", ...item } });
+
+  const mockFactory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ hosts: [{ serverId: "srv_1", online: true }] }) },
+    host: () => ({
+      projects: { list: async () => ({ projects: [] }) },
+      workspaces: { list: async () => ({ workspaces: [{ id: "ws_1", path: "/home/dev/openAGI", name: "openAGI" }] }) },
+      agents: {
+        list: async () => ({
+          agents: [{
+            id: "generic_telemetry",
+            title: "openagi scratch",
+            cwd: "/home/dev/openAGI",
+            status: "idle",
+            updatedAt: new Date(nowMs - 25 * 60_000).toISOString()
+          }]
+        }),
+        ref: () => ({ timeline: async () => ({ entries: [] }) })
+      }
+    })
+  });
+
+  const preview = await dispatchManagerGoal(sup, {
+    project: "openAGI",
+    goal: "Follow up on the clickhouse telemetry ingestion pipeline",
+    mode: "preview",
+    factory: mockFactory
+  });
+  assert.equal(preview.status, "suggest_existing");
+  assert.equal(preview.matchedSession?.key, genericKey);
+});
+
+test("authority, red-line guards, target binding, HTTP routes, remote capability, tools, and optional session-cleanup skill", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Owner authority & Hard Red Line enforcement.
+  assert.equal(intentCovers("clean up finished chats", "fleet_archive_session"), true);
+  assert.equal(intentCovers("archive those merged sessions", "fleet_archive_session"), true);
+  assert.equal(intentCovers("run close-out check on finished chats", "fleet_request_closeout"), true);
+  assert.equal(intentCovers("what is the status of openAGI?", "fleet_archive_session"), false);
+
+  assert.equal(isHardRedLineAction("fleet_archive_session", { action: "archive", force: true }), true);
+  assert.equal(isHardRedLineAction("fleet_archive_session", { action: "archive", requireCloseout: false }), true);
+  assert.equal(isHardRedLineAction("fleet_archive_session", { action: "archive", force: false, requireCloseout: true }), false);
+  assert.equal(isHardRedLineAction("fleet_archive_session", { action: "unarchive" }), false);
+
+  // Target binding prevents escalating safe archive into force/skip-closeout or swapping keys.
+  const binding = extractActionTargetBinding("fleet_archive_session", {
+    keys: ["paseo:srv_1.a1"],
+    action: "archive",
+    force: false,
+    requireCloseout: true
+  });
+  assert.equal(matchesActionTargetBinding(binding, "fleet_archive_session", {
+    keys: ["paseo:srv_1.a1"],
+    action: "archive",
+    force: false,
+    requireCloseout: true
+  }), true);
+  assert.equal(matchesActionTargetBinding(binding, "fleet_archive_session", {
+    keys: ["paseo:srv_1.a1"],
+    action: "archive",
+    force: true,
+    requireCloseout: true
+  }), false);
+  assert.equal(matchesActionTargetBinding(binding, "fleet_archive_session", {
+    keys: ["paseo:srv_1.a1"],
+    action: "archive",
+    force: false,
+    requireCloseout: false
+  }), false);
+  assert.equal(matchesActionTargetBinding(binding, "fleet_archive_session", {
+    keys: ["paseo:srv_1.other"],
+    action: "archive",
+    force: false,
+    requireCloseout: true
+  }), false);
+
+  // 2. Tools registration & fleetStatus cleanupSummary.
+  const sup = makeMockSupervisor(dir, {
+    threads: [{
+      key: "paseo:srv_1.done1",
+      kind: "paseo",
+      id: "done1",
+      workspace: "openAGI",
+      title: "Done PR #442",
+      prRefs: ["Spshulem/openAGI#442"],
+      agentStatus: "idle",
+      state: "done",
+      meta: { serverId: "srv_1", paseoCwd: "/home/dev/openAGI" }
+    }],
+    prs: [{ ref: "Spshulem/openAGI#442", state: "MERGED" }]
+  });
+  sup.store.markSessionCreated("paseo:srv_1.done1", { source: "supervisor-start", workspace: "openAGI" });
+  sup.cleanupSummary = () => ({ candidates: 1, supervisorCreated: 1, readyToArchive: 0, awaitingCloseout: 0, suggestCleanup: true });
+
+  const status = fleetStatus(sup);
+  assert.equal(status.cleanupSummary?.candidates, 1);
+  assert.equal(status.cleanupSummary?.supervisorCreated, 1);
+
+  const registry = new ToolRegistry();
+  registerFleetTools(registry, sup);
+  assert.equal(registry.has("fleet_cleanup_candidates"), true);
+  assert.equal(registry.has("fleet_request_closeout"), true);
+  assert.equal(registry.has("fleet_archive_session"), true);
+
+  // 3. HTTP route & remote capability allowlist parity.
+  const cap = createFleetCapability(sup);
+  const candRes = await cap.invoke("request", {
+    method: "GET",
+    path: "/fleet/api/cleanup/candidates",
+    body: { onlyCreatedBySupervisor: true }
+  });
+  assert.equal(candRes.response.status, 200);
+  assert.equal(candRes.response.body.candidates.length, 1);
+
+  const closeRes = await cap.invoke("request", {
+    method: "POST",
+    path: "/fleet/api/cleanup/closeout",
+    body: { keys: ["paseo:srv_1.done1"] }
+  });
+  assert.equal(closeRes.response.status, 200);
+  assert.equal(closeRes.response.body.result.requestedCount, 1);
+
+  const unconfirmedArch = await cap.invoke("request", {
+    method: "POST",
+    path: "/fleet/api/cleanup/archive",
+    body: { keys: ["paseo:srv_1.done1"], confirmed: false }
+  });
+  assert.equal(unconfirmedArch.response.status, 409);
+
+  // 4. Optional bundled skill loads cleanly and can be overridden in user skills dir.
+  const bundledDir = path.resolve("examples/skills");
+  const userSkillsDir = path.join(dir, "skills");
+  const skills = new SkillRegistry({ dirs: [bundledDir, userSkillsDir] });
+  assert.equal(skills.has("session-cleanup"), true);
+  assert.doesNotMatch(skills.skills.get("session-cleanup").body, /buildbetter|zeroshot/i);
+
+  fs.mkdirSync(path.join(userSkillsDir, "session-cleanup"), { recursive: true });
+  fs.writeFileSync(
+    path.join(userSkillsDir, "session-cleanup", "SKILL.md"),
+    "---\nname: session-cleanup\ndescription: Custom team cleanup\n---\n\nAlways verify team MCP upload first.\n"
+  );
+  skills.reload();
+  assert.match(skills.skills.get("session-cleanup").body, /team MCP upload/i);
+});

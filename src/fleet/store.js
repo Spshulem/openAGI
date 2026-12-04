@@ -119,8 +119,55 @@ function emptyState() {
     terminalPrs: {},
     sourceHealth: {},
     usage: {},
-    lastPrReads: {}
+    lastPrReads: {},
+    createdSessions: {},
+    closeoutChecks: {}
   };
+}
+
+const CREATED_SESSIONS_MAX = 500;
+const CLOSEOUT_CHECKS_MAX = 500;
+const CLOSEOUT_STATUSES = new Set(["awaiting_reply", "ready_to_archive", "has_remaining_work"]);
+
+function normalizeCreatedSessions(raw) {
+  if (!isObject(raw)) return {};
+  const entries = Object.entries(raw)
+    .filter(([key, val]) => Boolean(key) && isObject(val))
+    .sort((a, b) => String(a[1].createdAt ?? "").localeCompare(String(b[1].createdAt ?? "")))
+    .slice(-CREATED_SESSIONS_MAX);
+  const out = {};
+  for (const [key, val] of entries) {
+    out[key] = {
+      createdAt: typeof val.createdAt === "string" && Number.isFinite(Date.parse(val.createdAt)) ? val.createdAt : iso(Date.now()),
+      source: clampText(val.source || "supervisor", 40),
+      ...(typeof val.workspace === "string" && val.workspace.trim() ? { workspace: clampText(val.workspace.trim(), 120) } : {}),
+      ...(typeof val.project === "string" && val.project.trim() ? { project: clampText(val.project.trim(), 120) } : {}),
+      ...(typeof val.title === "string" && val.title.trim() ? { title: clampText(redactSecrets(val.title.trim()), 160) } : {})
+    };
+  }
+  return out;
+}
+
+function normalizeCloseoutChecks(raw) {
+  if (!isObject(raw)) return {};
+  const entries = Object.entries(raw)
+    .filter(([key, val]) => Boolean(key) && isObject(val) && typeof val.requestedAt === "string")
+    .sort((a, b) => String(a[1].requestedAt ?? "").localeCompare(String(b[1].requestedAt ?? "")))
+    .slice(-CLOSEOUT_CHECKS_MAX);
+  const out = {};
+  for (const [key, val] of entries) {
+    const status = CLOSEOUT_STATUSES.has(val.status) ? val.status : "awaiting_reply";
+    out[key] = {
+      requestedAt: Number.isFinite(Date.parse(val.requestedAt)) ? val.requestedAt : iso(Date.now()),
+      checklist: Array.isArray(val.checklist) ? val.checklist.filter((s) => typeof s === "string" && s.trim()).slice(0, 14).map((s) => clampText(redactSecrets(s), 240)) : [],
+      extraChecks: Array.isArray(val.extraChecks) ? val.extraChecks.filter((s) => typeof s === "string" && s.trim()).slice(0, 10).map((s) => clampText(redactSecrets(s), 240)) : [],
+      status,
+      repliedAt: typeof val.repliedAt === "string" && Number.isFinite(Date.parse(val.repliedAt)) ? val.repliedAt : null,
+      replySnippet: typeof val.replySnippet === "string" && val.replySnippet.trim() ? clampText(redactSecrets(val.replySnippet.trim()), 400) : null,
+      verifiedAt: typeof val.verifiedAt === "string" && Number.isFinite(Date.parse(val.verifiedAt)) ? val.verifiedAt : null
+    };
+  }
+  return out;
 }
 
 const SURFACED_DECISIONS_MAX = 500;
@@ -1865,8 +1912,109 @@ export class FleetStore {
       terminalPrs: isObject(raw.terminalPrs) ? pruneTerminalPrs({ ...raw.terminalPrs }, this.now()) : {},
       sourceHealth: isObject(raw.sourceHealth) ? raw.sourceHealth : {},
       usage: isObject(raw.usage) ? raw.usage : {},
-      lastPrReads: isObject(raw.lastPrReads) ? raw.lastPrReads : {}
+      lastPrReads: isObject(raw.lastPrReads) ? raw.lastPrReads : {},
+      createdSessions: normalizeCreatedSessions(raw.createdSessions),
+      closeoutChecks: normalizeCloseoutChecks(raw.closeoutChecks)
     };
+  }
+
+  // ─── supervisor-created sessions & close-out checks ────────────────────
+
+  markSessionCreated(threadKey, { source = "supervisor", workspace = null, project = null, title = null, at = this.now() } = {}) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!key) return null;
+    this.state.createdSessions ??= {};
+    const entry = {
+      createdAt: iso(toMs(at, this.now())),
+      source: clampText(source || "supervisor", 40),
+      ...(typeof workspace === "string" && workspace.trim() ? { workspace: clampText(workspace.trim(), 120) } : {}),
+      ...(typeof project === "string" && project.trim() ? { project: clampText(project.trim(), 120) } : {}),
+      ...(typeof title === "string" && title.trim() ? { title: clampText(redactSecrets(title.trim()), 160) } : {})
+    };
+    this.state.createdSessions[key] = entry;
+    this.state.createdSessions = normalizeCreatedSessions(this.state.createdSessions);
+    this._save();
+    return { ...this.state.createdSessions[key] };
+  }
+
+  createdSessionMeta(threadKey) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    const rec = key ? this.state.createdSessions?.[key] : null;
+    return isObject(rec) ? { ...rec } : null;
+  }
+
+  isSupervisorCreatedSession(threadKey) {
+    return Boolean(this.createdSessionMeta(threadKey));
+  }
+
+  createdSessions() {
+    return structuredClone(this.state.createdSessions ?? {});
+  }
+
+  recordCloseoutRequest(threadKey, { checklist = [], extraChecks = [], at = this.now() } = {}) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!key) return null;
+    this.state.closeoutChecks ??= {};
+    const cleanChecklist = (Array.isArray(checklist) ? checklist : [])
+      .filter((s) => typeof s === "string" && s.trim())
+      .slice(0, 14)
+      .map((s) => clampText(redactSecrets(s.trim()), 240));
+    const cleanExtra = (Array.isArray(extraChecks) ? extraChecks : [])
+      .filter((s) => typeof s === "string" && s.trim())
+      .slice(0, 10)
+      .map((s) => clampText(redactSecrets(s.trim()), 240));
+    this.state.closeoutChecks[key] = {
+      requestedAt: iso(toMs(at, this.now())),
+      checklist: cleanChecklist,
+      extraChecks: cleanExtra,
+      status: "awaiting_reply",
+      repliedAt: null,
+      replySnippet: null,
+      verifiedAt: null
+    };
+    this.state.closeoutChecks = normalizeCloseoutChecks(this.state.closeoutChecks);
+    this._save();
+    return structuredClone(this.state.closeoutChecks[key]);
+  }
+
+  recordCloseoutVerdict(threadKey, { status = "has_remaining_work", repliedAt = null, replySnippet = null, at = this.now() } = {}) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!key) return null;
+    this.state.closeoutChecks ??= {};
+    const existing = this.state.closeoutChecks[key];
+    if (!existing) return null;
+    const nextStatus = CLOSEOUT_STATUSES.has(status) ? status : "has_remaining_work";
+    const nowIso = iso(toMs(at, this.now()));
+    const next = {
+      ...existing,
+      status: nextStatus,
+      repliedAt: repliedAt ? iso(toMs(repliedAt, this.now())) : (existing.repliedAt ?? nowIso),
+      replySnippet: typeof replySnippet === "string" && replySnippet.trim()
+        ? clampText(redactSecrets(replySnippet.trim()), 400)
+        : existing.replySnippet,
+      verifiedAt: nextStatus === "ready_to_archive" ? nowIso : null
+    };
+    this.state.closeoutChecks[key] = next;
+    this._save();
+    return structuredClone(next);
+  }
+
+  closeoutStatus(threadKey) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    const rec = key ? this.state.closeoutChecks?.[key] : null;
+    return isObject(rec) ? structuredClone(rec) : null;
+  }
+
+  closeoutChecks() {
+    return structuredClone(this.state.closeoutChecks ?? {});
+  }
+
+  clearCloseout(threadKey) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!key || !this.state.closeoutChecks?.[key]) return false;
+    delete this.state.closeoutChecks[key];
+    this._save();
+    return true;
   }
 
   organization() {

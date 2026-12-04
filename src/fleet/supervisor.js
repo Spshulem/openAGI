@@ -40,6 +40,7 @@ import { throttleFor } from "./github-throttle.js";
 import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, pickAffirmativeOption, recordAutonomousSliceAction, recordPreferenceSignal } from "./preferences.js";
 import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
+import { archiveSessions, listCleanupCandidates, requestSessionCloseout, summarizeCleanupForStatus } from "./cleanup.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
 import { buildCanonicalPortfolio, reconcileOrphanedDecisions } from "./portfolio.js";
@@ -2165,7 +2166,8 @@ export class FleetSupervisor {
       .filter(([, entry]) => entry?.state === "MERGED")
       .sort(([, a], [, b]) => String(b.verifiedAt).localeCompare(String(a.verifiedAt)))
       .slice(0, 100)), {});
-    return { ...baseState, ...deck, freshness, usage, terminalPrs, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, handoffs,
+    const createdSessions = part("created-sessions", () => store.createdSessions?.() ?? {}, {});
+    return { ...baseState, ...deck, freshness, usage, terminalPrs, createdSessions, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, handoffs,
       ...(degraded.length ? { degraded: degraded.slice(0, 20) } : {}) };
   }
 
@@ -4111,6 +4113,14 @@ export class FleetSupervisor {
       // A send that recovered into a replacement session is verified on the
       // session that actually received it, not the disconnected original.
       const recovered = delivery.recoveredSession?.key ? delivery.recoveredSession : null;
+      if (recovered?.key) {
+        this.store.markSessionCreated?.(recovered.key, {
+          source: "supervisor-recovery",
+          workspace: recovered.workspace ?? thread.workspace ?? null,
+          project: thread.project ?? thread.workspace ?? null,
+          title: recovered.title ?? thread.title ?? null
+        });
+      }
       const watchThread = recovered
         ? (this.lastThreads.get(recovered.key) ?? this.knownThreads.get(recovered.key) ?? {
             key: recovered.key,
@@ -5591,6 +5601,22 @@ export class FleetSupervisor {
     return { ok: true, status: "unarchived_session", threadKey, detail: restoreRes.detail || "Restored coding chat in Paseo." };
   }
 
+  async listCleanupCandidates(options = {}) {
+    return listCleanupCandidates(this, options);
+  }
+
+  async requestSessionCloseout(options = {}) {
+    return requestSessionCloseout(this, options);
+  }
+
+  async archiveSessions(options = {}) {
+    return archiveSessions(this, options);
+  }
+
+  cleanupSummary() {
+    return summarizeCleanupForStatus(this);
+  }
+
   async syncThemes(options = {}) {
     return syncThemesToPaseoLabels(this, { ...options, factory: options.factory ?? this.deps.paseoFactory });
   }
@@ -5990,6 +6016,12 @@ export class FleetSupervisor {
     // create's intent is cleared, so a crash between the two leaves a link
     // the next attempt reuses, never a second create.
     this.store.recordProviderFailover(cleanKey, { newKey: switched.newKey, failureSig: sig });
+    this.store.markSessionCreated?.(switched.newKey, {
+      source: "supervisor-failover",
+      workspace: thread.workspace ?? null,
+      project: thread.project ?? thread.workspace ?? null,
+      title: switched.title || thread.title || null
+    });
     this.store.clearFailoverIntent(cleanKey);
 
     for (const q of this.store.openQuestions()) {
