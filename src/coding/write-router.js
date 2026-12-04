@@ -7,6 +7,7 @@ import fs from "node:fs";
 import { CONDUCTOR_CODEX_ORIGINATOR, codexAppOwned, codexExecBarred } from "../fleet/contracts.js";
 import { LeaseConflictError } from "./leases.js";
 import { StreamingSecretRedactor, redactCodingText, stripSecretFields } from "./redact.js";
+import { provenanceKey } from "./store.js";
 
 export class WriteRouteRefusedError extends Error {
   constructor(code, message, { status = 409, retryable = false, detail = null } = {}) {
@@ -110,12 +111,24 @@ export class CodingWriteRouter {
     }
 
     if (runnerKey === "direct") {
-      // Direct runner must never collide with an external writer lock on the
-      // same native session id.
-      const nativeCodexId = chat.metadata?.nativeSessionId ?? externalRef;
-      const locks = await this.readCodexWriterLocks(hostNodeId);
-      if (nativeCodexId && (locks instanceof Set ? locks.has(nativeCodexId) : Boolean(locks?.[nativeCodexId]))) {
-        throw new WriteRouteRefusedError("writer_locked", "External writer active on native session; direct write refused.", { status: 409 });
+      // Direct runner must never collide with an external writer lock or live
+      // Claude peer on the same native session id.
+      const nativeId = chat.executionBinding?.nativeSessionId ?? chat.metadata?.nativeSessionId ?? externalRef;
+      const directProvider = String(chat.provider ?? "").toLowerCase();
+      if (nativeId && directProvider !== "claude") {
+        const locks = await this.readCodexWriterLocks(hostNodeId);
+        if (locks instanceof Set ? locks.has(nativeId) : Boolean(locks?.[nativeId])) {
+          throw new WriteRouteRefusedError("writer_locked", "External writer active on native session; direct write refused.", { status: 409 });
+        }
+      }
+      if (nativeId && directProvider === "claude") {
+        const peers = await this.readClaudeLivePeers(hostNodeId);
+        const peerActive = peers instanceof Map
+          ? peers.has(nativeId)
+          : (peers instanceof Set ? peers.has(nativeId) : Boolean(peers?.[nativeId]));
+        if (peerActive) {
+          throw new WriteRouteRefusedError("writer_locked", "External Claude process active on native session; direct write refused.", { status: 409 });
+        }
       }
     }
 
@@ -133,6 +146,9 @@ export class CodingWriteRouter {
         `Live runner '${runnerKey}' cannot target host '${hostNodeId}' (${externalRef ?? "unbound"}).`,
         { status: 501 }
       );
+    }
+    if (typeof runner.preflight === "function") {
+      await runner.preflight(chat);
     }
     return { runnerKey, runner, hostNodeId, workspace };
   }
@@ -226,13 +242,25 @@ export class CodingWriteRouter {
         chat = freshChat;
         ({ runnerKey, runner, hostNodeId, workspace } = await this.preflight(chat));
       }
-      await this.store.appendEvent(chatId, {
+      const userProviderNorm = String(
+        chat.provider
+        ?? (typeof chat.executionBinding?.externalRef === "string" && chat.executionBinding.externalRef.startsWith("direct:")
+            ? chat.executionBinding.externalRef.split(":")[1]
+            : "")
+      ).toLowerCase();
+      const userEventKey = `openagi:${chatId}:${requestId}:user`;
+      // Record the user prompt in canonical history without granting a direct
+      // native-reconciliation allowance yet; only confirmed submissions become
+      // eligible so pre-submit failures (e.g., auth/init errors) cannot suppress
+      // later identical native messages.
+      const userAppended = await this.store.appendEvent(chatId, {
         type: "message",
         role: "user",
         text,
         executedBy: `${chat.executionState}:${runnerKey}`,
-        sourceEventKey: `openagi:${chatId}:${requestId}:user`
+        sourceEventKey: userEventKey
       }, { dedupe: true });
+      const turnStartedAt = userAppended?.event?.ts ?? new Date().toISOString();
 
       if (turnController.signal.aborted) {
         const err = new Error("Turn cancelled before runner dispatch.");
@@ -248,7 +276,7 @@ export class CodingWriteRouter {
         if (typeof rawDelta === "string") {
           lastDeltaShape = "string";
           const safe = deltaRedactor.push(rawDelta);
-          if (safe) this.onEvent("coding-event", { chatId, requestId, delta: safe });
+          if (safe) this.onEvent("coding-event", { op: "delta", chatId, requestId, delta: safe });
           return;
         }
         if (rawDelta && typeof rawDelta === "object") {
@@ -258,6 +286,7 @@ export class CodingWriteRouter {
             if (safe) {
               const sanitized = stripSecretFields(rawDelta).value;
               this.onEvent("coding-event", {
+                op: "delta",
                 chatId,
                 requestId,
                 delta: {
@@ -274,29 +303,57 @@ export class CodingWriteRouter {
             const safe = deltaRedactor.push(rawDelta.text);
             if (safe) {
               const sanitized = stripSecretFields(rawDelta).value;
-              this.onEvent("coding-event", { chatId, requestId, delta: { ...sanitized, text: safe } });
+              this.onEvent("coding-event", { op: "delta", chatId, requestId, delta: { ...sanitized, text: safe } });
             }
             return;
           }
-          this.onEvent("coding-event", { chatId, requestId, delta: stripSecretFields(rawDelta).value });
+          this.onEvent("coding-event", { op: "delta", chatId, requestId, delta: stripSecretFields(rawDelta).value });
         }
       };
 
-      const result = await runner.sendTurn({
-        chat,
-        workspace,
-        requestId,
-        text,
-        senderDevice,
-        activeTurnBehavior,
-        fencingToken: lease.fencingToken,
-        signal: turnController.signal,
-        onDelta: (delta) => {
-          if (leaseLostError) throw leaseLostError;
-          this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
-          emitSafeDelta(delta);
+      let userReconciliationRecorded = false;
+      const markUserPromptSubmitted = () => {
+        if (userReconciliationRecorded) return;
+        userReconciliationRecorded = true;
+        if (runnerKey === "direct" && userProviderNorm) {
+          this.store.recordDirectReconciliation?.(chatId, {
+            provider: userProviderNorm,
+            role: "user",
+            text,
+            sourceEventKey: userEventKey,
+            ts: userAppended?.event?.ts ?? new Date().toISOString()
+          });
         }
-      });
+      };
+
+      let result;
+      try {
+        result = await runner.sendTurn({
+          chat,
+          workspace,
+          requestId,
+          text,
+          senderDevice,
+          activeTurnBehavior,
+          fencingToken: lease.fencingToken,
+          signal: turnController.signal,
+          onPromptSubmitted: markUserPromptSubmitted,
+          onDelta: (delta) => {
+            if (leaseLostError) throw leaseLostError;
+            this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
+            emitSafeDelta(delta);
+          }
+        });
+      } catch (err) {
+        if (err?.promptSubmitted === true) {
+          markUserPromptSubmitted();
+        }
+        throw err;
+      }
+
+      if (result?.promptSubmitted === true) {
+        markUserPromptSubmitted();
+      }
 
       if (leaseLostError) throw leaseLostError;
       this.leaseManager.assertValid({ chatId, fencingToken: lease.fencingToken });
@@ -306,18 +363,48 @@ export class CodingWriteRouter {
         const finalPayload = lastDeltaShape === "delta_obj"
           ? { delta: flushedDelta.delta, text: flushedDelta.text }
           : (lastDeltaShape === "text_obj" ? { text: flushedDelta.delta } : flushedDelta.delta);
-        this.onEvent("coding-event", { chatId, requestId, delta: finalPayload });
+        this.onEvent("coding-event", { op: "delta", chatId, requestId, delta: finalPayload });
       }
 
-      if (result?.replyText) {
+      if (Array.isArray(result?.assistantMessages) && result.assistantMessages.length > 0) {
+        const providerNorm = String(chat.provider ?? runnerKey ?? "").toLowerCase();
+        const nativeSid = result.nativeSessionId ?? chat.executionBinding?.nativeSessionId ?? null;
+        const provId = nativeSid && providerNorm ? provenanceKey(providerNorm, hostNodeId, nativeSid) : null;
+        for (let idx = 0; idx < result.assistantMessages.length; idx += 1) {
+          const msg = result.assistantMessages[idx];
+          const msgText = typeof msg?.text === "string" ? msg.text.trim() : "";
+          const msgTools = Array.isArray(msg?.toolCalls) && msg.toolCalls.length > 0 ? msg.toolCalls : null;
+          if (!msgText && !msgTools) continue;
+          const nativeKey = providerNorm === "claude" && nativeSid && msg.uuid
+            ? `claude:${nativeSid}:${msg.uuid}`
+            : `openagi:${chatId}:${requestId}:assistant:${idx}`;
+          const mergedTools = msgTools ?? (idx === result.assistantMessages.length - 1 && Array.isArray(result.toolCalls) ? result.toolCalls : null);
+          await this.store.appendEvent(chatId, {
+            type: msgText ? "message" : "tool_call",
+            role: "assistant",
+            text: msgText || (mergedTools ? `Tool: ${mergedTools.map((t) => t.name).join(", ")}` : ""),
+            executedBy: `${chat.executionState}:${runnerKey}`,
+            ...(runnerKey === "direct" && providerNorm ? { sourceChannel: `direct:${providerNorm}` } : {}),
+            ...(provId ? { provenanceId: provId } : {}),
+            sourceEventKey: nativeKey,
+            ...(msg.ts ? { ts: msg.ts } : {}),
+            ...(mergedTools ? { toolCalls: mergedTools } : {})
+          }, { dedupe: true, turnStartedAt });
+        }
+      } else if (result?.replyText) {
+        const providerNorm = String(chat.provider ?? runnerKey ?? "").toLowerCase();
+        const nativeSid = result.nativeSessionId ?? chat.executionBinding?.nativeSessionId ?? null;
+        const provId = nativeSid && providerNorm ? provenanceKey(providerNorm, hostNodeId, nativeSid) : null;
         await this.store.appendEvent(chatId, {
           type: "message",
           role: "assistant",
           text: result.replyText,
           executedBy: `${chat.executionState}:${runnerKey}`,
+          ...(runnerKey === "direct" && providerNorm ? { sourceChannel: `direct:${providerNorm}` } : {}),
+          ...(provId ? { provenanceId: provId } : {}),
           sourceEventKey: `openagi:${chatId}:${requestId}:assistant`,
           ...(Array.isArray(result.toolCalls) ? { toolCalls: result.toolCalls } : {})
-        }, { dedupe: true });
+        }, { dedupe: true, turnStartedAt });
       }
 
       const safeResult = result && typeof result === "object"

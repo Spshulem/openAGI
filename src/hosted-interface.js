@@ -41,6 +41,7 @@ import { CodingApprovalStore } from "./coding/approvals.js";
 import { CodingWriteRouter } from "./coding/write-router.js";
 import { CodingChatQueue } from "./coding/queue.js";
 import { PaseoStreamBridge } from "./coding/paseo-stream.js";
+import { CODING_DIRECT_CAPABILITY_ID, DirectRunnerManager, createCodingDirectCapability } from "./coding/direct-runner/index.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
 import { isQuietHour, resolveQuietTimeZone } from "./fleet/notify.js";
@@ -202,6 +203,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   let codingWriteRouter = null;
   let codingChatQueue = null;
   let codingPaseoBridge = null;
+  let codingDirectRunner = null;
   const getCodingStore = () => {
     if (!codingStore) {
       codingStore = new CodingStore({ dataDir, ...(options.codingStoreOptions ?? {}) });
@@ -252,10 +254,25 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     }
     return codingPaseoBridge;
   };
+  const getCodingDirectRunner = () => {
+    if (!codingDirectRunner) {
+      codingDirectRunner = new DirectRunnerManager({
+        store: getCodingStore(),
+        approvalStore: getCodingApprovals(),
+        dataDir,
+        localHostNodeId: () => localIdentity.nodeId,
+        nodeDispatch: (nodeId, capability, operation, payload, opts) => nodeControlBroker.dispatch(nodeId, capability, operation, payload, opts),
+        onEvent: (ev, payload) => events.emit(ev, payload),
+        ...(options.codingDirectOptions ?? {})
+      });
+    }
+    return codingDirectRunner;
+  };
   const getCodingWriteRouter = () => {
     if (!codingWriteRouter) {
       const bridge = getCodingPaseoBridge();
       const runners = {
+        direct: getCodingDirectRunner().asWriteRunner(),
         ...(bridge ? { paseo: bridge.asWriteRunner() } : {}),
         ...(options.codingRunners ?? {})
       };
@@ -380,6 +397,10 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       remove: (...a) => getCodingChatQueue().remove(...a),
       sendNow: (...a) => getCodingChatQueue().sendNow(...a),
       drain: (...a) => getCodingChatQueue().drain(...a)
+    },
+    directRunner: {
+      status: (...a) => getCodingDirectRunner().status(...a),
+      startChat: (...a) => getCodingDirectRunner().startChat(...a)
     },
     nodeDispatch: (nodeId, capability, operation, payload, opts) => nodeControlBroker.dispatch(nodeId, capability, operation, payload, opts),
     localHostNodeId: () => localIdentity.nodeId,
@@ -1141,6 +1162,7 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   };
   let localFilesNode = null;
   let codingImportCapability = null;
+  let codingDirectCapability = null;
   const activeNodeCapabilityProviders = () => {
     const providers = new Map();
     if (mobileProfile) return providers;
@@ -1154,6 +1176,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       providers.set(CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability({
         hostNodeId: localIdentity.nodeId
       }));
+      codingDirectCapability ??= createCodingDirectCapability({
+        hostNodeId: localIdentity.nodeId,
+        dataDir,
+        ...(options.codingDirectOptions ?? {})
+      });
+      providers.set(CODING_DIRECT_CAPABILITY_ID, codingDirectCapability);
       if (process.platform === "darwin") providers.set("self-fix", selfFixProvider);
     }
     if (process.env.OPENAGI_FLEET_SUPERVISOR === "1" && !process.env.OPENAGI_FLEET_NODE && runtime.fleetSupervisor) {
@@ -5313,7 +5341,11 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         Promise.resolve(channelsStopped)
           .then(() => computerExecutor?.close?.())
           .catch(() => {})
-          .then(() => codingChatQueue?.close?.())
+          .then(() => Promise.allSettled([
+            Promise.resolve(codingChatQueue?.close?.()),
+            Promise.resolve(codingDirectRunner?.close?.()),
+            Promise.resolve(codingDirectCapability?.close?.())
+          ]))
           .catch(() => {})
           .then(() => codingPaseoBridge?.close?.())
           .catch(() => {})

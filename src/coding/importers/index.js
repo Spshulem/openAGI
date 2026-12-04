@@ -766,6 +766,26 @@ export function verifyChatResumable({
     }
     return store.updateChat(chatId, { executionState: "linked_live", historyOnlyReason: null }, { preserveUpdatedAt: true });
   }
+  if (runner === "direct") {
+    if (chat.archivedAt) {
+      return store.updateChat(chatId, { executionState: "history_only", historyOnlyReason: "archived" }, { preserveUpdatedAt: true });
+    }
+    if (!isDirectory(cwd)) {
+      return store.updateChat(chatId, { executionState: "history_only", historyOnlyReason: "cwd_missing_on_host" }, { preserveUpdatedAt: true });
+    }
+    const directProvider = String(chat.executionBinding?.provider ?? chat.provider ?? "codex").toLowerCase();
+    if (directProvider === "claude" && claudeBinaryAvailable === false) {
+      return store.updateChat(chatId, { executionState: "history_only", historyOnlyReason: "claude_binary_missing" }, { preserveUpdatedAt: true });
+    }
+    if (directProvider !== "claude" && codexBinaryAvailable === false) {
+      return store.updateChat(chatId, { executionState: "history_only", historyOnlyReason: "codex_binary_missing" }, { preserveUpdatedAt: true });
+    }
+    return store.updateChat(chatId, {
+      executionState: "direct_owned",
+      historyOnlyReason: null,
+      executionBinding: { ...(chat.executionBinding ?? {}), mode: "direct_owned" }
+    }, { preserveUpdatedAt: true });
+  }
   if (runner === "codex") {
     const extId = chat.executionBinding?.externalRef;
     const prov = (chat.provenance ?? []).find((p) => p.sourceKind === "codex" && p.sourcePath);

@@ -5,6 +5,8 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { resolveDataDir } from "../data-dir.js";
+import { DirectRunnerError } from "./direct-runner/index.js";
+import { DirectWorktreeError } from "./direct-runner/worktree.js";
 import { exportCodingBundle } from "./export.js";
 import { FailoverError, failoverCodingChat } from "./failover.js";
 import { CODING_DIFF_CAPABILITY_ID, readWorktreeDiff } from "./git-diff.js";
@@ -26,6 +28,7 @@ export function createCodingRoute({
   writeRouter = null,
   chatQueue = null,
   approvalStore = null,
+  directRunner = null,
   dataDir = null,
   nodeDispatch = null,
   localHostNodeId = () => "local",
@@ -100,6 +103,51 @@ export function createCodingRoute({
         });
       }
 
+      // GET /coding/api/direct/status
+      if (parts.length === 2 && parts[0] === "direct" && parts[1] === "status") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        return ok({ direct: directRunner?.status?.() ?? { enabled: false, allowlistedNodes: [], activeTurnChatIds: [] } });
+      }
+
+      // POST /coding/api/chats/start (Direct-run pilot chat in isolated worktree)
+      if (parts.length === 2 && parts[0] === "chats" && parts[1] === "start") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (!directRunner) return fail(503, "Direct runner is unavailable.");
+        const body = (await readBody?.()) ?? {};
+        const started = await directRunner.startChat({
+          projectId: body.projectId ?? null,
+          repoDir: body.repoDir,
+          projectName: body.projectName ?? null,
+          repoSlug: body.repoSlug ?? null,
+          hostNodeId: body.hostNodeId ?? null,
+          provider: body.provider ?? "codex",
+          model: body.model ?? null,
+          branch: body.branch,
+          baseRef: body.baseRef ?? "HEAD",
+          slug: body.slug ?? null,
+          title: body.title ?? null,
+          allowSecretCopy: body.allowSecretCopy === true
+        });
+        let receipt = null;
+        if (typeof body.prompt === "string" && body.prompt.trim() && chatQueue) {
+          const requestId = body.requestId ?? `req_${crypto.randomUUID()}`;
+          const enq = chatQueue.enqueue(started.chat.chatId, {
+            requestId,
+            text: body.prompt,
+            senderDevice: body.senderDevice ?? actor ?? "mac",
+            senderPrincipal: principal
+          });
+          if (body.wait === true) {
+            await chatQueue.drain(started.chat.chatId);
+            receipt = chatQueue.list(started.chat.chatId).find((i) => i.requestId === requestId) ?? enq.receipt;
+          } else {
+            chatQueue.drain(started.chat.chatId).catch(() => {});
+            receipt = enq.receipt;
+          }
+        }
+        return ok({ ...started, receipt }, 201);
+      }
+
       // /coding/api/chats/:chatId[...]
       if (parts[0] === "chats" && parts.length >= 2) {
         const chatId = decodeURIComponent(parts[1]);
@@ -151,6 +199,7 @@ export function createCodingRoute({
             const verdict = await nodeDispatch(chatHost, CODING_IMPORT_CAPABILITY_ID, "verify_resumable", {
               chat: {
                 runner,
+                provider: chat.executionBinding?.provider ?? chat.provider ?? null,
                 externalRef: chat.executionBinding?.externalRef ?? null,
                 sourcePath: matchingProv?.sourcePath ?? null,
                 cwd: workspace?.cwd ?? null,
@@ -158,6 +207,9 @@ export function createCodingRoute({
                 metadata: chat.metadata ?? {}
               }
             });
+            if (verdict?.historyOnlyReason === "unsupported_runner" && chat.executionState === "direct_owned") {
+              return ok({ chat });
+            }
             const updated = store.updateChat(chatId, {
               executionState: verdict?.executionState ?? "history_only",
               historyOnlyReason: verdict?.historyOnlyReason ?? null,
@@ -443,6 +495,8 @@ export function createCodingRoute({
         || err instanceof LeaseConflictError
         || err instanceof WriteRouteRefusedError
         || err instanceof FailoverError
+        || err instanceof DirectRunnerError
+        || err instanceof DirectWorktreeError
       ) {
         return fail(err.status ?? 409, err.code ?? "conflict", { detail: err.message });
       }

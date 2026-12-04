@@ -153,6 +153,8 @@ const EXACT = new Set([
   "GET /coding/api/projects",
   "GET /coding/api/workspaces",
   "GET /coding/api/chats",
+  "POST /coding/api/chats/start",
+  "GET /coding/api/direct/status",
   "GET /coding/api/leases",
   "GET /coding/api/approvals",
   "GET /coding/api/search",
