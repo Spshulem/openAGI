@@ -658,7 +658,11 @@ export function evaluateGoalCompletion(
     });
   }
 
-  if (fullGoalConfirmed && openMilestones.length === 0) {
+  const hasPendingMandatoryStage = (contract.workflowKind === "ship_and_qa" && !localOnlyScope)
+    || contract.workflowKind === "store_submission"
+    || DEPLOY_NOT_STARTED_RE.test(latestText)
+    || QA_NOT_STARTED_RE.test(latestText);
+  if (fullGoalConfirmed && openMilestones.length === 0 && !hasPendingMandatoryStage) {
     return {
       verdict: "verified_done",
       currentStage: "verified_done",
@@ -756,12 +760,15 @@ export class GoalContractStore {
       now: this.now()
     });
     if (!derived) return null;
-    // Reset continuationCount when the agent produces fresh progress (new milestone done or PR/stage moved).
+    // Reset continuationCount ONLY on observed external/agent progress (PR state/head,
+    // confirmed deploy/QA transitions, or newly completed milestones) — never on
+    // supervisor-written `currentStage` mutations from recordContinuation/markStatus.
     const progressDigest = shortHash(JSON.stringify({
       prState: pr?.state ?? null,
       prHead: pr?.headOid ?? null,
-      doneMilestones: derived.milestones.filter((m) => m.status === "done").map((m) => m.label).sort(),
-      stage: derived.currentStage
+      deployedConfirmed: Boolean(derived.deployedConfirmed),
+      qaConfirmed: Boolean(derived.qaConfirmed),
+      doneMilestones: derived.milestones.filter((m) => m.status === "done").map((m) => m.label).sort()
     }));
     if (existing?.lastProgressDigest && existing.lastProgressDigest !== progressDigest) {
       derived.continuationCount = 0;

@@ -1107,3 +1107,47 @@ test("PR #459 Round 5 regressions: negated full-goal completion, paused->active 
   assert.equal(refundSup.goalContracts.get(refundThread.key)?.continuationCount, 0, "confirmed non-delivery must refund contract continuationCount");
   refundSup.stop();
 });
+
+test("PR #459 Round 6 regressions: supervisor stage writes never reset continuationCount, and ship_and_qa rejects generic completion without deploy/QA", () => {
+  // 1. Repeated sync/recordContinuation/markStatus cycles with unchanged report preserve continuationCount until cap hits!
+  const storeDir = tmpDir("round6-budget-");
+  const store = new GoalContractStore({ dir: storeDir });
+  const stuckQaThread = {
+    key: "paseo:srv_local.stuck_qa",
+    title: "Deploy and QA feature",
+    agentStatus: "idle",
+    lastUserText: "Merge and ship to staging and QA it.",
+    lastAgentFull: "Deployed to staging. QA has not started."
+  };
+  let c = store.syncThread(stuckQaThread);
+  assert.equal(c.continuationCount, 0);
+  let v = evaluateGoalCompletion(c, stuckQaThread, { maxContinuations: 2 });
+  assert.equal(v.verdict, "continue_goal");
+  assert.equal(v.nextStage, "qa");
+
+  store.recordContinuation(stuckQaThread.key, { nextStage: "qa" });
+  c = store.syncThread(stuckQaThread);
+  assert.equal(c.continuationCount, 1, "supervisor stage change deploy->qa must not reset continuationCount");
+
+  store.recordContinuation(stuckQaThread.key, { nextStage: "qa" });
+  c = store.syncThread(stuckQaThread);
+  assert.equal(c.continuationCount, 2, "second continuation reaches cap without resetting");
+  v = evaluateGoalCompletion(c, stuckQaThread, { maxContinuations: 2 });
+  assert.equal(v.verdict, "blocked_on_owner");
+
+  store.markStatus(stuckQaThread.key, "blocked_on_owner", { currentStage: "deploy", ownerBlockedOn: v.blockedReason });
+  c = store.syncThread(stuckQaThread);
+  assert.equal(c.continuationCount, 2, "markStatus changing stage back to deploy must not reset continuationCount");
+
+  // 2. ship_and_qa with "All checks are complete. Deployment has not started. QA has not started." must NOT return verified_done!
+  const unshippedThread = {
+    key: "paseo:srv_local.unshipped_checks",
+    title: "Ship feature and QA on staging",
+    agentStatus: "idle",
+    lastUserText: "Merge and ship to staging and verify QA end-to-end.",
+    lastAgentFull: "All checks are complete. Deployment has not started. QA has not started."
+  };
+  const unshippedContract = deriveGoalContract(unshippedThread);
+  const unshippedVerdict = evaluateGoalCompletion(unshippedContract, unshippedThread);
+  assert.notEqual(unshippedVerdict.verdict, "verified_done");
+});
