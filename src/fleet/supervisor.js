@@ -5551,12 +5551,15 @@ export class FleetSupervisor {
     let threads = this._collectIndexThreads(state);
 
     // Incrementally sync live in-memory threads into the persistent audit index (skips unchanged rows in O(1)).
+    // Keep remote embedding backfill off the lexical search critical path so a slow/unavailable
+    // embedding endpoint never delays search responses; backfill runs asynchronously in the background.
     const activeWork = this._activeWorkItems();
     await this.sessionIndex.indexThreads(threads, {
       cards: state?.cards ?? [],
       activeWork,
-      embedBudget: 12
+      embedBudget: 0
     });
+    void this._refreshSessionIndexBackground();
 
     // Tier 1: fast hybrid (FTS5 + semantic cosine) index search + in-memory BM25, zero disk/SSH I/O.
     const tier1Index = await this.sessionIndex.searchHybrid(options?.query ?? "", { limit, includeArchived });
@@ -5591,7 +5594,7 @@ export class FleetSupervisor {
         homeDir,
         paseoByNativeId: this._paseoByNativeIdMap(threads),
         force: forceDeep,
-        embedBudget: 25
+        embedBudget: 0
       });
       const archives = await collectArchiveThreads({
         query: options.query,
@@ -5615,9 +5618,10 @@ export class FleetSupervisor {
         await this.sessionIndex.indexThreads(mergedDiscovered, {
           cards: state?.cards ?? [],
           activeWork,
-          embedBudget: 20
+          embedBudget: 0
         });
       }
+      void this._refreshSessionIndexBackground();
     }
 
     const tier2Index = await this.sessionIndex.searchHybrid(options?.query ?? "", { limit, includeArchived });

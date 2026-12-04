@@ -24,6 +24,20 @@ const MAX_TRANSCRIPT_MESSAGES = 48;
 const MAX_TRANSCRIPT_EXCERPT_CHARS = 8000;
 const MAX_LOCAL_FILES_DEFAULT = 600;
 const LOCAL_SCAN_COOLDOWN_MS = 60_000;
+const REMOTE_EMBED_BACKOFF_MS = 2 * 60_000;
+const SEARCH_EMBED_TIMEOUT_MS = 2_000;
+
+function raceWithTimeout(promise, timeoutMs) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("embedding timeout")), timeoutMs);
+    timer.unref?.();
+    Promise.resolve(promise).then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (err) => { clearTimeout(timer); reject(err); }
+    );
+  });
+}
 
 const TASK_TYPE_RULES = [
   ["bugfix", /\b(?:fix(?:ed|es|ing)?|bug(?:fix)?|crash(?:es|ing)?|broken|regress(?:ion)?|error|fail(?:ed|ing|ure)?|hotfix|patch)\b/i],
@@ -207,11 +221,11 @@ function extractDeliverables(thread, { cards = [], transcriptExcerpt = "" } = {}
 }
 
 function firstOwnerPrompt(thread, preservedInitialPrompt = "") {
+  if (preservedInitialPrompt) return cleanLine(preservedInitialPrompt, 240);
+  if (thread?.meta?.initialOwnerPrompt) return cleanLine(thread.meta.initialOwnerPrompt, 240);
   const convo = Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
   const firstUser = convo.find((m) => m && ["user", "owner"].includes(String(m.role ?? "").toLowerCase()) && typeof m.text === "string" && m.text.trim());
   if (firstUser) return cleanLine(firstUser.text, 240);
-  if (preservedInitialPrompt) return cleanLine(preservedInitialPrompt, 240);
-  if (thread?.meta?.initialOwnerPrompt) return cleanLine(thread.meta.initialOwnerPrompt, 240);
   if (thread?.lastUserText) return cleanLine(thread.lastUserText, 240);
   if (thread?.lastOwnerText) return cleanLine(thread.lastOwnerText, 240);
   return "";
@@ -618,6 +632,7 @@ export class FleetSessionIndex {
     this.memoryRows = new Map();
     this.memoryEmbeddings = new Map();
     this.lastLocalScanAt = 0;
+    this.remoteEmbedBackoffUntil = 0;
     this.closed = false;
     ensureDir(this.dir);
     this._initSync();
@@ -934,9 +949,12 @@ export class FleetSessionIndex {
     return true;
   }
 
-  async _ensureEmbeddings(records, { embedBudget = 40, includePersistedMissing = true } = {}) {
+  async _ensureEmbeddings(records, { embedBudget = 40, includePersistedMissing = true, embedTimeoutMs = null } = {}) {
     if (this.closed || embedBudget <= 0) return 0;
-    const activeEmbedder = this.embedder ?? this.hashFallback;
+    const configuredEmbedder = this.embedder ?? this.hashFallback;
+    const isRemote = configuredEmbedder !== this.hashFallback && configuredEmbedder?.name !== "hash";
+    const inBackoff = isRemote && Date.now() < this.remoteEmbedBackoffUntil;
+    const activeEmbedder = inBackoff ? this.hashFallback : configuredEmbedder;
     const embedderName = embedderIdentity(activeEmbedder);
 
     const existing = new Map();
@@ -985,9 +1003,10 @@ export class FleetSessionIndex {
     let usedEmbedderName = embedderName;
     let vectors = null;
     try {
-      vectors = await activeEmbedder.embedMany(needed.map((n) => n.text));
+      vectors = await raceWithTimeout(activeEmbedder.embedMany(needed.map((n) => n.text)), embedTimeoutMs);
     } catch {
-      // Never block indexing if remote embeddings fail or hit budget; fall back to local hash embeddings.
+      // Never block indexing if remote embeddings fail or time out; enter backoff and fall back to local hash embeddings.
+      if (isRemote && !inBackoff) this.remoteEmbedBackoffUntil = Date.now() + REMOTE_EMBED_BACKOFF_MS;
       usedEmbedderName = embedderIdentity(this.hashFallback);
       vectors = await this.hashFallback.embedMany(needed.map((n) => n.text));
     }
@@ -1286,7 +1305,7 @@ export class FleetSessionIndex {
     return { scanned: files.length, updated, skippedCached, embedded };
   }
 
-  async searchHybrid(query, { limit = 15, includeArchived = true, minSemanticScore = 0.24 } = {}) {
+  async searchHybrid(query, { limit = 15, includeArchived = true, minSemanticScore = 0.24, embedTimeoutMs = SEARCH_EMBED_TIMEOUT_MS } = {}) {
     await this.ready;
     const started = Date.now();
     const cleanQuery = String(query ?? "").trim();
@@ -1378,8 +1397,14 @@ export class FleetSessionIndex {
     }
 
     let queryVecPreferred = null;
-    if (byEmbedder.has(preferredName)) {
-      try { queryVecPreferred = await activeEmbedder.embed(cleanQuery); } catch { queryVecPreferred = null; }
+    const isRemoteQueryEmbed = activeEmbedder !== this.hashFallback && activeEmbedder?.name !== "hash";
+    if (byEmbedder.has(preferredName) && (!isRemoteQueryEmbed || Date.now() >= this.remoteEmbedBackoffUntil)) {
+      try {
+        queryVecPreferred = await raceWithTimeout(activeEmbedder.embed(cleanQuery), isRemoteQueryEmbed ? embedTimeoutMs : null);
+      } catch {
+        if (isRemoteQueryEmbed) this.remoteEmbedBackoffUntil = Date.now() + REMOTE_EMBED_BACKOFF_MS;
+        queryVecPreferred = null;
+      }
     }
     let queryVecHash = null;
     if (byEmbedder.has(hashName) || byEmbedder.has(this.hashFallback.name) || !queryVecPreferred) {

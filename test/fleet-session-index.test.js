@@ -1240,4 +1240,65 @@ test("PR #455 Round 14 regressions: hydrated Paseo sessions read native linked t
   assert.equal(firstDetail.openChat?.agentId, "paseo_agent_r14");
   const firstConvo = await restarted.threadConversation("paseo:srv1.paseo_agent_r14");
   assert.equal(firstConvo.messages.length, 5);
+
+  // 5. Round 17: (a) Partial 24-entry Paseo meta.conversation must NOT overwrite disk-derived initialOwnerPrompt,
+  // and (b) unresponsive remote OpenAI embedder must NEVER block lexical searchThreads() (even across consecutive calls).
+  await supervisor.sessionIndex.indexThreads([{
+    key: `codex:${liveDiskId}`,
+    kind: "paseo",
+    id: "paseo_partial_convo",
+    title: "Invoice charging fix",
+    state: "idle",
+    lastUserText: "Thanks, now check CI",
+    lastAgentText: "Checked CI.",
+    meta: {
+      conversation: [
+        { role: "user", text: "Thanks, now check CI" },
+        { role: "assistant", text: "Checked CI." }
+      ]
+    }
+  }]);
+  const afterPartialConvo = await supervisor.sessionIndex.getSession(`codex:${liveDiskId}`);
+  assert.equal(afterPartialConvo.jobToBeDone, "Fix duplicate invoice charging");
+  assert.doesNotMatch(afterPartialConvo.jobToBeDone, /Thanks, now check CI/);
+
+  // Simulate an unresponsive remote OpenAI embedder (hangs forever) on searchThreads()!
+  let remoteEmbedCalls = 0;
+  const hangingEmbedder = {
+    name: "openai",
+    model: "text-embedding-3-small",
+    dim: 4,
+    async embed() {
+      remoteEmbedCalls += 1;
+      return new Promise(() => {}); // hangs forever
+    },
+    async embedMany() {
+      remoteEmbedCalls += 1;
+      return new Promise(() => {}); // hangs forever
+    }
+  };
+  const outageDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r17-outage-"));
+  t.after(() => fs.rmSync(outageDir, { recursive: true, force: true }));
+  const outageSup = new FleetSupervisor({ dataDir: outageDir });
+  t.after(() => outageSup.stop());
+  outageSup._sessionIndex = new FleetSessionIndex({
+    dir: path.join(outageDir, "fleet"),
+    embedder: hangingEmbedder
+  });
+  outageSup.recordDiscoveredThread({
+    key: "paseo:srv1.lexical_hit",
+    kind: "paseo",
+    id: "lexical_hit",
+    title: "Exact cobalt_outage_match deployment",
+    state: "idle",
+    lastActivityAt: "2026-12-04T20:20:00.000Z"
+  });
+  const t0 = Date.now();
+  const s1 = await outageSup.searchThreads({ query: "cobalt_outage_match", includeDisk: false, includeRemotePaseoHosts: false });
+  const s2 = await outageSup.searchThreads({ query: "cobalt_outage_match", includeDisk: false, includeRemotePaseoHosts: false });
+  const elapsedMs = Date.now() - t0;
+  assert.equal(s1.results[0]?.key, "paseo:srv1.lexical_hit");
+  assert.equal(s2.results[0]?.key, "paseo:srv1.lexical_hit");
+  assert.ok(elapsedMs < 1500, `consecutive lexical searches during embedder outage must return fast (took ${elapsedMs}ms)`);
+  assert.ok(remoteEmbedCalls <= 1, "background backfill must not stack repeated hanging remote calls per search");
 });
