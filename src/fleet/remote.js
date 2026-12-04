@@ -558,7 +558,14 @@ export class RemoteFleetSupervisor {
         : classifyFleetRequestError(error, { reached, status });
       // Only a computer that could not be reached is an outage. One that
       // answered with its own error is up: its state was applied above.
-      if (failure.kind === 'unreachable' && sequence >= this.appliedSequence) this.state.lastError = failure.message;
+      if (failure.kind === 'unreachable' && sequence >= this.appliedSequence) {
+        this.state.lastError = failure.message;
+        // A previously successful mirror is no longer authoritative after a
+        // connection failure. Keep its cached rows for partial/stale display,
+        // but make activity evidence and mode confirmation fail closed until
+        // a later request succeeds.
+        this.questionsAuthoritative = false;
+      }
       // The 30 s state poll is left out: an outage would fill the log with it.
       if (!nonOutageError && !(method === 'GET' && path === '/fleet/api/state')) this.recordAttempt({ method, path, status, reached, ...failure });
       // Preserve the last snapshot/questions through connection outages, and never

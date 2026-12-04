@@ -231,7 +231,10 @@ function agentSummary(evidence, blocked, { now, project, projects }) {
     const projectId = projects.resolve({ key: row.key });
     if (project && !projectId) partial = true;
     if (project && projectId !== project) continue;
-    if (row.live === true && row.agentStatus === "running") counts.running += 1;
+    // Paseo's native rows have no live peer signal (`live` is null and the
+    // snapshot may normalize it to false). Their freshness-checked
+    // agentStatus is the authoritative running signal.
+    if (row.agentStatus === "running" && (row.live === true || row.kind === "paseo")) counts.running += 1;
     else if (blocked.has(row.key) || BLOCKED_STATES.has(row.state) || ["error", "stalled"].includes(row.agentStatus)) counts.blocked += 1;
     else if (row.agentStatus === "idle" && row.state !== "waiting-ci" && row.state !== "local-verify") counts.idle += 1;
     else counts.other += 1;

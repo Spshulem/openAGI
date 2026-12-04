@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createFleetCapability, RemoteFleetSupervisor } from '../src/fleet/remote.js';
+import { summarizeSupervisorActivity } from '../src/fleet/activity-summary.js';
 import { createFleetRoute } from '../src/fleet/routes.js';
 import { DEFAULTS, resolveFleetConfig, shortHash } from '../src/fleet/contracts.js';
 import { FleetSupervisor } from '../src/fleet/supervisor.js';
@@ -142,6 +143,26 @@ test('offline node retains last state and cannot falsely confirm an answer', asy
   assert.equal(remote.getState().questions.length, 1);
   assert.equal(runtime.outreach.list()[0].status, 'unseen');
   assert.match(remote.getState().lastError, /unavailable/);
+});
+
+test('remote activity marks cached evidence partial and stale after a connection outage', async t => {
+  const { remote, runtime, state } = fixture(t);
+  state.snapshot = {
+    at: new Date(Date.now() - 60_000).toISOString(),
+    enabled: true,
+    sourceErrors: {},
+    threads: [{ key: 'paseo:host.running', kind: 'paseo', live: false, agentStatus: 'running' }]
+  };
+  await remote.refresh();
+  assert.equal(remote.questionsAuthoritative, true);
+  runtime.nodeCapabilities.dispatch = async () => { throw new Error('Node offline'); };
+  await assert.rejects(remote.refresh(), /unavailable/);
+  assert.equal(remote.questionsAuthoritative, false);
+  const evidence = remote.activityEvidence(Date.now());
+  const summary = summarizeSupervisorActivity({ receipts: [], evidence, now: Date.now() });
+  assert.equal(summary.wait.status, 'partial');
+  assert.equal(summary.agents.status, 'stale');
+  assert.equal(summary.agents.counts, null);
 });
 
 test('an outreach dismissal preserves the owner decision until its route records it', async t => {

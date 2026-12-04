@@ -148,6 +148,12 @@ test("longest wait uses the current question lifetime and includes local remote 
   });
   assert.equal(resumed.wait.item.id, "reused");
   assert.equal(resumed.wait.item.ageMs, 2 * MIN);
+  const paseo = summarizeSupervisorActivity({
+    receipts: [], evidence: {
+      snapshot: { ...fresh(), threads: [{ key: "paseo:host.running", kind: "paseo", live: false, agentStatus: "running" }] }
+    }, now: NOW
+  });
+  assert.equal(paseo.agents.counts.running, 1, "Paseo running status does not require a live peer");
 
   const dir = tempDir(t);
   const mirror = new RemoteFleetSupervisor({ nodeId: "remote-self-fix", dataDir: dir, runtime: {} });
