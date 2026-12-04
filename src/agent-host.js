@@ -710,11 +710,14 @@ export class AgentHost {
             // may count this reply as clean history.
             ...(turnState ? { ownerTurn: { untrusted: turnState.untrusted === true } } : {}),
             ...pendingApprovalsMetadata(modelResult.toolCalls, this.runtime.pendingActions, sessionId),
-            toolCalls: (modelResult.toolCalls ?? []).map((call) => ({
-              name: call.name,
-              arguments: durableToolArguments(toolRegistry, call),
-              ok: call.result?.ok ?? false
-            }))
+            toolCalls: (modelResult.toolCalls ?? []).map((call) => {
+              const durableArgs = durableToolArguments(toolRegistry, call);
+              return {
+                name: call.name,
+                arguments: turnScrubSecrets ? scrubValueStrings(durableArgs, turnScrubSecrets) : durableArgs,
+                ok: call.result?.ok ?? false
+              };
+            })
           }
         });
     assistantPersisted = true;
@@ -1753,6 +1756,20 @@ function pendingApprovalsMetadata(toolCalls, store, sessionId) {
     if (seen.size >= 10) break;
   }
   return seen.size ? { pendingApprovals: [...seen.values()] } : {};
+}
+
+function scrubValueStrings(value, secrets, depth = 0) {
+  if (!Array.isArray(secrets) || secrets.length === 0 || depth > 8 || value == null) return value;
+  if (typeof value === "string") return scrubSecretsFromText(value, secrets);
+  if (Array.isArray(value)) return value.map((item) => scrubValueStrings(item, secrets, depth + 1));
+  if (typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = scrubValueStrings(v, secrets, depth + 1);
+    }
+    return out;
+  }
+  return value;
 }
 
 function durableToolArguments(registry, call) {

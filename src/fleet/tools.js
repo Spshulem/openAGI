@@ -1044,7 +1044,7 @@ export function registerFleetTools(registry, supervisor) {
       name: "fleet_deliver_secret",
       source: SOURCE,
       needsConfirmation: true,
-      metadata: { sensitiveArguments: ["value", "secrets"] },
+      metadata: { sensitiveArguments: ["value", "secrets", "instruction"] },
       ownerConfirm: (args) => (
         args?.allowPlaintextFallback === true
           ? "Plaintext fallback sends the secret directly in chat because the target Paseo host lacks file upload; confirm explicitly."

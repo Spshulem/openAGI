@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { FleetStore } from "../src/fleet/store.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { isHardRedLineAction } from "../src/fleet/preferences.js";
 import {
   EphemeralSecretVault,
@@ -506,19 +507,24 @@ test("AgentHost scrubs accidentally echoed secret from assistant reply and memor
   const mockProvider = {
     isConfigured: () => true,
     async generate({ toolRegistry: reg, context }) {
-      const invokeOut = await reg.invoke("fleet_deliver_secret", {
+      const toolArgs = {
         key: targetKey,
         envName: "NUANCE_LABS_API_KEY",
         value: secretVal,
-        instruction: "Run the eval"
-      }, context);
+        // Simulate a careless model repeating the raw secret inside instruction too!
+        instruction: `Run the eval using ${secretVal}`
+      };
+      const invokeOut = await reg.invoke("fleet_deliver_secret", toolArgs, context);
       return {
         provider: "mock",
         model: "mock-1",
         id: "resp_1",
-        // Simulate a careless model echoing the raw key in its final reply!
+        // Simulate a careless model echoing the raw key in its final reply and toolCalls!
         text: `Delivered ${secretVal} out-of-band to Voice Eval.`,
-        toolCalls: [{ name: "fleet_deliver_secret", arguments: { key: targetKey, envName: "NUANCE_LABS_API_KEY", value: secretVal }, result: invokeOut }]
+        toolCalls: [
+          { name: "fleet_deliver_secret", arguments: toolArgs, result: invokeOut },
+          { name: "fleet_status", arguments: { note: `echoed ${secretVal}` }, result: { ok: true, result: {} } }
+        ]
       };
     }
   };
@@ -561,6 +567,9 @@ test("AgentHost scrubs accidentally echoed secret from assistant reply and memor
     ? fs.readFileSync(runtime.agentHost.store.sessionPath(sessionId), "utf8")
     : JSON.stringify(runtime.agentHost.store.getSession(sessionId));
   assert.equal(sessionText.includes(secretVal), false);
+  const persistedAssistant = runtime.agentHost.store.getSession(sessionId).messages.at(-1);
+  assert.equal(persistedAssistant.metadata.toolCalls[0].arguments.instruction?.redacted, true);
+  assert.equal(JSON.stringify(persistedAssistant.metadata.toolCalls).includes(secretVal), false);
 
   const memoryText = typeof runtime.memory.snapshotPath === "string" && fs.existsSync(runtime.memory.snapshotPath)
     ? fs.readFileSync(runtime.memory.snapshotPath, "utf8")
@@ -640,4 +649,128 @@ test("pending fleet_deliver_secret approval card executes via approval-executor 
 
   const sessionAfter = fs.readFileSync(agentStore.sessionPath(sessionId), "utf8");
   assert.equal(sessionAfter.includes(secretVal), false);
+});
+
+test("real FleetSupervisor never durably queues or persists plaintext fallback secrets on disk", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const targetKey = "paseo:srv_eval.voice_perm";
+  const secretVal = "nk_no_durable_plaintext_queue_774411";
+  let nextExecutorResult = { status: "sent", route: "paseo-send", detail: "delivered" };
+  let executorCalls = 0;
+
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    config: {
+      enabled: true,
+      paseo: { enabled: true, url: "ws://127.0.0.1:6767/ws", timeoutMs: 5000 }
+    },
+    executor: {
+      deliver: async () => {
+        executorCalls += 1;
+        return nextExecutorResult;
+      }
+    }
+  });
+  const noUploadFactory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "srv_eval" }, hosts: [] }), client: () => ({}) }
+  });
+
+  const makeThread = (meta = {}) => ({
+    key: targetKey,
+    kind: "paseo",
+    id: "voice_perm",
+    workspace: "voice-eval",
+    project: "voice-eval",
+    title: "Voice Eval Perm",
+    agentStatus: "idle",
+    state: "idle",
+    archived: false,
+    meta: { serverId: "srv_eval", paseoCwd: "/home/dev/voice-eval", ...meta }
+  });
+
+  const readAllDiskText = (rootDir) => {
+    const parts = [];
+    const walk = (p) => {
+      for (const entry of fs.readdirSync(p, { withFileTypes: true })) {
+        const full = path.join(p, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.isFile()) parts.push(fs.readFileSync(full, "utf8"));
+      }
+    };
+    walk(rootDir);
+    return parts.join("\n");
+  };
+
+  // Case A: target Paseo thread already has a pending permission prompt before send.
+  const permThread = makeThread({ pendingPermission: { requestId: "perm_1", kind: "tool" } });
+  sup.lastThreads.set(targetKey, permThread);
+  sup.knownThreads.set(targetKey, permThread);
+  sup.store.recordSnapshot({ at: new Date().toISOString(), threads: [permThread], prs: [] });
+
+  const blockedPre = await sup.deliverSecretToSession({
+    key: targetKey,
+    envName: "NUANCE_LABS_API_KEY",
+    value: secretVal,
+    allowPlaintextFallback: true,
+    confirmed: true,
+    factory: noUploadFactory
+  });
+  assert.equal(blockedPre.ok, false);
+  assert.equal(blockedPre.status, "blocked");
+  assert.equal(blockedPre.delivery?.permissionRequired, true);
+  assert.equal(executorCalls, 0);
+  assert.equal(sup.store.queuedOwnerMessages(targetKey).length, 0);
+  assert.equal(readAllDiskText(dir).includes(secretVal), false);
+
+  // Case B: permission prompt opens mid-flight during deliver() (executor returns busy + permissionRequired).
+  const idleThread = makeThread({});
+  sup.lastThreads.set(targetKey, idleThread);
+  sup.knownThreads.set(targetKey, idleThread);
+  sup.store.recordSnapshot({ at: new Date().toISOString(), threads: [idleThread], prs: [] });
+  nextExecutorResult = { status: "busy", busy: true, permissionRequired: true, route: "paseo-send", detail: "permission opened" };
+
+  const blockedMid = await sup.deliverSecretToSession({
+    key: targetKey,
+    envName: "NUANCE_LABS_API_KEY",
+    value: secretVal,
+    allowPlaintextFallback: true,
+    confirmed: true,
+    factory: noUploadFactory
+  });
+  assert.equal(blockedMid.ok, false);
+  assert.equal(blockedMid.status, "blocked");
+  assert.equal(blockedMid.delivery?.permissionRequired, true);
+  assert.equal(executorCalls, 1);
+  assert.equal(sup.store.queuedOwnerMessages(targetKey).length, 0);
+  assert.equal(readAllDiskText(dir).includes(secretVal), false);
+
+  // Case C: successful plaintext fallback with an open completed question + follow-through watch
+  // MUST NOT persist the raw secret into answerQuestion() or followThroughWatch in fleet/state.json!
+  sup.store.upsertQuestion({
+    dedupeKey: `completed:${targetKey}`,
+    kind: "completed",
+    threadKey: targetKey,
+    title: "Voice Eval finished",
+    body: "Waiting on key"
+  });
+  nextExecutorResult = { status: "sent", route: "paseo-send", detail: "delivered" };
+
+  const sentPlain = await sup.deliverSecretToSession({
+    key: targetKey,
+    envName: "NUANCE_LABS_API_KEY",
+    value: secretVal,
+    allowPlaintextFallback: true,
+    confirmed: true,
+    factory: noUploadFactory
+  });
+  assert.equal(sentPlain.ok, true);
+  assert.equal(sentPlain.status, "delivered_plaintext_fallback");
+  assert.equal(sup.store.queuedOwnerMessages(targetKey).length, 0);
+  const diskAfter = readAllDiskText(dir);
+  assert.ok(diskAfter.length > 0, "FleetSupervisor should have persisted state files on disk");
+  assert.equal(diskAfter.includes(secretVal), false);
 });

@@ -187,11 +187,18 @@ export function scrubSecretsFromSession(agentStore, sessionId, secrets = []) {
   }
   let scrubbedMessagesCount = 0;
   const nextMessages = session.messages.map((msg) => {
-    if (!msg || typeof msg.content !== "string") return msg;
-    const nextContent = scrubSecretsFromText(msg.content, entries);
-    if (nextContent !== msg.content) {
+    if (!msg || typeof msg !== "object") return msg;
+    const nextContent = typeof msg.content === "string" ? scrubSecretsFromText(msg.content, entries) : msg.content;
+    const hasToolCalls = Array.isArray(msg.metadata?.toolCalls) && msg.metadata.toolCalls.length > 0;
+    const nextToolCalls = hasToolCalls ? scrubObjectStrings(msg.metadata.toolCalls, entries) : msg.metadata?.toolCalls;
+    const toolCallsChanged = hasToolCalls && JSON.stringify(nextToolCalls) !== JSON.stringify(msg.metadata.toolCalls);
+    if (nextContent !== msg.content || toolCallsChanged) {
       scrubbedMessagesCount += 1;
-      return { ...msg, content: nextContent };
+      return {
+        ...msg,
+        content: nextContent,
+        ...(toolCallsChanged ? { metadata: { ...msg.metadata, toolCalls: nextToolCalls } } : {})
+      };
     }
     return msg;
   });
@@ -536,18 +543,25 @@ export async function deliverSecretToSession(
     };
   }
 
-  // Never queue plaintext fallback into fleet/state.json on disk; only out-of-band
-  // zero-secret pointer messages may queue behind an active turn.
+  // Never queue or durably hold plaintext fallback on disk (including behind a
+  // pending permission prompt, follow-through watch, or blob spill); only
+  // out-of-band zero-secret pointer messages may queue behind an active turn.
+  const isPlaintextFallback = mode === "plaintext_fallback";
   const sent = await supervisor.sendOwnerMessage(cleanKey, messageToSend, {
-    queue: mode === "out_of_band_env_file" ? queue !== false : false,
-    exactThread: true
+    queue: isPlaintextFallback ? false : queue !== false,
+    exactThread: true,
+    ...(isPlaintextFallback ? { noDurableHold: true, sensitive: true } : {})
   });
   const deliveryStatus = sent?.delivery?.status ?? "blocked";
   const redirected = Boolean(sent?.delivery?.redirectedFrom);
   const replacedBy = sent?.delivery?.replacedBy ?? null;
-  const ok = !redirected && (deliveryStatus === "sent" || deliveryStatus === "queued");
+  const ok = !redirected && (
+    deliveryStatus === "sent"
+    || (!isPlaintextFallback && deliveryStatus === "queued")
+  );
 
   if (!ok) {
+    const rawDetail = sent?.delivery?.detail || "Could not deliver secret handoff notice to target session.";
     return {
       ok: false,
       status: replacedBy ? "blocked_replaced" : (deliveryStatus || "blocked"),
@@ -559,7 +573,7 @@ export async function deliverSecretToSession(
       delivery: sent?.delivery ?? null,
       detail: replacedBy
         ? `Target session was replaced by ${clampText(replacedBy, 100)} after provider failover; delivery was blocked.`
-        : clampText(redactSecrets(sent?.delivery?.detail || "Could not deliver secret handoff notice to target session."), 200)
+        : clampText(scrubSecretsFromText(redactSecrets(rawDetail), normalizedSecrets), 200)
     };
   }
 
@@ -576,9 +590,9 @@ export async function deliverSecretToSession(
 
   return {
     ok: true,
-    status: mode === "out_of_band_env_file"
-      ? (deliveryStatus === "queued" ? "queued_out_of_band" : "delivered_out_of_band")
-      : (deliveryStatus === "queued" ? "queued_plaintext_fallback" : "delivered_plaintext_fallback"),
+    status: isPlaintextFallback
+      ? "delivered_plaintext_fallback"
+      : (deliveryStatus === "queued" ? "queued_out_of_band" : "delivered_out_of_band"),
     mode,
     key: cleanKey,
     title: thread?.title ? clampText(redactSecrets(thread.title), 100) : cleanKey,
