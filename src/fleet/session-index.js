@@ -122,6 +122,14 @@ function normalizeLifecycleStatus(thread) {
   return "idle";
 }
 
+export function toSearchState(status) {
+  switch (status) {
+    case "ready_to_merge": return "ready-needs-human";
+    case "needs_human": return "needs-human";
+    default: return status || "idle";
+  }
+}
+
 function matchesExactPr(recPrRefs, queryPrRefs, prNumberToken) {
   const normalizedRefs = (recPrRefs ?? []).map((r) => String(r ?? "").trim().toLowerCase()).filter(Boolean);
   if (normalizedRefs.length === 0) return false;
@@ -718,11 +726,15 @@ export class FleetSessionIndex {
     };
   }
 
-  async getSession(key) {
-    await this.ready;
+  getSessionSync(key) {
     if (!key || this.closed) return null;
     if (this.fallback || !this.db) return this.memoryRows.get(key) ?? null;
     return this._rowFromDb(this.db.prepare(`SELECT * FROM sessions WHERE key = ?`).get(key));
+  }
+
+  async getSession(key) {
+    await this.ready;
+    return this.getSessionSync(key);
   }
 
   _mergeTranscriptExcerpt(prevExcerpt, nextExcerpt, { fromDisk = false } = {}) {
@@ -1346,7 +1358,7 @@ export class FleetSessionIndex {
         branch: rec.branch,
         prRef: rec.prRefs?.[0] ?? null,
         prTitle: rec.prTitle ?? null,
-        state: rec.status,
+        state: toSearchState(rec.status),
         live: rec.live,
         archived: rec.archived,
         lastActivityAt: rec.lastActivityAt,

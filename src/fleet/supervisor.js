@@ -49,7 +49,7 @@ import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEv
 import { UsageMeter } from "./usage-meter.js";
 import { mergeCardBlocked, reconcileTerminalRead, terminalPrView } from "./terminal-prs.js";
 import { buildBugDispatchMessage, collectArchiveThreads, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
-import { FleetSessionIndex } from "./session-index.js";
+import { FleetSessionIndex, toSearchState } from "./session-index.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
@@ -5398,6 +5398,50 @@ export class FleetSupervisor {
     };
   }
 
+  _threadFromIndexRecord(rec) {
+    if (!rec?.key) return null;
+    const colon = rec.key.indexOf(":");
+    const kind = rec.kind || (colon > 0 ? rec.key.slice(0, colon) : "unknown");
+    const id = colon > 0 ? rec.key.slice(colon + 1) : rec.key;
+    const searchState = toSearchState(rec.status);
+    return {
+      key: rec.key,
+      kind,
+      id,
+      title: rec.title,
+      workspace: rec.workspace ?? null,
+      repo: rec.repo ?? null,
+      branch: rec.branch ?? null,
+      prRefs: rec.prRefs ?? [],
+      pr: rec.prRefs?.[0] ? { ref: rec.prRefs[0], title: rec.prTitle ?? null } : null,
+      state: searchState,
+      agentStatus: searchState,
+      live: Boolean(rec.live),
+      archived: Boolean(rec.archived),
+      lastActivityAt: rec.lastActivityAt ?? null,
+      lastUserText: rec.jobToBeDone || "",
+      lastOwnerText: rec.jobToBeDone || "",
+      lastAgentText: rec.outcome || "",
+      lastAgentFull: rec.transcriptExcerpt || rec.description || "",
+      openChat: rec.openChat ?? null,
+      meta: {
+        ...(rec.meta ?? {}),
+        provider: rec.provider ?? rec.meta?.provider ?? kind,
+        ...(rec.transcriptPath ? { file: rec.transcriptPath } : {})
+      }
+    };
+  }
+
+  async _hydrateIndexSearchResults(results = []) {
+    for (const row of results) {
+      if (!row?.key) continue;
+      if (this.lastThreads.has(row.key) || this.knownThreads.has(row.key)) continue;
+      const rec = await this.sessionIndex.getSession(row.key);
+      const thread = this._threadFromIndexRecord(rec);
+      if (thread) this.recordDiscoveredThread(thread);
+    }
+  }
+
   _collectIndexThreads(state) {
     const threads = new Map([...this.knownThreads, ...this.lastThreads]);
     for (const row of state?.snapshot?.threads ?? []) {
@@ -5506,7 +5550,7 @@ export class FleetSupervisor {
 
     if (!forceDeep && (!useDisk || tier1Confident)) {
       const indexStats = await this.sessionIndex.stats();
-      return this._mergeHybridAndLexicalResults({
+      const merged = this._mergeHybridAndLexicalResults({
         indexRes: tier1Index,
         lexicalRes: tier1Lexical,
         threads,
@@ -5517,6 +5561,8 @@ export class FleetSupervisor {
         deepFallbackUsed: false,
         indexStats
       });
+      await this._hydrateIndexSearchResults(merged.results);
+      return merged;
     }
 
     // Tier 2: deep transcript fallback (Paseo-inspired mtime-cached local transcript index + archive scan).
@@ -5533,12 +5579,16 @@ export class FleetSupervisor {
         homeDir,
         includeRemotePaseoHosts: options.includeRemotePaseoHosts ?? Boolean(this.config?.paseo?.enabled)
       });
-      for (const arch of archives.values()) {
-        this.recordDiscoveredThread(arch);
-      }
       threads = mergeThreadsWithArchives(threads, archives);
-      if (archives.size > 0) {
-        await this.sessionIndex.indexThreads(archives, {
+      const mergedDiscovered = [];
+      for (const key of archives.keys()) {
+        const mergedThread = threads.get(key);
+        if (!mergedThread) continue;
+        this.recordDiscoveredThread(mergedThread);
+        mergedDiscovered.push(mergedThread);
+      }
+      if (mergedDiscovered.length > 0) {
+        await this.sessionIndex.indexThreads(mergedDiscovered, {
           cards: state?.cards ?? [],
           activeWork,
           embedBudget: 20
@@ -5549,7 +5599,7 @@ export class FleetSupervisor {
     const tier2Index = await this.sessionIndex.searchHybrid(options?.query ?? "", { limit, includeArchived });
     const tier2Lexical = searchFleet(state, { natural: true, ...options, limit, includeScores: true }, threads);
     const indexStats = await this.sessionIndex.stats();
-    return this._mergeHybridAndLexicalResults({
+    const merged = this._mergeHybridAndLexicalResults({
       indexRes: tier2Index,
       lexicalRes: tier2Lexical,
       threads,
@@ -5560,6 +5610,8 @@ export class FleetSupervisor {
       deepFallbackUsed: true,
       indexStats
     });
+    await this._hydrateIndexSearchResults(merged.results);
+    return merged;
   }
 
   async listWorkspaces(options = {}) {
@@ -7113,6 +7165,7 @@ export class FleetSupervisor {
       ?? this.knownThreads.get(threadKey)
       ?? state.snapshot?.threads?.find((row) => row.key === threadKey)
       ?? this.knownRows.get(threadKey)
+      ?? this._threadFromIndexRecord(this.sessionIndex?.getSessionSync?.(threadKey))
       ?? (matchingQ ? this.syntheticPaseoThread(threadKey, matchingQ) ?? {
         key: threadKey,
         kind: String(threadKey ?? "").split(":")[0] || "unknown",
@@ -7148,7 +7201,10 @@ export class FleetSupervisor {
 
   threadDetail(threadKey) {
     const state = this.getState();
-    const thread = this.lastThreads.get(threadKey) ?? this.knownThreads.get(threadKey) ?? null;
+    const thread = this.lastThreads.get(threadKey)
+      ?? this.knownThreads.get(threadKey)
+      ?? this._threadFromIndexRecord(this.sessionIndex?.getSessionSync?.(threadKey))
+      ?? null;
     const matchingQuestions = state.questions.filter((question) => question.threadKey === threadKey || (question.threadKeys ?? []).includes(threadKey));
     const snap = matchingQuestions[0]?.contextSnapshot ?? null;
     const row = (state.snapshot?.threads ?? []).find((entry) => entry?.key === threadKey)

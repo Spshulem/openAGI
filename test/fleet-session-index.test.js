@@ -740,4 +740,25 @@ test("PR #455 Round 5 regressions: archived lexical hit does not block Tier 2 de
   });
   assert.equal(linkedSearch.results[0]?.key, "paseo:srv.linked1");
   assert.equal(linkedSearch.results[0]?.audit?.status, "ready_to_merge");
+  assert.equal(linkedSearch.results[0]?.state, "ready-needs-human", "public search state must preserve hyphenated Mac palette vocabulary");
+
+  // 3. Index-only transcript search hit must be inspectable via GET /fleet/api/threads/<key> (never 404).
+  const handleRoute = createFleetRoute({ supervisor });
+  const detailResp = await handleRoute("GET", `/fleet/api/threads/codex:${diskId}`, new URL(`http://localhost/fleet/api/threads/codex:${diskId}`), async () => ({}));
+  assert.equal(detailResp.status, 200);
+  assert.equal(detailResp.body.thread.key, `codex:${diskId}`);
+
+  // 4. Deep search against an existing classified live Paseo session must preserve branch, PR deliverables, and ready_to_merge
+  // even if the local Paseo catalog has raw idle metadata.
+  const deepLinked = await supervisor.searchThreads({
+    query: "opal_linked_ready",
+    deep: true,
+    homeDir: home,
+    includeDisk: true,
+    includeRemotePaseoHosts: false
+  });
+  assert.equal(deepLinked.results[0]?.key, "paseo:srv.linked1");
+  assert.equal(deepLinked.results[0]?.state, "ready-needs-human");
+  assert.equal(deepLinked.results[0]?.audit?.status, "ready_to_merge");
+  assert.ok(deepLinked.results[0]?.audit?.deliverables?.some((d) => d.includes("Spshulem/openAGI#888")));
 });
