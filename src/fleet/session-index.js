@@ -779,6 +779,48 @@ export class FleetSessionIndex {
     };
   }
 
+  setArchived(key, archived) {
+    if (!key || this.closed) return false;
+    const isArchived = Boolean(archived);
+    const nowIso = new Date().toISOString();
+    if (this.fallback || !this.db) {
+      const existing = this.memoryRows.get(key);
+      if (!existing) return false;
+      const meta = { ...(existing.meta ?? {}) };
+      if (isArchived && existing.status && existing.status !== "archived") {
+        meta.unarchivedStatus = existing.status;
+      }
+      const nextStatus = isArchived ? "archived" : (meta.unarchivedStatus || (existing.status === "archived" ? "idle" : existing.status) || "idle");
+      if (!isArchived) delete meta.unarchivedStatus;
+      this.memoryRows.set(key, {
+        ...existing,
+        archived: isArchived,
+        status: nextStatus,
+        live: isArchived ? false : existing.live,
+        meta,
+        indexedAt: nowIso
+      });
+      this._persistFallback();
+      return true;
+    }
+    const row = this.db.prepare(`SELECT status, live, meta_json FROM sessions WHERE key = ?`).get(key);
+    if (!row) return false;
+    let meta = {};
+    try { meta = JSON.parse(row.meta_json || "{}") || {}; } catch { meta = {}; }
+    if (isArchived && row.status && row.status !== "archived") {
+      meta.unarchivedStatus = row.status;
+    }
+    const nextStatus = isArchived ? "archived" : (meta.unarchivedStatus || (row.status === "archived" ? "idle" : row.status) || "idle");
+    if (!isArchived) delete meta.unarchivedStatus;
+    const nextLive = isArchived ? 0 : Number(row.live ?? 0);
+    this.db.prepare(`
+      UPDATE sessions
+      SET archived = ?, status = ?, live = ?, meta_json = ?, indexed_at = ?
+      WHERE key = ?
+    `).run(isArchived ? 1 : 0, nextStatus, nextLive, JSON.stringify(meta), nowIso, key);
+    return true;
+  }
+
   async stats() {
     await this.ready;
     const embedder = embedderIdentity(this.embedder ?? this.hashFallback);

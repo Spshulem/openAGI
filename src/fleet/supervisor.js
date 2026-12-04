@@ -5968,7 +5968,8 @@ export class FleetSupervisor {
       return { ok: false, status: "blocked", detail: archRes?.detail || "Could not archive coding chat in Paseo." };
     }
     const prev = this.knownThreads.get(threadKey) ?? this.lastThreads.get(threadKey) ?? null;
-    if (prev) this.recordDiscoveredThread({ ...prev, archived: true });
+    if (prev) this.recordDiscoveredThread({ ...prev, archived: true, state: "archived" });
+    try { this.sessionIndex.setArchived(threadKey, true); } catch { /* best-effort index persistence */ }
     for (const q of this.store.openQuestions()) {
       if (q.threadKey === threadKey) {
         this.store.resolveQuestion(q.id, "session archived by owner");
@@ -5994,7 +5995,8 @@ export class FleetSupervisor {
       return { ok: false, status: "blocked", detail: restoreRes?.detail || "Could not restore coding chat in Paseo." };
     }
     const prev = this.knownThreads.get(threadKey) ?? this.lastThreads.get(threadKey) ?? null;
-    if (prev) this.recordDiscoveredThread({ ...prev, archived: false });
+    if (prev) this.recordDiscoveredThread({ ...prev, archived: false, state: prev.state === "archived" ? "idle" : prev.state });
+    try { this.sessionIndex.setArchived(threadKey, false); } catch { /* best-effort index persistence */ }
     this.emitFleet("thread-unarchived");
     return { ok: true, status: "unarchived_session", threadKey, detail: restoreRes.detail || "Restored coding chat in Paseo." };
   }

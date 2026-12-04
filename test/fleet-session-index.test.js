@@ -1387,4 +1387,59 @@ test("PR #455 Round 14 regressions: hydrated Paseo sessions read native linked t
   assert.equal(r19AfterGrow.jobToBeDone, "Fix duplicate invoice charging", "bounded read past 2 MB must preserve initialOwnerPrompt");
   assert.equal(r19AfterGrow.meta?.initialOwnerPrompt, "Fix duplicate invoice charging");
   assert.match(r19AfterGrow.outcome, /CI is green on billing fix/);
+
+  // 8. Round 20: Archiving / unarchiving an index-hydrated Paseo session absent from live
+  // inventory must persist immediately into sessionIndex so includeArchived: false excludes it.
+  const r20Dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r20-arch-"));
+  t.after(() => fs.rmSync(r20Dir, { recursive: true, force: true }));
+  const r20Sup = new FleetSupervisor({
+    dataDir: r20Dir,
+    config: {
+      paseo: {
+        enabled: true,
+        hosts: [{ serverId: "srv1", name: "local", url: "http://127.0.0.1:41999", local: true }]
+      }
+    },
+    deps: {
+      paseoFactory: () => ({
+        async connect() {},
+        async close() {},
+        hosts: {
+          async list() { return { self: { serverId: "srv1" }, hosts: [] }; }
+        },
+        agents: {
+          ref: () => ({
+            async archive() { return { ok: true }; },
+            async reload() { return { agent: { archivedAt: null } }; }
+          })
+        }
+      })
+    }
+  });
+  t.after(() => r20Sup.stop());
+  await r20Sup.sessionIndex.indexThreads([{
+    key: "paseo:srv1.hydrated_arch_r20",
+    kind: "paseo",
+    id: "hydrated_arch_r20",
+    title: "Zirconium archive persistence check",
+    state: "idle",
+    archived: false,
+    lastActivityAt: "2026-12-04T20:40:00.000Z"
+  }]);
+  // Search hydrates the session into knownThreads with meta.fromSessionIndex: true.
+  const beforeArch = await r20Sup.searchThreads({ query: "Zirconium", includeArchived: false, includeDisk: false, includeRemotePaseoHosts: false });
+  assert.equal(beforeArch.results[0]?.key, "paseo:srv1.hydrated_arch_r20");
+  assert.equal(r20Sup.knownThreads.get("paseo:srv1.hydrated_arch_r20")?.meta?.fromSessionIndex, true);
+
+  const archRes = await r20Sup.archiveThread("paseo:srv1.hydrated_arch_r20", { confirmed: true });
+  assert.equal(archRes.ok, true);
+  assert.equal((await r20Sup.sessionIndex.getSession("paseo:srv1.hydrated_arch_r20"))?.archived, true);
+  const afterArch = await r20Sup.searchThreads({ query: "Zirconium", includeArchived: false, includeDisk: false, includeRemotePaseoHosts: false });
+  assert.equal(afterArch.results.some((r) => r.key === "paseo:srv1.hydrated_arch_r20"), false, "archived hydrated session must stay excluded from includeArchived=false search");
+
+  const unarchRes = await r20Sup.unarchiveThread("paseo:srv1.hydrated_arch_r20");
+  assert.equal(unarchRes.ok, true);
+  assert.equal((await r20Sup.sessionIndex.getSession("paseo:srv1.hydrated_arch_r20"))?.archived, false);
+  const afterUnarch = await r20Sup.searchThreads({ query: "Zirconium", includeArchived: false, includeDisk: false, includeRemotePaseoHosts: false });
+  assert.equal(afterUnarch.results[0]?.key, "paseo:srv1.hydrated_arch_r20");
 });
