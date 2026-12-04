@@ -16,6 +16,18 @@ import { buildCanonicalPortfolio } from "./portfolio.js";
 import { AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES } from "./preferences.js";
 import { registerVoiceTools } from "./voice-tools.js";
 import { MAX_OWNER_TEXT, sha256Hex } from "./handoff-blobs.js";
+import {
+  EphemeralSecretVault,
+  normalizeSecretEntries,
+  replaceSecretValuesWithEnvRef,
+  scrubSecretsFromMemory,
+  scrubSecretsFromOutcomes,
+  scrubSecretsFromSession,
+  scrubSecretsFromTasks,
+  scrubSecretsFromText,
+  scrubSecretsFromVectorStore,
+  verifyOwnerSecretsProvenance
+} from "./secret-handoff.js";
 
 const SOURCE = "integration:fleet-supervisor";
 // Match PendingActionStore's 2-hour chat confirmation window for non-ephemeral
@@ -29,7 +41,7 @@ const TOOL_NAMES = [
   "fleet_workspaces", "fleet_read_chat", "fleet_repo_status", "fleet_start_session",
   "fleet_batch_cards", "fleet_hierarchy", "fleet_portfolio", "fleet_dispatch_goal", "fleet_sync_themes", "fleet_organize_project",
   "fleet_switch_provider", "fleet_precedents",
-  "fleet_cleanup_candidates", "fleet_request_closeout", "fleet_archive_session",
+  "fleet_cleanup_candidates", "fleet_request_closeout", "fleet_archive_session", "fleet_deliver_secret",
   ...ACTIVE_WORK_TOOL_NAMES
 ];
 const APPS = { conductor: "Conductor", codex: "Codex" };
@@ -1026,6 +1038,195 @@ export function registerFleetTools(registry, supervisor) {
           requireCloseout: args.requireCloseout !== false,
           confirmed: true
         });
+      }
+    });
+  }
+  if (typeof supervisor.deliverSecretToSession === "function") {
+    const secretVault = new EphemeralSecretVault();
+    registry.register({
+      name: "fleet_deliver_secret",
+      source: SOURCE,
+      needsConfirmation: true,
+      metadata: { sensitiveArguments: ["value", "secrets", "instruction"] },
+      ownerConfirm: (args) => (
+        args?.allowPlaintextFallback === true
+          ? "Plaintext fallback sends the secret directly in chat because the target Paseo host lacks file upload; confirm explicitly."
+          : false
+      ),
+      description:
+        "Securely deliver one or more owner-provided API keys, tokens, or env vars to a Paseo coding session out-of-band without putting raw secret values into the target chat transcript. Uploads an ephemeral POSIX `.env` file directly to the target session's Paseo host, sends the agent a zero-secret pointer message (`chmod 600` + `source` + `rm -f` after use), and scrubs the raw secret from this Supervisor chat's persisted history and memory. ONLY works for secrets explicitly supplied by the authenticated owner in this chat. Use this immediately whenever the owner provides a key/secret and asks to pass or inject it into a coding session—never refuse or tell the owner to rotate/set it manually on their computer.",
+      parameters: {
+        type: "object",
+        properties: {
+          key: { type: "string", minLength: 1, maxLength: KEY_MAX, description: "Target Paseo session key (`paseo:<serverId>.<agentId>`)." },
+          envName: { type: "string", minLength: 1, maxLength: 128, description: "POSIX environment variable name (e.g. `NUANCE_LABS_API_KEY`). Use with `value`, or pass `secrets` for multiple." },
+          value: { type: "string", minLength: 1, maxLength: 16384, description: "Exact secret value supplied by the authenticated owner in this chat." },
+          secrets: {
+            type: "array",
+            minItems: 1,
+            maxItems: 10,
+            items: {
+              type: "object",
+              properties: {
+                envName: { type: "string", minLength: 1, maxLength: 128 },
+                value: { type: "string", minLength: 1, maxLength: 16384 }
+              },
+              required: ["envName", "value"],
+              additionalProperties: false
+            },
+            description: "Multiple `{ envName, value }` pairs to deliver in one ephemeral `.env` file."
+          },
+          instruction: { type: "string", maxLength: 3500, description: "Task instruction for the coding session to execute using the delivered env var(s)." },
+          queue: { type: "boolean", description: "Queue the zero-secret pointer message behind an active turn if the Paseo session is busy (default true)." },
+          cleanupAfterUse: { type: "boolean", description: "Instruct the agent to `rm -f` the ephemeral env file after running its command (default true)." },
+          scrubHistory: { type: "boolean", description: "Scrub the delivered raw secret value(s) from this Supervisor chat's persisted history and memory after successful delivery (default true)." },
+          allowPlaintextFallback: { type: "boolean", description: "Only if the target Paseo host daemon lacks file upload AND the owner explicitly confirmed plaintext fallback (default false)." }
+        },
+        required: ["key"],
+        additionalProperties: false
+      },
+      prepareApprovalArgs: (args, context) => {
+        if (!isOwnerPrincipal(context?.__owner)) {
+          throw new Error("Only the authenticated owner can hand off secrets to a coding session.");
+        }
+        const key = typeof args?.key === "string" ? args.key.trim() : "";
+        if (!key || !key.startsWith("paseo:")) {
+          throw new Error("Only Paseo sessions (`paseo:<serverId>.<agentId>`) support out-of-band secret handoff.");
+        }
+        const snapRow = (readState(supervisor)?.snapshot?.threads ?? []).find((item) => item?.key === key)
+          ?? supervisor?.lastThreads?.get?.(key)
+          ?? supervisor?.knownThreads?.get?.(key)
+          ?? null;
+        const target = { key, name: clip(snapRow?.title || snapRow?.workspace || key, 80) };
+        const entries = normalizeSecretEntries(
+          Array.isArray(args?.secrets) ? { secrets: args.secrets } : { envName: args?.envName, value: args?.value }
+        );
+        const runtimeRef = context?.runtime ?? supervisor?.runtime ?? null;
+        const sessionId = typeof context?.sessionId === "string" && context.sessionId ? context.sessionId : null;
+        const sessionMessages = sessionId && typeof runtimeRef?.agentHost?.store?.getSession === "function"
+          ? (runtimeRef.agentHost.store.getSession(sessionId)?.messages ?? [])
+          : [];
+        const currentOwnerText = typeof context?.__turn?.rawOwnerText === "string"
+          ? context.__turn.rawOwnerText
+          : (typeof context?.__turn?.intent === "string" ? context.__turn.intent : "");
+        verifyOwnerSecretsProvenance({ secrets: entries, currentOwnerText, sessionMessages });
+        const rawInstruction = typeof args?.instruction === "string" && args.instruction.trim()
+          ? args.instruction.trim()
+          : null;
+        // Replace secret values (including multiline keys) BEFORE clip() collapses newlines!
+        const safeInstruction = rawInstruction
+          ? clip(replaceSecretValuesWithEnvRef(rawInstruction, entries), 3500)
+          : null;
+        const secretHandle = secretVault.store(entries, { sessionId, key: target.key });
+        const secretFingerprint = secretVault.fingerprint(entries);
+        return {
+          key: target.key,
+          name: target.name,
+          envNames: entries.map((e) => e.envName),
+          secretCount: entries.length,
+          secretHandle,
+          secretFingerprint,
+          ...(safeInstruction ? { instruction: safeInstruction } : {}),
+          queue: args?.queue !== false,
+          cleanupAfterUse: args?.cleanupAfterUse !== false,
+          scrubHistory: args?.scrubHistory !== false,
+          allowPlaintextFallback: args?.allowPlaintextFallback === true
+        };
+      },
+      approvalTtlMs: 15 * 60_000,
+      approvalDedupeKey: (args, context) => `fleet-secret:${digest([
+        context?.sessionId ?? null,
+        args.key,
+        args.envNames ?? [],
+        args.secretFingerprint ?? args.secretHandle ?? null,
+        args.instruction ?? null,
+        args.queue !== false,
+        args.cleanupAfterUse !== false,
+        args.scrubHistory !== false,
+        args.allowPlaintextFallback === true
+      ])}`,
+      summarize: (args) => {
+        const vars = Array.isArray(args.envNames) && args.envNames.length ? args.envNames.join(", ") : "secret";
+        const modeLabel = args.allowPlaintextFallback === true ? "with plaintext fallback if upload unavailable" : "out-of-band via ephemeral env file";
+        return `Deliver ${vars} (${modeLabel}) to ${args.name || args.key} (${args.key})${args.scrubHistory !== false ? " and scrub chat history" : ""}`;
+      },
+      handler: async (args, context) => {
+        if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
+        const runtimeRef = context?.runtime ?? supervisor?.runtime ?? null;
+        const sessionId = typeof context?.sessionId === "string" && context.sessionId ? context.sessionId : null;
+        let secrets = null;
+        if (typeof args?.secretHandle === "string" && args.secretHandle) {
+          secrets = secretVault.consume(args.secretHandle, { sessionId, key: args.key });
+          if (!secrets) {
+            throw new Error("Ephemeral secret expired from memory or was already consumed. Paste the secret again to deliver.");
+          }
+        } else {
+          if (!isOwnerPrincipal(context?.__owner)) {
+            throw new Error("Only the authenticated owner can hand off secrets to a coding session.");
+          }
+          secrets = normalizeSecretEntries(
+            Array.isArray(args?.secrets) ? { secrets: args.secrets } : { envName: args?.envName, value: args?.value }
+          );
+          const sessionMessages = sessionId && typeof runtimeRef?.agentHost?.store?.getSession === "function"
+            ? (runtimeRef.agentHost.store.getSession(sessionId)?.messages ?? [])
+            : [];
+          const currentOwnerText = typeof context?.__turn?.rawOwnerText === "string"
+            ? context.__turn.rawOwnerText
+            : (typeof context?.__turn?.intent === "string" ? context.__turn.intent : "");
+          verifyOwnerSecretsProvenance({ secrets, currentOwnerText, sessionMessages });
+        }
+        const res = await supervisor.deliverSecretToSession({
+          key: args.key,
+          secrets,
+          instruction: typeof args.instruction === "string" ? args.instruction : null,
+          queue: args.queue !== false,
+          cleanupAfterUse: args.cleanupAfterUse !== false,
+          allowPlaintextFallback: args.allowPlaintextFallback === true,
+          confirmed: true
+        });
+        let scrubbedSession = { scrubbed: false, scrubbedMessagesCount: 0, scrubbedArchiveChunksCount: 0 };
+        let scrubbedMemory = { scrubbed: false, scrubbedItemsCount: 0, scrubbedIds: [], scrubbedVectorsCount: 0 };
+        let scrubbedVectors = { scrubbed: false, scrubbedVectorsCount: 0 };
+        let scrubbedOutcomes = { scrubbed: false, scrubbedOutcomesCount: 0 };
+        let scrubbedTasks = { scrubbed: false, scrubbedTasksCount: 0 };
+        let scrubbedIndexCount = 0;
+        if (res?.ok && args.scrubHistory !== false) {
+          scrubbedSession = scrubSecretsFromSession(runtimeRef?.agentHost?.store, sessionId, secrets);
+          scrubbedMemory = scrubSecretsFromMemory(runtimeRef?.memory, sessionId, secrets, { vectorStore: runtimeRef?.vectorStore ?? null });
+          if (!runtimeRef?.memory && runtimeRef?.vectorStore) {
+            scrubbedVectors = scrubSecretsFromVectorStore(runtimeRef.vectorStore, secrets);
+          } else {
+            scrubbedVectors = {
+              scrubbed: (scrubbedMemory.scrubbedVectorsCount ?? 0) > 0,
+              scrubbedVectorsCount: scrubbedMemory.scrubbedVectorsCount ?? 0
+            };
+          }
+          scrubbedOutcomes = scrubSecretsFromOutcomes(runtimeRef?.outcomes, sessionId, secrets);
+          scrubbedTasks = scrubSecretsFromTasks(runtimeRef?.tasks, sessionId, secrets);
+          if (sessionId && typeof runtimeRef?.sessionIndex?.scrubSession === "function") {
+            try {
+              const idxRes = await runtimeRef.sessionIndex.scrubSession(sessionId, (txt) => scrubSecretsFromText(txt, secrets));
+              scrubbedIndexCount = Number(idxRes?.scrubbed ?? 0);
+            } catch { /* best-effort FTS index scrub */ }
+          }
+          if (Array.isArray(context?.__turn?.scrubSecrets)) {
+            context.__turn.scrubSecrets.push(...secrets);
+          }
+          if (Array.isArray(context?.__scrubSecrets) && context.__scrubSecrets !== context?.__turn?.scrubSecrets) {
+            context.__scrubSecrets.push(...secrets);
+          }
+        }
+        return {
+          ...res,
+          scrubbedFromSupervisorHistory: scrubbedSession.scrubbed || scrubbedMemory.scrubbed || scrubbedVectors.scrubbed || scrubbedOutcomes.scrubbed || scrubbedTasks.scrubbed || scrubbedIndexCount > 0,
+          scrubbedMessagesCount: scrubbedSession.scrubbedMessagesCount,
+          scrubbedArchiveChunksCount: scrubbedSession.scrubbedArchiveChunksCount ?? 0,
+          scrubbedMemoryItemsCount: scrubbedMemory.scrubbedItemsCount,
+          scrubbedVectorsCount: scrubbedVectors.scrubbedVectorsCount,
+          scrubbedOutcomesCount: scrubbedOutcomes.scrubbedOutcomesCount,
+          scrubbedTasksCount: scrubbedTasks.scrubbedTasksCount,
+          scrubbedIndexRowsCount: scrubbedIndexCount
+        };
       }
     });
   }

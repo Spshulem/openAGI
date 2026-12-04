@@ -19,6 +19,7 @@ import { effectiveSessionReasoningEffort } from "./session-reasoning-effort.js";
 import { isProactiveSupervisorMessage } from "./fleet/proactive-gate.js";
 import { isThreadKey } from "./fleet/contracts.js";
 import { isOwnerRule, supervisorOwnerGuidance } from "./owner-guidance.js";
+import { scrubSecretsFromText } from "./fleet/secret-handoff.js";
 
 // Internal tools every specialist gets regardless of scope: its own memory
 // and the task queue it drains. Everything else comes from the specialist's
@@ -214,6 +215,7 @@ export class AgentHost {
 
     let assistantPersisted = false;
     let preConfirmed = null;
+    const preConfirmScrubSecrets = [];
     try {
     // Allow the authenticated owner to approve/deny a pending budget card or
     // run a direct budget top-up/limit command even while the daily budget is
@@ -231,15 +233,18 @@ export class AgentHost {
       const spoken = principal.via === "voice" ? matchConfirmation(text) : null;
       const spokenBatch = principal.via !== "voice" ? matchConfirmations(text) : null;
       if (spoken) {
-        preConfirmed = await this.confirmSpoken(spoken, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal });
+        preConfirmed = await this.confirmSpoken(spoken, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal, scrubSecrets: preConfirmScrubSecrets });
       } else if (spokenBatch) {
-        preConfirmed = await this.confirmSpokenBatch(spokenBatch, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal });
+        preConfirmed = await this.confirmSpokenBatch(spokenBatch, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal, scrubSecrets: preConfirmScrubSecrets });
       }
       if (preConfirmed && isBudgetCurrentlyBlocked()) {
         const statusNow = this.runtime.budget?.status?.();
-        const replyText = preConfirmed.decision === "deny"
+        const rawReplyText = preConfirmed.decision === "deny"
           ? `Cancelled pending action${preConfirmed.code ? ` (code ${preConfirmed.code})` : ""}. Daily budget remains $${Number(statusNow?.effectiveLimitUsd ?? statusNow?.dailyUsdLimit ?? 0).toFixed(2)}.`
           : `Processed confirmation${preConfirmed.code ? ` (code ${preConfirmed.code})` : ""}: ${preConfirmed.status}.`;
+        const replyText = preConfirmScrubSecrets.length > 0
+          ? scrubSecretsFromText(rawReplyText, preConfirmScrubSecrets)
+          : rawReplyText;
         const sessionAfter = this.store.appendMessage(sessionId, {
           role: "assistant",
           content: replyText,
@@ -492,6 +497,18 @@ export class AgentHost {
         writable: true,
         configurable: true,
       });
+      Object.defineProperty(turnState, "rawOwnerText", {
+        value: String(text ?? ""),
+        enumerable: false,
+        writable: false,
+        configurable: true,
+      });
+      Object.defineProperty(turnState, "scrubSecrets", {
+        value: [...preConfirmScrubSecrets],
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
     }
     let confirmation = preConfirmed;
     if (principal && !ephemeral && !confirmation) {
@@ -499,13 +516,13 @@ export class AgentHost {
         const spoken = matchConfirmation(text);
         if (spoken) {
           const previousUser = sessionBefore.messages.slice(0, -1).findLast((message) => message?.role === "user");
-          confirmation = await this.confirmSpoken(spoken, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal, signal: options.signal });
+          confirmation = await this.confirmSpoken(spoken, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal, signal: options.signal, scrubSecrets: turnState.scrubSecrets });
         }
       } else {
         const spokenBatch = matchConfirmations(text);
         if (spokenBatch) {
           const previousUser = sessionBefore.messages.slice(0, -1).findLast((message) => message?.role === "user");
-          confirmation = await this.confirmSpokenBatch(spokenBatch, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal, signal: options.signal });
+          confirmation = await this.confirmSpokenBatch(spokenBatch, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal, signal: options.signal, scrubSecrets: turnState.scrubSecrets });
         } else {
           const refined = matchConfirmationWithRefinement(text);
           if (refined) {
@@ -521,6 +538,54 @@ export class AgentHost {
       // the owner instruction the card was raised under, so its next step
       // (reopen, resume, send) runs without a second code.
       if (confirmation?.instruction) turnState.intent = confirmation.instruction;
+    }
+
+    // If chat confirmation just executed a secret handoff and scrubbed history,
+    // sanitize the pre-scrub messages, memory hits, and confirmation payload
+    // before passing context to the model so the confirming turn never echoes
+    // or re-persists the scrubbed credential.
+    let modelInputText = text;
+    let modelMessages = sessionBefore.messages;
+    let modelMemoryHits = memoryHitsForModel;
+    if (Array.isArray(turnState?.scrubSecrets) && turnState.scrubSecrets.length > 0) {
+      modelInputText = scrubSecretsFromText(text, turnState.scrubSecrets);
+      modelMessages = (sessionBefore.messages ?? []).map((msg) => {
+        if (!msg || typeof msg !== "object") return msg;
+        const nextContent = typeof msg.content === "string"
+          ? scrubSecretsFromText(msg.content, turnState.scrubSecrets)
+          : msg.content;
+        const nextToolCalls = Array.isArray(msg.metadata?.toolCalls)
+          ? msg.metadata.toolCalls.map((call) => (
+              call && typeof call === "object" && call.arguments !== undefined
+                ? { ...call, arguments: scrubValueStrings(call.arguments, turnState.scrubSecrets) }
+                : call
+            ))
+          : msg.metadata?.toolCalls;
+        const nextMeta = msg.metadata && Array.isArray(msg.metadata.toolCalls)
+          ? { ...msg.metadata, toolCalls: nextToolCalls }
+          : msg.metadata;
+        return { ...msg, content: nextContent, ...(nextMeta !== undefined ? { metadata: nextMeta } : {}) };
+      });
+      modelMemoryHits = (memoryHitsForModel ?? []).map((hit) => (
+        hit?.item && typeof hit.item.content === "string"
+          ? { ...hit, item: { ...hit.item, content: scrubSecretsFromText(hit.item.content, turnState.scrubSecrets) } }
+          : hit
+      ));
+      if (confirmation && typeof confirmation === "object") {
+        const scrubReceipt = (rec) => {
+          if (!rec || typeof rec !== "object") return rec;
+          const out = { ...rec };
+          for (const field of ["instruction", "summary", "result", "error"]) {
+            if (typeof out[field] === "string") out[field] = scrubSecretsFromText(out[field], turnState.scrubSecrets);
+          }
+          if (Array.isArray(out.actions)) out.actions = out.actions.map(scrubReceipt);
+          return out;
+        };
+        confirmation = scrubReceipt(confirmation);
+      }
+      if (typeof turnState.intent === "string") {
+        turnState.intent = scrubSecretsFromText(turnState.intent, turnState.scrubSecrets);
+      }
     }
 
     reportProgress("thinking", { sessionId });
@@ -541,7 +606,7 @@ export class AgentHost {
     // (chat_reasoning_effort); it applies to this session's foreground turns.
     const sessionEffort = effectiveSessionReasoningEffort(sessionBefore, this.modelProvider, { task: turnTask });
     const modelResult = await this.modelProvider.generate({
-      input: text,
+      input: modelInputText,
       attachments,
       agent,
       // Delivery channel is not provenance: scheduled work can deliver to
@@ -551,10 +616,10 @@ export class AgentHost {
       maxToolHops: computerUseToolHops,
       extendToolHops: computerUseHopsNow,
       scrutiny: output.scrutiny,
-      memoryHits: memoryHitsForModel,
-      messages: sessionBefore.messages,
+      memoryHits: modelMemoryHits,
+      messages: modelMessages,
       instructions: this.instructionsForAgent(agent) + (channel === "g2" ? "\nThe user is reading on small smart glasses. Default to a direct answer of about 60 words or fewer, with no tables. Offer more detail when useful; expand when the user asks for detail. Preserve important safety information." : ""),
-      turnContext: this.turnContextForAgent(output, memoryHitsForModel, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext && typeof options.extraTurnContext === "string" ? options.extraTurnContext : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
+      turnContext: this.turnContextForAgent(output, modelMemoryHits, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext && typeof options.extraTurnContext === "string" ? options.extraTurnContext : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
       tools,
       toolRegistry,
       onProgress: (progress) => reportProgress(progress?.stage ?? "thinking", {
@@ -643,6 +708,13 @@ export class AgentHost {
     const meaningfulAutopilotWork = input.origin !== "autopilot" || recordedToolCalls.some((call) => (
       toolRegistry?.get?.(call.name)?.sideEffects === true
     ));
+    const turnScrubSecrets = Array.isArray(turnState?.scrubSecrets) && turnState.scrubSecrets.length > 0
+      ? turnState.scrubSecrets
+      : null;
+    const finalReplyText = turnScrubSecrets ? scrubSecretsFromText(modelResult.text, turnScrubSecrets) : modelResult.text;
+    const finalUserText = turnScrubSecrets ? scrubSecretsFromText(text, turnScrubSecrets) : text;
+    const finalSignalSummary = turnScrubSecrets ? scrubSecretsFromText(signal.summary, turnScrubSecrets) : signal.summary;
+
     const outcomeRecord = ephemeral || !implicitCapture || !meaningfulAutopilotWork ? null : this.runtime.outcomes?.record({
       kind: input.origin === "autopilot" ? "autopilot-fire" : input.origin === "cron" ? "cron-fire" : "agent-reply",
       refId: null, // patched after we know assistant message id
@@ -656,7 +728,7 @@ export class AgentHost {
       metadata: {
         qualityEligible: input.origin !== "autopilot" || meaningfulAutopilotWork,
         specialistId: agent.role === "specialist" ? agent.id : null,
-        signalSummary: signal.summary,
+        signalSummary: finalSignalSummary,
         scrutinyScore: output.scrutiny.score,
         routing: routing ? {
           mode: routing.mode,
@@ -671,10 +743,10 @@ export class AgentHost {
     }) ?? null;
 
     const sessionAfter = ephemeral
-      ? { id: sessionId, messages: [{ role: "user", content: text }, { role: "assistant", content: modelResult.text }] }
+      ? { id: sessionId, messages: [{ role: "user", content: finalUserText }, { role: "assistant", content: finalReplyText }] }
       : this.store.appendMessage(sessionId, {
           role: "assistant",
-          content: modelResult.text,
+          content: finalReplyText,
           agentId,
           channel,
           from: "openagi",
@@ -690,11 +762,14 @@ export class AgentHost {
             // may count this reply as clean history.
             ...(turnState ? { ownerTurn: { untrusted: turnState.untrusted === true } } : {}),
             ...pendingApprovalsMetadata(modelResult.toolCalls, this.runtime.pendingActions, sessionId),
-            toolCalls: (modelResult.toolCalls ?? []).map((call) => ({
-              name: call.name,
-              arguments: durableToolArguments(toolRegistry, call),
-              ok: call.result?.ok ?? false
-            }))
+            toolCalls: (modelResult.toolCalls ?? []).map((call) => {
+              const durableArgs = durableToolArguments(toolRegistry, call);
+              return {
+                name: call.name,
+                arguments: turnScrubSecrets ? scrubValueStrings(durableArgs, turnScrubSecrets) : durableArgs,
+                ok: call.result?.ok ?? false
+              };
+            })
           }
         });
     assistantPersisted = true;
@@ -704,8 +779,8 @@ export class AgentHost {
       this.recordLearnedTurn(outcomeRecord, {
         signal,
         output,
-        text,
-        reply: modelResult.text,
+        text: finalUserText,
+        reply: finalReplyText,
         provider: modelResult.provider,
         chatTurn: outcomeRecord.kind === "agent-reply"
       });
@@ -720,7 +795,7 @@ export class AgentHost {
         {
           source: "agent-host",
           scope: agent.role === "specialist" ? `specialist:${agent.id}` : "main",
-          content: `Session ${sessionId} user asked: ${text}\nAgent replied: ${modelResult.text}`,
+          content: `Session ${sessionId} user asked: ${finalUserText}\nAgent replied: ${finalReplyText}`,
           tags: ["agent-turn", channel, agentId],
           novelty: output.scrutiny.dimensions.novelty,
           risk: output.scrutiny.dimensions.risk,
@@ -752,7 +827,7 @@ export class AgentHost {
         id: sessionAfter.id,
         messageCount: sessionAfter.messages.length
       },
-      reply: modelResult.text,
+      reply: finalReplyText,
       model: {
         provider: modelResult.provider,
         model: modelResult.model,
@@ -837,7 +912,7 @@ export class AgentHost {
   // Runs or denies the pending card the owner's spoken confirm names and
   // returns the receipt the model reports. Null when nothing matched (the
   // model then reads "yes" in context, as before).
-  async confirmSpoken(spoken, { sessionId, sinceIso, principal, signal = null }) {
+  async confirmSpoken(spoken, { sessionId, sinceIso, principal, signal = null, scrubSecrets = null }) {
     const store = this.runtime.pendingActions;
     if (!store?.findByCode || !store?.chatCandidates) return null;
     let action = null;
@@ -905,7 +980,7 @@ export class AgentHost {
     const queueContinuation = typeof this.runtime.queueApprovalContinuation === "function" ? this.runtime.queueApprovalContinuation : null;
     let executed;
     try {
-      const options = { decidedBy, owner: principal, ...(signal ? { signal } : {}), ...(!sameChat && queueContinuation ? { continuation: queueContinuation } : {}) };
+      const options = { decidedBy, owner: principal, ...(signal ? { signal } : {}), ...(Array.isArray(scrubSecrets) ? { scrubSecrets } : {}), ...(!sameChat && queueContinuation ? { continuation: queueContinuation } : {}) };
       executed = typeof this.runtime.executeApprovedAction === "function"
         ? await this.runtime.executeApprovedAction(action.id, options)
         : await executeApprovedAction(this.runtime, action.id, options);
@@ -934,13 +1009,13 @@ export class AgentHost {
     };
   }
 
-  async confirmSpokenBatch(spokenBatch, { sessionId, sinceIso, principal, signal = null }) {
+  async confirmSpokenBatch(spokenBatch, { sessionId, sinceIso, principal, signal = null, scrubSecrets = null }) {
     const store = this.runtime.pendingActions;
     if (!store?.findByCode || !store?.chatCandidates) return null;
     if (!spokenBatch.all && spokenBatch.codes.length <= 1) {
       return this.confirmSpoken(
         { decision: spokenBatch.decision, code: spokenBatch.codes[0] ?? null },
-        { sessionId, sinceIso, principal, signal }
+        { sessionId, sinceIso, principal, signal, scrubSecrets }
       );
     }
     let codes = spokenBatch.codes;
@@ -956,7 +1031,7 @@ export class AgentHost {
       codes = candidates.map((c) => c.confirmCode).filter(Boolean);
       if (codes.length === 0) return null;
       if (codes.length === 1) {
-        return this.confirmSpoken({ decision: spokenBatch.decision, code: codes[0] }, { sessionId, sinceIso, principal, signal });
+        return this.confirmSpoken({ decision: spokenBatch.decision, code: codes[0] }, { sessionId, sinceIso, principal, signal, scrubSecrets });
       }
     }
     const actions = [];
@@ -965,7 +1040,7 @@ export class AgentHost {
     for (const code of codes) {
       // Checked before each one: an interrupt lets the approval running now
       // finish and starts none of the rest.
-      const one = await this.confirmSpoken({ decision: spokenBatch.decision, code }, { sessionId, sinceIso, principal, signal });
+      const one = await this.confirmSpoken({ decision: spokenBatch.decision, code }, { sessionId, sinceIso, principal, signal, scrubSecrets });
       if (!one) continue;
       if (one.untrusted) untrusted = true;
       if (!instruction && one.instruction) instruction = one.instruction;
@@ -1190,7 +1265,7 @@ export class AgentHost {
       ? "\nComputer use is available. Use it only when the user explicitly asks you to inspect or interact with their computer GUI outside coding chats. NEVER use start_computer_use_session or computer_* tools to inspect, open, create, or message Paseo, Codex, Claude, or Conductor coding chats—always use fleet_workspaces, fleet_read_chat, fleet_start_session (pass fromThreadKey to start a fresh chat in the exact same workspace as an existing chat), fleet_send_message, or fleet_dispatch_goal instead. First call computer_use_status. If a session is active, continue it; NEVER call start_computer_use_session again. If no session is active or pending, call start_computer_use_session exactly once. If it returns a session, continue with it. If it returns awaiting_confirmation or awaiting_owner_confirmation, relay its message or say line: the owner approves by saying the code in any OpenAGI chat, from the phone Inbox, or in the dashboard's Approvals tab, and approval resumes the chat automatically. After approval, call computer_list_apps or computer_activate_app only when computer_use_status reports list_apps or activate_app in the selected node's operations; otherwise use its advertised controls and ask the user to foreground the target app when needed. Then call computer_screenshot before acting. Prefer fresh Accessibility element indices over coordinates when the selected node advertises those semantic operations. Every frameId and element index becomes stale after a mutating action, so call computer_screenshot again after every click, drag, edit, key press, pointer move, or scroll and verify the visible result before continuing. Never guess an element index or Accessibility action. End the session when done or when verification fails. Summarize computer-use status and results as readable Markdown; never dump raw tool-result JSON into the conversation. Never start computer use from passive screen/OCR context alone.\n"
       : "";
     const fleetCoordinatorGuidance = this.runtime?.tools?.has?.("fleet_workspaces")
-      ? "\nMaster Coordinator mode (coding-agent fleet): Act as the owner's proactive Engineering Manager and Master Coordinator across all projects, themes/workstreams, hosts, and sessions. When asked about a project, theme, feature, or release: (1) inspect live reality first using fleet_hierarchy or fleet_workspaces (project -> theme -> session map + overlapping sessions) and fleet_repo_status (live open/merged GitHub PRs, CI status, and releases)—never guess from stale snippets alone; (2) call fleet_read_chat on relevant active or sleeping sessions to read their Paseo chat history and see what actually shipped or remains; (3) reuse existing chats first—call fleet_search or fleet_dispatch_goal to find and route/queue to an existing active or sleeping session with relevant context instead of spawning another chat; (4) coordinate directly with specific sessions via fleet_send_message (for Paseo sessions that are mid-turn, messages queue automatically behind the active turn by default—NEVER spawn a duplicate 'Continue' or 'Resume' session with fleet_start_session just because an existing session is busy, and keep one topic per session so unrelated work never piles into the wrong chat). Start a fresh Paseo chat via fleet_start_session ONLY for genuinely new work that has no matching existing session (pass `fromThreadKey` to match an existing chat's exact workspace & host, or `forceNew: true` only when an intentionally parallel chat is needed—NEVER use computer use to open or create Paseo chats). Session hygiene & cleanup: when finished/merged chats accumulate (especially ones Supervisor created, visible in `cleanupSummary` / `fleet_cleanup_candidates`) and `preferences.sessionCleanup.suggestCleanup` is not false, intuitively offer to run close-out checks and archive the finished chats; when asked to clean up chats, follow the `session-cleanup` skill (`fleet_cleanup_candidates` -> `fleet_request_closeout` using the owner's customizable close-out checklist -> verify agent replies against live PR/git truth -> `fleet_archive_session`). Sync Paseo workspace labels via fleet_sync_themes when asked, and clear/merge multiple decision cards quickly via fleet_batch_cards. Faithfulness rule: distinguish explicit authenticated owner directives from autonomous background nudges—NEVER silently rewrite an explicit owner request into 'read-only' or 'do not do X' and then report that it is underway; if an owner directive touches a hard red line (merging a PR, production deploy/release, external customer message, spending money, or credentials/SSO), ask transparently BEFORE sending rather than silently neutering the request. For your own model or thinking depth, use set_provider (supports preference, model, and reasoningEffort) or chat_reasoning_effort; to mute, throttle, reformat proactive check-ins, or customize session close-out checks, use fleet_preferences (cadence: 'off' | 'quiet_until_ready' | 'balanced' | 'detailed', checkinCooldownMinutes, checkinFormat, sessionCleanup). Execute owner instructions directly without asking for redundant confirmation first, and organize status briefings clearly into Done/Merged, In Flight/Needs Merge or CI, Themes & Overlaps, and Actions Taken (or strictly follow `preferences.checkinFormat` when set in context, always using real Markdown headings, bullet lists, and blank lines—never single-line walls of text).\n"
+      ? "\nMaster Coordinator mode (coding-agent fleet): Act as the owner's proactive Engineering Manager and Master Coordinator across all projects, themes/workstreams, hosts, and sessions. When asked about a project, theme, feature, or release: (1) inspect live reality first using fleet_hierarchy or fleet_workspaces (project -> theme -> session map + overlapping sessions) and fleet_repo_status (live open/merged GitHub PRs, CI status, and releases)—never guess from stale snippets alone; (2) call fleet_read_chat on relevant active or sleeping sessions to read their Paseo chat history and see what actually shipped or remains; (3) reuse existing chats first—call fleet_search or fleet_dispatch_goal to find and route/queue to an existing active or sleeping session with relevant context instead of spawning another chat; (4) coordinate directly with specific sessions via fleet_send_message (for Paseo sessions that are mid-turn, messages queue automatically behind the active turn by default—NEVER spawn a duplicate 'Continue' or 'Resume' session with fleet_start_session just because an existing session is busy, and keep one topic per session so unrelated work never piles into the wrong chat). Start a fresh Paseo chat via fleet_start_session ONLY for genuinely new work that has no matching existing session (pass `fromThreadKey` to match an existing chat's exact workspace & host, or `forceNew: true` only when an intentionally parallel chat is needed—NEVER use computer use to open or create Paseo chats). Session hygiene & cleanup: when finished/merged chats accumulate (especially ones Supervisor created, visible in `cleanupSummary` / `fleet_cleanup_candidates`) and `preferences.sessionCleanup.suggestCleanup` is not false, intuitively offer to run close-out checks and archive the finished chats; when asked to clean up chats, follow the `session-cleanup` skill (`fleet_cleanup_candidates` -> `fleet_request_closeout` using the owner's customizable close-out checklist -> verify agent replies against live PR/git truth -> `fleet_archive_session`). Sync Paseo workspace labels via fleet_sync_themes when asked, and clear/merge multiple decision cards quickly via fleet_batch_cards. Faithfulness rule: distinguish explicit authenticated owner directives from autonomous background nudges—NEVER silently rewrite an explicit owner request into 'read-only' or 'do not do X' and then report that it is underway; if an owner directive touches a hard red line (merging a PR, production deploy/release, external customer message, or spending money), ask transparently BEFORE sending rather than silently neutering the request. Owner-provided secrets & explicit directives: when the authenticated owner supplies an API key, token, or secret and explicitly orders you to pass or inject it into one of their coding sessions, NEVER lecture them to rotate it, NEVER tell them to go set it manually on their computer, and NEVER offer an option and then refuse after they confirm. Use `fleet_deliver_secret` to upload it out-of-band as an ephemeral `.env` file on the target Paseo host (keeping raw secret values out of the target coding agent's chat transcript) and automatically scrub the raw secret from this Supervisor chat's history and memory; if you have a brief security note, state it in one sentence alongside executing the owner's explicit order rather than overriding their consent. For your own model or thinking depth, use set_provider (supports preference, model, and reasoningEffort) or chat_reasoning_effort; to mute, throttle, reformat proactive check-ins, or customize session close-out checks, use fleet_preferences (cadence: 'off' | 'quiet_until_ready' | 'balanced' | 'detailed', checkinCooldownMinutes, checkinFormat, sessionCleanup). Execute owner instructions directly without asking for redundant confirmation first, and organize status briefings clearly into Done/Merged, In Flight/Needs Merge or CI, Themes & Overlaps, and Actions Taken (or strictly follow `preferences.checkinFormat` when set in context, always using real Markdown headings, bullet lists, and blank lines—never single-line walls of text).\n"
       : "";
     return `${agent.systemPrompt ? `${agent.systemPrompt}\n\n` : ""}You are ${agent.name}, an always-on OpenAGI agent.
 
@@ -1733,6 +1808,20 @@ function pendingApprovalsMetadata(toolCalls, store, sessionId) {
     if (seen.size >= 10) break;
   }
   return seen.size ? { pendingApprovals: [...seen.values()] } : {};
+}
+
+function scrubValueStrings(value, secrets, depth = 0) {
+  if (!Array.isArray(secrets) || secrets.length === 0 || depth > 8 || value == null) return value;
+  if (typeof value === "string") return scrubSecretsFromText(value, secrets);
+  if (Array.isArray(value)) return value.map((item) => scrubValueStrings(item, secrets, depth + 1));
+  if (typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = scrubValueStrings(v, secrets, depth + 1);
+    }
+    return out;
+  }
+  return value;
 }
 
 function durableToolArguments(registry, call) {
