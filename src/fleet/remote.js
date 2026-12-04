@@ -362,9 +362,22 @@ export class RemoteFleetSupervisor {
   activityEvidence(now = Date.now()) {
     const { snapshot, freshness, enabled, organization } = this.state;
     const unreachable = !this.questionsAuthoritative;
-    const questions = unreachable ? null : (this.state.questions ?? [])
-      .filter((question) => !mergeCardBlocked(this.terminalPrs, question));
-    return { snapshot, questions, enabled, organization,
+    const mirroredQuestions = unreachable ? [] : (this.state.questions ?? []);
+    // Self-fix decisions live on the main server even when the fleet
+    // computer is remote. Use the store's read-only activity view so expired
+    // questions are omitted without mutating it, then apply the same snooze
+    // filtering used by getState(). Keep them available during a fleet
+    // outage; the resulting summary remains partial because mirrored
+    // questions are not authoritative.
+    const localQuestions = this.selfFixHub?.store?.activityQuestions?.(now)
+      ?.filter((question) => !isQuestionSnoozed(question, now)) ?? [];
+    const questionsById = new Map();
+    for (const question of [...mirroredQuestions, ...localQuestions]) {
+      if (!question?.id || mergeCardBlocked(this.terminalPrs, question)) continue;
+      questionsById.set(question.id, question);
+    }
+    const questions = [...questionsById.values()];
+    return { snapshot, questions, questionsAuthoritative: !unreachable, enabled, organization,
       freshness: freshness ? ageFreshness(freshness, { now, unreachable: unreachable ? "Fleet computer unreachable" : null }) : null,
       terminalPrs: this.terminalPrs, remote: true, unreachable };
   }

@@ -138,6 +138,50 @@ test("current owner wait excludes expired, snoozed, and informational items; age
   assert.equal(stale.wait.item.id, "pending");
 });
 
+test("longest wait uses the current question lifetime and includes local remote self-fix decisions", (t) => {
+  const reused = {
+    id: "reused", title: "reused", kind: "agent-ask", status: "open",
+    createdAt: at(2 * DAY), reopenedAt: at(MIN), liveSince: at(2 * MIN)
+  };
+  const resumed = summarizeSupervisorActivity({
+    receipts: [], evidence: { snapshot: fresh(), questions: [reused] }, now: NOW
+  });
+  assert.equal(resumed.wait.item.id, "reused");
+  assert.equal(resumed.wait.item.ageMs, 2 * MIN);
+
+  const dir = tempDir(t);
+  const mirror = new RemoteFleetSupervisor({ nodeId: "remote-self-fix", dataDir: dir, runtime: {} });
+  mirror.state.snapshot = fresh();
+  mirror.state.questions = [];
+  mirror.questionsAuthoritative = true;
+  const local = mirror.selfFixHub.store.upsertQuestion({
+    dedupeKey: "self-fix:activity", kind: "agent-ask", title: "Apply local fix?",
+    body: "Review this local fix.", options: ["apply", "dismiss"]
+  });
+  const expired = mirror.selfFixHub.store.upsertQuestion({
+    dedupeKey: "self-fix:expired", kind: "agent-ask", title: "Expired local fix?",
+    body: "This should stay out of the activity wait.", options: ["apply", "dismiss"]
+  });
+  const expiredStored = mirror.selfFixHub.store.state.questions.find((question) => question.id === expired.id);
+  Object.assign(expiredStored, { createdAt: at(2 * DAY), liveSince: at(2 * DAY), expiresAt: at() });
+  const snoozed = mirror.selfFixHub.store.upsertQuestion({
+    dedupeKey: "self-fix:snoozed", kind: "agent-ask", title: "Snoozed local fix?",
+    body: "This should stay out of the activity wait.", options: ["apply", "dismiss"]
+  });
+  const stored = mirror.selfFixHub.store.state.questions.find((question) => question.id === local.id);
+  Object.assign(stored, { createdAt: at(MIN), liveSince: at(MIN), expiresAt: at(-DAY) });
+  const snoozedStored = mirror.selfFixHub.store.state.questions.find((question) => question.id === snoozed.id);
+  Object.assign(snoozedStored, { createdAt: at(DAY), liveSince: at(DAY), snoozedUntil: at(-MIN), expiresAt: at(-DAY) });
+  const evidence = mirror.activityEvidence(NOW);
+  const localSummary = summarizeSupervisorActivity({ receipts: [], evidence, now: NOW });
+  assert.equal(localSummary.wait.item.id, local.id);
+  assert.equal(localSummary.wait.item.kind, "question");
+  mirror.questionsAuthoritative = false;
+  const outageSummary = summarizeSupervisorActivity({ receipts: [], evidence: mirror.activityEvidence(NOW), now: NOW });
+  assert.equal(outageSummary.wait.item.id, local.id);
+  assert.equal(outageSummary.wait.status, "partial");
+});
+
 test("merge buckets use GitHub's time, UTC Monday weeks, and case-insensitive repo plus PR identity", () => {
   const merge = (mergedAt, props) => ({ state: "MERGED", mergedAt, verifiedAt: at(MIN), ...props });
   const ledger = {

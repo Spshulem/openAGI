@@ -176,7 +176,7 @@ function approvalSummary(receipts, { since, now, project, projects }) {
   };
 }
 
-function waitingSummary(questions, { oldestWait, unattributedWait, now, project, projects, receiptsAvailable }) {
+function waitingSummary(questions, { oldestWait, unattributedWait, now, project, projects, receiptsAvailable, questionsAuthoritative = true }) {
   let item = oldestWait;
   let unknown = 0;
   const blocked = new Set();
@@ -188,12 +188,16 @@ function waitingSummary(questions, { oldestWait, unattributedWait, now, project,
       repo: q.contextSnapshot?.repo, workspace: q.contextSnapshot?.workspace });
     if (!projectId && project) unknown += 1;
     if (project && projectId !== project) continue;
-    const created = time(q.reopenedAt ?? q.createdAt);
+    // `liveSince` is the current ask's lifetime. A question can retain its
+    // original createdAt after being reopened or handed back following an
+    // undelivered answer, so using only reopenedAt/createdAt would include
+    // time spent on the previous decision.
+    const created = time(q.liveSince) ?? time(q.reopenedAt) ?? time(q.createdAt);
     if (created === null || created > now) { unknown += 1; continue; }
     const at = Math.max(created, time(q.snoozedUntil) ?? created);
     item = oldestOf(item, waitCandidate("question", q, projectId, at, q.title || "Supervisor decision"));
   }
-  const missing = !Array.isArray(questions) || !receiptsAvailable || unknown > 0
+  const missing = !questionsAuthoritative || !Array.isArray(questions) || !receiptsAvailable || unknown > 0
     || Boolean(project && unattributedWait);
   return { blocked, wait: {
     status: missing ? (receiptsAvailable || Array.isArray(questions) ? "partial" : "unavailable") : "current",
@@ -308,7 +312,8 @@ export function summarizeSupervisorActivity({ receipts = null, evidence = {}, da
   const projects = projectIndex(evidence.snapshot, evidence.organization);
   const { oldestWait, unattributedWait, ...approvals } = approvalSummary(receipts, { since, now, project, projects });
   const { blocked, wait } = waitingSummary(evidence.questions, {
-    oldestWait, unattributedWait, now, project, projects, receiptsAvailable: receipts != null
+    oldestWait, unattributedWait, now, project, projects, receiptsAvailable: receipts != null,
+    questionsAuthoritative: evidence.questionsAuthoritative ?? !evidence.unreachable
   });
   const merges = mergeSummary(evidence, { since, now, project, group, projects });
   const agents = agentSummary(evidence, blocked, { now, project, projects });
