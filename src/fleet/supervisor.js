@@ -5408,6 +5408,7 @@ export class FleetSupervisor {
     const kind = parsedPaseo ? "paseo" : (rec.kind || (colon > 0 ? rec.key.slice(0, colon) : "unknown"));
     const id = parsedPaseo ? parsedPaseo.agentId : (colon > 0 ? rec.key.slice(colon + 1) : rec.key);
     const searchState = toSearchState(rec.status);
+    const primaryPrRef = rec.meta?.prRef ?? rec.prRefs?.[0] ?? null;
     return {
       key: rec.key,
       kind,
@@ -5417,7 +5418,11 @@ export class FleetSupervisor {
       repo: rec.repo ?? null,
       branch: rec.branch ?? null,
       prRefs: rec.prRefs ?? [],
-      pr: rec.prRefs?.[0] ? { ref: rec.prRefs[0], title: rec.prTitle ?? null } : null,
+      pr: primaryPrRef ? {
+        ref: primaryPrRef,
+        title: rec.prTitle ?? null,
+        ...(rec.meta?.prState ? { state: rec.meta.prState } : {})
+      } : null,
       state: searchState,
       agentStatus: searchState,
       live: Boolean(rec.live),

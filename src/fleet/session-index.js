@@ -321,12 +321,20 @@ export function auditSessionRecord(thread, { cards = [], activeWork = [], transc
   ).slice(-MAX_TRANSCRIPT_EXCERPT_CHARS);
 
   const openChat = thread?.openChat ?? openChatFor(thread) ?? null;
+  const aliases = Array.isArray(thread?.meta?.aliases)
+    ? [...new Set(thread.meta.aliases.filter((a) => typeof a === "string" && a.trim()).map((a) => a.trim()))].slice(0, 8)
+    : [];
+  const primaryPrRef = thread?.pr?.ref || prRefs[0] || null;
+  const primaryPrState = thread?.pr?.state ? String(thread.pr.state).trim().toUpperCase() : null;
   const meta = {
     source: thread?.source ?? thread?.meta?.source ?? kind,
     host: thread?.host ?? thread?.meta?.host ?? null,
     project: thread?.project ?? thread?.meta?.project ?? null,
     serverId: thread?.meta?.serverId ?? null,
     createdBySupervisor: Boolean(thread?.createdBySupervisor || thread?.meta?.createdBySupervisor),
+    ...(aliases.length ? { aliases } : {}),
+    ...(primaryPrRef ? { prRef: primaryPrRef } : {}),
+    ...(primaryPrState ? { prState: primaryPrState } : {}),
     ...(thread?.meta?.conductorWorkspaceId ? { conductorWorkspaceId: thread.meta.conductorWorkspaceId } : {}),
     ...(thread?.meta?.conductorSessionId ? { conductorSessionId: thread.meta.conductorSessionId } : {}),
     ...(thread?.meta?.conductorHost ? { conductorHost: thread.meta.conductorHost } : {}),
@@ -1132,7 +1140,30 @@ export class FleetSessionIndex {
       const obsoleteKeys = [];
       if (prev?.key && prev.key !== key) obsoleteKeys.push(prev.key);
       if (linked && oldRow && oldRow.key !== key && !obsoleteKeys.includes(oldRow.key)) obsoleteKeys.push(oldRow.key);
-      const mergedPrRefs = [...new Set([...prRefs, ...(prevRow?.prRefs ?? []), ...(oldRow?.prRefs ?? [])])].slice(0, 10);
+      const prevPrRef = prevRow?.meta?.prRef || oldRow?.meta?.prRef || prevRow?.prRefs?.[0] || oldRow?.prRefs?.[0] || null;
+      const prevPrTitle = prevRow?.prTitle || oldRow?.prTitle || null;
+      const inferPrState = (row) => {
+        if (row?.meta?.prState) return String(row.meta.prState).trim().toUpperCase();
+        if (/^Merged\s+\S+#\d+/i.test(row?.outcome ?? "") || (row?.deliverables ?? []).some((d) => /\(merged\)/i.test(d))) {
+          return "MERGED";
+        }
+        return null;
+      };
+      const prevPrState = inferPrState(prevRow) || inferPrState(oldRow) || null;
+      const mergedPrRefs = [...new Set([
+        ...(prevPrState === "MERGED" && prevPrRef ? [prevPrRef] : []),
+        ...prRefs,
+        ...(prevRow?.prRefs ?? []),
+        ...(oldRow?.prRefs ?? [])
+      ])].slice(0, 10);
+      const reconstructedPrRef = (prevPrState || prevPrTitle) ? (prevPrRef || mergedPrRefs[0] || null) : null;
+      const reconstructedPr = reconstructedPrRef
+        ? {
+          ref: reconstructedPrRef,
+          ...(prevPrTitle ? { title: prevPrTitle } : {}),
+          ...(prevPrState ? { state: prevPrState } : {})
+        }
+        : null;
       const isArchived = Boolean(linked?.archived || file.archived);
       const linkedStatus = linked?.status ? normalizeLifecycleStatus({ state: linked.status, archived: linked.archived }) : null;
       const rawExistingStatus = prevRow?.status || oldRow?.status || null;
@@ -1162,7 +1193,7 @@ export class FleetSessionIndex {
         workspace: linked?.workspaceName || prevRow?.workspace || oldRow?.workspace || (linked?.cwd ? path.basename(linked.cwd) : null),
         repo: prRefs[0]?.split("#")[0] ?? prevRow?.repo ?? oldRow?.repo ?? null,
         branch: prevRow?.branch ?? oldRow?.branch ?? null,
-        pr: (prevRow?.prTitle || oldRow?.prTitle) && mergedPrRefs[0] ? { ref: mergedPrRefs[0], title: prevRow?.prTitle || oldRow?.prTitle } : null,
+        pr: reconstructedPr,
         prRefs: mergedPrRefs,
         state: resolvedState,
         live: resolvedState === "running",
@@ -1179,7 +1210,11 @@ export class FleetSessionIndex {
           provider: linked?.provider || prevRow?.provider || oldRow?.provider || file.provider,
           serverId: linked?.serverId ?? prevRow?.meta?.serverId ?? oldRow?.meta?.serverId ?? null,
           file: file.filePath,
-          aliases: [nativeKey]
+          aliases: [...new Set([
+            nativeKey,
+            ...(Array.isArray(prevRow?.meta?.aliases) ? prevRow.meta.aliases : []),
+            ...(Array.isArray(oldRow?.meta?.aliases) ? oldRow.meta.aliases : [])
+          ])].slice(0, 8)
         }
       };
       const record = auditSessionRecord(thread, { transcriptExcerpt: excerpt });

@@ -1075,3 +1075,98 @@ test("PR #455 Round 12 regressions: Conductor routing metadata preserved in thre
   assert.equal(paymentSearch.results.some((r) => r.key === "paseo:s1.a1"), false, "stale pre-edit embedding must not match payment");
   assert.equal(paymentSearch.confident, false);
 });
+
+test("PR #455 Round 14 regressions: hydrated Paseo sessions read native linked transcripts cleanly, and transcript refresh retains merged PR evidence", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r14-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-r14-home-"));
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  // 1. Hydrated Paseo session absent from live caches must preserve native aliases & transcript path
+  // so readThreadConversation() returns the real multi-turn Claude conversation instead of a flattened fallback.
+  const projDir = path.join(home, ".claude", "projects", "-tmp-r14-paseo");
+  fs.mkdirSync(projDir, { recursive: true });
+  const claudeId = "34343434-5656-7878-9090-abababababab";
+  const claudeFile = path.join(projDir, `${claudeId}.jsonl`);
+  fs.writeFileSync(claudeFile, [
+    JSON.stringify({ type: "user", message: { content: "First user turn: audit sapphire_paseo_hydrate retry queue" } }),
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "First assistant turn: found missing backoff cap." }] } }),
+    JSON.stringify({ type: "user", message: { content: "Second user turn: add unit coverage for the cap" } }),
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Second assistant turn: added tests and all pass." }] } })
+  ].join("\n") + "\n");
+
+  const supervisor = new FleetSupervisor({
+    dataDir,
+    config: { paths: { home } }
+  });
+  t.after(() => supervisor.stop());
+
+  const paseoByNativeId = new Map([[claudeId, {
+    id: "paseo_agent_r14",
+    serverId: "srv1",
+    title: "Sapphire Paseo Hydrate",
+    provider: "claude",
+    status: "idle",
+    cwd: "/tmp/r14-paseo",
+    updatedAt: "2026-12-04T19:45:00.000Z"
+  }]]);
+  await supervisor.sessionIndex.refreshLocalTranscripts({ homeDir: home, paseoByNativeId, force: true });
+
+  // Simulate restart / live-cache eviction: neither lastThreads nor knownThreads holds the live Paseo thread.
+  supervisor.lastThreads.clear();
+  supervisor.knownThreads.clear();
+
+  const rec = await supervisor.sessionIndex.getSession("paseo:srv1.paseo_agent_r14");
+  assert.deepEqual(rec.meta?.aliases, [`claude:${claudeId}`]);
+
+  const convo = await supervisor.threadConversation("paseo:srv1.paseo_agent_r14");
+  assert.equal(convo.messages.length, 4);
+  assert.deepEqual(convo.messages.map((m) => m.role), ["user", "assistant", "user", "assistant"]);
+  assert.match(convo.messages[0].text, /First user turn/);
+  assert.match(convo.messages[3].text, /Second assistant turn/);
+
+  // Direct meta.file + meta.provider fallback also works when aliases are absent (legacy persisted rows).
+  const legacyThread = {
+    ...supervisor._threadFromIndexRecord(rec),
+    meta: { provider: "claude", file: claudeFile, serverId: "srv1", fromSessionIndex: true }
+  };
+  supervisor.knownThreads.set("paseo:srv1.legacy_r14", { ...legacyThread, key: "paseo:srv1.legacy_r14" });
+  const legacyConvo = await supervisor.threadConversation("paseo:srv1.legacy_r14");
+  assert.equal(legacyConvo.messages.length, 4);
+  assert.deepEqual(legacyConvo.messages.map((m) => m.role), ["user", "assistant", "user", "assistant"]);
+
+  // 2. Refreshing a native transcript on disk must retain previously audited MERGED PR outcome & deliverable.
+  const codexDir = path.join(home, ".codex", "sessions", "2026", "12", "04");
+  fs.mkdirSync(codexDir, { recursive: true });
+  const mergedId = "45454545-6767-8989-0101-cdcdcdcdcdcd";
+  const mergedFile = path.join(codexDir, `rollout-2026-12-04-${mergedId}.jsonl`);
+  fs.writeFileSync(mergedFile, [
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Fix retries in acme/app#455" } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "The fix is ready for review (mentions acme/app#100 too)." } })
+  ].join("\n") + "\n");
+
+  await supervisor.sessionIndex.indexThreads([{
+    key: `codex:${mergedId}`,
+    kind: "codex",
+    id: mergedId,
+    title: "Fix retries",
+    repo: "acme/app",
+    pr: { ref: "acme/app#455", title: "Fix retries", state: "MERGED" },
+    prRefs: ["acme/app#455"],
+    state: "done",
+    lastActivityAt: "2026-12-04T19:40:00.000Z"
+  }]);
+  const beforeRefresh = await supervisor.sessionIndex.getSession(`codex:${mergedId}`);
+  assert.equal(beforeRefresh.outcome, "Merged acme/app#455 (Fix retries)");
+  assert.equal(beforeRefresh.meta?.prState, "MERGED");
+  assert.equal(beforeRefresh.meta?.prRef, "acme/app#455");
+
+  await supervisor.sessionIndex.refreshLocalTranscripts({ homeDir: home, force: true });
+  const afterRefresh = await supervisor.sessionIndex.getSession(`codex:${mergedId}`);
+  assert.equal(afterRefresh.outcome, "Merged acme/app#455 (Fix retries)");
+  assert.ok(afterRefresh.deliverables.some((d) => d.includes("acme/app#455") && /\(merged\)/i.test(d)));
+  assert.equal(afterRefresh.meta?.prState, "MERGED");
+  assert.equal(afterRefresh.meta?.prRef, "acme/app#455");
+});
