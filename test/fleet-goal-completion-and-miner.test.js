@@ -2230,3 +2230,68 @@ test("PR #459 Round 17 regressions: staging deploy does not authorize production
   const vSub = evaluateGoalCompletion(cSub, submittedThread);
   assert.equal(vSub.verdict, "verified_done", "confirmed submission must supersede package-readiness wording");
 });
+
+test("PR #459 Round 18 regressions: compound prod+delete milestone hits red line, stale PR head blocks generic completion, 'Deploy to production' sets deployAuthorized, and open global-rollout milestone raises owner gate", () => {
+  // 1. Compound milestone ("Deploy to production and delete database volumes") MUST be blocked even when prod deploy is authorized!
+  const prodPr = { ref: "acme/app#401", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const compoundThread = {
+    key: "paseo:srv_local.compound_redline",
+    title: "Deploy to prod and QA",
+    agentStatus: "idle",
+    lastUserText: "Deploy to prod and QA.",
+    lastAgentFull: "PR #401 is merged into main.\n- **Deploy to production and delete database volumes:** not yet started."
+  };
+  const cCompound = deriveGoalContract(compoundThread, { pr: prodPr });
+  assert.equal(cCompound.prodDeployAuthorized, true);
+  assert.equal(cCompound.deployAuthorized, true);
+  const vCompound = evaluateGoalCompletion(cCompound, compoundThread, { pr: prodPr });
+  assert.equal(vCompound.verdict, "blocked_on_owner", "destructive delete in same compound milestone must never be hidden by prod deploy exemption");
+
+  // 2. Stale PR-head report ("All checks are complete." from head A) must NOT return verified_done on head B for code_pr!
+  const codePrThread = {
+    key: "paseo:srv_local.stale_head_code_pr",
+    title: "Fix parser PR #402",
+    prRefs: ["acme/app#402"],
+    agentStatus: "idle",
+    lastUserText: "Fix the parser and open PR #402.",
+    lastAgentAt: "2026-12-05T10:00:00.000Z",
+    lastAgentFull: "All checks are complete."
+  };
+  const prHeadA = { ref: "acme/app#402", state: "OPEN", headOid: "head_aaa", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const prHeadB = { ref: "acme/app#402", state: "OPEN", headOid: "head_bbb", ci: { state: "PENDING" }, unresolvedThreads: 0 };
+  const cHeadA = deriveGoalContract(codePrThread, { pr: prHeadA });
+  const cHeadB = deriveGoalContract(codePrThread, { existingContract: cHeadA, pr: prHeadB });
+  assert.ok(cHeadB.stalePrHeadReportDigest, "head B with unchanged report must mark stalePrHeadReportDigest");
+  const vHeadB = evaluateGoalCompletion(cHeadB, codePrThread, { pr: prHeadB });
+  assert.notEqual(vHeadB.verdict, "verified_done", "stale head A report must not mark head B verified_done");
+  assert.equal(vHeadB.verdict, "waiting");
+  assert.equal(vHeadB.staleReport, true);
+
+  // 3. Explicit "Deploy to production and QA" sets BOTH prodDeployAuthorized=true AND deployAuthorized=true!
+  const fullProdThread = {
+    key: "paseo:srv_local.full_prod_wording",
+    title: "Deploy to production and QA",
+    agentStatus: "idle",
+    lastUserText: "Deploy to production and QA.",
+    lastAgentFull: "PR #401 is merged into main. Deployment has not started."
+  };
+  const cFullProd = deriveGoalContract(fullProdThread, { pr: prodPr });
+  assert.equal(cFullProd.prodDeployAuthorized, true);
+  assert.equal(cFullProd.deployAuthorized, true, "'Deploy to production and QA' must set deployAuthorized=true");
+  const vFullProd = evaluateGoalCompletion(cFullProd, fullProdThread, { pr: prodPr });
+  assert.equal(vFullProd.verdict, "continue_goal");
+  assert.equal(vFullProd.nextStage, "deploy");
+
+  // 4. Open global-rollout milestone ("- **Enable feature flag globally:** not yet started.") raises global_flag_rollout owner gate (never continue_goal)!
+  const flagMsThread = {
+    key: "paseo:srv_local.open_flag_milestone",
+    title: "Deploy, QA, and feature flag rollout",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging, QA, and ask me before enabling the feature flag globally.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly.\n- **Enable feature flag globally:** not yet started."
+  };
+  const cFlagMs = deriveGoalContract(flagMsThread, { pr: prodPr });
+  const vFlagMs = evaluateGoalCompletion(cFlagMs, flagMsThread, { pr: prodPr });
+  assert.equal(vFlagMs.verdict, "awaiting_owner_gate", "open global-rollout milestone after clean QA must raise owner gate");
+  assert.equal(vFlagMs.ownerGate, "global_flag_rollout");
+});

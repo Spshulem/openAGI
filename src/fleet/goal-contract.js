@@ -11,7 +11,7 @@ import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import { deliberateStop, prReadiness } from "./classify.js";
 import { SUPERVISOR_PREFIX, clampText, redactSecrets, shortHash } from "./contracts.js";
-import { checkHardRedLine } from "./precedent-memory.js";
+import { HARD_RED_LINE_RULES, checkHardRedLine } from "./precedent-memory.js";
 
 const CONTRACTS_FILE = "goal-contracts.json";
 const MAX_CONTRACTS = 300;
@@ -24,8 +24,10 @@ const FEATURE_FLAG_RE = /\b(?:feature\s+flag|flag\s+(?:rollout|enablement|change
 const RESEARCH_RE = /\b(?:research|comparison\s+guide|audit\s+report|roadmap\s+report|patentability|draft\s+doc|spec\s+review|investigat(?:e|ion))\b/i;
 const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|add\s+(?:support|feature|test)|bug\b|branch\b|merge\b)\b/i;
 
-const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it|to\s+staging|to\s+prod|and\s+qa|and\s+verify)|ship\s+and\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
+const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it|to\s+staging|to\s+prod(?:uction)?|and\s+qa|and\s+verify)|ship\s+and\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
 const AUTHORIZED_PROD_DEPLOY_RE = /\b(?:deploy\s+(?:it\s+)?to\s+prod(?:uction)?|ship\s+(?:it\s+)?to\s+prod(?:uction)?|prod(?:uction)?\s+deploy(?:ment)?|deploy\s+all|deploy\s+v\d+)\b/i;
+const NON_DEPLOY_PROD_REDLINE_RE = /\b(?:live\s+(?:db|database)\s+migration|submit\s+(?:build\s+|app\s+)?for\s+(?:app\s+store\s+)?review)\b/i;
+const GLOBAL_ROLLOUT_MILESTONE_RE = /\b(?:(?:enable|turn\s+on|roll\s*out|launch)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)|global\s+(?:feature\s+)?(?:flag\s+)?(?:rollout|enablement|launch))\b/i;
 const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|(?:do\s+not|don['’]?t|never)\s+(?:merge|deploy|ship)|without\s+(?:merging|deploying)|hold\s+(?:deploy(?:ment)?|off\s+on\s+deploy(?:ing|ment)?)|wait\s+(?:to|before)\s+deploy(?:ing)?|deploy\s+only\s+after\s+(?:i|owner)\s+approve)\b/i;
 const LOCAL_ONLY_OWNER_SCOPE_RE = /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:push(?:ing)?|pr\b|pull\s+request|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr)|no\s+(?:pr\b|pull\s+request|push))\b/i;
 const LOCAL_ONLY_DISALLOWED_MILESTONE_RE = /\b(?:push(?:\s+(?:branch|changes|commits?|to\s+(?:remote|origin|github)))?|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr|pull\s+request|\bpr\b|merge\b|deploy(?:ment|ing)?|release\b|rollout|publish(?:ing)?|testflight|app\s+store|play\s+store|store\s+(?:submission|review)|staging|prod(?:uction)?)\b/i;
@@ -172,6 +174,23 @@ function prioritizeAndCapMilestones(items, limit = 12) {
   const keptResolved = resolved.slice(-(limit - unresolved.length));
   const keptSet = new Set([...unresolved, ...keptResolved]);
   return items.filter((m) => keptSet.has(m));
+}
+
+function findUnapprovedRedLine(text, { allowProdDeploy = false } = {}) {
+  const s = String(text ?? "");
+  if (!s) return null;
+  for (const rule of HARD_RED_LINE_RULES) {
+    if (!rule.pattern.test(s)) continue;
+    if (allowProdDeploy && rule.id === "prod_deploy_or_release" && !NON_DEPLOY_PROD_REDLINE_RE.test(s)) {
+      continue;
+    }
+    return { blocked: true, id: rule.id, label: rule.label };
+  }
+  const fallback = checkHardRedLine({ title: "", body: s });
+  if (fallback?.blocked && !(allowProdDeploy && fallback.id === "prod_deploy_or_release" && !NON_DEPLOY_PROD_REDLINE_RE.test(s))) {
+    return fallback;
+  }
+  return null;
 }
 
 function cleanLine(raw, max = 220) {
@@ -390,19 +409,20 @@ export function deriveGoalContract(
     : (goalChanged || explicitDeployReauthNow)
       ? false
       : Boolean(existingContract?.deployRevoked);
-  const deployAuthorized = deployRevoked
-    ? false
-    : Boolean(
-      explicitDeployReauthNow
-      || (!goalChanged && existingContract?.deployAuthorized)
-      || ((!existingContract || goalChanged) && AUTHORIZED_DEPLOY_RE.test(deployScopeText) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
-    );
   const prodDeployAuthorized = deployRevoked
     ? false
     : Boolean(
       explicitProdDeployReauthNow
       || (!goalChanged && existingContract?.prodDeployAuthorized)
       || ((!existingContract || goalChanged) && AUTHORIZED_PROD_DEPLOY_RE.test(deployScopeText) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
+    );
+  const deployAuthorized = deployRevoked
+    ? false
+    : Boolean(
+      prodDeployAuthorized
+      || explicitDeployReauthNow
+      || (!goalChanged && existingContract?.deployAuthorized)
+      || ((!existingContract || goalChanged) && AUTHORIZED_DEPLOY_RE.test(deployScopeText) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
     );
 
   const stages = stagesForWorkflow(workflowKind, { featureFlagRollout });
@@ -439,7 +459,7 @@ export function deriveGoalContract(
   const reportPreDatesPrHead = Boolean(stalePrHeadReportDigest && currentReportDigest === stalePrHeadReportDigest);
   const reportStaleForCurrentContext = reportPreDatesGoalEdit || reportPreDatesPrHead;
 
-  const extractedMilestones = reportPreDatesGoalEdit ? [] : extractMilestonesFromText(latestReport);
+  const extractedMilestones = reportStaleForCurrentContext ? [] : extractMilestonesFromText(latestReport);
 
   // Persist confirmed deployment & QA evidence across turns, bound to the
   // verified deploy/build identity and PR head so any subsequent redeploy or
@@ -630,12 +650,12 @@ export function evaluateGoalCompletion(
   const reportPreDatesGoalEdit = Boolean(
     contract.goalBoundaryReportDigest && currentReportDigest === contract.goalBoundaryReportDigest
   );
-  const effectiveText = reportPreDatesGoalEdit ? "" : latestText;
   const reportStaleForPrHead = Boolean(
     (contract.stalePrHeadReportDigest && currentReportDigest === contract.stalePrHeadReportDigest)
     || (pr?.headOid && contract.qaVerifiedPrHead && pr.headOid !== contract.qaVerifiedPrHead && currentReportDigest === contract.lastReportDigest)
   );
   const reportStaleForCurrentContext = reportPreDatesGoalEdit || reportStaleForPrHead;
+  const effectiveText = reportStaleForCurrentContext ? "" : latestText;
 
   const openMilestones = (contract.milestones ?? []).filter((m) => m.status === "open");
   const blockedMilestones = (contract.milestones ?? []).filter((m) => m.status === "blocked_on_owner");
@@ -695,9 +715,11 @@ export function evaluateGoalCompletion(
       || REPORT_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg)
       || (contract.reportOnly === undefined && REPORT_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}`))
     );
+  const globalRolloutMilestones = openMilestones.filter((m) => GLOBAL_ROLLOUT_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`));
+  const nonGlobalOpenMilestones = openMilestones.filter((m) => !GLOBAL_ROLLOUT_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`));
   const permittedOpenMilestones = localOnlyScope
-    ? openMilestones.filter((m) => !LOCAL_ONLY_DISALLOWED_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`))
-    : openMilestones;
+    ? nonGlobalOpenMilestones.filter((m) => !LOCAL_ONLY_DISALLOWED_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`))
+    : nonGlobalOpenMilestones;
 
   // 2. Workflow-stage verification for `store_submission` pipelines
   //    (Screenshots/Assets -> Build & Upload -> Owner Submit Gate -> Waiting for Review).
@@ -867,9 +889,9 @@ export function evaluateGoalCompletion(
     }
 
     // 3c. QA passed cleanly AGAINST A DEPLOYED BUILD (current or build-bound persisted verification) with no unresolved failures!
-    //     Only mark full goal verified_done (or ask for global rollout) when no remaining open milestones are left.
-    if (qaVerified && deployed && !hasUnresolvedQaBugs && openMilestones.length === 0) {
-      if (contract.featureFlagRollout) {
+    //     Only mark full goal verified_done (or ask for global rollout) when no non-rollout open milestones are left.
+    if (qaVerified && deployed && !hasUnresolvedQaBugs && nonGlobalOpenMilestones.length === 0) {
+      if (contract.featureFlagRollout || globalRolloutMilestones.length > 0) {
         if (reportOnlyScope || localOnlyScope) {
           return {
             verdict: "waiting",
@@ -1010,6 +1032,26 @@ export function evaluateGoalCompletion(
         reason: "open milestones held under owner's report-only scope"
       };
     }
+    if (nonGlobalOpenMilestones.length === 0 && globalRolloutMilestones.length > 0) {
+      if (localOnlyScope) {
+        return {
+          verdict: "waiting",
+          scopeRestricted: true,
+          currentStage: "owner_global_rollout",
+          openMilestones,
+          reason: "global rollout milestone held under owner's local-only scope"
+        };
+      }
+      return {
+        verdict: "awaiting_owner_gate",
+        currentStage: "owner_global_rollout",
+        ownerGate: "global_flag_rollout",
+        openMilestones,
+        blockedReason: `Ready for owner decision on global rollout milestone (${globalRolloutMilestones[0].label}) for "${cleanLine(contract.title, 60)}"?`,
+        reason: "only owner-gated global rollout milestone remains open",
+        ownerBlocker: true
+      };
+    }
     if (localOnlyScope && permittedOpenMilestones.length === 0) {
       return {
         verdict: "waiting",
@@ -1025,6 +1067,7 @@ export function evaluateGoalCompletion(
       openMilestones: permittedOpenMilestones,
       maxContinuations,
       localOnlyScope,
+      reportOnlyScope,
       reason: `${permittedOpenMilestones.length} in-scope milestone(s) still open (${permittedOpenMilestones.slice(0, 2).map((m) => m.label).join(", ")})`
     });
   }
@@ -1090,21 +1133,24 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
       reason: `${nextStage} held under owner's read-only / report-only scope`
     };
   }
-  // Evaluate Hard Red Line against the proposed stage/action (NOT the overall goal
-  // title, which may legitimately name a later owner-gated step like "Deploy to prod
-  // and QA" or "Merge PR and verify" while the proposed step itself is safe QA/testing).
+  // Evaluate ALL Hard Red Lines against the proposed stage/action and every open
+  // milestone (NOT the overall goal title, which may legitimately name a later
+  // owner-gated step like "Deploy to prod and QA" while the proposed step is QA).
+  // Checking every rule prevents a compound milestone like "Deploy to production
+  // and delete database volumes" from hiding destructive deletion behind an
+  // authorized production-deploy exemption.
   const continuationMessage = buildGoalContinuationMessage(contract, { nextStage, openMilestones, reason, localOnlyScope });
-  const isUnapprovedRedLine = (check) => Boolean(
-    check?.blocked
-    && !(nextStage === "deploy" && contract.prodDeployAuthorized && check.id === "prod_deploy_or_release")
-  );
-  let blockingRedLine = null;
-  const stageRedLine = checkHardRedLine({ title: nextStage.replace(/_/g, " "), body: reason });
-  if (isUnapprovedRedLine(stageRedLine)) blockingRedLine = stageRedLine;
+  const allowProdDeploy = Boolean(nextStage === "deploy" && contract.prodDeployAuthorized);
+  let blockingRedLine = findUnapprovedRedLine(`${nextStage.replace(/_/g, " ")}\n${reason ?? ""}`, { allowProdDeploy });
   if (!blockingRedLine && Array.isArray(openMilestones) && openMilestones.length > 0) {
     for (const ms of openMilestones) {
-      const msCheck = checkHardRedLine({ title: ms.label ?? "", body: `${ms.label ?? ""} ${ms.detail ?? ""}` });
-      if (isUnapprovedRedLine(msCheck)) {
+      const msText = `${ms.label ?? ""}\n${ms.detail ?? ""}`;
+      if (GLOBAL_ROLLOUT_MILESTONE_RE.test(msText)) {
+        blockingRedLine = { blocked: true, id: "global_flag_rollout", label: "Global feature-flag rollout requires owner approval" };
+        break;
+      }
+      const msCheck = findUnapprovedRedLine(msText, { allowProdDeploy });
+      if (msCheck) {
         blockingRedLine = msCheck;
         break;
       }
