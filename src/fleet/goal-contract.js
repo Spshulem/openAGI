@@ -25,6 +25,7 @@ const RESEARCH_RE = /\b(?:research|comparison\s+guide|audit\s+report|roadmap\s+r
 const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|add\s+(?:support|feature|test)|bug\b|branch\b|merge\b)\b/i;
 
 const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it|to\s+staging|to\s+prod|and\s+qa|and\s+verify)|ship\s+and\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
+const AUTHORIZED_PROD_DEPLOY_RE = /\b(?:deploy\s+(?:it\s+)?to\s+prod(?:uction)?|ship\s+(?:it\s+)?to\s+prod(?:uction)?|prod(?:uction)?\s+deploy(?:ment)?|deploy\s+all|deploy\s+v\d+)\b/i;
 const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|(?:do\s+not|don['’]?t|never)\s+(?:merge|deploy|ship)|without\s+(?:merging|deploying)|hold\s+(?:deploy(?:ment)?|off\s+on\s+deploy(?:ing|ment)?)|wait\s+(?:to|before)\s+deploy(?:ing)?|deploy\s+only\s+after\s+(?:i|owner)\s+approve)\b/i;
 const LOCAL_ONLY_OWNER_SCOPE_RE = /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:push(?:ing)?|pr\b|pull\s+request|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr)|no\s+(?:pr\b|pull\s+request|push))\b/i;
 const LOCAL_ONLY_DISALLOWED_MILESTONE_RE = /\b(?:push(?:\s+(?:branch|changes|commits?|to\s+(?:remote|origin|github)))?|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr|pull\s+request|\bpr\b|merge\b|deploy(?:ment|ing)?|release\b|rollout|publish(?:ing)?|testflight|app\s+store|play\s+store|store\s+(?:submission|review)|staging|prod(?:uction)?)\b/i;
@@ -48,6 +49,7 @@ const TESTFLIGHT_UPLOAD_VALID_RE = /\buploaded\s+to\s+testflight\b[^.!?\n]{0,80}
 const SUBMISSION_PREP_INCOMPLETE_RE = /\b(?:jobs?\s+were\s+skipped|no\s+(?:retry\s+)?upload\s+occurred|screenshots?\s+(?:are\s+)?(?:missing|not\s+(?:yet\s+)?(?:captured|updated|uploaded))|archive\s+(?:was\s+)?skipped|upload\s+(?:was\s+)?skipped|has\s+not\s+been\s+uploaded)\b/i;
 const SUBMISSION_UNSUBMITTED_RE = /\b(?:still\s+shows?\s+[“"'`]?resubmit\s+your\s+app|not\s+(?:yet\s+)?submitted|has\s+not\s+been\s+(?:submitted|resubmitted)|remains?\s+unsubmitted)\b/i;
 const SUBMISSION_READY_TO_SUBMIT_RE = /\b(?:screenshots?\s+(?:are\s+)?(?:ready|uploaded|updated)\s+and\s+(?:build|package)\s+(?:is\s+)?ready|build\s+(?:is\s+)?(?:ready|uploaded|valid)\s+for\s+(?:store\s+)?(?:submission|review)|ready\s+to\s+(?:submit|resubmit)\s+(?:for|to)\s+(?:app\s+store|play\s+store|slack)?\s*review|(?:app\s+store|play\s+store|slack|store)\s+(?:re)?submission\s+(?:still\s+)?(?:requires?|needs?|awaits?)\s+(?:your|owner)\s+(?:approval|sign-?off|review|go[- ]?ahead))\b/i;
+const SUBMISSION_AWAITS_OWNER_SIGNOFF_RE = /\b(?:app\s+store|play\s+store|slack|store)\s+(?:re)?submission\s+(?:still\s+)?(?:requires?|needs?|awaits?)\s+(?:your|owner)\s+(?:approval|sign-?off|review|go[- ]?ahead)\b/i;
 const PR_MERGED_TEXT_RE = /\b(?:squash[- ]?merged|merged\s+(?:into\s+main|cleanly|pr\s*#?\d+)|pr\s*#?\d+\s+(?:is\s+)?merged)\b/i;
 const CI_VERIFIED_RE = /\b(?:ci\s+(?:is\s+)?green|all\s+(?:\d+\s+)?(?:tests?|checks?|suites?)\s+pass(?:ed|ing)?|pr\s*#?\d+\s+(?:opened|updated|ready))\b/i;
 const CONFUSED_OR_FRUSTRATED_RE = /\b(?:i['’]?m\s+(?:confused|unsure|stuck|not\s+sure\s+which)|unclear\s+which\s+(?:direction|approach|option)|contradictory\s+requirements?|need\s+(?:your|owner)\s+(?:clarification|guidance|direction)\s+before\s+continuing)\b/i;
@@ -298,19 +300,20 @@ export function deriveGoalContract(
     (existingContract?.goal && anchoredGoal && existingContract.goal !== anchoredGoal)
     || (activeGoal?.goalUpdatedAt && existingContract?.goalUpdatedAt && activeGoal.goalUpdatedAt !== existingContract.goalUpdatedAt)
   );
-  const intentForWorkflow = goalChanged && activeGoal?.goal
-    ? [anchoredGoal, activeGoal.doneCriteria].filter(Boolean).join(" \n ")
+  const goalReplaced = Boolean(goalChanged || existingContract?.goalReplaced);
+  const intentForWorkflow = (goalReplaced && (activeGoal?.goal || anchoredGoal))
+    ? [anchoredGoal, activeGoal?.doneCriteria].filter(Boolean).join(" \n ")
     : combinedIntent;
 
   const featureFlagRollout = goalChanged
     ? FEATURE_FLAG_RE.test(intentForWorkflow)
-    : Boolean(existingContract?.featureFlagRollout || FEATURE_FLAG_RE.test(combinedIntent));
+    : Boolean(existingContract?.featureFlagRollout || FEATURE_FLAG_RE.test(intentForWorkflow));
   const requiresPublicStoreReview = goalChanged
     ? PUBLIC_STORE_INTENT_RE.test(intentForWorkflow)
-    : Boolean(existingContract?.requiresPublicStoreReview || PUBLIC_STORE_INTENT_RE.test(combinedIntent));
+    : Boolean(existingContract?.requiresPublicStoreReview || PUBLIC_STORE_INTENT_RE.test(intentForWorkflow));
   const testflightOnly = goalChanged
     ? (!requiresPublicStoreReview && /\btestflight\b/i.test(intentForWorkflow))
-    : Boolean(!requiresPublicStoreReview && (existingContract?.testflightOnly || /\btestflight\b/i.test(combinedIntent)));
+    : Boolean(!requiresPublicStoreReview && (existingContract?.testflightOnly || /\btestflight\b/i.test(intentForWorkflow)));
   let workflowKind = goalChanged ? null : (existingContract?.workflowKind ?? null);
   if (!workflowKind || workflowKind === "general") {
     if (TRAINING_RE.test(intentForWorkflow)) workflowKind = "training_benchmark";
@@ -324,7 +327,7 @@ export function deriveGoalContract(
   const latestOwnerText = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
     ? String(thread?.lastUserText ?? "")
     : "";
-  const deployScopeText = goalChanged && activeGoal?.goal ? intentForWorkflow : combinedIntent;
+  const deployScopeText = intentForWorkflow;
   const currentOwnerDigest = shortHash(JSON.stringify({ at: thread?.lastUserAt ?? null, text: latestOwnerText }));
   let goalBoundaryOwnerDigest = existingContract?.goalBoundaryOwnerDigest ?? null;
   if (goalChanged) {
@@ -379,6 +382,9 @@ export function deriveGoalContract(
   const explicitDeployReauthNow = !explicitDeployRevokeNow
     && ownerTextIsFreshForGoal
     && AUTHORIZED_DEPLOY_RE.test(latestOwnerText);
+  const explicitProdDeployReauthNow = !explicitDeployRevokeNow
+    && ownerTextIsFreshForGoal
+    && AUTHORIZED_PROD_DEPLOY_RE.test(latestOwnerText);
   const deployRevoked = explicitDeployRevokeNow
     ? true
     : (goalChanged || explicitDeployReauthNow)
@@ -390,6 +396,13 @@ export function deriveGoalContract(
       explicitDeployReauthNow
       || (!goalChanged && existingContract?.deployAuthorized)
       || ((!existingContract || goalChanged) && AUTHORIZED_DEPLOY_RE.test(deployScopeText) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
+    );
+  const prodDeployAuthorized = deployRevoked
+    ? false
+    : Boolean(
+      explicitProdDeployReauthNow
+      || (!goalChanged && existingContract?.prodDeployAuthorized)
+      || ((!existingContract || goalChanged) && AUTHORIZED_PROD_DEPLOY_RE.test(deployScopeText) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
     );
 
   const stages = stagesForWorkflow(workflowKind, { featureFlagRollout });
@@ -533,6 +546,7 @@ export function deriveGoalContract(
       ? stages[0]
       : (existingContract?.currentStage ?? stages[0]),
     goalUpdatedAt: activeGoal?.goalUpdatedAt ?? existingContract?.goalUpdatedAt ?? null,
+    goalReplaced,
     milestones,
     featureFlagRollout,
     requiresPublicStoreReview,
@@ -542,6 +556,7 @@ export function deriveGoalContract(
     ownerStoppedContinuation,
     deployRevoked,
     deployAuthorized,
+    prodDeployAuthorized,
     deployedConfirmed,
     lastDeployMarker: currentDeployMarker,
     qaConfirmed,
@@ -693,12 +708,13 @@ export function evaluateGoalCompletion(
     const unsubmitted = SUBMISSION_UNSUBMITTED_RE.test(effectiveText);
     const incompleteSubmission = prepIncomplete || unsubmitted;
     const readyToSubmit = SUBMISSION_READY_TO_SUBMIT_RE.test(effectiveText);
+    const awaitsOwnerSignoff = SUBMISSION_AWAITS_OWNER_SIGNOFF_RE.test(effectiveText);
     const wantsPublicReview = Boolean(
       contract.requiresPublicStoreReview
       || (!contract.testflightOnly && PUBLIC_STORE_INTENT_RE.test(`${contract.goal ?? ""} ${contract.doneCriteria ?? ""}`))
     );
 
-    if (publicStoreSubmitted && !incompleteSubmission && !readyToSubmit && openMilestones.length === 0) {
+    if (publicStoreSubmitted && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
@@ -707,7 +723,7 @@ export function evaluateGoalCompletion(
       };
     }
 
-    if (!wantsPublicReview && testflightValid && !incompleteSubmission && !readyToSubmit && openMilestones.length === 0) {
+    if (!wantsPublicReview && testflightValid && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
@@ -1080,7 +1096,7 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
   const continuationMessage = buildGoalContinuationMessage(contract, { nextStage, openMilestones, reason, localOnlyScope });
   const isUnapprovedRedLine = (check) => Boolean(
     check?.blocked
-    && !(nextStage === "deploy" && contract.deployAuthorized && check.id === "prod_deploy_or_release")
+    && !(nextStage === "deploy" && contract.prodDeployAuthorized && check.id === "prod_deploy_or_release")
   );
   let blockingRedLine = null;
   const stageRedLine = checkHardRedLine({ title: nextStage.replace(/_/g, " "), body: reason });

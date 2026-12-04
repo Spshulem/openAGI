@@ -2162,3 +2162,71 @@ test("PR #459 Round 16 regressions: read-only holds authorized deployment, parti
   const vNoPrObj = evaluateGoalCompletion(cNoPrObj, unrelatedMergeThread);
   assert.notEqual(vNoPrObj.nextStage, "deploy", "unrelated PR #122 merge prose must not treat linked follow-up PR #123 as merged");
 });
+
+test("PR #459 Round 17 regressions: staging deploy does not authorize production milestone, replacement-goal scope persists on later syncs, and confirmed submission supersedes package-readiness wording", () => {
+  // 1. "Deploy to staging and QA" with merged PR and open "Deploy to production" milestone MUST hit Hard Red Line!
+  const stagingPr = { ref: "acme/app#301", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const stagingVsProdThread = {
+    key: "paseo:srv_local.staging_not_prod",
+    title: "Deploy to staging and QA",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and QA.",
+    lastAgentFull: "PR #301 is merged into main.\n- **Deploy to production:** not yet started."
+  };
+  const cStage = deriveGoalContract(stagingVsProdThread, { pr: stagingPr });
+  assert.equal(cStage.deployAuthorized, true);
+  assert.equal(cStage.prodDeployAuthorized, false, "staging deploy permission must not set prodDeployAuthorized");
+  const vStage = evaluateGoalCompletion(cStage, stagingVsProdThread, { pr: stagingPr });
+  assert.equal(vStage.verdict, "blocked_on_owner", "production deploy milestone must be blocked when only staging was authorized");
+
+  // 2. Replacement goal ("Prepare the App Store release" -> "Upload to TestFlight only for internal testing")
+  //    must preserve requiresPublicStoreReview=false and testflightOnly=true across subsequent syncs!
+  const storeThread = {
+    key: "paseo:srv_local.replace_store_scope",
+    title: "Prepare the App Store release",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Prepare the App Store release.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Preparing App Store assets."
+  };
+  const cStore1 = deriveGoalContract(storeThread, {
+    activeGoal: { goal: "Prepare the App Store release", doneCriteria: "App Store review submitted" }
+  });
+  assert.equal(cStore1.requiresPublicStoreReview, true);
+  assert.equal(cStore1.testflightOnly, false);
+
+  const replacedGoal = {
+    goal: "Upload to TestFlight only for internal testing",
+    doneCriteria: "TestFlight build uploaded and valid for internal testing",
+    goalUpdatedAt: "2026-12-05T10:10:00.000Z"
+  };
+  const cStore2 = deriveGoalContract(storeThread, { existingContract: cStore1, activeGoal: replacedGoal });
+  assert.equal(cStore2.requiresPublicStoreReview, false);
+  assert.equal(cStore2.testflightOnly, true);
+  assert.equal(cStore2.goalReplaced, true);
+
+  // Subsequent sync with new agent reply: old thread.title/lastUserText MUST NOT re-impose requiresPublicStoreReview!
+  const storeThreadAfter = {
+    ...storeThread,
+    lastAgentAt: "2026-12-05T10:20:00.000Z",
+    lastAgentFull: "Uploaded to TestFlight, valid and ready for internal testing."
+  };
+  const cStore3 = deriveGoalContract(storeThreadAfter, { existingContract: cStore2, activeGoal: replacedGoal });
+  assert.equal(cStore3.requiresPublicStoreReview, false, "later sync must preserve replacement-goal requiresPublicStoreReview=false");
+  assert.equal(cStore3.testflightOnly, true, "later sync must preserve replacement-goal testflightOnly=true");
+  const vStore3 = evaluateGoalCompletion(cStore3, storeThreadAfter);
+  assert.equal(vStore3.verdict, "verified_done", "TestFlight-only replacement goal must complete instead of prompting public store submit");
+
+  // 3. Confirmed submission supersedes readiness prose ("Build is ready for review. Submitted for review. Waiting for Review.") -> verified_done!
+  const submittedThread = {
+    key: "paseo:srv_local.confirmed_submission_wins",
+    title: "Submit Defense Chronicles to App Store",
+    agentStatus: "idle",
+    lastUserText: "Submit Defense Chronicles to the App Store.",
+    lastAgentFull: "Build is ready for review. Submitted for review. Waiting for Review."
+  };
+  const cSub = deriveGoalContract(submittedThread);
+  const vSub = evaluateGoalCompletion(cSub, submittedThread);
+  assert.equal(vSub.verdict, "verified_done", "confirmed submission must supersede package-readiness wording");
+});
