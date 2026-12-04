@@ -2639,6 +2639,108 @@ export class FleetStore {
     return { ...entry };
   }
 
+  // Claim the right to provision one continuation across concurrent
+  // Supervisor processes. The state file is atomically replaced, but two
+  // processes can otherwise both read the same pre-claim state and create
+  // two successors. A short per-source lock makes the read/claim/save step
+  // one durable operation; a competing caller observes the existing pending
+  // intent and must adopt the result instead of creating another session.
+  claimFailoverIntent(oldKey, { detail = null, replaceArchived = false, archivedLinkKey = null } = {}) {
+    const key = String(oldKey ?? "").trim();
+    if (!key) return { claimed: false, status: "invalid" };
+    const lockPath = path.join(this.dir, `.failover-${shortHash(key)}.lock`);
+    let fd = null;
+    try {
+      ensureDir(this.dir);
+      try {
+        fd = fs.openSync(lockPath, "wx", 0o600);
+      } catch (error) {
+        if (error?.code === "EEXIST") {
+          // A crashed process can leave only the lock behind. Reclaim locks
+          // older than one bounded operation window; a live claimant is
+          // observed as pending and remains authoritative.
+          try {
+            const age = this.now() - fs.statSync(lockPath).mtimeMs;
+            if (age > 5 * 60_000) {
+              fs.unlinkSync(lockPath);
+              fd = fs.openSync(lockPath, "wx", 0o600);
+            } else {
+              return { claimed: false, status: "pending" };
+            }
+          } catch (reclaimError) {
+            if (reclaimError?.code === "EEXIST") return { claimed: false, status: "pending" };
+            throw reclaimError;
+          }
+        }
+        if (fd === null && error?.code !== "EEXIST") throw error;
+      }
+      // Reload under the lock so this process sees a claim committed by a
+      // different Supervisor instance after this store was constructed. Keep
+      // the two live state maps in place: freshness/usage writers retain
+      // references to them while a claim is being refreshed.
+      const previous = this.state;
+      const refreshed = this._load();
+      const preserveMap = (name) => {
+        const live = previous?.[name] && isObject(previous[name]) ? previous[name] : {};
+        const next = refreshed?.[name] && isObject(refreshed[name]) ? refreshed[name] : {};
+        const merge = (target, source) => {
+          for (const [field, value] of Object.entries(source)) {
+            if (!(field in target)) {
+              target[field] = structuredClone(value);
+            } else if (isObject(target[field]) && isObject(value)) {
+              merge(target[field], value);
+            } else if (typeof target[field] === "number" && typeof value === "number") {
+              // Usage counters only move forward. Keep local unflushed calls
+              // while also retaining a larger value committed by a peer.
+              target[field] = Math.max(target[field], value);
+            }
+          }
+        };
+        merge(live, next);
+        refreshed[name] = live;
+        return live;
+      };
+      preserveMap("sourceHealth");
+      preserveMap("usage");
+      this.state = refreshed;
+      if (this.providerFailoverFor(key)) {
+        let terminalKey = key;
+        const visited = new Set([key]);
+        while (this.providerFailoverFor(terminalKey)?.newKey) {
+          const next = String(this.providerFailoverFor(terminalKey).newKey);
+          if (visited.has(next)) break;
+          visited.add(next);
+          terminalKey = next;
+        }
+        if (!replaceArchived || !archivedLinkKey || terminalKey !== String(archivedLinkKey)) {
+          return { claimed: false, status: "linked" };
+        }
+        delete this.state.providerFailovers[key];
+      }
+      const existing = this.failoverIntent(key);
+      if (existing && existing.status !== "owner-approved") return { claimed: false, status: existing.status };
+      this.state.failoverIntents ??= {};
+      this.state.failoverIntents[key] = {
+        status: "pending",
+        at: iso(this.now()),
+        ...(detail ? { detail: clampText(detail, 200) } : {})
+      };
+      const keys = Object.keys(this.state.failoverIntents);
+      if (keys.length > 300) delete this.state.failoverIntents[keys[0]];
+      this._save();
+      if (this.lastWriteError) return { claimed: false, status: "write-failed" };
+      return { claimed: true, status: "pending" };
+    } catch (error) {
+      this.lastWriteError = error?.message ?? String(error);
+      return { claimed: false, status: "write-failed" };
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* best effort */ }
+        try { fs.unlinkSync(lockPath); } catch { /* best effort */ }
+      }
+    }
+  }
+
   clearFailoverIntent(oldKey) {
     const key = String(oldKey ?? "");
     if (!this.state.failoverIntents?.[key]) return false;

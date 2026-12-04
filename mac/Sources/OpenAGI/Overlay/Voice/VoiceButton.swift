@@ -37,6 +37,16 @@ struct VoiceButton: View {
       if let message = voice.error ?? voice.notice {
         Text(message).font(.system(size: 10)).foregroundStyle(voice.error == nil ? Color.secondary : .red).lineLimit(4)
       }
+      if voice.hubVoiceDisabled {
+        Button {
+          Task { await voice.enableVoiceOnHub() }
+        } label: {
+          Label(voice.enablingHubVoice ? "Enabling Voice on Hub…" : "Enable Voice on Hub", systemImage: "waveform")
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .disabled(voice.enablingHubVoice)
+      }
       if voice.error != nil {
         Text(VoiceSession.textFallbackNote).font(.system(size: 10)).foregroundStyle(.secondary)
       }

@@ -209,6 +209,10 @@ final class SupervisorOnCall: ObservableObject {
     // Keep the current turn's target stable until the next explicit hold.
   }
 
+  func clearInterruption() {
+    interruption = nil
+  }
+
   func selectTarget(_ question: FleetQuestion) {
     guard enabled else { return }
     target = question
