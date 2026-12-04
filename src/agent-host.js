@@ -215,6 +215,7 @@ export class AgentHost {
 
     let assistantPersisted = false;
     let preConfirmed = null;
+    const preConfirmScrubSecrets = [];
     try {
     // Allow the authenticated owner to approve/deny a pending budget card or
     // run a direct budget top-up/limit command even while the daily budget is
@@ -232,15 +233,18 @@ export class AgentHost {
       const spoken = principal.via === "voice" ? matchConfirmation(text) : null;
       const spokenBatch = principal.via !== "voice" ? matchConfirmations(text) : null;
       if (spoken) {
-        preConfirmed = await this.confirmSpoken(spoken, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal });
+        preConfirmed = await this.confirmSpoken(spoken, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal, scrubSecrets: preConfirmScrubSecrets });
       } else if (spokenBatch) {
-        preConfirmed = await this.confirmSpokenBatch(spokenBatch, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal });
+        preConfirmed = await this.confirmSpokenBatch(spokenBatch, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal, scrubSecrets: preConfirmScrubSecrets });
       }
       if (preConfirmed && isBudgetCurrentlyBlocked()) {
         const statusNow = this.runtime.budget?.status?.();
-        const replyText = preConfirmed.decision === "deny"
+        const rawReplyText = preConfirmed.decision === "deny"
           ? `Cancelled pending action${preConfirmed.code ? ` (code ${preConfirmed.code})` : ""}. Daily budget remains $${Number(statusNow?.effectiveLimitUsd ?? statusNow?.dailyUsdLimit ?? 0).toFixed(2)}.`
           : `Processed confirmation${preConfirmed.code ? ` (code ${preConfirmed.code})` : ""}: ${preConfirmed.status}.`;
+        const replyText = preConfirmScrubSecrets.length > 0
+          ? scrubSecretsFromText(rawReplyText, preConfirmScrubSecrets)
+          : rawReplyText;
         const sessionAfter = this.store.appendMessage(sessionId, {
           role: "assistant",
           content: replyText,
@@ -500,7 +504,7 @@ export class AgentHost {
         configurable: true,
       });
       Object.defineProperty(turnState, "scrubSecrets", {
-        value: [],
+        value: [...preConfirmScrubSecrets],
         enumerable: false,
         writable: true,
         configurable: true,
@@ -512,13 +516,13 @@ export class AgentHost {
         const spoken = matchConfirmation(text);
         if (spoken) {
           const previousUser = sessionBefore.messages.slice(0, -1).findLast((message) => message?.role === "user");
-          confirmation = await this.confirmSpoken(spoken, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal, signal: options.signal });
+          confirmation = await this.confirmSpoken(spoken, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal, signal: options.signal, scrubSecrets: turnState.scrubSecrets });
         }
       } else {
         const spokenBatch = matchConfirmations(text);
         if (spokenBatch) {
           const previousUser = sessionBefore.messages.slice(0, -1).findLast((message) => message?.role === "user");
-          confirmation = await this.confirmSpokenBatch(spokenBatch, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal, signal: options.signal });
+          confirmation = await this.confirmSpokenBatch(spokenBatch, { sessionId, sinceIso: previousUser?.createdAt ?? null, principal, signal: options.signal, scrubSecrets: turnState.scrubSecrets });
         } else {
           const refined = matchConfirmationWithRefinement(text);
           if (refined) {
@@ -534,6 +538,36 @@ export class AgentHost {
       // the owner instruction the card was raised under, so its next step
       // (reopen, resume, send) runs without a second code.
       if (confirmation?.instruction) turnState.intent = confirmation.instruction;
+    }
+
+    // If chat confirmation just executed a secret handoff and scrubbed history,
+    // sanitize the pre-scrub messages, memory hits, and confirmation payload
+    // before passing context to the model so the confirming turn never echoes
+    // or re-persists the scrubbed credential.
+    let modelInputText = text;
+    let modelMessages = sessionBefore.messages;
+    let modelMemoryHits = memoryHitsForModel;
+    if (Array.isArray(turnState?.scrubSecrets) && turnState.scrubSecrets.length > 0) {
+      modelInputText = scrubSecretsFromText(text, turnState.scrubSecrets);
+      modelMessages = (sessionBefore.messages ?? []).map((msg) => {
+        if (!msg || typeof msg !== "object") return msg;
+        const nextContent = typeof msg.content === "string"
+          ? scrubSecretsFromText(msg.content, turnState.scrubSecrets)
+          : msg.content;
+        const nextMeta = msg.metadata ? scrubValueStrings(msg.metadata, turnState.scrubSecrets) : msg.metadata;
+        return { ...msg, content: nextContent, ...(nextMeta !== undefined ? { metadata: nextMeta } : {}) };
+      });
+      modelMemoryHits = (memoryHitsForModel ?? []).map((hit) => (
+        hit?.item && typeof hit.item.content === "string"
+          ? { ...hit, item: { ...hit.item, content: scrubSecretsFromText(hit.item.content, turnState.scrubSecrets) } }
+          : hit
+      ));
+      if (confirmation) {
+        confirmation = scrubValueStrings(confirmation, turnState.scrubSecrets);
+      }
+      if (typeof turnState.intent === "string") {
+        turnState.intent = scrubSecretsFromText(turnState.intent, turnState.scrubSecrets);
+      }
     }
 
     reportProgress("thinking", { sessionId });
@@ -554,7 +588,7 @@ export class AgentHost {
     // (chat_reasoning_effort); it applies to this session's foreground turns.
     const sessionEffort = effectiveSessionReasoningEffort(sessionBefore, this.modelProvider, { task: turnTask });
     const modelResult = await this.modelProvider.generate({
-      input: text,
+      input: modelInputText,
       attachments,
       agent,
       // Delivery channel is not provenance: scheduled work can deliver to
@@ -564,10 +598,10 @@ export class AgentHost {
       maxToolHops: computerUseToolHops,
       extendToolHops: computerUseHopsNow,
       scrutiny: output.scrutiny,
-      memoryHits: memoryHitsForModel,
-      messages: sessionBefore.messages,
+      memoryHits: modelMemoryHits,
+      messages: modelMessages,
       instructions: this.instructionsForAgent(agent) + (channel === "g2" ? "\nThe user is reading on small smart glasses. Default to a direct answer of about 60 words or fewer, with no tables. Offer more detail when useful; expand when the user asks for detail. Preserve important safety information." : ""),
-      turnContext: this.turnContextForAgent(output, memoryHitsForModel, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext && typeof options.extraTurnContext === "string" ? options.extraTurnContext : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
+      turnContext: this.turnContextForAgent(output, modelMemoryHits, intuitions, ambientContext, metadata.screenContext ?? null, briefContext, { principal, confirmation, extraTurnContext: !isolatedContext && typeof options.extraTurnContext === "string" ? options.extraTurnContext : null, ownerGuidance: ownerGuidance?.text ?? "", ownerRuleIds: new Set((ownerGuidance?.shownRules ?? []).map((rule) => rule.id)) }),
       tools,
       toolRegistry,
       onProgress: (progress) => reportProgress(progress?.stage ?? "thinking", {
@@ -860,7 +894,7 @@ export class AgentHost {
   // Runs or denies the pending card the owner's spoken confirm names and
   // returns the receipt the model reports. Null when nothing matched (the
   // model then reads "yes" in context, as before).
-  async confirmSpoken(spoken, { sessionId, sinceIso, principal, signal = null }) {
+  async confirmSpoken(spoken, { sessionId, sinceIso, principal, signal = null, scrubSecrets = null }) {
     const store = this.runtime.pendingActions;
     if (!store?.findByCode || !store?.chatCandidates) return null;
     let action = null;
@@ -928,7 +962,7 @@ export class AgentHost {
     const queueContinuation = typeof this.runtime.queueApprovalContinuation === "function" ? this.runtime.queueApprovalContinuation : null;
     let executed;
     try {
-      const options = { decidedBy, owner: principal, ...(signal ? { signal } : {}), ...(!sameChat && queueContinuation ? { continuation: queueContinuation } : {}) };
+      const options = { decidedBy, owner: principal, ...(signal ? { signal } : {}), ...(Array.isArray(scrubSecrets) ? { scrubSecrets } : {}), ...(!sameChat && queueContinuation ? { continuation: queueContinuation } : {}) };
       executed = typeof this.runtime.executeApprovedAction === "function"
         ? await this.runtime.executeApprovedAction(action.id, options)
         : await executeApprovedAction(this.runtime, action.id, options);
@@ -957,13 +991,13 @@ export class AgentHost {
     };
   }
 
-  async confirmSpokenBatch(spokenBatch, { sessionId, sinceIso, principal, signal = null }) {
+  async confirmSpokenBatch(spokenBatch, { sessionId, sinceIso, principal, signal = null, scrubSecrets = null }) {
     const store = this.runtime.pendingActions;
     if (!store?.findByCode || !store?.chatCandidates) return null;
     if (!spokenBatch.all && spokenBatch.codes.length <= 1) {
       return this.confirmSpoken(
         { decision: spokenBatch.decision, code: spokenBatch.codes[0] ?? null },
-        { sessionId, sinceIso, principal, signal }
+        { sessionId, sinceIso, principal, signal, scrubSecrets }
       );
     }
     let codes = spokenBatch.codes;
@@ -979,7 +1013,7 @@ export class AgentHost {
       codes = candidates.map((c) => c.confirmCode).filter(Boolean);
       if (codes.length === 0) return null;
       if (codes.length === 1) {
-        return this.confirmSpoken({ decision: spokenBatch.decision, code: codes[0] }, { sessionId, sinceIso, principal, signal });
+        return this.confirmSpoken({ decision: spokenBatch.decision, code: codes[0] }, { sessionId, sinceIso, principal, signal, scrubSecrets });
       }
     }
     const actions = [];
@@ -988,7 +1022,7 @@ export class AgentHost {
     for (const code of codes) {
       // Checked before each one: an interrupt lets the approval running now
       // finish and starts none of the rest.
-      const one = await this.confirmSpoken({ decision: spokenBatch.decision, code }, { sessionId, sinceIso, principal, signal });
+      const one = await this.confirmSpoken({ decision: spokenBatch.decision, code }, { sessionId, sinceIso, principal, signal, scrubSecrets });
       if (!one) continue;
       if (one.untrusted) untrusted = true;
       if (!instruction && one.instruction) instruction = one.instruction;

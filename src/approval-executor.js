@@ -28,7 +28,7 @@ function mintApprovalActor(by, via = null) {
 // while the approval is still being validated means nothing runs and the
 // card stays pending (`cancelled`). It is never passed to the tool: a
 // handler that has started finishes.
-export async function executeApprovedAction(runtime, id, { decidedBy = "user", claimedBy = decidedBy, continuation = null, signal = null, owner = null, actor = null } = {}) {
+export async function executeApprovedAction(runtime, id, { decidedBy = "user", claimedBy = decidedBy, continuation = null, signal = null, owner = null, actor = null, scrubSecrets = null } = {}) {
   let action = runtime.pendingActions?.get?.(id) ?? null;
   if (!action) return { status: 404, body: { error: "unknown pending action" } };
   if (action.status === "expired") return { status: 410, body: { error: "approval expired; request it again" } };
@@ -73,7 +73,7 @@ export async function executeApprovedAction(runtime, id, { decidedBy = "user", c
   // re-queue the same call. Persist the result on the action.
   // Never trust persisted authority/actor fields from serialized action.context;
   // only carry live authenticated owner/actor identity from the approving surface.
-  const { __owner: _dropOwner, __approvalActor: _dropActor, ...safeActionContext } = action.context ?? {};
+  const { __owner: _dropOwner, __approvalActor: _dropActor, __turn: _dropTurn, __scrubSecrets: _dropScrub, ...safeActionContext } = action.context ?? {};
   const verifiedOwner = isOwnerPrincipal(owner) ? owner : null;
   const verifiedActor = !verifiedOwner && actor && typeof actor === "object"
     ? mintApprovalActor(actor.by, actor.via ?? null)
@@ -85,7 +85,8 @@ export async function executeApprovedAction(runtime, id, { decidedBy = "user", c
     __confirmationActionId: action.id,
     ...(verifiedOwner ? { __owner: verifiedOwner } : {}),
     ...(verifiedActor ? { __approvalActor: verifiedActor } : {}),
-    ...(decidedBy !== "user" ? { __approvedBy: decidedBy } : {})
+    ...(decidedBy !== "user" ? { __approvedBy: decidedBy } : {}),
+    ...(Array.isArray(scrubSecrets) ? { __scrubSecrets: scrubSecrets } : {})
   });
   const executionError = invokeResult?.ok ? null : invokeResult?.error ?? "approved tool execution failed";
   recordApprovedActionOutcome(runtime, action, invokeResult);

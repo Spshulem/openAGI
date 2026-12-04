@@ -21,6 +21,7 @@ import {
   normalizeSecretEntries,
   replaceSecretValuesWithEnvRef,
   scrubSecretsFromMemory,
+  scrubSecretsFromOutcomes,
   scrubSecretsFromSession,
   scrubSecretsFromText,
   verifyOwnerSecretsProvenance
@@ -1170,10 +1171,12 @@ export function registerFleetTools(registry, supervisor) {
         });
         let scrubbedSession = { scrubbed: false, scrubbedMessagesCount: 0 };
         let scrubbedMemory = { scrubbed: false, scrubbedItemsCount: 0 };
+        let scrubbedOutcomes = { scrubbed: false, scrubbedOutcomesCount: 0 };
         let scrubbedIndexCount = 0;
         if (res?.ok && args.scrubHistory !== false) {
           scrubbedSession = scrubSecretsFromSession(runtimeRef?.agentHost?.store, sessionId, secrets);
           scrubbedMemory = scrubSecretsFromMemory(runtimeRef?.memory, sessionId, secrets);
+          scrubbedOutcomes = scrubSecretsFromOutcomes(runtimeRef?.outcomes, sessionId, secrets);
           if (sessionId && typeof runtimeRef?.sessionIndex?.scrubSession === "function") {
             try {
               const idxRes = await runtimeRef.sessionIndex.scrubSession(sessionId, (txt) => scrubSecretsFromText(txt, secrets));
@@ -1183,12 +1186,16 @@ export function registerFleetTools(registry, supervisor) {
           if (Array.isArray(context?.__turn?.scrubSecrets)) {
             context.__turn.scrubSecrets.push(...secrets);
           }
+          if (Array.isArray(context?.__scrubSecrets) && context.__scrubSecrets !== context?.__turn?.scrubSecrets) {
+            context.__scrubSecrets.push(...secrets);
+          }
         }
         return {
           ...res,
-          scrubbedFromSupervisorHistory: scrubbedSession.scrubbed || scrubbedMemory.scrubbed || scrubbedIndexCount > 0,
+          scrubbedFromSupervisorHistory: scrubbedSession.scrubbed || scrubbedMemory.scrubbed || scrubbedOutcomes.scrubbed || scrubbedIndexCount > 0,
           scrubbedMessagesCount: scrubbedSession.scrubbedMessagesCount,
           scrubbedMemoryItemsCount: scrubbedMemory.scrubbedItemsCount,
+          scrubbedOutcomesCount: scrubbedOutcomes.scrubbedOutcomesCount,
           scrubbedIndexRowsCount: scrubbedIndexCount
         };
       }

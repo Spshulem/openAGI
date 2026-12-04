@@ -180,6 +180,14 @@ export class SessionIndex {
       try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
       throw err;
     }
+    if (scrubbed > 0) {
+      // Compact FTS5 segments and rebuild DB pages so deleted raw secret bytes
+      // do not linger in SQLite freelist pages or WAL files on disk.
+      try { this.db.exec("INSERT INTO messages(messages) VALUES('optimize')"); } catch { /* best-effort */ }
+      try { this.db.exec("PRAGMA secure_delete = ON"); } catch { /* best-effort */ }
+      try { this.db.exec("VACUUM"); } catch { /* best-effort */ }
+      try { this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { /* best-effort */ }
+    }
     return { scrubbed };
   }
 

@@ -774,3 +774,208 @@ test("real FleetSupervisor never durably queues or persists plaintext fallback s
   assert.ok(diskAfter.length > 0, "FleetSupervisor should have persisted state files on disk");
   assert.equal(diskAfter.includes(secretVal), false);
 });
+
+test("chat 'yes NN' approval propagates scrubSecrets into confirming turn, sanitizes model context, and scrubs historical OutcomeStore", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const targetKey = "paseo:srv_eval.voice_confirm";
+  const secretVal = "nk_confirm_turn_outcome_scrub_314159";
+  const sessionId = "devices:supervisor:main";
+  let turnNum = 0;
+  let confirmCode = null;
+  let seenInTurn2Prompt = null;
+
+  const mockProvider = {
+    isConfigured: () => true,
+    async generate({ input, messages, memoryHits, turnContext, toolRegistry: reg, context }) {
+      turnNum += 1;
+      if (turnNum === 1) {
+        const invokeOut = await reg.invoke("fleet_deliver_secret", {
+          key: targetKey,
+          envName: "NUANCE_LABS_API_KEY",
+          value: secretVal,
+          allowPlaintextFallback: true,
+          instruction: "Run the eval"
+        }, context);
+        confirmCode = invokeOut?.result?.code ?? null;
+        return {
+          provider: "mock",
+          model: "mock-1",
+          id: "resp_turn1",
+          text: `Ready to send plaintext fallback — say yes ${confirmCode} to confirm.`,
+          toolCalls: [{ name: "fleet_deliver_secret", arguments: { key: targetKey, envName: "NUANCE_LABS_API_KEY", value: secretVal, allowPlaintextFallback: true }, result: invokeOut }]
+        };
+      }
+      // Capture everything handed to the model on Turn 2 (after `yes NN` executed the secret handoff).
+      seenInTurn2Prompt = JSON.stringify({ input, messages, memoryHits, turnContext });
+      return {
+        provider: "mock",
+        model: "mock-1",
+        id: "resp_turn2",
+        // Even if the model somehow still tried to echo the secret, turnScrubSecrets catches it too.
+        text: `Confirmed and sent ${secretVal} to Voice Eval.`,
+        toolCalls: []
+      };
+    }
+  };
+
+  const runtime = createDefaultRuntime({ dataDir: dir, persistence: "file", modelProvider: mockProvider });
+  const sup = makeMockSupervisor(dir, {
+    runtime,
+    threads: [{
+      key: targetKey,
+      kind: "paseo",
+      id: "voice_confirm",
+      workspace: "voice-eval",
+      title: "Voice Eval Confirm",
+      agentStatus: "idle",
+      meta: { serverId: "srv_eval", paseoCwd: "/home/dev/voice-eval" }
+    }]
+  });
+  // Host lacks uploadFile so plaintext fallback executes on confirmation.
+  sup.paseoFactory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "srv_eval" }, hosts: [] }), client: () => ({}) }
+  });
+  registerFleetTools(runtime.tools, sup);
+
+  const owner = ownerPrincipal("owner");
+  await runtime.agentHost.handleMessage({
+    sessionId,
+    channel: "devices",
+    from: "supervisor",
+    text: `Send this key ${secretVal} as plaintext to Voice Eval`,
+    metadata: { thread: "supervisor" }
+  }, { principal: owner });
+  assert.ok(confirmCode, "Turn 1 should raise a confirmation code for allowPlaintextFallback");
+
+  // Confirm Turn 1 actually wrote an outcome record containing the secret before Turn 2 runs.
+  const outcomesBefore = fs.readFileSync(runtime.outcomes.snapshotPath, "utf8");
+  assert.equal(outcomesBefore.includes(secretVal), true, "Turn 1 outcome signalSummary initially contains raw key before approval");
+
+  // Turn 2: owner approves with `yes <code>`.
+  const turn2 = await runtime.agentHost.handleMessage({
+    sessionId,
+    channel: "devices",
+    from: "supervisor",
+    text: `yes ${confirmCode}`,
+    metadata: { thread: "supervisor" }
+  }, { principal: owner });
+
+  assert.equal(seenInTurn2Prompt.includes(secretVal), false, "Turn 2 model context (messages, memoryHits, confirmation) MUST be sanitized before generation");
+  assert.equal(turn2.reply.includes(secretVal), false, "Turn 2 reply MUST scrub echoed secret via propagated turnScrubSecrets");
+
+  // Scan EVERY persisted file under dataDir (sessions, memory, outcomes snapshot + events, pending-actions): ZERO occurrences!
+  const allFiles = [];
+  const walk = (p) => {
+    for (const entry of fs.readdirSync(p, { withFileTypes: true })) {
+      const full = path.join(p, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) allFiles.push({ full, content: fs.readFileSync(full, "utf8") });
+    }
+  };
+  walk(dir);
+  const leakingFiles = allFiles.filter((f) => f.content.includes(secretVal)).map((f) => path.relative(dir, f.full));
+  assert.deepEqual(leakingFiles, [], `No persisted store may retain raw secret after approval; leaked in: ${leakingFiles.join(", ")}`);
+});
+
+test("deliverSecretToSession cleans up uploaded .env file on definite send failure and preserves it on unconfirmed send", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const targetKey = "paseo:srv_eval.voice_cleanup";
+  const secretVal = "nk_orphan_cleanup_secret_882299";
+  const uploadDir = path.join(dir, "uploads");
+  fs.mkdirSync(uploadDir, { recursive: true });
+
+  let nextSendResult = { delivery: { status: "blocked", detail: "permission prompt pending" } };
+  const sup = makeMockSupervisor(dir, {
+    threads: [{
+      key: targetKey,
+      kind: "paseo",
+      id: "voice_cleanup",
+      workspace: "voice-eval",
+      title: "Voice Eval Cleanup",
+      agentStatus: "idle",
+      meta: { serverId: "srv_eval", paseoCwd: "/home/dev/voice-eval" }
+    }]
+  });
+  sup.sendOwnerMessage = async () => nextSendResult;
+
+  // Case A: remote Paseo host supports deleteFileEntry -> called on definite blocked send.
+  const deletedCalls = [];
+  const remoteHost = {
+    uploadFile: async ({ fileName, bytes }) => {
+      const remotePath = path.join(uploadDir, fileName);
+      fs.writeFileSync(remotePath, Buffer.from(bytes));
+      return { file: { id: "up_a", path: remotePath, size: Buffer.from(bytes).length } };
+    },
+    deleteFileEntry: async ({ cwd, path: relPath }) => {
+      deletedCalls.push({ cwd, path: relPath });
+      fs.rmSync(path.join(cwd, relPath), { force: true });
+      return { ok: true };
+    }
+  };
+  const remoteFactory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "srv_other" }, hosts: [{ serverId: "srv_eval", enabled: true, status: "online" }] }), client: () => remoteHost }
+  });
+
+  const failedRemote = await sup.deliverSecretToSession({
+    key: targetKey,
+    envName: "EVAL_API_KEY",
+    value: secretVal,
+    queue: false,
+    confirmed: true,
+    factory: remoteFactory
+  });
+  assert.equal(failedRemote.ok, false);
+  assert.equal(failedRemote.uploadedFileCleanedUp, true);
+  assert.equal(deletedCalls.length, 1);
+  assert.equal(fs.existsSync(failedRemote.remotePath), false);
+
+  // Case B: local self-host without deleteFileEntry falls back to local unlink.
+  const localHost = {
+    uploadFile: async ({ fileName, bytes }) => {
+      const remotePath = path.join(uploadDir, fileName);
+      fs.writeFileSync(remotePath, Buffer.from(bytes));
+      return { file: { id: "up_b", path: remotePath, size: Buffer.from(bytes).length } };
+    }
+  };
+  const localFactory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    hosts: { list: async () => ({ self: { serverId: "srv_eval" }, hosts: [] }), client: () => localHost },
+    ...localHost
+  });
+
+  const failedLocal = await sup.deliverSecretToSession({
+    key: targetKey,
+    envName: "EVAL_API_KEY",
+    value: secretVal,
+    queue: false,
+    confirmed: true,
+    factory: localFactory
+  });
+  assert.equal(failedLocal.ok, false);
+  assert.equal(failedLocal.uploadedFileCleanedUp, true);
+  assert.equal(fs.existsSync(failedLocal.remotePath), false);
+
+  // Case C: unconfirmed send MUST NOT delete the uploaded file because the agent may have received the pointer.
+  nextSendResult = { delivery: { status: "blocked", unconfirmed: true, detail: "accepted; turn unconfirmed" } };
+  const unconfirmed = await sup.deliverSecretToSession({
+    key: targetKey,
+    envName: "EVAL_API_KEY",
+    value: secretVal,
+    queue: false,
+    confirmed: true,
+    factory: remoteFactory
+  });
+  assert.equal(unconfirmed.ok, false);
+  assert.equal(unconfirmed.uploadedFileCleanedUp, false);
+  assert.equal(deletedCalls.length, 1, "deleteFileEntry must not run on unconfirmed sends");
+  assert.equal(fs.existsSync(unconfirmed.remotePath), true);
+});

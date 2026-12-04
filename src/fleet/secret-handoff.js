@@ -18,6 +18,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import { clampText, isSelfThread, parsePaseoThreadKey, redactSecrets, SUPERVISOR_PREFIX } from "./contracts.js";
 import { hostApi, withPaseo } from "./sources/paseo.js";
 import { writeTextAtomic } from "../file-utils.js";
@@ -254,6 +255,52 @@ export function scrubSecretsFromMemory(memory, sessionId, secrets = []) {
   return { scrubbed: scrubbedItemsCount > 0, scrubbedItemsCount };
 }
 
+export function scrubSecretsFromOutcomes(outcomes, sessionId, secrets = []) {
+  if (!outcomes || !sessionId) return { scrubbed: false, scrubbedOutcomesCount: 0 };
+  const entries = (Array.isArray(secrets) ? secrets : []).filter((s) => s && typeof s.value === "string" && s.value.length > 0);
+  if (entries.length === 0) return { scrubbed: false, scrubbedOutcomesCount: 0 };
+  let scrubbedOutcomesCount = 0;
+  if (outcomes.outcomes instanceof Map) {
+    for (const [id, outcome] of outcomes.outcomes.entries()) {
+      if (!outcome || typeof outcome !== "object") continue;
+      if (outcome.sessionId && outcome.sessionId !== sessionId) continue;
+      const scrubbed = scrubObjectStrings(outcome, entries);
+      if (JSON.stringify(scrubbed) !== JSON.stringify(outcome)) {
+        outcomes.outcomes.set(id, scrubbed);
+        scrubbedOutcomesCount += 1;
+      }
+    }
+    if (scrubbedOutcomesCount > 0 && typeof outcomes.persist === "function") {
+      try { outcomes.persist(); } catch { /* best-effort snapshot scrub */ }
+    }
+  }
+  if (typeof outcomes.eventsPath === "string" && outcomes.eventsPath && fs.existsSync(outcomes.eventsPath)) {
+    try {
+      const lines = fs.readFileSync(outcomes.eventsPath, "utf8").split("\n");
+      let changed = false;
+      const nextLines = lines.map((line) => {
+        if (!line.trim()) return line;
+        try {
+          const parsed = JSON.parse(line);
+          const recSessionId = parsed?.outcome?.sessionId ?? parsed?.sessionId ?? null;
+          if (recSessionId && recSessionId !== sessionId) return line;
+          const scrubbed = scrubObjectStrings(parsed, entries);
+          const serialized = JSON.stringify(scrubbed);
+          if (serialized !== line) changed = true;
+          return serialized;
+        } catch {
+          return line;
+        }
+      });
+      if (changed) {
+        writeTextAtomic(outcomes.eventsPath, nextLines.join("\n"));
+        if (scrubbedOutcomesCount === 0) scrubbedOutcomesCount = 1;
+      }
+    } catch { /* best-effort events log scrub */ }
+  }
+  return { scrubbed: scrubbedOutcomesCount > 0, scrubbedOutcomesCount };
+}
+
 export class EphemeralSecretVault {
   constructor({ now = () => Date.now(), ttlMs = EPHEMERAL_VAULT_TTL_MS, maxEntries = EPHEMERAL_VAULT_MAX } = {}) {
     this.now = now;
@@ -373,6 +420,44 @@ function buildPlaintextFallbackMessage({ secrets, instruction = null }) {
   return lines.join("\n");
 }
 
+async function cleanupUploadedSecretFile({ config, serverId, remotePath, expectedToken, isSelfHost = false, factory = null }) {
+  if (!remotePath || typeof remotePath !== "string") return { cleanedUp: false, method: null };
+  const base = path.basename(remotePath);
+  const dir = path.dirname(remotePath);
+  // Safety rail: only ever delete the exact ephemeral secret file we just uploaded.
+  if (!expectedToken || !base.includes(expectedToken) || !base.endsWith(".env")) {
+    return { cleanedUp: false, method: null };
+  }
+  try {
+    const cleanupCfg = {
+      ...config,
+      paseo: { ...config?.paseo, timeoutMs: Math.min(config?.paseo?.timeoutMs ?? 15_000, 15_000) }
+    };
+    const remoteResult = await withPaseo(cleanupCfg, async (client) => {
+      const api = await hostApi(client, serverId);
+      if (typeof api?.deleteFileEntry === "function") {
+        const res = await api.deleteFileEntry({ cwd: dir, path: base });
+        if (!res?.error) return { cleanedUp: true, method: "paseo_delete_file_entry" };
+      }
+      if (typeof api?.deleteFile === "function") {
+        const res = await api.deleteFile({ path: remotePath });
+        if (!res?.error) return { cleanedUp: true, method: "paseo_delete_file" };
+      }
+      return { cleanedUp: false, method: null };
+    }, factory);
+    if (remoteResult?.cleanedUp) return remoteResult;
+  } catch { /* fall through to local self-host unlink if applicable */ }
+  if (isSelfHost && path.isAbsolute(remotePath)) {
+    try {
+      if (fs.existsSync(remotePath)) {
+        fs.unlinkSync(remotePath);
+        return { cleanedUp: true, method: "local_unlink" };
+      }
+    } catch { /* best-effort local cleanup */ }
+  }
+  return { cleanedUp: false, method: null };
+}
+
 export async function deliverSecretToSession(
   supervisor,
   {
@@ -458,7 +543,8 @@ export async function deliverSecretToSession(
   // the target coding session's chat transcript or model prompt.
   const envContent = formatSecretEnvFile(normalizedSecrets);
   const envBytes = Buffer.from(envContent, "utf8");
-  const fileName = `openagi-secret-${crypto.randomBytes(6).toString("hex")}.env`;
+  const fileToken = `openagi-secret-${crypto.randomBytes(6).toString("hex")}`;
+  const fileName = `${fileToken}.env`;
 
   let uploadOutcome;
   try {
@@ -468,6 +554,7 @@ export async function deliverSecretToSession(
     };
     uploadOutcome = await withPaseo(uploadCfg, async (client) => {
       const directory = await client.hosts.list();
+      const isSelfHost = directory?.self?.serverId === parsed.serverId;
       const api = await hostApi(client, parsed.serverId, directory);
       // Verify live session is not archived BEFORE uploading secret bytes to the host.
       if (typeof api?.agents?.ref === "function") {
@@ -491,12 +578,23 @@ export async function deliverSecretToSession(
         return { error: clampText(redactSecrets(String(res?.error ?? "no file path returned")), 160) };
       }
       if (Number(file.size) !== envBytes.length) {
-        return { error: `uploaded size mismatch (${file.size} != ${envBytes.length})` };
+        return { error: `uploaded size mismatch (${file.size} != ${envBytes.length})`, orphanPath: file.path, isSelfHost };
       }
-      return { path: file.path, size: envBytes.length, uploadId: file.id ?? null };
+      return { path: file.path, size: envBytes.length, uploadId: file.id ?? null, isSelfHost };
     }, factory);
   } catch (err) {
     uploadOutcome = { error: clampText(redactSecrets(String(err?.message ?? "host unreachable")), 160) };
+  }
+
+  if (uploadOutcome?.orphanPath) {
+    await cleanupUploadedSecretFile({
+      config: supervisor.config,
+      serverId: parsed.serverId,
+      remotePath: uploadOutcome.orphanPath,
+      expectedToken: fileToken,
+      isSelfHost: uploadOutcome.isSelfHost === true,
+      factory
+    });
   }
 
   if (uploadOutcome?.archived) {
@@ -561,19 +659,35 @@ export async function deliverSecretToSession(
   );
 
   if (!ok) {
+    let cleanup = { cleanedUp: false, method: null };
+    // On definite delivery failure (never when unconfirmed, since the agent may
+    // have received the pointer), remove the orphaned secret file from the host.
+    if (remotePath && sent?.delivery?.unconfirmed !== true) {
+      cleanup = await cleanupUploadedSecretFile({
+        config: supervisor.config,
+        serverId: parsed.serverId,
+        remotePath,
+        expectedToken: fileToken,
+        isSelfHost: uploadOutcome?.isSelfHost === true,
+        factory
+      });
+    }
     const rawDetail = sent?.delivery?.detail || "Could not deliver secret handoff notice to target session.";
+    const baseDetail = replacedBy
+      ? `Target session was replaced by ${clampText(replacedBy, 100)} after provider failover; delivery was blocked.`
+      : clampText(scrubSecretsFromText(redactSecrets(rawDetail), normalizedSecrets), 200);
     return {
       ok: false,
       status: replacedBy ? "blocked_replaced" : (deliveryStatus || "blocked"),
       mode,
       key: cleanKey,
       envNames,
-      ...(remotePath ? { remotePath } : {}),
+      ...(remotePath ? { remotePath, uploadedFileCleanedUp: cleanup.cleanedUp } : {}),
       ...(replacedBy ? { replacedBy } : {}),
       delivery: sent?.delivery ?? null,
-      detail: replacedBy
-        ? `Target session was replaced by ${clampText(replacedBy, 100)} after provider failover; delivery was blocked.`
-        : clampText(scrubSecretsFromText(redactSecrets(rawDetail), normalizedSecrets), 200)
+      detail: remotePath && cleanup.cleanedUp
+        ? `${baseDetail} Ephemeral secret file was removed from the host.`
+        : baseDetail
     };
   }
 
