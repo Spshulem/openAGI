@@ -512,6 +512,9 @@ test("PR #455 Round 2 regressions: initial user request >48 messages, Paseo owne
   const migratedRec = await index1.getSession("paseo:srv1.agent_inv");
   assert.ok(migratedRec);
   assert.match(migratedRec.jobToBeDone, /invoice_reconciliation_ledger/i);
+  assert.equal(migratedRec.openChat?.app, "paseo", "migrated Paseo record must recompute openChat instead of inheriting codex routing");
+  assert.equal(migratedRec.openChat?.agentId, "agent_inv");
+  assert.equal(migratedRec.openChat?.serverId, "srv1");
   index1.close();
 
   // 4. Reopening with a different embedding model/dimension invalidates old vectors and re-embeds cleanly.

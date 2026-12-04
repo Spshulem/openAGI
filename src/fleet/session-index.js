@@ -1172,9 +1172,9 @@ export class FleetSessionIndex {
         lastOwnerText: firstMsg,
         lastAgentText: lastAgentMsg,
         lastAgentFull: excerpt,
-        openChat: prevRow?.openChat ?? oldRow?.openChat ?? null,
+        openChat: prevRow?.openChat ?? null,
         meta: {
-          ...(oldRow?.meta ?? {}),
+          ...(linked ? {} : (oldRow?.meta ?? {})),
           ...(prevRow?.meta ?? {}),
           provider: linked?.provider || prevRow?.provider || oldRow?.provider || file.provider,
           serverId: linked?.serverId ?? prevRow?.meta?.serverId ?? oldRow?.meta?.serverId ?? null,
