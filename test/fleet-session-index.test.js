@@ -6,6 +6,7 @@ import path from "node:path";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { FleetSessionIndex, auditSessionRecord, extractTranscriptMessages } from "../src/fleet/session-index.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
+import { createFleetCapability } from "../src/fleet/remote.js";
 
 test("auditSessionRecord builds structured job/goal/taskTypes/outcome/deliverables and redacts secrets", () => {
   const rec = auditSessionRecord({
@@ -274,4 +275,161 @@ test("FleetSupervisor.searchThreads uses fast Tier 1 index first, falls back to 
   const reindexResp = await handleRoute("POST", "/fleet/api/search/reindex", new URL("http://localhost/fleet/api/search/reindex"), async () => ({}));
   assert.equal(reindexResp.status, 200);
   assert.equal(reindexResp.body.ok, true);
+});
+
+test("PR #455 regressions: preserves disk transcript across live updates, backfills budget-capped embeddings, reads lastUserText & activeWork owner.threadKey", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-session-reg-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-session-reg-home-"));
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  // 1. auditSessionRecord reads lastUserText (Codex/Claude field) and matches activeWork via owner.threadKey.
+  const audited = auditSessionRecord({
+    key: "codex:t_user",
+    kind: "codex",
+    title: "Queue worker retry",
+    state: "running",
+    live: true,
+    lastUserText: "Investigate redis_sentinel_failover storm in staging",
+    lastAgentText: "Patched backoff timer"
+  }, {
+    activeWork: [{
+      id: "aw_1",
+      title: "Ship Redis sentinel failover fix",
+      status: "in_progress",
+      owner: { threadKey: "codex:t_user" }
+    }]
+  });
+  assert.match(audited.jobToBeDone, /redis_sentinel_failover/i);
+  assert.match(audited.goal, /Ship Redis sentinel failover fix/);
+  assert.match(audited.transcriptExcerpt, /redis_sentinel_failover/i);
+
+  // 2. Live indexThreads preserves deep disk-derived transcript excerpt instead of overwriting it.
+  const codexDir = path.join(home, ".codex", "sessions", "2026", "12", "04");
+  fs.mkdirSync(codexDir, { recursive: true });
+  const idA = "22222222-3333-4444-5555-666666666666";
+  const idB = "33333333-4444-5555-6666-777777777777";
+  const idC = "44444444-5555-6666-7777-888888888888";
+  const fileA = path.join(codexDir, `rollout-2026-12-04-${idA}.jsonl`);
+  const fileB = path.join(codexDir, `rollout-2026-12-04-${idB}.jsonl`);
+  const fileC = path.join(codexDir, `rollout-2026-12-04-${idC}.jsonl`);
+  fs.writeFileSync(fileA, [
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Fix cobalt_archive_compaction leak" }] } }),
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Resolved cobalt_archive_compaction leak." }] } })
+  ].join("\n") + "\n");
+  fs.writeFileSync(fileB, [
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Audit amber_webhook_retry latency" }] } }),
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Tuned retry jitter." }] } })
+  ].join("\n") + "\n");
+  fs.writeFileSync(fileC, [
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Verify quartz_billing_export CSV" }] } }),
+    JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Verified CSV totals." }] } })
+  ].join("\n") + "\n");
+
+  // Make fileC newest across an earlier directory with many older files to verify no premature traversal cutoff.
+  const oldDir = path.join(home, ".codex", "sessions", "2026", "01", "01");
+  fs.mkdirSync(oldDir, { recursive: true });
+  const oldTime = new Date("2026-01-01T00:00:00Z");
+  for (let i = 0; i < 8; i += 1) {
+    const p = path.join(oldDir, `rollout-2026-01-01-00000000-0000-0000-0000-00000000000${i}.jsonl`);
+    fs.writeFileSync(p, JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: `Old session ${i}` } }) + "\n");
+    fs.utimesSync(p, oldTime, oldTime);
+  }
+  const nowTime = new Date("2026-12-04T18:00:00Z");
+  for (const f of [fileA, fileB, fileC]) fs.utimesSync(f, nowTime, nowTime);
+
+  const index = new FleetSessionIndex({ dir, forceHash: true });
+  t.after(() => index.close());
+
+  // maxFiles: 3 must still pick the 3 newest files even though 8 older files were visited first!
+  // embedBudget: 1 leaves 2 sessions unembedded on pass 1.
+  const scan1 = await index.refreshLocalTranscripts({ homeDir: home, maxFiles: 3, force: true, embedBudget: 1 });
+  assert.equal(scan1.scanned, 3);
+  assert.equal(scan1.updated, 3);
+  assert.equal(scan1.embedded, 1);
+
+  // Pass 2 has 0 modified transcript files, yet backfills the remaining 2 persisted sessions' embeddings!
+  const scan2 = await index.refreshLocalTranscripts({ homeDir: home, maxFiles: 3, force: true, embedBudget: 2 });
+  assert.equal(scan2.updated, 0);
+  assert.equal(scan2.skippedCached, 3);
+  assert.equal(scan2.embedded, 2);
+
+  // Live indexThreads update with only a short status message must preserve the deep disk transcript excerpt!
+  await index.indexThreads([{
+    key: `codex:${idA}`,
+    kind: "codex",
+    id: idA,
+    title: "Compaction status",
+    state: "idle",
+    lastAgentText: "Waiting for CI"
+  }], { embedBudget: 5 });
+  const hitAfterLiveUpdate = await index.searchHybrid("cobalt_archive_compaction", { limit: 5 });
+  assert.equal(hitAfterLiveUpdate.results[0]?.key, `codex:${idA}`);
+});
+
+test("PR #455 regressions: includeArchived=false filters lexical archived matches and createFleetCapability forwards search/index params", async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-cap-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-sup-cap-home-"));
+  t.after(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const supervisor = new FleetSupervisor({ dataDir });
+  t.after(() => supervisor.stop());
+
+  supervisor.recordDiscoveredThread({
+    key: "paseo:srv.arch1",
+    kind: "paseo",
+    id: "arch1",
+    title: "Archived titanium_flux_migration work",
+    state: "archived",
+    archived: true,
+    live: false,
+    lastActivityAt: "2026-11-01T10:00:00.000Z",
+    lastUserText: "Run titanium_flux_migration on old cluster"
+  });
+  supervisor.recordDiscoveredThread({
+    key: "paseo:srv.live1",
+    kind: "paseo",
+    id: "live1",
+    title: "Active titanium_flux_migration follow-up",
+    state: "running",
+    archived: false,
+    live: true,
+    lastActivityAt: "2026-12-04T17:00:00.000Z",
+    lastUserText: "Finish titanium_flux_migration rollout"
+  });
+
+  // Search with includeArchived: false must exclude archived threads from both hybrid AND lexical results.
+  const activeOnly = await supervisor.searchThreads({
+    query: "titanium_flux_migration",
+    includeArchived: false,
+    homeDir: home,
+    includeDisk: false,
+    includeRemotePaseoHosts: false
+  });
+  assert.equal(activeOnly.results.some((r) => r.key === "paseo:srv.arch1"), false);
+  assert.equal(activeOnly.results.some((r) => r.key === "paseo:srv.live1"), true);
+
+  // createFleetCapability forwards deep & includeArchived and permits /fleet/api/search/index + /reindex.
+  const capability = createFleetCapability(supervisor);
+  const capSearch = await capability.invoke("request", {
+    method: "GET",
+    path: "/fleet/api/search",
+    body: { query: "titanium_flux_migration", includeArchived: false, deep: true, limit: 10 }
+  });
+  assert.equal(capSearch.response.status, 200);
+  assert.equal(capSearch.response.body.searchTier, "deep");
+  assert.equal(capSearch.response.body.results.some((r) => r.key === "paseo:srv.arch1"), false);
+
+  const capIndex = await capability.invoke("request", { method: "GET", path: "/fleet/api/search/index" });
+  assert.equal(capIndex.response.status, 200);
+  assert.ok(capIndex.response.body.total >= 2);
+
+  const capReindex = await capability.invoke("request", { method: "POST", path: "/fleet/api/search/reindex" });
+  assert.equal(capReindex.response.status, 200);
+  assert.equal(capReindex.response.body.ok, true);
 });

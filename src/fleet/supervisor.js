@@ -5310,17 +5310,36 @@ export class FleetSupervisor {
     return map;
   }
 
-  _mergeHybridAndLexicalResults({ indexRes, lexicalRes, limit, includeArchived = true, includeScores = false, searchTier = "index", deepFallbackUsed = false, indexStats = null }) {
+  _activeWorkItems() {
+    try {
+      const res = this.activeWork?.getActiveWork?.({ includeDone: true, includeSnoozed: true, limit: 200 });
+      return Array.isArray(res?.items) ? res.items : [];
+    } catch {
+      return [];
+    }
+  }
+
+  _mergeHybridAndLexicalResults({ indexRes, lexicalRes, threads = null, limit, includeArchived = true, includeScores = false, searchTier = "index", deepFallbackUsed = false, indexStats = null }) {
     const byKey = new Map();
+    const isArchivedRow = (row) => {
+      if (!row) return false;
+      const underlying = threads?.get?.(row.key);
+      return Boolean(
+        row.archived === true
+        || row.state === "archived"
+        || underlying?.archived === true
+        || underlying?.state === "archived"
+      );
+    };
     const lexicalScored = lexicalRes?.scoredResults ?? (lexicalRes?.results ?? []).map((r, i) => ({ ...r, score: Math.max(0.5, 5 - i * 0.2) }));
     for (const row of indexRes?.results ?? []) {
       if (!row?.key) continue;
-      if (!includeArchived && (row.archived || row.state === "archived")) continue;
+      if (!includeArchived && isArchivedRow(row)) continue;
       byKey.set(row.key, { ...row, _rankScore: Number(row.score ?? 0) });
     }
     for (const row of lexicalScored) {
       if (!row?.key) continue;
-      if (!includeArchived && (row.archived || row.state === "archived")) continue;
+      if (!includeArchived && isArchivedRow(row)) continue;
       const existing = byKey.get(row.key);
       const lexScore = Number(row.score ?? 0);
       if (existing) {
@@ -5389,7 +5408,7 @@ export class FleetSupervisor {
         }
         await this.sessionIndex.indexThreads(threads, {
           cards: state?.cards ?? [],
-          activeWork: state?.activeWork ?? [],
+          activeWork: this._activeWorkItems(),
           embedBudget: 30
         });
       } catch { /* background indexing never breaks supervisor */ }
@@ -5406,7 +5425,7 @@ export class FleetSupervisor {
     }
     await this.sessionIndex.indexThreads(threads, {
       cards: state?.cards ?? [],
-      activeWork: state?.activeWork ?? [],
+      activeWork: this._activeWorkItems(),
       embedBudget: 15
     });
     return this.sessionIndex.stats();
@@ -5422,7 +5441,7 @@ export class FleetSupervisor {
     }
     const threadResult = await this.sessionIndex.indexThreads(threads, {
       cards: state?.cards ?? [],
-      activeWork: state?.activeWork ?? [],
+      activeWork: this._activeWorkItems(),
       embedBudget: 120
     });
     let transcriptResult = null;
@@ -5452,9 +5471,10 @@ export class FleetSupervisor {
     }
 
     // Incrementally sync live in-memory threads into the persistent audit index (skips unchanged rows in O(1)).
+    const activeWork = this._activeWorkItems();
     await this.sessionIndex.indexThreads(threads, {
       cards: state?.cards ?? [],
-      activeWork: state?.activeWork ?? [],
+      activeWork,
       embedBudget: 12
     });
 
@@ -5469,6 +5489,7 @@ export class FleetSupervisor {
       return this._mergeHybridAndLexicalResults({
         indexRes: tier1Index,
         lexicalRes: tier1Lexical,
+        threads,
         limit,
         includeArchived,
         includeScores: options?.includeScores === true,
@@ -5499,7 +5520,7 @@ export class FleetSupervisor {
       if (archives.size > 0) {
         await this.sessionIndex.indexThreads(archives, {
           cards: state?.cards ?? [],
-          activeWork: state?.activeWork ?? [],
+          activeWork,
           embedBudget: 20
         });
       }
@@ -5511,6 +5532,7 @@ export class FleetSupervisor {
     return this._mergeHybridAndLexicalResults({
       indexRes: tier2Index,
       lexicalRes: tier2Lexical,
+      threads,
       limit,
       includeArchived,
       includeScores: options?.includeScores === true,

@@ -160,6 +160,7 @@ function firstOwnerPrompt(thread) {
   const convo = Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
   const firstUser = convo.find((m) => m && ["user", "owner"].includes(String(m.role ?? "").toLowerCase()) && typeof m.text === "string" && m.text.trim());
   if (firstUser) return cleanLine(firstUser.text, 240);
+  if (thread?.lastUserText) return cleanLine(thread.lastUserText, 240);
   if (thread?.lastOwnerText) return cleanLine(thread.lastOwnerText, 240);
   return "";
 }
@@ -186,7 +187,7 @@ export function auditSessionRecord(thread, { cards = [], activeWork = [], transc
     (c) => c && c.kind !== "preference" && (c.threadKey === key || c.threadKeys?.includes?.(key))
   );
   const matchingWork = (activeWork ?? []).filter(
-    (w) => w && (w.threadKey === key || w.threadKeys?.includes?.(key))
+    (w) => w && (w.owner?.threadKey === key || w.threadKey === key || w.threadKeys?.includes?.(key))
   );
   const status = normalizeLifecycleStatus(thread);
   const prTitle = cleanLine(thread?.pr?.title || matchingCards.find((c) => c.prContext?.title)?.prContext?.title || "", 180);
@@ -266,7 +267,7 @@ export function auditSessionRecord(thread, { cards = [], activeWork = [], transc
       .join("\n")
     : "";
   const combinedExcerpt = redactSecrets(
-    [transcriptExcerpt, convoText, thread?.lastAgentFull || thread?.lastAgentText || "", thread?.lastOwnerText || ""]
+    [transcriptExcerpt, convoText, thread?.lastAgentFull || thread?.lastAgentText || "", thread?.lastUserText || thread?.lastOwnerText || ""]
       .filter(Boolean)
       .join("\n")
   ).slice(-MAX_TRANSCRIPT_EXCERPT_CHARS);
@@ -414,7 +415,7 @@ function collectLocalTranscriptFiles(homeDir, maxFiles = MAX_LOCAL_FILES_DEFAULT
   ];
   const files = [];
   const walk = (dirPath, provider, archived, depth = 0) => {
-    if (depth > 6 || files.length >= maxFiles * 2) return;
+    if (depth > 6) return;
     let entries;
     try { entries = fs.readdirSync(dirPath, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
@@ -653,16 +654,32 @@ export class FleetSessionIndex {
     return this._rowFromDb(this.db.prepare(`SELECT * FROM sessions WHERE key = ?`).get(key));
   }
 
+  _mergeTranscriptExcerpt(prevExcerpt, nextExcerpt, { fromDisk = false } = {}) {
+    const prev = String(prevExcerpt ?? "");
+    const next = String(nextExcerpt ?? "");
+    if (fromDisk) return next || prev;
+    if (!prev) return next;
+    if (!next) return prev;
+    if (prev.includes(next)) return prev;
+    if (next.includes(prev)) return next;
+    // Preserve deep disk-derived transcript content while appending fresh live updates.
+    return `${prev}\n${next}`.slice(-MAX_TRANSCRIPT_EXCERPT_CHARS);
+  }
+
   _upsertRowSync(record, { transcriptPath = null, transcriptMtimeMs = null, transcriptSize = null } = {}) {
     const ts = nowIso();
+    const fromDisk = Boolean(transcriptPath);
     if (this.fallback || !this.db) {
       const prev = this.memoryRows.get(record.key);
+      const mergedExcerpt = this._mergeTranscriptExcerpt(prev?.transcriptExcerpt, record.transcriptExcerpt, { fromDisk });
       if (prev && prev.fingerprint === record.fingerprint
+          && mergedExcerpt === (prev.transcriptExcerpt ?? "")
           && (!transcriptPath || (prev.transcriptPath === transcriptPath && prev.transcriptMtimeMs === transcriptMtimeMs && prev.transcriptSize === transcriptSize))) {
         return false;
       }
       this.memoryRows.set(record.key, {
         ...record,
+        transcriptExcerpt: mergedExcerpt,
         transcriptPath: transcriptPath ?? prev?.transcriptPath ?? null,
         transcriptMtimeMs: transcriptMtimeMs ?? prev?.transcriptMtimeMs ?? null,
         transcriptSize: transcriptSize ?? prev?.transcriptSize ?? null,
@@ -671,8 +688,7 @@ export class FleetSessionIndex {
       return true;
     }
     const prev = this.db.prepare(`SELECT fingerprint, transcript_path, transcript_mtime_ms, transcript_size, transcript_excerpt FROM sessions WHERE key = ?`).get(record.key);
-    const keepPrevTranscript = !record.transcriptExcerpt && prev?.transcript_excerpt;
-    const finalExcerpt = keepPrevTranscript ? prev.transcript_excerpt : record.transcriptExcerpt;
+    const finalExcerpt = this._mergeTranscriptExcerpt(prev?.transcript_excerpt, record.transcriptExcerpt, { fromDisk });
     if (prev && prev.fingerprint === record.fingerprint
         && finalExcerpt === prev.transcript_excerpt
         && (!transcriptPath || (prev.transcript_path === transcriptPath && prev.transcript_mtime_ms === transcriptMtimeMs && prev.transcript_size === transcriptSize))) {
@@ -771,8 +787,8 @@ export class FleetSessionIndex {
     return true;
   }
 
-  async _ensureEmbeddings(records, { embedBudget = 40 } = {}) {
-    if (this.closed || !records.length || embedBudget <= 0) return 0;
+  async _ensureEmbeddings(records, { embedBudget = 40, includePersistedMissing = true } = {}) {
+    if (this.closed || embedBudget <= 0) return 0;
     const activeEmbedder = this.embedder ?? this.hashFallback;
     const embedderName = activeEmbedder.name ?? "hash-bag";
 
@@ -786,14 +802,36 @@ export class FleetSessionIndex {
     }
 
     const needed = [];
-    for (const rec of records) {
-      if (needed.length >= embedBudget) break;
-      const text = rec.description || rec.title;
-      if (!text) continue;
+    const queuedKeys = new Set();
+    const consider = (key, text) => {
+      if (needed.length >= embedBudget || !key || !text || queuedKeys.has(key)) return;
       const hash = crypto.createHash("sha256").update(text).digest("hex").slice(0, 16);
-      const prev = existing.get(rec.key);
-      if (prev && prev.embedder_name === embedderName && prev.content_hash === hash) continue;
-      needed.push({ key: rec.key, text, hash });
+      const prev = existing.get(key);
+      if (prev && prev.embedder_name === embedderName && prev.content_hash === hash) return;
+      queuedKeys.add(key);
+      needed.push({ key, text, hash });
+    };
+    for (const rec of records ?? []) {
+      consider(rec.key, rec.description || rec.title);
+    }
+    // Backfill persisted sessions that were skipped in an earlier budget-capped batch
+    // even when their transcript files haven't changed since last scan.
+    if (includePersistedMissing && needed.length < embedBudget) {
+      if (this.fallback || !this.db) {
+        for (const row of this.memoryRows.values()) {
+          if (needed.length >= embedBudget) break;
+          consider(row.key, row.description || row.title);
+        }
+      } else {
+        const persisted = this.db.prepare(`
+          SELECT key, title, description FROM sessions
+          ORDER BY COALESCE(last_activity_at, indexed_at) DESC
+        `).all();
+        for (const row of persisted) {
+          if (needed.length >= embedBudget) break;
+          consider(row.key, row.description || row.title);
+        }
+      }
     }
     if (needed.length === 0) return 0;
 
@@ -948,6 +986,7 @@ export class FleetSessionIndex {
         live: Boolean(linked?.status === "running" || prevRow?.live),
         archived: Boolean(linked?.archived || file.archived),
         lastActivityAt: linked?.updatedAt ?? prevRow?.lastActivityAt ?? new Date(file.mtimeMs).toISOString(),
+        lastUserText: firstMsg,
         lastOwnerText: firstMsg,
         lastAgentText: lastMsg,
         lastAgentFull: excerpt,
