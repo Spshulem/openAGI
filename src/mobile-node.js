@@ -136,6 +136,8 @@ const EXACT = new Set([
   "GET /settings/models",
   "POST /settings/models",
   "POST /settings/models/test",
+  "GET /voice/status",
+  "POST /voice/toggle",
   "GET /workspace/persona",
   "PUT /workspace/persona",
   "GET /workspace/skills",

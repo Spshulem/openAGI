@@ -174,13 +174,23 @@ struct SupervisorSection: View {
           .foregroundStyle(voice.error == nil ? WorkspaceTheme.muted : WorkspaceTheme.alert)
           .lineLimit(4)
       }
+      if voice.hubVoiceDisabled {
+        Button {
+          Task { await voice.enableVoiceOnHub() }
+        } label: {
+          Label(voice.enablingHubVoice ? "Enabling Voice on Hub…" : "Enable Voice on Hub", systemImage: "waveform")
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .disabled(voice.enablingHubVoice)
+      }
       if voice.error != nil {
         Text(VoiceSession.textFallbackNote)
           .font(.system(size: 10))
           .foregroundStyle(WorkspaceTheme.muted)
       }
     }
-    .accessibilityElement(children: .combine)
+    .accessibilityElement(children: .contain)
     .padding(8)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(WorkspaceTheme.surfaceFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))

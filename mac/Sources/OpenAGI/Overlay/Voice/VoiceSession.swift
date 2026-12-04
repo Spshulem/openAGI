@@ -33,6 +33,7 @@ struct VoiceControl: Encodable {
 
 struct VoiceConnection {
   let url: URL
+  let toggleURL: URL
   let token: String
 
   init(base: String, token: String) throws {
@@ -41,8 +42,11 @@ struct VoiceConnection {
           token.range(of: "^[A-Za-z0-9._~+-]{16,512}$", options: .regularExpression) != nil else {
       throw VoiceFailure("Configure the paired hub URL and daemon token in the Mac app first.")
     }
+    let httpScheme: String
     switch parts.scheme?.lowercased() {
-    case "https", "wss": parts.scheme = "wss"
+    case "https", "wss":
+      parts.scheme = "wss"
+      httpScheme = "https"
     case "http", "ws":
       // Loopback, or the hub's Tailscale address: WireGuard already encrypts
       // that link, and the app reaches the same hub over it for everything else.
@@ -50,13 +54,21 @@ struct VoiceConnection {
         throw VoiceFailure("Voice needs a secure connection to the paired hub: HTTPS, or its Tailscale address.")
       }
       parts.scheme = "ws"
+      httpScheme = "http"
     default: throw VoiceFailure("Voice needs a secure HTTPS connection to the paired hub.")
     }
     parts.path = "/nodes/voice"
     parts.query = "rate=24000&mode=ptt"
     parts.fragment = nil
     guard let url = parts.url else { throw VoiceFailure("The paired hub URL is invalid.") }
+    var toggleParts = parts
+    toggleParts.scheme = httpScheme
+    toggleParts.path = "/voice/toggle"
+    toggleParts.query = nil
+    toggleParts.fragment = nil
+    guard let toggleURL = toggleParts.url else { throw VoiceFailure("The paired hub URL is invalid.") }
     self.url = url
+    self.toggleURL = toggleURL
     self.token = token
   }
 
@@ -70,7 +82,7 @@ struct VoiceConnection {
 
   static func failureMessage(status: Int?) -> String {
     switch status {
-    case 404: return "Voice is off on the hub. Enable OPENAGI_VOICE=1 on Distiller, then try again."
+    case 404: return "Voice is off on the hub. Click Enable Voice on Hub (or set OPENAGI_VOICE=1 on the hub) to enable it for all paired devices."
     case 401, 403: return "Voice sign-in failed. Check the paired hub daemon token."
     case 429: return "The hub has too many voice connections. Try again shortly."
     default: return "Couldn't connect to hub voice. Check the connection and hub configuration."
@@ -152,12 +164,15 @@ final class VoiceSession: ObservableObject {
   @Published private(set) var notice: String? = nil
   @Published private(set) var error: String? = nil
   @Published private(set) var micHeld = false
+  @Published private(set) var hubVoiceDisabled = false
+  @Published private(set) var enablingHubVoice = false
 
   private var ptt = VoicePTT()
   private let audio: any VoiceAudioDevice
   private let connection: @MainActor () throws -> VoiceConnection
   private let microphoneAccess: () async -> Bool
   private let makeSocket: ((VoiceConnection) -> any VoiceSocket)?
+  private let toggleHubVoice: ((VoiceConnection, Bool) async throws -> String?)?
   private let connectionTimeout: Duration
   private let resumeThread: Bool
   private var socket: (any VoiceSocket)?
@@ -188,12 +203,14 @@ final class VoiceSession: ObservableObject {
          }
        },
        makeSocket: ((VoiceConnection) -> any VoiceSocket)? = nil,
+       toggleHubVoice: ((VoiceConnection, Bool) async throws -> String?)? = nil,
        connectionTimeout: Duration = .seconds(20),
        resumeThread: Bool = false) {
     self.audio = audio
     self.connection = connection
     self.microphoneAccess = microphoneAccess
     self.makeSocket = makeSocket
+    self.toggleHubVoice = toggleHubVoice
     self.connectionTimeout = connectionTimeout
     self.resumeThread = resumeThread
     audio.onDrained = { [weak self] in
@@ -245,7 +262,7 @@ final class VoiceSession: ObservableObject {
     for effect in effects {
       switch effect {
       case .connect:
-        error = nil; notice = nil; transcript = ""; reply = ""
+        error = nil; notice = nil; hubVoiceDisabled = false; transcript = ""; reply = ""
         generation &+= 1
         let mine = generation
         connectionTask = Task { await connect(gesture: gesture, generation: mine) }
@@ -308,7 +325,9 @@ final class VoiceSession: ObservableObject {
       receiver = Task { await receive(ws, generation: mine) }
     } catch {
       guard mine == generation else { return }
-      fail((error as? VoiceFailure)?.message ?? VoiceConnection.failureMessage(status: (socket?.response as? HTTPURLResponse)?.statusCode))
+      let status = (socket?.response as? HTTPURLResponse)?.statusCode
+      fail((error as? VoiceFailure)?.message ?? VoiceConnection.failureMessage(status: status),
+           hubVoiceDisabled: (error as? VoiceFailure) == nil && status == 404)
     }
   }
 
@@ -329,6 +348,7 @@ final class VoiceSession: ObservableObject {
           switch event["type"] as? String {
           case "ready":
             guard phase == .connecting else { continue }
+            hubVoiceDisabled = false
             deadline?.cancel(); deadline = nil
             perform(ptt.ready()); phase = ptt.phase
           case "transcript":
@@ -363,7 +383,9 @@ final class VoiceSession: ObservableObject {
       }
     } catch {
       guard mine == generation else { return }
-      fail((error as? VoiceFailure)?.message ?? VoiceConnection.failureMessage(status: (ws.response as? HTTPURLResponse)?.statusCode))
+      let status = (ws.response as? HTTPURLResponse)?.statusCode
+      fail((error as? VoiceFailure)?.message ?? VoiceConnection.failureMessage(status: status),
+           hubVoiceDisabled: (error as? VoiceFailure) == nil && status == 404)
     }
   }
 
@@ -397,7 +419,10 @@ final class VoiceSession: ObservableObject {
         }
         if mine == generation { sender = nil }
       } catch {
-        if mine == generation { fail(VoiceConnection.failureMessage(status: (ws.response as? HTTPURLResponse)?.statusCode)) }
+        if mine == generation {
+          let status = (ws.response as? HTTPURLResponse)?.statusCode
+          fail(VoiceConnection.failureMessage(status: status), hubVoiceDisabled: status == 404)
+        }
       }
     }
   }
@@ -446,8 +471,65 @@ final class VoiceSession: ObservableObject {
     replyStarted = false; replyFinished = false; waitingForReplyAudio = false
   }
 
-  private func fail(_ message: String) {
+  @discardableResult
+  func enableVoiceOnHub() async -> Bool {
+    guard !enablingHubVoice else { return false }
+    enablingHubVoice = true
+    error = nil
+    notice = "Enabling voice on the hub…"
+    defer { enablingHubVoice = false }
+    do {
+      let config = try connection()
+      let warning: String?
+      if let toggleHubVoice {
+        warning = try await toggleHubVoice(config, true)
+      } else {
+        warning = try await Self.postVoiceToggle(config: config, enable: true)
+      }
+      hubVoiceDisabled = false
+      error = nil
+      notice = warning ?? "Voice enabled on the hub for all paired devices. Press Talk to start."
+      return true
+    } catch {
+      notice = nil
+      self.error = (error as? VoiceFailure)?.message ?? error.localizedDescription
+      return false
+    }
+  }
+
+  static func postVoiceToggle(config: VoiceConnection, enable: Bool, session: URLSession? = nil) async throws -> String? {
+    let ownedSession = session == nil ? URLSession(configuration: .ephemeral) : nil
+    defer { ownedSession?.invalidateAndCancel() }
+    let client = session ?? ownedSession!
+    var request = URLRequest(url: config.toggleURL)
+    request.httpMethod = "POST"
+    request.timeoutInterval = 10
+    request.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
+    request.setValue("openagi-mac", forHTTPHeaderField: "X-OpenAGI-Client")
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = try JSONEncoder().encode(["enable": enable])
+    let (data, response) = try await client.data(for: request)
+    let status = (response as? HTTPURLResponse)?.statusCode
+    let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    guard let status, (200..<300).contains(status) else {
+      switch status {
+      case 401, 403:
+        throw VoiceFailure("Voice sign-in failed. Check the paired hub daemon token.")
+      case 404:
+        throw VoiceFailure("This hub doesn't support remote voice toggle yet. Update the hub or set OPENAGI_VOICE=1 on it.")
+      default:
+        let detail = (json?["message"] as? String) ?? (json?["error"] as? String)
+        if let detail, !detail.isEmpty { throw VoiceFailure(detail) }
+        throw VoiceFailure("Couldn't enable voice on the hub\(status.map { " (HTTP \($0))" } ?? "").")
+      }
+    }
+    if let warning = json?["warning"] as? String, !warning.isEmpty { return warning }
+    return nil
+  }
+
+  private func fail(_ message: String, hubVoiceDisabled: Bool = false) {
     stop(sendControl: false)
     error = message
+    self.hubVoiceDisabled = hubVoiceDisabled
   }
 }

@@ -13,7 +13,7 @@ import { EventEmitter } from "node:events";
 import { attachG2SpeechRelay } from "./integrations/g2-speech-relay.js";
 import { attachDeviceModelRelay, deviceModelHub } from "./device-model-relay.js";
 import { attachVoiceRelay } from "./voice/relay.js";
-import { createVoiceSessionFactory, voiceEnabled } from "./voice/broker.js";
+import { createVoiceSessionFactory, voiceDailyCapUsd, voiceEnabled, voiceModel } from "./voice/broker.js";
 import { G2Proactive } from "./g2-proactive.js";
 import { G2Requests } from "./g2-requests.js";
 import { EvenAIAgent, G2LiveCues } from "./integrations/g2-agent.js";
@@ -4263,6 +4263,49 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         }
         return sendJson(res, 200, { enabled: enable, tools: enable ? "registered" : "unregistered" });
       }
+      const voiceStatusPayload = () => {
+        const cap = voiceDailyCapUsd();
+        const openaiConfigured = Boolean(String(process.env.OPENAI_API_KEY ?? "").trim());
+        const enabled = voiceEnabled();
+        return {
+          ok: true,
+          enabled,
+          model: voiceModel(),
+          dailyCapUsd: Number.isFinite(cap) ? cap : null,
+          openaiConfigured,
+          activeSessions: voiceRelay?.active?.()?.length ?? 0,
+          sharedAcrossNodes: true,
+          warning: enabled && !openaiConfigured
+            ? "Voice is enabled, but OPENAI_API_KEY is not configured on the hub yet."
+            : null
+        };
+      };
+      if (method === "GET" && pathname === "/voice/status") {
+        return sendJson(res, 200, voiceStatusPayload());
+      }
+      if (method === "POST" && pathname === "/voice/toggle") {
+        // Flip OPENAGI_VOICE on or off on the hub without a daemon restart.
+        // Shared across every paired Mac, phone, and G2 device via routeMainData.
+        const forwardedActor = String(req.headers["x-openagi-forwarded-actor"] ?? "").trim();
+        if (req.headers["x-openagi-agent-id"] || req.headers["x-openagi-session"] || /^(?:agent|session):/i.test(forwardedActor)) {
+          return sendJson(res, 403, { error: "owner_only", message: "Only the owner can change hub voice settings." });
+        }
+        const body = await readJsonLimited(req, 4 * 1024).catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.enable !== "boolean") {
+          return sendJson(res, 400, { error: "invalid_body", message: "Expected { enable: boolean }." });
+        }
+        const enable = body.enable;
+        const { saveEnv } = await import("./setup-wizard.js");
+        if (enable) {
+          saveEnv({ dataDir, values: { OPENAGI_VOICE: "1" } });
+          process.env.OPENAGI_VOICE = "1";
+        } else {
+          saveEnv({ dataDir, values: {}, clear: ["OPENAGI_VOICE"] });
+          delete process.env.OPENAGI_VOICE;
+          voiceRelay?.disconnectAll?.("Voice was turned off on the hub.");
+        }
+        return sendJson(res, 200, voiceStatusPayload());
+      }
       if (method === "POST" && pathname.startsWith("/computer-use/sessions/") && pathname.endsWith("/abort")) {
         const id = decodeURIComponent(pathname.slice("/computer-use/sessions/".length, -"/abort".length));
         const existing = runtime.computerUseLog?.getSession?.(id);
@@ -5190,8 +5233,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
 
   // WSS /nodes/voice (off unless OPENAGI_VOICE=1): owner, phone and G2 voice
   // into one Realtime session per device; the OpenAI key stays here.
+  // Paired workers transparently proxy /nodes/voice to main so one hub toggle
+  // and OpenAI key serve every paired device.
   const voiceSessions = options.voiceSessionFactory ?? createVoiceSessionFactory({ runtime });
-  const voiceRelay = attachVoiceRelay({ nodeRegistry, getAuthToken, createSession: (params, io) => voiceSessions.create(params, io) });
+  const voiceRelay = attachVoiceRelay({
+    nodeRegistry,
+    getAuthToken,
+    getMainPairing: () => (mobileProfile ? null : readNodeConfig(dataDir)),
+    allowInsecureRemote: allowInsecureNodeRelay,
+    createSession: (params, io) => voiceSessions.create(params, io)
+  });
   // WS /device/model: the phone app's native model bridge (phone-only mode).
   const deviceModelRelay = attachDeviceModelRelay({ getAuthToken });
   const speechRelay = attachG2SpeechRelay(server, { nodeRegistry, getChannel: () => channels?.g2, upgrades: mobileProfile ? [...mobileRefusedUpgrades(), deviceModelRelay] : [voiceRelay, deviceModelRelay] });
@@ -9280,24 +9331,58 @@ async function renderNodesOnce({ showLoading = true } = {}) {
 }
 
 async function renderChannels() {
-  const ch = await fetchJson("/channels");
+  const [ch, voice] = await Promise.all([
+    fetchJson("/channels"),
+    fetchJson("/voice/status").catch(() => null)
+  ]);
   const bbWebhookLine = ch.buildBetterWebhook
     ? \`<div class="desc" style="margin-top:6px;">BuildBetter webhook: <code>\${escapeHtml(ch.buildBetterWebhook)}</code> <span class="sub">— paste into BuildBetter to sync calls instantly</span></div>\`
     : (ch.publicUrl ? \`<div class="desc" style="margin-top:6px;" class="sub">BuildBetter webhook: set <code>BUILDBETTER_WEBHOOK_SECRET</code> to enable instant call sync.</div>\` : "");
   const tunnelBlock = ch.publicUrl
     ? \`<div class="card"><div class="name">Public URL</div><div class="desc"><code>\${escapeHtml(ch.publicUrl)}</code></div>\${bbWebhookLine}</div>\`
     : \`<div class="card"><div class="name warn">No public URL</div><div class="desc">Run <code>npm run tunnel</code>, then set <code>OPENAGI_PUBLIC_URL</code> in .openagi/.env and restart.</div></div>\`;
+  const voiceBlock = voice
+    ? \`<div class="card" style="margin-top:12px;">
+        <div class="row between" style="align-items:center; gap:12px;">
+          <div>
+            <div class="name">Hub Voice · \${voice.enabled ? "on" : "off"}</div>
+            <div class="desc">Shared across all paired Macs, phones, and G2 glasses — no restart needed. Model: <code>\${escapeHtml(voice.model ?? "gpt-realtime-2.1")}</code> · OpenAI key: \${voice.openaiConfigured ? "configured" : "missing"}.</div>
+            \${voice.warning ? \`<div class="desc warn" style="margin-top:4px;">\${escapeHtml(voice.warning)}</div>\` : ""}
+          </div>
+          <button id="hubVoiceToggle" class="ui-btn \${voice.enabled ? "" : "ui-btn-ghost"} ui-btn-sm" data-enabled="\${voice.enabled ? "1" : "0"}">\${voice.enabled ? "Turn off" : "Enable hub voice"}</button>
+        </div>
+      </div>\`
+    : "";
   main.innerHTML = \`
     <div class="pane">
       <h2>Channels</h2>
       <p><a href="/connections">Partner messaging, Gmail, Google Calendar &amp; Pebble setup →</a></p>
       \${tunnelBlock}
+      \${voiceBlock}
       <div class="grid two" style="margin-top:12px;">
         <div class="card"><div class="name">Local · \${ch.local?.mode ?? ""}</div><div class="desc">Browser HTTP + SSE.</div></div>
         <div class="card"><div class="name">Telegram</div><div class="desc">\${ch.telegram?.configured ? "configured" : "no token"} · polling: \${ch.telegram?.polling ? "on" : "off"}</div></div>
       </div>
     </div>
   \`;
+  const voiceBtn = document.getElementById("hubVoiceToggle");
+  if (voiceBtn) {
+    voiceBtn.addEventListener("click", async () => {
+      const wasEnabled = voiceBtn.dataset.enabled === "1";
+      const enable = !wasEnabled;
+      voiceBtn.disabled = true;
+      voiceBtn.textContent = enable ? "Enabling…" : "Turning off…";
+      try {
+        await postJson("/voice/toggle", { enable });
+        showToast(enable ? "✓ Hub Voice enabled for all paired devices." : "Hub Voice turned off.", true);
+        await renderChannels();
+      } catch (err) {
+        showToast("Voice toggle failed: " + err.message, false);
+        voiceBtn.disabled = false;
+        voiceBtn.textContent = wasEnabled ? "Turn off" : "Enable hub voice";
+      }
+    });
+  }
 }
 
 async function renderBudget() {
