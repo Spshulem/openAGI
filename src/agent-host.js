@@ -554,7 +554,16 @@ export class AgentHost {
         const nextContent = typeof msg.content === "string"
           ? scrubSecretsFromText(msg.content, turnState.scrubSecrets)
           : msg.content;
-        const nextMeta = msg.metadata ? scrubValueStrings(msg.metadata, turnState.scrubSecrets) : msg.metadata;
+        const nextToolCalls = Array.isArray(msg.metadata?.toolCalls)
+          ? msg.metadata.toolCalls.map((call) => (
+              call && typeof call === "object" && call.arguments !== undefined
+                ? { ...call, arguments: scrubValueStrings(call.arguments, turnState.scrubSecrets) }
+                : call
+            ))
+          : msg.metadata?.toolCalls;
+        const nextMeta = msg.metadata && Array.isArray(msg.metadata.toolCalls)
+          ? { ...msg.metadata, toolCalls: nextToolCalls }
+          : msg.metadata;
         return { ...msg, content: nextContent, ...(nextMeta !== undefined ? { metadata: nextMeta } : {}) };
       });
       modelMemoryHits = (memoryHitsForModel ?? []).map((hit) => (
@@ -562,8 +571,17 @@ export class AgentHost {
           ? { ...hit, item: { ...hit.item, content: scrubSecretsFromText(hit.item.content, turnState.scrubSecrets) } }
           : hit
       ));
-      if (confirmation) {
-        confirmation = scrubValueStrings(confirmation, turnState.scrubSecrets);
+      if (confirmation && typeof confirmation === "object") {
+        const scrubReceipt = (rec) => {
+          if (!rec || typeof rec !== "object") return rec;
+          const out = { ...rec };
+          for (const field of ["instruction", "summary", "result", "error"]) {
+            if (typeof out[field] === "string") out[field] = scrubSecretsFromText(out[field], turnState.scrubSecrets);
+          }
+          if (Array.isArray(out.actions)) out.actions = out.actions.map(scrubReceipt);
+          return out;
+        };
+        confirmation = scrubReceipt(confirmation);
       }
       if (typeof turnState.intent === "string") {
         turnState.intent = scrubSecretsFromText(turnState.intent, turnState.scrubSecrets);

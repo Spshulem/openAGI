@@ -125,44 +125,42 @@ export function verifyOwnerSecretsProvenance({ secrets, currentOwnerText = "", s
   return true;
 }
 
-export function scrubSecretsFromText(text, secrets = []) {
-  if (typeof text !== "string" || !text) return text;
-  const entries = (Array.isArray(secrets) ? secrets : [])
-    .filter((s) => s && typeof s.value === "string" && s.value.length > 0 && typeof s.envName === "string" && s.envName.trim())
-    .slice()
-    .sort((a, b) => b.value.length - a.value.length);
-  if (entries.length === 0) return text;
+function applySecretReplacement(text, secrets = [], makeReplacement) {
+  const variants = [];
+  for (const s of Array.isArray(secrets) ? secrets : []) {
+    if (!s || typeof s.value !== "string" || !s.value.length || typeof s.envName !== "string" || !s.envName.trim()) continue;
+    const replacement = makeReplacement(s.envName.trim());
+    variants.push({ needle: s.value, replacement });
+    if (/[\r\n\t]| {2,}/.test(s.value)) {
+      const collapsed = s.value.replace(/\s+/g, " ").trim();
+      if (collapsed && collapsed !== s.value && collapsed.length >= 8) {
+        variants.push({ needle: collapsed, replacement });
+      }
+    }
+  }
+  variants.sort((a, b) => b.needle.length - a.needle.length);
+  if (variants.length === 0) return text;
   let out = text;
-  for (const { envName, value } of entries) {
-    const replacement = `[secret handed off as ${envName} — scrubbed]`;
-    if (value.length >= 8) {
-      if (!out.includes(value)) continue;
-      out = out.split(value).join(replacement);
+  for (const { needle, replacement } of variants) {
+    if (needle.length >= 8) {
+      if (!out.includes(needle)) continue;
+      out = out.split(needle).join(replacement);
     } else {
-      const re = new RegExp(`(^|[\\s=:'"\`(\\[{,;])(${escapeRegExp(value)})(?=$|[\\s'"\`)\\]},;.!?])`, "g");
+      const re = new RegExp(`(^|[\\s=:'"\`(\\[{,;])(${escapeRegExp(needle)})(?=$|[\\s'"\`)\\]},;.!?])`, "g");
       out = out.replace(re, `$1${replacement}`);
     }
   }
   return out;
 }
 
+export function scrubSecretsFromText(text, secrets = []) {
+  if (typeof text !== "string" || !text) return text;
+  return applySecretReplacement(text, secrets, (envName) => `[secret handed off as ${envName} — scrubbed]`);
+}
+
 export function replaceSecretValuesWithEnvRef(text, secrets = []) {
   if (typeof text !== "string" || !text) return "";
-  const entries = (Array.isArray(secrets) ? secrets : [])
-    .filter((s) => s && typeof s.value === "string" && s.value.length > 0 && typeof s.envName === "string" && s.envName.trim())
-    .slice()
-    .sort((a, b) => b.value.length - a.value.length);
-  let out = text;
-  for (const { envName, value } of entries) {
-    if (value.length >= 8) {
-      if (!out.includes(value)) continue;
-      out = out.split(value).join(`$${envName}`);
-    } else {
-      const re = new RegExp(`(^|[\\s=:'"\`(\\[{,;])(${escapeRegExp(value)})(?=$|[\\s'"\`)\\]},;.!?])`, "g");
-      out = out.replace(re, `$1$${envName}`);
-    }
-  }
-  return out;
+  return applySecretReplacement(text, secrets, (envName) => `$${envName}`);
 }
 
 function scrubObjectStrings(value, entries) {
@@ -176,20 +174,33 @@ function scrubObjectStrings(value, entries) {
   return value;
 }
 
+function scrubToolCallsArguments(toolCalls, entries) {
+  if (!Array.isArray(toolCalls) || toolCalls.length === 0) return { nextToolCalls: toolCalls, changed: false };
+  let changed = false;
+  const nextToolCalls = toolCalls.map((call) => {
+    if (!call || typeof call !== "object" || call.arguments === undefined) return call;
+    const nextArgs = scrubObjectStrings(call.arguments, entries);
+    if (JSON.stringify(nextArgs) !== JSON.stringify(call.arguments)) {
+      changed = true;
+      return { ...call, arguments: nextArgs };
+    }
+    return call;
+  });
+  return { nextToolCalls, changed };
+}
+
 function scrubSessionMessagesArray(messages, entries) {
   let scrubbedCount = 0;
   const nextMessages = (Array.isArray(messages) ? messages : []).map((msg) => {
     if (!msg || typeof msg !== "object") return msg;
     const nextContent = typeof msg.content === "string" ? scrubSecretsFromText(msg.content, entries) : msg.content;
-    const hasToolCalls = Array.isArray(msg.metadata?.toolCalls) && msg.metadata.toolCalls.length > 0;
-    const nextToolCalls = hasToolCalls ? scrubObjectStrings(msg.metadata.toolCalls, entries) : msg.metadata?.toolCalls;
-    const toolCallsChanged = hasToolCalls && JSON.stringify(nextToolCalls) !== JSON.stringify(msg.metadata.toolCalls);
-    if (nextContent !== msg.content || toolCallsChanged) {
+    const tc = scrubToolCallsArguments(msg.metadata?.toolCalls, entries);
+    if (nextContent !== msg.content || tc.changed) {
       scrubbedCount += 1;
       return {
         ...msg,
         content: nextContent,
-        ...(toolCallsChanged ? { metadata: { ...msg.metadata, toolCalls: nextToolCalls } } : {})
+        ...(tc.changed ? { metadata: { ...msg.metadata, toolCalls: tc.nextToolCalls } } : {})
       };
     }
     return msg;
@@ -264,10 +275,24 @@ export function scrubSecretsFromMemory(memory, sessionId, secrets = []) {
           const parsed = JSON.parse(line);
           const itemSessionId = parsed?.payload?.item?.metadata?.sessionId ?? null;
           if (itemSessionId && itemSessionId !== sessionId) return line;
-          const scrubbed = scrubObjectStrings(parsed, entries);
-          const serialized = JSON.stringify(scrubbed);
-          if (serialized !== line) changed = true;
-          return serialized;
+          let lineChanged = false;
+          if (typeof parsed?.payload?.item?.content === "string") {
+            const next = scrubSecretsFromText(parsed.payload.item.content, entries);
+            if (next !== parsed.payload.item.content) {
+              parsed.payload.item.content = next;
+              lineChanged = true;
+            }
+          }
+          if (typeof parsed?.payload?.content === "string") {
+            const next = scrubSecretsFromText(parsed.payload.content, entries);
+            if (next !== parsed.payload.content) {
+              parsed.payload.content = next;
+              lineChanged = true;
+            }
+          }
+          if (!lineChanged) return line;
+          changed = true;
+          return JSON.stringify(parsed);
         } catch {
           return line;
         }
@@ -281,6 +306,24 @@ export function scrubSecretsFromMemory(memory, sessionId, secrets = []) {
   return { scrubbed: scrubbedItemsCount > 0, scrubbedItemsCount };
 }
 
+function scrubOutcomeRecordTextFields(outcome, entries) {
+  if (!outcome || typeof outcome !== "object" || !outcome.metadata || typeof outcome.metadata !== "object") {
+    return { next: outcome, changed: false };
+  }
+  let changed = false;
+  const nextMetadata = { ...outcome.metadata };
+  for (const field of ["signalSummary", "resolutionNote", "groundedDetail"]) {
+    if (typeof nextMetadata[field] === "string") {
+      const nextVal = scrubSecretsFromText(nextMetadata[field], entries);
+      if (nextVal !== nextMetadata[field]) {
+        nextMetadata[field] = nextVal;
+        changed = true;
+      }
+    }
+  }
+  return changed ? { next: { ...outcome, metadata: nextMetadata }, changed: true } : { next: outcome, changed: false };
+}
+
 export function scrubSecretsFromOutcomes(outcomes, sessionId, secrets = []) {
   if (!outcomes || !sessionId) return { scrubbed: false, scrubbedOutcomesCount: 0 };
   const entries = (Array.isArray(secrets) ? secrets : []).filter((s) => s && typeof s.value === "string" && s.value.length > 0);
@@ -289,10 +332,10 @@ export function scrubSecretsFromOutcomes(outcomes, sessionId, secrets = []) {
   if (outcomes.outcomes instanceof Map) {
     for (const [id, outcome] of outcomes.outcomes.entries()) {
       if (!outcome || typeof outcome !== "object") continue;
-      if (outcome.sessionId && outcome.sessionId !== sessionId) continue;
-      const scrubbed = scrubObjectStrings(outcome, entries);
-      if (JSON.stringify(scrubbed) !== JSON.stringify(outcome)) {
-        outcomes.outcomes.set(id, scrubbed);
+      if (outcome.sessionId !== sessionId) continue;
+      const { next, changed } = scrubOutcomeRecordTextFields(outcome, entries);
+      if (changed) {
+        outcomes.outcomes.set(id, next);
         scrubbedOutcomesCount += 1;
       }
     }
@@ -308,12 +351,11 @@ export function scrubSecretsFromOutcomes(outcomes, sessionId, secrets = []) {
         if (!line.trim()) return line;
         try {
           const parsed = JSON.parse(line);
-          const recSessionId = parsed?.outcome?.sessionId ?? parsed?.sessionId ?? null;
-          if (recSessionId && recSessionId !== sessionId) return line;
-          const scrubbed = scrubObjectStrings(parsed, entries);
-          const serialized = JSON.stringify(scrubbed);
-          if (serialized !== line) changed = true;
-          return serialized;
+          if (parsed?.outcome?.sessionId !== sessionId) return line;
+          const res = scrubOutcomeRecordTextFields(parsed.outcome, entries);
+          if (!res.changed) return line;
+          changed = true;
+          return JSON.stringify({ ...parsed, outcome: res.next });
         } catch {
           return line;
         }
@@ -327,19 +369,43 @@ export function scrubSecretsFromOutcomes(outcomes, sessionId, secrets = []) {
   return { scrubbed: scrubbedOutcomesCount > 0, scrubbedOutcomesCount };
 }
 
+function scrubTaskRecordTextFields(record, entries) {
+  if (!record || typeof record !== "object") return { next: record, changed: false };
+  let changed = false;
+  const next = { ...record };
+  for (const field of ["title", "description"]) {
+    if (typeof next[field] === "string") {
+      const scrubbedVal = scrubSecretsFromText(next[field], entries);
+      if (scrubbedVal !== next[field]) {
+        next[field] = scrubbedVal;
+        changed = true;
+      }
+    }
+  }
+  if (next.sourceMeta && typeof next.sourceMeta === "object" && typeof next.sourceMeta.snippet === "string") {
+    const scrubbedSnippet = scrubSecretsFromText(next.sourceMeta.snippet, entries);
+    if (scrubbedSnippet !== next.sourceMeta.snippet) {
+      next.sourceMeta = { ...next.sourceMeta, snippet: scrubbedSnippet };
+      changed = true;
+    }
+  }
+  return changed ? { next, changed: true } : { next: record, changed: false };
+}
+
 export function scrubSecretsFromTasks(taskStore, sessionId, secrets = []) {
   if (!taskStore || !sessionId) return { scrubbed: false, scrubbedTasksCount: 0 };
   const entries = (Array.isArray(secrets) ? secrets : []).filter((s) => s && typeof s.value === "string" && s.value.length > 0);
   if (entries.length === 0) return { scrubbed: false, scrubbedTasksCount: 0 };
   let scrubbedTasksCount = 0;
+  const sessionTaskIds = new Set();
   if (taskStore.tasks instanceof Map) {
     for (const [id, task] of taskStore.tasks.entries()) {
       if (!task || typeof task !== "object") continue;
-      const taskSessionId = task.sourceMeta?.sessionId ?? null;
-      if (taskSessionId && taskSessionId !== sessionId) continue;
-      const scrubbed = scrubObjectStrings(task, entries);
-      if (JSON.stringify(scrubbed) !== JSON.stringify(task)) {
-        taskStore.tasks.set(id, scrubbed);
+      if (task.sourceMeta?.sessionId !== sessionId) continue;
+      sessionTaskIds.add(id);
+      const { next, changed } = scrubTaskRecordTextFields(task, entries);
+      if (changed) {
+        taskStore.tasks.set(id, next);
         scrubbedTasksCount += 1;
       }
     }
@@ -358,12 +424,28 @@ export function scrubSecretsFromTasks(taskStore, sessionId, secrets = []) {
           if (!line.trim()) return line;
           try {
             const parsed = JSON.parse(line);
-            const evSessionId = parsed?.task?.sourceMeta?.sessionId ?? parsed?.patch?.sourceMeta?.sessionId ?? null;
-            if (evSessionId && evSessionId !== sessionId) return line;
-            const scrubbed = scrubObjectStrings(parsed, entries);
-            const serialized = JSON.stringify(scrubbed);
-            if (serialized !== line) changed = true;
-            return serialized;
+            if (parsed?.task?.sourceMeta?.sessionId === sessionId && parsed.task.id) {
+              sessionTaskIds.add(parsed.task.id);
+            }
+            let lineChanged = false;
+            let nextParsed = parsed;
+            if (parsed?.task && parsed.task.sourceMeta?.sessionId === sessionId) {
+              const res = scrubTaskRecordTextFields(parsed.task, entries);
+              if (res.changed) {
+                nextParsed = { ...nextParsed, task: res.next };
+                lineChanged = true;
+              }
+            }
+            if (parsed?.patch && (parsed.patch.sourceMeta?.sessionId === sessionId || (parsed.id && sessionTaskIds.has(parsed.id)))) {
+              const res = scrubTaskRecordTextFields(parsed.patch, entries);
+              if (res.changed) {
+                nextParsed = { ...nextParsed, patch: res.next };
+                lineChanged = true;
+              }
+            }
+            if (!lineChanged) return line;
+            changed = true;
+            return JSON.stringify(nextParsed);
           } catch {
             return line;
           }
@@ -604,9 +686,12 @@ export async function deliverSecretToSession(
   }
 
   const rawInstruction = typeof instruction === "string" && instruction.trim()
-    ? clampText(instruction.trim(), MAX_INSTRUCTION_CHARS)
+    ? instruction.trim()
     : null;
-  const safeInstruction = rawInstruction ? replaceSecretValuesWithEnvRef(rawInstruction, normalizedSecrets) : null;
+  // Replace secret values (including multiline PEM keys) BEFORE whitespace normalization/clamping!
+  const safeInstruction = rawInstruction
+    ? clampText(replaceSecretValuesWithEnvRef(rawInstruction, normalizedSecrets), MAX_INSTRUCTION_CHARS)
+    : null;
 
   if (!supervisor?.config?.paseo?.enabled) {
     return {

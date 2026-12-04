@@ -1110,9 +1110,12 @@ export function registerFleetTools(registry, supervisor) {
           : (typeof context?.__turn?.intent === "string" ? context.__turn.intent : "");
         verifyOwnerSecretsProvenance({ secrets: entries, currentOwnerText, sessionMessages });
         const rawInstruction = typeof args?.instruction === "string" && args.instruction.trim()
-          ? clip(args.instruction.trim(), 3500)
+          ? args.instruction.trim()
           : null;
-        const safeInstruction = rawInstruction ? replaceSecretValuesWithEnvRef(rawInstruction, entries) : null;
+        // Replace secret values (including multiline keys) BEFORE clip() collapses newlines!
+        const safeInstruction = rawInstruction
+          ? clip(replaceSecretValuesWithEnvRef(rawInstruction, entries), 3500)
+          : null;
         const secretHandle = secretVault.store(entries, { sessionId, key: target.key });
         const secretFingerprint = secretVault.fingerprint(entries);
         return {
@@ -1130,7 +1133,17 @@ export function registerFleetTools(registry, supervisor) {
         };
       },
       approvalTtlMs: 15 * 60_000,
-      approvalDedupeKey: (args, context) => `fleet-secret:${digest([context?.sessionId ?? null, args.key, args.envNames ?? [], args.secretFingerprint ?? args.secretHandle ?? null, args.allowPlaintextFallback === true])}`,
+      approvalDedupeKey: (args, context) => `fleet-secret:${digest([
+        context?.sessionId ?? null,
+        args.key,
+        args.envNames ?? [],
+        args.secretFingerprint ?? args.secretHandle ?? null,
+        args.instruction ?? null,
+        args.queue !== false,
+        args.cleanupAfterUse !== false,
+        args.scrubHistory !== false,
+        args.allowPlaintextFallback === true
+      ])}`,
       summarize: (args) => {
         const vars = Array.isArray(args.envNames) && args.envNames.length ? args.envNames.join(", ") : "secret";
         const modeLabel = args.allowPlaintextFallback === true ? "with plaintext fallback if upload unavailable" : "out-of-band via ephemeral env file";
