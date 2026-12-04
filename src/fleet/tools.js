@@ -29,6 +29,7 @@ const TOOL_NAMES = [
   "fleet_workspaces", "fleet_read_chat", "fleet_repo_status", "fleet_start_session",
   "fleet_batch_cards", "fleet_hierarchy", "fleet_portfolio", "fleet_dispatch_goal", "fleet_sync_themes", "fleet_organize_project",
   "fleet_switch_provider", "fleet_precedents",
+  "fleet_cleanup_candidates", "fleet_request_closeout", "fleet_archive_session",
   ...ACTIVE_WORK_TOOL_NAMES
 ];
 const APPS = { conductor: "Conductor", codex: "Codex" };
@@ -246,6 +247,15 @@ function statusFrom(state, now, { midScan = false, supervisor = null } = {}) {
       }
     })()),
     ...(state.catchUpSummary ? { catchUpSummary: clip(state.catchUpSummary, 240) } : {}),
+    ...((() => {
+      try {
+        if (typeof supervisor?.cleanupSummary !== "function") return {};
+        const cs = supervisor.cleanupSummary();
+        return cs && cs.candidates > 0 ? { cleanupSummary: cs } : {};
+      } catch {
+        return {};
+      }
+    })()),
     threads: rows.slice(0, MAX_THREADS),
     ...(rows.length > MAX_THREADS ? { truncated: rows.length - MAX_THREADS } : {}),
     failedSources: Object.keys(snapshot?.sourceErrors ?? {}),
@@ -463,6 +473,18 @@ export function registerFleetTools(registry, supervisor) {
         defaultPermissionMode: { type: "string", enum: ["bypass", "auto", "ask"], description: "Default permission mode for newly started Paseo sessions ('bypass' = bypassPermissions / full-access)" },
         defaultEffort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max"], description: "Default reasoning effort for newly started Paseo sessions (defaults to 'high' so sessions never silently drop to 'medium')" },
         defaultModel: { type: "string", maxLength: 120, description: "Default model id (e.g. 'claude-opus-5-5', 'gpt-6.2-sol')" },
+        sessionCleanup: {
+          type: "object",
+          description: "Customize finished-session cleanup suggestions and close-out verification checks before archiving coding chats.",
+          properties: {
+            suggestCleanup: { type: "boolean", description: "Whether Supervisor should intuitively suggest cleaning up finished/merged chats when they accumulate (default true)." },
+            closeoutChecks: { type: "array", items: { type: "string", minLength: 1, maxLength: 240 }, maxItems: 10, description: "Replace custom close-out checklist items appended to the default checks (or replacing them when replaceDefaultChecks is true)." },
+            addCloseoutChecks: { type: "array", items: { type: "string", minLength: 1, maxLength: 240 }, maxItems: 10, description: "Append one or more custom close-out checks without wiping existing custom checks." },
+            removeCloseoutChecks: { type: "array", items: { type: "string", minLength: 1, maxLength: 240 }, maxItems: 10, description: "Remove custom close-out checks matching these strings." },
+            replaceDefaultChecks: { type: "boolean", description: "When true and closeoutChecks is non-empty, use closeoutChecks instead of the built-in default close-out checks." }
+          },
+          additionalProperties: false
+        },
         choice: { type: "string", maxLength: 120 },
         vetoSlice: { type: "string", maxLength: 80 },
         vetoActionId: { type: "string", maxLength: 120 }
@@ -544,7 +566,7 @@ export function registerFleetTools(registry, supervisor) {
       limit: Number.isInteger(args?.limit) ? args.limit : 15
     }) });
   if (typeof supervisor.startPaseoSession === "function") registry.register({ name: "fleet_start_session", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Start a new Paseo coding session in a target workspace—either matching an existing thread's exact host and workspace directory via `fromThreadKey` (e.g. 'create a new chat in the same workspace as AI SEO audit'), or by `workspace` / `serverId` + `cwd` (auto-resolved across online Paseo hosts when omitted). Always picks a healthy ready provider/model (never inheriting a broken provider from an older chat) and sends the initial prompt (plus any attached images). NEVER use computer-use tools to create a Paseo chat; always use this tool.",
+    description: "Reuse-first Paseo session launcher: before spawning a new chat, prefer `fleet_search` or `fleet_dispatch_goal` to check for an existing session with relevant context. By default (`forceNew: false`), `fleet_start_session` checks active, idle, and wakeable sleeping Paseo sessions in the target workspace/project for matching PRs, titles, continuations, or strong contextual overlap and reuses the best match instead of spawning a duplicate chat. Pass `forceNew: true` ONLY when you intentionally need a separate parallel session. Always picks a healthy ready provider/model and sends the initial prompt (plus any attached images). NEVER use computer-use tools to create a Paseo chat; always use this tool.",
     parameters: {
       type: "object",
       properties: {
@@ -557,6 +579,7 @@ export function registerFleetTools(registry, supervisor) {
         model: { type: "string", maxLength: 120, description: "Optional model name or alias (defaults to 'claude-opus-5-5' for Claude, 'gpt-6.2-sol' for Codex)" },
         effort: { type: "string", enum: ["minimal", "low", "medium", "high", "xhigh", "max"], description: "Optional reasoning/thinking effort level" },
         modeId: { type: "string", maxLength: 60, description: "Optional Paseo permission mode override (defaults to 'bypassPermissions' on Claude / 'full-access' on Codex unless specified)" },
+        forceNew: { type: "boolean", description: "Bypass contextual session reuse and force creating a brand-new Paseo chat (use only when intentionally starting separate parallel work)." },
         prompt: { type: "string", minLength: 1, maxLength: 4000 },
         attachRecentImages: { type: "boolean", description: "Attach image(s) from an earlier turn in this conversation when none were attached on this turn." }
       },
@@ -565,8 +588,8 @@ export function registerFleetTools(registry, supervisor) {
     },
     prepareApprovalArgs: (args) => fleetStartSessionTarget(supervisor, args),
     approvalTtlMs: CHAT_APPROVAL_TTL_MS,
-    approvalDedupeKey: (args, context) => `fleet-start:${digest([context?.sessionId ?? null, args.fromThreadKey ?? null, args.workspace ?? null, args.cwd ?? null, args.serverId ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.prompt, args.attachRecentImages === true])}`,
-    summarize: (args) => `Start Paseo session in ${args.targetLabel}${args.title ? ` ("${args.title}")` : ""}:\n${clip(args.prompt, 240)}`,
+    approvalDedupeKey: (args, context) => `fleet-start:${digest([context?.sessionId ?? null, args.fromThreadKey ?? null, args.workspace ?? null, args.cwd ?? null, args.serverId ?? null, args.provider ?? null, args.model ?? null, args.effort ?? null, args.forceNew === true, args.prompt, args.attachRecentImages === true])}`,
+    summarize: (args) => `Start Paseo session in ${args.targetLabel}${args.title ? ` ("${args.title}")` : ""}${args.forceNew ? " [force new]" : ""}:\n${clip(args.prompt, 240)}`,
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
       const images = resolveFleetTurnImages(args, context);
@@ -580,6 +603,7 @@ export function registerFleetTools(registry, supervisor) {
         model: args.model ?? null,
         effort: args.effort ?? null,
         modeId: args.modeId ?? null,
+        ...(args.forceNew === true ? { forceNew: true } : {}),
         prompt: args.prompt,
         ...(images ? { images } : {})
       });
@@ -883,6 +907,128 @@ export function registerFleetTools(registry, supervisor) {
       }
     });
   }
+  if (typeof supervisor.listCleanupCandidates === "function") {
+    registry.register({
+      name: "fleet_cleanup_candidates",
+      source: SOURCE,
+      sideEffects: false,
+      untrustedOutput: true,
+      description:
+        "Inspect idle/finished Paseo coding chats eligible for close-out verification and archiving—prioritizing chats created by Supervisor (`createdBySupervisor: true`) and chats whose PRs are merged/closed. Also evaluates fresh close-out replies against live GitHub PR state and returns the owner's customizable close-out checklist.",
+      parameters: {
+        type: "object",
+        properties: {
+          onlyCreatedBySupervisor: { type: "boolean", description: "Only show sessions created by the Supervisor itself." },
+          project: { type: "string", maxLength: 120, description: "Optional project or workspace filter." },
+          includeOpenPrs: { type: "boolean", description: "Include sessions that still have an open PR (default false)." },
+          minIdleMinutes: { type: "integer", minimum: 0, maximum: 43200, description: "Minimum idle age in minutes for non-merged chats (default 10)." },
+          limit: { type: "integer", minimum: 1, maximum: 50 }
+        },
+        additionalProperties: false
+      },
+      handler: async (args = {}) => supervisor.listCleanupCandidates({
+        onlyCreatedBySupervisor: args.onlyCreatedBySupervisor === true,
+        project: typeof args.project === "string" ? args.project.trim() : null,
+        includeOpenPrs: args.includeOpenPrs === true,
+        ...(Number.isInteger(args.minIdleMinutes) ? { minIdleMinutes: args.minIdleMinutes } : {}),
+        ...(Number.isInteger(args.limit) ? { limit: args.limit } : {})
+      })
+    });
+  }
+  if (typeof supervisor.requestSessionCloseout === "function") {
+    registry.register({
+      name: "fleet_request_closeout",
+      source: SOURCE,
+      needsConfirmation: true,
+      supervisorAutoApprove: true,
+      description:
+        "Send a structured close-out verification check to 1–10 idle/finished Paseo coding sessions asking each agent to confirm the owner's customizable close-out checklist (everything merged, nothing left to do, plus any workspace-specific custom checks) and reply with READY_TO_ARCHIVE or NOT_READY.",
+      parameters: {
+        type: "object",
+        properties: {
+          keys: {
+            type: "array",
+            items: { type: "string", minLength: 1, maxLength: KEY_MAX },
+            minItems: 1,
+            maxItems: 10,
+            description: "Paseo session keys (`paseo:<serverId>.<agentId>`) from fleet_cleanup_candidates or fleet_search."
+          },
+          extraChecks: {
+            type: "array",
+            items: { type: "string", minLength: 1, maxLength: 240 },
+            maxItems: 10,
+            description: "Optional extra one-off close-out items to include in addition to the owner's saved close-out checklist."
+          },
+          note: { type: "string", maxLength: 300, description: "Optional short owner note to include in the close-out prompt." }
+        },
+        required: ["keys"],
+        additionalProperties: false
+      },
+      prepareApprovalArgs: (args) => fleetCloseoutTarget(supervisor, args),
+      approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+      approvalDedupeKey: (args, context) => `fleet-closeout:${digest([context?.sessionId ?? null, args.keys, args.extraChecks ?? [], args.note ?? null])}`,
+      summarize: (args) => `Send close-out check to ${args.keys.length} session${args.keys.length === 1 ? "" : "s"} (${args.preview})`,
+      handler: async (args, context) => {
+        if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
+        return supervisor.requestSessionCloseout({
+          keys: args.keys,
+          extraChecks: args.extraChecks ?? [],
+          note: args.note ?? null
+        });
+      }
+    });
+  }
+  if (typeof supervisor.archiveSessions === "function") {
+    registry.register({
+      name: "fleet_archive_session",
+      source: SOURCE,
+      needsConfirmation: true,
+      supervisorAutoApprove: true,
+      ownerConfirm: (args) => {
+        if (args?.action === "unarchive") return false;
+        if (args?.force === true) return "Force-archiving bypasses running, open-PR, and close-out guards; confirm explicitly.";
+        if (args?.requireCloseout === false) return "Archiving without close-out verification requires explicit confirmation.";
+        return false;
+      },
+      description:
+        "Archive (or restore with `action: 'unarchive'`) 1–20 Paseo coding sessions. By default (`requireCloseout: true`, `force: false`), strictly refuses to archive running sessions, sessions with open unmerged PRs, self sessions, or sessions that have not passed close-out verification via `fleet_request_closeout` + live GitHub truth.",
+      parameters: {
+        type: "object",
+        properties: {
+          keys: {
+            type: "array",
+            items: { type: "string", minLength: 1, maxLength: KEY_MAX },
+            minItems: 1,
+            maxItems: 20,
+            description: "Paseo session keys (`paseo:<serverId>.<agentId>`) to archive or restore."
+          },
+          action: { type: "string", enum: ["archive", "unarchive"], description: "'archive' (default) or 'unarchive' to restore an archived session." },
+          requireCloseout: { type: "boolean", description: "Require verified close-out reply matching the active close-out checklist before archiving (default true)." },
+          force: { type: "boolean", description: "Bypass running/open-PR/close-out guards (always requires explicit owner confirmation)." }
+        },
+        required: ["keys"],
+        additionalProperties: false
+      },
+      prepareApprovalArgs: (args) => fleetArchiveTarget(supervisor, args),
+      approvalTtlMs: CHAT_APPROVAL_TTL_MS,
+      approvalDedupeKey: (args, context) => `fleet-archive:${digest([context?.sessionId ?? null, args.action, args.keys, args.force === true, args.requireCloseout !== false])}`,
+      summarize: (args) => {
+        const verb = args.action === "unarchive" ? "Restore archived" : (args.force ? "Force-archive" : "Archive");
+        const suffix = args.action === "archive" && args.requireCloseout === false && !args.force ? " [without close-out check]" : "";
+        return `${verb} ${args.keys.length} Paseo session${args.keys.length === 1 ? "" : "s"}${suffix}: ${args.preview}`;
+      },
+      handler: async (args, context) => {
+        if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
+        return supervisor.archiveSessions({
+          keys: args.keys,
+          action: args.action,
+          force: args.force === true,
+          requireCloseout: args.requireCloseout !== false,
+          confirmed: true
+        });
+      }
+    });
+  }
   registerActiveWorkTools(registry, supervisor, { source: SOURCE });
 }
 
@@ -1035,6 +1181,8 @@ async function fleetStartSessionTarget(supervisor, args = {}) {
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
+    ...(modeId ? { modeId } : {}),
+    ...(args?.forceNew === true ? { forceNew: true } : {}),
     ...(args?.attachRecentImages === true ? { attachRecentImages: true } : {}),
     prompt,
     targetLabel: clip(workspace || cwd || fromThreadKey || "workspace", 80)
@@ -1370,6 +1518,33 @@ function fleetPreferenceTarget(args = {}) {
     patch.defaultModel = args.defaultModel.trim();
     labels.push(`defaultModel=${patch.defaultModel}`);
   }
+  if (args?.sessionCleanup && typeof args.sessionCleanup === "object" && !Array.isArray(args.sessionCleanup)) {
+    const sc = args.sessionCleanup;
+    const scPatch = {};
+    if (typeof sc.suggestCleanup === "boolean") {
+      scPatch.suggestCleanup = sc.suggestCleanup;
+      labels.push(`suggestCleanup=${sc.suggestCleanup}`);
+    }
+    if (typeof sc.replaceDefaultChecks === "boolean") {
+      scPatch.replaceDefaultChecks = sc.replaceDefaultChecks;
+      labels.push(`replaceDefaultChecks=${sc.replaceDefaultChecks}`);
+    }
+    if (Array.isArray(sc.closeoutChecks)) {
+      scPatch.closeoutChecks = sc.closeoutChecks.filter((s) => typeof s === "string" && s.trim()).slice(0, 10).map((s) => clip(s.trim(), 240));
+      labels.push(`closeoutChecks=${scPatch.closeoutChecks.length}`);
+    }
+    if (Array.isArray(sc.addCloseoutChecks)) {
+      scPatch.addCloseoutChecks = sc.addCloseoutChecks.filter((s) => typeof s === "string" && s.trim()).slice(0, 10).map((s) => clip(s.trim(), 240));
+      if (scPatch.addCloseoutChecks.length) labels.push(`+closeoutChecks=${scPatch.addCloseoutChecks.length}`);
+    }
+    if (Array.isArray(sc.removeCloseoutChecks)) {
+      scPatch.removeCloseoutChecks = sc.removeCloseoutChecks.filter((s) => typeof s === "string" && s.trim()).slice(0, 10).map((s) => clip(s.trim(), 240));
+      if (scPatch.removeCloseoutChecks.length) labels.push(`-closeoutChecks=${scPatch.removeCloseoutChecks.length}`);
+    }
+    if (Object.keys(scPatch).length > 0) {
+      patch.sessionCleanup = scPatch;
+    }
+  }
   if (typeof args?.choice === "string" && args.choice.trim()) {
     patch.choice = args.choice.trim();
     labels.push(patch.choice);
@@ -1382,8 +1557,63 @@ function fleetPreferenceTarget(args = {}) {
     patch.vetoActionId = args.vetoActionId.trim();
     labels.push(`veto:${patch.vetoActionId}`);
   }
-  if (!labels.length) throw new Error("Provide autoApprove, cadence, choice, vetoSlice, or vetoActionId.");
+  if (!labels.length) throw new Error("Provide autoApprove, cadence, sessionCleanup, choice, vetoSlice, or vetoActionId.");
   return { patch, summaryLabel: clip(labels.join(", "), 120) };
+}
+
+function summarizeSessionKeys(supervisor, keys = []) {
+  const rows = readState(supervisor).snapshot?.threads ?? [];
+  const byKey = new Map(rows.filter((r) => r?.key).map((r) => [r.key, r]));
+  const labels = keys.slice(0, 4).map((key) => {
+    const t = supervisor?.lastThreads?.get?.(key) ?? supervisor?.knownThreads?.get?.(key) ?? byKey.get(key) ?? null;
+    return clip(t?.title || t?.workspace || key, 48);
+  });
+  const suffix = keys.length > 4 ? ` +${keys.length - 4} more` : "";
+  return `${labels.join(", ")}${suffix}`;
+}
+
+function normalizePaseoKeyList(rawKeys, maxItems) {
+  const unique = [...new Set(
+    (Array.isArray(rawKeys) ? rawKeys : [])
+      .filter((k) => typeof k === "string" && k.trim())
+      .map((k) => k.trim())
+  )];
+  if (unique.length === 0) throw new Error("Provide at least one Paseo session key (`paseo:<serverId>.<agentId>`).");
+  if (unique.length > maxItems) throw new Error(`At most ${maxItems} session keys allowed per call.`);
+  for (const key of unique) {
+    if (!key.startsWith("paseo:")) {
+      throw new Error(`Unsupported session key "${clip(key, 80)}": only Paseo sessions (\`paseo:<serverId>.<agentId>\`) are supported.`);
+    }
+  }
+  return unique;
+}
+
+function fleetCloseoutTarget(supervisor, args = {}) {
+  const keys = normalizePaseoKeyList(args?.keys, 10);
+  const extraChecks = Array.isArray(args?.extraChecks)
+    ? args.extraChecks.filter((s) => typeof s === "string" && s.trim()).slice(0, 10).map((s) => clip(s.trim(), 240))
+    : [];
+  const note = typeof args?.note === "string" && args.note.trim() ? clip(args.note.trim(), 300) : null;
+  return {
+    keys,
+    ...(extraChecks.length ? { extraChecks } : {}),
+    ...(note ? { note } : {}),
+    preview: summarizeSessionKeys(supervisor, keys)
+  };
+}
+
+function fleetArchiveTarget(supervisor, args = {}) {
+  const keys = normalizePaseoKeyList(args?.keys, 20);
+  const action = args?.action === "unarchive" ? "unarchive" : "archive";
+  const force = args?.force === true;
+  const requireCloseout = args?.requireCloseout !== false;
+  return {
+    keys,
+    action,
+    force,
+    requireCloseout,
+    preview: summarizeSessionKeys(supervisor, keys)
+  };
 }
 
 function fleetClickTarget(supervisor, args = {}) {

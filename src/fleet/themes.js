@@ -4,6 +4,7 @@
 
 import { SUPERVISOR_PREFIX, clampText, isThreadKey, parsePaseoThreadKey, redactSecrets, shortHash } from "./contracts.js";
 import { evaluateSessionRoutability, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
+import { searchFleet } from "./search.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, matchGoalWithDecisions } from "./decisions-gate.js";
 import { hostApi, isLocalPaseoUrl, withPaseo } from "./sources/paseo.js";
 
@@ -1214,15 +1215,155 @@ export async function dispatchManagerGoal(
     }
   }
 
+  // Also recall existing sessions via in-memory BM25 search over titles,
+  // metadata, and cached recent messages so sessions with generic titles (or
+  // wakeable sleeping Paseo sessions) that already hold relevant context are
+  // discovered and reused before spawning a new chat.
+  const searchBoosts = new Map();
+  if (normalizedMode !== "force_new" && cleanGoal.trim()) {
+    try {
+      const knownPool = new Map([
+        ...(supervisor?.knownThreads ?? []),
+        ...(supervisor?.lastThreads ?? [])
+      ]);
+      const stateForSearch = supervisor?.getState?.() ?? { snapshot: supervisor?.store?.snapshot ?? null };
+      const searchHit = searchFleet(stateForSearch, {
+        query: cleanGoal.slice(0, 300),
+        limit: 12,
+        natural: true,
+        includeScores: true
+      }, knownPool);
+      const normalizeRepoSlug = (raw) => {
+        if (typeof raw !== "string") return null;
+        const cleaned = raw
+          .trim()
+          .replace(/^https?:\/\/github\.com\//i, "")
+          .replace(/\.git$/i, "")
+          .replace(/^\/+|\/+$/g, "");
+        const match = cleaned.match(/^([a-z0-9_.-]+\/[a-z0-9_.-]+)$/i);
+        return match ? match[1].toLowerCase() : null;
+      };
+      const sessionCanonicalRepo = (th, hitRow = null) => {
+        const direct = normalizeRepoSlug(th?.repo ?? th?.meta?.repo ?? hitRow?.repo ?? null);
+        if (direct) return direct;
+        const refRepos = new Set();
+        for (const ref of Array.isArray(th?.prRefs) ? th.prRefs : []) {
+          const slug = normalizeRepoSlug(String(ref ?? "").split("#")[0]);
+          if (slug) refRepos.add(slug);
+        }
+        return refRepos.size === 1 ? [...refRepos][0] : null;
+      };
+      const targetRepos = new Set();
+      const addRepo = (raw) => {
+        const slug = normalizeRepoSlug(raw);
+        if (slug) targetRepos.add(slug);
+      };
+      addRepo(targetProject.repo);
+      for (const pr of Array.isArray(targetProject.referencedPrs) ? targetProject.referencedPrs : []) {
+        addRepo(String(typeof pr === "string" ? pr : pr?.ref ?? "").split("#")[0]);
+      }
+      for (const s of [...allSessions, ...waitingSessions]) {
+        addRepo(s?.repo);
+        const k = s?.key ? knownPool.get(s.key) : null;
+        if (k) addRepo(sessionCanonicalRepo(k));
+      }
+      const otherProjectRepos = new Set();
+      const foreignProjectKeys = new Set();
+      for (const p of Array.isArray(hierarchy.projects) ? hierarchy.projects : []) {
+        if (!p || p.id === targetProject.id) continue;
+        const pRepo = normalizeRepoSlug(p.repo);
+        if (pRepo) otherProjectRepos.add(pRepo);
+        for (const t of Array.isArray(p.themes) ? p.themes : []) {
+          for (const s of Array.isArray(t?.sessions) ? t.sessions : []) {
+            if (s?.key) {
+              foreignProjectKeys.add(s.key);
+              const fk = knownPool.get(s.key);
+              const fRepo = fk ? sessionCanonicalRepo(fk) : null;
+              if (fRepo && !targetRepos.has(fRepo)) otherProjectRepos.add(fRepo);
+            }
+          }
+        }
+      }
+      const targetNames = new Set(
+        [
+          targetProject.id,
+          targetProject.name,
+          ...[...targetRepos].map((r) => r.split("/").pop())
+        ]
+          .filter(Boolean)
+          .map((v) => String(v).trim().toLowerCase())
+      );
+      for (const hit of searchHit?.scoredResults ?? []) {
+        if (!hit?.key || waitingKeys.has(hit.key) || foreignProjectKeys.has(hit.key)) continue;
+        const known = knownPool.get(hit.key) ?? null;
+        if (!known) continue;
+        const knownRepo = sessionCanonicalRepo(known, hit);
+        // Reject sessions with a conflicting canonical repository before applying
+        // workspace-name matching (e.g. a session in `other/website` whose workspace
+        // happens to be named `api` must never be recalled for `acme/api`).
+        if (targetRepos.size > 0 && knownRepo && !targetRepos.has(knownRepo)) continue;
+        if (targetRepos.size === 0 && knownRepo && otherProjectRepos.has(knownRepo)) continue;
+        const repoMatched = Boolean(targetRepos.size > 0 && knownRepo && targetRepos.has(knownRepo));
+        if (!repoMatched) {
+          const explicitProj = String(known.project ?? hit.project ?? "").trim().toLowerCase();
+          if (explicitProj && !targetNames.has(explicitProj)) continue;
+          const hitProjNames = [
+            explicitProj || null,
+            hit.workspace,
+            known.workspace,
+            knownRepo ? knownRepo.split("/").pop() : null
+          ].filter(Boolean).map((v) => String(v).trim().toLowerCase());
+          if (!hitProjNames.some((n) => targetNames.has(n))) continue;
+        }
+        const routability = evaluateSessionRoutability(known, supervisor);
+        if (routability.archived || !routability.wakeable || routability.state === "error") continue;
+        if (themeFilter) {
+          const candidateTheme = inferSessionTheme(known, targetProject.name);
+          const candId = String(candidateTheme?.id ?? "").toLowerCase();
+          const candName = String(candidateTheme?.name ?? "").toLowerCase();
+          if (!candidateTheme || (candId !== themeFilter && !candName.includes(themeFilter))) continue;
+        }
+        const boost = Math.min(0.24, Math.max(0.06, (Number(hit.score) || 0) * 0.015));
+        searchBoosts.set(hit.key, Math.max(searchBoosts.get(hit.key) ?? 0, boost));
+        if (!seenKeys.has(hit.key)) {
+          const isKnownBlocked = routability.blockedOnPermission || routability.state === "waiting";
+          const recalledSession = {
+            key: hit.key,
+            title: known.title || hit.title || hit.key,
+            workspace: known.workspace || targetProject.name,
+            theme: inferSessionTheme(known, targetProject.name).name || inferredTheme.name,
+            state: isKnownBlocked ? "waiting" : routability.state,
+            blockedOnPermission: isKnownBlocked,
+            host: known.meta?.host || known.meta?.serverId || hit.host || "local",
+            serverId: known.meta?.serverId || "local",
+            cwd: known.cwd || known.meta?.paseoCwd || null,
+            prRefs: known.prRefs ?? (hit.prRef ? [hit.prRef] : []),
+            snippet: hit.snippet || known.lastAgentText || "",
+            lastActivityAt: known.lastActivityAt || hit.lastActivityAt || null
+          };
+          if (isKnownBlocked) {
+            waitingKeys.add(hit.key);
+            waitingSessions.push(recalledSession);
+          } else {
+            seenKeys.add(hit.key);
+            allSessions.push(recalledSession);
+          }
+        }
+      }
+    } catch { /* best-effort BM25 recall */ }
+  }
+
   const preRanked = allSessions
     .map((s) => {
       const surfaceText = [s.title, s.workspace, s.theme, ...(s.prRefs ?? []), s.snippet].filter(Boolean).join(" ");
       const baseSurface = lexicalSimilarity(cleanGoal, goalTerms, surfaceText, s);
       const awBoost = activeWorkBoosts.get(s.key) ?? 0;
+      const searchBoost = searchBoosts.get(s.key) ?? 0;
       return {
         session: s,
-        surfaceScore: Math.min(1, baseSurface + awBoost),
+        surfaceScore: Math.min(1, baseSurface + awBoost + searchBoost),
         activeWorkBoost: awBoost,
+        searchBoost,
         recentContext: s.snippet ?? "",
         transcriptMessages: []
       };
@@ -1253,7 +1394,7 @@ export async function dispatchManagerGoal(
     const prBoost = goalPrNumbers.size > 0 && [...goalPrNumbers].some((n) => sessionPrNumbers.has(n)) ? 0.85 : 0;
     entry.prBoost = prBoost;
     const rawLex = lexicalSimilarity(cleanGoal, goalTerms, combinedText, entry.session);
-    entry.lexicalScore = Math.min(1, Math.max(entry.surfaceScore, rawLex + (entry.activeWorkBoost ?? 0), prBoost));
+    entry.lexicalScore = Math.min(1, Math.max(entry.surfaceScore, rawLex + (entry.activeWorkBoost ?? 0) + (entry.searchBoost ?? 0), prBoost));
     entry.decisionProb = null;
   }
 
@@ -1471,6 +1612,7 @@ export async function dispatchManagerGoal(
         effort,
         modeId,
         images,
+        forceNew: normalizedMode === "force_new",
         factory
       })
     : startPaseoSession(supervisor, {
@@ -1484,7 +1626,8 @@ export async function dispatchManagerGoal(
         effort,
         modeId,
         images,
-      factory
+        forceNew: normalizedMode === "force_new",
+        factory
     }));
 
   if (created?.status === "blocked") {

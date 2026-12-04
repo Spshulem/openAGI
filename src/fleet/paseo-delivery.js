@@ -600,6 +600,7 @@ export async function failoverPaseoSessionProvider({
       config: createConfig,
       cwd,
       title: baseTitle,
+      labels: { "openagi.created_by": "supervisor" },
       prompt
     });
     if (!created?.id) {
@@ -662,6 +663,7 @@ async function recoverDisconnectedPaseoSession({ api, agent, thread, baselineEnt
     config: createConfig,
     cwd,
     title: baseTitle,
+    labels: { "openagi.created_by": "supervisor" },
     prompt: recoveryPrompt
   });
   if (!created?.id) return null;

@@ -1293,6 +1293,19 @@ export function searchFleet(state, { query, limit = 20, natural = false, include
     const exactBonus = allRawMatch ? 6 : 0;
     const coverageBonus = matchedTerms > 1 ? matchedTerms * 2.5 : 0;
 
+    const createdBySupervisor = Boolean(
+      state?.createdSessions?.[doc.row.key]
+      || doc.cached?.meta?.agentLabels?.["openagi.created_by"] === "supervisor"
+      || doc.row?.createdBySupervisor
+    );
+    const reusable = Boolean(
+      !doc.row.archived
+      && doc.row.state !== "archived"
+      && doc.row.state !== "excluded"
+      && doc.row.agentStatus !== "error"
+      && (doc.row.kind === "paseo" || doc.row.live)
+    );
+
     matches.push({
       key: doc.row.key,
       // Source, project and host context, so a client (the Mac's Command-K
@@ -1308,6 +1321,8 @@ export function searchFleet(state, { query, limit = 20, natural = false, include
       prTitle: doc.prTitle ?? null,
       live: Boolean(doc.row.live || doc.row.agentStatus === "running"),
       state: doc.row.state ?? "unknown",
+      createdBySupervisor,
+      reusable,
       lastActivityAt: doc.row.lastActivityAt ?? null,
       snippet: bounded(snippetLine, 500),
       openChat: doc.row.openChat ?? null,
