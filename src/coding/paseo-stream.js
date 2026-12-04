@@ -355,7 +355,9 @@ export class PaseoStreamBridge {
             await api.respondPermission(agentId, perm.id, response);
             return { behavior: response.behavior };
           }
-          const agentRef = typeof this.client?.agent === "function" ? this.client.agent(agentId) : null;
+          const agentRef = typeof this.client?.agents?.ref === "function"
+            ? this.client.agents.ref(agentId)
+            : (typeof this.client?.agent === "function" ? this.client.agent(agentId) : null);
           if (typeof agentRef?.respondToPermission === "function") {
             await agentRef.respondToPermission({ requestId: perm.id, response });
             return { behavior: response.behavior };
@@ -381,12 +383,26 @@ export class PaseoStreamBridge {
         if (!this.client || !this.connected) {
           throw new Error("Paseo stream client is not connected.");
         }
-        const res = await this.client.agents.sendPrompt(agentId, {
-          prompt: text,
-          clientMessageId: requestId,
-          activeTurnBehavior
-        });
-        return { receipt: res, replyText: res?.replyText ?? null };
+        if (typeof this.client.agents?.ref === "function") {
+          const handle = this.client.agents.ref(agentId);
+          if (typeof handle?.send === "function") {
+            const sendOpts = {
+              activeTurnBehavior,
+              ...(requestId ? { messageId: requestId } : {})
+            };
+            const res = await handle.send(text, sendOpts);
+            return { receipt: res ?? { accepted: true, agentId }, replyText: res?.replyText ?? res?.text ?? null };
+          }
+        }
+        if (typeof this.client.agents?.sendPrompt === "function") {
+          const res = await this.client.agents.sendPrompt(agentId, {
+            prompt: text,
+            clientMessageId: requestId,
+            activeTurnBehavior
+          });
+          return { receipt: res, replyText: res?.replyText ?? null };
+        }
+        throw new Error("Paseo client does not support agents.ref(id).send or agents.sendPrompt.");
       },
       interruptTurn: async ({ chat }) => {
         if (!this.canHandleChat(chat)) {

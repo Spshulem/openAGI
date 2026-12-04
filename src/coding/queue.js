@@ -268,10 +268,12 @@ export class CodingChatQueue {
     const digest = digestFor(cleanText);
     const items = this._items(chatId);
 
-    // Idempotent retry check: same requestId + same digest returns existing receipt!
+    // Idempotent retry check: same requestId + same original submission digest returns existing receipt
+    // even if another device edited the queued message text in the meantime!
     const existing = items.find((i) => i.requestId === requestId);
     if (existing) {
-      if (existing.digest !== digest) {
+      const originalDigest = existing.submissionDigest ?? existing.digest;
+      if (originalDigest !== digest) {
         throw new CodingQueueError("request_id_conflict", 409, "requestId already used for different message text.");
       }
       return { receipt: this.list(chatId).find((i) => i.requestId === requestId), deduped: true };
@@ -288,6 +290,7 @@ export class CodingChatQueue {
       chatId,
       text: cleanText,
       digest,
+      submissionDigest: digest,
       senderDevice,
       status: "queued",
       revision: 1,
@@ -361,6 +364,7 @@ export class CodingChatQueue {
     if (!cleanText) throw new CodingQueueError("empty_message", 400, "Message text is required.");
 
     const prev = { ...item };
+    if (!item.submissionDigest) item.submissionDigest = item.digest;
     item.text = cleanText;
     item.digest = digestFor(cleanText);
     item.status = "queued";

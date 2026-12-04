@@ -2947,3 +2947,101 @@ test("PR #428 round-22 regressions: queue holdForEdit, edit, remove, and sendNow
   await queue.drain("chat_r22");
   assert.deepEqual(dispatchedTexts, ["original accepted message"]);
 });
+
+test("PR #428 round-23 regressions: subdirectory non-ASCII secret diffs excluded, Paseo SDK agents.ref(id).send used, and queue edit preserves submissionDigest", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-slice3-r23-"));
+  const store = new CodingStore({ dataDir: path.join(tmp, "data") });
+  await store.ready;
+  t.after(() => {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // 1. readWorktreeDiff() called from a non-ASCII repo subdirectory excludes tracked auth.json!
+  const repoDir = path.join(tmp, "sub-secret-repo");
+  const subDir = path.join(repoDir, "配置");
+  fs.mkdirSync(subDir, { recursive: true });
+  execFileSync("git", ["init"], { cwd: repoDir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+  fs.writeFileSync(path.join(subDir, "auth.json"), JSON.stringify({ refresh_token: "old_sub_secret_23" }));
+  fs.writeFileSync(path.join(subDir, "note.txt"), "before\n");
+  execFileSync("git", ["add", "."], { cwd: repoDir });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+  fs.writeFileSync(path.join(subDir, "auth.json"), JSON.stringify({ refresh_token: "new_sub_secret_23" }));
+  fs.writeFileSync(path.join(subDir, "note.txt"), "after\n");
+
+  const diffRes = await readWorktreeDiff({ cwd: subDir });
+  assert.equal(diffRes.ok, true);
+  assert.ok(!diffRes.diff.includes("old_sub_secret_23"), `old secret leaked from subdir diff: ${diffRes.diff}`);
+  assert.ok(!diffRes.diff.includes("new_sub_secret_23"), `new secret leaked from subdir diff: ${diffRes.diff}`);
+  assert.match(diffRes.diff, /\+after/);
+
+  // 2. PaseoStreamBridge delivers turns & permissions via @getpaseo/client@0.18.1 `agents.ref(id).send()` & `respondToPermission()`!
+  const proj = store.upsertProject({ name: "PaseoSdk23", rootPath: repoDir, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: repoDir });
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Paseo SDK 0.18.1 Handle",
+    executionState: "linked_live",
+    executionBinding: { runner: "paseo", hostNodeId: "local", externalRef: "local.ag_sdk_23", mode: "linked_live" },
+    provenance: [{ sourceKind: "paseo", hostNodeId: "local", externalId: "local.ag_sdk_23", role: "primary_writer" }]
+  });
+  const sdkCalls = [];
+  const aprStore = new CodingApprovalStore({ dir: path.join(tmp, "apr-23") });
+  const bridge = new PaseoStreamBridge({
+    store,
+    approvalStore: aprStore,
+    hostNodeId: "local",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    clientFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      agents: {
+        ref: (id) => ({
+          send: async (text, opts) => { sdkCalls.push({ op: "send", id, text, opts }); },
+          respondToPermission: async (payload) => { sdkCalls.push({ op: "perm", id, payload }); }
+        })
+      }
+    })
+  });
+  await bridge.connect();
+  t.after(() => bridge.close());
+
+  const runner = bridge.asWriteRunner();
+  await runner.sendTurn({ chat, requestId: "req_sdk_23", text: "Hello pinned SDK", activeTurnBehavior: "queue" });
+  assert.equal(sdkCalls.length, 1);
+  assert.equal(sdkCalls[0].op, "send");
+  assert.equal(sdkCalls[0].id, "ag_sdk_23");
+  assert.equal(sdkCalls[0].text, "Hello pinned SDK");
+  assert.equal(sdkCalls[0].opts.messageId, "req_sdk_23");
+  assert.equal(sdkCalls[0].opts.activeTurnBehavior, "queue");
+
+  await bridge.handleStreamFrame({
+    type: "permission_request",
+    agentId: "ag_sdk_23",
+    permission: { id: "perm_sdk_23", title: "Allow SDK tool" }
+  });
+  await aprStore.resolve("apr_paseo_perm_sdk_23", { decision: "approve", decidedBy: "mac" });
+  assert.equal(sdkCalls.length, 2);
+  assert.equal(sdkCalls[1].op, "perm");
+  assert.equal(sdkCalls[1].payload.requestId, "perm_sdk_23");
+
+  // 3. Queue edit preserves original submissionDigest so retrying original POST with same requestId dedupes (not 409)!
+  const queue = new CodingChatQueue({
+    dir: path.join(tmp, "queue-r23"),
+    writeRouter: { sendTurn: async () => ({ ok: true }) }
+  });
+  const enq1 = queue.enqueue("chat_r23", { requestId: "req_idem_23", text: "Original Text A" });
+  queue.edit("chat_r23", "req_idem_23", { text: "Edited Text B", expectedRevision: enq1.receipt.revision });
+  const retryA = queue.enqueue("chat_r23", { requestId: "req_idem_23", text: "Original Text A" });
+  assert.equal(retryA.deduped, true, "retrying original submission A after edit to B must return existing receipt");
+  assert.equal(retryA.receipt.text, "Edited Text B");
+  assert.throws(
+    () => queue.enqueue("chat_r23", { requestId: "req_idem_23", text: "Edited Text B" }),
+    (err) => err.code === "request_id_conflict" && err.status === 409
+  );
+});

@@ -25,7 +25,7 @@ async function gitReadOnly(cwd, args, { maxBuffer = 2 * 1024 * 1024 } = {}) {
 
 function gitReadOnlyBounded(cwd, args, { maxCaptureBytes = MAX_DIFF_BYTES * 2, timeoutMs = 15_000 } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", ["--no-optional-locks", ...args], {
+    const child = spawn("git", ["--no-optional-locks", "-c", "core.quotepath=false", ...args], {
       cwd,
       env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
       stdio: ["ignore", "pipe", "pipe"]
@@ -212,7 +212,7 @@ export async function readWorktreeDiff({ cwd, maxBytes = MAX_DIFF_BYTES } = {}) 
     }
   }
   const pathspecArgs = excludedSecretPaths.size > 0
-    ? ["--", ".", ...[...excludedSecretPaths].map((p) => `:(exclude,literal)${p}`)]
+    ? ["--", ".", ...[...excludedSecretPaths].map((p) => `:(top,exclude,literal)${p}`)]
     : [];
 
   const limit = Math.max(4096, Math.min(MAX_DIFF_BYTES, Number(maxBytes) || MAX_DIFF_BYTES));
