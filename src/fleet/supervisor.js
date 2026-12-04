@@ -5856,7 +5856,11 @@ export class FleetSupervisor {
         const route = cooldownOk ? chooseRoute(thread, "auto", this.lastDelivery) : null;
         if (!route) continue;
         removePassiveCompletionAsk(thread.key);
-        const matchedHabit = this.historyMiner.matchHabitForThread(thread, { precedentStore: this.precedentMemory });
+        const matchedHabit = this.historyMiner.matchHabitForThread(thread, {
+          precedentStore: this.precedentMemory,
+          contract,
+          activeGoal
+        });
         const messageHash = shortHash(verdict.continuationMessage);
         decisions.push({
           threadKey: thread.key,
@@ -5887,7 +5891,11 @@ export class FleetSupervisor {
       // mined owner workflow habits (e.g. after-fix verify/PR, QA bugfix loop)
       // while honoring ActiveWork permissions, cooldowns, and Hard Red Lines.
       if (verdict.verdict === "waiting" && activeGoalAllowsAutoContinue && this.mode === "auto" && allowsAutonomousPaseoAction(thread, config)) {
-        const matchedHabit = this.historyMiner.matchHabitForThread(thread, { precedentStore: this.precedentMemory });
+        const matchedHabit = this.historyMiner.matchHabitForThread(thread, {
+          precedentStore: this.precedentMemory,
+          contract,
+          activeGoal
+        });
         if (matchedHabit?.matched && matchedHabit.directive) {
           const ledger = store.ledgerFor(thread.key);
           const lastNudgeMs = Math.max(

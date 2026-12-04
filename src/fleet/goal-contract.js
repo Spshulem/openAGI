@@ -33,9 +33,12 @@ const DEPLOY_NOT_STARTED_RE = /\b(?:deploy(?:ment)?\s+(?:has\s+not\s+started|has
 const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|verified\s+(?:end[- ]to[- ]end|on\s+staging|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
 const QA_BUGS_FOUND_RE = /\b(?:qa\s+(?:found|caught|failed|hit)|(?<!\b(?:0|zero|no)\s+)(?:bugs?|regressions?)\s+(?:found|remaining|during\s+qa)|failed\s+(?:on\s+staging|during\s+qa|live\s+qa)|still\s+broken\s+on\s+staging|regression\s+found\s+in\s+qa)\b/i;
 const GLOBAL_ROLLOUT_DONE_RE = /\b(?:enabled|turned\s+on|rolled\s+out)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)\b/i;
-const SUBMISSION_WAITING_FOR_REVIEW_RE = /\b(?:waiting\s+for\s+review|submitted\s+(?:for|to)\s+(?:app\s+store|play\s+store|slack|testflight)?\s*review|resubmitted\s+(?:to|for)\s+(?:slack|app\s+store|play\s+store)|uploaded\s+to\s+testflight\b[^.!?\n]{0,60}\b(?:valid|ready|distributed|internal))\b/i;
+const GLOBAL_ROLLOUT_NEGATED_PREFIX_RE = /\b(?:not(?:\s+yet)?|hasn['’]?t|haven['’]?t|wasn['’]?t|isn['’]?t|aren['’]?t|won['’]?t|didn['’]?t|never|cannot|can['’]?t|awaiting|pending|ready\s+to|before|still\s+needs?\s+to|needs?\s+(?:owner\s+)?(?:approval|sign-?off)|should\s+not|will\s+not)\b/i;
+const PUBLIC_STORE_INTENT_RE = /\b(?:app\s+store|play\s+store|slack\s+(?:marketplace|app\s+directory|submission)|resubmit\s+(?:your\s+)?app|submit\s+(?:for|to)\s+(?:app\s+store\s+|play\s+store\s+|slack\s+)?review|waiting\s+for\s+review)\b/i;
+const PUBLIC_STORE_SUBMITTED_RE = /\b(?:waiting\s+for\s+review|submitted\s+(?:for|to)\s+(?:app\s+store|play\s+store|slack)\s*review|submitted\s+for\s+review|resubmitted\s+(?:to|for)\s+(?:slack|app\s+store|play\s+store))\b/i;
+const TESTFLIGHT_UPLOAD_VALID_RE = /\buploaded\s+to\s+testflight\b[^.!?\n]{0,80}\b(?:valid|ready|distributed|internal)\b/i;
 const SUBMISSION_INCOMPLETE_RE = /\b(?:jobs?\s+were\s+skipped|no\s+(?:retry\s+)?upload\s+occurred|still\s+shows?\s+[“"'`]?resubmit\s+your\s+app|not\s+(?:yet\s+)?submitted|screenshots?\s+(?:are\s+)?(?:missing|not\s+(?:yet\s+)?(?:captured|updated|uploaded))|archive\s+(?:was\s+)?skipped|upload\s+(?:was\s+)?skipped|has\s+not\s+been\s+(?:submitted|uploaded|resubmitted)|remains?\s+unsubmitted)\b/i;
-const SUBMISSION_READY_TO_SUBMIT_RE = /\b(?:screenshots?\s+(?:are\s+)?(?:ready|uploaded|updated)\s+and\s+(?:build|package)\s+(?:is\s+)?ready|build\s+(?:is\s+)?(?:ready|uploaded|valid)\s+for\s+(?:store\s+)?(?:submission|review)|ready\s+to\s+(?:submit|resubmit)\s+(?:for|to)\s+(?:app\s+store|play\s+store|slack)?\s*review)\b/i;
+const SUBMISSION_READY_TO_SUBMIT_RE = /\b(?:screenshots?\s+(?:are\s+)?(?:ready|uploaded|updated)\s+and\s+(?:build|package)\s+(?:is\s+)?ready|build\s+(?:is\s+)?(?:ready|uploaded|valid)\s+for\s+(?:store\s+)?(?:submission|review)|ready\s+to\s+(?:submit|resubmit)\s+(?:for|to)\s+(?:app\s+store|play\s+store|slack)?\s*review|(?:app\s+store|play\s+store|slack|store)\s+(?:re)?submission\s+(?:still\s+)?(?:requires?|needs?|awaits?)\s+(?:your|owner)\s+(?:approval|sign-?off|review|go[- ]?ahead))\b/i;
 const PR_MERGED_TEXT_RE = /\b(?:squash[- ]?merged|merged\s+(?:into\s+main|cleanly|pr\s*#?\d+)|pr\s*#?\d+\s+(?:is\s+)?merged)\b/i;
 const CI_VERIFIED_RE = /\b(?:ci\s+(?:is\s+)?green|all\s+(?:\d+\s+)?(?:tests?|checks?|suites?)\s+pass(?:ed|ing)?|pr\s*#?\d+\s+(?:opened|updated|ready))\b/i;
 const CONFUSED_OR_FRUSTRATED_RE = /\b(?:i['’]?m\s+(?:confused|unsure|stuck|not\s+sure\s+which)|unclear\s+which\s+(?:direction|approach|option)|contradictory\s+requirements?|need\s+(?:your|owner)\s+(?:clarification|guidance|direction)\s+before\s+continuing)\b/i;
@@ -50,8 +53,41 @@ const OWNER_UNLOCK_BLOCK_RE = new RegExp([
 
 const FULL_GOAL_DONE_RE = /\b(?:all\s+(?:in[- ]scope\s+)?(?:goals?|milestones?|benchmarks?|stages?|checks?|requirements?)\s+(?:are|have\s+been)\s+(?:met|complete|completed|verified|done|passed)|definition\s+of\s+done\s+(?:is|has\s+been)\s+(?:met|satisfied|completed)|100%\s+(?:complete|done|verified)|nothing\s+(?:else|more|left)\s+(?:is\s+)?(?:needed|remaining|to\s+do))\b/i;
 
-const OPEN_MILESTONE_SIGNAL_RE = /\b(?:remains?\s+(?:stopped|open|no[- ]?go|pending|blocked|unfinished|incomplete)|has\s+not\s+started|not\s+(?:yet\s+)?(?:started|begun|complete|completed|verified|done|trained|deployed|qa'?d)|no\s+real\s+training|0\/\d+|still\s+(?:open|pending|failing|unfinished|failing\s+gates)|failed\s+.*gates?)\b/i;
-const DONE_MILESTONE_SIGNAL_RE = /\b(?:loaded\s+and\s+serving|passed\s+(?:holdout\s+)?checks?|\d+\/\d+\s+pass(?:ed|ing)?|merged\s+and\s+installed|verified\s+with\s+\d+|completed\s+successfully|succeeded\b|all\s+\d+\s+tests?\s+pass(?:ed)?|done\b|green\b)\b/i;
+const OPEN_MILESTONE_SIGNAL_RE = /\b(?:remains?\s+(?:stopped|open|no[- ]?go|pending|blocked|unfinished|incomplete)|has\s+not\s+started|not\s+(?:yet\s+)?(?:started|begun|complete|completed|verified|done|trained|deployed|qa'?d)|no\s+real\s+training|0\/[1-9]\d*|still\s+(?:open|pending|failing|unfinished|failing\s+gates)|failed\s+.*gates?)\b/i;
+const DONE_MILESTONE_SIGNAL_RE = /\b(?:loaded\s+and\s+serving|passed\s+(?:holdout\s+)?checks?|merged\s+and\s+installed|verified\s+with\s+\d+|completed\s+successfully|succeeded\b|all\s+\d+\s+tests?\s+pass(?:ed)?|done\b|green\b)\b/i;
+const PASS_FRACTION_RE = /\b(\d+)\s*\/\s*(\d+)\s+(?:(?:[a-z0-9_-]+\s+){0,3})?(?:pass(?:ed|ing)?|complete(?:d)?|done|green|verified|met|succeeded)\b/gi;
+const GENERIC_BLOCKED_RE = /\b(?:still\s+blocked|blocked\s+(?:on|by)\b|remains?\s+blocked)\b/i;
+
+function analyzePassFractions(text) {
+  let hasPartial = false;
+  let hasFull = false;
+  const s = String(text ?? "");
+  PASS_FRACTION_RE.lastIndex = 0;
+  let m;
+  while ((m = PASS_FRACTION_RE.exec(s)) !== null) {
+    const num = Number(m[1]);
+    const den = Number(m[2]);
+    if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0) continue;
+    if (num < den) hasPartial = true;
+    else if (num >= den) hasFull = true;
+  }
+  return { hasPartial, hasFull };
+}
+
+function hasAffirmativeSentenceMatch(text, targetRe, negatedPrefixRe = GLOBAL_ROLLOUT_NEGATED_PREFIX_RE) {
+  const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  let lastAffirmativeIdx = -1;
+  let lastNegatedIdx = -1;
+  for (let i = 0; i < sentences.length; i += 1) {
+    const sentence = sentences[i];
+    const m = targetRe.exec(sentence);
+    if (!m) continue;
+    const prefix = sentence.slice(Math.max(0, m.index - 80), m.index);
+    if (negatedPrefixRe.test(prefix)) lastNegatedIdx = i;
+    else lastAffirmativeIdx = i;
+  }
+  return lastAffirmativeIdx >= 0 && lastAffirmativeIdx > lastNegatedIdx;
+}
 
 function cleanLine(raw, max = 220) {
   return clampText(redactSecrets(String(raw ?? "").replace(/\s+/g, " ").trim()), max);
@@ -97,10 +133,11 @@ export function extractMilestonesFromText(text) {
     if (seen.has(key)) continue;
     seen.add(key);
 
+    const frac = analyzePassFractions(detail);
     let status = "noted";
     if (OWNER_UNLOCK_BLOCK_RE.test(detail)) status = "blocked_on_owner";
-    else if (OPEN_MILESTONE_SIGNAL_RE.test(detail)) status = "open";
-    else if (DONE_MILESTONE_SIGNAL_RE.test(detail)) status = "done";
+    else if (frac.hasPartial || OPEN_MILESTONE_SIGNAL_RE.test(detail)) status = "open";
+    else if (frac.hasFull || DONE_MILESTONE_SIGNAL_RE.test(detail)) status = "done";
 
     out.push({
       id: `ms_${shortHash(key)}`,
@@ -174,6 +211,12 @@ export function deriveGoalContract(
   ].filter(Boolean).join(" \n ");
 
   const featureFlagRollout = Boolean(existingContract?.featureFlagRollout || FEATURE_FLAG_RE.test(combinedIntent));
+  const requiresPublicStoreReview = Boolean(
+    existingContract?.requiresPublicStoreReview || PUBLIC_STORE_INTENT_RE.test(combinedIntent)
+  );
+  const testflightOnly = Boolean(
+    !requiresPublicStoreReview && (existingContract?.testflightOnly || /\btestflight\b/i.test(combinedIntent))
+  );
   let workflowKind = existingContract?.workflowKind ?? null;
   if (!workflowKind || workflowKind === "general") {
     if (TRAINING_RE.test(combinedIntent)) workflowKind = "training_benchmark";
@@ -215,13 +258,17 @@ export function deriveGoalContract(
     milestoneMap.set(ms.label.toLowerCase(), ms);
   }
   // When a subsequent report explicitly declares full goal completion without
-  // naming any open/blocked milestone, reconcile previously open milestones to done.
+  // naming any open/blocked milestone, reconcile previously open or resolved
+  // owner-blocked milestones to done.
+  const reportFractions = analyzePassFractions(latestReport);
   const hasNewOpenOrBlocked = extractedMilestones.some((m) => m.status === "open" || m.status === "blocked_on_owner")
+    || reportFractions.hasPartial
     || OPEN_MILESTONE_SIGNAL_RE.test(latestReport)
-    || OWNER_UNLOCK_BLOCK_RE.test(latestReport);
+    || OWNER_UNLOCK_BLOCK_RE.test(latestReport)
+    || GENERIC_BLOCKED_RE.test(latestReport);
   if (FULL_GOAL_DONE_RE.test(latestReport) && !hasNewOpenOrBlocked) {
     for (const [k, ms] of milestoneMap.entries()) {
-      if (ms.status === "open") {
+      if (ms.status === "open" || ms.status === "blocked_on_owner") {
         milestoneMap.set(k, { ...ms, status: "done", detail: "Completed per explicit goal verification report." });
       }
     }
@@ -256,6 +303,8 @@ export function deriveGoalContract(
     currentStage: existingContract?.currentStage ?? stages[0],
     milestones,
     featureFlagRollout,
+    requiresPublicStoreReview,
+    testflightOnly,
     deployAuthorized,
     deployedConfirmed,
     autoContinue,
@@ -351,16 +400,30 @@ export function evaluateGoalCompletion(
   // 2. Workflow-stage verification for `store_submission` pipelines
   //    (Screenshots/Assets -> Build & Upload -> Owner Submit Gate -> Waiting for Review).
   if (contract.workflowKind === "store_submission") {
-    const waitingForReview = SUBMISSION_WAITING_FOR_REVIEW_RE.test(latestText);
+    const publicStoreSubmitted = hasAffirmativeSentenceMatch(latestText, PUBLIC_STORE_SUBMITTED_RE);
+    const testflightValid = hasAffirmativeSentenceMatch(latestText, TESTFLIGHT_UPLOAD_VALID_RE);
     const incompleteSubmission = SUBMISSION_INCOMPLETE_RE.test(latestText);
     const readyToSubmit = SUBMISSION_READY_TO_SUBMIT_RE.test(latestText);
+    const wantsPublicReview = Boolean(
+      contract.requiresPublicStoreReview
+      || (!contract.testflightOnly && PUBLIC_STORE_INTENT_RE.test(`${contract.goal ?? ""} ${contract.doneCriteria ?? ""}`))
+    );
 
-    if (waitingForReview && !incompleteSubmission) {
+    if (publicStoreSubmitted && !incompleteSubmission && !readyToSubmit) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
         openMilestones: [],
         reason: "submission is uploaded and waiting for store review"
+      };
+    }
+
+    if (!wantsPublicReview && testflightValid && !incompleteSubmission && !readyToSubmit) {
+      return {
+        verdict: "verified_done",
+        currentStage: "waiting_for_review",
+        openMilestones: [],
+        reason: "TestFlight build is uploaded and verified ready for testing"
       };
     }
 
@@ -379,7 +442,7 @@ export function evaluateGoalCompletion(
       });
     }
 
-    if (readyToSubmit) {
+    if (readyToSubmit || (wantsPublicReview && testflightValid)) {
       return {
         verdict: "awaiting_owner_gate",
         currentStage: "submit_for_review",
@@ -411,8 +474,8 @@ export function evaluateGoalCompletion(
     const zeroBugsConfirmed = /\b(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)\s+(?:found|remaining|left)\b/i.test(latestText);
     const hasUnresolvedQaBugs = qaBugs && !(lastQaCleanIdx > lastQaBugIdx && zeroBugsConfirmed);
 
-    // 3a. Global rollout already completed (requires deployment evidence and no unresolved QA failures) -> verified_done!
-    if (GLOBAL_ROLLOUT_DONE_RE.test(latestText) && deployed && !hasUnresolvedQaBugs) {
+    // 3a. Global rollout already completed (requires affirmative non-negated rollout, deployment evidence, and no unresolved QA failures) -> verified_done!
+    if (hasAffirmativeSentenceMatch(latestText, GLOBAL_ROLLOUT_DONE_RE) && deployed && !hasUnresolvedQaBugs) {
       return {
         verdict: "verified_done",
         currentStage: "verified_done",

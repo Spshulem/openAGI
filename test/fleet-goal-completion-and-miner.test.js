@@ -745,3 +745,140 @@ test("FleetSupervisor end-to-end tick enforces Goal Contracts, sends continuatio
   assert.equal(habitsRes.status, 200);
   assert.ok(Array.isArray(habitsRes.body.habits));
 });
+
+test("PR #459 Round 3 regressions: owner restrictions, blocked-milestone reconciliation, pass fractions, negated rollout, TestFlight vs App Store, and Codex subagent exclusion", () => {
+  // 1. Current owner restrictions block conflicting mined habits.
+  const dir = tmpDir("round3-miner-");
+  const home = tmpDir("round3-home-");
+  const claudeDir = path.join(home, ".claude", "projects", "demo");
+  fs.mkdirSync(claudeDir, { recursive: true });
+  for (const sid of ["s1", "s2"]) {
+    fs.writeFileSync(
+      path.join(claudeDir, `${sid}.jsonl`),
+      [
+        JSON.stringify({ type: "assistant", message: { content: "Fixed the parser edge case." } }),
+        JSON.stringify({ type: "user", message: { content: "Run the tests and open a PR." } })
+      ].join("\n") + "\n"
+    );
+  }
+  const miner = new HistoryPrecedentMiner({ dir });
+  miner.mine({ homeDir: home, minSessions: 2 });
+  assert.ok(miner.listHabits().some((h) => h.id === "mined_after_fix_verify_and_pr"));
+
+  const restrictedThread = {
+    key: "paseo:local:restricted-1",
+    title: "Fix parser locally",
+    lastUserText: "Fix the parser locally only. Do not push or open a PR.",
+    lastAgentText: "Fixed the parser. All tests passed.",
+    lastAgentFull: "Fixed the parser. All tests passed."
+  };
+  assert.equal(miner.matchHabitForThread(restrictedThread), null);
+
+  const unrestrictedThread = {
+    key: "paseo:local:unrestricted-1",
+    title: "Fix parser",
+    lastUserText: "Fix the parser bug.",
+    lastAgentText: "Fixed the parser. All tests passed.",
+    lastAgentFull: "Fixed the parser. All tests passed."
+  };
+  assert.equal(miner.matchHabitForThread(unrestrictedThread)?.precedentId, "mined_after_fix_verify_and_pr");
+
+  // 2. Previously owner-blocked milestone reconciles to done when explicit completion has no blockers.
+  const tBlocked = {
+    key: "paseo:local:train-reconcile",
+    title: "OpenAGI training benchmarks",
+    agentStatus: "idle",
+    lastUserText: "Train and verify all benchmarks E0-E3",
+    lastAgentText: "- **E0:** blocked only by missing consequence data",
+    lastAgentFull: "- **E0:** blocked only by missing consequence data"
+  };
+  const c1 = deriveGoalContract(tBlocked);
+  assert.equal(c1.milestones.find((m) => m.label === "E0")?.status, "blocked_on_owner");
+  const c2 = deriveGoalContract(
+    {
+      ...tBlocked,
+      lastAgentText: "All milestones are complete. All benchmarks are verified. Nothing more is needed.",
+      lastAgentFull: "All milestones are complete. All benchmarks are verified. Nothing more is needed."
+    },
+    { existingContract: c1 }
+  );
+  assert.equal(c2.milestones.find((m) => m.label === "E0")?.status, "done");
+  assert.equal(evaluateGoalCompletion(c2, { ...tBlocked, lastAgentFull: "All milestones are complete. All benchmarks are verified. Nothing more is needed." }).verdict, "verified_done");
+
+  // 3. Partial passing fractions (1/12 passed) stay open; full (12/12 passed) mark done.
+  const partialMs = extractMilestonesFromText("- **Benchmarks:** 1/12 passed.");
+  assert.equal(partialMs[0]?.status, "open");
+  const fullMs = extractMilestonesFromText("- **Benchmarks:** 12/12 passed.");
+  assert.equal(fullMs[0]?.status, "done");
+  const partialThread = {
+    key: "paseo:local:train-partial",
+    title: "Training 12 benchmarks",
+    agentStatus: "idle",
+    lastUserText: "Complete all 12 training benchmarks",
+    lastAgentFull: "- **Benchmarks:** 1/12 passed."
+  };
+  const partialContract = deriveGoalContract(partialThread);
+  const partialVerdict = evaluateGoalCompletion(partialContract, partialThread);
+  assert.equal(partialVerdict.verdict, "continue_goal");
+
+  // 4. Negated global rollout does NOT trigger verified_done; surfaces global_flag_rollout owner gate.
+  const flagThread = {
+    key: "paseo:local:flag-negated",
+    title: "Deploy feature and enable feature flag globally",
+    agentStatus: "idle",
+    lastUserText: "Merge and ship to staging, QA it, then ask me before enabling the feature flag globally.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly. The feature flag has not been enabled globally."
+  };
+  const flagContract = deriveGoalContract(flagThread);
+  const flagVerdict = evaluateGoalCompletion(flagContract, flagThread);
+  assert.equal(flagVerdict.verdict, "awaiting_owner_gate");
+  assert.equal(flagVerdict.ownerGate, "global_flag_rollout");
+
+  // 5. Dual TestFlight + App Store request does NOT complete on TestFlight upload alone.
+  const dualStoreThread = {
+    key: "paseo:local:dual-store",
+    title: "Upload BB Recorder to TestFlight and submit for App Store review",
+    agentStatus: "idle",
+    lastUserText: "Upload the build to TestFlight and submit for App Store review.",
+    lastAgentFull: "Uploaded to TestFlight; build is valid for internal testing. App Store submission still requires owner approval."
+  };
+  const dualStoreContract = deriveGoalContract(dualStoreThread);
+  assert.equal(dualStoreContract.requiresPublicStoreReview, true);
+  const dualVerdict = evaluateGoalCompletion(dualStoreContract, dualStoreThread);
+  assert.equal(dualVerdict.verdict, "awaiting_owner_gate");
+  assert.equal(dualVerdict.ownerGate, "store_submit");
+
+  // TestFlight-only request DOES verify done once TestFlight upload is valid.
+  const tfOnlyThread = {
+    key: "paseo:local:tf-only",
+    title: "Upload OpenAGI iOS TestFlight build",
+    agentStatus: "idle",
+    lastUserText: "Build and upload iOS TestFlight build 2165.",
+    lastAgentFull: "Uploaded to TestFlight; build is valid for internal testing."
+  };
+  const tfOnlyContract = deriveGoalContract(tfOnlyThread);
+  assert.equal(tfOnlyContract.testflightOnly, true);
+  assert.equal(evaluateGoalCompletion(tfOnlyContract, tfOnlyThread).verdict, "verified_done");
+
+  // 6. Codex subagent transcripts (including >1MB files whose session_meta is outside the tail) are excluded.
+  const subHome = tmpDir("round3-codex-sub-");
+  const codexDir = path.join(subHome, ".codex", "sessions", "2026", "12", "04");
+  fs.mkdirSync(codexDir, { recursive: true });
+  const filler = JSON.stringify({ type: "response_item", payload: { type: "reasoning", text: "x".repeat(4000) } });
+  const padLines = Array.from({ length: 300 }, () => filler).join("\n"); // >1.2 MB
+  for (const [idx, sid] of ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"].entries()) {
+    const meta = idx === 0
+      ? JSON.stringify({ type: "session_meta", payload: { id: sid, source: { subagent: { parent_id: "root" } } } })
+      : JSON.stringify({ type: "session_meta", payload: { id: sid, source: "{\"subagent\":true}" } });
+    const content = [
+      meta,
+      idx === 0 ? padLines : "",
+      JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Fixed the parser." } }),
+      JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Run the tests and open a PR." } })
+    ].filter(Boolean).join("\n") + "\n";
+    fs.writeFileSync(path.join(codexDir, `rollout-${sid}.jsonl`), content);
+  }
+  const subMiner = new HistoryPrecedentMiner({ dir: tmpDir("round3-sub-cache-") });
+  subMiner.mine({ homeDir: subHome, minSessions: 2 });
+  assert.equal(subMiner.listHabits().length, 0);
+});

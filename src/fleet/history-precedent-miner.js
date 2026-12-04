@@ -14,17 +14,128 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
-import { SUPERVISOR_PREFIX, clampText, redactSecrets } from "./contracts.js";
+import { CONDUCTOR_CODEX_ORIGINATOR, SUPERVISOR_PREFIX, clampText, isSupervisorOwnPrompt, redactSecrets } from "./contracts.js";
 import { checkHardRedLine } from "./precedent-memory.js";
 import { isOwnerText } from "./sources/claude.js";
 import { cleanCodexUserText, userInputKind } from "./sources/codex.js";
 
 const CACHE_FILE = "history-miner-cache.json";
+const CACHE_VERSION = 2;
 const MAX_SCAN_FILES = 300;
+const HEAD_READ_BYTES = 32 * 1024;
 const TAIL_READ_BYTES = 1024 * 1024;
 const MIN_SESSIONS_FOR_PRECEDENT = 2;
 
+const CODEX_EXCLUDED_SOURCES = new Set(["guardian_review", "subagent", "automation", "exec"]);
+const CODEX_HEARTBEAT_RE = /<heartbeat>|<automation_id>/;
+const CODEX_CHAT_CHECKER_RE = /\bchecking the user['’]s existing agent chats\b/i;
+
 const SYNTHETIC_AUTO_PROMPT_RE = /^(?:The previous turn stopped because of a temporary provider|Active goal continuation\b|\[OpenAGI Supervisor\])/i;
+
+// Current-session owner restriction patterns that must prevent historical habits
+// from overriding explicit instructions for the active task.
+const GENERAL_OWNER_STOP_RESTRICTION_RE = new RegExp([
+  String.raw`\b(?:do\s+not|don['’]?t|never|stop)\s+(?:continue|keep\s+going|auto[- ]?continue|proceed(?:ing)?|working\s+on\s+this)\b`,
+  String.raw`\b(?:stop\s+(?:after\s+this|here)|only\s+do\s+this\s+step|one\s+step\s+at\s+a\s+time|hold\s+off|wait\s+for\s+me|leave\s+it\s+(?:alone|paused)|abort\s+(?:this|now)?)\b`
+].join("|"), "i");
+
+const RULE_OWNER_RESTRICTION_RE = Object.freeze({
+  mined_after_fix_verify_and_pr: /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:push(?:ing)?|pr\b|pull\s+request|commit(?:ting)?|ci\b|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr)|no\s+(?:pr\b|pull\s+request|push))\b/i,
+  mined_after_merge_deploy_and_qa: /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid|hold\s+off\s+on)\s+(?:[a-z]+\s+){0,5}(?:deploy(?:ing|ment)?|ship(?:ping)?|qa\b|staging|prod(?:uction)?)|no\s+(?:specific\s+)?deploy(?:ment)?\s+(?:is\s+)?approved)\b/i,
+  mined_after_qa_fix_bugs_and_retest: /\b(?:(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:fix(?:ing)?|retest(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?)|report\s+only|read[- ]?only)\b/i,
+  mined_after_blocker_coordinate_sibling: /\b(?:(?:do\s+not|don['’]?t|never|without|avoid)\s+(?:[a-z]+\s+){0,5}(?:coordinate|delegate|contact|ping|ask\s+other\s+agents?)|work\s+alone)\b/i
+});
+
+function collectCurrentOwnerInstructions(thread, { contract = null, activeGoal = null } = {}) {
+  const parts = [];
+  if (activeGoal?.goal) parts.push(activeGoal.goal);
+  if (activeGoal?.doneCriteria) parts.push(activeGoal.doneCriteria);
+  if (contract?.goal) parts.push(contract.goal);
+  if (contract?.doneCriteria) parts.push(contract.doneCriteria);
+  if (thread?.title) parts.push(thread.title);
+  const lastUser = String(thread?.lastUserText ?? "").trim();
+  if (lastUser && !lastUser.startsWith(SUPERVISOR_PREFIX)) parts.push(lastUser);
+  const convo = Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
+  for (const msg of convo) {
+    if (!msg || !["user", "owner"].includes(String(msg.role ?? "").toLowerCase())) continue;
+    const text = String(msg.text ?? "").trim();
+    if (!text || text.startsWith(SUPERVISOR_PREFIX)) continue;
+    parts.push(text);
+  }
+  return parts.join("\n");
+}
+
+function habitViolatesOwnerRestriction(ruleId, ownerText, { contract = null } = {}) {
+  const text = String(ownerText ?? "");
+  if (!text) return false;
+  if (GENERAL_OWNER_STOP_RESTRICTION_RE.test(text)) return true;
+  const specific = RULE_OWNER_RESTRICTION_RE[ruleId];
+  if (specific && specific.test(text)) return true;
+  if (ruleId === "mined_after_merge_deploy_and_qa" && contract && contract.deployAuthorized === false && /\b(?:do\s+not|don['’]?t|never|without|hold|wait)\b[^.\n]{0,40}\bdeploy/i.test(text)) {
+    return true;
+  }
+  return false;
+}
+
+function sourceFieldIsExcluded(source) {
+  if (!source) return false;
+  if (typeof source === "object") {
+    return "subagent" in source || CODEX_EXCLUDED_SOURCES.has(String(source.type ?? "").toLowerCase());
+  }
+  const s = String(source).trim();
+  if (!s) return false;
+  if (CODEX_EXCLUDED_SOURCES.has(s.toLowerCase())) return true;
+  if (s.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(s);
+      return Boolean(parsed && typeof parsed === "object" && ("subagent" in parsed || CODEX_EXCLUDED_SOURCES.has(String(parsed.type ?? "").toLowerCase())));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Mirrors Codex source provenance exclusion (`metadataExclusion` in
+ * `src/fleet/sources/codex.js`): drops subagent, exec, automation, guardian
+ * review, heartbeat, and self/supervisor sessions so non-human parent-agent
+ * prompts never pollute mined owner habits.
+ */
+export function isExcludedCodexTranscript(headText) {
+  const lines = String(headText ?? "").split(/\r?\n/);
+  let inspected = 0;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let obj;
+    try { obj = JSON.parse(trimmed); } catch { continue; }
+    inspected += 1;
+    if (obj.type === "session_meta") {
+      const p = obj.payload ?? obj;
+      if (sourceFieldIsExcluded(p.source)) return true;
+      if (sourceFieldIsExcluded(p.thread_source ?? p.threadSource)) return true;
+      if (p.parent_thread_id || p.parentThreadId || p.subagent) return true;
+      if (p.originator && String(p.originator) === CONDUCTOR_CODEX_ORIGINATOR) return true;
+    }
+    // Check opening user prompt provenance (heartbeat / chat-checker / supervisor self).
+    let userText = "";
+    if (obj.type === "event_msg" && obj.payload?.type === "user_message" && typeof obj.payload.message === "string") {
+      userText = obj.payload.message;
+    } else if (obj.type === "event_msg" && obj.payload?.type === "item_completed" && obj.payload?.item?.type === "UserMessage") {
+      const c = obj.payload.item.content;
+      userText = typeof c === "string" ? c : Array.isArray(c) ? c.map((x) => x?.text ?? "").join("\n") : "";
+    }
+    if (userText) {
+      if (CODEX_HEARTBEAT_RE.test(userText) || CODEX_CHAT_CHECKER_RE.test(userText) || isSupervisorOwnPrompt(userText)) {
+        return true;
+      }
+      break;
+    }
+    if (inspected >= 30) break;
+  }
+  return false;
+}
 
 // Negated / prohibitive owner responses that must NEVER be counted as positive
 // workflow-continuation evidence (while allowing affirmative "don't stop").
@@ -117,16 +228,24 @@ export const WORKFLOW_HABIT_RULES = Object.freeze([
   }
 ]);
 
-function readTailSafe(filePath) {
+function readHeadAndTailSafe(filePath) {
   try {
     const stat = fs.statSync(filePath);
     if (!stat.isFile() || stat.size === 0) return null;
-    const bytes = Math.min(stat.size, TAIL_READ_BYTES);
+    const tailBytes = Math.min(stat.size, TAIL_READ_BYTES);
     const fd = fs.openSync(filePath, "r");
     try {
-      const buf = Buffer.allocUnsafe(bytes);
-      fs.readSync(fd, buf, 0, bytes, stat.size - bytes);
-      return { text: buf.toString("utf8"), mtimeMs: stat.mtimeMs, size: stat.size };
+      const tailBuf = Buffer.allocUnsafe(tailBytes);
+      fs.readSync(fd, tailBuf, 0, tailBytes, stat.size - tailBytes);
+      const text = tailBuf.toString("utf8");
+      let headText = text;
+      if (stat.size > TAIL_READ_BYTES) {
+        const headBytes = Math.min(stat.size, HEAD_READ_BYTES);
+        const headBuf = Buffer.allocUnsafe(headBytes);
+        fs.readSync(fd, headBuf, 0, headBytes, 0);
+        headText = headBuf.toString("utf8");
+      }
+      return { headText, text, mtimeMs: stat.mtimeMs, size: stat.size };
     } finally {
       fs.closeSync(fd);
     }
@@ -188,6 +307,7 @@ export function collectMinerTranscriptFiles(homeDir = os.homedir(), maxFiles = M
  * Extracts clean chronological `(role, text)` exchanges from Codex or Claude JSONL.
  */
 export function extractConversationTurns(rawText) {
+  if (isExcludedCodexTranscript(rawText)) return [];
   const turns = [];
   for (const line of String(rawText ?? "").split(/\r?\n/)) {
     const trimmed = line.trim();
@@ -298,16 +418,16 @@ export class HistoryPrecedentMiner {
     this.dir = dir;
     this.cachePath = path.join(dir, CACHE_FILE);
     this.now = now;
-    this.cache = { version: 1, files: {}, minedAt: null, habits: [] };
+    this.cache = { version: CACHE_VERSION, files: {}, minedAt: null, habits: [] };
     ensureDir(dir);
     this._load();
   }
 
   _load() {
     const data = readJsonFile(this.cachePath, null);
-    if (data && typeof data === "object" && data.files && typeof data.files === "object") {
+    if (data && typeof data === "object" && Number(data.version) === CACHE_VERSION && data.files && typeof data.files === "object") {
       this.cache = {
-        version: 1,
+        version: CACHE_VERSION,
         files: data.files,
         minedAt: data.minedAt ?? null,
         habits: Array.isArray(data.habits) ? data.habits : []
@@ -328,12 +448,13 @@ export class HistoryPrecedentMiner {
    * mined workflow habits (skipping any habit vetoed by the owner in
    * `precedentStore` and enforcing the unconditional Hard Red-Line Firewall).
    */
-  matchHabitForThread(thread, { precedentStore = null } = {}) {
+  matchHabitForThread(thread, { precedentStore = null, contract = null, activeGoal = null } = {}) {
     if (!thread) return null;
     const latestText = String(thread.lastAgentFull || thread.lastAgentTail || thread.lastAgentText || "").trim();
     if (!latestText) return null;
     const redLine = checkHardRedLine({ title: thread.title ?? "", body: latestText });
     if (redLine.blocked) return null;
+    const ownerInstructions = collectCurrentOwnerInstructions(thread, { contract, activeGoal });
 
     const habits = this.listHabits();
     const precById = new Map(
@@ -348,6 +469,7 @@ export class HistoryPrecedentMiner {
       if (storedPrec && Number(storedPrec.vetoCount ?? 0) > 0) continue;
       const rule = WORKFLOW_HABIT_RULES.find((r) => r.id === habit.id);
       if (!rule || rule.advisoryOnly) continue;
+      if (habitViolatesOwnerRestriction(habit.id, ownerInstructions, { contract })) continue;
       if (!rule.agentContextRe.test(latestText)) continue;
       return {
         matched: true,
@@ -386,8 +508,20 @@ export class HistoryPrecedentMiner {
         skippedCached += 1;
         continue;
       }
-      const sample = readTailSafe(f.filePath);
+      const sample = readHeadAndTailSafe(f.filePath);
       if (!sample?.text) continue;
+      if (f.provider === "codex" && isExcludedCodexTranscript(sample.headText)) {
+        this.cache.files[f.filePath] = {
+          sessionId: f.sessionId,
+          provider: f.provider,
+          mtimeMs: sample.mtimeMs,
+          size: sample.size,
+          excluded: true,
+          hits: []
+        };
+        parsedFiles += 1;
+        continue;
+      }
       const turns = extractConversationTurns(sample.text);
       const hits = mineTurnPairsForHabits(turns);
       this.cache.files[f.filePath] = {
