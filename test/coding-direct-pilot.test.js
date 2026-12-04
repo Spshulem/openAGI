@@ -3423,4 +3423,78 @@ test("PR #429 round-23 regression: direct user prompts reconcile cleanly with na
     store.readAllEvents(failChat.chatId).filter((e) => e.role === "user").map((e) => e.text),
     ["Run migration", "Run migration"]
   );
+
+  // Also verify cancelling during Codex `initialize` (interrupted: true, promptSubmitted: false)
+  // does NOT grant a native reconciliation allowance!
+  const cancelInitTid = "019b0000-0000-7000-8000-000000000925";
+  const cancelInitChat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Cancelled Init Prompt Must Not Suppress Native",
+    provider: "codex",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", externalRef: `direct:codex:${cancelInitTid}`, mode: "direct_owned", nativeSessionId: cancelInitTid },
+    provenance: [{ sourceKind: "codex", hostNodeId: "local", externalId: cancelInitTid, role: "primary_writer" }]
+  });
+  const initAc = new AbortController();
+  let turnStartSent = false;
+  const cancelInitDriver = new CodexDirectDriver({
+    transportFactory: async () => {
+      let onMsg = null;
+      return {
+        send: (msg) => {
+          if (msg.method === "initialize") {
+            initAc.abort();
+            queueMicrotask(() => onMsg?.({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2 } }));
+          } else if (msg.method === "turn/start") {
+            turnStartSent = true;
+          }
+        },
+        onMessage: (fn) => { onMsg = fn; return () => { onMsg = null; }; },
+        onError: () => () => {},
+        onExit: () => () => {},
+        close: async () => {}
+      };
+    }
+  });
+  const cancelInitMgr = new DirectRunnerManager({
+    store,
+    approvalStore: new CodingApprovalStore({ dir: path.join(tmp, "apr-25") }),
+    dataDir: path.join(tmp, "data"),
+    getAllowedNodes: () => new Set(["local"]),
+    codexDriver: cancelInitDriver
+  });
+  const cancelInitRouter = new CodingWriteRouter({
+    store,
+    leaseManager: new WriterLeaseManager({ dir: path.join(tmp, "leases-25") }),
+    runners: { direct: cancelInitMgr.asWriteRunner() }
+  });
+  const cancelInitRes = await cancelInitRouter.sendTurn({
+    chatId: cancelInitChat.chatId,
+    requestId: "req_cancel_init_25",
+    text: "Run migration",
+    signal: initAc.signal
+  });
+  assert.equal(turnStartSent, false, "turn/start must not be sent when cancelled during initialize");
+  assert.equal(cancelInitRes.result?.interrupted, true);
+  assert.equal(cancelInitRes.result?.promptSubmitted, false);
+
+  const cancelCodexHome = path.join(tmp, "codex-cancel-init-25");
+  const cancelRolloutDir = path.join(cancelCodexHome, "sessions", "2026", "12", "05");
+  fs.mkdirSync(cancelRolloutDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(cancelRolloutDir, `rollout-2026-12-05T02-00-00-${cancelInitTid}.jsonl`),
+    [
+      JSON.stringify({ type: "session_meta", timestamp: nextDayTs, payload: { id: cancelInitTid, cwd: workDir } }),
+      JSON.stringify({ type: "response_item", timestamp: nextDayTs, payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Run migration" }] } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const cancelImp = await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome: cancelCodexHome }, codexBinaryAvailable: true });
+  assert.equal(cancelImp.counts.eventsAppended, 1, "cancelled pre-submission prompt must NOT consume reconciliation allowance for later native message");
+  assert.deepEqual(
+    store.readAllEvents(cancelInitChat.chatId).filter((e) => e.role === "user").map((e) => e.text),
+    ["Run migration", "Run migration"]
+  );
 });

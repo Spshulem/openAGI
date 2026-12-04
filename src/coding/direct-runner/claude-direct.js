@@ -213,7 +213,8 @@ export class ClaudeDirectDriver {
         text: "",
         nativeSessionId: sessionId ?? null,
         resumeCommand: sessionId ? `claude --resume ${sessionId}` : null,
-        interrupted: true
+        interrupted: true,
+        promptSubmitted: false
       };
     }
 
@@ -449,7 +450,8 @@ export class ClaudeDirectDriver {
           ...(assistantMessages.length > 0 ? { assistantMessages } : {}),
           nativeSessionId: activeSessionId,
           resumeCommand: activeSessionId ? `claude --resume ${activeSessionId}` : null,
-          interrupted: interrupted || msg.interrupted === true
+          interrupted: interrupted || msg.interrupted === true,
+          promptSubmitted: true
         });
         return;
       }
@@ -480,7 +482,8 @@ export class ClaudeDirectDriver {
             ...(assistantMessages.length > 0 ? { assistantMessages } : {}),
             nativeSessionId: activeSessionId,
             resumeCommand: activeSessionId ? `claude --resume ${activeSessionId}` : null,
-            interrupted
+            interrupted,
+            promptSubmitted: true
           });
         } else {
           const safeStderr = stderrTail ? redactCodingText(String(stderrTail)).text : "";
@@ -515,7 +518,8 @@ export class ClaudeDirectDriver {
             ...(assistantMessages.length > 0 ? { assistantMessages } : {}),
             nativeSessionId: activeSessionId,
             resumeCommand: activeSessionId ? `claude --resume ${activeSessionId}` : null,
-            interrupted: true
+            interrupted: true,
+            promptSubmitted: true
           });
         }, grace);
       }

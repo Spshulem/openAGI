@@ -389,11 +389,19 @@ export class DirectRunnerManager {
 
         if (poll?.status === "completed") {
           confirmedTerminal = true;
-          return poll.result ?? { text: accumulatedText, nativeSessionId, resumeCommand: null, interrupted: false };
+          return poll.result ?? {
+            text: accumulatedText,
+            nativeSessionId,
+            resumeCommand: null,
+            interrupted: false,
+            promptSubmitted: poll?.promptSubmitted === true
+          };
         }
         if (poll?.status === "failed") {
           confirmedTerminal = true;
-          throw new Error(poll?.error || "remote_direct_turn_failed");
+          const err = new Error(poll?.error || "remote_direct_turn_failed");
+          if (poll?.promptSubmitted === true) err.promptSubmitted = true;
+          throw err;
         }
         await new Promise((r) => setTimeout(r, this.remotePollIntervalMs));
       }
@@ -704,7 +712,8 @@ export class DirectRunnerManager {
       deltas,
       nativeSessionId,
       resumeCommand,
-      interrupted: result?.interrupted === true
+      interrupted: result?.interrupted === true,
+      promptSubmitted: result?.promptSubmitted === true
     };
   }
 
@@ -915,6 +924,7 @@ export function createCodingDirectCapability({
           }
         }).catch((err) => {
           state.status = "failed";
+          state.promptSubmitted = err?.promptSubmitted === true;
           state.error = redactCodingText(String(err?.message ?? err ?? "direct_turn_failed")).text || "direct_turn_failed";
           if (payload.chatId && activeTurnsByChat.get(payload.chatId) === state) {
             activeTurnsByChat.delete(payload.chatId);
@@ -941,6 +951,7 @@ export function createCodingDirectCapability({
           nextDeltaCursor,
           pendingApprovals,
           result: state.result,
+          promptSubmitted: state.promptSubmitted === true || state.result?.promptSubmitted === true,
           error: state.error
         };
         if (state.status !== "running") {

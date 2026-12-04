@@ -224,6 +224,7 @@ export class CodexDirectDriver {
         nativeSessionId: threadId ?? null,
         resumeCommand: threadId ? `codex resume ${threadId}` : null,
         interrupted: true,
+        promptSubmitted: false,
         turnId: null
       };
     }
@@ -555,6 +556,7 @@ export class CodexDirectDriver {
           nativeSessionId: activeThreadId,
           resumeCommand: activeThreadId ? `codex resume ${activeThreadId}` : null,
           interrupted: cancelled || msg.params?.interrupted === true || turnStatus === "interrupted",
+          promptSubmitted: true,
           turnId: activeTurnId
         });
         return;
@@ -621,6 +623,7 @@ export class CodexDirectDriver {
           nativeSessionId: activeThreadId,
           resumeCommand: activeThreadId ? `codex resume ${activeThreadId}` : null,
           interrupted: true,
+          promptSubmitted: false,
           turnId: null
         };
       }
@@ -632,6 +635,7 @@ export class CodexDirectDriver {
           nativeSessionId: activeThreadId,
           resumeCommand: activeThreadId ? `codex resume ${activeThreadId}` : null,
           interrupted: true,
+          promptSubmitted: false,
           turnId: null
         };
       }
@@ -651,6 +655,7 @@ export class CodexDirectDriver {
           nativeSessionId: activeThreadId,
           resumeCommand: activeThreadId ? `codex resume ${activeThreadId}` : null,
           interrupted: true,
+          promptSubmitted: false,
           turnId: null
         };
       }

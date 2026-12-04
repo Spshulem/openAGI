@@ -339,7 +339,7 @@ export class CodingWriteRouter {
         throw err;
       }
 
-      if (runnerKey === "direct" && userProviderNorm && result?.promptSubmitted !== false) {
+      if (runnerKey === "direct" && userProviderNorm && result?.promptSubmitted === true) {
         this.store.recordDirectReconciliation?.(chatId, {
           provider: userProviderNorm,
           role: "user",
