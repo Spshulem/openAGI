@@ -25,6 +25,11 @@ enum AppAppearance: String, CaseIterable, Identifiable {
 private struct ChatFontKey: EnvironmentKey {
     static let defaultValue = Font.body
 }
+// The chat text size in points (Dynamic Type applied), so headings, code,
+// tables and line spacing scale from it.
+private struct ChatFontSizeKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 15
+}
 private struct CanvasKey: EnvironmentKey {
     static let defaultValue = Color(uiColor: .systemBackground)
 }
@@ -32,6 +37,10 @@ extension EnvironmentValues {
     var chatFont: Font {
         get { self[ChatFontKey.self] }
         set { self[ChatFontKey.self] = newValue }
+    }
+    var chatFontSize: CGFloat {
+        get { self[ChatFontSizeKey.self] }
+        set { self[ChatFontSizeKey.self] = newValue }
     }
     var appCanvas: Color {
         get { self[CanvasKey.self] }
@@ -42,7 +51,7 @@ extension EnvironmentValues {
 struct AppAppearanceModifier: ViewModifier {
     @AppStorage("appearance.theme") private var theme = AppAppearance.system
     @AppStorage("appearance.interfaceSize") private var interfaceSize = 15.0
-    @AppStorage("appearance.chatSize") private var chatSize = 16.0
+    @AppStorage("appearance.chatSize") private var chatSize = 15.0
     @ScaledMetric(relativeTo: .body) private var textScale = 1.0
     @Environment(\.colorScheme) private var systemScheme
 
@@ -53,6 +62,7 @@ struct AppAppearanceModifier: ViewModifier {
             .preferredColorScheme(theme.colorScheme)
             .environment(\.appCanvas, canvas)
             .environment(\.chatFont, .system(size: min(24, max(14, chatSize)) * textScale))
+            .environment(\.chatFontSize, min(24, max(14, chatSize)) * textScale)
             .font(.system(size: min(20, max(14, interfaceSize)) * textScale))
     }
 }
@@ -60,7 +70,7 @@ struct AppAppearanceModifier: ViewModifier {
 struct AppearanceView: View {
     @AppStorage("appearance.theme") private var theme = AppAppearance.system
     @AppStorage("appearance.interfaceSize") private var interfaceSize = 15.0
-    @AppStorage("appearance.chatSize") private var chatSize = 16.0
+    @AppStorage("appearance.chatSize") private var chatSize = 15.0
     @Environment(\.chatFont) private var chatFont
     @Environment(\.appCanvas) private var canvas
 

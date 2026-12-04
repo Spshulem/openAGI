@@ -413,6 +413,50 @@ final class SharedConversationClientTests: XCTestCase {
         conversation.pauseRecovery()
     }
 
+    // Each tool a turn runs shows up as it runs, and stays under the reply;
+    // main's stored record then says whether each worked.
+    @MainActor
+    func testToolsAppearAsTheyRunAndHistorySaysHowEachWent() async throws {
+        final class State: @unchecked Sendable { var turn = ""; var stored = false }
+        let state = State()
+        StubProtocol.handler = { [self] request in
+            Self.requests.append(request)
+            let ok = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/message" {
+                state.turn = (try? self.body(of: request)["requestId"] as? String) ?? ""
+                state.stored = true
+                let frames = [
+                    "event: session\ndata: {\"id\":\"devices:agent:main\",\"messageCount\":1}\n\n",
+                    "event: status\ndata: {\"stage\":\"tool\",\"tool\":\"fleet_status\"}\n\n",
+                    "event: status\ndata: {\"stage\":\"tool\",\"tool\":\"fleet_status\"}\n\n",
+                    "event: status\ndata: {\"stage\":\"tool\",\"tool\":\"web_search\"}\n\n",
+                    "event: status\ndata: {\"stage\":\"model\"}\n\n",
+                    "event: final\ndata: {\"reply\":\"All green.\"}\n\n"
+                ]
+                return (ok, Data(frames.joined().utf8))
+            }
+            guard state.stored else {
+                return (ok, Data(#"{"thread":"agent","messages":[],"nextBefore":null,"inFlight":[]}"#.utf8))
+            }
+            let user = #"{"id":"m1","role":"user","text":"check the fleet","at":"2026-12-04T10:00:00.000Z","requestId":"\#(state.turn)"}"#
+            let reply = #"{"id":"m2","role":"assistant","text":"All green.","at":"2026-12-04T10:00:05.000Z","requestId":"\#(state.turn)","tools":[{"name":"fleet_status","ok":true},{"name":"web_search","ok":false}]}"#
+            return (ok, Data(#"{"thread":"agent","messages":[\#(user),\#(reply)],"nextBefore":null,"inFlight":[]}"#.utf8))
+        }
+        let conversation = ChatConversation(thread: .agent, client: makeClient(),
+                                            store: ChatHistoryStore(thread: "agent", directory: directory), nodeID: "mobile:abc")
+        await conversation.send("check the fleet")
+        let live = try XCTUnwrap(conversation.messages.last)
+        XCTAssertEqual(live.text, "All green.")
+        // (A refresh after the reply may already have brought main's record.)
+        XCTAssertEqual(live.tools.map(\.name), ["fleet_status", "web_search"],
+                       "one step per tool run, in order, as the stream reported them")
+        await conversation.refresh()
+        let stored = try XCTUnwrap(conversation.messages.last)
+        XCTAssertEqual(stored.text, "All green.")
+        XCTAssertEqual(stored.tools, [ChatToolStep(name: "fleet_status", ok: true), ChatToolStep(name: "web_search", ok: false)])
+        conversation.pauseRecovery()
+    }
+
     // The one automatic resend loses its acknowledgment too, and main only
     // takes it later: the line says "Not sent" meanwhile, is never resent a
     // second time, and still follows the turn once main reports it running.

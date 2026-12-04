@@ -25,8 +25,9 @@ public struct ConversationCatalog: Codable, Sendable {
     public let conversations: [ConversationSummary]
 }
 
-// One stored turn, user or assistant text only -- the daemon never sends
-// tool calls on this route. `sourceName` is the device that sent a user turn
+// One stored turn, user or assistant text -- plus, on a reply, the names of
+// the tools it used and whether each worked (never their arguments or
+// results). `sourceName` is the device that sent a user turn
 // ("Spencer's G2"), so the phone can say where a message came from when it
 // was not this phone.
 public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
@@ -46,9 +47,11 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
     public let requestId: String?
     // "failed" on the record main stores when a turn could not finish.
     public let status: String?
+    public let tools: [ConversationTool]?
 
     public init(id: String, role: Role, text: String, at: Date, sourceNodeId: String? = nil, sourceName: String? = nil,
-                attachments: [ChatAttachment]? = nil, requestId: String? = nil, status: String? = nil) {
+                attachments: [ChatAttachment]? = nil, requestId: String? = nil, status: String? = nil,
+                tools: [ConversationTool]? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -58,6 +61,16 @@ public struct ConversationMessage: Codable, Sendable, Equatable, Identifiable {
         self.attachments = attachments
         self.requestId = requestId
         self.status = status
+        self.tools = tools
+    }
+}
+
+public struct ConversationTool: Codable, Sendable, Equatable {
+    public let name: String
+    public let ok: Bool
+    public init(name: String, ok: Bool) {
+        self.name = name
+        self.ok = ok
     }
 }
 

@@ -533,6 +533,25 @@ final class NativeNavigationTests: XCTestCase {
         capture("native-long-chat", app: app)
     }
 
+    func testARichReplyIsCompactWithAQuietToolsRowAndATableThatFits() {
+        let app = launch(["--ui-rich-chat"])
+        tab(app, "Chat")
+        XCTAssertTrue(app.staticTexts["How is the fleet?"].waitForExistence(timeout: 10))
+        let tools = app.buttons["chat-tools-row"]
+        XCTAssertTrue(tools.waitForExistence(timeout: 10), "the tools a reply used are one row")
+        XCTAssertEqual(tools.label, "Used fleet status, github pr checks (2) and web search · 1 didn't work")
+        XCTAssertGreaterThanOrEqual(tools.frame.height, 44, "a native touch target")
+        let table = element(app, "chat-markdown-table")
+        XCTAssertTrue(table.waitForExistence(timeout: 5))
+        XCTAssertLessThanOrEqual(table.frame.width, app.windows.firstMatch.frame.width,
+                                 "a three-column table fits the phone: its cells wrap instead of running off screen")
+        capture("native-rich-chat-collapsed", app: app)
+        tools.tap()
+        XCTAssertTrue(element(app, "chat-tools-steps").waitForExistence(timeout: 5), "tapping opens each step")
+        XCTAssertEqual(tools.value as? String, "Shown")
+        capture("native-rich-chat-tools-open", app: app)
+    }
+
     func testNativeComposerHistoryKeyboardDraftContinuityAndSending() {
         let app = launch()
         tab(app, "Chat")

@@ -95,8 +95,10 @@ export function createSharedConversation(store, { thread, sourceId } = {}) {
   return sharedConversations(store).conversations.find(c => c.id === id);
 }
 
-// Same projection as the G2 history view: user and assistant text only, never
-// tool calls, tool results or private metadata. Oldest-first; `before` pages
+// Same projection as the G2 history view: user and assistant text, plus the
+// names of the tools a reply used and whether each worked (so a client can
+// show "Used fleet status, web search" under it). Never tool arguments, tool
+// results or other private metadata. Oldest-first; `before` pages
 // toward older messages and `nextBefore` is the cursor for the next page.
 export function sharedThreadHistory(store, thread, { before, limit, conversationId = "main", liveTurns = null, queue = null } = {}) {
   if (!store?.getSession) throw fail("history_unavailable", 503, "Main history is not configured.");
@@ -224,8 +226,19 @@ function projectMessage(m) {
     // The turn this line belongs to: a client matches its own send and the
     // reply to it by this, never by text.
     ...(typeof m.metadata?.requestId === "string" && /^[A-Za-z0-9_.:-]{1,200}$/.test(m.metadata.requestId) ? { requestId: m.metadata.requestId } : {}),
-    ...(!user && m.metadata?.status === "failed" ? { status: "failed" } : {})
+    ...(!user && m.metadata?.status === "failed" ? { status: "failed" } : {}),
+    ...(!user ? projectTools(m.metadata?.toolCalls) : {})
   };
+}
+
+// A reply's tool use, names and outcome only: never arguments or results.
+const TOOL_NAME = /^[A-Za-z0-9_.:-]{1,80}$/;
+const MAX_TOOLS = 40;
+function projectTools(calls) {
+  if (!Array.isArray(calls)) return {};
+  const tools = calls.filter(c => typeof c?.name === "string" && TOOL_NAME.test(c.name))
+    .slice(0, MAX_TOOLS).map(c => ({ name: c.name, ok: c.ok === true }));
+  return tools.length ? { tools } : {};
 }
 
 // Tells subscribers which shared thread changed after each stored message

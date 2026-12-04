@@ -1,5 +1,17 @@
 import Foundation
 
+struct ChatToolStep: Equatable, Sendable {
+    var name: String
+    // nil: seen while the reply streamed; main has not said how it went.
+    var ok: Bool?
+}
+
+extension ChatToolStep {
+    static func from(_ tools: [ConversationTool]?) -> [ChatToolStep] {
+        (tools ?? []).map { ChatToolStep(name: $0.name, ok: $0.ok) }
+    }
+}
+
 struct ChatMessage: Identifiable, Equatable, Sendable {
     enum Role: Equatable, Sendable { case user, assistant }
     let id: UUID
@@ -20,6 +32,10 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     // What the agent is doing while this reply streams ("Using fleet
     // status"). Never saved: it means nothing once the reply is done.
     var activity: String?
+    // The tools this reply used, in order: added live from the stream's
+    // status frames, then replaced by main's stored record (which says
+    // whether each worked).
+    var tools: [ChatToolStep] = []
     // Turn recovery (mobile/PROTOCOL.md §3.1). The client's id for the turn,
     // on the user line and on the reply placeholder.
     var requestID: String?
@@ -79,7 +95,8 @@ enum ChatHistoryCodec {
         // a relaunch instead of calling it stopped.
         if message.isStreaming, message.requestID != nil, message.accepted || message.isDetached {
             return SavedChatEntry(id: message.id, serverID: message.serverID, role: "assistant", at: message.timestamp,
-                                  text: "", failed: false, retrySafe: false, requestID: message.requestID, detached: true)
+                                  text: "", failed: false, retrySafe: false, requestID: message.requestID, detached: true,
+                                  tools: savedTools(message))
         }
         // A send main never confirmed (cut off, or the app died mid-send):
         // delivery unknown, checked against main's history before any resend.
@@ -103,8 +120,13 @@ enum ChatHistoryCodec {
             requestID: message.requestID,
             autoRetry: message.autoRetry ? true : nil,
             newRequestOnRetry: message.newRequestOnRetry ? true : nil,
-            receiptCheck: message.receiptCheck ? true : nil
+            receiptCheck: message.receiptCheck ? true : nil,
+            tools: savedTools(message)
         )
+    }
+
+    private static func savedTools(_ message: ChatMessage) -> [SavedChatTool]? {
+        message.tools.isEmpty ? nil : message.tools.map { SavedChatTool(name: $0.name, ok: $0.ok) }
     }
 
     static func message(_ entry: SavedChatEntry) -> ChatMessage {
@@ -124,6 +146,7 @@ enum ChatHistoryCodec {
         message.autoRetry = entry.autoRetry ?? false
         message.newRequestOnRetry = entry.newRequestOnRetry ?? false
         message.receiptCheck = entry.receiptCheck ?? false
+        message.tools = (entry.tools ?? []).map { ChatToolStep(name: $0.name, ok: $0.ok) }
         if entry.deliveryUnknown == true, entry.requestID != nil {
             message.deliveryUnknown = true
             message.isFailed = false
@@ -193,6 +216,7 @@ enum ChatHistoryMerge {
                                             timestamp: item.at, serverID: item.id,
                                             sourceNodeId: item.sourceNodeId, sourceName: item.sourceName, attachments: item.attachments ?? [])
                 result[index].requestID = item.requestId
+                result[index].tools = ChatToolStep.from(item.tools)
                 continue
             }
             // A saved cache can include messages older than this page, with
@@ -203,6 +227,7 @@ enum ChatHistoryMerge {
             var older = ChatMessage(role: role(item.role), text: item.text, timestamp: item.at,
                                     serverID: item.id, sourceNodeId: item.sourceNodeId, sourceName: item.sourceName, attachments: item.attachments ?? [])
             older.requestID = item.requestId
+            older.tools = ChatToolStep.from(item.tools)
             result.insert(older, at: index)
         }
         return result
@@ -272,6 +297,7 @@ enum ChatHistoryMerge {
                 }
             )
             message.requestID = item.requestId
+            message.tools = ChatToolStep.from(item.tools)
             result.append((message, item.at))
         }
 

@@ -348,6 +348,24 @@ test("observeSharedThreads ignores other sessions and unwraps cleanly", () => {
   assert.throws(() => sharedThreadHistory(store, "owner"), { status: 400 });
 });
 
+test("history names the tools a reply used, never their arguments or results", () => {
+  const store = new InMemoryAgentStore();
+  store.appendMessage("devices:agent:main", { role: "user", content: "check the fleet" });
+  store.appendMessage("devices:agent:main", { role: "assistant", content: "All green.", metadata: { toolCalls: [
+    { name: "fleet_status", arguments: { token: "secret-arg" }, ok: true },
+    { name: "web_search", arguments: { query: "secret query" }, ok: false },
+    { name: "bad name with spaces", arguments: {}, ok: true },
+    { name: 42, ok: true }
+  ] } });
+  store.appendMessage("devices:agent:main", { role: "assistant", content: "Nothing to run.", metadata: { toolCalls: [] } });
+  const page = sharedThreadHistory(store, "agent", { limit: 10 });
+  const [user, used, none] = page.messages;
+  assert.equal(user.tools, undefined, "only replies carry tools");
+  assert.deepEqual(used.tools, [{ name: "fleet_status", ok: true }, { name: "web_search", ok: false }]);
+  assert.equal(none.tools, undefined, "no tools, no field");
+  assert.equal(JSON.stringify(page).includes("secret"), false);
+});
+
 test("shared history pages back through messages the store has archived", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-shared-archive-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

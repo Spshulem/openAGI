@@ -262,12 +262,13 @@ public enum MarkdownParser {
 // section is explicit that the palette is "six values per mode. Nothing
 // else."
 struct CodeBlockView: View {
+    @Environment(\.chatFontSize) private var size
     let code: String
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             Text(code)
-                .font(Theme.Typography.dataMono)
+                .font(.system(size: (size * 0.8).rounded(), design: .monospaced))
                 .foregroundStyle(Theme.ink)
                 .padding(Theme.Spacing.x3)
         }
@@ -287,14 +288,17 @@ struct CodeBlockView: View {
 // DESIGN.md's Chat section.
 struct MarkdownContent: View {
     @Environment(\.chatFont) private var chatFont
+    @Environment(\.chatFontSize) private var size
     let blocks: [MarkdownBlock]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.x2) {
+        // Compact, even rhythm: about 1.4 line height and 10pt between blocks.
+        VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 blockView(block)
             }
         }
+        .lineSpacing(MarkdownMetrics.lineSpacing(size))
         .lineLimit(nil)
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -308,7 +312,7 @@ struct MarkdownContent: View {
                 .foregroundStyle(Theme.ink)
         case .heading(let level, let raw):
             Text(MarkdownParser.inline(raw))
-                .font(level <= 2 ? Theme.Typography.section : chatFont.weight(.semibold))
+                .font(.system(size: MarkdownMetrics.headingSize(level: level, body: size), weight: .semibold))
                 .foregroundStyle(Theme.ink)
         case .bulletList(let items):
             VStack(alignment: .leading, spacing: Theme.Spacing.x1) {
@@ -340,7 +344,7 @@ struct MarkdownContent: View {
                 .frame(height: 1)
                 .padding(.vertical, 4)
         case .table(let headers, let rows):
-            MarkdownTableView(headers: headers, rows: rows, font: chatFont)
+            MarkdownTableView(headers: headers, rows: rows, font: .system(size: MarkdownMetrics.tableSize(size)))
         case .codeBlock(_, let code):
             CodeBlockView(code: code)
         }
@@ -361,22 +365,76 @@ struct MarkdownContent: View {
     }
 }
 
+// Sizes relative to the chat text size, so a smaller or larger chat size
+// keeps the same proportions.
+enum MarkdownMetrics {
+    static func headingSize(level: Int, body: CGFloat) -> CGFloat {
+        switch level {
+        case 1: return (body * 1.25).rounded()
+        case 2: return (body * 1.15).rounded()
+        case 3: return (body * 1.05).rounded()
+        default: return body
+        }
+    }
+    static func lineSpacing(_ body: CGFloat) -> CGFloat { (body * 0.2).rounded() }
+    static func tableSize(_ body: CGFloat) -> CGFloat { (body * 0.93).rounded() }
+}
+
+// How wide a table cell may grow before its text wraps: share the visible
+// width between the columns, so a table fits the screen when it reasonably
+// can, but never narrower than a readable column (then the table scrolls
+// sideways) and never wider than 300pt (long text wraps).
+enum MarkdownTableLayout {
+    static let minColumn: CGFloat = 90
+    static let maxColumn: CGFloat = 300
+    static func cellMaxWidth(available: CGFloat, columns: Int) -> CGFloat {
+        guard available > 0, columns > 0 else { return maxColumn }
+        return min(maxColumn, max(minColumn, (available - 2) / CGFloat(columns)))
+    }
+}
+
+// Proposes at most `maxWidth` to its content and reports the content's own
+// size: a short cell stays narrow, a long one wraps at the cap.
+private struct CappedWidth: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let width = min(proposal.width ?? .infinity, maxWidth)
+        return child.sizeThatFits(ProposedViewSize(width: width, height: nil))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+    }
+}
+
 private struct MarkdownTableView: View {
     let headers: [String]
     let rows: [[String]]
     let font: Font
+    @State private var available: CGFloat = 0
+
+    private var cellMax: CGFloat { MarkdownTableLayout.cellMaxWidth(available: available, columns: headers.count) }
+
+    private func cell(_ raw: String, header: Bool) -> some View {
+        CappedWidth(maxWidth: cellMax) {
+            Text(MarkdownParser.inline(raw))
+                .font(header ? font.weight(.semibold) : font)
+                .foregroundStyle(Theme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, header ? 7 : 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: true) {
             Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                 GridRow {
                     ForEach(Array(headers.enumerated()), id: \.offset) { colIndex, header in
-                        Text(MarkdownParser.inline(header))
-                            .font(font.weight(.semibold))
-                            .foregroundStyle(Theme.ink)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        cell(header, header: true)
                             .overlay(alignment: .trailing) {
                                 if colIndex + 1 < headers.count {
                                     Rectangle().fill(Theme.edge).frame(width: 1)
@@ -389,13 +447,7 @@ private struct MarkdownTableView: View {
                 ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
                     GridRow {
                         ForEach(0..<headers.count, id: \.self) { colIndex in
-                            let cell = colIndex < row.count ? row[colIndex] : ""
-                            Text(MarkdownParser.inline(cell))
-                                .font(font)
-                                .foregroundStyle(Theme.ink)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            cell(colIndex < row.count ? row[colIndex] : "", header: false)
                                 .overlay(alignment: .trailing) {
                                     if colIndex + 1 < headers.count {
                                         Rectangle().fill(Theme.edge).frame(width: 1)
@@ -415,6 +467,10 @@ private struct MarkdownTableView: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(Theme.edge, lineWidth: 1)
             )
+            // The table itself (not the scroller), so its width can be checked.
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("chat-markdown-table")
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { available = $0 }
     }
 }
