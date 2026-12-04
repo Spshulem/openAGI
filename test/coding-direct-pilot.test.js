@@ -3041,3 +3041,62 @@ test("PR #429 round-19 regression: direct-to-native reconciliation persists cons
     ["Done.", "Done."]
   );
 });
+
+test("PR #429 round-20 regression: one direct reply suppresses at most one native message even within the same 5-second bucket", async (t) => {
+  const { runImport } = await import("../src/coding/importers/index.js");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-direct-r20-"));
+  const dataDir = path.join(tmp, "data");
+  const workDir = path.join(tmp, "repo");
+  fs.mkdirSync(workDir, { recursive: true });
+  const store = new CodingStore({ dataDir });
+  await store.ready;
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const proj = store.upsertProject({ name: "DirectBucket20", rootPath: workDir, hostNodeId: "local" });
+  const ws = store.upsertWorkspace({ projectId: proj.projectId, hostNodeId: "local", cwd: workDir });
+  const sid = "019b0000-0000-7000-8000-000000000920";
+  const chat = store.createChat({
+    projectId: proj.projectId,
+    workspaceId: ws.workspaceId,
+    hostNodeId: "local",
+    title: "Same-Bucket Direct Reconciliation",
+    executionState: "direct_owned",
+    executionBinding: { runner: "direct", hostNodeId: "local", externalRef: `direct:codex:${sid}`, mode: "direct_owned", nativeSessionId: sid },
+    provenance: [{ sourceKind: "codex", hostNodeId: "local", externalId: sid, role: "primary_writer" }]
+  });
+  await store.appendEvent(chat.chatId, {
+    type: "message",
+    role: "assistant",
+    text: "Done.",
+    sourceChannel: "direct:codex",
+    sourceEventKey: `openagi:${chat.chatId}:req_r20:assistant`,
+    ts: "2026-12-04T00:50:00.000Z"
+  });
+
+  // Two distinct native Codex mirrored pairs within the SAME 5-second bucket (3s apart):
+  // 1st pair matches the 1 direct reply; 2nd pair appends exactly 1 new "Done." (2 total).
+  const codexHome = path.join(tmp, "codex-r20");
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "04");
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(rolloutDir, `rollout-2026-12-04T00-50-00-${sid}.jsonl`),
+    [
+      JSON.stringify({ type: "session_meta", timestamp: "2026-12-04T00:50:00.000Z", payload: { id: sid, cwd: workDir } }),
+      JSON.stringify({ type: "response_item", timestamp: "2026-12-04T00:50:00.500Z", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done." }] } }),
+      JSON.stringify({ type: "event_msg", timestamp: "2026-12-04T00:50:00.600Z", payload: { type: "agent_message", message: "Done." } }),
+      JSON.stringify({ type: "response_item", timestamp: "2026-12-04T00:50:03.000Z", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done." }] } }),
+      JSON.stringify({ type: "event_msg", timestamp: "2026-12-04T00:50:03.100Z", payload: { type: "agent_message", message: "Done." } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const imp = await runImport({ store, hostNodeId: "local", sources: ["codex"], roots: { codexHome }, codexBinaryAvailable: true });
+  assert.equal(imp.counts.eventsAppended, 1, "2nd native 'Done.' 3s later must append rather than being double-consumed by fingerprint dedup");
+  assert.deepEqual(
+    store.readAllEvents(chat.chatId).filter((e) => e.role === "assistant").map((e) => e.text),
+    ["Done.", "Done."]
+  );
+});

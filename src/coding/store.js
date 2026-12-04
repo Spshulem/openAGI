@@ -1195,20 +1195,22 @@ export class CodingStore {
           : (typeof cleanEvent.sourceEventKey === "string" && cleanEvent.sourceEventKey.includes(":")
               ? cleanEvent.sourceEventKey.split(":")[0]
               : null);
-        if (
+        const isNativeReconcilable = Boolean(
           cleanEvent.type === "message"
           && incomingProvider
           && incomingProvider !== "direct"
           && incomingProvider !== "openagi"
           && (!cleanEvent.sourceChannel || !cleanEvent.sourceChannel.startsWith("direct:"))
-        ) {
+        );
+        if (isNativeReconcilable) {
           const dk = `${incomingProvider}:${role}:${textHash}`;
           const directCount = directMessageCounts.get(dk) ?? 0;
           if (directCount > 0) {
-            let matchedSet = matchedDirectKeys.get(dk);
+            const matchBucketKey = `${incomingProvider}|${incomingSource}|${role}|${textHash}`;
+            let matchedSet = matchedDirectKeys.get(matchBucketKey);
             if (!matchedSet) {
               matchedSet = new Set();
-              matchedDirectKeys.set(dk, matchedSet);
+              matchedDirectKeys.set(matchBucketKey, matchedSet);
             }
             const keyId = cleanEvent.sourceEventKey ?? `${ts}:${matchedSet.size}`;
             const alreadyMatched = matchedSet.has(keyId);
@@ -1232,6 +1234,10 @@ export class CodingStore {
         // Check current and adjacent 5-second buckets with one-to-one cross-source
         // matching so cross-source imports straddling a 5s boundary deduplicate
         // without consuming multiple distinct messages from another source.
+        // Exclude `direct:<provider>` for native `<provider>` imports because that
+        // pair is reconciled exclusively by `matchedDirectKeys` above (preventing
+        // the same direct event from consuming a second native message in-bucket).
+        const excludedDirectSource = isNativeReconcilable ? `direct:${incomingProvider}` : null;
         const candidateFps = [
           contentFingerprint,
           `${role}:${bucketSec - 1}:${textHash}`,
@@ -1242,10 +1248,14 @@ export class CodingStore {
         if (!cleanEvent.sourceEventKey) {
           for (const fp of candidateFps) {
             const fpEntry = contentFingerprints.get(fp);
-            if (fpEntry && fpEntry.bySource.size > 0) {
-              suppress = true;
-              break;
+            if (!fpEntry) continue;
+            for (const [src, count] of fpEntry.bySource.entries()) {
+              if (count > 0 && src !== excludedDirectSource) {
+                suppress = true;
+                break;
+              }
             }
+            if (suppress) break;
           }
         } else {
           for (const fp of candidateFps) {
@@ -1261,7 +1271,7 @@ export class CodingStore {
               if (!fpEntry) continue;
               let otherSourceCount = 0;
               for (const [src, count] of fpEntry.bySource.entries()) {
-                if (src !== incomingSource) otherSourceCount += count;
+                if (src !== incomingSource && src !== excludedDirectSource) otherSourceCount += count;
               }
               let matchedSet = fpEntry.matchedBySource.get(incomingSource);
               const alreadyMatchedCount = matchedSet ? matchedSet.size : 0;
