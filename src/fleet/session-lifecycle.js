@@ -157,7 +157,7 @@ export function classifySessionLifecycle(
     || threadState === "stopped"
     || threadState === "pr-not-ready"
     || threadState === "infra-blocked"
-    || (prState === "OPEN" && !prIsDraft)
+    || prState === "OPEN"
     || (goalOpen && !activeGoal.outcomeVerified)
   ) {
     const reason = thread?.meta?.interruptedTool || agentStatus === "aborted"
@@ -167,7 +167,7 @@ export function classifySessionLifecycle(
         : agentStatus === "error"
           ? clampText(thread?.error?.kind ? `stopped on ${thread.error.kind}` : "stopped on error", 120)
           : prState === "OPEN"
-            ? `open PR ${pr?.ref ?? thread?.pr?.ref ?? ""} still in progress`.trim()
+            ? `${prIsDraft ? "open draft PR" : "open PR"} ${pr?.ref ?? thread?.pr?.ref ?? ""} still in progress`.trim()
             : "active unverified goal idle";
     return {
       status: "stalled_needs_nudge",

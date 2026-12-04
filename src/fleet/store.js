@@ -128,7 +128,30 @@ function emptyState() {
 
 const CREATED_SESSIONS_MAX = 500;
 const CLOSEOUT_CHECKS_MAX = 500;
+const SESSION_TAGS_MAX = 1000;
+const SESSION_TAG_VALUES = new Set(["standing_project", "finite"]);
 const CLOSEOUT_STATUSES = new Set(["awaiting_reply", "ready_to_archive", "has_remaining_work"]);
+
+function normalizeSessionTags(raw) {
+  if (!isObject(raw)) return {};
+  const entries = Object.entries(raw)
+    .filter(([key, val]) => Boolean(key) && isObject(val) && SESSION_TAG_VALUES.has(String(val.tag ?? "").trim().toLowerCase()))
+    .sort((a, b) => String(a[1].updatedAt ?? "").localeCompare(String(b[1].updatedAt ?? "")))
+    .slice(-SESSION_TAGS_MAX);
+  const out = {};
+  for (const [key, val] of entries) {
+    const cleanKey = String(key).trim();
+    if (!cleanKey) continue;
+    out[cleanKey] = {
+      key: cleanKey,
+      tag: String(val.tag).trim().toLowerCase(),
+      note: typeof val.note === "string" && val.note.trim() ? clampText(redactSecrets(val.note.trim()), 200) : null,
+      updatedBy: clampText(String(val.updatedBy ?? "owner"), 40),
+      updatedAt: typeof val.updatedAt === "string" && Number.isFinite(Date.parse(val.updatedAt)) ? val.updatedAt : null
+    };
+  }
+  return out;
+}
 
 function normalizeCreatedSessions(raw) {
   if (!isObject(raw)) return {};
@@ -1924,7 +1947,8 @@ export class FleetStore {
       usage: isObject(raw.usage) ? raw.usage : {},
       lastPrReads: isObject(raw.lastPrReads) ? raw.lastPrReads : {},
       createdSessions: normalizeCreatedSessions(raw.createdSessions),
-      closeoutChecks: normalizeCloseoutChecks(raw.closeoutChecks)
+      closeoutChecks: normalizeCloseoutChecks(raw.closeoutChecks),
+      sessionTags: normalizeSessionTags(raw.sessionTags)
     };
   }
 
@@ -2884,7 +2908,7 @@ export class FleetStore {
     const entry = {
       key,
       tag: cleanTag,
-      note: typeof note === "string" && note.trim() ? note.trim().slice(0, 200) : null,
+      note: typeof note === "string" && note.trim() ? clampText(redactSecrets(note.trim()), 200) : null,
       updatedBy: String(updatedBy || "owner").slice(0, 40),
       updatedAt: new Date(this.now()).toISOString()
     };

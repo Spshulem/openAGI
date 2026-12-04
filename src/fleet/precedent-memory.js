@@ -560,22 +560,42 @@ function isAllowedReadOnlySegment(cmd, args) {
     return args.length >= 2 && args[0] === "-v" && args.slice(1).every(isBareExecutable);
   }
   if (cmd === "kubectl") {
+    const KUBECTL_VALUE_FLAGS = new Set([
+      "-n", "--namespace", "--context", "-l", "--selector", "-o", "--output",
+      "--tail", "--since", "--since-time", "-c", "--container", "--sort-by", "--field-selector"
+    ]);
+    const KUBECTL_BOOL_FLAGS = new Set([
+      "-A", "--all-namespaces", "--show-labels", "--no-headers", "-p", "--previous",
+      "--timestamps", "--containers", "--client", "--short", "--show-kind",
+      "--ignore-not-found", "--all-containers", "--prefix"
+    ]);
     const rest = [];
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i];
-      if (a === "-n" || a === "--namespace" || a === "--context" || a === "-l" || a === "--selector" || a === "-o" || a === "--output" || a === "--tail" || a === "--since" || a === "-c" || a === "--container") {
+      if (a === "--") return false;
+      if (KUBECTL_VALUE_FLAGS.has(a)) {
         if (i + 1 >= args.length) return false;
         i += 1;
         continue;
       }
-      if (/^(?:-[fws]|--follow|--watch(?:=|$)|--watch-only|--raw(?:=|$)|--kubeconfig(?:=|$)|--token(?:=|$)|--password(?:=|$)|--username(?:=|$)|--client-key(?:=|$)|--client-certificate(?:=|$)|--certificate-authority(?:=|$)|--server(?:=|$)|--as(?:=|$)|--as-group(?:=|$)|--as-uid(?:=|$))/i.test(a)) {
+      if (KUBECTL_BOOL_FLAGS.has(a)) continue;
+      if (a.startsWith("--") && a.includes("=")) {
+        const flagName = a.slice(0, a.indexOf("="));
+        if (KUBECTL_VALUE_FLAGS.has(flagName)) continue;
         return false;
       }
-      if (a.startsWith("-")) continue;
+      if (a.startsWith("-")) return false;
       rest.push(a);
     }
     const sub = rest[0] ?? "";
     if (!["get", "describe", "logs", "cluster-info", "version", "top"].includes(sub)) return false;
+    // `kubectl cluster-info dump` writes cluster dumps to disk (`--output-directory`);
+    // only bare `kubectl cluster-info` is read-only.
+    if (sub === "cluster-info") return rest.length === 1;
+    if (sub === "version") return rest.length === 1;
+    if (sub === "top") {
+      return rest.length >= 2 && ["node", "nodes", "no", "pod", "pods", "po"].includes(rest[1].toLowerCase());
+    }
     // Never auto-approve reading Kubernetes secrets, tokens, or `get all` dumps.
     if (rest.slice(1).some((r) => /(?:^|[,/])(?:secrets?|serviceaccounts?\/token|all)(?:$|[,/])/i.test(r))) return false;
     return true;

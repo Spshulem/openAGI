@@ -129,6 +129,9 @@ test("safe read-only multiline, git merge-base, kubectl get, and in-workspace Co
   assert.equal(isSafeReadOnlyCommand("git merge-base HEAD origin/main && git describe --tags --abbrev=0"), true);
   assert.equal(isSafeReadOnlyCommand("kubectl -n prod get pods -o wide && kubectl logs deploy/api --tail 50"), true);
   assert.equal(isSafeReadOnlyCommand("kubectl --context production get configmap -n app-prod -o name | head -30"), true);
+  assert.equal(isSafeReadOnlyCommand("kubectl cluster-info"), true);
+  assert.equal(isSafeReadOnlyCommand("kubectl top pods -n app-prod"), true);
+  assert.equal(isSafeReadOnlyCommand("kubectl cluster-info dump --output-directory=/tmp/cluster-dump"), false);
   assert.equal(isSafeReadOnlyCommand("kubectl -n prod get secret api-creds"), false);
   assert.equal(isSafeReadOnlyCommand("kubectl -n prod get secrets"), false);
   assert.equal(isSafeReadOnlyCommand("kubectl -n prod get all"), false);
@@ -428,7 +431,12 @@ test("session lifecycle audit classifies every unarchived session with zero purg
   assert.equal(audit.counts.stalled_needs_nudge, 1);
   assert.equal(audit.counts.ready_to_archive, 2);
 
-  // Verify standalone classifySessionLifecycle respects clearing a tag and checks Active Work `state` field.
+  // Verify sessionTags persist across FleetStore reload!
+  const reloadedStore = new FleetStore({ dir, now: () => nowMs });
+  assert.equal(reloadedStore.sessionTagFor("paseo:srv.ongoing")?.tag, "standing_project");
+  assert.equal(reloadedStore.sessionTagFor("paseo:srv.ongoing")?.note, "Main OpenAGI coordinator chat");
+
+  // Verify standalone classifySessionLifecycle respects clearing a tag, Active Work `state`, and open draft PRs.
   store.setSessionTag("paseo:srv.ongoing", null);
   assert.equal(store.sessionTagFor("paseo:srv.ongoing"), null);
   const reclass = classifySessionLifecycle(allDiscoveredThreads.get("paseo:srv.ongoing"), { now: nowMs });
@@ -438,6 +446,12 @@ test("session lifecycle audit classifies every unarchived session with zero purg
     now: nowMs
   });
   assert.equal(dormantWithActiveGoal.status, "stalled_needs_nudge");
+  const dormantWithDraftPr = classifySessionLifecycle(allDiscoveredThreads.get("paseo:srv.dormant-20d"), {
+    pr: { ref: "acme/app#425", state: "OPEN", isDraft: true },
+    now: nowMs
+  });
+  assert.equal(dormantWithDraftPr.status, "stalled_needs_nudge");
+  assert.match(dormantWithDraftPr.reason, /open draft PR/i);
 });
 
 test("Auto tick auto-approves already-open safe CodexBash prompts and filters passive wait-only cards", async (t) => {
