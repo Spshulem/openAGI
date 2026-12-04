@@ -464,6 +464,10 @@ export function extractTranscriptParts(rawText, { isMarkdown = false } = {}) {
       if (obj.payload.type === "agent_message" && obj.payload.delivery === "async") continue;
       role = obj.payload.type === "user_message" ? "user" : "assistant";
       content = obj.payload.message;
+    } else if (obj.type === "event_msg" && obj.payload?.type === "task_complete" && typeof obj.payload?.last_agent_message === "string") {
+      // Match codexConversation() & src/fleet/sources/codex.js: final reply may live on task_complete.
+      role = "assistant";
+      content = obj.payload.last_agent_message;
     } else if (obj.type === "event_msg" && obj.payload?.type === "item_completed" && obj.payload?.item) {
       if (obj.payload.item.type === "UserMessage") {
         role = "user";
@@ -521,9 +525,10 @@ function readBoundedTail(filePath, maxBytes = TRANSCRIPT_WINDOW_BYTES) {
   let fd = null;
   try {
     const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size === 0) return { text: "", mtimeMs: stat.mtimeMs, size: stat.size };
+    if (!stat.isFile() || stat.size === 0) return { text: "", headText: "", truncated: false, mtimeMs: stat.mtimeMs, size: stat.size };
     if (stat.size <= maxBytes) {
-      return { text: fs.readFileSync(filePath, "utf8"), mtimeMs: stat.mtimeMs, size: stat.size };
+      const full = fs.readFileSync(filePath, "utf8");
+      return { text: full, headText: full, truncated: false, mtimeMs: stat.mtimeMs, size: stat.size };
     }
     fd = fs.openSync(filePath, "r");
     // Read head (first 128 KB for initial user prompt/goal) + tail (recent outcome/deliverables).
@@ -533,11 +538,14 @@ function readBoundedTail(filePath, maxBytes = TRANSCRIPT_WINDOW_BYTES) {
     const tailBuf = Buffer.alloc(tailLen);
     const hRead = fs.readSync(fd, headBuf, 0, headLen, 0);
     const tRead = fs.readSync(fd, tailBuf, 0, tailLen, Math.max(0, stat.size - tailLen));
+    const headStr = headBuf.subarray(0, hRead).toString("utf8");
     const tailStr = tailBuf.subarray(0, tRead).toString("utf8");
     const firstNl = tailStr.indexOf("\n");
     const alignedTail = firstNl >= 0 ? tailStr.slice(firstNl + 1) : tailStr;
     return {
-      text: `${headBuf.subarray(0, hRead).toString("utf8")}\n${alignedTail}`,
+      text: `${headStr}\n${alignedTail}`,
+      headText: headStr,
+      truncated: true,
       mtimeMs: stat.mtimeMs,
       size: stat.size
     };
@@ -1220,7 +1228,14 @@ export class FleetSessionIndex {
       if (!sample?.text) continue;
       const { initialUserPrompt, messages, lastAssistantMessage } = extractTranscriptParts(sample.text);
       if (messages.length === 0 && !initialUserPrompt) continue;
-      const firstMsg = initialUserPrompt || messages[0] || "";
+      const oldRow = siblingOldRows[0] ?? null;
+      const existingInitialPrompt = prevRow?.meta?.initialOwnerPrompt || oldRow?.meta?.initialOwnerPrompt || "";
+      const headUserPrompt = sample.truncated && sample.headText
+        ? extractTranscriptParts(sample.headText).initialUserPrompt
+        : "";
+      const firstMsg = (sample.truncated
+        ? (existingInitialPrompt || headUserPrompt || initialUserPrompt)
+        : (initialUserPrompt || existingInitialPrompt)) || messages[0] || "";
       const lastAgentMsg = lastAssistantMessage || "";
       const recentJoined = messages.join("\n");
       let excerpt;
@@ -1231,7 +1246,6 @@ export class FleetSessionIndex {
         excerpt = recentJoined.slice(-MAX_TRANSCRIPT_EXCERPT_CHARS);
       }
       const prRefs = extractPrRefsFromText(sample.text);
-      const oldRow = siblingOldRows[0] ?? null;
       const obsoleteKeys = [...new Set([
         ...siblingPrevKeys,
         ...siblingOldRows.map((r) => r.key)

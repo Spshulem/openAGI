@@ -1355,4 +1355,36 @@ test("PR #455 Round 14 regressions: hydrated Paseo sessions read native linked t
   const recAfterSecond = await supervisor.sessionIndex.getSession("paseo:srv1.paseo_migrated_r18");
   assert.match(recAfterSecond.outcome, /Fixed duplicate charges; tests passed/);
   assert.equal(recAfterSecond.transcriptPath, newMigratedFile);
+
+  // 7. Round 19: (a) Codex task_complete.last_agent_message must be extracted as final assistant outcome,
+  // and (b) growing a transcript past the 2 MB bounded read limit must preserve meta.initialOwnerPrompt.
+  const r19Id = "cccccccc-1111-2222-3333-444444444444";
+  const r19File = path.join(codexDir, `rollout-2026-12-04-${r19Id}.jsonl`);
+  const preambleLine = JSON.stringify({ type: "response_item", payload: { type: "message", role: "system", content: "P".repeat(145_000) } });
+  fs.writeFileSync(r19File, [
+    preambleLine,
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Fix duplicate invoice charging" } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "I will investigate." } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "task_complete", last_agent_message: "Fixed duplicate charges; all billing tests passed." } })
+  ].join("\n") + "\n");
+  await supervisor.sessionIndex.refreshLocalTranscripts({ homeDir: home, force: true });
+  const r19Initial = await supervisor.sessionIndex.getSession(`codex:${r19Id}`);
+  assert.ok(r19Initial);
+  assert.equal(r19Initial.jobToBeDone, "Fix duplicate invoice charging");
+  assert.match(r19Initial.outcome, /Fixed duplicate charges; all billing tests passed/);
+
+  // Append > 2 MB of tool output plus a later user follow-up so the initial owner prompt falls outside both 128 KB head and tail!
+  const fillerChunk = JSON.stringify({ type: "response_item", payload: { type: "function_call_output", output: "X".repeat(250_000) } });
+  fs.appendFileSync(r19File, [
+    ...Array.from({ length: 9 }, () => fillerChunk),
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Thanks, now check CI" } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "task_complete", last_agent_message: "CI is green on billing fix." } })
+  ].join("\n") + "\n");
+  const bumpedR19 = new Date(Date.now() + 20_000);
+  fs.utimesSync(r19File, bumpedR19, bumpedR19);
+  await supervisor.sessionIndex.refreshLocalTranscripts({ homeDir: home, force: true });
+  const r19AfterGrow = await supervisor.sessionIndex.getSession(`codex:${r19Id}`);
+  assert.equal(r19AfterGrow.jobToBeDone, "Fix duplicate invoice charging", "bounded read past 2 MB must preserve initialOwnerPrompt");
+  assert.equal(r19AfterGrow.meta?.initialOwnerPrompt, "Fix duplicate invoice charging");
+  assert.match(r19AfterGrow.outcome, /CI is green on billing fix/);
 });
