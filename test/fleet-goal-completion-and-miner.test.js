@@ -2692,3 +2692,63 @@ test("PR #459 Round 22 regressions: approval-dependent mention of production dep
     "unbulleted 'E3 is pending' must block generic verified_done"
   );
 });
+
+test("PR #459 Round 23 regressions: mixed done+pending milestones stay open, and fresh chat deploy approval supersedes anchored ActiveWork deploy hold across later syncs", () => {
+  // 1. Mixed done + pending/in-progress milestone bullets classify as open (not done)!
+  const mixedMilestones = extractMilestonesFromText([
+    "- **Executive adapter:** E0 passed holdout checks; E3 in progress.",
+    "- **Documentation:** draft done; operator review pending."
+  ].join("\n"));
+  assert.equal(mixedMilestones.find((m) => m.label === "Executive adapter")?.status, "open");
+  assert.equal(mixedMilestones.find((m) => m.label === "Documentation")?.status, "open");
+
+  const docPendingThread = {
+    key: "paseo:srv_local.mixed_done_pending",
+    title: "Deploy and document feature",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging, QA, and finish documentation.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly.\n- **Documentation:** draft done; operator review pending."
+  };
+  assert.notEqual(evaluateGoalCompletion(deriveGoalContract(docPendingThread), docPendingThread).verdict, "verified_done");
+
+  // 2. ActiveWork goal "Do not deploy until I approve" -> later direct chat "Approved — deploy to staging and QA now."
+  //    -> persists deployAuthorized=true and deployRevoked=false across neutral follow-up syncs!
+  const prMerged = { ref: "acme/app#901", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const activeHoldGoal = {
+    goal: "Fix checkout and QA staging. Do not deploy until I approve.",
+    doneCriteria: "Deployed and QA clean"
+  };
+  const holdThread1 = {
+    key: "paseo:srv_local.chat_lifts_anchored_hold",
+    title: "Checkout fix",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Fix checkout.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "PR #901 merged cleanly. Deployment has not started."
+  };
+  const cHold1 = deriveGoalContract(holdThread1, { activeGoal: activeHoldGoal, pr: prMerged });
+  assert.equal(cHold1.deployRevoked, true);
+  assert.equal(cHold1.deployAuthorized, false);
+
+  const holdThread2 = {
+    ...holdThread1,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "Approved — deploy to staging and QA now."
+  };
+  const cHold2 = deriveGoalContract(holdThread2, { existingContract: cHold1, activeGoal: activeHoldGoal, pr: prMerged });
+  assert.equal(cHold2.deployRevoked, false, "fresh owner chat deploy approval must clear anchored ActiveWork deploy hold");
+  assert.equal(cHold2.deployAuthorized, true);
+  const vHold2 = evaluateGoalCompletion(cHold2, holdThread2, { pr: prMerged });
+  assert.equal(vHold2.verdict, "continue_goal");
+  assert.equal(vHold2.nextStage, "deploy");
+
+  const holdThread3 = {
+    ...holdThread2,
+    lastUserAt: "2026-12-05T10:15:00.000Z",
+    lastUserText: "What is the current status?"
+  };
+  const cHold3 = deriveGoalContract(holdThread3, { existingContract: cHold2, activeGoal: activeHoldGoal, pr: prMerged });
+  assert.equal(cHold3.deployRevoked, false, "subsequent neutral sync must preserve chat-approved deploy permission");
+  assert.equal(cHold3.deployAuthorized, true);
+});

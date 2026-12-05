@@ -285,11 +285,11 @@ export function extractMilestonesFromText(text) {
     const frac = analyzePassFractions(detail);
     const doneAffirmative = hasAffirmativeSentenceMatch(detail, DONE_MILESTONE_SIGNAL_RE);
     const doneNegated = DONE_MILESTONE_SIGNAL_RE.test(detail) && !doneAffirmative;
+    const hasOpenStatus = OPEN_MILESTONE_STATUS_RE.test(detail) && !NEGATED_OPEN_STATUS_RE.test(detail);
     let status = "noted";
     if (OWNER_UNLOCK_BLOCK_RE.test(detail)) status = "blocked_on_owner";
-    else if (frac.hasPartial || doneNegated || OPEN_MILESTONE_SIGNAL_RE.test(detail)) status = "open";
+    else if (frac.hasPartial || doneNegated || OPEN_MILESTONE_SIGNAL_RE.test(detail) || hasOpenStatus) status = "open";
     else if (frac.hasFull || doneAffirmative) status = "done";
-    else if (OPEN_MILESTONE_STATUS_RE.test(detail) && !NEGATED_OPEN_STATUS_RE.test(detail)) status = "open";
 
     out.push({
       id: `ms_${shortHash(key)}`,
@@ -448,23 +448,30 @@ export function deriveGoalContract(
     && NO_DEPLOY_APPROVED_RE.test(latestOwnerText)
     && (!prevDeployApprovedMs || !lastUserAtMs || lastUserAtMs > prevDeployApprovedMs)
   );
-  const goalRevokesDeploy = !prevDeployApprovedMs
+  const goalRevokesDeploy = (!existingContract || goalChanged)
+    && !prevDeployApprovedMs
     && (NO_DEPLOY_APPROVED_RE.test(activeGoal?.goal ?? "") || NO_DEPLOY_APPROVED_RE.test(activeGoal?.doneCriteria ?? ""));
   const explicitDeployRevokeNow = localOnly
     || reportOnly
     || ownerRevokedAfterGateApproval
     || goalRevokesDeploy;
-  const explicitDeployReauthNow = !explicitDeployRevokeNow
+  const explicitDeployReauthNow = !localOnly
+    && !reportOnly
+    && !ownerRevokedAfterGateApproval
     && ownerTextIsFreshForGoal
     && hasAffirmativeSentenceMatch(latestOwnerText, AUTHORIZED_DEPLOY_RE, APPROVAL_DEPENDENT_PREFIX_RE);
-  const explicitProdDeployReauthNow = !explicitDeployRevokeNow
+  const explicitProdDeployReauthNow = !localOnly
+    && !reportOnly
+    && !ownerRevokedAfterGateApproval
     && ownerTextIsFreshForGoal
     && hasAffirmativeSentenceMatch(latestOwnerText, AUTHORIZED_PROD_DEPLOY_RE, APPROVAL_DEPENDENT_PREFIX_RE);
-  const deployRevoked = explicitDeployRevokeNow
-    ? true
-    : (goalChanged || explicitDeployReauthNow || prevDeployApprovedMs > 0)
-      ? false
-      : Boolean(existingContract?.deployRevoked);
+  const deployRevoked = explicitDeployReauthNow
+    ? false
+    : explicitDeployRevokeNow
+      ? true
+      : (goalChanged || prevDeployApprovedMs > 0)
+        ? false
+        : Boolean(existingContract?.deployRevoked);
   const prodDeployAuthorized = deployRevoked
     ? false
     : Boolean(
