@@ -79,12 +79,6 @@ function splitPeerClauses(text) {
   return clauses;
 }
 
-function peerIdentityMatches(pendingId, resolvedId) {
-  if (!pendingId || !resolvedId) return false;
-  if (pendingId === "__generic__" || pendingId === resolvedId) return true;
-  return pendingId.endsWith(` ${resolvedId}`) || resolvedId.endsWith(` ${pendingId}`);
-}
-
 function isPeerWaitResolutionFragment(fragment) {
   const s = String(fragment ?? "").trim();
   if (!s || PEER_AGENT_STILL_ACTIVE_RE.test(s) || PEER_AGENT_FUTURE_CONDITIONAL_RE.test(s)) return false;
@@ -143,8 +137,17 @@ export function isWaitingOnPeerAgent(text) {
       const resolvedIds = extractAllPeerIdentities(clause).filter((id) => !PEER_AGENT_GENERIC_ONLY_RE.test(id));
       if (resolvedIds.length > 0) {
         for (const resolvedId of resolvedIds) {
-          for (const p of [...pendingPeers]) {
-            if (peerIdentityMatches(p, resolvedId)) pendingPeers.delete(p);
+          const specificMatches = [...pendingPeers].filter(
+            (p) => p !== "__generic__"
+              && !PEER_AGENT_GENERIC_ONLY_RE.test(p)
+              && (p === resolvedId || p.endsWith(` ${resolvedId}`) || resolvedId.endsWith(` ${p}`))
+          );
+          if (specificMatches.length > 0) {
+            for (const p of specificMatches) pendingPeers.delete(p);
+          } else {
+            for (const p of [...pendingPeers]) {
+              if (p === "__generic__" || PEER_AGENT_GENERIC_ONLY_RE.test(p)) pendingPeers.delete(p);
+            }
           }
         }
       } else if (/\bno\s+longer\s+(?:waiting|blocked)\b/i.test(clause) || PEER_AGENT_PLURAL_RESOLVE_RE.test(clause)) {
@@ -556,14 +559,25 @@ function classifyRest(thread, { pr, infra, now, config, limits, readiness, resul
   const blocked = section && pr?.state === "OPEN" ? withoutMergeCalls(section) : section;
   const listed = blocked?.mergeCalls.length ? dropLines(text, blocked.lines) : text;
   const askText = pr?.state === "OPEN" ? dropInlineMergeCalls(listed) : listed;
-  // "CI is pending. Blocked on your approval.": an explicit owner ask beats
-  // a wait the agent only wrote down.
-  if ((wait?.source === "text" || wait?.source === "peer") && (detectAsk(askText)?.kind === "needs-human" || blocked?.owner.length) && !settled) wait = null;
+  // "CI is pending. Blocked on your approval.": an explicit owner ask or
+  // diagnosed human-only auth/IAM wall beats a wait the agent only wrote down.
+  const peerDiag = wait?.source === "peer" && !settled ? diagnoseAgentBlocker(thread, { pr, now, limits }) : null;
+  if (
+    (wait?.source === "text" || wait?.source === "peer")
+    && !settled
+    && (detectAsk(askText)?.kind === "needs-human" || blocked?.owner.length || peerDiag?.kind === "owner-wall")
+  ) {
+    wait = null;
+  }
   if (wait) {
     const waitInfraKind = wait.taskKind
       ? "bb3"
       : (wait.source === "peer" && text && BB3_DOWN_PATTERNS.some((pattern) => pattern.test(text)) ? "bb3" : null);
-    return result("waiting-ci", wait.reason, { wait, infraKind: waitInfraKind });
+    return result("waiting-ci", wait.reason, {
+      wait,
+      infraKind: waitInfraKind,
+      ...(peerDiag?.kind === "dependency-blocker" ? { snag: peerDiag } : {})
+    });
   }
   if (localVerify) {
     return result("local-verify", "heavy verification on the laptop", {

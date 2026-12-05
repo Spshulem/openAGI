@@ -2183,4 +2183,37 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
     lastAgentText: "Waiting on the test agent and the review agent. The test agent and the review agent finished."
   });
   assert.notEqual(classifyThread(coordPeerListAllDone, { now: NOW }).wait?.source, "peer", "coordinated resolution of both peers clears wait");
+
+  // Generic pending peer ("another agent") is reconciled by a named peer completion.
+  const genericThenNamed = makeThread({
+    key: "paseo:srv.generic-then-named",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "I was waiting on another agent. The remote-dev agent replied. Next: run the check on #11155."
+  });
+  assert.notEqual(classifyThread(genericThenNamed, { now: NOW }).wait?.source, "peer", "named responder clears generic pending peer wait");
+
+  // Diagnosed human-only auth wall takes precedence over peer wait.
+  const peerWithAuthWall = makeThread({
+    key: "paseo:srv.peer-auth-wall",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the remote-dev agent. Tailscale SSH requires an additional check. To authenticate, visit: https://login.tailscale.com/a/example"
+  });
+  assert.equal(classifyThread(peerWithAuthWall, { now: NOW }).state, "needs-human", "owner auth wall must beat peer wait");
+
+  // Peer handoff mentioning BuildBot3 disk cleanup preserves dependency-blocker snag for #462 sibling coordination.
+  const peerBb3Cleanup = makeThread({
+    key: "paseo:srv.peer-bb3-cleanup",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "The BuildBot3 cleanup is running, with the paseo-attachments-* folders kept. The remote-dev agent will tell me when the disk is freed and the queue is moving again. I'll start the check on #11155 then."
+  });
+  const peerBb3Classified = classifyThread(peerBb3Cleanup, { now: NOW });
+  assert.equal(peerBb3Classified.state, "waiting-ci");
+  assert.equal(peerBb3Classified.wait?.source, "peer");
+  assert.equal(peerBb3Classified.snag?.kind, "dependency-blocker", "peer handoff with disk cleanup preserves dependency-blocker snag");
 });

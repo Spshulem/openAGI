@@ -2409,7 +2409,7 @@ export class FleetSupervisor {
       const existingDecision = decisionIdx >= 0 ? decisions[decisionIdx] : null;
       const eligibleWithoutNudge = !existingDecision
         || existingDecision.action === "none"
-        || (isManagedInfraBlocked && existingDecision.action === "wait" && !existingDecision.playbook)
+        || ((isManagedInfraBlocked || isDependencySnag) && existingDecision.action === "wait" && !existingDecision.playbook)
         || (isManagedInfraBlocked && existingDecision.action === "ask-user" && existingDecision.question?.kind === "infra")
         || (existingDecision.action === "ask-user" && existingDecision.question?.kind === "open");
       if (!eligibleWithoutNudge) continue;
