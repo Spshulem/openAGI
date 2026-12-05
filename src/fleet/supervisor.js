@@ -2413,6 +2413,9 @@ export class FleetSupervisor {
       const activeWatch = this.blockerCoordinations.get(blockedKey);
       if (activeWatch && started < activeWatch.expiresAt) {
         dropPassiveCompletionAsk(blockedKey);
+        if (isInfraBlocked || itemByKey.get(blockedKey)?.classified?.state === "infra-blocked") {
+          dropInfraBlockerAsk(blockedKey);
+        }
         writeDecision(decisionIdx, {
           ...decision,
           action: "wait",

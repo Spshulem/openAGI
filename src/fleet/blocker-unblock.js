@@ -299,6 +299,9 @@ export function findUnblockingSiblings({
     if (!rec?.key || rec.archived) continue;
     const audit = rec.audit && typeof rec.audit === "object" ? rec.audit : null;
     const status = String(rec.status ?? audit?.status ?? "").toLowerCase();
+    // Completed historical sessions belong in past-resolution recall (`findPastResolutionHint`),
+    // not active sibling coordination candidates (unless already live in `merged`).
+    if (/^(?:done|completed|closed|archived)$/i.test(status) && !merged.has(rec.key)) continue;
     const deliverables = Array.isArray(rec.deliverables) && rec.deliverables.length
       ? rec.deliverables
       : (Array.isArray(audit?.deliverables) ? audit.deliverables : []);
@@ -667,7 +670,14 @@ export function planBlockerUnblock({
   const topSibling = siblings[0] ?? null;
   const routableSibling = siblings.find((s) => s.routable && s.score >= 45) ?? null;
   const precedentHint = findRelevantPrecedentHint(blockerText, precedents, { repo: blockedThread?.repo ?? pr?.repo ?? null });
-  const excludePastKeys = new Set([blockedThread?.key, ...siblings.map((s) => s.threadKey)].filter(Boolean));
+  const excludePastKeys = new Set(
+    [
+      blockedThread?.key,
+      ...siblings
+        .filter((s) => s?.threadKey && !/^(?:done|completed|closed|archived)$/i.test(String(s.status ?? "").trim()))
+        .map((s) => s.threadKey)
+    ].filter(Boolean)
+  );
   const pastResolutionHint = findPastResolutionHint(blockerText, {
     indexedSessions,
     excludeKeys: excludePastKeys,

@@ -54,7 +54,6 @@ const DEPENDENCY_RESOLVED_RE = new RegExp([
 ].join("|"), "i");
 const HOST_CLEANUP_RESOLVED_RE = /\b(?:disk\s+(?:is\s+|has\s+been\s+)?(?:freed|cleared|reclaimed)|(?:disk\s+)?cleanup\s+(?:is\s+|has\s+)?(?:finished|completed|done)|(?:buildbot ?3|bb3|host)\s+(?:is\s+|now\s+has\s+\d+\s*(?:gb|gib)\s+free|is\s+now\s+)?(?:taking\s+work\s+again|back\s+online|healthy\s+again)|queue\s+is\s+moving\s+again)\b/i;
 const HOST_OR_DISK_BLOCKER_RE = /\b(?:buildbot ?3|bb3|remote-dev|disk|cleanup|space|queue|host|50\s*gib)\b/i;
-const CONDITIONAL_RESOLUTION_PREFIX_RE = /\b(?:will\s+(?:tell|notify|ping|let|start|run|resume|report)|(?:once|when|until|if|after)\s+(?:the\s+|it\s+|my\s+)?(?:\w+\s+){0,3})$/i;
 
 function matchNonConditionalResolution(line, regex) {
   const s = String(line ?? "");
@@ -65,7 +64,10 @@ function matchNonConditionalResolution(line, regex) {
   while ((m = re.exec(s)) !== null) {
     const prefix = s.slice(Math.max(0, m.index - 80), m.index);
     const clausePrefix = prefix.split(/[.;!?\n]/).at(-1) ?? prefix;
-    if (!/\b(?:when|once|until|if|before|will\s+(?:tell|notify|ping|let|report))\b/i.test(clausePrefix)) {
+    if (
+      !/\b(?:when|once|until|if|before|will\s+(?:tell|notify|ping|let|report))\b/i.test(clausePrefix)
+      && !/\bafter\b[^,]*$/i.test(clausePrefix)
+    ) {
       return true;
     }
   }

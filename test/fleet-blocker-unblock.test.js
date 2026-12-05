@@ -2042,27 +2042,57 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
   const diagMain = diagnoseAgentBlocker(unrelatedCleanup, { now: clock });
   assert.equal(diagMain?.kind, "dependency-blocker", "unrelated disk cleanup must not clear a red-main blocker");
 
-  // 3. Hybrid search results returning completed metadata under `result.audit` produce pastResolutionHint!
+  // 3. Hybrid search results returning completed metadata under `result.audit` produce pastResolutionHint
+  //    even when replayed through findUnblockingSiblings() first (as FleetSupervisor does)!
+  const auditBlockedThread = { key: "paseo:srv_mac.qa_audit", title: "QA run", repo: "buildbetter-app/buildbetter" };
+  const auditIndexedSessions = [{
+    key: "paseo:srv_bb3.past_done_audit",
+    kind: "paseo",
+    title: "BuildBot3 disk cleanup",
+    repo: "buildbetter-app/buildbetter",
+    archived: false,
+    audit: {
+      status: "done",
+      goal: "Free disk space on BuildBot3",
+      outcome: "Freed 160 GiB on BuildBot3 while keeping paseo-attachments-*",
+      deliverables: ["BuildBot3 disk space restored"]
+    }
+  }];
+  const discoveredForAudit = findUnblockingSiblings({
+    blockerText: "Still blocked on BuildBot3 disk cleanup floor 50 GiB.",
+    blockedThread: auditBlockedThread,
+    indexedSessions: auditIndexedSessions
+  });
+  assert.equal(discoveredForAudit.siblings.length, 0, "completed indexed-only historical session should not be picked as an active sibling");
   const planFromAudit = planBlockerUnblock({
-    blockedThread: { key: "paseo:srv_mac.qa_audit", title: "QA run", repo: "buildbetter-app/buildbetter" },
+    blockedThread: auditBlockedThread,
     diagnosis: { kind: "dependency-blocker", subkind: "shared-infra", snagLabel: "BuildBot3 disk" },
     blockerText: "Still blocked on BuildBot3 disk cleanup floor 50 GiB.",
-    siblings: [],
-    indexedSessions: [{
-      key: "paseo:srv_bb3.past_done_audit",
-      title: "BuildBot3 disk cleanup",
-      repo: "buildbetter-app/buildbetter",
-      archived: false,
-      audit: {
-        status: "done",
-        goal: "Free disk space on BuildBot3",
-        outcome: "Freed 160 GiB on BuildBot3 while keeping paseo-attachments-*",
-        deliverables: ["BuildBot3 disk space restored"]
-      }
-    }]
+    siblings: discoveredForAudit.siblings,
+    signals: discoveredForAudit.signals,
+    indexedSessions: auditIndexedSessions
   });
   assert.ok(planFromAudit.pastResolutionHint, "non-archived completed session with result.audit metadata must yield pastResolutionHint");
   assert.equal(planFromAudit.pastResolutionHint.threadKey, "paseo:srv_bb3.past_done_audit");
+
+  // 3b. "after"-prefixed future cleanup condition must stay blocked, while past completed cleanup still resolves.
+  const afterConditional = {
+    key: "paseo:srv_1.after_disk_freed",
+    kind: "paseo",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "The task is blocked on BuildBot3. I will retry after disk is freed.",
+    lastAgentFull: "The task is blocked on BuildBot3. I will retry after disk is freed."
+  };
+  assert.equal(diagnoseAgentBlocker(afterConditional, { now: clock })?.kind, "dependency-blocker", "after-prefixed future cleanup must not resolve blocker");
+  const afterCompleted = {
+    ...afterConditional,
+    key: "paseo:srv_1.after_cleanup_done",
+    lastAgentText: "The task was blocked on BuildBot3. After running cleanup, BuildBot3 is taking work again.",
+    lastAgentFull: "The task was blocked on BuildBot3. After running cleanup, BuildBot3 is taking work again."
+  };
+  assert.equal(diagnoseAgentBlocker(afterCompleted, { now: clock }), null, "past-tense cleanup completion after comma must still resolve blocker");
 
   // 4 & 5. Disk-full QA session waiting on an active BuildBot3 cleanup owner attaches a coordination
   //        watch (replacing the duplicate Disk full ask) AND auto-resumes when the sibling reports
@@ -2136,6 +2166,12 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
   await sup.tick({ reason: "test" });
   assert.equal(sup.blockerCoordinations.has(qaDiskFull.key), true, "disk-full session must attach coordination watch to active BuildBot3 sibling");
   assert.equal(sup.store.openQuestions().filter((q) => q.threadKey === qaDiskFull.key).length, 0, "duplicate disk-full ask should be suppressed while active sibling owns cleanup");
+
+  // Tick 1b (intermediate tick while cleanup is still running): watch stays active and duplicate Disk full ask stays suppressed!
+  clock += 5 * MIN;
+  await sup.tick({ reason: "test" });
+  assert.equal(sup.blockerCoordinations.has(qaDiskFull.key), true, "watch remains active during ongoing disk cleanup");
+  assert.equal(sup.store.openQuestions().filter((q) => q.threadKey === qaDiskFull.key).length, 0, "duplicate disk-full ask must stay suppressed across intermediate watch ticks");
 
   // Tick 2: cleanup owner finishes freeing BuildBot3 disk AND asks an unrelated follow-up question ("Should I tackle EKS hardening next?").
   //         QA session must resume immediately instead of being held behind the unrelated EKS question!
