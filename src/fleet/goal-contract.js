@@ -2491,6 +2491,37 @@ export function evaluateGoalCompletion(
       });
     }
 
+    // 2c-bis. Dual-environment staging -> production pipeline: once staging is
+    // deployed, complete staging QA BEFORE advancing to production deployment!
+    const stagingDeployedAwaitingQaBeforeProd = Boolean(
+      contract.requiresStagingDeploy
+      && contract.requiresProdDeploy
+      && effectiveDeployedEnvs.has("staging")
+      && !effectiveDeployedEnvs.has("prod")
+      && !effectiveQaEnvs.has("staging")
+      && !localOnlyScope
+    );
+    if (stagingDeployedAwaitingQaBeforeProd) {
+      if (reportOnlyScope) {
+        return {
+          verdict: "waiting",
+          scopeRestricted: true,
+          currentStage: "deploy",
+          openMilestones,
+          reason: "staging QA continuation held under owner's read-only / report-only scope"
+        };
+      }
+      return makeContinuationOrEscalate(contract, {
+        currentStage: "deploy",
+        nextStage: "qa",
+        openMilestones: permittedOpenMilestones,
+        maxContinuations,
+        localOnlyScope,
+        reportOnlyScope,
+        reason: "staging deployment is live; complete end-to-end staging QA first"
+      });
+    }
+
     // 2d. Merged PR (or explicitly authorized no-PR deployment goal, or dual store+shipping goal with no linked PR), not yet deployed -> drive deploy (if authorized) or ask owner at deploy gate!
     const deployPermittedForTarget = contract.requiresProdDeploy
       ? Boolean(contract.prodDeployAuthorized)

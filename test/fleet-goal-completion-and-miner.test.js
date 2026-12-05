@@ -5991,3 +5991,86 @@ test("PR #459 Round 68 regressions: narrowing a production goal to staging-only 
   assert.equal(cg2.prodDeployAuthorized, false);
   assert.equal(evaluateGoalCompletion(cg2, gateThreadDone, { pr: prMerged }).verdict, "verified_done");
 });
+
+test("PR #459 Round 69 regressions: ordered staging->prod pipeline completes staging QA before prod deploy, and contextual 'Yes, approved.' retains production target", (t) => {
+  const prMerged = { ref: "acme/app#690", state: "MERGED", headOid: "r69_sha_1", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+
+  // 1. P1: Ordered dual-env goal ("Deploy to staging and QA staging. Then deploy to production and QA production.") runs staging QA before prod deploy!
+  const ord1 = {
+    key: "paseo:srv_local.r69_ordered_staging_qa",
+    title: "Ordered deploy",
+    prRefs: ["acme/app#690"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy the backend to staging and QA staging. Then deploy the backend to production and QA production.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Deployed the backend to staging. QA has not started."
+  };
+  const co1 = deriveGoalContract(ord1, { pr: prMerged });
+  assert.deepEqual(co1.deployedEnvs, ["staging"]);
+  const vo1 = evaluateGoalCompletion(co1, ord1, { pr: prMerged });
+  assert.equal(vo1.verdict, "continue_goal");
+  assert.equal(vo1.nextStage, "qa", "staging deploy with unstarted QA must drive staging QA before production deploy");
+
+  // Once staging QA passes, advance to production deploy!
+  const ord2 = {
+    ...ord1,
+    lastAgentAt: "2026-12-05T10:10:00.000Z",
+    lastAgentFull: "QA passed cleanly on staging."
+  };
+  const co2 = deriveGoalContract(ord2, { pr: prMerged, existingContract: co1 });
+  assert.deepEqual(co2.qaVerifiedEnvs, ["staging"]);
+  const vo2 = evaluateGoalCompletion(co2, ord2, { pr: prMerged });
+  assert.equal(vo2.verdict, "continue_goal");
+  assert.equal(vo2.nextStage, "deploy", "after staging QA passes, advance to production deployment");
+
+  // Production deploy without prod QA drives prod QA, then prod QA completes!
+  const ord3 = {
+    ...ord1,
+    lastAgentAt: "2026-12-05T10:15:00.000Z",
+    lastAgentFull: "Deployed the backend to production."
+  };
+  const co3 = deriveGoalContract(ord3, { pr: prMerged, existingContract: co2 });
+  assert.deepEqual(co3.deployedEnvs, ["prod", "staging"]);
+  assert.equal(evaluateGoalCompletion(co3, ord3, { pr: prMerged }).nextStage, "qa");
+
+  const ord4 = {
+    ...ord1,
+    lastAgentAt: "2026-12-05T10:20:00.000Z",
+    lastAgentFull: "QA passed cleanly on production."
+  };
+  const co4 = deriveGoalContract(ord4, { pr: prMerged, existingContract: co3 });
+  assert.equal(evaluateGoalCompletion(co4, ord4, { pr: prMerged }).verdict, "verified_done");
+
+  // 2. P2: Answering a production deploy_approval question contextually ("Yes, approved.") persists prodDeployAuthorized=true!
+  const supDir = tmpDir("openagi-r69-contextual-prod-");
+  t.after(() => fs.rmSync(supDir, { recursive: true, force: true }));
+  const prodGateThread = {
+    key: "paseo:srv_local.r69_contextual_approve",
+    title: "Prod deploy",
+    prRefs: ["acme/app#690"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy the backend to production only after I approve, and QA.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "PR #690 merged into main."
+  };
+  const sup = makeSupervisor(t, supDir, { threads: [prodGateThread] });
+  const cg1 = sup.goalContracts.syncThread(prodGateThread, { pr: prMerged });
+  assert.equal(cg1.prodDeployAuthorized, false);
+  sup.applyOverride(
+    {
+      threadKey: prodGateThread.key,
+      dedupeKey: `goal-gate:${prodGateThread.key}:deploy_approval`,
+      meta: { goalContractId: cg1.id, ownerGate: "deploy_approval" },
+      body: "Ready to deploy to production and run QA?"
+    },
+    "Yes, approved."
+  );
+  const cg2 = sup.goalContracts.syncThread(prodGateThread, { pr: prMerged });
+  assert.equal(cg2.deployAuthorized, true);
+  assert.equal(cg2.prodDeployAuthorized, true, "'Yes, approved.' on a production deploy gate must persist prodDeployAuthorized");
+  const vg2 = evaluateGoalCompletion(cg2, prodGateThread, { pr: prMerged });
+  assert.equal(vg2.verdict, "continue_goal");
+  assert.equal(vg2.nextStage, "deploy");
+});

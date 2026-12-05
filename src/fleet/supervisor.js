@@ -7499,7 +7499,13 @@ export class FleetSupervisor {
         this.store.resetAttempts(key);
         this.store.resetContinuationBudgets(key);
         const authorizeDeploy = !deployDenied && (question.meta?.ownerGate === "deploy_approval" || deployAffirmative);
-        const authorizeProdDeploy = authorizeDeploy && !prodDeployDenied && /\bprod(?:uction)?\b/i.test(answerStr);
+        const questionTargetsProd = question.meta?.ownerGate === "deploy_approval"
+          && (Boolean(question.meta?.requiresProdDeploy) || /\bprod(?:uction)?\b/i.test(`${question.body ?? ""} ${question.headline ?? ""}`));
+        const answerRestrictsToStaging = /\bstaging\b/i.test(answerStr) && !/\bprod(?:uction)?\b/i.test(answerStr);
+        const authorizeProdDeploy = authorizeDeploy
+          && !prodDeployDenied
+          && !answerRestrictsToStaging
+          && (/\bprod(?:uction)?\b/i.test(answerStr) || (questionTargetsProd && nonDeployContinueAffirmative));
         this.goalContracts?.resetContinuations?.(key, {
           authorizeDeploy,
           authorizeProdDeploy,
