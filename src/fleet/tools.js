@@ -41,7 +41,7 @@ const TOOL_NAMES = [
   "fleet_workspaces", "fleet_read_chat", "fleet_repo_status", "fleet_start_session",
   "fleet_batch_cards", "fleet_hierarchy", "fleet_portfolio", "fleet_dispatch_goal", "fleet_sync_themes", "fleet_organize_project",
   "fleet_switch_provider", "fleet_precedents",
-  "fleet_cleanup_candidates", "fleet_request_closeout", "fleet_archive_session", "fleet_session_lifecycle", "fleet_deliver_secret",
+  "fleet_cleanup_candidates", "fleet_request_closeout", "fleet_archive_session", "fleet_session_lifecycle", "fleet_pr_audit", "fleet_deliver_secret",
   ...ACTIVE_WORK_TOOL_NAMES
 ];
 const APPS = { conductor: "Conductor", codex: "Codex" };
@@ -1014,8 +1014,11 @@ export function registerFleetTools(registry, supervisor) {
           action: { type: "string", enum: ["audit", "tag"], description: "'audit' (default) or 'tag' to set/clear a session's lifecycle tag." },
           status: { type: "string", enum: ["active", "needs_you", "ready_to_merge", "standing_project", "stalled_needs_nudge", "ready_to_archive", "archived"], description: "Filter audit rows to one lifecycle status." },
           host: { type: "string", maxLength: 80, description: "Optional Paseo host/serverId filter." },
+          repo: { type: "string", maxLength: 160, description: "Optional repo or workspace substring filter (e.g. 'buildbetter', 'openAGI')." },
+          query: { type: "string", maxLength: 200, description: "Optional keyword search across session title, repo, branch, PR ref, goal, and lifecycle reason." },
           includeArchived: { type: "boolean", description: "Include already-archived sessions in audit output (default false)." },
-          limit: { type: "integer", minimum: 1, maximum: 200, description: "Max session rows returned (default 40)." },
+          offset: { type: "integer", minimum: 0, description: "Pagination offset into matching sessions (default 0). Use `nextOffset` from the previous response to page through all sessions cleanly." },
+          limit: { type: "integer", minimum: 1, maximum: 200, description: "Max session rows returned per page (default 40, up to 200)." },
           key: { type: "string", maxLength: KEY_MAX, description: "Target session thread key (required for action='tag')." },
           tag: { type: "string", enum: ["standing_project", "finite", "clear"], description: "Lifecycle tag to apply when action='tag'." },
           note: { type: "string", maxLength: 200, description: "Optional note explaining why the session is a standing project." }
@@ -1039,10 +1042,53 @@ export function registerFleetTools(registry, supervisor) {
         return await supervisor.getSessionLifecycleAudit({
           status: args.status ?? null,
           host: args.host ?? null,
+          repo: args.repo ?? null,
+          query: args.query ?? null,
           includeArchived: args.includeArchived === true,
+          offset: Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0,
           limit: Number.isInteger(args.limit) ? args.limit : 40
         });
       }
+    });
+  }
+  if (typeof supervisor.auditOpenPrs === "function") {
+    registry.register({
+      name: "fleet_pr_audit",
+      source: SOURCE,
+      sideEffects: false,
+      untrustedOutput: true,
+      description:
+        "Audit ALL open GitHub PRs across the owner's repositories (paginated past GitHub's per-repo limits, cached for 5 minutes) and join every open PR against ALL discovered/indexed Paseo sessions (by exact PR ref, non-default head branch, Active Work link, or transcript mention). Classifies every open PR into one actionable bucket (`ready_to_merge`, `needs_agent_fix`, `orphaned_no_agent`, `close_candidate`, `waiting_ci`, `draft_wip`, `needs_review_or_decision`) with exact counts, per-repo breakdowns, agent coverage, and stable `offset`/`limit` pagination. Call this before `fleet_session_lifecycle` when auditing both PRs and sessions so older sessions with open PRs are automatically enriched.",
+      parameters: {
+        type: "object",
+        properties: {
+          scope: { type: "string", enum: ["mine", "repo", "org"], description: "'mine' (default: all open PRs authored by the authenticated GitHub user or in their personal repos), 'repo' (pass `repo`), or 'org' (pass `org`)." },
+          repo: { type: "string", maxLength: 160, description: "Optional exact 'owner/name' repository filter." },
+          org: { type: "string", maxLength: 80, description: "Optional GitHub organization login (when scope='org')." },
+          author: { type: "string", maxLength: 80, description: "Optional GitHub author login filter." },
+          status: { type: "string", enum: ["ready_to_merge", "needs_agent_fix", "orphaned_no_agent", "close_candidate", "waiting_ci", "draft_wip", "needs_review_or_decision"], description: "Filter PRs to one audit status bucket." },
+          onlyOrphaned: { type: "boolean", description: "Return only open PRs with no associated live coding session." },
+          hasAgent: { type: "boolean", description: "Filter by whether an open PR has an associated live session (true/false)." },
+          query: { type: "string", maxLength: 200, description: "Optional substring search across PR ref, title, branch, reason, and associated session titles." },
+          refresh: { type: "boolean", description: "Bypass the 5-minute PR audit cache and re-query GitHub live." },
+          offset: { type: "integer", minimum: 0, description: "Pagination offset into matching PRs (default 0). Use `nextOffset` to page cleanly without re-querying GitHub." },
+          limit: { type: "integer", minimum: 1, maximum: 200, description: "Max PR rows returned per page (default 50, up to 200)." }
+        },
+        additionalProperties: false
+      },
+      handler: async (args = {}) => supervisor.auditOpenPrs({
+        scope: args.scope ?? "mine",
+        repo: typeof args.repo === "string" && args.repo.trim() ? args.repo.trim() : null,
+        org: typeof args.org === "string" && args.org.trim() ? args.org.trim() : null,
+        author: typeof args.author === "string" && args.author.trim() ? args.author.trim() : null,
+        status: args.status ?? null,
+        onlyOrphaned: args.onlyOrphaned === true,
+        hasAgent: typeof args.hasAgent === "boolean" ? args.hasAgent : null,
+        query: typeof args.query === "string" && args.query.trim() ? args.query.trim() : null,
+        refresh: args.refresh === true,
+        offset: Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0,
+        limit: Number.isInteger(args.limit) ? args.limit : 50
+      })
     });
   }
   if (typeof supervisor.archiveSessions === "function") {

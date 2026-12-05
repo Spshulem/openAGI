@@ -1,0 +1,769 @@
+// Cross-repo Open-PR Audit & Session Association Engine for the Fleet Supervisor.
+//
+// Discovers ALL open GitHub PRs across the owner's scope (author/personal repos,
+// specific repo, or org) using paginated GraphQL under githubThrottle, joins every
+// PR against ALL discovered Paseo/indexed sessions (by exact PR ref, non-default
+// head branch + repo, Active Work link, or transcript PR mention), and classifies
+// every open PR into one mutually-exclusive actionable bucket so the Supervisor
+// agent can audit hundreds of PRs accurately in 1-2 tool calls without truncation.
+
+import { clampText, redactSecrets, runCommand } from "./contracts.js";
+import { githubThrottle, throttledGh } from "./github-throttle.js";
+
+export const PR_AUDIT_STATUSES = Object.freeze([
+  "ready_to_merge",
+  "needs_agent_fix",
+  "orphaned_no_agent",
+  "close_candidate",
+  "waiting_ci",
+  "draft_wip",
+  "needs_review_or_decision"
+]);
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const CACHE_TTL_MS = 5 * 60_000;
+const MAX_CACHE_ENTRIES = 8;
+const GH_TIMEOUT_MS = 25_000;
+const DEFAULT_STALE_DAYS = 30;
+const GENERIC_BRANCHES = new Set(["main", "master", "develop", "dev", "head", "staging", "stage", "prod", "production"]);
+const SAFE_REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
+const SAFE_SLUG_RE = /^[A-Za-z0-9_-]{1,80}$/;
+
+const OPEN_PRS_SEARCH_QUERY = `
+query($q: String!, $cursor: String) {
+  search(query: $q, type: ISSUE, first: 25, after: $cursor) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on PullRequest {
+        number
+        title
+        url
+        isDraft
+        createdAt
+        updatedAt
+        headRefName
+        baseRefName
+        mergeable
+        mergeStateStatus
+        reviewDecision
+        changedFiles
+        additions
+        deletions
+        author { login }
+        repository { nameWithOwner isArchived }
+        reviewThreads(first: 20) {
+          totalCount
+          nodes { isResolved }
+        }
+        commits(last: 1) {
+          nodes {
+            commit {
+              oid
+              committedDate
+              statusCheckRollup { state }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+`;
+
+function toMs(iso) {
+  const ms = Date.parse(String(iso ?? ""));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function normalizeTitleKey(title) {
+  return String(title ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function isSpecificBranch(branch) {
+  const clean = String(branch ?? "").trim();
+  if (!clean || clean.length < 2) return false;
+  return !GENERIC_BRANCHES.has(clean.toLowerCase());
+}
+
+/**
+ * Normalizes a raw GraphQL PullRequest node into a compact canonical audit record.
+ */
+export function normalizeAuditPrNode(node, { now = Date.now() } = {}) {
+  if (!node || typeof node !== "object") return null;
+  const repo = String(node.repository?.nameWithOwner ?? node.repo ?? "").trim();
+  const number = Number(node.number);
+  if (!repo || !Number.isInteger(number) || number <= 0) return null;
+  const ref = `${repo}#${number}`;
+  const commitNode = node.commits?.nodes?.[0]?.commit ?? null;
+  const ciStateRaw = commitNode?.statusCheckRollup?.state ?? node.ciState ?? null;
+  const ciState = ciStateRaw ? String(ciStateRaw).toUpperCase() : null;
+  const threadNodes = Array.isArray(node.reviewThreads?.nodes) ? node.reviewThreads.nodes : [];
+  const threadTotal = Number(node.reviewThreads?.totalCount ?? threadNodes.length) || 0;
+  const unresolvedKnown = Number.isInteger(node.unresolvedThreads)
+    ? node.unresolvedThreads
+    : threadNodes.filter((t) => t && t.isResolved === false).length;
+  const hasUninspectedThreads = threadTotal > threadNodes.length;
+  const updatedAt = node.updatedAt ?? null;
+  const createdAt = node.createdAt ?? null;
+  const updatedMs = toMs(updatedAt);
+  const createdMs = toMs(createdAt);
+  return {
+    ref,
+    repo,
+    number,
+    title: clampText(redactSecrets(String(node.title ?? "")), 160),
+    url: typeof node.url === "string" ? node.url : `https://github.com/${repo}/pull/${number}`,
+    author: node.author?.login ?? (typeof node.author === "string" ? node.author : null),
+    state: "OPEN",
+    isDraft: Boolean(node.isDraft),
+    headRef: node.headRefName ?? node.headRef ?? null,
+    baseRef: node.baseRefName ?? node.baseRef ?? null,
+    headOid: commitNode?.oid ?? node.headOid ?? null,
+    mergeable: node.mergeable ? String(node.mergeable).toUpperCase() : null,
+    mergeState: (node.mergeStateStatus ?? node.mergeState) ? String(node.mergeStateStatus ?? node.mergeState).toUpperCase() : null,
+    reviewDecision: node.reviewDecision ? String(node.reviewDecision).toUpperCase() : null,
+    ciState,
+    unresolvedThreads: unresolvedKnown,
+    hasUninspectedThreads,
+    changedFiles: Number.isInteger(node.changedFiles) ? node.changedFiles : null,
+    additions: Number.isInteger(node.additions) ? node.additions : null,
+    deletions: Number.isInteger(node.deletions) ? node.deletions : null,
+    repoArchived: Boolean(node.repository?.isArchived ?? node.repoArchived),
+    createdAt,
+    updatedAt,
+    ageDays: updatedMs !== null ? Math.round(((now - updatedMs) / DAY_MS) * 10) / 10 : null,
+    createdAgeDays: createdMs !== null ? Math.round(((now - createdMs) / DAY_MS) * 10) / 10 : null
+  };
+}
+
+/**
+ * Builds lookup maps over ALL known & indexed fleet sessions for fast PR-to-session joins.
+ */
+export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
+  const byKey = new Map();
+  const mergeThread = (key, data, { overwrite = true } = {}) => {
+    if (!key || !data) return;
+    const prev = byKey.get(key) ?? {};
+    const mergedPrRefs = [...new Set([
+      ...(Array.isArray(prev.prRefs) ? prev.prRefs : []),
+      ...(Array.isArray(data.prRefs) ? data.prRefs : []),
+      ...(data.pr?.ref ? [data.pr.ref] : [])
+    ].filter(Boolean))];
+    if (overwrite) {
+      byKey.set(key, { ...prev, ...data, key, prRefs: mergedPrRefs });
+    } else {
+      byKey.set(key, {
+        ...data,
+        ...prev,
+        key,
+        repo: prev.repo || data.repo || null,
+        branch: prev.branch || data.branch || null,
+        title: prev.title || data.title || key,
+        host: prev.host || data.host || null,
+        transcriptExcerpt: prev.transcriptExcerpt || data.transcriptExcerpt || "",
+        prRefs: mergedPrRefs
+      });
+    }
+  };
+
+  for (const [key, thread] of supervisor?.allDiscoveredThreads ?? []) {
+    mergeThread(key, {
+      title: thread?.title || thread?.workspace || key,
+      host: thread?.meta?.serverId ?? thread?.openChat?.serverId ?? null,
+      repo: thread?.repo ?? null,
+      branch: thread?.branch ?? null,
+      agentStatus: thread?.agentStatus ?? null,
+      archived: Boolean(thread?.archived || thread?.state === "archived"),
+      lastActivityAt: thread?.lastActivityAt ?? thread?.lastAgentAt ?? thread?.meta?.updatedAt ?? null,
+      prRefs: thread?.prRefs ?? [],
+      pr: thread?.pr ?? null
+    }, { overwrite: true });
+  }
+  const snapThreads = supervisor?.store?.state?.snapshot?.threads
+    ?? supervisor?.getState?.()?.snapshot?.threads
+    ?? [];
+  for (const row of Array.isArray(snapThreads) ? snapThreads : []) {
+    if (row?.key) {
+      mergeThread(row.key, {
+        title: row.title || row.workspace || row.key,
+        host: row.meta?.serverId ?? row.openChat?.serverId ?? null,
+        repo: row.repo ?? null,
+        branch: row.branch ?? null,
+        agentStatus: row.agentStatus ?? null,
+        archived: Boolean(row.archived || row.state === "archived"),
+        lastActivityAt: row.lastActivityAt ?? row.lastAgentAt ?? row.meta?.updatedAt ?? null,
+        prRefs: row.prRefs ?? [],
+        pr: row.pr ?? null
+      }, { overwrite: true });
+    }
+  }
+  for (const [key, thread] of supervisor?.knownThreads ?? []) {
+    mergeThread(key, {
+      title: thread?.title || thread?.workspace || key,
+      host: thread?.meta?.serverId ?? thread?.openChat?.serverId ?? null,
+      repo: thread?.repo ?? null,
+      branch: thread?.branch ?? null,
+      agentStatus: thread?.agentStatus ?? null,
+      archived: Boolean(thread?.archived || thread?.state === "archived"),
+      lastActivityAt: thread?.lastActivityAt ?? thread?.lastAgentAt ?? thread?.meta?.updatedAt ?? null,
+      prRefs: thread?.prRefs ?? [],
+      pr: thread?.pr ?? null
+    }, { overwrite: true });
+  }
+  for (const [key, thread] of supervisor?.lastThreads ?? []) {
+    mergeThread(key, {
+      title: thread?.title || thread?.workspace || key,
+      host: thread?.meta?.serverId ?? thread?.openChat?.serverId ?? null,
+      repo: thread?.repo ?? null,
+      branch: thread?.branch ?? null,
+      agentStatus: thread?.agentStatus ?? null,
+      archived: Boolean(thread?.archived || thread?.state === "archived"),
+      lastActivityAt: thread?.lastActivityAt ?? thread?.lastAgentAt ?? thread?.meta?.updatedAt ?? null,
+      prRefs: thread?.prRefs ?? [],
+      pr: thread?.pr ?? null
+    }, { overwrite: true });
+  }
+
+  // Enrich from persistent SQLite session index so sessions beyond maxThreads (150)
+  // retain their repo, branch, prRefs, and transcript PR mentions.
+  const indexedRows = typeof supervisor?.sessionIndex?.listSessionsSync === "function"
+    ? supervisor.sessionIndex.listSessionsSync({ includeArchived: false })
+    : [];
+  for (const row of indexedRows) {
+    if (!row?.key || row.archived) continue;
+    mergeThread(row.key, {
+      title: row.title || row.workspace || row.key,
+      host: row.meta?.serverId ?? row.openChat?.serverId ?? null,
+      repo: row.repo ?? null,
+      branch: row.branch ?? null,
+      agentStatus: row.status ?? null,
+      archived: Boolean(row.archived),
+      lastActivityAt: row.lastActivityAt ?? null,
+      transcriptExcerpt: `${row.title ?? ""} ${row.goal ?? ""} ${row.transcriptExcerpt ?? ""}`.slice(0, 1200),
+      prRefs: Array.isArray(row.prRefs) ? row.prRefs : []
+    }, { overwrite: false });
+  }
+
+  const byPrRef = new Map();
+  const byRepoBranch = new Map();
+  const byRepoPrNum = new Map();
+  const activeWorkByPr = new Map();
+
+  const pushMap = (map, key, value) => {
+    if (!key) return;
+    let list = map.get(key);
+    if (!list) { list = []; map.set(key, list); }
+    list.push(value);
+  };
+
+  const activeWorkItems = Array.isArray(supervisor?.activeWork?.state?.items)
+    ? supervisor.activeWork.state.items
+    : [];
+  for (const item of activeWorkItems) {
+    if (!item || item.archivedAt) continue;
+    const prKey = String(item.prRef ?? "").trim().toLowerCase();
+    if (!prKey) continue;
+    if (!activeWorkByPr.has(prKey)) activeWorkByPr.set(prKey, item);
+    const tk = item.owner?.threadKey ?? item.threadKey ?? null;
+    if (tk && byKey.has(tk)) {
+      pushMap(byPrRef, prKey, { session: byKey.get(tk), matchBy: "active_work" });
+    }
+  }
+
+  for (const session of byKey.values()) {
+    if (session.archived) continue;
+    const lastMs = toMs(session.lastActivityAt);
+    session.ageDays = lastMs !== null ? Math.round(((now - lastMs) / DAY_MS) * 10) / 10 : null;
+    for (const ref of session.prRefs ?? []) {
+      pushMap(byPrRef, String(ref).trim().toLowerCase(), { session, matchBy: "pr_ref" });
+    }
+    const repoLow = String(session.repo ?? "").trim().toLowerCase();
+    if (repoLow && isSpecificBranch(session.branch)) {
+      pushMap(byRepoBranch, `${repoLow}|${String(session.branch).trim()}`, { session, matchBy: "branch" });
+    }
+    if (repoLow && session.transcriptExcerpt) {
+      const seenNums = new Set();
+      const re = /\b(?:pr\s*#?|#)(\d{2,6})\b/gi;
+      let m;
+      while ((m = re.exec(session.transcriptExcerpt)) !== null) {
+        if (seenNums.has(m[1])) continue;
+        seenNums.add(m[1]);
+        pushMap(byRepoPrNum, `${repoLow}|${m[1]}`, { session, matchBy: "pr_mention" });
+      }
+    }
+  }
+
+  return { byKey, byPrRef, byRepoBranch, byRepoPrNum, activeWorkByPr };
+}
+
+/**
+ * Matches an open PR to its associated unarchived fleet sessions.
+ */
+export function matchSessionsForPr(pr, maps) {
+  const refLow = String(pr?.ref ?? "").toLowerCase();
+  const repoLow = String(pr?.repo ?? "").toLowerCase();
+  const branch = String(pr?.headRef ?? "").trim();
+  const candidates = [
+    ...(maps.byPrRef.get(refLow) ?? []),
+    ...(repoLow && isSpecificBranch(branch) ? (maps.byRepoBranch.get(`${repoLow}|${branch}`) ?? []) : []),
+    ...(repoLow && pr?.number >= 10 ? (maps.byRepoPrNum.get(`${repoLow}|${pr.number}`) ?? []) : [])
+  ];
+  const rank = { pr_ref: 0, active_work: 0, branch: 1, pr_mention: 2 };
+  const dedup = new Map();
+  for (const { session, matchBy } of candidates) {
+    if (!session || session.archived) continue;
+    const prev = dedup.get(session.key);
+    if (!prev || (rank[matchBy] ?? 9) < (rank[prev.matchBy] ?? 9)) {
+      dedup.set(session.key, {
+        key: session.key,
+        title: clampText(redactSecrets(session.title || session.key), 90),
+        host: session.host ?? null,
+        agentStatus: session.agentStatus ?? null,
+        ageDays: session.ageDays ?? null,
+        lastActivityAt: session.lastActivityAt ?? null,
+        matchBy
+      });
+    }
+  }
+  return [...dedup.values()].sort((a, b) =>
+    ((rank[a.matchBy] ?? 9) - (rank[b.matchBy] ?? 9))
+    || ((a.ageDays ?? 9999) - (b.ageDays ?? 9999))
+    || String(a.key).localeCompare(String(b.key))
+  );
+}
+
+/**
+ * Deterministically classifies an open PR into one mutually-exclusive audit status.
+ */
+export function classifyOpenPr(
+  pr,
+  { associatedSessions = [], duplicateOf = null, staleDays = DEFAULT_STALE_DAYS } = {}
+) {
+  const hasLiveAgent = associatedSessions.length > 0;
+  const age = pr.ageDays;
+  const isStale = age !== null && age >= staleDays;
+  const hasConflict = pr.mergeable === "CONFLICTING" || pr.mergeState === "DIRTY";
+  const ciFail = pr.ciState === "FAILURE" || pr.ciState === "ERROR";
+  const ciPending = pr.ciState === "PENDING" || pr.ciState === "EXPECTED";
+  const ciSuccess = pr.ciState === "SUCCESS";
+  const changesRequested = pr.reviewDecision === "CHANGES_REQUESTED";
+  const hasUnresolved = (pr.unresolvedThreads ?? 0) > 0 || pr.hasUninspectedThreads === true;
+
+  if (pr.repoArchived) {
+    return { status: "close_candidate", recommendedAction: "close_pr", reason: "repository is archived" };
+  }
+  if (pr.changedFiles === 0) {
+    return { status: "close_candidate", recommendedAction: "close_pr", reason: "0 changed files (already merged or empty diff)" };
+  }
+  if (duplicateOf) {
+    return { status: "close_candidate", recommendedAction: "close_pr", reason: `duplicate of newer open PR #${duplicateOf}` };
+  }
+  if (hasConflict && isStale) {
+    return { status: "close_candidate", recommendedAction: "close_pr", reason: `stale (${age}d) with merge conflicts` };
+  }
+  if (pr.isDraft && isStale) {
+    return { status: "close_candidate", recommendedAction: "close_pr", reason: `stale draft (${age}d inactive)` };
+  }
+
+  if (
+    !pr.isDraft
+    && !hasConflict
+    && pr.mergeState !== "BEHIND"
+    && pr.mergeState !== "UNSTABLE"
+    && !changesRequested
+    && !hasUnresolved
+    && (ciSuccess || (pr.mergeState === "CLEAN" && !ciFail && !ciPending))
+  ) {
+    return {
+      status: "ready_to_merge",
+      recommendedAction: "merge",
+      reason: ciSuccess
+        ? `CI green, ${pr.mergeState ?? "CLEAN"}, 0 unresolved threads`
+        : `CLEAN merge state (ci=${pr.ciState ?? "none"})`
+    };
+  }
+
+  if (!pr.isDraft && ciPending && !hasConflict && !changesRequested) {
+    return { status: "waiting_ci", recommendedAction: "wait_ci", reason: "CI checks in progress" };
+  }
+
+  if (pr.isDraft) {
+    return {
+      status: "draft_wip",
+      recommendedAction: hasLiveAgent ? "nudge_agent" : "review_draft",
+      reason: `draft PR (${age ?? "?"}d old, ci=${pr.ciState ?? "none"})`
+    };
+  }
+
+  const blockers = [];
+  if (ciFail) blockers.push(`CI ${String(pr.ciState).toLowerCase()}`);
+  if (pr.mergeState === "UNSTABLE" && !ciFail) blockers.push("unstable checks");
+  if (hasConflict) blockers.push("merge conflicts");
+  if (pr.mergeState === "BEHIND") blockers.push("behind base branch");
+  if (changesRequested) blockers.push("changes requested");
+  if ((pr.unresolvedThreads ?? 0) > 0) blockers.push(`${pr.unresolvedThreads} unresolved review thread${pr.unresolvedThreads === 1 ? "" : "s"}`);
+  else if (pr.hasUninspectedThreads) blockers.push("20+ review threads need check");
+
+  if (hasLiveAgent && blockers.length > 0) {
+    return {
+      status: "needs_agent_fix",
+      recommendedAction: "nudge_agent",
+      reason: blockers.join(", ")
+    };
+  }
+
+  if (!hasLiveAgent) {
+    const bits = ["no associated live session", ...blockers];
+    if (isStale) bits.push(`stale ${age}d`);
+    return {
+      status: "orphaned_no_agent",
+      recommendedAction: isStale ? "close_pr" : "spawn_or_attach_agent",
+      reason: bits.join("; ")
+    };
+  }
+
+  return {
+    status: "needs_review_or_decision",
+    recommendedAction: "decide",
+    reason: `mergeState=${pr.mergeState ?? "UNKNOWN"}, ci=${pr.ciState ?? "none"}, review=${pr.reviewDecision ?? "none"}`
+  };
+}
+
+async function resolveViewerLogin(supervisor, runImpl, ghBin) {
+  if (typeof supervisor?._ghViewerLogin === "string" && supervisor._ghViewerLogin) {
+    return supervisor._ghViewerLogin;
+  }
+  const res = await runImpl(ghBin, ["api", "user", "--jq", ".login"], { timeoutMs: 12_000 });
+  if (res.throttled) {
+    throw new Error(`GitHub not queried: ${res.cooldown?.message ?? "GitHub rate limit"}.`);
+  }
+  if (res.code !== 0) {
+    throw new Error(`Could not resolve authenticated GitHub user: ${clampText(redactSecrets(res.stderr || res.stdout || "gh error"), 180)}`);
+  }
+  const login = String(res.stdout ?? "").trim().replace(/[^A-Za-z0-9_-]/g, "");
+  if (!login) throw new Error("GitHub user login was empty.");
+  if (supervisor && typeof supervisor === "object") supervisor._ghViewerLogin = login;
+  return login;
+}
+
+async function fetchPaginatedPrSearch(queryStr, { runImpl, ghBin, maxPages = 20, now = Date.now() }) {
+  const prs = [];
+  let cursor = null;
+  let totalReported = null;
+  let incomplete = false;
+  const seenCursors = new Set();
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const args = ["api", "graphql", "-f", `query=${OPEN_PRS_SEARCH_QUERY}`, "-f", `q=${queryStr}`];
+    if (cursor) args.push("-f", `cursor=${cursor}`);
+    const res = await runImpl(ghBin, args, { timeoutMs: GH_TIMEOUT_MS });
+    if (res.throttled) {
+      if (prs.length === 0) {
+        throw new Error(`GitHub not queried: ${res.cooldown?.message ?? "GitHub rate limit"}.`);
+      }
+      incomplete = true;
+      break;
+    }
+    if (res.code !== 0) {
+      if (prs.length === 0) {
+        throw new Error(`GitHub PR audit query failed: ${clampText(redactSecrets(res.stderr || res.stdout || "gh error"), 200)}`);
+      }
+      incomplete = true;
+      break;
+    }
+    let parsed;
+    try { parsed = JSON.parse(res.stdout || "{}"); } catch {
+      incomplete = true;
+      break;
+    }
+    const search = parsed?.data?.search;
+    if (!search) {
+      incomplete = true;
+      break;
+    }
+    if (totalReported === null && Number.isInteger(search.issueCount)) {
+      totalReported = search.issueCount;
+    }
+    for (const node of Array.isArray(search.nodes) ? search.nodes : []) {
+      const normalized = normalizeAuditPrNode(node, { now });
+      if (normalized) prs.push(normalized);
+    }
+    if (!search.pageInfo?.hasNextPage) break;
+    const nextCursor = search.pageInfo?.endCursor ?? null;
+    if (!nextCursor || seenCursors.has(nextCursor) || page === maxPages - 1) {
+      incomplete = true;
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+
+  return { prs, totalReported, incomplete };
+}
+
+/**
+ * Full cross-repo Open-PR Audit with session association, duplicate/stale detection,
+ * 5-minute TTL cache, and stable offset/limit pagination.
+ */
+export async function auditOpenPrs(
+  supervisor,
+  {
+    scope = "mine",
+    repo = null,
+    org = null,
+    author = null,
+    status = null,
+    onlyOrphaned = false,
+    hasAgent = null,
+    query = null,
+    refresh = false,
+    offset = 0,
+    limit = 50,
+    maxPages = 20,
+    staleDays = DEFAULT_STALE_DAYS,
+    run = null,
+    now = typeof supervisor?.now === "function" ? supervisor.now() : Date.now()
+  } = {}
+) {
+  const cleanScope = ["mine", "repo", "org"].includes(String(scope ?? "mine").trim().toLowerCase())
+    ? String(scope ?? "mine").trim().toLowerCase()
+    : "mine";
+  const cleanRepo = typeof repo === "string" && repo.trim() ? repo.trim() : null;
+  const cleanOrg = typeof org === "string" && org.trim() ? org.trim() : null;
+  const cleanAuthor = typeof author === "string" && author.trim() ? author.trim() : null;
+
+  if (cleanRepo && !SAFE_REPO_RE.test(cleanRepo)) {
+    throw new Error("Pass repo as 'owner/name'.");
+  }
+  if (cleanOrg && !SAFE_SLUG_RE.test(cleanOrg)) {
+    throw new Error("Pass a valid GitHub organization login.");
+  }
+  if (cleanAuthor && !SAFE_SLUG_RE.test(cleanAuthor)) {
+    throw new Error("Pass a valid GitHub author login.");
+  }
+
+  const effectiveScope = cleanRepo ? "repo" : (cleanOrg ? "org" : cleanScope);
+  const cacheKey = JSON.stringify({ scope: effectiveScope, repo: cleanRepo?.toLowerCase() ?? null, org: cleanOrg?.toLowerCase() ?? null, author: cleanAuthor?.toLowerCase() ?? null });
+
+  const rawRun = run ?? supervisor?.deps?.run ?? runCommand;
+  const throttle = supervisor?.githubThrottle ?? githubThrottle;
+  const ghBin = supervisor?.config?.bins?.gh ?? "gh";
+  const runImpl = (bin, args, options) => throttledGh(rawRun, bin, args, options, { throttle, background: false, caller: "pr-audit" });
+
+  let cacheMap = supervisor?._prAuditCache;
+  if (!(cacheMap instanceof Map)) {
+    cacheMap = new Map();
+    if (supervisor && typeof supervisor === "object") supervisor._prAuditCache = cacheMap;
+  }
+
+  let cachedEntry = !refresh ? cacheMap.get(cacheKey) : null;
+  let fromCache = Boolean(cachedEntry && (now - cachedEntry.fetchedAt) <= CACHE_TTL_MS);
+
+  if (!fromCache) {
+    const held = throttle.blocking({ background: false });
+    if (held) {
+      if (cachedEntry) {
+        fromCache = true;
+      } else {
+        throw new Error(`GitHub not queried: ${held.message} This is GitHub's limit, not the fleet computer being offline.`);
+      }
+    }
+  }
+
+  if (!fromCache) {
+    const queries = [];
+    if (effectiveScope === "repo" && cleanRepo) {
+      queries.push(`is:pr is:open repo:${cleanRepo}${cleanAuthor ? ` author:${cleanAuthor}` : ""}`);
+    } else if (effectiveScope === "org" && cleanOrg) {
+      queries.push(`is:pr is:open org:${cleanOrg}${cleanAuthor ? ` author:${cleanAuthor}` : ""}`);
+    } else {
+      const login = cleanAuthor || await resolveViewerLogin(supervisor, runImpl, ghBin);
+      queries.push(`is:pr is:open author:${login}`);
+      if (!cleanAuthor) queries.push(`is:pr is:open user:${login}`);
+    }
+
+    const byRef = new Map();
+    let incomplete = false;
+    for (const q of queries) {
+      const res = await fetchPaginatedPrSearch(q, { runImpl, ghBin, maxPages, now });
+      if (res.incomplete) incomplete = true;
+      for (const pr of res.prs) {
+        byRef.set(pr.ref.toLowerCase(), pr);
+      }
+    }
+
+    const rawPrs = [...byRef.values()];
+    cachedEntry = { fetchedAt: now, prs: rawPrs, incomplete };
+    cacheMap.set(cacheKey, cachedEntry);
+    while (cacheMap.size > MAX_CACHE_ENTRIES) {
+      const oldestKey = cacheMap.keys().next().value;
+      cacheMap.delete(oldestKey);
+    }
+
+    // Feed live cross-repo open PR truth back into supervisor so session-lifecycle
+    // never misclassifies an older session that still owns an OPEN PR as ready_to_archive.
+    // On a complete sweep, prune previously audited entries in the same scope so closed
+    // or merged PRs never linger as OPEN.
+    if (supervisor && typeof supervisor === "object") {
+      if (!(supervisor.lastPrAuditByRef instanceof Map)) supervisor.lastPrAuditByRef = new Map();
+      if (!incomplete && !cleanAuthor) {
+        for (const [existingKey, existingPr] of supervisor.lastPrAuditByRef.entries()) {
+          const sameScope = (effectiveScope === "mine" && existingPr?._auditScope === "mine")
+            || (effectiveScope === "repo" && cleanRepo && String(existingPr?.repo ?? "").toLowerCase() === cleanRepo.toLowerCase())
+            || (effectiveScope === "org" && cleanOrg && String(existingPr?.repo ?? "").toLowerCase().startsWith(`${cleanOrg.toLowerCase()}/`));
+          if (sameScope) supervisor.lastPrAuditByRef.delete(existingKey);
+        }
+      }
+      for (const pr of rawPrs) {
+        supervisor.lastPrAuditByRef.set(pr.ref.toLowerCase(), {
+          ...pr,
+          _fromPrAudit: true,
+          _auditScope: effectiveScope,
+          fetchedAt: now
+        });
+      }
+    }
+  }
+
+  const rawPrs = cachedEntry.prs;
+  const sessionMaps = buildSessionJoinMaps(supervisor, { now });
+
+  // Detect duplicate open PR titles within the same repository.
+  const maxNumByRepoTitle = new Map();
+  for (const pr of rawPrs) {
+    const normTitle = normalizeTitleKey(pr.title);
+    if (normTitle.length < 12) continue;
+    const key = `${pr.repo.toLowerCase()}|${normTitle}`;
+    const prev = maxNumByRepoTitle.get(key) ?? 0;
+    if (pr.number > prev) maxNumByRepoTitle.set(key, pr.number);
+  }
+
+  const counts = Object.fromEntries(PR_AUDIT_STATUSES.map((s) => [s, 0]));
+  const countsByRepoMap = new Map();
+  let withLiveAgentCount = 0;
+  let orphanedCount = 0;
+  const enriched = [];
+
+  for (const pr of rawPrs) {
+    const assoc = matchSessionsForPr(pr, sessionMaps);
+    const hasLiveAgent = assoc.length > 0;
+    if (hasLiveAgent) withLiveAgentCount += 1;
+    else orphanedCount += 1;
+
+    const normTitle = normalizeTitleKey(pr.title);
+    const newestSameTitle = normTitle.length >= 12 ? maxNumByRepoTitle.get(`${pr.repo.toLowerCase()}|${normTitle}`) : null;
+    const duplicateOf = newestSameTitle && pr.number < newestSameTitle ? newestSameTitle : null;
+
+    const classification = classifyOpenPr(pr, {
+      associatedSessions: assoc,
+      duplicateOf,
+      staleDays
+    });
+    counts[classification.status] = (counts[classification.status] || 0) + 1;
+
+    let repoEntry = countsByRepoMap.get(pr.repo);
+    if (!repoEntry) {
+      repoEntry = { repo: pr.repo, total: 0, withLiveAgent: 0, orphaned: 0, ready_to_merge: 0, needs_agent_fix: 0, orphaned_no_agent: 0, close_candidate: 0, draft_wip: 0, waiting_ci: 0, needs_review_or_decision: 0 };
+      countsByRepoMap.set(pr.repo, repoEntry);
+    }
+    repoEntry.total += 1;
+    if (hasLiveAgent) repoEntry.withLiveAgent += 1;
+    else repoEntry.orphaned += 1;
+    repoEntry[classification.status] = (repoEntry[classification.status] || 0) + 1;
+
+    const activeWorkItem = sessionMaps.activeWorkByPr.get(pr.ref.toLowerCase()) ?? null;
+
+    enriched.push({
+      ref: pr.ref,
+      repo: pr.repo,
+      number: pr.number,
+      title: pr.title,
+      url: pr.url,
+      author: pr.author,
+      isDraft: pr.isDraft,
+      headRef: pr.headRef,
+      mergeable: pr.mergeable,
+      mergeState: pr.mergeState,
+      reviewDecision: pr.reviewDecision,
+      ciState: pr.ciState,
+      unresolvedThreads: pr.unresolvedThreads,
+      changedFiles: pr.changedFiles,
+      updatedAt: pr.updatedAt,
+      ageDays: pr.ageDays,
+      hasLiveAgent,
+      associatedSessions: assoc.slice(0, 3),
+      activeWorkId: activeWorkItem?.id ?? null,
+      auditStatus: classification.status,
+      recommendedAction: classification.recommendedAction,
+      reason: classification.reason
+    });
+  }
+
+  const statusFilter = typeof status === "string" && PR_AUDIT_STATUSES.includes(status.trim())
+    ? status.trim()
+    : null;
+  const repoNeedle = cleanRepo ? cleanRepo.toLowerCase() : null;
+  const queryNeedle = typeof query === "string" && query.trim() ? query.trim().toLowerCase() : null;
+
+  const filtered = enriched.filter((row) => {
+    if (statusFilter && row.auditStatus !== statusFilter) return false;
+    if (repoNeedle && row.repo.toLowerCase() !== repoNeedle) return false;
+    if (onlyOrphaned === true && row.hasLiveAgent) return false;
+    if (hasAgent === true && !row.hasLiveAgent) return false;
+    if (hasAgent === false && row.hasLiveAgent) return false;
+    if (queryNeedle) {
+      const hay = `${row.ref} ${row.title} ${row.headRef ?? ""} ${row.reason} ${row.author ?? ""} ${row.associatedSessions.map((s) => `${s.key} ${s.title}`).join(" ")}`.toLowerCase();
+      if (!hay.includes(queryNeedle)) return false;
+    }
+    return true;
+  });
+
+  const priorityOrder = new Map(PR_AUDIT_STATUSES.map((s, idx) => [s, idx]));
+  filtered.sort((a, b) => {
+    const pDiff = (priorityOrder.get(a.auditStatus) ?? 9) - (priorityOrder.get(b.auditStatus) ?? 9);
+    if (pDiff !== 0) return pDiff;
+    if (a.auditStatus === "close_candidate") {
+      return ((b.ageDays ?? -1) - (a.ageDays ?? -1)) || String(a.ref).localeCompare(String(b.ref));
+    }
+    return String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")) || String(a.ref).localeCompare(String(b.ref));
+  });
+
+  const safeOffset = Math.max(0, Number.isInteger(offset) ? offset : (Number.isFinite(Number(offset)) ? Math.floor(Number(offset)) : 0));
+  const safeLimit = Math.max(1, Math.min(200, Number.isInteger(limit) ? limit : (Number.isFinite(Number(limit)) ? Math.floor(Number(limit)) : 50)));
+  const pageRows = filtered.slice(safeOffset, safeOffset + safeLimit);
+  const hasMore = safeOffset + pageRows.length < filtered.length;
+  const countsByRepo = [...countsByRepoMap.values()]
+    .sort((a, b) => (b.total - a.total) || a.repo.localeCompare(b.repo))
+    .slice(0, 30);
+
+  return {
+    at: new Date(cachedEntry.fetchedAt).toISOString(),
+    cached: fromCache,
+    incomplete: Boolean(cachedEntry.incomplete),
+    scope: effectiveScope,
+    filter: {
+      repo: cleanRepo,
+      org: cleanOrg,
+      author: cleanAuthor,
+      status: statusFilter,
+      onlyOrphaned: onlyOrphaned === true,
+      hasAgent: typeof hasAgent === "boolean" ? hasAgent : null,
+      query: queryNeedle
+    },
+    total: rawPrs.length,
+    totalMatching: filtered.length,
+    offset: safeOffset,
+    limit: safeLimit,
+    hasMore,
+    nextOffset: hasMore ? safeOffset + pageRows.length : null,
+    counts,
+    agentCoverage: {
+      withLiveAgent: withLiveAgentCount,
+      orphaned: orphanedCount,
+      total: rawPrs.length
+    },
+    countsByRepo,
+    prs: pageRows
+  };
+}

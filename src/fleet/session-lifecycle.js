@@ -32,6 +32,7 @@ export const SESSION_OWNER_TAGS = Object.freeze(["standing_project", "finite"]);
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DORMANT_ARCHIVE_MS = 7 * DAY_MS;
 const MERGED_IDLE_ARCHIVE_MS = 24 * 60 * 60 * 1000;
+const GENERIC_BRANCHES = new Set(["main", "master", "develop", "dev", "head", "staging", "stage", "prod", "production"]);
 
 function toMs(iso) {
   const ms = Date.parse(String(iso ?? ""));
@@ -290,7 +291,10 @@ export function buildSessionLifecycleAudit(
   {
     status = null,
     host = null,
+    repo = null,
+    query = null,
     includeArchived = false,
+    offset = 0,
     limit = 60,
     now = typeof supervisor?.now === "function" ? supervisor.now() : Date.now()
   } = {}
@@ -312,6 +316,29 @@ export function buildSessionLifecycleAudit(
   }
   for (const [key, thread] of supervisor?.lastThreads ?? []) {
     if (key && thread) byKey.set(key, { ...(byKey.get(key) ?? {}), ...thread });
+  }
+
+  // Enrich discovered threads (especially sessions beyond maxThreads=150) with
+  // persisted SQLite session-index metadata (repo, branch, prRefs, goal) without
+  // overwriting fresher live fields.
+  const indexedRows = typeof supervisor?.sessionIndex?.listSessionsSync === "function"
+    ? supervisor.sessionIndex.listSessionsSync({ includeArchived })
+    : [];
+  for (const idx of indexedRows) {
+    if (!idx?.key || !byKey.has(idx.key)) continue;
+    const existing = byKey.get(idx.key);
+    const mergedRefs = [...new Set([
+      ...(Array.isArray(existing.prRefs) ? existing.prRefs : []),
+      ...(Array.isArray(idx.prRefs) ? idx.prRefs : [])
+    ].filter(Boolean))];
+    byKey.set(idx.key, {
+      ...existing,
+      repo: existing.repo || idx.repo || null,
+      branch: existing.branch || idx.branch || null,
+      workspace: existing.workspace || idx.workspace || null,
+      goal: existing.goal || idx.goal || null,
+      prRefs: mergedRefs
+    });
   }
 
   const openQuestions = supervisor?.store?.openQuestions?.() ?? [];
@@ -344,11 +371,24 @@ export function buildSessionLifecycleAudit(
     }
   }
   const prsByRef = new Map();
+  const openPrsByRepoBranch = new Map();
   for (const [ref, pr] of Object.entries(supervisor?.store?.state?.terminalPrs ?? {})) {
     if (ref && pr && typeof pr === "object") prsByRef.set(String(ref).toLowerCase(), { ref, ...pr, _persistedPartial: true });
   }
   for (const [ref, pr] of Object.entries(supervisor?.store?.state?.lastPrReads ?? {})) {
     if (ref && pr && typeof pr === "object") prsByRef.set(String(ref).toLowerCase(), { ref, ...pr, _persistedPartial: true });
+  }
+  for (const [ref, pr] of supervisor?.lastPrAuditByRef ?? []) {
+    if (!ref || !pr) continue;
+    const lowRef = String(ref).toLowerCase();
+    prsByRef.set(lowRef, { ...pr, _persistedPartial: true });
+    const repoLow = String(pr.repo ?? "").trim().toLowerCase();
+    const headRef = String(pr.headRef ?? "").trim();
+    if (String(pr.state ?? "").toUpperCase() === "OPEN" && repoLow && headRef && !GENERIC_BRANCHES.has(headRef.toLowerCase())) {
+      const rbKey = `${repoLow}|${headRef}`;
+      if (!openPrsByRepoBranch.has(rbKey)) openPrsByRepoBranch.set(rbKey, []);
+      openPrsByRepoBranch.get(rbKey).push({ ...pr, _persistedPartial: true });
+    }
   }
   for (const [ref, pr] of supervisor?.lastPrReads ?? []) {
     if (ref && pr) prsByRef.set(String(ref).toLowerCase(), pr);
@@ -359,8 +399,13 @@ export function buildSessionLifecycleAudit(
   }
 
   const counts = Object.fromEntries(SESSION_LIFECYCLE_STATUSES.map((s) => [s, 0]));
+  const countsByHostMap = new Map();
+  const countsByRepoMap = new Map();
+  const countsByReasonMap = new Map();
   const rows = [];
   const hostNeedle = typeof host === "string" && host.trim() ? host.trim().toLowerCase() : null;
+  const repoNeedle = typeof repo === "string" && repo.trim() ? repo.trim().toLowerCase() : null;
+  const queryNeedle = typeof query === "string" && query.trim() ? query.trim().toLowerCase() : null;
   const statusFilter = typeof status === "string" && SESSION_LIFECYCLE_STATUSES.includes(status.trim())
     ? status.trim()
     : null;
@@ -371,6 +416,12 @@ export function buildSessionLifecycleAudit(
     if (hostNeedle && !String(serverId ?? "").toLowerCase().includes(hostNeedle) && !key.toLowerCase().includes(hostNeedle)) {
       continue;
     }
+    const threadRepo = typeof thread?.repo === "string" && thread.repo.trim() ? thread.repo.trim() : null;
+    const threadBranch = typeof thread?.branch === "string" && thread.branch.trim() ? thread.branch.trim() : null;
+    if (repoNeedle) {
+      const hayRepo = `${threadRepo ?? ""} ${thread?.workspace ?? ""}`.toLowerCase();
+      if (!hayRepo.includes(repoNeedle)) continue;
+    }
     const allRefs = [...new Set([thread?.pr?.ref, ...(Array.isArray(thread?.prRefs) ? thread.prRefs : [])].filter(Boolean))];
     const resolvedPrs = allRefs.map((ref) => {
       const found = prsByRef.get(String(ref).toLowerCase()) ?? (thread?.pr?.ref === ref ? thread.pr : null);
@@ -379,6 +430,13 @@ export function buildSessionLifecycleAudit(
     const keyPr = prsByRef.get(key) ?? null;
     if (keyPr && !resolvedPrs.some((p) => p.ref && keyPr.ref && p.ref.toLowerCase() === keyPr.ref.toLowerCase())) {
       resolvedPrs.push(keyPr);
+    }
+    if (threadRepo && threadBranch && !GENERIC_BRANCHES.has(threadBranch.toLowerCase())) {
+      for (const auditPr of openPrsByRepoBranch.get(`${threadRepo.toLowerCase()}|${threadBranch}`) ?? []) {
+        if (auditPr?.ref && !resolvedPrs.some((p) => p.ref && p.ref.toLowerCase() === auditPr.ref.toLowerCase())) {
+          resolvedPrs.push(auditPr);
+        }
+      }
     }
     const primaryPr = resolvedPrs.find((p) => String(p.state ?? "").toUpperCase() === "OPEN")
       ?? resolvedPrs.find((p) => !p.state || String(p.state).toUpperCase() === "UNKNOWN")
@@ -414,14 +472,44 @@ export function buildSessionLifecycleAudit(
     if (classification.status === "archived" && !includeArchived) continue;
     counts[classification.status] = (counts[classification.status] || 0) + 1;
 
+    const hostKey = serverId || "unknown";
+    let hostCounts = countsByHostMap.get(hostKey);
+    if (!hostCounts) {
+      hostCounts = { host: hostKey, total: 0 };
+      countsByHostMap.set(hostKey, hostCounts);
+    }
+    hostCounts.total += 1;
+    hostCounts[classification.status] = (hostCounts[classification.status] || 0) + 1;
+
+    const repoKey = (threadRepo || "unmapped").toLowerCase();
+    let repoCounts = countsByRepoMap.get(repoKey);
+    if (!repoCounts) {
+      repoCounts = { repo: threadRepo || "unmapped", total: 0 };
+      countsByRepoMap.set(repoKey, repoCounts);
+    }
+    repoCounts.total += 1;
+    repoCounts[classification.status] = (repoCounts[classification.status] || 0) + 1;
+
     if (statusFilter && classification.status !== statusFilter) continue;
+
+    const titleText = clampText(redactSecrets(thread?.title || thread?.workspace || key), 100);
+    const goalText = thread?.goal ? clampText(redactSecrets(String(thread.goal)), 120) : null;
+    if (queryNeedle) {
+      const hay = `${key} ${titleText} ${threadRepo ?? ""} ${threadBranch ?? ""} ${prRef ?? ""} ${classification.reason} ${goalText ?? ""}`.toLowerCase();
+      if (!hay.includes(queryNeedle)) continue;
+    }
+
+    countsByReasonMap.set(classification.reason, (countsByReasonMap.get(classification.reason) || 0) + 1);
 
     const lastActivityAt = thread?.lastActivityAt ?? thread?.lastAgentAt ?? thread?.meta?.updatedAt ?? null;
     const lastMs = toMs(lastActivityAt);
     rows.push({
       key,
-      title: clampText(redactSecrets(thread?.title || thread?.workspace || key), 100),
+      title: titleText,
       host: serverId,
+      repo: threadRepo,
+      branch: threadBranch,
+      goal: goalText,
       provider: thread?.meta?.provider ?? null,
       agentStatus: thread?.agentStatus ?? null,
       lifecycleStatus: classification.status,
@@ -447,21 +535,40 @@ export function buildSessionLifecycleAudit(
   rows.sort((a, b) =>
     ((order.get(a.lifecycleStatus) ?? 9) - (order.get(b.lifecycleStatus) ?? 9))
     || String(b.lastActivityAt ?? "").localeCompare(String(a.lastActivityAt ?? ""))
+    || String(a.key).localeCompare(String(b.key))
   );
 
-  const safeLimit = Math.max(1, Math.min(200, Number.isInteger(limit) ? limit : 60));
+  const safeOffset = Math.max(0, Number.isInteger(offset) ? offset : (Number.isFinite(Number(offset)) ? Math.floor(Number(offset)) : 0));
+  const safeLimit = Math.max(1, Math.min(200, Number.isInteger(limit) ? limit : (Number.isFinite(Number(limit)) ? Math.floor(Number(limit)) : 60)));
+  const pageRows = rows.slice(safeOffset, safeOffset + safeLimit);
+  const hasMore = safeOffset + pageRows.length < rows.length;
   const totalUnarchived = Object.entries(counts)
     .filter(([k]) => k !== "archived")
     .reduce((sum, [, n]) => sum + n, 0);
+
+  const countsByHost = [...countsByHostMap.values()].sort((a, b) => b.total - a.total);
+  const countsByRepo = [...countsByRepoMap.values()].sort((a, b) => b.total - a.total).slice(0, 25);
+  const countsByReason = [...countsByReasonMap.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 15)
+    .map(([reason, count]) => ({ reason, count }));
 
   return {
     at: new Date(now).toISOString(),
     total: includeArchived ? totalUnarchived + (counts.archived ?? 0) : totalUnarchived,
     totalUnarchived,
+    totalMatching: rows.length,
     purgatory: 0,
     counts,
-    filter: { status: statusFilter, host: hostNeedle, includeArchived },
-    sessions: rows.slice(0, safeLimit),
-    truncated: rows.length > safeLimit
+    countsByHost,
+    countsByRepo,
+    countsByReason,
+    filter: { status: statusFilter, host: hostNeedle, repo: repoNeedle, query: queryNeedle, includeArchived },
+    offset: safeOffset,
+    limit: safeLimit,
+    hasMore,
+    nextOffset: hasMore ? safeOffset + pageRows.length : null,
+    sessions: pageRows,
+    truncated: hasMore
   };
 }
