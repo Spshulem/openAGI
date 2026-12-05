@@ -861,6 +861,17 @@ export class FleetSessionIndex {
     return this._rowFromDb(this.db.prepare(`SELECT * FROM sessions WHERE key = ?`).get(key));
   }
 
+  listSessionsSync({ includeArchived = false } = {}) {
+    if (this.closed) return [];
+    if (this.fallback || !this.db) {
+      return [...this.memoryRows.values()].filter((row) => row && (includeArchived || !row.archived));
+    }
+    const sql = includeArchived
+      ? `SELECT * FROM sessions`
+      : `SELECT * FROM sessions WHERE archived = 0`;
+    return this.db.prepare(sql).all().map((row) => this._rowFromDb(row)).filter(Boolean);
+  }
+
   async getSession(key) {
     await this.ready;
     return this.getSessionSync(key);

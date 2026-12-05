@@ -44,6 +44,7 @@ import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveU
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
 import { archiveSessions, listCleanupCandidates, requestSessionCloseout, summarizeCleanupForStatus } from "./cleanup.js";
 import { buildSessionLifecycleAudit } from "./session-lifecycle.js";
+import { auditOpenPrs } from "./pr-audit.js";
 import { deliverSecretToSession } from "./secret-handoff.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
@@ -6428,6 +6429,10 @@ export class FleetSupervisor {
 
   getSessionLifecycleAudit(options = {}) {
     return buildSessionLifecycleAudit(this, options);
+  }
+
+  async auditOpenPrs(options = {}) {
+    return auditOpenPrs(this, options);
   }
 
   setSessionLifecycleTag(threadKey, tag, options = {}) {

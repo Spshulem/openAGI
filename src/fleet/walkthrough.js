@@ -3,7 +3,7 @@ import { readJsonFile, writeJsonAtomic, ensureDir } from "../file-utils.js";
 import { isQuestionLiveForDeck } from "./cards.js";
 
 const VERSION = 1;
-const MAX_ITEMS = 40;
+const MAX_ITEMS = 200;
 const ID_MAX = 160;
 const OPS = new Set(["view", "start", "next", "back", "skip", "pause", "resume"]);
 const clean = (value, max = 240) => String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max);
@@ -113,7 +113,28 @@ export function walkthroughItems(supervisorState) {
       return isQuestionLiveForDeck(liveQuestion, question.threadKey ? rows.get(question.threadKey) : null, preferences);
     })
     .map(q => questionItem(q, cards)).filter(Boolean);
-  return [...cards, ...questions].slice(0, MAX_ITEMS);
+  const allItems = [...cards, ...questions];
+  return allItems.slice(0, MAX_ITEMS);
+}
+
+function countAllWalkthroughItems(supervisorState) {
+  const rawCards = Array.isArray(supervisorState?.cards) ? supervisorState.cards : [];
+  const blockedQuestionIds = new Set(rawCards
+    .filter(card => card && typeof card === "object" && card.needsYou === false)
+    .map(card => card.questionId)
+    .filter(id => typeof id === "string" && id));
+  const cards = rawCards.filter(card => card?.needsYou !== false).map(cardItem).filter(Boolean);
+  const rows = new Map((supervisorState?.snapshot?.threads ?? []).filter(row => row?.key).map(row => [row.key, row]));
+  const preferences = supervisorState?.preferences ?? supervisorState?.snapshot?.preferences ?? null;
+  const questions = (Array.isArray(supervisorState?.questions) ? supervisorState.questions : [])
+    .filter(question => !blockedQuestionIds.has(question?.id))
+    .filter(question => {
+      if (!question || typeof question !== "object") return false;
+      const liveQuestion = question.status == null ? { ...question, status: "open" } : question;
+      return isQuestionLiveForDeck(liveQuestion, question.threadKey ? rows.get(question.threadKey) : null, preferences);
+    })
+    .map(q => questionItem(q, cards)).filter(Boolean);
+  return cards.length + questions.length;
 }
 
 export class SupervisorWalkthrough {
@@ -146,7 +167,15 @@ export class SupervisorWalkthrough {
       this.state.currentId = this.state.itemIds[0];
     }
     const current = items.find(item => item.id === this.state.currentId) ?? null;
-    return { ...this.state, total: this.state.itemIds.length, current, items: this.state.itemIds.map(id => items.find(item => item.id === id)).filter(Boolean) };
+    const totalAvailable = countAllWalkthroughItems(supervisorState);
+    return {
+      ...this.state,
+      total: this.state.itemIds.length,
+      totalAvailable,
+      truncated: totalAvailable > items.length,
+      current,
+      items: this.state.itemIds.map(id => items.find(item => item.id === id)).filter(Boolean)
+    };
   }
 
   mutate(operation, expectedId, supervisorState) {
