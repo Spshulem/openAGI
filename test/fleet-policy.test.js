@@ -2216,4 +2216,35 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
   assert.equal(peerBb3Classified.state, "waiting-ci");
   assert.equal(peerBb3Classified.wait?.source, "peer");
   assert.equal(peerBb3Classified.snag?.kind, "dependency-blocker", "peer handoff with disk cleanup preserves dependency-blocker snag");
+
+  // Conditional "After it has finished" / "If it finished" must NOT clear a peer wait.
+  const conditionalAfter = makeThread({
+    key: "paseo:srv.cond-after",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the remote-dev agent. After it has finished, rerun the checks."
+  });
+  assert.equal(classifyThread(conditionalAfter, { now: NOW }).wait?.source, "peer", "conditional after clause must keep peer wait active");
+
+  const conditionalIf = makeThread({
+    key: "paseo:srv.cond-if",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the remote-dev agent. If it finished, rerun the checks."
+  });
+  assert.equal(classifyThread(conditionalIf, { now: NOW }).wait?.source, "peer", "conditional if clause must keep peer wait active");
+
+  // Owner-action disclaimer before comma ("No action needed from you, waiting on...") must NOT negate the peer wait.
+  const commaDisclaimerWait = makeThread({
+    key: "paseo:srv.comma-disclaimer",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. No action needed from you, waiting on the remote-dev agent to finish cleanup."
+  });
+  const commaClassified = classifyThread(commaDisclaimerWait, { now: NOW });
+  assert.equal(commaClassified.state, "waiting-ci", "disclaimer before comma must not negate peer wait");
+  assert.equal(commaClassified.wait?.source, "peer");
 });
