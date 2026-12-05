@@ -722,3 +722,113 @@ test("the main's remote proxy forwards only the owner's Admin Merge", async () =
     ["POST", "/fleet/api/cards/q1/admin-merge", { consent: { token: "t", ...consentFor() } }]
   ]);
 });
+
+test("fleet_admin_merge lets the authenticated owner run two-step Admin Merge from chat, fails fast on bad preflight, blocks non-owners, and respects owner-only allowAdminMergeOnOwnerApproval", async (testCtx) => {
+  const { PendingActionStore } = await import("../src/pending-actions.js");
+  const { ownerPrincipal, intentFamilies } = await import("../src/owner-authority.js");
+  const { isHardRedLineAction } = await import("../src/fleet/preferences.js");
+
+  const tmpPendingDir = fs.mkdtempSync(path.join(os.tmpdir(), "admin-merge-pending-"));
+  testCtx.after(() => fs.rmSync(tmpPendingDir, { recursive: true, force: true }));
+
+  const gh = fakeGh();
+  const t = tempSupervisor(gh);
+  try {
+    assert.equal(isHardRedLineAction("fleet_admin_merge", { cardId: t.question.id }), true, "fleet_admin_merge is always a Hard Red Line");
+
+    const pending = new PendingActionStore({ filePath: path.join(tmpPendingDir, "pending.json") });
+    const registry = new ToolRegistry();
+    registry.pendingActions = pending;
+    registerFleetTools(registry, t.supervisor);
+    assert.ok(registry.has("fleet_admin_merge"));
+
+    // 1. Non-owner call to fleet_admin_merge fails closed immediately (no pending card, no merge).
+    const unauth = await registry.invoke("fleet_admin_merge", { cardId: t.question.id }, { sessionId: "s_unauth" });
+    assert.equal(unauth.ok, false);
+    assert.match(unauth.error, /authenticated owner/i);
+    assert.equal(pending.list({ status: "pending" }).length, 0);
+
+    // 2. Owner call on a PR failing preflight fails fast BEFORE prompting "yes NN".
+    gh.view.statusCheckRollup = [{ name: "test", status: "COMPLETED", conclusion: "FAILURE" }];
+    const owner = ownerPrincipal("owner");
+    const badPre = await registry.invoke("fleet_admin_merge", { cardId: t.question.id }, {
+      sessionId: "s_owner",
+      __owner: owner,
+      __turn: { intent: "so admin approval", isSupervisorThread: true }
+    });
+    assert.equal(badPre.ok, false);
+    assert.match(badPre.error, /failing/i);
+    assert.equal(pending.list({ status: "pending" }).length, 0);
+
+    // 3. Owner call on a valid REVIEW_REQUIRED PR queues explicit confirmation with exact SHA & waiver, then merges on confirm!
+    gh.view.statusCheckRollup = [{ name: "test", status: "COMPLETED", conclusion: "SUCCESS" }];
+    const queued = await registry.invoke("fleet_admin_merge", { cardId: t.question.id }, {
+      sessionId: "s_owner",
+      __owner: owner,
+      __turn: { intent: "so admin approval", isSupervisorThread: true }
+    });
+    assert.equal(queued.ok, true);
+    assert.equal(queued.result.status, "awaiting_owner_confirmation");
+    assert.equal(queued.result.executed, false);
+    assert.match(queued.result.say, /Admin Merge acme\/webapp#42 at 0123456.*waives required approving review only/i);
+    assert.equal(gh.merges().length, 0, "must not merge before owner confirms");
+
+    const [card] = pending.list({ status: "pending" });
+    assert.ok(card?.args?.consent?.token);
+    const exec = await registry.invoke("fleet_admin_merge", card.args, {
+      sessionId: "s_owner",
+      __owner: owner,
+      __confirmed: true
+    });
+    assert.equal(exec.ok, true);
+    assert.equal(exec.result.status, "merged");
+    assert.equal(gh.merges().length, 1);
+    assert.ok(gh.merges()[0].includes("--admin"));
+    assert.equal(t.supervisor.store.question(t.question.id).status, "resolved");
+
+    // 4. Per-owner standing preference: defaults to false, but when enabled ONLY actor="owner" waives REVIEW_REQUIRED,
+    //    and fleet_act_card confirmation label visibly indicates "(admin review-waiver enabled)".
+    const gh2 = fakeGh();
+    const t2 = tempSupervisor(gh2);
+    try {
+      assert.equal(t2.supervisor.store.preferences().allowAdminMergeOnOwnerApproval, false, "default remains false for fresh installs");
+      t2.supervisor.updatePreferences({ mergePolicy: "admin_when_owner_approves", allowAdminMergeOnOwnerApproval: true });
+
+      // Non-owner client actor must NOT trigger admin merge waiver even when owner opted in!
+      const nonOwnerMerge = await t2.supervisor.actCard(t2.question.id, { op: "merge", actor: "client" });
+      assert.equal(nonOwnerMerge.ok, false);
+      assert.equal(nonOwnerMerge.reason, "review_required");
+      assert.equal(gh2.merges().length, 0);
+
+      // fleet_act_card summary reflects enabled admin review-waiver clearly!
+      const reg2 = new ToolRegistry();
+      reg2.pendingActions = new PendingActionStore({ filePath: path.join(tmpPendingDir, "pending2.json") });
+      registerFleetTools(reg2, t2.supervisor);
+      const mergePrompt = await reg2.invoke("fleet_act_card", { cardId: t2.question.id, op: "merge" }, {
+        sessionId: "s_owner2",
+        __owner: owner,
+        __turn: { intent: "merge it", isSupervisorThread: true, untrusted: true }
+      });
+      assert.equal(mergePrompt.ok, true);
+      if (mergePrompt.result.status === "awaiting_owner_confirmation") {
+        assert.match(mergePrompt.result.say, /admin review-waiver enabled/i);
+      } else {
+        assert.equal(mergePrompt.result.status, "merged");
+      }
+    } finally {
+      t2.cleanup();
+    }
+
+    // 5. Natural phrasing for remembering the owner's standing admin-merge rule matches `preferences` family.
+    assert.ok(
+      intentFamilies("remember that if I say to merge something and I give permission it can do admin merge").includes("preferences"),
+      "owner rule to remember admin merge permission must match preferences family"
+    );
+    assert.ok(
+      intentFamilies("so admin approval").includes("approve"),
+      "'so admin approval' must match approve family"
+    );
+  } finally {
+    t.cleanup();
+  }
+});

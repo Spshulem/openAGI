@@ -432,7 +432,7 @@ export function registerFleetTools(registry, supervisor) {
       return supervisor.routeIssue({ text, autoSend: false });
     } });
   if (typeof supervisor.actCard === "function") registry.register({ name: "fleet_act_card", source: SOURCE, needsConfirmation: true, supervisorAutoApprove: true,
-    description: "Act on an open Supervisor decision card (from fleet_status cards or the owner's focused card) when the owner approves, ships, defers, asks to fix failing CI, or responds to a progressive preference card—including natural owner phrases like 'yeah, go for it', 'looks good, ship it', or 'hold off'. op 'defer' is Later: it snoozes the card, which comes back on its own (default 4 h; value may be hours or an ISO time, at most 7 days). op 'dismiss' closes it for good; use it only when the owner says to dismiss or drop it. Safe PR preflight runs live (verifies open, non-draft, expected head SHA, conflict-free, and green CI; never force-acts on drifted or failing PRs; when preferences.allowAdminMergeOnOwnerApproval is true, owner merge approvals automatically run safe --admin preflight to waive REVIEW_REQUIRED).",
+    description: "Act on an open Supervisor decision card (from fleet_status cards or the owner's focused card) when the owner approves, ships, defers, asks to fix failing CI, or responds to a progressive preference card—including natural owner phrases like 'yeah, go for it', 'looks good, ship it', or 'hold off'. op 'defer' is Later: it snoozes the card, which comes back on its own (default 4 h; value may be hours or an ISO time, at most 7 days). op 'dismiss' closes it for good; use it only when the owner says to dismiss or drop it. Safe PR preflight runs live (verifies open, non-draft, expected head SHA, conflict-free, and green CI; never force-acts on drifted or failing PRs; when preferences.allowAdminMergeOnOwnerApproval is true, owner merge approvals automatically run safe --admin preflight to waive REVIEW_REQUIRED). If the owner explicitly asks for Admin Merge while preferences.allowAdminMergeOnOwnerApproval is false, call fleet_admin_merge instead of standard merge.",
     parameters: {
       type: "object",
       properties: {
@@ -463,6 +463,55 @@ export function registerFleetTools(registry, supervisor) {
       if (!outcome) throw new Error("That decision card is no longer open.");
       if (outcome.ok === false) {
         throw new Error(`Card action halted (${outcome.status ?? "blocked"}): ${clip(outcome.detail ?? "check PR or session state", 240)}`);
+      }
+      return outcome;
+    } });
+  if (typeof supervisor.previewAdminMerge === "function" && typeof supervisor.adminMergeCard === "function") registry.register({ name: "fleet_admin_merge", source: SOURCE, needsConfirmation: true, ownerConfirm: () => true,
+    description: "Owner-only Admin Merge for an open Supervisor PR decision card when the authenticated owner explicitly requests Admin Merge (e.g., 'admin merge', 'so admin approval', 'merge with admin'). Runs live safety preflight FIRST (verifies open, non-draft, expected head SHA, conflict-free, up-to-date, all required checks green, 0 unresolved conversations; waives ONLY a missing required approving review) and pins a single-use consent token bound to the exact PR & commit SHA for explicit owner confirmation ('yes NN'). Never silently fall back to standard merge when the owner asked for Admin Merge. If the owner also wants OpenAGI to remember allowing admin merge on future owner-approved merges, update preferences via fleet_preferences({ mergePolicy: 'admin_when_owner_approves', allowAdminMergeOnOwnerApproval: true }).",
+    parameters: {
+      type: "object",
+      properties: {
+        cardId: { type: "string", minLength: 1, maxLength: 120 }
+      },
+      required: ["cardId"],
+      additionalProperties: false
+    },
+    prepareApprovalArgs: async (args, context) => {
+      if (!isOwnerPrincipal(context?.__owner)) {
+        throw new Error("Only the authenticated owner can run Admin Merge.");
+      }
+      const cardId = typeof args?.cardId === "string" ? args.cardId.trim() : "";
+      if (!cardId) throw new Error("Pass a cardId from fleet_status cards.");
+      const state = readState(supervisor);
+      const card = (state.cards ?? []).find((c) => c.id === cardId || c.questionId === cardId) ?? null;
+      const question = (state.questions ?? []).find((q) => q.id === (card?.questionId ?? cardId)) ?? null;
+      const preview = await supervisor.previewAdminMerge(cardId, { initiator: "owner" });
+      if (!preview) throw new Error("No open Supervisor decision card with that id. Call fleet_status for current cards.");
+      if (preview.ok !== true || !preview.consent?.token) {
+        throw new Error(clip(preview.detail ?? `Admin Merge halted (${preview.reason ?? preview.status ?? "blocked"}).`, 280));
+      }
+      return {
+        cardId: card?.id ?? question?.id ?? cardId,
+        prRef: preview.prRef ?? preview.plan?.prRef ?? card?.prRef ?? question?.prRef ?? null,
+        headSha: preview.plan?.headSha ?? preview.consent?.headSha ?? null,
+        baseRef: preview.plan?.baseRef ?? preview.consent?.baseRef ?? null,
+        headline: clip(card?.headline ?? preview.plan?.title ?? question?.title ?? preview.prRef ?? cardId, 120),
+        consent: preview.consent
+      };
+    },
+    approvalTtlMs: 5 * 60_000,
+    approvalDedupeKey: (args, context) => `fleet-admin-merge:${digest([context?.sessionId ?? null, args.cardId, args.headSha ?? null])}`,
+    summarize: (args) => `Admin Merge ${args.prRef || args.cardId}${args.headSha ? ` at ${String(args.headSha).slice(0, 7)}` : ""} on "${args.headline}" (waives required approving review only)`,
+    handler: async (args, context) => {
+      if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
+      if (!args?.consent?.token) throw new Error("Admin Merge requires a live owner preview consent token.");
+      const outcome = await supervisor.adminMergeCard(args.cardId, {
+        initiator: "owner",
+        consent: args.consent
+      });
+      if (!outcome) throw new Error("That decision card is no longer open.");
+      if (outcome.ok === false || (outcome.status !== "merged" && outcome.status !== "already_merged")) {
+        throw new Error(`Admin Merge halted (${outcome.status ?? "blocked"}): ${clip(outcome.detail ?? "check PR state", 240)}`);
       }
       return outcome;
     } });
@@ -1720,6 +1769,9 @@ function fleetCardTarget(supervisor, args = {}) {
     ?? (actionObj?.value != null ? String(actionObj.value).trim() : null)
     ?? (resolvedOp === "merge" || resolvedOp === "ship" || resolvedOp === "merge_and_deploy" ? (card?.prRef ?? question?.prRef ?? null) : null)
     ?? (resolvedOp === "answer" ? (question?.options ?? []).find((opt) => opt !== "dismiss") ?? null : null);
+  const adminWaiverEnabled = state.preferences?.allowAdminMergeOnOwnerApproval === true
+    || state.preferences?.mergePolicy === "admin_when_owner_approves";
+  const adminSuffix = adminWaiverEnabled ? " (admin review-waiver enabled)" : "";
   // Later snoozes the card (it comes back); Dismiss closes it for good.
   const actionLabel = resolvedOp === "defer"
     ? "Later: snooze"
@@ -1728,9 +1780,9 @@ function fleetCardTarget(supervisor, args = {}) {
       : resolvedOp === "fix_ci"
         ? clip(actionObj?.label || "Ask coding session to fix CI", 60)
         : resolvedOp === "merge_and_deploy"
-          ? clip(`Merge & deploy ${card?.prRef ?? resolvedValue ?? "PR"}`, 60)
+          ? clip(`Merge & deploy ${card?.prRef ?? resolvedValue ?? "PR"}${adminSuffix}`, 96)
           : resolvedOp === "merge" || resolvedOp === "ship"
-            ? clip(actionObj?.label || `Merge ${card?.prRef ?? resolvedValue ?? "PR"}`, 60)
+            ? clip(`${actionObj?.label || `Merge ${card?.prRef ?? resolvedValue ?? "PR"}`}${adminSuffix}`, 96)
             : clip(resolvedValue || actionObj?.label || resolvedOp, 60);
   return {
     cardId: card?.id ?? question.id,
