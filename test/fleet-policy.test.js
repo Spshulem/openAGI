@@ -2011,3 +2011,35 @@ test("chooseRoute sends Antigravity through agentapi in every delivery mode", ()
   const conductor = run(makeThread({ agentStatus: "error", error: { kind: "session-limit", text: "weekly limit", resetAt: new Date(NOW + 9 * 60 * MIN).toISOString() } })).decision;
   assert.match(conductor.question.title, /Claude cap/);
 });
+
+test("peer-agent wait never triggers idle-report keep-alive checks or premature resume nudges", () => {
+  const peerThread = makeThread({
+    lastUserAt: ago(90 * MIN),
+    lastAgentAt: ago(25 * MIN),
+    lastActivityAt: ago(25 * MIN),
+    lastAgentText: "The BuildBot3 cleanup is running, with the paseo-attachments-* folders kept. The remote-dev agent will tell me when the disk is freed and the queue is moving again. I'll start the check on #11155 then.",
+    prRefs: [],
+    branch: null,
+    prLookedUp: true
+  });
+  const evalPeer = (thread) => {
+    const classified = classifyThread(thread, { pr: null, localGit: cleanGit, now: NOW, config });
+    return decideThread(classified, thread, { ledger: {}, playbooks, config, now: NOW, pr: null, mode: "auto", manager, contextualIdleReview: true });
+  };
+  // Even with contextualIdleReview enabled (the exact path that generates Supervisor keep-alive checks),
+  // a session waiting on another agent to report back stays in "wait" with no nudge.
+  const decision = evalPeer(peerThread);
+  assert.equal(decision.action, "wait");
+  assert.equal(decision.playbook, null);
+  assert.match(decision.reason, /another agent/i);
+
+  // Even past waitingTaskMaxMs (45m), a peer wait stays quiet instead of firing resume or ci-finished.
+  const at50m = evalPeer({ ...peerThread, lastAgentAt: ago(50 * MIN), lastActivityAt: ago(50 * MIN) });
+  assert.equal(at50m.action, "wait");
+
+  // Only after silentTurnMs (60m+) does it send a gentle status-check naming "another agent".
+  const at65m = evalPeer({ ...peerThread, lastAgentAt: ago(65 * MIN), lastActivityAt: ago(65 * MIN) });
+  assert.equal(at65m.action, "nudge");
+  assert.equal(at65m.playbook, "status-check");
+  assert.match(at65m.reason, /another agent/i);
+});

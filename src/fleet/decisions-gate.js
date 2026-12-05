@@ -242,7 +242,9 @@ export function createDecisionsKeepAliveGate({
             `(such as promised next steps, newly completed or failed CI checks on its PR, incomplete verification, ` +
             `or stopping mid-work after an interrupted/rejected tool call without finishing \`initial_goal\`) ` +
             `such that sending a short continuation prompt will help it finish autonomously without needing human approval? ` +
-            `Answer low if the session already finished its task, was explicitly stopped by the owner, or is waiting on an active background/CI run.`
+            `Answer low if the session already finished its task, was explicitly stopped by the owner, ` +
+            `is waiting on an active background/CI/cleanup run, or is explicitly waiting on another agent, ` +
+            `subagent, or remote-dev session to report back.`
         });
         questions.push({
           type: "predicate",

@@ -10,6 +10,42 @@ const DELIBERATE_STOP_MS = 60_000;
 // Re-exported for callers that already import it from here.
 export { SUPERVISOR_PREFIX };
 
+export const PEER_AGENT_WAIT_PATTERNS = Object.freeze([
+  /\b(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}(?:agent|subagent|worker|coordinator|(?:peer|remote[- ]?dev|other|another|helper|companion)\s+session)\b[^.?!\n]{0,60}\bwill\s+(?:tell|notify|ping|alert|update|message|report\s+back(?:\s+to)?|let)\s+(?:me|us)\b/i,
+  /(?<!\b(?:not|no longer|never|don['’]?t|do not|isn['’]?t|is not|stopped|won['’]?t|will not)\s+)\bwait(?:ing)?\s+(?:on|for)\s+(?:the\s+|a\s+|an\s+|another\s+|other\s+)?(?:[a-z0-9_-]+\s+){0,3}(?:agent|subagent|worker|coordinator|peer|(?:peer|remote[- ]?dev|other|another|helper|companion)\s+session)\b/i,
+  /\b(?:once|when)\s+(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}(?:agent|subagent|worker|coordinator)\s+(?:reports?|finishes?|completes?|responds?|replies?|tells?\s+me|notifies?\s+me|lets?\s+me\s+know)\b/i
+]);
+
+const PEER_AGENT_RESOLVED_RE = /\b(?:already\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|back\s+up|no\s+longer\s+(?:waiting|blocked))\b/i;
+
+export function isWaitingOnPeerAgent(text) {
+  const s = String(text ?? "").trim();
+  if (!s) return false;
+  const clauses = s
+    .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:and|but|however|though)\b\s*/i)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  let lastWaitIdx = -1;
+  const mentionsPeerAgent = /\b(?:remote[- ]?dev|peer|other|another|sub-?)?\s*(?:agent|subagent|worker|coordinator)\b/i.test(s);
+  for (let i = 0; i < clauses.length; i += 1) {
+    const clause = clauses[i];
+    if (
+      PEER_AGENT_WAIT_PATTERNS.some((re) => re.test(clause))
+      || (mentionsPeerAgent && /\b(?:once|when)\s+it\s+(?:reports?|finishes?|completes?|clears?|notifies?\s+me|tells?\s+me)\b/i.test(clause))
+    ) {
+      lastWaitIdx = i;
+    }
+  }
+  if (lastWaitIdx < 0) return false;
+  for (let i = lastWaitIdx + 1; i < clauses.length; i += 1) {
+    const after = clauses[i];
+    if (PEER_AGENT_RESOLVED_RE.test(after) && !/\b(?:when|once|until|will|still)\b/i.test(after)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // The agent ended its turn to wait on CI, a verify, or a deploy.
 export const WAITING_PATTERNS = Object.freeze([
   /\bCI (?:is |still )*(?:running|pending|queued|in progress)\b/i,
@@ -154,6 +190,7 @@ const WATCH_BY_STATE = Object.freeze({
 export const WATCH_GROUPS = Object.freeze(["you", "working", "waiting", "push", "blocked", "quiet"]);
 
 function waitLabel(wait) {
+  if (wait?.source === "peer") return "another agent";
   if (wait?.taskKind === "full") return "BuildBot3 full run";
   if (wait?.taskKind === "quick") return "bb-quick";
   if (wait?.source === "task") return "a background task";
@@ -408,7 +445,7 @@ function classifyRest(thread, { pr, infra, now, config, limits, readiness, resul
   const askText = pr?.state === "OPEN" ? dropInlineMergeCalls(listed) : listed;
   // "CI is pending. Blocked on your approval.": an explicit owner ask beats
   // a wait the agent only wrote down.
-  if (wait?.source === "text" && (detectAsk(askText)?.kind === "needs-human" || blocked?.owner.length) && !settled) wait = null;
+  if ((wait?.source === "text" || wait?.source === "peer") && (detectAsk(askText)?.kind === "needs-human" || blocked?.owner.length) && !settled) wait = null;
   if (wait) return result("waiting-ci", wait.reason, { wait, infraKind: wait.taskKind ? "bb3" : null });
   if (localVerify) {
     return result("local-verify", "heavy verification on the laptop", {
@@ -574,7 +611,7 @@ function infraBlockKind(thread, infra, text) {
   // Codex-lb stalls never reach the rollout; they only show in the log DB.
   const lbHit = (infra?.lb?.recentErrors ?? []).some((entry) => entry.threadIds?.includes(thread.id));
   if (thread.kind === "codex" && STOPPED.has(thread.agentStatus) && lbHit) return "lb";
-  if (text && BB3_DOWN_PATTERNS.some((pattern) => pattern.test(text))) return "bb3";
+  if (text && !isWaitingOnPeerAgent(text) && BB3_DOWN_PATTERNS.some((pattern) => pattern.test(text))) return "bb3";
   return null;
 }
 
@@ -597,6 +634,9 @@ function waitSignal(thread, text, now) {
     const since = task?.startedAt ?? thread.lastAgentAt ?? thread.lastActivityAt;
     const label = taskKind === "full" ? "bb-verify --full" : taskKind === "quick" ? "bb-quick" : "a background task";
     return { source: "task", taskKind, ageMs: msSince(since, now), reason: `waiting on ${label}` };
+  }
+  if (text && isWaitingOnPeerAgent(text)) {
+    return { source: "peer", taskKind: null, ageMs: msSince(thread.lastAgentAt ?? thread.lastActivityAt, now), reason: "waiting on another agent to report back" };
   }
   if (text && WAITING_PATTERNS.some((pattern) => pattern.test(text))) {
     return { source: "text", taskKind: null, ageMs: msSince(thread.lastAgentAt ?? thread.lastActivityAt, now), reason: "ended turn to wait on CI or verify" };

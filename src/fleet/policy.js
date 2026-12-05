@@ -456,6 +456,16 @@ function waitingIntent(ctx) {
     }
     return silent ? statusCheck("bb-quick", quietMs) : escalateIntent(ctx, "bb-quick", age);
   }
+  if (wait.source === "peer") {
+    // Another agent / subagent / remote-dev session will wake this thread when
+    // its delegated work finishes. Never send keep-alive, ci-finished, or
+    // resume nudges while waiting; only run a gentle status check if completely
+    // silent past silentTurnMs.
+    if (age >= limits.silentTurnMs && quietMs !== null && quietMs >= limits.silentTurnMs) {
+      return statusCheck("another agent", quietMs);
+    }
+    return { type: "wait", reason: wait.reason ?? "waiting on another agent" };
+  }
   if (wait.source === "task") {
     // Conductor wakes itself when the task ends. Past 45 min the task is a
     // stuck watcher or a long-lived process (a dev server), so treat it as idle.
