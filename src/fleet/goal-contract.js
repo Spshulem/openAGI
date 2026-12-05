@@ -52,8 +52,8 @@ const STAGING_DEPLOY_TARGET_RE = new RegExp(
 );
 const PROD_TARGET_EXCLUDED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|skip|avoid|not\s+to|no\s+prod(?:uction)?|staging\s+only|only\s+(?:to\s+)?staging)\b/i;
 const STAGING_ONLY_SCOPE_RE = /\b(?:staging\s+only|only\s+(?:to\s+)?staging|(?:do\s+not|don['’]?t|never|without|hold(?:\s+off\s+on)?|skip)\s+(?:deploy(?:ing)?\s+(?:it\s+)?to\s+|ship(?:ping)?\s+(?:it\s+)?to\s+|promote\s+(?:it\s+)?to\s+)?prod(?:uction)?|no\s+prod(?:uction)?\s+deploy(?:ment)?)\b/i;
-const APPROVAL_DEPENDENT_PREFIX_RE = /\b(?:not(?:\s+(?:yet|ready|able|going|willing|approv(?:e|ed|ing)))?(?:\s+to)?|no\s+(?:specific\s+)?|never|do\s+not|don['’]?t|cannot|can['’]?t|couldn['’]?t|won['’]?t|will\s+not|wouldn['’]?t|would\s+not|shouldn['’]?t|should\s+not|unable\s+to|refus(?:e|ing)\s+to|declin(?:e|ing)\s+to|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:for|to|before)|defer(?:ring)?|delay(?:ing)?|postpon(?:e|ing)|deny(?:ing)?|reject(?:ing)?|before\s+(?:request(?:ing)?|ask(?:ing)?|seek(?:ing)?|getting|any)?|request(?:ing)?\s+(?:my\s+|your\s+|owner\s+)?(?:approval|sign-?off|permission)|ask(?:ing)?\s+(?:me|owner)\s+(?:before|to|for)|only\s+after|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off))\b/i;
-const APPROVAL_DEPENDENT_SUFFIX_RE = /\b(?:only\s+(?:after|if|once|when)\s+(?:i|you|owner)\s+(?:approve|confirm|sign\s+off|say\s+so)|after\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|once\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|(?:still\s+)?requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|with\s+(?:my\s+|owner\s+)?approval\s+first|if\s+(?:i|owner)\s+approve|is\s+not|are\s+not|isn['’]?t|aren['’]?t|was\s+not|wasn['’]?t|not(?:\s+yet)?\s+(?:approved|authorized|permitted|allowed|ready|ok|okay|cleared|confirmed)|unapproved|unauthorized|denied|rejected|blocked|cancelled|canceled|aborted|deferred|postponed|held|on\s+hold|paused|stopped|skipped|vetoed|prohibited|forbidden|disallowed|(?:must|should|needs?\s+to)\s+wait)\b/i;
+export const APPROVAL_DEPENDENT_PREFIX_RE = /\b(?:not(?:\s+(?:yet|ready|able|going|willing|approv(?:e|ed|ing)))?(?:\s+to)?|no\s+(?:specific\s+)?|never|do\s+not|don['’]?t|cannot|can['’]?t|couldn['’]?t|won['’]?t|will\s+not|wouldn['’]?t|would\s+not|shouldn['’]?t|should\s+not|unable\s+to|refus(?:e|ing)\s+to|declin(?:e|ing)\s+to|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:for|to|before)|defer(?:ring)?|delay(?:ing)?|postpon(?:e|ing)|deny(?:ing)?|reject(?:ing)?|before\s+(?:request(?:ing)?|ask(?:ing)?|seek(?:ing)?|getting|any)?|request(?:ing)?\s+(?:my\s+|your\s+|owner\s+)?(?:approval|sign-?off|permission)|ask(?:ing)?\s+(?:me|owner)\s+(?:before|to|for)|only\s+(?:after|if|once|when)|(?:after|once|when|if|until|unless)\s+(?:i|you|owner)\s+(?:explicitly\s+)?(?:approve|confirm|sign\s+off|say\s+so|give)|(?:only\s+)?(?:after|once|until|unless)\s+(?:my|owner['’]?s?)\s+(?:explicit\s+)?(?:approval|sign-?off|permission|confirmation|go-?ahead)|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off))\b/i;
+export const APPROVAL_DEPENDENT_SUFFIX_RE = /\b(?:only\s+(?:after|if|once|when)\s+(?:i|you|owner)\s+(?:explicitly\s+)?(?:approve|confirm|sign\s+off|say\s+so|give\s+(?:the\s+)?(?:ok|okay|go-?ahead|approval))|(?:only\s+)?(?:after|once|until|unless)\s+(?:my|owner['’]?s?)\s+(?:explicit\s+)?(?:approval|sign-?off|permission|confirmation|go-?ahead)|(?:after|once|until|unless)\s+(?:i|you|owner)\s+(?:explicitly\s+)?(?:approve|confirm|sign\s+off|say\s+so)|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|(?:still\s+)?requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|with\s+(?:my\s+|owner\s+)?approval\s+first|if\s+(?:i|you|owner)\s+(?:explicitly\s+)?(?:approve|confirm|sign\s+off)|is\s+not|are\s+not|isn['’]?t|aren['’]?t|was\s+not|wasn['’]?t|not(?:\s+yet)?\s+(?:approved|authorized|permitted|allowed|ready|ok|okay|cleared|confirmed)|unapproved|unauthorized|denied|rejected|blocked|cancelled|canceled|aborted|deferred|postponed|held|on\s+hold|paused|stopped|skipped|vetoed|prohibited|forbidden|disallowed|(?:must|should|needs?\s+to)\s+wait)\b/i;
 const EXPLICIT_DEPLOY_REFUSAL_SUFFIX_RE = /\b(?:is\s+not\s+(?:approved|authorized|permitted|allowed|ok|okay|cleared|confirmed)|are\s+not\s+(?:approved|authorized|permitted|allowed|ok|okay|cleared|confirmed)|isn['’]?t\s+(?:approved|authorized|permitted|allowed)|not(?:\s+yet)?\s+(?:approved|authorized|permitted|allowed)|unapproved|unauthorized|denied|rejected|vetoed|prohibited|forbidden|disallowed|on\s+hold|cancelled|canceled|aborted|deferred|postponed)\b/i;
 const WORKFLOW_PROHIBITED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|no\s+(?:specific\s+)?|skip|avoid|not\s+to)\b/i;
 const OWNER_BLOCKER_NEGATED_PREFIX_RE = /\b(?:no(?!-go\b)|not(?:\s+any)?|none|zero|without|never|neither|no\s+longer|doesn['’]?t\s+need|does\s+not\s+need|don['’]?t\s+need|do\s+not\s+need)\s+(?:[a-z]+\s+){0,3}$/i;
@@ -81,6 +81,13 @@ const OWNER_UNLOCK_RESOLVED_RE = /\b(?:is\s+available\s+now|now\s+available|bloc
 const STORE_SUBMIT_MILESTONE_RE = /\b(?:submit|resubmit)\s+(?:(?:the|our|this)\s+)?(?:app|build|package)?\s*(?:for|to)\s+(?:(?:app\s+store|play\s+store|google\s+play|slack(?:\s+marketplace|\s+app\s+directory)?|store)\s+)?review\b/i;
 
 const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|lookup|probe|unblock|rebase|sync)|check\s+succeeded|i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|unblocked\s+(?:it|the\s+check))\b/i;
+const CODE_FIX_SUBSTEP_RE = /\b(?:i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|finished\s+the\s+(?:rebase|sync|unblock))\b/i;
+const MULTI_STEP_GOAL_RE = /\b(?:then\b|and\s+then\b|after\s+(?:that|checking|the\s+check|refresh(?:ing)?)|followed\s+by\b|before\s+(?:finishing|stopping)|next\s*,)/i;
+const TASK_CANCEL_NOUN_RE = /\b(?:cancel|abort|abandon|drop|scrap|forget(?:\s+about)?|disregard|never\s*mind(?:\s+about)?|ignore)\s+(?:the\s+|that\s+|this\s+|our\s+|my\s+)?(?:(?:previous|prior|old|earlier|original|current|above|training|benchmark|migration|research|refactor|feature|store|release|eval(?:uation)?|cleanup|audit)\s+){0,2}(?:task|goal|job|work|plan|request|ticket|project|objective|effort|experiment)\b/i;
+const SCRATCH_OR_FORGET_THAT_RE = /\b(?:scratch\s+that|forget\s+(?:that|the\s+above|everything\s+(?:above|before))|never\s*mind\s*(?:that|the\s+(?:above|previous|old)\s+(?:task|goal|request|plan))?)\b/i;
+const EXPLICIT_NEW_TASK_PIVOT_RE = /\b(?:new\s+(?:task|goal|objective|assignment|request)\s*[:—–-]|switch(?:ing)?\s+(?:tasks?|goals?|gears|focus)\s+(?:to\b|[:—–-])|pivot(?:ing)?\s+to\b|change\s+of\s+plan\s*[:—–-]|replac(?:e|ing)\s+(?:the\s+|that\s+|this\s+)?(?:previous\s+|old\s+|current\s+)?(?:task|goal)\s+with\b|start\s+(?:a\s+)?new\s+(?:task|goal)\s*[:—–-])/i;
+const REPLACEMENT_LEAD_PREFIX_RE = /^(?:actually\s*,?\s*)?(?:instead|rather|now|new\s+(?:task|goal|objective|assignment|request)|change\s+of\s+plan|switch(?:ing)?\s+(?:tasks?|goals?|gears|focus)\s+to|pivot(?:ing)?\s+to|start\s+(?:a\s+)?new\s+(?:task|goal))\s*[,:;—–-]?\s*(?:please\s+)?/i;
+const NEW_TASK_ACTION_RE = /\b(?:fix|implement|build|add|create|write|update|refactor|investigate|debug|audit|research|deploy|ship|train|submit|open|prepare|check|migrate|convert|replace|remove|clean|review|set\s+up|configure|run|test|verify|finish|complete)\b/i;
 const DEPLOYED_EVIDENCE_RE = new RegExp(
   String.raw`\b(?:(?:re)?deployed(?:\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|${DEPLOY_OBJ_PHRASE}\s+to\s+(?:staging|prod(?:uction)?|live|buildbot|distiller))|redeployed\b|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod(?:uction)?))\b`,
   "i"
@@ -705,7 +712,7 @@ function hasAffirmativeSentenceMatch(text, targetRe, negatedPrefixRe = GLOBAL_RO
   return lastAffirmativeIdx >= 0 && lastAffirmativeIdx > lastNegatedIdx;
 }
 
-function hasAffirmativeDeployAuthorization(text, targetRe) {
+export function hasAffirmativeDeployAuthorization(text, targetRe) {
   const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
   let lastAffirmativeIdx = -1;
   let lastRestrictedIdx = -1;
@@ -916,6 +923,57 @@ function reportDigestFor(thread, latestReport) {
 
 function ownerTurnKeyFor(text, atMs = 0) {
   return shortHash(JSON.stringify({ atMs: Number(atMs) || 0, text: String(text ?? "").trim() }));
+}
+
+function extractExplicitTaskReplacement(text) {
+  const s = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!s || s.startsWith(SUPERVISOR_PREFIX) || isTrivialFollowup(s)) return null;
+
+  const hasTaskCancel = TASK_CANCEL_NOUN_RE.test(s);
+  const hasScratch = SCRATCH_OR_FORGET_THAT_RE.test(s);
+  const pivotMatch = EXPLICIT_NEW_TASK_PIVOT_RE.exec(s);
+  if (!hasTaskCancel && !hasScratch && !pivotMatch) return null;
+
+  let candidate = "";
+  if (hasTaskCancel || hasScratch) {
+    const sentences = s.split(/\r?\n|(?<=[.!?])\s+/).map((x) => x.trim()).filter(Boolean);
+    const kept = [];
+    for (let i = 0; i < sentences.length; i += 1) {
+      const sent = sentences[i];
+      const sentMatch = TASK_CANCEL_NOUN_RE.exec(sent) ?? SCRATCH_OR_FORGET_THAT_RE.exec(sent);
+      if (sentMatch && kept.length === 0) {
+        const after = sent.slice(sentMatch.index + sentMatch[0].length).trim();
+        const inlinePivot = /^(?:[;—–-]\s*|,\s*(?:instead\s*,?\s*)?|and\s+(?:instead\s*,?\s*)?|instead\s*,?\s*)(.+)$/i.exec(after);
+        if (inlinePivot?.[1]) {
+          const tail = inlinePivot[1].trim();
+          if (tail.length >= 8) kept.push(tail);
+        }
+        continue;
+      }
+      kept.push(sent);
+    }
+    candidate = kept.join(" ").trim();
+  }
+  if (!candidate && pivotMatch) {
+    candidate = s.slice(pivotMatch.index + pivotMatch[0].length).trim();
+  }
+  while (REPLACEMENT_LEAD_PREFIX_RE.test(candidate)) {
+    candidate = candidate.replace(REPLACEMENT_LEAD_PREFIX_RE, "").trim();
+  }
+  candidate = candidate.replace(/^[,:;—–-]+\s*/, "").trim();
+  if (candidate.length < 8 || isTrivialFollowup(candidate)) return null;
+  if (!NEW_TASK_ACTION_RE.test(candidate) && candidate.split(/\s+/).length < 3) return null;
+  // A bare "scratch that, staging only" / "never mind, local only" without an
+  // explicit task-cancellation or new-task pivot is a scope narrowing, not a task replacement.
+  if (
+    !hasTaskCancel
+    && !pivotMatch
+    && (STAGING_ONLY_SCOPE_RE.test(candidate) || LOCAL_ONLY_OWNER_SCOPE_RE.test(candidate) || REPORT_ONLY_OWNER_SCOPE_RE.test(candidate))
+    && !/\b(?:fix|implement|build|add|create|write|refactor|investigate|debug|audit|research|train|open\s+(?:a\s+)?pr|parser|bug|feature)\b/i.test(candidate)
+  ) {
+    return null;
+  }
+  return candidate;
 }
 
 function collectChronologicalOwnerTurns(thread, latestOwnerText, lastUserAtMs) {
@@ -1382,9 +1440,30 @@ export function deriveGoalContract(
   )?.text ?? "";
   const rawUserPrompt = !isTrivialFollowup(thread?.lastUserText) ? thread.lastUserText : "";
 
+  const latestOwnerText = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
+    ? String(thread?.lastUserText ?? "")
+    : "";
+  const lastUserAtMs = Date.parse(thread?.lastUserAt ?? "") || 0;
+  const ownerTurns = collectChronologicalOwnerTurns(thread, latestOwnerText, lastUserAtMs);
+  const lastOwnerTurn = ownerTurns[ownerTurns.length - 1] ?? null;
+
+  // Detect explicit owner task replacements in sessions without an ActiveWork
+  // override so cancelling an old task ("Cancel the training task. Instead,
+  // fix the parser bug and open a PR.") resets the contract cleanly.
+  let replacementTurn = null;
+  if (!activeGoal?.goal) {
+    for (let i = 0; i < ownerTurns.length; i += 1) {
+      const repGoal = extractExplicitTaskReplacement(ownerTurns[i].text);
+      if (repGoal) {
+        replacementTurn = { turn: ownerTurns[i], replacementGoal: repGoal, turnIndex: i };
+      }
+    }
+  }
+
   const rawAnchoredGoal = redactSecrets(
     String(
       activeGoal?.goal
+      || replacementTurn?.replacementGoal
       || existingContract?.rawGoal
       || existingContract?.goal
       || indexedSession?.meta?.initialOwnerPrompt
@@ -1409,44 +1488,68 @@ export function deriveGoalContract(
     indexedSession?.goal
   ].filter(Boolean).join(" \n ");
 
+  const replacementIsNew = Boolean(
+    replacementTurn
+    && (
+      !existingContract
+      || existingContract.goalDigest !== goalDigest
+      || (existingContract.lastReplacementTurnKey && existingContract.lastReplacementTurnKey !== replacementTurn.turn.key)
+      || (!existingContract.lastReplacementTurnKey && existingContract.goalDigest !== goalDigest)
+    )
+  );
+  const effectiveGoalUpdatedAt = activeGoal?.goalUpdatedAt
+    ?? (replacementTurn
+      ? (replacementIsNew
+        ? (replacementTurn.turn.atMs > 0 ? new Date(replacementTurn.turn.atMs).toISOString() : new Date(now).toISOString())
+        : (existingContract?.goalUpdatedAt ?? null))
+      : (existingContract?.goalUpdatedAt ?? null));
+
   const goalChanged = Boolean(
     (existingContract?.goalDigest
       ? existingContract.goalDigest !== goalDigest
       : (existingContract?.goal && anchoredGoal && existingContract.goal !== anchoredGoal))
     || (activeGoal?.goalUpdatedAt && existingContract?.goalUpdatedAt && activeGoal.goalUpdatedAt !== existingContract.goalUpdatedAt)
+    || Boolean(existingContract && replacementTurn && replacementIsNew)
   );
-  const goalReplaced = Boolean(goalChanged || existingContract?.goalReplaced);
+  const goalReplaced = Boolean(goalChanged || replacementTurn || existingContract?.goalReplaced);
   const intentForWorkflow = (goalReplaced && (activeGoal?.goal || rawAnchoredGoal))
     ? [rawAnchoredGoal, activeGoal?.doneCriteria].filter(Boolean).join(" \n ")
     : combinedIntent;
 
-  const latestOwnerText = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
-    ? String(thread?.lastUserText ?? "")
-    : "";
-  const lastUserAtMs = Date.parse(thread?.lastUserAt ?? "") || 0;
-  const ownerTurns = collectChronologicalOwnerTurns(thread, latestOwnerText, lastUserAtMs);
-  const lastOwnerTurn = ownerTurns[ownerTurns.length - 1] ?? null;
   const deployScopeText = intentForWorkflow;
   const currentOwnerDigest = shortHash(JSON.stringify({ at: thread?.lastUserAt ?? null, text: latestOwnerText }));
-  const goalUpdatedAtMs = Date.parse(activeGoal?.goalUpdatedAt ?? existingContract?.goalUpdatedAt ?? "") || 0;
-  const postEditOwnerTurns = goalChanged && goalUpdatedAtMs > 0
-    ? ownerTurns.filter((t) => t.atMs > goalUpdatedAtMs)
+  const goalUpdatedAtMs = Date.parse(effectiveGoalUpdatedAt ?? "") || 0;
+  const postReplacementTurns = replacementTurn
+    ? ownerTurns.slice(replacementTurn.turnIndex + 1)
     : [];
-  const lastOwnerAfterGoalEdit = Boolean(goalChanged && goalUpdatedAtMs > 0 && lastUserAtMs > goalUpdatedAtMs);
+  const postEditOwnerTurns = replacementTurn && replacementIsNew
+    ? postReplacementTurns
+    : (goalChanged && goalUpdatedAtMs > 0
+      ? ownerTurns.filter((t) => t.atMs > goalUpdatedAtMs)
+      : []);
+  const lastOwnerAfterGoalEdit = Boolean(
+    (replacementTurn && replacementIsNew && postReplacementTurns.length > 0)
+    || (goalChanged && !replacementTurn && goalUpdatedAtMs > 0 && lastUserAtMs > goalUpdatedAtMs)
+  );
   let goalBoundaryOwnerDigest = existingContract?.goalBoundaryOwnerDigest ?? null;
-  if (goalChanged) {
+  if (goalChanged || (!existingContract && replacementTurn)) {
     goalBoundaryOwnerDigest = lastOwnerAfterGoalEdit ? null : currentOwnerDigest;
   } else if (goalBoundaryOwnerDigest && currentOwnerDigest !== goalBoundaryOwnerDigest) {
     goalBoundaryOwnerDigest = null;
   }
   const ownerTextIsFreshForGoal = (!goalChanged && (!goalBoundaryOwnerDigest || currentOwnerDigest !== goalBoundaryOwnerDigest))
     || lastOwnerAfterGoalEdit;
-  const turnsToReplay = goalChanged
-    ? postEditOwnerTurns
-    : !existingContract
-      ? ownerTurns
-      : (ownerTextIsFreshForGoal ? selectUnprocessedOwnerTurns(ownerTurns, existingContract) : []);
+  const turnsToReplay = (replacementTurn && replacementIsNew)
+    ? postReplacementTurns
+    : goalChanged
+      ? postEditOwnerTurns
+      : !existingContract
+        ? ownerTurns
+        : (ownerTextIsFreshForGoal ? selectUnprocessedOwnerTurns(ownerTurns, existingContract) : []);
   const freshOwnerTurnsText = turnsToReplay.map((t) => t.text).join("\n");
+  const freshOwnerScopeText = (goalChanged || (replacementTurn && replacementIsNew))
+    ? freshOwnerTurnsText
+    : (ownerTextIsFreshForGoal ? (freshOwnerTurnsText || latestOwnerText) : "");
 
   const followupAddsShipping = Boolean(
     ownerTextIsFreshForGoal
@@ -1459,7 +1562,7 @@ export function deriveGoalContract(
 
   const featureFlagRollout = goalChanged
     ? hasAffirmativeSentenceMatch(intentForWorkflow, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
-    : Boolean(existingContract?.featureFlagRollout || hasAffirmativeSentenceMatch(intentForWorkflow, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE) || (ownerTextIsFreshForGoal && hasAffirmativeSentenceMatch(freshOwnerTurnsText || latestOwnerText, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE)));
+    : Boolean(existingContract?.featureFlagRollout || hasAffirmativeSentenceMatch(intentForWorkflow, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE) || (freshOwnerScopeText && hasAffirmativeSentenceMatch(freshOwnerScopeText, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE)));
   const explicitPublicSubmitNow = hasAffirmativeSentenceMatch(intentForWorkflow, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
     && !(INTERNAL_TESTFLIGHT_ONLY_RE.test(intentForWorkflow) && !STORE_SUBMIT_MILESTONE_RE.test(intentForWorkflow));
   const followupPublicSubmitNow = Boolean(
@@ -1472,7 +1575,7 @@ export function deriveGoalContract(
   const storeTargets = [...new Set([
     ...(goalChanged ? [] : (Array.isArray(existingContract?.storeTargets) ? existingContract.storeTargets : [])),
     ...extractRequestedStoreTargets(intentForWorkflow),
-    ...(ownerTextIsFreshForGoal ? extractRequestedStoreTargets(freshOwnerTurnsText || latestOwnerText) : [])
+    ...(freshOwnerScopeText ? extractRequestedStoreTargets(freshOwnerScopeText) : [])
   ])].sort();
   const testflightOnly = goalChanged
     ? (!requiresPublicStoreReview && /\btestflight\b/i.test(intentForWorkflow))
@@ -1522,12 +1625,14 @@ export function deriveGoalContract(
       prodDeployAuthorized: Boolean(existingContract.prodDeployAuthorized)
     };
   if (!existingContract || goalChanged) {
-    const baselineText = [
-      activeGoal?.goal,
-      activeGoal?.doneCriteria,
-      !activeGoal?.goal ? indexedSession?.meta?.initialOwnerPrompt : null,
-      !activeGoal?.goal ? indexedSession?.goal : null
-    ].filter(Boolean).join("\n");
+    const baselineText = replacementTurn
+      ? replacementTurn.replacementGoal
+      : [
+        activeGoal?.goal,
+        activeGoal?.doneCriteria,
+        !activeGoal?.goal ? indexedSession?.meta?.initialOwnerPrompt : null,
+        !activeGoal?.goal ? indexedSession?.goal : null
+      ].filter(Boolean).join("\n");
     if (baselineText) {
       scopeState = applyOwnerInstructionTurn(scopeState, baselineText, { isBaseline: true });
     }
@@ -1549,7 +1654,7 @@ export function deriveGoalContract(
     deployAuthorized
   } = scopeState;
   const deployApprovedAt = (goalChanged || deployRevoked) ? null : (existingContract?.deployApprovedAt ?? null);
-  const prodTargetScopeText = [deployScopeText, ownerTextIsFreshForGoal ? (freshOwnerTurnsText || latestOwnerText) : ""].filter(Boolean).join("\n");
+  const prodTargetScopeText = [deployScopeText, freshOwnerScopeText].filter(Boolean).join("\n");
   const requiresProdDeploy = stagingOnlyNarrowed
     ? false
     : (goalChanged
@@ -1587,7 +1692,7 @@ export function deriveGoalContract(
     /\b(?:existing|current|already[- ]deployed|deployed|staging|prod(?:uction)?|live)\s+(?:deployed\s+)?(?:staging\s+|prod(?:uction)?\s+)?(?:build|environment|env|deployment|release)\b/gi,
     " "
   );
-  const hasAnyPrLink = Boolean(pr?.ref || existingContract?.prRef || (Array.isArray(thread?.prRefs) && thread.prRefs.length > 0));
+  const hasAnyPrLink = Boolean(pr?.ref || (!goalChanged && existingContract?.prRef) || (Array.isArray(thread?.prRefs) && thread.prRefs.length > 0));
   const isQaOnlyExistingBuild = !requiresProdDeploy
     && !hasAnyPrLink
     && qaOnlyExistingEnvRe.test(intentForWorkflow)
@@ -1599,11 +1704,11 @@ export function deriveGoalContract(
   const latestReport = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "");
   const currentReportDigest = reportDigestFor(thread, latestReport);
 
-  // Guard against re-importing a pre-edit agent report after an authoritative goal edit.
+  // Guard against re-importing a pre-edit agent report after an authoritative goal edit or explicit task replacement.
   const reportAt = reportTimestampFor(thread);
   const lastAgentAtMs = Date.parse(reportAt ?? "") || 0;
   let goalBoundaryReportDigest = existingContract?.goalBoundaryReportDigest ?? null;
-  if (goalChanged) {
+  if (goalChanged || (!existingContract && replacementTurn)) {
     if (
       (existingContract?.lastReportDigest && currentReportDigest === existingContract.lastReportDigest)
       || (goalUpdatedAtMs > 0 && lastAgentAtMs > 0 && lastAgentAtMs <= goalUpdatedAtMs)
@@ -2136,14 +2241,14 @@ export function deriveGoalContract(
     threadKey: thread.key,
     title: cleanLine(thread?.title || thread?.workspace || thread.key, 120),
     repo: thread?.repo ?? activeGoal?.repo ?? pr?.repo ?? existingContract?.repo ?? null,
-    prRef: pr?.ref ?? activeGoal?.prRef ?? thread?.prRefs?.[0] ?? existingContract?.prRef ?? null,
+    prRef: pr?.ref ?? activeGoal?.prRef ?? thread?.prRefs?.[0] ?? (goalChanged ? null : (existingContract?.prRef ?? null)),
     goal: anchoredGoal,
     ...(rawAnchoredGoal.length > 360 ? { rawGoal: rawAnchoredGoal } : {}),
     goalDigest,
     doneCriteria: cleanLine(
       activeGoal?.doneCriteria && !/^Owner evidence confirms the requested outcome/i.test(activeGoal.doneCriteria)
         ? activeGoal.doneCriteria
-        : existingContract?.doneCriteria
+        : (!goalChanged ? existingContract?.doneCriteria : null)
           || (workflowKind === "ship_and_qa"
             ? `Complete implementation, CI/review, owner-approved merge, deploy, QA verification, and fix any QA bugs${featureFlagRollout ? " before asking owner to enable the feature flag globally" : ""}.`
             : workflowKind === "training_benchmark"
@@ -2156,8 +2261,9 @@ export function deriveGoalContract(
     workflowKind,
     stages,
     currentStage: resetDoneStatus ? stages[0] : (existingContract?.currentStage ?? stages[0]),
-    goalUpdatedAt: activeGoal?.goalUpdatedAt ?? existingContract?.goalUpdatedAt ?? null,
+    goalUpdatedAt: effectiveGoalUpdatedAt,
     goalReplaced,
+    lastReplacementTurnKey: replacementTurn?.turn?.key ?? (goalChanged ? null : (existingContract?.lastReplacementTurnKey ?? null)),
     milestones,
     featureFlagRollout,
     requiresPublicStoreReview,
@@ -2993,30 +3099,6 @@ export function evaluateGoalCompletion(
     });
   }
 
-  // Sub-step finished on an unfinished non-PR goal (e.g. "Finished the refresh" with no full-goal completion signal).
-  const fullGoalConfirmed = Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, FULL_GOAL_DONE_RE);
-  if (Boolean(effectiveText) && SUBSTEP_FINISH_RE.test(effectiveText) && !fullGoalConfirmed && !CI_VERIFIED_RE.test(effectiveText)) {
-    if (reportOnlyScope) {
-      return {
-        verdict: "waiting",
-        scopeRestricted: true,
-        currentStage: contract.currentStage,
-        openMilestones,
-        reason: "sub-step follow-up held under owner's report-only scope"
-      };
-    }
-    return makeContinuationOrEscalate(contract, {
-      currentStage: contract.currentStage,
-      nextStage: localOnlyScope
-        ? "verify_local"
-        : (contract.workflowKind === "training_benchmark" ? "train_and_eval" : "execute_goal"),
-      openMilestones: permittedOpenMilestones,
-      maxContinuations,
-      localOnlyScope,
-      reason: "completed an intermediate sub-step without verifying overall goal completion"
-    });
-  }
-
   const linkedPrNotReady = Boolean(
     !localOnlyScope
     && (
@@ -3030,6 +3112,61 @@ export function evaluateGoalCompletion(
     || (Boolean(effectiveText) && hasUnresolvedTestFailuresIn(effectiveText))
     || (Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText))
     || (Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText));
+
+  // Sub-step finished on an unfinished goal (e.g. "Finished the refresh" on a training
+  // goal, "I fixed the bug" on an unverified code_pr goal, or a multi-step goal with
+  // follow-on work). Require actual evidence of outstanding scope or unfinished work so
+  // single-step check requests (e.g. "Check the service status." -> "Finished the check.
+  // The service is healthy.") are never restarted.
+  const goalScopeText = String(contract.rawGoal || contract.goal || "");
+  const hasMultiStepOrFollowOnGoal = Boolean(
+    MULTI_STEP_GOAL_RE.test(goalScopeText)
+    || findAllUnapprovedRedLineActions(goalScopeText, { allowProdDeploy: Boolean(contract.prodDeployAuthorized) }).length > 0
+  );
+  const hasUnverifiedCodeFixSubstep = Boolean(
+    effectiveText
+    && contract.workflowKind === "code_pr"
+    && CODE_FIX_SUBSTEP_RE.test(effectiveText)
+    && (localOnlyScope || !pr || pr.state !== "MERGED")
+  );
+  const hasOutstandingScopeForSubstep = Boolean(
+    contract.workflowKind === "training_benchmark"
+    || hasPendingMandatoryStage
+    || proseHasUnfinishedWork
+    || hasMultiStepOrFollowOnGoal
+    || hasUnverifiedCodeFixSubstep
+  );
+  const fullGoalConfirmed = Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, FULL_GOAL_DONE_RE);
+  if (
+    Boolean(effectiveText)
+    && SUBSTEP_FINISH_RE.test(effectiveText)
+    && hasOutstandingScopeForSubstep
+    && !fullGoalConfirmed
+    && !CI_VERIFIED_RE.test(effectiveText)
+  ) {
+    if (reportOnlyScope) {
+      return {
+        verdict: "waiting",
+        scopeRestricted: true,
+        currentStage: contract.currentStage,
+        openMilestones,
+        reason: "sub-step follow-up held under owner's report-only scope"
+      };
+    }
+    return makeContinuationOrEscalate(contract, {
+      currentStage: contract.currentStage,
+      nextStage: localOnlyScope
+        ? "verify_local"
+        : (contract.workflowKind === "training_benchmark"
+          ? "train_and_eval"
+          : (hasUnverifiedCodeFixSubstep ? "implement_and_verify" : "execute_goal")),
+      openMilestones: permittedOpenMilestones,
+      maxContinuations,
+      localOnlyScope,
+      reason: "completed an intermediate sub-step without verifying overall goal completion"
+    });
+  }
+
   if (fullGoalConfirmed && openMilestones.length === 0 && !hasPendingMandatoryStage && !proseHasUnfinishedWork) {
     return {
       verdict: "verified_done",

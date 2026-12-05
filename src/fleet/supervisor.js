@@ -66,7 +66,13 @@ import * as github from "./sources/github.js";
 import { PrReadCache } from "./pr-read-cache.js";
 import * as processes from "./sources/processes.js";
 import { ActiveWorkManager, classifyOperationalBlockerDomain } from "./active-work.js";
-import { GoalContractStore, evaluateGoalCompletion } from "./goal-contract.js";
+import {
+  APPROVAL_DEPENDENT_PREFIX_RE,
+  APPROVAL_DEPENDENT_SUFFIX_RE,
+  GoalContractStore,
+  evaluateGoalCompletion,
+  hasAffirmativeDeployAuthorization
+} from "./goal-contract.js";
 import { HistoryPrecedentMiner } from "./history-precedent-miner.js";
 
 const MIN = 60_000;
@@ -409,8 +415,17 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
 
 // pending: the judge has not read the chat (a failure, the per-scan cap), so
 // its open question for this thread stays.
-function judgeWait(decision, reason, pending = true) {
-  return { ...decision, action: "wait", message: null, route: null, notBefore: null, reason, judgePending: pending };
+function judgeWait(decision, reason, pending = true, extra = null) {
+  return {
+    ...decision,
+    action: "wait",
+    message: null,
+    route: null,
+    notBefore: null,
+    reason,
+    judgePending: pending,
+    ...(extra ?? {})
+  };
 }
 
 // A resume of a stopped or capped turn goes before merge-ready chatter.
@@ -5929,10 +5944,14 @@ export class FleetSupervisor {
       const activeGoalAllowsAutoContinue = !activeGoal
         || (activeGoal.permittedNudges === "resume_owner" && goalAcceptsAutoContinuation(activeGoal, started));
 
+      const isJudgeOrGateWait = (d) => d.threadKey === thread.key
+        && d.action === "wait"
+        && (d.judgeOutcome === "wait" || /^(?:judge|decisions):\s/i.test(String(d.reason ?? "")));
+
       if (verdict.verdict === "continue_goal") {
         if (!activeGoalAllowsAutoContinue) continue;
         if (this.mode !== "auto" || !allowsAutonomousPaseoAction(thread, config)) continue;
-        if (decisions.some((d) => d.threadKey === thread.key && d.action === "wait" && /^judge:\s/i.test(String(d.reason ?? "")))) continue;
+        if (decisions.some(isJudgeOrGateWait)) continue;
         const ledger = store.ledgerFor(thread.key);
         if (isOwnerHoldActive(ledger)) {
           removeGenericGoalContinuation(thread.key);
@@ -5984,7 +6003,7 @@ export class FleetSupervisor {
       // mined owner workflow habits (e.g. after-fix verify/PR, QA bugfix loop)
       // while honoring ActiveWork permissions, cooldowns, and Hard Red Lines.
       if (verdict.verdict === "waiting" && contract.autoContinue && !contract.ownerStoppedContinuation && !verdict.scopeRestricted && !verdict.staleReport && activeGoalAllowsAutoContinue && this.mode === "auto" && allowsAutonomousPaseoAction(thread, config)) {
-        if (decisions.some((d) => d.threadKey === thread.key && (SENDING.has(d.action) || (d.action === "wait" && /^judge:\s/i.test(String(d.reason ?? "")))))) continue;
+        if (decisions.some((d) => d.threadKey === thread.key && (SENDING.has(d.action) || isJudgeOrGateWait(d)))) continue;
         const ledger = store.ledgerFor(thread.key);
         if (isOwnerHoldActive(ledger)) {
           removeGenericGoalContinuation(thread.key);
@@ -7462,26 +7481,53 @@ export class FleetSupervisor {
       const answerStr = String(answer ?? "");
       const approvalNegatedPrefixRe = /\b(?:do\s+not|don['’]?t|never|not(?:\s+(?:yet|ready|able|going|willing))?(?:\s+to)?|cannot|can['’]?t|couldn['’]?t|won['’]?t|will\s+not|wouldn['’]?t|would\s+not|shouldn['’]?t|should\s+not|unable\s+to|refus(?:e|ing)\s+to|declin(?:e|ing)\s+to|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:to|before|on|for)|defer(?:ring)?|delay(?:ing)?|postpon(?:e|ing)|block(?:ing)?|prevent(?:ing)?|stop(?:ping)?|skip(?:ping)?|avoid(?:ing)?|cancel(?:ling|ing)?|deny(?:ing)?|reject(?:ing)?|no)\b/i;
       const approvalNegatedSuffixRe = /\b(?:is\s+not|are\s+not|isn['’]?t|aren['’]?t|was\s+not|wasn['’]?t|not(?:\s+yet)?\s+(?:approved|authorized|permitted|allowed|ready|ok|okay|cleared|confirmed)|unapproved|unauthorized|denied|rejected|blocked|cancelled|canceled|aborted|deferred|postponed|held|on\s+hold|paused|stopped|skipped|vetoed|prohibited|forbidden|disallowed|(?:must|should|needs?\s+to)\s+wait)\b/i;
+      const conditionalSubjectPrefixRe = /\b(?:only\s+)?(?:after|once|when|if|until|unless)\s+(?:i|you|owner)\s+(?:explicitly\s+)?$/i;
       const answerClauses = answerStr
         .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|although|while)\b\s*/i)
         .map((c) => c.trim())
         .filter(Boolean);
-      const hasAffirmativeClause = (targetRe) => answerClauses.some((clause) => {
-        const m = targetRe.exec(clause);
-        if (!m) return false;
-        const before = clause.slice(0, m.index);
-        const after = clause.slice(m.index + m[0].length);
-        return !approvalNegatedPrefixRe.test(before) && !approvalNegatedSuffixRe.test(after);
-      });
+      const answerSentences = answerStr
+        .split(/\r?\n|(?<=[.!?])\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
       const clauseDeniesAction = (clause, actionRe) => {
         const m = actionRe.exec(clause);
         if (!m) return false;
         const before = clause.slice(0, m.index);
         const after = clause.slice(m.index + m[0].length);
-        return approvalNegatedPrefixRe.test(before) || approvalNegatedSuffixRe.test(after);
+        return approvalNegatedPrefixRe.test(before)
+          || approvalNegatedSuffixRe.test(after)
+          || APPROVAL_DEPENDENT_PREFIX_RE.test(before)
+          || APPROVAL_DEPENDENT_SUFFIX_RE.test(after)
+          || conditionalSubjectPrefixRe.test(before.trim());
       };
       const stagingAffirmative = answerClauses.some((clause) => /\bdeploy(?:ing|ment)?\b/i.test(clause) && /\bstaging\b/i.test(clause) && !clauseDeniesAction(clause, /\bdeploy(?:ing|ment)?\b/i));
-      const deployDenied = answerClauses.some((clause) => {
+      const sentenceWithholdsApproval = !stagingAffirmative && answerSentences.some((sentence) => {
+        const m = /\b(?:deploy(?:ing|ment)?|ship(?:ping)?|promot(?:e|ing)|releas(?:e|ing)|prod(?:uction)?|approv(?:e|ed|ing|al))\b/i.exec(sentence);
+        if (!m) return false;
+        const before = sentence.slice(Math.max(0, m.index - 80), m.index);
+        const after = sentence.slice(m.index + m[0].length, m.index + m[0].length + 120);
+        return APPROVAL_DEPENDENT_PREFIX_RE.test(before)
+          || APPROVAL_DEPENDENT_SUFFIX_RE.test(after)
+          || conditionalSubjectPrefixRe.test(before.trim());
+      });
+      const hasAffirmativeClause = (targetRe) => answerClauses.some((clause) => {
+        const m = targetRe.exec(clause);
+        if (!m) return false;
+        const before = clause.slice(0, m.index);
+        const after = clause.slice(m.index + m[0].length);
+        if (
+          approvalNegatedPrefixRe.test(before)
+          || approvalNegatedSuffixRe.test(after)
+          || APPROVAL_DEPENDENT_PREFIX_RE.test(before)
+          || APPROVAL_DEPENDENT_SUFFIX_RE.test(after)
+          || conditionalSubjectPrefixRe.test(before.trim())
+        ) {
+          return false;
+        }
+        return !sentenceWithholdsApproval;
+      });
+      const deployDenied = sentenceWithholdsApproval || answerClauses.some((clause) => {
         if (stagingAffirmative && /\bprod(?:uction)?\b/i.test(clause) && !/\bstaging\b/i.test(clause)) return false;
         if (clauseDeniesAction(clause, /\b(?:deploy(?:ing|ment)?|ship(?:ping)?|promote|release|approv(?:e|ed|ing|al))\b/i)) return true;
         return /\bno\s+(?:deploy(?:ment)?|ship(?:ping)?|prod(?:uction)?\s+deploy(?:ment)?|approval)\b/i.test(clause);
@@ -7489,11 +7535,16 @@ export class FleetSupervisor {
       const prodDeployDenied = deployDenied || answerClauses.some((clause) => {
         if (/\b(?:staging\s+only|only\s+(?:to\s+)?staging)\b/i.test(clause)) return true;
         return clauseDeniesAction(clause, /\bprod(?:uction)?\b/i);
-      });
+      }) || (/\bprod(?:uction)?\b/i.test(answerStr) && !hasAffirmativeDeployAuthorization(answerStr, /\bprod(?:uction)?\b/i));
       const nonDeployContinueAffirmative = hasAffirmativeClause(/\b(?:resume|unblocked|keep\s+going|continue|retry|enable|submit|yes|go|approv(?:e|ed))\b/i);
-      const deployAffirmative = !deployDenied && hasAffirmativeClause(/\bdeploy(?:ing|ment)?\b/i);
-      const hardRefusal = /\b(?:pause|stop|skip|later|no|dismiss|hold|keep\s+staged|cannot|can['’]?t|won['’]?t|unable\s+to|refus(?:e|ing)|declin(?:e|ing)|defer(?:ring)?|postpon(?:e|ing)|not\s+(?:yet|ready|approved|authorized)|unapproved|unauthorized|denied|rejected|vetoed)\b/i.test(answerStr)
-        && !stagingAffirmative;
+      const explicitProdMention = /\bprod(?:uction)?\b/i.test(answerStr);
+      const deployAuthorizedByText = hasAffirmativeDeployAuthorization(answerStr, /\bdeploy(?:ing|ment)?\b/i);
+      const prodAuthorizedByText = hasAffirmativeDeployAuthorization(answerStr, /\bprod(?:uction)?\b/i);
+      const deployAffirmative = !deployDenied && (stagingAffirmative || deployAuthorizedByText);
+      const hardRefusal = (
+        /\b(?:pause|stop|skip|later|no|dismiss|hold|keep\s+staged|cannot|can['’]?t|won['’]?t|unable\s+to|refus(?:e|ing)|declin(?:e|ing)|defer(?:ring)?|postpon(?:e|ing)|not\s+(?:yet|ready|approved|authorized)|unapproved|unauthorized|denied|rejected|vetoed)\b/i.test(answerStr)
+        || sentenceWithholdsApproval
+      ) && !stagingAffirmative;
       const currentContract = this.goalContracts?.get?.(key) ?? null;
       const questionGoalDigest = question.meta?.goalDigest ? String(question.meta.goalDigest) : null;
       const questionGoalUpdatedAt = question.meta?.goalUpdatedAt ? String(question.meta.goalUpdatedAt) : null;
@@ -7515,14 +7566,21 @@ export class FleetSupervisor {
       ) {
         this.store.resetAttempts(key);
         this.store.resetContinuationBudgets(key);
-        const authorizeDeploy = !deployDenied && (question.meta?.ownerGate === "deploy_approval" || deployAffirmative);
+        const authorizeDeploy = !deployDenied && (
+          stagingAffirmative
+          || deployAuthorizedByText
+          || (question.meta?.ownerGate === "deploy_approval" && nonDeployContinueAffirmative && (!explicitProdMention || prodAuthorizedByText))
+        );
         const questionTargetsProd = question.meta?.ownerGate === "deploy_approval"
           && (question.meta?.requiresProdDeploy === true || question.meta?.requiresProdDeploy === "true" || /\bprod(?:uction)?\b/i.test(`${question.body ?? ""} ${question.headline ?? ""}`));
         const answerRestrictsToStaging = /\bstaging\b/i.test(answerStr) && !/\bprod(?:uction)?\b/i.test(answerStr);
         const authorizeProdDeploy = authorizeDeploy
           && !prodDeployDenied
           && !answerRestrictsToStaging
-          && (/\bprod(?:uction)?\b/i.test(answerStr) || (questionTargetsProd && nonDeployContinueAffirmative));
+          && (
+            prodAuthorizedByText
+            || (!explicitProdMention && questionTargetsProd && nonDeployContinueAffirmative)
+          );
         this.goalContracts?.resetContinuations?.(key, {
           authorizeDeploy,
           authorizeProdDeploy,
@@ -8131,7 +8189,7 @@ export class FleetSupervisor {
                 reason: gv.reason
               });
             }
-            item.decision = judgeWait(item.decision, `decisions: ${gv.reason}`, false);
+            item.decision = judgeWait(item.decision, `decisions: ${gv.reason}`, false, { judgeOutcome: "wait", judgeSource: "decisions" });
             continue;
           }
           if (!judgeEnabled && gv.action === "ask-owner") {
@@ -8284,14 +8342,14 @@ export class FleetSupervisor {
   // A verdict turned into the thread's decision.
   applyJudgeVerdict(item, verdict) {
     const { decision, thread } = item;
-    if (verdict.action === "wait") return judgeWait(decision, `judge: ${verdict.reason}`, false);
+    if (verdict.action === "wait") return judgeWait(decision, `judge: ${verdict.reason}`, false, { judgeOutcome: "wait", judgeSource: "judge" });
     if (verdict.action === "send") {
       // Establish unfinished work before surfacing an unavailable route.
       if (decision.deferredRouteDecision) return { ...decision.deferredRouteDecision, judged: true, reason: `${decision.deferredRouteDecision.reason}; judge: ${verdict.reason}` };
       const messageHash = shortHash(verdict.message);
       // The same words as the last send, with no reply since, is noise.
       const repeat = repeatsLastSend(thread, item.ledger, messageHash);
-      if (repeat) return judgeWait(decision, `judge: same message sent at ${repeat.clock}; no reply since`, false);
+      if (repeat) return judgeWait(decision, `judge: same message sent at ${repeat.clock}; no reply since`, false, { judgeOutcome: "wait", judgeSource: "judge" });
       // judged: read in this scan, so act() may send it in Auto.
       return { ...decision, message: verdict.message, messageHash, judged: true, reason: `${decision.reason}; judge: ${verdict.reason}` };
     }

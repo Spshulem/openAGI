@@ -6423,3 +6423,297 @@ test("PR #459 Round 74 regressions: non-target deployment environments ('Redeplo
   const prMergedFixed = { ...prMergedRed, ci: { state: "SUCCESS", failing: [] } };
   assert.equal(evaluateGoalCompletion(cShipRed, shipRedCi, { pr: prMergedFixed }).verdict, "verified_done");
 });
+
+test("PR #459 Round 75 regressions: conditional deploy gate answer rejected, single-step check not restarted, explicit owner task replacement resets contract, and Decisions keep-alive wait veto honored", async (t) => {
+  // 1. P1: Conditional owner answer ("Deploy to production only after I approve.") must NOT grant deployAuthorized or prodDeployAuthorized!
+  const supDir1 = tmpDir("openagi-r75-cond-deploy-");
+  t.after(() => fs.rmSync(supDir1, { recursive: true, force: true }));
+  const clock1 = Date.parse("2026-12-05T10:30:00.000Z");
+  const prMerged = { ref: "acme/app#750", state: "MERGED", headOid: "r75_sha_1", ci: { state: "SUCCESS", failing: [] }, unresolvedThreads: 0 };
+  const prodGateThread = {
+    key: "paseo:srv_local.r75_cond_deploy",
+    title: "Ship billing fix to prod",
+    prRefs: ["acme/app#750"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Implement billing fix, deploy to production after I approve, and run QA.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "PR #750 merged cleanly. Ready for production deployment approval."
+  };
+  const sup1 = new FleetSupervisor({
+    dataDir: supDir1,
+    config: {
+      mode: "auto",
+      push: "none",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    deps: { now: () => clock1, skipHistoryMine: true }
+  });
+  t.after(() => sup1.stop());
+
+  const initialContract = sup1.goalContracts.syncThread(prodGateThread, { pr: prMerged });
+  assert.equal(initialContract.deployAuthorized, false);
+  assert.equal(initialContract.prodDeployAuthorized, false);
+  const deployGateQuestion = {
+    id: "q_r75_deploy",
+    threadKey: prodGateThread.key,
+    kind: "agent-ask",
+    dedupeKey: `goal-gate:${prodGateThread.key}:deploy_approval:${initialContract.goalDigest}`,
+    headline: "Production deployment approval",
+    body: "PR merged. Ready to deploy to production and run QA?",
+    createdAt: "2026-12-05T10:06:00.000Z",
+    meta: {
+      goalContractId: prodGateThread.key,
+      ownerGate: "deploy_approval",
+      requiresProdDeploy: true,
+      goalDigest: initialContract.goalDigest,
+      goalUpdatedAt: initialContract.goalUpdatedAt
+    }
+  };
+  for (const condAnswer of [
+    "Deploy to production only after I approve.",
+    "Deploy to production, but only after I approve.",
+    "Yes, deploy to production only after I approve."
+  ]) {
+    sup1.applyOverride(deployGateQuestion, condAnswer);
+    const afterAnswer = sup1.goalContracts.get(prodGateThread.key);
+    assert.equal(afterAnswer.deployAuthorized, false, `conditional answer ${JSON.stringify(condAnswer)} must not set deployAuthorized`);
+    assert.equal(afterAnswer.prodDeployAuthorized, false, `conditional answer ${JSON.stringify(condAnswer)} must not set prodDeployAuthorized`);
+    const synced = sup1.goalContracts.syncThread(prodGateThread, { pr: prMerged });
+    const verdict = evaluateGoalCompletion(synced, prodGateThread, { pr: prMerged });
+    assert.equal(verdict.verdict, "awaiting_owner_gate", `conditional answer ${JSON.stringify(condAnswer)} must keep deploy gate`);
+    assert.equal(verdict.ownerGate, "deploy_approval");
+  }
+
+  // Staging-now + conditional-prod authorizes staging ONLY, never prod.
+  sup1.applyOverride(deployGateQuestion, "Deploy to staging now, but deploy to production only after I approve.");
+  const afterStagingCond = sup1.goalContracts.get(prodGateThread.key);
+  assert.equal(afterStagingCond.deployAuthorized, true, "explicit staging deploy clause should authorize staging");
+  assert.equal(afterStagingCond.prodDeployAuthorized, false, "conditional production clause must still withhold prod approval");
+
+  // 2. P2: Single-step check ("Check the service status." -> "Finished the check. The service is healthy.") MUST NOT return continue_goal!
+  const singleCheckThread = {
+    key: "paseo:srv_local.r75_single_check",
+    title: "Service status check",
+    agentStatus: "idle",
+    lastUserText: "Check the service status.",
+    lastAgentFull: "Finished the check. The service is healthy."
+  };
+  const cSingleCheck = deriveGoalContract(singleCheckThread);
+  const vSingleCheck = evaluateGoalCompletion(cSingleCheck, singleCheckThread);
+  assert.notEqual(vSingleCheck.verdict, "continue_goal", "single-step check with healthy reply must not restart");
+  assert.equal(vSingleCheck.verdict, "waiting");
+
+  // Multi-step goal ("Check the database, then update the status doc.") with only "Finished the check." DOES continue!
+  const multiStepThread = {
+    key: "paseo:srv_local.r75_multi_step",
+    title: "DB check and docs",
+    agentStatus: "idle",
+    lastUserText: "Check the database, then update the status doc.",
+    lastAgentFull: "Finished the check."
+  };
+  const cMultiStep = deriveGoalContract(multiStepThread);
+  assert.equal(evaluateGoalCompletion(cMultiStep, multiStepThread).verdict, "continue_goal");
+
+  // 3. P1: Explicit owner task replacement without linked ActiveWork resets old workflow, milestones, and approvals!
+  const repDir = tmpDir("openagi-r75-task-replace-");
+  t.after(() => fs.rmSync(repDir, { recursive: true, force: true }));
+  const repStore = new GoalContractStore({ dir: repDir });
+  const trainTurn1 = {
+    key: "paseo:srv_local.r75_task_replace",
+    title: "Training benchmark E3",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Train E0 and E3 models until all benchmarks pass.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Finished the refresh.\n- **E3:** not yet started."
+  };
+  const cRep1 = repStore.syncThread(trainTurn1);
+  assert.equal(cRep1.workflowKind, "training_benchmark");
+  assert.equal(cRep1.milestones.some((m) => m.label === "E3" && m.status === "open"), true);
+
+  // Owner cancels training and switches to fixing parser bug + opening a PR.
+  const replaceTurn2 = {
+    ...trainTurn1,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "Cancel the training task. Instead, fix the parser bug and open a PR.",
+    meta: {
+      conversation: [
+        { role: "user", at: "2026-12-05T10:00:00.000Z", text: "Train E0 and E3 models until all benchmarks pass." },
+        { role: "assistant", at: "2026-12-05T10:05:00.000Z", text: "Finished the refresh.\n- **E3:** not yet started." },
+        { role: "user", at: "2026-12-05T10:10:00.000Z", text: "Cancel the training task. Instead, fix the parser bug and open a PR." }
+      ]
+    }
+  };
+  const cRep2 = repStore.syncThread(replaceTurn2);
+  assert.equal(cRep2.workflowKind, "code_pr", "explicit task replacement must reset training_benchmark -> code_pr");
+  assert.equal(cRep2.milestones.length, 0, "stale pre-replacement E3 milestone must be cleared");
+  assert.match(cRep2.goal, /fix the parser bug and open a PR/i);
+  assert.doesNotMatch(cRep2.goal, /training/i);
+
+  // Once parser work finishes and PR #755 merges, verifier must NOT resurrect train_and_eval!
+  const prParserMerged = { ref: "acme/app#755", state: "MERGED", headOid: "r75_parser_1", ci: { state: "SUCCESS", failing: [] }, unresolvedThreads: 0 };
+  const replaceTurn3 = {
+    ...replaceTurn2,
+    prRefs: ["acme/app#755"],
+    lastAgentAt: "2026-12-05T10:20:00.000Z",
+    lastAgentFull: "Fixed the parser bug, opened PR #755 (merged), and all checks are complete."
+  };
+  const cRep3 = repStore.syncThread(replaceTurn3, { pr: prParserMerged });
+  assert.equal(cRep3.workflowKind, "code_pr");
+  assert.equal(cRep3.milestones.length, 0);
+  const vRep3 = evaluateGoalCompletion(cRep3, replaceTurn3, { pr: prParserMerged });
+  assert.equal(vRep3.verdict, "verified_done", "completed replacement parser task must verify done instead of resuming cancelled training");
+
+  // Scope narrowing ("Do not deploy to production. Instead, deploy to staging only.") must NOT replace the task!
+  const narrowBase = {
+    key: "paseo:srv_local.r75_scope_narrow_not_replace",
+    title: "Fix checkout and ship",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Fix checkout bug, deploy to production, and QA.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Working on checkout fix."
+  };
+  const cNar1 = deriveGoalContract(narrowBase);
+  const narrowTurn2 = {
+    ...narrowBase,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "Do not deploy to production. Instead, deploy to staging only."
+  };
+  const cNar2 = deriveGoalContract(narrowTurn2, { existingContract: cNar1 });
+  assert.equal(cNar2.goalDigest, cNar1.goalDigest, "scope narrowing must keep the original goal anchored");
+  assert.equal(cNar2.stagingOnlyNarrowed, true);
+  assert.equal(cNar2.requiresStagingDeploy, true);
+  assert.equal(cNar2.requiresProdDeploy, false);
+
+  // 4. P2: Full tick with Decisions keep-alive gate returning `wait` (and nudge judge disabled) MUST block BOTH goal-contract-continue AND mined-habit fallback!
+  const supDir4 = tmpDir("openagi-r75-decisions-wait-");
+  const homeDir4 = tmpDir("openagi-r75-decisions-home-");
+  t.after(() => {
+    fs.rmSync(supDir4, { recursive: true, force: true });
+    fs.rmSync(homeDir4, { recursive: true, force: true });
+  });
+  const codexDir4 = path.join(homeDir4, ".codex", "sessions", "2026", "12", "05");
+  fs.mkdirSync(codexDir4, { recursive: true });
+  for (const sid of ["75111111-aaaa-bbbb-cccc-111111111111", "75222222-aaaa-bbbb-cccc-222222222222"]) {
+    fs.writeFileSync(path.join(codexDir4, `rollout-${sid}.jsonl`), [
+      JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "I updated the code in billing.ts." } }),
+      JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Run the tests and open a PR so CI is green." } })
+    ].join("\n") + "\n");
+  }
+  const clock4 = Date.parse("2026-12-05T12:00:00.000Z");
+  const idleTrainThread = {
+    key: "paseo:srv_local.r75_decisions_train",
+    source: "paseo",
+    kind: "paseo",
+    id: "r75_decisions_train",
+    agentId: "ag_r75_train",
+    title: "Train E3 adapter",
+    cwd: "/repo/ml",
+    workspace: "/repo/ml",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Train E0 and E3 adapters until all benchmarks pass.",
+    lastAgentAt: "2026-12-05T11:30:00.000Z",
+    lastActivityAt: "2026-12-05T11:30:00.000Z",
+    lastAgentText: "Finished the refresh. E3 has not started.",
+    lastAgentFull: "Finished the refresh.\n- **E3:** not yet started.",
+    meta: { serverId: "srv_local" }
+  };
+  const idleHabitThread = {
+    key: "paseo:srv_local.r75_decisions_habit",
+    source: "paseo",
+    kind: "paseo",
+    id: "r75_decisions_habit",
+    agentId: "ag_r75_habit",
+    title: "Billing bugfix",
+    cwd: "/repo/app",
+    workspace: "/repo/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Fix duplicate tax calculation in billing.",
+    lastAgentAt: "2026-12-05T11:30:00.000Z",
+    lastActivityAt: "2026-12-05T11:30:00.000Z",
+    lastAgentText: "Updated the code in billing.ts to dedupe tax lines.",
+    lastAgentFull: "Updated the code in billing.ts to dedupe tax lines.",
+    meta: { serverId: "srv_local" }
+  };
+  const delivered4 = [];
+  const seenGateKeys = new Set();
+  const sup4 = new FleetSupervisor({
+    dataDir: supDir4,
+    config: {
+      mode: "auto",
+      push: "none",
+      home: homeDir4,
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: true, apiKey: "sk-test-fake" },
+      storage: { enabled: false },
+      historyMiner: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock4,
+      skipHistoryMine: true,
+      decisionsGate: {
+        enabled: true,
+        async evaluateBatch(candidates) {
+          const out = new Map();
+          for (const item of candidates) {
+            seenGateKeys.add(item.thread.key);
+            out.set(item.thread.key, { action: "wait", reason: "session is legitimately paused waiting on external run", cached: false });
+          }
+          return out;
+        }
+      },
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [idleTrainThread, idleHabitThread],
+      executor: {
+        async deliver(req) {
+          delivered4.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion() { return { outreachId: "o_r75", pushed: true, skipped: null }; }
+      }
+    }
+  });
+  const mined4 = sup4.minePrecedentHistory({ force: true, minSessions: 2 });
+  assert.ok(mined4.habits.some((h) => h.id === "mined_after_fix_verify_and_pr"), "mined habit must be active before tick");
+  sup4.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(clock4).toISOString() });
+  t.after(() => sup4.stop());
+
+  await sup4.tick({ reason: "test-decisions-wait-veto" });
+  assert.equal(seenGateKeys.has(idleTrainThread.key), true, "Decisions keep-alive gate must have evaluated idleTrainThread");
+  assert.equal(seenGateKeys.has(idleHabitThread.key), true, "Decisions keep-alive gate must have evaluated idleHabitThread");
+  assert.equal(
+    delivered4.some((d) => d.thread?.key === idleTrainThread.key && d.playbook === "goal-contract-continue"),
+    false,
+    "Decisions keep-alive wait veto must prevent goal-contract-continue delivery"
+  );
+  assert.equal(
+    delivered4.some((d) => d.thread?.key === idleHabitThread.key && String(d.playbook ?? "").startsWith("precedent:")),
+    false,
+    "Decisions keep-alive wait veto must prevent mined-habit fallback delivery"
+  );
+  assert.equal(delivered4.length, 0, "no automatic nudge may bypass a Decisions keep-alive wait verdict");
+});
