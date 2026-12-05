@@ -2201,7 +2201,9 @@ export class FleetSupervisor {
         || siblingThread.meta?.blockedOnOwner === true
         || siblingItem?.classified?.state === "needs-human"
         || siblingItem?.classified?.state === "infra-blocked"
+        || siblingItem?.classified?.state === "waiting-ci"
         || siblingDiag?.kind === "dependency-blocker"
+        || (watch.passiveWatch && !siblingReplyClearedBlocker(watch, siblingThread))
       );
       if (siblingReplyMs <= watch.startedAt) {
         if (isSiblingBlockedOnOwner(siblingThread)) {
@@ -2372,11 +2374,19 @@ export class FleetSupervisor {
       seenCoordKeys.add(d.threadKey);
       coordTargets.push({ blockedKey: d.threadKey, decisionIdx: idx, decision: d });
     }
+    const isPrSettledForEpisode = (prObj, threadObj, itemObj) => {
+      if (itemObj?.classified?.state === "done") return true;
+      if (!prObj || (prObj.state !== "MERGED" && prObj.state !== "CLOSED")) return false;
+      const settledMs = Date.parse(prObj.mergedAt ?? prObj.closedAt ?? "") || 0;
+      const episodeMs = Date.parse(threadObj?.lastAgentAt ?? "") || 0;
+      if (settledMs === 0 || episodeMs === 0) return true;
+      return settledMs >= episodeMs;
+    };
     for (const item of items) {
       const blockedThread = item?.thread;
       const blockedKey = blockedThread?.key;
       if (!blockedKey || seenCoordKeys.has(blockedKey) || attempted.has(blockedKey)) continue;
-      if (item?.pr?.state === "MERGED" || item?.pr?.state === "CLOSED" || item?.classified?.state === "done") continue;
+      if (isPrSettledForEpisode(item?.pr, blockedThread, item)) continue;
       const isDependencySnag = item?.classified?.snag?.kind === "dependency-blocker";
       const isManagedInfraBlocked = item?.classified?.state === "infra-blocked"
         && (item?.classified?.infraKind === "bb3" || item?.classified?.infraKind === "disk-full");
@@ -2443,7 +2453,7 @@ export class FleetSupervisor {
 
       const item = itemByKey.get(blockedKey);
       const itemPr = item?.pr ?? (blockedThread.prRefs?.[0] ? prs.get(blockedThread.prRefs[0]) ?? null : null);
-      if (itemPr?.state === "MERGED" || itemPr?.state === "CLOSED" || item?.classified?.state === "done") {
+      if (isPrSettledForEpisode(itemPr, blockedThread, item)) {
         suppressDependencyNudge(blockedKey, "wait", "blocked work or PR already settled");
         continue;
       }

@@ -2496,4 +2496,139 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
   await relapsedSup.tick({ reason: "test" });
   assert.equal(relapsedDelivered.filter((d) => d.thread.key === relapsedQa.key && d.playbook === "unblock-dependency").length, 0, "later blocked statement in sibling reply must prevent immediate resume");
   assert.equal(relapsedSup.blockerCoordinations.has(relapsedQa.key), true, "relapsed cleanup sibling awaiting owner resume should attach passive watch instead of resuming QA");
+
+  // 12. PR #462 Round 10 regressions:
+  //     a) Session continuing work AFTER an older merged PR (merged 30m ago, new blocker 5m ago) still coordinates!
+  //     b) Passive watch stays held when cleanup sibling finishes turn with background-wait progress update!
+  const postMergeDir = makeTempDir(t, "openagi-r10-postmerge-");
+  const pmClock = Date.parse("2026-12-05T09:00:00.000Z");
+  const pmDelivered = [];
+  const postMergeBlocked = {
+    key: "paseo:srv_1.post_merge_blocked",
+    kind: "paseo",
+    id: "post_merge_blocked",
+    title: "Follow-up after PR #42",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: ["acme/app#42"],
+    agentStatus: "idle",
+    lastUserAt: new Date(pmClock - 20 * MIN).toISOString(),
+    lastUserText: "Continue post-merge verification",
+    lastAgentAt: new Date(pmClock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(pmClock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because origin/main is red.",
+    lastAgentFull: "Cannot proceed because origin/main is red.",
+    meta: { serverId: "srv_1", isLocalHost: true }
+  };
+  const pmMainOwner = {
+    key: "paseo:srv_1.pm_main_owner",
+    kind: "paseo",
+    id: "pm_main_owner",
+    title: "Fix red main-health CI",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(pmClock - 240 * MIN).toISOString(),
+    lastUserText: "Keep main green",
+    lastAgentAt: new Date(pmClock - 40 * MIN).toISOString(),
+    lastActivityAt: new Date(pmClock - 40 * MIN).toISOString(),
+    lastAgentText: "Monitoring main.",
+    meta: { serverId: "srv_1", isLocalHost: true }
+  };
+  const pmSup = new FleetSupervisor({
+    dataDir: postMergeDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { bb3: true, storage: true },
+    deps: {
+      now: () => pmClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [postMergeBlocked, pmMainOwner],
+      fetchPrStates: async () => new Map([["acme/app#42", { ref: "acme/app#42", repo: "acme/app", number: 42, state: "MERGED", mergedAt: new Date(pmClock - 30 * MIN).toISOString() }]]),
+      executor: {
+        async deliver(args) { pmDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => pmSup.stop());
+  await pmSup.tick({ reason: "test" });
+  assert.equal(pmDelivered.filter((d) => d.thread.key === pmMainOwner.key && d.playbook === "blocker-delegate").length, 1, "blocker reported AFTER an older PR merged must still coordinate with main-recovery sibling");
+
+  // Passive watch held across background-wait sibling update ("Cleanup is running in the background. I'll report when it finishes.")
+  const bgDir = makeTempDir(t, "openagi-r10-bgwait-");
+  let bgClock = Date.parse("2026-12-05T10:00:00.000Z");
+  const bgDelivered = [];
+  let bgSib = {
+    ...cleanupSibling,
+    key: "paseo:srv_bb3.bg_cleanup",
+    id: "bg_cleanup",
+    agentStatus: "running",
+    lastAgentAt: new Date(bgClock - 15 * MIN).toISOString(),
+    lastActivityAt: new Date(bgClock - 2 * MIN).toISOString()
+  };
+  const bgQa = {
+    ...qaDiskFull,
+    key: "paseo:srv_mac.bg_qa",
+    id: "bg_qa",
+    lastAgentAt: new Date(bgClock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(bgClock - 10 * MIN).toISOString()
+  };
+  let bgThreads = [bgQa, bgSib];
+  const bgSup = new FleetSupervisor({
+    dataDir: bgDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => bgClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => bgThreads,
+      executor: {
+        async deliver(args) { bgDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => bgSup.stop());
+  await bgSup.tick({ reason: "test" });
+  assert.equal(bgSup.blockerCoordinations.has(bgQa.key), true);
+  bgClock += 5 * MIN;
+  bgSib = {
+    ...bgSib,
+    agentStatus: "idle",
+    lastAgentAt: new Date(bgClock - MIN).toISOString(),
+    lastActivityAt: new Date(bgClock - MIN).toISOString(),
+    lastAgentText: "Cleanup is running in the background. I'll report when it finishes.",
+    lastAgentFull: "Cleanup is running in the background. I'll report when it finishes."
+  };
+  bgThreads = [bgQa, bgSib];
+  await bgSup.tick({ reason: "test" });
+  assert.equal(bgDelivered.filter((d) => d.thread.key === bgQa.key && d.playbook === "unblock-dependency").length, 0, "background-wait progress update must not prematurely resume dependent");
+  assert.equal(bgSup.blockerCoordinations.has(bgQa.key), true, "passive watch must stay retained while sibling awaits background cleanup");
 });
