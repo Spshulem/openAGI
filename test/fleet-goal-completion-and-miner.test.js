@@ -6123,3 +6123,99 @@ test("PR #459 Round 70 regressions: per-environment QA failures invalidate cache
   assert.deepEqual(c4.qaVerifiedEnvs, ["prod", "staging"]);
   assert.equal(evaluateGoalCompletion(c4, dual4).verdict, "verified_done");
 });
+
+test("PR #459 Round 71 regressions: failing linked PR CI holds deploy, and stale goal-gate approval questions cannot authorize a replaced goal", async (t) => {
+  // 1. P1: Merged PR with failing CI ("build", "unit-tests") MUST hold deployment in implement_and_verify even when agent prose omits failures!
+  const prMergedRedCi = {
+    ref: "acme/app#710",
+    state: "MERGED",
+    headOid: "r71_sha_1",
+    ci: { state: "FAILURE", failing: ["build", "unit-tests"] },
+    unresolvedThreads: 0
+  };
+  const redCiThread = {
+    key: "paseo:srv_local.r71_red_ci_deploy",
+    title: "Deploy backend",
+    prRefs: ["acme/app#710"],
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to production and QA, but only after the build and unit tests pass.",
+    lastAgentFull: "PR #710 merged."
+  };
+  const cRed = deriveGoalContract(redCiThread, { pr: prMergedRedCi });
+  const vRed = evaluateGoalCompletion(cRed, redCiThread, { pr: prMergedRedCi });
+  assert.equal(vRed.verdict, "continue_goal");
+  assert.equal(vRed.nextStage, "implement_and_verify", "failing linked PR CI must block advancing to deploy");
+  assert.match(vRed.reason, /build, unit-tests/i);
+
+  // Once linked PR CI is green, deployment advances normally.
+  const prMergedGreenCi = { ...prMergedRedCi, ci: { state: "SUCCESS", failing: [] } };
+  const vGreen = evaluateGoalCompletion(cRed, redCiThread, { pr: prMergedGreenCi });
+  assert.equal(vGreen.verdict, "continue_goal");
+  assert.equal(vGreen.nextStage, "deploy");
+
+  // 2. P1: Answering an old backend deploy-approval question AFTER replacing the ActiveWork goal with a frontend prod deploy must NOT authorize the frontend goal!
+  const supDir = tmpDir("openagi-r71-goal-bound-gate-");
+  t.after(() => fs.rmSync(supDir, { recursive: true, force: true }));
+  const clock = Date.parse("2026-12-05T10:30:00.000Z");
+  const prMerged = { ref: "acme/app#711", state: "MERGED", headOid: "r71_sha_2", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const thread = {
+    key: "paseo:srv_local.r71_replaced_gate",
+    kind: "paseo",
+    id: "r71_replaced_gate",
+    title: "Deploy service",
+    workspace: "/tmp/app",
+    repo: "acme/app",
+    prRefs: ["acme/app#711"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastActivityAt: "2026-12-05T10:05:00.000Z",
+    lastUserText: "Deploy the backend to production only after I approve, and QA.",
+    lastAgentText: "PR #711 merged into main.",
+    lastAgentFull: "PR #711 merged into main.",
+    meta: { serverId: "srv_local", historyKnown: true }
+  };
+  const sup = makeSupervisor(t, supDir, { threads: [thread], clock });
+  sup.activeWork.trackWork({
+    project: "app",
+    goal: "Deploy the backend to production only after I approve, and QA.",
+    doneCriteria: "Backend live and QA'd",
+    threadKey: thread.key
+  });
+  const asks1 = [];
+  sup.processGoalCompletionContracts({
+    items: [{ thread, classified: { state: "idle" }, pr: prMerged }],
+    decisions: [],
+    asks: asks1,
+    prs: new Map([["acme/app#711", prMerged]]),
+    started: clock
+  });
+  const oldBackendQuestion = asks1.find((a) => a.question?.meta?.ownerGate === "deploy_approval")?.question;
+  assert.ok(oldBackendQuestion, "expected deploy_approval question for backend goal");
+  assert.ok(oldBackendQuestion.meta.goalDigest, "goal-gate question must carry goalDigest");
+
+  // Replace ActiveWork goal with a completely different frontend production goal!
+  const item = sup.activeWork.state.items[0];
+  sup.activeWork.trackWork({
+    id: item.id,
+    project: "app",
+    goal: "Deploy the frontend to production only after I approve, and QA.",
+    doneCriteria: "Frontend live and QA'd",
+    threadKey: thread.key
+  });
+  const frontendThread = {
+    ...thread,
+    lastAgentAt: "2026-12-05T10:35:00.000Z",
+    lastAgentFull: "Frontend build ready; PR #711 merged."
+  };
+  const cFrontBefore = sup.goalContracts.syncThread(frontendThread, { activeGoal: sup.activeWork.state.items[0], pr: prMerged });
+  assert.equal(cFrontBefore.prodDeployAuthorized, false);
+  assert.notEqual(cFrontBefore.goalDigest, oldBackendQuestion.meta.goalDigest);
+
+  // Answer the OLD backend approval question -> MUST NOT authorize the new frontend goal!
+  sup.applyOverride(oldBackendQuestion, "Deploy to production & QA");
+  const cFrontAfter = sup.goalContracts.syncThread(frontendThread, { activeGoal: sup.activeWork.state.items[0], pr: prMerged });
+  assert.equal(cFrontAfter.prodDeployAuthorized, false, "old backend approval question must NEVER grant prodDeployAuthorized to replaced frontend goal");
+  assert.equal(cFrontAfter.deployAuthorized, false);
+  assert.equal(evaluateGoalCompletion(cFrontAfter, frontendThread, { pr: prMerged }).verdict, "awaiting_owner_gate");
+});

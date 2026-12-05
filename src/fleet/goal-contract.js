@@ -2635,10 +2635,24 @@ export function evaluateGoalCompletion(
         };
       }
       // Hold deployment until unresolved build/lint/typecheck/test verification
-      // prerequisites recover — never advance straight to `deploy` while
-      // required verification checks are explicitly failing.
+      // prerequisites (from agent reports, persisted milestones, OR linked PR CI)
+      // recover — never advance straight to `deploy` while required checks are failing.
+      const prCiState = String(pr?.ci?.state ?? "").toUpperCase();
+      const prCiFailing = Boolean(
+        pr?.ci
+        && (
+          ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"].includes(prCiState)
+          || (Array.isArray(pr.ci.failing) && pr.ci.failing.length > 0)
+        )
+      );
+      const prCiPending = Boolean(
+        pr?.ci && ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED"].includes(prCiState)
+      );
       const openVerificationMilestones = openMilestones.filter((m) => Boolean(m.verificationFailure));
-      if (hasUnresolvedTestsInShipping || openVerificationMilestones.length > 0) {
+      if (hasUnresolvedTestsInShipping || openVerificationMilestones.length > 0 || prCiFailing) {
+        const ciFailNames = Array.isArray(pr?.ci?.failing) && pr.ci.failing.length > 0
+          ? ` (${pr.ci.failing.slice(0, 4).join(", ")})`
+          : "";
         return makeContinuationOrEscalate(contract, {
           currentStage: "implement_and_verify",
           nextStage: "implement_and_verify",
@@ -2646,8 +2660,18 @@ export function evaluateGoalCompletion(
           maxContinuations,
           localOnlyScope,
           reportOnlyScope,
-          reason: "required build/test verification is still failing and must pass before deploying"
+          reason: prCiFailing
+            ? `linked PR CI checks are failing${ciFailNames} and must pass before deploying`
+            : "required build/test verification is still failing and must pass before deploying"
         });
+      }
+      if (prCiPending) {
+        return {
+          verdict: "waiting",
+          currentStage: "implement_and_verify",
+          openMilestones,
+          reason: "linked PR CI checks are still running before deployment"
+        };
       }
       if (deployPermittedForTarget) {
         return makeContinuationOrEscalate(contract, {
@@ -3152,9 +3176,11 @@ export class GoalContractStore {
     return rec;
   }
 
-  resetContinuations(threadKey, { authorizeDeploy = false, authorizeProdDeploy = false, unblockText = null, questionText = null, blockedMilestoneId = null, at = this.now() } = {}) {
+  resetContinuations(threadKey, { authorizeDeploy = false, authorizeProdDeploy = false, unblockText = null, questionText = null, blockedMilestoneId = null, expectedGoalDigest = null, expectedGoalUpdatedAt = null, at = this.now() } = {}) {
     const rec = this.get(threadKey);
     if (!rec) return null;
+    if (expectedGoalDigest && rec.goalDigest && expectedGoalDigest !== rec.goalDigest) return null;
+    if (expectedGoalUpdatedAt && rec.goalUpdatedAt && expectedGoalUpdatedAt !== rec.goalUpdatedAt) return null;
     rec.continuationCount = 0;
     rec.continuationRound = Number(rec.continuationRound ?? 0) + 1;
     rec.lastContinuationAt = null;

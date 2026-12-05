@@ -6104,7 +6104,7 @@ export class FleetSupervisor {
           playbook: null,
           question: {
             kind: isMergeGate ? "ready" : "agent-ask",
-            dedupeKey: `goal-gate:${thread.key}:${verdict.ownerGate || verdict.currentStage || "blocked"}${roundSuffix}:${shortHash(verdict.blockedReason || verdict.reason || "")}`,
+            dedupeKey: `goal-gate:${thread.key}:${verdict.ownerGate || verdict.currentStage || "blocked"}${roundSuffix}:${shortHash(verdict.blockedReason || verdict.reason || "")}${contract.goalDigest ? `:${contract.goalDigest}` : ""}`,
             threadKey: thread.key,
             prRef: pr?.ref ?? contract.prRef ?? null,
             title,
@@ -6122,6 +6122,9 @@ export class FleetSupervisor {
               wall: "true",
               ownerBlocker: "true",
               goalContractId: contract.threadKey,
+              goalDigest: String(contract.goalDigest ?? ""),
+              ...(contract.goalUpdatedAt ? { goalUpdatedAt: String(contract.goalUpdatedAt) } : {}),
+              ...(contract.requiresProdDeploy ? { requiresProdDeploy: "true" } : {}),
               goalStage: String(verdict.currentStage ?? ""),
               ...(verdict.ownerGate ? { ownerGate: String(verdict.ownerGate) } : {}),
               ...(verdict.blockedMilestoneId ? { blockedMilestoneId: String(verdict.blockedMilestoneId) } : {}),
@@ -7491,8 +7494,22 @@ export class FleetSupervisor {
       const deployAffirmative = !deployDenied && hasAffirmativeClause(/\bdeploy(?:ing|ment)?\b/i);
       const hardRefusal = /\b(?:pause|stop|skip|later|no|dismiss|hold|keep\s+staged|cannot|can['’]?t|won['’]?t|unable\s+to|refus(?:e|ing)|declin(?:e|ing)|defer(?:ring)?|postpon(?:e|ing)|not\s+(?:yet|ready|approved|authorized)|unapproved|unauthorized|denied|rejected|vetoed)\b/i.test(answerStr)
         && !stagingAffirmative;
+      const currentContract = this.goalContracts?.get?.(key) ?? null;
+      const questionGoalDigest = question.meta?.goalDigest ? String(question.meta.goalDigest) : null;
+      const questionGoalUpdatedAt = question.meta?.goalUpdatedAt ? String(question.meta.goalUpdatedAt) : null;
+      const qCreatedMs = Date.parse(question.createdAt ?? question.at ?? "") || 0;
+      const contractGoalUpdatedMs = Date.parse(currentContract?.goalUpdatedAt ?? "") || 0;
+      const staleGoalQuestion = Boolean(
+        currentContract
+        && (
+          (questionGoalDigest && currentContract.goalDigest && questionGoalDigest !== currentContract.goalDigest)
+          || (questionGoalUpdatedAt && currentContract.goalUpdatedAt && questionGoalUpdatedAt !== currentContract.goalUpdatedAt)
+          || (qCreatedMs > 0 && contractGoalUpdatedMs > 0 && qCreatedMs < contractGoalUpdatedMs)
+        )
+      );
       if (
         (Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:"))
+        && !staleGoalQuestion
         && (deployAffirmative || nonDeployContinueAffirmative)
         && !hardRefusal
       ) {
@@ -7500,7 +7517,7 @@ export class FleetSupervisor {
         this.store.resetContinuationBudgets(key);
         const authorizeDeploy = !deployDenied && (question.meta?.ownerGate === "deploy_approval" || deployAffirmative);
         const questionTargetsProd = question.meta?.ownerGate === "deploy_approval"
-          && (Boolean(question.meta?.requiresProdDeploy) || /\bprod(?:uction)?\b/i.test(`${question.body ?? ""} ${question.headline ?? ""}`));
+          && (question.meta?.requiresProdDeploy === true || question.meta?.requiresProdDeploy === "true" || /\bprod(?:uction)?\b/i.test(`${question.body ?? ""} ${question.headline ?? ""}`));
         const answerRestrictsToStaging = /\bstaging\b/i.test(answerStr) && !/\bprod(?:uction)?\b/i.test(answerStr);
         const authorizeProdDeploy = authorizeDeploy
           && !prodDeployDenied
@@ -7512,6 +7529,8 @@ export class FleetSupervisor {
           unblockText: answerStr,
           questionText: String(question.body ?? ""),
           blockedMilestoneId: question.meta?.blockedMilestoneId ?? null,
+          expectedGoalDigest: questionGoalDigest,
+          expectedGoalUpdatedAt: questionGoalUpdatedAt,
           at: this.now()
         });
       }
