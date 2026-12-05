@@ -6382,3 +6382,44 @@ test("PR #459 Round 73 regressions: negated lift messages ('You cannot fix the b
   const clo2 = deriveGoalContract(lo2, { existingContract: clo1 });
   assert.equal(clo2.localOnly, true, "'You cannot push the branch or open a PR yet.' must retain localOnly=true");
 });
+
+test("PR #459 Round 74 regressions: non-target deployment environments ('Redeployed to development.') never satisfy prod/staging goals, and failing linked CI blocks shipping verified_done", () => {
+  const prMergedGreen = { ref: "acme/app#740", state: "MERGED", headOid: "r74_sha_1", ci: { state: "SUCCESS", failing: [] }, unresolvedThreads: 0 };
+
+  // 1. P2: "Redeployed to development. QA passed cleanly on production." MUST NOT set deployedEnvs: ["prod"] or verified_done!
+  const devDeploy = {
+    key: "paseo:srv_local.r74_dev_deploy",
+    title: "Prod backend deploy",
+    prRefs: ["acme/app#740"],
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to production and QA.",
+    lastAgentFull: "Redeployed to development. QA passed cleanly on production."
+  };
+  const cDev = deriveGoalContract(devDeploy, { pr: prMergedGreen });
+  assert.deepEqual(cDev.deployedEnvs, [], "'Redeployed to development.' must not infer prod deployment");
+  assert.equal(cDev.deployedConfirmed, false);
+  const vDev = evaluateGoalCompletion(cDev, devDeploy, { pr: prMergedGreen });
+  assert.notEqual(vDev.verdict, "verified_done");
+  assert.equal(vDev.nextStage, "deploy");
+
+  // 2. P2: Merged PR with failing CI ("build") blocks shipping verified_done even when deploy + QA prose say passed!
+  const prMergedRed = { ref: "acme/app#741", state: "MERGED", headOid: "r74_sha_2", ci: { state: "FAILURE", failing: ["build"] }, unresolvedThreads: 0 };
+  const shipRedCi = {
+    key: "paseo:srv_local.r74_ship_red_ci",
+    title: "Prod backend deploy",
+    prRefs: ["acme/app#741"],
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to production and QA, but only after CI passes.",
+    lastAgentFull: "Deployed the backend to production. QA passed cleanly on production."
+  };
+  const cShipRed = deriveGoalContract(shipRedCi, { pr: prMergedRed });
+  const vShipRed = evaluateGoalCompletion(cShipRed, shipRedCi, { pr: prMergedRed });
+  assert.notEqual(vShipRed.verdict, "verified_done", "failing linked CI must block shipping verified_done");
+  assert.equal(vShipRed.verdict, "continue_goal");
+  assert.equal(vShipRed.nextStage, "implement_and_verify");
+  assert.match(vShipRed.reason, /build/i);
+
+  // Once linked CI passes, completion verifies cleanly.
+  const prMergedFixed = { ...prMergedRed, ci: { state: "SUCCESS", failing: [] } };
+  assert.equal(evaluateGoalCompletion(cShipRed, shipRedCi, { pr: prMergedFixed }).verdict, "verified_done");
+});
