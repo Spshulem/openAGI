@@ -867,7 +867,7 @@ function hasExplicitDeployRefusal(text) {
     if (!m) continue;
     const before = clause.slice(0, m.index);
     const after = clause.slice(m.index + m[0].length);
-    const refusedPrefix = /\b(?:cannot|can['’]?t|couldn['’]?t|won['’]?t|will\s+not|unable\s+to|refus(?:e|ing)\s+to|declin(?:e|ing)\s+to|deny(?:ing)?|reject(?:ing)?|not(?:\s+yet)?\s+approv(?:e|ed|ing))\b/i.test(before);
+    const refusedPrefix = /\b(?:cannot|can['’]?t|couldn['’]?t|won['’]?t|will\s+not|must\s+not|mustn['’]?t|should\s+not|shouldn['’]?t|may\s+not|would\s+not|wouldn['’]?t|do\s+not|don['’]?t|never|unable\s+to|not\s+(?:allowed|permitted|authorized)\s+to|prohibited\s+from|forbidden\s+(?:from|to)|refus(?:e|ing)\s+to|declin(?:e|ing)\s+to|deny(?:ing)?|reject(?:ing)?|not(?:\s+yet)?\s+approv(?:e|ed|ing))\b/i.test(before);
     const refusedSuffix = EXPLICIT_DEPLOY_REFUSAL_SUFFIX_RE.test(after);
     if (refusedPrefix || refusedSuffix) {
       if (/\bprod(?:uction)?\b/i.test(clause) && !/\bstaging\b/i.test(clause)) {
@@ -1933,7 +1933,7 @@ export function deriveGoalContract(
     ? shortHash(JSON.stringify({ prHead, at: reportAt ?? null, report: latestReport.slice(0, 300) }))
     : (goalChanged || deployRolledBackNow || reportPreDatesPrHead || prHeadChangedSinceDeploy ? null : (existingContract?.lastDeployMarker ?? null));
   const prHeadChangedSinceQa = Boolean(
-    !goalChanged && prHead && existingContract?.qaVerifiedPrHead && prHead !== existingContract.qaVerifiedPrHead
+    requiresDeploy && !goalChanged && prHead && existingContract?.qaVerifiedPrHead && prHead !== existingContract.qaVerifiedPrHead
   );
   const redeployedWithoutQa = Boolean(
     deployedAnyTargetNow && !qaPassCheckNow.passed && currentDeployMarker !== (goalChanged ? null : existingContract?.qaVerifiedDeployMarker)
@@ -1963,7 +1963,7 @@ export function deriveGoalContract(
     || qaUnresolvedBugEnvs.has("generic")
     || DEPLOY_NOT_STARTED_RE.test(latestReport)
     || deployRolledBackNow
-    || pr?.state === "OPEN"
+    || (requiresDeploy && pr?.state === "OPEN")
     || reportStaleForCurrentContext
   );
   const mergedQaEnvsSet = new Set();
@@ -2358,7 +2358,7 @@ export function deriveGoalContract(
     || prHeadChangedSinceQa
     || prHeadChangedSinceSubmission
     || redeployedWithoutQa
-    || Boolean(pr && pr.state === "OPEN" && !localOnly && !prReadiness(pr).ready)
+    || Boolean(pr && pr.state === "OPEN" && !localOnly && (requiresDeploy || workflowKind === "code_pr" || requiresPrOpen || requiresPrMerge) && !prReadiness(pr).ready)
     || Boolean(workflowKind === "code_pr" && !localOnly && ((requiresPrMerge && pr?.state && pr.state !== "MERGED") || (requiresPrOpen && pr?.state === "CLOSED")))
     || milestones.some((m) => m.status === "open" || m.status === "blocked_on_owner")
     || hasNewOpenOrBlocked
@@ -2985,14 +2985,17 @@ export function evaluateGoalCompletion(
       && !qaNotStarted
       && !hasUnresolvedQaBugs;
 
+    const requiresDeployForEval = contract.requiresDeploy !== false;
     const hasLinkedPr = Boolean(pr?.state || contract.prRef || (Array.isArray(thread?.prRefs) && thread.prRefs.length > 0));
-    const prSatisfiesShipping = !hasLinkedPr
+    const enforcePrForShipping = requiresDeployForEval || Boolean(contract.requiresPrMerge) || Boolean(contract.requiresPrOpen);
+    const prSatisfiesShipping = (!hasLinkedPr || !enforcePrForShipping)
       ? true
       : (pr?.state ? pr.state === "MERGED" : (!prUnreadable && prMerged));
-    const shipPrVerif = inspectPrVerificationStatus(pr);
+    const shipPrVerif = enforcePrForShipping
+      ? inspectPrVerificationStatus(pr)
+      : { failing: false, pending: false, failureLabels: [], pendingLabels: [] };
     const prCiFailing = shipPrVerif.failing;
     const prCiPending = shipPrVerif.pending;
-    const requiresDeployForEval = contract.requiresDeploy !== false;
     const deploySatisfied = requiresDeployForEval ? deployed : true;
     shippingPrereqsReady = Boolean(prSatisfiesShipping && !prCiFailing && !prCiPending && storeSubmissionSatisfied && deploySatisfied && qaVerified && !hasUnresolvedQaBugs);
     // 3a. Global rollout already completed (current or build-bound persisted confirmation, affirmative non-negated rollout, merged PR with non-failing CI when linked, deployment evidence, confirmed QA, AND zero remaining open milestones) -> verified_done!
@@ -3250,7 +3253,7 @@ export function evaluateGoalCompletion(
     }
 
     // 2e. PR open and green -> owner merge gate!
-    if (prOpenGreen && !localOnlyScope) {
+    if (prOpenGreen && enforcePrForShipping && !localOnlyScope) {
       if (reportOnlyScope) {
         return {
           verdict: "waiting",

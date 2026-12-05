@@ -7734,3 +7734,66 @@ test("PR #459 Round 85 regressions: unsatisfied required pr.gates block deploy a
   assert.match(c3.goal, /Check the service status/i);
   assert.equal(evaluateGoalCompletion(c3, t2).verdict, "waiting");
 });
+
+test("PR #459 Round 86 regressions: modal prohibitions ('You must not deploy to production.') revoke prior deploy approval, and existing-build QA ignores open contextual PRs", () => {
+  // 1. P1: Initially authorized production deploy revoked by "You must not deploy to production." (and "You should not deploy." / "You may not deploy.")!
+  const prMerged = { ref: "acme/app#860", state: "MERGED", headOid: "r86_sha_1", ci: { state: "SUCCESS", failing: [] }, unresolvedThreads: 0 };
+  const tAuth = {
+    key: "paseo:srv_local.r86_modal_revoke",
+    title: "Prod backend deploy",
+    prRefs: ["acme/app#860"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy the backend to production and QA.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "PR #860 merged cleanly."
+  };
+  const cAuth = deriveGoalContract(tAuth, { pr: prMerged });
+  assert.equal(cAuth.prodDeployAuthorized, true);
+  assert.equal(evaluateGoalCompletion(cAuth, tAuth, { pr: prMerged }).verdict, "continue_goal");
+
+  for (const prohibition of [
+    "You must not deploy to production.",
+    "You should not deploy to production.",
+    "You may not deploy to production."
+  ]) {
+    const tRevoked = {
+      ...tAuth,
+      lastUserAt: "2026-12-05T10:10:00.000Z",
+      lastUserText: prohibition
+    };
+    const cRevoked = deriveGoalContract(tRevoked, { existingContract: cAuth, pr: prMerged });
+    assert.equal(cRevoked.prodDeployAuthorized, false, `${JSON.stringify(prohibition)} must revoke prodDeployAuthorized`);
+    const vRevoked = evaluateGoalCompletion(cRevoked, tRevoked, { pr: prMerged });
+    assert.notEqual(vRevoked.verdict, "continue_goal", `${JSON.stringify(prohibition)} must block deploy continuation`);
+    assert.equal(vRevoked.verdict, "awaiting_owner_gate");
+    assert.equal(vRevoked.ownerGate, "deploy_approval");
+  }
+
+  // 2. P2: "Run QA on the existing production build." with an OPEN green contextual PR MUST complete on "QA passed cleanly on production." (NOT ask pr_merge)!
+  const prOpenGreen = {
+    ref: "acme/app#861",
+    state: "OPEN",
+    headOid: "r86_sha_2",
+    mergeable: "MERGEABLE",
+    mergeState: "CLEAN",
+    ci: { state: "SUCCESS", failing: [] },
+    unresolvedThreads: 0,
+    codexReview: { reviewedHead: true }
+  };
+  const existingQaOpenPr = {
+    key: "paseo:srv_local.r86_existing_qa_open_pr",
+    title: "Prod existing build QA",
+    prRefs: ["acme/app#861"],
+    agentStatus: "idle",
+    lastUserText: "Run QA on the existing production build.",
+    lastAgentFull: "QA passed cleanly on production."
+  };
+  const cQaOpen = deriveGoalContract(existingQaOpenPr, { pr: prOpenGreen });
+  assert.equal(cQaOpen.requiresDeploy, false);
+  assert.equal(cQaOpen.requiresPrMerge, false);
+  assert.equal(cQaOpen.qaConfirmed, true, "open contextual PR must not invalidate existing-build QA confirmation");
+  assert.deepEqual(cQaOpen.qaVerifiedEnvs, ["prod"]);
+  const vQaOpen = evaluateGoalCompletion(cQaOpen, existingQaOpenPr, { pr: prOpenGreen });
+  assert.equal(vQaOpen.verdict, "verified_done", "existing-build QA must complete despite open contextual PR without asking pr_merge");
+});
