@@ -237,6 +237,12 @@ function intentFor(ctx) {
           vars: { snag: classified.snag.snagLabel ?? "a blocker" }
         });
       }
+      if (classified.snag?.playbook === "unblock-dependency") {
+        return nudge("unblock-dependency", classified.reason, {
+          immediate: true,
+          vars: { snag: classified.snag.snagLabel ?? "an external blocker" }
+        });
+      }
       return nudge("resume", classified.reason);
     }
     // It said it would keep going ("Next: ...", "merging once they pass"),
@@ -675,7 +681,9 @@ function agentAskIntent(ctx) {
         ask.options?.length >= 2 ? ask.options.slice(0, 3) : ["opened", "later"], `prompt:${thread.key}`, "prompt")
     };
   }
-  const topicTitle = ask.wall ? "hit an access or login wall. Unblock?" : (TOPIC_TITLES[ask.topic] ?? "asks you. Answer?");
+  const topicTitle = ask.wall
+    ? (ask.blockerKind === "operator-or-infra-wall" ? "blocked on operator or infra action. Unblock?" : "hit an access or login wall. Unblock?")
+    : (TOPIC_TITLES[ask.topic] ?? "asks you. Answer?");
   // A "Blocked on:" ask brings its own answers ("open thread" at least).
   const options = ask.structured || ask.blocked || ask.wall ? ask.options : ask.options?.length >= 2 ? ask.options.slice(0, 3) : ["yes", "no"];
   // A "Blocked on:" item that points at a list ("the two P1s above") shows it.
@@ -683,7 +691,9 @@ function agentAskIntent(ctx) {
   // A sealed Codex ask brings its own key: its shown text is a stand-in.
   const askMeta = {
     ...(thread.meta?.hasPlanArtifact ? { hasPlanArtifact: "true" } : {}),
-    ...(ask.wall ? { wall: "true" } : {})
+    ...(ask.wall ? { wall: "true", ownerBlocker: "true" } : {}),
+    ...(ask.ownerBlocker ? { ownerBlocker: "true" } : {}),
+    ...(ask.blockerKind ? { blockerKind: ask.blockerKind } : {})
   };
   return {
     type: "ask", reason: `agent asks: ${ask.topic ?? "question"}`,
@@ -1005,11 +1015,22 @@ function stuckDecision(ctx, playbook, vars, attempts, decision, held = null) {
   const left = ctx.facts.blockers || ctx.classified.reason;
   const says = blockedOnLine(ctx.thread);
   const what = held ? `agent ${held}` : `${attempts} nudges, no new head, no thread resolved`;
+  const isBlockerEscalation = ["unblock-snag", "unblock-dependency"].includes(playbook.id) || Boolean(ctx.classified?.snag);
+  const baseQ = question(ctx, renderTemplate(playbook.ask, vars),
+    `${ctx.facts.label}: ${what}.${says ? ` Agent: blocked on ${says}.` : ""} Left: ${left}.`, ["keep going", "stop"],
+    `stuck:${ctx.thread.key}:${playbook.id}:${ctx.progressMark.head ?? "none"}`, "stuck");
   return {
     ...decision, action: "ask-user", reason: held ? `agent ${held}` : `${attempts} nudges without progress`,
-    question: question(ctx, renderTemplate(playbook.ask, vars),
-      `${ctx.facts.label}: ${what}.${says ? ` Agent: blocked on ${says}.` : ""} Left: ${left}.`, ["keep going", "stop"],
-      `stuck:${ctx.thread.key}:${playbook.id}:${ctx.progressMark.head ?? "none"}`, "stuck")
+    question: isBlockerEscalation
+      ? {
+        ...baseQ,
+        meta: {
+          ...(baseQ.meta ?? {}),
+          ownerBlocker: "true",
+          ...(ctx.classified?.snag?.subkind ? { blockerKind: ctx.classified.snag.subkind } : {})
+        }
+      }
+      : baseQ
   };
 }
 
@@ -1134,7 +1155,7 @@ function baseDecision(ctx) {
 // done" too (the audit found five sends inside the hold, the closest 15 min
 // after the owner's word). Only the owner's own "continue" lifts it.
 const CARRY_ON = /^(continue|keep going|go( on| ahead)?|yes|yep|ok(ay)?|proceed|do it|finish( it| up)?|merge( it)?|ship it|get (it|this) (merged|done|across the finish line))\b[\s.!]*$/i;
-function ownerDrivenUntil(ctx) {
+export function ownerDrivenUntil(ctx) {
   const { thread, limits, now, ledger } = ctx;
   const text = String(thread.lastUserText ?? "").trim();
   if (text.startsWith(SUPERVISOR_PREFIX) || CARRY_ON.test(text)) return null;
@@ -1153,7 +1174,7 @@ function lastNudgeStart(ledger) {
   return Date.parse(sentAtOf(last) ?? ledger?.lastNudgeAt ?? "");
 }
 
-function ownerActiveUntil(thread, limits, now) {
+export function ownerActiveUntil(thread, limits, now) {
   if (String(thread.lastUserText ?? "").startsWith(SUPERVISOR_PREFIX)) return null;
   const at = Date.parse(thread.lastUserAt ?? "");
   if (!Number.isFinite(at)) return null;

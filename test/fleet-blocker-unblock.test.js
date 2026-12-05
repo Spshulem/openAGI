@@ -1,0 +1,1826 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { classifyThread } from "../src/fleet/classify.js";
+import { needsOwnerDecision } from "../src/fleet/cards.js";
+import { resolveFleetConfig } from "../src/fleet/contracts.js";
+import { classifyAsk } from "../src/fleet/decision-context.js";
+import { createNotifier } from "../src/fleet/notify.js";
+import { BUNDLED_PLAYBOOKS_DIR, loadPlaybooks } from "../src/fleet/playbooks.js";
+import { decideThread } from "../src/fleet/policy.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
+import { diagnoseAgentBlocker } from "../src/fleet/watchdog.js";
+import {
+  extractBlockerSignals,
+  findUnblockingSiblings,
+  planBlockerUnblock
+} from "../src/fleet/blocker-unblock.js";
+
+const MIN = 60_000;
+
+function makeTempDir(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("Spencer's exact Pulumi/IAM operator wall is diagnosed as owner-wall (never idle-no-pr) and fires a decision push alert", async (t) => {
+  const now = Date.parse("2026-12-04T20:00:00.000Z");
+  const cfg = resolveFleetConfig({ OPENAGI_FLEET_PUSH: "buzzkit" });
+  const playbooks = loadPlaybooks({ bundledDir: BUNDLED_PLAYBOOKS_DIR });
+
+  const screenshotReport = [
+    "I couldn't complete the deployment because the production gate is blocked on shared Pulumi infrastructure.",
+    "- Release: production/v1.323.0",
+    "- Target SHA: 154c2b8cf90688830ea69c17de35a4ff7409d6cb",
+    "- Failure: shared Pulumi requires creating the staging vector-capacity node group, but BuildBot3 lacks `ec2:CreateLaunchTemplate`.",
+    "- Production deployment never started; live REST remains on the previous image (`b2fe3838...`).",
+    "- MCP health is still OK: https://mcp.buildbetter.app/health",
+    "An authorized infrastructure CI/operator must apply the shared Pulumi change first. Then the pinned production run can be rerun and James's reports can be retested."
+  ].join("\n");
+
+  const thread = {
+    key: "paseo:srv_bb3.99b1ff99-09b8-476d-97e0-19606876675c",
+    kind: "paseo",
+    id: "99b1ff99-09b8-476d-97e0-19606876675c",
+    title: "Brex",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(now - 90 * MIN).toISOString(),
+    lastUserText: "Deploy production/v1.323.0 and retest James's reports",
+    lastAgentAt: new Date(now - 2 * MIN).toISOString(),
+    lastActivityAt: new Date(now - 2 * MIN).toISOString(),
+    lastAgentText: screenshotReport,
+    lastAgentFull: screenshotReport,
+    meta: { serverId: "srv_bb3" }
+  };
+
+  const diag = diagnoseAgentBlocker(thread, { now, limits: cfg.limits });
+  assert.equal(diag?.kind, "owner-wall");
+  assert.equal(diag?.subkind, "operator-or-infra-wall");
+  assert.equal(diag?.ownerBlocker, true);
+
+  const classified = classifyThread(thread, { now, config: cfg });
+  assert.equal(classified.state, "needs-human");
+  assert.equal(classified.ask?.wall, true);
+  assert.equal(classified.ask?.ownerBlocker, true);
+
+  const decision = decideThread(classified, thread, { playbooks, config: cfg, mode: "auto", now });
+  assert.equal(decision.action, "ask-user");
+  assert.equal(decision.question?.meta?.wall, "true");
+  assert.equal(decision.question?.meta?.ownerBlocker, "true");
+  assert.equal(needsOwnerDecision(decision.question), true);
+  assert.equal(classifyAsk(decision.question), "decision");
+
+  // Verify notifier actually dispatches BOTH Outreach (needsDecision: true) AND BuzzKit push!
+  const outreachItems = [];
+  const pushedPayloads = [];
+  const notifier = createNotifier({
+    config: {
+      ...cfg,
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      paths: { ...cfg.paths, buzzEndpointFile: "/fake/buzz-endpoint" }
+    },
+    runtime: {
+      outreach: {
+        append(item) {
+          outreachItems.push(item);
+          return { id: `out_${outreachItems.length}` };
+        },
+        update() {}
+      }
+    },
+    readFile: () => "https://buzz.example.test/push",
+    fetchImpl: async (_url, opts) => {
+      pushedPayloads.push(JSON.parse(opts.body));
+      return { ok: true, status: 200 };
+    },
+    now: () => new Date(now)
+  });
+
+  const notifyRes = await notifier.notifyQuestion({ id: "q_pulumi_wall", status: "open", ...decision.question });
+  assert.equal(notifyRes.pushed, true);
+  assert.equal(notifyRes.skipped, null);
+  assert.equal(outreachItems.length, 1);
+  assert.equal(outreachItems[0].needsDecision, true);
+  assert.equal(pushedPayloads.length, 1);
+  assert.equal(pushedPayloads[0].important, true);
+});
+
+test("findUnblockingSiblings finds the owning Pulumi/EKS and main-green sibling sessions while ignoring unrelated feature chats", () => {
+  const blockedThread = {
+    key: "paseo:srv_bb3.brex",
+    kind: "paseo",
+    title: "Brex",
+    repo: "buildbetter-app/buildbetter",
+    agentStatus: "idle",
+    meta: { serverId: "srv_bb3" }
+  };
+  const pulumiSibling = {
+    key: "paseo:srv_bb3.eks_hardening",
+    kind: "paseo",
+    title: "remote-dev: BuildBot3 disk + steel + EKS hardening",
+    repo: "buildbetter-app/buildbetter",
+    branch: "chore/bb3-eks-grant-hardening",
+    agentStatus: "idle",
+    pr: {
+      ref: "buildbetter-app/buildbetter#11015",
+      title: "chore(pulumi): codify BuildBot3 production EKS grant and limit exec to admin-api",
+      files: ["packages/devops/pulumi/resources/shared/buildbot3-eks-access.ts"]
+    },
+    prRefs: ["buildbetter-app/buildbetter#11015"],
+    meta: { serverId: "srv_bb3" }
+  };
+  const mainRedSibling = {
+    key: "paseo:srv_bb3.main_fixer",
+    kind: "paseo",
+    title: "Owner directive: restore buildbetter-app/buildbetter main to green",
+    repo: "buildbetter-app/buildbetter",
+    agentStatus: "idle",
+    meta: { serverId: "srv_bb3" }
+  };
+  const unrelatedFeature = {
+    key: "paseo:srv_bb3.feature_ui",
+    kind: "paseo",
+    title: "Fix marketing header spacing",
+    repo: "buildbetter-app/buildbetter",
+    branch: "feat/header-spacing",
+    agentStatus: "idle",
+    meta: { serverId: "srv_bb3" }
+  };
+
+  const threadsByKey = new Map([
+    [blockedThread.key, blockedThread],
+    [pulumiSibling.key, pulumiSibling],
+    [mainRedSibling.key, mainRedSibling],
+    [unrelatedFeature.key, unrelatedFeature]
+  ]);
+
+  // 1. Pulumi/IAM blocker locates the EKS/Pulumi hardening sibling, never the unrelated UI feature chat.
+  const pulumiMatch = findUnblockingSiblings({
+    blockerText: "Shared Pulumi requires staging-vector-capacity-nodes, but BuildBot3 lacks ec2:CreateLaunchTemplate.",
+    blockedThread,
+    threadsByKey
+  });
+  assert.equal(pulumiMatch.siblings[0]?.threadKey, pulumiSibling.key);
+  assert.equal(pulumiMatch.siblings.some((s) => s.threadKey === unrelatedFeature.key), false);
+
+  // 2. Red main blocker locates the main-green recovery sibling.
+  const mainMatch = findUnblockingSiblings({
+    blockerText: "I couldn't finish verification because origin/main is red on buildbetter-app/buildbetter.",
+    blockedThread,
+    threadsByKey
+  });
+  assert.equal(mainMatch.siblings[0]?.threadKey, mainRedSibling.key);
+  assert.equal(mainMatch.siblings.some((s) => s.threadKey === unrelatedFeature.key), false);
+
+  // 3. Signals detect when the blocked agent already consulted the infra agent.
+  const sig = extractBlockerSignals(
+    "I worked with the infrastructure agent. It confirmed the blocker is authorization: BuildBot3 lacks ec2:CreateLaunchTemplate.",
+    { thread: blockedThread }
+  );
+  assert.equal(sig.alreadyConsultedSibling, true);
+  assert.equal(sig.requiresOperator, true);
+  assert.deepEqual(sig.awsActions, ["ec2:CreateLaunchTemplate"]);
+});
+
+test("FleetSupervisor auto-coordinates red-main dependency blocker with sibling owner, then resumes blocked session once sibling responds", async (t) => {
+  const dataDir = makeTempDir(t, "openagi-blocker-coord-");
+  let clock = Date.parse("2026-12-04T20:00:00.000Z");
+  const delivered = [];
+  const pushed = [];
+
+  const blockedThread = {
+    key: "paseo:srv_bb3.feature_blocked",
+    kind: "paseo",
+    id: "feature_blocked",
+    title: "Reports billing export",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 40 * MIN).toISOString(),
+    lastUserText: "Verify the billing export branch against main",
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
+    lastAgentText: "I couldn't finish verification because origin/main is red on buildbetter-app/buildbetter with secret-token-XYZ987.",
+    lastAgentFull: "I couldn't finish verification because origin/main is red on buildbetter-app/buildbetter with secret-token-XYZ987.",
+    meta: { serverId: "srv_bb3" }
+  };
+
+  let siblingState = {
+    key: "paseo:srv_bb3.main_fixer",
+    kind: "paseo",
+    id: "main_fixer",
+    title: "Owner directive: restore buildbetter-app/buildbetter main to green",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 60 * MIN).toISOString(),
+    lastUserText: "Keep buildbetter main green",
+    lastAgentAt: new Date(clock - 35 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 35 * MIN).toISOString(),
+    lastAgentText: "Standing by on main health.",
+    meta: { serverId: "srv_bb3" }
+  };
+
+  const supervisor = new FleetSupervisor({
+    dataDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true },
+      paths: { buzzEndpointFile: "/fake/buzz" }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [blockedThread, siblingState],
+      listCodexThreads: async () => [],
+      listClaudeThreads: async () => [],
+      listConductorThreads: async () => [],
+      listAntigravityThreads: async () => [],
+      readLivePeers: () => new Map(),
+      readCodexLbErrors: async () => [],
+      findLocalHeavyVerification: async () => [],
+      checkLb: async () => ({ healthy: true }),
+      findManagerSession: () => null,
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: req.route ?? "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          pushed.push(q);
+          return { outreachId: "o1", pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => supervisor.stop());
+  supervisor.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  // Scan 1: Supervisor delegates the red-main unblock to the owning main-fixer sibling!
+  await supervisor.tick({ reason: "test" });
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].thread.key, siblingState.key);
+  assert.equal(delivered[0].playbook, "blocker-delegate");
+  assert.match(delivered[0].message, /Cross-session unblock request/i);
+  assert.doesNotMatch(delivered[0].message, /secret-token-XYZ987/, "never echoes raw untrusted transcript into sibling message");
+  assert.equal(pushed.length, 0, "does not interrupt owner while sibling is unblocking");
+
+  // Scan 2 (5m later, sibling is actively working): no duplicate ping, no premature owner alert.
+  clock += 5 * MIN;
+  siblingState = { ...siblingState, agentStatus: "running", lastActivityAt: new Date(clock).toISOString() };
+  await supervisor.tick({ reason: "test" });
+  assert.equal(delivered.length, 1);
+  assert.equal(pushed.length, 0);
+
+  // Scan 3 (10m later, sibling finishes fixing main and returns to idle): Supervisor resumes blocked session!
+  clock += 10 * MIN;
+  siblingState = {
+    ...siblingState,
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Main is back to green and all required checks pass."
+  };
+  await supervisor.tick({ reason: "test" });
+  assert.equal(delivered.length, 2);
+  assert.equal(delivered[1].thread.key, blockedThread.key);
+  assert.equal(delivered[1].playbook, "unblock-dependency");
+  assert.match(delivered[1].message, /posted an update on your blocking dependency/i);
+});
+
+test("FleetSupervisor immediately enriches and pushes Needs You alert for confirmed operator wall (bypassing review & context hold)", async (t) => {
+  const dataDir = makeTempDir(t, "openagi-blocker-alert-");
+  const clock = Date.parse("2026-12-04T20:00:00.000Z");
+  const delivered = [];
+  const pushed = [];
+
+  const blockedReport = [
+    "I worked with the infrastructure agent. It confirmed the blocker is authorization, not the report code:",
+    "- BuildBot3 is `buildbetter-remote-dev`, which lacks `ec2:CreateLaunchTemplate` and related EKS/node-group permissions.",
+    "- The repository has no active infrastructure-apply workflow.",
+    "- No authorized apply route is available from this host.",
+    "An infrastructure operator or CI role must apply the shared Pulumi change for `staging-vector-capacity-nodes`. After that, I can rerun production/v1.323.0 and verify James's reports."
+  ].join("\n");
+
+  const blockedThread = {
+    key: "paseo:srv_bb3.brex_v1323",
+    kind: "paseo",
+    id: "brex_v1323",
+    title: "Brex",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 30 * MIN).toISOString(),
+    lastUserText: "Proceed with v1.323.0",
+    lastAgentAt: new Date(clock - 2 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 2 * MIN).toISOString(),
+    lastAgentText: blockedReport,
+    lastAgentFull: blockedReport,
+    meta: { serverId: "srv_bb3" }
+  };
+
+  const infraSibling = {
+    key: "paseo:srv_bb3.eks_hardening",
+    kind: "paseo",
+    id: "eks_hardening",
+    title: "remote-dev: BuildBot3 disk + steel + EKS hardening",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    pr: {
+      ref: "buildbetter-app/buildbetter#11015",
+      title: "chore(pulumi): codify BuildBot3 production EKS grant",
+      files: ["packages/devops/pulumi/resources/shared/buildbot3-eks-access.ts"]
+    },
+    prRefs: ["buildbetter-app/buildbetter#11015"],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 60 * MIN).toISOString(),
+    lastAgentAt: new Date(clock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 10 * MIN).toISOString(),
+    lastAgentText: "Ready for Pulumi preview review.",
+    meta: { serverId: "srv_bb3" }
+  };
+
+  const supervisor = new FleetSupervisor({
+    dataDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      // Even with background review enabled, confirmed operator walls bypass review delay!
+      review: { enabled: true },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [blockedThread, infraSibling],
+      listCodexThreads: async () => [],
+      listClaudeThreads: async () => [],
+      listConductorThreads: async () => [],
+      listAntigravityThreads: async () => [],
+      readLivePeers: () => new Map(),
+      readCodexLbErrors: async () => [],
+      findLocalHeavyVerification: async () => [],
+      checkLb: async () => ({ healthy: true }),
+      findManagerSession: () => null,
+      reviewRunner: async () => ({ verdicts: [] }),
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          pushed.push(q);
+          return { outreachId: "o_wall", pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => supervisor.stop());
+  supervisor.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  // Seed a historical owner precedent for Pulumi shared applies.
+  supervisor.precedentMemory.recordOwnerDecision({
+    question: {
+      title: "Shared Pulumi apply blocked on BuildBot3 IAM permissions",
+      body: "BuildBot3 lacks ec2:CreateLaunchTemplate for shared Pulumi apply"
+    },
+    answer: "Ping Spencer with exact pulumi stack and resource name to run locally",
+    repo: "buildbetter-app/buildbetter"
+  });
+
+  await supervisor.tick({ reason: "test" });
+
+  // Must NOT loop asking the infra sibling again (already confirmed operator wall!)
+  assert.equal(delivered.length, 0);
+  // Must IMMEDIATELY notify Spencer with enriched sibling + precedent context!
+  assert.equal(pushed.length, 1);
+  assert.equal(pushed[0].threadKey, blockedThread.key);
+  assert.equal(pushed[0].meta?.ownerBlocker, "true");
+  assert.equal(pushed[0].meta?.wall, "true");
+  assert.equal(pushed[0].meta?.siblingThreadKey, infraSibling.key);
+  assert.equal(pushed[0].meta?.siblingPrRef, "buildbetter-app/buildbetter#11015");
+  assert.match(pushed[0].meta?.precedentRule ?? "", /Ping Spencer with exact pulumi stack/);
+  assert.equal(needsOwnerDecision(pushed[0]), true);
+  assert.equal(classifyAsk(pushed[0]), "decision");
+  assert.match(pushed[0].body, /Consulted sibling: remote-dev: BuildBot3 disk \+ steel \+ EKS hardening \(#11015\)/);
+});
+
+test("exhausted unblock-snag escalation sets ownerBlocker=true so classifyAsk returns decision (never silently downgraded to fyi)", () => {
+  const now = Date.parse("2026-12-04T20:00:00.000Z");
+  const cfg = resolveFleetConfig({});
+  const playbooks = loadPlaybooks({ bundledDir: BUNDLED_PLAYBOOKS_DIR });
+
+  const snagThread = {
+    key: "paseo:srv_1.stuck_snag",
+    kind: "paseo",
+    id: "stuck_snag",
+    title: "SQLite lock repair",
+    repo: "Spshulem/openAGI",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(now - 90 * MIN).toISOString(),
+    lastAgentAt: new Date(now - 30 * MIN).toISOString(),
+    lastActivityAt: new Date(now - 30 * MIN).toISOString(),
+    lastAgentText: "I hit a wall: Error: database is locked (ERR_SQLITE_ERROR). Couldn't get past it.",
+    meta: { serverId: "srv_1" }
+  };
+
+  const classified = classifyThread(snagThread, { now, config: cfg });
+  assert.equal(classified.state, "stopped");
+  assert.equal(classified.snag?.playbook, "unblock-snag");
+
+  // Simulate 2 prior failed unblock-snag attempts (hitting max_attempts=2).
+  const ledger = {
+    attemptsWithoutProgress: 2,
+    lastProgressMark: { head: null, unresolved: null },
+    lastNudgeAt: new Date(now - 20 * MIN).toISOString(),
+    nudges: [
+      { at: new Date(now - 45 * MIN).toISOString(), playbook: "unblock-snag", status: "sent" },
+      { at: new Date(now - 20 * MIN).toISOString(), playbook: "unblock-snag", status: "sent" }
+    ]
+  };
+  const dec = decideThread(classified, snagThread, { playbooks, config: cfg, ledger, mode: "auto", now });
+  assert.equal(dec.action, "ask-user");
+  assert.equal(dec.question?.kind, "stuck");
+  assert.equal(dec.question?.meta?.ownerBlocker, "true");
+  assert.equal(needsOwnerDecision(dec.question), true);
+  assert.equal(classifyAsk(dec.question), "decision");
+});
+
+test("planBlockerUnblock enforces Hard Red Line and escalates production-deploy blockers to owner instead of auto-delegating", () => {
+  const plan = planBlockerUnblock({
+    blockedThread: { key: "paseo:srv.a", title: "Release v1.323", repo: "buildbetter-app/buildbetter" },
+    diagnosis: { kind: "dependency-blocker", subkind: "shared-infra", summary: "Blocked on shared Pulumi before deploy to production" },
+    blockerText: "Need to deploy to production and run shared Pulumi apply first.",
+    siblings: [{ threadKey: "paseo:srv.infra", label: "remote-dev: infra", routable: true, score: 80, status: "idle" }]
+  });
+  assert.equal(plan.strategy, "alert_owner");
+  assert.equal(plan.ownerBlocker, true);
+  assert.match(plan.enrichment, /Owning sibling: remote-dev: infra/);
+});
+
+test("FleetSupervisor promotes sibling-confirmed operator wall straight into Needs You owner alert", async (t) => {
+  const dataDir = makeTempDir(t, "openagi-sibling-wall-");
+  let clock = Date.parse("2026-12-04T20:00:00.000Z");
+  const delivered = [];
+  const pushed = [];
+
+  const blockedThread = {
+    key: "paseo:srv_bb3.deploy_blocked",
+    kind: "paseo",
+    id: "deploy_blocked",
+    title: "Release v1.323",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 40 * MIN).toISOString(),
+    lastUserText: "Ship staging release verification",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "I couldn't complete staging verification because the pipeline is blocked on shared Pulumi staging-vector-capacity-nodes.",
+    lastAgentFull: "I couldn't complete staging verification because the pipeline is blocked on shared Pulumi staging-vector-capacity-nodes.",
+    meta: { serverId: "srv_bb3" }
+  };
+
+  let infraSibling = {
+    key: "paseo:srv_bb3.infra_owner",
+    kind: "paseo",
+    id: "infra_owner",
+    title: "remote-dev: BuildBot3 Pulumi + EKS hardening",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 60 * MIN).toISOString(),
+    lastAgentAt: new Date(clock - 30 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 30 * MIN).toISOString(),
+    lastAgentText: "Standing by on BuildBot3 Pulumi & EKS.",
+    meta: { serverId: "srv_bb3" }
+  };
+
+  const supervisor = new FleetSupervisor({
+    dataDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: true },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [blockedThread, infraSibling],
+      reviewRunner: async () => ({ verdicts: [] }),
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          pushed.push(q);
+          return { outreachId: "o_sib_wall", pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => supervisor.stop());
+  supervisor.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  // Tick 1: delegates shared Pulumi check to infraSibling without bothering Spencer yet.
+  await supervisor.tick({ reason: "test" });
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].thread.key, infraSibling.key);
+  assert.equal(pushed.length, 0);
+
+  // Tick 2: infraSibling replies confirming BuildBot3 lacks ec2:CreateLaunchTemplate and an operator must apply!
+  clock += 8 * MIN;
+  infraSibling = {
+    ...infraSibling,
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "BuildBot3 lacks ec2:CreateLaunchTemplate. An infrastructure operator must apply the shared Pulumi change first.",
+    lastAgentFull: "BuildBot3 lacks ec2:CreateLaunchTemplate. An infrastructure operator must apply the shared Pulumi change first."
+  };
+  await supervisor.tick({ reason: "test" });
+  const blockedAlert = pushed.find((q) => q.threadKey === blockedThread.key);
+  assert.ok(blockedAlert, "blocked session must receive an immediate Needs You owner alert once sibling confirms operator wall");
+  assert.equal(blockedAlert.meta?.ownerBlocker, "true");
+  assert.equal(needsOwnerDecision(blockedAlert), true);
+  assert.equal(classifyAsk(blockedAlert), "decision");
+  assert.match(blockedAlert.body, /ec2:CreateLaunchTemplate/i);
+  assert.match(blockedAlert.body, /confirmed by remote-dev: BuildBot3 Pulumi \+ EKS hardening/i);
+});
+
+test("PR #458 Round 1 regressions: bare #PR refs, completion receipts, busy sibling deferral, and owner stop cancelling unblock watch", async (t) => {
+  // 1. Bare "#123" after whitespace matches owning sibling in the same repo.
+  const prBlocked = {
+    key: "paseo:srv_1.downstream",
+    kind: "paseo",
+    title: "Downstream API consumer",
+    repo: "acme/project",
+    agentStatus: "idle",
+    meta: { serverId: "srv_1" }
+  };
+  const prOwner = {
+    key: "paseo:srv_1.pr123_owner",
+    kind: "paseo",
+    title: "Schema migration PR",
+    repo: "acme/project",
+    prRefs: ["acme/project#123"],
+    agentStatus: "idle",
+    meta: { serverId: "srv_1" }
+  };
+  const prMatch = findUnblockingSiblings({
+    blockerText: "I couldn't complete verification because this branch is blocked on another PR #123.",
+    blockedThread: prBlocked,
+    threadsByKey: new Map([[prBlocked.key, prBlocked], [prOwner.key, prOwner]])
+  });
+  assert.deepEqual(prMatch.signals.prRefs, ["acme/project#123"]);
+  assert.equal(prMatch.siblings[0]?.threadKey, prOwner.key);
+
+  // 2. Paseo completion receipt (requiresAttention=true, attentionReason="finished") must NOT suppress sibling coordination,
+  // running sibling defers delegation cleanly instead of paging owner, and owner stop cancels resume watch!
+  const dataDir = makeTempDir(t, "openagi-r1-regs-");
+  let clock = Date.parse("2026-12-04T20:00:00.000Z");
+  const delivered = [];
+  const pushed = [];
+
+  let blockedThread = {
+    key: "paseo:srv_1.blocked_finished",
+    kind: "paseo",
+    id: "blocked_finished",
+    title: "Billing export",
+    repo: "acme/project",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 40 * MIN).toISOString(),
+    lastUserText: "Verify export against PR #123",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "I couldn't complete verification because this branch is blocked on another PR #123.",
+    lastAgentFull: "I couldn't complete verification because this branch is blocked on another PR #123.",
+    meta: { serverId: "srv_1", requiresAttention: true, attentionReason: "finished" }
+  };
+  let busySibling = {
+    key: "paseo:srv_1.pr123_owner",
+    kind: "paseo",
+    id: "pr123_owner",
+    title: "Schema migration PR",
+    repo: "acme/project",
+    prLookedUp: true,
+    prRefs: ["acme/project#123"],
+    agentStatus: "running",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Working on #123.",
+    meta: { serverId: "srv_1" }
+  };
+
+  const supervisor = new FleetSupervisor({
+    dataDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [blockedThread, busySibling],
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          pushed.push(q);
+          return { outreachId: "o_r1", pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => supervisor.stop());
+  supervisor.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  // Tick 1: sibling is running -> defers delegation cleanly (does NOT send to blocked session, does NOT prematurely page owner!).
+  await supervisor.tick({ reason: "test" });
+  assert.equal(delivered.length, 0);
+  assert.equal(pushed.filter((q) => q.kind !== "completed").length, 0);
+
+  // Tick 2: sibling goes idle -> deferred delegation is delivered to sibling (never to blocked session!).
+  clock += 5 * MIN;
+  busySibling = { ...busySibling, agentStatus: "idle", lastActivityAt: new Date(clock - MIN).toISOString() };
+  await supervisor.tick({ reason: "test" });
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].thread.key, busySibling.key);
+  assert.equal(delivered[0].playbook, "blocker-delegate");
+
+  // Tick 3: owner intervenes on blockedThread ("Stop. Do not continue this task.") BEFORE sibling responds -> watch cancels & NO resume is sent!
+  clock += 6 * MIN;
+  blockedThread = {
+    ...blockedThread,
+    lastUserAt: new Date(clock - 3 * MIN).toISOString(),
+    lastUserText: "Stop. Do not continue this task.",
+    meta: { ...blockedThread.meta, conversation: [{ role: "user", text: "Stop. Do not continue this task.", at: new Date(clock - 3 * MIN).toISOString() }] }
+  };
+  busySibling = {
+    ...busySibling,
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "PR #123 is fixed."
+  };
+  await supervisor.tick({ reason: "test" });
+  assert.equal(delivered.length, 1, "owner stop instruction must cancel pending unblock watch and prevent automatic resume");
+});
+
+test("PR #458 Round 2 regressions: local patch snag, cross-repo PR owner, sibling owner hold, selected-sibling cooldown, and runtime.sessionIndex", async (t) => {
+  const MIN = 60_000;
+  let clock = Date.parse("2026-12-04T21:00:00.000Z");
+
+  // 1. Local workspace patch permission denied must stay permission-or-sandbox-snag (never owner-wall).
+  const localPatchDiag = diagnoseAgentBlocker({
+    key: "paseo:srv_1.patch_local",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "I don't have write access to apply this patch in the workspace. Permission denied."
+  }, { now: clock });
+  assert.equal(localPatchDiag?.kind, "agent-snag");
+  assert.equal(localPatchDiag?.subkind, "permission-or-sandbox-snag");
+
+  // 2. Explicit cross-repo PR reference ("acme/schema#123") must match sibling in acme/schema despite different repo.
+  const crossRepoBlocked = {
+    key: "paseo:srv_1.app_branch",
+    kind: "paseo",
+    title: "App consumer",
+    repo: "acme/app",
+    agentStatus: "idle",
+    meta: { serverId: "srv_1" }
+  };
+  const crossRepoOwner = {
+    key: "paseo:srv_1.schema_owner",
+    kind: "paseo",
+    title: "Schema migration PR",
+    repo: "acme/schema",
+    prRefs: ["acme/schema#123"],
+    agentStatus: "idle",
+    lastAgentText: "Updating acme/schema#123 protobuf definitions.",
+    meta: { serverId: "srv_1" }
+  };
+  const crossMatch = findUnblockingSiblings({
+    blockerText: "Blocked on upstream PR acme/schema#123.",
+    blockedThread: crossRepoBlocked,
+    threadsByKey: new Map([[crossRepoBlocked.key, crossRepoBlocked], [crossRepoOwner.key, crossRepoOwner]])
+  });
+  assert.equal(crossMatch.siblings[0]?.threadKey, crossRepoOwner.key);
+
+  // 3. Owner stop on selected sibling blocks immediate delegation; cooldown applies to selected routable sibling even when non-routable Codex sits at siblings[0]; runtime.sessionIndex enriches owner alerts.
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-blocker-r2-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const delivered = [];
+  const pushed = [];
+
+  let blockedMain = {
+    key: "paseo:srv_bb3.feature_blocked",
+    kind: "paseo",
+    id: "feature_blocked",
+    title: "Feature PR blocked on red main",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Get this PR green",
+    lastAgentAt: new Date(clock - 4 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 4 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because main is red on main-health.",
+    lastAgentFull: "Cannot proceed because main is red on main-health.",
+    meta: { serverId: "srv_bb3" }
+  };
+  const codexHigherScore = {
+    key: "codex:codex_main_owner",
+    kind: "codex",
+    id: "codex_main_owner",
+    title: "Keep main green — fix main-health buildbot monitor",
+    repo: "buildbetter-app/buildbetter",
+    branch: "fix-main-health",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Tracking main-health failures on main.",
+    meta: {}
+  };
+  let paseoMainOwner = {
+    key: "paseo:srv_bb3.paseo_main_owner",
+    kind: "paseo",
+    id: "paseo_main_owner",
+    title: "Fix red main-health CI",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 1000).toISOString(),
+    lastUserText: "Stop. Do not continue this task.",
+    lastAgentAt: new Date(clock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 10 * MIN).toISOString(),
+    lastAgentText: "Fixing main-health on main.",
+    meta: { serverId: "srv_bb3" }
+  };
+
+  let indexSearchCalls = 0;
+  const fakeRuntime = {
+    sessionIndex: {
+      async search(q) {
+        indexSearchCalls += 1;
+        if (/pulumi|ec2|main/i.test(q)) {
+          return [{
+            sessionId: "hist_infra_001",
+            ts: new Date(clock - 20 * MIN).toISOString(),
+            role: "assistant",
+            snippet: "Pulumi EKS hardening PR buildbetter-app/buildbetter#11015 fixes ec2:CreateLaunchTemplate"
+          }];
+        }
+        return [];
+      }
+    },
+    agentStore: {
+      getSession: (sid) => (sid === "hist_infra_001" ? { id: sid, title: "Historical BuildBot3 Pulumi owner" } : null)
+    }
+  };
+
+  const supervisor = new FleetSupervisor({
+    dataDir,
+    runtime: fakeRuntime,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [blockedMain, codexHigherScore, paseoMainOwner],
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          pushed.push(q);
+          return { outreachId: "o_r2", pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => supervisor.stop());
+  supervisor.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  // Tick 1: owner just sent "Stop. Do not continue this task." to paseoMainOwner -> MUST NOT delegate to paseoMainOwner!
+  await supervisor.tick({ reason: "test" });
+  assert.equal(delivered.some((d) => d.thread.key === paseoMainOwner.key), false, "must not delegate to sibling stopped by owner");
+  assert.ok(indexSearchCalls >= 1, "runtime.sessionIndex.search must be queried for historical sibling discovery");
+
+  // Tick 2: clear owner stop on paseoMainOwner (long-idle) -> delegates ONCE to paseoMainOwner (even though codexHigherScore scored higher).
+  clock += 30 * MIN;
+  paseoMainOwner = {
+    ...paseoMainOwner,
+    lastUserAt: new Date(clock - 4 * 60 * MIN).toISOString(),
+    lastUserText: "Keep main green",
+    lastAgentAt: new Date(clock - 30 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 30 * MIN).toISOString()
+  };
+  blockedMain = {
+    ...blockedMain,
+    lastAgentAt: new Date(clock - 2 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 2 * MIN).toISOString()
+  };
+  await supervisor.tick({ reason: "test" });
+  const sibDeliveries1 = delivered.filter((d) => d.thread.key === paseoMainOwner.key && d.playbook === "blocker-delegate");
+  assert.equal(sibDeliveries1.length, 1, "should delegate once to routable Paseo sibling");
+
+  // Tick 3 (10 minutes later): blockedMain posts another still-blocked reply -> MUST respect 60m cooldown for paseoMainOwner (not re-delegate!).
+  clock += 10 * MIN;
+  blockedMain = {
+    ...blockedMain,
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Still blocked because main is red on main-health.",
+    lastAgentFull: "Still blocked because main is red on main-health."
+  };
+  await supervisor.tick({ reason: "test" });
+  const sibDeliveries2 = delivered.filter((d) => d.thread.key === paseoMainOwner.key && d.playbook === "blocker-delegate");
+  assert.equal(sibDeliveries2.length, 1, "cooldown must prevent re-delegating to the selected routable sibling within 60m");
+});
+
+test("PR #458 Round 3 regressions: resolved dependency, blocked-consumer non-delegation, shared-sibling reuse, send-cap watch retention, and new blocker episodes", async (t) => {
+  const MIN = 60_000;
+  let clock = Date.parse("2026-12-04T22:00:00.000Z");
+
+  // 1. Subsequent resolution statement prevents flagging historical failure as active dependency blocker.
+  const resolvedDiag = diagnoseAgentBlocker({
+    key: "paseo:srv_1.repaired_main",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Initially origin/main is red. I fixed the failing workflow; main is now green."
+  }, { now: clock });
+  assert.equal(resolvedDiag, null, "resolved dependency report must not be diagnosed as active blocker");
+
+  // 2. Two ordinary feature sessions both reporting "Blocked because origin/main is red." must NOT delegate to each other.
+  const featA = {
+    key: "paseo:srv_1.feat_a",
+    kind: "paseo",
+    title: "Implement billing page",
+    repo: "acme/app",
+    agentStatus: "idle",
+    lastAgentText: "Blocked because origin/main is red.",
+    meta: { serverId: "srv_1" }
+  };
+  const featB = {
+    key: "paseo:srv_1.feat_b",
+    kind: "paseo",
+    title: "Implement account settings",
+    repo: "acme/app",
+    agentStatus: "idle",
+    lastAgentText: "Blocked because origin/main is red.",
+    meta: { serverId: "srv_1" }
+  };
+  const peerBlockedMatch = findUnblockingSiblings({
+    blockerText: featA.lastAgentText,
+    blockedThread: featA,
+    threadsByKey: new Map([[featA.key, featA], [featB.key, featB]])
+  });
+  assert.equal(peerBlockedMatch.siblings.length, 0, "another blocked feature consumer must not be matched as a main-green owner");
+
+  // 3. Multiple blockers selecting the same idle sibling in one scan reuse the coordination (only 1 sibling send),
+  //    AND when continuation delivery hits maxSendsPerTick, the watch is retained and delivered on the next tick!
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-blocker-r3-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const delivered = [];
+  const pushed = [];
+
+  let blocked1 = {
+    key: "paseo:srv_bb3.feat_1",
+    kind: "paseo",
+    id: "feat_1",
+    title: "Feature 1",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Ship feature 1",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because origin/main is red.",
+    lastAgentFull: "Cannot proceed because origin/main is red.",
+    meta: { serverId: "srv_bb3" }
+  };
+  let blocked2 = {
+    ...blocked1,
+    key: "paseo:srv_bb3.feat_2",
+    id: "feat_2",
+    title: "Feature 2"
+  };
+  let mainOwner = {
+    key: "paseo:srv_bb3.main_fixer",
+    kind: "paseo",
+    id: "main_fixer",
+    title: "Fix red main-health CI",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 240 * MIN).toISOString(),
+    lastUserText: "Keep main green",
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
+    lastAgentText: "Monitoring main.",
+    meta: { serverId: "srv_bb3" }
+  };
+
+  const supervisor = new FleetSupervisor({
+    dataDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      limits: { maxSendsPerTick: 1 },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [blocked1, blocked2, mainOwner],
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          pushed.push(q);
+          return { outreachId: `o_${pushed.length}`, pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => supervisor.stop());
+  supervisor.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  // Tick 1: BOTH blocked1 & blocked2 need mainOwner -> ONLY 1 delegation sent to mainOwner (second reuses the watch)!
+  await supervisor.tick({ reason: "test" });
+  assert.equal(delivered.filter((d) => d.thread.key === mainOwner.key && d.playbook === "blocker-delegate").length, 1);
+  assert.equal(supervisor.blockerCoordinations.size, 2, "both blocked sessions share active watch on mainOwner");
+
+  // Tick 2: mainOwner replies ("main is now green"), maxSendsPerTick === 1 -> blocked1 resumes on Tick 2, blocked2 RETAINS its watch!
+  clock += 5 * MIN;
+  mainOwner = {
+    ...mainOwner,
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Fixed workflow; main is now green."
+  };
+  await supervisor.tick({ reason: "test" });
+  const resumesAfterTick2 = delivered.filter((d) => d.playbook === "unblock-dependency");
+  assert.equal(resumesAfterTick2.length, 1, "first blocked session resumes within maxSendsPerTick=1");
+  assert.equal(supervisor.blockerCoordinations.size, 1, "second blocked session retains watch instead of dropping under send cap");
+  assert.equal(pushed.length, 0, "must not prematurely page owner when continuation was only deferred by send cap");
+
+  // Tick 3: blocked2 now resumes cleanly once send budget resets!
+  clock += 5 * MIN;
+  await supervisor.tick({ reason: "test" });
+  const resumesAfterTick3 = delivered.filter((d) => d.playbook === "unblock-dependency");
+  assert.equal(resumesAfterTick3.length, 2, "deferred blocked session must resume cleanly on next tick");
+  assert.equal(supervisor.blockerCoordinations.size, 0);
+
+  // 4. New blocker episode after owner answered earlier alert must NOT be suppressed by old dedupeKey.
+  const epDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-blocker-ep-"));
+  t.after(() => fs.rmSync(epDir, { recursive: true, force: true }));
+  let soloBlocked = {
+    ...blocked1,
+    key: "paseo:srv_bb3.solo_ep",
+    id: "solo_ep",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString()
+  };
+  const epPushed = [];
+  const epSup = new FleetSupervisor({
+    dataDir: epDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [soloBlocked],
+      executor: {
+        async deliver() { return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          epPushed.push(q);
+          return { outreachId: `o_ep_${epPushed.length}`, pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => epSup.stop());
+  epSup.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  await epSup.tick({ reason: "test" });
+  const firstAlert = epSup.store.openQuestions().find((q) => q.threadKey === soloBlocked.key);
+  assert.ok(firstAlert);
+  epSup.store.answerQuestion(firstAlert.id, "retry");
+
+  // 2 hours later: new agent message reports red main again -> MUST open a fresh card & notify!
+  clock += 120 * MIN;
+  soloBlocked = {
+    ...soloBlocked,
+    lastAgentAt: new Date(clock - 2 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 2 * MIN).toISOString()
+  };
+  await epSup.tick({ reason: "test" });
+  const secondAlert = epSup.store.openQuestions().find((q) => q.threadKey === soloBlocked.key);
+  assert.ok(secondAlert, "new blocker episode after prior answered alert must open a fresh Needs You card");
+  assert.notEqual(secondAlert.dedupeKey, firstAlert.dedupeKey);
+});
+
+test("PR #458 Round 4 regressions: resolved auth failure, Paseo conversational prRefs, unmanaged remote sibling fallback, and reused-watch baseline separation", async (t) => {
+  const MIN = 60_000;
+  let clock = Date.parse("2026-12-04T23:00:00.000Z");
+
+  // 1. Resolved historical auth failure in a multi-line report must NOT raise an owner-wall.
+  const resolvedAuth = diagnoseAgentBlocker({
+    key: "paseo:srv_1.auth_recovered",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: [
+      "Initially missing AWS credentials prevented the check.",
+      "Switched to the configured staging profile.",
+      "Authentication succeeded and the AWS check passed cleanly.",
+      "Updated the verification log.",
+      "No remaining errors.",
+      "Summary posted."
+    ].join("\n")
+  }, { now: clock });
+  assert.equal(resolvedAuth, null, "resolved historical AWS credential failure must not raise an owner-wall");
+
+  // 2. Real Paseo thread whose conversational thread.prRefs includes the cited dependency PR must NOT filter it out!
+  const paseoBlocked = {
+    key: "paseo:srv_1.consumer",
+    kind: "paseo",
+    title: "App integration",
+    repo: "acme/app",
+    prRefs: ["acme/schema#123"], // scraped from assistant's blocker message by paseoThread()
+    agentStatus: "idle",
+    meta: { serverId: "srv_1" }
+  };
+  const schemaOwner = {
+    key: "paseo:srv_1.schema_owner",
+    kind: "paseo",
+    title: "Schema migration PR",
+    repo: "acme/schema",
+    prRefs: ["acme/schema#123"],
+    agentStatus: "idle",
+    lastAgentText: "Finishing acme/schema#123.",
+    meta: { serverId: "srv_1" }
+  };
+  const paseoDepMatch = findUnblockingSiblings({
+    blockerText: "Blocked on another PR acme/schema#123.",
+    blockedThread: paseoBlocked,
+    threadsByKey: new Map([[paseoBlocked.key, paseoBlocked], [schemaOwner.key, schemaOwner]])
+  });
+  assert.equal(paseoDepMatch.siblings[0]?.threadKey, schemaOwner.key, "conversational thread.prRefs must not discard explicit dependency PR");
+
+  // 3. Unmanaged remote sibling (manageRemoteHosts: false) is excluded before delegate selection so a local owner gets delegated,
+  //    AND a second blocked session joining an already-active watch keeps its own blockedBaselineAt so it is NOT dropped before the sibling replies!
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-blocker-r4-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const delivered = [];
+  const pushed = [];
+
+  const remoteStandingOwner = {
+    key: "paseo:srv_remote.remote_main_owner",
+    kind: "paseo",
+    id: "remote_main_owner",
+    title: "Standing BuildBot Main Green Steward — fix main-health",
+    repo: "acme/app",
+    branch: "fix-main-health",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 240 * MIN).toISOString(),
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
+    lastAgentText: "Standing by on remote host.",
+    meta: { serverId: "srv_remote", remoteHost: true }
+  };
+  let localOwner = {
+    key: "paseo:srv_local.local_main_owner",
+    kind: "paseo",
+    id: "local_main_owner",
+    title: "Fix red main-health CI",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 240 * MIN).toISOString(),
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
+    lastAgentText: "Checking main-health.",
+    meta: { serverId: "srv_local" }
+  };
+  let firstBlocked = {
+    key: "paseo:srv_local.b1",
+    kind: "paseo",
+    id: "b1",
+    title: "Feature B1",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Ship B1",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because origin/main is red.",
+    lastAgentFull: "Cannot proceed because origin/main is red.",
+    meta: { serverId: "srv_local" }
+  };
+  let secondBlocked = null;
+
+  const sup = new FleetSupervisor({
+    dataDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true, manageRemoteHosts: false }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [remoteStandingOwner, localOwner, firstBlocked, ...(secondBlocked ? [secondBlocked] : [])],
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          pushed.push(q);
+          return { outreachId: `o_r4_${pushed.length}`, pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => sup.stop());
+  sup.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  // Tick 1 (23:00): remoteStandingOwner scores higher but is unmanaged remote -> MUST delegate to localOwner!
+  await sup.tick({ reason: "test" });
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].thread.key, localOwner.key, "must skip unmanaged remote sibling and delegate to local owner");
+  localOwner = { ...localOwner, agentStatus: "running" };
+
+  // Tick 2 (23:02): secondBlocked reports red main at 23:01 (AFTER Tick 1's 23:00 send) -> reuses localOwner watch with blockedBaselineAt=23:02!
+  clock += 2 * MIN;
+  secondBlocked = {
+    ...firstBlocked,
+    key: "paseo:srv_local.b2",
+    id: "b2",
+    title: "Feature B2",
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString()
+  };
+  await sup.tick({ reason: "test" });
+  assert.equal(sup.blockerCoordinations.size, 2, "secondBlocked must join active localOwner watch");
+
+  // Tick 3 (23:03): localOwner still running -> secondBlocked watch must NOT be deleted as 'new progress' and must NOT page owner!
+  clock += MIN;
+  await sup.tick({ reason: "test" });
+  assert.equal(sup.blockerCoordinations.has(secondBlocked.key), true, "reused watch must preserve separate blockedBaselineAt while sibling is working");
+  assert.equal(pushed.length, 0);
+
+  // Tick 4 (23:05): localOwner finishes -> BOTH firstBlocked and secondBlocked resume cleanly!
+  clock += 2 * MIN;
+  localOwner = {
+    ...localOwner,
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 30_000).toISOString(),
+    lastActivityAt: new Date(clock - 30_000).toISOString(),
+    lastAgentText: "Fixed workflow; main is now green."
+  };
+  await sup.tick({ reason: "test" });
+  const resumedKeys = delivered.filter((d) => d.playbook === "unblock-dependency").map((d) => d.thread.key).sort();
+  assert.deepEqual(resumedKeys, [firstBlocked.key, secondBlocked.key]);
+});
+
+test("PR #458 Round 5 regressions: unrelated passing tests never clear auth wall, ActiveWork kind:'standing' cross-repo match, and sibling pending nudge suppression after delegation", async (t) => {
+  const MIN = 60_000;
+  const clock = Date.parse("2026-12-04T23:30:00.000Z");
+
+  // 1. Unrelated passing unit tests must NOT clear an unresolved AWS credentials wall!
+  const authStillWall = diagnoseAgentBlocker({
+    key: "paseo:srv_1.aws_wall_with_tests",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Missing AWS credentials prevent deployment.\nUnit tests are now passing."
+  }, { now: clock });
+  assert.equal(authStillWall?.kind, "owner-wall", "unrelated passing unit tests must not clear a missing AWS credentials wall");
+
+  // 2. Registered ActiveWork standing infra owner projected with `kind: "standing"` (not `workKind`) must match cross-repo on same host!
+  const blockedApp = {
+    key: "paseo:srv_1.app_deploy",
+    kind: "paseo",
+    title: "Deploy staging app",
+    repo: "acme/app",
+    agentStatus: "idle",
+    meta: { serverId: "srv_1" }
+  };
+  const infraSession = {
+    key: "paseo:srv_1.pulumi_infra",
+    kind: "paseo",
+    title: "Maintain shared Pulumi infrastructure",
+    repo: "acme/infra",
+    agentStatus: "idle",
+    lastAgentText: "Ready for Pulumi changes.",
+    meta: { serverId: "srv_1" }
+  };
+  const standingMatch = findUnblockingSiblings({
+    blockerText: "Deployment is blocked on shared Pulumi infrastructure.",
+    blockedThread: blockedApp,
+    threadsByKey: new Map([[blockedApp.key, blockedApp], [infraSession.key, infraSession]]),
+    activeWorkItems: [{
+      id: "tw_infra_1",
+      kind: "standing",
+      repo: "acme/infra",
+      goal: "Maintain shared Pulumi infrastructure",
+      owner: { threadKey: infraSession.key }
+    }]
+  });
+  assert.equal(standingMatch.siblings[0]?.threadKey, infraSession.key, "ActiveWork item.kind='standing' must allow same-host cross-repo infra delegation");
+
+  // 3. After delegating to an idle sibling that ALSO had an ordinary `idle-report` nudge scheduled, only `blocker-delegate` is sent (never two sends in one tick)!
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-blocker-r5-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const delivered = [];
+  const blockedMain = {
+    key: "paseo:srv_1.feat_blocked",
+    kind: "paseo",
+    id: "feat_blocked",
+    title: "Feature PR",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Finish feature PR",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because origin/main is red.",
+    lastAgentFull: "Cannot proceed because origin/main is red.",
+    meta: { serverId: "srv_1" }
+  };
+  const idleMainOwner = {
+    key: "paseo:srv_1.main_owner_idle_promise",
+    kind: "paseo",
+    id: "main_owner_idle_promise",
+    title: "Fix red main-health CI",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 240 * MIN).toISOString(),
+    lastUserText: "Keep main green",
+    lastAgentAt: new Date(clock - 25 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 25 * MIN).toISOString(),
+    lastAgentText: "I will continue fixing main and run verification next.",
+    lastAgentFull: "I will continue fixing main and run verification next.",
+    meta: { serverId: "srv_1" }
+  };
+  const sup = new FleetSupervisor({
+    dataDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [blockedMain, idleMainOwner],
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion() { return { outreachId: "o_r5", pushed: true, skipped: null }; }
+      }
+    }
+  });
+  t.after(() => sup.stop());
+  sup.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  await sup.tick({ reason: "test" });
+  const sendsToSibling = delivered.filter((d) => d.thread.key === idleMainOwner.key);
+  assert.equal(sendsToSibling.length, 1, "sibling must not receive both blocker-delegate and idle-report in the same scan");
+  assert.equal(sendsToSibling[0].playbook, "blocker-delegate");
+});
+
+test("PR #458 Round 6 regressions: unrelated passing tests never clear dependency blocker, GitHub PR URL extraction, and merged/done blocked PR cancels active unblock watch", async (t) => {
+  const MIN = 60_000;
+  let clock = Date.parse("2026-12-04T23:45:00.000Z");
+
+  // 1. Passing local unit tests must NOT clear an upstream PR dependency blocker.
+  const depStillBlocked = diagnoseAgentBlocker({
+    key: "paseo:srv_1.dep_with_unit_tests",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Blocked on another PR acme/schema#123.\nMy unit tests are now passing."
+  }, { now: clock });
+  assert.equal(depStillBlocked?.kind, "dependency-blocker", "unrelated passing unit tests must not clear upstream PR dependency blocker");
+
+  // 2. GitHub pull-request URLs are normalized into PR refs so owning siblings match cleanly.
+  const blockedApp = {
+    key: "paseo:srv_1.app_consumer",
+    kind: "paseo",
+    title: "App integration",
+    repo: "acme/app",
+    agentStatus: "idle",
+    meta: { serverId: "srv_1" }
+  };
+  const schemaOwner = {
+    key: "paseo:srv_1.schema_owner",
+    kind: "paseo",
+    title: "Schema migration",
+    repo: "acme/schema",
+    prRefs: ["acme/schema#123"],
+    agentStatus: "idle",
+    lastAgentText: "Finishing schema PR.",
+    meta: { serverId: "srv_1" }
+  };
+  const urlSignals = extractBlockerSignals("Blocked on another PR https://github.com/acme/schema/pull/123.", { thread: blockedApp });
+  assert.deepEqual(urlSignals.prRefs, ["acme/schema#123"]);
+  const urlSiblings = findUnblockingSiblings({
+    blockerText: "Blocked on another PR https://github.com/acme/schema/pull/123.",
+    blockedThread: blockedApp,
+    threadsByKey: new Map([[blockedApp.key, blockedApp], [schemaOwner.key, schemaOwner]])
+  });
+  const urlPlan = planBlockerUnblock({
+    diagnosis: { kind: "dependency-blocker", summary: "Blocked on another PR https://github.com/acme/schema/pull/123." },
+    blockerText: "Blocked on another PR https://github.com/acme/schema/pull/123.",
+    blockedThread: blockedApp,
+    siblings: urlSiblings.siblings,
+    signals: urlSiblings.signals
+  });
+  assert.equal(urlPlan.strategy, "delegate_sibling");
+  assert.equal(urlPlan.sibling?.threadKey, schemaOwner.key);
+
+  // 3. If the blocked session's tracked PR merges while a sibling watch is active, cancel the watch instead of sending unblock-dependency.
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-blocker-r6-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const delivered = [];
+  let prState = "CLOSED_UNTRACKED";
+  const blockedWithPr = {
+    key: "paseo:srv_1.blocked_pr_done",
+    kind: "paseo",
+    id: "blocked_pr_done",
+    title: "App PR",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: ["acme/app#42"],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Finish PR #42",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because origin/main is red.",
+    lastAgentFull: "Cannot proceed because origin/main is red.",
+    meta: { serverId: "srv_1" }
+  };
+  let mainFixer = {
+    key: "paseo:srv_1.main_fixer_r6",
+    kind: "paseo",
+    id: "main_fixer_r6",
+    title: "Fix red main-health CI",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 240 * MIN).toISOString(),
+    lastUserText: "Keep main green",
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
+    lastAgentText: "Monitoring main.",
+    meta: { serverId: "srv_1" }
+  };
+  const sup = new FleetSupervisor({
+    dataDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [blockedWithPr, mainFixer],
+      fetchPrStates: async () => {
+        if (prState !== "MERGED") return new Map();
+        return new Map([["acme/app#42", { ref: "acme/app#42", repo: "acme/app", number: 42, state: "MERGED", mergedAt: new Date(clock - MIN).toISOString() }]]);
+      },
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion() { return { outreachId: "o_r6", pushed: true, skipped: null }; }
+      }
+    }
+  });
+  t.after(() => sup.stop());
+  sup.store.saveDiagnosis({ dailyDay: "2026-12-04", hourlyAt: new Date(clock).toISOString() });
+
+  // Tick 1: delegates to mainFixer and creates active watch.
+  await sup.tick({ reason: "test" });
+  assert.equal(sup.blockerCoordinations.size, 1);
+
+  // Tick 2: blockedWithPr's PR merges while mainFixer also replies -> watch MUST cancel with ZERO unblock-dependency sent!
+  clock += 5 * MIN;
+  prState = "MERGED";
+  mainFixer = {
+    ...mainFixer,
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Main is now green."
+  };
+  await sup.tick({ reason: "test" });
+  assert.equal(sup.blockerCoordinations.size, 0, "merged PR must cancel active unblock watch");
+  assert.equal(delivered.filter((d) => d.playbook === "unblock-dependency").length, 0, "must not send unblock-dependency after blocked PR already merged");
+});
+
+test("PR #458 Round 7 regressions: blocked-consumer conversational prRefs never prove ownership, unroutable Codex blocker still coordinates with Paseo sibling, and verified owner wall bypasses reviewOpenQuestions runModel", async (t) => {
+  const MIN = 60_000;
+  let clock = Date.parse("2026-12-05T00:00:00.000Z");
+
+  // 1. Another blocked consumer citing the same dependency PR in conversational prRefs must NOT be matched as its owner.
+  const consumerA = {
+    key: "paseo:srv_1.consumer_a",
+    kind: "paseo",
+    title: "Implement billing page",
+    repo: "acme/app",
+    prRefs: ["acme/schema#123"],
+    agentStatus: "idle",
+    lastAgentText: "Blocked on another PR acme/schema#123.",
+    meta: { serverId: "srv_1" }
+  };
+  const consumerB = {
+    key: "paseo:srv_1.consumer_b",
+    kind: "paseo",
+    title: "Implement account settings",
+    repo: "acme/app",
+    prRefs: ["acme/schema#123"], // scraped conversationally by paseoThread()
+    agentStatus: "idle",
+    lastAgentText: "Blocked on another PR acme/schema#123.",
+    meta: { serverId: "srv_1" }
+  };
+  const consumerMatch = findUnblockingSiblings({
+    blockerText: consumerA.lastAgentText,
+    blockedThread: consumerA,
+    threadsByKey: new Map([[consumerA.key, consumerA], [consumerB.key, consumerB]])
+  });
+  assert.equal(consumerMatch.siblings.length, 0, "blocked consumer citing the same PR in conversational prRefs must not be selected as PR owner");
+
+  // 2. Writer-locked Codex session (no CLI route) reporting red main still delegates to an eligible Paseo main-recovery sibling!
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-blocker-r7-codex-"));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const delivered = [];
+  const pushed = [];
+  const codexLocked = {
+    key: "codex:locked_1",
+    kind: "codex",
+    id: "locked_1",
+    title: "Codex Desktop feature",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Finish feature",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because origin/main is red.",
+    lastAgentFull: "Cannot proceed because origin/main is red.",
+    meta: { originator: "Codex Desktop", source: "vscode" }
+  };
+  let paseoMainFixer = {
+    key: "paseo:srv_1.main_fixer_r7",
+    kind: "paseo",
+    id: "main_fixer_r7",
+    title: "Fix red main-health CI",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 240 * MIN).toISOString(),
+    lastUserText: "Keep main green",
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
+    lastAgentText: "Monitoring main.",
+    meta: { serverId: "srv_1" }
+  };
+  const supCodex = new FleetSupervisor({
+    dataDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listCodexThreads: async () => [codexLocked],
+      listClaudeThreads: async () => [],
+      listConductorThreads: async () => [],
+      listAntigravityThreads: async () => [],
+      listPaseoThreads: async () => [paseoMainFixer],
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          pushed.push(q);
+          return { outreachId: `o_r7_${pushed.length}`, pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => supCodex.stop());
+  supCodex.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(clock).toISOString() });
+
+  await supCodex.tick({ reason: "test" });
+  assert.equal(delivered.filter((d) => d.thread.key === paseoMainFixer.key && d.playbook === "blocker-delegate").length, 1, "unroutable writer-locked Codex blocker must still coordinate with eligible Paseo sibling");
+  assert.equal(supCodex.blockerCoordinations.size, 1);
+
+  // Tick 2: Paseo sibling replies -> since Codex Desktop has no CLI route, owner is notified cleanly to resume it!
+  clock += 5 * MIN;
+  paseoMainFixer = {
+    ...paseoMainFixer,
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Fixed workflow; main is now green."
+  };
+  await supCodex.tick({ reason: "test" });
+  assert.equal(supCodex.blockerCoordinations.size, 0);
+  assert.ok(pushed.some((q) => q.threadKey === codexLocked.key && /responded on blocker/i.test(q.title)), "owner should be notified to resume unroutable session once sibling responds");
+
+  // 3. Verified owner-wall alert bypasses reviewOpenQuestions() even when review.enabled=true and runModel returns close!
+  const wallDir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-blocker-r7-review-"));
+  t.after(() => fs.rmSync(wallDir, { recursive: true, force: true }));
+  let runModelCalls = 0;
+  const wallPushed = [];
+  const wallThread = {
+    key: "paseo:srv_1.pulumi_wall_r7",
+    kind: "paseo",
+    id: "pulumi_wall_r7",
+    title: "Production deploy v1.323.0",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Deploy production",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Failure: BuildBot3 lacks ec2:CreateLaunchTemplate. An authorized infrastructure CI/operator must apply the shared Pulumi change first.",
+    lastAgentFull: "Failure: BuildBot3 lacks ec2:CreateLaunchTemplate. An authorized infrastructure CI/operator must apply the shared Pulumi change first.",
+    meta: { serverId: "srv_1" }
+  };
+  const wallSup = new FleetSupervisor({
+    dataDir: wallDir,
+    config: {
+      mode: "auto",
+      push: "buzzkit",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: true },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      runModel: async (prompt) => {
+        runModelCalls += 1;
+        // Return a valid close verdict for every id if called — verified owner walls must never reach here!
+        const ids = [...String(prompt ?? "").matchAll(/fq_[a-f0-9]+/g)].map((m) => m[0]);
+        return { ok: true, stdout: JSON.stringify({ verdicts: ids.map((id) => ({ id, action: "close", reason: "closed by mock reviewer" })) }), stderr: "" };
+      },
+      listPaseoThreads: async () => [wallThread],
+      executor: {
+        async deliver() { return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion(q) {
+          wallPushed.push(q);
+          return { outreachId: `o_wall_r7_${wallPushed.length}`, pushed: true, skipped: null };
+        }
+      }
+    }
+  });
+  t.after(() => wallSup.stop());
+  wallSup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(clock).toISOString() });
+
+  await wallSup.tick({ reason: "test" });
+  assert.equal(runModelCalls, 0, "verified owner-wall alert must be excluded from reviewOpenQuestions() batch");
+  assert.equal(wallPushed.length, 1, "verified owner-wall alert must push immediately even with background review enabled");
+});
