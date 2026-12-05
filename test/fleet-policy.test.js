@@ -2279,4 +2279,16 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
     lastAgentText: "Waiting on the remote-dev agent. Remote-dev agent replied. Next: run the check on #11155."
   });
   assert.notEqual(classifyThread(bareNamedReply, { now: NOW }).wait?.source, "peer", "bare named peer reply without leading article must resolve wait");
+
+  // Plural peer-agent handoff ("Waiting on the subagents to finish cleanup.") classifies as peer wait, not infra-blocked.
+  const pluralPeerWait = makeThread({
+    key: "paseo:srv.plural-peer-wait",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the subagents to finish cleanup."
+  });
+  const pluralClassified = classifyThread(pluralPeerWait, { now: NOW });
+  assert.equal(pluralClassified.state, "waiting-ci", "plural subagent handoff must stay waiting-ci");
+  assert.equal(pluralClassified.wait?.source, "peer");
 });

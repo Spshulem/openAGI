@@ -10,7 +10,7 @@ const DELIBERATE_STOP_MS = 60_000;
 // Re-exported for callers that already import it from here.
 export { SUPERVISOR_PREFIX };
 
-const PEER_AGENT_NOUN_SRC = String.raw`(?:agent|subagent|coordinator|(?:peer|remote[- ]?dev|other|another|helper|companion)\s+(?:agent|session|worker))`;
+const PEER_AGENT_NOUN_SRC = String.raw`(?:agents?|subagents?|coordinators?|(?:peer|remote[- ]?dev|other|another|helper|companion)\s+(?:agents?|sessions?|workers?))`;
 const PEER_AGENT_ENTITY_RE = new RegExp(String.raw`\b((?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC})\b`, "i");
 const PEER_AGENT_ENTITY_GLOBAL_RE = new RegExp(String.raw`\b((?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC})\b`, "gi");
 const PEER_AGENT_COORD_TAIL_RE = new RegExp(String.raw`^(?:\s*,\s*and\s+|\s*,\s*|\s+and\s+)(?:the\s+|a\s+|an\s+|other\s+|another\s+)?((?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC})\b`, "i");
@@ -20,7 +20,7 @@ const PEER_AGENT_WAIT_NEGATION_RE = /\b(?:no(?:\s+longer)?|neither|none|not|neve
 export const PEER_AGENT_WAIT_PATTERNS = Object.freeze([
   new RegExp(String.raw`\b(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\b[^.?!\n]{0,60}\bwill\s+(?:tell|notify|ping|alert|update|message|report\s+back(?:\s+to)?|let)\s+(?:me|us)\b`, "i"),
   new RegExp(String.raw`(?<!\b(?:not|no longer|never|don['’]?t|do not|isn['’]?t|is not|stopped|won['’]?t|will not)\s+)\bwait(?:ing)?\s+(?:on|for)\s+(?:the\s+|a\s+|an\s+|another\s+|other\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\b`, "i"),
-  new RegExp(String.raw`\b(?:once|when)\s+(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\s+(?:reports?|finishes?|completes?|responds?|replies?|tells?\s+me|notifies?\s+me|lets?\s+me\s+know)\b`, "i")
+  new RegExp(String.raw`\b(?:once|when)\s+(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\s+(?:report(?:s)?|finish(?:es)?|complete(?:s)?|respond(?:s)?|repl(?:y|ies)|tell(?:s)?\s+(?:me|us)|notif(?:y|ies)\s+(?:me|us)|let(?:s)?\s+(?:me|us)\s+know)\b`, "i")
 ]);
 
 const PEER_AGENT_MENTION_RE = new RegExp(String.raw`\b${PEER_AGENT_NOUN_SRC}\b`, "i");
@@ -30,7 +30,7 @@ const PEER_AGENT_RESOLVE_VERB_RE = /\b(?:already\s+|now\s+)?(?:reported\s+back|r
 const PEER_AGENT_STILL_ACTIVE_RE = /(?:\b(?:until|will|still|if|unless|assuming|provided|should|would|could|might|may|must|probably|hopefully|soon|going\s+to|plan(?:s|ning)?\s+to|expected\s+to|supposed\s+to|likely\s+to|estimated\s+to|await(?:s|ing)?|wait(?:s|ing)?\s+(?:for|on)|(?:is|are|was|were|remains?|stay(?:s|ing)?)\s+(?:still\s+)?(?:running|in\s+progress)|in\s+progress)\b|['’]ll\b)/i;
 const PEER_AGENT_FUTURE_CONDITIONAL_RE = /\b(?:when|whenever|once|after|as\s+soon\s+as)\b[^,.?!\n]{0,60}\b(?:report(?:s)?|finish(?:es)?|complete(?:s)?|respond(?:s)?|repl(?:y|ies)|clear(?:s)?|free(?:s)?|come(?:s)?\s+back|tell(?:s)?|notif(?:y|ies)|let(?:s)?|(?:is|are)\s+(?:done|finished|complete(?:d)?|ready|freed|cleared|back\s+up)|(?:has|have)\s+(?:finished|completed|replied|responded|cleared|freed))\b/i;
 const PEER_AGENT_NEGATED_RESOLVE_RE = /\b(?:not(?:\s+yet)?|n['’]t|never|no\s+(?:reply|response|word|update))\b/i;
-const PEER_AGENT_GENERIC_ONLY_RE = /^(?:agent|subagent|coordinator|peer\s+agent|other\s+agent|another\s+agent|other\s+session|another\s+session)$/i;
+const PEER_AGENT_GENERIC_ONLY_RE = /^(?:agents?|subagents?|coordinators?|peer\s+agents?|other\s+agents?|another\s+agent|other\s+sessions?|another\s+session)$/i;
 
 function normalizePeerIdentity(raw) {
   let norm = String(raw ?? "").toLowerCase().replace(/\s+/g, " ").trim();
@@ -105,7 +105,7 @@ export function isWaitingOnPeerAgent(text) {
   const pendingPeers = new Set();
   let lastPeerId = null;
   let activePeerAntecedent = null;
-  const pronounWaitRe = /\b(?:once|when)\s+it\s+(?:reports?|finishes?|completes?|clears?|notifies?\s+me|tells?\s+me)\b/i;
+  const pronounWaitRe = /\b(?:once|when)\s+(?:it|they)\s+(?:report(?:s)?|finish(?:es)?|complete(?:s)?|clear(?:s)?|notif(?:y|ies)\s+(?:me|us)|tell(?:s)?\s+(?:me|us))\b/i;
 
   for (let i = 0; i < clauses.length; i += 1) {
     const clause = clauses[i];
