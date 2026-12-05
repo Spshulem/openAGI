@@ -4143,6 +4143,26 @@ export function evaluateGoalCompletion(
       reason: `${pr.ref ?? "linked PR"} was closed before landing; reopen or open a replacement PR and verify CI`
     });
   }
+  if (codePrMissingRequestedPr) {
+    if (reportOnlyScope) {
+      return {
+        verdict: "waiting",
+        scopeRestricted: true,
+        currentStage: "implement_and_verify",
+        openMilestones,
+        reason: "requested PR follow-up held under owner's read-only / report-only scope"
+      };
+    }
+    return makeContinuationOrEscalate(contract, {
+      currentStage: "implement_and_verify",
+      nextStage: "implement_and_verify",
+      openMilestones: permittedOpenMilestones,
+      maxContinuations,
+      localOnlyScope,
+      reportOnlyScope,
+      reason: "requested PR has not been opened and verified yet"
+    });
+  }
 
   // Honor persisted verified_done when no open milestones, mandatory stages,
   // unfinished prose, or unresolved test failures invalidate completion.

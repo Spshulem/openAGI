@@ -2884,8 +2884,9 @@ export class FleetSupervisor {
       // so its ask is not asked again: it stands until the agent speaks.
       const judgeAsk = question.askedBy === "judge";
       const reconciledAsk = question.playbook === "portfolio-reconcile" || String(question.dedupeKey ?? "").startsWith("reconcile:");
+      const goalGateAsk = Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:");
       const stale = this.isStaleGoalGateQuestion(question, thread.key)
-        || ((question.kind === "agent-ask" || question.kind === "agent-card") && !judgeAsk && !reconciledAsk ? !asked.has(question.dedupeKey) : agentSince);
+        || ((question.kind === "agent-ask" || question.kind === "agent-card") && !judgeAsk && !reconciledAsk && !goalGateAsk ? !asked.has(question.dedupeKey) : agentSince);
       if (ownerSince || stale) { this.store.settleQueuedAnswer(question.id, "superseded"); continue; }
       const route = chooseRoute(thread, this.mode === "auto" ? "auto" : "propose", deliveryState);
       if (!route) continue;

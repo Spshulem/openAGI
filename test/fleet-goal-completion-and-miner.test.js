@@ -8577,3 +8577,131 @@ test("Round 92: env-scoped not-started evidence, pre-submission store CI/PR gate
   };
   assert.notEqual(evaluateGoalCompletion(deriveGoalContract(sameSentencePeer), sameSentencePeer).peerWait, true);
 });
+
+test("Round 93: missing requested PR triggers implement_and_verify on code_pr goals, and queued goal-gate answers survive delivery retry", async (t) => {
+  // 1. P2 (PRRT_kwDOSXXJAc7AHjf9): untracked code_pr requesting "open a PR" with no PR opened yet must continue (not silently wait)!
+  const missingPrThread = {
+    key: "paseo:srv_local.r93_missing_pr",
+    title: "Login bug",
+    agentStatus: "idle",
+    prRefs: [],
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastUserText: "Fix the login bug and open a PR.",
+    lastAgentAt: "2026-12-05T11:10:00.000Z",
+    lastAgentFull: "Implemented the fix. All tests passed. Done."
+  };
+  const cMissing = deriveGoalContract(missingPrThread);
+  assert.equal(cMissing.workflowKind, "code_pr");
+  assert.equal(cMissing.requiresPrOpen, true);
+  const vMissing = evaluateGoalCompletion(cMissing, missingPrThread);
+  assert.equal(vMissing.verdict, "continue_goal", "missing explicitly requested PR on code_pr must emit continue_goal");
+  assert.equal(vMissing.nextStage, "implement_and_verify");
+  assert.doesNotMatch(vMissing.reason, /\bmerge\b/i);
+
+  // Report-only scope must still hold the missing-PR continuation.
+  const cMissingRo = deriveGoalContract({
+    ...missingPrThread,
+    lastUserText: "Fix the login bug and open a PR. Report only; do not edit code."
+  });
+  const vMissingRo = evaluateGoalCompletion(cMissingRo, {
+    ...missingPrThread,
+    lastUserText: "Fix the login bug and open a PR. Report only; do not edit code."
+  });
+  assert.equal(vMissingRo.verdict, "waiting");
+  assert.equal(vMissingRo.scopeRestricted, true);
+
+  // 2. P2 (PRRT_kwDOSXXJAc7AHjgA): queued goal-gate answer must NOT be falsely marked superseded when processGoalCompletionContracts skips regenerating asks due to ownerAnswerThreads!
+  const qDir = tmpDir("openagi-r93-queued-gate-");
+  t.after(() => fs.rmSync(qDir, { recursive: true, force: true }));
+  const clk = Date.parse("2026-12-05T12:00:00.000Z");
+  const gateThread = {
+    key: "paseo:srv_local.r93_queued_gate",
+    kind: "paseo",
+    id: "r93_queued_gate",
+    title: "Prod deploy gate",
+    cwd: "/tmp/app",
+    repo: "org/app",
+    prRefs: ["org/app#930"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastUserText: "Fix the bug, get PR #930 merged, then ask me before deploying to production and QA.",
+    lastAgentAt: "2026-12-05T11:10:00.000Z",
+    lastAgentFull: "PR #930 is merged.",
+    meta: { serverId: "srv_local" }
+  };
+  const mergedPr = {
+    ref: "org/app#930",
+    repo: "org/app",
+    number: 930,
+    state: "MERGED",
+    headOid: "abc930",
+    ci: { state: "SUCCESS", failing: [], pending: [] }
+  };
+  const delivered = [];
+  let canDeliver = false;
+  const sup = new FleetSupervisor({
+    dataDir: qDir,
+    config: {
+      mode: "auto",
+      push: "none",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clk,
+      env: {},
+      skipHistoryMine: true,
+      listPaseoThreads: async () => [gateThread],
+      fetchPrStates: async () => new Map([[mergedPr.ref, mergedPr]]),
+      executor: {
+        async deliver(req) {
+          if (!canDeliver) return { status: "blocked", route: "paseo-send", detail: "temporarily unavailable" };
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        }
+      }
+    }
+  });
+  const contract = sup.goalContracts.syncThread(gateThread, { pr: mergedPr });
+  const q = sup.store.upsertQuestion({
+    kind: "agent-ask",
+    dedupeKey: `goal-gate:${gateThread.key}:deploy_approval:abc:${contract.goalDigest}`,
+    threadKey: gateThread.key,
+    prRef: mergedPr.ref,
+    title: "Ready to deploy to production & QA?",
+    body: "Blocked on: owner approval to deploy to production.",
+    options: ["Deploy to production & QA", "Hold deploy"],
+    meta: {
+      wall: "true",
+      ownerBlocker: "true",
+      goalContractId: gateThread.key,
+      goalDigest: String(contract.goalDigest),
+      ...(contract.goalUpdatedAt ? { goalUpdatedAt: String(contract.goalUpdatedAt) } : {}),
+      ownerGate: "deploy_approval"
+    }
+  });
+  sup.store.queueAnswer(
+    q.id,
+    "Deploy to production & QA",
+    "[OpenAGI supervisor] Owner approved: Deploy to production & QA.",
+    { typedOnly: false }
+  );
+  assert.equal(sup.store.queuedAnswers().length, 1);
+
+  // Now the route becomes available and a full tick runs: processGoalCompletionContracts skips regenerating
+  // the gate ask because ownerAnswerThreads() holds the queued answer, yet deliverQueuedAnswers MUST
+  // deliver it instead of falsely marking it superseded!
+  canDeliver = true;
+  await sup.tick();
+  assert.equal(delivered.length, 1, "queued goal-gate answer must be delivered rather than falsely superseded when unchanged");
+  assert.equal(sup.store.queuedAnswers().length, 0);
+  assert.equal(sup.store.question(q.id)?.pendingDelivery, undefined);
+});
