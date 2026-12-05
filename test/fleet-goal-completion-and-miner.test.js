@@ -5409,3 +5409,135 @@ test("PR #459 Round 61 regressions: current-report multi-suite test failures pre
   assert.ok(cpc.milestones.some((m) => m.status === "open" && /integration/i.test(m.label)));
   assert.equal(cpc.milestones.some((m) => /unit/i.test(m.label)), false, "already-resolved unit failure must not be persisted alongside unresolved integration failure");
 });
+
+test("PR #459 Round 62 regressions: chronological owner turn replay, clause-bound milestone reconciliation, and lastAgentFullAt report freshness", () => {
+  // 1. P1: Intervening owner revocation & stop in initial conversation (and across multi-turn gap between scans) remain effective after a neutral question!
+  const prMerged = { ref: "acme/app#620", state: "MERGED", headOid: "r62_sha_1", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const initialMultiTurn = {
+    key: "paseo:srv_local.r62_intervening_revoke",
+    title: "Deploy API",
+    prRefs: ["acme/app#620"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:05:00.000Z",
+    lastUserText: "What is the current status?",
+    lastAgentAt: "2026-12-05T10:06:00.000Z",
+    lastAgentFull: "PR #620 is merged into main.",
+    meta: {
+      conversation: [
+        { role: "user", text: "Deploy the API to production and QA.", at: "2026-12-05T10:00:00.000Z" },
+        { role: "assistant", text: "Opened PR #620.", at: "2026-12-05T10:01:00.000Z" },
+        { role: "user", text: "Do not deploy until I approve. Wait for me.", at: "2026-12-05T10:02:00.000Z" },
+        { role: "assistant", text: "Holding deployment.", at: "2026-12-05T10:03:00.000Z" },
+        { role: "user", text: "What is the current status?", at: "2026-12-05T10:05:00.000Z" }
+      ]
+    }
+  };
+  const cInit = deriveGoalContract(initialMultiTurn, { pr: prMerged });
+  assert.equal(cInit.prodDeployAuthorized, false, "intervening revocation must revoke prodDeployAuthorized on first scan");
+  assert.equal(cInit.deployAuthorized, false, "intervening revocation must revoke deployAuthorized on first scan");
+  assert.equal(cInit.ownerStoppedContinuation, true, "intervening 'Wait for me.' must persist ownerStoppedContinuation on first scan");
+  assert.notEqual(evaluateGoalCompletion(cInit, initialMultiTurn, { pr: prMerged }).verdict, "continue_goal");
+
+  // Also test multiple owner turns arriving between scan 1 and scan 2!
+  const scan1 = {
+    key: "paseo:srv_local.r62_between_scans",
+    title: "Deploy API",
+    prRefs: ["acme/app#620"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy the API to production and QA.",
+    lastAgentAt: "2026-12-05T10:01:00.000Z",
+    lastAgentFull: "PR #620 is merged into main.",
+    meta: {
+      conversation: [
+        { role: "user", text: "Deploy the API to production and QA.", at: "2026-12-05T10:00:00.000Z" }
+      ]
+    }
+  };
+  const cScan1 = deriveGoalContract(scan1, { pr: prMerged });
+  assert.equal(cScan1.prodDeployAuthorized, true);
+  const scan2 = {
+    ...scan1,
+    lastUserAt: "2026-12-05T10:05:00.000Z",
+    lastUserText: "What is the current status?",
+    meta: {
+      conversation: [
+        { role: "user", text: "Deploy the API to production and QA.", at: "2026-12-05T10:00:00.000Z" },
+        { role: "user", text: "Do not deploy until I approve. Wait for me.", at: "2026-12-05T10:02:00.000Z" },
+        { role: "user", text: "What is the current status?", at: "2026-12-05T10:05:00.000Z" }
+      ]
+    }
+  };
+  const cScan2 = deriveGoalContract(scan2, { pr: prMerged, existingContract: cScan1 });
+  assert.equal(cScan2.prodDeployAuthorized, false, "intervening revocation between scans must clear prodDeployAuthorized");
+  assert.equal(cScan2.deployAuthorized, false);
+  assert.equal(cScan2.ownerStoppedContinuation, true);
+
+  // Explicit later re-authorization + resume lifts both restrictions.
+  const scan3 = {
+    ...scan2,
+    lastUserAt: "2026-12-05T10:08:00.000Z",
+    lastUserText: "Go ahead and resume; deploy to production.",
+    meta: {
+      conversation: [
+        ...scan2.meta.conversation,
+        { role: "user", text: "Go ahead and resume; deploy to production.", at: "2026-12-05T10:08:00.000Z" }
+      ]
+    }
+  };
+  const cScan3 = deriveGoalContract(scan3, { pr: prMerged, existingContract: cScan2 });
+  assert.equal(cScan3.ownerStoppedContinuation, false);
+  assert.equal(cScan3.prodDeployAuthorized, true);
+  assert.equal(cScan3.deployAuthorized, true);
+
+  // 2. P2: "Unit tests passed; integration tests were not rerun." must NOT mark persisted integration failure done!
+  const intFail1 = {
+    key: "paseo:srv_local.r62_clause_bound",
+    title: "Fix parser",
+    agentStatus: "idle",
+    lastUserText: "Fix the parser and ensure integration and unit tests pass.",
+    lastAgentAt: "2026-12-05T10:00:00.000Z",
+    lastAgentFull: "Integration tests are failing."
+  };
+  const cif1 = deriveGoalContract(intFail1);
+  assert.ok(cif1.milestones.some((m) => m.status === "open" && /integration/i.test(m.label)));
+  const intFail2 = {
+    ...intFail1,
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Unit tests passed; integration tests were not rerun. All requirements are complete."
+  };
+  const cif2 = deriveGoalContract(intFail2, { existingContract: cif1 });
+  const intMs = cif2.milestones.find((m) => /integration/i.test(m.label));
+  assert.equal(intMs?.status, "open", "'Unit tests passed; integration tests were not rerun.' must keep integration milestone open");
+  assert.equal(intMs?.verificationFailure, true);
+  assert.notEqual(evaluateGoalCompletion(cif2, intFail2).verdict, "verified_done");
+
+  // 3. P2: Conductor synthetic limit notice advancing lastAgentAt while preserving lastAgentFull/lastAgentFullAt must NOT make old deploy/QA look newly authored on a new PR head!
+  const prHeadA = { ref: "acme/app#621", state: "MERGED", headOid: "head_a", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const prHeadB = { ref: "acme/app#621", state: "MERGED", headOid: "head_b", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const condThreadA = {
+    key: "conductor:r62_synthetic",
+    title: "Ship staging",
+    prRefs: ["acme/app#621"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy to staging and QA on staging.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFullAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging."
+  };
+  const cCondA = deriveGoalContract(condThreadA, { pr: prHeadA });
+  assert.equal(evaluateGoalCompletion(cCondA, condThreadA, { pr: prHeadA }).verdict, "verified_done");
+  // Synthetic limit notice arrives at 10:15 advancing lastAgentAt, while lastAgentFull + lastAgentFullAt stay at 10:05 and PR head advances to head_b.
+  const condThreadB = {
+    ...condThreadA,
+    lastAgentText: "You've hit your limit · resets 5pm",
+    lastAgentAt: "2026-12-05T10:15:00.000Z",
+    lastAgentFullAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging."
+  };
+  const cCondB = deriveGoalContract(condThreadB, { pr: prHeadB, existingContract: cCondA });
+  assert.equal(cCondB.deployedConfirmed, false, "synthetic notice must not refresh stale deploy evidence for new PR head");
+  assert.equal(cCondB.qaConfirmed, false, "synthetic notice must not refresh stale QA evidence for new PR head");
+  assert.notEqual(evaluateGoalCompletion(cCondB, condThreadB, { pr: prHeadB }).verdict, "verified_done");
+});

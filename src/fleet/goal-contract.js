@@ -520,11 +520,120 @@ function hasTargetEnvQaPass(text, { requiresProdDeploy = false, requiresStagingQ
   return detectTargetEnvQaPass(text, { requiresProdDeploy, requiresStagingQa }).passed;
 }
 
+function reportTimestampFor(thread) {
+  if (thread?.lastAgentFull) {
+    return thread.lastAgentFullAt ?? thread.lastAgentAt ?? null;
+  }
+  return thread?.lastAgentAt ?? null;
+}
+
 function reportDigestFor(thread, latestReport) {
   return shortHash(JSON.stringify({
-    at: thread?.lastAgentAt ?? null,
+    at: reportTimestampFor(thread),
     text: String(latestReport ?? "").slice(-400)
   }));
+}
+
+function ownerTurnKeyFor(text, atMs = 0) {
+  return shortHash(JSON.stringify({ atMs: Number(atMs) || 0, text: String(text ?? "").trim() }));
+}
+
+function collectChronologicalOwnerTurns(thread, latestOwnerText, lastUserAtMs) {
+  const convo = Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
+  const turns = [];
+  for (const m of convo) {
+    if (!m || !["user", "owner"].includes(String(m.role ?? "").toLowerCase())) continue;
+    const text = String(m.text ?? "").trim();
+    if (!text || text.startsWith(SUPERVISOR_PREFIX)) continue;
+    const atMs = Date.parse(m.at ?? m.timestamp ?? m.createdAt ?? "") || 0;
+    turns.push({ text, atMs, key: ownerTurnKeyFor(text, atMs) });
+  }
+  const latestTrimmed = String(latestOwnerText ?? "").trim();
+  if (latestTrimmed) {
+    const last = turns[turns.length - 1];
+    if (last && last.text === latestTrimmed) {
+      if (!last.atMs && lastUserAtMs) {
+        last.atMs = lastUserAtMs;
+        last.key = ownerTurnKeyFor(last.text, last.atMs);
+      }
+    } else {
+      turns.push({ text: latestTrimmed, atMs: lastUserAtMs, key: ownerTurnKeyFor(latestTrimmed, lastUserAtMs) });
+    }
+  }
+  return turns;
+}
+
+function selectUnprocessedOwnerTurns(ownerTurns, existingContract) {
+  if (!ownerTurns.length) return [];
+  if (!existingContract) return ownerTurns;
+  const prevKey = existingContract.lastOwnerTurnKey ?? null;
+  if (prevKey) {
+    for (let i = ownerTurns.length - 1; i >= 0; i -= 1) {
+      if (ownerTurns[i].key === prevKey) {
+        return ownerTurns.slice(i + 1);
+      }
+    }
+  }
+  const prevAtMs = Number(existingContract.lastOwnerTurnAtMs ?? 0) || 0;
+  if (prevAtMs > 0 && ownerTurns.some((t) => t.atMs > 0)) {
+    return ownerTurns.filter((t) => t.atMs > prevAtMs);
+  }
+  return ownerTurns;
+}
+
+function applyOwnerInstructionTurn(state, text, { atMs = 0, prevDeployApprovedMs = 0, isBaseline = false } = {}) {
+  const s = String(text ?? "").trim();
+  if (!s) return state;
+  const next = { ...state };
+  const afterGateApproval = !prevDeployApprovedMs || !atMs || atMs > prevDeployApprovedMs;
+  const strictlyAfterGateApproval = !prevDeployApprovedMs || (atMs > 0 && atMs > prevDeployApprovedMs);
+
+  const hasLocalOnly = LOCAL_ONLY_OWNER_SCOPE_RE.test(s);
+  const liftsLocalOnly = !isBaseline && LIFT_LOCAL_ONLY_RE.test(s) && !hasLocalOnly;
+  if (liftsLocalOnly) next.localOnly = false;
+  else if (hasLocalOnly) next.localOnly = true;
+
+  const hasReportOnly = REPORT_ONLY_OWNER_SCOPE_RE.test(s);
+  const liftsReportOnly = !isBaseline && LIFT_REPORT_ONLY_RE.test(s) && !hasReportOnly;
+  if (liftsReportOnly) next.reportOnly = false;
+  else if (hasReportOnly) next.reportOnly = true;
+
+  const hasStop = hasOwnerStopRestriction(s);
+  const liftsStop = !isBaseline && LIFT_OWNER_STOP_RE.test(s) && !hasStop;
+  if (liftsStop) next.ownerStoppedContinuation = false;
+  else if (hasStop) next.ownerStoppedContinuation = true;
+
+  const hasNoDeploy = NO_DEPLOY_APPROVED_RE.test(s);
+  const hasStagingOnly = STAGING_ONLY_SCOPE_RE.test(s);
+  const revokesDeploy = next.localOnly || next.reportOnly || (hasNoDeploy && afterGateApproval);
+  const authorizesDeploy = !next.localOnly && !next.reportOnly && !hasNoDeploy
+    && (isBaseline || strictlyAfterGateApproval)
+    && hasAffirmativeDeployAuthorization(s, AUTHORIZED_DEPLOY_RE);
+  const authorizesProdDeploy = !next.localOnly && !next.reportOnly && !hasNoDeploy && !hasStagingOnly
+    && (isBaseline || strictlyAfterGateApproval)
+    && hasAffirmativeDeployAuthorization(s, AUTHORIZED_PROD_DEPLOY_RE);
+
+  if (revokesDeploy) {
+    next.deployRevoked = true;
+    next.deployAuthorized = false;
+    next.prodDeployRevoked = true;
+    next.prodDeployAuthorized = false;
+  } else {
+    if (authorizesDeploy) {
+      next.deployRevoked = false;
+      next.deployAuthorized = true;
+    }
+    if (hasStagingOnly) {
+      next.prodDeployRevoked = true;
+      next.prodDeployAuthorized = false;
+    } else if (authorizesProdDeploy) {
+      next.deployRevoked = false;
+      next.prodDeployRevoked = false;
+      next.deployAuthorized = true;
+      next.prodDeployAuthorized = true;
+    }
+  }
+  return next;
 }
 function prioritizeAndCapMilestones(items, limit = 12) {
   if (!Array.isArray(items) || items.length <= limit) return items ?? [];
@@ -898,20 +1007,10 @@ export function deriveGoalContract(
   const latestOwnerText = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
     ? String(thread?.lastUserText ?? "")
     : "";
+  const lastUserAtMs = Date.parse(thread?.lastUserAt ?? "") || 0;
+  const ownerTurns = collectChronologicalOwnerTurns(thread, latestOwnerText, lastUserAtMs);
+  const lastOwnerTurn = ownerTurns[ownerTurns.length - 1] ?? null;
   const deployScopeText = intentForWorkflow;
-  // Session titles and synthesized summaries may help classify/display the
-  // session, but deployment authorization must come strictly from explicit
-  // owner instructions, authoritative ActiveWork goals, or recorded approvals.
-  const explicitOwnerSources = [
-    activeGoal?.goal,
-    activeGoal?.doneCriteria,
-    indexedSession?.meta?.initialOwnerPrompt,
-    firstUserMsg,
-    rawUserPrompt
-  ].filter(Boolean);
-  const deployAuthScopeText = (goalReplaced && activeGoal?.goal)
-    ? [activeGoal.goal, activeGoal.doneCriteria].filter(Boolean).join(" \n ")
-    : explicitOwnerSources.join(" \n ");
   const currentOwnerDigest = shortHash(JSON.stringify({ at: thread?.lastUserAt ?? null, text: latestOwnerText }));
   let goalBoundaryOwnerDigest = existingContract?.goalBoundaryOwnerDigest ?? null;
   if (goalChanged) {
@@ -920,29 +1019,35 @@ export function deriveGoalContract(
     goalBoundaryOwnerDigest = null;
   }
   const ownerTextIsFreshForGoal = !goalChanged && (!goalBoundaryOwnerDigest || currentOwnerDigest !== goalBoundaryOwnerDigest);
+  const goalUpdatedAtMs = Date.parse(activeGoal?.goalUpdatedAt ?? existingContract?.goalUpdatedAt ?? "") || 0;
+  const turnsToReplay = goalChanged
+    ? []
+    : !existingContract
+      ? ownerTurns
+      : (ownerTextIsFreshForGoal ? selectUnprocessedOwnerTurns(ownerTurns, existingContract) : []);
+  const freshOwnerTurnsText = turnsToReplay.map((t) => t.text).join("\n");
 
   const followupAddsShipping = Boolean(
     ownerTextIsFreshForGoal
-    && latestOwnerText
-    && !NO_DEPLOY_APPROVED_RE.test(latestOwnerText)
-    && !LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerText)
-    && hasAffirmativeSentenceMatch(latestOwnerText, EXPLICIT_SHIPPING_RE)
+    && turnsToReplay.some((t) => !NO_DEPLOY_APPROVED_RE.test(t.text) && !LOCAL_ONLY_OWNER_SCOPE_RE.test(t.text) && hasAffirmativeSentenceMatch(t.text, EXPLICIT_SHIPPING_RE))
   );
   const followupAddsStoreSubmission = Boolean(
     ownerTextIsFreshForGoal
-    && latestOwnerText
-    && !LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerText)
-    && hasAffirmativeSentenceMatch(latestOwnerText, STORE_SUBMISSION_RE)
+    && turnsToReplay.some((t) => !LOCAL_ONLY_OWNER_SCOPE_RE.test(t.text) && hasAffirmativeSentenceMatch(t.text, STORE_SUBMISSION_RE))
   );
 
   const featureFlagRollout = goalChanged
     ? hasAffirmativeSentenceMatch(intentForWorkflow, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
-    : Boolean(existingContract?.featureFlagRollout || hasAffirmativeSentenceMatch(intentForWorkflow, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE) || (ownerTextIsFreshForGoal && hasAffirmativeSentenceMatch(latestOwnerText, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE)));
+    : Boolean(existingContract?.featureFlagRollout || hasAffirmativeSentenceMatch(intentForWorkflow, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE) || (ownerTextIsFreshForGoal && hasAffirmativeSentenceMatch(freshOwnerTurnsText || latestOwnerText, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE)));
   const explicitPublicSubmitNow = hasAffirmativeSentenceMatch(intentForWorkflow, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
     && !(INTERNAL_TESTFLIGHT_ONLY_RE.test(intentForWorkflow) && !STORE_SUBMIT_MILESTONE_RE.test(intentForWorkflow));
+  const followupPublicSubmitNow = Boolean(
+    followupAddsStoreSubmission
+    && turnsToReplay.some((t) => hasAffirmativeSentenceMatch(t.text, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE) && !(INTERNAL_TESTFLIGHT_ONLY_RE.test(t.text) && !STORE_SUBMIT_MILESTONE_RE.test(t.text)))
+  );
   const requiresPublicStoreReview = goalChanged
     ? explicitPublicSubmitNow
-    : Boolean(existingContract?.requiresPublicStoreReview || explicitPublicSubmitNow || (followupAddsStoreSubmission && hasAffirmativeSentenceMatch(latestOwnerText, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE) && !(INTERNAL_TESTFLIGHT_ONLY_RE.test(latestOwnerText) && !STORE_SUBMIT_MILESTONE_RE.test(latestOwnerText))));
+    : Boolean(existingContract?.requiresPublicStoreReview || explicitPublicSubmitNow || followupPublicSubmitNow);
   const testflightOnly = goalChanged
     ? (!requiresPublicStoreReview && /\btestflight\b/i.test(intentForWorkflow))
     : Boolean(!requiresPublicStoreReview && (existingContract?.testflightOnly || /\btestflight\b/i.test(intentForWorkflow)));
@@ -961,109 +1066,61 @@ export function deriveGoalContract(
     workflowKind = "ship_and_qa";
   }
 
-  // Persist follow-up owner scope restrictions across neutral messages (e.g.
-  // "What is the current status?") while allowing a fresh explicit owner
-  // authorization (e.g. "Go ahead and push the branch and open a PR") to lift
-  // an earlier initial restriction without the anchored goal re-imposing it.
-  const scopeCheckText = (!existingContract || goalChanged)
-    ? [goalChanged ? intentForWorkflow : combinedIntent, ownerTextIsFreshForGoal ? latestOwnerText : ""].filter(Boolean).join("\n")
-    : (ownerTextIsFreshForGoal ? latestOwnerText : "");
-  const localOnlyExplicitNow = LOCAL_ONLY_OWNER_SCOPE_RE.test(scopeCheckText);
-  const liftLocalOnlyNow = ownerTextIsFreshForGoal && LIFT_LOCAL_ONLY_RE.test(latestOwnerText) && !LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerText);
-  const localOnly = liftLocalOnlyNow
-    ? false
-    : localOnlyExplicitNow
-      ? true
-      : goalChanged
-        ? false
-        : Boolean(existingContract?.localOnly);
-
-  const reportOnlyExplicitNow = REPORT_ONLY_OWNER_SCOPE_RE.test(scopeCheckText);
-  const liftReportOnlyNow = ownerTextIsFreshForGoal && LIFT_REPORT_ONLY_RE.test(latestOwnerText) && !REPORT_ONLY_OWNER_SCOPE_RE.test(latestOwnerText);
-  const reportOnly = liftReportOnlyNow
-    ? false
-    : reportOnlyExplicitNow
-      ? true
-      : goalChanged
-        ? false
-        : Boolean(existingContract?.reportOnly);
-
-  const stopExplicitNow = hasOwnerStopRestriction(scopeCheckText);
-  const liftStopNow = ownerTextIsFreshForGoal && LIFT_OWNER_STOP_RE.test(latestOwnerText) && !hasOwnerStopRestriction(latestOwnerText);
-  const ownerStoppedContinuation = liftStopNow
-    ? false
-    : stopExplicitNow
-      ? true
-      : goalChanged
-        ? false
-        : Boolean(existingContract?.ownerStoppedContinuation);
+  // Process owner scope and deployment instructions chronologically so
+  // intervening revocations, stops, or scope narrowings (either in initial
+  // conversation history or arriving across multiple turns between scans)
+  // remain effective until explicitly lifted. Session titles are never used
+  // for deployment authorization.
   const prevDeployApprovedMs = !goalChanged && existingContract?.deployApprovedAt
     ? (Date.parse(existingContract.deployApprovedAt) || 0)
     : 0;
-  const lastUserAtMs = Date.parse(thread?.lastUserAt ?? "") || 0;
-  const ownerRevokedAfterGateApproval = Boolean(
-    ownerTextIsFreshForGoal
-    && NO_DEPLOY_APPROVED_RE.test(latestOwnerText)
-    && (!prevDeployApprovedMs || !lastUserAtMs || lastUserAtMs > prevDeployApprovedMs)
-  );
-  const goalRevokesDeploy = (!existingContract || goalChanged)
-    && !prevDeployApprovedMs
-    && NO_DEPLOY_APPROVED_RE.test(scopeCheckText);
-  const explicitDeployRevokeNow = localOnly
-    || reportOnly
-    || ownerRevokedAfterGateApproval
-    || goalRevokesDeploy;
-  const ownerMessageIsAfterGateApproval = !prevDeployApprovedMs || (lastUserAtMs > 0 && lastUserAtMs > prevDeployApprovedMs);
-  const explicitDeployReauthNow = !localOnly
-    && !reportOnly
-    && !ownerRevokedAfterGateApproval
-    && ownerTextIsFreshForGoal
-    && ownerMessageIsAfterGateApproval
-    && !NO_DEPLOY_APPROVED_RE.test(latestOwnerText)
-    && hasAffirmativeDeployAuthorization(latestOwnerText, AUTHORIZED_DEPLOY_RE);
-  const explicitProdDeployReauthNow = !localOnly
-    && !reportOnly
-    && !ownerRevokedAfterGateApproval
-    && ownerTextIsFreshForGoal
-    && ownerMessageIsAfterGateApproval
-    && !NO_DEPLOY_APPROVED_RE.test(latestOwnerText)
-    && hasAffirmativeDeployAuthorization(latestOwnerText, AUTHORIZED_PROD_DEPLOY_RE);
-  const deployRevoked = explicitDeployReauthNow
-    ? false
-    : explicitDeployRevokeNow
-      ? true
-      : (goalChanged || prevDeployApprovedMs > 0)
-        ? false
-        : Boolean(existingContract?.deployRevoked);
-  const explicitProdRevokeNow = Boolean(
-    localOnly
-    || reportOnly
-    || deployRevoked
-    || (ownerTextIsFreshForGoal && STAGING_ONLY_SCOPE_RE.test(latestOwnerText))
-  );
-  const prodDeployRevoked = explicitProdRevokeNow
-    ? true
-    : (goalChanged || explicitProdDeployReauthNow)
-      ? false
-      : Boolean(existingContract?.prodDeployRevoked);
-  const prodDeployAuthorized = (deployRevoked || prodDeployRevoked)
-    ? false
-    : Boolean(
-      explicitProdDeployReauthNow
-      || (!goalChanged && existingContract?.prodDeployAuthorized)
-      || ((!existingContract || goalChanged) && hasAffirmativeDeployAuthorization(deployAuthScopeText, AUTHORIZED_PROD_DEPLOY_RE) && !NO_DEPLOY_APPROVED_RE.test(deployAuthScopeText) && !STAGING_ONLY_SCOPE_RE.test(deployAuthScopeText))
-    );
-  const deployAuthorized = deployRevoked
-    ? false
-    : Boolean(
-      prevDeployApprovedMs > 0
-      || prodDeployAuthorized
-      || explicitDeployReauthNow
-      || (!goalChanged && existingContract?.deployAuthorized)
-      || ((!existingContract || goalChanged) && hasAffirmativeDeployAuthorization(deployAuthScopeText, AUTHORIZED_DEPLOY_RE) && !NO_DEPLOY_APPROVED_RE.test(deployAuthScopeText))
-    );
+  let scopeState = (!existingContract || goalChanged)
+    ? {
+      localOnly: false,
+      reportOnly: false,
+      ownerStoppedContinuation: false,
+      deployRevoked: false,
+      prodDeployRevoked: false,
+      deployAuthorized: false,
+      prodDeployAuthorized: false
+    }
+    : {
+      localOnly: Boolean(existingContract.localOnly),
+      reportOnly: Boolean(existingContract.reportOnly),
+      ownerStoppedContinuation: Boolean(existingContract.ownerStoppedContinuation),
+      deployRevoked: Boolean(existingContract.deployRevoked),
+      prodDeployRevoked: Boolean(existingContract.prodDeployRevoked),
+      deployAuthorized: Boolean(existingContract.deployAuthorized || prevDeployApprovedMs > 0),
+      prodDeployAuthorized: Boolean(existingContract.prodDeployAuthorized)
+    };
+  if (!existingContract || goalChanged) {
+    const baselineText = [
+      activeGoal?.goal,
+      activeGoal?.doneCriteria,
+      !activeGoal?.goal ? indexedSession?.meta?.initialOwnerPrompt : null,
+      !activeGoal?.goal ? indexedSession?.goal : null
+    ].filter(Boolean).join("\n");
+    if (baselineText) {
+      scopeState = applyOwnerInstructionTurn(scopeState, baselineText, { isBaseline: true });
+    }
+  }
+  for (const turn of turnsToReplay) {
+    scopeState = applyOwnerInstructionTurn(scopeState, turn.text, {
+      atMs: turn.atMs,
+      prevDeployApprovedMs
+    });
+  }
+  const {
+    localOnly,
+    reportOnly,
+    ownerStoppedContinuation,
+    deployRevoked,
+    prodDeployRevoked,
+    prodDeployAuthorized,
+    deployAuthorized
+  } = scopeState;
   const deployApprovedAt = (goalChanged || deployRevoked) ? null : (existingContract?.deployApprovedAt ?? null);
-  const prodTargetScopeText = [deployScopeText, ownerTextIsFreshForGoal ? latestOwnerText : ""].filter(Boolean).join("\n");
+  const prodTargetScopeText = [deployScopeText, ownerTextIsFreshForGoal ? (freshOwnerTurnsText || latestOwnerText) : ""].filter(Boolean).join("\n");
   const requiresProdDeploy = goalChanged
     ? hasAffirmativeSentenceMatch(deployScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE)
     : Boolean(existingContract?.requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE));
@@ -1110,8 +1167,8 @@ export function deriveGoalContract(
   const currentReportDigest = reportDigestFor(thread, latestReport);
 
   // Guard against re-importing a pre-edit agent report after an authoritative goal edit.
-  const goalUpdatedAtMs = Date.parse(activeGoal?.goalUpdatedAt ?? existingContract?.goalUpdatedAt ?? "") || 0;
-  const lastAgentAtMs = Date.parse(thread?.lastAgentAt ?? "") || 0;
+  const reportAt = reportTimestampFor(thread);
+  const lastAgentAtMs = Date.parse(reportAt ?? "") || 0;
   let goalBoundaryReportDigest = existingContract?.goalBoundaryReportDigest ?? null;
   if (goalChanged) {
     if (
@@ -1190,7 +1247,7 @@ export function deriveGoalContract(
     : { passed: false, env: null };
   const qaPassedNow = qaPassCheckNow.passed;
   const currentDeployMarker = deployedNow
-    ? shortHash(JSON.stringify({ prHead, at: thread?.lastAgentAt ?? null, report: latestReport.slice(0, 300) }))
+    ? shortHash(JSON.stringify({ prHead, at: reportAt ?? null, report: latestReport.slice(0, 300) }))
     : (goalChanged || reportPreDatesPrHead || prHeadChangedSinceDeploy ? null : (existingContract?.lastDeployMarker ?? null));
   const prHeadChangedSinceQa = Boolean(
     !goalChanged && prHead && existingContract?.qaVerifiedPrHead && prHead !== existingContract.qaVerifiedPrHead
@@ -1337,6 +1394,14 @@ export function deriveGoalContract(
       if (shortQualifiers.some((q) => !hasWord(sentence, q))) return false;
       return hits.length >= Math.ceil(msKws.length * 0.75);
     };
+    const clauseSplitRe = /\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|although|while|though|whereas|except)\b\s*|\s*,\s*(?=[a-z][a-z0-9_-]*\s+(?:tests?|test\s+suites?|suites?|checks?|docs?|documentation|build|lint|typecheck)\b)/i;
+    const splitIntoClauses = (sentences) => sentences
+      .flatMap((s) => String(s ?? "").split(clauseSplitRe))
+      .map((c) => c.trim())
+      .filter((c) => c.length >= 4);
+    const reportClauses = splitIntoClauses(reportSentences);
+    const allReportClauses = splitIntoClauses(allReportSentences);
+    const notRerunOrSkippedRe = /\b(?:not(?:\s+yet)?\s+(?:re-?run|run|executed|tested|checked|verified)|(?:were|was|have\s+been|has\s+been|are|is)\s+not(?:\s+yet)?\s+(?:re-?run|run|executed|tested|checked|verified)|skipped|omitted|unrun)\b/i;
     const proseDoneNegatedPrefixRe = new RegExp(
       `${DONE_MILESTONE_NEGATED_PREFIX_RE.source}|\\b(?:yet\\s+to|going\\s+to|without|needs?\\s+to\\s+be|has\\s+to\\s+be|must\\s+be|should\\s+be)\\b`,
       "i"
@@ -1352,12 +1417,17 @@ export function deriveGoalContract(
       if (newlyReportedUnresolvedKeys.has(k)) continue;
       const msKws = proseKeywords(ms.label);
       if (!msKws.length && !ms.label) continue;
-      const candidateSentences = ms.source === "prose" ? allReportSentences : reportSentences;
-      const resolvedBySentence = candidateSentences.some((s) => {
+      const candidateClauses = ms.source === "prose" ? allReportClauses : reportClauses;
+      const explicitlyNotRerunInReport = candidateClauses.some(
+        (c) => matchesSpecificMilestone(c, ms.label, msKws) && notRerunOrSkippedRe.test(c)
+      );
+      if (explicitlyNotRerunInReport) continue;
+      const resolvedBySentence = candidateClauses.some((s) => {
         const cleanedForFailCheck = s.replace(/\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,3}(?:fail(?:ed|ing|ures?|s)?|errors?|bugs?|issues?|regressions?)\b/gi, "");
-        if (OPEN_MILESTONE_SIGNAL_RE.test(cleanedForFailCheck) || hasUnfinishedProseStatus(cleanedForFailCheck) || analyzePassFractions(s).hasPartial || GENERIC_BLOCKED_RE.test(cleanedForFailCheck) || hasAffirmativeOwnerBlocker(s) || hasUnresolvedTestFailuresIn(s)) return false;
+        if (OPEN_MILESTONE_SIGNAL_RE.test(cleanedForFailCheck) || hasUnfinishedProseStatus(cleanedForFailCheck) || notRerunOrSkippedRe.test(cleanedForFailCheck) || analyzePassFractions(s).hasPartial || GENERIC_BLOCKED_RE.test(cleanedForFailCheck) || hasAffirmativeOwnerBlocker(s) || hasUnresolvedTestFailuresIn(s)) return false;
         const matchesTestPass = (/\btests?\b/i.test(ms.label) || (ms.verificationFailure && /\btests?\b/i.test(ms.detail ?? "") && !/\b(?:build|lint|typecheck|ci)\b/i.test(`${ms.label} ${ms.detail ?? ""}`)))
-          && /\ball\s+(?:\d+\s+)?tests?\s+pass(?:ed|ing)?\b/i.test(s);
+          && /\ball\s+(?:\d+\s+)?tests?\s+pass(?:ed|ing)?\b/i.test(s)
+          && !/\b(?:not|never|didn'?t|did\s+not)\s+all\b/i.test(s);
         if (!matchesSpecificMilestone(s, ms.label, msKws) && !matchesTestPass) return false;
         const fracs = analyzePassFractions(s);
         return hasAffirmativeSentenceMatch(s, DONE_MILESTONE_SIGNAL_RE, proseDoneNegatedPrefixRe)
@@ -1573,6 +1643,8 @@ export function deriveGoalContract(
       : (prHead ?? (!goalChanged && currentReportDigest === existingContract?.lastReportDigest ? (existingContract?.lastReportPrHead ?? null) : null)),
     goalBoundaryReportDigest,
     goalBoundaryOwnerDigest,
+    lastOwnerTurnKey: lastOwnerTurn?.key ?? (goalChanged ? null : (existingContract?.lastOwnerTurnKey ?? null)),
+    lastOwnerTurnAtMs: lastOwnerTurn?.atMs ?? (goalChanged ? 0 : (existingContract?.lastOwnerTurnAtMs ?? 0)),
     stalePrHeadReportDigest,
     autoContinue,
     continuationCount: goalChanged ? 0 : Number(existingContract?.continuationCount ?? 0),
@@ -1914,7 +1986,7 @@ export function evaluateGoalCompletion(
       && !hasUnresolvedQaBugs;
     const freshDeployUnverified = deployedNow && !qaPassedNow && (
       !contract.qaConfirmed
-      || shortHash(JSON.stringify({ prHead: pr?.headOid ?? null, at: thread?.lastAgentAt ?? null, report: effectiveText.slice(0, 300) })) !== contract.qaVerifiedDeployMarker
+      || shortHash(JSON.stringify({ prHead: pr?.headOid ?? null, at: reportTimestampFor(thread) ?? null, report: effectiveText.slice(0, 300) })) !== contract.qaVerifiedDeployMarker
     );
     const qaEnvMatchesTarget = (!evalRequiresProdQa || !contract.qaVerifiedEnv || contract.qaVerifiedEnv === "prod")
       && (!evalRequiresStagingQa || !contract.qaVerifiedEnv || contract.qaVerifiedEnv === "staging");
