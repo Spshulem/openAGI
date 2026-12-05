@@ -913,15 +913,19 @@ export function deriveGoalContract(
         && bKws.every((w) => candKws.includes(w))
         && candKws.every((w) => bKws.includes(w))
       );
-      if (!milestoneMap.has(k) && !duplicatesBullet) {
+      const existingEntry = milestoneMap.get(k);
+      if ((!existingEntry || (existingEntry.source === "prose" && existingEntry.status !== "open")) && !duplicatesBullet) {
         const approvalFlags = computeMilestoneApprovalFlags(label, sentence);
+        const mergedApprovalFlags = existingEntry?.approvalFlags || approvalFlags
+          ? { ...(existingEntry?.approvalFlags ?? {}), ...(approvalFlags ?? {}) }
+          : undefined;
         milestoneMap.set(k, {
-          id: `ms_prose_${shortHash(k)}`,
+          id: existingEntry?.id ?? `ms_prose_${shortHash(k)}`,
           label,
           detail: cleanLine(sentence, 160),
           status: "open",
           source: "prose",
-          ...(approvalFlags ? { approvalFlags } : {})
+          ...(mergedApprovalFlags ? { approvalFlags: mergedApprovalFlags } : {})
         });
       }
     }
@@ -1200,7 +1204,13 @@ export function evaluateGoalCompletion(
     );
     const shippingAlsoRequired = Boolean(contract.requiresShipping && !localOnlyScope);
 
-    if (!shippingAlsoRequired && publicStoreSubmitted && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork) {
+    const persistedPublicSubmission = Boolean(
+      contract.storeSubmissionConfirmed
+      && (contract.storeSubmissionConfirmedScope === "public" || (!contract.storeSubmissionConfirmedScope && wantsPublicReview))
+    );
+    const persistedInternalSubmission = Boolean(contract.storeSubmissionConfirmed && !wantsPublicReview);
+
+    if (!shippingAlsoRequired && (publicStoreSubmitted || persistedPublicSubmission) && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
@@ -1209,7 +1219,7 @@ export function evaluateGoalCompletion(
       };
     }
 
-    if (!shippingAlsoRequired && !wantsPublicReview && testflightValid && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork) {
+    if (!shippingAlsoRequired && !wantsPublicReview && (testflightValid || persistedInternalSubmission) && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",

@@ -4258,3 +4258,43 @@ test("PR #459 Round 41 regressions: skip store_submit after public submission co
   });
   assert.equal(asks.length, 0, "unexpired ActiveWork snooze must suppress goal-contract owner questions");
 });
+
+test("PR #459 Round 42 regressions: reopen completed prose milestones on fresh unfinished reports and accept persisted submission evidence once remaining milestones finish", () => {
+  const prMerged = { ref: "acme/app#492", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+
+  // 1. Reopening a previously completed prose milestone ("Documentation in progress." -> "Documentation completed." -> "Documentation in progress." -> "QA passed cleanly on staging.")
+  const reopen1 = {
+    key: "paseo:srv_local.r42_reopen_prose",
+    title: "Ship docs",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and QA, plus update documentation.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging. Documentation in progress."
+  };
+  const cr1 = deriveGoalContract(reopen1, { pr: prMerged });
+  assert.equal(evaluateGoalCompletion(cr1, reopen1, { pr: prMerged }).verdict, "continue_goal");
+  const reopen2 = { ...reopen1, lastAgentFull: "Documentation completed." };
+  const cr2 = deriveGoalContract(reopen2, { existingContract: cr1, pr: prMerged });
+  assert.equal(evaluateGoalCompletion(cr2, reopen2, { pr: prMerged }).verdict, "verified_done");
+  const reopen3 = { ...reopen1, lastAgentFull: "Documentation in progress." };
+  const cr3 = deriveGoalContract(reopen3, { existingContract: cr2, pr: prMerged });
+  assert.equal(evaluateGoalCompletion(cr3, reopen3, { pr: prMerged }).verdict, "continue_goal");
+  const reopen4 = { ...reopen1, lastAgentFull: "QA passed cleanly on staging." };
+  const cr4 = deriveGoalContract(reopen4, { existingContract: cr3, pr: prMerged });
+  assert.equal(evaluateGoalCompletion(cr4, reopen4, { pr: prMerged }).verdict, "continue_goal", "reopened prose milestone must stay open across subsequent unrelated report");
+
+  // 2. Store-only TestFlight + documentation goal: upload confirmed on Turn 1, docs completed on Turn 2 -> verified_done using persisted submission confirmation!
+  const tfDoc1 = {
+    key: "paseo:srv_local.r42_tf_persisted_done",
+    title: "TestFlight and docs",
+    agentStatus: "idle",
+    lastUserText: "Upload build to TestFlight only and finish documentation.",
+    lastAgentFull: "Uploaded to TestFlight, valid and ready for internal testing. Documentation in progress."
+  };
+  const ctf1 = deriveGoalContract(tfDoc1);
+  assert.equal(ctf1.storeSubmissionConfirmed, true);
+  assert.equal(evaluateGoalCompletion(ctf1, tfDoc1).verdict, "continue_goal");
+  const tfDoc2 = { ...tfDoc1, lastAgentFull: "Documentation completed." };
+  const ctf2 = deriveGoalContract(tfDoc2, { existingContract: ctf1 });
+  assert.equal(ctf2.storeSubmissionConfirmed, true);
+  assert.equal(evaluateGoalCompletion(ctf2, tfDoc2).verdict, "verified_done", "store-only workflow must complete using persisted scope-valid submission confirmation once remaining milestones finish");
+});
