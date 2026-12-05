@@ -7510,10 +7510,27 @@ export class FleetSupervisor {
     askedThreadKeys = new Set(),
     prs = new Map(),
     started = this.now(),
-    config = this.config
+    config = this.config,
+    indexedSessionsByKey = null
   } = {}) {
     const store = this.store;
     const ownerAnswers = this.ownerAnswerThreads(started);
+    const resolveIndexedSession = (key) => {
+      if (!key) return null;
+      if (indexedSessionsByKey instanceof Map && indexedSessionsByKey.has(key)) {
+        return indexedSessionsByKey.get(key) ?? null;
+      }
+      try {
+        const idx = this.deps?.sessionIndex ?? this._sessionIndex ?? (this.dataDir ? this.sessionIndex : null);
+        if (typeof idx?.getSessionSync === "function") return idx.getSessionSync(key) ?? null;
+      } catch { /* best effort */ }
+      try {
+        if (typeof this.runtime?.sessionIndex?.getSessionSync === "function") {
+          return this.runtime.sessionIndex.getSessionSync(key) ?? null;
+        }
+      } catch { /* best effort */ }
+      return null;
+    };
     const removePassiveCompletionAsk = (threadKey) => {
       let removed = false;
       for (let i = asks.length - 1; i >= 0; i -= 1) {
@@ -7539,14 +7556,15 @@ export class FleetSupervisor {
       if (!thread?.key || thread.excluded || thread.archived) continue;
       if (thread.watchOnly || thread.meta?.watchOnly) continue;
       const existingContract = this.goalContracts.get(thread.key);
-      const fallbackPrRef = itemPr?.ref ?? thread.prRefs?.[0] ?? existingContract?.prRef ?? null;
+      const indexedSession = !existingContract ? resolveIndexedSession(thread.key) : null;
+      const fallbackPrRef = itemPr?.ref ?? thread.prRefs?.[0] ?? existingContract?.prRef ?? indexedSession?.prRefs?.[0] ?? null;
       const activeGoal = (() => {
         try { return this.activeWork.findActiveGoalForThread(thread.key, fallbackPrRef); }
         catch { return null; }
       })();
-      const resolvedPrRef = itemPr?.ref ?? thread.prRefs?.[0] ?? activeGoal?.prRef ?? existingContract?.prRef ?? null;
+      const resolvedPrRef = itemPr?.ref ?? thread.prRefs?.[0] ?? activeGoal?.prRef ?? existingContract?.prRef ?? indexedSession?.prRefs?.[0] ?? null;
       const pr = itemPr ?? (resolvedPrRef ? (prs.get(resolvedPrRef) ?? null) : null);
-      const contract = this.goalContracts.syncThread(thread, { activeGoal, pr });
+      const contract = this.goalContracts.syncThread(thread, { activeGoal, pr, indexedSession });
       if (!contract) continue;
       const effectivePr = pr ?? (contract.prRef ? (prs.get(contract.prRef) ?? null) : null);
       if (contract.ownerStoppedContinuation) {
@@ -11258,7 +11276,21 @@ export class FleetSupervisor {
     // alert the owner on Red-Line gates / owner-only blockers) and incrementally
     // refresh mined owner workflow habits on a 6-hour mtime-cached cadence.
     try {
-      this.processGoalCompletionContracts({ items, decisions, asks, askedThreadKeys, prs, started, config });
+      const indexedSessionsByKey = new Map();
+      const idxStore = this.deps?.sessionIndex ?? (this.dataDir ? this.sessionIndex : null) ?? this.runtime?.sessionIndex ?? null;
+      if (idxStore) {
+        try { await idxStore.ready; } catch { /* best effort */ }
+        for (const { thread } of items) {
+          if (!thread?.key || this.goalContracts.get(thread.key)) continue;
+          try {
+            const rec = typeof idxStore.getSessionSync === "function"
+              ? idxStore.getSessionSync(thread.key)
+              : (typeof idxStore.getSession === "function" ? await idxStore.getSession(thread.key) : null);
+            if (rec) indexedSessionsByKey.set(thread.key, rec);
+          } catch { /* best effort */ }
+        }
+      }
+      this.processGoalCompletionContracts({ items, decisions, asks, askedThreadKeys, prs, started, config, indexedSessionsByKey });
     } catch { /* goal-contract verification never blocks tick */ }
     this.maybeMinePrecedentHistory(started);
 

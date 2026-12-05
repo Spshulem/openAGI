@@ -8834,3 +8834,135 @@ test("Round 94: enforce explicit PR stages outside code_pr, omit upload wording 
     "resolving persisted merged PR must drive the authorized staging deployment continuation"
   );
 });
+
+test("Round 95: honor explicit test opt-outs, exclude explanatory mining requests, reject scheduled future deploys, and seed new contracts from sessionIndex", async (t) => {
+  const dir = tmpDir("openagi-goal-r95-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const NOW = Date.parse("2026-12-05T17:30:00.000Z");
+
+  // 1) Explicit test opt-out ("do not run tests") must NOT schedule verify_local or implement_and_verify.
+  const store = new GoalContractStore({ dir: path.join(dir, "skip-tests") });
+  const localNoTestsThread = {
+    key: "paseo:srv.local-no-tests",
+    title: "Local login fix",
+    lastUserText: "Fix the login bug locally only; do not run tests.",
+    lastAgentText: "I fixed the bug. No tests were run as requested.",
+    lastAgentAt: new Date(NOW - 20 * 60_000).toISOString(),
+    lastUserAt: new Date(NOW - 60 * 60_000).toISOString(),
+    prRefs: []
+  };
+  const localNoTestsContract = store.syncThread(localNoTestsThread, { now: NOW });
+  assert.equal(localNoTestsContract.localOnly, true);
+  assert.equal(localNoTestsContract.skipTests, true);
+  const localNoTestsVerdict = evaluateGoalCompletion(localNoTestsContract, localNoTestsThread, { pr: null, prUnreadable: false, now: NOW });
+  assert.notEqual(localNoTestsVerdict.verdict, "continue_goal", "local-only no-tests fix must not schedule verify_local");
+
+  const remoteNoTestsThread = {
+    key: "paseo:srv.remote-no-tests",
+    title: "Login fix without tests",
+    lastUserText: "Fix the login bug; do not run tests.",
+    lastAgentText: "I fixed the bug. No tests were run as requested.",
+    lastAgentAt: new Date(NOW - 20 * 60_000).toISOString(),
+    lastUserAt: new Date(NOW - 60 * 60_000).toISOString(),
+    prRefs: []
+  };
+  const remoteNoTestsContract = store.syncThread(remoteNoTestsThread, { now: NOW });
+  assert.equal(remoteNoTestsContract.skipTests, true);
+  const remoteNoTestsVerdict = evaluateGoalCompletion(remoteNoTestsContract, remoteNoTestsThread, { pr: null, prUnreadable: false, now: NOW });
+  assert.notEqual(remoteNoTestsVerdict.verdict, "continue_goal", "non-local no-tests fix must not schedule implement_and_verify");
+
+  // 2) Explanatory requests ("Explain how to run the tests and open a PR.") must NOT mine executable workflow habits.
+  const explanatoryHits = mineTurnPairsForHabits([
+    { role: "assistant", text: "I updated the code in billing.ts." },
+    { role: "user", text: "Explain how to run the tests and open a PR." }
+  ]);
+  assert.equal(
+    explanatoryHits.some((h) => h.ruleId === "mined_after_fix_verify_and_pr" && !h.redLineBlocked),
+    false,
+    "explanatory request must not promote executable verify+PR habit"
+  );
+
+  // 3) Scheduled / future deployment statements ("will be deployed to production at 18:00") must NOT confirm deployment.
+  const scheduledDeployThread = {
+    key: "paseo:srv.sched-deploy",
+    title: "Deploy backend to production and QA",
+    lastUserText: "Deploy the backend to production and QA.",
+    lastAgentText: "The backend will be deployed to production at 18:00.",
+    lastAgentAt: new Date(NOW - 20 * 60_000).toISOString(),
+    lastUserAt: new Date(NOW - 60 * 60_000).toISOString(),
+    prRefs: []
+  };
+  const schedContract = store.syncThread(scheduledDeployThread, { now: NOW });
+  assert.equal(schedContract.deployedConfirmed, false, "future scheduled deploy must not mark deployedConfirmed=true");
+  const schedVerdict = evaluateGoalCompletion(schedContract, scheduledDeployThread, { pr: null, prUnreadable: false, now: NOW });
+  assert.notEqual(schedVerdict.nextStage, "qa", "scheduled future deploy must not advance to QA");
+
+  // 4) FleetSupervisor seeds new contracts from persisted sessionIndex so aged-out reportOnly restrictions are preserved.
+  const supDir = path.join(dir, "sup-indexed-seed");
+  const delivered = [];
+  const agedQaThread = {
+    key: "paseo:srv.indexed-qa",
+    kind: "paseo",
+    title: "Staging QA",
+    cwd: "/home/dev/proj",
+    agentStatus: "idle",
+    lastUserText: "Continue",
+    lastAgentText: "QA on staging found 2 bugs in checkout.",
+    lastAgentAt: new Date(NOW - 20 * 60_000).toISOString(),
+    lastActivityAt: new Date(NOW - 20 * 60_000).toISOString(),
+    lastUserAt: new Date(NOW - 60 * 60_000).toISOString(),
+    prRefs: []
+  };
+  const fakeSessionIndex = {
+    ready: Promise.resolve(),
+    getSessionSync: (key) => (key === agedQaThread.key
+      ? {
+          key: agedQaThread.key,
+          goal: "Run QA on the existing staging build. Report bugs only. Do not fix or edit code.",
+          meta: { initialOwnerPrompt: "Run QA on the existing staging build. Report bugs only. Do not fix or edit code." }
+        }
+      : null),
+    getSession: async (key) => fakeSessionIndex.getSessionSync(key)
+  };
+  const sup = new FleetSupervisor({
+    dataDir: supDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      delivery: { mode: "cli" },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => NOW,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [agedQaThread],
+      sessionIndex: fakeSessionIndex,
+      executor: {
+        async deliver(args) {
+          delivered.push(args);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false }; } }
+    }
+  });
+  t.after(() => sup.stop());
+  await sup.tick({ reason: "test" });
+  const seeded = sup.goalContracts.get(agedQaThread.key);
+  assert.ok(seeded, "contract should be bootstrapped on first tick");
+  assert.equal(seeded.reportOnly, true, "bootstrapped contract must preserve indexed reportOnly restriction");
+  assert.equal(
+    delivered.some((d) => d.thread.key === agedQaThread.key && /fix/i.test(d.message)),
+    false,
+    "must not send fix_qa_bugs continuation when indexed initial owner prompt is report-only"
+  );
+});

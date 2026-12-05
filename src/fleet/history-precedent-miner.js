@@ -86,6 +86,9 @@ function habitViolatesOwnerRestriction(ruleId, ownerText, { contract = null, thr
   if (contract?.localOnly === true && (ruleId === "mined_after_fix_verify_and_pr" || ruleId === "mined_after_merge_deploy_and_qa" || ruleId === "mined_finish_full_goal")) {
     return true;
   }
+  if (contract?.skipTests === true && ruleId === "mined_after_fix_verify_and_pr") {
+    return true;
+  }
   if (ruleId === "mined_after_merge_deploy_and_qa" && contract?.deployRevoked === true) {
     return true;
   }
@@ -196,6 +199,9 @@ const NEGATED_OWNER_DIRECTIVE_RE = new RegExp([
   String.raw`\b(?:stop\s+working\s+on\s+this|hold\s+off|wait\s+for\s+me|leave\s+it\s+(?:alone|paused)|abort\s+(?:this|now)?)\b`
 ].join("|"), "i");
 
+const NON_ACTION_EXPLANATORY_PREFIX_RE = /(?:^\s*(?:explain|describe|document|summarize|outline|list|walk\s+(?:me|us)\s+through|tell\s+(?:me|us)|show\s+(?:me|us)|what(?:\s+is|\s+are|['’]s)?|how\s+(?:do|would|should|can|to)|why\s+(?:do|would|should|did)|where\s+(?:do|should|can)|which\s+|can\s+you\s+(?:explain|describe|summarize|document|tell\s+(?:me|us)|show\s+(?:me|us)|walk\s+(?:me|us)\s+through)|could\s+you\s+(?:explain|describe|summarize|document|tell\s+(?:me|us)|show\s+(?:me|us)))\b|\b(?:explain|describe|document|summarize|walk\s+(?:me|us)\s+through)\s+(?:how\s+to|the\s+steps\s+(?:to|for)|what\s+it\s+takes\s+to|whether\s+to)?\s*(?:[a-z]+\s+){0,3}$|\bhow\s+to\s+(?:[a-z]+\s+){0,3}$|\b(?:instructions|steps|guide|docs?|documentation)\s+(?:for|on|to)\s+(?:how\s+to\s+)?(?:[a-z]+\s+){0,3}$)/i;
+const INTERROGATIVE_NON_ACTION_SENTENCE_RE = /^\s*(?:how|what|why|where|which|when|should\s+(?:we|i)|would\s+(?:we|i))\b[^?]*\?\s*$/i;
+
 function isNegatedFollowupMatch(text, regex) {
   const s = String(text ?? "");
   if (NEGATED_OWNER_DIRECTIVE_RE.test(s)) return true;
@@ -204,9 +210,13 @@ function isNegatedFollowupMatch(text, regex) {
   const before = s.slice(Math.max(0, m.index - 80), m.index);
   const after = s.slice(m.index + m[0].length, m.index + m[0].length + 120);
   // Reject conditional / approval-dependent instructions (e.g. "Run the tests
-  // and open a PR only after I approve.") so they are never promoted into
-  // unconditional automatic workflow habits.
+  // and open a PR only after I approve.") and explanatory / documentation
+  // requests (e.g. "Explain how to run the tests and open a PR.") so they are
+  // never promoted into unconditional automatic workflow habits.
   if (APPROVAL_DEPENDENT_PREFIX_RE.test(before) || APPROVAL_DEPENDENT_SUFFIX_RE.test(after)) {
+    return true;
+  }
+  if (NON_ACTION_EXPLANATORY_PREFIX_RE.test(before)) {
     return true;
   }
   const sentences = s.split(/\r?\n|(?<=[.!?])\s+/).map((x) => x.trim()).filter(Boolean);
@@ -216,6 +226,9 @@ function isNegatedFollowupMatch(text, regex) {
     const sBefore = sentence.slice(0, sm.index);
     const sAfter = sentence.slice(sm.index + sm[0].length);
     if (APPROVAL_DEPENDENT_PREFIX_RE.test(sBefore) || APPROVAL_DEPENDENT_SUFFIX_RE.test(sAfter)) {
+      return true;
+    }
+    if (NON_ACTION_EXPLANATORY_PREFIX_RE.test(sBefore) || INTERROGATIVE_NON_ACTION_SENTENCE_RE.test(sentence)) {
       return true;
     }
   }

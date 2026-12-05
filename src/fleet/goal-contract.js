@@ -77,6 +77,10 @@ const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)
 const LOCAL_ONLY_OWNER_SCOPE_RE = /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|cannot|can['’]?t|won['’]?t|will\s+not|should\s+not|must\s+not|may\s+not|not\s+(?:allowed|permitted)\s+to|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:push(?:ing)?|pr\b|pull\s+request|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr)|no\s+(?:pr\b|pull\s+request|push))\b/i;
 const LOCAL_ONLY_DISALLOWED_MILESTONE_RE = /\b(?:push(?:\s+(?:branch|changes|commits?|to\s+(?:remote|origin|github)))?|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr|pull\s+request|\bpr\b|merge\b|deploy(?:ment|ing)?|release\b|rollout|publish(?:ing)?|testflight|app\s+store|play\s+store|store\s+(?:submission|review)|staging|prod(?:uction)?)\b/i;
 const LIFT_LOCAL_ONLY_RE = /\b(?:push\s+(?:it|the\s+branch|and\s+open)|open\s+(?:a\s+)?pr|create\s+(?:a\s+)?pr|go\s+ahead\s+and\s+push)\b/i;
+const SKIP_TESTS_OWNER_SCOPE_RE = /\b(?:(?:do\s+not|don['’]?t|never|cannot|can['’]?t|won['’]?t|will\s+not|should\s+not|must\s+not|may\s+not|not\s+(?:allowed|permitted)\s+to|without|(?<!\b(?:do\s+not|don['’]?t|never|not)\s+)(?:skip(?:ping)?|avoid(?:ing)?|omit(?:ting)?))\s+(?:[a-z]+\s+){0,4}(?:run(?:ning)?\s+)?(?:any\s+)?(?:unit\s+|integration\s+|e2e\s+|local\s+)?(?:tests?|test\s+suite|verification|checks?)|no\s+(?:unit\s+|integration\s+|e2e\s+|local\s+)?(?:tests?|testing|verification))\b/i;
+const LIFT_SKIP_TESTS_RE = /\b(?:run\s+(?:the\s+|all\s+)?(?:relevant\s+)?(?:unit\s+|integration\s+|e2e\s+|local\s+)?(?:tests?|test\s+suite|verification|checks?)|go\s+ahead\s+and\s+(?:run\s+)?(?:tests?|verify)|verify\s+(?:it|the\s+fix|with\s+tests?))\b/i;
+const SKIP_TESTS_OMITTED_SENTENCE_RE = /\b(?:no\s+(?:unit\s+|integration\s+|e2e\s+|local\s+)?(?:tests?|checks?|verification)\s+(?:were\s+|have\s+been\s+)?run|(?:unit\s+|integration\s+|e2e\s+|local\s+)?(?:tests?|checks?|verification)\s+(?:were\s+|have\s+been\s+)?(?:skipped|omitted|not\s+run))\b/i;
+const FUTURE_OR_SCHEDULED_DEPLOY_RE = /(?:\b(?:will\s+(?:be\s+)?(?:re)?deploy(?:ed|ing)?|going\s+to\s+(?:be\s+)?(?:re)?deploy(?:ed|ing)?|scheduled\s+(?:to\s+(?:be\s+)?(?:re)?deploy(?:ed)?|for\s+(?:re)?deploy(?:ment)?)|planned\s+(?:to\s+(?:be\s+)?(?:re)?deploy(?:ed)?|for\s+(?:re)?deploy(?:ment)?)|slated\s+(?:to\s+(?:be\s+)?(?:re)?deploy(?:ed)?|for\s+(?:re)?deploy(?:ment)?)|queued\s+(?:to\s+(?:be\s+)?(?:re)?deploy(?:ed)?|for\s+(?:re)?deploy(?:ment)?)|pending\s+(?:re)?deploy(?:ment)?|about\s+to\s+(?:be\s+)?(?:re)?deploy(?:ed)?|ready\s+to\s+(?:be\s+)?(?:re)?deploy(?:ed)?|needs?\s+to\s+be\s+(?:re)?deploy(?:ed)?|should\s+be\s+(?:re)?deploy(?:ed)?|would\s+be\s+(?:re)?deploy(?:ed)?|could\s+be\s+(?:re)?deploy(?:ed)?|might\s+be\s+(?:re)?deploy(?:ed)?|may\s+be\s+(?:re)?deploy(?:ed)?|to\s+be\s+(?:re)?deploy(?:ed)?|once\s+(?:it\s+is\s+|we\s+|the\s+[a-z0-9_-]+\s+is\s+)?(?:re)?deploy(?:ed)?|when\s+(?:it\s+is\s+|we\s+|the\s+[a-z0-9_-]+\s+is\s+)?(?:re)?deploy(?:ed)?|if\s+(?:it\s+is\s+|we\s+|the\s+[a-z0-9_-]+\s+is\s+)?(?:re)?deploy(?:ed)?|after\s+(?:it\s+is\s+)?(?:re)?deploy(?:ed|ing)?|before\s+(?:re)?deploy(?:ing|ment)?|propos(?:e|ed|ing)\s+(?:to\s+)?(?:re)?deploy(?:ing|ment)?|will\s+(?:go|be)\s+live|going\s+live\s+(?:at|on|in|later|tomorrow|tonight)|scheduled\s+to\s+go\s+live)\b|['’]ll\s+(?:be\s+)?(?:re)?deploy(?:ed)?\b)/i;
 const REPORT_ONLY_OWNER_SCOPE_RE = /\b(?:report\s+(?:bugs?\s+|issues?\s+|findings?\s+)?only|read[- ]?only|(?:do\s+not|don['’]?t|never|cannot|can['’]?t|won['’]?t|will\s+not|should\s+not|must\s+not|may\s+not|not\s+(?:allowed|permitted)\s+to|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:fix(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?|change\s+code|touch\s+code))\b/i;
 const CONDITIONAL_CODE_EDIT_RE = /\b(?:(?:go\s+ahead\s+and\s+)?(?:fix(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?|chang(?:e|ing)|touch(?:ing)?)\s+(?:the\s+|any\s+)?(?:bugs?|regressions?|issues?|code|files?|them|it)|you\s+(?:can|may)\s+(?:edit|fix|modify|patch))\b/i;
 const CONDITIONAL_LOCAL_PUSH_RE = /\b(?:push(?:ing)?(?:\s+(?:it|the\s+branch|changes|commits?|and\s+open))?|open(?:ing)?\s+(?:a\s+|the\s+)?pr|creat(?:e|ing)\s+(?:a\s+|the\s+)?pr|go\s+ahead\s+and\s+push)\b/i;
@@ -574,7 +578,7 @@ function detectDeployedEnvsIn(text, { requiresProdDeploy = false, requiresStagin
   let deployedStaging = false;
   let deployedAny = false;
   for (const sentence of sentences) {
-    if (DEPLOY_NOT_STARTED_RE.test(sentence)) continue;
+    if (DEPLOY_NOT_STARTED_RE.test(sentence) || FUTURE_OR_SCHEDULED_DEPLOY_RE.test(sentence)) continue;
     const isProd = !prodDeployNegated
       && hasAffirmativeSentenceMatch(sentence, PROD_DEPLOYED_EVIDENCE_RE)
       && !/\bprod(?:uction)?\s+deploy(?:ment)?\s+(?:has\s+not|hasn['’]?t|not\s+yet)\b/i.test(sentence);
@@ -623,7 +627,7 @@ function detectRolledBackEnvsIn(text) {
       if (mentionsProd) lastRollback.prod = i;
       if (mentionsStaging) lastRollback.staging = i;
       if (!mentionsProd && !mentionsStaging && !mentionsNonTarget) lastRollback.generic = i;
-    } else if (!DEPLOY_NOT_STARTED_RE.test(clause)) {
+    } else if (!DEPLOY_NOT_STARTED_RE.test(clause) && !FUTURE_OR_SCHEDULED_DEPLOY_RE.test(clause)) {
       const redeployedProd = hasAffirmativeSentenceMatch(clause, PROD_DEPLOYED_EVIDENCE_RE)
         && !/\bprod(?:uction)?\s+deploy(?:ment)?\s+(?:has\s+not|hasn['’]?t|not\s+yet)\b/i.test(clause);
       const redeployedStaging = hasAffirmativeSentenceMatch(clause, STAGING_DEPLOYED_EVIDENCE_RE);
@@ -1099,7 +1103,7 @@ function detectTargetEnvQaPass(text, { requiresProdDeploy = false, requiresStagi
   for (let i = 0; i < sentences.length; i += 1) {
     const sentence = sentences[i];
     if (!QA_PASSED_RE.test(sentence)) {
-      if (!DEPLOY_NOT_STARTED_RE.test(sentence)) {
+      if (!DEPLOY_NOT_STARTED_RE.test(sentence) && !FUTURE_OR_SCHEDULED_DEPLOY_RE.test(sentence)) {
         if (hasAffirmativeSentenceMatch(sentence, PROD_DEPLOYED_EVIDENCE_RE)) passedEnvs.delete("prod");
         else if (hasAffirmativeSentenceMatch(sentence, STAGING_DEPLOYED_EVIDENCE_RE)) passedEnvs.delete("staging");
         else if (hasAffirmativeSentenceMatch(sentence, DEPLOYED_EVIDENCE_RE)) passedEnvs.clear();
@@ -1378,6 +1382,11 @@ function applyOwnerInstructionTurn(state, text, { atMs = 0, prevDeployApprovedMs
   const liftsReportOnly = !isBaseline && hasAffirmativeLiftMatch(s, LIFT_REPORT_ONLY_RE) && !hasReportOnly;
   if (liftsReportOnly) next.reportOnly = false;
   else if (hasReportOnly) next.reportOnly = true;
+
+  const hasSkipTests = SKIP_TESTS_OWNER_SCOPE_RE.test(s);
+  const liftsSkipTests = !isBaseline && hasAffirmativeLiftMatch(s, LIFT_SKIP_TESTS_RE) && !hasSkipTests;
+  if (liftsSkipTests) next.skipTests = false;
+  else if (hasSkipTests) next.skipTests = true;
 
   const hasStop = hasOwnerStopRestriction(s);
   const liftStopAffirmative = NEGATED_STOP_COMMAND_RE.test(s)
@@ -1973,6 +1982,7 @@ export function deriveGoalContract(
     ? {
       localOnly: false,
       reportOnly: false,
+      skipTests: false,
       ownerStoppedContinuation: false,
       deployRevoked: false,
       prodDeployRevoked: false,
@@ -1983,6 +1993,7 @@ export function deriveGoalContract(
     : {
       localOnly: Boolean(existingContract.localOnly),
       reportOnly: Boolean(existingContract.reportOnly),
+      skipTests: Boolean(existingContract.skipTests),
       ownerStoppedContinuation: Boolean(existingContract.ownerStoppedContinuation),
       deployRevoked: Boolean(existingContract.deployRevoked),
       prodDeployRevoked: Boolean(existingContract.prodDeployRevoked),
@@ -2013,6 +2024,7 @@ export function deriveGoalContract(
   const {
     localOnly,
     reportOnly,
+    skipTests,
     ownerStoppedContinuation,
     deployRevoked,
     prodDeployRevoked,
@@ -2708,6 +2720,7 @@ export function deriveGoalContract(
     storeSubmissionPrHead,
     localOnly,
     reportOnly,
+    skipTests,
     ownerStoppedContinuation,
     deployRevoked,
     deployAuthorized,
@@ -2751,17 +2764,23 @@ export function deriveGoalContract(
   };
 }
 
-function buildGoalContinuationMessage(contract, { nextStage, openMilestones = [], reason = "", localOnlyScope = false } = {}) {
+function buildGoalContinuationMessage(contract, { nextStage, openMilestones = [], reason = "", localOnlyScope = false, skipTestsScope = false } = {}) {
   const stagingOnly = Boolean(contract?.stagingOnlyNarrowed && !contract?.prodDeployAuthorized);
   const rawGoal = cleanLine(contract?.goal || contract?.title || "the requested goal", 200);
   const safeGoal = stagingOnly && /\bprod(?:uction)?\b/i.test(rawGoal)
     ? `${cleanLine(contract?.title || "this change", 120)} (narrowed to STAGING ONLY — do NOT deploy to production)`
     : rawGoal;
   const stageInstructions = {
-    implement_and_verify: localOnlyScope
-      ? "You reported a partial local code fix, but required local verification is not finished yet. Run the relevant local tests/verification to confirm the fix cleanly (do NOT push, open a PR, deploy, or upload)."
-      : "You reported a partial code fix, but required verification / CI / PR readiness is not finished yet. Run the relevant tests, open/update the PR, and verify checks pass cleanly.",
-    verify_local: "You reported a local fix. Respect the owner's local-only scope (do not push, open a PR, deploy, or upload) and run the relevant local tests/verification to confirm the fix cleanly.",
+    implement_and_verify: skipTestsScope
+      ? (localOnlyScope
+        ? "Finish the remaining local code edits cleanly without running excluded tests (respect the owner's local-only and no-tests instructions)."
+        : "Open/update the requested PR cleanly without running excluded tests (respect the owner's instruction not to run tests).")
+      : (localOnlyScope
+        ? "You reported a partial local code fix, but required local verification is not finished yet. Run the relevant local tests/verification to confirm the fix cleanly (do NOT push, open a PR, deploy, or upload)."
+        : "You reported a partial code fix, but required verification / CI / PR readiness is not finished yet. Run the relevant tests, open/update the PR, and verify checks pass cleanly."),
+    verify_local: skipTestsScope
+      ? "Respect the owner's local-only and no-tests instructions (do NOT run excluded tests, push, open a PR, deploy, or upload)."
+      : "You reported a local fix. Respect the owner's local-only scope (do not push, open a PR, deploy, or upload) and run the relevant local tests/verification to confirm the fix cleanly.",
     deploy: stagingOnly
       ? "The merged change is approved for STAGING ONLY (do NOT deploy to production). Complete the staging deployment and confirm the new staging build is live before stopping."
       : "The merged change still needs to be deployed per the authorized goal. Complete the deployment step and confirm the new build/version is live before stopping.",
@@ -4189,12 +4208,14 @@ export function evaluateGoalCompletion(
   // follow-on work). Require actual evidence of outstanding scope or unfinished work so
   // single-step check requests (e.g. "Check the service status." -> "Finished the check.
   // The service is healthy.") are never restarted.
+  const skipTestsScope = Boolean(contract.skipTests || SKIP_TESTS_OWNER_SCOPE_RE.test(goalScopeText));
   const hasMultiStepOrFollowOnGoal = Boolean(
     MULTI_STEP_GOAL_RE.test(goalScopeText)
     || findAllUnapprovedRedLineActions(goalScopeText, { allowProdDeploy: Boolean(contract.prodDeployAuthorized) }).length > 0
   );
   const hasUnverifiedCodeFixSubstep = Boolean(
     effectiveText
+    && !skipTestsScope
     && contract.workflowKind === "code_pr"
     && CODE_FIX_SUBSTEP_RE.test(effectiveText)
     && (localOnlyScope || !pr || pr.state !== "MERGED")
@@ -4266,16 +4287,18 @@ export function evaluateGoalCompletion(
         || GENERIC_BLOCKED_RE.test(s)
       ))
       .filter((s) => !(pr?.state === "OPEN" && (DEPLOY_NOT_STARTED_RE.test(s) || QA_NOT_STARTED_RE.test(s))));
-    const permittedSentences = localOnlyScope
-      ? unfinishedSentences.filter((s) => !LOCAL_ONLY_DISALLOWED_MILESTONE_RE.test(s))
-      : unfinishedSentences;
-    if (localOnlyScope && unfinishedSentences.length > 0 && permittedSentences.length === 0) {
+    const permittedSentences = unfinishedSentences
+      .filter((s) => !(localOnlyScope && LOCAL_ONLY_DISALLOWED_MILESTONE_RE.test(s)))
+      .filter((s) => !(skipTestsScope && SKIP_TESTS_OMITTED_SENTENCE_RE.test(s)));
+    if ((localOnlyScope || skipTestsScope) && unfinishedSentences.length > 0 && permittedSentences.length === 0) {
       return {
         verdict: "waiting",
         scopeRestricted: true,
         currentStage: contract.currentStage,
         openMilestones,
-        reason: "unfinished prose work is outside the owner's local-only scope"
+        reason: localOnlyScope
+          ? "unfinished prose work is outside the owner's local-only scope"
+          : "omitted test verification matches the owner's no-tests instruction"
       };
     }
     const nonGlobalSentences = permittedSentences.filter((s) => !GLOBAL_ROLLOUT_MILESTONE_RE.test(s));
@@ -4352,7 +4375,8 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
   // Checking every rule prevents a compound milestone like "Deploy to production
   // and delete database volumes" from hiding destructive deletion behind an
   // authorized production-deploy exemption.
-  const continuationMessage = buildGoalContinuationMessage(contract, { nextStage, openMilestones, reason, localOnlyScope });
+  const skipTestsScope = Boolean(contract?.skipTests || SKIP_TESTS_OWNER_SCOPE_RE.test(String(contract?.rawGoal || contract?.goal || "")));
+  const continuationMessage = buildGoalContinuationMessage(contract, { nextStage, openMilestones, reason, localOnlyScope, skipTestsScope });
   const allowProdDeploy = Boolean(nextStage === "deploy" && contract.prodDeployAuthorized);
   let blockingRedLine = findUnapprovedRedLine(`${nextStage.replace(/_/g, " ")}\n${reason ?? ""}`, { allowProdDeploy });
   const hasNarrowMilestoneScope = (Array.isArray(openMilestones) && openMilestones.length > 0)
