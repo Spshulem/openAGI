@@ -1824,3 +1824,191 @@ test("PR #458 Round 7 regressions: blocked-consumer conversational prRefs never 
   assert.equal(runModelCalls, 0, "verified owner-wall alert must be excluded from reviewOpenQuestions() batch");
   assert.equal(wallPushed.length, 1, "verified owner-wall alert must push immediately even with background review enabled");
 });
+
+test("Spencer's BuildBot3/remote-dev screenshot flow: cross-agent handoff & infra-blocked coordinate with cross-host sibling, inject past precedents, enrich sibling ask, and auto-resume once cleared", async (t) => {
+  let clock = Date.parse("2026-12-05T03:00:00.000Z");
+  const dir = makeTempDir(t, "openagi-bb3-screenshot-");
+
+  // 1. Message BEFORE the 4:29 PM blind keep-alive ("The BuildBot3 cleanup is running...
+  //    The remote-dev agent will tell me when the disk is freed and the queue is moving again.
+  //    I'll start the check on #11155 then.") must be diagnosed as a cross-agent dependency-blocker,
+  //    NOT idle-no-pr / keep-alive!
+  const preKeepAliveText = [
+    "The BuildBot3 cleanup is running, with the `paseo-attachments-*` folders kept.",
+    "The remote-dev agent will tell me when the disk is freed and the queue is moving again.",
+    "I'll start the check on #11155 then."
+  ].join(" ");
+  const qaThreadBefore = {
+    key: "paseo:srv_mac.6ab481a3-12d4-5067-bcb3-76322dfb1083",
+    kind: "paseo",
+    id: "6ab481a3-12d4-5067-bcb3-76322dfb1083",
+    title: "Sales Product Flows QA",
+    repo: "Spshulem/openAGI",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 40 * MIN).toISOString(),
+    lastUserText: "Run QA check on #11155",
+    lastAgentAt: new Date(clock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 10 * MIN).toISOString(),
+    lastAgentText: preKeepAliveText,
+    lastAgentFull: preKeepAliveText,
+    meta: { serverId: "srv_mac", isLocalHost: true }
+  };
+
+  const diagBefore = diagnoseAgentBlocker(qaThreadBefore, { now: clock });
+  assert.equal(diagBefore?.kind, "dependency-blocker", "waiting on remote-dev BuildBot3 cleanup must be diagnosed as dependency-blocker");
+  assert.equal(diagBefore?.waitingOnSibling, true);
+
+  // Cross-host standing owner discovery: Mac session on repo A blocked on BuildBot3 MUST find
+  // `remote-dev: BuildBot3 disk + steel + EKS hardening` living on srv_bb3 in repo B!
+  let remoteDevThread = {
+    key: "paseo:srv_bb3.aacc72de-a862-4c95-8ba4-1443d3c31dfb",
+    kind: "paseo",
+    id: "aacc72de-a862-4c95-8ba4-1443d3c31dfb",
+    title: "remote-dev: BuildBot3 disk + steel + EKS hardening",
+    repo: "buildbetter-app/buildbetter",
+    branch: "feature/report-bbcm-migration",
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 90 * MIN).toISOString(),
+    lastUserText: "Keep BuildBot3 disk above 50 GiB free",
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
+    lastAgentText: "Disk cleanup paused, list ready. Should I resume cleanup (excluding paseo-attachments-*)?",
+    lastAgentFull: "Disk cleanup paused, list ready. Should I resume cleanup (excluding paseo-attachments-*)?",
+    meta: { serverId: "srv_bb3", isLocalHost: true }
+  };
+
+  const { signals, siblings } = findUnblockingSiblings({
+    blockerText: preKeepAliveText,
+    blockedThread: qaThreadBefore,
+    threadsByKey: new Map([
+      [qaThreadBefore.key, qaThreadBefore],
+      [remoteDevThread.key, remoteDevThread]
+    ])
+  });
+  assert.equal(signals.waitingOnSibling, true);
+  assert.ok(signals.domains.includes("buildbot3"));
+  assert.equal(siblings.length, 1, "must discover cross-host standing BuildBot3 owner even across repos");
+  assert.equal(siblings[0].threadKey, remoteDevThread.key);
+
+  // 2. When delegating to a routable idle sibling, past owner precedent AND prior resolved session
+  //    reference are included in the coordination prompt!
+  const planWithHistory = planBlockerUnblock({
+    blockedThread: qaThreadBefore,
+    diagnosis: diagBefore,
+    blockerText: preKeepAliveText,
+    siblings: [{ ...siblings[0], routable: true }],
+    signals,
+    precedents: [{
+      id: "prec_bb3_disk",
+      repo: "*",
+      patternSummary: "BuildBot3 disk cleanup floor 50 GiB",
+      ownerRule: "Clean old BuildBot3 docker/worktree caches while keeping paseo-attachments-* folders intact"
+    }],
+    indexedSessions: [{
+      key: "paseo:srv_bb3.old_disk_fix",
+      title: "BuildBot3 disk reclaim & docker prune",
+      repo: "buildbetter-app/buildbetter",
+      archived: true,
+      outcome: "Freed 180 GiB on BuildBot3 by pruning stale docker layers while keeping paseo-attachments-*",
+      deliverables: ["BuildBot3 disk freed above 50 GiB floor"]
+    }]
+  });
+  assert.equal(planWithHistory.strategy, "delegate_sibling");
+  assert.match(planWithHistory.siblingMessage, /paseo-attachments-\*/i, "sibling unblock prompt must include safe past owner precedent");
+  assert.match(planWithHistory.siblingMessage, /BuildBot3 disk reclaim/i, "sibling unblock prompt must reference prior resolved session");
+
+  // 3. End-to-end Supervisor test with `infra-blocked` ("Still blocked on BuildBot3...") while
+  //    `remote-dev` is paused in `needs-human`:
+  //    - Tick 1: attaches passive watch to `remote-dev`, does NOT send a blind keep-alive to QA chat,
+  //      and enriches `remote-dev`'s Needs You ask with `Unblocks: Sales Product Flows QA`!
+  //    - Tick 2: `remote-dev` replies STILL waiting on permission -> QA chat is NOT prematurely woken!
+  //    - Tick 3: `remote-dev` finishes cleanup and reports BuildBot3 healthy -> QA chat auto-resumes!
+  const qaThreadInfraBlocked = {
+    ...qaThreadBefore,
+    lastAgentText: "Still blocked on BuildBot3; nothing is needed from you. The disk is at 42-52 GiB free, around the 50 GiB floor, while the cleanup runs. The remote-dev agent will tell me when the host takes work again, and I'll run the check on #11155 then.",
+    lastAgentFull: "Still blocked on BuildBot3; nothing is needed from you. The disk is at 42-52 GiB free, around the 50 GiB floor, while the cleanup runs. The remote-dev agent will tell me when the host takes work again, and I'll run the check on #11155 then."
+  };
+
+  let currentThreads = [qaThreadInfraBlocked, remoteDevThread];
+  const delivered = [];
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => currentThreads,
+      executor: {
+        async deliver(args) {
+          delivered.push(args);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; }
+      }
+    }
+  });
+  t.after(() => sup.stop());
+
+  // Tick 1: qaThreadInfraBlocked is `infra-blocked`, remoteDevThread is `needs-human`.
+  await sup.tick({ reason: "test" });
+  const nonContextDelivered = delivered.filter((d) => d.playbook !== "context-request");
+  assert.equal(nonContextDelivered.length, 0, "must not spam blind keep-alive to QA chat or nag needs-human sibling");
+  assert.equal(delivered.filter((d) => d.thread.key === qaThreadInfraBlocked.key).length, 0, "QA chat must receive zero nudges while waiting on sibling");
+  assert.equal(sup.blockerCoordinations.has(qaThreadInfraBlocked.key), true, "infra-blocked QA chat must attach passive watch to owning remote-dev sibling");
+  const openQs = sup.store.openQuestions();
+  const remoteDevAsk = openQs.find((q) => q.threadKey === remoteDevThread.key);
+  assert.ok(remoteDevAsk, "remote-dev sibling should have its own Needs You ask");
+  assert.match(remoteDevAsk.body, /Unblocks:.*Sales Product Flows QA/i, "owning sibling ask must show waiting dependent chat");
+  assert.equal(openQs.filter((q) => q.threadKey === qaThreadInfraBlocked.key).length, 0, "must not spawn duplicate card for infra-blocked chat already linked to owning sibling");
+
+  // Tick 2: remote-dev gets a new permission prompt (still blockedOnOwner) -> QA chat MUST NOT wake up prematurely!
+  clock += 5 * MIN;
+  remoteDevThread = {
+    ...remoteDevThread,
+    agentStatus: "waiting",
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Waiting on bash approval to run cleanup.",
+    meta: { ...remoteDevThread.meta, blockedOnOwner: true }
+  };
+  currentThreads = [qaThreadInfraBlocked, remoteDevThread];
+  await sup.tick({ reason: "test" });
+  assert.equal(delivered.filter((d) => d.thread.key === qaThreadInfraBlocked.key).length, 0, "must not prematurely wake QA chat while remote-dev is still waiting on permission");
+  assert.equal(sup.blockerCoordinations.has(qaThreadInfraBlocked.key), true);
+
+  // Tick 3: remote-dev finishes disk cleanup cleanly -> QA chat auto-resumes!
+  clock += 10 * MIN;
+  remoteDevThread = {
+    ...remoteDevThread,
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again.",
+    lastAgentFull: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again.",
+    meta: { serverId: "srv_bb3", isLocalHost: true }
+  };
+  currentThreads = [qaThreadInfraBlocked, remoteDevThread];
+  await sup.tick({ reason: "test" });
+  const resumed = delivered.filter((d) => d.thread.key === qaThreadInfraBlocked.key && d.playbook === "unblock-dependency");
+  assert.equal(resumed.length, 1, "QA chat must auto-resume once remote-dev finishes disk cleanup");
+  assert.match(resumed[0].message, /remote-dev: BuildBot3 disk/i);
+  assert.equal(sup.blockerCoordinations.has(qaThreadInfraBlocked.key), false);
+});

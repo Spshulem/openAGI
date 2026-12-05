@@ -36,7 +36,11 @@ const DEPENDENCY_BLOCKER_RE = new RegExp([
   String.raw`\b(?:(?:origin\/)?main|master|default\s+branch)\s+(?:is|remains?)\s+(?:red|broken|failing)\b`,
   String.raw`\b(?:production\s+gate|deploy(?:ment)?|release|pipeline|pr|branch|workstream|task)\s+(?:is\s+)?blocked\s+(?:on|by)\s+(?:shared\s+)?(?:pulumi|terraform|infra(?:structure)?|staging|ci|another\s+(?:agent|pr|branch|session|workstream)|upstream|pr\s*#\d+|https?:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/pull\/\d+|buildbot\d?)\b`,
   String.raw`\b(?:couldn['’]?t|could\s+not|cannot|can['’]?t|unable\s+to)\s+(?:complete|finish|deploy|ship|merge|proceed|continue)\b[^.!?\n]{0,90}\bblocked\s+(?:on|by)\b`,
-  String.raw`\bblocked\s+(?:on|by)\s+(?:another\s+(?:agent|session|pr|branch|workstream)|(?:shared\s+)?(?:pulumi|terraform|infra(?:structure)?)|upstream\s+(?:pr|fix|branch|ci)|red\s+main|main\s+being\s+red)\b`
+  String.raw`\bblocked\s+(?:on|by)\s+(?:another\s+(?:agent|session|pr|branch|workstream)|(?:shared\s+)?(?:pulumi|terraform|infra(?:structure)?)|upstream\s+(?:pr|fix|branch|ci)|red\s+main|main\s+being\s+red)\b`,
+  String.raw`\b(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|chat)\s+(?:will|is\s+going\s+to|has\s+to|needs?\s+to)\s+(?:tell|notify|ping|let|report|unblock|free|clear|fix|finish)\b`,
+  String.raw`\bwaiting\s+(?:on|for)\s+(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|cleanup|recovery|host)\b`,
+  String.raw`\b(?:buildbot ?3|bb3)\s+(?:(?:disk\s+)?cleanup|recovery|reclaim|queue)\s+(?:is\s+)?(?:running|in\s+progress|paused|blocked)\b`,
+  String.raw`\b(?:buildbot ?3|bb3)\s+has\s+less\s+than\s+(?:the\s+required\s+)?\d+\s*(?:gb|gib)\s+free\b`
 ].join("|"), "i");
 
 const LOCAL_PERMISSION_SNAG_RE = /\b(?:i\s+(?:do not|don['’]?t)\s+have\s+(?:write\s+)?(?:access|permission)|permission denied|operation not permitted|\beacces\b|\beperm\b|read[- ]only file system|blocked by (?:a |the )?(?:sandbox|hook|guard)|outside (?:your |the )?(?:workspace|allowed|sandbox))\b/i;
@@ -46,12 +50,14 @@ const CI_FIXED_RE = /\b(?:fixed|resolved|cleared)\s+(?:the\s+)?(?:failing|red|br
 const DEPENDENCY_RESOLVED_RE = new RegExp([
   String.raw`\b(?:fixed|resolved|cleared|repaired)\s+(?:the\s+)?(?:failing\s+|red\s+|broken\s+)?(?:(?:origin\/)?main|master|pipeline|deploy(?:ment)?|pulumi|terraform|infra(?:structure)?|upstream|dependency|blocker|pr\s*#?\d+)\b`,
   String.raw`\b(?:(?:origin\/)?main|master|pipeline|deploy(?:ment)?|pulumi|terraform|infra(?:structure)?|upstream|dependency|pr\s*#?\d+|branch)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|are\s+now\s+|now\s+|back\s+to\s+)?(?:green|fixed|resolved|passing|healthy|unblocked|merged|applied|cleared)\b`,
-  String.raw`\b(?:is\s+now\s+unblocked|repaired\s+(?:origin\/)?main|(?:upstream\s+|dependency\s+)?blocker\s+(?:is\s+|has\s+been\s+)?(?:resolved|cleared|fixed))\b`
+  String.raw`\b(?:is\s+now\s+unblocked|repaired\s+(?:origin\/)?main|(?:upstream\s+|dependency\s+)?blocker\s+(?:is\s+|has\s+been\s+)?(?:resolved|cleared|fixed))\b`,
+  String.raw`\b(?:disk\s+(?:is\s+|has\s+been\s+)?(?:freed|cleared|reclaimed)|cleanup\s+(?:is\s+|has\s+)?(?:finished|completed|done)|host\s+(?:is\s+)?(?:taking\s+work\s+again|back\s+online|healthy\s+again)|queue\s+is\s+moving\s+again)\b`
 ].join("|"), "i");
+const CONDITIONAL_RESOLUTION_RE = /\b(?:will\s+(?:tell|notify|ping|let|start|run|resume|report)|(?:once|when|until)\s+(?:the\s+|it\s+)?(?:disk|cleanup|queue|host|remote-dev|infra|main|ci|blocker)\b)/i;
 
 function dependencyResolvedByLine(depLine, line) {
   const s = String(line ?? "");
-  if (!s || !DEPENDENCY_RESOLVED_RE.test(s)) return false;
+  if (!s || !DEPENDENCY_RESOLVED_RE.test(s) || CONDITIONAL_RESOLUTION_RE.test(s)) return false;
   const depPrNums = [...new Set([
     ...[...String(depLine ?? "").matchAll(/#(\d{1,7})\b/g)].map((m) => m[1]),
     ...[...String(depLine ?? "").matchAll(/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/(\d{1,7})\b/gi)].map((m) => m[1])
@@ -349,18 +355,22 @@ export function diagnoseAgentBlocker(thread, { pr = null, now = Date.now(), limi
     || dependencyResolvedByLine(depLine, statements[depIdx].replace(DEPENDENCY_BLOCKER_RE, " "))
   );
   if (depLine && !depResolvedAfter) {
+    const waitingOnSibling = /\b(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|chat)\b/i.test(reportJoined);
     return {
       kind: "dependency-blocker",
       subkind: /\bmain\b.*\b(?:red|broken|failing)\b|\bred\s+main\b/i.test(depLine)
         ? "main-red"
-        : /\b(?:pulumi|terraform|infra(?:structure)?|staging)\b/i.test(depLine)
+        : /\b(?:pulumi|terraform|infra(?:structure)?|staging|buildbot ?3|bb3|remote-dev)\b/i.test(depLine)
           ? "shared-infra"
           : "cross-agent-dependency",
       resolution: "coordinate-or-ask",
       playbook: "unblock-dependency",
+      waitingOnSibling,
       snagLabel: /\bmain\b.*\b(?:red|broken|failing)\b|\bred\s+main\b/i.test(depLine)
         ? "red main branch"
-        : "external or shared-infra blocker",
+        : /\b(?:buildbot ?3|bb3|remote-dev)\b/i.test(depLine)
+          ? "BuildBot3 / remote-dev dependency"
+          : "external or shared-infra blocker",
       summary: clampText(redactSecrets(stripMarkdown(depLine)), 240),
       ownerBlocker: true
     };
