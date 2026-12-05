@@ -135,6 +135,12 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
             finish(status: 401, object: ["error": "unauthorized"])
             return
         }
+        // --ui-offline: OpenAGI can't be reached at all (QA of every
+        // "can't reach" state).
+        if ProcessInfo.processInfo.arguments.contains("--ui-offline") {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
         if url.path == "/message" {
             guard let data = Self.body(request), let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 finish(status: 400, object: ["error": "missing message body"])
@@ -346,6 +352,26 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
             }
             if ProcessInfo.processInfo.arguments.contains("--ui-empty-chat") {
                 finish(object: ["thread": thread, "messages": sent])
+                return
+            }
+            if ProcessInfo.processInfo.arguments.contains("--ui-queue-chat") {
+                // A long hub queue: one message running from another device
+                // and several waiting, two of them long. Synthetic.
+                let long = "Synthetic queued follow-up that is long enough to wrap across several lines on a phone, so the queue's height and its readability can be checked at every text size."
+                let items: [[String: Any]] = [
+                    ["requestId": "qa-running-0001", "text": "Synthetic message running now from the Mac", "state": "running",
+                     "source": ["device": "mac", "name": "Mac"], "mine": false, "position": 0, "revision": 1],
+                    ["requestId": "qa-queued-00002", "text": long, "state": "queued", "mine": true, "position": 1, "revision": 1],
+                    ["requestId": "qa-queued-00003", "text": "Second synthetic queued message", "state": "queued", "mine": true, "position": 2, "revision": 1],
+                    ["requestId": "qa-queued-00004", "text": long, "state": "queued", "source": ["device": "g2", "name": "G2"], "mine": false, "position": 3, "revision": 1],
+                    ["requestId": "qa-queued-00005", "text": "Fourth synthetic queued message", "state": "queued", "mine": true, "position": 4, "revision": 1]
+                ]
+                finish(object: ["thread": thread, "messages": [
+                    ["id": "queue-one", "role": "user", "text": "Earlier synthetic question", "at": Self.date],
+                    ["id": "queue-two", "role": "assistant", "text": "Earlier synthetic answer", "at": Self.date]
+                ] + sent, "nextBefore": NSNull(),
+                    "inFlight": [["requestId": "qa-running-0001", "stage": "model"]],
+                    "queue": ["revision": 3, "items": items, "ended": []]])
                 return
             }
             if ProcessInfo.processInfo.arguments.contains("--ui-long-chat") {
