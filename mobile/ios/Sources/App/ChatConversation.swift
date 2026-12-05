@@ -932,6 +932,12 @@ final class ChatConversation {
                     if messages[index].isStreaming, let label = frame.activityLabel {
                         messages[index].activity = label
                     }
+                    // Each tool call the turn makes, in order: main sends one
+                    // `tool` frame per call, so a repeat is another call.
+                    if messages[index].isStreaming, let tool = frame.tool?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !tool.isEmpty {
+                        messages[index].tools.append(ChatToolStep(name: tool, ok: nil))
+                    }
                 case .session:
                     // Main has the turn: from here on it is never lost.
                     messages[index].accepted = true

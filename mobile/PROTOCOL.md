@@ -428,8 +428,14 @@ owner, paired phones and paired G2s. Response, oldest first:
 }
 ```
 
-User and assistant text only (no tool calls or tool results). A message the
-owner typed into the shared session carries `null` source fields.
+User and assistant text, never tool arguments or tool results. A reply that
+used tools also carries their names, in order, and whether each worked:
+`"tools": [{"name": "fleet_status", "ok": true}, {"name": "web_search", "ok": false}]`
+(at most 40; absent when it used none). A call that queued an approval for
+the owner instead of running carries `"ok": false, "approval": true`; it is
+never shown as done. Clients show them as one compact "Used fleet status and
+web search" row. A message the owner typed into the
+shared session carries `null` source fields.
 `nextBefore` is the `before` cursor for the next older page, `null` at the
 start of the thread. An unknown `before` id is `404`; a malformed `before` or
 `limit` is `400`.
