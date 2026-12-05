@@ -2262,7 +2262,7 @@ export class FleetSupervisor {
         && !this.store.mutedUntil(blockedKey)
         && allowsAutonomousPaseoAction(blockedThread, config);
       const resumeRoute = canAutoResumeBlocked ? chooseRoute(blockedThread, "auto", this.lastDelivery) : null;
-      if (!resumeRoute) {
+      if (!resumeRoute || this.mode !== "auto") {
         this.blockerCoordinations.delete(blockedKey);
         const safeSibling = clampText(redactSecrets(watch.siblingLabel || watch.siblingThreadKey), 72);
         const blockedLabel = clampText(redactSecrets(blockedThread.title || blockedThread.workspace || blockedKey), 72);
@@ -2273,7 +2273,11 @@ export class FleetSupervisor {
           prRef: blockedThread.prRefs?.[0] ?? null,
           title: `${blockedLabel}: ${safeSibling} responded on blocker. Resume session?`,
           body: clampText(
-            redactSecrets(`Related session "${safeSibling}" posted an update on the blocking dependency, but "${blockedLabel}" cannot be messaged automatically. Open/resume it in its app to continue.`),
+            redactSecrets(
+              this.mode !== "auto" && resumeRoute
+                ? `Related session "${safeSibling}" posted an update on the blocking dependency. Supervisor is in ${this.mode} mode — resume "${blockedLabel}" to continue.`
+                : `Related session "${safeSibling}" posted an update on the blocking dependency, but "${blockedLabel}" cannot be messaged automatically. Open/resume it in its app to continue.`
+            ),
             config.limits.bodyMax
           ),
           options: ["opened", "later"],
@@ -2293,7 +2297,7 @@ export class FleetSupervisor {
         continue;
       }
       const uiKey = resumeRoute === "computer-use" ? uiTargetFor(blockedThread)?.targetKey ?? null : null;
-      if (this.mode !== "auto" || sends >= config.limits.maxSendsPerTick || (deferUi && resumeRoute === "computer-use") || (uiKey && typedInto.has(uiKey))) {
+      if (sends >= config.limits.maxSendsPerTick || (deferUi && resumeRoute === "computer-use") || (uiKey && typedInto.has(uiKey))) {
         // Retain the watch until a send slot is available so the blocked session
         // gets resumed on the next tick instead of falling through to a stale alert.
         dropPassiveCompletionAsk(blockedKey);

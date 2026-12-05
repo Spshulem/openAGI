@@ -2194,4 +2194,60 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
   if (eksAsk) {
     assert.doesNotMatch(eksAsk.body, /Unblocks:/i, "unrelated follow-up question must not be labeled as blocking already-unblocked QA");
   }
+
+  // 6. In `propose` mode, passive watch suppresses duplicate disk-full ask during cleanup AND
+  //    surfaces a manual-resume question (clearing the watch) once the sibling finishes cleanup!
+  const propDir = makeTempDir(t, "openagi-r5-propose-");
+  let propClock = Date.parse("2026-12-05T05:00:00.000Z");
+  let propCleanup = {
+    ...cleanupSibling,
+    agentStatus: "running",
+    lastAgentAt: new Date(propClock - 15 * MIN).toISOString(),
+    lastActivityAt: new Date(propClock - 2 * MIN).toISOString(),
+    lastAgentText: "Running BuildBot3 disk cleanup now.",
+    lastAgentFull: "Running BuildBot3 disk cleanup now."
+  };
+  let propThreads = [qaDiskFull, propCleanup];
+  const propSup = new FleetSupervisor({
+    dataDir: propDir,
+    config: {
+      mode: "propose",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => propClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => propThreads,
+      executor: { async deliver() { return { status: "sent", route: "paseo-send" }; }, inFlight: () => [], whenIdle: async () => {} },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => propSup.stop());
+  await propSup.tick({ reason: "test" });
+  assert.equal(propSup.blockerCoordinations.has(qaDiskFull.key), true);
+  assert.equal(propSup.store.openQuestions().filter((q) => q.threadKey === qaDiskFull.key).length, 0);
+  propClock += 10 * MIN;
+  propCleanup = {
+    ...propCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(propClock - MIN).toISOString(),
+    lastActivityAt: new Date(propClock - MIN).toISOString(),
+    lastAgentText: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again.",
+    lastAgentFull: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again."
+  };
+  propThreads = [qaDiskFull, propCleanup];
+  await propSup.tick({ reason: "test" });
+  assert.equal(propSup.blockerCoordinations.has(qaDiskFull.key), false, "propose mode must clear watch once sibling finishes cleanup");
+  const propQs = propSup.store.openQuestions().filter((q) => q.threadKey === qaDiskFull.key);
+  assert.equal(propQs.length, 1, "propose mode must surface a manual-resume question when cleanup finishes");
+  assert.equal(propQs[0].meta?.blockerKind, "dependency-unblocked-manual-resume");
 });
