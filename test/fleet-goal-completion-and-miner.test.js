@@ -2509,3 +2509,135 @@ test("PR #459 Round 20 regressions: pending/in-progress milestones stay open, pr
   assert.notEqual(q2.dedupeKey, q1.dedupeKey, "resumed continuation round must use a distinct gate dedupeKey");
   capSup.stop();
 });
+
+test("PR #459 Round 21 regressions: answering 'Deploy & QA' persists deployAuthorized across follow-up sync, and replacing a verified_done goal resets status and stage to active", async () => {
+  // 1. Answering "Deploy & QA" on a deploy_approval goal gate persists deployAuthorized so subsequent
+  //    "Acknowledged. Deployment has not started." continues deployment instead of re-prompting approval!
+  const depDir = tmpDir("openagi-r21-deploy-");
+  let clock = Date.parse("2026-12-05T12:00:00.000Z");
+  const depPr = { ref: "acme/app#701", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const depDelivered = [];
+  let depThread = {
+    key: "paseo:srv_local.deploy_gate_answer",
+    kind: "paseo",
+    id: "deploy_gate_answer",
+    title: "Ship & QA checkout",
+    workspace: "/tmp/app",
+    repo: "acme/app",
+    prRefs: ["acme/app#701"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastAgentAt: "2026-12-05T11:05:00.000Z",
+    lastActivityAt: "2026-12-05T11:05:00.000Z",
+    lastUserText: "QA staging after merge; wait before deploying until I approve.",
+    lastAgentText: "PR #701 merged cleanly. Deployment has not started.",
+    lastAgentFull: "PR #701 merged cleanly. Deployment has not started.",
+    meta: { serverId: "srv_local", historyKnown: true }
+  };
+  const depSup = new FleetSupervisor({
+    dataDir: depDir,
+    config: {
+      enabled: true,
+      mode: "auto",
+      paseo: { enabled: true, only: true },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false }
+    },
+    skip: { bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      fetchPrStates: async () => new Map([["acme/app#701", depPr]]),
+      listPaseoThreads: async () => [depThread],
+      executor: {
+        deliver: async (req) => { depDelivered.push(req); return { status: "sent", route: req.route }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  depSup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(clock).toISOString() });
+  depSup.knownThreads.set(depThread.key, depThread);
+  depSup.trackWork({
+    project: "app",
+    goal: "QA staging after merge; wait before deploying until I approve",
+    doneCriteria: "Deployed and QA clean",
+    threadKey: depThread.key,
+    prRef: "acme/app#701",
+    permittedNudges: "resume_owner"
+  });
+
+  // First tick raises deploy_approval gate.
+  await depSup.tick({ reason: "before-approval" });
+  const gateQ = depSup.store.openQuestions().find((q) => q.threadKey === depThread.key && q.meta?.ownerGate === "deploy_approval");
+  assert.ok(gateQ, "should raise deploy_approval gate before owner approval");
+
+  // Owner clicks "Deploy & QA" -> deployAuthorized is persisted!
+  clock += 5 * 60_000;
+  await depSup.answerQuestion(gateQ.id, "Deploy & QA");
+  assert.equal(depSup.goalContracts.get(depThread.key)?.deployAuthorized, true, "answering 'Deploy & QA' must persist deployAuthorized");
+  assert.equal(depSup.goalContracts.get(depThread.key)?.deployRevoked, false);
+
+  // Agent replies "Acknowledged. Deployment has not started." -> next tick MUST continue deploy (NOT re-ask deploy_approval)!
+  clock += 60 * 60_000;
+  depThread = {
+    ...depThread,
+    lastUserAt: new Date(clock - 55 * 60_000).toISOString(),
+    lastUserText: "Owner answer: Deploy & QA. Continue with that.",
+    lastAgentAt: new Date(clock - 50 * 60_000).toISOString(),
+    lastActivityAt: new Date(clock - 50 * 60_000).toISOString(),
+    lastAgentText: "Acknowledged. Deployment has not started.",
+    lastAgentFull: "Acknowledged. Deployment has not started."
+  };
+  depSup.knownThreads.set(depThread.key, depThread);
+  await depSup.tick({ reason: "after-approval" });
+  assert.equal(
+    depSup.store.openQuestions().filter((q) => q.threadKey === depThread.key && q.meta?.ownerGate === "deploy_approval").length,
+    0,
+    "must not raise another deploy_approval gate after owner already clicked Deploy & QA"
+  );
+  assert.ok(
+    depDelivered.some((d) => d.playbook === "goal-contract-continue"),
+    "approved deployment should continue automatically instead of re-asking"
+  );
+  depSup.stop();
+
+  // 2. Replacing a verified_done authoritative ActiveWork goal with a new same-workflow goal resets status='active' & stage!
+  const replaceDir = tmpDir("openagi-r21-replace-");
+  const gcStore = new GoalContractStore({ dir: replaceDir });
+  const auditThread = {
+    key: "paseo:srv_local.replace_done_goal",
+    title: "Parser audit report",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deliver the parser audit report.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "All requirements are complete. Parser audit report delivered."
+  };
+  const cDone1 = gcStore.syncThread(auditThread, {
+    activeGoal: { goal: "Deliver the parser audit report", doneCriteria: "Audit delivered" }
+  });
+  assert.equal(evaluateGoalCompletion(cDone1, auditThread).verdict, "verified_done");
+  gcStore.markStatus(auditThread.key, "verified_done", { currentStage: "verified_done" });
+  assert.equal(gcStore.list({ status: "verified_done" }).length, 1);
+
+  // Replace with a new audit goal (same workflowKind: research_report) before agent posts new output!
+  const cReplaced = gcStore.syncThread(auditThread, {
+    activeGoal: {
+      goal: "Deliver a memory-usage audit report",
+      doneCriteria: "Memory audit delivered",
+      goalUpdatedAt: "2026-12-05T10:15:00.000Z"
+    }
+  });
+  assert.equal(cReplaced.status, "active", "replacing a verified_done goal must reset status to active");
+  assert.notEqual(cReplaced.currentStage, "verified_done", "replacing a verified_done goal must reset currentStage even within the same workflowKind");
+  assert.equal(gcStore.list({ status: "verified_done" }).length, 0);
+  assert.equal(gcStore.list({ status: "active" }).length, 1);
+});

@@ -24,7 +24,7 @@ const FEATURE_FLAG_RE = /\b(?:feature\s+flag|flag\s+(?:rollout|enablement|change
 const RESEARCH_RE = /\b(?:research|comparison\s+guide|audit\s+report|roadmap\s+report|patentability|draft\s+doc|spec\s+review|investigat(?:e|ion))\b/i;
 const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|add\s+(?:support|feature|test)|bug\b|branch\b|merge\b)\b/i;
 
-const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it|to\s+staging|to\s+prod(?:uction)?|and\s+qa|and\s+verify)|ship\s+and\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
+const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it|to\s+staging|to\s+prod(?:uction)?|(?:and|&)\s+qa|(?:and|&)\s+verify)|ship\s+(?:and|&)\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
 const AUTHORIZED_PROD_DEPLOY_RE = /\b(?:deploy\s+(?:it\s+)?to\s+prod(?:uction)?|ship\s+(?:it\s+)?to\s+prod(?:uction)?|prod(?:uction)?\s+deploy(?:ment)?|deploy\s+all|deploy\s+v\d+)\b/i;
 const PROD_DEPLOY_TARGET_RE = /\b(?:deploy(?:\s+it)?\s+to\s+prod(?:uction)?|ship(?:\s+it)?\s+to\s+prod(?:uction)?|promote(?:\s+it)?\s+to\s+prod(?:uction)?|prod(?:uction)?\s+(?:deploy(?:ment)?|release|launch)|deploy\s+all|deploy\s+v\d+)\b/i;
 const DEPLOY_MILESTONE_RE = /\b(?:deploy(?:ment|ing)?|redeploy(?:ment|ing)?|ship(?:ping)?\s+to\s+(?:staging|prod(?:uction)?|live)|promote\s+to\s+(?:staging|prod(?:uction)?)|rollout)\b/i;
@@ -423,11 +423,21 @@ export function deriveGoalContract(
       : goalChanged
         ? false
         : Boolean(existingContract?.ownerStoppedContinuation);
+  const prevDeployApprovedMs = !goalChanged && existingContract?.deployApprovedAt
+    ? (Date.parse(existingContract.deployApprovedAt) || 0)
+    : 0;
+  const lastUserAtMs = Date.parse(thread?.lastUserAt ?? "") || 0;
+  const ownerRevokedAfterGateApproval = Boolean(
+    ownerTextIsFreshForGoal
+    && NO_DEPLOY_APPROVED_RE.test(latestOwnerText)
+    && (!prevDeployApprovedMs || !lastUserAtMs || lastUserAtMs > prevDeployApprovedMs)
+  );
+  const goalRevokesDeploy = !prevDeployApprovedMs
+    && (NO_DEPLOY_APPROVED_RE.test(activeGoal?.goal ?? "") || NO_DEPLOY_APPROVED_RE.test(activeGoal?.doneCriteria ?? ""));
   const explicitDeployRevokeNow = localOnly
     || reportOnly
-    || (ownerTextIsFreshForGoal && NO_DEPLOY_APPROVED_RE.test(latestOwnerText))
-    || NO_DEPLOY_APPROVED_RE.test(activeGoal?.goal ?? "")
-    || NO_DEPLOY_APPROVED_RE.test(activeGoal?.doneCriteria ?? "");
+    || ownerRevokedAfterGateApproval
+    || goalRevokesDeploy;
   const explicitDeployReauthNow = !explicitDeployRevokeNow
     && ownerTextIsFreshForGoal
     && AUTHORIZED_DEPLOY_RE.test(latestOwnerText);
@@ -436,7 +446,7 @@ export function deriveGoalContract(
     && AUTHORIZED_PROD_DEPLOY_RE.test(latestOwnerText);
   const deployRevoked = explicitDeployRevokeNow
     ? true
-    : (goalChanged || explicitDeployReauthNow)
+    : (goalChanged || explicitDeployReauthNow || prevDeployApprovedMs > 0)
       ? false
       : Boolean(existingContract?.deployRevoked);
   const prodDeployAuthorized = deployRevoked
@@ -449,11 +459,13 @@ export function deriveGoalContract(
   const deployAuthorized = deployRevoked
     ? false
     : Boolean(
-      prodDeployAuthorized
+      prevDeployApprovedMs > 0
+      || prodDeployAuthorized
       || explicitDeployReauthNow
       || (!goalChanged && existingContract?.deployAuthorized)
       || ((!existingContract || goalChanged) && AUTHORIZED_DEPLOY_RE.test(deployScopeText) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
     );
+  const deployApprovedAt = (goalChanged || deployRevoked) ? null : (existingContract?.deployApprovedAt ?? null);
   const prodTargetScopeText = [deployScopeText, ownerTextIsFreshForGoal ? latestOwnerText : ""].filter(Boolean).join("\n");
   const requiresProdDeploy = goalChanged
     ? PROD_DEPLOY_TARGET_RE.test(deployScopeText)
@@ -610,9 +622,7 @@ export function deriveGoalContract(
     ),
     workflowKind,
     stages,
-    currentStage: (goalChanged && existingContract?.workflowKind !== workflowKind)
-      ? stages[0]
-      : (existingContract?.currentStage ?? stages[0]),
+    currentStage: goalChanged ? stages[0] : (existingContract?.currentStage ?? stages[0]),
     goalUpdatedAt: activeGoal?.goalUpdatedAt ?? existingContract?.goalUpdatedAt ?? null,
     goalReplaced,
     milestones,
@@ -624,6 +634,7 @@ export function deriveGoalContract(
     ownerStoppedContinuation,
     deployRevoked,
     deployAuthorized,
+    deployApprovedAt,
     prodDeployAuthorized,
     requiresProdDeploy,
     deployedEnv,
@@ -642,8 +653,9 @@ export function deriveGoalContract(
     continuationCount: goalChanged ? 0 : Number(existingContract?.continuationCount ?? 0),
     continuationRound: goalChanged ? 0 : Number(existingContract?.continuationRound ?? 0),
     lastContinuationAt: goalChanged ? null : (existingContract?.lastContinuationAt ?? null),
-    lastProgressDigest: existingContract?.lastProgressDigest ?? null,
-    status: existingContract?.status ?? "active",
+    lastProgressDigest: goalChanged ? null : (existingContract?.lastProgressDigest ?? null),
+    ownerBlockedOn: goalChanged ? null : (existingContract?.ownerBlockedOn ?? null),
+    status: goalChanged ? "active" : (existingContract?.status ?? "active"),
     updatedAt: new Date(now).toISOString(),
     createdAt: existingContract?.createdAt ?? new Date(now).toISOString()
   };
@@ -1360,13 +1372,21 @@ export class GoalContractStore {
     return rec;
   }
 
-  resetContinuations(threadKey, { at = this.now() } = {}) {
+  resetContinuations(threadKey, { authorizeDeploy = false, authorizeProdDeploy = false, at = this.now() } = {}) {
     const rec = this.get(threadKey);
     if (!rec) return null;
     rec.continuationCount = 0;
     rec.continuationRound = Number(rec.continuationRound ?? 0) + 1;
     rec.lastContinuationAt = null;
     rec.ownerBlockedOn = null;
+    if (authorizeDeploy) {
+      rec.deployRevoked = false;
+      rec.deployAuthorized = true;
+      rec.deployApprovedAt = new Date(at).toISOString();
+      if (authorizeProdDeploy || rec.requiresProdDeploy) {
+        rec.prodDeployAuthorized = true;
+      }
+    }
     rec.status = "active";
     rec.updatedAt = new Date(at).toISOString();
     this._save();

@@ -7385,7 +7385,14 @@ export class FleetSupervisor {
       ) {
         this.store.resetAttempts(key);
         this.store.resetContinuationBudgets(key);
-        this.goalContracts?.resetContinuations?.(key, { at: this.now() });
+        const answerStr = String(answer ?? "");
+        const authorizeDeploy = question.meta?.ownerGate === "deploy_approval" || /\bdeploy\b/i.test(answerStr);
+        const authorizeProdDeploy = /\bprod(?:uction)?\b/i.test(answerStr);
+        this.goalContracts?.resetContinuations?.(key, {
+          authorizeDeploy,
+          authorizeProdDeploy,
+          at: this.now()
+        });
       }
       // Any answer to a held failover closes its round: the next hold (an
       // approved create that also went unconfirmed, a hold after a mute)
