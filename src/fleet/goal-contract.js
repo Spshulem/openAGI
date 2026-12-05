@@ -75,8 +75,14 @@ const OWNER_UNLOCK_RESOLVED_RE = /\b(?:is\s+available\s+now|now\s+available|bloc
 const STORE_SUBMIT_MILESTONE_RE = /\b(?:submit|resubmit)\s+(?:(?:the|our|this)\s+)?(?:app|build|package)?\s*(?:for|to)\s+(?:(?:app\s+store|play\s+store|google\s+play|slack(?:\s+marketplace|\s+app\s+directory)?|store)\s+)?review\b/i;
 
 const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|lookup|probe|unblock|rebase|sync)|check\s+succeeded|i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|unblocked\s+(?:it|the\s+check))\b/i;
-const DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|redeployed\b|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod(?:uction)?))\b/i;
-const PROD_DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:prod(?:uction)?|live|buildbot|distiller)|prod(?:uction)?\s+deploy(?:ment)?\s+(?:completed|succeeded|live|verified)|now\s+live\s+(?:on|in)\s+prod(?:uction)?)\b/i;
+const DEPLOYED_EVIDENCE_RE = new RegExp(
+  String.raw`\b(?:(?:re)?deployed(?:\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|${DEPLOY_OBJ_PHRASE}\s+to\s+(?:staging|prod(?:uction)?|live|buildbot|distiller))|redeployed\b|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod(?:uction)?))\b`,
+  "i"
+);
+const PROD_DEPLOYED_EVIDENCE_RE = new RegExp(
+  String.raw`\b(?:(?:re)?deployed(?:\s+(?:to\s+)?(?:prod(?:uction)?|live|buildbot|distiller)|${DEPLOY_OBJ_PHRASE}\s+to\s+(?:prod(?:uction)?|live|buildbot|distiller))|prod(?:uction)?\s+deploy(?:ment)?\s+(?:completed|succeeded|live|verified)|now\s+live\s+(?:on|in)\s+prod(?:uction)?)\b`,
+  "i"
+);
 const DEPLOY_NOT_STARTED_RE = /\b(?:deploy(?:ment)?\s+(?:has\s+not\s+started|hasn['’]?t\s+started|never\s+started|not\s+(?:yet\s+)?(?:started|done|run|completed))|(?:has|have|was|is)\s+not\s+(?:yet\s+)?been\s+(?:re)?deployed|not\s+(?:yet\s+)?deployed|qa\s+passed\s+locally|tested\s+locally\s+only)\b/i;
 const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|qa\s+(?:found|caught|hit)\s+(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)|verified\s+(?:end[- ]to[- ]end|on\s+staging|on\s+prod(?:uction)?|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
 const STAGING_OR_LOCAL_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:staging|local(?:host)?)|staging\s+qa|local(?:ly)?\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:locally|on\s+staging|in\s+staging|on\s+local(?:host)?|in\s+local(?:host)?))\b/i;
@@ -315,11 +321,17 @@ function detectTargetEnvQaPass(text, { requiresProdDeploy = false, defaultEnv = 
     const hasLocal = hasAffirmativeQaEnvQualifier(sentence, LOCAL_ONLY_QA_QUALIFIER_RE);
     const hasStaging = hasAffirmativeQaEnvQualifier(sentence, STAGING_QA_QUALIFIER_RE);
     const hasProd = hasAffirmativeQaEnvQualifier(sentence, PROD_QA_QUALIFIER_RE);
+    const prodExplicitlyExcluded = PROD_QA_QUALIFIER_RE.test(sentence) && !hasProd;
+    const stagingExplicitlyExcluded = STAGING_QA_QUALIFIER_RE.test(sentence) && !hasStaging;
     if (hasLocal && !hasStaging && !hasProd) {
       lastInvalidIdx = i;
       continue;
     }
-    if (requiresProdDeploy && (hasStaging || hasLocal) && !hasProd) {
+    if (requiresProdDeploy && (prodExplicitlyExcluded || ((hasStaging || hasLocal) && !hasProd))) {
+      lastInvalidIdx = i;
+      continue;
+    }
+    if (!requiresProdDeploy && stagingExplicitlyExcluded && !hasProd) {
       lastInvalidIdx = i;
       continue;
     }
@@ -356,21 +368,34 @@ function prioritizeAndCapMilestones(items, limit = 12) {
   return items.filter((m) => keptSet.has(m));
 }
 
-function findUnapprovedRedLine(text, { allowProdDeploy = false } = {}) {
+function findAllUnapprovedRedLines(text, { allowProdDeploy = false } = {}) {
   const s = String(text ?? "");
-  if (!s) return null;
+  if (!s) return [];
+  const found = [];
+  const seen = new Set();
   for (const rule of HARD_RED_LINE_RULES) {
     if (!rule.pattern.test(s)) continue;
     if (allowProdDeploy && rule.id === "prod_deploy_or_release" && !NON_DEPLOY_PROD_REDLINE_RE.test(s)) {
       continue;
     }
-    return { blocked: true, id: rule.id, label: rule.label };
+    if (!seen.has(rule.id)) {
+      seen.add(rule.id);
+      found.push({ blocked: true, id: rule.id, label: rule.label });
+    }
   }
   const fallback = checkHardRedLine({ title: "", body: s });
-  if (fallback?.blocked && !(allowProdDeploy && fallback.id === "prod_deploy_or_release" && !NON_DEPLOY_PROD_REDLINE_RE.test(s))) {
-    return fallback;
+  if (
+    fallback?.blocked
+    && !seen.has(fallback.id)
+    && !(allowProdDeploy && fallback.id === "prod_deploy_or_release" && !NON_DEPLOY_PROD_REDLINE_RE.test(s))
+  ) {
+    found.push(fallback);
   }
-  return null;
+  return found;
+}
+
+function findUnapprovedRedLine(text, { allowProdDeploy = false } = {}) {
+  return findAllUnapprovedRedLines(text, { allowProdDeploy })[0] ?? null;
 }
 
 function cleanLine(raw, max = 220) {
@@ -400,11 +425,16 @@ function computeMilestoneApprovalFlags(label, fullDetail) {
   if (PROD_DEPLOY_MILESTONE_RE.test(fullText)) flags.prodDeploy = true;
   if (DEPLOY_MILESTONE_RE.test(fullText)) flags.deploy = true;
   if (STORE_SUBMIT_MILESTONE_RE.test(fullText)) flags.storeSubmit = true;
-  const redLineAllowProd = findUnapprovedRedLine(fullText, { allowProdDeploy: true });
-  const redLineStrict = redLineAllowProd ?? findUnapprovedRedLine(fullText, { allowProdDeploy: false });
-  if (redLineAllowProd) flags.redLineStrict = { id: redLineAllowProd.id, label: redLineAllowProd.label };
-  if (redLineStrict && redLineStrict.id !== redLineAllowProd?.id) {
-    flags.redLineProd = { id: redLineStrict.id, label: redLineStrict.label };
+  const strictMatches = findAllUnapprovedRedLines(fullText, { allowProdDeploy: true });
+  const allMatches = findAllUnapprovedRedLines(fullText, { allowProdDeploy: false });
+  if (strictMatches.length > 0) {
+    flags.redLines = Object.fromEntries(strictMatches.map((r) => [r.id, r.label]));
+    flags.redLineStrict = { id: strictMatches[0].id, label: strictMatches[0].label };
+  }
+  const prodOnly = allMatches.filter((r) => !strictMatches.some((s) => s.id === r.id));
+  if (prodOnly.length > 0) {
+    flags.redLinesProd = Object.fromEntries(prodOnly.map((r) => [r.id, r.label]));
+    flags.redLineProd = { id: prodOnly[0].id, label: prodOnly[0].label };
   }
   return Object.keys(flags).length ? flags : null;
 }
@@ -423,13 +453,18 @@ const FLAG_REMOVAL_PATTERNS = {
   human_sso_or_2fa: new RegExp(`${REMOVAL_LEAD_IN}(?:sso|sign(?:ing)?\\s+in|2fa|two[- ]factor|password|login)\\b`, "i")
 };
 
+function detailRemovesRuleId(detail, ruleId) {
+  const s = String(detail ?? "");
+  if (!s || !ruleId) return false;
+  const re = FLAG_REMOVAL_PATTERNS[ruleId];
+  return Boolean(re && re.test(s));
+}
+
 function detailRemovesApprovalFlag(detail, flagKey, flagValue) {
   const s = String(detail ?? "");
   if (!s) return false;
   if (flagKey === "redLineStrict" || flagKey === "redLineProd") {
-    const ruleId = flagValue?.id;
-    const re = ruleId ? FLAG_REMOVAL_PATTERNS[ruleId] : null;
-    return Boolean(re && re.test(s));
+    return detailRemovesRuleId(s, flagValue?.id);
   }
   const re = FLAG_REMOVAL_PATTERNS[flagKey];
   return Boolean(re && re.test(s));
@@ -439,7 +474,58 @@ function mergePersistedApprovalFlags(prevFlags, nextFlags, detail, status) {
   if (status === "done") return nextFlags;
   if (!prevFlags && !nextFlags) return undefined;
   const merged = { ...(nextFlags ?? {}) };
+  // Merge rule-keyed strict and prod red-line maps individually so cancelling one
+  // restricted action in a compound milestone preserves all remaining ones.
+  const prevStrictMap = {
+    ...(prevFlags?.redLineStrict?.id ? { [prevFlags.redLineStrict.id]: prevFlags.redLineStrict.label } : {}),
+    ...(prevFlags?.redLines && typeof prevFlags.redLines === "object" ? prevFlags.redLines : {})
+  };
+  const nextStrictMap = {
+    ...(nextFlags?.redLineStrict?.id ? { [nextFlags.redLineStrict.id]: nextFlags.redLineStrict.label } : {}),
+    ...(nextFlags?.redLines && typeof nextFlags.redLines === "object" ? nextFlags.redLines : {})
+  };
+  const mergedStrictMap = { ...nextStrictMap };
+  for (const [ruleId, ruleLabel] of Object.entries(prevStrictMap)) {
+    if (mergedStrictMap[ruleId] !== undefined) continue;
+    if (!detailRemovesRuleId(detail, ruleId)) {
+      mergedStrictMap[ruleId] = ruleLabel;
+    }
+  }
+  if (Object.keys(mergedStrictMap).length > 0) {
+    merged.redLines = mergedStrictMap;
+    const [firstId, firstLabel] = Object.entries(mergedStrictMap)[0];
+    merged.redLineStrict = { id: firstId, label: firstLabel };
+  } else {
+    delete merged.redLines;
+    delete merged.redLineStrict;
+  }
+
+  const prevProdMap = {
+    ...(prevFlags?.redLineProd?.id ? { [prevFlags.redLineProd.id]: prevFlags.redLineProd.label } : {}),
+    ...(prevFlags?.redLinesProd && typeof prevFlags.redLinesProd === "object" ? prevFlags.redLinesProd : {})
+  };
+  const nextProdMap = {
+    ...(nextFlags?.redLineProd?.id ? { [nextFlags.redLineProd.id]: nextFlags.redLineProd.label } : {}),
+    ...(nextFlags?.redLinesProd && typeof nextFlags.redLinesProd === "object" ? nextFlags.redLinesProd : {})
+  };
+  const mergedProdMap = { ...nextProdMap };
+  for (const [ruleId, ruleLabel] of Object.entries(prevProdMap)) {
+    if (mergedProdMap[ruleId] !== undefined) continue;
+    if (!detailRemovesRuleId(detail, ruleId)) {
+      mergedProdMap[ruleId] = ruleLabel;
+    }
+  }
+  if (Object.keys(mergedProdMap).length > 0) {
+    merged.redLinesProd = mergedProdMap;
+    const [firstId, firstLabel] = Object.entries(mergedProdMap)[0];
+    merged.redLineProd = { id: firstId, label: firstLabel };
+  } else {
+    delete merged.redLinesProd;
+    delete merged.redLineProd;
+  }
+
   for (const [flagKey, flagValue] of Object.entries(prevFlags ?? {})) {
+    if (["redLines", "redLinesProd", "redLineStrict", "redLineProd"].includes(flagKey)) continue;
     if (merged[flagKey] !== undefined) continue;
     if (!detailRemovesApprovalFlag(detail, flagKey, flagValue)) {
       merged[flagKey] = flagValue;
@@ -887,10 +973,14 @@ export function deriveGoalContract(
     && !SUBMISSION_UNSUBMITTED_RE.test(latestReport)
     && !SUBMISSION_AWAITS_OWNER_SIGNOFF_RE.test(latestReport)
     && hasAffirmativeSentenceMatch(latestReport, TESTFLIGHT_UPLOAD_VALID_RE);
+  const prHeadChangedSinceSubmission = Boolean(
+    !goalChanged && prHead && existingContract?.storeSubmissionPrHead && prHead !== existingContract.storeSubmissionPrHead
+  );
   const prevSubmissionScope = existingContract?.storeSubmissionConfirmedScope
     ?? (existingContract?.storeSubmissionConfirmed ? (existingContract?.requiresPublicStoreReview ? "public" : "internal") : null);
   const prevConfirmedCoversScope = Boolean(
-    existingContract?.storeSubmissionConfirmed
+    !prHeadChangedSinceSubmission
+    && existingContract?.storeSubmissionConfirmed
     && (!requiresPublicStoreReview || prevSubmissionScope === "public")
   );
   const storeSubmissionCompleteNow = publicStoreSubmittedNow || (!requiresPublicStoreReview && internalUploadValidNow);
@@ -898,7 +988,10 @@ export function deriveGoalContract(
     ? false
     : Boolean(storeSubmissionCompleteNow || prevConfirmedCoversScope);
   const storeSubmissionConfirmedScope = storeSubmissionConfirmed
-    ? (publicStoreSubmittedNow || prevSubmissionScope === "public" ? "public" : "internal")
+    ? (publicStoreSubmittedNow || (prevConfirmedCoversScope && prevSubmissionScope === "public") ? "public" : "internal")
+    : null;
+  const storeSubmissionPrHead = storeSubmissionConfirmed
+    ? (storeSubmissionCompleteNow ? (prHead ?? existingContract?.storeSubmissionPrHead ?? null) : (existingContract?.storeSubmissionPrHead ?? null))
     : null;
 
   // Merge extracted milestones onto existing milestones (discarding obsolete
@@ -1033,19 +1126,39 @@ export function deriveGoalContract(
       const candKws = proseKeywords(label);
       if (!label || label.length < 2 || !candKws.length) continue;
       const k = label.toLowerCase();
-      const duplicatesBullet = existingBulletKeywordSets.some((bKws) =>
-        candKws.length > 0
-        && bKws.length > 0
-        && bKws.every((w) => candKws.includes(w))
-        && candKws.every((w) => bKws.includes(w))
-      );
-      const existingEntry = milestoneMap.get(k);
-      if ((!existingEntry || existingEntry.source === "prose") && !duplicatesBullet) {
-        const nextStatus = isOwnerBlockedProse ? "blocked_on_owner" : "open";
-        const approvalFlags = computeMilestoneApprovalFlags(label, sentence);
-        const mergedApprovalFlags = mergePersistedApprovalFlags(existingEntry?.approvalFlags, approvalFlags, sentence, nextStatus);
+      let matchedKey = milestoneMap.has(k) ? k : null;
+      if (!matchedKey) {
+        for (const [ek, ev] of milestoneMap.entries()) {
+          const eKws = proseKeywords(ev.label);
+          if (
+            candKws.length > 0
+            && eKws.length > 0
+            && eKws.every((w) => candKws.includes(w))
+            && candKws.every((w) => eKws.includes(w))
+          ) {
+            matchedKey = ek;
+            break;
+          }
+        }
+      }
+      const existingEntry = matchedKey ? milestoneMap.get(matchedKey) : null;
+      const nextStatus = isOwnerBlockedProse ? "blocked_on_owner" : "open";
+      const approvalFlags = computeMilestoneApprovalFlags(existingEntry?.label ?? label, sentence);
+      const mergedApprovalFlags = mergePersistedApprovalFlags(existingEntry?.approvalFlags, approvalFlags, sentence, nextStatus);
+      if (existingEntry) {
+        const extractedInSameReport = extractedMilestones.some((m) => m.label.toLowerCase() === matchedKey);
+        const mergedStatus = existingEntry.status === "blocked_on_owner" || nextStatus === "blocked_on_owner"
+          ? "blocked_on_owner"
+          : "open";
+        milestoneMap.set(matchedKey, {
+          ...existingEntry,
+          detail: extractedInSameReport ? existingEntry.detail : cleanLine(sentence, 160),
+          status: mergedStatus,
+          ...(mergedApprovalFlags ? { approvalFlags: mergedApprovalFlags } : {})
+        });
+      } else {
         milestoneMap.set(k, {
-          id: existingEntry?.id ?? `ms_prose_${shortHash(k)}`,
+          id: `ms_prose_${shortHash(k)}`,
           label,
           detail: cleanLine(sentence, 160),
           status: nextStatus,
@@ -1132,6 +1245,7 @@ export function deriveGoalContract(
     requiresDeploy,
     storeSubmissionConfirmed,
     storeSubmissionConfirmedScope,
+    storeSubmissionPrHead,
     localOnly,
     reportOnly,
     ownerStoppedContinuation,

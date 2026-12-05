@@ -4756,3 +4756,85 @@ test("PR #459 Round 49 regression: initial conversation stop instruction is hono
   assert.equal(cResumed.ownerStoppedContinuation, false, "explicit owner resume must lift initial stop restriction");
   assert.equal(cResumed.autoContinue, true);
 });
+
+test("PR #459 Round 50 regressions: compound milestone keeps all red lines, upload confirmation binds PR head, excluded QA target rejects default, prose merges into bullet milestone, and object-qualified deploy receipt recognized", () => {
+  // 1. Compound milestone keeps ALL restricted actions so cancelling email retains destructive_delete!
+  const comp1 = {
+    key: "paseo:srv_local.r50_compound_redline",
+    title: "Cleanup",
+    agentStatus: "idle",
+    lastUserText: "Run verification and cleanup.",
+    lastAgentFull: "- **Cleanup:** pending. Send email to customer and delete database volumes."
+  };
+  const cComp1 = deriveGoalContract(comp1);
+  assert.equal(evaluateGoalCompletion(cComp1, comp1).verdict, "blocked_on_owner");
+  const comp2 = { ...comp1, lastAgentFull: "- **Cleanup:** pending, without sending email." };
+  const cComp2 = deriveGoalContract(comp2, { existingContract: cComp1 });
+  assert.equal(cComp2.milestones.find((m) => m.label === "Cleanup")?.approvalFlags?.redLines?.destructive_delete !== undefined, true, "cancelling email must retain destructive_delete red line");
+  assert.equal(evaluateGoalCompletion(cComp2, comp2).verdict, "blocked_on_owner");
+
+  // 2. Persisted TestFlight upload confirmation invalidates when PR head changes from A to B!
+  const tfPrA = { ref: "acme/app#510", state: "OPEN", headOid: "aaaa1111" };
+  const tfPrB = { ref: "acme/app#510", state: "OPEN", headOid: "bbbb2222" };
+  const tf1 = {
+    key: "paseo:srv_local.r50_tf_head_bind",
+    title: "TestFlight and docs",
+    prRefs: ["acme/app#510"],
+    agentStatus: "idle",
+    lastUserText: "Upload build to TestFlight only and finish documentation.",
+    lastAgentAt: "2026-12-05T10:00:00.000Z",
+    lastAgentFull: "Uploaded to TestFlight, valid and ready for internal testing. Documentation in progress."
+  };
+  const cTf1 = deriveGoalContract(tf1, { pr: tfPrA });
+  assert.equal(cTf1.storeSubmissionConfirmed, true);
+  assert.equal(cTf1.storeSubmissionPrHead, "aaaa1111");
+  const tf2 = {
+    ...tf1,
+    lastAgentAt: "2026-12-05T10:20:00.000Z",
+    lastAgentFull: "Fixed startup crash in the code. Documentation completed."
+  };
+  const cTf2 = deriveGoalContract(tf2, { existingContract: cTf1, pr: tfPrB });
+  assert.equal(cTf2.storeSubmissionConfirmed, false, "changing PR head must invalidate prior TestFlight upload confirmation");
+  assert.notEqual(evaluateGoalCompletion(cTf2, tf2, { pr: tfPrB }).verdict, "verified_done");
+
+  // 3. "QA passed cleanly; not on production." (no staging qualifier) MUST reject prod QA instead of falling back to default!
+  const exclProd = {
+    key: "paseo:srv_local.r50_excluded_prod_qa",
+    title: "QA existing production build",
+    agentStatus: "idle",
+    lastUserText: "Run QA on the existing production build.",
+    lastAgentFull: "QA passed cleanly; not on production."
+  };
+  const cExcl = deriveGoalContract(exclProd);
+  assert.equal(cExcl.qaConfirmed, false, "explicitly excluded 'not on production' must not default to prod QA");
+  assert.equal(cExcl.qaVerifiedEnv, null);
+  assert.notEqual(evaluateGoalCompletion(cExcl, exclProd).verdict, "verified_done");
+
+  // 4. Prose update ("Cleanup in progress; delete database volumes.") merges approvalFlags into persisted bullet ("- **Cleanup:** pending.")!
+  const bp1 = {
+    key: "paseo:srv_local.r50_bullet_prose_merge",
+    title: "Cleanup",
+    agentStatus: "idle",
+    lastUserText: "Run verification and cleanup.",
+    lastAgentFull: "- **Cleanup:** pending."
+  };
+  const cBp1 = deriveGoalContract(bp1);
+  assert.equal(evaluateGoalCompletion(cBp1, bp1).verdict, "continue_goal");
+  const bp2 = { ...bp1, lastAgentFull: "Cleanup in progress; delete database volumes." };
+  const cBp2 = deriveGoalContract(bp2, { existingContract: cBp1 });
+  assert.equal(evaluateGoalCompletion(cBp2, bp2).verdict, "blocked_on_owner", "prose update introducing destructive action must merge into persisted bullet milestone");
+
+  // 5. Object-qualified deployment receipt ("Deployed the backend to staging. QA passed cleanly on staging.") confirms deploy!
+  const prMerged = { ref: "acme/app#511", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const objDep = {
+    key: "paseo:srv_local.r50_obj_deploy_receipt",
+    title: "Deploy backend to staging",
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to staging and QA.",
+    lastAgentFull: "Deployed the backend to staging. QA passed cleanly on staging."
+  };
+  const cObjDep = deriveGoalContract(objDep, { pr: prMerged });
+  assert.equal(cObjDep.deployedConfirmed, true, "object-qualified deployment receipt must confirm deployment");
+  assert.equal(cObjDep.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(cObjDep, objDep, { pr: prMerged }).verdict, "verified_done");
+});
