@@ -5979,7 +5979,7 @@ export class FleetSupervisor {
       // mined owner workflow habits (e.g. after-fix verify/PR, QA bugfix loop)
       // while honoring ActiveWork permissions, cooldowns, and Hard Red Lines.
       if (verdict.verdict === "waiting" && contract.autoContinue && !contract.ownerStoppedContinuation && !verdict.scopeRestricted && !verdict.staleReport && activeGoalAllowsAutoContinue && this.mode === "auto" && allowsAutonomousPaseoAction(thread, config)) {
-        if (decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action))) continue;
+        if (decisions.some((d) => d.threadKey === thread.key && (SENDING.has(d.action) || (d.action === "wait" && /^judge:\s/i.test(String(d.reason ?? "")))))) continue;
         const ledger = store.ledgerFor(thread.key);
         if (isOwnerHoldActive(ledger)) {
           removeGenericGoalContinuation(thread.key);

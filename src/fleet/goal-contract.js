@@ -338,6 +338,21 @@ function isTrivialFollowup(text) {
   return false;
 }
 
+function computeMilestoneApprovalFlags(label, fullDetail) {
+  const fullText = `${label ?? ""}\n${fullDetail ?? ""}`;
+  const flags = {};
+  if (GLOBAL_ROLLOUT_MILESTONE_RE.test(fullText)) flags.globalRollout = true;
+  if (PROD_DEPLOY_MILESTONE_RE.test(fullText)) flags.prodDeploy = true;
+  if (DEPLOY_MILESTONE_RE.test(fullText)) flags.deploy = true;
+  const redLineAllowProd = findUnapprovedRedLine(fullText, { allowProdDeploy: true });
+  const redLineStrict = redLineAllowProd ?? findUnapprovedRedLine(fullText, { allowProdDeploy: false });
+  if (redLineAllowProd) flags.redLineStrict = { id: redLineAllowProd.id, label: redLineAllowProd.label };
+  if (redLineStrict && redLineStrict.id !== redLineAllowProd?.id) {
+    flags.redLineProd = { id: redLineStrict.id, label: redLineStrict.label };
+  }
+  return Object.keys(flags).length ? flags : null;
+}
+
 /**
  * Extracts concrete milestone bullets from structured status reports such as:
  *   - **Reflex:** loaded and serving...
@@ -372,11 +387,13 @@ export function extractMilestonesFromText(text) {
     else if (frac.hasPartial || doneNegated || OPEN_MILESTONE_SIGNAL_RE.test(rawDetail) || hasOpenStatus) status = "open";
     else if (frac.hasFull || doneAffirmative) status = "done";
 
+    const approvalFlags = computeMilestoneApprovalFlags(label, rawDetail);
     out.push({
       id: `ms_${shortHash(key)}`,
       label,
       detail,
-      status
+      status,
+      ...(approvalFlags ? { approvalFlags } : {})
     });
   }
   return prioritizeAndCapMilestones(out, 12);
@@ -760,25 +777,56 @@ export function deriveGoalContract(
     milestoneMap.set(k, { ...ms, status });
   }
   // Persist unbulleted unfinished prose work (e.g. "Documentation in progress.")
-  // as synthetic milestones so a subsequent unrelated report (e.g. "QA passed cleanly on staging.")
-  // never loses track of outstanding work, and reconcile them when completion evidence arrives.
+  // as synthetic milestones (even when bullet milestones are also present in the same
+  // report) so a subsequent unrelated report (e.g. "QA passed cleanly on staging.")
+  // never loses track of outstanding work, and reconcile each synthetic milestone only
+  // when completion evidence specifically identifies that milestone.
   if (!reportStaleForCurrentContext && latestReport) {
-    const reportSentences = String(latestReport)
+    const nonBulletLines = String(latestReport)
+      .split(/\r?\n/)
+      .filter((line) => !/^\s*[-*•]\s+/.test(line));
+    const reportSentences = nonBulletLines
+      .join("\n")
       .split(/\r?\n|(?<=[.!?])\s+/)
       .map((s) => s.replace(/^[-*•\d.)\s]+|\*\*|__|`/g, "").trim())
       .filter((s) => s.length >= 6);
-    const proseStop = new Set(["this", "that", "with", "from", "have", "been", "still", "work", "progress", "pending", "open", "complete", "completed", "done", "finished", "cleanly", "passed", "staging", "production", "checks", "started", "remaining"]);
-    const proseKeywords = (str) => [...new Set(String(str ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").split(/\s+/).filter((w) => w.length >= 4 && !proseStop.has(w)))];
+    const allReportSentences = String(latestReport)
+      .split(/\r?\n|(?<=[.!?])\s+/)
+      .map((s) => s.replace(/^[-*•\d.)\s]+|\*\*|__|`/g, "").trim())
+      .filter((s) => s.length >= 6);
+    const proseStop = new Set([
+      "a", "an", "the", "to", "of", "in", "on", "at", "by", "for", "is", "are", "was", "were", "be",
+      "as", "it", "its", "or", "and", "not", "no", "yet", "this", "that", "with", "from", "have",
+      "has", "had", "been", "still", "work", "progress", "pending", "open", "complete", "completed",
+      "done", "finished", "cleanly", "passed", "staging", "production", "checks", "started",
+      "remaining", "currently", "remains", "task", "step", "item"
+    ]);
+    const proseKeywords = (str) => [
+      ...new Set(
+        String(str ?? "")
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, " ")
+          .split(/\s+/)
+          .filter((w) => w.length >= 2 && !proseStop.has(w))
+      )
+    ];
+    const hasWord = (text, word) => new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text);
+    const matchesSpecificMilestone = (sentence, msKws) => {
+      if (!msKws.length) return false;
+      const hits = msKws.filter((w) => hasWord(sentence, w));
+      if (msKws.length <= 3) return hits.length === msKws.length;
+      const shortQualifiers = msKws.filter((w) => w.length <= 4);
+      if (shortQualifiers.some((q) => !hasWord(sentence, q))) return false;
+      return hits.length >= Math.ceil(msKws.length * 0.75);
+    };
     for (const [k, ms] of milestoneMap.entries()) {
       if (ms.source !== "prose" || ms.status !== "open") continue;
       const msKws = proseKeywords(ms.label);
       if (!msKws.length) continue;
-      const resolvedBySentence = reportSentences.some((s) => {
+      const resolvedBySentence = allReportSentences.some((s) => {
         const cleanedForFailCheck = s.replace(/\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,3}(?:fail(?:ed|ing|ures?|s)?|errors?|bugs?|issues?|regressions?)\b/gi, "");
         if (OPEN_MILESTONE_SIGNAL_RE.test(cleanedForFailCheck) || hasUnfinishedProseStatus(cleanedForFailCheck) || analyzePassFractions(s).hasPartial || GENERIC_BLOCKED_RE.test(cleanedForFailCheck)) return false;
-        const low = s.toLowerCase();
-        const overlap = msKws.some((w) => low.includes(w));
-        if (!overlap) return false;
+        if (!matchesSpecificMilestone(s, msKws)) return false;
         const fracs = analyzePassFractions(s);
         return hasAffirmativeSentenceMatch(s, DONE_MILESTONE_SIGNAL_RE)
           || (fracs.hasFull && !fracs.hasPartial)
@@ -788,42 +836,53 @@ export function deriveGoalContract(
         milestoneMap.set(k, { ...ms, status: "done", detail: "Completed per subsequent report." });
       }
     }
-    if (extractedMilestones.length === 0) {
-      for (const sentence of reportSentences) {
-        const isUnfinishedProse = analyzePassFractions(sentence).hasPartial
-          || OPEN_MILESTONE_SIGNAL_RE.test(sentence)
-          || hasUnfinishedProseStatus(sentence)
-          || GENERIC_BLOCKED_RE.test(sentence);
-        if (!isUnfinishedProse) continue;
-        if (DEPLOY_NOT_STARTED_RE.test(sentence) || QA_NOT_STARTED_RE.test(sentence) || QA_BUGS_FOUND_RE.test(sentence)) continue;
-        if (/\bqa\b/i.test(sentence) && (analyzePassFractions(sentence).hasPartial || /\bfail(?:ed|ing|ures?|s)?\b/i.test(sentence))) continue;
-        if (SUBMISSION_PREP_INCOMPLETE_RE.test(sentence) || SUBMISSION_UNSUBMITTED_RE.test(sentence)) continue;
-        if (GLOBAL_ROLLOUT_MILESTONE_RE.test(sentence) && globalRolloutConfirmed) continue;
-        if (/^all\s+checks\s+are\s+complete/i.test(sentence)) continue;
-        const label = cleanLine(
-          sentence
-            .replace(/\b(?:is|are|remains?|still|currently)\s+(?:in\s+progress|pending|open|not\s+yet\s+started|unfinished|incomplete|wip|todo|blocked)\b.*$/i, "")
-            .replace(/\b(?:in\s+progress|pending|not\s+yet\s+started|wip|todo)\b.*$/i, "")
-            .replace(/[:;,.\-–—\s]+$/, "") || sentence,
-          72
-        );
-        if (!label || label.length < 4) continue;
-        const k = label.toLowerCase();
-        if (!milestoneMap.has(k)) {
-          milestoneMap.set(k, {
-            id: `ms_prose_${shortHash(k)}`,
-            label,
-            detail: cleanLine(sentence, 160),
-            status: "open",
-            source: "prose"
-          });
-        }
+    const existingBulletKeywordSets = [...milestoneMap.values()]
+      .filter((m) => m.source !== "prose")
+      .map((m) => proseKeywords(m.label))
+      .filter((kws) => kws.length > 0);
+    for (const sentence of reportSentences) {
+      const isUnfinishedProse = analyzePassFractions(sentence).hasPartial
+        || OPEN_MILESTONE_SIGNAL_RE.test(sentence)
+        || hasUnfinishedProseStatus(sentence)
+        || GENERIC_BLOCKED_RE.test(sentence);
+      if (!isUnfinishedProse) continue;
+      if (DEPLOY_NOT_STARTED_RE.test(sentence) || QA_NOT_STARTED_RE.test(sentence) || QA_BUGS_FOUND_RE.test(sentence)) continue;
+      if (/\bqa\b/i.test(sentence) && (analyzePassFractions(sentence).hasPartial || /\bfail(?:ed|ing|ures?|s)?\b/i.test(sentence))) continue;
+      if (SUBMISSION_PREP_INCOMPLETE_RE.test(sentence) || SUBMISSION_UNSUBMITTED_RE.test(sentence)) continue;
+      if (GLOBAL_ROLLOUT_MILESTONE_RE.test(sentence) && globalRolloutConfirmed) continue;
+      if (/^all\s+checks\s+are\s+complete/i.test(sentence)) continue;
+      const label = cleanLine(
+        sentence
+          .replace(/\b(?:is|are|remains?|still|currently)\s+(?:in\s+progress|pending|open|not\s+yet\s+started|unfinished|incomplete|wip|todo|blocked)\b.*$/i, "")
+          .replace(/\b(?:in\s+progress|pending|not\s+yet\s+started|wip|todo)\b.*$/i, "")
+          .replace(/[:;,.\-–—\s]+$/, "") || sentence,
+        72
+      );
+      if (!label || label.length < 4) continue;
+      const k = label.toLowerCase();
+      const candKws = proseKeywords(label);
+      const duplicatesBullet = existingBulletKeywordSets.some((bKws) =>
+        candKws.length > 0
+        && bKws.length > 0
+        && bKws.every((w) => candKws.includes(w))
+        && candKws.every((w) => bKws.includes(w))
+      );
+      if (!milestoneMap.has(k) && !duplicatesBullet) {
+        const approvalFlags = computeMilestoneApprovalFlags(label, sentence);
+        milestoneMap.set(k, {
+          id: `ms_prose_${shortHash(k)}`,
+          label,
+          detail: cleanLine(sentence, 160),
+          status: "open",
+          source: "prose",
+          ...(approvalFlags ? { approvalFlags } : {})
+        });
       }
     }
   }
   if (globalRolloutConfirmed) {
     for (const [k, ms] of milestoneMap.entries()) {
-      if (ms.status === "open" && GLOBAL_ROLLOUT_MILESTONE_RE.test(`${ms.label} ${ms.detail ?? ""}`)) {
+      if (ms.status === "open" && (ms.approvalFlags?.globalRollout || GLOBAL_ROLLOUT_MILESTONE_RE.test(`${ms.label} ${ms.detail ?? ""}`))) {
         milestoneMap.set(k, { ...ms, status: "done", detail: "Global feature flag rollout confirmed complete." });
       }
     }
@@ -1052,8 +1111,8 @@ export function evaluateGoalCompletion(
       || REPORT_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg)
       || (contract.reportOnly === undefined && REPORT_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}`))
     );
-  const globalRolloutMilestones = openMilestones.filter((m) => GLOBAL_ROLLOUT_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`));
-  const nonGlobalOpenMilestones = openMilestones.filter((m) => !GLOBAL_ROLLOUT_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`));
+  const globalRolloutMilestones = openMilestones.filter((m) => m.approvalFlags?.globalRollout || GLOBAL_ROLLOUT_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`));
+  const nonGlobalOpenMilestones = openMilestones.filter((m) => !(m.approvalFlags?.globalRollout || GLOBAL_ROLLOUT_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`)));
   const permittedOpenMilestones = localOnlyScope
     ? nonGlobalOpenMilestones.filter((m) => !LOCAL_ONLY_DISALLOWED_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`))
     : nonGlobalOpenMilestones;
@@ -1342,7 +1401,7 @@ export function evaluateGoalCompletion(
       && openMilestones.length === 0
       && (
         deployPermittedForTarget
-        || (/\b(?:deploy|redeploy|roll\s*out|release|ship)\b/i.test(contract.goal ?? "") && !/\bpost[- ]?deploy\b/i.test(contract.goal ?? ""))
+        || (/\b(?:deploy|redeploy|roll\s*out)\b/i.test(contract.goal ?? "") && !/\bpost[- ]?deploy\b/i.test(contract.goal ?? ""))
       );
     const readyForDeployStage = prMerged
       || isExplicitNoPrDeployGoal
@@ -1650,22 +1709,30 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
   const allowProdDeploy = Boolean(nextStage === "deploy" && contract.prodDeployAuthorized);
   let blockingRedLine = findUnapprovedRedLine(`${nextStage.replace(/_/g, " ")}\n${reason ?? ""}`, { allowProdDeploy });
   if (!blockingRedLine) {
-    const checkTargets = [
-      ...(Array.isArray(openMilestones) ? openMilestones.map((ms) => `${ms.label ?? ""}\n${ms.detail ?? ""}`) : []),
-      ...(Array.isArray(extraCheckTexts) ? extraCheckTexts.map((t) => String(t ?? "")) : [])
+    const checkEntries = [
+      ...(Array.isArray(openMilestones) ? openMilestones.map((ms) => ({ text: `${ms.label ?? ""}\n${ms.detail ?? ""}`, flags: ms.approvalFlags ?? null })) : []),
+      ...(Array.isArray(extraCheckTexts) ? extraCheckTexts.map((t) => ({ text: String(t ?? ""), flags: null })) : [])
     ];
-    for (const msText of checkTargets) {
-      if (!msText.trim()) continue;
-      if (GLOBAL_ROLLOUT_MILESTONE_RE.test(msText)) {
+    for (const { text: msText, flags } of checkEntries) {
+      if (!msText.trim() && !flags) continue;
+      if (flags?.globalRollout || GLOBAL_ROLLOUT_MILESTONE_RE.test(msText)) {
         blockingRedLine = { blocked: true, id: "global_flag_rollout", label: "Global feature-flag rollout requires owner approval" };
         break;
       }
-      if (PROD_DEPLOY_MILESTONE_RE.test(msText) && !contract.prodDeployAuthorized) {
+      if ((flags?.prodDeploy || PROD_DEPLOY_MILESTONE_RE.test(msText)) && !contract.prodDeployAuthorized) {
         blockingRedLine = { blocked: true, id: "prod_deploy_or_release", label: "Production deployment requires explicit production approval" };
         break;
       }
-      if (DEPLOY_MILESTONE_RE.test(msText) && !contract.deployAuthorized) {
+      if ((flags?.deploy || DEPLOY_MILESTONE_RE.test(msText)) && !contract.deployAuthorized) {
         blockingRedLine = { blocked: true, id: "deploy_approval", label: "Deployment requires owner approval" };
+        break;
+      }
+      if (flags?.redLineStrict) {
+        blockingRedLine = { blocked: true, ...flags.redLineStrict };
+        break;
+      }
+      if (!allowProdDeploy && flags?.redLineProd) {
+        blockingRedLine = { blocked: true, ...flags.redLineProd };
         break;
       }
       const msCheck = findUnapprovedRedLine(msText, { allowProdDeploy });

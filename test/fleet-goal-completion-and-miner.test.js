@@ -3786,3 +3786,174 @@ test("PR #459 Round 37 regressions: persist unfinished prose work across reports
   assert.equal(vCond.verdict, "awaiting_owner_gate", "conditional no-PR deployment goal must reach deploy_approval gate");
   assert.equal(vCond.ownerGate, "deploy_approval");
 });
+
+test("PR #459 Round 38 regressions: untruncated milestone red-line flags, specific prose milestone matching, mixed prose+bullet persistence, judge wait in mined-habit fallback, and no-PR 'ship up to review' non-deploy", async (t) => {
+  const prMerged = { ref: "acme/app#481", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+
+  // 1. Restricted action beyond 180 characters in milestone detail still triggers Hard Red Line (blocked_on_owner)!
+  const padding = "This explanatory operational context describes the staging verification steps and legacy artifacts checked before the final cleanup step in sufficient detail to exceed one hundred and eighty characters easily.";
+  assert.ok(padding.length > 180);
+  const longDetailThread = {
+    key: "paseo:srv_local.r38_long_detail_redline",
+    title: "Cleanup database artifacts",
+    agentStatus: "idle",
+    lastUserText: "Run verification and cleanup.",
+    lastAgentFull: `- **Cleanup:** pending. ${padding} Delete database volumes.`
+  };
+  const cLong = deriveGoalContract(longDetailThread);
+  const vLong = evaluateGoalCompletion(cLong, longDetailThread);
+  assert.equal(vLong.verdict, "blocked_on_owner", "restricted action past 180-char display clamp must still block on Hard Red Line");
+
+  // 2. Two prose milestones sharing a keyword ("API documentation" & "CLI documentation"):
+  //    completing "API documentation" must NOT complete "CLI documentation"!
+  const sharedKw1 = {
+    key: "paseo:srv_local.r38_shared_prose_kw",
+    title: "Ship docs",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and QA, plus finish docs.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging. API documentation in progress. CLI documentation in progress."
+  };
+  const cs1 = deriveGoalContract(sharedKw1, { pr: prMerged });
+  assert.equal(evaluateGoalCompletion(cs1, sharedKw1, { pr: prMerged }).verdict, "continue_goal");
+  const sharedKw2 = {
+    ...sharedKw1,
+    lastAgentFull: "API documentation completed."
+  };
+  const cs2 = deriveGoalContract(sharedKw2, { existingContract: cs1, pr: prMerged });
+  const vs2 = evaluateGoalCompletion(cs2, sharedKw2, { pr: prMerged });
+  assert.equal(vs2.verdict, "continue_goal", "completing API documentation must leave CLI documentation open");
+  assert.ok(vs2.openMilestones.some((m) => /CLI documentation/i.test(m.label)), "CLI documentation must remain in openMilestones");
+  const sharedKw3 = {
+    ...sharedKw1,
+    lastAgentFull: "CLI documentation completed."
+  };
+  const cs3 = deriveGoalContract(sharedKw3, { existingContract: cs2, pr: prMerged });
+  assert.equal(evaluateGoalCompletion(cs3, sharedKw3, { pr: prMerged }).verdict, "verified_done");
+
+  // 3. Mixed prose + bullets ("Documentation in progress.\n- **Tests:** complete.") persists prose milestone!
+  const mixed1 = {
+    key: "paseo:srv_local.r38_mixed_prose_bullet",
+    title: "Ship mixed report",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and QA.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging. Documentation in progress.\n- **Tests:** complete."
+  };
+  const cm1 = deriveGoalContract(mixed1, { pr: prMerged });
+  assert.equal(evaluateGoalCompletion(cm1, mixed1, { pr: prMerged }).verdict, "continue_goal");
+  const mixed2 = {
+    ...mixed1,
+    lastAgentFull: "QA passed cleanly on staging."
+  };
+  const cm2 = deriveGoalContract(mixed2, { existingContract: cm1, pr: prMerged });
+  assert.equal(evaluateGoalCompletion(cm2, mixed2, { pr: prMerged }).verdict, "continue_goal", "mixed prose milestone must survive bullet extraction");
+
+  // 4. "Ship it up to review" with no PR must NOT spuriously open deploy_approval gate.
+  const reviewShip = {
+    key: "paseo:srv_local.r38_ship_to_review",
+    title: "Completed background check",
+    agentStatus: "idle",
+    lastUserText: "Ship it up to review",
+    lastAgentFull: "Finished routine verification cleanly."
+  };
+  const cRev = deriveGoalContract(reviewShip);
+  const vRev = evaluateGoalCompletion(cRev, reviewShip);
+  assert.notEqual(vRev.ownerGate, "deploy_approval", "'Ship it up to review' without PR must not ask for deploy_approval");
+
+  // 5. Mined-habit fallback in Auto mode honors an existing `judge:` wait decision!
+  const dir = tmpDir("openagi-r38-judge-habit-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const clock = Date.parse("2026-12-05T05:00:00.000Z");
+  const parserThread = {
+    key: "paseo:srv_local.r38_parser_judge_wait",
+    kind: "paseo",
+    id: "r38_parser_judge_wait",
+    title: "Fix parser edge case",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 40 * 60_000).toISOString(),
+    lastUserText: "Fix the parser edge case.",
+    lastAgentAt: new Date(clock - 20 * 60_000).toISOString(),
+    lastActivityAt: new Date(clock - 20 * 60_000).toISOString(),
+    lastAgentText: "Updated the code in parser.js.",
+    lastAgentFull: "Updated the code in parser.js.",
+    meta: { serverId: "srv_local", isLocalHost: true }
+  };
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [parserThread],
+      executor: { async deliver() { return { status: "sent", route: "paseo-send" }; }, inFlight: () => [], whenIdle: async () => {} },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => sup.stop());
+  sup.historyMiner.matchHabitForThread = () => ({
+    matched: true,
+    precedentId: "mined_after_fix_verify_and_pr",
+    summary: "After local code fix, run tests, push, and open PR",
+    directive: "[OpenAGI supervisor] Run tests, push, and open a PR.",
+    confidence: 0.95,
+    source: "mined_history"
+  });
+  const items = [{
+    thread: parserThread,
+    pr: null,
+    classified: { state: "idle", reason: "idle", readiness: null, snag: null },
+    activeGoal: null
+  }];
+  // With an explicit `judge:` wait decision -> mined-habit fallback MUST NOT schedule a nudge!
+  const judgedDecisions = [{
+    threadKey: parserThread.key,
+    state: "idle",
+    action: "wait",
+    playbook: null,
+    reason: "judge: owner is inspecting local parser change before running tests"
+  }];
+  await sup.processGoalCompletionContracts({
+    items,
+    decisions: judgedDecisions,
+    asks: [],
+    askedThreadKeys: new Set(),
+    prs: new Map(),
+    started: clock,
+    config: sup.config
+  });
+  assert.equal(
+    judgedDecisions.filter((d) => d.threadKey === parserThread.key && d.action === "nudge").length,
+    0,
+    "mined-habit fallback must honor existing judge wait decision"
+  );
+  // Sanity check: without a judge wait decision, the mined habit DOES fire!
+  const unjudgedDecisions = [];
+  await sup.processGoalCompletionContracts({
+    items,
+    decisions: unjudgedDecisions,
+    asks: [],
+    askedThreadKeys: new Set(),
+    prs: new Map(),
+    started: clock,
+    config: sup.config
+  });
+  assert.equal(
+    unjudgedDecisions.filter((d) => d.threadKey === parserThread.key && d.playbook === "precedent:mined_after_fix_verify_and_pr").length,
+    1,
+    "without judge wait decision, mined-habit fallback fires cleanly"
+  );
+});
