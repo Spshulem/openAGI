@@ -7,7 +7,8 @@ import {
   GoalContractStore,
   deriveGoalContract,
   evaluateGoalCompletion,
-  extractMilestonesFromText
+  extractMilestonesFromText,
+  hasOutstandingGoalScope
 } from "../src/fleet/goal-contract.js";
 import {
   HistoryPrecedentMiner,
@@ -7874,4 +7875,152 @@ test("PR #459 Round 87 regressions: existing-build QA ignores contextual PR head
   const miner = new HistoryPrecedentMiner({ dir: mDir });
   miner.mine({ homeDir: mHome, minSessions: 2 });
   assert.equal(miner.matchHabitForThread(acThread, { activeGoal }), null, "miner must honor report-only restriction in ActiveWork acceptanceCriteria");
+});
+
+test("Round 88: store_submission PR merge gates, env-scoped rollback invalidation, chronological failure recovery, and peer-agent wait guard", (t) => {
+  const dir = tmpDir("openagi-r88-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new GoalContractStore({ dir });
+
+  // 1. P2 (PRRT_kwDOSXXJAc7AGuaA): store_submission requesting PR open+merge must NOT mark verified_done while PR is OPEN or CLOSED unmerged!
+  const storeThread = {
+    key: "paseo:srv_local.r88_store_pr_merge",
+    title: "iOS release",
+    agentStatus: "idle",
+    prRefs: ["org/ios#101"],
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastUserText: "Fix the iOS app, open a PR and get it merged, then submit to App Store review.",
+    lastAgentAt: "2026-12-05T11:10:00.000Z",
+    lastAgentFull: "Submitted to App Store review."
+  };
+  const openGreenPr = {
+    ref: "org/ios#101",
+    state: "OPEN",
+    headOid: "abc111",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    mergeState: "CLEAN",
+    unresolvedThreads: 0,
+    ci: { state: "SUCCESS", failing: [], pending: [] }
+  };
+  const cStoreOpen = deriveGoalContract(storeThread, { pr: openGreenPr });
+  assert.equal(cStoreOpen.workflowKind, "store_submission");
+  assert.equal(cStoreOpen.requiresPrOpen, true);
+  assert.equal(cStoreOpen.requiresPrMerge, true);
+  const vStoreOpen = evaluateGoalCompletion(cStoreOpen, storeThread, { pr: openGreenPr });
+  assert.equal(vStoreOpen.verdict, "awaiting_owner_gate", "OPEN green PR on merge-requested store goal must hit owner_merge gate");
+  assert.equal(vStoreOpen.ownerGate, "pr_merge");
+  assert.equal(hasOutstandingGoalScope(cStoreOpen, storeThread, { pr: openGreenPr }), true);
+
+  const closedPr = { ...openGreenPr, state: "CLOSED" };
+  const cStoreClosed = deriveGoalContract(storeThread, { pr: closedPr });
+  const vStoreClosed = evaluateGoalCompletion(cStoreClosed, storeThread, { pr: closedPr });
+  assert.equal(vStoreClosed.verdict, "continue_goal", "CLOSED unmerged PR on merge-requested store goal must continue to reopen/replace PR");
+  assert.equal(vStoreClosed.nextStage, "implement_and_verify");
+  assert.doesNotMatch(vStoreClosed.reason, /\bmerge\b/i, "continuation reason must avoid hard-red-line merge phrasing");
+  assert.equal(hasOutstandingGoalScope(cStoreClosed, storeThread, { pr: closedPr }), true);
+
+  const mergedPr = { ...openGreenPr, state: "MERGED" };
+  const cStoreMerged = deriveGoalContract(storeThread, { pr: mergedPr });
+  const vStoreMerged = evaluateGoalCompletion(cStoreMerged, storeThread, { pr: mergedPr });
+  assert.equal(vStoreMerged.verdict, "verified_done", "MERGED PR + App Store submission completes store goal");
+
+  // 2. P2 (PRRT_kwDOSXXJAc7AGuaD): rollback of an unrelated env (staging) must NOT invalidate production deploy/QA evidence!
+  const prodThread1 = {
+    key: "paseo:srv_local.r88_prod_rollback_scope",
+    title: "Prod deploy",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastUserText: "Deploy the backend to production and QA.",
+    lastAgentAt: "2026-12-05T11:05:00.000Z",
+    lastAgentFull: "Deployed to production and ran QA on production with 0 bugs found."
+  };
+  const cProd1 = store.syncThread(prodThread1);
+  assert.equal(cProd1.deployedConfirmed, true);
+  assert.deepEqual(cProd1.deployedEnvs, ["prod"]);
+  assert.equal(cProd1.qaConfirmed, true);
+  assert.deepEqual(cProd1.qaVerifiedEnvs, ["prod"]);
+  assert.equal(evaluateGoalCompletion(cProd1, prodThread1).verdict, "verified_done");
+  store.markStatus(prodThread1.key, "verified_done", { currentStage: "verified_done" });
+
+  const prodThread2 = {
+    ...prodThread1,
+    lastAgentAt: "2026-12-05T11:15:00.000Z",
+    lastAgentFull: "Rolled back staging to the previous build."
+  };
+  const cProd2 = store.syncThread(prodThread2);
+  assert.equal(cProd2.deployedConfirmed, true, "staging rollback must not clear prod deployedConfirmed");
+  assert.deepEqual(cProd2.deployedEnvs, ["prod"]);
+  assert.equal(cProd2.qaConfirmed, true, "staging rollback must not clear prod qaConfirmed");
+  assert.deepEqual(cProd2.qaVerifiedEnvs, ["prod"]);
+  assert.equal(cProd2.status, "verified_done");
+  assert.equal(evaluateGoalCompletion(cProd2, prodThread2).verdict, "verified_done");
+
+  // Rolling back production itself MUST still invalidate prod deploy & QA!
+  const prodThread3 = {
+    ...prodThread1,
+    lastAgentAt: "2026-12-05T11:20:00.000Z",
+    lastAgentFull: "Rolled back production to the previous build."
+  };
+  const cProd3 = store.syncThread(prodThread3);
+  assert.equal(cProd3.deployedConfirmed, false, "production rollback must invalidate prod deploy");
+  assert.equal(cProd3.qaConfirmed, false, "production rollback must invalidate prod QA");
+  const vProd3 = evaluateGoalCompletion(cProd3, prodThread3);
+  assert.equal(vProd3.verdict, "continue_goal");
+  assert.equal(vProd3.nextStage, "deploy");
+
+  // 3. P2 (PRRT_kwDOSXXJAc7AGuaF): later suite recovery in the same report clears cached verification failure!
+  const apiThread1 = {
+    key: "paseo:srv_local.r88_api_rerun_recovery",
+    title: "API fix",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastUserText: "Fix the API bug and make sure all API tests pass.",
+    lastAgentAt: "2026-12-05T11:05:00.000Z",
+    lastAgentFull: "API tests failed."
+  };
+  const cApi1 = store.syncThread(apiThread1);
+  assert.ok(cApi1.milestones.some((m) => m.status === "open" && m.verificationFailure));
+  const apiThread2 = {
+    ...apiThread1,
+    lastAgentAt: "2026-12-05T11:10:00.000Z",
+    lastAgentFull: "API tests failed earlier. All API tests passed on rerun. All requirements are complete."
+  };
+  const cApi2 = store.syncThread(apiThread2);
+  assert.equal(cApi2.milestones.filter((m) => m.status === "open").length, 0, "later API pass must clear cached tests:api failure");
+  assert.equal(evaluateGoalCompletion(cApi2, apiThread2).verdict, "verified_done");
+
+  // Later not-rerun clause must still keep the suite open!
+  const intThread1 = {
+    key: "paseo:srv_local.r88_int_not_rerun",
+    title: "Integration fix",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastUserText: "Fix the integration suite.",
+    lastAgentAt: "2026-12-05T11:05:00.000Z",
+    lastAgentFull: "Integration tests failed."
+  };
+  store.syncThread(intThread1);
+  const intThread2 = {
+    ...intThread1,
+    lastAgentAt: "2026-12-05T11:10:00.000Z",
+    lastAgentFull: "All tests passed, but integration tests were not rerun."
+  };
+  const cInt2 = store.syncThread(intThread2);
+  assert.ok(cInt2.milestones.some((m) => m.status === "open"), "later not-rerun clause must keep tests:integration open");
+
+  // 4. Peer-agent wait guard: do NOT fire goal continuation while waiting on another agent to report back!
+  const peerThread = {
+    key: "paseo:srv_local.r88_peer_wait",
+    title: "PR #11155",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastUserText: "Run the check on #11155 once BuildBot3 cleanup finishes.",
+    lastAgentAt: "2026-12-05T11:05:00.000Z",
+    lastAgentFull: "The BuildBot3 cleanup is running, with the paseo-attachments-* folders kept. The remote-dev agent will tell me when the disk is freed and the queue is moving again. I'll start the check on #11155 then."
+  };
+  const cPeer = deriveGoalContract(peerThread);
+  const vPeer = evaluateGoalCompletion(cPeer, peerThread);
+  assert.equal(vPeer.verdict, "waiting", "must wait without nudging while waiting on another agent to report back");
+  assert.match(vPeer.reason, /another agent/i);
 });
