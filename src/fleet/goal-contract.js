@@ -113,8 +113,8 @@ const DEPLOY_ROLLED_BACK_RE = /\b(?:rolled\s+back(?:\s+(?:to|the|staging|prod(?:
 const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|qa\s+(?:found|caught|hit)\s+(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)|verified\s+(?:end[- ]to[- ]end|on\s+staging|on\s+prod(?:uction)?|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
 const STAGING_OR_LOCAL_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:staging|local(?:host)?)|staging\s+qa|local(?:ly)?\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:locally|on\s+staging|in\s+staging|on\s+local(?:host)?|in\s+local(?:host)?))\b/i;
 const LOCAL_ONLY_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+local(?:host)?|local(?:ly)?\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:locally|on\s+local(?:host)?|in\s+local(?:host)?))\b/i;
-const STAGING_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?staging|staging\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:on|in)\s+(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?staging)\b/i;
-const PROD_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?(?:prod(?:uction)?|live)|(?:prod(?:uction)?|live)\s+qa)\b/i;
+const STAGING_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:both\s+)?(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?(?:(?:prod(?:uction)?|live)\s+(?:and|&|,)\s+(?:(?:on|in|against)\s+)?(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?)?staging|(?:(?:prod(?:uction)?|live)\s+(?:and|&)\s+)?staging(?:\s+(?:and|&)\s+(?:prod(?:uction)?|live))?\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:on|in)\s+(?:both\s+)?(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?(?:(?:prod(?:uction)?|live)\s+(?:and|&|,)\s+)?staging)\b/i;
+const PROD_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:both\s+)?(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?(?:staging\s+(?:and|&|,)\s+(?:(?:on|in|against)\s+)?(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?)?(?:prod(?:uction)?|live)|(?:staging\s+(?:and|&)\s+)?(?:prod(?:uction)?|live)(?:\s+(?:and|&)\s+staging)?\s+qa)\b/i;
 const QA_NOT_STARTED_RE = /\bqa\s+(?:has\s+not|hasn['’]?t|not\s+yet)\s+(?:started|begun|run|completed|passed|been\s+(?:run|started|completed))\b/i;
 const QA_BUGS_FOUND_RE = /\b(?:qa\s+(?:failed\b|(?:found|caught|hit)(?!\s+(?:0|zero|no)\b))|(?<!\b(?:0|zero|no)\s+)(?:bugs?|regressions?)\s+(?:found|remaining|during\s+qa)|failed\s+(?:on\s+staging|during\s+qa|live\s+qa)|still\s+broken\s+on\s+staging|regression\s+found\s+in\s+qa)\b/i;
 const GLOBAL_ROLLOUT_DONE_RE = /\b(?:enabled|turned\s+on|rolled\s+out)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)\b/i;
@@ -2603,7 +2603,21 @@ export function evaluateGoalCompletion(
     const persistedInternalSubmission = Boolean(contract.storeSubmissionConfirmed && !wantsPublicReview);
 
     const hasUnresolvedTestsInStore = !reportStaleForCurrentContext && Boolean(effectiveText) && hasUnresolvedTestFailuresIn(effectiveText);
-    const storeLinkedPrNotReady = Boolean(!localOnlyScope && ((pr && pr.state === "OPEN" && !prReadiness(pr).ready) || prUnreadable));
+    const storePrCiState = String(pr?.ci?.state ?? "").toUpperCase();
+    const storePrCiFailing = Boolean(
+      pr?.ci
+      && (
+        ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"].includes(storePrCiState)
+        || (Array.isArray(pr.ci.failing) && pr.ci.failing.length > 0)
+      )
+    );
+    const storePrCiPending = Boolean(
+      pr?.ci && ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED"].includes(storePrCiState)
+    );
+    const storeLinkedPrNotReady = Boolean(
+      !localOnlyScope
+      && ((pr && pr.state === "OPEN" && !prReadiness(pr).ready) || prUnreadable || storePrCiFailing || storePrCiPending)
+    );
     if (!shippingAlsoRequired && (publicStoreSubmitted || persistedPublicSubmission) && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork && !hasUnresolvedTestsInStore && !storeLinkedPrNotReady) {
       return {
         verdict: "verified_done",
@@ -2619,6 +2633,46 @@ export function evaluateGoalCompletion(
         currentStage: "waiting_for_review",
         openMilestones: [],
         reason: "TestFlight build is uploaded and verified ready for testing"
+      };
+    }
+
+    const storeSubmittedButCiBlocked = !shippingAlsoRequired
+      && !incompleteSubmission
+      && !localOnlyScope
+      && (
+        publicStoreSubmitted
+        || persistedPublicSubmission
+        || (!wantsPublicReview && (testflightValid || persistedInternalSubmission))
+      );
+    if (storeSubmittedButCiBlocked && storePrCiFailing) {
+      if (reportOnlyScope) {
+        return {
+          verdict: "waiting",
+          scopeRestricted: true,
+          currentStage: "implement_and_verify",
+          openMilestones,
+          reason: "linked CI fix held under owner's read-only / report-only scope"
+        };
+      }
+      const ciFailNames = Array.isArray(pr?.ci?.failing) && pr.ci.failing.length > 0
+        ? ` (${pr.ci.failing.slice(0, 4).join(", ")})`
+        : "";
+      return makeContinuationOrEscalate(contract, {
+        currentStage: "implement_and_verify",
+        nextStage: "implement_and_verify",
+        openMilestones: openMilestones.filter((m) => Boolean(m.verificationFailure)),
+        maxContinuations,
+        localOnlyScope,
+        reportOnlyScope,
+        reason: `linked PR CI checks are failing${ciFailNames} and must pass before completing store submission`
+      });
+    }
+    if (storeSubmittedButCiBlocked && storePrCiPending) {
+      return {
+        verdict: "waiting",
+        currentStage: "implement_and_verify",
+        openMilestones,
+        reason: "linked PR CI checks are still running before verifying store submission completion"
       };
     }
 
@@ -3175,11 +3229,24 @@ export function evaluateGoalCompletion(
     });
   }
 
+  const evalPrCiState = String(pr?.ci?.state ?? "").toUpperCase();
+  const evalPrCiFailing = Boolean(
+    pr?.ci
+    && (
+      ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"].includes(evalPrCiState)
+      || (Array.isArray(pr.ci.failing) && pr.ci.failing.length > 0)
+    )
+  );
+  const evalPrCiPending = Boolean(
+    pr?.ci && ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED"].includes(evalPrCiState)
+  );
   const linkedPrNotReady = Boolean(
     !localOnlyScope
     && (
       (pr && pr.state === "OPEN" && !prReadiness(pr).ready)
       || (contract.workflowKind === "code_pr" && prUnreadable)
+      || evalPrCiFailing
+      || evalPrCiPending
     )
   );
   const hasPendingMandatoryStage = (contract.workflowKind === "ship_and_qa" && !localOnlyScope)

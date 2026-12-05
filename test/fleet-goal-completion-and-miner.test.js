@@ -7176,3 +7176,56 @@ test("PR #459 Round 79 regressions: conjunction-joined deploy targets ('to stagi
   assert.deepEqual(cB2.qaVerifiedEnvs, ["prod"]);
   assert.equal(evaluateGoalCompletion(cB2, headBNeutral, { pr: prMergedB }).verdict, "verified_done");
 });
+
+test("PR #459 Round 80 regressions: standalone store submission checks linked CI before verified_done, and coordinated QA reports ('on staging and production') satisfy both envs", () => {
+  // 1. P2: Standalone store-submission goal with merged PR + failing CI ("build") MUST NOT verify done!
+  const prMergedFail = { ref: "acme/ios#800", state: "MERGED", headOid: "r80_sha_1", ci: { state: "FAILURE", failing: ["build"] }, unresolvedThreads: 0 };
+  const prMergedPending = { ref: "acme/ios#800", state: "MERGED", headOid: "r80_sha_1", ci: { state: "PENDING", failing: [] }, unresolvedThreads: 0 };
+  const prMergedGreen = { ref: "acme/ios#800", state: "MERGED", headOid: "r80_sha_1", ci: { state: "SUCCESS", failing: [] }, unresolvedThreads: 0 };
+  const storeThread = {
+    key: "paseo:srv_local.r80_store_ci",
+    title: "App Store submission",
+    prRefs: ["acme/ios#800"],
+    agentStatus: "idle",
+    lastUserText: "Submit the iOS app to the App Store for review, but only after CI passes.",
+    lastAgentFull: "Submitted to App Store review."
+  };
+  const cStore = deriveGoalContract(storeThread, { pr: prMergedFail });
+  assert.equal(cStore.workflowKind, "store_submission");
+  const vStoreFail = evaluateGoalCompletion(cStore, storeThread, { pr: prMergedFail });
+  assert.notEqual(vStoreFail.verdict, "verified_done", "failing linked CI must block standalone store_submission verified_done");
+  assert.equal(vStoreFail.verdict, "continue_goal");
+  assert.equal(vStoreFail.nextStage, "implement_and_verify");
+  assert.match(vStoreFail.reason, /build/i);
+
+  const vStorePending = evaluateGoalCompletion(cStore, storeThread, { pr: prMergedPending });
+  assert.equal(vStorePending.verdict, "waiting", "pending linked CI must hold standalone store_submission completion");
+
+  assert.equal(
+    evaluateGoalCompletion(cStore, storeThread, { pr: prMergedGreen }).verdict,
+    "verified_done",
+    "once linked CI passes, standalone store_submission verifies done cleanly"
+  );
+
+  // 2. P2: Coordinated QA pass ("QA passed cleanly on staging and production.") MUST satisfy BOTH staging AND prod!
+  const dualQaThread = {
+    key: "paseo:srv_local.r80_dual_qa_coord",
+    title: "Dual env QA",
+    agentStatus: "idle",
+    lastUserText: "Run QA on the existing staging build and on the existing production build.",
+    lastAgentFull: "QA passed cleanly on staging and production."
+  };
+  const cDualQa = deriveGoalContract(dualQaThread);
+  assert.equal(cDualQa.requiresStagingQa, true);
+  assert.equal(cDualQa.requiresProdQa, true);
+  assert.deepEqual(cDualQa.qaVerifiedEnvs, ["prod", "staging"], "'on staging and production' must record both staging and prod QA");
+  assert.equal(cDualQa.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(cDualQa, dualQaThread).verdict, "verified_done");
+
+  // Negated second env ("QA passed cleanly on staging, not on production.") must still exclude production!
+  const negSecondEnv = { ...dualQaThread, key: "paseo:srv_local.r80_neg_second", lastAgentFull: "QA passed cleanly on staging, not on production." };
+  const cNegSecond = deriveGoalContract(negSecondEnv);
+  assert.deepEqual(cNegSecond.qaVerifiedEnvs, ["staging"]);
+  assert.equal(cNegSecond.qaConfirmed, false);
+  assert.notEqual(evaluateGoalCompletion(cNegSecond, negSecondEnv).verdict, "verified_done");
+});
