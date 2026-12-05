@@ -3062,7 +3062,10 @@ test("PR #459 Round 27 regressions: staging-only gate answer never grants prod p
   assert.equal(cAfterStagingOnly.deployAuthorized, true);
   assert.equal(cAfterStagingOnly.prodDeployAuthorized, false, "answering 'Deploy to staging only' must NEVER grant prodDeployAuthorized");
   const vAfterStagingOnly = evaluateGoalCompletion(cAfterStagingOnly, prodGoalThread, { pr: prodPr });
-  assert.equal(vAfterStagingOnly.verdict, "blocked_on_owner", "Deploy to production milestone must remain blocked after staging-only approval");
+  assert.ok(
+    ["awaiting_owner_gate", "blocked_on_owner"].includes(vAfterStagingOnly.verdict),
+    `Deploy to production must remain owner-gated after staging-only approval (got ${vAfterStagingOnly.verdict})`
+  );
   gateSup.stop();
 
   // 2. "Deployed to staging. QA passed cleanly. Enabled feature flag globally. Documentation in progress." MUST NOT return verified_done!
@@ -3117,4 +3120,61 @@ test("PR #459 Round 27 regressions: staging-only gate answer never grants prod p
   assert.notEqual(vBenchDash.verdict, "verified_done", "shipping goal must not close on 'All checks are complete' before deploy & QA");
   assert.equal(vBenchDash.verdict, "continue_goal");
   assert.equal(vBenchDash.nextStage, "deploy");
+});
+
+test("PR #459 Round 28 regressions: milestone-free prod deploy stage enforces prodDeployAuthorized, and follow-up shipping instruction upgrades code_pr to ship_and_qa", () => {
+  // 1. Production goal with staging-only gate approval and NO milestone bullets MUST NOT emit continue_goal(deploy)!
+  const prodPr = { ref: "acme/app#990", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const prodStoreDir = tmpDir("openagi-r28-prod-nomilestone-");
+  const prodStore = new GoalContractStore({ dir: prodStoreDir, now: () => Date.parse("2026-12-05T10:10:00.000Z") });
+  const prodNoMsThread = {
+    key: "paseo:srv_local.prod_no_milestones",
+    title: "Deploy to production and QA",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy to production and QA. Wait for my approval before deploying.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "PR #990 merged cleanly. Deployment has not started."
+  };
+  prodStore.syncThread(prodNoMsThread, { pr: prodPr });
+  // Simulate staging-only approval via resetContinuations({ authorizeDeploy: true, authorizeProdDeploy: false })!
+  prodStore.resetContinuations(prodNoMsThread.key, { authorizeDeploy: true, authorizeProdDeploy: false });
+  const cProdNoMs = prodStore.syncThread(prodNoMsThread, { pr: prodPr });
+  assert.equal(cProdNoMs.requiresProdDeploy, true);
+  assert.equal(cProdNoMs.deployAuthorized, true);
+  assert.equal(cProdNoMs.prodDeployAuthorized, false);
+  const vProdNoMs = evaluateGoalCompletion(cProdNoMs, prodNoMsThread, { pr: prodPr });
+  assert.notEqual(vProdNoMs.verdict, "continue_goal", "staging-only approval must not auto-continue production deploy even without milestone bullets");
+  assert.equal(vProdNoMs.verdict, "awaiting_owner_gate");
+  assert.equal(vProdNoMs.ownerGate, "deploy_approval");
+
+  // 2. Existing code_pr contract + follow-up "After merge deploy to staging and QA." upgrades to ship_and_qa!
+  const codePr1 = {
+    key: "paseo:srv_local.upgrade_to_ship",
+    title: "Fix parser PR #991",
+    prRefs: ["acme/app#991"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Fix the parser bug and open PR #991.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Opened PR #991."
+  };
+  const cCode1 = deriveGoalContract(codePr1, { pr: { ref: "acme/app#991", state: "OPEN" } });
+  assert.equal(cCode1.workflowKind, "code_pr");
+
+  const codePr2 = {
+    ...codePr1,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "After merge deploy to staging and QA.",
+    lastAgentAt: "2026-12-05T10:20:00.000Z",
+    lastAgentFull: "All checks are complete."
+  };
+  const prMerged991 = { ref: "acme/app#991", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const cCode2 = deriveGoalContract(codePr2, { existingContract: cCode1, pr: prMerged991 });
+  assert.equal(cCode2.workflowKind, "ship_and_qa", "follow-up shipping instruction must upgrade code_pr to ship_and_qa");
+  assert.equal(cCode2.deployAuthorized, true);
+  const vCode2 = evaluateGoalCompletion(cCode2, codePr2, { pr: prMerged991 });
+  assert.notEqual(vCode2.verdict, "verified_done", "upgraded ship_and_qa contract must not complete on 'All checks are complete' before deploy & QA");
+  assert.equal(vCode2.verdict, "continue_goal");
+  assert.equal(vCode2.nextStage, "deploy");
 });

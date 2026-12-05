@@ -35,7 +35,7 @@ const DEPLOY_MILESTONE_RE = /\b(?:deploy(?:ment|ing)?|redeploy(?:ment|ing)?|ship
 const PROD_DEPLOY_MILESTONE_RE = /\b(?:prod(?:uction)?\s+(?:deploy(?:ment)?|release|launch)|deploy(?:ment|ing)?\s+(?:to\s+)?prod(?:uction)?|ship(?:ping)?\s+to\s+prod(?:uction)?|promote\s+to\s+prod(?:uction)?)\b/i;
 const NON_DEPLOY_PROD_REDLINE_RE = /\b(?:live\s+(?:db|database)\s+migration|submit\s+(?:build\s+|app\s+)?for\s+(?:app\s+store\s+)?review)\b/i;
 const GLOBAL_ROLLOUT_MILESTONE_RE = /\b(?:(?:enable|turn\s+on|roll\s*out|launch)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)|global\s+(?:feature\s+)?(?:flag\s+)?(?:rollout|enablement|launch))\b/i;
-const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|(?:do\s+not|don['’]?t|never)\s+(?:merge|deploy|ship)|without\s+(?:merging|deploying)|hold\s+(?:deploy(?:ment)?|off\s+on\s+deploy(?:ing|ment)?)|wait\s+(?:to|before)\s+deploy(?:ing)?|deploy(?:\s+(?:it|this|to\s+(?:staging|prod(?:uction)?)))?\s+only\s+(?:after|if|once|when)\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off))\b/i;
+const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|(?:do\s+not|don['’]?t|never)\s+(?:merge|deploy|ship)|without\s+(?:merging|deploying)|hold\s+(?:deploy(?:ment)?|off\s+on\s+deploy(?:ing|ment)?)|wait(?:ing)?\s+(?:for\s+(?:my\s+|owner\s+)?(?:approval|sign-?off|permission)\s+)?(?:to|before)\s+deploy(?:ing)?|deploy(?:\s+(?:it|this|to\s+(?:staging|prod(?:uction)?)))?\s+only\s+(?:after|if|once|when)\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off))\b/i;
 const LOCAL_ONLY_OWNER_SCOPE_RE = /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:push(?:ing)?|pr\b|pull\s+request|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr)|no\s+(?:pr\b|pull\s+request|push))\b/i;
 const LOCAL_ONLY_DISALLOWED_MILESTONE_RE = /\b(?:push(?:\s+(?:branch|changes|commits?|to\s+(?:remote|origin|github)))?|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr|pull\s+request|\bpr\b|merge\b|deploy(?:ment|ing)?|release\b|rollout|publish(?:ing)?|testflight|app\s+store|play\s+store|store\s+(?:submission|review)|staging|prod(?:uction)?)\b/i;
 const LIFT_LOCAL_ONLY_RE = /\b(?:push\s+(?:it|the\s+branch|and\s+open)|open\s+(?:a\s+)?pr|create\s+(?:a\s+)?pr|go\s+ahead\s+and\s+push)\b/i;
@@ -416,26 +416,6 @@ export function deriveGoalContract(
     ? [rawAnchoredGoal, activeGoal?.doneCriteria].filter(Boolean).join(" \n ")
     : combinedIntent;
 
-  const featureFlagRollout = goalChanged
-    ? FEATURE_FLAG_RE.test(intentForWorkflow)
-    : Boolean(existingContract?.featureFlagRollout || FEATURE_FLAG_RE.test(intentForWorkflow));
-  const requiresPublicStoreReview = goalChanged
-    ? PUBLIC_STORE_INTENT_RE.test(intentForWorkflow)
-    : Boolean(existingContract?.requiresPublicStoreReview || PUBLIC_STORE_INTENT_RE.test(intentForWorkflow));
-  const testflightOnly = goalChanged
-    ? (!requiresPublicStoreReview && /\btestflight\b/i.test(intentForWorkflow))
-    : Boolean(!requiresPublicStoreReview && (existingContract?.testflightOnly || /\btestflight\b/i.test(intentForWorkflow)));
-  let workflowKind = goalChanged ? null : (existingContract?.workflowKind ?? null);
-  if (!workflowKind || workflowKind === "general") {
-    if (STORE_SUBMISSION_RE.test(intentForWorkflow)) workflowKind = "store_submission";
-    else if (EXPLICIT_SHIPPING_RE.test(intentForWorkflow)) workflowKind = "ship_and_qa";
-    else if (TRAINING_RE.test(intentForWorkflow)) workflowKind = "training_benchmark";
-    else if (SHIP_AND_QA_RE.test(intentForWorkflow)) workflowKind = "ship_and_qa";
-    else if (pr || thread?.prRefs?.length || CODE_PR_RE.test(intentForWorkflow)) workflowKind = "code_pr";
-    else if (RESEARCH_RE.test(intentForWorkflow)) workflowKind = "research_report";
-    else workflowKind = "general";
-  }
-
   const latestOwnerText = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
     ? String(thread?.lastUserText ?? "")
     : "";
@@ -448,6 +428,44 @@ export function deriveGoalContract(
     goalBoundaryOwnerDigest = null;
   }
   const ownerTextIsFreshForGoal = !goalChanged && (!goalBoundaryOwnerDigest || currentOwnerDigest !== goalBoundaryOwnerDigest);
+
+  const followupAddsShipping = Boolean(
+    ownerTextIsFreshForGoal
+    && latestOwnerText
+    && !NO_DEPLOY_APPROVED_RE.test(latestOwnerText)
+    && !LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerText)
+    && hasAffirmativeSentenceMatch(latestOwnerText, EXPLICIT_SHIPPING_RE)
+  );
+  const followupAddsStoreSubmission = Boolean(
+    ownerTextIsFreshForGoal
+    && latestOwnerText
+    && !LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerText)
+    && hasAffirmativeSentenceMatch(latestOwnerText, STORE_SUBMISSION_RE)
+  );
+
+  const featureFlagRollout = goalChanged
+    ? FEATURE_FLAG_RE.test(intentForWorkflow)
+    : Boolean(existingContract?.featureFlagRollout || FEATURE_FLAG_RE.test(intentForWorkflow) || (ownerTextIsFreshForGoal && FEATURE_FLAG_RE.test(latestOwnerText)));
+  const requiresPublicStoreReview = goalChanged
+    ? PUBLIC_STORE_INTENT_RE.test(intentForWorkflow)
+    : Boolean(existingContract?.requiresPublicStoreReview || PUBLIC_STORE_INTENT_RE.test(intentForWorkflow) || (followupAddsStoreSubmission && PUBLIC_STORE_INTENT_RE.test(latestOwnerText)));
+  const testflightOnly = goalChanged
+    ? (!requiresPublicStoreReview && /\btestflight\b/i.test(intentForWorkflow))
+    : Boolean(!requiresPublicStoreReview && (existingContract?.testflightOnly || /\btestflight\b/i.test(intentForWorkflow)));
+  let workflowKind = goalChanged ? null : (existingContract?.workflowKind ?? null);
+  if (!workflowKind || workflowKind === "general") {
+    if (STORE_SUBMISSION_RE.test(intentForWorkflow)) workflowKind = "store_submission";
+    else if (EXPLICIT_SHIPPING_RE.test(intentForWorkflow)) workflowKind = "ship_and_qa";
+    else if (TRAINING_RE.test(intentForWorkflow)) workflowKind = "training_benchmark";
+    else if (SHIP_AND_QA_RE.test(intentForWorkflow)) workflowKind = "ship_and_qa";
+    else if (pr || thread?.prRefs?.length || CODE_PR_RE.test(intentForWorkflow)) workflowKind = "code_pr";
+    else if (RESEARCH_RE.test(intentForWorkflow)) workflowKind = "research_report";
+    else workflowKind = "general";
+  } else if (workflowKind !== "store_submission" && followupAddsStoreSubmission) {
+    workflowKind = "store_submission";
+  } else if (workflowKind !== "ship_and_qa" && workflowKind !== "store_submission" && followupAddsShipping) {
+    workflowKind = "ship_and_qa";
+  }
 
   // Persist follow-up owner scope restrictions across neutral messages (e.g.
   // "What is the current status?") while allowing a fresh explicit owner
@@ -502,15 +520,20 @@ export function deriveGoalContract(
     || reportOnly
     || ownerRevokedAfterGateApproval
     || goalRevokesDeploy;
+  const ownerMessageIsAfterGateApproval = !prevDeployApprovedMs || (lastUserAtMs > 0 && lastUserAtMs > prevDeployApprovedMs);
   const explicitDeployReauthNow = !localOnly
     && !reportOnly
     && !ownerRevokedAfterGateApproval
     && ownerTextIsFreshForGoal
+    && ownerMessageIsAfterGateApproval
+    && !NO_DEPLOY_APPROVED_RE.test(latestOwnerText)
     && hasAffirmativeDeployAuthorization(latestOwnerText, AUTHORIZED_DEPLOY_RE);
   const explicitProdDeployReauthNow = !localOnly
     && !reportOnly
     && !ownerRevokedAfterGateApproval
     && ownerTextIsFreshForGoal
+    && ownerMessageIsAfterGateApproval
+    && !NO_DEPLOY_APPROVED_RE.test(latestOwnerText)
     && hasAffirmativeDeployAuthorization(latestOwnerText, AUTHORIZED_PROD_DEPLOY_RE);
   const deployRevoked = explicitDeployReauthNow
     ? false
@@ -1132,7 +1155,10 @@ export function evaluateGoalCompletion(
           reason: "deployment held under owner's read-only / report-only scope"
         };
       }
-      if (contract.deployAuthorized) {
+      const deployPermittedForTarget = contract.requiresProdDeploy
+        ? Boolean(contract.prodDeployAuthorized)
+        : Boolean(contract.deployAuthorized);
+      if (deployPermittedForTarget) {
         return makeContinuationOrEscalate(contract, {
           currentStage: "owner_merge",
           nextStage: "deploy",
@@ -1148,8 +1174,12 @@ export function evaluateGoalCompletion(
         currentStage: "deploy",
         ownerGate: "deploy_approval",
         openMilestones,
-        blockedReason: `PR merged for "${cleanLine(contract.title, 60)}". Ready to deploy and run QA?`,
-        reason: "PR merged; awaiting owner sign-off to deploy before QA",
+        blockedReason: contract.requiresProdDeploy
+          ? `PR merged for "${cleanLine(contract.title, 60)}". Ready to deploy to production and run QA?`
+          : `PR merged for "${cleanLine(contract.title, 60)}". Ready to deploy and run QA?`,
+        reason: contract.requiresProdDeploy
+          ? "PR merged; awaiting explicit owner sign-off to deploy to production before QA"
+          : "PR merged; awaiting owner sign-off to deploy before QA",
         ownerBlocker: true
       };
     }
@@ -1345,7 +1375,7 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
       }
     }
   }
-  if ((nextStage === "deploy" && !contract.deployAuthorized) || blockingRedLine) {
+  if ((nextStage === "deploy" && (!contract.deployAuthorized || (contract.requiresProdDeploy && !contract.prodDeployAuthorized))) || blockingRedLine) {
     return {
       verdict: "blocked_on_owner",
       currentStage,
