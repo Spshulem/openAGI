@@ -388,3 +388,54 @@ test("fleet_batch_cards delegates multi-PR merge_green to one batchActCards call
   assert.equal(cancelledRes.cancelled, true);
   assert.equal(cancelledRes.stoppedEarly, true);
 });
+
+test("RemoteFleetSupervisor forwards perCardTimeoutMs through /cards/batch and preserves online HTTP 5xx failures alongside local self-fix hub", async (t) => {
+  const dir = tmpDir(t, "openagi-batch-codex-r1-");
+
+  // 1) perCardTimeoutMs is forwarded through POST /fleet/api/cards/batch and enforced by the remote coordinator.
+  const computer = makeLocalSupervisor(t, path.join(dir, "computer"));
+  const q1 = computer.store.upsertQuestion({ dedupeKey: "completed:slow1", kind: "completed", threadKey: "paseo:srv.s1", title: "Slow card 1", body: "Done.", options: ["Got it"] });
+  const origActCard = computer.actCard.bind(computer);
+  computer.actCard = async (id, input) => {
+    await new Promise((r) => setTimeout(r, 120));
+    return origActCard(id, input);
+  };
+  const cap = createFleetCapability(computer);
+  const runtimeSlow = {
+    nodeCapabilities: {
+      list: () => [{ nodeId: "buildbot3" }],
+      dispatch: async (_nodeId, _capId, op, payload, opts) =>
+        cap.invoke(op, payload, { expiresAt: new Date(Date.now() + (opts?.timeoutMs ?? 30_000)).toISOString() })
+    }
+  };
+  const remoteSlow = new RemoteFleetSupervisor({ runtime: runtimeSlow, nodeId: "buildbot3", dataDir: path.join(dir, "remote-slow") });
+  await remoteSlow.refresh();
+  const cappedRes = await remoteSlow.batchActCards({ op: "dismiss", cardIds: [q1.id], perCardTimeoutMs: 25 });
+  assert.equal(cappedRes.ok, false, "remote executor must enforce forwarded perCardTimeoutMs");
+  assert.equal(cappedRes.timedOut, true);
+  assert.equal(cappedRes.results[0].status, "timed_out");
+
+  // 2) Online HTTP 503 failure on a filter-based batch with open local selfFixHub questions is never masked as empty ok: true.
+  const runtime503 = {
+    nodeCapabilities: {
+      list: () => [{ nodeId: "buildbot3" }],
+      dispatch: async (_nodeId, _capId, _op, payload) => {
+        const state = { mode: "observe", capabilities: { snooze: true }, enabled: true, running: true, questions: [], actions: [], cards: [], snapshot: { threads: [] }, settings: {} };
+        if (payload.method === "POST") {
+          return {
+            response: { status: 503, body: { error: "Batch card actions are not available." } },
+            state,
+            activeWork: null
+          };
+        }
+        return { response: { status: 200, body: {} }, state, activeWork: null };
+      }
+    }
+  };
+  const remote503 = new RemoteFleetSupervisor({ runtime: runtime503, nodeId: "buildbot3", dataDir: path.join(dir, "remote-503") });
+  await remote503.refresh();
+  remote503.selfFixHub.store.upsertQuestion({ dedupeKey: "self-fix:503", kind: "decision", title: "Self fix decision?", body: "Apply?", options: ["Apply", "dismiss"] });
+  const res503 = await remote503.batchActCards({ op: "dismiss", filter: "finished" });
+  assert.equal(res503.ok, false, "online HTTP 503 must stay ok: false even when 0 local cards match");
+  assert.match(res503.detail, /Batch card actions are not available/i);
+});

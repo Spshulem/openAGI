@@ -839,7 +839,7 @@ export function registerFleetTools(registry, supervisor) {
             ...(batchRes?.timedOut ? { timedOut: true } : {}),
             ...(batchRes?.transportFailed ? { transportFailed: true } : {}),
             ...(batchRes?.cancelled ? { cancelled: true } : {}),
-            detail: (batchRes?.status === "unsupported" || batchRes?.stoppedEarly || batchRes?.transportFailed || batchRes?.timedOut || batchRes?.cancelled) && batchRes?.detail
+            detail: (batchRes?.status === "unsupported" || batchRes?.stoppedEarly || batchRes?.transportFailed || batchRes?.timedOut || batchRes?.cancelled || (batchRes?.ok === false && (!hasBatchResults || batchRes.results.length === 0))) && batchRes?.detail
               ? batchRes.detail
               : `Processed ${total} card${total === 1 ? "" : "s"}: ${succeeded} succeeded${halted ? `, ${halted} halted` : ""}.`,
             results

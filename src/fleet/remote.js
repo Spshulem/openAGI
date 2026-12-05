@@ -1138,7 +1138,9 @@ export class RemoteFleetSupervisor {
     const actorOpt = { actor: batchActor ?? null, actorVia: batchActorVia ?? null };
     const { normOp, cardOp, normFilter, explicitIds } = normalizeBatchCardsInput(batchBody);
     const deadlineAt = Number.isFinite(rawDeadlineAt) ? rawDeadlineAt : null;
-    const perCardTimeoutMs = Number.isFinite(rawPerCardTimeoutMs) && rawPerCardTimeoutMs > 0 ? rawPerCardTimeoutMs : null;
+    const perCardTimeoutMs = Number.isFinite(rawPerCardTimeoutMs) && rawPerCardTimeoutMs > 0
+      ? Math.min(60_000, Math.max(1, Math.floor(rawPerCardTimeoutMs)))
+      : null;
     const stopSignal = batchSignal ?? batchActionSignal ?? null;
     const inFlightSignal = batchActionSignal ?? batchSignal ?? null;
     const isMetadataBatch = METADATA_CARD_OPS.has(cardOp);
@@ -1212,7 +1214,8 @@ export class RemoteFleetSupervisor {
           });
         }
         try {
-          const reqPromise = this.request('POST', '/fleet/api/cards/batch', body, { ...actorOpt, timeoutMs });
+          const rpcBody = perCardTimeoutMs != null ? { ...body, perCardTimeoutMs } : body;
+          const reqPromise = this.request('POST', '/fleet/api/cards/batch', rpcBody, { ...actorOpt, timeoutMs });
           let settled = null;
           if (inFlightSignal && typeof inFlightSignal.addEventListener === 'function') {
             reqPromise.catch(() => {});
@@ -1320,7 +1323,8 @@ export class RemoteFleetSupervisor {
     const combineBatchResults = (remoteRes, localRes, orderedIds = null) => {
       const remoteItems = Array.isArray(remoteRes?.results) ? remoteRes.results : [];
       const localItems = Array.isArray(localRes?.results) ? localRes.results : [];
-      const remoteFailed = Boolean(remoteRes && remoteRes.ok === false && (remoteRes.transportFailed || remoteRes.timedOut || remoteRes.cancelled));
+      const remoteFailed = Boolean(remoteRes && remoteRes.ok === false);
+      const localFailed = Boolean(localRes && localRes.ok === false);
       let mergedResults = [...remoteItems, ...localItems];
       if (orderedIds?.length) {
         const orderIndex = new Map(orderedIds.map((id, idx) => [id.replace(/^question:/, ''), idx]));
@@ -1332,6 +1336,7 @@ export class RemoteFleetSupervisor {
       const total = mergedResults.length;
       if (total === 0) {
         if (remoteFailed) return remoteRes;
+        if (localFailed) return localRes;
         return {
           ok: true,
           op: cardOp,
@@ -1349,8 +1354,10 @@ export class RemoteFleetSupervisor {
       const transportFailed = Boolean(remoteRes?.transportFailed || localRes?.transportFailed);
       const cancelled = Boolean(remoteRes?.cancelled || localRes?.cancelled);
       const baseDetail = `Processed ${total} card${total === 1 ? '' : 's'}: ${succeeded} succeeded${halted ? `, ${halted} halted` : ''}.`;
+      const appendRemoteDetail = remoteFailed && remoteRes?.detail
+        && (remoteItems.length === 0 || remoteRes.transportFailed || remoteRes.timedOut || remoteRes.cancelled || remoteRes.stoppedEarly);
       return {
-        ok: halted === 0 && !remoteFailed && !stoppedEarly,
+        ok: halted === 0 && !remoteFailed && !localFailed && !stoppedEarly,
         op: cardOp,
         total,
         succeeded,
@@ -1359,7 +1366,7 @@ export class RemoteFleetSupervisor {
         ...(timedOut ? { timedOut: true } : {}),
         ...(transportFailed ? { transportFailed: true } : {}),
         ...(cancelled ? { cancelled: true } : {}),
-        detail: remoteFailed && remoteRes?.detail ? `${baseDetail} ${remoteRes.detail}` : baseDetail,
+        detail: appendRemoteDetail ? `${baseDetail} ${remoteRes.detail}` : baseDetail,
         results: mergedResults
       };
     };
