@@ -157,7 +157,8 @@ struct ConversationBrowser: View {
                     DisclosureGroup("Conversation list unavailable") {
                         Text(error).font(.footnote)
                     }
-                    Button("Retry") { Task { await model.conversations.refresh() } }
+                    Button("Retry", systemImage: "arrow.clockwise") { Task { await model.conversations.refresh() } }
+                        .foregroundStyle(Theme.live)
                 }
             }
 
