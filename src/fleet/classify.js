@@ -21,7 +21,7 @@ export const PEER_AGENT_WAIT_PATTERNS = Object.freeze([
 const PEER_AGENT_MENTION_RE = new RegExp(String.raw`\b${PEER_AGENT_NOUN_SRC}\b`, "i");
 const PEER_AGENT_RESOLVE_SUBJECT_RE = new RegExp(String.raw`\b(?:it|they|which|who|the\s+(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}|that\s+${PEER_AGENT_NOUN_SRC})\b`, "i");
 const PEER_AGENT_RESOLVE_VERB_RE = /\b(?:already\s+|now\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed|came\s+back\s+up|is\s+(?:done|finished|complete(?:d)?|ready|back\s+up)|has\s+(?:now\s+|already\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed))\b/i;
-const PEER_AGENT_STILL_ACTIVE_RE = /(?:\b(?:until|will|still|going\s+to|plan(?:s|ning)?\s+to|await(?:s|ing)?|wait(?:s|ing)?\s+(?:for|on)|(?:is|are|was|were|remains?|stay(?:s|ing)?)\s+(?:still\s+)?(?:running|in\s+progress)|in\s+progress)\b|['’]ll\b)/i;
+const PEER_AGENT_STILL_ACTIVE_RE = /(?:\b(?:until|will|still|should|would|could|might|may|must|probably|hopefully|soon|going\s+to|plan(?:s|ning)?\s+to|expected\s+to|supposed\s+to|likely\s+to|estimated\s+to|await(?:s|ing)?|wait(?:s|ing)?\s+(?:for|on)|(?:is|are|was|were|remains?|stay(?:s|ing)?)\s+(?:still\s+)?(?:running|in\s+progress)|in\s+progress)\b|['’]ll\b)/i;
 const PEER_AGENT_FUTURE_CONDITIONAL_RE = /\b(?:when|once)\b[^,.?!\n]{0,60}\b(?:report(?:s)?|finish(?:es)?|complete(?:s)?|respond(?:s)?|repl(?:y|ies)|clear(?:s)?|free(?:s)?|come(?:s)?\s+back|tell(?:s)?|notif(?:y|ies)|let(?:s)?|(?:is|are)\s+(?:done|finished|complete(?:d)?|ready|freed|cleared|back\s+up)|(?:has|have)\s+(?:finished|completed|replied|responded|cleared|freed))\b/i;
 const PEER_AGENT_NEGATED_RESOLVE_RE = /\b(?:not(?:\s+yet)?|n['’]t|never|no\s+(?:reply|response|word|update))\b/i;
 

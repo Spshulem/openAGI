@@ -2113,4 +2113,24 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
     lastAgentText: "Waiting on the remote-dev agent. When the cleanup is done, I'll run the check on #11155."
   });
   assert.equal(classifyThread(futureWhenWait, { now: NOW }).wait?.source, "peer", "future conditional when clause must remain a peer wait");
+
+  const predictedWait = makeThread({
+    key: "paseo:srv.predicted-finish",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the remote-dev agent. It should be finished in an hour."
+  });
+  const predictedClassified = classifyThread(predictedWait, { now: NOW });
+  assert.equal(predictedClassified.state, "waiting-ci", "modal/predicted completion must stay a peer wait, not infra-blocked");
+  assert.equal(predictedClassified.wait?.source, "peer");
+
+  const speculativeWait = makeThread({
+    key: "paseo:srv.speculative-finish",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the remote-dev agent. It might have finished by now."
+  });
+  assert.equal(classifyThread(speculativeWait, { now: NOW }).wait?.source, "peer", "speculative completion must stay a peer wait");
 });
