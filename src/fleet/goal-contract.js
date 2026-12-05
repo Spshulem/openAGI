@@ -368,30 +368,53 @@ function prioritizeAndCapMilestones(items, limit = 12) {
   return items.filter((m) => keptSet.has(m));
 }
 
-function findAllUnapprovedRedLines(text, { allowProdDeploy = false } = {}) {
+function findAllUnapprovedRedLineActions(text, { allowProdDeploy = false } = {}) {
   const s = String(text ?? "");
   if (!s) return [];
   const found = [];
-  const seen = new Set();
+  const seenKeys = new Set();
   for (const rule of HARD_RED_LINE_RULES) {
-    if (!rule.pattern.test(s)) continue;
     if (allowProdDeploy && rule.id === "prod_deploy_or_release" && !NON_DEPLOY_PROD_REDLINE_RE.test(s)) {
       continue;
     }
-    if (!seen.has(rule.id)) {
-      seen.add(rule.id);
-      found.push({ blocked: true, id: rule.id, label: rule.label });
+    const flags = rule.pattern.flags.includes("g") ? rule.pattern.flags : `${rule.pattern.flags}g`;
+    const re = new RegExp(rule.pattern.source, flags);
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      const action = m[0].replace(/\s+/g, " ").trim().toLowerCase();
+      if (allowProdDeploy && rule.id === "prod_deploy_or_release" && !NON_DEPLOY_PROD_REDLINE_RE.test(action)) {
+        continue;
+      }
+      const key = `${rule.id}:${action}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        found.push({ blocked: true, id: rule.id, label: rule.label, action });
+      }
+      if (m[0].length === 0) re.lastIndex += 1;
     }
   }
   const fallback = checkHardRedLine({ title: "", body: s });
   if (
     fallback?.blocked
-    && !seen.has(fallback.id)
+    && !found.some((r) => r.id === fallback.id)
     && !(allowProdDeploy && fallback.id === "prod_deploy_or_release" && !NON_DEPLOY_PROD_REDLINE_RE.test(s))
   ) {
-    found.push(fallback);
+    found.push({ blocked: true, id: fallback.id, label: fallback.label, action: fallback.id });
   }
   return found;
+}
+
+function findAllUnapprovedRedLines(text, { allowProdDeploy = false } = {}) {
+  const actions = findAllUnapprovedRedLineActions(text, { allowProdDeploy });
+  const byId = [];
+  const seen = new Set();
+  for (const a of actions) {
+    if (!seen.has(a.id)) {
+      seen.add(a.id);
+      byId.push({ blocked: true, id: a.id, label: a.label });
+    }
+  }
+  return byId;
 }
 
 function findUnapprovedRedLine(text, { allowProdDeploy = false } = {}) {
@@ -425,16 +448,19 @@ function computeMilestoneApprovalFlags(label, fullDetail) {
   if (PROD_DEPLOY_MILESTONE_RE.test(fullText)) flags.prodDeploy = true;
   if (DEPLOY_MILESTONE_RE.test(fullText)) flags.deploy = true;
   if (STORE_SUBMIT_MILESTONE_RE.test(fullText)) flags.storeSubmit = true;
-  const strictMatches = findAllUnapprovedRedLines(fullText, { allowProdDeploy: true });
-  const allMatches = findAllUnapprovedRedLines(fullText, { allowProdDeploy: false });
-  if (strictMatches.length > 0) {
-    flags.redLines = Object.fromEntries(strictMatches.map((r) => [r.id, r.label]));
-    flags.redLineStrict = { id: strictMatches[0].id, label: strictMatches[0].label };
+  const strictActions = findAllUnapprovedRedLineActions(fullText, { allowProdDeploy: true });
+  const allActions = findAllUnapprovedRedLineActions(fullText, { allowProdDeploy: false });
+  if (strictActions.length > 0) {
+    flags.redLineActions = strictActions.map((r) => ({ id: r.id, label: r.label, action: r.action }));
+    flags.redLines = Object.fromEntries(strictActions.map((r) => [r.id, r.label]));
+    flags.redLineStrict = { id: strictActions[0].id, label: strictActions[0].label };
   }
-  const prodOnly = allMatches.filter((r) => !strictMatches.some((s) => s.id === r.id));
-  if (prodOnly.length > 0) {
-    flags.redLinesProd = Object.fromEntries(prodOnly.map((r) => [r.id, r.label]));
-    flags.redLineProd = { id: prodOnly[0].id, label: prodOnly[0].label };
+  const strictKeys = new Set(strictActions.map((r) => `${r.id}:${r.action}`));
+  const prodOnlyActions = allActions.filter((r) => !strictKeys.has(`${r.id}:${r.action}`));
+  if (prodOnlyActions.length > 0) {
+    flags.redLineProdActions = prodOnlyActions.map((r) => ({ id: r.id, label: r.label, action: r.action }));
+    flags.redLinesProd = Object.fromEntries(prodOnlyActions.map((r) => [r.id, r.label]));
+    flags.redLineProd = { id: prodOnlyActions[0].id, label: prodOnlyActions[0].label };
   }
   return Object.keys(flags).length ? flags : null;
 }
@@ -453,11 +479,49 @@ const FLAG_REMOVAL_PATTERNS = {
   human_sso_or_2fa: new RegExp(`${REMOVAL_LEAD_IN}(?:sso|sign(?:ing)?\\s+in|2fa|two[- ]factor|password|login)\\b`, "i")
 };
 
+const ACTION_STOP_WORDS = new Set([
+  "the", "a", "an", "to", "for", "of", "on", "in", "at", "by", "from", "with", "this", "that", "our", "your",
+  "send", "sending", "publish", "publishing", "upload", "uploading", "delete", "deleting", "drop", "dropping",
+  "wipe", "wiping", "truncate", "truncating", "deploy", "deploying", "promote", "promoting", "release", "releasing",
+  "submit", "submitting", "resubmit", "resubmitting", "merge", "merging", "purchase", "buy", "charge", "upgrade",
+  "complete", "sign", "enter", "follow", "up", "draft", "all", "both"
+]);
+
 function detailRemovesRuleId(detail, ruleId) {
   const s = String(detail ?? "");
   if (!s || !ruleId) return false;
   const re = FLAG_REMOVAL_PATTERNS[ruleId];
   return Boolean(re && re.test(s));
+}
+
+function detailRemovesAction(detail, entry) {
+  const s = String(detail ?? "");
+  if (!s || !entry?.id) return false;
+  if (!detailRemovesRuleId(s, entry.id)) return false;
+  const actionStr = String(entry.action ?? "").toLowerCase();
+  if (!actionStr || actionStr === entry.id) return true;
+  // Extract distinctive noun/target stems from this specific matched action
+  // (e.g. "send email to customer" -> ["email", "customer"]; "send message to team" -> ["messag", "team"]).
+  const tokens = [...new Set(
+    actionStr
+      .replace(/[^a-z0-9]+/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && !ACTION_STOP_WORDS.has(w))
+  )];
+  if (tokens.length === 0) return true;
+  // Collect all removal clauses in `detail` so only actions targeted by an explicit
+  // removal phrase are cleared, leaving sibling actions under the same rule intact.
+  const removalClauseRe = /\b(?:no\s+longer|without|skip(?:ping|ped)?|cancel(?:led|ed)?|abort(?:ed)?|drop(?:ping|ped)?|defer(?:ring|red)?|removed?|not)\b[^.;!?\n]{0,80}/gi;
+  const clauses = [...s.matchAll(removalClauseRe)].map((m) => m[0].toLowerCase());
+  if (clauses.length === 0) return false;
+  const combinedRemoval = clauses.join(" ");
+  if (/\ball\s+(?:external\s+)?(?:outreach|messages?|emails?|deletions?|deployments?|actions?)\b/i.test(combinedRemoval)) {
+    return true;
+  }
+  return tokens.some((tok) => {
+    const stem = tok.endsWith("s") && tok.length >= 5 ? tok.slice(0, -1) : (tok.endsWith("e") && tok.length >= 6 ? tok.slice(0, -1) : tok);
+    return new RegExp(`\\b${stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i").test(combinedRemoval);
+  });
 }
 
 function detailRemovesApprovalFlag(detail, flagKey, flagValue) {
@@ -470,62 +534,63 @@ function detailRemovesApprovalFlag(detail, flagKey, flagValue) {
   return Boolean(re && re.test(s));
 }
 
+function collectActionList(flags, listKey, mapKey, legacyKey) {
+  const list = [];
+  const seen = new Set();
+  const push = (item) => {
+    if (!item?.id) return;
+    const action = String(item.action ?? item.id).toLowerCase();
+    const key = `${item.id}:${action}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    list.push({ id: item.id, label: item.label ?? item.id, action });
+  };
+  if (Array.isArray(flags?.[listKey])) {
+    for (const item of flags[listKey]) push(item);
+  }
+  if (list.length === 0) {
+    if (flags?.[mapKey] && typeof flags[mapKey] === "object") {
+      for (const [id, label] of Object.entries(flags[mapKey])) push({ id, label, action: id });
+    }
+    if (flags?.[legacyKey]?.id) push({ id: flags[legacyKey].id, label: flags[legacyKey].label, action: flags[legacyKey].id });
+  }
+  return list;
+}
+
 function mergePersistedApprovalFlags(prevFlags, nextFlags, detail, status) {
   if (status === "done") return nextFlags;
   if (!prevFlags && !nextFlags) return undefined;
   const merged = { ...(nextFlags ?? {}) };
-  // Merge rule-keyed strict and prod red-line maps individually so cancelling one
-  // restricted action in a compound milestone preserves all remaining ones.
-  const prevStrictMap = {
-    ...(prevFlags?.redLineStrict?.id ? { [prevFlags.redLineStrict.id]: prevFlags.redLineStrict.label } : {}),
-    ...(prevFlags?.redLines && typeof prevFlags.redLines === "object" ? prevFlags.redLines : {})
-  };
-  const nextStrictMap = {
-    ...(nextFlags?.redLineStrict?.id ? { [nextFlags.redLineStrict.id]: nextFlags.redLineStrict.label } : {}),
-    ...(nextFlags?.redLines && typeof nextFlags.redLines === "object" ? nextFlags.redLines : {})
-  };
-  const mergedStrictMap = { ...nextStrictMap };
-  for (const [ruleId, ruleLabel] of Object.entries(prevStrictMap)) {
-    if (mergedStrictMap[ruleId] !== undefined) continue;
-    if (!detailRemovesRuleId(detail, ruleId)) {
-      mergedStrictMap[ruleId] = ruleLabel;
+  // Merge individual restricted actions so cancelling one action (e.g. "without sending email")
+  // retains every other unresolved action even when both share the same Hard Red Line rule ID.
+  const mergeActionBucket = (listKey, mapKey, legacyKey) => {
+    const prevList = collectActionList(prevFlags, listKey, mapKey, legacyKey);
+    const nextList = collectActionList(nextFlags, listKey, mapKey, legacyKey);
+    const combined = [...nextList];
+    const seen = new Set(combined.map((r) => `${r.id}:${r.action}`));
+    for (const prevItem of prevList) {
+      const k = `${prevItem.id}:${prevItem.action}`;
+      if (seen.has(k)) continue;
+      if (!detailRemovesAction(detail, prevItem)) {
+        seen.add(k);
+        combined.push(prevItem);
+      }
     }
-  }
-  if (Object.keys(mergedStrictMap).length > 0) {
-    merged.redLines = mergedStrictMap;
-    const [firstId, firstLabel] = Object.entries(mergedStrictMap)[0];
-    merged.redLineStrict = { id: firstId, label: firstLabel };
-  } else {
-    delete merged.redLines;
-    delete merged.redLineStrict;
-  }
-
-  const prevProdMap = {
-    ...(prevFlags?.redLineProd?.id ? { [prevFlags.redLineProd.id]: prevFlags.redLineProd.label } : {}),
-    ...(prevFlags?.redLinesProd && typeof prevFlags.redLinesProd === "object" ? prevFlags.redLinesProd : {})
-  };
-  const nextProdMap = {
-    ...(nextFlags?.redLineProd?.id ? { [nextFlags.redLineProd.id]: nextFlags.redLineProd.label } : {}),
-    ...(nextFlags?.redLinesProd && typeof nextFlags.redLinesProd === "object" ? nextFlags.redLinesProd : {})
-  };
-  const mergedProdMap = { ...nextProdMap };
-  for (const [ruleId, ruleLabel] of Object.entries(prevProdMap)) {
-    if (mergedProdMap[ruleId] !== undefined) continue;
-    if (!detailRemovesRuleId(detail, ruleId)) {
-      mergedProdMap[ruleId] = ruleLabel;
+    if (combined.length > 0) {
+      merged[listKey] = combined;
+      merged[mapKey] = Object.fromEntries(combined.map((r) => [r.id, r.label]));
+      merged[legacyKey] = { id: combined[0].id, label: combined[0].label };
+    } else {
+      delete merged[listKey];
+      delete merged[mapKey];
+      delete merged[legacyKey];
     }
-  }
-  if (Object.keys(mergedProdMap).length > 0) {
-    merged.redLinesProd = mergedProdMap;
-    const [firstId, firstLabel] = Object.entries(mergedProdMap)[0];
-    merged.redLineProd = { id: firstId, label: firstLabel };
-  } else {
-    delete merged.redLinesProd;
-    delete merged.redLineProd;
-  }
+  };
+  mergeActionBucket("redLineActions", "redLines", "redLineStrict");
+  mergeActionBucket("redLineProdActions", "redLinesProd", "redLineProd");
 
   for (const [flagKey, flagValue] of Object.entries(prevFlags ?? {})) {
-    if (["redLines", "redLinesProd", "redLineStrict", "redLineProd"].includes(flagKey)) continue;
+    if (["redLineActions", "redLineProdActions", "redLines", "redLinesProd", "redLineStrict", "redLineProd"].includes(flagKey)) continue;
     if (merged[flagKey] !== undefined) continue;
     if (!detailRemovesApprovalFlag(detail, flagKey, flagValue)) {
       merged[flagKey] = flagValue;
@@ -1266,7 +1331,9 @@ export function deriveGoalContract(
     qaVerifiedPrHead,
     globalRolloutConfirmed,
     lastReportDigest: currentReportDigest,
-    lastReportPrHead: reportPreDatesPrHead ? (existingContract?.lastReportPrHead ?? prHead) : prHead,
+    lastReportPrHead: reportPreDatesPrHead
+      ? (existingContract?.lastReportPrHead ?? prHead)
+      : (prHead ?? (!goalChanged && currentReportDigest === existingContract?.lastReportDigest ? (existingContract?.lastReportPrHead ?? null) : null)),
     goalBoundaryReportDigest,
     goalBoundaryOwnerDigest,
     stalePrHeadReportDigest,

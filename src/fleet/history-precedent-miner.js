@@ -15,7 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import { CONDUCTOR_CODEX_ORIGINATOR, SUPERVISOR_PREFIX, clampText, isSupervisorOwnPrompt, redactSecrets } from "./contracts.js";
-import { checkHardRedLine } from "./precedent-memory.js";
+import { HARD_RED_LINE_RULES, checkHardRedLine } from "./precedent-memory.js";
 import { isOwnerText } from "./sources/claude.js";
 import { cleanCodexUserText, userInputKind } from "./sources/codex.js";
 
@@ -502,6 +502,35 @@ export function mineTurnPairsForHabits(turns = []) {
   return [...hits.values()];
 }
 
+const GOAL_PROHIBITED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|no\s+(?:specific\s+)?|skip|avoid|not\s+to)\b/i;
+const GOAL_GLOBAL_ROLLOUT_RE = /\b(?:(?:enable|turn\s+on|roll\s*out|launch)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)|global\s+(?:feature\s+)?(?:flag\s+)?(?:rollout|enablement|launch))\b/i;
+const GOAL_STORE_SUBMIT_RE = /\b(?:submit|resubmit)\s+(?:(?:the|our|this)\s+)?(?:app|build|package)?\s*(?:for|to)\s+(?:(?:app\s+store|play\s+store|google\s+play|slack(?:\s+marketplace|\s+app\s+directory)?|store)\s+)?review\b/i;
+const GOAL_NON_DEPLOY_PROD_RE = /\b(?:live\s+(?:db|database)\s+migration|(?:submit|resubmit)\s+(?:(?:the|our|this)\s+)?(?:build\s+|app\s+|package\s+)?(?:for|to)\s+(?:(?:app\s+store|play\s+store|google\s+play|slack(?:\s+marketplace|\s+app\s+directory)?|store)\s+)?review)\b/i;
+
+function hasAffirmativeGoalRedLine(text, { prodDeployAuthorized = false } = {}) {
+  const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  const matchesAffirmative = (pattern) => {
+    let lastPos = -1;
+    let lastNeg = -1;
+    for (let i = 0; i < sentences.length; i += 1) {
+      const m = pattern.exec(sentences[i]);
+      if (!m) continue;
+      const prefix = sentences[i].slice(Math.max(0, m.index - 64), m.index);
+      if (GOAL_PROHIBITED_PREFIX_RE.test(prefix)) lastNeg = i;
+      else lastPos = i;
+    }
+    return lastPos >= 0 && lastPos > lastNeg;
+  };
+  for (const rule of HARD_RED_LINE_RULES) {
+    if (!matchesAffirmative(rule.pattern)) continue;
+    if (prodDeployAuthorized && rule.id === "prod_deploy_or_release" && !GOAL_NON_DEPLOY_PROD_RE.test(String(text ?? ""))) {
+      continue;
+    }
+    return true;
+  }
+  return matchesAffirmative(GOAL_GLOBAL_ROLLOUT_RE) || matchesAffirmative(GOAL_STORE_SUBMIT_RE);
+}
+
 export class HistoryPrecedentMiner {
   constructor({ dir, now = () => Date.now() } = {}) {
     this.dir = dir;
@@ -544,6 +573,15 @@ export class HistoryPrecedentMiner {
     const redLine = checkHardRedLine({ title: thread.title ?? "", body: latestText });
     if (redLine.blocked) return null;
     const ownerInstructions = collectCurrentOwnerInstructions(thread, { contract, activeGoal });
+    const wholeGoalScopeText = [
+      contract?.rawGoal || contract?.goal || "",
+      activeGoal?.goal || "",
+      activeGoal?.doneCriteria || "",
+      ownerInstructions
+    ].filter(Boolean).join("\n");
+    const wholeGoalHasRedLine = Boolean(
+      wholeGoalScopeText && hasAffirmativeGoalRedLine(wholeGoalScopeText, { prodDeployAuthorized: Boolean(contract?.prodDeployAuthorized) })
+    );
 
     const habits = this.listHabits();
     const precById = new Map(
@@ -558,6 +596,7 @@ export class HistoryPrecedentMiner {
       if (storedPrec && Number(storedPrec.vetoCount ?? 0) > 0) continue;
       const rule = WORKFLOW_HABIT_RULES.find((r) => r.id === habit.id);
       if (!rule || rule.advisoryOnly) continue;
+      if (habit.id === "mined_finish_full_goal" && wholeGoalHasRedLine) continue;
       if (habitViolatesOwnerRestriction(habit.id, ownerInstructions, { contract, thread })) continue;
       if (!matchesRuleAgentContext(rule, latestText)) continue;
       return {

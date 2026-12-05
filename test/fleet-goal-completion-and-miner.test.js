@@ -4838,3 +4838,71 @@ test("PR #459 Round 50 regressions: compound milestone keeps all red lines, uplo
   assert.equal(cObjDep.qaConfirmed, true);
   assert.equal(evaluateGoalCompletion(cObjDep, objDep, { pr: prMerged }).verdict, "verified_done");
 });
+
+test("PR #459 Round 51 regressions: mined whole-goal habit honors goal red lines, same-rule compound actions cancel individually, and lastReportPrHead survives unreadable PR scan", (t) => {
+  // 1. mined_finish_full_goal must NOT emit an executable nudge when the goal itself contains a Hard Red Line!
+  const minerDir = tmpDir("openagi-r51-whole-goal-miner-");
+  t.after(() => fs.rmSync(minerDir, { recursive: true, force: true }));
+  const miner = new HistoryPrecedentMiner({ dir: minerDir });
+  miner.cache.habits = [{
+    id: "mined_finish_full_goal",
+    category: "goal_completion",
+    patternSummary: "Stopped before finishing full goal",
+    ownerRule: "Finish full goal",
+    action: "nudge",
+    directive: "Finish all remaining milestones.",
+    advisoryOnly: false,
+    sessionCount: 3,
+    confidence: 0.9
+  }];
+  const destructiveThread = {
+    key: "paseo:srv_local.r51_miner_redline",
+    title: "Database check",
+    lastUserText: "Check the database, then delete database volumes, but ask me before deletion.",
+    lastAgentFull: "API error while checking database."
+  };
+  const destructiveContract = deriveGoalContract(destructiveThread);
+  assert.equal(
+    miner.matchHabitForThread(destructiveThread, { contract: destructiveContract }),
+    null,
+    "mined_finish_full_goal must be suppressed when goal contains an unapproved destructive red line"
+  );
+
+  // 2. Two restricted actions under the SAME rule ("Send email to customer and send message to team."):
+  //    cancelling ONLY email ("without sending email.") MUST preserve the team-message approval requirement!
+  const sameRule1 = {
+    key: "paseo:srv_local.r51_same_rule_actions",
+    title: "Cleanup outreach",
+    agentStatus: "idle",
+    lastUserText: "Run verification and cleanup.",
+    lastAgentFull: "- **Cleanup:** pending. Send email to customer and send message to team."
+  };
+  const cs1 = deriveGoalContract(sameRule1);
+  assert.equal(evaluateGoalCompletion(cs1, sameRule1).verdict, "blocked_on_owner");
+  assert.equal(cs1.milestones.find((m) => m.label === "Cleanup")?.approvalFlags?.redLineActions?.length, 2);
+  const sameRule2 = { ...sameRule1, lastAgentFull: "- **Cleanup:** pending, without sending email." };
+  const cs2 = deriveGoalContract(sameRule2, { existingContract: cs1 });
+  assert.equal(cs2.milestones.find((m) => m.label === "Cleanup")?.approvalFlags?.redLineActions?.length, 1, "cancelling email must retain the separate send-message-to-team action");
+  assert.equal(evaluateGoalCompletion(cs2, sameRule2).verdict, "blocked_on_owner");
+
+  // 3. Unreadable PR scan (`pr: null`) must preserve lastReportPrHead so advancing from head A to head B still marks the report stale!
+  const prHeadA = { ref: "acme/app#520", state: "OPEN", headOid: "head_aaa111", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const prHeadB = { ref: "acme/app#520", state: "OPEN", headOid: "head_bbb222", ci: { state: "PENDING" }, unresolvedThreads: 0 };
+  const codePrThread = {
+    key: "paseo:srv_local.r51_report_pr_head",
+    title: "Fix parser",
+    prRefs: ["acme/app#520"],
+    agentStatus: "idle",
+    lastUserText: "Fix parser and open PR #520.",
+    lastAgentAt: "2026-12-05T10:00:00.000Z",
+    lastAgentFull: "All requirements are complete."
+  };
+  const cA = deriveGoalContract(codePrThread, { pr: prHeadA });
+  assert.equal(cA.lastReportPrHead, "head_aaa111");
+  const cNull = deriveGoalContract(codePrThread, { existingContract: cA, pr: null });
+  assert.equal(cNull.lastReportPrHead, "head_aaa111", "unreadable pr: null scan must retain lastReportPrHead");
+  const cB = deriveGoalContract(codePrThread, { existingContract: cNull, pr: prHeadB });
+  const vB = evaluateGoalCompletion(cB, codePrThread, { pr: prHeadB });
+  assert.equal(vB.verdict, "waiting", "new PR head B after transient pr: null scan must still mark head A report stale");
+  assert.equal(vB.staleReport, true);
+});
