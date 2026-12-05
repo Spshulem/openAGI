@@ -354,3 +354,28 @@ test("merge attempts key one PR however it is spelled and keep a finished outcom
   now += 7 * 60 * 60_000;
   assert.equal(attempts.view("acme/webapp#42"), null, "an old outcome is not shown");
 });
+
+// The owner's live settings since 2026-12-04 (set from his iPhone):
+// mergePolicy manual_confirm, admin merge on approval off. A plain Merge on a
+// PR that only lacks the required review must say so on the card and in the
+// log, never vanish; nothing is waived and nothing reaches GitHub's merge.
+test("with manual_confirm and admin merge off, Merge on a review-blocked PR says why on the card and is logged", async () => {
+  const gh = fakeGh({ view: { mergeStateStatus: "BLOCKED", reviewDecision: "REVIEW_REQUIRED" } });
+  const t = twoCards(gh);
+  try {
+    const prefs = t.supervisor.store.preferences();
+    assert.equal(prefs.mergePolicy, "manual_confirm");
+    assert.notEqual(prefs.allowAdminMergeOnOwnerApproval, true);
+    const result = await t.supervisor.actCard(t.ready.id, { op: "merge", actor: "owner" });
+    assert.equal(result.ok, false);
+    assert.equal(gh.merges().length, 0, "no merge was sent: the review is not waived");
+    assert.match(String(result.detail ?? ""), /review/i, "the reason names the missing review");
+    const attempt = t.cardFor(t.ready.id)?.mergeAttempt;
+    assert.equal(attempt?.status, "halted", "the outcome stays on the card");
+    assert.match(String(attempt?.detail ?? ""), /review/i);
+    assert.ok(t.actions().some((a) => a.prRef === PR && a.status !== "done"), "the refusal is in the action log");
+    assert.equal(t.supervisor.store.question(t.ready.id).status, "open", "the card stays for the owner's decision");
+  } finally {
+    t.cleanup();
+  }
+});
