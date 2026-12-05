@@ -6119,7 +6119,9 @@ export class FleetSupervisor {
               ownerBlocker: "true",
               goalContractId: contract.threadKey,
               goalStage: String(verdict.currentStage ?? ""),
-              ...(verdict.ownerGate ? { ownerGate: String(verdict.ownerGate) } : {})
+              ...(verdict.ownerGate ? { ownerGate: String(verdict.ownerGate) } : {}),
+              ...(verdict.blockedMilestoneId ? { blockedMilestoneId: String(verdict.blockedMilestoneId) } : {}),
+              ...(verdict.blockedMilestoneLabel ? { blockedMilestoneLabel: String(verdict.blockedMilestoneLabel) } : {})
             }
           }
         });
@@ -7469,7 +7471,8 @@ export class FleetSupervisor {
           authorizeDeploy,
           authorizeProdDeploy,
           unblockText: answerStr,
-          questionText: `${question.title ?? ""}\n${question.body ?? ""}`,
+          questionText: String(question.body ?? ""),
+          blockedMilestoneId: question.meta?.blockedMilestoneId ?? null,
           at: this.now()
         });
       }

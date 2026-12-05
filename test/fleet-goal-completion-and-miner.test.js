@@ -4558,3 +4558,107 @@ test("PR #459 Round 46 regressions: action-specific approval-flag removal, prose
     "unresolved QA bugs should still match mined_after_qa_fix_bugs_and_retest"
   );
 });
+
+test("PR #459 Round 47 regressions: negated prod QA rejected, generic unblock button scoped via blockedMilestoneId, and unreadable PR preserves continuation budget", async (t) => {
+  // 1. "QA passed cleanly on staging, not on production." MUST NOT satisfy production QA!
+  const negProdQa = {
+    key: "paseo:srv_local.r47_neg_prod_qa",
+    title: "QA existing production build",
+    agentStatus: "idle",
+    lastUserText: "Run QA on the existing production build.",
+    lastAgentFull: "QA passed cleanly on staging, not on production."
+  };
+  const cNegProd = deriveGoalContract(negProdQa);
+  assert.equal(cNegProd.requiresProdQa, true);
+  assert.equal(cNegProd.qaConfirmed, false, "negated 'not on production' must not confirm production QA");
+  assert.equal(cNegProd.qaVerifiedEnv, null);
+  assert.notEqual(evaluateGoalCompletion(cNegProd, negProdQa).verdict, "verified_done");
+
+  // 2. Built-in "Unblocked — resume" button on broad title "Complete Pipeline A and Pipeline B"
+  //    reopens ONLY the questioned milestone (Pipeline A), keeping Pipeline B blocked_on_owner!
+  const supDir = tmpDir("openagi-r47-unblock-btn-");
+  t.after(() => fs.rmSync(supDir, { recursive: true, force: true }));
+  const clock = Date.parse("2026-12-05T12:00:00.000Z");
+  const dualThread = {
+    key: "paseo:srv_local.r47_dual_block",
+    kind: "paseo",
+    id: "r47_dual_block",
+    title: "Complete Pipeline A and Pipeline B",
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 30 * 60_000).toISOString(),
+    lastUserText: "Complete Pipeline A and Pipeline B.",
+    lastAgentAt: new Date(clock - 10 * 60_000).toISOString(),
+    lastActivityAt: new Date(clock - 10 * 60_000).toISOString(),
+    lastAgentText: "- **Pipeline A:** blocked only by missing consequence data.\n- **Pipeline B:** requires an infrastructure operator to grant cluster access.",
+    lastAgentFull: "- **Pipeline A:** blocked only by missing consequence data.\n- **Pipeline B:** requires an infrastructure operator to grant cluster access.",
+    meta: { serverId: "srv_local", isLocalHost: true }
+  };
+  const sup = new FleetSupervisor({
+    dataDir: supDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [dualThread],
+      executor: { async deliver() { return { status: "sent", route: "paseo-send" }; }, inFlight: () => [], whenIdle: async () => {} },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => sup.stop());
+  const asks = [];
+  await sup.processGoalCompletionContracts({
+    items: [{ thread: dualThread, pr: null, classified: { state: "idle", reason: "idle", readiness: null, snag: null } }],
+    decisions: [],
+    asks,
+    askedThreadKeys: new Set(),
+    prs: new Map(),
+    started: clock,
+    config: sup.config
+  });
+  assert.equal(asks.length, 1);
+  const q = asks[0].question;
+  assert.ok(q.meta?.blockedMilestoneId, "owner-unblock question must carry blockedMilestoneId");
+  sup.applyOverride(q, "Unblocked — resume");
+  const afterBtn = sup.goalContracts.get(dualThread.key);
+  assert.equal(afterBtn.milestones.find((m) => m.label === "Pipeline A")?.status, "open", "questioned milestone Pipeline A should reopen");
+  assert.equal(afterBtn.milestones.find((m) => m.label === "Pipeline B")?.status, "blocked_on_owner", "unrelated Pipeline B must remain blocked_on_owner after default button click");
+
+  // 3. Transient unreadable PR (`pr: null`) must NOT reset exhausted continuationCount!
+  const budgetDir = tmpDir("openagi-r47-pr-budget-");
+  t.after(() => fs.rmSync(budgetDir, { recursive: true, force: true }));
+  const gcStore = new GoalContractStore({ dir: budgetDir });
+  const prMerged = { ref: "acme/app#498", state: "MERGED", headOid: "deadbeef1234", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const docThread = {
+    key: "paseo:srv_local.r47_budget_pr",
+    title: "Ship with docs",
+    prRefs: ["acme/app#498"],
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging, QA, and finish documentation.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging.\n- **Documentation:** pending."
+  };
+  gcStore.syncThread(docThread, { pr: prMerged });
+  gcStore.recordContinuation(docThread.key, { nextStage: "remaining_milestones" });
+  gcStore.recordContinuation(docThread.key, { nextStage: "remaining_milestones" });
+  assert.equal(gcStore.get(docThread.key).continuationCount, 2);
+  assert.equal(evaluateGoalCompletion(gcStore.get(docThread.key), docThread, { pr: prMerged }).verdict, "blocked_on_owner");
+  // Next scan: PR becomes transiently unreadable (`pr: null`) -> continuationCount MUST stay 2!
+  const syncedUnreadable = gcStore.syncThread(docThread, { pr: null });
+  assert.equal(syncedUnreadable.continuationCount, 2, "transient pr: null must not reset exhausted continuationCount");
+  assert.equal(
+    evaluateGoalCompletion(syncedUnreadable, docThread, { pr: null, prUnreadable: true }).verdict,
+    "blocked_on_owner",
+    "exhausted continuation budget must stay blocked_on_owner across unreadable PR scan"
+  );
+});

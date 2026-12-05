@@ -276,6 +276,22 @@ function hasUnfinishedProseStatus(text) {
   return false;
 }
 
+const QA_ENV_NEGATED_CLAUSE_RE = /\b(?:not(?:\s+yet)?|no|never|without|except|excluding|instead\s+of|rather\s+than|skip(?:ped|ping)?|haven['’]?t|hasn['’]?t|didn['’]?t|wasn['’]?t|isn['’]?t|untested|pending)\b/i;
+
+function hasAffirmativeQaEnvQualifier(sentence, envRe) {
+  const flags = envRe.flags.includes("g") ? envRe.flags : `${envRe.flags}g`;
+  const re = new RegExp(envRe.source, flags);
+  let m;
+  while ((m = re.exec(sentence)) !== null) {
+    const prefix = sentence.slice(Math.max(0, m.index - 48), m.index);
+    const clausePrefix = prefix.split(/[,;()—–]|\b(?:but|however|while|though|although)\b/i).at(-1) ?? prefix;
+    if (!QA_ENV_NEGATED_CLAUSE_RE.test(clausePrefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function detectTargetEnvQaPass(text, { requiresProdDeploy = false, defaultEnv = "staging" } = {}) {
   const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
   let lastPassIdx = -1;
@@ -289,18 +305,21 @@ function detectTargetEnvQaPass(text, { requiresProdDeploy = false, defaultEnv = 
       lastInvalidIdx = i;
       continue;
     }
-    if (LOCAL_ONLY_QA_QUALIFIER_RE.test(sentence) && !STAGING_QA_QUALIFIER_RE.test(sentence) && !PROD_QA_QUALIFIER_RE.test(sentence)) {
+    const hasLocal = hasAffirmativeQaEnvQualifier(sentence, LOCAL_ONLY_QA_QUALIFIER_RE);
+    const hasStaging = hasAffirmativeQaEnvQualifier(sentence, STAGING_QA_QUALIFIER_RE);
+    const hasProd = hasAffirmativeQaEnvQualifier(sentence, PROD_QA_QUALIFIER_RE);
+    if (hasLocal && !hasStaging && !hasProd) {
       lastInvalidIdx = i;
       continue;
     }
-    if (requiresProdDeploy && STAGING_OR_LOCAL_QA_QUALIFIER_RE.test(sentence) && !PROD_QA_QUALIFIER_RE.test(sentence)) {
+    if (requiresProdDeploy && (hasStaging || hasLocal) && !hasProd) {
       lastInvalidIdx = i;
       continue;
     }
     lastPassIdx = i;
-    lastPassEnv = PROD_QA_QUALIFIER_RE.test(sentence)
+    lastPassEnv = hasProd
       ? "prod"
-      : (STAGING_QA_QUALIFIER_RE.test(sentence) ? "staging" : defaultEnv);
+      : (hasStaging ? "staging" : defaultEnv);
   }
   return lastPassIdx >= 0 && lastPassIdx > lastInvalidIdx
     ? { passed: true, env: lastPassEnv ?? defaultEnv }
@@ -1194,18 +1213,29 @@ export function evaluateGoalCompletion(
 
   // 1. Confused / frustrated / explicit owner-only unlock blocker -> alert owner immediately!
   if (hasOwnerUnlockBlocker) {
-    const matchLine = effectiveText
+    const matchedLine = effectiveText
       .split(/\r?\n|(?<=[.!?])\s+/)
       .map((s) => cleanLine(stripMarkdown(s), 200))
-      .find((s) => hasAffirmativeOwnerBlocker(s))
+      .find((s) => hasAffirmativeOwnerBlocker(s));
+    const matchedBlockedMilestone = (matchedLine
+      ? blockedMilestones.find((m) => {
+          const lbl = String(m.label ?? "").trim().toLowerCase();
+          const det = String(m.detail ?? "").trim().toLowerCase();
+          const ml = matchedLine.toLowerCase();
+          return (lbl && ml.includes(lbl)) || (det && ml.includes(det.slice(0, 48)));
+        })
+      : null) ?? blockedMilestones[0] ?? null;
+    const matchLine = matchedLine
       || diagnosis?.summary
-      || blockedMilestones[0]?.detail
+      || matchedBlockedMilestone?.detail
       || "Requires owner action to unblock goal.";
     return {
       verdict: "blocked_on_owner",
       currentStage: contract.currentStage,
       openMilestones,
       blockedReason: matchLine,
+      ...(matchedBlockedMilestone?.id ? { blockedMilestoneId: matchedBlockedMilestone.id } : {}),
+      ...(matchedBlockedMilestone?.label ? { blockedMilestoneLabel: matchedBlockedMilestone.label } : {}),
       reason: "goal is blocked on a genuine owner-only unlock step",
       ownerBlocker: true
     };
@@ -1988,10 +2018,15 @@ export class GoalContractStore {
     if (!derived) return null;
     // Reset continuationCount ONLY on observed external/agent progress (PR state/head,
     // confirmed deploy/QA transitions, or newly completed milestones) — never on
-    // supervisor-written `currentStage` mutations from recordContinuation/markStatus.
+    // supervisor-written `currentStage` mutations or transient unreadable PR scans (`pr: null`).
+    const sameGoalAsExisting = Boolean(existing && !derived.goalReplaced && existing.goalDigest === derived.goalDigest);
+    const effectivePrState = pr?.state ?? (sameGoalAsExisting ? (existing?.lastKnownPrState ?? null) : null);
+    const effectivePrHead = pr?.headOid ?? (sameGoalAsExisting ? (existing?.lastKnownPrHead ?? null) : null);
+    derived.lastKnownPrState = effectivePrState;
+    derived.lastKnownPrHead = effectivePrHead;
     const progressDigest = shortHash(JSON.stringify({
-      prState: pr?.state ?? null,
-      prHead: pr?.headOid ?? null,
+      prState: effectivePrState,
+      prHead: effectivePrHead,
       deployedConfirmed: Boolean(derived.deployedConfirmed),
       qaConfirmed: Boolean(derived.qaConfirmed),
       qaVerifiedEnv: derived.qaVerifiedEnv ?? null,
@@ -2029,7 +2064,7 @@ export class GoalContractStore {
     return rec;
   }
 
-  resetContinuations(threadKey, { authorizeDeploy = false, authorizeProdDeploy = false, unblockText = null, questionText = null, at = this.now() } = {}) {
+  resetContinuations(threadKey, { authorizeDeploy = false, authorizeProdDeploy = false, unblockText = null, questionText = null, blockedMilestoneId = null, at = this.now() } = {}) {
     const rec = this.get(threadKey);
     if (!rec) return null;
     rec.continuationCount = 0;
@@ -2081,6 +2116,10 @@ export class GoalContractStore {
           return matchedIds;
         };
         let targets = findMatches(unblockText);
+        if (targets.size === 0 && blockedMilestoneId) {
+          const idMatch = blockedMilestones.find((m) => (m.id ?? String(m.label ?? "").toLowerCase()) === blockedMilestoneId);
+          if (idMatch) targets = new Set([idMatch.id ?? String(idMatch.label ?? "").toLowerCase()]);
+        }
         if (targets.size === 0 && blockedMilestones.length > 1) {
           targets = findMatches(questionText);
         }
