@@ -2083,4 +2083,34 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
     }
   );
   assert.equal(infraDecs.some((d) => d.threadKey === bb3PeerThread.key && d.playbook === "infra-recovered"), false, "decideInfra must exclude peer-wait threads from remembered infra-recovered nudges");
+
+  // Past-tense temporal clauses on an affirmative peer reply resolve the wait;
+  // future conditional when/once clauses keep waiting.
+  const pastWhenReply = makeThread({
+    key: "paseo:srv.past-when",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "I was waiting on the remote-dev agent. It replied when the cleanup finished. Next: run the check on #11155."
+  });
+  const pastWhenClassified = classifyThread(pastWhenReply, { now: NOW });
+  assert.notEqual(pastWhenClassified.wait?.source, "peer", "past-tense temporal clause after affirmative reply must resolve peer wait");
+
+  const pastOnceReply = makeThread({
+    key: "paseo:srv.past-once",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "I was waiting on the remote-dev agent. Once the cleanup finished, it replied. Next: run the check on #11155."
+  });
+  assert.notEqual(classifyThread(pastOnceReply, { now: NOW }).wait?.source, "peer", "leading past-tense once clause with affirmative reply must resolve peer wait");
+
+  const futureWhenWait = makeThread({
+    key: "paseo:srv.future-when",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the remote-dev agent. When the cleanup is done, I'll run the check on #11155."
+  });
+  assert.equal(classifyThread(futureWhenWait, { now: NOW }).wait?.source, "peer", "future conditional when clause must remain a peer wait");
 });
