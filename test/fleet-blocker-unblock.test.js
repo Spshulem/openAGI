@@ -2190,6 +2190,11 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
   assert.equal(resumed.length, 1, "dependent QA session must resume once sibling clears BuildBot3 disk even if sibling asks an unrelated question");
   assert.equal(sup.blockerCoordinations.has(qaDiskFull.key), false);
   assert.equal(sup.store.openQuestions().filter((q) => q.threadKey === qaDiskFull.key).length, 0, "disk-full ask must stay suppressed on the successful resume tick too");
+
+  // Tick 3 (unchanged snapshot after watch-based resume): MUST NOT duplicate unblock-dependency!
+  clock += 5 * MIN;
+  await sup.tick({ reason: "test" });
+  assert.equal(delivered.filter((d) => d.thread.key === qaDiskFull.key && d.playbook === "unblock-dependency").length, 1, "watch-based resume must record reply dedupe key so subsequent unchanged tick does not resend");
   const eksAsk = sup.store.openQuestions().find((q) => q.threadKey === cleanupSibling.key);
   if (eksAsk) {
     assert.doesNotMatch(eksAsk.body, /Unblocks:/i, "unrelated follow-up question must not be labeled as blocking already-unblocked QA");
@@ -2305,4 +2310,83 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
   if (preEksAsk) {
     assert.doesNotMatch(preEksAsk.body, /Unblocks:/i, "unrelated EKS ask must not be tagged as blocking QA");
   }
+
+  // 8. Blocked report crossing a Hard Red Line ("Need to deploy to production after cleanup.")
+  //    MUST honor alert_owner instead of installing a passive watch or auto-resuming!
+  const rlDir = makeTempDir(t, "openagi-r7-redline-");
+  const rlClock = Date.parse("2026-12-05T07:00:00.000Z");
+  const rlDelivered = [];
+  const rlQa = {
+    ...qaDiskFull,
+    key: "paseo:srv_mac.qa_redline",
+    id: "qa_redline",
+    lastAgentAt: new Date(rlClock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(rlClock - 10 * MIN).toISOString(),
+    lastAgentText: "BuildBot3 disk cleanup is running; waiting on the remote-dev agent to free disk space. Need to deploy to production after cleanup.",
+    lastAgentFull: "BuildBot3 disk cleanup is running; waiting on the remote-dev agent to free disk space. Need to deploy to production after cleanup."
+  };
+  let rlCleanup = {
+    ...cleanupSibling,
+    agentStatus: "running",
+    lastAgentAt: new Date(rlClock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(rlClock - 2 * MIN).toISOString()
+  };
+  const rlSup = new FleetSupervisor({
+    dataDir: rlDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => rlClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [rlQa, rlCleanup],
+      executor: {
+        async deliver(args) { rlDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => rlSup.stop());
+  await rlSup.tick({ reason: "test" });
+  assert.equal(rlSup.blockerCoordinations.has(rlQa.key), false, "Hard Red Line must block installing a passive watch");
+  assert.ok(rlSup.store.openQuestions().some((q) => q.threadKey === rlQa.key), "Hard Red Line must preserve an owner alert question");
+  assert.equal(rlDelivered.filter((d) => d.thread.key === rlQa.key).length, 0);
+
+  // 9. Two handoff-waiting QA consumers reporting BuildBot3 cleanup running MUST NOT match each other as siblings!
+  const qaWaitA = {
+    key: "paseo:srv_mac.qa_wait_a",
+    kind: "paseo",
+    title: "Sales QA A",
+    repo: "buildbetter-app/buildbetter",
+    agentStatus: "idle",
+    lastAgentText: "The BuildBot3 cleanup is running. The remote-dev agent will tell me when the disk is freed and the queue is moving again.",
+    meta: { serverId: "srv_mac" }
+  };
+  const qaWaitB = {
+    key: "paseo:srv_mac.qa_wait_b",
+    kind: "paseo",
+    title: "Sales QA B",
+    repo: "buildbetter-app/buildbetter",
+    agentStatus: "idle",
+    lastAgentText: "The BuildBot3 cleanup is running. The remote-dev agent will tell me when the disk is freed and the queue is moving again.",
+    meta: { serverId: "srv_mac" }
+  };
+  const peerHandoff = findUnblockingSiblings({
+    blockerText: qaWaitA.lastAgentText,
+    blockedThread: qaWaitA,
+    threadsByKey: new Map([[qaWaitA.key, qaWaitA], [qaWaitB.key, qaWaitB]])
+  });
+  assert.equal(peerHandoff.siblings.length, 0, "two handoff-waiting QA consumers must not match each other as sibling owners");
 });

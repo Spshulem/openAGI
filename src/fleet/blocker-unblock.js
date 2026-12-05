@@ -327,7 +327,7 @@ export function findUnblockingSiblings({
     if (cand.excluded) continue;
     const candRepo = normalizeRepo(cand.repo);
     const isStanding = cand.workKind === "standing" || STANDING_OR_OWNER_TITLE_RE.test(cand.title);
-    const candidateIsBlockedConsumer = /\b(?:blocked\s+(?:on|by|because)|waiting\s+(?:on|for)\s+(?:main|pulumi|terraform|infra|upstream|another)|(?:cannot|can['’]?t|couldn['’]?t|unable\s+to)\s+(?:proceed|complete|deploy|ship|merge)\s+(?:because|while|until))\b/i.test(cand.lastAgentText);
+    const candidateIsBlockedConsumer = /\b(?:blocked\s+(?:on|by|because)|waiting\s+(?:on|for)\s+(?:main|pulumi|terraform|infra|upstream|another|(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|cleanup|recovery|host))|(?:cannot|can['’]?t|couldn['’]?t|unable\s+to)\s+(?:proceed|complete|deploy|ship|merge)\s+(?:because|while|until)|(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|chat)\s+(?:will|is\s+going\s+to|has\s+to|needs?\s+to)\s+(?:tell|notify|ping|let|report|unblock|free|clear|fix|finish)|(?:buildbot ?3|bb3)\s+(?:(?:disk\s+)?cleanup|recovery|reclaim|queue)\s+(?:is\s+)?(?:running|in\s+progress|paused|blocked)|(?:buildbot ?3|bb3)\s+has\s+less\s+than\s+(?:the\s+required\s+)?\d+\s*(?:gb|gib)\s+free)\b/i.test(cand.lastAgentText);
     const verifiedPrHits = prRefMatches(cand.ownedPrRefs, signals.prRefs);
     // Conversational `thread.prRefs` (scraped by Paseo from assistant messages)
     // can include dependency PRs cited by another blocked consumer. Never treat
@@ -706,7 +706,9 @@ export function planBlockerUnblock({
         alreadyConsultedSibling: resolvedSignals.alreadyConsultedSibling,
         blockedRepo: blockedThread?.repo ?? pr?.repo ?? null
       }),
-      ownerBlocker: true
+      ownerBlocker: true,
+      ownerWall: true,
+      redLineBlocked: Boolean(redLine.blocked)
     };
   }
 
@@ -726,7 +728,9 @@ export function planBlockerUnblock({
         }),
         precedentHint,
         pastResolutionHint,
-        ownerBlocker: false
+        ownerBlocker: false,
+        ownerWall: false,
+        redLineBlocked: false
       };
     }
     return {
@@ -747,7 +751,9 @@ export function planBlockerUnblock({
         alreadyConsultedSibling: resolvedSignals.alreadyConsultedSibling || alreadyCoordinated,
         blockedRepo: blockedThread?.repo ?? pr?.repo ?? null
       }),
-      ownerBlocker: true
+      ownerBlocker: true,
+      ownerWall: false,
+      redLineBlocked: Boolean(redLine.blocked)
     };
   }
 

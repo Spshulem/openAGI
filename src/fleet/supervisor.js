@@ -2294,6 +2294,7 @@ export class FleetSupervisor {
         };
         dropPassiveCompletionAsk(blockedKey);
         dropInfraBlockerAsk(blockedKey);
+        this.blockerCoordinationHistory.set(`${blockedKey}|${watch.siblingThreadKey}|${watch.blockerFingerprint}|resolved:${siblingThread.lastAgentAt ?? ""}`, started);
         asks.push({ threadKey: blockedKey, action: "ask-user", playbook: null, question: resumedNotice });
         askedThreadKeys.add(blockedKey);
         suppressDependencyNudge(blockedKey, "ask-user", `sibling ${safeSibling} replied; blocked session needs manual resume`, resumedNotice);
@@ -2319,6 +2320,7 @@ export class FleetSupervisor {
         });
         if (delivery?.status === "sent") {
           this.blockerCoordinations.delete(blockedKey);
+          this.blockerCoordinationHistory.set(`${blockedKey}|${watch.siblingThreadKey}|${watch.blockerFingerprint}|resolved:${siblingThread.lastAgentAt ?? ""}`, started);
           sends += 1;
           attempted.add(blockedKey);
           if (uiKey) typedInto.add(uiKey);
@@ -2522,7 +2524,9 @@ export class FleetSupervisor {
       const alreadyResumedKey = `${blockedKey}|${topSiblingThread?.key ?? ""}|${signals.fingerprint}|resolved:${topSiblingThread?.lastAgentAt ?? ""}`;
       const alreadyResumedForReply = Boolean(this.blockerCoordinationHistory.get(alreadyResumedKey));
       const siblingAlreadyResolved = Boolean(
-        targetSibling
+        !plan.redLineBlocked
+        && !plan.ownerWall
+        && targetSibling
         && topSiblingThread
         && !topSiblingActive
         && topSiblingThread.meta?.blockedOnOwner !== true
@@ -2700,6 +2704,8 @@ export class FleetSupervisor {
       // clears the blocker — instead of sending blind keep-alives or duplicate alerts.
       if (
         !delegated
+        && !plan.redLineBlocked
+        && !plan.ownerWall
         && targetSibling
         && topSiblingThread
         && (
