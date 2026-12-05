@@ -1110,6 +1110,7 @@ export function evaluateGoalCompletion(
   }
 
   // 3. Workflow-stage verification for `ship_and_qa` pipelines (and goals that combine store submission with backend deploy/QA).
+  let shippingPrereqsReady = true;
   if (contract.workflowKind === "ship_and_qa" || contract.requiresShipping) {
     const prMerged = pr?.state
       ? pr.state === "MERGED"
@@ -1159,6 +1160,7 @@ export function evaluateGoalCompletion(
       && !hasUnresolvedQaBugs;
 
     const prSatisfiesShipping = !pr?.state || pr.state === "MERGED";
+    shippingPrereqsReady = Boolean(prSatisfiesShipping && storeSubmissionSatisfied && deployed && qaVerified && !hasUnresolvedQaBugs);
     // 3a. Global rollout already completed (current or build-bound persisted confirmation, affirmative non-negated rollout, merged PR when linked, deployment evidence, confirmed QA, AND zero remaining open milestones) -> verified_done!
     const globalRolloutDoneNow = Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, GLOBAL_ROLLOUT_DONE_RE);
     const globalRolloutNegatedNow = Boolean(effectiveText) && GLOBAL_ROLLOUT_DONE_RE.test(effectiveText) && !globalRolloutDoneNow;
@@ -1355,6 +1357,19 @@ export function evaluateGoalCompletion(
           currentStage: "owner_global_rollout",
           openMilestones,
           reason: "global rollout milestone held under owner's local-only scope"
+        };
+      }
+      // For shipping goals or any session with an unmerged PR, never offer
+      // premature global feature-flag enablement before PR merge, deployment,
+      // and clean QA are verified.
+      if (!shippingPrereqsReady || (pr?.state && pr.state !== "MERGED")) {
+        return {
+          verdict: "waiting",
+          currentStage: (pr?.state && pr.state !== "MERGED")
+            ? "implement_and_verify"
+            : (contract.deployedConfirmed ? "qa" : "deploy"),
+          openMilestones,
+          reason: "global rollout milestone waits for PR merge, deployment, and QA prerequisites"
         };
       }
       return {

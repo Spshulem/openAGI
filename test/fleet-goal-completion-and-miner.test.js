@@ -3564,3 +3564,71 @@ test("PR #459 Round 33 regressions: milestone 'complete'/'completed' marks done,
   assert.equal(holdNudges.length, 0, "explicit/owner-imposed awaitingFollowup hold must remain respected");
   assert.equal(sup.activeWork.state.items.find((i) => i.owner?.threadKey === ownerHoldThread.key)?.awaitingFollowup, true);
 });
+
+test("PR #459 Round 34 regressions: negated deploy gate answer never grants deployAuthorized, and rollout-milestone fallback enforces shipping prerequisites", async () => {
+  // 1. Answering a deploy_approval gate with "Do not deploy; continue testing."
+  //    MUST NOT persist deployAuthorized or deployApprovedAt!
+  const dir = tmpDir("r34-negated-deploy-answer-");
+  const clock = Date.parse("2026-12-05T13:00:00.000Z");
+  const prMerged = { ref: "acme/app#1201", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const thread = {
+    key: "paseo:srv_local.r34_negated_deploy_gate",
+    kind: "paseo",
+    id: "r34_negated_deploy_gate",
+    title: "Parser fix",
+    workspace: "app",
+    repo: "acme/app",
+    branch: "fix/parser",
+    agentStatus: "idle",
+    archived: false,
+    lastActivityAt: new Date(clock - 20 * 60_000).toISOString(),
+    lastUserAt: new Date(clock - 60 * 60_000).toISOString(),
+    lastUserText: "Implement the fix, open a PR, and wait for my approval before deploying to staging and QA.",
+    lastAgentAt: new Date(clock - 20 * 60_000).toISOString(),
+    lastAgentText: "PR #1201 merged cleanly. Deployment has not started.",
+    lastAgentFull: "PR #1201 merged cleanly. Deployment has not started.",
+    prRefs: ["acme/app#1201"],
+    meta: { serverId: "srv_local", provider: "codex", isLocalHost: true, historyKnown: true }
+  };
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    runtime: { events: { emit() {} } },
+    config: { enabled: true, mode: "auto", paseo: { enabled: true, only: true }, review: { enabled: false }, decisions: { enabled: false } },
+    deps: {
+      now: () => clock,
+      listPaseoThreads: async () => [thread],
+      fetchPrStates: async () => new Map([["acme/app#1201", prMerged]]),
+      executor: { deliver: async () => ({ status: "sent", route: "paseo-send", detail: "ok" }), inFlight: () => [], whenIdle: async () => {} }
+    }
+  });
+  const c0 = sup.goalContracts.syncThread(thread, { pr: prMerged });
+  assert.equal(c0.deployAuthorized, false);
+  sup.applyOverride(
+    { threadKey: thread.key, dedupeKey: `goal-gate:${thread.key}:deploy_approval:0`, meta: { goalContractId: thread.key, ownerGate: "deploy_approval" } },
+    "Do not deploy; continue testing."
+  );
+  const cAfterOverride = sup.goalContracts.get(thread.key);
+  assert.equal(cAfterOverride.deployAuthorized, false, "'Do not deploy; continue testing.' must never persist deployAuthorized");
+  assert.equal(cAfterOverride.deployApprovedAt, null, "negated deploy answer must never set deployApprovedAt");
+  const cResync = sup.goalContracts.syncThread(
+    { ...thread, lastUserAt: new Date(clock - 1000).toISOString(), lastUserText: "Do not deploy; continue testing." },
+    { pr: prMerged }
+  );
+  assert.equal(cResync.deployAuthorized, false);
+  assert.notEqual(evaluateGoalCompletion(cResync, thread, { pr: prMerged }).verdict, "continue_goal");
+
+  // 2. Shipping contract with an OPEN, non-ready PR and only a pending global-rollout milestone
+  //    MUST NOT offer global_flag_rollout before PR merge, deploy, and QA are confirmed!
+  const openNonReadyPr = { ref: "acme/app#1202", state: "OPEN", isDraft: false, ci: { state: "PENDING" }, unresolvedThreads: 0 };
+  const rolloutThread = {
+    key: "paseo:srv_local.r34_rollout_prereqs",
+    title: "Ship feature behind flag",
+    agentStatus: "idle",
+    lastUserText: "Ship the feature to staging, QA it, and enable the feature flag globally.",
+    lastAgentFull: "Implementation complete.\n- **Enable feature flag globally:** pending."
+  };
+  const cRollout = deriveGoalContract(rolloutThread, { pr: openNonReadyPr });
+  const vRollout = evaluateGoalCompletion(cRollout, rolloutThread, { pr: openNonReadyPr });
+  assert.notEqual(vRollout.ownerGate, "global_flag_rollout", "rollout-milestone fallback must not offer global_flag_rollout while PR is open and deploy/QA are unconfirmed");
+  assert.equal(vRollout.verdict, "waiting");
+});

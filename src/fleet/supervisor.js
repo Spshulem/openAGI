@@ -7432,17 +7432,21 @@ export class FleetSupervisor {
         // A held failover may create one continuation now.
         if (String(question.dedupeKey ?? "").startsWith("failover-blocked:")) this.store.setFailoverIntent(key, { status: "owner-approved" });
       }
+      const answerStr = String(answer ?? "");
+      const deployDenied = /\b(?:(?:do\s+not|don['’]?t|never|not(?:\s+yet)?|without|hold(?:\s+off\s+on)?|skip|avoid|cancel|deny|reject)\s+(?:[a-z]+\s+){0,3}(?:deploy(?:ing|ment)?|ship(?:ping)?|promote|release)|no\s+(?:deploy(?:ment)?|ship(?:ping)?|prod(?:uction)?\s+deploy(?:ment)?))\b/i.test(answerStr);
+      const prodDeployDenied = deployDenied || /\b(?:staging\s+only|only\s+(?:to\s+)?staging|(?:not|never|do\s+not|don['’]?t|without|hold(?:\s+off\s+on)?|skip|no)\s+(?:deploy(?:ing)?\s+)?(?:to\s+)?prod(?:uction)?)\b/i.test(answerStr);
+      const nonDeployContinueAffirmative = /\b(?:resume|unblocked|keep\s+going|continue|retry|enable|submit|yes|go|approve)\b/i.test(answerStr)
+        && !/\b(?:do\s+not|don['’]?t|never|not\s+to)\s+(?:resume|keep\s+going|continue|retry|enable|submit|go|approve)\b/i.test(answerStr);
+      const deployAffirmative = !deployDenied && /\bdeploy\b/i.test(answerStr);
       if (
         (Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:"))
-        && /\b(?:resume|unblocked|keep\s+going|continue|retry|enable|deploy|submit|yes|go|approve)\b/i.test(String(answer ?? ""))
-        && !/\b(?:pause|stop|skip|later|no|dismiss|hold|keep\s+staged)\b/i.test(String(answer ?? ""))
+        && (deployAffirmative || nonDeployContinueAffirmative)
+        && !/\b(?:pause|stop|skip|later|no|dismiss|hold|keep\s+staged)\b/i.test(answerStr)
       ) {
         this.store.resetAttempts(key);
         this.store.resetContinuationBudgets(key);
-        const answerStr = String(answer ?? "");
-        const authorizeDeploy = question.meta?.ownerGate === "deploy_approval" || /\bdeploy\b/i.test(answerStr);
-        const authorizeProdDeploy = /\bprod(?:uction)?\b/i.test(answerStr)
-          && !/\b(?:staging\s+only|only\s+(?:to\s+)?staging|(?:not|never|do\s+not|don['’]?t)\s+(?:to\s+)?prod(?:uction)?)\b/i.test(answerStr);
+        const authorizeDeploy = !deployDenied && (question.meta?.ownerGate === "deploy_approval" || /\bdeploy\b/i.test(answerStr));
+        const authorizeProdDeploy = authorizeDeploy && !prodDeployDenied && /\bprod(?:uction)?\b/i.test(answerStr);
         this.goalContracts?.resetContinuations?.(key, {
           authorizeDeploy,
           authorizeProdDeploy,
