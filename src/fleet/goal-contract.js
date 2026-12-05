@@ -73,9 +73,10 @@ const LOCAL_ONLY_DISALLOWED_MILESTONE_RE = /\b(?:push(?:\s+(?:branch|changes|com
 const LIFT_LOCAL_ONLY_RE = /\b(?:push\s+(?:it|the\s+branch|and\s+open)|open\s+(?:a\s+)?pr|create\s+(?:a\s+)?pr|go\s+ahead\s+and\s+push)\b/i;
 const REPORT_ONLY_OWNER_SCOPE_RE = /\b(?:report\s+(?:bugs?\s+|issues?\s+|findings?\s+)?only|read[- ]?only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:fix(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?|change\s+code|touch\s+code))\b/i;
 const LIFT_REPORT_ONLY_RE = /\b(?:go\s+ahead\s+and\s+(?:fix|edit|patch|implement|deploy)|fix\s+(?:the\s+)?(?:bugs?|regressions?|issues?|them|it)|you\s+(?:can|may)\s+(?:edit|fix|modify|patch|deploy)|approved\s*[—:-]\s*deploy)\b/i;
-const OWNER_STOP_CONTINUATION_RE = /\b(?:(?:do\s+not|don['’]?t|never|stop)\s+(?:continue|keep\s+going|auto[- ]?continue|proceed(?:ing)?|working\s+on\s+this)|stop\s+(?:after\s+this|here)|only\s+do\s+this\s+step|one\s+step\s+at\s+a\s+time|hold\s+off|wait\s+for\s+me)\b/i;
+const OWNER_STOP_CONTINUATION_RE = /\b(?:(?:do\s+not|don['’]?t|never|stop)\s+(?:continue|keep\s+going|auto[- ]?continue|resume(?:\s+working)?|proceed(?:ing)?|go\s+ahead|working\s+on\s+this)|stop\s+(?:after\s+this|here)|only\s+do\s+this\s+step|one\s+step\s+at\s+a\s+time|hold\s+off|wait\s+for\s+me)\b/i;
 const NEGATED_STOP_COMMAND_RE = /\b(?:do\s+not|don['’]?t|never|not\s+to)\s+stop(?:\s+(?:working(?:\s+on\s+this)?|continuing|proceeding|here|after\s+this))?\b/gi;
 const LIFT_OWNER_STOP_RE = /\b(?:continue|keep\s+going|resume(?:\s+working)?|proceed|go\s+ahead|finish\s+(?:it|the\s+goal)|(?:do\s+not|don['’]?t|never)\s+stop)\b/i;
+const LIFT_OWNER_STOP_NEGATED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|not(?:\s+yet)?(?:\s+to)?|cannot|can['’]?t|won['’]?t|will\s+not|without|hold\s+off\s+on|wait(?:ing)?\s+(?:to|before))\b/i;
 const OWNER_UNLOCK_RESOLVED_RE = /\b(?:is\s+available\s+now|now\s+available|blocker\s+(?:is\s+)?(?:cleared|resolved|unblocked)|unblocked\s+(?:now|and)|owner\s+(?:unblocked|unlocked|approved|provided|resolved)|finished\s+the\s+(?:refresh|unlock))\b/i;
 const STORE_SUBMIT_MILESTONE_RE = /\b(?:submit|resubmit)\s+(?:(?:the|our|this)\s+)?(?:app|build|package)?\s*(?:for|to)\s+(?:(?:app\s+store|play\s+store|google\s+play|slack(?:\s+marketplace|\s+app\s+directory)?|store)\s+)?review\b/i;
 
@@ -445,17 +446,73 @@ function sentenceHasQaFailure(sentence) {
   return false;
 }
 
-function hasPublicStoreSubmittedEvidence(text) {
+const STORE_TARGET_RULES = [
+  {
+    id: "app_store",
+    intentRe: /\bapp\s+store(?!\s+connect\b)/i,
+    mentionRe: /\bapp\s+store(?:\s+connect)?\b/i
+  },
+  {
+    id: "play_store",
+    intentRe: /\b(?:play\s+store|google\s+play)\b/i,
+    mentionRe: /\b(?:play\s+store|google\s+play)\b/i
+  },
+  {
+    id: "slack",
+    intentRe: /\bslack\s+(?:marketplace|app\s+directory|submission|review|resubmit)\b|\b(?:submit|resubmit)\s+(?:(?:the|our|this)\s+)?(?:app\s+|build\s+)?(?:to|for)\s+slack\b/i,
+    mentionRe: /\bslack(?:\s+(?:marketplace|app\s+directory|review|submission))?\b/i
+  }
+];
+
+function extractRequestedStoreTargets(text) {
   const s = String(text ?? "");
-  if (!s) return false;
+  if (!s) return [];
+  const targets = [];
+  for (const rule of STORE_TARGET_RULES) {
+    if (hasAffirmativeSentenceMatch(s, rule.intentRe, WORKFLOW_PROHIBITED_PREFIX_RE)) {
+      targets.push(rule.id);
+    }
+  }
+  return targets.sort();
+}
+
+function detectPublicStoreSubmittedTargets(text, { requiredTargets = [] } = {}) {
+  const s = String(text ?? "");
+  if (!s) return { submitted: false, targets: [] };
   const sentences = s.split(/\r?\n|(?<=[.!?])\s+/).map((x) => x.trim()).filter(Boolean);
   const hasStoreContext = STORE_SUBMISSION_CONTEXT_RE.test(s);
-  return sentences.some((sentence) => {
-    if (hasAffirmativeSentenceMatch(sentence, EXPLICIT_STORE_SUBMITTED_RE)) return true;
-    if (!hasAffirmativeSentenceMatch(sentence, PUBLIC_STORE_SUBMITTED_RE)) return false;
-    if (CODE_REVIEW_SUBJECT_RE.test(sentence)) return false;
-    return hasStoreContext || STORE_SUBMISSION_CONTEXT_RE.test(sentence);
-  });
+  const found = new Set();
+  for (const sentence of sentences) {
+    const explicitHit = hasAffirmativeSentenceMatch(sentence, EXPLICIT_STORE_SUBMITTED_RE);
+    const qualifiedHit = !explicitHit
+      && hasAffirmativeSentenceMatch(sentence, PUBLIC_STORE_SUBMITTED_RE)
+      && !CODE_REVIEW_SUBJECT_RE.test(sentence)
+      && (hasStoreContext || STORE_SUBMISSION_CONTEXT_RE.test(sentence));
+    if (!explicitHit && !qualifiedHit) continue;
+    const namedStores = STORE_TARGET_RULES
+      .filter((r) => hasAffirmativeSentenceMatch(sentence, r.mentionRe, WORKFLOW_PROHIBITED_PREFIX_RE))
+      .map((r) => r.id);
+    if (namedStores.length > 0) {
+      for (const st of namedStores) found.add(st);
+    } else if (requiredTargets.length === 1) {
+      found.add(requiredTargets[0]);
+    } else if (requiredTargets.length > 1) {
+      if (/\b(?:both|all)\b/i.test(sentence)) {
+        for (const st of requiredTargets) found.add(st);
+      }
+    } else {
+      found.add("generic");
+    }
+  }
+  const targets = [...found].sort();
+  const submitted = requiredTargets.length > 0
+    ? requiredTargets.every((t) => found.has(t))
+    : targets.length > 0;
+  return { submitted, targets };
+}
+
+function hasPublicStoreSubmittedEvidence(text) {
+  return detectPublicStoreSubmittedTargets(text).submitted;
 }
 
 function isDeploymentRolledBack(text, targetDeployRe = DEPLOYED_EVIDENCE_RE) {
@@ -879,7 +936,10 @@ function applyOwnerInstructionTurn(state, text, { atMs = 0, prevDeployApprovedMs
   else if (hasReportOnly) next.reportOnly = true;
 
   const hasStop = hasOwnerStopRestriction(s);
-  const liftsStop = !isBaseline && LIFT_OWNER_STOP_RE.test(s) && !hasStop;
+  const liftStopAffirmative = NEGATED_STOP_COMMAND_RE.test(s)
+    || hasAffirmativeSentenceMatch(s, LIFT_OWNER_STOP_RE, LIFT_OWNER_STOP_NEGATED_PREFIX_RE);
+  NEGATED_STOP_COMMAND_RE.lastIndex = 0;
+  const liftsStop = !isBaseline && liftStopAffirmative && !hasStop;
   if (liftsStop) next.ownerStoppedContinuation = false;
   else if (hasStop) next.ownerStoppedContinuation = true;
 
@@ -1299,16 +1359,21 @@ export function deriveGoalContract(
   const lastOwnerTurn = ownerTurns[ownerTurns.length - 1] ?? null;
   const deployScopeText = intentForWorkflow;
   const currentOwnerDigest = shortHash(JSON.stringify({ at: thread?.lastUserAt ?? null, text: latestOwnerText }));
+  const goalUpdatedAtMs = Date.parse(activeGoal?.goalUpdatedAt ?? existingContract?.goalUpdatedAt ?? "") || 0;
+  const postEditOwnerTurns = goalChanged && goalUpdatedAtMs > 0
+    ? ownerTurns.filter((t) => t.atMs > goalUpdatedAtMs)
+    : [];
+  const lastOwnerAfterGoalEdit = Boolean(goalChanged && goalUpdatedAtMs > 0 && lastUserAtMs > goalUpdatedAtMs);
   let goalBoundaryOwnerDigest = existingContract?.goalBoundaryOwnerDigest ?? null;
   if (goalChanged) {
-    goalBoundaryOwnerDigest = currentOwnerDigest;
+    goalBoundaryOwnerDigest = lastOwnerAfterGoalEdit ? null : currentOwnerDigest;
   } else if (goalBoundaryOwnerDigest && currentOwnerDigest !== goalBoundaryOwnerDigest) {
     goalBoundaryOwnerDigest = null;
   }
-  const ownerTextIsFreshForGoal = !goalChanged && (!goalBoundaryOwnerDigest || currentOwnerDigest !== goalBoundaryOwnerDigest);
-  const goalUpdatedAtMs = Date.parse(activeGoal?.goalUpdatedAt ?? existingContract?.goalUpdatedAt ?? "") || 0;
+  const ownerTextIsFreshForGoal = (!goalChanged && (!goalBoundaryOwnerDigest || currentOwnerDigest !== goalBoundaryOwnerDigest))
+    || lastOwnerAfterGoalEdit;
   const turnsToReplay = goalChanged
-    ? []
+    ? postEditOwnerTurns
     : !existingContract
       ? ownerTurns
       : (ownerTextIsFreshForGoal ? selectUnprocessedOwnerTurns(ownerTurns, existingContract) : []);
@@ -1335,6 +1400,11 @@ export function deriveGoalContract(
   const requiresPublicStoreReview = goalChanged
     ? explicitPublicSubmitNow
     : Boolean(existingContract?.requiresPublicStoreReview || explicitPublicSubmitNow || followupPublicSubmitNow);
+  const storeTargets = [...new Set([
+    ...(goalChanged ? [] : (Array.isArray(existingContract?.storeTargets) ? existingContract.storeTargets : [])),
+    ...extractRequestedStoreTargets(intentForWorkflow),
+    ...(ownerTextIsFreshForGoal ? extractRequestedStoreTargets(freshOwnerTurnsText || latestOwnerText) : [])
+  ])].sort();
   const testflightOnly = goalChanged
     ? (!requiresPublicStoreReview && /\btestflight\b/i.test(intentForWorkflow))
     : Boolean(!requiresPublicStoreReview && (existingContract?.testflightOnly || /\btestflight\b/i.test(intentForWorkflow)));
@@ -1650,11 +1720,13 @@ export function deriveGoalContract(
   const globalRolloutConfirmed = (goalChanged || globalRolloutNegatedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || deployRolledBackNow || pr?.state === "OPEN" || prHeadChangedSinceQa || prHeadChangedSinceDeploy || redeployedWithoutQa || reportStaleForCurrentContext)
     ? false
     : Boolean((globalRolloutNow && deploySatisfiedForQa && qaConfirmed) || (existingContract?.globalRolloutConfirmed && deploySatisfiedForQa && qaConfirmed));
-  const publicStoreSubmittedNow = !reportStaleForCurrentContext
+  const publicStoreCheckNow = !reportStaleForCurrentContext
     && !SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport)
     && !SUBMISSION_UNSUBMITTED_RE.test(latestReport)
     && !SUBMISSION_AWAITS_OWNER_SIGNOFF_RE.test(latestReport)
-    && hasPublicStoreSubmittedEvidence(latestReport);
+    ? detectPublicStoreSubmittedTargets(latestReport, { requiredTargets: storeTargets })
+    : { submitted: false, targets: [] };
+  const publicStoreSubmittedNow = publicStoreCheckNow.submitted;
   const internalUploadValidNow = !reportStaleForCurrentContext
     && !SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport)
     && !SUBMISSION_UNSUBMITTED_RE.test(latestReport)
@@ -1664,22 +1736,44 @@ export function deriveGoalContract(
   const prHeadChangedSinceSubmission = Boolean(
     !goalChanged && prHead && existingContract?.storeSubmissionPrHead && prHead !== existingContract.storeSubmissionPrHead
   );
+  const invalidateStoreSubmissionNow = Boolean(
+    goalChanged
+    || reportPreDatesPrHead
+    || prHeadChangedSinceSubmission
+    || SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport)
+    || SUBMISSION_UNSUBMITTED_RE.test(latestReport)
+    || TESTFLIGHT_UPLOAD_INVALID_RE.test(latestReport)
+  );
+  const prevSubmittedTargets = invalidateStoreSubmissionNow
+    ? []
+    : (Array.isArray(existingContract?.storeSubmittedTargets) && existingContract.storeSubmittedTargets.length > 0
+      ? [...existingContract.storeSubmittedTargets]
+      : (existingContract?.storeSubmissionConfirmed && existingContract?.storeSubmissionConfirmedScope === "public"
+        ? (Array.isArray(existingContract?.storeTargets) && existingContract.storeTargets.length > 0 ? [...existingContract.storeTargets] : ["generic"])
+        : []));
+  const mergedSubmittedTargetsSet = new Set(
+    invalidateStoreSubmissionNow ? [] : [...prevSubmittedTargets, ...publicStoreCheckNow.targets]
+  );
+  const storeSubmittedTargets = [...mergedSubmittedTargetsSet].sort();
+  const publicTargetsSatisfied = storeTargets.length > 0
+    ? storeTargets.every((t) => mergedSubmittedTargetsSet.has(t))
+    : (publicStoreSubmittedNow || mergedSubmittedTargetsSet.size > 0);
   const prevSubmissionScope = existingContract?.storeSubmissionConfirmedScope
     ?? (existingContract?.storeSubmissionConfirmed ? (existingContract?.requiresPublicStoreReview ? "public" : "internal") : null);
   const prevConfirmedCoversScope = Boolean(
     !prHeadChangedSinceSubmission
     && existingContract?.storeSubmissionConfirmed
-    && (!requiresPublicStoreReview || prevSubmissionScope === "public")
+    && (!requiresPublicStoreReview || (prevSubmissionScope === "public" && publicTargetsSatisfied))
   );
-  const storeSubmissionCompleteNow = publicStoreSubmittedNow || (!requiresPublicStoreReview && internalUploadValidNow);
-  const storeSubmissionConfirmed = (goalChanged || reportPreDatesPrHead || SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport) || SUBMISSION_UNSUBMITTED_RE.test(latestReport) || TESTFLIGHT_UPLOAD_INVALID_RE.test(latestReport))
+  const storeSubmissionCompleteNow = (requiresPublicStoreReview ? publicTargetsSatisfied : (publicStoreSubmittedNow || internalUploadValidNow));
+  const storeSubmissionConfirmed = invalidateStoreSubmissionNow
     ? false
     : Boolean(storeSubmissionCompleteNow || prevConfirmedCoversScope);
   const storeSubmissionConfirmedScope = storeSubmissionConfirmed
-    ? (publicStoreSubmittedNow || (prevConfirmedCoversScope && prevSubmissionScope === "public") ? "public" : "internal")
+    ? (publicTargetsSatisfied || publicStoreSubmittedNow || (prevConfirmedCoversScope && prevSubmissionScope === "public") ? "public" : "internal")
     : null;
-  const storeSubmissionPrHead = storeSubmissionConfirmed
-    ? (storeSubmissionCompleteNow ? (prHead ?? existingContract?.storeSubmissionPrHead ?? null) : (existingContract?.storeSubmissionPrHead ?? null))
+  const storeSubmissionPrHead = (storeSubmissionConfirmed || storeSubmittedTargets.length > 0)
+    ? ((publicStoreCheckNow.targets.length > 0 || internalUploadValidNow) ? (prHead ?? existingContract?.storeSubmissionPrHead ?? null) : (existingContract?.storeSubmissionPrHead ?? null))
     : null;
 
   // Merge extracted milestones onto existing milestones (discarding obsolete
@@ -2018,6 +2112,8 @@ export function deriveGoalContract(
     milestones,
     featureFlagRollout,
     requiresPublicStoreReview,
+    storeTargets,
+    storeSubmittedTargets,
     testflightOnly,
     requiresShipping,
     requiresDeploy,
@@ -2224,6 +2320,22 @@ export function evaluateGoalCompletion(
 
   // 2. Workflow-stage verification for `store_submission` pipelines
   //    (Screenshots/Assets -> Build & Upload -> Owner Submit Gate -> Waiting for Review).
+  const evalStoreTargets = Array.isArray(contract.storeTargets) && contract.storeTargets.length > 0
+    ? contract.storeTargets
+    : extractRequestedStoreTargets(`${contract.goal ?? ""} ${contract.doneCriteria ?? ""}`);
+  const evalPublicStoreCheck = Boolean(effectiveText)
+    && !SUBMISSION_PREP_INCOMPLETE_RE.test(effectiveText)
+    && !SUBMISSION_UNSUBMITTED_RE.test(effectiveText)
+    && !SUBMISSION_AWAITS_OWNER_SIGNOFF_RE.test(effectiveText)
+    ? detectPublicStoreSubmittedTargets(effectiveText, { requiredTargets: evalStoreTargets })
+    : { submitted: false, targets: [] };
+  const effectiveSubmittedStoreTargets = new Set([
+    ...(Array.isArray(contract.storeSubmittedTargets) ? contract.storeSubmittedTargets : []),
+    ...evalPublicStoreCheck.targets
+  ]);
+  const publicStoreSatisfiedForEval = evalStoreTargets.length > 0
+    ? evalStoreTargets.every((t) => effectiveSubmittedStoreTargets.has(t))
+    : (evalPublicStoreCheck.submitted || effectiveSubmittedStoreTargets.size > 0);
   const storeSubmissionSatisfied = contract.workflowKind !== "store_submission"
     || Boolean(contract.storeSubmissionConfirmed)
     || (Boolean(effectiveText)
@@ -2232,14 +2344,14 @@ export function evaluateGoalCompletion(
       && !SUBMISSION_AWAITS_OWNER_SIGNOFF_RE.test(effectiveText)
       && !TESTFLIGHT_UPLOAD_INVALID_RE.test(effectiveText)
       && (
-        hasPublicStoreSubmittedEvidence(effectiveText)
+        publicStoreSatisfiedForEval
         || (
           !Boolean(contract.requiresPublicStoreReview || (!contract.testflightOnly && PUBLIC_STORE_INTENT_RE.test(`${contract.goal ?? ""} ${contract.doneCriteria ?? ""}`)))
           && hasAffirmativeSentenceMatch(effectiveText, TESTFLIGHT_UPLOAD_VALID_RE)
         )
       ));
   if (contract.workflowKind === "store_submission" && effectiveText) {
-    const publicStoreSubmitted = hasPublicStoreSubmittedEvidence(effectiveText);
+    const publicStoreSubmitted = publicStoreSatisfiedForEval;
     const testflightInvalid = TESTFLIGHT_UPLOAD_INVALID_RE.test(effectiveText);
     const testflightValid = !testflightInvalid && hasAffirmativeSentenceMatch(effectiveText, TESTFLIGHT_UPLOAD_VALID_RE);
     const prepIncomplete = SUBMISSION_PREP_INCOMPLETE_RE.test(effectiveText) || testflightInvalid;
@@ -3141,6 +3253,7 @@ export class GoalContractStore {
       qaVerifiedEnvs: Array.isArray(derived.qaVerifiedEnvs) ? derived.qaVerifiedEnvs : [],
       storeSubmissionConfirmed: Boolean(derived.storeSubmissionConfirmed),
       storeSubmissionConfirmedScope: derived.storeSubmissionConfirmedScope ?? null,
+      storeSubmittedTargets: Array.isArray(derived.storeSubmittedTargets) ? derived.storeSubmittedTargets : [],
       storeSubmissionPrHead: derived.storeSubmissionPrHead ?? null,
       doneMilestones: derived.milestones.filter((m) => m.status === "done").map((m) => m.label).sort()
     }));

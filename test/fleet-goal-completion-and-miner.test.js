@@ -6219,3 +6219,109 @@ test("PR #459 Round 71 regressions: failing linked PR CI holds deploy, and stale
   assert.equal(cFrontAfter.deployAuthorized, false);
   assert.equal(evaluateGoalCompletion(cFrontAfter, frontendThread, { pr: prMerged }).verdict, "awaiting_owner_gate");
 });
+
+test("PR #459 Round 72 regressions: 'Do not resume.' keeps owner stop active, post-edit owner restrictions replay on goalChanged, and store submission binds to requested stores", () => {
+  // 1. P1: "Do not resume." must NOT lift ownerStoppedContinuation!
+  const paused1 = {
+    key: "paseo:srv_local.r72_do_not_resume",
+    title: "Fix parser",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Fix the parser. Stop here and wait for me.",
+    lastAgentAt: "2026-12-05T10:01:00.000Z",
+    lastAgentFull: "- **Parser:** pending."
+  };
+  const cp1 = deriveGoalContract(paused1);
+  assert.equal(cp1.ownerStoppedContinuation, true);
+  assert.equal(evaluateGoalCompletion(cp1, paused1).verdict, "waiting");
+
+  const paused2 = {
+    ...paused1,
+    lastUserAt: "2026-12-05T10:05:00.000Z",
+    lastUserText: "Do not resume."
+  };
+  const cp2 = deriveGoalContract(paused2, { existingContract: cp1 });
+  assert.equal(cp2.ownerStoppedContinuation, true, "'Do not resume.' must keep ownerStoppedContinuation=true");
+  assert.equal(evaluateGoalCompletion(cp2, paused2).verdict, "waiting");
+
+  const resumed = {
+    ...paused1,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "Go ahead and resume."
+  };
+  const cp3 = deriveGoalContract(resumed, { existingContract: cp2 });
+  assert.equal(cp3.ownerStoppedContinuation, false);
+  assert.equal(evaluateGoalCompletion(cp3, resumed).verdict, "continue_goal");
+
+  // 2. P1: Post-edit owner restriction ("Do not deploy until I approve. Wait for me." at 10:05 after goal edit at 10:00) replays even on goalChanged!
+  const prMerged = { ref: "acme/app#720", state: "MERGED", headOid: "r72_sha_1", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const preEditThread = {
+    key: "paseo:srv_local.r72_post_edit_restrict",
+    title: "Parser",
+    prRefs: ["acme/app#720"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T09:50:00.000Z",
+    lastUserText: "Fix parser.",
+    lastAgentAt: "2026-12-05T09:55:00.000Z",
+    lastAgentFull: "PR #720 merged."
+  };
+  const cOld = deriveGoalContract(preEditThread, {
+    activeGoal: { goal: "Fix parser", doneCriteria: "Tests pass", goalUpdatedAt: "2026-12-05T09:50:00.000Z" },
+    pr: prMerged
+  });
+  const postEditThread = {
+    ...preEditThread,
+    lastUserAt: "2026-12-05T10:05:00.000Z",
+    lastUserText: "Do not deploy until I approve. Wait for me.",
+    lastAgentAt: "2026-12-05T10:06:00.000Z",
+    lastAgentFull: "PR #720 merged; standing by."
+  };
+  const newGoal = {
+    goal: "Deploy the frontend to production and QA.",
+    doneCriteria: "Frontend live and QA'd",
+    goalUpdatedAt: "2026-12-05T10:00:00.000Z"
+  };
+  const cNew = deriveGoalContract(postEditThread, { activeGoal: newGoal, existingContract: cOld, pr: prMerged });
+  assert.equal(cNew.prodDeployAuthorized, false, "post-edit owner restriction must revoke prodDeployAuthorized on goalChanged");
+  assert.equal(cNew.deployAuthorized, false);
+  assert.equal(cNew.ownerStoppedContinuation, true);
+  assert.notEqual(evaluateGoalCompletion(cNew, postEditThread, { pr: prMerged }).verdict, "continue_goal");
+
+  // 3. P2: Store submission binds to the requested store(s)!
+  const playGoal = {
+    key: "paseo:srv_local.r72_play_only",
+    title: "Android Play Store",
+    agentStatus: "idle",
+    lastUserText: "Submit the Android app to the Play Store for review.",
+    lastAgentFull: "Submitted to App Store review."
+  };
+  const cPlay = deriveGoalContract(playGoal);
+  assert.deepEqual(cPlay.storeTargets, ["play_store"]);
+  assert.equal(cPlay.storeSubmissionConfirmed, false, "App Store submission must not satisfy Play Store submission goal");
+  assert.notEqual(evaluateGoalCompletion(cPlay, playGoal).verdict, "verified_done");
+
+  // Dual App Store + Play Store goal requires BOTH stores before verified_done!
+  const dualStore1 = {
+    key: "paseo:srv_local.r72_dual_stores",
+    title: "Mobile releases",
+    agentStatus: "idle",
+    lastUserText: "Submit the mobile app to the App Store and the Play Store for review.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Submitted to App Store review."
+  };
+  const cds1 = deriveGoalContract(dualStore1);
+  assert.deepEqual(cds1.storeTargets, ["app_store", "play_store"]);
+  assert.deepEqual(cds1.storeSubmittedTargets, ["app_store"]);
+  assert.equal(cds1.storeSubmissionConfirmed, false, "App Store submission alone must not satisfy dual App Store + Play Store goal");
+  assert.notEqual(evaluateGoalCompletion(cds1, dualStore1).verdict, "verified_done");
+
+  const dualStore2 = {
+    ...dualStore1,
+    lastAgentAt: "2026-12-05T10:15:00.000Z",
+    lastAgentFull: "Submitted to Play Store review."
+  };
+  const cds2 = deriveGoalContract(dualStore2, { existingContract: cds1 });
+  assert.deepEqual(cds2.storeSubmittedTargets, ["app_store", "play_store"]);
+  assert.equal(cds2.storeSubmissionConfirmed, true);
+  assert.equal(evaluateGoalCompletion(cds2, dualStore2).verdict, "verified_done");
+});
