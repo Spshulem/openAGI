@@ -7419,7 +7419,8 @@ export class FleetSupervisor {
         this.store.resetContinuationBudgets(key);
         const answerStr = String(answer ?? "");
         const authorizeDeploy = question.meta?.ownerGate === "deploy_approval" || /\bdeploy\b/i.test(answerStr);
-        const authorizeProdDeploy = /\bprod(?:uction)?\b/i.test(answerStr);
+        const authorizeProdDeploy = /\bprod(?:uction)?\b/i.test(answerStr)
+          && !/\b(?:staging\s+only|only\s+(?:to\s+)?staging|(?:not|never|do\s+not|don['’]?t)\s+(?:to\s+)?prod(?:uction)?)\b/i.test(answerStr);
         this.goalContracts?.resetContinuations?.(key, {
           authorizeDeploy,
           authorizeProdDeploy,

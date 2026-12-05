@@ -2999,3 +2999,122 @@ test("PR #459 Round 26 regressions: >360-char goal preserves trailing restrictio
   assert.equal(holdDelivered.length, 0, "owner-activity and minimum-idle holds must block premature goal continuation");
   holdSup.stop();
 });
+
+test("PR #459 Round 27 regressions: staging-only gate answer never grants prod permission, unfinished prose blocks global-rollout completion, >12 unresolved milestones all survive, and shipping intent beats incidental training keywords", async () => {
+  // 1. Production goal with revoked deploy -> owner answers "Deploy to staging only" -> prodDeployAuthorized MUST stay false!
+  const gateDir = tmpDir("openagi-r27-staging-only-");
+  const gateNow = Date.parse("2026-12-05T12:00:00.000Z");
+  const prodPr = { ref: "acme/app#980", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const prodGoalThread = {
+    key: "paseo:srv_local.staging_only_gate",
+    kind: "paseo",
+    id: "staging_only_gate",
+    title: "Deploy to production and QA",
+    workspace: "/tmp/app",
+    repo: "acme/app",
+    prRefs: ["acme/app#980"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastActivityAt: "2026-12-05T10:05:00.000Z",
+    lastUserText: "Deploy to production and QA. Hold deployment until I approve.",
+    lastAgentText: "PR #980 merged cleanly.\n- **Deploy to production:** not yet started.",
+    lastAgentFull: "PR #980 merged cleanly.\n- **Deploy to production:** not yet started.",
+    meta: { serverId: "srv_local", historyKnown: true }
+  };
+  const gateSup = new FleetSupervisor({
+    dataDir: gateDir,
+    config: {
+      enabled: true,
+      mode: "auto",
+      paseo: { enabled: true, only: true },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false }
+    },
+    skip: { bb3: true, storage: true },
+    deps: {
+      now: () => gateNow,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      fetchPrStates: async () => new Map([["acme/app#980", prodPr]]),
+      listPaseoThreads: async () => [prodGoalThread],
+      executor: {
+        deliver: async (req) => ({ status: "sent", route: req.route }),
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  gateSup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(gateNow).toISOString() });
+  gateSup.knownThreads.set(prodGoalThread.key, prodGoalThread);
+  gateSup.goalContracts.syncThread(prodGoalThread, { pr: prodPr });
+  gateSup.applyOverride(
+    { threadKey: prodGoalThread.key, dedupeKey: `goal-gate:${prodGoalThread.key}:deploy_approval:abc`, meta: { goalContractId: prodGoalThread.key, ownerGate: "deploy_approval" } },
+    "Deploy to staging only"
+  );
+  const cAfterStagingOnly = gateSup.goalContracts.get(prodGoalThread.key);
+  assert.equal(cAfterStagingOnly.deployAuthorized, true);
+  assert.equal(cAfterStagingOnly.prodDeployAuthorized, false, "answering 'Deploy to staging only' must NEVER grant prodDeployAuthorized");
+  const vAfterStagingOnly = evaluateGoalCompletion(cAfterStagingOnly, prodGoalThread, { pr: prodPr });
+  assert.equal(vAfterStagingOnly.verdict, "blocked_on_owner", "Deploy to production milestone must remain blocked after staging-only approval");
+  gateSup.stop();
+
+  // 2. "Deployed to staging. QA passed cleanly. Enabled feature flag globally. Documentation in progress." MUST NOT return verified_done!
+  const docRolloutThread = {
+    key: "paseo:srv_local.rollout_doc_in_progress",
+    title: "Deploy, QA, enable flag globally, update docs",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging, QA, enable feature flag globally, and update documentation.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly. Enabled feature flag globally. Documentation in progress."
+  };
+  assert.notEqual(
+    evaluateGoalCompletion(deriveGoalContract(docRolloutThread, { pr: prodPr }), docRolloutThread, { pr: prodPr }).verdict,
+    "verified_done",
+    "unbulleted 'Documentation in progress.' must prevent global-rollout verified_done"
+  );
+
+  // 3. 13 pending milestones all survive; completing only 2..13 leaves area 1 open and prevents verified_done!
+  const thirteenPending = Array.from({ length: 13 }, (_, i) => `- **Area ${i + 1}:** pending.`).join("\n");
+  const twelveDone = Array.from({ length: 12 }, (_, i) => `- **Area ${i + 2}:** done.`).join("\n");
+  const thirteenThread1 = {
+    key: "paseo:srv_local.thirteen_open",
+    title: "Deploy and verify 13 areas",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and verify all 13 areas.",
+    lastAgentAt: "2026-12-05T10:00:00.000Z",
+    lastAgentFull: thirteenPending
+  };
+  const c13_1 = deriveGoalContract(thirteenThread1, { pr: prodPr });
+  assert.equal(c13_1.milestones.length, 13, "all 13 unresolved milestones must be retained");
+  assert.ok(c13_1.milestones.some((m) => m.label === "Area 1" && m.status === "open"));
+  const thirteenThread2 = {
+    ...thirteenThread1,
+    lastAgentAt: "2026-12-05T10:20:00.000Z",
+    lastAgentFull: `Deployed to staging. QA passed cleanly.\n${twelveDone}`
+  };
+  const c13_2 = deriveGoalContract(thirteenThread2, { existingContract: c13_1, pr: prodPr });
+  assert.ok(c13_2.milestones.some((m) => m.label === "Area 1" && m.status === "open"), "Area 1 must remain open when only Areas 2..13 are marked done");
+  assert.notEqual(evaluateGoalCompletion(c13_2, thirteenThread2, { pr: prodPr }).verdict, "verified_done");
+
+  // 4. "Fix the benchmark dashboard, deploy to staging, and QA" classifies as ship_and_qa (not training_benchmark)
+  //    and rejects "All checks are complete." while deployedConfirmed/qaConfirmed are false!
+  const benchDashThread = {
+    key: "paseo:srv_local.benchmark_dashboard_ship",
+    title: "Fix benchmark dashboard",
+    agentStatus: "idle",
+    lastUserText: "Fix the benchmark dashboard, deploy to staging, and QA.",
+    lastAgentFull: "All checks are complete."
+  };
+  const cBenchDash = deriveGoalContract(benchDashThread, { pr: prodPr });
+  assert.equal(cBenchDash.workflowKind, "ship_and_qa", "explicit deploy & QA must take precedence over incidental 'benchmark' word");
+  const vBenchDash = evaluateGoalCompletion(cBenchDash, benchDashThread, { pr: prodPr });
+  assert.notEqual(vBenchDash.verdict, "verified_done", "shipping goal must not close on 'All checks are complete' before deploy & QA");
+  assert.equal(vBenchDash.verdict, "continue_goal");
+  assert.equal(vBenchDash.nextStage, "deploy");
+});

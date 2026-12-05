@@ -20,6 +20,7 @@ export const DEFAULT_MAX_GOAL_CONTINUATIONS = 2;
 const TRAINING_RE = /\b(?:train(?:ing)?|fine[- ]?tun\w*|custom\s+(?:small\s+)?model|benchmark\w*|eval(?:uation)?|holdout|adapter|thesis\s+(?:goal|milestone)|self[- ]?directed\s+controller|\bE[0-4]\b)\b/i;
 const STORE_SUBMISSION_RE = /\b(?:app\s+store|play\s+store|testflight|slack\s+(?:marketplace|app\s+directory|submission)|resubmit\s+(?:your\s+)?app|submit\s+(?:for|to)\s+(?:app\s+store\s+|play\s+store\s+|slack\s+)?review|waiting\s+for\s+review|(?:app\s+store|play\s+store|store)\s+screenshots?)\b/i;
 const SHIP_AND_QA_RE = /\b(?:deploy(?:\s+it|\s+to\s+(?:staging|prod(?:uction)?))?|qa\b|test\s+(?:it\s+)?(?:on\s+)?(?:staging|prod|live)|end[- ]to[- ]end|broad\s+production\s+launch|merge\s+(?:it\s+)?and\s+ship|ship\s+it|rollout|feature\s+flag|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?globally)\b/i;
+const EXPLICIT_SHIPPING_RE = /\b(?:deploy(?:\s+it|\s+to\s+(?:staging|prod(?:uction)?))?|qa\b|test\s+(?:it\s+)?(?:on\s+)?(?:staging|prod|live)|broad\s+production\s+launch|merge\s+(?:it\s+)?and\s+ship|ship\s+it|rollout|feature\s+flag|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?globally)\b/i;
 const FEATURE_FLAG_RE = /\b(?:feature\s+flag|flag\s+(?:rollout|enablement|change)|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?(?:globally|for\s+everyone)|broad\s+(?:production\s+)?(?:launch|enablement|rollout))\b/i;
 const RESEARCH_RE = /\b(?:research|comparison\s+guide|audit\s+report|roadmap\s+report|patentability|draft\s+doc|spec\s+review|investigat(?:e|ion))\b/i;
 const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|add\s+(?:support|feature|test)|bug\b|branch\b|merge\b)\b/i;
@@ -209,6 +210,8 @@ function hasUnfinishedProseStatus(text) {
     if (NEGATED_OPEN_STATUS_RE.test(sentence)) continue;
     if (
       /\b(?:is|are|was|were|remains?|still|currently|:|-)\s+(?:[a-z]+\s+){0,2}(?:pending|in\s+progress|wip|work\s+in\s+progress|todo|to\s+do|queued|ongoing|unstarted|incomplete|unfinished)\b/i.test(sentence)
+      || /\b(?:in\s+progress|work\s+in\s+progress|wip)\b/i.test(sentence)
+      || /\b(?:pending|todo|to\s+do|queued|unstarted|incomplete|unfinished)\s*[.!?]*$/i.test(sentence)
       || /^\s*(?:pending|in\s+progress|wip|todo|incomplete|unfinished)\b/i.test(sentence)
     ) {
       return true;
@@ -249,7 +252,8 @@ function prioritizeAndCapMilestones(items, limit = 12) {
   const unresolved = items.filter((m) => m?.status === "blocked_on_owner" || m?.status === "open");
   const resolved = items.filter((m) => m?.status !== "blocked_on_owner" && m?.status !== "open");
   if (unresolved.length >= limit) {
-    return unresolved.slice(-limit);
+    // Retain every unresolved milestone so no unfinished requirement is ever silently dropped.
+    return unresolved;
   }
   const keptResolved = resolved.slice(-(limit - unresolved.length));
   const keptSet = new Set([...unresolved, ...keptResolved]);
@@ -423,8 +427,9 @@ export function deriveGoalContract(
     : Boolean(!requiresPublicStoreReview && (existingContract?.testflightOnly || /\btestflight\b/i.test(intentForWorkflow)));
   let workflowKind = goalChanged ? null : (existingContract?.workflowKind ?? null);
   if (!workflowKind || workflowKind === "general") {
-    if (TRAINING_RE.test(intentForWorkflow)) workflowKind = "training_benchmark";
-    else if (STORE_SUBMISSION_RE.test(intentForWorkflow)) workflowKind = "store_submission";
+    if (STORE_SUBMISSION_RE.test(intentForWorkflow)) workflowKind = "store_submission";
+    else if (EXPLICIT_SHIPPING_RE.test(intentForWorkflow)) workflowKind = "ship_and_qa";
+    else if (TRAINING_RE.test(intentForWorkflow)) workflowKind = "training_benchmark";
     else if (SHIP_AND_QA_RE.test(intentForWorkflow)) workflowKind = "ship_and_qa";
     else if (pr || thread?.prRefs?.length || CODE_PR_RE.test(intentForWorkflow)) workflowKind = "code_pr";
     else if (RESEARCH_RE.test(intentForWorkflow)) workflowKind = "research_report";
@@ -886,7 +891,7 @@ export function evaluateGoalCompletion(
       || (!contract.testflightOnly && PUBLIC_STORE_INTENT_RE.test(`${contract.goal ?? ""} ${contract.doneCriteria ?? ""}`))
     );
 
-    if (publicStoreSubmitted && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0) {
+    if (publicStoreSubmitted && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !hasUnfinishedProseStatus(effectiveText)) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
@@ -895,7 +900,7 @@ export function evaluateGoalCompletion(
       };
     }
 
-    if (!wantsPublicReview && testflightValid && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0) {
+    if (!wantsPublicReview && testflightValid && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !hasUnfinishedProseStatus(effectiveText)) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
@@ -1033,7 +1038,7 @@ export function evaluateGoalCompletion(
     const globalRolloutDone = !reportStaleForCurrentContext
       && !globalRolloutNegatedNow
       && (globalRolloutDoneNow || Boolean(contract.globalRolloutConfirmed));
-    if (prSatisfiesShipping && globalRolloutDone && deployed && qaVerified && openMilestones.length === 0) {
+    if (prSatisfiesShipping && globalRolloutDone && deployed && qaVerified && openMilestones.length === 0 && !hasUnfinishedProseStatus(effectiveText)) {
       return {
         verdict: "verified_done",
         currentStage: "verified_done",
@@ -1483,8 +1488,10 @@ export class GoalContractStore {
       rec.deployRevoked = false;
       rec.deployAuthorized = true;
       rec.deployApprovedAt = new Date(at).toISOString();
-      if (authorizeProdDeploy || rec.requiresProdDeploy) {
+      if (authorizeProdDeploy) {
         rec.prodDeployAuthorized = true;
+      } else {
+        rec.prodDeployAuthorized = false;
       }
     }
     rec.status = "active";
