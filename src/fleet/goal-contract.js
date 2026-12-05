@@ -759,6 +759,75 @@ export function deriveGoalContract(
     milestoneMap.delete(k);
     milestoneMap.set(k, { ...ms, status });
   }
+  // Persist unbulleted unfinished prose work (e.g. "Documentation in progress.")
+  // as synthetic milestones so a subsequent unrelated report (e.g. "QA passed cleanly on staging.")
+  // never loses track of outstanding work, and reconcile them when completion evidence arrives.
+  if (!reportStaleForCurrentContext && latestReport) {
+    const reportSentences = String(latestReport)
+      .split(/\r?\n|(?<=[.!?])\s+/)
+      .map((s) => s.replace(/^[-*•\d.)\s]+|\*\*|__|`/g, "").trim())
+      .filter((s) => s.length >= 6);
+    const proseStop = new Set(["this", "that", "with", "from", "have", "been", "still", "work", "progress", "pending", "open", "complete", "completed", "done", "finished", "cleanly", "passed", "staging", "production", "checks", "started", "remaining"]);
+    const proseKeywords = (str) => [...new Set(String(str ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").split(/\s+/).filter((w) => w.length >= 4 && !proseStop.has(w)))];
+    for (const [k, ms] of milestoneMap.entries()) {
+      if (ms.source !== "prose" || ms.status !== "open") continue;
+      const msKws = proseKeywords(ms.label);
+      if (!msKws.length) continue;
+      const resolvedBySentence = reportSentences.some((s) => {
+        const cleanedForFailCheck = s.replace(/\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,3}(?:fail(?:ed|ing|ures?|s)?|errors?|bugs?|issues?|regressions?)\b/gi, "");
+        if (OPEN_MILESTONE_SIGNAL_RE.test(cleanedForFailCheck) || hasUnfinishedProseStatus(cleanedForFailCheck) || analyzePassFractions(s).hasPartial || GENERIC_BLOCKED_RE.test(cleanedForFailCheck)) return false;
+        const low = s.toLowerCase();
+        const overlap = msKws.some((w) => low.includes(w));
+        if (!overlap) return false;
+        const fracs = analyzePassFractions(s);
+        return hasAffirmativeSentenceMatch(s, DONE_MILESTONE_SIGNAL_RE)
+          || (fracs.hasFull && !fracs.hasPartial)
+          || /\b(?:updated|added|written|published|resolved|fixed|verified|merged|passed)\b/i.test(s);
+      });
+      if (resolvedBySentence) {
+        milestoneMap.set(k, { ...ms, status: "done", detail: "Completed per subsequent report." });
+      }
+    }
+    if (extractedMilestones.length === 0) {
+      for (const sentence of reportSentences) {
+        const isUnfinishedProse = analyzePassFractions(sentence).hasPartial
+          || OPEN_MILESTONE_SIGNAL_RE.test(sentence)
+          || hasUnfinishedProseStatus(sentence)
+          || GENERIC_BLOCKED_RE.test(sentence);
+        if (!isUnfinishedProse) continue;
+        if (DEPLOY_NOT_STARTED_RE.test(sentence) || QA_NOT_STARTED_RE.test(sentence) || QA_BUGS_FOUND_RE.test(sentence)) continue;
+        if (/\bqa\b/i.test(sentence) && (analyzePassFractions(sentence).hasPartial || /\bfail(?:ed|ing|ures?|s)?\b/i.test(sentence))) continue;
+        if (SUBMISSION_PREP_INCOMPLETE_RE.test(sentence) || SUBMISSION_UNSUBMITTED_RE.test(sentence)) continue;
+        if (GLOBAL_ROLLOUT_MILESTONE_RE.test(sentence) && globalRolloutConfirmed) continue;
+        if (/^all\s+checks\s+are\s+complete/i.test(sentence)) continue;
+        const label = cleanLine(
+          sentence
+            .replace(/\b(?:is|are|remains?|still|currently)\s+(?:in\s+progress|pending|open|not\s+yet\s+started|unfinished|incomplete|wip|todo|blocked)\b.*$/i, "")
+            .replace(/\b(?:in\s+progress|pending|not\s+yet\s+started|wip|todo)\b.*$/i, "")
+            .replace(/[:;,.\-–—\s]+$/, "") || sentence,
+          72
+        );
+        if (!label || label.length < 4) continue;
+        const k = label.toLowerCase();
+        if (!milestoneMap.has(k)) {
+          milestoneMap.set(k, {
+            id: `ms_prose_${shortHash(k)}`,
+            label,
+            detail: cleanLine(sentence, 160),
+            status: "open",
+            source: "prose"
+          });
+        }
+      }
+    }
+  }
+  if (globalRolloutConfirmed) {
+    for (const [k, ms] of milestoneMap.entries()) {
+      if (ms.status === "open" && GLOBAL_ROLLOUT_MILESTONE_RE.test(`${ms.label} ${ms.detail ?? ""}`)) {
+        milestoneMap.set(k, { ...ms, status: "done", detail: "Global feature flag rollout confirmed complete." });
+      }
+    }
+  }
   // When a subsequent report explicitly declares affirmative full goal completion
   // without naming any open/blocked milestone, reconcile previously open or
   // resolved owner-blocked milestones to done.
@@ -1206,7 +1275,7 @@ export function evaluateGoalCompletion(
     // 3c. QA passed cleanly AGAINST A DEPLOYED BUILD (current or build-bound persisted verification) with no unresolved failures!
     //     Require the linked PR (if any) to be merged and no non-rollout open milestones left before completing or prompting global rollout.
     if (prSatisfiesShipping && storeSubmissionSatisfied && qaVerified && deployed && !hasUnresolvedQaBugs && nonGlobalOpenMilestones.length === 0 && !proseHasUnfinishedWork) {
-      if (contract.featureFlagRollout || globalRolloutMilestones.length > 0) {
+      if ((contract.featureFlagRollout || globalRolloutMilestones.length > 0) && !globalRolloutDone) {
         if (reportOnlyScope || localOnlyScope) {
           return {
             verdict: "waiting",
@@ -1266,13 +1335,17 @@ export function evaluateGoalCompletion(
       || contract.prRef
       || /\b(?:pr\s*#?\d+|pull\s+request|(?:open|create|submit|file|raise|merge)\s+(?:a\s+|an\s+|the\s+|this\s+)?pr\b|merge\s+it\b)\b/i.test(`${contract.goal ?? ""} ${effectiveText}`)
     );
-    const noPrAuthorizedDeploy = contract.workflowKind === "ship_and_qa"
+    const isExplicitNoPrDeployGoal = contract.workflowKind === "ship_and_qa"
       && !hasLinkedOrMentionedPr
-      && deployPermittedForTarget
       && !contract.deployRevoked
-      && !contract.prodDeployRevoked;
+      && !contract.prodDeployRevoked
+      && openMilestones.length === 0
+      && (
+        deployPermittedForTarget
+        || (/\b(?:deploy|redeploy|roll\s*out|release|ship)\b/i.test(contract.goal ?? "") && !/\bpost[- ]?deploy\b/i.test(contract.goal ?? ""))
+      );
     const readyForDeployStage = prMerged
-      || noPrAuthorizedDeploy
+      || isExplicitNoPrDeployGoal
       || (contract.workflowKind === "store_submission" && contract.requiresShipping && storeSubmissionSatisfied && !pr?.state);
     if (readyForDeployStage && !deployed && !localOnlyScope) {
       if (reportOnlyScope) {
@@ -1297,17 +1370,24 @@ export function evaluateGoalCompletion(
             : "authorized deployment and QA steps remain"
         });
       }
+      const deployLead = prMerged
+        ? `PR merged for "${cleanLine(contract.title, 60)}".`
+        : `"${cleanLine(contract.title, 60)}":`;
       return {
         verdict: "awaiting_owner_gate",
         currentStage: "deploy",
         ownerGate: "deploy_approval",
         openMilestones,
         blockedReason: contract.requiresProdDeploy
-          ? `PR merged for "${cleanLine(contract.title, 60)}". Ready to deploy to production and run QA?`
-          : `PR merged for "${cleanLine(contract.title, 60)}". Ready to deploy and run QA?`,
-        reason: contract.requiresProdDeploy
-          ? "PR merged; awaiting explicit owner sign-off to deploy to production before QA"
-          : "PR merged; awaiting owner sign-off to deploy before QA",
+          ? `${deployLead} Ready to deploy to production and run QA?`
+          : `${deployLead} Ready to deploy and run QA?`,
+        reason: prMerged
+          ? (contract.requiresProdDeploy
+            ? "PR merged; awaiting explicit owner sign-off to deploy to production before QA"
+            : "PR merged; awaiting explicit owner sign-off to deploy before QA")
+          : (contract.requiresProdDeploy
+            ? "awaiting explicit owner sign-off to deploy to production before QA"
+            : "awaiting explicit owner sign-off to deploy before QA"),
         ownerBlocker: true
       };
     }

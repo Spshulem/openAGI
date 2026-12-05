@@ -3720,3 +3720,69 @@ test("PR #459 Round 36 regressions: no-PR authorized deploy advances cleanly, wh
   assert.equal(cStaging.qaConfirmed, true);
   assert.equal(evaluateGoalCompletion(cStaging, stagingQaThread, { pr: prMerged }).verdict, "verified_done");
 });
+
+test("PR #459 Round 37 regressions: persist unfinished prose work across reports, reconcile confirmed rollout milestones, and surface deploy_approval for conditional no-PR deploy goals", () => {
+  const prMerged = { ref: "acme/app#1370", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+
+  // 1. Unfinished prose work ("Documentation in progress.") persists across a subsequent report
+  //    that only mentions staging QA ("QA passed cleanly on staging."), then resolves once docs complete!
+  const proseTurn1 = {
+    key: "paseo:srv_local.r37_prose_persist",
+    title: "Fix parser, update docs, deploy, QA",
+    agentStatus: "idle",
+    lastUserText: "Fix the parser, update documentation, deploy to staging, and QA.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly. Documentation in progress."
+  };
+  const c1 = deriveGoalContract(proseTurn1, { pr: prMerged });
+  assert.equal(evaluateGoalCompletion(c1, proseTurn1, { pr: prMerged }).verdict, "continue_goal");
+  const proseTurn2 = {
+    ...proseTurn1,
+    lastAgentFull: "QA passed cleanly on staging."
+  };
+  const c2 = deriveGoalContract(proseTurn2, { existingContract: c1, pr: prMerged });
+  const v2 = evaluateGoalCompletion(c2, proseTurn2, { pr: prMerged });
+  assert.equal(v2.verdict, "continue_goal", "persisted unfinished prose requirement must not vanish on unrelated subsequent report");
+  assert.equal(v2.nextStage, "remaining_milestones");
+  const proseTurn3 = {
+    ...proseTurn1,
+    lastAgentFull: "Documentation updated and complete."
+  };
+  const c3 = deriveGoalContract(proseTurn3, { existingContract: c2, pr: prMerged });
+  assert.equal(evaluateGoalCompletion(c3, proseTurn3, { pr: prMerged }).verdict, "verified_done", "completing the persisted prose requirement completes the goal");
+
+  // 2. Confirmed global rollout ("Enabled feature flag globally.") reconciles previously pending
+  //    "- **Enable feature flag globally:** pending." milestone and returns verified_done (not global_flag_rollout again)!
+  const rollTurn1 = {
+    key: "paseo:srv_local.r37_rollout_reconcile",
+    title: "Ship feature behind flag",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging, QA, and enable feature flag globally after I approve.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging.\n- **Enable feature flag globally:** pending."
+  };
+  const cr1 = deriveGoalContract(rollTurn1, { pr: prMerged });
+  assert.equal(evaluateGoalCompletion(cr1, rollTurn1, { pr: prMerged }).ownerGate, "global_flag_rollout");
+  const rollTurn2 = {
+    ...rollTurn1,
+    lastAgentFull: "Enabled feature flag globally."
+  };
+  const cr2 = deriveGoalContract(rollTurn2, { existingContract: cr1, pr: prMerged });
+  assert.equal(cr2.globalRolloutConfirmed, true);
+  const vr2 = evaluateGoalCompletion(cr2, rollTurn2, { pr: prMerged });
+  assert.equal(vr2.verdict, "verified_done", "confirmed global rollout must reconcile pending rollout milestone instead of re-asking approval");
+
+  // 3. Conditional no-PR deployment goal ("Deploy the backend to production only after I approve, and QA.")
+  //    surfaces deploy_approval gate instead of stalling in waiting!
+  const condNoPrThread = {
+    key: "paseo:srv_local.r37_cond_nopr_deploy",
+    title: "Production backend deploy",
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to production only after I approve, and QA.",
+    lastAgentFull: "All checks are complete."
+  };
+  const cCond = deriveGoalContract(condNoPrThread);
+  assert.equal(cCond.requiresProdDeploy, true);
+  assert.equal(cCond.prodDeployAuthorized, false);
+  const vCond = evaluateGoalCompletion(cCond, condNoPrThread);
+  assert.equal(vCond.verdict, "awaiting_owner_gate", "conditional no-PR deployment goal must reach deploy_approval gate");
+  assert.equal(vCond.ownerGate, "deploy_approval");
+});
