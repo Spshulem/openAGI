@@ -24,7 +24,7 @@ export const PEER_AGENT_WAIT_PATTERNS = Object.freeze([
 ]);
 
 const PEER_AGENT_MENTION_RE = new RegExp(String.raw`\b${PEER_AGENT_NOUN_SRC}\b`, "i");
-const PEER_AGENT_RESOLVE_SUBJECT_RE = new RegExp(String.raw`\b(?:it|they|both|all(?:\s+of\s+them)?|which|who|the\s+(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}|that\s+${PEER_AGENT_NOUN_SRC})\b`, "i");
+const PEER_AGENT_RESOLVE_SUBJECT_RE = new RegExp(String.raw`\b(?:it|they|both|all(?:\s+of\s+them)?|which|who|(?:(?:the|that)\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC})\b`, "i");
 const PEER_AGENT_PLURAL_RESOLVE_RE = /\b(?:they|both|all(?:\s+of\s+them)?|(?:the|both|all)\s+(?:agents|subagents|sessions|coordinators))\b/i;
 const PEER_AGENT_RESOLVE_VERB_RE = /\b(?:already\s+|now\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed|came\s+back\s+up|is\s+(?:done|finished|complete(?:d)?|ready|back\s+up)|are\s+(?:done|finished|complete(?:d)?|ready|back\s+up)|(?:has|have)\s+(?:now\s+|already\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed))\b/i;
 const PEER_AGENT_STILL_ACTIVE_RE = /(?:\b(?:until|will|still|if|unless|assuming|provided|should|would|could|might|may|must|probably|hopefully|soon|going\s+to|plan(?:s|ning)?\s+to|expected\s+to|supposed\s+to|likely\s+to|estimated\s+to|await(?:s|ing)?|wait(?:s|ing)?\s+(?:for|on)|(?:is|are|was|were|remains?|stay(?:s|ing)?)\s+(?:still\s+)?(?:running|in\s+progress)|in\s+progress)\b|['’]ll\b)/i;
@@ -90,7 +90,12 @@ function isPeerWaitResolutionFragment(fragment) {
   }
   if (PEER_AGENT_STILL_ACTIVE_RE.test(s) || PEER_AGENT_FUTURE_CONDITIONAL_RE.test(s)) return false;
   if (PEER_AGENT_NEGATED_RESOLVE_RE.test(s)) return false;
-  return PEER_AGENT_RESOLVE_SUBJECT_RE.test(s) && PEER_AGENT_RESOLVE_VERB_RE.test(s);
+  const verbRe = new RegExp(PEER_AGENT_RESOLVE_VERB_RE.source, "gi");
+  for (const vm of s.matchAll(verbRe)) {
+    const beforeVerb = s.slice(0, vm.index);
+    if (PEER_AGENT_RESOLVE_SUBJECT_RE.test(beforeVerb)) return true;
+  }
+  return false;
 }
 
 export function isWaitingOnPeerAgent(text) {

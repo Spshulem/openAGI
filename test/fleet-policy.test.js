@@ -2269,4 +2269,14 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
   const ciWaitClassified = classifyThread(completedPeerThenCi, { now: NOW });
   assert.equal(ciWaitClassified.state, "waiting-ci");
   assert.equal(ciWaitClassified.wait?.source, "text", "pronoun wait after completed peer + CI must stay a CI text wait");
+
+  // Named peer completion without a leading article ("Remote-dev agent replied.") resolves the wait.
+  const bareNamedReply = makeThread({
+    key: "paseo:srv.bare-named-reply",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the remote-dev agent. Remote-dev agent replied. Next: run the check on #11155."
+  });
+  assert.notEqual(classifyThread(bareNamedReply, { now: NOW }).wait?.source, "peer", "bare named peer reply without leading article must resolve wait");
 });
