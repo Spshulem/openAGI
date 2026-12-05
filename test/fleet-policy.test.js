@@ -2054,4 +2054,33 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
   const workerDec = run(workerThread, { pr: failedPr }).decision;
   assert.equal(workerDec.action, "nudge");
   assert.equal(workerDec.playbook, "ci-finished");
+
+  // A thread remembered in blockedKeys.bb3 that handed cleanup to a peer agent must NOT get infra-recovered from decideInfra()!
+  const bb3PeerThread = makeThread({
+    key: "conductor:bb3_peer",
+    lastUserAt: ago(90 * MIN),
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the remote-dev agent to finish cleanup.",
+    prRefs: [],
+    branch: null,
+    prLookedUp: true
+  });
+  const bb3PeerClassified = classifyThread(bb3PeerThread, { pr: null, localGit: cleanGit, now: NOW, config });
+  assert.equal(bb3PeerClassified.state, "waiting-ci");
+  assert.equal(bb3PeerClassified.wait?.source, "peer");
+  const infraDecs = decideInfra(
+    { bb3: { reachable: true, diskFreeGb: 90, queueDepth: 0, up: true }, lb: { up: true } },
+    {
+      threads: [{ thread: bb3PeerThread, classified: bb3PeerClassified, ledger: {}, pr: null }],
+      blockedKeys: { bb3: [bb3PeerThread.key] },
+      ledger: { infraDown: { bb3: true } },
+      playbooks,
+      config,
+      now: NOW,
+      mode: "auto",
+      manager
+    }
+  );
+  assert.equal(infraDecs.some((d) => d.threadKey === bb3PeerThread.key && d.playbook === "infra-recovered"), false, "decideInfra must exclude peer-wait threads from remembered infra-recovered nudges");
 });

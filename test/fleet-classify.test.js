@@ -810,4 +810,10 @@ test("classifyThread recognizes peer/remote-dev agent waits without misclassifyi
     lastAgentText: "I was waiting on the remote-dev agent. It has finished running the cleanup. Next: run the check on #11155."
   });
   assert.notEqual(classify(finishedRunning, { pr: null }).state, "waiting-ci");
+
+  // Same-sentence relative-clause resolution ("...agent, which has now finished the cleanup.") MUST resolve the peer wait!
+  const sameSentenceResolved = makeThread({
+    lastAgentText: "I was waiting on the remote-dev agent, which has now finished the cleanup. Next: run the check on #11155."
+  });
+  assert.notEqual(classify(sameSentenceResolved, { pr: null }).state, "waiting-ci");
 });

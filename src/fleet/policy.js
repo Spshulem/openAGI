@@ -1425,7 +1425,8 @@ function recoveryNudges(kind, { threads, playbooks, config, now, mode, infra, re
 // log rows that marked it may have aged out). Remembered threads that now ask
 // the owner, wait on the owner, or are done are left alone.
 function recoverable(kind, classified, remembered) {
-  const { state, infraKind } = classified;
+  const { state, infraKind, wait } = classified;
+  if (state === "waiting-ci" && wait?.source === "peer") return false;
   if ((state === "infra-blocked" || state === "waiting-ci") && infraKind === kind) return true;
   if (!remembered) return false;
   if (state === "pr-not-ready" || state === "idle-no-pr" || state === "stopped") return true;

@@ -19,10 +19,18 @@ export const PEER_AGENT_WAIT_PATTERNS = Object.freeze([
 ]);
 
 const PEER_AGENT_MENTION_RE = new RegExp(String.raw`\b${PEER_AGENT_NOUN_SRC}\b`, "i");
-const PEER_AGENT_RESOLVE_SUBJECT_RE = new RegExp(String.raw`\b(?:it|they|the\s+(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}|that\s+${PEER_AGENT_NOUN_SRC})\b`, "i");
-const PEER_AGENT_RESOLVE_VERB_RE = /\b(?:already\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed|came\s+back\s+up|is\s+(?:done|finished|complete(?:d)?|ready|back\s+up))\b/i;
+const PEER_AGENT_RESOLVE_SUBJECT_RE = new RegExp(String.raw`\b(?:it|they|which|who|the\s+(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}|that\s+${PEER_AGENT_NOUN_SRC})\b`, "i");
+const PEER_AGENT_RESOLVE_VERB_RE = /\b(?:already\s+|now\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed|came\s+back\s+up|is\s+(?:done|finished|complete(?:d)?|ready|back\s+up)|has\s+(?:now\s+|already\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed))\b/i;
 const PEER_AGENT_STILL_ACTIVE_RE = /\b(?:when|once|until|will|still|(?:is|are|was|were|remains?|stay(?:s|ing)?)\s+(?:still\s+)?(?:running|in\s+progress)|in\s+progress)\b/i;
 const PEER_AGENT_NEGATED_RESOLVE_RE = /\b(?:not(?:\s+yet)?|n['’]t|never|no\s+(?:reply|response|word|update))\b/i;
+
+function isPeerWaitResolutionFragment(fragment) {
+  const s = String(fragment ?? "").trim();
+  if (!s || PEER_AGENT_STILL_ACTIVE_RE.test(s)) return false;
+  if (/\bno\s+longer\s+(?:waiting|blocked)\b/i.test(s)) return true;
+  if (PEER_AGENT_NEGATED_RESOLVE_RE.test(s)) return false;
+  return PEER_AGENT_RESOLVE_SUBJECT_RE.test(s) && PEER_AGENT_RESOLVE_VERB_RE.test(s);
+}
 
 export function isWaitingOnPeerAgent(text) {
   const s = stripMarkdown(String(text ?? "")).trim();
@@ -32,25 +40,31 @@ export function isWaitingOnPeerAgent(text) {
     .map((x) => x.trim())
     .filter(Boolean);
   let lastWaitIdx = -1;
+  let lastWaitTail = "";
   const mentionsPeerAgent = PEER_AGENT_MENTION_RE.test(s);
+  const pronounWaitRe = /\b(?:once|when)\s+it\s+(?:reports?|finishes?|completes?|clears?|notifies?\s+me|tells?\s+me)\b/i;
   for (let i = 0; i < clauses.length; i += 1) {
     const clause = clauses[i];
-    if (
-      PEER_AGENT_WAIT_PATTERNS.some((re) => re.test(clause))
-      || (mentionsPeerAgent && /\b(?:once|when)\s+it\s+(?:reports?|finishes?|completes?|clears?|notifies?\s+me|tells?\s+me)\b/i.test(clause))
-    ) {
+    let matched = null;
+    for (const re of PEER_AGENT_WAIT_PATTERNS) {
+      const m = re.exec(clause);
+      if (m) {
+        matched = m;
+        break;
+      }
+    }
+    if (!matched && mentionsPeerAgent) {
+      matched = pronounWaitRe.exec(clause);
+    }
+    if (matched) {
       lastWaitIdx = i;
+      lastWaitTail = clause.slice(matched.index + matched[0].length);
     }
   }
   if (lastWaitIdx < 0) return false;
+  if (isPeerWaitResolutionFragment(lastWaitTail)) return false;
   for (let i = lastWaitIdx + 1; i < clauses.length; i += 1) {
-    const after = clauses[i];
-    if (PEER_AGENT_STILL_ACTIVE_RE.test(after)) continue;
-    if (/\bno\s+longer\s+(?:waiting|blocked)\b/i.test(after)) return false;
-    if (PEER_AGENT_NEGATED_RESOLVE_RE.test(after)) continue;
-    if (PEER_AGENT_RESOLVE_SUBJECT_RE.test(after) && PEER_AGENT_RESOLVE_VERB_RE.test(after)) {
-      return false;
-    }
+    if (isPeerWaitResolutionFragment(clauses[i])) return false;
   }
   return true;
 }
