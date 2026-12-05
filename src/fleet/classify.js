@@ -18,7 +18,7 @@ const PEER_AGENT_CLAUSE_VERB_RE = /(?:\b(?:wait(?:ing|s|ed)?|will|won['’]?t|re
 const PEER_AGENT_WAIT_NEGATION_RE = /\b(?:no(?:\s+longer)?|neither|none|not|never|without|stopped|won['’]?t|will\s+not|doesn['’]?t|does\s+not|don['’]?t|do\s+not|isn['’]?t|is\s+not|aren['’]?t|are\s+not)\b/i;
 
 export const PEER_AGENT_WAIT_PATTERNS = Object.freeze([
-  new RegExp(String.raw`\b(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\b[^.?!\n]{0,60}\bwill\s+(?:tell|notify|ping|alert|update|message|report\s+back(?:\s+to)?|let)\s+(?:me|us)\b`, "i"),
+  new RegExp(String.raw`\b(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\b[^.?!\n]{0,60}\bwill\s+(?:(?:tell|notify|ping|alert|update|message|let)\s+(?:me|us)|report\s+back(?:\s+to\s+(?:me|us))?|reply|respond)\b`, "i"),
   new RegExp(String.raw`(?<!\b(?:not|no longer|never|don['’]?t|do not|isn['’]?t|is not|stopped|won['’]?t|will not)\s+)\bwait(?:ing)?\s+(?:on|for)\s+(?:the\s+|a\s+|an\s+|another\s+|other\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\b`, "i"),
   new RegExp(String.raw`\b(?:once|when)\s+(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\s+(?:report(?:s)?|finish(?:es)?|complete(?:s)?|respond(?:s)?|repl(?:y|ies)|tell(?:s)?\s+(?:me|us)|notif(?:y|ies)\s+(?:me|us)|let(?:s)?\s+(?:me|us)\s+know)\b`, "i")
 ]);

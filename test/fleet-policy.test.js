@@ -2320,4 +2320,16 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
     lastAgentText: "I was waiting on the remote-dev agent. It has finished the cleanup, so I'll run the check on #11155 next."
   });
   assert.notEqual(classifyThread(completedThenNextStep, { now: NOW }).wait?.source, "peer", "affirmative completion before ', so I'll...' must resolve peer wait");
+
+  // Intransitive "will report back" without explicit "to me" still registers as a peer wait.
+  const intransitiveReportBack = makeThread({
+    key: "paseo:srv.intransitive-report-back",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. The remote-dev agent will report back when the cleanup is done."
+  });
+  const intransClassified = classifyThread(intransitiveReportBack, { now: NOW });
+  assert.equal(intransClassified.state, "waiting-ci", "intransitive 'will report back' must stay waiting-ci");
+  assert.equal(intransClassified.wait?.source, "peer");
 });
