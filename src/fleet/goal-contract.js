@@ -812,8 +812,9 @@ function applyOwnerInstructionTurn(state, text, { atMs = 0, prevDeployApprovedMs
   else if (hasStop) next.ownerStoppedContinuation = true;
 
   const explicitRefusal = hasExplicitDeployRefusal(s);
+  const explicitStagingOnlyPhrase = STAGING_ONLY_SCOPE_RE.test(s);
   const hasNoDeploy = NO_DEPLOY_APPROVED_RE.test(s) || explicitRefusal.refusedGeneral;
-  const hasStagingOnly = STAGING_ONLY_SCOPE_RE.test(s) || explicitRefusal.refusedProd;
+  const hasStagingOnly = explicitStagingOnlyPhrase || explicitRefusal.refusedProd;
   const revokesDeploy = next.localOnly || next.reportOnly || (hasNoDeploy && afterGateApproval);
   const authorizesDeploy = !next.localOnly && !next.reportOnly && !hasNoDeploy
     && (isBaseline || strictlyAfterGateApproval)
@@ -827,6 +828,7 @@ function applyOwnerInstructionTurn(state, text, { atMs = 0, prevDeployApprovedMs
     next.deployAuthorized = false;
     next.prodDeployRevoked = true;
     next.prodDeployAuthorized = false;
+    if (explicitStagingOnlyPhrase) next.stagingOnlyNarrowed = true;
   } else {
     if (authorizesDeploy) {
       next.deployRevoked = false;
@@ -835,9 +837,11 @@ function applyOwnerInstructionTurn(state, text, { atMs = 0, prevDeployApprovedMs
     if (hasStagingOnly) {
       next.prodDeployRevoked = true;
       next.prodDeployAuthorized = false;
+      if (explicitStagingOnlyPhrase) next.stagingOnlyNarrowed = true;
     } else if (authorizesProdDeploy) {
       next.deployRevoked = false;
       next.prodDeployRevoked = false;
+      next.stagingOnlyNarrowed = false;
       next.deployAuthorized = true;
       next.prodDeployAuthorized = true;
     }
@@ -1292,6 +1296,7 @@ export function deriveGoalContract(
       ownerStoppedContinuation: false,
       deployRevoked: false,
       prodDeployRevoked: false,
+      stagingOnlyNarrowed: false,
       deployAuthorized: false,
       prodDeployAuthorized: false
     }
@@ -1301,6 +1306,7 @@ export function deriveGoalContract(
       ownerStoppedContinuation: Boolean(existingContract.ownerStoppedContinuation),
       deployRevoked: Boolean(existingContract.deployRevoked),
       prodDeployRevoked: Boolean(existingContract.prodDeployRevoked),
+      stagingOnlyNarrowed: Boolean(existingContract.stagingOnlyNarrowed),
       deployAuthorized: Boolean(existingContract.deployAuthorized || prevDeployApprovedMs > 0),
       prodDeployAuthorized: Boolean(existingContract.prodDeployAuthorized)
     };
@@ -1327,25 +1333,34 @@ export function deriveGoalContract(
     ownerStoppedContinuation,
     deployRevoked,
     prodDeployRevoked,
+    stagingOnlyNarrowed,
     prodDeployAuthorized,
     deployAuthorized
   } = scopeState;
   const deployApprovedAt = (goalChanged || deployRevoked) ? null : (existingContract?.deployApprovedAt ?? null);
   const prodTargetScopeText = [deployScopeText, ownerTextIsFreshForGoal ? (freshOwnerTurnsText || latestOwnerText) : ""].filter(Boolean).join("\n");
-  const requiresProdDeploy = goalChanged
-    ? hasAffirmativeSentenceMatch(deployScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE)
-    : Boolean(existingContract?.requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE));
-  const requiresStagingDeploy = goalChanged
-    ? hasAffirmativeSentenceMatch(deployScopeText, STAGING_DEPLOY_TARGET_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
-    : Boolean(existingContract?.requiresStagingDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, STAGING_DEPLOY_TARGET_RE, WORKFLOW_PROHIBITED_PREFIX_RE));
+  const requiresProdDeploy = stagingOnlyNarrowed
+    ? false
+    : (goalChanged
+      ? hasAffirmativeSentenceMatch(deployScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE)
+      : Boolean(existingContract?.requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE)));
+  const requiresStagingDeploy = stagingOnlyNarrowed
+    ? true
+    : (goalChanged
+      ? hasAffirmativeSentenceMatch(deployScopeText, STAGING_DEPLOY_TARGET_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+      : Boolean(existingContract?.requiresStagingDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, STAGING_DEPLOY_TARGET_RE, WORKFLOW_PROHIBITED_PREFIX_RE)));
   const prodQaTargetRe = /\b(?:qa|verify|verification|smoke[- ]?test|e2e)\b[^.!?\n]{0,50}\b(?:prod(?:uction)?|live)\b|\b(?:existing|current|already[- ]deployed)\s+prod(?:uction)?\s+(?:build|env(?:ironment)?)\b/i;
-  const requiresProdQa = goalChanged
-    ? Boolean(requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE))
-    : Boolean(existingContract?.requiresProdQa || requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE));
+  const requiresProdQa = stagingOnlyNarrowed
+    ? false
+    : (goalChanged
+      ? Boolean(requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE))
+      : Boolean(existingContract?.requiresProdQa || requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE)));
   const stagingQaTargetRe = /\b(?:qa|verify|verification|smoke[- ]?test|e2e)\b[^.!?\n]{0,50}\bstaging\b|\b(?:existing|current|already[- ]deployed)\s+staging\s+(?:build|env(?:ironment)?)\b|\bdeploy(?:\s+(?:it|(?:(?:the|our|this)\s+)?[a-z0-9_.-]+))?\s+to\s+staging\b/i;
-  const requiresStagingQa = goalChanged
-    ? hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE)
-    : Boolean(existingContract?.requiresStagingQa || hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE));
+  const requiresStagingQa = stagingOnlyNarrowed
+    ? true
+    : (goalChanged
+      ? hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE)
+      : Boolean(existingContract?.requiresStagingQa || hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE)));
 
   const requiresShipping = goalChanged
     ? hasAffirmativeSentenceMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
@@ -1941,6 +1956,7 @@ export function deriveGoalContract(
     deployAuthorized,
     deployApprovedAt,
     prodDeployRevoked,
+    stagingOnlyNarrowed,
     prodDeployAuthorized,
     requiresProdDeploy,
     requiresStagingDeploy,
@@ -1979,12 +1995,20 @@ export function deriveGoalContract(
 }
 
 function buildGoalContinuationMessage(contract, { nextStage, openMilestones = [], reason = "", localOnlyScope = false } = {}) {
-  const safeGoal = cleanLine(contract?.goal || contract?.title || "the requested goal", 200);
+  const stagingOnly = Boolean(contract?.stagingOnlyNarrowed && !contract?.prodDeployAuthorized);
+  const rawGoal = cleanLine(contract?.goal || contract?.title || "the requested goal", 200);
+  const safeGoal = stagingOnly && /\bprod(?:uction)?\b/i.test(rawGoal)
+    ? `${cleanLine(contract?.title || "this change", 120)} (narrowed to STAGING ONLY — do NOT deploy to production)`
+    : rawGoal;
   const stageInstructions = {
     implement_and_verify: "You reported a partial code fix, but required verification / CI / PR readiness is not finished yet. Run the relevant tests, open/update the PR, and verify checks pass cleanly.",
     verify_local: "You reported a local fix. Respect the owner's local-only scope (do not push, open a PR, or deploy) and run the relevant local tests/verification to confirm the fix cleanly.",
-    deploy: "The merged change still needs to be deployed per the authorized goal. Complete the deployment step and confirm the new build/version is live before stopping.",
-    qa: "Deployment is live, but QA verification has not been completed yet. Run end-to-end QA against the deployed build and report exact pass/fail evidence.",
+    deploy: stagingOnly
+      ? "The merged change is approved for STAGING ONLY (do NOT deploy to production). Complete the staging deployment and confirm the new staging build is live before stopping."
+      : "The merged change still needs to be deployed per the authorized goal. Complete the deployment step and confirm the new build/version is live before stopping.",
+    qa: stagingOnly
+      ? "Staging deployment is live, but staging QA verification has not been completed yet. Run end-to-end QA against staging ONLY (do NOT deploy to production) and report exact pass/fail evidence."
+      : "Deployment is live, but QA verification has not been completed yet. Run end-to-end QA against the deployed build and report exact pass/fail evidence.",
     fix_qa_bugs: "QA uncovered bugs or failures. Diagnose and fix those bugs, re-verify, and re-run QA until everything passes cleanly.",
     train_and_eval: "The previous sub-step finished, but the overall training/benchmark goal is still incomplete.",
     verify_benchmarks: "Verify all remaining in-scope benchmarks and gates end to end.",
@@ -3097,10 +3121,18 @@ export class GoalContractStore {
       rec.deployApprovedAt = new Date(at).toISOString();
       if (authorizeProdDeploy) {
         rec.prodDeployRevoked = false;
+        rec.stagingOnlyNarrowed = false;
         rec.prodDeployAuthorized = true;
       } else {
         rec.prodDeployRevoked = true;
         rec.prodDeployAuthorized = false;
+        if (STAGING_ONLY_SCOPE_RE.test(String(unblockText ?? ""))) {
+          rec.stagingOnlyNarrowed = true;
+          rec.requiresProdDeploy = false;
+          rec.requiresProdQa = false;
+          rec.requiresStagingDeploy = true;
+          rec.requiresStagingQa = true;
+        }
       }
     }
     rec.status = "active";

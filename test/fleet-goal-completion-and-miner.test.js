@@ -3355,8 +3355,13 @@ test("PR #459 Round 31 regressions: 'Deploy to staging only.' revokes persisted 
   const c2 = deriveGoalContract(narrowed, { existingContract: c1, pr: prMerged });
   assert.equal(c2.prodDeployAuthorized, false, "'Deploy to staging only.' must revoke persisted prodDeployAuthorized");
   assert.equal(c2.prodDeployRevoked, true);
+  assert.equal(c2.stagingOnlyNarrowed, true);
+  assert.equal(c2.requiresProdDeploy, false);
+  assert.equal(c2.requiresStagingDeploy, true);
   const v2 = evaluateGoalCompletion(c2, narrowed, { pr: prMerged });
-  assert.notEqual(v2.verdict, "continue_goal", "narrowed staging-only scope must not emit production deploy continuation");
+  assert.equal(v2.verdict, "continue_goal");
+  assert.equal(v2.nextStage, "deploy");
+  assert.match(v2.continuationMessage, /STAGING ONLY \(do NOT deploy to production\)/i, "narrowed staging-only deploy continuation must explicitly forbid production deployment");
 
   // Neutral follow-up preserves prodDeployAuthorized=false!
   const neutralAfter = { ...narrowed, lastUserAt: "2026-12-05T10:15:00.000Z", lastUserText: "What is the current status?" };
@@ -5918,4 +5923,71 @@ test("PR #459 Round 67 regressions: unrun verification checks hold conditional d
   assert.equal(cdd3.qaConfirmed, true);
   assert.deepEqual(cdd3.qaVerifiedEnvs, ["prod", "staging"]);
   assert.equal(evaluateGoalCompletion(cdd3, dualDep3, { pr: prMerged }).verdict, "verified_done");
+});
+
+test("PR #459 Round 68 regressions: narrowing a production goal to staging-only updates required targets so staging deploy + QA completes cleanly", (t) => {
+  const prMerged = { ref: "acme/app#680", state: "MERGED", headOid: "r68_sha_1", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+
+  // 1. Direct owner message "Deploy to staging only" reconciles required targets so staging deploy + QA finishes as verified_done!
+  const t1 = {
+    key: "paseo:srv_local.r68_narrow_direct",
+    title: "Deploy backend",
+    prRefs: ["acme/app#680"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy the backend to production only after I approve, and QA.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "PR #680 merged into main."
+  };
+  const c1 = deriveGoalContract(t1, { pr: prMerged });
+  assert.equal(c1.requiresProdDeploy, true);
+  assert.equal(evaluateGoalCompletion(c1, t1, { pr: prMerged }).verdict, "awaiting_owner_gate");
+
+  const t2 = {
+    ...t1,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "Deploy to staging only.",
+    lastAgentAt: "2026-12-05T10:15:00.000Z",
+    lastAgentFull: "Deployed the backend to staging. QA passed cleanly on staging."
+  };
+  const c2 = deriveGoalContract(t2, { pr: prMerged, existingContract: c1 });
+  assert.equal(c2.stagingOnlyNarrowed, true);
+  assert.equal(c2.requiresProdDeploy, false, "narrowing to staging-only must clear requiresProdDeploy");
+  assert.equal(c2.requiresProdQa, false, "narrowing to staging-only must clear requiresProdQa");
+  assert.equal(c2.requiresStagingDeploy, true);
+  assert.equal(c2.requiresStagingQa, true);
+  assert.equal(c2.prodDeployAuthorized, false);
+  assert.equal(c2.deployedConfirmed, true);
+  assert.equal(c2.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(c2, t2, { pr: prMerged }).verdict, "verified_done");
+
+  // 2. Answering the deploy_approval gate with the offered "Deploy to staging only" option also narrows targets so staging deploy + QA finishes cleanly!
+  const supDir = tmpDir("openagi-r68-staging-gate-");
+  t.after(() => fs.rmSync(supDir, { recursive: true, force: true }));
+  const gateThread = {
+    ...t1,
+    key: "paseo:srv_local.r68_narrow_gate"
+  };
+  const sup = makeSupervisor(t, supDir, { threads: [gateThread] });
+  const cg1 = sup.goalContracts.syncThread(gateThread, { pr: prMerged });
+  assert.equal(cg1.requiresProdDeploy, true);
+  sup.applyOverride(
+    {
+      threadKey: gateThread.key,
+      dedupeKey: `goal-gate:${gateThread.key}:deploy_approval`,
+      meta: { goalContractId: cg1.id, ownerGate: "deploy_approval" },
+      body: "Ready to deploy to production and run QA?"
+    },
+    "Deploy to staging only"
+  );
+  const gateThreadDone = {
+    ...gateThread,
+    lastAgentAt: "2026-12-05T10:20:00.000Z",
+    lastAgentFull: "Deployed the backend to staging. QA passed cleanly on staging."
+  };
+  const cg2 = sup.goalContracts.syncThread(gateThreadDone, { pr: prMerged });
+  assert.equal(cg2.stagingOnlyNarrowed, true);
+  assert.equal(cg2.requiresProdDeploy, false);
+  assert.equal(cg2.prodDeployAuthorized, false);
+  assert.equal(evaluateGoalCompletion(cg2, gateThreadDone, { pr: prMerged }).verdict, "verified_done");
 });
