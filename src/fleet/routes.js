@@ -209,6 +209,19 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
   // showed and the hub can tell at send time whether it is still that one.
   const state = () => withCardRevisions(supervisor.getState());
 
+  // A card act or Admin Merge on a card that is no longer open: still a
+  // 404, saying what closed it and which open card for that PR replaced it.
+  function closedCard(cardId) {
+    let closed = null;
+    try { closed = typeof supervisor.closedCardDetail === "function" ? supervisor.closedCardDetail(cardId) : null; } catch { closed = null; }
+    return fail(404, closed?.detail ?? "Card or question is no longer open.", {
+      code: "closed",
+      ...(closed?.reason ? { reason: closed.reason } : {}),
+      ...(closed?.replacedBy ? { replacedBy: closed.replacedBy } : {}),
+      state: state()
+    });
+  }
+
   async function handleQuestion(id, readBody, sendOptions) {
     const body = await readObject(readBody);
     if (!body) return fail(400, "Send a JSON object: { answer }, { reply }, { dismiss: true } or { reopen: true }.");
@@ -518,9 +531,11 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           const verifiedOnly = ["true", "1"].includes(url?.searchParams?.get("verifiedOnly") ?? "");
           const verifiedSince = url?.searchParams?.get("verifiedSince") ?? "";
           const verifiedAfterId = String(url?.searchParams?.get("verifiedAfterId") ?? "").slice(0, 200);
+          const rawOffset = Number(url?.searchParams?.get("offset") ?? 0);
+          const offset = Number.isInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
           const limit = Number(url?.searchParams?.get("limit") ?? 50);
-          if (project.length > 160 || theme.length > 120 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
-            return fail(400, "Pass project up to 160 chars, theme up to 120 chars, and limit of 1-100.");
+          if (project.length > 160 || theme.length > 120 || !Number.isInteger(limit) || limit < 1 || limit > 200) {
+            return fail(400, "Pass project up to 160 chars, theme up to 120 chars, and limit of 1-200.");
           }
           return ok(await supervisor.getActiveWork({
             project: project.trim() || null,
@@ -529,6 +544,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             includeDone,
             ...(verifiedOnly ? { verifiedOnly } : {}),
             ...(verifiedOnly && Number.isFinite(Date.parse(verifiedSince)) ? { verifiedSince, ...(verifiedAfterId ? { verifiedAfterId } : {}) } : {}),
+            offset,
             limit
           }));
         }
@@ -842,10 +858,43 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         }
         const statusParam = url.searchParams.get("status") || null;
         const hostParam = url.searchParams.get("host") || null;
+        const repoParam = url.searchParams.get("repo") || null;
+        const queryParam = url.searchParams.get("query") || null;
         const includeArchived = url.searchParams.get("includeArchived") === "1" || url.searchParams.get("includeArchived") === "true";
+        const rawOffset = Number(url.searchParams.get("offset") ?? 0);
+        const offset = Number.isInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
         const rawLimit = Number(url.searchParams.get("limit"));
         const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(200, rawLimit) : 60;
-        return ok(await supervisor.getSessionLifecycleAudit({ status: statusParam, host: hostParam, includeArchived, limit }));
+        return ok(await supervisor.getSessionLifecycleAudit({ status: statusParam, host: hostParam, repo: repoParam, query: queryParam, includeArchived, offset, limit }));
+      }
+      if (parts.length === 2 && parts[0] === "prs" && parts[1] === "audit") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (typeof supervisor.auditOpenPrs !== "function") {
+          return fail(503, "Open PR audit is not available.");
+        }
+        try {
+          const scope = url.searchParams.get("scope") || "mine";
+          const repo = url.searchParams.get("repo") || null;
+          const org = url.searchParams.get("org") || null;
+          const author = url.searchParams.get("author") || null;
+          const status = url.searchParams.get("status") || null;
+          const query = url.searchParams.get("query") || null;
+          const onlyOrphaned = url.searchParams.get("onlyOrphaned") === "1" || url.searchParams.get("onlyOrphaned") === "true";
+          const rawHasAgent = url.searchParams.get("hasAgent");
+          const hasAgent = rawHasAgent === "true" || rawHasAgent === "1"
+            ? true
+            : (rawHasAgent === "false" || rawHasAgent === "0" ? false : null);
+          const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+          const rawOffset = Number(url.searchParams.get("offset") ?? 0);
+          const offset = Number.isInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
+          const rawLimit = Number(url.searchParams.get("limit"));
+          const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(200, rawLimit) : 50;
+          return ok(await supervisor.auditOpenPrs({ scope, repo, org, author, status, onlyOrphaned, hasAgent, query, refresh, offset, limit }));
+        } catch (err) {
+          const msg = String(err?.message ?? "Open PR audit failed.").slice(0, 240);
+          const statusCode = /GitHub not queried|rate limit|timed out/i.test(msg) ? 503 : 400;
+          return fail(statusCode, msg);
+        }
       }
       if (parts.length === 2 && parts[0] === "sessions" && parts[1] === "tag") {
         if (method !== "POST") return fail(405, "Use POST.");
@@ -967,7 +1016,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             return fail(409, outcome.detail ?? "This decision changed or was already answered. Nothing was sent.",
               { code: "stale", reason: outcome.reason ?? "resolved", sent: false, state: state() });
           }
-          if (!outcome) return fail(404, "Card or question is no longer open.", { state: state() });
+          if (!outcome) return closedCard(cardId);
           return ok({ result: outcome, state: state() });
         };
         const work = (async () => {
@@ -1021,7 +1070,7 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           if (!consent) return fail(400, "Send { preview: true } first, then { consent } exactly as the preview returned it.");
           outcome = await supervisor.adminMergeCard(cardId, { initiator: "owner", consent });
         }
-        if (!outcome) return fail(404, "Card or question is no longer open.", { state: state() });
+        if (!outcome) return closedCard(cardId);
         return ok({ result: outcome, state: state() });
       }
       if (parts.length === 1 && parts[0] === "state") {

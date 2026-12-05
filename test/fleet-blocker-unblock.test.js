@@ -15,6 +15,7 @@ import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { diagnoseAgentBlocker } from "../src/fleet/watchdog.js";
 import {
   extractBlockerSignals,
+  findPastResolutionHint,
   findUnblockingSiblings,
   planBlockerUnblock
 } from "../src/fleet/blocker-unblock.js";
@@ -1823,4 +1824,1171 @@ test("PR #458 Round 7 regressions: blocked-consumer conversational prRefs never 
   await wallSup.tick({ reason: "test" });
   assert.equal(runModelCalls, 0, "verified owner-wall alert must be excluded from reviewOpenQuestions() batch");
   assert.equal(wallPushed.length, 1, "verified owner-wall alert must push immediately even with background review enabled");
+});
+
+test("Spencer's BuildBot3/remote-dev screenshot flow: cross-agent handoff & infra-blocked coordinate with cross-host sibling, inject past precedents, enrich sibling ask, and auto-resume once cleared", async (t) => {
+  let clock = Date.parse("2026-12-05T03:00:00.000Z");
+  const dir = makeTempDir(t, "openagi-bb3-screenshot-");
+
+  // 1. Message BEFORE the 4:29 PM blind keep-alive ("The BuildBot3 cleanup is running...
+  //    The remote-dev agent will tell me when the disk is freed and the queue is moving again.
+  //    I'll start the check on #11155 then.") must be diagnosed as a cross-agent dependency-blocker,
+  //    NOT idle-no-pr / keep-alive!
+  const preKeepAliveText = [
+    "The BuildBot3 cleanup is running, with the `paseo-attachments-*` folders kept.",
+    "The remote-dev agent will tell me when the disk is freed and the queue is moving again.",
+    "I'll start the check on #11155 then."
+  ].join(" ");
+  const qaThreadBefore = {
+    key: "paseo:srv_mac.6ab481a3-12d4-5067-bcb3-76322dfb1083",
+    kind: "paseo",
+    id: "6ab481a3-12d4-5067-bcb3-76322dfb1083",
+    title: "Sales Product Flows QA",
+    repo: "Spshulem/openAGI",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 40 * MIN).toISOString(),
+    lastUserText: "Run QA check on #11155",
+    lastAgentAt: new Date(clock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 10 * MIN).toISOString(),
+    lastAgentText: preKeepAliveText,
+    lastAgentFull: preKeepAliveText,
+    meta: { serverId: "srv_mac", isLocalHost: true }
+  };
+
+  const diagBefore = diagnoseAgentBlocker(qaThreadBefore, { now: clock });
+  assert.equal(diagBefore?.kind, "dependency-blocker", "waiting on remote-dev BuildBot3 cleanup must be diagnosed as dependency-blocker");
+  assert.equal(diagBefore?.waitingOnSibling, true);
+
+  // Cross-host standing owner discovery: Mac session on repo A blocked on BuildBot3 MUST find
+  // `remote-dev: BuildBot3 disk + steel + EKS hardening` living on srv_bb3 in repo B!
+  let remoteDevThread = {
+    key: "paseo:srv_bb3.aacc72de-a862-4c95-8ba4-1443d3c31dfb",
+    kind: "paseo",
+    id: "aacc72de-a862-4c95-8ba4-1443d3c31dfb",
+    title: "remote-dev: BuildBot3 disk + steel + EKS hardening",
+    repo: "buildbetter-app/buildbetter",
+    branch: "feature/report-bbcm-migration",
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 90 * MIN).toISOString(),
+    lastUserText: "Keep BuildBot3 disk above 50 GiB free",
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
+    lastAgentText: "Disk cleanup paused, list ready. Should I resume cleanup (excluding paseo-attachments-*)?",
+    lastAgentFull: "Disk cleanup paused, list ready. Should I resume cleanup (excluding paseo-attachments-*)?",
+    meta: { serverId: "srv_bb3", isLocalHost: true }
+  };
+
+  const { signals, siblings } = findUnblockingSiblings({
+    blockerText: preKeepAliveText,
+    blockedThread: qaThreadBefore,
+    threadsByKey: new Map([
+      [qaThreadBefore.key, qaThreadBefore],
+      [remoteDevThread.key, remoteDevThread]
+    ])
+  });
+  assert.equal(signals.waitingOnSibling, true);
+  assert.ok(signals.domains.includes("buildbot3"));
+  assert.equal(siblings.length, 1, "must discover cross-host standing BuildBot3 owner even across repos");
+  assert.equal(siblings[0].threadKey, remoteDevThread.key);
+
+  // 2. When delegating to a routable idle sibling, past owner precedent AND prior resolved session
+  //    reference are included in the coordination prompt!
+  const planWithHistory = planBlockerUnblock({
+    blockedThread: qaThreadBefore,
+    diagnosis: diagBefore,
+    blockerText: preKeepAliveText,
+    siblings: [{ ...siblings[0], routable: true }],
+    signals,
+    precedents: [{
+      id: "prec_bb3_disk",
+      repo: "*",
+      patternSummary: "BuildBot3 disk cleanup floor 50 GiB",
+      ownerRule: "Clean old BuildBot3 docker/worktree caches while keeping paseo-attachments-* folders intact"
+    }],
+    indexedSessions: [{
+      key: "paseo:srv_bb3.old_disk_fix",
+      title: "BuildBot3 disk reclaim & docker prune",
+      repo: "buildbetter-app/buildbetter",
+      archived: true,
+      outcome: "Freed 180 GiB on BuildBot3 by pruning stale docker layers while keeping paseo-attachments-*",
+      deliverables: ["BuildBot3 disk freed above 50 GiB floor"]
+    }]
+  });
+  assert.equal(planWithHistory.strategy, "delegate_sibling");
+  assert.match(planWithHistory.siblingMessage, /paseo-attachments-\*/i, "sibling unblock prompt must include safe past owner precedent");
+  assert.match(planWithHistory.siblingMessage, /BuildBot3 disk reclaim/i, "sibling unblock prompt must reference prior resolved session");
+
+  // 3. End-to-end Supervisor test with `infra-blocked` ("Still blocked on BuildBot3...") while
+  //    `remote-dev` is paused in `needs-human`:
+  //    - Tick 1: attaches passive watch to `remote-dev`, does NOT send a blind keep-alive to QA chat,
+  //      and enriches `remote-dev`'s Needs You ask with `Unblocks: Sales Product Flows QA`!
+  //    - Tick 2: `remote-dev` replies STILL waiting on permission -> QA chat is NOT prematurely woken!
+  //    - Tick 3: `remote-dev` finishes cleanup and reports BuildBot3 healthy -> QA chat auto-resumes!
+  const qaThreadInfraBlocked = {
+    ...qaThreadBefore,
+    lastAgentText: "Still blocked on BuildBot3; nothing is needed from you. The disk is at 42-52 GiB free, around the 50 GiB floor, while the cleanup runs. The remote-dev agent will tell me when the host takes work again, and I'll run the check on #11155 then.",
+    lastAgentFull: "Still blocked on BuildBot3; nothing is needed from you. The disk is at 42-52 GiB free, around the 50 GiB floor, while the cleanup runs. The remote-dev agent will tell me when the host takes work again, and I'll run the check on #11155 then."
+  };
+
+  let currentThreads = [qaThreadInfraBlocked, remoteDevThread];
+  const delivered = [];
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => currentThreads,
+      executor: {
+        async deliver(args) {
+          delivered.push(args);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; }
+      }
+    }
+  });
+  t.after(() => sup.stop());
+
+  // Tick 1: qaThreadInfraBlocked is `infra-blocked`, remoteDevThread is `needs-human`.
+  await sup.tick({ reason: "test" });
+  const nonContextDelivered = delivered.filter((d) => d.playbook !== "context-request");
+  assert.equal(nonContextDelivered.length, 0, "must not spam blind keep-alive to QA chat or nag needs-human sibling");
+  assert.equal(delivered.filter((d) => d.thread.key === qaThreadInfraBlocked.key).length, 0, "QA chat must receive zero nudges while waiting on sibling");
+  assert.equal(sup.blockerCoordinations.has(qaThreadInfraBlocked.key), true, "infra-blocked QA chat must attach passive watch to owning remote-dev sibling");
+  const openQs = sup.store.openQuestions();
+  const remoteDevAsk = openQs.find((q) => q.threadKey === remoteDevThread.key);
+  assert.ok(remoteDevAsk, "remote-dev sibling should have its own Needs You ask");
+  assert.match(remoteDevAsk.body, /Unblocks:.*Sales Product Flows QA/i, "owning sibling ask must show waiting dependent chat");
+  assert.equal(openQs.filter((q) => q.threadKey === qaThreadInfraBlocked.key).length, 0, "must not spawn duplicate card for infra-blocked chat already linked to owning sibling");
+
+  // Tick 2: remote-dev gets a new permission prompt (still blockedOnOwner) -> QA chat MUST NOT wake up prematurely!
+  clock += 5 * MIN;
+  remoteDevThread = {
+    ...remoteDevThread,
+    agentStatus: "waiting",
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Waiting on bash approval to run cleanup.",
+    meta: { ...remoteDevThread.meta, blockedOnOwner: true }
+  };
+  currentThreads = [qaThreadInfraBlocked, remoteDevThread];
+  await sup.tick({ reason: "test" });
+  assert.equal(delivered.filter((d) => d.thread.key === qaThreadInfraBlocked.key).length, 0, "must not prematurely wake QA chat while remote-dev is still waiting on permission");
+  assert.equal(sup.blockerCoordinations.has(qaThreadInfraBlocked.key), true);
+
+  // Tick 3: remote-dev finishes disk cleanup cleanly -> QA chat auto-resumes!
+  clock += 10 * MIN;
+  remoteDevThread = {
+    ...remoteDevThread,
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again.",
+    lastAgentFull: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again.",
+    meta: { serverId: "srv_bb3", isLocalHost: true }
+  };
+  currentThreads = [qaThreadInfraBlocked, remoteDevThread];
+  await sup.tick({ reason: "test" });
+  const resumed = delivered.filter((d) => d.thread.key === qaThreadInfraBlocked.key && d.playbook === "unblock-dependency");
+  assert.equal(resumed.length, 1, "QA chat must auto-resume once remote-dev finishes disk cleanup");
+  assert.match(resumed[0].message, /remote-dev: BuildBot3 disk/i);
+  assert.equal(sup.blockerCoordinations.has(qaThreadInfraBlocked.key), false);
+});
+
+test("PR #462 Round 2 regressions: scoped conditional resolution, host-only cleanup matching, audit metadata flattening, sibling resolution release before unrelated ask, and disk-full coordination", async (t) => {
+  let clock = Date.parse("2026-12-05T04:00:00.000Z");
+
+  // 1. "Initially origin/main is red. Main is now green and I will run verification next."
+  //    must recognize resolution (NOT falsely reject because of "will run" later in the sentence).
+  const resolvedWithNext = {
+    key: "paseo:srv_1.main_green_next",
+    kind: "paseo",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Initially origin/main is red. Main is now green and I will run verification next.",
+    lastAgentFull: "Initially origin/main is red. Main is now green and I will run verification next."
+  };
+  assert.equal(diagnoseAgentBlocker(resolvedWithNext, { now: clock }), null, "completed main-green followed by 'will run' next step must be resolved");
+
+  // 2. "Blocked because main is red. Disk cleanup is done." must NOT clear a main-red blocker!
+  const unrelatedCleanup = {
+    key: "paseo:srv_1.main_red_disk_done",
+    kind: "paseo",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Blocked because main is red. Disk cleanup is done.",
+    lastAgentFull: "Blocked because main is red. Disk cleanup is done."
+  };
+  const diagMain = diagnoseAgentBlocker(unrelatedCleanup, { now: clock });
+  assert.equal(diagMain?.kind, "dependency-blocker", "unrelated disk cleanup must not clear a red-main blocker");
+
+  // 3. Hybrid search results returning completed metadata under `result.audit` produce pastResolutionHint
+  //    even when replayed through findUnblockingSiblings() first (as FleetSupervisor does)!
+  const auditBlockedThread = { key: "paseo:srv_mac.qa_audit", title: "QA run", repo: "buildbetter-app/buildbetter" };
+  const auditIndexedSessions = [{
+    key: "paseo:srv_bb3.past_done_audit",
+    kind: "paseo",
+    title: "BuildBot3 disk cleanup",
+    repo: "buildbetter-app/buildbetter",
+    archived: false,
+    audit: {
+      status: "done",
+      goal: "Free disk space on BuildBot3",
+      outcome: "Freed 160 GiB on BuildBot3 while keeping paseo-attachments-*",
+      deliverables: ["BuildBot3 disk space restored"]
+    }
+  }];
+  const discoveredForAudit = findUnblockingSiblings({
+    blockerText: "Still blocked on BuildBot3 disk cleanup floor 50 GiB.",
+    blockedThread: auditBlockedThread,
+    indexedSessions: auditIndexedSessions
+  });
+  assert.equal(discoveredForAudit.siblings.length, 0, "completed indexed-only historical session should not be picked as an active sibling");
+  const planFromAudit = planBlockerUnblock({
+    blockedThread: auditBlockedThread,
+    diagnosis: { kind: "dependency-blocker", subkind: "shared-infra", snagLabel: "BuildBot3 disk" },
+    blockerText: "Still blocked on BuildBot3 disk cleanup floor 50 GiB.",
+    siblings: discoveredForAudit.siblings,
+    signals: discoveredForAudit.signals,
+    indexedSessions: auditIndexedSessions
+  });
+  assert.ok(planFromAudit.pastResolutionHint, "non-archived completed session with result.audit metadata must yield pastResolutionHint");
+  assert.equal(planFromAudit.pastResolutionHint.threadKey, "paseo:srv_bb3.past_done_audit");
+
+  // 3b. "after"-prefixed future cleanup condition must stay blocked, while past completed cleanup still resolves.
+  const afterConditional = {
+    key: "paseo:srv_1.after_disk_freed",
+    kind: "paseo",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "The task is blocked on BuildBot3. I will retry after disk is freed.",
+    lastAgentFull: "The task is blocked on BuildBot3. I will retry after disk is freed."
+  };
+  assert.equal(diagnoseAgentBlocker(afterConditional, { now: clock })?.kind, "dependency-blocker", "after-prefixed future cleanup must not resolve blocker");
+  const afterCompleted = {
+    ...afterConditional,
+    key: "paseo:srv_1.after_cleanup_done",
+    lastAgentText: "The task was blocked on BuildBot3. After running cleanup, BuildBot3 is taking work again.",
+    lastAgentFull: "The task was blocked on BuildBot3. After running cleanup, BuildBot3 is taking work again."
+  };
+  assert.equal(diagnoseAgentBlocker(afterCompleted, { now: clock }), null, "past-tense cleanup completion after comma must still resolve blocker");
+
+  // 4 & 5. Disk-full QA session waiting on an active BuildBot3 cleanup owner attaches a coordination
+  //        watch (replacing the duplicate Disk full ask) AND auto-resumes when the sibling reports
+  //        BuildBot3 cleanup finished even if the sibling ends with an unrelated question!
+  const dir = makeTempDir(t, "openagi-r2-diskfull-");
+  const qaDiskFull = {
+    key: "paseo:srv_mac.qa_disk_full",
+    kind: "paseo",
+    id: "qa_disk_full",
+    title: "Sales QA Disk Full",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    error: { kind: "disk-full", text: "ENOSPC: no space left on device" },
+    lastUserAt: new Date(clock - 40 * MIN).toISOString(),
+    lastUserText: "Run QA check on #11155",
+    lastAgentAt: new Date(clock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 10 * MIN).toISOString(),
+    lastAgentText: "BuildBot3 disk cleanup is running; waiting on the remote-dev agent to free disk space.",
+    lastAgentFull: "BuildBot3 disk cleanup is running; waiting on the remote-dev agent to free disk space.",
+    meta: { serverId: "srv_mac", isLocalHost: true }
+  };
+  let cleanupSibling = {
+    key: "paseo:srv_bb3.cleanup_owner",
+    kind: "paseo",
+    id: "cleanup_owner",
+    title: "remote-dev: BuildBot3 disk + steel + EKS hardening",
+    repo: "buildbetter-app/buildbetter",
+    agentStatus: "running",
+    lastUserAt: new Date(clock - 50 * MIN).toISOString(),
+    lastUserText: "Free BuildBot3 disk space",
+    lastAgentAt: new Date(clock - 15 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 2 * MIN).toISOString(),
+    lastAgentText: "Running BuildBot3 disk cleanup now.",
+    lastAgentFull: "Running BuildBot3 disk cleanup now.",
+    meta: { serverId: "srv_bb3", isLocalHost: true }
+  };
+  let liveThreads = [qaDiskFull, cleanupSibling];
+  const delivered = [];
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => liveThreads,
+      executor: {
+        async deliver(args) { delivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => sup.stop());
+
+  // Tick 1: disk-full session enters sibling coordination, attaches watch to active cleanup owner, drops duplicate "Disk full" ask.
+  await sup.tick({ reason: "test" });
+  assert.equal(sup.blockerCoordinations.has(qaDiskFull.key), true, "disk-full session must attach coordination watch to active BuildBot3 sibling");
+  assert.equal(sup.store.openQuestions().filter((q) => q.threadKey === qaDiskFull.key).length, 0, "duplicate disk-full ask should be suppressed while active sibling owns cleanup");
+
+  // Tick 1b (intermediate tick while cleanup is still running): watch stays active and duplicate Disk full ask stays suppressed!
+  clock += 5 * MIN;
+  await sup.tick({ reason: "test" });
+  assert.equal(sup.blockerCoordinations.has(qaDiskFull.key), true, "watch remains active during ongoing disk cleanup");
+  assert.equal(sup.store.openQuestions().filter((q) => q.threadKey === qaDiskFull.key).length, 0, "duplicate disk-full ask must stay suppressed across intermediate watch ticks");
+
+  // Tick 2: cleanup owner finishes freeing BuildBot3 disk AND asks an unrelated follow-up question ("Should I tackle EKS hardening next?").
+  //         QA session must resume immediately instead of being held behind the unrelated EKS question!
+  clock += 10 * MIN;
+  cleanupSibling = {
+    ...cleanupSibling,
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - MIN).toISOString(),
+    lastActivityAt: new Date(clock - MIN).toISOString(),
+    lastAgentText: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again. Should I tackle EKS hardening next?",
+    lastAgentFull: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again. Should I tackle EKS hardening next?"
+  };
+  liveThreads = [qaDiskFull, cleanupSibling];
+  await sup.tick({ reason: "test" });
+  const resumed = delivered.filter((d) => d.thread.key === qaDiskFull.key && d.playbook === "unblock-dependency");
+  assert.equal(resumed.length, 1, "dependent QA session must resume once sibling clears BuildBot3 disk even if sibling asks an unrelated question");
+  assert.equal(sup.blockerCoordinations.has(qaDiskFull.key), false);
+  assert.equal(sup.store.openQuestions().filter((q) => q.threadKey === qaDiskFull.key).length, 0, "disk-full ask must stay suppressed on the successful resume tick too");
+
+  // Tick 3 (unchanged snapshot after watch-based resume): MUST NOT duplicate unblock-dependency!
+  clock += 5 * MIN;
+  await sup.tick({ reason: "test" });
+  assert.equal(delivered.filter((d) => d.thread.key === qaDiskFull.key && d.playbook === "unblock-dependency").length, 1, "watch-based resume must record reply dedupe key so subsequent unchanged tick does not resend");
+  const eksAsk = sup.store.openQuestions().find((q) => q.threadKey === cleanupSibling.key);
+  if (eksAsk) {
+    assert.doesNotMatch(eksAsk.body, /Unblocks:/i, "unrelated follow-up question must not be labeled as blocking already-unblocked QA");
+  }
+
+  // 6. In `propose` mode, passive watch suppresses duplicate disk-full ask during cleanup AND
+  //    surfaces a manual-resume question (clearing the watch) once the sibling finishes cleanup!
+  const propDir = makeTempDir(t, "openagi-r5-propose-");
+  let propClock = Date.parse("2026-12-05T05:00:00.000Z");
+  let propCleanup = {
+    ...cleanupSibling,
+    agentStatus: "running",
+    lastAgentAt: new Date(propClock - 15 * MIN).toISOString(),
+    lastActivityAt: new Date(propClock - 2 * MIN).toISOString(),
+    lastAgentText: "Running BuildBot3 disk cleanup now.",
+    lastAgentFull: "Running BuildBot3 disk cleanup now."
+  };
+  let propThreads = [qaDiskFull, propCleanup];
+  const propSup = new FleetSupervisor({
+    dataDir: propDir,
+    config: {
+      mode: "propose",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => propClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => propThreads,
+      executor: { async deliver() { return { status: "sent", route: "paseo-send" }; }, inFlight: () => [], whenIdle: async () => {} },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => propSup.stop());
+  await propSup.tick({ reason: "test" });
+  assert.equal(propSup.blockerCoordinations.has(qaDiskFull.key), true);
+  assert.equal(propSup.store.openQuestions().filter((q) => q.threadKey === qaDiskFull.key).length, 0);
+  propClock += 10 * MIN;
+  propCleanup = {
+    ...propCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(propClock - MIN).toISOString(),
+    lastActivityAt: new Date(propClock - MIN).toISOString(),
+    lastAgentText: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again.",
+    lastAgentFull: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again."
+  };
+  propThreads = [qaDiskFull, propCleanup];
+  await propSup.tick({ reason: "test" });
+  assert.equal(propSup.blockerCoordinations.has(qaDiskFull.key), false, "propose mode must clear watch once sibling finishes cleanup");
+  const propQs = propSup.store.openQuestions().filter((q) => q.threadKey === qaDiskFull.key);
+  assert.equal(propQs.length, 1, "propose mode must surface a manual-resume question when cleanup finishes");
+  assert.equal(propQs[0].meta?.blockerKind, "dependency-unblocked-manual-resume");
+
+  // 7. Restored free space alone ("BuildBot3 now has 140 GiB free. Should I tackle EKS hardening next?")
+  //    AND pre-completed sibling resolution already present before Tick 1 BOTH resume QA cleanly without attaching a stale watch!
+  const preDir = makeTempDir(t, "openagi-r6-preresolved-");
+  const preClock = Date.parse("2026-12-05T06:00:00.000Z");
+  const preDelivered = [];
+  const preQa = {
+    ...qaDiskFull,
+    lastAgentAt: new Date(preClock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(preClock - 10 * MIN).toISOString()
+  };
+  const preCleanupDone = {
+    ...cleanupSibling,
+    agentStatus: "idle",
+    lastAgentAt: new Date(preClock - 2 * MIN).toISOString(),
+    lastActivityAt: new Date(preClock - 2 * MIN).toISOString(),
+    lastAgentText: "BuildBot3 now has 140 GiB free. Should I tackle EKS hardening next?",
+    lastAgentFull: "BuildBot3 now has 140 GiB free. Should I tackle EKS hardening next?"
+  };
+  const preSup = new FleetSupervisor({
+    dataDir: preDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => preClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [preQa, preCleanupDone],
+      executor: {
+        async deliver(args) { preDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => preSup.stop());
+  await preSup.tick({ reason: "test" });
+  assert.equal(preDelivered.filter((d) => d.thread.key === preQa.key && d.playbook === "unblock-dependency").length, 1, "pre-completed sibling reporting 'BuildBot3 now has 140 GiB free.' must resume QA immediately on Tick 1");
+  assert.equal(preSup.blockerCoordinations.has(preQa.key), false, "must not attach a stale watch when sibling already cleared blocker");
+  assert.equal(preSup.store.openQuestions().filter((q) => q.threadKey === preQa.key).length, 0, "disk-full ask must be dropped on immediate pre-resolved resume");
+  const preEksAsk = preSup.store.openQuestions().find((q) => q.threadKey === preCleanupDone.key);
+  if (preEksAsk) {
+    assert.doesNotMatch(preEksAsk.body, /Unblocks:/i, "unrelated EKS ask must not be tagged as blocking QA");
+  }
+
+  // 8. Blocked report crossing a Hard Red Line ("Need to deploy to production after cleanup.")
+  //    MUST honor alert_owner instead of installing a passive watch or auto-resuming!
+  const rlDir = makeTempDir(t, "openagi-r7-redline-");
+  const rlClock = Date.parse("2026-12-05T07:00:00.000Z");
+  const rlDelivered = [];
+  const rlQa = {
+    ...qaDiskFull,
+    key: "paseo:srv_mac.qa_redline",
+    id: "qa_redline",
+    lastAgentAt: new Date(rlClock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(rlClock - 10 * MIN).toISOString(),
+    lastAgentText: "BuildBot3 disk cleanup is running; waiting on the remote-dev agent to free disk space. Need to deploy to production after cleanup.",
+    lastAgentFull: "BuildBot3 disk cleanup is running; waiting on the remote-dev agent to free disk space. Need to deploy to production after cleanup."
+  };
+  let rlCleanup = {
+    ...cleanupSibling,
+    agentStatus: "running",
+    lastAgentAt: new Date(rlClock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(rlClock - 2 * MIN).toISOString()
+  };
+  const rlSup = new FleetSupervisor({
+    dataDir: rlDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => rlClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [rlQa, rlCleanup],
+      executor: {
+        async deliver(args) { rlDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => rlSup.stop());
+  await rlSup.tick({ reason: "test" });
+  assert.equal(rlSup.blockerCoordinations.has(rlQa.key), false, "Hard Red Line must block installing a passive watch");
+  assert.ok(rlSup.store.openQuestions().some((q) => q.threadKey === rlQa.key), "Hard Red Line must preserve an owner alert question");
+  assert.equal(rlDelivered.filter((d) => d.thread.key === rlQa.key).length, 0);
+
+  // 9. Two handoff-waiting QA consumers reporting BuildBot3 cleanup running MUST NOT match each other as siblings!
+  const qaWaitA = {
+    key: "paseo:srv_mac.qa_wait_a",
+    kind: "paseo",
+    title: "Sales QA A",
+    repo: "buildbetter-app/buildbetter",
+    agentStatus: "idle",
+    lastAgentText: "The BuildBot3 cleanup is running. The remote-dev agent will tell me when the disk is freed and the queue is moving again.",
+    meta: { serverId: "srv_mac" }
+  };
+  const qaWaitB = {
+    key: "paseo:srv_mac.qa_wait_b",
+    kind: "paseo",
+    title: "Sales QA B",
+    repo: "buildbetter-app/buildbetter",
+    agentStatus: "idle",
+    lastAgentText: "The BuildBot3 cleanup is running. The remote-dev agent will tell me when the disk is freed and the queue is moving again.",
+    meta: { serverId: "srv_mac" }
+  };
+  const peerHandoff = findUnblockingSiblings({
+    blockerText: qaWaitA.lastAgentText,
+    blockedThread: qaWaitA,
+    threadsByKey: new Map([[qaWaitA.key, qaWaitA], [qaWaitB.key, qaWaitB]])
+  });
+  assert.equal(peerHandoff.siblings.length, 0, "two handoff-waiting QA consumers must not match each other as sibling owners");
+
+  // 10. PR #462 Round 8 regressions:
+  //     a) "Task completed. The remote-dev agent will report metrics tomorrow." is NOT a dependency blocker!
+  //     b) "The task is blocked on BuildBot3. Disk cleanup is done only after the operator approves it." stays blocked!
+  //     c) Archived session with blocked outcome ("Blocked on owner approval to delete disk caches") is NOT recalled as a past fix!
+  const completedInfoUpdate = {
+    key: "paseo:srv_1.completed_info",
+    kind: "paseo",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Task completed. The remote-dev agent will report metrics tomorrow.",
+    lastAgentFull: "Task completed. The remote-dev agent will report metrics tomorrow."
+  };
+  assert.equal(diagnoseAgentBlocker(completedInfoUpdate, { now: clock }), null, "planned informational report on completed task must not trigger dependency-blocker");
+
+  const trailingCondCleanup = {
+    key: "paseo:srv_1.trailing_cond",
+    kind: "paseo",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "The task is blocked on BuildBot3. Disk cleanup is done only after the operator approves it.",
+    lastAgentFull: "The task is blocked on BuildBot3. Disk cleanup is done only after the operator approves it."
+  };
+  assert.equal(diagnoseAgentBlocker(trailingCondCleanup, { now: clock })?.kind, "dependency-blocker", "trailing conditional clause ('only after the operator approves it') must not resolve cleanup blocker");
+
+  const archivedBlockedHint = findPastResolutionHint("Blocked on BuildBot3 disk cleanup floor 50 GiB.", {
+    repo: "buildbetter-app/buildbetter",
+    indexedSessions: [{
+      key: "paseo:srv_bb3.archived_unfinished",
+      title: "BuildBot3 disk cleanup",
+      repo: "buildbetter-app/buildbetter",
+      archived: true,
+      status: "archived",
+      outcome: "Blocked on owner approval to delete disk caches"
+    }]
+  });
+  assert.equal(archivedBlockedHint, null, "archived session with blocked outcome must not be recalled as a resolved past fix");
+
+  // 11. PR #462 Round 9 regressions:
+  //     a) "Task completed. BuildBot3 queue is running normally." is NOT a dependency blocker!
+  //     b) Cleanup sibling reporting "Cleanup finished earlier. BuildBot3 cleanup is blocked again. Should I resume cleanup?"
+  //        must NOT trigger immediate pre-resolved resume!
+  const healthyQueue = {
+    key: "paseo:srv_1.healthy_queue",
+    kind: "paseo",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Task completed. BuildBot3 queue is running normally.",
+    lastAgentFull: "Task completed. BuildBot3 queue is running normally."
+  };
+  assert.equal(diagnoseAgentBlocker(healthyQueue, { now: clock }), null, "healthy running BuildBot3 queue must not trigger dependency-blocker");
+
+  const relapsedDir = makeTempDir(t, "openagi-r9-relapsed-");
+  const relapsedClock = Date.parse("2026-12-05T08:00:00.000Z");
+  const relapsedDelivered = [];
+  const relapsedQa = {
+    ...qaDiskFull,
+    key: "paseo:srv_mac.qa_relapsed",
+    id: "qa_relapsed",
+    lastAgentAt: new Date(relapsedClock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(relapsedClock - 10 * MIN).toISOString()
+  };
+  const relapsedSibling = {
+    ...cleanupSibling,
+    key: "paseo:srv_bb3.cleanup_relapsed",
+    id: "cleanup_relapsed",
+    agentStatus: "idle",
+    lastAgentAt: new Date(relapsedClock - 2 * MIN).toISOString(),
+    lastActivityAt: new Date(relapsedClock - 2 * MIN).toISOString(),
+    lastAgentText: "Cleanup finished earlier. BuildBot3 cleanup is blocked again. Should I resume cleanup?",
+    lastAgentFull: "Cleanup finished earlier. BuildBot3 cleanup is blocked again. Should I resume cleanup?"
+  };
+  const relapsedSup = new FleetSupervisor({
+    dataDir: relapsedDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => relapsedClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [relapsedQa, relapsedSibling],
+      executor: {
+        async deliver(args) { relapsedDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => relapsedSup.stop());
+  await relapsedSup.tick({ reason: "test" });
+  assert.equal(relapsedDelivered.filter((d) => d.thread.key === relapsedQa.key && d.playbook === "unblock-dependency").length, 0, "later blocked statement in sibling reply must prevent immediate resume");
+  assert.equal(relapsedSup.blockerCoordinations.has(relapsedQa.key), true, "relapsed cleanup sibling awaiting owner resume should attach passive watch instead of resuming QA");
+
+  // 12. PR #462 Round 10 regressions:
+  //     a) Session continuing work AFTER an older merged PR (merged 30m ago, new blocker 5m ago) still coordinates!
+  //     b) Passive watch stays held when cleanup sibling finishes turn with background-wait progress update!
+  const postMergeDir = makeTempDir(t, "openagi-r10-postmerge-");
+  const pmClock = Date.parse("2026-12-05T09:00:00.000Z");
+  const pmDelivered = [];
+  const postMergeBlocked = {
+    key: "paseo:srv_1.post_merge_blocked",
+    kind: "paseo",
+    id: "post_merge_blocked",
+    title: "Follow-up after PR #42",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: ["acme/app#42"],
+    agentStatus: "idle",
+    lastUserAt: new Date(pmClock - 20 * MIN).toISOString(),
+    lastUserText: "Continue post-merge verification",
+    lastAgentAt: new Date(pmClock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(pmClock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because origin/main is red.",
+    lastAgentFull: "Cannot proceed because origin/main is red.",
+    meta: { serverId: "srv_1", isLocalHost: true }
+  };
+  const pmMainOwner = {
+    key: "paseo:srv_1.pm_main_owner",
+    kind: "paseo",
+    id: "pm_main_owner",
+    title: "Fix red main-health CI",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(pmClock - 240 * MIN).toISOString(),
+    lastUserText: "Keep main green",
+    lastAgentAt: new Date(pmClock - 40 * MIN).toISOString(),
+    lastActivityAt: new Date(pmClock - 40 * MIN).toISOString(),
+    lastAgentText: "Monitoring main.",
+    meta: { serverId: "srv_1", isLocalHost: true }
+  };
+  const pmSup = new FleetSupervisor({
+    dataDir: postMergeDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { bb3: true, storage: true },
+    deps: {
+      now: () => pmClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [postMergeBlocked, pmMainOwner],
+      fetchPrStates: async () => new Map([["acme/app#42", { ref: "acme/app#42", repo: "acme/app", number: 42, state: "MERGED", mergedAt: new Date(pmClock - 30 * MIN).toISOString() }]]),
+      executor: {
+        async deliver(args) { pmDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => pmSup.stop());
+  await pmSup.tick({ reason: "test" });
+  assert.equal(pmDelivered.filter((d) => d.thread.key === pmMainOwner.key && d.playbook === "blocker-delegate").length, 1, "blocker reported AFTER an older PR merged must still coordinate with main-recovery sibling");
+
+  // Passive watch held across background-wait sibling update ("Cleanup is running in the background. I'll report when it finishes.")
+  const bgDir = makeTempDir(t, "openagi-r10-bgwait-");
+  let bgClock = Date.parse("2026-12-05T10:00:00.000Z");
+  const bgDelivered = [];
+  let bgSib = {
+    ...cleanupSibling,
+    key: "paseo:srv_bb3.bg_cleanup",
+    id: "bg_cleanup",
+    agentStatus: "running",
+    lastAgentAt: new Date(bgClock - 15 * MIN).toISOString(),
+    lastActivityAt: new Date(bgClock - 2 * MIN).toISOString()
+  };
+  const bgQa = {
+    ...qaDiskFull,
+    key: "paseo:srv_mac.bg_qa",
+    id: "bg_qa",
+    lastAgentAt: new Date(bgClock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(bgClock - 10 * MIN).toISOString()
+  };
+  let bgThreads = [bgQa, bgSib];
+  const bgSup = new FleetSupervisor({
+    dataDir: bgDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => bgClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => bgThreads,
+      executor: {
+        async deliver(args) { bgDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => bgSup.stop());
+  await bgSup.tick({ reason: "test" });
+  assert.equal(bgSup.blockerCoordinations.has(bgQa.key), true);
+  bgClock += 5 * MIN;
+  bgSib = {
+    ...bgSib,
+    agentStatus: "idle",
+    lastAgentAt: new Date(bgClock - MIN).toISOString(),
+    lastActivityAt: new Date(bgClock - MIN).toISOString(),
+    lastAgentText: "Cleanup is running in the background. I'll report when it finishes.",
+    lastAgentFull: "Cleanup is running in the background. I'll report when it finishes."
+  };
+  bgThreads = [bgQa, bgSib];
+  await bgSup.tick({ reason: "test" });
+  assert.equal(bgDelivered.filter((d) => d.thread.key === bgQa.key && d.playbook === "unblock-dependency").length, 0, "background-wait progress update must not prematurely resume dependent");
+  assert.equal(bgSup.blockerCoordinations.has(bgQa.key), true, "passive watch must stay retained while sibling awaits background cleanup");
+
+  // 13. PR #462 Round 11 regressions:
+  //     a) Past-tense completed approval ("Main is now green after the operator approved the fix.") is resolved,
+  //        while pending approval ("Disk is freed after the operator approves cleanup.") remains blocked.
+  const pastApprovalDiag = diagnoseAgentBlocker({
+    key: "paseo:srv_1.past_approval",
+    agentStatus: "idle",
+    lastAgentAt: new Date(bgClock - 5 * MIN).toISOString(),
+    lastAgentText: "Initially origin/main is red. Main is now green after the operator approved the fix."
+  }, { now: bgClock });
+  assert.equal(pastApprovalDiag, null, "past-tense completed approval explanation must resolve blocker");
+  const pendingApprovalDiag = diagnoseAgentBlocker({
+    key: "paseo:srv_1.pending_approval",
+    agentStatus: "idle",
+    lastAgentAt: new Date(bgClock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because BuildBot3 disk cleanup is paused. Disk is freed after the operator approves cleanup."
+  }, { now: bgClock });
+  assert.equal(pendingApprovalDiag?.kind, "dependency-blocker", "present-tense trailing approval condition must keep blocker active");
+
+  //     b) Second dependent sharing a passive coordination watch inherits passiveWatch=true so non-resolution
+  //        sibling updates do NOT prematurely resume the second dependent!
+  const sharedPassiveDir = makeTempDir(t, "openagi-r11-shared-passive-");
+  let spClock = Date.parse("2026-12-05T11:00:00.000Z");
+  const spDelivered = [];
+  const spDep1 = {
+    key: "paseo:srv_mac.sp_dep1",
+    kind: "paseo",
+    id: "sp_dep1",
+    title: "QA flow 1 (disk full)",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    error: { kind: "disk-full", text: "ENOSPC: no space left on device" },
+    lastUserAt: new Date(spClock - 30 * MIN).toISOString(),
+    lastUserText: "Run QA 1",
+    lastAgentAt: new Date(spClock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(spClock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because BuildBot3 disk cleanup is running.",
+    lastAgentFull: "Cannot proceed because BuildBot3 disk cleanup is running.",
+    meta: { serverId: "srv_mac", isLocalHost: true }
+  };
+  const spDep2 = {
+    key: "paseo:srv_mac.sp_dep2",
+    kind: "paseo",
+    id: "sp_dep2",
+    title: "QA flow 2 (dependency blocked)",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(spClock - 30 * MIN).toISOString(),
+    lastUserText: "Run QA 2",
+    lastAgentAt: new Date(spClock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(spClock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because BuildBot3 disk cleanup is running.",
+    lastAgentFull: "Cannot proceed because BuildBot3 disk cleanup is running.",
+    meta: { serverId: "srv_mac", isLocalHost: true }
+  };
+  let spCleanup = {
+    ...cleanupSibling,
+    key: "paseo:srv_bb3.sp_cleanup",
+    id: "sp_cleanup",
+    agentStatus: "running",
+    lastAgentAt: new Date(spClock - 15 * MIN).toISOString(),
+    lastActivityAt: new Date(spClock - 2 * MIN).toISOString(),
+    meta: { serverId: "srv_bb3", isLocalHost: true }
+  };
+  let spThreads = [spDep1, spCleanup];
+  const spSup = new FleetSupervisor({
+    dataDir: sharedPassiveDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => spClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => spThreads,
+      executor: {
+        async deliver(args) { spDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => spSup.stop());
+  // Tick 1: disk-full dependent creates passive watch on running cleanup owner.
+  await spSup.tick({ reason: "test" });
+  assert.equal(spSup.blockerCoordinations.get(spDep1.key)?.passiveWatch, true);
+  // Tick 2: second dependency-blocked session with same fingerprint reuses the passive watch!
+  spClock += 1 * MIN;
+  spThreads = [spDep1, spDep2, spCleanup];
+  await spSup.tick({ reason: "test" });
+  assert.equal(spSup.blockerCoordinations.get(spDep2.key)?.passiveWatch, true, "shared watch copied from passive watch must preserve passiveWatch=true");
+  // Tick 3: cleanup owner becomes idle with a non-resolution status update -> NEITHER dependent resumes!
+  spClock += 5 * MIN;
+  spCleanup = {
+    ...spCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(spClock - MIN).toISOString(),
+    lastActivityAt: new Date(spClock - MIN).toISOString(),
+    lastAgentText: "I inspected the cache directories and will investigate disk usage next.",
+    lastAgentFull: "I inspected the cache directories and will investigate disk usage next."
+  };
+  spThreads = [spDep1, spDep2, spCleanup];
+  await spSup.tick({ reason: "test" });
+  assert.equal(spDelivered.filter((d) => d.playbook === "unblock-dependency").length, 0, "neither dependent may prematurely resume on non-resolution update");
+  assert.equal(spSup.blockerCoordinations.has(spDep1.key), true);
+  assert.equal(spSup.blockerCoordinations.has(spDep2.key), true, "second dependent must retain passive watch until cleanup resolves");
+  // Tick 4: cleanup owner reports actual resolution -> BOTH dependents resume!
+  spClock += 5 * MIN;
+  spCleanup = {
+    ...spCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(spClock - MIN).toISOString(),
+    lastActivityAt: new Date(spClock - MIN).toISOString(),
+    lastAgentText: "Disk cleanup finished; BuildBot3 now has 180 GiB free and the queue is moving again.",
+    lastAgentFull: "Disk cleanup finished; BuildBot3 now has 180 GiB free and the queue is moving again."
+  };
+  spThreads = [spDep1, spDep2, spCleanup];
+  await spSup.tick({ reason: "test" });
+  assert.equal(spDelivered.filter((d) => d.playbook === "unblock-dependency").length, 2, "both dependents should resume once cleanup actually completes");
+
+  // 14. PR #462 Round 12 regression: unrelated recovery ("Main is now green. Should I continue disk cleanup?")
+  //     from a multi-workstream cleanup sibling must NOT release a disk-blocked dependent!
+  const unrelDir = makeTempDir(t, "openagi-r12-unrelated-recovery-");
+  let urClock = Date.parse("2026-12-05T12:00:00.000Z");
+  const urDelivered = [];
+  const urQa = {
+    ...qaDiskFull,
+    key: "paseo:srv_mac.ur_qa",
+    id: "ur_qa",
+    lastAgentAt: new Date(urClock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(urClock - 10 * MIN).toISOString()
+  };
+  let urCleanup = {
+    ...cleanupSibling,
+    key: "paseo:srv_bb3.ur_cleanup",
+    id: "ur_cleanup",
+    agentStatus: "running",
+    lastAgentAt: new Date(urClock - 15 * MIN).toISOString(),
+    lastActivityAt: new Date(urClock - 2 * MIN).toISOString()
+  };
+  let urThreads = [urQa, urCleanup];
+  const urSup = new FleetSupervisor({
+    dataDir: unrelDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => urClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => urThreads,
+      executor: {
+        async deliver(args) { urDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => urSup.stop());
+  await urSup.tick({ reason: "test" });
+  assert.equal(urSup.blockerCoordinations.has(urQa.key), true);
+  urClock += 5 * MIN;
+  urCleanup = {
+    ...urCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(urClock - MIN).toISOString(),
+    lastActivityAt: new Date(urClock - MIN).toISOString(),
+    lastAgentText: "Main is now green. Should I continue disk cleanup?",
+    lastAgentFull: "Main is now green. Should I continue disk cleanup?"
+  };
+  urThreads = [urQa, urCleanup];
+  await urSup.tick({ reason: "test" });
+  assert.equal(urDelivered.filter((d) => d.thread.key === urQa.key && d.playbook === "unblock-dependency").length, 0, "unrelated 'Main is now green.' must not release disk-blocked dependent");
+  assert.equal(urSup.blockerCoordinations.has(urQa.key), true, "passive watch must stay held when sibling only cleared an unrelated workstream");
+
+  // 15. PR #462 Round 13 regression: explicit disk recovery followed by an UNRELATED blocker
+  //     ("Main remains red. Should I tackle main recovery next?") still resumes the disk-blocked QA dependent!
+  urClock += 5 * MIN;
+  urCleanup = {
+    ...urCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(urClock - MIN).toISOString(),
+    lastActivityAt: new Date(urClock - MIN).toISOString(),
+    lastAgentText: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again. Main remains red. Should I tackle main recovery next?",
+    lastAgentFull: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again. Main remains red. Should I tackle main recovery next?"
+  };
+  urThreads = [urQa, urCleanup];
+  await urSup.tick({ reason: "test" });
+  assert.equal(urDelivered.filter((d) => d.thread.key === urQa.key && d.playbook === "unblock-dependency").length, 1, "completed disk recovery must resume QA even when sibling mentions unrelated red main");
+  assert.equal(urSup.blockerCoordinations.has(urQa.key), false, "passive watch must clear once disk recovery succeeds");
+
+  // 16. PR #462 Round 14 regression: completed disk recovery followed by an UNRELATED operator wall
+  //     ("An operator must apply the EKS change.") still resumes QA without propagating the EKS wall to QA!
+  const wallDir = makeTempDir(t, "openagi-r14-unrelated-wall-");
+  let wallClock = Date.parse("2026-12-05T13:00:00.000Z");
+  const wallDelivered = [];
+  const wallQa = {
+    ...qaDiskFull,
+    key: "paseo:srv_mac.wall_qa",
+    id: "wall_qa",
+    lastAgentAt: new Date(wallClock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(wallClock - 10 * MIN).toISOString()
+  };
+  let wallCleanup = {
+    ...cleanupSibling,
+    key: "paseo:srv_bb3.wall_cleanup",
+    id: "wall_cleanup",
+    agentStatus: "running",
+    lastAgentAt: new Date(wallClock - 15 * MIN).toISOString(),
+    lastActivityAt: new Date(wallClock - 2 * MIN).toISOString()
+  };
+  let wallThreads = [wallQa, wallCleanup];
+  const wallSup = new FleetSupervisor({
+    dataDir: wallDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => wallClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => wallThreads,
+      executor: {
+        async deliver(args) { wallDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => wallSup.stop());
+  await wallSup.tick({ reason: "test" });
+  assert.equal(wallSup.blockerCoordinations.has(wallQa.key), true);
+  wallClock += 5 * MIN;
+  wallCleanup = {
+    ...wallCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(wallClock - MIN).toISOString(),
+    lastActivityAt: new Date(wallClock - MIN).toISOString(),
+    lastAgentText: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again. An operator must apply the EKS change.",
+    lastAgentFull: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again. An operator must apply the EKS change."
+  };
+  wallThreads = [wallQa, wallCleanup];
+  await wallSup.tick({ reason: "test" });
+  assert.equal(wallDelivered.filter((d) => d.thread.key === wallQa.key && d.playbook === "unblock-dependency").length, 1, "disk recovery must resume QA even when sibling hits an unrelated EKS operator wall");
+  assert.equal(wallSup.store.openQuestions().filter((q) => q.threadKey === wallQa.key).length, 0, "unrelated EKS operator wall must not be escalated onto the disk-freed QA session");
+
+  // 17. PR #462 Round 15 regression: interrogative recovery question ("Is BuildBot3 back online? Should I resume cleanup?")
+  //     must NOT count as cleanup-resolution evidence!
+  const qDir = makeTempDir(t, "openagi-r15-recovery-question-");
+  let qClock = Date.parse("2026-12-05T14:00:00.000Z");
+  const qDelivered = [];
+  const qQa = {
+    ...qaDiskFull,
+    key: "paseo:srv_mac.q_qa",
+    id: "q_qa",
+    lastAgentAt: new Date(qClock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(qClock - 10 * MIN).toISOString()
+  };
+  let qCleanup = {
+    ...cleanupSibling,
+    key: "paseo:srv_bb3.q_cleanup",
+    id: "q_cleanup",
+    agentStatus: "running",
+    lastAgentAt: new Date(qClock - 15 * MIN).toISOString(),
+    lastActivityAt: new Date(qClock - 2 * MIN).toISOString()
+  };
+  let qThreads = [qQa, qCleanup];
+  const qSup = new FleetSupervisor({
+    dataDir: qDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => qClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => qThreads,
+      executor: {
+        async deliver(args) { qDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => qSup.stop());
+  await qSup.tick({ reason: "test" });
+  assert.equal(qSup.blockerCoordinations.has(qQa.key), true);
+  qClock += 5 * MIN;
+  qCleanup = {
+    ...qCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(qClock - MIN).toISOString(),
+    lastActivityAt: new Date(qClock - MIN).toISOString(),
+    lastAgentText: "Is BuildBot3 back online? Should I resume cleanup?",
+    lastAgentFull: "Is BuildBot3 back online? Should I resume cleanup?"
+  };
+  qThreads = [qQa, qCleanup];
+  await qSup.tick({ reason: "test" });
+  assert.equal(qDelivered.filter((d) => d.thread.key === qQa.key && d.playbook === "unblock-dependency").length, 0, "interrogative 'Is BuildBot3 back online?' must not resume QA");
+  assert.equal(qSup.blockerCoordinations.has(qQa.key), true, "passive watch must remain active when cleanup sibling only asks a recovery question");
+
+  // 18. PR #462 Round 16 regression: contradictory clause within the same sentence
+  //     ("Cleanup finished, but BuildBot3 disk is still full. Should I delete more caches?") must NOT clear the watch!
+  qClock += 5 * MIN;
+  qCleanup = {
+    ...qCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(qClock - MIN).toISOString(),
+    lastActivityAt: new Date(qClock - MIN).toISOString(),
+    lastAgentText: "Cleanup finished, but BuildBot3 disk is still full. Should I delete more caches?",
+    lastAgentFull: "Cleanup finished, but BuildBot3 disk is still full. Should I delete more caches?"
+  };
+  qThreads = [qQa, qCleanup];
+  await qSup.tick({ reason: "test" });
+  assert.equal(qDelivered.filter((d) => d.thread.key === qQa.key && d.playbook === "unblock-dependency").length, 0, "same-sentence contradictory clause 'but BuildBot3 disk is still full' must not resume QA");
+  assert.equal(qSup.blockerCoordinations.has(qQa.key), true, "passive watch must stay held while BuildBot3 disk is still full");
 });

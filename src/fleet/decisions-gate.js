@@ -244,7 +244,7 @@ export function createDecisionsKeepAliveGate({
             `such that sending a short continuation prompt will help it finish autonomously without needing human approval? ` +
             `Answer low if the session already finished its task, was explicitly stopped by the owner, ` +
             `is waiting on an active background/CI/cleanup run, or is explicitly waiting on another agent, ` +
-            `subagent, or remote-dev session to report back.`
+            `subagent, remote-dev session, or ongoing host/infrastructure recovery (such as disk cleanup or a sibling agent handoff) to report back.`
         });
         questions.push({
           type: "predicate",

@@ -20,7 +20,7 @@ import { INLINE_TEXT_MAX, filesFingerprint, longTextFileName, longTextPointer, u
 import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
 
-const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|preferences|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
+const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|prs\/audit|preferences|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
 
 export function createFleetCapability(supervisor) {
   const route = createFleetRoute({ supervisor });
@@ -69,7 +69,20 @@ export function createFleetCapability(supervisor) {
       if (payload.path === '/fleet/api/sessions/lifecycle' && payload.method === 'GET') {
         if (typeof payload.body?.status === 'string') url.searchParams.set('status', payload.body.status);
         if (typeof payload.body?.host === 'string') url.searchParams.set('host', payload.body.host);
+        if (typeof payload.body?.repo === 'string') url.searchParams.set('repo', payload.body.repo);
+        if (typeof payload.body?.query === 'string') url.searchParams.set('query', payload.body.query);
         if (payload.body?.includeArchived !== undefined) url.searchParams.set('includeArchived', String(Boolean(payload.body.includeArchived)));
+        if (payload.body?.offset !== undefined) url.searchParams.set('offset', String(payload.body.offset));
+        if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
+      }
+      if (payload.path === '/fleet/api/prs/audit' && payload.method === 'GET') {
+        for (const key of ['scope', 'repo', 'org', 'author', 'status', 'query']) {
+          if (typeof payload.body?.[key] === 'string') url.searchParams.set(key, payload.body[key]);
+        }
+        if (payload.body?.onlyOrphaned !== undefined) url.searchParams.set('onlyOrphaned', String(Boolean(payload.body.onlyOrphaned)));
+        if (typeof payload.body?.hasAgent === 'boolean') url.searchParams.set('hasAgent', String(payload.body.hasAgent));
+        if (payload.body?.refresh !== undefined) url.searchParams.set('refresh', String(Boolean(payload.body.refresh)));
+        if (payload.body?.offset !== undefined) url.searchParams.set('offset', String(payload.body.offset));
         if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
       }
       if (payload.path === '/fleet/api/catch-up/actions' && payload.method === 'GET') {
@@ -84,6 +97,7 @@ export function createFleetCapability(supervisor) {
         if (payload.body?.verifiedOnly !== undefined) url.searchParams.set('verifiedOnly', String(Boolean(payload.body.verifiedOnly)));
         if (typeof payload.body?.verifiedSince === 'string') url.searchParams.set('verifiedSince', payload.body.verifiedSince);
         if (typeof payload.body?.verifiedAfterId === 'string') url.searchParams.set('verifiedAfterId', payload.body.verifiedAfterId);
+        if (payload.body?.offset !== undefined) url.searchParams.set('offset', String(payload.body.offset));
         if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
       }
       if (payload.path === '/fleet/api/repo-status') {
@@ -1276,10 +1290,29 @@ export class RemoteFleetSupervisor {
     try {
       return (await this.request('POST', `/fleet/api/cards/${encodeURIComponent(cardId)}/admin-merge`, body)).result ?? null;
     } catch (error) {
-      if (error.status === 404 && !error.unsupportedRoute) return null;
+      if (error.status === 404 && !error.unsupportedRoute) { this.noteClosedCard(cardId, error); return null; }
       if (error.unsupportedRoute) return { ok: false, kind: 'admin_merge', status: 'unsupported', detail: 'The fleet computer runs an older OpenAGI without Admin Merge. Update it first.' };
       throw error;
     }
+  }
+  // The fleet computer's own words for a card that closed under a click
+  // (what closed it, what replaced it), so this main's 404 says them too.
+  noteClosedCard(cardId, error) {
+    const id = String(cardId ?? '').replace(/^question:/, '');
+    if (!id) return;
+    this.closedCards ??= new Map();
+    this.closedCards.set(id, {
+      detail: typeof error?.responseError === 'string' && error.responseError ? error.responseError : null,
+      reason: error?.responseReason ?? null,
+      at: Date.now()
+    });
+    while (this.closedCards.size > 50) this.closedCards.delete(this.closedCards.keys().next().value);
+  }
+  closedCardDetail(cardId) {
+    const id = String(cardId ?? '').replace(/^question:/, '');
+    const seen = this.closedCards?.get(id) ?? null;
+    if (!seen?.detail || Date.now() - seen.at > 60_000) return null;
+    return { detail: seen.detail, reason: seen.reason ?? 'closed', replacedBy: null };
   }
   // Whether the fleet computer snoozes Later: its state says
   // capabilities.snooze. Read once when this main has no state from it yet;
@@ -1379,7 +1412,7 @@ export class RemoteFleetSupervisor {
         return { ok: false, kind: 'stale', status: 'stale', reason: error.responseReason ?? 'resolved', detail: error.responseError ?? String(error.message ?? '') };
       }
       const legacyRouteMissing = Boolean(error.unsupportedRoute) || /unknown fleet route|unsupported fleet request/i.test(String(error?.message ?? ''));
-      if (error.status === 404 && !legacyRouteMissing) return null;
+      if (error.status === 404 && !legacyRouteMissing) { this.noteClosedCard(cardId, error); return null; }
       if (!legacyRouteMissing) {
         // A result, never a throw: refused with the computer's reason, or
         // ambiguous when it may have run there (never re-sent from here).
@@ -1540,6 +1573,9 @@ export class RemoteFleetSupervisor {
   }
   async getSessionLifecycleAudit(input = {}) {
     return this.request('GET', '/fleet/api/sessions/lifecycle', input);
+  }
+  async auditOpenPrs(input = {}) {
+    return this.request('GET', '/fleet/api/prs/audit', input);
   }
   async setSessionLifecycleTag(key, tag, { note = null } = {}) {
     return (await this.request('POST', '/fleet/api/sessions/tag', { key, tag, note })).tag ?? null;

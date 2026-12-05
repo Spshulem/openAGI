@@ -22,6 +22,10 @@ final class OutreachConsumer: ObservableObject {
   // Server's configurable quiet-hours window (HH:mm). nil until /outreach/config
   // is fetched; inQuietHours() falls back to a 22:00–08:00 default meanwhile.
   @Published private(set) var quietHours: (start: String, end: String)? = nil
+  /// Why an item's last action did not go through, by item id, as the main
+  /// said it (a merge refused or throttled until when, a closed card). Shown
+  /// in the item's row: a failed tap is never silent.
+  @Published private(set) var actionErrors: [String: String] = [:]
 
   private var baseURL: URL?
   private var token: String = ""
@@ -83,6 +87,33 @@ final class OutreachConsumer: ObservableObject {
 
   private func authed(_ req: inout URLRequest) {
     if !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+    // The owner's own Mac app, as FleetConsumer says too.
+    req.setValue("openagi-mac", forHTTPHeaderField: "X-OpenAGI-Client")
+  }
+
+  /// A POST's success, and the main's own reason when it refused.
+  private func postWithReason(_ pathPart: String, body: [String: Any]) async -> (ok: Bool, reason: String?) {
+    guard let base = baseURL else { return (false, "No main is set for outreach.") }
+    var req = URLRequest(url: base.appendingPathComponent(pathPart))
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    authed(&req)
+    req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    do {
+      let (data, resp) = try await URLSession.shared.data(for: req)
+      let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+      if (200..<300).contains(code) { return (true, nil) }
+      return (false, Self.reason(from: data))
+    } catch {
+      return (false, "Couldn't reach the main. Nothing changed.")
+    }
+  }
+
+  /// The "error" a refusal carries, trimmed for one row.
+  static func reason(from data: Data) -> String? {
+    guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let text = (object["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+    return String(text.prefix(300))
   }
 
   // Review the same main that produced the notification, not an unrelated
@@ -148,12 +179,17 @@ final class OutreachConsumer: ObservableObject {
   func act(_ id: String, action: String, note: String? = nil) async {
     var body: [String: Any] = ["action": action]
     if let note { body["note"] = note }
-    if await post("outreach/\(id)/act", body: body) {
+    actionErrors[id] = nil
+    let outcome = await postWithReason("outreach/\(id)/act", body: body)
+    if outcome.ok {
       items.removeAll { $0.id == id }
     } else {
+      actionErrors[id] = outcome.reason ?? "\(action.capitalized) didn't go through. Nothing changed; try again or open the card."
       await backfill() // failed: don't lose it — reconcile (it may already be resolved, else it stays visible)
     }
   }
+
+  func clearActionError(_ id: String) { actionErrors[id] = nil }
 
   func reply(_ id: String, text: String) async {
     if await post("outreach/\(id)/reply", body: ["text": text]) {
