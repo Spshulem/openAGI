@@ -740,12 +740,13 @@ const PEER_AGENT_WAIT_PATTERNS = [
 const PEER_AGENT_MENTION_RE = new RegExp(String.raw`\b${PEER_AGENT_NOUN_SRC}\b`, "i");
 const PEER_AGENT_RESOLVE_SUBJECT_RE = new RegExp(String.raw`\b(?:it|they|which|who|the\s+(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}|that\s+${PEER_AGENT_NOUN_SRC})\b`, "i");
 const PEER_AGENT_RESOLVE_VERB_RE = /\b(?:already\s+|now\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed|came\s+back\s+up|is\s+(?:done|finished|complete(?:d)?|ready|back\s+up)|has\s+(?:now\s+|already\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed))\b/i;
-const PEER_AGENT_STILL_ACTIVE_RE = /\b(?:when|once|until|will|still|(?:is|are|was|were|remains?|stay(?:s|ing)?)\s+(?:still\s+)?(?:running|in\s+progress)|in\s+progress)\b/i;
+const PEER_AGENT_STILL_ACTIVE_RE = /(?:\b(?:until|will|still|should|would|could|might|may|must|probably|hopefully|soon|going\s+to|plan(?:s|ning)?\s+to|expected\s+to|supposed\s+to|likely\s+to|estimated\s+to|await(?:s|ing)?|wait(?:s|ing)?\s+(?:for|on)|(?:is|are|was|were|remains?|stay(?:s|ing)?)\s+(?:still\s+)?(?:running|in\s+progress)|in\s+progress)\b|['’]ll\b)/i;
+const PEER_AGENT_FUTURE_CONDITIONAL_RE = /\b(?:when|once)\b[^,.?!\n]{0,60}\b(?:report(?:s)?|finish(?:es)?|complete(?:s)?|respond(?:s)?|repl(?:y|ies)|clear(?:s)?|free(?:s)?|come(?:s)?\s+back|tell(?:s)?|notif(?:y|ies)|let(?:s)?|(?:is|are)\s+(?:done|finished|complete(?:d)?|ready|freed|cleared|back\s+up)|(?:has|have)\s+(?:finished|completed|replied|responded|cleared|freed))\b/i;
 const PEER_AGENT_NEGATED_RESOLVE_RE = /\b(?:not(?:\s+yet)?|n['’]t|never|no\s+(?:reply|response|word|update))\b/i;
 
 function isPeerWaitResolutionFragment(fragment) {
   const s = String(fragment ?? "").trim();
-  if (!s || PEER_AGENT_STILL_ACTIVE_RE.test(s)) return false;
+  if (!s || PEER_AGENT_STILL_ACTIVE_RE.test(s) || PEER_AGENT_FUTURE_CONDITIONAL_RE.test(s)) return false;
   if (/\bno\s+longer\s+(?:waiting|blocked)\b/i.test(s)) return true;
   if (PEER_AGENT_NEGATED_RESOLVE_RE.test(s)) return false;
   return PEER_AGENT_RESOLVE_SUBJECT_RE.test(s) && PEER_AGENT_RESOLVE_VERB_RE.test(s);
@@ -2757,8 +2758,10 @@ function buildGoalContinuationMessage(contract, { nextStage, openMilestones = []
     ? `${cleanLine(contract?.title || "this change", 120)} (narrowed to STAGING ONLY — do NOT deploy to production)`
     : rawGoal;
   const stageInstructions = {
-    implement_and_verify: "You reported a partial code fix, but required verification / CI / PR readiness is not finished yet. Run the relevant tests, open/update the PR, and verify checks pass cleanly.",
-    verify_local: "You reported a local fix. Respect the owner's local-only scope (do not push, open a PR, or deploy) and run the relevant local tests/verification to confirm the fix cleanly.",
+    implement_and_verify: localOnlyScope
+      ? "You reported a partial local code fix, but required local verification is not finished yet. Run the relevant local tests/verification to confirm the fix cleanly (do NOT push, open a PR, deploy, or upload)."
+      : "You reported a partial code fix, but required verification / CI / PR readiness is not finished yet. Run the relevant tests, open/update the PR, and verify checks pass cleanly.",
+    verify_local: "You reported a local fix. Respect the owner's local-only scope (do not push, open a PR, deploy, or upload) and run the relevant local tests/verification to confirm the fix cleanly.",
     deploy: stagingOnly
       ? "The merged change is approved for STAGING ONLY (do NOT deploy to production). Complete the staging deployment and confirm the new staging build is live before stopping."
       : "The merged change still needs to be deployed per the authorized goal. Complete the deployment step and confirm the new build/version is live before stopping.",
@@ -2768,14 +2771,18 @@ function buildGoalContinuationMessage(contract, { nextStage, openMilestones = []
     fix_qa_bugs: "QA uncovered bugs or failures. Diagnose and fix those bugs, re-verify, and re-run QA until everything passes cleanly.",
     train_and_eval: "The previous sub-step finished, but the overall training/benchmark goal is still incomplete.",
     verify_benchmarks: "Verify all remaining in-scope benchmarks and gates end to end.",
-    prepare_assets_and_screenshots: "Required screenshots, demo recordings, or listing assets for this submission are still incomplete. Capture, verify, and upload the missing assets before stopping.",
-    build_and_upload: "The archive, signing, or build upload step was skipped or incomplete. Complete the build and upload so the submission package is verified ready for review.",
+    prepare_assets_and_screenshots: localOnlyScope
+      ? "Required screenshots, demo recordings, or listing assets for this goal are still incomplete. Capture and verify the missing assets locally before stopping (do NOT upload, push, open a PR, or submit)."
+      : "Required screenshots, demo recordings, or listing assets for this submission are still incomplete. Capture, verify, and upload the missing assets before stopping.",
+    build_and_upload: localOnlyScope
+      ? "The local build/archive step was skipped or incomplete. Complete and verify the build locally before stopping (do NOT upload, push, open a PR, or submit)."
+      : "The archive, signing, or build upload step was skipped or incomplete. Complete the build and upload so the submission package is verified ready for review.",
     remaining_milestones: "The previous sub-step finished, but in-scope milestones are still open.",
     execute_goal: "The previous sub-step finished, but the overall in-scope goal is not yet verified complete."
   };
   const stageLine = stageInstructions[nextStage] ?? (reason || stageInstructions.execute_goal);
-  const localScopeClause = localOnlyScope && nextStage !== "verify_local"
-    ? " Respect the owner's local-only scope (do not push, open a PR, or deploy)."
+  const localScopeClause = localOnlyScope && !["verify_local", "implement_and_verify", "prepare_assets_and_screenshots", "build_and_upload"].includes(nextStage)
+    ? " Respect the owner's local-only scope (do not push, open a PR, deploy, or upload)."
     : "";
   const milestoneLine = openMilestones.length
     ? ` Remaining open milestones: ${openMilestones.slice(0, 4).map((m) => m.label).join(", ")}.`
@@ -4032,18 +4039,15 @@ export function evaluateGoalCompletion(
   const evalPrCiPending = evalPrVerif.pending;
   const goalScopeText = String(contract.rawGoal || contract.goal || "");
   const codePrRequiresOpen = Boolean(
-    contract.workflowKind === "code_pr"
-    && !localOnlyScope
+    !localOnlyScope
     && (contract.requiresPrOpen ?? hasAffirmativeSentenceMatch(goalScopeText, PR_OPEN_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE))
   );
   const codePrRequiresMerge = Boolean(
-    contract.workflowKind === "code_pr"
-    && !localOnlyScope
+    !localOnlyScope
     && (contract.requiresPrMerge ?? hasAffirmativeSentenceMatch(goalScopeText, PR_MERGE_INTENT_RE, PR_MERGE_PROHIBITED_PREFIX_RE))
   );
   const codePrClosedWithoutMerge = Boolean(
-    contract.workflowKind === "code_pr"
-    && !localOnlyScope
+    !localOnlyScope
     && pr?.state === "CLOSED"
     && (codePrRequiresOpen || codePrRequiresMerge)
   );
@@ -4055,8 +4059,7 @@ export function evaluateGoalCompletion(
     && !evalPrCiPending
   );
   const codePrMissingRequestedPr = Boolean(
-    contract.workflowKind === "code_pr"
-    && !localOnlyScope
+    !localOnlyScope
     && !pr
     && !prUnreadable
     && (
@@ -4068,7 +4071,7 @@ export function evaluateGoalCompletion(
     !localOnlyScope
     && (
       (pr && pr.state === "OPEN" && !prReadiness(pr).ready)
-      || (contract.workflowKind === "code_pr" && prUnreadable)
+      || ((contract.workflowKind === "code_pr" || codePrRequiresOpen || codePrRequiresMerge) && prUnreadable)
       || evalPrCiFailing
       || evalPrCiPending
       || codePrClosedWithoutMerge

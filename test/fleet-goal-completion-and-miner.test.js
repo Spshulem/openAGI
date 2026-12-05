@@ -8705,3 +8705,132 @@ test("Round 93: missing requested PR triggers implement_and_verify on code_pr go
   assert.equal(sup.store.queuedAnswers().length, 0);
   assert.equal(sup.store.question(q.id)?.pendingDelivery, undefined);
 });
+
+test("Round 94: enforce explicit PR stages outside code_pr, omit upload wording on local-only asset prep, and resolve persisted contract PRs when transcript links age out", async (t) => {
+  const dir = tmpDir("openagi-goal-r94-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const NOW = Date.parse("2026-12-05T17:00:00.000Z");
+
+  // 1) Training goal explicitly requesting a PR must NOT be marked verified_done before the PR is opened/merged.
+  const trainPrThread = {
+    key: "paseo:srv.train-pr",
+    title: "Train adapter + open PR",
+    lastUserText: "Train the adapter, verify the benchmarks, and open a PR with the changes.",
+    lastAgentText: "All benchmarks are complete. All tests passed.",
+    lastAgentAt: new Date(NOW - 20 * 60_000).toISOString(),
+    lastUserAt: new Date(NOW - 60 * 60_000).toISOString(),
+    prRefs: []
+  };
+  const trainStore = new GoalContractStore({ dir: path.join(dir, "train-pr") });
+  const trainContract = trainStore.syncThread(trainPrThread, { now: NOW });
+  assert.equal(trainContract.workflowKind, "training_benchmark");
+  assert.equal(trainContract.requiresPrOpen, true);
+  const trainVerdict = evaluateGoalCompletion(trainContract, trainPrThread, { pr: null, prUnreadable: false, now: NOW });
+  assert.equal(trainVerdict.verdict, "continue_goal", "training goal requesting PR must continue until PR is opened");
+  assert.equal(trainVerdict.nextStage, "implement_and_verify");
+
+  // And if it also requested merge and an open green PR exists, raise owner_merge gate.
+  const trainMergeThread = {
+    key: "paseo:srv.train-merge",
+    title: "Train adapter + merge PR",
+    lastUserText: "Train the adapter, verify benchmarks, open and merge the PR.",
+    lastAgentText: "All benchmarks are complete. All tests passed. Opened org/repo#901.",
+    lastAgentAt: new Date(NOW - 20 * 60_000).toISOString(),
+    lastUserAt: new Date(NOW - 60 * 60_000).toISOString(),
+    prRefs: ["org/repo#901"]
+  };
+  const trainMergeContract = trainStore.syncThread(trainMergeThread, { now: NOW });
+  const trainMergeVerdict = evaluateGoalCompletion(trainMergeContract, trainMergeThread, {
+    pr: { ref: "org/repo#901", state: "OPEN", headOid: "abc901", isDraft: false, mergeable: "MERGEABLE", mergeState: "CLEAN", unresolvedThreads: 0, ci: { state: "SUCCESS", failing: [], pending: [] } },
+    prUnreadable: false,
+    now: NOW
+  });
+  assert.equal(trainMergeVerdict.verdict, "awaiting_owner_gate");
+  assert.equal(trainMergeVerdict.ownerGate, "pr_merge");
+
+  // 2) Local-only asset preparation must NEVER instruct the agent to upload assets.
+  const localAssetsThread = {
+    key: "paseo:srv.local-assets",
+    title: "Local App Store screenshots",
+    lastUserText: "Prepare App Store screenshots locally only; do not upload anything.",
+    lastAgentText: "Screenshots are missing.",
+    lastAgentAt: new Date(NOW - 20 * 60_000).toISOString(),
+    lastUserAt: new Date(NOW - 60 * 60_000).toISOString(),
+    prRefs: []
+  };
+  const localAssetsContract = trainStore.syncThread(localAssetsThread, { now: NOW });
+  assert.equal(localAssetsContract.localOnly, true);
+  const localAssetsVerdict = evaluateGoalCompletion(localAssetsContract, localAssetsThread, { pr: null, prUnreadable: false, now: NOW });
+  assert.equal(localAssetsVerdict.verdict, "continue_goal");
+  assert.equal(localAssetsVerdict.nextStage, "prepare_assets_and_screenshots");
+  assert.doesNotMatch(localAssetsVerdict.continuationMessage, /\bupload the missing assets\b/i, "local-only asset prompt must not ask to upload");
+  assert.match(localAssetsVerdict.continuationMessage, /do NOT upload/i);
+
+  // 3) Persisted contract prRef is fetched and resolved in FleetSupervisor even after transcript prRefs age out.
+  const supDir = path.join(dir, "sup-aged-pr");
+  const fetchedRefs = [];
+  const delivered = [];
+  const agedThread = {
+    key: "paseo:srv.aged-pr",
+    kind: "paseo",
+    title: "Deploy staging after merge",
+    cwd: "/home/dev/proj",
+    agentStatus: "idle",
+    lastUserText: "Fix the bug, merge the PR, and deploy to staging.",
+    lastAgentText: "The change is ready for the deployment step.",
+    lastAgentAt: new Date(NOW - 20 * 60_000).toISOString(),
+    lastActivityAt: new Date(NOW - 20 * 60_000).toISOString(),
+    lastUserAt: new Date(NOW - 60 * 60_000).toISOString(),
+    prRefs: [] // aged out of bounded transcript!
+  };
+  const sup = new FleetSupervisor({
+    dataDir: supDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      delivery: { mode: "cli" },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: false, bb3: true, storage: true },
+    deps: {
+      now: () => NOW,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [agedThread],
+      fetchPrStates: async (refs) => {
+        fetchedRefs.push(...refs);
+        const map = new Map();
+        if (refs.includes("org/repo#777")) {
+          map.set("org/repo#777", { ref: "org/repo#777", state: "MERGED", mergedAt: new Date(NOW - 30 * 60_000).toISOString(), headOid: "abc1234", ci: { state: "SUCCESS", failing: [] } });
+        }
+        return map;
+      },
+      executor: {
+        async deliver(args) {
+          delivered.push(args);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false }; } }
+    }
+  });
+  t.after(() => sup.stop());
+  // Seed persisted contract with previously observed PR ref before transcript link aged out.
+  sup.goalContracts.syncThread(
+    { ...agedThread, prRefs: ["org/repo#777"] },
+    { pr: { ref: "org/repo#777", state: "MERGED", headOid: "abc1234" }, now: NOW - 25 * 60_000 }
+  );
+  await sup.tick({ reason: "test" });
+  assert.ok(fetchedRefs.includes("org/repo#777"), "tick must fetch persisted contract prRef even after transcript prRefs age out");
+  assert.ok(
+    delivered.some((d) => d.thread.key === agedThread.key && /deploy/i.test(d.message)),
+    "resolving persisted merged PR must drive the authorized staging deployment continuation"
+  );
+});

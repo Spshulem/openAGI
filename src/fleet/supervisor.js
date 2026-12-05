@@ -7538,13 +7538,17 @@ export class FleetSupervisor {
     for (const { thread, classified, pr: itemPr, prUnreadable: itemPrUnreadable } of items) {
       if (!thread?.key || thread.excluded || thread.archived) continue;
       if (thread.watchOnly || thread.meta?.watchOnly) continue;
+      const existingContract = this.goalContracts.get(thread.key);
+      const fallbackPrRef = itemPr?.ref ?? thread.prRefs?.[0] ?? existingContract?.prRef ?? null;
       const activeGoal = (() => {
-        try { return this.activeWork.findActiveGoalForThread(thread.key, itemPr?.ref ?? thread.prRefs?.[0] ?? null); }
+        try { return this.activeWork.findActiveGoalForThread(thread.key, fallbackPrRef); }
         catch { return null; }
       })();
-      const pr = itemPr ?? (thread.prRefs?.[0] ? prs.get(thread.prRefs[0]) ?? null : null);
+      const resolvedPrRef = itemPr?.ref ?? thread.prRefs?.[0] ?? activeGoal?.prRef ?? existingContract?.prRef ?? null;
+      const pr = itemPr ?? (resolvedPrRef ? (prs.get(resolvedPrRef) ?? null) : null);
       const contract = this.goalContracts.syncThread(thread, { activeGoal, pr });
       if (!contract) continue;
+      const effectivePr = pr ?? (contract.prRef ? (prs.get(contract.prRef) ?? null) : null);
       if (contract.ownerStoppedContinuation) {
         removeGenericGoalContinuation(thread.key);
       }
@@ -7565,7 +7569,7 @@ export class FleetSupervisor {
         : (() => {
             try {
               const allItems = this.activeWork?.state?.items ?? [];
-              const prKey = String(itemPr?.ref ?? thread.prRefs?.[0] ?? "").toLowerCase();
+              const prKey = String(effectivePr?.ref ?? thread.prRefs?.[0] ?? contract.prRef ?? "").toLowerCase();
               const matches = allItems.filter((it) =>
                 it
                 && (it.state === "done" || it.outcomeVerified === true)
@@ -7620,8 +7624,8 @@ export class FleetSupervisor {
         return lastNudgeStartMs > 0 && lastUserMs > lastNudgeStartMs && (started - lastUserMs) < ownerDrivenMs;
       };
 
-      const prUnreadable = Boolean(itemPrUnreadable || ((thread.prRefs?.length || contract.prRef) && !pr));
-      const verdict = evaluateGoalCompletion(contract, thread, { pr, prUnreadable, classified, now: started });
+      const prUnreadable = Boolean(itemPrUnreadable || ((thread.prRefs?.length || contract.prRef) && !effectivePr));
+      const verdict = evaluateGoalCompletion(contract, thread, { pr: effectivePr, prUnreadable, classified, now: started });
       if (verdict.verdict === "verified_done") {
         removeGenericGoalContinuation(thread.key);
         this.goalContracts.markStatus(thread.key, "verified_done", { currentStage: "verified_done", at: started });
@@ -9859,9 +9863,14 @@ export class FleetSupervisor {
       const explicit = extractExplicitQuestionPrRef(question, fallbackRepo);
       return [explicit, question.prRef].filter(Boolean);
     });
+    const contractPrs = inScope
+      .map((t) => this.goalContracts?.get?.(t.key))
+      .filter((c) => c && c.prRef && c.status !== "verified_done" && c.status !== "abandoned")
+      .map((c) => c.prRef);
     const askedPrs = [
       ...questionPrs,
-      ...(this.activeWork.getActiveWork({ limit: 60 })?.items ?? []).map((item) => item?.prRef)
+      ...(this.activeWork.getActiveWork({ limit: 60 })?.items ?? []).map((item) => item?.prRef),
+      ...contractPrs
     ];
     // An open question waits on its PR: probed every poll, not every idle one.
     const prs = this.withSettledPrs(await this.fetchPrs(inScope, config, run, sourceErrors, unreadPrs, askedPrs, { waiting: new Set(questionPrs) }), unreadPrs);
