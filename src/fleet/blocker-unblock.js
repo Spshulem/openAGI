@@ -327,7 +327,7 @@ export function findUnblockingSiblings({
     if (cand.excluded) continue;
     const candRepo = normalizeRepo(cand.repo);
     const isStanding = cand.workKind === "standing" || STANDING_OR_OWNER_TITLE_RE.test(cand.title);
-    const candidateIsBlockedConsumer = /\b(?:blocked\s+(?:on|by|because)|waiting\s+(?:on|for)\s+(?:main|pulumi|terraform|infra|upstream|another|(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|cleanup|recovery|host))|(?:cannot|can['’]?t|couldn['’]?t|unable\s+to)\s+(?:proceed|complete|deploy|ship|merge)\s+(?:because|while|until)|(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|chat)\s+(?:will|is\s+going\s+to|has\s+to|needs?\s+to)\s+(?:tell|notify|ping|let|report|unblock|free|clear|fix|finish)|(?:buildbot ?3|bb3)\s+(?:(?:disk\s+)?cleanup|recovery|reclaim|queue)\s+(?:is\s+)?(?:running|in\s+progress|paused|blocked)|(?:buildbot ?3|bb3)\s+has\s+less\s+than\s+(?:the\s+required\s+)?\d+\s*(?:gb|gib)\s+free)\b/i.test(cand.lastAgentText);
+    const candidateIsBlockedConsumer = /\b(?:blocked\s+(?:on|by|because)|waiting\s+(?:on|for)\s+(?:main|pulumi|terraform|infra|upstream|another|(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|cleanup|recovery|host))|(?:cannot|can['’]?t|couldn['’]?t|unable\s+to)\s+(?:proceed|complete|deploy|ship|merge)\s+(?:because|while|until)|(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|chat)\s+(?:will|is\s+going\s+to|has\s+to|needs?\s+to)\s+(?:(?:tell|notify|ping|let)\s+(?:me|us)\s+(?:know\s+)?(?:when|once)\b|(?:unblock|free|clear|fix|finish)\s+(?:the\s+)?(?:disk|space|cleanup|host|queue|blocker|buildbot ?3|bb3|main|ci|pipeline|deploy|infra|pulumi|terraform|pr)\b)|(?:buildbot ?3|bb3)\s+(?:(?:disk\s+)?cleanup|recovery|reclaim|queue)\s+(?:is\s+)?(?:running|in\s+progress|paused|blocked)|(?:buildbot ?3|bb3)\s+has\s+less\s+than\s+(?:the\s+required\s+)?\d+\s*(?:gb|gib)\s+free)\b/i.test(cand.lastAgentText);
     const verifiedPrHits = prRefMatches(cand.ownedPrRefs, signals.prRefs);
     // Conversational `thread.prRefs` (scraped by Paseo from assistant messages)
     // can include dependency PRs cited by another blocked consumer. Never treat
@@ -540,9 +540,14 @@ export function findPastResolutionHint(
     const title = String(rec.title ?? "").trim();
     const goal = String(rec.goal ?? rec.jobToBeDone ?? audit?.goal ?? audit?.jobToBeDone ?? "").trim();
     const resolvedMeta = `${outcome} ${deliverables}`.trim();
+    const looksUnresolvedOutcome = Boolean(
+      resolvedMeta
+      && /\b(?:blocked\s+(?:on|by)|still\s+blocked|unresolved|failed|aborted|waiting\s+(?:on|for)|pending\s+(?:owner|approval))\b/i.test(resolvedMeta)
+      && !PAST_RESOLUTION_RE.test(resolvedMeta)
+    );
+    if (looksUnresolvedOutcome) continue;
     const looksResolved = Boolean(
-      rec.archived
-      || status === "done"
+      status === "done"
       || status === "completed"
       || (resolvedMeta && PAST_RESOLUTION_RE.test(resolvedMeta))
     );
@@ -550,7 +555,7 @@ export function findPastResolutionHint(
     const hay = `${title} ${goal} ${resolvedMeta}`.toLowerCase();
     if (!hay.trim()) continue;
     // Skip historical sessions that themselves ended unresolved/blocked without a fix.
-    if (!PAST_RESOLUTION_RE.test(hay) && /\b(?:still\s+blocked|unresolved|failed|aborted)\b/i.test(hay)) continue;
+    if (!PAST_RESOLUTION_RE.test(hay) && /\b(?:blocked\s+(?:on|by)|still\s+blocked|unresolved|failed|aborted)\b/i.test(hay)) continue;
     const recRepo = normalizeRepo(rec.repo);
     let score = 0;
     let domainMatches = 0;

@@ -15,6 +15,7 @@ import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { diagnoseAgentBlocker } from "../src/fleet/watchdog.js";
 import {
   extractBlockerSignals,
+  findPastResolutionHint,
   findUnblockingSiblings,
   planBlockerUnblock
 } from "../src/fleet/blocker-unblock.js";
@@ -2389,4 +2390,43 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
     threadsByKey: new Map([[qaWaitA.key, qaWaitA], [qaWaitB.key, qaWaitB]])
   });
   assert.equal(peerHandoff.siblings.length, 0, "two handoff-waiting QA consumers must not match each other as sibling owners");
+
+  // 10. PR #462 Round 8 regressions:
+  //     a) "Task completed. The remote-dev agent will report metrics tomorrow." is NOT a dependency blocker!
+  //     b) "The task is blocked on BuildBot3. Disk cleanup is done only after the operator approves it." stays blocked!
+  //     c) Archived session with blocked outcome ("Blocked on owner approval to delete disk caches") is NOT recalled as a past fix!
+  const completedInfoUpdate = {
+    key: "paseo:srv_1.completed_info",
+    kind: "paseo",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Task completed. The remote-dev agent will report metrics tomorrow.",
+    lastAgentFull: "Task completed. The remote-dev agent will report metrics tomorrow."
+  };
+  assert.equal(diagnoseAgentBlocker(completedInfoUpdate, { now: clock }), null, "planned informational report on completed task must not trigger dependency-blocker");
+
+  const trailingCondCleanup = {
+    key: "paseo:srv_1.trailing_cond",
+    kind: "paseo",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "The task is blocked on BuildBot3. Disk cleanup is done only after the operator approves it.",
+    lastAgentFull: "The task is blocked on BuildBot3. Disk cleanup is done only after the operator approves it."
+  };
+  assert.equal(diagnoseAgentBlocker(trailingCondCleanup, { now: clock })?.kind, "dependency-blocker", "trailing conditional clause ('only after the operator approves it') must not resolve cleanup blocker");
+
+  const archivedBlockedHint = findPastResolutionHint("Blocked on BuildBot3 disk cleanup floor 50 GiB.", {
+    repo: "buildbetter-app/buildbetter",
+    indexedSessions: [{
+      key: "paseo:srv_bb3.archived_unfinished",
+      title: "BuildBot3 disk cleanup",
+      repo: "buildbetter-app/buildbetter",
+      archived: true,
+      status: "archived",
+      outcome: "Blocked on owner approval to delete disk caches"
+    }]
+  });
+  assert.equal(archivedBlockedHint, null, "archived session with blocked outcome must not be recalled as a resolved past fix");
 });

@@ -37,7 +37,7 @@ const DEPENDENCY_BLOCKER_RE = new RegExp([
   String.raw`\b(?:production\s+gate|deploy(?:ment)?|release|pipeline|pr|branch|workstream|task)\s+(?:is\s+)?blocked\s+(?:on|by)\s+(?:shared\s+)?(?:pulumi|terraform|infra(?:structure)?|staging|ci|another\s+(?:agent|pr|branch|session|workstream)|upstream|pr\s*#\d+|https?:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/pull\/\d+|buildbot\d?)\b`,
   String.raw`\b(?:couldn['’]?t|could\s+not|cannot|can['’]?t|unable\s+to)\s+(?:complete|finish|deploy|ship|merge|proceed|continue)\b[^.!?\n]{0,90}\bblocked\s+(?:on|by)\b`,
   String.raw`\bblocked\s+(?:on|by)\s+(?:another\s+(?:agent|session|pr|branch|workstream)|(?:shared\s+)?(?:pulumi|terraform|infra(?:structure)?)|upstream\s+(?:pr|fix|branch|ci)|red\s+main|main\s+being\s+red)\b`,
-  String.raw`\b(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|chat)\s+(?:will|is\s+going\s+to|has\s+to|needs?\s+to)\s+(?:tell|notify|ping|let|report|unblock|free|clear|fix|finish)\b`,
+  String.raw`\b(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|chat)\s+(?:will|is\s+going\s+to|has\s+to|needs?\s+to)\s+(?:(?:tell|notify|ping|let)\s+(?:me|us)(?:\s+know)?(?=\s+(?:when|once)\b)|(?:unblock|free|clear|fix|finish)\s+(?:the\s+)?(?:disk|space|cleanup|host|queue|blocker|buildbot ?3|bb3|main|ci|pipeline|deploy|infra|pulumi|terraform|pr)\b)`,
   String.raw`\bwaiting\s+(?:on|for)\s+(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|cleanup|recovery|host)\b`,
   String.raw`\b(?:buildbot ?3|bb3)\s+(?:(?:disk\s+)?cleanup|recovery|reclaim|queue)\s+(?:is\s+)?(?:running|in\s+progress|paused|blocked)\b`,
   String.raw`\b(?:buildbot ?3|bb3)\s+has\s+less\s+than\s+(?:the\s+required\s+)?\d+\s*(?:gb|gib)\s+free\b`
@@ -64,10 +64,12 @@ function matchNonConditionalResolution(line, regex) {
   while ((m = re.exec(s)) !== null) {
     const prefix = s.slice(Math.max(0, m.index - 80), m.index);
     const clausePrefix = prefix.split(/[.;!?\n]/).at(-1) ?? prefix;
-    if (
-      !/\b(?:when|once|until|if|before|will\s+(?:tell|notify|ping|let|report))\b/i.test(clausePrefix)
-      && !/\bafter\b[^,]*$/i.test(clausePrefix)
-    ) {
+    const suffix = s.slice(m.index + m[0].length, m.index + m[0].length + 80);
+    const clauseSuffix = suffix.split(/[.;!?\n]/)[0] ?? suffix;
+    const conditionalBefore = /\b(?:when|once|until|if|before|will\s+(?:tell|notify|ping|let|report))\b/i.test(clausePrefix)
+      || /\bafter\b[^,]*$/i.test(clausePrefix);
+    const conditionalAfter = /^\s*,?\s*(?:only\s+(?:after|once|when|if)|(?:once|when|if|unless)\b|after\s+(?:the\s+|an?\s+)?(?:owner|operator|user|human|you|we|they|it)\b|after\s+[^,.;!?]{0,40}\b(?:approv(?:es?|ed|al)|confirms?|signs?\s*off|allows?|grants?|finishes?|completes?|clears?|frees?)\b|pending\b|waiting\s+(?:on|for)\b)/i.test(clauseSuffix);
+    if (!conditionalBefore && !conditionalAfter) {
       return true;
     }
   }
