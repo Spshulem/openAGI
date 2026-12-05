@@ -5355,3 +5355,57 @@ test("PR #459 Round 60 regressions: bullet verification failures persist as open
   assert.equal(mineRes.scannedFiles, 2, "minePrecedentHistory must discover transcripts under config.paths.codexHome and claudeHome");
   assert.ok(mineRes.habits.some((h) => h.id === "mined_after_fix_verify_and_pr"));
 });
+
+test("PR #459 Round 61 regressions: current-report multi-suite test failures preserve suite identity against unrelated suite passes", () => {
+  // 1. Codex repro: "Integration tests are failing. 0 unit tests failed. All requirements are complete." must NOT clear integration failure.
+  const multiFail = {
+    key: "paseo:srv_local.r61_multi_suite_1",
+    title: "Fix parser",
+    agentStatus: "idle",
+    lastUserText: "Fix the parser and ensure integration and unit tests pass.",
+    lastAgentFull: "Integration tests are failing. 0 unit tests failed. All requirements are complete."
+  };
+  const cmf = deriveGoalContract(multiFail);
+  assert.ok(cmf.milestones.some((m) => m.status === "open" && /integration/i.test(m.label)), "integration failure must persist as open milestone");
+  assert.notEqual(evaluateGoalCompletion(cmf, multiFail).verdict, "verified_done");
+
+  // 2. Unrelated "Unit tests passed." in the same report also must NOT clear "Integration tests are failing."
+  const multiFail2 = {
+    ...multiFail,
+    key: "paseo:srv_local.r61_multi_suite_2",
+    lastAgentFull: "Integration tests are failing. Unit tests passed. All requirements are complete."
+  };
+  const cmf2 = deriveGoalContract(multiFail2);
+  assert.ok(cmf2.milestones.some((m) => m.status === "open" && /integration/i.test(m.label)));
+  assert.notEqual(evaluateGoalCompletion(cmf2, multiFail2).verdict, "verified_done");
+
+  // 3. Matching suite pass ("0 integration tests failed.") in the same report DOES clear the integration failure.
+  const matchedPass = {
+    ...multiFail,
+    key: "paseo:srv_local.r61_multi_suite_3",
+    lastAgentFull: "Integration tests failed initially. Fixed fixture; 0 integration tests failed. All requirements are complete."
+  };
+  const cmp = deriveGoalContract(matchedPass);
+  assert.equal(cmp.milestones.filter((m) => m.status === "open").length, 0);
+  assert.equal(evaluateGoalCompletion(cmp, matchedPass).verdict, "verified_done");
+
+  // 4. Comprehensive "All tests passed." in the same report DOES clear the integration failure.
+  const allPass = {
+    ...multiFail,
+    key: "paseo:srv_local.r61_multi_suite_4",
+    lastAgentFull: "Integration tests are failing. Fixed fixture; all tests passed. All requirements are complete."
+  };
+  const cap = deriveGoalContract(allPass);
+  assert.equal(cap.milestones.filter((m) => m.status === "open").length, 0);
+  assert.equal(evaluateGoalCompletion(cap, allPass).verdict, "verified_done");
+
+  // 5. Resolved unit failure + unresolved integration failure in one report persists ONLY integration (not unit).
+  const partialClear = {
+    ...multiFail,
+    key: "paseo:srv_local.r61_multi_suite_5",
+    lastAgentFull: "Unit tests failed initially. Fixed; 0 unit tests failed. Integration tests are failing."
+  };
+  const cpc = deriveGoalContract(partialClear);
+  assert.ok(cpc.milestones.some((m) => m.status === "open" && /integration/i.test(m.label)));
+  assert.equal(cpc.milestones.some((m) => /unit/i.test(m.label)), false, "already-resolved unit failure must not be persisted alongside unresolved integration failure");
+});

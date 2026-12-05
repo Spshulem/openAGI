@@ -135,9 +135,40 @@ const PASS_FRACTION_RE = /\b(\d+)\s*\/\s*(\d+)\s+(?:(?:[a-z0-9_-]+\s+){0,3})?(?:
 const PASS_FRACTION_AFTER_VERB_RE = /\b(?:pass(?:ed|ing)?|complete(?:d)?|verified|met|succeeded)\s+(\d+)\s*\/\s*(\d+)(?:\s+[a-z0-9_-]+){0,3}\b/gi;
 const FAILED_SCENARIO_RE = /\b(?:scenarios?|checks?|flows?|tests?|cases?|suites?|steps?)\s+(?:failed|failing)\b/i;
 const ZERO_FAILED_SCENARIO_RE = /\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,2}(?:scenarios?|checks?|flows?|tests?|cases?|suites?|steps?)\s+(?:failed|failing)\b/i;
-const TEST_FAILURES_RESOLVED_RE = /\b(?:all\s+(?:\d+\s+)?(?:tests?|checks?|suites?|scenarios?|flows?|cases?)\s+pass(?:ed|ing)?|(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,2}(?:tests?|checks?|suites?|scenarios?|flows?|cases?)\s+(?:failed|failing)|(?:test|ci)\s+failures?\s+(?:are\s+|have\s+been\s+)?(?:fixed|resolved))\b/i;
 const PRE_DEPLOY_QA_RE = /\b(?:for\s+(?:the\s+)?(?:previous|prior|old(?:er)?|earlier)\s+(?:build|deploy(?:ment)?|release|version)|before\s+(?:the\s+)?(?:new\s+)?(?:deploy(?:ment)?|redeploy(?:ment)?|release)|pre[- ]?deploy(?:ment)?\s+qa)\b/i;
 const GENERIC_BLOCKED_RE = /\b(?:still\s+blocked|blocked\s+(?:on|by)\b|remains?\s+blocked)\b/i;
+
+const TEST_SUITE_GENERIC_MODIFIERS = new Set([
+  "a", "an", "the", "all", "every", "each", "both", "these", "those", "our", "my", "your", "their", "its",
+  "zero", "no", "remaining", "existing", "affected", "relevant", "focused", "targeted", "automated",
+  "full", "entire", "whole", "new", "old", "other", "more", "few", "several", "many", "some", "any",
+  "earlier", "previously", "initially", "originally", "first", "then", "also", "just", "only",
+  "fixed", "them", "ran", "running", "reran", "re-ran", "verified", "checked", "after", "before",
+  "when", "since", "that", "which", "so", "but", "yet", "however", "although", "while",
+  "failed", "failing", "passed", "passing", "broken", "flaky", "total", "test", "tests", "suite", "suites",
+  "check", "checks", "scenario", "scenarios", "flow", "flows", "case", "cases", "step", "steps", "failure", "failures",
+  "ci", "and", "or", "of", "in", "on", "for", "with", "are", "is", "were", "was", "have", "has", "been", "still", "now"
+]);
+
+const TEST_FAIL_PHRASE_RE = /\b(?:(?:[1-9]\d*\s+)?(?:[a-z][a-z0-9_-]{1,24}\s+(?:(?:and|or)\s+[a-z][a-z0-9_-]{1,24}\s+)?){0,2}(?:tests?|test\s+suites?|suites?|scenarios?|flows?|cases?|checks?|steps?)\s+(?:(?:are|is|were|was|have|has)\s+)?(?:still\s+)?(?:failed|failing))\b/gi;
+const TEST_PASS_EXPLICIT_RE = /\b(?:all\s+(?:\d+\s+)?(?:[a-z][a-z0-9_-]{1,24}\s+(?:(?:and|or)\s+[a-z][a-z0-9_-]{1,24}\s+)?){0,2}(?:tests?|test\s+suites?|suites?|checks?|scenarios?|flows?|cases?)\s+pass(?:ed|ing)?|(?:0|zero|no)\s+(?:[a-z][a-z0-9_-]{1,24}\s+(?:(?:and|or)\s+[a-z][a-z0-9_-]{1,24}\s+)?){0,2}(?:tests?|test\s+suites?|suites?|checks?|scenarios?|flows?|cases?)\s+(?:failed|failing)|(?:[a-z][a-z0-9_-]{1,24}\s+(?:(?:and|or)\s+[a-z][a-z0-9_-]{1,24}\s+)?){0,2}(?:test|ci)\s+failures?\s+(?:are\s+|have\s+been\s+)?(?:fixed|resolved))\b/gi;
+const TEST_PASS_BARE_SUITE_RE = /\b(?:[a-z][a-z0-9_-]{1,24}\s+(?:(?:and|or)\s+[a-z][a-z0-9_-]{1,24}\s+)?){1,2}(?:tests?|test\s+suites?|suites?|scenarios?|flows?|cases?)\s+(?:all\s+)?(?:pass(?:ed|ing)?|are\s+green|green|fixed|resolved)\b/gi;
+const PASS_NEGATED_PREFIX_RE = /\b(?:not|never|didn'?t|did\s+not|haven'?t|have\s+not|hasn'?t|has\s+not|won'?t|cannot|can'?t)\s+$/i;
+
+function extractTestSuiteQualifiers(phrase) {
+  const head = String(phrase ?? "")
+    .replace(/\b(?:tests?|test\s+suites?|suites?|checks?|scenarios?|flows?|cases?|steps?|failures?)\b[\s\S]*$/i, "")
+    .toLowerCase();
+  const segments = head.split(/\b(?:and|or)\b/i);
+  const suites = [];
+  for (const seg of segments) {
+    const tokens = (seg.match(/[a-z][a-z0-9_-]{1,24}/g) ?? []).filter((tok) => !TEST_SUITE_GENERIC_MODIFIERS.has(tok));
+    if (!tokens.length) continue;
+    const joined = tokens.join(" ");
+    if (!suites.includes(joined)) suites.push(joined);
+  }
+  return suites;
+}
 
 const VERIFICATION_CATEGORIES = [
   {
@@ -159,30 +190,91 @@ const VERIFICATION_CATEGORIES = [
     id: "ci",
     failRe: /\b(?:ci|checks?)\s+(?:failed|are\s+failing|is\s+failing|still\s+failing|is\s+red)\b/i,
     passRe: /\b(?:ci|all\s+(?:\d+\s+)?checks?)\s+(?:pass(?:ed|ing)?|succeeded|is\s+green|are\s+green|green|fixed|resolved)\b/i
-  },
-  {
-    id: "tests",
-    failRe: new RegExp(`${FAILED_SCENARIO_RE.source}|\\b(?:tests?|test\\s+suite|unit\\s+tests?|integration\\s+tests?)\\s+(?:failed|are\\s+failing|is\\s+failing|still\\s+failing)\\b|\\b[1-9]\\d*\\s+(?:[a-z0-9_-]+\\s+){0,2}(?:tests?|checks?|suites?|scenarios?|flows?|cases?)\\s+(?:failed|failing)\\b`, "i"),
-    passRe: TEST_FAILURES_RESOLVED_RE
   }
 ];
 
-function hasUnresolvedTestFailuresIn(text) {
-  const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
-  const lastFail = {};
-  const lastPass = {};
-  for (let i = 0; i < sentences.length; i += 1) {
-    const s = sentences[i];
-    const cleanedZero = s.replace(new RegExp(ZERO_FAILED_SCENARIO_RE.source, "gi"), "");
+function findUnresolvedVerificationFailures(text) {
+  const clauses = String(text ?? "")
+    .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|although|while)\b\s*|\s*,\s*(?=(?:0|zero|no|all|[1-9]\d*)\s+(?:[a-z0-9_-]+\s+){0,2}(?:tests?|test\s+suites?|suites?|checks?|scenarios?|flows?|cases?)\b)/i)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const unresolved = new Set();
+  for (const clause of clauses) {
+    const cleanedZero = clause.replace(new RegExp(ZERO_FAILED_SCENARIO_RE.source, "gi"), "");
     for (const cat of VERIFICATION_CATEGORIES) {
       if (cat.failRe.test(cleanedZero)) {
-        lastFail[cat.id] = i;
-      } else if (cat.passRe.test(s)) {
-        lastPass[cat.id] = i;
+        unresolved.add(cat.id);
+      } else if (cat.passRe.test(clause)) {
+        const m = cat.passRe.exec(clause);
+        const before = m ? clause.slice(0, m.index) : "";
+        if (!PASS_NEGATED_PREFIX_RE.test(before)) {
+          unresolved.delete(cat.id);
+        }
+      }
+    }
+    TEST_FAIL_PHRASE_RE.lastIndex = 0;
+    let failMatch;
+    let hadTestFail = false;
+    while ((failMatch = TEST_FAIL_PHRASE_RE.exec(cleanedZero)) !== null) {
+      hadTestFail = true;
+      const suites = extractTestSuiteQualifiers(failMatch[0]);
+      if (suites.length) {
+        for (const suite of suites) unresolved.add(`tests:${suite}`);
+      } else {
+        unresolved.add("tests:generic");
+      }
+    }
+    if (!hadTestFail) {
+      let matchedExplicit = false;
+      TEST_PASS_EXPLICIT_RE.lastIndex = 0;
+      let passMatch;
+      while ((passMatch = TEST_PASS_EXPLICIT_RE.exec(clause)) !== null) {
+        const before = clause.slice(0, passMatch.index);
+        if (PASS_NEGATED_PREFIX_RE.test(before)) continue;
+        matchedExplicit = true;
+        const suites = extractTestSuiteQualifiers(passMatch[0]);
+        if (suites.length) {
+          for (const key of [...unresolved]) {
+            if (!key.startsWith("tests:")) continue;
+            const failedSuite = key.slice("tests:".length);
+            if (failedSuite === "generic") continue;
+            if (suites.some((q) => failedSuite === q || failedSuite.split(" ").includes(q))) {
+              unresolved.delete(key);
+            }
+          }
+        } else {
+          for (const key of [...unresolved]) {
+            if (key.startsWith("tests:")) unresolved.delete(key);
+          }
+        }
+      }
+      if (!matchedExplicit) {
+        TEST_PASS_BARE_SUITE_RE.lastIndex = 0;
+        while ((passMatch = TEST_PASS_BARE_SUITE_RE.exec(clause)) !== null) {
+          const before = clause.slice(0, passMatch.index);
+          if (PASS_NEGATED_PREFIX_RE.test(before)) continue;
+          const suites = extractTestSuiteQualifiers(passMatch[0]);
+          if (suites.length) {
+            for (const key of [...unresolved]) {
+              if (!key.startsWith("tests:")) continue;
+              const failedSuite = key.slice("tests:".length);
+              if (failedSuite === "generic") continue;
+              if (suites.some((q) => failedSuite === q || failedSuite.split(" ").includes(q))) {
+                unresolved.delete(key);
+              }
+            }
+          } else {
+            unresolved.delete("tests:generic");
+          }
+        }
       }
     }
   }
-  return VERIFICATION_CATEGORIES.some((cat) => (lastFail[cat.id] ?? -1) >= 0 && (lastFail[cat.id] ?? -1) > (lastPass[cat.id] ?? -1));
+  return unresolved;
+}
+
+function hasUnresolvedTestFailuresIn(text) {
+  return findUnresolvedVerificationFailures(text).size > 0;
 }
 
 function analyzePassFractions(text) {
@@ -1282,10 +1374,13 @@ export function deriveGoalContract(
       .filter((m) => m.source !== "prose")
       .map((m) => proseKeywords(m.label))
       .filter((kws) => kws.length > 0);
-    const reportHasUnresolvedTests = hasUnresolvedTestFailuresIn(latestReport);
+    const unresolvedReportFailures = findUnresolvedVerificationFailures(latestReport);
     for (const sentence of reportSentences) {
       const isOwnerBlockedProse = hasAffirmativeOwnerBlocker(sentence);
-      const isTestFailureProse = reportHasUnresolvedTests && hasUnresolvedTestFailuresIn(sentence);
+      const sentenceFailureKeys = unresolvedReportFailures.size > 0
+        ? findUnresolvedVerificationFailures(sentence)
+        : new Set();
+      const isTestFailureProse = [...sentenceFailureKeys].some((key) => unresolvedReportFailures.has(key));
       const isUnfinishedProse = isOwnerBlockedProse
         || isTestFailureProse
         || analyzePassFractions(sentence).hasPartial
