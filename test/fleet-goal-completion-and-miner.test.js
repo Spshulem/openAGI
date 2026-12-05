@@ -4141,3 +4141,120 @@ test("PR #459 Round 40 regressions: invalidate internal-upload confirmation when
   const ce2 = deriveGoalContract(e3Turn2, { existingContract: ce1, pr: prMerged });
   assert.equal(evaluateGoalCompletion(ce2, e3Turn2, { pr: prMerged }).verdict, "verified_done", "'E3 completed.' must resolve synthetic prose milestone from 'E3 has not begun.'");
 });
+
+test("PR #459 Round 41 regressions: skip store_submit after public submission confirmed, QA-only on existing build reaches verified_done, unreadable linked PR stays pending, and snoozed ActiveWork suppresses owner asks", async (t) => {
+  // 1. Combined public App Store review + backend staging deploy/QA: once public submission is confirmed,
+  //    skip store_submit gate and advance backend deployment!
+  const comboThread = {
+    key: "paseo:srv_local.r41_combo_submitted",
+    title: "App Store review and backend staging deploy",
+    agentStatus: "idle",
+    lastUserText: "Submit the app for App Store review, deploy the backend to staging, and QA.",
+    lastAgentFull: "Submitted for App Store review. Uploaded to TestFlight, valid and ready for internal testing."
+  };
+  const cCombo = deriveGoalContract(comboThread);
+  assert.equal(cCombo.storeSubmissionConfirmed, true);
+  const vCombo = evaluateGoalCompletion(cCombo, comboThread);
+  assert.notEqual(vCombo.ownerGate, "store_submit", "confirmed public store submission must not re-prompt store_submit");
+  assert.equal(vCombo.verdict, "continue_goal");
+  assert.equal(vCombo.nextStage, "deploy");
+
+  // 2. QA-only against existing staging build reaches verified_done when QA passes cleanly without requiring a new deploy!
+  const qaOnlyThread = {
+    key: "paseo:srv_local.r41_qa_existing",
+    title: "QA existing staging build",
+    agentStatus: "idle",
+    lastUserText: "Run QA on the existing staging build.",
+    lastAgentFull: "QA passed cleanly on staging."
+  };
+  const cQaOnly = deriveGoalContract(qaOnlyThread);
+  assert.equal(cQaOnly.requiresDeploy, false);
+  assert.equal(cQaOnly.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(cQaOnly, qaOnlyThread).verdict, "verified_done");
+
+  // 3. Linked PR that becomes unreadable (pr: null, prUnreadable: true) must NOT return verified_done!
+  const openPr = { ref: "acme/app#499", state: "OPEN", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const prThread = {
+    key: "paseo:srv_local.r41_unreadable_pr",
+    title: "Ship PR #499",
+    prRefs: ["acme/app#499"],
+    agentStatus: "idle",
+    lastUserText: "Ship PR #499, deploy to staging, and QA.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging."
+  };
+  const cOpen = deriveGoalContract(prThread, { pr: openPr });
+  assert.notEqual(evaluateGoalCompletion(cOpen, prThread, { pr: openPr }).verdict, "verified_done");
+  const cUnreadable = deriveGoalContract(prThread, { existingContract: cOpen, pr: null });
+  const vUnreadable = evaluateGoalCompletion(cUnreadable, prThread, { pr: null, prUnreadable: true });
+  assert.notEqual(vUnreadable.verdict, "verified_done", "unreadable linked PR must keep merge verification pending");
+
+  // 4. Linked ActiveWork goal with an unexpired snooze must suppress owner-gate and blocker questions!
+  const dir = tmpDir("openagi-r41-snoozed-goal-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const clock = Date.parse("2026-12-05T07:00:00.000Z");
+  const blockedThread = {
+    key: "paseo:srv_local.r41_snoozed_blocker",
+    kind: "paseo",
+    id: "r41_snoozed_blocker",
+    title: "E3 training",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 60 * 60_000).toISOString(),
+    lastUserText: "Finish E3 training.",
+    lastAgentAt: new Date(clock - 20 * 60_000).toISOString(),
+    lastActivityAt: new Date(clock - 20 * 60_000).toISOString(),
+    lastAgentText: "E3 is blocked only by missing consequence data.",
+    lastAgentFull: "E3 is blocked only by missing consequence data.",
+    meta: { serverId: "srv_local", isLocalHost: true }
+  };
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [blockedThread],
+      executor: { async deliver() { return { status: "sent", route: "paseo-send" }; }, inFlight: () => [], whenIdle: async () => {} },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => sup.stop());
+  sup.activeWork.trackWork({
+    project: "app",
+    goal: "Finish E3 training.",
+    doneCriteria: "E3 training verified",
+    owner: { threadKey: blockedThread.key },
+    permittedNudges: "resume_owner"
+  });
+  const liveItem = sup.activeWork.state.items[0];
+  liveItem.owner = { ...(liveItem.owner ?? {}), threadKey: blockedThread.key };
+  liveItem.state = "snoozed";
+  liveItem.snoozedUntil = new Date(clock + 24 * 60 * 60_000).toISOString();
+  sup.activeWork._save?.();
+  assert.equal(sup.activeWork.findActiveGoalForThread(blockedThread.key)?.state, "snoozed");
+  const asks = [];
+  await sup.processGoalCompletionContracts({
+    items: [{ thread: blockedThread, pr: null, classified: { state: "idle", reason: "idle", readiness: null, snag: null } }],
+    decisions: [],
+    asks,
+    askedThreadKeys: new Set(),
+    prs: new Map(),
+    started: clock,
+    config: sup.config
+  });
+  assert.equal(asks.length, 0, "unexpired ActiveWork snooze must suppress goal-contract owner questions");
+});

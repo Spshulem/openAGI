@@ -5815,7 +5815,7 @@ export class FleetSupervisor {
       }
     };
 
-    for (const { thread, classified, pr: itemPr } of items) {
+    for (const { thread, classified, pr: itemPr, prUnreadable: itemPrUnreadable } of items) {
       if (!thread?.key || thread.excluded || thread.archived) continue;
       if (thread.watchOnly || thread.meta?.watchOnly) continue;
       const activeGoal = (() => {
@@ -5897,7 +5897,8 @@ export class FleetSupervisor {
         return lastNudgeStartMs > 0 && lastUserMs > lastNudgeStartMs && (started - lastUserMs) < ownerDrivenMs;
       };
 
-      const verdict = evaluateGoalCompletion(contract, thread, { pr, classified, now: started });
+      const prUnreadable = Boolean(itemPrUnreadable || ((thread.prRefs?.length || contract.prRef) && !pr));
+      const verdict = evaluateGoalCompletion(contract, thread, { pr, prUnreadable, classified, now: started });
       if (verdict.verdict === "verified_done") {
         removeGenericGoalContinuation(thread.key);
         this.goalContracts.markStatus(thread.key, "verified_done", { currentStage: "verified_done", at: started });
@@ -6043,7 +6044,12 @@ export class FleetSupervisor {
         }
       }
 
-      if (verdict.verdict === "awaiting_owner_gate" || verdict.verdict === "blocked_on_owner") {
+      const activeGoalSnoozed = Boolean(
+        activeGoal?.state === "paused"
+        || (activeGoal?.state === "snoozed" && (!Number.isFinite(Date.parse(activeGoal.snoozedUntil ?? "")) || Date.parse(activeGoal.snoozedUntil ?? "") > started))
+        || (activeGoal?.snoozedUntil && Date.parse(activeGoal.snoozedUntil) > started)
+      );
+      if ((verdict.verdict === "awaiting_owner_gate" || verdict.verdict === "blocked_on_owner") && !activeGoalSnoozed) {
         this.goalContracts.markStatus(thread.key, verdict.verdict, {
           currentStage: verdict.currentStage,
           ownerBlockedOn: verdict.blockedReason,
@@ -8759,7 +8765,7 @@ export class FleetSupervisor {
     const failoverAsks = [];
     if (this.mode === "auto") {
       let failoversThisTick = 0;
-      for (const { thread, classified, pr: itemPr } of items) {
+      for (const { thread, classified, pr: itemPr, prUnreadable: itemPrUnreadable } of items) {
         if (failoversThisTick >= 2) break;
         if (!thread?.key || thread.kind !== "paseo" || thread.excluded || thread.archived) continue;
         // A watch-only session is never resumed or replaced on its own.
