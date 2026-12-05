@@ -39,11 +39,11 @@ const AUTHORIZED_DEPLOY_RE = new RegExp(
   "i"
 );
 const AUTHORIZED_PROD_DEPLOY_RE = new RegExp(
-  String.raw`\b(?:(?:deploy|ship|promote|release)(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b`,
+  String.raw`\b(?:(?:deploy|ship|promote|release)(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+prod(?:uction)?)\b`,
   "i"
 );
 const PROD_DEPLOY_TARGET_RE = new RegExp(
-  String.raw`\b(?:(?:deploy|ship|promote|release)(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b`,
+  String.raw`\b(?:(?:deploy|ship|promote|release)(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+prod(?:uction)?)\b`,
   "i"
 );
 const STAGING_DEPLOY_TARGET_RE = new RegExp(
@@ -275,6 +275,111 @@ function findUnresolvedVerificationFailures(text) {
 
 function hasUnresolvedTestFailuresIn(text) {
   return findUnresolvedVerificationFailures(text).size > 0;
+}
+
+const SUITE_DONE_CLAUSE_RE = /\b(?:pass(?:ed|ing)?|complete(?:d)?|finished|done|green|clean(?:ly)?|fixed|resolved|succeeded|ok|verified|(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,2}(?:fail(?:ed|ing|ures?)|errors?))\b/i;
+const VERIF_NOT_RERUN_RE = /\b(?:not(?:\s+yet)?\s+(?:re-?run|run|executed|tested|checked|verified)|(?:were|was|have\s+been|has\s+been|are|is)\s+not(?:\s+yet)?\s+(?:re-?run|run|executed|tested|checked|verified)|skipped|omitted|unrun)\b/i;
+
+function remainingVerificationFailureKeys(prevKeys, recoveryText, { label = "" } = {}) {
+  const remaining = new Set(Array.isArray(prevKeys) ? prevKeys : []);
+  const text = String(recoveryText ?? "").trim();
+  const freshFailures = findUnresolvedVerificationFailures(text);
+  const labelFailures = freshFailures.size === 0 && label ? findUnresolvedVerificationFailures(`${label} ${text}`) : new Set();
+  for (const fk of [...freshFailures, ...labelFailures]) remaining.add(fk);
+  if (!text || remaining.size === 0) return [...remaining];
+
+  const clauses = text
+    .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|although|while|though|whereas|except)\b\s*/i)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  const blockedClauses = clauses.filter((c) => VERIF_NOT_RERUN_RE.test(c) || findUnresolvedVerificationFailures(c).size > 0);
+  const isBlockedInReport = (key) => {
+    if (freshFailures.has(key) || labelFailures.has(key)) return true;
+    if (key.startsWith("tests:")) {
+      const suite = key.slice("tests:".length);
+      if (suite !== "generic") {
+        return blockedClauses.some((c) => new RegExp(`\\b${suite.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(c));
+      }
+    }
+    return false;
+  };
+
+  const labelLower = String(label ?? "").toLowerCase();
+  const labelCategory = /\b(?:build|compil(?:e|ation)|xcodebuild)\b/.test(labelLower) ? "build"
+    : /\b(?:lint(?:er|ing)?|eslint|ruff)\b/.test(labelLower) ? "lint"
+      : /\b(?:typecheck(?:ing)?|tsc|mypy|pyright)\b/.test(labelLower) ? "typecheck"
+        : /\bci\b/.test(labelLower) ? "ci"
+          : /\btests?\b/.test(labelLower) ? "tests" : null;
+
+  for (const clause of clauses) {
+    if (VERIF_NOT_RERUN_RE.test(clause) || findUnresolvedVerificationFailures(clause).size > 0) continue;
+    const cleanedZero = clause.replace(new RegExp(ZERO_FAILED_SCENARIO_RE.source, "gi"), "");
+    if (OPEN_MILESTONE_SIGNAL_RE.test(cleanedZero) || hasUnfinishedProseStatus(cleanedZero) || analyzePassFractions(clause).hasPartial) continue;
+    const fracs = analyzePassFractions(clause);
+    const hasAffirmativeSuccess = (fracs.hasFull && !fracs.hasPartial)
+      || hasAffirmativeSentenceMatch(clause, SUITE_DONE_CLAUSE_RE, DONE_MILESTONE_NEGATED_PREFIX_RE);
+    if (!hasAffirmativeSuccess) continue;
+
+    let matchedExplicitCategory = null;
+    for (const cat of VERIFICATION_CATEGORIES) {
+      if (cat.passRe.test(clause) || (new RegExp(`\\b${cat.id}\\b`, "i").test(clause) && hasAffirmativeSuccess)) {
+        matchedExplicitCategory = cat.id;
+        if (!isBlockedInReport(cat.id)) remaining.delete(cat.id);
+      }
+    }
+    if (!matchedExplicitCategory && labelCategory && labelCategory !== "tests" && !/\b(?:tests?|suites?)\b/i.test(clause)) {
+      if (!isBlockedInReport(labelCategory)) remaining.delete(labelCategory);
+    }
+
+    const explicitTestPass = new RegExp(TEST_PASS_EXPLICIT_RE.source, "i").exec(clause);
+    const mentionsTestsOrSuite = /\b(?:tests?|test\s+suites?|suites?|scenarios?|flows?|cases?)\b/i.test(clause);
+    if (explicitTestPass && !PASS_NEGATED_PREFIX_RE.test(clause.slice(0, explicitTestPass.index))) {
+      const suites = extractTestSuiteQualifiers(explicitTestPass[0]);
+      if (suites.length === 0) {
+        for (const key of [...remaining]) {
+          if (key.startsWith("tests:") && !isBlockedInReport(key)) remaining.delete(key);
+        }
+      } else {
+        for (const key of [...remaining]) {
+          if (!key.startsWith("tests:") || isBlockedInReport(key)) continue;
+          const failedSuite = key.slice("tests:".length);
+          if (failedSuite === "generic") continue;
+          if (suites.some((q) => failedSuite === q || failedSuite.split(" ").includes(q))) {
+            remaining.delete(key);
+          }
+        }
+      }
+      continue;
+    }
+    if (mentionsTestsOrSuite) {
+      const suites = extractTestSuiteQualifiers(clause);
+      if (suites.length > 0) {
+        for (const key of [...remaining]) {
+          if (!key.startsWith("tests:") || isBlockedInReport(key)) continue;
+          const failedSuite = key.slice("tests:".length);
+          if (failedSuite === "generic") continue;
+          if (suites.some((q) => failedSuite === q || failedSuite.split(" ").includes(q))) {
+            remaining.delete(key);
+          }
+        }
+      } else if (/\ball\b/i.test(clause) || /\b(?:0|zero|no)\s+(?:tests?|fail)/i.test(clause)) {
+        for (const key of [...remaining]) {
+          if (key.startsWith("tests:") && !isBlockedInReport(key)) remaining.delete(key);
+        }
+      } else if (!isBlockedInReport("tests:generic")) {
+        remaining.delete("tests:generic");
+      }
+    } else if (!matchedExplicitCategory && labelCategory === "tests") {
+      if (/\ball\s+(?:\d+\s+)?(?:tests?|suites?|checks?|passing|passed|green)\b/i.test(clause) || (fracs.hasFull && !fracs.hasPartial)) {
+        for (const key of [...remaining]) {
+          if (key.startsWith("tests:") && !isBlockedInReport(key)) remaining.delete(key);
+        }
+      } else if (!isBlockedInReport("tests:generic")) {
+        remaining.delete("tests:generic");
+      }
+    }
+  }
+  return [...remaining];
 }
 
 function analyzePassFractions(text) {
@@ -909,7 +1014,9 @@ export function extractMilestonesFromText(text) {
     const doneNegated = DONE_MILESTONE_SIGNAL_RE.test(rawDetail) && !doneAffirmative;
     const hasOpenStatus = OPEN_MILESTONE_STATUS_RE.test(rawDetail) && !NEGATED_OPEN_STATUS_RE.test(rawDetail);
     const hasGenericBlocker = hasAffirmativeSentenceMatch(rawDetail, GENERIC_BLOCKED_RE, OWNER_BLOCKER_NEGATED_PREFIX_RE);
-    const hasVerificationFailure = hasUnresolvedTestFailuresIn(rawDetail) || hasUnresolvedTestFailuresIn(`${label} ${rawDetail}`);
+    const detailFailures = findUnresolvedVerificationFailures(rawDetail);
+    const verificationFailureKeys = [...(detailFailures.size > 0 ? detailFailures : findUnresolvedVerificationFailures(`${label} ${rawDetail}`))];
+    const hasVerificationFailure = verificationFailureKeys.length > 0;
     let status = "noted";
     if (hasAffirmativeOwnerBlocker(rawDetail)) status = "blocked_on_owner";
     else if (frac.hasPartial || doneNegated || OPEN_MILESTONE_SIGNAL_RE.test(rawDetail) || hasOpenStatus || hasGenericBlocker || hasVerificationFailure) status = "open";
@@ -921,7 +1028,7 @@ export function extractMilestonesFromText(text) {
       label,
       detail,
       status,
-      ...(hasVerificationFailure ? { verificationFailure: true } : {}),
+      ...(hasVerificationFailure ? { verificationFailure: true, verificationFailureKeys } : {}),
       ...(approvalFlags ? { approvalFlags } : {})
     });
   }
@@ -1323,22 +1430,43 @@ export function deriveGoalContract(
   for (const ms of extractedMilestones) {
     const k = ms.label.toLowerCase();
     const prev = milestoneMap.get(k);
-    const status = ms.status === "noted" && prev && (prev.status === "open" || prev.status === "blocked_on_owner" || prev.status === "done")
+    const prevFailureKeys = Array.isArray(prev?.verificationFailureKeys) && prev.verificationFailureKeys.length > 0
+      ? prev.verificationFailureKeys
+      : (prev?.verificationFailure ? [...findUnresolvedVerificationFailures(`${prev.label ?? ""} ${prev.detail ?? ""}`)] : []);
+    let status = ms.status === "noted" && prev && (prev.status === "open" || prev.status === "blocked_on_owner" || prev.status === "done")
       ? prev.status
       : ms.status;
+    let detail = ms.detail;
+    let nextFailureKeys = Array.isArray(ms.verificationFailureKeys) ? [...ms.verificationFailureKeys] : [];
+    if (prev && prev.status === "open" && (prev.verificationFailure || prevFailureKeys.length > 0)) {
+      const trackedKeys = prevFailureKeys.length > 0 ? prevFailureKeys : ["tests:generic"];
+      const stillOpenKeys = remainingVerificationFailureKeys(trackedKeys, ms.detail, { label: ms.label });
+      if (stillOpenKeys.length > 0) {
+        status = "open";
+        nextFailureKeys = [...new Set([...stillOpenKeys, ...nextFailureKeys])];
+        if (!ms.verificationFailure && prev.detail) {
+          detail = prev.detail;
+        }
+      }
+    }
     // Preserve previously established approval requirements on unresolved
     // milestones across abbreviated or unrelated follow-up wording (e.g.
     // "- **Cleanup:** pending. Delete database volumes." -> "- **Cleanup:** pending, without test coverage."),
     // clearing an individual requirement ONLY when done or explicitly cancelled for that specific action.
     const mergedApprovalFlags = mergePersistedApprovalFlags(prev?.approvalFlags, ms.approvalFlags, ms.detail, status);
-    const keepVerificationFailure = status !== "done" && Boolean(ms.verificationFailure || prev?.verificationFailure);
+    const keepVerificationFailure = status !== "done" && (nextFailureKeys.length > 0 || Boolean(ms.verificationFailure || prev?.verificationFailure));
     const nextMs = {
       ...ms,
+      detail,
       status,
       ...(keepVerificationFailure ? { verificationFailure: true } : {}),
+      ...(keepVerificationFailure && nextFailureKeys.length > 0 ? { verificationFailureKeys: nextFailureKeys } : {}),
       ...(mergedApprovalFlags ? { approvalFlags: mergedApprovalFlags } : {})
     };
-    if (!keepVerificationFailure) delete nextMs.verificationFailure;
+    if (!keepVerificationFailure) {
+      delete nextMs.verificationFailure;
+      delete nextMs.verificationFailureKeys;
+    }
     milestoneMap.delete(k);
     milestoneMap.set(k, nextMs);
   }
@@ -1422,6 +1550,21 @@ export function deriveGoalContract(
         (c) => matchesSpecificMilestone(c, ms.label, msKws) && notRerunOrSkippedRe.test(c)
       );
       if (explicitlyNotRerunInReport) continue;
+      const msFailureKeys = Array.isArray(ms.verificationFailureKeys) && ms.verificationFailureKeys.length > 0
+        ? ms.verificationFailureKeys
+        : (ms.verificationFailure ? [...findUnresolvedVerificationFailures(`${ms.label ?? ""} ${ms.detail ?? ""}`)] : []);
+      if (ms.verificationFailure && msFailureKeys.length > 0) {
+        const remainingKeys = remainingVerificationFailureKeys(msFailureKeys, candidateClauses.join(". "));
+        if (remainingKeys.length > 0) {
+          milestoneMap.set(k, { ...ms, verificationFailureKeys: remainingKeys });
+          continue;
+        }
+        const nextMs = { ...ms, status: "done", detail: "Completed per subsequent report." };
+        delete nextMs.verificationFailure;
+        delete nextMs.verificationFailureKeys;
+        milestoneMap.set(k, nextMs);
+        continue;
+      }
       const resolvedBySentence = candidateClauses.some((s) => {
         const cleanedForFailCheck = s.replace(/\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,3}(?:fail(?:ed|ing|ures?|s)?|errors?|bugs?|issues?|regressions?)\b/gi, "");
         if (OPEN_MILESTONE_SIGNAL_RE.test(cleanedForFailCheck) || hasUnfinishedProseStatus(cleanedForFailCheck) || notRerunOrSkippedRe.test(cleanedForFailCheck) || analyzePassFractions(s).hasPartial || GENERIC_BLOCKED_RE.test(cleanedForFailCheck) || hasAffirmativeOwnerBlocker(s) || hasUnresolvedTestFailuresIn(s)) return false;
@@ -1437,6 +1580,7 @@ export function deriveGoalContract(
       if (resolvedBySentence) {
         const nextMs = { ...ms, status: "done", detail: "Completed per subsequent report." };
         delete nextMs.verificationFailure;
+        delete nextMs.verificationFailureKeys;
         milestoneMap.set(k, nextMs);
       }
     }
@@ -1450,7 +1594,8 @@ export function deriveGoalContract(
       const sentenceFailureKeys = unresolvedReportFailures.size > 0
         ? findUnresolvedVerificationFailures(sentence)
         : new Set();
-      const isTestFailureProse = [...sentenceFailureKeys].some((key) => unresolvedReportFailures.has(key));
+      const matchedFailureKeys = [...sentenceFailureKeys].filter((key) => unresolvedReportFailures.has(key));
+      const isTestFailureProse = matchedFailureKeys.length > 0;
       const isUnfinishedProse = isOwnerBlockedProse
         || isTestFailureProse
         || analyzePassFractions(sentence).hasPartial
@@ -1502,11 +1647,13 @@ export function deriveGoalContract(
         const mergedStatus = existingEntry.status === "blocked_on_owner" || nextStatus === "blocked_on_owner"
           ? "blocked_on_owner"
           : "open";
+        const mergedFailureKeys = [...new Set([...(existingEntry.verificationFailureKeys ?? []), ...matchedFailureKeys])];
         milestoneMap.set(matchedKey, {
           ...existingEntry,
           detail: extractedInSameReport ? existingEntry.detail : cleanLine(sentence, 160),
           status: mergedStatus,
           ...(isTestFailureProse || existingEntry.verificationFailure ? { verificationFailure: true } : {}),
+          ...(mergedFailureKeys.length > 0 ? { verificationFailureKeys: mergedFailureKeys } : {}),
           ...(mergedApprovalFlags ? { approvalFlags: mergedApprovalFlags } : {})
         });
       } else {
@@ -1516,7 +1663,7 @@ export function deriveGoalContract(
           detail: cleanLine(sentence, 160),
           status: nextStatus,
           source: "prose",
-          ...(isTestFailureProse ? { verificationFailure: true } : {}),
+          ...(isTestFailureProse ? { verificationFailure: true, verificationFailureKeys: matchedFailureKeys } : {}),
           ...(mergedApprovalFlags ? { approvalFlags: mergedApprovalFlags } : {})
         });
       }

@@ -5541,3 +5541,70 @@ test("PR #459 Round 62 regressions: chronological owner turn replay, clause-boun
   assert.equal(cCondB.qaConfirmed, false, "synthetic notice must not refresh stale QA evidence for new PR head");
   assert.notEqual(evaluateGoalCompletion(cCondB, condThreadB, { pr: prHeadB }).verdict, "verified_done");
 });
+
+test("PR #459 Round 63 regressions: versioned staging deploy stays staging-scoped, and broad-label bullet replacements must clear the failed suite identity", () => {
+  // 1. "Deploy v2 to staging and QA the new build." must NOT set requiresProdDeploy or prodDeployAuthorized!
+  const prMerged = { ref: "acme/app#630", state: "MERGED", headOid: "r63_sha_1", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const v2Staging = {
+    key: "paseo:srv_local.r63_v2_staging",
+    title: "Deploy v2",
+    prRefs: ["acme/app#630"],
+    agentStatus: "idle",
+    lastUserText: "Deploy v2 to staging and QA the new build.",
+    lastAgentFull: "Deployed v2 to staging. QA passed cleanly on staging."
+  };
+  const cv2 = deriveGoalContract(v2Staging, { pr: prMerged });
+  assert.equal(cv2.requiresProdDeploy, false, "'Deploy v2 to staging' must not require production deploy");
+  assert.equal(cv2.prodDeployAuthorized, false, "'Deploy v2 to staging' must not grant production authorization");
+  assert.equal(cv2.requiresStagingDeploy, true);
+  assert.equal(cv2.deployAuthorized, true);
+  assert.equal(evaluateGoalCompletion(cv2, v2Staging, { pr: prMerged }).verdict, "verified_done");
+
+  // Versioned production deploy still requires & authorizes production.
+  const v2Prod = {
+    ...v2Staging,
+    key: "paseo:srv_local.r63_v2_prod",
+    lastUserText: "Deploy v2 to production and QA.",
+    lastAgentFull: "Deployed v2 to staging. QA passed cleanly on staging."
+  };
+  const cv2p = deriveGoalContract(v2Prod, { pr: prMerged });
+  assert.equal(cv2p.requiresProdDeploy, true);
+  assert.equal(cv2p.prodDeployAuthorized, true);
+  assert.notEqual(evaluateGoalCompletion(cv2p, v2Prod, { pr: prMerged }).verdict, "verified_done");
+
+  // 2. Broad-label bullet replacement "- **Tests:** Unit tests completed successfully." must NOT erase "- **Tests:** Integration tests are failing."!
+  const bFail1 = {
+    key: "paseo:srv_local.r63_bullet_suite_replace",
+    title: "Fix parser",
+    agentStatus: "idle",
+    lastUserText: "Fix the parser and ensure integration and unit tests pass.",
+    lastAgentFull: "- **Tests:** Integration tests are failing."
+  };
+  const cbf1 = deriveGoalContract(bFail1);
+  const ms1 = cbf1.milestones.find((m) => m.label === "Tests");
+  assert.equal(ms1?.status, "open");
+  assert.equal(ms1?.verificationFailure, true);
+  assert.deepEqual(ms1?.verificationFailureKeys, ["tests:integration"]);
+
+  const bFail2 = {
+    ...bFail1,
+    lastAgentFull: "- **Tests:** Unit tests completed successfully.\nAll requirements are complete."
+  };
+  const cbf2 = deriveGoalContract(bFail2, { existingContract: cbf1 });
+  const ms2 = cbf2.milestones.find((m) => m.label === "Tests");
+  assert.equal(ms2?.status, "open", "unrelated unit-test bullet completion must not erase persisted integration failure");
+  assert.equal(ms2?.verificationFailure, true);
+  assert.deepEqual(ms2?.verificationFailureKeys, ["tests:integration"]);
+  assert.notEqual(evaluateGoalCompletion(cbf2, bFail2).verdict, "verified_done");
+
+  // Matching suite bullet completion DOES clear the integration failure and reach verified_done.
+  const bFail3 = {
+    ...bFail1,
+    lastAgentFull: "- **Tests:** Integration tests completed successfully.\nAll requirements are complete."
+  };
+  const cbf3 = deriveGoalContract(bFail3, { existingContract: cbf2 });
+  const ms3 = cbf3.milestones.find((m) => m.label === "Tests");
+  assert.equal(ms3?.status, "done");
+  assert.equal(ms3?.verificationFailure, undefined);
+  assert.equal(evaluateGoalCompletion(cbf3, bFail3).verdict, "verified_done");
+});
