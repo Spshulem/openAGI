@@ -237,7 +237,7 @@ export const WORKFLOW_HABIT_RULES = Object.freeze([
   {
     id: "mined_after_qa_fix_bugs_and_retest",
     category: "qa_bugfix_loop",
-    agentContextRe: /\b(?:qa\s+(?:found|failed|caught|hit)|bugs?\s+(?:found|remaining)|failed\s+on\s+staging|broken\s+on\s+staging|still\s+failing)\b/i,
+    agentContextRe: /\b(?:qa\s+(?:failed\b|(?:found|caught|hit)(?!\s+(?:0|zero|no)\b))|(?<!\b(?:0|zero|no)\s+)(?:bugs?|regressions?)\s+(?:found|remaining)|failed\s+on\s+staging|broken\s+on\s+staging|(?<!\b(?:not|no\s+longer)\s+)still\s+failing)\b/i,
     ownerFollowupRe: /\b(?:fix\s+(?:it|them|all|the\s+bugs?|these)|retest|re-?qa|keep\s+fixing|verify\s+again)\b/i,
     patternSummary: "QA reported bugs or failures and stopped instead of fixing and re-testing them",
     ownerRule: "Mined owner habit: when QA finds bugs, fix them immediately and re-run QA until clean instead of stopping to report bugs.",
@@ -445,6 +445,26 @@ export function extractConversationTurns(rawText) {
   return turns;
 }
 
+const QA_CLEAN_OR_RESOLVED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|qa\s+(?:found|caught|hit)\s+(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)|(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?|(?:all\s+)?(?:bugs?|issues?|regressions?|failures?)\s+(?:are\s+|have\s+been\s+)?(?:fixed|resolved))\b/i;
+
+function matchesRuleAgentContext(rule, text) {
+  const s = String(text ?? "");
+  if (!rule?.agentContextRe || !rule.agentContextRe.test(s)) return false;
+  if (rule.id !== "mined_after_qa_fix_bugs_and_retest") return true;
+  const sentences = s.split(/\r?\n|(?<=[.!?])\s+/).map((line) => line.trim()).filter(Boolean);
+  let lastBugIdx = -1;
+  let lastCleanIdx = -1;
+  for (let i = 0; i < sentences.length; i += 1) {
+    const sentence = sentences[i];
+    if (rule.agentContextRe.test(sentence)) {
+      lastBugIdx = i;
+    } else if (QA_CLEAN_OR_RESOLVED_RE.test(sentence)) {
+      lastCleanIdx = i;
+    }
+  }
+  return lastBugIdx >= 0 && lastBugIdx > lastCleanIdx;
+}
+
 /**
  * Extracts recurring owner workflow transition hits from one parsed conversation.
  */
@@ -457,7 +477,7 @@ export function mineTurnPairsForHabits(turns = []) {
     if (curr.text.length > 600) continue; // skip huge pasted specs/logs
     for (const rule of WORKFLOW_HABIT_RULES) {
       if (hits.has(rule.id)) continue;
-      if (rule.agentContextRe.test(prev.text) && rule.ownerFollowupRe.test(curr.text) && !isNegatedFollowupMatch(curr.text, rule.ownerFollowupRe)) {
+      if (matchesRuleAgentContext(rule, prev.text) && rule.ownerFollowupRe.test(curr.text) && !isNegatedFollowupMatch(curr.text, rule.ownerFollowupRe)) {
         const redLine = checkHardRedLine({ title: rule.patternSummary, body: curr.text });
         hits.set(rule.id, {
           ruleId: rule.id,
@@ -527,7 +547,7 @@ export class HistoryPrecedentMiner {
       const rule = WORKFLOW_HABIT_RULES.find((r) => r.id === habit.id);
       if (!rule || rule.advisoryOnly) continue;
       if (habitViolatesOwnerRestriction(habit.id, ownerInstructions, { contract, thread })) continue;
-      if (!rule.agentContextRe.test(latestText)) continue;
+      if (!matchesRuleAgentContext(rule, latestText)) continue;
       return {
         matched: true,
         source: "chat_history_miner",

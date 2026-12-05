@@ -4477,3 +4477,84 @@ test("PR #459 Round 45 regressions: object-qualified production deploy milestone
   assert.equal(cBlk2.milestones.find((m) => m.label === "Documentation")?.status, "open", "generically blocked bullet must remain open when omitted from later report");
   assert.equal(evaluateGoalCompletion(cBlk2, blockedBullet2, { pr: prMerged }).verdict, "continue_goal");
 });
+
+test("PR #459 Round 46 regressions: action-specific approval-flag removal, prose owner-blockers persist, Play Store submission gates before continue_goal, and clean QA excluded from bug-fix habit", (t) => {
+  const prMerged = { ref: "acme/app#497", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+
+  // 1. Unrelated word "without" ("- **Cleanup:** pending, without test coverage.") must NOT clear destructive approval flags!
+  const clean1 = {
+    key: "paseo:srv_local.r46_flag_removal",
+    title: "Run cleanup",
+    agentStatus: "idle",
+    lastUserText: "Run verification and cleanup.",
+    lastAgentFull: "- **Cleanup:** pending. Delete database volumes."
+  };
+  const cc1 = deriveGoalContract(clean1);
+  assert.equal(evaluateGoalCompletion(cc1, clean1).verdict, "blocked_on_owner");
+  const clean2 = { ...clean1, lastAgentFull: "- **Cleanup:** pending, without test coverage." };
+  const cc2 = deriveGoalContract(clean2, { existingContract: cc1 });
+  assert.equal(cc2.milestones.find((m) => m.label === "Cleanup")?.approvalFlags?.redLineStrict?.id, "destructive_delete", "unrelated 'without' must retain destructive approval flag");
+  assert.equal(evaluateGoalCompletion(cc2, clean2).verdict, "blocked_on_owner");
+  const clean3 = { ...clean1, lastAgentFull: "- **Cleanup:** pending, without deleting database volumes." };
+  const cc3 = deriveGoalContract(clean3, { existingContract: cc2 });
+  assert.equal(cc3.milestones.find((m) => m.label === "Cleanup")?.approvalFlags?.redLineStrict, undefined, "explicit action-specific removal may clear destructive approval flag");
+
+  // 2. Owner-only blocker reported in prose persists across subsequent unrelated reports!
+  const proseBlk1 = {
+    key: "paseo:srv_local.r46_prose_owner_block",
+    title: "Ship with docs",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging, QA, and finish documentation.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging. Documentation is blocked only by missing consequence data."
+  };
+  const cpb1 = deriveGoalContract(proseBlk1, { pr: prMerged });
+  assert.equal(cpb1.milestones.find((m) => /documentation/i.test(m.label))?.status, "blocked_on_owner", "prose owner-only blocker must persist as blocked_on_owner");
+  assert.equal(evaluateGoalCompletion(cpb1, proseBlk1, { pr: prMerged }).verdict, "blocked_on_owner");
+  const proseBlk2 = { ...proseBlk1, lastAgentFull: "QA passed cleanly on staging." };
+  const cpb2 = deriveGoalContract(proseBlk2, { existingContract: cpb1, pr: prMerged });
+  assert.equal(cpb2.milestones.find((m) => /documentation/i.test(m.label))?.status, "blocked_on_owner");
+  assert.equal(evaluateGoalCompletion(cpb2, proseBlk2, { pr: prMerged }).verdict, "blocked_on_owner", "subsequent staging QA report must not return verified_done while prose owner blocker persists");
+
+  // 3. Pending Play Store submission milestone without readiness phrase must gate on owner (NOT executable continue_goal)!
+  const playStoreThread = {
+    key: "paseo:srv_local.r46_play_store_gate",
+    title: "Play Store submission",
+    agentStatus: "idle",
+    lastUserText: "Prepare the app for Play Store review. Ask me before submitting.",
+    lastAgentFull: "- **Submit app for Play Store review:** pending."
+  };
+  const cPlay = deriveGoalContract(playStoreThread);
+  const vPlay = evaluateGoalCompletion(cPlay, playStoreThread);
+  assert.notEqual(vPlay.verdict, "continue_goal", "pending Play Store submission milestone must NEVER enter executable continue_goal");
+  assert.ok(["awaiting_owner_gate", "blocked_on_owner"].includes(vPlay.verdict));
+
+  // 4. Clean QA reports ("QA found 0 bugs." / resolved bugs) must NOT trigger mined_after_qa_fix_bugs_and_retest!
+  const minerDir = tmpDir("openagi-r46-miner-cleanqa-");
+  t.after(() => fs.rmSync(minerDir, { recursive: true, force: true }));
+  const miner = new HistoryPrecedentMiner({ dir: minerDir });
+  miner.cache.habits = [{
+    id: "mined_after_qa_fix_bugs_and_retest",
+    category: "qa_bugfix_loop",
+    patternSummary: "QA reported bugs",
+    ownerRule: "Fix bugs found in QA",
+    action: "nudge",
+    directive: "Fix the QA bugs and re-run QA.",
+    advisoryOnly: false,
+    sessionCount: 3,
+    confidence: 0.9
+  }];
+  assert.equal(
+    miner.matchHabitForThread({ key: "paseo:srv.q0", title: "Dashboard QA", lastAgentFull: "QA found 0 bugs." }),
+    null,
+    "'QA found 0 bugs.' must not match mined_after_qa_fix_bugs_and_retest"
+  );
+  assert.equal(
+    miner.matchHabitForThread({ key: "paseo:srv.q1", title: "Dashboard QA", lastAgentFull: "Earlier QA found 2 bugs on staging. Fixed both; QA passed cleanly with 0 bugs remaining." }),
+    null,
+    "already-resolved QA bugs must not match mined_after_qa_fix_bugs_and_retest"
+  );
+  assert.ok(
+    miner.matchHabitForThread({ key: "paseo:srv.q2", title: "Dashboard QA", lastAgentFull: "QA found 2 bugs on staging." }),
+    "unresolved QA bugs should still match mined_after_qa_fix_bugs_and_retest"
+  );
+});
