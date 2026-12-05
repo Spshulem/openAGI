@@ -6325,3 +6325,60 @@ test("PR #459 Round 72 regressions: 'Do not resume.' keeps owner stop active, po
   assert.equal(cds2.storeSubmissionConfirmed, true);
   assert.equal(evaluateGoalCompletion(cds2, dualStore2).verdict, "verified_done");
 });
+
+test("PR #459 Round 73 regressions: negated lift messages ('You cannot fix the bugs yet.' / 'You cannot push or open a PR yet.') keep reportOnly/localOnly active", () => {
+  // 1. Report-only QA goal + "You cannot fix the bugs yet." MUST keep reportOnly=true and waiting!
+  const ro1 = {
+    key: "paseo:srv_local.r73_report_only_cannot_fix",
+    title: "Staging QA report only",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Run QA on the existing staging build, report bugs only.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "QA found 2 bugs on staging."
+  };
+  const cro1 = deriveGoalContract(ro1);
+  assert.equal(cro1.reportOnly, true);
+  assert.equal(evaluateGoalCompletion(cro1, ro1).verdict, "waiting");
+
+  const ro2 = {
+    ...ro1,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "You cannot fix the bugs yet."
+  };
+  const cro2 = deriveGoalContract(ro2, { existingContract: cro1 });
+  assert.equal(cro2.reportOnly, true, "'You cannot fix the bugs yet.' must retain reportOnly=true");
+  assert.equal(evaluateGoalCompletion(cro2, ro2).verdict, "waiting");
+
+  // Explicit affirmative permission DOES lift reportOnly and allow fix_qa_bugs.
+  const ro3 = {
+    ...ro1,
+    lastUserAt: "2026-12-05T10:15:00.000Z",
+    lastUserText: "Go ahead and fix the bugs."
+  };
+  const cro3 = deriveGoalContract(ro3, { existingContract: cro2 });
+  assert.equal(cro3.reportOnly, false);
+  const vro3 = evaluateGoalCompletion(cro3, ro3);
+  assert.equal(vro3.verdict, "continue_goal");
+  assert.equal(vro3.nextStage, "fix_qa_bugs");
+
+  // 2. Local-only goal + "You cannot push the branch or open a PR yet." MUST keep localOnly=true!
+  const lo1 = {
+    key: "paseo:srv_local.r73_local_only_cannot_push",
+    title: "Local fix",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Fix parser locally only.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Updated parser locally."
+  };
+  const clo1 = deriveGoalContract(lo1);
+  assert.equal(clo1.localOnly, true);
+  const lo2 = {
+    ...lo1,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "You cannot push the branch or open a PR yet."
+  };
+  const clo2 = deriveGoalContract(lo2, { existingContract: clo1 });
+  assert.equal(clo2.localOnly, true, "'You cannot push the branch or open a PR yet.' must retain localOnly=true");
+});

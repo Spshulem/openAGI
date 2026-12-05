@@ -68,15 +68,15 @@ const PROD_DEPLOY_MILESTONE_RE = new RegExp(
 const NON_DEPLOY_PROD_REDLINE_RE = /\b(?:live\s+(?:db|database)\s+migration|(?:submit|resubmit)\s+(?:(?:the|our|this)\s+)?(?:build\s+|app\s+|package\s+)?(?:for|to)\s+(?:(?:app\s+store|play\s+store|google\s+play|slack(?:\s+marketplace|\s+app\s+directory)?|store)\s+)?review)\b/i;
 const GLOBAL_ROLLOUT_MILESTONE_RE = /\b(?:(?:enable|turn\s+on|roll\s*out|launch)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)|global\s+(?:feature\s+)?(?:flag\s+)?(?:rollout|enablement|launch))\b/i;
 const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|(?:do\s+not|don['’]?t|never)\s+(?:merge|deploy|ship)|without\s+(?:merging|deploying)|hold\s+(?:deploy(?:ment)?|off\s+on\s+deploy(?:ing|ment)?)|wait(?:ing)?\s+(?:for\s+(?:my\s+|owner\s+)?(?:approval|sign-?off|permission)\s+)?(?:to|before)\s+deploy(?:ing)?|deploy(?:\s+(?:it|this|to\s+(?:staging|prod(?:uction)?)))?\s+only\s+(?:after|if|once|when)\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off))\b/i;
-const LOCAL_ONLY_OWNER_SCOPE_RE = /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:push(?:ing)?|pr\b|pull\s+request|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr)|no\s+(?:pr\b|pull\s+request|push))\b/i;
+const LOCAL_ONLY_OWNER_SCOPE_RE = /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|cannot|can['’]?t|won['’]?t|will\s+not|should\s+not|must\s+not|may\s+not|not\s+(?:allowed|permitted)\s+to|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:push(?:ing)?|pr\b|pull\s+request|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr)|no\s+(?:pr\b|pull\s+request|push))\b/i;
 const LOCAL_ONLY_DISALLOWED_MILESTONE_RE = /\b(?:push(?:\s+(?:branch|changes|commits?|to\s+(?:remote|origin|github)))?|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr|pull\s+request|\bpr\b|merge\b|deploy(?:ment|ing)?|release\b|rollout|publish(?:ing)?|testflight|app\s+store|play\s+store|store\s+(?:submission|review)|staging|prod(?:uction)?)\b/i;
 const LIFT_LOCAL_ONLY_RE = /\b(?:push\s+(?:it|the\s+branch|and\s+open)|open\s+(?:a\s+)?pr|create\s+(?:a\s+)?pr|go\s+ahead\s+and\s+push)\b/i;
-const REPORT_ONLY_OWNER_SCOPE_RE = /\b(?:report\s+(?:bugs?\s+|issues?\s+|findings?\s+)?only|read[- ]?only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:fix(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?|change\s+code|touch\s+code))\b/i;
+const REPORT_ONLY_OWNER_SCOPE_RE = /\b(?:report\s+(?:bugs?\s+|issues?\s+|findings?\s+)?only|read[- ]?only|(?:do\s+not|don['’]?t|never|cannot|can['’]?t|won['’]?t|will\s+not|should\s+not|must\s+not|may\s+not|not\s+(?:allowed|permitted)\s+to|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:fix(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?|change\s+code|touch\s+code))\b/i;
 const LIFT_REPORT_ONLY_RE = /\b(?:go\s+ahead\s+and\s+(?:fix|edit|patch|implement|deploy)|fix\s+(?:the\s+)?(?:bugs?|regressions?|issues?|them|it)|you\s+(?:can|may)\s+(?:edit|fix|modify|patch|deploy)|approved\s*[—:-]\s*deploy)\b/i;
-const OWNER_STOP_CONTINUATION_RE = /\b(?:(?:do\s+not|don['’]?t|never|stop)\s+(?:continue|keep\s+going|auto[- ]?continue|resume(?:\s+working)?|proceed(?:ing)?|go\s+ahead|working\s+on\s+this)|stop\s+(?:after\s+this|here)|only\s+do\s+this\s+step|one\s+step\s+at\s+a\s+time|hold\s+off|wait\s+for\s+me)\b/i;
+const OWNER_STOP_CONTINUATION_RE = /\b(?:(?:do\s+not|don['’]?t|never|cannot|can['’]?t|won['’]?t|should\s+not|must\s+not|may\s+not|stop)\s+(?:continue|keep\s+going|auto[- ]?continue|resume(?:\s+working)?|proceed(?:ing)?|go\s+ahead|working\s+on\s+this)|stop\s+(?:after\s+this|here)|only\s+do\s+this\s+step|one\s+step\s+at\s+a\s+time|hold\s+off|wait\s+for\s+me)\b/i;
 const NEGATED_STOP_COMMAND_RE = /\b(?:do\s+not|don['’]?t|never|not\s+to)\s+stop(?:\s+(?:working(?:\s+on\s+this)?|continuing|proceeding|here|after\s+this))?\b/gi;
 const LIFT_OWNER_STOP_RE = /\b(?:continue|keep\s+going|resume(?:\s+working)?|proceed|go\s+ahead|finish\s+(?:it|the\s+goal)|(?:do\s+not|don['’]?t|never)\s+stop)\b/i;
-const LIFT_OWNER_STOP_NEGATED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|not(?:\s+yet)?(?:\s+to)?|cannot|can['’]?t|won['’]?t|will\s+not|without|hold\s+off\s+on|wait(?:ing)?\s+(?:to|before))\b/i;
+const LIFT_NEGATED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|not(?:\s+(?:yet|ready|able|allowed|permitted))?(?:\s+to)?|cannot|can['’]?t|couldn['’]?t|won['’]?t|will\s+not|shouldn['’]?t|should\s+not|mustn['’]?t|must\s+not|may\s+not|unable\s+to|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:to|before|on|for)|skip|avoid|refus(?:e|ing)\s+to|declin(?:e|ing)\s+to)\b/i;
 const OWNER_UNLOCK_RESOLVED_RE = /\b(?:is\s+available\s+now|now\s+available|blocker\s+(?:is\s+)?(?:cleared|resolved|unblocked)|unblocked\s+(?:now|and)|owner\s+(?:unblocked|unlocked|approved|provided|resolved)|finished\s+the\s+(?:refresh|unlock))\b/i;
 const STORE_SUBMIT_MILESTONE_RE = /\b(?:submit|resubmit)\s+(?:(?:the|our|this)\s+)?(?:app|build|package)?\s*(?:for|to)\s+(?:(?:app\s+store|play\s+store|google\s+play|slack(?:\s+marketplace|\s+app\s+directory)?|store)\s+)?review\b/i;
 
@@ -918,6 +918,32 @@ function selectUnprocessedOwnerTurns(ownerTurns, existingContract) {
   return ownerTurns;
 }
 
+function hasAffirmativeLiftMatch(text, targetRe) {
+  const clauses = String(text ?? "")
+    .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|although|while)\b\s*/i)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  let lastAff = -1;
+  let lastNeg = -1;
+  for (let i = 0; i < clauses.length; i += 1) {
+    const clause = clauses[i];
+    const m = targetRe.exec(clause);
+    if (!m) continue;
+    const before = clause.slice(0, m.index);
+    const after = clause.slice(m.index + m[0].length);
+    if (
+      LIFT_NEGATED_PREFIX_RE.test(before)
+      || EXPLICIT_DEPLOY_REFUSAL_SUFFIX_RE.test(after)
+      || /\bnot\s+yet\b/i.test(after)
+    ) {
+      lastNeg = i;
+    } else {
+      lastAff = i;
+    }
+  }
+  return lastAff >= 0 && lastAff > lastNeg;
+}
+
 function applyOwnerInstructionTurn(state, text, { atMs = 0, prevDeployApprovedMs = 0, isBaseline = false } = {}) {
   const s = String(text ?? "").trim();
   if (!s) return state;
@@ -926,18 +952,18 @@ function applyOwnerInstructionTurn(state, text, { atMs = 0, prevDeployApprovedMs
   const strictlyAfterGateApproval = !prevDeployApprovedMs || (atMs > 0 && atMs > prevDeployApprovedMs);
 
   const hasLocalOnly = LOCAL_ONLY_OWNER_SCOPE_RE.test(s);
-  const liftsLocalOnly = !isBaseline && LIFT_LOCAL_ONLY_RE.test(s) && !hasLocalOnly;
+  const liftsLocalOnly = !isBaseline && hasAffirmativeLiftMatch(s, LIFT_LOCAL_ONLY_RE) && !hasLocalOnly;
   if (liftsLocalOnly) next.localOnly = false;
   else if (hasLocalOnly) next.localOnly = true;
 
   const hasReportOnly = REPORT_ONLY_OWNER_SCOPE_RE.test(s);
-  const liftsReportOnly = !isBaseline && LIFT_REPORT_ONLY_RE.test(s) && !hasReportOnly;
+  const liftsReportOnly = !isBaseline && hasAffirmativeLiftMatch(s, LIFT_REPORT_ONLY_RE) && !hasReportOnly;
   if (liftsReportOnly) next.reportOnly = false;
   else if (hasReportOnly) next.reportOnly = true;
 
   const hasStop = hasOwnerStopRestriction(s);
   const liftStopAffirmative = NEGATED_STOP_COMMAND_RE.test(s)
-    || hasAffirmativeSentenceMatch(s, LIFT_OWNER_STOP_RE, LIFT_OWNER_STOP_NEGATED_PREFIX_RE);
+    || hasAffirmativeLiftMatch(s, LIFT_OWNER_STOP_RE);
   NEGATED_STOP_COMMAND_RE.lastIndex = 0;
   const liftsStop = !isBaseline && liftStopAffirmative && !hasStop;
   if (liftsStop) next.ownerStoppedContinuation = false;
