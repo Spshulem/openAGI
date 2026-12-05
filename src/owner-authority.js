@@ -73,11 +73,12 @@ export const INTENT_FAMILIES = Object.freeze({
     pattern: [
       String.raw`(?:click|press|tap|hit|approve|allow|accept|confirm|choose|pick|select|resume|retry|deny|reject|decline|answer|defer|dismiss|skip|veto|continue|proceed)\b`,
       String.raw`(?:merge|ship)\s+(?:it|this|that|all|every|green|ready|the\s+(?:pr|pull request|prs|pull requests|[\w-]+\s+one)|prs?\b|#\d+|and\s+deploy\b)`,
+      String.raw`(?:admin\s+(?:merge|approval|override|bypass)|merge\s+with\s+admin)\b`,
       String.raw`(?:batch|triage|clear|sweep)\b[^.!?\n]{0,80}?\b(?:cards?|prs?|pull requests?|questions?|approvals?|queue)\b`,
       String.raw`(?:go for it|go ahead|do (?:it|that)|looks (?:good|fine)|sounds (?:good|fine)|fine (?:with|by) me|works for me|lgtm|hold off|not yet|ping me less|make (?:this|that|it) (?:my )?(?:default|automatic)|keep current|(?:use\s+(?:the\s+)?)?recommended(?:\s+(?:one|option))?)\b`,
       String.raw`don['’]?t do that\b`
     ].join("|"),
-    tools: ["fleet_click", "fleet_answer_question", "fleet_act_card", "fleet_batch_cards", "fleet_preferences"]
+    tools: ["fleet_click", "fleet_answer_question", "fleet_act_card", "fleet_admin_merge", "fleet_batch_cards", "fleet_preferences"]
   },
   // Master-coordinator intent: coordinating across workspaces/chats, checking
   // in with sessions, driving a repo toward a release, or spinning up a fresh
@@ -219,6 +220,7 @@ export const INTENT_FAMILIES = Object.freeze({
       String.raw`(?:always|auto[- ]?approve|automatically\s+approve)\b[^.!?\n]{0,80}?\b(?:routing|messaging|sending|dispatch(?:ing)?|sessions?|chats?|active\s+work|cards?|prs?|approvals?)\b`,
       String.raw`(?:always\s+ask|require\s+confirmation)\b[^.!?\n]{0,80}?\b(?:for|before|on|to|when)\b`,
       String.raw`(?:turn|switch|set|enable|disable|restore|allow|update|change|revert|veto)\b[^.!?\n]{0,60}?\b(?:auto[- ]?approve|auto[- ]?slices?|admin[- ]?merge|merge\s+policy|permission\s+mode|default\s+(?:model|provider|nudges?|permission)|reminder\s+hours?|preferences?)\b`,
+      String.raw`(?:remember|save)\b[^.!?\n]{0,120}?\b(?:admin[- ]?merge|merge\s+policy|auto[- ]?approve|permission\s+mode|preferences?)\b`,
       String.raw`(?:make\s+(?:this|that|it)\s+(?:my\s+)?(?:default|automatic)|keep\s+current|ping\s+me\s+less)\b`
     ].join("|"),
     tools: ["fleet_preferences"]
@@ -507,6 +509,7 @@ const TARGET_BOUND_TOOLS = new Set([
   "fleet_control_session",
   "fleet_answer_question",
   "fleet_act_card",
+  "fleet_admin_merge",
   "fleet_batch_cards",
   "fleet_dispatch_goal",
   "fleet_start_session",

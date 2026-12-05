@@ -8378,7 +8378,8 @@ export class FleetSupervisor {
       }, async (attempt) => {
         this.emitFleet("pr-merge-started");
         const prefs = this.store.preferences();
-        const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true;
+        const allowAdminMerge = cardActorBy === "owner"
+          && (prefs.allowAdminMergeOnOwnerApproval === true || prefs.mergePolicy === "admin_when_owner_approves");
         const expectedHeadSha = this.mergeHeadFor(prRef, card, question, currentState.cards);
         const mergeOutcome = await executeSafePrMerge({
           throttle: this.githubThrottle,

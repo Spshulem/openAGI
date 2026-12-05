@@ -136,6 +136,7 @@ const SAFE_ANSWER_QUESTION_KINDS = new Set(["agent-ask", "agent-card"]);
 const HARD_RED_LINE_QUESTION_ANSWERS = new Set(["restart", "delete", "clean safe now", "archive", "fix it", "merge", "deploy", "ship"]);
 const HARD_RED_LINE_ACTIVE_WORK_OPS = new Set(["propose_archive", "confirm_done", "delete"]);
 const HARD_RED_LINE_TOOLS = new Set([
+  "fleet_admin_merge",
   "fleet_preferences",
   "fleet_app",
   "fleet_deliver_secret",
