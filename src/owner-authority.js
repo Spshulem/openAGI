@@ -355,9 +355,23 @@ const DELEGATION_RED_LINE_CARVEOUT_RE = new RegExp(
 const DELEGATION_NEGATION_PREFIX_RE =
   /\b(?:don['’]?t|do\s+not|never|not\b|no\b|nope\b|cannot\b|can['’]?t\b|shouldn['’]?t\b|wouldn['’]?t\b|without\b|hold\s+off|wait\s+(?:before|until|on)|stop\b|cancel\b|read[- ]?only|just\s+(?:list|show|report|check|tell|look)|only\s+(?:list|show|report|check|tell|look))\b/i;
 
+const RED_LINE_CARVEOUT_CLAUSE =
+  String.raw`without\s+${RED_LINE_ACTION_WORD}${RED_LINE_OBJECT_WORDS}(?:\s*(?:,|or|and)\s+${RED_LINE_ACTION_WORD}${RED_LINE_OBJECT_WORDS})*`;
+const RELATIVE_DELEGATION_MODIFIER =
+  String.raw`(?:please|pls|now|right\s+now|today|first|directly|automatically|for\s+(?:me|us)|on\s+(?:your\s+own|those|these|them)|in\s+paseo|${RED_LINE_CARVEOUT_CLAUSE})`;
+const RELATIVE_DELEGATION_COORD_ACTION =
+  String.raw`(?:,?\s*and\s+(?:${DELEGATED_ACTION_VERBS}|nudge|message|resume|follow\s+up|dispatch)(?:\s+(?:them|those|these|it|this|that|everything|all|any|forward|along|through))?)`;
+const RELATIVE_DELEGATION_OR_QUESTION =
+  String.raw`(?:,?\s*or\s+(?:which|what|who|tell\s+me|let\s+me\s+know|show\s+me)\b[\s\S]*)`;
+const RELATIVE_DELEGATION_ALLOWED_TAIL_RE = new RegExp(
+  String.raw`^\s*(?:${RELATIVE_DELEGATION_COORD_ACTION}\s*)*(?:,?\s*${RELATIVE_DELEGATION_MODIFIER}\s*)*(?:${RELATIVE_DELEGATION_OR_QUESTION})?[.!?]*\s*$`,
+  "i"
+);
+
 const DELEGATION_GLOBAL_VETO_RE = new RegExp([
   String.raw`\b(?:don['’]?t|do\s+not|never)\s+(?:act|send|run|do\s+(?:it|that|anything)|touch|execute|proceed|nudge|message|handle|take\s+care\s+of|move(?:\s+(?:anything|them|those|these|it))?\s+(?:forward|along))\b`,
-  String.raw`\b(?:read[- ]?only|without\s+(?:acting|sending|running|executing|touching|changing)|just\s+(?:list|report|show|tell\s+me)|only\s+(?:list|report|show|tell\s+me))\b`,
+  String.raw`\b(?:read[- ]?only|without\s+(?:acting|sending|running|executing|touching|changing)|just\s+(?:list|report|show|tell\s+me|checking|asking|wondering|curious)|only\s+(?:list|report|show|tell\s+me|checking|asking))\b`,
+  String.raw`\b(?:(?:only|just)\s+(?:need|want|looking\s+for|asking\s+for|checking)\s+(?:a\s+|the\s+)?(?:status(?:\s+update)?|summary|overview|update|list|report)|status\s+update\s+only)\b`,
   String.raw`\b(?:not\s+(?:yet|now|today|right\s+now|at\s+all)|but\s+(?:not\b|don['’]?t\b|do\s+not\b|wait\b|hold\s+off\b|stop\b|cancel\b|no\b)|maybe\s+later|do\s+it\s+later)\b`,
   String.raw`\b(?:wait\s*[,;:\u2014–-]\s*(?:don['’]?t|do\s+not)|no\s*,\s*wait\b|actually\s*[,]?\s*(?:no|nope|never\s*mind|cancel|stop|hold\s+off|don['’]?t|do\s+not)|never\s*mind)\b`,
   String.raw`\b(?:hold\s+off(?:\s+on\s+(?:acting|sending|moving|doing|this|that|these|those|it|them))?|wait\s+(?:first|a\s+(?:sec|second|minute|bit|moment)|for\s+(?:me|my|our|confirmation|approval)|until\b|before\b))\b`,
@@ -367,6 +381,9 @@ const DELEGATION_GLOBAL_VETO_RE = new RegExp([
   String.raw`\bor\s+(?:should\s+(?:i|we)|wait\b|hold\s+off\b|not\b)`,
   String.raw`(?:,|;|\u2014|–|-|\.)\s*(?:but\s+)?(?:don['’]?t|do\s+not|no|nope|wait|stop|cancel)\s*[.!?]?\s*$`
 ].join("|"), "i");
+
+const DELEGATION_DECLARATIVE_SUFFIX_RE =
+  /^\s*(?:are|is|am|was|were|have|has|had|will|would|shall|should|could|may|might|must|seem|seems|seemed|look|looks|appear|appears|belong|belongs|need|needs|remain|remains|stay|stays|get|gets|got|aren['’]?t|isn['’]?t|wasn['’]?t|weren['’]?t|haven['’]?t|hasn['’]?t|hadn['’]?t|don['’]?t|doesn['’]?t|didn['’]?t|won['’]?t|wouldn['’]?t|shouldn['’]?t|can['’]?t|cannot|couldn['’]?t|already|still)\b/i;
 
 function hasDelegatedActionDirective(rawText) {
   const unquoted = stripQuotedText(rawText);
@@ -384,6 +401,12 @@ function hasDelegatedActionDirective(rawText) {
       if (DELEGATION_INFO_PREFIX_RE.test(prefix)) continue;
       const cleanedPrefix = prefix.replace(DELEGATION_RED_LINE_CARVEOUT_RE, " ");
       if (DELEGATION_NEGATION_PREFIX_RE.test(cleanedPrefix)) continue;
+      const suffix = sentence.slice(match.index + match[0].length);
+      if (pattern === RELATIVE_DELEGATION_RE) {
+        if (!RELATIVE_DELEGATION_ALLOWED_TAIL_RE.test(suffix)) continue;
+      } else if (DELEGATION_DECLARATIVE_SUFFIX_RE.test(suffix)) {
+        continue;
+      }
       return true;
     }
   }

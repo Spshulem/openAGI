@@ -128,7 +128,8 @@ test("natural owner triage directives and non-destructive card dismiss never ask
   for (const blockedIntent of [
     "Move them forward only if I approve",
     "Move them forward, but not yet",
-    'What does "please do anything you can" mean?'
+    'What does "please do anything you can" mean?',
+    "The ones you can handle are already being handled by Alice. I only need a status update."
   ]) {
     sentMsg = null;
     const blockedSend = await registry.invoke("fleet_send_message", {
