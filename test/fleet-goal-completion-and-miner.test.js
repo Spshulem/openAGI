@@ -2752,3 +2752,83 @@ test("PR #459 Round 23 regressions: mixed done+pending milestones stay open, and
   assert.equal(cHold3.deployRevoked, false, "subsequent neutral sync must preserve chat-approved deploy permission");
   assert.equal(cHold3.deployAuthorized, true);
 });
+
+test("PR #459 Round 24 regressions: OPEN linked PR prevents shipping verified_done, open prep milestones precede store submit gate, owner unlock reconciles blocked milestones, and negated 'don't stop' never disables continuation", () => {
+  // 1. OPEN linked PR prevents "Deployed to staging. QA passed cleanly." from returning verified_done!
+  const openShipPr = {
+    ref: "acme/app#950",
+    state: "OPEN",
+    mergeable: "MERGEABLE",
+    mergeState: "CLEAN",
+    ci: { state: "SUCCESS" },
+    unresolvedThreads: 0,
+    codexReview: { reviewedHead: true }
+  };
+  const openShipThread = {
+    key: "paseo:srv_local.open_pr_no_done",
+    title: "Merge and deploy checkout fix",
+    prRefs: ["acme/app#950"],
+    agentStatus: "idle",
+    lastUserText: "Merge PR #950, deploy to staging, and QA it.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly."
+  };
+  const cOpenShip = deriveGoalContract(openShipThread, { pr: openShipPr });
+  const vOpenShip = evaluateGoalCompletion(cOpenShip, openShipThread, { pr: openShipPr });
+  assert.notEqual(vOpenShip.verdict, "verified_done", "OPEN linked PR must prevent shipping verified_done");
+  assert.equal(vOpenShip.verdict, "awaiting_owner_gate");
+  assert.equal(vOpenShip.ownerGate, "pr_merge");
+
+  // 2. Open preparation milestone ("- **Privacy policy:** not yet started.") continues prep BEFORE offering store_submit!
+  const prepStoreThread = {
+    key: "paseo:srv_local.store_open_prep",
+    title: "Submit app to App Store",
+    agentStatus: "idle",
+    lastUserText: "Finish privacy policy and submit app to App Store.",
+    lastAgentFull: "Build is ready for review.\n- **Privacy policy:** not yet started."
+  };
+  const cPrepStore = deriveGoalContract(prepStoreThread);
+  const vPrepStore = evaluateGoalCompletion(cPrepStore, prepStoreThread);
+  assert.notEqual(vPrepStore.ownerGate, "store_submit", "must finish open Privacy policy milestone before offering store submit");
+  assert.equal(vPrepStore.verdict, "continue_goal");
+  assert.match(vPrepStore.continuationMessage, /Privacy policy/i);
+
+  // 3. After owner answers "Unblocked — resume" (resetContinuations) + agent reports "Consequence data is available now. Finished the refresh.",
+  //    previously blocked_on_owner milestone reconciles to open and continues training (not blocked_on_owner)!
+  const unlockDir = tmpDir("openagi-r24-unlock-");
+  const unlockStore = new GoalContractStore({ dir: unlockDir });
+  const blockedTrain1 = {
+    key: "paseo:srv_local.unlock_reconcile",
+    title: "Train E3 adapter",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Complete training benchmark E3.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "- **E3:** blocked by missing consequence data."
+  };
+  const cBlk1 = unlockStore.syncThread(blockedTrain1);
+  assert.equal(cBlk1.milestones.find((m) => m.label === "E3")?.status, "blocked_on_owner");
+  unlockStore.resetContinuations(blockedTrain1.key);
+  const unlockedTrain2 = {
+    ...blockedTrain1,
+    lastAgentAt: "2026-12-05T10:15:00.000Z",
+    lastAgentFull: "Consequence data is available now. Finished the refresh."
+  };
+  const cBlk2 = unlockStore.syncThread(unlockedTrain2);
+  assert.equal(cBlk2.milestones.find((m) => m.label === "E3")?.status, "open", "owner unlock + available report must reconcile blocked_on_owner -> open");
+  const vBlk2 = evaluateGoalCompletion(cBlk2, unlockedTrain2);
+  assert.equal(vBlk2.verdict, "continue_goal");
+
+  // 4. Negated stop command ("Don't stop working on this until all benchmarks pass.") MUST NOT set ownerStoppedContinuation!
+  const dontStopThread = {
+    key: "paseo:srv_local.dont_stop",
+    title: "Benchmark suite",
+    agentStatus: "idle",
+    lastUserText: "Don't stop working on this until all benchmarks pass.",
+    lastAgentFull: "- **E3:** not yet started."
+  };
+  const cDontStop = deriveGoalContract(dontStopThread);
+  assert.equal(cDontStop.ownerStoppedContinuation, false, "'Don't stop working on this' must NOT disable continuation");
+  assert.equal(cDontStop.autoContinue, true);
+  const vDontStop = evaluateGoalCompletion(cDontStop, dontStopThread);
+  assert.equal(vDontStop.verdict, "continue_goal");
+});

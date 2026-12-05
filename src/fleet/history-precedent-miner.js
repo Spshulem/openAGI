@@ -86,7 +86,8 @@ function habitViolatesOwnerRestriction(ruleId, ownerText, { contract = null, thr
   // later resumed or authorized pushing/fixing/deploying), evaluate that
   // restriction against the latest owner turn rather than letting superseded
   // earlier text permanently override newer permission.
-  const stopCheckText = contract?.ownerStoppedContinuation === false ? latestUser : String(ownerText ?? "");
+  const stopCheckText = (contract?.ownerStoppedContinuation === false ? latestUser : String(ownerText ?? ""))
+    .replace(/\b(?:do\s+not|don['’]?t|never|not\s+to)\s+stop(?:\s+(?:working(?:\s+on\s+this)?|continuing|proceeding|here|after\s+this))?\b/gi, " ");
   if (stopCheckText && GENERAL_OWNER_STOP_RESTRICTION_RE.test(stopCheckText)) return true;
   const textToCheck = (
     (contract?.localOnly === false && ruleId === "mined_after_fix_verify_and_pr")

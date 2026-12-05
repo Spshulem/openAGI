@@ -39,7 +39,10 @@ const LIFT_LOCAL_ONLY_RE = /\b(?:push\s+(?:it|the\s+branch|and\s+open)|open\s+(?
 const REPORT_ONLY_OWNER_SCOPE_RE = /\b(?:report\s+(?:bugs?\s+|issues?\s+|findings?\s+)?only|read[- ]?only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:fix(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?|change\s+code|touch\s+code))\b/i;
 const LIFT_REPORT_ONLY_RE = /\b(?:go\s+ahead\s+and\s+(?:fix|edit|patch|implement|deploy)|fix\s+(?:the\s+)?(?:bugs?|regressions?|issues?|them|it)|you\s+(?:can|may)\s+(?:edit|fix|modify|patch|deploy)|approved\s*[—:-]\s*deploy)\b/i;
 const OWNER_STOP_CONTINUATION_RE = /\b(?:(?:do\s+not|don['’]?t|never|stop)\s+(?:continue|keep\s+going|auto[- ]?continue|proceed(?:ing)?|working\s+on\s+this)|stop\s+(?:after\s+this|here)|only\s+do\s+this\s+step|one\s+step\s+at\s+a\s+time|hold\s+off|wait\s+for\s+me)\b/i;
-const LIFT_OWNER_STOP_RE = /\b(?:continue|keep\s+going|resume(?:\s+working)?|proceed|go\s+ahead|finish\s+(?:it|the\s+goal))\b/i;
+const NEGATED_STOP_COMMAND_RE = /\b(?:do\s+not|don['’]?t|never|not\s+to)\s+stop(?:\s+(?:working(?:\s+on\s+this)?|continuing|proceeding|here|after\s+this))?\b/gi;
+const LIFT_OWNER_STOP_RE = /\b(?:continue|keep\s+going|resume(?:\s+working)?|proceed|go\s+ahead|finish\s+(?:it|the\s+goal)|(?:do\s+not|don['’]?t|never)\s+stop)\b/i;
+const OWNER_UNLOCK_RESOLVED_RE = /\b(?:is\s+available\s+now|now\s+available|blocker\s+(?:is\s+)?(?:cleared|resolved|unblocked)|unblocked\s+(?:now|and)|owner\s+(?:unblocked|unlocked|approved|provided|resolved)|finished\s+the\s+(?:refresh|unlock))\b/i;
+const STORE_SUBMIT_MILESTONE_RE = /\b(?:submit|resubmit)\s+(?:the\s+)?(?:app|build|package)?\s*(?:for|to)\s+(?:app\s+store|play\s+store|slack|store)?\s*review\b/i;
 
 const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|lookup|probe|unblock|rebase|sync)|check\s+succeeded|i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|unblocked\s+(?:it|the\s+check))\b/i;
 const DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|redeployed\b|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod(?:uction)?))\b/i;
@@ -165,6 +168,13 @@ function hasAffirmativeSentenceMatch(text, targetRe, negatedPrefixRe = GLOBAL_RO
     else lastAffirmativeIdx = i;
   }
   return lastAffirmativeIdx >= 0 && lastAffirmativeIdx > lastNegatedIdx;
+}
+
+function hasOwnerStopRestriction(text) {
+  const s = String(text ?? "");
+  if (!s) return false;
+  const cleaned = s.replace(NEGATED_STOP_COMMAND_RE, " ");
+  return OWNER_STOP_CONTINUATION_RE.test(cleaned);
 }
 
 function hasUnfinishedProseStatus(text) {
@@ -429,9 +439,9 @@ export function deriveGoalContract(
         ? false
         : Boolean(existingContract?.reportOnly);
 
-  const stopExplicitNow = (ownerTextIsFreshForGoal && OWNER_STOP_CONTINUATION_RE.test(latestOwnerText))
-    || ((!existingContract || goalChanged) && (OWNER_STOP_CONTINUATION_RE.test(activeGoal?.goal ?? "") || OWNER_STOP_CONTINUATION_RE.test(activeGoal?.doneCriteria ?? "")));
-  const liftStopNow = ownerTextIsFreshForGoal && LIFT_OWNER_STOP_RE.test(latestOwnerText) && !OWNER_STOP_CONTINUATION_RE.test(latestOwnerText);
+  const stopExplicitNow = (ownerTextIsFreshForGoal && hasOwnerStopRestriction(latestOwnerText))
+    || ((!existingContract || goalChanged) && (hasOwnerStopRestriction(activeGoal?.goal ?? "") || hasOwnerStopRestriction(activeGoal?.doneCriteria ?? "")));
+  const liftStopNow = ownerTextIsFreshForGoal && LIFT_OWNER_STOP_RE.test(latestOwnerText) && !hasOwnerStopRestriction(latestOwnerText);
   const ownerStoppedContinuation = liftStopNow
     ? false
     : stopExplicitNow
@@ -608,6 +618,13 @@ export function deriveGoalContract(
     || (!reportStaleForCurrentContext && hasUnfinishedProseStatus(latestReport))
     || (!reportStaleForCurrentContext && OWNER_UNLOCK_BLOCK_RE.test(latestReport))
     || (!reportStaleForCurrentContext && GENERIC_BLOCKED_RE.test(latestReport));
+  if (!reportStaleForCurrentContext && !OWNER_UNLOCK_BLOCK_RE.test(latestReport) && OWNER_UNLOCK_RESOLVED_RE.test(latestReport)) {
+    for (const [k, ms] of milestoneMap.entries()) {
+      if (ms.status === "blocked_on_owner") {
+        milestoneMap.set(k, { ...ms, status: "open", detail: "Previously owner-blocked milestone unblocked; continuing." });
+      }
+    }
+  }
   if (!reportStaleForCurrentContext && hasAffirmativeSentenceMatch(latestReport, FULL_GOAL_DONE_RE) && !hasNewOpenOrBlocked) {
     for (const [k, ms] of milestoneMap.entries()) {
       if (ms.status === "open" || ms.status === "blocked_on_owner") {
@@ -788,7 +805,7 @@ export function evaluateGoalCompletion(
     contract.goalBoundaryOwnerDigest && currentOwnerDigest === contract.goalBoundaryOwnerDigest
   );
   const latestOwnerMsg = ownerMsgPreDatesGoalEdit ? "" : rawOwnerMsg;
-  if (OWNER_STOP_CONTINUATION_RE.test(latestOwnerMsg)) {
+  if (hasOwnerStopRestriction(latestOwnerMsg)) {
     return { verdict: "waiting", scopeRestricted: true, reason: "owner restricted automatic continuation" };
   }
   const liftedLocalNow = LIFT_LOCAL_ONLY_RE.test(latestOwnerMsg) && !LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg);
@@ -871,7 +888,8 @@ export function evaluateGoalCompletion(
       });
     }
 
-    if (readyToSubmit || (wantsPublicReview && testflightValid)) {
+    const nonSubmitOpenMilestones = openMilestones.filter((m) => !STORE_SUBMIT_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`));
+    if ((readyToSubmit || (wantsPublicReview && testflightValid)) && nonSubmitOpenMilestones.length === 0) {
       if (reportOnlyScope || localOnlyScope) {
         return {
           verdict: "waiting",
@@ -963,13 +981,14 @@ export function evaluateGoalCompletion(
       && !qaNotStarted
       && !hasUnresolvedQaBugs;
 
-    // 3a. Global rollout already completed (current or build-bound persisted confirmation, affirmative non-negated rollout, deployment evidence, confirmed QA, AND zero remaining open milestones) -> verified_done!
+    const prSatisfiesShipping = !pr?.state || pr.state === "MERGED";
+    // 3a. Global rollout already completed (current or build-bound persisted confirmation, affirmative non-negated rollout, merged PR when linked, deployment evidence, confirmed QA, AND zero remaining open milestones) -> verified_done!
     const globalRolloutDoneNow = Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, GLOBAL_ROLLOUT_DONE_RE);
     const globalRolloutNegatedNow = Boolean(effectiveText) && GLOBAL_ROLLOUT_DONE_RE.test(effectiveText) && !globalRolloutDoneNow;
-    const globalRolloutDone = !reportStaleForPrHead
+    const globalRolloutDone = !reportStaleForCurrentContext
       && !globalRolloutNegatedNow
       && (globalRolloutDoneNow || Boolean(contract.globalRolloutConfirmed));
-    if (globalRolloutDone && deployed && qaVerified && openMilestones.length === 0) {
+    if (prSatisfiesShipping && globalRolloutDone && deployed && qaVerified && openMilestones.length === 0) {
       return {
         verdict: "verified_done",
         currentStage: "verified_done",
@@ -1000,8 +1019,8 @@ export function evaluateGoalCompletion(
     }
 
     // 3c. QA passed cleanly AGAINST A DEPLOYED BUILD (current or build-bound persisted verification) with no unresolved failures!
-    //     Only mark full goal verified_done (or ask for global rollout) when no non-rollout open milestones are left.
-    if (qaVerified && deployed && !hasUnresolvedQaBugs && nonGlobalOpenMilestones.length === 0 && !hasUnfinishedProseStatus(effectiveText)) {
+    //     Require the linked PR (if any) to be merged and no non-rollout open milestones left before completing or prompting global rollout.
+    if (prSatisfiesShipping && qaVerified && deployed && !hasUnresolvedQaBugs && nonGlobalOpenMilestones.length === 0 && !hasUnfinishedProseStatus(effectiveText)) {
       if (contract.featureFlagRollout || globalRolloutMilestones.length > 0) {
         if (reportOnlyScope || localOnlyScope) {
           return {
@@ -1404,6 +1423,13 @@ export class GoalContractStore {
     rec.continuationRound = Number(rec.continuationRound ?? 0) + 1;
     rec.lastContinuationAt = null;
     rec.ownerBlockedOn = null;
+    if (Array.isArray(rec.milestones)) {
+      rec.milestones = rec.milestones.map((m) =>
+        m?.status === "blocked_on_owner"
+          ? { ...m, status: "open", detail: "Owner signaled unblocked; continuing milestone." }
+          : m
+      );
+    }
     if (authorizeDeploy) {
       rec.deployRevoked = false;
       rec.deployAuthorized = true;
