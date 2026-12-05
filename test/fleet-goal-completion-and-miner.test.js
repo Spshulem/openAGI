@@ -5753,3 +5753,92 @@ test("PR #459 Round 64 regressions: store review-waiting rejects code review, ro
   assert.equal(cAfterApproval.deployAuthorized, true);
   assert.equal(evaluateGoalCompletion(cAfterApproval, prodGateThread, { pr: prMerged }).nextStage, "deploy");
 });
+
+test("PR #459 Round 66 regressions: replayed owner conversation refusals never authorize prod deploy, and dual-environment QA goals require both staging and production QA", () => {
+  // 1. P1: Owner conversation message "The request to deploy to production is not approved." must NOT grant prodDeployAuthorized!
+  const prMerged = { ref: "acme/app#660", state: "MERGED", headOid: "r66_sha_1", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const t1 = {
+    key: "paseo:srv_local.r66_owner_turn_refusal",
+    title: "Prod deploy",
+    prRefs: ["acme/app#660"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy the backend to production only after I approve, and QA.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "PR #660 merged into main."
+  };
+  const c1 = deriveGoalContract(t1, { pr: prMerged });
+  assert.equal(c1.prodDeployAuthorized, false);
+  assert.equal(evaluateGoalCompletion(c1, t1, { pr: prMerged }).verdict, "awaiting_owner_gate");
+
+  const t2 = {
+    ...t1,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "The request to deploy to production is not approved."
+  };
+  const c2 = deriveGoalContract(t2, { pr: prMerged, existingContract: c1 });
+  assert.equal(c2.prodDeployAuthorized, false, "'The request to deploy to production is not approved.' must not grant prodDeployAuthorized");
+  assert.equal(evaluateGoalCompletion(c2, t2, { pr: prMerged }).verdict, "awaiting_owner_gate");
+
+  // Also test on initial conversation replay with previously authorized prod deploy followed by refusal!
+  const tRevokeConvo = {
+    key: "paseo:srv_local.r66_owner_turn_revoke",
+    title: "Prod deploy",
+    prRefs: ["acme/app#660"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "What is the status?",
+    lastAgentAt: "2026-12-05T10:12:00.000Z",
+    lastAgentFull: "PR #660 merged into main.",
+    meta: {
+      conversation: [
+        { role: "user", text: "Deploy the backend to production and QA.", at: "2026-12-05T10:00:00.000Z" },
+        { role: "user", text: "The request to deploy to production is not approved.", at: "2026-12-05T10:05:00.000Z" },
+        { role: "user", text: "What is the status?", at: "2026-12-05T10:10:00.000Z" }
+      ]
+    }
+  };
+  const cRevokeConvo = deriveGoalContract(tRevokeConvo, { pr: prMerged });
+  assert.equal(cRevokeConvo.prodDeployAuthorized, false);
+  assert.equal(evaluateGoalCompletion(cRevokeConvo, tRevokeConvo, { pr: prMerged }).verdict, "awaiting_owner_gate");
+
+  // 2. P2: Dual-environment QA goal ("Run QA on the existing staging build and on the existing production build.") requires BOTH staging AND production QA!
+  const dualQa1 = {
+    key: "paseo:srv_local.r66_dual_env_qa",
+    title: "Dual QA",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Run QA on the existing staging build and on the existing production build.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "QA passed cleanly on production."
+  };
+  const cd1 = deriveGoalContract(dualQa1);
+  assert.equal(cd1.requiresProdQa, true);
+  assert.equal(cd1.requiresStagingQa, true, "dual-environment QA goal must retain requiresStagingQa alongside requiresProdQa");
+  assert.equal(cd1.qaConfirmed, false, "production-only QA must not satisfy dual staging+production QA goal");
+  assert.deepEqual(cd1.qaVerifiedEnvs, ["prod"]);
+  const vd1 = evaluateGoalCompletion(cd1, dualQa1);
+  assert.equal(vd1.verdict, "continue_goal");
+  assert.equal(vd1.nextStage, "qa");
+
+  const dualQa2 = {
+    ...dualQa1,
+    lastAgentAt: "2026-12-05T10:10:00.000Z",
+    lastAgentFull: "QA passed cleanly on staging."
+  };
+  const cd2 = deriveGoalContract(dualQa2, { existingContract: cd1 });
+  assert.equal(cd2.qaConfirmed, true, "completing staging QA after production QA satisfies dual-environment QA goal");
+  assert.deepEqual(cd2.qaVerifiedEnvs, ["prod", "staging"]);
+  assert.equal(evaluateGoalCompletion(cd2, dualQa2).verdict, "verified_done");
+
+  // Single report confirming both environments also reaches verified_done immediately.
+  const dualQaBoth = {
+    ...dualQa1,
+    key: "paseo:srv_local.r66_dual_env_qa_both",
+    lastAgentFull: "QA passed cleanly on the existing staging build and on the existing production build."
+  };
+  const cdb = deriveGoalContract(dualQaBoth);
+  assert.equal(cdb.qaConfirmed, true);
+  assert.deepEqual(cdb.qaVerifiedEnvs, ["prod", "staging"]);
+  assert.equal(evaluateGoalCompletion(cdb, dualQaBoth).verdict, "verified_done");
+});

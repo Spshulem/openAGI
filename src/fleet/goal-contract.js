@@ -52,8 +52,9 @@ const STAGING_DEPLOY_TARGET_RE = new RegExp(
 );
 const PROD_TARGET_EXCLUDED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|skip|avoid|not\s+to|no\s+prod(?:uction)?|staging\s+only|only\s+(?:to\s+)?staging)\b/i;
 const STAGING_ONLY_SCOPE_RE = /\b(?:staging\s+only|only\s+(?:to\s+)?staging|(?:do\s+not|don['’]?t|never|without|hold(?:\s+off\s+on)?|skip)\s+(?:deploy(?:ing)?\s+(?:it\s+)?to\s+|ship(?:ping)?\s+(?:it\s+)?to\s+|promote\s+(?:it\s+)?to\s+)?prod(?:uction)?|no\s+prod(?:uction)?\s+deploy(?:ment)?)\b/i;
-const APPROVAL_DEPENDENT_PREFIX_RE = /\b(?:not(?:\s+yet)?|no\s+(?:specific\s+)?|never|do\s+not|don['’]?t|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:for|to|before)|before\s+(?:request(?:ing)?|ask(?:ing)?|seek(?:ing)?|getting|any)?|request(?:ing)?\s+(?:my\s+|your\s+|owner\s+)?(?:approval|sign-?off|permission)|ask(?:ing)?\s+(?:me|owner)\s+(?:before|to|for)|only\s+after|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off))\b/i;
-const APPROVAL_DEPENDENT_SUFFIX_RE = /\b(?:only\s+(?:after|if|once|when)\s+(?:i|you|owner)\s+(?:approve|confirm|sign\s+off|say\s+so)|after\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|once\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|(?:still\s+)?requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|with\s+(?:my\s+|owner\s+)?approval\s+first|if\s+(?:i|owner)\s+approve)\b/i;
+const APPROVAL_DEPENDENT_PREFIX_RE = /\b(?:not(?:\s+(?:yet|ready|able|going|willing|approv(?:e|ed|ing)))?(?:\s+to)?|no\s+(?:specific\s+)?|never|do\s+not|don['’]?t|cannot|can['’]?t|couldn['’]?t|won['’]?t|will\s+not|wouldn['’]?t|would\s+not|shouldn['’]?t|should\s+not|unable\s+to|refus(?:e|ing)\s+to|declin(?:e|ing)\s+to|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:for|to|before)|defer(?:ring)?|delay(?:ing)?|postpon(?:e|ing)|deny(?:ing)?|reject(?:ing)?|before\s+(?:request(?:ing)?|ask(?:ing)?|seek(?:ing)?|getting|any)?|request(?:ing)?\s+(?:my\s+|your\s+|owner\s+)?(?:approval|sign-?off|permission)|ask(?:ing)?\s+(?:me|owner)\s+(?:before|to|for)|only\s+after|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off))\b/i;
+const APPROVAL_DEPENDENT_SUFFIX_RE = /\b(?:only\s+(?:after|if|once|when)\s+(?:i|you|owner)\s+(?:approve|confirm|sign\s+off|say\s+so)|after\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|once\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|(?:still\s+)?requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|with\s+(?:my\s+|owner\s+)?approval\s+first|if\s+(?:i|owner)\s+approve|is\s+not|are\s+not|isn['’]?t|aren['’]?t|was\s+not|wasn['’]?t|not(?:\s+yet)?\s+(?:approved|authorized|permitted|allowed|ready|ok|okay|cleared|confirmed)|unapproved|unauthorized|denied|rejected|blocked|cancelled|canceled|aborted|deferred|postponed|held|on\s+hold|paused|stopped|skipped|vetoed|prohibited|forbidden|disallowed|(?:must|should|needs?\s+to)\s+wait)\b/i;
+const EXPLICIT_DEPLOY_REFUSAL_SUFFIX_RE = /\b(?:is\s+not\s+(?:approved|authorized|permitted|allowed|ok|okay|cleared|confirmed)|are\s+not\s+(?:approved|authorized|permitted|allowed|ok|okay|cleared|confirmed)|isn['’]?t\s+(?:approved|authorized|permitted|allowed)|not(?:\s+yet)?\s+(?:approved|authorized|permitted|allowed)|unapproved|unauthorized|denied|rejected|vetoed|prohibited|forbidden|disallowed|on\s+hold|cancelled|canceled|aborted|deferred|postponed)\b/i;
 const WORKFLOW_PROHIBITED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|no\s+(?:specific\s+)?|skip|avoid|not\s+to)\b/i;
 const OWNER_BLOCKER_NEGATED_PREFIX_RE = /\b(?:no(?!-go\b)|not(?:\s+any)?|none|zero|without|never|neither|no\s+longer|doesn['’]?t\s+need|does\s+not\s+need|don['’]?t\s+need|do\s+not\s+need)\s+(?:[a-z]+\s+){0,3}$/i;
 const DEPLOY_MILESTONE_RE = new RegExp(
@@ -96,8 +97,8 @@ const DEPLOY_ROLLED_BACK_RE = /\b(?:rolled\s+back(?:\s+(?:to|the|staging|prod(?:
 const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|qa\s+(?:found|caught|hit)\s+(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)|verified\s+(?:end[- ]to[- ]end|on\s+staging|on\s+prod(?:uction)?|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
 const STAGING_OR_LOCAL_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:staging|local(?:host)?)|staging\s+qa|local(?:ly)?\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:locally|on\s+staging|in\s+staging|on\s+local(?:host)?|in\s+local(?:host)?))\b/i;
 const LOCAL_ONLY_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+local(?:host)?|local(?:ly)?\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:locally|on\s+local(?:host)?|in\s+local(?:host)?))\b/i;
-const STAGING_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+staging|staging\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:on|in)\s+staging)\b/i;
-const PROD_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:prod(?:uction)?|live)|(?:prod(?:uction)?|live)\s+qa)\b/i;
+const STAGING_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?staging|staging\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:on|in)\s+(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?staging)\b/i;
+const PROD_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?(?:prod(?:uction)?|live)|(?:prod(?:uction)?|live)\s+qa)\b/i;
 const QA_NOT_STARTED_RE = /\bqa\s+(?:has\s+not|hasn['’]?t|not\s+yet)\s+(?:started|begun|run|completed|passed|been\s+(?:run|started|completed))\b/i;
 const QA_BUGS_FOUND_RE = /\b(?:qa\s+(?:failed\b|(?:found|caught|hit)(?!\s+(?:0|zero|no)\b))|(?<!\b(?:0|zero|no)\s+)(?:bugs?|regressions?)\s+(?:found|remaining|during\s+qa)|failed\s+(?:on\s+staging|during\s+qa|live\s+qa)|still\s+broken\s+on\s+staging|regression\s+found\s+in\s+qa)\b/i;
 const GLOBAL_ROLLOUT_DONE_RE = /\b(?:enabled|turned\s+on|rolled\s+out)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)\b/i;
@@ -594,6 +595,31 @@ function hasAffirmativeQaEnvQualifier(sentence, envRe) {
   return false;
 }
 
+function hasExplicitDeployRefusal(text) {
+  const clauses = String(text ?? "")
+    .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|although|while)\b\s*/i)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  let refusedGeneral = false;
+  let refusedProd = false;
+  for (const clause of clauses) {
+    const m = /\b(?:deploy(?:ing|ment)?|redeploy(?:ing|ment)?|ship(?:ping)?|promot(?:e|ing)|releas(?:e|ing))\b/i.exec(clause);
+    if (!m) continue;
+    const before = clause.slice(0, m.index);
+    const after = clause.slice(m.index + m[0].length);
+    const refusedPrefix = /\b(?:cannot|can['’]?t|couldn['’]?t|won['’]?t|will\s+not|unable\s+to|refus(?:e|ing)\s+to|declin(?:e|ing)\s+to|deny(?:ing)?|reject(?:ing)?|not(?:\s+yet)?\s+approv(?:e|ed|ing))\b/i.test(before);
+    const refusedSuffix = EXPLICIT_DEPLOY_REFUSAL_SUFFIX_RE.test(after);
+    if (refusedPrefix || refusedSuffix) {
+      if (/\bprod(?:uction)?\b/i.test(clause) && !/\bstaging\b/i.test(clause)) {
+        refusedProd = true;
+      } else {
+        refusedGeneral = true;
+      }
+    }
+  }
+  return { refusedGeneral, refusedProd };
+}
+
 function detectTargetEnvQaPass(text, { requiresProdDeploy = false, requiresStagingQa = false, defaultEnv = "staging" } = {}) {
   const rawSentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
   // Split compound multi-subject clauses (e.g. "QA passed cleanly on staging, and deployment on production is complete.")
@@ -601,58 +627,69 @@ function detectTargetEnvQaPass(text, { requiresProdDeploy = false, requiresStagi
   const sentences = [];
   for (const raw of rawSentences) {
     const parts = raw
-      .split(/(?:,\s+|\s+)(?:and|while|plus)\s+(?!(?:(?:on|in|against)\s+)?(?:staging|prod(?:uction)?|live|local)\b)|;\s+(?!(?:not|no|never|without|except|excluding|skip(?:ping|ped)?|untested|pending)\b)/i)
+      .split(/(?:,\s+|\s+)(?:and|while|plus)\s+(?!(?:(?:on|in|against)\s+)?(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?(?:staging|prod(?:uction)?|live|local)\b)|;\s+(?!(?:not|no|never|without|except|excluding|skip(?:ping|ped)?|untested|pending)\b)/i)
       .map((p) => p.trim())
       .filter(Boolean);
     sentences.push(...parts);
   }
-  let lastPassIdx = -1;
-  let lastInvalidIdx = -1;
-  let lastDeployIdx = -1;
-  let lastPassEnv = null;
-  const deployRe = requiresProdDeploy ? PROD_DEPLOYED_EVIDENCE_RE : DEPLOYED_EVIDENCE_RE;
+  const passedEnvs = new Set();
   for (let i = 0; i < sentences.length; i += 1) {
     const sentence = sentences[i];
     if (!QA_PASSED_RE.test(sentence)) {
-      if (hasAffirmativeSentenceMatch(sentence, deployRe) && !DEPLOY_NOT_STARTED_RE.test(sentence)) {
-        lastDeployIdx = i;
+      if (!DEPLOY_NOT_STARTED_RE.test(sentence)) {
+        if (hasAffirmativeSentenceMatch(sentence, PROD_DEPLOYED_EVIDENCE_RE)) passedEnvs.delete("prod");
+        else if (hasAffirmativeSentenceMatch(sentence, STAGING_DEPLOYED_EVIDENCE_RE)) passedEnvs.delete("staging");
+        else if (hasAffirmativeSentenceMatch(sentence, DEPLOYED_EVIDENCE_RE)) passedEnvs.clear();
       }
       continue;
     }
     const affirmative = hasAffirmativeSentenceMatch(sentence, QA_PASSED_RE);
-    if (!affirmative || PRE_DEPLOY_QA_RE.test(sentence)) {
-      lastInvalidIdx = i;
-      continue;
-    }
     const hasLocal = hasAffirmativeQaEnvQualifier(sentence, LOCAL_ONLY_QA_QUALIFIER_RE);
     const hasStaging = hasAffirmativeQaEnvQualifier(sentence, STAGING_QA_QUALIFIER_RE);
     const hasProd = hasAffirmativeQaEnvQualifier(sentence, PROD_QA_QUALIFIER_RE);
     const prodExplicitlyExcluded = PROD_QA_QUALIFIER_RE.test(sentence) && !hasProd;
     const stagingExplicitlyExcluded = STAGING_QA_QUALIFIER_RE.test(sentence) && !hasStaging;
-    if (hasLocal && !hasStaging && !hasProd) {
-      lastInvalidIdx = i;
+    if (!affirmative || PRE_DEPLOY_QA_RE.test(sentence)) {
+      if (PROD_QA_QUALIFIER_RE.test(sentence)) passedEnvs.delete("prod");
+      else if (STAGING_QA_QUALIFIER_RE.test(sentence)) passedEnvs.delete("staging");
+      else passedEnvs.clear();
       continue;
     }
-    if (requiresProdDeploy && (prodExplicitlyExcluded || ((hasStaging || hasLocal) && !hasProd))) {
-      lastInvalidIdx = i;
-      continue;
+    if (prodExplicitlyExcluded) passedEnvs.delete("prod");
+    if (stagingExplicitlyExcluded) passedEnvs.delete("staging");
+    if (hasLocal && !hasStaging && !hasProd) continue;
+    if (hasProd && !prodExplicitlyExcluded) passedEnvs.add("prod");
+    if (hasStaging && !stagingExplicitlyExcluded) passedEnvs.add("staging");
+    if (!hasProd && !hasStaging && !hasLocal) {
+      if (requiresProdDeploy && requiresStagingQa) {
+        if (/\bboth\b/i.test(sentence)) {
+          passedEnvs.add("staging");
+          passedEnvs.add("prod");
+        }
+      } else if (requiresProdDeploy) {
+        if (!prodExplicitlyExcluded) passedEnvs.add("prod");
+      } else if (requiresStagingQa) {
+        if (!stagingExplicitlyExcluded) passedEnvs.add("staging");
+      } else if (defaultEnv) {
+        passedEnvs.add(defaultEnv);
+      }
     }
-    if (!requiresProdDeploy && requiresStagingQa && ((hasProd && !hasStaging) || stagingExplicitlyExcluded)) {
-      lastInvalidIdx = i;
-      continue;
-    }
-    if (!requiresProdDeploy && stagingExplicitlyExcluded && !hasProd) {
-      lastInvalidIdx = i;
-      continue;
-    }
-    lastPassIdx = i;
-    lastPassEnv = hasProd
-      ? "prod"
-      : (hasStaging ? "staging" : defaultEnv);
   }
-  return lastPassIdx >= 0 && lastPassIdx > lastInvalidIdx && lastPassIdx > lastDeployIdx
-    ? { passed: true, env: lastPassEnv ?? defaultEnv }
-    : { passed: false, env: null };
+  const requiredEnvs = [];
+  if (requiresProdDeploy) requiredEnvs.push("prod");
+  if (requiresStagingQa) requiredEnvs.push("staging");
+  const passed = requiredEnvs.length > 0
+    ? requiredEnvs.every((e) => passedEnvs.has(e))
+    : passedEnvs.size > 0;
+  const envList = [...passedEnvs].sort();
+  const env = passedEnvs.has("prod") && !passedEnvs.has("staging")
+    ? "prod"
+    : (passedEnvs.has("staging") && !passedEnvs.has("prod")
+      ? "staging"
+      : (passedEnvs.has("prod") && passedEnvs.has("staging")
+        ? (requiresProdDeploy ? "prod" : "staging")
+        : (passed ? defaultEnv : null)));
+  return { passed, env: passed ? env : null, passedEnvs: envList };
 }
 
 function hasTargetEnvQaPass(text, { requiresProdDeploy = false, requiresStagingQa = false } = {}) {
@@ -742,8 +779,9 @@ function applyOwnerInstructionTurn(state, text, { atMs = 0, prevDeployApprovedMs
   if (liftsStop) next.ownerStoppedContinuation = false;
   else if (hasStop) next.ownerStoppedContinuation = true;
 
-  const hasNoDeploy = NO_DEPLOY_APPROVED_RE.test(s);
-  const hasStagingOnly = STAGING_ONLY_SCOPE_RE.test(s);
+  const explicitRefusal = hasExplicitDeployRefusal(s);
+  const hasNoDeploy = NO_DEPLOY_APPROVED_RE.test(s) || explicitRefusal.refusedGeneral;
+  const hasStagingOnly = STAGING_ONLY_SCOPE_RE.test(s) || explicitRefusal.refusedProd;
   const revokesDeploy = next.localOnly || next.reportOnly || (hasNoDeploy && afterGateApproval);
   const authorizesDeploy = !next.localOnly && !next.reportOnly && !hasNoDeploy
     && (isBaseline || strictlyAfterGateApproval)
@@ -1275,11 +1313,9 @@ export function deriveGoalContract(
     ? Boolean(requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE))
     : Boolean(existingContract?.requiresProdQa || requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE));
   const stagingQaTargetRe = /\b(?:qa|verify|verification|smoke[- ]?test|e2e)\b[^.!?\n]{0,50}\bstaging\b|\b(?:existing|current|already[- ]deployed)\s+staging\s+(?:build|env(?:ironment)?)\b|\bdeploy(?:\s+(?:it|(?:(?:the|our|this)\s+)?[a-z0-9_.-]+))?\s+to\s+staging\b/i;
-  const requiresStagingQa = !(requiresProdDeploy || requiresProdQa) && (
-    goalChanged
-      ? hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE)
-      : Boolean(existingContract?.requiresStagingQa || hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE))
-  );
+  const requiresStagingQa = goalChanged
+    ? hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE)
+    : Boolean(existingContract?.requiresStagingQa || hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE));
 
   const requiresShipping = goalChanged
     ? hasAffirmativeSentenceMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
@@ -1392,10 +1428,11 @@ export function deriveGoalContract(
     ? detectTargetEnvQaPass(latestReport, {
       requiresProdDeploy: requiresProdTarget,
       requiresStagingQa,
-      defaultEnv: (deployedEnv === "prod" || requiresProdTarget) ? "prod" : "staging"
+      defaultEnv: (requiresProdTarget && requiresStagingQa)
+        ? null
+        : ((deployedEnv === "prod" || requiresProdTarget) ? "prod" : "staging")
     })
-    : { passed: false, env: null };
-  const qaPassedNow = qaPassCheckNow.passed;
+    : { passed: false, env: null, passedEnvs: [] };
   const currentDeployMarker = deployedNow
     ? shortHash(JSON.stringify({ prHead, at: reportAt ?? null, report: latestReport.slice(0, 300) }))
     : (goalChanged || deployRolledBackNow || reportPreDatesPrHead || prHeadChangedSinceDeploy ? null : (existingContract?.lastDeployMarker ?? null));
@@ -1403,29 +1440,51 @@ export function deriveGoalContract(
     !goalChanged && prHead && existingContract?.qaVerifiedPrHead && prHead !== existingContract.qaVerifiedPrHead
   );
   const redeployedWithoutQa = Boolean(
-    deployedNow && !qaPassedNow && currentDeployMarker !== (goalChanged ? null : existingContract?.qaVerifiedDeployMarker)
+    deployedNow && !qaPassCheckNow.passed && currentDeployMarker !== (goalChanged ? null : existingContract?.qaVerifiedDeployMarker)
   );
   const deploySatisfiedForQa = !requiresDeploy || deployedConfirmed;
-  const prevQaEnv = existingContract?.qaVerifiedEnv
-    ?? (existingContract?.qaConfirmed
-      ? ((existingContract?.requiresProdDeploy || existingContract?.requiresProdQa || existingContract?.deployedEnv === "prod") ? "prod" : "staging")
-      : null);
-  const prevQaSatisfiesEnv = Boolean(
-    existingContract?.qaConfirmed
-    && (!requiresProdTarget || prevQaEnv === "prod")
-    && (!requiresStagingQa || prevQaEnv === "staging")
+  const prevQaEnvs = goalChanged
+    ? []
+    : (Array.isArray(existingContract?.qaVerifiedEnvs) && existingContract.qaVerifiedEnvs.length > 0
+      ? [...existingContract.qaVerifiedEnvs]
+      : (existingContract?.qaConfirmed
+        ? [existingContract.qaVerifiedEnv ?? ((existingContract?.requiresProdDeploy || existingContract?.requiresProdQa || existingContract?.deployedEnv === "prod") ? "prod" : "staging")]
+        : []));
+  const invalidateAllQaNow = Boolean(
+    qaNotStartedNow
+    || qaUnresolvedNow
+    || DEPLOY_NOT_STARTED_RE.test(latestReport)
+    || deployRolledBackNow
+    || pr?.state === "OPEN"
+    || prHeadChangedSinceQa
+    || prHeadChangedSinceDeploy
+    || reportStaleForCurrentContext
+    || (redeployedWithoutQa && !deployedProdNow && !deployedStagingNow)
   );
-  const qaConfirmed = (qaNotStartedNow || qaUnresolvedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || deployRolledBackNow || pr?.state === "OPEN" || prHeadChangedSinceQa || prHeadChangedSinceDeploy || redeployedWithoutQa || reportStaleForCurrentContext)
-    ? false
-    : Boolean((qaPassedNow && deploySatisfiedForQa) || (!goalChanged && prevQaSatisfiesEnv && deploySatisfiedForQa));
+  const mergedQaEnvsSet = new Set();
+  if (!invalidateAllQaNow && deploySatisfiedForQa) {
+    for (const env of prevQaEnvs) {
+      if (redeployedWithoutQa && env === "prod" && deployedProdNow) continue;
+      if (redeployedWithoutQa && env === "staging" && deployedStagingNow) continue;
+      mergedQaEnvsSet.add(env);
+    }
+    for (const env of qaPassCheckNow.passedEnvs) {
+      mergedQaEnvsSet.add(env);
+    }
+  }
+  const qaVerifiedEnvs = [...mergedQaEnvsSet].sort();
+  const qaCoversRequiredEnvs = (requiresProdTarget || requiresStagingQa)
+    ? ((!requiresProdTarget || mergedQaEnvsSet.has("prod")) && (!requiresStagingQa || mergedQaEnvsSet.has("staging")))
+    : (qaPassCheckNow.passed || mergedQaEnvsSet.size > 0);
+  const qaConfirmed = !invalidateAllQaNow && deploySatisfiedForQa && qaCoversRequiredEnvs;
   const qaVerifiedEnv = qaConfirmed
-    ? (qaPassedNow ? qaPassCheckNow.env : prevQaEnv)
+    ? (qaPassCheckNow.env ?? (mergedQaEnvsSet.has("prod") ? "prod" : (mergedQaEnvsSet.has("staging") ? "staging" : null)))
     : null;
   const qaVerifiedDeployMarker = qaConfirmed
-    ? (qaPassedNow ? currentDeployMarker : (existingContract?.qaVerifiedDeployMarker ?? currentDeployMarker))
+    ? (qaPassCheckNow.passed ? currentDeployMarker : (existingContract?.qaVerifiedDeployMarker ?? currentDeployMarker))
     : null;
   const qaVerifiedPrHead = qaConfirmed
-    ? (qaPassedNow ? (prHead ?? existingContract?.qaVerifiedPrHead ?? null) : (existingContract?.qaVerifiedPrHead ?? null))
+    ? (qaPassCheckNow.passed ? (prHead ?? existingContract?.qaVerifiedPrHead ?? null) : (existingContract?.qaVerifiedPrHead ?? null))
     : null;
   const globalRolloutNow = !reportStaleForCurrentContext && !deployRolledBackNow && hasAffirmativeSentenceMatch(latestReport, GLOBAL_ROLLOUT_DONE_RE);
   const globalRolloutNegatedNow = !reportStaleForCurrentContext && GLOBAL_ROLLOUT_DONE_RE.test(latestReport) && !globalRolloutNow;
@@ -1824,6 +1883,7 @@ export function deriveGoalContract(
     lastDeployMarker: currentDeployMarker,
     qaConfirmed,
     qaVerifiedEnv,
+    qaVerifiedEnvs,
     qaVerifiedDeployMarker,
     qaVerifiedPrHead,
     globalRolloutConfirmed,
@@ -2174,22 +2234,40 @@ export function evaluateGoalCompletion(
     const qaNotStarted = !reportStaleForCurrentContext && Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText);
     const hasUnresolvedQaBugs = !reportStaleForCurrentContext && Boolean(effectiveText) && hasUnresolvedQaBugsIn(effectiveText);
     const evalRequiresProdQa = Boolean(contract.requiresProdDeploy || contract.requiresProdQa);
-    const evalRequiresStagingQa = Boolean(contract.requiresStagingQa && !evalRequiresProdQa);
-    const qaPassedNow = !reportStaleForCurrentContext
+    const evalRequiresStagingQa = Boolean(contract.requiresStagingQa);
+    const qaPassEval = !reportStaleForCurrentContext
       && !deployRolledBack
       && Boolean(effectiveText)
-      && hasTargetEnvQaPass(effectiveText, { requiresProdDeploy: evalRequiresProdQa, requiresStagingQa: evalRequiresStagingQa })
       && !qaNotStarted
-      && !hasUnresolvedQaBugs;
+      && !hasUnresolvedQaBugs
+      ? detectTargetEnvQaPass(effectiveText, {
+        requiresProdDeploy: evalRequiresProdQa,
+        requiresStagingQa: evalRequiresStagingQa,
+        defaultEnv: (evalRequiresProdQa && evalRequiresStagingQa)
+          ? null
+          : ((contract.deployedEnv === "prod" || evalRequiresProdQa) ? "prod" : "staging")
+      })
+      : { passed: false, env: null, passedEnvs: [] };
+    const qaPassedNow = qaPassEval.passed;
     const freshDeployUnverified = deployedNow && !qaPassedNow && (
       !contract.qaConfirmed
       || shortHash(JSON.stringify({ prHead: pr?.headOid ?? null, at: reportTimestampFor(thread) ?? null, report: effectiveText.slice(0, 300) })) !== contract.qaVerifiedDeployMarker
     );
-    const qaEnvMatchesTarget = (!evalRequiresProdQa || !contract.qaVerifiedEnv || contract.qaVerifiedEnv === "prod")
-      && (!evalRequiresStagingQa || !contract.qaVerifiedEnv || contract.qaVerifiedEnv === "staging");
+    const persistedQaEnvs = Array.isArray(contract.qaVerifiedEnvs) && contract.qaVerifiedEnvs.length > 0
+      ? contract.qaVerifiedEnvs
+      : (contract.qaConfirmed
+        ? [contract.qaVerifiedEnv ?? (evalRequiresProdQa ? "prod" : "staging")]
+        : []);
+    const effectiveQaEnvs = new Set([
+      ...(!freshDeployUnverified ? persistedQaEnvs : []),
+      ...qaPassEval.passedEnvs
+    ]);
+    const qaCoversAllRequired = (evalRequiresProdQa || evalRequiresStagingQa)
+      ? ((!evalRequiresProdQa || effectiveQaEnvs.has("prod")) && (!evalRequiresStagingQa || effectiveQaEnvs.has("staging")))
+      : (qaPassedNow || (Boolean(contract.qaConfirmed) && !freshDeployUnverified));
     const qaVerified = !reportStaleForCurrentContext
       && !deployRolledBack
-      && (qaPassedNow || (Boolean(contract.qaConfirmed) && qaEnvMatchesTarget && !freshDeployUnverified))
+      && qaCoversAllRequired
       && !qaNotStarted
       && !hasUnresolvedQaBugs;
 
@@ -2805,6 +2883,7 @@ export class GoalContractStore {
       deployedConfirmed: Boolean(derived.deployedConfirmed),
       qaConfirmed: Boolean(derived.qaConfirmed),
       qaVerifiedEnv: derived.qaVerifiedEnv ?? null,
+      qaVerifiedEnvs: Array.isArray(derived.qaVerifiedEnvs) ? derived.qaVerifiedEnvs : [],
       storeSubmissionConfirmed: Boolean(derived.storeSubmissionConfirmed),
       storeSubmissionConfirmedScope: derived.storeSubmissionConfirmedScope ?? null,
       storeSubmissionPrHead: derived.storeSubmissionPrHead ?? null,
