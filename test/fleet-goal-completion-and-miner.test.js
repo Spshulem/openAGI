@@ -345,8 +345,8 @@ test("PR #459 Round 1 regressions: deliberateStop, deploy revocation, noted stat
     agentStatus: "idle",
     lastUserAt: new Date(clock - 50 * MIN).toISOString(),
     lastUserText: "Fix duplicate tax calculation in billing.",
-    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
-    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
     lastAgentText: "Updated the code in billing.ts to dedupe tax lines.",
     lastAgentFull: "Updated the code in billing.ts to dedupe tax lines.",
     meta: { serverId: "srv_local" }
@@ -489,8 +489,8 @@ test("PR #459 Round 2 regressions: mixed QA pass+fail, persisted milestone recon
     agentStatus: "idle",
     lastUserAt: new Date(clock - 50 * MIN).toISOString(),
     lastUserText: "Merge it and ship it, deploy to staging and QA acme/app#123.",
-    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
-    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
     lastAgentText: "PR #123 is merged into main.",
     lastAgentFull: "PR #123 is merged into main.",
     meta: { serverId: "srv_local" }
@@ -506,8 +506,8 @@ test("PR #459 Round 2 regressions: mixed QA pass+fail, persisted milestone recon
     agentStatus: "idle",
     lastUserAt: new Date(clock - 50 * MIN).toISOString(),
     lastUserText: "Merge it and ship it, deploy, QA it, and let me know when ready to turn on the feature flag globally.",
-    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
-    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
     lastAgentText: "Deployed to staging and QA passed cleanly with 0 bugs remaining.",
     lastAgentFull: "Deployed to staging and QA passed cleanly with 0 bugs remaining.",
     meta: { serverId: "srv_local" }
@@ -533,8 +533,11 @@ test("PR #459 Round 2 regressions: mixed QA pass+fail, persisted milestone recon
       now: () => clock,
       env: { OPENAI_API_KEY: "sk-test-fake" },
       fetchImpl: async () => new Response("{}", { status: 200 }),
-      decisionsFetch: async () => {
-        decisionsCalls += 1;
+      decisionsFetch: async (_url, init) => {
+        const raw = String(init?.body ?? "");
+        if (/Enable feature flag globally|Enable globally|Keep staged|global_flag_rollout/i.test(raw)) {
+          decisionsCalls += 1;
+        }
         return new Response(JSON.stringify({
           output: [
             { name: "opt_0_routine_hygiene", probability: 0.99 },
@@ -686,8 +689,8 @@ test("FleetSupervisor end-to-end tick enforces Goal Contracts, sends continuatio
       agentStatus: "idle",
       lastUserAt: new Date(clock - 50 * MIN).toISOString(),
       lastUserText: "Train custom small model across Reflex, E0, and Controller benchmarks until done.",
-      lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
-      lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+      lastAgentAt: new Date(clock - 20 * MIN).toISOString(),
+      lastActivityAt: new Date(clock - 20 * MIN).toISOString(),
       lastAgentText: "Finished the refresh. Reflex is loaded and serving. E0 remains no-go; E3 has not started.",
       lastAgentFull: [
         "Finished the refresh.",
@@ -2863,4 +2866,136 @@ test("PR #459 Round 25 regressions: trailing approval condition blocks deploy au
 
   const noActionMs = extractMilestonesFromText("- **E3:** all benchmarks passed; no owner action required.");
   assert.equal(noActionMs.find((m) => m.label === "E3")?.status, "done");
+});
+
+test("PR #459 Round 26 regressions: >360-char goal preserves trailing restrictions, new merged PR head invalidates old deployment, >300 retention preserves active contracts, and owner-activity/idle holds block premature continuations", async () => {
+  // 1. 523-char ActiveWork goal ending with "Keep changes locally only. Do not push or open a PR." MUST set localOnly=true!
+  const longGoal = `${"Refactor the telemetry pipeline and add unit coverage across adapters. ".repeat(7)}Keep changes locally only. Do not push or open a PR.`;
+  assert.ok(longGoal.length > 450);
+  const longThread = {
+    key: "paseo:srv_local.long_goal_scope",
+    title: "Telemetry refactor",
+    agentStatus: "idle",
+    lastUserText: "What is the current status?",
+    lastAgentFull: "- **Open PR:** not yet started."
+  };
+  const cLong = deriveGoalContract(longThread, { activeGoal: { goal: longGoal, doneCriteria: "Local tests green" } });
+  assert.equal(cLong.localOnly, true, "restrictions past char 360 must be parsed before display truncation");
+  const vLong = evaluateGoalCompletion(cLong, longThread);
+  assert.equal(vLong.verdict, "waiting");
+  assert.equal(vLong.scopeRestricted, true);
+
+  // 2. Deployed & QA'd at merged head A -> merged head B with fresh QA-only report MUST invalidate old deployment!
+  const prHeadA = { ref: "acme/app#970", state: "MERGED", headOid: "sha_aaa111", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const prHeadB = { ref: "acme/app#970", state: "MERGED", headOid: "sha_bbb222", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const depHeadThreadA = {
+    key: "paseo:srv_local.deploy_head_binding",
+    title: "Deploy and QA billing",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and QA billing.",
+    lastAgentAt: "2026-12-05T10:00:00.000Z",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging."
+  };
+  const cDepA = deriveGoalContract(depHeadThreadA, { pr: prHeadA });
+  assert.equal(cDepA.deployedConfirmed, true);
+  assert.equal(cDepA.deployedPrHead, "sha_aaa111");
+  const depHeadThreadB = {
+    ...depHeadThreadA,
+    lastAgentAt: "2026-12-05T10:20:00.000Z",
+    lastAgentFull: "QA passed cleanly on staging."
+  };
+  const cDepB = deriveGoalContract(depHeadThreadB, { existingContract: cDepA, pr: prHeadB });
+  assert.equal(cDepB.deployedConfirmed, false, "new PR head B must invalidate deployment confirmation from head A");
+  const vDepB = evaluateGoalCompletion(cDepB, depHeadThreadB, { pr: prHeadB });
+  assert.notEqual(vDepB.verdict, "verified_done", "QA-only report on new merged head B must not close goal without new deploy");
+  assert.equal(vDepB.verdict, "continue_goal");
+  assert.equal(vDepB.nextStage, "deploy");
+
+  // 3. Synchronizing 305 other contracts must NOT evict an active contract with localOnly=true!
+  const retDir = tmpDir("openagi-r26-retention-");
+  let retNow = Date.parse("2026-12-05T10:00:00.000Z");
+  const retStore = new GoalContractStore({ dir: retDir, now: () => retNow });
+  const pinnedThread = {
+    key: "paseo:srv_local.pinned_active",
+    title: "Local refactor",
+    agentStatus: "idle",
+    lastUserText: "Keep changes locally only. Do not push or open a PR.",
+    lastAgentFull: "- **Open PR:** not yet started."
+  };
+  retStore.syncThread(pinnedThread);
+  assert.equal(retStore.get(pinnedThread.key)?.localOnly, true);
+  for (let i = 0; i < 305; i += 1) {
+    retNow += 1000;
+    const k = `paseo:srv_local.done_${i}`;
+    retStore.syncThread({
+      key: k,
+      title: `Done task ${i}`,
+      agentStatus: "idle",
+      lastUserText: `Finish task ${i}.`,
+      lastAgentFull: "All requirements are complete."
+    });
+    retStore.markStatus(k, "verified_done", { currentStage: "verified_done", at: retNow });
+  }
+  assert.equal(retStore.get(pinnedThread.key)?.localOnly, true, "active contract must survive 300-entry retention pruning");
+
+  // 4. Owner spoke 1m ago and agent replied 30s ago -> Auto mode MUST hold goal-contract-continue & mined habits!
+  const holdDir = tmpDir("openagi-r26-hold-");
+  const holdNow = Date.parse("2026-12-05T12:00:00.000Z");
+  const holdDelivered = [];
+  const activeOwnerThread = {
+    key: "paseo:srv_local.recent_owner_hold",
+    kind: "paseo",
+    id: "recent_owner_hold",
+    title: "Training benchmark E3",
+    workspace: "/tmp/train",
+    agentStatus: "idle",
+    prRefs: [],
+    lastUserAt: new Date(holdNow - 60_000).toISOString(),
+    lastAgentAt: new Date(holdNow - 30_000).toISOString(),
+    lastActivityAt: new Date(holdNow - 30_000).toISOString(),
+    lastUserText: "Complete E3 training benchmark.",
+    lastAgentText: "- **E3:** not yet started.",
+    lastAgentFull: "- **E3:** not yet started.",
+    meta: { serverId: "srv_local", historyKnown: true }
+  };
+  const holdSup = new FleetSupervisor({
+    dataDir: holdDir,
+    config: {
+      enabled: true,
+      mode: "auto",
+      paseo: { enabled: true, only: true },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => holdNow,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [activeOwnerThread],
+      executor: {
+        deliver: async (req) => { holdDelivered.push(req); return { status: "sent", route: req.route }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  holdSup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(holdNow).toISOString() });
+  holdSup.knownThreads.set(activeOwnerThread.key, activeOwnerThread);
+  holdSup.trackWork({
+    project: "train",
+    goal: "Complete E3 training benchmark",
+    doneCriteria: "E3 passes",
+    threadKey: activeOwnerThread.key,
+    permittedNudges: "resume_owner"
+  });
+  await holdSup.tick({ reason: "recent-owner" });
+  assert.equal(holdDelivered.length, 0, "owner-activity and minimum-idle holds must block premature goal continuation");
+  holdSup.stop();
 });

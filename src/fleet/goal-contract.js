@@ -374,21 +374,26 @@ export function deriveGoalContract(
   )?.text ?? "";
   const rawUserPrompt = !isTrivialFollowup(thread?.lastUserText) ? thread.lastUserText : "";
 
-  const anchoredGoal = cleanLine(
-    activeGoal?.goal
-    || existingContract?.goal
-    || indexedSession?.meta?.initialOwnerPrompt
-    || indexedSession?.jobToBeDone
-    || firstUserMsg
-    || rawUserPrompt
-    || thread?.title
-    || thread?.workspace
-    || thread.key,
-    360
-  );
+  const rawAnchoredGoal = redactSecrets(
+    String(
+      activeGoal?.goal
+      || existingContract?.rawGoal
+      || existingContract?.goal
+      || indexedSession?.meta?.initialOwnerPrompt
+      || indexedSession?.jobToBeDone
+      || firstUserMsg
+      || rawUserPrompt
+      || thread?.title
+      || thread?.workspace
+      || thread.key
+      || ""
+    ).replace(/\s+/g, " ").trim()
+  ).slice(0, 4000);
+  const anchoredGoal = clampText(rawAnchoredGoal, 360);
+  const goalDigest = shortHash(rawAnchoredGoal);
 
   const combinedIntent = [
-    anchoredGoal,
+    rawAnchoredGoal,
     activeGoal?.doneCriteria,
     thread?.title,
     firstUserMsg,
@@ -397,12 +402,14 @@ export function deriveGoalContract(
   ].filter(Boolean).join(" \n ");
 
   const goalChanged = Boolean(
-    (existingContract?.goal && anchoredGoal && existingContract.goal !== anchoredGoal)
+    (existingContract?.goalDigest
+      ? existingContract.goalDigest !== goalDigest
+      : (existingContract?.goal && anchoredGoal && existingContract.goal !== anchoredGoal))
     || (activeGoal?.goalUpdatedAt && existingContract?.goalUpdatedAt && activeGoal.goalUpdatedAt !== existingContract.goalUpdatedAt)
   );
   const goalReplaced = Boolean(goalChanged || existingContract?.goalReplaced);
-  const intentForWorkflow = (goalReplaced && (activeGoal?.goal || anchoredGoal))
-    ? [anchoredGoal, activeGoal?.doneCriteria].filter(Boolean).join(" \n ")
+  const intentForWorkflow = (goalReplaced && (activeGoal?.goal || rawAnchoredGoal))
+    ? [rawAnchoredGoal, activeGoal?.doneCriteria].filter(Boolean).join(" \n ")
     : combinedIntent;
 
   const featureFlagRollout = goalChanged
@@ -577,7 +584,10 @@ export function deriveGoalContract(
     && !DEPLOY_NOT_STARTED_RE.test(latestReport)
     && !/\bprod(?:uction)?\s+deploy(?:ment)?\s+(?:has\s+not|hasn['’]?t|not\s+yet)\b/i.test(latestReport);
   const deployedNow = requiresProdDeploy ? deployedProdNow : deployedAnyNow;
-  const deployedEnv = (DEPLOY_NOT_STARTED_RE.test(latestReport) || reportPreDatesPrHead || goalChanged)
+  const prHeadChangedSinceDeploy = Boolean(
+    !goalChanged && prHead && existingContract?.deployedPrHead && prHead !== existingContract.deployedPrHead
+  );
+  const deployedEnv = (DEPLOY_NOT_STARTED_RE.test(latestReport) || reportPreDatesPrHead || goalChanged || prHeadChangedSinceDeploy)
     ? (deployedProdNow ? "prod" : (deployedAnyNow ? "staging" : null))
     : (deployedProdNow
       ? "prod"
@@ -585,9 +595,12 @@ export function deriveGoalContract(
         ? (existingContract?.deployedEnv === "prod" ? "prod" : "staging")
         : (pr?.state === "OPEN" ? null : (existingContract?.deployedEnv ?? null))));
   const envSatisfiesDeployTarget = !requiresProdDeploy || deployedEnv === "prod";
-  const deployedConfirmed = (DEPLOY_NOT_STARTED_RE.test(latestReport) || reportPreDatesPrHead || !envSatisfiesDeployTarget)
+  const deployedConfirmed = (DEPLOY_NOT_STARTED_RE.test(latestReport) || reportPreDatesPrHead || !envSatisfiesDeployTarget || (prHeadChangedSinceDeploy && !deployedNow))
     ? false
     : Boolean(deployedNow || (!goalChanged && existingContract?.deployedConfirmed && pr?.state !== "OPEN"));
+  const deployedPrHead = deployedConfirmed
+    ? (deployedNow ? (prHead ?? existingContract?.deployedPrHead ?? null) : (existingContract?.deployedPrHead ?? null))
+    : null;
   const qaNotStartedNow = !reportStaleForCurrentContext && QA_NOT_STARTED_RE.test(latestReport);
   const qaUnresolvedNow = !reportStaleForCurrentContext && hasUnresolvedQaBugsIn(latestReport);
   const qaPassedNow = !reportStaleForCurrentContext
@@ -596,14 +609,14 @@ export function deriveGoalContract(
     && !qaUnresolvedNow;
   const currentDeployMarker = deployedNow
     ? shortHash(JSON.stringify({ prHead, at: thread?.lastAgentAt ?? null, report: latestReport.slice(0, 300) }))
-    : (goalChanged || reportPreDatesPrHead ? null : (existingContract?.lastDeployMarker ?? null));
+    : (goalChanged || reportPreDatesPrHead || prHeadChangedSinceDeploy ? null : (existingContract?.lastDeployMarker ?? null));
   const prHeadChangedSinceQa = Boolean(
     !goalChanged && prHead && existingContract?.qaVerifiedPrHead && prHead !== existingContract.qaVerifiedPrHead
   );
   const redeployedWithoutQa = Boolean(
     deployedNow && !qaPassedNow && currentDeployMarker !== (goalChanged ? null : existingContract?.qaVerifiedDeployMarker)
   );
-  const qaConfirmed = (qaNotStartedNow || qaUnresolvedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN" || prHeadChangedSinceQa || redeployedWithoutQa || reportStaleForCurrentContext)
+  const qaConfirmed = (qaNotStartedNow || qaUnresolvedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN" || prHeadChangedSinceQa || prHeadChangedSinceDeploy || redeployedWithoutQa || reportStaleForCurrentContext)
     ? false
     : Boolean((qaPassedNow && deployedConfirmed) || (!goalChanged && existingContract?.qaConfirmed && deployedConfirmed));
   const qaVerifiedDeployMarker = qaConfirmed
@@ -614,7 +627,7 @@ export function deriveGoalContract(
     : null;
   const globalRolloutNow = !reportStaleForCurrentContext && hasAffirmativeSentenceMatch(latestReport, GLOBAL_ROLLOUT_DONE_RE);
   const globalRolloutNegatedNow = !reportStaleForCurrentContext && GLOBAL_ROLLOUT_DONE_RE.test(latestReport) && !globalRolloutNow;
-  const globalRolloutConfirmed = (goalChanged || globalRolloutNegatedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN" || prHeadChangedSinceQa || redeployedWithoutQa || reportStaleForCurrentContext)
+  const globalRolloutConfirmed = (goalChanged || globalRolloutNegatedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN" || prHeadChangedSinceQa || prHeadChangedSinceDeploy || redeployedWithoutQa || reportStaleForCurrentContext)
     ? false
     : Boolean((globalRolloutNow && deployedConfirmed && qaConfirmed) || (existingContract?.globalRolloutConfirmed && deployedConfirmed && qaConfirmed));
 
@@ -673,6 +686,8 @@ export function deriveGoalContract(
     repo: thread?.repo ?? activeGoal?.repo ?? pr?.repo ?? existingContract?.repo ?? null,
     prRef: pr?.ref ?? activeGoal?.prRef ?? thread?.prRefs?.[0] ?? existingContract?.prRef ?? null,
     goal: anchoredGoal,
+    ...(rawAnchoredGoal.length > 360 ? { rawGoal: rawAnchoredGoal } : {}),
+    goalDigest,
     doneCriteria: cleanLine(
       activeGoal?.doneCriteria && !/^Owner evidence confirms the requested outcome/i.test(activeGoal.doneCriteria)
         ? activeGoal.doneCriteria
@@ -705,6 +720,7 @@ export function deriveGoalContract(
     requiresProdDeploy,
     deployedEnv,
     deployedConfirmed,
+    deployedPrHead,
     lastDeployMarker: currentDeployMarker,
     qaConfirmed,
     qaVerifiedDeployMarker,
@@ -985,7 +1001,11 @@ export function evaluateGoalCompletion(
       && !deployNotStarted
       && !prodDeployNegated;
     const envMatchesTarget = !contract.requiresProdDeploy || deployedNow || contract.deployedEnv === "prod";
+    const deployStaleForPrHead = Boolean(
+      pr?.headOid && contract.deployedPrHead && pr.headOid !== contract.deployedPrHead && !deployedNow
+    );
     const deployed = !reportStaleForCurrentContext
+      && !deployStaleForPrHead
       && envMatchesTarget
       && (Boolean(contract.deployedConfirmed) || deployedNow)
       && !deployNotStarted
@@ -1371,8 +1391,12 @@ export class GoalContractStore {
   _save() {
     const entries = Object.entries(this.state.contracts);
     if (entries.length > MAX_CONTRACTS) {
-      entries.sort((a, b) => String(b[1]?.updatedAt ?? "").localeCompare(String(a[1]?.updatedAt ?? "")));
-      this.state.contracts = Object.fromEntries(entries.slice(0, MAX_CONTRACTS));
+      const activeEntries = entries.filter(([, c]) => c?.status !== "verified_done");
+      const doneEntries = entries
+        .filter(([, c]) => c?.status === "verified_done")
+        .sort((a, b) => String(b[1]?.updatedAt ?? "").localeCompare(String(a[1]?.updatedAt ?? "")));
+      const doneBudget = Math.max(0, MAX_CONTRACTS - activeEntries.length);
+      this.state.contracts = Object.fromEntries([...activeEntries, ...doneEntries.slice(0, doneBudget)]);
     }
     writeJsonAtomic(this.filePath, this.state, 0o600);
   }

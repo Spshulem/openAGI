@@ -5875,6 +5875,30 @@ export class FleetSupervisor {
       const lastAgentMs = Date.parse(thread.lastAgentAt ?? "") || 0;
       if (lastUserMs > 0 && lastAgentMs > 0 && lastUserMs > lastAgentMs + 1000) continue;
 
+      const ownerRecentMs = Number(config.limits?.ownerRecentMs ?? 10 * 60_000);
+      const idleBeforeNudgeMs = Number(config.limits?.idleBeforeNudgeMs ?? 15 * 60_000);
+      const ownerDrivenMs = Number(config.limits?.ownerDrivenMs ?? 3 * 60 * 60_000);
+      const rawLastUserText = String(thread.lastUserText ?? "").trim();
+      const ownerSpokeRecently = Boolean(
+        !rawLastUserText.startsWith(SUPERVISOR_PREFIX)
+        && lastUserMs > 0
+        && (started - lastUserMs) < ownerRecentMs
+      );
+      const latestActivityMs = Math.max(lastAgentMs, Date.parse(thread.lastActivityAt ?? "") || 0);
+      const threadRecentlyActive = Boolean(
+        latestActivityMs > 0
+        && (started - latestActivityMs) < idleBeforeNudgeMs
+      );
+      const isOwnerCarryOn = /^(?:continue|keep going|go(?: on| ahead)?|yes|yep|ok(?:ay)?|proceed|do it|finish(?: it| up)?|merge(?: it)?|ship it|get (?:it|this) (?:merged|done|across the finish line))\b[\s.!]*$/i.test(rawLastUserText)
+        || /^Owner\s+answer:/i.test(rawLastUserText);
+      const isOwnerHoldActive = (ledger) => {
+        if (ownerSpokeRecently || threadRecentlyActive) return true;
+        if (!rawLastUserText || rawLastUserText.startsWith(SUPERVISOR_PREFIX) || isOwnerCarryOn || lastUserMs <= 0) return false;
+        const lastSentNudge = [...(ledger?.nudges ?? [])].reverse().find((e) => ["sent", "failed", "owner-answer"].includes(e?.status));
+        const lastNudgeStartMs = Date.parse(lastSentNudge?.sentAt ?? lastSentNudge?.at ?? ledger?.lastNudgeAt ?? "") || 0;
+        return lastNudgeStartMs > 0 && lastUserMs > lastNudgeStartMs && (started - lastUserMs) < ownerDrivenMs;
+      };
+
       const verdict = evaluateGoalCompletion(contract, thread, { pr, classified, now: started });
       if (verdict.verdict === "verified_done") {
         removeGenericGoalContinuation(thread.key);
@@ -5886,6 +5910,10 @@ export class FleetSupervisor {
         if (!activeGoalAllowsAutoContinue) continue;
         if (this.mode !== "auto" || !allowsAutonomousPaseoAction(thread, config)) continue;
         const ledger = store.ledgerFor(thread.key);
+        if (isOwnerHoldActive(ledger)) {
+          removeGenericGoalContinuation(thread.key);
+          continue;
+        }
         const lastNudgeMs = Math.max(
           Date.parse(ledger.lastNudgeAt ?? "") || 0,
           Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0,
@@ -5933,13 +5961,17 @@ export class FleetSupervisor {
       // while honoring ActiveWork permissions, cooldowns, and Hard Red Lines.
       if (verdict.verdict === "waiting" && contract.autoContinue && !contract.ownerStoppedContinuation && !verdict.scopeRestricted && !verdict.staleReport && activeGoalAllowsAutoContinue && this.mode === "auto" && allowsAutonomousPaseoAction(thread, config)) {
         if (decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action))) continue;
+        const ledger = store.ledgerFor(thread.key);
+        if (isOwnerHoldActive(ledger)) {
+          removeGenericGoalContinuation(thread.key);
+          continue;
+        }
         const matchedHabit = this.historyMiner.matchHabitForThread(thread, {
           precedentStore: this.precedentMemory,
           contract,
           activeGoal
         });
         if (matchedHabit?.matched && matchedHabit.directive) {
-          const ledger = store.ledgerFor(thread.key);
           const lastNudgeMs = Math.max(
             Date.parse(ledger.lastNudgeAt ?? "") || 0,
             Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0,
