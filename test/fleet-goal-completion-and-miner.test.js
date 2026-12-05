@@ -5180,3 +5180,47 @@ test("PR #459 Round 57 regressions: unrelated suite pass does not clear integrat
     "unreadable linked PR must keep store submission workflow from returning verified_done"
   );
 });
+
+test("PR #459 Round 58 regressions: build failure not cleared by tests pass, staging-scoped QA rejects prod-only QA, and invalid TestFlight build rejected", () => {
+  // 1. "Build failed. All tests passed. All requirements are complete." must NOT verify done!
+  const buildFailThread = {
+    key: "paseo:srv_local.r58_build_vs_tests",
+    title: "Fix parser build and tests",
+    agentStatus: "idle",
+    lastUserText: "Fix the parser and ensure the build and tests pass.",
+    lastAgentFull: "Build failed. All tests passed. All requirements are complete."
+  };
+  const cBuildFail = deriveGoalContract(buildFailThread);
+  assert.notEqual(
+    evaluateGoalCompletion(cBuildFail, buildFailThread).verdict,
+    "verified_done",
+    "all tests passing must not clear an unresolved build failure"
+  );
+  const buildFixedThread = { ...buildFailThread, lastAgentFull: "Build succeeded. All tests passed. All requirements are complete." };
+  assert.equal(evaluateGoalCompletion(deriveGoalContract(buildFixedThread, { existingContract: cBuildFail }), buildFixedThread).verdict, "verified_done");
+
+  // 2. Explicitly staging-scoped QA ("Run QA on the existing staging build.") rejects production-only QA!
+  const stagingQaGoal = {
+    key: "paseo:srv_local.r58_staging_qa_target",
+    title: "QA existing staging build",
+    agentStatus: "idle",
+    lastUserText: "Run QA on the existing staging build.",
+    lastAgentFull: "QA passed cleanly on production."
+  };
+  const cStg = deriveGoalContract(stagingQaGoal);
+  assert.equal(cStg.requiresStagingQa, true);
+  assert.equal(cStg.qaConfirmed, false, "production-only QA must not satisfy explicitly staging-scoped QA goal");
+  assert.notEqual(evaluateGoalCompletion(cStg, stagingQaGoal).verdict, "verified_done");
+
+  // 3. Invalid TestFlight build ("Uploaded to TestFlight, processing failed; not ready for testing.") must NOT verify done!
+  const invalidTf = {
+    key: "paseo:srv_local.r58_invalid_tf",
+    title: "Upload TestFlight",
+    agentStatus: "idle",
+    lastUserText: "Upload the app to TestFlight for internal testing.",
+    lastAgentFull: "Uploaded to TestFlight, processing failed; not ready for testing."
+  };
+  const cInvTf = deriveGoalContract(invalidTf);
+  assert.equal(cInvTf.storeSubmissionConfirmed, false, "failed TestFlight processing / not ready must not confirm upload");
+  assert.notEqual(evaluateGoalCompletion(cInvTf, invalidTf).verdict, "verified_done");
+});

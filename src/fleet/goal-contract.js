@@ -96,6 +96,7 @@ const GLOBAL_ROLLOUT_NEGATED_PREFIX_RE = /\b(?:not(?:\s+yet)?|hasn['’]?t|haven
 const PUBLIC_STORE_INTENT_RE = /\b(?:app\s+store|play\s+store|slack\s+(?:marketplace|app\s+directory|submission)|resubmit\s+(?:your\s+)?app|submit\s+(?:for|to)\s+(?:app\s+store\s+|play\s+store\s+|slack\s+)?review|waiting\s+for\s+review)\b/i;
 const PUBLIC_STORE_SUBMITTED_RE = /\b(?:waiting\s+for\s+review|submitted\s+(?:for|to)\s+(?:app\s+store|play\s+store|slack)\s*review|submitted\s+for\s+review|resubmitted\s+(?:to|for)\s+(?:slack|app\s+store|play\s+store))\b/i;
 const TESTFLIGHT_UPLOAD_VALID_RE = /\buploaded\s+to\s+testflight\b[^.!?\n]{0,80}\b(?:valid|ready|distributed|internal)\b/i;
+const TESTFLIGHT_UPLOAD_INVALID_RE = /\b(?:processing\s+failed|build\s+(?:is\s+)?(?:invalid|rejected|expired|missing\s+compliance|failed\s+processing)|invalid\s+binary|not\s+(?:yet\s+)?(?:valid|ready(?:\s+for\s+(?:internal\s+)?testing)?)|failed\s+to\s+(?:process|distribute)|unavailable\s+for\s+testing)\b/i;
 const SUBMISSION_PREP_INCOMPLETE_RE = /\b(?:jobs?\s+were\s+skipped|no\s+(?:retry\s+)?upload\s+occurred|screenshots?\s+(?:are\s+)?(?:missing|not\s+(?:yet\s+)?(?:captured|updated|uploaded))|archive\s+(?:was\s+)?skipped|upload\s+(?:was\s+)?skipped|has\s+not\s+been\s+uploaded)\b/i;
 const SUBMISSION_UNSUBMITTED_RE = /\b(?:still\s+shows?\s+[“"'`]?resubmit\s+your\s+app|not\s+(?:yet\s+)?submitted|has\s+not\s+been\s+(?:submitted|resubmitted)|remains?\s+unsubmitted)\b/i;
 const SUBMISSION_READY_TO_SUBMIT_RE = /\b(?:screenshots?\s+(?:are\s+)?(?:ready|uploaded|updated)\s+and\s+(?:build|package)\s+(?:is\s+)?ready|build\s+(?:is\s+)?(?:ready|uploaded|valid)\s+for\s+(?:store\s+)?(?:submission|review)|ready\s+to\s+(?:submit|resubmit)\s+(?:for|to)\s+(?:app\s+store|play\s+store|slack)?\s*review|(?:app\s+store|play\s+store|slack|store)\s+(?:re)?submission\s+(?:still\s+)?(?:requires?|needs?|awaits?)\s+(?:your|owner)\s+(?:approval|sign-?off|review|go[- ]?ahead))\b/i;
@@ -129,23 +130,50 @@ const TEST_FAILURES_RESOLVED_RE = /\b(?:all\s+(?:\d+\s+)?(?:tests?|checks?|suite
 const PRE_DEPLOY_QA_RE = /\b(?:for\s+(?:the\s+)?(?:previous|prior|old(?:er)?|earlier)\s+(?:build|deploy(?:ment)?|release|version)|before\s+(?:the\s+)?(?:new\s+)?(?:deploy(?:ment)?|redeploy(?:ment)?|release)|pre[- ]?deploy(?:ment)?\s+qa)\b/i;
 const GENERIC_BLOCKED_RE = /\b(?:still\s+blocked|blocked\s+(?:on|by)\b|remains?\s+blocked)\b/i;
 
+const VERIFICATION_CATEGORIES = [
+  {
+    id: "build",
+    failRe: /\b(?:build|compil(?:e|ation)|xcodebuild|swift\s+build)\s+(?:failed|is\s+failing|still\s+failing|errored|broken)\b/i,
+    passRe: /\b(?:build|compil(?:e|ation)|xcodebuild|swift\s+build)\s+(?:passed|succeeded|is\s+green|green|fixed|resolved)\b/i
+  },
+  {
+    id: "lint",
+    failRe: /\b(?:lint(?:er|ing)?|eslint|ruff)\s+(?:failed|is\s+failing|still\s+failing|errored)\b/i,
+    passRe: /\b(?:lint(?:er|ing)?|eslint|ruff)\s+(?:passed|clean|succeeded|is\s+green|green|fixed|resolved)\b/i
+  },
+  {
+    id: "typecheck",
+    failRe: /\b(?:typecheck(?:ing)?|tsc|mypy|pyright)\s+(?:failed|is\s+failing|still\s+failing|errored)\b/i,
+    passRe: /\b(?:typecheck(?:ing)?|tsc|mypy|pyright)\s+(?:passed|clean|succeeded|is\s+green|green|fixed|resolved)\b/i
+  },
+  {
+    id: "ci",
+    failRe: /\b(?:ci|checks?)\s+(?:failed|are\s+failing|is\s+failing|still\s+failing|is\s+red)\b/i,
+    passRe: /\b(?:ci|all\s+(?:\d+\s+)?checks?)\s+(?:pass(?:ed|ing)?|succeeded|is\s+green|are\s+green|green|fixed|resolved)\b/i
+  },
+  {
+    id: "tests",
+    failRe: new RegExp(`${FAILED_SCENARIO_RE.source}|\\b(?:tests?|test\\s+suite|unit\\s+tests?|integration\\s+tests?)\\s+(?:failed|are\\s+failing|is\\s+failing|still\\s+failing)\\b|\\b[1-9]\\d*\\s+(?:[a-z0-9_-]+\\s+){0,2}(?:tests?|checks?|suites?|scenarios?|flows?|cases?)\\s+(?:failed|failing)\\b`, "i"),
+    passRe: TEST_FAILURES_RESOLVED_RE
+  }
+];
+
 function hasUnresolvedTestFailuresIn(text) {
   const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
-  let lastFailIdx = -1;
-  let lastPassIdx = -1;
+  const lastFail = {};
+  const lastPass = {};
   for (let i = 0; i < sentences.length; i += 1) {
     const s = sentences[i];
     const cleanedZero = s.replace(new RegExp(ZERO_FAILED_SCENARIO_RE.source, "gi"), "");
-    const hasFail = FAILED_SCENARIO_RE.test(cleanedZero)
-      || /\b(?:tests?|test\s+suite|unit\s+tests?|integration\s+tests?|ci|checks?|build|lint|typecheck)\s+(?:failed|are\s+failing|is\s+failing|still\s+failing)\b/i.test(cleanedZero)
-      || /\b[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:tests?|checks?|suites?|scenarios?|flows?|cases?)\s+(?:failed|failing)\b/i.test(cleanedZero);
-    if (hasFail) {
-      lastFailIdx = i;
-    } else if (TEST_FAILURES_RESOLVED_RE.test(s)) {
-      lastPassIdx = i;
+    for (const cat of VERIFICATION_CATEGORIES) {
+      if (cat.failRe.test(cleanedZero)) {
+        lastFail[cat.id] = i;
+      } else if (cat.passRe.test(s)) {
+        lastPass[cat.id] = i;
+      }
     }
   }
-  return lastFailIdx >= 0 && lastFailIdx > lastPassIdx;
+  return VERIFICATION_CATEGORIES.some((cat) => (lastFail[cat.id] ?? -1) >= 0 && (lastFail[cat.id] ?? -1) > (lastPass[cat.id] ?? -1));
 }
 
 function analyzePassFractions(text) {
@@ -326,7 +354,7 @@ function hasAffirmativeQaEnvQualifier(sentence, envRe) {
   return false;
 }
 
-function detectTargetEnvQaPass(text, { requiresProdDeploy = false, defaultEnv = "staging" } = {}) {
+function detectTargetEnvQaPass(text, { requiresProdDeploy = false, requiresStagingQa = false, defaultEnv = "staging" } = {}) {
   const rawSentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
   // Split compound multi-subject clauses (e.g. "QA passed cleanly on staging, and deployment on production is complete.")
   // while keeping coordinated environment lists ("on staging, and on production") and trailing exclusions ("; not on production") attached.
@@ -369,6 +397,10 @@ function detectTargetEnvQaPass(text, { requiresProdDeploy = false, defaultEnv = 
       lastInvalidIdx = i;
       continue;
     }
+    if (!requiresProdDeploy && requiresStagingQa && ((hasProd && !hasStaging) || stagingExplicitlyExcluded)) {
+      lastInvalidIdx = i;
+      continue;
+    }
     if (!requiresProdDeploy && stagingExplicitlyExcluded && !hasProd) {
       lastInvalidIdx = i;
       continue;
@@ -383,8 +415,8 @@ function detectTargetEnvQaPass(text, { requiresProdDeploy = false, defaultEnv = 
     : { passed: false, env: null };
 }
 
-function hasTargetEnvQaPass(text, { requiresProdDeploy = false } = {}) {
-  return detectTargetEnvQaPass(text, { requiresProdDeploy }).passed;
+function hasTargetEnvQaPass(text, { requiresProdDeploy = false, requiresStagingQa = false } = {}) {
+  return detectTargetEnvQaPass(text, { requiresProdDeploy, requiresStagingQa }).passed;
 }
 
 function reportDigestFor(thread, latestReport) {
@@ -934,6 +966,12 @@ export function deriveGoalContract(
   const requiresProdQa = goalChanged
     ? Boolean(requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE))
     : Boolean(existingContract?.requiresProdQa || requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE));
+  const stagingQaTargetRe = /\b(?:qa|verify|verification|smoke[- ]?test|e2e)\b[^.!?\n]{0,50}\bstaging\b|\b(?:existing|current|already[- ]deployed)\s+staging\s+(?:build|env(?:ironment)?)\b|\bdeploy(?:\s+(?:it|(?:(?:the|our|this)\s+)?[a-z0-9_.-]+))?\s+to\s+staging\b/i;
+  const requiresStagingQa = !(requiresProdDeploy || requiresProdQa) && (
+    goalChanged
+      ? hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE)
+      : Boolean(existingContract?.requiresStagingQa || hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE))
+  );
 
   const requiresShipping = goalChanged
     ? hasAffirmativeSentenceMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
@@ -1028,6 +1066,7 @@ export function deriveGoalContract(
   const qaPassCheckNow = !reportStaleForCurrentContext && !qaNotStartedNow && !qaUnresolvedNow
     ? detectTargetEnvQaPass(latestReport, {
       requiresProdDeploy: requiresProdTarget,
+      requiresStagingQa,
       defaultEnv: (deployedEnv === "prod" || requiresProdTarget) ? "prod" : "staging"
     })
     : { passed: false, env: null };
@@ -1047,7 +1086,9 @@ export function deriveGoalContract(
       ? ((existingContract?.requiresProdDeploy || existingContract?.requiresProdQa || existingContract?.deployedEnv === "prod") ? "prod" : "staging")
       : null);
   const prevQaSatisfiesEnv = Boolean(
-    existingContract?.qaConfirmed && (!requiresProdTarget || prevQaEnv === "prod")
+    existingContract?.qaConfirmed
+    && (!requiresProdTarget || prevQaEnv === "prod")
+    && (!requiresStagingQa || prevQaEnv === "staging")
   );
   const qaConfirmed = (qaNotStartedNow || qaUnresolvedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN" || prHeadChangedSinceQa || prHeadChangedSinceDeploy || redeployedWithoutQa || reportStaleForCurrentContext)
     ? false
@@ -1075,6 +1116,7 @@ export function deriveGoalContract(
     && !SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport)
     && !SUBMISSION_UNSUBMITTED_RE.test(latestReport)
     && !SUBMISSION_AWAITS_OWNER_SIGNOFF_RE.test(latestReport)
+    && !TESTFLIGHT_UPLOAD_INVALID_RE.test(latestReport)
     && hasAffirmativeSentenceMatch(latestReport, TESTFLIGHT_UPLOAD_VALID_RE);
   const prHeadChangedSinceSubmission = Boolean(
     !goalChanged && prHead && existingContract?.storeSubmissionPrHead && prHead !== existingContract.storeSubmissionPrHead
@@ -1087,7 +1129,7 @@ export function deriveGoalContract(
     && (!requiresPublicStoreReview || prevSubmissionScope === "public")
   );
   const storeSubmissionCompleteNow = publicStoreSubmittedNow || (!requiresPublicStoreReview && internalUploadValidNow);
-  const storeSubmissionConfirmed = (goalChanged || reportPreDatesPrHead || SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport) || SUBMISSION_UNSUBMITTED_RE.test(latestReport))
+  const storeSubmissionConfirmed = (goalChanged || reportPreDatesPrHead || SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport) || SUBMISSION_UNSUBMITTED_RE.test(latestReport) || TESTFLIGHT_UPLOAD_INVALID_RE.test(latestReport))
     ? false
     : Boolean(storeSubmissionCompleteNow || prevConfirmedCoversScope);
   const storeSubmissionConfirmedScope = storeSubmissionConfirmed
@@ -1386,6 +1428,7 @@ export function deriveGoalContract(
     prodDeployAuthorized,
     requiresProdDeploy,
     requiresProdQa,
+    requiresStagingQa,
     deployedEnv,
     deployedConfirmed,
     deployedPrHead,
@@ -1567,6 +1610,7 @@ export function evaluateGoalCompletion(
       && !SUBMISSION_PREP_INCOMPLETE_RE.test(effectiveText)
       && !SUBMISSION_UNSUBMITTED_RE.test(effectiveText)
       && !SUBMISSION_AWAITS_OWNER_SIGNOFF_RE.test(effectiveText)
+      && !TESTFLIGHT_UPLOAD_INVALID_RE.test(effectiveText)
       && (
         hasAffirmativeSentenceMatch(effectiveText, PUBLIC_STORE_SUBMITTED_RE)
         || (
@@ -1576,8 +1620,9 @@ export function evaluateGoalCompletion(
       ));
   if (contract.workflowKind === "store_submission" && effectiveText) {
     const publicStoreSubmitted = hasAffirmativeSentenceMatch(effectiveText, PUBLIC_STORE_SUBMITTED_RE);
-    const testflightValid = hasAffirmativeSentenceMatch(effectiveText, TESTFLIGHT_UPLOAD_VALID_RE);
-    const prepIncomplete = SUBMISSION_PREP_INCOMPLETE_RE.test(effectiveText);
+    const testflightInvalid = TESTFLIGHT_UPLOAD_INVALID_RE.test(effectiveText);
+    const testflightValid = !testflightInvalid && hasAffirmativeSentenceMatch(effectiveText, TESTFLIGHT_UPLOAD_VALID_RE);
+    const prepIncomplete = SUBMISSION_PREP_INCOMPLETE_RE.test(effectiveText) || testflightInvalid;
     const unsubmitted = SUBMISSION_UNSUBMITTED_RE.test(effectiveText);
     const incompleteSubmission = prepIncomplete || unsubmitted;
     const readyToSubmit = SUBMISSION_READY_TO_SUBMIT_RE.test(effectiveText);
@@ -1724,18 +1769,19 @@ export function evaluateGoalCompletion(
       && !prodDeployNegated;
     const qaNotStarted = !reportStaleForCurrentContext && Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText);
     const hasUnresolvedQaBugs = !reportStaleForCurrentContext && Boolean(effectiveText) && hasUnresolvedQaBugsIn(effectiveText);
+    const evalRequiresProdQa = Boolean(contract.requiresProdDeploy || contract.requiresProdQa);
+    const evalRequiresStagingQa = Boolean(contract.requiresStagingQa && !evalRequiresProdQa);
     const qaPassedNow = !reportStaleForCurrentContext
       && Boolean(effectiveText)
-      && hasTargetEnvQaPass(effectiveText, { requiresProdDeploy: Boolean(contract.requiresProdDeploy || contract.requiresProdQa) })
+      && hasTargetEnvQaPass(effectiveText, { requiresProdDeploy: evalRequiresProdQa, requiresStagingQa: evalRequiresStagingQa })
       && !qaNotStarted
       && !hasUnresolvedQaBugs;
     const freshDeployUnverified = deployedNow && !qaPassedNow && (
       !contract.qaConfirmed
       || shortHash(JSON.stringify({ prHead: pr?.headOid ?? null, at: thread?.lastAgentAt ?? null, report: effectiveText.slice(0, 300) })) !== contract.qaVerifiedDeployMarker
     );
-    const qaEnvMatchesTarget = !(contract.requiresProdDeploy || contract.requiresProdQa)
-      || !contract.qaVerifiedEnv
-      || contract.qaVerifiedEnv === "prod";
+    const qaEnvMatchesTarget = (!evalRequiresProdQa || !contract.qaVerifiedEnv || contract.qaVerifiedEnv === "prod")
+      && (!evalRequiresStagingQa || !contract.qaVerifiedEnv || contract.qaVerifiedEnv === "staging");
     const qaVerified = !reportStaleForCurrentContext
       && (qaPassedNow || (Boolean(contract.qaConfirmed) && qaEnvMatchesTarget && !freshDeployUnverified))
       && !qaNotStarted
