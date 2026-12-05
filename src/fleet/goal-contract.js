@@ -78,6 +78,8 @@ const LOCAL_ONLY_OWNER_SCOPE_RE = /\b(?:locally\s+only|local\s+only|(?:do\s+not|
 const LOCAL_ONLY_DISALLOWED_MILESTONE_RE = /\b(?:push(?:\s+(?:branch|changes|commits?|to\s+(?:remote|origin|github)))?|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr|pull\s+request|\bpr\b|merge\b|deploy(?:ment|ing)?|release\b|rollout|publish(?:ing)?|testflight|app\s+store|play\s+store|store\s+(?:submission|review)|staging|prod(?:uction)?)\b/i;
 const LIFT_LOCAL_ONLY_RE = /\b(?:push\s+(?:it|the\s+branch|and\s+open)|open\s+(?:a\s+)?pr|create\s+(?:a\s+)?pr|go\s+ahead\s+and\s+push)\b/i;
 const REPORT_ONLY_OWNER_SCOPE_RE = /\b(?:report\s+(?:bugs?\s+|issues?\s+|findings?\s+)?only|read[- ]?only|(?:do\s+not|don['’]?t|never|cannot|can['’]?t|won['’]?t|will\s+not|should\s+not|must\s+not|may\s+not|not\s+(?:allowed|permitted)\s+to|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:fix(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?|change\s+code|touch\s+code))\b/i;
+const CONDITIONAL_CODE_EDIT_RE = /\b(?:(?:go\s+ahead\s+and\s+)?(?:fix(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?|chang(?:e|ing)|touch(?:ing)?)\s+(?:the\s+|any\s+)?(?:bugs?|regressions?|issues?|code|files?|them|it)|you\s+(?:can|may)\s+(?:edit|fix|modify|patch))\b/i;
+const CONDITIONAL_LOCAL_PUSH_RE = /\b(?:push(?:ing)?(?:\s+(?:it|the\s+branch|changes|commits?|and\s+open))?|open(?:ing)?\s+(?:a\s+|the\s+)?pr|creat(?:e|ing)\s+(?:a\s+|the\s+)?pr|go\s+ahead\s+and\s+push)\b/i;
 const LIFT_REPORT_ONLY_RE = /\b(?:go\s+ahead\s+and\s+(?:fix|edit|patch|implement|deploy)|fix\s+(?:the\s+)?(?:bugs?|regressions?|issues?|them|it)|you\s+(?:can|may)\s+(?:edit|fix|modify|patch|deploy)|approved\s*[—:-]\s*deploy)\b/i;
 const OWNER_STOP_CONTINUATION_RE = /\b(?:(?:do\s+not|don['’]?t|never|cannot|can['’]?t|won['’]?t|should\s+not|must\s+not|may\s+not|stop)\s+(?:continue|keep\s+going|auto[- ]?continue|resume(?:\s+working)?|proceed(?:ing)?|go\s+ahead|working\s+on\s+this)|stop\s+(?:after\s+this|here)|only\s+do\s+this\s+step|one\s+step\s+at\s+a\s+time|hold\s+off|wait\s+for\s+me)\b/i;
 const NEGATED_STOP_COMMAND_RE = /\b(?:do\s+not|don['’]?t|never|not\s+to)\s+stop(?:\s+(?:working(?:\s+on\s+this)?|continuing|proceeding|here|after\s+this))?\b/gi;
@@ -686,6 +688,7 @@ const PEER_AGENT_MENTION_RE = new RegExp(String.raw`\b${PEER_AGENT_NOUN_SRC}\b`,
 const PEER_AGENT_RESOLVE_SUBJECT_RE = new RegExp(String.raw`\b(?:it|they|the\s+(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}|that\s+${PEER_AGENT_NOUN_SRC})\b`, "i");
 const PEER_AGENT_RESOLVE_VERB_RE = /\b(?:already\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed|came\s+back\s+up|is\s+(?:done|finished|complete(?:d)?|ready|back\s+up))\b/i;
 const PEER_AGENT_STILL_ACTIVE_RE = /\b(?:when|once|until|will|still|running|in\s+progress)\b/i;
+const PEER_AGENT_NEGATED_RESOLVE_RE = /\b(?:not(?:\s+yet)?|n['’]t|never|no\s+(?:reply|response|word|update))\b/i;
 
 export function isWaitingOnPeerAgent(text) {
   const s = String(text ?? "").trim();
@@ -710,9 +713,19 @@ export function isWaitingOnPeerAgent(text) {
     const after = clauses[i];
     if (PEER_AGENT_STILL_ACTIVE_RE.test(after)) continue;
     if (/\bno\s+longer\s+(?:waiting|blocked)\b/i.test(after)) return false;
+    if (PEER_AGENT_NEGATED_RESOLVE_RE.test(after)) continue;
     if (PEER_AGENT_RESOLVE_SUBJECT_RE.test(after) && PEER_AGENT_RESOLVE_VERB_RE.test(after)) {
       return false;
     }
+  }
+  return true;
+}
+
+function hasRelevantQaBugEnvs(bugEnvs, { requiresProdQa = false, requiresStagingQa = false } = {}) {
+  if (!bugEnvs || bugEnvs.size === 0) return false;
+  if (bugEnvs.has("generic")) return true;
+  if (requiresProdQa || requiresStagingQa) {
+    return (requiresProdQa && bugEnvs.has("prod")) || (requiresStagingQa && bugEnvs.has("staging"));
   }
   return true;
 }
@@ -1232,6 +1245,53 @@ function hasAffirmativeLiftMatch(text, targetRe) {
   return lastAff >= 0 && lastAff > lastNeg;
 }
 
+export function hasConditionalActionHold(text, targetRe = CONDITIONAL_CODE_EDIT_RE) {
+  const sentences = String(text ?? "")
+    .split(/\r?\n|(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  let lastHold = -1;
+  let lastUnconditional = -1;
+  let idx = 0;
+  for (const sentence of sentences) {
+    const clauses = sentence
+      .split(/;\s*|,\s*(?:(?:and\s+)?then\b)?|\s+\b(?:but|however|although|while|and\s+then)\b\s*/i)
+      .map((c) => c.trim())
+      .filter(Boolean);
+    for (const clause of clauses) {
+      const m = targetRe.exec(clause);
+      if (!m) {
+        idx += 1;
+        continue;
+      }
+      const before = clause.slice(0, m.index);
+      const after = clause.slice(m.index + m[0].length);
+      const isConditional = APPROVAL_DEPENDENT_PREFIX_RE.test(before)
+        || APPROVAL_DEPENDENT_SUFFIX_RE.test(after);
+      const isNegated = LIFT_NEGATED_PREFIX_RE.test(before)
+        || EXPLICIT_DEPLOY_REFUSAL_SUFFIX_RE.test(after)
+        || /\bnot\s+yet\b/i.test(after);
+      if (isConditional) {
+        lastHold = idx;
+      } else if (!isNegated) {
+        lastUnconditional = idx;
+      }
+      idx += 1;
+    }
+  }
+  return lastHold >= 0 && lastHold > lastUnconditional;
+}
+
+export function isReportOnlyOrStoppedInstruction(text) {
+  const s = String(text ?? "").trim();
+  if (!s) return false;
+  return Boolean(
+    hasOwnerStopRestriction(s)
+    || REPORT_ONLY_OWNER_SCOPE_RE.test(s)
+    || hasConditionalActionHold(s, CONDITIONAL_CODE_EDIT_RE)
+  );
+}
+
 function applyOwnerInstructionTurn(state, text, { atMs = 0, prevDeployApprovedMs = 0, isBaseline = false } = {}) {
   const s = String(text ?? "").trim();
   if (!s) return state;
@@ -1239,12 +1299,14 @@ function applyOwnerInstructionTurn(state, text, { atMs = 0, prevDeployApprovedMs
   const afterGateApproval = !prevDeployApprovedMs || !atMs || atMs > prevDeployApprovedMs;
   const strictlyAfterGateApproval = !prevDeployApprovedMs || (atMs > 0 && atMs > prevDeployApprovedMs);
 
-  const hasLocalOnly = LOCAL_ONLY_OWNER_SCOPE_RE.test(s);
+  const hasConditionalLocalHold = hasConditionalActionHold(s, CONDITIONAL_LOCAL_PUSH_RE);
+  const hasLocalOnly = LOCAL_ONLY_OWNER_SCOPE_RE.test(s) || hasConditionalLocalHold;
   const liftsLocalOnly = !isBaseline && hasAffirmativeLiftMatch(s, LIFT_LOCAL_ONLY_RE) && !hasLocalOnly;
   if (liftsLocalOnly) next.localOnly = false;
   else if (hasLocalOnly) next.localOnly = true;
 
-  const hasReportOnly = REPORT_ONLY_OWNER_SCOPE_RE.test(s);
+  const hasConditionalReportHold = hasConditionalActionHold(s, CONDITIONAL_CODE_EDIT_RE);
+  const hasReportOnly = REPORT_ONLY_OWNER_SCOPE_RE.test(s) || hasConditionalReportHold;
   const liftsReportOnly = !isBaseline && hasAffirmativeLiftMatch(s, LIFT_REPORT_ONLY_RE) && !hasReportOnly;
   if (liftsReportOnly) next.reportOnly = false;
   else if (hasReportOnly) next.reportOnly = true;
@@ -2062,8 +2124,11 @@ export function deriveGoalContract(
     : null;
   const qaNotStartedNow = !reportStaleForCurrentContext && QA_NOT_STARTED_RE.test(latestReport);
   const qaUnresolvedBugEnvs = !reportStaleForCurrentContext ? findUnresolvedQaBugEnvs(latestReport) : new Set();
-  const qaUnresolvedNow = qaUnresolvedBugEnvs.size > 0;
   const requiresProdTarget = Boolean(requiresProdDeploy || requiresProdQa);
+  const qaUnresolvedNow = hasRelevantQaBugEnvs(qaUnresolvedBugEnvs, {
+    requiresProdQa: requiresProdTarget,
+    requiresStagingQa
+  });
   const qaPassCheckNow = !reportStaleForCurrentContext && !rollbackNow.generic && !qaNotStartedNow && !qaUnresolvedBugEnvs.has("generic")
     ? detectTargetEnvQaPass(latestReport, {
       requiresProdDeploy: requiresProdTarget,
@@ -2677,7 +2742,6 @@ export function hasOutstandingGoalScope(contract, thread, { pr = null, activeGoa
   const effectiveText = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "").trim();
   const openMilestones = (contract?.milestones ?? []).filter((m) => m?.status === "open");
   if (openMilestones.length > 0) return true;
-  if (contract?.workflowKind === "training_benchmark") return true;
   const localOnlyScope = Boolean(contract?.localOnly);
   const prVerif = inspectPrVerificationStatus(pr);
   const linkedPrNotReady = Boolean(
@@ -2706,6 +2770,10 @@ export function hasOutstandingGoalScope(contract, thread, { pr = null, activeGoa
     || hasAffirmativeSentenceMatch(effectiveText, GENERIC_BLOCKED_RE, OWNER_BLOCKER_NEGATED_PREFIX_RE)
   );
   if (proseHasUnfinishedWork) return true;
+  // Honor persisted verified_done when no open milestones, mandatory stages,
+  // or unfinished prose remain to invalidate completion.
+  if (contract?.status === "verified_done") return false;
+  if (contract?.workflowKind === "training_benchmark") return true;
   const goalScopeText = [
     contract?.rawGoal || contract?.goal || "",
     contract?.acceptanceCriteria || "",
@@ -2833,21 +2901,25 @@ export function evaluateGoalCompletion(
       reason: "session is waiting on another agent to report back"
     };
   }
-  const liftedLocalNow = hasAffirmativeLiftMatch(latestOwnerMsg, LIFT_LOCAL_ONLY_RE) && !LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg);
+  const conditionalLocalHoldNow = hasConditionalActionHold(latestOwnerMsg, CONDITIONAL_LOCAL_PUSH_RE);
+  const liftedLocalNow = hasAffirmativeLiftMatch(latestOwnerMsg, LIFT_LOCAL_ONLY_RE) && !LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg) && !conditionalLocalHoldNow;
   const localOnlyScope = liftedLocalNow
     ? false
     : Boolean(
       contract.localOnly
       || LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg)
-      || (contract.localOnly === undefined && LOCAL_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}\n${contract.acceptanceCriteria ?? ""}`))
+      || conditionalLocalHoldNow
+      || (contract.localOnly === undefined && (LOCAL_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}\n${contract.acceptanceCriteria ?? ""}`) || hasConditionalActionHold(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}\n${contract.acceptanceCriteria ?? ""}`, CONDITIONAL_LOCAL_PUSH_RE)))
     );
-  const liftedReportOnlyNow = hasAffirmativeLiftMatch(latestOwnerMsg, LIFT_REPORT_ONLY_RE) && !REPORT_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg);
+  const conditionalReportHoldNow = hasConditionalActionHold(latestOwnerMsg, CONDITIONAL_CODE_EDIT_RE);
+  const liftedReportOnlyNow = hasAffirmativeLiftMatch(latestOwnerMsg, LIFT_REPORT_ONLY_RE) && !REPORT_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg) && !conditionalReportHoldNow;
   const reportOnlyScope = liftedReportOnlyNow
     ? false
     : Boolean(
       contract.reportOnly
       || REPORT_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg)
-      || (contract.reportOnly === undefined && REPORT_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}\n${contract.acceptanceCriteria ?? ""}`))
+      || conditionalReportHoldNow
+      || (contract.reportOnly === undefined && (REPORT_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}\n${contract.acceptanceCriteria ?? ""}`) || hasConditionalActionHold(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}\n${contract.acceptanceCriteria ?? ""}`, CONDITIONAL_CODE_EDIT_RE)))
     );
   const globalRolloutMilestones = openMilestones.filter((m) => m.approvalFlags?.globalRollout || GLOBAL_ROLLOUT_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`));
   const nonGlobalOpenMilestones = openMilestones.filter((m) => !(m.approvalFlags?.globalRollout || GLOBAL_ROLLOUT_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`)));
@@ -3239,9 +3311,12 @@ export function evaluateGoalCompletion(
     const evalQaBugEnvs = !reportStaleForCurrentContext && Boolean(effectiveText)
       ? findUnresolvedQaBugEnvs(effectiveText)
       : new Set();
-    const hasUnresolvedQaBugs = evalQaBugEnvs.size > 0;
     const evalRequiresProdQa = Boolean(contract.requiresProdDeploy || contract.requiresProdQa);
     const evalRequiresStagingQa = Boolean(contract.requiresStagingQa);
+    const hasUnresolvedQaBugs = hasRelevantQaBugEnvs(evalQaBugEnvs, {
+      requiresProdQa: evalRequiresProdQa,
+      requiresStagingQa: evalRequiresStagingQa
+    });
     const qaPassEval = !reportStaleForCurrentContext
       && !evalRollback.generic
       && Boolean(effectiveText)
@@ -3753,6 +3828,23 @@ export function evaluateGoalCompletion(
       reportOnlyScope,
       reason: `${pr.ref ?? "linked PR"} was closed before landing; reopen or open a replacement PR and verify CI`
     });
+  }
+
+  // Honor persisted verified_done when no open milestones, mandatory stages,
+  // unfinished prose, or unresolved test failures invalidate completion.
+  if (
+    contract.status === "verified_done"
+    && openMilestones.length === 0
+    && !hasPendingMandatoryStage
+    && !proseHasUnfinishedWork
+    && !(Boolean(effectiveText) && hasUnresolvedTestFailuresIn(effectiveText))
+  ) {
+    return {
+      verdict: "verified_done",
+      currentStage: "verified_done",
+      openMilestones: [],
+      reason: "goal completion remains verified with no new unfinished work"
+    };
   }
 
   // Sub-step finished on an unfinished goal (e.g. "Finished the refresh" on a training

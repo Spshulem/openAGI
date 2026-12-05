@@ -8204,3 +8204,234 @@ test("Round 89: renewed goal gates after criteria edit get fresh non-stale ident
     true
   );
 });
+
+test("Round 90: conditional fix holds, live pre-send continuation revalidation, env-scoped QA bugs, and verified_done training preservation", async (t) => {
+  const dir = tmpDir("openagi-r90-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new GoalContractStore({ dir });
+
+  // 1. P1 (PRRT_kwDOSXXJAc7AHC3i): "Fix the bugs only after I approve." establishes reportOnly even without a prior report-only rule!
+  const condQaThread1 = {
+    key: "paseo:srv_local.r90_cond_fix",
+    title: "Staging QA",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastUserText: "Run QA on the existing staging build.",
+    lastAgentAt: "2026-12-05T11:01:00.000Z",
+    lastAgentFull: "Starting staging QA."
+  };
+  const cCond1 = store.syncThread(condQaThread1);
+  assert.equal(cCond1.reportOnly, false);
+
+  const condQaThread2 = {
+    ...condQaThread1,
+    lastUserAt: "2026-12-05T11:02:00.000Z",
+    lastUserText: "Fix the bugs only after I approve.",
+    lastAgentAt: "2026-12-05T11:05:00.000Z",
+    lastAgentFull: "QA found 2 bugs on staging."
+  };
+  const cCond2 = store.syncThread(condQaThread2);
+  assert.equal(cCond2.reportOnly, true, "conditional fix instruction must persist reportOnly=true");
+  const vCond2 = evaluateGoalCompletion(cCond2, condQaThread2);
+  assert.equal(vCond2.verdict, "waiting", "must NOT emit fix_qa_bugs when owner deferred fixes until approval");
+  assert.equal(vCond2.scopeRestricted, true);
+
+  // Affirmative approval in a later turn lifts the hold and permits fix_qa_bugs.
+  const condQaThread3 = {
+    ...condQaThread2,
+    lastUserAt: "2026-12-05T11:08:00.000Z",
+    lastUserText: "Approved, go ahead and fix the bugs now."
+  };
+  const cCond3 = store.syncThread(condQaThread3);
+  assert.equal(cCond3.reportOnly, false, "explicit owner approval must lift conditional fix hold");
+  const vCond3 = evaluateGoalCompletion(cCond3, condQaThread3);
+  assert.equal(vCond3.verdict, "continue_goal");
+  assert.equal(vCond3.nextStage, "fix_qa_bugs");
+
+  // 2. P1 (PRRT_kwDOSXXJAc7AHC3j): revalidating automatic continuations against live goal before delivery!
+  const supDir = tmpDir("openagi-r90-presend-");
+  t.after(() => fs.rmSync(supDir, { recursive: true, force: true }));
+  const delivered = [];
+  let clk = Date.parse("2026-12-05T12:00:00.000Z");
+  const trainThread = {
+    key: "paseo:srv_local.r90_presend_train",
+    kind: "paseo",
+    id: "r90_presend_train",
+    title: "Train E3",
+    cwd: "/tmp/train",
+    repo: "org/ml",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Train E0 and E3 models until all benchmarks pass.",
+    lastAgentAt: "2026-12-05T10:10:00.000Z",
+    lastAgentFull: "Finished the refresh. E3 has not started.",
+    meta: { serverId: "srv_local" }
+  };
+  const sup = makeSupervisor(t, supDir, { threads: [trainThread], delivered, clock: clk });
+  const tr = sup.activeWork.trackWork({
+    threadKey: trainThread.key,
+    repo: "org/ml",
+    goal: "Train E0 and E3 models until all benchmarks pass.",
+    doneCriteria: "All benchmarks pass.",
+    permittedNudges: "resume_owner"
+  });
+  const trId = tr?.item?.id ?? tr?.work?.id ?? tr?.id;
+  const decisions = [];
+  const asks = [];
+  sup.processGoalCompletionContracts({
+    items: [{ thread: trainThread, pr: null, classified: { state: "idle-no-pr" } }],
+    decisions,
+    asks,
+    askedThreadKeys: new Set(),
+    prs: new Map(),
+    started: clk
+  });
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].playbook, "goal-contract-continue");
+  assert.ok(decisions[0].goalBinding?.goalDigest, "continuation decision must carry goalBinding");
+  assert.equal(sup.staleGoalContinuationReason(decisions[0], trainThread), null, "fresh continuation matches live goal");
+
+  // Now simulate owner editing the ActiveWork goal to a report-only check & permittedNudges: "none" BEFORE delivery!
+  sup.activeWork.trackWork({
+    id: trId,
+    threadKey: trainThread.key,
+    repo: "org/ml",
+    goal: "Check the service health and report only.",
+    doneCriteria: "Report service status only.",
+    permittedNudges: "none"
+  });
+  const staleReason = sup.staleGoalContinuationReason(decisions[0], trainThread);
+  assert.ok(staleReason, "mutating ActiveWork goal/permissions before delivery must mark continuation stale");
+
+  // Also verify full scan() delivery path actually suppresses sending when ActiveWork mutates during async phase!
+  const supDir2 = tmpDir("openagi-r90-presend-scan-");
+  t.after(() => fs.rmSync(supDir2, { recursive: true, force: true }));
+  const delivered2 = [];
+  let mutated = false;
+  const sup2 = new FleetSupervisor({
+    dataDir: supDir2,
+    config: {
+      mode: "auto",
+      push: "none",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clk,
+      env: {},
+      skipHistoryMine: true,
+      listPaseoThreads: async () => [trainThread],
+      executor: {
+        async deliver(req) {
+          delivered2.push(req);
+          return { status: "sent", route: "paseo-send" };
+        }
+      }
+    }
+  });
+  const tr2 = sup2.activeWork.trackWork({
+    threadKey: trainThread.key,
+    repo: "org/ml",
+    goal: "Train E0 and E3 models until all benchmarks pass.",
+    doneCriteria: "All benchmarks pass.",
+    permittedNudges: "resume_owner"
+  });
+  const tr2Id = tr2?.item?.id ?? tr2?.work?.id ?? tr2?.id;
+  // Hook deliverQueuedAnswers (awaited between processGoalCompletionContracts and decision delivery) to mutate ActiveWork!
+  const origDeliverQueued = sup2.deliverQueuedAnswers.bind(sup2);
+  sup2.deliverQueuedAnswers = async (...args) => {
+    if (!mutated) {
+      mutated = true;
+      sup2.activeWork.trackWork({
+        id: tr2Id,
+        threadKey: trainThread.key,
+        repo: "org/ml",
+        goal: "Check the service health and report only.",
+        doneCriteria: "Report service status only.",
+        permittedNudges: "none"
+      });
+    }
+    return origDeliverQueued(...args);
+  };
+  await sup2.tick();
+  assert.equal(mutated, true, "test hook must have run between planning and delivery");
+  assert.equal(delivered2.length, 0, "executor must NEVER deliver stale continuation after ActiveWork goal/permissions changed mid-scan");
+
+  // 3. P2 (PRRT_kwDOSXXJAc7AHC3m): QA bugs on an unrequested env (staging) must NOT reopen a prod-only QA goal!
+  const prodQa1 = {
+    key: "paseo:srv_local.r90_prod_only_qa",
+    title: "Prod QA",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastUserText: "Run QA on the existing production build only.",
+    lastAgentAt: "2026-12-05T11:05:00.000Z",
+    lastAgentFull: "QA passed on production with 0 bugs found."
+  };
+  const cPq1 = store.syncThread(prodQa1);
+  assert.equal(cPq1.qaConfirmed, true);
+  assert.deepEqual(cPq1.qaVerifiedEnvs, ["prod"]);
+  assert.equal(evaluateGoalCompletion(cPq1, prodQa1).verdict, "verified_done");
+  store.markStatus(prodQa1.key, "verified_done", { currentStage: "verified_done" });
+
+  const prodQa2 = {
+    ...prodQa1,
+    lastAgentAt: "2026-12-05T11:10:00.000Z",
+    lastAgentFull: "QA found 2 bugs on staging."
+  };
+  const cPq2 = store.syncThread(prodQa2);
+  assert.equal(cPq2.qaConfirmed, true, "staging QA bugs must not invalidate production-only QA goal");
+  assert.equal(cPq2.status, "verified_done");
+  assert.equal(evaluateGoalCompletion(cPq2, prodQa2).verdict, "verified_done");
+
+  // Production bugs MUST still reopen & trigger fix_qa_bugs!
+  const prodQa3 = {
+    ...prodQa1,
+    lastAgentAt: "2026-12-05T11:15:00.000Z",
+    lastAgentFull: "QA found 2 bugs on production."
+  };
+  const cPq3 = store.syncThread(prodQa3);
+  assert.equal(cPq3.qaConfirmed, false);
+  const vPq3 = evaluateGoalCompletion(cPq3, prodQa3);
+  assert.equal(vPq3.verdict, "continue_goal");
+  assert.equal(vPq3.nextStage, "fix_qa_bugs");
+
+  // 4. P2 (PRRT_kwDOSXXJAc7AHC3p): persisted verified_done training goal stays verified_done when no new unfinished work is reported!
+  const doneTrain1 = {
+    key: "paseo:srv_local.r90_done_train",
+    title: "Train E0/E3",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Train E0 and E3 models until all benchmarks pass.",
+    lastAgentAt: "2026-12-05T10:30:00.000Z",
+    lastAgentFull: "All milestones are complete."
+  };
+  const cDt1 = store.syncThread(doneTrain1);
+  assert.equal(evaluateGoalCompletion(cDt1, doneTrain1).verdict, "verified_done");
+  store.markStatus(doneTrain1.key, "verified_done", { currentStage: "verified_done" });
+
+  const doneTrain2 = {
+    ...doneTrain1,
+    lastAgentAt: "2026-12-05T10:35:00.000Z",
+    lastAgentFull: "All benchmarks passed. Finished the refresh."
+  };
+  const cDt2 = store.syncThread(doneTrain2);
+  assert.equal(cDt2.status, "verified_done", "neutral follow-up must preserve verified_done on completed training goal");
+  assert.equal(evaluateGoalCompletion(cDt2, doneTrain2).verdict, "verified_done", "completed training goal must not restart train_and_eval on substep phrase");
+  assert.equal(hasOutstandingGoalScope(cDt2, doneTrain2), false, "completed training goal with no new unfinished work has no outstanding scope");
+
+  // Negated peer resolution in goal-contract.js must still preserve peerWait!
+  const negPeer = {
+    ...trainThread,
+    key: "paseo:srv_local.r90_neg_peer",
+    lastAgentFull: "Still blocked on BuildBot3. Waiting on the remote-dev agent. It has not replied yet."
+  };
+  assert.equal(evaluateGoalCompletion(deriveGoalContract(negPeer), negPeer).peerWait, true);
+});

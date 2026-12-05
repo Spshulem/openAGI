@@ -73,7 +73,8 @@ import {
   evaluateGoalCompletion,
   goalDigestForText,
   hasAffirmativeDeployAuthorization,
-  inspectPrVerificationStatus
+  inspectPrVerificationStatus,
+  isReportOnlyOrStoppedInstruction
 } from "./goal-contract.js";
 import { HistoryPrecedentMiner } from "./history-precedent-miner.js";
 
@@ -3309,6 +3310,92 @@ export class FleetSupervisor {
     return false;
   }
 
+  staleGoalContinuationReason(decision, thread = null, item = null) {
+    if (!decision || decision.action !== "nudge") return null;
+    const isGoalContinue = Boolean(
+      decision.goalBinding
+      || decision.playbook === "goal-contract-continue"
+      || decision.playbook === "goal-continuation"
+      || decision.precedentMeta
+    );
+    if (!isGoalContinue) return null;
+    const tk = decision.threadKey;
+    const binding = decision.goalBinding ?? null;
+    const currentContract = this.goalContracts?.get?.(tk) ?? null;
+    if (currentContract) {
+      if (currentContract.autoContinue === false || currentContract.ownerStoppedContinuation === true) {
+        return "goal contract continuation disabled before send";
+      }
+      if (currentContract.reportOnly === true) {
+        return "goal contract switched to report-only before send";
+      }
+      if (binding?.goalDigest && currentContract.goalDigest && binding.goalDigest !== currentContract.goalDigest) {
+        return "goal contract changed before send";
+      }
+      if (binding?.goalUpdatedAt && currentContract.goalUpdatedAt && String(binding.goalUpdatedAt) !== String(currentContract.goalUpdatedAt)) {
+        return "goal contract updated before send";
+      }
+    }
+
+    const prRef = binding?.prRef ?? currentContract?.prRef ?? item?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
+    let liveGoal = null;
+    try {
+      liveGoal = this.activeWork?.findActiveGoalForThread?.(tk, prRef) ?? null;
+    } catch {
+      liveGoal = null;
+    }
+    let trackedById = null;
+    if (binding?.activeGoalId) {
+      try {
+        trackedById = (this.activeWork?.state?.items ?? []).find((it) => it?.id === binding.activeGoalId) ?? null;
+      } catch {
+        trackedById = null;
+      }
+      if (!trackedById && !liveGoal) {
+        return "linked active work removed before send";
+      }
+      if (trackedById) {
+        const st = String(trackedById.state ?? "").toLowerCase();
+        if (["done", "completed", "cancelled", "archived", "paused", "snoozed"].includes(st) || trackedById.outcomeVerified === true) {
+          return "linked active work is no longer active";
+        }
+        if (trackedById.owner?.threadKey && trackedById.owner.threadKey !== tk) {
+          return "linked active work reassigned before send";
+        }
+      }
+    }
+
+    const goalToCheck = liveGoal ?? trackedById;
+    if (goalToCheck) {
+      const nowMs = this.now();
+      if (goalToCheck.permittedNudges !== "resume_owner" || !goalAcceptsAutoContinuation(goalToCheck, nowMs)) {
+        return "active work disabled auto-continue before send";
+      }
+      const liveDigest = goalToCheck.goal ? goalDigestForText(goalToCheck.goal) : null;
+      if (binding?.activeGoalDigest && liveDigest && liveDigest !== binding.activeGoalDigest) {
+        return "active work goal changed before send";
+      }
+      if (!binding?.activeGoalId && liveDigest && binding?.goalDigest && liveDigest !== binding.goalDigest) {
+        return "new active work goal replaced session goal before send";
+      }
+      if (binding?.activeGoalUpdatedAt && goalToCheck.goalUpdatedAt && String(goalToCheck.goalUpdatedAt) !== String(binding.activeGoalUpdatedAt)) {
+        return "active work goal updated before send";
+      }
+      const acceptanceText = Array.isArray(goalToCheck.acceptanceCriteria)
+        ? goalToCheck.acceptanceCriteria.filter(Boolean).join("\n")
+        : String(goalToCheck.acceptanceCriteria ?? "");
+      const criteriaDigest = shortHash(`${goalToCheck.doneCriteria ?? ""}\n${acceptanceText}`);
+      if (binding?.activeGoalCriteriaDigest && criteriaDigest !== binding.activeGoalCriteriaDigest) {
+        return "active work criteria changed before send";
+      }
+      const liveScopeText = [goalToCheck.goal ?? "", goalToCheck.doneCriteria ?? "", acceptanceText].filter(Boolean).join("\n");
+      if (isReportOnlyOrStoppedInstruction(liveScopeText)) {
+        return "active work switched to report-only or stopped before send";
+      }
+    }
+    return null;
+  }
+
   async answerQuestion(id, answer, { deadlineAt = null, clarification = null, confirmed = false } = {}) {
     const startedAt = Date.now();
     if (this.answering.has(id)) return null;
@@ -6079,6 +6166,18 @@ export class FleetSupervisor {
           activeGoal,
           pr
         });
+        const activeAcceptanceText = Array.isArray(activeGoal?.acceptanceCriteria)
+          ? activeGoal.acceptanceCriteria.filter(Boolean).join("\n")
+          : String(activeGoal?.acceptanceCriteria ?? "");
+        const goalBinding = {
+          goalDigest: contract.goalDigest ?? null,
+          goalUpdatedAt: contract.goalUpdatedAt ?? null,
+          activeGoalId: activeGoal?.id ?? null,
+          activeGoalUpdatedAt: activeGoal?.goalUpdatedAt ?? null,
+          activeGoalDigest: activeGoal?.goal ? goalDigestForText(activeGoal.goal) : null,
+          activeGoalCriteriaDigest: activeGoal ? shortHash(`${activeGoal.doneCriteria ?? ""}\n${activeAcceptanceText}`) : null,
+          prRef: pr?.ref ?? contract.prRef ?? null
+        };
         const messageHash = shortHash(verdict.continuationMessage);
         decisions.push({
           threadKey: thread.key,
@@ -6091,7 +6190,12 @@ export class FleetSupervisor {
           message: verdict.continuationMessage,
           messageHash,
           progressMark: nudgeProgressMark(pr, activeGoal),
-          goalContractMeta: { nextStage: verdict.nextStage },
+          goalBinding,
+          goalContractMeta: {
+            nextStage: verdict.nextStage,
+            goalDigest: contract.goalDigest ?? null,
+            goalUpdatedAt: contract.goalUpdatedAt ?? null
+          },
           ...(matchedHabit ? {
             precedentMeta: {
               precedentId: matchedHabit.precedentId,
@@ -6153,6 +6257,9 @@ export class FleetSupervisor {
           const route = !alreadySentHabit && !habitSpent && cooldownOk ? chooseRoute(thread, "auto", this.lastDelivery) : null;
           if (route) {
             removePassiveCompletionAsk(thread.key);
+            const habitAcceptanceText = Array.isArray(activeGoal?.acceptanceCriteria)
+              ? activeGoal.acceptanceCriteria.filter(Boolean).join("\n")
+              : String(activeGoal?.acceptanceCriteria ?? "");
             decisions.push({
               threadKey: thread.key,
               state: classified.state,
@@ -6164,6 +6271,15 @@ export class FleetSupervisor {
               message: matchedHabit.directive,
               messageHash: habitHash,
               progressMark: nudgeProgressMark(pr, activeGoal),
+              goalBinding: {
+                goalDigest: contract.goalDigest ?? null,
+                goalUpdatedAt: contract.goalUpdatedAt ?? null,
+                activeGoalId: activeGoal?.id ?? null,
+                activeGoalUpdatedAt: activeGoal?.goalUpdatedAt ?? null,
+                activeGoalDigest: activeGoal?.goal ? goalDigestForText(activeGoal.goal) : null,
+                activeGoalCriteriaDigest: activeGoal ? shortHash(`${activeGoal.doneCriteria ?? ""}\n${habitAcceptanceText}`) : null,
+                prRef: pr?.ref ?? contract.prRef ?? null
+              },
               budget: { key: habitBudgetKey, evidenceKey: habitEvidence.key, evidence: habitEvidence.evidence, threadKey: thread.key },
               precedentMeta: {
                 precedentId: matchedHabit.precedentId,
@@ -9904,6 +10020,14 @@ export class FleetSupervisor {
       }
       if (store.mutedUntil(decision.threadKey) || store.mutedUntil(targetKey)) {
         decision.reason = `${decision.reason}; held: muted by owner`;
+        continue;
+      }
+      const staleGoalReason = this.staleGoalContinuationReason(decision, target, item);
+      if (staleGoalReason) {
+        const detail = `not sent: ${staleGoalReason}`;
+        decision.reason = `${decision.reason}; held: ${staleGoalReason}`;
+        if (existing) store.updateAction(existing.id, { ...record, status: "stale", detail, at });
+        else store.recordAction({ ...record, status: "stale", detail, at });
         continue;
       }
       if (decision.action === "nudge" && repeatsLastSend(target, store.ledgerFor(decision.threadKey), decision.messageHash)) continue;

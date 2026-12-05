@@ -18,6 +18,7 @@ import { CONDUCTOR_CODEX_ORIGINATOR, SUPERVISOR_PREFIX, clampText, isSupervisorO
 import {
   APPROVAL_DEPENDENT_PREFIX_RE,
   APPROVAL_DEPENDENT_SUFFIX_RE,
+  hasConditionalActionHold,
   hasOutstandingGoalScope,
   isWaitingOnPeerAgent
 } from "./goal-contract.js";
@@ -109,6 +110,9 @@ function habitViolatesOwnerRestriction(ruleId, ownerText, { contract = null, thr
   if (!textToCheck) return false;
   const specific = RULE_OWNER_RESTRICTION_RE[ruleId];
   if (specific && specific.test(textToCheck)) return true;
+  if ((ruleId === "mined_after_qa_fix_bugs_and_retest" || ruleId === "mined_finish_full_goal") && hasConditionalActionHold(textToCheck)) {
+    return true;
+  }
   if (ruleId === "mined_after_merge_deploy_and_qa" && contract && contract.deployAuthorized === false && /\b(?:do\s+not|don['’]?t|never|without|hold|wait)\b[^.\n]{0,40}\bdeploy/i.test(textToCheck)) {
     return true;
   }
