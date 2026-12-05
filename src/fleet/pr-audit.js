@@ -9,7 +9,7 @@
 
 import { clampText, redactSecrets, runCommand } from "./contracts.js";
 import { githubThrottle, throttledGh } from "./github-throttle.js";
-import { DEFAULT_UI_PATH_PREFIXES, requiredChecksFor } from "./sources/github.js";
+import { DEFAULT_UI_PATH_PREFIXES, codexReviewFor, requiredChecksFor } from "./sources/github.js";
 
 export const PR_AUDIT_STATUSES = Object.freeze([
   "ready_to_merge",
@@ -56,6 +56,10 @@ query($q: String!, $cursor: String) {
         reviewThreads(first: 20) {
           totalCount
           nodes { isResolved }
+        }
+        comments(last: 25) {
+          pageInfo { hasPreviousPage }
+          nodes { body }
         }
         commits(last: 1) {
           nodes {
@@ -164,12 +168,23 @@ export function normalizeAuditPrNode(node, { now = Date.now(), config = null } =
   const gates = computeAuditGates(repo, commitNode, { config, precomputedGates: node.gates });
   const uiQaPolicyConfigured = Boolean(uiPrefixesForRepo(repo, config));
   const qa = node.qa && typeof node.qa === "object" ? node.qa : null;
+  const headOid = commitNode?.oid ?? node.headOid ?? null;
+  const commentsTruncated = node.comments?.pageInfo?.hasPreviousPage === true;
+  const commentNodes = Array.isArray(node.comments?.nodes) ? node.comments.nodes : null;
+  const codexReview = node.codexReview && typeof node.codexReview === "object"
+    ? node.codexReview
+    : (commentNodes
+      ? {
+          ...codexReviewFor(commentNodes, headOid, commentsTruncated),
+          ...(commentsTruncated ? { truncated: true } : {})
+        }
+      : null);
   const threadNodes = Array.isArray(node.reviewThreads?.nodes) ? node.reviewThreads.nodes : [];
   const threadTotal = Number(node.reviewThreads?.totalCount ?? threadNodes.length) || 0;
   const unresolvedKnown = Number.isInteger(node.unresolvedThreads)
     ? node.unresolvedThreads
     : threadNodes.filter((t) => t && t.isResolved === false).length;
-  const hasUninspectedThreads = threadTotal > threadNodes.length;
+  const hasUninspectedThreads = Boolean(node.hasUninspectedThreads || node.threadsTruncated || threadTotal > threadNodes.length);
   const updatedAt = node.updatedAt ?? null;
   const createdAt = node.createdAt ?? null;
   const updatedMs = toMs(updatedAt);
@@ -185,17 +200,19 @@ export function normalizeAuditPrNode(node, { now = Date.now(), config = null } =
     isDraft: Boolean(node.isDraft),
     headRef: node.headRefName ?? node.headRef ?? null,
     baseRef: node.baseRefName ?? node.baseRef ?? null,
-    headOid: commitNode?.oid ?? node.headOid ?? null,
+    headOid,
     mergeable: node.mergeable ? String(node.mergeable).toUpperCase() : null,
     mergeState: (node.mergeStateStatus ?? node.mergeState) ? String(node.mergeStateStatus ?? node.mergeState).toUpperCase() : null,
     reviewDecision: node.reviewDecision ? String(node.reviewDecision).toUpperCase() : null,
     ciState,
     ci: { state: ciState },
     gates,
+    ...(codexReview ? { codexReview } : {}),
     ...(qa ? { qa } : {}),
     ...(uiQaPolicyConfigured ? { uiQaPolicyConfigured: true } : {}),
     unresolvedThreads: unresolvedKnown,
     hasUninspectedThreads,
+    threadsTruncated: hasUninspectedThreads,
     changedFiles: Number.isInteger(node.changedFiles) ? node.changedFiles : null,
     additions: Number.isInteger(node.additions) ? node.additions : null,
     deletions: Number.isInteger(node.deletions) ? node.deletions : null,
@@ -463,8 +480,11 @@ export function classifyOpenPr(
   const allGatesGreen = failingGates.length === 0 && pendingGates.length === 0 && missingGates.length === 0 && unreadGates.length === 0;
   const uiQaMissing = pr.qa?.required === true && pr.qa?.freshOnHead !== true;
   const uiQaUnverified = Boolean(pr.uiQaPolicyConfigured) && !uiQaMissing && !(pr.qa?.required === false || pr.qa?.freshOnHead === true);
+  const codexReviewStale = pr.codexReview?.reviewedHead === false;
+  const codexReviewUnverified = codexReviewStale && !pr.codexReview?.sha && pr.codexReview?.truncated === true;
+  const codexReviewActionableStale = codexReviewStale && !codexReviewUnverified;
   const changesRequested = pr.reviewDecision === "CHANGES_REQUESTED";
-  const hasUnresolved = (pr.unresolvedThreads ?? 0) > 0 || pr.hasUninspectedThreads === true;
+  const hasUnresolved = (pr.unresolvedThreads ?? 0) > 0 || pr.hasUninspectedThreads === true || pr.threadsTruncated === true;
 
   if (pr.repoArchived) {
     return { status: "close_candidate", recommendedAction: "close_pr", reason: "repository is archived" };
@@ -492,6 +512,7 @@ export function classifyOpenPr(
     && !changesRequested
     && !hasUnresolved
     && allGatesGreen
+    && !codexReviewStale
     && !uiQaMissing
     && !uiQaUnverified
     && (ciSuccess || (pr.mergeState === "CLEAN" && !ciFail && !ciPending))
@@ -532,17 +553,19 @@ export function classifyOpenPr(
       : `required check failed: ${label}`);
   }
   for (const g of missingGates) actionableBlockers.push(`required check missing: ${g.label || g.name}`);
+  if (codexReviewActionableStale) actionableBlockers.push("Codex review not on head");
   if (uiQaMissing) actionableBlockers.push("UI QA missing (screenshots on current head)");
   if (pr.mergeState === "UNSTABLE" && !ciFail) actionableBlockers.push("unstable checks");
   if (hasConflict) actionableBlockers.push("merge conflicts");
   if (pr.mergeState === "BEHIND") actionableBlockers.push("behind base branch");
   if (changesRequested) actionableBlockers.push("changes requested");
   if ((pr.unresolvedThreads ?? 0) > 0) actionableBlockers.push(`${pr.unresolvedThreads} unresolved review thread${pr.unresolvedThreads === 1 ? "" : "s"}`);
-  else if (pr.hasUninspectedThreads) actionableBlockers.push("20+ review threads need check");
+  else if (pr.hasUninspectedThreads || pr.threadsTruncated) actionableBlockers.push("20+ review threads need check");
 
   const passiveBlockers = [];
   if (mergeabilityUnknown) passiveBlockers.push("mergeability unknown");
   for (const g of unreadGates) passiveBlockers.push(`required check unread: ${g.label || g.name}`);
+  if (codexReviewUnverified) passiveBlockers.push("Codex review unverified (25+ comments; requires full PR read)");
   if (uiQaUnverified) passiveBlockers.push("UI QA unverified (requires full PR read)");
 
   if (hasLiveAgent && actionableBlockers.length > 0) {
@@ -823,16 +846,30 @@ export async function auditOpenPrs(
     const newestSameTitle = normTitle.length >= 12 ? maxNumByRepoTitle.get(`${pr.repo.toLowerCase()}|${normTitle}`) : null;
     const duplicateOf = newestSameTitle && pr.number < newestSameTitle ? newestSameTitle : null;
 
-    const fullReadQa = (() => {
-      if (!pr.uiQaPolicyConfigured || pr.qa) return pr.qa ?? null;
+    const fullReadCandidates = (() => {
       const refLow = pr.ref.toLowerCase();
-      const candidates = [
+      return [
         supervisor?.lastPrReads?.get?.(pr.ref) ?? supervisor?.lastPrReads?.get?.(refLow),
         supervisor?.lastPrs?.get?.(pr.ref) ?? supervisor?.lastPrs?.get?.(refLow)
-      ].filter((cand) => cand && cand.qa && (!pr.headOid || !cand.headOid || cand.headOid === pr.headOid));
-      return candidates[0]?.qa ?? null;
+      ].filter((cand) => cand && (pr.headOid ? (cand.headOid && cand.headOid === pr.headOid) : !cand.headOid));
     })();
-    const prForClassification = fullReadQa ? { ...pr, qa: fullReadQa } : pr;
+    const fullReadQa = pr.qa ?? (pr.uiQaPolicyConfigured ? (fullReadCandidates.find((c) => c.qa)?.qa ?? null) : null);
+    const fullReadCodex = fullReadCandidates.find((c) => c.codexReview)?.codexReview ?? null;
+    const effectiveCodexReview = (() => {
+      const auditCr = pr.codexReview ?? null;
+      if (auditCr?.reviewedHead === true) return auditCr;
+      if (auditCr?.reviewedHead === false && auditCr.sha) return auditCr;
+      if (fullReadCodex?.reviewedHead === false) return fullReadCodex;
+      if (fullReadCodex) return fullReadCodex;
+      return auditCr;
+    })();
+    const prForClassification = (fullReadQa !== (pr.qa ?? null) || effectiveCodexReview !== (pr.codexReview ?? null))
+      ? {
+          ...pr,
+          ...(fullReadQa ? { qa: fullReadQa } : {}),
+          ...(effectiveCodexReview ? { codexReview: effectiveCodexReview } : {})
+        }
+      : pr;
 
     const classification = classifyOpenPr(prForClassification, {
       associatedSessions: assoc,

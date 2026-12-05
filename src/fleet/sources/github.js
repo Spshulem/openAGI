@@ -271,7 +271,7 @@ function gatesFor(commit, headOid, required, gateCommit) {
 
 // The Codex bot keeps one summary comment per PR and edits it in place:
 // "| 📝 **Code Review** | ✅ **Completed** <time> | `95720cc` | New commits |".
-function codexReviewFor(comments, headOid, commentsTruncated = false) {
+export function codexReviewFor(comments, headOid, commentsTruncated = false) {
   const summary = comments.filter((comment) => String(comment?.body ?? "").includes(CODEX_SUMMARY_MARKER)).at(-1);
   // The bot edits its original summary in place. If that comment fell off
   // the last page, its absence is not evidence that the head was reviewed.

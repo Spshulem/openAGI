@@ -398,27 +398,43 @@ export function buildSessionLifecycleAudit(
   const mergeSameStateHead = (fresher, older) => {
     const fresherCiState = fresher.ci?.state ?? fresher.ciState ?? null;
     const olderCiState = older.ci?.state ?? older.ciState ?? null;
+    const fresherThreadsTruncated = Boolean(fresher.threadsTruncated || fresher.hasUninspectedThreads);
+    const olderThreadsTruncated = Boolean(older.threadsTruncated || older.hasUninspectedThreads);
+    const fresherCodexReviewedHead = fresher.codexReview?.reviewedHead ?? null;
+    const olderCodexReviewedHead = older.codexReview?.reviewedHead ?? null;
     const readinessChanged = Boolean(
       (fresherCiState !== null && fresherCiState !== olderCiState)
       || (fresher.mergeState && older.mergeState && fresher.mergeState !== older.mergeState)
       || (fresher.mergeable && older.mergeable && fresher.mergeable !== older.mergeable)
       || (fresher.reviewDecision && older.reviewDecision && fresher.reviewDecision !== older.reviewDecision)
       || (Number.isInteger(fresher.unresolvedThreads) && Number.isInteger(older.unresolvedThreads) && fresher.unresolvedThreads !== older.unresolvedThreads)
+      || (fresherThreadsTruncated !== olderThreadsTruncated)
+      || (fresherCodexReviewedHead !== null && olderCodexReviewedHead !== null && fresherCodexReviewedHead !== olderCodexReviewedHead)
     );
     const canonicalFresherCi = fresher.ci ?? (fresherCiState ? { state: fresherCiState } : null);
     if (readinessChanged && fresher._persistedPartial) {
       return {
         ...fresher,
         ...(canonicalFresherCi ? { ci: canonicalFresherCi } : {}),
+        ...(fresherThreadsTruncated ? { threadsTruncated: true } : {}),
         _persistedPartial: true
       };
     }
+    const mergedThreadsTruncated = fresher._persistedPartial
+      ? (fresherThreadsTruncated || olderThreadsTruncated)
+      : fresherThreadsTruncated;
+    const mergedPartial = Boolean(
+      (fresher._persistedPartial && older._persistedPartial)
+      || (fresher._persistedPartial && fresherThreadsTruncated)
+    );
     const merged = {
       ...older,
       ...fresher,
       ci: canonicalFresherCi ?? older.ci,
       gates: Array.isArray(fresher.gates) && fresher.gates.length > 0 ? fresher.gates : older.gates,
-      _persistedPartial: Boolean(fresher._persistedPartial && older._persistedPartial)
+      threadsTruncated: mergedThreadsTruncated,
+      hasUninspectedThreads: mergedThreadsTruncated,
+      _persistedPartial: mergedPartial
     };
     if (!merged._persistedPartial) delete merged._persistedPartial;
     return merged;
@@ -429,6 +445,7 @@ export function buildSessionLifecycleAudit(
     const cand = {
       ...candidate,
       ...(ref && !candidate.ref ? { ref } : {}),
+      ...(candidate.hasUninspectedThreads ? { threadsTruncated: true } : {}),
       ...(partial ? { _persistedPartial: true } : {})
     };
     const candMs = prObservationMs(cand, { ref: cand.ref ?? ref, prReadAt });

@@ -761,3 +761,171 @@ test("PR #461 Round 4 regressions: SKIPPED/NEUTRAL required checks block ready_t
   const clsFreshQa = classifyOpenPr({ ...prUiUnverified, qa: { required: true, freshOnHead: true } }, { associatedSessions: [{ key: "paseo:srv_bb3.s1" }] });
   assert.equal(clsFreshQa.status, "ready_to_merge");
 });
+
+test("normalizeAuditPrNode and classifyOpenPr enforce current-head Codex review before ready_to_merge", async () => {
+  const staleSummary = [
+    "<!-- codex-pull-request-review-summary -->",
+    "| Task | Status | Commit | Details |",
+    "| 📝 **Code Review** | ✅ **Completed** 2m ago | `dead111` | New commits |"
+  ].join("\n");
+  const headSummary = [
+    "<!-- codex-pull-request-review-summary -->",
+    "| Task | Status | Commit | Details |",
+    "| 📝 **Code Review** | ✅ **Completed** 1m ago | `beef222` | New commits |"
+  ].join("\n");
+
+  const staleNode = normalizeAuditPrNode({
+    repository: { nameWithOwner: "acme/api", isArchived: false },
+    number: 811,
+    title: "Stale Codex review PR",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    reviewDecision: "APPROVED",
+    changedFiles: 2,
+    reviewThreads: { totalCount: 0, nodes: [] },
+    comments: { pageInfo: { hasPreviousPage: false }, nodes: [{ body: staleSummary }] },
+    commits: { nodes: [{ commit: { oid: "beef2229999", statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [] } } } }] }
+  });
+  assert.equal(staleNode.codexReview?.reviewedHead, false);
+  assert.equal(staleNode.codexReview?.sha, "dead111");
+  const clsStale = classifyOpenPr(staleNode, { associatedSessions: [{ key: "paseo:srv_bb3.s1" }] });
+  assert.equal(clsStale.status, "needs_agent_fix");
+  assert.match(clsStale.reason, /Codex review not on head/i);
+
+  const truncatedNode = normalizeAuditPrNode({
+    repository: { nameWithOwner: "acme/api", isArchived: false },
+    number: 812,
+    title: "Truncated comments without Codex summary on last page",
+    isDraft: false,
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    reviewDecision: "APPROVED",
+    changedFiles: 2,
+    reviewThreads: { totalCount: 0, nodes: [] },
+    comments: { pageInfo: { hasPreviousPage: true }, nodes: [{ body: "LGTM" }] },
+    commits: { nodes: [{ commit: { oid: "beef2229999", statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [] } } } }] }
+  });
+  assert.equal(truncatedNode.codexReview?.reviewedHead, false);
+  const clsTrunc = classifyOpenPr(truncatedNode, { associatedSessions: [{ key: "paseo:srv_bb3.s1" }] });
+  assert.equal(clsTrunc.status, "needs_review_or_decision");
+  assert.match(clsTrunc.reason, /Codex review unverified/i);
+
+  // Full same-head read with stale Codex summary blocks merge even if audit had no comments;
+  // full same-head read with verified Codex review resolves truncated audit comments.
+  const searchPayload = {
+    data: {
+      search: {
+        issueCount: 2,
+        pageInfo: { hasNextPage: false, endCursor: null },
+        nodes: [
+          {
+            repository: { nameWithOwner: "acme/api", isArchived: false },
+            number: 813,
+            title: "Green PR with stale full-read Codex review",
+            isDraft: false,
+            headRefName: "fix/stale-codex",
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            reviewDecision: "APPROVED",
+            changedFiles: 2,
+            reviewThreads: { totalCount: 0, nodes: [] },
+            comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+            commits: { nodes: [{ commit: { oid: "cafe3339999", statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [] } } } }] }
+          },
+          {
+            repository: { nameWithOwner: "acme/api", isArchived: false },
+            number: 814,
+            title: "Green PR with current-head Codex summary",
+            isDraft: false,
+            headRefName: "fix/fresh-codex",
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            reviewDecision: "APPROVED",
+            changedFiles: 2,
+            reviewThreads: { totalCount: 0, nodes: [] },
+            comments: { pageInfo: { hasPreviousPage: false }, nodes: [{ body: headSummary }] },
+            commits: { nodes: [{ commit: { oid: "beef2229999", statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [] } } } }] }
+          }
+        ]
+      }
+    }
+  };
+  const supervisor = {
+    allDiscoveredThreads: new Map([
+      ["paseo:srv_bb3.s813", { key: "paseo:srv_bb3.s813", title: "s813", repo: "acme/api", branch: "fix/stale-codex", prRefs: ["acme/api#813"] }],
+      ["paseo:srv_bb3.s814", { key: "paseo:srv_bb3.s814", title: "s814", repo: "acme/api", branch: "fix/fresh-codex", prRefs: ["acme/api#814"] }]
+    ]),
+    lastPrReads: new Map([
+      ["acme/api#813", { ref: "acme/api#813", headOid: "cafe3339999", codexReview: { reviewedHead: false, sha: "0000aaa" } }],
+      // Older stale full read on #814 must NOT override fresh audit confirmation on beef2229999
+      ["acme/api#814", { ref: "acme/api#814", headOid: "beef2229999", codexReview: { reviewedHead: false, sha: "dead111" } }]
+    ]),
+    lastPrs: new Map()
+  };
+  const res = await auditOpenPrs(supervisor, {
+    scope: "repo",
+    repo: "acme/api",
+    refresh: true,
+    run: async () => ({ code: 0, stdout: JSON.stringify(searchPayload), stderr: "" })
+  });
+  const byNum = new Map(res.prs.map((p) => [p.number, p]));
+  assert.equal(byNum.get(813).auditStatus, "needs_agent_fix");
+  assert.match(byNum.get(813).reason, /Codex review not on head/i);
+  assert.equal(byNum.get(814).auditStatus, "ready_to_merge");
+});
+
+test("buildSessionLifecycleAudit preserves unread review threads when merging newer partial audit over older clean full read", () => {
+  const t1 = "2026-12-05T01:00:00Z";
+  const t2 = "2026-12-05T02:00:00Z";
+  const thread = {
+    key: "paseo:srv_bb3.threads-trunc",
+    title: "PR with newly added threads beyond first 20",
+    repo: "acme/api",
+    branch: "feat/many-threads",
+    agentStatus: "idle",
+    prRefs: ["acme/api#901"],
+    lastActivityAt: t2
+  };
+  const olderFullRead = {
+    ref: "acme/api#901",
+    repo: "acme/api",
+    number: 901,
+    state: "OPEN",
+    isDraft: false,
+    headOid: "abc12345",
+    mergeable: "MERGEABLE",
+    mergeState: "CLEAN",
+    reviewDecision: "APPROVED",
+    ci: { state: "SUCCESS" },
+    unresolvedThreads: 0,
+    threadsTruncated: false,
+    fetchedAt: t1
+  };
+  const newerPartialAudit = {
+    ref: "acme/api#901",
+    repo: "acme/api",
+    number: 901,
+    state: "OPEN",
+    isDraft: false,
+    headOid: "abc12345",
+    mergeable: "MERGEABLE",
+    mergeState: "CLEAN",
+    reviewDecision: "APPROVED",
+    ciState: "SUCCESS",
+    ci: { state: "SUCCESS" },
+    unresolvedThreads: 0,
+    hasUninspectedThreads: true,
+    _fromPrAudit: true,
+    fetchedAt: t2
+  };
+  const audit = buildSessionLifecycleAudit({
+    allDiscoveredThreads: new Map([[thread.key, thread]]),
+    lastPrReads: new Map([["acme/api#901", olderFullRead]]),
+    lastPrAuditByRef: new Map([["acme/api#901", newerPartialAudit]]),
+    lastPrs: new Map(),
+    store: { state: { snapshot: { threads: [] }, cards: [] } }
+  });
+  assert.equal(audit.sessions.length, 1);
+  assert.notEqual(audit.sessions[0].lifecycle, "ready_to_merge", "newer audit with hasUninspectedThreads must NOT inherit older threadsTruncated=false as ready_to_merge");
+});
