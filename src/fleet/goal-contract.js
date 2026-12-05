@@ -39,15 +39,15 @@ const AUTHORIZED_DEPLOY_RE = new RegExp(
   "i"
 );
 const AUTHORIZED_PROD_DEPLOY_RE = new RegExp(
-  String.raw`\b(?:(?:deploy|ship|promote|release)(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+prod(?:uction)?)\b`,
+  String.raw`\b(?:(?:deploy|ship|promote|release)(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+(?:staging\s+(?:and|&|,?\s*(?:and\s+)?then)\s+(?:to\s+)?)?prod(?:uction)?)\b`,
   "i"
 );
 const PROD_DEPLOY_TARGET_RE = new RegExp(
-  String.raw`\b(?:(?:deploy|ship|promote|release)(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+prod(?:uction)?)\b`,
+  String.raw`\b(?:(?:deploy|ship|promote|release)(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+(?:staging\s+(?:and|&|,?\s*(?:and\s+)?then)\s+(?:to\s+)?)?prod(?:uction)?)\b`,
   "i"
 );
 const STAGING_DEPLOY_TARGET_RE = new RegExp(
-  String.raw`\b(?:(?:deploy|ship|promote|release)(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+staging)\b`,
+  String.raw`\b(?:(?:deploy|ship|promote|release)(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+(?:prod(?:uction)?\s+(?:and|&|,?\s*(?:and\s+)?then)\s+(?:to\s+)?)?staging)\b`,
   "i"
 );
 const PROD_TARGET_EXCLUDED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|skip|avoid|not\s+to|no\s+prod(?:uction)?|staging\s+only|only\s+(?:to\s+)?staging)\b/i;
@@ -95,11 +95,11 @@ const DEPLOYED_EVIDENCE_RE = new RegExp(
   "i"
 );
 const PROD_DEPLOYED_EVIDENCE_RE = new RegExp(
-  String.raw`\b(?:(?:re)?deployed(?:\s+(?:to\s+)?(?:prod(?:uction)?|live|buildbot|distiller)|${DEPLOY_OBJ_PHRASE}\s+to\s+(?:prod(?:uction)?|live|buildbot|distiller))|prod(?:uction)?\s+deploy(?:ment)?\s+(?:completed|succeeded|live|verified)|now\s+live\s+(?:on|in)\s+prod(?:uction)?)\b`,
+  String.raw`\b(?:(?:re)?deployed(?:\s+(?:to\s+)?(?:staging\s+(?:and|&|,?\s*(?:and\s+)?then)\s+(?:to\s+)?)?(?:prod(?:uction)?|live|buildbot|distiller)|${DEPLOY_OBJ_PHRASE}\s+to\s+(?:staging\s+(?:and|&|,?\s*(?:and\s+)?then)\s+(?:to\s+)?)?(?:prod(?:uction)?|live|buildbot|distiller))|prod(?:uction)?\s+deploy(?:ment)?\s+(?:completed|succeeded|live|verified)|now\s+live\s+(?:on|in)\s+(?:staging\s+(?:and|&)\s+)?prod(?:uction)?)\b`,
   "i"
 );
 const STAGING_DEPLOYED_EVIDENCE_RE = new RegExp(
-  String.raw`\b(?:(?:re)?deployed(?:\s+(?:to\s+)?staging|${DEPLOY_OBJ_PHRASE}\s+to\s+staging)|staging\s+deploy(?:ment)?\s+(?:completed|succeeded|live|verified)|now\s+live\s+(?:on|in)\s+staging)\b`,
+  String.raw`\b(?:(?:re)?deployed(?:\s+(?:to\s+)?(?:prod(?:uction)?\s+(?:and|&|,?\s*(?:and\s+)?then)\s+(?:to\s+)?)?staging|${DEPLOY_OBJ_PHRASE}\s+to\s+(?:prod(?:uction)?\s+(?:and|&|,?\s*(?:and\s+)?then)\s+(?:to\s+)?)?staging)|staging\s+deploy(?:ment)?\s+(?:completed|succeeded|live|verified)|now\s+live\s+(?:on|in)\s+(?:prod(?:uction)?\s+(?:and|&)\s+)?staging)\b`,
   "i"
 );
 const DEPLOY_NOT_STARTED_RE = /\b(?:deploy(?:ment)?\s+(?:has\s+not\s+started|hasn['’]?t\s+started|never\s+started|not\s+(?:yet\s+)?(?:started|done|run|completed))|(?:has|have|was|is)\s+not\s+(?:yet\s+)?been\s+(?:re)?deployed|not\s+(?:yet\s+)?deployed|qa\s+passed\s+locally|tested\s+locally\s+only)\b/i;
@@ -1696,8 +1696,8 @@ export function deriveGoalContract(
   const requiresStagingQa = stagingOnlyNarrowed
     ? true
     : (goalChanged
-      ? hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE)
-      : Boolean(existingContract?.requiresStagingQa || hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE)));
+      ? Boolean(requiresStagingDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE))
+      : Boolean(existingContract?.requiresStagingQa || requiresStagingDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE)));
 
   const requiresShipping = goalChanged
     ? hasAffirmativeSentenceMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
@@ -1850,25 +1850,30 @@ export function deriveGoalContract(
       : (existingContract?.qaConfirmed
         ? [existingContract.qaVerifiedEnv ?? ((existingContract?.requiresProdDeploy || existingContract?.requiresProdQa || existingContract?.deployedEnv === "prod") ? "prod" : "staging")]
         : []));
+  const invalidatePriorQaCache = Boolean(
+    goalChanged
+    || prHeadChangedSinceQa
+    || prHeadChangedSinceDeploy
+    || (redeployedWithoutQa && !deployedProdNow && !deployedStagingNow)
+  );
   const invalidateAllQaNow = Boolean(
     qaNotStartedNow
     || qaUnresolvedBugEnvs.has("generic")
     || DEPLOY_NOT_STARTED_RE.test(latestReport)
     || deployRolledBackNow
     || pr?.state === "OPEN"
-    || prHeadChangedSinceQa
-    || prHeadChangedSinceDeploy
     || reportStaleForCurrentContext
-    || (redeployedWithoutQa && !deployedProdNow && !deployedStagingNow)
   );
   const mergedQaEnvsSet = new Set();
   if (!invalidateAllQaNow) {
-    for (const env of prevQaEnvs) {
-      if (qaUnresolvedBugEnvs.has(env)) continue;
-      if (!deploySatisfiedForEnv(env)) continue;
-      if (redeployedWithoutQa && env === "prod" && deployedProdNow) continue;
-      if (redeployedWithoutQa && env === "staging" && deployedStagingNow) continue;
-      mergedQaEnvsSet.add(env);
+    if (!invalidatePriorQaCache) {
+      for (const env of prevQaEnvs) {
+        if (qaUnresolvedBugEnvs.has(env)) continue;
+        if (!deploySatisfiedForEnv(env)) continue;
+        if (redeployedWithoutQa && env === "prod" && deployedProdNow) continue;
+        if (redeployedWithoutQa && env === "staging" && deployedStagingNow) continue;
+        mergedQaEnvsSet.add(env);
+      }
     }
     for (const env of qaPassCheckNow.passedEnvs) {
       if (qaUnresolvedBugEnvs.has(env)) continue;
@@ -1892,9 +1897,11 @@ export function deriveGoalContract(
     : null;
   const globalRolloutNow = !reportStaleForCurrentContext && !deployRolledBackNow && hasAffirmativeSentenceMatch(latestReport, GLOBAL_ROLLOUT_DONE_RE);
   const globalRolloutNegatedNow = !reportStaleForCurrentContext && GLOBAL_ROLLOUT_DONE_RE.test(latestReport) && !globalRolloutNow;
-  const globalRolloutConfirmed = (goalChanged || globalRolloutNegatedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || deployRolledBackNow || pr?.state === "OPEN" || prHeadChangedSinceQa || prHeadChangedSinceDeploy || redeployedWithoutQa || reportStaleForCurrentContext)
+  const invalidatePriorGlobalRollout = Boolean(goalChanged || prHeadChangedSinceQa || prHeadChangedSinceDeploy || redeployedWithoutQa);
+  const invalidateAllGlobalRolloutNow = Boolean(globalRolloutNegatedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || deployRolledBackNow || pr?.state === "OPEN" || reportStaleForCurrentContext);
+  const globalRolloutConfirmed = invalidateAllGlobalRolloutNow
     ? false
-    : Boolean((globalRolloutNow && deploySatisfiedForQa && qaConfirmed) || (existingContract?.globalRolloutConfirmed && deploySatisfiedForQa && qaConfirmed));
+    : Boolean((globalRolloutNow && deploySatisfiedForQa && qaConfirmed) || (!invalidatePriorGlobalRollout && existingContract?.globalRolloutConfirmed && deploySatisfiedForQa && qaConfirmed));
   const publicStoreCheckNow = !reportStaleForCurrentContext
     && !SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport)
     && !SUBMISSION_UNSUBMITTED_RE.test(latestReport)
@@ -1911,15 +1918,14 @@ export function deriveGoalContract(
   const prHeadChangedSinceSubmission = Boolean(
     !goalChanged && prHead && existingContract?.storeSubmissionPrHead && prHead !== existingContract.storeSubmissionPrHead
   );
-  const invalidateStoreSubmissionNow = Boolean(
-    goalChanged
-    || reportPreDatesPrHead
-    || prHeadChangedSinceSubmission
+  const invalidatePriorStoreSubmission = Boolean(goalChanged || prHeadChangedSinceSubmission);
+  const invalidateAllStoreSubmissionNow = Boolean(
+    reportStaleForCurrentContext
     || SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport)
     || SUBMISSION_UNSUBMITTED_RE.test(latestReport)
     || TESTFLIGHT_UPLOAD_INVALID_RE.test(latestReport)
   );
-  const prevSubmittedTargets = invalidateStoreSubmissionNow
+  const prevSubmittedTargets = (invalidatePriorStoreSubmission || invalidateAllStoreSubmissionNow)
     ? []
     : (Array.isArray(existingContract?.storeSubmittedTargets) && existingContract.storeSubmittedTargets.length > 0
       ? [...existingContract.storeSubmittedTargets]
@@ -1927,7 +1933,7 @@ export function deriveGoalContract(
         ? (Array.isArray(existingContract?.storeTargets) && existingContract.storeTargets.length > 0 ? [...existingContract.storeTargets] : ["generic"])
         : []));
   const mergedSubmittedTargetsSet = new Set(
-    invalidateStoreSubmissionNow ? [] : [...prevSubmittedTargets, ...publicStoreCheckNow.targets]
+    invalidateAllStoreSubmissionNow ? [] : [...prevSubmittedTargets, ...publicStoreCheckNow.targets]
   );
   const storeSubmittedTargets = [...mergedSubmittedTargetsSet].sort();
   const publicTargetsSatisfied = storeTargets.length > 0
@@ -1936,12 +1942,12 @@ export function deriveGoalContract(
   const prevSubmissionScope = existingContract?.storeSubmissionConfirmedScope
     ?? (existingContract?.storeSubmissionConfirmed ? (existingContract?.requiresPublicStoreReview ? "public" : "internal") : null);
   const prevConfirmedCoversScope = Boolean(
-    !prHeadChangedSinceSubmission
+    !invalidatePriorStoreSubmission
     && existingContract?.storeSubmissionConfirmed
     && (!requiresPublicStoreReview || (prevSubmissionScope === "public" && publicTargetsSatisfied))
   );
   const storeSubmissionCompleteNow = (requiresPublicStoreReview ? publicTargetsSatisfied : (publicStoreSubmittedNow || internalUploadValidNow));
-  const storeSubmissionConfirmed = invalidateStoreSubmissionNow
+  const storeSubmissionConfirmed = invalidateAllStoreSubmissionNow
     ? false
     : Boolean(storeSubmissionCompleteNow || prevConfirmedCoversScope);
   const storeSubmissionConfirmedScope = storeSubmissionConfirmed

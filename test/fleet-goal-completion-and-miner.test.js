@@ -7100,3 +7100,79 @@ test("PR #459 Round 78 regressions: answerQuestion validates goal-gate binding a
   assert.deepEqual(cProdQaPass.qaVerifiedEnvs, ["prod"]);
   assert.equal(evaluateGoalCompletion(cProdQaPass, prodQaPass, { pr: prMerged }).verdict, "verified_done");
 });
+
+test("PR #459 Round 79 regressions: conjunction-joined deploy targets ('to staging and production') require both envs, and fresh head-B QA evidence persists across subsequent neutral reports", (t) => {
+  const prMergedA = { ref: "acme/app#790", state: "MERGED", headOid: "r79_head_A", ci: { state: "SUCCESS", failing: [] }, unresolvedThreads: 0 };
+  const prMergedB = { ref: "acme/app#790", state: "MERGED", headOid: "r79_head_B", ci: { state: "SUCCESS", failing: [] }, unresolvedThreads: 0 };
+
+  // 1. P2: "Deploy the backend to staging and production and QA both environments." MUST require BOTH staging AND prod!
+  const conjThread = {
+    key: "paseo:srv_local.r79_conjunction_targets",
+    title: "Deploy staging and prod",
+    prRefs: ["acme/app#790"],
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to staging and production and QA both environments.",
+    lastAgentFull: "Deployed the backend to staging. QA passed cleanly on staging."
+  };
+  const cConj1 = deriveGoalContract(conjThread, { pr: prMergedA });
+  assert.equal(cConj1.requiresStagingDeploy, true);
+  assert.equal(cConj1.requiresProdDeploy, true, "'to staging and production' must set requiresProdDeploy=true");
+  assert.equal(cConj1.requiresStagingQa, true);
+  assert.equal(cConj1.requiresProdQa, true);
+  assert.equal(cConj1.deployedConfirmed, false, "staging-only deploy must not satisfy staging+prod goal");
+  assert.equal(cConj1.qaConfirmed, false);
+  const vConj1 = evaluateGoalCompletion(cConj1, conjThread, { pr: prMergedA });
+  assert.notEqual(vConj1.verdict, "verified_done", "staging-only completion must not close staging+prod goal");
+  assert.equal(vConj1.nextStage, "deploy");
+
+  // Completing production deploy + production QA finishes cleanly.
+  const conjThread2 = { ...conjThread, lastAgentFull: "Deployed the backend to production. QA passed cleanly on production." };
+  const cConj2 = deriveGoalContract(conjThread2, { existingContract: cConj1, pr: prMergedA });
+  assert.deepEqual(cConj2.deployedEnvs, ["prod", "staging"]);
+  assert.deepEqual(cConj2.qaVerifiedEnvs, ["prod", "staging"]);
+  assert.equal(evaluateGoalCompletion(cConj2, conjThread2, { pr: prMergedA }).verdict, "verified_done");
+
+  // 2. P2: Head A verified -> Head B arrives with fresh deploy + prod QA -> qaConfirmed & qaVerifiedEnvs persist on head B across a subsequent neutral report!
+  const dir = tmpDir("openagi-r79-head-b-qa-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new GoalContractStore({ dir });
+
+  const headAThread = {
+    key: "paseo:srv_local.r79_head_b_qa",
+    title: "Prod backend deploy",
+    prRefs: ["acme/app#790"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy the backend to production and QA.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Deployed the backend to production. QA passed cleanly on production."
+  };
+  const cA = store.syncThread(headAThread, { pr: prMergedA });
+  assert.equal(cA.qaConfirmed, true);
+  assert.deepEqual(cA.qaVerifiedEnvs, ["prod"]);
+  assert.equal(cA.qaVerifiedPrHead, "r79_head_A");
+
+  // Head B lands with a fresh report confirming BOTH head-B deploy AND passing production QA!
+  const headBThread = {
+    ...headAThread,
+    lastAgentAt: "2026-12-05T10:20:00.000Z",
+    lastAgentFull: "Rebased and deployed head B to production. QA passed cleanly on production."
+  };
+  const cB = store.syncThread(headBThread, { pr: prMergedB });
+  assert.equal(cB.deployedConfirmed, true);
+  assert.equal(cB.qaConfirmed, true, "fresh head-B QA must persist when invalidating older head-A cache");
+  assert.deepEqual(cB.qaVerifiedEnvs, ["prod"]);
+  assert.equal(cB.qaVerifiedPrHead, "r79_head_B");
+  assert.equal(evaluateGoalCompletion(cB, headBThread, { pr: prMergedB }).verdict, "verified_done");
+
+  // Subsequent neutral report on head B MUST stay verified_done (not reopen QA continuation)!
+  const headBNeutral = {
+    ...headBThread,
+    lastAgentAt: "2026-12-05T10:25:00.000Z",
+    lastAgentFull: "Monitoring dashboards — everything looks steady."
+  };
+  const cB2 = store.syncThread(headBNeutral, { pr: prMergedB });
+  assert.equal(cB2.qaConfirmed, true, "head-B qaConfirmed must survive subsequent neutral report");
+  assert.deepEqual(cB2.qaVerifiedEnvs, ["prod"]);
+  assert.equal(evaluateGoalCompletion(cB2, headBNeutral, { pr: prMergedB }).verdict, "verified_done");
+});
