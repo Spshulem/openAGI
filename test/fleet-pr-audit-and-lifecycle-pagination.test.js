@@ -302,3 +302,201 @@ test("fleet_pr_audit and paginated fleet_session_lifecycle wire end-to-end throu
   const route = createFleetRoute({ supervisor: mockSupervisor });
   assert.equal(typeof route, "function");
 });
+
+test("PR #461 Round 2 regressions: unknown mergeability blocked from ready_to_merge, fresh reopened audit beats older CLOSED cache, and paseo-migrated identities excluded", async (t) => {
+  // 1. Unknown mergeability / mergeState must NEVER be classified ready_to_merge, even when CI is SUCCESS.
+  const unknownMergeable = normalizeAuditPrNode(
+    makePrNode({ number: 301, title: "Green CI unknown mergeability", mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN", ciState: "SUCCESS" }),
+    { now: NOW }
+  );
+  const ownedUnknown = classifyOpenPr(unknownMergeable, { associatedSessions: [{ key: "paseo:srv_bb3.live1" }] });
+  assert.notEqual(ownedUnknown.status, "ready_to_merge", "UNKNOWN mergeability with live session must not recommend merge");
+  assert.equal(ownedUnknown.status, "needs_review_or_decision");
+  assert.match(ownedUnknown.reason, /mergeability unknown/i);
+
+  const orphanUnknown = classifyOpenPr(unknownMergeable, { associatedSessions: [] });
+  assert.notEqual(orphanUnknown.status, "ready_to_merge", "UNKNOWN mergeability without session must not recommend merge");
+  assert.equal(orphanUnknown.status, "orphaned_no_agent");
+  assert.match(orphanUnknown.reason, /mergeability unknown/i);
+
+  const unknownStateOnly = normalizeAuditPrNode(
+    makePrNode({ number: 302, title: "Green CI mergeable but UNKNOWN mergeState", mergeable: "MERGEABLE", mergeStateStatus: "UNKNOWN", ciState: "SUCCESS" }),
+    { now: NOW }
+  );
+  assert.notEqual(classifyOpenPr(unknownStateOnly, { associatedSessions: [{ key: "paseo:srv_bb3.live1" }] }).status, "ready_to_merge");
+
+  // 2. Fresh OPEN audit record must NOT be overwritten by older persisted/in-memory CLOSED reads;
+  //    conversely, a fresher MERGED live read must beat an older OPEN audit record.
+  const olderAt = "2026-12-01T00:00:00.000Z";
+  const auditAt = Date.parse("2026-12-04T12:00:00.000Z");
+  const newerAt = Date.parse("2026-12-05T02:00:00.000Z");
+  const mockSupLifecycle = {
+    now: () => NOW,
+    allDiscoveredThreads: new Map([
+      [
+        "paseo:srv_bb3.reopened_owner",
+        {
+          key: "paseo:srv_bb3.reopened_owner",
+          title: "Reopened PR session",
+          repo: "acme/app",
+          branch: "main",
+          agentStatus: "idle",
+          lastActivityAt: "2026-11-20T00:00:00.000Z",
+          prRefs: ["acme/app#401"]
+        }
+      ],
+      [
+        "paseo:srv_bb3.fresh_merged_owner",
+        {
+          key: "paseo:srv_bb3.fresh_merged_owner",
+          title: "Freshly merged PR session",
+          repo: "acme/app",
+          branch: "feat/fresh-merged",
+          agentStatus: "idle",
+          lastActivityAt: "2026-11-20T00:00:00.000Z",
+          prRefs: ["acme/app#402"]
+        }
+      ]
+    ]),
+    knownThreads: new Map(),
+    lastThreads: new Map(),
+    lastPrAuditByRef: new Map([
+      ["acme/app#401", { ref: "acme/app#401", repo: "acme/app", state: "OPEN", headRef: "feat/reopened", headOid: "newhead401", fetchedAt: auditAt, updatedAt: "2026-12-04T11:00:00.000Z", _fromPrAudit: true }],
+      ["acme/app#402", { ref: "acme/app#402", repo: "acme/app", state: "OPEN", headRef: "feat/fresh-merged", headOid: "head402", fetchedAt: auditAt, updatedAt: "2026-12-04T11:00:00.000Z", _fromPrAudit: true }]
+    ]),
+    lastPrReads: new Map([
+      ["acme/app#401", { ref: "acme/app#401", state: "CLOSED", closedAt: olderAt, readAt: olderAt, headOid: "oldhead401" }],
+      ["acme/app#402", { ref: "acme/app#402", state: "MERGED", mergedAt: new Date(newerAt).toISOString(), readAt: new Date(newerAt).toISOString(), headOid: "head402" }]
+    ]),
+    lastPrs: new Map([
+      ["paseo:srv_bb3.reopened_owner", { ref: "acme/app#401", state: "CLOSED", closedAt: olderAt, readAt: olderAt, headOid: "oldhead401" }],
+      ["acme/app#401", { ref: "acme/app#401", state: "CLOSED", closedAt: olderAt, readAt: olderAt, headOid: "oldhead401" }]
+    ]),
+    prReadAt: new Map([
+      ["acme/app#401", Date.parse(olderAt)],
+      ["acme/app#402", newerAt]
+    ]),
+    activeWork: { state: { items: [] } },
+    store: {
+      state: {
+        snapshot: { threads: [] },
+        questions: [],
+        terminalPrs: { "acme/app#401": { state: "CLOSED", closedAt: olderAt } },
+        lastPrReads: { "acme/app#401": { ref: "acme/app#401", state: "CLOSED", closedAt: olderAt, readAt: olderAt } }
+      },
+      openQuestions: () => [],
+      sessionTags: () => ({}),
+      preferences: () => ({})
+    }
+  };
+  const lc = buildSessionLifecycleAudit(mockSupLifecycle, { now: NOW, limit: 20 });
+  const reopenedRow = lc.sessions.find((s) => s.key === "paseo:srv_bb3.reopened_owner");
+  assert.ok(reopenedRow);
+  assert.equal(reopenedRow.prState, "OPEN", "fresher OPEN audit state must beat older cached CLOSED reads");
+  assert.equal(reopenedRow.lifecycleStatus, "stalled_needs_nudge", "reopened PR session must not be marked ready_to_archive");
+
+  const mergedRow = lc.sessions.find((s) => s.key === "paseo:srv_bb3.fresh_merged_owner");
+  assert.ok(mergedRow);
+  assert.equal(mergedRow.prState, "MERGED", "fresher MERGED live read must beat older OPEN audit state");
+  assert.equal(mergedRow.lifecycleStatus, "ready_to_archive");
+
+  // 3. Migrated legacy Codex/Claude identities (excluded: "paseo-migrated" or aliased by Paseo)
+  //    must NEVER count as live PR owners — even if also present in knownThreads or sessionIndex!
+  const dir = tmpDir("pr-audit-migrated-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sessionIndex = new FleetSessionIndex({ dir, forceHash: true });
+  t.after(() => sessionIndex.close());
+  await sessionIndex.indexThreads([
+    {
+      key: "codex:legacy_migrated_1",
+      kind: "codex",
+      title: "Legacy migrated Codex thread",
+      repo: "acme/app",
+      branch: "feat/pr-501",
+      agentStatus: "idle",
+      prRefs: ["acme/app#501"],
+      lastActivityAt: "2026-12-04T20:00:00.000Z"
+    },
+    {
+      key: "claude:legacy_alias_2",
+      kind: "claude",
+      title: "Legacy aliased Claude thread",
+      repo: "acme/app",
+      branch: "feat/pr-502",
+      agentStatus: "idle",
+      prRefs: ["acme/app#502"],
+      lastActivityAt: "2026-12-04T20:00:00.000Z"
+    }
+  ], { embedBudget: 0 });
+
+  const migratedSup = {
+    now: () => NOW,
+    config: { bins: { gh: "gh" } },
+    sessionIndex,
+    allDiscoveredThreads: new Map([
+      [
+        "paseo:srv_bb3.migrated_holder",
+        {
+          key: "paseo:srv_bb3.migrated_holder",
+          kind: "paseo",
+          title: "Migrated Paseo chat (archived)",
+          archived: true,
+          meta: { aliases: ["claude:legacy_alias_2"] },
+          lastActivityAt: "2026-12-04T21:00:00.000Z"
+        }
+      ]
+    ]),
+    knownThreads: new Map([
+      [
+        "codex:legacy_migrated_1",
+        {
+          key: "codex:legacy_migrated_1",
+          kind: "codex",
+          title: "Legacy migrated Codex thread",
+          repo: "acme/app",
+          branch: "feat/pr-501",
+          excluded: "paseo-migrated",
+          prRefs: ["acme/app#501"],
+          lastActivityAt: "2026-12-04T20:00:00.000Z"
+        }
+      ]
+    ]),
+    lastThreads: new Map(),
+    activeWork: { state: { items: [{ id: "aw_1", prRef: "acme/app#501", owner: { threadKey: "codex:legacy_migrated_1" } }] } },
+    store: { state: { snapshot: { threads: [] }, questions: [], terminalPrs: {}, lastPrReads: {} }, openQuestions: () => [], sessionTags: () => ({}), preferences: () => ({}) },
+    deps: {
+      run: async (_bin, args) => {
+        if (args[0] === "api" && args[1] === "user") return { code: 0, stdout: "Spshulem\n", stderr: "" };
+        const qArg = args.find((a) => a.startsWith("q=")) || "";
+        if (qArg.includes("user:Spshulem")) {
+          return { code: 0, stdout: JSON.stringify({ data: { search: { issueCount: 0, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } }), stderr: "" };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: {
+              search: {
+                issueCount: 2,
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [
+                  makePrNode({ repo: "acme/app", number: 501, title: "PR with only migrated codex owner", headRefName: "feat/pr-501", mergeStateStatus: "BLOCKED", ciState: "FAILURE" }),
+                  makePrNode({ repo: "acme/app", number: 502, title: "PR with only aliased claude owner", headRefName: "feat/pr-502", mergeStateStatus: "BLOCKED", ciState: "FAILURE" })
+                ]
+              }
+            }
+          }),
+          stderr: ""
+        };
+      }
+    }
+  };
+  const auditRes = await auditOpenPrs(migratedSup, { scope: "mine", force: true });
+  assert.equal(auditRes.total, 2);
+  assert.equal(auditRes.agentCoverage.withLiveAgent, 0, "paseo-migrated and aliased legacy identities must never count as live PR owners");
+  assert.equal(auditRes.agentCoverage.orphaned, 2);
+  assert.equal(auditRes.counts.orphaned_no_agent, 2);
+  for (const row of auditRes.prs) {
+    assert.equal(row.hasLiveAgent, false);
+    assert.equal(row.associatedSessions.length, 0);
+  }
+});

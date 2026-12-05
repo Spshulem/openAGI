@@ -370,32 +370,150 @@ export function buildSessionLifecycleAudit(
       goalByThread.set(tk, item);
     }
   }
-  const prsByRef = new Map();
-  const openPrsByRepoBranch = new Map();
+  const toEpochMs = (value) => {
+    if (typeof value === "number") return Number.isFinite(value) ? value : null;
+    const ms = Date.parse(String(value ?? ""));
+    return Number.isFinite(ms) ? ms : null;
+  };
+  const prObservationMs = (pr, { ref = null, prReadAt = null } = {}) => {
+    if (!pr || typeof pr !== "object") return null;
+    const times = [
+      toEpochMs(pr.fetchedAt),
+      toEpochMs(pr.readAt),
+      toEpochMs(pr.checkedAt),
+      toEpochMs(pr.reconciledAt),
+      toEpochMs(pr.at),
+      toEpochMs(pr.mergedAt),
+      toEpochMs(pr.closedAt),
+      toEpochMs(pr.updatedAt),
+      toEpochMs(pr.createdAt)
+    ];
+    if (ref && typeof prReadAt?.get === "function") {
+      times.push(toEpochMs(prReadAt.get(ref) ?? prReadAt.get(pr.ref)));
+    }
+    const valid = times.filter((t) => t !== null);
+    return valid.length ? Math.max(...valid) : null;
+  };
+  const mergeSameStateHead = (fresher, older) => {
+    const merged = {
+      ...older,
+      ...fresher,
+      ci: fresher.ci ?? older.ci,
+      _persistedPartial: Boolean(fresher._persistedPartial && older._persistedPartial)
+    };
+    if (!merged._persistedPartial) delete merged._persistedPartial;
+    return merged;
+  };
+  const prEntriesByKey = new Map();
+  const upsertPrRecord = (mapKey, candidate, { ref = null, partial = false, prReadAt = null } = {}) => {
+    if (!mapKey || !candidate || typeof candidate !== "object") return;
+    const cand = {
+      ...candidate,
+      ...(ref && !candidate.ref ? { ref } : {}),
+      ...(partial ? { _persistedPartial: true } : {})
+    };
+    const candMs = prObservationMs(cand, { ref: cand.ref ?? ref, prReadAt });
+    const prevEntry = prEntriesByKey.get(mapKey);
+    if (!prevEntry) {
+      prEntriesByKey.set(mapKey, { pr: cand, obsMs: candMs });
+      return;
+    }
+    const { pr: prev, obsMs: prevMs } = prevEntry;
+    const prevState = String(prev.state ?? "").toUpperCase();
+    const candState = String(cand.state ?? "").toUpperCase();
+    const sameState = Boolean(prevState && candState && prevState === candState);
+    const sameHead = !prev.headOid || !cand.headOid || prev.headOid === cand.headOid;
+
+    if (prevMs !== null && candMs !== null) {
+      if (candMs > prevMs) {
+        prEntriesByKey.set(mapKey, {
+          pr: sameState && sameHead ? mergeSameStateHead(cand, prev) : cand,
+          obsMs: candMs
+        });
+      } else if (prevMs > candMs) {
+        if (sameState && sameHead) {
+          prEntriesByKey.set(mapKey, { pr: mergeSameStateHead(prev, cand), obsMs: prevMs });
+        }
+      } else if (sameState && sameHead) {
+        const merged = cand._persistedPartial && !prev._persistedPartial
+          ? mergeSameStateHead(prev, cand)
+          : mergeSameStateHead(cand, prev);
+        prEntriesByKey.set(mapKey, { pr: merged, obsMs: candMs });
+      } else if (!cand._persistedPartial && prev._persistedPartial) {
+        prEntriesByKey.set(mapKey, { pr: cand, obsMs: candMs });
+      }
+      return;
+    }
+    if (candMs !== null && prevMs === null) {
+      prEntriesByKey.set(mapKey, {
+        pr: sameState && sameHead ? mergeSameStateHead(cand, prev) : cand,
+        obsMs: candMs
+      });
+      return;
+    }
+    if (prevMs !== null && candMs === null) {
+      if (sameState && sameHead) {
+        prEntriesByKey.set(mapKey, { pr: mergeSameStateHead(prev, cand), obsMs: prevMs });
+      }
+      return;
+    }
+    if (!cand._persistedPartial || prev._persistedPartial) {
+      prEntriesByKey.set(mapKey, {
+        pr: sameState && sameHead ? mergeSameStateHead(cand, prev) : cand,
+        obsMs: null
+      });
+    }
+  };
+
   for (const [ref, pr] of Object.entries(supervisor?.store?.state?.terminalPrs ?? {})) {
-    if (ref && pr && typeof pr === "object") prsByRef.set(String(ref).toLowerCase(), { ref, ...pr, _persistedPartial: true });
+    if (ref && pr && typeof pr === "object") {
+      upsertPrRecord(String(ref).toLowerCase(), pr, { ref, partial: true });
+    }
   }
   for (const [ref, pr] of Object.entries(supervisor?.store?.state?.lastPrReads ?? {})) {
-    if (ref && pr && typeof pr === "object") prsByRef.set(String(ref).toLowerCase(), { ref, ...pr, _persistedPartial: true });
+    if (ref && pr && typeof pr === "object") {
+      upsertPrRecord(String(ref).toLowerCase(), pr, { ref, partial: true });
+    }
   }
   for (const [ref, pr] of supervisor?.lastPrAuditByRef ?? []) {
     if (!ref || !pr) continue;
-    const lowRef = String(ref).toLowerCase();
-    prsByRef.set(lowRef, { ...pr, _persistedPartial: true });
-    const repoLow = String(pr.repo ?? "").trim().toLowerCase();
-    const headRef = String(pr.headRef ?? "").trim();
-    if (String(pr.state ?? "").toUpperCase() === "OPEN" && repoLow && headRef && !GENERIC_BRANCHES.has(headRef.toLowerCase())) {
-      const rbKey = `${repoLow}|${headRef}`;
-      if (!openPrsByRepoBranch.has(rbKey)) openPrsByRepoBranch.set(rbKey, []);
-      openPrsByRepoBranch.get(rbKey).push({ ...pr, _persistedPartial: true });
-    }
+    upsertPrRecord(String(ref).toLowerCase(), pr, { ref, partial: true });
   }
   for (const [ref, pr] of supervisor?.lastPrReads ?? []) {
-    if (ref && pr) prsByRef.set(String(ref).toLowerCase(), pr);
+    if (ref && pr) {
+      upsertPrRecord(String(ref).toLowerCase(), pr, { ref, partial: false, prReadAt: supervisor?.prReadAt });
+    }
   }
   for (const [key, pr] of supervisor?.lastPrs ?? []) {
-    if (pr?.ref) prsByRef.set(String(pr.ref).toLowerCase(), pr);
-    if (key && pr) prsByRef.set(key, pr);
+    if (pr?.ref) {
+      upsertPrRecord(String(pr.ref).toLowerCase(), pr, { ref: pr.ref, partial: false, prReadAt: supervisor?.prReadAt });
+    }
+    if (key && pr) {
+      upsertPrRecord(key, pr, { ref: pr.ref ?? null, partial: false, prReadAt: supervisor?.prReadAt });
+    }
+  }
+
+  const prsByRef = new Map();
+  const openPrsByRepoBranch = new Map();
+  const seenOpenRef = new Set();
+  for (const [mapKey, entry] of prEntriesByKey.entries()) {
+    const pr = entry.pr;
+    prsByRef.set(mapKey, pr);
+    const refLow = String(pr?.ref ?? "").trim().toLowerCase();
+    const repoLow = String(pr?.repo ?? (refLow.includes("#") ? refLow.split("#")[0] : "")).trim().toLowerCase();
+    const headRef = String(pr?.headRef ?? "").trim();
+    if (
+      String(pr?.state ?? "").toUpperCase() === "OPEN"
+      && repoLow
+      && headRef
+      && !GENERIC_BRANCHES.has(headRef.toLowerCase())
+      && (!refLow || !seenOpenRef.has(refLow))
+    ) {
+      if (refLow) seenOpenRef.add(refLow);
+      const rbKey = `${repoLow}|${headRef}`;
+      if (!openPrsByRepoBranch.has(rbKey)) openPrsByRepoBranch.set(rbKey, []);
+      openPrsByRepoBranch.get(rbKey).push(pr);
+    }
   }
 
   const counts = Object.fromEntries(SESSION_LIFECYCLE_STATUSES.map((s) => [s, 0]));
@@ -427,7 +545,10 @@ export function buildSessionLifecycleAudit(
       const found = prsByRef.get(String(ref).toLowerCase()) ?? (thread?.pr?.ref === ref ? thread.pr : null);
       return found ? { ...found, ref: found.ref ?? ref } : { ref, state: "UNKNOWN" };
     });
-    const keyPr = prsByRef.get(key) ?? null;
+    const rawKeyPr = prsByRef.get(key) ?? null;
+    const keyPr = rawKeyPr?.ref
+      ? (prsByRef.get(String(rawKeyPr.ref).toLowerCase()) ?? rawKeyPr)
+      : rawKeyPr;
     if (keyPr && !resolvedPrs.some((p) => p.ref && keyPr.ref && p.ref.toLowerCase() === keyPr.ref.toLowerCase())) {
       resolvedPrs.push(keyPr);
     }

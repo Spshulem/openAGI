@@ -142,6 +142,20 @@ export function normalizeAuditPrNode(node, { now = Date.now() } = {}) {
  */
 export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
   const byKey = new Map();
+  const excludedKeys = new Set();
+  const noteExcluded = (key, thread = null) => {
+    if (key && thread?.excluded) excludedKeys.add(key);
+    const aliases = Array.isArray(thread?.meta?.aliases) ? thread.meta.aliases : [];
+    for (const alias of aliases) {
+      if (typeof alias === "string" && alias.trim()) excludedKeys.add(alias.trim());
+    }
+  };
+  const isExcludedSession = (key, session = null) => {
+    if (!key) return true;
+    if (session?.excluded || excludedKeys.has(key)) return true;
+    const cid = session?.claudeSessionId ?? session?.meta?.claudeSessionId ?? null;
+    return Boolean(cid && excludedKeys.has(`claude:${cid}`));
+  };
   const mergeThread = (key, data, { overwrite = true } = {}) => {
     if (!key || !data) return;
     const prev = byKey.get(key) ?? {};
@@ -150,13 +164,17 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
       ...(Array.isArray(data.prRefs) ? data.prRefs : []),
       ...(data.pr?.ref ? [data.pr.ref] : [])
     ].filter(Boolean))];
+    const excluded = prev.excluded || data.excluded || null;
+    const claudeSessionId = prev.claudeSessionId || data.claudeSessionId || null;
     if (overwrite) {
-      byKey.set(key, { ...prev, ...data, key, prRefs: mergedPrRefs });
+      byKey.set(key, { ...prev, ...data, key, excluded, claudeSessionId, prRefs: mergedPrRefs });
     } else {
       byKey.set(key, {
         ...data,
         ...prev,
         key,
+        excluded,
+        claudeSessionId,
         repo: prev.repo || data.repo || null,
         branch: prev.branch || data.branch || null,
         title: prev.title || data.title || key,
@@ -168,6 +186,7 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
   };
 
   for (const [key, thread] of supervisor?.allDiscoveredThreads ?? []) {
+    noteExcluded(key, thread);
     mergeThread(key, {
       title: thread?.title || thread?.workspace || key,
       host: thread?.meta?.serverId ?? thread?.openChat?.serverId ?? null,
@@ -175,6 +194,8 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
       branch: thread?.branch ?? null,
       agentStatus: thread?.agentStatus ?? null,
       archived: Boolean(thread?.archived || thread?.state === "archived"),
+      excluded: thread?.excluded ?? null,
+      claudeSessionId: thread?.claudeSessionId ?? thread?.meta?.claudeSessionId ?? null,
       lastActivityAt: thread?.lastActivityAt ?? thread?.lastAgentAt ?? thread?.meta?.updatedAt ?? null,
       prRefs: thread?.prRefs ?? [],
       pr: thread?.pr ?? null
@@ -185,6 +206,7 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
     ?? [];
   for (const row of Array.isArray(snapThreads) ? snapThreads : []) {
     if (row?.key) {
+      noteExcluded(row.key, row);
       mergeThread(row.key, {
         title: row.title || row.workspace || row.key,
         host: row.meta?.serverId ?? row.openChat?.serverId ?? null,
@@ -192,6 +214,8 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
         branch: row.branch ?? null,
         agentStatus: row.agentStatus ?? null,
         archived: Boolean(row.archived || row.state === "archived"),
+        excluded: row.excluded ?? null,
+        claudeSessionId: row.claudeSessionId ?? row.meta?.claudeSessionId ?? null,
         lastActivityAt: row.lastActivityAt ?? row.lastAgentAt ?? row.meta?.updatedAt ?? null,
         prRefs: row.prRefs ?? [],
         pr: row.pr ?? null
@@ -199,6 +223,7 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
     }
   }
   for (const [key, thread] of supervisor?.knownThreads ?? []) {
+    noteExcluded(key, thread);
     mergeThread(key, {
       title: thread?.title || thread?.workspace || key,
       host: thread?.meta?.serverId ?? thread?.openChat?.serverId ?? null,
@@ -206,12 +231,15 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
       branch: thread?.branch ?? null,
       agentStatus: thread?.agentStatus ?? null,
       archived: Boolean(thread?.archived || thread?.state === "archived"),
+      excluded: thread?.excluded ?? null,
+      claudeSessionId: thread?.claudeSessionId ?? thread?.meta?.claudeSessionId ?? null,
       lastActivityAt: thread?.lastActivityAt ?? thread?.lastAgentAt ?? thread?.meta?.updatedAt ?? null,
       prRefs: thread?.prRefs ?? [],
       pr: thread?.pr ?? null
     }, { overwrite: true });
   }
   for (const [key, thread] of supervisor?.lastThreads ?? []) {
+    noteExcluded(key, thread);
     mergeThread(key, {
       title: thread?.title || thread?.workspace || key,
       host: thread?.meta?.serverId ?? thread?.openChat?.serverId ?? null,
@@ -219,6 +247,8 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
       branch: thread?.branch ?? null,
       agentStatus: thread?.agentStatus ?? null,
       archived: Boolean(thread?.archived || thread?.state === "archived"),
+      excluded: thread?.excluded ?? null,
+      claudeSessionId: thread?.claudeSessionId ?? thread?.meta?.claudeSessionId ?? null,
       lastActivityAt: thread?.lastActivityAt ?? thread?.lastAgentAt ?? thread?.meta?.updatedAt ?? null,
       prRefs: thread?.prRefs ?? [],
       pr: thread?.pr ?? null
@@ -226,12 +256,16 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
   }
 
   // Enrich from persistent SQLite session index so sessions beyond maxThreads (150)
-  // retain their repo, branch, prRefs, and transcript PR mentions.
+  // retain their repo, branch, prRefs, and transcript PR mentions, while never
+  // reintroducing paseo-migrated legacy identities.
   const indexedRows = typeof supervisor?.sessionIndex?.listSessionsSync === "function"
     ? supervisor.sessionIndex.listSessionsSync({ includeArchived: false })
     : [];
   for (const row of indexedRows) {
-    if (!row?.key || row.archived) continue;
+    if (row?.key) noteExcluded(row.key, row);
+  }
+  for (const row of indexedRows) {
+    if (!row?.key || row.archived || isExcludedSession(row.key, row)) continue;
     mergeThread(row.key, {
       title: row.title || row.workspace || row.key,
       host: row.meta?.serverId ?? row.openChat?.serverId ?? null,
@@ -239,6 +273,8 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
       branch: row.branch ?? null,
       agentStatus: row.status ?? null,
       archived: Boolean(row.archived),
+      excluded: row.excluded ?? null,
+      claudeSessionId: row.claudeSessionId ?? row.meta?.claudeSessionId ?? null,
       lastActivityAt: row.lastActivityAt ?? null,
       transcriptExcerpt: `${row.title ?? ""} ${row.goal ?? ""} ${row.transcriptExcerpt ?? ""}`.slice(0, 1200),
       prRefs: Array.isArray(row.prRefs) ? row.prRefs : []
@@ -266,13 +302,14 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
     if (!prKey) continue;
     if (!activeWorkByPr.has(prKey)) activeWorkByPr.set(prKey, item);
     const tk = item.owner?.threadKey ?? item.threadKey ?? null;
-    if (tk && byKey.has(tk)) {
-      pushMap(byPrRef, prKey, { session: byKey.get(tk), matchBy: "active_work" });
+    const ownerSession = tk ? byKey.get(tk) : null;
+    if (ownerSession && !ownerSession.archived && !isExcludedSession(ownerSession.key, ownerSession)) {
+      pushMap(byPrRef, prKey, { session: ownerSession, matchBy: "active_work" });
     }
   }
 
   for (const session of byKey.values()) {
-    if (session.archived) continue;
+    if (session.archived || isExcludedSession(session.key, session)) continue;
     const lastMs = toMs(session.lastActivityAt);
     session.ageDays = lastMs !== null ? Math.round(((now - lastMs) / DAY_MS) * 10) / 10 : null;
     for (const ref of session.prRefs ?? []) {
@@ -294,7 +331,7 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
     }
   }
 
-  return { byKey, byPrRef, byRepoBranch, byRepoPrNum, activeWorkByPr };
+  return { byKey, byPrRef, byRepoBranch, byRepoPrNum, activeWorkByPr, excludedKeys };
 }
 
 /**
@@ -312,7 +349,7 @@ export function matchSessionsForPr(pr, maps) {
   const rank = { pr_ref: 0, active_work: 0, branch: 1, pr_mention: 2 };
   const dedup = new Map();
   for (const { session, matchBy } of candidates) {
-    if (!session || session.archived) continue;
+    if (!session || session.archived || session.excluded || maps.excludedKeys?.has?.(session.key)) continue;
     const prev = dedup.get(session.key);
     if (!prev || (rank[matchBy] ?? 9) < (rank[prev.matchBy] ?? 9)) {
       dedup.set(session.key, {
@@ -344,6 +381,7 @@ export function classifyOpenPr(
   const age = pr.ageDays;
   const isStale = age !== null && age >= staleDays;
   const hasConflict = pr.mergeable === "CONFLICTING" || pr.mergeState === "DIRTY";
+  const mergeabilityUnknown = !pr.mergeable || pr.mergeable === "UNKNOWN" || !pr.mergeState || pr.mergeState === "UNKNOWN";
   const ciFail = pr.ciState === "FAILURE" || pr.ciState === "ERROR";
   const ciPending = pr.ciState === "PENDING" || pr.ciState === "EXPECTED";
   const ciSuccess = pr.ciState === "SUCCESS";
@@ -369,6 +407,8 @@ export function classifyOpenPr(
   if (
     !pr.isDraft
     && !hasConflict
+    && !mergeabilityUnknown
+    && pr.mergeable === "MERGEABLE"
     && pr.mergeState !== "BEHIND"
     && pr.mergeState !== "UNSTABLE"
     && !changesRequested
@@ -379,7 +419,7 @@ export function classifyOpenPr(
       status: "ready_to_merge",
       recommendedAction: "merge",
       reason: ciSuccess
-        ? `CI green, ${pr.mergeState ?? "CLEAN"}, 0 unresolved threads`
+        ? `CI green, ${pr.mergeState}, 0 unresolved threads`
         : `CLEAN merge state (ci=${pr.ciState ?? "none"})`
     };
   }
@@ -396,25 +436,26 @@ export function classifyOpenPr(
     };
   }
 
-  const blockers = [];
-  if (ciFail) blockers.push(`CI ${String(pr.ciState).toLowerCase()}`);
-  if (pr.mergeState === "UNSTABLE" && !ciFail) blockers.push("unstable checks");
-  if (hasConflict) blockers.push("merge conflicts");
-  if (pr.mergeState === "BEHIND") blockers.push("behind base branch");
-  if (changesRequested) blockers.push("changes requested");
-  if ((pr.unresolvedThreads ?? 0) > 0) blockers.push(`${pr.unresolvedThreads} unresolved review thread${pr.unresolvedThreads === 1 ? "" : "s"}`);
-  else if (pr.hasUninspectedThreads) blockers.push("20+ review threads need check");
+  const actionableBlockers = [];
+  if (ciFail) actionableBlockers.push(`CI ${String(pr.ciState).toLowerCase()}`);
+  if (pr.mergeState === "UNSTABLE" && !ciFail) actionableBlockers.push("unstable checks");
+  if (hasConflict) actionableBlockers.push("merge conflicts");
+  if (pr.mergeState === "BEHIND") actionableBlockers.push("behind base branch");
+  if (changesRequested) actionableBlockers.push("changes requested");
+  if ((pr.unresolvedThreads ?? 0) > 0) actionableBlockers.push(`${pr.unresolvedThreads} unresolved review thread${pr.unresolvedThreads === 1 ? "" : "s"}`);
+  else if (pr.hasUninspectedThreads) actionableBlockers.push("20+ review threads need check");
 
-  if (hasLiveAgent && blockers.length > 0) {
+  if (hasLiveAgent && actionableBlockers.length > 0) {
     return {
       status: "needs_agent_fix",
       recommendedAction: "nudge_agent",
-      reason: blockers.join(", ")
+      reason: actionableBlockers.join(", ")
     };
   }
 
   if (!hasLiveAgent) {
-    const bits = ["no associated live session", ...blockers];
+    const bits = ["no associated live session", ...actionableBlockers];
+    if (mergeabilityUnknown) bits.push("mergeability unknown");
     if (isStale) bits.push(`stale ${age}d`);
     return {
       status: "orphaned_no_agent",
@@ -426,7 +467,9 @@ export function classifyOpenPr(
   return {
     status: "needs_review_or_decision",
     recommendedAction: "decide",
-    reason: `mergeState=${pr.mergeState ?? "UNKNOWN"}, ci=${pr.ciState ?? "none"}, review=${pr.reviewDecision ?? "none"}`
+    reason: mergeabilityUnknown
+      ? `mergeability unknown (mergeable=${pr.mergeable ?? "UNKNOWN"}, mergeState=${pr.mergeState ?? "UNKNOWN"}, ci=${pr.ciState ?? "none"})`
+      : `mergeState=${pr.mergeState ?? "UNKNOWN"}, ci=${pr.ciState ?? "none"}, review=${pr.reviewDecision ?? "none"}`
   };
 }
 
