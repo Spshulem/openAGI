@@ -125,9 +125,15 @@ function twoCards(gh, { throttle = null, now = null } = {}) {
     const p = `/fleet/api/cards/${encodeURIComponent(id)}/${suffix}`;
     return route("POST", p, new URL(`http://localhost${p}`), async () => body);
   };
-  const cardFor = (id) => (supervisor.getState().cards ?? []).find((c) => c.questionId === id) ?? null;
+  // Main collapses duplicate cards for one PR into one (#444), so a question
+  // may have no card of its own; its question carries the same attempt.
+  const cardFor = (id) => {
+    const state = supervisor.getState();
+    return (state.cards ?? []).find((c) => c.questionId === id) ?? (state.questions ?? []).find((q) => q.id === id) ?? null;
+  };
+  const prCards = () => (supervisor.getState().cards ?? []).filter((c) => String(c.prRef ?? "").toLowerCase() === PR.toLowerCase());
   const actions = (kind) => supervisor.store.actions(200).filter((a) => !kind || a.kind === kind);
-  return { supervisor, ready, reconciled, post, cardFor, actions, resolvedOutreach, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  return { supervisor, ready, reconciled, post, cardFor, prCards, actions, resolvedOutreach, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
 }
 
 // ─── GitHub cooldown ─────────────────────────────────────────────────────
@@ -241,6 +247,10 @@ test("five rapid Merge clicks across the two cards for one PR make one attempt w
     // While it runs, both cards say it is pending.
     await new Promise((resolve) => setImmediate(resolve));
     for (const id of [t.ready.id, t.reconciled.id]) assert.equal(t.cardFor(id)?.mergeAttempt?.status, "pending");
+    // The one card the owner sees for this PR shows the running attempt.
+    const visible = t.prCards();
+    assert.equal(visible.length, 1, "one card for the PR (duplicates collapse)");
+    assert.equal(visible[0].mergeAttempt?.status, "pending");
     gh.release();
     const results = await Promise.all(clicks);
     assert.equal(gh.merges().length, 1, "one merge reached GitHub");
