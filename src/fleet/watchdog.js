@@ -55,6 +55,9 @@ const DEPENDENCY_RESOLVED_RE = new RegExp([
 const HOST_CLEANUP_RESOLVED_RE = /\b(?:disk\s+(?:is\s+|has\s+been\s+)?(?:freed|cleared|reclaimed)|(?:disk\s+)?cleanup\s+(?:is\s+|has\s+)?(?:finished|completed|done)|(?:buildbot ?3|bb3|host)\s+(?:(?:now\s+has|is\s+up\s+to)\s+(?:[5-9]\d|\d{3,})\s*(?:gb|gib)\s+free|(?:is\s+|is\s+now\s+)?(?:taking\s+work\s+again|back\s+online|healthy\s+again))|queue\s+is\s+moving\s+again)\b/i;
 const HOST_OR_DISK_BLOCKER_RE = /\b(?:buildbot ?3|bb3|remote-dev|disk|cleanup|space|queue|host|50\s*gib)\b/i;
 
+const PENDING_AFTER_CONDITION_RE = /\b(?:approv(?:es?|al)|confirm(?:s|ation)?|signs?\s*off|sign-?off|allows?|grants?|finish(?:es)?|completes?|clears?|frees?|runs?|applies?|apply|merges?|unblocks?|reclaims?|recovers?|resolves?|fixes?|fix|passes?|pass|succeeds?|succeed|gives?|says?|say|go[- ]?ahead|permission|review)\b/i;
+const COMPLETED_PAST_AFTER_RE = /\b(?:approved|confirmed|signed\s*off|allowed|granted|finished|completed|cleared|freed|ran|applied|merged|unblocked|reclaimed|recovered|resolved|fixed|passed|succeeded|gave|said|reviewed|was|were|had|did)\b/i;
+
 function matchNonConditionalResolution(line, regex) {
   const s = String(line ?? "");
   if (!s) return false;
@@ -68,7 +71,19 @@ function matchNonConditionalResolution(line, regex) {
     const clauseSuffix = suffix.split(/[.;!?\n]/)[0] ?? suffix;
     const conditionalBefore = /\b(?:when|once|until|if|before|will\s+(?:tell|notify|ping|let|report))\b/i.test(clausePrefix)
       || /\bafter\b[^,]*$/i.test(clausePrefix);
-    const conditionalAfter = /^\s*,?\s*(?:only\s+(?:after|once|when|if)|(?:once|when|if|unless)\b|after\s+(?:the\s+|an?\s+)?(?:owner|operator|user|human|you|we|they|it)\b|after\s+[^,.;!?]{0,40}\b(?:approv(?:es?|ed|al)|confirms?|signs?\s*off|allows?|grants?|finishes?|completes?|clears?|frees?)\b|pending\b|waiting\s+(?:on|for)\b)/i.test(clauseSuffix);
+    let conditionalAfter = /^\s*,?\s*(?:(?:only\s+)?(?:once|when|if)\b|unless\b|pending\b|waiting\s+(?:on|for)\b)/i.test(clauseSuffix);
+    if (!conditionalAfter) {
+      const afterMatch = /^\s*,?\s*(only\s+)?after\b([^,.;!?]{0,80})/i.exec(clauseSuffix);
+      if (afterMatch) {
+        const isOnlyAfter = Boolean(afterMatch[1]);
+        const afterClause = afterMatch[2] ?? "";
+        const hasFutureModal = /\b(?:will|must|needs?\s+to|has\s+to|should|pending|waiting)\b/i.test(afterClause);
+        const isCompletedPast = !hasFutureModal && COMPLETED_PAST_AFTER_RE.test(afterClause);
+        if (!isCompletedPast && (isOnlyAfter || hasFutureModal || PENDING_AFTER_CONDITION_RE.test(afterClause))) {
+          conditionalAfter = true;
+        }
+      }
+    }
     if (!conditionalBefore && !conditionalAfter) {
       return true;
     }

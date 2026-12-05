@@ -2631,4 +2631,137 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
   await bgSup.tick({ reason: "test" });
   assert.equal(bgDelivered.filter((d) => d.thread.key === bgQa.key && d.playbook === "unblock-dependency").length, 0, "background-wait progress update must not prematurely resume dependent");
   assert.equal(bgSup.blockerCoordinations.has(bgQa.key), true, "passive watch must stay retained while sibling awaits background cleanup");
+
+  // 13. PR #462 Round 11 regressions:
+  //     a) Past-tense completed approval ("Main is now green after the operator approved the fix.") is resolved,
+  //        while pending approval ("Disk is freed after the operator approves cleanup.") remains blocked.
+  const pastApprovalDiag = diagnoseAgentBlocker({
+    key: "paseo:srv_1.past_approval",
+    agentStatus: "idle",
+    lastAgentAt: new Date(bgClock - 5 * MIN).toISOString(),
+    lastAgentText: "Initially origin/main is red. Main is now green after the operator approved the fix."
+  }, { now: bgClock });
+  assert.equal(pastApprovalDiag, null, "past-tense completed approval explanation must resolve blocker");
+  const pendingApprovalDiag = diagnoseAgentBlocker({
+    key: "paseo:srv_1.pending_approval",
+    agentStatus: "idle",
+    lastAgentAt: new Date(bgClock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because BuildBot3 disk cleanup is paused. Disk is freed after the operator approves cleanup."
+  }, { now: bgClock });
+  assert.equal(pendingApprovalDiag?.kind, "dependency-blocker", "present-tense trailing approval condition must keep blocker active");
+
+  //     b) Second dependent sharing a passive coordination watch inherits passiveWatch=true so non-resolution
+  //        sibling updates do NOT prematurely resume the second dependent!
+  const sharedPassiveDir = makeTempDir(t, "openagi-r11-shared-passive-");
+  let spClock = Date.parse("2026-12-05T11:00:00.000Z");
+  const spDelivered = [];
+  const spDep1 = {
+    key: "paseo:srv_mac.sp_dep1",
+    kind: "paseo",
+    id: "sp_dep1",
+    title: "QA flow 1 (disk full)",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    error: { kind: "disk-full", text: "ENOSPC: no space left on device" },
+    lastUserAt: new Date(spClock - 30 * MIN).toISOString(),
+    lastUserText: "Run QA 1",
+    lastAgentAt: new Date(spClock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(spClock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because BuildBot3 disk cleanup is running.",
+    lastAgentFull: "Cannot proceed because BuildBot3 disk cleanup is running.",
+    meta: { serverId: "srv_mac", isLocalHost: true }
+  };
+  const spDep2 = {
+    key: "paseo:srv_mac.sp_dep2",
+    kind: "paseo",
+    id: "sp_dep2",
+    title: "QA flow 2 (dependency blocked)",
+    repo: "buildbetter-app/buildbetter",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(spClock - 30 * MIN).toISOString(),
+    lastUserText: "Run QA 2",
+    lastAgentAt: new Date(spClock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(spClock - 5 * MIN).toISOString(),
+    lastAgentText: "Cannot proceed because BuildBot3 disk cleanup is running.",
+    lastAgentFull: "Cannot proceed because BuildBot3 disk cleanup is running.",
+    meta: { serverId: "srv_mac", isLocalHost: true }
+  };
+  let spCleanup = {
+    ...cleanupSibling,
+    key: "paseo:srv_bb3.sp_cleanup",
+    id: "sp_cleanup",
+    agentStatus: "running",
+    lastAgentAt: new Date(spClock - 15 * MIN).toISOString(),
+    lastActivityAt: new Date(spClock - 2 * MIN).toISOString(),
+    meta: { serverId: "srv_bb3", isLocalHost: true }
+  };
+  let spThreads = [spDep1, spCleanup];
+  const spSup = new FleetSupervisor({
+    dataDir: sharedPassiveDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => spClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => spThreads,
+      executor: {
+        async deliver(args) { spDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => spSup.stop());
+  // Tick 1: disk-full dependent creates passive watch on running cleanup owner.
+  await spSup.tick({ reason: "test" });
+  assert.equal(spSup.blockerCoordinations.get(spDep1.key)?.passiveWatch, true);
+  // Tick 2: second dependency-blocked session with same fingerprint reuses the passive watch!
+  spClock += 1 * MIN;
+  spThreads = [spDep1, spDep2, spCleanup];
+  await spSup.tick({ reason: "test" });
+  assert.equal(spSup.blockerCoordinations.get(spDep2.key)?.passiveWatch, true, "shared watch copied from passive watch must preserve passiveWatch=true");
+  // Tick 3: cleanup owner becomes idle with a non-resolution status update -> NEITHER dependent resumes!
+  spClock += 5 * MIN;
+  spCleanup = {
+    ...spCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(spClock - MIN).toISOString(),
+    lastActivityAt: new Date(spClock - MIN).toISOString(),
+    lastAgentText: "I inspected the cache directories and will investigate disk usage next.",
+    lastAgentFull: "I inspected the cache directories and will investigate disk usage next."
+  };
+  spThreads = [spDep1, spDep2, spCleanup];
+  await spSup.tick({ reason: "test" });
+  assert.equal(spDelivered.filter((d) => d.playbook === "unblock-dependency").length, 0, "neither dependent may prematurely resume on non-resolution update");
+  assert.equal(spSup.blockerCoordinations.has(spDep1.key), true);
+  assert.equal(spSup.blockerCoordinations.has(spDep2.key), true, "second dependent must retain passive watch until cleanup resolves");
+  // Tick 4: cleanup owner reports actual resolution -> BOTH dependents resume!
+  spClock += 5 * MIN;
+  spCleanup = {
+    ...spCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(spClock - MIN).toISOString(),
+    lastActivityAt: new Date(spClock - MIN).toISOString(),
+    lastAgentText: "Disk cleanup finished; BuildBot3 now has 180 GiB free and the queue is moving again.",
+    lastAgentFull: "Disk cleanup finished; BuildBot3 now has 180 GiB free and the queue is moving again."
+  };
+  spThreads = [spDep1, spDep2, spCleanup];
+  await spSup.tick({ reason: "test" });
+  assert.equal(spDelivered.filter((d) => d.playbook === "unblock-dependency").length, 2, "both dependents should resume once cleanup actually completes");
 });

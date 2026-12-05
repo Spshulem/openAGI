@@ -2781,6 +2781,7 @@ export class FleetSupervisor {
               blockerFingerprint: signals.fingerprint,
               blockerSummary: clampText(redactSecrets(diagnosis?.summary || decision.reason || ""), 220),
               pendingSiblingSend: false,
+              passiveWatch: Boolean(existingSameSiblingWatch.passiveWatch),
               startedAt: existingSameSiblingWatch.startedAt,
               blockedBaselineAt: started,
               expiresAt: existingSameSiblingWatch.expiresAt
