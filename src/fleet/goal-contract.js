@@ -475,19 +475,91 @@ function isDeploymentRolledBack(text, targetDeployRe = DEPLOYED_EVIDENCE_RE) {
   return lastRollbackIdx >= 0 && lastRollbackIdx >= lastDeployIdx;
 }
 
-function hasUnresolvedQaBugsIn(text) {
-  const s = String(text ?? "");
-  const qaSentences = s.split(/\r?\n|(?<=[.!?])\s+/).map((line) => line.trim()).filter(Boolean);
-  let lastQaBugIdx = -1;
-  let lastQaCleanIdx = -1;
-  for (let idx = 0; idx < qaSentences.length; idx += 1) {
-    const failed = sentenceHasQaFailure(qaSentences[idx]);
-    if (failed) lastQaBugIdx = idx;
-    if (!failed && hasAffirmativeSentenceMatch(qaSentences[idx], QA_PASSED_RE)) lastQaCleanIdx = idx;
+const QA_ZERO_BUGS_RE = /\b(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)\s+(?:found|remaining|left)\b/i;
+
+function qaEnvTagsForSentence(sentence) {
+  const s = String(sentence ?? "");
+  const tags = [];
+  if (
+    (hasAffirmativeQaEnvQualifier(s, STAGING_QA_QUALIFIER_RE) || /\bstaging\b/i.test(s))
+    && !/\b(?:not(?:\s+yet)?|no|never|without|except|excluding)\s+(?:(?:on|in|against)\s+)?(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?staging\b/i.test(s)
+  ) {
+    tags.push("staging");
   }
-  if (lastQaBugIdx < 0) return false;
-  const zeroBugsConfirmed = /\b(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)\s+(?:found|remaining|left)\b/i.test(s);
-  return !(lastQaCleanIdx > lastQaBugIdx && zeroBugsConfirmed);
+  if (
+    (hasAffirmativeQaEnvQualifier(s, PROD_QA_QUALIFIER_RE) || /\bprod(?:uction)?\b/i.test(s))
+    && !/\b(?:not(?:\s+yet)?|no|never|without|except|excluding)\s+(?:(?:on|in|against)\s+)?(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?prod(?:uction)?\b/i.test(s)
+  ) {
+    tags.push("prod");
+  }
+  return tags;
+}
+
+function findUnresolvedQaBugEnvs(text) {
+  const s = String(text ?? "");
+  const qaSentences = s.split(/\r?\n|(?<=[.!?])\s+|;\s*/).map((line) => line.trim()).filter(Boolean);
+  const lastBug = { staging: -1, prod: -1, generic: -1 };
+  const lastClean = { staging: -1, prod: -1, generic: -1, all: -1 };
+  const lastZero = { staging: -1, prod: -1, generic: -1, all: -1 };
+  for (let idx = 0; idx < qaSentences.length; idx += 1) {
+    const sentence = qaSentences[idx];
+    const tags = qaEnvTagsForSentence(sentence);
+    const failed = sentenceHasQaFailure(sentence);
+    if (failed) {
+      if (tags.length > 0) {
+        for (const t of tags) lastBug[t] = idx;
+      } else {
+        lastBug.generic = idx;
+      }
+      continue;
+    }
+    const isClean = hasAffirmativeSentenceMatch(sentence, QA_PASSED_RE);
+    const isZero = QA_ZERO_BUGS_RE.test(sentence);
+    const mentionsAllEnvs = /\b(?:both|all)\s+(?:environments?|envs?|builds?)\b/i.test(sentence)
+      || (tags.includes("staging") && tags.includes("prod"));
+    if (isClean) {
+      if (mentionsAllEnvs) lastClean.all = idx;
+      if (tags.length > 0) {
+        for (const t of tags) lastClean[t] = idx;
+      } else {
+        lastClean.generic = idx;
+      }
+    }
+    if (isZero) {
+      if (mentionsAllEnvs) lastZero.all = idx;
+      if (tags.length > 0) {
+        for (const t of tags) lastZero[t] = idx;
+      } else {
+        lastZero.generic = idx;
+      }
+    }
+  }
+  const unresolved = new Set();
+  for (const env of ["staging", "prod"]) {
+    const bugIdx = lastBug[env];
+    if (bugIdx < 0) continue;
+    const cleanRecovered = lastClean[env] > bugIdx || lastClean.all > bugIdx;
+    const zeroRecovered = lastZero[env] > bugIdx || lastZero.all > bugIdx || lastZero.generic > bugIdx;
+    if (!(cleanRecovered && zeroRecovered)) unresolved.add(env);
+  }
+  if (lastBug.generic >= 0) {
+    const bugIdx = lastBug.generic;
+    const anySpecificFail = lastBug.staging >= 0 || lastBug.prod >= 0;
+    const cleanRecovered = lastClean.generic > bugIdx
+      || lastClean.all > bugIdx
+      || (!anySpecificFail && (lastClean.staging > bugIdx || lastClean.prod > bugIdx))
+      || (lastClean.staging > bugIdx && lastClean.prod > bugIdx);
+    const zeroRecovered = lastZero.generic > bugIdx
+      || lastZero.all > bugIdx
+      || (!anySpecificFail && (lastZero.staging > bugIdx || lastZero.prod > bugIdx))
+      || (lastZero.staging > bugIdx && lastZero.prod > bugIdx);
+    if (!(cleanRecovered && zeroRecovered)) unresolved.add("generic");
+  }
+  return unresolved;
+}
+
+function hasUnresolvedQaBugsIn(text) {
+  return findUnresolvedQaBugEnvs(text).size > 0;
 }
 
 function proseConfirmsTargetPrMerged(text, { contractPrRef = null, threadPrRefs = [] } = {}) {
@@ -1498,9 +1570,10 @@ export function deriveGoalContract(
     ? (deployedAnyTargetNow ? (prHead ?? existingContract?.deployedPrHead ?? null) : (existingContract?.deployedPrHead ?? null))
     : null;
   const qaNotStartedNow = !reportStaleForCurrentContext && QA_NOT_STARTED_RE.test(latestReport);
-  const qaUnresolvedNow = !reportStaleForCurrentContext && hasUnresolvedQaBugsIn(latestReport);
+  const qaUnresolvedBugEnvs = !reportStaleForCurrentContext ? findUnresolvedQaBugEnvs(latestReport) : new Set();
+  const qaUnresolvedNow = qaUnresolvedBugEnvs.size > 0;
   const requiresProdTarget = Boolean(requiresProdDeploy || requiresProdQa);
-  const qaPassCheckNow = !reportStaleForCurrentContext && !deployRolledBackNow && !qaNotStartedNow && !qaUnresolvedNow
+  const qaPassCheckNow = !reportStaleForCurrentContext && !deployRolledBackNow && !qaNotStartedNow && !qaUnresolvedBugEnvs.has("generic")
     ? detectTargetEnvQaPass(latestReport, {
       requiresProdDeploy: requiresProdTarget,
       requiresStagingQa,
@@ -1534,7 +1607,7 @@ export function deriveGoalContract(
         : []));
   const invalidateAllQaNow = Boolean(
     qaNotStartedNow
-    || qaUnresolvedNow
+    || qaUnresolvedBugEnvs.has("generic")
     || DEPLOY_NOT_STARTED_RE.test(latestReport)
     || deployRolledBackNow
     || pr?.state === "OPEN"
@@ -1546,12 +1619,14 @@ export function deriveGoalContract(
   const mergedQaEnvsSet = new Set();
   if (!invalidateAllQaNow) {
     for (const env of prevQaEnvs) {
+      if (qaUnresolvedBugEnvs.has(env)) continue;
       if (!deploySatisfiedForEnv(env)) continue;
       if (redeployedWithoutQa && env === "prod" && deployedProdNow) continue;
       if (redeployedWithoutQa && env === "staging" && deployedStagingNow) continue;
       mergedQaEnvsSet.add(env);
     }
     for (const env of qaPassCheckNow.passedEnvs) {
+      if (qaUnresolvedBugEnvs.has(env)) continue;
       if (!deploySatisfiedForEnv(env)) continue;
       mergedQaEnvsSet.add(env);
     }
@@ -1560,7 +1635,7 @@ export function deriveGoalContract(
   const qaCoversRequiredEnvs = (requiresProdTarget || requiresStagingQa)
     ? ((!requiresProdTarget || mergedQaEnvsSet.has("prod")) && (!requiresStagingQa || mergedQaEnvsSet.has("staging")))
     : (qaPassCheckNow.passed || mergedQaEnvsSet.size > 0);
-  const qaConfirmed = !invalidateAllQaNow && deploySatisfiedForQa && qaCoversRequiredEnvs;
+  const qaConfirmed = !invalidateAllQaNow && !qaUnresolvedNow && deploySatisfiedForQa && qaCoversRequiredEnvs;
   const qaVerifiedEnv = qaConfirmed
     ? (qaPassCheckNow.env ?? (mergedQaEnvsSet.has("prod") ? "prod" : (mergedQaEnvsSet.has("staging") ? "staging" : null)))
     : null;
@@ -2353,14 +2428,17 @@ export function evaluateGoalCompletion(
       && !deployNotStarted
       && !prodDeployNegated;
     const qaNotStarted = !reportStaleForCurrentContext && Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText);
-    const hasUnresolvedQaBugs = !reportStaleForCurrentContext && Boolean(effectiveText) && hasUnresolvedQaBugsIn(effectiveText);
+    const evalQaBugEnvs = !reportStaleForCurrentContext && Boolean(effectiveText)
+      ? findUnresolvedQaBugEnvs(effectiveText)
+      : new Set();
+    const hasUnresolvedQaBugs = evalQaBugEnvs.size > 0;
     const evalRequiresProdQa = Boolean(contract.requiresProdDeploy || contract.requiresProdQa);
     const evalRequiresStagingQa = Boolean(contract.requiresStagingQa);
     const qaPassEval = !reportStaleForCurrentContext
       && !deployRolledBack
       && Boolean(effectiveText)
       && !qaNotStarted
-      && !hasUnresolvedQaBugs
+      && !evalQaBugEnvs.has("generic")
       ? detectTargetEnvQaPass(effectiveText, {
         requiresProdDeploy: evalRequiresProdQa,
         requiresStagingQa: evalRequiresStagingQa,
@@ -2369,7 +2447,7 @@ export function evaluateGoalCompletion(
           : ((contract.deployedEnv === "prod" || evalRequiresProdQa) ? "prod" : "staging")
       })
       : { passed: false, env: null, passedEnvs: [] };
-    const qaPassedNow = qaPassEval.passed;
+    const qaPassedNow = qaPassEval.passed && !hasUnresolvedQaBugs;
     const freshDeployUnverified = deployedNow && !qaPassedNow && (
       !contract.qaConfirmed
       || shortHash(JSON.stringify({ prHead: pr?.headOid ?? null, at: reportTimestampFor(thread) ?? null, report: effectiveText.slice(0, 300) })) !== contract.qaVerifiedDeployMarker
@@ -2380,8 +2458,8 @@ export function evaluateGoalCompletion(
         ? [contract.qaVerifiedEnv ?? (evalRequiresProdQa ? "prod" : "staging")]
         : []);
     const effectiveQaEnvs = new Set([
-      ...(!freshDeployUnverified ? persistedQaEnvs : []),
-      ...qaPassEval.passedEnvs
+      ...(!freshDeployUnverified ? persistedQaEnvs.filter((env) => !evalQaBugEnvs.has(env) && !evalQaBugEnvs.has("generic")) : []),
+      ...qaPassEval.passedEnvs.filter((env) => !evalQaBugEnvs.has(env) && !evalQaBugEnvs.has("generic"))
     ]);
     const qaCoversAllRequired = (evalRequiresProdQa || evalRequiresStagingQa)
       ? ((!evalRequiresProdQa || effectiveQaEnvs.has("prod")) && (!evalRequiresStagingQa || effectiveQaEnvs.has("staging")))

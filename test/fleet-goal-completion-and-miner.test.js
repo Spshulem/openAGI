@@ -6074,3 +6074,52 @@ test("PR #459 Round 69 regressions: ordered staging->prod pipeline completes sta
   assert.equal(vg2.verdict, "continue_goal");
   assert.equal(vg2.nextStage, "deploy");
 });
+
+test("PR #459 Round 70 regressions: per-environment QA failures invalidate cached pass for that environment and cannot be cleared by another environment's pass", () => {
+  // Codex exact repro: dual-env QA goal with cached staging pass, then "QA failed on staging. QA passed cleanly on production. 0 bugs remaining on production."
+  const dual1 = {
+    key: "paseo:srv_local.r70_env_qa_failure",
+    title: "Dual QA",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Run QA on the existing staging build and on the existing production build.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "QA passed cleanly on staging."
+  };
+  const c1 = deriveGoalContract(dual1);
+  assert.deepEqual(c1.qaVerifiedEnvs, ["staging"]);
+  assert.equal(c1.qaConfirmed, false);
+
+  const dual2 = {
+    ...dual1,
+    lastAgentAt: "2026-12-05T10:10:00.000Z",
+    lastAgentFull: "QA failed on staging. QA passed cleanly on production. 0 bugs remaining on production."
+  };
+  const c2 = deriveGoalContract(dual2, { existingContract: c1 });
+  assert.equal(c2.qaConfirmed, false, "production recovery must NOT clear an unresolved staging QA failure");
+  assert.deepEqual(c2.qaVerifiedEnvs, ["prod"], "failed staging QA must evict the earlier cached staging pass");
+  const v2 = evaluateGoalCompletion(c2, dual2);
+  assert.equal(v2.verdict, "continue_goal");
+  assert.equal(v2.nextStage, "fix_qa_bugs");
+
+  // Generic follow-up without re-verifying staging STILL cannot complete because staging pass was evicted!
+  const dual3 = {
+    ...dual1,
+    lastAgentAt: "2026-12-05T10:15:00.000Z",
+    lastAgentFull: "All requirements are complete."
+  };
+  const c3 = deriveGoalContract(dual3, { existingContract: c2 });
+  assert.equal(c3.qaConfirmed, false);
+  assert.notEqual(evaluateGoalCompletion(c3, dual3).verdict, "verified_done");
+
+  // Matching staging recovery completes the dual-environment goal cleanly.
+  const dual4 = {
+    ...dual1,
+    lastAgentAt: "2026-12-05T10:20:00.000Z",
+    lastAgentFull: "Fixed staging bug. QA passed cleanly on staging. 0 bugs remaining on staging."
+  };
+  const c4 = deriveGoalContract(dual4, { existingContract: c3 });
+  assert.equal(c4.qaConfirmed, true);
+  assert.deepEqual(c4.qaVerifiedEnvs, ["prod", "staging"]);
+  assert.equal(evaluateGoalCompletion(c4, dual4).verdict, "verified_done");
+});
