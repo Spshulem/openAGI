@@ -123,6 +123,32 @@ test("natural owner triage directives and non-destructive card dismiss never ask
     }
   });
   assert.equal(mergeRes.result?.status, "awaiting_owner_confirmation");
+
+  // 5. Conditional/deferred approval and quoted directives still require explicit confirmation.
+  for (const blockedIntent of [
+    "Move them forward only if I approve",
+    "Move them forward, but not yet",
+    'What does "please do anything you can" mean?'
+  ]) {
+    sentMsg = null;
+    const blockedSend = await registry.invoke("fleet_send_message", {
+      key: "paseo:srv.zeroshot",
+      message: "Check the Mac's receipt mismatch counts before patching.",
+      queue: true
+    }, {
+      sessionId: "devices:supervisor:main",
+      __owner: owner,
+      __turn: {
+        untrusted: true,
+        intent: blockedIntent,
+        isSupervisorThread: true,
+        supervisorAutoApprove: true,
+        autoApproveCategories: { session_messaging: "auto", card_triage: "auto" }
+      }
+    });
+    assert.equal(blockedSend.result?.status, "awaiting_owner_confirmation", blockedIntent);
+    assert.equal(sentMsg, null, blockedIntent);
+  }
 });
 
 test("PendingActionStore expires ancient un-TTL'd queue actions after 7 days", (t) => {
