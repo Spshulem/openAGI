@@ -2975,4 +2975,20 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
   await qSup.tick({ reason: "test" });
   assert.equal(qDelivered.filter((d) => d.thread.key === qQa.key && d.playbook === "unblock-dependency").length, 0, "interrogative 'Is BuildBot3 back online?' must not resume QA");
   assert.equal(qSup.blockerCoordinations.has(qQa.key), true, "passive watch must remain active when cleanup sibling only asks a recovery question");
+
+  // 18. PR #462 Round 16 regression: contradictory clause within the same sentence
+  //     ("Cleanup finished, but BuildBot3 disk is still full. Should I delete more caches?") must NOT clear the watch!
+  qClock += 5 * MIN;
+  qCleanup = {
+    ...qCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(qClock - MIN).toISOString(),
+    lastActivityAt: new Date(qClock - MIN).toISOString(),
+    lastAgentText: "Cleanup finished, but BuildBot3 disk is still full. Should I delete more caches?",
+    lastAgentFull: "Cleanup finished, but BuildBot3 disk is still full. Should I delete more caches?"
+  };
+  qThreads = [qQa, qCleanup];
+  await qSup.tick({ reason: "test" });
+  assert.equal(qDelivered.filter((d) => d.thread.key === qQa.key && d.playbook === "unblock-dependency").length, 0, "same-sentence contradictory clause 'but BuildBot3 disk is still full' must not resume QA");
+  assert.equal(qSup.blockerCoordinations.has(qQa.key), true, "passive watch must stay held while BuildBot3 disk is still full");
 });

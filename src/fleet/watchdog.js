@@ -133,7 +133,19 @@ export function replyClearedDependencyWithoutRelapse(depLine, text) {
   const s = String(text ?? "").trim();
   if (!s) return false;
   const dep = String(depLine ?? "");
-  const statements = s.split(/(?<=[.!?])\s+|\n+/).map((line) => line.trim()).filter(Boolean);
+  const rawSentences = s.split(/(?<=[.!?])\s+|\n+/).map((line) => line.trim()).filter(Boolean);
+  const statements = [];
+  for (const sent of rawSentences) {
+    if (sent.endsWith("?")) {
+      statements.push(sent);
+      continue;
+    }
+    const clauses = sent
+      .split(/(?<=;)\s+|\s*,\s*(?=(?:but|however|yet|though|although|while|still|and|except)\b)|\s+\b(?=(?:but|however)\b)/i)
+      .map((c) => c.trim())
+      .filter(Boolean);
+    statements.push(...clauses);
+  }
   let lastResolvedIdx = -1;
   for (let i = 0; i < statements.length; i += 1) {
     if (dependencyResolvedByLine(dep, statements[i])) lastResolvedIdx = i;
