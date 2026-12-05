@@ -2247,4 +2247,14 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
   const commaClassified = classifyThread(commaDisclaimerWait, { now: NOW });
   assert.equal(commaClassified.state, "waiting-ci", "disclaimer before comma must not negate peer wait");
   assert.equal(commaClassified.wait?.source, "peer");
+
+  // Explicit wait cancellation ("No longer waiting on it") clears the pending peer wait.
+  const explicitCancel = makeThread({
+    key: "paseo:srv.explicit-cancel",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "I was waiting on the remote-dev agent. No longer waiting on it. Next: run the check on #11155."
+  });
+  assert.notEqual(classifyThread(explicitCancel, { now: NOW }).wait?.source, "peer", "explicit wait cancellation must clear peer wait");
 });

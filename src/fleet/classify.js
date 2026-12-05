@@ -79,10 +79,16 @@ function splitPeerClauses(text) {
   return clauses;
 }
 
+const PEER_AGENT_CANCEL_WAIT_RE = /\b(?:no\s+longer\s+(?:waiting|blocked)|stopped\s+waiting|not\s+waiting(?:\s+(?:anymore|any\s+longer))?)\b/i;
+const PEER_AGENT_MODAL_OR_CONDITIONAL_RE = /(?:\b(?:until|will|if|unless|assuming|provided|should|would|could|might|may|must|probably|hopefully|soon|going\s+to|plan(?:s|ning)?\s+to|expected\s+to|supposed\s+to|likely\s+to|estimated\s+to)\b|['’]ll\b)/i;
+
 function isPeerWaitResolutionFragment(fragment) {
   const s = String(fragment ?? "").trim();
-  if (!s || PEER_AGENT_STILL_ACTIVE_RE.test(s) || PEER_AGENT_FUTURE_CONDITIONAL_RE.test(s)) return false;
-  if (/\bno\s+longer\s+(?:waiting|blocked)\b/i.test(s)) return true;
+  if (!s) return false;
+  if (PEER_AGENT_CANCEL_WAIT_RE.test(s) && !PEER_AGENT_MODAL_OR_CONDITIONAL_RE.test(s) && !PEER_AGENT_FUTURE_CONDITIONAL_RE.test(s)) {
+    return true;
+  }
+  if (PEER_AGENT_STILL_ACTIVE_RE.test(s) || PEER_AGENT_FUTURE_CONDITIONAL_RE.test(s)) return false;
   if (PEER_AGENT_NEGATED_RESOLVE_RE.test(s)) return false;
   return PEER_AGENT_RESOLVE_SUBJECT_RE.test(s) && PEER_AGENT_RESOLVE_VERB_RE.test(s);
 }
@@ -157,7 +163,7 @@ export function isWaitingOnPeerAgent(text) {
             }
           }
         }
-      } else if (/\bno\s+longer\s+(?:waiting|blocked)\b/i.test(clause) || PEER_AGENT_PLURAL_RESOLVE_RE.test(clause)) {
+      } else if (PEER_AGENT_PLURAL_RESOLVE_RE.test(clause) || (PEER_AGENT_CANCEL_WAIT_RE.test(clause) && !/\b(?:on|for)\s+it\b/i.test(clause))) {
         pendingPeers.clear();
       } else if (pendingPeers.size === 1) {
         pendingPeers.clear();
