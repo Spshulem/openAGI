@@ -2328,7 +2328,7 @@ export class FleetSupervisor {
     for (const item of items) {
       const blockedThread = item?.thread;
       const blockedKey = blockedThread?.key;
-      if (!blockedKey || seenCoordKeys.has(blockedKey)) continue;
+      if (!blockedKey || seenCoordKeys.has(blockedKey) || attempted.has(blockedKey)) continue;
       const isDependencySnag = item?.classified?.snag?.kind === "dependency-blocker";
       const isManagedInfraBlocked = item?.classified?.state === "infra-blocked"
         && (item?.classified?.infraKind === "bb3" || item?.classified?.infraKind === "disk-full");
