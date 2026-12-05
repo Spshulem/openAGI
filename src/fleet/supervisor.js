@@ -7458,6 +7458,7 @@ export class FleetSupervisor {
       }
       const answerStr = String(answer ?? "");
       const approvalNegatedPrefixRe = /\b(?:do\s+not|don['’]?t|never|not(?:\s+(?:yet|ready|able|going|willing))?(?:\s+to)?|cannot|can['’]?t|couldn['’]?t|won['’]?t|will\s+not|wouldn['’]?t|would\s+not|shouldn['’]?t|should\s+not|unable\s+to|refus(?:e|ing)\s+to|declin(?:e|ing)\s+to|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:to|before|on|for)|defer(?:ring)?|delay(?:ing)?|postpon(?:e|ing)|block(?:ing)?|prevent(?:ing)?|stop(?:ping)?|skip(?:ping)?|avoid(?:ing)?|cancel(?:ling|ing)?|deny(?:ing)?|reject(?:ing)?|no)\b/i;
+      const approvalNegatedSuffixRe = /\b(?:is\s+not|are\s+not|isn['’]?t|aren['’]?t|was\s+not|wasn['’]?t|not(?:\s+yet)?\s+(?:approved|authorized|permitted|allowed|ready|ok|okay|cleared|confirmed)|unapproved|unauthorized|denied|rejected|blocked|cancelled|canceled|aborted|deferred|postponed|held|on\s+hold|paused|stopped|skipped|vetoed|prohibited|forbidden|disallowed|(?:must|should|needs?\s+to)\s+wait)\b/i;
       const answerClauses = answerStr
         .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|although|while)\b\s*/i)
         .map((c) => c.trim())
@@ -7466,21 +7467,30 @@ export class FleetSupervisor {
         const m = targetRe.exec(clause);
         if (!m) return false;
         const before = clause.slice(0, m.index);
-        return !approvalNegatedPrefixRe.test(before);
+        const after = clause.slice(m.index + m[0].length);
+        return !approvalNegatedPrefixRe.test(before) && !approvalNegatedSuffixRe.test(after);
       });
+      const clauseDeniesAction = (clause, actionRe) => {
+        const m = actionRe.exec(clause);
+        if (!m) return false;
+        const before = clause.slice(0, m.index);
+        const after = clause.slice(m.index + m[0].length);
+        return approvalNegatedPrefixRe.test(before) || approvalNegatedSuffixRe.test(after);
+      };
+      const stagingAffirmative = answerClauses.some((clause) => /\bdeploy(?:ing|ment)?\b/i.test(clause) && /\bstaging\b/i.test(clause) && !clauseDeniesAction(clause, /\bdeploy(?:ing|ment)?\b/i));
       const deployDenied = answerClauses.some((clause) => {
-        const m = /\b(?:deploy(?:ing|ment)?|ship(?:ping)?|promote|release|approv(?:e|ing|al))\b/i.exec(clause);
-        if (m && approvalNegatedPrefixRe.test(clause.slice(0, m.index))) return true;
+        if (stagingAffirmative && /\bprod(?:uction)?\b/i.test(clause) && !/\bstaging\b/i.test(clause)) return false;
+        if (clauseDeniesAction(clause, /\b(?:deploy(?:ing|ment)?|ship(?:ping)?|promote|release|approv(?:e|ed|ing|al))\b/i)) return true;
         return /\bno\s+(?:deploy(?:ment)?|ship(?:ping)?|prod(?:uction)?\s+deploy(?:ment)?|approval)\b/i.test(clause);
       });
       const prodDeployDenied = deployDenied || answerClauses.some((clause) => {
         if (/\b(?:staging\s+only|only\s+(?:to\s+)?staging)\b/i.test(clause)) return true;
-        const m = /\bprod(?:uction)?\b/i.exec(clause);
-        return Boolean(m && approvalNegatedPrefixRe.test(clause.slice(0, m.index)));
+        return clauseDeniesAction(clause, /\bprod(?:uction)?\b/i);
       });
       const nonDeployContinueAffirmative = hasAffirmativeClause(/\b(?:resume|unblocked|keep\s+going|continue|retry|enable|submit|yes|go|approv(?:e|ed))\b/i);
       const deployAffirmative = !deployDenied && hasAffirmativeClause(/\bdeploy(?:ing|ment)?\b/i);
-      const hardRefusal = /\b(?:pause|stop|skip|later|no|dismiss|hold|keep\s+staged|cannot|can['’]?t|won['’]?t|unable\s+to|refus(?:e|ing)|declin(?:e|ing)|defer(?:ring)?|postpon(?:e|ing)|not\s+(?:yet|ready))\b/i.test(answerStr);
+      const hardRefusal = /\b(?:pause|stop|skip|later|no|dismiss|hold|keep\s+staged|cannot|can['’]?t|won['’]?t|unable\s+to|refus(?:e|ing)|declin(?:e|ing)|defer(?:ring)?|postpon(?:e|ing)|not\s+(?:yet|ready|approved|authorized)|unapproved|unauthorized|denied|rejected|vetoed)\b/i.test(answerStr)
+        && !stagingAffirmative;
       if (
         (Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:"))
         && (deployAffirmative || nonDeployContinueAffirmative)

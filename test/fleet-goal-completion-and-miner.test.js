@@ -5715,4 +5715,41 @@ test("PR #459 Round 64 regressions: store review-waiting rejects code review, ro
   assert.equal(cAfterRefusal.prodDeployAuthorized, false, "'I cannot approve deploying to production yet.' must never authorize prod deploy");
   assert.equal(cAfterRefusal.deployAuthorized, false, "'I cannot approve deploying to production yet.' must never authorize deploy");
   assert.equal(evaluateGoalCompletion(cAfterRefusal, prodGateThread, { pr: prMerged }).verdict, "awaiting_owner_gate");
+
+  // Round 65 P1: Action-first passive refusals ("Deployment to production is not approved.", "Production deployment is rejected.") must also be rejected!
+  for (const refusal of [
+    "Deployment to production is not approved.",
+    "Production deployment is rejected.",
+    "Deploy to production is on hold.",
+    "Deployment to production must wait."
+  ]) {
+    sup.applyOverride(
+      {
+        threadKey: prodGateThread.key,
+        dedupeKey: `goal-gate:${prodGateThread.key}:deploy_approval`,
+        meta: { goalContractId: cGate.id, ownerGate: "deploy_approval" },
+        body: "Ready to deploy to production and run QA?"
+      },
+      refusal
+    );
+    const cAfterPassiveRefusal = sup.goalContracts.syncThread(prodGateThread, { pr: prMerged });
+    assert.equal(cAfterPassiveRefusal.prodDeployAuthorized, false, `'${refusal}' must never authorize prod deploy`);
+    assert.equal(cAfterPassiveRefusal.deployAuthorized, false, `'${refusal}' must never authorize deploy`);
+    assert.equal(evaluateGoalCompletion(cAfterPassiveRefusal, prodGateThread, { pr: prMerged }).verdict, "awaiting_owner_gate");
+  }
+
+  // Positive passive approval ("Deployment to production is approved.") DOES authorize production deploy.
+  sup.applyOverride(
+    {
+      threadKey: prodGateThread.key,
+      dedupeKey: `goal-gate:${prodGateThread.key}:deploy_approval`,
+      meta: { goalContractId: cGate.id, ownerGate: "deploy_approval" },
+      body: "Ready to deploy to production and run QA?"
+    },
+    "Deployment to production is approved."
+  );
+  const cAfterApproval = sup.goalContracts.syncThread(prodGateThread, { pr: prMerged });
+  assert.equal(cAfterApproval.prodDeployAuthorized, true, "'Deployment to production is approved.' must authorize prod deploy");
+  assert.equal(cAfterApproval.deployAuthorized, true);
+  assert.equal(evaluateGoalCompletion(cAfterApproval, prodGateThread, { pr: prMerged }).nextStage, "deploy");
 });
