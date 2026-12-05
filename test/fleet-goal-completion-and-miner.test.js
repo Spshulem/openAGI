@@ -4402,3 +4402,78 @@ test("PR #459 Round 44 regressions: QA-only against existing production build re
   const vd2 = evaluateGoalCompletion(cd2, docTurn2, { pr: prMerged });
   assert.equal(vd2.verdict, "continue_goal", "'All checks are complete.' must not clear outstanding Documentation milestone");
 });
+
+test("PR #459 Round 45 regressions: object-qualified production deploy milestones stay owner-gated, staging QA invalidates on prod QA upgrade, and generically blocked bullets persist as open", () => {
+  const prMerged = { ref: "acme/app#496", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+
+  // 1. Object-qualified production deploy milestone ("- **Deploy backend to production:** pending.") stays blocked_on_owner under staging-only authorization!
+  const stagingOnlyProdMs = {
+    key: "paseo:srv_local.r45_obj_prod_ms",
+    title: "Staging deploy only",
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to staging only and QA.",
+    lastAgentFull: "- **Deploy backend to production:** pending."
+  };
+  const cObjProd = deriveGoalContract(stagingOnlyProdMs, { pr: prMerged });
+  assert.equal(cObjProd.deployAuthorized, true);
+  assert.equal(cObjProd.prodDeployAuthorized, false);
+  const prodMs = cObjProd.milestones.find((m) => /deploy backend to production/i.test(m.label));
+  assert.equal(prodMs?.approvalFlags?.prodDeploy, true, "object-qualified prod deploy milestone must set approvalFlags.prodDeploy");
+  const vObjProd = evaluateGoalCompletion(cObjProd, stagingOnlyProdMs, { pr: prMerged });
+  assert.equal(vObjProd.verdict, "blocked_on_owner", "staging-only permission must NOT authorize object-qualified production deploy milestone");
+
+  // 2. QA-only goal expanded from staging to production invalidates persisted staging qaConfirmed!
+  const qaExpand1 = {
+    key: "paseo:srv_local.r45_qa_env_expand",
+    title: "QA existing build",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Run QA on the existing staging build.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "QA passed cleanly on staging."
+  };
+  const cQa1 = deriveGoalContract(qaExpand1);
+  assert.equal(cQa1.qaConfirmed, true);
+  assert.equal(cQa1.qaVerifiedEnv, "staging");
+  assert.equal(evaluateGoalCompletion(cQa1, qaExpand1).verdict, "verified_done");
+
+  const qaExpand2 = {
+    ...qaExpand1,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "Now run QA on the existing production build.",
+    lastAgentAt: "2026-12-05T10:15:00.000Z",
+    lastAgentFull: "All checks are complete."
+  };
+  const cQa2 = deriveGoalContract(qaExpand2, { existingContract: cQa1 });
+  assert.equal(cQa2.requiresProdQa, true);
+  assert.equal(cQa2.qaConfirmed, false, "expanding QA goal to production must invalidate prior staging qaConfirmed");
+  assert.equal(cQa2.qaVerifiedEnv, null);
+  assert.notEqual(evaluateGoalCompletion(cQa2, qaExpand2).verdict, "verified_done");
+
+  const qaExpand3 = {
+    ...qaExpand2,
+    lastAgentAt: "2026-12-05T10:25:00.000Z",
+    lastAgentFull: "QA passed cleanly on production."
+  };
+  const cQa3 = deriveGoalContract(qaExpand3, { existingContract: cQa2 });
+  assert.equal(cQa3.qaConfirmed, true);
+  assert.equal(cQa3.qaVerifiedEnv, "prod");
+  assert.equal(evaluateGoalCompletion(cQa3, qaExpand3).verdict, "verified_done");
+
+  // 3. Generically blocked bullet ("- **Documentation:** blocked on a missing generated schema.") persists as open across subsequent reports!
+  const blockedBullet1 = {
+    key: "paseo:srv_local.r45_generic_blocked_bullet",
+    title: "Ship with docs",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging, QA, and finish documentation.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging.\n- **Documentation:** blocked on a missing generated schema."
+  };
+  const cBlk1 = deriveGoalContract(blockedBullet1, { pr: prMerged });
+  assert.equal(cBlk1.milestones.find((m) => m.label === "Documentation")?.status, "open", "generically blocked bullet must classify as open");
+  assert.equal(evaluateGoalCompletion(cBlk1, blockedBullet1, { pr: prMerged }).verdict, "continue_goal");
+
+  const blockedBullet2 = { ...blockedBullet1, lastAgentFull: "QA passed cleanly on staging." };
+  const cBlk2 = deriveGoalContract(blockedBullet2, { existingContract: cBlk1, pr: prMerged });
+  assert.equal(cBlk2.milestones.find((m) => m.label === "Documentation")?.status, "open", "generically blocked bullet must remain open when omitted from later report");
+  assert.equal(evaluateGoalCompletion(cBlk2, blockedBullet2, { pr: prMerged }).verdict, "continue_goal");
+});

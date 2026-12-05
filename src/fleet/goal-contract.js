@@ -25,17 +25,34 @@ const FEATURE_FLAG_RE = /\b(?:feature\s+flag|flag\s+(?:rollout|enablement|change
 const RESEARCH_RE = /\b(?:research|comparison\s+guide|audit\s+report|roadmap\s+report|patentability|draft\s+doc|spec\s+review|investigat(?:e|ion))\b/i;
 const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|add\s+(?:support|feature|test)|bug\b|branch\b|merge\b)\b/i;
 
-const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it\b|(?:(?:the|our|this)\s+)?(?:(?:app|backend|frontend|service|server|api|worker|fix|changes|build|branch|release)\s+)?(?:to\s+staging|to\s+prod(?:uction)?|(?:and|&)\s+qa|(?:and|&)\s+verify))|ship\s+(?:and|&)\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
-const AUTHORIZED_PROD_DEPLOY_RE = /\b(?:deploy\s+(?:(?:it|(?:(?:the|our|this)\s+)?(?:app|backend|frontend|service|server|api|worker|fix|changes|build|branch|release))\s+)?to\s+prod(?:uction)?|ship\s+(?:(?:it|(?:(?:the|our|this)\s+)?(?:app|backend|frontend|service|server|api|worker|fix|changes|build|branch|release))\s+)?to\s+prod(?:uction)?|promote\s+(?:(?:it|(?:(?:the|our|this)\s+)?(?:app|backend|frontend|service|server|api|worker|fix|changes|build|branch|release))\s+)?to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b/i;
-const PROD_DEPLOY_TARGET_RE = /\b(?:deploy(?:\s+(?:it|(?:(?:the|our|this)\s+)?(?:app|backend|frontend|service|server|api|worker|fix|changes|build|branch|release)))?\s+to\s+prod(?:uction)?|ship(?:\s+(?:it|(?:(?:the|our|this)\s+)?(?:app|backend|frontend|service|server|api|worker|fix|changes|build|branch|release)))?\s+to\s+prod(?:uction)?|promote(?:\s+(?:it|(?:(?:the|our|this)\s+)?(?:app|backend|frontend|service|server|api|worker|fix|changes|build|branch|release)))?\s+to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b/i;
+const DEPLOY_OBJ_WORD = String.raw`(?!to\b|staging\b|and\b|or\b|but\b|before\b|after\b|not\b|never\b|without\b|only\b|for\b|on\b|in\b)[a-z0-9][a-z0-9_.-]{0,32}`;
+const DEPLOY_OBJ_PHRASE = String.raw`(?:\s+${DEPLOY_OBJ_WORD}){1,4}`;
+const AUTHORIZED_DEPLOY_RE = new RegExp(
+  String.raw`\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it\b|(?:to\s+staging|to\s+prod(?:uction)?|(?:and|&)\s+qa|(?:and|&)\s+verify)|${DEPLOY_OBJ_WORD}(?:\s+${DEPLOY_OBJ_WORD}){0,3}\s+(?:to\s+staging|to\s+prod(?:uction)?|(?:and|&)\s+qa|(?:and|&)\s+verify))|ship\s+(?:and|&)\s+verify|deploy\s+all|deploy\s+v\d+)\b`,
+  "i"
+);
+const AUTHORIZED_PROD_DEPLOY_RE = new RegExp(
+  String.raw`\b(?:(?:deploy|ship|promote|release)(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b`,
+  "i"
+);
+const PROD_DEPLOY_TARGET_RE = new RegExp(
+  String.raw`\b(?:(?:deploy|ship|promote|release)(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b`,
+  "i"
+);
 const PROD_TARGET_EXCLUDED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|skip|avoid|not\s+to|no\s+prod(?:uction)?|staging\s+only|only\s+(?:to\s+)?staging)\b/i;
 const STAGING_ONLY_SCOPE_RE = /\b(?:staging\s+only|only\s+(?:to\s+)?staging|(?:do\s+not|don['’]?t|never|without|hold(?:\s+off\s+on)?|skip)\s+(?:deploy(?:ing)?\s+(?:it\s+)?to\s+|ship(?:ping)?\s+(?:it\s+)?to\s+|promote\s+(?:it\s+)?to\s+)?prod(?:uction)?|no\s+prod(?:uction)?\s+deploy(?:ment)?)\b/i;
 const APPROVAL_DEPENDENT_PREFIX_RE = /\b(?:not(?:\s+yet)?|no\s+(?:specific\s+)?|never|do\s+not|don['’]?t|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:for|to|before)|before\s+(?:request(?:ing)?|ask(?:ing)?|seek(?:ing)?|getting|any)?|request(?:ing)?\s+(?:my\s+|your\s+|owner\s+)?(?:approval|sign-?off|permission)|ask(?:ing)?\s+(?:me|owner)\s+(?:before|to|for)|only\s+after|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off))\b/i;
 const APPROVAL_DEPENDENT_SUFFIX_RE = /\b(?:only\s+(?:after|if|once|when)\s+(?:i|you|owner)\s+(?:approve|confirm|sign\s+off|say\s+so)|after\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|once\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|(?:still\s+)?requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|with\s+(?:my\s+|owner\s+)?approval\s+first|if\s+(?:i|owner)\s+approve)\b/i;
 const WORKFLOW_PROHIBITED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|no\s+(?:specific\s+)?|skip|avoid|not\s+to)\b/i;
 const OWNER_BLOCKER_NEGATED_PREFIX_RE = /\b(?:no(?!-go\b)|not(?:\s+any)?|none|zero|without|never|neither|no\s+longer|doesn['’]?t\s+need|does\s+not\s+need|don['’]?t\s+need|do\s+not\s+need)\s+(?:[a-z]+\s+){0,3}$/i;
-const DEPLOY_MILESTONE_RE = /\b(?:deploy(?:ment|ing)?|redeploy(?:ment|ing)?|ship(?:ping)?\s+to\s+(?:staging|prod(?:uction)?|live)|promote\s+to\s+(?:staging|prod(?:uction)?)|rollout)\b/i;
-const PROD_DEPLOY_MILESTONE_RE = /\b(?:prod(?:uction)?\s+(?:deploy(?:ment)?|release|launch)|deploy(?:ment|ing)?\s+(?:to\s+)?prod(?:uction)?|ship(?:ping)?\s+to\s+prod(?:uction)?|promote\s+to\s+prod(?:uction)?)\b/i;
+const DEPLOY_MILESTONE_RE = new RegExp(
+  String.raw`\b(?:deploy(?:ment|ing)?|redeploy(?:ment|ing)?|(?:ship(?:ping)?|promot(?:e|ing)|releas(?:e|ing))(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+(?:staging|prod(?:uction)?|live)|rollout)\b`,
+  "i"
+);
+const PROD_DEPLOY_MILESTONE_RE = new RegExp(
+  String.raw`\b(?:prod(?:uction)?\s+(?:deploy(?:ment)?|release|launch)|(?:deploy(?:ment|ing)?|redeploy(?:ment|ing)?)\s+(?:to\s+)?prod(?:uction)?|(?:deploy(?:ment|ing)?|redeploy(?:ment|ing)?|ship(?:ping)?|promot(?:e|ing)|releas(?:e|ing))(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+prod(?:uction)?)\b`,
+  "i"
+);
 const NON_DEPLOY_PROD_REDLINE_RE = /\b(?:live\s+(?:db|database)\s+migration|submit\s+(?:build\s+|app\s+)?for\s+(?:app\s+store\s+)?review)\b/i;
 const GLOBAL_ROLLOUT_MILESTONE_RE = /\b(?:(?:enable|turn\s+on|roll\s*out|launch)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)|global\s+(?:feature\s+)?(?:flag\s+)?(?:rollout|enablement|launch))\b/i;
 const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|(?:do\s+not|don['’]?t|never)\s+(?:merge|deploy|ship)|without\s+(?:merging|deploying)|hold\s+(?:deploy(?:ment)?|off\s+on\s+deploy(?:ing|ment)?)|wait(?:ing)?\s+(?:for\s+(?:my\s+|owner\s+)?(?:approval|sign-?off|permission)\s+)?(?:to|before)\s+deploy(?:ing)?|deploy(?:\s+(?:it|this|to\s+(?:staging|prod(?:uction)?)))?\s+only\s+(?:after|if|once|when)\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off))\b/i;
@@ -259,10 +276,11 @@ function hasUnfinishedProseStatus(text) {
   return false;
 }
 
-function hasTargetEnvQaPass(text, { requiresProdDeploy = false } = {}) {
+function detectTargetEnvQaPass(text, { requiresProdDeploy = false, defaultEnv = "staging" } = {}) {
   const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
   let lastPassIdx = -1;
   let lastInvalidIdx = -1;
+  let lastPassEnv = null;
   for (let i = 0; i < sentences.length; i += 1) {
     const sentence = sentences[i];
     if (!QA_PASSED_RE.test(sentence)) continue;
@@ -280,8 +298,17 @@ function hasTargetEnvQaPass(text, { requiresProdDeploy = false } = {}) {
       continue;
     }
     lastPassIdx = i;
+    lastPassEnv = PROD_QA_QUALIFIER_RE.test(sentence)
+      ? "prod"
+      : (STAGING_QA_QUALIFIER_RE.test(sentence) ? "staging" : defaultEnv);
   }
-  return lastPassIdx >= 0 && lastPassIdx > lastInvalidIdx;
+  return lastPassIdx >= 0 && lastPassIdx > lastInvalidIdx
+    ? { passed: true, env: lastPassEnv ?? defaultEnv }
+    : { passed: false, env: null };
+}
+
+function hasTargetEnvQaPass(text, { requiresProdDeploy = false } = {}) {
+  return detectTargetEnvQaPass(text, { requiresProdDeploy }).passed;
 }
 
 function reportDigestFor(thread, latestReport) {
@@ -384,9 +411,10 @@ export function extractMilestonesFromText(text) {
     const doneAffirmative = hasAffirmativeSentenceMatch(rawDetail, DONE_MILESTONE_SIGNAL_RE, DONE_MILESTONE_NEGATED_PREFIX_RE);
     const doneNegated = DONE_MILESTONE_SIGNAL_RE.test(rawDetail) && !doneAffirmative;
     const hasOpenStatus = OPEN_MILESTONE_STATUS_RE.test(rawDetail) && !NEGATED_OPEN_STATUS_RE.test(rawDetail);
+    const hasGenericBlocker = hasAffirmativeSentenceMatch(rawDetail, GENERIC_BLOCKED_RE, OWNER_BLOCKER_NEGATED_PREFIX_RE);
     let status = "noted";
     if (hasAffirmativeOwnerBlocker(rawDetail)) status = "blocked_on_owner";
-    else if (frac.hasPartial || doneNegated || OPEN_MILESTONE_SIGNAL_RE.test(rawDetail) || hasOpenStatus) status = "open";
+    else if (frac.hasPartial || doneNegated || OPEN_MILESTONE_SIGNAL_RE.test(rawDetail) || hasOpenStatus || hasGenericBlocker) status = "open";
     else if (frac.hasFull || doneAffirmative) status = "done";
 
     const approvalFlags = computeMilestoneApprovalFlags(label, rawDetail);
@@ -742,10 +770,14 @@ export function deriveGoalContract(
     : null;
   const qaNotStartedNow = !reportStaleForCurrentContext && QA_NOT_STARTED_RE.test(latestReport);
   const qaUnresolvedNow = !reportStaleForCurrentContext && hasUnresolvedQaBugsIn(latestReport);
-  const qaPassedNow = !reportStaleForCurrentContext
-    && hasTargetEnvQaPass(latestReport, { requiresProdDeploy: Boolean(requiresProdDeploy || requiresProdQa) })
-    && !qaNotStartedNow
-    && !qaUnresolvedNow;
+  const requiresProdTarget = Boolean(requiresProdDeploy || requiresProdQa);
+  const qaPassCheckNow = !reportStaleForCurrentContext && !qaNotStartedNow && !qaUnresolvedNow
+    ? detectTargetEnvQaPass(latestReport, {
+      requiresProdDeploy: requiresProdTarget,
+      defaultEnv: (deployedEnv === "prod" || requiresProdTarget) ? "prod" : "staging"
+    })
+    : { passed: false, env: null };
+  const qaPassedNow = qaPassCheckNow.passed;
   const currentDeployMarker = deployedNow
     ? shortHash(JSON.stringify({ prHead, at: thread?.lastAgentAt ?? null, report: latestReport.slice(0, 300) }))
     : (goalChanged || reportPreDatesPrHead || prHeadChangedSinceDeploy ? null : (existingContract?.lastDeployMarker ?? null));
@@ -756,9 +788,19 @@ export function deriveGoalContract(
     deployedNow && !qaPassedNow && currentDeployMarker !== (goalChanged ? null : existingContract?.qaVerifiedDeployMarker)
   );
   const deploySatisfiedForQa = !requiresDeploy || deployedConfirmed;
+  const prevQaEnv = existingContract?.qaVerifiedEnv
+    ?? (existingContract?.qaConfirmed
+      ? ((existingContract?.requiresProdDeploy || existingContract?.requiresProdQa || existingContract?.deployedEnv === "prod") ? "prod" : "staging")
+      : null);
+  const prevQaSatisfiesEnv = Boolean(
+    existingContract?.qaConfirmed && (!requiresProdTarget || prevQaEnv === "prod")
+  );
   const qaConfirmed = (qaNotStartedNow || qaUnresolvedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN" || prHeadChangedSinceQa || prHeadChangedSinceDeploy || redeployedWithoutQa || reportStaleForCurrentContext)
     ? false
-    : Boolean((qaPassedNow && deploySatisfiedForQa) || (!goalChanged && existingContract?.qaConfirmed && deploySatisfiedForQa));
+    : Boolean((qaPassedNow && deploySatisfiedForQa) || (!goalChanged && prevQaSatisfiesEnv && deploySatisfiedForQa));
+  const qaVerifiedEnv = qaConfirmed
+    ? (qaPassedNow ? qaPassCheckNow.env : prevQaEnv)
+    : null;
   const qaVerifiedDeployMarker = qaConfirmed
     ? (qaPassedNow ? currentDeployMarker : (existingContract?.qaVerifiedDeployMarker ?? currentDeployMarker))
     : null;
@@ -1028,6 +1070,7 @@ export function deriveGoalContract(
     deployedPrHead,
     lastDeployMarker: currentDeployMarker,
     qaConfirmed,
+    qaVerifiedEnv,
     qaVerifiedDeployMarker,
     qaVerifiedPrHead,
     globalRolloutConfirmed,
@@ -1353,8 +1396,11 @@ export function evaluateGoalCompletion(
       !contract.qaConfirmed
       || shortHash(JSON.stringify({ prHead: pr?.headOid ?? null, at: thread?.lastAgentAt ?? null, report: effectiveText.slice(0, 300) })) !== contract.qaVerifiedDeployMarker
     );
+    const qaEnvMatchesTarget = !(contract.requiresProdDeploy || contract.requiresProdQa)
+      || !contract.qaVerifiedEnv
+      || contract.qaVerifiedEnv === "prod";
     const qaVerified = !reportStaleForCurrentContext
-      && (qaPassedNow || (Boolean(contract.qaConfirmed) && !freshDeployUnverified))
+      && (qaPassedNow || (Boolean(contract.qaConfirmed) && qaEnvMatchesTarget && !freshDeployUnverified))
       && !qaNotStarted
       && !hasUnresolvedQaBugs;
 
@@ -1907,6 +1953,7 @@ export class GoalContractStore {
       prHead: pr?.headOid ?? null,
       deployedConfirmed: Boolean(derived.deployedConfirmed),
       qaConfirmed: Boolean(derived.qaConfirmed),
+      qaVerifiedEnv: derived.qaVerifiedEnv ?? null,
       doneMilestones: derived.milestones.filter((m) => m.status === "done").map((m) => m.label).sort()
     }));
     if (existing?.lastProgressDigest && existing.lastProgressDigest !== progressDigest) {

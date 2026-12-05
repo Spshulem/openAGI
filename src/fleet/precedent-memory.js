@@ -34,7 +34,7 @@ export const HARD_RED_LINE_RULES = Object.freeze([
   {
     id: "prod_deploy_or_release",
     label: "Production deploy or public store release requires owner sign-off",
-    pattern: /\b(?:deploy\s+(?:to\s+)?prod(?:uction)?|promote\s+to\s+prod(?:uction)?|release\s+to\s+prod(?:uction)?|submit\s+(?:build\s+|app\s+)?for\s+(?:app\s+store\s+)?review|publish\s+release\s+to\s+production|live\s+(?:db|database)\s+migration)\b/i
+    pattern: /\b(?:deploy(?:ing)?\s+(?:to\s+)?prod(?:uction)?|(?:deploy(?:ing)?|redeploy(?:ing)?|promot(?:e|ing)|releas(?:e|ing)|ship(?:ping)?)(?:\s+(?!to\b|staging\b|and\b|or\b|but\b|before\b|after\b|not\b|never\b|without\b|only\b|for\b|on\b|in\b)[a-z0-9][a-z0-9_.-]{0,32}){1,4}\s+to\s+prod(?:uction)?|promote\s+to\s+prod(?:uction)?|release\s+to\s+prod(?:uction)?|submit\s+(?:build\s+|app\s+)?for\s+(?:app\s+store\s+)?review|publish\s+release\s+to\s+production|live\s+(?:db|database)\s+migration)\b/i
   },
   {
     id: "external_customer_or_team_send",
