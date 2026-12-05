@@ -12,6 +12,7 @@ import { FleetSupervisor } from "../src/fleet/supervisor.js";
 import { createFleetRoute } from "../src/fleet/routes.js";
 import { GithubThrottle } from "../src/fleet/github-throttle.js";
 import { MergeAttempts, mergeAttemptKey } from "../src/fleet/merge-attempts.js";
+import { normalizePreferences } from "../src/fleet/preferences.js";
 
 const REPO = "acme/webapp";
 const PR = `${REPO}#42`;
@@ -375,6 +376,49 @@ test("with manual_confirm and admin merge off, Merge on a review-blocked PR says
     assert.match(String(attempt?.detail ?? ""), /review/i);
     assert.ok(t.actions().some((a) => a.prRef === PR && a.status !== "done"), "the refusal is in the action log");
     assert.equal(t.supervisor.store.question(t.ready.id).status, "open", "the card stays for the owner's decision");
+  } finally {
+    t.cleanup();
+  }
+});
+
+// The owner's live policy since 2026-12-05: mergePolicy admin_when_owner_approves
+// (allowAdminMergeOnOwnerApproval kept in sync). His own Merge on a PR that only
+// lacks the required review runs the guarded admin path once: full preflight,
+// only the review waived, one GitHub merge however many clicks, logged as an
+// admin merge, and every card for the PR cleared.
+test("with admin_when_owner_approves, rapid Merge clicks on a review-blocked PR make one guarded admin merge", async () => {
+  const gh = fakeGh({ view: { mergeStateStatus: "BLOCKED", reviewDecision: "REVIEW_REQUIRED" } });
+  const t = twoCards(gh);
+  try {
+    t.supervisor.store.savePreferences(normalizePreferences({ ...t.supervisor.store.preferences(), mergePolicy: "admin_when_owner_approves", allowAdminMergeOnOwnerApproval: true }));
+    gh.hold();
+    const clicks = [t.ready.id, t.reconciled.id, t.ready.id].map((id) => t.supervisor.actCard(id, { op: "merge", actor: "owner" }));
+    await new Promise((resolve) => setImmediate(resolve));
+    gh.release();
+    const results = await Promise.all(clicks);
+    const merges = gh.merges();
+    assert.equal(merges.length, 1, "one merge reached GitHub");
+    assert.ok(merges[0].includes("--admin"), "only the required review is waived, via --admin");
+    assert.ok(results.every((r) => r.ok === true), JSON.stringify(results.map((r) => [r.status, r.detail])));
+    const logged = t.actions("pr-admin-merge");
+    assert.equal(logged.length, 1, "one admin merge in the action log");
+    assert.equal(logged[0].clicks, 3);
+    assert.notEqual(t.supervisor.store.question(t.ready.id).status, "open");
+    assert.notEqual(t.supervisor.store.question(t.reconciled.id).status, "open");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("with admin_when_owner_approves, failing CI is still never waived", async () => {
+  const gh = fakeGh({ view: { mergeStateStatus: "BLOCKED", reviewDecision: "REVIEW_REQUIRED", statusCheckRollup: [{ name: "test", status: "COMPLETED", conclusion: "FAILURE" }] } });
+  const t = twoCards(gh);
+  try {
+    t.supervisor.store.savePreferences(normalizePreferences({ ...t.supervisor.store.preferences(), mergePolicy: "admin_when_owner_approves", allowAdminMergeOnOwnerApproval: true }));
+    const result = await t.supervisor.actCard(t.ready.id, { op: "merge", actor: "owner" });
+    assert.equal(result.ok, false);
+    assert.equal(gh.merges().length, 0, "nothing merged over failing CI");
+    assert.equal(t.cardFor(t.ready.id)?.mergeAttempt?.status, "halted", "the refusal stays on the card");
   } finally {
     t.cleanup();
   }
