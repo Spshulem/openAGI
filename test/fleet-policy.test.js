@@ -2257,4 +2257,16 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
     lastAgentText: "I was waiting on the remote-dev agent. No longer waiting on it. Next: run the check on #11155."
   });
   assert.notEqual(classifyThread(explicitCancel, { now: NOW }).wait?.source, "peer", "explicit wait cancellation must clear peer wait");
+
+  // Completed peer followed by CI wait ("CI is running. I'll continue when it finishes.") stays a CI text wait, not peer wait.
+  const completedPeerThenCi = makeThread({
+    key: "paseo:srv.completed-peer-ci",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "The review agent completed its work. CI is running. I'll continue when it finishes."
+  });
+  const ciWaitClassified = classifyThread(completedPeerThenCi, { now: NOW });
+  assert.equal(ciWaitClassified.state, "waiting-ci");
+  assert.equal(ciWaitClassified.wait?.source, "text", "pronoun wait after completed peer + CI must stay a CI text wait");
 });

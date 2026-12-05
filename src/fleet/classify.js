@@ -99,7 +99,7 @@ export function isWaitingOnPeerAgent(text) {
   const clauses = splitPeerClauses(s);
   const pendingPeers = new Set();
   let lastPeerId = null;
-  const mentionsPeerAgent = PEER_AGENT_MENTION_RE.test(s);
+  let activePeerAntecedent = null;
   const pronounWaitRe = /\b(?:once|when)\s+it\s+(?:reports?|finishes?|completes?|clears?|notifies?\s+me|tells?\s+me)\b/i;
 
   for (let i = 0; i < clauses.length; i += 1) {
@@ -112,7 +112,7 @@ export function isWaitingOnPeerAgent(text) {
         break;
       }
     }
-    if (!matched && mentionsPeerAgent) {
+    if (!matched && activePeerAntecedent) {
       matched = pronounWaitRe.exec(clause);
     }
     if (matched) {
@@ -136,40 +136,52 @@ export function isWaitingOnPeerAgent(text) {
         if (extraId && !peerIds.includes(extraId)) peerIds.push(extraId);
         restTail = restTail.slice(cm[0].length);
       }
-      const addedPeers = peerIds.length > 0 ? peerIds : [lastPeerId ?? "__generic__"];
+      const addedPeers = peerIds.length > 0 ? peerIds : [activePeerAntecedent ?? lastPeerId ?? "__generic__"];
       for (const peerId of addedPeers) {
         pendingPeers.add(peerId);
         lastPeerId = peerId;
+        activePeerAntecedent = peerId;
       }
       if (isPeerWaitResolutionFragment(restTail)) {
         for (const peerId of addedPeers) pendingPeers.delete(peerId);
+        if (pendingPeers.size === 0) activePeerAntecedent = null;
       }
       continue;
     }
-    if (pendingPeers.size > 0 && isPeerWaitResolutionFragment(clause)) {
-      const resolvedIds = extractAllPeerIdentities(clause).filter((id) => !PEER_AGENT_GENERIC_ONLY_RE.test(id));
-      if (resolvedIds.length > 0) {
-        for (const resolvedId of resolvedIds) {
-          const specificMatches = [...pendingPeers].filter(
-            (p) => p !== "__generic__"
-              && !PEER_AGENT_GENERIC_ONLY_RE.test(p)
-              && (p === resolvedId || p.endsWith(` ${resolvedId}`) || resolvedId.endsWith(` ${p}`))
-          );
-          if (specificMatches.length > 0) {
-            for (const p of specificMatches) pendingPeers.delete(p);
-          } else {
-            for (const p of [...pendingPeers]) {
-              if (p === "__generic__" || PEER_AGENT_GENERIC_ONLY_RE.test(p)) pendingPeers.delete(p);
+    if (isPeerWaitResolutionFragment(clause)) {
+      if (pendingPeers.size > 0) {
+        const resolvedIds = extractAllPeerIdentities(clause).filter((id) => !PEER_AGENT_GENERIC_ONLY_RE.test(id));
+        if (resolvedIds.length > 0) {
+          for (const resolvedId of resolvedIds) {
+            const specificMatches = [...pendingPeers].filter(
+              (p) => p !== "__generic__"
+                && !PEER_AGENT_GENERIC_ONLY_RE.test(p)
+                && (p === resolvedId || p.endsWith(` ${resolvedId}`) || resolvedId.endsWith(` ${p}`))
+            );
+            if (specificMatches.length > 0) {
+              for (const p of specificMatches) pendingPeers.delete(p);
+            } else {
+              for (const p of [...pendingPeers]) {
+                if (p === "__generic__" || PEER_AGENT_GENERIC_ONLY_RE.test(p)) pendingPeers.delete(p);
+              }
             }
           }
+        } else if (PEER_AGENT_PLURAL_RESOLVE_RE.test(clause) || (PEER_AGENT_CANCEL_WAIT_RE.test(clause) && !/\b(?:on|for)\s+it\b/i.test(clause))) {
+          pendingPeers.clear();
+        } else if (pendingPeers.size === 1) {
+          pendingPeers.clear();
+        } else if (lastPeerId) {
+          pendingPeers.delete(lastPeerId);
         }
-      } else if (PEER_AGENT_PLURAL_RESOLVE_RE.test(clause) || (PEER_AGENT_CANCEL_WAIT_RE.test(clause) && !/\b(?:on|for)\s+it\b/i.test(clause))) {
-        pendingPeers.clear();
-      } else if (pendingPeers.size === 1) {
-        pendingPeers.clear();
-      } else if (lastPeerId) {
-        pendingPeers.delete(lastPeerId);
       }
+      activePeerAntecedent = pendingPeers.size > 0 ? [...pendingPeers].at(-1) : null;
+      continue;
+    }
+    const mentionedPeers = extractAllPeerIdentities(clause);
+    if (mentionedPeers.length > 0) {
+      activePeerAntecedent = mentionedPeers.at(-1);
+    } else if (WAITING_PATTERNS.some((pattern) => pattern.test(clause))) {
+      activePeerAntecedent = null;
     }
   }
   return pendingPeers.size > 0;
