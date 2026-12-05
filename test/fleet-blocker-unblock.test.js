@@ -2829,4 +2829,20 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
   await urSup.tick({ reason: "test" });
   assert.equal(urDelivered.filter((d) => d.thread.key === urQa.key && d.playbook === "unblock-dependency").length, 0, "unrelated 'Main is now green.' must not release disk-blocked dependent");
   assert.equal(urSup.blockerCoordinations.has(urQa.key), true, "passive watch must stay held when sibling only cleared an unrelated workstream");
+
+  // 15. PR #462 Round 13 regression: explicit disk recovery followed by an UNRELATED blocker
+  //     ("Main remains red. Should I tackle main recovery next?") still resumes the disk-blocked QA dependent!
+  urClock += 5 * MIN;
+  urCleanup = {
+    ...urCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(urClock - MIN).toISOString(),
+    lastActivityAt: new Date(urClock - MIN).toISOString(),
+    lastAgentText: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again. Main remains red. Should I tackle main recovery next?",
+    lastAgentFull: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again. Main remains red. Should I tackle main recovery next?"
+  };
+  urThreads = [urQa, urCleanup];
+  await urSup.tick({ reason: "test" });
+  assert.equal(urDelivered.filter((d) => d.thread.key === urQa.key && d.playbook === "unblock-dependency").length, 1, "completed disk recovery must resume QA even when sibling mentions unrelated red main");
+  assert.equal(urSup.blockerCoordinations.has(urQa.key), false, "passive watch must clear once disk recovery succeeds");
 });

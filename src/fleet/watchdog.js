@@ -126,16 +126,50 @@ export function dependencyResolvedByLine(depLine, line) {
 export function replyClearedDependencyWithoutRelapse(depLine, text) {
   const s = String(text ?? "").trim();
   if (!s) return false;
+  const dep = String(depLine ?? "");
   const statements = s.split(/(?<=[.!?])\s+|\n+/).map((line) => line.trim()).filter(Boolean);
   let lastResolvedIdx = -1;
   for (let i = 0; i < statements.length; i += 1) {
-    if (dependencyResolvedByLine(depLine, statements[i])) lastResolvedIdx = i;
+    if (dependencyResolvedByLine(dep, statements[i])) lastResolvedIdx = i;
   }
   if (lastResolvedIdx < 0) return false;
   const relapseRe = /\b(?:blocked\s+again|still\s+blocked|remains?\s+blocked|(?:disk\s+)?cleanup\s+(?:is\s+)?(?:blocked|paused)|disk\s+(?:is\s+)?(?:still\s+)?full|out\s+of\s+(?:disk\s+)?space)\b/i;
+  const depPrNums = [...new Set([
+    ...[...dep.matchAll(/#(\d{1,7})\b/g)].map((m) => m[1]),
+    ...[...dep.matchAll(/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/(\d{1,7})\b/gi)].map((m) => m[1])
+  ])];
+  const depIsHostDisk = HOST_OR_DISK_BLOCKER_RE.test(dep);
+  const depIsMain = /\b(?:(?:origin\/)?main|master|default\s+branch|red\s+main)\b/i.test(dep);
+  const depIsInfraIac = /\b(?:pulumi|terraform)\b/i.test(dep);
+  const stmtMatchesWatchedDomain = (stmt) => {
+    if (depPrNums.length > 0) {
+      const mentionsSamePr = depPrNums.some((num) => new RegExp(`(?:#${num}\\b|\\bpr\\s*#?${num}\\b|/pull/${num}\\b)`, "i").test(stmt));
+      const mentionsOtherPr = /(?:#\d{1,7}\b|\bpr\s*#?\d{1,7}\b|\/pull\/\d{1,7}\b)/i.test(stmt);
+      if (mentionsOtherPr && !mentionsSamePr) return false;
+    }
+    const stmtIsHostDisk = HOST_OR_DISK_BLOCKER_RE.test(stmt);
+    const stmtIsMain = /\b(?:(?:origin\/)?main|master|default\s+branch|red\s+main)\b/i.test(stmt);
+    const stmtIsInfraIac = /\b(?:pulumi|terraform|eks|iam)\b/i.test(stmt);
+    const stmtGenericRelapse = /\b(?:blocked\s+again|still\s+blocked|remains?\s+blocked)\b/i.test(stmt)
+      && !stmtIsHostDisk
+      && !stmtIsMain
+      && !stmtIsInfraIac;
+    if (stmtGenericRelapse) return true;
+    if (depIsHostDisk && !depIsMain && !depIsInfraIac) {
+      return stmtIsHostDisk || (!stmtIsMain && !stmtIsInfraIac && (OPERATOR_INFRA_WALL_RE.test(stmt) || HUMAN_AUTH_WALL_RE.test(stmt)));
+    }
+    if (depIsMain && !depIsHostDisk && !depIsInfraIac) {
+      return stmtIsMain || (!stmtIsHostDisk && !stmtIsInfraIac && (OPERATOR_INFRA_WALL_RE.test(stmt) || HUMAN_AUTH_WALL_RE.test(stmt)));
+    }
+    if (depIsInfraIac && !depIsHostDisk && !depIsMain) {
+      return stmtIsInfraIac || (!stmtIsHostDisk && !stmtIsMain && (OPERATOR_INFRA_WALL_RE.test(stmt) || HUMAN_AUTH_WALL_RE.test(stmt)));
+    }
+    return true;
+  };
   for (let j = lastResolvedIdx + 1; j < statements.length; j += 1) {
     const stmt = statements[j];
-    if (DEPENDENCY_BLOCKER_RE.test(stmt) || OPERATOR_INFRA_WALL_RE.test(stmt) || HUMAN_AUTH_WALL_RE.test(stmt) || relapseRe.test(stmt)) {
+    const hasBlocker = DEPENDENCY_BLOCKER_RE.test(stmt) || OPERATOR_INFRA_WALL_RE.test(stmt) || HUMAN_AUTH_WALL_RE.test(stmt) || relapseRe.test(stmt);
+    if (hasBlocker && stmtMatchesWatchedDomain(stmt)) {
       return false;
     }
   }
