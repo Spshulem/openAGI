@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { auditOpenPrs, classifyOpenPr, normalizeAuditPrNode } from "../src/fleet/pr-audit.js";
+import { GithubThrottle } from "../src/fleet/github-throttle.js";
 import { buildSessionLifecycleAudit } from "../src/fleet/session-lifecycle.js";
 import { FleetSessionIndex } from "../src/fleet/session-index.js";
 import { SupervisorWalkthrough, walkthroughItems } from "../src/fleet/walkthrough.js";
@@ -979,6 +980,7 @@ test("PR #461 Round 6 regressions: canonicalize stale thread-key PR aliases befo
   let callCount = 0;
   const sup = {
     _ghViewerLogin: "spshulem",
+    githubThrottle: new GithubThrottle(),
     allDiscoveredThreads: new Map([
       ["paseo:srv_bb3.s960", { key: "paseo:srv_bb3.s960", title: "s960", repo: "acme/api", branch: "feat/p1", prRefs: ["acme/api#960"] }]
     ]),
@@ -1027,4 +1029,51 @@ test("PR #461 Round 6 regressions: canonicalize stale thread-key PR aliases befo
   assert.equal(res.prs[0].ref, "acme/api#960");
   assert.equal(sup.lastPrAuditByRef.has("acme/api#959"), true, "incomplete audit must not prune previously audited PRs");
   assert.equal(sup.lastPrAuditByRef.has("acme/api#960"), true, "collected PRs must still enrich lastPrAuditByRef");
+
+  // 3. Preserving scope membership across mine -> repo -> empty refreshed mine sweeps:
+  //    PR discovered in mine and re-audited in repo MUST still be pruned when a subsequent complete mine sweep returns empty!
+  const prNode970 = {
+    repository: { nameWithOwner: "org/app", isArchived: false },
+    number: 970,
+    title: "PR that later closes",
+    author: { login: "spshulem" },
+    isDraft: false,
+    headRefName: "feat/mine-then-repo",
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    reviewDecision: "APPROVED",
+    changedFiles: 1,
+    reviewThreads: { totalCount: 0, nodes: [] },
+    comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+    commits: { nodes: [{ commit: { oid: "cafe0970", statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [] } } } }] }
+  };
+  let phase = "mine1";
+  const scopeSup = {
+    _ghViewerLogin: "spshulem",
+    allDiscoveredThreads: new Map([
+      ["paseo:srv_bb3.s970", { key: "paseo:srv_bb3.s970", title: "s970", repo: "org/app", branch: "feat/mine-then-repo", prRefs: ["org/app#970"] }]
+    ])
+  };
+  const scopeRun = async () => ({
+    code: 0,
+    stdout: JSON.stringify({
+      data: {
+        search: {
+          issueCount: phase === "mine2" ? 0 : 1,
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: phase === "mine2" ? [] : [prNode970]
+        }
+      }
+    }),
+    stderr: ""
+  });
+  await auditOpenPrs(scopeSup, { scope: "mine", refresh: true, run: scopeRun });
+  assert.equal(scopeSup.lastPrAuditByRef.has("org/app#970"), true);
+  phase = "repo";
+  await auditOpenPrs(scopeSup, { scope: "repo", repo: "org/app", refresh: true, run: scopeRun });
+  assert.equal(scopeSup.lastPrAuditByRef.has("org/app#970"), true);
+  phase = "mine2";
+  const afterClose = await auditOpenPrs(scopeSup, { scope: "mine", refresh: true, run: scopeRun });
+  assert.equal(afterClose.total, 0);
+  assert.equal(scopeSup.lastPrAuditByRef.has("org/app#970"), false, "complete refreshed mine sweep must prune PR previously re-audited under repo scope");
 });

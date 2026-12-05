@@ -738,12 +738,14 @@ export async function auditOpenPrs(
 
   if (!fromCache) {
     const queries = [];
+    let mineLogin = null;
     if (effectiveScope === "repo" && cleanRepo) {
       queries.push(`is:pr is:open repo:${cleanRepo}${cleanAuthor ? ` author:${cleanAuthor}` : ""}`);
     } else if (effectiveScope === "org" && cleanOrg) {
       queries.push(`is:pr is:open org:${cleanOrg}${cleanAuthor ? ` author:${cleanAuthor}` : ""}`);
     } else {
       const login = cleanAuthor || await resolveViewerLogin(supervisor, runImpl, ghBin);
+      mineLogin = login.toLowerCase();
       queries.push(`is:pr is:open author:${login}`);
       if (!cleanAuthor) queries.push(`is:pr is:open user:${login}`);
     }
@@ -779,32 +781,48 @@ export async function auditOpenPrs(
     // entries in the matching scope/author so closed or merged PRs never linger as OPEN.
     if (supervisor && typeof supervisor === "object") {
       if (!(supervisor.lastPrAuditByRef instanceof Map)) supervisor.lastPrAuditByRef = new Map();
-      const prunedRefs = new Set();
+      const prunedByRef = new Map();
       if (!incomplete) {
         const cleanAuthorLow = cleanAuthor ? cleanAuthor.toLowerCase() : null;
         for (const [existingKey, existingPr] of supervisor.lastPrAuditByRef.entries()) {
-          const sameScope = (effectiveScope === "mine" && existingPr?._auditScope === "mine")
-            || (effectiveScope === "repo" && cleanRepo && String(existingPr?.repo ?? "").toLowerCase() === cleanRepo.toLowerCase())
-            || (effectiveScope === "org" && cleanOrg && String(existingPr?.repo ?? "").toLowerCase().startsWith(`${cleanOrg.toLowerCase()}/`));
-          const authorMatches = !cleanAuthorLow
-            || String(existingPr?.author ?? existingPr?._auditAuthor ?? "").toLowerCase() === cleanAuthorLow;
+          const existingScopes = Array.isArray(existingPr?._auditScopes)
+            ? existingPr._auditScopes
+            : (existingPr?._auditScope ? [existingPr._auditScope] : []);
+          const existingAuthorLow = String(existingPr?.author ?? existingPr?._auditAuthor ?? "").toLowerCase();
+          const existingRepoLow = String(existingPr?.repo ?? "").toLowerCase();
+          const inMineScope = effectiveScope === "mine" && (
+            existingScopes.includes("mine")
+            || (mineLogin && existingAuthorLow === mineLogin)
+            || (!cleanAuthorLow && mineLogin && existingRepoLow.startsWith(`${mineLogin}/`))
+          );
+          const sameScope = inMineScope
+            || (effectiveScope === "repo" && cleanRepo && existingRepoLow === cleanRepo.toLowerCase())
+            || (effectiveScope === "org" && cleanOrg && existingRepoLow.startsWith(`${cleanOrg.toLowerCase()}/`));
+          const authorMatches = !cleanAuthorLow || existingAuthorLow === cleanAuthorLow;
           if (sameScope && authorMatches) {
             supervisor.lastPrAuditByRef.delete(existingKey);
-            prunedRefs.add(existingKey);
+            prunedByRef.set(existingKey, existingPr);
           }
         }
       }
-      if (supervisor.lastPrAuditBySession instanceof Map && prunedRefs.size > 0) {
+      if (supervisor.lastPrAuditBySession instanceof Map && prunedByRef.size > 0) {
         for (const [sKey, refMap] of supervisor.lastPrAuditBySession.entries()) {
-          for (const refKey of prunedRefs) refMap.delete(refKey);
+          for (const refKey of prunedByRef.keys()) refMap.delete(refKey);
           if (refMap.size === 0) supervisor.lastPrAuditBySession.delete(sKey);
         }
       }
       for (const pr of rawPrs) {
-        supervisor.lastPrAuditByRef.set(pr.ref.toLowerCase(), {
+        const refKey = pr.ref.toLowerCase();
+        const prevPr = supervisor.lastPrAuditByRef.get(refKey) ?? prunedByRef.get(refKey);
+        const prevScopes = Array.isArray(prevPr?._auditScopes)
+          ? prevPr._auditScopes
+          : (prevPr?._auditScope ? [prevPr._auditScope] : []);
+        const auditScopes = [...new Set([...prevScopes, effectiveScope])];
+        supervisor.lastPrAuditByRef.set(refKey, {
           ...pr,
           _fromPrAudit: true,
           _auditScope: effectiveScope,
+          _auditScopes: auditScopes,
           _auditAuthor: cleanAuthor ? cleanAuthor.toLowerCase() : (pr.author ? String(pr.author).toLowerCase() : null),
           fetchedAt: now
         });
