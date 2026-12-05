@@ -773,8 +773,22 @@ export function deriveGoalContract(
     const status = ms.status === "noted" && prev && (prev.status === "open" || prev.status === "blocked_on_owner" || prev.status === "done")
       ? prev.status
       : ms.status;
+    // Preserve previously established approval requirements on unresolved
+    // milestones when a subsequent report abbreviates the bullet (e.g.
+    // "- **Cleanup:** pending. Delete database volumes." -> "- **Cleanup:** pending."),
+    // unless the milestone is now done or explicitly removes/negates the restricted action.
+    const explicitRemoval = /\b(?:no\s+longer|without|skip(?:ping|ped)?|removed?|cancelled?|canceled|aborted|not\s+(?:deleting|dropping|deploying|rolling\s+out|wiping|removing))\b/i.test(ms.detail ?? "");
+    const mergedApprovalFlags = status === "done" || explicitRemoval
+      ? ms.approvalFlags
+      : (prev?.approvalFlags || ms.approvalFlags
+        ? { ...(prev?.approvalFlags ?? {}), ...(ms.approvalFlags ?? {}) }
+        : undefined);
     milestoneMap.delete(k);
-    milestoneMap.set(k, { ...ms, status });
+    milestoneMap.set(k, {
+      ...ms,
+      status,
+      ...(mergedApprovalFlags ? { approvalFlags: mergedApprovalFlags } : {})
+    });
   }
   // Persist unbulleted unfinished prose work (e.g. "Documentation in progress.")
   // as synthetic milestones (even when bullet milestones are also present in the same
@@ -819,6 +833,11 @@ export function deriveGoalContract(
       if (shortQualifiers.some((q) => !hasWord(sentence, q))) return false;
       return hits.length >= Math.ceil(msKws.length * 0.75);
     };
+    const proseDoneNegatedPrefixRe = new RegExp(
+      `${DONE_MILESTONE_NEGATED_PREFIX_RE.source}|\\b(?:yet\\s+to|going\\s+to|without|needs?\\s+to\\s+be|has\\s+to\\s+be|must\\s+be|should\\s+be)\\b`,
+      "i"
+    );
+    const proseDoneVerbRe = /\b(?:updated|added|written|published|resolved|fixed|verified|merged|passed)\b/i;
     for (const [k, ms] of milestoneMap.entries()) {
       if (ms.source !== "prose" || ms.status !== "open") continue;
       const msKws = proseKeywords(ms.label);
@@ -828,9 +847,9 @@ export function deriveGoalContract(
         if (OPEN_MILESTONE_SIGNAL_RE.test(cleanedForFailCheck) || hasUnfinishedProseStatus(cleanedForFailCheck) || analyzePassFractions(s).hasPartial || GENERIC_BLOCKED_RE.test(cleanedForFailCheck)) return false;
         if (!matchesSpecificMilestone(s, msKws)) return false;
         const fracs = analyzePassFractions(s);
-        return hasAffirmativeSentenceMatch(s, DONE_MILESTONE_SIGNAL_RE)
+        return hasAffirmativeSentenceMatch(s, DONE_MILESTONE_SIGNAL_RE, proseDoneNegatedPrefixRe)
           || (fracs.hasFull && !fracs.hasPartial)
-          || /\b(?:updated|added|written|published|resolved|fixed|verified|merged|passed)\b/i.test(s);
+          || hasAffirmativeSentenceMatch(s, proseDoneVerbRe, proseDoneNegatedPrefixRe);
       });
       if (resolvedBySentence) {
         milestoneMap.set(k, { ...ms, status: "done", detail: "Completed per subsequent report." });

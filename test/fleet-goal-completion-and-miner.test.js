@@ -3957,3 +3957,136 @@ test("PR #459 Round 38 regressions: untruncated milestone red-line flags, specif
     "without judge wait decision, mined-habit fallback fires cleanly"
   );
 });
+
+test("PR #459 Round 39 regressions: preserve approvalFlags across abbreviated milestone updates, require affirmative prose completion verbs, and deduplicate mined habits via ownerTurnAt/budget", async (t) => {
+  const prMerged = { ref: "acme/app#482", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+
+  // 1. Abbreviated milestone update ("- **Cleanup:** pending.") after "- **Cleanup:** pending. Delete database volumes."
+  //    must preserve approvalFlags.redLineStrict and keep returning blocked_on_owner!
+  const abbrev1 = {
+    key: "paseo:srv_local.r39_abbrev_redline",
+    title: "Cleanup",
+    agentStatus: "idle",
+    lastUserText: "Run verification and cleanup.",
+    lastAgentFull: "- **Cleanup:** pending. Delete database volumes."
+  };
+  const ca1 = deriveGoalContract(abbrev1);
+  assert.equal(evaluateGoalCompletion(ca1, abbrev1).verdict, "blocked_on_owner");
+  const abbrev2 = {
+    ...abbrev1,
+    lastAgentFull: "- **Cleanup:** pending."
+  };
+  const ca2 = deriveGoalContract(abbrev2, { existingContract: ca1 });
+  assert.equal(evaluateGoalCompletion(ca2, abbrev2).verdict, "blocked_on_owner", "abbreviated unresolved milestone must preserve prior Hard Red-Line approvalFlags");
+
+  // 2. Negated / future-tense prose updates ("Documentation has not been updated." / "Documentation still needs to be written.")
+  //    must NOT resolve a persisted prose milestone!
+  const negProse1 = {
+    key: "paseo:srv_local.r39_negated_prose",
+    title: "Ship docs",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and QA.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging. Documentation in progress."
+  };
+  const cn1 = deriveGoalContract(negProse1, { pr: prMerged });
+  assert.equal(evaluateGoalCompletion(cn1, negProse1, { pr: prMerged }).verdict, "continue_goal");
+  for (const negReport of [
+    "Documentation has not been updated.",
+    "Documentation still needs to be written."
+  ]) {
+    const cnNext = deriveGoalContract({ ...negProse1, lastAgentFull: negReport }, { existingContract: cn1, pr: prMerged });
+    const vnNext = evaluateGoalCompletion(cnNext, { ...negProse1, lastAgentFull: negReport }, { pr: prMerged });
+    assert.equal(vnNext.verdict, "continue_goal", `negated/future report "${negReport}" must NOT close open prose milestone`);
+  }
+
+  // 3. Paseo session whose bounded timeline no longer holds owner's original message (lastUserAt bumped by supervisor send):
+  //    mined-habit fallback MUST NOT resend after cooldown!
+  const dir = tmpDir("openagi-r39-habit-dedupe-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let clock = Date.parse("2026-12-05T06:00:00.000Z");
+  let boundedThread = {
+    key: "paseo:srv_local.r39_bounded_habit",
+    kind: "paseo",
+    id: "r39_bounded_habit",
+    title: "Fix parser edge case",
+    repo: "acme/app",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: new Date(clock - 40 * 60_000).toISOString(),
+    lastUserText: "Fix the parser edge case.",
+    lastAgentAt: new Date(clock - 20 * 60_000).toISOString(),
+    lastActivityAt: new Date(clock - 20 * 60_000).toISOString(),
+    lastAgentText: "Updated the code in parser.js.",
+    lastAgentFull: "Updated the code in parser.js.",
+    meta: {
+      serverId: "srv_local",
+      isLocalHost: true,
+      conversation: [{ role: "assistant", text: "Updated the code in parser.js.", at: new Date(clock - 20 * 60_000).toISOString() }]
+    }
+  };
+  const delivered = [];
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [boundedThread],
+      executor: {
+        async deliver(req) { delivered.push(req); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => sup.stop());
+  sup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(clock).toISOString() });
+  sup.historyMiner.matchHabitForThread = () => ({
+    matched: true,
+    precedentId: "mined_after_fix_verify_and_pr",
+    summary: "After local code fix, run tests, push, and open PR",
+    directive: "[OpenAGI supervisor] Run tests, push, and open a PR.",
+    confidence: 0.95,
+    source: "mined_history"
+  });
+  // Tick 1: sends habit once!
+  await sup.tick({ reason: "test" });
+  assert.equal(delivered.filter((d) => d.playbook === "precedent:mined_after_fix_verify_and_pr").length, 1);
+
+  // Tick 2 (past cooldown): supervisor send advanced Paseo's lastUserAt, and agent replied with same text,
+  // but bounded conversation still has NO new genuine owner message -> MUST NOT resend!
+  const supervisorSendIso = new Date(clock).toISOString();
+  clock += 60 * 60_000;
+  boundedThread = {
+    ...boundedThread,
+    lastUserAt: supervisorSendIso,
+    lastUserText: "",
+    lastAgentAt: new Date(clock - 20 * 60_000).toISOString(),
+    lastActivityAt: new Date(clock - 20 * 60_000).toISOString(),
+    meta: {
+      serverId: "srv_local",
+      isLocalHost: true,
+      conversation: [{ role: "assistant", text: "Updated the code in parser.js.", at: new Date(clock - 20 * 60_000).toISOString() }]
+    }
+  };
+  await sup.tick({ reason: "test" });
+  assert.equal(
+    delivered.filter((d) => d.playbook === "precedent:mined_after_fix_verify_and_pr").length,
+    1,
+    "supervisor-bumped lastUserAt on bounded Paseo timeline must not renew mined-habit send allowance"
+  );
+});

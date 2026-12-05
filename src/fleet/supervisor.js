@@ -5997,15 +5997,25 @@ export class FleetSupervisor {
             Date.parse(contract.lastContinuationAt ?? "") || 0
           );
           const habitPlaybook = `precedent:${matchedHabit.precedentId}`;
-          const lastOwnerMs = Date.parse(thread.lastUserAt ?? "") || 0;
+          const genuineOwnerTurnIso = ownerTurnAt(thread);
+          const lastOwnerMs = Date.parse(genuineOwnerTurnIso ?? "") || 0;
           const alreadySentHabit = ledger.nudges.some((entry) =>
             entry?.playbook === habitPlaybook
             && entry?.status === "sent"
             && (Date.parse(entry.sentAt ?? entry.at ?? "") || 0) >= lastOwnerMs
           );
+          const habitHash = shortHash(matchedHabit.directive);
+          const habitBudgetKey = `${thread.key}|${habitPlaybook}|${habitHash}`;
+          const habitBudget = store.continuationBudget(habitBudgetKey);
+          const habitEvidence = continuationEvidence(activeGoal, pr, {
+            prUnreadable: Boolean(thread.prRefs?.length && !pr),
+            previous: habitBudget,
+            ownerTurn: genuineOwnerTurnIso
+          });
+          const habitSpent = Boolean(habitEvidence && budgetSends(habitBudget, habitEvidence.key) >= PRECEDENT_MAX_SENDS);
           const cooldownOk = started - lastNudgeMs >= config.limits.nudgeCooldownMs
             && (ledger.attemptsWithoutProgress ?? 0) < config.limits.maxNudgesWithoutProgress;
-          const route = !alreadySentHabit && cooldownOk ? chooseRoute(thread, "auto", this.lastDelivery) : null;
+          const route = !alreadySentHabit && !habitSpent && cooldownOk ? chooseRoute(thread, "auto", this.lastDelivery) : null;
           if (route) {
             removePassiveCompletionAsk(thread.key);
             decisions.push({
@@ -6017,8 +6027,9 @@ export class FleetSupervisor {
               judged: true,
               reason: matchedHabit.summary,
               message: matchedHabit.directive,
-              messageHash: shortHash(matchedHabit.directive),
+              messageHash: habitHash,
               progressMark: nudgeProgressMark(pr, activeGoal),
+              budget: { key: habitBudgetKey, evidenceKey: habitEvidence.key, evidence: habitEvidence.evidence, threadKey: thread.key },
               precedentMeta: {
                 precedentId: matchedHabit.precedentId,
                 summary: matchedHabit.summary,
