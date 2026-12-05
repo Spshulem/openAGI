@@ -796,4 +796,18 @@ test("classifyThread recognizes peer/remote-dev agent waits without misclassifyi
   const cNotReplied = classify(notRepliedYet, { pr: null });
   assert.equal(cNotReplied.state, "waiting-ci");
   assert.equal(cNotReplied.wait?.source, "peer");
+
+  // Inline Markdown backticks around the delegated agent name must still be recognized as a peer-agent wait!
+  const markdownPeer = makeThread({
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the `remote-dev` agent to finish cleanup."
+  });
+  const cMarkdown = classify(markdownPeer, { pr: null });
+  assert.equal(cMarkdown.state, "waiting-ci");
+  assert.equal(cMarkdown.wait?.source, "peer");
+
+  // Past completion of a previously running task ("It has finished running the cleanup") MUST resolve the peer wait!
+  const finishedRunning = makeThread({
+    lastAgentText: "I was waiting on the remote-dev agent. It has finished running the cleanup. Next: run the check on #11155."
+  });
+  assert.notEqual(classify(finishedRunning, { pr: null }).state, "waiting-ci");
 });
