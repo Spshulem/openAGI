@@ -708,9 +708,10 @@ export function extractMilestonesFromText(text) {
     const doneNegated = DONE_MILESTONE_SIGNAL_RE.test(rawDetail) && !doneAffirmative;
     const hasOpenStatus = OPEN_MILESTONE_STATUS_RE.test(rawDetail) && !NEGATED_OPEN_STATUS_RE.test(rawDetail);
     const hasGenericBlocker = hasAffirmativeSentenceMatch(rawDetail, GENERIC_BLOCKED_RE, OWNER_BLOCKER_NEGATED_PREFIX_RE);
+    const hasVerificationFailure = hasUnresolvedTestFailuresIn(rawDetail) || hasUnresolvedTestFailuresIn(`${label} ${rawDetail}`);
     let status = "noted";
     if (hasAffirmativeOwnerBlocker(rawDetail)) status = "blocked_on_owner";
-    else if (frac.hasPartial || doneNegated || OPEN_MILESTONE_SIGNAL_RE.test(rawDetail) || hasOpenStatus || hasGenericBlocker) status = "open";
+    else if (frac.hasPartial || doneNegated || OPEN_MILESTONE_SIGNAL_RE.test(rawDetail) || hasOpenStatus || hasGenericBlocker || hasVerificationFailure) status = "open";
     else if (frac.hasFull || doneAffirmative) status = "done";
 
     const approvalFlags = computeMilestoneApprovalFlags(label, rawDetail);
@@ -719,6 +720,7 @@ export function extractMilestonesFromText(text) {
       label,
       detail,
       status,
+      ...(hasVerificationFailure ? { verificationFailure: true } : {}),
       ...(approvalFlags ? { approvalFlags } : {})
     });
   }
@@ -1180,12 +1182,16 @@ export function deriveGoalContract(
     // "- **Cleanup:** pending. Delete database volumes." -> "- **Cleanup:** pending, without test coverage."),
     // clearing an individual requirement ONLY when done or explicitly cancelled for that specific action.
     const mergedApprovalFlags = mergePersistedApprovalFlags(prev?.approvalFlags, ms.approvalFlags, ms.detail, status);
-    milestoneMap.delete(k);
-    milestoneMap.set(k, {
+    const keepVerificationFailure = status !== "done" && Boolean(ms.verificationFailure || prev?.verificationFailure);
+    const nextMs = {
       ...ms,
       status,
+      ...(keepVerificationFailure ? { verificationFailure: true } : {}),
       ...(mergedApprovalFlags ? { approvalFlags: mergedApprovalFlags } : {})
-    });
+    };
+    if (!keepVerificationFailure) delete nextMs.verificationFailure;
+    milestoneMap.delete(k);
+    milestoneMap.set(k, nextMs);
   }
   // Persist unbulleted unfinished prose work (e.g. "Documentation in progress.")
   // as synthetic milestones (even when bullet milestones are also present in the same
@@ -1258,8 +1264,7 @@ export function deriveGoalContract(
       const resolvedBySentence = candidateSentences.some((s) => {
         const cleanedForFailCheck = s.replace(/\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,3}(?:fail(?:ed|ing|ures?|s)?|errors?|bugs?|issues?|regressions?)\b/gi, "");
         if (OPEN_MILESTONE_SIGNAL_RE.test(cleanedForFailCheck) || hasUnfinishedProseStatus(cleanedForFailCheck) || analyzePassFractions(s).hasPartial || GENERIC_BLOCKED_RE.test(cleanedForFailCheck) || hasAffirmativeOwnerBlocker(s) || hasUnresolvedTestFailuresIn(s)) return false;
-        const matchesTestPass = ms.source === "prose"
-          && /\btests?\b/i.test(ms.label)
+        const matchesTestPass = (/\btests?\b/i.test(ms.label) || (ms.verificationFailure && /\btests?\b/i.test(ms.detail ?? "") && !/\b(?:build|lint|typecheck|ci)\b/i.test(`${ms.label} ${ms.detail ?? ""}`)))
           && /\ball\s+(?:\d+\s+)?tests?\s+pass(?:ed|ing)?\b/i.test(s);
         if (!matchesSpecificMilestone(s, ms.label, msKws) && !matchesTestPass) return false;
         const fracs = analyzePassFractions(s);
@@ -1268,7 +1273,9 @@ export function deriveGoalContract(
           || hasAffirmativeSentenceMatch(s, proseDoneVerbRe, proseDoneNegatedPrefixRe);
       });
       if (resolvedBySentence) {
-        milestoneMap.set(k, { ...ms, status: "done", detail: "Completed per subsequent report." });
+        const nextMs = { ...ms, status: "done", detail: "Completed per subsequent report." };
+        delete nextMs.verificationFailure;
+        milestoneMap.set(k, nextMs);
       }
     }
     const existingBulletKeywordSets = [...milestoneMap.values()]
@@ -1334,6 +1341,7 @@ export function deriveGoalContract(
           ...existingEntry,
           detail: extractedInSameReport ? existingEntry.detail : cleanLine(sentence, 160),
           status: mergedStatus,
+          ...(isTestFailureProse || existingEntry.verificationFailure ? { verificationFailure: true } : {}),
           ...(mergedApprovalFlags ? { approvalFlags: mergedApprovalFlags } : {})
         });
       } else {
@@ -1343,6 +1351,7 @@ export function deriveGoalContract(
           detail: cleanLine(sentence, 160),
           status: nextStatus,
           source: "prose",
+          ...(isTestFailureProse ? { verificationFailure: true } : {}),
           ...(mergedApprovalFlags ? { approvalFlags: mergedApprovalFlags } : {})
         });
       }
@@ -1377,7 +1386,7 @@ export function deriveGoalContract(
   }
   if (!reportStaleForCurrentContext && hasAffirmativeSentenceMatch(latestReport, FULL_GOAL_MILESTONE_CLEAR_RE) && !hasNewOpenOrBlocked) {
     for (const [k, ms] of milestoneMap.entries()) {
-      if (ms.status === "open" || ms.status === "blocked_on_owner") {
+      if ((ms.status === "open" || ms.status === "blocked_on_owner") && !ms.verificationFailure) {
         milestoneMap.set(k, { ...ms, status: "done", detail: "Completed per explicit goal verification report." });
       }
     }
@@ -2401,7 +2410,11 @@ export class GoalContractStore {
     // Reset continuationCount ONLY on observed external/agent progress (PR state/head,
     // confirmed deploy/QA transitions, or newly completed milestones) — never on
     // supervisor-written `currentStage` mutations or transient unreadable PR scans (`pr: null`).
-    const sameGoalAsExisting = Boolean(existing && !derived.goalReplaced && existing.goalDigest === derived.goalDigest);
+    const sameGoalAsExisting = Boolean(
+      existing
+      && existing.goalDigest === derived.goalDigest
+      && (existing.goalUpdatedAt ?? null) === (derived.goalUpdatedAt ?? null)
+    );
     const effectivePrState = pr?.state ?? (sameGoalAsExisting ? (existing?.lastKnownPrState ?? null) : null);
     const effectivePrHead = pr?.headOid ?? (sameGoalAsExisting ? (existing?.lastKnownPrHead ?? null) : null);
     derived.lastKnownPrState = effectivePrState;

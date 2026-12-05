@@ -5253,3 +5253,105 @@ test("PR #459 Round 59 regressions: staging-deploy goal rejects prod-only deploy
   assert.equal(cAsc.testflightOnly, true);
   assert.equal(evaluateGoalCompletion(cAsc, ascInternal).verdict, "verified_done");
 });
+
+test("PR #459 Round 60 regressions: bullet verification failures persist as open, replaced goal preserves PR progress bindings on unreadable scan, and minePrecedentHistory honors codexHome/claudeHome overrides", (t) => {
+  // 1. Bullet "- **Tests:** 2 tests failed." classifies as open and survives generic "Finished the check. All requirements are complete." until tests actually pass!
+  const bulTest1 = {
+    key: "paseo:srv_local.r60_bullet_test_fail",
+    title: "Fix parser",
+    agentStatus: "idle",
+    lastUserText: "Fix the parser and ensure all tests pass.",
+    lastAgentFull: "- **Tests:** 2 tests failed."
+  };
+  const cbt1 = deriveGoalContract(bulTest1);
+  assert.equal(cbt1.milestones.find((m) => m.label === "Tests")?.status, "open", "bullet with '2 tests failed.' must classify as open");
+  const bulTest2 = { ...bulTest1, lastAgentFull: "Finished the check. All requirements are complete." };
+  const cbt2 = deriveGoalContract(bulTest2, { existingContract: cbt1 });
+  assert.equal(cbt2.milestones.find((m) => m.label === "Tests")?.status, "open", "generic completion claim must not clear unresolved bullet test failure");
+  assert.notEqual(evaluateGoalCompletion(cbt2, bulTest2).verdict, "verified_done");
+  const bulTestWrongCat = { ...bulTest1, lastAgentFull: "Build passed. All requirements are complete." };
+  const cbtWrong = deriveGoalContract(bulTestWrongCat, { existingContract: cbt2 });
+  assert.equal(cbtWrong.milestones.find((m) => m.label === "Tests")?.status, "open", "unrelated build pass must not clear unresolved test failure");
+  assert.notEqual(evaluateGoalCompletion(cbtWrong, bulTestWrongCat).verdict, "verified_done");
+  const bulTest3 = { ...bulTest1, lastAgentFull: "All tests passed. All requirements are complete." };
+  const cbt3 = deriveGoalContract(bulTest3, { existingContract: cbtWrong });
+  assert.equal(cbt3.milestones.find((m) => m.label === "Tests")?.status, "done");
+  assert.equal(evaluateGoalCompletion(cbt3, bulTest3).verdict, "verified_done");
+
+  // 2. Replaced ActiveWork goal preserves lastKnownPrState/lastKnownPrHead across subsequent transient pr: null scan!
+  const repDir = tmpDir("openagi-r60-replaced-pr-");
+  t.after(() => fs.rmSync(repDir, { recursive: true, force: true }));
+  const gcStore = new GoalContractStore({ dir: repDir });
+  const prMerged = { ref: "acme/app#600", state: "MERGED", headOid: "rep_sha_1", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const repThreadOld = {
+    key: "paseo:srv_local.r60_replaced_pr",
+    title: "Ship feature",
+    prRefs: ["acme/app#600"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Initial goal",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "PR #600 is merged into main."
+  };
+  const repThread = {
+    ...repThreadOld,
+    lastAgentAt: "2026-12-05T10:15:00.000Z",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging.\n- **Documentation:** pending."
+  };
+  gcStore.syncThread(repThreadOld, { activeGoal: { goal: "Old goal", doneCriteria: "Old done" }, pr: prMerged });
+  const replacedGoal = { goal: "Deploy to staging, QA, and finish documentation.", doneCriteria: "Docs done", goalUpdatedAt: "2026-12-05T10:10:00.000Z" };
+  gcStore.syncThread(repThread, { activeGoal: replacedGoal, pr: prMerged });
+  gcStore.recordContinuation(repThread.key, { nextStage: "remaining_milestones" });
+  gcStore.recordContinuation(repThread.key, { nextStage: "remaining_milestones" });
+  assert.equal(gcStore.get(repThread.key).continuationCount, 2);
+  const afterUnreadable = gcStore.syncThread(repThread, { activeGoal: replacedGoal, pr: null });
+  assert.equal(afterUnreadable.continuationCount, 2, "unchanged replaced goal must preserve continuationCount across transient pr: null scan");
+  assert.equal(evaluateGoalCompletion(afterUnreadable, repThread, { pr: null, prUnreadable: true }).verdict, "blocked_on_owner");
+
+  // 3. FleetSupervisor.minePrecedentHistory() honors config.paths.codexHome & claudeHome overrides!
+  const supDir = tmpDir("openagi-r60-codexhome-data-");
+  const customCodexHome = tmpDir("openagi-r60-custom-codex-");
+  const customClaudeHome = tmpDir("openagi-r60-custom-claude-");
+  const emptyHome = tmpDir("openagi-r60-empty-home-");
+  t.after(() => {
+    fs.rmSync(supDir, { recursive: true, force: true });
+    fs.rmSync(customCodexHome, { recursive: true, force: true });
+    fs.rmSync(customClaudeHome, { recursive: true, force: true });
+    fs.rmSync(emptyHome, { recursive: true, force: true });
+  });
+  const sessDir = path.join(customCodexHome, "sessions", "2026", "12", "05");
+  fs.mkdirSync(sessDir, { recursive: true });
+  const claudeProjDir = path.join(customClaudeHome, "projects", "-tmp-repo");
+  fs.mkdirSync(claudeProjDir, { recursive: true });
+  const codexRows = [
+    JSON.stringify({ type: "session_meta", payload: { id: "custom_codex_1", originator: "codex_cli_rs" } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "I updated the code locally in src/parser.js." } }),
+    JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Run the tests, push the branch, and open a PR." } })
+  ];
+  fs.writeFileSync(path.join(sessDir, "rollout-2026-12-05T00-00-01-22222222-2222-2222-2222-222222222221.jsonl"), `${codexRows.join("\n")}\n`);
+  const claudeRows = [
+    JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "I updated the code locally in src/router.js." }] } }),
+    JSON.stringify({ type: "user", message: { role: "user", content: "Run the tests, push the branch, and open a PR." } })
+  ];
+  fs.writeFileSync(path.join(claudeProjDir, "custom-claude-1.jsonl"), `${claudeRows.join("\n")}\n`);
+  const sup = new FleetSupervisor({
+    dataDir: supDir,
+    config: {
+      mode: "observe",
+      push: "off",
+      paths: { home: emptyHome, codexHome: customCodexHome, claudeHome: customClaudeHome },
+      historyMiner: { enabled: true },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: false }
+    },
+    skip: { github: true, bb3: true, storage: true }
+  });
+  t.after(() => sup.stop());
+  const mineRes = sup.minePrecedentHistory({ force: true, minSessions: 2 });
+  assert.equal(mineRes.scannedFiles, 2, "minePrecedentHistory must discover transcripts under config.paths.codexHome and claudeHome");
+  assert.ok(mineRes.habits.some((h) => h.id === "mined_after_fix_verify_and_pr"));
+});

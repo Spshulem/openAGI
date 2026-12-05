@@ -5759,8 +5759,12 @@ export class FleetSupervisor {
       return { skipped: true, habits: this.historyMiner.listHabits() };
     }
     const homeDir = this.config?.paths?.home ?? os.homedir();
+    const codexHome = this.config?.paths?.codexHome ?? this.deps?.env?.CODEX_HOME ?? null;
+    const claudeHome = this.config?.paths?.claudeHome ?? this.deps?.env?.CLAUDE_CONFIG_DIR ?? null;
     return this.historyMiner.mine({
       homeDir,
+      codexHome,
+      claudeHome,
       maxFiles,
       minSessions,
       precedentStore: this.precedentMemory

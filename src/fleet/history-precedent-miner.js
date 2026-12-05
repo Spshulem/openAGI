@@ -311,7 +311,7 @@ function readHeadAndTailSafe(filePath) {
   }
 }
 
-export function collectMinerTranscriptFiles(homeDir = os.homedir(), maxFiles = MAX_SCAN_FILES) {
+export function collectMinerTranscriptFiles(homeDir = os.homedir(), maxFiles = MAX_SCAN_FILES, { codexHome = null, claudeHome = null } = {}) {
   const results = [];
   const pushFile = (provider, filePath, sessionId) => {
     try {
@@ -322,9 +322,10 @@ export function collectMinerTranscriptFiles(homeDir = os.homedir(), maxFiles = M
   };
 
   // 1. Codex sessions & archived_sessions.
+  const resolvedCodexHome = codexHome || path.join(homeDir, ".codex");
   const codexRoots = [
-    path.join(homeDir, ".codex", "sessions"),
-    path.join(homeDir, ".codex", "archived_sessions")
+    path.join(resolvedCodexHome, "sessions"),
+    path.join(resolvedCodexHome, "archived_sessions")
   ];
   const walkCodex = (dir, depth = 0) => {
     if (depth > 4) return;
@@ -342,7 +343,8 @@ export function collectMinerTranscriptFiles(homeDir = os.homedir(), maxFiles = M
   for (const root of codexRoots) walkCodex(root, 0);
 
   // 2. Top-level Claude project transcripts (excluding nested subagents/).
-  const claudeRoot = path.join(homeDir, ".claude", "projects");
+  const resolvedClaudeHome = claudeHome || path.join(homeDir, ".claude");
+  const claudeRoot = path.join(resolvedClaudeHome, "projects");
   let projDirs = [];
   try { projDirs = fs.readdirSync(claudeRoot, { withFileTypes: true }); } catch { projDirs = []; }
   for (const proj of projDirs) {
@@ -620,11 +622,13 @@ export class HistoryPrecedentMiner {
    */
   mine({
     homeDir = os.homedir(),
+    codexHome = null,
+    claudeHome = null,
     maxFiles = MAX_SCAN_FILES,
     minSessions = MIN_SESSIONS_FOR_PRECEDENT,
     precedentStore = null
   } = {}) {
-    const files = collectMinerTranscriptFiles(homeDir, maxFiles);
+    const files = collectMinerTranscriptFiles(homeDir, maxFiles, { codexHome, claudeHome });
     let parsedFiles = 0;
     let skippedCached = 0;
 

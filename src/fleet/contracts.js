@@ -416,7 +416,7 @@ function resolveLocalPaseoDefaults(home, env = process.env) {
 // Single place that turns env + explicit overrides into the config every
 // unit receives. Overrides win over env; env wins over defaults.
 export function resolveFleetConfig(env = process.env, overrides = {}) {
-  const home = overrides.home ?? os.homedir();
+  const home = overrides.home ?? overrides.paths?.home ?? os.homedir();
   const mode = MODES.includes(overrides.mode) ? overrides.mode
     : MODES.includes(String(env.OPENAGI_FLEET_MODE ?? "").trim()) ? String(env.OPENAGI_FLEET_MODE).trim()
     : "observe";
