@@ -2295,3 +2295,88 @@ test("PR #459 Round 18 regressions: compound prod+delete milestone hits red line
   assert.equal(vFlagMs.verdict, "awaiting_owner_gate", "open global-rollout milestone after clean QA must raise owner gate");
   assert.equal(vFlagMs.ownerGate, "global_flag_rollout");
 });
+
+test("PR #459 Round 19 regressions: revoked deploy blocks staging deploy milestone, production goal rejects staging-only completion, and goal-boundary owner digest prevents stale turn from lifting localOnly", () => {
+  // 1. Revoked deploy ("Do not deploy until I approve") blocks open "- **Deploy to staging:** not yet started." milestone!
+  const revMsBase = {
+    key: "paseo:srv_local.revoked_deploy_ms",
+    title: "Deploy to staging and QA",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy to staging and QA.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "- **Deploy to staging:** not yet started."
+  };
+  const cRevMs1 = deriveGoalContract(revMsBase);
+  assert.equal(cRevMs1.deployAuthorized, true);
+  const revMsTurn = {
+    ...revMsBase,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "Do not deploy until I approve."
+  };
+  const cRevMs2 = deriveGoalContract(revMsTurn, { existingContract: cRevMs1 });
+  assert.equal(cRevMs2.deployRevoked, true);
+  assert.equal(cRevMs2.deployAuthorized, false);
+  const vRevMs2 = evaluateGoalCompletion(cRevMs2, revMsTurn);
+  assert.equal(vRevMs2.verdict, "blocked_on_owner", "revoked deploy permission must block staging deployment milestone");
+
+  // 2. Goal "Deploy to production and QA" must NOT complete on "Deployed to staging. QA passed cleanly."!
+  const prodGoalThread = {
+    key: "paseo:srv_local.prod_requires_prod_ev",
+    title: "Deploy to production and QA",
+    agentStatus: "idle",
+    lastUserText: "Deploy to production and QA.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly."
+  };
+  const cProdGoal = deriveGoalContract(prodGoalThread, { pr: { ref: "acme/app#501", state: "MERGED" } });
+  assert.equal(cProdGoal.requiresProdDeploy, true);
+  assert.equal(cProdGoal.deployedConfirmed, false, "staging deploy must not confirm production deployment");
+  assert.equal(cProdGoal.qaConfirmed, false, "staging QA must not confirm production QA");
+  const vProdGoal = evaluateGoalCompletion(cProdGoal, prodGoalThread, { pr: { ref: "acme/app#501", state: "MERGED" } });
+  assert.notEqual(vProdGoal.verdict, "verified_done", "staging verification must not close production deploy goal");
+  assert.equal(vProdGoal.verdict, "continue_goal");
+  assert.equal(vProdGoal.nextStage, "deploy");
+
+  const prodDoneThread = {
+    ...prodGoalThread,
+    lastAgentFull: "Deployed to production. QA passed cleanly."
+  };
+  const cProdDone = deriveGoalContract(prodDoneThread, { existingContract: cProdGoal, pr: { ref: "acme/app#501", state: "MERGED" } });
+  assert.equal(cProdDone.deployedConfirmed, true);
+  assert.equal(cProdDone.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(cProdDone, prodDoneThread, { pr: { ref: "acme/app#501", state: "MERGED" } }).verdict, "verified_done");
+
+  // 3. Narrowing authoritative ActiveWork goal to localOnly without a new chat turn must NOT let the old "open a PR" turn lift localOnly!
+  const narrowThread = {
+    key: "paseo:srv_local.narrow_goal_boundary",
+    title: "Implement parser fix",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Implement the parser fix and open a PR.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Implemented the parser fix."
+  };
+  const cNarrow1 = deriveGoalContract(narrowThread, {
+    activeGoal: { goal: "Implement the parser fix and open a PR", doneCriteria: "PR opened" }
+  });
+  const narrowedActiveGoal = {
+    goal: "Keep the parser changes locally only. Do not push or open a PR.",
+    doneCriteria: "Local tests pass without pushing",
+    goalUpdatedAt: "2026-12-05T10:10:00.000Z"
+  };
+  const cNarrow2 = deriveGoalContract(narrowThread, { existingContract: cNarrow1, activeGoal: narrowedActiveGoal });
+  assert.equal(cNarrow2.localOnly, true);
+  assert.ok(cNarrow2.goalBoundaryOwnerDigest);
+
+  // Fresh agent reply lists "- **Open PR:** not yet started.", while thread.lastUserText is STILL the superseded "open a PR" turn!
+  const narrowAfter = {
+    ...narrowThread,
+    lastAgentAt: "2026-12-05T10:15:00.000Z",
+    lastAgentFull: "- **Open PR:** not yet started."
+  };
+  const cNarrow3 = deriveGoalContract(narrowAfter, { existingContract: cNarrow2, activeGoal: narrowedActiveGoal });
+  assert.equal(cNarrow3.localOnly, true);
+  const vNarrow3 = evaluateGoalCompletion(cNarrow3, narrowAfter);
+  assert.equal(vNarrow3.verdict, "waiting", "superseded pre-edit 'open a PR' message must not lift narrowed localOnly restriction");
+  assert.equal(vNarrow3.scopeRestricted, true);
+});

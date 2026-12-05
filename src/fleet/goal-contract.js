@@ -26,6 +26,9 @@ const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|
 
 const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it|to\s+staging|to\s+prod(?:uction)?|and\s+qa|and\s+verify)|ship\s+and\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
 const AUTHORIZED_PROD_DEPLOY_RE = /\b(?:deploy\s+(?:it\s+)?to\s+prod(?:uction)?|ship\s+(?:it\s+)?to\s+prod(?:uction)?|prod(?:uction)?\s+deploy(?:ment)?|deploy\s+all|deploy\s+v\d+)\b/i;
+const PROD_DEPLOY_TARGET_RE = /\b(?:deploy(?:\s+it)?\s+to\s+prod(?:uction)?|ship(?:\s+it)?\s+to\s+prod(?:uction)?|promote(?:\s+it)?\s+to\s+prod(?:uction)?|prod(?:uction)?\s+(?:deploy(?:ment)?|release|launch)|deploy\s+all|deploy\s+v\d+)\b/i;
+const DEPLOY_MILESTONE_RE = /\b(?:deploy(?:ment|ing)?|redeploy(?:ment|ing)?|ship(?:ping)?\s+to\s+(?:staging|prod(?:uction)?|live)|promote\s+to\s+(?:staging|prod(?:uction)?)|rollout)\b/i;
+const PROD_DEPLOY_MILESTONE_RE = /\b(?:prod(?:uction)?\s+(?:deploy(?:ment)?|release|launch)|deploy(?:ment|ing)?\s+(?:to\s+)?prod(?:uction)?|ship(?:ping)?\s+to\s+prod(?:uction)?|promote\s+to\s+prod(?:uction)?)\b/i;
 const NON_DEPLOY_PROD_REDLINE_RE = /\b(?:live\s+(?:db|database)\s+migration|submit\s+(?:build\s+|app\s+)?for\s+(?:app\s+store\s+)?review)\b/i;
 const GLOBAL_ROLLOUT_MILESTONE_RE = /\b(?:(?:enable|turn\s+on|roll\s*out|launch)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)|global\s+(?:feature\s+)?(?:flag\s+)?(?:rollout|enablement|launch))\b/i;
 const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|(?:do\s+not|don['’]?t|never)\s+(?:merge|deploy|ship)|without\s+(?:merging|deploying)|hold\s+(?:deploy(?:ment)?|off\s+on\s+deploy(?:ing|ment)?)|wait\s+(?:to|before)\s+deploy(?:ing)?|deploy\s+only\s+after\s+(?:i|owner)\s+approve)\b/i;
@@ -38,7 +41,8 @@ const OWNER_STOP_CONTINUATION_RE = /\b(?:(?:do\s+not|don['’]?t|never|stop)\s+(
 const LIFT_OWNER_STOP_RE = /\b(?:continue|keep\s+going|resume(?:\s+working)?|proceed|go\s+ahead|finish\s+(?:it|the\s+goal))\b/i;
 
 const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|lookup|probe|unblock|rebase|sync)|check\s+succeeded|i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|unblocked\s+(?:it|the\s+check))\b/i;
-const DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|redeployed\b|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod))\b/i;
+const DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|redeployed\b|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod(?:uction)?))\b/i;
+const PROD_DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:prod(?:uction)?|live|buildbot|distiller)|prod(?:uction)?\s+deploy(?:ment)?\s+(?:completed|succeeded|live|verified)|now\s+live\s+(?:on|in)\s+prod(?:uction)?)\b/i;
 const DEPLOY_NOT_STARTED_RE = /\b(?:deploy(?:ment)?\s+(?:has\s+not\s+started|hasn['’]?t\s+started|never\s+started|not\s+(?:yet\s+)?(?:started|done|run|completed))|(?:has|have|was|is)\s+not\s+(?:yet\s+)?been\s+(?:re)?deployed|not\s+(?:yet\s+)?deployed|qa\s+passed\s+locally|tested\s+locally\s+only)\b/i;
 const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|qa\s+(?:found|caught|hit)\s+(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)|verified\s+(?:end[- ]to[- ]end|on\s+staging|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
 const QA_NOT_STARTED_RE = /\bqa\s+(?:has\s+not|hasn['’]?t|not\s+yet)\s+(?:started|begun|run|completed|passed|been\s+(?:run|started|completed))\b/i;
@@ -424,6 +428,10 @@ export function deriveGoalContract(
       || (!goalChanged && existingContract?.deployAuthorized)
       || ((!existingContract || goalChanged) && AUTHORIZED_DEPLOY_RE.test(deployScopeText) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
     );
+  const prodTargetScopeText = [deployScopeText, ownerTextIsFreshForGoal ? latestOwnerText : ""].filter(Boolean).join("\n");
+  const requiresProdDeploy = goalChanged
+    ? PROD_DEPLOY_TARGET_RE.test(deployScopeText)
+    : Boolean(existingContract?.requiresProdDeploy || PROD_DEPLOY_TARGET_RE.test(prodTargetScopeText));
 
   const stages = stagesForWorkflow(workflowKind, { featureFlagRollout });
   const latestReport = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "");
@@ -462,12 +470,26 @@ export function deriveGoalContract(
   const extractedMilestones = reportStaleForCurrentContext ? [] : extractMilestonesFromText(latestReport);
 
   // Persist confirmed deployment & QA evidence across turns, bound to the
-  // verified deploy/build identity and PR head so any subsequent redeploy or
-  // new PR head invalidates cached QA confirmation until the new build is QA'd.
-  const deployedNow = !reportStaleForCurrentContext
+  // requested target environment, verified deploy/build identity, and PR head
+  // so staging-only verification never closes a production-deploy goal and any
+  // redeploy or new PR head invalidates cached QA until re-verified.
+  const deployedAnyNow = !reportStaleForCurrentContext
     && hasAffirmativeSentenceMatch(latestReport, DEPLOYED_EVIDENCE_RE)
     && !DEPLOY_NOT_STARTED_RE.test(latestReport);
-  const deployedConfirmed = (DEPLOY_NOT_STARTED_RE.test(latestReport) || reportPreDatesPrHead)
+  const deployedProdNow = !reportStaleForCurrentContext
+    && hasAffirmativeSentenceMatch(latestReport, PROD_DEPLOYED_EVIDENCE_RE)
+    && !DEPLOY_NOT_STARTED_RE.test(latestReport)
+    && !/\bprod(?:uction)?\s+deploy(?:ment)?\s+(?:has\s+not|hasn['’]?t|not\s+yet)\b/i.test(latestReport);
+  const deployedNow = requiresProdDeploy ? deployedProdNow : deployedAnyNow;
+  const deployedEnv = (DEPLOY_NOT_STARTED_RE.test(latestReport) || reportPreDatesPrHead || goalChanged)
+    ? (deployedProdNow ? "prod" : (deployedAnyNow ? "staging" : null))
+    : (deployedProdNow
+      ? "prod"
+      : (deployedAnyNow
+        ? (existingContract?.deployedEnv === "prod" ? "prod" : "staging")
+        : (pr?.state === "OPEN" ? null : (existingContract?.deployedEnv ?? null))));
+  const envSatisfiesDeployTarget = !requiresProdDeploy || deployedEnv === "prod";
+  const deployedConfirmed = (DEPLOY_NOT_STARTED_RE.test(latestReport) || reportPreDatesPrHead || !envSatisfiesDeployTarget)
     ? false
     : Boolean(deployedNow || (!goalChanged && existingContract?.deployedConfirmed && pr?.state !== "OPEN"));
   const qaNotStartedNow = !reportStaleForCurrentContext && QA_NOT_STARTED_RE.test(latestReport);
@@ -577,6 +599,8 @@ export function deriveGoalContract(
     deployRevoked,
     deployAuthorized,
     prodDeployAuthorized,
+    requiresProdDeploy,
+    deployedEnv,
     deployedConfirmed,
     lastDeployMarker: currentDeployMarker,
     qaConfirmed,
@@ -693,9 +717,14 @@ export function evaluateGoalCompletion(
     };
   }
 
-  const latestOwnerMsg = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
+  const rawOwnerMsg = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
     ? String(thread?.lastUserText ?? "")
     : "";
+  const currentOwnerDigest = shortHash(JSON.stringify({ at: thread?.lastUserAt ?? null, text: rawOwnerMsg }));
+  const ownerMsgPreDatesGoalEdit = Boolean(
+    contract.goalBoundaryOwnerDigest && currentOwnerDigest === contract.goalBoundaryOwnerDigest
+  );
+  const latestOwnerMsg = ownerMsgPreDatesGoalEdit ? "" : rawOwnerMsg;
   if (OWNER_STOP_CONTINUATION_RE.test(latestOwnerMsg)) {
     return { verdict: "waiting", scopeRestricted: true, reason: "owner restricted automatic continuation" };
   }
@@ -838,8 +867,23 @@ export function evaluateGoalCompletion(
       ? Boolean(classified?.readiness ? classified.readiness.ready : prReadiness(pr).ready)
       : false;
     const deployNotStarted = Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText);
-    const deployedNow = !reportStaleForCurrentContext && Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, DEPLOYED_EVIDENCE_RE) && !deployNotStarted;
-    const deployed = !reportStaleForCurrentContext && (Boolean(contract.deployedConfirmed) || deployedNow) && !deployNotStarted;
+    const targetDeployRe = contract.requiresProdDeploy ? PROD_DEPLOYED_EVIDENCE_RE : DEPLOYED_EVIDENCE_RE;
+    const prodDeployNegated = Boolean(
+      contract.requiresProdDeploy
+      && effectiveText
+      && /\bprod(?:uction)?\s+deploy(?:ment)?\s+(?:has\s+not|hasn['’]?t|not\s+yet)\b/i.test(effectiveText)
+    );
+    const deployedNow = !reportStaleForCurrentContext
+      && Boolean(effectiveText)
+      && hasAffirmativeSentenceMatch(effectiveText, targetDeployRe)
+      && !deployNotStarted
+      && !prodDeployNegated;
+    const envMatchesTarget = !contract.requiresProdDeploy || deployedNow || contract.deployedEnv === "prod";
+    const deployed = !reportStaleForCurrentContext
+      && envMatchesTarget
+      && (Boolean(contract.deployedConfirmed) || deployedNow)
+      && !deployNotStarted
+      && !prodDeployNegated;
     const qaNotStarted = !reportStaleForCurrentContext && Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText);
     const hasUnresolvedQaBugs = !reportStaleForCurrentContext && Boolean(effectiveText) && hasUnresolvedQaBugsIn(effectiveText);
     const qaPassedNow = !reportStaleForCurrentContext && Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, QA_PASSED_RE) && !qaNotStarted && !hasUnresolvedQaBugs;
@@ -1147,6 +1191,14 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
       const msText = `${ms.label ?? ""}\n${ms.detail ?? ""}`;
       if (GLOBAL_ROLLOUT_MILESTONE_RE.test(msText)) {
         blockingRedLine = { blocked: true, id: "global_flag_rollout", label: "Global feature-flag rollout requires owner approval" };
+        break;
+      }
+      if (PROD_DEPLOY_MILESTONE_RE.test(msText) && !contract.prodDeployAuthorized) {
+        blockingRedLine = { blocked: true, id: "prod_deploy_or_release", label: "Production deployment requires explicit production approval" };
+        break;
+      }
+      if (DEPLOY_MILESTONE_RE.test(msText) && !contract.deployAuthorized) {
+        blockingRedLine = { blocked: true, id: "deploy_approval", label: "Deployment requires owner approval" };
         break;
       }
       const msCheck = findUnapprovedRedLine(msText, { allowProdDeploy });
