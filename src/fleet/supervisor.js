@@ -6021,13 +6021,14 @@ export class FleetSupervisor {
           ),
           config.limits.bodyMax || 220
         );
+        const roundSuffix = Number(contract.continuationRound ?? 0) > 0 ? `:r${contract.continuationRound}` : "";
         asks.push({
           threadKey: thread.key,
           action: "ask-user",
           playbook: null,
           question: {
             kind: isMergeGate ? "ready" : "agent-ask",
-            dedupeKey: `goal-gate:${thread.key}:${verdict.ownerGate || verdict.currentStage || "blocked"}:${shortHash(verdict.blockedReason || verdict.reason || "")}`,
+            dedupeKey: `goal-gate:${thread.key}:${verdict.ownerGate || verdict.currentStage || "blocked"}${roundSuffix}:${shortHash(verdict.blockedReason || verdict.reason || "")}`,
             threadKey: thread.key,
             prRef: pr?.ref ?? contract.prRef ?? null,
             title,

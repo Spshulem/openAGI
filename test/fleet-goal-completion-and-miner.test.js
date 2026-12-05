@@ -2380,3 +2380,132 @@ test("PR #459 Round 19 regressions: revoked deploy blocks staging deploy milesto
   assert.equal(vNarrow3.verdict, "waiting", "superseded pre-edit 'open a PR' message must not lift narrowed localOnly restriction");
   assert.equal(vNarrow3.scopeRestricted, true);
 });
+
+test("PR #459 Round 20 regressions: pending/in-progress milestones stay open, production QA rejects staging-only QA pass, and resumed continuation rounds use distinct owner gate keys", async () => {
+  // 1. Standalone "in progress" / "pending" milestones classify as open (never noted) and prevent premature verified_done!
+  const inProgThread = {
+    key: "paseo:srv_local.in_progress_ms",
+    title: "Deploy and document feature",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging, QA, and finish documentation.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly.\n- **Documentation:** in progress."
+  };
+  const cInProg = deriveGoalContract(inProgThread);
+  assert.equal(cInProg.milestones.find((m) => m.label === "Documentation")?.status, "open");
+  assert.notEqual(evaluateGoalCompletion(cInProg, inProgThread).verdict, "verified_done");
+
+  const pendingTrainThread = {
+    key: "paseo:srv_local.pending_train_ms",
+    title: "Training benchmark E0-E3",
+    agentStatus: "idle",
+    lastUserText: "Complete E0 and E3 benchmarks.",
+    lastAgentFull: "- **E0:** passed holdout checks.\n- **E3:** pending."
+  };
+  const cPendingTrain = deriveGoalContract(pendingTrainThread);
+  assert.equal(cPendingTrain.milestones.find((m) => m.label === "E0")?.status, "done");
+  assert.equal(cPendingTrain.milestones.find((m) => m.label === "E3")?.status, "open");
+  assert.equal(evaluateGoalCompletion(cPendingTrain, pendingTrainThread).verdict, "continue_goal");
+
+  // 2. "Deploy to production and QA" with "Deployed to production. QA passed cleanly on staging." MUST NOT confirm prod QA!
+  const prodStagingQaThread = {
+    key: "paseo:srv_local.prod_staging_qa",
+    title: "Deploy to production and QA",
+    agentStatus: "idle",
+    lastUserText: "Deploy to production and QA.",
+    lastAgentFull: "Deployed to production. QA passed cleanly on staging."
+  };
+  const cProdStageQa = deriveGoalContract(prodStagingQaThread, { pr: { ref: "acme/app#601", state: "MERGED" } });
+  assert.equal(cProdStageQa.deployedConfirmed, true);
+  assert.equal(cProdStageQa.qaConfirmed, false, "staging-only QA must not confirm production QA");
+  const vProdStageQa = evaluateGoalCompletion(cProdStageQa, prodStagingQaThread, { pr: { ref: "acme/app#601", state: "MERGED" } });
+  assert.notEqual(vProdStageQa.verdict, "verified_done");
+  assert.equal(vProdStageQa.verdict, "continue_goal");
+  assert.equal(vProdStageQa.nextStage, "qa");
+
+  const prodRealQaThread = {
+    ...prodStagingQaThread,
+    lastAgentFull: "Deployed to production. QA passed cleanly on production."
+  };
+  const cProdRealQa = deriveGoalContract(prodRealQaThread, { existingContract: cProdStageQa, pr: { ref: "acme/app#601", state: "MERGED" } });
+  assert.equal(cProdRealQa.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(cProdRealQa, prodRealQaThread, { pr: { ref: "acme/app#601", state: "MERGED" } }).verdict, "verified_done");
+
+  // 3. Exhausting continuation cap -> owner clicks "Unblocked — resume" -> exhausting cap a 2nd time surfaces a NEW open question!
+  const capDir = tmpDir("openagi-r20-cap-");
+  let clock = Date.parse("2026-12-05T12:00:00.000Z");
+  const capThread = {
+    key: "paseo:srv_local.cap_round_keys",
+    kind: "paseo",
+    id: "cap_round_keys",
+    title: "Training benchmark E3",
+    workspace: "/tmp/train",
+    agentStatus: "idle",
+    prRefs: [],
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastAgentAt: "2026-12-05T11:05:00.000Z",
+    lastActivityAt: "2026-12-05T11:05:00.000Z",
+    lastUserText: "Complete training benchmark E3.",
+    lastAgentText: "- **E3:** pending.",
+    lastAgentFull: "- **E3:** pending.",
+    meta: { serverId: "srv_local", historyKnown: true }
+  };
+  const capSup = new FleetSupervisor({
+    dataDir: capDir,
+    config: {
+      enabled: true,
+      mode: "auto",
+      paseo: { enabled: true, only: true },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      listPaseoThreads: async () => [capThread],
+      executor: {
+        deliver: async (req) => ({ status: "sent", route: req.route }),
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  capSup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(clock).toISOString() });
+  capSup.knownThreads.set(capThread.key, capThread);
+  capSup.trackWork({
+    project: "train",
+    goal: "Complete training benchmark E3",
+    doneCriteria: "E3 passes",
+    threadKey: capThread.key,
+    permittedNudges: "resume_owner"
+  });
+  // Exhaust round 0 cap -> first escalation question!
+  capSup.goalContracts.syncThread(capThread, { activeGoal: capSup.activeWork.state.items[0] });
+  capSup.goalContracts.recordContinuation(capThread.key, { nextStage: "train_and_eval", at: clock });
+  capSup.goalContracts.recordContinuation(capThread.key, { nextStage: "train_and_eval", at: clock });
+  await capSup.tick({ reason: "round0-cap" });
+  const q1 = capSup.store.openQuestions().find((q) => q.threadKey === capThread.key && String(q.dedupeKey ?? "").startsWith("goal-gate:"));
+  assert.ok(q1, "first exhausted round should surface an open goal-gate question");
+
+  // Owner answers "Unblocked — resume" -> continuationRound increments to 1!
+  clock += 5 * 60_000;
+  await capSup.answerQuestion(q1.id, "Unblocked — resume");
+  assert.equal(capSup.goalContracts.get(capThread.key)?.continuationRound, 1);
+
+  // Exhaust round 1 cap -> MUST surface a SECOND open question (not suppressed by answered q1)!
+  clock += 60 * 60_000;
+  capSup.goalContracts.recordContinuation(capThread.key, { nextStage: "train_and_eval", at: clock });
+  capSup.goalContracts.recordContinuation(capThread.key, { nextStage: "train_and_eval", at: clock });
+  await capSup.tick({ reason: "round1-cap" });
+  const q2 = capSup.store.openQuestions().find((q) => q.threadKey === capThread.key && String(q.dedupeKey ?? "").startsWith("goal-gate:"));
+  assert.ok(q2, "second exhausted round after owner resume must surface a new open question");
+  assert.notEqual(q2.dedupeKey, q1.dedupeKey, "resumed continuation round must use a distinct gate dedupeKey");
+  capSup.stop();
+});

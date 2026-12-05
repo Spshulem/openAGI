@@ -44,7 +44,9 @@ const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|loo
 const DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:staging|prod(?:uction)?|live|buildbot|distiller)|redeployed\b|deployment\s+(?:completed|succeeded|live|verified)|rollout\s+(?:completed|succeeded)|now\s+live\s+on\s+(?:staging|prod(?:uction)?))\b/i;
 const PROD_DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:prod(?:uction)?|live|buildbot|distiller)|prod(?:uction)?\s+deploy(?:ment)?\s+(?:completed|succeeded|live|verified)|now\s+live\s+(?:on|in)\s+prod(?:uction)?)\b/i;
 const DEPLOY_NOT_STARTED_RE = /\b(?:deploy(?:ment)?\s+(?:has\s+not\s+started|hasn['’]?t\s+started|never\s+started|not\s+(?:yet\s+)?(?:started|done|run|completed))|(?:has|have|was|is)\s+not\s+(?:yet\s+)?been\s+(?:re)?deployed|not\s+(?:yet\s+)?deployed|qa\s+passed\s+locally|tested\s+locally\s+only)\b/i;
-const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|qa\s+(?:found|caught|hit)\s+(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)|verified\s+(?:end[- ]to[- ]end|on\s+staging|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
+const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|qa\s+(?:found|caught|hit)\s+(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)|verified\s+(?:end[- ]to[- ]end|on\s+staging|on\s+prod(?:uction)?|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
+const STAGING_OR_LOCAL_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:staging|local(?:host)?)|staging\s+qa|local(?:ly)?\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:locally|on\s+staging|in\s+staging))\b/i;
+const PROD_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:prod(?:uction)?|live)|(?:prod(?:uction)?|live)\s+qa)\b/i;
 const QA_NOT_STARTED_RE = /\bqa\s+(?:has\s+not|hasn['’]?t|not\s+yet)\s+(?:started|begun|run|completed|passed|been\s+(?:run|started|completed))\b/i;
 const QA_BUGS_FOUND_RE = /\b(?:qa\s+(?:failed\b|(?:found|caught|hit)(?!\s+(?:0|zero|no)\b))|(?<!\b(?:0|zero|no)\s+)(?:bugs?|regressions?)\s+(?:found|remaining|during\s+qa)|failed\s+(?:on\s+staging|during\s+qa|live\s+qa)|still\s+broken\s+on\s+staging|regression\s+found\s+in\s+qa)\b/i;
 const GLOBAL_ROLLOUT_DONE_RE = /\b(?:enabled|turned\s+on|rolled\s+out)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)\b/i;
@@ -71,6 +73,8 @@ const OWNER_UNLOCK_BLOCK_RE = new RegExp([
 const FULL_GOAL_DONE_RE = /\b(?:all\s+(?:in[- ]scope\s+)?(?:goals?|milestones?|benchmarks?|stages?|checks?|requirements?)\s+(?:are|have\s+been)\s+(?:met|complete|completed|verified|done|passed)|definition\s+of\s+done\s+(?:is|has\s+been)\s+(?:met|satisfied|completed)|100%\s+(?:complete|done|verified)|nothing\s+(?:else|more|left)\s+(?:is\s+)?(?:needed|remaining|to\s+do))\b/i;
 
 const OPEN_MILESTONE_SIGNAL_RE = /\b(?:remains?\s+(?:stopped|open|no[- ]?go|pending|blocked|unfinished|incomplete)|(?:has|have|did)\s+not\s+(?:yet\s+)?(?:started|begun|pass(?:ed)?|succeed(?:ed)?|complete(?:d)?|verified)|not\s+(?:yet\s+)?(?:started|begun|complete|completed|verified|done|trained|deployed|qa'?d|green|passing|passed)|no\s+real\s+training|0\/[1-9]\d*|still\s+(?:open|pending|failing|unfinished|failing\s+gates|needs?\s+(?:a\s+|to\s+)?(?:training|run|work|fix|verification|qa|deploy|benchmark|test))|failed\s+.*gates?)\b/i;
+const OPEN_MILESTONE_STATUS_RE = /\b(?:pending|in\s+progress|wip|work\s+in\s+progress|todo|to\s+do|queued|ongoing|unstarted|incomplete|unfinished)\b/i;
+const NEGATED_OPEN_STATUS_RE = /\b(?:no|0|zero|none)\s+(?:[a-z]+\s+){0,2}(?:pending|open|incomplete|unfinished|todo|remaining)\b/i;
 const DONE_MILESTONE_SIGNAL_RE = /\b(?:loaded\s+and\s+serving|passed\s+(?:holdout\s+)?checks?|merged\s+and\s+installed|verified\s+with\s+\d+|completed\s+successfully|succeeded\b|all\s+\d+\s+tests?\s+pass(?:ed)?|done\b|green\b)\b/i;
 const PASS_FRACTION_RE = /\b(\d+)\s*\/\s*(\d+)\s+(?:(?:[a-z0-9_-]+\s+){0,3})?(?:pass(?:ed|ing)?|complete(?:d)?|done|green|verified|met|succeeded)\b/gi;
 const PASS_FRACTION_AFTER_VERB_RE = /\b(?:pass(?:ed|ing)?|complete(?:d)?|verified|met|succeeded)\s+(\d+)\s*\/\s*(\d+)(?:\s+[a-z0-9_-]+){0,3}\b/gi;
@@ -162,6 +166,27 @@ function hasAffirmativeSentenceMatch(text, targetRe, negatedPrefixRe = GLOBAL_RO
   return lastAffirmativeIdx >= 0 && lastAffirmativeIdx > lastNegatedIdx;
 }
 
+function hasTargetEnvQaPass(text, { requiresProdDeploy = false } = {}) {
+  const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  let lastPassIdx = -1;
+  let lastInvalidIdx = -1;
+  for (let i = 0; i < sentences.length; i += 1) {
+    const sentence = sentences[i];
+    if (!QA_PASSED_RE.test(sentence)) continue;
+    const affirmative = hasAffirmativeSentenceMatch(sentence, QA_PASSED_RE);
+    if (!affirmative) {
+      lastInvalidIdx = i;
+      continue;
+    }
+    if (requiresProdDeploy && STAGING_OR_LOCAL_QA_QUALIFIER_RE.test(sentence) && !PROD_QA_QUALIFIER_RE.test(sentence)) {
+      lastInvalidIdx = i;
+      continue;
+    }
+    lastPassIdx = i;
+  }
+  return lastPassIdx >= 0 && lastPassIdx > lastInvalidIdx;
+}
+
 function reportDigestFor(thread, latestReport) {
   return shortHash(JSON.stringify({
     at: thread?.lastAgentAt ?? null,
@@ -248,6 +273,7 @@ export function extractMilestonesFromText(text) {
     if (OWNER_UNLOCK_BLOCK_RE.test(detail)) status = "blocked_on_owner";
     else if (frac.hasPartial || doneNegated || OPEN_MILESTONE_SIGNAL_RE.test(detail)) status = "open";
     else if (frac.hasFull || doneAffirmative) status = "done";
+    else if (OPEN_MILESTONE_STATUS_RE.test(detail) && !NEGATED_OPEN_STATUS_RE.test(detail)) status = "open";
 
     out.push({
       id: `ms_${shortHash(key)}`,
@@ -495,7 +521,7 @@ export function deriveGoalContract(
   const qaNotStartedNow = !reportStaleForCurrentContext && QA_NOT_STARTED_RE.test(latestReport);
   const qaUnresolvedNow = !reportStaleForCurrentContext && hasUnresolvedQaBugsIn(latestReport);
   const qaPassedNow = !reportStaleForCurrentContext
-    && hasAffirmativeSentenceMatch(latestReport, QA_PASSED_RE)
+    && hasTargetEnvQaPass(latestReport, { requiresProdDeploy })
     && !qaNotStartedNow
     && !qaUnresolvedNow;
   const currentDeployMarker = deployedNow
@@ -614,6 +640,7 @@ export function deriveGoalContract(
     stalePrHeadReportDigest,
     autoContinue,
     continuationCount: goalChanged ? 0 : Number(existingContract?.continuationCount ?? 0),
+    continuationRound: goalChanged ? 0 : Number(existingContract?.continuationRound ?? 0),
     lastContinuationAt: goalChanged ? null : (existingContract?.lastContinuationAt ?? null),
     lastProgressDigest: existingContract?.lastProgressDigest ?? null,
     status: existingContract?.status ?? "active",
@@ -886,7 +913,11 @@ export function evaluateGoalCompletion(
       && !prodDeployNegated;
     const qaNotStarted = !reportStaleForCurrentContext && Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText);
     const hasUnresolvedQaBugs = !reportStaleForCurrentContext && Boolean(effectiveText) && hasUnresolvedQaBugsIn(effectiveText);
-    const qaPassedNow = !reportStaleForCurrentContext && Boolean(effectiveText) && hasAffirmativeSentenceMatch(effectiveText, QA_PASSED_RE) && !qaNotStarted && !hasUnresolvedQaBugs;
+    const qaPassedNow = !reportStaleForCurrentContext
+      && Boolean(effectiveText)
+      && hasTargetEnvQaPass(effectiveText, { requiresProdDeploy: Boolean(contract.requiresProdDeploy) })
+      && !qaNotStarted
+      && !hasUnresolvedQaBugs;
     const freshDeployUnverified = deployedNow && !qaPassedNow && (
       !contract.qaConfirmed
       || shortHash(JSON.stringify({ prHead: pr?.headOid ?? null, at: thread?.lastAgentAt ?? null, report: effectiveText.slice(0, 300) })) !== contract.qaVerifiedDeployMarker
@@ -1333,6 +1364,7 @@ export class GoalContractStore {
     const rec = this.get(threadKey);
     if (!rec) return null;
     rec.continuationCount = 0;
+    rec.continuationRound = Number(rec.continuationRound ?? 0) + 1;
     rec.lastContinuationAt = null;
     rec.ownerBlockedOn = null;
     rec.status = "active";
