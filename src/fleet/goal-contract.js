@@ -567,7 +567,7 @@ function hasPublicStoreSubmittedEvidence(text) {
 
 function detectDeployedEnvsIn(text, { requiresProdDeploy = false, requiresStagingDeploy = false, prodDeployNegated = false } = {}) {
   const s = String(text ?? "");
-  if (!s || DEPLOY_NOT_STARTED_RE.test(s)) return { envs: [], deployedProd: false, deployedStaging: false, deployedAny: false };
+  if (!s) return { envs: [], deployedProd: false, deployedStaging: false, deployedAny: false };
   const sentences = s.split(/\r?\n|(?<=[.!?])\s+/).map((x) => x.trim()).filter(Boolean);
   const envs = new Set();
   let deployedProd = false;
@@ -651,6 +651,59 @@ function detectRolledBackEnvsIn(text) {
   return rolledBack;
 }
 
+function detectNotStartedEnvsIn(text, notStartedRe) {
+  const s = String(text ?? "");
+  const envs = new Set();
+  if (!s || !notStartedRe.test(s)) return envs;
+  const clauses = s.split(/\r?\n|(?<=[.!?])\s+|;\s*/).map((c) => c.trim()).filter(Boolean);
+  for (const clause of clauses) {
+    if (!notStartedRe.test(clause)) continue;
+    const mentionsProd = /\bprod(?:uction)?\b|\blive\s+(?:env(?:ironment)?|deploy(?:ment)?|build|site|service|release)\b/i.test(clause);
+    const mentionsStaging = /\bstaging\b/i.test(clause);
+    const mentionsNonTarget = NON_TARGET_DEPLOY_ENV_RE.test(clause) || NON_TARGET_QA_ENV_RE.test(clause);
+    if (mentionsProd) envs.add("prod");
+    if (mentionsStaging) envs.add("staging");
+    if (!mentionsProd && !mentionsStaging && !mentionsNonTarget) envs.add("generic");
+  }
+  return envs;
+}
+
+function stripIrrelevantEnvStatusClauses(text, {
+  requiresProdDeploy = false,
+  requiresStagingDeploy = false,
+  requiresProdQa = false,
+  requiresStagingQa = false
+} = {}) {
+  const s = String(text ?? "");
+  if (!s || (!requiresProdDeploy && !requiresStagingDeploy && !requiresProdQa && !requiresStagingQa)) {
+    return s;
+  }
+  const clauses = s.split(/\r?\n|(?<=[.!?])\s+|;\s*/).map((c) => c.trim()).filter(Boolean);
+  const kept = [];
+  for (const clause of clauses) {
+    if (DEPLOY_NOT_STARTED_RE.test(clause)) {
+      const impact = rollbackImpactFor(detectNotStartedEnvsIn(clause, DEPLOY_NOT_STARTED_RE), {
+        requiresProdDeploy,
+        requiresStagingDeploy,
+        requiresProdQa,
+        requiresStagingQa
+      });
+      if (!impact.targetDeploy && !impact.targetQa) continue;
+    }
+    if (QA_NOT_STARTED_RE.test(clause)) {
+      const impact = rollbackImpactFor(detectNotStartedEnvsIn(clause, QA_NOT_STARTED_RE), {
+        requiresProdDeploy,
+        requiresStagingDeploy,
+        requiresProdQa,
+        requiresStagingQa
+      });
+      if (!impact.targetDeploy && !impact.targetQa) continue;
+    }
+    kept.push(clause);
+  }
+  return kept.join(". ");
+}
+
 function rollbackImpactFor(rolledBackEnvs, {
   requiresProdDeploy = false,
   requiresStagingDeploy = false,
@@ -685,10 +738,18 @@ const PEER_AGENT_WAIT_PATTERNS = [
   new RegExp(String.raw`\b(?:once|when)\s+(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\s+(?:reports?|finishes?|completes?|responds?|replies?|tells?\s+me|notifies?\s+me|lets?\s+me\s+know)\b`, "i")
 ];
 const PEER_AGENT_MENTION_RE = new RegExp(String.raw`\b${PEER_AGENT_NOUN_SRC}\b`, "i");
-const PEER_AGENT_RESOLVE_SUBJECT_RE = new RegExp(String.raw`\b(?:it|they|the\s+(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}|that\s+${PEER_AGENT_NOUN_SRC})\b`, "i");
-const PEER_AGENT_RESOLVE_VERB_RE = /\b(?:already\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed|came\s+back\s+up|is\s+(?:done|finished|complete(?:d)?|ready|back\s+up))\b/i;
+const PEER_AGENT_RESOLVE_SUBJECT_RE = new RegExp(String.raw`\b(?:it|they|which|who|the\s+(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}|that\s+${PEER_AGENT_NOUN_SRC})\b`, "i");
+const PEER_AGENT_RESOLVE_VERB_RE = /\b(?:already\s+|now\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed|came\s+back\s+up|is\s+(?:done|finished|complete(?:d)?|ready|back\s+up)|has\s+(?:now\s+|already\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed))\b/i;
 const PEER_AGENT_STILL_ACTIVE_RE = /\b(?:when|once|until|will|still|(?:is|are|was|were|remains?|stay(?:s|ing)?)\s+(?:still\s+)?(?:running|in\s+progress)|in\s+progress)\b/i;
 const PEER_AGENT_NEGATED_RESOLVE_RE = /\b(?:not(?:\s+yet)?|n['’]t|never|no\s+(?:reply|response|word|update))\b/i;
+
+function isPeerWaitResolutionFragment(fragment) {
+  const s = String(fragment ?? "").trim();
+  if (!s || PEER_AGENT_STILL_ACTIVE_RE.test(s)) return false;
+  if (/\bno\s+longer\s+(?:waiting|blocked)\b/i.test(s)) return true;
+  if (PEER_AGENT_NEGATED_RESOLVE_RE.test(s)) return false;
+  return PEER_AGENT_RESOLVE_SUBJECT_RE.test(s) && PEER_AGENT_RESOLVE_VERB_RE.test(s);
+}
 
 export function isWaitingOnPeerAgent(text) {
   const s = stripMarkdown(String(text ?? "")).trim();
@@ -698,25 +759,31 @@ export function isWaitingOnPeerAgent(text) {
     .map((x) => x.trim())
     .filter(Boolean);
   let lastWaitIdx = -1;
+  let lastWaitTail = "";
   const mentionsPeerAgent = PEER_AGENT_MENTION_RE.test(s);
+  const pronounWaitRe = /\b(?:once|when)\s+it\s+(?:reports?|finishes?|completes?|clears?|notifies?\s+me|tells?\s+me)\b/i;
   for (let i = 0; i < clauses.length; i += 1) {
     const clause = clauses[i];
-    if (
-      PEER_AGENT_WAIT_PATTERNS.some((re) => re.test(clause))
-      || (mentionsPeerAgent && /\b(?:once|when)\s+it\s+(?:reports?|finishes?|completes?|clears?|notifies?\s+me|tells?\s+me)\b/i.test(clause))
-    ) {
+    let matched = null;
+    for (const re of PEER_AGENT_WAIT_PATTERNS) {
+      const m = re.exec(clause);
+      if (m) {
+        matched = m;
+        break;
+      }
+    }
+    if (!matched && mentionsPeerAgent) {
+      matched = pronounWaitRe.exec(clause);
+    }
+    if (matched) {
       lastWaitIdx = i;
+      lastWaitTail = clause.slice(matched.index + matched[0].length);
     }
   }
   if (lastWaitIdx < 0) return false;
+  if (isPeerWaitResolutionFragment(lastWaitTail)) return false;
   for (let i = lastWaitIdx + 1; i < clauses.length; i += 1) {
-    const after = clauses[i];
-    if (PEER_AGENT_STILL_ACTIVE_RE.test(after)) continue;
-    if (/\bno\s+longer\s+(?:waiting|blocked)\b/i.test(after)) return false;
-    if (PEER_AGENT_NEGATED_RESOLVE_RE.test(after)) continue;
-    if (PEER_AGENT_RESOLVE_SUBJECT_RE.test(after) && PEER_AGENT_RESOLVE_VERB_RE.test(after)) {
-      return false;
-    }
+    if (isPeerWaitResolutionFragment(clauses[i])) return false;
   }
   return true;
 }
@@ -2074,13 +2141,20 @@ export function deriveGoalContract(
     requiresProdQa,
     requiresStagingQa
   });
-  const deployDetectNow = (!reportStaleForCurrentContext && !rollbackNow.generic)
+  const deployNotStartedEnvsNow = !reportStaleForCurrentContext ? detectNotStartedEnvsIn(latestReport, DEPLOY_NOT_STARTED_RE) : new Set();
+  const deployNotStartedNow = rollbackImpactFor(deployNotStartedEnvsNow, {
+    requiresProdDeploy,
+    requiresStagingDeploy,
+    requiresProdQa,
+    requiresStagingQa
+  });
+  const deployDetectNow = (!reportStaleForCurrentContext && !rollbackNow.generic && !deployNotStartedNow.generic)
     ? detectDeployedEnvsIn(latestReport, { requiresProdDeploy, requiresStagingDeploy })
     : { envs: [], deployedProd: false, deployedStaging: false, deployedAny: false };
-  const deployedNowEnvs = deployDetectNow.envs.filter((env) => !rollbackNow.isEnvRolledBack(env));
-  const deployedProdNow = deployDetectNow.deployedProd && !rollbackNow.isEnvRolledBack("prod");
-  const deployedStagingNow = deployDetectNow.deployedStaging && !rollbackNow.isEnvRolledBack("staging");
-  const deployedAnyNow = deployedNowEnvs.length > 0 || (deployDetectNow.deployedAny && !rollbackNow.targetDeploy);
+  const deployedNowEnvs = deployDetectNow.envs.filter((env) => !rollbackNow.isEnvRolledBack(env) && !deployNotStartedNow.isEnvRolledBack(env));
+  const deployedProdNow = deployDetectNow.deployedProd && !rollbackNow.isEnvRolledBack("prod") && !deployNotStartedNow.isEnvRolledBack("prod");
+  const deployedStagingNow = deployDetectNow.deployedStaging && !rollbackNow.isEnvRolledBack("staging") && !deployNotStartedNow.isEnvRolledBack("staging");
+  const deployedAnyNow = deployedNowEnvs.length > 0 || (deployDetectNow.deployedAny && !rollbackNow.targetDeploy && !deployNotStartedNow.targetDeploy);
   const deployedNow = (requiresProdDeploy || requiresStagingDeploy)
     ? ((!requiresProdDeploy || deployedNowEnvs.includes("prod")) && (!requiresStagingDeploy || deployedNowEnvs.includes("staging")))
     : deployedAnyNow;
@@ -2089,7 +2163,7 @@ export function deriveGoalContract(
     !goalChanged && prHead && existingContract?.deployedPrHead && prHead !== existingContract.deployedPrHead
   );
   const invalidatePriorDeploys = Boolean(
-    DEPLOY_NOT_STARTED_RE.test(latestReport)
+    deployNotStartedNow.generic
     || rollbackNow.generic
     || reportPreDatesPrHead
     || goalChanged
@@ -2101,7 +2175,7 @@ export function deriveGoalContract(
     : (Array.isArray(existingContract?.deployedEnvs) && existingContract.deployedEnvs.length > 0
       ? [...existingContract.deployedEnvs]
       : (existingContract?.deployedEnv ? [existingContract.deployedEnv] : [])
-    ).filter((env) => !rollbackNow.isEnvRolledBack(env));
+    ).filter((env) => !rollbackNow.isEnvRolledBack(env) && !deployNotStartedNow.isEnvRolledBack(env));
   const mergedDeployedEnvsSet = new Set([
     ...prevDeployedEnvs,
     ...deployedNowEnvs
@@ -2116,20 +2190,26 @@ export function deriveGoalContract(
         : null));
   const envSatisfiesDeployTarget = (!requiresProdDeploy || mergedDeployedEnvsSet.has("prod"))
     && (!requiresStagingDeploy || mergedDeployedEnvsSet.has("staging"));
-  const deployedConfirmed = (DEPLOY_NOT_STARTED_RE.test(latestReport) || rollbackNow.targetDeploy || reportPreDatesPrHead || !envSatisfiesDeployTarget || (prHeadChangedSinceDeploy && !deployedAnyTargetNow))
+  const deployedConfirmed = (deployNotStartedNow.targetDeploy || rollbackNow.targetDeploy || reportPreDatesPrHead || !envSatisfiesDeployTarget || (prHeadChangedSinceDeploy && !deployedAnyTargetNow))
     ? false
     : Boolean(deployedAnyTargetNow || (!goalChanged && existingContract?.deployedConfirmed && pr?.state !== "OPEN"));
   const deployedPrHead = (deployedConfirmed || deployedAnyTargetNow)
     ? (deployedAnyTargetNow ? (prHead ?? existingContract?.deployedPrHead ?? null) : (existingContract?.deployedPrHead ?? null))
     : null;
-  const qaNotStartedNow = !reportStaleForCurrentContext && QA_NOT_STARTED_RE.test(latestReport);
+  const qaNotStartedEnvsNow = !reportStaleForCurrentContext ? detectNotStartedEnvsIn(latestReport, QA_NOT_STARTED_RE) : new Set();
+  const qaNotStartedNow = rollbackImpactFor(qaNotStartedEnvsNow, {
+    requiresProdDeploy,
+    requiresStagingDeploy,
+    requiresProdQa,
+    requiresStagingQa
+  });
   const qaUnresolvedBugEnvs = !reportStaleForCurrentContext ? findUnresolvedQaBugEnvs(latestReport) : new Set();
   const requiresProdTarget = Boolean(requiresProdDeploy || requiresProdQa);
   const qaUnresolvedNow = hasRelevantQaBugEnvs(qaUnresolvedBugEnvs, {
     requiresProdQa: requiresProdTarget,
     requiresStagingQa
   });
-  const qaPassCheckNow = !reportStaleForCurrentContext && !rollbackNow.generic && !qaNotStartedNow && !qaUnresolvedBugEnvs.has("generic")
+  const qaPassCheckNow = !reportStaleForCurrentContext && !rollbackNow.generic && !deployNotStartedNow.generic && !qaNotStartedNow.generic && !qaUnresolvedBugEnvs.has("generic")
     ? detectTargetEnvQaPass(latestReport, {
       requiresProdDeploy: requiresProdTarget,
       requiresStagingQa,
@@ -2140,7 +2220,7 @@ export function deriveGoalContract(
     : { passed: false, env: null, passedEnvs: [] };
   const currentDeployMarker = deployedAnyTargetNow
     ? shortHash(JSON.stringify({ prHead, at: reportAt ?? null, report: latestReport.slice(0, 300) }))
-    : (goalChanged || rollbackNow.targetDeploy || reportPreDatesPrHead || prHeadChangedSinceDeploy ? null : (existingContract?.lastDeployMarker ?? null));
+    : (goalChanged || rollbackNow.targetDeploy || deployNotStartedNow.targetDeploy || reportPreDatesPrHead || prHeadChangedSinceDeploy ? null : (existingContract?.lastDeployMarker ?? null));
   const prHeadChangedSinceQa = Boolean(
     requiresDeploy && !goalChanged && prHead && existingContract?.qaVerifiedPrHead && prHead !== existingContract.qaVerifiedPrHead
   );
@@ -2168,9 +2248,9 @@ export function deriveGoalContract(
     || (redeployedWithoutQa && !deployedProdNow && !deployedStagingNow)
   );
   const invalidateAllQaNow = Boolean(
-    qaNotStartedNow
+    qaNotStartedNow.generic
     || qaUnresolvedBugEnvs.has("generic")
-    || DEPLOY_NOT_STARTED_RE.test(latestReport)
+    || deployNotStartedNow.generic
     || rollbackNow.generic
     || (requiresDeploy && pr?.state === "OPEN")
     || reportStaleForCurrentContext
@@ -2179,7 +2259,7 @@ export function deriveGoalContract(
   if (!invalidateAllQaNow) {
     if (!invalidatePriorQaCache) {
       for (const env of prevQaEnvs) {
-        if (qaUnresolvedBugEnvs.has(env) || rollbackNow.isEnvRolledBack(env)) continue;
+        if (qaUnresolvedBugEnvs.has(env) || rollbackNow.isEnvRolledBack(env) || deployNotStartedNow.isEnvRolledBack(env) || qaNotStartedNow.isEnvRolledBack(env)) continue;
         if (!deploySatisfiedForEnv(env)) continue;
         if (redeployedWithoutQa && env === "prod" && deployedProdNow) continue;
         if (redeployedWithoutQa && env === "staging" && deployedStagingNow) continue;
@@ -2187,7 +2267,7 @@ export function deriveGoalContract(
       }
     }
     for (const env of qaPassCheckNow.passedEnvs) {
-      if (qaUnresolvedBugEnvs.has(env) || rollbackNow.isEnvRolledBack(env)) continue;
+      if (qaUnresolvedBugEnvs.has(env) || rollbackNow.isEnvRolledBack(env) || deployNotStartedNow.isEnvRolledBack(env) || qaNotStartedNow.isEnvRolledBack(env)) continue;
       if (!deploySatisfiedForEnv(env)) continue;
       mergedQaEnvsSet.add(env);
     }
@@ -2196,7 +2276,7 @@ export function deriveGoalContract(
   const qaCoversRequiredEnvs = (requiresProdTarget || requiresStagingQa)
     ? ((!requiresProdTarget || mergedQaEnvsSet.has("prod")) && (!requiresStagingQa || mergedQaEnvsSet.has("staging")))
     : (qaPassCheckNow.passed || mergedQaEnvsSet.size > 0);
-  const qaConfirmed = !invalidateAllQaNow && !rollbackNow.targetQa && !qaUnresolvedNow && deploySatisfiedForQa && qaCoversRequiredEnvs;
+  const qaConfirmed = !invalidateAllQaNow && !rollbackNow.targetQa && !deployNotStartedNow.targetDeploy && !qaNotStartedNow.targetQa && !qaUnresolvedNow && deploySatisfiedForQa && qaCoversRequiredEnvs;
   const qaVerifiedEnv = qaConfirmed
     ? (qaPassCheckNow.env ?? (mergedQaEnvsSet.has("prod") ? "prod" : (mergedQaEnvsSet.has("staging") ? "staging" : null)))
     : null;
@@ -2206,10 +2286,10 @@ export function deriveGoalContract(
   const qaVerifiedPrHead = qaConfirmed
     ? (qaPassCheckNow.passed ? (prHead ?? existingContract?.qaVerifiedPrHead ?? null) : (existingContract?.qaVerifiedPrHead ?? null))
     : null;
-  const globalRolloutNow = !reportStaleForCurrentContext && !rollbackNow.targetDeploy && !rollbackNow.targetQa && hasAffirmativeSentenceMatch(latestReport, GLOBAL_ROLLOUT_DONE_RE);
+  const globalRolloutNow = !reportStaleForCurrentContext && !rollbackNow.targetDeploy && !rollbackNow.targetQa && !deployNotStartedNow.targetDeploy && !qaNotStartedNow.targetQa && hasAffirmativeSentenceMatch(latestReport, GLOBAL_ROLLOUT_DONE_RE);
   const globalRolloutNegatedNow = !reportStaleForCurrentContext && GLOBAL_ROLLOUT_DONE_RE.test(latestReport) && !globalRolloutNow;
   const invalidatePriorGlobalRollout = Boolean(goalChanged || prHeadChangedSinceQa || prHeadChangedSinceDeploy || redeployedWithoutQa);
-  const invalidateAllGlobalRolloutNow = Boolean(globalRolloutNegatedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || rollbackNow.targetDeploy || rollbackNow.targetQa || pr?.state === "OPEN" || reportStaleForCurrentContext);
+  const invalidateAllGlobalRolloutNow = Boolean(globalRolloutNegatedNow || deployNotStartedNow.targetDeploy || qaNotStartedNow.targetQa || rollbackNow.targetDeploy || rollbackNow.targetQa || pr?.state === "OPEN" || reportStaleForCurrentContext);
   const globalRolloutConfirmed = invalidateAllGlobalRolloutNow
     ? false
     : Boolean((globalRolloutNow && deploySatisfiedForQa && qaConfirmed) || (!invalidatePriorGlobalRollout && existingContract?.globalRolloutConfirmed && deploySatisfiedForQa && qaConfirmed));
@@ -2527,12 +2607,20 @@ export function deriveGoalContract(
   // without naming any open/blocked milestone, reconcile previously open or
   // resolved owner-blocked milestones to done.
   const reportFractions = reportStaleForCurrentContext ? { hasPartial: false, hasFull: false } : analyzePassFractions(latestReport);
+  const relevantProseReport = reportStaleForCurrentContext
+    ? ""
+    : stripIrrelevantEnvStatusClauses(latestReport, {
+      requiresProdDeploy,
+      requiresStagingDeploy,
+      requiresProdQa,
+      requiresStagingQa
+    });
   const hasNewOpenOrBlocked = extractedMilestones.some((m) => m.status === "open" || m.status === "blocked_on_owner")
     || reportFractions.hasPartial
-    || (!reportStaleForCurrentContext && OPEN_MILESTONE_SIGNAL_RE.test(latestReport))
-    || (!reportStaleForCurrentContext && hasUnfinishedProseStatus(latestReport))
+    || (!reportStaleForCurrentContext && OPEN_MILESTONE_SIGNAL_RE.test(relevantProseReport))
+    || (!reportStaleForCurrentContext && hasUnfinishedProseStatus(relevantProseReport))
     || (!reportStaleForCurrentContext && hasAffirmativeOwnerBlocker(latestReport))
-    || (!reportStaleForCurrentContext && GENERIC_BLOCKED_RE.test(latestReport))
+    || (!reportStaleForCurrentContext && GENERIC_BLOCKED_RE.test(relevantProseReport))
     || (!reportStaleForCurrentContext && hasUnresolvedTestFailuresIn(latestReport));
   if (!reportStaleForCurrentContext && !hasAffirmativeOwnerBlocker(latestReport) && OWNER_UNLOCK_RESOLVED_RE.test(latestReport)) {
     const blockedEntries = [...milestoneMap.entries()].filter(([, ms]) => ms.status === "blocked_on_owner");
@@ -2757,18 +2845,42 @@ export function hasOutstandingGoalScope(contract, thread, { pr = null, activeGoa
       || (contract?.workflowKind === "ship_and_qa" && Boolean(contract?.requiresPrOpen || (contract?.requiresPrMerge && /\b(?:pr\b|pull\s+request)\b/i.test(String(contract?.rawGoal || contract?.goal || "")))) && !pr && !PR_MERGED_TEXT_RE.test(effectiveText))
     )
   );
+  const scopeDeployNotStarted = Boolean(effectiveText) && rollbackImpactFor(
+    detectNotStartedEnvsIn(effectiveText, DEPLOY_NOT_STARTED_RE),
+    {
+      requiresProdDeploy: Boolean(contract?.requiresProdDeploy),
+      requiresStagingDeploy: Boolean(contract?.requiresStagingDeploy),
+      requiresProdQa: Boolean(contract?.requiresProdQa),
+      requiresStagingQa: Boolean(contract?.requiresStagingQa)
+    }
+  ).targetDeploy;
+  const scopeQaNotStarted = Boolean(effectiveText) && rollbackImpactFor(
+    detectNotStartedEnvsIn(effectiveText, QA_NOT_STARTED_RE),
+    {
+      requiresProdDeploy: Boolean(contract?.requiresProdDeploy),
+      requiresStagingDeploy: Boolean(contract?.requiresStagingDeploy),
+      requiresProdQa: Boolean(contract?.requiresProdQa),
+      requiresStagingQa: Boolean(contract?.requiresStagingQa)
+    }
+  ).targetQa;
   const hasPendingMandatoryStage = (contract?.workflowKind === "ship_and_qa" && !localOnlyScope && !(contract?.deployedConfirmed && contract?.qaConfirmed))
     || (contract?.workflowKind === "store_submission" && !contract?.storeSubmissionConfirmed)
     || linkedPrNotReady
     || (Boolean(effectiveText) && hasUnresolvedTestFailuresIn(effectiveText))
-    || (Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText))
-    || (Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText));
+    || scopeDeployNotStarted
+    || scopeQaNotStarted;
   if (hasPendingMandatoryStage) return true;
-  const proseHasUnfinishedWork = Boolean(effectiveText) && (
-    analyzePassFractions(effectiveText).hasPartial
-    || OPEN_MILESTONE_SIGNAL_RE.test(effectiveText)
-    || hasUnfinishedProseStatus(effectiveText)
-    || hasAffirmativeSentenceMatch(effectiveText, GENERIC_BLOCKED_RE, OWNER_BLOCKER_NEGATED_PREFIX_RE)
+  const relevantScopeText = stripIrrelevantEnvStatusClauses(effectiveText, {
+    requiresProdDeploy: Boolean(contract?.requiresProdDeploy),
+    requiresStagingDeploy: Boolean(contract?.requiresStagingDeploy),
+    requiresProdQa: Boolean(contract?.requiresProdQa),
+    requiresStagingQa: Boolean(contract?.requiresStagingQa)
+  });
+  const proseHasUnfinishedWork = Boolean(relevantScopeText) && (
+    analyzePassFractions(relevantScopeText).hasPartial
+    || OPEN_MILESTONE_SIGNAL_RE.test(relevantScopeText)
+    || hasUnfinishedProseStatus(relevantScopeText)
+    || hasAffirmativeSentenceMatch(relevantScopeText, GENERIC_BLOCKED_RE, OWNER_BLOCKER_NEGATED_PREFIX_RE)
   );
   if (proseHasUnfinishedWork) return true;
   // Honor persisted verified_done when no open milestones, mandatory stages,
@@ -2927,11 +3039,17 @@ export function evaluateGoalCompletion(
   const permittedOpenMilestones = localOnlyScope
     ? nonGlobalOpenMilestones.filter((m) => !LOCAL_ONLY_DISALLOWED_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`))
     : nonGlobalOpenMilestones;
-  const proseHasUnfinishedWork = Boolean(effectiveText) && (
-    analyzePassFractions(effectiveText).hasPartial
-    || OPEN_MILESTONE_SIGNAL_RE.test(effectiveText)
-    || hasUnfinishedProseStatus(effectiveText)
-    || GENERIC_BLOCKED_RE.test(effectiveText)
+  const relevantEvalText = stripIrrelevantEnvStatusClauses(effectiveText, {
+    requiresProdDeploy: Boolean(contract.requiresProdDeploy),
+    requiresStagingDeploy: Boolean(contract.requiresStagingDeploy),
+    requiresProdQa: Boolean(contract.requiresProdQa),
+    requiresStagingQa: Boolean(contract.requiresStagingQa)
+  });
+  const proseHasUnfinishedWork = Boolean(relevantEvalText) && (
+    analyzePassFractions(relevantEvalText).hasPartial
+    || OPEN_MILESTONE_SIGNAL_RE.test(relevantEvalText)
+    || hasUnfinishedProseStatus(relevantEvalText)
+    || GENERIC_BLOCKED_RE.test(relevantEvalText)
   );
 
   // 2. Workflow-stage verification for `store_submission` pipelines
@@ -3204,6 +3322,111 @@ export function evaluateGoalCompletion(
     const submitOpenMilestones = openMilestones.filter((m) => m.approvalFlags?.storeSubmit || STORE_SUBMIT_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`));
     const nonSubmitOpenMilestones = openMilestones.filter((m) => !submitOpenMilestones.includes(m));
     if (wantsPublicReview && !storeSubmissionSatisfied && (readyToSubmit || testflightValid || submitOpenMilestones.length > 0) && nonSubmitOpenMilestones.length === 0) {
+      if (!localOnlyScope && (hasUnresolvedTestsInStore || storePrCiFailing)) {
+        if (reportOnlyScope) {
+          return {
+            verdict: "waiting",
+            scopeRestricted: true,
+            currentStage: "implement_and_verify",
+            openMilestones,
+            reason: "pre-submission verification/CI fix held under owner's read-only / report-only scope"
+          };
+        }
+        const ciFailNames = storePrVerif.failureLabels.length > 0
+          ? ` (${storePrVerif.failureLabels.slice(0, 4).join(", ")})`
+          : "";
+        return makeContinuationOrEscalate(contract, {
+          currentStage: "implement_and_verify",
+          nextStage: "implement_and_verify",
+          openMilestones: openMilestones.filter((m) => Boolean(m.verificationFailure)),
+          maxContinuations,
+          localOnlyScope,
+          reportOnlyScope,
+          reason: storePrCiFailing
+            ? `linked PR required checks/CI are unsatisfied${ciFailNames} and must pass before store submission`
+            : "required build/test verification is still failing and must pass before store submission"
+        });
+      }
+      if (!localOnlyScope && (storePrCiPending || prUnreadable)) {
+        return {
+          verdict: "waiting",
+          currentStage: "implement_and_verify",
+          openMilestones,
+          reason: prUnreadable
+            ? "linked PR status is temporarily unread; waiting before offering store submission gate"
+            : "linked PR required checks/CI are still running before offering store submission gate"
+        };
+      }
+      if (!localOnlyScope && storePrClosedWithoutMerge) {
+        if (reportOnlyScope) {
+          return {
+            verdict: "waiting",
+            scopeRestricted: true,
+            currentStage: "implement_and_verify",
+            openMilestones,
+            reason: "closed PR follow-up held under owner's read-only / report-only scope"
+          };
+        }
+        return makeContinuationOrEscalate(contract, {
+          currentStage: "implement_and_verify",
+          nextStage: "implement_and_verify",
+          openMilestones: permittedOpenMilestones,
+          maxContinuations,
+          localOnlyScope,
+          reportOnlyScope,
+          reason: `${pr.ref ?? "linked PR"} was closed before landing; reopen or open a replacement PR and verify CI before store submission`
+        });
+      }
+      if (!localOnlyScope && storePrOpenAwaitingMerge) {
+        if (reportOnlyScope) {
+          return {
+            verdict: "waiting",
+            scopeRestricted: true,
+            currentStage: "owner_merge",
+            openMilestones,
+            reason: "PR merge gate held under owner's read-only / report-only scope"
+          };
+        }
+        return {
+          verdict: "awaiting_owner_gate",
+          currentStage: "owner_merge",
+          ownerGate: "pr_merge",
+          openMilestones,
+          blockedReason: `${pr.ref} is open and ready. Merge PR before submitting "${cleanLine(contract.title, 60)}" for store review?`,
+          reason: "PR is ready for owner merge before offering store submission gate",
+          ownerBlocker: true
+        };
+      }
+      if (!localOnlyScope && storePrOpenOnlyHumanReview) {
+        return {
+          verdict: "waiting",
+          currentStage: "owner_merge",
+          openMilestones,
+          reason: `${pr.ref ?? "linked PR"} is awaiting owner review before store submission`
+        };
+      }
+      if (!localOnlyScope && (storePrMissingRequestedPr || storePrOpenNotReady)) {
+        if (reportOnlyScope) {
+          return {
+            verdict: "waiting",
+            scopeRestricted: true,
+            currentStage: "implement_and_verify",
+            openMilestones,
+            reason: "PR readiness follow-up held under owner's read-only / report-only scope"
+          };
+        }
+        return makeContinuationOrEscalate(contract, {
+          currentStage: "implement_and_verify",
+          nextStage: "implement_and_verify",
+          openMilestones: permittedOpenMilestones,
+          maxContinuations,
+          localOnlyScope,
+          reportOnlyScope,
+          reason: storePrMissingRequestedPr
+            ? "requested PR has not been opened and verified yet before store submission"
+            : `${pr?.ref ?? "linked PR"} still has open readiness blockers (${(storePrReadiness?.blockers ?? []).slice(0, 3).join(", ") || "checks/reviews"}) before store submission`
+        });
+      }
       if (reportOnlyScope || localOnlyScope) {
         return {
           verdict: "waiting",
@@ -3262,7 +3485,15 @@ export function evaluateGoalCompletion(
     const prOpenGreen = pr?.state === "OPEN"
       ? Boolean(classified?.readiness ? classified.readiness.ready : prReadiness(pr).ready)
       : false;
-    const deployNotStarted = Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText);
+    const evalDeployNotStartedEnvs = !reportStaleForCurrentContext && Boolean(effectiveText)
+      ? detectNotStartedEnvsIn(effectiveText, DEPLOY_NOT_STARTED_RE)
+      : new Set();
+    const evalDeployNotStarted = rollbackImpactFor(evalDeployNotStartedEnvs, {
+      requiresProdDeploy: Boolean(contract.requiresProdDeploy),
+      requiresStagingDeploy: Boolean(contract.requiresStagingDeploy),
+      requiresProdQa: Boolean(contract.requiresProdQa),
+      requiresStagingQa: Boolean(contract.requiresStagingQa)
+    });
     const evalRolledBackEnvs = !reportStaleForCurrentContext && Boolean(effectiveText)
       ? detectRolledBackEnvsIn(effectiveText)
       : new Set();
@@ -3277,38 +3508,46 @@ export function evaluateGoalCompletion(
       && effectiveText
       && /\bprod(?:uction)?\s+deploy(?:ment)?\s+(?:has\s+not|hasn['’]?t|not\s+yet)\b/i.test(effectiveText)
     );
-    const deployDetectEval = (!reportStaleForCurrentContext && !evalRollback.generic && !deployNotStarted && Boolean(effectiveText))
+    const deployDetectEval = (!reportStaleForCurrentContext && !evalRollback.generic && !evalDeployNotStarted.generic && Boolean(effectiveText))
       ? detectDeployedEnvsIn(effectiveText, {
         requiresProdDeploy: Boolean(contract.requiresProdDeploy),
         requiresStagingDeploy: Boolean(contract.requiresStagingDeploy),
         prodDeployNegated
       })
       : { envs: [], deployedProd: false, deployedStaging: false, deployedAny: false };
-    const deployedNowEnvsEval = deployDetectEval.envs.filter((env) => !evalRollback.isEnvRolledBack(env));
+    const deployedNowEnvsEval = deployDetectEval.envs.filter((env) => !evalRollback.isEnvRolledBack(env) && !evalDeployNotStarted.isEnvRolledBack(env));
     const deployedNow = (contract.requiresProdDeploy || contract.requiresStagingDeploy)
       ? ((!contract.requiresProdDeploy || deployedNowEnvsEval.includes("prod")) && (!contract.requiresStagingDeploy || deployedNowEnvsEval.includes("staging")))
-      : (deployedNowEnvsEval.length > 0 || (deployDetectEval.deployedAny && !evalRollback.targetDeploy));
+      : (deployedNowEnvsEval.length > 0 || (deployDetectEval.deployedAny && !evalRollback.targetDeploy && !evalDeployNotStarted.targetDeploy));
     const deployStaleForPrHead = Boolean(
       pr?.headOid && contract.deployedPrHead && pr.headOid !== contract.deployedPrHead && deployedNowEnvsEval.length === 0
     );
     const persistedDeployedEnvs = (Array.isArray(contract.deployedEnvs) && contract.deployedEnvs.length > 0
       ? contract.deployedEnvs
       : (contract.deployedConfirmed && contract.deployedEnv ? [contract.deployedEnv] : [])
-    ).filter((env) => !evalRollback.isEnvRolledBack(env));
+    ).filter((env) => !evalRollback.isEnvRolledBack(env) && !evalDeployNotStarted.isEnvRolledBack(env));
     const effectiveDeployedEnvs = new Set([
-      ...(!deployStaleForPrHead && !evalRollback.generic && !deployNotStarted && !prodDeployNegated ? persistedDeployedEnvs : []),
+      ...(!deployStaleForPrHead && !evalRollback.generic && !evalDeployNotStarted.generic && !prodDeployNegated ? persistedDeployedEnvs : []),
       ...deployedNowEnvsEval
     ]);
     const envMatchesTarget = (!contract.requiresProdDeploy || effectiveDeployedEnvs.has("prod"))
       && (!contract.requiresStagingDeploy || effectiveDeployedEnvs.has("staging"));
     const deployed = !reportStaleForCurrentContext
       && !evalRollback.targetDeploy
+      && !evalDeployNotStarted.targetDeploy
       && !deployStaleForPrHead
       && envMatchesTarget
       && (Boolean(contract.deployedConfirmed) || effectiveDeployedEnvs.size > 0 || deployedNow)
-      && !deployNotStarted
       && !prodDeployNegated;
-    const qaNotStarted = !reportStaleForCurrentContext && Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText);
+    const evalQaNotStartedEnvs = !reportStaleForCurrentContext && Boolean(effectiveText)
+      ? detectNotStartedEnvsIn(effectiveText, QA_NOT_STARTED_RE)
+      : new Set();
+    const evalQaNotStarted = rollbackImpactFor(evalQaNotStartedEnvs, {
+      requiresProdDeploy: Boolean(contract.requiresProdDeploy),
+      requiresStagingDeploy: Boolean(contract.requiresStagingDeploy),
+      requiresProdQa: Boolean(contract.requiresProdQa),
+      requiresStagingQa: Boolean(contract.requiresStagingQa)
+    });
     const evalQaBugEnvs = !reportStaleForCurrentContext && Boolean(effectiveText)
       ? findUnresolvedQaBugEnvs(effectiveText)
       : new Set();
@@ -3320,8 +3559,9 @@ export function evaluateGoalCompletion(
     });
     const qaPassEval = !reportStaleForCurrentContext
       && !evalRollback.generic
+      && !evalDeployNotStarted.generic
+      && !evalQaNotStarted.generic
       && Boolean(effectiveText)
-      && !qaNotStarted
       && !evalQaBugEnvs.has("generic")
       ? detectTargetEnvQaPass(effectiveText, {
         requiresProdDeploy: evalRequiresProdQa,
@@ -3331,7 +3571,7 @@ export function evaluateGoalCompletion(
           : ((contract.deployedEnv === "prod" || evalRequiresProdQa) ? "prod" : "staging")
       })
       : { passed: false, env: null, passedEnvs: [] };
-    const qaPassedNow = qaPassEval.passed && !hasUnresolvedQaBugs && !evalRollback.targetQa;
+    const qaPassedNow = qaPassEval.passed && !hasUnresolvedQaBugs && !evalRollback.targetQa && !evalDeployNotStarted.targetDeploy && !evalQaNotStarted.targetQa;
     const freshDeployUnverified = deployedNow && !qaPassedNow && (
       !contract.qaConfirmed
       || shortHash(JSON.stringify({ prHead: pr?.headOid ?? null, at: reportTimestampFor(thread) ?? null, report: effectiveText.slice(0, 300) })) !== contract.qaVerifiedDeployMarker
@@ -3342,16 +3582,17 @@ export function evaluateGoalCompletion(
         ? [contract.qaVerifiedEnv ?? (evalRequiresProdQa ? "prod" : "staging")]
         : []);
     const effectiveQaEnvs = new Set([
-      ...(!freshDeployUnverified ? persistedQaEnvs.filter((env) => !evalQaBugEnvs.has(env) && !evalQaBugEnvs.has("generic") && !evalRollback.isEnvRolledBack(env)) : []),
-      ...qaPassEval.passedEnvs.filter((env) => !evalQaBugEnvs.has(env) && !evalQaBugEnvs.has("generic") && !evalRollback.isEnvRolledBack(env))
+      ...(!freshDeployUnverified ? persistedQaEnvs.filter((env) => !evalQaBugEnvs.has(env) && !evalQaBugEnvs.has("generic") && !evalRollback.isEnvRolledBack(env) && !evalDeployNotStarted.isEnvRolledBack(env) && !evalQaNotStarted.isEnvRolledBack(env)) : []),
+      ...qaPassEval.passedEnvs.filter((env) => !evalQaBugEnvs.has(env) && !evalQaBugEnvs.has("generic") && !evalRollback.isEnvRolledBack(env) && !evalDeployNotStarted.isEnvRolledBack(env) && !evalQaNotStarted.isEnvRolledBack(env))
     ]);
     const qaCoversAllRequired = (evalRequiresProdQa || evalRequiresStagingQa)
       ? ((!evalRequiresProdQa || effectiveQaEnvs.has("prod")) && (!evalRequiresStagingQa || effectiveQaEnvs.has("staging")))
       : (qaPassedNow || (Boolean(contract.qaConfirmed) && !freshDeployUnverified));
     const qaVerified = !reportStaleForCurrentContext
       && !evalRollback.targetQa
+      && !evalDeployNotStarted.targetDeploy
+      && !evalQaNotStarted.targetQa
       && qaCoversAllRequired
-      && !qaNotStarted
       && !hasUnresolvedQaBugs;
 
     const requiresDeployForEval = contract.requiresDeploy !== false;
@@ -3835,12 +4076,30 @@ export function evaluateGoalCompletion(
       || codePrMissingRequestedPr
     )
   );
+  const fallbackDeployNotStarted = Boolean(effectiveText) && rollbackImpactFor(
+    detectNotStartedEnvsIn(effectiveText, DEPLOY_NOT_STARTED_RE),
+    {
+      requiresProdDeploy: Boolean(contract.requiresProdDeploy),
+      requiresStagingDeploy: Boolean(contract.requiresStagingDeploy),
+      requiresProdQa: Boolean(contract.requiresProdQa),
+      requiresStagingQa: Boolean(contract.requiresStagingQa)
+    }
+  ).targetDeploy;
+  const fallbackQaNotStarted = Boolean(effectiveText) && rollbackImpactFor(
+    detectNotStartedEnvsIn(effectiveText, QA_NOT_STARTED_RE),
+    {
+      requiresProdDeploy: Boolean(contract.requiresProdDeploy),
+      requiresStagingDeploy: Boolean(contract.requiresStagingDeploy),
+      requiresProdQa: Boolean(contract.requiresProdQa),
+      requiresStagingQa: Boolean(contract.requiresStagingQa)
+    }
+  ).targetQa;
   const hasPendingMandatoryStage = (contract.workflowKind === "ship_and_qa" && !localOnlyScope)
     || contract.workflowKind === "store_submission"
     || linkedPrNotReady
     || (Boolean(effectiveText) && hasUnresolvedTestFailuresIn(effectiveText))
-    || (Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText))
-    || (Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText));
+    || fallbackDeployNotStarted
+    || fallbackQaNotStarted;
 
   // Enforce explicitly requested PR stages on `code_pr` goals so a closed/unmerged
   // or still-open PR never gets marked verified_done on generic completion prose.

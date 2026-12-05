@@ -8479,3 +8479,101 @@ test("Round 91: shipping goals with requested PR stages enforce PR evidence even
   };
   assert.notEqual(evaluateGoalCompletion(deriveGoalContract(doneRunningPeer), doneRunningPeer).peerWait, true);
 });
+
+test("Round 92: env-scoped not-started evidence, pre-submission store CI/PR gates, and same-sentence peer resolution", (t) => {
+  const dir = tmpDir("openagi-r92-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new GoalContractStore({ dir });
+
+  // 1. P2 (PRRT_kwDOSXXJAc7AHSUZ): staging-only "Deployment not started on staging." / "QA has not started on staging."
+  //    MUST NOT invalidate a completed production-only deploy/QA goal!
+  const prod1 = {
+    key: "paseo:srv_local.r92_prod_not_started",
+    title: "Prod deploy",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastUserText: "Deploy the backend to production and QA.",
+    lastAgentAt: "2026-12-05T11:05:00.000Z",
+    lastAgentFull: "Deployed to production and ran QA on production with 0 bugs found."
+  };
+  const cP1 = store.syncThread(prod1);
+  assert.equal(cP1.deployedConfirmed, true);
+  assert.equal(cP1.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(cP1, prod1).verdict, "verified_done");
+  store.markStatus(prod1.key, "verified_done", { currentStage: "verified_done" });
+
+  const prodStagingDeployNotStarted = {
+    ...prod1,
+    lastAgentAt: "2026-12-05T11:10:00.000Z",
+    lastAgentFull: "Deployment not started on staging."
+  };
+  const cP2 = store.syncThread(prodStagingDeployNotStarted);
+  assert.equal(cP2.deployedConfirmed, true, "staging deploy not-started must not clear prod deployedConfirmed");
+  assert.deepEqual(cP2.deployedEnvs, ["prod"]);
+  assert.equal(cP2.qaConfirmed, true, "staging deploy not-started must not clear prod qaConfirmed");
+  assert.deepEqual(cP2.qaVerifiedEnvs, ["prod"]);
+  assert.equal(cP2.status, "verified_done");
+  assert.equal(evaluateGoalCompletion(cP2, prodStagingDeployNotStarted).verdict, "verified_done");
+
+  const prodStagingQaNotStarted = {
+    ...prod1,
+    lastAgentAt: "2026-12-05T11:12:00.000Z",
+    lastAgentFull: "QA has not started on staging."
+  };
+  const cP3 = store.syncThread(prodStagingQaNotStarted);
+  assert.equal(cP3.qaConfirmed, true, "staging QA not-started must not clear prod qaConfirmed");
+  assert.equal(cP3.status, "verified_done");
+  assert.equal(evaluateGoalCompletion(cP3, prodStagingQaNotStarted).verdict, "verified_done");
+
+  // Production-scoped "Deployment not started on production." MUST still invalidate prod!
+  const prodNotStarted = {
+    ...prod1,
+    lastAgentAt: "2026-12-05T11:15:00.000Z",
+    lastAgentFull: "Deployment not started on production."
+  };
+  const cP4 = store.syncThread(prodNotStarted);
+  assert.equal(cP4.deployedConfirmed, false);
+  const vP4 = evaluateGoalCompletion(cP4, prodNotStarted);
+  assert.equal(vP4.verdict, "continue_goal");
+  assert.equal(vP4.nextStage, "deploy");
+
+  // 2. P2 (PRRT_kwDOSXXJAc7AHSUc): pre-submission store_submit gate MUST check failing/pending CI and requested PR stages first!
+  const storeCiThread = {
+    key: "paseo:srv_local.r92_store_presubmit_ci",
+    title: "iOS App Store",
+    agentStatus: "idle",
+    prRefs: ["org/ios#920"],
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastUserText: "Submit the iOS app to the App Store for review, but only after CI passes.",
+    lastAgentAt: "2026-12-05T11:05:00.000Z",
+    lastAgentFull: "Build is ready for store submission."
+  };
+  const failingMergedPr = {
+    ref: "org/ios#920",
+    state: "MERGED",
+    headOid: "bad920",
+    ci: { state: "FAILURE", failing: ["build"], pending: [] }
+  };
+  const cStoreFail = deriveGoalContract(storeCiThread, { pr: failingMergedPr });
+  const vStoreFail = evaluateGoalCompletion(cStoreFail, storeCiThread, { pr: failingMergedPr });
+  assert.equal(vStoreFail.verdict, "continue_goal", "failing CI must block premature store_submit owner gate");
+  assert.equal(vStoreFail.nextStage, "implement_and_verify");
+
+  const pendingMergedPr = { ...failingMergedPr, ci: { state: "PENDING", failing: [], pending: ["build"] } };
+  const vStorePending = evaluateGoalCompletion(deriveGoalContract(storeCiThread, { pr: pendingMergedPr }), storeCiThread, { pr: pendingMergedPr });
+  assert.equal(vStorePending.verdict, "waiting", "pending CI must hold premature store_submit owner gate");
+
+  const passingMergedPr = { ...failingMergedPr, ci: { state: "SUCCESS", failing: [], pending: [] } };
+  const vStorePass = evaluateGoalCompletion(deriveGoalContract(storeCiThread, { pr: passingMergedPr }), storeCiThread, { pr: passingMergedPr });
+  assert.equal(vStorePass.verdict, "awaiting_owner_gate", "passing CI unlocks store_submit owner gate");
+  assert.equal(vStorePass.ownerGate, "store_submit");
+
+  // 3. Same-sentence relative-clause peer resolution in goal-contract.js:
+  const sameSentencePeer = {
+    ...storeCiThread,
+    key: "paseo:srv_local.r92_same_sentence_peer",
+    lastUserText: "Train E0 and E3 models until all benchmarks pass.",
+    lastAgentFull: "I was waiting on the remote-dev agent, which has now finished the cleanup. E3 has not started."
+  };
+  assert.notEqual(evaluateGoalCompletion(deriveGoalContract(sameSentencePeer), sameSentencePeer).peerWait, true);
+});
