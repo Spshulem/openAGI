@@ -5937,6 +5937,9 @@ export class FleetSupervisor {
       const pr = itemPr ?? (thread.prRefs?.[0] ? prs.get(thread.prRefs[0]) ?? null : null);
       const contract = this.goalContracts.syncThread(thread, { activeGoal, pr });
       if (!contract) continue;
+      if (contract.ownerStoppedContinuation) {
+        removeGenericGoalContinuation(thread.key);
+      }
 
       if (!classified || classified.state === "running" || classified.state === "waiting-ci") continue;
       if (classified.state === "infra-blocked") continue;
@@ -6015,6 +6018,9 @@ export class FleetSupervisor {
         removeGenericGoalContinuation(thread.key);
         this.goalContracts.markStatus(thread.key, "verified_done", { currentStage: "verified_done", at: started });
         continue;
+      }
+      if (contract.ownerStoppedContinuation || verdict.scopeRestricted) {
+        removeGenericGoalContinuation(thread.key);
       }
 
       // Reconcile automatically inferred completion-prose / untrusted-zero holds

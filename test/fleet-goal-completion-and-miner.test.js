@@ -7338,3 +7338,112 @@ test("PR #459 Round 82 regressions: conditional follow-ups preserve reportOnly/l
     "completed existing-build QA with merged linked PR must verify done instead of asking deploy_approval"
   );
 });
+
+test("PR #459 Round 83 regressions: owner cancellation removes queued generic goal-continuation in full tick, and approval-dependent historical follow-ups are excluded from executable mined habits", async (t) => {
+  // 1. P1: ActiveWork goal with permittedNudges: "resume_owner" + owner "Cancel the training task." + agent ack
+  //    MUST remove any queued generic `goal-continuation` nudge so the executor receives ZERO continuations!
+  const supDir = tmpDir("openagi-r83-cancel-generic-");
+  t.after(() => fs.rmSync(supDir, { recursive: true, force: true }));
+  const clock = Date.parse("2026-12-05T12:00:00.000Z");
+  const cancelledThread = {
+    key: "paseo:srv_local.r83_cancel_generic",
+    source: "paseo",
+    kind: "paseo",
+    id: "r83_cancel_generic",
+    agentId: "ag_r83_cancel",
+    title: "Train E3 adapter",
+    cwd: "/repo/ml",
+    workspace: "/repo/ml",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Cancel the training task.",
+    lastAgentAt: "2026-12-05T10:15:00.000Z",
+    lastActivityAt: "2026-12-05T10:15:00.000Z",
+    lastAgentText: "Understood, cancelled the training task.",
+    lastAgentFull: "Understood, cancelled the training task.",
+    meta: { serverId: "srv_local" }
+  };
+  const delivered = [];
+  const sup = new FleetSupervisor({
+    dataDir: supDir,
+    config: {
+      mode: "auto",
+      push: "none",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      skipHistoryMine: true,
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [cancelledThread],
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion() { return { outreachId: "o_r83", pushed: true, skipped: null }; }
+      }
+    }
+  });
+  t.after(() => sup.stop());
+  sup.activeWork.trackWork({
+    goal: "Train E0 and E3 adapters until all benchmarks pass.",
+    threadKey: cancelledThread.key,
+    permittedNudges: "resume_owner"
+  });
+  sup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(clock).toISOString() });
+
+  await sup.tick({ reason: "test-r83-cancel-removes-generic-continuation" });
+  assert.equal(sup.goalContracts.get(cancelledThread.key)?.ownerStoppedContinuation, true);
+  assert.equal(
+    delivered.some((d) => d.thread?.key === cancelledThread.key && (d.playbook === "goal-continuation" || d.playbook === "goal-contract-continue")),
+    false,
+    "cancelled task must NOT receive either generic goal-continuation or goal-contract-continue"
+  );
+  assert.equal(delivered.length, 0);
+
+  // 2. P2: Historical conditional follow-up ("Run the tests and open a PR only after I approve.") across 2 sessions
+  //    MUST NOT be promoted into an executable `mined_after_fix_verify_and_pr` habit!
+  const condHome = tmpDir("openagi-r83-cond-miner-home-");
+  const condData = tmpDir("openagi-r83-cond-miner-data-");
+  t.after(() => {
+    fs.rmSync(condHome, { recursive: true, force: true });
+    fs.rmSync(condData, { recursive: true, force: true });
+  });
+  const codexDir = path.join(condHome, ".codex", "sessions", "2026", "12", "05");
+  fs.mkdirSync(codexDir, { recursive: true });
+  for (const sid of ["83111111-aaaa-bbbb-cccc-111111111111", "83222222-aaaa-bbbb-cccc-222222222222"]) {
+    fs.writeFileSync(path.join(codexDir, `rollout-${sid}.jsonl`), [
+      JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "I updated the code in billing.ts." } }),
+      JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Run the tests and open a PR only after I approve." } })
+    ].join("\n") + "\n");
+  }
+  const miner = new HistoryPrecedentMiner({ dir: condData });
+  const mined = miner.mine({ homeDir: condHome, minSessions: 2 });
+  assert.equal(
+    mined.habits.some((h) => h.id === "mined_after_fix_verify_and_pr" && !h.advisoryOnly),
+    false,
+    "approval-dependent follow-ups ('only after I approve') must never become executable habits"
+  );
+  const billingThread = {
+    key: "paseo:srv_local.r83_billing",
+    title: "Billing fix",
+    lastAgentFull: "I updated the code in billing.ts."
+  };
+  assert.equal(miner.matchHabitForThread(billingThread), null);
+});

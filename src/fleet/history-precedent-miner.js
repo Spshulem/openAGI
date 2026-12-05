@@ -15,7 +15,11 @@ import os from "node:os";
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import { CONDUCTOR_CODEX_ORIGINATOR, SUPERVISOR_PREFIX, clampText, isSupervisorOwnPrompt, redactSecrets } from "./contracts.js";
-import { hasOutstandingGoalScope } from "./goal-contract.js";
+import {
+  APPROVAL_DEPENDENT_PREFIX_RE,
+  APPROVAL_DEPENDENT_SUFFIX_RE,
+  hasOutstandingGoalScope
+} from "./goal-contract.js";
 import { HARD_RED_LINE_RULES, checkHardRedLine } from "./precedent-memory.js";
 import { isOwnerText } from "./sources/claude.js";
 import { cleanCodexUserText, userInputKind } from "./sources/codex.js";
@@ -188,9 +192,26 @@ function isNegatedFollowupMatch(text, regex) {
   if (NEGATED_OWNER_DIRECTIVE_RE.test(s)) return true;
   const m = regex.exec(s);
   if (!m) return true;
+  const before = s.slice(Math.max(0, m.index - 80), m.index);
+  const after = s.slice(m.index + m[0].length, m.index + m[0].length + 120);
+  // Reject conditional / approval-dependent instructions (e.g. "Run the tests
+  // and open a PR only after I approve.") so they are never promoted into
+  // unconditional automatic workflow habits.
+  if (APPROVAL_DEPENDENT_PREFIX_RE.test(before) || APPROVAL_DEPENDENT_SUFFIX_RE.test(after)) {
+    return true;
+  }
+  const sentences = s.split(/\r?\n|(?<=[.!?])\s+/).map((x) => x.trim()).filter(Boolean);
+  for (const sentence of sentences) {
+    const sm = regex.exec(sentence);
+    if (!sm) continue;
+    const sBefore = sentence.slice(0, sm.index);
+    const sAfter = sentence.slice(sm.index + sm[0].length);
+    if (APPROVAL_DEPENDENT_PREFIX_RE.test(sBefore) || APPROVAL_DEPENDENT_SUFFIX_RE.test(sAfter)) {
+      return true;
+    }
+  }
   // "don't stop" is itself an explicit affirmative continuation rule; don't treat it as negated.
   if (/^don['’]?t\s+stop$/i.test(m[0].trim())) return false;
-  const before = s.slice(Math.max(0, m.index - 40), m.index);
   return /\b(?:do\s+not|don['’]?t|not\s+to|never|no\s+need\s+to|skip|stop|avoid|hold\s+off\s+on)\s+(?:[a-z]+\s+){0,4}$/i.test(before);
 }
 
