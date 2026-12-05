@@ -9,7 +9,7 @@
 
 import { clampText, redactSecrets, runCommand } from "./contracts.js";
 import { githubThrottle, throttledGh } from "./github-throttle.js";
-import { requiredChecksFor } from "./sources/github.js";
+import { DEFAULT_UI_PATH_PREFIXES, requiredChecksFor } from "./sources/github.js";
 
 export const PR_AUDIT_STATUSES = Object.freeze([
   "ready_to_merge",
@@ -101,13 +101,17 @@ function auditCheckState(node) {
   if (!node) return null;
   if (node.__typename === "StatusContext" || (!node.status && node.state)) {
     const s = String(node.state ?? "").toUpperCase();
-    return ["SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED"].includes(s) ? s : null;
+    return s || null;
   }
   const status = String(node.status ?? "").toUpperCase();
   if (status && status !== "COMPLETED") return "PENDING";
   const conclusion = String(node.conclusion ?? "").toUpperCase();
-  if (["SUCCESS", "NEUTRAL", "SKIPPED"].includes(conclusion)) return "SUCCESS";
-  return conclusion ? "FAILURE" : null;
+  return conclusion || null;
+}
+
+function uiPrefixesForRepo(repo, config) {
+  const prefixes = config?.uiPathPrefixes?.[repo] ?? DEFAULT_UI_PATH_PREFIXES[repo] ?? null;
+  return Array.isArray(prefixes) && prefixes.length > 0 ? prefixes : null;
 }
 
 function auditCheckTime(node) {
@@ -158,6 +162,8 @@ export function normalizeAuditPrNode(node, { now = Date.now(), config = null } =
   const ciStateRaw = commitNode?.statusCheckRollup?.state ?? node.ci?.state ?? node.ciState ?? null;
   const ciState = ciStateRaw ? String(ciStateRaw).toUpperCase() : null;
   const gates = computeAuditGates(repo, commitNode, { config, precomputedGates: node.gates });
+  const uiQaPolicyConfigured = Boolean(uiPrefixesForRepo(repo, config));
+  const qa = node.qa && typeof node.qa === "object" ? node.qa : null;
   const threadNodes = Array.isArray(node.reviewThreads?.nodes) ? node.reviewThreads.nodes : [];
   const threadTotal = Number(node.reviewThreads?.totalCount ?? threadNodes.length) || 0;
   const unresolvedKnown = Number.isInteger(node.unresolvedThreads)
@@ -186,6 +192,8 @@ export function normalizeAuditPrNode(node, { now = Date.now(), config = null } =
     ciState,
     ci: { state: ciState },
     gates,
+    ...(qa ? { qa } : {}),
+    ...(uiQaPolicyConfigured ? { uiQaPolicyConfigured: true } : {}),
     unresolvedThreads: unresolvedKnown,
     hasUninspectedThreads,
     changedFiles: Number.isInteger(node.changedFiles) ? node.changedFiles : null,
@@ -448,11 +456,13 @@ export function classifyOpenPr(
   const ciPending = pr.ciState === "PENDING" || pr.ciState === "EXPECTED";
   const ciSuccess = pr.ciState === "SUCCESS";
   const gates = Array.isArray(pr.gates) ? pr.gates : [];
-  const failingGates = gates.filter((g) => g && (g.state === "FAILURE" || g.state === "ERROR"));
   const pendingGates = gates.filter((g) => g && (g.state === "PENDING" || g.state === "EXPECTED"));
   const missingGates = gates.filter((g) => g && g.state === null && !g.unread);
   const unreadGates = gates.filter((g) => g && g.state === null && g.unread === true);
+  const failingGates = gates.filter((g) => g && g.state !== null && g.state !== "SUCCESS" && g.state !== "PENDING" && g.state !== "EXPECTED");
   const allGatesGreen = failingGates.length === 0 && pendingGates.length === 0 && missingGates.length === 0 && unreadGates.length === 0;
+  const uiQaMissing = pr.qa?.required === true && pr.qa?.freshOnHead !== true;
+  const uiQaUnverified = Boolean(pr.uiQaPolicyConfigured) && !uiQaMissing && !(pr.qa?.required === false || pr.qa?.freshOnHead === true);
   const changesRequested = pr.reviewDecision === "CHANGES_REQUESTED";
   const hasUnresolved = (pr.unresolvedThreads ?? 0) > 0 || pr.hasUninspectedThreads === true;
 
@@ -482,6 +492,8 @@ export function classifyOpenPr(
     && !changesRequested
     && !hasUnresolved
     && allGatesGreen
+    && !uiQaMissing
+    && !uiQaUnverified
     && (ciSuccess || (pr.mergeState === "CLEAN" && !ciFail && !ciPending))
   ) {
     return {
@@ -513,8 +525,14 @@ export function classifyOpenPr(
 
   const actionableBlockers = [];
   if (ciFail) actionableBlockers.push(`CI ${String(pr.ciState).toLowerCase()}`);
-  for (const g of failingGates) actionableBlockers.push(`required check failed: ${g.label || g.name}`);
+  for (const g of failingGates) {
+    const label = g.label || g.name;
+    actionableBlockers.push(g.state === "SKIPPED" || g.state === "NEUTRAL"
+      ? `required check ${String(g.state).toLowerCase()}: ${label}`
+      : `required check failed: ${label}`);
+  }
   for (const g of missingGates) actionableBlockers.push(`required check missing: ${g.label || g.name}`);
+  if (uiQaMissing) actionableBlockers.push("UI QA missing (screenshots on current head)");
   if (pr.mergeState === "UNSTABLE" && !ciFail) actionableBlockers.push("unstable checks");
   if (hasConflict) actionableBlockers.push("merge conflicts");
   if (pr.mergeState === "BEHIND") actionableBlockers.push("behind base branch");
@@ -525,6 +543,7 @@ export function classifyOpenPr(
   const passiveBlockers = [];
   if (mergeabilityUnknown) passiveBlockers.push("mergeability unknown");
   for (const g of unreadGates) passiveBlockers.push(`required check unread: ${g.label || g.name}`);
+  if (uiQaUnverified) passiveBlockers.push("UI QA unverified (requires full PR read)");
 
   if (hasLiveAgent && actionableBlockers.length > 0) {
     return {
@@ -804,7 +823,18 @@ export async function auditOpenPrs(
     const newestSameTitle = normTitle.length >= 12 ? maxNumByRepoTitle.get(`${pr.repo.toLowerCase()}|${normTitle}`) : null;
     const duplicateOf = newestSameTitle && pr.number < newestSameTitle ? newestSameTitle : null;
 
-    const classification = classifyOpenPr(pr, {
+    const fullReadQa = (() => {
+      if (!pr.uiQaPolicyConfigured || pr.qa) return pr.qa ?? null;
+      const refLow = pr.ref.toLowerCase();
+      const candidates = [
+        supervisor?.lastPrReads?.get?.(pr.ref) ?? supervisor?.lastPrReads?.get?.(refLow),
+        supervisor?.lastPrs?.get?.(pr.ref) ?? supervisor?.lastPrs?.get?.(refLow)
+      ].filter((cand) => cand && cand.qa && (!pr.headOid || !cand.headOid || cand.headOid === pr.headOid));
+      return candidates[0]?.qa ?? null;
+    })();
+    const prForClassification = fullReadQa ? { ...pr, qa: fullReadQa } : pr;
+
+    const classification = classifyOpenPr(prForClassification, {
       associatedSessions: assoc,
       duplicateOf,
       staleDays

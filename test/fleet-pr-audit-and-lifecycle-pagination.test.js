@@ -537,7 +537,7 @@ test("PR #461 Round 3 regressions: configured readiness gates enforced, fresher 
     nodes: [{ __typename: "CheckRun", name: "BuildBot3 full verification", status: "COMPLETED", conclusion: "SUCCESS" }]
   };
   const prPassingGate = normalizeAuditPrNode(passingGateNode, { now: NOW });
-  assert.equal(classifyOpenPr(prPassingGate, { associatedSessions: [{ key: "paseo:srv_bb3.s1" }] }).status, "ready_to_merge");
+  assert.equal(classifyOpenPr({ ...prPassingGate, qa: { required: false } }, { associatedSessions: [{ key: "paseo:srv_bb3.s1" }] }).status, "ready_to_merge");
 
   // 2. Fresher audit reporting FAILURE + BLOCKED on the SAME open PR head must invalidate
   //    older full-read SUCCESS CI so lifecycle never classifies the session as ready_to_merge!
@@ -698,4 +698,66 @@ test("PR #461 Round 3 regressions: configured readiness gates enforced, fresher 
   const lcAfterClose = buildSessionLifecycleAudit(supR3, { now: NOW, limit: 10 });
   const mentionRow2 = lcAfterClose.sessions.find((s) => s.key === "paseo:srv_bb3.mention_owner");
   assert.equal(mentionRow2.lifecycleStatus, "ready_to_archive", "once author's PR #812 is pruned, dormant session becomes ready_to_archive");
+});
+
+test("PR #461 Round 4 regressions: SKIPPED/NEUTRAL required checks block ready_to_merge and configured uiPathPrefixes hold merge until UI QA is verified", () => {
+  // 1. Required check with SKIPPED or NEUTRAL conclusion must NOT satisfy readiness gate!
+  const skippedNode = makePrNode({
+    repo: "buildbetter-app/buildbetter",
+    number: 9951,
+    title: "PR with skipped required check",
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    ciState: "SUCCESS"
+  });
+  skippedNode.commits.nodes[0].commit.statusCheckRollup.contexts = {
+    pageInfo: { hasNextPage: false },
+    nodes: [{ __typename: "CheckRun", name: "BuildBot3 full verification", status: "COMPLETED", conclusion: "SKIPPED" }]
+  };
+  const prSkipped = normalizeAuditPrNode(skippedNode, { now: NOW });
+  assert.equal(prSkipped.gates[0].state, "SKIPPED");
+  const clsSkipped = classifyOpenPr(prSkipped, { associatedSessions: [{ key: "paseo:srv_bb3.s1" }] });
+  assert.equal(clsSkipped.status, "needs_agent_fix", "SKIPPED required check must never be ready_to_merge");
+  assert.match(clsSkipped.reason, /required check skipped/i);
+
+  const neutralNode = makePrNode({
+    repo: "buildbetter-app/buildbetter",
+    number: 9952,
+    title: "PR with neutral required check",
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    ciState: "SUCCESS"
+  });
+  neutralNode.commits.nodes[0].commit.statusCheckRollup.contexts = {
+    pageInfo: { hasNextPage: false },
+    nodes: [{ __typename: "CheckRun", name: "BuildBot3 full verification", status: "COMPLETED", conclusion: "NEUTRAL" }]
+  };
+  const prNeutral = normalizeAuditPrNode(neutralNode, { now: NOW });
+  assert.equal(prNeutral.gates[0].state, "NEUTRAL");
+  assert.equal(classifyOpenPr(prNeutral, { associatedSessions: [{ key: "paseo:srv_bb3.s1" }] }).status, "needs_agent_fix");
+
+  // 2. Repo with configured uiPathPrefixes must NOT recommend merge until UI QA is verified!
+  const uiConfig = { uiPathPrefixes: { "acme/ui-app": ["ui/"] } };
+  const uiUnverifiedNode = makePrNode({
+    repo: "acme/ui-app",
+    number: 9953,
+    title: "Update checkout UI",
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    ciState: "SUCCESS"
+  });
+  const prUiUnverified = normalizeAuditPrNode(uiUnverifiedNode, { now: NOW, config: uiConfig });
+  assert.equal(prUiUnverified.uiQaPolicyConfigured, true);
+  const clsUnverified = classifyOpenPr(prUiUnverified, { associatedSessions: [{ key: "paseo:srv_bb3.s1" }] });
+  assert.notEqual(clsUnverified.status, "ready_to_merge", "unverified UI QA repo must not recommend merge");
+  assert.equal(clsUnverified.status, "needs_review_or_decision");
+  assert.match(clsUnverified.reason, /UI QA unverified/i);
+
+  // Explicit missing UI QA -> needs_agent_fix; verified freshOnHead UI QA -> ready_to_merge!
+  const clsMissingQa = classifyOpenPr({ ...prUiUnverified, qa: { required: true, freshOnHead: false } }, { associatedSessions: [{ key: "paseo:srv_bb3.s1" }] });
+  assert.equal(clsMissingQa.status, "needs_agent_fix");
+  assert.match(clsMissingQa.reason, /UI QA missing/i);
+
+  const clsFreshQa = classifyOpenPr({ ...prUiUnverified, qa: { required: true, freshOnHead: true } }, { associatedSessions: [{ key: "paseo:srv_bb3.s1" }] });
+  assert.equal(clsFreshQa.status, "ready_to_merge");
 });
