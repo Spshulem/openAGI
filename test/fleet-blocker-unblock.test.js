@@ -2189,6 +2189,7 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
   const resumed = delivered.filter((d) => d.thread.key === qaDiskFull.key && d.playbook === "unblock-dependency");
   assert.equal(resumed.length, 1, "dependent QA session must resume once sibling clears BuildBot3 disk even if sibling asks an unrelated question");
   assert.equal(sup.blockerCoordinations.has(qaDiskFull.key), false);
+  assert.equal(sup.store.openQuestions().filter((q) => q.threadKey === qaDiskFull.key).length, 0, "disk-full ask must stay suppressed on the successful resume tick too");
   const eksAsk = sup.store.openQuestions().find((q) => q.threadKey === cleanupSibling.key);
   if (eksAsk) {
     assert.doesNotMatch(eksAsk.body, /Unblocks:/i, "unrelated follow-up question must not be labeled as blocking already-unblocked QA");

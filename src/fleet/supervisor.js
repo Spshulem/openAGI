@@ -2253,6 +2253,7 @@ export class FleetSupervisor {
           noteWaitingDependent(siblingThread.key, blockedLabel);
         }
         dropPassiveCompletionAsk(blockedKey);
+        dropInfraBlockerAsk(blockedKey);
         suppressDependencyNudge(blockedKey, "wait", `waiting for sibling ${watch.siblingLabel} (still working or awaiting owner approval)`);
         continue;
       }
@@ -2285,6 +2286,7 @@ export class FleetSupervisor {
           }
         };
         dropPassiveCompletionAsk(blockedKey);
+        dropInfraBlockerAsk(blockedKey);
         asks.push({ threadKey: blockedKey, action: "ask-user", playbook: null, question: resumedNotice });
         askedThreadKeys.add(blockedKey);
         suppressDependencyNudge(blockedKey, "ask-user", `sibling ${safeSibling} replied; blocked session needs manual resume`, resumedNotice);
@@ -2295,6 +2297,7 @@ export class FleetSupervisor {
         // Retain the watch until a send slot is available so the blocked session
         // gets resumed on the next tick instead of falling through to a stale alert.
         dropPassiveCompletionAsk(blockedKey);
+        dropInfraBlockerAsk(blockedKey);
         suppressDependencyNudge(blockedKey, "wait", `deferring resume after sibling ${watch.siblingLabel} replied until send budget is available`);
         continue;
       }
@@ -2328,13 +2331,16 @@ export class FleetSupervisor {
             at: new Date(started).toISOString()
           });
           dropPassiveCompletionAsk(blockedKey);
+          dropInfraBlockerAsk(blockedKey);
           suppressDependencyNudge(blockedKey, "wait", `resumed after sibling ${safeSibling} responded`);
         } else {
           dropPassiveCompletionAsk(blockedKey);
+          dropInfraBlockerAsk(blockedKey);
           suppressDependencyNudge(blockedKey, "wait", `deferring resume after sibling ${safeSibling} replied`);
         }
       } catch {
         dropPassiveCompletionAsk(blockedKey);
+        dropInfraBlockerAsk(blockedKey);
         suppressDependencyNudge(blockedKey, "wait", `retrying resume after sibling ${safeSibling} replied`);
       }
     }
