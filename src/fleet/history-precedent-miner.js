@@ -360,6 +360,17 @@ export function collectMinerTranscriptFiles(homeDir = os.homedir(), maxFiles = M
   return results.slice(0, Math.max(1, maxFiles));
 }
 
+function isExcludedClaudeTranscript(rawText) {
+  for (const line of String(rawText ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let obj;
+    try { obj = JSON.parse(trimmed); } catch { continue; }
+    if (obj?.isSidechain === true) return true;
+  }
+  return false;
+}
+
 /**
  * Extracts clean chronological `(role, text)` exchanges from Codex or Claude JSONL.
  */
@@ -371,6 +382,7 @@ export function extractConversationTurns(rawText) {
     if (!trimmed.startsWith("{")) continue;
     let obj;
     try { obj = JSON.parse(trimmed); } catch { continue; }
+    if (obj.isSidechain === true) continue;
 
     let role = null;
     let content = null;
@@ -587,7 +599,10 @@ export class HistoryPrecedentMiner {
       }
       const sample = readHeadAndTailSafe(f.filePath);
       if (!sample?.text) continue;
-      if (f.provider === "codex" && isExcludedCodexTranscript(sample.headText, { headTruncated: sample.headTruncated })) {
+      if (
+        (f.provider === "codex" && isExcludedCodexTranscript(sample.headText, { headTruncated: sample.headTruncated }))
+        || (f.provider === "claude" && (isExcludedClaudeTranscript(sample.headText) || isExcludedClaudeTranscript(sample.text)))
+      ) {
         this.cache.files[f.filePath] = {
           sessionId: f.sessionId,
           provider: f.provider,

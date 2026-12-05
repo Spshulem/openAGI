@@ -19,9 +19,16 @@ export const DEFAULT_MAX_GOAL_CONTINUATIONS = 2;
 
 const TRAINING_RE = /\b(?:train(?:ing)?|fine[- ]?tun\w*|custom\s+(?:small\s+)?model|benchmark\w*|eval(?:uation)?|holdout|adapter|thesis\s+(?:goal|milestone)|self[- ]?directed\s+controller|\bE[0-4]\b)\b/i;
 const STORE_SUBMISSION_RE = /\b(?:app\s+store|play\s+store|testflight|slack\s+(?:marketplace|app\s+directory|submission)|resubmit\s+(?:your\s+)?app|submit\s+(?:for|to)\s+(?:app\s+store\s+|play\s+store\s+|slack\s+)?review|waiting\s+for\s+review|(?:app\s+store|play\s+store|store)\s+screenshots?)\b/i;
-const SHIP_AND_QA_RE = /\b(?:deploy(?:\s+it|\s+to\s+(?:staging|prod(?:uction)?))?|qa\b|test\s+(?:it\s+)?(?:on\s+)?(?:staging|prod|live)|end[- ]to[- ]end|broad\s+production\s+launch|merge\s+(?:it\s+)?and\s+ship|ship\s+it|rollout|feature\s+flag|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?globally)\b/i;
-const EXPLICIT_SHIPPING_RE = /\b(?:deploy(?:\s+it|\s+to\s+(?:staging|prod(?:uction)?))?|qa\b|test\s+(?:it\s+)?(?:on\s+)?(?:staging|prod|live)|broad\s+production\s+launch|merge\s+(?:it\s+)?and\s+ship|ship\s+it|rollout|feature\s+flag|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?globally)\b/i;
-const FEATURE_FLAG_RE = /\b(?:feature\s+flag|flag\s+(?:rollout|enablement|change)|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?(?:globally|for\s+everyone)|broad\s+(?:production\s+)?(?:launch|enablement|rollout))\b/i;
+const FLAG_ROLLOUT_ACTION_FRAGMENT = String.raw`(?:(?:enabl(?:e|ing)|turn(?:ing)?\s+on|roll(?:ing)?\s*out|launch(?:ing)?|ship(?:ping)?|toggl(?:e|ing)|flipp?(?:ing)?|gat(?:e|ing)\s+behind)\s+(?:(?:the|a|this|our|it)\s+)?(?:feature\s+)?flag|(?:feature\s+)?flag\s+(?:rollout|enablement|launch|change|flip|toggle)|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?(?:globally|for\s+everyone)|broad\s+(?:production\s+)?(?:launch|enablement|rollout))`;
+const SHIP_AND_QA_RE = new RegExp(
+  String.raw`\b(?:deploy(?:\s+it|\s+to\s+(?:staging|prod(?:uction)?))?|qa\b|test\s+(?:it\s+)?(?:on\s+)?(?:staging|prod|live)|end[- ]to[- ]end|merge\s+(?:it\s+)?and\s+ship|ship\s+it|rollout|${FLAG_ROLLOUT_ACTION_FRAGMENT})\b`,
+  "i"
+);
+const EXPLICIT_SHIPPING_RE = new RegExp(
+  String.raw`\b(?:deploy(?:\s+it|\s+to\s+(?:staging|prod(?:uction)?))?|qa\b|test\s+(?:it\s+)?(?:on\s+)?(?:staging|prod|live)|merge\s+(?:it\s+)?and\s+ship|ship\s+it|rollout|${FLAG_ROLLOUT_ACTION_FRAGMENT})\b`,
+  "i"
+);
+const FEATURE_FLAG_RE = new RegExp(String.raw`\b${FLAG_ROLLOUT_ACTION_FRAGMENT}\b`, "i");
 const RESEARCH_RE = /\b(?:research|comparison\s+guide|audit\s+report|roadmap\s+report|patentability|draft\s+doc|spec\s+review|investigat(?:e|ion))\b/i;
 const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|add\s+(?:support|feature|test)|bug\b|branch\b|merge\b)\b/i;
 
@@ -944,17 +951,26 @@ export function deriveGoalContract(
       "done", "finished", "cleanly", "passed", "staging", "production", "checks", "started",
       "remaining", "currently", "remains", "task", "step", "item"
     ]);
+    const escapeRe = (str) => String(str ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const proseKeywords = (str) => [
       ...new Set(
         String(str ?? "")
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, " ")
           .split(/\s+/)
-          .filter((w) => w.length >= 2 && !proseStop.has(w))
+          .filter((w) => (w.length >= 2 || /^\d+$/.test(w)) && !proseStop.has(w))
       )
     ];
-    const hasWord = (text, word) => new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text);
-    const matchesSpecificMilestone = (sentence, msKws) => {
+    const hasWord = (text, word) => new RegExp(`\\b${escapeRe(word)}\\b`, "i").test(text);
+    const hasExactLabel = (sentence, label) => {
+      const clean = String(label ?? "").trim();
+      if (!clean) return false;
+      return new RegExp(`\\b${escapeRe(clean)}\\b`, "i").test(sentence);
+    };
+    const labelHasSingleCharQualifier = (label) => /(?:^|\s)[a-z0-9](?:$|\s)/i.test(String(label ?? "").trim());
+    const matchesSpecificMilestone = (sentence, msLabel, msKws) => {
+      if (hasExactLabel(sentence, msLabel)) return true;
+      if (labelHasSingleCharQualifier(msLabel)) return false;
       if (!msKws.length) return false;
       const hits = msKws.filter((w) => hasWord(sentence, w));
       if (msKws.length <= 3) return hits.length === msKws.length;
@@ -967,14 +983,21 @@ export function deriveGoalContract(
       "i"
     );
     const proseDoneVerbRe = /\b(?:updated|added|written|published|resolved|fixed|verified|merged|passed)\b/i;
+    const newlyReportedUnresolvedKeys = new Set(
+      extractedMilestones
+        .filter((m) => m.status === "open" || m.status === "blocked_on_owner")
+        .map((m) => m.label.toLowerCase())
+    );
     for (const [k, ms] of milestoneMap.entries()) {
-      if (ms.source !== "prose" || (ms.status !== "open" && ms.status !== "blocked_on_owner")) continue;
+      if (ms.status !== "open" && ms.status !== "blocked_on_owner") continue;
+      if (newlyReportedUnresolvedKeys.has(k)) continue;
       const msKws = proseKeywords(ms.label);
-      if (!msKws.length) continue;
-      const resolvedBySentence = allReportSentences.some((s) => {
+      if (!msKws.length && !ms.label) continue;
+      const candidateSentences = ms.source === "prose" ? allReportSentences : reportSentences;
+      const resolvedBySentence = candidateSentences.some((s) => {
         const cleanedForFailCheck = s.replace(/\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,3}(?:fail(?:ed|ing|ures?|s)?|errors?|bugs?|issues?|regressions?)\b/gi, "");
         if (OPEN_MILESTONE_SIGNAL_RE.test(cleanedForFailCheck) || hasUnfinishedProseStatus(cleanedForFailCheck) || analyzePassFractions(s).hasPartial || GENERIC_BLOCKED_RE.test(cleanedForFailCheck) || hasAffirmativeOwnerBlocker(s)) return false;
-        if (!matchesSpecificMilestone(s, msKws)) return false;
+        if (!matchesSpecificMilestone(s, ms.label, msKws)) return false;
         const fracs = analyzePassFractions(s);
         return hasAffirmativeSentenceMatch(s, DONE_MILESTONE_SIGNAL_RE, proseDoneNegatedPrefixRe)
           || (fracs.hasFull && !fracs.hasPartial)
@@ -1895,6 +1918,28 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
   const continuationMessage = buildGoalContinuationMessage(contract, { nextStage, openMilestones, reason, localOnlyScope });
   const allowProdDeploy = Boolean(nextStage === "deploy" && contract.prodDeployAuthorized);
   let blockingRedLine = findUnapprovedRedLine(`${nextStage.replace(/_/g, " ")}\n${reason ?? ""}`, { allowProdDeploy });
+  const isUnrestrictedWholeGoalStage = nextStage === "execute_goal"
+    || nextStage === "verify_completion"
+    || (nextStage === "remaining_milestones" && (!Array.isArray(openMilestones) || openMilestones.length === 0) && (!Array.isArray(extraCheckTexts) || extraCheckTexts.length === 0));
+  if (!blockingRedLine && isUnrestrictedWholeGoalStage) {
+    const goalText = String(contract.rawGoal || contract.goal || "");
+    if (goalText) {
+      for (const rule of HARD_RED_LINE_RULES) {
+        if (!hasAffirmativeSentenceMatch(goalText, rule.pattern, WORKFLOW_PROHIBITED_PREFIX_RE)) continue;
+        if (contract.prodDeployAuthorized && rule.id === "prod_deploy_or_release" && !NON_DEPLOY_PROD_REDLINE_RE.test(goalText)) {
+          continue;
+        }
+        blockingRedLine = { blocked: true, id: rule.id, label: rule.label };
+        break;
+      }
+      if (!blockingRedLine && hasAffirmativeSentenceMatch(goalText, GLOBAL_ROLLOUT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) {
+        blockingRedLine = { blocked: true, id: "global_flag_rollout", label: "Global feature-flag rollout requires owner approval" };
+      }
+      if (!blockingRedLine && hasAffirmativeSentenceMatch(goalText, STORE_SUBMIT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) {
+        blockingRedLine = { blocked: true, id: "prod_deploy_or_release", label: "Public store submission requires owner sign-off" };
+      }
+    }
+  }
   if (!blockingRedLine) {
     const checkEntries = [
       ...(Array.isArray(openMilestones) ? openMilestones.map((ms) => ({ text: `${ms.label ?? ""}\n${ms.detail ?? ""}`, flags: ms.approvalFlags ?? null })) : []),

@@ -4662,3 +4662,68 @@ test("PR #459 Round 47 regressions: negated prod QA rejected, generic unblock bu
     "exhausted continuation budget must stay blocked_on_owner across unreadable PR scan"
   );
 });
+
+test("PR #459 Round 48 regressions: whole-goal red-line gate, bullet milestones reconciled by prose completion, Claude sidechains excluded from miner, and non-rollout feature-flag mentions stay general", (t) => {
+  // 1. Restricted action only in goal ("Check the database, then delete database volumes, but ask me before deletion.")
+  //    must block unrestricted execute_goal continuation!
+  const destructiveGoalThread = {
+    key: "paseo:srv_local.r48_goal_redline",
+    title: "Check DB and cleanup",
+    agentStatus: "idle",
+    lastUserText: "Check the database, then delete database volumes, but ask me before deletion.",
+    lastAgentFull: "Finished the check."
+  };
+  const cDestr = deriveGoalContract(destructiveGoalThread);
+  const vDestr = evaluateGoalCompletion(cDestr, destructiveGoalThread);
+  assert.equal(vDestr.verdict, "blocked_on_owner", "whole-goal continuation must honor Hard Red Lines present in the goal");
+
+  // 2. Bullet milestone ("- **Documentation:** pending.") is reconciled by subsequent prose ("Documentation completed.")!
+  const prMerged = { ref: "acme/app#499", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const bulTurn1 = {
+    key: "paseo:srv_local.r48_bullet_to_prose",
+    title: "Ship with docs",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging, QA, and finish documentation.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging.\n- **Documentation:** pending."
+  };
+  const cb1 = deriveGoalContract(bulTurn1, { pr: prMerged });
+  assert.equal(cb1.milestones.find((m) => m.label === "Documentation")?.status, "open");
+  const bulTurn2 = { ...bulTurn1, lastAgentFull: "Documentation completed." };
+  const cb2 = deriveGoalContract(bulTurn2, { existingContract: cb1, pr: prMerged });
+  assert.equal(cb2.milestones.find((m) => m.label === "Documentation")?.status, "done", "prose completion evidence must reconcile prior bullet milestone");
+  assert.equal(evaluateGoalCompletion(cb2, bulTurn2, { pr: prMerged }).verdict, "verified_done");
+
+  // 3. Claude sidechain transcripts (`isSidechain: true`) must be excluded from owner-habit mining!
+  const claudeHome = tmpDir("openagi-r48-claude-sidechain-home-");
+  const claudeData = tmpDir("openagi-r48-claude-sidechain-data-");
+  t.after(() => {
+    fs.rmSync(claudeHome, { recursive: true, force: true });
+    fs.rmSync(claudeData, { recursive: true, force: true });
+  });
+  const projDir = path.join(claudeHome, ".claude", "projects", "demo-proj");
+  fs.mkdirSync(projDir, { recursive: true });
+  for (let i = 1; i <= 2; i += 1) {
+    const rows = [
+      JSON.stringify({ type: "assistant", isSidechain: true, message: { content: "I updated the code locally in src/app.js." } }),
+      JSON.stringify({ type: "user", isSidechain: true, message: { content: "Run the tests, push the branch, and open a PR." } })
+    ];
+    fs.writeFileSync(path.join(projDir, `sidechain-${i}.jsonl`), `${rows.join("\n")}\n`);
+  }
+  const scMiner = new HistoryPrecedentMiner({ dir: claudeData });
+  const scMined = scMiner.mine({ homeDir: claudeHome, minSessions: 2 });
+  assert.equal(scMined.habits.some((h) => h.id === "mined_after_fix_verify_and_pr"), false, "Claude isSidechain transcripts must never promote owner habits");
+
+  // 4. Documentation/inspection task mentioning "feature flag" without rollout intent stays general & completes!
+  const docFlagThread = {
+    key: "paseo:srv_local.r48_doc_flag",
+    title: "Feature flag docs",
+    agentStatus: "idle",
+    lastUserText: "Document how the feature flag configuration works.",
+    lastAgentFull: "All requirements are complete."
+  };
+  const cDocFlag = deriveGoalContract(docFlagThread);
+  assert.notEqual(cDocFlag.workflowKind, "ship_and_qa", "bare mention of 'feature flag' in docs task must not invent shipping workflow");
+  assert.equal(cDocFlag.requiresShipping, false);
+  assert.equal(cDocFlag.featureFlagRollout, false);
+  assert.equal(evaluateGoalCompletion(cDocFlag, docFlagThread).verdict, "verified_done");
+});
