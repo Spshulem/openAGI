@@ -84,6 +84,7 @@ const OWNER_UNLOCK_BLOCK_RE = new RegExp([
 ].join("|"), "i");
 
 const FULL_GOAL_DONE_RE = /\b(?:all\s+(?:in[- ]scope\s+)?(?:goals?|milestones?|benchmarks?|stages?|checks?|requirements?)\s+(?:are|have\s+been)\s+(?:met|complete|completed|verified|done|passed)|definition\s+of\s+done\s+(?:is|has\s+been)\s+(?:met|satisfied|completed)|100%\s+(?:complete|done|verified)|nothing\s+(?:else|more|left)\s+(?:is\s+)?(?:needed|remaining|to\s+do))\b/i;
+const FULL_GOAL_MILESTONE_CLEAR_RE = /\b(?:all\s+(?:in[- ]scope\s+)?(?:goals?|milestones?|benchmarks?|stages?|requirements?)\s+(?:are|have\s+been)\s+(?:met|complete|completed|verified|done|passed)|definition\s+of\s+done\s+(?:is|has\s+been)\s+(?:met|satisfied|completed)|100%\s+(?:complete|done|verified)|nothing\s+(?:else|more|left)\s+(?:is\s+)?(?:needed|remaining|to\s+do))\b/i;
 
 const OPEN_MILESTONE_SIGNAL_RE = /\b(?:remains?\s+(?:stopped|open|no[- ]?go|pending|blocked|unfinished|incomplete)|(?:has|have|did)\s+not\s+(?:yet\s+)?(?:started|begun|pass(?:ed)?|succeed(?:ed)?|complete(?:d)?|verified)|not\s+(?:yet\s+)?(?:started|begun|complete|completed|verified|done|trained|deployed|qa'?d|green|passing|passed)|no\s+real\s+training|0\/[1-9]\d*|still\s+(?:open|pending|failing|unfinished|failing\s+gates|needs?\s+(?:a\s+|to\s+)?(?:training|run|work|fix|verification|qa|deploy|benchmark|test))|failed\s+.*gates?)\b/i;
 const OPEN_MILESTONE_STATUS_RE = /\b(?:pending|in\s+progress|wip|work\s+in\s+progress|todo|to\s+do|queued|ongoing|unstarted|incomplete|unfinished)\b/i;
@@ -647,6 +648,10 @@ export function deriveGoalContract(
   const requiresProdDeploy = goalChanged
     ? hasAffirmativeSentenceMatch(deployScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE)
     : Boolean(existingContract?.requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE));
+  const prodQaTargetRe = /\b(?:qa|verify|verification|smoke[- ]?test|e2e)\b[^.!?\n]{0,50}\b(?:prod(?:uction)?|live)\b|\b(?:existing|current|already[- ]deployed)\s+prod(?:uction)?\s+(?:build|env(?:ironment)?)\b/i;
+  const requiresProdQa = goalChanged
+    ? Boolean(requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE))
+    : Boolean(existingContract?.requiresProdQa || requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE));
 
   const requiresShipping = goalChanged
     ? hasAffirmativeSentenceMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
@@ -738,7 +743,7 @@ export function deriveGoalContract(
   const qaNotStartedNow = !reportStaleForCurrentContext && QA_NOT_STARTED_RE.test(latestReport);
   const qaUnresolvedNow = !reportStaleForCurrentContext && hasUnresolvedQaBugsIn(latestReport);
   const qaPassedNow = !reportStaleForCurrentContext
-    && hasTargetEnvQaPass(latestReport, { requiresProdDeploy })
+    && hasTargetEnvQaPass(latestReport, { requiresProdDeploy: Boolean(requiresProdDeploy || requiresProdQa) })
     && !qaNotStartedNow
     && !qaUnresolvedNow;
   const currentDeployMarker = deployedNow
@@ -957,7 +962,7 @@ export function deriveGoalContract(
       }
     }
   }
-  if (!reportStaleForCurrentContext && hasAffirmativeSentenceMatch(latestReport, FULL_GOAL_DONE_RE) && !hasNewOpenOrBlocked) {
+  if (!reportStaleForCurrentContext && hasAffirmativeSentenceMatch(latestReport, FULL_GOAL_MILESTONE_CLEAR_RE) && !hasNewOpenOrBlocked) {
     for (const [k, ms] of milestoneMap.entries()) {
       if (ms.status === "open" || ms.status === "blocked_on_owner") {
         milestoneMap.set(k, { ...ms, status: "done", detail: "Completed per explicit goal verification report." });
@@ -1017,6 +1022,7 @@ export function deriveGoalContract(
     prodDeployRevoked,
     prodDeployAuthorized,
     requiresProdDeploy,
+    requiresProdQa,
     deployedEnv,
     deployedConfirmed,
     deployedPrHead,
@@ -1340,7 +1346,7 @@ export function evaluateGoalCompletion(
     const hasUnresolvedQaBugs = !reportStaleForCurrentContext && Boolean(effectiveText) && hasUnresolvedQaBugsIn(effectiveText);
     const qaPassedNow = !reportStaleForCurrentContext
       && Boolean(effectiveText)
-      && hasTargetEnvQaPass(effectiveText, { requiresProdDeploy: Boolean(contract.requiresProdDeploy) })
+      && hasTargetEnvQaPass(effectiveText, { requiresProdDeploy: Boolean(contract.requiresProdDeploy || contract.requiresProdQa) })
       && !qaNotStarted
       && !hasUnresolvedQaBugs;
     const freshDeployUnverified = deployedNow && !qaPassedNow && (

@@ -4366,3 +4366,39 @@ test("PR #459 Round 43 regressions: refresh approvalFlags on already-open prose 
   const mined = miner.mine({ homeDir: minerHome, minSessions: 2 });
   assert.equal(mined.habits.some((h) => h.id === "mined_after_fix_verify_and_pr"), false, ">1 MiB subagent rollouts with >32 KiB session_meta must be excluded from mined habits");
 });
+
+test("PR #459 Round 44 regressions: QA-only against existing production build rejects staging QA, and 'All checks are complete.' does not clear open non-check milestones", () => {
+  // 1. QA-only against existing production build requires production QA (rejecting staging-only QA) without demanding a new deploy!
+  const prodQaOnly = {
+    key: "paseo:srv_local.r44_prod_qa_only",
+    title: "QA existing production build",
+    agentStatus: "idle",
+    lastUserText: "Run QA on the existing production build.",
+    lastAgentFull: "QA passed cleanly on staging."
+  };
+  const cProdQa1 = deriveGoalContract(prodQaOnly);
+  assert.equal(cProdQa1.requiresDeploy, false);
+  assert.equal(cProdQa1.requiresProdQa, true);
+  assert.equal(cProdQa1.qaConfirmed, false, "staging QA must not satisfy QA-only goal targeting existing production build");
+  assert.notEqual(evaluateGoalCompletion(cProdQa1, prodQaOnly).verdict, "verified_done");
+  const prodQaPass = { ...prodQaOnly, lastAgentFull: "QA passed cleanly on production." };
+  const cProdQa2 = deriveGoalContract(prodQaPass, { existingContract: cProdQa1 });
+  assert.equal(cProdQa2.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(cProdQa2, prodQaPass).verdict, "verified_done");
+
+  // 2. "All checks are complete." must NOT clear an outstanding non-check milestone ("Documentation in progress.")!
+  const prMerged = { ref: "acme/app#495", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const docTurn1 = {
+    key: "paseo:srv_local.r44_checks_not_docs",
+    title: "Ship with docs",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging, QA, and finish documentation.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging. Documentation in progress."
+  };
+  const cd1 = deriveGoalContract(docTurn1, { pr: prMerged });
+  assert.equal(evaluateGoalCompletion(cd1, docTurn1, { pr: prMerged }).verdict, "continue_goal");
+  const docTurn2 = { ...docTurn1, lastAgentFull: "All checks are complete." };
+  const cd2 = deriveGoalContract(docTurn2, { existingContract: cd1, pr: prMerged });
+  const vd2 = evaluateGoalCompletion(cd2, docTurn2, { pr: prMerged });
+  assert.equal(vd2.verdict, "continue_goal", "'All checks are complete.' must not clear outstanding Documentation milestone");
+});
