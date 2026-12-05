@@ -72,7 +72,8 @@ import {
   GoalContractStore,
   evaluateGoalCompletion,
   goalDigestForText,
-  hasAffirmativeDeployAuthorization
+  hasAffirmativeDeployAuthorization,
+  inspectPrVerificationStatus
 } from "./goal-contract.js";
 import { HistoryPrecedentMiner } from "./history-precedent-miner.js";
 
@@ -9851,12 +9852,7 @@ export class FleetSupervisor {
       if (uiKey && typedInto.has(uiKey)) continue;
       const item = items.find((entry) => entry.thread.key === decision.threadKey);
       const mergedPrCiFailing = Boolean(
-        item?.pr?.state === "MERGED"
-        && item?.pr?.ci
-        && (
-          ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"].includes(String(item.pr.ci.state ?? "").toUpperCase())
-          || (Array.isArray(item.pr.ci.failing) && item.pr.ci.failing.length > 0)
-        )
+        item?.pr?.state === "MERGED" && inspectPrVerificationStatus(item.pr).failing
       );
       const postMergeGoalContinue = decision.playbook === "goal-contract-continue"
         && (!item?.pr || item.pr.state === "MERGED")
@@ -9874,7 +9870,7 @@ export class FleetSupervisor {
           || (
             item?.pr?.state === "MERGED"
             && decision.goalContractMeta?.nextStage === "implement_and_verify"
-            && (mergedPrCiFailing || /verification|failing|ci\s+checks/i.test(String(decision.reason ?? "")))
+            && (mergedPrCiFailing || /verification|failing|unsatisfied|ci\s+checks|required\s+checks/i.test(String(decision.reason ?? "")))
           )
         );
       if (decision.action === "nudge" && !postMergeGoalContinue) {

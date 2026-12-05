@@ -7633,3 +7633,104 @@ test("PR #459 Round 84 regressions: investigative deploy mentions do not authori
   assert.notEqual(vRebound.verdict, "continue_goal", "rebound single-step check must not revive old training_benchmark");
   assert.equal(vRebound.verdict, "waiting");
 });
+
+test("PR #459 Round 85 regressions: unsatisfied required pr.gates block deploy and verified_done, and historical replacement turns in conversation do not block post-completion rebinding", (t) => {
+  // 1. P1: Merged PR with green aggregate CI (`SUCCESS`) but unsatisfied required gate (`state: null`) MUST block deploy AND verified_done!
+  const prMissingGate = {
+    ref: "acme/app#850",
+    state: "MERGED",
+    headOid: "r85_sha_1",
+    ci: { state: "SUCCESS", failing: [] },
+    gates: [{ name: "bb3", label: "BuildBot3", state: null }],
+    unresolvedThreads: 0
+  };
+  const prRunningGate = {
+    ...prMissingGate,
+    gates: [{ name: "bb3", label: "BuildBot3", state: "PENDING" }]
+  };
+  const prGreenGate = {
+    ...prMissingGate,
+    gates: [{ name: "bb3", label: "BuildBot3", state: "SUCCESS" }]
+  };
+  const gateThread = {
+    key: "paseo:srv_local.r85_required_gate",
+    title: "Prod deploy with required checks",
+    prRefs: ["acme/app#850"],
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to production and QA, but only after required checks pass.",
+    lastAgentFull: "PR #850 merged cleanly."
+  };
+  const cGate = deriveGoalContract(gateThread, { pr: prMissingGate });
+  const vMissing = evaluateGoalCompletion(cGate, gateThread, { pr: prMissingGate });
+  assert.notEqual(vMissing.nextStage, "deploy", "missing required gate must block advancing to deploy");
+  assert.equal(vMissing.verdict, "continue_goal");
+  assert.equal(vMissing.nextStage, "implement_and_verify");
+  assert.match(vMissing.reason, /BuildBot3 missing/i);
+
+  // Even if deploy + QA prose say passed, missing required gate still blocks verified_done!
+  const gateDoneProse = { ...gateThread, lastAgentFull: "Deployed the backend to production. QA passed cleanly on production." };
+  const cGateDone = deriveGoalContract(gateDoneProse, { pr: prMissingGate });
+  const vDoneBlocked = evaluateGoalCompletion(cGateDone, gateDoneProse, { pr: prMissingGate });
+  assert.notEqual(vDoneBlocked.verdict, "verified_done", "missing required gate must block verified_done even after deploy+QA prose");
+  assert.equal(vDoneBlocked.nextStage, "implement_and_verify");
+
+  // Running required gate returns `waiting` (not continue_goal or deploy or verified_done)!
+  const vRunning = evaluateGoalCompletion(cGate, gateThread, { pr: prRunningGate });
+  assert.equal(vRunning.verdict, "waiting", "running required gate must wait rather than deploy or nudge");
+
+  // Once required gate passes (`SUCCESS`), deploy+QA completes cleanly!
+  assert.equal(evaluateGoalCompletion(cGateDone, gateDoneProse, { pr: prGreenGate }).verdict, "verified_done");
+
+  // 2. P2: Completed goal created via explicit replacement ("New task: Train E0...") retained in meta.conversation
+  //    MUST rebind to a subsequent "Check the service status." request AND stay rebound on subsequent scans!
+  const dir = tmpDir("openagi-r85-hist-rep-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new GoalContractStore({ dir });
+
+  const t1 = {
+    key: "paseo:srv_local.r85_hist_rep",
+    title: "Session",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "New task: Train E0 and E3 models until all benchmarks pass.",
+    lastAgentAt: "2026-12-05T10:10:00.000Z",
+    lastAgentFull: "All milestones are complete.",
+    meta: {
+      conversation: [
+        { role: "user", at: "2026-12-05T10:00:00.000Z", text: "New task: Train E0 and E3 models until all benchmarks pass." },
+        { role: "assistant", at: "2026-12-05T10:10:00.000Z", text: "All milestones are complete." }
+      ]
+    }
+  };
+  const c1 = store.syncThread(t1);
+  assert.equal(c1.workflowKind, "training_benchmark");
+  assert.equal(evaluateGoalCompletion(c1, t1).verdict, "verified_done");
+  store.markStatus(t1.key, "verified_done", { currentStage: "verified_done" });
+
+  // Owner reuses the session while meta.conversation still retains the earlier "New task: Train..." turn!
+  const t2 = {
+    ...t1,
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastUserText: "Check the service status.",
+    lastAgentAt: "2026-12-05T11:05:00.000Z",
+    lastAgentFull: "Finished the check. The service is healthy.",
+    meta: {
+      conversation: [
+        { role: "user", at: "2026-12-05T10:00:00.000Z", text: "New task: Train E0 and E3 models until all benchmarks pass." },
+        { role: "assistant", at: "2026-12-05T10:10:00.000Z", text: "All milestones are complete." },
+        { role: "user", at: "2026-12-05T11:00:00.000Z", text: "Check the service status." },
+        { role: "assistant", at: "2026-12-05T11:05:00.000Z", text: "Finished the check. The service is healthy." }
+      ]
+    }
+  };
+  const c2 = store.syncThread(t2);
+  assert.equal(c2.workflowKind, "general", "historical replacement in meta.conversation must not block post-completion rebinding");
+  assert.match(c2.goal, /Check the service status/i);
+  assert.equal(evaluateGoalCompletion(c2, t2).verdict, "waiting");
+
+  // Scan 3 (no new owner turn, meta.conversation still retains historical "New task: Train...") MUST NOT revert back to training_benchmark!
+  const c3 = store.syncThread(t2);
+  assert.equal(c3.workflowKind, "general", "subsequent sync must keep rebound goal and never resurrect historical replacement");
+  assert.match(c3.goal, /Check the service status/i);
+  assert.equal(evaluateGoalCompletion(c3, t2).verdict, "waiting");
+});

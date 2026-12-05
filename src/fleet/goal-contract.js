@@ -1518,19 +1518,32 @@ export function deriveGoalContract(
   const lastOwnerTurn = ownerTurns[ownerTurns.length - 1] ?? null;
 
   // Detect explicit owner task replacements (or a fresh substantive owner
-  // request after an untracked session already reached `verified_done`) so
-  // cancelling an old task or reusing a completed session resets the contract.
+  // request after an untracked session already reached `verified_done`) by
+  // inspecting only unprocessed owner turns when an existing contract is
+  // already persisted, so historical replacement turns in `meta.conversation`
+  // never suppress post-completion rebinding or resurrect old goals.
   let replacementTurn = null;
   if (!activeGoal?.goal) {
-    for (let i = 0; i < ownerTurns.length; i += 1) {
-      const repGoal = extractExplicitTaskReplacement(ownerTurns[i].text);
-      if (repGoal) {
-        replacementTurn = { turn: ownerTurns[i], replacementGoal: repGoal, turnIndex: i };
+    const candidateTurns = existingContract
+      ? selectUnprocessedOwnerTurns(ownerTurns, existingContract)
+      : ownerTurns;
+    for (const turn of candidateTurns) {
+      const repGoal = extractExplicitTaskReplacement(turn.text);
+      if (!repGoal) continue;
+      if (
+        existingContract
+        && (
+          (existingContract.lastReplacementTurnKey && existingContract.lastReplacementTurnKey === turn.key)
+          || (existingContract.goalDigest && goalDigestForText(repGoal) === existingContract.goalDigest)
+        )
+      ) {
+        continue;
       }
+      const turnIdx = ownerTurns.indexOf(turn);
+      replacementTurn = { turn, replacementGoal: repGoal, turnIndex: turnIdx >= 0 ? turnIdx : ownerTurns.length - 1 };
     }
     if (!replacementTurn && existingContract?.status === "verified_done") {
-      const postDoneTurns = selectUnprocessedOwnerTurns(ownerTurns, existingContract);
-      for (const turn of postDoneTurns) {
+      for (const turn of candidateTurns) {
         const cleanTurn = String(turn.text ?? "").replace(/\s+/g, " ").trim();
         if (!cleanTurn || isTrivialFollowup(cleanTurn) || TRIVIAL_ACK_OR_THANKS_RE.test(cleanTurn) || hasOwnerStopRestriction(cleanTurn)) {
           continue;
@@ -2478,16 +2491,56 @@ function buildGoalContinuationMessage(contract, { nextStage, openMilestones = []
  * needs to keep driving to the next stage/milestone, reached a Hard Red Line
  * owner gate (merge / global feature flag), or is genuinely blocked on the owner.
  */
+export function inspectPrVerificationStatus(pr) {
+  const ciState = String(pr?.ci?.state ?? "").toUpperCase();
+  const ciFailingNames = Array.isArray(pr?.ci?.failing) ? pr.ci.failing.filter(Boolean) : [];
+  const ciFailing = Boolean(
+    pr?.ci
+    && (
+      ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"].includes(ciState)
+      || ciFailingNames.length > 0
+    )
+  );
+  const ciPending = Boolean(
+    pr?.ci && ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED"].includes(ciState)
+  );
+  const gates = Array.isArray(pr?.gates) ? pr.gates : [];
+  const gateFailedOrMissing = [];
+  const gatePendingOrUnread = [];
+  for (const gate of gates) {
+    if (!gate) continue;
+    const label = String(gate.label || gate.name || "required check");
+    const st = gate.state ? String(gate.state).toUpperCase() : null;
+    if (st === "SUCCESS") continue;
+    if (!st) {
+      if (gate.unread) gatePendingOrUnread.push(`${label} unread`);
+      else gateFailedOrMissing.push(`${label} missing`);
+    } else if (["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED"].includes(st)) {
+      gatePendingOrUnread.push(`${label} running`);
+    } else {
+      gateFailedOrMissing.push(`${label} ${st.toLowerCase()}`);
+    }
+  }
+  const failing = ciFailing || gateFailedOrMissing.length > 0;
+  const pending = !failing && (ciPending || gatePendingOrUnread.length > 0);
+  const failureLabels = [...new Set([...gateFailedOrMissing, ...ciFailingNames])];
+  const pendingLabels = [...new Set(gatePendingOrUnread)];
+  return { failing, pending, failureLabels, pendingLabels };
+}
+
 export function hasOutstandingGoalScope(contract, thread, { pr = null, activeGoal = null } = {}) {
   const effectiveText = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "").trim();
   const openMilestones = (contract?.milestones ?? []).filter((m) => m?.status === "open");
   if (openMilestones.length > 0) return true;
   if (contract?.workflowKind === "training_benchmark") return true;
   const localOnlyScope = Boolean(contract?.localOnly);
+  const prVerif = inspectPrVerificationStatus(pr);
   const linkedPrNotReady = Boolean(
     !localOnlyScope
     && (
       (pr && pr.state === "OPEN" && !prReadiness(pr).ready)
+      || prVerif.failing
+      || prVerif.pending
       || (contract?.workflowKind === "code_pr" && !pr && Boolean(contract?.prRef || thread?.prRefs?.length))
       || (contract?.workflowKind === "code_pr" && Boolean(contract?.requiresPrMerge) && pr?.state && pr.state !== "MERGED")
       || (contract?.workflowKind === "code_pr" && Boolean(contract?.requiresPrOpen) && pr?.state === "CLOSED")
@@ -2697,17 +2750,9 @@ export function evaluateGoalCompletion(
     const persistedInternalSubmission = Boolean(contract.storeSubmissionConfirmed && !wantsPublicReview);
 
     const hasUnresolvedTestsInStore = !reportStaleForCurrentContext && Boolean(effectiveText) && hasUnresolvedTestFailuresIn(effectiveText);
-    const storePrCiState = String(pr?.ci?.state ?? "").toUpperCase();
-    const storePrCiFailing = Boolean(
-      pr?.ci
-      && (
-        ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"].includes(storePrCiState)
-        || (Array.isArray(pr.ci.failing) && pr.ci.failing.length > 0)
-      )
-    );
-    const storePrCiPending = Boolean(
-      pr?.ci && ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED"].includes(storePrCiState)
-    );
+    const storePrVerif = inspectPrVerificationStatus(pr);
+    const storePrCiFailing = storePrVerif.failing;
+    const storePrCiPending = storePrVerif.pending;
     const storeLinkedPrNotReady = Boolean(
       !localOnlyScope
       && ((pr && pr.state === "OPEN" && !prReadiness(pr).ready) || prUnreadable || storePrCiFailing || storePrCiPending)
@@ -2748,8 +2793,8 @@ export function evaluateGoalCompletion(
           reason: "linked CI fix held under owner's read-only / report-only scope"
         };
       }
-      const ciFailNames = Array.isArray(pr?.ci?.failing) && pr.ci.failing.length > 0
-        ? ` (${pr.ci.failing.slice(0, 4).join(", ")})`
+      const ciFailNames = storePrVerif.failureLabels.length > 0
+        ? ` (${storePrVerif.failureLabels.slice(0, 4).join(", ")})`
         : "";
       return makeContinuationOrEscalate(contract, {
         currentStage: "implement_and_verify",
@@ -2758,7 +2803,7 @@ export function evaluateGoalCompletion(
         maxContinuations,
         localOnlyScope,
         reportOnlyScope,
-        reason: `linked PR CI checks are failing${ciFailNames} and must pass before completing store submission`
+        reason: `linked PR required checks/CI are unsatisfied${ciFailNames} and must pass before completing store submission`
       });
     }
     if (storeSubmittedButCiBlocked && storePrCiPending) {
@@ -2766,7 +2811,7 @@ export function evaluateGoalCompletion(
         verdict: "waiting",
         currentStage: "implement_and_verify",
         openMilestones,
-        reason: "linked PR CI checks are still running before verifying store submission completion"
+        reason: "linked PR required checks/CI are still running before verifying store submission completion"
       };
     }
 
@@ -2944,17 +2989,9 @@ export function evaluateGoalCompletion(
     const prSatisfiesShipping = !hasLinkedPr
       ? true
       : (pr?.state ? pr.state === "MERGED" : (!prUnreadable && prMerged));
-    const prCiState = String(pr?.ci?.state ?? "").toUpperCase();
-    const prCiFailing = Boolean(
-      pr?.ci
-      && (
-        ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"].includes(prCiState)
-        || (Array.isArray(pr.ci.failing) && pr.ci.failing.length > 0)
-      )
-    );
-    const prCiPending = Boolean(
-      pr?.ci && ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED"].includes(prCiState)
-    );
+    const shipPrVerif = inspectPrVerificationStatus(pr);
+    const prCiFailing = shipPrVerif.failing;
+    const prCiPending = shipPrVerif.pending;
     const requiresDeployForEval = contract.requiresDeploy !== false;
     const deploySatisfied = requiresDeployForEval ? deployed : true;
     shippingPrereqsReady = Boolean(prSatisfiesShipping && !prCiFailing && !prCiPending && storeSubmissionSatisfied && deploySatisfied && qaVerified && !hasUnresolvedQaBugs);
@@ -3038,8 +3075,8 @@ export function evaluateGoalCompletion(
           reason: "linked CI fix held under owner's read-only / report-only scope"
         };
       }
-      const ciFailNames = Array.isArray(pr?.ci?.failing) && pr.ci.failing.length > 0
-        ? ` (${pr.ci.failing.slice(0, 4).join(", ")})`
+      const ciFailNames = shipPrVerif.failureLabels.length > 0
+        ? ` (${shipPrVerif.failureLabels.slice(0, 4).join(", ")})`
         : "";
       return makeContinuationOrEscalate(contract, {
         currentStage: "implement_and_verify",
@@ -3048,7 +3085,7 @@ export function evaluateGoalCompletion(
         maxContinuations,
         localOnlyScope,
         reportOnlyScope,
-        reason: `linked PR CI checks are failing${ciFailNames} and must pass before completion`
+        reason: `linked PR required checks/CI are unsatisfied${ciFailNames} and must pass before completion`
       });
     }
     if (prSatisfiesShipping && prCiPending && deploySatisfied && qaVerified) {
@@ -3056,7 +3093,7 @@ export function evaluateGoalCompletion(
         verdict: "waiting",
         currentStage: "implement_and_verify",
         openMilestones,
-        reason: "linked PR CI checks are still running before verifying completion"
+        reason: "linked PR required checks/CI are still running before verifying completion"
       };
     }
 
@@ -3154,8 +3191,8 @@ export function evaluateGoalCompletion(
       // recover — never advance straight to `deploy` while required checks are failing.
       const openVerificationMilestones = openMilestones.filter((m) => Boolean(m.verificationFailure));
       if (hasUnresolvedTestsInShipping || openVerificationMilestones.length > 0 || prCiFailing) {
-        const ciFailNames = Array.isArray(pr?.ci?.failing) && pr.ci.failing.length > 0
-          ? ` (${pr.ci.failing.slice(0, 4).join(", ")})`
+        const ciFailNames = shipPrVerif.failureLabels.length > 0
+          ? ` (${shipPrVerif.failureLabels.slice(0, 4).join(", ")})`
           : "";
         return makeContinuationOrEscalate(contract, {
           currentStage: "implement_and_verify",
@@ -3165,7 +3202,7 @@ export function evaluateGoalCompletion(
           localOnlyScope,
           reportOnlyScope,
           reason: prCiFailing
-            ? `linked PR CI checks are failing${ciFailNames} and must pass before deploying`
+            ? `linked PR required checks/CI are unsatisfied${ciFailNames} and must pass before deploying`
             : "required build/test verification is still failing and must pass before deploying"
         });
       }
@@ -3174,7 +3211,7 @@ export function evaluateGoalCompletion(
           verdict: "waiting",
           currentStage: "implement_and_verify",
           openMilestones,
-          reason: "linked PR CI checks are still running before deployment"
+          reason: "linked PR required checks/CI are still running before deployment"
         };
       }
       if (deployPermittedForTarget) {
@@ -3323,17 +3360,9 @@ export function evaluateGoalCompletion(
     });
   }
 
-  const evalPrCiState = String(pr?.ci?.state ?? "").toUpperCase();
-  const evalPrCiFailing = Boolean(
-    pr?.ci
-    && (
-      ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"].includes(evalPrCiState)
-      || (Array.isArray(pr.ci.failing) && pr.ci.failing.length > 0)
-    )
-  );
-  const evalPrCiPending = Boolean(
-    pr?.ci && ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED"].includes(evalPrCiState)
-  );
+  const evalPrVerif = inspectPrVerificationStatus(pr);
+  const evalPrCiFailing = evalPrVerif.failing;
+  const evalPrCiPending = evalPrVerif.pending;
   const goalScopeText = String(contract.rawGoal || contract.goal || "");
   const codePrRequiresOpen = Boolean(
     contract.workflowKind === "code_pr"
