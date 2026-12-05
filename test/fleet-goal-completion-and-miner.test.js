@@ -7229,3 +7229,46 @@ test("PR #459 Round 80 regressions: standalone store submission checks linked CI
   assert.equal(cNegSecond.qaConfirmed, false);
   assert.notEqual(evaluateGoalCompletion(cNegSecond, negSecondEnv).verdict, "verified_done");
 });
+
+test("PR #459 Round 81 regression: code_pr goals requesting PR open/merge reject CLOSED-unmerged PRs and gate OPEN green PRs before verified_done", () => {
+  const prClosed = { ref: "acme/app#810", state: "CLOSED", headOid: "r81_sha_1", ci: { state: "SUCCESS", failing: [] }, unresolvedThreads: 0 };
+  const prOpenGreen = {
+    ref: "acme/app#811",
+    state: "OPEN",
+    headOid: "r81_sha_2",
+    mergeable: "MERGEABLE",
+    mergeState: "CLEAN",
+    ci: { state: "SUCCESS", failing: [] },
+    unresolvedThreads: 0,
+    codexReview: { reviewedHead: true }
+  };
+  const prMerged = { ref: "acme/app#811", state: "MERGED", headOid: "r81_sha_2", ci: { state: "SUCCESS", failing: [] }, unresolvedThreads: 0 };
+
+  const mergeGoalThread = {
+    key: "paseo:srv_local.r81_code_pr_closed",
+    title: "Fix parser bug PR",
+    prRefs: ["acme/app#810"],
+    agentStatus: "idle",
+    lastUserText: "Fix the parser bug, open a PR, and get it merged after my approval.",
+    lastAgentFull: "Fixed the parser bug. All tests passed. All requirements are complete."
+  };
+  const cClosed = deriveGoalContract(mergeGoalThread, { pr: prClosed });
+  assert.equal(cClosed.workflowKind, "code_pr");
+  assert.equal(cClosed.requiresPrOpen, true);
+  assert.equal(cClosed.requiresPrMerge, true);
+
+  // CLOSED (unmerged) PR MUST NOT return verified_done!
+  const vClosed = evaluateGoalCompletion(cClosed, mergeGoalThread, { pr: prClosed });
+  assert.notEqual(vClosed.verdict, "verified_done", "CLOSED unmerged PR must never mark a merge-requested code_pr goal verified_done");
+  assert.equal(vClosed.verdict, "continue_goal");
+  assert.equal(vClosed.nextStage, "implement_and_verify");
+
+  // OPEN green PR on a merge-requested goal surfaces owner_merge gate (NOT premature verified_done)!
+  const vOpen = evaluateGoalCompletion(cClosed, { ...mergeGoalThread, prRefs: ["acme/app#811"] }, { pr: prOpenGreen });
+  assert.equal(vOpen.verdict, "awaiting_owner_gate");
+  assert.equal(vOpen.ownerGate, "pr_merge");
+
+  // Once the PR is MERGED with passing CI, verified_done succeeds cleanly.
+  const vMerged = evaluateGoalCompletion(cClosed, { ...mergeGoalThread, prRefs: ["acme/app#811"] }, { pr: prMerged });
+  assert.equal(vMerged.verdict, "verified_done");
+});

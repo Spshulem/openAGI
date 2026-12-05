@@ -31,6 +31,9 @@ const EXPLICIT_SHIPPING_RE = new RegExp(
 const FEATURE_FLAG_RE = new RegExp(String.raw`\b${FLAG_ROLLOUT_ACTION_FRAGMENT}\b`, "i");
 const RESEARCH_RE = /\b(?:research|comparison\s+guide|audit\s+report|roadmap\s+report|patentability|draft\s+doc|spec\s+review|investigat(?:e|ion))\b/i;
 const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|add\s+(?:support|feature|test)|bug\b|branch\b|merge\b)\b/i;
+const PR_OPEN_INTENT_RE = /\b(?:open|create|submit|file|raise|put\s+up)\s+(?:a\s+|an\s+|the\s+|this\s+)?(?:pr\b|pull\s+request)\b/i;
+const PR_MERGE_INTENT_RE = /\b(?:get\s+(?:it|this|the\s+pr|them)\s+merged|merge\s+(?:it|this|the\s+pr|pr\s*#?\d+|into\s+main|to\s+main)|land\s+(?:it|this|the\s+pr)\s+(?:on|in|into)\s+main|until\s+(?:it['’]?s|it\s+is|the\s+pr\s+is|pr\s+is)\s+merged)\b/i;
+const PR_MERGE_PROHIBITED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|no\s+(?:specific\s+)?|skip|avoid|not\s+to|hold(?:\s+off\s+on)?)\b/i;
 
 const DEPLOY_OBJ_WORD = String.raw`(?!to\b|staging\b|and\b|or\b|but\b|before\b|after\b|not\b|never\b|without\b|only\b|for\b|on\b|in\b)[a-z0-9][a-z0-9_.-]{0,32}`;
 const DEPLOY_OBJ_PHRASE = String.raw`(?:\s+${DEPLOY_OBJ_WORD}){1,4}`;
@@ -1707,6 +1710,22 @@ export function deriveGoalContract(
       || hasAffirmativeSentenceMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
       || followupAddsShipping
     );
+  const prStageScopeText = [intentForWorkflow, freshOwnerScopeText].filter(Boolean).join("\n");
+  const mergeExplicitlyProhibited = Boolean(
+    freshOwnerScopeText
+    && PR_MERGE_INTENT_RE.test(freshOwnerScopeText)
+    && !hasAffirmativeSentenceMatch(freshOwnerScopeText, PR_MERGE_INTENT_RE, PR_MERGE_PROHIBITED_PREFIX_RE)
+  );
+  const requiresPrOpen = localOnly
+    ? false
+    : (goalChanged
+      ? hasAffirmativeSentenceMatch(prStageScopeText, PR_OPEN_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+      : Boolean(existingContract?.requiresPrOpen || hasAffirmativeSentenceMatch(prStageScopeText, PR_OPEN_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE)));
+  const requiresPrMerge = (localOnly || mergeExplicitlyProhibited)
+    ? false
+    : (goalChanged
+      ? hasAffirmativeSentenceMatch(prStageScopeText, PR_MERGE_INTENT_RE, PR_MERGE_PROHIBITED_PREFIX_RE)
+      : Boolean(existingContract?.requiresPrMerge || hasAffirmativeSentenceMatch(prStageScopeText, PR_MERGE_INTENT_RE, PR_MERGE_PROHIBITED_PREFIX_RE)));
   const qaOnlyExistingEnvRe = /\b(?:run|do|perform|complete|execute|verify|check)\s+(?:the\s+)?(?:e2e|end[- ]to[- ]end|smoke|full\s+)?qa\b|\bqa\s+(?:on|against)\s+(?:the\s+)?(?:existing|current|already[- ]deployed|live|staging|prod(?:uction)?)\b/i;
   const codeOrDeployWorkRe = /\b(?:implement|fix|build|add|create|refactor|update|change|launch|deploy(?:ing|ed|ment)?|redeploy(?:ing|ed|ment)?|roll\s*out|release|ship(?:ping|ped)?|push|open\s+(?:a\s+)?pr|merge|submit)\b/i;
   const intentWithoutExistingBuildNouns = intentForWorkflow.replace(
@@ -2257,6 +2276,7 @@ export function deriveGoalContract(
     || prHeadChangedSinceSubmission
     || redeployedWithoutQa
     || Boolean(pr && pr.state === "OPEN" && !localOnly && !prReadiness(pr).ready)
+    || Boolean(workflowKind === "code_pr" && !localOnly && ((requiresPrMerge && pr?.state && pr.state !== "MERGED") || (requiresPrOpen && pr?.state === "CLOSED")))
     || milestones.some((m) => m.status === "open" || m.status === "blocked_on_owner")
     || hasNewOpenOrBlocked
     || (workflowKind === "ship_and_qa" && !localOnly && ((requiresDeploy && !deployedConfirmed) || !qaConfirmed))
@@ -2298,6 +2318,8 @@ export function deriveGoalContract(
     storeSubmittedTargets,
     testflightOnly,
     requiresShipping,
+    requiresPrOpen,
+    requiresPrMerge,
     requiresDeploy,
     storeSubmissionConfirmed,
     storeSubmissionConfirmedScope,
@@ -2397,6 +2419,8 @@ export function hasOutstandingGoalScope(contract, thread, { pr = null, activeGoa
     && (
       (pr && pr.state === "OPEN" && !prReadiness(pr).ready)
       || (contract?.workflowKind === "code_pr" && !pr && Boolean(contract?.prRef || thread?.prRefs?.length))
+      || (contract?.workflowKind === "code_pr" && Boolean(contract?.requiresPrMerge) && pr?.state && pr.state !== "MERGED")
+      || (contract?.workflowKind === "code_pr" && Boolean(contract?.requiresPrOpen) && pr?.state === "CLOSED")
     )
   );
   const hasPendingMandatoryStage = (contract?.workflowKind === "ship_and_qa" && !localOnlyScope && !(contract?.deployedConfirmed && contract?.qaConfirmed))
@@ -3240,6 +3264,40 @@ export function evaluateGoalCompletion(
   const evalPrCiPending = Boolean(
     pr?.ci && ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED"].includes(evalPrCiState)
   );
+  const goalScopeText = String(contract.rawGoal || contract.goal || "");
+  const codePrRequiresOpen = Boolean(
+    contract.workflowKind === "code_pr"
+    && !localOnlyScope
+    && (contract.requiresPrOpen ?? hasAffirmativeSentenceMatch(goalScopeText, PR_OPEN_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE))
+  );
+  const codePrRequiresMerge = Boolean(
+    contract.workflowKind === "code_pr"
+    && !localOnlyScope
+    && (contract.requiresPrMerge ?? hasAffirmativeSentenceMatch(goalScopeText, PR_MERGE_INTENT_RE, PR_MERGE_PROHIBITED_PREFIX_RE))
+  );
+  const codePrClosedWithoutMerge = Boolean(
+    contract.workflowKind === "code_pr"
+    && !localOnlyScope
+    && pr?.state === "CLOSED"
+    && (codePrRequiresOpen || codePrRequiresMerge)
+  );
+  const codePrOpenAwaitingMerge = Boolean(
+    codePrRequiresMerge
+    && pr?.state === "OPEN"
+    && prReadiness(pr).ready
+    && !evalPrCiFailing
+    && !evalPrCiPending
+  );
+  const codePrMissingRequestedPr = Boolean(
+    contract.workflowKind === "code_pr"
+    && !localOnlyScope
+    && !pr
+    && !prUnreadable
+    && (
+      (codePrRequiresMerge && !PR_MERGED_TEXT_RE.test(effectiveText))
+      || (codePrRequiresOpen && !(thread?.prRefs?.length || contract.prRef || /\b(?:pr\s*#\d+|pull\/\d+|opened\s+(?:a\s+|the\s+)?pr\b)/i.test(effectiveText)))
+    )
+  );
   const linkedPrNotReady = Boolean(
     !localOnlyScope
     && (
@@ -3247,6 +3305,9 @@ export function evaluateGoalCompletion(
       || (contract.workflowKind === "code_pr" && prUnreadable)
       || evalPrCiFailing
       || evalPrCiPending
+      || codePrClosedWithoutMerge
+      || codePrOpenAwaitingMerge
+      || codePrMissingRequestedPr
     )
   );
   const hasPendingMandatoryStage = (contract.workflowKind === "ship_and_qa" && !localOnlyScope)
@@ -3256,12 +3317,54 @@ export function evaluateGoalCompletion(
     || (Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText))
     || (Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText));
 
+  // Enforce explicitly requested PR stages on `code_pr` goals so a closed/unmerged
+  // or still-open PR never gets marked verified_done on generic completion prose.
+  if (codePrOpenAwaitingMerge && openMilestones.length === 0 && !proseHasUnfinishedWork && !(Boolean(effectiveText) && hasUnresolvedTestFailuresIn(effectiveText))) {
+    if (reportOnlyScope) {
+      return {
+        verdict: "waiting",
+        scopeRestricted: true,
+        currentStage: "owner_merge",
+        openMilestones,
+        reason: "PR merge gate held under owner's read-only / report-only scope"
+      };
+    }
+    return {
+      verdict: "awaiting_owner_gate",
+      currentStage: "owner_merge",
+      ownerGate: "pr_merge",
+      openMilestones,
+      blockedReason: `${pr.ref} is green with 0 open threads. Ready to merge?`,
+      reason: "PR ready for owner merge approval",
+      ownerBlocker: true
+    };
+  }
+  if (codePrClosedWithoutMerge) {
+    if (reportOnlyScope) {
+      return {
+        verdict: "waiting",
+        scopeRestricted: true,
+        currentStage: "implement_and_verify",
+        openMilestones,
+        reason: "closed PR follow-up held under owner's read-only / report-only scope"
+      };
+    }
+    return makeContinuationOrEscalate(contract, {
+      currentStage: "implement_and_verify",
+      nextStage: "implement_and_verify",
+      openMilestones: permittedOpenMilestones,
+      maxContinuations,
+      localOnlyScope,
+      reportOnlyScope,
+      reason: `${pr.ref ?? "linked PR"} was closed before landing; reopen or open a replacement PR and verify CI`
+    });
+  }
+
   // Sub-step finished on an unfinished goal (e.g. "Finished the refresh" on a training
   // goal, "I fixed the bug" on an unverified code_pr goal, or a multi-step goal with
   // follow-on work). Require actual evidence of outstanding scope or unfinished work so
   // single-step check requests (e.g. "Check the service status." -> "Finished the check.
   // The service is healthy.") are never restarted.
-  const goalScopeText = String(contract.rawGoal || contract.goal || "");
   const hasMultiStepOrFollowOnGoal = Boolean(
     MULTI_STEP_GOAL_RE.test(goalScopeText)
     || findAllUnapprovedRedLineActions(goalScopeText, { allowProdDeploy: Boolean(contract.prodDeployAuthorized) }).length > 0
