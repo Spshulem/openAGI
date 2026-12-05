@@ -53,7 +53,8 @@ export function authorityRecord(principal) {
 // "Why can we..." never authorize execution.
 const CLAUSE_START = String.raw`(?:^|[.;!?\n]\s*|,\s*|\b(?:and|then|so|ok|okay|yes|yeah|yep|hey)\s+)`;
 const CAN_WE_LEAD = String.raw`(?<!\b(?:not|don['’]?t|do\s+not|never|no|if|whether|why|what|when|where|how|who|which|or|than|ask(?:ing)?|wonder(?:ing)?)\s+)\b(?:can|could)\s+we\b`;
-const LEAD = String.raw`(?:^|[.,;:!?\n]|\b(?:and|then|please|pls|now|also|just|ok|okay|sure|yes|yeah|yep|so|let['’]?s|lets|go ahead and|help me|(?:can|could|would|will) you|(?:want|need|like|love) you to)\b|${CAN_WE_LEAD}|${CLAUSE_START}(?:we|i) need (?:to|us to)\b(?![^.!?\n]*\?))\s*(?:(?:please|pls|just|now|also|go)\s+)*`;
+const CAN_YOU_LEAD = String.raw`(?<!\b(?:why|what(?:\s+else)?|when|where|how(?:\s+(?:many|much))?|who|which(?:\s+(?:[\w-]+\s+){0,2}?(?:ones?|items?|sessions?|chats?|threads?|prs?|pull\s+requests?|cards?|tasks?|jobs?|bugs?|issues?|files?|repos?))?|if|whether|not|don['’]?t|do\s+not|never)\s+)\b(?:can|could|would|will)\s+you\b`;
+const LEAD = String.raw`(?:^|[.,;:!?\n]|\b(?:and|then|please|pls|now|also|just|ok|okay|sure|yes|yeah|yep|so|let['’]?s|lets|go ahead and|help me|(?:want|need|like|love) you to)\b|${CAN_YOU_LEAD}|${CAN_WE_LEAD}|${CLAUSE_START}(?:we|i) need (?:to|us to)\b(?![^.!?\n]*\?))\s*(?:(?:please|pls|just|now|also|go)\s+)*`;
 
 const ARTICLES = String.raw`(?:(?:a|an|the|my|another|new|up)\s+)*`;
 const CODING_AGENT = String.raw`(?:codex|claude code|cursor|coding (?:agents?|sessions?|runs?|tasks?))`;
@@ -284,7 +285,7 @@ const SUPERVISOR_DIRECTIVE_RE = new RegExp(
     String.raw`(?:ask|tell|have|get|make|let)\s+(?!(?:me|us|you|yourself|if|whether|what|how|why|when|where|which|who)\b)\S`,
     String.raw`(?:send|attach|forward|pass(?:\s+along)?|route|ping|nudge|message|reply|respond|answer)\b(?!\s+(?:me|us)\b)`,
     String.raw`(?:run|execute|diagnose|co+rdinate|cordinate|sync|orchestrate|work\s+(?:on|through)|fix|repair|patch|build|implement|debug|refactor|rebase|ship|merge|admin[- ]?merge|deploy|start|create|spin\s+up|launch|kick\s+off|approve|keep\s+approving|allow|confirm|defer|dismiss|clear|clean\s+up|triage|archive|resolve|recheck|check\s+on|audit|skip|veto|retry|try\s+again|stop|mute|unmute|pause|unpause|snooze|remove|drop|close\s+(?:out|stale|finished|completed|those|these|them|it)|take\s+[\w\s-]{1,40}?\s+off|mark\s+[\w\s-]{1,40}?\s+(?:done|complete|finished)|change|update|set|switch|make\s+sure|follow\s+up|push\s+[\w\s-]{1,40}?\s+(?:through|forward)|finish|submit|resubmit|re-submit|save|remember|resume|verify|publish|release|unblock|handle|take\s+care\s+of)\b`,
-    String.raw`(?:do\s+(?:what|whatever|everything|all|as\s+much\s+as)\s+you\s+can)\b`,
+    String.raw`(?:do\s+(?:what|whatever|everything|all|anything|as\s+much\s+as)\s+you\s+can)(?!\s+to\s+(?:explain|show|tell|list|report|summarize|summarise|check\s+(?:if|whether|what|which))\b)\b`,
     String.raw`(?:across\s+the\s+finish\s+line)\b`,
     String.raw`(?:i\s+thought\s+i\s+(?:told|asked)\s+you|i\s+already\s+(?:told|asked)\s+you|didn['’]?t\s+i\s+(?:tell|ask)\s+you|i['’]?m\s+still\s+waiting\s+(?:for|on)|still\s+waiting\s+(?:for|on)|we\s+can\s+(?:take|remove|drop|close|mark|skip|stop))\b`,
     String.raw`(?:kick|spin|fire)\s+[^.!?\n]{1,40}?\b(?:off|up)\b`,
@@ -293,6 +294,84 @@ const SUPERVISOR_DIRECTIVE_RE = new RegExp(
   ].join("|") + `)`,
   "i"
 );
+
+// Natural delegated action directives (e.g., "Any of them that you can take care of
+// and move forward", "anything you can handle", "move the routine ones forward")
+// evaluated on unquoted owner text with strict sentence-level guards so passive
+// questions ("Are there any of them that you can take care of?", "Tell me which
+// ones you can move forward") and prohibitions ("Don't move forward yet") stay false.
+const DELEGATED_ACTION_VERBS = [
+  String.raw`handle`,
+  String.raw`take\s+care\s+of`,
+  String.raw`move\s+(?:(?:them|those|these|it|this|that|everything|all|any)\s+)?(?:forward|along)`,
+  String.raw`push\s+(?:(?:them|those|these|it|this|that|everything|all|any)\s+)?(?:forward|through)`,
+  String.raw`keep\s+(?:them|those|these|it|this|that|everything)\s+moving(?:\s+forward)?`,
+  String.raw`unblock`,
+  String.raw`resolve`,
+  String.raw`fix`,
+  String.raw`finish`,
+  String.raw`complete`,
+  String.raw`clear`,
+  String.raw`clean\s+up`,
+  String.raw`triage`,
+  String.raw`advance`,
+  String.raw`deal\s+with`,
+  String.raw`work\s+on`,
+  String.raw`do(?!\s+to\s+(?:explain|show|tell|list|report|summarize|summarise|check\s+(?:if|whether|what|which))\b)`
+].join("|");
+
+const RELATIVE_DELEGATION_RE = new RegExp(
+  String.raw`(?:^|[,;:]\s*|\b(?:and|then|so|please|pls|just|ok|okay|let['’]?s|lets)\s+)` +
+  String.raw`(?:` +
+    String.raw`(?:any|all)\s+of\s+(?:them|those|these)` +
+    String.raw`|anything|everything|whatever` +
+    String.raw`|whichever(?:\s+(?:ones?|items?|sessions?|chats?|threads?|prs?|cards?))?` +
+    String.raw`|(?:(?:all|any)\s+(?:of\s+)?(?:the\s+)?|the\s+|those\s+|these\s+)(?:ones?|items?|sessions?|chats?|threads?|prs?|cards?)` +
+    String.raw`|any` +
+  String.raw`)\s+(?:that\s+)?you\s+can\s+(?:${DELEGATED_ACTION_VERBS})\b`,
+  "i"
+);
+
+const DELEGATED_LEAD_DIRECTIVE_RE = new RegExp(
+  `${LEAD}(?:` + [
+    String.raw`move\s+(?!(?:nothing|none)\b)(?:(?:them|those|these|it|this|that|everything|all(?:\s+of\s+(?:them|those|these))?|any(?:\s+of\s+(?:them|those|these))?|(?:the\s+)?[\w-]{1,25}(?:\s+[\w-]{1,25}){0,2})\s+)?(?:forward|along)`,
+    String.raw`keep\s+(?!(?:nothing|none)\b)(?:them|those|these|it|this|that|everything)\s+moving(?:\s+forward)?`,
+    String.raw`deal\s+with(?!\s+(?:nothing|none)\b)`
+  ].join("|") + `)\\b`,
+  "i"
+);
+
+const DELEGATION_INFO_PREFIX_RE =
+  /\b(?:are\s+there|is\s+there|was\s+there|were\s+there|if\s+there|whether\b|tell\s+me|show\s+me|list\b|report\b|summarize\b|summarise\b|explain\b|describe\b|identify\b|flag\b|count\b|how\s+many|what\s+(?:are|is|can|could|would|should|ones?|sessions?|prs?)|which\b|why\b|when\b|where\b|who\b|let\s+me\s+know|do\s+you\s+(?:see|know|think|have)|check\s+(?:if|whether|which|what)|see\s+(?:if|whether|which|what)|find\s+out\s+(?:if|whether|which|what)|wonder(?:ing)?\s+(?:if|whether)|ask(?:ing)?\s+(?:if|whether|about))\b/i;
+
+const DELEGATION_RED_LINE_CARVEOUT_RE =
+  /\b(?:don['’]?t|do\s+not|never|without)\s+(?:merging|merge|deploying|deploy|releasing|release|publishing|publish|deleting|delete|spending|spend|archiving|archive|waiving|waive)(?:\s+(?:any(?:thing)?|the|that|those|these|them|it|prs?|pull\s+requests?|production|prod|data|money|gates?))*\b/gi;
+
+const DELEGATION_NEGATION_PREFIX_RE =
+  /\b(?:don['’]?t|do\s+not|never|not\b|no\b|nope\b|cannot\b|can['’]?t\b|shouldn['’]?t\b|wouldn['’]?t\b|without\b|hold\s+off|wait\s+(?:before|until|on)|stop\b|cancel\b|read[- ]?only|just\s+(?:list|show|report|check|tell|look)|only\s+(?:list|show|report|check|tell|look))\b/i;
+
+const DELEGATION_GLOBAL_VETO_RE =
+  /\b(?:don['’]?t|do\s+not|never)\s+(?:act|send|run|do\s+(?:it|that|anything)|touch|execute|proceed|nudge|message|handle|take\s+care\s+of|move(?:\s+(?:anything|them|those|these|it))?\s+(?:forward|along))\b|\b(?:read[- ]?only|without\s+(?:acting|sending|running|executing|touching|changing)|just\s+(?:list|report|show|tell\s+me)|only\s+(?:list|report|show|tell\s+me)|wait\s*[,;:\u2014–-]\s*(?:don['’]?t|do\s+not)|actually\s*[,]?\s*(?:no|nope|never\s*mind|cancel|stop|hold\s+off)|never\s*mind|hold\s+off\s+on\s+(?:acting|sending|moving|doing)|(?:only\s+)?(?:after|once|when|until)\s+(?:i|we|the\s+owner)\s+(?:approve|confirm|say|tell\s+you|review|check|give\s+(?:the\s+)?go))\b/i;
+
+function hasDelegatedActionDirective(rawText) {
+  const unquoted = stripQuotedText(rawText);
+  if (!unquoted || DELEGATION_GLOBAL_VETO_RE.test(unquoted)) return false;
+  const sentences = unquoted.match(/[^.!?\n]+[.!?]*/g) ?? [];
+  for (const rawSentence of sentences) {
+    const sentence = rawSentence.trim();
+    if (!sentence) continue;
+    for (const pattern of [RELATIVE_DELEGATION_RE, DELEGATED_LEAD_DIRECTIVE_RE]) {
+      const match = pattern.exec(sentence);
+      if (!match) continue;
+      const prefix = sentence.slice(0, match.index);
+      if (DELEGATION_INFO_PREFIX_RE.test(prefix)) continue;
+      const cleanedPrefix = prefix.replace(DELEGATION_RED_LINE_CARVEOUT_RE, " ");
+      if (DELEGATION_NEGATION_PREFIX_RE.test(cleanedPrefix)) continue;
+      return true;
+    }
+  }
+  return false;
+}
 
 const PROPOSED_ACTION_RE =
   /\?|\b(?:recommendation|options|reply)\s*:|\b(?:my recommendation|recommended|want me to|would you like|should i|shall i|continue,\s*inspect|or skip|reply with|choose one|option\s*[1-4a-d]|pending confirmation|delivery is pending|dropped before|no new chat was created|brief (?:has not been|was not) sent|drafted\s+but\s+(?:hasn['’]t|has\s+not|not)\b|(?:hasn['’]t|has\s+not|wasn['’]t|was\s+not)\s+been\s+(?:sent|run|dispatched|merged|started|submitted)\b|say\s+['"“]?yes\s+\d{2,3}\b|timed out|could not|couldn['’]t)\b/i;
@@ -353,7 +432,7 @@ export function isSupervisorActionableDirective(intent, options = {}) {
   if (!value) return false;
   if (intentFamilies(value).length > 0) return true;
   if (isConversationalAssentOrChoice(value, options.previousAssistantText)) return true;
-  return SUPERVISOR_DIRECTIVE_RE.test(value);
+  return SUPERVISOR_DIRECTIVE_RE.test(value) || hasDelegatedActionDirective(value);
 }
 
 // The intent a tainted turn is judged on: the owner's own words only. The

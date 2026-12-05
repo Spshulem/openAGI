@@ -503,9 +503,12 @@ export async function evaluateOwnerIntentClarityWithDecisions({
         name: "owner_clearly_authorized",
         instructions:
           "Did `authenticated_owner_message` clearly authorize, confirm, select, or ask the assistant to execute " +
-          "`proposed_tool_action` (for example saying 'yes', 'ok', 'continue', 'skip', choosing an option, or giving " +
-          "a clear follow-up instruction directly in response to `previous_assistant_message`), as opposed to " +
-          "asking a passive read-only status/summary question where this action was never requested?"
+          "`proposed_tool_action` (for example saying 'yes', 'ok', 'continue', 'skip', choosing an option, giving " +
+          "a clear follow-up instruction directly in response to `previous_assistant_message`, or explicitly " +
+          "delegating routine non-destructive fleet follow-ups such as 'take care of any you can and move them forward'), " +
+          "as opposed to asking a passive read-only status/summary question where this action was never requested? " +
+          "Never treat broad fleet delegation as authorizing irreversible merges, production deploys/releases, " +
+          "destructive deletes, or spending money unless explicitly requested."
       }
     ],
     apiKey: cleanKey,
