@@ -31,6 +31,7 @@ const PROD_DEPLOY_TARGET_RE = /\b(?:deploy(?:\s+it)?\s+to\s+prod(?:uction)?|ship
 const PROD_TARGET_EXCLUDED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|skip|avoid|not\s+to|no\s+prod(?:uction)?|staging\s+only|only\s+(?:to\s+)?staging)\b/i;
 const APPROVAL_DEPENDENT_PREFIX_RE = /\b(?:not(?:\s+yet)?|no\s+(?:specific\s+)?|never|do\s+not|don['’]?t|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:for|to|before)|before\s+(?:request(?:ing)?|ask(?:ing)?|seek(?:ing)?|getting|any)?|request(?:ing)?\s+(?:my\s+|your\s+|owner\s+)?(?:approval|sign-?off|permission)|ask(?:ing)?\s+(?:me|owner)\s+(?:before|to|for)|only\s+after|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off))\b/i;
 const APPROVAL_DEPENDENT_SUFFIX_RE = /\b(?:only\s+(?:after|if|once|when)\s+(?:i|you|owner)\s+(?:approve|confirm|sign\s+off|say\s+so)|after\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|once\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|(?:still\s+)?requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|with\s+(?:my\s+|owner\s+)?approval\s+first|if\s+(?:i|owner)\s+approve)\b/i;
+const WORKFLOW_PROHIBITED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|no\s+(?:specific\s+)?|skip|avoid|not\s+to)\b/i;
 const OWNER_BLOCKER_NEGATED_PREFIX_RE = /\b(?:no(?!-go\b)|not(?:\s+any)?|none|zero|without|never|neither|no\s+longer|doesn['’]?t\s+need|does\s+not\s+need|don['’]?t\s+need|do\s+not\s+need)\s+(?:[a-z]+\s+){0,3}$/i;
 const DEPLOY_MILESTONE_RE = /\b(?:deploy(?:ment|ing)?|redeploy(?:ment|ing)?|ship(?:ping)?\s+to\s+(?:staging|prod(?:uction)?|live)|promote\s+to\s+(?:staging|prod(?:uction)?)|rollout)\b/i;
 const PROD_DEPLOY_MILESTONE_RE = /\b(?:prod(?:uction)?\s+(?:deploy(?:ment)?|release|launch)|deploy(?:ment|ing)?\s+(?:to\s+)?prod(?:uction)?|ship(?:ping)?\s+to\s+prod(?:uction)?|promote\s+to\s+prod(?:uction)?)\b/i;
@@ -477,20 +478,20 @@ export function deriveGoalContract(
   );
 
   const featureFlagRollout = goalChanged
-    ? FEATURE_FLAG_RE.test(intentForWorkflow)
-    : Boolean(existingContract?.featureFlagRollout || FEATURE_FLAG_RE.test(intentForWorkflow) || (ownerTextIsFreshForGoal && FEATURE_FLAG_RE.test(latestOwnerText)));
+    ? hasAffirmativeSentenceMatch(intentForWorkflow, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+    : Boolean(existingContract?.featureFlagRollout || hasAffirmativeSentenceMatch(intentForWorkflow, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE) || (ownerTextIsFreshForGoal && hasAffirmativeSentenceMatch(latestOwnerText, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE)));
   const requiresPublicStoreReview = goalChanged
-    ? PUBLIC_STORE_INTENT_RE.test(intentForWorkflow)
-    : Boolean(existingContract?.requiresPublicStoreReview || PUBLIC_STORE_INTENT_RE.test(intentForWorkflow) || (followupAddsStoreSubmission && PUBLIC_STORE_INTENT_RE.test(latestOwnerText)));
+    ? hasAffirmativeSentenceMatch(intentForWorkflow, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+    : Boolean(existingContract?.requiresPublicStoreReview || hasAffirmativeSentenceMatch(intentForWorkflow, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE) || (followupAddsStoreSubmission && hasAffirmativeSentenceMatch(latestOwnerText, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE)));
   const testflightOnly = goalChanged
     ? (!requiresPublicStoreReview && /\btestflight\b/i.test(intentForWorkflow))
     : Boolean(!requiresPublicStoreReview && (existingContract?.testflightOnly || /\btestflight\b/i.test(intentForWorkflow)));
   let workflowKind = goalChanged ? null : (existingContract?.workflowKind ?? null);
   if (!workflowKind || workflowKind === "general") {
-    if (STORE_SUBMISSION_RE.test(intentForWorkflow)) workflowKind = "store_submission";
-    else if (EXPLICIT_SHIPPING_RE.test(intentForWorkflow)) workflowKind = "ship_and_qa";
+    if (hasAffirmativeSentenceMatch(intentForWorkflow, STORE_SUBMISSION_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "store_submission";
+    else if (hasAffirmativeSentenceMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "ship_and_qa";
     else if (TRAINING_RE.test(intentForWorkflow)) workflowKind = "training_benchmark";
-    else if (SHIP_AND_QA_RE.test(intentForWorkflow)) workflowKind = "ship_and_qa";
+    else if (hasAffirmativeSentenceMatch(intentForWorkflow, SHIP_AND_QA_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "ship_and_qa";
     else if (pr || thread?.prRefs?.length || CODE_PR_RE.test(intentForWorkflow)) workflowKind = "code_pr";
     else if (RESEARCH_RE.test(intentForWorkflow)) workflowKind = "research_report";
     else workflowKind = "general";
@@ -993,7 +994,7 @@ export function evaluateGoalCompletion(
     }
 
     const nonSubmitOpenMilestones = openMilestones.filter((m) => !STORE_SUBMIT_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`));
-    if ((readyToSubmit || (wantsPublicReview && testflightValid)) && nonSubmitOpenMilestones.length === 0) {
+    if (wantsPublicReview && (readyToSubmit || testflightValid) && nonSubmitOpenMilestones.length === 0) {
       if (reportOnlyScope || localOnlyScope) {
         return {
           verdict: "waiting",

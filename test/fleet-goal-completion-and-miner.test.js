@@ -3298,3 +3298,35 @@ test("PR #459 Round 29 regressions: conditional prod goal retains requiresProdDe
   const vMulti2 = evaluateGoalCompletion(cMulti2, multiBlkThread2);
   assert.equal(vMulti2.verdict, "blocked_on_owner", "unresolved Pipeline B owner blocker must still surface");
 });
+
+test("PR #459 Round 30 regressions: prohibited deploy does not classify as ship_and_qa, and TestFlight-only goal never surfaces public store_submit gate", () => {
+  // 1. "Fix the parser and open a PR. Do not deploy." derives code_pr (not ship_and_qa) and completes cleanly when merged!
+  const prMerged = { ref: "acme/app#999", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const noDeployCodeThread = {
+    key: "paseo:srv_local.prohibited_deploy_code_pr",
+    title: "Fix parser",
+    prRefs: ["acme/app#999"],
+    agentStatus: "idle",
+    lastUserText: "Fix the parser and open a PR. Do not deploy.",
+    lastAgentFull: "All checks are complete."
+  };
+  const cNoDep = deriveGoalContract(noDeployCodeThread, { pr: prMerged });
+  assert.equal(cNoDep.workflowKind, "code_pr", "prohibited 'Do not deploy.' must not classify contract as ship_and_qa");
+  const vNoDep = evaluateGoalCompletion(cNoDep, noDeployCodeThread, { pr: prMerged });
+  assert.equal(vNoDep.verdict, "verified_done", "code_pr with merged PR and 'All checks are complete' should complete without asking deploy_approval");
+
+  // 2. TestFlight-only goal ("Prepare the app for TestFlight internal testing only.") with "Build is ready for review."
+  //    MUST NOT surface public store_submit gate!
+  const tfOnlyThread = {
+    key: "paseo:srv_local.tf_only_no_public_gate",
+    title: "TestFlight internal build",
+    agentStatus: "idle",
+    lastUserText: "Prepare the app for TestFlight internal testing only.",
+    lastAgentFull: "Build is ready for review."
+  };
+  const cTfOnly = deriveGoalContract(tfOnlyThread);
+  assert.equal(cTfOnly.testflightOnly, true);
+  assert.equal(cTfOnly.requiresPublicStoreReview, false);
+  const vTfOnly = evaluateGoalCompletion(cTfOnly, tfOnlyThread);
+  assert.notEqual(vTfOnly.ownerGate, "store_submit", "TestFlight-only goal must never offer public store_submit gate");
+});
