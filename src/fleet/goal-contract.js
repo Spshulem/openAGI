@@ -25,9 +25,9 @@ const FEATURE_FLAG_RE = /\b(?:feature\s+flag|flag\s+(?:rollout|enablement|change
 const RESEARCH_RE = /\b(?:research|comparison\s+guide|audit\s+report|roadmap\s+report|patentability|draft\s+doc|spec\s+review|investigat(?:e|ion))\b/i;
 const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|add\s+(?:support|feature|test)|bug\b|branch\b|merge\b)\b/i;
 
-const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it|to\s+staging|to\s+prod(?:uction)?|(?:and|&)\s+qa|(?:and|&)\s+verify)|ship\s+(?:and|&)\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
-const AUTHORIZED_PROD_DEPLOY_RE = /\b(?:deploy\s+(?:it\s+)?to\s+prod(?:uction)?|ship\s+(?:it\s+)?to\s+prod(?:uction)?|promote\s+(?:it\s+)?to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b/i;
-const PROD_DEPLOY_TARGET_RE = /\b(?:deploy(?:\s+it)?\s+to\s+prod(?:uction)?|ship(?:\s+it)?\s+to\s+prod(?:uction)?|promote(?:\s+it)?\s+to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b/i;
+const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it\b|(?:(?:the|our|this)\s+)?(?:(?:app|backend|frontend|service|server|api|worker|fix|changes|build|branch|release)\s+)?(?:to\s+staging|to\s+prod(?:uction)?|(?:and|&)\s+qa|(?:and|&)\s+verify))|ship\s+(?:and|&)\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
+const AUTHORIZED_PROD_DEPLOY_RE = /\b(?:deploy\s+(?:(?:it|(?:(?:the|our|this)\s+)?(?:app|backend|frontend|service|server|api|worker|fix|changes|build|branch|release))\s+)?to\s+prod(?:uction)?|ship\s+(?:(?:it|(?:(?:the|our|this)\s+)?(?:app|backend|frontend|service|server|api|worker|fix|changes|build|branch|release))\s+)?to\s+prod(?:uction)?|promote\s+(?:(?:it|(?:(?:the|our|this)\s+)?(?:app|backend|frontend|service|server|api|worker|fix|changes|build|branch|release))\s+)?to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b/i;
+const PROD_DEPLOY_TARGET_RE = /\b(?:deploy(?:\s+(?:it|(?:(?:the|our|this)\s+)?(?:app|backend|frontend|service|server|api|worker|fix|changes|build|branch|release)))?\s+to\s+prod(?:uction)?|ship(?:\s+(?:it|(?:(?:the|our|this)\s+)?(?:app|backend|frontend|service|server|api|worker|fix|changes|build|branch|release)))?\s+to\s+prod(?:uction)?|promote(?:\s+(?:it|(?:(?:the|our|this)\s+)?(?:app|backend|frontend|service|server|api|worker|fix|changes|build|branch|release)))?\s+to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b/i;
 const PROD_TARGET_EXCLUDED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|skip|avoid|not\s+to|no\s+prod(?:uction)?|staging\s+only|only\s+(?:to\s+)?staging)\b/i;
 const STAGING_ONLY_SCOPE_RE = /\b(?:staging\s+only|only\s+(?:to\s+)?staging|(?:do\s+not|don['’]?t|never|without|hold(?:\s+off\s+on)?|skip)\s+(?:deploy(?:ing)?\s+(?:it\s+)?to\s+|ship(?:ping)?\s+(?:it\s+)?to\s+|promote\s+(?:it\s+)?to\s+)?prod(?:uction)?|no\s+prod(?:uction)?\s+deploy(?:ment)?)\b/i;
 const APPROVAL_DEPENDENT_PREFIX_RE = /\b(?:not(?:\s+yet)?|no\s+(?:specific\s+)?|never|do\s+not|don['’]?t|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:for|to|before)|before\s+(?:request(?:ing)?|ask(?:ing)?|seek(?:ing)?|getting|any)?|request(?:ing)?\s+(?:my\s+|your\s+|owner\s+)?(?:approval|sign-?off|permission)|ask(?:ing)?\s+(?:me|owner)\s+(?:before|to|for)|only\s+after|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off))\b/i;
@@ -85,7 +85,8 @@ const FULL_GOAL_DONE_RE = /\b(?:all\s+(?:in[- ]scope\s+)?(?:goals?|milestones?|b
 const OPEN_MILESTONE_SIGNAL_RE = /\b(?:remains?\s+(?:stopped|open|no[- ]?go|pending|blocked|unfinished|incomplete)|(?:has|have|did)\s+not\s+(?:yet\s+)?(?:started|begun|pass(?:ed)?|succeed(?:ed)?|complete(?:d)?|verified)|not\s+(?:yet\s+)?(?:started|begun|complete|completed|verified|done|trained|deployed|qa'?d|green|passing|passed)|no\s+real\s+training|0\/[1-9]\d*|still\s+(?:open|pending|failing|unfinished|failing\s+gates|needs?\s+(?:a\s+|to\s+)?(?:training|run|work|fix|verification|qa|deploy|benchmark|test))|failed\s+.*gates?)\b/i;
 const OPEN_MILESTONE_STATUS_RE = /\b(?:pending|in\s+progress|wip|work\s+in\s+progress|todo|to\s+do|queued|ongoing|unstarted|incomplete|unfinished)\b/i;
 const NEGATED_OPEN_STATUS_RE = /\b(?:no|0|zero|none)\s+(?:[a-z]+\s+){0,2}(?:pending|open|incomplete|unfinished|todo|remaining)\b/i;
-const DONE_MILESTONE_SIGNAL_RE = /\b(?:loaded\s+and\s+serving|passed\s+(?:holdout\s+)?checks?|merged\s+and\s+installed|verified\s+with\s+\d+|completed\s+successfully|succeeded\b|all\s+(?:\d+\s+)?(?:tests?|checks?|benchmarks?)\s+pass(?:ed)?|done\b|green\b)\b/i;
+const DONE_MILESTONE_SIGNAL_RE = /\b(?:loaded\s+and\s+serving|passed\s+(?:holdout\s+)?checks?|merged\s+and\s+installed|verified\s+with\s+\d+|completed\s+successfully|completed\b|complete\b(?=\s*(?:[.,;!?()—–]|$)|\s+(?:-|and\b|with\b|on\b|for\b|in\b|after\b|via\b|at\b))|finished\b|succeeded\b|all\s+(?:\d+\s+)?(?:tests?|checks?|benchmarks?)\s+pass(?:ed)?|done\b|green\b)\b/i;
+const DONE_MILESTONE_NEGATED_PREFIX_RE = /(?:\b(?:not(?:\s+yet)?|hasn['’]?t|haven['’]?t|wasn['’]?t|isn['’]?t|aren['’]?t|won['’]?t|didn['’]?t|never|cannot|can['’]?t|awaiting|pending|ready\s+to|before|still\s+needs?\s+to|needs?\s+(?:to\b|(?:owner\s+)?(?:approval|sign-?off))|have\s+to|has\s+to|must|should(?:\s+not)?|will(?:\s+not)?|failed\s+to|unable\s+to|waiting\s+to|left\s+to|remaining\s+to|in\s+order\s+to)\b|\bto\s+$)/i;
 const PASS_FRACTION_RE = /\b(\d+)\s*\/\s*(\d+)\s+(?:(?:[a-z0-9_-]+\s+){0,3})?(?:pass(?:ed|ing)?|complete(?:d)?|done|green|verified|met|succeeded)\b/gi;
 const PASS_FRACTION_AFTER_VERB_RE = /\b(?:pass(?:ed|ing)?|complete(?:d)?|verified|met|succeeded)\s+(\d+)\s*\/\s*(\d+)(?:\s+[a-z0-9_-]+){0,3}\b/gi;
 const FAILED_SCENARIO_RE = /\b(?:scenarios?|checks?|flows?|tests?|cases?|suites?|steps?)\s+(?:failed|failing)\b/i;
@@ -357,7 +358,7 @@ export function extractMilestonesFromText(text) {
     seen.add(key);
 
     const frac = analyzePassFractions(rawDetail);
-    const doneAffirmative = hasAffirmativeSentenceMatch(rawDetail, DONE_MILESTONE_SIGNAL_RE);
+    const doneAffirmative = hasAffirmativeSentenceMatch(rawDetail, DONE_MILESTONE_SIGNAL_RE, DONE_MILESTONE_NEGATED_PREFIX_RE);
     const doneNegated = DONE_MILESTONE_SIGNAL_RE.test(rawDetail) && !doneAffirmative;
     const hasOpenStatus = OPEN_MILESTONE_STATUS_RE.test(rawDetail) && !NEGATED_OPEN_STATUS_RE.test(rawDetail);
     let status = "noted";
@@ -455,6 +456,19 @@ export function deriveGoalContract(
     ? String(thread?.lastUserText ?? "")
     : "";
   const deployScopeText = intentForWorkflow;
+  // Session titles and synthesized summaries may help classify/display the
+  // session, but deployment authorization must come strictly from explicit
+  // owner instructions, authoritative ActiveWork goals, or recorded approvals.
+  const explicitOwnerSources = [
+    activeGoal?.goal,
+    activeGoal?.doneCriteria,
+    indexedSession?.meta?.initialOwnerPrompt,
+    firstUserMsg,
+    rawUserPrompt
+  ].filter(Boolean);
+  const deployAuthScopeText = (goalReplaced && activeGoal?.goal)
+    ? [activeGoal.goal, activeGoal.doneCriteria].filter(Boolean).join(" \n ")
+    : explicitOwnerSources.join(" \n ");
   const currentOwnerDigest = shortHash(JSON.stringify({ at: thread?.lastUserAt ?? null, text: latestOwnerText }));
   let goalBoundaryOwnerDigest = existingContract?.goalBoundaryOwnerDigest ?? null;
   if (goalChanged) {
@@ -593,7 +607,7 @@ export function deriveGoalContract(
     : Boolean(
       explicitProdDeployReauthNow
       || (!goalChanged && existingContract?.prodDeployAuthorized)
-      || ((!existingContract || goalChanged) && hasAffirmativeDeployAuthorization(deployScopeText, AUTHORIZED_PROD_DEPLOY_RE) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText) && !STAGING_ONLY_SCOPE_RE.test(deployScopeText))
+      || ((!existingContract || goalChanged) && hasAffirmativeDeployAuthorization(deployAuthScopeText, AUTHORIZED_PROD_DEPLOY_RE) && !NO_DEPLOY_APPROVED_RE.test(deployAuthScopeText) && !STAGING_ONLY_SCOPE_RE.test(deployAuthScopeText))
     );
   const deployAuthorized = deployRevoked
     ? false
@@ -602,7 +616,7 @@ export function deriveGoalContract(
       || prodDeployAuthorized
       || explicitDeployReauthNow
       || (!goalChanged && existingContract?.deployAuthorized)
-      || ((!existingContract || goalChanged) && hasAffirmativeDeployAuthorization(deployScopeText, AUTHORIZED_DEPLOY_RE) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
+      || ((!existingContract || goalChanged) && hasAffirmativeDeployAuthorization(deployAuthScopeText, AUTHORIZED_DEPLOY_RE) && !NO_DEPLOY_APPROVED_RE.test(deployAuthScopeText))
     );
   const deployApprovedAt = (goalChanged || deployRevoked) ? null : (existingContract?.deployApprovedAt ?? null);
   const prodTargetScopeText = [deployScopeText, ownerTextIsFreshForGoal ? latestOwnerText : ""].filter(Boolean).join("\n");

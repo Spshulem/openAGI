@@ -5867,8 +5867,6 @@ export class FleetSupervisor {
         }
       }
       if (activeGoal && (activeGoal.state === "done" || activeGoal.outcomeVerified === true)) continue;
-      const activeGoalAllowsAutoContinue = !activeGoal
-        || (activeGoal.permittedNudges === "resume_owner" && goalAcceptsAutoContinuation(activeGoal, started));
 
       // Do not continue over an owner message sent after the agent's last reply.
       const lastUserMs = Date.parse(thread.lastUserAt ?? "") || 0;
@@ -5905,6 +5903,26 @@ export class FleetSupervisor {
         this.goalContracts.markStatus(thread.key, "verified_done", { currentStage: "verified_done", at: started });
         continue;
       }
+
+      // Reconcile automatically inferred completion-prose / untrusted-zero holds
+      // when the structured goal verifier proves in-scope work, a gate, or a
+      // blocker is still unresolved, while preserving genuine owner-imposed holds
+      // (explicit awaitingFollowup, paused, snoozed, or explicit 0-remaining).
+      if (
+        activeGoal
+        && activeGoal.awaitingFollowup === true
+        && (
+          activeGoal.awaitingFollowupSource === "auto_completion_prose"
+          || activeGoal.awaitingFollowupSource === "auto_untrusted_zero_remaining"
+        )
+        && ["continue_goal", "awaiting_owner_gate", "blocked_on_owner"].includes(verdict.verdict)
+      ) {
+        activeGoal.awaitingFollowup = false;
+        activeGoal.awaitingFollowupSource = null;
+        this.activeWork._save?.();
+      }
+      const activeGoalAllowsAutoContinue = !activeGoal
+        || (activeGoal.permittedNudges === "resume_owner" && goalAcceptsAutoContinuation(activeGoal, started));
 
       if (verdict.verdict === "continue_goal") {
         if (!activeGoalAllowsAutoContinue) continue;
@@ -8897,6 +8915,7 @@ export class FleetSupervisor {
         if (["idle-no-pr", "done"].includes(classified.state) && agentReportedGoalComplete(thread)) {
           if (!activeGoal.awaitingFollowup) {
             activeGoal.awaitingFollowup = true;
+            activeGoal.awaitingFollowupSource = "auto_completion_prose";
             this.activeWork._save?.();
           }
           continue;

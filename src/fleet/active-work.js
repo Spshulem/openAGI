@@ -1067,7 +1067,7 @@ export class ActiveWorkManager {
             updatedAt: nowIso
           }
         } : {}),
-        ...(input.awaitingFollowup !== undefined ? { awaitingFollowup: Boolean(input.awaitingFollowup) } : {}),
+        ...(input.awaitingFollowup !== undefined ? { awaitingFollowup: Boolean(input.awaitingFollowup), awaitingFollowupSource: null } : {}),
         updatedAt: nowIso
       };
       this.state.items = this.state.items.map((it) => (it.id === existing.id ? item : it));
@@ -1142,6 +1142,7 @@ export class ActiveWorkManager {
             }
           : null,
         awaitingFollowup: Boolean(input.awaitingFollowup),
+        awaitingFollowupSource: null,
         untrustedSignals: null,
         decisionsVerdict: null,
         lastEvaluatedMark: null,
@@ -1381,6 +1382,7 @@ export class ActiveWorkManager {
       // More work was found after an earlier "0 remaining": the batch is no
       // longer waiting for sign-off, so continuations may resume.
       item.awaitingFollowup = false;
+      item.awaitingFollowupSource = null;
       item.updatedAt = nowIso;
       this._save();
       const { byKey: sessionsByKey } = this._knownSessionsByKey();
@@ -1432,6 +1434,7 @@ export class ActiveWorkManager {
 
     const readyForOwnerSignoff = (explicitRemaining === 0) || pAccomplished >= 0.85;
     item.awaitingFollowup = readyForOwnerSignoff;
+    item.awaitingFollowupSource = null;
     item.updatedAt = nowIso;
     this._save();
     const { byKey: sessionsByKey } = this._knownSessionsByKey();
@@ -2639,6 +2642,7 @@ export class ActiveWorkManager {
                   remainingCount: null,
                   remainingCountSource: null,
                   awaitingFollowup: false,
+                  awaitingFollowupSource: null,
                   untrustedSignals: null,
                   decisionsVerdict: null,
                   lastEvaluatedMark: null,
@@ -2916,7 +2920,10 @@ export class ActiveWorkManager {
           item.remainingCount = untrusted.observedRemainingCount;
           item.remainingCountSource = "untrusted_transcript";
           if (untrusted.observedRemainingCount === 0 && !item.outcomeVerified && (prevRemaining === null || prevRemaining >= 0)) {
-            item.awaitingFollowup = true;
+            if (!item.awaitingFollowup) {
+              item.awaitingFollowup = true;
+              item.awaitingFollowupSource = "auto_untrusted_zero_remaining";
+            }
           }
         }
       }

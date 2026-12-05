@@ -3412,3 +3412,155 @@ test("PR #459 Round 32 regression: store submission combined with backend deploy
   assert.equal(c2.qaConfirmed, true);
   assert.equal(evaluateGoalCompletion(c2, dualDone).verdict, "verified_done");
 });
+
+test("PR #459 Round 33 regressions: milestone 'complete'/'completed' marks done, session title never grants deploy auth, and premature auto awaitingFollowup reconciles with open contract milestones", async () => {
+  // 1. Explicit individual milestone completion statuses ("complete.", "completed.", "finished.")
+  //    transition previously open milestones to done while preserving negation & infinitive guards.
+  const prMerged = { ref: "acme/app#1101", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const docPending = {
+    key: "paseo:srv_local.r33_doc_complete",
+    title: "Deploy, QA, and update documentation",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy to staging, QA, and update documentation.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Deployed to staging. QA passed cleanly.\n- **Documentation:** pending."
+  };
+  const cDoc1 = deriveGoalContract(docPending, { pr: prMerged });
+  assert.equal(evaluateGoalCompletion(cDoc1, docPending, { pr: prMerged }).verdict, "continue_goal");
+
+  const docComplete = {
+    ...docPending,
+    lastAgentAt: "2026-12-05T10:15:00.000Z",
+    lastAgentFull: "Deployed to staging. QA passed cleanly.\n- **Documentation:** complete."
+  };
+  const cDoc2 = deriveGoalContract(docComplete, { existingContract: cDoc1, pr: prMerged });
+  assert.equal(cDoc2.milestones.find((m) => m.label === "Documentation")?.status, "done", "standalone 'complete.' must mark milestone done");
+  assert.equal(evaluateGoalCompletion(cDoc2, docComplete, { pr: prMerged }).verdict, "verified_done");
+
+  const msGuards = extractMilestonesFromText([
+    "- **Alpha:** completed.",
+    "- **Beta:** not complete.",
+    "- **Gamma:** needs to complete backfill.",
+    "- **Delta:** complete; QA still pending."
+  ].join("\n"));
+  assert.equal(msGuards.find((m) => m.label === "Alpha")?.status, "done");
+  assert.equal(msGuards.find((m) => m.label === "Beta")?.status, "open");
+  assert.notEqual(msGuards.find((m) => m.label === "Gamma")?.status, "done");
+  assert.equal(msGuards.find((m) => m.label === "Delta")?.status, "open");
+
+  // 2. Session title metadata MUST NOT grant deployAuthorized or prodDeployAuthorized
+  //    when authoritative ActiveWork goal / owner instruction only asked to fix parser and open a PR.
+  const titleTrapThread = {
+    key: "paseo:srv_local.r33_title_no_deploy_auth",
+    title: "Deploy to production and QA",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Fix the parser and open a PR.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "PR #1101 merged cleanly.\n- **Production deployment:** pending."
+  };
+  const cTrap = deriveGoalContract(titleTrapThread, {
+    activeGoal: {
+      id: "tw_parser",
+      goal: "Fix the parser and open a PR.",
+      doneCriteria: "Parser fixed and PR opened"
+    },
+    pr: prMerged
+  });
+  assert.equal(cTrap.deployAuthorized, false, "session title must never grant deployAuthorized");
+  assert.equal(cTrap.prodDeployAuthorized, false, "session title must never grant prodDeployAuthorized");
+  const vTrap = evaluateGoalCompletion(cTrap, titleTrapThread, { pr: prMerged });
+  assert.notEqual(vTrap.verdict, "continue_goal", "unapproved prod deploy milestone must not emit executable deploy continuation");
+  assert.equal(vTrap.verdict, "awaiting_owner_gate");
+  assert.equal(vTrap.ownerGate, "deploy_approval");
+
+  // 3. Full supervisor tick: premature auto awaitingFollowup set from broad completion prose
+  //    ("All checks are complete.\n- **Executive adapter:** E3 pending.") reconciles with
+  //    structured contract's open milestone so a continuation IS emitted, while genuine
+  //    owner-imposed awaitingFollowup holds remain respected.
+  const dir = tmpDir("r33-followup-reconcile-");
+  const clock = Date.parse("2026-12-05T12:00:00.000Z");
+  const delivered = [];
+  const execThread = {
+    key: "paseo:srv_local.r33_exec_adapter",
+    kind: "paseo",
+    id: "r33_exec_adapter",
+    title: "Custom model training & adapters",
+    workspace: "openagi-model",
+    repo: "acme/model",
+    branch: "main",
+    agentStatus: "idle",
+    archived: false,
+    excluded: null,
+    lastActivityAt: new Date(clock - 20 * 60_000).toISOString(),
+    lastUserAt: new Date(clock - 60 * 60_000).toISOString(),
+    lastUserText: "Train and verify the Reflex and Executive adapters through E3.",
+    lastAgentAt: new Date(clock - 20 * 60_000).toISOString(),
+    lastAgentText: "All checks are complete.\n- **Executive adapter:** E3 pending.",
+    lastAgentFull: "All checks are complete.\n- **Executive adapter:** E3 pending.",
+    prRefs: [],
+    meta: {
+      serverId: "srv_local",
+      provider: "codex",
+      isLocalHost: true,
+      historyKnown: true,
+      conversation: [
+        { role: "user", text: "Train and verify the Reflex and Executive adapters through E3.", at: new Date(clock - 60 * 60_000).toISOString() },
+        { role: "assistant", text: "All checks are complete.\n- **Executive adapter:** E3 pending.", at: new Date(clock - 20 * 60_000).toISOString() }
+      ]
+    }
+  };
+  const ownerHoldThread = {
+    ...execThread,
+    key: "paseo:srv_local.r33_owner_hold",
+    id: "r33_owner_hold"
+  };
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    runtime: { events: { emit() {} } },
+    config: {
+      enabled: true,
+      mode: "auto",
+      paseo: { enabled: true, only: true },
+      review: { enabled: false },
+      decisions: { enabled: false },
+      limits: { nudgeCooldownMs: 10 * 60_000, maxNudgesWithoutProgress: 3 }
+    },
+    deps: {
+      now: () => clock,
+      listPaseoThreads: async () => [execThread, ownerHoldThread],
+      fetchPrStates: async () => new Map(),
+      executor: {
+        deliver: async (args) => { delivered.push(args); return { status: "sent", route: args.route, detail: "ok" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  sup.knownThreads.set(execThread.key, execThread);
+  sup.knownThreads.set(ownerHoldThread.key, ownerHoldThread);
+  sup.trackWork({
+    project: "openagi-model",
+    goal: "Train and verify the Reflex and Executive adapters through E3.",
+    doneCriteria: "Reflex and Executive adapter E3 benchmarks verified",
+    threadKey: execThread.key,
+    permittedNudges: "resume_owner"
+  });
+  sup.trackWork({
+    project: "openagi-model-hold",
+    goal: "Train and verify the Reflex and Executive adapters through E3.",
+    doneCriteria: "Reflex and Executive adapter E3 benchmarks verified",
+    threadKey: ownerHoldThread.key,
+    permittedNudges: "resume_owner",
+    awaitingFollowup: true
+  });
+
+  await sup._tick("timer");
+  const execNudges = delivered.filter((d) => d.thread?.key === execThread.key && d.playbook === "goal-contract-continue");
+  const holdNudges = delivered.filter((d) => d.thread?.key === ownerHoldThread.key && d.playbook === "goal-contract-continue");
+  assert.equal(execNudges.length, 1, "premature auto awaitingFollowup from completion prose must reconcile and allow goal-contract-continue");
+  assert.equal(sup.activeWork.state.items.find((i) => i.owner?.threadKey === execThread.key)?.awaitingFollowup, false);
+  assert.equal(holdNudges.length, 0, "explicit/owner-imposed awaitingFollowup hold must remain respected");
+  assert.equal(sup.activeWork.state.items.find((i) => i.owner?.threadKey === ownerHoldThread.key)?.awaitingFollowup, true);
+});
