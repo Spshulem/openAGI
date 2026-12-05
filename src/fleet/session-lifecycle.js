@@ -515,6 +515,10 @@ export function buildSessionLifecycleAudit(
     if (!ref || !pr) continue;
     upsertPrRecord(String(ref).toLowerCase(), pr, { ref, partial: true });
   }
+  for (const [ref, pr] of supervisor?.lastPrAuditClosedAt ?? []) {
+    if (!ref || !pr) continue;
+    upsertPrRecord(String(ref).toLowerCase(), pr, { ref: pr.ref ?? ref, partial: true });
+  }
   for (const [ref, pr] of supervisor?.lastPrReads ?? []) {
     if (ref && pr) {
       upsertPrRecord(String(ref).toLowerCase(), pr, { ref, partial: false, prReadAt: supervisor?.prReadAt });
@@ -614,7 +618,7 @@ export function buildSessionLifecycleAudit(
     }
     if (threadRepo && thread?.transcriptExcerpt) {
       const repoLow = threadRepo.toLowerCase();
-      const mentionRe = /\b(?:pr\s*#?|#)(\d{2,6})\b/gi;
+      const mentionRe = /(?:\bpr\s*#?|(?<![A-Za-z0-9_])#)(\d{2,6})\b/gi;
       let m;
       while ((m = mentionRe.exec(thread.transcriptExcerpt)) !== null) {
         const mentionedPr = openPrsByRepoNum.get(`${repoLow}|${m[1]}`) ?? null;

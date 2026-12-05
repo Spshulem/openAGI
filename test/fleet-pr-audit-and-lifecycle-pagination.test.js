@@ -1076,4 +1076,91 @@ test("PR #461 Round 6 regressions: canonicalize stale thread-key PR aliases befo
   const afterClose = await auditOpenPrs(scopeSup, { scope: "mine", refresh: true, run: scopeRun });
   assert.equal(afterClose.total, 0);
   assert.equal(scopeSup.lastPrAuditByRef.has("org/app#970"), false, "complete refreshed mine sweep must prune PR previously re-audited under repo scope");
+
+  // 4. PR #461 Round 8 regressions:
+  //    a) author: "bob" audit must NOT be pruned by a default mine audit for viewer "alice"
+  //    b) complete refreshed audit pruning a closed PR invalidates older OPEN lastPrReads so lifecycle doesn't return ready_to_merge
+  //    c) standalone "#123" transcript mention ("Opened #123 for this fix") associates PR in BOTH pr-audit and session-lifecycle!
+  const bobPrNode = {
+    repository: { nameWithOwner: "otherorg/lib", isArchived: false },
+    number: 501,
+    title: "Bob PR outside Alice repos",
+    author: { login: "bob" },
+    isDraft: false,
+    headRefName: "bob/feature",
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    reviewDecision: "APPROVED",
+    changedFiles: 2,
+    reviewThreads: { totalCount: 0, nodes: [] },
+    comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+    commits: { nodes: [{ commit: { oid: "b0b0501", statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [] } } } }] }
+  };
+  const aliceSup = {
+    _ghViewerLogin: "alice",
+    githubThrottle: new GithubThrottle(),
+    allDiscoveredThreads: new Map([
+      ["paseo:srv_bb3.bob_s", { key: "paseo:srv_bb3.bob_s", title: "Bob session", repo: "otherorg/lib", branch: "bob/feature", prRefs: ["otherorg/lib#501"], lastActivityAt: "2026-10-01T00:00:00Z" }],
+      ["paseo:srv_bb3.alice_closed", { key: "paseo:srv_bb3.alice_closed", title: "Alice closed PR", repo: "alice/app", branch: "alice/closed", prRefs: ["alice/app#502"], lastActivityAt: "2026-10-01T00:00:00Z" }],
+      ["paseo:srv_bb3.hash_mention", { key: "paseo:srv_bb3.hash_mention", title: "Hash mention session", repo: "alice/app", branch: "main", prRefs: [], transcriptExcerpt: "Opened #503 for this fix", lastActivityAt: "2026-10-01T00:00:00Z" }]
+    ]),
+    lastPrReads: new Map([
+      ["alice/app#502", {
+        ref: "alice/app#502",
+        repo: "alice/app",
+        number: 502,
+        author: "alice",
+        state: "OPEN",
+        isDraft: false,
+        headOid: "a11ce502",
+        mergeable: "MERGEABLE",
+        mergeState: "CLEAN",
+        reviewDecision: "APPROVED",
+        ci: { state: "SUCCESS" },
+        unresolvedThreads: 0,
+        fetchedAt: "2026-12-05T01:00:00Z"
+      }]
+    ]),
+    store: { state: { snapshot: { threads: [] }, cards: [] } }
+  };
+  await auditOpenPrs(aliceSup, {
+    scope: "mine",
+    author: "bob",
+    refresh: true,
+    now: Date.parse("2026-12-05T02:00:00Z"),
+    run: async () => ({ code: 0, stdout: JSON.stringify({ data: { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [bobPrNode] } } }), stderr: "" })
+  });
+  assert.equal(aliceSup.lastPrAuditByRef.has("otherorg/lib#501"), true);
+
+  const hashPrNode = {
+    repository: { nameWithOwner: "alice/app", isArchived: false },
+    number: 503,
+    title: "Hash mentioned PR",
+    author: { login: "alice" },
+    isDraft: false,
+    headRefName: "alice/hash-fix",
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    reviewDecision: "APPROVED",
+    changedFiles: 1,
+    reviewThreads: { totalCount: 0, nodes: [] },
+    comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+    commits: { nodes: [{ commit: { oid: "a11ce503", statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [] } } } }] }
+  };
+  const aliceAudit = await auditOpenPrs(aliceSup, {
+    scope: "mine",
+    refresh: true,
+    now: Date.parse("2026-12-05T03:00:00Z"),
+    run: async () => ({ code: 0, stdout: JSON.stringify({ data: { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [hashPrNode] } } }), stderr: "" })
+  });
+  assert.equal(aliceSup.lastPrAuditByRef.has("otherorg/lib#501"), true, "Alice default mine sweep must NOT prune Bob's author-filtered PR outside Alice repos");
+  const pr503 = aliceAudit.prs.find((p) => p.ref === "alice/app#503");
+  assert.equal(pr503?.hasLiveAgent, true, "standalone '#503' transcript mention must match session in auditOpenPrs");
+  assert.equal(pr503?.associatedSessions?.[0]?.key, "paseo:srv_bb3.hash_mention");
+
+  const lifecycleAfterPrune = buildSessionLifecycleAudit(aliceSup, { now: Date.parse("2026-12-05T03:05:00Z") });
+  const byKey = new Map(lifecycleAfterPrune.sessions.map((s) => [s.key, s]));
+  assert.notEqual(byKey.get("paseo:srv_bb3.alice_closed")?.lifecycleStatus, "ready_to_merge", "complete refreshed sweep must invalidate stale OPEN full read for closed PR #502");
+  assert.equal(byKey.get("paseo:srv_bb3.bob_s")?.lifecycleStatus, "stalled_needs_nudge", "Bob's open PR must stay open after Alice's default mine sweep");
+  assert.notEqual(byKey.get("paseo:srv_bb3.hash_mention")?.lifecycleStatus, "ready_to_archive", "standalone '#503' mention must protect session from archival in lifecycle audit");
 });

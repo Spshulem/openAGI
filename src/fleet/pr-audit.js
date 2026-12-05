@@ -253,8 +253,11 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
     ].filter(Boolean))];
     const excluded = prev.excluded || data.excluded || null;
     const claudeSessionId = prev.claudeSessionId || data.claudeSessionId || null;
+    const combinedExcerpt = prev.transcriptExcerpt && data.transcriptExcerpt && !prev.transcriptExcerpt.includes(data.transcriptExcerpt)
+      ? `${prev.transcriptExcerpt} ${data.transcriptExcerpt}`.slice(0, 1400)
+      : (prev.transcriptExcerpt || data.transcriptExcerpt || "");
     if (overwrite) {
-      byKey.set(key, { ...prev, ...data, key, excluded, claudeSessionId, prRefs: mergedPrRefs });
+      byKey.set(key, { ...prev, ...data, key, excluded, claudeSessionId, transcriptExcerpt: combinedExcerpt, prRefs: mergedPrRefs });
     } else {
       byKey.set(key, {
         ...data,
@@ -266,7 +269,7 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
         branch: prev.branch || data.branch || null,
         title: prev.title || data.title || key,
         host: prev.host || data.host || null,
-        transcriptExcerpt: prev.transcriptExcerpt || data.transcriptExcerpt || "",
+        transcriptExcerpt: combinedExcerpt,
         prRefs: mergedPrRefs
       });
     }
@@ -284,6 +287,7 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
       excluded: thread?.excluded ?? null,
       claudeSessionId: thread?.claudeSessionId ?? thread?.meta?.claudeSessionId ?? null,
       lastActivityAt: thread?.lastActivityAt ?? thread?.lastAgentAt ?? thread?.meta?.updatedAt ?? null,
+      transcriptExcerpt: thread?.transcriptExcerpt || thread?.lastAgentText || "",
       prRefs: thread?.prRefs ?? [],
       pr: thread?.pr ?? null
     }, { overwrite: true });
@@ -304,6 +308,7 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
         excluded: row.excluded ?? null,
         claudeSessionId: row.claudeSessionId ?? row.meta?.claudeSessionId ?? null,
         lastActivityAt: row.lastActivityAt ?? row.lastAgentAt ?? row.meta?.updatedAt ?? null,
+        transcriptExcerpt: row.transcriptExcerpt || row.lastAgentText || "",
         prRefs: row.prRefs ?? [],
         pr: row.pr ?? null
       }, { overwrite: true });
@@ -321,6 +326,7 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
       excluded: thread?.excluded ?? null,
       claudeSessionId: thread?.claudeSessionId ?? thread?.meta?.claudeSessionId ?? null,
       lastActivityAt: thread?.lastActivityAt ?? thread?.lastAgentAt ?? thread?.meta?.updatedAt ?? null,
+      transcriptExcerpt: thread?.transcriptExcerpt || thread?.lastAgentText || "",
       prRefs: thread?.prRefs ?? [],
       pr: thread?.pr ?? null
     }, { overwrite: true });
@@ -337,6 +343,7 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
       excluded: thread?.excluded ?? null,
       claudeSessionId: thread?.claudeSessionId ?? thread?.meta?.claudeSessionId ?? null,
       lastActivityAt: thread?.lastActivityAt ?? thread?.lastAgentAt ?? thread?.meta?.updatedAt ?? null,
+      transcriptExcerpt: thread?.transcriptExcerpt || thread?.lastAgentText || "",
       prRefs: thread?.prRefs ?? [],
       pr: thread?.pr ?? null
     }, { overwrite: true });
@@ -408,7 +415,7 @@ export function buildSessionJoinMaps(supervisor, { now = Date.now() } = {}) {
     }
     if (repoLow && session.transcriptExcerpt) {
       const seenNums = new Set();
-      const re = /\b(?:pr\s*#?|#)(\d{2,6})\b/gi;
+      const re = /(?:\bpr\s*#?|(?<![A-Za-z0-9_])#)(\d{2,6})\b/gi;
       let m;
       while ((m = re.exec(session.transcriptExcerpt)) !== null) {
         if (seenNums.has(m[1])) continue;
@@ -781,29 +788,78 @@ export async function auditOpenPrs(
     // entries in the matching scope/author so closed or merged PRs never linger as OPEN.
     if (supervisor && typeof supervisor === "object") {
       if (!(supervisor.lastPrAuditByRef instanceof Map)) supervisor.lastPrAuditByRef = new Map();
+      if (!(supervisor.lastPrAuditClosedAt instanceof Map)) supervisor.lastPrAuditClosedAt = new Map();
+      const cleanAuthorLow = cleanAuthor ? cleanAuthor.toLowerCase() : null;
+      const scopeTag = effectiveScope === "mine"
+        ? (cleanAuthorLow ? `mine:author:${cleanAuthorLow}` : (mineLogin ? `mine:viewer:${mineLogin}` : "mine"))
+        : (effectiveScope === "repo" && cleanRepo
+          ? `repo:${cleanRepo.toLowerCase()}`
+          : (effectiveScope === "org" && cleanOrg ? `org:${cleanOrg.toLowerCase()}` : effectiveScope));
+      const newOpenRefSet = new Set(rawPrs.map((pr) => pr.ref.toLowerCase()));
+      const matchesCurrentSweep = (candidatePr) => {
+        if (!candidatePr || typeof candidatePr !== "object") return false;
+        const existingScopes = Array.isArray(candidatePr._auditScopes)
+          ? candidatePr._auditScopes
+          : (candidatePr._auditScope ? [candidatePr._auditScope] : []);
+        const existingAuthorLow = String(candidatePr.author ?? candidatePr._auditAuthor ?? "").toLowerCase();
+        const existingRepoLow = String(candidatePr.repo ?? (String(candidatePr.ref ?? "").includes("#") ? String(candidatePr.ref).split("#")[0] : "")).toLowerCase();
+        const inMineScope = effectiveScope === "mine" && (
+          cleanAuthorLow
+            ? (existingScopes.includes(`mine:author:${cleanAuthorLow}`) || existingAuthorLow === cleanAuthorLow)
+            : (
+                (mineLogin && existingScopes.includes(`mine:viewer:${mineLogin}`))
+                || (mineLogin && existingAuthorLow === mineLogin)
+                || (mineLogin && existingRepoLow.startsWith(`${mineLogin}/`))
+              )
+        );
+        const sameScope = inMineScope
+          || (effectiveScope === "repo" && cleanRepo && existingRepoLow === cleanRepo.toLowerCase())
+          || (effectiveScope === "org" && cleanOrg && existingRepoLow.startsWith(`${cleanOrg.toLowerCase()}/`));
+        const authorMatches = !cleanAuthorLow || existingAuthorLow === cleanAuthorLow;
+        return sameScope && authorMatches;
+      };
       const prunedByRef = new Map();
+      const nowIso = new Date(now).toISOString();
       if (!incomplete) {
-        const cleanAuthorLow = cleanAuthor ? cleanAuthor.toLowerCase() : null;
         for (const [existingKey, existingPr] of supervisor.lastPrAuditByRef.entries()) {
-          const existingScopes = Array.isArray(existingPr?._auditScopes)
-            ? existingPr._auditScopes
-            : (existingPr?._auditScope ? [existingPr._auditScope] : []);
-          const existingAuthorLow = String(existingPr?.author ?? existingPr?._auditAuthor ?? "").toLowerCase();
-          const existingRepoLow = String(existingPr?.repo ?? "").toLowerCase();
-          const inMineScope = effectiveScope === "mine" && (
-            existingScopes.includes("mine")
-            || (mineLogin && existingAuthorLow === mineLogin)
-            || (!cleanAuthorLow && mineLogin && existingRepoLow.startsWith(`${mineLogin}/`))
-          );
-          const sameScope = inMineScope
-            || (effectiveScope === "repo" && cleanRepo && existingRepoLow === cleanRepo.toLowerCase())
-            || (effectiveScope === "org" && cleanOrg && existingRepoLow.startsWith(`${cleanOrg.toLowerCase()}/`));
-          const authorMatches = !cleanAuthorLow || existingAuthorLow === cleanAuthorLow;
-          if (sameScope && authorMatches) {
+          if (matchesCurrentSweep(existingPr)) {
             supervisor.lastPrAuditByRef.delete(existingKey);
             prunedByRef.set(existingKey, existingPr);
+            if (!newOpenRefSet.has(existingKey)) {
+              supervisor.lastPrAuditClosedAt.set(existingKey, {
+                ref: existingPr.ref ?? existingKey,
+                repo: existingPr.repo ?? null,
+                number: existingPr.number ?? null,
+                state: "CLOSED",
+                fetchedAt: nowIso,
+                _closedByAuditSweep: true
+              });
+            }
           }
         }
+        // Also record tombstones for any older OPEN records in full-read caches
+        // (`lastPrReads`, `lastPrs`, persisted `store.state.lastPrReads`) within this
+        // complete sweep that were absent from GitHub's live open-PR search.
+        const checkCachedPr = (cand) => {
+          if (!cand || typeof cand !== "object") return;
+          if (String(cand.state ?? "").toUpperCase() !== "OPEN") return;
+          const refStr = String(cand.ref ?? "").trim();
+          if (!refStr) return;
+          const refKey = refStr.toLowerCase();
+          if (newOpenRefSet.has(refKey) || supervisor.lastPrAuditClosedAt.has(refKey)) return;
+          if (!matchesCurrentSweep(cand)) return;
+          supervisor.lastPrAuditClosedAt.set(refKey, {
+            ref: refStr,
+            repo: cand.repo ?? (refStr.includes("#") ? refStr.split("#")[0] : null),
+            number: cand.number ?? null,
+            state: "CLOSED",
+            fetchedAt: nowIso,
+            _closedByAuditSweep: true
+          });
+        };
+        for (const cand of supervisor.lastPrReads?.values?.() ?? []) checkCachedPr(cand);
+        for (const cand of supervisor.lastPrs?.values?.() ?? []) checkCachedPr(cand);
+        for (const cand of Object.values(supervisor.store?.state?.lastPrReads ?? {})) checkCachedPr(cand);
       }
       if (supervisor.lastPrAuditBySession instanceof Map && prunedByRef.size > 0) {
         for (const [sKey, refMap] of supervisor.lastPrAuditBySession.entries()) {
@@ -813,17 +869,18 @@ export async function auditOpenPrs(
       }
       for (const pr of rawPrs) {
         const refKey = pr.ref.toLowerCase();
+        supervisor.lastPrAuditClosedAt.delete(refKey);
         const prevPr = supervisor.lastPrAuditByRef.get(refKey) ?? prunedByRef.get(refKey);
         const prevScopes = Array.isArray(prevPr?._auditScopes)
           ? prevPr._auditScopes
           : (prevPr?._auditScope ? [prevPr._auditScope] : []);
-        const auditScopes = [...new Set([...prevScopes, effectiveScope])];
+        const auditScopes = [...new Set([...prevScopes, scopeTag])];
         supervisor.lastPrAuditByRef.set(refKey, {
           ...pr,
           _fromPrAudit: true,
-          _auditScope: effectiveScope,
+          _auditScope: scopeTag,
           _auditScopes: auditScopes,
-          _auditAuthor: cleanAuthor ? cleanAuthor.toLowerCase() : (pr.author ? String(pr.author).toLowerCase() : null),
+          _auditAuthor: cleanAuthorLow ?? (pr.author ? String(pr.author).toLowerCase() : null),
           fetchedAt: now
         });
       }
