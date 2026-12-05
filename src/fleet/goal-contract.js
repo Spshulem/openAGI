@@ -103,7 +103,12 @@ const STAGING_DEPLOYED_EVIDENCE_RE = new RegExp(
   "i"
 );
 const DEPLOY_NOT_STARTED_RE = /\b(?:deploy(?:ment)?\s+(?:has\s+not\s+started|hasn['’]?t\s+started|never\s+started|not\s+(?:yet\s+)?(?:started|done|run|completed))|(?:has|have|was|is)\s+not\s+(?:yet\s+)?been\s+(?:re)?deployed|not\s+(?:yet\s+)?deployed|qa\s+passed\s+locally|tested\s+locally\s+only)\b/i;
-const NON_TARGET_DEPLOY_ENV_RE = /\b(?:(?:re)?deploy(?:ed|ing|ment)?|roll(?:ed)?\s*out|ship(?:ped)?|promot(?:ed)?|now\s+live)\b[^.!?\n]{0,40}\b(?:to|on|in)\s+(?:the\s+)?(?:dev(?:elopment)?|local(?:host)?|preview|sandbox|qa|test(?:ing)?|canary|alpha|beta|demo|ephemeral|review\s+app)\b/i;
+const NON_TARGET_DEPLOY_ENV_RE = /\b(?:(?:re)?deploy(?:ed|ing|ment)?|roll(?:ed)?\s*out|ship(?:ped)?|promot(?:ed)?|now\s+live)\b[^.!?\n]{0,40}\b(?:to|on|in)\s+(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?(?:dev(?:elopment)?|local(?:host)?|preview|sandbox|qa|test(?:ing)?|canary|alpha|beta|demo|ephemeral|review\s+app|uat|pre[- ]?prod(?:uction)?|internal|gamma|[a-z0-9_]+-(?:env|dev|preview|sandbox|test|cluster)|(?:[a-z0-9_-]+\s+){1,2}(?:env(?:ironment)?|cluster|instance))\b/i;
+const NON_TARGET_QA_ENV_NAMES = String.raw`(?:dev(?:elopment)?|local(?:host)?|preview|sandbox|canary|alpha|beta|demo|ephemeral|review\s+app|uat|pre[- ]?prod(?:uction)?|internal|gamma|qa\s+(?:env(?:ironment)?|server|cluster|build)|(?:test|testing|integration)\s+(?:env(?:ironment)?|server|cluster|instance|build)|[a-z0-9_]+-(?:env|dev|preview|sandbox|qa|test|cluster))`;
+const NON_TARGET_QA_ENV_RE = new RegExp(
+  String.raw`\b(?:(?:on|in|against)\s+(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?${NON_TARGET_QA_ENV_NAMES}(?:\s+(?:env(?:ironment)?|build|server|instance|cluster|app))?|${NON_TARGET_QA_ENV_NAMES}\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:on|in|against)\s+(?:the\s+)?(?:(?:existing|current|already[- ]deployed|new)\s+)?${NON_TARGET_QA_ENV_NAMES}|(?:on|in|against)\s+(?:the\s+)?(?:[a-z0-9_-]+\s+){0,2}(?:env(?:ironment)?|sandbox|preview|review\s+app|cluster|instance))\b`,
+  "i"
+);
 const DEPLOY_ROLLED_BACK_RE = /\b(?:rolled\s+back(?:\s+(?:to|the|staging|prod(?:uction)?|deployment|release|build|version))?|reverted\s+(?:the\s+)?(?:deploy(?:ment)?|release|build|staging|prod(?:uction)?)|rollback\s+(?:completed|succeeded|executed|triggered|performed|done))\b/i;
 const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|qa\s+(?:found|caught|hit)\s+(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)|verified\s+(?:end[- ]to[- ]end|on\s+staging|on\s+prod(?:uction)?|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
 const STAGING_OR_LOCAL_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:staging|local(?:host)?)|staging\s+qa|local(?:ly)?\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:locally|on\s+staging|in\s+staging|on\s+local(?:host)?|in\s+local(?:host)?))\b/i;
@@ -868,6 +873,7 @@ function detectTargetEnvQaPass(text, { requiresProdDeploy = false, requiresStagi
     const hasLocal = hasAffirmativeQaEnvQualifier(sentence, LOCAL_ONLY_QA_QUALIFIER_RE);
     const hasStaging = hasAffirmativeQaEnvQualifier(sentence, STAGING_QA_QUALIFIER_RE);
     const hasProd = hasAffirmativeQaEnvQualifier(sentence, PROD_QA_QUALIFIER_RE);
+    const hasNonTargetEnv = !hasProd && !hasStaging && hasAffirmativeQaEnvQualifier(sentence, NON_TARGET_QA_ENV_RE);
     const prodExplicitlyExcluded = PROD_QA_QUALIFIER_RE.test(sentence) && !hasProd;
     const stagingExplicitlyExcluded = STAGING_QA_QUALIFIER_RE.test(sentence) && !hasStaging;
     if (!affirmative || PRE_DEPLOY_QA_RE.test(sentence)) {
@@ -878,10 +884,10 @@ function detectTargetEnvQaPass(text, { requiresProdDeploy = false, requiresStagi
     }
     if (prodExplicitlyExcluded) passedEnvs.delete("prod");
     if (stagingExplicitlyExcluded) passedEnvs.delete("staging");
-    if (hasLocal && !hasStaging && !hasProd) continue;
+    if ((hasLocal || hasNonTargetEnv) && !hasStaging && !hasProd) continue;
     if (hasProd && !prodExplicitlyExcluded) passedEnvs.add("prod");
     if (hasStaging && !stagingExplicitlyExcluded) passedEnvs.add("staging");
-    if (!hasProd && !hasStaging && !hasLocal) {
+    if (!hasProd && !hasStaging && !hasLocal && !hasNonTargetEnv) {
       if (requiresProdDeploy && requiresStagingQa) {
         if (/\bboth\b/i.test(sentence)) {
           passedEnvs.add("staging");
@@ -1439,6 +1445,11 @@ function stagesForWorkflow(workflowKind, { featureFlagRollout = false } = {}) {
  * Derives or updates a durable per-session Goal Contract from the session's
  * initial owner request, linked ActiveWork item, PR state, and indexed audit.
  */
+export function goalDigestForText(rawGoal) {
+  const normalized = redactSecrets(String(rawGoal ?? "").replace(/\s+/g, " ").trim()).slice(0, 4000);
+  return normalized ? shortHash(normalized) : null;
+}
+
 export function deriveGoalContract(
   thread,
   { activeGoal = null, pr = null, existingContract = null, indexedSession = null, now = Date.now() } = {}

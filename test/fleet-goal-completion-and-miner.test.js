@@ -6968,3 +6968,135 @@ test("PR #459 Round 77 regressions: stale goal-gate answers rejected before deli
     "goal-contract-continue must NOT restart a completed single-step check"
   );
 });
+
+test("PR #459 Round 78 regressions: answerQuestion validates goal-gate binding against live ActiveWork before syncThread, and non-target QA environments ('on development'/'on preview') never satisfy prod QA", async (t) => {
+  // 1. P1: Editing a linked ActiveWork goal via trackWork() and immediately answering the old backend deploy question
+  //    BEFORE the next syncThread() MUST reject without sending or persisting approval!
+  const supDir = tmpDir("openagi-r78-live-aw-gate-");
+  t.after(() => fs.rmSync(supDir, { recursive: true, force: true }));
+  let clock = Date.parse("2026-12-05T12:00:00.000Z");
+  const delivered = [];
+  const prMerged = { ref: "acme/app#780", state: "MERGED", headOid: "r78_sha_1", ci: { state: "SUCCESS", failing: [] }, unresolvedThreads: 0 };
+  const thread = {
+    key: "paseo:srv_local.r78_live_aw",
+    source: "paseo",
+    kind: "paseo",
+    id: "r78_live_aw",
+    agentId: "ag_r78_aw",
+    title: "Backend deploy",
+    cwd: "/repo/backend",
+    agentStatus: "idle",
+    prRefs: ["acme/app#780"],
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy the backend to production after I approve, and run QA.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "PR #780 merged cleanly. Ready for production deployment approval.",
+    meta: { serverId: "srv_local" }
+  };
+  const sup = new FleetSupervisor({
+    dataDir: supDir,
+    config: {
+      mode: "auto",
+      push: "none",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock,
+      skipHistoryMine: true,
+      listPaseoThreads: async () => [thread],
+      executor: {
+        async deliver(req) {
+          delivered.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  t.after(() => sup.stop());
+  sup.lastThreads.set(thread.key, thread);
+
+  const aw1 = sup.activeWork.trackWork({
+    goal: "Deploy the backend to production after I approve, and run QA.",
+    threadKey: thread.key,
+    prRef: "acme/app#780"
+  });
+  const activeItem = aw1?.item ?? aw1;
+  const c1 = sup.goalContracts.syncThread(thread, { activeGoal: activeItem, pr: prMerged });
+  const q1 = sup.store.upsertQuestion({
+    threadKey: thread.key,
+    kind: "agent-ask",
+    dedupeKey: `goal-gate:${thread.key}:deploy_approval:${c1.goalDigest}`,
+    title: "Backend production approval",
+    body: "PR merged for backend. Ready to deploy to production and run QA?",
+    options: ["Deploy to production & QA", "Hold"],
+    meta: {
+      goalContractId: thread.key,
+      ownerGate: "deploy_approval",
+      requiresProdDeploy: true,
+      goalDigest: c1.goalDigest,
+      goalUpdatedAt: c1.goalUpdatedAt
+    }
+  });
+  const gateQ = q1?.question ?? q1;
+
+  // Replace the ActiveWork goal via trackWork() WITHOUT calling syncThread() yet!
+  clock += 60_000;
+  sup.activeWork.trackWork({
+    id: activeItem.id,
+    goal: "Deploy the frontend to production after I approve, and run QA.",
+    threadKey: thread.key
+  });
+
+  // Immediately answering the old backend deploy question must be rejected BEFORE delivery!
+  const res = await sup.answerQuestion(gateQ.id, "Deploy to production & QA");
+  assert.equal(delivered.length, 0, "stale backend approval must NOT be delivered after live ActiveWork goal edit before syncThread");
+  assert.equal(res?.delivery?.status, "blocked");
+  assert.match(String(res?.delivery?.detail ?? ""), /stale goal-gate/i);
+  assert.equal(sup.goalContracts.get(thread.key)?.prodDeployAuthorized, false);
+
+  // 2. P2: Explicit non-target QA environments ("QA passed cleanly on development." / "on preview." / "on sandbox.") MUST NOT satisfy production QA!
+  const prodQaOnly = {
+    key: "paseo:srv_local.r78_dev_qa_only",
+    title: "Prod QA",
+    agentStatus: "idle",
+    lastUserText: "Run QA on the existing production build.",
+    lastAgentFull: "QA passed cleanly on development."
+  };
+  const cQaDev = deriveGoalContract(prodQaOnly);
+  assert.deepEqual(cQaDev.qaVerifiedEnvs, [], "'QA passed cleanly on development.' must not set qaVerifiedEnvs: ['prod']");
+  assert.equal(cQaDev.qaConfirmed, false);
+  const vQaDev = evaluateGoalCompletion(cQaDev, prodQaOnly);
+  assert.notEqual(vQaDev.verdict, "verified_done");
+  assert.equal(vQaDev.nextStage, "qa");
+
+  const prodDeployDevQa = {
+    key: "paseo:srv_local.r78_prod_deploy_preview_qa",
+    title: "Prod deploy and QA",
+    prRefs: ["acme/app#780"],
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to production and QA.",
+    lastAgentFull: "Deployed the backend to production. QA passed cleanly on preview."
+  };
+  const cPreviewQa = deriveGoalContract(prodDeployDevQa, { pr: prMerged });
+  assert.equal(cPreviewQa.deployedConfirmed, true);
+  assert.deepEqual(cPreviewQa.qaVerifiedEnvs, [], "'QA passed cleanly on preview.' must not satisfy prod QA");
+  assert.equal(cPreviewQa.qaConfirmed, false);
+  const vPreviewQa = evaluateGoalCompletion(cPreviewQa, prodDeployDevQa, { pr: prMerged });
+  assert.notEqual(vPreviewQa.verdict, "verified_done");
+  assert.equal(vPreviewQa.nextStage, "qa");
+
+  // Once QA actually passes on production, verified_done succeeds cleanly.
+  const prodQaPass = { ...prodDeployDevQa, lastAgentFull: "Deployed the backend to production. QA passed cleanly on production." };
+  const cProdQaPass = deriveGoalContract(prodQaPass, { existingContract: cPreviewQa, pr: prMerged });
+  assert.deepEqual(cProdQaPass.qaVerifiedEnvs, ["prod"]);
+  assert.equal(evaluateGoalCompletion(cProdQaPass, prodQaPass, { pr: prMerged }).verdict, "verified_done");
+});

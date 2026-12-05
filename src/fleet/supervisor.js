@@ -71,6 +71,7 @@ import {
   APPROVAL_DEPENDENT_SUFFIX_RE,
   GoalContractStore,
   evaluateGoalCompletion,
+  goalDigestForText,
   hasAffirmativeDeployAuthorization
 } from "./goal-contract.js";
 import { HistoryPrecedentMiner } from "./history-precedent-miner.js";
@@ -3270,14 +3271,37 @@ export class FleetSupervisor {
     const qCreatedMs = Date.parse(question.createdAt ?? question.at ?? "") || 0;
     for (const tk of targetKeys) {
       const currentContract = this.goalContracts?.get?.(tk) ?? null;
-      if (!currentContract) continue;
-      const contractGoalUpdatedMs = Date.parse(currentContract.goalUpdatedAt ?? "") || 0;
-      if (
-        (questionGoalDigest && currentContract.goalDigest && questionGoalDigest !== currentContract.goalDigest)
-        || (questionGoalUpdatedAt && currentContract.goalUpdatedAt && questionGoalUpdatedAt !== currentContract.goalUpdatedAt)
-        || (qCreatedMs > 0 && contractGoalUpdatedMs > 0 && qCreatedMs < contractGoalUpdatedMs)
-      ) {
-        return true;
+      if (currentContract) {
+        const contractGoalUpdatedMs = Date.parse(currentContract.goalUpdatedAt ?? "") || 0;
+        if (
+          (questionGoalDigest && currentContract.goalDigest && questionGoalDigest !== currentContract.goalDigest)
+          || (questionGoalUpdatedAt && currentContract.goalUpdatedAt && questionGoalUpdatedAt !== currentContract.goalUpdatedAt)
+          || (qCreatedMs > 0 && contractGoalUpdatedMs > 0 && qCreatedMs < contractGoalUpdatedMs)
+        ) {
+          return true;
+        }
+      }
+      // Also validate against the live ActiveWork goal so edits made via
+      // trackWork() immediately invalidate pending goal-gate approvals even
+      // before the next contract syncThread() runs.
+      let liveGoal = null;
+      try {
+        liveGoal = this.activeWork?.findActiveGoalForThread?.(tk, question.prRef ?? currentContract?.prRef ?? null) ?? null;
+      } catch {
+        liveGoal = null;
+      }
+      if (liveGoal) {
+        const liveGoalDigest = liveGoal.goal ? goalDigestForText(liveGoal.goal) : null;
+        const liveGoalUpdatedAt = liveGoal.goalUpdatedAt ? String(liveGoal.goalUpdatedAt) : null;
+        const liveGoalUpdatedMs = Date.parse(liveGoalUpdatedAt ?? "") || 0;
+        if (
+          (questionGoalDigest && liveGoalDigest && questionGoalDigest !== liveGoalDigest)
+          || (questionGoalUpdatedAt && liveGoalUpdatedAt && questionGoalUpdatedAt !== liveGoalUpdatedAt)
+          || (qCreatedMs > 0 && liveGoalUpdatedMs > 0 && qCreatedMs < liveGoalUpdatedMs)
+          || (!questionGoalUpdatedAt && liveGoalUpdatedAt && currentContract && (currentContract.goalUpdatedAt ?? null) !== liveGoalUpdatedAt)
+        ) {
+          return true;
+        }
       }
     }
     return false;
