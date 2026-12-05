@@ -8435,3 +8435,47 @@ test("Round 90: conditional fix holds, live pre-send continuation revalidation, 
   };
   assert.equal(evaluateGoalCompletion(deriveGoalContract(negPeer), negPeer).peerWait, true);
 });
+
+test("Round 91: shipping goals with requested PR stages enforce PR evidence even with no linked PR, plus Markdown/past-running peer waits", () => {
+  // 1. P2 (PRRT_kwDOSXXJAc7AHIKT): shipping goal explicitly requesting PR open+merge must NOT mark verified_done with no PR evidence!
+  const shipNoPr = {
+    key: "paseo:srv_local.r91_ship_no_pr",
+    title: "Backend ship",
+    agentStatus: "idle",
+    prRefs: [],
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastUserText: "Fix the backend, open a PR and get it merged, then deploy to production and run QA.",
+    lastAgentAt: "2026-12-05T11:10:00.000Z",
+    lastAgentFull: "Deployed the backend to production. QA passed cleanly on production. All requirements are complete."
+  };
+  const cShipNoPr = deriveGoalContract(shipNoPr);
+  assert.equal(cShipNoPr.workflowKind, "ship_and_qa");
+  assert.equal(cShipNoPr.requiresPrOpen, true);
+  assert.equal(cShipNoPr.requiresPrMerge, true);
+  const vShipNoPr = evaluateGoalCompletion(cShipNoPr, shipNoPr);
+  assert.equal(vShipNoPr.verdict, "continue_goal", "missing requested PR must block shipping verified_done");
+  assert.equal(vShipNoPr.nextStage, "implement_and_verify");
+  assert.doesNotMatch(vShipNoPr.reason, /\bmerge\b/i, "continuation reason must avoid hard-red-line merge phrasing");
+  assert.equal(hasOutstandingGoalScope(cShipNoPr, shipNoPr), true);
+
+  // Once PR merge evidence is present (via linked MERGED PR), shipping completes cleanly.
+  const mergedPr = { ref: "org/app#910", state: "MERGED", headOid: "abc910", ci: { state: "SUCCESS", failing: [], pending: [] } };
+  const cShipMerged = deriveGoalContract({ ...shipNoPr, prRefs: [mergedPr.ref] }, { pr: mergedPr });
+  assert.equal(evaluateGoalCompletion(cShipMerged, { ...shipNoPr, prRefs: [mergedPr.ref] }, { pr: mergedPr }).verdict, "verified_done");
+
+  // 2. Peer-agent wait Markdown normalization + past-running resolution in goal-contract.js:
+  const mdPeer = {
+    ...shipNoPr,
+    key: "paseo:srv_local.r91_md_peer",
+    lastAgentFull: "Still blocked on BuildBot3. Waiting on the `remote-dev` agent to finish cleanup."
+  };
+  assert.equal(evaluateGoalCompletion(deriveGoalContract(mdPeer), mdPeer).peerWait, true);
+
+  const doneRunningPeer = {
+    ...shipNoPr,
+    key: "paseo:srv_local.r91_done_running_peer",
+    lastUserText: "Train E0 and E3 models until all benchmarks pass.",
+    lastAgentFull: "I was waiting on the remote-dev agent. It has finished running the cleanup. E3 has not started."
+  };
+  assert.notEqual(evaluateGoalCompletion(deriveGoalContract(doneRunningPeer), doneRunningPeer).peerWait, true);
+});

@@ -687,11 +687,11 @@ const PEER_AGENT_WAIT_PATTERNS = [
 const PEER_AGENT_MENTION_RE = new RegExp(String.raw`\b${PEER_AGENT_NOUN_SRC}\b`, "i");
 const PEER_AGENT_RESOLVE_SUBJECT_RE = new RegExp(String.raw`\b(?:it|they|the\s+(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}|that\s+${PEER_AGENT_NOUN_SRC})\b`, "i");
 const PEER_AGENT_RESOLVE_VERB_RE = /\b(?:already\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed|came\s+back\s+up|is\s+(?:done|finished|complete(?:d)?|ready|back\s+up))\b/i;
-const PEER_AGENT_STILL_ACTIVE_RE = /\b(?:when|once|until|will|still|running|in\s+progress)\b/i;
+const PEER_AGENT_STILL_ACTIVE_RE = /\b(?:when|once|until|will|still|(?:is|are|was|were|remains?|stay(?:s|ing)?)\s+(?:still\s+)?(?:running|in\s+progress)|in\s+progress)\b/i;
 const PEER_AGENT_NEGATED_RESOLVE_RE = /\b(?:not(?:\s+yet)?|n['’]t|never|no\s+(?:reply|response|word|update))\b/i;
 
 export function isWaitingOnPeerAgent(text) {
-  const s = String(text ?? "").trim();
+  const s = stripMarkdown(String(text ?? "")).trim();
   if (!s) return false;
   const clauses = s
     .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:and|but|however|though)\b\s*/i)
@@ -2751,9 +2751,10 @@ export function hasOutstandingGoalScope(contract, thread, { pr = null, activeGoa
       || prVerif.failing
       || prVerif.pending
       || (contract?.workflowKind === "code_pr" && !pr && Boolean(contract?.prRef || thread?.prRefs?.length))
-      || ((contract?.workflowKind === "code_pr" || contract?.workflowKind === "store_submission") && Boolean(contract?.requiresPrMerge) && pr?.state && pr.state !== "MERGED")
-      || ((contract?.workflowKind === "code_pr" || contract?.workflowKind === "store_submission") && Boolean(contract?.requiresPrOpen) && pr?.state === "CLOSED")
-      || (contract?.workflowKind === "store_submission" && Boolean(contract?.requiresPrOpen || contract?.requiresPrMerge) && !pr)
+      || ((contract?.workflowKind === "code_pr" || contract?.workflowKind === "store_submission" || contract?.workflowKind === "ship_and_qa") && Boolean(contract?.requiresPrMerge) && pr?.state && pr.state !== "MERGED")
+      || ((contract?.workflowKind === "code_pr" || contract?.workflowKind === "store_submission" || contract?.workflowKind === "ship_and_qa") && Boolean(contract?.requiresPrOpen) && pr?.state === "CLOSED")
+      || (contract?.workflowKind === "store_submission" && Boolean(contract?.requiresPrOpen || contract?.requiresPrMerge) && !pr && !PR_MERGED_TEXT_RE.test(effectiveText))
+      || (contract?.workflowKind === "ship_and_qa" && Boolean(contract?.requiresPrOpen || (contract?.requiresPrMerge && /\b(?:pr\b|pull\s+request)\b/i.test(String(contract?.rawGoal || contract?.goal || "")))) && !pr && !PR_MERGED_TEXT_RE.test(effectiveText))
     )
   );
   const hasPendingMandatoryStage = (contract?.workflowKind === "ship_and_qa" && !localOnlyScope && !(contract?.deployedConfirmed && contract?.qaConfirmed))
@@ -3355,10 +3356,40 @@ export function evaluateGoalCompletion(
 
     const requiresDeployForEval = contract.requiresDeploy !== false;
     const hasLinkedPr = Boolean(pr?.state || contract.prRef || (Array.isArray(thread?.prRefs) && thread.prRefs.length > 0));
-    const enforcePrForShipping = requiresDeployForEval || Boolean(contract.requiresPrMerge) || Boolean(contract.requiresPrOpen);
-    const prSatisfiesShipping = (!hasLinkedPr || !enforcePrForShipping)
+    const shipGoalScopeText = String(contract.rawGoal || contract.goal || "");
+    const shipRequiresOpen = Boolean(
+      !localOnlyScope
+      && (contract.requiresPrOpen ?? hasAffirmativeSentenceMatch(shipGoalScopeText, PR_OPEN_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE))
+    );
+    const shipRequiresMerge = Boolean(
+      !localOnlyScope
+      && (contract.requiresPrMerge ?? hasAffirmativeSentenceMatch(shipGoalScopeText, PR_MERGE_INTENT_RE, PR_MERGE_PROHIBITED_PREFIX_RE))
+    );
+    const shipExplicitPrRequested = Boolean(
+      shipRequiresOpen || (shipRequiresMerge && /\b(?:pr\b|pull\s+request)\b/i.test(shipGoalScopeText))
+    );
+    const shipPrOpenedEvidence = Boolean(
+      hasLinkedPr || /\b(?:pr\s*#\d+|pull\/\d+|opened\s+(?:a\s+|the\s+)?pr\b)/i.test(effectiveText)
+    );
+    const shipMissingRequestedPr = Boolean(
+      !localOnlyScope
+      && !pr
+      && !prUnreadable
+      && shipExplicitPrRequested
+      && (
+        (shipRequiresMerge && !prMerged)
+        || (shipRequiresOpen && !shipPrOpenedEvidence)
+      )
+    );
+    const shipPrClosedWithoutMerge = Boolean(
+      !localOnlyScope && pr?.state === "CLOSED" && (shipRequiresOpen || shipRequiresMerge)
+    );
+    const enforcePrForShipping = requiresDeployForEval || shipRequiresMerge || shipRequiresOpen;
+    const prSatisfiesShipping = !enforcePrForShipping
       ? true
-      : (pr?.state ? pr.state === "MERGED" : (!prUnreadable && prMerged));
+      : (hasLinkedPr
+        ? (pr?.state ? pr.state === "MERGED" : (!prUnreadable && prMerged))
+        : !shipMissingRequestedPr);
     const shipPrVerif = enforcePrForShipping
       ? inspectPrVerificationStatus(pr)
       : { failing: false, pending: false, failureLabels: [], pendingLabels: [] };
@@ -3466,6 +3497,30 @@ export function evaluateGoalCompletion(
         openMilestones,
         reason: "linked PR required checks/CI are still running before verifying completion"
       };
+    }
+
+    // 3e. Explicitly requested PR stage was never opened/landed (or PR was closed unmerged) even if deploy/QA prose was reported.
+    if (!prSatisfiesShipping && deploySatisfied && qaVerified && !localOnlyScope && (shipMissingRequestedPr || shipPrClosedWithoutMerge)) {
+      if (reportOnlyScope) {
+        return {
+          verdict: "waiting",
+          scopeRestricted: true,
+          currentStage: "implement_and_verify",
+          openMilestones,
+          reason: "requested PR follow-up held under owner's read-only / report-only scope"
+        };
+      }
+      return makeContinuationOrEscalate(contract, {
+        currentStage: "implement_and_verify",
+        nextStage: "implement_and_verify",
+        openMilestones: permittedOpenMilestones,
+        maxContinuations,
+        localOnlyScope,
+        reportOnlyScope,
+        reason: shipPrClosedWithoutMerge
+          ? `${pr.ref ?? "linked PR"} was closed before landing; reopen or open a replacement PR and verify CI`
+          : "requested PR has not been opened and verified yet before completing shipping goal"
+      });
     }
 
     // 2c. Deployed (or QA-only against existing build), but QA not yet confirmed -> drive QA!
