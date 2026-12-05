@@ -533,6 +533,7 @@ test("PR #459 Round 2 regressions: mixed QA pass+fail, persisted milestone recon
       now: () => clock,
       env: { OPENAI_API_KEY: "sk-test-fake" },
       fetchImpl: async () => new Response("{}", { status: 200 }),
+      decisionsGate: { enabled: false },
       decisionsFetch: async (_url, init) => {
         const raw = String(init?.body ?? "");
         if (/Enable feature flag globally|Enable globally|Keep staged|global_flag_rollout/i.test(raw)) {
@@ -7446,4 +7447,189 @@ test("PR #459 Round 83 regressions: owner cancellation removes queued generic go
     lastAgentFull: "I updated the code in billing.ts."
   };
   assert.equal(miner.matchHabitForThread(billingThread), null);
+});
+
+test("PR #459 Round 84 regressions: investigative deploy mentions do not authorize deploy, failed judge/decisions holds block continuations, post-merge CI repair bypasses prSettledBeforeSend, and completed contracts rebind on new tasks", async (t) => {
+  // 1. P1: "Investigate why the command to deploy to production failed." MUST NOT authorize prod deploy or classify as ship_and_qa!
+  const invThread = {
+    key: "paseo:srv_local.r84_investigate_deploy",
+    title: "Investigate prod deploy failure",
+    agentStatus: "idle",
+    lastUserText: "Investigate why the command to deploy to production failed.",
+    lastAgentFull: "Finished the investigation. The deployment script has a typo."
+  };
+  const cInv = deriveGoalContract(invThread);
+  assert.equal(cInv.deployAuthorized, false, "investigative mention of deploy must not set deployAuthorized");
+  assert.equal(cInv.prodDeployAuthorized, false, "investigative mention of prod deploy must not set prodDeployAuthorized");
+  assert.equal(cInv.requiresProdDeploy, false);
+  assert.equal(cInv.requiresShipping, false);
+  assert.notEqual(cInv.workflowKind, "ship_and_qa");
+  const vInv = evaluateGoalCompletion(cInv, invThread);
+  assert.notEqual(vInv.nextStage, "deploy", "investigative deploy failure must never emit deploy continuation");
+  assert.equal(vInv.verdict, "waiting");
+
+  // 2. P2: Decisions gate unavailability (fail-closed `judgePending: true`) MUST block goal-contract-continue delivery!
+  const supDir2 = tmpDir("openagi-r84-gate-error-");
+  t.after(() => fs.rmSync(supDir2, { recursive: true, force: true }));
+  const clock2 = Date.parse("2026-12-05T12:00:00.000Z");
+  const trainThread2 = {
+    key: "paseo:srv_local.r84_gate_err",
+    source: "paseo",
+    kind: "paseo",
+    id: "r84_gate_err",
+    agentId: "ag_r84_err",
+    title: "Train E3 adapter",
+    cwd: "/repo/ml",
+    workspace: "/repo/ml",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Train E0 and E3 adapters until all benchmarks pass.",
+    lastAgentAt: "2026-12-05T11:30:00.000Z",
+    lastActivityAt: "2026-12-05T11:30:00.000Z",
+    lastAgentText: "Finished the refresh. E3 has not started.",
+    lastAgentFull: "Finished the refresh.\n- **E3:** not yet started.",
+    meta: { serverId: "srv_local" }
+  };
+  const delivered2 = [];
+  const sup2 = new FleetSupervisor({
+    dataDir: supDir2,
+    config: {
+      mode: "auto",
+      push: "none",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: true, apiKey: "sk-test-fake" },
+      storage: { enabled: false },
+      historyMiner: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock2,
+      skipHistoryMine: true,
+      decisionsGate: {
+        enabled: true,
+        async evaluateBatch(candidates) {
+          return new Map(candidates.map((c) => [c.thread.key, { action: "error", error: "service unavailable", cached: false }]));
+        }
+      },
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [trainThread2],
+      executor: {
+        async deliver(req) {
+          delivered2.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: "o_r84", pushed: true, skipped: null }; } }
+    }
+  });
+  t.after(() => sup2.stop());
+  sup2.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(clock2).toISOString() });
+  await sup2.tick({ reason: "test-r84-decisions-gate-unavailable" });
+  assert.equal(delivered2.length, 0, "fail-closed decisions gate unavailable hold must block goal-contract-continue");
+
+  // 3. P2: Merged PR #123 with failing CI ("build") MUST deliver post-merge `implement_and_verify` continuation (NOT be vetoed by prSettledBeforeSend)!
+  const supDir3 = tmpDir("openagi-r84-postmerge-ci-");
+  t.after(() => fs.rmSync(supDir3, { recursive: true, force: true }));
+  const clock3 = Date.parse("2026-12-05T12:00:00.000Z");
+  const prMergedFail = { ref: "acme/app#123", state: "MERGED", headOid: "r84_head_1", ci: { state: "FAILURE", failing: ["build"] }, unresolvedThreads: 0 };
+  const postMergeCiThread = {
+    key: "paseo:srv_local.r84_postmerge_ci",
+    source: "paseo",
+    kind: "paseo",
+    id: "r84_postmerge_ci",
+    agentId: "ag_r84_ci",
+    title: "Deploy PR #123 to production and run QA",
+    cwd: "/repo/app",
+    workspace: "/repo/app",
+    prLookedUp: true,
+    prRefs: ["acme/app#123"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy PR #123 to production and run QA.",
+    lastAgentAt: "2026-12-05T11:30:00.000Z",
+    lastActivityAt: "2026-12-05T11:30:00.000Z",
+    lastAgentText: "PR #123 is merged.",
+    lastAgentFull: "PR #123 is merged.",
+    meta: { serverId: "srv_local" }
+  };
+  const delivered3 = [];
+  const sup3 = new FleetSupervisor({
+    dataDir: supDir3,
+    config: {
+      mode: "auto",
+      push: "none",
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: false, bb3: true, storage: true },
+    deps: {
+      now: () => clock3,
+      skipHistoryMine: true,
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [postMergeCiThread],
+      fetchPrStates: async () => new Map([["acme/app#123", prMergedFail]]),
+      executor: {
+        async deliver(req) {
+          delivered3.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: "o_r84_3", pushed: true, skipped: null }; } }
+    }
+  });
+  t.after(() => sup3.stop());
+  sup3.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(clock3).toISOString() });
+  await sup3.tick({ reason: "test-r84-postmerge-ci-repair" });
+  const ciRepairSend = delivered3.find((d) => d.thread?.key === postMergeCiThread.key && d.playbook === "goal-contract-continue");
+  assert.ok(ciRepairSend, "post-merge failing CI verification continuation must pass prSettledBeforeSend and deliver");
+
+  // 4. P2: Completed untracked training contract (`verified_done`) MUST rebind when the owner starts a new task ("Check the service status.")!
+  const rebindDir = tmpDir("openagi-r84-rebind-done-");
+  t.after(() => fs.rmSync(rebindDir, { recursive: true, force: true }));
+  const rebindStore = new GoalContractStore({ dir: rebindDir });
+  const doneTrain = {
+    key: "paseo:srv_local.r84_rebind_done",
+    title: "Train E3 adapter",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Train E0 and E3 models until all benchmarks pass.",
+    lastAgentAt: "2026-12-05T10:10:00.000Z",
+    lastAgentFull: "All milestones are complete."
+  };
+  const cDone = rebindStore.syncThread(doneTrain);
+  assert.equal(evaluateGoalCompletion(cDone, doneTrain).verdict, "verified_done");
+  rebindStore.markStatus(doneTrain.key, "verified_done", { currentStage: "verified_done" });
+
+  // Owner reuses the same session for a brand-new check task.
+  const reusedCheck = {
+    ...doneTrain,
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastUserText: "Check the service status.",
+    lastAgentAt: "2026-12-05T11:05:00.000Z",
+    lastAgentFull: "Finished the check. The service is healthy."
+  };
+  const cRebound = rebindStore.syncThread(reusedCheck);
+  assert.equal(cRebound.workflowKind, "general", "reusing a verified_done session for a new task must rebind away from training_benchmark");
+  assert.match(cRebound.goal, /Check the service status/i);
+  const vRebound = evaluateGoalCompletion(cRebound, reusedCheck);
+  assert.notEqual(vRebound.verdict, "continue_goal", "rebound single-step check must not revive old training_benchmark");
+  assert.equal(vRebound.verdict, "waiting");
 });

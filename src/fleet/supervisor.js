@@ -425,6 +425,7 @@ function judgeWait(decision, reason, pending = true, extra = null) {
     notBefore: null,
     reason,
     judgePending: pending,
+    judgeOutcome: "wait",
     ...(extra ?? {})
   };
 }
@@ -6045,7 +6046,11 @@ export class FleetSupervisor {
 
       const isJudgeOrGateWait = (d) => d.threadKey === thread.key
         && d.action === "wait"
-        && (d.judgeOutcome === "wait" || /^(?:judge|decisions):\s/i.test(String(d.reason ?? "")));
+        && (
+          d.judgeOutcome === "wait"
+          || d.judgePending === true
+          || /^(?:judge|decisions)(?:\s+gate)?(?::|\s+(?:unavailable|paused))/i.test(String(d.reason ?? ""))
+        );
 
       if (verdict.verdict === "continue_goal") {
         if (!activeGoalAllowsAutoContinue) continue;
@@ -9845,18 +9850,33 @@ export class FleetSupervisor {
       const uiKey = decision.route === "computer-use" ? uiTargetFor(target)?.targetKey ?? null : null;
       if (uiKey && typedInto.has(uiKey)) continue;
       const item = items.find((entry) => entry.thread.key === decision.threadKey);
+      const mergedPrCiFailing = Boolean(
+        item?.pr?.state === "MERGED"
+        && item?.pr?.ci
+        && (
+          ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"].includes(String(item.pr.ci.state ?? "").toUpperCase())
+          || (Array.isArray(item.pr.ci.failing) && item.pr.ci.failing.length > 0)
+        )
+      );
       const postMergeGoalContinue = decision.playbook === "goal-contract-continue"
         && (!item?.pr || item.pr.state === "MERGED")
-        && [
-          "deploy",
-          "qa",
-          "fix_qa_bugs",
-          "remaining_milestones",
-          "train_and_eval",
-          "verify_benchmarks",
-          "prepare_assets_and_screenshots",
-          "build_and_upload"
-        ].includes(decision.goalContractMeta?.nextStage);
+        && (
+          [
+            "deploy",
+            "qa",
+            "fix_qa_bugs",
+            "remaining_milestones",
+            "train_and_eval",
+            "verify_benchmarks",
+            "prepare_assets_and_screenshots",
+            "build_and_upload"
+          ].includes(decision.goalContractMeta?.nextStage)
+          || (
+            item?.pr?.state === "MERGED"
+            && decision.goalContractMeta?.nextStage === "implement_and_verify"
+            && (mergedPrCiFailing || /verification|failing|ci\s+checks/i.test(String(decision.reason ?? "")))
+          )
+        );
       if (decision.action === "nudge" && !postMergeGoalContinue) {
         const settled = await this.prSettledBeforeSend(item?.thread ?? target, item?.pr ?? null, decision);
         if (settled) {

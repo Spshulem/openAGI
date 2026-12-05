@@ -59,6 +59,9 @@ export const APPROVAL_DEPENDENT_PREFIX_RE = /\b(?:not(?:\s+(?:yet|ready|able|goi
 export const APPROVAL_DEPENDENT_SUFFIX_RE = /\b(?:only\s+(?:after|if|once|when)\s+(?:i|you|owner)\s+(?:explicitly\s+)?(?:approve|confirm|sign\s+off|say\s+so|give\s+(?:the\s+)?(?:ok|okay|go-?ahead|approval))|(?:only\s+)?(?:after|once|until|unless)\s+(?:my|owner['’]?s?)\s+(?:explicit\s+)?(?:approval|sign-?off|permission|confirmation|go-?ahead)|(?:after|once|until|unless)\s+(?:i|you|owner)\s+(?:explicitly\s+)?(?:approve|confirm|sign\s+off|say\s+so)|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|(?:still\s+)?requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|with\s+(?:my\s+|owner\s+)?approval\s+first|if\s+(?:i|you|owner)\s+(?:explicitly\s+)?(?:approve|confirm|sign\s+off)|is\s+not|are\s+not|isn['’]?t|aren['’]?t|was\s+not|wasn['’]?t|not(?:\s+yet)?\s+(?:approved|authorized|permitted|allowed|ready|ok|okay|cleared|confirmed)|unapproved|unauthorized|denied|rejected|blocked|cancelled|canceled|aborted|deferred|postponed|held|on\s+hold|paused|stopped|skipped|vetoed|prohibited|forbidden|disallowed|(?:must|should|needs?\s+to)\s+wait)\b/i;
 const EXPLICIT_DEPLOY_REFUSAL_SUFFIX_RE = /\b(?:is\s+not\s+(?:approved|authorized|permitted|allowed|ok|okay|cleared|confirmed)|are\s+not\s+(?:approved|authorized|permitted|allowed|ok|okay|cleared|confirmed)|isn['’]?t\s+(?:approved|authorized|permitted|allowed)|not(?:\s+yet)?\s+(?:approved|authorized|permitted|allowed)|unapproved|unauthorized|denied|rejected|vetoed|prohibited|forbidden|disallowed|on\s+hold|cancelled|canceled|aborted|deferred|postponed)\b/i;
 const WORKFLOW_PROHIBITED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|no\s+(?:specific\s+)?|skip|avoid|not\s+to)\b/i;
+const NON_ACTION_MENTION_PREFIX_RE = /\b(?:investigat(?:e|ing|ion)|document(?:ing|ation)?|explain(?:ing)?|describ(?:e|ing)|summariz(?:e|ing)|audit(?:ing)?|analy[sz](?:e|ing)|diagnos(?:e|ing)|debug(?:ging)?|inspect(?:ing)?|review(?:ing)?|check(?:ing)?|find\s+out|figure\s+out|understand(?:ing)?|look\s+into|write\s+(?:a\s+)?(?:doc|docs|guide|runbook|spec|readme)|read(?:ing)?)\s+(?:why|how|whether|when|where|what|if|the\s+(?:reason|cause|command|script|steps?|guide|runbook|docs?|documentation|process|workflow|pipeline|failure|error|issue|bug))[^.,;!?\n]{0,45}$|\b(?:why|how(?:\s+we|\s+to)?|whether|what\s+(?:happened|caused|breaks?)|(?:the\s+)?(?:command|script|step|steps|guide|runbook|docs?|documentation|instructions?|job|workflow|pipeline|code|attempt|way)\s+(?:to|for)|attempt(?:ed|ing)?\s+to|tried\s+to|trying\s+to|failed\s+to)\s+(?:[a-z0-9_.-]+\s+){0,4}$/i;
+const NON_ACTION_MENTION_SUFFIX_RE = /^\s*(?:failed|failing|errored|broke|broken|crashed|timed\s+out|hung|stalled|worked|works|happens|did\s+not|didn['’]?t)\b/i;
+const TRIVIAL_ACK_OR_THANKS_RE = /^(?:thanks?(?:\s+you)?|thank\s+you|ty|thx|great|awesome|perfect|nice|cool|sounds\s+good|looks\s+good|looks\s+great|got\s+it|understood|appreciated|cheers|ok(?:ay)?|yes|yep|lgtm)[.!\s]*$/i;
 const OWNER_BLOCKER_NEGATED_PREFIX_RE = /\b(?:no(?!-go\b)|not(?:\s+any)?|none|zero|without|never|neither|no\s+longer|doesn['’]?t\s+need|does\s+not\s+need|don['’]?t\s+need|do\s+not\s+need)\s+(?:[a-z]+\s+){0,3}$/i;
 const DEPLOY_MILESTONE_RE = new RegExp(
   String.raw`\b(?:deploy(?:ment|ing)?|redeploy(?:ment|ing)?|(?:ship(?:ping)?|promot(?:e|ing)|releas(?:e|ing))(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+(?:staging|prod(?:uction)?|live)|rollout)\b`,
@@ -722,6 +725,29 @@ function hasAffirmativeSentenceMatch(text, targetRe, negatedPrefixRe = GLOBAL_RO
   return lastAffirmativeIdx >= 0 && lastAffirmativeIdx > lastNegatedIdx;
 }
 
+function hasAffirmativeActionMatch(text, targetRe, negatedPrefixRe = WORKFLOW_PROHIBITED_PREFIX_RE) {
+  const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  let lastAffirmativeIdx = -1;
+  let lastBlockedIdx = -1;
+  for (let i = 0; i < sentences.length; i += 1) {
+    const sentence = sentences[i];
+    const m = targetRe.exec(sentence);
+    if (!m) continue;
+    const prefix = sentence.slice(Math.max(0, m.index - 80), m.index);
+    const suffix = sentence.slice(m.index + m[0].length, m.index + m[0].length + 40);
+    if (
+      negatedPrefixRe.test(prefix)
+      || NON_ACTION_MENTION_PREFIX_RE.test(prefix)
+      || NON_ACTION_MENTION_SUFFIX_RE.test(suffix)
+    ) {
+      lastBlockedIdx = i;
+    } else {
+      lastAffirmativeIdx = i;
+    }
+  }
+  return lastAffirmativeIdx >= 0 && lastAffirmativeIdx > lastBlockedIdx;
+}
+
 export function hasAffirmativeDeployAuthorization(text, targetRe) {
   const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
   let lastAffirmativeIdx = -1;
@@ -732,7 +758,12 @@ export function hasAffirmativeDeployAuthorization(text, targetRe) {
     if (!m) continue;
     const prefix = sentence.slice(Math.max(0, m.index - 80), m.index);
     const suffix = sentence.slice(m.index + m[0].length, m.index + m[0].length + 80);
-    if (APPROVAL_DEPENDENT_PREFIX_RE.test(prefix) || APPROVAL_DEPENDENT_SUFFIX_RE.test(suffix)) {
+    if (
+      APPROVAL_DEPENDENT_PREFIX_RE.test(prefix)
+      || APPROVAL_DEPENDENT_SUFFIX_RE.test(suffix)
+      || NON_ACTION_MENTION_PREFIX_RE.test(prefix)
+      || NON_ACTION_MENTION_SUFFIX_RE.test(suffix)
+    ) {
       lastRestrictedIdx = i;
     } else {
       lastAffirmativeIdx = i;
@@ -1486,15 +1517,30 @@ export function deriveGoalContract(
   const ownerTurns = collectChronologicalOwnerTurns(thread, latestOwnerText, lastUserAtMs);
   const lastOwnerTurn = ownerTurns[ownerTurns.length - 1] ?? null;
 
-  // Detect explicit owner task replacements in sessions without an ActiveWork
-  // override so cancelling an old task ("Cancel the training task. Instead,
-  // fix the parser bug and open a PR.") resets the contract cleanly.
+  // Detect explicit owner task replacements (or a fresh substantive owner
+  // request after an untracked session already reached `verified_done`) so
+  // cancelling an old task or reusing a completed session resets the contract.
   let replacementTurn = null;
   if (!activeGoal?.goal) {
     for (let i = 0; i < ownerTurns.length; i += 1) {
       const repGoal = extractExplicitTaskReplacement(ownerTurns[i].text);
       if (repGoal) {
         replacementTurn = { turn: ownerTurns[i], replacementGoal: repGoal, turnIndex: i };
+      }
+    }
+    if (!replacementTurn && existingContract?.status === "verified_done") {
+      const postDoneTurns = selectUnprocessedOwnerTurns(ownerTurns, existingContract);
+      for (const turn of postDoneTurns) {
+        const cleanTurn = String(turn.text ?? "").replace(/\s+/g, " ").trim();
+        if (!cleanTurn || isTrivialFollowup(cleanTurn) || TRIVIAL_ACK_OR_THANKS_RE.test(cleanTurn) || hasOwnerStopRestriction(cleanTurn)) {
+          continue;
+        }
+        if (existingContract.goalDigest && goalDigestForText(cleanTurn) === existingContract.goalDigest) {
+          continue;
+        }
+        const turnIdx = ownerTurns.indexOf(turn);
+        replacementTurn = { turn, replacementGoal: cleanTurn, turnIndex: turnIdx >= 0 ? turnIdx : ownerTurns.length - 1 };
+        break;
       }
     }
   }
@@ -1592,21 +1638,21 @@ export function deriveGoalContract(
 
   const followupAddsShipping = Boolean(
     ownerTextIsFreshForGoal
-    && turnsToReplay.some((t) => !NO_DEPLOY_APPROVED_RE.test(t.text) && !LOCAL_ONLY_OWNER_SCOPE_RE.test(t.text) && hasAffirmativeSentenceMatch(t.text, EXPLICIT_SHIPPING_RE))
+    && turnsToReplay.some((t) => !NO_DEPLOY_APPROVED_RE.test(t.text) && !LOCAL_ONLY_OWNER_SCOPE_RE.test(t.text) && hasAffirmativeActionMatch(t.text, EXPLICIT_SHIPPING_RE))
   );
   const followupAddsStoreSubmission = Boolean(
     ownerTextIsFreshForGoal
-    && turnsToReplay.some((t) => !LOCAL_ONLY_OWNER_SCOPE_RE.test(t.text) && hasAffirmativeSentenceMatch(t.text, STORE_SUBMISSION_RE))
+    && turnsToReplay.some((t) => !LOCAL_ONLY_OWNER_SCOPE_RE.test(t.text) && hasAffirmativeActionMatch(t.text, STORE_SUBMISSION_RE))
   );
 
   const featureFlagRollout = goalChanged
-    ? hasAffirmativeSentenceMatch(intentForWorkflow, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
-    : Boolean(existingContract?.featureFlagRollout || hasAffirmativeSentenceMatch(intentForWorkflow, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE) || (freshOwnerScopeText && hasAffirmativeSentenceMatch(freshOwnerScopeText, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE)));
-  const explicitPublicSubmitNow = hasAffirmativeSentenceMatch(intentForWorkflow, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+    ? hasAffirmativeActionMatch(intentForWorkflow, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+    : Boolean(existingContract?.featureFlagRollout || hasAffirmativeActionMatch(intentForWorkflow, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE) || (freshOwnerScopeText && hasAffirmativeActionMatch(freshOwnerScopeText, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE)));
+  const explicitPublicSubmitNow = hasAffirmativeActionMatch(intentForWorkflow, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
     && !(INTERNAL_TESTFLIGHT_ONLY_RE.test(intentForWorkflow) && !STORE_SUBMIT_MILESTONE_RE.test(intentForWorkflow));
   const followupPublicSubmitNow = Boolean(
     followupAddsStoreSubmission
-    && turnsToReplay.some((t) => hasAffirmativeSentenceMatch(t.text, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE) && !(INTERNAL_TESTFLIGHT_ONLY_RE.test(t.text) && !STORE_SUBMIT_MILESTONE_RE.test(t.text)))
+    && turnsToReplay.some((t) => hasAffirmativeActionMatch(t.text, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE) && !(INTERNAL_TESTFLIGHT_ONLY_RE.test(t.text) && !STORE_SUBMIT_MILESTONE_RE.test(t.text)))
   );
   const requiresPublicStoreReview = goalChanged
     ? explicitPublicSubmitNow
@@ -1621,10 +1667,10 @@ export function deriveGoalContract(
     : Boolean(!requiresPublicStoreReview && (existingContract?.testflightOnly || /\btestflight\b/i.test(intentForWorkflow)));
   let workflowKind = goalChanged ? null : (existingContract?.workflowKind ?? null);
   if (!workflowKind || workflowKind === "general") {
-    if (hasAffirmativeSentenceMatch(intentForWorkflow, STORE_SUBMISSION_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "store_submission";
-    else if (hasAffirmativeSentenceMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "ship_and_qa";
+    if (hasAffirmativeActionMatch(intentForWorkflow, STORE_SUBMISSION_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "store_submission";
+    else if (hasAffirmativeActionMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "ship_and_qa";
     else if (TRAINING_RE.test(intentForWorkflow)) workflowKind = "training_benchmark";
-    else if (hasAffirmativeSentenceMatch(intentForWorkflow, SHIP_AND_QA_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "ship_and_qa";
+    else if (hasAffirmativeActionMatch(intentForWorkflow, SHIP_AND_QA_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "ship_and_qa";
     else if (pr || thread?.prRefs?.length || CODE_PR_RE.test(intentForWorkflow)) workflowKind = "code_pr";
     else if (RESEARCH_RE.test(intentForWorkflow)) workflowKind = "research_report";
     else workflowKind = "general";
@@ -1697,32 +1743,32 @@ export function deriveGoalContract(
   const requiresProdDeploy = stagingOnlyNarrowed
     ? false
     : (goalChanged
-      ? hasAffirmativeSentenceMatch(deployScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE)
-      : Boolean(existingContract?.requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE)));
+      ? hasAffirmativeActionMatch(deployScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE)
+      : Boolean(existingContract?.requiresProdDeploy || hasAffirmativeActionMatch(prodTargetScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE)));
   const requiresStagingDeploy = stagingOnlyNarrowed
     ? true
     : (goalChanged
-      ? hasAffirmativeSentenceMatch(deployScopeText, STAGING_DEPLOY_TARGET_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
-      : Boolean(existingContract?.requiresStagingDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, STAGING_DEPLOY_TARGET_RE, WORKFLOW_PROHIBITED_PREFIX_RE)));
+      ? hasAffirmativeActionMatch(deployScopeText, STAGING_DEPLOY_TARGET_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+      : Boolean(existingContract?.requiresStagingDeploy || hasAffirmativeActionMatch(prodTargetScopeText, STAGING_DEPLOY_TARGET_RE, WORKFLOW_PROHIBITED_PREFIX_RE)));
   const prodQaTargetRe = /\b(?:qa|verify|verification|smoke[- ]?test|e2e)\b[^.!?\n]{0,50}\b(?:prod(?:uction)?|live)\b|\b(?:existing|current|already[- ]deployed)\s+prod(?:uction)?\s+(?:build|env(?:ironment)?)\b/i;
   const requiresProdQa = stagingOnlyNarrowed
     ? false
     : (goalChanged
-      ? Boolean(requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE))
-      : Boolean(existingContract?.requiresProdQa || requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE)));
+      ? Boolean(requiresProdDeploy || hasAffirmativeActionMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE))
+      : Boolean(existingContract?.requiresProdQa || requiresProdDeploy || hasAffirmativeActionMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE)));
   const stagingQaTargetRe = /\b(?:qa|verify|verification|smoke[- ]?test|e2e)\b[^.!?\n]{0,50}\bstaging\b|\b(?:existing|current|already[- ]deployed)\s+staging\s+(?:build|env(?:ironment)?)\b|\bdeploy(?:\s+(?:it|(?:(?:the|our|this)\s+)?[a-z0-9_.-]+))?\s+to\s+staging\b/i;
   const requiresStagingQa = stagingOnlyNarrowed
     ? true
     : (goalChanged
-      ? Boolean(requiresStagingDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE))
-      : Boolean(existingContract?.requiresStagingQa || requiresStagingDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE)));
+      ? Boolean(requiresStagingDeploy || hasAffirmativeActionMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE))
+      : Boolean(existingContract?.requiresStagingQa || requiresStagingDeploy || hasAffirmativeActionMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE)));
 
   const requiresShipping = goalChanged
-    ? hasAffirmativeSentenceMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+    ? hasAffirmativeActionMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
     : Boolean(
       existingContract?.requiresShipping
       || workflowKind === "ship_and_qa"
-      || hasAffirmativeSentenceMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+      || hasAffirmativeActionMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
       || followupAddsShipping
     );
   const prStageScopeText = [intentForWorkflow, freshOwnerScopeText].filter(Boolean).join("\n");
