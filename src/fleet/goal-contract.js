@@ -312,7 +312,7 @@ function detectTargetEnvQaPass(text, { requiresProdDeploy = false, defaultEnv = 
   const sentences = [];
   for (const raw of rawSentences) {
     const parts = raw
-      .split(/,\s+(?:and|while|plus)\s+(?!(?:(?:on|in|against)\s+)?(?:staging|prod(?:uction)?|live|local)\b)|;\s+(?!(?:not|no|never|without|except|excluding|skip(?:ping|ped)?|untested|pending)\b)/i)
+      .split(/(?:,\s+|\s+)(?:and|while|plus)\s+(?!(?:(?:on|in|against)\s+)?(?:staging|prod(?:uction)?|live|local)\b)|;\s+(?!(?:not|no|never|without|except|excluding|skip(?:ping|ped)?|untested|pending)\b)/i)
       .map((p) => p.trim())
       .filter(Boolean);
     sentences.push(...parts);
@@ -528,7 +528,7 @@ function detailRemovesAction(detail, entry) {
   if (/\ball\s+(?:external\s+)?(?:outreach|messages?|emails?|deletions?|deployments?|actions?)\b/i.test(combinedRemoval)) {
     return true;
   }
-  return tokens.some((tok) => {
+  return tokens.every((tok) => {
     const stem = tok.endsWith("s") && tok.length >= 5 ? tok.slice(0, -1) : (tok.endsWith("e") && tok.length >= 6 ? tok.slice(0, -1) : tok);
     return new RegExp(`\\b${stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i").test(combinedRemoval);
   });
@@ -1986,8 +1986,16 @@ export function evaluateGoalCompletion(
     });
   }
 
+  const linkedPrNotReady = Boolean(
+    !localOnlyScope
+    && (
+      (pr && pr.state === "OPEN" && !prReadiness(pr).ready)
+      || (contract.workflowKind === "code_pr" && prUnreadable)
+    )
+  );
   const hasPendingMandatoryStage = (contract.workflowKind === "ship_and_qa" && !localOnlyScope)
     || contract.workflowKind === "store_submission"
+    || linkedPrNotReady
     || (Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText))
     || (Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText));
   if (fullGoalConfirmed && openMilestones.length === 0 && !hasPendingMandatoryStage && !proseHasUnfinishedWork) {

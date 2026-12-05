@@ -4880,9 +4880,9 @@ test("PR #459 Round 51 regressions: mined whole-goal habit honors goal red lines
   const cs1 = deriveGoalContract(sameRule1);
   assert.equal(evaluateGoalCompletion(cs1, sameRule1).verdict, "blocked_on_owner");
   assert.equal(cs1.milestones.find((m) => m.label === "Cleanup")?.approvalFlags?.redLineActions?.length, 2);
-  const sameRule2 = { ...sameRule1, lastAgentFull: "- **Cleanup:** pending, without sending email." };
+  const sameRule2 = { ...sameRule1, lastAgentFull: "- **Cleanup:** pending, without sending email to customer." };
   const cs2 = deriveGoalContract(sameRule2, { existingContract: cs1 });
-  assert.equal(cs2.milestones.find((m) => m.label === "Cleanup")?.approvalFlags?.redLineActions?.length, 1, "cancelling email must retain the separate send-message-to-team action");
+  assert.equal(cs2.milestones.find((m) => m.label === "Cleanup")?.approvalFlags?.redLineActions?.length, 1, "cancelling email to customer must retain the separate send-message-to-team action");
   assert.equal(evaluateGoalCompletion(cs2, sameRule2).verdict, "blocked_on_owner");
 
   // 3. Unreadable PR scan (`pr: null`) must preserve lastReportPrHead so advancing from head A to head B still marks the report stale!
@@ -4953,4 +4953,51 @@ test("PR #459 Round 52 regressions: QA env bound to QA clause, confirmed upload 
   const cAuth = deriveGoalContract(authFeatureThread);
   assert.equal(cAuth.milestones.filter((m) => m.status === "blocked_on_owner").length, 0);
   assert.equal(evaluateGoalCompletion(cAuth, authFeatureThread).verdict, "verified_done", "implementing 2FA/CAPTCHA must not be mistaken for an unresolved auth blocker");
+});
+
+test("PR #459 Round 53 regressions: same-channel different-recipient send cancels only named recipient, unpunctuated QA clause split, and code_pr checks PR readiness before verified_done", () => {
+  // 1. "Send email to customer and send email to team." -> "without sending email to customer." MUST retain team email!
+  const recip1 = {
+    key: "paseo:srv_local.r53_recip_cancel",
+    title: "Cleanup outreach",
+    agentStatus: "idle",
+    lastUserText: "Run verification and cleanup.",
+    lastAgentFull: "- **Cleanup:** pending. Send email to customer and send email to team."
+  };
+  const cr1 = deriveGoalContract(recip1);
+  assert.equal(cr1.milestones.find((m) => m.label === "Cleanup")?.approvalFlags?.redLineActions?.length, 2);
+  const recip2 = { ...recip1, lastAgentFull: "- **Cleanup:** pending, without sending email to customer." };
+  const cr2 = deriveGoalContract(recip2, { existingContract: cr1 });
+  assert.equal(cr2.milestones.find((m) => m.label === "Cleanup")?.approvalFlags?.redLineActions?.length, 1, "cancelling email to customer must keep email to team");
+  assert.equal(evaluateGoalCompletion(cr2, recip2).verdict, "blocked_on_owner");
+
+  // 2. Unpunctuated "QA passed cleanly on staging and deployment on production is complete." must NOT confirm prod QA!
+  const noCommaQa = {
+    key: "paseo:srv_local.r53_no_comma_qa",
+    title: "QA existing production build",
+    agentStatus: "idle",
+    lastUserText: "Run QA on the existing production build.",
+    lastAgentFull: "QA passed cleanly on staging and deployment on production is complete."
+  };
+  const cNoComma = deriveGoalContract(noCommaQa);
+  assert.equal(cNoComma.qaConfirmed, false, "unpunctuated deployment clause must not confirm production QA");
+  assert.equal(cNoComma.qaVerifiedEnv, null);
+  assert.notEqual(evaluateGoalCompletion(cNoComma, noCommaQa).verdict, "verified_done");
+
+  // 3. code_pr goal with OPEN PR whose CI is FAILURE must NOT return verified_done on "All requirements are complete."!
+  const failingPr = { ref: "acme/app#530", state: "OPEN", headOid: "fail1111", ci: { state: "FAILURE" }, unresolvedThreads: 0 };
+  const failCodeThread = {
+    key: "paseo:srv_local.r53_code_pr_ci_fail",
+    title: "Fix parser",
+    prRefs: ["acme/app#530"],
+    agentStatus: "idle",
+    lastUserText: "Fix the parser, open a PR, and ensure CI passes.",
+    lastAgentFull: "All requirements are complete."
+  };
+  const cFailCode = deriveGoalContract(failCodeThread, { pr: failingPr });
+  assert.notEqual(
+    evaluateGoalCompletion(cFailCode, failCodeThread, { pr: failingPr }).verdict,
+    "verified_done",
+    "code_pr goal with failing CI on linked PR must not report verified_done"
+  );
 });
