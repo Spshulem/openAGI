@@ -2429,4 +2429,71 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
     }]
   });
   assert.equal(archivedBlockedHint, null, "archived session with blocked outcome must not be recalled as a resolved past fix");
+
+  // 11. PR #462 Round 9 regressions:
+  //     a) "Task completed. BuildBot3 queue is running normally." is NOT a dependency blocker!
+  //     b) Cleanup sibling reporting "Cleanup finished earlier. BuildBot3 cleanup is blocked again. Should I resume cleanup?"
+  //        must NOT trigger immediate pre-resolved resume!
+  const healthyQueue = {
+    key: "paseo:srv_1.healthy_queue",
+    kind: "paseo",
+    agentStatus: "idle",
+    lastAgentAt: new Date(clock - 5 * MIN).toISOString(),
+    lastActivityAt: new Date(clock - 5 * MIN).toISOString(),
+    lastAgentText: "Task completed. BuildBot3 queue is running normally.",
+    lastAgentFull: "Task completed. BuildBot3 queue is running normally."
+  };
+  assert.equal(diagnoseAgentBlocker(healthyQueue, { now: clock }), null, "healthy running BuildBot3 queue must not trigger dependency-blocker");
+
+  const relapsedDir = makeTempDir(t, "openagi-r9-relapsed-");
+  const relapsedClock = Date.parse("2026-12-05T08:00:00.000Z");
+  const relapsedDelivered = [];
+  const relapsedQa = {
+    ...qaDiskFull,
+    key: "paseo:srv_mac.qa_relapsed",
+    id: "qa_relapsed",
+    lastAgentAt: new Date(relapsedClock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(relapsedClock - 10 * MIN).toISOString()
+  };
+  const relapsedSibling = {
+    ...cleanupSibling,
+    key: "paseo:srv_bb3.cleanup_relapsed",
+    id: "cleanup_relapsed",
+    agentStatus: "idle",
+    lastAgentAt: new Date(relapsedClock - 2 * MIN).toISOString(),
+    lastActivityAt: new Date(relapsedClock - 2 * MIN).toISOString(),
+    lastAgentText: "Cleanup finished earlier. BuildBot3 cleanup is blocked again. Should I resume cleanup?",
+    lastAgentFull: "Cleanup finished earlier. BuildBot3 cleanup is blocked again. Should I resume cleanup?"
+  };
+  const relapsedSup = new FleetSupervisor({
+    dataDir: relapsedDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => relapsedClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [relapsedQa, relapsedSibling],
+      executor: {
+        async deliver(args) { relapsedDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => relapsedSup.stop());
+  await relapsedSup.tick({ reason: "test" });
+  assert.equal(relapsedDelivered.filter((d) => d.thread.key === relapsedQa.key && d.playbook === "unblock-dependency").length, 0, "later blocked statement in sibling reply must prevent immediate resume");
+  assert.equal(relapsedSup.blockerCoordinations.has(relapsedQa.key), true, "relapsed cleanup sibling awaiting owner resume should attach passive watch instead of resuming QA");
 });

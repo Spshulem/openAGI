@@ -39,7 +39,7 @@ const DEPENDENCY_BLOCKER_RE = new RegExp([
   String.raw`\bblocked\s+(?:on|by)\s+(?:another\s+(?:agent|session|pr|branch|workstream)|(?:shared\s+)?(?:pulumi|terraform|infra(?:structure)?)|upstream\s+(?:pr|fix|branch|ci)|red\s+main|main\s+being\s+red)\b`,
   String.raw`\b(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|ci|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|chat)\s+(?:will|is\s+going\s+to|has\s+to|needs?\s+to)\s+(?:(?:tell|notify|ping|let)\s+(?:me|us)(?:\s+know)?(?=\s+(?:when|once)\b)|(?:unblock|free|clear|fix|finish)\s+(?:the\s+)?(?:disk|space|cleanup|host|queue|blocker|buildbot ?3|bb3|main|ci|pipeline|deploy|infra|pulumi|terraform|pr)\b)`,
   String.raw`\bwaiting\s+(?:on|for)\s+(?:the\s+)?(?:remote-dev|infra(?:structure)?|devops|ops|pulumi|terraform|release|buildbot ?3|bb3|other|sibling)\s+(?:agent|session|owner|cleanup|recovery|host)\b`,
-  String.raw`\b(?:buildbot ?3|bb3)\s+(?:(?:disk\s+)?cleanup|recovery|reclaim|queue)\s+(?:is\s+)?(?:running|in\s+progress|paused|blocked)\b`,
+  String.raw`\b(?:buildbot ?3|bb3)\s+(?:(?:(?:disk\s+)?cleanup|recovery|reclaim)\s+(?:is\s+)?(?:running|in\s+progress|paused|blocked)|queue\s+(?:is\s+)?(?:paused|blocked|stalled|backed\s+up))\b`,
   String.raw`\b(?:buildbot ?3|bb3)\s+has\s+less\s+than\s+(?:the\s+required\s+)?\d+\s*(?:gb|gib)\s+free\b`
 ].join("|"), "i");
 
@@ -92,6 +92,25 @@ export function dependencyResolvedByLine(depLine, line) {
     const mentionsSamePr = depPrNums.some((num) => new RegExp(`(?:#${num}\\b|\\bpr\\s*#?${num}\\b|/pull/${num}\\b)`, "i").test(s));
     const mentionsBlockerResolved = /\b(?:is\s+now\s+unblocked|(?:upstream|dependency|blocker)\b[^.!?\n]{0,30}\b(?:resolved|cleared|fixed|merged|unblocked))\b/i.test(s);
     return mentionsSamePr || mentionsBlockerResolved;
+  }
+  return true;
+}
+
+export function replyClearedDependencyWithoutRelapse(depLine, text) {
+  const s = String(text ?? "").trim();
+  if (!s) return false;
+  const statements = s.split(/(?<=[.!?])\s+|\n+/).map((line) => line.trim()).filter(Boolean);
+  let lastResolvedIdx = -1;
+  for (let i = 0; i < statements.length; i += 1) {
+    if (dependencyResolvedByLine(depLine, statements[i])) lastResolvedIdx = i;
+  }
+  if (lastResolvedIdx < 0) return false;
+  const relapseRe = /\b(?:blocked\s+again|still\s+blocked|remains?\s+blocked|(?:disk\s+)?cleanup\s+(?:is\s+)?(?:blocked|paused)|disk\s+(?:is\s+)?(?:still\s+)?full|out\s+of\s+(?:disk\s+)?space)\b/i;
+  for (let j = lastResolvedIdx + 1; j < statements.length; j += 1) {
+    const stmt = statements[j];
+    if (DEPENDENCY_BLOCKER_RE.test(stmt) || OPERATOR_INFRA_WALL_RE.test(stmt) || HUMAN_AUTH_WALL_RE.test(stmt) || relapseRe.test(stmt)) {
+      return false;
+    }
   }
   return true;
 }
