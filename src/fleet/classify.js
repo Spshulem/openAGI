@@ -54,7 +54,7 @@ function extractAllPeerIdentities(text) {
 
 function splitPeerClauses(text) {
   const rawSegments = String(text ?? "")
-    .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|though)\b\s*/i)
+    .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|though)\b\s*|,\s+\b(?:so|therefore)\b\s+/i)
     .map((x) => x.trim())
     .filter(Boolean);
   const clauses = [];
@@ -82,9 +82,11 @@ function splitPeerClauses(text) {
 const PEER_AGENT_CANCEL_WAIT_RE = /\b(?:no\s+longer\s+(?:waiting|blocked)|stopped\s+waiting|not\s+waiting(?:\s+(?:anymore|any\s+longer))?)\b/i;
 const PEER_AGENT_MODAL_OR_CONDITIONAL_RE = /(?:\b(?:until|will|if|unless|assuming|provided|should|would|could|might|may|must|probably|hopefully|soon|going\s+to|plan(?:s|ning)?\s+to|expected\s+to|supposed\s+to|likely\s+to|estimated\s+to)\b|['’]ll\b)/i;
 
+const PEER_AGENT_INTERROGATIVE_RE = /(?:\?\s*$|\b(?:whether|wondering|checking\s+(?:if|whether)|see(?:ing)?\s+(?:if|whether)|verify(?:ing)?\s+(?:if|whether)|confirm(?:ing)?\s+(?:if|whether)|ask(?:ing|ed)?\s+(?:if|whether))\b|^\s*(?:has|have|did|is|are|was|were|does|do)\s+(?:it|they|(?:the|that)\s+))/i;
+
 function isPeerWaitResolutionFragment(fragment) {
   const s = String(fragment ?? "").trim();
-  if (!s) return false;
+  if (!s || PEER_AGENT_INTERROGATIVE_RE.test(s)) return false;
   if (PEER_AGENT_CANCEL_WAIT_RE.test(s) && !PEER_AGENT_MODAL_OR_CONDITIONAL_RE.test(s) && !PEER_AGENT_FUTURE_CONDITIONAL_RE.test(s)) {
     return true;
   }

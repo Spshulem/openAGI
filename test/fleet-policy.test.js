@@ -2291,4 +2291,33 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
   const pluralClassified = classifyThread(pluralPeerWait, { now: NOW });
   assert.equal(pluralClassified.state, "waiting-ci", "plural subagent handoff must stay waiting-ci");
   assert.equal(pluralClassified.wait?.source, "peer");
+
+  // Interrogative / "checking whether" clauses must NOT resolve a peer wait.
+  const embeddedInterrogative = makeThread({
+    key: "paseo:srv.interrogative-whether",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the remote-dev agent. Checking whether it has finished the cleanup."
+  });
+  assert.equal(classifyThread(embeddedInterrogative, { now: NOW }).wait?.source, "peer", "checking whether clause must keep peer wait active");
+
+  const directQuestion = makeThread({
+    key: "paseo:srv.interrogative-question",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the remote-dev agent. Has it finished the cleanup?"
+  });
+  assert.equal(classifyThread(directQuestion, { now: NOW }).wait?.source, "peer", "direct question must keep peer wait active");
+
+  // Affirmative completion followed by ", so I'll..." next step resolves the peer wait cleanly.
+  const completedThenNextStep = makeThread({
+    key: "paseo:srv.completed-so-next",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "I was waiting on the remote-dev agent. It has finished the cleanup, so I'll run the check on #11155 next."
+  });
+  assert.notEqual(classifyThread(completedThenNextStep, { now: NOW }).wait?.source, "peer", "affirmative completion before ', so I'll...' must resolve peer wait");
 });
