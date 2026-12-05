@@ -2011,3 +2011,325 @@ test("chooseRoute sends Antigravity through agentapi in every delivery mode", ()
   const conductor = run(makeThread({ agentStatus: "error", error: { kind: "session-limit", text: "weekly limit", resetAt: new Date(NOW + 9 * 60 * MIN).toISOString() } })).decision;
   assert.match(conductor.question.title, /Claude cap/);
 });
+
+test("peer-agent wait never triggers idle-report keep-alive checks or premature resume nudges", () => {
+  const peerThread = makeThread({
+    lastUserAt: ago(90 * MIN),
+    lastAgentAt: ago(25 * MIN),
+    lastActivityAt: ago(25 * MIN),
+    lastAgentText: "The BuildBot3 cleanup is running, with the paseo-attachments-* folders kept. The remote-dev agent will tell me when the disk is freed and the queue is moving again. I'll start the check on #11155 then.",
+    prRefs: [],
+    branch: null,
+    prLookedUp: true
+  });
+  const evalPeer = (thread) => {
+    const classified = classifyThread(thread, { pr: null, localGit: cleanGit, now: NOW, config });
+    return decideThread(classified, thread, { ledger: {}, playbooks, config, now: NOW, pr: null, mode: "auto", manager, contextualIdleReview: true });
+  };
+  // Even with contextualIdleReview enabled (the exact path that generates Supervisor keep-alive checks),
+  // a session waiting on another agent to report back stays in "wait" with no nudge.
+  const decision = evalPeer(peerThread);
+  assert.equal(decision.action, "wait");
+  assert.equal(decision.playbook, null);
+  assert.match(decision.reason, /another agent/i);
+
+  // Even past waitingTaskMaxMs (45m), a peer wait stays quiet instead of firing resume or ci-finished.
+  const at50m = evalPeer({ ...peerThread, lastAgentAt: ago(50 * MIN), lastActivityAt: ago(50 * MIN) });
+  assert.equal(at50m.action, "wait");
+
+  // Only after silentTurnMs (60m+) does it send a gentle status-check naming "another agent".
+  const at65m = evalPeer({ ...peerThread, lastAgentAt: ago(65 * MIN), lastActivityAt: ago(65 * MIN) });
+  assert.equal(at65m.action, "nudge");
+  assert.equal(at65m.playbook, "status-check");
+  assert.match(at65m.reason, /another agent/i);
+
+  // Ordinary CI build worker queue waits still fire ci-finished when PR checks settle/fail.
+  const workerThread = makeThread({
+    lastUserAt: ago(90 * MIN),
+    lastAgentAt: ago(20 * MIN),
+    lastActivityAt: ago(20 * MIN),
+    lastAgentText: "Waiting for a worker to pick up the queued build."
+  });
+  const failedPr = makePr({ ci: { state: "FAILURE", failing: ["test"], pending: [] } });
+  const workerDec = run(workerThread, { pr: failedPr }).decision;
+  assert.equal(workerDec.action, "nudge");
+  assert.equal(workerDec.playbook, "ci-finished");
+
+  // A thread remembered in blockedKeys.bb3 that handed cleanup to a peer agent must NOT get infra-recovered from decideInfra()!
+  const bb3PeerThread = makeThread({
+    key: "conductor:bb3_peer",
+    lastUserAt: ago(90 * MIN),
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the remote-dev agent to finish cleanup.",
+    prRefs: [],
+    branch: null,
+    prLookedUp: true
+  });
+  const bb3PeerClassified = classifyThread(bb3PeerThread, { pr: null, localGit: cleanGit, now: NOW, config });
+  assert.equal(bb3PeerClassified.state, "waiting-ci");
+  assert.equal(bb3PeerClassified.wait?.source, "peer");
+  const infraDecs = decideInfra(
+    { bb3: { reachable: true, diskFreeGb: 90, queueDepth: 0, up: true }, lb: { up: true } },
+    {
+      threads: [{ thread: bb3PeerThread, classified: bb3PeerClassified, ledger: {}, pr: null }],
+      blockedKeys: { bb3: [bb3PeerThread.key] },
+      ledger: { infraDown: { bb3: true } },
+      playbooks,
+      config,
+      now: NOW,
+      mode: "auto",
+      manager
+    }
+  );
+  assert.equal(infraDecs.some((d) => d.threadKey === bb3PeerThread.key && d.playbook === "infra-recovered"), false, "decideInfra must exclude peer-wait threads from remembered infra-recovered nudges");
+
+  // Past-tense temporal clauses on an affirmative peer reply resolve the wait;
+  // future conditional when/once clauses keep waiting.
+  const pastWhenReply = makeThread({
+    key: "paseo:srv.past-when",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "I was waiting on the remote-dev agent. It replied when the cleanup finished. Next: run the check on #11155."
+  });
+  const pastWhenClassified = classifyThread(pastWhenReply, { now: NOW });
+  assert.notEqual(pastWhenClassified.wait?.source, "peer", "past-tense temporal clause after affirmative reply must resolve peer wait");
+
+  const pastOnceReply = makeThread({
+    key: "paseo:srv.past-once",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "I was waiting on the remote-dev agent. Once the cleanup finished, it replied. Next: run the check on #11155."
+  });
+  assert.notEqual(classifyThread(pastOnceReply, { now: NOW }).wait?.source, "peer", "leading past-tense once clause with affirmative reply must resolve peer wait");
+
+  const futureWhenWait = makeThread({
+    key: "paseo:srv.future-when",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the remote-dev agent. When the cleanup is done, I'll run the check on #11155."
+  });
+  assert.equal(classifyThread(futureWhenWait, { now: NOW }).wait?.source, "peer", "future conditional when clause must remain a peer wait");
+
+  const predictedWait = makeThread({
+    key: "paseo:srv.predicted-finish",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the remote-dev agent. It should be finished in an hour."
+  });
+  const predictedClassified = classifyThread(predictedWait, { now: NOW });
+  assert.equal(predictedClassified.state, "waiting-ci", "modal/predicted completion must stay a peer wait, not infra-blocked");
+  assert.equal(predictedClassified.wait?.source, "peer");
+
+  const speculativeWait = makeThread({
+    key: "paseo:srv.speculative-finish",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the remote-dev agent. It might have finished by now."
+  });
+  assert.equal(classifyThread(speculativeWait, { now: NOW }).wait?.source, "peer", "speculative completion must stay a peer wait");
+
+  // Multi-peer wait: completing one peer must NOT clear another still-pending peer.
+  const multiPeerPartial = makeThread({
+    key: "paseo:srv.multi-peer-partial",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the test agent. Waiting on the review agent. The test agent finished its checks."
+  });
+  assert.equal(classifyThread(multiPeerPartial, { now: NOW }).wait?.source, "peer", "another pending peer must keep the wait active");
+
+  const multiPeerAllDone = makeThread({
+    key: "paseo:srv.multi-peer-done",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the test agent. Waiting on the review agent. The test agent finished its checks and the review agent replied."
+  });
+  assert.notEqual(classifyThread(multiPeerAllDone, { now: NOW }).wait?.source, "peer", "all pending peers finishing must resolve the wait");
+
+  // Negated callback denial must NOT classify as a peer wait.
+  const negatedCallback = makeThread({
+    key: "paseo:srv.negated-callback",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "No other agent will report back to me. I'll run the check myself."
+  });
+  assert.notEqual(classifyThread(negatedCallback, { now: NOW }).wait?.source, "peer", "negated callback must not classify as peer wait");
+
+  // Coordinated peer list sharing a single waiting predicate keeps remaining peers pending.
+  const coordPeerList = makeThread({
+    key: "paseo:srv.coord-peer-list",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the test agent and the review agent. The test agent finished its checks."
+  });
+  const coordClassified = classifyThread(coordPeerList, { now: NOW });
+  assert.equal(coordClassified.state, "waiting-ci", "coordinated peer list with remaining pending peer must stay waiting-ci");
+  assert.equal(coordClassified.wait?.source, "peer");
+
+  const coordPeerListAllDone = makeThread({
+    key: "paseo:srv.coord-peer-list-done",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the test agent and the review agent. The test agent and the review agent finished."
+  });
+  assert.notEqual(classifyThread(coordPeerListAllDone, { now: NOW }).wait?.source, "peer", "coordinated resolution of both peers clears wait");
+
+  // Generic pending peer ("another agent") is reconciled by a named peer completion.
+  const genericThenNamed = makeThread({
+    key: "paseo:srv.generic-then-named",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "I was waiting on another agent. The remote-dev agent replied. Next: run the check on #11155."
+  });
+  assert.notEqual(classifyThread(genericThenNamed, { now: NOW }).wait?.source, "peer", "named responder clears generic pending peer wait");
+
+  // Diagnosed human-only auth wall takes precedence over peer wait.
+  const peerWithAuthWall = makeThread({
+    key: "paseo:srv.peer-auth-wall",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the remote-dev agent. Tailscale SSH requires an additional check. To authenticate, visit: https://login.tailscale.com/a/example"
+  });
+  assert.equal(classifyThread(peerWithAuthWall, { now: NOW }).state, "needs-human", "owner auth wall must beat peer wait");
+
+  // Peer handoff mentioning BuildBot3 disk cleanup preserves dependency-blocker snag for #462 sibling coordination.
+  const peerBb3Cleanup = makeThread({
+    key: "paseo:srv.peer-bb3-cleanup",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "The BuildBot3 cleanup is running, with the paseo-attachments-* folders kept. The remote-dev agent will tell me when the disk is freed and the queue is moving again. I'll start the check on #11155 then."
+  });
+  const peerBb3Classified = classifyThread(peerBb3Cleanup, { now: NOW });
+  assert.equal(peerBb3Classified.state, "waiting-ci");
+  assert.equal(peerBb3Classified.wait?.source, "peer");
+  assert.equal(peerBb3Classified.snag?.kind, "dependency-blocker", "peer handoff with disk cleanup preserves dependency-blocker snag");
+
+  // Conditional "After it has finished" / "If it finished" must NOT clear a peer wait.
+  const conditionalAfter = makeThread({
+    key: "paseo:srv.cond-after",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the remote-dev agent. After it has finished, rerun the checks."
+  });
+  assert.equal(classifyThread(conditionalAfter, { now: NOW }).wait?.source, "peer", "conditional after clause must keep peer wait active");
+
+  const conditionalIf = makeThread({
+    key: "paseo:srv.cond-if",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the remote-dev agent. If it finished, rerun the checks."
+  });
+  assert.equal(classifyThread(conditionalIf, { now: NOW }).wait?.source, "peer", "conditional if clause must keep peer wait active");
+
+  // Owner-action disclaimer before comma ("No action needed from you, waiting on...") must NOT negate the peer wait.
+  const commaDisclaimerWait = makeThread({
+    key: "paseo:srv.comma-disclaimer",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. No action needed from you, waiting on the remote-dev agent to finish cleanup."
+  });
+  const commaClassified = classifyThread(commaDisclaimerWait, { now: NOW });
+  assert.equal(commaClassified.state, "waiting-ci", "disclaimer before comma must not negate peer wait");
+  assert.equal(commaClassified.wait?.source, "peer");
+
+  // Explicit wait cancellation ("No longer waiting on it") clears the pending peer wait.
+  const explicitCancel = makeThread({
+    key: "paseo:srv.explicit-cancel",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "I was waiting on the remote-dev agent. No longer waiting on it. Next: run the check on #11155."
+  });
+  assert.notEqual(classifyThread(explicitCancel, { now: NOW }).wait?.source, "peer", "explicit wait cancellation must clear peer wait");
+
+  // Completed peer followed by CI wait ("CI is running. I'll continue when it finishes.") stays a CI text wait, not peer wait.
+  const completedPeerThenCi = makeThread({
+    key: "paseo:srv.completed-peer-ci",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "The review agent completed its work. CI is running. I'll continue when it finishes."
+  });
+  const ciWaitClassified = classifyThread(completedPeerThenCi, { now: NOW });
+  assert.equal(ciWaitClassified.state, "waiting-ci");
+  assert.equal(ciWaitClassified.wait?.source, "text", "pronoun wait after completed peer + CI must stay a CI text wait");
+
+  // Named peer completion without a leading article ("Remote-dev agent replied.") resolves the wait.
+  const bareNamedReply = makeThread({
+    key: "paseo:srv.bare-named-reply",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the remote-dev agent. Remote-dev agent replied. Next: run the check on #11155."
+  });
+  assert.notEqual(classifyThread(bareNamedReply, { now: NOW }).wait?.source, "peer", "bare named peer reply without leading article must resolve wait");
+
+  // Plural peer-agent handoff ("Waiting on the subagents to finish cleanup.") classifies as peer wait, not infra-blocked.
+  const pluralPeerWait = makeThread({
+    key: "paseo:srv.plural-peer-wait",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the subagents to finish cleanup."
+  });
+  const pluralClassified = classifyThread(pluralPeerWait, { now: NOW });
+  assert.equal(pluralClassified.state, "waiting-ci", "plural subagent handoff must stay waiting-ci");
+  assert.equal(pluralClassified.wait?.source, "peer");
+
+  // Interrogative / "checking whether" clauses must NOT resolve a peer wait.
+  const embeddedInterrogative = makeThread({
+    key: "paseo:srv.interrogative-whether",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the remote-dev agent. Checking whether it has finished the cleanup."
+  });
+  assert.equal(classifyThread(embeddedInterrogative, { now: NOW }).wait?.source, "peer", "checking whether clause must keep peer wait active");
+
+  const directQuestion = makeThread({
+    key: "paseo:srv.interrogative-question",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the remote-dev agent. Has it finished the cleanup?"
+  });
+  assert.equal(classifyThread(directQuestion, { now: NOW }).wait?.source, "peer", "direct question must keep peer wait active");
+
+  // Affirmative completion followed by ", so I'll..." next step resolves the peer wait cleanly.
+  const completedThenNextStep = makeThread({
+    key: "paseo:srv.completed-so-next",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "I was waiting on the remote-dev agent. It has finished the cleanup, so I'll run the check on #11155 next."
+  });
+  assert.notEqual(classifyThread(completedThenNextStep, { now: NOW }).wait?.source, "peer", "affirmative completion before ', so I'll...' must resolve peer wait");
+
+  // Intransitive "will report back" without explicit "to me" still registers as a peer wait.
+  const intransitiveReportBack = makeThread({
+    key: "paseo:srv.intransitive-report-back",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. The remote-dev agent will report back when the cleanup is done."
+  });
+  const intransClassified = classifyThread(intransitiveReportBack, { now: NOW });
+  assert.equal(intransClassified.state, "waiting-ci", "intransitive 'will report back' must stay waiting-ci");
+  assert.equal(intransClassified.wait?.source, "peer");
+});
