@@ -55,7 +55,9 @@ const DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:staging|prod(?
 const PROD_DEPLOYED_EVIDENCE_RE = /\b(?:(?:re)?deployed\s+(?:to\s+)?(?:prod(?:uction)?|live|buildbot|distiller)|prod(?:uction)?\s+deploy(?:ment)?\s+(?:completed|succeeded|live|verified)|now\s+live\s+(?:on|in)\s+prod(?:uction)?)\b/i;
 const DEPLOY_NOT_STARTED_RE = /\b(?:deploy(?:ment)?\s+(?:has\s+not\s+started|hasn['’]?t\s+started|never\s+started|not\s+(?:yet\s+)?(?:started|done|run|completed))|(?:has|have|was|is)\s+not\s+(?:yet\s+)?been\s+(?:re)?deployed|not\s+(?:yet\s+)?deployed|qa\s+passed\s+locally|tested\s+locally\s+only)\b/i;
 const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|qa\s+(?:found|caught|hit)\s+(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)|verified\s+(?:end[- ]to[- ]end|on\s+staging|on\s+prod(?:uction)?|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
-const STAGING_OR_LOCAL_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:staging|local(?:host)?)|staging\s+qa|local(?:ly)?\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:locally|on\s+staging|in\s+staging))\b/i;
+const STAGING_OR_LOCAL_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:staging|local(?:host)?)|staging\s+qa|local(?:ly)?\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:locally|on\s+staging|in\s+staging|on\s+local(?:host)?|in\s+local(?:host)?))\b/i;
+const LOCAL_ONLY_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+local(?:host)?|local(?:ly)?\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:locally|on\s+local(?:host)?|in\s+local(?:host)?))\b/i;
+const STAGING_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+staging|staging\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:on|in)\s+staging)\b/i;
 const PROD_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:prod(?:uction)?|live)|(?:prod(?:uction)?|live)\s+qa)\b/i;
 const QA_NOT_STARTED_RE = /\bqa\s+(?:has\s+not|hasn['’]?t|not\s+yet)\s+(?:started|begun|run|completed|passed|been\s+(?:run|started|completed))\b/i;
 const QA_BUGS_FOUND_RE = /\b(?:qa\s+(?:failed\b|(?:found|caught|hit)(?!\s+(?:0|zero|no)\b))|(?<!\b(?:0|zero|no)\s+)(?:bugs?|regressions?)\s+(?:found|remaining|during\s+qa)|failed\s+(?:on\s+staging|during\s+qa|live\s+qa)|still\s+broken\s+on\s+staging|regression\s+found\s+in\s+qa)\b/i;
@@ -264,6 +266,10 @@ function hasTargetEnvQaPass(text, { requiresProdDeploy = false } = {}) {
     if (!QA_PASSED_RE.test(sentence)) continue;
     const affirmative = hasAffirmativeSentenceMatch(sentence, QA_PASSED_RE);
     if (!affirmative) {
+      lastInvalidIdx = i;
+      continue;
+    }
+    if (LOCAL_ONLY_QA_QUALIFIER_RE.test(sentence) && !STAGING_QA_QUALIFIER_RE.test(sentence) && !PROD_QA_QUALIFIER_RE.test(sentence)) {
       lastInvalidIdx = i;
       continue;
     }
@@ -1250,8 +1256,24 @@ export function evaluateGoalCompletion(
       });
     }
 
-    // 2d. Merged PR (or no PR on a dual store+shipping goal where deploy is still pending), not yet deployed -> drive deploy (if authorized) or ask owner at deploy gate!
-    const readyForDeployStage = prMerged || (contract.workflowKind === "store_submission" && contract.requiresShipping && storeSubmissionSatisfied && !pr?.state);
+    // 2d. Merged PR (or explicitly authorized no-PR deployment goal, or dual store+shipping goal with no linked PR), not yet deployed -> drive deploy (if authorized) or ask owner at deploy gate!
+    const deployPermittedForTarget = contract.requiresProdDeploy
+      ? Boolean(contract.prodDeployAuthorized)
+      : Boolean(contract.deployAuthorized);
+    const hasLinkedOrMentionedPr = Boolean(
+      pr?.state
+      || (Array.isArray(thread?.prRefs) && thread.prRefs.length > 0)
+      || contract.prRef
+      || /\b(?:pr\s*#?\d+|pull\s+request|(?:open|create|submit|file|raise|merge)\s+(?:a\s+|an\s+|the\s+|this\s+)?pr\b|merge\s+it\b)\b/i.test(`${contract.goal ?? ""} ${effectiveText}`)
+    );
+    const noPrAuthorizedDeploy = contract.workflowKind === "ship_and_qa"
+      && !hasLinkedOrMentionedPr
+      && deployPermittedForTarget
+      && !contract.deployRevoked
+      && !contract.prodDeployRevoked;
+    const readyForDeployStage = prMerged
+      || noPrAuthorizedDeploy
+      || (contract.workflowKind === "store_submission" && contract.requiresShipping && storeSubmissionSatisfied && !pr?.state);
     if (readyForDeployStage && !deployed && !localOnlyScope) {
       if (reportOnlyScope) {
         return {
@@ -1262,18 +1284,17 @@ export function evaluateGoalCompletion(
           reason: "deployment held under owner's read-only / report-only scope"
         };
       }
-      const deployPermittedForTarget = contract.requiresProdDeploy
-        ? Boolean(contract.prodDeployAuthorized)
-        : Boolean(contract.deployAuthorized);
       if (deployPermittedForTarget) {
         return makeContinuationOrEscalate(contract, {
-          currentStage: "owner_merge",
+          currentStage: prMerged ? "owner_merge" : "deploy",
           nextStage: "deploy",
           openMilestones: permittedOpenMilestones,
           maxContinuations,
           localOnlyScope,
           reportOnlyScope,
-          reason: "PR merged; authorized deployment and QA steps remain"
+          reason: prMerged
+            ? "PR merged; authorized deployment and QA steps remain"
+            : "authorized deployment and QA steps remain"
         });
       }
       return {

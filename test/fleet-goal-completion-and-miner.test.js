@@ -3654,3 +3654,69 @@ test("PR #459 Round 35 regression: prose unfinished work after deploy+QA emits b
   assert.equal(vRo.verdict, "waiting");
   assert.equal(vRo.scopeRestricted, true);
 });
+
+test("PR #459 Round 36 regressions: no-PR authorized deploy advances cleanly, while local-only QA never verifies staging or production", () => {
+  // 1. Deployment-only goal with NO linked or mentioned PR advances to deploy once authorized.
+  const noPrDeployThread = {
+    key: "paseo:srv_local.r36_no_pr_deploy",
+    title: "Staging deployment",
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to staging and QA.",
+    lastAgentFull: "All checks are complete."
+  };
+  const cNoPr = deriveGoalContract(noPrDeployThread);
+  assert.equal(cNoPr.workflowKind, "ship_and_qa");
+  assert.equal(cNoPr.deployAuthorized, true);
+  const vNoPr = evaluateGoalCompletion(cNoPr, noPrDeployThread);
+  assert.equal(vNoPr.verdict, "continue_goal", "no-PR authorized ship_and_qa goal must advance to deploy");
+  assert.equal(vNoPr.nextStage, "deploy");
+
+  // Meanwhile, a PR-backed or PR-mentioning goal MUST still wait for PR merge before deploy!
+  const prMentionThread = {
+    key: "paseo:srv_local.r36_pr_mention_deploy",
+    title: "Fix & deploy",
+    agentStatus: "idle",
+    lastUserText: "Fix the bug, open a PR, merge it, deploy to staging, and QA.",
+    lastAgentFull: "All checks are complete."
+  };
+  const cPrMention = deriveGoalContract(prMentionThread);
+  const vPrMention = evaluateGoalCompletion(cPrMention, prMentionThread);
+  assert.notEqual(vPrMention.nextStage, "deploy", "PR-mentioning goal must not skip ahead to deploy without a merged PR");
+
+  // 2. Local-only QA ("QA passed cleanly on localhost." / "Local QA passed cleanly.")
+  //    MUST NOT verify a staging deployment goal!
+  const prMerged = { ref: "acme/app#1360", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const localhostQaThread = {
+    key: "paseo:srv_local.r36_localhost_qa",
+    title: "Staging deploy and QA",
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to staging and QA on staging.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on localhost."
+  };
+  const cLocalhost = deriveGoalContract(localhostQaThread, { pr: prMerged });
+  assert.equal(cLocalhost.qaConfirmed, false, "localhost QA must not set qaConfirmed for staging goal");
+  const vLocalhost = evaluateGoalCompletion(cLocalhost, localhostQaThread, { pr: prMerged });
+  assert.equal(vLocalhost.verdict, "continue_goal", "staging goal with only localhost QA must continue to staging QA");
+  assert.equal(vLocalhost.nextStage, "qa");
+
+  const localQaThread = {
+    ...localhostQaThread,
+    key: "paseo:srv_local.r36_local_qa",
+    lastAgentFull: "Deployed to staging. Local QA passed cleanly."
+  };
+  const cLocal = deriveGoalContract(localQaThread, { pr: prMerged });
+  assert.equal(cLocal.qaConfirmed, false, "'Local QA passed cleanly.' must not set qaConfirmed for staging goal");
+  const vLocal = evaluateGoalCompletion(cLocal, localQaThread, { pr: prMerged });
+  assert.equal(vLocal.verdict, "continue_goal");
+  assert.equal(vLocal.nextStage, "qa");
+
+  // Explicit staging QA DOES satisfy staging goal cleanly.
+  const stagingQaThread = {
+    ...localhostQaThread,
+    key: "paseo:srv_local.r36_staging_qa",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging."
+  };
+  const cStaging = deriveGoalContract(stagingQaThread, { pr: prMerged });
+  assert.equal(cStaging.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(cStaging, stagingQaThread, { pr: prMerged }).verdict, "verified_done");
+});

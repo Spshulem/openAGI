@@ -5927,6 +5927,7 @@ export class FleetSupervisor {
       if (verdict.verdict === "continue_goal") {
         if (!activeGoalAllowsAutoContinue) continue;
         if (this.mode !== "auto" || !allowsAutonomousPaseoAction(thread, config)) continue;
+        if (decisions.some((d) => d.threadKey === thread.key && d.action === "wait" && /^judge:\s/i.test(String(d.reason ?? "")))) continue;
         const ledger = store.ledgerFor(thread.key);
         if (isOwnerHoldActive(ledger)) {
           removeGenericGoalContinuation(thread.key);
