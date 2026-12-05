@@ -676,14 +676,18 @@ function rollbackImpactFor(rolledBackEnvs, {
   };
 }
 
+const PEER_AGENT_NOUN_SRC = String.raw`(?:agent|subagent|coordinator|(?:peer|remote[- ]?dev|other|another|helper|companion)\s+(?:agent|session|worker))`;
 const PEER_AGENT_WAIT_PATTERNS = [
-  /\b(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}(?:agent|subagent|worker|coordinator|(?:peer|remote[- ]?dev|other|another|helper|companion)\s+session)\b[^.?!\n]{0,60}\bwill\s+(?:tell|notify|ping|alert|update|message|report\s+back(?:\s+to)?|let)\s+(?:me|us)\b/i,
-  /(?<!\b(?:not|no longer|never|don['’]?t|do not|isn['’]?t|is not|stopped|won['’]?t|will not)\s+)\bwait(?:ing)?\s+(?:on|for)\s+(?:the\s+|a\s+|an\s+|another\s+|other\s+)?(?:[a-z0-9_-]+\s+){0,3}(?:agent|subagent|worker|coordinator|peer|(?:peer|remote[- ]?dev|other|another|helper|companion)\s+session)\b/i,
-  /\b(?:once|when)\s+(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}(?:agent|subagent|worker|coordinator)\s+(?:reports?|finishes?|completes?|responds?|replies?|tells?\s+me|notifies?\s+me|lets?\s+me\s+know)\b/i
+  new RegExp(String.raw`\b(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\b[^.?!\n]{0,60}\bwill\s+(?:tell|notify|ping|alert|update|message|report\s+back(?:\s+to)?|let)\s+(?:me|us)\b`, "i"),
+  new RegExp(String.raw`(?<!\b(?:not|no longer|never|don['’]?t|do not|isn['’]?t|is not|stopped|won['’]?t|will not)\s+)\bwait(?:ing)?\s+(?:on|for)\s+(?:the\s+|a\s+|an\s+|another\s+|other\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\b`, "i"),
+  new RegExp(String.raw`\b(?:once|when)\s+(?:the\s+)?(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}\s+(?:reports?|finishes?|completes?|responds?|replies?|tells?\s+me|notifies?\s+me|lets?\s+me\s+know)\b`, "i")
 ];
-const PEER_AGENT_RESOLVED_RE = /\b(?:already\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|back\s+up|no\s+longer\s+(?:waiting|blocked))\b/i;
+const PEER_AGENT_MENTION_RE = new RegExp(String.raw`\b${PEER_AGENT_NOUN_SRC}\b`, "i");
+const PEER_AGENT_RESOLVE_SUBJECT_RE = new RegExp(String.raw`\b(?:it|they|the\s+(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}|that\s+${PEER_AGENT_NOUN_SRC})\b`, "i");
+const PEER_AGENT_RESOLVE_VERB_RE = /\b(?:already\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed|came\s+back\s+up|is\s+(?:done|finished|complete(?:d)?|ready|back\s+up))\b/i;
+const PEER_AGENT_STILL_ACTIVE_RE = /\b(?:when|once|until|will|still|running|in\s+progress)\b/i;
 
-function isWaitingOnPeerAgent(text) {
+export function isWaitingOnPeerAgent(text) {
   const s = String(text ?? "").trim();
   if (!s) return false;
   const clauses = s
@@ -691,7 +695,7 @@ function isWaitingOnPeerAgent(text) {
     .map((x) => x.trim())
     .filter(Boolean);
   let lastWaitIdx = -1;
-  const mentionsPeerAgent = /\b(?:remote[- ]?dev|peer|other|another|sub-?)?\s*(?:agent|subagent|worker|coordinator)\b/i.test(s);
+  const mentionsPeerAgent = PEER_AGENT_MENTION_RE.test(s);
   for (let i = 0; i < clauses.length; i += 1) {
     const clause = clauses[i];
     if (
@@ -704,7 +708,9 @@ function isWaitingOnPeerAgent(text) {
   if (lastWaitIdx < 0) return false;
   for (let i = lastWaitIdx + 1; i < clauses.length; i += 1) {
     const after = clauses[i];
-    if (PEER_AGENT_RESOLVED_RE.test(after) && !/\b(?:when|once|until|will|still)\b/i.test(after)) {
+    if (PEER_AGENT_STILL_ACTIVE_RE.test(after)) continue;
+    if (/\bno\s+longer\s+(?:waiting|blocked)\b/i.test(after)) return false;
+    if (PEER_AGENT_RESOLVE_SUBJECT_RE.test(after) && PEER_AGENT_RESOLVE_VERB_RE.test(after)) {
       return false;
     }
   }
@@ -2821,6 +2827,7 @@ export function evaluateGoalCompletion(
   if (effectiveText && isWaitingOnPeerAgent(effectiveText)) {
     return {
       verdict: "waiting",
+      peerWait: true,
       currentStage: contract.currentStage,
       openMilestones,
       reason: "session is waiting on another agent to report back"

@@ -3278,7 +3278,7 @@ export class FleetSupervisor {
         if (
           (questionGoalDigest && currentContract.goalDigest && questionGoalDigest !== currentContract.goalDigest)
           || (questionGoalUpdatedAt && currentContract.goalUpdatedAt && questionGoalUpdatedAt !== currentContract.goalUpdatedAt)
-          || (qCreatedMs > 0 && contractGoalUpdatedMs > 0 && qCreatedMs < contractGoalUpdatedMs)
+          || (!questionGoalUpdatedAt && qCreatedMs > 0 && contractGoalUpdatedMs > 0 && qCreatedMs < contractGoalUpdatedMs)
         ) {
           return true;
         }
@@ -3299,7 +3299,7 @@ export class FleetSupervisor {
         if (
           (questionGoalDigest && liveGoalDigest && questionGoalDigest !== liveGoalDigest)
           || (questionGoalUpdatedAt && liveGoalUpdatedAt && questionGoalUpdatedAt !== liveGoalUpdatedAt)
-          || (qCreatedMs > 0 && liveGoalUpdatedMs > 0 && qCreatedMs < liveGoalUpdatedMs)
+          || (!questionGoalUpdatedAt && qCreatedMs > 0 && liveGoalUpdatedMs > 0 && qCreatedMs < liveGoalUpdatedMs)
           || (!questionGoalUpdatedAt && liveGoalUpdatedAt && currentContract && (currentContract.goalUpdatedAt ?? null) !== liveGoalUpdatedAt)
         ) {
           return true;
@@ -6107,8 +6107,12 @@ export class FleetSupervisor {
 
       // If no structured GoalContract stage fired, consult active non-advisory
       // mined owner workflow habits (e.g. after-fix verify/PR, QA bugfix loop)
-      // while honoring ActiveWork permissions, cooldowns, and Hard Red Lines.
-      if (verdict.verdict === "waiting" && contract.autoContinue && !contract.ownerStoppedContinuation && !verdict.scopeRestricted && !verdict.staleReport && activeGoalAllowsAutoContinue && this.mode === "auto" && allowsAutonomousPaseoAction(thread, config)) {
+      // while honoring ActiveWork permissions, peer-agent waits, cooldowns, and Hard Red Lines.
+      if (verdict.peerWait) {
+        removeGenericGoalContinuation(thread.key);
+        continue;
+      }
+      if (verdict.verdict === "waiting" && contract.autoContinue && !contract.ownerStoppedContinuation && !verdict.scopeRestricted && !verdict.peerWait && !verdict.staleReport && activeGoalAllowsAutoContinue && this.mode === "auto" && allowsAutonomousPaseoAction(thread, config)) {
         if (decisions.some((d) => d.threadKey === thread.key && (SENDING.has(d.action) || isJudgeOrGateWait(d)))) continue;
         const ledger = store.ledgerFor(thread.key);
         if (isOwnerHoldActive(ledger)) {
@@ -6224,13 +6228,14 @@ export class FleetSupervisor {
           config.limits.bodyMax || 220
         );
         const roundSuffix = Number(contract.continuationRound ?? 0) > 0 ? `:r${contract.continuationRound}` : "";
+        const goalVersionSuffix = contract.goalUpdatedAt ? `:v${shortHash(String(contract.goalUpdatedAt)).slice(0, 8)}` : "";
         asks.push({
           threadKey: thread.key,
           action: "ask-user",
           playbook: null,
           question: {
             kind: isMergeGate ? "ready" : "agent-ask",
-            dedupeKey: `goal-gate:${thread.key}:${verdict.ownerGate || verdict.currentStage || "blocked"}${roundSuffix}:${shortHash(verdict.blockedReason || verdict.reason || "")}${contract.goalDigest ? `:${contract.goalDigest}` : ""}`,
+            dedupeKey: `goal-gate:${thread.key}:${verdict.ownerGate || verdict.currentStage || "blocked"}${roundSuffix}:${shortHash(verdict.blockedReason || verdict.reason || "")}${contract.goalDigest ? `:${contract.goalDigest}` : ""}${goalVersionSuffix}`,
             threadKey: thread.key,
             prRef: pr?.ref ?? contract.prRef ?? null,
             title,

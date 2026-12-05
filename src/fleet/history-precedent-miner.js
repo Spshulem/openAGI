@@ -18,7 +18,8 @@ import { CONDUCTOR_CODEX_ORIGINATOR, SUPERVISOR_PREFIX, clampText, isSupervisorO
 import {
   APPROVAL_DEPENDENT_PREFIX_RE,
   APPROVAL_DEPENDENT_SUFFIX_RE,
-  hasOutstandingGoalScope
+  hasOutstandingGoalScope,
+  isWaitingOnPeerAgent
 } from "./goal-contract.js";
 import { HARD_RED_LINE_RULES, checkHardRedLine } from "./precedent-memory.js";
 import { isOwnerText } from "./sources/claude.js";
@@ -598,6 +599,7 @@ export class HistoryPrecedentMiner {
     if (!thread) return null;
     const latestText = String(thread.lastAgentFull || thread.lastAgentTail || thread.lastAgentText || "").trim();
     if (!latestText) return null;
+    if (isWaitingOnPeerAgent(latestText)) return null;
     const redLine = checkHardRedLine({ title: thread.title ?? "", body: latestText });
     if (redLine.blocked) return null;
     const ownerInstructions = collectCurrentOwnerInstructions(thread, { contract, activeGoal });

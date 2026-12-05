@@ -8022,5 +8022,185 @@ test("Round 88: store_submission PR merge gates, env-scoped rollback invalidatio
   const cPeer = deriveGoalContract(peerThread);
   const vPeer = evaluateGoalCompletion(cPeer, peerThread);
   assert.equal(vPeer.verdict, "waiting", "must wait without nudging while waiting on another agent to report back");
+  assert.equal(vPeer.peerWait, true);
   assert.match(vPeer.reason, /another agent/i);
+});
+
+test("Round 89: renewed goal gates after criteria edit get fresh non-stale identity, and peer-agent waits bypass mined-habit fallback", async (t) => {
+  // 1. P2 (PRRT_kwDOSXXJAc7AG5ge): editing only doneCriteria/acceptanceCriteria bumps goalUpdatedAt;
+  //    the renewed deploy gate MUST get a fresh dedupeKey/question ID and pass isStaleGoalGateQuestion(),
+  //    while the previous question ID remains stale!
+  const dir1 = tmpDir("openagi-r89-gate-");
+  t.after(() => fs.rmSync(dir1, { recursive: true, force: true }));
+  const thread1 = {
+    key: "paseo:srv_local.r89_renewed_gate",
+    kind: "paseo",
+    id: "r89_renewed_gate",
+    title: "Prod deploy gate",
+    cwd: "/tmp/r89",
+    repo: "org/app",
+    prRefs: ["org/app#501"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T11:00:00.000Z",
+    lastUserText: "Fix the backend bug, get PR #501 merged, then ask me before deploying to production and running QA.",
+    lastAgentAt: "2026-12-05T11:05:00.000Z",
+    lastAgentFull: "PR #501 is merged."
+  };
+  const mergedPr = {
+    ref: "org/app#501",
+    repo: "org/app",
+    number: 501,
+    state: "MERGED",
+    headOid: "def501",
+    ci: { state: "SUCCESS", failing: [], pending: [] }
+  };
+  let clk = Date.parse("2026-12-05T11:10:00.000Z");
+  const sup1 = new FleetSupervisor({
+    dataDir: dir1,
+    config: { mode: "auto", push: "none", historyMiner: { enabled: false }, decisionsGate: { enabled: false } },
+    deps: {
+      now: () => clk,
+      skipHistoryMine: true,
+      readThreads: async () => [thread1],
+      fetchPrStates: async () => new Map([[mergedPr.ref, mergedPr]]),
+      deliver: async () => ({ status: "sent", route: "paseo-send", detail: "sent" })
+    }
+  });
+  const tracked1 = sup1.activeWork.trackWork({
+    threadKey: thread1.key,
+    repo: "org/app",
+    prRef: mergedPr.ref,
+    goal: "Fix the backend bug, get PR #501 merged, then ask me before deploying to production and running QA.",
+    doneCriteria: "Production health check returns 200."
+  });
+  const trackedId = tracked1?.item?.id ?? tracked1?.work?.id ?? tracked1?.id;
+  assert.ok(trackedId);
+  const asks1 = [];
+  const decisions1 = [];
+  sup1.processGoalCompletionContracts({
+    items: [{ thread: thread1, pr: mergedPr, classified: { state: "idle-no-pr" } }],
+    decisions: decisions1,
+    asks: asks1,
+    askedThreadKeys: new Set(),
+    prs: new Map([[mergedPr.ref, mergedPr]]),
+    started: clk
+  });
+  assert.equal(asks1.length, 1);
+  const q1 = sup1.store.upsertQuestion(asks1[0].question);
+  assert.ok(q1?.id);
+  assert.equal(sup1.isStaleGoalGateQuestion(q1, thread1.key), false);
+
+  // Advance clock & edit ONLY doneCriteria (same goal text / same goalDigest, newer goalUpdatedAt).
+  clk += 5 * 60_000;
+  sup1.activeWork.trackWork({
+    id: trackedId,
+    threadKey: thread1.key,
+    repo: "org/app",
+    prRef: mergedPr.ref,
+    goal: "Fix the backend bug, get PR #501 merged, then ask me before deploying to production and running QA.",
+    doneCriteria: "Production health check returns 200 and smoke test passes."
+  });
+  // Old gate is now stale!
+  assert.equal(sup1.isStaleGoalGateQuestion(q1, thread1.key), true, "pre-edit gate must become stale immediately after doneCriteria edit");
+
+  const asks2 = [];
+  sup1.processGoalCompletionContracts({
+    items: [{ thread: thread1, pr: mergedPr, classified: { state: "idle-no-pr" } }],
+    decisions: [],
+    asks: asks2,
+    askedThreadKeys: new Set(),
+    prs: new Map([[mergedPr.ref, mergedPr]]),
+    started: clk
+  });
+  assert.equal(asks2.length, 1);
+  assert.notEqual(asks2[0].question.dedupeKey, asks1[0].question.dedupeKey, "renewed goal gate must have a fresh dedupeKey for the new goalUpdatedAt");
+  const q2 = sup1.store.upsertQuestion(asks2[0].question);
+  assert.ok(q2?.id);
+  assert.notEqual(q2.id, q1.id, "renewed goal gate must get a fresh question ID");
+  assert.equal(sup1.isStaleGoalGateQuestion(q2, thread1.key), false, "renewed goal gate bound to the edited criteria must NOT be flagged stale");
+
+  // 2. P2 (PRRT_kwDOSXXJAc7AG5gh): peer-agent wait MUST suppress mined_finish_full_goal fallback!
+  const dir2 = tmpDir("openagi-r89-peer-habit-");
+  const home2 = tmpDir("openagi-r89-home-");
+  t.after(() => {
+    fs.rmSync(dir2, { recursive: true, force: true });
+    fs.rmSync(home2, { recursive: true, force: true });
+  });
+  const codexDir = path.join(home2, ".codex", "sessions", "2026", "12", "05");
+  fs.mkdirSync(codexDir, { recursive: true });
+  for (const sid of ["89111111-aaaa-bbbb-cccc-111111111111", "89222222-aaaa-bbbb-cccc-222222222222"]) {
+    fs.writeFileSync(path.join(codexDir, `rollout-${sid}.jsonl`), [
+      JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Finished the refresh. E3 has not started." } }),
+      JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Please continue and finish the full goal including E3." } })
+    ].join("\n") + "\n");
+  }
+  const peerTrainingThread = {
+    key: "paseo:srv_local.r89_peer_training",
+    kind: "paseo",
+    id: "r89_peer_training",
+    title: "Training run E3",
+    cwd: "/tmp/train",
+    repo: "org/ml",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Run training milestones E1, E2, and E3 to completion.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Finished the refresh. E3 has not started. Waiting for the infrastructure agent to report back."
+  };
+  const sup2 = new FleetSupervisor({
+    dataDir: dir2,
+    config: {
+      mode: "auto",
+      push: "none",
+      paths: { home: home2 },
+      decisionsGate: { enabled: false }
+    },
+    deps: {
+      now: () => Date.parse("2026-12-05T11:30:00.000Z"),
+      readThreads: async () => [peerTrainingThread],
+      fetchPrStates: async () => new Map(),
+      deliver: async () => ({ status: "sent", route: "paseo-send", detail: "sent" })
+    }
+  });
+  sup2.minePrecedentHistory({ force: true, minSessions: 2 });
+  const decisionsPeer = [];
+  const asksPeer = [];
+  sup2.processGoalCompletionContracts({
+    items: [{ thread: peerTrainingThread, pr: null, classified: { state: "idle-no-pr" } }],
+    decisions: decisionsPeer,
+    asks: asksPeer,
+    askedThreadKeys: new Set(),
+    prs: new Map(),
+    started: Date.parse("2026-12-05T11:30:00.000Z")
+  });
+  assert.equal(decisionsPeer.length, 0, "peer-agent wait must block mined_finish_full_goal habit fallback from queuing a continuation");
+  assert.equal(asksPeer.length, 0);
+
+  // Also verify unrelated completion after peer handoff stays a peer wait, while unqualified build worker does not.
+  assert.equal(
+    evaluateGoalCompletion(
+      deriveGoalContract({
+        ...peerTrainingThread,
+        lastAgentFull: "Still blocked on BuildBot3. The remote-dev agent will tell me when disk is freed. Implementation completed; the cleanup is still running."
+      }),
+      {
+        ...peerTrainingThread,
+        lastAgentFull: "Still blocked on BuildBot3. The remote-dev agent will tell me when disk is freed. Implementation completed; the cleanup is still running."
+      }
+    ).peerWait,
+    true
+  );
+  assert.notEqual(
+    evaluateGoalCompletion(
+      deriveGoalContract({
+        ...peerTrainingThread,
+        lastAgentFull: "Finished the refresh. E3 has not started. Waiting for a worker to pick up the queued build."
+      }),
+      {
+        ...peerTrainingThread,
+        lastAgentFull: "Finished the refresh. E3 has not started. Waiting for a worker to pick up the queued build."
+      }
+    ).peerWait,
+    true
+  );
 });
