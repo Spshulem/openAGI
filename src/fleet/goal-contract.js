@@ -92,6 +92,7 @@ const STAGING_DEPLOYED_EVIDENCE_RE = new RegExp(
   "i"
 );
 const DEPLOY_NOT_STARTED_RE = /\b(?:deploy(?:ment)?\s+(?:has\s+not\s+started|hasn['’]?t\s+started|never\s+started|not\s+(?:yet\s+)?(?:started|done|run|completed))|(?:has|have|was|is)\s+not\s+(?:yet\s+)?been\s+(?:re)?deployed|not\s+(?:yet\s+)?deployed|qa\s+passed\s+locally|tested\s+locally\s+only)\b/i;
+const DEPLOY_ROLLED_BACK_RE = /\b(?:rolled\s+back(?:\s+(?:to|the|staging|prod(?:uction)?|deployment|release|build|version))?|reverted\s+(?:the\s+)?(?:deploy(?:ment)?|release|build|staging|prod(?:uction)?)|rollback\s+(?:completed|succeeded|executed|triggered|performed|done))\b/i;
 const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|qa\s+(?:found|caught|hit)\s+(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)|verified\s+(?:end[- ]to[- ]end|on\s+staging|on\s+prod(?:uction)?|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
 const STAGING_OR_LOCAL_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:staging|local(?:host)?)|staging\s+qa|local(?:ly)?\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:locally|on\s+staging|in\s+staging|on\s+local(?:host)?|in\s+local(?:host)?))\b/i;
 const LOCAL_ONLY_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+local(?:host)?|local(?:ly)?\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:locally|on\s+local(?:host)?|in\s+local(?:host)?))\b/i;
@@ -103,7 +104,10 @@ const GLOBAL_ROLLOUT_DONE_RE = /\b(?:enabled|turned\s+on|rolled\s+out)\s+(?:the\
 const GLOBAL_ROLLOUT_NEGATED_PREFIX_RE = /\b(?:not(?:\s+yet)?|hasn['’]?t|haven['’]?t|wasn['’]?t|isn['’]?t|aren['’]?t|won['’]?t|didn['’]?t|never|cannot|can['’]?t|awaiting|pending|ready\s+to|before|still\s+needs?\s+to|needs?\s+(?:owner\s+)?(?:approval|sign-?off)|should\s+not|will\s+not)\b/i;
 const PUBLIC_STORE_INTENT_RE = /\b(?:app\s+store(?!\s+connect\b)|play\s+store|slack\s+(?:marketplace|app\s+directory|submission)|resubmit\s+(?:your\s+)?app|(?:submit|resubmit)\s+(?:(?:the|our|this)\s+)?(?:app\s+|build\s+|package\s+)?(?:for|to)\s+(?:(?:app\s+store|play\s+store|google\s+play|slack|store)\s+)?review|waiting\s+for\s+review)\b/i;
 const INTERNAL_TESTFLIGHT_ONLY_RE = /\b(?:testflight\s+only|internal\s+(?:testing|distribution|beta)\s+only|for\s+internal\s+testing\s+only)\b/i;
-const PUBLIC_STORE_SUBMITTED_RE = /\b(?:waiting\s+for\s+review|submitted\s+(?:for|to)\s+(?:app\s+store|play\s+store|slack)\s*review|submitted\s+for\s+review|resubmitted\s+(?:to|for)\s+(?:slack|app\s+store|play\s+store))\b/i;
+const EXPLICIT_STORE_SUBMITTED_RE = /\b(?:submitted\s+(?:for|to)\s+(?:app\s+store|play\s+store|google\s+play|slack|store)\s*(?:review|submission)?|resubmitted\s+(?:to|for)\s+(?:slack|app\s+store|play\s+store|google\s+play|store))\b/i;
+const PUBLIC_STORE_SUBMITTED_RE = /\b(?:waiting\s+for\s+(?:(?:app\s+store|play\s+store|google\s+play|slack|store|app)\s+)?review|submitted\s+(?:for|to)\s+(?:(?:app\s+store|play\s+store|google\s+play|slack|store|app)\s+)?review|resubmitted\s+(?:to|for)\s+(?:slack|app\s+store|play\s+store|google\s+play|store))\b/i;
+const CODE_REVIEW_SUBJECT_RE = /\b(?:pr\s*#?\d+|pull\s+request|code\s+(?:changes?|diff|review)|commit|branch|patch|mr\s*!?\d+|merge\s+request)\b/i;
+const STORE_SUBMISSION_CONTEXT_RE = /\b(?:app\s+store(?:\s+connect)?|play\s+store|google\s+play|slack(?:\s+(?:marketplace|app\s+directory))?|testflight|store\s+(?:review|submission|listing)|submission|build\b|binary|ipa|apk|aab|app\s+review|version\s+\d+(?:\.\d+)+)\b/i;
 const TESTFLIGHT_UPLOAD_VALID_RE = /\buploaded\s+to\s+testflight\b[^.!?\n]{0,80}\b(?:valid|ready|distributed|internal)\b/i;
 const TESTFLIGHT_UPLOAD_INVALID_RE = /\b(?:processing\s+failed|build\s+(?:is\s+)?(?:invalid|rejected|expired|missing\s+compliance|failed\s+processing)|invalid\s+binary|not\s+(?:yet\s+)?(?:valid|ready(?:\s+for\s+(?:internal\s+)?testing)?)|failed\s+to\s+(?:process|distribute)|unavailable\s+for\s+testing)\b/i;
 const SUBMISSION_PREP_INCOMPLETE_RE = /\b(?:jobs?\s+were\s+skipped|no\s+(?:retry\s+)?upload\s+occurred|screenshots?\s+(?:are\s+)?(?:missing|not\s+(?:yet\s+)?(?:captured|updated|uploaded))|archive\s+(?:was\s+)?skipped|upload\s+(?:was\s+)?skipped|has\s+not\s+been\s+uploaded)\b/i;
@@ -406,6 +410,36 @@ function sentenceHasQaFailure(sentence) {
   if (analyzePassFractions(s).hasPartial) return true;
   if (FAILED_SCENARIO_RE.test(s) && !ZERO_FAILED_SCENARIO_RE.test(s)) return true;
   return false;
+}
+
+function hasPublicStoreSubmittedEvidence(text) {
+  const s = String(text ?? "");
+  if (!s) return false;
+  const sentences = s.split(/\r?\n|(?<=[.!?])\s+/).map((x) => x.trim()).filter(Boolean);
+  const hasStoreContext = STORE_SUBMISSION_CONTEXT_RE.test(s);
+  return sentences.some((sentence) => {
+    if (hasAffirmativeSentenceMatch(sentence, EXPLICIT_STORE_SUBMITTED_RE)) return true;
+    if (!hasAffirmativeSentenceMatch(sentence, PUBLIC_STORE_SUBMITTED_RE)) return false;
+    if (CODE_REVIEW_SUBJECT_RE.test(sentence)) return false;
+    return hasStoreContext || STORE_SUBMISSION_CONTEXT_RE.test(sentence);
+  });
+}
+
+function isDeploymentRolledBack(text, targetDeployRe = DEPLOYED_EVIDENCE_RE) {
+  const s = String(text ?? "");
+  if (!s || !DEPLOY_ROLLED_BACK_RE.test(s)) return false;
+  const clauses = s.split(/\r?\n|(?<=[.!?])\s+|;\s*/).map((c) => c.trim()).filter(Boolean);
+  let lastRollbackIdx = -1;
+  let lastDeployIdx = -1;
+  for (let i = 0; i < clauses.length; i += 1) {
+    const clause = clauses[i];
+    if (hasAffirmativeSentenceMatch(clause, DEPLOY_ROLLED_BACK_RE)) {
+      lastRollbackIdx = i;
+    } else if (hasAffirmativeSentenceMatch(clause, targetDeployRe) && !DEPLOY_NOT_STARTED_RE.test(clause)) {
+      lastDeployIdx = i;
+    }
+  }
+  return lastRollbackIdx >= 0 && lastRollbackIdx >= lastDeployIdx;
 }
 
 function hasUnresolvedQaBugsIn(text) {
@@ -1309,14 +1343,23 @@ export function deriveGoalContract(
   // requested target environment, verified deploy/build identity, and PR head
   // so staging-only verification never closes a production-deploy goal and any
   // redeploy or new PR head invalidates cached QA until re-verified.
+  const deployRolledBackAnyNow = !reportStaleForCurrentContext && isDeploymentRolledBack(latestReport, DEPLOYED_EVIDENCE_RE);
+  const deployRolledBackTargetNow = !reportStaleForCurrentContext && isDeploymentRolledBack(
+    latestReport,
+    requiresProdDeploy ? PROD_DEPLOYED_EVIDENCE_RE : (requiresStagingDeploy ? STAGING_DEPLOYED_EVIDENCE_RE : DEPLOYED_EVIDENCE_RE)
+  );
+  const deployRolledBackNow = deployRolledBackAnyNow || deployRolledBackTargetNow;
   const deployedAnyNow = !reportStaleForCurrentContext
+    && !deployRolledBackNow
     && hasAffirmativeSentenceMatch(latestReport, DEPLOYED_EVIDENCE_RE)
     && !DEPLOY_NOT_STARTED_RE.test(latestReport);
   const deployedProdNow = !reportStaleForCurrentContext
+    && !deployRolledBackNow
     && hasAffirmativeSentenceMatch(latestReport, PROD_DEPLOYED_EVIDENCE_RE)
     && !DEPLOY_NOT_STARTED_RE.test(latestReport)
     && !/\bprod(?:uction)?\s+deploy(?:ment)?\s+(?:has\s+not|hasn['’]?t|not\s+yet)\b/i.test(latestReport);
   const deployedStagingNow = !reportStaleForCurrentContext
+    && !deployRolledBackNow
     && hasAffirmativeSentenceMatch(latestReport, STAGING_DEPLOYED_EVIDENCE_RE)
     && !DEPLOY_NOT_STARTED_RE.test(latestReport);
   const deployedNow = requiresProdDeploy
@@ -1325,7 +1368,7 @@ export function deriveGoalContract(
   const prHeadChangedSinceDeploy = Boolean(
     !goalChanged && prHead && existingContract?.deployedPrHead && prHead !== existingContract.deployedPrHead
   );
-  const deployedEnv = (DEPLOY_NOT_STARTED_RE.test(latestReport) || reportPreDatesPrHead || goalChanged || prHeadChangedSinceDeploy)
+  const deployedEnv = (DEPLOY_NOT_STARTED_RE.test(latestReport) || deployRolledBackNow || reportPreDatesPrHead || goalChanged || prHeadChangedSinceDeploy)
     ? (deployedStagingNow ? (deployedProdNow && requiresProdDeploy ? "prod" : "staging") : (deployedProdNow ? "prod" : (deployedAnyNow ? "staging" : null)))
     : (deployedStagingNow && requiresStagingDeploy
       ? "staging"
@@ -1336,7 +1379,7 @@ export function deriveGoalContract(
           : (pr?.state === "OPEN" ? null : (existingContract?.deployedEnv ?? null)))));
   const envSatisfiesDeployTarget = (!requiresProdDeploy || deployedEnv === "prod")
     && (!requiresStagingDeploy || deployedEnv === "staging");
-  const deployedConfirmed = (DEPLOY_NOT_STARTED_RE.test(latestReport) || reportPreDatesPrHead || !envSatisfiesDeployTarget || (prHeadChangedSinceDeploy && !deployedNow))
+  const deployedConfirmed = (DEPLOY_NOT_STARTED_RE.test(latestReport) || deployRolledBackNow || reportPreDatesPrHead || !envSatisfiesDeployTarget || (prHeadChangedSinceDeploy && !deployedNow))
     ? false
     : Boolean(deployedNow || (!goalChanged && existingContract?.deployedConfirmed && pr?.state !== "OPEN"));
   const deployedPrHead = deployedConfirmed
@@ -1345,7 +1388,7 @@ export function deriveGoalContract(
   const qaNotStartedNow = !reportStaleForCurrentContext && QA_NOT_STARTED_RE.test(latestReport);
   const qaUnresolvedNow = !reportStaleForCurrentContext && hasUnresolvedQaBugsIn(latestReport);
   const requiresProdTarget = Boolean(requiresProdDeploy || requiresProdQa);
-  const qaPassCheckNow = !reportStaleForCurrentContext && !qaNotStartedNow && !qaUnresolvedNow
+  const qaPassCheckNow = !reportStaleForCurrentContext && !deployRolledBackNow && !qaNotStartedNow && !qaUnresolvedNow
     ? detectTargetEnvQaPass(latestReport, {
       requiresProdDeploy: requiresProdTarget,
       requiresStagingQa,
@@ -1355,7 +1398,7 @@ export function deriveGoalContract(
   const qaPassedNow = qaPassCheckNow.passed;
   const currentDeployMarker = deployedNow
     ? shortHash(JSON.stringify({ prHead, at: reportAt ?? null, report: latestReport.slice(0, 300) }))
-    : (goalChanged || reportPreDatesPrHead || prHeadChangedSinceDeploy ? null : (existingContract?.lastDeployMarker ?? null));
+    : (goalChanged || deployRolledBackNow || reportPreDatesPrHead || prHeadChangedSinceDeploy ? null : (existingContract?.lastDeployMarker ?? null));
   const prHeadChangedSinceQa = Boolean(
     !goalChanged && prHead && existingContract?.qaVerifiedPrHead && prHead !== existingContract.qaVerifiedPrHead
   );
@@ -1372,7 +1415,7 @@ export function deriveGoalContract(
     && (!requiresProdTarget || prevQaEnv === "prod")
     && (!requiresStagingQa || prevQaEnv === "staging")
   );
-  const qaConfirmed = (qaNotStartedNow || qaUnresolvedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN" || prHeadChangedSinceQa || prHeadChangedSinceDeploy || redeployedWithoutQa || reportStaleForCurrentContext)
+  const qaConfirmed = (qaNotStartedNow || qaUnresolvedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || deployRolledBackNow || pr?.state === "OPEN" || prHeadChangedSinceQa || prHeadChangedSinceDeploy || redeployedWithoutQa || reportStaleForCurrentContext)
     ? false
     : Boolean((qaPassedNow && deploySatisfiedForQa) || (!goalChanged && prevQaSatisfiesEnv && deploySatisfiedForQa));
   const qaVerifiedEnv = qaConfirmed
@@ -1384,16 +1427,16 @@ export function deriveGoalContract(
   const qaVerifiedPrHead = qaConfirmed
     ? (qaPassedNow ? (prHead ?? existingContract?.qaVerifiedPrHead ?? null) : (existingContract?.qaVerifiedPrHead ?? null))
     : null;
-  const globalRolloutNow = !reportStaleForCurrentContext && hasAffirmativeSentenceMatch(latestReport, GLOBAL_ROLLOUT_DONE_RE);
+  const globalRolloutNow = !reportStaleForCurrentContext && !deployRolledBackNow && hasAffirmativeSentenceMatch(latestReport, GLOBAL_ROLLOUT_DONE_RE);
   const globalRolloutNegatedNow = !reportStaleForCurrentContext && GLOBAL_ROLLOUT_DONE_RE.test(latestReport) && !globalRolloutNow;
-  const globalRolloutConfirmed = (goalChanged || globalRolloutNegatedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN" || prHeadChangedSinceQa || prHeadChangedSinceDeploy || redeployedWithoutQa || reportStaleForCurrentContext)
+  const globalRolloutConfirmed = (goalChanged || globalRolloutNegatedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || deployRolledBackNow || pr?.state === "OPEN" || prHeadChangedSinceQa || prHeadChangedSinceDeploy || redeployedWithoutQa || reportStaleForCurrentContext)
     ? false
     : Boolean((globalRolloutNow && deploySatisfiedForQa && qaConfirmed) || (existingContract?.globalRolloutConfirmed && deploySatisfiedForQa && qaConfirmed));
   const publicStoreSubmittedNow = !reportStaleForCurrentContext
     && !SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport)
     && !SUBMISSION_UNSUBMITTED_RE.test(latestReport)
     && !SUBMISSION_AWAITS_OWNER_SIGNOFF_RE.test(latestReport)
-    && hasAffirmativeSentenceMatch(latestReport, PUBLIC_STORE_SUBMITTED_RE);
+    && hasPublicStoreSubmittedEvidence(latestReport);
   const internalUploadValidNow = !reportStaleForCurrentContext
     && !SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport)
     && !SUBMISSION_UNSUBMITTED_RE.test(latestReport)
@@ -1960,14 +2003,14 @@ export function evaluateGoalCompletion(
       && !SUBMISSION_AWAITS_OWNER_SIGNOFF_RE.test(effectiveText)
       && !TESTFLIGHT_UPLOAD_INVALID_RE.test(effectiveText)
       && (
-        hasAffirmativeSentenceMatch(effectiveText, PUBLIC_STORE_SUBMITTED_RE)
+        hasPublicStoreSubmittedEvidence(effectiveText)
         || (
           !Boolean(contract.requiresPublicStoreReview || (!contract.testflightOnly && PUBLIC_STORE_INTENT_RE.test(`${contract.goal ?? ""} ${contract.doneCriteria ?? ""}`)))
           && hasAffirmativeSentenceMatch(effectiveText, TESTFLIGHT_UPLOAD_VALID_RE)
         )
       ));
   if (contract.workflowKind === "store_submission" && effectiveText) {
-    const publicStoreSubmitted = hasAffirmativeSentenceMatch(effectiveText, PUBLIC_STORE_SUBMITTED_RE);
+    const publicStoreSubmitted = hasPublicStoreSubmittedEvidence(effectiveText);
     const testflightInvalid = TESTFLIGHT_UPLOAD_INVALID_RE.test(effectiveText);
     const testflightValid = !testflightInvalid && hasAffirmativeSentenceMatch(effectiveText, TESTFLIGHT_UPLOAD_VALID_RE);
     const prepIncomplete = SUBMISSION_PREP_INCOMPLETE_RE.test(effectiveText) || testflightInvalid;
@@ -2095,6 +2138,10 @@ export function evaluateGoalCompletion(
       : false;
     const deployNotStarted = Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText);
     const targetDeployRe = contract.requiresProdDeploy ? PROD_DEPLOYED_EVIDENCE_RE : DEPLOYED_EVIDENCE_RE;
+    const deployRolledBack = !reportStaleForCurrentContext && Boolean(effectiveText) && (
+      isDeploymentRolledBack(effectiveText, DEPLOYED_EVIDENCE_RE)
+      || isDeploymentRolledBack(effectiveText, targetDeployRe)
+    );
     const prodDeployNegated = Boolean(
       contract.requiresProdDeploy
       && effectiveText
@@ -2106,6 +2153,7 @@ export function evaluateGoalCompletion(
       && hasAffirmativeSentenceMatch(effectiveText, PROD_DEPLOYED_EVIDENCE_RE)
       && !hasAffirmativeSentenceMatch(effectiveText, STAGING_DEPLOYED_EVIDENCE_RE);
     const deployedNow = !reportStaleForCurrentContext
+      && !deployRolledBack
       && Boolean(effectiveText)
       && hasAffirmativeSentenceMatch(effectiveText, targetDeployRe)
       && !deployedProdOnlyForStaging
@@ -2117,6 +2165,7 @@ export function evaluateGoalCompletion(
       pr?.headOid && contract.deployedPrHead && pr.headOid !== contract.deployedPrHead && !deployedNow
     );
     const deployed = !reportStaleForCurrentContext
+      && !deployRolledBack
       && !deployStaleForPrHead
       && envMatchesTarget
       && (Boolean(contract.deployedConfirmed) || deployedNow)
@@ -2127,6 +2176,7 @@ export function evaluateGoalCompletion(
     const evalRequiresProdQa = Boolean(contract.requiresProdDeploy || contract.requiresProdQa);
     const evalRequiresStagingQa = Boolean(contract.requiresStagingQa && !evalRequiresProdQa);
     const qaPassedNow = !reportStaleForCurrentContext
+      && !deployRolledBack
       && Boolean(effectiveText)
       && hasTargetEnvQaPass(effectiveText, { requiresProdDeploy: evalRequiresProdQa, requiresStagingQa: evalRequiresStagingQa })
       && !qaNotStarted
@@ -2138,6 +2188,7 @@ export function evaluateGoalCompletion(
     const qaEnvMatchesTarget = (!evalRequiresProdQa || !contract.qaVerifiedEnv || contract.qaVerifiedEnv === "prod")
       && (!evalRequiresStagingQa || !contract.qaVerifiedEnv || contract.qaVerifiedEnv === "staging");
     const qaVerified = !reportStaleForCurrentContext
+      && !deployRolledBack
       && (qaPassedNow || (Boolean(contract.qaConfirmed) && qaEnvMatchesTarget && !freshDeployUnverified))
       && !qaNotStarted
       && !hasUnresolvedQaBugs;
@@ -2274,6 +2325,21 @@ export function evaluateGoalCompletion(
           openMilestones,
           reason: "deployment held under owner's read-only / report-only scope"
         };
+      }
+      // Hold deployment until unresolved build/lint/typecheck/test verification
+      // prerequisites recover — never advance straight to `deploy` while
+      // required verification checks are explicitly failing.
+      const openVerificationMilestones = openMilestones.filter((m) => Boolean(m.verificationFailure));
+      if (hasUnresolvedTestsInShipping || openVerificationMilestones.length > 0) {
+        return makeContinuationOrEscalate(contract, {
+          currentStage: "implement_and_verify",
+          nextStage: "implement_and_verify",
+          openMilestones: openVerificationMilestones,
+          maxContinuations,
+          localOnlyScope,
+          reportOnlyScope,
+          reason: "required build/test verification is still failing and must pass before deploying"
+        });
       }
       if (deployPermittedForTarget) {
         return makeContinuationOrEscalate(contract, {

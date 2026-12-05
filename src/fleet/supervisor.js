@@ -7457,19 +7457,38 @@ export class FleetSupervisor {
         if (String(question.dedupeKey ?? "").startsWith("failover-blocked:")) this.store.setFailoverIntent(key, { status: "owner-approved" });
       }
       const answerStr = String(answer ?? "");
-      const deployDenied = /\b(?:(?:do\s+not|don['’]?t|never|not(?:\s+yet)?|without|hold(?:\s+off\s+on)?|skip|avoid|cancel|deny|reject)\s+(?:[a-z]+\s+){0,3}(?:deploy(?:ing|ment)?|ship(?:ping)?|promote|release)|no\s+(?:deploy(?:ment)?|ship(?:ping)?|prod(?:uction)?\s+deploy(?:ment)?))\b/i.test(answerStr);
-      const prodDeployDenied = deployDenied || /\b(?:staging\s+only|only\s+(?:to\s+)?staging|(?:not|never|do\s+not|don['’]?t|without|hold(?:\s+off\s+on)?|skip|no)\s+(?:deploy(?:ing)?\s+)?(?:to\s+)?prod(?:uction)?)\b/i.test(answerStr);
-      const nonDeployContinueAffirmative = /\b(?:resume|unblocked|keep\s+going|continue|retry|enable|submit|yes|go|approve)\b/i.test(answerStr)
-        && !/\b(?:do\s+not|don['’]?t|never|not\s+to)\s+(?:resume|keep\s+going|continue|retry|enable|submit|go|approve)\b/i.test(answerStr);
-      const deployAffirmative = !deployDenied && /\bdeploy\b/i.test(answerStr);
+      const approvalNegatedPrefixRe = /\b(?:do\s+not|don['’]?t|never|not(?:\s+(?:yet|ready|able|going|willing))?(?:\s+to)?|cannot|can['’]?t|couldn['’]?t|won['’]?t|will\s+not|wouldn['’]?t|would\s+not|shouldn['’]?t|should\s+not|unable\s+to|refus(?:e|ing)\s+to|declin(?:e|ing)\s+to|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:to|before|on|for)|defer(?:ring)?|delay(?:ing)?|postpon(?:e|ing)|block(?:ing)?|prevent(?:ing)?|stop(?:ping)?|skip(?:ping)?|avoid(?:ing)?|cancel(?:ling|ing)?|deny(?:ing)?|reject(?:ing)?|no)\b/i;
+      const answerClauses = answerStr
+        .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|although|while)\b\s*/i)
+        .map((c) => c.trim())
+        .filter(Boolean);
+      const hasAffirmativeClause = (targetRe) => answerClauses.some((clause) => {
+        const m = targetRe.exec(clause);
+        if (!m) return false;
+        const before = clause.slice(0, m.index);
+        return !approvalNegatedPrefixRe.test(before);
+      });
+      const deployDenied = answerClauses.some((clause) => {
+        const m = /\b(?:deploy(?:ing|ment)?|ship(?:ping)?|promote|release|approv(?:e|ing|al))\b/i.exec(clause);
+        if (m && approvalNegatedPrefixRe.test(clause.slice(0, m.index))) return true;
+        return /\bno\s+(?:deploy(?:ment)?|ship(?:ping)?|prod(?:uction)?\s+deploy(?:ment)?|approval)\b/i.test(clause);
+      });
+      const prodDeployDenied = deployDenied || answerClauses.some((clause) => {
+        if (/\b(?:staging\s+only|only\s+(?:to\s+)?staging)\b/i.test(clause)) return true;
+        const m = /\bprod(?:uction)?\b/i.exec(clause);
+        return Boolean(m && approvalNegatedPrefixRe.test(clause.slice(0, m.index)));
+      });
+      const nonDeployContinueAffirmative = hasAffirmativeClause(/\b(?:resume|unblocked|keep\s+going|continue|retry|enable|submit|yes|go|approv(?:e|ed))\b/i);
+      const deployAffirmative = !deployDenied && hasAffirmativeClause(/\bdeploy(?:ing|ment)?\b/i);
+      const hardRefusal = /\b(?:pause|stop|skip|later|no|dismiss|hold|keep\s+staged|cannot|can['’]?t|won['’]?t|unable\s+to|refus(?:e|ing)|declin(?:e|ing)|defer(?:ring)?|postpon(?:e|ing)|not\s+(?:yet|ready))\b/i.test(answerStr);
       if (
         (Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:"))
         && (deployAffirmative || nonDeployContinueAffirmative)
-        && !/\b(?:pause|stop|skip|later|no|dismiss|hold|keep\s+staged)\b/i.test(answerStr)
+        && !hardRefusal
       ) {
         this.store.resetAttempts(key);
         this.store.resetContinuationBudgets(key);
-        const authorizeDeploy = !deployDenied && (question.meta?.ownerGate === "deploy_approval" || /\bdeploy\b/i.test(answerStr));
+        const authorizeDeploy = !deployDenied && (question.meta?.ownerGate === "deploy_approval" || deployAffirmative);
         const authorizeProdDeploy = authorizeDeploy && !prodDeployDenied && /\bprod(?:uction)?\b/i.test(answerStr);
         this.goalContracts?.resetContinuations?.(key, {
           authorizeDeploy,

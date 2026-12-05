@@ -5608,3 +5608,111 @@ test("PR #459 Round 63 regressions: versioned staging deploy stays staging-scope
   assert.equal(ms3?.verificationFailure, undefined);
   assert.equal(evaluateGoalCompletion(cbf3, bFail3).verdict, "verified_done");
 });
+
+test("PR #459 Round 64 regressions: store review-waiting rejects code review, rollback invalidates deploy/QA, failing verification holds deploy, and applyOverride rejects negated approvals", async (t) => {
+  // 1. P2: "PR #12 opened and waiting for review." / "The code changes are waiting for review." must NOT satisfy storeSubmissionConfirmed!
+  const storeCodeReview = {
+    key: "paseo:srv_local.r64_store_code_review",
+    title: "Submit app",
+    agentStatus: "idle",
+    lastUserText: "Submit the app to the App Store for review.",
+    lastAgentFull: "PR #12 opened and waiting for review."
+  };
+  const cStoreCr = deriveGoalContract(storeCodeReview);
+  assert.equal(cStoreCr.storeSubmissionConfirmed, false, "PR waiting for review must not satisfy storeSubmissionConfirmed");
+  assert.notEqual(evaluateGoalCompletion(cStoreCr, storeCodeReview).verdict, "verified_done");
+
+  const tfCodeReview = {
+    key: "paseo:srv_local.r64_tf_code_review",
+    title: "Internal TestFlight",
+    agentStatus: "idle",
+    lastUserText: "Upload build to TestFlight for internal testing only.",
+    lastAgentFull: "The code changes are waiting for review."
+  };
+  const cTfCr = deriveGoalContract(tfCodeReview);
+  assert.equal(cTfCr.storeSubmissionConfirmed, false);
+  assert.notEqual(evaluateGoalCompletion(cTfCr, tfCodeReview).verdict, "verified_done");
+
+  // 2. P2: "Rolled back to the previous build." invalidates earlier deployedConfirmed & qaConfirmed!
+  const prMerged = { ref: "acme/app#640", state: "MERGED", headOid: "r64_sha_1", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const rbThread1 = {
+    key: "paseo:srv_local.r64_rollback",
+    title: "Ship staging",
+    prRefs: ["acme/app#640"],
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to staging and QA the new build.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging."
+  };
+  const cRb1 = deriveGoalContract(rbThread1, { pr: prMerged });
+  assert.equal(cRb1.deployedConfirmed, true);
+  assert.equal(cRb1.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(cRb1, rbThread1, { pr: prMerged }).verdict, "verified_done");
+
+  const rbThread2 = {
+    ...rbThread1,
+    lastAgentAt: "2026-12-05T10:15:00.000Z",
+    lastAgentFull: "Rolled back to the previous build."
+  };
+  const cRb2 = deriveGoalContract(rbThread2, { pr: prMerged, existingContract: cRb1 });
+  assert.equal(cRb2.deployedConfirmed, false, "rollback must invalidate deployedConfirmed");
+  assert.equal(cRb2.qaConfirmed, false, "rollback must invalidate build-bound qaConfirmed");
+  const vRb2 = evaluateGoalCompletion(cRb2, rbThread2, { pr: prMerged });
+  assert.notEqual(vRb2.verdict, "verified_done");
+  assert.equal(vRb2.nextStage, "deploy");
+
+  // 3. P1: Failing build/unit tests on merged PR MUST hold deployment and drive implement_and_verify first!
+  const failingPrereq = {
+    key: "paseo:srv_local.r64_hold_deploy_until_tests",
+    title: "Deploy backend",
+    prRefs: ["acme/app#640"],
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to production and QA, but only after the build and unit tests pass.",
+    lastAgentFull: "PR #640 merged. Build failed. Unit tests are failing."
+  };
+  const cFailPre = deriveGoalContract(failingPrereq, { pr: prMerged });
+  const vFailPre = evaluateGoalCompletion(cFailPre, failingPrereq, { pr: prMerged });
+  assert.equal(vFailPre.verdict, "continue_goal");
+  assert.equal(vFailPre.nextStage, "implement_and_verify", "failing build/unit tests must be fixed before deploying");
+
+  const recoveredPre = {
+    ...failingPrereq,
+    lastAgentFull: "Build passed. All unit tests passed."
+  };
+  const cRecPre = deriveGoalContract(recoveredPre, { pr: prMerged, existingContract: cFailPre });
+  const vRecPre = evaluateGoalCompletion(cRecPre, recoveredPre, { pr: prMerged });
+  assert.equal(vRecPre.verdict, "continue_goal");
+  assert.equal(vRecPre.nextStage, "deploy");
+
+  // 4. P1: applyOverride() rejects negated approval replies like "I cannot approve deploying to production yet."!
+  const supDir = tmpDir("openagi-r64-negated-override-");
+  t.after(() => fs.rmSync(supDir, { recursive: true, force: true }));
+  const prodGateThread = {
+    key: "paseo:srv_local.r64_negated_approve",
+    title: "Prod deploy",
+    prRefs: ["acme/app#640"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy the backend to production only after I approve, and QA.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "PR #640 merged into main."
+  };
+  const sup = makeSupervisor(t, supDir, { threads: [prodGateThread] });
+  const cGate = sup.goalContracts.syncThread(prodGateThread, { pr: prMerged });
+  assert.equal(cGate.prodDeployAuthorized, false);
+  assert.equal(evaluateGoalCompletion(cGate, prodGateThread, { pr: prMerged }).verdict, "awaiting_owner_gate");
+
+  sup.applyOverride(
+    {
+      threadKey: prodGateThread.key,
+      dedupeKey: `goal-gate:${prodGateThread.key}:deploy_approval`,
+      meta: { goalContractId: cGate.id, ownerGate: "deploy_approval" },
+      body: "Ready to deploy to production and run QA?"
+    },
+    "I cannot approve deploying to production yet."
+  );
+  const cAfterRefusal = sup.goalContracts.syncThread(prodGateThread, { pr: prMerged });
+  assert.equal(cAfterRefusal.prodDeployAuthorized, false, "'I cannot approve deploying to production yet.' must never authorize prod deploy");
+  assert.equal(cAfterRefusal.deployAuthorized, false, "'I cannot approve deploying to production yet.' must never authorize deploy");
+  assert.equal(evaluateGoalCompletion(cAfterRefusal, prodGateThread, { pr: prMerged }).verdict, "awaiting_owner_gate");
+});
