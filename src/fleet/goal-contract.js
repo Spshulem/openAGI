@@ -46,6 +46,10 @@ const PROD_DEPLOY_TARGET_RE = new RegExp(
   String.raw`\b(?:(?:deploy|ship|promote|release)(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b`,
   "i"
 );
+const STAGING_DEPLOY_TARGET_RE = new RegExp(
+  String.raw`\b(?:(?:deploy|ship|promote|release)(?:${DEPLOY_OBJ_PHRASE})?\s+to\s+staging)\b`,
+  "i"
+);
 const PROD_TARGET_EXCLUDED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|skip|avoid|not\s+to|no\s+prod(?:uction)?|staging\s+only|only\s+(?:to\s+)?staging)\b/i;
 const STAGING_ONLY_SCOPE_RE = /\b(?:staging\s+only|only\s+(?:to\s+)?staging|(?:do\s+not|don['’]?t|never|without|hold(?:\s+off\s+on)?|skip)\s+(?:deploy(?:ing)?\s+(?:it\s+)?to\s+|ship(?:ping)?\s+(?:it\s+)?to\s+|promote\s+(?:it\s+)?to\s+)?prod(?:uction)?|no\s+prod(?:uction)?\s+deploy(?:ment)?)\b/i;
 const APPROVAL_DEPENDENT_PREFIX_RE = /\b(?:not(?:\s+yet)?|no\s+(?:specific\s+)?|never|do\s+not|don['’]?t|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:for|to|before)|before\s+(?:request(?:ing)?|ask(?:ing)?|seek(?:ing)?|getting|any)?|request(?:ing)?\s+(?:my\s+|your\s+|owner\s+)?(?:approval|sign-?off|permission)|ask(?:ing)?\s+(?:me|owner)\s+(?:before|to|for)|only\s+after|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off))\b/i;
@@ -83,6 +87,10 @@ const PROD_DEPLOYED_EVIDENCE_RE = new RegExp(
   String.raw`\b(?:(?:re)?deployed(?:\s+(?:to\s+)?(?:prod(?:uction)?|live|buildbot|distiller)|${DEPLOY_OBJ_PHRASE}\s+to\s+(?:prod(?:uction)?|live|buildbot|distiller))|prod(?:uction)?\s+deploy(?:ment)?\s+(?:completed|succeeded|live|verified)|now\s+live\s+(?:on|in)\s+prod(?:uction)?)\b`,
   "i"
 );
+const STAGING_DEPLOYED_EVIDENCE_RE = new RegExp(
+  String.raw`\b(?:(?:re)?deployed(?:\s+(?:to\s+)?staging|${DEPLOY_OBJ_PHRASE}\s+to\s+staging)|staging\s+deploy(?:ment)?\s+(?:completed|succeeded|live|verified)|now\s+live\s+(?:on|in)\s+staging)\b`,
+  "i"
+);
 const DEPLOY_NOT_STARTED_RE = /\b(?:deploy(?:ment)?\s+(?:has\s+not\s+started|hasn['’]?t\s+started|never\s+started|not\s+(?:yet\s+)?(?:started|done|run|completed))|(?:has|have|was|is)\s+not\s+(?:yet\s+)?been\s+(?:re)?deployed|not\s+(?:yet\s+)?deployed|qa\s+passed\s+locally|tested\s+locally\s+only)\b/i;
 const QA_PASSED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|qa\s+(?:found|caught|hit)\s+(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)|verified\s+(?:end[- ]to[- ]end|on\s+staging|on\s+prod(?:uction)?|live)\s+(?:cleanly|with\s+0|with\s+no)|0\s+(?:qa\s+)?(?:bugs?|issues?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?)\b/i;
 const STAGING_OR_LOCAL_QA_QUALIFIER_RE = /\b(?:(?:on|in|against)\s+(?:staging|local(?:host)?)|staging\s+qa|local(?:ly)?\s+qa|qa\s+(?:passed|clean|verified|complete|succeeded)(?:\s+cleanly)?\s+(?:locally|on\s+staging|in\s+staging|on\s+local(?:host)?|in\s+local(?:host)?))\b/i;
@@ -93,7 +101,8 @@ const QA_NOT_STARTED_RE = /\bqa\s+(?:has\s+not|hasn['’]?t|not\s+yet)\s+(?:star
 const QA_BUGS_FOUND_RE = /\b(?:qa\s+(?:failed\b|(?:found|caught|hit)(?!\s+(?:0|zero|no)\b))|(?<!\b(?:0|zero|no)\s+)(?:bugs?|regressions?)\s+(?:found|remaining|during\s+qa)|failed\s+(?:on\s+staging|during\s+qa|live\s+qa)|still\s+broken\s+on\s+staging|regression\s+found\s+in\s+qa)\b/i;
 const GLOBAL_ROLLOUT_DONE_RE = /\b(?:enabled|turned\s+on|rolled\s+out)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)\b/i;
 const GLOBAL_ROLLOUT_NEGATED_PREFIX_RE = /\b(?:not(?:\s+yet)?|hasn['’]?t|haven['’]?t|wasn['’]?t|isn['’]?t|aren['’]?t|won['’]?t|didn['’]?t|never|cannot|can['’]?t|awaiting|pending|ready\s+to|before|still\s+needs?\s+to|needs?\s+(?:owner\s+)?(?:approval|sign-?off)|should\s+not|will\s+not)\b/i;
-const PUBLIC_STORE_INTENT_RE = /\b(?:app\s+store|play\s+store|slack\s+(?:marketplace|app\s+directory|submission)|resubmit\s+(?:your\s+)?app|submit\s+(?:for|to)\s+(?:app\s+store\s+|play\s+store\s+|slack\s+)?review|waiting\s+for\s+review)\b/i;
+const PUBLIC_STORE_INTENT_RE = /\b(?:app\s+store(?!\s+connect\b)|play\s+store|slack\s+(?:marketplace|app\s+directory|submission)|resubmit\s+(?:your\s+)?app|(?:submit|resubmit)\s+(?:(?:the|our|this)\s+)?(?:app\s+|build\s+|package\s+)?(?:for|to)\s+(?:(?:app\s+store|play\s+store|google\s+play|slack|store)\s+)?review|waiting\s+for\s+review)\b/i;
+const INTERNAL_TESTFLIGHT_ONLY_RE = /\b(?:testflight\s+only|internal\s+(?:testing|distribution|beta)\s+only|for\s+internal\s+testing\s+only)\b/i;
 const PUBLIC_STORE_SUBMITTED_RE = /\b(?:waiting\s+for\s+review|submitted\s+(?:for|to)\s+(?:app\s+store|play\s+store|slack)\s*review|submitted\s+for\s+review|resubmitted\s+(?:to|for)\s+(?:slack|app\s+store|play\s+store))\b/i;
 const TESTFLIGHT_UPLOAD_VALID_RE = /\buploaded\s+to\s+testflight\b[^.!?\n]{0,80}\b(?:valid|ready|distributed|internal)\b/i;
 const TESTFLIGHT_UPLOAD_INVALID_RE = /\b(?:processing\s+failed|build\s+(?:is\s+)?(?:invalid|rejected|expired|missing\s+compliance|failed\s+processing)|invalid\s+binary|not\s+(?:yet\s+)?(?:valid|ready(?:\s+for\s+(?:internal\s+)?testing)?)|failed\s+to\s+(?:process|distribute)|unavailable\s+for\s+testing)\b/i;
@@ -835,9 +844,11 @@ export function deriveGoalContract(
   const featureFlagRollout = goalChanged
     ? hasAffirmativeSentenceMatch(intentForWorkflow, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
     : Boolean(existingContract?.featureFlagRollout || hasAffirmativeSentenceMatch(intentForWorkflow, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE) || (ownerTextIsFreshForGoal && hasAffirmativeSentenceMatch(latestOwnerText, FEATURE_FLAG_RE, WORKFLOW_PROHIBITED_PREFIX_RE)));
+  const explicitPublicSubmitNow = hasAffirmativeSentenceMatch(intentForWorkflow, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+    && !(INTERNAL_TESTFLIGHT_ONLY_RE.test(intentForWorkflow) && !STORE_SUBMIT_MILESTONE_RE.test(intentForWorkflow));
   const requiresPublicStoreReview = goalChanged
-    ? hasAffirmativeSentenceMatch(intentForWorkflow, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
-    : Boolean(existingContract?.requiresPublicStoreReview || hasAffirmativeSentenceMatch(intentForWorkflow, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE) || (followupAddsStoreSubmission && hasAffirmativeSentenceMatch(latestOwnerText, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE)));
+    ? explicitPublicSubmitNow
+    : Boolean(existingContract?.requiresPublicStoreReview || explicitPublicSubmitNow || (followupAddsStoreSubmission && hasAffirmativeSentenceMatch(latestOwnerText, PUBLIC_STORE_INTENT_RE, WORKFLOW_PROHIBITED_PREFIX_RE) && !(INTERNAL_TESTFLIGHT_ONLY_RE.test(latestOwnerText) && !STORE_SUBMIT_MILESTONE_RE.test(latestOwnerText))));
   const testflightOnly = goalChanged
     ? (!requiresPublicStoreReview && /\btestflight\b/i.test(intentForWorkflow))
     : Boolean(!requiresPublicStoreReview && (existingContract?.testflightOnly || /\btestflight\b/i.test(intentForWorkflow)));
@@ -962,6 +973,11 @@ export function deriveGoalContract(
   const requiresProdDeploy = goalChanged
     ? hasAffirmativeSentenceMatch(deployScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE)
     : Boolean(existingContract?.requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE));
+  const requiresStagingDeploy = !requiresProdDeploy && (
+    goalChanged
+      ? hasAffirmativeSentenceMatch(deployScopeText, STAGING_DEPLOY_TARGET_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+      : Boolean(existingContract?.requiresStagingDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, STAGING_DEPLOY_TARGET_RE, WORKFLOW_PROHIBITED_PREFIX_RE))
+  );
   const prodQaTargetRe = /\b(?:qa|verify|verification|smoke[- ]?test|e2e)\b[^.!?\n]{0,50}\b(?:prod(?:uction)?|live)\b|\b(?:existing|current|already[- ]deployed)\s+prod(?:uction)?\s+(?:build|env(?:ironment)?)\b/i;
   const requiresProdQa = goalChanged
     ? Boolean(requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE))
@@ -1042,18 +1058,26 @@ export function deriveGoalContract(
     && hasAffirmativeSentenceMatch(latestReport, PROD_DEPLOYED_EVIDENCE_RE)
     && !DEPLOY_NOT_STARTED_RE.test(latestReport)
     && !/\bprod(?:uction)?\s+deploy(?:ment)?\s+(?:has\s+not|hasn['’]?t|not\s+yet)\b/i.test(latestReport);
-  const deployedNow = requiresProdDeploy ? deployedProdNow : deployedAnyNow;
+  const deployedStagingNow = !reportStaleForCurrentContext
+    && hasAffirmativeSentenceMatch(latestReport, STAGING_DEPLOYED_EVIDENCE_RE)
+    && !DEPLOY_NOT_STARTED_RE.test(latestReport);
+  const deployedNow = requiresProdDeploy
+    ? deployedProdNow
+    : (requiresStagingDeploy ? (deployedStagingNow || (deployedAnyNow && !deployedProdNow)) : deployedAnyNow);
   const prHeadChangedSinceDeploy = Boolean(
     !goalChanged && prHead && existingContract?.deployedPrHead && prHead !== existingContract.deployedPrHead
   );
   const deployedEnv = (DEPLOY_NOT_STARTED_RE.test(latestReport) || reportPreDatesPrHead || goalChanged || prHeadChangedSinceDeploy)
-    ? (deployedProdNow ? "prod" : (deployedAnyNow ? "staging" : null))
-    : (deployedProdNow
-      ? "prod"
-      : (deployedAnyNow
-        ? (existingContract?.deployedEnv === "prod" ? "prod" : "staging")
-        : (pr?.state === "OPEN" ? null : (existingContract?.deployedEnv ?? null))));
-  const envSatisfiesDeployTarget = !requiresProdDeploy || deployedEnv === "prod";
+    ? (deployedStagingNow ? (deployedProdNow && requiresProdDeploy ? "prod" : "staging") : (deployedProdNow ? "prod" : (deployedAnyNow ? "staging" : null)))
+    : (deployedStagingNow && requiresStagingDeploy
+      ? "staging"
+      : (deployedProdNow
+        ? "prod"
+        : (deployedAnyNow
+          ? (existingContract?.deployedEnv === "prod" ? "prod" : "staging")
+          : (pr?.state === "OPEN" ? null : (existingContract?.deployedEnv ?? null)))));
+  const envSatisfiesDeployTarget = (!requiresProdDeploy || deployedEnv === "prod")
+    && (!requiresStagingDeploy || deployedEnv === "staging");
   const deployedConfirmed = (DEPLOY_NOT_STARTED_RE.test(latestReport) || reportPreDatesPrHead || !envSatisfiesDeployTarget || (prHeadChangedSinceDeploy && !deployedNow))
     ? false
     : Boolean(deployedNow || (!goalChanged && existingContract?.deployedConfirmed && pr?.state !== "OPEN"));
@@ -1427,6 +1451,7 @@ export function deriveGoalContract(
     prodDeployRevoked,
     prodDeployAuthorized,
     requiresProdDeploy,
+    requiresStagingDeploy,
     requiresProdQa,
     requiresStagingQa,
     deployedEnv,
@@ -1752,12 +1777,19 @@ export function evaluateGoalCompletion(
       && effectiveText
       && /\bprod(?:uction)?\s+deploy(?:ment)?\s+(?:has\s+not|hasn['’]?t|not\s+yet)\b/i.test(effectiveText)
     );
+    const deployedProdOnlyForStaging = !contract.requiresProdDeploy
+      && Boolean(contract.requiresStagingDeploy)
+      && Boolean(effectiveText)
+      && hasAffirmativeSentenceMatch(effectiveText, PROD_DEPLOYED_EVIDENCE_RE)
+      && !hasAffirmativeSentenceMatch(effectiveText, STAGING_DEPLOYED_EVIDENCE_RE);
     const deployedNow = !reportStaleForCurrentContext
       && Boolean(effectiveText)
       && hasAffirmativeSentenceMatch(effectiveText, targetDeployRe)
+      && !deployedProdOnlyForStaging
       && !deployNotStarted
       && !prodDeployNegated;
-    const envMatchesTarget = !contract.requiresProdDeploy || deployedNow || contract.deployedEnv === "prod";
+    const envMatchesTarget = (!contract.requiresProdDeploy || deployedNow || contract.deployedEnv === "prod")
+      && (!(contract.requiresStagingDeploy && !contract.requiresProdDeploy) || deployedNow || contract.deployedEnv === "staging");
     const deployStaleForPrHead = Boolean(
       pr?.headOid && contract.deployedPrHead && pr.headOid !== contract.deployedPrHead && !deployedNow
     );

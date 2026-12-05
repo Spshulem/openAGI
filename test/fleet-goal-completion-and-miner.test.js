@@ -5224,3 +5224,32 @@ test("PR #459 Round 58 regressions: build failure not cleared by tests pass, sta
   assert.equal(cInvTf.storeSubmissionConfirmed, false, "failed TestFlight processing / not ready must not confirm upload");
   assert.notEqual(evaluateGoalCompletion(cInvTf, invalidTf).verdict, "verified_done");
 });
+
+test("PR #459 Round 59 regressions: staging-deploy goal rejects prod-only deployment evidence, and App Store Connect mention for internal TestFlight does not force public review", () => {
+  // 1. "Deploy the backend to staging and QA the new build." with "Deployed the backend to production. QA passed cleanly on staging." MUST NOT confirm deploy or verify done!
+  const prMerged = { ref: "acme/app#590", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const stgDepMismatch = {
+    key: "paseo:srv_local.r59_staging_deploy_mismatch",
+    title: "Deploy backend to staging and QA",
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to staging and QA the new build.",
+    lastAgentFull: "Deployed the backend to production. QA passed cleanly on staging."
+  };
+  const cStgMis = deriveGoalContract(stgDepMismatch, { pr: prMerged });
+  assert.equal(cStgMis.requiresStagingDeploy, true);
+  assert.equal(cStgMis.deployedConfirmed, false, "production-only deploy receipt must not confirm a staging deployment goal");
+  assert.notEqual(evaluateGoalCompletion(cStgMis, stgDepMismatch, { pr: prMerged }).verdict, "verified_done");
+
+  // 2. "Upload the app to TestFlight using App Store Connect for internal testing only." does NOT require public review!
+  const ascInternal = {
+    key: "paseo:srv_local.r59_asc_internal_tf",
+    title: "TestFlight via App Store Connect",
+    agentStatus: "idle",
+    lastUserText: "Upload the app to TestFlight using App Store Connect for internal testing only.",
+    lastAgentFull: "Uploaded to TestFlight, valid and ready for internal testing."
+  };
+  const cAsc = deriveGoalContract(ascInternal);
+  assert.equal(cAsc.requiresPublicStoreReview, false, "mentioning App Store Connect for internal TestFlight must not require public review");
+  assert.equal(cAsc.testflightOnly, true);
+  assert.equal(evaluateGoalCompletion(cAsc, ascInternal).verdict, "verified_done");
+});
