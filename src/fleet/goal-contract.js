@@ -1194,7 +1194,7 @@ export function deriveGoalContract(
         if (OPEN_MILESTONE_SIGNAL_RE.test(cleanedForFailCheck) || hasUnfinishedProseStatus(cleanedForFailCheck) || analyzePassFractions(s).hasPartial || GENERIC_BLOCKED_RE.test(cleanedForFailCheck) || hasAffirmativeOwnerBlocker(s) || hasUnresolvedTestFailuresIn(s)) return false;
         const matchesTestPass = ms.source === "prose"
           && /\btests?\b/i.test(ms.label)
-          && /\ball\s+(?:\d+\s+)?(?:unit\s+|integration\s+)?tests?\s+pass(?:ed|ing)?\b/i.test(s);
+          && /\ball\s+(?:\d+\s+)?tests?\s+pass(?:ed|ing)?\b/i.test(s);
         if (!matchesSpecificMilestone(s, ms.label, msKws) && !matchesTestPass) return false;
         const fracs = analyzePassFractions(s);
         return hasAffirmativeSentenceMatch(s, DONE_MILESTONE_SIGNAL_RE, proseDoneNegatedPrefixRe)
@@ -1595,7 +1595,7 @@ export function evaluateGoalCompletion(
     const persistedInternalSubmission = Boolean(contract.storeSubmissionConfirmed && !wantsPublicReview);
 
     const hasUnresolvedTestsInStore = !reportStaleForCurrentContext && Boolean(effectiveText) && hasUnresolvedTestFailuresIn(effectiveText);
-    const storeLinkedPrNotReady = Boolean(!localOnlyScope && pr && pr.state === "OPEN" && !prReadiness(pr).ready);
+    const storeLinkedPrNotReady = Boolean(!localOnlyScope && ((pr && pr.state === "OPEN" && !prReadiness(pr).ready) || prUnreadable));
     if (!shippingAlsoRequired && (publicStoreSubmitted || persistedPublicSubmission) && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork && !hasUnresolvedTestsInStore && !storeLinkedPrNotReady) {
       return {
         verdict: "verified_done",

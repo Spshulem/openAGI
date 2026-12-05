@@ -5144,3 +5144,39 @@ test("PR #459 Round 56 regressions: whole-goal training red-line gate, store wor
   const ctf3 = deriveGoalContract(testFail3, { existingContract: ctf2, pr: prMerged });
   assert.equal(evaluateGoalCompletion(ctf3, testFail3, { pr: prMerged }).verdict, "verified_done", "affirmative unit-test pass should resolve persisted failure and verify done");
 });
+
+test("PR #459 Round 57 regressions: unrelated suite pass does not clear integration-test failure, and unreadable linked PR keeps store workflow pending", () => {
+  // 1. "All unit tests passed." must NOT clear persisted "Integration tests" failure!
+  const prMerged = { ref: "acme/app#570", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const intFail1 = {
+    key: "paseo:srv_local.r57_suite_match",
+    title: "Deploy and run unit + integration tests",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and QA. Ensure unit and integration tests pass.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging. Integration tests are failing."
+  };
+  const ci1 = deriveGoalContract(intFail1, { pr: prMerged });
+  const intFail2 = { ...intFail1, lastAgentFull: "All unit tests passed." };
+  const ci2 = deriveGoalContract(intFail2, { existingContract: ci1, pr: prMerged });
+  assert.ok(ci2.milestones.some((m) => /integration\s+tests/i.test(m.label) && m.status === "open"), "passing unit tests must not clear failing integration tests");
+  assert.notEqual(evaluateGoalCompletion(ci2, intFail2, { pr: prMerged }).verdict, "verified_done");
+  const intFail3 = { ...intFail1, lastAgentFull: "All tests passed." };
+  const ci3 = deriveGoalContract(intFail3, { existingContract: ci2, pr: prMerged });
+  assert.equal(evaluateGoalCompletion(ci3, intFail3, { pr: prMerged }).verdict, "verified_done", "generic 'All tests passed.' covers all suites");
+
+  // 2. Unreadable linked PR (`pr: null, prUnreadable: true`) keeps store upload workflow from returning verified_done!
+  const storeUnreadable = {
+    key: "paseo:srv_local.r57_store_pr_unreadable",
+    title: "Upload TestFlight and verify CI",
+    prRefs: ["acme/app#571"],
+    agentStatus: "idle",
+    lastUserText: "Upload the app to TestFlight and ensure CI passes.",
+    lastAgentFull: "Uploaded to TestFlight, valid and ready for internal testing."
+  };
+  const cStoreUnr = deriveGoalContract(storeUnreadable, { pr: null });
+  assert.notEqual(
+    evaluateGoalCompletion(cStoreUnr, storeUnreadable, { pr: null, prUnreadable: true }).verdict,
+    "verified_done",
+    "unreadable linked PR must keep store submission workflow from returning verified_done"
+  );
+});
