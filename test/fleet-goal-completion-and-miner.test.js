@@ -3632,3 +3632,25 @@ test("PR #459 Round 34 regressions: negated deploy gate answer never grants depl
   assert.notEqual(vRollout.ownerGate, "global_flag_rollout", "rollout-milestone fallback must not offer global_flag_rollout while PR is open and deploy/QA are unconfirmed");
   assert.equal(vRollout.verdict, "waiting");
 });
+
+test("PR #459 Round 35 regression: prose unfinished work after deploy+QA emits bounded scope-aware continuation instead of silently waiting", () => {
+  const prMerged = { ref: "acme/app#1301", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const thread = {
+    key: "paseo:srv_local.r35_prose_unfinished",
+    title: "Fix parser, update docs, deploy, QA",
+    agentStatus: "idle",
+    lastUserText: "Fix the parser, update documentation, deploy to staging, and QA.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly. Documentation in progress."
+  };
+  const c = deriveGoalContract(thread, { pr: prMerged });
+  const v = evaluateGoalCompletion(c, thread, { pr: prMerged });
+  assert.equal(v.verdict, "continue_goal", "unfinished prose work after deploy+QA must emit continue_goal instead of waiting");
+  assert.equal(v.nextStage, "remaining_milestones");
+
+  // Report-only scope still holds prose unfinished work cleanly!
+  const roThread = { ...thread, key: "paseo:srv_local.r35_prose_ro", lastUserText: "Read-only audit only. Do not edit code." };
+  const cRo = deriveGoalContract(roThread, { pr: prMerged });
+  const vRo = evaluateGoalCompletion(cRo, roThread, { pr: prMerged });
+  assert.equal(vRo.verdict, "waiting");
+  assert.equal(vRo.scopeRestricted, true);
+});

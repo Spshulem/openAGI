@@ -1439,6 +1439,87 @@ export function evaluateGoalCompletion(
     };
   }
 
+  if (proseHasUnfinishedWork && openMilestones.length === 0) {
+    if (reportOnlyScope) {
+      return {
+        verdict: "waiting",
+        scopeRestricted: true,
+        currentStage: contract.currentStage,
+        openMilestones,
+        reason: "unfinished prose work held under owner's report-only scope"
+      };
+    }
+    const unfinishedSentences = String(effectiveText ?? "")
+      .split(/\r?\n|(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s && (
+        analyzePassFractions(s).hasPartial
+        || OPEN_MILESTONE_SIGNAL_RE.test(s)
+        || hasUnfinishedProseStatus(s)
+        || GENERIC_BLOCKED_RE.test(s)
+      ))
+      .filter((s) => !(pr?.state === "OPEN" && (DEPLOY_NOT_STARTED_RE.test(s) || QA_NOT_STARTED_RE.test(s))));
+    const permittedSentences = localOnlyScope
+      ? unfinishedSentences.filter((s) => !LOCAL_ONLY_DISALLOWED_MILESTONE_RE.test(s))
+      : unfinishedSentences;
+    if (localOnlyScope && unfinishedSentences.length > 0 && permittedSentences.length === 0) {
+      return {
+        verdict: "waiting",
+        scopeRestricted: true,
+        currentStage: contract.currentStage,
+        openMilestones,
+        reason: "unfinished prose work is outside the owner's local-only scope"
+      };
+    }
+    const nonGlobalSentences = permittedSentences.filter((s) => !GLOBAL_ROLLOUT_MILESTONE_RE.test(s));
+    const globalSentences = permittedSentences.filter((s) => GLOBAL_ROLLOUT_MILESTONE_RE.test(s));
+    if (nonGlobalSentences.length === 0 && globalSentences.length > 0) {
+      if (localOnlyScope) {
+        return {
+          verdict: "waiting",
+          scopeRestricted: true,
+          currentStage: "owner_global_rollout",
+          openMilestones,
+          reason: "global rollout held under owner's local-only scope"
+        };
+      }
+      if (!shippingPrereqsReady || (pr?.state && pr.state !== "MERGED")) {
+        return {
+          verdict: "waiting",
+          currentStage: (pr?.state && pr.state !== "MERGED")
+            ? "implement_and_verify"
+            : (contract.deployedConfirmed ? "qa" : "deploy"),
+          openMilestones,
+          reason: "global rollout waits for PR merge, deployment, and QA prerequisites"
+        };
+      }
+      return {
+        verdict: "awaiting_owner_gate",
+        currentStage: "owner_global_rollout",
+        ownerGate: "global_flag_rollout",
+        openMilestones: [],
+        blockedReason: `Ready for owner decision on global rollout for "${cleanLine(contract.title, 60)}"?`,
+        reason: "only owner-gated global rollout remains unfinished",
+        ownerBlocker: true
+      };
+    }
+    if (nonGlobalSentences.length > 0) {
+      const nextStage = localOnlyScope
+        ? "verify_local"
+        : (contract.workflowKind === "training_benchmark" ? "train_and_eval" : "remaining_milestones");
+      return makeContinuationOrEscalate(contract, {
+        currentStage: contract.currentStage,
+        nextStage,
+        openMilestones: [],
+        extraCheckTexts: nonGlobalSentences,
+        maxContinuations,
+        localOnlyScope,
+        reportOnlyScope,
+        reason: `unfinished work reported in latest status: ${cleanLine(nonGlobalSentences[0], 140)}`
+      });
+    }
+  }
+
   return {
     verdict: "waiting",
     ...(reportPreDatesGoalEdit || reportStaleForPrHead ? { staleReport: true } : {}),
@@ -1448,7 +1529,7 @@ export function evaluateGoalCompletion(
   };
 }
 
-function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMilestones, maxContinuations, reason, localOnlyScope = false, reportOnlyScope = false }) {
+function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMilestones, extraCheckTexts = [], maxContinuations, reason, localOnlyScope = false, reportOnlyScope = false }) {
   if (reportOnlyScope) {
     return {
       verdict: "waiting",
@@ -1467,9 +1548,13 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
   const continuationMessage = buildGoalContinuationMessage(contract, { nextStage, openMilestones, reason, localOnlyScope });
   const allowProdDeploy = Boolean(nextStage === "deploy" && contract.prodDeployAuthorized);
   let blockingRedLine = findUnapprovedRedLine(`${nextStage.replace(/_/g, " ")}\n${reason ?? ""}`, { allowProdDeploy });
-  if (!blockingRedLine && Array.isArray(openMilestones) && openMilestones.length > 0) {
-    for (const ms of openMilestones) {
-      const msText = `${ms.label ?? ""}\n${ms.detail ?? ""}`;
+  if (!blockingRedLine) {
+    const checkTargets = [
+      ...(Array.isArray(openMilestones) ? openMilestones.map((ms) => `${ms.label ?? ""}\n${ms.detail ?? ""}`) : []),
+      ...(Array.isArray(extraCheckTexts) ? extraCheckTexts.map((t) => String(t ?? "")) : [])
+    ];
+    for (const msText of checkTargets) {
+      if (!msText.trim()) continue;
       if (GLOBAL_ROLLOUT_MILESTONE_RE.test(msText)) {
         blockingRedLine = { blocked: true, id: "global_flag_rollout", label: "Global feature-flag rollout requires owner approval" };
         break;
