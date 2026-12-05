@@ -7272,3 +7272,69 @@ test("PR #459 Round 81 regression: code_pr goals requesting PR open/merge reject
   const vMerged = evaluateGoalCompletion(cClosed, { ...mergeGoalThread, prRefs: ["acme/app#811"] }, { pr: prMerged });
   assert.equal(vMerged.verdict, "verified_done");
 });
+
+test("PR #459 Round 82 regressions: conditional follow-ups preserve reportOnly/localOnly scope, and explicit existing-build QA ignores contextual linked PRs", () => {
+  // 1. P1: "Fix the bugs only after I approve." MUST keep reportOnly=true (and "Open a PR only after I approve." MUST keep localOnly=true)!
+  const ro1 = {
+    key: "paseo:srv_local.r82_cond_report_only",
+    title: "Staging QA report only",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Run QA on the existing staging build, report bugs only.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "QA found 2 bugs on staging."
+  };
+  const cro1 = deriveGoalContract(ro1);
+  assert.equal(cro1.reportOnly, true);
+  assert.equal(evaluateGoalCompletion(cro1, ro1).verdict, "waiting");
+
+  const ro2 = {
+    ...ro1,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "Fix the bugs only after I approve."
+  };
+  const cro2 = deriveGoalContract(ro2, { existingContract: cro1 });
+  assert.equal(cro2.reportOnly, true, "'Fix the bugs only after I approve.' must preserve reportOnly=true");
+  const vro2 = evaluateGoalCompletion(cro2, ro2);
+  assert.equal(vro2.verdict, "waiting", "conditional approval must not lift reportOnly in evaluateGoalCompletion");
+  assert.equal(vro2.scopeRestricted, true);
+
+  const lo1 = {
+    key: "paseo:srv_local.r82_cond_local_only",
+    title: "Local fix only",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Fix the parser locally only.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Updated parser locally."
+  };
+  const clo1 = deriveGoalContract(lo1);
+  assert.equal(clo1.localOnly, true);
+  const lo2 = {
+    ...lo1,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "Open a PR only after I approve."
+  };
+  const clo2 = deriveGoalContract(lo2, { existingContract: clo1 });
+  assert.equal(clo2.localOnly, true, "'Open a PR only after I approve.' must preserve localOnly=true");
+
+  // 2. P2: Explicit existing-build QA ("Run QA on the existing production build.") with a merged linked PR MUST preserve requiresDeploy=false and verify done!
+  const prMerged = { ref: "acme/app#820", state: "MERGED", headOid: "r82_sha_1", ci: { state: "SUCCESS", failing: [] }, unresolvedThreads: 0 };
+  const existingBuildQa = {
+    key: "paseo:srv_local.r82_existing_qa_with_pr",
+    title: "Prod existing build QA",
+    prRefs: ["acme/app#820"],
+    agentStatus: "idle",
+    lastUserText: "Run QA on the existing production build.",
+    lastAgentFull: "QA passed cleanly on production."
+  };
+  const cQaPr = deriveGoalContract(existingBuildQa, { pr: prMerged });
+  assert.equal(cQaPr.requiresDeploy, false, "explicit existing-build QA must keep requiresDeploy=false despite contextual PR link");
+  assert.equal(cQaPr.qaConfirmed, true);
+  assert.deepEqual(cQaPr.qaVerifiedEnvs, ["prod"]);
+  assert.equal(
+    evaluateGoalCompletion(cQaPr, existingBuildQa, { pr: prMerged }).verdict,
+    "verified_done",
+    "completed existing-build QA with merged linked PR must verify done instead of asking deploy_approval"
+  );
+});

@@ -1039,26 +1039,41 @@ function selectUnprocessedOwnerTurns(ownerTurns, existingContract) {
 }
 
 function hasAffirmativeLiftMatch(text, targetRe) {
-  const clauses = String(text ?? "")
-    .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|although|while)\b\s*/i)
-    .map((c) => c.trim())
+  const sentences = String(text ?? "")
+    .split(/\r?\n|(?<=[.!?])\s+/)
+    .map((s) => s.trim())
     .filter(Boolean);
   let lastAff = -1;
   let lastNeg = -1;
-  for (let i = 0; i < clauses.length; i += 1) {
-    const clause = clauses[i];
-    const m = targetRe.exec(clause);
-    if (!m) continue;
-    const before = clause.slice(0, m.index);
-    const after = clause.slice(m.index + m[0].length);
-    if (
-      LIFT_NEGATED_PREFIX_RE.test(before)
-      || EXPLICIT_DEPLOY_REFUSAL_SUFFIX_RE.test(after)
-      || /\bnot\s+yet\b/i.test(after)
-    ) {
-      lastNeg = i;
-    } else {
-      lastAff = i;
+  let idx = 0;
+  for (const sentence of sentences) {
+    const clauses = sentence
+      .split(/;\s*|\s*,?\s+\b(?:but|however|although|while)\b\s*/i)
+      .map((c) => c.trim())
+      .filter(Boolean);
+    for (const clause of clauses) {
+      const m = targetRe.exec(clause);
+      if (!m) {
+        idx += 1;
+        continue;
+      }
+      const before = clause.slice(0, m.index);
+      const after = clause.slice(m.index + m[0].length);
+      const fullMatch = targetRe.exec(sentence);
+      const sentenceAfter = fullMatch ? sentence.slice(fullMatch.index + fullMatch[0].length) : after;
+      if (
+        LIFT_NEGATED_PREFIX_RE.test(before)
+        || APPROVAL_DEPENDENT_PREFIX_RE.test(before)
+        || EXPLICIT_DEPLOY_REFUSAL_SUFFIX_RE.test(after)
+        || APPROVAL_DEPENDENT_SUFFIX_RE.test(after)
+        || APPROVAL_DEPENDENT_SUFFIX_RE.test(sentenceAfter)
+        || /\bnot\s+yet\b/i.test(after)
+      ) {
+        lastNeg = idx;
+      } else {
+        lastAff = idx;
+      }
+      idx += 1;
     }
   }
   return lastAff >= 0 && lastAff > lastNeg;
@@ -1732,11 +1747,20 @@ export function deriveGoalContract(
     /\b(?:existing|current|already[- ]deployed|deployed|staging|prod(?:uction)?|live)\s+(?:deployed\s+)?(?:staging\s+|prod(?:uction)?\s+)?(?:build|environment|env|deployment|release)\b/gi,
     " "
   );
+  const explicitExistingBuildQaRe = /\b(?:existing|current|already[- ]deployed)\s+(?:(?:staging|prod(?:uction)?|live)\s+)?(?:build|environment|env|deployment|release)\b/i;
+  const isExplicitExistingBuildQa = explicitExistingBuildQaRe.test(intentForWorkflow)
+    && qaOnlyExistingEnvRe.test(intentForWorkflow)
+    && !requiresProdDeploy
+    && !requiresStagingDeploy
+    && !codeOrDeployWorkRe.test(intentWithoutExistingBuildNouns);
   const hasAnyPrLink = Boolean(pr?.ref || (!goalChanged && existingContract?.prRef) || (Array.isArray(thread?.prRefs) && thread.prRefs.length > 0));
-  const isQaOnlyExistingBuild = !requiresProdDeploy
+  const isQaOnlyExistingBuild = isExplicitExistingBuildQa || (
+    !requiresProdDeploy
+    && !requiresStagingDeploy
     && !hasAnyPrLink
     && qaOnlyExistingEnvRe.test(intentForWorkflow)
-    && !codeOrDeployWorkRe.test(intentWithoutExistingBuildNouns);
+    && !codeOrDeployWorkRe.test(intentWithoutExistingBuildNouns)
+  );
   const requiresDeploy = goalChanged
     ? !isQaOnlyExistingBuild
     : (isQaOnlyExistingBuild && existingContract?.requiresDeploy !== true ? false : true);
@@ -2545,7 +2569,7 @@ export function evaluateGoalCompletion(
   if (hasOwnerStopRestriction(latestOwnerMsg)) {
     return { verdict: "waiting", scopeRestricted: true, reason: "owner restricted automatic continuation" };
   }
-  const liftedLocalNow = LIFT_LOCAL_ONLY_RE.test(latestOwnerMsg) && !LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg);
+  const liftedLocalNow = hasAffirmativeLiftMatch(latestOwnerMsg, LIFT_LOCAL_ONLY_RE) && !LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg);
   const localOnlyScope = liftedLocalNow
     ? false
     : Boolean(
@@ -2553,7 +2577,7 @@ export function evaluateGoalCompletion(
       || LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg)
       || (contract.localOnly === undefined && LOCAL_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}`))
     );
-  const liftedReportOnlyNow = LIFT_REPORT_ONLY_RE.test(latestOwnerMsg) && !REPORT_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg);
+  const liftedReportOnlyNow = hasAffirmativeLiftMatch(latestOwnerMsg, LIFT_REPORT_ONLY_RE) && !REPORT_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg);
   const reportOnlyScope = liftedReportOnlyNow
     ? false
     : Boolean(
@@ -2885,7 +2909,7 @@ export function evaluateGoalCompletion(
     const prCiPending = Boolean(
       pr?.ci && ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED"].includes(prCiState)
     );
-    const requiresDeployForEval = contract.requiresDeploy !== false || hasLinkedPr;
+    const requiresDeployForEval = contract.requiresDeploy !== false;
     const deploySatisfied = requiresDeployForEval ? deployed : true;
     shippingPrereqsReady = Boolean(prSatisfiesShipping && !prCiFailing && !prCiPending && storeSubmissionSatisfied && deploySatisfied && qaVerified && !hasUnresolvedQaBugs);
     // 3a. Global rollout already completed (current or build-bound persisted confirmation, affirmative non-negated rollout, merged PR with non-failing CI when linked, deployment evidence, confirmed QA, AND zero remaining open milestones) -> verified_done!
