@@ -534,9 +534,12 @@ export function buildSessionLifecycleAudit(
   const openPrsByRepoNum = new Map();
   const seenOpenRef = new Set();
   for (const [mapKey, entry] of prEntriesByKey.entries()) {
-    const pr = entry.pr;
+    const rawPr = entry.pr;
+    const refLow = String(rawPr?.ref ?? "").trim().toLowerCase();
+    // Resolve thread-key aliases through the canonical by-ref winner so a stale
+    // OPEN alias in `lastPrs` can never override a newer CLOSED/MERGED by-ref read.
+    const pr = (refLow && prEntriesByKey.get(refLow)?.pr) || rawPr;
     prsByRef.set(mapKey, pr);
-    const refLow = String(pr?.ref ?? "").trim().toLowerCase();
     const repoLow = String(pr?.repo ?? (refLow.includes("#") ? refLow.split("#")[0] : "")).trim().toLowerCase();
     const prNum = Number.isInteger(pr?.number) ? pr.number : Number(/#(\d+)$/.exec(refLow)?.[1] ?? 0);
     const headRef = String(pr?.headRef ?? "").trim();

@@ -751,7 +751,14 @@ export async function auditOpenPrs(
     const byRef = new Map();
     let incomplete = false;
     for (const q of queries) {
-      const res = await fetchPaginatedPrSearch(q, { runImpl, ghBin, maxPages, now, config: supervisor?.config ?? null });
+      let res;
+      try {
+        res = await fetchPaginatedPrSearch(q, { runImpl, ghBin, maxPages, now, config: supervisor?.config ?? null });
+      } catch (err) {
+        if (byRef.size === 0) throw err;
+        incomplete = true;
+        break;
+      }
       if (res.incomplete) incomplete = true;
       for (const pr of res.prs) {
         byRef.set(pr.ref.toLowerCase(), pr);

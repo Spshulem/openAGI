@@ -929,3 +929,102 @@ test("buildSessionLifecycleAudit preserves unread review threads when merging ne
   assert.equal(audit.sessions.length, 1);
   assert.notEqual(audit.sessions[0].lifecycle, "ready_to_merge", "newer audit with hasUninspectedThreads must NOT inherit older threadsTruncated=false as ready_to_merge");
 });
+
+test("PR #461 Round 6 regressions: canonicalize stale thread-key PR aliases before indexing and preserve collected PRs when a later scope query fails", async () => {
+  // 1. Older OPEN alias in lastPrs under thread key + newer CLOSED by-ref read in lastPrReads
+  //    must NOT index the closed PR as open in openPrsByRepoBranch / openPrsByRepoNum.
+  const t1 = "2026-12-05T01:00:00Z";
+  const t2 = "2026-12-05T03:00:00Z";
+  const dormantSession = {
+    key: "paseo:srv_bb3.dormant_branch_only",
+    title: "Dormant branch-associated session",
+    repo: "acme/api",
+    branch: "feat/closed-pr-alias",
+    agentStatus: "idle",
+    prRefs: [],
+    lastActivityAt: "2026-11-01T00:00:00Z"
+  };
+  const olderOpenAlias = {
+    ref: "acme/api#955",
+    repo: "acme/api",
+    number: 955,
+    headRef: "feat/closed-pr-alias",
+    state: "OPEN",
+    isDraft: false,
+    headOid: "abc1234",
+    mergeable: "MERGEABLE",
+    mergeState: "CLEAN",
+    reviewDecision: "APPROVED",
+    ci: { state: "SUCCESS" },
+    unresolvedThreads: 0,
+    fetchedAt: t1
+  };
+  const newerClosedByRef = {
+    ...olderOpenAlias,
+    state: "CLOSED",
+    closedAt: t2,
+    fetchedAt: t2
+  };
+  const lifecycle = buildSessionLifecycleAudit({
+    allDiscoveredThreads: new Map([[dormantSession.key, dormantSession]]),
+    lastPrs: new Map([["paseo:srv_bb3.other_deferred_key", olderOpenAlias]]),
+    lastPrReads: new Map([["acme/api#955", newerClosedByRef]]),
+    store: { state: { snapshot: { threads: [] }, cards: [] } }
+  });
+  assert.equal(lifecycle.sessions.length, 1);
+  assert.notEqual(lifecycle.sessions[0].lifecycle, "ready_to_merge", "stale OPEN thread-key alias must not make a branch-matched session ready_to_merge when canonical by-ref PR is CLOSED");
+
+  // 2. Default `mine` scope: first query (`author:login`) collects page 1 then hits rate limit on page 2;
+  //    second query (`user:login`) fails immediately -> collected PRs from query 1 MUST be preserved as incomplete!
+  let callCount = 0;
+  const sup = {
+    _ghViewerLogin: "spshulem",
+    allDiscoveredThreads: new Map([
+      ["paseo:srv_bb3.s960", { key: "paseo:srv_bb3.s960", title: "s960", repo: "acme/api", branch: "feat/p1", prRefs: ["acme/api#960"] }]
+    ]),
+    lastPrAuditByRef: new Map([
+      ["acme/api#959", { ref: "acme/api#959", repo: "acme/api", number: 959, state: "OPEN", _auditScope: "mine", _auditAuthor: "spshulem" }]
+    ])
+  };
+  const res = await auditOpenPrs(sup, {
+    scope: "mine",
+    refresh: true,
+    run: async (_bin, args) => {
+      callCount += 1;
+      if (callCount === 1) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            data: {
+              search: {
+                issueCount: 2,
+                pageInfo: { hasNextPage: true, endCursor: "c1" },
+                nodes: [{
+                  repository: { nameWithOwner: "acme/api", isArchived: false },
+                  number: 960,
+                  title: "Collected before secondary rate limit",
+                  isDraft: false,
+                  headRefName: "feat/p1",
+                  mergeable: "MERGEABLE",
+                  mergeStateStatus: "CLEAN",
+                  reviewDecision: "APPROVED",
+                  changedFiles: 1,
+                  reviewThreads: { totalCount: 0, nodes: [] },
+                  comments: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+                  commits: { nodes: [{ commit: { oid: "deadbeef1", statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [] } } } }] }
+                }]
+              }
+            }
+          }),
+          stderr: ""
+        };
+      }
+      return { code: 1, stdout: "", stderr: "You have exceeded a secondary rate limit" };
+    }
+  });
+  assert.equal(res.incomplete, true, "rate limit on later page/query marks audit incomplete");
+  assert.equal(res.total, 1, "collected PRs from earlier query must be preserved instead of discarded");
+  assert.equal(res.prs[0].ref, "acme/api#960");
+  assert.equal(sup.lastPrAuditByRef.has("acme/api#959"), true, "incomplete audit must not prune previously audited PRs");
+  assert.equal(sup.lastPrAuditByRef.has("acme/api#960"), true, "collected PRs must still enrich lastPrAuditByRef");
+});
