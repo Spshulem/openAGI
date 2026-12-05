@@ -4090,3 +4090,54 @@ test("PR #459 Round 39 regressions: preserve approvalFlags across abbreviated mi
     "supervisor-bumped lastUserAt on bounded Paseo timeline must not renew mined-habit send allowance"
   );
 });
+
+test("PR #459 Round 40 regressions: invalidate internal-upload confirmation when public App Store review is added, and strip unfinished-status words from prose milestone identities", () => {
+  const prMerged = { ref: "acme/app#485", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+
+  // 1. Combined TestFlight-upload + backend deploy/QA completes, then owner adds "Now submit the app to App Store review."
+  //    followed by "All checks are complete." -> MUST invalidate internal-only storeSubmissionConfirmed and NOT return verified_done!
+  const tfTurn1 = {
+    key: "paseo:srv_local.r40_tf_to_public",
+    title: "TestFlight and backend deploy",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T04:00:00.000Z",
+    lastUserText: "Upload build to TestFlight only, deploy backend to staging, and run QA.",
+    lastAgentAt: "2026-12-05T04:10:00.000Z",
+    lastAgentFull: "Uploaded to TestFlight and verified valid. Deployed to staging. QA passed cleanly on staging."
+  };
+  const ct1 = deriveGoalContract(tfTurn1, { pr: prMerged });
+  assert.equal(ct1.storeSubmissionConfirmed, true);
+  assert.equal(ct1.storeSubmissionConfirmedScope, "internal");
+  assert.equal(evaluateGoalCompletion(ct1, tfTurn1, { pr: prMerged }).verdict, "verified_done");
+
+  const tfTurn2 = {
+    ...tfTurn1,
+    lastUserAt: "2026-12-05T04:20:00.000Z",
+    lastUserText: "Now submit the app to App Store review.",
+    lastAgentAt: "2026-12-05T04:25:00.000Z",
+    lastAgentFull: "All checks are complete."
+  };
+  const ct2 = deriveGoalContract(tfTurn2, { existingContract: ct1, pr: prMerged });
+  assert.equal(ct2.requiresPublicStoreReview, true);
+  assert.equal(ct2.storeSubmissionConfirmed, false, "internal TestFlight confirmation must be invalidated once public store review is requested");
+  const vt2 = evaluateGoalCompletion(ct2, tfTurn2, { pr: prMerged });
+  assert.notEqual(vt2.verdict, "verified_done", "upgrading TestFlight-only to App Store review must not return verified_done without public submission");
+
+  // 2. Unfinished prose "E3 has not begun." strips "has not begun" from identity -> "E3" ->
+  //    subsequent "E3 completed." resolves it cleanly to verified_done!
+  const e3Turn1 = {
+    key: "paseo:srv_local.r40_e3_prose",
+    title: "Finish E3 training",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging, QA, and finish E3.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging. E3 has not begun."
+  };
+  const ce1 = deriveGoalContract(e3Turn1, { pr: prMerged });
+  assert.equal(evaluateGoalCompletion(ce1, e3Turn1, { pr: prMerged }).verdict, "continue_goal");
+  const e3Turn2 = {
+    ...e3Turn1,
+    lastAgentFull: "E3 completed."
+  };
+  const ce2 = deriveGoalContract(e3Turn2, { existingContract: ce1, pr: prMerged });
+  assert.equal(evaluateGoalCompletion(ce2, e3Turn2, { pr: prMerged }).verdict, "verified_done", "'E3 completed.' must resolve synthetic prose milestone from 'E3 has not begun.'");
+});

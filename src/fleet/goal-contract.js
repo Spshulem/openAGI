@@ -749,17 +749,29 @@ export function deriveGoalContract(
   const globalRolloutConfirmed = (goalChanged || globalRolloutNegatedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN" || prHeadChangedSinceQa || prHeadChangedSinceDeploy || redeployedWithoutQa || reportStaleForCurrentContext)
     ? false
     : Boolean((globalRolloutNow && deployedConfirmed && qaConfirmed) || (existingContract?.globalRolloutConfirmed && deployedConfirmed && qaConfirmed));
-  const storeSubmissionCompleteNow = !reportStaleForCurrentContext
+  const publicStoreSubmittedNow = !reportStaleForCurrentContext
     && !SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport)
     && !SUBMISSION_UNSUBMITTED_RE.test(latestReport)
     && !SUBMISSION_AWAITS_OWNER_SIGNOFF_RE.test(latestReport)
-    && (
-      hasAffirmativeSentenceMatch(latestReport, PUBLIC_STORE_SUBMITTED_RE)
-      || (!requiresPublicStoreReview && hasAffirmativeSentenceMatch(latestReport, TESTFLIGHT_UPLOAD_VALID_RE))
-    );
+    && hasAffirmativeSentenceMatch(latestReport, PUBLIC_STORE_SUBMITTED_RE);
+  const internalUploadValidNow = !reportStaleForCurrentContext
+    && !SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport)
+    && !SUBMISSION_UNSUBMITTED_RE.test(latestReport)
+    && !SUBMISSION_AWAITS_OWNER_SIGNOFF_RE.test(latestReport)
+    && hasAffirmativeSentenceMatch(latestReport, TESTFLIGHT_UPLOAD_VALID_RE);
+  const prevSubmissionScope = existingContract?.storeSubmissionConfirmedScope
+    ?? (existingContract?.storeSubmissionConfirmed ? (existingContract?.requiresPublicStoreReview ? "public" : "internal") : null);
+  const prevConfirmedCoversScope = Boolean(
+    existingContract?.storeSubmissionConfirmed
+    && (!requiresPublicStoreReview || prevSubmissionScope === "public")
+  );
+  const storeSubmissionCompleteNow = publicStoreSubmittedNow || (!requiresPublicStoreReview && internalUploadValidNow);
   const storeSubmissionConfirmed = (goalChanged || reportPreDatesPrHead || SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport) || SUBMISSION_UNSUBMITTED_RE.test(latestReport))
     ? false
-    : Boolean(storeSubmissionCompleteNow || existingContract?.storeSubmissionConfirmed);
+    : Boolean(storeSubmissionCompleteNow || prevConfirmedCoversScope);
+  const storeSubmissionConfirmedScope = storeSubmissionConfirmed
+    ? (publicStoreSubmittedNow || prevSubmissionScope === "public" ? "public" : "internal")
+    : null;
 
   // Merge extracted milestones onto existing milestones (discarding obsolete
   // milestones from a previous goal when the authoritative goal changes, and
@@ -872,14 +884,14 @@ export function deriveGoalContract(
       if (/^all\s+checks\s+are\s+complete/i.test(sentence)) continue;
       const label = cleanLine(
         sentence
-          .replace(/\b(?:is|are|remains?|still|currently)\s+(?:in\s+progress|pending|open|not\s+yet\s+started|unfinished|incomplete|wip|todo|blocked)\b.*$/i, "")
-          .replace(/\b(?:in\s+progress|pending|not\s+yet\s+started|wip|todo)\b.*$/i, "")
+          .replace(/\b(?:is|are|was|were|has|have|did|remains?|still|currently)\s+(?:not(?:\s+yet)?\s+|yet\s+to\s+|never\s+)?(?:in\s+progress|pending|open|started|begun|complete(?:d)?|finished|done|verified|trained|deployed|qa'?d|green|passing|passed|updated|written|published|resolved|fixed|merged|unfinished|incomplete|wip|todo|blocked|no[- ]?go|stopped|failing|unstarted)\b.*$/i, "")
+          .replace(/\b(?:not(?:\s+yet)?\s+(?:started|begun|complete(?:d)?|finished|done|verified|trained|deployed|qa'?d|updated|written|published)|in\s+progress|pending|wip|todo|unstarted|unfinished|incomplete)\b.*$/i, "")
           .replace(/[:;,.\-–—\s]+$/, "") || sentence,
         72
       );
-      if (!label || label.length < 4) continue;
-      const k = label.toLowerCase();
       const candKws = proseKeywords(label);
+      if (!label || label.length < 2 || !candKws.length) continue;
+      const k = label.toLowerCase();
       const duplicatesBullet = existingBulletKeywordSets.some((bKws) =>
         candKws.length > 0
         && bKws.length > 0
@@ -974,6 +986,7 @@ export function deriveGoalContract(
     testflightOnly,
     requiresShipping,
     storeSubmissionConfirmed,
+    storeSubmissionConfirmedScope,
     localOnly,
     reportOnly,
     ownerStoppedContinuation,
