@@ -10,7 +10,18 @@ import crypto from "node:crypto";
 import { isOwnerPrincipal } from "../owner-authority.js";
 import { isVerifiedApprovalActor } from "../approval-executor.js";
 import { SUPERVISOR_PREFIX, threadHealth } from "./classify.js";
-import { isFinishedNoticeCard, normalizeBatchCardsInput, selectBatchTargetCards } from "./coordinator.js";
+import {
+  BATCH_DELIVERY_DEADLINE_MS,
+  BATCH_DELIVERY_PER_CARD_MS,
+  BATCH_METADATA_DEADLINE_MS,
+  BATCH_METADATA_PER_CARD_MS,
+  METADATA_CARD_OPS,
+  isBatchTransportFailure,
+  isFinishedNoticeCard,
+  normalizeBatchCardsInput,
+  runCardActionBounded,
+  selectBatchTargetCards
+} from "./coordinator.js";
 import { ACTIVE_WORK_TOOL_NAMES, registerActiveWorkTools } from "./active-work.js";
 import { buildCanonicalPortfolio } from "./portfolio.js";
 import { AUTO_APPROVE_CATEGORIES, AUTO_APPROVE_CATEGORY_MODES } from "./preferences.js";
@@ -698,27 +709,281 @@ export function registerFleetTools(registry, supervisor) {
     handler: async (args, context) => {
       if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
       const actorMeta = resolveFleetToolActor(context);
+      const turnSignal = context?.signal ?? null;
+      const actionSignal = context?.actionSignal ?? null;
+      const stopSignal = turnSignal ?? actionSignal ?? null;
+      const inFlightSignal = actionSignal ?? turnSignal ?? null;
+      const callerDeadlineAt = Number.isFinite(context?.deadlineAt) ? context.deadlineAt : null;
+      const callerPerCardTimeoutMs = Number.isFinite(context?.perCardTimeoutMs) && context.perCardTimeoutMs > 0
+        ? context.perCardTimeoutMs
+        : null;
+
       if (Array.isArray(args?.pinnedTargets)) {
-        const results = [];
-        let succeeded = 0;
-        let halted = 0;
+        const pinnedTargets = args.pinnedTargets;
+        if (pinnedTargets.length === 0) {
+          return {
+            ok: true,
+            op: args.op,
+            total: 0,
+            succeeded: 0,
+            halted: 0,
+            detail: "No open decision cards matched that batch filter.",
+            results: []
+          };
+        }
         const stillFinished = args.onlyFinished === true
           ? new Set((Array.isArray(readState(supervisor).cards) ? readState(supervisor).cards : []).filter(isFinishedNoticeCard).map((card) => card.id))
           : null;
-        for (const target of args.pinnedTargets) {
+        const skippedById = new Map();
+        const eligibleTargets = [];
+        for (const target of pinnedTargets) {
           if (stillFinished && !stillFinished.has(target.cardId)) {
-            halted += 1;
-            results.push({ cardId: target.cardId, headline: clip(target.headline ?? target.cardId, 100), prRef: target.prRef ?? null, ok: false, status: "skipped",
-              detail: "It now waits on you (or is gone), so it was not cleared." });
-            continue;
+            skippedById.set(target.cardId, {
+              cardId: target.cardId,
+              headline: clip(target.headline ?? target.cardId, 100),
+              prRef: target.prRef ?? null,
+              ok: false,
+              status: "skipped",
+              detail: "It now waits on you (or is gone), so it was not cleared."
+            });
+          } else {
+            eligibleTargets.push(target);
           }
-          const outcome = await supervisor.actCard(target.cardId, {
-            op: target.op,
-            ...(target.value != null ? { value: target.value } : {}),
+        }
+        if (eligibleTargets.length === 0) {
+          const results = pinnedTargets.map((t) => skippedById.get(t.cardId));
+          return {
+            ok: false,
+            op: args.op,
+            total: results.length,
+            succeeded: 0,
+            halted: results.length,
+            detail: `Processed ${results.length} card${results.length === 1 ? "" : "s"}: 0 succeeded, ${results.length} halted.`,
+            results
+          };
+        }
+
+        // Delegate uniform pinned batches (e.g. dismiss finished notices, defer,
+        // fix_ci, merge green PRs) to one single batchActCards RPC instead of
+        // N serial actCard RPCs across the remote fleet channel.
+        const BATCH_DIRECT_OPS = new Set(["dismiss", "defer", "fix_ci", "merge", "answer", "reply"]);
+        const firstOp = eligibleTargets[0].op;
+        const canDelegateOp = typeof supervisor.batchActCards === "function"
+          && BATCH_DIRECT_OPS.has(firstOp)
+          && eligibleTargets.every((t) => (
+            t.op === firstOp
+            && !String(t.cardId ?? "").startsWith("pref:")
+            && !t.clarification
+            && !t.instructions
+          ));
+        let canDelegateSingleBatch = false;
+        let delegatedValue = null;
+        if (canDelegateOp) {
+          const firstVal = eligibleTargets[0].value ?? null;
+          if (eligibleTargets.every((t) => (t.value ?? null) === firstVal)) {
+            canDelegateSingleBatch = true;
+            delegatedValue = firstVal;
+          } else if (firstOp === "merge" && eligibleTargets.every((t) => (t.value ?? null) === (t.prRef ?? null))) {
+            // Each merge target carries its own card.prRef; omitting value lets
+            // the fleet computer resolve each pinned card's own prRef safely.
+            canDelegateSingleBatch = true;
+            delegatedValue = null;
+          }
+        }
+
+        if (canDelegateSingleBatch) {
+          const batchRes = await supervisor.batchActCards({
+            op: firstOp,
+            ...(args.onlyFinished === true && (firstOp === "dismiss" || firstOp === "defer") ? { filter: "finished" } : {}),
+            cardIds: eligibleTargets.map((t) => t.cardId),
+            ...(delegatedValue != null ? { value: delegatedValue } : {}),
+            ...(callerDeadlineAt != null ? { deadlineAt: callerDeadlineAt } : {}),
+            ...(callerPerCardTimeoutMs != null ? { perCardTimeoutMs: callerPerCardTimeoutMs } : {}),
+            ...(turnSignal ? { signal: turnSignal } : {}),
+            ...(actionSignal ? { actionSignal } : {}),
             actor: actorMeta.by,
             ...(actorMeta.via ? { actorVia: actorMeta.via } : {})
           });
+          const hasBatchResults = Array.isArray(batchRes?.results);
+          const byId = new Map();
+          if (hasBatchResults) {
+            for (const item of batchRes.results) {
+              const rawId = String(item?.cardId ?? "");
+              if (!rawId) continue;
+              byId.set(rawId, item);
+              byId.set(rawId.replace(/^question:/, ""), item);
+            }
+          }
+          const results = [];
+          let succeeded = 0;
+          let halted = 0;
+          const batchFailed = Boolean(batchRes && (batchRes.transportFailed || batchRes.timedOut || batchRes.cancelled || batchRes.ok === false));
+          for (const target of pinnedTargets) {
+            const skipped = skippedById.get(target.cardId);
+            if (skipped) {
+              halted += 1;
+              results.push(skipped);
+              continue;
+            }
+            const rawId = String(target.cardId ?? "");
+            const matched = byId.get(rawId) ?? byId.get(rawId.replace(/^question:/, "")) ?? null;
+            if (matched) {
+              if (matched.ok !== false) succeeded += 1;
+              else halted += 1;
+              results.push(matched);
+            } else if (batchFailed) {
+              halted += 1;
+              results.push({
+                cardId: target.cardId,
+                headline: clip(target.headline ?? target.cardId, 100),
+                prRef: target.prRef ?? null,
+                ok: false,
+                status: batchRes.cancelled ? "cancelled" : (batchRes.timedOut ? "timed_out" : "blocked"),
+                ...(batchRes.timedOut ? { timedOut: true } : {}),
+                ...(batchRes.transportFailed ? { transportFailed: true } : {}),
+                ...(batchRes.cancelled ? { cancelled: true } : {}),
+                detail: clip(batchRes.detail ?? "Batch card action failed.", 180) || null
+              });
+            } else if (args.onlyFinished === true) {
+              halted += 1;
+              results.push({
+                cardId: target.cardId,
+                headline: clip(target.headline ?? target.cardId, 100),
+                prRef: target.prRef ?? null,
+                ok: false,
+                status: "skipped",
+                detail: "It now waits on you (or is gone), so it was not cleared."
+              });
+            } else if (!hasBatchResults && batchRes?.ok === true) {
+              succeeded += 1;
+              results.push({
+                cardId: target.cardId,
+                headline: clip(target.headline ?? target.cardId, 100),
+                prRef: target.prRef ?? null,
+                ok: true,
+                status: "done",
+                detail: null
+              });
+            } else {
+              halted += 1;
+              results.push({
+                cardId: target.cardId,
+                headline: clip(target.headline ?? target.cardId, 100),
+                prRef: target.prRef ?? null,
+                ok: false,
+                status: "closed",
+                detail: null
+              });
+            }
+          }
+          const total = pinnedTargets.length;
+          return {
+            ok: halted === 0 && batchRes?.ok !== false,
+            op: args.op,
+            total,
+            succeeded,
+            halted,
+            ...(batchRes?.status === "unsupported" ? { status: "unsupported" } : {}),
+            ...(batchRes?.stoppedEarly ? { stoppedEarly: true } : {}),
+            ...(batchRes?.timedOut ? { timedOut: true } : {}),
+            ...(batchRes?.transportFailed ? { transportFailed: true } : {}),
+            ...(batchRes?.cancelled ? { cancelled: true } : {}),
+            detail: (batchRes?.status === "unsupported" || batchRes?.stoppedEarly || batchRes?.transportFailed || batchRes?.timedOut || batchRes?.cancelled || (batchRes?.ok === false && (!hasBatchResults || batchRes.results.length === 0))) && batchRes?.detail
+              ? batchRes.detail
+              : `Processed ${total} card${total === 1 ? "" : "s"}: ${succeeded} succeeded${halted ? `, ${halted} halted` : ""}.`,
+            results
+          };
+        }
+
+        // Mixed-op pinned targets (e.g. primary/secondary resolved per card or
+        // preference cards): run serially with bounded overall/per-card
+        // deadlines, abort checks, and transport fail-fast.
+        const allMetadata = eligibleTargets.every((t) => METADATA_CARD_OPS.has(String(t.op ?? "").toLowerCase()));
+        const nowMs = Date.now();
+        const defaultBudgetMs = allMetadata ? BATCH_METADATA_DEADLINE_MS : BATCH_DELIVERY_DEADLINE_MS;
+        const effectiveDeadlineAt = callerDeadlineAt ?? (nowMs + defaultBudgetMs);
+        const totalBudgetMs = Math.max(0, effectiveDeadlineAt - nowMs);
+        const stopMarginMs = Math.min(2_000, Math.floor(totalBudgetMs / 5));
+
+        const results = [];
+        let succeeded = 0;
+        let halted = 0;
+        let attempted = 0;
+        let stoppedEarly = false;
+        let timedOut = false;
+        let transportFailed = false;
+        let cancelled = false;
+        let stopReason = null;
+        let consecutiveTimeouts = 0;
+
+        const pushRemainingPinned = (startIdx, status, detail, flags = {}) => {
+          for (let j = startIdx; j < pinnedTargets.length; j += 1) {
+            const rem = pinnedTargets[j];
+            const skipped = skippedById.get(rem.cardId);
+            if (skipped) {
+              halted += 1;
+              results.push(skipped);
+              continue;
+            }
+            halted += 1;
+            results.push({
+              cardId: rem.cardId,
+              headline: clip(rem.headline ?? rem.cardId, 100),
+              prRef: rem.prRef ?? null,
+              ok: false,
+              status,
+              ...flags,
+              detail
+            });
+          }
+        };
+
+        for (let i = 0; i < pinnedTargets.length; i += 1) {
+          const target = pinnedTargets[i];
+          const skipped = skippedById.get(target.cardId);
+          if (skipped) {
+            halted += 1;
+            results.push(skipped);
+            continue;
+          }
+          if (stopSignal?.aborted) {
+            stoppedEarly = true;
+            cancelled = true;
+            stopReason = "Batch cancelled before completing remaining cards.";
+            pushRemainingPinned(i, "cancelled", "Batch cancelled before acting on this card.", { cancelled: true });
+            break;
+          }
+          const remainingMs = effectiveDeadlineAt - Date.now();
+          if (remainingMs <= 0 || (attempted > 0 && remainingMs <= stopMarginMs)) {
+            stoppedEarly = true;
+            timedOut = true;
+            stopReason = "Batch time budget reached before completing remaining cards; retry remaining cards separately.";
+            pushRemainingPinned(i, "timed_out", "Batch time budget reached before acting on this card.", { timedOut: true });
+            break;
+          }
+
+          const cardIsMetadata = METADATA_CARD_OPS.has(String(target.op ?? "").toLowerCase());
+          const defaultCardCap = cardIsMetadata ? BATCH_METADATA_PER_CARD_MS : BATCH_DELIVERY_PER_CARD_MS;
+          const configuredCap = callerPerCardTimeoutMs ?? defaultCardCap;
+          const cardCapMs = Math.max(1, Math.min(configuredCap, remainingMs));
+          const cardDeadlineAt = Date.now() + cardCapMs;
+
+          attempted += 1;
+          const outcome = await runCardActionBounded(
+            () => supervisor.actCard(target.cardId, {
+              op: target.op,
+              ...(target.value != null ? { value: target.value } : {}),
+              actor: actorMeta.by,
+              ...(actorMeta.via ? { actorVia: actorMeta.via } : {}),
+              ...(inFlightSignal ? { signal: inFlightSignal } : {}),
+              deadlineAt: cardDeadlineAt
+            }),
+            { timeoutMs: cardCapMs, isMetadata: cardIsMetadata, signal: inFlightSignal }
+          );
           const itemOk = Boolean(outcome && outcome.ok !== false);
+          const itemTimedOut = outcome?.timedOut === true || outcome?.status === "timed_out";
+          const itemCancelled = outcome?.cancelled === true || outcome?.status === "cancelled";
+          const itemTransportFailed = isBatchTransportFailure(outcome);
           if (itemOk) succeeded += 1;
           else halted += 1;
           results.push({
@@ -727,18 +992,59 @@ export function registerFleetTools(registry, supervisor) {
             prRef: target.prRef ?? null,
             ok: itemOk,
             status: outcome?.status ?? (outcome ? "done" : "closed"),
+            ...(itemTimedOut ? { timedOut: true } : {}),
+            ...(itemTransportFailed ? { transportFailed: true } : {}),
+            ...(itemCancelled ? { cancelled: true } : {}),
+            ...(outcome?.outcome ? { outcome: outcome.outcome } : {}),
             detail: clip(outcome?.detail ?? "", 180) || null
           });
+
+          const hasMore = i + 1 < pinnedTargets.length;
+          if (itemCancelled || stopSignal?.aborted) {
+            cancelled = true;
+            if (hasMore) {
+              stoppedEarly = true;
+              stopReason = "Batch cancelled before completing remaining cards.";
+              pushRemainingPinned(i + 1, "cancelled", "Batch cancelled before acting on this card.", { cancelled: true });
+            }
+            break;
+          }
+          if (itemTransportFailed) {
+            transportFailed = true;
+            if (itemTimedOut) timedOut = true;
+            if (hasMore) {
+              stoppedEarly = true;
+              stopReason = clip(outcome?.detail || "Fleet computer timed out or could not be reached.", 160);
+              pushRemainingPinned(i + 1, "skipped", "Stopped batch early because the fleet computer timed out or could not be reached.", { transportFailed: true });
+            }
+            break;
+          }
+          if (itemTimedOut) {
+            timedOut = true;
+            consecutiveTimeouts += 1;
+            if (hasMore && (cardIsMetadata || consecutiveTimeouts >= 2)) {
+              stoppedEarly = true;
+              stopReason = "Stopped batch early after card action timeout; retry remaining cards individually.";
+              pushRemainingPinned(i + 1, "skipped", "Stopped batch early after an earlier card timed out.", { timedOut: true });
+              break;
+            }
+          } else {
+            consecutiveTimeouts = 0;
+          }
         }
-        const total = args.pinnedTargets.length;
+        const total = pinnedTargets.length;
         return {
-          ok: halted === 0,
+          ok: halted === 0 && !stoppedEarly,
           op: args.op,
           total,
           succeeded,
           halted,
-          detail: total === 0
-            ? "No open decision cards matched that batch filter."
+          ...(stoppedEarly ? { stoppedEarly: true } : {}),
+          ...(timedOut ? { timedOut: true } : {}),
+          ...(transportFailed ? { transportFailed: true } : {}),
+          ...(cancelled ? { cancelled: true } : {}),
+          detail: stoppedEarly && stopReason
+            ? `Stopped early after ${attempted}/${total} card${total === 1 ? "" : "s"} (${succeeded} succeeded, ${halted} halted): ${stopReason}`
             : `Processed ${total} card${total === 1 ? "" : "s"}: ${succeeded} succeeded${halted ? `, ${halted} halted` : ""}.`,
           results
         };
@@ -748,6 +1054,10 @@ export function registerFleetTools(registry, supervisor) {
         filter: args.filter ?? null,
         cardIds: args.cardIds ?? null,
         value: args.value ?? null,
+        ...(callerDeadlineAt != null ? { deadlineAt: callerDeadlineAt } : {}),
+        ...(callerPerCardTimeoutMs != null ? { perCardTimeoutMs: callerPerCardTimeoutMs } : {}),
+        ...(turnSignal ? { signal: turnSignal } : {}),
+        ...(actionSignal ? { actionSignal } : {}),
         actor: actorMeta.by,
         ...(actorMeta.via ? { actorVia: actorMeta.via } : {})
       });

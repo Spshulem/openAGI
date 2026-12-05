@@ -840,9 +840,18 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         const value = typeof body.value === "string" ? body.value.trim()
           : (op === "defer" && typeof body.value === "number" && Number.isFinite(body.value) ? body.value : null);
         if (typeof value === "string" && value.length > REPLY_MAX) return fail(400, "Option value is too long.");
+        let perCardTimeoutMs = null;
+        if (body.perCardTimeoutMs !== undefined && body.perCardTimeoutMs !== null) {
+          if (typeof body.perCardTimeoutMs !== "number" || !Number.isFinite(body.perCardTimeoutMs)
+              || body.perCardTimeoutMs < 1 || body.perCardTimeoutMs > 60_000) {
+            return fail(400, "perCardTimeoutMs must be a number between 1 and 60000.");
+          }
+          perCardTimeoutMs = Math.floor(body.perCardTimeoutMs);
+        }
         try {
           const result = await supervisor.batchActCards({
             op, filter, cardIds, value, ...sendOptions,
+            ...(perCardTimeoutMs != null ? { perCardTimeoutMs } : {}),
             actor: resolvedActor,
             ...(resolvedActorVia ? { actorVia: resolvedActorVia } : {})
           });
