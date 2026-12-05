@@ -1315,6 +1315,21 @@ export function deriveGoalContract(
     && activeGoal?.state !== "paused"
     && existingContract?.autoContinueLockedOff !== true;
 
+  const completionInvalidated = existingContract?.status === "verified_done" && (
+    goalChanged
+    || reportPreDatesPrHead
+    || prHeadChangedSinceDeploy
+    || prHeadChangedSinceQa
+    || prHeadChangedSinceSubmission
+    || redeployedWithoutQa
+    || Boolean(pr && pr.state === "OPEN" && !localOnly && !prReadiness(pr).ready)
+    || milestones.some((m) => m.status === "open" || m.status === "blocked_on_owner")
+    || hasNewOpenOrBlocked
+    || (workflowKind === "ship_and_qa" && !localOnly && ((requiresDeploy && !deployedConfirmed) || !qaConfirmed))
+    || (workflowKind === "store_submission" && !storeSubmissionConfirmed)
+  );
+  const resetDoneStatus = goalChanged || completionInvalidated;
+
   return {
     threadKey: thread.key,
     title: cleanLine(thread?.title || thread?.workspace || thread.key, 120),
@@ -1338,7 +1353,7 @@ export function deriveGoalContract(
     ),
     workflowKind,
     stages,
-    currentStage: goalChanged ? stages[0] : (existingContract?.currentStage ?? stages[0]),
+    currentStage: resetDoneStatus ? stages[0] : (existingContract?.currentStage ?? stages[0]),
     goalUpdatedAt: activeGoal?.goalUpdatedAt ?? existingContract?.goalUpdatedAt ?? null,
     goalReplaced,
     milestones,
@@ -1382,7 +1397,7 @@ export function deriveGoalContract(
     lastContinuationAt: goalChanged ? null : (existingContract?.lastContinuationAt ?? null),
     lastProgressDigest: goalChanged ? null : (existingContract?.lastProgressDigest ?? null),
     ownerBlockedOn: goalChanged ? null : (existingContract?.ownerBlockedOn ?? null),
-    status: goalChanged ? "active" : (existingContract?.status ?? "active"),
+    status: resetDoneStatus ? "active" : (existingContract?.status ?? "active"),
     updatedAt: new Date(now).toISOString(),
     createdAt: existingContract?.createdAt ?? new Date(now).toISOString()
   };
@@ -1568,7 +1583,8 @@ export function evaluateGoalCompletion(
     );
     const persistedInternalSubmission = Boolean(contract.storeSubmissionConfirmed && !wantsPublicReview);
 
-    if (!shippingAlsoRequired && (publicStoreSubmitted || persistedPublicSubmission) && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork) {
+    const hasUnresolvedTestsInStore = !reportStaleForCurrentContext && Boolean(effectiveText) && hasUnresolvedTestFailuresIn(effectiveText);
+    if (!shippingAlsoRequired && (publicStoreSubmitted || persistedPublicSubmission) && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork && !hasUnresolvedTestsInStore) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
@@ -1577,7 +1593,7 @@ export function evaluateGoalCompletion(
       };
     }
 
-    if (!shippingAlsoRequired && !wantsPublicReview && (testflightValid || persistedInternalSubmission) && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork) {
+    if (!shippingAlsoRequired && !wantsPublicReview && (testflightValid || persistedInternalSubmission) && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork && !hasUnresolvedTestsInStore) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
@@ -1726,7 +1742,8 @@ export function evaluateGoalCompletion(
     const globalRolloutDone = !reportStaleForCurrentContext
       && !globalRolloutNegatedNow
       && (globalRolloutDoneNow || Boolean(contract.globalRolloutConfirmed));
-    if (prSatisfiesShipping && storeSubmissionSatisfied && globalRolloutDone && deploySatisfied && qaVerified && openMilestones.length === 0 && !proseHasUnfinishedWork) {
+    const hasUnresolvedTestsInShipping = !reportStaleForCurrentContext && Boolean(effectiveText) && hasUnresolvedTestFailuresIn(effectiveText);
+    if (prSatisfiesShipping && storeSubmissionSatisfied && globalRolloutDone && deploySatisfied && qaVerified && !hasUnresolvedTestsInShipping && openMilestones.length === 0 && !proseHasUnfinishedWork) {
       return {
         verdict: "verified_done",
         currentStage: "verified_done",
@@ -1758,7 +1775,7 @@ export function evaluateGoalCompletion(
 
     // 3c. QA passed cleanly AGAINST A DEPLOYED BUILD (or existing build for QA-only goals) with no unresolved failures!
     //     Require the linked PR (if any) to be merged and no non-rollout open milestones left before completing or prompting global rollout.
-    if (prSatisfiesShipping && storeSubmissionSatisfied && qaVerified && deploySatisfied && !hasUnresolvedQaBugs && nonGlobalOpenMilestones.length === 0 && !proseHasUnfinishedWork) {
+    if (prSatisfiesShipping && storeSubmissionSatisfied && qaVerified && deploySatisfied && !hasUnresolvedQaBugs && !hasUnresolvedTestsInShipping && nonGlobalOpenMilestones.length === 0 && !proseHasUnfinishedWork) {
       if ((contract.featureFlagRollout || globalRolloutMilestones.length > 0) && !globalRolloutDone) {
         if (reportOnlyScope || localOnlyScope) {
           return {

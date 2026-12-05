@@ -5036,3 +5036,63 @@ test("PR #459 Round 54 regressions: pre-deploy / previous-build QA rejected for 
   const localResolved = { ...localFailThread, lastAgentFull: "Earlier 2 tests failed. Fixed them and all tests pass. All requirements are complete." };
   assert.equal(evaluateGoalCompletion(deriveGoalContract(localResolved), localResolved).verdict, "verified_done");
 });
+
+test("PR #459 Round 55 regressions: shipping completion checks unresolved unit-test failures, and persisted verified_done invalidates when new PR head fails CI", (t) => {
+  // 1. Shipping goal with clean QA but "Unit tests are failing." MUST NOT return verified_done!
+  const prMerged = { ref: "acme/app#550", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const shipUnitFail = {
+    key: "paseo:srv_local.r55_ship_unit_fail",
+    title: "Deploy backend and ensure unit tests pass",
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to staging and QA. Ensure the build and unit tests pass.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging. Unit tests are failing."
+  };
+  const cShipFail = deriveGoalContract(shipUnitFail, { pr: prMerged });
+  assert.notEqual(
+    evaluateGoalCompletion(cShipFail, shipUnitFail, { pr: prMerged }).verdict,
+    "verified_done",
+    "shipping goal must not verify done when unit tests are failing"
+  );
+
+  // 2. Persisted verified_done contract at green head A resets to status='active' when synced at failing head B!
+  const storeDir = tmpDir("openagi-r55-invalidate-done-");
+  t.after(() => fs.rmSync(storeDir, { recursive: true, force: true }));
+  const gcStore = new GoalContractStore({ dir: storeDir });
+  const prGreenA = {
+    ref: "acme/app#551",
+    state: "OPEN",
+    headOid: "green_head_a",
+    mergeable: "MERGEABLE",
+    mergeState: "CLEAN",
+    ci: { state: "SUCCESS" },
+    unresolvedThreads: 0,
+    codexReview: { reviewedHead: true }
+  };
+  const prFailB = {
+    ref: "acme/app#551",
+    state: "OPEN",
+    headOid: "fail_head_b",
+    mergeable: "MERGEABLE",
+    mergeState: "UNSTABLE",
+    ci: { state: "FAILURE" },
+    unresolvedThreads: 0
+  };
+  const codeThread = {
+    key: "paseo:srv_local.r55_invalidate_done",
+    title: "Fix parser PR #551",
+    prRefs: ["acme/app#551"],
+    agentStatus: "idle",
+    lastUserText: "Fix parser and ensure CI passes.",
+    lastAgentAt: "2026-12-05T10:00:00.000Z",
+    lastAgentFull: "All requirements are complete."
+  };
+  const c1 = gcStore.syncThread(codeThread, { pr: prGreenA });
+  assert.equal(evaluateGoalCompletion(c1, codeThread, { pr: prGreenA }).verdict, "verified_done");
+  gcStore.markStatus(codeThread.key, "verified_done", { currentStage: "verified_done" });
+  assert.equal(gcStore.list({ status: "verified_done" }).length, 1);
+
+  const c2 = gcStore.syncThread(codeThread, { pr: prFailB });
+  assert.equal(c2.status, "active", "new failing PR head B must invalidate persisted verified_done status");
+  assert.notEqual(c2.currentStage, "verified_done");
+  assert.equal(gcStore.list({ status: "verified_done" }).length, 0);
+});
