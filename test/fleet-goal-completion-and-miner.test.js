@@ -7797,3 +7797,81 @@ test("PR #459 Round 86 regressions: modal prohibitions ('You must not deploy to 
   const vQaOpen = evaluateGoalCompletion(cQaOpen, existingQaOpenPr, { pr: prOpenGreen });
   assert.equal(vQaOpen.verdict, "verified_done", "existing-build QA must complete despite open contextual PR without asking pr_merge");
 });
+
+test("PR #459 Round 87 regressions: existing-build QA ignores contextual PR head changes, and ActiveWork acceptanceCriteria enforces owner scope restrictions", (t) => {
+  // 1. P2: Changing contextual PR headOid MUST NOT invalidate completed existing-build QA!
+  const dir = tmpDir("openagi-r87-existing-qa-head-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new GoalContractStore({ dir });
+
+  const prHeadA = { ref: "acme/app#870", state: "OPEN", headOid: "r87_head_A", ci: { state: "SUCCESS", failing: [] }, unresolvedThreads: 0 };
+  const prHeadB = { ref: "acme/app#870", state: "OPEN", headOid: "r87_head_B", ci: { state: "SUCCESS", failing: [] }, unresolvedThreads: 0 };
+  const qaThread = {
+    key: "paseo:srv_local.r87_existing_qa_head",
+    title: "Prod existing build QA",
+    prRefs: ["acme/app#870"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Run QA on the existing production build.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "QA passed cleanly on production."
+  };
+  const c1 = store.syncThread(qaThread, { pr: prHeadA });
+  assert.equal(c1.requiresDeploy, false);
+  assert.equal(c1.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(c1, qaThread, { pr: prHeadA }).verdict, "verified_done");
+  store.markStatus(qaThread.key, "verified_done", { currentStage: "verified_done" });
+
+  // Contextual PR gets a new commit (head B): existing-build QA MUST remain confirmed and verified_done!
+  const c2 = store.syncThread(qaThread, { pr: prHeadB });
+  assert.equal(c2.qaConfirmed, true, "contextual PR head change must not clear qaConfirmed on existing-build QA");
+  assert.deepEqual(c2.qaVerifiedEnvs, ["prod"]);
+  assert.equal(evaluateGoalCompletion(c2, qaThread, { pr: prHeadB }).verdict, "verified_done");
+
+  // Subsequent neutral report still stays verified_done!
+  const qaNeutral = { ...qaThread, lastAgentAt: "2026-12-05T10:15:00.000Z", lastAgentFull: "Logged QA notes." };
+  const c3 = store.syncThread(qaNeutral, { pr: prHeadB });
+  assert.equal(c3.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(c3, qaNeutral, { pr: prHeadB }).verdict, "verified_done");
+
+  // 2. P1: ActiveWork explicit `acceptanceCriteria` ("Report bugs only. Do not fix or edit code.") MUST enforce reportOnly in contract AND history miner!
+  const acThread = {
+    key: "paseo:srv_local.r87_ac_report_only",
+    title: "Staging QA",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Run QA on the existing staging build.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "QA found 2 bugs on staging."
+  };
+  const activeGoal = {
+    goal: "Run QA on the existing staging build.",
+    doneCriteria: "QA results recorded.",
+    acceptanceCriteria: "Report bugs only. Do not fix or edit code.",
+    acceptanceCriteriaExplicit: true
+  };
+  const cAc = deriveGoalContract(acThread, { activeGoal });
+  assert.equal(cAc.reportOnly, true, "ActiveWork acceptanceCriteria must set reportOnly=true");
+  const vAc = evaluateGoalCompletion(cAc, acThread);
+  assert.equal(vAc.verdict, "waiting", "reportOnly from acceptanceCriteria must hold fix_qa_bugs continuation");
+  assert.equal(vAc.scopeRestricted, true);
+
+  // History miner must also honor acceptanceCriteria even without a derived contract!
+  const mDir = tmpDir("openagi-r87-ac-miner-");
+  const mHome = tmpDir("openagi-r87-ac-home-");
+  t.after(() => {
+    fs.rmSync(mDir, { recursive: true, force: true });
+    fs.rmSync(mHome, { recursive: true, force: true });
+  });
+  const codexDir = path.join(mHome, ".codex", "sessions", "2026", "12", "05");
+  fs.mkdirSync(codexDir, { recursive: true });
+  for (const sid of ["87111111-aaaa-bbbb-cccc-111111111111", "87222222-aaaa-bbbb-cccc-222222222222"]) {
+    fs.writeFileSync(path.join(codexDir, `rollout-${sid}.jsonl`), [
+      JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "QA found 2 bugs on staging." } }),
+      JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Fix the bugs and retest staging." } })
+    ].join("\n") + "\n");
+  }
+  const miner = new HistoryPrecedentMiner({ dir: mDir });
+  miner.mine({ homeDir: mHome, minSessions: 2 });
+  assert.equal(miner.matchHabitForThread(acThread, { activeGoal }), null, "miner must honor report-only restriction in ActiveWork acceptanceCriteria");
+});

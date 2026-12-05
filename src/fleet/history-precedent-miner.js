@@ -55,8 +55,12 @@ function collectCurrentOwnerInstructions(thread, { contract = null, activeGoal =
   const parts = [];
   if (activeGoal?.goal) parts.push(activeGoal.goal);
   if (activeGoal?.doneCriteria) parts.push(activeGoal.doneCriteria);
+  if (activeGoal?.acceptanceCriteria) {
+    parts.push(Array.isArray(activeGoal.acceptanceCriteria) ? activeGoal.acceptanceCriteria.filter(Boolean).join("\n") : String(activeGoal.acceptanceCriteria));
+  }
   if (contract?.goal) parts.push(contract.goal);
   if (contract?.doneCriteria) parts.push(contract.doneCriteria);
+  if (contract?.acceptanceCriteria) parts.push(contract.acceptanceCriteria);
   if (thread?.title) parts.push(thread.title);
   const lastUser = String(thread?.lastUserText ?? "").trim();
   if (lastUser && !lastUser.startsWith(SUPERVISOR_PREFIX)) parts.push(lastUser);
@@ -599,8 +603,10 @@ export class HistoryPrecedentMiner {
     const ownerInstructions = collectCurrentOwnerInstructions(thread, { contract, activeGoal });
     const wholeGoalScopeText = [
       contract?.rawGoal || contract?.goal || "",
+      contract?.acceptanceCriteria || "",
       activeGoal?.goal || "",
       activeGoal?.doneCriteria || "",
+      activeGoal?.acceptanceCriteria ? (Array.isArray(activeGoal.acceptanceCriteria) ? activeGoal.acceptanceCriteria.filter(Boolean).join("\n") : String(activeGoal.acceptanceCriteria)) : "",
       ownerInstructions
     ].filter(Boolean).join("\n");
     const wholeGoalHasRedLine = Boolean(

@@ -1499,6 +1499,14 @@ export function goalDigestForText(rawGoal) {
   return normalized ? shortHash(normalized) : null;
 }
 
+function formatAcceptanceCriteria(activeGoal) {
+  const raw = activeGoal?.acceptanceCriteria;
+  const text = Array.isArray(raw) ? raw.filter(Boolean).join("\n") : String(raw ?? "");
+  const trimmed = redactSecrets(text.replace(/\s+/g, " ").trim()).slice(0, 600);
+  if (!trimmed || /^Owner evidence confirms the requested outcome/i.test(trimmed)) return "";
+  return trimmed;
+}
+
 export function deriveGoalContract(
   thread,
   { activeGoal = null, pr = null, existingContract = null, indexedSession = null, now = Date.now() } = {}
@@ -1576,10 +1584,12 @@ export function deriveGoalContract(
   ).slice(0, 4000);
   const anchoredGoal = clampText(rawAnchoredGoal, 360);
   const goalDigest = shortHash(rawAnchoredGoal);
+  const activeAcceptance = formatAcceptanceCriteria(activeGoal);
 
   const combinedIntent = [
     rawAnchoredGoal,
     activeGoal?.doneCriteria,
+    activeAcceptance,
     thread?.title,
     firstUserMsg,
     rawUserPrompt,
@@ -1602,16 +1612,22 @@ export function deriveGoalContract(
         : (existingContract?.goalUpdatedAt ?? null))
       : (existingContract?.goalUpdatedAt ?? null));
 
+  const acceptanceChanged = Boolean(
+    activeGoal
+    && existingContract
+    && (activeAcceptance || null) !== (existingContract.acceptanceCriteria ?? null)
+  );
   const goalChanged = Boolean(
     (existingContract?.goalDigest
       ? existingContract.goalDigest !== goalDigest
       : (existingContract?.goal && anchoredGoal && existingContract.goal !== anchoredGoal))
     || (activeGoal?.goalUpdatedAt && existingContract?.goalUpdatedAt && activeGoal.goalUpdatedAt !== existingContract.goalUpdatedAt)
+    || acceptanceChanged
     || Boolean(existingContract && replacementTurn && replacementIsNew)
   );
   const goalReplaced = Boolean(goalChanged || replacementTurn || existingContract?.goalReplaced);
   const intentForWorkflow = (goalReplaced && (activeGoal?.goal || rawAnchoredGoal))
-    ? [rawAnchoredGoal, activeGoal?.doneCriteria].filter(Boolean).join(" \n ")
+    ? [rawAnchoredGoal, activeGoal?.doneCriteria, activeAcceptance].filter(Boolean).join(" \n ")
     : combinedIntent;
 
   const deployScopeText = intentForWorkflow;
@@ -1728,6 +1744,7 @@ export function deriveGoalContract(
       : [
         activeGoal?.goal,
         activeGoal?.doneCriteria,
+        activeAcceptance,
         !activeGoal?.goal ? indexedSession?.meta?.initialOwnerPrompt : null,
         !activeGoal?.goal ? indexedSession?.goal : null
       ].filter(Boolean).join("\n");
@@ -1845,16 +1862,18 @@ export function deriveGoalContract(
   }
   const reportPreDatesGoalEdit = Boolean(goalBoundaryReportDigest && currentReportDigest === goalBoundaryReportDigest);
 
-  // Guard against reusing a stale agent report from an earlier PR head after new commits land.
-  const prHead = pr?.headOid ?? null;
-  const prHeadChanged = Boolean(prHead && existingContract?.lastReportPrHead && prHead !== existingContract.lastReportPrHead);
-  let stalePrHeadReportDigest = goalChanged ? null : (existingContract?.stalePrHeadReportDigest ?? null);
+  // Guard against reusing a stale agent report from an earlier PR head after new commits land,
+  // ONLY when the requested work is bound to that PR's build (not existing-build QA).
+  const bindToPrHead = requiresDeploy || workflowKind === "code_pr" || workflowKind === "store_submission" || requiresPrOpen || requiresPrMerge;
+  const prHead = bindToPrHead ? (pr?.headOid ?? null) : null;
+  const prHeadChanged = Boolean(bindToPrHead && prHead && existingContract?.lastReportPrHead && prHead !== existingContract.lastReportPrHead);
+  let stalePrHeadReportDigest = (goalChanged || !bindToPrHead) ? null : (existingContract?.stalePrHeadReportDigest ?? null);
   if (prHeadChanged && existingContract?.lastReportDigest && currentReportDigest === existingContract.lastReportDigest) {
     stalePrHeadReportDigest = currentReportDigest;
   } else if (stalePrHeadReportDigest && currentReportDigest !== stalePrHeadReportDigest) {
     stalePrHeadReportDigest = null;
   }
-  const reportPreDatesPrHead = Boolean(stalePrHeadReportDigest && currentReportDigest === stalePrHeadReportDigest);
+  const reportPreDatesPrHead = Boolean(bindToPrHead && stalePrHeadReportDigest && currentReportDigest === stalePrHeadReportDigest);
   const reportStaleForCurrentContext = reportPreDatesGoalEdit || reportPreDatesPrHead;
 
   const extractedMilestones = reportStaleForCurrentContext ? [] : extractMilestonesFromText(latestReport);
@@ -2375,6 +2394,7 @@ export function deriveGoalContract(
     goal: anchoredGoal,
     ...(rawAnchoredGoal.length > 360 ? { rawGoal: rawAnchoredGoal } : {}),
     goalDigest,
+    acceptanceCriteria: activeAcceptance || (!goalChanged ? (existingContract?.acceptanceCriteria ?? null) : null),
     doneCriteria: cleanLine(
       activeGoal?.doneCriteria && !/^Owner evidence confirms the requested outcome/i.test(activeGoal.doneCriteria)
         ? activeGoal.doneCriteria
@@ -2562,8 +2582,10 @@ export function hasOutstandingGoalScope(contract, thread, { pr = null, activeGoa
   if (proseHasUnfinishedWork) return true;
   const goalScopeText = [
     contract?.rawGoal || contract?.goal || "",
+    contract?.acceptanceCriteria || "",
     activeGoal?.goal || "",
-    activeGoal?.doneCriteria || ""
+    activeGoal?.doneCriteria || "",
+    formatAcceptanceCriteria(activeGoal)
   ].filter(Boolean).join("\n");
   if (
     MULTI_STEP_GOAL_RE.test(goalScopeText)
@@ -2603,9 +2625,17 @@ export function evaluateGoalCompletion(
   const reportPreDatesGoalEdit = Boolean(
     contract.goalBoundaryReportDigest && currentReportDigest === contract.goalBoundaryReportDigest
   );
+  const evalBindToPrHead = contract.requiresDeploy !== false
+    || contract.workflowKind === "code_pr"
+    || contract.workflowKind === "store_submission"
+    || Boolean(contract.requiresPrOpen)
+    || Boolean(contract.requiresPrMerge);
   const reportStaleForPrHead = Boolean(
-    (contract.stalePrHeadReportDigest && currentReportDigest === contract.stalePrHeadReportDigest)
-    || (pr?.headOid && contract.qaVerifiedPrHead && pr.headOid !== contract.qaVerifiedPrHead && currentReportDigest === contract.lastReportDigest)
+    evalBindToPrHead
+    && (
+      (contract.stalePrHeadReportDigest && currentReportDigest === contract.stalePrHeadReportDigest)
+      || (pr?.headOid && contract.qaVerifiedPrHead && pr.headOid !== contract.qaVerifiedPrHead && currentReportDigest === contract.lastReportDigest)
+    )
   );
   const reportStaleForCurrentContext = reportPreDatesGoalEdit || reportStaleForPrHead;
   const effectiveText = reportStaleForCurrentContext ? "" : latestText;
@@ -2674,7 +2704,7 @@ export function evaluateGoalCompletion(
     : Boolean(
       contract.localOnly
       || LOCAL_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg)
-      || (contract.localOnly === undefined && LOCAL_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}`))
+      || (contract.localOnly === undefined && LOCAL_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}\n${contract.acceptanceCriteria ?? ""}`))
     );
   const liftedReportOnlyNow = hasAffirmativeLiftMatch(latestOwnerMsg, LIFT_REPORT_ONLY_RE) && !REPORT_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg);
   const reportOnlyScope = liftedReportOnlyNow
@@ -2682,7 +2712,7 @@ export function evaluateGoalCompletion(
     : Boolean(
       contract.reportOnly
       || REPORT_ONLY_OWNER_SCOPE_RE.test(latestOwnerMsg)
-      || (contract.reportOnly === undefined && REPORT_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}`))
+      || (contract.reportOnly === undefined && REPORT_ONLY_OWNER_SCOPE_RE.test(`${contract.goal ?? ""}\n${contract.doneCriteria ?? ""}\n${contract.acceptanceCriteria ?? ""}`))
     );
   const globalRolloutMilestones = openMilestones.filter((m) => m.approvalFlags?.globalRollout || GLOBAL_ROLLOUT_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`));
   const nonGlobalOpenMilestones = openMilestones.filter((m) => !(m.approvalFlags?.globalRollout || GLOBAL_ROLLOUT_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`)));
