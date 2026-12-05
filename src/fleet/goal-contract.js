@@ -28,11 +28,13 @@ const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deplo
 const AUTHORIZED_PROD_DEPLOY_RE = /\b(?:deploy\s+(?:it\s+)?to\s+prod(?:uction)?|ship\s+(?:it\s+)?to\s+prod(?:uction)?|promote\s+(?:it\s+)?to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b/i;
 const PROD_DEPLOY_TARGET_RE = /\b(?:deploy(?:\s+it)?\s+to\s+prod(?:uction)?|ship(?:\s+it)?\s+to\s+prod(?:uction)?|promote(?:\s+it)?\s+to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b/i;
 const APPROVAL_DEPENDENT_PREFIX_RE = /\b(?:not(?:\s+yet)?|no\s+(?:specific\s+)?|never|do\s+not|don['’]?t|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:for|to|before)|before\s+(?:request(?:ing)?|ask(?:ing)?|seek(?:ing)?|getting|any)?|request(?:ing)?\s+(?:my\s+|your\s+|owner\s+)?(?:approval|sign-?off|permission)|ask(?:ing)?\s+(?:me|owner)\s+(?:before|to|for)|only\s+after|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off))\b/i;
+const APPROVAL_DEPENDENT_SUFFIX_RE = /\b(?:only\s+(?:after|if|once|when)\s+(?:i|you|owner)\s+(?:approve|confirm|sign\s+off|say\s+so)|after\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|once\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|(?:still\s+)?requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|with\s+(?:my\s+|owner\s+)?approval\s+first|if\s+(?:i|owner)\s+approve)\b/i;
+const OWNER_BLOCKER_NEGATED_PREFIX_RE = /\b(?:no(?!-go\b)|not(?:\s+any)?|none|zero|without|never|neither|no\s+longer|doesn['’]?t\s+need|does\s+not\s+need|don['’]?t\s+need|do\s+not\s+need)\s+(?:[a-z]+\s+){0,3}$/i;
 const DEPLOY_MILESTONE_RE = /\b(?:deploy(?:ment|ing)?|redeploy(?:ment|ing)?|ship(?:ping)?\s+to\s+(?:staging|prod(?:uction)?|live)|promote\s+to\s+(?:staging|prod(?:uction)?)|rollout)\b/i;
 const PROD_DEPLOY_MILESTONE_RE = /\b(?:prod(?:uction)?\s+(?:deploy(?:ment)?|release|launch)|deploy(?:ment|ing)?\s+(?:to\s+)?prod(?:uction)?|ship(?:ping)?\s+to\s+prod(?:uction)?|promote\s+to\s+prod(?:uction)?)\b/i;
 const NON_DEPLOY_PROD_REDLINE_RE = /\b(?:live\s+(?:db|database)\s+migration|submit\s+(?:build\s+|app\s+)?for\s+(?:app\s+store\s+)?review)\b/i;
 const GLOBAL_ROLLOUT_MILESTONE_RE = /\b(?:(?:enable|turn\s+on|roll\s*out|launch)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)|global\s+(?:feature\s+)?(?:flag\s+)?(?:rollout|enablement|launch))\b/i;
-const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|(?:do\s+not|don['’]?t|never)\s+(?:merge|deploy|ship)|without\s+(?:merging|deploying)|hold\s+(?:deploy(?:ment)?|off\s+on\s+deploy(?:ing|ment)?)|wait\s+(?:to|before)\s+deploy(?:ing)?|deploy\s+only\s+after\s+(?:i|owner)\s+approve)\b/i;
+const NO_DEPLOY_APPROVED_RE = /\b(?:no\s+(?:specific\s+)?(?:merge|deploy(?:ment)?|flag\s+change)\s+(?:is\s+)?approved|(?:do\s+not|don['’]?t|never)\s+(?:merge|deploy|ship)|without\s+(?:merging|deploying)|hold\s+(?:deploy(?:ment)?|off\s+on\s+deploy(?:ing|ment)?)|wait\s+(?:to|before)\s+deploy(?:ing)?|deploy(?:\s+(?:it|this|to\s+(?:staging|prod(?:uction)?)))?\s+only\s+(?:after|if|once|when)\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off))\b/i;
 const LOCAL_ONLY_OWNER_SCOPE_RE = /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:push(?:ing)?|pr\b|pull\s+request|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr)|no\s+(?:pr\b|pull\s+request|push))\b/i;
 const LOCAL_ONLY_DISALLOWED_MILESTONE_RE = /\b(?:push(?:\s+(?:branch|changes|commits?|to\s+(?:remote|origin|github)))?|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr|pull\s+request|\bpr\b|merge\b|deploy(?:ment|ing)?|release\b|rollout|publish(?:ing)?|testflight|app\s+store|play\s+store|store\s+(?:submission|review)|staging|prod(?:uction)?)\b/i;
 const LIFT_LOCAL_ONLY_RE = /\b(?:push\s+(?:it|the\s+branch|and\s+open)|open\s+(?:a\s+)?pr|create\s+(?:a\s+)?pr|go\s+ahead\s+and\s+push)\b/i;
@@ -79,7 +81,7 @@ const FULL_GOAL_DONE_RE = /\b(?:all\s+(?:in[- ]scope\s+)?(?:goals?|milestones?|b
 const OPEN_MILESTONE_SIGNAL_RE = /\b(?:remains?\s+(?:stopped|open|no[- ]?go|pending|blocked|unfinished|incomplete)|(?:has|have|did)\s+not\s+(?:yet\s+)?(?:started|begun|pass(?:ed)?|succeed(?:ed)?|complete(?:d)?|verified)|not\s+(?:yet\s+)?(?:started|begun|complete|completed|verified|done|trained|deployed|qa'?d|green|passing|passed)|no\s+real\s+training|0\/[1-9]\d*|still\s+(?:open|pending|failing|unfinished|failing\s+gates|needs?\s+(?:a\s+|to\s+)?(?:training|run|work|fix|verification|qa|deploy|benchmark|test))|failed\s+.*gates?)\b/i;
 const OPEN_MILESTONE_STATUS_RE = /\b(?:pending|in\s+progress|wip|work\s+in\s+progress|todo|to\s+do|queued|ongoing|unstarted|incomplete|unfinished)\b/i;
 const NEGATED_OPEN_STATUS_RE = /\b(?:no|0|zero|none)\s+(?:[a-z]+\s+){0,2}(?:pending|open|incomplete|unfinished|todo|remaining)\b/i;
-const DONE_MILESTONE_SIGNAL_RE = /\b(?:loaded\s+and\s+serving|passed\s+(?:holdout\s+)?checks?|merged\s+and\s+installed|verified\s+with\s+\d+|completed\s+successfully|succeeded\b|all\s+\d+\s+tests?\s+pass(?:ed)?|done\b|green\b)\b/i;
+const DONE_MILESTONE_SIGNAL_RE = /\b(?:loaded\s+and\s+serving|passed\s+(?:holdout\s+)?checks?|merged\s+and\s+installed|verified\s+with\s+\d+|completed\s+successfully|succeeded\b|all\s+(?:\d+\s+)?(?:tests?|checks?|benchmarks?)\s+pass(?:ed)?|done\b|green\b)\b/i;
 const PASS_FRACTION_RE = /\b(\d+)\s*\/\s*(\d+)\s+(?:(?:[a-z0-9_-]+\s+){0,3})?(?:pass(?:ed|ing)?|complete(?:d)?|done|green|verified|met|succeeded)\b/gi;
 const PASS_FRACTION_AFTER_VERB_RE = /\b(?:pass(?:ed|ing)?|complete(?:d)?|verified|met|succeeded)\s+(\d+)\s*\/\s*(\d+)(?:\s+[a-z0-9_-]+){0,3}\b/gi;
 const FAILED_SCENARIO_RE = /\b(?:scenarios?|checks?|flows?|tests?|cases?|suites?|steps?)\s+(?:failed|failing)\b/i;
@@ -168,6 +170,29 @@ function hasAffirmativeSentenceMatch(text, targetRe, negatedPrefixRe = GLOBAL_RO
     else lastAffirmativeIdx = i;
   }
   return lastAffirmativeIdx >= 0 && lastAffirmativeIdx > lastNegatedIdx;
+}
+
+function hasAffirmativeDeployAuthorization(text, targetRe) {
+  const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  let lastAffirmativeIdx = -1;
+  let lastRestrictedIdx = -1;
+  for (let i = 0; i < sentences.length; i += 1) {
+    const sentence = sentences[i];
+    const m = targetRe.exec(sentence);
+    if (!m) continue;
+    const prefix = sentence.slice(Math.max(0, m.index - 80), m.index);
+    const suffix = sentence.slice(m.index + m[0].length, m.index + m[0].length + 80);
+    if (APPROVAL_DEPENDENT_PREFIX_RE.test(prefix) || APPROVAL_DEPENDENT_SUFFIX_RE.test(suffix)) {
+      lastRestrictedIdx = i;
+    } else {
+      lastAffirmativeIdx = i;
+    }
+  }
+  return lastAffirmativeIdx >= 0 && lastAffirmativeIdx > lastRestrictedIdx;
+}
+
+function hasAffirmativeOwnerBlocker(text) {
+  return hasAffirmativeSentenceMatch(text, OWNER_UNLOCK_BLOCK_RE, OWNER_BLOCKER_NEGATED_PREFIX_RE);
 }
 
 function hasOwnerStopRestriction(text) {
@@ -297,7 +322,7 @@ export function extractMilestonesFromText(text) {
     const doneNegated = DONE_MILESTONE_SIGNAL_RE.test(detail) && !doneAffirmative;
     const hasOpenStatus = OPEN_MILESTONE_STATUS_RE.test(detail) && !NEGATED_OPEN_STATUS_RE.test(detail);
     let status = "noted";
-    if (OWNER_UNLOCK_BLOCK_RE.test(detail)) status = "blocked_on_owner";
+    if (hasAffirmativeOwnerBlocker(detail)) status = "blocked_on_owner";
     else if (frac.hasPartial || doneNegated || OPEN_MILESTONE_SIGNAL_RE.test(detail) || hasOpenStatus) status = "open";
     else if (frac.hasFull || doneAffirmative) status = "done";
 
@@ -469,12 +494,12 @@ export function deriveGoalContract(
     && !reportOnly
     && !ownerRevokedAfterGateApproval
     && ownerTextIsFreshForGoal
-    && hasAffirmativeSentenceMatch(latestOwnerText, AUTHORIZED_DEPLOY_RE, APPROVAL_DEPENDENT_PREFIX_RE);
+    && hasAffirmativeDeployAuthorization(latestOwnerText, AUTHORIZED_DEPLOY_RE);
   const explicitProdDeployReauthNow = !localOnly
     && !reportOnly
     && !ownerRevokedAfterGateApproval
     && ownerTextIsFreshForGoal
-    && hasAffirmativeSentenceMatch(latestOwnerText, AUTHORIZED_PROD_DEPLOY_RE, APPROVAL_DEPENDENT_PREFIX_RE);
+    && hasAffirmativeDeployAuthorization(latestOwnerText, AUTHORIZED_PROD_DEPLOY_RE);
   const deployRevoked = explicitDeployReauthNow
     ? false
     : explicitDeployRevokeNow
@@ -487,7 +512,7 @@ export function deriveGoalContract(
     : Boolean(
       explicitProdDeployReauthNow
       || (!goalChanged && existingContract?.prodDeployAuthorized)
-      || ((!existingContract || goalChanged) && hasAffirmativeSentenceMatch(deployScopeText, AUTHORIZED_PROD_DEPLOY_RE, APPROVAL_DEPENDENT_PREFIX_RE) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
+      || ((!existingContract || goalChanged) && hasAffirmativeDeployAuthorization(deployScopeText, AUTHORIZED_PROD_DEPLOY_RE) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
     );
   const deployAuthorized = deployRevoked
     ? false
@@ -496,13 +521,13 @@ export function deriveGoalContract(
       || prodDeployAuthorized
       || explicitDeployReauthNow
       || (!goalChanged && existingContract?.deployAuthorized)
-      || ((!existingContract || goalChanged) && hasAffirmativeSentenceMatch(deployScopeText, AUTHORIZED_DEPLOY_RE, APPROVAL_DEPENDENT_PREFIX_RE) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
+      || ((!existingContract || goalChanged) && hasAffirmativeDeployAuthorization(deployScopeText, AUTHORIZED_DEPLOY_RE) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
     );
   const deployApprovedAt = (goalChanged || deployRevoked) ? null : (existingContract?.deployApprovedAt ?? null);
   const prodTargetScopeText = [deployScopeText, ownerTextIsFreshForGoal ? latestOwnerText : ""].filter(Boolean).join("\n");
   const requiresProdDeploy = goalChanged
-    ? hasAffirmativeSentenceMatch(deployScopeText, PROD_DEPLOY_TARGET_RE, APPROVAL_DEPENDENT_PREFIX_RE)
-    : Boolean(existingContract?.requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, PROD_DEPLOY_TARGET_RE, APPROVAL_DEPENDENT_PREFIX_RE));
+    ? hasAffirmativeDeployAuthorization(deployScopeText, PROD_DEPLOY_TARGET_RE)
+    : Boolean(existingContract?.requiresProdDeploy || hasAffirmativeDeployAuthorization(prodTargetScopeText, PROD_DEPLOY_TARGET_RE));
 
   const stages = stagesForWorkflow(workflowKind, { featureFlagRollout });
   const latestReport = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "");
@@ -616,9 +641,9 @@ export function deriveGoalContract(
     || reportFractions.hasPartial
     || (!reportStaleForCurrentContext && OPEN_MILESTONE_SIGNAL_RE.test(latestReport))
     || (!reportStaleForCurrentContext && hasUnfinishedProseStatus(latestReport))
-    || (!reportStaleForCurrentContext && OWNER_UNLOCK_BLOCK_RE.test(latestReport))
+    || (!reportStaleForCurrentContext && hasAffirmativeOwnerBlocker(latestReport))
     || (!reportStaleForCurrentContext && GENERIC_BLOCKED_RE.test(latestReport));
-  if (!reportStaleForCurrentContext && !OWNER_UNLOCK_BLOCK_RE.test(latestReport) && OWNER_UNLOCK_RESOLVED_RE.test(latestReport)) {
+  if (!reportStaleForCurrentContext && !hasAffirmativeOwnerBlocker(latestReport) && OWNER_UNLOCK_RESOLVED_RE.test(latestReport)) {
     for (const [k, ms] of milestoneMap.entries()) {
       if (ms.status === "blocked_on_owner") {
         milestoneMap.set(k, { ...ms, status: "open", detail: "Previously owner-blocked milestone unblocked; continuing." });
@@ -765,14 +790,14 @@ export function evaluateGoalCompletion(
   const blockedMilestones = (contract.milestones ?? []).filter((m) => m.status === "blocked_on_owner");
   const hasOwnerUnlockBlocker = diagnosis?.kind === "owner-wall"
     || blockedMilestones.length > 0
-    || (Boolean(effectiveText) && OWNER_UNLOCK_BLOCK_RE.test(effectiveText));
+    || (Boolean(effectiveText) && hasAffirmativeOwnerBlocker(effectiveText));
 
   // 1. Confused / frustrated / explicit owner-only unlock blocker -> alert owner immediately!
   if (hasOwnerUnlockBlocker) {
     const matchLine = effectiveText
       .split(/\r?\n|(?<=[.!?])\s+/)
       .map((s) => cleanLine(stripMarkdown(s), 200))
-      .find((s) => OWNER_UNLOCK_BLOCK_RE.test(s))
+      .find((s) => hasAffirmativeOwnerBlocker(s))
       || diagnosis?.summary
       || blockedMilestones[0]?.detail
       || "Requires owner action to unblock goal.";

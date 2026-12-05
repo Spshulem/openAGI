@@ -2832,3 +2832,35 @@ test("PR #459 Round 24 regressions: OPEN linked PR prevents shipping verified_do
   const vDontStop = evaluateGoalCompletion(cDontStop, dontStopThread);
   assert.equal(vDontStop.verdict, "continue_goal");
 });
+
+test("PR #459 Round 25 regressions: trailing approval condition blocks deploy authorization, and negated 'No owner action required' does not trigger owner blocker", () => {
+  // 1. "Deploy to production only after I approve, and QA." MUST NOT authorize deploy or prod deploy!
+  const prMerged = { ref: "acme/app#960", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const trailingCondThread = {
+    key: "paseo:srv_local.trailing_deploy_cond",
+    title: "Prod deploy after approval",
+    agentStatus: "idle",
+    lastUserText: "Deploy to production only after I approve, and QA.",
+    lastAgentFull: "PR #960 merged cleanly.\n- **Production deployment:** not yet started."
+  };
+  const cTrailing = deriveGoalContract(trailingCondThread, { pr: prMerged });
+  assert.equal(cTrailing.deployAuthorized, false, "trailing 'only after I approve' must block deployAuthorized");
+  assert.equal(cTrailing.prodDeployAuthorized, false, "trailing 'only after I approve' must block prodDeployAuthorized");
+  const vTrailing = evaluateGoalCompletion(cTrailing, trailingCondThread, { pr: prMerged });
+  assert.notEqual(vTrailing.verdict, "continue_goal", "must not auto-continue deploy before approval");
+
+  // 2. "All benchmarks are complete. No owner action required." returns verified_done (NOT blocked_on_owner)!
+  const noActionThread = {
+    key: "paseo:srv_local.no_owner_action",
+    title: "Training benchmark suite",
+    agentStatus: "idle",
+    lastUserText: "Complete all training benchmarks.",
+    lastAgentFull: "All benchmarks are complete. No owner action required."
+  };
+  const cNoAction = deriveGoalContract(noActionThread);
+  const vNoAction = evaluateGoalCompletion(cNoAction, noActionThread);
+  assert.equal(vNoAction.verdict, "verified_done", "'No owner action required' must not raise blocked_on_owner");
+
+  const noActionMs = extractMilestonesFromText("- **E3:** all benchmarks passed; no owner action required.");
+  assert.equal(noActionMs.find((m) => m.label === "E3")?.status, "done");
+});
