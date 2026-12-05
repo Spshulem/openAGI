@@ -3378,3 +3378,37 @@ test("PR #459 Round 31 regressions: 'Deploy to staging only.' revokes persisted 
     "'Documentation has not started.' must prevent shipping verified_done"
   );
 });
+
+test("PR #459 Round 32 regression: store submission combined with backend deploy/QA requires both upload AND deploy+QA before verified_done", () => {
+  const dualBase = {
+    key: "paseo:srv_local.store_plus_backend",
+    title: "TestFlight + backend staging deploy and QA",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Upload a valid build to TestFlight for internal testing, deploy the backend to staging, and QA the backend.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Uploaded to TestFlight, valid and ready for internal testing."
+  };
+  const c1 = deriveGoalContract(dualBase);
+  assert.equal(c1.workflowKind, "store_submission");
+  assert.equal(c1.requiresShipping, true, "combined TestFlight + backend deploy/QA must track requiresShipping=true");
+  assert.equal(c1.storeSubmissionConfirmed, true);
+  assert.equal(c1.deployedConfirmed, false);
+  assert.equal(c1.qaConfirmed, false);
+  const v1 = evaluateGoalCompletion(c1, dualBase);
+  assert.notEqual(v1.verdict, "verified_done", "TestFlight upload alone must not close a goal that also requires backend deploy & QA");
+  assert.equal(v1.verdict, "continue_goal");
+  assert.equal(v1.nextStage, "deploy");
+
+  // Once backend is deployed and QA'd too, the combined goal completes cleanly!
+  const dualDone = {
+    ...dualBase,
+    lastAgentAt: "2026-12-05T10:20:00.000Z",
+    lastAgentFull: "Deployed to staging. QA passed cleanly."
+  };
+  const c2 = deriveGoalContract(dualDone, { existingContract: c1 });
+  assert.equal(c2.storeSubmissionConfirmed, true);
+  assert.equal(c2.deployedConfirmed, true);
+  assert.equal(c2.qaConfirmed, true);
+  assert.equal(evaluateGoalCompletion(c2, dualDone).verdict, "verified_done");
+});

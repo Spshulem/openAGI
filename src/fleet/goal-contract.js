@@ -610,6 +610,14 @@ export function deriveGoalContract(
     ? hasAffirmativeSentenceMatch(deployScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE)
     : Boolean(existingContract?.requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE));
 
+  const requiresShipping = goalChanged
+    ? hasAffirmativeSentenceMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+    : Boolean(
+      existingContract?.requiresShipping
+      || workflowKind === "ship_and_qa"
+      || hasAffirmativeSentenceMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+      || followupAddsShipping
+    );
   const stages = stagesForWorkflow(workflowKind, { featureFlagRollout });
   const latestReport = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "");
   const currentReportDigest = reportDigestFor(thread, latestReport);
@@ -704,6 +712,17 @@ export function deriveGoalContract(
   const globalRolloutConfirmed = (goalChanged || globalRolloutNegatedNow || DEPLOY_NOT_STARTED_RE.test(latestReport) || pr?.state === "OPEN" || prHeadChangedSinceQa || prHeadChangedSinceDeploy || redeployedWithoutQa || reportStaleForCurrentContext)
     ? false
     : Boolean((globalRolloutNow && deployedConfirmed && qaConfirmed) || (existingContract?.globalRolloutConfirmed && deployedConfirmed && qaConfirmed));
+  const storeSubmissionCompleteNow = !reportStaleForCurrentContext
+    && !SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport)
+    && !SUBMISSION_UNSUBMITTED_RE.test(latestReport)
+    && !SUBMISSION_AWAITS_OWNER_SIGNOFF_RE.test(latestReport)
+    && (
+      hasAffirmativeSentenceMatch(latestReport, PUBLIC_STORE_SUBMITTED_RE)
+      || (!requiresPublicStoreReview && hasAffirmativeSentenceMatch(latestReport, TESTFLIGHT_UPLOAD_VALID_RE))
+    );
+  const storeSubmissionConfirmed = (goalChanged || reportPreDatesPrHead || SUBMISSION_PREP_INCOMPLETE_RE.test(latestReport) || SUBMISSION_UNSUBMITTED_RE.test(latestReport))
+    ? false
+    : Boolean(storeSubmissionCompleteNow || existingContract?.storeSubmissionConfirmed);
 
   // Merge extracted milestones onto existing milestones (discarding obsolete
   // milestones from a previous goal when the authoritative goal changes, and
@@ -786,6 +805,8 @@ export function deriveGoalContract(
     featureFlagRollout,
     requiresPublicStoreReview,
     testflightOnly,
+    requiresShipping,
+    storeSubmissionConfirmed,
     localOnly,
     reportOnly,
     ownerStoppedContinuation,
@@ -956,6 +977,19 @@ export function evaluateGoalCompletion(
 
   // 2. Workflow-stage verification for `store_submission` pipelines
   //    (Screenshots/Assets -> Build & Upload -> Owner Submit Gate -> Waiting for Review).
+  const storeSubmissionSatisfied = contract.workflowKind !== "store_submission"
+    || Boolean(contract.storeSubmissionConfirmed)
+    || (Boolean(effectiveText)
+      && !SUBMISSION_PREP_INCOMPLETE_RE.test(effectiveText)
+      && !SUBMISSION_UNSUBMITTED_RE.test(effectiveText)
+      && !SUBMISSION_AWAITS_OWNER_SIGNOFF_RE.test(effectiveText)
+      && (
+        hasAffirmativeSentenceMatch(effectiveText, PUBLIC_STORE_SUBMITTED_RE)
+        || (
+          !Boolean(contract.requiresPublicStoreReview || (!contract.testflightOnly && PUBLIC_STORE_INTENT_RE.test(`${contract.goal ?? ""} ${contract.doneCriteria ?? ""}`)))
+          && hasAffirmativeSentenceMatch(effectiveText, TESTFLIGHT_UPLOAD_VALID_RE)
+        )
+      ));
   if (contract.workflowKind === "store_submission" && effectiveText) {
     const publicStoreSubmitted = hasAffirmativeSentenceMatch(effectiveText, PUBLIC_STORE_SUBMITTED_RE);
     const testflightValid = hasAffirmativeSentenceMatch(effectiveText, TESTFLIGHT_UPLOAD_VALID_RE);
@@ -968,8 +1002,9 @@ export function evaluateGoalCompletion(
       contract.requiresPublicStoreReview
       || (!contract.testflightOnly && PUBLIC_STORE_INTENT_RE.test(`${contract.goal ?? ""} ${contract.doneCriteria ?? ""}`))
     );
+    const shippingAlsoRequired = Boolean(contract.requiresShipping && !localOnlyScope);
 
-    if (publicStoreSubmitted && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork) {
+    if (!shippingAlsoRequired && publicStoreSubmitted && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
@@ -978,7 +1013,7 @@ export function evaluateGoalCompletion(
       };
     }
 
-    if (!wantsPublicReview && testflightValid && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork) {
+    if (!shippingAlsoRequired && !wantsPublicReview && testflightValid && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
@@ -1060,8 +1095,8 @@ export function evaluateGoalCompletion(
     }
   }
 
-  // 3. Workflow-stage verification for `ship_and_qa` pipelines (Fix -> CI -> Merge -> Deploy -> QA -> Fix QA Bugs -> Global Rollout).
-  if (contract.workflowKind === "ship_and_qa") {
+  // 3. Workflow-stage verification for `ship_and_qa` pipelines (and goals that combine store submission with backend deploy/QA).
+  if (contract.workflowKind === "ship_and_qa" || contract.requiresShipping) {
     const prMerged = pr?.state
       ? pr.state === "MERGED"
       : (Boolean(effectiveText) && proseConfirmsTargetPrMerged(effectiveText, {
@@ -1116,7 +1151,7 @@ export function evaluateGoalCompletion(
     const globalRolloutDone = !reportStaleForCurrentContext
       && !globalRolloutNegatedNow
       && (globalRolloutDoneNow || Boolean(contract.globalRolloutConfirmed));
-    if (prSatisfiesShipping && globalRolloutDone && deployed && qaVerified && openMilestones.length === 0 && !proseHasUnfinishedWork) {
+    if (prSatisfiesShipping && storeSubmissionSatisfied && globalRolloutDone && deployed && qaVerified && openMilestones.length === 0 && !proseHasUnfinishedWork) {
       return {
         verdict: "verified_done",
         currentStage: "verified_done",
@@ -1148,7 +1183,7 @@ export function evaluateGoalCompletion(
 
     // 3c. QA passed cleanly AGAINST A DEPLOYED BUILD (current or build-bound persisted verification) with no unresolved failures!
     //     Require the linked PR (if any) to be merged and no non-rollout open milestones left before completing or prompting global rollout.
-    if (prSatisfiesShipping && qaVerified && deployed && !hasUnresolvedQaBugs && nonGlobalOpenMilestones.length === 0 && !proseHasUnfinishedWork) {
+    if (prSatisfiesShipping && storeSubmissionSatisfied && qaVerified && deployed && !hasUnresolvedQaBugs && nonGlobalOpenMilestones.length === 0 && !proseHasUnfinishedWork) {
       if (contract.featureFlagRollout || globalRolloutMilestones.length > 0) {
         if (reportOnlyScope || localOnlyScope) {
           return {
@@ -1199,8 +1234,9 @@ export function evaluateGoalCompletion(
       });
     }
 
-    // 2d. Merged PR, not yet deployed -> drive deploy (if authorized) or ask owner at deploy gate!
-    if (prMerged && !deployed && !localOnlyScope) {
+    // 2d. Merged PR (or no PR on a dual store+shipping goal where deploy is still pending), not yet deployed -> drive deploy (if authorized) or ask owner at deploy gate!
+    const readyForDeployStage = prMerged || (contract.workflowKind === "store_submission" && contract.requiresShipping && storeSubmissionSatisfied && !pr?.state);
+    if (readyForDeployStage && !deployed && !localOnlyScope) {
       if (reportOnlyScope) {
         return {
           verdict: "waiting",
