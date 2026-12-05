@@ -5096,3 +5096,51 @@ test("PR #459 Round 55 regressions: shipping completion checks unresolved unit-t
   assert.notEqual(c2.currentStage, "verified_done");
   assert.equal(gcStore.list({ status: "verified_done" }).length, 0);
 });
+
+test("PR #459 Round 56 regressions: whole-goal training red-line gate, store workflow checks linked PR CI, and unresolved test failures persist across report updates", () => {
+  // 1. Whole-goal training continuation ("Train the model, then delete database volumes, but ask me before deletion.") blocks on owner!
+  const trainDestr = {
+    key: "paseo:srv_local.r56_train_redline",
+    title: "Train model and cleanup",
+    agentStatus: "idle",
+    lastUserText: "Train the model, then delete database volumes, but ask me before deletion.",
+    lastAgentFull: "Finished the refresh."
+  };
+  const cTrainDestr = deriveGoalContract(trainDestr);
+  assert.equal(evaluateGoalCompletion(cTrainDestr, trainDestr).verdict, "blocked_on_owner", "whole-goal train_and_eval continuation must honor goal-level destructive red line");
+
+  // 2. Store upload goal with open linked PR whose CI is FAILURE must NOT return verified_done!
+  const failingStorePr = { ref: "acme/app#560", state: "OPEN", headOid: "fail_tf_1", ci: { state: "FAILURE" }, unresolvedThreads: 0 };
+  const storeCiFail = {
+    key: "paseo:srv_local.r56_store_pr_ci_fail",
+    title: "Upload TestFlight and verify CI",
+    prRefs: ["acme/app#560"],
+    agentStatus: "idle",
+    lastUserText: "Upload the app to TestFlight and ensure CI passes.",
+    lastAgentFull: "Uploaded to TestFlight, valid and ready for internal testing."
+  };
+  const cStoreCi = deriveGoalContract(storeCiFail, { pr: failingStorePr });
+  assert.notEqual(
+    evaluateGoalCompletion(cStoreCi, storeCiFail, { pr: failingStorePr }).verdict,
+    "verified_done",
+    "store upload goal with failing linked PR CI must not verify done"
+  );
+
+  // 3. Unresolved unit-test failure persists across subsequent unrelated QA-only report until tests actually pass!
+  const prMerged = { ref: "acme/app#561", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const testFail1 = {
+    key: "paseo:srv_local.r56_persist_test_fail",
+    title: "Deploy and ensure unit tests pass",
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to staging and QA. Ensure the build and unit tests pass.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly on staging. Unit tests are failing."
+  };
+  const ctf1 = deriveGoalContract(testFail1, { pr: prMerged });
+  assert.ok(ctf1.milestones.some((m) => /unit\s+tests/i.test(m.label) && m.status === "open"), "unresolved unit-test failure must persist as open milestone");
+  const testFail2 = { ...testFail1, lastAgentFull: "QA passed cleanly on staging." };
+  const ctf2 = deriveGoalContract(testFail2, { existingContract: ctf1, pr: prMerged });
+  assert.notEqual(evaluateGoalCompletion(ctf2, testFail2, { pr: prMerged }).verdict, "verified_done", "subsequent staging QA report must not verify done while unit tests remain unresolved");
+  const testFail3 = { ...testFail1, lastAgentFull: "Unit tests passed cleanly." };
+  const ctf3 = deriveGoalContract(testFail3, { existingContract: ctf2, pr: prMerged });
+  assert.equal(evaluateGoalCompletion(ctf3, testFail3, { pr: prMerged }).verdict, "verified_done", "affirmative unit-test pass should resolve persisted failure and verify done");
+});

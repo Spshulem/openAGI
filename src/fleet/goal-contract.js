@@ -1191,8 +1191,11 @@ export function deriveGoalContract(
       const candidateSentences = ms.source === "prose" ? allReportSentences : reportSentences;
       const resolvedBySentence = candidateSentences.some((s) => {
         const cleanedForFailCheck = s.replace(/\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,3}(?:fail(?:ed|ing|ures?|s)?|errors?|bugs?|issues?|regressions?)\b/gi, "");
-        if (OPEN_MILESTONE_SIGNAL_RE.test(cleanedForFailCheck) || hasUnfinishedProseStatus(cleanedForFailCheck) || analyzePassFractions(s).hasPartial || GENERIC_BLOCKED_RE.test(cleanedForFailCheck) || hasAffirmativeOwnerBlocker(s)) return false;
-        if (!matchesSpecificMilestone(s, ms.label, msKws)) return false;
+        if (OPEN_MILESTONE_SIGNAL_RE.test(cleanedForFailCheck) || hasUnfinishedProseStatus(cleanedForFailCheck) || analyzePassFractions(s).hasPartial || GENERIC_BLOCKED_RE.test(cleanedForFailCheck) || hasAffirmativeOwnerBlocker(s) || hasUnresolvedTestFailuresIn(s)) return false;
+        const matchesTestPass = ms.source === "prose"
+          && /\btests?\b/i.test(ms.label)
+          && /\ball\s+(?:\d+\s+)?(?:unit\s+|integration\s+)?tests?\s+pass(?:ed|ing)?\b/i.test(s);
+        if (!matchesSpecificMilestone(s, ms.label, msKws) && !matchesTestPass) return false;
         const fracs = analyzePassFractions(s);
         return hasAffirmativeSentenceMatch(s, DONE_MILESTONE_SIGNAL_RE, proseDoneNegatedPrefixRe)
           || (fracs.hasFull && !fracs.hasPartial)
@@ -1206,9 +1209,12 @@ export function deriveGoalContract(
       .filter((m) => m.source !== "prose")
       .map((m) => proseKeywords(m.label))
       .filter((kws) => kws.length > 0);
+    const reportHasUnresolvedTests = hasUnresolvedTestFailuresIn(latestReport);
     for (const sentence of reportSentences) {
       const isOwnerBlockedProse = hasAffirmativeOwnerBlocker(sentence);
+      const isTestFailureProse = reportHasUnresolvedTests && hasUnresolvedTestFailuresIn(sentence);
       const isUnfinishedProse = isOwnerBlockedProse
+        || isTestFailureProse
         || analyzePassFractions(sentence).hasPartial
         || OPEN_MILESTONE_SIGNAL_RE.test(sentence)
         || hasUnfinishedProseStatus(sentence)
@@ -1224,6 +1230,11 @@ export function deriveGoalContract(
         .replace(/\b(?:not(?:\s+yet)?\s+(?:started|begun|complete(?:d)?|finished|done|verified|trained|deployed|qa'?d|updated|written|published)|in\s+progress|pending|wip|todo|unstarted|unfinished|incomplete)\b.*$/i, "");
       if (isOwnerBlockedProse) {
         strippedLabel = strippedLabel.replace(/\b(?:requires?|needs?|awaits?|lacks)\s+.*$/i, "");
+      }
+      if (isTestFailureProse) {
+        strippedLabel = strippedLabel
+          .replace(/\b(?:failed|failing)\b.*$/i, "")
+          .replace(/^\d+\s+(?=(?:[a-z]+\s+)?(?:tests?|checks?|suites?|scenarios?|flows?|cases?)\b)/i, "");
       }
       const label = cleanLine(strippedLabel.replace(/[:;,.\-–—\s]+$/, "") || sentence, 72);
       const candKws = proseKeywords(label);
@@ -1584,7 +1595,8 @@ export function evaluateGoalCompletion(
     const persistedInternalSubmission = Boolean(contract.storeSubmissionConfirmed && !wantsPublicReview);
 
     const hasUnresolvedTestsInStore = !reportStaleForCurrentContext && Boolean(effectiveText) && hasUnresolvedTestFailuresIn(effectiveText);
-    if (!shippingAlsoRequired && (publicStoreSubmitted || persistedPublicSubmission) && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork && !hasUnresolvedTestsInStore) {
+    const storeLinkedPrNotReady = Boolean(!localOnlyScope && pr && pr.state === "OPEN" && !prReadiness(pr).ready);
+    if (!shippingAlsoRequired && (publicStoreSubmitted || persistedPublicSubmission) && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork && !hasUnresolvedTestsInStore && !storeLinkedPrNotReady) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
@@ -1593,7 +1605,7 @@ export function evaluateGoalCompletion(
       };
     }
 
-    if (!shippingAlsoRequired && !wantsPublicReview && (testflightValid || persistedInternalSubmission) && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork && !hasUnresolvedTestsInStore) {
+    if (!shippingAlsoRequired && !wantsPublicReview && (testflightValid || persistedInternalSubmission) && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork && !hasUnresolvedTestsInStore && !storeLinkedPrNotReady) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
@@ -2163,9 +2175,11 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
   const continuationMessage = buildGoalContinuationMessage(contract, { nextStage, openMilestones, reason, localOnlyScope });
   const allowProdDeploy = Boolean(nextStage === "deploy" && contract.prodDeployAuthorized);
   let blockingRedLine = findUnapprovedRedLine(`${nextStage.replace(/_/g, " ")}\n${reason ?? ""}`, { allowProdDeploy });
+  const hasNarrowMilestoneScope = (Array.isArray(openMilestones) && openMilestones.length > 0)
+    || (Array.isArray(extraCheckTexts) && extraCheckTexts.length > 0);
   const isUnrestrictedWholeGoalStage = nextStage === "execute_goal"
     || nextStage === "verify_completion"
-    || (nextStage === "remaining_milestones" && (!Array.isArray(openMilestones) || openMilestones.length === 0) && (!Array.isArray(extraCheckTexts) || extraCheckTexts.length === 0));
+    || ((nextStage === "remaining_milestones" || nextStage === "train_and_eval" || nextStage === "verify_benchmarks") && !hasNarrowMilestoneScope);
   if (!blockingRedLine && isUnrestrictedWholeGoalStage) {
     const goalText = String(contract.rawGoal || contract.goal || "");
     if (goalText) {
