@@ -2042,4 +2042,16 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
   assert.equal(at65m.action, "nudge");
   assert.equal(at65m.playbook, "status-check");
   assert.match(at65m.reason, /another agent/i);
+
+  // Ordinary CI build worker queue waits still fire ci-finished when PR checks settle/fail.
+  const workerThread = makeThread({
+    lastUserAt: ago(90 * MIN),
+    lastAgentAt: ago(20 * MIN),
+    lastActivityAt: ago(20 * MIN),
+    lastAgentText: "Waiting for a worker to pick up the queued build."
+  });
+  const failedPr = makePr({ ci: { state: "FAILURE", failing: ["test"], pending: [] } });
+  const workerDec = run(workerThread, { pr: failedPr }).decision;
+  assert.equal(workerDec.action, "nudge");
+  assert.equal(workerDec.playbook, "ci-finished");
 });

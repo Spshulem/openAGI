@@ -772,4 +772,20 @@ test("classifyThread recognizes peer/remote-dev agent waits without misclassifyi
     lastAgentText: "Waiting for the login session to refresh before continuing."
   });
   assert.notEqual(classify(loginSession, { pr: null }).wait?.source, "peer");
+
+  // Unrelated work completion after an active peer-agent handoff must NOT falsely resolve the peer wait.
+  const unrelatedCompletion = makeThread({
+    lastAgentText: "Still blocked on BuildBot3. The remote-dev agent will tell me when disk is freed. Implementation completed; the cleanup is still running."
+  });
+  const cUnrelated = classify(unrelatedCompletion, { pr: null });
+  assert.equal(cUnrelated.state, "waiting-ci");
+  assert.equal(cUnrelated.wait?.source, "peer");
+
+  // Unqualified CI/build workers must remain ordinary CI waits (source: "text"), NOT peer-agent waits.
+  const buildWorker = makeThread({
+    lastAgentText: "Waiting for a worker to pick up the queued build."
+  });
+  const cWorker = classify(buildWorker, { pr: null });
+  assert.equal(cWorker.state, "waiting-ci");
+  assert.equal(cWorker.wait?.source, "text");
 });
