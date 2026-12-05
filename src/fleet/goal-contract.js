@@ -198,6 +198,8 @@ const VERIFICATION_CATEGORIES = [
   }
 ];
 
+const VERIF_UNRUN_RE = /\b(?:(?:have|has|were|was|are|is)\s+not(?:\s+yet)?\s+(?:been\s+)?(?:re-?run|run|executed|tested|checked|verified|built|compiled|started|completed)|not(?:\s+yet)?\s+(?:been\s+)?(?:re-?run|run|executed|tested|checked|verified|built|compiled)|haven['’]?t\s+(?:been\s+)?(?:re-?run|run|executed|tested|checked|verified|built)|hasn['’]?t\s+(?:been\s+)?(?:re-?run|run|executed|tested|checked|verified|built)|(?:were|was|are|is)\s+(?:skipped|omitted|unrun|pending))\b/i;
+
 function findUnresolvedVerificationFailures(text) {
   const clauses = String(text ?? "")
     .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|although|while)\b\s*|\s*,\s*(?=(?:0|zero|no|all|[1-9]\d*)\s+(?:[a-z0-9_-]+\s+){0,2}(?:tests?|test\s+suites?|suites?|checks?|scenarios?|flows?|cases?)\b)/i)
@@ -217,9 +219,39 @@ function findUnresolvedVerificationFailures(text) {
         }
       }
     }
+    let hadTestFail = false;
+    const unrunMatch = VERIF_UNRUN_RE.exec(cleanedZero);
+    if (unrunMatch && !/\bqa\b/i.test(cleanedZero)) {
+      const head = cleanedZero.slice(0, unrunMatch.index);
+      if (/\b(?:build|compil(?:e|ation)|xcodebuild|swift\s+build)\b/i.test(head)) {
+        unresolved.add("build");
+        hadTestFail = true;
+      }
+      if (/\b(?:lint(?:er|ing)?|eslint|ruff)\b/i.test(head)) {
+        unresolved.add("lint");
+        hadTestFail = true;
+      }
+      if (/\b(?:typecheck(?:ing)?|tsc|mypy|pyright)\b/i.test(head)) {
+        unresolved.add("typecheck");
+        hadTestFail = true;
+      }
+      if (/\bci\b/i.test(head)) {
+        unresolved.add("ci");
+        hadTestFail = true;
+      }
+      if (/\b(?:tests?|test\s+suites?|suites?)\b/i.test(head)) {
+        const cleanedHead = head.replace(/\b(?:build|compil(?:e|ation)|xcodebuild|lint(?:er|ing)?|eslint|ruff|typecheck(?:ing)?|tsc|mypy|pyright|ci)\b/gi, " ");
+        const suites = extractTestSuiteQualifiers(cleanedHead);
+        if (suites.length) {
+          for (const suite of suites) unresolved.add(`tests:${suite}`);
+        } else {
+          unresolved.add("tests:generic");
+        }
+        hadTestFail = true;
+      }
+    }
     TEST_FAIL_PHRASE_RE.lastIndex = 0;
     let failMatch;
-    let hadTestFail = false;
     while ((failMatch = TEST_FAIL_PHRASE_RE.exec(cleanedZero)) !== null) {
       hadTestFail = true;
       const suites = extractTestSuiteQualifiers(failMatch[0]);
@@ -1303,11 +1335,9 @@ export function deriveGoalContract(
   const requiresProdDeploy = goalChanged
     ? hasAffirmativeSentenceMatch(deployScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE)
     : Boolean(existingContract?.requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE));
-  const requiresStagingDeploy = !requiresProdDeploy && (
-    goalChanged
-      ? hasAffirmativeSentenceMatch(deployScopeText, STAGING_DEPLOY_TARGET_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
-      : Boolean(existingContract?.requiresStagingDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, STAGING_DEPLOY_TARGET_RE, WORKFLOW_PROHIBITED_PREFIX_RE))
-  );
+  const requiresStagingDeploy = goalChanged
+    ? hasAffirmativeSentenceMatch(deployScopeText, STAGING_DEPLOY_TARGET_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+    : Boolean(existingContract?.requiresStagingDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, STAGING_DEPLOY_TARGET_RE, WORKFLOW_PROHIBITED_PREFIX_RE));
   const prodQaTargetRe = /\b(?:qa|verify|verification|smoke[- ]?test|e2e)\b[^.!?\n]{0,50}\b(?:prod(?:uction)?|live)\b|\b(?:existing|current|already[- ]deployed)\s+prod(?:uction)?\s+(?:build|env(?:ironment)?)\b/i;
   const requiresProdQa = goalChanged
     ? Boolean(requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, prodQaTargetRe, PROD_TARGET_EXCLUDED_PREFIX_RE))
@@ -1398,28 +1428,59 @@ export function deriveGoalContract(
     && !deployRolledBackNow
     && hasAffirmativeSentenceMatch(latestReport, STAGING_DEPLOYED_EVIDENCE_RE)
     && !DEPLOY_NOT_STARTED_RE.test(latestReport);
-  const deployedNow = requiresProdDeploy
-    ? deployedProdNow
-    : (requiresStagingDeploy ? (deployedStagingNow || (deployedAnyNow && !deployedProdNow)) : deployedAnyNow);
+  const deployedNowEnvs = [];
+  if (deployedProdNow) deployedNowEnvs.push("prod");
+  if (deployedStagingNow) deployedNowEnvs.push("staging");
+  if (deployedAnyNow && deployedNowEnvs.length === 0) {
+    if (requiresProdDeploy && requiresStagingDeploy) {
+      if (/\bboth\b/i.test(latestReport)) {
+        deployedNowEnvs.push("prod", "staging");
+      }
+    } else if (requiresProdDeploy) {
+      deployedNowEnvs.push("prod");
+    } else {
+      deployedNowEnvs.push("staging");
+    }
+  }
+  const deployedNow = (requiresProdDeploy || requiresStagingDeploy)
+    ? ((!requiresProdDeploy || deployedNowEnvs.includes("prod")) && (!requiresStagingDeploy || deployedNowEnvs.includes("staging")))
+    : deployedAnyNow;
+  const deployedAnyTargetNow = deployedNowEnvs.length > 0;
   const prHeadChangedSinceDeploy = Boolean(
     !goalChanged && prHead && existingContract?.deployedPrHead && prHead !== existingContract.deployedPrHead
   );
-  const deployedEnv = (DEPLOY_NOT_STARTED_RE.test(latestReport) || deployRolledBackNow || reportPreDatesPrHead || goalChanged || prHeadChangedSinceDeploy)
-    ? (deployedStagingNow ? (deployedProdNow && requiresProdDeploy ? "prod" : "staging") : (deployedProdNow ? "prod" : (deployedAnyNow ? "staging" : null)))
-    : (deployedStagingNow && requiresStagingDeploy
+  const invalidatePriorDeploys = Boolean(
+    DEPLOY_NOT_STARTED_RE.test(latestReport)
+    || deployRolledBackNow
+    || reportPreDatesPrHead
+    || goalChanged
+    || prHeadChangedSinceDeploy
+    || pr?.state === "OPEN"
+  );
+  const prevDeployedEnvs = invalidatePriorDeploys
+    ? []
+    : (Array.isArray(existingContract?.deployedEnvs) && existingContract.deployedEnvs.length > 0
+      ? [...existingContract.deployedEnvs]
+      : (existingContract?.deployedEnv ? [existingContract.deployedEnv] : []));
+  const mergedDeployedEnvsSet = new Set([
+    ...prevDeployedEnvs,
+    ...deployedNowEnvs
+  ]);
+  const deployedEnvs = [...mergedDeployedEnvsSet].sort();
+  const deployedEnv = mergedDeployedEnvsSet.has("prod") && !mergedDeployedEnvsSet.has("staging")
+    ? "prod"
+    : (mergedDeployedEnvsSet.has("staging") && !mergedDeployedEnvsSet.has("prod")
       ? "staging"
-      : (deployedProdNow
-        ? "prod"
-        : (deployedAnyNow
-          ? (existingContract?.deployedEnv === "prod" ? "prod" : "staging")
-          : (pr?.state === "OPEN" ? null : (existingContract?.deployedEnv ?? null)))));
-  const envSatisfiesDeployTarget = (!requiresProdDeploy || deployedEnv === "prod")
-    && (!requiresStagingDeploy || deployedEnv === "staging");
-  const deployedConfirmed = (DEPLOY_NOT_STARTED_RE.test(latestReport) || deployRolledBackNow || reportPreDatesPrHead || !envSatisfiesDeployTarget || (prHeadChangedSinceDeploy && !deployedNow))
+      : (mergedDeployedEnvsSet.has("prod") && mergedDeployedEnvsSet.has("staging")
+        ? (requiresProdDeploy ? "prod" : "staging")
+        : null));
+  const envSatisfiesDeployTarget = (!requiresProdDeploy || mergedDeployedEnvsSet.has("prod"))
+    && (!requiresStagingDeploy || mergedDeployedEnvsSet.has("staging"));
+  const deployedConfirmed = (DEPLOY_NOT_STARTED_RE.test(latestReport) || deployRolledBackNow || reportPreDatesPrHead || !envSatisfiesDeployTarget || (prHeadChangedSinceDeploy && !deployedAnyTargetNow))
     ? false
-    : Boolean(deployedNow || (!goalChanged && existingContract?.deployedConfirmed && pr?.state !== "OPEN"));
-  const deployedPrHead = deployedConfirmed
-    ? (deployedNow ? (prHead ?? existingContract?.deployedPrHead ?? null) : (existingContract?.deployedPrHead ?? null))
+    : Boolean(deployedAnyTargetNow || (!goalChanged && existingContract?.deployedConfirmed && pr?.state !== "OPEN"));
+  const deployedPrHead = (deployedConfirmed || deployedAnyTargetNow)
+    ? (deployedAnyTargetNow ? (prHead ?? existingContract?.deployedPrHead ?? null) : (existingContract?.deployedPrHead ?? null))
     : null;
   const qaNotStartedNow = !reportStaleForCurrentContext && QA_NOT_STARTED_RE.test(latestReport);
   const qaUnresolvedNow = !reportStaleForCurrentContext && hasUnresolvedQaBugsIn(latestReport);
@@ -1433,15 +1494,21 @@ export function deriveGoalContract(
         : ((deployedEnv === "prod" || requiresProdTarget) ? "prod" : "staging")
     })
     : { passed: false, env: null, passedEnvs: [] };
-  const currentDeployMarker = deployedNow
+  const currentDeployMarker = deployedAnyTargetNow
     ? shortHash(JSON.stringify({ prHead, at: reportAt ?? null, report: latestReport.slice(0, 300) }))
     : (goalChanged || deployRolledBackNow || reportPreDatesPrHead || prHeadChangedSinceDeploy ? null : (existingContract?.lastDeployMarker ?? null));
   const prHeadChangedSinceQa = Boolean(
     !goalChanged && prHead && existingContract?.qaVerifiedPrHead && prHead !== existingContract.qaVerifiedPrHead
   );
   const redeployedWithoutQa = Boolean(
-    deployedNow && !qaPassCheckNow.passed && currentDeployMarker !== (goalChanged ? null : existingContract?.qaVerifiedDeployMarker)
+    deployedAnyTargetNow && !qaPassCheckNow.passed && currentDeployMarker !== (goalChanged ? null : existingContract?.qaVerifiedDeployMarker)
   );
+  const deploySatisfiedForEnv = (env) => {
+    if (!requiresDeploy) return true;
+    if (env === "prod") return requiresProdDeploy ? mergedDeployedEnvsSet.has("prod") : deployedConfirmed;
+    if (env === "staging") return requiresStagingDeploy ? mergedDeployedEnvsSet.has("staging") : deployedConfirmed;
+    return deployedConfirmed;
+  };
   const deploySatisfiedForQa = !requiresDeploy || deployedConfirmed;
   const prevQaEnvs = goalChanged
     ? []
@@ -1462,13 +1529,15 @@ export function deriveGoalContract(
     || (redeployedWithoutQa && !deployedProdNow && !deployedStagingNow)
   );
   const mergedQaEnvsSet = new Set();
-  if (!invalidateAllQaNow && deploySatisfiedForQa) {
+  if (!invalidateAllQaNow) {
     for (const env of prevQaEnvs) {
+      if (!deploySatisfiedForEnv(env)) continue;
       if (redeployedWithoutQa && env === "prod" && deployedProdNow) continue;
       if (redeployedWithoutQa && env === "staging" && deployedStagingNow) continue;
       mergedQaEnvsSet.add(env);
     }
     for (const env of qaPassCheckNow.passedEnvs) {
+      if (!deploySatisfiedForEnv(env)) continue;
       mergedQaEnvsSet.add(env);
     }
   }
@@ -1878,6 +1947,7 @@ export function deriveGoalContract(
     requiresProdQa,
     requiresStagingQa,
     deployedEnv,
+    deployedEnvs,
     deployedConfirmed,
     deployedPrHead,
     lastDeployMarker: currentDeployMarker,
@@ -2207,28 +2277,55 @@ export function evaluateGoalCompletion(
       && effectiveText
       && /\bprod(?:uction)?\s+deploy(?:ment)?\s+(?:has\s+not|hasn['’]?t|not\s+yet)\b/i.test(effectiveText)
     );
-    const deployedProdOnlyForStaging = !contract.requiresProdDeploy
-      && Boolean(contract.requiresStagingDeploy)
-      && Boolean(effectiveText)
-      && hasAffirmativeSentenceMatch(effectiveText, PROD_DEPLOYED_EVIDENCE_RE)
-      && !hasAffirmativeSentenceMatch(effectiveText, STAGING_DEPLOYED_EVIDENCE_RE);
-    const deployedNow = !reportStaleForCurrentContext
+    const deployedProdNowEval = !reportStaleForCurrentContext
       && !deployRolledBack
       && Boolean(effectiveText)
-      && hasAffirmativeSentenceMatch(effectiveText, targetDeployRe)
-      && !deployedProdOnlyForStaging
+      && hasAffirmativeSentenceMatch(effectiveText, PROD_DEPLOYED_EVIDENCE_RE)
       && !deployNotStarted
       && !prodDeployNegated;
-    const envMatchesTarget = (!contract.requiresProdDeploy || deployedNow || contract.deployedEnv === "prod")
-      && (!(contract.requiresStagingDeploy && !contract.requiresProdDeploy) || deployedNow || contract.deployedEnv === "staging");
+    const deployedStagingNowEval = !reportStaleForCurrentContext
+      && !deployRolledBack
+      && Boolean(effectiveText)
+      && hasAffirmativeSentenceMatch(effectiveText, STAGING_DEPLOYED_EVIDENCE_RE)
+      && !deployNotStarted;
+    const deployedAnyNowEval = !reportStaleForCurrentContext
+      && !deployRolledBack
+      && Boolean(effectiveText)
+      && hasAffirmativeSentenceMatch(effectiveText, DEPLOYED_EVIDENCE_RE)
+      && !deployNotStarted
+      && !prodDeployNegated;
+    const deployedNowEnvsEval = [];
+    if (deployedProdNowEval) deployedNowEnvsEval.push("prod");
+    if (deployedStagingNowEval) deployedNowEnvsEval.push("staging");
+    if (deployedAnyNowEval && deployedNowEnvsEval.length === 0) {
+      if (contract.requiresProdDeploy && contract.requiresStagingDeploy) {
+        if (/\bboth\b/i.test(effectiveText)) deployedNowEnvsEval.push("prod", "staging");
+      } else if (contract.requiresProdDeploy) {
+        deployedNowEnvsEval.push("prod");
+      } else {
+        deployedNowEnvsEval.push("staging");
+      }
+    }
+    const deployedNow = (contract.requiresProdDeploy || contract.requiresStagingDeploy)
+      ? ((!contract.requiresProdDeploy || deployedNowEnvsEval.includes("prod")) && (!contract.requiresStagingDeploy || deployedNowEnvsEval.includes("staging")))
+      : deployedAnyNowEval;
     const deployStaleForPrHead = Boolean(
-      pr?.headOid && contract.deployedPrHead && pr.headOid !== contract.deployedPrHead && !deployedNow
+      pr?.headOid && contract.deployedPrHead && pr.headOid !== contract.deployedPrHead && deployedNowEnvsEval.length === 0
     );
+    const persistedDeployedEnvs = Array.isArray(contract.deployedEnvs) && contract.deployedEnvs.length > 0
+      ? contract.deployedEnvs
+      : (contract.deployedConfirmed && contract.deployedEnv ? [contract.deployedEnv] : []);
+    const effectiveDeployedEnvs = new Set([
+      ...(!deployStaleForPrHead && !deployRolledBack && !deployNotStarted && !prodDeployNegated ? persistedDeployedEnvs : []),
+      ...deployedNowEnvsEval
+    ]);
+    const envMatchesTarget = (!contract.requiresProdDeploy || effectiveDeployedEnvs.has("prod"))
+      && (!contract.requiresStagingDeploy || effectiveDeployedEnvs.has("staging"));
     const deployed = !reportStaleForCurrentContext
       && !deployRolledBack
       && !deployStaleForPrHead
       && envMatchesTarget
-      && (Boolean(contract.deployedConfirmed) || deployedNow)
+      && (Boolean(contract.deployedConfirmed) || effectiveDeployedEnvs.size > 0 || deployedNow)
       && !deployNotStarted
       && !prodDeployNegated;
     const qaNotStarted = !reportStaleForCurrentContext && Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText);
@@ -2881,6 +2978,7 @@ export class GoalContractStore {
       prState: effectivePrState,
       prHead: effectivePrHead,
       deployedConfirmed: Boolean(derived.deployedConfirmed),
+      deployedEnvs: Array.isArray(derived.deployedEnvs) ? derived.deployedEnvs : [],
       qaConfirmed: Boolean(derived.qaConfirmed),
       qaVerifiedEnv: derived.qaVerifiedEnv ?? null,
       qaVerifiedEnvs: Array.isArray(derived.qaVerifiedEnvs) ? derived.qaVerifiedEnvs : [],

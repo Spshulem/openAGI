@@ -5842,3 +5842,80 @@ test("PR #459 Round 66 regressions: replayed owner conversation refusals never a
   assert.deepEqual(cdb.qaVerifiedEnvs, ["prod", "staging"]);
   assert.equal(evaluateGoalCompletion(cdb, dualQaBoth).verdict, "verified_done");
 });
+
+test("PR #459 Round 67 regressions: unrun verification checks hold conditional deploy, and dual-environment deploy goals require both staging and production deploys", () => {
+  const prMerged = { ref: "acme/app#670", state: "MERGED", headOid: "r67_sha_1", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+
+  // 1. P1: "Build and unit tests have not been run yet." on a merged PR holds deployment in implement_and_verify until BOTH pass!
+  const unrun1 = {
+    key: "paseo:srv_local.r67_unrun_prereqs",
+    title: "Deploy backend",
+    prRefs: ["acme/app#670"],
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to production and QA, but only after the build and unit tests pass.",
+    lastAgentFull: "PR #670 merged. Build and unit tests have not been run yet."
+  };
+  const cu1 = deriveGoalContract(unrun1, { pr: prMerged });
+  const vu1 = evaluateGoalCompletion(cu1, unrun1, { pr: prMerged });
+  assert.equal(vu1.verdict, "continue_goal");
+  assert.equal(vu1.nextStage, "implement_and_verify", "unrun build/unit tests must hold deploy in implement_and_verify");
+
+  // Only build passes -> unit tests still unrun -> STILL holds deploy!
+  const unrun2 = { ...unrun1, lastAgentFull: "Build passed." };
+  const cu2 = deriveGoalContract(unrun2, { pr: prMerged, existingContract: cu1 });
+  const vu2 = evaluateGoalCompletion(cu2, unrun2, { pr: prMerged });
+  assert.equal(vu2.verdict, "continue_goal");
+  assert.equal(vu2.nextStage, "implement_and_verify", "remaining unrun unit tests must still hold deploy");
+
+  // Unit tests now pass -> advances to deploy!
+  const unrun3 = { ...unrun1, lastAgentFull: "All unit tests passed." };
+  const cu3 = deriveGoalContract(unrun3, { pr: prMerged, existingContract: cu2 });
+  const vu3 = evaluateGoalCompletion(cu3, unrun3, { pr: prMerged });
+  assert.equal(vu3.verdict, "continue_goal");
+  assert.equal(vu3.nextStage, "deploy");
+
+  // 2. P2: Dual-environment deploy goal ("Deploy the backend to staging and QA staging. Then deploy the backend to production and QA production.") requires BOTH staging AND production deploys!
+  const dualDep1 = {
+    key: "paseo:srv_local.r67_dual_env_deploy",
+    title: "Dual deploy",
+    prRefs: ["acme/app#670"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy the backend to staging and QA staging. Then deploy the backend to production and QA production.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Deployed the backend to production. QA passed cleanly on staging. QA passed cleanly on production."
+  };
+  const cdd1 = deriveGoalContract(dualDep1, { pr: prMerged });
+  assert.equal(cdd1.requiresStagingDeploy, true, "dual-environment deploy goal must retain requiresStagingDeploy alongside requiresProdDeploy");
+  assert.equal(cdd1.requiresProdDeploy, true);
+  assert.equal(cdd1.deployedConfirmed, false, "prod-only deploy must not satisfy dual staging+production deploy goal");
+  assert.deepEqual(cdd1.deployedEnvs, ["prod"]);
+  assert.deepEqual(cdd1.qaVerifiedEnvs, ["prod"], "staging QA before staging deploy must not be cached");
+  const vdd1 = evaluateGoalCompletion(cdd1, dualDep1, { pr: prMerged });
+  assert.equal(vdd1.verdict, "continue_goal");
+  assert.equal(vdd1.nextStage, "deploy");
+
+  // Deploying to staging without re-running staging QA advances to QA (not verified_done)!
+  const dualDep2 = {
+    ...dualDep1,
+    lastAgentAt: "2026-12-05T10:10:00.000Z",
+    lastAgentFull: "Deployed the backend to staging."
+  };
+  const cdd2 = deriveGoalContract(dualDep2, { pr: prMerged, existingContract: cdd1 });
+  assert.equal(cdd2.deployedConfirmed, true);
+  assert.deepEqual(cdd2.deployedEnvs, ["prod", "staging"]);
+  assert.equal(cdd2.qaConfirmed, false, "staging QA must run AFTER staging deployment");
+  assert.equal(evaluateGoalCompletion(cdd2, dualDep2, { pr: prMerged }).nextStage, "qa");
+
+  // Running staging QA now completes the dual-environment goal!
+  const dualDep3 = {
+    ...dualDep1,
+    lastAgentAt: "2026-12-05T10:15:00.000Z",
+    lastAgentFull: "QA passed cleanly on staging."
+  };
+  const cdd3 = deriveGoalContract(dualDep3, { pr: prMerged, existingContract: cdd2 });
+  assert.equal(cdd3.deployedConfirmed, true);
+  assert.equal(cdd3.qaConfirmed, true);
+  assert.deepEqual(cdd3.qaVerifiedEnvs, ["prod", "staging"]);
+  assert.equal(evaluateGoalCompletion(cdd3, dualDep3, { pr: prMerged }).verdict, "verified_done");
+});
