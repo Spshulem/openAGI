@@ -788,4 +788,12 @@ test("classifyThread recognizes peer/remote-dev agent waits without misclassifyi
   const cWorker = classify(buildWorker, { pr: null });
   assert.equal(cWorker.state, "waiting-ci");
   assert.equal(cWorker.wait?.source, "text");
+
+  // Negated peer-resolution clauses ("It has not replied yet") must NOT clear the peer-agent wait!
+  const notRepliedYet = makeThread({
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the remote-dev agent. It has not replied yet."
+  });
+  const cNotReplied = classify(notRepliedYet, { pr: null });
+  assert.equal(cNotReplied.state, "waiting-ci");
+  assert.equal(cNotReplied.wait?.source, "peer");
 });

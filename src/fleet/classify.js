@@ -22,6 +22,7 @@ const PEER_AGENT_MENTION_RE = new RegExp(String.raw`\b${PEER_AGENT_NOUN_SRC}\b`,
 const PEER_AGENT_RESOLVE_SUBJECT_RE = new RegExp(String.raw`\b(?:it|they|the\s+(?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC}|that\s+${PEER_AGENT_NOUN_SRC})\b`, "i");
 const PEER_AGENT_RESOLVE_VERB_RE = /\b(?:already\s+)?(?:reported\s+back|replied|responded|finished|completed|unblocked|cleared|freed|came\s+back\s+up|is\s+(?:done|finished|complete(?:d)?|ready|back\s+up))\b/i;
 const PEER_AGENT_STILL_ACTIVE_RE = /\b(?:when|once|until|will|still|running|in\s+progress)\b/i;
+const PEER_AGENT_NEGATED_RESOLVE_RE = /\b(?:not(?:\s+yet)?|n['’]t|never|no\s+(?:reply|response|word|update))\b/i;
 
 export function isWaitingOnPeerAgent(text) {
   const s = String(text ?? "").trim();
@@ -46,6 +47,7 @@ export function isWaitingOnPeerAgent(text) {
     const after = clauses[i];
     if (PEER_AGENT_STILL_ACTIVE_RE.test(after)) continue;
     if (/\bno\s+longer\s+(?:waiting|blocked)\b/i.test(after)) return false;
+    if (PEER_AGENT_NEGATED_RESOLVE_RE.test(after)) continue;
     if (PEER_AGENT_RESOLVE_SUBJECT_RE.test(after) && PEER_AGENT_RESOLVE_VERB_RE.test(after)) {
       return false;
     }
