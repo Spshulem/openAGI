@@ -3178,3 +3178,123 @@ test("PR #459 Round 28 regressions: milestone-free prod deploy stage enforces pr
   assert.equal(vCode2.verdict, "continue_goal");
   assert.equal(vCode2.nextStage, "deploy");
 });
+
+test("PR #459 Round 29 regressions: conditional prod goal retains requiresProdDeploy, prod deploy gate offers production option, >180-char milestone classifies before truncation, and unlock reconciles only matched owner blocker", async () => {
+  // 1. "Deploy to production only after I approve, and QA." sets requiresProdDeploy=true while withholding permission!
+  const prMerged = { ref: "acme/app#995", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const condProdThread = {
+    key: "paseo:srv_local.cond_prod_target",
+    title: "Prod deploy after approval",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy to production only after I approve, and QA.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "PR #995 merged cleanly. Deployed to staging. QA passed cleanly."
+  };
+  const cCondProd = deriveGoalContract(condProdThread, { pr: prMerged });
+  assert.equal(cCondProd.requiresProdDeploy, true, "conditional prod goal must preserve requiresProdDeploy=true");
+  assert.equal(cCondProd.prodDeployAuthorized, false);
+  assert.equal(cCondProd.deployAuthorized, false);
+  assert.equal(cCondProd.deployedConfirmed, false, "staging deploy must not satisfy conditional production target");
+  const vCondProd = evaluateGoalCompletion(cCondProd, condProdThread, { pr: prMerged });
+  assert.notEqual(vCondProd.verdict, "verified_done");
+  assert.equal(vCondProd.verdict, "awaiting_owner_gate");
+  assert.equal(vCondProd.ownerGate, "deploy_approval");
+
+  // 2. Production deploy_approval gate offers "Deploy to production & QA", and answering that offered option persists prodDeployAuthorized!
+  const gateDir = tmpDir("openagi-r29-prod-option-");
+  const gateClock = Date.parse("2026-12-05T12:00:00.000Z");
+  const prodGateThread = {
+    key: "paseo:srv_local.prod_gate_option",
+    kind: "paseo",
+    id: "prod_gate_option",
+    title: "Prod deploy & QA",
+    workspace: "/tmp/app",
+    repo: "acme/app",
+    prRefs: ["acme/app#995"],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastActivityAt: "2026-12-05T10:05:00.000Z",
+    lastUserText: "Deploy to production only after I approve, and QA.",
+    lastAgentText: "PR #995 merged cleanly. Deployment has not started.",
+    lastAgentFull: "PR #995 merged cleanly. Deployment has not started.",
+    meta: { serverId: "srv_local", historyKnown: true }
+  };
+  const gateSup = new FleetSupervisor({
+    dataDir: gateDir,
+    config: {
+      enabled: true,
+      mode: "auto",
+      paseo: { enabled: true, only: true },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false }
+    },
+    skip: { bb3: true, storage: true },
+    deps: {
+      now: () => gateClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      decisionsFetch: async () => ({ ok: false, status: 400, text: async () => "", json: async () => ({}) }),
+      fetchPrStates: async () => new Map([["acme/app#995", prMerged]]),
+      listPaseoThreads: async () => [prodGateThread],
+      executor: {
+        deliver: async (req) => ({ status: "sent", route: req.route }),
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  gateSup.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(gateClock).toISOString() });
+  gateSup.knownThreads.set(prodGateThread.key, prodGateThread);
+  await gateSup.tick({ reason: "prod-gate-options" });
+  const prodGateQ = gateSup.store.openQuestions().find((q) => q.threadKey === prodGateThread.key && q.meta?.ownerGate === "deploy_approval");
+  assert.ok(prodGateQ, "should open deploy_approval gate for prod goal");
+  assert.ok(
+    prodGateQ.options.includes("Deploy to production & QA"),
+    `production deploy gate must offer production-specific option (got ${JSON.stringify(prodGateQ.options)})`
+  );
+  await gateSup.answerQuestion(prodGateQ.id, "Deploy to production & QA");
+  assert.equal(gateSup.goalContracts.get(prodGateThread.key)?.prodDeployAuthorized, true, "answering offered 'Deploy to production & QA' must persist prodDeployAuthorized");
+  gateSup.stop();
+
+  // 3. >180-char milestone bullet beginning "Draft done; ... Operator review pending." classifies as open BEFORE display truncation!
+  const longBullet = `- **Documentation:** Draft done; ${"covered architecture diagrams, CLI flags, migration checklist, and troubleshooting examples for every host. ".repeat(3)}Operator review pending.`;
+  assert.ok(longBullet.length > 260);
+  const extractedLong = extractMilestonesFromText(longBullet);
+  assert.equal(extractedLong.find((m) => m.label === "Documentation")?.status, "open", "trailing pending status beyond char 180 must keep milestone open");
+
+  // 4. Multiple independent owner blockers (Pipeline A consequence data + Pipeline B infra operator):
+  //    confirming consequence data for Pipeline A reconciles ONLY Pipeline A and keeps Pipeline B blocked_on_owner!
+  const multiBlkThread1 = {
+    key: "paseo:srv_local.multi_blockers",
+    title: "Run Pipeline A and Pipeline B",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Complete Pipeline A and Pipeline B.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: [
+      "- **Pipeline A:** blocked by missing consequence data.",
+      "- **Pipeline B:** an infrastructure operator must grant cluster access."
+    ].join("\n")
+  };
+  const cMulti1 = deriveGoalContract(multiBlkThread1);
+  assert.equal(cMulti1.milestones.find((m) => m.label === "Pipeline A")?.status, "blocked_on_owner");
+  assert.equal(cMulti1.milestones.find((m) => m.label === "Pipeline B")?.status, "blocked_on_owner");
+
+  const multiBlkThread2 = {
+    ...multiBlkThread1,
+    lastAgentAt: "2026-12-05T10:15:00.000Z",
+    lastAgentFull: "Consequence data is available now for Pipeline A. Finished the refresh."
+  };
+  const cMulti2 = deriveGoalContract(multiBlkThread2, { existingContract: cMulti1 });
+  assert.equal(cMulti2.milestones.find((m) => m.label === "Pipeline A")?.status, "open", "matched Pipeline A blocker should reconcile to open");
+  assert.equal(cMulti2.milestones.find((m) => m.label === "Pipeline B")?.status, "blocked_on_owner", "unrelated Pipeline B blocker must remain blocked_on_owner");
+  const vMulti2 = evaluateGoalCompletion(cMulti2, multiBlkThread2);
+  assert.equal(vMulti2.verdict, "blocked_on_owner", "unresolved Pipeline B owner blocker must still surface");
+});

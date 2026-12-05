@@ -6031,7 +6031,9 @@ export class FleetSupervisor {
           : verdict.ownerGate === "global_flag_rollout"
             ? ["Enable globally", "Keep staged", "open thread"]
             : verdict.ownerGate === "deploy_approval"
-              ? ["Deploy & QA", "Hold deploy", "open thread"]
+              ? (contract.requiresProdDeploy
+                ? ["Deploy to production & QA", "Deploy to staging only", "Hold deploy", "open thread"]
+                : ["Deploy & QA", "Hold deploy", "open thread"])
               : verdict.ownerGate === "store_submit"
                 ? ["Submit for review", "Hold submission", "open thread"]
                 : ["Unblocked — resume", "open thread"];
@@ -6040,7 +6042,9 @@ export class FleetSupervisor {
           : verdict.ownerGate === "global_flag_rollout"
             ? `Enable feature flag globally? ${label}`
             : verdict.ownerGate === "deploy_approval"
-              ? `Ready to deploy & QA? ${label}`
+              ? (contract.requiresProdDeploy
+                ? `Ready to deploy to production & QA? ${label}`
+                : `Ready to deploy & QA? ${label}`)
               : verdict.ownerGate === "store_submit"
                 ? `Submit for store review? ${label}`
                 : `Owner unblock needed: ${label}`;

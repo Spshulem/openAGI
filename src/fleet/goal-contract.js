@@ -28,6 +28,7 @@ const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|
 const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it|to\s+staging|to\s+prod(?:uction)?|(?:and|&)\s+qa|(?:and|&)\s+verify)|ship\s+(?:and|&)\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
 const AUTHORIZED_PROD_DEPLOY_RE = /\b(?:deploy\s+(?:it\s+)?to\s+prod(?:uction)?|ship\s+(?:it\s+)?to\s+prod(?:uction)?|promote\s+(?:it\s+)?to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b/i;
 const PROD_DEPLOY_TARGET_RE = /\b(?:deploy(?:\s+it)?\s+to\s+prod(?:uction)?|ship(?:\s+it)?\s+to\s+prod(?:uction)?|promote(?:\s+it)?\s+to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b/i;
+const PROD_TARGET_EXCLUDED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|skip|avoid|not\s+to|no\s+prod(?:uction)?|staging\s+only|only\s+(?:to\s+)?staging)\b/i;
 const APPROVAL_DEPENDENT_PREFIX_RE = /\b(?:not(?:\s+yet)?|no\s+(?:specific\s+)?|never|do\s+not|don['’]?t|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:for|to|before)|before\s+(?:request(?:ing)?|ask(?:ing)?|seek(?:ing)?|getting|any)?|request(?:ing)?\s+(?:my\s+|your\s+|owner\s+)?(?:approval|sign-?off|permission)|ask(?:ing)?\s+(?:me|owner)\s+(?:before|to|for)|only\s+after|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off))\b/i;
 const APPROVAL_DEPENDENT_SUFFIX_RE = /\b(?:only\s+(?:after|if|once|when)\s+(?:i|you|owner)\s+(?:approve|confirm|sign\s+off|say\s+so)|after\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|once\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|(?:still\s+)?requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|with\s+(?:my\s+|owner\s+)?approval\s+first|if\s+(?:i|owner)\s+approve)\b/i;
 const OWNER_BLOCKER_NEGATED_PREFIX_RE = /\b(?:no(?!-go\b)|not(?:\s+any)?|none|zero|without|never|neither|no\s+longer|doesn['’]?t\s+need|does\s+not\s+need|don['’]?t\s+need|do\s+not\s+need)\s+(?:[a-z]+\s+){0,3}$/i;
@@ -196,6 +197,37 @@ function hasAffirmativeOwnerBlocker(text) {
   return hasAffirmativeSentenceMatch(text, OWNER_UNLOCK_BLOCK_RE, OWNER_BLOCKER_NEGATED_PREFIX_RE);
 }
 
+function reportUnblocksMilestone(report, ms, allBlocked = []) {
+  const sentences = String(report ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  const unlockSentences = sentences.filter((s) => OWNER_UNLOCK_RESOLVED_RE.test(s) && !hasAffirmativeOwnerBlocker(s));
+  if (unlockSentences.length === 0) return false;
+  const unlockText = unlockSentences.join(" ").toLowerCase();
+  const label = String(ms?.label ?? "").trim().toLowerCase();
+  if (label.length >= 2 && unlockText.includes(label)) return true;
+  // If the unlock explicitly names another blocked milestone (and not this one),
+  // never let generic token overlap accidentally clear this unrelated blocker.
+  const namesOtherBlocked = allBlocked.some((other) => {
+    const oLabel = String(other?.label ?? "").trim().toLowerCase();
+    return oLabel && oLabel !== label && oLabel.length >= 2 && unlockText.includes(oLabel);
+  });
+  if (namesOtherBlocked) return false;
+  const detail = String(ms?.detail ?? "").toLowerCase();
+  // Extract distinctive dependency tokens from the blocker detail ONLY (not label,
+  // avoiding shared prefixes like "Pipeline A" vs "Pipeline B").
+  const STOP = new Set(["blocked", "only", "missing", "owner", "action", "needed", "required", "must", "apply", "grant", "approve", "unlock", "pending", "remaining", "from", "with", "that", "this", "have", "been", "still", "into", "over", "after", "before", "normal", "pipeline", "task", "step", "stage"]);
+  const depTokens = [...new Set(
+    detail
+      .replace(/[^a-z0-9]+/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 4 && !STOP.has(w))
+  )];
+  const matchedTokens = depTokens.filter((w) => unlockText.includes(w));
+  if (matchedTokens.length >= 1) return true;
+  // Generic unlock ("Unblocked now", "Finished the refresh") only reconciles when
+  // there is a single owner-blocked milestone with no competing blockers.
+  return allBlocked.length <= 1;
+}
+
 function hasOwnerStopRestriction(text) {
   const s = String(text ?? "");
   if (!s) return false;
@@ -314,20 +346,21 @@ export function extractMilestonesFromText(text) {
       ?? /^\s*[-*•]\s+([A-Z][A-Za-z0-9 /_-]{2,42}):\s+(.+)$/.exec(line);
     if (!m) continue;
     const label = cleanLine(m[1].replace(/:$/, ""), 64);
-    const detail = cleanLine(stripMarkdown(m[2]), 180);
-    if (!label || !detail) continue;
+    const rawDetail = redactSecrets(stripMarkdown(m[2]).replace(/\s+/g, " ").trim());
+    const detail = clampText(rawDetail, 180);
+    if (!label || !rawDetail) continue;
     if (/^(?:release|target\s+sha|pr|branch|head|mcp\s+health|url|link|evidence|note)$/i.test(label)) continue;
     const key = label.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
 
-    const frac = analyzePassFractions(detail);
-    const doneAffirmative = hasAffirmativeSentenceMatch(detail, DONE_MILESTONE_SIGNAL_RE);
-    const doneNegated = DONE_MILESTONE_SIGNAL_RE.test(detail) && !doneAffirmative;
-    const hasOpenStatus = OPEN_MILESTONE_STATUS_RE.test(detail) && !NEGATED_OPEN_STATUS_RE.test(detail);
+    const frac = analyzePassFractions(rawDetail);
+    const doneAffirmative = hasAffirmativeSentenceMatch(rawDetail, DONE_MILESTONE_SIGNAL_RE);
+    const doneNegated = DONE_MILESTONE_SIGNAL_RE.test(rawDetail) && !doneAffirmative;
+    const hasOpenStatus = OPEN_MILESTONE_STATUS_RE.test(rawDetail) && !NEGATED_OPEN_STATUS_RE.test(rawDetail);
     let status = "noted";
-    if (hasAffirmativeOwnerBlocker(detail)) status = "blocked_on_owner";
-    else if (frac.hasPartial || doneNegated || OPEN_MILESTONE_SIGNAL_RE.test(detail) || hasOpenStatus) status = "open";
+    if (hasAffirmativeOwnerBlocker(rawDetail)) status = "blocked_on_owner";
+    else if (frac.hasPartial || doneNegated || OPEN_MILESTONE_SIGNAL_RE.test(rawDetail) || hasOpenStatus) status = "open";
     else if (frac.hasFull || doneAffirmative) status = "done";
 
     out.push({
@@ -561,8 +594,8 @@ export function deriveGoalContract(
   const deployApprovedAt = (goalChanged || deployRevoked) ? null : (existingContract?.deployApprovedAt ?? null);
   const prodTargetScopeText = [deployScopeText, ownerTextIsFreshForGoal ? latestOwnerText : ""].filter(Boolean).join("\n");
   const requiresProdDeploy = goalChanged
-    ? hasAffirmativeDeployAuthorization(deployScopeText, PROD_DEPLOY_TARGET_RE)
-    : Boolean(existingContract?.requiresProdDeploy || hasAffirmativeDeployAuthorization(prodTargetScopeText, PROD_DEPLOY_TARGET_RE));
+    ? hasAffirmativeSentenceMatch(deployScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE)
+    : Boolean(existingContract?.requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, PROD_DEPLOY_TARGET_RE, PROD_TARGET_EXCLUDED_PREFIX_RE));
 
   const stages = stagesForWorkflow(workflowKind, { featureFlagRollout });
   const latestReport = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "");
@@ -685,8 +718,10 @@ export function deriveGoalContract(
     || (!reportStaleForCurrentContext && hasAffirmativeOwnerBlocker(latestReport))
     || (!reportStaleForCurrentContext && GENERIC_BLOCKED_RE.test(latestReport));
   if (!reportStaleForCurrentContext && !hasAffirmativeOwnerBlocker(latestReport) && OWNER_UNLOCK_RESOLVED_RE.test(latestReport)) {
-    for (const [k, ms] of milestoneMap.entries()) {
-      if (ms.status === "blocked_on_owner") {
+    const blockedEntries = [...milestoneMap.entries()].filter(([, ms]) => ms.status === "blocked_on_owner");
+    const blockedMilestones = blockedEntries.map(([, ms]) => ms);
+    for (const [k, ms] of blockedEntries) {
+      if (reportUnblocksMilestone(latestReport, ms, blockedMilestones)) {
         milestoneMap.set(k, { ...ms, status: "open", detail: "Previously owner-blocked milestone unblocked; continuing." });
       }
     }
