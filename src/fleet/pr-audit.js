@@ -9,6 +9,7 @@
 
 import { clampText, redactSecrets, runCommand } from "./contracts.js";
 import { githubThrottle, throttledGh } from "./github-throttle.js";
+import { requiredChecksFor } from "./sources/github.js";
 
 export const PR_AUDIT_STATUSES = Object.freeze([
   "ready_to_merge",
@@ -61,7 +62,17 @@ query($q: String!, $cursor: String) {
             commit {
               oid
               committedDate
-              statusCheckRollup { state }
+              statusCheckRollup {
+                state
+                contexts(first: 40) {
+                  pageInfo { hasNextPage }
+                  nodes {
+                    __typename
+                    ... on CheckRun { name status conclusion completedAt startedAt }
+                    ... on StatusContext { context state createdAt }
+                  }
+                }
+              }
             }
           }
         }
@@ -86,18 +97,67 @@ function isSpecificBranch(branch) {
   return !GENERIC_BRANCHES.has(clean.toLowerCase());
 }
 
+function auditCheckState(node) {
+  if (!node) return null;
+  if (node.__typename === "StatusContext" || (!node.status && node.state)) {
+    const s = String(node.state ?? "").toUpperCase();
+    return ["SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED"].includes(s) ? s : null;
+  }
+  const status = String(node.status ?? "").toUpperCase();
+  if (status && status !== "COMPLETED") return "PENDING";
+  const conclusion = String(node.conclusion ?? "").toUpperCase();
+  if (["SUCCESS", "NEUTRAL", "SKIPPED"].includes(conclusion)) return "SUCCESS";
+  return conclusion ? "FAILURE" : null;
+}
+
+function auditCheckTime(node) {
+  return toMs(node?.completedAt ?? node?.startedAt ?? node?.createdAt) ?? 0;
+}
+
+function computeAuditGates(repo, commitNode, { config = null, precomputedGates = null } = {}) {
+  if (Array.isArray(precomputedGates)) return precomputedGates;
+  const required = requiredChecksFor(repo, config);
+  if (!required.length) return [];
+  const rollup = commitNode?.statusCheckRollup ?? null;
+  const contexts = rollup?.contexts ?? null;
+  const contextNodes = Array.isArray(contexts?.nodes) ? contexts.nodes : [];
+  const contextsTruncated = Boolean(contexts?.pageInfo?.hasNextPage) || (Boolean(rollup) && !contexts);
+  const latestByName = new Map();
+  for (const ctx of contextNodes) {
+    const name = ctx?.name ?? ctx?.context ?? null;
+    if (!name) continue;
+    const prev = latestByName.get(name);
+    if (!prev || auditCheckTime(ctx) >= auditCheckTime(prev)) {
+      latestByName.set(name, ctx);
+    }
+  }
+  return required.map(({ name, label, how }) => {
+    const node = latestByName.get(name) ?? null;
+    const state = auditCheckState(node);
+    const unread = state === null && contextsTruncated;
+    return {
+      name,
+      label: label || name,
+      ...(typeof how === "string" && how ? { how } : {}),
+      state,
+      ...(unread ? { unread: true } : {})
+    };
+  });
+}
+
 /**
  * Normalizes a raw GraphQL PullRequest node into a compact canonical audit record.
  */
-export function normalizeAuditPrNode(node, { now = Date.now() } = {}) {
+export function normalizeAuditPrNode(node, { now = Date.now(), config = null } = {}) {
   if (!node || typeof node !== "object") return null;
   const repo = String(node.repository?.nameWithOwner ?? node.repo ?? "").trim();
   const number = Number(node.number);
   if (!repo || !Number.isInteger(number) || number <= 0) return null;
   const ref = `${repo}#${number}`;
   const commitNode = node.commits?.nodes?.[0]?.commit ?? null;
-  const ciStateRaw = commitNode?.statusCheckRollup?.state ?? node.ciState ?? null;
+  const ciStateRaw = commitNode?.statusCheckRollup?.state ?? node.ci?.state ?? node.ciState ?? null;
   const ciState = ciStateRaw ? String(ciStateRaw).toUpperCase() : null;
+  const gates = computeAuditGates(repo, commitNode, { config, precomputedGates: node.gates });
   const threadNodes = Array.isArray(node.reviewThreads?.nodes) ? node.reviewThreads.nodes : [];
   const threadTotal = Number(node.reviewThreads?.totalCount ?? threadNodes.length) || 0;
   const unresolvedKnown = Number.isInteger(node.unresolvedThreads)
@@ -124,6 +184,8 @@ export function normalizeAuditPrNode(node, { now = Date.now() } = {}) {
     mergeState: (node.mergeStateStatus ?? node.mergeState) ? String(node.mergeStateStatus ?? node.mergeState).toUpperCase() : null,
     reviewDecision: node.reviewDecision ? String(node.reviewDecision).toUpperCase() : null,
     ciState,
+    ci: { state: ciState },
+    gates,
     unresolvedThreads: unresolvedKnown,
     hasUninspectedThreads,
     changedFiles: Number.isInteger(node.changedFiles) ? node.changedFiles : null,
@@ -385,6 +447,12 @@ export function classifyOpenPr(
   const ciFail = pr.ciState === "FAILURE" || pr.ciState === "ERROR";
   const ciPending = pr.ciState === "PENDING" || pr.ciState === "EXPECTED";
   const ciSuccess = pr.ciState === "SUCCESS";
+  const gates = Array.isArray(pr.gates) ? pr.gates : [];
+  const failingGates = gates.filter((g) => g && (g.state === "FAILURE" || g.state === "ERROR"));
+  const pendingGates = gates.filter((g) => g && (g.state === "PENDING" || g.state === "EXPECTED"));
+  const missingGates = gates.filter((g) => g && g.state === null && !g.unread);
+  const unreadGates = gates.filter((g) => g && g.state === null && g.unread === true);
+  const allGatesGreen = failingGates.length === 0 && pendingGates.length === 0 && missingGates.length === 0 && unreadGates.length === 0;
   const changesRequested = pr.reviewDecision === "CHANGES_REQUESTED";
   const hasUnresolved = (pr.unresolvedThreads ?? 0) > 0 || pr.hasUninspectedThreads === true;
 
@@ -413,6 +481,7 @@ export function classifyOpenPr(
     && pr.mergeState !== "UNSTABLE"
     && !changesRequested
     && !hasUnresolved
+    && allGatesGreen
     && (ciSuccess || (pr.mergeState === "CLEAN" && !ciFail && !ciPending))
   ) {
     return {
@@ -424,8 +493,14 @@ export function classifyOpenPr(
     };
   }
 
-  if (!pr.isDraft && ciPending && !hasConflict && !changesRequested) {
-    return { status: "waiting_ci", recommendedAction: "wait_ci", reason: "CI checks in progress" };
+  if (!pr.isDraft && (ciPending || pendingGates.length > 0) && !ciFail && failingGates.length === 0 && !hasConflict && !changesRequested) {
+    return {
+      status: "waiting_ci",
+      recommendedAction: "wait_ci",
+      reason: pendingGates.length > 0
+        ? `required check pending: ${pendingGates.map((g) => g.label || g.name).join(", ")}`
+        : "CI checks in progress"
+    };
   }
 
   if (pr.isDraft) {
@@ -438,12 +513,18 @@ export function classifyOpenPr(
 
   const actionableBlockers = [];
   if (ciFail) actionableBlockers.push(`CI ${String(pr.ciState).toLowerCase()}`);
+  for (const g of failingGates) actionableBlockers.push(`required check failed: ${g.label || g.name}`);
+  for (const g of missingGates) actionableBlockers.push(`required check missing: ${g.label || g.name}`);
   if (pr.mergeState === "UNSTABLE" && !ciFail) actionableBlockers.push("unstable checks");
   if (hasConflict) actionableBlockers.push("merge conflicts");
   if (pr.mergeState === "BEHIND") actionableBlockers.push("behind base branch");
   if (changesRequested) actionableBlockers.push("changes requested");
   if ((pr.unresolvedThreads ?? 0) > 0) actionableBlockers.push(`${pr.unresolvedThreads} unresolved review thread${pr.unresolvedThreads === 1 ? "" : "s"}`);
   else if (pr.hasUninspectedThreads) actionableBlockers.push("20+ review threads need check");
+
+  const passiveBlockers = [];
+  if (mergeabilityUnknown) passiveBlockers.push("mergeability unknown");
+  for (const g of unreadGates) passiveBlockers.push(`required check unread: ${g.label || g.name}`);
 
   if (hasLiveAgent && actionableBlockers.length > 0) {
     return {
@@ -454,8 +535,7 @@ export function classifyOpenPr(
   }
 
   if (!hasLiveAgent) {
-    const bits = ["no associated live session", ...actionableBlockers];
-    if (mergeabilityUnknown) bits.push("mergeability unknown");
+    const bits = ["no associated live session", ...actionableBlockers, ...passiveBlockers];
     if (isStale) bits.push(`stale ${age}d`);
     return {
       status: "orphaned_no_agent",
@@ -467,8 +547,8 @@ export function classifyOpenPr(
   return {
     status: "needs_review_or_decision",
     recommendedAction: "decide",
-    reason: mergeabilityUnknown
-      ? `mergeability unknown (mergeable=${pr.mergeable ?? "UNKNOWN"}, mergeState=${pr.mergeState ?? "UNKNOWN"}, ci=${pr.ciState ?? "none"})`
+    reason: passiveBlockers.length > 0
+      ? `${passiveBlockers.join(", ")} (mergeable=${pr.mergeable ?? "UNKNOWN"}, mergeState=${pr.mergeState ?? "UNKNOWN"}, ci=${pr.ciState ?? "none"})`
       : `mergeState=${pr.mergeState ?? "UNKNOWN"}, ci=${pr.ciState ?? "none"}, review=${pr.reviewDecision ?? "none"}`
   };
 }
@@ -490,7 +570,7 @@ async function resolveViewerLogin(supervisor, runImpl, ghBin) {
   return login;
 }
 
-async function fetchPaginatedPrSearch(queryStr, { runImpl, ghBin, maxPages = 20, now = Date.now() }) {
+async function fetchPaginatedPrSearch(queryStr, { runImpl, ghBin, maxPages = 20, now = Date.now(), config = null }) {
   const prs = [];
   let cursor = null;
   let totalReported = null;
@@ -529,7 +609,7 @@ async function fetchPaginatedPrSearch(queryStr, { runImpl, ghBin, maxPages = 20,
       totalReported = search.issueCount;
     }
     for (const node of Array.isArray(search.nodes) ? search.nodes : []) {
-      const normalized = normalizeAuditPrNode(node, { now });
+      const normalized = normalizeAuditPrNode(node, { now, config });
       if (normalized) prs.push(normalized);
     }
     if (!search.pageInfo?.hasNextPage) break;
@@ -629,7 +709,7 @@ export async function auditOpenPrs(
     const byRef = new Map();
     let incomplete = false;
     for (const q of queries) {
-      const res = await fetchPaginatedPrSearch(q, { runImpl, ghBin, maxPages, now });
+      const res = await fetchPaginatedPrSearch(q, { runImpl, ghBin, maxPages, now, config: supervisor?.config ?? null });
       if (res.incomplete) incomplete = true;
       for (const pr of res.prs) {
         byRef.set(pr.ref.toLowerCase(), pr);
@@ -646,16 +726,29 @@ export async function auditOpenPrs(
 
     // Feed live cross-repo open PR truth back into supervisor so session-lifecycle
     // never misclassifies an older session that still owns an OPEN PR as ready_to_archive.
-    // On a complete sweep, prune previously audited entries in the same scope so closed
-    // or merged PRs never linger as OPEN.
+    // On a complete sweep (including author-filtered sweeps), prune previously audited
+    // entries in the matching scope/author so closed or merged PRs never linger as OPEN.
     if (supervisor && typeof supervisor === "object") {
       if (!(supervisor.lastPrAuditByRef instanceof Map)) supervisor.lastPrAuditByRef = new Map();
-      if (!incomplete && !cleanAuthor) {
+      const prunedRefs = new Set();
+      if (!incomplete) {
+        const cleanAuthorLow = cleanAuthor ? cleanAuthor.toLowerCase() : null;
         for (const [existingKey, existingPr] of supervisor.lastPrAuditByRef.entries()) {
           const sameScope = (effectiveScope === "mine" && existingPr?._auditScope === "mine")
             || (effectiveScope === "repo" && cleanRepo && String(existingPr?.repo ?? "").toLowerCase() === cleanRepo.toLowerCase())
             || (effectiveScope === "org" && cleanOrg && String(existingPr?.repo ?? "").toLowerCase().startsWith(`${cleanOrg.toLowerCase()}/`));
-          if (sameScope) supervisor.lastPrAuditByRef.delete(existingKey);
+          const authorMatches = !cleanAuthorLow
+            || String(existingPr?.author ?? existingPr?._auditAuthor ?? "").toLowerCase() === cleanAuthorLow;
+          if (sameScope && authorMatches) {
+            supervisor.lastPrAuditByRef.delete(existingKey);
+            prunedRefs.add(existingKey);
+          }
+        }
+      }
+      if (supervisor.lastPrAuditBySession instanceof Map && prunedRefs.size > 0) {
+        for (const [sKey, refMap] of supervisor.lastPrAuditBySession.entries()) {
+          for (const refKey of prunedRefs) refMap.delete(refKey);
+          if (refMap.size === 0) supervisor.lastPrAuditBySession.delete(sKey);
         }
       }
       for (const pr of rawPrs) {
@@ -663,6 +756,7 @@ export async function auditOpenPrs(
           ...pr,
           _fromPrAudit: true,
           _auditScope: effectiveScope,
+          _auditAuthor: cleanAuthor ? cleanAuthor.toLowerCase() : (pr.author ? String(pr.author).toLowerCase() : null),
           fetchedAt: now
         });
       }
@@ -671,6 +765,9 @@ export async function auditOpenPrs(
 
   const rawPrs = cachedEntry.prs;
   const sessionMaps = buildSessionJoinMaps(supervisor, { now });
+  if (supervisor && typeof supervisor === "object") {
+    if (!(supervisor.lastPrAuditBySession instanceof Map)) supervisor.lastPrAuditBySession = new Map();
+  }
 
   // Detect duplicate open PR titles within the same repository.
   const maxNumByRepoTitle = new Map();
@@ -690,6 +787,15 @@ export async function auditOpenPrs(
 
   for (const pr of rawPrs) {
     const assoc = matchSessionsForPr(pr, sessionMaps);
+    if (supervisor?.lastPrAuditBySession instanceof Map) {
+      const refLow = pr.ref.toLowerCase();
+      for (const s of assoc) {
+        if (!s?.key) continue;
+        let refMap = supervisor.lastPrAuditBySession.get(s.key);
+        if (!refMap) { refMap = new Map(); supervisor.lastPrAuditBySession.set(s.key, refMap); }
+        refMap.set(refLow, pr.ref);
+      }
+    }
     const hasLiveAgent = assoc.length > 0;
     if (hasLiveAgent) withLiveAgentCount += 1;
     else orphanedCount += 1;

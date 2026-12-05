@@ -337,6 +337,7 @@ export function buildSessionLifecycleAudit(
       branch: existing.branch || idx.branch || null,
       workspace: existing.workspace || idx.workspace || null,
       goal: existing.goal || idx.goal || null,
+      transcriptExcerpt: existing.transcriptExcerpt || `${idx.title ?? ""} ${idx.goal ?? ""} ${idx.transcriptExcerpt ?? ""}`.slice(0, 1200),
       prRefs: mergedRefs
     });
   }
@@ -395,10 +396,28 @@ export function buildSessionLifecycleAudit(
     return valid.length ? Math.max(...valid) : null;
   };
   const mergeSameStateHead = (fresher, older) => {
+    const fresherCiState = fresher.ci?.state ?? fresher.ciState ?? null;
+    const olderCiState = older.ci?.state ?? older.ciState ?? null;
+    const readinessChanged = Boolean(
+      (fresherCiState !== null && fresherCiState !== olderCiState)
+      || (fresher.mergeState && older.mergeState && fresher.mergeState !== older.mergeState)
+      || (fresher.mergeable && older.mergeable && fresher.mergeable !== older.mergeable)
+      || (fresher.reviewDecision && older.reviewDecision && fresher.reviewDecision !== older.reviewDecision)
+      || (Number.isInteger(fresher.unresolvedThreads) && Number.isInteger(older.unresolvedThreads) && fresher.unresolvedThreads !== older.unresolvedThreads)
+    );
+    const canonicalFresherCi = fresher.ci ?? (fresherCiState ? { state: fresherCiState } : null);
+    if (readinessChanged && fresher._persistedPartial) {
+      return {
+        ...fresher,
+        ...(canonicalFresherCi ? { ci: canonicalFresherCi } : {}),
+        _persistedPartial: true
+      };
+    }
     const merged = {
       ...older,
       ...fresher,
-      ci: fresher.ci ?? older.ci,
+      ci: canonicalFresherCi ?? older.ci,
+      gates: Array.isArray(fresher.gates) && fresher.gates.length > 0 ? fresher.gates : older.gates,
       _persistedPartial: Boolean(fresher._persistedPartial && older._persistedPartial)
     };
     if (!merged._persistedPartial) delete merged._persistedPartial;
@@ -495,24 +514,29 @@ export function buildSessionLifecycleAudit(
 
   const prsByRef = new Map();
   const openPrsByRepoBranch = new Map();
+  const openPrsByRepoNum = new Map();
   const seenOpenRef = new Set();
   for (const [mapKey, entry] of prEntriesByKey.entries()) {
     const pr = entry.pr;
     prsByRef.set(mapKey, pr);
     const refLow = String(pr?.ref ?? "").trim().toLowerCase();
     const repoLow = String(pr?.repo ?? (refLow.includes("#") ? refLow.split("#")[0] : "")).trim().toLowerCase();
+    const prNum = Number.isInteger(pr?.number) ? pr.number : Number(/#(\d+)$/.exec(refLow)?.[1] ?? 0);
     const headRef = String(pr?.headRef ?? "").trim();
     if (
       String(pr?.state ?? "").toUpperCase() === "OPEN"
       && repoLow
-      && headRef
-      && !GENERIC_BRANCHES.has(headRef.toLowerCase())
       && (!refLow || !seenOpenRef.has(refLow))
     ) {
       if (refLow) seenOpenRef.add(refLow);
-      const rbKey = `${repoLow}|${headRef}`;
-      if (!openPrsByRepoBranch.has(rbKey)) openPrsByRepoBranch.set(rbKey, []);
-      openPrsByRepoBranch.get(rbKey).push(pr);
+      if (headRef && !GENERIC_BRANCHES.has(headRef.toLowerCase())) {
+        const rbKey = `${repoLow}|${headRef}`;
+        if (!openPrsByRepoBranch.has(rbKey)) openPrsByRepoBranch.set(rbKey, []);
+        openPrsByRepoBranch.get(rbKey).push(pr);
+      }
+      if (prNum >= 10) {
+        openPrsByRepoNum.set(`${repoLow}|${prNum}`, pr);
+      }
     }
   }
 
@@ -556,6 +580,26 @@ export function buildSessionLifecycleAudit(
       for (const auditPr of openPrsByRepoBranch.get(`${threadRepo.toLowerCase()}|${threadBranch}`) ?? []) {
         if (auditPr?.ref && !resolvedPrs.some((p) => p.ref && p.ref.toLowerCase() === auditPr.ref.toLowerCase())) {
           resolvedPrs.push(auditPr);
+        }
+      }
+    }
+    const auditSessionRefs = supervisor?.lastPrAuditBySession?.get?.(key);
+    if (auditSessionRefs) {
+      for (const refKey of auditSessionRefs.keys()) {
+        const auditPr = prsByRef.get(refKey) ?? null;
+        if (auditPr && String(auditPr.state ?? "").toUpperCase() === "OPEN" && !resolvedPrs.some((p) => p.ref && auditPr.ref && p.ref.toLowerCase() === auditPr.ref.toLowerCase())) {
+          resolvedPrs.push(auditPr);
+        }
+      }
+    }
+    if (threadRepo && thread?.transcriptExcerpt) {
+      const repoLow = threadRepo.toLowerCase();
+      const mentionRe = /\b(?:pr\s*#?|#)(\d{2,6})\b/gi;
+      let m;
+      while ((m = mentionRe.exec(thread.transcriptExcerpt)) !== null) {
+        const mentionedPr = openPrsByRepoNum.get(`${repoLow}|${m[1]}`) ?? null;
+        if (mentionedPr?.ref && !resolvedPrs.some((p) => p.ref && mentionedPr.ref && p.ref.toLowerCase() === mentionedPr.ref.toLowerCase())) {
+          resolvedPrs.push(mentionedPr);
         }
       }
     }

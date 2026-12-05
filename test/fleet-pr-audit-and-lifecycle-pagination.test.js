@@ -500,3 +500,202 @@ test("PR #461 Round 2 regressions: unknown mergeability blocked from ready_to_me
     assert.equal(row.associatedSessions.length, 0);
   }
 });
+
+test("PR #461 Round 3 regressions: configured readiness gates enforced, fresher failing audit invalidates cached green CI, transcript mentions carry to lifecycle, and author-filtered sweeps prune closed PRs", async (t) => {
+  // 1. Repo with configured required check (buildbetter-app/buildbetter -> BuildBot3 full verification):
+  //    green aggregate CI WITHOUT the required check must NOT be classified ready_to_merge!
+  const missingGateNode = makePrNode({
+    repo: "buildbetter-app/buildbetter",
+    number: 9901,
+    title: "PR missing BuildBot3 full verification",
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    ciState: "SUCCESS"
+  });
+  missingGateNode.commits.nodes[0].commit.statusCheckRollup.contexts = {
+    pageInfo: { hasNextPage: false },
+    nodes: [{ __typename: "CheckRun", name: "lint", status: "COMPLETED", conclusion: "SUCCESS" }]
+  };
+  const prMissingGate = normalizeAuditPrNode(missingGateNode, { now: NOW });
+  assert.equal(prMissingGate.gates.length, 1);
+  assert.equal(prMissingGate.gates[0].state, null);
+  const clsMissing = classifyOpenPr(prMissingGate, { associatedSessions: [{ key: "paseo:srv_bb3.s1" }] });
+  assert.equal(clsMissing.status, "needs_agent_fix", "missing required gate must not be ready_to_merge");
+  assert.match(clsMissing.reason, /required check missing/i);
+
+  // When BuildBot3 full verification IS passing in contexts -> ready_to_merge!
+  const passingGateNode = makePrNode({
+    repo: "buildbetter-app/buildbetter",
+    number: 9902,
+    title: "PR with BuildBot3 full verification green",
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    ciState: "SUCCESS"
+  });
+  passingGateNode.commits.nodes[0].commit.statusCheckRollup.contexts = {
+    pageInfo: { hasNextPage: false },
+    nodes: [{ __typename: "CheckRun", name: "BuildBot3 full verification", status: "COMPLETED", conclusion: "SUCCESS" }]
+  };
+  const prPassingGate = normalizeAuditPrNode(passingGateNode, { now: NOW });
+  assert.equal(classifyOpenPr(prPassingGate, { associatedSessions: [{ key: "paseo:srv_bb3.s1" }] }).status, "ready_to_merge");
+
+  // 2. Fresher audit reporting FAILURE + BLOCKED on the SAME open PR head must invalidate
+  //    older full-read SUCCESS CI so lifecycle never classifies the session as ready_to_merge!
+  const olderReadAt = "2026-12-04T10:00:00.000Z";
+  const newerAuditMs = Date.parse("2026-12-05T02:00:00.000Z");
+  const ciInvalidationSup = {
+    now: () => NOW,
+    allDiscoveredThreads: new Map([
+      [
+        "paseo:srv_bb3.ci_regressed",
+        {
+          key: "paseo:srv_bb3.ci_regressed",
+          title: "PR whose CI just failed",
+          repo: "acme/app",
+          branch: "feat/ci-regressed",
+          agentStatus: "idle",
+          lastActivityAt: "2026-12-04T20:00:00.000Z",
+          prRefs: ["acme/app#701"]
+        }
+      ]
+    ]),
+    knownThreads: new Map(),
+    lastThreads: new Map(),
+    lastPrAuditByRef: new Map([
+      [
+        "acme/app#701",
+        {
+          ref: "acme/app#701",
+          repo: "acme/app",
+          state: "OPEN",
+          headRef: "feat/ci-regressed",
+          headOid: "samehead701",
+          mergeable: "MERGEABLE",
+          mergeState: "BLOCKED",
+          ciState: "FAILURE",
+          ci: { state: "FAILURE" },
+          unresolvedThreads: 0,
+          fetchedAt: newerAuditMs,
+          _fromPrAudit: true
+        }
+      ]
+    ]),
+    lastPrReads: new Map([
+      [
+        "acme/app#701",
+        {
+          ref: "acme/app#701",
+          repo: "acme/app",
+          state: "OPEN",
+          headRef: "feat/ci-regressed",
+          headOid: "samehead701",
+          mergeable: "MERGEABLE",
+          mergeState: "CLEAN",
+          ci: { state: "SUCCESS", failing: [], pending: [] },
+          unresolvedThreads: 0,
+          readAt: olderReadAt
+        }
+      ]
+    ]),
+    lastPrs: new Map(),
+    prReadAt: new Map([["acme/app#701", Date.parse(olderReadAt)]]),
+    activeWork: { state: { items: [] } },
+    store: {
+      state: { snapshot: { threads: [] }, questions: [], terminalPrs: {}, lastPrReads: {} },
+      openQuestions: () => [],
+      sessionTags: () => ({}),
+      preferences: () => ({})
+    }
+  };
+  const lcCi = buildSessionLifecycleAudit(ciInvalidationSup, { now: NOW, limit: 10 });
+  const regressedRow = lcCi.sessions.find((s) => s.key === "paseo:srv_bb3.ci_regressed");
+  assert.ok(regressedRow);
+  assert.notEqual(regressedRow.lifecycleStatus, "ready_to_merge", "fresher failing audit must invalidate stale green CI read");
+  assert.equal(regressedRow.lifecycleStatus, "stalled_needs_nudge");
+
+  // 3. Transcript-mention PR association ("Opened PR #812" on generic branch `main`)
+  //    carries cleanly from auditOpenPrs() into buildSessionLifecycleAudit()!
+  // 4. Author-filtered complete sweep prunes closed/merged PRs for that author while keeping other authors!
+  const dir = tmpDir("pr-audit-r3-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sessionIndex = new FleetSessionIndex({ dir, forceHash: true });
+  t.after(() => sessionIndex.close());
+  await sessionIndex.indexThreads([
+    {
+      key: "paseo:srv_bb3.mention_owner",
+      kind: "paseo",
+      title: "Fix checkout flow",
+      repo: "acme/app",
+      branch: "main",
+      agentStatus: "idle",
+      prRefs: [],
+      lastAgentText: "Opened PR #812 for the checkout fix.",
+      lastActivityAt: "2026-11-10T10:00:00.000Z"
+    }
+  ], { embedBudget: 0 });
+
+  let phase = 1;
+  const supR3 = {
+    now: () => NOW,
+    config: { bins: { gh: "gh" } },
+    sessionIndex,
+    allDiscoveredThreads: new Map([
+      [
+        "paseo:srv_bb3.mention_owner",
+        {
+          key: "paseo:srv_bb3.mention_owner",
+          title: "Fix checkout flow",
+          repo: "acme/app",
+          branch: "main",
+          agentStatus: "idle",
+          prRefs: [],
+          lastActivityAt: "2026-11-10T10:00:00.000Z"
+        }
+      ]
+    ]),
+    knownThreads: new Map(),
+    lastThreads: new Map(),
+    lastPrAuditByRef: new Map([
+      ["acme/app#813", { ref: "acme/app#813", repo: "acme/app", author: "otherdev", state: "OPEN", headRef: "feat/other", _fromPrAudit: true, _auditScope: "repo", fetchedAt: NOW - 1000 }]
+    ]),
+    activeWork: { state: { items: [] } },
+    store: { state: { snapshot: { threads: [] }, questions: [], terminalPrs: {}, lastPrReads: {} }, openQuestions: () => [], sessionTags: () => ({}), preferences: () => ({}) },
+    deps: {
+      run: async () => ({
+        code: 0,
+        stdout: JSON.stringify({
+          data: {
+            search: {
+              issueCount: phase === 1 ? 1 : 0,
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: phase === 1
+                ? [makePrNode({ repo: "acme/app", number: 812, title: "Checkout fix", headRefName: "feat/checkout-812", mergeStateStatus: "BLOCKED", ciState: "FAILURE" })]
+                : []
+            }
+          }
+        }),
+        stderr: ""
+      })
+    }
+  };
+
+  // Phase 1: author-filtered audit finds PR #812 and associates mention_owner via transcript mention.
+  const r3Audit1 = await auditOpenPrs(supR3, { scope: "repo", repo: "acme/app", author: "Spshulem", refresh: true });
+  assert.equal(r3Audit1.prs.length, 1);
+  assert.equal(r3Audit1.prs[0].hasLiveAgent, true);
+  assert.equal(r3Audit1.prs[0].associatedSessions[0].key, "paseo:srv_bb3.mention_owner");
+  const lcWithMention = buildSessionLifecycleAudit(supR3, { now: NOW, limit: 10 });
+  const mentionRow1 = lcWithMention.sessions.find((s) => s.key === "paseo:srv_bb3.mention_owner");
+  assert.equal(mentionRow1.prRef, "acme/app#812", "transcript-mention PR association must carry into lifecycle audit");
+  assert.equal(mentionRow1.lifecycleStatus, "stalled_needs_nudge", "dormant session owning open PR via transcript mention must not be ready_to_archive");
+
+  // Phase 2: PR #812 closes; refreshed complete author-filtered sweep returns 0 PRs ->
+  //          prunes Spshulem's closed PR #812 while preserving otherdev's #813!
+  phase = 2;
+  await auditOpenPrs(supR3, { scope: "repo", repo: "acme/app", author: "Spshulem", refresh: true });
+  assert.equal(supR3.lastPrAuditByRef.has("acme/app#812"), false, "author-filtered complete sweep must prune stale closed PRs for that author");
+  assert.equal(supR3.lastPrAuditByRef.has("acme/app#813"), true, "author-filtered sweep must preserve other authors' cached PR records");
+  const lcAfterClose = buildSessionLifecycleAudit(supR3, { now: NOW, limit: 10 });
+  const mentionRow2 = lcAfterClose.sessions.find((s) => s.key === "paseo:srv_bb3.mention_owner");
+  assert.equal(mentionRow2.lifecycleStatus, "ready_to_archive", "once author's PR #812 is pruned, dormant session becomes ready_to_archive");
+});
