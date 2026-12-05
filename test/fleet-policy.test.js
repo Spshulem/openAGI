@@ -2133,4 +2133,33 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
     lastAgentText: "Waiting on the remote-dev agent. It might have finished by now."
   });
   assert.equal(classifyThread(speculativeWait, { now: NOW }).wait?.source, "peer", "speculative completion must stay a peer wait");
+
+  // Multi-peer wait: completing one peer must NOT clear another still-pending peer.
+  const multiPeerPartial = makeThread({
+    key: "paseo:srv.multi-peer-partial",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the test agent. Waiting on the review agent. The test agent finished its checks."
+  });
+  assert.equal(classifyThread(multiPeerPartial, { now: NOW }).wait?.source, "peer", "another pending peer must keep the wait active");
+
+  const multiPeerAllDone = makeThread({
+    key: "paseo:srv.multi-peer-done",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the test agent. Waiting on the review agent. The test agent finished its checks and the review agent replied."
+  });
+  assert.notEqual(classifyThread(multiPeerAllDone, { now: NOW }).wait?.source, "peer", "all pending peers finishing must resolve the wait");
+
+  // Negated callback denial must NOT classify as a peer wait.
+  const negatedCallback = makeThread({
+    key: "paseo:srv.negated-callback",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "No other agent will report back to me. I'll run the check myself."
+  });
+  assert.notEqual(classifyThread(negatedCallback, { now: NOW }).wait?.source, "peer", "negated callback must not classify as peer wait");
 });
