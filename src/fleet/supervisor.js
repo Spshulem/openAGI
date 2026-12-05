@@ -2214,7 +2214,11 @@ export class FleetSupervisor {
         suppressDependencyNudge(blockedKey, "wait", `waiting for sibling ${watch.siblingLabel} to unblock dependency`);
         continue;
       }
-      if (siblingDiag?.kind === "owner-wall") {
+      const siblingClearedWatchedBlocker = siblingStatus !== "running"
+        && siblingStatus !== "waiting"
+        && siblingThread.meta?.blockedOnOwner !== true
+        && siblingReplyClearedBlocker(watch, siblingThread);
+      if (siblingDiag?.kind === "owner-wall" && !siblingClearedWatchedBlocker) {
         this.blockerCoordinations.delete(blockedKey);
         const wallEpisode = shortHash(String(siblingThread.lastAgentAt || blockedThread.lastAgentAt || siblingDiag.summary || ""));
         const wallQuestion = {
@@ -2249,10 +2253,6 @@ export class FleetSupervisor {
         suppressDependencyNudge(blockedKey, "ask-user", `sibling ${watch.siblingLabel} confirmed operator wall`, wallQuestion);
         continue;
       }
-      const siblingClearedWatchedBlocker = siblingStatus !== "running"
-        && siblingStatus !== "waiting"
-        && siblingThread.meta?.blockedOnOwner !== true
-        && siblingReplyClearedBlocker(watch, siblingThread);
       if (siblingStillBusyOrBlocked && !siblingClearedWatchedBlocker) {
         if (isSiblingBlockedOnOwner(siblingThread)) {
           noteWaitingDependent(siblingThread.key, blockedLabel);

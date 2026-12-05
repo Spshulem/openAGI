@@ -149,7 +149,7 @@ export function replyClearedDependencyWithoutRelapse(depLine, text) {
     }
     const stmtIsHostDisk = HOST_OR_DISK_BLOCKER_RE.test(stmt);
     const stmtIsMain = /\b(?:(?:origin\/)?main|master|default\s+branch|red\s+main)\b/i.test(stmt);
-    const stmtIsInfraIac = /\b(?:pulumi|terraform|eks|iam)\b/i.test(stmt);
+    const stmtIsInfraIac = /\b(?:pulumi|terraform|eks|iam|aws|gcp|ec2|s3|rds|kms|cluster|k8s|kubernetes|helm|cloudflare|vercel)\b/i.test(stmt);
     const stmtGenericRelapse = /\b(?:blocked\s+again|still\s+blocked|remains?\s+blocked)\b/i.test(stmt)
       && !stmtIsHostDisk
       && !stmtIsMain

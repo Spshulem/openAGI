@@ -2845,4 +2845,69 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
   await urSup.tick({ reason: "test" });
   assert.equal(urDelivered.filter((d) => d.thread.key === urQa.key && d.playbook === "unblock-dependency").length, 1, "completed disk recovery must resume QA even when sibling mentions unrelated red main");
   assert.equal(urSup.blockerCoordinations.has(urQa.key), false, "passive watch must clear once disk recovery succeeds");
+
+  // 16. PR #462 Round 14 regression: completed disk recovery followed by an UNRELATED operator wall
+  //     ("An operator must apply the EKS change.") still resumes QA without propagating the EKS wall to QA!
+  const wallDir = makeTempDir(t, "openagi-r14-unrelated-wall-");
+  let wallClock = Date.parse("2026-12-05T13:00:00.000Z");
+  const wallDelivered = [];
+  const wallQa = {
+    ...qaDiskFull,
+    key: "paseo:srv_mac.wall_qa",
+    id: "wall_qa",
+    lastAgentAt: new Date(wallClock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(wallClock - 10 * MIN).toISOString()
+  };
+  let wallCleanup = {
+    ...cleanupSibling,
+    key: "paseo:srv_bb3.wall_cleanup",
+    id: "wall_cleanup",
+    agentStatus: "running",
+    lastAgentAt: new Date(wallClock - 15 * MIN).toISOString(),
+    lastActivityAt: new Date(wallClock - 2 * MIN).toISOString()
+  };
+  let wallThreads = [wallQa, wallCleanup];
+  const wallSup = new FleetSupervisor({
+    dataDir: wallDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => wallClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => wallThreads,
+      executor: {
+        async deliver(args) { wallDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => wallSup.stop());
+  await wallSup.tick({ reason: "test" });
+  assert.equal(wallSup.blockerCoordinations.has(wallQa.key), true);
+  wallClock += 5 * MIN;
+  wallCleanup = {
+    ...wallCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(wallClock - MIN).toISOString(),
+    lastActivityAt: new Date(wallClock - MIN).toISOString(),
+    lastAgentText: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again. An operator must apply the EKS change.",
+    lastAgentFull: "Cleanup finished; BuildBot3 now has 140 GiB free and the queue is moving again. An operator must apply the EKS change."
+  };
+  wallThreads = [wallQa, wallCleanup];
+  await wallSup.tick({ reason: "test" });
+  assert.equal(wallDelivered.filter((d) => d.thread.key === wallQa.key && d.playbook === "unblock-dependency").length, 1, "disk recovery must resume QA even when sibling hits an unrelated EKS operator wall");
+  assert.equal(wallSup.store.openQuestions().filter((q) => q.threadKey === wallQa.key).length, 0, "unrelated EKS operator wall must not be escalated onto the disk-freed QA session");
 });
