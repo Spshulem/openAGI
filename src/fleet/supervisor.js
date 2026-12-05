@@ -21,7 +21,7 @@ import { readOrCreateIdentity } from "../node-registry.js";
 import { appendSharedThreadMessages } from "../shared-conversations.js";
 import { isSelfThread, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parsePrRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, deliberateStop, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
-import { diagnoseAgentBlocker, estimateExpectedCheckIn } from "./watchdog.js";
+import { dependencyResolvedByLine, diagnoseAgentBlocker, estimateExpectedCheckIn } from "./watchdog.js";
 import { extractBlockerSignals, findUnblockingSiblings, planBlockerUnblock } from "./blocker-unblock.js";
 import { createExecutor, isPresenceBlock } from "./executor.js";
 import { JUDGED_PLAYBOOKS, agentReply, createNudgeJudge } from "./judge.js";
@@ -1942,7 +1942,19 @@ export class FleetSupervisor {
     };
     const normalizeIndexedHit = (row) => {
       if (!row || typeof row !== "object") return null;
-      if (row.key) return row;
+      if (row.key) {
+        const audit = row.audit && typeof row.audit === "object" ? row.audit : null;
+        if (!audit) return row;
+        return {
+          ...row,
+          status: row.status ?? audit.status ?? null,
+          goal: row.goal ?? row.jobToBeDone ?? audit.goal ?? audit.jobToBeDone ?? null,
+          outcome: row.outcome || audit.outcome || "",
+          deliverables: Array.isArray(row.deliverables) && row.deliverables.length
+            ? row.deliverables
+            : (Array.isArray(audit.deliverables) ? audit.deliverables : [])
+        };
+      }
       const sid = String(row.sessionId ?? "").trim();
       if (!sid) return null;
       const snippet = String(row.snippet ?? "").replace(/<\/?mark>/gi, "").trim();
@@ -2030,6 +2042,23 @@ export class FleetSupervisor {
         const k = a?.threadKey ?? a?.question?.threadKey ?? null;
         if (k === threadKey && (a?.question?.kind === "completed" || a?.question?.kind === "open")) asks.splice(idx, 1);
       }
+    };
+    const dropInfraBlockerAsk = (threadKey) => {
+      for (let idx = asks.length - 1; idx >= 0; idx -= 1) {
+        const a = asks[idx];
+        const k = a?.threadKey ?? a?.question?.threadKey ?? null;
+        if (k === threadKey && a?.question?.kind === "infra") asks.splice(idx, 1);
+      }
+      if (!asks.some((a) => (a?.threadKey ?? a?.question?.threadKey) === threadKey)) {
+        askedThreadKeys.delete(threadKey);
+      }
+    };
+    const siblingReplyClearedBlocker = (watch, sibThread) => {
+      const text = String(sibThread?.lastAgentFull || sibThread?.lastAgentTail || sibThread?.lastAgentText || "").trim();
+      if (!text) return false;
+      const blockerHint = `${watch?.blockerSummary ?? ""} ${watch?.siblingLabel ?? ""}`;
+      const lines = text.split(/(?<=[.!?])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
+      return lines.some((line) => dependencyResolvedByLine(blockerHint, line));
     };
 
     // 1. Reconcile active sibling unblock watches (and deferred sends to busy siblings).
@@ -2215,7 +2244,11 @@ export class FleetSupervisor {
         suppressDependencyNudge(blockedKey, "ask-user", `sibling ${watch.siblingLabel} confirmed operator wall`, wallQuestion);
         continue;
       }
-      if (siblingStillBusyOrBlocked) {
+      const siblingClearedWatchedBlocker = siblingStatus !== "running"
+        && siblingStatus !== "waiting"
+        && siblingThread.meta?.blockedOnOwner !== true
+        && siblingReplyClearedBlocker(watch, siblingThread);
+      if (siblingStillBusyOrBlocked && !siblingClearedWatchedBlocker) {
         if (isSiblingBlockedOnOwner(siblingThread)) {
           noteWaitingDependent(siblingThread.key, blockedLabel);
         }
@@ -2341,6 +2374,7 @@ export class FleetSupervisor {
       const eligibleWithoutNudge = !existingDecision
         || existingDecision.action === "none"
         || (isManagedInfraBlocked && existingDecision.action === "wait" && !existingDecision.playbook)
+        || (isManagedInfraBlocked && existingDecision.action === "ask-user" && existingDecision.question?.kind === "infra")
         || (existingDecision.action === "ask-user" && existingDecision.question?.kind === "open");
       if (!eligibleWithoutNudge) continue;
       seenCoordKeys.add(blockedKey);
@@ -2365,7 +2399,10 @@ export class FleetSupervisor {
     for (const { blockedKey, decisionIdx, decision, isInfraBlocked = false } of coordTargets) {
       // Only skip if an actionable (non-completed, non-generic-open) owner ask or precedent nudge already handled this thread.
       const hasActionableAsk = asks.some(
-        (a) => (a?.threadKey ?? a?.question?.threadKey) === blockedKey && a?.question?.kind !== "completed" && a?.question?.kind !== "open"
+        (a) => (a?.threadKey ?? a?.question?.threadKey) === blockedKey
+          && a?.question?.kind !== "completed"
+          && a?.question?.kind !== "open"
+          && !(isInfraBlocked && a?.question?.kind === "infra")
       );
       const hasPrecedentNudge = decisions.some(
         (d) => d?.threadKey === blockedKey && d.action === "nudge" && String(d.playbook ?? "").startsWith("precedent:")
@@ -2481,6 +2518,7 @@ export class FleetSupervisor {
           noteWaitingDependent(topSiblingThread.key, blockedLabel);
         }
         dropPassiveCompletionAsk(blockedKey);
+        if (isInfraBlocked) dropInfraBlockerAsk(blockedKey);
         writeDecision(decisionIdx, {
           ...decision,
           action: "wait",
@@ -2528,6 +2566,7 @@ export class FleetSupervisor {
             });
             this.blockerCoordinationHistory.set(`${blockedKey}|${siblingThread.key}|${signals.fingerprint}`, started);
             dropPassiveCompletionAsk(blockedKey);
+            if (isInfraBlocked) dropInfraBlockerAsk(blockedKey);
             writeDecision(decisionIdx, {
               ...decision,
               action: "wait",
@@ -2551,6 +2590,7 @@ export class FleetSupervisor {
               expiresAt: started + WATCH_TTL_MS
             });
             dropPassiveCompletionAsk(blockedKey);
+            if (isInfraBlocked) dropInfraBlockerAsk(blockedKey);
             writeDecision(decisionIdx, {
               ...decision,
               action: "wait",
@@ -2594,6 +2634,7 @@ export class FleetSupervisor {
                   at: new Date(started).toISOString()
                 });
                 dropPassiveCompletionAsk(blockedKey);
+                if (isInfraBlocked) dropInfraBlockerAsk(blockedKey);
                 writeDecision(decisionIdx, {
                   ...decision,
                   action: "wait",

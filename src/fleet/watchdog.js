@@ -50,14 +50,36 @@ const CI_FIXED_RE = /\b(?:fixed|resolved|cleared)\s+(?:the\s+)?(?:failing|red|br
 const DEPENDENCY_RESOLVED_RE = new RegExp([
   String.raw`\b(?:fixed|resolved|cleared|repaired)\s+(?:the\s+)?(?:failing\s+|red\s+|broken\s+)?(?:(?:origin\/)?main|master|pipeline|deploy(?:ment)?|pulumi|terraform|infra(?:structure)?|upstream|dependency|blocker|pr\s*#?\d+)\b`,
   String.raw`\b(?:(?:origin\/)?main|master|pipeline|deploy(?:ment)?|pulumi|terraform|infra(?:structure)?|upstream|dependency|pr\s*#?\d+|branch)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|are\s+now\s+|now\s+|back\s+to\s+)?(?:green|fixed|resolved|passing|healthy|unblocked|merged|applied|cleared)\b`,
-  String.raw`\b(?:is\s+now\s+unblocked|repaired\s+(?:origin\/)?main|(?:upstream\s+|dependency\s+)?blocker\s+(?:is\s+|has\s+been\s+)?(?:resolved|cleared|fixed))\b`,
-  String.raw`\b(?:disk\s+(?:is\s+|has\s+been\s+)?(?:freed|cleared|reclaimed)|cleanup\s+(?:is\s+|has\s+)?(?:finished|completed|done)|host\s+(?:is\s+)?(?:taking\s+work\s+again|back\s+online|healthy\s+again)|queue\s+is\s+moving\s+again)\b`
+  String.raw`\b(?:is\s+now\s+unblocked|repaired\s+(?:origin\/)?main|(?:upstream\s+|dependency\s+)?blocker\s+(?:is\s+|has\s+been\s+)?(?:resolved|cleared|fixed))\b`
 ].join("|"), "i");
-const CONDITIONAL_RESOLUTION_RE = /\b(?:will\s+(?:tell|notify|ping|let|start|run|resume|report)|(?:once|when|until)\s+(?:the\s+|it\s+)?(?:disk|cleanup|queue|host|remote-dev|infra|main|ci|blocker)\b)/i;
+const HOST_CLEANUP_RESOLVED_RE = /\b(?:disk\s+(?:is\s+|has\s+been\s+)?(?:freed|cleared|reclaimed)|(?:disk\s+)?cleanup\s+(?:is\s+|has\s+)?(?:finished|completed|done)|(?:buildbot ?3|bb3|host)\s+(?:is\s+|now\s+has\s+\d+\s*(?:gb|gib)\s+free|is\s+now\s+)?(?:taking\s+work\s+again|back\s+online|healthy\s+again)|queue\s+is\s+moving\s+again)\b/i;
+const HOST_OR_DISK_BLOCKER_RE = /\b(?:buildbot ?3|bb3|remote-dev|disk|cleanup|space|queue|host|50\s*gib)\b/i;
+const CONDITIONAL_RESOLUTION_PREFIX_RE = /\b(?:will\s+(?:tell|notify|ping|let|start|run|resume|report)|(?:once|when|until|if|after)\s+(?:the\s+|it\s+|my\s+)?(?:\w+\s+){0,3})$/i;
 
-function dependencyResolvedByLine(depLine, line) {
+function matchNonConditionalResolution(line, regex) {
   const s = String(line ?? "");
-  if (!s || !DEPENDENCY_RESOLVED_RE.test(s) || CONDITIONAL_RESOLUTION_RE.test(s)) return false;
+  if (!s) return false;
+  const flags = regex.flags.includes("g") ? regex.flags : `${regex.flags}g`;
+  const re = new RegExp(regex.source, flags);
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const prefix = s.slice(Math.max(0, m.index - 80), m.index);
+    const clausePrefix = prefix.split(/[.;!?\n]/).at(-1) ?? prefix;
+    if (!/\b(?:when|once|until|if|before|will\s+(?:tell|notify|ping|let|report))\b/i.test(clausePrefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function dependencyResolvedByLine(depLine, line) {
+  const s = String(line ?? "");
+  if (!s) return false;
+  const matchedGeneral = matchNonConditionalResolution(s, DEPENDENCY_RESOLVED_RE);
+  const isHostDiskBlocker = HOST_OR_DISK_BLOCKER_RE.test(String(depLine ?? ""));
+  const matchedHostCleanup = isHostDiskBlocker && matchNonConditionalResolution(s, HOST_CLEANUP_RESOLVED_RE);
+  if (!matchedGeneral && !matchedHostCleanup) return false;
+  if (matchedHostCleanup && !matchedGeneral) return true;
   const depPrNums = [...new Set([
     ...[...String(depLine ?? "").matchAll(/#(\d{1,7})\b/g)].map((m) => m[1]),
     ...[...String(depLine ?? "").matchAll(/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/(\d{1,7})\b/gi)].map((m) => m[1])

@@ -297,7 +297,11 @@ export function findUnblockingSiblings({
   }
   for (const rec of indexedSessions ?? []) {
     if (!rec?.key || rec.archived) continue;
-    const status = String(rec.status ?? "").toLowerCase();
+    const audit = rec.audit && typeof rec.audit === "object" ? rec.audit : null;
+    const status = String(rec.status ?? audit?.status ?? "").toLowerCase();
+    const deliverables = Array.isArray(rec.deliverables) && rec.deliverables.length
+      ? rec.deliverables
+      : (Array.isArray(audit?.deliverables) ? audit.deliverables : []);
     upsert(rec.key, {
       kind: rec.kind ?? (rec.key.startsWith("paseo:") ? "paseo" : rec.key.split(":")[0]),
       title: rec.title ?? "",
@@ -307,9 +311,9 @@ export function findUnblockingSiblings({
       agentStatus: status || null,
       prRefs: Array.isArray(rec.prRefs) ? rec.prRefs : [],
       prTitle: rec.prTitle ?? null,
-      goal: rec.goal ?? rec.jobToBeDone ?? null,
-      outcome: rec.outcome ?? "",
-      deliverables: Array.isArray(rec.deliverables) ? rec.deliverables : [],
+      goal: rec.goal ?? rec.jobToBeDone ?? audit?.goal ?? audit?.jobToBeDone ?? null,
+      outcome: rec.outcome || audit?.outcome || "",
+      deliverables,
       lastActivityAt: rec.lastActivityAt ?? null,
       routable: rec.kind === "paseo" && !rec.archived && status !== "archived"
     });
@@ -523,11 +527,15 @@ export function findPastResolutionHint(
   for (const rec of indexedSessions) {
     if (!rec?.key) continue;
     if (excludeKeys?.has?.(rec.key)) continue;
-    const status = String(rec.status ?? "").toLowerCase();
-    const outcome = String(rec.outcome ?? "").trim();
-    const deliverables = Array.isArray(rec.deliverables) ? rec.deliverables.join(" ") : "";
+    const audit = rec.audit && typeof rec.audit === "object" ? rec.audit : null;
+    const status = String(rec.status ?? audit?.status ?? "").toLowerCase();
+    const outcome = String(rec.outcome ?? audit?.outcome ?? "").trim();
+    const rawDeliverables = Array.isArray(rec.deliverables) && rec.deliverables.length
+      ? rec.deliverables
+      : (Array.isArray(audit?.deliverables) ? audit.deliverables : []);
+    const deliverables = rawDeliverables.join(" ");
     const title = String(rec.title ?? "").trim();
-    const goal = String(rec.goal ?? rec.jobToBeDone ?? "").trim();
+    const goal = String(rec.goal ?? rec.jobToBeDone ?? audit?.goal ?? audit?.jobToBeDone ?? "").trim();
     const resolvedMeta = `${outcome} ${deliverables}`.trim();
     const looksResolved = Boolean(
       rec.archived
