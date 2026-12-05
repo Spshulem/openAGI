@@ -4727,3 +4727,32 @@ test("PR #459 Round 48 regressions: whole-goal red-line gate, bullet milestones 
   assert.equal(cDocFlag.featureFlagRollout, false);
   assert.equal(evaluateGoalCompletion(cDocFlag, docFlagThread).verdict, "verified_done");
 });
+
+test("PR #459 Round 49 regression: initial conversation stop instruction is honored on first contract scan after neutral follow-up and lifted by explicit resume", () => {
+  const stopInitThread = {
+    key: "paseo:srv_local.r49_initial_stop",
+    title: "Check parser",
+    agentStatus: "idle",
+    lastUserText: "What is the current status?",
+    lastAgentFull: "Finished the check.",
+    meta: {
+      conversation: [
+        { role: "user", text: "Check the parser. Stop after this step and wait for me." },
+        { role: "assistant", text: "Checking the parser now." },
+        { role: "user", text: "What is the current status?" },
+        { role: "assistant", text: "Finished the check." }
+      ]
+    }
+  };
+  const cStop = deriveGoalContract(stopInitThread);
+  assert.equal(cStop.ownerStoppedContinuation, true, "initial conversation stop instruction must be honored when first creating contract after neutral follow-up");
+  assert.equal(cStop.autoContinue, false);
+  const vStop = evaluateGoalCompletion(cStop, stopInitThread);
+  assert.equal(vStop.verdict, "waiting");
+  assert.equal(vStop.scopeRestricted, true);
+
+  const resumedThread = { ...stopInitThread, lastUserText: "Continue and finish the goal." };
+  const cResumed = deriveGoalContract(resumedThread, { existingContract: cStop });
+  assert.equal(cResumed.ownerStoppedContinuation, false, "explicit owner resume must lift initial stop restriction");
+  assert.equal(cResumed.autoContinue, true);
+});

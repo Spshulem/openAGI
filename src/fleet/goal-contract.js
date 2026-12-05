@@ -662,8 +662,7 @@ export function deriveGoalContract(
         ? false
         : Boolean(existingContract?.reportOnly);
 
-  const stopExplicitNow = (ownerTextIsFreshForGoal && hasOwnerStopRestriction(latestOwnerText))
-    || ((!existingContract || goalChanged) && (hasOwnerStopRestriction(activeGoal?.goal ?? "") || hasOwnerStopRestriction(activeGoal?.doneCriteria ?? "")));
+  const stopExplicitNow = hasOwnerStopRestriction(scopeCheckText);
   const liftStopNow = ownerTextIsFreshForGoal && LIFT_OWNER_STOP_RE.test(latestOwnerText) && !hasOwnerStopRestriction(latestOwnerText);
   const ownerStoppedContinuation = liftStopNow
     ? false
@@ -683,7 +682,7 @@ export function deriveGoalContract(
   );
   const goalRevokesDeploy = (!existingContract || goalChanged)
     && !prevDeployApprovedMs
-    && (NO_DEPLOY_APPROVED_RE.test(activeGoal?.goal ?? "") || NO_DEPLOY_APPROVED_RE.test(activeGoal?.doneCriteria ?? ""));
+    && NO_DEPLOY_APPROVED_RE.test(scopeCheckText);
   const explicitDeployRevokeNow = localOnly
     || reportOnly
     || ownerRevokedAfterGateApproval
