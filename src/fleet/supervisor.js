@@ -7468,6 +7468,8 @@ export class FleetSupervisor {
         this.goalContracts?.resetContinuations?.(key, {
           authorizeDeploy,
           authorizeProdDeploy,
+          unblockText: answerStr,
+          questionText: `${question.title ?? ""}\n${question.body ?? ""}`,
           at: this.now()
         });
       }

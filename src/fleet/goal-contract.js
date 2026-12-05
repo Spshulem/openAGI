@@ -77,7 +77,8 @@ const OWNER_UNLOCK_BLOCK_RE = new RegExp([
   String.raw`\bblocked\s+(?:only\s+)?by\s+missing\s+consequence\s+data\b`,
   String.raw`\bone\s+(?:normal|ordinary)\s+review\s+of\s+a\s+pending\s+draft\b`,
   String.raw`\b(?:tailscale\s+(?:ssh\s+)?check|approve\s+the\s+new\s+.*check|to\s+authenticate,\s*visit:\s*https?:\/\/)\b`,
-  String.raw`\b(?:an?\s+)?(?:authorized\s+)?(?:infrastructure\s+|infra\s+)?(?:ci\s*\/\s*operator|operator(?:\s+or\s+ci\s+role)?|ci\s+role)\s+must\s+(?:apply|run|approve|grant|unlock|deploy)\b`,
+  String.raw`\b(?:an?\s+)?(?:authorized\s+)?(?:infrastructure\s+|infra\s+)?(?:ci\s*\/\s*operator|operator(?:\s+or\s+ci\s+role)?|ci\s+role)\s+(?:must|needs?\s+to)\s+(?:apply|run|approve|grant|unlock|deploy)\b`,
+  String.raw`\brequires?\s+(?:an?\s+)?(?:authorized\s+)?(?:infrastructure\s+|infra\s+)?(?:ci\s*\/\s*operator|operator(?:\s+or\s+ci\s+role)?|ci\s+role)\s+to\s+(?:apply|run|approve|grant|unlock|deploy)\b`,
   String.raw`\b[a-z0-9_.-]+\s+lacks\s+[` + "`'\"?" + String.raw`]?(?:[a-z0-9-]+:[A-Z][A-Za-z0-9]+|iam|eks|ec2)\b`,
   String.raw`\b(?:2fa|two[- ]factor|captcha|verify\s+you\s+are\s+human|owner\s+action\s+(?:needed|required))\b`
 ].join("|"), "i");
@@ -914,7 +915,7 @@ export function deriveGoalContract(
         && candKws.every((w) => bKws.includes(w))
       );
       const existingEntry = milestoneMap.get(k);
-      if ((!existingEntry || (existingEntry.source === "prose" && existingEntry.status !== "open")) && !duplicatesBullet) {
+      if ((!existingEntry || existingEntry.source === "prose") && !duplicatesBullet) {
         const approvalFlags = computeMilestoneApprovalFlags(label, sentence);
         const mergedApprovalFlags = existingEntry?.approvalFlags || approvalFlags
           ? { ...(existingEntry?.approvalFlags ?? {}), ...(approvalFlags ?? {}) }
@@ -1934,7 +1935,7 @@ export class GoalContractStore {
     return rec;
   }
 
-  resetContinuations(threadKey, { authorizeDeploy = false, authorizeProdDeploy = false, at = this.now() } = {}) {
+  resetContinuations(threadKey, { authorizeDeploy = false, authorizeProdDeploy = false, unblockText = null, questionText = null, at = this.now() } = {}) {
     const rec = this.get(threadKey);
     if (!rec) return null;
     rec.continuationCount = 0;
@@ -1942,11 +1943,65 @@ export class GoalContractStore {
     rec.lastContinuationAt = null;
     rec.ownerBlockedOn = null;
     if (Array.isArray(rec.milestones)) {
-      rec.milestones = rec.milestones.map((m) =>
-        m?.status === "blocked_on_owner"
-          ? { ...m, status: "open", detail: "Owner signaled unblocked; continuing milestone." }
-          : m
-      );
+      const blockedMilestones = rec.milestones.filter((m) => m?.status === "blocked_on_owner");
+      if (blockedMilestones.length > 0) {
+        const detailStop = new Set(["a","an","the","to","of","in","on","at","by","for","is","are","was","were","be","as","it","its","or","and","not","no","yet","this","that","with","from","have","has","had","been","still","now","only","owner","blocked","blocker","unblock","unblocked","resume","continue","proceed","available","granted","approved","ready","done","milestone","step","task","issue"]);
+        const labelStop = new Set(["the","to","of","in","on","at","by","for","is","are","was","were","be","as","it","its","or","and","not","no","yet","this","that","with","from"]);
+        const kwsOf = (s, stop, minLen) => [...new Set(String(s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").split(/\s+/).filter((w) => w.length >= minLen && !stop.has(w)))];
+        const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const hasWord = (text, w) => new RegExp(`\\b${escapeRe(w)}\\b`, "i").test(text);
+        const findMatches = (needle) => {
+          const cleanNeedle = String(needle ?? "").trim();
+          if (!cleanNeedle) return new Set();
+          const exactMatches = new Set();
+          for (const m of blockedMilestones) {
+            const label = String(m.label ?? "").trim();
+            const labelLow = label.toLowerCase();
+            if (labelLow && new RegExp(`\\b${escapeRe(labelLow)}\\b`, "i").test(cleanNeedle)) {
+              exactMatches.add(m.id ?? labelLow);
+            }
+          }
+          if (exactMatches.size > 0) return exactMatches;
+          const matchedIds = new Set();
+          for (const m of blockedMilestones) {
+            const label = String(m.label ?? "").trim();
+            const labelLow = label.toLowerCase();
+            const mid = m.id ?? labelLow;
+            const labelKws = kwsOf(label, labelStop, 1);
+            if (labelKws.length > 0 && labelKws.every((w) => hasWord(cleanNeedle, w))) {
+              matchedIds.add(mid);
+              continue;
+            }
+            const detailKws = kwsOf(m.detail ?? "", detailStop, 4);
+            const distinctiveDetailHits = detailKws.filter((w) => hasWord(cleanNeedle, w));
+            if (
+              distinctiveDetailHits.length >= 2
+              || (
+                distinctiveDetailHits.length === 1
+                && blockedMilestones.every((other) => other === m || !hasWord(`${other.label ?? ""} ${other.detail ?? ""}`, distinctiveDetailHits[0]))
+              )
+            ) {
+              matchedIds.add(mid);
+            }
+          }
+          return matchedIds;
+        };
+        let targets = findMatches(unblockText);
+        if (targets.size === 0 && blockedMilestones.length > 1) {
+          targets = findMatches(questionText);
+        }
+        const clearAll = blockedMilestones.length === 1 || targets.size === 0;
+        rec.milestones = rec.milestones.map((m) => {
+          if (m?.status !== "blocked_on_owner") return m;
+          const mid = m.id ?? String(m.label ?? "").toLowerCase();
+          if (!clearAll && !targets.has(mid)) return m;
+          return { ...m, status: "open", detail: "Owner signaled unblocked; continuing milestone." };
+        });
+        const remainingBlocked = rec.milestones.filter((m) => m?.status === "blocked_on_owner");
+        rec.ownerBlockedOn = remainingBlocked.length > 0
+          ? cleanLine(remainingBlocked.map((m) => `${m.label}: ${m.detail}`).join("; "), 200)
+          : null;
+      }
     }
     if (authorizeDeploy) {
       rec.deployRevoked = false;

@@ -4298,3 +4298,71 @@ test("PR #459 Round 42 regressions: reopen completed prose milestones on fresh u
   assert.equal(ctf2.storeSubmissionConfirmed, true);
   assert.equal(evaluateGoalCompletion(ctf2, tfDoc2).verdict, "verified_done", "store-only workflow must complete using persisted scope-valid submission confirmation once remaining milestones finish");
 });
+
+test("PR #459 Round 43 regressions: refresh approvalFlags on already-open prose milestones, scope owner-unblock reset to matching blocked milestone, and read >32KiB Codex session_meta before mining", async (t) => {
+  // 1. Adding a restricted action to an ALREADY-OPEN prose milestone ("Cleanup in progress." -> "Cleanup in progress; delete database volumes.")
+  //    must refresh detail & merge approvalFlags so evaluation returns blocked_on_owner!
+  const proseOpen1 = {
+    key: "paseo:srv_local.r43_prose_refresh",
+    title: "Run cleanup",
+    agentStatus: "idle",
+    lastUserText: "Run verification and cleanup.",
+    lastAgentFull: "Cleanup in progress."
+  };
+  const cp1 = deriveGoalContract(proseOpen1);
+  assert.equal(evaluateGoalCompletion(cp1, proseOpen1).verdict, "continue_goal");
+  const proseOpen2 = { ...proseOpen1, lastAgentFull: "Cleanup in progress; delete database volumes." };
+  const cp2 = deriveGoalContract(proseOpen2, { existingContract: cp1 });
+  assert.equal(evaluateGoalCompletion(cp2, proseOpen2).verdict, "blocked_on_owner", "restricted action added to an already-open prose milestone must block on owner");
+
+  // 2. Multiple independent blocked milestones: owner answering only for Pipeline A must keep Pipeline B blocked_on_owner!
+  const storeDir = tmpDir("openagi-r43-unblock-subset-");
+  t.after(() => fs.rmSync(storeDir, { recursive: true, force: true }));
+  const gcStore = new GoalContractStore({ dir: storeDir });
+  const multiBlockThread = {
+    key: "paseo:srv_local.r43_multi_block",
+    title: "Run Pipeline A and Pipeline B",
+    agentStatus: "idle",
+    lastUserText: "Complete Pipeline A and Pipeline B.",
+    lastAgentFull: [
+      "- **Pipeline A:** blocked only by missing consequence data.",
+      "- **Pipeline B:** requires an infrastructure operator to grant cluster access."
+    ].join("\n")
+  };
+  gcStore.syncThread(multiBlockThread);
+  gcStore.resetContinuations(multiBlockThread.key, {
+    unblockText: "Consequence data for Pipeline A is available now; continue Pipeline A.",
+    questionText: "Owner unblock needed: Pipeline A"
+  });
+  const afterReset = gcStore.get(multiBlockThread.key);
+  assert.equal(afterReset.milestones.find((m) => m.label === "Pipeline A")?.status, "open", "Pipeline A should be unblocked to open");
+  assert.equal(afterReset.milestones.find((m) => m.label === "Pipeline B")?.status, "blocked_on_owner", "unrelated Pipeline B must remain blocked_on_owner");
+  const afterADoneThread = { ...multiBlockThread, lastAgentFull: "- **Pipeline A:** completed." };
+  const cAfterA = deriveGoalContract(afterADoneThread, { existingContract: afterReset });
+  assert.equal(evaluateGoalCompletion(cAfterA, afterADoneThread).verdict, "blocked_on_owner", "Pipeline B owner-blocker must persist after Pipeline A finishes");
+
+  // 3. Codex rollout >1 MiB with >32 KiB opening session_meta marking subagent provenance must STILL be excluded!
+  const minerHome = tmpDir("openagi-r43-big-meta-home-");
+  const minerData = tmpDir("openagi-r43-big-meta-data-");
+  t.after(() => {
+    fs.rmSync(minerHome, { recursive: true, force: true });
+    fs.rmSync(minerData, { recursive: true, force: true });
+  });
+  const sessDir = path.join(minerHome, ".codex", "sessions", "2026", "12", "05");
+  fs.mkdirSync(sessDir, { recursive: true });
+  const bigInstructions = "X".repeat(40_000);
+  const bigFiller = JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Y".repeat(60_000) } });
+  for (let i = 1; i <= 2; i += 1) {
+    const file = path.join(sessDir, `rollout-2026-12-05T00-00-0${i}-11111111-1111-1111-1111-11111111111${i}.jsonl`);
+    const lines = [
+      JSON.stringify({ type: "session_meta", payload: { id: `sub_${i}`, instructions: bigInstructions, source: { subagent: { thread_spawn: { parent_thread_id: "parent_1" } } } } }),
+      ...Array.from({ length: 20 }, () => bigFiller),
+      JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "I updated the code locally in src/parser.js." } }),
+      JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Run the tests, push the branch, and open a PR." } })
+    ];
+    fs.writeFileSync(file, `${lines.join("\n")}\n`);
+  }
+  const miner = new HistoryPrecedentMiner({ dir: minerData });
+  const mined = miner.mine({ homeDir: minerHome, minSessions: 2 });
+  assert.equal(mined.habits.some((h) => h.id === "mined_after_fix_verify_and_pr"), false, ">1 MiB subagent rollouts with >32 KiB session_meta must be excluded from mined habits");
+});

@@ -130,14 +130,24 @@ function sourceFieldIsExcluded(source) {
  * review, heartbeat, and self/supervisor sessions so non-human parent-agent
  * prompts never pollute mined owner habits.
  */
-export function isExcludedCodexTranscript(headText) {
+export function isExcludedCodexTranscript(headText, { headTruncated = false } = {}) {
+  if (headTruncated) return true;
   const lines = String(headText ?? "").split(/\r?\n/);
   let inspected = 0;
+  let sawFirstJsonLine = false;
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) continue;
     let obj;
-    try { obj = JSON.parse(trimmed); } catch { continue; }
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      // Fail closed if the opening metadata row was truncated or unreadable,
+      // rather than treating unknown provenance as a human-owned session.
+      if (!sawFirstJsonLine) return true;
+      continue;
+    }
+    sawFirstJsonLine = true;
     inspected += 1;
     if (obj.type === "session_meta") {
       const p = obj.payload ?? obj;
@@ -256,6 +266,8 @@ export const WORKFLOW_HABIT_RULES = Object.freeze([
   }
 ]);
 
+const MAX_HEAD_META_BYTES = 512 * 1024;
+
 function readHeadAndTailSafe(filePath) {
   try {
     const stat = fs.statSync(filePath);
@@ -267,13 +279,30 @@ function readHeadAndTailSafe(filePath) {
       fs.readSync(fd, tailBuf, 0, tailBytes, stat.size - tailBytes);
       const text = tailBuf.toString("utf8");
       let headText = text;
+      let headTruncated = false;
       if (stat.size > TAIL_READ_BYTES) {
-        const headBytes = Math.min(stat.size, HEAD_READ_BYTES);
-        const headBuf = Buffer.allocUnsafe(headBytes);
-        fs.readSync(fd, headBuf, 0, headBytes, 0);
-        headText = headBuf.toString("utf8");
+        const chunks = [];
+        let offset = 0;
+        const maxHead = Math.min(stat.size, MAX_HEAD_META_BYTES);
+        let sawNewline = false;
+        while (offset < maxHead) {
+          const step = Math.min(offset === 0 ? HEAD_READ_BYTES : 64 * 1024, maxHead - offset);
+          const buf = Buffer.allocUnsafe(step);
+          const n = fs.readSync(fd, buf, 0, step, offset);
+          if (n <= 0) break;
+          const slice = n < step ? buf.subarray(0, n) : buf;
+          chunks.push(slice);
+          offset += n;
+          if (slice.includes(0x0a)) {
+            sawNewline = true;
+            // Read one extra small slice past the opening metadata newline if still under HEAD_READ_BYTES.
+            if (offset >= HEAD_READ_BYTES) break;
+          }
+        }
+        headText = Buffer.concat(chunks).toString("utf8");
+        headTruncated = !sawNewline && offset < stat.size;
       }
-      return { headText, text, mtimeMs: stat.mtimeMs, size: stat.size };
+      return { headText, headTruncated, text, mtimeMs: stat.mtimeMs, size: stat.size };
     } finally {
       fs.closeSync(fd);
     }
@@ -538,7 +567,7 @@ export class HistoryPrecedentMiner {
       }
       const sample = readHeadAndTailSafe(f.filePath);
       if (!sample?.text) continue;
-      if (f.provider === "codex" && isExcludedCodexTranscript(sample.headText)) {
+      if (f.provider === "codex" && isExcludedCodexTranscript(sample.headText, { headTruncated: sample.headTruncated })) {
         this.cache.files[f.filePath] = {
           sessionId: f.sessionId,
           provider: f.provider,
