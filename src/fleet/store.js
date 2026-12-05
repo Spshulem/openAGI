@@ -13,7 +13,7 @@ import { REMEDIES, suggestionPlan } from "./remedies.js";
 import { DEFAULTS, DELIVERED_NOTHING_RE, MODES, UNCERTAIN_DELIVERY_RE, UNDELIVERED_RETRY_MS, clampTail, clampText, clampTextLines, redactSecrets, shortHash } from "./contracts.js";
 import { feedbackPatch, fixRevision, normalizeFeedback, normalizeFixRequest } from "./feedback.js";
 import { ACTION_LOG_MAX, DAY_MS, foldActions } from "./diagnose.js";
-import { defaultPreferences, normalizePreferences } from "./preferences.js";
+import { CLOSEOUT_COMBINED_MAX_ITEMS, defaultPreferences, normalizePreferences } from "./preferences.js";
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry, prune as pruneTerminalPrs } from "./terminal-prs.js";
 
 // A question lives this long from when it was first put to the owner, asked
@@ -119,8 +119,79 @@ function emptyState() {
     terminalPrs: {},
     sourceHealth: {},
     usage: {},
-    lastPrReads: {}
+    lastPrReads: {},
+    createdSessions: {},
+    closeoutChecks: {},
+    sessionTags: {}
   };
+}
+
+const CREATED_SESSIONS_MAX = 500;
+const CLOSEOUT_CHECKS_MAX = 500;
+const SESSION_TAGS_MAX = 1000;
+const SESSION_TAG_VALUES = new Set(["standing_project", "finite"]);
+const CLOSEOUT_STATUSES = new Set(["awaiting_reply", "ready_to_archive", "has_remaining_work"]);
+
+function normalizeSessionTags(raw) {
+  if (!isObject(raw)) return {};
+  const entries = Object.entries(raw)
+    .filter(([key, val]) => Boolean(key) && isObject(val) && SESSION_TAG_VALUES.has(String(val.tag ?? "").trim().toLowerCase()))
+    .sort((a, b) => String(a[1].updatedAt ?? "").localeCompare(String(b[1].updatedAt ?? "")))
+    .slice(-SESSION_TAGS_MAX);
+  const out = {};
+  for (const [key, val] of entries) {
+    const cleanKey = String(key).trim();
+    if (!cleanKey) continue;
+    out[cleanKey] = {
+      key: cleanKey,
+      tag: String(val.tag).trim().toLowerCase(),
+      note: typeof val.note === "string" && val.note.trim() ? clampText(redactSecrets(val.note.trim()), 200) : null,
+      updatedBy: clampText(String(val.updatedBy ?? "owner"), 40),
+      updatedAt: typeof val.updatedAt === "string" && Number.isFinite(Date.parse(val.updatedAt)) ? val.updatedAt : null
+    };
+  }
+  return out;
+}
+
+function normalizeCreatedSessions(raw) {
+  if (!isObject(raw)) return {};
+  const entries = Object.entries(raw)
+    .filter(([key, val]) => Boolean(key) && isObject(val))
+    .sort((a, b) => String(a[1].createdAt ?? "").localeCompare(String(b[1].createdAt ?? "")))
+    .slice(-CREATED_SESSIONS_MAX);
+  const out = {};
+  for (const [key, val] of entries) {
+    out[key] = {
+      createdAt: typeof val.createdAt === "string" && Number.isFinite(Date.parse(val.createdAt)) ? val.createdAt : iso(Date.now()),
+      source: clampText(val.source || "supervisor", 40),
+      ...(typeof val.workspace === "string" && val.workspace.trim() ? { workspace: clampText(val.workspace.trim(), 120) } : {}),
+      ...(typeof val.project === "string" && val.project.trim() ? { project: clampText(val.project.trim(), 120) } : {}),
+      ...(typeof val.title === "string" && val.title.trim() ? { title: clampText(redactSecrets(val.title.trim()), 160) } : {})
+    };
+  }
+  return out;
+}
+
+function normalizeCloseoutChecks(raw) {
+  if (!isObject(raw)) return {};
+  const entries = Object.entries(raw)
+    .filter(([key, val]) => Boolean(key) && isObject(val) && typeof val.requestedAt === "string")
+    .sort((a, b) => String(a[1].requestedAt ?? "").localeCompare(String(b[1].requestedAt ?? "")))
+    .slice(-CLOSEOUT_CHECKS_MAX);
+  const out = {};
+  for (const [key, val] of entries) {
+    const status = CLOSEOUT_STATUSES.has(val.status) ? val.status : "awaiting_reply";
+    out[key] = {
+      requestedAt: Number.isFinite(Date.parse(val.requestedAt)) ? val.requestedAt : iso(Date.now()),
+      checklist: Array.isArray(val.checklist) ? val.checklist.filter((s) => typeof s === "string" && s.trim()).slice(0, CLOSEOUT_COMBINED_MAX_ITEMS).map((s) => clampText(redactSecrets(s), 240)) : [],
+      extraChecks: Array.isArray(val.extraChecks) ? val.extraChecks.filter((s) => typeof s === "string" && s.trim()).slice(0, 10).map((s) => clampText(redactSecrets(s), 240)) : [],
+      status,
+      repliedAt: typeof val.repliedAt === "string" && Number.isFinite(Date.parse(val.repliedAt)) ? val.repliedAt : null,
+      replySnippet: typeof val.replySnippet === "string" && val.replySnippet.trim() ? clampText(redactSecrets(val.replySnippet.trim()), 400) : null,
+      verifiedAt: typeof val.verifiedAt === "string" && Number.isFinite(Date.parse(val.verifiedAt)) ? val.verifiedAt : null
+    };
+  }
+  return out;
 }
 
 const SURFACED_DECISIONS_MAX = 500;
@@ -414,6 +485,10 @@ function keepReviewWording(question, fields) {
 // one is put again when its snooze ends, so it never expires mid-snooze.
 function liveSinceMs(question) {
   return Math.max(toMs(question.liveSince ?? question.createdAt, 0), toMs(question.snoozedUntil, 0));
+}
+
+function questionHasExpired(question, now) {
+  return now - liveSinceMs(question) >= QUESTION_TTL_MS;
 }
 
 // An open question the owner snoozed (Later) and whose snooze has not ended:
@@ -1147,6 +1222,11 @@ export class FleetStore {
       .map((q) => ({ ...q }));
   }
 
+  // Activity reporting projects expiry without retiring a question.
+  activityQuestions(now = this.now()) {
+    return this.state.questions.filter((q) => q.status === "open" && !questionHasExpired(q, now));
+  }
+
   question(id) {
     this._expireQuestions(this.now());
     const question = this._findQuestion(id);
@@ -1778,7 +1858,7 @@ export class FleetStore {
     let changed = false;
     for (const question of this.state.questions) {
       if (question.status !== "open") continue;
-      if (now - liveSinceMs(question) < QUESTION_TTL_MS) continue;
+      if (!questionHasExpired(question, now)) continue;
       question.status = "expired";
       question.expiredAt = iso(now);
       question.updatedAt = iso(now);
@@ -1865,8 +1945,110 @@ export class FleetStore {
       terminalPrs: isObject(raw.terminalPrs) ? pruneTerminalPrs({ ...raw.terminalPrs }, this.now()) : {},
       sourceHealth: isObject(raw.sourceHealth) ? raw.sourceHealth : {},
       usage: isObject(raw.usage) ? raw.usage : {},
-      lastPrReads: isObject(raw.lastPrReads) ? raw.lastPrReads : {}
+      lastPrReads: isObject(raw.lastPrReads) ? raw.lastPrReads : {},
+      createdSessions: normalizeCreatedSessions(raw.createdSessions),
+      closeoutChecks: normalizeCloseoutChecks(raw.closeoutChecks),
+      sessionTags: normalizeSessionTags(raw.sessionTags)
     };
+  }
+
+  // ─── supervisor-created sessions & close-out checks ────────────────────
+
+  markSessionCreated(threadKey, { source = "supervisor", workspace = null, project = null, title = null, at = this.now() } = {}) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!key) return null;
+    this.state.createdSessions ??= {};
+    const entry = {
+      createdAt: iso(toMs(at, this.now())),
+      source: clampText(source || "supervisor", 40),
+      ...(typeof workspace === "string" && workspace.trim() ? { workspace: clampText(workspace.trim(), 120) } : {}),
+      ...(typeof project === "string" && project.trim() ? { project: clampText(project.trim(), 120) } : {}),
+      ...(typeof title === "string" && title.trim() ? { title: clampText(redactSecrets(title.trim()), 160) } : {})
+    };
+    this.state.createdSessions[key] = entry;
+    this.state.createdSessions = normalizeCreatedSessions(this.state.createdSessions);
+    this._save();
+    return { ...this.state.createdSessions[key] };
+  }
+
+  createdSessionMeta(threadKey) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    const rec = key ? this.state.createdSessions?.[key] : null;
+    return isObject(rec) ? { ...rec } : null;
+  }
+
+  isSupervisorCreatedSession(threadKey) {
+    return Boolean(this.createdSessionMeta(threadKey));
+  }
+
+  createdSessions() {
+    return structuredClone(this.state.createdSessions ?? {});
+  }
+
+  recordCloseoutRequest(threadKey, { checklist = [], extraChecks = [], at = this.now() } = {}) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!key) return null;
+    this.state.closeoutChecks ??= {};
+    const cleanChecklist = (Array.isArray(checklist) ? checklist : [])
+      .filter((s) => typeof s === "string" && s.trim())
+      .slice(0, CLOSEOUT_COMBINED_MAX_ITEMS)
+      .map((s) => clampText(redactSecrets(s.trim()), 240));
+    const cleanExtra = (Array.isArray(extraChecks) ? extraChecks : [])
+      .filter((s) => typeof s === "string" && s.trim())
+      .slice(0, 10)
+      .map((s) => clampText(redactSecrets(s.trim()), 240));
+    this.state.closeoutChecks[key] = {
+      requestedAt: iso(toMs(at, this.now())),
+      checklist: cleanChecklist,
+      extraChecks: cleanExtra,
+      status: "awaiting_reply",
+      repliedAt: null,
+      replySnippet: null,
+      verifiedAt: null
+    };
+    this.state.closeoutChecks = normalizeCloseoutChecks(this.state.closeoutChecks);
+    this._save();
+    return structuredClone(this.state.closeoutChecks[key]);
+  }
+
+  recordCloseoutVerdict(threadKey, { status = "has_remaining_work", repliedAt = null, replySnippet = null, at = this.now() } = {}) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!key) return null;
+    this.state.closeoutChecks ??= {};
+    const existing = this.state.closeoutChecks[key];
+    if (!existing) return null;
+    const nextStatus = CLOSEOUT_STATUSES.has(status) ? status : "has_remaining_work";
+    const nowIso = iso(toMs(at, this.now()));
+    const next = {
+      ...existing,
+      status: nextStatus,
+      repliedAt: repliedAt ? iso(toMs(repliedAt, this.now())) : (existing.repliedAt ?? nowIso),
+      replySnippet: typeof replySnippet === "string" && replySnippet.trim()
+        ? clampText(redactSecrets(replySnippet.trim()), 400)
+        : existing.replySnippet,
+      verifiedAt: nextStatus === "ready_to_archive" ? nowIso : null
+    };
+    this.state.closeoutChecks[key] = next;
+    this._save();
+    return structuredClone(next);
+  }
+
+  closeoutStatus(threadKey) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    const rec = key ? this.state.closeoutChecks?.[key] : null;
+    return isObject(rec) ? structuredClone(rec) : null;
+  }
+
+  closeoutChecks() {
+    return structuredClone(this.state.closeoutChecks ?? {});
+  }
+
+  clearCloseout(threadKey) {
+    const key = typeof threadKey === "string" ? threadKey.trim() : "";
+    if (!key || !this.state.closeoutChecks?.[key]) return false;
+    delete this.state.closeoutChecks[key];
+    this._save();
+    return true;
   }
 
   organization() {
@@ -2482,6 +2664,108 @@ export class FleetStore {
     return { ...entry };
   }
 
+  // Claim the right to provision one continuation across concurrent
+  // Supervisor processes. The state file is atomically replaced, but two
+  // processes can otherwise both read the same pre-claim state and create
+  // two successors. A short per-source lock makes the read/claim/save step
+  // one durable operation; a competing caller observes the existing pending
+  // intent and must adopt the result instead of creating another session.
+  claimFailoverIntent(oldKey, { detail = null, replaceArchived = false, archivedLinkKey = null } = {}) {
+    const key = String(oldKey ?? "").trim();
+    if (!key) return { claimed: false, status: "invalid" };
+    const lockPath = path.join(this.dir, `.failover-${shortHash(key)}.lock`);
+    let fd = null;
+    try {
+      ensureDir(this.dir);
+      try {
+        fd = fs.openSync(lockPath, "wx", 0o600);
+      } catch (error) {
+        if (error?.code === "EEXIST") {
+          // A crashed process can leave only the lock behind. Reclaim locks
+          // older than one bounded operation window; a live claimant is
+          // observed as pending and remains authoritative.
+          try {
+            const age = this.now() - fs.statSync(lockPath).mtimeMs;
+            if (age > 5 * 60_000) {
+              fs.unlinkSync(lockPath);
+              fd = fs.openSync(lockPath, "wx", 0o600);
+            } else {
+              return { claimed: false, status: "pending" };
+            }
+          } catch (reclaimError) {
+            if (reclaimError?.code === "EEXIST") return { claimed: false, status: "pending" };
+            throw reclaimError;
+          }
+        }
+        if (fd === null && error?.code !== "EEXIST") throw error;
+      }
+      // Reload under the lock so this process sees a claim committed by a
+      // different Supervisor instance after this store was constructed. Keep
+      // the two live state maps in place: freshness/usage writers retain
+      // references to them while a claim is being refreshed.
+      const previous = this.state;
+      const refreshed = this._load();
+      const preserveMap = (name) => {
+        const live = previous?.[name] && isObject(previous[name]) ? previous[name] : {};
+        const next = refreshed?.[name] && isObject(refreshed[name]) ? refreshed[name] : {};
+        const merge = (target, source) => {
+          for (const [field, value] of Object.entries(source)) {
+            if (!(field in target)) {
+              target[field] = structuredClone(value);
+            } else if (isObject(target[field]) && isObject(value)) {
+              merge(target[field], value);
+            } else if (typeof target[field] === "number" && typeof value === "number") {
+              // Usage counters only move forward. Keep local unflushed calls
+              // while also retaining a larger value committed by a peer.
+              target[field] = Math.max(target[field], value);
+            }
+          }
+        };
+        merge(live, next);
+        refreshed[name] = live;
+        return live;
+      };
+      preserveMap("sourceHealth");
+      preserveMap("usage");
+      this.state = refreshed;
+      if (this.providerFailoverFor(key)) {
+        let terminalKey = key;
+        const visited = new Set([key]);
+        while (this.providerFailoverFor(terminalKey)?.newKey) {
+          const next = String(this.providerFailoverFor(terminalKey).newKey);
+          if (visited.has(next)) break;
+          visited.add(next);
+          terminalKey = next;
+        }
+        if (!replaceArchived || !archivedLinkKey || terminalKey !== String(archivedLinkKey)) {
+          return { claimed: false, status: "linked" };
+        }
+        delete this.state.providerFailovers[key];
+      }
+      const existing = this.failoverIntent(key);
+      if (existing && existing.status !== "owner-approved") return { claimed: false, status: existing.status };
+      this.state.failoverIntents ??= {};
+      this.state.failoverIntents[key] = {
+        status: "pending",
+        at: iso(this.now()),
+        ...(detail ? { detail: clampText(detail, 200) } : {})
+      };
+      const keys = Object.keys(this.state.failoverIntents);
+      if (keys.length > 300) delete this.state.failoverIntents[keys[0]];
+      this._save();
+      if (this.lastWriteError) return { claimed: false, status: "write-failed" };
+      return { claimed: true, status: "pending" };
+    } catch (error) {
+      this.lastWriteError = error?.message ?? String(error);
+      return { claimed: false, status: "write-failed" };
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* best effort */ }
+        try { fs.unlinkSync(lockPath); } catch { /* best effort */ }
+      }
+    }
+  }
+
   clearFailoverIntent(oldKey) {
     const key = String(oldKey ?? "");
     if (!this.state.failoverIntents?.[key]) return false;
@@ -2592,6 +2876,49 @@ export class FleetStore {
     }
     if (changed) this._save();
     return changed;
+  }
+
+  sessionTags() {
+    if (!isObject(this.state.sessionTags)) this.state.sessionTags = {};
+    return structuredClone(this.state.sessionTags);
+  }
+
+  sessionTagFor(threadKey) {
+    const key = String(threadKey ?? "").trim();
+    if (!key || !isObject(this.state.sessionTags)) return null;
+    const entry = this.state.sessionTags[key];
+    return isObject(entry) ? structuredClone(entry) : null;
+  }
+
+  setSessionTag(threadKey, tag, { note = null, updatedBy = "owner" } = {}) {
+    const key = String(threadKey ?? "").trim();
+    if (!key) return null;
+    if (!isObject(this.state.sessionTags)) this.state.sessionTags = {};
+    const cleanTag = tag === null || tag === undefined || String(tag).trim() === "" || String(tag).trim().toLowerCase() === "clear"
+      ? null
+      : String(tag).trim().toLowerCase();
+    if (!cleanTag) {
+      delete this.state.sessionTags[key];
+      this._save();
+      return { key, tag: null };
+    }
+    if (!["standing_project", "finite"].includes(cleanTag)) {
+      throw new Error(`Invalid session lifecycle tag "${cleanTag}". Use 'standing_project', 'finite', or null to clear.`);
+    }
+    const entry = {
+      key,
+      tag: cleanTag,
+      note: typeof note === "string" && note.trim() ? clampText(redactSecrets(note.trim()), 200) : null,
+      updatedBy: String(updatedBy || "owner").slice(0, 40),
+      updatedAt: new Date(this.now()).toISOString()
+    };
+    this.state.sessionTags[key] = entry;
+    const keys = Object.keys(this.state.sessionTags);
+    if (keys.length > 1000) {
+      for (const old of keys.slice(0, keys.length - 1000)) delete this.state.sessionTags[old];
+    }
+    this._save();
+    return structuredClone(entry);
   }
 
   _save() {

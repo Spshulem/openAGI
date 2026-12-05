@@ -6,18 +6,80 @@
 // the default—never silently enabling destructive actions.
 
 import { randomUUID } from "node:crypto";
-import { clampText, redactSecrets } from "./contracts.js";
+import { clampText, clampTextLines, redactSecrets } from "./contracts.js";
 
 export const MERGE_POLICIES = Object.freeze(["manual_confirm", "queue_when_green", "admin_when_owner_approves"]);
 export const DEFAULT_NUDGE_MODES = Object.freeze(["none", "propose_only", "resume_owner"]);
 export const CADENCE_MODES = Object.freeze(["off", "quiet_until_ready", "balanced", "detailed"]);
 export const PASEO_PROVIDERS = Object.freeze(["claude", "codex", "antigravity", "auto"]);
 export const PASEO_PERMISSION_MODES = Object.freeze(["bypass", "auto", "ask"]);
+export const PASEO_EFFORT_LEVELS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
 export const DEFAULT_PASEO_MODELS = Object.freeze({
   claude: "claude-opus-5-5",
   codex: "gpt-6.2-sol",
   antigravity: "gemini-4-carbon-high"
 });
+
+export const DEFAULT_CLOSEOUT_CHECKS = Object.freeze([
+  "All code changes and PRs for this chat are merged (or intentionally closed/discarded) with no unpushed local commits.",
+  "All requested tasks, follow-ups, and verification steps in this chat are complete, with nothing remaining.",
+  "No active workstreams or downstream sessions still depend on this chat.",
+  "Confirm explicitly whether this chat is ready to be archived."
+]);
+const CLOSEOUT_CHECK_MAX_ITEMS = 10;
+const CLOSEOUT_CHECK_MAX_CHARS = 240;
+export const CLOSEOUT_COMBINED_MAX_ITEMS = DEFAULT_CLOSEOUT_CHECKS.length + CLOSEOUT_CHECK_MAX_ITEMS * 2;
+
+function normalizeCloseoutCheckList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const clean = clampText(redactSecrets(item.replace(/\s+/g, " ").trim()), CLOSEOUT_CHECK_MAX_CHARS);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= CLOSEOUT_CHECK_MAX_ITEMS) break;
+  }
+  return out;
+}
+
+export function normalizeSessionCleanup(raw) {
+  const base = {
+    suggestCleanup: true,
+    closeoutChecks: [],
+    replaceDefaultChecks: false
+  };
+  if (!isObject(raw)) return base;
+  return {
+    suggestCleanup: typeof raw.suggestCleanup === "boolean" ? raw.suggestCleanup : base.suggestCleanup,
+    closeoutChecks: normalizeCloseoutCheckList(raw.closeoutChecks),
+    replaceDefaultChecks: raw.replaceDefaultChecks === true
+  };
+}
+
+export function resolveCloseoutChecklist(rawPrefs = null, extraChecks = []) {
+  const prefs = normalizePreferences(rawPrefs);
+  const cleanup = prefs.sessionCleanup ?? normalizeSessionCleanup(null);
+  const custom = normalizeCloseoutCheckList(cleanup.closeoutChecks);
+  const extra = normalizeCloseoutCheckList(extraChecks);
+  const base = cleanup.replaceDefaultChecks && custom.length > 0
+    ? custom
+    : [...DEFAULT_CLOSEOUT_CHECKS, ...custom];
+  const combined = [];
+  const seen = new Set();
+  for (const item of [...base, ...extra]) {
+    const key = item.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    combined.push(item);
+    if (combined.length >= CLOSEOUT_COMBINED_MAX_ITEMS) break;
+  }
+  return combined;
+}
 
 export const AUTO_APPROVE_CATEGORY_MODES = Object.freeze(["default", "auto", "ask"]);
 
@@ -36,6 +98,7 @@ export const AUTO_APPROVE_CATEGORIES = Object.freeze({
       "fleet_send_message",
       "fleet_answer_question",
       "fleet_switch_provider",
+      "fleet_request_closeout",
       "reply_to_coding_agent"
     ])
   },
@@ -75,6 +138,7 @@ const HARD_RED_LINE_ACTIVE_WORK_OPS = new Set(["propose_archive", "confirm_done"
 const HARD_RED_LINE_TOOLS = new Set([
   "fleet_preferences",
   "fleet_app",
+  "fleet_deliver_secret",
   "self_fix_start",
   "self_fix_revise",
   "start_computer_use_session",
@@ -103,6 +167,11 @@ export function isHardRedLineAction(toolName, args = null) {
   }
   if (toolName === "fleet_organize_project") {
     return String(args?.action ?? "").trim().toLowerCase() === "delete_project";
+  }
+  if (toolName === "fleet_archive_session") {
+    const action = String(args?.action ?? "archive").trim().toLowerCase();
+    if (action === "unarchive") return false;
+    return args?.force === true || args?.requireCloseout === false;
   }
   if (toolName === "fleet_act_active_work") {
     return HARD_RED_LINE_ACTIVE_WORK_OPS.has(String(args?.op ?? "").trim().toLowerCase());
@@ -161,17 +230,17 @@ export const SAFE_SLICES = Object.freeze({
   in_scope_test_fix: {
     id: "in_scope_test_fix",
     label: "In-scope test & lint fixes",
-    pattern: /\b(?:unit tests?|failing tests?|test suite|lint(?:ing)?|typecheck|tsc|vitest|jest|eslint|fix (?:the )?(?:failing )?checks?)\b/i
+    pattern: /\b(?:unit tests?|failing tests?|test suite|lint(?:ing)?|typecheck|tsc|vitest|jest|eslint|npm test|swift test|ci fail(?:ure|ing|ed)?|checks? fail(?:ing|ed)?|build fail(?:ure|ing|ed)?|fix (?:the )?(?:failing )?(?:ci|checks?|tests?|build)|re-?run (?:the )?(?:failing )?(?:ci|checks?|tests?))\b/i
   },
   pr_review_followup: {
     id: "pr_review_followup",
     label: "PR review comment follow-ups",
-    pattern: /\b(?:review comments?|review threads?|unresolved threads?|pr feedback|address (?:the )?nit|reviewer asked)\b/i
+    pattern: /\b(?:review comments?|review threads?|unresolved threads?|pr feedback|codex (?:findings?|comments?|review)|address (?:the )?(?:nit|feedback|review)|resolve (?:the )?threads?|reviewer asked)\b/i
   },
   lockfile_rebase: {
     id: "lockfile_rebase",
     label: "Branch rebases & lockfile sync",
-    pattern: /\b(?:rebase (?:on|onto) (?:main|master)|branch behind (?:base|main)|package-lock|pnpm-lock|Cargo\.lock|regenerate lockfile)\b/i
+    pattern: /\b(?:rebase (?:on|onto) (?:main|master)|branch behind (?:base|main)|out of date with (?:base|main)|sync (?:branch )?with (?:origin\/)?(?:main|master)|package-lock|pnpm-lock|Cargo\.lock|regenerate lockfile)\b/i
   }
 });
 
@@ -187,7 +256,7 @@ export const DEFERRAL_ANSWERS = new Set([
 
 const PROMPT_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000;
 const DISMISSAL_PROMPT_STREAK = 3;
-const SLICE_GRADUATION_STREAK = 5;
+const SLICE_GRADUATION_STREAK = 3;
 const AUTONOMOUS_LOG_MAX = 50;
 
 function isObject(value) {
@@ -198,23 +267,49 @@ function iso(ms) {
   return new Date(typeof ms === "number" ? ms : Date.now()).toISOString();
 }
 
+export function parseAutoSlicesEnv(raw) {
+  if (raw === undefined || raw === null) return null;
+  const text = String(raw).trim().toLowerCase();
+  if (!text) return null;
+  const keys = Object.keys(SAFE_SLICES);
+  if (["all", "auto", "true", "1", "yes", "on"].includes(text)) {
+    return Object.fromEntries(keys.map((key) => [key, "auto"]));
+  }
+  if (["none", "ask", "false", "0", "no", "off"].includes(text)) {
+    return Object.fromEntries(keys.map((key) => [key, "ask"]));
+  }
+  const tokens = text.split(/[,\s]+/).map((token) => token.trim()).filter(Boolean);
+  const matched = tokens.filter((token) => Object.hasOwn(SAFE_SLICES, token));
+  if (matched.length === 0) return null;
+  const enabled = new Set(matched);
+  return Object.fromEntries(keys.map((key) => [key, enabled.has(key) ? "auto" : "ask"]));
+}
+
 export function defaultPreferences(env = process.env) {
   const rawAuto = String(env?.OPENAGI_SUPERVISOR_AUTO_APPROVE ?? "").trim().toLowerCase();
   const autoApprove = !["0", "false", "no", "off", "ask"].includes(rawAuto);
+  const rawCadence = String(env?.OPENAGI_SUPERVISOR_CADENCE ?? "").trim().toLowerCase();
+  const cadence = CADENCE_MODES.includes(rawCadence) ? rawCadence : "balanced";
+  const rawNudges = String(env?.OPENAGI_SUPERVISOR_NUDGES ?? "").trim().toLowerCase();
+  const defaultPermittedNudges = DEFAULT_NUDGE_MODES.includes(rawNudges) ? rawNudges : "propose_only";
+  const autoSlices = parseAutoSlicesEnv(env?.OPENAGI_SUPERVISOR_AUTO_SLICES)
+    ?? Object.fromEntries(Object.keys(SAFE_SLICES).map((key) => [key, "ask"]));
   return {
     autoApprove,
     autoApproveCategories: Object.fromEntries(Object.keys(AUTO_APPROVE_CATEGORIES).map((key) => [key, "default"])),
     mergePolicy: "manual_confirm",
     allowAdminMergeOnOwnerApproval: false,
-    defaultPermittedNudges: "propose_only",
+    defaultPermittedNudges,
     followupReminderHours: null,
-    cadence: "balanced",
+    cadence,
     checkinCooldownMinutes: null,
     checkinFormat: null,
     defaultProvider: "claude",
     defaultPermissionMode: "bypass",
+    defaultEffort: "high",
     defaultModels: { ...DEFAULT_PASEO_MODELS },
-    autoSlices: Object.fromEntries(Object.keys(SAFE_SLICES).map((key) => [key, "ask"])),
+    sessionCleanup: normalizeSessionCleanup(null),
+    autoSlices,
     streaks: {
       dismissals: 0,
       slices: Object.fromEntries(Object.keys(SAFE_SLICES).map((key) => [key, { approvals: 0, vetoes: 0 }]))
@@ -253,12 +348,16 @@ export function normalizePreferences(raw) {
     ? Math.max(0, Math.min(1440, Math.round(Number(rawCooldown))))
     : null;
   const checkinFormat = typeof raw.checkinFormat === "string" && raw.checkinFormat.trim()
-    ? clampText(redactSecrets(raw.checkinFormat.trim()), 600)
+    ? clampTextLines(redactSecrets(raw.checkinFormat.trim()), 600)
     : null;
   const defaultProvider = PASEO_PROVIDERS.includes(raw.defaultProvider) ? raw.defaultProvider : base.defaultProvider;
   const defaultPermissionMode = PASEO_PERMISSION_MODES.includes(raw.defaultPermissionMode)
     ? raw.defaultPermissionMode
     : base.defaultPermissionMode;
+  const rawEffort = typeof raw.defaultEffort === "string" ? raw.defaultEffort.trim().toLowerCase() : "";
+  const defaultEffort = PASEO_EFFORT_LEVELS.includes(rawEffort)
+    ? rawEffort
+    : base.defaultEffort;
   const defaultModels = { ...base.defaultModels };
   if (isObject(raw.defaultModels)) {
     for (const key of Object.keys(DEFAULT_PASEO_MODELS)) {
@@ -269,6 +368,7 @@ export function normalizePreferences(raw) {
       }
     }
   }
+  const sessionCleanup = normalizeSessionCleanup(raw.sessionCleanup);
   const autoSlices = { ...base.autoSlices };
   if (isObject(raw.autoSlices)) {
     for (const key of Object.keys(SAFE_SLICES)) {
@@ -323,7 +423,9 @@ export function normalizePreferences(raw) {
     checkinFormat,
     defaultProvider,
     defaultPermissionMode,
+    defaultEffort,
     defaultModels,
+    sessionCleanup,
     autoSlices,
     streaks,
     dismissedPrompts,
@@ -337,13 +439,77 @@ export function normalizePreferences(raw) {
 export function classifyQuestionSlice(question) {
   if (!isObject(question)) return null;
   if (question.mergeAsk || question.risky) return null;
-  if (["ready", "storage", "self-fix", "suggestion", "agent-card"].includes(question.kind)) return null;
-  const text = [question.title, question.body, question.askContext].filter(Boolean).join("\n");
+  if (["ready", "storage", "self-fix", "suggestion"].includes(question.kind)) return null;
+  const text = [question.title, question.body, question.askContext, question.card].filter(Boolean).join("\n");
   if (!text || RISKY_SLICE_EXCLUSION.test(text)) return null;
   for (const [key, spec] of Object.entries(SAFE_SLICES)) {
     if (spec.pattern.test(text)) return key;
   }
   return null;
+}
+
+// Reconciles consistent trailing owner-approval streaks learned from historical
+// precedents / memory observations into preference streaks without ever
+// enabling a Hard Red Line or overriding a vetoed slice. All sources are merged
+// chronologically so a newer negative decision terminates older approval streaks
+// from any store, and overlapping memory/precedent records never double-count.
+export function syncSliceStreaksFromDecisions(rawPrefs, decisions = []) {
+  const prefs = normalizePreferences(rawPrefs);
+  if (!Array.isArray(decisions) || decisions.length === 0) return { prefs, updatedSlices: [] };
+  const bySlice = new Map();
+  const seenKeys = new Set();
+  for (const entry of decisions) {
+    if (!isObject(entry) || entry.mergeAsk || entry.risky) continue;
+    const slice = typeof entry.slice === "string" && Object.hasOwn(SAFE_SLICES, entry.slice)
+      ? entry.slice
+      : classifyQuestionSlice(entry.question ?? entry);
+    if (!slice) continue;
+    const answer = String(entry.answer ?? "").trim().toLowerCase();
+    const affirmative = typeof entry.affirmative === "boolean"
+      ? entry.affirmative
+      : AFFIRMATIVE_ANSWERS.has(answer);
+    const negative = typeof entry.affirmative === "boolean"
+      ? !entry.affirmative
+      : (Boolean(answer) && !AFFIRMATIVE_ANSWERS.has(answer) && !DEFERRAL_ANSWERS.has(answer));
+    if (!affirmative && !negative) continue;
+    const ts = Date.parse(String(entry.at ?? entry.createdAt ?? ""));
+    const source = entry.source === "precedent" ? "precedent" : "memory";
+    const dedupeKey = typeof entry.dedupeKey === "string" && entry.dedupeKey.trim()
+      ? `${slice}:${entry.dedupeKey.trim()}`
+      : null;
+    if (dedupeKey) {
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+    }
+    if (!bySlice.has(slice)) bySlice.set(slice, []);
+    bySlice.get(slice).push({
+      affirmative,
+      ts: Number.isFinite(ts) ? ts : 0,
+      source,
+      weight: 1
+    });
+  }
+  const updatedSlices = [];
+  for (const [slice, rows] of bySlice.entries()) {
+    const existing = prefs.streaks.slices[slice] ?? { approvals: 0, vetoes: 0 };
+    if ((existing.vetoes ?? 0) > 0) continue;
+    // Sort chronologically; on timestamp ties, put negative decisions AFTER
+    // affirmative ones so a same-timestamp rejection always terminates a streak.
+    rows.sort((a, b) => (a.ts - b.ts) || (Number(b.affirmative) - Number(a.affirmative)));
+    let memTrailing = 0;
+    let precTrailing = 0;
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      if (!rows[i].affirmative) break;
+      if (rows[i].source === "precedent") precTrailing += rows[i].weight;
+      else memTrailing += rows[i].weight;
+    }
+    const trailing = Math.max(memTrailing, precTrailing);
+    if (trailing > (existing.approvals ?? 0)) {
+      prefs.streaks.slices[slice] = { ...existing, approvals: trailing };
+      updatedSlices.push({ slice, approvals: trailing });
+    }
+  }
+  return { prefs, updatedSlices };
 }
 
 // Shared policy for "quiet_until_ready" cadence: suppresses routine idle
@@ -553,13 +719,19 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
   if (patch.checkinFormat === null || patch.checkinFormat === "") {
     prefs.checkinFormat = null;
   } else if (typeof patch.checkinFormat === "string" && patch.checkinFormat.trim()) {
-    prefs.checkinFormat = clampText(redactSecrets(patch.checkinFormat.trim()), 600);
+    prefs.checkinFormat = clampTextLines(redactSecrets(patch.checkinFormat.trim()), 600);
   }
   if (PASEO_PROVIDERS.includes(patch.defaultProvider)) {
     prefs.defaultProvider = patch.defaultProvider;
   }
   if (PASEO_PERMISSION_MODES.includes(patch.defaultPermissionMode)) {
     prefs.defaultPermissionMode = patch.defaultPermissionMode;
+  }
+  if (typeof patch.defaultEffort === "string") {
+    const cleanEffort = patch.defaultEffort.trim().toLowerCase();
+    if (PASEO_EFFORT_LEVELS.includes(cleanEffort)) {
+      prefs.defaultEffort = cleanEffort;
+    }
   }
   if (typeof patch.defaultModel === "string" && patch.defaultModel.trim()) {
     const m = clampText(patch.defaultModel.trim(), 120);
@@ -573,6 +745,29 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
         prefs.defaultModels[key] = clampText(patch.defaultModels[key].trim(), 120);
       }
     }
+  }
+  if (isObject(patch.sessionCleanup)) {
+    const sc = patch.sessionCleanup;
+    const current = normalizeSessionCleanup(prefs.sessionCleanup);
+    let checks = Array.isArray(sc.closeoutChecks)
+      ? normalizeCloseoutCheckList(sc.closeoutChecks)
+      : [...current.closeoutChecks];
+    if (Array.isArray(sc.addCloseoutChecks) && sc.addCloseoutChecks.length > 0) {
+      checks = normalizeCloseoutCheckList([...checks, ...sc.addCloseoutChecks]);
+    }
+    if (Array.isArray(sc.removeCloseoutChecks) && sc.removeCloseoutChecks.length > 0) {
+      const needles = sc.removeCloseoutChecks
+        .filter((s) => typeof s === "string" && s.trim())
+        .map((s) => s.trim().toLowerCase());
+      if (needles.length > 0) {
+        checks = checks.filter((item) => !needles.some((needle) => item.toLowerCase() === needle || item.toLowerCase().includes(needle)));
+      }
+    }
+    prefs.sessionCleanup = normalizeSessionCleanup({
+      suggestCleanup: typeof sc.suggestCleanup === "boolean" ? sc.suggestCleanup : current.suggestCleanup,
+      closeoutChecks: checks,
+      replaceDefaultChecks: typeof sc.replaceDefaultChecks === "boolean" ? sc.replaceDefaultChecks : current.replaceDefaultChecks
+    });
   }
   if (isObject(patch.autoSlices)) {
     for (const [slice, mode] of Object.entries(patch.autoSlices)) {

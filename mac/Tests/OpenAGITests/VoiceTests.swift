@@ -448,6 +448,7 @@ final class VoiceTests: XCTestCase {
   func testConnectionUsesSubprotocolTokenNotURLToken() throws {
     let connection = try VoiceConnection(base: "https://hub.example/fleet?token=discarded#card", token: "test-daemon-token-1234")
     XCTAssertEqual(connection.url.absoluteString, "wss://hub.example/nodes/voice?rate=24000&mode=ptt")
+    XCTAssertEqual(connection.toggleURL.absoluteString, "https://hub.example/voice/toggle")
     XCTAssertEqual(connection.token, "test-daemon-token-1234")
   }
 
@@ -463,6 +464,7 @@ final class VoiceTests: XCTestCase {
   func testConnectionAcceptsTheHubsTailscaleAddressButNoOtherCleartextHost() throws {
     let tailnetIP = try VoiceConnection(base: "http://100.73.29.88:43210", token: "test-daemon-token-1234")
     XCTAssertEqual(tailnetIP.url.absoluteString, "ws://100.73.29.88:43210/nodes/voice?rate=24000&mode=ptt")
+    XCTAssertEqual(tailnetIP.toggleURL.absoluteString, "http://100.73.29.88:43210/voice/toggle")
     XCTAssertEqual(try VoiceConnection(base: "http://main.tail1234.ts.net:43210", token: "test-daemon-token-1234").url.scheme, "ws")
     XCTAssertEqual(try VoiceConnection(base: "https://main.tail1234.ts.net:8443", token: "test-daemon-token-1234").url.scheme, "wss")
     XCTAssertThrowsError(try VoiceConnection(base: "http://100.128.0.1", token: "test-daemon-token-1234"), "outside 100.64.0.0/10")
@@ -472,9 +474,60 @@ final class VoiceTests: XCTestCase {
   }
 
   func testDisabledVoiceAndAuthenticationErrorsAreClear() {
-    XCTAssertTrue(VoiceConnection.failureMessage(status: 404).contains("OPENAGI_VOICE=1"))
+    let disabled = VoiceConnection.failureMessage(status: 404)
+    XCTAssertTrue(disabled.contains("OPENAGI_VOICE=1"))
+    XCTAssertFalse(disabled.contains("Distiller"), "Voice error should stay hub-generic, not hardcode Distiller")
     XCTAssertTrue(VoiceConnection.failureMessage(status: 403).contains("daemon token"))
     XCTAssertTrue(VoiceConnection.failureMessage(status: nil).contains("hub configuration"))
+  }
+
+  @MainActor
+  func test404SetsHubVoiceDisabledAndEnableVoiceOnHubRecovers() async throws {
+    let audio = VoiceTestAudio()
+    let socket = VoiceTestSocket()
+    let url = try XCTUnwrap(URL(string: "http://100.73.29.88:43210/nodes/voice"))
+    socket.stubResponse = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)
+    var toggledURL: URL?
+    var toggledEnable: Bool?
+    var shouldFailToggle = true
+
+    let session = VoiceSession(
+      audio: audio,
+      connection: { try VoiceConnection(base: "http://100.73.29.88:43210", token: "test-daemon-token-1234") },
+      microphoneAccess: { true },
+      makeSocket: { _ in socket },
+      toggleHubVoice: { config, enable in
+        toggledURL = config.toggleURL
+        toggledEnable = enable
+        if shouldFailToggle { throw VoiceFailure("Hub unreachable") }
+        return nil
+      }
+    )
+
+    session.press(.mic, focus: VoiceFocus())
+    for _ in 0..<100 where !socket.types.contains("start") {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    socket.failReceive(URLError(.badServerResponse))
+    for _ in 0..<100 where session.error == nil {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertTrue(session.hubVoiceDisabled)
+    XCTAssertTrue(session.error?.contains("OPENAGI_VOICE=1") == true)
+
+    let failed = await session.enableVoiceOnHub()
+    XCTAssertFalse(failed)
+    XCTAssertTrue(session.hubVoiceDisabled, "Failed toggle keeps the retry button visible")
+    XCTAssertEqual(session.error, "Hub unreachable")
+    XCTAssertEqual(toggledURL?.absoluteString, "http://100.73.29.88:43210/voice/toggle")
+    XCTAssertEqual(toggledEnable, true)
+
+    shouldFailToggle = false
+    let enabled = await session.enableVoiceOnHub()
+    XCTAssertTrue(enabled)
+    XCTAssertFalse(session.hubVoiceDisabled)
+    XCTAssertNil(session.error)
+    XCTAssertTrue(session.notice?.contains("all paired devices") == true)
   }
 
   func testDisabledVoiceHandshakeProvidesHTTPStatus() async throws {
@@ -508,17 +561,25 @@ final class VoiceTests: XCTestCase {
   }
 }
 
-private final class VoiceTestAudio: VoiceAudioDevice {
+final class VoiceTestAudio: VoiceAudioDevice {
   var onDrained: () -> Void = {}
   var onFailure: () -> Void = {}
   var onPCM: (() -> Void)?
   var drained = true
   var capturing = false
+  var echoCancellationEnabled = true
+  var lastRequestedEchoCancellation = false
   var pendingPCM: [Data] = []
   var finishedItems: [String] = []
 
-  func start(onPCM: @escaping () -> Void) async throws { self.onPCM = onPCM }
-  func setCapturing(_ on: Bool) { capturing = on }
+  func startCapture(onPCM: @escaping () -> Void) throws {
+    try startCapture(echoCancelled: false, onPCM: onPCM)
+  }
+  func startCapture(echoCancelled: Bool, onPCM: @escaping () -> Void) throws {
+    self.lastRequestedEchoCancellation = echoCancelled
+    self.onPCM = onPCM
+    capturing = true
+  }
   func drainCapturedPCM(stopping: Bool) -> [Data] {
     if stopping { capturing = false }
     let pending = pendingPCM
@@ -536,13 +597,15 @@ private final class VoiceTestAudio: VoiceAudioDevice {
 }
 
 @MainActor
-private final class VoiceTestSocket: VoiceSocket {
-  var response: URLResponse? { nil }
+final class VoiceTestSocket: VoiceSocket {
+  var stubResponse: URLResponse? = nil
+  var response: URLResponse? { stubResponse }
   var messages: [URLSessionWebSocketTask.Message] = []
   var holdStart = false
   var startPending: CheckedContinuation<Void, Never>?
   private var pendingReceive: CheckedContinuation<URLSessionWebSocketTask.Message, Error>?
   private var incoming: [URLSessionWebSocketTask.Message] = []
+  private var pendingError: Error?
   private(set) var closed = false
   private var concurrentSends = 0
   private(set) var maxConcurrentSends = 0
@@ -568,6 +631,7 @@ private final class VoiceTestSocket: VoiceSocket {
   func finishStart() { startPending?.resume(); startPending = nil }
   func receive() async throws -> URLSessionWebSocketTask.Message {
     if closed { throw CancellationError() }
+    if let err = pendingError { pendingError = nil; throw err }
     if !incoming.isEmpty { return incoming.removeFirst() }
     return try await withCheckedThrowingContinuation { pendingReceive = $0 }
   }
@@ -576,6 +640,12 @@ private final class VoiceTestSocket: VoiceSocket {
       self.pendingReceive = nil
       pendingReceive.resume(returning: message)
     } else { incoming.append(message) }
+  }
+  func failReceive(_ error: Error) {
+    if let pendingReceive {
+      self.pendingReceive = nil
+      pendingReceive.resume(throwing: error)
+    } else { pendingError = error }
   }
   func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
     closed = true

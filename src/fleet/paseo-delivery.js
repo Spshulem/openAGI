@@ -6,6 +6,7 @@ import { writeJsonAtomic } from "../file-utils.js";
 import { clampText, redactSecrets, shortHash } from "./contracts.js";
 import { withPaseo, hostApi, providerLimitNotice } from "./sources/paseo.js";
 import { attachmentManifest, filesFingerprint } from "./handoff-blobs.js";
+import { enforceCreatedPaseoSessionSettings } from "./paseo-settings.js";
 
 const active = new Set();
 
@@ -197,7 +198,7 @@ export async function readHostModelUsageCounts(api) {
   return counts;
 }
 
-export function selectBestPaseoModel(providerEntry, { usageCounts = null, preferredModelId = null } = {}) {
+export function selectBestPaseoModel(providerEntry, { usageCounts = null, preferredModelId = null, excludeModelIds = [] } = {}) {
   const rawModels = Array.isArray(providerEntry?.models)
     ? providerEntry.models.filter((m) => m?.id && m?.isSelectable !== false)
     : [];
@@ -208,9 +209,12 @@ export function selectBestPaseoModel(providerEntry, { usageCounts = null, prefer
   // when 5.x+ models exist in the catalog, even if an older CLI marks 4.7 isDefault.
   const hasGen5PlusClaude = provider === "claude"
     && rawModels.some((m) => /(?:opus|sonnet|haiku|fable)-[5-9]\b/.test(String(m.id).toLowerCase()));
-  const candidates = hasGen5PlusClaude
+  const deprecatedFiltered = hasGen5PlusClaude
     ? rawModels.filter((m) => !/(?:opus|sonnet|haiku)-4\b/.test(String(m.id).toLowerCase()))
     : rawModels;
+  const excluded = new Set((Array.isArray(excludeModelIds) ? excludeModelIds : [excludeModelIds])
+    .map((id) => String(id ?? "").trim().toLowerCase()).filter(Boolean));
+  const candidates = deprecatedFiltered.filter((m) => !excluded.has(String(m.id).toLowerCase()));
 
   const pref = typeof preferredModelId === "string" ? preferredModelId.trim().toLowerCase() : "";
   if (pref) {
@@ -285,8 +289,41 @@ export function resolveDefaultPaseoModeId(
   return modes[0]?.id ?? null;
 }
 
-function selectPreferredModel(providerEntry, usageCounts = null, preferredModelId = null) {
-  return selectBestPaseoModel(providerEntry, { usageCounts, preferredModelId });
+export function resolveModelThinkingOptionId(modelObj, requestedEffort, fallbackEffort = "high") {
+  const raw = String(requestedEffort ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  let norm = raw;
+  if (!norm || norm === "medium") norm = fallbackEffort;
+  else if (norm === "extra_high" || norm === "x_high") norm = "xhigh";
+  else if (norm === "maximum") norm = "max";
+
+  const opts = Array.isArray(modelObj?.thinkingOptions) ? modelObj.thinkingOptions.filter((o) => o?.id) : [];
+  if (opts.length === 0) return norm;
+
+  const aliases = norm === "max"
+    ? ["max", "xhigh", "high"]
+    : norm === "xhigh"
+      ? ["xhigh", "max", "high"]
+      : norm === "high"
+        ? ["high", "xhigh", "max"]
+        : norm === "low"
+          ? ["low", "medium", "high"]
+          : norm === "minimal"
+            ? ["minimal", "low"]
+            : [norm, fallbackEffort];
+
+  for (const candidate of aliases) {
+    const exact = opts.find((o) => String(o.id).toLowerCase() === candidate || String(o.label ?? "").toLowerCase() === candidate);
+    if (exact?.id) return String(exact.id);
+  }
+  const fuzzy = opts.find((o) => {
+    const hay = `${o.id} ${o.label ?? ""}`.toLowerCase();
+    return aliases.some((a) => hay.includes(a));
+  });
+  return fuzzy?.id ? String(fuzzy.id) : String(opts[opts.length - 1].id);
+}
+
+function selectPreferredModel(providerEntry, usageCounts = null, preferredModelId = null, options = {}) {
+  return selectBestPaseoModel(providerEntry, { usageCounts, preferredModelId, ...options });
 }
 
 // A replacement or recovered session keeps the owner's saved permission
@@ -439,6 +476,11 @@ export async function failoverPaseoSessionProvider({
 
     const currentProviderRaw = String(agent?.provider ?? thread?.meta?.provider ?? "").trim().toLowerCase();
     const exhaustedProvider = currentProviderRaw.split("/")[0] || "codex";
+    // Paseo may expose a combined route (`codex/gpt-6.2-sol`) while leaving
+    // `agent.model` unset. Keep the model so a same-provider recovery does
+    // not adopt the exact route that just failed.
+    const exhaustedModel = String(agent?.model ?? thread?.meta?.model ?? "").trim().toLowerCase()
+      || currentProviderRaw.split("/").slice(1).join("/").trim();
 
     let timelineEntries = [];
     try {
@@ -449,34 +491,53 @@ export async function failoverPaseoSessionProvider({
 
     const snap = await api.providers.waitForReady({ cwd, timeoutMs: 8000 });
     const entries = Array.isArray(snap?.entries) ? snap.entries : [];
+    const readySameProvider = entries.filter(
+      (e) => e?.status === "ready" && e?.provider && String(e.provider).toLowerCase() === exhaustedProvider
+    );
     const readyAlternates = entries.filter(
       (e) => e?.status === "ready" && e?.provider && String(e.provider).toLowerCase() !== exhaustedProvider
     );
-    if (!readyAlternates.length) {
-      return {
-        ok: false,
-        exhaustedProvider,
-        detail: `No healthy alternate Paseo provider is ready on ${serverId} (exhausted: ${exhaustedProvider}).`
-      };
-    }
-
+    const usageCounts = await readHostModelUsageCounts(api);
+    const routeScopedFailure = /model|capacity|overload|route|unknown provider|unavailable/i.test(String(reason))
+      && !/usage|weekly|daily|session\s+limit|quota|rate\s+limit|logged\s*out|auth/i.test(String(reason));
+    // Prefer a different ready model on the same provider first. This keeps
+    // a per-model outage from needlessly crossing providers, while avoiding
+    // a loop when the catalog only offers the model that just failed.
     let chosen = null;
-    for (const pref of preferredProviders) {
-      const match = readyAlternates.find((e) => String(e.provider).toLowerCase() === String(pref).toLowerCase());
-      if (match) {
-        chosen = match;
+    let chosenModel = null;
+    for (const entry of routeScopedFailure ? readySameProvider : []) {
+      const model = selectPreferredModel(entry, usageCounts, null, { excludeModelIds: [exhaustedModel] });
+      if (model?.id) {
+        chosen = entry;
+        chosenModel = model;
         break;
       }
     }
-    chosen ??= readyAlternates[0];
-    const usageCounts = await readHostModelUsageCounts(api);
-    const chosenProviderLower = String(chosen?.provider ?? "").toLowerCase();
-    const defaultPreferredModel = chosenProviderLower === "claude"
-      ? "claude-opus-5-5"
-      : chosenProviderLower === "codex"
-        ? "gpt-6.2-sol"
-        : null;
-    const chosenModel = selectPreferredModel(chosen, usageCounts, defaultPreferredModel);
+    if (!chosen && !readyAlternates.length) {
+      return {
+        ok: false,
+        exhaustedProvider,
+        detail: `No ready alternate model or provider is available on ${serverId} (exhausted: ${exhaustedProvider}).`
+      };
+    }
+
+    if (!chosen) {
+      for (const pref of preferredProviders) {
+        const match = readyAlternates.find((e) => String(e.provider).toLowerCase() === String(pref).toLowerCase());
+        if (match) {
+          chosen = match;
+          break;
+        }
+      }
+      chosen ??= readyAlternates[0];
+      const chosenProviderLower = String(chosen?.provider ?? "").toLowerCase();
+      const defaultPreferredModel = chosenProviderLower === "claude"
+        ? "claude-opus-5-5"
+        : chosenProviderLower === "codex"
+          ? "gpt-6.2-sol"
+          : null;
+      chosenModel = selectPreferredModel(chosen, usageCounts, defaultPreferredModel);
+    }
     if (!chosen?.provider || !chosenModel?.id) {
       return { ok: false, exhaustedProvider, detail: `Alternate provider ${chosen?.provider ?? "?"} has no selectable model.` };
     }
@@ -513,8 +574,15 @@ export async function failoverPaseoSessionProvider({
     const existing = existingEntries.find((cand) => {
       if (!cand?.id || cand.id === agentId || cand.archivedAt || excluded.has(String(cand.id))) return false;
       if (String(cand.cwd ?? "").trim() !== cwd) return false;
-      const candProv = String(cand.provider ?? "").trim().toLowerCase().split("/")[0];
-      if (!candProv || candProv === exhaustedProvider) return false;
+      const candRoute = String(cand.provider ?? "").trim().toLowerCase();
+      const candParts = candRoute.split("/");
+      const candProv = candParts[0];
+      const candModel = String(cand.model ?? "").trim().toLowerCase() || candParts.slice(1).join("/").trim();
+      const sameProviderAlternate = candProv === exhaustedProvider
+        && routeScopedFailure
+        && candModel
+        && candModel !== exhaustedModel;
+      if (!candProv || (candProv === exhaustedProvider && !sameProviderAlternate)) return false;
       if (!titlesMatchForFailover(baseTitle, cand.title)) return false;
       const candCreatedMs = Date.parse(cand.createdAt ?? cand.updatedAt ?? "") || 0;
       if (minCreatedMs > 0 && candCreatedMs > 0 && candCreatedMs < minCreatedMs) return false;
@@ -554,19 +622,25 @@ export async function failoverPaseoSessionProvider({
     ].filter(Boolean).join("\n\n");
 
     const executionModeId = selectExecutionModeId(chosen, agent, permissionMode);
+    const inheritedEffort = String(agent?.effectiveThinkingOptionId ?? agent?.thinkingOptionId ?? "").trim();
+    const failoverEffort = resolveModelThinkingOptionId(chosenModel, inheritedEffort, "high");
+    const createConfig = {
+      provider: `${chosen.provider}/${chosenModel.id}`,
+      thinkingOptionId: failoverEffort,
+      ...(executionModeId ? { modeId: executionModeId } : {})
+    };
     if (typeof beforeCreate === "function") await beforeCreate();
     const created = await api.agents.create({
-      config: {
-        provider: `${chosen.provider}/${chosenModel.id}`,
-        ...(executionModeId ? { modeId: executionModeId } : {})
-      },
+      config: createConfig,
       cwd,
       title: baseTitle,
+      labels: { "openagi.created_by": "supervisor" },
       prompt
     });
     if (!created?.id) {
       return { ok: false, exhaustedProvider, detail: "Paseo host returned no session id when creating failover continuation." };
     }
+    await enforceCreatedPaseoSessionSettings(api, created, created.id, createConfig, { permissionMode }).catch(() => {});
 
     return {
       ok: true,
@@ -612,16 +686,22 @@ async function recoverDisconnectedPaseoSession({ api, agent, thread, baselineEnt
     : (cleanOriginal || text);
 
   const executionModeId = selectExecutionModeId(ready, agent, permissionMode);
+  const inheritedEffort = String(agent?.effectiveThinkingOptionId ?? agent?.thinkingOptionId ?? "").trim();
+  const recoveryEffort = resolveModelThinkingOptionId(model, inheritedEffort, "high");
+  const createConfig = {
+    provider: `${ready.provider}/${model.id}`,
+    thinkingOptionId: recoveryEffort,
+    ...(executionModeId ? { modeId: executionModeId } : {})
+  };
   const created = await api.agents.create({
-    config: {
-      provider: `${ready.provider}/${model.id}`,
-      ...(executionModeId ? { modeId: executionModeId } : {})
-    },
+    config: createConfig,
     cwd,
     title: baseTitle,
+    labels: { "openagi.created_by": "supervisor" },
     prompt: recoveryPrompt
   });
   if (!created?.id) return null;
+  await enforceCreatedPaseoSessionSettings(api, created, created.id, createConfig, { permissionMode }).catch(() => {});
   if (images?.length && typeof api?.agents?.ref === "function") {
     try {
       const newRef = api.agents.ref(created.id);
@@ -1064,7 +1144,7 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
   const ownerInitiated = OWNER_PLAYBOOKS.has(base?.playbook);
   const silentStuckRecovery = !ownerInitiated
     && Boolean(thread?.meta?.silentStuck)
-    && ["status-check", "resume", "unblock-snag"].includes(base?.playbook);
+    && ["status-check", "resume", "unblock-snag", "unblock-dependency"].includes(base?.playbook);
   const errorRecovery = !ownerInitiated && (
     base?.playbook === "error-retry"
     || String(base?.playbook ?? "").startsWith("precedent:")

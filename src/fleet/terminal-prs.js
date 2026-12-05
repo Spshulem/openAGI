@@ -55,9 +55,9 @@ export function foldTerminalOutcome(ledger, ref, outcome, { now = Date.now() } =
     if (!prev.createdAt && outcome?.createdAt) fill.createdAt = outcome.createdAt;
     // GitHub's own merge time replaces a missing or observed (inferred) one.
     const reported = outcome?.mergedAt && outcome?.mergedAtInferred !== true;
-    if (outcome?.mergedAt && (!prev.mergedAt || (prev.mergedAtInferred === true && reported && outcome.mergedAt !== prev.mergedAt))) {
+    if (outcome?.mergedAt && (!prev.mergedAt || (prev.mergedAtInferred === true && reported))) {
       fill.mergedAt = outcome.mergedAt;
-      if (reported) fill.mergedAtInferred = false;
+      fill.mergedAtInferred = !reported;
     }
     if (!prev.headOid && outcome?.headOid) fill.headOid = outcome.headOid;
     if (!Object.keys(fill).length) return { ledger: out, changed: false, entry: prev };

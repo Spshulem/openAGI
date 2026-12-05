@@ -1565,6 +1565,10 @@ export class AbiRuntime {
       throw error;
     }
     await this.deliverScheduledResult(job, result);
+    if (result?.stoppedAtProviderFailure) {
+      this.noticeScheduledRun(job, `Scheduled run stopped after provider failure (${result.stoppedAtProviderFailure}); partial tool receipts delivered and one-shot job kept paused for inspection.`);
+      return result;
+    }
     if (input.oneShot) {
       this.cron.removeJob(job.id);
     }

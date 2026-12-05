@@ -20,7 +20,7 @@ import { INLINE_TEXT_MAX, filesFingerprint, longTextFileName, longTextPointer, u
 import { ageFreshness, markCardEvidence, prEvidence } from './freshness.js';
 import { foldTerminalOutcome, mergeCardBlocked, terminalEntry } from './terminal-prs.js';
 
-const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|search|workspaces|hierarchy|portfolio|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|preferences|route|tasks\/claim|sessions\/start|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
+const THREAD_ROUTE = new RegExp(String.raw`^\/fleet\/api\/(state|scan|reconcile|walkthrough|mode|send|handoff-files|screen|click|feedback|diagnose|search|search\/(index|reindex)|workspaces|hierarchy|portfolio|ask-supervisor|catch-up\/actions|active-work|active-work\/scan|active-work\/[A-Za-z0-9_-]{1,80}\/(act|verify)|cleanup\/(candidates|closeout|archive)|secrets\/deliver|projects|projects\/[A-Za-z0-9_-]{1,80}|themes\/sync|dispatch|repo-status|preferences|route|tasks\/claim|sessions\/(start|lifecycle|tag)|cards\/batch|cards\/[A-Za-z0-9:%_-]{1,160}\/(?:act|admin-merge)|suggestions|suggestions\/[A-Za-z0-9_-]{1,80}|fixes|fixes\/[A-Za-z0-9_-]{1,80}\/(stop|revise)|apps\/(conductor|codex)\/(open|quit|restart|running)|questions\/[A-Za-z0-9_-]{1,80}|actions\/[A-Za-z0-9_-]{1,80}\/send|threads\/(?:${THREAD_KIND_PATTERN})(:|%3A)[A-Za-z0-9_.-]{1,120}(\/(push|mute|unmute|transcript|organize|archive|unarchive|settings|failover))?)$`);
 
 export function createFleetCapability(supervisor) {
   const route = createFleetRoute({ supervisor });
@@ -43,6 +43,9 @@ export function createFleetCapability(supervisor) {
       if (payload.path === '/fleet/api/search') {
         if (typeof payload.body?.query === 'string') url.searchParams.set('query', payload.body.query);
         if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
+        if (payload.body?.deep !== undefined) url.searchParams.set('deep', String(Boolean(payload.body.deep)));
+        if (payload.body?.includeArchived !== undefined) url.searchParams.set('includeArchived', String(Boolean(payload.body.includeArchived)));
+        if (payload.body?.includeScores !== undefined) url.searchParams.set('includeScores', String(Boolean(payload.body.includeScores)));
       }
       if (payload.path === '/fleet/api/workspaces') {
         if (typeof payload.body?.query === 'string') url.searchParams.set('query', payload.body.query);
@@ -63,6 +66,12 @@ export function createFleetCapability(supervisor) {
         if (typeof payload.body?.project === 'string') url.searchParams.set('project', payload.body.project);
         if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
       }
+      if (payload.path === '/fleet/api/sessions/lifecycle' && payload.method === 'GET') {
+        if (typeof payload.body?.status === 'string') url.searchParams.set('status', payload.body.status);
+        if (typeof payload.body?.host === 'string') url.searchParams.set('host', payload.body.host);
+        if (payload.body?.includeArchived !== undefined) url.searchParams.set('includeArchived', String(Boolean(payload.body.includeArchived)));
+        if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
+      }
       if (payload.path === '/fleet/api/catch-up/actions' && payload.method === 'GET') {
         if (typeof payload.body?.after === 'string') url.searchParams.set('after', payload.body.after);
         if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
@@ -80,6 +89,14 @@ export function createFleetCapability(supervisor) {
       if (payload.path === '/fleet/api/repo-status') {
         if (typeof payload.body?.repo === 'string') url.searchParams.set('repo', payload.body.repo);
         if (typeof payload.body?.workspace === 'string') url.searchParams.set('workspace', payload.body.workspace);
+        if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
+      }
+      if (payload.path === '/fleet/api/cleanup/candidates') {
+        if (payload.body?.onlyCreatedBySupervisor !== undefined) url.searchParams.set('onlyCreatedBySupervisor', String(Boolean(payload.body.onlyCreatedBySupervisor)));
+        if (payload.body?.includeOpenPrs !== undefined) url.searchParams.set('includeOpenPrs', String(Boolean(payload.body.includeOpenPrs)));
+        if (payload.body?.refreshAwaiting !== undefined) url.searchParams.set('refreshAwaiting', String(Boolean(payload.body.refreshAwaiting)));
+        if (typeof payload.body?.project === 'string') url.searchParams.set('project', payload.body.project);
+        if (payload.body?.minIdleMinutes !== undefined) url.searchParams.set('minIdleMinutes', String(payload.body.minIdleMinutes));
         if (payload.body?.limit !== undefined) url.searchParams.set('limit', String(payload.body.limit));
       }
       if (/^\/fleet\/api\/threads\/[^/]+\/transcript$/.test(payload.path) && payload.body?.limit !== undefined) {
@@ -112,7 +129,7 @@ const REQUEST_TIMEOUT_MS = 120000;
 // answer the Mac then sends.
 const DELIVERY_TIMEOUT_MS = 5 * 60 * 1000;
 // A click waits for the card to go; an app quit or restart for the app.
-const DELIVERING = /^\/fleet\/api\/(send|click|route|dispatch|themes\/sync|tasks\/claim|sessions\/start|cards\/batch|cards\/[^/]+\/act|apps\/[^/]+\/[^/]+|questions\/[^/]+|actions\/[^/]+\/send|threads\/[^/]+\/(?:push|archive|unarchive|failover))$/;
+const DELIVERING = /^\/fleet\/api\/(send|click|route|dispatch|themes\/sync|tasks\/claim|sessions\/start|cleanup\/(?:closeout|archive)|secrets\/deliver|cards\/batch|cards\/[^/]+\/act|apps\/[^/]+\/[^/]+|questions\/[^/]+|actions\/[^/]+\/send|threads\/[^/]+\/(?:push|archive|unarchive|failover))$/;
 
 const FEEDBACK_OUTBOX_MAX = 200;
 // Later on a fleet computer that does not say it can snooze (an older
@@ -351,6 +368,29 @@ export class RemoteFleetSupervisor {
     return state;
   }
 
+  activityEvidence(now = Date.now()) {
+    const { snapshot, freshness, enabled, organization } = this.state;
+    const unreachable = !this.questionsAuthoritative;
+    const mirroredQuestions = unreachable ? [] : (this.state.questions ?? []);
+    // Self-fix decisions live on the main server even when the fleet
+    // computer is remote. Use the store's read-only activity view so expired
+    // questions are omitted without mutating it, then apply the same snooze
+    // filtering used by getState(). Keep them available during a fleet
+    // outage; the resulting summary remains partial because mirrored
+    // questions are not authoritative.
+    const localQuestions = this.selfFixHub?.store?.activityQuestions?.(now)
+      ?.filter((question) => !isQuestionSnoozed(question, now)) ?? [];
+    const questionsById = new Map();
+    for (const question of [...mirroredQuestions, ...localQuestions]) {
+      if (!question?.id || mergeCardBlocked(this.terminalPrs, question)) continue;
+      questionsById.set(question.id, question);
+    }
+    const questions = [...questionsById.values()];
+    return { snapshot, questions, questionsAuthoritative: !unreachable, enabled, organization,
+      freshness: freshness ? ageFreshness(freshness, { now, unreachable: unreachable ? "Fleet computer unreachable" : null }) : null,
+      terminalPrs: this.terminalPrs, remote: true, unreachable };
+  }
+
   getState() {
     const state = structuredClone(this.state);
     this.withoutMergedCards(state);
@@ -527,7 +567,14 @@ export class RemoteFleetSupervisor {
         : classifyFleetRequestError(error, { reached, status });
       // Only a computer that could not be reached is an outage. One that
       // answered with its own error is up: its state was applied above.
-      if (failure.kind === 'unreachable' && sequence >= this.appliedSequence) this.state.lastError = failure.message;
+      if (failure.kind === 'unreachable' && sequence >= this.appliedSequence) {
+        this.state.lastError = failure.message;
+        // A previously successful mirror is no longer authoritative after a
+        // connection failure. Keep its cached rows for partial/stale display,
+        // but make activity evidence and mode confirmation fail closed until
+        // a later request succeeds.
+        this.questionsAuthoritative = false;
+      }
       // The 30 s state poll is left out: an outage would fill the log with it.
       if (!nonOutageError && !(method === 'GET' && path === '/fleet/api/state')) this.recordAttempt({ method, path, status, reached, ...failure });
       // Preserve the last snapshot/questions through connection outages, and never
@@ -869,7 +916,11 @@ export class RemoteFleetSupervisor {
     const peerNodes = (this.runtime?.nodeCapabilities?.list?.('fleet-supervisor') ?? [])
       .filter((n) => n?.nodeId && n.nodeId !== this.nodeId && typeof this.runtime?.nodeCapabilities?.dispatch === 'function');
     const fetchLimit = peerNodes.length > 0 ? Math.min(50, Math.max(limit, 30)) : limit;
-    const fetchOptions = { ...options, limit: fetchLimit };
+    const fetchOptions = {
+      ...options,
+      limit: fetchLimit,
+      ...(peerNodes.length > 0 ? { includeScores: true } : {})
+    };
     let primaryRes = null;
     let primaryError = null;
     try {
@@ -905,7 +956,7 @@ export class RemoteFleetSupervisor {
         );
         if (res?.response?.status === 200 && Array.isArray(res.response.body?.results)) {
           peerResponded = true;
-          return res.response.body.results;
+          return res.response.body.scoredResults ?? res.response.body.results;
         }
       } catch { /* fall through to state search for older node versions */ }
       try {
@@ -941,19 +992,22 @@ export class RemoteFleetSupervisor {
     }
 
     const ranked = rankCombinedSearchResults(
-      [...(primaryRes?.results ?? fallbackCachedResults), ...peerLists.flat()],
+      [...(primaryRes?.scoredResults ?? primaryRes?.results ?? fallbackCachedResults), ...peerLists.flat()],
       options?.query ?? ''
     );
+    const { scoredResults: _droppedScores, ...cleanPrimary } = primaryRes ?? {};
     return {
       query: String(options?.query ?? '').trim(),
       scannedAt: primaryRes?.scannedAt ?? this.state.snapshot?.at ?? null,
       scope: primaryRes?.scope ?? 'Peer fleet search (primary fleet computer offline).',
-      ...primaryRes,
+      ...cleanPrimary,
       results: ranked.slice(0, limit),
       total: ranked.length,
       ...(primaryError ? { partial: true, primaryError: primaryError.message } : {})
     };
   }
+  async getSearchIndexStats() { return this.request('GET', '/fleet/api/search/index'); }
+  async reindexSearchIndex(options = {}) { return this.request('POST', '/fleet/api/search/reindex', options); }
   async updatePreferences(input = {}, options = {}) {
     return (await this.request('POST', '/fleet/api/preferences', input, {
       actor: options?.by ?? null,
@@ -1493,6 +1547,24 @@ export class RemoteFleetSupervisor {
     } catch (error) {
       return { ok: false, status: 'blocked', detail: String(error?.message ?? 'Could not restore coding chat.').slice(0, 200) };
     }
+  }
+  async listCleanupCandidates(input = {}) {
+    return this.request('GET', '/fleet/api/cleanup/candidates', input);
+  }
+  async requestSessionCloseout(input = {}) {
+    return (await this.request('POST', '/fleet/api/cleanup/closeout', input)).result ?? null;
+  }
+  async archiveSessions(input = {}) {
+    return (await this.request('POST', '/fleet/api/cleanup/archive', input)).result ?? null;
+  }
+  async getSessionLifecycleAudit(input = {}) {
+    return this.request('GET', '/fleet/api/sessions/lifecycle', input);
+  }
+  async setSessionLifecycleTag(key, tag, { note = null } = {}) {
+    return (await this.request('POST', '/fleet/api/sessions/tag', { key, tag, note })).tag ?? null;
+  }
+  async deliverSecretToSession(input = {}) {
+    return (await this.request('POST', '/fleet/api/secrets/deliver', input)).result ?? null;
   }
   async runningInApp(app) {
     return (await this.request('GET', `/fleet/api/apps/${app}/running`)).running ?? null;

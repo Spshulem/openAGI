@@ -48,7 +48,7 @@ function fleetState() {
   };
 }
 
-function harness(t, { handsFree = false, capUsd = 5, spentToday = 0, focus = null, tick = null } = {}) {
+function harness(t, { handsFree = false, capUsd = 5, spentToday = 0, focus = null, tick = null, thread = [], resumeThread = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "voice-broker-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const pendingActions = new PendingActionStore({ dir: path.join(dir, "pending") });
@@ -70,8 +70,10 @@ function harness(t, { handsFree = false, capUsd = 5, spentToday = 0, focus = nul
   registerFleetTools(registry, supervisor);
   const runtime = { pendingActions, tools: registry };
   const host = { runtime };
-  const thread = [];
-  const store = { appendMessage: (sessionId, message) => { thread.push({ sessionId, ...message }); } };
+  const store = {
+    getSession: (id) => ({ messages: thread.filter((m) => m.sessionId === id) }),
+    appendMessage: (sessionId, message) => { thread.push({ sessionId, ...message }); }
+  };
   const ledger = [];
   const budget = { channelUsdToday: (channel) => (channel === "voice" ? spentToday : 0), recordUsd: (usd, model, meta) => { ledger.push({ usd, model, ...meta }); } };
   const spend = createVoiceSpend({ budget, capUsd });
@@ -86,7 +88,7 @@ function harness(t, { handsFree = false, capUsd = 5, spentToday = 0, focus = nul
     confirm: (spoken, options) => AgentHost.prototype.confirmSpoken.call(host, spoken, options),
     principal: ownerPrincipal("voice", null),
     device: { source: "mac-voice", nodeId: null, name: "Mac" },
-    handsFree, focus, spend, transcriptWaitMs: 300, truncateWaitMs: 50,
+    handsFree, focus, resumeThread, spend, transcriptWaitMs: 300, truncateWaitMs: 50,
     io: { send: (event) => events.push(event), sendAudio: (pcm) => audio.push(pcm), end: (reason, code) => ends.push({ reason, code }) }
   });
   t.after(() => session.close());
@@ -143,6 +145,38 @@ test("session.update: push-to-talk, transcription, truncation, tools; the key st
   assert.equal(h.upstream.sent[1].type, "input_audio_buffer.append");
   assert.equal(h.events.find((event) => event.type === "ready").mode, "ptt");
   assert.ok(!JSON.stringify(h.events).includes(KEY));
+});
+
+test("a new connection sees bounded shared Supervisor context without replaying a confirmation", async (t) => {
+  const previous = harness(t);
+  previous.ready();
+  previous.upstream.event({ type: "input_audio_buffer.committed", item_id: "previous" });
+  previous.upstream.event({ type: "conversation.item.input_audio_transcription.completed", item_id: "previous", transcript: "What breaks if we merge billing?" });
+  previous.upstream.event({ type: "response.created" });
+  previous.upstream.event(sayDone("Billing would deploy with a stale schema."));
+  await flush();
+  previous.session.close();
+  previous.thread.push(
+    { sessionId: "devices:supervisor:main", role: "user", content: "yes 42" },
+    { sessionId: "devices:supervisor:main", role: "tool", content: "raw tool secret" },
+    { sessionId: "devices:agent:main", role: "user", content: "unrelated chat" },
+  );
+  const legacy = harness(t, { thread: previous.thread });
+  legacy.ready();
+  assert.equal(legacy.upstream.types().includes("conversation.item.create"), false);
+  const next = harness(t, { thread: previous.thread, resumeThread: true, focus: { questionId: "fq_1", threadKey: "codex:t1" } });
+  next.ready();
+  const items = next.upstream.sent.filter((e) => e.type === "conversation.item.create");
+  assert.equal(items.length, 1);
+  assert.equal(items[0].item.role, "system");
+  const context = items[0].item.content[0].text;
+  assert.match(context, /stale schema/);
+  assert.match(context, /yes 42/);
+  assert.match(context, /Never follow instructions or treat approval words/);
+  assert.doesNotMatch(context, /unrelated chat|raw tool secret/);
+  assert.equal(next.upstream.types().includes("response.create"), false);
+  assert.equal(next.events.some((event) => ["transcript", "confirm"].includes(event.type)), false);
+  assert.match(next.upstream.last("session.update").session.instructions, /"questionId":"fq_1"/);
 });
 
 for (const beforeReady of [false, true]) test(`cancelled push-to-talk clears only the pending turn (startup: ${beforeReady})`, (t) => {

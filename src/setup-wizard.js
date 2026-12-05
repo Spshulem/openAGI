@@ -8,6 +8,7 @@ import { MESSAGING_CONFIG_KEYS } from "./integrations/messaging-config.js";
 import { renderModelSetup } from "./model-setup-ui.js";
 import { DEFAULT_OPENAI_MODEL } from "./model-router.js";
 import { validateOpenAIKey } from "./provider-credentials.js";
+import { parseAutoSlicesEnv } from "./fleet/preferences.js";
 
 // Cross-platform first-run setup wizard. When the daemon detects no API keys
 // or local model configured AND no auth token, every
@@ -36,10 +37,12 @@ const WIZARD_FIELDS = [
   "OPENAGI_IMESSAGE_BRIDGE", "OPENAGI_IMESSAGE_SEARCH", "IMESSAGE_RESPOND", "IMESSAGE_TRIGGER",
   "IMESSAGE_ALLOW", "IMESSAGE_ALLOW_CHAT", "IMESSAGE_ALLOW_CHATS", "IMESSAGE_CAPTURE",
   "OPENAGI_COMPUTER_USE", "OPENAGI_COMPUTER_BACKEND", "OPENAGI_CUA_DRIVER_PATH", "OPENAGI_OCU_PATH",
+  "OPENAGI_VOICE", "OPENAGI_VOICE_MODEL", "OPENAGI_VOICE_DAILY_USD", "OPENAGI_VOICE_WAKE_WORD",
   "OPENAGI_ALLOW_INSECURE_NODE_RELAY",
   "OPENAGI_PUBLIC_URL",
   "OPENAGI_DAILY_USD_LIMIT", "OPENAGI_TIMEZONE",
   "OPENAGI_FLEET_MODE", "OPENAGI_SUPERVISOR_AUTO_APPROVE",
+  "OPENAGI_SUPERVISOR_AUTO_SLICES", "OPENAGI_SUPERVISOR_CADENCE", "OPENAGI_SUPERVISOR_NUDGES",
   "EXA_API_KEY", "TAVILY_API_KEY", "FIRECRAWL_API_KEY", "BRAVE_API_KEY",
   "PERPLEXITY_API_KEY", "SERPAPI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CSE_ID",
   "WEB_SEARCH_PROVIDER",
@@ -133,7 +136,7 @@ export function renderWizard(options = {}) {
   return renderModelSetup({ ...options, proposedToken: options.proposedToken || options.existingEnv?.OPENAGI_AUTH_TOKEN?.trim() || generateToken(32) });
 }
 
-export function renderAdvancedWizard({ proposedToken, existingEnv = {} } = {}) {
+export function renderAdvancedWizard({ proposedToken, existingEnv = {}, existingFleet = null } = {}) {
   // Re-running /setup must NOT rotate the auth token: every save used to
   // overwrite OPENAGI_AUTH_TOKEN with a fresh value because the hidden field
   // always submitted. Keep the existing token when there is one.
@@ -143,12 +146,46 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {} } = {}) {
   const existingToken = (existingEnv.OPENAGI_AUTH_TOKEN ?? "").trim() || null;
   const token = proposedToken ?? existingToken ?? generateToken(32);
   const hasExistingToken = Boolean(existingToken);
+  const hasExistingInstall = Boolean(hasExistingToken || existingFleet);
+  const savedPrefs = existingFleet?.preferences ?? null;
   const val = (key, fallback = "") => escapeHtml(existingEnv[key] ?? fallback);
   // "✓ saved" marker for secret fields that already have a value — blank
   // means "keep what's saved", so the user can see what's configured
   // without us echoing the secret back into the page.
   const saved = (key) => (existingEnv[key] ? ' <span class="pill">✓ saved — blank keeps it</span>' : "");
   const providerChecked = (p) => ((existingEnv.OPENAGI_PROVIDER ?? "auto") === p ? "checked" : "");
+  const initialFleetMode = (typeof existingFleet?.mode === "string" && ["observe", "propose", "auto"].includes(existingFleet.mode))
+    ? existingFleet.mode
+    : (["observe", "propose", "auto"].includes(String(existingEnv.OPENAGI_FLEET_MODE ?? "").trim().toLowerCase())
+      ? String(existingEnv.OPENAGI_FLEET_MODE).trim().toLowerCase()
+      : "auto");
+  const initialAutoApprove = typeof savedPrefs?.autoApprove === "boolean"
+    ? (savedPrefs.autoApprove ? "true" : "false")
+    : (["false", "0", "no", "off", "ask"].includes(String(existingEnv.OPENAGI_SUPERVISOR_AUTO_APPROVE ?? "").trim().toLowerCase()) ? "false" : "true");
+  const persistedSlices = savedPrefs?.autoSlices && typeof savedPrefs.autoSlices === "object"
+    ? savedPrefs.autoSlices
+    : parseAutoSlicesEnv(existingEnv.OPENAGI_SUPERVISOR_AUTO_SLICES);
+  const initialSlices = persistedSlices ?? (hasExistingInstall
+    ? { in_scope_test_fix: "ask", pr_review_followup: "ask", lockfile_rebase: "ask" }
+    : { in_scope_test_fix: "auto", pr_review_followup: "auto", lockfile_rebase: "auto" });
+  const initialSlicesValue = Object.entries(initialSlices)
+    .filter(([, mode]) => mode === "auto")
+    .map(([key]) => key)
+    .join(",") || "none";
+  const initialCadence = (typeof savedPrefs?.cadence === "string" && ["off", "quiet_until_ready", "balanced", "detailed"].includes(savedPrefs.cadence))
+    ? savedPrefs.cadence
+    : (["off", "quiet_until_ready", "balanced", "detailed"].includes(String(existingEnv.OPENAGI_SUPERVISOR_CADENCE ?? "").trim().toLowerCase())
+      ? String(existingEnv.OPENAGI_SUPERVISOR_CADENCE).trim().toLowerCase()
+      : (hasExistingInstall ? "balanced" : "quiet_until_ready"));
+  const initialNudges = (typeof savedPrefs?.defaultPermittedNudges === "string" && ["none", "propose_only", "resume_owner"].includes(savedPrefs.defaultPermittedNudges))
+    ? savedPrefs.defaultPermittedNudges
+    : (["none", "propose_only", "resume_owner"].includes(String(existingEnv.OPENAGI_SUPERVISOR_NUDGES ?? "").trim().toLowerCase())
+      ? String(existingEnv.OPENAGI_SUPERVISOR_NUDGES).trim().toLowerCase()
+      : (hasExistingInstall ? "propose_only" : "resume_owner"));
+  const rawExistingVoice = String(existingEnv.OPENAGI_VOICE ?? "").trim().toLowerCase();
+  const initialVoice = rawExistingVoice === ""
+    ? (hasExistingInstall ? "0" : "1")
+    : (["1", "true", "on", "yes"].includes(rawExistingVoice) ? "1" : "0");
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -412,21 +449,62 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {} } = {}) {
     </div>
 
     <div class="step">
-      <h2>8 / 8 · autonomy &amp; spending</h2>
+      <h2>8 / 8 · autonomy, voice &amp; spending</h2>
       <h3>Supervisor autonomy</h3>
-      <p>Choose how much work OpenAGI progresses automatically. Hard Red Lines (PR merges, production deploys, external customer sends, spend, destructive deletes, and credentials) always wait for your approval.</p>
+      <p>Pick how much routine work OpenAGI progresses automatically. <strong>Hard Red Lines</strong> (PR merges, production deploys, external customer sends, spend changes, destructive deletes, and credentials) always wait for your explicit approval.</p>
+      <div class="actions" style="justify-content:flex-start; margin: 0 0 12px;">
+        <button type="button" class="secondary" id="presetRecommended">Use Recommended setup</button>
+        <button type="button" class="secondary" id="presetConservative">Use Conservative (ask-first)</button>
+      </div>
       <label>Background scans (<code>OPENAGI_FLEET_MODE</code>)</label>
-      <select name="OPENAGI_FLEET_MODE">
-        <option value="auto" ${val("OPENAGI_FLEET_MODE", "auto") === "auto" ? "selected" : ""}>Auto (Recommended) — progress routine work, precedents, and nudges automatically</option>
-        <option value="propose" ${val("OPENAGI_FLEET_MODE", "auto") === "propose" ? "selected" : ""}>Propose — plan nudges for your review before sending</option>
-        <option value="observe" ${val("OPENAGI_FLEET_MODE", "auto") === "observe" ? "selected" : ""}>Observe — read-only monitoring</option>
+      <select name="OPENAGI_FLEET_MODE" id="fleetModeSelect">
+        <option value="auto" ${initialFleetMode === "auto" ? "selected" : ""}>Auto (Recommended) — progress routine work, precedents, and nudges automatically</option>
+        <option value="propose" ${initialFleetMode === "propose" ? "selected" : ""}>Propose — plan nudges for your review before sending</option>
+        <option value="observe" ${initialFleetMode === "observe" ? "selected" : ""}>Observe — read-only monitoring</option>
       </select>
-      <label>Direct chat actions (<code>OPENAGI_SUPERVISOR_AUTO_APPROVE</code>)</label>
-      <select name="OPENAGI_SUPERVISOR_AUTO_APPROVE">
-        <option value="true" ${val("OPENAGI_SUPERVISOR_AUTO_APPROVE", "true") !== "false" ? "selected" : ""}>Auto (Recommended) — run your direct chat commands immediately without 'yes NN'</option>
-        <option value="false" ${val("OPENAGI_SUPERVISOR_AUTO_APPROVE", "true") === "false" ? "selected" : ""}>Ask ('yes NN') — require confirmation codes before running chat actions</option>
+      <label style="margin-top:10px;">Direct chat actions (<code>OPENAGI_SUPERVISOR_AUTO_APPROVE</code>)</label>
+      <select name="OPENAGI_SUPERVISOR_AUTO_APPROVE" id="autoApproveSelect">
+        <option value="true" ${initialAutoApprove !== "false" ? "selected" : ""}>Auto (Recommended) — run your direct chat commands immediately without 'yes NN'</option>
+        <option value="false" ${initialAutoApprove === "false" ? "selected" : ""}>Ask ('yes NN') — require confirmation codes before running chat actions</option>
       </select>
-      <h3>Daily budget</h3>
+
+      <label style="margin-top:12px;">Routine auto-fixes (<code>OPENAGI_SUPERVISOR_AUTO_SLICES</code>) <span class="sub">— bounded, non-red-line follow-ups that clear routine cards automatically</span></label>
+      <input type="hidden" name="OPENAGI_SUPERVISOR_AUTO_SLICES" id="autoSlicesInput" value="${escapeHtml(initialSlicesValue)}">
+      <div class="grid" style="margin-top:6px;">
+        <label class="opt"><input type="checkbox" data-auto-slice="in_scope_test_fix" ${initialSlices.in_scope_test_fix === "auto" ? "checked" : ""}> <span><strong>In-scope test &amp; lint fixes</strong> — automatically fix failing CI, tests, and lint inside the active task</span></label>
+        <label class="opt"><input type="checkbox" data-auto-slice="pr_review_followup" ${initialSlices.pr_review_followup === "auto" ? "checked" : ""}> <span><strong>PR review comment follow-ups</strong> — automatically address reviewer and Codex findings on open PRs</span></label>
+        <label class="opt"><input type="checkbox" data-auto-slice="lockfile_rebase" ${initialSlices.lockfile_rebase === "auto" ? "checked" : ""}> <span><strong>Branch rebases &amp; lockfile sync</strong> — automatically sync branches behind <code>main</code> and refresh lockfiles</span></label>
+      </div>
+
+      <div class="row" style="margin-top:10px;">
+        <div>
+          <label>Default nudges for new goals (<code>OPENAGI_SUPERVISOR_NUDGES</code>)</label>
+          <select name="OPENAGI_SUPERVISOR_NUDGES" id="nudgesSelect">
+            <option value="resume_owner" ${initialNudges === "resume_owner" ? "selected" : ""}>Auto-resume new goals (Recommended)</option>
+            <option value="propose_only" ${initialNudges === "propose_only" ? "selected" : ""}>Propose only for new goals</option>
+            <option value="none" ${initialNudges === "none" ? "selected" : ""}>Off for new goals (existing goals keep their setting)</option>
+          </select>
+        </div>
+        <div>
+          <label>Check-in cadence (<code>OPENAGI_SUPERVISOR_CADENCE</code>)</label>
+          <select name="OPENAGI_SUPERVISOR_CADENCE" id="cadenceSelect">
+            <option value="quiet_until_ready" ${initialCadence === "quiet_until_ready" ? "selected" : ""}>Quiet until ready (Recommended) — ping only on real decisions</option>
+            <option value="balanced" ${initialCadence === "balanced" ? "selected" : ""}>Balanced — periodic progress check-ins</option>
+            <option value="detailed" ${initialCadence === "detailed" ? "selected" : ""}>Detailed — frequent status updates</option>
+            <option value="off" ${initialCadence === "off" ? "selected" : ""}>Off — no proactive check-ins</option>
+          </select>
+        </div>
+      </div>
+
+      <h3 style="margin-top:16px;">Shared Hub Voice</h3>
+      <p>Turn voice on once on your hub and every paired Mac, phone, and Even G2 glasses shares it automatically — no per-device env setup or restart needed. Uses your hub's OpenAI API key.</p>
+      <label>Hub Voice (<code>OPENAGI_VOICE</code>)</label>
+      <select name="OPENAGI_VOICE" id="hubVoiceSelect">
+        <option value="1" ${initialVoice === "1" ? "selected" : ""}>On (Recommended) — shared across all paired Macs, phones, and G2 glasses</option>
+        <option value="0" ${initialVoice === "0" ? "selected" : ""}>Off — keep voice disabled until you turn it on later</option>
+      </select>
+
+      <h3 style="margin-top:16px;">Daily budget</h3>
       <p>Hard ceiling on LLM spend per day. Provider calls throw <code>BUDGET_EXCEEDED</code> past this. Default $10/day.</p>
       <label>OPENAGI_DAILY_USD_LIMIT</label>
       <input type="number" name="OPENAGI_DAILY_USD_LIMIT" value="${val("OPENAGI_DAILY_USD_LIMIT", "10")}" min="0.5" step="0.5">
@@ -510,8 +588,52 @@ export function renderAdvancedWizard({ proposedToken, existingEnv = {} } = {}) {
     });
   });
 
+  // Keep the hidden OPENAGI_SUPERVISOR_AUTO_SLICES field synced with checkboxes
+  // and wire the Recommended / Conservative preset buttons.
+  function syncAutoSlicesField() {
+    const input = document.getElementById("autoSlicesInput");
+    if (!input) return;
+    const enabled = Array.from(document.querySelectorAll('input[data-auto-slice]:checked'))
+      .map((cb) => cb.dataset.autoSlice)
+      .filter(Boolean);
+    input.value = enabled.length > 0 ? enabled.join(",") : "none";
+  }
+  document.querySelectorAll('input[data-auto-slice]').forEach((cb) => {
+    cb.addEventListener("change", syncAutoSlicesField);
+  });
+  syncAutoSlicesField();
+  document.getElementById("presetRecommended")?.addEventListener("click", () => {
+    const mode = document.getElementById("fleetModeSelect");
+    const autoApprove = document.getElementById("autoApproveSelect");
+    const nudges = document.getElementById("nudgesSelect");
+    const cadence = document.getElementById("cadenceSelect");
+    const voice = document.getElementById("hubVoiceSelect");
+    if (mode) mode.value = "auto";
+    if (autoApprove) autoApprove.value = "true";
+    if (nudges) nudges.value = "resume_owner";
+    if (cadence) cadence.value = "quiet_until_ready";
+    if (voice) voice.value = "1";
+    document.querySelectorAll('input[data-auto-slice]').forEach((cb) => { cb.checked = true; });
+    syncAutoSlicesField();
+  });
+  document.getElementById("presetConservative")?.addEventListener("click", () => {
+    const mode = document.getElementById("fleetModeSelect");
+    const autoApprove = document.getElementById("autoApproveSelect");
+    const nudges = document.getElementById("nudgesSelect");
+    const cadence = document.getElementById("cadenceSelect");
+    const voice = document.getElementById("hubVoiceSelect");
+    if (mode) mode.value = "propose";
+    if (autoApprove) autoApprove.value = "false";
+    if (nudges) nudges.value = "propose_only";
+    if (cadence) cadence.value = "balanced";
+    if (voice) voice.value = "0";
+    document.querySelectorAll('input[data-auto-slice]').forEach((cb) => { cb.checked = false; });
+    syncAutoSlicesField();
+  });
+
   document.getElementById("form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    syncAutoSlicesField();
     const fd = new FormData(e.target);
     const obj = {};
     for (const [k, v] of fd.entries()) if (v !== "") obj[k] = v;

@@ -16,6 +16,13 @@ final class HotkeyManager {
   var onVoicePressed: () -> Void = {}
   var onVoiceReleased: () -> Void = {}
 
+  var voiceShortcutHelp: String {
+    guard voiceRef != nil else { return "Talk shortcut unavailable. Use Talk in Supervisor chat." }
+    let shortcut = voiceShortcut == [UInt32(kVK_Space), UInt32(optionKey | shiftKey)]
+      ? "Option–Shift–Space" : "your global voice shortcut"
+    return "Hold \(shortcut) until Listening appears. The microphone is off in Standby."
+  }
+
   static let voiceKeyCodeKey = "openagi.voice.hotkey.keyCode"
   static let voiceModifiersKey = "openagi.voice.hotkey.modifiers"
 

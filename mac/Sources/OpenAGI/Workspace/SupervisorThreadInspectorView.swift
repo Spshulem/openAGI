@@ -184,6 +184,7 @@ struct SupervisorThreadInspectorView: View {
   @State private var showAttachMenu = false
   @State private var showConversation = false
   @State private var showPlanDetails = false
+  @State private var isPreviewingAdminMerge = false
   @State private var pendingAdminMerge: (question: FleetQuestion, consent: FleetAdminMergeConsent, detail: String)? = nil
   @FocusState private var replyFocused: Bool
 
@@ -654,19 +655,45 @@ struct SupervisorThreadInspectorView: View {
         if canAdminMerge {
           HStack(spacing: 8) {
             WorkspaceActionButton(small: true) {
+              guard !isPreviewingAdminMerge else { return }
+              isPreviewingAdminMerge = true
+              replyFeedback = nil
               Task {
-                if let outcome = await fleet.previewAdminMerge(q), outcome.ok, let consent = outcome.consent {
+                defer { isPreviewingAdminMerge = false }
+                let outcome = await fleet.previewAdminMerge(q)
+                if let outcome, outcome.ok, let consent = outcome.consent {
                   pendingAdminMerge = (question: q, consent: consent, detail: outcome.detail ?? "Admin Merge waives required approving review only.")
+                } else {
+                  let msg = fleet.notes[q.id]?.text ?? outcome?.detail ?? "Admin Merge is currently blocked for this PR."
+                  replyFeedback = FleetNote(text: msg, isError: true)
                 }
               }
             } label: {
-              Label("Merge (Admin)…", systemImage: "arrow.triangle.merge")
+              if isPreviewingAdminMerge {
+                HStack(spacing: 4) {
+                  ProgressView().controlSize(.mini)
+                  Text("Checking PR…")
+                }
+              } else {
+                Label("Merge (Admin)…", systemImage: "arrow.triangle.merge")
+              }
             }
-            .disabled(busy)
+            .disabled(busy || isPreviewingAdminMerge)
             Text("Waives required review after live CI check")
               .font(.caption2)
               .foregroundStyle(WorkspaceTheme.muted)
               .lineLimit(1)
+          }
+        }
+        if let cardNote = fleet.notes[q.id], !cardNote.text.isEmpty {
+          HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: cardNote.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+              .font(.caption2)
+              .foregroundStyle(cardNote.isError ? WorkspaceTheme.alert : WorkspaceTheme.live)
+            Text(cardNote.text)
+              .font(.caption)
+              .foregroundStyle(cardNote.isError ? WorkspaceTheme.alert : WorkspaceTheme.muted)
+              .fixedSize(horizontal: false, vertical: true)
           }
         }
         HStack(spacing: 6) {

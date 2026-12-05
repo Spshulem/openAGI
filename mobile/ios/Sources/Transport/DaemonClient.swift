@@ -1246,7 +1246,7 @@ public actor DaemonClient {
     // literal characters "%3Fstatus=pending" in the URL's path, never a real
     // query string. `queryItems` goes through `URLComponents` instead, which
     // is the only way to get an actual `?a=b&c=d` on the request.
-    private func authorizedRequest(path: String, method: String, queryItems: [URLQueryItem] = []) throws -> URLRequest {
+    func authorizedRequest(path: String, method: String, queryItems: [URLQueryItem] = []) throws -> URLRequest {
         let base = try HostAllowlist.validate(server)
         var url = base.appending(path: path)
         if !queryItems.isEmpty {
@@ -1254,6 +1254,7 @@ public actor DaemonClient {
                 throw DaemonError.malformedResponse
             }
             components.queryItems = queryItems
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
             guard let composed = components.url else { throw DaemonError.malformedResponse }
             url = composed
         }
@@ -1267,7 +1268,7 @@ public actor DaemonClient {
         return request
     }
 
-    private func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await Self.networkCall(request, session: session)
         let http = try validate(response, data: data)
         return (data, http)
@@ -1356,7 +1357,7 @@ public actor DaemonClient {
         return formatter.string(from: date)
     }
 
-    private static func decodeJSON<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+    static func decodeJSON<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         do {
             return try ProtocolDecoder.json.decode(type, from: data)
         } catch let error as DaemonError {

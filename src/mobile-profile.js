@@ -91,7 +91,8 @@ export const NOT_AVAILABLE_ON_PHONE = "not_available_on_phone";
 const REFUSED_ROUTE_PREFIXES = Object.freeze([
   ["/computer-use", "Computer use"],
   ["/coding-agents", "The coding supervisor"],
-  ["/control/update", "Self-update"]
+  ["/control/update", "Self-update"],
+  ["/voice", "Voice"]
 ]);
 
 // HTTP routes that do not exist on a phone. Returns the 409 body, or null.

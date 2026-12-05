@@ -162,6 +162,13 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
     <button id="chat-ask" type="button" aria-pressed="false">Ask ('yes NN')</button>
   </div>
   <p id="chatAutoHint" class="hint"></p>
+  <p class="hint" style="margin-top:10px;margin-bottom:6px"><strong>Routine auto-fixes</strong></p>
+  <div class="seg" role="group" aria-label="Routine auto-fix slices">
+    <button id="slice-in_scope_test_fix" type="button" data-slice="in_scope_test_fix" aria-pressed="false">Test &amp; lint fixes</button>
+    <button id="slice-pr_review_followup" type="button" data-slice="pr_review_followup" aria-pressed="false">PR review follow-ups</button>
+    <button id="slice-lockfile_rebase" type="button" data-slice="lockfile_rebase" aria-pressed="false">Rebase &amp; lockfile</button>
+  </div>
+  <p id="autoSlicesHint" class="hint"></p>
   <div class="meta"><span id="scanned">Loading</span><span id="timer"></span><a href="/">Dashboard</a></div>
   <p class="hint"><a href="https://github.com/Spshulem/openAGI/blob/main/docs/setup/fleet-supervisor.md" target="_blank" rel="noopener noreferrer">About automatic scans and supported apps ↗</a></p></section>
   <section aria-labelledby="needsH"><h2 id="needsH">Needs you <span id="needsCount" class="n"></span></h2><div id="needsList"></div>
@@ -463,6 +470,25 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
       chatHint.textContent = !current ? ''
         : autoApprove ? 'Your direct chat commands run immediately (Hard Red Lines still ask).'
         : 'Direct chat commands ask for a \'yes NN\' code before running.';
+    }
+    var slices = (current && current.preferences && current.preferences.autoSlices) || {};
+    var SLICE_IDS = ['in_scope_test_fix', 'pr_review_followup', 'lockfile_rebase'];
+    var enabledCount = 0;
+    SLICE_IDS.forEach(function (id) {
+      var btn = $('slice-' + id);
+      var on = slices[id] === 'auto';
+      if (on) enabledCount += 1;
+      if (btn) {
+        btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        btn.disabled = modeBusy;
+      }
+    });
+    var sliceHint = $('autoSlicesHint');
+    if (sliceHint) {
+      sliceHint.textContent = !current ? ''
+        : enabledCount === SLICE_IDS.length ? 'All routine test, review, and rebase follow-ups run automatically (merges and deploys still require approval).'
+        : enabledCount > 0 ? (enabledCount + ' of ' + SLICE_IDS.length + ' routine auto-fix categories active; others ask first.')
+        : 'Routine test, review, and rebase follow-ups currently ask first. Click any category above to automate it.';
     }
   }
 
@@ -1533,6 +1559,26 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
     }
   }
 
+  async function toggleAutoSlice(sliceId) {
+    if (modeBusy) return;
+    var slices = (current && current.preferences && current.preferences.autoSlices) || {};
+    var nextMode = slices[sliceId] === 'auto' ? 'ask' : 'auto';
+    modeBusy = true;
+    paintModes();
+    try {
+      var patch = {};
+      patch[sliceId] = nextMode;
+      var r = await api('/fleet/api/preferences', { autoSlices: patch });
+      modeBusy = false;
+      render(r && r.state ? r.state : current);
+      say('Routine auto-fix (' + sliceId.replaceAll('_', ' ') + '): ' + (nextMode === 'auto' ? 'Auto.' : 'Ask.'));
+    } catch (e) {
+      modeBusy = false;
+      paintModes();
+      say(e.message, true);
+    }
+  }
+
   var menu = document.getElementById('menuToggle');
   if (menu) menu.addEventListener('click', function () {
     var nav = $('appNavigation');
@@ -1547,6 +1593,10 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
   });
   if ($('chat-auto')) $('chat-auto').addEventListener('click', function () { return setChatAutoApprove(true); });
   if ($('chat-ask')) $('chat-ask').addEventListener('click', function () { return setChatAutoApprove(false); });
+  ['in_scope_test_fix', 'pr_review_followup', 'lockfile_rebase'].forEach(function (id) {
+    var btn = $('slice-' + id);
+    if (btn) btn.addEventListener('click', function () { return toggleAutoSlice(id); });
+  });
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'visible') load();
   });

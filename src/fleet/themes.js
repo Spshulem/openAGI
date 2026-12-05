@@ -3,7 +3,8 @@
 // ("Go work on <feature> in <project>").
 
 import { SUPERVISOR_PREFIX, clampText, isThreadKey, parsePaseoThreadKey, redactSecrets, shortHash } from "./contracts.js";
-import { listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
+import { evaluateSessionRoutability, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
+import { searchFleet } from "./search.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, matchGoalWithDecisions } from "./decisions-gate.js";
 import { hostApi, isLocalPaseoUrl, withPaseo } from "./sources/paseo.js";
 
@@ -144,10 +145,15 @@ export function inferSessionTheme(session = {}, projectName = "") {
       const prefix = trimmed.slice(0, slashIdx).trim();
       const suffix = trimmed.slice(slashIdx + 1).trim();
       if (suffix && !IGNORED_PASEO_LABELS.has(suffix.toLowerCase())) {
-        const themeName = sameProjectGroup(prefix, projectName) ? suffix : `${prefix} · ${suffix}`;
+        // Ignore cross-project Paseo labels (e.g. "BuildBetter/Smart Tags" on a
+        // session grouped under "#openAGI") so foreign themes never bleed into
+        // the wrong project sidebar.
+        if (projectName && !sameProjectGroup(prefix, projectName)) {
+          continue;
+        }
         return {
-          name: themeName,
-          color: deterministicColor(themeName),
+          name: suffix,
+          color: deterministicColor(suffix),
           source: "paseo-label",
           rawLabel: trimmed
         };
@@ -414,8 +420,16 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
         bucket.needsYouCount += uniqueCards.length;
       }
 
+      const sessionActorLabel = session.actorLabel || (() => {
+        const prov = String(session.provider ?? "").trim();
+        const mod = String(session.model ?? "").trim();
+        const parts = [prov, mod].filter(Boolean);
+        if (!parts.length) return null;
+        return session.kind === "paseo" ? `${parts.join(" · ")} via Paseo` : parts.join(" · ");
+      })();
       bucket.sessions.push({
         ...session,
+        ...(sessionActorLabel ? { actorLabel: sessionActorLabel } : {}),
         theme: inferred.name,
         themeId,
         themeSource: inferred.source,
@@ -849,45 +863,79 @@ async function batchHydrateCandidateTranscripts(supervisor, entries, { factory }
   }));
 }
 
+export function isBareHomeOrTempDir(rawPath) {
+  const clean = typeof rawPath === "string" ? rawPath.trim().replace(/\/+$/, "") : "";
+  if (!clean) return true;
+  if (/^\/(?:tmp|var\/tmp|private\/tmp)(?:\/)?$/i.test(clean)) return true;
+  if (/^\/(?:home|Users)\/[^/]+$/i.test(clean)) return true;
+  return false;
+}
+
 function resolveValidatedSpawnTarget(targetProject, explicitCwd, explicitServerId) {
   const cleanCwd = typeof explicitCwd === "string" && explicitCwd.trim() ? explicitCwd.trim().replace(/\/+$/, "") : null;
   const cleanSrv = typeof explicitServerId === "string" && explicitServerId.trim() ? explicitServerId.trim() : null;
-
-  if (!cleanCwd && !cleanSrv) {
-    return {
-      cwd: targetProject.defaultTarget?.cwd ?? null,
-      serverId: targetProject.defaultTarget?.serverId ?? null,
-      hostLabel: targetProject.defaultTarget?.hostLabel ?? targetProject.defaultTarget?.serverId ?? null
-    };
-  }
 
   const projectPaths = [];
   if (targetProject.defaultTarget?.cwd) {
     projectPaths.push({
       serverId: targetProject.defaultTarget.serverId,
       hostLabel: targetProject.defaultTarget.hostLabel ?? targetProject.defaultTarget.serverId,
-      cwd: targetProject.defaultTarget.cwd.replace(/\/+$/, "")
+      cwd: targetProject.defaultTarget.cwd.replace(/\/+$/, ""),
+      isPaseo: Boolean(targetProject.defaultTarget.serverId)
     });
   }
   for (const h of targetProject.hosts ?? []) {
-    if (h?.preferredCwd) {
+    const isPaseoHost = h?.isPaseo === true
+      || (h?.isPaseo !== false && Boolean(h?.serverId) && h.serverId !== "local");
+    const hostCwd = isPaseoHost && h?.preferredPaseoCwd ? h.preferredPaseoCwd : h?.preferredCwd;
+    if (hostCwd) {
       projectPaths.push({
         serverId: h.serverId,
         hostLabel: h.label ?? h.serverId,
-        cwd: h.preferredCwd.replace(/\/+$/, "")
+        cwd: hostCwd.replace(/\/+$/, ""),
+        isPaseo: isPaseoHost
       });
     }
   }
   for (const t of targetProject.themes ?? []) {
     for (const s of t.sessions ?? []) {
       if (s?.cwd) {
+        const isPaseoSession = Boolean(
+          s.serverId
+          && (s.kind === "paseo" || (!s.kind && s.serverId !== "local"))
+        );
         projectPaths.push({
-          serverId: s.serverId || "local",
+          serverId: isPaseoSession ? s.serverId : (s.serverId || "local"),
           hostLabel: s.host || s.serverId || "local",
-          cwd: s.cwd.replace(/\/+$/, "")
+          cwd: s.cwd.replace(/\/+$/, ""),
+          isPaseo: isPaseoSession
         });
       }
     }
+  }
+
+  if (!cleanCwd && !cleanSrv) {
+    const defCwd = targetProject.defaultTarget?.cwd?.replace(/\/+$/, "") ?? null;
+    if (defCwd && !isBareHomeOrTempDir(defCwd)) {
+      return {
+        cwd: defCwd,
+        serverId: targetProject.defaultTarget?.serverId ?? null,
+        hostLabel: targetProject.defaultTarget?.hostLabel ?? targetProject.defaultTarget?.serverId ?? null
+      };
+    }
+    const nonBare = projectPaths.find((p) => p.isPaseo && p.serverId && p.cwd && !isBareHomeOrTempDir(p.cwd));
+    if (nonBare) {
+      return {
+        cwd: nonBare.cwd,
+        serverId: nonBare.serverId,
+        hostLabel: nonBare.hostLabel
+      };
+    }
+    return {
+      cwd: defCwd,
+      serverId: targetProject.defaultTarget?.serverId ?? null,
+      hostLabel: targetProject.defaultTarget?.hostLabel ?? targetProject.defaultTarget?.serverId ?? null
+    };
   }
 
   if (cleanCwd) {
@@ -898,12 +946,14 @@ function resolveValidatedSpawnTarget(targetProject, explicitCwd, explicitServerI
     if (matchesProject.length === 0) {
       throw new Error(`Directory "${clampText(cleanCwd, 120)}" does not belong to project "${targetProject.name}".`);
     }
-    const uniqueHosts = [...new Set(matchesProject.map((p) => p.serverId))];
+    const paseoMatches = matchesProject.filter((p) => p.isPaseo && p.serverId);
+    const hostPool = paseoMatches.length > 0 ? paseoMatches : matchesProject;
+    const uniqueHosts = [...new Set(hostPool.map((p) => p.serverId))];
     const resolvedSrv = cleanSrv ?? (uniqueHosts.length === 1 ? uniqueHosts[0] : null);
     if (!resolvedSrv) {
       throw new Error(`Directory "${clampText(cleanCwd, 120)}" exists on multiple hosts; specify serverId.`);
     }
-    const hostInfo = matchesProject.find((p) => p.serverId === resolvedSrv);
+    const hostInfo = hostPool.find((p) => p.serverId === resolvedSrv);
     return {
       cwd: cleanCwd,
       serverId: resolvedSrv,
@@ -986,7 +1036,7 @@ export async function dispatchManagerGoal(
       workflowStage,
       executionHealth: "unknown",
       cadence: "hourly",
-      permittedNudges: "none",
+      permittedNudges: supervisor?.store?.preferences?.()?.defaultPermittedNudges ?? "propose_only",
       dispatching: true,
       resetVerification: true,
       dedupeKey: dispatchDedupeKey(resolvedProject, themeName, cleanGoal, dispatchId)
@@ -1093,21 +1143,227 @@ export async function dispatchManagerGoal(
   const inferredTheme = inferSessionTheme({ title: cleanGoal }, targetProject.name);
   const themeFilter = theme ? String(theme).trim().toLowerCase() : null;
 
-  // Exclude archived, unroutable, or permission-blocked (`waiting`) sessions so automatic
-  // goal routing never auto-approves or denies an unrelated pending permission card.
-  const allSessions = targetProject.themes
+  // Separate routable sessions from permission-blocked (`waiting`) sessions:
+  // never auto-answer a pending permission card, AND never silently spawn a
+  // duplicate clone when a `waiting` session clearly owns this exact PR/topic.
+  const themeSessions = targetProject.themes
     .filter((t) => !themeFilter || t.id === themeFilter || t.name.toLowerCase().includes(themeFilter))
-    .flatMap((t) => t.sessions)
+    .flatMap((t) => t.sessions);
+  const waitingSessions = themeSessions.filter(
+    (s) => s.wakeable !== false && s.state !== "archived" && (s.state === "waiting" || s.blockedOnPermission)
+  );
+  const allSessions = themeSessions
     .filter((s) => s.wakeable !== false && s.state !== "archived" && s.state !== "waiting" && !s.blockedOnPermission);
 
   const goalTerms = extractKeywords(cleanGoal).filter((t) => t !== targetProject.id && t !== targetProject.name.toLowerCase());
 
+  // Consult Active Work bound sessions for this project so an active workstream
+  // owner always participates in candidate recall with an ownership boost.
+  const activeWorkBoosts = new Map();
+  const seenKeys = new Set(allSessions.map((s) => s.key));
+  const waitingKeys = new Set(waitingSessions.map((s) => s.key));
+  const activeWorkItems = Array.isArray(supervisor?.activeWork?.state?.items) ? supervisor.activeWork.state.items : [];
+  for (const aw of activeWorkItems) {
+    if (!aw || ["done", "cancelled", "archived"].includes(String(aw.state ?? "").toLowerCase())) continue;
+    const awProj = String(aw.project ?? "").trim().toLowerCase();
+    const targetNames = new Set([targetProject.id, targetProject.name].map((v) => String(v ?? "").trim().toLowerCase()));
+    if (awProj && !targetNames.has(awProj)) continue;
+    const awKey = aw.owner?.threadKey ?? aw.threadKey ?? null;
+    if (!awKey || waitingKeys.has(awKey)) continue;
+    const knownForTheme = supervisor?.lastThreads?.get?.(awKey) ?? supervisor?.knownThreads?.get?.(awKey) ?? null;
+    if (themeFilter) {
+      const candidateTheme = aw.theme
+        ? { id: String(aw.theme).trim().toLowerCase(), name: String(aw.theme).trim() }
+        : (knownForTheme ? inferSessionTheme(knownForTheme, targetProject.name) : null);
+      const candId = String(candidateTheme?.id ?? "").toLowerCase();
+      const candName = String(candidateTheme?.name ?? "").toLowerCase();
+      if (!candidateTheme || (candId !== themeFilter && !candName.includes(themeFilter))) {
+        continue;
+      }
+    }
+    const awText = [aw.goal, aw.theme, aw.prRef].filter(Boolean).join(" ");
+    const awSim = lexicalSimilarity(cleanGoal, goalTerms, awText, { title: aw.goal, theme: aw.theme });
+    if (awSim < 0.22) continue;
+    activeWorkBoosts.set(awKey, Math.max(activeWorkBoosts.get(awKey) ?? 0, Math.min(0.32, awSim * 0.55)));
+    if (!seenKeys.has(awKey)) {
+      const known = supervisor?.lastThreads?.get?.(awKey) ?? supervisor?.knownThreads?.get?.(awKey) ?? null;
+      const routability = evaluateSessionRoutability(known, supervisor);
+      const isKnownBlocked = routability.blockedOnPermission || routability.state === "waiting";
+      if (known && !routability.archived && routability.wakeable) {
+        const recalledSession = {
+          key: awKey,
+          title: known.title || aw.owner?.label || aw.goal,
+          workspace: known.workspace || targetProject.name,
+          theme: aw.theme || inferredTheme.name,
+          state: isKnownBlocked ? "waiting" : routability.state,
+          blockedOnPermission: isKnownBlocked,
+          host: known.meta?.host || known.meta?.serverId || "local",
+          serverId: known.meta?.serverId || "local",
+          cwd: known.cwd || known.meta?.paseoCwd || null,
+          prRefs: known.prRefs ?? (aw.prRef ? [aw.prRef] : []),
+          snippet: known.lastAgentText || aw.currentStep || "",
+          lastActivityAt: known.lastActivityAt || aw.updatedAt || null
+        };
+        if (isKnownBlocked) {
+          waitingKeys.add(awKey);
+          waitingSessions.push(recalledSession);
+        } else {
+          seenKeys.add(awKey);
+          allSessions.push(recalledSession);
+        }
+      }
+    }
+  }
+
+  // Also recall existing sessions via in-memory BM25 search over titles,
+  // metadata, and cached recent messages so sessions with generic titles (or
+  // wakeable sleeping Paseo sessions) that already hold relevant context are
+  // discovered and reused before spawning a new chat.
+  const searchBoosts = new Map();
+  if (normalizedMode !== "force_new" && cleanGoal.trim()) {
+    try {
+      const knownPool = new Map([
+        ...(supervisor?.knownThreads ?? []),
+        ...(supervisor?.lastThreads ?? [])
+      ]);
+      const stateForSearch = supervisor?.getState?.() ?? { snapshot: supervisor?.store?.snapshot ?? null };
+      const searchHit = searchFleet(stateForSearch, {
+        query: cleanGoal.slice(0, 300),
+        limit: 12,
+        natural: true,
+        includeScores: true
+      }, knownPool);
+      const normalizeRepoSlug = (raw) => {
+        if (typeof raw !== "string") return null;
+        const cleaned = raw
+          .trim()
+          .replace(/^https?:\/\/github\.com\//i, "")
+          .replace(/\.git$/i, "")
+          .replace(/^\/+|\/+$/g, "");
+        const match = cleaned.match(/^([a-z0-9_.-]+\/[a-z0-9_.-]+)$/i);
+        return match ? match[1].toLowerCase() : null;
+      };
+      const sessionCanonicalRepo = (th, hitRow = null) => {
+        const direct = normalizeRepoSlug(th?.repo ?? th?.meta?.repo ?? hitRow?.repo ?? null);
+        if (direct) return direct;
+        const refRepos = new Set();
+        for (const ref of Array.isArray(th?.prRefs) ? th.prRefs : []) {
+          const slug = normalizeRepoSlug(String(ref ?? "").split("#")[0]);
+          if (slug) refRepos.add(slug);
+        }
+        return refRepos.size === 1 ? [...refRepos][0] : null;
+      };
+      const targetRepos = new Set();
+      const addRepo = (raw) => {
+        const slug = normalizeRepoSlug(raw);
+        if (slug) targetRepos.add(slug);
+      };
+      addRepo(targetProject.repo);
+      for (const pr of Array.isArray(targetProject.referencedPrs) ? targetProject.referencedPrs : []) {
+        addRepo(String(typeof pr === "string" ? pr : pr?.ref ?? "").split("#")[0]);
+      }
+      for (const s of [...allSessions, ...waitingSessions]) {
+        addRepo(s?.repo);
+        const k = s?.key ? knownPool.get(s.key) : null;
+        if (k) addRepo(sessionCanonicalRepo(k));
+      }
+      const otherProjectRepos = new Set();
+      const foreignProjectKeys = new Set();
+      for (const p of Array.isArray(hierarchy.projects) ? hierarchy.projects : []) {
+        if (!p || p.id === targetProject.id) continue;
+        const pRepo = normalizeRepoSlug(p.repo);
+        if (pRepo) otherProjectRepos.add(pRepo);
+        for (const t of Array.isArray(p.themes) ? p.themes : []) {
+          for (const s of Array.isArray(t?.sessions) ? t.sessions : []) {
+            if (s?.key) {
+              foreignProjectKeys.add(s.key);
+              const fk = knownPool.get(s.key);
+              const fRepo = fk ? sessionCanonicalRepo(fk) : null;
+              if (fRepo && !targetRepos.has(fRepo)) otherProjectRepos.add(fRepo);
+            }
+          }
+        }
+      }
+      const targetNames = new Set(
+        [
+          targetProject.id,
+          targetProject.name,
+          ...[...targetRepos].map((r) => r.split("/").pop())
+        ]
+          .filter(Boolean)
+          .map((v) => String(v).trim().toLowerCase())
+      );
+      for (const hit of searchHit?.scoredResults ?? []) {
+        if (!hit?.key || waitingKeys.has(hit.key) || foreignProjectKeys.has(hit.key)) continue;
+        const known = knownPool.get(hit.key) ?? null;
+        if (!known) continue;
+        const knownRepo = sessionCanonicalRepo(known, hit);
+        // Reject sessions with a conflicting canonical repository before applying
+        // workspace-name matching (e.g. a session in `other/website` whose workspace
+        // happens to be named `api` must never be recalled for `acme/api`).
+        if (targetRepos.size > 0 && knownRepo && !targetRepos.has(knownRepo)) continue;
+        if (targetRepos.size === 0 && knownRepo && otherProjectRepos.has(knownRepo)) continue;
+        const repoMatched = Boolean(targetRepos.size > 0 && knownRepo && targetRepos.has(knownRepo));
+        if (!repoMatched) {
+          const explicitProj = String(known.project ?? hit.project ?? "").trim().toLowerCase();
+          if (explicitProj && !targetNames.has(explicitProj)) continue;
+          const hitProjNames = [
+            explicitProj || null,
+            hit.workspace,
+            known.workspace,
+            knownRepo ? knownRepo.split("/").pop() : null
+          ].filter(Boolean).map((v) => String(v).trim().toLowerCase());
+          if (!hitProjNames.some((n) => targetNames.has(n))) continue;
+        }
+        const routability = evaluateSessionRoutability(known, supervisor);
+        if (routability.archived || !routability.wakeable || routability.state === "error") continue;
+        if (themeFilter) {
+          const candidateTheme = inferSessionTheme(known, targetProject.name);
+          const candId = String(candidateTheme?.id ?? "").toLowerCase();
+          const candName = String(candidateTheme?.name ?? "").toLowerCase();
+          if (!candidateTheme || (candId !== themeFilter && !candName.includes(themeFilter))) continue;
+        }
+        const boost = Math.min(0.24, Math.max(0.06, (Number(hit.score) || 0) * 0.015));
+        searchBoosts.set(hit.key, Math.max(searchBoosts.get(hit.key) ?? 0, boost));
+        if (!seenKeys.has(hit.key)) {
+          const isKnownBlocked = routability.blockedOnPermission || routability.state === "waiting";
+          const recalledSession = {
+            key: hit.key,
+            title: known.title || hit.title || hit.key,
+            workspace: known.workspace || targetProject.name,
+            theme: inferSessionTheme(known, targetProject.name).name || inferredTheme.name,
+            state: isKnownBlocked ? "waiting" : routability.state,
+            blockedOnPermission: isKnownBlocked,
+            host: known.meta?.host || known.meta?.serverId || hit.host || "local",
+            serverId: known.meta?.serverId || "local",
+            cwd: known.cwd || known.meta?.paseoCwd || null,
+            prRefs: known.prRefs ?? (hit.prRef ? [hit.prRef] : []),
+            snippet: hit.snippet || known.lastAgentText || "",
+            lastActivityAt: known.lastActivityAt || hit.lastActivityAt || null
+          };
+          if (isKnownBlocked) {
+            waitingKeys.add(hit.key);
+            waitingSessions.push(recalledSession);
+          } else {
+            seenKeys.add(hit.key);
+            allSessions.push(recalledSession);
+          }
+        }
+      }
+    } catch { /* best-effort BM25 recall */ }
+  }
+
   const preRanked = allSessions
     .map((s) => {
       const surfaceText = [s.title, s.workspace, s.theme, ...(s.prRefs ?? []), s.snippet].filter(Boolean).join(" ");
+      const baseSurface = lexicalSimilarity(cleanGoal, goalTerms, surfaceText, s);
+      const awBoost = activeWorkBoosts.get(s.key) ?? 0;
+      const searchBoost = searchBoosts.get(s.key) ?? 0;
       return {
         session: s,
-        surfaceScore: lexicalSimilarity(cleanGoal, goalTerms, surfaceText, s),
+        surfaceScore: Math.min(1, baseSurface + awBoost + searchBoost),
+        activeWorkBoost: awBoost,
+        searchBoost,
         recentContext: s.snippet ?? "",
         transcriptMessages: []
       };
@@ -1119,7 +1375,7 @@ export async function dispatchManagerGoal(
     );
 
   if (normalizedMode !== "force_new" && preRanked.length > 0) {
-    await batchHydrateCandidateTranscripts(supervisor, preRanked.slice(0, 4), { factory });
+    await batchHydrateCandidateTranscripts(supervisor, preRanked.slice(0, 8), { factory });
   }
 
   const goalPrNumbers = new Set([...cleanGoal.matchAll(/(?:^|[\s(/])(?:pr\s*)?#(\d{2,6})\b/gi)].map((m) => m[1]));
@@ -1136,8 +1392,29 @@ export async function dispatchManagerGoal(
       ...(entry.session.prRefs ?? []).map((r) => String(r).split("#")[1]).filter(Boolean)
     ]);
     const prBoost = goalPrNumbers.size > 0 && [...goalPrNumbers].some((n) => sessionPrNumbers.has(n)) ? 0.85 : 0;
-    entry.lexicalScore = Math.max(entry.surfaceScore, lexicalSimilarity(cleanGoal, goalTerms, combinedText, entry.session), prBoost);
+    entry.prBoost = prBoost;
+    const rawLex = lexicalSimilarity(cleanGoal, goalTerms, combinedText, entry.session);
+    entry.lexicalScore = Math.min(1, Math.max(entry.surfaceScore, rawLex + (entry.activeWorkBoost ?? 0) + (entry.searchBoost ?? 0), prBoost));
     entry.decisionProb = null;
+  }
+
+  // Check if a permission-blocked (`waiting`) session is the clear owner of this
+  // PR/topic so we surface it instead of spawning a duplicate clone.
+  let matchedWaitingOwner = null;
+  if (normalizedMode !== "force_new" && waitingSessions.length > 0) {
+    for (const ws of waitingSessions) {
+      const wsText = [ws.title, ws.workspace, ws.theme, ...(ws.prRefs ?? []), ws.snippet].filter(Boolean).join(" ");
+      const wsPrNums = new Set([
+        ...[...String(ws.title ?? "").matchAll(/(?:^|[\s(/])(?:pr\s*)?#(\d{2,6})\b/gi)].map((m) => m[1]),
+        ...(ws.prRefs ?? []).map((r) => String(r).split("#")[1]).filter(Boolean)
+      ]);
+      const wsPrHit = goalPrNumbers.size > 0 && [...goalPrNumbers].some((n) => wsPrNums.has(n));
+      const wsLex = lexicalSimilarity(cleanGoal, goalTerms, wsText, ws);
+      const score = wsPrHit ? 0.9 : wsLex;
+      if (score >= 0.48 && (!matchedWaitingOwner || score > matchedWaitingOwner.score)) {
+        matchedWaitingOwner = { session: ws, score };
+      }
+    }
   }
 
   preRanked.sort((a, b) => b.lexicalScore - a.lexicalScore);
@@ -1185,18 +1462,13 @@ export async function dispatchManagerGoal(
 
   const best = preRanked[0] ?? null;
   const strongExistingMatch = normalizedMode !== "force_new" && Boolean(best) && (
-    usedDecisionsModel
-      ? ((best.decisionProb ?? 0) >= 0.55 || ((best.decisionProb ?? 0) >= 0.42 && best.lexicalScore >= 0.45))
-      : best.lexicalScore >= 0.34
+    (best.prBoost ?? 0) >= 0.85
+    || (usedDecisionsModel
+      ? ((best.decisionProb ?? 0) >= 0.48 || ((best.decisionProb ?? 0) >= 0.35 && best.lexicalScore >= 0.38))
+      : best.lexicalScore >= 0.28)
   );
 
-  const spawnTarget = (cwd || serverId)
-    ? resolveValidatedSpawnTarget(targetProject, cwd, serverId)
-    : {
-        cwd: targetProject.defaultTarget?.cwd ?? null,
-        serverId: targetProject.defaultTarget?.serverId ?? null,
-        hostLabel: targetProject.defaultTarget?.hostLabel ?? targetProject.defaultTarget?.serverId ?? null
-      };
+  const spawnTarget = resolveValidatedSpawnTarget(targetProject, cwd, serverId);
   const resolvedCwd = spawnTarget.cwd;
   const resolvedServerId = spawnTarget.serverId;
   const suggestedTitle = clampTitleFromGoal(cleanGoal, targetProject.name);
@@ -1283,6 +1555,32 @@ export async function dispatchManagerGoal(
     };
   }
 
+  if (!strongExistingMatch && matchedWaitingOwner && normalizedMode !== "force_new") {
+    const waitingSummary = formatCandidate({
+      session: matchedWaitingOwner.session,
+      finalScore: matchedWaitingOwner.score,
+      decisionProb: null,
+      lexicalScore: matchedWaitingOwner.score,
+      transcriptMessages: []
+    });
+    return {
+      ok: false,
+      status: "blocked_waiting_session",
+      message: `Existing ${targetProject.name} session "${matchedWaitingOwner.session.title}" is waiting on a permission prompt; unblock it instead of spawning a duplicate session.`,
+      project: projectSummary,
+      inferredTheme: matchedWaitingOwner.session.theme || inferredTheme.name,
+      candidatesChecked: allSessions.length + waitingSessions.length,
+      matchedSession: waitingSummary,
+      newSessionTarget
+    };
+  }
+
+  if (!cwd && isBareHomeOrTempDir(resolvedCwd)) {
+    throw new Error(
+      `Refusing to start a new "${project || targetProject.name}" session in bare directory "${resolvedCwd || "(none)"}" — specify a project checkout cwd or reuse an existing session.`
+    );
+  }
+
   if (normalizedMode === "preview") {
     return {
       ok: true,
@@ -1314,6 +1612,7 @@ export async function dispatchManagerGoal(
         effort,
         modeId,
         images,
+        forceNew: normalizedMode === "force_new",
         factory
       })
     : startPaseoSession(supervisor, {
@@ -1327,7 +1626,8 @@ export async function dispatchManagerGoal(
         effort,
         modeId,
         images,
-      factory
+        forceNew: normalizedMode === "force_new",
+        factory
     }));
 
   if (created?.status === "blocked") {
@@ -1363,7 +1663,7 @@ export async function dispatchManagerGoal(
       nextMilestone: "Owner evidence received and verified",
       nextAction: "Owner evidence received and verified",
       nextActionOwner: created.title || suggestedTitle,
-      permittedNudges: "none",
+      permittedNudges: supervisor?.store?.preferences?.()?.defaultPermittedNudges ?? "propose_only",
       dispatching: true,
       resetVerification: true
     });

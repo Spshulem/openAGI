@@ -21,8 +21,8 @@ const CODE_RETIRE_MS = 24 * 60 * 60_000;
 const OWNER_INTENT_MAX = 64 * 1024;
 
 export class PendingActionStore {
-  constructor({ dir, now = () => Date.now(), randomInt = crypto.randomInt } = {}) {
-    this.dir = dir ?? path.join(resolveDataDir(), "pending-actions");
+  constructor({ dir, dataDir, now = () => Date.now(), randomInt = crypto.randomInt } = {}) {
+    this.dir = dir ?? (dataDir ? path.join(dataDir, "pending-actions") : path.join(resolveDataDir(), "pending-actions"));
     this.now = now;
     this.randomInt = randomInt;
     ensureDir(this.dir);
@@ -72,6 +72,11 @@ export class PendingActionStore {
     return filtered.sort((a, b) => (b.createdAt > a.createdAt ? 1 : -1));
   }
 
+  // Reporting must not expire cards, write to the journal, or emit events.
+  activityReceipts() {
+    return this.actions.values();
+  }
+
   get(id) {
     this._expirePending();
     return this.actions.get(id) ?? null;
@@ -82,11 +87,13 @@ export class PendingActionStore {
   // mode: "queue" waits for an approval surface; "chat" waits for the owner
   // to say "yes NN" in an OpenAGI chat; "owner" is a record of a call the
   // owner's own instruction ran. Every card gets a short spoken code.
-  enqueue({ toolName, args, context, summary, reason, dedupeKey, ttlMs = null, announce = true, mode = "queue", confirmCode = true, ownerIntent = null, autoApproveCategory = null, _reuse = true }) {
+  enqueue({ toolName, args, context, summary, reason, dedupeKey, ttlMs = null, announce = true, mode = "queue", confirmCode = true, ownerIntent = null, autoApproveCategory = null, approvalSource = null, _reuse = true }) {
     const cardMode = ["queue", "chat", "owner"].includes(mode) ? mode : "queue";
     const defaultChatTtlMs = 2 * 60 * 60 * 1000;
-    const effectiveTtlMs = (ttlMs === null || ttlMs === undefined) && cardMode === "chat"
-      ? defaultChatTtlMs
+    const defaultQueueTtlMs = 7 * 24 * 60 * 60 * 1000;
+    const maxTtlMs = cardMode === "queue" ? defaultQueueTtlMs : 24 * 60 * 60 * 1000;
+    const effectiveTtlMs = (ttlMs === null || ttlMs === undefined)
+      ? (cardMode === "chat" ? defaultChatTtlMs : cardMode === "queue" ? defaultQueueTtlMs : null)
       : ttlMs;
     const boundedDedupeKey = typeof dedupeKey === "string" && dedupeKey
       ? dedupeKey.slice(0, 500)
@@ -109,7 +116,7 @@ export class PendingActionStore {
           // reply's preparedAt): renewing past it would leave a card that
           // looks approvable but whose tool refuses to run.
           const sameArgs = argsDigest(toolName, existing.args, null) === argsDigest(toolName, args ?? {}, null);
-          const ttl = Number.isFinite(Number(effectiveTtlMs)) && Number(effectiveTtlMs) > 0 ? Math.min(Math.trunc(Number(effectiveTtlMs)), 24 * 60 * 60 * 1000) : null;
+          const ttl = Number.isFinite(Number(effectiveTtlMs)) && Number(effectiveTtlMs) > 0 ? Math.min(Math.trunc(Number(effectiveTtlMs)), maxTtlMs) : null;
           if (sameArgs && ttl && existing.expiresAt && Date.parse(existing.expiresAt) < nowMs + ttl) {
             existing.expiresAt = new Date(nowMs + ttl).toISOString();
           }
@@ -121,7 +128,7 @@ export class PendingActionStore {
     const createdMs = this.now();
     const createdAt = new Date(createdMs).toISOString();
     const boundedTtlMs = Number.isFinite(Number(effectiveTtlMs)) && Number(effectiveTtlMs) > 0
-      ? Math.min(Math.trunc(Number(effectiveTtlMs)), 24 * 60 * 60 * 1000)
+      ? Math.min(Math.trunc(Number(effectiveTtlMs)), maxTtlMs)
       : null;
     const action = {
       id: createId("act"),
@@ -131,6 +138,7 @@ export class PendingActionStore {
       summary: summary ?? `Run ${toolName}`,
       reason: reason ?? null,
       ...(typeof autoApproveCategory === "string" && autoApproveCategory ? { autoApproveCategory: autoApproveCategory.slice(0, 60) } : {}),
+      ...(cardMode === "owner" && ["automatic", "owner"].includes(approvalSource) ? { approvalSource } : {}),
       dedupeKey: boundedDedupeKey,
       mode: cardMode,
       confirmCode: confirmCode === false ? null : this._newCode(typeof confirmCode === "string" ? confirmCode : null),
@@ -166,8 +174,8 @@ export class PendingActionStore {
   // A call the authenticated owner's own instruction ran: journaled like any
   // approval (so the dashboard history shows it), never announced, and
   // claimed at once so no other surface can approve it again.
-  recordOwnerApproved({ toolName, args, context, summary, reason, dedupeKey, approvedBy, autoApproveCategory = null }) {
-    const action = this.enqueue({ toolName, args, context, summary, reason, dedupeKey, announce: false, mode: "owner", confirmCode: false, autoApproveCategory, _reuse: false });
+  recordOwnerApproved({ toolName, args, context, summary, reason, dedupeKey, approvedBy, autoApproveCategory = null, approvalSource = null }) {
+    const action = this.enqueue({ toolName, args, context, summary, reason, dedupeKey, announce: false, mode: "owner", confirmCode: false, autoApproveCategory, approvalSource, _reuse: false });
     return this.claimForExecution(action.id, { claimedBy: approvedBy ?? "owner" });
   }
 
@@ -438,10 +446,18 @@ export class PendingActionStore {
   _expirePending() {
     const atMs = this.now();
     const decidedAt = new Date(atMs).toISOString();
+    const legacyQueueMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
     for (const action of this.actions.values()) {
-      if (action.status !== "pending" || !action.expiresAt) continue;
-      const expiresAt = Date.parse(action.expiresAt);
-      if (!Number.isFinite(expiresAt) || atMs < expiresAt) continue;
+      if (action.status !== "pending") continue;
+      let expired = false;
+      if (action.expiresAt) {
+        const expiresAt = Date.parse(action.expiresAt);
+        expired = Number.isFinite(expiresAt) && atMs >= expiresAt;
+      } else if (action.mode === "queue" || !action.mode) {
+        const anchor = Date.parse(action.raisedAt ?? action.createdAt ?? "");
+        expired = Number.isFinite(anchor) && (atMs - anchor) >= legacyQueueMaxAgeMs;
+      }
+      if (!expired) continue;
       action.status = "expired";
       this.ownerIntents.delete(action.id);
       action.decidedAt = decidedAt;

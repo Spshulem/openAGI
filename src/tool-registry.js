@@ -10,6 +10,7 @@ import {
   isConversationalAssentOrChoice,
   isOwnerPrincipal,
   isSupervisorActionableDirective,
+  matchesActionTargetBinding,
   spokenRequestNamesTarget
 } from "./owner-authority.js";
 import { evaluateOwnerIntentClarityWithDecisions } from "./fleet/decisions-gate.js";
@@ -408,19 +409,30 @@ export class ToolRegistry {
       || isPreferenceCardMutation;
     const isSafeActiveWorkBookkeeping = tool.name === "fleet_act_active_work"
       && SAFE_ACTIVE_WORK_BOOKKEEPING_OPS.has(String(args?.op ?? "").trim().toLowerCase());
+    const SAFE_CARD_HOUSEKEEPING_OPS = new Set(["dismiss", "snooze", "clear_completed"]);
+    const cardOp = String(args?.op ?? "").trim().toLowerCase();
+    const isSafeCardHousekeeping = !isPreferenceCardMutation
+      && ((tool.name === "fleet_act_card" && SAFE_CARD_HOUSEKEEPING_OPS.has(cardOp))
+        || (tool.name === "fleet_batch_cards" && SAFE_CARD_HOUSEKEEPING_OPS.has(cardOp)));
     const isNonDestructiveOwnerBookkeeping = isOwnerNonVoiceSupervisor && !categoryAlwaysAsk && (
       isSafePreferenceBookkeeping
       || (!hardRedLine && (
-        ["fleet_track_work", "fleet_organize_project", "fleet_sync_themes"].includes(tool.name)
+        ["fleet_track_work", "fleet_organize_project", "fleet_sync_themes", "fleet_session_lifecycle"].includes(tool.name)
         || isSafeActiveWorkBookkeeping
+        || isSafeCardHousekeeping
       ))
     );
     const unquotedProposalTail = extractUnquotedProposalTail(prevAssistant);
     const prefProposalAssent = isAutonomyPreferenceMutation
       && isExplicitOwnerAssent(turn.intent ?? "", unquotedProposalTail)
       && /\b(?:auto[- ]?approve|categor(?:y|ies)|preferences?|always\s+ask|don['’]?t\s+ask|stop\s+asking|confirm(?:ation)?|merge\s+policy|admin[- ]?merge|permission\s+mode|auto[- ]?slices?)\b/i.test(unquotedProposalTail);
+    const secretProposalAssent = tool.name === "fleet_deliver_secret"
+      && args?.allowPlaintextFallback !== true
+      && isExplicitOwnerAssent(turn.intent ?? "", unquotedProposalTail)
+      && /\b(?:api\s*keys?|keys?|secrets?|tokens?|credentials?|env(?:\s+vars?|\s+file)?)\b/i.test(unquotedProposalTail);
     const conversationalCover = !categoryAlwaysAsk && (
       prefProposalAssent
+      || secretProposalAssent
       || (!isAutonomyPreferenceMutation && ((
         tool.supervisorAutoApprove === true
         || intentCovers("approve", tool.name)
@@ -435,7 +447,17 @@ export class ToolRegistry {
     );
     const directiveMatch = categoryDirectiveAllowed
       && isSupervisorActionableDirective(turn.intent ?? "", { previousAssistantText: prevAssistant });
-    const autoApproved = isNonDestructiveOwnerBookkeeping || directiveMatch || conversationalCover;
+    const refinedBinding = turn.refinedConfirmedTools instanceof Map
+      ? (turn.refinedConfirmedTools.get(tool.name) ?? null)
+      : null;
+    const refinedConfirmed = Boolean(
+      !hardRedLine
+      && !isAutonomyPreferenceMutation
+      && owner.via !== "voice"
+      && refinedBinding
+      && matchesActionTargetBinding(refinedBinding, tool.name, args)
+    );
+    const autoApproved = isNonDestructiveOwnerBookkeeping || directiveMatch || conversationalCover || refinedConfirmed;
     const intentAuthorizesTool = isAutonomyPreferenceMutation
       ? intentFamilies(turn.intent ?? "").includes("preferences")
       : intentCovers(turn.intent ?? "", tool.name);
@@ -444,8 +466,11 @@ export class ToolRegistry {
       && ["fleet_send_message", "reply_to_coding_agent"].includes(tool.name)
       && intentCovers(turn.intent ?? "", tool.name)
       && spokenRequestNamesTarget(turn.intent ?? "", { names: [args?.name, args?.project], message: args?.message });
-    const categoryInsist = categoryAlwaysAsk ? `${categoryId} is set to always confirm` : false;
+    const categoryInsist = categoryAlwaysAsk && !refinedConfirmed ? `${categoryId} is set to always confirm` : false;
     const insist = safeOwnerConfirm(tool.ownerConfirm, args, context) || categoryInsist || (owner.via === "voice" && !spokenExactly);
+    if (refinedConfirmed && !insist) {
+      turn.refinedConfirmedTools.delete(tool.name);
+    }
     const allowedByCategory = (categoryAutoApprove && directiveMatch)
       ? categoryId
       : (isNonDestructiveOwnerBookkeeping && categoryId && turn.supervisorAutoApprove !== true)
@@ -503,9 +528,13 @@ export class ToolRegistry {
     }
     const recordedCategory = allowedByCategory
       ?? (autoApproved && categoryId ? categoryId : null);
+    // A category label can also accompany the owner's assent. Keep actual
+    // automatic authorization separate from owner authorization in the receipt.
+    const approvalSource = isNonDestructiveOwnerBookkeeping || (directiveMatch && !conversationalCover)
+      ? "automatic" : "owner";
     const claim = this.pendingActions.recordOwnerApproved({
       toolName: tool.name, args, context, summary, reason: context.__reason ?? null,
-      dedupeKey: chatKey, approvedBy,
+      dedupeKey: chatKey, approvedBy, approvalSource,
       ...(recordedCategory ? { autoApproveCategory: recordedCategory } : {})
     });
     if (!claim) return { ok: false, error: "Could not record the owner's approval; nothing was run." };

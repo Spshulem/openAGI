@@ -159,7 +159,11 @@ final class AppState: ObservableObject {
     if !captureURL.isEmpty {
       return try VoiceConnection(base: captureURL, token: captureRemoteToken)
     }
-    return try VoiceConnection(base: outreachRemoteURL.trimmingCharacters(in: .whitespacesAndNewlines), token: outreachToken)
+    let outreachURL = outreachRemoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !outreachURL.isEmpty && !outreachToken.isEmpty {
+      return try VoiceConnection(base: outreachURL, token: outreachToken)
+    }
+    return try VoiceConnection(base: baseURL.absoluteString, token: authToken() ?? "")
   }
 
   static func readEnvFile() -> [String: String] {
@@ -452,6 +456,9 @@ final class AppState: ObservableObject {
     // The brief is server-composed, so a change to any of its sources means the
     // ranking may have moved — refetch rather than mutating local state.
     if Self.briefRelevantEvents.contains(event) { scheduleBriefRefresh() }
+    if event.hasPrefix("outreach"), data.contains("fleet-question") {
+      SupervisorOnCall.shared.outreachChanged()
+    }
     // Supervisor questions: a finished tick, a question's outreach copy
     // opening or closing, or an approved fleet_answer_question.
     if event == "fleet"
@@ -1069,7 +1076,7 @@ final class AppState: ObservableObject {
   /// `timeout` is opt-in: only /health passes one. The other polls are allowed
   /// URLSession's default, because a slow /audit on a big store is still a
   /// working daemon and capping it would turn slowness into a false error.
-  private func get<T: Decodable>(_ path: String, timeout: TimeInterval? = nil) async throws -> T {
+  func get<T: Decodable>(_ path: String, timeout: TimeInterval? = nil) async throws -> T {
     var req = URLRequest(url: Self.buildURL(base: baseURL, path: path))
     if let timeout { req.timeoutInterval = timeout }
     if let token = authToken() { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }

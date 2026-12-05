@@ -1,5 +1,5 @@
 import { imageContent, imageHistory, unsupportedImageInput } from "./message-attachments.js";
-import { redactFailureDiagnostic } from "./agent-failure.js";
+import { classifyAgentFailure, isTransientProviderError, redactFailureDiagnostic } from "./agent-failure.js";
 import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, ModelRouter, reasoningEffortsForModel } from "./model-router.js";
 import { AnthropicToolLoopContext, ToolLoopContext, clipToolOutput, maxInputTokensFromEnv } from "./context-trim.js";
 import { OnDeviceModelProvider } from "./on-device-provider.js";
@@ -90,6 +90,8 @@ export class OpenAIResponsesProvider {
     this.reasoningEffort = options.reasoningEffort ?? process.env.OPENAI_REASONING_EFFORT ?? null;
     this.baseUrl = String(options.baseUrl ?? process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/+$/, "");
     this.timeoutMs = options.timeoutMs ?? 120000;
+    // Waits before each retry of a transient provider failure (providerRequest).
+    this.providerRetryDelaysMs = Array.isArray(options.providerRetryDelaysMs) ? options.providerRetryDelaysMs : PROVIDER_RETRY_DELAYS_MS;
     this.maxToolHops = options.maxToolHops ?? (Number(process.env.OPENAGI_MAX_TOOL_HOPS) || 6);
     this.budgetGuard = options.budgetGuard ?? null;
     this.turnUsdLimit = turnUsdLimit(options.turnUsdLimit);
@@ -196,9 +198,19 @@ export class OpenAIResponsesProvider {
             firstVisibleDelta = false;
           }
         : null;
-      response = emitText
-        ? await this.postResponsesStream(body, context, emitText)
-        : await this.postResponses(body, context);
+      try {
+        response = await providerRequest(() => (emitText
+          ? this.postResponsesStream(body, context, emitText)
+          : this.postResponses(body, context)), {
+          signal: context.signal, onProgress, provider: "openai", model, delays: this.providerRetryDelaysMs,
+          // A retried stream starts its visible text over.
+          beforeRetry: () => { firstVisibleDelta = true; }
+        });
+      } catch (error) {
+        const stop = providerFailureStop(error, { provider: "openai", model, toolCalls, signal: context.signal });
+        if (stop) return stop;
+        throw error;
+      }
       turnSpend.usd += turnCost(this.budgetGuard, response?.usage, model);
 
       const calls = extractFunctionCalls(response);
@@ -318,9 +330,19 @@ export class OpenAIResponsesProvider {
             firstVisibleDelta = false;
           }
         : null;
-      response = emitText
-        ? await this.postResponsesStream(body, context, emitText)
-        : await this.postResponses(body, context);
+      try {
+        response = await providerRequest(() => (emitText
+          ? this.postResponsesStream(body, context, emitText)
+          : this.postResponses(body, context)), {
+          signal: context.signal, onProgress, provider: "openai", model, delays: this.providerRetryDelaysMs,
+          // A retried stream starts its visible text over.
+          beforeRetry: () => { firstVisibleDelta = true; }
+        });
+      } catch (error) {
+        const stop = providerFailureStop(error, { provider: "openai", model, toolCalls, signal: context.signal });
+        if (stop) return stop;
+        throw error;
+      }
       turnSpend.usd += turnCost(this.budgetGuard, response?.usage, model);
     }
 
@@ -349,7 +371,7 @@ export class OpenAIResponsesProvider {
         body: JSON.stringify(body)
       });
       const json = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(json?.error?.message ?? `OpenAI request failed with ${response.status}`);
+      if (!response.ok) throw providerHttpError("OpenAI", response.status, json);
       const callTools = (json.output ?? []).filter((item) => item.type === "function_call").map((item) => item.name);
       this.budgetGuard?.record(json.usage, body.model, {
         channel: context.channel,
@@ -379,7 +401,7 @@ export class OpenAIResponsesProvider {
       });
       if (!response.ok) {
         const json = await response.json().catch(() => ({}));
-        throw new Error(json?.error?.message ?? `OpenAI request failed with ${response.status}`);
+        throw providerHttpError("OpenAI", response.status, json);
       }
       if (!isEventStream(response)) {
         const json = await response.json().catch(() => ({}));
@@ -408,7 +430,7 @@ export class OpenAIResponsesProvider {
           return true;
         } else if (type === "response.failed" || type === "error") {
           const error = payload.response?.error ?? payload.error ?? payload;
-          throw new Error(error?.message ?? "OpenAI streaming response failed.");
+          throw providerStreamError("OpenAI", error);
         }
       }, idle.bump, this.streamLimits);
       if (!completed) throw new Error("OpenAI response stream ended before a terminal response.");
@@ -439,6 +461,8 @@ export class AnthropicProvider {
     this.version = options.version ?? "2023-06-01";
     this.maxTokens = options.maxTokens ?? 4096;
     this.timeoutMs = options.timeoutMs ?? 120000;
+    // Waits before each retry of a transient provider failure (providerRequest).
+    this.providerRetryDelaysMs = Array.isArray(options.providerRetryDelaysMs) ? options.providerRetryDelaysMs : PROVIDER_RETRY_DELAYS_MS;
     this.maxToolHops = options.maxToolHops ?? (Number(process.env.OPENAGI_MAX_TOOL_HOPS) || 6);
     this.budgetGuard = options.budgetGuard ?? null;
     this.turnUsdLimit = turnUsdLimit(options.turnUsdLimit);
@@ -516,9 +540,19 @@ export class AnthropicProvider {
             firstVisibleDelta = false;
           }
         : null;
-      response = emitText
-        ? await this.postMessagesStream(body, context, emitText)
-        : await this.postMessages(body, context);
+      try {
+        response = await providerRequest(() => (emitText
+          ? this.postMessagesStream(body, context, emitText)
+          : this.postMessages(body, context)), {
+          signal: context.signal, onProgress, provider: "anthropic", model, delays: this.providerRetryDelaysMs,
+          // A retried stream starts its visible text over.
+          beforeRetry: () => { firstVisibleDelta = true; }
+        });
+      } catch (error) {
+        const stop = providerFailureStop(error, { provider: "anthropic", model, toolCalls, signal: context.signal });
+        if (stop) return stop;
+        throw error;
+      }
       turnSpend.usd += turnCost(this.budgetGuard, response?.usage, model);
 
       const responseContent = Array.isArray(response.content) ? response.content : [];
@@ -612,9 +646,19 @@ export class AnthropicProvider {
             firstVisibleDelta = false;
           }
         : null;
-      response = emitText
-        ? await this.postMessagesStream(body, context, emitText)
-        : await this.postMessages(body, context);
+      try {
+        response = await providerRequest(() => (emitText
+          ? this.postMessagesStream(body, context, emitText)
+          : this.postMessages(body, context)), {
+          signal: context.signal, onProgress, provider: "anthropic", model, delays: this.providerRetryDelaysMs,
+          // A retried stream starts its visible text over.
+          beforeRetry: () => { firstVisibleDelta = true; }
+        });
+      } catch (error) {
+        const stop = providerFailureStop(error, { provider: "anthropic", model, toolCalls, signal: context.signal });
+        if (stop) return stop;
+        throw error;
+      }
       turnSpend.usd += turnCost(this.budgetGuard, response?.usage, model);
     }
 
@@ -649,7 +693,7 @@ export class AnthropicProvider {
         body: JSON.stringify(body)
       });
       const json = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(json?.error?.message ?? `Anthropic request failed with ${response.status}`);
+      if (!response.ok) throw providerHttpError("Anthropic", response.status, json);
       const callTools = (json.content ?? []).filter((b) => b.type === "tool_use").map((b) => b.name);
       this.budgetGuard?.record(json.usage, body.model, {
         channel: context.channel,
@@ -680,7 +724,7 @@ export class AnthropicProvider {
       });
       if (!response.ok) {
         const json = await response.json().catch(() => ({}));
-        throw new Error(json?.error?.message ?? `Anthropic request failed with ${response.status}`);
+        throw providerHttpError("Anthropic", response.status, json);
       }
       if (!isEventStream(response)) {
         const json = await response.json().catch(() => ({}));
@@ -757,7 +801,7 @@ export class AnthropicProvider {
           return true;
         }
         if (type === "error") {
-          throw new Error(payload.error?.message ?? "Anthropic streaming response failed.");
+          throw providerStreamError("Anthropic", payload.error);
         }
       }, idle.bump, this.streamLimits);
       if (!message || !stopped) throw new Error("Anthropic message stream ended before message_stop.");
@@ -951,6 +995,76 @@ function shareTurnSpend(context) {
   if (shared && typeof shared === "object" && Number.isFinite(shared.usd)) return { turnSpend: shared, toolContext: context };
   const turnSpend = { usd: 0 };
   return { turnSpend, toolContext: { ...context, __turnSpend: turnSpend } };
+}
+
+// Bounded retry for a transient model-provider failure (isTransientProviderError):
+// at most three more tries, about 30 s in all, unless the owner stops the
+// turn. A model request has no side effects (tools run only after a response
+// comes back), so retrying it never repeats a tool call.
+export const PROVIDER_RETRY_DELAYS_MS = Object.freeze([2_000, 8_000, 20_000]);
+
+export function providerHttpError(provider, status, json) {
+  const error = new Error(json?.error?.message ?? `${provider} request failed with ${status}`);
+  error.status = status;
+  const type = json?.error?.type ?? json?.error?.code;
+  if (typeof type === "string") error.upstreamType = type;
+  return error;
+}
+
+export function providerStreamError(provider, payloadError) {
+  const error = new Error(payloadError?.message ?? `${provider} streaming response failed.`);
+  const type = payloadError?.type ?? payloadError?.code;
+  if (typeof type === "string") error.upstreamType = type;
+  return error;
+}
+
+function abortableSleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (!(ms > 0) || signal?.aborted) return resolve();
+    const timer = setTimeout(done, ms);
+    function done() { clearTimeout(timer); signal?.removeEventListener?.("abort", done); resolve(); }
+    signal?.addEventListener?.("abort", done, { once: true });
+  });
+}
+
+export async function providerRequest(send, { signal = null, delays = PROVIDER_RETRY_DELAYS_MS, sleep = abortableSleep, onProgress = null, provider = null, model = null, beforeRetry = null } = {}) {
+  const waits = Array.isArray(delays) ? delays : PROVIDER_RETRY_DELAYS_MS;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await send();
+    } catch (error) {
+      if (error && typeof error === "object") {
+        try { error.openagiProviderAttempts = attempt + 1; } catch { /* frozen error */ }
+      }
+      if (signal?.aborted || attempt >= waits.length || !isTransientProviderError(error)) throw error;
+      notifyProgress(onProgress, { stage: "model-retry", provider, model, attempt: attempt + 1, retries: waits.length });
+      await sleep(waits[attempt], signal);
+      if (signal?.aborted) throw error;
+      beforeRetry?.();
+    }
+  }
+}
+
+// The provider failed (after its retries) once this turn had already run
+// tools. Their side effects happened: answer with their receipts, like the
+// input-limit stop, instead of a bare error that reads as "nothing happened"
+// and invites a resend that repeats them. Null: rethrow (nothing ran, the
+// owner stopped the turn, or it is a budget or input-limit stop).
+export function providerFailureStop(error, { provider, model, toolCalls = [], signal = null } = {}) {
+  if (signal?.aborted || !Array.isArray(toolCalls) || toolCalls.length === 0) return null;
+  if (!error || ["OWNER_INTERRUPTED", "INPUT_CONTEXT_TOO_LARGE", "BUDGET_EXCEEDED", "IMAGE_INPUT_UNSUPPORTED"].includes(error.code)) return null;
+  const failure = classifyAgentFailure(error);
+  if (["budget", "stopped", "removed", "input-limit"].includes(failure.code)) return null;
+  const tries = Number(error.openagiProviderAttempts) || 1;
+  const stopReason = `The model provider failed before I could finish this reply (${failure.message.replace(/\.$/, "")}${tries > 1 ? `; tried ${tries} times` : ""}). The tool calls below already ran and their results stand; nothing was retried.`;
+  return {
+    provider,
+    model,
+    id: null,
+    toolCalls,
+    stoppedAtProviderFailure: failure.code,
+    text: turnSpendStopMessage(0, 0, { toolCalls, stopReason })
+  };
 }
 
 const STOP_PROGRESS_MAX = 12;

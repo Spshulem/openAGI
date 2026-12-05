@@ -13,7 +13,7 @@ import { EventEmitter } from "node:events";
 import { attachG2SpeechRelay } from "./integrations/g2-speech-relay.js";
 import { attachDeviceModelRelay, deviceModelHub } from "./device-model-relay.js";
 import { attachVoiceRelay } from "./voice/relay.js";
-import { createVoiceSessionFactory, voiceEnabled } from "./voice/broker.js";
+import { createVoiceSessionFactory, voiceDailyCapUsd, voiceEnabled, voiceModel } from "./voice/broker.js";
 import { G2Proactive } from "./g2-proactive.js";
 import { G2Requests } from "./g2-requests.js";
 import { EvenAIAgent, G2LiveCues } from "./integrations/g2-agent.js";
@@ -30,10 +30,23 @@ import { createVocaleoRoute } from "./vocaleo-routes.js";
 import { vocaleoUi } from "./vocaleo-ui.js";
 import { createFleetRoute, resolveFleetRequestActor } from "./fleet/routes.js";
 import { createFleetCapability } from "./fleet/remote.js";
+import { CodingStore } from "./coding/store.js";
+import { createCodingRoute } from "./coding/routes.js";
+import { CODING_IMPORT_CAPABILITY_ID, createCodingImportCapability } from "./coding/remote-import.js";
+import { discoverCodexWriterLocksSync } from "./coding/importers/codex.js";
+import { readLiveClaudePeers } from "./coding/importers/claude.js";
+import { CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability } from "./coding/git-diff.js";
+import { WriterLeaseManager } from "./coding/leases.js";
+import { CodingApprovalStore } from "./coding/approvals.js";
+import { CodingWriteRouter } from "./coding/write-router.js";
+import { CodingChatQueue } from "./coding/queue.js";
+import { PaseoStreamBridge } from "./coding/paseo-stream.js";
+import { CODING_DIRECT_CAPABILITY_ID, DirectRunnerManager, createCodingDirectCapability } from "./coding/direct-runner/index.js";
 import { createHubProactiveGuard, isProactiveSupervisorText, latestProactiveMessageAtMs } from "./fleet/proactive-gate.js";
 import { DEFAULTS as FLEET_DEFAULTS, isThreadKey } from "./fleet/contracts.js";
-import { resolveQuietTimeZone } from "./fleet/notify.js";
+import { isQuietHour, resolveQuietTimeZone } from "./fleet/notify.js";
 import { fleetPage } from "./fleet/page.js";
+import { mountSupervisorActivity, supervisorActivityMarkup, supervisorActivityStyles } from "./fleet/activity-panel.js";
 import { resolveDataDir } from "./data-dir.js";
 import { readJsonFile, writeJsonAtomic, writeTextAtomic } from "./file-utils.js";
 import { applyPersona, personaPath } from "./persona.js";
@@ -184,7 +197,143 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     };
   };
   const vocaleoRoute = createVocaleoRoute({ runtime, dataDir, client: options.vocaleoClient ?? runtime.vocaleo ?? new VocaleoClient({ dataDir }) });
-  const fleetRoute = createFleetRoute({ supervisor: runtime.fleetSupervisor, dataDir });
+  const fleetRoute = createFleetRoute({ supervisor: runtime.fleetSupervisor, pendingActions: runtime.pendingActions, dataDir });
+  let codingStore = options.codingStore ?? null;
+  let codingLeases = null;
+  let codingApprovals = null;
+  let codingWriteRouter = null;
+  let codingChatQueue = null;
+  let codingPaseoBridge = null;
+  let codingDirectRunner = null;
+  const getCodingStore = () => {
+    if (!codingStore) {
+      codingStore = new CodingStore({ dataDir, ...(options.codingStoreOptions ?? {}) });
+    }
+    return codingStore;
+  };
+  const getCodingLeases = () => {
+    if (!codingLeases) codingLeases = new WriterLeaseManager({ dir: path.join(getCodingStore().dir, "leases") });
+    return codingLeases;
+  };
+  const getCodingApprovals = () => {
+    if (!codingApprovals) {
+      codingApprovals = new CodingApprovalStore({
+        dir: path.join(getCodingStore().dir, "approvals"),
+        onEvent: (ev, payload) => events.emit(ev, payload)
+      });
+    }
+    return codingApprovals;
+  };
+  const getCodingPaseoBridge = () => {
+    if (!codingPaseoBridge) {
+      const fleetPaseo = runtime.fleetSupervisor?.config?.paseo ?? null;
+      const paseoUrl = options.codingPaseoUrl
+        ?? fleetPaseo?.url
+        ?? process.env.OPENAGI_PASEO_URL
+        ?? process.env.PASEO_URL
+        ?? null;
+      const paseoPassword = options.codingPaseoPassword
+        ?? fleetPaseo?.password
+        ?? process.env.OPENAGI_PASEO_PASSWORD
+        ?? process.env.PASEO_PASSWORD
+        ?? null;
+      if (paseoUrl || options.codingPaseoClientFactory) {
+        codingPaseoBridge = new PaseoStreamBridge({
+          store: getCodingStore(),
+          approvalStore: getCodingApprovals(),
+          hostNodeId: localIdentity?.nodeId ?? "local",
+          serverId: options.codingPaseoServerId
+            ?? options.codingImporterOptions?.roots?.paseoServerId
+            ?? localIdentity?.nodeId
+            ?? "local",
+          url: paseoUrl ?? "ws://127.0.0.1:6767/ws",
+          password: paseoPassword,
+          clientFactory: options.codingPaseoClientFactory ?? null,
+          onEvent: (ev, payload) => events.emit(ev, payload)
+        });
+      }
+    }
+    return codingPaseoBridge;
+  };
+  const getCodingDirectRunner = () => {
+    if (!codingDirectRunner) {
+      codingDirectRunner = new DirectRunnerManager({
+        store: getCodingStore(),
+        approvalStore: getCodingApprovals(),
+        dataDir,
+        localHostNodeId: () => localIdentity.nodeId,
+        nodeDispatch: (nodeId, capability, operation, payload, opts) => nodeControlBroker.dispatch(nodeId, capability, operation, payload, opts),
+        onEvent: (ev, payload) => events.emit(ev, payload),
+        ...(options.codingDirectOptions ?? {})
+      });
+    }
+    return codingDirectRunner;
+  };
+  const getCodingWriteRouter = () => {
+    if (!codingWriteRouter) {
+      const bridge = getCodingPaseoBridge();
+      const runners = {
+        direct: getCodingDirectRunner().asWriteRunner(),
+        ...(bridge ? { paseo: bridge.asWriteRunner() } : {}),
+        ...(options.codingRunners ?? {})
+      };
+      codingWriteRouter = new CodingWriteRouter({
+        store: getCodingStore(),
+        leaseManager: getCodingLeases(),
+        runners,
+        isHostOnline: options.codingIsHostOnline ?? ((hostNodeId) => {
+          if (!hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId) return true;
+          if (typeof nodeControlBroker.lastSeen === "function") {
+            return nodeControlBroker.lastSeen(hostNodeId)?.online === true;
+          }
+          return true;
+        }),
+        isDirectory: options.codingIsDirectory ?? (async (cwd, hostNodeId) => {
+          const isLocal = !hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId;
+          if (isLocal) {
+            try { return Boolean(cwd) && fsSync.statSync(cwd).isDirectory(); } catch { return false; }
+          }
+          const res = await nodeControlBroker.dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "check_writer_locks", { cwd });
+          return res?.cwdExists === true;
+        }),
+        readCodexWriterLocks: options.codingReadCodexWriterLocks ?? (async (hostNodeId) => {
+          const isLocal = !hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId;
+          if (isLocal) {
+            if (options.codingImporterOptions?.writerLocks !== undefined) {
+              return options.codingImporterOptions.writerLocks;
+            }
+            return discoverCodexWriterLocksSync(options.codingImporterOptions?.roots?.codexHome);
+          }
+          const res = await nodeControlBroker.dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "check_writer_locks", {});
+          return new Set(Array.isArray(res?.codexLocks) ? res.codexLocks : []);
+        }),
+        readClaudeLivePeers: options.codingReadClaudeLivePeers ?? (async (hostNodeId) => {
+          const isLocal = !hostNodeId || hostNodeId === "local" || hostNodeId === localIdentity.nodeId;
+          if (isLocal) {
+            const claudeHome = options.codingImporterOptions?.roots?.claudeHome
+              ?? (process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"));
+            return readLiveClaudePeers(claudeHome, [], options.codingImporterOptions?.isPidAlive);
+          }
+          const res = await nodeControlBroker.dispatch(hostNodeId, CODING_IMPORT_CAPABILITY_ID, "check_writer_locks", {});
+          return new Map(Object.entries(res?.claudePeers ?? {}));
+        }),
+        onEvent: (ev, payload) => events.emit(ev, payload)
+      });
+    }
+    return codingWriteRouter;
+  };
+  const getCodingChatQueue = () => {
+    if (!codingChatQueue) {
+      codingChatQueue = new CodingChatQueue({
+        dir: path.join(getCodingStore().dir, "queues"),
+        writeRouter: getCodingWriteRouter(),
+        authorizeSender: (spec) => Boolean(mintQueuedPrincipal(spec)),
+        onChange: (payload) => events.emit("coding-queue", payload)
+      });
+      codingChatQueue.restoreOnBoot({ autoDrain: true });
+    }
+    return codingChatQueue;
+  };
   const nodeRegistry = options.nodeRegistry ?? new NodeRegistry({ dir: options.nodesDir ?? path.join(dataDir, "nodes") });
   const nodeEnrollment = options.nodeEnrollment
     ?? new NodeEnrollmentCodes({ platforms: [EVEN_G2_PLATFORM, MOBILE_PLATFORM] });
@@ -210,6 +359,60 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     getOrigin: () => getPublicUrl() ? new URL(getPublicUrl()).origin : `http://127.0.0.1:${server.address()?.port ?? port}` });
   const nodeControlBroker = options.nodeControlBroker ?? new NodeControlBroker(options.nodeControlOptions);
   const localIdentity = readOrCreateIdentity(dataDir);
+  const lazyCodingStore = new Proxy({}, {
+    get(_target, prop) {
+      const target = getCodingStore();
+      const value = target[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    }
+  });
+  const codingRoute = createCodingRoute({
+    store: lazyCodingStore,
+    dataDir,
+    leaseManager: {
+      get: (...a) => getCodingLeases().get(...a),
+      acquire: (...a) => getCodingLeases().acquire(...a),
+      renew: (...a) => getCodingLeases().renew(...a),
+      assertValid: (...a) => getCodingLeases().assertValid(...a),
+      release: (...a) => getCodingLeases().release(...a),
+      listActive: (...a) => getCodingLeases().listActive(...a),
+      get defaultTtlMs() { return getCodingLeases().defaultTtlMs; },
+      get now() { return getCodingLeases().now; }
+    },
+    approvalStore: {
+      list: (...a) => getCodingApprovals().list(...a),
+      resolve: (...a) => getCodingApprovals().resolve(...a),
+      invalidateByIds: (...a) => getCodingApprovals().invalidateByIds(...a),
+      invalidateForChat: (...a) => getCodingApprovals().invalidateForChat(...a)
+    },
+    writeRouter: {
+      hasRunner: (...a) => getCodingWriteRouter().hasRunner(...a),
+      sendTurn: (...a) => getCodingWriteRouter().sendTurn(...a),
+      interruptActiveTurn: (...a) => getCodingWriteRouter().interruptActiveTurn(...a)
+    },
+    chatQueue: {
+      list: (...a) => getCodingChatQueue().list(...a),
+      enqueue: (...a) => getCodingChatQueue().enqueue(...a),
+      holdForEdit: (...a) => getCodingChatQueue().holdForEdit(...a),
+      edit: (...a) => getCodingChatQueue().edit(...a),
+      remove: (...a) => getCodingChatQueue().remove(...a),
+      sendNow: (...a) => getCodingChatQueue().sendNow(...a),
+      drain: (...a) => getCodingChatQueue().drain(...a)
+    },
+    directRunner: {
+      status: (...a) => getCodingDirectRunner().status(...a),
+      startChat: (...a) => getCodingDirectRunner().startChat(...a)
+    },
+    nodeDispatch: (nodeId, capability, operation, payload, opts) => nodeControlBroker.dispatch(nodeId, capability, operation, payload, opts),
+    localHostNodeId: () => localIdentity.nodeId,
+    importerOptions: () => options.codingImporterOptions ?? {},
+    failoverCallbacks: () => {
+      if (typeof options.codingFailoverCallbacks === "function") return options.codingFailoverCallbacks();
+      if (options.codingFailoverCallbacks && typeof options.codingFailoverCallbacks === "object") return options.codingFailoverCallbacks;
+      const bridge = getCodingPaseoBridge();
+      return bridge ? bridge.createFailoverCallbacks() : {};
+    }
+  });
   const nodeReconnect = options.nodeReconnect ?? new NodeReconnectManager({
     mainNodeId: localIdentity.nodeId,
     nodeRegistry
@@ -514,6 +717,9 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
   events.on("computer-use", (data) => broadcast("computer-use", data));
   events.on("outreach", (data) => broadcast("outreach", data));
   events.on("outreach-resolved", (data) => broadcast("outreach-resolved", data));
+  events.on("coding-event", (data) => broadcast("coding-event", data));
+  events.on("coding-queue", (data) => broadcast("coding-queue", data));
+  events.on("coding-approval", (data) => broadcast("coding-approval", data));
   events.on("outreach-updated", (data) => broadcast("outreach-updated", data));
   events.on("coding-agents", (data) => broadcast("coding-agents", data));
   events.on("fleet", (data) => broadcast("fleet", data));
@@ -956,11 +1162,27 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
     }
   };
   let localFilesNode = null;
+  let codingImportCapability = null;
+  let codingDirectCapability = null;
   const activeNodeCapabilityProviders = () => {
     const providers = new Map();
     if (mobileProfile) return providers;
     if (codingNodeEnabledHere()) {
       providers.set(CODING_CAPABILITY, codingNodeProvider());
+      codingImportCapability ??= createCodingImportCapability({
+        hostNodeId: localIdentity.nodeId,
+        ...(options.codingImporterOptions ?? {})
+      });
+      providers.set(CODING_IMPORT_CAPABILITY_ID, codingImportCapability);
+      providers.set(CODING_DIFF_CAPABILITY_ID, createCodingDiffCapability({
+        hostNodeId: localIdentity.nodeId
+      }));
+      codingDirectCapability ??= createCodingDirectCapability({
+        hostNodeId: localIdentity.nodeId,
+        dataDir,
+        ...(options.codingDirectOptions ?? {})
+      });
+      providers.set(CODING_DIRECT_CAPABILITY_ID, codingDirectCapability);
       if (process.platform === "darwin") providers.set("self-fix", selfFixProvider);
     }
     if (process.env.OPENAGI_FLEET_SUPERVISOR === "1" && !process.env.OPENAGI_FLEET_NODE && runtime.fleetSupervisor) {
@@ -1301,11 +1523,26 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       // Setup wizard handlers — work both during first-run (auth-bypassed)
       // and after-auth (so users can re-edit env from the dashboard's Settings).
       if (method === "GET" && pathname === "/setup") {
-        // Re-runs prefill from the live env: the existing auth token is
-        // KEPT (a re-run used to silently rotate it on save), provider/
-        // model/budget show their current values, and already-set secrets
-        // get a "saved" marker instead of looking unconfigured.
-        return sendHtml(res, 200, (url.searchParams.get("advanced") === "1" ? renderAdvancedWizard : renderWizard)({ existingEnv: process.env }), extraCookies);
+        // Re-runs prefill from live env AND persisted Supervisor preferences so
+        // reopening /setup to change a model never overwrites choices made in
+        // the web or Mac controls. Recommended defaults apply to fresh setup.
+        let existingFleet = null;
+        if (!setupActive) {
+          try {
+            if (typeof runtime.fleetSupervisor?.getState === "function") {
+              const fleetState = runtime.fleetSupervisor.getState();
+              existingFleet = { mode: fleetState?.mode ?? null, preferences: fleetState?.preferences ?? null };
+            } else if (dataDir) {
+              const fleetDir = path.join(dataDir, "fleet");
+              if (fsSync.existsSync(path.join(fleetDir, "state.json"))) {
+                const { FleetStore } = await import("./fleet/store.js");
+                const fleetStore = new FleetStore({ dir: fleetDir });
+                existingFleet = { mode: fleetStore.mode, preferences: fleetStore.preferences() };
+              }
+            }
+          } catch { /* fallback to existingEnv */ }
+        }
+        return sendHtml(res, 200, (url.searchParams.get("advanced") === "1" ? renderAdvancedWizard : renderWizard)({ existingEnv: process.env, existingFleet }), extraCookies);
       }
       if (method === "GET" && pathname === "/setup/status") {
         return sendJson(res, 200, { onDevice: Boolean(deviceModelHub.connected && deviceModelHub.info && deviceModelHub.info.model !== "unavailable"), availability: deviceModelHub.connected ? deviceModelHub.info?.availability ?? "connecting" : "disconnected" });
@@ -1348,24 +1585,45 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             if (["true", "1", "yes", "on"].includes(rawAuto)) wizardAutoApprove = true;
             else if (["false", "0", "no", "off"].includes(rawAuto)) wizardAutoApprove = false;
           }
-          if (wizardFleetMode || wizardAutoApprove !== null) {
+          const { CADENCE_MODES, DEFAULT_NUDGE_MODES, applyPreferencePatch, parseAutoSlicesEnv } = await import("./fleet/preferences.js");
+          const wizardAutoSlices = body.OPENAGI_SUPERVISOR_AUTO_SLICES !== undefined
+            ? parseAutoSlicesEnv(body.OPENAGI_SUPERVISOR_AUTO_SLICES)
+            : null;
+          const rawCadence = body.OPENAGI_SUPERVISOR_CADENCE !== undefined
+            ? String(body.OPENAGI_SUPERVISOR_CADENCE).trim().toLowerCase()
+            : "";
+          const wizardCadence = CADENCE_MODES.includes(rawCadence) ? rawCadence : null;
+          const rawNudges = body.OPENAGI_SUPERVISOR_NUDGES !== undefined
+            ? String(body.OPENAGI_SUPERVISOR_NUDGES).trim().toLowerCase()
+            : "";
+          const wizardNudges = DEFAULT_NUDGE_MODES.includes(rawNudges) ? rawNudges : null;
+          const prefPatch = {};
+          if (wizardAutoApprove !== null) prefPatch.autoApprove = wizardAutoApprove;
+          if (wizardAutoSlices) prefPatch.autoSlices = wizardAutoSlices;
+          if (wizardCadence) prefPatch.cadence = wizardCadence;
+          if (wizardNudges) prefPatch.defaultPermittedNudges = wizardNudges;
+          const hasPrefPatch = Object.keys(prefPatch).length > 0;
+          if (wizardFleetMode || hasPrefPatch) {
             if (runtime.fleetSupervisor) {
               if (wizardFleetMode && typeof runtime.fleetSupervisor.setMode === "function") {
                 await Promise.resolve(runtime.fleetSupervisor.setMode(wizardFleetMode, { syncAutoApprove: wizardAutoApprove === null }));
               }
-              if (wizardAutoApprove !== null && typeof runtime.fleetSupervisor.updatePreferences === "function") {
-                await Promise.resolve(runtime.fleetSupervisor.updatePreferences({ autoApprove: wizardAutoApprove }));
+              if (hasPrefPatch && typeof runtime.fleetSupervisor.updatePreferences === "function") {
+                await Promise.resolve(runtime.fleetSupervisor.updatePreferences(prefPatch));
               }
             } else if (dataDir) {
-              const [{ FleetStore }, { applyPreferencePatch }] = await Promise.all([
-                import("./fleet/store.js"),
-                import("./fleet/preferences.js")
-              ]);
+              const { FleetStore } = await import("./fleet/store.js");
               const fleetStore = new FleetStore({ dir: path.join(dataDir, "fleet") });
               if (wizardFleetMode) fleetStore.setMode(wizardFleetMode);
-              if (wizardAutoApprove !== null) {
-                fleetStore.savePreferences(applyPreferencePatch(fleetStore.preferences(), { autoApprove: wizardAutoApprove }));
+              if (hasPrefPatch) {
+                fleetStore.savePreferences(applyPreferencePatch(fleetStore.preferences(), prefPatch));
               }
+            }
+          }
+          if (body.OPENAGI_VOICE !== undefined) {
+            const rawVoice = String(body.OPENAGI_VOICE).trim().toLowerCase();
+            if (["0", "false", "no", "off"].includes(rawVoice)) {
+              voiceRelay?.disconnectAll?.("Voice was turned off during setup.");
             }
           }
           const { createModelProvider } = await import("./model-provider.js");
@@ -1957,10 +2215,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           return sendJson(res, 409, { error: "node must heartbeat before polling for control work" });
         }
         const timeoutMs = Math.max(1, Math.min(25_000, Number(body.timeoutMs) || 20_000));
-        const command = await nodeControlBroker.poll(body.nodeId, body.capabilities, {
+        const pollPromise = nodeControlBroker.poll(body.nodeId, body.capabilities, {
           timeoutMs,
           revocationsOnly: body.revocationsOnly === true
         });
+        codingChatQueue?.notifyHostOnline?.(body.nodeId);
+        const command = await pollPromise;
         return sendJson(res, 200, { command });
       }
       if (method === "POST" && pathname === "/nodes/control/result") {
@@ -3801,6 +4061,20 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           authEnabled: Boolean(authToken)
         });
       };
+      if (pathname.startsWith("/coding/api/")) {
+        res.setHeader("Cache-Control", "no-store");
+        const codingActor = resolveRequestActor();
+        const codingPrincipalSpec = (mobileNodeRoute && nodeScopedAuth && requestNodeId)
+          ? { via: "phone", nodeId: requestNodeId }
+          : ((ownerProxyRoute && requestNodeId)
+              ? { via: "owner", nodeId: requestNodeId }
+              : { via: "owner", nodeId: null });
+        const result = await codingRoute(method, pathname, url, () => readJsonLimited(req, 256 * 1024), {
+          actor: codingActor.by,
+          principal: codingPrincipalSpec
+        });
+        return sendJson(res, result.status, result.body);
+      }
       if (pathname.startsWith("/fleet/api/")) {
         res.setHeader("Cache-Control", "no-store");
         const acceptsImages = method === "POST" && (
@@ -3834,9 +4108,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       }
       if (method === "GET" && pathname === "/outreach/config") {
         const c = runtime.outreachConfig;
+        const fleet = runtime.fleetSupervisor;
+        const now = new Date(proactiveNow());
+        const timeZone = options.proactiveTimeZone ?? resolveQuietTimeZone(runtime, fleet?.config);
+        const quietNow = isQuietHour(now, c?.quietHours, timeZone)
+          || isQuietHour(now, fleet?.proactiveQuietHours ?? fleet?.config?.notify?.quietHours ?? fleet?.config?.limits?.quietHours, timeZone);
         return sendJson(res, 200, c
-          ? { enabled: c.enabled, destination: c.destination, cadenceHours: c.cadenceHours, quietHours: c.quietHours, stalledDays: c.stalledDays }
-          : { enabled: false });
+          ? { enabled: c.enabled, destination: c.destination, cadenceHours: c.cadenceHours, quietHours: c.quietHours, stalledDays: c.stalledDays, quietNow }
+          : { enabled: false, quietNow });
       }
       if (method === "POST" && pathname.startsWith("/outreach/") && pathname.endsWith("/act")) {
         const id = decodeURIComponent(pathname.slice("/outreach/".length, -"/act".length));
@@ -4019,6 +4298,49 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
           if (activeNodeCapabilityProviders().size === 0) await stopNodeControlWorker();
         }
         return sendJson(res, 200, { enabled: enable, tools: enable ? "registered" : "unregistered" });
+      }
+      const voiceStatusPayload = () => {
+        const cap = voiceDailyCapUsd();
+        const openaiConfigured = Boolean(String(process.env.OPENAI_API_KEY ?? "").trim());
+        const enabled = voiceEnabled();
+        return {
+          ok: true,
+          enabled,
+          model: voiceModel(),
+          dailyCapUsd: Number.isFinite(cap) ? cap : null,
+          openaiConfigured,
+          activeSessions: voiceRelay?.active?.()?.length ?? 0,
+          sharedAcrossNodes: true,
+          warning: enabled && !openaiConfigured
+            ? "Voice is enabled, but OPENAI_API_KEY is not configured on the hub yet."
+            : null
+        };
+      };
+      if (method === "GET" && pathname === "/voice/status") {
+        return sendJson(res, 200, voiceStatusPayload());
+      }
+      if (method === "POST" && pathname === "/voice/toggle") {
+        // Flip OPENAGI_VOICE on or off on the hub without a daemon restart.
+        // Shared across every paired Mac, phone, and G2 device via routeMainData.
+        const forwardedActor = String(req.headers["x-openagi-forwarded-actor"] ?? "").trim();
+        if (req.headers["x-openagi-agent-id"] || req.headers["x-openagi-session"] || /^(?:agent|session):/i.test(forwardedActor)) {
+          return sendJson(res, 403, { error: "owner_only", message: "Only the owner can change hub voice settings." });
+        }
+        const body = await readJsonLimited(req, 4 * 1024).catch(() => null);
+        if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.enable !== "boolean") {
+          return sendJson(res, 400, { error: "invalid_body", message: "Expected { enable: boolean }." });
+        }
+        const enable = body.enable;
+        const { saveEnv } = await import("./setup-wizard.js");
+        if (enable) {
+          saveEnv({ dataDir, values: { OPENAGI_VOICE: "1" } });
+          process.env.OPENAGI_VOICE = "1";
+        } else {
+          saveEnv({ dataDir, values: {}, clear: ["OPENAGI_VOICE"] });
+          delete process.env.OPENAGI_VOICE;
+          voiceRelay?.disconnectAll?.("Voice was turned off on the hub.");
+        }
+        return sendJson(res, 200, voiceStatusPayload());
       }
       if (method === "POST" && pathname.startsWith("/computer-use/sessions/") && pathname.endsWith("/abort")) {
         const id = decodeURIComponent(pathname.slice("/computer-use/sessions/".length, -"/abort".length));
@@ -4398,7 +4720,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (method === "PATCH" && pathname.match(/^\/drafts\/[^/]+$/)) {
         if (!runtime.drafts?.edit) return sendJson(res, 503, { error: "no draft store" });
         const id = decodeURIComponent(pathname.split("/")[2]);
-        const body = await readJson(req).catch(() => ({}));
+        const body = await readJson(req).catch(() => null);
+        if (!checkDraftBodyRevision(res, runtime.drafts.get?.(id), body)) return;
         const draft = runtime.drafts.edit(id, body);
         return draft ? sendJson(res, 200, draft) : sendJson(res, 404, { error: "unknown or already-resolved draft" });
       }
@@ -4407,6 +4730,8 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         const parts = pathname.split("/");
         const id = decodeURIComponent(parts[2]);
         const action = parts[3];
+        const body = await readJsonLimited(req, 4096).catch(() => null);
+        if (!checkDraftBodyRevision(res, runtime.drafts.get?.(id), body)) return;
         const draft = action === "approve" ? runtime.drafts.approve(id) : runtime.drafts.discard(id);
         return draft ? sendJson(res, 200, draft) : sendJson(res, 404, { error: "unknown or already-resolved draft" });
       }
@@ -4427,12 +4752,14 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       if (method === "POST" && pathname.match(/^\/drafts\/[^/]+\/stop-asking$/)) {
         if (!runtime.drafts?.get || !runtime.drafts?.discard) return sendJson(res, 503, { error: "no draft store" });
         const id = decodeURIComponent(pathname.split("/")[2]);
+        const body = await readJsonLimited(req, 4096).catch(() => null);
         // Read BEFORE discarding: discard() returns null for an already-resolved
         // draft, and the taskId on the stored record is the only way to know
         // what to retire in that case. A second client discarding the same row
         // must not cost the user their "stop asking".
         const existing = runtime.drafts.get(id);
         if (!existing) return sendJson(res, 404, { error: "unknown draft" });
+        if (!checkDraftBodyRevision(res, existing, body)) return;
         const resolved = runtime.drafts.discard(id);
         const retirement = retireGeneratingTask(runtime, existing.taskId ?? null, { draftId: id });
         return sendJson(res, 200, {
@@ -4451,11 +4778,12 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         if (!runtime.drafts?.get) return sendJson(res, 503, { error: "no draft store" });
         if (!runtime.channels?.deliver) return sendJson(res, 503, { error: "no outbound channels" });
         const id = decodeURIComponent(pathname.split("/")[2]);
+        const body = await readJson(req).catch(() => null);
         const draft = runtime.drafts.get(id);
         if (!draft) return sendJson(res, 404, { error: "unknown draft" });
         if (draft.status === "sent") return sendJson(res, 409, { error: "draft already sent" });
         if (draft.status === "discarded") return sendJson(res, 409, { error: "draft was discarded" });
-        const body = await readJson(req).catch(() => ({}));
+        if (!checkDraftBodyRevision(res, draft, body)) return;
         const channel = body.channel;
         const target = body.target ?? draft.recipient;
         if (channel !== "telegram") {
@@ -4941,8 +5269,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
 
   // WSS /nodes/voice (off unless OPENAGI_VOICE=1): owner, phone and G2 voice
   // into one Realtime session per device; the OpenAI key stays here.
+  // Paired workers transparently proxy /nodes/voice to main so one hub toggle
+  // and OpenAI key serve every paired device.
   const voiceSessions = options.voiceSessionFactory ?? createVoiceSessionFactory({ runtime });
-  const voiceRelay = attachVoiceRelay({ nodeRegistry, getAuthToken, createSession: (params, io) => voiceSessions.create(params, io) });
+  const voiceRelay = attachVoiceRelay({
+    nodeRegistry,
+    getAuthToken,
+    getMainPairing: () => (mobileProfile ? null : readNodeConfig(dataDir)),
+    allowInsecureRemote: allowInsecureNodeRelay,
+    createSession: (params, io) => voiceSessions.create(params, io)
+  });
   // WS /device/model: the phone app's native model bridge (phone-only mode).
   const deviceModelRelay = attachDeviceModelRelay({ getAuthToken });
   const speechRelay = attachG2SpeechRelay(server, { nodeRegistry, getChannel: () => channels?.g2, upgrades: mobileProfile ? [...mobileRefusedUpgrades(), deviceModelRelay] : [voiceRelay, deviceModelRelay] });
@@ -5039,6 +5375,23 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             // daemon as soon as that daemon is listening.
             ensureImessageBridge();
           }
+          // Connect configured Paseo stream bridge immediately on startup (with bounded
+          // retry if Paseo starts after OpenAGI) so live deltas and permission cards
+          // surface without waiting for a write.
+          if (options.codingPaseoAutoConnect !== false) {
+            getCodingPaseoBridge()?.startAutoConnect?.({
+              ...(Number.isFinite(options.codingPaseoRetryDelayMs) ? { retryDelayMs: options.codingPaseoRetryDelayMs } : {})
+            });
+          }
+          // Resume durable coding chat queues persisted prior to restart (marking
+          // previously in-flight items interrupted_by_restart without replaying,
+          // preserving interruption blocks, and draining safely unstarted queued items).
+          try {
+            const codingQueuesDir = path.join(dataDir, "coding", "queues");
+            if (fsSync.existsSync(codingQueuesDir) && fsSync.readdirSync(codingQueuesDir).some((n) => n.endsWith(".json"))) {
+              getCodingChatQueue();
+            }
+          } catch { /* ignore */ }
           const address = server.address();
           const actualPort = typeof address === "object" && address ? address.port : port;
           resolve({ host, port: actualPort, url: `http://${host}:${actualPort}` });
@@ -5075,6 +5428,16 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
         runtime.mcp?.disconnectAll?.().catch(() => {});
         Promise.resolve(channelsStopped)
           .then(() => computerExecutor?.close?.())
+          .catch(() => {})
+          .then(() => Promise.allSettled([
+            Promise.resolve(codingChatQueue?.close?.()),
+            Promise.resolve(codingDirectRunner?.close?.()),
+            Promise.resolve(codingDirectCapability?.close?.())
+          ]))
+          .catch(() => {})
+          .then(() => codingPaseoBridge?.close?.())
+          .catch(() => {})
+          .then(() => codingStore?.close?.())
           .catch(() => {})
           .then(() => stopNodeControlWorker())
           .catch(() => {})
@@ -5378,6 +5741,26 @@ function sendHtml(res, status, value, cookies = []) {
   if (cookies.length) headers["Set-Cookie"] = cookies;
   res.writeHead(status, headers);
   res.end(html);
+}
+
+// A reviewer can have the same draft open on two devices. An older client
+// may omit the revision; a supplied precondition must match before any write.
+function checkDraftBodyRevision(res, draft, body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    sendJson(res, 400, { error: "expected a draft review object" });
+    return false;
+  }
+  if (body.expectedBodyRevision === undefined) return true;
+  const expected = body.expectedBodyRevision;
+  if (!Number.isSafeInteger(expected) || expected < 0) {
+    sendJson(res, 400, { error: "invalid draft body revision" });
+    return false;
+  }
+  if (!draft || draft.bodyRevision !== expected) {
+    sendJson(res, 409, { error: "draft body changed since it was displayed" });
+    return false;
+  }
+  return true;
 }
 
 function sendJson(res, status, value) {
@@ -5947,6 +6330,8 @@ function renderApp() {
     .ok { color: var(--accent); }
     .err { color: var(--err); }
     .empty { color: var(--muted); padding: 16px; text-align: center; }
+
+    ${supervisorActivityStyles}
 
     /* Computer history — a quiet, scan-first timeline based on the native
        desktop history pattern. Capture controls stay honest: this web surface
@@ -8998,24 +9383,58 @@ async function renderNodesOnce({ showLoading = true } = {}) {
 }
 
 async function renderChannels() {
-  const ch = await fetchJson("/channels");
+  const [ch, voice] = await Promise.all([
+    fetchJson("/channels"),
+    fetchJson("/voice/status").catch(() => null)
+  ]);
   const bbWebhookLine = ch.buildBetterWebhook
     ? \`<div class="desc" style="margin-top:6px;">BuildBetter webhook: <code>\${escapeHtml(ch.buildBetterWebhook)}</code> <span class="sub">— paste into BuildBetter to sync calls instantly</span></div>\`
     : (ch.publicUrl ? \`<div class="desc" style="margin-top:6px;" class="sub">BuildBetter webhook: set <code>BUILDBETTER_WEBHOOK_SECRET</code> to enable instant call sync.</div>\` : "");
   const tunnelBlock = ch.publicUrl
     ? \`<div class="card"><div class="name">Public URL</div><div class="desc"><code>\${escapeHtml(ch.publicUrl)}</code></div>\${bbWebhookLine}</div>\`
     : \`<div class="card"><div class="name warn">No public URL</div><div class="desc">Run <code>npm run tunnel</code>, then set <code>OPENAGI_PUBLIC_URL</code> in .openagi/.env and restart.</div></div>\`;
+  const voiceBlock = voice
+    ? \`<div class="card" style="margin-top:12px;">
+        <div class="row between" style="align-items:center; gap:12px;">
+          <div>
+            <div class="name">Hub Voice · \${voice.enabled ? "on" : "off"}</div>
+            <div class="desc">Shared across all paired Macs, phones, and G2 glasses — no restart needed. Model: <code>\${escapeHtml(voice.model ?? "gpt-realtime-2.1")}</code> · OpenAI key: \${voice.openaiConfigured ? "configured" : "missing"}.</div>
+            \${voice.warning ? \`<div class="desc warn" style="margin-top:4px;">\${escapeHtml(voice.warning)}</div>\` : ""}
+          </div>
+          <button id="hubVoiceToggle" class="ui-btn \${voice.enabled ? "" : "ui-btn-ghost"} ui-btn-sm" data-enabled="\${voice.enabled ? "1" : "0"}">\${voice.enabled ? "Turn off" : "Enable hub voice"}</button>
+        </div>
+      </div>\`
+    : "";
   main.innerHTML = \`
     <div class="pane">
       <h2>Channels</h2>
       <p><a href="/connections">Partner messaging, Gmail, Google Calendar &amp; Pebble setup →</a></p>
       \${tunnelBlock}
+      \${voiceBlock}
       <div class="grid two" style="margin-top:12px;">
         <div class="card"><div class="name">Local · \${ch.local?.mode ?? ""}</div><div class="desc">Browser HTTP + SSE.</div></div>
         <div class="card"><div class="name">Telegram</div><div class="desc">\${ch.telegram?.configured ? "configured" : "no token"} · polling: \${ch.telegram?.polling ? "on" : "off"}</div></div>
       </div>
     </div>
   \`;
+  const voiceBtn = document.getElementById("hubVoiceToggle");
+  if (voiceBtn) {
+    voiceBtn.addEventListener("click", async () => {
+      const wasEnabled = voiceBtn.dataset.enabled === "1";
+      const enable = !wasEnabled;
+      voiceBtn.disabled = true;
+      voiceBtn.textContent = enable ? "Enabling…" : "Turning off…";
+      try {
+        await postJson("/voice/toggle", { enable });
+        showToast(enable ? "✓ Hub Voice enabled for all paired devices." : "Hub Voice turned off.", true);
+        await renderChannels();
+      } catch (err) {
+        showToast("Voice toggle failed: " + err.message, false);
+        voiceBtn.disabled = false;
+        voiceBtn.textContent = wasEnabled ? "Turn off" : "Enable hub voice";
+      }
+    });
+  }
 }
 
 async function renderBudget() {
@@ -10302,7 +10721,7 @@ async function renderToday() {
         \${drafts.map((d) => \`
           <li class="ui-card" data-draft="\${escapeHtml(d.id)}" style="padding: var(--space-3);">
             <div style="font-weight:600;">\${draftKindIcon[d.kind] || "📝"} \${escapeHtml(d.title)}\${d.recipient ? \` <span class="ui-meta">→ \${escapeHtml(d.recipient)}</span>\` : ""}</div>
-            <textarea class="ui-input" data-draft-body="\${escapeHtml(d.id)}" rows="6" style="width:100%; margin:var(--space-2) 0; font-family:inherit;">\${escapeHtml(d.body)}</textarea>
+            <textarea class="ui-input" data-draft-body="\${escapeHtml(d.id)}" data-body-revision="\${Number.isSafeInteger(d.bodyRevision) ? d.bodyRevision : ''}" rows="6" style="width:100%; margin:var(--space-2) 0; font-family:inherit;">\${escapeHtml(d.body)}</textarea>
             <div class="ui-meta" style="margin-bottom:6px;">Draft only — nothing has been sent. Approving marks it ready; sending transmits via a real channel.</div>
             <div class="ui-row" style="gap: var(--space-2); flex-wrap:wrap; align-items:center;">
               <button class="ui-btn ui-btn-accent" data-draft-action="approve" data-id="\${escapeHtml(d.id)}">Approve</button>
@@ -10402,30 +10821,41 @@ async function renderToday() {
 
   // Draft review actions. "Save edits" PATCHes the body without resolving;
   // approve/discard resolve. Approving never sends — it only marks ready.
+  function displayedRevision(editor) {
+    const v = editor?.dataset.bodyRevision;
+    return v ? { expectedBodyRevision: Number(v) } : {};
+  }
+  async function saveDraftEditor(id, editor) {
+    if (!editor || editor.value === editor.defaultValue) return;
+    const submitted = editor.value;
+    const result = await fetch("/drafts/" + encodeURIComponent(id), {
+      method: "PATCH", headers: { "content-type": "application/json" }, credentials: "include",
+      body: JSON.stringify({ body: submitted, ...displayedRevision(editor) })
+    });
+    if (result.status === 409) throw new Error("The saved draft changed on another device. Copy your edits before refreshing.");
+    if (!result.ok) throw new Error("Couldn't save your edits. They are still in the editor.");
+    const saved = await result.json();
+    if (Number.isSafeInteger(saved.bodyRevision)) editor.dataset.bodyRevision = String(saved.bodyRevision);
+    editor.defaultValue = submitted;
+    if (editor.value !== submitted) throw new Error("The draft changed while saving. Review it and try again.");
+  }
   main.querySelectorAll("[data-draft-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = btn.getAttribute("data-id");
       const action = btn.getAttribute("data-draft-action");
       const bodyEl = main.querySelector('[data-draft-body="' + id + '"]');
       try {
+        if (action === "save" || action === "approve") await saveDraftEditor(id, bodyEl);
         if (action === "save") {
-          await fetch("/drafts/" + encodeURIComponent(id), {
-            method: "PATCH",
-            headers: { "content-type": "application/json" },
-            credentials: "include",
-            body: JSON.stringify({ body: bodyEl ? bodyEl.value : undefined })
-          });
           showToast("Draft saved.", true);
           return; // keep it in the queue for further edits / approval
         }
-        // Approve persists any in-progress edits first, then resolves.
-        if (action === "approve" && bodyEl) {
-          await fetch("/drafts/" + encodeURIComponent(id), {
-            method: "PATCH", headers: { "content-type": "application/json" }, credentials: "include",
-            body: JSON.stringify({ body: bodyEl.value })
-          });
-        }
-        const resolveRes = await fetch("/drafts/" + encodeURIComponent(id) + "/" + action, { method: "POST", credentials: "include" });
+        const resolveRes = await fetch("/drafts/" + encodeURIComponent(id) + "/" + action, {
+          method: "POST", credentials: "include", headers: { "content-type": "application/json" },
+          body: JSON.stringify(displayedRevision(bodyEl))
+        });
+        if (resolveRes.status === 409) throw new Error("The saved draft changed. Refresh and review it before continuing.");
+        if (!resolveRes.ok) throw new Error("Couldn't update the draft. Check its status before retrying.");
         if (action === "stop-asking") {
           // Report the half that actually happened. The draft is always
           // resolvable; the retirement can be skipped (no generating task, an
@@ -10438,8 +10868,8 @@ async function renderToday() {
         } else {
           showToast(action === "approve" ? "Approved — ready to use." : "Discarded.", true);
         }
-      } catch { showToast("Couldn't update the draft.", false); }
-      renderToday();
+        renderToday();
+      } catch (error) { showToast(error.message || "Couldn't update the draft.", false); }
     });
   });
 
@@ -10455,20 +10885,15 @@ async function renderToday() {
       if (!confirm("Send this draft via " + channel + " to " + target + "? This transmits for real.")) return;
       try {
         // Persist any edits to the body first so we send what's on screen.
-        if (bodyEl) {
-          await fetch("/drafts/" + encodeURIComponent(id), {
-            method: "PATCH", headers: { "content-type": "application/json" }, credentials: "include",
-            body: JSON.stringify({ body: bodyEl.value })
-          });
-        }
+        await saveDraftEditor(id, bodyEl);
         const resp = await fetch("/drafts/" + encodeURIComponent(id) + "/send", {
           method: "POST", headers: { "content-type": "application/json" }, credentials: "include",
-          body: JSON.stringify({ channel, target })
+          body: JSON.stringify({ channel, target, ...displayedRevision(bodyEl) })
         });
-        if (resp.ok) showToast("Sent via " + channel + ".", true);
-        else { const e = await resp.json().catch(() => ({})); showToast("Send failed: " + (e.error || resp.status), false); }
-      } catch { showToast("Send failed.", false); }
-      renderToday();
+        if (!resp.ok) { const e = await resp.json().catch(() => ({})); throw new Error("Send failed: " + (e.error || resp.status)); }
+        showToast("Sent via " + channel + ".", true);
+        renderToday();
+      } catch (error) { showToast(error.message || "Send failed.", false); }
     });
   });
   revealDeepLinkedRecord("draft", "[data-draft]", "draft");
@@ -10680,6 +11105,8 @@ async function renderComputerUse() {
   }
 }
 
+${mountSupervisorActivity.toString()}
+
 async function renderActivity() {
   // The store records individual focus changes. Pull a bounded window large
   // enough to distill into useful ten-minute work periods instead of showing
@@ -10704,6 +11131,8 @@ async function renderActivity() {
           <span class="history-status-pill">Checking…</span>
         </div>
       </section>
+
+      ${supervisorActivityMarkup}
 
       <section class="history-section" aria-labelledby="historyHeading">
         <div class="history-section-header">
@@ -10839,6 +11268,8 @@ async function renderActivity() {
     state.historyObserver.observe($("historyLoadMoreWrap"));
   }
   $("askHistory").addEventListener("click", openHistoryChat);
+  const summary = $("supervisorActivity");
+  if (summary) mountSupervisorActivity(summary, fetchJson, state.supervisorActivity ||= {});
   await Promise.all([reload({ resetLimit: true }), loadStatus()]);
 }
 

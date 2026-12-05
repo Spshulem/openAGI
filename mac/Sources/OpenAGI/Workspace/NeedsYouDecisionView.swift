@@ -367,6 +367,7 @@ struct NeedsYouDecisionSections: View {
       notStated
     } else {
       if let question = d.question { line(question) }
+      let anyOptionHasConsequence = d.options.contains { $0.consequence != nil || $0.adminBypass }
       ForEach(Array(d.options.enumerated()), id: \.offset) { _, option in
         VStack(alignment: .leading, spacing: 1) {
           HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -383,7 +384,7 @@ struct NeedsYouDecisionSections: View {
                 .font(smallFont)
                 .foregroundStyle(WorkspaceTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
-            } else if option.consequence == nil && !option.adminBypass {
+            } else if option.consequence == nil && !option.adminBypass && anyOptionHasConsequence {
               Text("Consequence: Not stated")
                 .font(smallFont.italic())
                 .foregroundStyle(WorkspaceTheme.muted)

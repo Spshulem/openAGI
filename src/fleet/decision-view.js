@@ -34,7 +34,13 @@ const NEGATION_RE = /\b(?:do\s+not|don'?t|does\s+not|should\s+not|shouldn'?t|not
 export function stripEmphasis(text) {
   return asText(text)
     .replace(/\*\*(?=\S)([^*\n]*?\S)\*\*(?!\*)/g, "$1")
-    .replace(/(^|[\s(])__(?=[^\s_])([^_\n]*?[^\s_])__(?=$|[\s.,;:!?)])/gm, "$1$2");
+    .replace(/(^|[\s(])__(?=[^\s_])([^_\n]*?[^\s_])__(?=$|[\s.,;:!?)])/gm, "$1$2")
+    // Orphaned bold markers left behind when a titled bullet or heading is
+    // split across sentences ("** Five calls: D1: ..."), while keeping path
+    // globs like "**/build" intact (those have "/" immediately after "**").
+    .replace(/(^|\n)\*\*[ \t]+(?=\S)/g, "$1")
+    .replace(/([ \t])\*\*[ \t]+(?=\S)/g, "$1")
+    .replace(/(?<=\S)[ \t]+\*\*(?=[ \t]*(?:$|\n))/g, "");
 }
 
 export function iconsToWords(text) {
@@ -266,6 +272,41 @@ export function isAdminBypassOption(label, decisionText = "") {
 
 export const ADMIN_BYPASS_NOTE = "Admin bypass: merges without the required review";
 
+const MULTI_REC_REF_RE = /\b(?:all\s+(?:\d+|two|three|four|five|six|seven|eight)|stated\s+recommendations?|each\s+recommendation|following\s+recommendations?)\b/i;
+
+function extractConcreteRecommendationItems(agentTexts = [], recText = "") {
+  if (!recText || !MULTI_REC_REF_RE.test(recText)) return [];
+  if (/\bD1\s*:/i.test(recText) && /\bD2\s*:/i.test(recText)) return [];
+  const items = [];
+  const seen = new Set();
+  for (const raw of [...agentTexts].reverse()) {
+    const cleaned = stripEmphasis(asText(raw));
+    // Preserve embedded periods (decimals like "0.5 hours", dotted identifiers
+    // like "gmail.modify", filenames/domains) while still ending at sentence
+    // periods (followed by whitespace or end-of-string), semicolons, newlines,
+    // or the next D<n> item marker.
+    const dMatches = [...cleaned.matchAll(/\b(D\d)\s*[:—–-]\s*((?:(?!\bD\d\s*[:—–-])(?:\.(?=\S)|[^;\n.])){4,180})/gi)];
+    if (dMatches.length >= 2) {
+      for (const m of dMatches.slice(0, 6)) {
+        const value = m[2].trim().replace(/[.]+$/, "");
+        const label = `${m[1].toUpperCase()}: ${clamp(value, 110)}`;
+        const key = m[1].toUpperCase();
+        if (!seen.has(key)) { seen.add(key); items.push(label); }
+      }
+      if (items.length >= 2) return items;
+    }
+    const numMatches = [...cleaned.matchAll(/(?:^|\n)\s*(?:[-*•]\s*)?(\d+)\.\s+([^\n]{6,140})/g)];
+    if (numMatches.length >= 2) {
+      for (const m of numMatches.slice(0, 6)) {
+        const key = m[1];
+        if (!seen.has(key)) { seen.add(key); items.push(`${m[1]}. ${clamp(m[2].trim(), 90)}`); }
+      }
+      if (items.length >= 2) return items;
+    }
+  }
+  return items;
+}
+
 export function buildDecisionView({ ctx = null, options = [], recommendation = null, prContext = null, prRef = null, agentTexts = [], itemName = null } = {}) {
   const unknowns = [];
 
@@ -355,13 +396,18 @@ export function buildDecisionView({ ctx = null, options = [], recommendation = n
   if (viewOptions.length && viewOptions.every((o) => !o.consequence)) unknowns.push("Consequences: not stated for any option");
 
   // 4. Recommendation: which option and why.
-  const why = recText && recommendedOption
+  const baseWhy = recText && recommendedOption
     ? (recText.toLowerCase().replace(/[.!]+$/, "") === recommendedOption.label.toLowerCase() ? null : recText)
     : recText;
+  const recItems = extractConcreteRecommendationItems([ctx?.decision, ctx?.status, ...agentTexts], recText || "");
+  const why = baseWhy && recItems.length >= 2
+    ? clamp(`${baseWhy.replace(/[.!?]+$/, "")} — ${recItems.join("; ")}.`, 520)
+    : baseWhy;
   const rec = {
     option: recommendedOption?.value ?? null,
     label: recommendedOption?.label ?? null,
     why: why || null,
+    ...(recItems.length >= 2 ? { items: recItems } : {}),
     unknown: !recText
   };
   if (!recText) unknowns.push("Recommendation: none given");

@@ -5,7 +5,7 @@
 // token or a G2 token. No URL tokens and no provider key from the client.
 //
 // Frames: binary = PCM16 mono at the declared rate (G2 16k, resampled here
-// to 24k); text = JSON control: start {gesture, mode?, focus?}, commit, cancel,
+// to 24k); text = JSON control: start {gesture, mode?, focus?, resumeThread?}, commit, cancel,
 // barge {playedMs?}, playback {itemId, playedMs}, context {focus}, mode {handsFree}, stop.
 // The owner principal is minted only on start with a real gesture (hotkey,
 // mic button, tap); a wake word never opens a session. One session per
@@ -16,8 +16,9 @@ import crypto from "node:crypto";
 import { ownerPrincipal } from "../owner-authority.js";
 import { EVEN_G2_PLATFORM } from "../integrations/g2-channel.js";
 import { MOBILE_PLATFORM } from "../mobile-node.js";
+import { pinnedRemoteOrigin } from "../node-control.js";
 import { createResampler } from "./audio.js";
-import { VOICE_RATE, voiceEnabled } from "./broker.js";
+import { VOICE_RATE, voiceEnabled, voiceWakeWordEnabled } from "./broker.js";
 
 export const VOICE_PATH = "/nodes/voice";
 export const VOICE_PROTOCOL = "openagi-voice";
@@ -27,6 +28,15 @@ const CONTROL_MAX = 4_096;
 const CLIENT_BACKLOG = 512_000;
 const MAX_SESSIONS = 8;
 const START_WAIT_MS = 10_000;
+const PROXY_CONNECT_TIMEOUT_MS = 10_000;
+
+function safeCloseCode(code) {
+  if (!Number.isInteger(code)) return 1000;
+  if (code === 1000 || (code >= 1001 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)) {
+    return code;
+  }
+  return 1000;
+}
 
 function safeEqual(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
@@ -35,18 +45,23 @@ function safeEqual(a, b) {
   return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
 }
 
-// Which device a token belongs to, or null. The owner's bearer is the Mac.
+// Which device a token belongs to, or null. The owner's bearer is the Mac;
+// a paired worker computer may also relay the local owner over its owner-proxy grant.
 export function voiceDevice(token, { nodeRegistry, ownerToken }) {
   if (ownerToken && safeEqual(token, ownerToken)) {
-    return { kind: "owner", key: "owner", nodeId: null, name: "Mac", source: "mac-voice", inputRate: VOICE_RATE, output: "audio", handsFreeAllowed: true };
+    return { kind: "owner", key: "owner", nodeId: null, name: "Mac", source: "mac-voice", inputRate: VOICE_RATE, output: "audio", handsFreeAllowed: true, authVia: "owner" };
+  }
+  const ownerProxy = nodeRegistry?.enrollmentForOwnerProxyToken?.(token);
+  if (ownerProxy?.nodeId && ![MOBILE_PLATFORM, EVEN_G2_PLATFORM].includes(ownerProxy.platform)) {
+    return { kind: "owner", key: `owner:${ownerProxy.nodeId}`, nodeId: ownerProxy.nodeId, name: ownerProxy.name ?? "Mac", source: "mac-voice", inputRate: VOICE_RATE, output: "audio", handsFreeAllowed: true, authVia: "owner-proxy" };
   }
   const enrollment = nodeRegistry?.enrollmentForToken?.(token);
   if (!enrollment?.nodeId) return null;
   if (enrollment.platform === MOBILE_PLATFORM) {
-    return { kind: "phone", key: `node:${enrollment.nodeId}`, nodeId: enrollment.nodeId, name: enrollment.name ?? null, source: "android-voice", inputRate: VOICE_RATE, output: "audio", handsFreeAllowed: true };
+    return { kind: "phone", key: `node:${enrollment.nodeId}`, nodeId: enrollment.nodeId, name: enrollment.name ?? null, source: "android-voice", inputRate: VOICE_RATE, output: "audio", handsFreeAllowed: true, authVia: "node" };
   }
   if (enrollment.platform === EVEN_G2_PLATFORM) {
-    return { kind: "g2", key: `node:${enrollment.nodeId}`, nodeId: enrollment.nodeId, name: enrollment.name ?? null, source: "g2-voice", inputRate: 16000, output: "text", handsFreeAllowed: false };
+    return { kind: "g2", key: `node:${enrollment.nodeId}`, nodeId: enrollment.nodeId, name: enrollment.name ?? null, source: "g2-voice", inputRate: 16000, output: "text", handsFreeAllowed: false, authVia: "node" };
   }
   return null;
 }
@@ -54,17 +69,173 @@ export function voiceDevice(token, { nodeRegistry, ownerToken }) {
 // createSession(params, io) -> { appendAudio, commit, barge, setFocus,
 // setHandsFree, close } (src/voice/broker.js createVoiceSessionFactory).
 export function attachVoiceRelay({ nodeRegistry, getAuthToken = () => null, createSession, env = process.env,
+  getMainPairing = () => null, allowInsecureRemote = false,
   idleMs = 120_000, maxMs = 55 * 60_000, heartbeatMs = 10_000, startWaitMs = START_WAIT_MS } = {}) {
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: MAX_FRAME, handleProtocols: () => VOICE_PROTOCOL });
   const active = new Map();
+  const proxies = new Set();
   const attempts = new Map();
   let closing = false;
 
+  const proxyUpgrade = (req, socket, head, { url, token, pairing, deny }) => {
+    if (req.headers["x-openagi-main-hop"]) return deny(508);
+    const params = [...url.searchParams.keys()];
+    if (params.some((key) => !["rate", "mode"].includes(key)) || params.length !== new Set(params).size) return deny(400);
+    if (url.searchParams.has("rate") && ![16000, 24000].includes(Number(url.searchParams.get("rate")))) return deny(400);
+    if (url.searchParams.has("mode") && !["ptt", "handsfree"].includes(url.searchParams.get("mode"))) return deny(400);
+    let origin;
+    try { origin = pinnedRemoteOrigin(pairing.remote, { allowInsecureRemote }); }
+    catch { return deny(502); }
+    const localOwnerToken = getAuthToken();
+    const isLocalOwner = Boolean(localOwnerToken && safeEqual(token, localOwnerToken));
+    const upstreamToken = isLocalOwner
+      ? ((pairing.nodeEnrollmentConfirmed === true && pairing.ownerProxyToken) || pairing.token || null)
+      : token;
+    if (!upstreamToken || !/^[A-Za-z0-9._~+-]{1,512}$/.test(upstreamToken)) return deny(502);
+    if (proxies.size >= MAX_SESSIONS) return deny(429);
+
+    const upstreamUrl = new URL(url.pathname + url.search, origin);
+    upstreamUrl.protocol = upstreamUrl.protocol === "https:" ? "wss:" : "ws:";
+    let settled = false;
+    let client = null;
+    const upstream = new WebSocket(upstreamUrl.toString(), [VOICE_PROTOCOL, upstreamToken], {
+      perMessageDeflate: false,
+      maxPayload: CLIENT_BACKLOG,
+      headers: { "x-openagi-main-hop": "1" }
+    });
+    const cleanup = (closeUpstream = false, closeClient = false, code = 1000, reason = "") => {
+      clearTimeout(connectTimer);
+      socket.off("close", onSocketAbort);
+      socket.off("error", onSocketAbort);
+      proxies.delete(entry);
+      const safeCode = safeCloseCode(code);
+      const safeReason = String(reason ?? "").slice(0, 120);
+      if (closeUpstream) {
+        if (upstream.readyState === WebSocket.OPEN) {
+          try { upstream.close(safeCode, safeReason); } catch { upstream.terminate(); }
+          const t = setTimeout(() => upstream.terminate(), 1000); t.unref?.();
+        } else {
+          upstream.terminate();
+        }
+      }
+      if (closeClient && client) {
+        if (client.readyState === WebSocket.OPEN) {
+          try { client.close(safeCode, safeReason); } catch { client.terminate(); }
+          const t = setTimeout(() => client.terminate(), 1000); t.unref?.();
+        } else {
+          client.terminate();
+        }
+      }
+    };
+    const entry = {
+      close(reason = "The hub is shutting down.") {
+        const wasSettled = settled;
+        settled = true;
+        if (!wasSettled) deny(503);
+        cleanup(true, true, 1001, reason);
+      }
+    };
+    proxies.add(entry);
+    const onSocketAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup(true, false);
+    };
+    socket.once("close", onSocketAbort);
+    socket.once("error", onSocketAbort);
+    const connectTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      deny(502);
+      cleanup(true, false);
+    }, PROXY_CONNECT_TIMEOUT_MS);
+    connectTimer.unref?.();
+
+    upstream.once("unexpected-response", (_req, response) => {
+      response.resume();
+      if (settled) return;
+      settled = true;
+      const status = Number.isInteger(response.statusCode) && response.statusCode >= 400 && response.statusCode < 600
+        ? response.statusCode : 502;
+      deny(status);
+      cleanup(true, false);
+    });
+    upstream.on("error", () => {
+      if (!settled) {
+        settled = true;
+        deny(502);
+        cleanup(true, false);
+      } else {
+        cleanup(true, true, 1011, "Main voice connection interrupted.");
+      }
+    });
+    upstream.once("close", () => {
+      if (!settled) {
+        settled = true;
+        deny(502);
+        cleanup(false, false);
+      }
+    });
+    upstream.once("open", () => {
+      if (settled || closing || socket.destroyed) {
+        settled = true;
+        cleanup(true, false);
+        return;
+      }
+      settled = true;
+      clearTimeout(connectTimer);
+      socket.off("close", onSocketAbort);
+      socket.off("error", onSocketAbort);
+      try {
+        wss.handleUpgrade(req, socket, head, (wsClient) => {
+          client = wsClient;
+          if (upstream.readyState !== WebSocket.OPEN) {
+            cleanup(false, true, 1011, "Main voice connection closed.");
+            return;
+          }
+          wsClient.on("message", (data, binary) => {
+            if (upstream.readyState !== WebSocket.OPEN) return;
+            const size = typeof data === "string" ? Buffer.byteLength(data) : data.length;
+            if (upstream.bufferedAmount + size > CLIENT_BACKLOG * 2) {
+              cleanup(true, true, 1011, "Voice upload backed up.");
+              return;
+            }
+            upstream.send(data, { binary });
+          });
+          upstream.on("message", (data, binary) => {
+            if (wsClient.readyState !== WebSocket.OPEN) return;
+            const size = typeof data === "string" ? Buffer.byteLength(data) : data.length;
+            if (wsClient.bufferedAmount + size > CLIENT_BACKLOG * 2) {
+              cleanup(true, true, 1011, "Voice stream backed up.");
+              return;
+            }
+            wsClient.send(data, { binary });
+          });
+          wsClient.on("close", (code, reason) => cleanup(true, false, code, reason?.toString?.() ?? ""));
+          wsClient.on("error", () => cleanup(true, false, 1011, "Voice client disconnected."));
+          upstream.on("close", (code, reason) => cleanup(false, true, code, reason?.toString?.() ?? ""));
+        });
+      } catch {
+        socket.destroy();
+        cleanup(true, false);
+      }
+    });
+  };
+
   const upgrade = (req, socket, head) => {
-    const deny = (status) => socket.end(`HTTP/1.1 ${status} Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    const deny = (status) => {
+      if (!socket.destroyed) socket.end(`HTTP/1.1 ${status} Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    };
     let url;
     try { url = new URL(req.url, "http://localhost"); } catch { return deny(400); }
     if (url.pathname !== VOICE_PATH) return deny(404);
+    const pairing = getMainPairing?.();
+    if (pairing?.remote) {
+      if (closing || req.method !== "GET") return deny(503);
+      const protocols = String(req.headers["sec-websocket-protocol"] ?? "").split(",").map((value) => value.trim());
+      if (protocols.length !== 2 || protocols[0] !== VOICE_PROTOCOL || !/^[A-Za-z0-9._~+-]{1,512}$/.test(protocols[1])) return deny(403);
+      return proxyUpgrade(req, socket, head, { url, token: protocols[1], pairing, deny });
+    }
     // Off unless OPENAGI_VOICE=1: the route does not exist.
     if (!voiceEnabled(env)) return deny(404);
     if (closing || req.method !== "GET") return deny(503);
@@ -96,6 +267,7 @@ export function attachVoiceRelay({ nodeRegistry, getAuthToken = () => null, crea
   };
 
   function stillAuthorized(device, token) {
+    if (device.authVia === "owner-proxy") return Boolean(nodeRegistry?.authenticateOwnerProxy?.(device.nodeId, token));
     if (device.kind === "owner") return safeEqual(token, getAuthToken() ?? "");
     return Boolean(nodeRegistry?.authenticate?.(device.nodeId, token));
   }
@@ -153,15 +325,26 @@ export function attachVoiceRelay({ nodeRegistry, getAuthToken = () => null, crea
 
     async function start(control) {
       if (session || starting) return fail("Voice session already started.");
-      if (control.gesture === "wake") return fail("A wake word never opens a voice session; use the hotkey, mic button or a tap.", "gesture");
-      if (!GESTURES.has(control.gesture)) return fail("Start needs the owner's gesture: hotkey, mic, button or tap.", "gesture");
+      if (control.gesture === "wake") {
+        if (device.kind !== "owner") {
+          return fail("A wake word never opens a voice session; use the hotkey, mic button or a tap.", "gesture");
+        }
+        if (!voiceWakeWordEnabled(env)) {
+          return fail("Local wake word is off on the hub. Set OPENAGI_VOICE_WAKE_WORD=1 on the hub, or use Talk / Hands-Free.", "gesture");
+        }
+      } else if (!GESTURES.has(control.gesture)) {
+        return fail("Start needs the owner's gesture: hotkey, mic, button or tap.", "gesture");
+      }
       const wantsHandsFree = control.mode === undefined ? handsFree : control.mode === "handsfree";
       if (wantsHandsFree && !device.handsFreeAllowed) return fail("Hands-free is not available on this device.", "mode");
       starting = true;
       clearTimeout(startTimer);
       try {
         const principal = ownerPrincipal("voice", device.nodeId);
-        const created = await createSession({ device, principal, handsFree: wantsHandsFree, focus: control.focus ?? null, output: device.output, gesture: control.gesture }, io);
+        const created = await createSession({
+          device, principal, handsFree: wantsHandsFree, focus: control.focus ?? null, output: device.output, gesture: control.gesture,
+          resumeThread: device.kind === "owner" && control.resumeThread === true
+        }, io);
         if (done) { created?.close?.("client left"); return; }
         session = created;
         const frames = queued;
@@ -260,9 +443,13 @@ export function attachVoiceRelay({ nodeRegistry, getAuthToken = () => null, crea
     path: VOICE_PATH,
     upgrade,
     active: () => [...active.values()].map((connection) => connection.device.key),
+    disconnectAll(reason = "Voice was turned off on the hub.") {
+      for (const connection of [...active.values()]) connection.end(reason, 1000, "disabled");
+    },
     close() {
       closing = true;
       for (const connection of [...active.values()]) connection.end("The hub is shutting down.", 1001, "shutdown");
+      for (const proxy of [...proxies]) proxy.close("The hub is shutting down.");
       wss.close();
     }
   };

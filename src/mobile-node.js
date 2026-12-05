@@ -85,6 +85,8 @@ const EXACT = new Set([
   "POST /fleet/api/catch-up/seen",
   "GET /fleet/api/diagnose",
   "GET /fleet/api/search",
+  "GET /fleet/api/search/index",
+  "POST /fleet/api/search/reindex",
   "GET /fleet/api/workspaces",
   "GET /fleet/api/hierarchy",
   "GET /fleet/api/portfolio",
@@ -136,6 +138,8 @@ const EXACT = new Set([
   "GET /settings/models",
   "POST /settings/models",
   "POST /settings/models/test",
+  "GET /voice/status",
+  "POST /voice/toggle",
   "GET /workspace/persona",
   "PUT /workspace/persona",
   "GET /workspace/skills",
@@ -147,7 +151,20 @@ const EXACT = new Set([
   // Sign in with ChatGPT on the daemon in this app (phone-only mode).
   "POST /auth/chatgpt/start",
   "GET /auth/chatgpt/status",
-  "POST /auth/chatgpt/signout"
+  "POST /auth/chatgpt/signout",
+  // Unified Coding Workspace (Phase 1: Projects -> Chats, search, history, import preview/run).
+  // POST /coding/api/export stays owner-only and is deliberately absent here.
+  "GET /coding/api/projects",
+  "GET /coding/api/workspaces",
+  "GET /coding/api/chats",
+  "POST /coding/api/chats/start",
+  "GET /coding/api/direct/status",
+  "GET /coding/api/leases",
+  "GET /coding/api/approvals",
+  "GET /coding/api/search",
+  "GET /coding/api/import/jobs",
+  "POST /coding/api/import/preview",
+  "POST /coding/api/import/run"
 ]);
 
 const PATTERNS = [
@@ -179,7 +196,14 @@ const PATTERNS = [
   // One fleet thread's detail/transcript, and the owner's Push now, Mute, Unmute, and OpenAGI Project/Theme organization.
   { method: "DELETE", re: /^\/fleet\/api\/projects\/[A-Za-z0-9_-]{1,80}$/ },
   { method: "GET", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}(?:/transcript)?$`) },
-  { method: "POST", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}/(?:push|mute|unmute|organize|archive|unarchive)$`) }
+  { method: "POST", re: new RegExp(`^/fleet/api/threads/${FLEET_THREAD}/(?:push|mute|unmute|organize|archive|unarchive)$`) },
+  // Canonical coding chat detail, paginated history, diff, queue receipts, approvals, verify-resumable, failover, and reply.
+  { method: "GET", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}(?:\/(?:events|diff|queue))?$/i },
+  { method: "POST", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/(?:verify-resumable|reply|queue|failover)$/i },
+  { method: "PATCH", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/queue\/[A-Za-z0-9_-]{4,128}$/i },
+  { method: "DELETE", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/queue\/[A-Za-z0-9_-]{4,128}$/i },
+  { method: "POST", re: /^\/coding\/api\/chats\/chat_[0-9a-f-]{36}\/queue\/[A-Za-z0-9_-]{4,128}\/send-now$/i },
+  { method: "POST", re: /^\/coding\/api\/approvals\/[A-Za-z0-9_-]{4,128}\/resolve$/i }
 ];
 
 export function isMobileRouteAllowed(method, pathname) {

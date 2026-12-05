@@ -8,6 +8,7 @@ import { FIX_AREAS } from "./feedback.js";
 import { DEADLINE_MARGIN_MS } from "./ui-delivery.js";
 import { SupervisorWalkthrough, WalkthroughError } from "./walkthrough.js";
 import { CatchUpCursor, buildCatchUp, catchUpActionsFrom, catchUpOutcomesFrom } from "./catch-up.js";
+import { summarizeSupervisorActivity } from "./activity-summary.js";
 
 const CATCH_UP_OUTCOME_WINDOW = 60;
 const CATCH_UP_ACTION_WINDOW = 50;
@@ -200,7 +201,7 @@ async function readObject(readBody) {
   }
 }
 
-export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS } = {}) {
+export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswerMs = CARD_ACT_ANSWER_MS } = {}) {
   const walkthrough = supervisor ? new SupervisorWalkthrough({ dataDir: dataDir ?? supervisor.dataDir }) : null;
   const acts = new ActIdempotency({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
   const catchUpCursor = new CatchUpCursor({ dataDir: dataDir ?? supervisor?.dataDir ?? null });
@@ -306,9 +307,24 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
       : (actorVia ?? null);
     const sendOptions = { deadlineAt };
     if (!pathname.startsWith(PREFIX)) return null;
-    if (!supervisor) return fail(503, "Fleet supervisor is not available.");
     const parts = pathname.slice(PREFIX.length).split("/");
     try {
+      if (parts.length === 1 && parts[0] === "activity-summary") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        const days = url?.searchParams?.get("days") ?? "7";
+        const group = url?.searchParams?.get("group") ?? (days === "30" ? "week" : "day");
+        const project = (url?.searchParams?.get("project") ?? "").trim().toLowerCase();
+        if (!["7", "30"].includes(days) || !["day", "week"].includes(group) || project.length > 80) {
+          return fail(400, "Use 7 or 30 days, day or week, and a project of at most 80 characters.");
+        }
+        const now = typeof supervisor?.now === "function" ? supervisor.now() : Date.now();
+        return ok(summarizeSupervisorActivity({
+          receipts: pendingActions?.activityReceipts?.() ?? null,
+          evidence: supervisor?.activityEvidence?.(now) ?? {},
+          days: Number(days), group, project, now
+        }));
+      }
+      if (!supervisor) return fail(503, "Fleet supervisor is not available.");
       if (parts.length === 1 && parts[0] === "diagnose") {
         if (method !== "GET") return fail(405, "Use GET.");
         if (typeof supervisor.diagnose !== "function") return fail(503, "Diagnose is not available.");
@@ -350,13 +366,30 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         if (method !== "GET") return fail(405, "Use GET.");
         const query = url?.searchParams?.get("query") ?? url?.searchParams?.get("q") ?? "";
         const limit = Number(url?.searchParams?.get("limit") ?? 20);
+        const deep = ["1", "true", "yes"].includes(String(url?.searchParams?.get("deep") ?? "").toLowerCase());
+        const includeArchived = url?.searchParams?.get("includeArchived") !== "false";
+        const includeScores = ["1", "true", "yes"].includes(String(url?.searchParams?.get("includeScores") ?? "").toLowerCase());
         if (!query.trim() || query.length > 300 || !Number.isInteger(limit) || limit < 1 || limit > 50) {
           return fail(400, "Pass a query of 1-300 characters and a limit of 1-50.");
         }
         if (typeof supervisor.searchThreads !== "function") {
           return fail(503, "Update OpenAGI on the fleet computer to search conversations.");
         }
-        return ok(await supervisor.searchThreads({ query, limit }));
+        return ok(await supervisor.searchThreads({ query, limit, deep, includeArchived, includeScores }));
+      }
+      if (parts.length === 2 && parts[0] === "search" && parts[1] === "index") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (typeof supervisor.getSearchIndexStats !== "function") {
+          return fail(503, "Session search index is not available.");
+        }
+        return ok(await supervisor.getSearchIndexStats());
+      }
+      if (parts.length === 2 && parts[0] === "search" && parts[1] === "reindex") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (typeof supervisor.reindexSearchIndex !== "function") {
+          return fail(503, "Session search index is not available.");
+        }
+        return ok(await supervisor.reindexSearchIndex({ includeLocalTranscripts: true, force: true }));
       }
       if (parts.length === 1 && parts[0] === "workspaces") {
         if (method !== "GET") return fail(405, "Use GET.");
@@ -754,6 +787,7 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         }
         try {
           const started = await supervisor.startPaseoSession({
+            fromThreadKey: typeof body?.fromThreadKey === "string" && body.fromThreadKey.trim() ? body.fromThreadKey.trim() : null,
             workspace: workspace || null,
             cwd: cwd || null,
             serverId: typeof body?.serverId === "string" && body.serverId.trim() ? body.serverId.trim() : null,
@@ -762,6 +796,8 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
             model: typeof body?.model === "string" && body.model.trim() ? body.model.trim().slice(0, 120) : null,
             effort: typeof body?.effort === "string" && body.effort.trim() ? body.effort.trim().slice(0, 40) : null,
             modeId: typeof body?.modeId === "string" && body.modeId.trim() ? body.modeId.trim().slice(0, 60) : null,
+            ...(body?.forceNew === true ? { forceNew: true } : {}),
+            ...(body?.allowDuplicate === true ? { allowDuplicate: true } : {}),
             ...(Array.isArray(body?.images) ? { images: body.images } : {}),
             prompt
           });
@@ -811,6 +847,36 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         } catch (err) {
           return fail(400, String(err?.message ?? "Batch card action failed.").slice(0, 220));
         }
+      }
+      if (parts.length === 2 && parts[0] === "sessions" && parts[1] === "lifecycle") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (typeof supervisor.getSessionLifecycleAudit !== "function") {
+          return fail(503, "Session lifecycle audit is not available.");
+        }
+        const statusParam = url.searchParams.get("status") || null;
+        const hostParam = url.searchParams.get("host") || null;
+        const includeArchived = url.searchParams.get("includeArchived") === "1" || url.searchParams.get("includeArchived") === "true";
+        const rawLimit = Number(url.searchParams.get("limit"));
+        const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(200, rawLimit) : 60;
+        return ok(await supervisor.getSessionLifecycleAudit({ status: statusParam, host: hostParam, includeArchived, limit }));
+      }
+      if (parts.length === 2 && parts[0] === "sessions" && parts[1] === "tag") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (typeof supervisor.setSessionLifecycleTag !== "function") {
+          return fail(503, "Session lifecycle tagging is not available.");
+        }
+        const body = await readObject(readBody);
+        const key = typeof body?.key === "string" ? body.key.trim() : "";
+        if (!key || !THREAD_KEY.test(key)) return fail(400, "Pass a valid session thread key.");
+        const tag = body?.tag === null || body?.tag === "" || body?.tag === "clear"
+          ? null
+          : (typeof body?.tag === "string" ? body.tag.trim().toLowerCase() : undefined);
+        if (tag === undefined || (tag !== null && !["standing_project", "finite"].includes(tag))) {
+          return fail(400, "tag must be 'standing_project', 'finite', or null/'clear'.");
+        }
+        const note = typeof body?.note === "string" ? body.note.slice(0, 200) : null;
+        const entry = await supervisor.setSessionLifecycleTag(key, tag, { note, updatedBy: resolvedActor });
+        return ok({ tag: entry, state: state() });
       }
       if (parts.length === 1 && parts[0] === "preferences") {
         if (method !== "POST") return fail(405, "Use POST.");
@@ -1072,17 +1138,51 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         if (!message || message.length > SEND_MAX) return fail(400, `Message must be 1-${SEND_MAX} characters.`);
         if (typeof supervisor.sendOwnerMessage !== "function") return fail(503, "Sending is not available.");
         const idempotencyKey = typeof body?.idempotencyKey === "string" && /^[A-Za-z0-9_.:-]{1,160}$/.test(body.idempotencyKey) ? body.idempotencyKey : null;
+        const questionId = typeof body?.questionId === "string" && ID_PATTERN.test(body.questionId.trim())
+          ? body.questionId.trim()
+          : null;
+        const linkedOpenQ = questionId ? (supervisor.store?.question?.(questionId) ?? null) : null;
+        const canLinkQuestion = Boolean(
+          linkedOpenQ
+          && linkedOpenQ.status === "open"
+          && linkedOpenQ.threadKey === threadKey
+          && linkedOpenQ.kind !== "prompt"
+        );
         const extraOpts = {
           ...sendOptions,
           ...(typeof body?.queue === "boolean" ? { queue: body.queue } : {}),
           ...(images?.length ? { images } : {}),
           ...(files?.length ? { files } : {}),
           ...(idempotencyKey ? { idempotencyKey } : {}),
+          ...(canLinkQuestion ? { questionId, questionAnswer: message } : {}),
           // Pinned to this chat (a local-file handoff relayed by the main):
           // refused rather than redirected after a provider failover.
           ...(body?.exactThread === true ? { exactThread: true } : {})
         };
         const result = await supervisor.sendOwnerMessage(threadKey, message, extraOpts);
+        const deliveryStatus = result?.delivery?.status;
+        // Offline-host HandoffQueue holds (`handoffKey` without `paseo-queue`)
+        // do not carry question-reopen linkage on TTL expiry; keep the question
+        // open until the host is back and delivery is confirmed.
+        const isOfflineHandoffHold = deliveryStatus === "queued"
+          && Boolean(result?.delivery?.handoffKey)
+          && result?.delivery?.route !== "paseo-queue";
+        if (canLinkQuestion && (deliveryStatus === "sent" || (deliveryStatus === "queued" && !isOfflineHandoffHold))) {
+          const openQ = supervisor.store?.question?.(questionId) ?? null;
+          if (openQ && openQ.status === "open" && openQ.threadKey === threadKey && openQ.kind !== "prompt") {
+            const answered = supervisor.store.answerQuestion(questionId, message);
+            try { supervisor.resolveOutreach?.(openQ, "reply", "acted"); } catch { /* best-effort */ }
+            const donePromise = result?.delivery?.done;
+            if (donePromise && typeof donePromise.then === "function" && typeof supervisor.reopenIfUndelivered === "function") {
+              supervisor.reopenIfUndelivered(
+                questionId,
+                [donePromise.then((reached) => (reached ? null : threadKey), () => threadKey)],
+                answered?.answer ?? message
+              );
+            }
+            try { supervisor.emitFleet?.("question-answered"); } catch { /* best-effort */ }
+          }
+        }
         return ok({ delivery: result?.delivery ?? null, state: state() });
       }
       // One thread's screen: its permission card, whether a turn runs, the
@@ -1278,6 +1378,81 @@ export function createFleetRoute({ supervisor, dataDir, actAnswerMs = CARD_ACT_A
         if (hours !== undefined && !(Number.isInteger(hours) && hours >= 1 && hours <= MUTE_HOURS_MAX)) return fail(400, `hours must be a whole number from 1 to ${MUTE_HOURS_MAX}.`);
         const muted = await supervisor.muteThread(threadKey, hours === undefined ? {} : { hours });
         return ok({ muted: muted?.until ?? null, state: state() });
+      }
+      if (parts.length === 2 && parts[0] === "cleanup" && parts[1] === "candidates") {
+        if (method !== "GET") return fail(405, "Use GET.");
+        if (typeof supervisor.listCleanupCandidates !== "function") return fail(503, "Session cleanup listing is not available.");
+        const onlyCreatedBySupervisor = ["1", "true", "yes"].includes(String(url.searchParams.get("onlyCreatedBySupervisor") ?? "").toLowerCase());
+        const includeOpenPrs = ["1", "true", "yes"].includes(String(url.searchParams.get("includeOpenPrs") ?? "").toLowerCase());
+        const refreshAwaiting = !["0", "false", "no"].includes(String(url.searchParams.get("refreshAwaiting") ?? "1").toLowerCase());
+        const project = String(url.searchParams.get("project") ?? "").trim().slice(0, 120) || null;
+        const rawIdle = url.searchParams.get("minIdleMinutes");
+        const minIdleMinutes = rawIdle !== null && rawIdle !== "" && Number.isFinite(Number(rawIdle)) ? Math.max(0, Number(rawIdle)) : 10;
+        const rawLimit = Number(url.searchParams.get("limit") ?? 30);
+        const limit = Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 50 ? rawLimit : 30;
+        const result = await supervisor.listCleanupCandidates({
+          onlyCreatedBySupervisor,
+          includeOpenPrs,
+          refreshAwaiting,
+          project,
+          minIdleMinutes,
+          limit
+        });
+        return ok(result);
+      }
+      if (parts.length === 2 && parts[0] === "cleanup" && parts[1] === "closeout") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (typeof supervisor.requestSessionCloseout !== "function") return fail(503, "Session close-out checks are not available.");
+        const body = (await readObject(readBody)) ?? {};
+        const keys = Array.isArray(body.keys) ? body.keys.filter((k) => typeof k === "string" && k.trim()).slice(0, 10) : [];
+        if (keys.length === 0) return fail(400, "Provide keys: non-empty array of Paseo session keys.");
+        const extraChecks = Array.isArray(body.extraChecks) ? body.extraChecks.filter((s) => typeof s === "string").slice(0, 10) : [];
+        const note = typeof body.note === "string" ? body.note.slice(0, 300) : null;
+        const result = await supervisor.requestSessionCloseout({ keys, extraChecks, note });
+        return ok({ result, state: state() });
+      }
+      if (parts.length === 2 && parts[0] === "cleanup" && parts[1] === "archive") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (typeof supervisor.archiveSessions !== "function") return fail(503, "Session archiving is not available.");
+        const body = (await readObject(readBody)) ?? {};
+        const keys = Array.isArray(body.keys) ? body.keys.filter((k) => typeof k === "string" && k.trim()).slice(0, 20) : [];
+        if (keys.length === 0) return fail(400, "Provide keys: non-empty array of Paseo session keys.");
+        const action = body.action === "unarchive" ? "unarchive" : "archive";
+        const result = await supervisor.archiveSessions({
+          keys,
+          action,
+          force: body.force === true,
+          requireCloseout: body.requireCloseout !== false,
+          confirmed: body.confirmed === true
+        });
+        if (result?.status === "confirmation_required") {
+          return fail(409, result.detail ?? "Confirm archiving these coding chats first.", { status: result.status, state: state() });
+        }
+        return ok({ result, state: state() });
+      }
+      if (parts.length === 2 && parts[0] === "secrets" && parts[1] === "deliver") {
+        if (method !== "POST") return fail(405, "Use POST.");
+        if (typeof supervisor.deliverSecretToSession !== "function") return fail(503, "Out-of-band secret handoff is not available.");
+        const body = (await readObject(readBody)) ?? {};
+        const key = typeof body.key === "string" ? body.key.trim() : "";
+        if (!key) return fail(400, "Provide key: target Paseo session key.");
+        const secrets = Array.isArray(body.secrets) ? body.secrets : null;
+        if ((!secrets || secrets.length === 0) && (typeof body.envName !== "string" || typeof body.value !== "string")) {
+          return fail(400, "Provide secrets: [{ envName, value }] or envName + value.");
+        }
+        const result = await supervisor.deliverSecretToSession({
+          key,
+          ...(secrets ? { secrets } : { envName: body.envName, value: body.value }),
+          instruction: typeof body.instruction === "string" ? body.instruction : null,
+          queue: body.queue !== false,
+          cleanupAfterUse: body.cleanupAfterUse !== false,
+          allowPlaintextFallback: body.allowPlaintextFallback === true,
+          confirmed: body.confirmed === true
+        });
+        if (result?.status === "confirmation_required") {
+          return fail(409, result.detail ?? "Explicit owner confirmation is required.", { status: result.status, state: state() });
+        }
+        return ok({ result, state: state() });
       }
       if (parts.length === 3 && parts[0] === "actions" && parts[2] === "send") {
         if (method !== "POST") return fail(405, "Use POST.");

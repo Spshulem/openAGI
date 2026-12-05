@@ -328,6 +328,7 @@ function questionEntry(question, context) {
     options: question.options ?? [],
     prRef: question.prRef ?? null,
     createdAt: question.createdAt ?? null,
+    agentAskedAt: question.agentAskedAt ?? null,
     // When the agent asked (the supervisor's first sight for its own
     // questions): an owner reply before this answers something else.
     askedAt: question.agentAskedAt ?? question.createdAt ?? null,
@@ -436,6 +437,7 @@ function cleanVerdict(raw, entry, ids) {
 // an earlier PR merged) from being silently dropped.
 function askedAfterAttachedPrClosed(entry, reason) {
   if (!["agent-ask", "agent-card", "prompt"].includes(entry?.kind)) return false;
+  if (entry?.playbook === "idle-report") return false;
   if (!/\b(?:merged|closed)\b/i.test(String(reason ?? ""))) return false;
   if (/\b(?:owner|user)\s+(?:replied|answered|already\s+answered|chose|approved|decided|confirmed)\b/i.test(String(reason ?? ""))) return false;
   const closedPrTimes = (entry.prs ?? [])
@@ -444,9 +446,17 @@ function askedAfterAttachedPrClosed(entry, reason) {
     .filter((ms) => Number.isFinite(ms));
   if (!closedPrTimes.length) return false;
   const latestPrClosedMs = Math.max(...closedPrTimes);
-  const questionAskMs = Date.parse(entry.askedAt || "");
+  const explicitAskMs = Date.parse(entry.agentAskedAt || "");
+  const fallbackAskMs = Date.parse(entry.askedAt || "");
   return (entry.threads ?? []).some((thread) => {
-    const askMs = Number.isFinite(questionAskMs) ? questionAskMs : Date.parse(thread?.lastAgentAt || "");
+    // Honor an explicit `agentAskedAt` when recorded; otherwise prefer the
+    // agent's own last message timestamp over card creation time so a card
+    // opened later by the Supervisor on an already-merged thread never
+    // impersonates a fresh post-merge agent ask.
+    const agentMs = Date.parse(thread?.lastAgentAt || "");
+    const askMs = Number.isFinite(explicitAskMs)
+      ? explicitAskMs
+      : (Number.isFinite(agentMs) ? agentMs : fallbackAskMs);
     if (!Number.isFinite(askMs) || askMs <= latestPrClosedMs) return false;
     const userMs = Date.parse(thread?.lastUser?.at || "");
     if (Number.isFinite(userMs) && userMs > askMs) return false;

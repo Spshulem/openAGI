@@ -47,7 +47,13 @@ export function authorityRecord(principal) {
 // never count, so "what is the Claude agent doing?" or "what did codex say?"
 // names no action. A family with nouns also needs one of them somewhere in
 // the text ("open Safari", not just "open").
-const LEAD = String.raw`(?:^|[.,;:!?\n]|\b(?:and|then|please|pls|now|also|just|ok|okay|sure|yes|yeah|yep|so|let's|lets|go ahead and|help me|(?:can|could|would|will) you|(?:want|need|like|love) you to)\b)\s*(?:(?:please|pls|just|now|also|go)\s+)*`;
+// Clause-anchored "we/I need to" requires a clause boundary (and no trailing
+// "?") while "can/could we" rejects preceding negation or interrogative words,
+// so "I don't think we need to send..." or "Do we need to start..." or
+// "Why can we..." never authorize execution.
+const CLAUSE_START = String.raw`(?:^|[.;!?\n]\s*|,\s*|\b(?:and|then|so|ok|okay|yes|yeah|yep|hey)\s+)`;
+const CAN_WE_LEAD = String.raw`(?<!\b(?:not|don['’]?t|do\s+not|never|no|if|whether|why|what|when|where|how|who|which|or|than|ask(?:ing)?|wonder(?:ing)?)\s+)\b(?:can|could)\s+we\b`;
+const LEAD = String.raw`(?:^|[.,;:!?\n]|\b(?:and|then|please|pls|now|also|just|ok|okay|sure|yes|yeah|yep|so|let['’]?s|lets|go ahead and|help me|(?:can|could|would|will) you|(?:want|need|like|love) you to)\b|${CAN_WE_LEAD}|${CLAUSE_START}(?:we|i) need (?:to|us to)\b(?![^.!?\n]*\?))\s*(?:(?:please|pls|just|now|also|go)\s+)*`;
 
 const ARTICLES = String.raw`(?:(?:a|an|the|my|another|new|up)\s+)*`;
 const CODING_AGENT = String.raw`(?:codex|claude code|cursor|coding (?:agents?|sessions?|runs?|tasks?))`;
@@ -102,6 +108,25 @@ export const INTENT_FAMILIES = Object.freeze({
       String.raw`(?:move|assign|put)\s+${NAMED_RECIPIENT}\s+(?:to|into|under)\s+(?:(?:the|a)\s+)?(?:project|theme|subchannel|#)\b`
     ].join("|"),
     tools: ["fleet_organize_project"]
+  },
+  cleanup: {
+    pattern: [
+      String.raw`(?:clean\s*up|cleanup|tidy(?:\s+up)?|sweep|prune)\b[^.!?\n]{0,80}?\b(?:chats?|sessions?|threads?|agents?)\b`,
+      String.raw`(?:archive|unarchive|restore)\b[^.!?\n]{0,80}?\b(?:chats?|sessions?|threads?|agents?|paseo)\b`,
+      String.raw`(?:(?:run|do|send|start|perform)\s+(?:a\s+|the\s+)?)?(?:close[- ]?out|closeout)\s+(?:check|checks|verify|verification|confirm|confirmation|chats?|sessions?|threads?|agents?)\b`,
+      String.raw`(?:check|verify|ask)\b[^.!?\n]{0,80}?\b(?:ready\s+to\s+archive|good\s+to\s+archive|can\s+be\s+archived)\b`
+    ].join("|"),
+    tools: ["fleet_request_closeout", "fleet_archive_session"]
+  },
+  // Authenticated owner explicitly instructing Supervisor to hand off an API key,
+  // token, secret, or env var to one of their coding sessions (out-of-band).
+  // Evaluated on unquoted owner text only so quoted transcript text never matches.
+  secret_handoff: {
+    pattern: [
+      String.raw`(?:send|give|pass(?:\s+along)?|forward|deliver|inject|provide|hand(?:\s+off|\s+over)?|share|put|set|export|use)\b[^.!?\n]{0,120}?\b(?:api\s*key\w*|keys?|secrets?|tokens?|credentials?|env(?:\s+vars?|\s+variables?|\s+files?)?|environment\s+variables?)\b`,
+      String.raw`(?:use|send|pass|give|forward|deliver|inject)\s+(?:this|that|the|my)\s+(?:api\s*key\w*|key\w*|secret\w*|token\w*|credential\w*)\b`
+    ].join("|"),
+    tools: ["fleet_deliver_secret"]
   },
   // Messaging needs a recipient, so "write a summary of these results", "tell
   // if this site is legit" or "write a twitter thread" never lets read text
@@ -240,7 +265,7 @@ export function intentFamilies(text) {
   const unquoted = stripQuotedText(value);
   return Object.entries(INTENT_FAMILIES)
     .filter(([name, family]) => {
-      const target = (name === "skills" || name === "preferences") ? unquoted : value;
+      const target = (name === "skills" || name === "preferences" || name === "secret_handoff") ? unquoted : value;
       return FAMILY_PATTERNS.get(name).test(target) && (!family.nouns || family.nouns.test(target));
     })
     .map(([name]) => name);
@@ -256,7 +281,8 @@ const SUPERVISOR_DIRECTIVE_RE = new RegExp(
   `${LEAD}(?:` + [
     String.raw`(?:ask|tell|have|get|make|let)\s+(?!(?:me|us|you|yourself|if|whether|what|how|why|when|where|which|who)\b)\S`,
     String.raw`(?:send|attach|forward|pass(?:\s+along)?|route|ping|nudge|message|reply|respond|answer)\b(?!\s+(?:me|us)\b)`,
-    String.raw`(?:run|execute|diagnose|co+rdinate|cordinate|sync|orchestrate|work\s+on|fix|repair|patch|build|implement|debug|refactor|rebase|ship|merge|admin[- ]?merge|deploy|start|create|spin\s+up|launch|kick\s+off|approve|keep\s+approving|allow|confirm|defer|dismiss|skip|veto|retry|try\s+again|stop|mute|unmute|pause|unpause|snooze|remove|drop|take\s+[\w\s-]{1,40}?\s+off|mark\s+[\w\s-]{1,40}?\s+(?:done|complete|finished)|change|update|set|switch|make\s+sure|follow\s+up|push\s+[\w\s-]{1,40}?\s+(?:through|forward)|finish|submit|resubmit|re-submit|save|remember|resume|verify|publish|release|unblock|handle|take\s+care\s+of)\b`,
+    String.raw`(?:run|execute|diagnose|co+rdinate|cordinate|sync|orchestrate|work\s+(?:on|through)|fix|repair|patch|build|implement|debug|refactor|rebase|ship|merge|admin[- ]?merge|deploy|start|create|spin\s+up|launch|kick\s+off|approve|keep\s+approving|allow|confirm|defer|dismiss|clear|clean\s+up|triage|archive|resolve|recheck|check\s+on|audit|skip|veto|retry|try\s+again|stop|mute|unmute|pause|unpause|snooze|remove|drop|close\s+(?:out|stale|finished|completed|those|these|them|it)|take\s+[\w\s-]{1,40}?\s+off|mark\s+[\w\s-]{1,40}?\s+(?:done|complete|finished)|change|update|set|switch|make\s+sure|follow\s+up|push\s+[\w\s-]{1,40}?\s+(?:through|forward)|finish|submit|resubmit|re-submit|save|remember|resume|verify|publish|release|unblock|handle|take\s+care\s+of)\b`,
+    String.raw`(?:do\s+(?:what|whatever|everything|all|as\s+much\s+as)\s+you\s+can)\b`,
     String.raw`(?:across\s+the\s+finish\s+line)\b`,
     String.raw`(?:i\s+thought\s+i\s+(?:told|asked)\s+you|i\s+already\s+(?:told|asked)\s+you|didn['’]?t\s+i\s+(?:tell|ask)\s+you|i['’]?m\s+still\s+waiting\s+(?:for|on)|still\s+waiting\s+(?:for|on)|we\s+can\s+(?:take|remove|drop|close|mark|skip|stop))\b`,
     String.raw`(?:kick|spin|fire)\s+[^.!?\n]{1,40}?\b(?:off|up)\b`,
@@ -440,6 +466,195 @@ export function matchConfirmations(text) {
     return { decision, codes: [], all: true, count: 2 };
   }
   return { decision, codes, all };
+}
+
+const REFINED_CONFIRM_RE = /^\s*(?:(?:yes|yeah|yep|yup|ok|okay|sure|approve|approved|confirm|confirmed|go\s+ahead|do\s+it)\s+(?:code\s+|number\s+)?(\d{2,3}))\s*(?:[,;:.!-]+\s*|\s+)([\s\S]+?)\s*$/i;
+const REFINED_CONFIRM_REFUSAL_RE = /^(?:(?:but|and)\s+)?(?:actually\s+)?(?:no|nope|cancel|deny|reject|stop|never\s*mind|hold\s+off|wait\b|don['’]?t\s+(?:do\s+(?:it|that)|approve|send|run|proceed)|do\s+not\s+(?:do\s+(?:it|that)|approve|send|run|proceed))\b/i;
+const REFINED_CONFIRM_SECOND_CODE_RE = /\b(?:yes|no|approve|deny|cancel)\s+(?:code\s+|number\s+)?\d{2,3}\b/i;
+
+// Typed non-voice owner confirmation that approves a pending 2-3 digit code
+// while attaching modifying instructions (e.g. "yes 11 but make sure its a
+// workflow loop not hard coded"). Pure confirmations still match
+// matchConfirmations() first; refusals and mixed multi-code messages return null.
+export function matchConfirmationWithRefinement(text) {
+  if (matchConfirmations(text)) return null;
+  const raw = String(text ?? "").trim();
+  if (!raw || raw.length > 800) return null;
+  const match = REFINED_CONFIRM_RE.exec(raw);
+  if (!match) return null;
+  const code = match[1];
+  const refinement = match[2].trim();
+  if (!refinement || refinement.length < 3) return null;
+  if (REFINED_CONFIRM_REFUSAL_RE.test(refinement)) return null;
+  if (REFINED_CONFIRM_SECOND_CODE_RE.test(refinement)) return null;
+  return { decision: "approve", code, refinement };
+}
+
+const TARGET_KEY_FIELDS = Object.freeze([
+  "id", "threadKey", "key", "targetKey", "fromThreadKey",
+  "sessionId", "agentId", "questionId", "cardId", "actionId", "workId", "itemId"
+]);
+const TARGET_SCOPE_FIELDS = Object.freeze([
+  "serverId", "host", "nodeId", "codingNodeId",
+  "name", "target", "chat", "thread", "prRef", "repo", "project", "cwd", "workspace", "workspaceId"
+]);
+const EXACT_SCOPE_FIELDS = Object.freeze(["serverId", "host", "nodeId", "codingNodeId", "cwd", "workspaceId"]);
+const TARGET_BOUND_TOOLS = new Set([
+  "fleet_send_message",
+  "reply_to_coding_agent",
+  "start_coding_agent",
+  "fleet_thread",
+  "fleet_control_session",
+  "fleet_answer_question",
+  "fleet_act_card",
+  "fleet_batch_cards",
+  "fleet_dispatch_goal",
+  "fleet_start_session",
+  "fleet_act_active_work",
+  "fleet_track_work",
+  "fleet_organize_project",
+  "fleet_request_closeout",
+  "fleet_archive_session",
+  "fleet_deliver_secret"
+]);
+
+const CASE_SENSITIVE_TARGET_FIELDS = new Set([
+  ...TARGET_KEY_FIELDS,
+  "serverId",
+  "host",
+  "nodeId",
+  "codingNodeId",
+  "cwd",
+  "workspaceId"
+]);
+
+function normalizeTargetValue(value, { preserveCase = false } = {}) {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    const clean = preserveCase ? trimmed : trimmed.toLowerCase();
+    return clean || null;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+  return null;
+}
+
+function extractTargetFields(args, fieldNames) {
+  const out = {};
+  if (!args || typeof args !== "object") return out;
+  for (const field of fieldNames) {
+    const val = normalizeTargetValue(args[field], { preserveCase: CASE_SENSITIVE_TARGET_FIELDS.has(field) });
+    if (val) out[field] = val;
+  }
+  return out;
+}
+
+function extractBatchTargetIds(args) {
+  if (!args || typeof args !== "object") return [];
+  const ids = new Set();
+  if (Array.isArray(args.cardIds)) {
+    for (const id of args.cardIds) {
+      const norm = normalizeTargetValue(id, { preserveCase: true });
+      if (norm) ids.add(norm);
+    }
+  }
+  if (Array.isArray(args.keys)) {
+    for (const key of args.keys) {
+      const norm = normalizeTargetValue(key, { preserveCase: true });
+      if (norm) ids.add(norm);
+    }
+  }
+  if (Array.isArray(args.pinnedTargets)) {
+    for (const target of args.pinnedTargets) {
+      const raw = typeof target === "object" && target !== null
+        ? (target.cardId ?? target.id ?? target.questionId ?? target.threadKey ?? null)
+        : target;
+      const norm = normalizeTargetValue(raw, { preserveCase: true });
+      if (norm) ids.add(norm);
+    }
+  }
+  return [...ids].sort();
+}
+
+// Captures the target identity of a pending action superseded by a refined
+// confirmation ("yes 42 but ..."), so the one-shot approval grant can only
+// execute against the exact same session/card/PR/project/batch target and op.
+export function extractActionTargetBinding(toolName, args) {
+  const tool = String(toolName ?? "").trim();
+  const isCodingStart = tool === "start_coding_agent";
+  const keyFields = isCodingStart
+    ? TARGET_KEY_FIELDS.filter((f) => f !== "sessionId")
+    : TARGET_KEY_FIELDS;
+  const keys = extractTargetFields(args, keyFields);
+  const scopes = extractTargetFields(args, TARGET_SCOPE_FIELDS);
+  if (isCodingStart || tool === "reply_to_coding_agent") {
+    const prov = normalizeTargetValue(args?.provider);
+    if (prov) scopes.provider = prov;
+    if (isCodingStart) {
+      // BuiltinCodingSupervisor.prepare() stores workspace.path in `project`.
+      const exactProject = normalizeTargetValue(args?.project, { preserveCase: true });
+      if (exactProject) scopes.project = exactProject;
+    }
+  }
+  const batchIds = extractBatchTargetIds(args);
+  const rawOp = normalizeTargetValue(args?.op ?? args?.action ?? args?.operation ?? null);
+  const op = tool === "fleet_archive_session"
+    ? `${rawOp || "archive"}:${args?.force === true ? "force" : "safe"}:${args?.requireCloseout === false ? "skip_closeout" : "closeout"}`
+    : tool === "fleet_deliver_secret"
+    ? `${args?.allowPlaintextFallback === true ? "plaintext" : "out_of_band"}:${(Array.isArray(args?.envNames) ? args.envNames : (args?.envName ? [args.envName] : [])).map((v) => String(v ?? "").trim()).filter(Boolean).sort().join(",")}`
+    : rawOp;
+  const requiresTarget = TARGET_BOUND_TOOLS.has(tool)
+    && !(tool === "fleet_act_active_work" && op === "scan_inventory");
+  const hasTarget = Object.keys(keys).length > 0 || Object.keys(scopes).length > 0 || batchIds.length > 0;
+  return { toolName: tool, keys, scopes, batchIds, op, requiresTarget, hasTarget };
+}
+
+export function matchesActionTargetBinding(binding, toolName, args) {
+  if (!binding || typeof binding !== "object") return false;
+  if (binding.toolName !== String(toolName ?? "").trim()) return false;
+  const current = extractActionTargetBinding(toolName, args);
+  if (binding.op && current.op !== binding.op) return false;
+  if (binding.requiresTarget && !binding.hasTarget) return false;
+  if (!binding.hasTarget) return !current.hasTarget;
+
+  const bindingBatchIds = Array.isArray(binding.batchIds) ? binding.batchIds : [];
+  if (bindingBatchIds.length > 0) {
+    if (current.batchIds.length === 0) return false;
+    const allowed = new Set(bindingBatchIds);
+    if (!current.batchIds.every((id) => allowed.has(id))) return false;
+  }
+
+  const bindingKeyEntries = Object.entries(binding.keys ?? {});
+  const currentKeyEntries = Object.entries(current.keys ?? {});
+  if (bindingKeyEntries.length > 0) {
+    if (currentKeyEntries.length !== bindingKeyEntries.length) return false;
+    for (const [field, expected] of bindingKeyEntries) {
+      if (current.keys[field] !== expected) return false;
+    }
+  } else if (currentKeyEntries.length > 0 && bindingBatchIds.length === 0) {
+    // Pending action bound only to scope selectors (e.g. workspace/serverId)
+    // without an explicit opaque key; reject newly introduced session/card keys
+    // such as `fromThreadKey` or `threadKey` that can redirect target resolution.
+    return false;
+  }
+
+  const bindingScopeEntries = Object.entries(binding.scopes ?? {});
+  for (const exactField of EXACT_SCOPE_FIELDS) {
+    if ((binding.scopes?.[exactField] ?? null) !== (current.scopes?.[exactField] ?? null)) {
+      return false;
+    }
+  }
+  if (bindingScopeEntries.length > 0) {
+    for (const [field, expected] of bindingScopeEntries) {
+      if (Object.hasOwn(current.scopes, field) && current.scopes[field] !== expected) return false;
+    }
+    if (bindingKeyEntries.length === 0 && bindingBatchIds.length === 0) {
+      const allScopesMatched = bindingScopeEntries.every(([field, expected]) => current.scopes[field] === expected);
+      if (!allScopesMatched) return false;
+    }
+  }
+  return true;
 }
 
 // Strict parser for standalone owner budget commands so the owner can top up
