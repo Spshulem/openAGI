@@ -110,7 +110,7 @@ const OWNER_UNLOCK_BLOCK_RE = new RegExp([
   String.raw`\b(?:an?\s+)?(?:authorized\s+)?(?:infrastructure\s+|infra\s+)?(?:ci\s*\/\s*operator|operator(?:\s+or\s+ci\s+role)?|ci\s+role)\s+(?:must|needs?\s+to)\s+(?:apply|run|approve|grant|unlock|deploy)\b`,
   String.raw`\brequires?\s+(?:an?\s+)?(?:authorized\s+)?(?:infrastructure\s+|infra\s+)?(?:ci\s*\/\s*operator|operator(?:\s+or\s+ci\s+role)?|ci\s+role)\s+to\s+(?:apply|run|approve|grant|unlock|deploy)\b`,
   String.raw`\b[a-z0-9_.-]+\s+lacks\s+[` + "`'\"?" + String.raw`]?(?:[a-z0-9-]+:[A-Z][A-Za-z0-9]+|iam|eks|ec2)\b`,
-  String.raw`\b(?:2fa|two[- ]factor|captcha|verify\s+you\s+are\s+human|owner\s+action\s+(?:needed|required))\b`
+  String.raw`\b(?:(?:blocked\s+(?:by|on)|hit(?:\s+a)?|stuck\s+(?:on|at)|requires?|needs?|awaiting|waiting\s+(?:on|for)|prompted\s+(?:for|by)|challenged\s+by|enter(?:\s+the)?|complete(?:\s+the)?|solve(?:\s+the)?)\s+(?:an?\s+|your\s+|human\s+|interactive\s+|manual\s+)?(?:2fa|two[- ]factor(?:\s+(?:auth(?:entication)?|code|prompt|challenge))?|captcha|cloudflare\s+turnstile|recaptcha|hcaptcha)|(?:2fa|two[- ]factor|captcha)\s+(?:challenge|prompt|gate|wall|code\s+(?:required|needed)|blocked|blocking)|verify\s+you\s+are\s+human|owner\s+action\s+(?:needed|required))\b`
 ].join("|"), "i");
 
 const FULL_GOAL_DONE_RE = /\b(?:all\s+(?:in[- ]scope\s+)?(?:goals?|milestones?|benchmarks?|stages?|checks?|requirements?)\s+(?:are|have\s+been)\s+(?:met|complete|completed|verified|done|passed)|definition\s+of\s+done\s+(?:is|has\s+been)\s+(?:met|satisfied|completed)|100%\s+(?:complete|done|verified)|nothing\s+(?:else|more|left)\s+(?:is\s+)?(?:needed|remaining|to\s+do))\b/i;
@@ -306,7 +306,17 @@ function hasAffirmativeQaEnvQualifier(sentence, envRe) {
 }
 
 function detectTargetEnvQaPass(text, { requiresProdDeploy = false, defaultEnv = "staging" } = {}) {
-  const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  const rawSentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  // Split compound multi-subject clauses (e.g. "QA passed cleanly on staging, and deployment on production is complete.")
+  // while keeping coordinated environment lists ("on staging, and on production") and trailing exclusions ("; not on production") attached.
+  const sentences = [];
+  for (const raw of rawSentences) {
+    const parts = raw
+      .split(/,\s+(?:and|while|plus)\s+(?!(?:(?:on|in|against)\s+)?(?:staging|prod(?:uction)?|live|local)\b)|;\s+(?!(?:not|no|never|without|except|excluding|skip(?:ping|ped)?|untested|pending)\b)/i)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    sentences.push(...parts);
+  }
   let lastPassIdx = -1;
   let lastInvalidIdx = -1;
   let lastPassEnv = null;
@@ -2255,6 +2265,9 @@ export class GoalContractStore {
       deployedConfirmed: Boolean(derived.deployedConfirmed),
       qaConfirmed: Boolean(derived.qaConfirmed),
       qaVerifiedEnv: derived.qaVerifiedEnv ?? null,
+      storeSubmissionConfirmed: Boolean(derived.storeSubmissionConfirmed),
+      storeSubmissionConfirmedScope: derived.storeSubmissionConfirmedScope ?? null,
+      storeSubmissionPrHead: derived.storeSubmissionPrHead ?? null,
       doneMilestones: derived.milestones.filter((m) => m.status === "done").map((m) => m.label).sort()
     }));
     if (existing?.lastProgressDigest && existing.lastProgressDigest !== progressDigest) {

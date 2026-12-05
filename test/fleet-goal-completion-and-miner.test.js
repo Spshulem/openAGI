@@ -4906,3 +4906,51 @@ test("PR #459 Round 51 regressions: mined whole-goal habit honors goal red lines
   assert.equal(vB.verdict, "waiting", "new PR head B after transient pr: null scan must still mark head A report stale");
   assert.equal(vB.staleReport, true);
 });
+
+test("PR #459 Round 52 regressions: QA env bound to QA clause, confirmed upload resets continuation budget, and 2FA/CAPTCHA implementation text is not an auth blocker", (t) => {
+  // 1. Unrelated affirmative prod clause ("QA passed cleanly on staging, and deployment on production is complete.") must NOT count as prod QA!
+  const mixedClause = {
+    key: "paseo:srv_local.r52_qa_clause_bind",
+    title: "QA existing production build",
+    agentStatus: "idle",
+    lastUserText: "Run QA on the existing production build.",
+    lastAgentFull: "QA passed cleanly on staging, and deployment on production is complete."
+  };
+  const cMix = deriveGoalContract(mixedClause);
+  assert.equal(cMix.qaConfirmed, false, "deployment-clause production mention must not satisfy production QA");
+  assert.equal(cMix.qaVerifiedEnv, null);
+  assert.notEqual(evaluateGoalCompletion(cMix, mixedClause).verdict, "verified_done");
+
+  // 2. Confirmed TestFlight upload resets exhausted continuationCount so remaining documentation continues!
+  const tfDir = tmpDir("openagi-r52-tf-progress-");
+  t.after(() => fs.rmSync(tfDir, { recursive: true, force: true }));
+  const gcStore = new GoalContractStore({ dir: tfDir });
+  const tfStart = {
+    key: "paseo:srv_local.r52_tf_progress",
+    title: "TestFlight and docs",
+    agentStatus: "idle",
+    lastUserText: "Upload build to TestFlight only and finish documentation.",
+    lastAgentFull: "Archive was skipped; upload has not occurred. Documentation in progress."
+  };
+  gcStore.syncThread(tfStart);
+  gcStore.recordContinuation(tfStart.key, { nextStage: "build_and_upload" });
+  gcStore.recordContinuation(tfStart.key, { nextStage: "build_and_upload" });
+  assert.equal(gcStore.get(tfStart.key).continuationCount, 2);
+  const tfUploaded = { ...tfStart, lastAgentFull: "Uploaded to TestFlight, valid and ready for internal testing. Documentation in progress." };
+  const cUp = gcStore.syncThread(tfUploaded);
+  assert.equal(cUp.storeSubmissionConfirmed, true);
+  assert.equal(cUp.continuationCount, 0, "confirmed TestFlight upload must reset continuationCount as workflow progress");
+  assert.equal(evaluateGoalCompletion(cUp, tfUploaded).verdict, "continue_goal");
+
+  // 3. Implementing 2FA / CAPTCHA features must NOT trigger an owner auth blocker!
+  const authFeatureThread = {
+    key: "paseo:srv_local.r52_auth_feature",
+    title: "Implement 2FA and CAPTCHA",
+    agentStatus: "idle",
+    lastUserText: "Implement two-factor authentication and CAPTCHA validation.",
+    lastAgentFull: "Implemented 2FA and all tests pass. The CAPTCHA integration is complete. All requirements are complete."
+  };
+  const cAuth = deriveGoalContract(authFeatureThread);
+  assert.equal(cAuth.milestones.filter((m) => m.status === "blocked_on_owner").length, 0);
+  assert.equal(evaluateGoalCompletion(cAuth, authFeatureThread).verdict, "verified_done", "implementing 2FA/CAPTCHA must not be mistaken for an unresolved auth blocker");
+});
