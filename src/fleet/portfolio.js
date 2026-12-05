@@ -6,7 +6,7 @@
 // exact same truth across all projects — and ensures no unmuted `needs-human`
 // thread can silently vanish without an active decision item.
 
-import { clampText, redactSecrets } from "./contracts.js";
+import { clampText, isSelfThread, redactSecrets } from "./contracts.js";
 import { needsOwnerDecision } from "./cards.js";
 
 function toMs(value) {
@@ -424,13 +424,29 @@ export function reconcileOrphanedDecisions(supervisor, { now = Date.now() } = {}
   const followupReminderHours = supervisor?.store?.preferences?.()?.followupReminderHours ?? null;
 
   for (const thread of threads) {
-    if (!thread?.key || thread.excluded) continue;
+    if (!thread?.key || thread.excluded || thread.archived) continue;
+    if (isSelfThread(thread, supervisor?.config)) continue;
+    const failover = store.providerFailoverFor?.(thread.key) ?? null;
+    if (failover?.newKey && failover.newKey !== thread.key) {
+      const linkMs = toMs(failover.at);
+      const ownerMs = toMs(thread.lastOwnerAt) ?? toMs(thread.lastUserAt);
+      if (!linkMs || !ownerMs || ownerMs <= linkMs) continue;
+    }
     if (!needsHumanThread(thread)) continue;
     if (isMutedThread(muted, thread.key, now)) continue;
     checked += 1;
     if (openThreadKeys.has(thread.key)) continue;
 
     if (isThreadSettledOrHeld(thread, { allQuestions, now, followupReminderHours })) continue;
+    // Never surface a stale post-merge card from portfolio reconciliation when
+    // the thread's only attached PR has a known merged/closed timestamp and the
+    // agent did not ask again after it closed. When closure time is unknown,
+    // preserve the decision rather than suppressing fresh work on a reused chat.
+    if (thread.pr && ["MERGED", "CLOSED"].includes(String(thread.pr.state ?? "").toUpperCase())) {
+      const prClosedMs = toMs(thread.pr.mergedAt) ?? toMs(thread.pr.closedAt);
+      const lastAgentMs = toMs(thread.lastAgentAt);
+      if (prClosedMs !== null && (!lastAgentMs || lastAgentMs <= prClosedMs)) continue;
+    }
 
     const agentMs = toMs(thread.lastAgentAt) ?? toMs(thread.lastActivityAt);
     const askText = clampText(redactSecrets(thread.lastAgentText ?? thread.lastAgentTail ?? ""), 900);

@@ -10,13 +10,18 @@ struct SupervisorOnCallControls: View {
         if call.enabled {
           Label("On Call · \(call.status)", systemImage: call.statusIcon)
             .font(.caption.weight(.medium))
-            .foregroundStyle(call.status == "Listening" ? Color.accentColor : .primary)
+            .foregroundStyle(call.status == "Listening" || call.status == "Hands-Free" ? Color.accentColor : .primary)
           Button(call.muted ? "Unmute" : "Mute") { call.toggleMute() }
           Button(call.manuallyHolding ? "Send voice" : "Talk") {
             if call.manuallyHolding { call.release(.mic) } else { call.press(.mic) }
           }
-          .disabled(call.muted || call.speakingAlert || (voice.isHeld && !call.manuallyHolding))
+          .disabled(call.muted || call.speakingAlert || voice.handsFree || (voice.isHeld && !call.manuallyHolding))
           .help("Start talking, then click Send voice. The global shortcut records only while held.")
+          Button(voice.handsFree && voice.active ? "Stop Hands-Free" : "Hands-Free (30s)") {
+            call.toggleHandsFree()
+          }
+          .disabled(call.muted || call.speakingAlert || call.manuallyHolding || voice.isHeld)
+          .help("Continuous back-and-forth voice conversation. Returns automatically to zero-token standby after 30s of quiet.")
           Menu("Needs You: \(call.alertMode.rawValue)") {
             ForEach(OnCallAlertMode.allCases, id: \.self) { mode in
               Button(mode.rawValue) { call.setAlertMode(mode) }
@@ -26,7 +31,55 @@ struct SupervisorOnCallControls: View {
               Button("Allow Focus status for spoken alerts…") { call.requestFocusSharing() }
             }
           }
-          .help("Ping or speak for new decisions. Speak uses a system ping if Focus status is unavailable.")
+          .help("Ping or speak for new decisions. Speak pauses automatically while you're on another call.")
+          Menu("All-Day") {
+            Button {
+              call.setStayOnAllDay(!call.stayOnAllDay)
+            } label: {
+              if call.stayOnAllDay {
+                Label("Stay On Call all day (auto-resume after calls & unlock)", systemImage: "checkmark")
+              } else {
+                Text("Stay On Call all day (auto-resume after calls & unlock)")
+              }
+            }
+            Button {
+              call.setAutoListenAfterAlert(!call.autoListenAfterAlert)
+            } label: {
+              if call.autoListenAfterAlert {
+                Label("Listen 30s hands-free after spoken alerts", systemImage: "checkmark")
+              } else {
+                Text("Listen 30s hands-free after spoken alerts")
+              }
+            }
+            Divider()
+            Button {
+              call.setWakeWordEnabled(!call.wakeWordEnabled)
+            } label: {
+              if call.wakeWordEnabled {
+                Label("Local Wake Word (free, on-device)", systemImage: "checkmark")
+              } else {
+                Text("Local Wake Word (free, on-device)")
+              }
+            }
+            Menu("Wake Keywords (\(call.wakeKeywords))") {
+              ForEach([
+                ("open agi, openagi, hey supervisor, supervisor", "OpenAGI & Supervisor (Default)"),
+                ("hey supervisor, supervisor", "Supervisor only"),
+                ("open agi, openagi", "OpenAGI only")
+              ], id: \.0) { preset, label in
+                Button {
+                  call.setWakeKeywords(preset)
+                } label: {
+                  if call.wakeKeywords == preset {
+                    Label(label, systemImage: "checkmark")
+                  } else {
+                    Text(label)
+                  }
+                }
+              }
+            }
+          }
+          .help("Keep On Call armed all day without interrupting calls, auto-listen 30s after alerts, or use free local wake words.")
           Spacer(minLength: 0)
           Button("End On Call") { call.end() }
         } else {
@@ -48,7 +101,7 @@ struct SupervisorOnCallControls: View {
           }
           .font(.caption)
         }
-        if let note = call.interruption ?? voice.error ?? voice.notice {
+        if let note = voice.error ?? call.interruption ?? voice.notice {
           Text(note).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
         } else {
           Text(HotkeyManager.shared.voiceShortcutHelp)
@@ -81,9 +134,11 @@ struct SupervisorOnCallControls: View {
 extension SupervisorOnCall {
   var statusIcon: String {
     switch status {
-    case "Listening": "mic.fill"
+    case "Listening", "Hands-Free": "mic.fill"
     case "Speaking": "speaker.wave.2.fill"
     case "Muted": "mic.slash.fill"
+    case "Busy (on a call)": "phone.fill"
+    case "Wake Word": "ear"
     case "Reconnecting": "arrow.clockwise"
     case "Thinking": "ellipsis"
     default: "waveform"

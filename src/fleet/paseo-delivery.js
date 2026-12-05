@@ -1144,7 +1144,7 @@ async function deliverPaseoOnce({ config, thread, text, store, actionId, base, f
   const ownerInitiated = OWNER_PLAYBOOKS.has(base?.playbook);
   const silentStuckRecovery = !ownerInitiated
     && Boolean(thread?.meta?.silentStuck)
-    && ["status-check", "resume", "unblock-snag"].includes(base?.playbook);
+    && ["status-check", "resume", "unblock-snag", "unblock-dependency"].includes(base?.playbook);
   const errorRecovery = !ownerInitiated && (
     base?.playbook === "error-retry"
     || String(base?.playbook ?? "").startsWith("precedent:")

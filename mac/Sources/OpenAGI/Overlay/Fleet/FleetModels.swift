@@ -511,21 +511,27 @@ struct FleetPreferences: Decodable, Equatable {
   let mergePolicy: String?
   let allowAdminMergeOnOwnerApproval: Bool
   let cadence: String?
+  let defaultPermittedNudges: String?
+  let autoSlices: [String: String]
 
   enum CodingKeys: String, CodingKey {
-    case autoApprove, mergePolicy, allowAdminMergeOnOwnerApproval, cadence
+    case autoApprove, mergePolicy, allowAdminMergeOnOwnerApproval, cadence, defaultPermittedNudges, autoSlices
   }
 
   init(
     autoApprove: Bool = true,
     mergePolicy: String? = nil,
     allowAdminMergeOnOwnerApproval: Bool = false,
-    cadence: String? = nil
+    cadence: String? = nil,
+    defaultPermittedNudges: String? = nil,
+    autoSlices: [String: String] = [:]
   ) {
     self.autoApprove = autoApprove
     self.mergePolicy = mergePolicy
     self.allowAdminMergeOnOwnerApproval = allowAdminMergeOnOwnerApproval
     self.cadence = cadence
+    self.defaultPermittedNudges = defaultPermittedNudges
+    self.autoSlices = autoSlices
   }
 
   init(from decoder: Decoder) throws {
@@ -535,6 +541,8 @@ struct FleetPreferences: Decodable, Equatable {
     let explicitAdmin = try? c.decodeIfPresent(Bool.self, forKey: .allowAdminMergeOnOwnerApproval)
     allowAdminMergeOnOwnerApproval = explicitAdmin ?? (mergePolicy == "admin_when_owner_approves")
     cadence = try? c.decodeIfPresent(String.self, forKey: .cadence)
+    defaultPermittedNudges = try? c.decodeIfPresent(String.self, forKey: .defaultPermittedNudges)
+    autoSlices = (try? c.decodeIfPresent([String: String].self, forKey: .autoSlices)) ?? [:]
   }
 }
 
@@ -552,6 +560,9 @@ struct FleetStatus: Equatable {
   let freshness: [String]
   let autoApprove: Bool?
   let allowAdminMergeOnOwnerApproval: Bool
+  let cadence: String?
+  let defaultPermittedNudges: String?
+  let autoSlices: [String: String]
 
   init(
     mode: String,
@@ -562,7 +573,10 @@ struct FleetStatus: Equatable {
     nextTickAt: String? = nil,
     freshness: [String] = [],
     autoApprove: Bool? = nil,
-    allowAdminMergeOnOwnerApproval: Bool = false
+    allowAdminMergeOnOwnerApproval: Bool = false,
+    cadence: String? = nil,
+    defaultPermittedNudges: String? = nil,
+    autoSlices: [String: String] = [:]
   ) {
     self.mode = mode
     self.enabled = enabled
@@ -573,6 +587,9 @@ struct FleetStatus: Equatable {
     self.freshness = freshness
     self.autoApprove = autoApprove
     self.allowAdminMergeOnOwnerApproval = allowAdminMergeOnOwnerApproval
+    self.cadence = cadence
+    self.defaultPermittedNudges = defaultPermittedNudges
+    self.autoSlices = autoSlices
   }
 }
 
@@ -627,7 +644,10 @@ struct FleetState: Decodable, Equatable {
       nextTickAt: nextTickAt,
       freshness: freshnessBanner?.text ?? [],
       autoApprove: preferences?.autoApprove,
-      allowAdminMergeOnOwnerApproval: preferences?.allowAdminMergeOnOwnerApproval ?? false
+      allowAdminMergeOnOwnerApproval: preferences?.allowAdminMergeOnOwnerApproval ?? false,
+      cadence: preferences?.cadence,
+      defaultPermittedNudges: preferences?.defaultPermittedNudges,
+      autoSlices: preferences?.autoSlices ?? [:]
     )
   }
 }
@@ -687,6 +707,9 @@ struct FleetCardBrief: Decodable, Equatable {
   /// with one question (that keeps the single decision contract).
   var questionItems: [FleetQuestionItem] = []
   var questionItemsSummary: FleetQuestionItemsSummary? = nil
+  /// The Merge / Admin Merge of this card's PR, from any card naming it:
+  /// running, merged, or halted with the exact reason. Nil when none is recent.
+  var mergeAttempt: FleetMergeAttempt? = nil
 
   /// The question this card is about.
   var questionKey: String { questionId ?? id }
@@ -710,7 +733,7 @@ struct FleetCardBrief: Decodable, Equatable {
   enum CodingKeys: String, CodingKey {
     case id, questionId, needsYou, kind, brief, recommendation, prRef, prUrl, ciState, adminMergeEligible
     case decisionView, primaryAction, secondaryAction, extraActions, suggestedReplies
-    case questionItems, questionItemsSummary
+    case questionItems, questionItemsSummary, mergeAttempt
   }
   private enum BriefKeys: String, CodingKey { case context, currentState, whatChanged, decision }
 
@@ -720,7 +743,8 @@ struct FleetCardBrief: Decodable, Equatable {
        adminMergeEligible: Bool = false,
        decisionView: FleetDecisionView? = nil, primaryAction: FleetCardAction? = nil, secondaryAction: FleetCardAction? = nil,
        extraActions: [FleetCardAction] = [], suggestedReplies: [String] = [],
-       questionItems: [FleetQuestionItem] = [], questionItemsSummary: FleetQuestionItemsSummary? = nil) {
+       questionItems: [FleetQuestionItem] = [], questionItemsSummary: FleetQuestionItemsSummary? = nil,
+       mergeAttempt: FleetMergeAttempt? = nil) {
     self.id = id
     self.questionId = questionId
     self.needsYou = needsYou
@@ -741,6 +765,7 @@ struct FleetCardBrief: Decodable, Equatable {
     self.suggestedReplies = suggestedReplies
     self.questionItems = questionItems
     self.questionItemsSummary = questionItemsSummary
+    self.mergeAttempt = mergeAttempt
   }
 
   init(from decoder: Decoder) throws {
@@ -776,6 +801,7 @@ struct FleetCardBrief: Decodable, Equatable {
       .compactMap(\.value)
       .filter { seenItems.insert($0.itemId).inserted }
     questionItemsSummary = try? c.decodeIfPresent(FleetQuestionItemsSummary.self, forKey: .questionItemsSummary)
+    mergeAttempt = try? c.decodeIfPresent(FleetMergeAttempt.self, forKey: .mergeAttempt)
   }
 }
 
@@ -807,6 +833,26 @@ struct FleetAdminMergeOutcome: Decodable, Equatable {
   let prRef: String?
   let detail: String?
   let consent: FleetAdminMergeConsent?
+  var reason: String? = nil
+  /// True when this click joined a merge of the same PR already running.
+  var joined: Bool? = nil
+}
+
+/// One PR's Merge / Admin Merge as the hub tracks it across every card that
+/// names it (src/fleet/merge-attempts.js). The hub owns it; the app shows it.
+struct FleetMergeAttempt: Decodable, Equatable {
+  let status: String
+  var kind: String? = nil
+  var prRef: String? = nil
+  var detail: String? = nil
+  var reason: String? = nil
+  var retryAt: String? = nil
+  var clicks: Int? = nil
+  var startedAt: String? = nil
+  var finishedAt: String? = nil
+
+  /// Running on the fleet computer: the card's merge buttons wait for it.
+  var isPending: Bool { status == "pending" }
 }
 
 struct FleetAdminMergeResponse: Decodable {

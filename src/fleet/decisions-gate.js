@@ -223,6 +223,8 @@ export function createDecisionsKeepAliveGate({
             }
           : null,
         planned_nudge: clampText(redactSecrets(decision?.message ?? ""), 280),
+        initial_goal: thread?.meta?.firstUserText ? clampText(redactSecrets(thread.meta.firstUserText), 300) : null,
+        interrupted_mid_work: Boolean(thread?.meta?.interruptedTool || thread?.agentStatus === "aborted"),
         last_owner_message: clampTail(redactSecrets(thread?.lastUserText ?? ""), 360),
         last_agent_message: clampTail(
           redactSecrets(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || ""),
@@ -237,9 +239,11 @@ export function createDecisionsKeepAliveGate({
           name: `c${idx}_keep_alive`,
           instructions:
             `Inspect \`candidates[${idx}]\`. Did this coding session stop with unfinished in-scope work ` +
-            `(such as promised next steps, newly completed or failed CI checks on its PR, or incomplete verification) ` +
+            `(such as promised next steps, newly completed or failed CI checks on its PR, incomplete verification, ` +
+            `or stopping mid-work after an interrupted/rejected tool call without finishing \`initial_goal\`) ` +
             `such that sending a short continuation prompt will help it finish autonomously without needing human approval? ` +
-            `Answer low if the session already finished its task, was explicitly stopped by the owner, or is waiting on an active background/CI run.`
+            `Answer low if the session already finished its task, was explicitly stopped by the owner, is waiting on an active background/CI run, ` +
+            `or is explicitly waiting on another agent/session or ongoing host/infrastructure recovery (such as disk cleanup or a sibling agent handoff).`
         });
         questions.push({
           type: "predicate",

@@ -1523,11 +1523,26 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
       // Setup wizard handlers — work both during first-run (auth-bypassed)
       // and after-auth (so users can re-edit env from the dashboard's Settings).
       if (method === "GET" && pathname === "/setup") {
-        // Re-runs prefill from the live env: the existing auth token is
-        // KEPT (a re-run used to silently rotate it on save), provider/
-        // model/budget show their current values, and already-set secrets
-        // get a "saved" marker instead of looking unconfigured.
-        return sendHtml(res, 200, (url.searchParams.get("advanced") === "1" ? renderAdvancedWizard : renderWizard)({ existingEnv: process.env }), extraCookies);
+        // Re-runs prefill from live env AND persisted Supervisor preferences so
+        // reopening /setup to change a model never overwrites choices made in
+        // the web or Mac controls. Recommended defaults apply to fresh setup.
+        let existingFleet = null;
+        if (!setupActive) {
+          try {
+            if (typeof runtime.fleetSupervisor?.getState === "function") {
+              const fleetState = runtime.fleetSupervisor.getState();
+              existingFleet = { mode: fleetState?.mode ?? null, preferences: fleetState?.preferences ?? null };
+            } else if (dataDir) {
+              const fleetDir = path.join(dataDir, "fleet");
+              if (fsSync.existsSync(path.join(fleetDir, "state.json"))) {
+                const { FleetStore } = await import("./fleet/store.js");
+                const fleetStore = new FleetStore({ dir: fleetDir });
+                existingFleet = { mode: fleetStore.mode, preferences: fleetStore.preferences() };
+              }
+            }
+          } catch { /* fallback to existingEnv */ }
+        }
+        return sendHtml(res, 200, (url.searchParams.get("advanced") === "1" ? renderAdvancedWizard : renderWizard)({ existingEnv: process.env, existingFleet }), extraCookies);
       }
       if (method === "GET" && pathname === "/setup/status") {
         return sendJson(res, 200, { onDevice: Boolean(deviceModelHub.connected && deviceModelHub.info && deviceModelHub.info.model !== "unavailable"), availability: deviceModelHub.connected ? deviceModelHub.info?.availability ?? "connecting" : "disconnected" });
@@ -1570,24 +1585,45 @@ export function createHostedInterface(runtime = createDefaultRuntime(), options 
             if (["true", "1", "yes", "on"].includes(rawAuto)) wizardAutoApprove = true;
             else if (["false", "0", "no", "off"].includes(rawAuto)) wizardAutoApprove = false;
           }
-          if (wizardFleetMode || wizardAutoApprove !== null) {
+          const { CADENCE_MODES, DEFAULT_NUDGE_MODES, applyPreferencePatch, parseAutoSlicesEnv } = await import("./fleet/preferences.js");
+          const wizardAutoSlices = body.OPENAGI_SUPERVISOR_AUTO_SLICES !== undefined
+            ? parseAutoSlicesEnv(body.OPENAGI_SUPERVISOR_AUTO_SLICES)
+            : null;
+          const rawCadence = body.OPENAGI_SUPERVISOR_CADENCE !== undefined
+            ? String(body.OPENAGI_SUPERVISOR_CADENCE).trim().toLowerCase()
+            : "";
+          const wizardCadence = CADENCE_MODES.includes(rawCadence) ? rawCadence : null;
+          const rawNudges = body.OPENAGI_SUPERVISOR_NUDGES !== undefined
+            ? String(body.OPENAGI_SUPERVISOR_NUDGES).trim().toLowerCase()
+            : "";
+          const wizardNudges = DEFAULT_NUDGE_MODES.includes(rawNudges) ? rawNudges : null;
+          const prefPatch = {};
+          if (wizardAutoApprove !== null) prefPatch.autoApprove = wizardAutoApprove;
+          if (wizardAutoSlices) prefPatch.autoSlices = wizardAutoSlices;
+          if (wizardCadence) prefPatch.cadence = wizardCadence;
+          if (wizardNudges) prefPatch.defaultPermittedNudges = wizardNudges;
+          const hasPrefPatch = Object.keys(prefPatch).length > 0;
+          if (wizardFleetMode || hasPrefPatch) {
             if (runtime.fleetSupervisor) {
               if (wizardFleetMode && typeof runtime.fleetSupervisor.setMode === "function") {
                 await Promise.resolve(runtime.fleetSupervisor.setMode(wizardFleetMode, { syncAutoApprove: wizardAutoApprove === null }));
               }
-              if (wizardAutoApprove !== null && typeof runtime.fleetSupervisor.updatePreferences === "function") {
-                await Promise.resolve(runtime.fleetSupervisor.updatePreferences({ autoApprove: wizardAutoApprove }));
+              if (hasPrefPatch && typeof runtime.fleetSupervisor.updatePreferences === "function") {
+                await Promise.resolve(runtime.fleetSupervisor.updatePreferences(prefPatch));
               }
             } else if (dataDir) {
-              const [{ FleetStore }, { applyPreferencePatch }] = await Promise.all([
-                import("./fleet/store.js"),
-                import("./fleet/preferences.js")
-              ]);
+              const { FleetStore } = await import("./fleet/store.js");
               const fleetStore = new FleetStore({ dir: path.join(dataDir, "fleet") });
               if (wizardFleetMode) fleetStore.setMode(wizardFleetMode);
-              if (wizardAutoApprove !== null) {
-                fleetStore.savePreferences(applyPreferencePatch(fleetStore.preferences(), { autoApprove: wizardAutoApprove }));
+              if (hasPrefPatch) {
+                fleetStore.savePreferences(applyPreferencePatch(fleetStore.preferences(), prefPatch));
               }
+            }
+          }
+          if (body.OPENAGI_VOICE !== undefined) {
+            const rawVoice = String(body.OPENAGI_VOICE).trim().toLowerCase();
+            if (["0", "false", "no", "off"].includes(rawVoice)) {
+              voiceRelay?.disconnectAll?.("Voice was turned off during setup.");
             }
           }
           const { createModelProvider } = await import("./model-provider.js");
@@ -5945,6 +5981,20 @@ async function applyOutreachAction(runtime, item, action, note, { actor = null }
       if (!runtime.clarifications.answer(ref.id, action)) throw new Error("clarification not answerable");
       return;
     case "fleet": {
+      // "merge" on a PR's merge card is its Merge button: the owner's tap
+      // runs the card's guarded Merge (live checks first; one attempt per PR
+      // across cards) and its outcome comes back, never a silent close.
+      if (OUTREACH_MERGE_RE.test(String(action ?? "")) && actor?.by === "owner" && typeof runtime.fleetSupervisor?.actCard === "function") {
+        const question = (runtime.fleetSupervisor.getState?.().questions ?? []).find((q) => q?.id === ref.id) ?? null;
+        if (question?.kind === "ready" && question.prRef) {
+          const merged = await runtime.fleetSupervisor.actCard(ref.id, { op: "merge", actor: actor.by, actorVia: actor.via ?? null });
+          if (!merged) {
+            throw outreachActionConflict(runtime.fleetSupervisor.closedCardDetail?.(ref.id)?.detail ?? "This card is no longer open; nothing was merged.");
+          }
+          if (merged.ok === false) throw outreachActionConflict(merged.detail ?? `Not merged: ${question.prRef}.`);
+          return;
+        }
+      }
       const r = await runtime.fleetSupervisor?.answerQuestion(ref.id, action, action === "Answer question" ? { clarification: note } : undefined);
       if (!r) throw new Error("fleet question not answerable");
       if (r.nonResolving && r.plan) return { nonResolving: true, plan: r.plan };
@@ -5973,6 +6023,8 @@ async function applyOutreachAction(runtime, item, action, note, { actor = null }
       throw new Error(`no handler for outreach item kind "${ref.kind}" with action "${action}"`);
   }
 }
+
+const OUTREACH_MERGE_RE = /^\s*(?:merge|merge now|merge pr|merge it|ship|ship it)\s*$/i;
 
 function outreachActionConflict(message) {
   const error = new Error(message);

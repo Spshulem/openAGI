@@ -21,13 +21,14 @@ import { readOrCreateIdentity } from "../node-registry.js";
 import { appendSharedThreadMessages } from "../shared-conversations.js";
 import { isSelfThread, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parsePrRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, deliberateStop, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
-import { diagnoseAgentBlocker, estimateExpectedCheckIn } from "./watchdog.js";
+import { dependencyResolvedByLine, diagnoseAgentBlocker, estimateExpectedCheckIn, replyClearedDependencyWithoutRelapse } from "./watchdog.js";
+import { extractBlockerSignals, findUnblockingSiblings, planBlockerUnblock } from "./blocker-unblock.js";
 import { createExecutor, isPresenceBlock } from "./executor.js";
 import { JUDGED_PLAYBOOKS, agentReply, createNudgeJudge } from "./judge.js";
 import { createNotifier, isQuietHour, resolveQuietTimeZone } from "./notify.js";
 import { buildContextRequestMessage, classifyAsk, decisionContextFromQuestion, groupItemName, renderDecisionContext, shouldHoldForContext, stripInternalIds } from "./decision-context.js";
 import { BUNDLED_PLAYBOOKS_DIR, loadOwnerNotes, loadPlaybooks, renderTemplate, userPlaybooksDir } from "./playbooks.js";
-import { agentAskKey, asksToMergePr, chooseRoute, decideInfra, decideThread, dedupeDecisions, infraHealth, ownerLabel, repeatsLastSend } from "./policy.js";
+import { agentAskKey, asksToMergePr, chooseRoute, decideInfra, decideThread, dedupeDecisions, infraHealth, ownerActiveUntil, ownerDrivenUntil, ownerLabel, repeatsLastSend } from "./policy.js";
 import { REVIEW_MAX_QUESTIONS, createReviewRunner, questionPrRefs, reviewContext, reviewFingerprint, reviewQuestions } from "./review.js";
 import { StorageManager } from "./storage.js";
 import { FleetStore, formatSnoozeEnd, isQuestionSnoozed, questionLinksOf, snoozeUntilFor } from "./store.js";
@@ -35,12 +36,15 @@ import { SuggestionManager, createDiagnoseModels, diagnoseDue, runDiagnosis } fr
 import { localDay } from "./diagnose.js";
 import { buildCatchUpSummary, summaryCards, buildOwnerDecision, buildSupervisorDeck, computeBlockingImpact, deriveActorLabel, deriveBoardLabels, deriveCardProject, deriveSubchannel, extractExplicitQuestionPrRef, needsOwnerDecision, noticeHoldScope } from "./cards.js";
 import { ADMIN_MERGE_WAIVER, executeAdminMerge, executeSafePrMerge, preflightAdminMerge } from "./intent-resolver.js";
+import { MergeAttempts, mergeAttemptKey } from "./merge-attempts.js";
 import { HANDOFF_RETRY_MS, HandoffQueue, handoffStaleReason } from "./handoff-queue.js";
 import { throttleFor } from "./github-throttle.js";
 import { AFFIRMATIVE_ANSWERS, applyPreferencePatch, classifyQuestionSlice, effectiveCheckinCooldownMs, isSuppressedByQuietCadence, isSuppressedFromProactiveChat, pickAffirmativeOption, recordAutonomousSliceAction, recordPreferenceSignal } from "./preferences.js";
 import { dedupeDecisionDeltas, isClosedOrContradictoryDecision, reviewProactiveUpdateWithAgent } from "./proactive-gate.js";
 import { batchActCards, inspectRepoStatus, listWorkspaces, readChatTranscript, startPaseoSession } from "./coordinator.js";
 import { archiveSessions, listCleanupCandidates, requestSessionCloseout, summarizeCleanupForStatus } from "./cleanup.js";
+import { buildSessionLifecycleAudit } from "./session-lifecycle.js";
+import { auditOpenPrs } from "./pr-audit.js";
 import { deliverSecretToSession } from "./secret-handoff.js";
 import { DEFAULT_DECISIONS_MODEL, DEFAULT_DECISIONS_TIMEOUT_MS, DEFAULT_DECISIONS_URL, createDecisionsKeepAliveGate, evaluateQuestionsRelevanceWithDecisions } from "./decisions-gate.js";
 import { buildFleetHierarchy, dispatchManagerGoal, syncThemesToPaseoLabels } from "./themes.js";
@@ -49,6 +53,7 @@ import { FRESHNESS_REASONS, SourceHealth, buildFreshness, markCardEvidence, prEv
 import { UsageMeter } from "./usage-meter.js";
 import { mergeCardBlocked, reconcileTerminalRead, terminalPrView } from "./terminal-prs.js";
 import { buildBugDispatchMessage, collectArchiveThreads, mergeThreadsWithArchives, routeCustomerIssue, searchFleet } from "./search.js";
+import { FleetSessionIndex, toSearchState } from "./session-index.js";
 import { DEADLINE_MARGIN_MS, UI_INPUT_LATCH, createAppController, createUiDriver, identityToken, restartMaxMs, uiIdentity } from "./ui-delivery.js";
 import { archivePaseoAgent, createPaseoSource, dedupeConsecutiveMessages, hostApi, paseoThread, providerLimitNotice, stripAgentInternalMarkup, unarchivePaseoAgent, withPaseo } from "./sources/paseo.js";
 import { checkPaseoReceipt, failoverPaseoSessionProvider, paseoAgentState, paseoImagesHash, readPaseoAgent, titlesMatchForFailover } from "./paseo-delivery.js";
@@ -247,7 +252,11 @@ const GROUPED_KINDS = Object.freeze({
 // the review never closes or rewrites one either.
 export const SELF_FINDING_KINDS = new Set(["self-fix", "suggestion", "open", "deliver", "stuck", "paused", "storage", "agent-card", "completed", "session-error"]);
 function bypassesBackgroundReview(question) {
-  return SELF_FINDING_KINDS.has(question?.kind) || question?.meta?.hasPlanArtifact === "true";
+  return SELF_FINDING_KINDS.has(question?.kind)
+    || question?.meta?.hasPlanArtifact === "true"
+    || question?.meta?.wall === "true"
+    || question?.meta?.ownerBlocker === true
+    || question?.meta?.ownerBlocker === "true";
 }
 // The owner's Scan now reviews at most this many batches (15 questions each).
 const FORCED_REVIEW_ROUNDS = 4;
@@ -896,6 +905,8 @@ const APP_ONLY_OPTIONS = new Set(["open thread", "opened"]);
 // Admin Merge: how long a previewed consent stays confirmable, and the one
 // answer every non-owner path gets.
 const ADMIN_MERGE_CONSENT_TTL_MS = 5 * 60_000;
+// An answer that means "merge this PR" (the card's Merge button, not an answer).
+const MERGE_ANSWER_RE = /^\s*(?:merge|merge now|merge pr|merge it|ship|ship it)\s*$/i;
 const ADMIN_MERGE_OWNER_ONLY = "Admin Merge only runs from the owner's own Admin Merge control, after previewing exactly what it waives.";
 // Asks the owner must read in full before any button: a release or deploy,
 // a delete, a merge.
@@ -1021,6 +1032,8 @@ export class FleetSupervisor {
     this.proactiveTimeZone = config?.notify?.timeZone ?? config?.timeZone ?? null;
     this.config = config?.paths && config?.limits ? config : resolveFleetConfig(process.env, config ?? {});
     this._store = null;
+    this._sessionIndex = null;
+    this._indexingPromise = null;
     this._executor = null;
     this._notifier = null;
     this._playbooks = null;
@@ -1031,6 +1044,7 @@ export class FleetSupervisor {
     this.lastError = null;
     this.lastThreads = new Map();
     this.knownThreads = new Map();
+    this.allDiscoveredThreads = new Map();
     this.knownRows = new Map();
     this.lastPrs = new Map();
     // threadKey -> scan ordinal. Activity alone must not keep quiet chats
@@ -1088,6 +1102,9 @@ export class FleetSupervisor {
     this.ownerAnsweredAt = new Map();
     // token -> the owner's previewed Admin Merge (see previewAdminMerge).
     this.adminMergeConsents = new Map();
+    // One Merge / Admin Merge per PR at a time across every card naming it,
+    // and each PR's last outcome for its cards (merge-attempts.js).
+    this.mergeAttempts = new MergeAttempts({ now: () => this.now() });
     // `${stewardThreadKey}|${domain}|${scope}` -> timestamp of last delegated ops ping.
     this.stewardDelegations = new Map();
     // `${stewardThreadKey}|${domain}|${scope}` -> { started, done } for in-flight background sends.
@@ -1095,6 +1112,10 @@ export class FleetSupervisor {
     // question.id -> delegated once already (if snooze expires still blocked,
     // escalate cleanly to Needs You instead of looping forever).
     this.delegatedQuestions = new Set();
+    // blockedThreadKey -> active sibling-agent unblock watch { blockedThreadKey, siblingThreadKey, siblingLabel, blockerFingerprint, startedAt, expiresAt }.
+    this.blockerCoordinations = new Map();
+    // `${blockedThreadKey}|${siblingThreadKey}|${blockerFingerprint}` -> timestamp of last coordination attempt (anti-loop cooldown).
+    this.blockerCoordinationHistory = new Map();
   }
 
   now() {
@@ -1133,6 +1154,23 @@ export class FleetSupervisor {
       this._store.migrateJudgeAskKeys(agentAskKey);
     }
     return this._store;
+  }
+
+  get sessionIndex() {
+    if (!this._sessionIndex) {
+      if (this.deps.sessionIndex) {
+        this._sessionIndex = this.deps.sessionIndex;
+      } else {
+        const tmpRoot = os.tmpdir();
+        const inTempTestDir = Boolean(this.dataDir && path.resolve(this.dataDir).startsWith(path.resolve(tmpRoot) + path.sep));
+        this._sessionIndex = new FleetSessionIndex({
+          dir: path.join(this.dataDir, "fleet"),
+          budgetGuard: this.runtime?.budget ?? null,
+          forceHash: inTempTestDir
+        });
+      }
+    }
+    return this._sessionIndex;
   }
 
   get mode() {
@@ -1479,6 +1517,14 @@ export class FleetSupervisor {
   async gateDecisionContext(question, { byKey, budgetLeft = 0, started = this.now() } = {}) {
     const ctx = this.decisionContextFor(question);
     if (!ctx || ctx.askType !== "decision" || ctx.complete) return { hold: false, sent: false, ctx };
+    // Confirmed operator/access/blocker walls already carry the concrete wall
+    // summary; never stall their owner alert waiting on a formatting roundtrip.
+    const isDirectWall = question?.meta?.wall === "true"
+      || question?.meta?.ownerBlocker === true
+      || question?.meta?.ownerBlocker === "true";
+    if (isDirectWall && String(question?.body ?? "").trim()) {
+      return { hold: false, sent: false, ctx };
+    }
     const missingKey = ctx.missing.join(",");
     const prior = question.contextRequest ?? null;
     let sent = false;
@@ -1864,6 +1910,1113 @@ export class FleetSupervisor {
     return { delegatedIds, sentCount };
   }
 
+  // Coordinates external/cross-session blockers (e.g. red main, shared Pulumi,
+  // upstream PR/infra dependencies) with owning sibling Paseo sessions when safe,
+  // resumes the blocked session once the sibling responds, and enriches confirmed
+  // operator/owner walls with sibling & precedent context so owner alerts fire
+  // immediately without silent drops.
+  async processDependencyBlockersAndEnrichAlerts({
+    items = [],
+    decisions = [],
+    asks = [],
+    askedThreadKeys = new Set(),
+    byKey = new Map(),
+    prs = new Map(),
+    started = this.now(),
+    config = this.config,
+    deferUi = false,
+    typedInto = new Set(),
+    attempted = new Set(),
+    sends = 0
+  } = {}) {
+    const WATCH_TTL_MS = 45 * MIN;
+    const COORD_COOLDOWN_MS = 60 * MIN;
+    for (const [k, at] of this.blockerCoordinationHistory.entries()) {
+      if (started - at >= COORD_COOLDOWN_MS) this.blockerCoordinationHistory.delete(k);
+    }
+    const suppressDependencyNudge = (threadKey, nextAction, reason, question = null) => {
+      for (let idx = 0; idx < decisions.length; idx += 1) {
+        const d = decisions[idx];
+        if (d?.threadKey === threadKey && d.action === "nudge" && d.playbook === "unblock-dependency") {
+          decisions[idx] = { ...d, action: nextAction, playbook: null, message: null, reason, ...(question ? { question } : {}) };
+        }
+      }
+    };
+    const suppressPendingSendsFor = (threadKey, reason) => {
+      for (let idx = 0; idx < decisions.length; idx += 1) {
+        const d = decisions[idx];
+        if (d?.threadKey === threadKey && SENDING.has(d.action)) {
+          decisions[idx] = { ...d, action: "wait", playbook: null, message: null, reason };
+        }
+      }
+    };
+    const mutedKeys = new Set(
+      [...(byKey?.keys?.() ?? [])].filter((key) => Boolean(this.store.mutedUntil(key)))
+    );
+    const activeWorkItems = (() => {
+      try { return this.activeWork?.getActiveWork?.({ limit: 80 })?.items ?? []; } catch { return []; }
+    })();
+    const precedents = (() => {
+      try { return this.precedentMemory?.list?.() ?? []; } catch { return []; }
+    })();
+    const extractPrRefsFromSnippet = (text) => {
+      const refs = [];
+      for (const m of String(text ?? "").matchAll(/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d{1,7})|(?:^|[\s([{"'`])([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d{1,7})\b/gi)) {
+        const repo = (m[1] || m[3] || "").toLowerCase();
+        const num = m[2] || m[4];
+        if (repo && num) refs.push(`${repo}#${num}`);
+      }
+      return [...new Set(refs)];
+    };
+    const normalizeIndexedHit = (row) => {
+      if (!row || typeof row !== "object") return null;
+      if (row.key) {
+        const audit = row.audit && typeof row.audit === "object" ? row.audit : null;
+        if (!audit) return row;
+        return {
+          ...row,
+          status: row.status ?? audit.status ?? null,
+          goal: row.goal ?? row.jobToBeDone ?? audit.goal ?? audit.jobToBeDone ?? null,
+          outcome: row.outcome || audit.outcome || "",
+          deliverables: Array.isArray(row.deliverables) && row.deliverables.length
+            ? row.deliverables
+            : (Array.isArray(audit.deliverables) ? audit.deliverables : [])
+        };
+      }
+      const sid = String(row.sessionId ?? "").trim();
+      if (!sid) return null;
+      const snippet = String(row.snippet ?? "").replace(/<\/?mark>/gi, "").trim();
+      const sessionMeta = (() => {
+        try { return this.runtime?.agentStore?.getSession?.(sid) ?? null; } catch { return null; }
+      })();
+      const title = clampText(redactSecrets(sessionMeta?.title || snippet || sid), 96);
+      return {
+        key: sid.includes(":") ? sid : `session:${sid}`,
+        kind: sid.includes(":") ? sid.split(":")[0] : "session",
+        title,
+        outcome: clampText(redactSecrets(snippet), 240),
+        prRefs: extractPrRefsFromSnippet(`${title} ${snippet}`),
+        lastActivityAt: row.ts ?? sessionMeta?.updatedAt ?? null,
+        archived: false
+      };
+    };
+    const indexedCandidatesFor = async (blockerText, signals = null) => {
+      const out = [];
+      const seen = new Set();
+      const pushNormalized = (rows) => {
+        for (const r of rows ?? []) {
+          const norm = normalizeIndexedHit(r);
+          if (!norm?.key || seen.has(norm.key)) continue;
+          seen.add(norm.key);
+          out.push(norm);
+        }
+      };
+      if (typeof this.sessionIndex?.searchHybrid === "function") {
+        const hybridQuery = clampText(redactSecrets(String(blockerText ?? "")), 240);
+        if (hybridQuery) {
+          try {
+            const res = await this.sessionIndex.searchHybrid(hybridQuery, { limit: 8, includeArchived: true });
+            pushNormalized(res?.results ?? []);
+          } catch { /* best-effort */ }
+        }
+      }
+      if (out.length === 0 && typeof this.runtime?.sessionIndex?.search === "function") {
+        // SessionIndex.search() uses FTS5 AND across all terms, so query focused
+        // high-signal blocker tokens (explicit PR refs, domain terms, top keywords)
+        // rather than a whole multi-sentence paragraph.
+        const focusedQueries = [...new Set([
+          ...(signals?.prRefs ?? []).slice(0, 2),
+          ...(signals?.domains ?? []).slice(0, 2),
+          ...(signals?.keywords ?? []).slice(0, 2)
+        ])].filter(Boolean).slice(0, 3);
+        if (!focusedQueries.length) {
+          const fallbackTerm = clampText(redactSecrets(String(blockerText ?? "")), 80)
+            .split(/\s+/)
+            .find((w) => w.length >= 4);
+          if (fallbackTerm) focusedQueries.push(fallbackTerm);
+        }
+        for (const q of focusedQueries) {
+          if (out.length >= 6) break;
+          try {
+            const rows = await this.runtime.sessionIndex.search(q, { limit: 6 });
+            pushNormalized(rows);
+          } catch { /* best-effort */ }
+        }
+      }
+      return out.slice(0, 6);
+    };
+
+    const ownerIntervenedSince = (thread, sinceMs) => {
+      if (!thread) return false;
+      if (deliberateStop(thread)) return true;
+      if (this.ownerAnswerThreads(started).has(thread.key)) return true;
+      const ownerIso = ownerTurnAt(thread) ?? (!String(thread.lastUserText ?? "").startsWith(SUPERVISOR_PREFIX) ? thread.lastUserAt : null);
+      const ownerMs = Date.parse(ownerIso ?? "") || 0;
+      return ownerMs > sinceMs;
+    };
+    const siblingOwnerHoldReason = (siblingThread) => {
+      if (!siblingThread) return "sibling unavailable";
+      if (deliberateStop(siblingThread)) return "owner stopped sibling session";
+      if (this.ownerAnswerThreads(started).has(siblingThread.key)) return "owner answering sibling session";
+      if (ownerActiveUntil(siblingThread, config.limits, started)) return "owner recently active in sibling session";
+      if (ownerDrivenUntil({ thread: siblingThread, limits: config.limits, now: started, ledger: this.store.ledgerFor(siblingThread.key) })) {
+        return "owner driving sibling session";
+      }
+      return null;
+    };
+    const dropPassiveCompletionAsk = (threadKey) => {
+      for (let idx = asks.length - 1; idx >= 0; idx -= 1) {
+        const a = asks[idx];
+        const k = a?.threadKey ?? a?.question?.threadKey ?? null;
+        if (k === threadKey && (a?.question?.kind === "completed" || a?.question?.kind === "open")) asks.splice(idx, 1);
+      }
+    };
+    const dropInfraBlockerAsk = (threadKey) => {
+      for (let idx = asks.length - 1; idx >= 0; idx -= 1) {
+        const a = asks[idx];
+        const k = a?.threadKey ?? a?.question?.threadKey ?? null;
+        if (k === threadKey && a?.question?.kind === "infra") asks.splice(idx, 1);
+      }
+      if (!asks.some((a) => (a?.threadKey ?? a?.question?.threadKey) === threadKey)) {
+        askedThreadKeys.delete(threadKey);
+      }
+    };
+    const siblingReplyClearedBlocker = (watch, sibThread) => {
+      const text = String(sibThread?.lastAgentFull || sibThread?.lastAgentTail || sibThread?.lastAgentText || "").trim();
+      if (!text) return false;
+      const rawSummary = String(watch?.blockerSummary ?? "").trim();
+      const blockerHint = rawSummary || String(watch?.siblingLabel ?? "");
+      return replyClearedDependencyWithoutRelapse(blockerHint, text);
+    };
+
+    // 1. Reconcile active sibling unblock watches (and deferred sends to busy siblings).
+    const itemByKey = new Map(items.filter((it) => it?.thread?.key).map((it) => [it.thread.key, it]));
+    const waitingDependentsBySibling = new Map();
+    const noteWaitingDependent = (siblingKey, blockedLabel) => {
+      if (!siblingKey || !blockedLabel) return;
+      let set = waitingDependentsBySibling.get(siblingKey);
+      if (!set) { set = new Set(); waitingDependentsBySibling.set(siblingKey, set); }
+      set.add(blockedLabel);
+    };
+    const isSiblingBlockedOnOwner = (sibThread) => {
+      if (!sibThread) return false;
+      const sibItem = itemByKey.get(sibThread.key) ?? null;
+      const sibStatus = String(sibThread.agentStatus ?? "").toLowerCase();
+      return Boolean(
+        sibThread.meta?.blockedOnOwner === true
+        || sibItem?.classified?.state === "needs-human"
+        || sibStatus === "waiting"
+      );
+    };
+    const hasOpenOwnerAskFor = (threadKey) => {
+      if (!threadKey) return false;
+      if (asks.some((a) => (a?.threadKey ?? a?.question?.threadKey) === threadKey && a?.question?.kind !== "completed" && a?.question?.kind !== "open")) {
+        return true;
+      }
+      return (this.store?.openQuestions?.() ?? []).some((q) => q?.threadKey === threadKey && q?.kind !== "completed" && q?.kind !== "open");
+    };
+    for (const [blockedKey, watch] of [...this.blockerCoordinations.entries()]) {
+      const blockedThread = byKey.get(blockedKey) ?? this.knownThreads.get(blockedKey) ?? null;
+      const blockedItem = itemByKey.get(blockedKey) ?? null;
+      const blockedPr = blockedItem?.pr ?? null;
+      const baselineAt = watch.blockedBaselineAt ?? watch.startedAt;
+      const prSettledAt = Date.parse(blockedPr?.mergedAt ?? blockedPr?.closedAt ?? "") || 0;
+      const blockedPrSettledAfter = Boolean(
+        (blockedPr?.state === "MERGED" || blockedPr?.state === "CLOSED")
+        && (prSettledAt === 0 || prSettledAt >= baselineAt)
+      );
+      const blockedWorkDone = !blockedThread
+        || blockedThread.archived
+        || blockedThread.excluded
+        || blockedItem?.classified?.state === "done"
+        || blockedPrSettledAfter;
+      if (blockedWorkDone || started >= watch.expiresAt) {
+        this.blockerCoordinations.delete(blockedKey);
+        if (blockedWorkDone) {
+          suppressDependencyNudge(blockedKey, "wait", "blocked work or PR already settled");
+        }
+        continue;
+      }
+      const blockedStatus = String(blockedThread.agentStatus ?? "").toLowerCase();
+      const blockedReplyMs = Date.parse(blockedThread.lastAgentAt ?? "") || 0;
+      if (blockedStatus === "running" || blockedReplyMs > baselineAt || ownerIntervenedSince(blockedThread, baselineAt)) {
+        this.blockerCoordinations.delete(blockedKey);
+        if (ownerIntervenedSince(blockedThread, baselineAt)) {
+          suppressDependencyNudge(blockedKey, "wait", "owner intervened during sibling unblock coordination");
+        }
+        continue;
+      }
+      const siblingThread = byKey.get(watch.siblingThreadKey) ?? this.knownThreads.get(watch.siblingThreadKey) ?? null;
+      if (!siblingThread) continue;
+      const siblingStatus = String(siblingThread.agentStatus ?? "").toLowerCase();
+
+      // Deferred delegation waiting for a busy sibling to finish its active turn.
+      if (watch.pendingSiblingSend) {
+        if (siblingStatus === "running") {
+          dropPassiveCompletionAsk(blockedKey);
+          suppressDependencyNudge(blockedKey, "wait", `waiting for busy sibling ${watch.siblingLabel} to accept unblock delegation`);
+          continue;
+        }
+        const siblingHold = siblingOwnerHoldReason(siblingThread);
+        if (siblingHold) {
+          this.blockerCoordinations.delete(blockedKey);
+          continue;
+        }
+        const route = !siblingThread.watchOnly
+          && !siblingThread.meta?.watchOnly
+          && !this.store.mutedUntil(siblingThread.key)
+          && allowsAutonomousPaseoAction(siblingThread, config)
+          ? chooseRoute(siblingThread, "auto", this.lastDelivery)
+          : null;
+        if (!route) {
+          this.blockerCoordinations.delete(blockedKey);
+          continue;
+        }
+        const uiKey = route === "computer-use" ? uiTargetFor(siblingThread)?.targetKey ?? null : null;
+        // Keep the deferred watch alive if send budget / UI deferral / same-tick sibling
+        // activity temporarily prevents sending on this scan.
+        const deferredForCapacity = this.mode !== "auto"
+          || sends >= config.limits.maxSendsPerTick
+          || (deferUi && route === "computer-use")
+          || (uiKey && typedInto.has(uiKey))
+          || attempted.has(siblingThread.key);
+        if (deferredForCapacity) {
+          dropPassiveCompletionAsk(blockedKey);
+          suppressDependencyNudge(blockedKey, "wait", `deferring sibling delegation to ${watch.siblingLabel} until send slot is available`);
+          continue;
+        }
+        try {
+          const delivery = await this.executor.deliver({
+            thread: siblingThread,
+            message: watch.siblingMessage,
+            route,
+            playbook: "blocker-delegate"
+          });
+          if (delivery?.status === "sent") {
+            sends += 1;
+            attempted.add(siblingThread.key);
+            suppressPendingSendsFor(siblingThread.key, "already received blocker-delegate coordination on this scan");
+            if (uiKey) typedInto.add(uiKey);
+            watch.pendingSiblingSend = false;
+            watch.startedAt = started;
+            watch.expiresAt = started + WATCH_TTL_MS;
+            this.blockerCoordinationHistory.set(`${blockedKey}|${siblingThread.key}|${watch.blockerFingerprint}`, started);
+            this._lastTickAutoResolved?.push(clampText(`Coordinated blocker with ${watch.siblingLabel}`, 110));
+            this.store.recordAction({
+              kind: "blocker-coordination",
+              playbook: "blocker-delegate",
+              threadKey: siblingThread.key,
+              route: delivery.route ?? route,
+              status: "sent",
+              reason: clampText(`coordinated unblock for ${blockedThread.title || blockedKey} via ${watch.siblingLabel}`, 240),
+              at: new Date(started).toISOString()
+            });
+            dropPassiveCompletionAsk(blockedKey);
+            suppressDependencyNudge(blockedKey, "wait", `coordinating unblock with ${watch.siblingLabel}`);
+            continue;
+          }
+        } catch { /* fall through to drop pending watch and alert owner */ }
+        this.blockerCoordinations.delete(blockedKey);
+        continue;
+      }
+
+      const siblingItem = itemByKey.get(siblingThread.key) ?? null;
+      const siblingDiag = diagnoseAgentBlocker(siblingThread, { now: started, limits: config.limits });
+      const blockedLabel = clampText(redactSecrets(blockedThread.title || blockedThread.workspace || blockedKey), 72);
+      const siblingReplyMs = Date.parse(siblingThread.lastAgentAt ?? siblingThread.lastActivityAt ?? "") || 0;
+      const siblingStillBusyOrBlocked = Boolean(
+        siblingStatus === "running"
+        || siblingStatus === "waiting"
+        || siblingThread.meta?.blockedOnOwner === true
+        || siblingItem?.classified?.state === "needs-human"
+        || siblingItem?.classified?.state === "infra-blocked"
+        || siblingItem?.classified?.state === "waiting-ci"
+        || siblingDiag?.kind === "dependency-blocker"
+        || (watch.passiveWatch && !siblingReplyClearedBlocker(watch, siblingThread))
+      );
+      if (siblingReplyMs <= watch.startedAt) {
+        if (isSiblingBlockedOnOwner(siblingThread)) {
+          noteWaitingDependent(siblingThread.key, blockedLabel);
+        }
+        dropPassiveCompletionAsk(blockedKey);
+        suppressDependencyNudge(blockedKey, "wait", `waiting for sibling ${watch.siblingLabel} to unblock dependency`);
+        continue;
+      }
+      const siblingClearedWatchedBlocker = siblingStatus !== "running"
+        && siblingStatus !== "waiting"
+        && siblingThread.meta?.blockedOnOwner !== true
+        && siblingReplyClearedBlocker(watch, siblingThread);
+      if (siblingDiag?.kind === "owner-wall" && !siblingClearedWatchedBlocker) {
+        this.blockerCoordinations.delete(blockedKey);
+        const wallEpisode = shortHash(String(siblingThread.lastAgentAt || blockedThread.lastAgentAt || siblingDiag.summary || ""));
+        const wallQuestion = {
+          kind: "agent-ask",
+          dedupeKey: `blocker-wall:${blockedKey}:${watch.blockerFingerprint}:${wallEpisode}`,
+          threadKey: blockedKey,
+          prRef: blockedThread.prRefs?.[0] ?? null,
+          title: `${blockedLabel}: blocked on operator or infra action. Unblock?`,
+          body: clampText(
+            redactSecrets(
+              `${siblingDiag.summary} (confirmed by ${clampText(watch.siblingLabel || watch.siblingThreadKey, 48)}; blocks ${blockedLabel})`
+            ),
+            config.limits.bodyMax
+          ),
+          options: ["retry", "later"],
+          meta: {
+            wall: "true",
+            ownerBlocker: "true",
+            blockerKind: siblingDiag.subkind ?? "operator-or-infra-wall",
+            siblingThreadKey: watch.siblingThreadKey,
+            siblingLabel: watch.siblingLabel
+          }
+        };
+        dropPassiveCompletionAsk(blockedKey);
+        asks.push({
+          threadKey: blockedKey,
+          action: "ask-user",
+          playbook: null,
+          question: wallQuestion
+        });
+        askedThreadKeys.add(blockedKey);
+        suppressDependencyNudge(blockedKey, "ask-user", `sibling ${watch.siblingLabel} confirmed operator wall`, wallQuestion);
+        continue;
+      }
+      if (siblingStillBusyOrBlocked && !siblingClearedWatchedBlocker) {
+        if (isSiblingBlockedOnOwner(siblingThread)) {
+          noteWaitingDependent(siblingThread.key, blockedLabel);
+        }
+        dropPassiveCompletionAsk(blockedKey);
+        dropInfraBlockerAsk(blockedKey);
+        suppressDependencyNudge(blockedKey, "wait", `waiting for sibling ${watch.siblingLabel} (still working or awaiting owner approval)`);
+        continue;
+      }
+      const canAutoResumeBlocked = !blockedThread.watchOnly
+        && !blockedThread.meta?.watchOnly
+        && !this.store.mutedUntil(blockedKey)
+        && allowsAutonomousPaseoAction(blockedThread, config);
+      const resumeRoute = canAutoResumeBlocked ? chooseRoute(blockedThread, "auto", this.lastDelivery) : null;
+      if (!resumeRoute || this.mode !== "auto") {
+        this.blockerCoordinations.delete(blockedKey);
+        const safeSibling = clampText(redactSecrets(watch.siblingLabel || watch.siblingThreadKey), 72);
+        const blockedLabel = clampText(redactSecrets(blockedThread.title || blockedThread.workspace || blockedKey), 72);
+        const resumedNotice = {
+          kind: "agent-ask",
+          dedupeKey: `blocker-resumed:${blockedKey}:${watch.blockerFingerprint}:${shortHash(String(siblingThread.lastAgentAt || started))}`,
+          threadKey: blockedKey,
+          prRef: blockedThread.prRefs?.[0] ?? null,
+          title: `${blockedLabel}: ${safeSibling} responded on blocker. Resume session?`,
+          body: clampText(
+            redactSecrets(
+              this.mode !== "auto" && resumeRoute
+                ? `Related session "${safeSibling}" posted an update on the blocking dependency. Supervisor is in ${this.mode} mode — resume "${blockedLabel}" to continue.`
+                : `Related session "${safeSibling}" posted an update on the blocking dependency, but "${blockedLabel}" cannot be messaged automatically. Open/resume it in its app to continue.`
+            ),
+            config.limits.bodyMax
+          ),
+          options: ["opened", "later"],
+          meta: {
+            wall: "true",
+            ownerBlocker: "true",
+            blockerKind: "dependency-unblocked-manual-resume",
+            siblingThreadKey: watch.siblingThreadKey,
+            siblingLabel: watch.siblingLabel
+          }
+        };
+        dropPassiveCompletionAsk(blockedKey);
+        dropInfraBlockerAsk(blockedKey);
+        this.blockerCoordinationHistory.set(`${blockedKey}|${watch.siblingThreadKey}|${watch.blockerFingerprint}|resolved:${siblingThread.lastAgentAt ?? ""}`, started);
+        asks.push({ threadKey: blockedKey, action: "ask-user", playbook: null, question: resumedNotice });
+        askedThreadKeys.add(blockedKey);
+        suppressDependencyNudge(blockedKey, "ask-user", `sibling ${safeSibling} replied; blocked session needs manual resume`, resumedNotice);
+        continue;
+      }
+      const uiKey = resumeRoute === "computer-use" ? uiTargetFor(blockedThread)?.targetKey ?? null : null;
+      if (sends >= config.limits.maxSendsPerTick || (deferUi && resumeRoute === "computer-use") || (uiKey && typedInto.has(uiKey))) {
+        // Retain the watch until a send slot is available so the blocked session
+        // gets resumed on the next tick instead of falling through to a stale alert.
+        dropPassiveCompletionAsk(blockedKey);
+        dropInfraBlockerAsk(blockedKey);
+        suppressDependencyNudge(blockedKey, "wait", `deferring resume after sibling ${watch.siblingLabel} replied until send budget is available`);
+        continue;
+      }
+      const safeSibling = clampText(redactSecrets(watch.siblingLabel || watch.siblingThreadKey), 72);
+      const resumeMsg = `${SUPERVISOR_PREFIX} Related session "${safeSibling}" posted an update on your blocking dependency. Re-check whether you are now unblocked and continue; if an operator or owner step is still required, reply with \`Blocked on: <exact minimal owner step>\` so OpenAGI alerts the owner immediately.`;
+      try {
+        const delivery = await this.executor.deliver({
+          thread: blockedThread,
+          message: resumeMsg,
+          route: resumeRoute,
+          playbook: "unblock-dependency"
+        });
+        if (delivery?.status === "sent") {
+          this.blockerCoordinations.delete(blockedKey);
+          this.blockerCoordinationHistory.set(`${blockedKey}|${watch.siblingThreadKey}|${watch.blockerFingerprint}|resolved:${siblingThread.lastAgentAt ?? ""}`, started);
+          sends += 1;
+          attempted.add(blockedKey);
+          if (uiKey) typedInto.add(uiKey);
+          this.store.recordNudge(blockedKey, {
+            playbook: "unblock-dependency",
+            route: delivery.route ?? resumeRoute,
+            status: "sent",
+            ...certaintyOf(delivery)
+          });
+          this.store.recordAction({
+            kind: "nudge",
+            playbook: "unblock-dependency",
+            threadKey: blockedKey,
+            route: delivery.route ?? resumeRoute,
+            status: "sent",
+            reason: clampText(`resumed after sibling ${safeSibling} responded`, 240),
+            at: new Date(started).toISOString()
+          });
+          dropPassiveCompletionAsk(blockedKey);
+          dropInfraBlockerAsk(blockedKey);
+          suppressDependencyNudge(blockedKey, "wait", `resumed after sibling ${safeSibling} responded`);
+        } else {
+          dropPassiveCompletionAsk(blockedKey);
+          dropInfraBlockerAsk(blockedKey);
+          suppressDependencyNudge(blockedKey, "wait", `deferring resume after sibling ${safeSibling} replied`);
+        }
+      } catch {
+        dropPassiveCompletionAsk(blockedKey);
+        dropInfraBlockerAsk(blockedKey);
+        suppressDependencyNudge(blockedKey, "wait", `retrying resume after sibling ${safeSibling} replied`);
+      }
+    }
+
+    // 2. Coordinate dependency-blocker decisions with owning siblings or escalate immediately.
+    //    Include both policy-emitted `unblock-dependency` nudges AND diagnosed
+    //    dependency blockers whose own thread currently has no direct delivery
+    //    route (e.g. writer-locked Codex session in CLI mode), while honoring
+    //    all owner-intervention holds.
+    const decisionIndexByKey = new Map();
+    for (let idx = 0; idx < decisions.length; idx += 1) {
+      const k = decisions[idx]?.threadKey;
+      if (k && !decisionIndexByKey.has(k)) decisionIndexByKey.set(k, idx);
+    }
+    const coordTargets = [];
+    const seenCoordKeys = new Set();
+    for (let idx = 0; idx < decisions.length; idx += 1) {
+      const d = decisions[idx];
+      if (!d || d.action !== "nudge" || d.playbook !== "unblock-dependency" || !d.threadKey) continue;
+      if (seenCoordKeys.has(d.threadKey)) continue;
+      seenCoordKeys.add(d.threadKey);
+      coordTargets.push({ blockedKey: d.threadKey, decisionIdx: idx, decision: d });
+    }
+    const isPrSettledForEpisode = (prObj, threadObj, itemObj) => {
+      if (itemObj?.classified?.state === "done") return true;
+      if (!prObj || (prObj.state !== "MERGED" && prObj.state !== "CLOSED")) return false;
+      const settledMs = Date.parse(prObj.mergedAt ?? prObj.closedAt ?? "") || 0;
+      const episodeMs = Date.parse(threadObj?.lastAgentAt ?? "") || 0;
+      if (settledMs === 0 || episodeMs === 0) return true;
+      return settledMs >= episodeMs;
+    };
+    for (const item of items) {
+      const blockedThread = item?.thread;
+      const blockedKey = blockedThread?.key;
+      if (!blockedKey || seenCoordKeys.has(blockedKey) || attempted.has(blockedKey)) continue;
+      if (isPrSettledForEpisode(item?.pr, blockedThread, item)) continue;
+      const isDependencySnag = item?.classified?.snag?.kind === "dependency-blocker";
+      const isManagedInfraBlocked = item?.classified?.state === "infra-blocked"
+        && (item?.classified?.infraKind === "bb3" || item?.classified?.infraKind === "disk-full");
+      if (!isDependencySnag && !isManagedInfraBlocked) continue;
+      if (blockedThread.archived || blockedThread.excluded || blockedThread.watchOnly || blockedThread.meta?.watchOnly) continue;
+      if (this.store.mutedUntil(blockedKey)) continue;
+      if (siblingOwnerHoldReason(blockedThread)) continue;
+      const decisionIdx = decisionIndexByKey.has(blockedKey) ? decisionIndexByKey.get(blockedKey) : -1;
+      const existingDecision = decisionIdx >= 0 ? decisions[decisionIdx] : null;
+      const eligibleWithoutNudge = !existingDecision
+        || existingDecision.action === "none"
+        || (isManagedInfraBlocked && existingDecision.action === "wait" && !existingDecision.playbook)
+        || (isManagedInfraBlocked && existingDecision.action === "ask-user" && existingDecision.question?.kind === "infra")
+        || (existingDecision.action === "ask-user" && existingDecision.question?.kind === "open");
+      if (!eligibleWithoutNudge) continue;
+      seenCoordKeys.add(blockedKey);
+      coordTargets.push({
+        blockedKey,
+        decisionIdx,
+        isInfraBlocked: isManagedInfraBlocked && !isDependencySnag,
+        decision: existingDecision ?? {
+          threadKey: blockedKey,
+          state: item.classified?.state ?? "snag",
+          action: "none",
+          playbook: null,
+          reason: item.classified?.snag?.summary ?? item.classified?.reason ?? "blocked on external dependency"
+        }
+      });
+    }
+    const writeDecision = (decisionIdx, nextDecision) => {
+      if (decisionIdx >= 0) decisions[decisionIdx] = nextDecision;
+      else decisions.push(nextDecision);
+    };
+
+    for (const { blockedKey, decisionIdx, decision, isInfraBlocked = false } of coordTargets) {
+      // Only skip if an actionable (non-completed, non-generic-open) owner ask or precedent nudge already handled this thread.
+      const hasActionableAsk = asks.some(
+        (a) => (a?.threadKey ?? a?.question?.threadKey) === blockedKey
+          && a?.question?.kind !== "completed"
+          && a?.question?.kind !== "open"
+          && !(isInfraBlocked && a?.question?.kind === "infra")
+      );
+      const hasPrecedentNudge = decisions.some(
+        (d) => d?.threadKey === blockedKey && d.action === "nudge" && String(d.playbook ?? "").startsWith("precedent:")
+      );
+      if (hasActionableAsk || hasPrecedentNudge) continue;
+      const blockedThread = byKey.get(blockedKey) ?? this.knownThreads.get(blockedKey) ?? null;
+      if (!blockedThread) continue;
+      const activeWatch = this.blockerCoordinations.get(blockedKey);
+      if (activeWatch && started < activeWatch.expiresAt) {
+        dropPassiveCompletionAsk(blockedKey);
+        if (isInfraBlocked || itemByKey.get(blockedKey)?.classified?.state === "infra-blocked") {
+          dropInfraBlockerAsk(blockedKey);
+        }
+        writeDecision(decisionIdx, {
+          ...decision,
+          action: "wait",
+          playbook: null,
+          message: null,
+          reason: `waiting for sibling ${activeWatch.siblingLabel} to unblock dependency`
+        });
+        continue;
+      }
+
+      const item = itemByKey.get(blockedKey);
+      const itemPr = item?.pr ?? (blockedThread.prRefs?.[0] ? prs.get(blockedThread.prRefs[0]) ?? null : null);
+      if (isPrSettledForEpisode(itemPr, blockedThread, item)) {
+        suppressDependencyNudge(blockedKey, "wait", "blocked work or PR already settled");
+        continue;
+      }
+      const diagnosis = item?.classified?.snag
+        ?? (isInfraBlocked
+          ? {
+              kind: "dependency-blocker",
+              subkind: "shared-infra",
+              snagLabel: item?.classified?.infraKind === "bb3" ? "BuildBot3 host/disk blocker" : "disk full",
+              summary: clampText(redactSecrets(blockedThread.lastAgentText || decision.reason || "Blocked on shared infrastructure."), 240)
+            }
+          : diagnoseAgentBlocker(blockedThread, { pr: itemPr, now: started, limits: config.limits }));
+      const blockerText = blockedThread.lastAgentFull || blockedThread.lastAgentTail || blockedThread.lastAgentText || diagnosis?.summary || decision.reason || "";
+      const preSignals = extractBlockerSignals(blockerText, { thread: blockedThread, pr: itemPr });
+      const indexedSessions = await indexedCandidatesFor(blockerText, preSignals);
+      const { signals, siblings: rawSiblings } = findUnblockingSiblings({
+        blockerText,
+        blockedThread,
+        pr: itemPr,
+        threadsByKey: byKey,
+        knownThreads: this.knownThreads,
+        activeWorkItems,
+        indexedSessions,
+        mutedKeys,
+        limit: 4
+      });
+      // Siblings that are owner-held, watch-only, muted, or on unmanaged remote
+      // Paseo hosts remain visible for owner-alert enrichment only — never eligible
+      // for autonomous delegation or selected-sibling cooldown.
+      const siblings = rawSiblings.map((sib) => {
+        if (!sib.routable) return sib;
+        const sibThread = byKey.get(sib.threadKey) ?? this.knownThreads.get(sib.threadKey) ?? null;
+        const eligible = Boolean(
+          sibThread
+          && !siblingOwnerHoldReason(sibThread)
+          && !isSiblingBlockedOnOwner(sibThread)
+          && !sibThread.watchOnly
+          && !sibThread.meta?.watchOnly
+          && !this.store.mutedUntil(sibThread.key)
+          && allowsAutonomousPaseoAction(sibThread, config)
+          && chooseRoute(sibThread, "auto", this.lastDelivery)
+        );
+        return eligible ? sib : { ...sib, routable: false };
+      });
+      const targetSibling = siblings.find((s) => s.routable) ?? siblings[0] ?? null;
+      const coordKey = targetSibling ? `${blockedKey}|${targetSibling.threadKey}|${signals.fingerprint}` : null;
+      const lastCoordAt = coordKey ? (this.blockerCoordinationHistory.get(coordKey) ?? 0) : 0;
+      const alreadyCoordinated = Boolean(lastCoordAt > 0 && started - lastCoordAt < COORD_COOLDOWN_MS);
+      const plan = planBlockerUnblock({
+        blockedThread,
+        diagnosis,
+        blockerText,
+        pr: itemPr,
+        siblings,
+        signals,
+        precedents,
+        indexedSessions,
+        alreadyCoordinated
+      });
+
+      let delegated = false;
+      const topSiblingThread = targetSibling ? (byKey.get(targetSibling.threadKey) ?? this.knownThreads.get(targetSibling.threadKey) ?? null) : null;
+      const topSiblingStatus = String(topSiblingThread?.agentStatus ?? "").toLowerCase();
+      const topSiblingBlockedOnOwner = isSiblingBlockedOnOwner(topSiblingThread);
+      const topSiblingActive = topSiblingStatus === "running" || topSiblingStatus === "waiting";
+      const blockedLabel = clampText(redactSecrets(blockedThread.title || blockedThread.workspace || blockedKey), 72);
+
+      const blockedLastAgentMs = Date.parse(blockedThread.lastAgentAt ?? "") || 0;
+      const topSiblingLastAgentMs = Date.parse(topSiblingThread?.lastAgentAt ?? "") || 0;
+      const probeWatch = {
+        blockedThreadKey: blockedKey,
+        siblingThreadKey: topSiblingThread?.key ?? null,
+        siblingLabel: targetSibling?.label ?? topSiblingThread?.title ?? topSiblingThread?.key ?? "sibling",
+        blockerFingerprint: signals.fingerprint,
+        blockerSummary: clampText(redactSecrets(diagnosis?.summary || decision.reason || ""), 220)
+      };
+      const alreadyResumedKey = `${blockedKey}|${topSiblingThread?.key ?? ""}|${signals.fingerprint}|resolved:${topSiblingThread?.lastAgentAt ?? ""}`;
+      const alreadyResumedForReply = Boolean(this.blockerCoordinationHistory.get(alreadyResumedKey));
+      const siblingAlreadyResolved = Boolean(
+        !plan.redLineBlocked
+        && !plan.ownerWall
+        && targetSibling
+        && topSiblingThread
+        && !topSiblingActive
+        && topSiblingThread.meta?.blockedOnOwner !== true
+        && (topSiblingLastAgentMs === 0 || blockedLastAgentMs === 0 || topSiblingLastAgentMs >= blockedLastAgentMs)
+        && siblingReplyClearedBlocker(probeWatch, topSiblingThread)
+      );
+
+      // If the owning sibling has ALREADY reported clearing the blocker before
+      // this first coordination tick (or after a supervisor restart), resume or
+      // surface manual continuation immediately instead of attaching a stale watch!
+      if (siblingAlreadyResolved) {
+        delegated = true;
+        if (alreadyResumedForReply) {
+          dropPassiveCompletionAsk(blockedKey);
+          dropInfraBlockerAsk(blockedKey);
+          writeDecision(decisionIdx, {
+            ...decision,
+            action: "wait",
+            playbook: null,
+            message: null,
+            reason: `already resumed after sibling ${probeWatch.siblingLabel} cleared blocker`
+          });
+        } else {
+        const canAutoResumeBlocked = !blockedThread.watchOnly
+          && !blockedThread.meta?.watchOnly
+          && !this.store.mutedUntil(blockedKey)
+          && allowsAutonomousPaseoAction(blockedThread, config);
+        const resumeRoute = canAutoResumeBlocked ? chooseRoute(blockedThread, "auto", this.lastDelivery) : null;
+        const safeSibling = clampText(redactSecrets(probeWatch.siblingLabel), 72);
+        if (!resumeRoute || this.mode !== "auto") {
+          const resumedNotice = {
+            kind: "agent-ask",
+            dedupeKey: `blocker-resumed:${blockedKey}:${probeWatch.blockerFingerprint}:${shortHash(String(topSiblingThread.lastAgentAt || started))}`,
+            threadKey: blockedKey,
+            prRef: blockedThread.prRefs?.[0] ?? null,
+            title: `${blockedLabel}: ${safeSibling} responded on blocker. Resume session?`,
+            body: clampText(
+              redactSecrets(
+                this.mode !== "auto" && resumeRoute
+                  ? `Related session "${safeSibling}" already reported clearing the blocking dependency. Supervisor is in ${this.mode} mode — resume "${blockedLabel}" to continue.`
+                  : `Related session "${safeSibling}" already reported clearing the blocking dependency, but "${blockedLabel}" cannot be messaged automatically. Open/resume it in its app to continue.`
+              ),
+              config.limits.bodyMax
+            ),
+            options: ["opened", "later"],
+            meta: {
+              wall: "true",
+              ownerBlocker: "true",
+              blockerKind: "dependency-unblocked-manual-resume",
+              siblingThreadKey: topSiblingThread.key,
+              siblingLabel: probeWatch.siblingLabel
+            }
+          };
+          dropPassiveCompletionAsk(blockedKey);
+          dropInfraBlockerAsk(blockedKey);
+          this.blockerCoordinationHistory.set(alreadyResumedKey, started);
+          asks.push({ threadKey: blockedKey, action: "ask-user", playbook: null, question: resumedNotice });
+          askedThreadKeys.add(blockedKey);
+          writeDecision(decisionIdx, {
+            ...decision,
+            action: "ask-user",
+            playbook: null,
+            message: null,
+            question: resumedNotice,
+            reason: `sibling ${safeSibling} already cleared blocker; blocked session needs manual resume`
+          });
+        } else {
+          const uiKey = resumeRoute === "computer-use" ? uiTargetFor(blockedThread)?.targetKey ?? null : null;
+          if (sends >= config.limits.maxSendsPerTick || (deferUi && resumeRoute === "computer-use") || (uiKey && typedInto.has(uiKey))) {
+            // Defer resume cleanly to the next tick by setting startedAt BEFORE the sibling's reply!
+            const preReplyTs = topSiblingLastAgentMs > 0 ? Math.max(0, topSiblingLastAgentMs - 1000) : Math.max(0, started - 1000);
+            this.blockerCoordinations.set(blockedKey, {
+              ...probeWatch,
+              pendingSiblingSend: false,
+              passiveWatch: true,
+              startedAt: preReplyTs,
+              blockedBaselineAt: started,
+              expiresAt: started + WATCH_TTL_MS
+            });
+            dropPassiveCompletionAsk(blockedKey);
+            dropInfraBlockerAsk(blockedKey);
+            writeDecision(decisionIdx, {
+              ...decision,
+              action: "wait",
+              playbook: null,
+              message: null,
+              reason: `deferring resume after sibling ${safeSibling} cleared blocker until send budget is available`
+            });
+          } else {
+            const resumeMsg = `${SUPERVISOR_PREFIX} Related session "${safeSibling}" posted an update on your blocking dependency. Re-check whether you are now unblocked and continue; if an operator or owner step is still required, reply with \`Blocked on: <exact minimal owner step>\` so OpenAGI alerts the owner immediately.`;
+            try {
+              const delivery = await this.executor.deliver({
+                thread: blockedThread,
+                message: resumeMsg,
+                route: resumeRoute,
+                playbook: "unblock-dependency"
+              });
+              if (delivery?.status === "sent") {
+                sends += 1;
+                attempted.add(blockedKey);
+                this.blockerCoordinationHistory.set(alreadyResumedKey, started);
+                if (uiKey) typedInto.add(uiKey);
+                this.store.recordNudge(blockedKey, {
+                  playbook: "unblock-dependency",
+                  route: delivery.route ?? resumeRoute,
+                  status: "sent",
+                  ...certaintyOf(delivery)
+                });
+                this.store.recordAction({
+                  kind: "nudge",
+                  playbook: "unblock-dependency",
+                  threadKey: blockedKey,
+                  route: delivery.route ?? resumeRoute,
+                  status: "sent",
+                  reason: clampText(`resumed after sibling ${safeSibling} already cleared blocker`, 240),
+                  at: new Date(started).toISOString()
+                });
+                dropPassiveCompletionAsk(blockedKey);
+                dropInfraBlockerAsk(blockedKey);
+                writeDecision(decisionIdx, {
+                  ...decision,
+                  action: "wait",
+                  playbook: null,
+                  message: null,
+                  reason: `resumed after sibling ${safeSibling} already cleared blocker`
+                });
+              } else {
+                const preReplyTs = topSiblingLastAgentMs > 0 ? Math.max(0, topSiblingLastAgentMs - 1000) : Math.max(0, started - 1000);
+                this.blockerCoordinations.set(blockedKey, {
+                  ...probeWatch,
+                  pendingSiblingSend: false,
+                  passiveWatch: true,
+                  startedAt: preReplyTs,
+                  blockedBaselineAt: started,
+                  expiresAt: started + WATCH_TTL_MS
+                });
+                dropPassiveCompletionAsk(blockedKey);
+                dropInfraBlockerAsk(blockedKey);
+                writeDecision(decisionIdx, {
+                  ...decision,
+                  action: "wait",
+                  playbook: null,
+                  message: null,
+                  reason: `deferring resume after sibling ${safeSibling} cleared blocker`
+                });
+              }
+            } catch {
+              const preReplyTs = topSiblingLastAgentMs > 0 ? Math.max(0, topSiblingLastAgentMs - 1000) : Math.max(0, started - 1000);
+              this.blockerCoordinations.set(blockedKey, {
+                ...probeWatch,
+                pendingSiblingSend: false,
+                passiveWatch: true,
+                startedAt: preReplyTs,
+                blockedBaselineAt: started,
+                expiresAt: started + WATCH_TTL_MS
+              });
+              dropPassiveCompletionAsk(blockedKey);
+              dropInfraBlockerAsk(blockedKey);
+              writeDecision(decisionIdx, {
+                ...decision,
+                action: "wait",
+                playbook: null,
+                message: null,
+                reason: `retrying resume after sibling ${safeSibling} cleared blocker`
+              });
+            }
+          }
+        }
+        }
+      }
+
+      // If the blocked session explicitly handed off to a sibling (or is infra-blocked)
+      // and that owning sibling is already actively working OR paused on an owner
+      // prompt, attach a passive watch so this session auto-resumes once the sibling
+      // clears the blocker — instead of sending blind keep-alives or duplicate alerts.
+      if (
+        !delegated
+        && !plan.redLineBlocked
+        && !plan.ownerWall
+        && targetSibling
+        && topSiblingThread
+        && (
+          (topSiblingActive && (signals.waitingOnSibling || isInfraBlocked))
+          || (topSiblingBlockedOnOwner && (signals.waitingOnSibling || isInfraBlocked || hasOpenOwnerAskFor(topSiblingThread.key)))
+        )
+      ) {
+        delegated = true;
+        this.blockerCoordinations.set(blockedKey, {
+          blockedThreadKey: blockedKey,
+          siblingThreadKey: topSiblingThread.key,
+          siblingLabel: targetSibling.label,
+          blockerFingerprint: signals.fingerprint,
+          blockerSummary: clampText(redactSecrets(diagnosis?.summary || decision.reason || ""), 220),
+          pendingSiblingSend: false,
+          passiveWatch: true,
+          startedAt: started,
+          blockedBaselineAt: started,
+          expiresAt: started + WATCH_TTL_MS
+        });
+        if (topSiblingBlockedOnOwner) {
+          noteWaitingDependent(topSiblingThread.key, blockedLabel);
+        }
+        dropPassiveCompletionAsk(blockedKey);
+        if (isInfraBlocked) dropInfraBlockerAsk(blockedKey);
+        writeDecision(decisionIdx, {
+          ...decision,
+          action: "wait",
+          playbook: null,
+          message: null,
+          reason: topSiblingBlockedOnOwner
+            ? `waiting for sibling ${targetSibling.label} (needs owner action; will auto-resume once cleared)`
+            : `watching active sibling ${targetSibling.label} to auto-resume once unblocked`
+        });
+      }
+
+      if (
+        !delegated
+        && plan.strategy === "delegate_sibling"
+        && this.mode === "auto"
+        && plan.sibling?.threadKey
+      ) {
+        const siblingThread = byKey.get(plan.sibling.threadKey) ?? this.knownThreads.get(plan.sibling.threadKey) ?? null;
+        const siblingHold = siblingOwnerHoldReason(siblingThread);
+        const route = siblingThread && !siblingHold && !siblingThread.watchOnly && !siblingThread.meta?.watchOnly && !this.store.mutedUntil(siblingThread.key) && allowsAutonomousPaseoAction(siblingThread, config)
+          ? chooseRoute(siblingThread, "auto", this.lastDelivery)
+          : null;
+        const uiKey = route === "computer-use" && siblingThread ? uiTargetFor(siblingThread)?.targetKey ?? null : null;
+        if (siblingThread && route) {
+          const existingSameSiblingWatch = [...this.blockerCoordinations.values()].find(
+            (w) => w && w.siblingThreadKey === siblingThread.key && started < w.expiresAt
+          );
+          const siblingBusy = String(siblingThread.agentStatus ?? "").toLowerCase() === "running"
+            || attempted.has(siblingThread.key)
+            || Boolean(existingSameSiblingWatch)
+            || sends >= config.limits.maxSendsPerTick;
+          if (existingSameSiblingWatch && !existingSameSiblingWatch.pendingSiblingSend && existingSameSiblingWatch.blockerFingerprint === signals.fingerprint) {
+            // Reuse the in-progress coordination already sent to this sibling for the same blocker.
+            delegated = true;
+            this.blockerCoordinations.set(blockedKey, {
+              blockedThreadKey: blockedKey,
+              siblingThreadKey: siblingThread.key,
+              siblingLabel: plan.sibling.label,
+              blockerFingerprint: signals.fingerprint,
+              blockerSummary: clampText(redactSecrets(diagnosis?.summary || decision.reason || ""), 220),
+              pendingSiblingSend: false,
+              passiveWatch: Boolean(existingSameSiblingWatch.passiveWatch),
+              startedAt: existingSameSiblingWatch.startedAt,
+              blockedBaselineAt: started,
+              expiresAt: existingSameSiblingWatch.expiresAt
+            });
+            this.blockerCoordinationHistory.set(`${blockedKey}|${siblingThread.key}|${signals.fingerprint}`, started);
+            dropPassiveCompletionAsk(blockedKey);
+            if (isInfraBlocked) dropInfraBlockerAsk(blockedKey);
+            writeDecision(decisionIdx, {
+              ...decision,
+              action: "wait",
+              playbook: null,
+              message: null,
+              reason: `reusing active sibling coordination with ${plan.sibling.label}`
+            });
+          } else if (siblingBusy) {
+            // Defer delegation until the running or just-delegated sibling finishes its
+            // active turn rather than sending a conflicting turn or prematurely paging the owner.
+            delegated = true;
+            this.blockerCoordinations.set(blockedKey, {
+              blockedThreadKey: blockedKey,
+              siblingThreadKey: siblingThread.key,
+              siblingLabel: plan.sibling.label,
+              blockerFingerprint: signals.fingerprint,
+              blockerSummary: clampText(redactSecrets(diagnosis?.summary || decision.reason || ""), 220),
+              siblingMessage: plan.siblingMessage,
+              pendingSiblingSend: true,
+              startedAt: started,
+              expiresAt: started + WATCH_TTL_MS
+            });
+            dropPassiveCompletionAsk(blockedKey);
+            if (isInfraBlocked) dropInfraBlockerAsk(blockedKey);
+            writeDecision(decisionIdx, {
+              ...decision,
+              action: "wait",
+              playbook: null,
+              message: null,
+              reason: `waiting for busy sibling ${plan.sibling.label} to finish current turn before delegating unblock`
+            });
+          } else if (!(deferUi && route === "computer-use") && !(uiKey && typedInto.has(uiKey))) {
+            try {
+              const delivery = await this.executor.deliver({
+                thread: siblingThread,
+                message: plan.siblingMessage,
+                route,
+                playbook: "blocker-delegate"
+              });
+              if (delivery?.status === "sent") {
+                delegated = true;
+                sends += 1;
+                attempted.add(siblingThread.key);
+                suppressPendingSendsFor(siblingThread.key, "already received blocker-delegate coordination on this scan");
+                if (uiKey) typedInto.add(uiKey);
+                this.blockerCoordinations.set(blockedKey, {
+                  blockedThreadKey: blockedKey,
+                  siblingThreadKey: siblingThread.key,
+                  siblingLabel: plan.sibling.label,
+                  blockerFingerprint: signals.fingerprint,
+                  blockerSummary: clampText(redactSecrets(diagnosis?.summary || decision.reason || ""), 220),
+                  pendingSiblingSend: false,
+                  startedAt: started,
+                  expiresAt: started + WATCH_TTL_MS
+                });
+                this.blockerCoordinationHistory.set(`${blockedKey}|${siblingThread.key}|${signals.fingerprint}`, started);
+                this._lastTickAutoResolved?.push(clampText(`Coordinated blocker with ${plan.sibling.label}`, 110));
+                this.store.recordAction({
+                  kind: "blocker-coordination",
+                  playbook: "blocker-delegate",
+                  threadKey: siblingThread.key,
+                  route: delivery.route ?? route,
+                  status: "sent",
+                  reason: clampText(`coordinated unblock for ${blockedThread.title || blockedKey} via ${plan.sibling.label}`, 240),
+                  at: new Date(started).toISOString()
+                });
+                dropPassiveCompletionAsk(blockedKey);
+                if (isInfraBlocked) dropInfraBlockerAsk(blockedKey);
+                writeDecision(decisionIdx, {
+                  ...decision,
+                  action: "wait",
+                  playbook: null,
+                  message: null,
+                  reason: plan.reason
+                });
+              }
+            } catch { /* fall through to owner alert */ }
+          }
+        }
+      }
+
+      if (!delegated && !isInfraBlocked) {
+        const baseSummary = clampText(redactSecrets(diagnosis?.summary || decision.reason || "Blocked on external dependency."), 320);
+        const enrichedBody = plan.enrichment ? `${baseSummary}\n${plan.enrichment}` : baseSummary;
+        const episodeId = shortHash(String(blockedThread.lastAgentAt || blockerText.slice(-300)));
+        const alertQuestion = {
+          kind: "agent-ask",
+          dedupeKey: `blocker:${blockedKey}:${signals.fingerprint}:${episodeId}`,
+          threadKey: blockedKey,
+          prRef: blockedThread.prRefs?.[0] ?? null,
+          title: `${blockedLabel}: blocked on ${diagnosis?.snagLabel || "external dependency"}. Unblock?`,
+          body: clampText(enrichedBody, config.limits.bodyMax),
+          options: ["retry", "later"],
+          askContext: clampTail(redactSecrets(blockerText), config.limits.excerptMax),
+          agentAskedAt: blockedThread.lastAgentAt ?? null,
+          meta: {
+            wall: "true",
+            ownerBlocker: "true",
+            blockerKind: diagnosis?.subkind ?? "dependency-blocker",
+            ...(plan.sibling ? { siblingThreadKey: plan.sibling.threadKey, siblingLabel: plan.sibling.label } : {}),
+            ...(plan.precedentHint?.id ? { precedentId: plan.precedentHint.id } : {}),
+            ...(plan.pastResolutionHint?.threadKey ? { pastResolutionThreadKey: plan.pastResolutionHint.threadKey } : {})
+          }
+        };
+        dropPassiveCompletionAsk(blockedKey);
+        asks.push({
+          threadKey: blockedKey,
+          action: "ask-user",
+          playbook: null,
+          question: alertQuestion
+        });
+        askedThreadKeys.add(blockedKey);
+        writeDecision(decisionIdx, {
+          ...decision,
+          action: "ask-user",
+          playbook: null,
+          message: null,
+          reason: plan.reason,
+          question: alertQuestion
+        });
+      }
+    }
+
+    // 3. Enrich owner-wall / ownerBlocker asks with matching sibling session & past precedent context,
+    //    and enrich owning-sibling asks with the list of dependent sessions waiting on them.
+    for (const ask of asks) {
+      const q = ask?.question;
+      const askThreadKey = q?.threadKey ?? ask?.threadKey ?? null;
+      if (!q || !askThreadKey) continue;
+      const waitingDeps = waitingDependentsBySibling.get(askThreadKey);
+      if (waitingDeps && waitingDeps.size > 0 && !/Unblocks:/i.test(String(q.body ?? ""))) {
+        const depList = [...waitingDeps].slice(0, 3);
+        const suffix = waitingDeps.size > 3 ? ` (+${waitingDeps.size - 3} more)` : "";
+        const depNote = `Unblocks: ${depList.join(", ")}${suffix}`;
+        const bodyCap = Number(config.limits?.bodyMax) || 220;
+        const baseBudget = Math.max(80, bodyCap - depNote.length - 1);
+        q.body = clampText(`${clampText(String(q.body ?? "").trim(), baseBudget)}\n${depNote}`, bodyCap);
+        q.meta = {
+          ...(q.meta ?? {}),
+          unblocksCount: String(waitingDeps.size),
+          unblocksLabels: depList.join("; ")
+        };
+      }
+      const isWallOrBlocker = q.meta?.wall === "true" || q.meta?.ownerBlocker === true || q.meta?.ownerBlocker === "true";
+      if (!isWallOrBlocker) continue;
+      if (q.meta?.siblingThreadKey || /Related owning session:|Consulted sibling session:|Owning sibling:|Past owner guidance:|Past rule:/i.test(String(q.body ?? ""))) {
+        continue;
+      }
+      const blockedThread = byKey.get(askThreadKey) ?? this.knownThreads.get(askThreadKey) ?? null;
+      if (!blockedThread) continue;
+      const prRef = q.prRef ?? blockedThread.prRefs?.[0] ?? null;
+      const itemPr = prRef ? prs.get(prRef) ?? null : null;
+      const blockerText = blockedThread.lastAgentFull || blockedThread.lastAgentTail || blockedThread.lastAgentText || q.body || "";
+      const preSignals = extractBlockerSignals(blockerText, { thread: blockedThread, pr: itemPr });
+      const indexedSessions = await indexedCandidatesFor(blockerText, preSignals);
+      const { signals, siblings } = findUnblockingSiblings({
+        blockerText,
+        blockedThread,
+        pr: itemPr,
+        threadsByKey: byKey,
+        knownThreads: this.knownThreads,
+        activeWorkItems,
+        indexedSessions,
+        mutedKeys,
+        limit: 2
+      });
+      const plan = planBlockerUnblock({
+        blockedThread,
+        diagnosis: { kind: "owner-wall", summary: q.body },
+        blockerText,
+        pr: itemPr,
+        siblings,
+        signals,
+        precedents,
+        indexedSessions
+      });
+      if (plan.enrichment) {
+        const bodyCap = Number(config.limits?.bodyMax) || 220;
+        const baseBudget = Math.max(80, bodyCap - plan.enrichment.length - 1);
+        const trimmedBase = clampText(String(q.body ?? "").trim(), baseBudget);
+        q.body = clampText(`${trimmedBase}\n${plan.enrichment}`, bodyCap);
+        q.meta = {
+          ...(q.meta ?? {}),
+          ownerBlocker: "true",
+          ...(plan.sibling ? {
+            siblingThreadKey: plan.sibling.threadKey,
+            siblingLabel: plan.sibling.label,
+            ...(plan.sibling.prRef ? { siblingPrRef: plan.sibling.prRef } : {})
+          } : {}),
+          ...(plan.precedentHint?.id ? { precedentId: plan.precedentHint.id } : {}),
+          ...(plan.precedentHint?.answer ? { precedentRule: plan.precedentHint.answer } : {}),
+          ...(plan.pastResolutionHint?.threadKey ? { pastResolutionThreadKey: plan.pastResolutionHint.threadKey } : {})
+        };
+      }
+    }
+
+    return sends;
+  }
+
   playbooks() {
     // Reloaded each tick so an edited playbook file applies without a restart.
     try {
@@ -1904,6 +3057,8 @@ export class FleetSupervisor {
     this.idleTimer = null;
     this.queuedOwnerTimer = null;
     this._storage?.stop();
+    try { this._sessionIndex?.close?.(); } catch { /* best effort */ }
+    this._sessionIndex = null;
     // Usage recorded since the last scan (an owner's preview, a routing call).
     try { this._usage?.flush(); } catch { /* best effort */ }
   }
@@ -2216,8 +3371,9 @@ export class FleetSupervisor {
       .sort(([, a], [, b]) => String(b.verifiedAt).localeCompare(String(a.verifiedAt)))
       .slice(0, 100)), {});
     const createdSessions = part("created-sessions", () => store.createdSessions?.() ?? {}, {});
-    return { ...baseState, ...deck, freshness, usage, terminalPrs, createdSessions, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, goalContractsSummary, handoffs,
+    const full = { ...baseState, ...deck, freshness, usage, terminalPrs, createdSessions, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, goalContractsSummary, handoffs,
       ...(degraded.length ? { degraded: degraded.slice(0, 20) } : {}) };
+    return part("merge-attempts", () => this.withMergeAttempts(full), full);
   }
 
   // A source (Paseo, git, GitHub) that failed a read: the last read stands
@@ -3425,6 +4581,16 @@ export class FleetSupervisor {
           detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
         }
       };
+    }
+    // "merge" on a PR's merge card is the card's Merge button, not an
+    // answer: answering it would close the card with nothing merged. It is
+    // refused here, visibly and logged; Merge on the card runs the live
+    // checks and the merge.
+    if (question.kind === "ready" && question.prRef && MERGE_ANSWER_RE.test(String(answer ?? ""))) {
+      const detail = `Not merged: "${clampText(answer, 40)}" is not sent as an answer, so ${question.prRef} was not merged and this card stays open. Use Merge on the card: it checks the PR live on GitHub first.`;
+      this.store.recordAction({ kind: "pr-merge", playbook: "merge-answer-refused", threadKey: question.threadKey ?? null, questionId: id, prRef: question.prRef,
+        status: "blocked", outcome: "refused", haltReason: "merge_answer_not_a_merge", reason: detail });
+      return { question: this.store.question(id), delivery: { status: "blocked", route: null, outcome: "refused", detail } };
     }
     if (question.kind === "suggestion") {
       const result = await this.respondSuggestion(question.meta?.suggestionId, answer, { clarification });
@@ -5454,6 +6620,9 @@ export class FleetSupervisor {
       if (!thread.meta.pendingPermission) delete mergedMeta.pendingPermission;
       if (!thread.meta.pendingCard) delete mergedMeta.pendingCard;
     }
+    if (!thread.meta?.fromSessionIndex && mergedMeta.fromSessionIndex) {
+      delete mergedMeta.fromSessionIndex;
+    }
     const merged = {
       ...prev,
       ...thread,
@@ -5475,23 +6644,356 @@ export class FleetSupervisor {
     return merged;
   }
 
+  _paseoByNativeIdMap(threads) {
+    const map = new Map();
+    for (const thread of threads?.values?.() ?? []) {
+      if (thread?.kind !== "paseo" || !thread?.id) continue;
+      const entry = {
+        id: thread.id,
+        serverId: thread.meta?.serverId ?? "local",
+        title: thread.title,
+        provider: thread.meta?.provider ?? thread.provider ?? "codex",
+        cwd: thread.meta?.paseoCwd ?? thread.cwd ?? null,
+        workspaceName: thread.workspace ?? null,
+        status: thread.state ?? thread.agentStatus ?? "idle",
+        archived: Boolean(thread.archived),
+        updatedAt: thread.lastActivityAt ?? null
+      };
+      for (const alias of thread.meta?.aliases ?? []) {
+        const colon = String(alias).indexOf(":");
+        if (colon > 0) map.set(String(alias).slice(colon + 1), entry);
+      }
+    }
+    return map;
+  }
+
+  _activeWorkItems() {
+    try {
+      const res = this.activeWork?.getActiveWork?.({ includeDone: true, includeSnoozed: true, limit: 200 });
+      return Array.isArray(res?.items) ? res.items : [];
+    } catch {
+      return [];
+    }
+  }
+
+  _isArchivedSearchRow(row, threads = null) {
+    if (!row) return false;
+    const underlying = threads?.get?.(row.key);
+    return Boolean(
+      row.archived === true
+      || row.state === "archived"
+      || underlying?.archived === true
+      || underlying?.state === "archived"
+    );
+  }
+
+  _mergeHybridAndLexicalResults({ indexRes, lexicalRes, threads = null, limit, includeArchived = true, includeScores = false, searchTier = "index", deepFallbackUsed = false, indexStats = null }) {
+    const byKey = new Map();
+    const lexicalScored = lexicalRes?.scoredResults ?? (lexicalRes?.results ?? []).map((r, i) => ({ ...r, score: Math.max(0.5, 5 - i * 0.2) }));
+    for (const row of indexRes?.results ?? []) {
+      if (!row?.key) continue;
+      if (!includeArchived && this._isArchivedSearchRow(row, threads)) continue;
+      byKey.set(row.key, { ...row, _rankScore: Number(row.score ?? 0) });
+    }
+    for (const row of lexicalScored) {
+      if (!row?.key) continue;
+      if (!includeArchived && this._isArchivedSearchRow(row, threads)) continue;
+      const existing = byKey.get(row.key);
+      const lexScore = Number(row.score ?? 0);
+      if (existing) {
+        const signals = [...new Set([...(existing.matchSignals ?? []), "bm25"])];
+        byKey.set(row.key, {
+          ...row,
+          ...existing,
+          snippet: existing.snippet || row.snippet,
+          openChat: existing.openChat ?? row.openChat ?? null,
+          prRef: existing.prRef ?? row.prRef ?? null,
+          prTitle: existing.prTitle ?? row.prTitle ?? null,
+          source: existing.source ?? row.source,
+          host: existing.host ?? row.host ?? null,
+          project: existing.project ?? row.project ?? null,
+          createdBySupervisor: Boolean(existing.createdBySupervisor || row.createdBySupervisor),
+          matchTier: searchTier,
+          matchSignals: signals,
+          _rankScore: Math.max(existing._rankScore, lexScore) + Math.min(2.0, Math.min(existing._rankScore, lexScore) * 0.35)
+        });
+      } else {
+        const { score: _s, matchedTerms: _m, ...clean } = row;
+        byKey.set(row.key, {
+          ...clean,
+          matchTier: searchTier,
+          matchSignals: ["bm25"],
+          _rankScore: lexScore
+        });
+      }
+    }
+    const ordered = [...byKey.values()].sort(
+      (a, b) =>
+        b._rankScore - a._rankScore
+        || String(b.lastActivityAt ?? "").localeCompare(String(a.lastActivityAt ?? ""))
+        || a.key.localeCompare(b.key)
+    );
+    const results = ordered.slice(0, limit).map(({ _rankScore, score, ...row }) => (includeScores ? { ...row, score: Number(_rankScore.toFixed(3)) } : row));
+    return {
+      query: lexicalRes?.query ?? indexRes?.query ?? "",
+      results,
+      ...(includeScores ? { scoredResults: ordered.slice(0, limit).map(({ _rankScore, ...row }) => ({ ...row, score: Number(_rankScore.toFixed(3)) })) } : {}),
+      total: ordered.length,
+      searchTier,
+      deepFallbackUsed,
+      elapsedMs: indexRes?.elapsedMs ?? null,
+      scannedAt: lexicalRes?.scannedAt ?? null,
+      coverage: {
+        ...(lexicalRes?.coverage ?? {}),
+        indexed: indexStats?.total ?? indexRes?.indexedCount ?? 0,
+        embedded: indexStats?.embedded ?? 0,
+        withTranscript: indexStats?.withTranscript ?? 0
+      },
+      scope: deepFallbackUsed
+        ? "Two-tier hybrid audit index + deep transcript & archive fallback (Paseo, Codex, Claude, Conductor, Antigravity)."
+        : "Fast hybrid audit index (FTS5 + semantic embeddings over audited session goals, outcomes & deliverables)."
+    };
+  }
+
+  _threadFromIndexRecord(rec) {
+    if (!rec?.key) return null;
+    const parsedPaseo = parsePaseoThreadKey(rec.key);
+    const colon = rec.key.indexOf(":");
+    const kind = parsedPaseo ? "paseo" : (rec.kind || (colon > 0 ? rec.key.slice(0, colon) : "unknown"));
+    const id = parsedPaseo ? parsedPaseo.agentId : (colon > 0 ? rec.key.slice(colon + 1) : rec.key);
+    const searchState = toSearchState(rec.status);
+    const primaryPrRef = rec.meta?.prRef ?? rec.prRefs?.[0] ?? null;
+    return {
+      key: rec.key,
+      kind,
+      id,
+      title: rec.title,
+      workspace: rec.workspace ?? null,
+      repo: rec.repo ?? null,
+      branch: rec.branch ?? null,
+      prRefs: rec.prRefs ?? [],
+      pr: primaryPrRef ? {
+        ref: primaryPrRef,
+        title: rec.prTitle ?? null,
+        ...(rec.meta?.prState ? { state: rec.meta.prState } : {})
+      } : null,
+      state: searchState,
+      agentStatus: searchState,
+      live: Boolean(rec.live),
+      archived: Boolean(rec.archived),
+      lastActivityAt: rec.lastActivityAt ?? null,
+      lastUserText: rec.jobToBeDone || "",
+      lastOwnerText: rec.jobToBeDone || "",
+      lastAgentText: rec.outcome || "",
+      lastAgentFull: rec.transcriptExcerpt || rec.description || "",
+      openChat: rec.openChat ?? null,
+      meta: {
+        ...(rec.meta ?? {}),
+        ...(parsedPaseo ? { serverId: rec.meta?.serverId ?? parsedPaseo.serverId } : {}),
+        provider: rec.provider ?? rec.meta?.provider ?? kind,
+        fromSessionIndex: true,
+        ...(rec.transcriptPath ? { file: rec.transcriptPath } : {})
+      }
+    };
+  }
+
+  async _hydrateIndexSearchResults(results = []) {
+    for (const row of results) {
+      if (!row?.key) continue;
+      if (this.lastThreads.has(row.key)) continue;
+      const existing = this.knownThreads.get(row.key);
+      if (existing && !existing.meta?.fromSessionIndex) continue;
+      const rec = await this.sessionIndex.getSession(row.key);
+      const thread = this._threadFromIndexRecord(rec);
+      if (thread) setBounded(this.knownThreads, thread.key, thread);
+    }
+  }
+
+  _collectIndexThreads(state) {
+    const threads = new Map();
+    for (const [key, row] of this.knownThreads) {
+      if (!row?.meta?.fromSessionIndex) threads.set(key, row);
+    }
+    for (const [key, row] of this.lastThreads) {
+      threads.set(key, row);
+    }
+    for (const row of state?.snapshot?.threads ?? []) {
+      if (!row?.key) continue;
+      const existing = threads.get(row.key);
+      if (!existing) {
+        threads.set(row.key, row);
+      } else {
+        // Merge classified snapshot state & fetched PR details onto the cached
+        // raw thread while preserving raw transcript fields (lastUserText, lastAgentFull, meta).
+        threads.set(row.key, {
+          ...existing,
+          state: row.state ?? existing.state,
+          archived: row.archived ?? existing.archived,
+          live: row.live ?? existing.live,
+          pr: row.pr ?? existing.pr,
+          prRefs: Array.isArray(row.prRefs) && row.prRefs.length ? row.prRefs : existing.prRefs,
+          branch: row.branch ?? existing.branch,
+          repo: row.repo ?? existing.repo,
+          workspace: row.workspace ?? existing.workspace,
+          title: row.title ?? existing.title,
+          lastActivityAt: row.lastActivityAt ?? existing.lastActivityAt
+        });
+      }
+    }
+    return threads;
+  }
+
+  _refreshSessionIndexBackground() {
+    if (this._indexingPromise || this.stops > 0 && !this.timer) return null;
+    this._indexingPromise = (async () => {
+      try {
+        const state = this.getState();
+        const threads = this._collectIndexThreads(state);
+        await this.sessionIndex.indexThreads(threads, {
+          cards: state?.cards ?? [],
+          activeWork: this._activeWorkItems(),
+          embedBudget: 30
+        });
+      } catch { /* background indexing never breaks supervisor */ }
+      finally { this._indexingPromise = null; }
+    })();
+    return this._indexingPromise;
+  }
+
+  async getSearchIndexStats() {
+    const state = this.getState();
+    const threads = this._collectIndexThreads(state);
+    await this.sessionIndex.indexThreads(threads, {
+      cards: state?.cards ?? [],
+      activeWork: this._activeWorkItems(),
+      embedBudget: 15
+    });
+    return this.sessionIndex.stats();
+  }
+
+  async reindexSearchIndex({ includeLocalTranscripts = true, force = false, homeDir = null } = {}) {
+    const tmpRoot = os.tmpdir();
+    const inTempTestDir = Boolean(this.dataDir && path.resolve(this.dataDir).startsWith(path.resolve(tmpRoot) + path.sep));
+    const state = this.getState();
+    const threads = this._collectIndexThreads(state);
+    const threadResult = await this.sessionIndex.indexThreads(threads, {
+      cards: state?.cards ?? [],
+      activeWork: this._activeWorkItems(),
+      embedBudget: 120
+    });
+    let transcriptResult = null;
+    if (includeLocalTranscripts && (!inTempTestDir || Boolean(homeDir))) {
+      transcriptResult = await this.sessionIndex.refreshLocalTranscripts({
+        homeDir: homeDir ?? os.homedir(),
+        paseoByNativeId: this._paseoByNativeIdMap(threads),
+        force,
+        embedBudget: 60
+      });
+    }
+    const stats = await this.sessionIndex.stats();
+    return { ok: true, threads: threadResult, transcripts: transcriptResult, stats };
+  }
+
   async searchThreads(options = {}) {
     const tmpRoot = os.tmpdir();
     const inTempTestDir = Boolean(this.dataDir && path.resolve(this.dataDir).startsWith(path.resolve(tmpRoot) + path.sep));
     const useDisk = options?.includeDisk === true || (options?.includeDisk !== false && (!inTempTestDir || Boolean(options?.homeDir)));
-    let threads = new Map([...this.knownThreads, ...this.lastThreads]);
+    const forceDeep = options?.deep === true;
+    const includeArchived = options?.includeArchived !== false;
+    const limit = Number.isInteger(options?.limit) ? Math.min(50, Math.max(1, options.limit)) : 20;
+    const state = this.getState();
+    let threads = this._collectIndexThreads(state);
+
+    // Incrementally sync live in-memory threads into the persistent audit index (skips unchanged rows in O(1)).
+    // Keep remote embedding backfill off the lexical search critical path so a slow/unavailable
+    // embedding endpoint never delays search responses; backfill runs asynchronously in the background.
+    const activeWork = this._activeWorkItems();
+    await this.sessionIndex.indexThreads(threads, {
+      cards: state?.cards ?? [],
+      activeWork,
+      embedBudget: 0
+    });
+    void this._refreshSessionIndexBackground();
+
+    // Tier 1: fast hybrid (FTS5 + semantic cosine) index search + in-memory BM25, zero disk/SSH I/O.
+    const tier1Index = await this.sessionIndex.searchHybrid(options?.query ?? "", { limit, includeArchived });
+    const tier1Lexical = searchFleet(state, { natural: true, ...options, limit, includeScores: true }, threads);
+    const eligibleTier1Lexical = includeArchived
+      ? (tier1Lexical?.scoredResults ?? [])
+      : (tier1Lexical?.scoredResults ?? []).filter((row) => !this._isArchivedSearchRow(row, threads));
+    const tier1TopLexScore = eligibleTier1Lexical[0]?.score ?? 0;
+    const tier1Confident = Boolean(tier1Index.confident || tier1TopLexScore >= 8);
+
+    if (!forceDeep && (!useDisk || tier1Confident)) {
+      const indexStats = await this.sessionIndex.stats();
+      const merged = this._mergeHybridAndLexicalResults({
+        indexRes: tier1Index,
+        lexicalRes: tier1Lexical,
+        threads,
+        limit,
+        includeArchived,
+        includeScores: options?.includeScores === true,
+        searchTier: "index",
+        deepFallbackUsed: false,
+        indexStats
+      });
+      await this._hydrateIndexSearchResults(merged.results);
+      return merged;
+    }
+
+    // Tier 2: deep transcript fallback (Paseo-inspired mtime-cached local transcript index + archive scan).
     if (useDisk && typeof options?.query === "string" && options.query.trim()) {
+      const homeDir = options.homeDir ?? os.homedir();
+      await this.sessionIndex.refreshLocalTranscripts({
+        homeDir,
+        paseoByNativeId: this._paseoByNativeIdMap(threads),
+        force: forceDeep,
+        embedBudget: 0
+      });
       const archives = await collectArchiveThreads({
         query: options.query,
-        homeDir: options.homeDir ?? os.homedir(),
+        homeDir,
         includeRemotePaseoHosts: options.includeRemotePaseoHosts ?? Boolean(this.config?.paseo?.enabled)
       });
-      for (const arch of archives.values()) {
-        this.recordDiscoveredThread(arch);
-      }
       threads = mergeThreadsWithArchives(threads, archives);
+      const mergedDiscovered = [];
+      for (const key of archives.keys()) {
+        const mergedThread = threads.get(key);
+        if (!mergedThread) continue;
+        // Preserve structured disk-derived audits written by refreshLocalTranscripts()
+        // instead of overwriting them with generic query-excerpt archive rows.
+        const existingIndexed = this.sessionIndex.getSessionSync(key);
+        const isLive = this.lastThreads.has(key) || (state?.snapshot?.threads ?? []).some((t) => t?.key === key);
+        if (!isLive && existingIndexed?.transcriptPath) continue;
+        this.recordDiscoveredThread(mergedThread);
+        mergedDiscovered.push(mergedThread);
+      }
+      if (mergedDiscovered.length > 0) {
+        await this.sessionIndex.indexThreads(mergedDiscovered, {
+          cards: state?.cards ?? [],
+          activeWork,
+          embedBudget: 0
+        });
+      }
+      void this._refreshSessionIndexBackground();
     }
-    return searchFleet(this.getState(), { natural: true, ...options }, threads);
+
+    const tier2Index = await this.sessionIndex.searchHybrid(options?.query ?? "", { limit, includeArchived });
+    const tier2Lexical = searchFleet(state, { natural: true, ...options, limit, includeScores: true }, threads);
+    const indexStats = await this.sessionIndex.stats();
+    const merged = this._mergeHybridAndLexicalResults({
+      indexRes: tier2Index,
+      lexicalRes: tier2Lexical,
+      threads,
+      limit,
+      includeArchived,
+      includeScores: options?.includeScores === true,
+      searchTier: "deep",
+      deepFallbackUsed: true,
+      indexStats
+    });
+    await this._hydrateIndexSearchResults(merged.results);
+    return merged;
   }
 
   async listWorkspaces(options = {}) {
@@ -5523,6 +7025,20 @@ export class FleetSupervisor {
       body,
       factory: options.factory ?? this.deps.paseoFactory
     });
+  }
+
+  getSessionLifecycleAudit(options = {}) {
+    return buildSessionLifecycleAudit(this, options);
+  }
+
+  async auditOpenPrs(options = {}) {
+    return auditOpenPrs(this, options);
+  }
+
+  setSessionLifecycleTag(threadKey, tag, options = {}) {
+    const entry = this.store.setSessionTag(threadKey, tag, options);
+    this.emitFleet("session-tag");
+    return entry;
   }
 
   async startPaseoSession(options = {}) {
@@ -5820,7 +7336,8 @@ export class FleetSupervisor {
       return { ok: false, status: "blocked", detail: archRes?.detail || "Could not archive coding chat in Paseo." };
     }
     const prev = this.knownThreads.get(threadKey) ?? this.lastThreads.get(threadKey) ?? null;
-    if (prev) this.recordDiscoveredThread({ ...prev, archived: true });
+    if (prev) this.recordDiscoveredThread({ ...prev, archived: true, state: "archived" });
+    try { this.sessionIndex.setArchived(threadKey, true); } catch { /* best-effort index persistence */ }
     for (const q of this.store.openQuestions()) {
       if (q.threadKey === threadKey) {
         this.store.resolveQuestion(q.id, "session archived by owner");
@@ -5846,7 +7363,8 @@ export class FleetSupervisor {
       return { ok: false, status: "blocked", detail: restoreRes?.detail || "Could not restore coding chat in Paseo." };
     }
     const prev = this.knownThreads.get(threadKey) ?? this.lastThreads.get(threadKey) ?? null;
-    if (prev) this.recordDiscoveredThread({ ...prev, archived: false });
+    if (prev) this.recordDiscoveredThread({ ...prev, archived: false, state: prev.state === "archived" ? "idle" : prev.state });
+    try { this.sessionIndex.setArchived(threadKey, false); } catch { /* best-effort index persistence */ }
     this.emitFleet("thread-unarchived");
     return { ok: true, status: "unarchived_session", threadKey, detail: restoreRes.detail || "Restored coding chat in Paseo." };
   }
@@ -7030,6 +8548,118 @@ export class FleetSupervisor {
     return { ...routed, dispatched: false, delivery: null };
   }
 
+  // ─── Merge attempts across cards ──────────────────────────────────────
+  // Every open merge card for one PR (a ready:<pr>:<head> question, an
+  // agent's merge ask, a reconciled "only a human approval left"), from the
+  // cards as built (a card can name a PR its question does not).
+  openMergeQuestionsFor(prRef, cards = null) {
+    const key = mergeAttemptKey(prRef);
+    if (!key) return [];
+    const byQuestion = new Map((cards ?? this.getState().cards ?? []).filter((c) => c?.questionId).map((c) => [c.questionId, c]));
+    return this.store.openQuestions().filter((question) => {
+      const card = byQuestion.get(question.id) ?? null;
+      if (mergeAttemptKey(card?.prRef ?? question.prRef) !== key) return false;
+      const op = String(card?.primaryAction?.op ?? "");
+      return question.kind === "ready" || card?.kind === "merge_ready" || card?.adminMergeEligible === true
+        || ["merge", "ship", "merge_and_deploy"].includes(op);
+    });
+  }
+
+  // The head a merge is pinned to: the clicked card's, else its question's,
+  // else another open card's for the same PR. A card that names no head
+  // (a reconciled ask) still merges only the head the owner was shown.
+  mergeHeadFor(prRef, card, question, cards = null) {
+    const own = card?.headSha ?? question?.askedHead ?? null;
+    if (own) return own;
+    const key = mergeAttemptKey(prRef);
+    if (!key) return null;
+    const other = (cards ?? []).find((c) => c?.headSha && mergeAttemptKey(c.prRef) === key);
+    if (other) return other.headSha;
+    return this.store.openQuestions().find((q) => q.askedHead && mergeAttemptKey(q.prRef) === key)?.askedHead ?? null;
+  }
+
+  // A verified merge closes every other open card for that PR too.
+  clearMergedPrCards(prRef, { exceptId = null, cards = null, via = "merge" } = {}) {
+    const cleared = [];
+    for (const other of this.openMergeQuestionsFor(prRef, cards)) {
+      if (other.id === exceptId) continue;
+      const resolved = this.store.resolveQuestion(other.id, `${prRef} merged (${via})`);
+      if (resolved) {
+        this.resolveOutreach(other, "merged", "acted");
+        cleared.push(other.id);
+      }
+    }
+    return cleared;
+  }
+
+  // Why a card id no longer acts: the question it named closed (how and
+  // when), and the open card for the same PR that replaced it, if any.
+  // Null when the id is unknown or still open.
+  closedCardDetail(cardId) {
+    const id = String(cardId ?? "").trim().replace(/^question:/, "");
+    if (!id) return null;
+    const question = this.store.question(id);
+    if (!question || question.status === "open") return null;
+    const at = question.answeredAt ?? question.updatedAt ?? null;
+    const when = at ? ` at ${String(at).slice(11, 16)} UTC` : "";
+    const how = question.status === "answered" && question.answer
+      ? `answered "${clampText(question.answer, 60)}"`
+      : question.status === "resolved" && (question.resolveReason || question.resolution)
+        ? `resolved: ${clampText(question.resolveReason || question.resolution, 120)}`
+        : question.status;
+    const replacement = question.prRef ? this.openMergeQuestionsFor(question.prRef).find((q) => q.id !== id) ?? null : null;
+    const instead = replacement ? ` The open card for ${question.prRef} is "${clampText(replacement.title, 120)}".` : "";
+    return {
+      reason: question.status,
+      replacedBy: replacement ? { questionId: replacement.id, title: replacement.title } : null,
+      detail: `This card was closed (${how})${when}, so nothing ran.${instead}`
+    };
+  }
+
+  // A merge or Admin Merge click on a card that had already closed: logged,
+  // so no click is ever silent.
+  noteClosedCardClick(cardId, kind) {
+    const closed = this.closedCardDetail(cardId);
+    if (!closed) return null;
+    const question = this.store.question(String(cardId).replace(/^question:/, ""));
+    this.store.recordAction({
+      kind,
+      playbook: "owner-merge-stale-card",
+      threadKey: question?.threadKey ?? null,
+      questionId: question?.id ?? null,
+      prRef: question?.prRef ?? null,
+      status: "blocked",
+      by: "owner",
+      outcome: "stale",
+      reason: closed.detail
+    });
+    return closed;
+  }
+
+  // The merge attempt for each card's PR, on its card and its question, so
+  // Mac, iPhone, glasses and the page all show pending, merged, or the
+  // exact reason it stopped.
+  withMergeAttempts(state) {
+    const views = new Map();
+    const viewFor = (prRef) => {
+      const key = mergeAttemptKey(prRef);
+      if (!key) return null;
+      if (!views.has(key)) views.set(key, this.mergeAttempts.view(prRef));
+      return views.get(key);
+    };
+    const cardPr = new Map();
+    const cards = Array.isArray(state.cards) ? state.cards.map((card) => {
+      if (card?.questionId && card.prRef) cardPr.set(card.questionId, card.prRef);
+      const attempt = card?.prRef ? viewFor(card.prRef) : null;
+      return attempt ? { ...card, mergeAttempt: attempt } : card;
+    }) : state.cards;
+    const questions = Array.isArray(state.questions) ? state.questions.map((question) => {
+      const attempt = viewFor(cardPr.get(question.id) ?? question.prRef);
+      return attempt ? { ...question, mergeAttempt: attempt } : question;
+    }) : state.questions;
+    return { ...state, cards, questions };
+  }
+
   // ─── Admin Merge (owner-only) ─────────────────────────────────────────
   // Reached only through the owner's own POST /fleet/api/cards/:id/admin-merge
   // (initiator "owner"); never through actCard, batch actions, or any agent
@@ -7066,17 +8696,49 @@ export class FleetSupervisor {
   async previewAdminMerge(cardId, { initiator = null } = {}) {
     if (initiator !== "owner") return { ok: false, kind: "admin_merge", status: "owner_required", detail: ADMIN_MERGE_OWNER_ONLY };
     const target = this.adminMergeTarget(cardId);
-    if (!target) return null;
+    if (!target) {
+      this.noteClosedCardClick(cardId, "pr-admin-merge-preview");
+      return null;
+    }
     if (!target.prRef) return { ok: false, kind: "admin_merge", status: "halted", reason: "no_pr", detail: "This card is not about a pull request." };
-    const preflight = await preflightAdminMerge({
+    // A merge already running for this PR (from this card or another one)
+    // is reported, never raced by a second preflight.
+    const running = this.mergeAttempts.running(target.prRef);
+    if (running) {
+      return { ok: false, kind: "admin_merge", status: "in_progress", reason: "merge_in_progress", prRef: target.prRef,
+        detail: this.mergeAttempts.view(target.prRef)?.detail ?? `A merge of ${target.prRef} is already running.`, mergeAttempt: this.mergeAttempts.view(target.prRef) };
+    }
+    const { outcome: preflight, joined } = await this.mergeAttempts.preview(target.prRef, () => preflightAdminMerge({
       prRef: target.prRef,
       expectedHeadSha: target.expectedHeadSha,
       config: this.config,
       ghBin: this.config.bins?.gh ?? "gh",
       run: this.deps.run ?? runCommand,
       throttle: this.githubThrottle
-    });
-    if (!preflight.ok) return { kind: "admin_merge", ...preflight };
+    }));
+    if (!preflight.ok) {
+      // Refused before anything could merge: the reason stays on every card
+      // for this PR and in the action log (once, not per joined click).
+      if (!joined) {
+        const attempt = this.mergeAttempts.notePreview(target.prRef, preflight, { questionId: target.question.id });
+        const action = this.store.recordAction({
+          kind: "pr-admin-merge-preview",
+          playbook: "owner-admin-merge",
+          threadKey: target.question.threadKey ?? null,
+          questionId: target.question.id,
+          prRef: target.prRef,
+          status: "blocked",
+          by: "owner",
+          outcome: preflight.reason === "github_rate_limited" ? "transient" : (preflight.haltClass ?? "refused"),
+          haltReason: preflight.reason ?? null,
+          ...(preflight.retryAt ? { retryAt: preflight.retryAt } : {}),
+          reason: preflight.detail ?? "Admin Merge preflight refused; nothing was merged."
+        });
+        if (attempt) attempt.actionId = action.id;
+        this.emitFleet("pr-admin-merge-halted");
+      }
+      return { kind: "admin_merge", ...preflight, ...(joined ? { joined: true } : {}), mergeAttempt: this.mergeAttempts.view(target.prRef) };
+    }
     const { plan } = preflight;
     this.pruneAdminMergeConsents();
     const token = randomBytes(18).toString("base64url");
@@ -7098,13 +8760,28 @@ export class FleetSupervisor {
   async adminMergeCard(cardId, { initiator = null, consent = null } = {}) {
     if (initiator !== "owner") return { ok: false, kind: "admin_merge", status: "owner_required", detail: ADMIN_MERGE_OWNER_ONLY };
     const target = this.adminMergeTarget(cardId);
-    if (!target) return null;
+    if (!target) {
+      this.noteClosedCardClick(cardId, "pr-admin-merge");
+      return null;
+    }
+    // A second confirm, or a confirm on a duplicate card for the same PR,
+    // while one runs: it joins that attempt and gets its outcome.
+    const running = target.prRef ? this.mergeAttempts.running(target.prRef) : null;
+    if (running) {
+      const { attempt, outcome } = await this.mergeAttempts.join(running, target.question.id);
+      if (attempt.actionId) this.store.updateAction(attempt.actionId, { clicks: attempt.clicks });
+      return this.joinedMergeResult("admin_merge", attempt, outcome);
+    }
     const token = typeof consent?.token === "string" ? consent.token : "";
     const issued = token ? this.adminMergeConsents.get(token) ?? null : null;
     // Single use: a confirmation is spent whether or not it matches.
     if (issued) this.adminMergeConsents.delete(token);
     if (!issued || issued.expiresAt <= this.now()) {
-      return { ok: false, kind: "admin_merge", status: "consent_required", detail: "That Admin Merge confirmation expired or was already used. Preview Admin Merge again and confirm." };
+      const last = target.prRef ? this.mergeAttempts.view(target.prRef) : null;
+      const lastLine = last && last.kind === "admin_merge" && last.detail
+        ? ` The last Admin Merge of ${last.prRef} (${String(last.finishedAt ?? last.startedAt ?? "").slice(11, 16)} UTC) ended: ${last.detail}`
+        : "";
+      return { ok: false, kind: "admin_merge", status: "consent_required", detail: `That Admin Merge confirmation expired or was already used. Preview Admin Merge again and confirm.${lastLine}`, ...(last ? { mergeAttempt: last } : {}) };
     }
     const headSha = String(consent.headSha ?? "").trim().toLowerCase();
     if (issued.questionId !== target.question.id || consent.action !== issued.action
@@ -7113,52 +8790,80 @@ export class FleetSupervisor {
       return { ok: false, kind: "admin_merge", status: "consent_mismatch", detail: `The confirmation does not match the Admin Merge you previewed (${issued.prRef} at ${issued.headSha.slice(0, 7)} into ${issued.baseRef}). Nothing was merged.` };
     }
     const bound = { action: issued.action, repo: issued.repo, number: issued.number, headSha: issued.headSha, baseRef: issued.baseRef };
-    const intent = this.store.recordAction({
-      kind: "pr-admin-merge",
-      playbook: "owner-admin-merge",
-      threadKey: target.question.threadKey ?? null,
-      status: "started",
-      by: "owner",
-      reason: `Owner confirmed Admin Merge of ${issued.prRef} at ${issued.headSha.slice(0, 7)}, waiving only the required review.`,
-      adminMerge: {
-        ...bound,
+    const { attempt, outcome: result, joined } = await this.mergeAttempts.run(issued.prRef, { kind: "admin_merge", headSha: issued.headSha, questionId: target.question.id, by: "owner" }, async (attempt) => {
+      const intent = this.store.recordAction({
+        kind: "pr-admin-merge",
+        playbook: "owner-admin-merge",
+        threadKey: target.question.threadKey ?? null,
+        questionId: target.question.id,
         prRef: issued.prRef,
-        waives: [ADMIN_MERGE_WAIVER],
-        previewedAt: new Date(issued.issuedAt).toISOString(),
-        confirmedAt: new Date(this.now()).toISOString()
+        status: "started",
+        by: "owner",
+        reason: `Owner confirmed Admin Merge of ${issued.prRef} at ${issued.headSha.slice(0, 7)}, waiving only the required review.`,
+        adminMerge: {
+          ...bound,
+          prRef: issued.prRef,
+          waives: [ADMIN_MERGE_WAIVER],
+          previewedAt: new Date(issued.issuedAt).toISOString(),
+          confirmedAt: new Date(this.now()).toISOString()
+        }
+      });
+      if (attempt) attempt.actionId = intent.id;
+      this.emitFleet("pr-admin-merge-started");
+      const outcome = await executeAdminMerge({
+        prRef: target.prRef,
+        consent: bound,
+        expectedHeadSha: target.expectedHeadSha,
+        config: this.config,
+        ghBin: this.config.bins?.gh ?? "gh",
+        run: this.deps.run ?? runCommand,
+        throttle: this.githubThrottle
+      });
+      const merged = outcome.status === "merged" || outcome.status === "already_merged";
+      if (merged) this.recordPrOutcome(issued.prRef, this.mergeOutcomeRecord(outcome, issued.headSha), { via: "live-action" });
+      this.store.updateAction(intent.id, {
+        status: merged ? "done" : "blocked",
+        reason: outcome.detail,
+        ...(outcome.retryAt ? { retryAt: outcome.retryAt } : {}),
+        clicks: attempt?.clicks ?? 1,
+        adminMerge: {
+          ...intent.adminMerge,
+          result: outcome.status,
+          resultReason: outcome.reason ?? null,
+          githubLogin: outcome.githubLogin ?? null,
+          github: outcome.github ?? null
+        }
+      });
+      let cleared = [];
+      if (merged) {
+        this.store.resolveQuestion(target.question.id, outcome.status === "merged" ? `admin merged ${issued.prRef}` : `merged ${issued.prRef}`);
+        this.resolveOutreach(target.question, "merged", "acted");
+        cleared = this.clearMergedPrCards(issued.prRef, { exceptId: target.question.id, via: "admin merge" });
+        this.emitFleet("pr-admin-merged");
+      } else {
+        this.emitFleet("pr-admin-merge-halted");
       }
+      const { plan: _plan, ...rest } = outcome;
+      return { kind: "admin_merge", ...rest, auditId: intent.id, ...(cleared.length ? { clearedCards: cleared } : {}) };
     });
-    const outcome = await executeAdminMerge({
-      prRef: target.prRef,
-      consent: bound,
-      expectedHeadSha: target.expectedHeadSha,
-      config: this.config,
-      ghBin: this.config.bins?.gh ?? "gh",
-      run: this.deps.run ?? runCommand,
-      throttle: this.githubThrottle
-    });
-    const merged = outcome.status === "merged" || outcome.status === "already_merged";
-    if (merged) this.recordPrOutcome(issued.prRef, this.mergeOutcomeRecord(outcome, issued.headSha), { via: "live-action" });
-    this.store.updateAction(intent.id, {
-      status: merged ? "done" : "blocked",
-      reason: outcome.detail,
-      adminMerge: {
-        ...intent.adminMerge,
-        result: outcome.status,
-        resultReason: outcome.reason ?? null,
-        githubLogin: outcome.githubLogin ?? null,
-        github: outcome.github ?? null
-      }
-    });
-    if (merged) {
-      this.store.resolveQuestion(target.question.id, outcome.status === "merged" ? `admin merged ${issued.prRef}` : `merged ${issued.prRef}`);
-      this.resolveOutreach(target.question, "merged", "acted");
-      this.emitFleet("pr-admin-merged");
-    } else {
-      this.emitFleet("pr-admin-merge-halted");
-    }
-    const { plan: _plan, ...rest } = outcome;
-    return { kind: "admin_merge", ...rest, auditId: intent.id };
+    if (joined) return this.joinedMergeResult("admin_merge", attempt, result);
+    return { ...result, ...(attempt ? { mergeAttempt: this.mergeAttempts.view(issued.prRef) } : {}) };
+  }
+
+  // A click that joined a merge already running for the same PR: the same
+  // outcome, saying so.
+  joinedMergeResult(kind, attempt, outcome) {
+    const what = attempt?.kind === "admin_merge" ? "Admin Merge" : "merge";
+    const note = `This click joined the ${what} of ${attempt?.prRef ?? "this PR"} already running (one attempt, ${attempt?.clicks ?? 2} clicks).`;
+    const base = outcome && typeof outcome === "object" ? outcome : { ok: false, status: "halted" };
+    return {
+      ...base,
+      kind: base.kind ?? kind,
+      ok: base.ok ?? (base.status === "merged" || base.status === "already_merged"),
+      joined: true,
+      detail: base.detail ? `${base.detail} ${note}` : note,
+      mergeAttempt: attempt?.prRef ? this.mergeAttempts.view(attempt.prRef) : null
+    };
   }
 
   // Every card action comes back as a result, never a throw (the route's
@@ -7218,7 +8923,15 @@ export class FleetSupervisor {
     const card = (currentState.cards ?? []).find((c) => c.id === id || c.questionId === id) ?? null;
     const questionId = card?.questionId ?? id;
     const question = this.store.question(questionId);
-    if (!question || question.status !== "open") return null;
+    if (!question || question.status !== "open") {
+      // A merge click on a card that closed meanwhile is logged with what
+      // closed it (the route says so too): never a silent no-op.
+      const askedOp = String(op ?? "primary").toLowerCase();
+      if (question && (["merge", "ship", "merge_and_deploy"].includes(askedOp) || (["primary", "secondary"].includes(askedOp) && question.kind === "ready"))) {
+        this.noteClosedCardClick(questionId, "pr-merge");
+      }
+      return null;
+    }
 
     const normalizedOp = String(op ?? "primary").toLowerCase();
     const resolvedAction = normalizedOp === "secondary"
@@ -7330,110 +9043,167 @@ export class FleetSupervisor {
 
     if (effectiveOp === "merge" || effectiveOp === "ship" || effectiveOp === "merge_and_deploy") {
       const prRef = card?.prRef ?? question.prRef ?? effectiveValue;
-      const prefs = this.store.preferences();
-      const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true;
-      const mergeOutcome = await executeSafePrMerge({
-        throttle: this.githubThrottle,
-        prRef,
-        expectedHeadSha: card?.headSha ?? question.askedHead ?? null,
-        mergePolicy: prefs.mergePolicy,
-        allowAdminMerge,
-        config: this.config,
-        ghBin: this.config.bins?.gh ?? "gh",
-        run: this.deps.run ?? runCommand
-      });
+      // One merge per PR at a time, whichever card was clicked: a second
+      // click (or the duplicate card's) joins it and gets its outcome.
+      const { attempt, outcome: mergeResult, joined } = await this.mergeAttempts.run(prRef, {
+        kind: "merge", headSha: card?.headSha ?? question.askedHead ?? null, questionId: question.id, by: cardActorBy
+      }, async (attempt) => {
+        this.emitFleet("pr-merge-started");
+        const prefs = this.store.preferences();
+        const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true;
+        const expectedHeadSha = this.mergeHeadFor(prRef, card, question, currentState.cards);
+        const mergeOutcome = await executeSafePrMerge({
+          throttle: this.githubThrottle,
+          prRef,
+          expectedHeadSha,
+          mergePolicy: prefs.mergePolicy,
+          allowAdminMerge,
+          config: this.config,
+          ghBin: this.config.bins?.gh ?? "gh",
+          run: this.deps.run ?? runCommand
+        });
 
-      const playbookPrefix = cardActorBy === "owner" ? "owner" : "client";
-      if (mergeOutcome.status === "merged" || mergeOutcome.status === "already_merged") {
-        // GitHub's own answer to this merge: a later read cannot undo it.
-        this.recordPrOutcome(mergeOutcome.prRef ?? prRef, this.mergeOutcomeRecord(mergeOutcome, mergeOutcome.headRefOid ?? mergeOutcome.headSha ?? null), { via: "live-action" });
-        const markOption = (question.options ?? []).find((opt) => /^(?:merged|yes|done)$/i.test(opt)) ?? null;
-        if (markOption) {
-          this.store.answerQuestion(question.id, markOption);
-        } else {
-          this.store.resolveQuestion(question.id, mergeOutcome.adminMerged ? `admin merged ${prRef}` : `merged ${prRef}`);
+        const playbookPrefix = cardActorBy === "owner" ? "owner" : "client";
+        if (mergeOutcome.status === "merged" || mergeOutcome.status === "already_merged") {
+          // GitHub's own answer to this merge: a later read cannot undo it.
+          this.recordPrOutcome(mergeOutcome.prRef ?? prRef, this.mergeOutcomeRecord(mergeOutcome, mergeOutcome.headRefOid ?? mergeOutcome.headSha ?? null), { via: "live-action" });
+          const markOption = (question.options ?? []).find((opt) => /^(?:merged|yes|done)$/i.test(opt)) ?? null;
+          if (markOption) {
+            this.store.answerQuestion(question.id, markOption);
+          } else {
+            this.store.resolveQuestion(question.id, mergeOutcome.adminMerged ? `admin merged ${prRef}` : `merged ${prRef}`);
+          }
+          this.resolveOutreach(question, "merged", "acted");
+          // The PR's other cards (a duplicate ask) go too: it is merged.
+          const cleared = this.clearMergedPrCards(mergeOutcome.prRef ?? prRef, { exceptId: question.id, cards: currentState.cards });
+          this.recordOwnerActivity();
+          const mergedAction = this.store.recordAction({
+            kind: mergeOutcome.adminMerged ? "pr-admin-merge" : "pr-merge",
+            playbook: mergeOutcome.adminMerged
+              ? (effectiveOp === "merge_and_deploy" ? `${playbookPrefix}-admin-merge-deploy` : `${playbookPrefix}-admin-merge`)
+              : (effectiveOp === "merge_and_deploy" ? `${playbookPrefix}-merge-deploy` : `${playbookPrefix}-merge`),
+            threadKey: question.threadKey ?? null,
+            questionId: question.id,
+            prRef,
+            status: "done",
+            by: cardActorBy,
+            ...(cardActorVia ? { via: cardActorVia } : {}),
+            clicks: attempt?.clicks ?? 1,
+            ...(cleared.length ? { clearedCards: cleared } : {}),
+            reason: mergeOutcome.detail
+          });
+          if (attempt) attempt.actionId = mergedAction.id;
+          let deployDelivery = null;
+          if (effectiveOp === "merge_and_deploy") {
+            // One deploy request per attempt: a Merge & Deploy click that
+            // joins this attempt does not send a second one.
+            if (attempt) attempt.deploySent = true;
+            const targetKey = card?.threadKey ?? question.threadKey ?? null;
+            if (targetKey) {
+              const deployPrompt = `Owner merged ${prRef}. Proceed with any post-merge deployment and live smoke verification in scope, and report back once healthy.`;
+              const sent = await this.sendOwnerMessage(targetKey, deployPrompt, { deadlineAt });
+              deployDelivery = sent?.delivery ?? null;
+            }
+          }
+          this.emitFleet(effectiveOp === "merge_and_deploy" ? "pr-merged-deploy" : "pr-merged");
+          const detail = deployDelivery?.status === "sent"
+            ? `${mergeOutcome.detail} Notified coding session to run post-merge deploy & verification.`
+            : deployDelivery?.status === "queued"
+              ? `${mergeOutcome.detail} Queued post-merge deploy & verification behind the coding session's active turn.`
+              : deployDelivery
+                ? `${mergeOutcome.detail} (Post-merge session ping blocked: ${deployDelivery.detail ?? "check chat"}.)`
+                : mergeOutcome.detail;
+          return { ok: true, kind: effectiveOp === "merge_and_deploy" ? "merge_and_deploy" : "merge", ...mergeOutcome, detail, ...(deployDelivery ? { deployDelivery } : {}), ...(cleared.length ? { clearedCards: cleared } : {}) };
         }
-        this.resolveOutreach(question, "merged", "acted");
-        this.recordOwnerActivity();
-        this.store.recordAction({
-          kind: mergeOutcome.adminMerged ? "pr-admin-merge" : "pr-merge",
-          playbook: mergeOutcome.adminMerged
-            ? (effectiveOp === "merge_and_deploy" ? `${playbookPrefix}-admin-merge-deploy` : `${playbookPrefix}-admin-merge`)
-            : (effectiveOp === "merge_and_deploy" ? `${playbookPrefix}-merge-deploy` : `${playbookPrefix}-merge`),
+
+        if (mergeOutcome.status === "watching_ci") {
+          if (mergeOutcome.promptPreference) {
+            this.store.savePreferences(recordPreferenceSignal(prefs, { type: "ci_merge_attempt", prRef, now: this.now() }));
+          }
+          this.dismissQuestion(question.id);
+          this.store.recordAction({
+            kind: "pr-watch",
+            playbook: `${playbookPrefix}-merge-watch`,
+            threadKey: question.threadKey ?? null,
+            status: "done",
+            by: cardActorBy,
+            ...(cardActorVia ? { via: cardActorVia } : {}),
+            reason: mergeOutcome.detail
+          });
+          this.emitFleet("pr-watching-ci");
+          return { ok: true, kind: "merge", ...mergeOutcome };
+        }
+
+        if (mergeOutcome.status === "queued_when_green") {
+          this.dismissQuestion(question.id);
+          this.store.recordAction({
+            kind: "pr-merge-queued",
+            playbook: `${playbookPrefix}-merge`,
+            threadKey: question.threadKey ?? null,
+            status: "done",
+            by: cardActorBy,
+            ...(cardActorVia ? { via: cardActorVia } : {}),
+            reason: mergeOutcome.detail
+          });
+          this.emitFleet("pr-merge-queued");
+          return { ok: true, kind: "merge", ...mergeOutcome };
+        }
+
+        const halted = this.store.recordAction({
+          kind: "pr-merge",
+          playbook: `${playbookPrefix}-merge`,
           threadKey: question.threadKey ?? null,
-          status: "done",
+          questionId: question.id,
+          prRef,
+          status: "blocked",
           by: cardActorBy,
           ...(cardActorVia ? { via: cardActorVia } : {}),
-          reason: mergeOutcome.detail
+          clicks: attempt?.clicks ?? 1,
+          ...(mergeOutcome.retryAt ? { retryAt: mergeOutcome.retryAt } : {}),
+          reason: mergeOutcome.detail,
+          // policy (GitHub's rules confirmed a block), transient (GitHub had
+          // not decided), refused, or unknown: the card says which.
+          ...(mergeOutcome.haltClass ? { outcome: mergeOutcome.haltClass } : {}),
+          ...(mergeOutcome.reason ? { haltReason: mergeOutcome.reason } : {})
         });
-        let deployDelivery = null;
-        if (effectiveOp === "merge_and_deploy") {
+        if (attempt) attempt.actionId = halted.id;
+        this.emitFleet("pr-merge-halted");
+        return { ok: false, kind: "merge", ...mergeOutcome };
+      });
+      if (joined) {
+        if (attempt?.actionId) this.store.updateAction(attempt.actionId, { clicks: attempt.clicks });
+        const joinedResult = this.joinedMergeResult(mergeResult?.kind ?? "merge", attempt, mergeResult);
+        // A Merge & Deploy that joined a plain Merge: the GitHub merge stays
+        // one, and this click's post-merge deploy request still goes out
+        // (once per attempt) when that merge succeeded. A merge that did not
+        // succeed sends no deploy.
+        const mergedOk = mergeResult?.status === "merged" || mergeResult?.status === "already_merged";
+        if (effectiveOp === "merge_and_deploy" && mergedOk && attempt && !attempt.deploySent) {
+          attempt.deploySent = true;
           const targetKey = card?.threadKey ?? question.threadKey ?? null;
+          let deployDelivery = null;
           if (targetKey) {
             const deployPrompt = `Owner merged ${prRef}. Proceed with any post-merge deployment and live smoke verification in scope, and report back once healthy.`;
             const sent = await this.sendOwnerMessage(targetKey, deployPrompt, { deadlineAt });
             deployDelivery = sent?.delivery ?? null;
           }
+          this.store.recordAction({
+            kind: "pr-merge-deploy-request", playbook: `${cardActorBy === "owner" ? "owner" : "client"}-merge-deploy`,
+            threadKey: targetKey, questionId: question.id, prRef, by: cardActorBy,
+            status: ["sent", "queued"].includes(deployDelivery?.status) ? "done" : "blocked",
+            reason: deployDelivery ? `post-merge deploy request ${deployDelivery.status}` : "no coding session linked to send the deploy request to"
+          });
+          const deployNote = deployDelivery?.status === "sent"
+            ? " Notified coding session to run post-merge deploy & verification."
+            : deployDelivery?.status === "queued"
+              ? " Queued post-merge deploy & verification behind the coding session's active turn."
+              : ` Post-merge deploy request not sent (${deployDelivery?.detail ?? "no coding session is linked to this PR"}).`;
+          return { ...joinedResult, kind: "merge_and_deploy", detail: `${joinedResult.detail}${deployNote}`, ...(deployDelivery ? { deployDelivery } : {}),
+            ...(["sent", "queued"].includes(deployDelivery?.status) ? {} : { ok: false, status: "deploy_not_sent" }) };
         }
-        this.emitFleet(effectiveOp === "merge_and_deploy" ? "pr-merged-deploy" : "pr-merged");
-        const detail = deployDelivery?.status === "sent"
-          ? `${mergeOutcome.detail} Notified coding session to run post-merge deploy & verification.`
-          : deployDelivery?.status === "queued"
-            ? `${mergeOutcome.detail} Queued post-merge deploy & verification behind the coding session's active turn.`
-            : deployDelivery
-              ? `${mergeOutcome.detail} (Post-merge session ping blocked: ${deployDelivery.detail ?? "check chat"}.)`
-              : mergeOutcome.detail;
-        return { ok: true, kind: effectiveOp === "merge_and_deploy" ? "merge_and_deploy" : "merge", ...mergeOutcome, detail, ...(deployDelivery ? { deployDelivery } : {}) };
+        return joinedResult;
       }
-
-      if (mergeOutcome.status === "watching_ci") {
-        if (mergeOutcome.promptPreference) {
-          this.store.savePreferences(recordPreferenceSignal(prefs, { type: "ci_merge_attempt", prRef, now: this.now() }));
-        }
-        this.dismissQuestion(question.id);
-        this.store.recordAction({
-          kind: "pr-watch",
-          playbook: `${playbookPrefix}-merge-watch`,
-          threadKey: question.threadKey ?? null,
-          status: "done",
-          by: cardActorBy,
-          ...(cardActorVia ? { via: cardActorVia } : {}),
-          reason: mergeOutcome.detail
-        });
-        this.emitFleet("pr-watching-ci");
-        return { ok: true, kind: "merge", ...mergeOutcome };
-      }
-
-      if (mergeOutcome.status === "queued_when_green") {
-        this.dismissQuestion(question.id);
-        this.store.recordAction({
-          kind: "pr-merge-queued",
-          playbook: `${playbookPrefix}-merge`,
-          threadKey: question.threadKey ?? null,
-          status: "done",
-          by: cardActorBy,
-          ...(cardActorVia ? { via: cardActorVia } : {}),
-          reason: mergeOutcome.detail
-        });
-        this.emitFleet("pr-merge-queued");
-        return { ok: true, kind: "merge", ...mergeOutcome };
-      }
-
-      this.store.recordAction({
-        kind: "pr-merge",
-        playbook: `${playbookPrefix}-merge`,
-        threadKey: question.threadKey ?? null,
-        status: "blocked",
-        by: cardActorBy,
-        ...(cardActorVia ? { via: cardActorVia } : {}),
-        reason: mergeOutcome.detail,
-        // policy (GitHub's rules confirmed a block), transient (GitHub had
-        // not decided), refused, or unknown: the card says which.
-        ...(mergeOutcome.haltClass ? { outcome: mergeOutcome.haltClass } : {}),
-        ...(mergeOutcome.reason ? { haltReason: mergeOutcome.reason } : {})
-      });
-      this.emitFleet("pr-merge-halted");
-      return { ok: false, kind: "merge", ...mergeOutcome };
+      return attempt ? { ...mergeResult, mergeAttempt: this.mergeAttempts.view(prRef) } : mergeResult;
     }
 
     if (question.kind === "self-fix" && effectiveValue === "Request changes" && typeof instructions === "string" && instructions.trim()) {
@@ -7512,10 +9282,12 @@ export class FleetSupervisor {
   async threadConversation(threadKey) {
     const state = this.getState();
     const matchingQ = state.questions.find((q) => q.threadKey === threadKey || (q.threadKeys ?? []).includes(threadKey)) ?? null;
+    const persistedIndexRec = this.sessionIndex ? await this.sessionIndex.getSession(threadKey) : null;
     const thread = this.lastThreads.get(threadKey)
       ?? this.knownThreads.get(threadKey)
       ?? state.snapshot?.threads?.find((row) => row.key === threadKey)
       ?? this.knownRows.get(threadKey)
+      ?? this._threadFromIndexRecord(persistedIndexRec)
       ?? (matchingQ ? this.syntheticPaseoThread(threadKey, matchingQ) ?? {
         key: threadKey,
         kind: String(threadKey ?? "").split(":")[0] || "unknown",
@@ -7551,7 +9323,10 @@ export class FleetSupervisor {
 
   threadDetail(threadKey) {
     const state = this.getState();
-    const thread = this.lastThreads.get(threadKey) ?? this.knownThreads.get(threadKey) ?? null;
+    const thread = this.lastThreads.get(threadKey)
+      ?? this.knownThreads.get(threadKey)
+      ?? this._threadFromIndexRecord(this.sessionIndex?.getSessionSync?.(threadKey))
+      ?? null;
     const matchingQuestions = state.questions.filter((question) => question.threadKey === threadKey || (question.threadKeys ?? []).includes(threadKey));
     const snap = matchingQuestions[0]?.contextSnapshot ?? null;
     const row = (state.snapshot?.threads ?? []).find((entry) => entry?.key === threadKey)
@@ -7560,7 +9335,7 @@ export class FleetSupervisor {
         ...thread,
         state: thread.excluded || thread.agentStatus || "idle",
         health: thread.error ? "red" : (matchingQuestions.length ? "yellow" : "gray"),
-        openChat: openChatFor(thread)
+        openChat: (thread.meta?.fromSessionIndex && thread.openChat) ? thread.openChat : openChatFor(thread)
       } : null)
       ?? (matchingQuestions.length ? {
         key: threadKey,
@@ -8019,6 +9794,17 @@ export class FleetSupervisor {
     // holds the others back (freshness.js).
     try { this.noteSourceHealth({ paseoOnly, storageOn, sourceErrors, unknownPrefixes, offlineHosts: paseoThreads?.offlineHosts ?? null, readHosts: paseoThreads?.readHosts ?? null, probes: { bb3, lb }, at: started }); } catch { /* never breaks a scan */ }
     const threads = linkUiHosts(mergeThreads({ codex: codexThreads ?? [], claude: claudeThreads ?? [], conductor: conductorThreads ?? [], antigravity: antigravityThreads ?? [], paseo: paseoThreads ?? [] }));
+    // Keep a full discovered-session inventory (including older sleeping Paseo
+    // sessions outside the 7-day active window) so lifecycle auditing accounts
+    // for every unarchived session with zero purgatory.
+    const nextDiscovered = new Map();
+    for (const t of threads) {
+      if (t?.key && t.excluded !== "paseo-migrated") nextDiscovered.set(t.key, t);
+    }
+    for (const [k, prev] of this.allDiscoveredThreads) {
+      if (!nextDiscovered.has(k) && isUnknownPrefixKey(k)) nextDiscovered.set(k, prev);
+    }
+    this.allDiscoveredThreads = nextDiscovered;
     const threadFacts = new Map(threads.map((thread) => [thread.key, discoveredFacts(thread)]));
     if (config.paseo?.enabled && config.paseo.only) for (const t of threads) if (t.kind !== "paseo") t.excluded = "paseo-migrated";
     // With migration discovery unavailable, legacy identities are not safe to resume.
@@ -8284,6 +10070,7 @@ export class FleetSupervisor {
       store.saveDiagnosis({ error: clampText(redactSecrets(error?.message), 200) });
     }
     try { this.runtime?.events?.emit?.("fleet", { at: snapshot.at, reason, counts: snapshot.counts }); } catch { /* listeners never break a tick */ }
+    void this._refreshSessionIndexBackground();
     // Due one-shot rechecks and periodic 15-minute inventory sweeps are
     // serialized through the single awaited Active Work pass so two scans never
     // overlap on the same goal or write stale marks out of order.
@@ -9181,11 +10968,61 @@ export class FleetSupervisor {
       }
     }
 
+    // Dead failed-over source sessions never re-open "Switch model?" / limit /
+    // error cards once their 12h mute expires unless the owner spoke there after
+    // the failover. Retire any lingering open limit/error/stuck cards for them.
+    const isSupersededByFailover = (threadKey) => {
+      if (!threadKey) return null;
+      const link = store.providerFailoverFor?.(threadKey) ?? null;
+      if (!link?.newKey || link.newKey === threadKey) return null;
+      const src = byKey.get(threadKey) ?? this.knownThreads.get(threadKey) ?? null;
+      const linkMs = Date.parse(link.at ?? "");
+      const ownerMs = Date.parse(src?.lastUserAt ?? "");
+      if (Number.isFinite(linkMs) && Number.isFinite(ownerMs) && ownerMs > linkMs) return null;
+      return link;
+    };
+    const isPassiveWaitOnlyQuestion = (q) => {
+      if (!q || q.kind !== "agent-ask" || q.mergeAsk || q.risky) return false;
+      const opts = Array.isArray(q.options) ? q.options.map((o) => String(o ?? "").trim()).filter(Boolean) : [];
+      if (!opts.length) return false;
+      const passiveOpt = (o) => /^(?:wait(?:\s+(?:for|on|until)\b.*)?|keep\s+waiting|open\s+thread|later|dismiss|got\s+it)$/i.test(o);
+      if (!opts.every(passiveOpt)) return false;
+      const explicitWaitOpt = opts.some((o) => /^(?:wait\s+(?:for|on|until)\s+\S|keep\s+waiting\b)/i.test(o));
+      if (explicitWaitOpt) return true;
+      return opts.some((o) => /^wait$/i.test(o))
+        && /\b(?:wait(?:ing)?\s+(?:for|on|until)\b|keep\s+waiting\b)/i.test(String(q.title ?? ""));
+    };
+    for (const decision of decisions) {
+      if (decision.action !== "ask-user" || !decision.question) continue;
+      if (["limit", "session-error", "stuck"].includes(decision.question.kind)) {
+        const link = isSupersededByFailover(decision.threadKey);
+        if (link) failedOverKeys.add(decision.threadKey);
+      }
+    }
+    for (const openQ of store.openQuestions()) {
+      const allKeys = openQ.threadKey
+        ? [openQ.threadKey]
+        : (Array.isArray(openQ.threadKeys) ? openQ.threadKeys.filter(Boolean) : []);
+      if (allKeys.length && ["limit", "session-error", "stuck"].includes(openQ.kind)) {
+        const links = allKeys.map((k) => isSupersededByFailover(k));
+        if (links.every(Boolean)) {
+          const targets = [...new Set(links.map((l) => l.newKey))].slice(0, 3).join(", ");
+          store.resolveQuestion(openQ.id, `provider failover already continued in ${targets}`);
+          this.resolveOutreach(openQ, "failover", "acted");
+          continue;
+        }
+      }
+      if ((!openQ.threadKey || !deferred.has(openQ.threadKey)) && isPassiveWaitOnlyQuestion(openQ)) {
+        store.resolveQuestion(openQ.id, "passive wait-only notice without owner decision");
+        this.resolveOutreach(openQ, "passive-wait", "acted");
+      }
+    }
+
     // A Codex question card is asked beside the thread's own decision.
     const asks = decisions
       .filter((decision) => !failedOverKeys.has(decision.threadKey))
       .flatMap((decision) => [
-        ...(decision.action === "ask-user" && decision.question ? [decision] : []),
+        ...(decision.action === "ask-user" && decision.question && !isPassiveWaitOnlyQuestion(decision.question) ? [decision] : []),
         ...(decision.cardQuestion ? [{ ...decision, action: "ask-user", question: decision.cardQuestion, playbook: null }] : [])
       ]);
     asks.push(...failoverAsks);
@@ -9431,6 +11268,26 @@ export class FleetSupervisor {
         if (deferred.has(key) && !decidedKeys.has(key)) carried.set(key, { threadKey: key, action: "ask-user", playbook: null, carried: true, question: { kind, options: GROUPED_KINDS[kind].options } });
       }
     }
+    // Coordinate cross-session dependency blockers with owning sibling agents
+    // and enrich confirmed operator/owner walls with sibling + precedent context
+    // before opening Needs You questions and firing notifications.
+    try {
+      sends = await this.processDependencyBlockersAndEnrichAlerts({
+        items,
+        decisions,
+        asks,
+        askedThreadKeys,
+        byKey,
+        prs,
+        started,
+        config,
+        deferUi,
+        typedInto,
+        attempted,
+        sends
+      });
+    } catch { /* blocker coordination never blocks the tick */ }
+
     for (const grouped of groupQuestions([...asks, ...carried.values()], byKey)) {
       // A send failure says whether any member's send may have landed, from
       // each chat's own ledger: the question's prose is shortened when it is
@@ -9670,7 +11527,7 @@ export class FleetSupervisor {
         if (this.mode !== "auto" || existingPrecEvaluated >= 3 || sends >= config.limits.maxSendsPerTick) break;
         if (asked.has(openQ.dedupeKey)) continue;
         if (unknown(openQ.threadKeys ?? [openQ.threadKey])) continue;
-        if (!["agent-ask", "agent-card", "stuck"].includes(openQ.kind)) continue;
+        if (!["prompt", "agent-ask", "agent-card", "stuck"].includes(openQ.kind)) continue;
         if (openQ.mergeAsk || !openQ.threadKey || isQuestionSnoozed(openQ, started)) continue;
         if (autoAnsweredThreads.has(openQ.threadKey) || attempted.has(openQ.threadKey)) continue;
         if (store.mutedUntil(openQ.threadKey) || this.ownerAnswerThreads(started).has(openQ.threadKey)) continue;
@@ -9699,14 +11556,16 @@ export class FleetSupervisor {
         // Skip obsolete/settled asks here so the end-of-tick settlement loop
         // closes them cleanly without restarting completed sessions or racing
         // mid-review owner answers.
-        if (settledReason || (!standing(openQ) && decided)) continue;
+        if (settledReason || (openQ.kind !== "prompt" && !standing(openQ) && decided)) continue;
         const ledger = store.ledgerFor(targetThread.key);
         const lastNudgeMs = Math.max(
           Date.parse(ledger.lastNudgeAt ?? "") || 0,
           Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0
         );
-        if (started - lastNudgeMs < config.limits.nudgeCooldownMs) continue;
-        if ((ledger.attemptsWithoutProgress ?? 0) >= config.limits.maxNudgesWithoutProgress) continue;
+        if (openQ.kind !== "prompt") {
+          if (started - lastNudgeMs < config.limits.nudgeCooldownMs) continue;
+          if ((ledger.attemptsWithoutProgress ?? 0) >= config.limits.maxNudgesWithoutProgress) continue;
+        }
         const route = chooseRoute(targetThread, "auto", this.lastDelivery);
         if (!route) continue;
         const uiKey = route === "computer-use" ? uiTargetFor(targetThread)?.targetKey ?? null : null;
@@ -9733,7 +11592,7 @@ export class FleetSupervisor {
           : "";
         const precResponse = precMatch?.matched
           ? (precMatch.action === "answer" && precMatch.answer
-              ? { choice: precMatch.answer, message: ownerDelivery(precMatch.answer) }
+              ? { choice: precMatch.answer, message: openQ.kind === "prompt" ? precMatch.answer : ownerDelivery(precMatch.answer) }
               : (openDirective
                   ? { choice: openDirective, message: precMatch.directive }
                   : null))
@@ -10148,7 +12007,7 @@ export class FleetSupervisor {
     // The supervisor's own findings (it can't reach a thread, nudges made no
     // progress) are facts, not guesses about an agent: the review never
     // clears those.
-    const open = store.openQuestions().filter((question) => (asked.has(question.dedupeKey) || standing(question)) && !SELF_FINDING_KINDS.has(question.kind));
+    const open = store.openQuestions().filter((question) => (asked.has(question.dedupeKey) || standing(question)) && !bypassesBackgroundReview(question));
     if (!open.length) return unsettled;
     if (this.lastReview.failedAt && now - this.lastReview.failedAt < REVIEW_RETRY_MS) return unsettled;
     // OpenAGI's model budget is spent: no review call until it resets. New

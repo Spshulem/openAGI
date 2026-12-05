@@ -118,7 +118,13 @@ function ownerDecisionFact(question, { kind = null, hasVerifiedOwnerBlocker = fa
 }
 
 function questionHasVerifiedOwnerBlocker(question, { kind = null } = {}) {
-  if (question?.meta?.ownerBlocker === true || question?.ownerBlocker === true) return true;
+  if (
+    question?.meta?.ownerBlocker === true
+    || question?.meta?.ownerBlocker === "true"
+    || question?.meta?.wall === true
+    || question?.meta?.wall === "true"
+    || question?.ownerBlocker === true
+  ) return true;
   if (kind !== "completed") return false;
   const source = [question?.title, question?.body, question?.askContext, question?.card].filter(Boolean).join(" ");
   return OWNER_BLOCKER_RE.test(source) && !NO_ACTION_COMPLETION_RE.test(source);
