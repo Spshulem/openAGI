@@ -469,7 +469,12 @@ function classifyRest(thread, { pr, infra, now, config, limits, readiness, resul
   // "CI is pending. Blocked on your approval.": an explicit owner ask beats
   // a wait the agent only wrote down.
   if ((wait?.source === "text" || wait?.source === "peer") && (detectAsk(askText)?.kind === "needs-human" || blocked?.owner.length) && !settled) wait = null;
-  if (wait) return result("waiting-ci", wait.reason, { wait, infraKind: wait.taskKind ? "bb3" : null });
+  if (wait) {
+    const waitInfraKind = wait.taskKind
+      ? "bb3"
+      : (wait.source === "peer" && text && BB3_DOWN_PATTERNS.some((pattern) => pattern.test(text)) ? "bb3" : null);
+    return result("waiting-ci", wait.reason, { wait, infraKind: waitInfraKind });
+  }
   if (localVerify) {
     return result("local-verify", "heavy verification on the laptop", {
       localVerify: { pid: localVerify.pid ?? null, ageSec: localVerify.ageSec ?? null }
