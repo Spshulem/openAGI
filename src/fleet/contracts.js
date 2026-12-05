@@ -416,7 +416,7 @@ function resolveLocalPaseoDefaults(home, env = process.env) {
 // Single place that turns env + explicit overrides into the config every
 // unit receives. Overrides win over env; env wins over defaults.
 export function resolveFleetConfig(env = process.env, overrides = {}) {
-  const home = overrides.home ?? os.homedir();
+  const home = overrides.home ?? overrides.paths?.home ?? os.homedir();
   const mode = MODES.includes(overrides.mode) ? overrides.mode
     : MODES.includes(String(env.OPENAGI_FLEET_MODE ?? "").trim()) ? String(env.OPENAGI_FLEET_MODE).trim()
     : "observe";
@@ -565,6 +565,12 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
     })(),
     antigravity: {
       enabled: overrides.antigravity?.enabled ?? !envOff(env.OPENAGI_FLEET_ANTIGRAVITY)
+    },
+    historyMiner: {
+      enabled: overrides.historyMiner?.enabled ?? !envOff(env.OPENAGI_FLEET_HISTORY_MINER),
+      intervalMs: Number.isFinite(Number(overrides.historyMiner?.intervalMs)) && Number(overrides.historyMiner.intervalMs) > 0
+        ? Number(overrides.historyMiner.intervalMs)
+        : Math.max(MIN, envNumber(env.OPENAGI_FLEET_HISTORY_MINER_INTERVAL_MS, 6 * 60 * MIN))
     },
     limits: {
       ...DEFAULTS,

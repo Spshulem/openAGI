@@ -1,0 +1,822 @@
+// Incremental, mtime-cached Chat-History Precedent Miner for OpenAGI Fleet.
+//
+// Scrapes real historical Codex and Claude JSONL conversations to discover
+// recurring `(agent_paused_state -> owner_followup_directive)` workflow habits
+// (e.g. "after fix -> run tests/CI/PR", "after merge -> deploy & QA",
+// "after QA bugs -> fix & retest", "after sub-step -> finish the full goal",
+// "after blocker -> check sibling/infra agent").
+//
+// Strictly redacts secrets, enforces the unconditional Hard Red-Line Firewall
+// (red-line patterns are stored as advisoryOnly hints, never auto-executed),
+// and caches per-file `(mtimeMs, size)` so rescans cost ~0 ms.
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
+import { CONDUCTOR_CODEX_ORIGINATOR, SUPERVISOR_PREFIX, clampText, isSupervisorOwnPrompt, redactSecrets } from "./contracts.js";
+import {
+  APPROVAL_DEPENDENT_PREFIX_RE,
+  APPROVAL_DEPENDENT_SUFFIX_RE,
+  hasConditionalActionHold,
+  hasOutstandingGoalScope,
+  isWaitingOnPeerAgent
+} from "./goal-contract.js";
+import { HARD_RED_LINE_RULES, checkHardRedLine } from "./precedent-memory.js";
+import { isOwnerText } from "./sources/claude.js";
+import { cleanCodexUserText, userInputKind } from "./sources/codex.js";
+
+const CACHE_FILE = "history-miner-cache.json";
+const CACHE_VERSION = 3;
+const MAX_SCAN_FILES = 300;
+const HEAD_READ_BYTES = 32 * 1024;
+const TAIL_READ_BYTES = 1024 * 1024;
+const MIN_SESSIONS_FOR_PRECEDENT = 2;
+
+const CODEX_EXCLUDED_SOURCES = new Set(["guardian_review", "subagent", "automation", "exec"]);
+const CODEX_HEARTBEAT_RE = /<heartbeat>|<automation_id>/;
+const CODEX_CHAT_CHECKER_RE = /\bchecking the user['’]s existing agent chats\b/i;
+
+const SYNTHETIC_AUTO_PROMPT_RE = /^(?:The previous turn stopped because of a temporary provider|Active goal continuation\b|\[OpenAGI Supervisor\]|Owner\s+answer:|Owner\s+fixed\s+the\s+blocker\b|Owner\s+added\s+account\s+capacity\b)/i;
+
+// Current-session owner restriction patterns that must prevent historical habits
+// from overriding explicit instructions for the active task.
+const GENERAL_OWNER_STOP_RESTRICTION_RE = new RegExp([
+  String.raw`\b(?:do\s+not|don['’]?t|never|stop)\s+(?:continue|keep\s+going|auto[- ]?continue|proceed(?:ing)?|working\s+on\s+this)\b`,
+  String.raw`\b(?:stop\s+(?:after\s+this|here)|only\s+do\s+this\s+step|one\s+step\s+at\s+a\s+time|hold\s+off|wait\s+for\s+me|leave\s+it\s+(?:alone|paused)|abort\s+(?:this|now)?)\b`
+].join("|"), "i");
+
+const RULE_OWNER_RESTRICTION_RE = Object.freeze({
+  mined_after_fix_verify_and_pr: /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:push(?:ing)?|pr\b|pull\s+request|commit(?:ting)?|ci\b|open(?:ing)?\s+(?:a\s+)?pr|creat(?:e|ing)\s+(?:a\s+)?pr)|no\s+(?:pr\b|pull\s+request|push))\b/i,
+  mined_after_merge_deploy_and_qa: /\b(?:locally\s+only|local\s+only|(?:do\s+not|don['’]?t|never|without|skip|avoid|hold\s+off\s+on)\s+(?:[a-z]+\s+){0,5}(?:deploy(?:ing|ment)?|ship(?:ping)?|qa\b|staging|prod(?:uction)?)|no\s+(?:specific\s+)?deploy(?:ment)?\s+(?:is\s+)?approved)\b/i,
+  mined_after_qa_fix_bugs_and_retest: /\b(?:(?:do\s+not|don['’]?t|never|without|skip|avoid)\s+(?:[a-z]+\s+){0,5}(?:fix(?:ing)?|retest(?:ing)?|edit(?:ing)?|patch(?:ing)?|modify(?:ing)?|change\s+code|touch\s+code)|report\s+(?:bugs?\s+|issues?\s+|findings?\s+)?only|read[- ]?only)\b/i,
+  mined_after_blocker_coordinate_sibling: /\b(?:(?:do\s+not|don['’]?t|never|without|avoid)\s+(?:[a-z]+\s+){0,5}(?:coordinate|delegate|contact|ping|ask\s+other\s+agents?)|work\s+alone)\b/i
+});
+
+function collectCurrentOwnerInstructions(thread, { contract = null, activeGoal = null } = {}) {
+  const parts = [];
+  if (activeGoal?.goal) parts.push(activeGoal.goal);
+  if (activeGoal?.doneCriteria) parts.push(activeGoal.doneCriteria);
+  if (activeGoal?.acceptanceCriteria) {
+    parts.push(Array.isArray(activeGoal.acceptanceCriteria) ? activeGoal.acceptanceCriteria.filter(Boolean).join("\n") : String(activeGoal.acceptanceCriteria));
+  }
+  if (contract?.goal) parts.push(contract.goal);
+  if (contract?.doneCriteria) parts.push(contract.doneCriteria);
+  if (contract?.acceptanceCriteria) parts.push(contract.acceptanceCriteria);
+  if (thread?.title) parts.push(thread.title);
+  const lastUser = String(thread?.lastUserText ?? "").trim();
+  if (lastUser && !lastUser.startsWith(SUPERVISOR_PREFIX)) parts.push(lastUser);
+  const convo = Array.isArray(thread?.meta?.conversation) ? thread.meta.conversation : [];
+  for (const msg of convo) {
+    if (!msg || !["user", "owner"].includes(String(msg.role ?? "").toLowerCase())) continue;
+    const text = String(msg.text ?? "").trim();
+    if (!text || text.startsWith(SUPERVISOR_PREFIX)) continue;
+    parts.push(text);
+  }
+  return parts.join("\n");
+}
+
+function habitViolatesOwnerRestriction(ruleId, ownerText, { contract = null, thread = null } = {}) {
+  if (contract?.autoContinue === false || contract?.ownerStoppedContinuation === true) {
+    return true;
+  }
+  if (contract?.reportOnly === true) {
+    return true;
+  }
+  if (contract?.localOnly === true && (ruleId === "mined_after_fix_verify_and_pr" || ruleId === "mined_after_merge_deploy_and_qa" || ruleId === "mined_finish_full_goal")) {
+    return true;
+  }
+  if (contract?.skipTests === true && ruleId === "mined_after_fix_verify_and_pr") {
+    return true;
+  }
+  if (ruleId === "mined_after_merge_deploy_and_qa" && contract?.deployRevoked === true) {
+    return true;
+  }
+  const latestUser = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
+    ? String(thread?.lastUserText ?? "")
+    : "";
+  // If a derived GoalContract explicitly resolved ownerStoppedContinuation /
+  // localOnly / reportOnly / deployAuthorized to allow continuation (e.g. owner
+  // later resumed or authorized pushing/fixing/deploying), evaluate that
+  // restriction against the latest owner turn rather than letting superseded
+  // earlier text permanently override newer permission.
+  const stopCheckText = (contract?.ownerStoppedContinuation === false ? latestUser : String(ownerText ?? ""))
+    .replace(/\b(?:do\s+not|don['’]?t|never|not\s+to)\s+stop(?:\s+(?:working(?:\s+on\s+this)?|continuing|proceeding|here|after\s+this))?\b/gi, " ");
+  if (stopCheckText && GENERAL_OWNER_STOP_RESTRICTION_RE.test(stopCheckText)) return true;
+  const textToCheck = (
+    (contract?.localOnly === false && ruleId === "mined_after_fix_verify_and_pr")
+    || (contract?.localOnly === false && contract?.deployAuthorized === true && contract?.deployRevoked === false && ruleId === "mined_after_merge_deploy_and_qa")
+    || (contract?.reportOnly === false && ruleId === "mined_after_qa_fix_bugs_and_retest")
+  )
+    ? latestUser
+    : String(ownerText ?? "");
+  if (!textToCheck) return false;
+  const specific = RULE_OWNER_RESTRICTION_RE[ruleId];
+  if (specific && specific.test(textToCheck)) return true;
+  if ((ruleId === "mined_after_qa_fix_bugs_and_retest" || ruleId === "mined_finish_full_goal") && hasConditionalActionHold(textToCheck)) {
+    return true;
+  }
+  if (ruleId === "mined_after_merge_deploy_and_qa" && contract && contract.deployAuthorized === false && /\b(?:do\s+not|don['’]?t|never|without|hold|wait)\b[^.\n]{0,40}\bdeploy/i.test(textToCheck)) {
+    return true;
+  }
+  return false;
+}
+
+function sourceFieldIsExcluded(source) {
+  if (!source) return false;
+  if (typeof source === "object") {
+    return "subagent" in source || CODEX_EXCLUDED_SOURCES.has(String(source.type ?? "").toLowerCase());
+  }
+  const s = String(source).trim();
+  if (!s) return false;
+  if (CODEX_EXCLUDED_SOURCES.has(s.toLowerCase())) return true;
+  if (s.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(s);
+      return Boolean(parsed && typeof parsed === "object" && ("subagent" in parsed || CODEX_EXCLUDED_SOURCES.has(String(parsed.type ?? "").toLowerCase())));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Mirrors Codex source provenance exclusion (`metadataExclusion` in
+ * `src/fleet/sources/codex.js`): drops subagent, exec, automation, guardian
+ * review, heartbeat, and self/supervisor sessions so non-human parent-agent
+ * prompts never pollute mined owner habits.
+ */
+export function isExcludedCodexTranscript(headText, { headTruncated = false } = {}) {
+  if (headTruncated) return true;
+  const lines = String(headText ?? "").split(/\r?\n/);
+  let inspected = 0;
+  let sawFirstJsonLine = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let obj;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      // Fail closed if the opening metadata row was truncated or unreadable,
+      // rather than treating unknown provenance as a human-owned session.
+      if (!sawFirstJsonLine) return true;
+      continue;
+    }
+    sawFirstJsonLine = true;
+    inspected += 1;
+    if (obj.type === "session_meta") {
+      const p = obj.payload ?? obj;
+      if (sourceFieldIsExcluded(p.source)) return true;
+      if (sourceFieldIsExcluded(p.thread_source ?? p.threadSource)) return true;
+      if (p.parent_thread_id || p.parentThreadId || p.subagent) return true;
+      if (p.originator && String(p.originator) === CONDUCTOR_CODEX_ORIGINATOR) return true;
+    }
+    // Check opening user prompt provenance (heartbeat / chat-checker / supervisor self).
+    let userText = "";
+    if (obj.type === "event_msg" && obj.payload?.type === "user_message" && typeof obj.payload.message === "string") {
+      userText = obj.payload.message;
+    } else if (obj.type === "event_msg" && obj.payload?.type === "item_completed" && obj.payload?.item?.type === "UserMessage") {
+      const c = obj.payload.item.content;
+      userText = typeof c === "string" ? c : Array.isArray(c) ? c.map((x) => x?.text ?? "").join("\n") : "";
+    }
+    if (userText) {
+      if (CODEX_HEARTBEAT_RE.test(userText) || CODEX_CHAT_CHECKER_RE.test(userText) || isSupervisorOwnPrompt(userText)) {
+        return true;
+      }
+      break;
+    }
+    if (inspected >= 30) break;
+  }
+  return false;
+}
+
+// Negated / prohibitive owner responses that must NEVER be counted as positive
+// workflow-continuation evidence (while allowing affirmative "don't stop").
+const NEGATED_OWNER_DIRECTIVE_RE = new RegExp([
+  String.raw`\b(?:do\s+not|don['’]?t|never|stop)\s+(?:continue|keep\s+going|working|proceed(?:ing)?|run(?:ning)?|open(?:ing)?|push(?:ing)?|deploy(?:ing)?|qa|fix(?:ing)?|retest(?:ing)?|merge|merging|enable|enabling|turn(?:ing)?\s+on|touch(?:ing)?)\b`,
+  String.raw`\b(?:stop\s+working\s+on\s+this|hold\s+off|wait\s+for\s+me|leave\s+it\s+(?:alone|paused)|abort\s+(?:this|now)?)\b`
+].join("|"), "i");
+
+const NON_ACTION_EXPLANATORY_PREFIX_RE = /(?:^\s*(?:explain|describe|document|summarize|outline|list|walk\s+(?:me|us)\s+through|tell\s+(?:me|us)|show\s+(?:me|us)|what(?:\s+is|\s+are|['’]s)?|how\s+(?:do|would|should|can|to)|why\s+(?:do|would|should|did)|where\s+(?:do|should|can)|which\s+|can\s+you\s+(?:explain|describe|summarize|document|tell\s+(?:me|us)|show\s+(?:me|us)|walk\s+(?:me|us)\s+through)|could\s+you\s+(?:explain|describe|summarize|document|tell\s+(?:me|us)|show\s+(?:me|us)))\b|\b(?:explain|describe|document|summarize|walk\s+(?:me|us)\s+through)\s+(?:how\s+to|the\s+steps\s+(?:to|for)|what\s+it\s+takes\s+to|whether\s+to)?\s*(?:[a-z]+\s+){0,3}$|\bhow\s+to\s+(?:[a-z]+\s+){0,3}$|\b(?:instructions|steps|guide|docs?|documentation)\s+(?:for|on|to)\s+(?:how\s+to\s+)?(?:[a-z]+\s+){0,3}$)/i;
+const INTERROGATIVE_NON_ACTION_SENTENCE_RE = /^\s*(?:how|what|why|where|which|when|should\s+(?:we|i)|would\s+(?:we|i))\b[^?]*\?\s*$/i;
+
+function isNegatedFollowupMatch(text, regex) {
+  const s = String(text ?? "");
+  if (NEGATED_OWNER_DIRECTIVE_RE.test(s)) return true;
+  const m = regex.exec(s);
+  if (!m) return true;
+  const before = s.slice(Math.max(0, m.index - 80), m.index);
+  const after = s.slice(m.index + m[0].length, m.index + m[0].length + 120);
+  // Reject conditional / approval-dependent instructions (e.g. "Run the tests
+  // and open a PR only after I approve.") and explanatory / documentation
+  // requests (e.g. "Explain how to run the tests and open a PR.") so they are
+  // never promoted into unconditional automatic workflow habits.
+  if (APPROVAL_DEPENDENT_PREFIX_RE.test(before) || APPROVAL_DEPENDENT_SUFFIX_RE.test(after)) {
+    return true;
+  }
+  if (NON_ACTION_EXPLANATORY_PREFIX_RE.test(before)) {
+    return true;
+  }
+  const sentences = s.split(/\r?\n|(?<=[.!?])\s+/).map((x) => x.trim()).filter(Boolean);
+  for (const sentence of sentences) {
+    const sm = regex.exec(sentence);
+    if (!sm) continue;
+    const sBefore = sentence.slice(0, sm.index);
+    const sAfter = sentence.slice(sm.index + sm[0].length);
+    if (APPROVAL_DEPENDENT_PREFIX_RE.test(sBefore) || APPROVAL_DEPENDENT_SUFFIX_RE.test(sAfter)) {
+      return true;
+    }
+    if (NON_ACTION_EXPLANATORY_PREFIX_RE.test(sBefore) || INTERROGATIVE_NON_ACTION_SENTENCE_RE.test(sentence)) {
+      return true;
+    }
+  }
+  // "don't stop" is itself an explicit affirmative continuation rule; don't treat it as negated.
+  if (/^don['’]?t\s+stop$/i.test(m[0].trim())) return false;
+  return /\b(?:do\s+not|don['’]?t|not\s+to|never|no\s+need\s+to|skip|stop|avoid|hold\s+off\s+on)\s+(?:[a-z]+\s+){0,4}$/i.test(before);
+}
+
+export const WORKFLOW_HABIT_RULES = Object.freeze([
+  {
+    id: "mined_finish_full_goal",
+    category: "goal_continuation",
+    agentContextRe: /\b(?:finished\s+(?:the\s+)?(?:refresh|check|trace|scan|step)|unblocked|remains?\s+(?:open|stopped|no[- ]?go|pending)|still\s+(?:open|remaining|pending|waiting)|has\s+not\s+started|isn['’]?t\s+finished|not\s+finished|partial|api\s+error|while\s+the\s+.*\brun)\b/i,
+    ownerFollowupRe: /\b(?:finish(?:\s+(?:it|the\s+goal|everything))?|keep\s+going|continue|resume\s+working|don['’]?t\s+stop|all\s+the\s+way|complete\s+the\s+goal|follow\s+through)\b/i,
+    patternSummary: "Agent stopped after an intermediate sub-step, partial verification, or transient error while the broader goal remained open",
+    ownerRule: "Mined owner habit: do not stop after a sub-step, partial check, or unblocked blip — keep driving all in-scope goal milestones until verified complete (or escalate a genuine owner blocker).",
+    directive: "Owner workflow precedent: the previous sub-step finished, but the overall goal is not yet complete. Continue working through every remaining in-scope milestone/benchmark until fully verified.",
+    advisoryOnly: false
+  },
+  {
+    id: "mined_owner_is_reviewer_and_admin_merge",
+    category: "owner_review_gate",
+    agentContextRe: /\b(?:waits?\s+on\s+[A-Z][a-z]+['’]?s\s+review|approving\s+review|no\s+admin\s+merge|ready\s+to\s+merge|waiting\s+on\s+review)\b/i,
+    ownerFollowupRe: /\b(?:admin\s+merge|get\s+(?:these|them|it)\s+merged|code\s+review.*merge|merge\s+and\s+deploy)\b/i,
+    patternSummary: "PR paused waiting for a third-person reviewer when the owner reviews directly and approves admin merge",
+    ownerRule: "Mined owner habit (Hard Red Line — advisory only): do not block waiting on third-person reviewers; finish all verification cleanly and surface a direct merge decision to the owner (never auto-merge).",
+    directive: null,
+    advisoryOnly: true
+  },
+  {
+    id: "mined_after_fix_verify_and_pr",
+    category: "verify_and_pr",
+    agentContextRe: /\b(?:fixed\b|applied\s+(?:the\s+)?fix|updated\s+(?:the\s+)?code|implemented\b|edited\b)\b/i,
+    ownerFollowupRe: /\b(?:run\s+(?:the\s+)?tests?|verify\s+(?:ci|tests?)|open\s+(?:a\s+)?pr|push\s+(?:it|and)|codex\s+review|make\s+sure\s+ci\s+(?:is\s+)?green)\b/i,
+    patternSummary: "Agent stopped after implementing a local fix before verifying tests, opening/updating the PR, or clearing CI/review",
+    ownerRule: "Mined owner habit: after implementing a fix, always run verification tests, push/open the PR, address review findings, and reach green CI before stopping.",
+    directive: "Owner workflow precedent: do not stop after a local edit. Run the focused tests, push to the PR branch, address review comments, and drive CI to green before handing back for merge review.",
+    advisoryOnly: false
+  },
+  {
+    id: "mined_after_merge_deploy_and_qa",
+    category: "deploy_and_qa",
+    agentContextRe: /\b(?:merged\b|squash[- ]?merged|pr\s*#?\d+\s+(?:is\s+)?merged|deployed\b|pushed\s+to\s+main)\b/i,
+    ownerFollowupRe: /\b(?:deploy\s+(?:it|to\s+staging|and\s+qa)|qa\s+(?:it|staging|live)|verify\s+(?:live|on\s+staging|end[- ]to[- ]end)|test\s+(?:it\s+)?(?:on\s+)?staging)\b/i,
+    patternSummary: "PR merged or deployed on a shipping workstream and stopped before completing deployment and end-to-end QA",
+    ownerRule: "Mined owner habit: on authorized ship/launch workstreams, verify deployment and run end-to-end QA (fixing any bugs found) before declaring done.",
+    directive: "Owner workflow precedent: verify the deployed build and run end-to-end QA against it; if QA uncovers bugs, fix and re-verify before asking for final global rollout approval.",
+    advisoryOnly: false
+  },
+  {
+    id: "mined_after_qa_fix_bugs_and_retest",
+    category: "qa_bugfix_loop",
+    agentContextRe: /\b(?:qa\s+(?:failed\b|(?:found|caught|hit)(?!\s+(?:0|zero|no)\b))|(?<!\b(?:0|zero|no)\s+)(?:bugs?|regressions?)\s+(?:found|remaining)|failed\s+on\s+staging|broken\s+on\s+staging|(?<!\b(?:not|no\s+longer)\s+)still\s+failing)\b/i,
+    ownerFollowupRe: /\b(?:fix\s+(?:it|them|all|the\s+bugs?|these)|retest|re-?qa|keep\s+fixing|verify\s+again)\b/i,
+    patternSummary: "QA reported bugs or failures and stopped instead of fixing and re-testing them",
+    ownerRule: "Mined owner habit: when QA finds bugs, fix them immediately and re-run QA until clean instead of stopping to report bugs.",
+    directive: "Owner workflow precedent: fix the bugs uncovered during QA, verify tests pass, and re-run QA until clean.",
+    advisoryOnly: false
+  },
+  {
+    id: "mined_after_blocker_coordinate_sibling",
+    category: "blocker_coordination",
+    agentContextRe: /\b(?:blocked\s+(?:on|by)|couldn['’]?t\s+complete|main\s+is\s+red|pulumi|lacks\s+[a-z0-9-]+:[A-Z]|infra(?:structure)?\s+(?:gate|blocked))\b/i,
+    ownerFollowupRe: /\b(?:other\s+agent|infra(?:structure)?\s+agent|check\s+with|coordinate|unblock|who\s+(?:owns|worked\s+on)|alert\s+me|ping\s+me)\b/i,
+    patternSummary: "Agent stopped passively on an external/infra/main-red blocker instead of coordinating with an owning sibling agent or alerting the owner",
+    ownerRule: "Mined owner habit: never silently stop on a blocker — check existing sibling agents/precedents first to unblock, or immediately alert the owner with the exact operator step required.",
+    directive: "Owner workflow precedent: check whether an owning sibling session or documented workspace path can unblock this dependency; if operator/IAM authority is genuinely required, reply with `Blocked on: <exact minimal owner step>` so OpenAGI alerts the owner immediately.",
+    advisoryOnly: false
+  },
+  {
+    id: "mined_global_feature_flag_rollout",
+    category: "global_rollout_gate",
+    agentContextRe: /\b(?:qa\s+(?:passed|clean)|verified\s+(?:on\s+staging|end[- ]to[- ]end)|ready\s+(?:to\s+enable|for\s+global\s+rollout|for\s+launch))\b/i,
+    ownerFollowupRe: /\b(?:feature\s+flag|turn\s+(?:it\s+)?on\s+globally|enable\s+(?:it\s+)?(?:globally|for\s+everyone)|roll\s+out\s+to\s+all)\b/i,
+    patternSummary: "QA passed cleanly and the feature is ready for the owner's global feature-flag rollout call",
+    ownerRule: "Mined owner habit (Hard Red Line — advisory only): once QA passes cleanly, proactively ping the owner to approve enabling the feature flag globally.",
+    directive: null,
+    advisoryOnly: true
+  }
+]);
+
+const MAX_HEAD_META_BYTES = 512 * 1024;
+
+function readHeadAndTailSafe(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size === 0) return null;
+    const tailBytes = Math.min(stat.size, TAIL_READ_BYTES);
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const tailBuf = Buffer.allocUnsafe(tailBytes);
+      fs.readSync(fd, tailBuf, 0, tailBytes, stat.size - tailBytes);
+      const text = tailBuf.toString("utf8");
+      let headText = text;
+      let headTruncated = false;
+      if (stat.size > TAIL_READ_BYTES) {
+        const chunks = [];
+        let offset = 0;
+        const maxHead = Math.min(stat.size, MAX_HEAD_META_BYTES);
+        let sawNewline = false;
+        while (offset < maxHead) {
+          const step = Math.min(offset === 0 ? HEAD_READ_BYTES : 64 * 1024, maxHead - offset);
+          const buf = Buffer.allocUnsafe(step);
+          const n = fs.readSync(fd, buf, 0, step, offset);
+          if (n <= 0) break;
+          const slice = n < step ? buf.subarray(0, n) : buf;
+          chunks.push(slice);
+          offset += n;
+          if (slice.includes(0x0a)) {
+            sawNewline = true;
+            // Read one extra small slice past the opening metadata newline if still under HEAD_READ_BYTES.
+            if (offset >= HEAD_READ_BYTES) break;
+          }
+        }
+        headText = Buffer.concat(chunks).toString("utf8");
+        headTruncated = !sawNewline && offset < stat.size;
+      }
+      return { headText, headTruncated, text, mtimeMs: stat.mtimeMs, size: stat.size };
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+export function collectMinerTranscriptFiles(homeDir = os.homedir(), maxFiles = MAX_SCAN_FILES, { codexHome = null, claudeHome = null } = {}) {
+  const results = [];
+  const pushFile = (provider, filePath, sessionId) => {
+    try {
+      const st = fs.statSync(filePath);
+      if (!st.isFile() || st.size === 0) return;
+      results.push({ provider, filePath, sessionId, mtimeMs: st.mtimeMs, size: st.size });
+    } catch { /* ignore */ }
+  };
+
+  // 1. Codex sessions & archived_sessions.
+  const resolvedCodexHome = codexHome || path.join(homeDir, ".codex");
+  const codexRoots = [
+    path.join(resolvedCodexHome, "sessions"),
+    path.join(resolvedCodexHome, "archived_sessions")
+  ];
+  const walkCodex = (dir, depth = 0) => {
+    if (depth > 4) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walkCodex(full, depth + 1);
+      else if (ent.isFile() && ent.name.endsWith(".jsonl")) {
+        const m = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(ent.name);
+        pushFile("codex", full, m ? m[1] : path.basename(ent.name, ".jsonl"));
+      }
+    }
+  };
+  for (const root of codexRoots) walkCodex(root, 0);
+
+  // 2. Top-level Claude project transcripts (excluding nested subagents/).
+  const resolvedClaudeHome = claudeHome || path.join(homeDir, ".claude");
+  const claudeRoot = path.join(resolvedClaudeHome, "projects");
+  let projDirs = [];
+  try { projDirs = fs.readdirSync(claudeRoot, { withFileTypes: true }); } catch { projDirs = []; }
+  for (const proj of projDirs) {
+    if (!proj.isDirectory()) continue;
+    const pDir = path.join(claudeRoot, proj.name);
+    let files = [];
+    try { files = fs.readdirSync(pDir, { withFileTypes: true }); } catch { continue; }
+    for (const f of files) {
+      if (!f.isFile() || !f.name.endsWith(".jsonl")) continue;
+      pushFile("claude", path.join(pDir, f.name), path.basename(f.name, ".jsonl"));
+    }
+  }
+
+  results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return results.slice(0, Math.max(1, maxFiles));
+}
+
+function isExcludedClaudeTranscript(rawText) {
+  for (const line of String(rawText ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let obj;
+    try { obj = JSON.parse(trimmed); } catch { continue; }
+    if (obj?.isSidechain === true) return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts clean chronological `(role, text)` exchanges from Codex or Claude JSONL.
+ */
+export function extractConversationTurns(rawText) {
+  if (isExcludedCodexTranscript(rawText)) return [];
+  const turns = [];
+  for (const line of String(rawText ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let obj;
+    try { obj = JSON.parse(trimmed); } catch { continue; }
+    if (obj.isSidechain === true) continue;
+
+    let role = null;
+    let content = null;
+    let isClaudeUser = false;
+
+    if (obj.type === "assistant" && obj.message) {
+      role = "assistant";
+      content = obj.message.content;
+    } else if (obj.type === "user" && obj.message) {
+      if (obj.isMeta || obj.isCompactSummary) continue;
+      role = "user";
+      isClaudeUser = true;
+      content = obj.message.content;
+    } else if (obj.type === "response_item" && obj.payload?.type === "message" && obj.payload.role === "assistant") {
+      role = "assistant";
+      content = obj.payload.content;
+    } else if (obj.type === "event_msg" && ["user_message", "agent_message"].includes(obj.payload?.type ?? "")) {
+      if (obj.payload.type === "agent_message" && obj.payload.delivery === "async") continue;
+      role = obj.payload.type === "user_message" ? "user" : "assistant";
+      content = obj.payload.message;
+    } else if (obj.type === "event_msg" && obj.payload?.type === "task_complete" && typeof obj.payload?.last_agent_message === "string") {
+      role = "assistant";
+      content = obj.payload.last_agent_message;
+    } else if (obj.type === "event_msg" && obj.payload?.type === "item_completed" && obj.payload?.item) {
+      if (obj.payload.item.type === "UserMessage") {
+        role = "user";
+        content = obj.payload.item.content;
+      } else if (obj.payload.item.type === "AgentMessage" && obj.payload.item.delivery !== "async") {
+        role = "assistant";
+        content = obj.payload.item.content;
+      }
+    }
+
+    if (!role) continue;
+    let text = "";
+    if (typeof content === "string") {
+      text = content.trim();
+    } else if (Array.isArray(content)) {
+      const relayed = obj.type === "assistant"
+        ? content.find(
+          (p) => p?.type === "tool_use"
+            && p.name === "SendMessage"
+            && /^uds:/.test(String(p.input?.to ?? ""))
+            && typeof p.input?.message === "string"
+        )?.input.message.trim()
+        : "";
+      const plain = content
+        .filter((p) => typeof p?.text === "string" && ["text", "Text", "input_text", "output_text", undefined].includes(p.type))
+        .map((p) => p.text.trim())
+        .filter(Boolean)
+        .join("\n");
+      text = relayed || plain;
+    }
+    if (!text) continue;
+
+    if (role === "user") {
+      if (text.startsWith(SUPERVISOR_PREFIX) || SYNTHETIC_AUTO_PROMPT_RE.test(text)) continue;
+      if (isClaudeUser) {
+        if (!isOwnerText(obj, text)) continue;
+      } else {
+        if (userInputKind(text) !== "owner") continue;
+        text = cleanCodexUserText(text);
+        if (!text || SYNTHETIC_AUTO_PROMPT_RE.test(text)) continue;
+      }
+    }
+
+    const clean = redactSecrets(text).slice(0, 1200);
+    if (!clean) continue;
+    if (turns.at(-1)?.role === role && turns.at(-1)?.text === clean) continue;
+    turns.push({ role, text: clean });
+  }
+  return turns;
+}
+
+const QA_CLEAN_OR_RESOLVED_RE = /\b(?:qa\s+(?:passed|clean|complete|succeeded|verified)|qa\s+(?:found|caught|hit)\s+(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)|(?:0|zero|no)\s+(?:qa\s+)?(?:bugs?|issues?|regressions?|failures?)\s+(?:found|remaining)|all\s+qa\s+(?:checks?|flows?|scenarios?)\s+pass(?:ed)?|(?:all\s+)?(?:bugs?|issues?|regressions?|failures?)\s+(?:are\s+|have\s+been\s+)?(?:fixed|resolved))\b/i;
+
+function matchesRuleAgentContext(rule, text) {
+  const s = String(text ?? "");
+  if (!rule?.agentContextRe || !rule.agentContextRe.test(s)) return false;
+  if (rule.id !== "mined_after_qa_fix_bugs_and_retest") return true;
+  const sentences = s.split(/\r?\n|(?<=[.!?])\s+/).map((line) => line.trim()).filter(Boolean);
+  let lastBugIdx = -1;
+  let lastCleanIdx = -1;
+  for (let i = 0; i < sentences.length; i += 1) {
+    const sentence = sentences[i];
+    if (rule.agentContextRe.test(sentence)) {
+      lastBugIdx = i;
+    } else if (QA_CLEAN_OR_RESOLVED_RE.test(sentence)) {
+      lastCleanIdx = i;
+    }
+  }
+  return lastBugIdx >= 0 && lastBugIdx > lastCleanIdx;
+}
+
+/**
+ * Extracts recurring owner workflow transition hits from one parsed conversation.
+ */
+export function mineTurnPairsForHabits(turns = []) {
+  const hits = new Map();
+  for (let i = 1; i < turns.length; i += 1) {
+    const prev = turns[i - 1];
+    const curr = turns[i];
+    if (prev.role !== "assistant" || curr.role !== "user") continue;
+    if (curr.text.length > 600) continue; // skip huge pasted specs/logs
+    for (const rule of WORKFLOW_HABIT_RULES) {
+      if (hits.has(rule.id)) continue;
+      if (matchesRuleAgentContext(rule, prev.text) && rule.ownerFollowupRe.test(curr.text) && !isNegatedFollowupMatch(curr.text, rule.ownerFollowupRe)) {
+        const redLine = checkHardRedLine({ title: rule.patternSummary, body: curr.text });
+        hits.set(rule.id, {
+          ruleId: rule.id,
+          example: clampText(redactSecrets(curr.text.replace(/\s+/g, " ").trim()), 140),
+          redLineBlocked: Boolean(rule.advisoryOnly || redLine.blocked)
+        });
+      }
+    }
+  }
+  return [...hits.values()];
+}
+
+const GOAL_PROHIBITED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|no\s+(?:specific\s+)?|skip|avoid|not\s+to)\b/i;
+const GOAL_GLOBAL_ROLLOUT_RE = /\b(?:(?:enable|turn\s+on|roll\s*out|launch)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)|global\s+(?:feature\s+)?(?:flag\s+)?(?:rollout|enablement|launch))\b/i;
+const GOAL_STORE_SUBMIT_RE = /\b(?:submit|resubmit)\s+(?:(?:the|our|this)\s+)?(?:app|build|package)?\s*(?:for|to)\s+(?:(?:app\s+store|play\s+store|google\s+play|slack(?:\s+marketplace|\s+app\s+directory)?|store)\s+)?review\b/i;
+const GOAL_NON_DEPLOY_PROD_RE = /\b(?:live\s+(?:db|database)\s+migration|(?:submit|resubmit)\s+(?:(?:the|our|this)\s+)?(?:build\s+|app\s+|package\s+)?(?:for|to)\s+(?:(?:app\s+store|play\s+store|google\s+play|slack(?:\s+marketplace|\s+app\s+directory)?|store)\s+)?review)\b/i;
+
+function hasAffirmativeGoalRedLine(text, { prodDeployAuthorized = false } = {}) {
+  const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  const matchesAffirmative = (pattern) => {
+    let lastPos = -1;
+    let lastNeg = -1;
+    for (let i = 0; i < sentences.length; i += 1) {
+      const m = pattern.exec(sentences[i]);
+      if (!m) continue;
+      const prefix = sentences[i].slice(Math.max(0, m.index - 64), m.index);
+      if (GOAL_PROHIBITED_PREFIX_RE.test(prefix)) lastNeg = i;
+      else lastPos = i;
+    }
+    return lastPos >= 0 && lastPos > lastNeg;
+  };
+  for (const rule of HARD_RED_LINE_RULES) {
+    if (!matchesAffirmative(rule.pattern)) continue;
+    if (prodDeployAuthorized && rule.id === "prod_deploy_or_release" && !GOAL_NON_DEPLOY_PROD_RE.test(String(text ?? ""))) {
+      continue;
+    }
+    return true;
+  }
+  return matchesAffirmative(GOAL_GLOBAL_ROLLOUT_RE) || matchesAffirmative(GOAL_STORE_SUBMIT_RE);
+}
+
+export class HistoryPrecedentMiner {
+  constructor({ dir, now = () => Date.now() } = {}) {
+    this.dir = dir;
+    this.cachePath = path.join(dir, CACHE_FILE);
+    this.now = now;
+    this.cache = { version: CACHE_VERSION, files: {}, minedAt: null, habits: [] };
+    ensureDir(dir);
+    this._load();
+  }
+
+  _load() {
+    const data = readJsonFile(this.cachePath, null);
+    if (data && typeof data === "object" && Number(data.version) === CACHE_VERSION && data.files && typeof data.files === "object") {
+      this.cache = {
+        version: CACHE_VERSION,
+        files: data.files,
+        minedAt: data.minedAt ?? null,
+        habits: Array.isArray(data.habits) ? data.habits : []
+      };
+    }
+  }
+
+  _save() {
+    writeJsonAtomic(this.cachePath, this.cache, 0o600);
+  }
+
+  listHabits() {
+    return this.cache.habits ?? [];
+  }
+
+  /**
+   * Matches an idle session's latest agent report against active non-advisory
+   * mined workflow habits (skipping any habit vetoed by the owner in
+   * `precedentStore` and enforcing the unconditional Hard Red-Line Firewall).
+   */
+  matchHabitForThread(thread, { precedentStore = null, contract = null, activeGoal = null, pr = null } = {}) {
+    if (!thread) return null;
+    const latestText = String(thread.lastAgentFull || thread.lastAgentTail || thread.lastAgentText || "").trim();
+    if (!latestText) return null;
+    if (isWaitingOnPeerAgent(latestText)) return null;
+    const redLine = checkHardRedLine({ title: thread.title ?? "", body: latestText });
+    if (redLine.blocked) return null;
+    const ownerInstructions = collectCurrentOwnerInstructions(thread, { contract, activeGoal });
+    const wholeGoalScopeText = [
+      contract?.rawGoal || contract?.goal || "",
+      contract?.acceptanceCriteria || "",
+      activeGoal?.goal || "",
+      activeGoal?.doneCriteria || "",
+      activeGoal?.acceptanceCriteria ? (Array.isArray(activeGoal.acceptanceCriteria) ? activeGoal.acceptanceCriteria.filter(Boolean).join("\n") : String(activeGoal.acceptanceCriteria)) : "",
+      ownerInstructions
+    ].filter(Boolean).join("\n");
+    const wholeGoalHasRedLine = Boolean(
+      wholeGoalScopeText && hasAffirmativeGoalRedLine(wholeGoalScopeText, { prodDeployAuthorized: Boolean(contract?.prodDeployAuthorized) })
+    );
+
+    const habits = this.listHabits();
+    const precById = new Map(
+      (Array.isArray(precedentStore?.state?.precedents) ? precedentStore.state.precedents : [])
+        .filter((p) => p?.id)
+        .map((p) => [p.id, p])
+    );
+
+    for (const habit of habits) {
+      if (!habit || habit.advisoryOnly || habit.action !== "nudge" || !habit.directive) continue;
+      const storedPrec = precById.get(habit.id);
+      if (storedPrec && Number(storedPrec.vetoCount ?? 0) > 0) continue;
+      const rule = WORKFLOW_HABIT_RULES.find((r) => r.id === habit.id);
+      if (!rule || rule.advisoryOnly) continue;
+      if (habit.id === "mined_finish_full_goal") {
+        if (wholeGoalHasRedLine) continue;
+        // Require affirmative evidence of unfinished work or outstanding goal
+        // scope before applying `mined_finish_full_goal` so a completed single-
+        // step check ("Check the service status." -> "Finished the check. The
+        // service is healthy.") is never restarted.
+        const hasExplicitUnfinishedSignal = /\b(?:remains?\s+(?:open|stopped|no[- ]?go|pending|unfinished|incomplete)|still\s+(?:open|remaining|pending|waiting|failing|unfinished)|has\s+not\s+started|have\s+not\s+started|isn['’]?t\s+finished|not\s+finished|partial|api\s+error|while\s+the\s+.*\brun)\b/i.test(latestText);
+        if (!hasExplicitUnfinishedSignal && !hasOutstandingGoalScope(contract, thread, { pr, activeGoal })) {
+          continue;
+        }
+      }
+      if (habitViolatesOwnerRestriction(habit.id, ownerInstructions, { contract, thread })) continue;
+      if (!matchesRuleAgentContext(rule, latestText)) continue;
+      return {
+        matched: true,
+        source: "chat_history_miner",
+        precedentId: habit.id,
+        category: habit.category,
+        confidence: habit.confidence,
+        action: "nudge",
+        directive: `${SUPERVISOR_PREFIX} ${habit.directive}`,
+        summary: `Applied mined owner habit (${habit.sessionCount} prior sessions): ${habit.patternSummary}`
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Incrementally scans Codex & Claude JSONL transcripts (skipping unchanged files
+   * via `(mtimeMs, size)` cache) and returns recurring owner habits seen across
+   * `>= minSessions` distinct sessions.
+   */
+  mine({
+    homeDir = os.homedir(),
+    codexHome = null,
+    claudeHome = null,
+    maxFiles = MAX_SCAN_FILES,
+    minSessions = MIN_SESSIONS_FOR_PRECEDENT,
+    precedentStore = null
+  } = {}) {
+    const files = collectMinerTranscriptFiles(homeDir, maxFiles, { codexHome, claudeHome });
+    let parsedFiles = 0;
+    let skippedCached = 0;
+
+    const livePaths = new Set();
+    for (const f of files) {
+      livePaths.add(f.filePath);
+      const cached = this.cache.files[f.filePath];
+      if (cached && cached.mtimeMs === f.mtimeMs && cached.size === f.size) {
+        skippedCached += 1;
+        continue;
+      }
+      const sample = readHeadAndTailSafe(f.filePath);
+      if (!sample?.text) continue;
+      if (
+        (f.provider === "codex" && isExcludedCodexTranscript(sample.headText, { headTruncated: sample.headTruncated }))
+        || (f.provider === "claude" && (isExcludedClaudeTranscript(sample.headText) || isExcludedClaudeTranscript(sample.text)))
+      ) {
+        this.cache.files[f.filePath] = {
+          sessionId: f.sessionId,
+          provider: f.provider,
+          mtimeMs: sample.mtimeMs,
+          size: sample.size,
+          excluded: true,
+          hits: []
+        };
+        parsedFiles += 1;
+        continue;
+      }
+      const turns = extractConversationTurns(sample.text);
+      const hits = mineTurnPairsForHabits(turns);
+      this.cache.files[f.filePath] = {
+        sessionId: f.sessionId,
+        provider: f.provider,
+        mtimeMs: sample.mtimeMs,
+        size: sample.size,
+        hits
+      };
+      parsedFiles += 1;
+    }
+
+    // Prune deleted files from cache.
+    for (const filePath of Object.keys(this.cache.files)) {
+      if (!livePaths.has(filePath)) delete this.cache.files[filePath];
+    }
+
+    // Aggregate per rule across distinct sessions.
+    const byRule = new Map();
+    for (const entry of Object.values(this.cache.files)) {
+      for (const hit of entry?.hits ?? []) {
+        const agg = byRule.get(hit.ruleId) ?? { sessions: new Set(), examples: [], anyRedLine: false };
+        agg.sessions.add(entry.sessionId);
+        if (agg.examples.length < 4 && hit.example && !agg.examples.includes(hit.example)) {
+          agg.examples.push(hit.example);
+        }
+        if (hit.redLineBlocked) agg.anyRedLine = true;
+        byRule.set(hit.ruleId, agg);
+      }
+    }
+
+    const nowIso = new Date(this.now()).toISOString();
+    const habits = [];
+    let promoted = 0;
+    for (const rule of WORKFLOW_HABIT_RULES) {
+      const agg = byRule.get(rule.id);
+      if (!agg || agg.sessions.size < minSessions) continue;
+      const sessionCount = agg.sessions.size;
+      const advisoryOnly = Boolean(rule.advisoryOnly || agg.anyRedLine);
+      const confidence = Math.min(0.96, Math.round((0.78 + Math.min(sessionCount, 8) * 0.025) * 100) / 100);
+      const habit = {
+        id: rule.id,
+        category: rule.category,
+        repo: "*",
+        project: "*",
+        patternSummary: rule.patternSummary,
+        ownerRule: rule.ownerRule,
+        action: advisoryOnly ? "advisory" : "nudge",
+        directive: advisoryOnly ? null : rule.directive,
+        advisoryOnly,
+        sessionCount,
+        confidence,
+        examples: agg.examples,
+        source: "chat_history_miner",
+        updatedAt: nowIso
+      };
+      habits.push(habit);
+
+      // Sync safely into OwnerPrecedentStore if supplied (never overwriting owner-vetoed rules).
+      if (precedentStore?.state && Array.isArray(precedentStore.state.precedents)) {
+        const existingIdx = precedentStore.state.precedents.findIndex((p) => p?.id === habit.id);
+        const existing = existingIdx >= 0 ? precedentStore.state.precedents[existingIdx] : null;
+        if (!existing || (existing.vetoCount ?? 0) === 0) {
+          const record = {
+            id: habit.id,
+            category: habit.category,
+            repo: "*",
+            project: "*",
+            patternSummary: habit.patternSummary,
+            ownerRule: habit.ownerRule,
+            action: habit.action,
+            answer: null,
+            directive: habit.directive,
+            advisoryOnly: habit.advisoryOnly,
+            approvalCount: Math.max(existing?.approvalCount ?? 0, sessionCount),
+            vetoCount: existing?.vetoCount ?? 0,
+            builtIn: false,
+            source: "chat_history_miner",
+            examples: habit.examples,
+            updatedAt: nowIso
+          };
+          if (existingIdx >= 0) precedentStore.state.precedents[existingIdx] = record;
+          else precedentStore.state.precedents.push(record);
+          promoted += 1;
+        }
+      }
+    }
+
+    if (promoted > 0) {
+      try { precedentStore?._save?.(); } catch { /* ignore */ }
+    }
+
+    this.cache.minedAt = nowIso;
+    this.cache.habits = habits;
+    this._save();
+
+    return {
+      scannedFiles: files.length,
+      parsedFiles,
+      skippedCached,
+      habitsCount: habits.length,
+      promoted,
+      habits
+    };
+  }
+}

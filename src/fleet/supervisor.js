@@ -71,6 +71,17 @@ import * as github from "./sources/github.js";
 import { PrReadCache } from "./pr-read-cache.js";
 import * as processes from "./sources/processes.js";
 import { ActiveWorkManager, classifyOperationalBlockerDomain } from "./active-work.js";
+import {
+  APPROVAL_DEPENDENT_PREFIX_RE,
+  APPROVAL_DEPENDENT_SUFFIX_RE,
+  GoalContractStore,
+  evaluateGoalCompletion,
+  goalDigestForText,
+  hasAffirmativeDeployAuthorization,
+  inspectPrVerificationStatus,
+  isReportOnlyOrStoppedInstruction
+} from "./goal-contract.js";
+import { HistoryPrecedentMiner } from "./history-precedent-miner.js";
 
 const MIN = 60_000;
 const SOURCE_TIMEOUT_MS = 90_000;
@@ -416,8 +427,18 @@ export function settledAsk(question, { thread = null, pr = null, prMissing = fal
 
 // pending: the judge has not read the chat (a failure, the per-scan cap), so
 // its open question for this thread stays.
-function judgeWait(decision, reason, pending = true) {
-  return { ...decision, action: "wait", message: null, route: null, notBefore: null, reason, judgePending: pending };
+function judgeWait(decision, reason, pending = true, extra = null) {
+  return {
+    ...decision,
+    action: "wait",
+    message: null,
+    route: null,
+    notBefore: null,
+    reason,
+    judgePending: pending,
+    judgeOutcome: "wait",
+    ...(extra ?? {})
+  };
 }
 
 // A resume of a stopped or capped turn goes before merge-ready chatter.
@@ -3331,8 +3352,18 @@ export class FleetSupervisor {
     const watchdog = part("watchdog", () => this.buildWatchdogSummary(snapshot), null);
     const precedentsSummary = part("precedents", () => ({
       total: this.precedentMemory.list().length,
+      minedHabits: this.historyMiner.listHabits().length,
       recentApplications: this.precedentMemory.applications(5)
     }), null);
+    const goalContractsSummary = part("goal-contracts", () => {
+      const list = this.goalContracts.list({ limit: 300 });
+      return {
+        total: list.length,
+        active: list.filter((c) => c.status === "active").length,
+        awaitingOwner: list.filter((c) => c.status === "awaiting_owner_gate" || c.status === "blocked_on_owner").length,
+        verifiedDone: list.filter((c) => c.status === "verified_done").length
+      };
+    }, null);
     const handoffs = part("handoffs", () => this.handoffs.summary(), []);
     // Recent verified merges, so the main's mirror can hold them too.
     const terminalPrs = part("terminal-prs", () => Object.fromEntries(Object.entries(store.terminalPrs())
@@ -3340,7 +3371,7 @@ export class FleetSupervisor {
       .sort(([, a], [, b]) => String(b.verifiedAt).localeCompare(String(a.verifiedAt)))
       .slice(0, 100)), {});
     const createdSessions = part("created-sessions", () => store.createdSessions?.() ?? {}, {});
-    const full = { ...baseState, ...deck, freshness, usage, terminalPrs, createdSessions, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, handoffs,
+    const full = { ...baseState, ...deck, freshness, usage, terminalPrs, createdSessions, lastOwnerAckAt: store.lastOwnerAckAt(), watchdog, precedentsSummary, goalContractsSummary, handoffs,
       ...(degraded.length ? { degraded: degraded.slice(0, 20) } : {}) };
     return part("merge-attempts", () => this.withMergeAttempts(full), full);
   }
@@ -4009,7 +4040,9 @@ export class FleetSupervisor {
       // so its ask is not asked again: it stands until the agent speaks.
       const judgeAsk = question.askedBy === "judge";
       const reconciledAsk = question.playbook === "portfolio-reconcile" || String(question.dedupeKey ?? "").startsWith("reconcile:");
-      const stale = (question.kind === "agent-ask" || question.kind === "agent-card") && !judgeAsk && !reconciledAsk ? !asked.has(question.dedupeKey) : agentSince;
+      const goalGateAsk = Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:");
+      const stale = this.isStaleGoalGateQuestion(question, thread.key)
+        || ((question.kind === "agent-ask" || question.kind === "agent-card") && !judgeAsk && !reconciledAsk && !goalGateAsk ? !asked.has(question.dedupeKey) : agentSince);
       if (ownerSince || stale) { this.store.settleQueuedAnswer(question.id, "superseded"); continue; }
       const route = chooseRoute(thread, this.mode === "auto" ? "auto" : "propose", deliveryState);
       if (!route) continue;
@@ -4388,6 +4421,138 @@ export class FleetSupervisor {
     return out;
   }
 
+  isStaleGoalGateQuestion(question, key = null) {
+    if (!question) return false;
+    const isGoalGate = Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:");
+    if (!isGoalGate) return false;
+    const targetKeys = key ? [key] : (question.threadKeys ?? (question.threadKey ? [question.threadKey] : []));
+    const questionGoalDigest = question.meta?.goalDigest ? String(question.meta.goalDigest) : null;
+    const questionGoalUpdatedAt = question.meta?.goalUpdatedAt ? String(question.meta.goalUpdatedAt) : null;
+    const qCreatedMs = Date.parse(question.createdAt ?? question.at ?? "") || 0;
+    for (const tk of targetKeys) {
+      const currentContract = this.goalContracts?.get?.(tk) ?? null;
+      if (currentContract) {
+        const contractGoalUpdatedMs = Date.parse(currentContract.goalUpdatedAt ?? "") || 0;
+        if (
+          (questionGoalDigest && currentContract.goalDigest && questionGoalDigest !== currentContract.goalDigest)
+          || (questionGoalUpdatedAt && currentContract.goalUpdatedAt && questionGoalUpdatedAt !== currentContract.goalUpdatedAt)
+          || (!questionGoalUpdatedAt && qCreatedMs > 0 && contractGoalUpdatedMs > 0 && qCreatedMs < contractGoalUpdatedMs)
+        ) {
+          return true;
+        }
+      }
+      // Also validate against the live ActiveWork goal so edits made via
+      // trackWork() immediately invalidate pending goal-gate approvals even
+      // before the next contract syncThread() runs.
+      let liveGoal = null;
+      try {
+        liveGoal = this.activeWork?.findActiveGoalForThread?.(tk, question.prRef ?? currentContract?.prRef ?? null) ?? null;
+      } catch {
+        liveGoal = null;
+      }
+      if (liveGoal) {
+        const liveGoalDigest = liveGoal.goal ? goalDigestForText(liveGoal.goal) : null;
+        const liveGoalUpdatedAt = liveGoal.goalUpdatedAt ? String(liveGoal.goalUpdatedAt) : null;
+        const liveGoalUpdatedMs = Date.parse(liveGoalUpdatedAt ?? "") || 0;
+        if (
+          (questionGoalDigest && liveGoalDigest && questionGoalDigest !== liveGoalDigest)
+          || (questionGoalUpdatedAt && liveGoalUpdatedAt && questionGoalUpdatedAt !== liveGoalUpdatedAt)
+          || (!questionGoalUpdatedAt && qCreatedMs > 0 && liveGoalUpdatedMs > 0 && qCreatedMs < liveGoalUpdatedMs)
+          || (!questionGoalUpdatedAt && liveGoalUpdatedAt && currentContract && (currentContract.goalUpdatedAt ?? null) !== liveGoalUpdatedAt)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  staleGoalContinuationReason(decision, thread = null, item = null) {
+    if (!decision || decision.action !== "nudge") return null;
+    const isGoalContinue = Boolean(
+      decision.goalBinding
+      || decision.playbook === "goal-contract-continue"
+      || decision.playbook === "goal-continuation"
+      || decision.precedentMeta
+    );
+    if (!isGoalContinue) return null;
+    const tk = decision.threadKey;
+    const binding = decision.goalBinding ?? null;
+    const currentContract = this.goalContracts?.get?.(tk) ?? null;
+    if (currentContract) {
+      if (currentContract.autoContinue === false || currentContract.ownerStoppedContinuation === true) {
+        return "goal contract continuation disabled before send";
+      }
+      if (currentContract.reportOnly === true) {
+        return "goal contract switched to report-only before send";
+      }
+      if (binding?.goalDigest && currentContract.goalDigest && binding.goalDigest !== currentContract.goalDigest) {
+        return "goal contract changed before send";
+      }
+      if (binding?.goalUpdatedAt && currentContract.goalUpdatedAt && String(binding.goalUpdatedAt) !== String(currentContract.goalUpdatedAt)) {
+        return "goal contract updated before send";
+      }
+    }
+
+    const prRef = binding?.prRef ?? currentContract?.prRef ?? item?.pr?.ref ?? thread?.prRefs?.[0] ?? null;
+    let liveGoal = null;
+    try {
+      liveGoal = this.activeWork?.findActiveGoalForThread?.(tk, prRef) ?? null;
+    } catch {
+      liveGoal = null;
+    }
+    let trackedById = null;
+    if (binding?.activeGoalId) {
+      try {
+        trackedById = (this.activeWork?.state?.items ?? []).find((it) => it?.id === binding.activeGoalId) ?? null;
+      } catch {
+        trackedById = null;
+      }
+      if (!trackedById && !liveGoal) {
+        return "linked active work removed before send";
+      }
+      if (trackedById) {
+        const st = String(trackedById.state ?? "").toLowerCase();
+        if (["done", "completed", "cancelled", "archived", "paused", "snoozed"].includes(st) || trackedById.outcomeVerified === true) {
+          return "linked active work is no longer active";
+        }
+        if (trackedById.owner?.threadKey && trackedById.owner.threadKey !== tk) {
+          return "linked active work reassigned before send";
+        }
+      }
+    }
+
+    const goalToCheck = liveGoal ?? trackedById;
+    if (goalToCheck) {
+      const nowMs = this.now();
+      if (goalToCheck.permittedNudges !== "resume_owner" || !goalAcceptsAutoContinuation(goalToCheck, nowMs)) {
+        return "active work disabled auto-continue before send";
+      }
+      const liveDigest = goalToCheck.goal ? goalDigestForText(goalToCheck.goal) : null;
+      if (binding?.activeGoalDigest && liveDigest && liveDigest !== binding.activeGoalDigest) {
+        return "active work goal changed before send";
+      }
+      if (!binding?.activeGoalId && liveDigest && binding?.goalDigest && liveDigest !== binding.goalDigest) {
+        return "new active work goal replaced session goal before send";
+      }
+      if (binding?.activeGoalUpdatedAt && goalToCheck.goalUpdatedAt && String(goalToCheck.goalUpdatedAt) !== String(binding.activeGoalUpdatedAt)) {
+        return "active work goal updated before send";
+      }
+      const acceptanceText = Array.isArray(goalToCheck.acceptanceCriteria)
+        ? goalToCheck.acceptanceCriteria.filter(Boolean).join("\n")
+        : String(goalToCheck.acceptanceCriteria ?? "");
+      const criteriaDigest = shortHash(`${goalToCheck.doneCriteria ?? ""}\n${acceptanceText}`);
+      if (binding?.activeGoalCriteriaDigest && criteriaDigest !== binding.activeGoalCriteriaDigest) {
+        return "active work criteria changed before send";
+      }
+      const liveScopeText = [goalToCheck.goal ?? "", goalToCheck.doneCriteria ?? "", acceptanceText].filter(Boolean).join("\n");
+      if (isReportOnlyOrStoppedInstruction(liveScopeText)) {
+        return "active work switched to report-only or stopped before send";
+      }
+    }
+    return null;
+  }
+
   async answerQuestion(id, answer, { deadlineAt = null, clarification = null, confirmed = false } = {}) {
     const startedAt = Date.now();
     if (this.answering.has(id)) return null;
@@ -4403,6 +4568,20 @@ export class FleetSupervisor {
     // Every surface (page, outreach, future callers) gets the same check:
     // only the fixed options policy offered can reach an agent.
     if (!(question.options ?? []).includes(answer)) return null;
+    // Reject stale goal-gate questions whose bound goal has been replaced BEFORE
+    // dispatching or queuing any answer to the agent or mutating authorizations.
+    if (this.isStaleGoalGateQuestion(question)) {
+      this.resolveOutreach(question, "dismiss", "superseded");
+      const dismissed = this.dismissQuestion(id);
+      return {
+        question: dismissed ?? this.store.question(id),
+        delivery: {
+          status: "blocked",
+          route: null,
+          detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
+        }
+      };
+    }
     // "merge" on a PR's merge card is the card's Merge button, not an
     // answer: answering it would close the card with nothing merged. It is
     // refused here, visibly and logged; Merge on the card runs the live
@@ -4698,6 +4877,15 @@ export class FleetSupervisor {
   // the executor has the message (a throw then may have sent it), delivery
   // once it reports.
   async deliverToAsker(question, answer, message, { deadlineAt = null, startedAt = Date.now(), settling = [], queueMax, ownerChoice = null, progress = {}, queueIfBusy = false } = {}) {
+    if (this.isStaleGoalGateQuestion(question)) {
+      return {
+        delivery: {
+          status: "blocked",
+          route: null,
+          detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
+        }
+      };
+    }
     const thread = this.lastThreads.get(question.threadKey)
       ?? this.knownThreads.get(question.threadKey)
       ?? this.syntheticPaseoThread(question.threadKey, question);
@@ -4958,6 +5146,18 @@ export class FleetSupervisor {
     if (!text || text.length > REPLY_MAX || this.answering.has(id)) return null;
     const question = this.store.question(id);
     if (!question || question.status !== "open" || !canReplyTo(question)) return null;
+    if (this.isStaleGoalGateQuestion(question)) {
+      this.resolveOutreach(question, "dismiss", "superseded");
+      const dismissed = this.dismissQuestion(id);
+      return {
+        question: dismissed ?? this.store.question(id),
+        delivery: {
+          status: "blocked",
+          route: null,
+          detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
+        }
+      };
+    }
     this.answering.add(id);
     this.ownerAnsweredAt.set(question.threadKey, this.now());
     const progress = {};
@@ -5707,6 +5907,16 @@ export class FleetSupervisor {
       seenThreads.add(entry.threadKey);
       seenThreads.add(effectiveKey);
       if (Array.isArray(unknownPrefixes) && unknownPrefixes.some((p) => String(effectiveKey).startsWith(p))) continue;
+      if (entry.questionId) {
+        const linkedQ = this.store.question(entry.questionId);
+        if (linkedQ && this.isStaleGoalGateQuestion(linkedQ, effectiveKey)) {
+          const detail = "Stale goal-gate question: the session's goal changed before the queued approval drained; nothing was sent.";
+          this.store.removeQueuedOwnerMessage(entry.id);
+          this.store.recordAction({ threadKey: entry.threadKey, playbook: "owner-answer", questionId: entry.questionId, status: "blocked", route: "paseo-queue", detail });
+          results.push({ id: entry.id, threadKey: entry.threadKey, status: "dropped-stale-goal" });
+          continue;
+        }
+      }
       const thread = byKey?.get(effectiveKey)
         ?? this.lastThreads.get(effectiveKey)
         ?? this.knownThreads.get(effectiveKey)
@@ -7229,6 +7439,490 @@ export class FleetSupervisor {
       now: () => this.now()
     });
     return this._activeWork;
+  }
+
+  get goalContracts() {
+    this._goalContracts ??= new GoalContractStore({
+      dir: this.store.dir,
+      now: () => this.now()
+    });
+    return this._goalContracts;
+  }
+
+  get historyMiner() {
+    this._historyMiner ??= new HistoryPrecedentMiner({
+      dir: this.store.dir,
+      now: () => this.now()
+    });
+    return this._historyMiner;
+  }
+
+  getGoalContracts({ status = null, limit = 100 } = {}) {
+    const contracts = this.goalContracts.list({ status, limit });
+    return {
+      contracts,
+      summary: {
+        total: this.goalContracts.list({ limit: 300 }).length,
+        active: contracts.filter((c) => c.status === "active").length,
+        awaitingOwner: contracts.filter((c) => c.status === "awaiting_owner_gate" || c.status === "blocked_on_owner").length,
+        verifiedDone: contracts.filter((c) => c.status === "verified_done").length
+      }
+    };
+  }
+
+  minePrecedentHistory({ force = false, maxFiles = 300, minSessions = 2 } = {}) {
+    if (!force && this.config?.historyMiner?.enabled === false) {
+      return { skipped: true, habits: this.historyMiner.listHabits() };
+    }
+    const homeDir = this.config?.paths?.home ?? os.homedir();
+    const codexHome = this.config?.paths?.codexHome ?? this.deps?.env?.CODEX_HOME ?? null;
+    const claudeHome = this.config?.paths?.claudeHome ?? this.deps?.env?.CLAUDE_CONFIG_DIR ?? null;
+    return this.historyMiner.mine({
+      homeDir,
+      codexHome,
+      claudeHome,
+      maxFiles,
+      minSessions,
+      precedentStore: this.precedentMemory
+    });
+  }
+
+  maybeMinePrecedentHistory(now = this.now()) {
+    if (this.config?.historyMiner?.enabled === false || this.deps?.skipHistoryMine === true) return null;
+    const intervalMs = Number(this.config?.historyMiner?.intervalMs) || (6 * 60 * MIN);
+    if (this._lastHistoryMineAt && now - this._lastHistoryMineAt < intervalMs) return null;
+    this._lastHistoryMineAt = now;
+    try {
+      return this.minePrecedentHistory({ force: false });
+    } catch {
+      return null;
+    }
+  }
+
+  // Persists a queryable Goal Contract for every active session and verifies
+  // whether idle/finished sessions actually completed their full in-scope goal
+  // (continuing safe unfinished milestones/stages or raising an immediate owner
+  // decision alert on Hard Red-Line gates and genuine owner-only blockers).
+  processGoalCompletionContracts({
+    items = [],
+    decisions = [],
+    asks = [],
+    askedThreadKeys = new Set(),
+    prs = new Map(),
+    started = this.now(),
+    config = this.config,
+    indexedSessionsByKey = null
+  } = {}) {
+    const store = this.store;
+    const ownerAnswers = this.ownerAnswerThreads(started);
+    const resolveIndexedSession = (key) => {
+      if (!key) return null;
+      if (indexedSessionsByKey instanceof Map && indexedSessionsByKey.has(key)) {
+        return indexedSessionsByKey.get(key) ?? null;
+      }
+      try {
+        const idx = this.deps?.sessionIndex ?? this._sessionIndex ?? (this.dataDir ? this.sessionIndex : null);
+        if (typeof idx?.getSessionSync === "function") return idx.getSessionSync(key) ?? null;
+      } catch { /* best effort */ }
+      try {
+        if (typeof this.runtime?.sessionIndex?.getSessionSync === "function") {
+          return this.runtime.sessionIndex.getSessionSync(key) ?? null;
+        }
+      } catch { /* best effort */ }
+      return null;
+    };
+    const removePassiveCompletionAsk = (threadKey) => {
+      let removed = false;
+      for (let i = asks.length - 1; i >= 0; i -= 1) {
+        if (asks[i]?.threadKey === threadKey && asks[i]?.question?.kind === "completed") {
+          asks.splice(i, 1);
+          removed = true;
+        }
+      }
+      if (removed && !asks.some((a) => a?.threadKey === threadKey)) {
+        askedThreadKeys.delete(threadKey);
+      }
+    };
+
+    const removeGenericGoalContinuation = (threadKey) => {
+      for (let i = decisions.length - 1; i >= 0; i -= 1) {
+        if (decisions[i]?.threadKey === threadKey && decisions[i]?.action === "nudge" && decisions[i]?.playbook === "goal-continuation") {
+          decisions.splice(i, 1);
+        }
+      }
+    };
+
+    for (const { thread, classified, pr: itemPr, prUnreadable: itemPrUnreadable } of items) {
+      if (!thread?.key || thread.excluded || thread.archived) continue;
+      if (thread.watchOnly || thread.meta?.watchOnly) continue;
+      const existingContract = this.goalContracts.get(thread.key);
+      const indexedSession = !existingContract ? resolveIndexedSession(thread.key) : null;
+      const fallbackPrRef = itemPr?.ref ?? thread.prRefs?.[0] ?? existingContract?.prRef ?? indexedSession?.prRefs?.[0] ?? null;
+      const activeGoal = (() => {
+        try { return this.activeWork.findActiveGoalForThread(thread.key, fallbackPrRef); }
+        catch { return null; }
+      })();
+      const resolvedPrRef = itemPr?.ref ?? thread.prRefs?.[0] ?? activeGoal?.prRef ?? existingContract?.prRef ?? indexedSession?.prRefs?.[0] ?? null;
+      const pr = itemPr ?? (resolvedPrRef ? (prs.get(resolvedPrRef) ?? null) : null);
+      const contract = this.goalContracts.syncThread(thread, { activeGoal, pr, indexedSession });
+      if (!contract) continue;
+      const effectivePr = pr ?? (contract.prRef ? (prs.get(contract.prRef) ?? null) : null);
+      if (contract.ownerStoppedContinuation) {
+        removeGenericGoalContinuation(thread.key);
+      }
+
+      if (!classified || classified.state === "running" || classified.state === "waiting-ci") continue;
+      if (classified.state === "infra-blocked") continue;
+      if (deliberateStop(thread)) continue;
+      if (store.mutedUntil(thread.key) || ownerAnswers.has(thread.key)) continue;
+      const hasNonGenericSend = decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action) && d.playbook !== "goal-continuation");
+      if (hasNonGenericSend) continue;
+      const hasRealAsk = asks.some((a) => a?.threadKey === thread.key && a?.question?.kind !== "completed");
+      if (hasRealAsk) continue;
+
+      // Honor linked ActiveWork item nudge permissions, snooze, and completion state
+      // (including recently owner-verified completed items that findActiveGoalForThread filters out).
+      const completedLinkedGoal = activeGoal
+        ? null
+        : (() => {
+            try {
+              const allItems = this.activeWork?.state?.items ?? [];
+              const prKey = String(effectivePr?.ref ?? thread.prRefs?.[0] ?? contract.prRef ?? "").toLowerCase();
+              const matches = allItems.filter((it) =>
+                it
+                && (it.state === "done" || it.outcomeVerified === true)
+                && (it.owner?.threadKey === thread.key || (prKey && String(it.prRef ?? "").toLowerCase() === prKey))
+              );
+              if (!matches.length) return null;
+              matches.sort((a, b) => (Date.parse(b.completedAt ?? b.updatedAt ?? "") || 0) - (Date.parse(a.completedAt ?? a.updatedAt ?? "") || 0));
+              return matches[0];
+            } catch {
+              return null;
+            }
+          })();
+      if (completedLinkedGoal) {
+        const doneAtMs = Date.parse(completedLinkedGoal.completedAt ?? completedLinkedGoal.updatedAt ?? "") || 0;
+        const latestOwnerMs = !String(thread.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
+          ? (Date.parse(thread.lastUserAt ?? "") || 0)
+          : 0;
+        if (doneAtMs === 0 || latestOwnerMs <= doneAtMs + 1000) {
+          removeGenericGoalContinuation(thread.key);
+          this.goalContracts.markStatus(thread.key, "verified_done", { currentStage: "verified_done", at: started });
+          continue;
+        }
+      }
+      if (activeGoal && (activeGoal.state === "done" || activeGoal.outcomeVerified === true)) continue;
+
+      // Do not continue over an owner message sent after the agent's last reply.
+      const lastUserMs = Date.parse(thread.lastUserAt ?? "") || 0;
+      const lastAgentMs = Date.parse(thread.lastAgentAt ?? "") || 0;
+      if (lastUserMs > 0 && lastAgentMs > 0 && lastUserMs > lastAgentMs + 1000) continue;
+
+      const ownerRecentMs = Number(config.limits?.ownerRecentMs ?? 10 * 60_000);
+      const idleBeforeNudgeMs = Number(config.limits?.idleBeforeNudgeMs ?? 15 * 60_000);
+      const ownerDrivenMs = Number(config.limits?.ownerDrivenMs ?? 3 * 60 * 60_000);
+      const rawLastUserText = String(thread.lastUserText ?? "").trim();
+      const ownerSpokeRecently = Boolean(
+        !rawLastUserText.startsWith(SUPERVISOR_PREFIX)
+        && lastUserMs > 0
+        && (started - lastUserMs) < ownerRecentMs
+      );
+      const latestActivityMs = Math.max(lastAgentMs, Date.parse(thread.lastActivityAt ?? "") || 0);
+      const threadRecentlyActive = Boolean(
+        latestActivityMs > 0
+        && (started - latestActivityMs) < idleBeforeNudgeMs
+      );
+      const isOwnerCarryOn = /^(?:continue|keep going|go(?: on| ahead)?|yes|yep|ok(?:ay)?|proceed|do it|finish(?: it| up)?|merge(?: it)?|ship it|get (?:it|this) (?:merged|done|across the finish line))\b[\s.!]*$/i.test(rawLastUserText)
+        || /^Owner\s+answer:/i.test(rawLastUserText);
+      const isOwnerHoldActive = (ledger) => {
+        if (ownerSpokeRecently || threadRecentlyActive) return true;
+        if (!rawLastUserText || rawLastUserText.startsWith(SUPERVISOR_PREFIX) || isOwnerCarryOn || lastUserMs <= 0) return false;
+        const lastSentNudge = [...(ledger?.nudges ?? [])].reverse().find((e) => ["sent", "failed", "owner-answer"].includes(e?.status));
+        const lastNudgeStartMs = Date.parse(lastSentNudge?.sentAt ?? lastSentNudge?.at ?? ledger?.lastNudgeAt ?? "") || 0;
+        return lastNudgeStartMs > 0 && lastUserMs > lastNudgeStartMs && (started - lastUserMs) < ownerDrivenMs;
+      };
+
+      const prUnreadable = Boolean(itemPrUnreadable || ((thread.prRefs?.length || contract.prRef) && !effectivePr));
+      const verdict = evaluateGoalCompletion(contract, thread, { pr: effectivePr, prUnreadable, classified, now: started });
+      if (verdict.verdict === "verified_done") {
+        removeGenericGoalContinuation(thread.key);
+        this.goalContracts.markStatus(thread.key, "verified_done", { currentStage: "verified_done", at: started });
+        continue;
+      }
+      if (contract.ownerStoppedContinuation || verdict.scopeRestricted) {
+        removeGenericGoalContinuation(thread.key);
+      }
+
+      // Reconcile automatically inferred completion-prose / untrusted-zero holds
+      // when the structured goal verifier proves in-scope work, a gate, or a
+      // blocker is still unresolved, while preserving genuine owner-imposed holds
+      // (explicit awaitingFollowup, paused, snoozed, or explicit 0-remaining).
+      if (
+        activeGoal
+        && activeGoal.awaitingFollowup === true
+        && (
+          activeGoal.awaitingFollowupSource === "auto_completion_prose"
+          || activeGoal.awaitingFollowupSource === "auto_untrusted_zero_remaining"
+        )
+        && ["continue_goal", "awaiting_owner_gate", "blocked_on_owner"].includes(verdict.verdict)
+      ) {
+        activeGoal.awaitingFollowup = false;
+        activeGoal.awaitingFollowupSource = null;
+        this.activeWork._save?.();
+      }
+      const activeGoalAllowsAutoContinue = !activeGoal
+        || (activeGoal.permittedNudges === "resume_owner" && goalAcceptsAutoContinuation(activeGoal, started));
+
+      const isJudgeOrGateWait = (d) => d.threadKey === thread.key
+        && d.action === "wait"
+        && (
+          d.judgeOutcome === "wait"
+          || d.judgePending === true
+          || /^(?:judge|decisions)(?:\s+gate)?(?::|\s+(?:unavailable|paused))/i.test(String(d.reason ?? ""))
+        );
+
+      if (verdict.verdict === "continue_goal") {
+        if (!activeGoalAllowsAutoContinue) continue;
+        if (this.mode !== "auto" || !allowsAutonomousPaseoAction(thread, config)) continue;
+        if (decisions.some(isJudgeOrGateWait)) continue;
+        const ledger = store.ledgerFor(thread.key);
+        if (isOwnerHoldActive(ledger)) {
+          removeGenericGoalContinuation(thread.key);
+          continue;
+        }
+        const lastNudgeMs = Math.max(
+          Date.parse(ledger.lastNudgeAt ?? "") || 0,
+          Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0,
+          Date.parse(contract.lastContinuationAt ?? "") || 0
+        );
+        const cooldownOk = started - lastNudgeMs >= config.limits.nudgeCooldownMs
+          && (ledger.attemptsWithoutProgress ?? 0) < config.limits.maxNudgesWithoutProgress;
+        const route = cooldownOk ? chooseRoute(thread, "auto", this.lastDelivery) : null;
+        if (!route) continue;
+        removePassiveCompletionAsk(thread.key);
+        removeGenericGoalContinuation(thread.key);
+        const matchedHabit = this.historyMiner.matchHabitForThread(thread, {
+          precedentStore: this.precedentMemory,
+          contract,
+          activeGoal,
+          pr
+        });
+        const activeAcceptanceText = Array.isArray(activeGoal?.acceptanceCriteria)
+          ? activeGoal.acceptanceCriteria.filter(Boolean).join("\n")
+          : String(activeGoal?.acceptanceCriteria ?? "");
+        const goalBinding = {
+          goalDigest: contract.goalDigest ?? null,
+          goalUpdatedAt: contract.goalUpdatedAt ?? null,
+          activeGoalId: activeGoal?.id ?? null,
+          activeGoalUpdatedAt: activeGoal?.goalUpdatedAt ?? null,
+          activeGoalDigest: activeGoal?.goal ? goalDigestForText(activeGoal.goal) : null,
+          activeGoalCriteriaDigest: activeGoal ? shortHash(`${activeGoal.doneCriteria ?? ""}\n${activeAcceptanceText}`) : null,
+          prRef: pr?.ref ?? contract.prRef ?? null
+        };
+        const messageHash = shortHash(verdict.continuationMessage);
+        decisions.push({
+          threadKey: thread.key,
+          state: classified.state,
+          action: "nudge",
+          playbook: "goal-contract-continue",
+          route,
+          judged: true,
+          reason: `goal incomplete (${verdict.nextStage}): ${verdict.reason}`,
+          message: verdict.continuationMessage,
+          messageHash,
+          progressMark: nudgeProgressMark(pr, activeGoal),
+          goalBinding,
+          goalContractMeta: {
+            nextStage: verdict.nextStage,
+            goalDigest: contract.goalDigest ?? null,
+            goalUpdatedAt: contract.goalUpdatedAt ?? null
+          },
+          ...(matchedHabit ? {
+            precedentMeta: {
+              precedentId: matchedHabit.precedentId,
+              summary: matchedHabit.summary,
+              confidence: matchedHabit.confidence,
+              source: matchedHabit.source
+            }
+          } : {})
+        });
+        askedThreadKeys.add(thread.key);
+        continue;
+      }
+
+      // If no structured GoalContract stage fired, consult active non-advisory
+      // mined owner workflow habits (e.g. after-fix verify/PR, QA bugfix loop)
+      // while honoring ActiveWork permissions, peer-agent waits, cooldowns, and Hard Red Lines.
+      if (verdict.peerWait) {
+        removeGenericGoalContinuation(thread.key);
+        continue;
+      }
+      if (verdict.verdict === "waiting" && contract.autoContinue && !contract.ownerStoppedContinuation && !verdict.scopeRestricted && !verdict.peerWait && !verdict.staleReport && activeGoalAllowsAutoContinue && this.mode === "auto" && allowsAutonomousPaseoAction(thread, config)) {
+        if (decisions.some((d) => d.threadKey === thread.key && (SENDING.has(d.action) || isJudgeOrGateWait(d)))) continue;
+        const ledger = store.ledgerFor(thread.key);
+        if (isOwnerHoldActive(ledger)) {
+          removeGenericGoalContinuation(thread.key);
+          continue;
+        }
+        const matchedHabit = this.historyMiner.matchHabitForThread(thread, {
+          precedentStore: this.precedentMemory,
+          contract,
+          activeGoal,
+          pr
+        });
+        if (matchedHabit?.matched && matchedHabit.directive) {
+          const lastNudgeMs = Math.max(
+            Date.parse(ledger.lastNudgeAt ?? "") || 0,
+            Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0,
+            Date.parse(contract.lastContinuationAt ?? "") || 0
+          );
+          const habitPlaybook = `precedent:${matchedHabit.precedentId}`;
+          const genuineOwnerTurnIso = ownerTurnAt(thread);
+          const lastOwnerMs = Date.parse(genuineOwnerTurnIso ?? "") || 0;
+          const alreadySentHabit = ledger.nudges.some((entry) =>
+            entry?.playbook === habitPlaybook
+            && entry?.status === "sent"
+            && (Date.parse(entry.sentAt ?? entry.at ?? "") || 0) >= lastOwnerMs
+          );
+          const habitHash = shortHash(matchedHabit.directive);
+          const habitBudgetKey = `${thread.key}|${habitPlaybook}|${habitHash}`;
+          const habitBudget = store.continuationBudget(habitBudgetKey);
+          const habitEvidence = continuationEvidence(activeGoal, pr, {
+            prUnreadable: Boolean(thread.prRefs?.length && !pr),
+            previous: habitBudget,
+            ownerTurn: genuineOwnerTurnIso
+          });
+          const habitSpent = Boolean(habitEvidence && budgetSends(habitBudget, habitEvidence.key) >= PRECEDENT_MAX_SENDS);
+          const cooldownOk = started - lastNudgeMs >= config.limits.nudgeCooldownMs
+            && (ledger.attemptsWithoutProgress ?? 0) < config.limits.maxNudgesWithoutProgress;
+          const route = !alreadySentHabit && !habitSpent && cooldownOk ? chooseRoute(thread, "auto", this.lastDelivery) : null;
+          if (route) {
+            removePassiveCompletionAsk(thread.key);
+            const habitAcceptanceText = Array.isArray(activeGoal?.acceptanceCriteria)
+              ? activeGoal.acceptanceCriteria.filter(Boolean).join("\n")
+              : String(activeGoal?.acceptanceCriteria ?? "");
+            decisions.push({
+              threadKey: thread.key,
+              state: classified.state,
+              action: "nudge",
+              playbook: habitPlaybook,
+              route,
+              judged: true,
+              reason: matchedHabit.summary,
+              message: matchedHabit.directive,
+              messageHash: habitHash,
+              progressMark: nudgeProgressMark(pr, activeGoal),
+              goalBinding: {
+                goalDigest: contract.goalDigest ?? null,
+                goalUpdatedAt: contract.goalUpdatedAt ?? null,
+                activeGoalId: activeGoal?.id ?? null,
+                activeGoalUpdatedAt: activeGoal?.goalUpdatedAt ?? null,
+                activeGoalDigest: activeGoal?.goal ? goalDigestForText(activeGoal.goal) : null,
+                activeGoalCriteriaDigest: activeGoal ? shortHash(`${activeGoal.doneCriteria ?? ""}\n${habitAcceptanceText}`) : null,
+                prRef: pr?.ref ?? contract.prRef ?? null
+              },
+              budget: { key: habitBudgetKey, evidenceKey: habitEvidence.key, evidence: habitEvidence.evidence, threadKey: thread.key },
+              precedentMeta: {
+                precedentId: matchedHabit.precedentId,
+                summary: matchedHabit.summary,
+                confidence: matchedHabit.confidence,
+                source: matchedHabit.source
+              }
+            });
+            askedThreadKeys.add(thread.key);
+            continue;
+          }
+        }
+      }
+
+      const activeGoalSnoozed = Boolean(
+        activeGoal?.state === "paused"
+        || (activeGoal?.state === "snoozed" && (!Number.isFinite(Date.parse(activeGoal.snoozedUntil ?? "")) || Date.parse(activeGoal.snoozedUntil ?? "") > started))
+        || (activeGoal?.snoozedUntil && Date.parse(activeGoal.snoozedUntil) > started)
+      );
+      if ((verdict.verdict === "awaiting_owner_gate" || verdict.verdict === "blocked_on_owner") && !activeGoalSnoozed) {
+        this.goalContracts.markStatus(thread.key, verdict.verdict, {
+          currentStage: verdict.currentStage,
+          ownerBlockedOn: verdict.blockedReason,
+          at: started
+        });
+        removeGenericGoalContinuation(thread.key);
+        removePassiveCompletionAsk(thread.key);
+        const label = clampText(redactSecrets(contract.title || thread.title || thread.key), 64);
+        const isMergeGate = verdict.ownerGate === "pr_merge" && pr?.ref;
+        if (isMergeGate && asks.some((a) => a?.question?.kind === "ready" && String(a?.question?.prRef ?? "").toLowerCase() === String(pr.ref).toLowerCase())) {
+          continue;
+        }
+        const options = isMergeGate
+          ? ["Check PR", "skip"]
+          : verdict.ownerGate === "global_flag_rollout"
+            ? ["Enable globally", "Keep staged", "open thread"]
+            : verdict.ownerGate === "deploy_approval"
+              ? (contract.requiresProdDeploy
+                ? ["Deploy to production & QA", "Deploy to staging only", "Hold deploy", "open thread"]
+                : ["Deploy & QA", "Hold deploy", "open thread"])
+              : verdict.ownerGate === "store_submit"
+                ? ["Submit for review", "Hold submission", "open thread"]
+                : ["Unblocked — resume", "open thread"];
+        const title = isMergeGate
+          ? `PR ready for merge review: ${label}`
+          : verdict.ownerGate === "global_flag_rollout"
+            ? `Enable feature flag globally? ${label}`
+            : verdict.ownerGate === "deploy_approval"
+              ? (contract.requiresProdDeploy
+                ? `Ready to deploy to production & QA? ${label}`
+                : `Ready to deploy & QA? ${label}`)
+              : verdict.ownerGate === "store_submit"
+                ? `Submit for store review? ${label}`
+                : `Owner unblock needed: ${label}`;
+        const progressSummary = clampText(redactSecrets(thread.lastAgentText || thread.lastAgentFull || ""), 100);
+        const blockerSummary = clampText(redactSecrets(verdict.blockedReason || verdict.reason || "Owner approval needed."), 140);
+        const body = clampText(
+          redactSecrets(
+            `Blocked on: ${blockerSummary}`
+            + (progressSummary ? ` Progress: ${progressSummary}` : "")
+          ),
+          config.limits.bodyMax || 220
+        );
+        const roundSuffix = Number(contract.continuationRound ?? 0) > 0 ? `:r${contract.continuationRound}` : "";
+        const goalVersionSuffix = contract.goalUpdatedAt ? `:v${shortHash(String(contract.goalUpdatedAt)).slice(0, 8)}` : "";
+        asks.push({
+          threadKey: thread.key,
+          action: "ask-user",
+          playbook: null,
+          question: {
+            kind: isMergeGate ? "ready" : "agent-ask",
+            dedupeKey: `goal-gate:${thread.key}:${verdict.ownerGate || verdict.currentStage || "blocked"}${roundSuffix}:${shortHash(verdict.blockedReason || verdict.reason || "")}${contract.goalDigest ? `:${contract.goalDigest}` : ""}${goalVersionSuffix}`,
+            threadKey: thread.key,
+            prRef: pr?.ref ?? contract.prRef ?? null,
+            title,
+            body,
+            options,
+            risky: true,
+            askContext: clampTail(
+              redactSecrets(
+                `${thread.lastAgentFull || thread.lastAgentText || ""}\nBlocked on: ${blockerSummary}`
+              ),
+              config.limits.excerptMax
+            ),
+            agentAskedAt: thread.lastAgentAt ?? null,
+            meta: {
+              wall: "true",
+              ownerBlocker: "true",
+              goalContractId: contract.threadKey,
+              goalDigest: String(contract.goalDigest ?? ""),
+              ...(contract.goalUpdatedAt ? { goalUpdatedAt: String(contract.goalUpdatedAt) } : {}),
+              ...(contract.requiresProdDeploy ? { requiresProdDeploy: "true" } : {}),
+              goalStage: String(verdict.currentStage ?? ""),
+              ...(verdict.ownerGate ? { ownerGate: String(verdict.ownerGate) } : {}),
+              ...(verdict.blockedMilestoneId ? { blockedMilestoneId: String(verdict.blockedMilestoneId) } : {}),
+              ...(verdict.blockedMilestoneLabel ? { blockedMilestoneLabel: String(verdict.blockedMilestoneLabel) } : {})
+            }
+          }
+        });
+        askedThreadKeys.add(thread.key);
+      }
+    }
   }
 
   getActiveWork(options = {}) {
@@ -8807,8 +9501,113 @@ export class FleetSupervisor {
         // A goal continuation or precedent that hit its repeat cap may go
         // out again, in a new round that asks anew at its next cap.
         this.store.resetContinuationBudgets(key);
+        this.goalContracts?.resetContinuations?.(key, { at: this.now() });
         // A held failover may create one continuation now.
         if (String(question.dedupeKey ?? "").startsWith("failover-blocked:")) this.store.setFailoverIntent(key, { status: "owner-approved" });
+      }
+      const answerStr = String(answer ?? "");
+      const approvalNegatedPrefixRe = /\b(?:do\s+not|don['’]?t|never|not(?:\s+(?:yet|ready|able|going|willing))?(?:\s+to)?|cannot|can['’]?t|couldn['’]?t|won['’]?t|will\s+not|wouldn['’]?t|would\s+not|shouldn['’]?t|should\s+not|unable\s+to|refus(?:e|ing)\s+to|declin(?:e|ing)\s+to|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:to|before|on|for)|defer(?:ring)?|delay(?:ing)?|postpon(?:e|ing)|block(?:ing)?|prevent(?:ing)?|stop(?:ping)?|skip(?:ping)?|avoid(?:ing)?|cancel(?:ling|ing)?|deny(?:ing)?|reject(?:ing)?|no)\b/i;
+      const approvalNegatedSuffixRe = /\b(?:is\s+not|are\s+not|isn['’]?t|aren['’]?t|was\s+not|wasn['’]?t|not(?:\s+yet)?\s+(?:approved|authorized|permitted|allowed|ready|ok|okay|cleared|confirmed)|unapproved|unauthorized|denied|rejected|blocked|cancelled|canceled|aborted|deferred|postponed|held|on\s+hold|paused|stopped|skipped|vetoed|prohibited|forbidden|disallowed|(?:must|should|needs?\s+to)\s+wait)\b/i;
+      const conditionalSubjectPrefixRe = /\b(?:only\s+)?(?:after|once|when|if|until|unless)\s+(?:i|you|owner)\s+(?:explicitly\s+)?$/i;
+      const answerClauses = answerStr
+        .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|although|while)\b\s*/i)
+        .map((c) => c.trim())
+        .filter(Boolean);
+      const answerSentences = answerStr
+        .split(/\r?\n|(?<=[.!?])\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const clauseDeniesAction = (clause, actionRe) => {
+        const m = actionRe.exec(clause);
+        if (!m) return false;
+        const before = clause.slice(0, m.index);
+        const after = clause.slice(m.index + m[0].length);
+        return approvalNegatedPrefixRe.test(before)
+          || approvalNegatedSuffixRe.test(after)
+          || APPROVAL_DEPENDENT_PREFIX_RE.test(before)
+          || APPROVAL_DEPENDENT_SUFFIX_RE.test(after)
+          || conditionalSubjectPrefixRe.test(before.trim());
+      };
+      const stagingAffirmative = answerClauses.some((clause) => /\bdeploy(?:ing|ment)?\b/i.test(clause) && /\bstaging\b/i.test(clause) && !clauseDeniesAction(clause, /\bdeploy(?:ing|ment)?\b/i));
+      const sentenceWithholdsApproval = !stagingAffirmative && answerSentences.some((sentence) => {
+        const m = /\b(?:deploy(?:ing|ment)?|ship(?:ping)?|promot(?:e|ing)|releas(?:e|ing)|prod(?:uction)?|approv(?:e|ed|ing|al))\b/i.exec(sentence);
+        if (!m) return false;
+        const before = sentence.slice(Math.max(0, m.index - 80), m.index);
+        const after = sentence.slice(m.index + m[0].length, m.index + m[0].length + 120);
+        return APPROVAL_DEPENDENT_PREFIX_RE.test(before)
+          || APPROVAL_DEPENDENT_SUFFIX_RE.test(after)
+          || conditionalSubjectPrefixRe.test(before.trim());
+      });
+      const hasAffirmativeClause = (targetRe) => answerClauses.some((clause) => {
+        const m = targetRe.exec(clause);
+        if (!m) return false;
+        const before = clause.slice(0, m.index);
+        const after = clause.slice(m.index + m[0].length);
+        if (
+          approvalNegatedPrefixRe.test(before)
+          || approvalNegatedSuffixRe.test(after)
+          || APPROVAL_DEPENDENT_PREFIX_RE.test(before)
+          || APPROVAL_DEPENDENT_SUFFIX_RE.test(after)
+          || conditionalSubjectPrefixRe.test(before.trim())
+        ) {
+          return false;
+        }
+        return !sentenceWithholdsApproval;
+      });
+      const deployDenied = sentenceWithholdsApproval || answerClauses.some((clause) => {
+        if (stagingAffirmative && /\bprod(?:uction)?\b/i.test(clause) && !/\bstaging\b/i.test(clause)) return false;
+        if (clauseDeniesAction(clause, /\b(?:deploy(?:ing|ment)?|ship(?:ping)?|promote|release|approv(?:e|ed|ing|al))\b/i)) return true;
+        return /\bno\s+(?:deploy(?:ment)?|ship(?:ping)?|prod(?:uction)?\s+deploy(?:ment)?|approval)\b/i.test(clause);
+      });
+      const prodDeployDenied = deployDenied || answerClauses.some((clause) => {
+        if (/\b(?:staging\s+only|only\s+(?:to\s+)?staging)\b/i.test(clause)) return true;
+        return clauseDeniesAction(clause, /\bprod(?:uction)?\b/i);
+      }) || (/\bprod(?:uction)?\b/i.test(answerStr) && !hasAffirmativeDeployAuthorization(answerStr, /\bprod(?:uction)?\b/i));
+      const nonDeployContinueAffirmative = hasAffirmativeClause(/\b(?:resume|unblocked|keep\s+going|continue|retry|enable|submit|yes|go|approv(?:e|ed))\b/i);
+      const explicitProdMention = /\bprod(?:uction)?\b/i.test(answerStr);
+      const deployAuthorizedByText = hasAffirmativeDeployAuthorization(answerStr, /\bdeploy(?:ing|ment)?\b/i);
+      const prodAuthorizedByText = hasAffirmativeDeployAuthorization(answerStr, /\bprod(?:uction)?\b/i);
+      const deployAffirmative = !deployDenied && (stagingAffirmative || deployAuthorizedByText);
+      const hardRefusal = (
+        /\b(?:pause|stop|skip|later|no|dismiss|hold|keep\s+staged|cannot|can['’]?t|won['’]?t|unable\s+to|refus(?:e|ing)|declin(?:e|ing)|defer(?:ring)?|postpon(?:e|ing)|not\s+(?:yet|ready|approved|authorized)|unapproved|unauthorized|denied|rejected|vetoed)\b/i.test(answerStr)
+        || sentenceWithholdsApproval
+      ) && !stagingAffirmative;
+      const questionGoalDigest = question.meta?.goalDigest ? String(question.meta.goalDigest) : null;
+      const questionGoalUpdatedAt = question.meta?.goalUpdatedAt ? String(question.meta.goalUpdatedAt) : null;
+      const staleGoalQuestion = this.isStaleGoalGateQuestion(question, key);
+      if (
+        (Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:"))
+        && !staleGoalQuestion
+        && (deployAffirmative || nonDeployContinueAffirmative)
+        && !hardRefusal
+      ) {
+        this.store.resetAttempts(key);
+        this.store.resetContinuationBudgets(key);
+        const authorizeDeploy = !deployDenied && (
+          stagingAffirmative
+          || deployAuthorizedByText
+          || (question.meta?.ownerGate === "deploy_approval" && nonDeployContinueAffirmative && (!explicitProdMention || prodAuthorizedByText))
+        );
+        const questionTargetsProd = question.meta?.ownerGate === "deploy_approval"
+          && (question.meta?.requiresProdDeploy === true || question.meta?.requiresProdDeploy === "true" || /\bprod(?:uction)?\b/i.test(`${question.body ?? ""} ${question.headline ?? ""}`));
+        const answerRestrictsToStaging = /\bstaging\b/i.test(answerStr) && !/\bprod(?:uction)?\b/i.test(answerStr);
+        const authorizeProdDeploy = authorizeDeploy
+          && !prodDeployDenied
+          && !answerRestrictsToStaging
+          && (
+            prodAuthorizedByText
+            || (!explicitProdMention && questionTargetsProd && nonDeployContinueAffirmative)
+          );
+        this.goalContracts?.resetContinuations?.(key, {
+          authorizeDeploy,
+          authorizeProdDeploy,
+          unblockText: answerStr,
+          questionText: String(question.body ?? ""),
+          blockedMilestoneId: question.meta?.blockedMilestoneId ?? null,
+          expectedGoalDigest: questionGoalDigest,
+          expectedGoalUpdatedAt: questionGoalUpdatedAt,
+          at: this.now()
+        });
       }
       // Any answer to a held failover closes its round: the next hold (an
       // approved create that also went unconfirmed, a hold after a mute)
@@ -9083,9 +9882,14 @@ export class FleetSupervisor {
       const explicit = extractExplicitQuestionPrRef(question, fallbackRepo);
       return [explicit, question.prRef].filter(Boolean);
     });
+    const contractPrs = inScope
+      .map((t) => this.goalContracts?.get?.(t.key))
+      .filter((c) => c && c.prRef && c.status !== "verified_done" && c.status !== "abandoned")
+      .map((c) => c.prRef);
     const askedPrs = [
       ...questionPrs,
-      ...(this.activeWork.getActiveWork({ limit: 60 })?.items ?? []).map((item) => item?.prRef)
+      ...(this.activeWork.getActiveWork({ limit: 60 })?.items ?? []).map((item) => item?.prRef),
+      ...contractPrs
     ];
     // An open question waits on its PR: probed every poll, not every idle one.
     const prs = this.withSettledPrs(await this.fetchPrs(inScope, config, run, sourceErrors, unreadPrs, askedPrs, { waiting: new Set(questionPrs) }), unreadPrs);
@@ -9419,7 +10223,7 @@ export class FleetSupervisor {
                 reason: gv.reason
               });
             }
-            item.decision = judgeWait(item.decision, `decisions: ${gv.reason}`, false);
+            item.decision = judgeWait(item.decision, `decisions: ${gv.reason}`, false, { judgeOutcome: "wait", judgeSource: "decisions" });
             continue;
           }
           if (!judgeEnabled && gv.action === "ask-owner") {
@@ -9572,14 +10376,14 @@ export class FleetSupervisor {
   // A verdict turned into the thread's decision.
   applyJudgeVerdict(item, verdict) {
     const { decision, thread } = item;
-    if (verdict.action === "wait") return judgeWait(decision, `judge: ${verdict.reason}`, false);
+    if (verdict.action === "wait") return judgeWait(decision, `judge: ${verdict.reason}`, false, { judgeOutcome: "wait", judgeSource: "judge" });
     if (verdict.action === "send") {
       // Establish unfinished work before surfacing an unavailable route.
       if (decision.deferredRouteDecision) return { ...decision.deferredRouteDecision, judged: true, reason: `${decision.deferredRouteDecision.reason}; judge: ${verdict.reason}` };
       const messageHash = shortHash(verdict.message);
       // The same words as the last send, with no reply since, is noise.
       const repeat = repeatsLastSend(thread, item.ledger, messageHash);
-      if (repeat) return judgeWait(decision, `judge: same message sent at ${repeat.clock}; no reply since`, false);
+      if (repeat) return judgeWait(decision, `judge: same message sent at ${repeat.clock}; no reply since`, false, { judgeOutcome: "wait", judgeSource: "judge" });
       // judged: read in this scan, so act() may send it in Auto.
       return { ...decision, message: verdict.message, messageHash, judged: true, reason: `${decision.reason}; judge: ${verdict.reason}` };
     }
@@ -10116,7 +10920,7 @@ export class FleetSupervisor {
     const failoverAsks = [];
     if (this.mode === "auto") {
       let failoversThisTick = 0;
-      for (const { thread, classified, pr: itemPr } of items) {
+      for (const { thread, classified, pr: itemPr, prUnreadable: itemPrUnreadable } of items) {
         if (failoversThisTick >= 2) break;
         if (!thread?.key || thread.kind !== "paseo" || thread.excluded || thread.archived) continue;
         // A watch-only session is never resumed or replaced on its own.
@@ -10338,6 +11142,7 @@ export class FleetSupervisor {
         if (["idle-no-pr", "done"].includes(classified.state) && agentReportedGoalComplete(thread)) {
           if (!activeGoal.awaitingFollowup) {
             activeGoal.awaitingFollowup = true;
+            activeGoal.awaitingFollowupSource = "auto_completion_prose";
             this.activeWork._save?.();
           }
           continue;
@@ -10467,6 +11272,29 @@ export class FleetSupervisor {
         coveredPrRefs.add(lowerRef);
       }
     } catch { /* ActiveWork ready-PR surfacing is best-effort */ }
+
+    // Enforce per-session Goal Contracts (continue incomplete in-scope goals or
+    // alert the owner on Red-Line gates / owner-only blockers) and incrementally
+    // refresh mined owner workflow habits on a 6-hour mtime-cached cadence.
+    try {
+      const indexedSessionsByKey = new Map();
+      const idxStore = this.deps?.sessionIndex ?? (this.dataDir ? this.sessionIndex : null) ?? this.runtime?.sessionIndex ?? null;
+      if (idxStore) {
+        try { await idxStore.ready; } catch { /* best effort */ }
+        for (const { thread } of items) {
+          if (!thread?.key || this.goalContracts.get(thread.key)) continue;
+          try {
+            const rec = typeof idxStore.getSessionSync === "function"
+              ? idxStore.getSessionSync(thread.key)
+              : (typeof idxStore.getSession === "function" ? await idxStore.getSession(thread.key) : null);
+            if (rec) indexedSessionsByKey.set(thread.key, rec);
+          } catch { /* best effort */ }
+        }
+      }
+      this.processGoalCompletionContracts({ items, decisions, asks, askedThreadKeys, prs, started, config, indexedSessionsByKey });
+    } catch { /* goal-contract verification never blocks tick */ }
+    this.maybeMinePrecedentHistory(started);
+
     // One the last review could not settle yet is still new.
     const shownBefore = new Set(store.openQuestions().map((question) => question.id).filter((id) => !this.awaitingReview.has(id)));
     const toNotify = [];
@@ -10635,6 +11463,8 @@ export class FleetSupervisor {
         && ["prompt", "agent-ask", "agent-card", "stuck"].includes(fields.kind)
         && fields.threadKey
         && !fields.mergeAsk
+        && !fields.meta?.ownerGate
+        && fields.meta?.ownerBlocker !== "true"
         && !store.mutedUntil(fields.threadKey)
         // Precedents never answer a watch-only session on the owner's behalf,
         // and never race a peer supervisor on a remote Paseo host.
@@ -10746,6 +11576,7 @@ export class FleetSupervisor {
         const decided = decisions.find((decision) => decision.threadKey === openQ.threadKey) ?? null;
         if (decided?.judgePending && openQ.askedBy === "judge") continue;
         const targetThread = byKey.get(openQ.threadKey) ?? null;
+        if (openQ.meta?.ownerGate || openQ.meta?.ownerBlocker === "true") continue;
         const cardSettled = openQ.kind === "agent-card" && cardScanned.has(openQ.threadKey);
         const evictable = cappedKinds.has(String(openQ.threadKey ?? "").split(":")[0]) && !cardSettled;
         const threadGone = Boolean(openQ.threadKey) && (targetThread ? Boolean(targetThread.excluded) : !evictable);
@@ -10939,11 +11770,15 @@ export class FleetSupervisor {
       if (keys.length && keys.every((key) => store.mutedUntil(key))) continue;
       // Context first: a new decision missing its goal, assignment, progress,
       // blocker, or options waits while its owning agent fills them in.
-      try {
-        const gate = await this.gateDecisionContext(question, { byKey, budgetLeft: config.limits.maxSendsPerTick - sends, started });
-        if (gate.sent) sends += 1;
-        if (gate.hold) continue;
-      } catch { /* the context gate never blocks a notification on its own failure */ }
+      // Goal-Contract owner gates/blockers already carry structured Goal + Progress +
+      // Blocker context and must alert the owner immediately without re-prompting the agent.
+      if (!(question.meta?.goalContractId && question.meta?.ownerBlocker === "true")) {
+        try {
+          const gate = await this.gateDecisionContext(question, { byKey, budgetLeft: config.limits.maxSendsPerTick - sends, started });
+          if (gate.sent) sends += 1;
+          if (gate.hold) continue;
+        } catch { /* the context gate never blocks a notification on its own failure */ }
+      }
       // A blip closed it: its own outreach copy comes back, not a new one.
       if (reopened) this.reopenOutreach(question);
       try { await this.notifier.notifyQuestion(question); } catch { /* notification is best-effort */ }
@@ -11038,8 +11873,30 @@ export class FleetSupervisor {
       }
       const uiKey = decision.route === "computer-use" ? uiTargetFor(target)?.targetKey ?? null : null;
       if (uiKey && typedInto.has(uiKey)) continue;
-      if (decision.action === "nudge") {
-        const item = items.find((entry) => entry.thread.key === decision.threadKey);
+      const item = items.find((entry) => entry.thread.key === decision.threadKey);
+      const mergedPrCiFailing = Boolean(
+        item?.pr?.state === "MERGED" && inspectPrVerificationStatus(item.pr).failing
+      );
+      const postMergeGoalContinue = decision.playbook === "goal-contract-continue"
+        && (!item?.pr || item.pr.state === "MERGED")
+        && (
+          [
+            "deploy",
+            "qa",
+            "fix_qa_bugs",
+            "remaining_milestones",
+            "train_and_eval",
+            "verify_benchmarks",
+            "prepare_assets_and_screenshots",
+            "build_and_upload"
+          ].includes(decision.goalContractMeta?.nextStage)
+          || (
+            item?.pr?.state === "MERGED"
+            && decision.goalContractMeta?.nextStage === "implement_and_verify"
+            && (mergedPrCiFailing || /verification|failing|unsatisfied|ci\s+checks|required\s+checks/i.test(String(decision.reason ?? "")))
+          )
+        );
+      if (decision.action === "nudge" && !postMergeGoalContinue) {
         const settled = await this.prSettledBeforeSend(item?.thread ?? target, item?.pr ?? null, decision);
         if (settled) {
           const detail = `not sent: ${settled}`;
@@ -11067,6 +11924,14 @@ export class FleetSupervisor {
         decision.reason = `${decision.reason}; held: muted by owner`;
         continue;
       }
+      const staleGoalReason = this.staleGoalContinuationReason(decision, target, item);
+      if (staleGoalReason) {
+        const detail = `not sent: ${staleGoalReason}`;
+        decision.reason = `${decision.reason}; held: ${staleGoalReason}`;
+        if (existing) store.updateAction(existing.id, { ...record, status: "stale", detail, at });
+        else store.recordAction({ ...record, status: "stale", detail, at });
+        continue;
+      }
       if (decision.action === "nudge" && repeatsLastSend(target, store.ledgerFor(decision.threadKey), decision.messageHash)) continue;
       if (uiKey) typedInto.add(uiKey);
       tries += 1;
@@ -11082,6 +11947,25 @@ export class FleetSupervisor {
             ...decision.precedentMeta,
             threadKey: decision.threadKey
           });
+        }
+        if (delivery.status === "sent" && decision.goalContractMeta) {
+          const prevRec = this.goalContracts.get(decision.threadKey);
+          const prevStage = prevRec?.currentStage ?? null;
+          const prevContinuationAt = prevRec?.lastContinuationAt ?? null;
+          this.goalContracts.recordContinuation(decision.threadKey, {
+            nextStage: decision.goalContractMeta.nextStage,
+            at: this.now()
+          });
+          if (delivery.done && typeof delivery.done.then === "function") {
+            delivery.done.then((reached) => {
+              if (reached) return;
+              this.goalContracts.refundContinuation(decision.threadKey, {
+                prevStage,
+                prevContinuationAt,
+                at: this.now()
+              });
+            }).catch(() => { /* best-effort */ });
+          }
         }
         if (decision.route === "computer-use" && UI_STALLED.test(String(delivery.detail ?? ""))) uiStalled = true;
         if (!existing && !delivery.actionId) store.recordAction({ ...record, status: delivery.status, detail: delivery.detail, at });
