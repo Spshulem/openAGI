@@ -125,7 +125,28 @@ const PASS_FRACTION_RE = /\b(\d+)\s*\/\s*(\d+)\s+(?:(?:[a-z0-9_-]+\s+){0,3})?(?:
 const PASS_FRACTION_AFTER_VERB_RE = /\b(?:pass(?:ed|ing)?|complete(?:d)?|verified|met|succeeded)\s+(\d+)\s*\/\s*(\d+)(?:\s+[a-z0-9_-]+){0,3}\b/gi;
 const FAILED_SCENARIO_RE = /\b(?:scenarios?|checks?|flows?|tests?|cases?|suites?|steps?)\s+(?:failed|failing)\b/i;
 const ZERO_FAILED_SCENARIO_RE = /\b(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,2}(?:scenarios?|checks?|flows?|tests?|cases?|suites?|steps?)\s+(?:failed|failing)\b/i;
+const TEST_FAILURES_RESOLVED_RE = /\b(?:all\s+(?:\d+\s+)?(?:tests?|checks?|suites?|scenarios?|flows?|cases?)\s+pass(?:ed|ing)?|(?:0|zero|no)\s+(?:[a-z0-9_-]+\s+){0,2}(?:tests?|checks?|suites?|scenarios?|flows?|cases?)\s+(?:failed|failing)|(?:test|ci)\s+failures?\s+(?:are\s+|have\s+been\s+)?(?:fixed|resolved))\b/i;
+const PRE_DEPLOY_QA_RE = /\b(?:for\s+(?:the\s+)?(?:previous|prior|old(?:er)?|earlier)\s+(?:build|deploy(?:ment)?|release|version)|before\s+(?:the\s+)?(?:new\s+)?(?:deploy(?:ment)?|redeploy(?:ment)?|release)|pre[- ]?deploy(?:ment)?\s+qa)\b/i;
 const GENERIC_BLOCKED_RE = /\b(?:still\s+blocked|blocked\s+(?:on|by)\b|remains?\s+blocked)\b/i;
+
+function hasUnresolvedTestFailuresIn(text) {
+  const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  let lastFailIdx = -1;
+  let lastPassIdx = -1;
+  for (let i = 0; i < sentences.length; i += 1) {
+    const s = sentences[i];
+    const cleanedZero = s.replace(new RegExp(ZERO_FAILED_SCENARIO_RE.source, "gi"), "");
+    const hasFail = FAILED_SCENARIO_RE.test(cleanedZero)
+      || /\b(?:tests?|test\s+suite|unit\s+tests?|integration\s+tests?|ci|checks?|build|lint|typecheck)\s+(?:failed|are\s+failing|is\s+failing|still\s+failing)\b/i.test(cleanedZero)
+      || /\b[1-9]\d*\s+(?:[a-z0-9_-]+\s+){0,2}(?:tests?|checks?|suites?|scenarios?|flows?|cases?)\s+(?:failed|failing)\b/i.test(cleanedZero);
+    if (hasFail) {
+      lastFailIdx = i;
+    } else if (TEST_FAILURES_RESOLVED_RE.test(s)) {
+      lastPassIdx = i;
+    }
+  }
+  return lastFailIdx >= 0 && lastFailIdx > lastPassIdx;
+}
 
 function analyzePassFractions(text) {
   let hasPartial = false;
@@ -319,12 +340,19 @@ function detectTargetEnvQaPass(text, { requiresProdDeploy = false, defaultEnv = 
   }
   let lastPassIdx = -1;
   let lastInvalidIdx = -1;
+  let lastDeployIdx = -1;
   let lastPassEnv = null;
+  const deployRe = requiresProdDeploy ? PROD_DEPLOYED_EVIDENCE_RE : DEPLOYED_EVIDENCE_RE;
   for (let i = 0; i < sentences.length; i += 1) {
     const sentence = sentences[i];
-    if (!QA_PASSED_RE.test(sentence)) continue;
+    if (!QA_PASSED_RE.test(sentence)) {
+      if (hasAffirmativeSentenceMatch(sentence, deployRe) && !DEPLOY_NOT_STARTED_RE.test(sentence)) {
+        lastDeployIdx = i;
+      }
+      continue;
+    }
     const affirmative = hasAffirmativeSentenceMatch(sentence, QA_PASSED_RE);
-    if (!affirmative) {
+    if (!affirmative || PRE_DEPLOY_QA_RE.test(sentence)) {
       lastInvalidIdx = i;
       continue;
     }
@@ -350,7 +378,7 @@ function detectTargetEnvQaPass(text, { requiresProdDeploy = false, defaultEnv = 
       ? "prod"
       : (hasStaging ? "staging" : defaultEnv);
   }
-  return lastPassIdx >= 0 && lastPassIdx > lastInvalidIdx
+  return lastPassIdx >= 0 && lastPassIdx > lastInvalidIdx && lastPassIdx > lastDeployIdx
     ? { passed: true, env: lastPassEnv ?? defaultEnv }
     : { passed: false, env: null };
 }
@@ -1259,7 +1287,8 @@ export function deriveGoalContract(
     || (!reportStaleForCurrentContext && OPEN_MILESTONE_SIGNAL_RE.test(latestReport))
     || (!reportStaleForCurrentContext && hasUnfinishedProseStatus(latestReport))
     || (!reportStaleForCurrentContext && hasAffirmativeOwnerBlocker(latestReport))
-    || (!reportStaleForCurrentContext && GENERIC_BLOCKED_RE.test(latestReport));
+    || (!reportStaleForCurrentContext && GENERIC_BLOCKED_RE.test(latestReport))
+    || (!reportStaleForCurrentContext && hasUnresolvedTestFailuresIn(latestReport));
   if (!reportStaleForCurrentContext && !hasAffirmativeOwnerBlocker(latestReport) && OWNER_UNLOCK_RESOLVED_RE.test(latestReport)) {
     const blockedEntries = [...milestoneMap.entries()].filter(([, ms]) => ms.status === "blocked_on_owner");
     const blockedMilestones = blockedEntries.map(([, ms]) => ms);
@@ -1996,6 +2025,7 @@ export function evaluateGoalCompletion(
   const hasPendingMandatoryStage = (contract.workflowKind === "ship_and_qa" && !localOnlyScope)
     || contract.workflowKind === "store_submission"
     || linkedPrNotReady
+    || (Boolean(effectiveText) && hasUnresolvedTestFailuresIn(effectiveText))
     || (Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText))
     || (Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText));
   if (fullGoalConfirmed && openMilestones.length === 0 && !hasPendingMandatoryStage && !proseHasUnfinishedWork) {

@@ -5001,3 +5001,38 @@ test("PR #459 Round 53 regressions: same-channel different-recipient send cancel
     "code_pr goal with failing CI on linked PR must not report verified_done"
   );
 });
+
+test("PR #459 Round 54 regressions: pre-deploy / previous-build QA rejected for new deploy, and unresolved local test failures block verified_done", () => {
+  // 1. "QA passed cleanly on staging for the previous build. Deployed the new build to staging." must NOT confirm QA for the new build!
+  const prMerged = { ref: "acme/app#540", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const prevBuildQa = {
+    key: "paseo:srv_local.r54_prev_build_qa",
+    title: "Deploy and QA new build",
+    agentStatus: "idle",
+    lastUserText: "Deploy the backend to staging and QA the new build.",
+    lastAgentFull: "QA passed cleanly on staging for the previous build. Deployed the new build to staging."
+  };
+  const cPrevQa = deriveGoalContract(prevBuildQa, { pr: prMerged });
+  assert.equal(cPrevQa.deployedConfirmed, true);
+  assert.equal(cPrevQa.qaConfirmed, false, "previous-build QA before new deployment must not confirm QA for new build");
+  const vPrevQa = evaluateGoalCompletion(cPrevQa, prevBuildQa, { pr: prMerged });
+  assert.notEqual(vPrevQa.verdict, "verified_done");
+  assert.equal(vPrevQa.nextStage, "qa");
+
+  // 2. "All requirements are complete. 2 tests failed." must NOT return verified_done, while 0 failed / resolved passes!
+  const localFailThread = {
+    key: "paseo:srv_local.r54_local_test_fail",
+    title: "Fix parser",
+    agentStatus: "idle",
+    lastUserText: "Fix the parser and ensure all local tests pass.",
+    lastAgentFull: "All requirements are complete. 2 tests failed."
+  };
+  const cFail = deriveGoalContract(localFailThread);
+  assert.notEqual(evaluateGoalCompletion(cFail, localFailThread).verdict, "verified_done", "unresolved '2 tests failed.' must block verified_done");
+
+  const localZeroFail = { ...localFailThread, lastAgentFull: "All requirements are complete. 0 tests failed." };
+  assert.equal(evaluateGoalCompletion(deriveGoalContract(localZeroFail), localZeroFail).verdict, "verified_done");
+
+  const localResolved = { ...localFailThread, lastAgentFull: "Earlier 2 tests failed. Fixed them and all tests pass. All requirements are complete." };
+  assert.equal(evaluateGoalCompletion(deriveGoalContract(localResolved), localResolved).verdict, "verified_done");
+});
