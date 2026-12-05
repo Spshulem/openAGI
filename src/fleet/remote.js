@@ -13,7 +13,7 @@ import { assertFixAllowed, suggestionFix } from './suggestions.js';
 import { outreachActions, resolveQuietTimeZone } from './notify.js';
 import { classifyAsk, decisionContextFromQuestion, decisionSummary, shouldHoldForContext } from './decision-context.js';
 import { buildActiveSummary, buildCatchUpSummary, buildSupervisorCard, buildSupervisorDeck, summaryCards } from './cards.js';
-import { batchActCards, normalizeBatchCardsInput } from './coordinator.js';
+import { METADATA_CARD_OPS, batchActCards, normalizeBatchCardsInput, selectBatchTargetCards } from './coordinator.js';
 import { isSuppressedByQuietCadence, normalizePreferences } from './preferences.js';
 import { rankCombinedSearchResults, searchFleet } from './search.js';
 import { INLINE_TEXT_MAX, filesFingerprint, longTextFileName, longTextPointer, uploadInChunks } from './handoff-blobs.js';
@@ -128,8 +128,31 @@ const REQUEST_TIMEOUT_MS = 120000;
 // in src/node-control.js), so the main does not report a failure for an
 // answer the Mac then sends.
 const DELIVERY_TIMEOUT_MS = 5 * 60 * 1000;
+// Metadata-only card mutations (dismiss, defer, veto, preference, open_chat)
+// update in-memory store state without driving UI/GitHub delivery.
+const METADATA_CARD_TIMEOUT_MS = 30_000;
+// Batch card endpoints enforce their own per-card and overall deadlines on the
+// fleet computer so a stalled card never blocks the Supervisor for 5+ minutes.
+const BATCH_DELIVERY_TIMEOUT_MS = 90_000;
 // A click waits for the card to go; an app quit or restart for the app.
 const DELIVERING = /^\/fleet\/api\/(send|click|route|dispatch|themes\/sync|tasks\/claim|sessions\/start|cleanup\/(?:closeout|archive)|secrets\/deliver|cards\/batch|cards\/[^/]+\/act|apps\/[^/]+\/[^/]+|questions\/[^/]+|actions\/[^/]+\/send|threads\/[^/]+\/(?:push|archive|unarchive|failover))$/;
+
+function resolveFleetRequestTimeoutMs(method, reqPath, body, explicitTimeoutMs = null) {
+  if (Number.isFinite(explicitTimeoutMs) && explicitTimeoutMs > 0) {
+    return Math.max(50, Math.min(DELIVERY_TIMEOUT_MS, Math.floor(explicitTimeoutMs)));
+  }
+  if (method !== 'POST') return REQUEST_TIMEOUT_MS;
+  if (reqPath === '/fleet/api/cards/batch') {
+    const op = String(body?.op ?? '').trim().toLowerCase();
+    return METADATA_CARD_OPS.has(op) ? METADATA_CARD_TIMEOUT_MS : BATCH_DELIVERY_TIMEOUT_MS;
+  }
+  if (/^\/fleet\/api\/cards\/[^/]+\/act$/.test(reqPath)) {
+    const op = String(body?.op ?? '').trim().toLowerCase();
+    if (METADATA_CARD_OPS.has(op)) return METADATA_CARD_TIMEOUT_MS;
+  }
+  const isDelivering = DELIVERING.test(reqPath) || /^\/fleet\/api\/active-work\/[^/]+\/act$/.test(reqPath);
+  return isDelivering ? DELIVERY_TIMEOUT_MS : REQUEST_TIMEOUT_MS;
+}
 
 const FEEDBACK_OUTBOX_MAX = 200;
 // Later on a fleet computer that does not say it can snooze (an older
@@ -511,13 +534,13 @@ export class RemoteFleetSupervisor {
     if (count <= 1) this.pendingOutreachDecisions.delete(id);
     else this.pendingOutreachDecisions.set(id, count - 1);
   }
-  async request(method, path, body, { actor = null, actorVia = null } = {}) {
+  async request(method, path, body, { actor = null, actorVia = null, timeoutMs = null } = {}) {
     const sequence = ++this.requestSequence;
     let reached = false;
     let status = null;
     let responseBody = null;
     try {
-      const isDelivering = method === 'POST' && (DELIVERING.test(path) || /^\/fleet\/api\/active-work\/[^/]+\/act$/.test(path));
+      const effectiveTimeoutMs = resolveFleetRequestTimeoutMs(method, path, body, timeoutMs);
       const payload = {
         method,
         path,
@@ -525,7 +548,7 @@ export class RemoteFleetSupervisor {
         ...(typeof actor === 'string' && actor.trim() ? { actor: actor.trim() } : {}),
         ...(typeof actorVia === 'string' && actorVia.trim() ? { actorVia: actorVia.trim() } : {})
       };
-      const result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request', payload, { timeoutMs: isDelivering ? DELIVERY_TIMEOUT_MS : REQUEST_TIMEOUT_MS });
+      const result = await this.runtime.nodeCapabilities.dispatch(this.nodeId, 'fleet-supervisor', 'request', payload, { timeoutMs: effectiveTimeoutMs });
       if (!result?.state || !Array.isArray(result.state.questions) || !Array.isArray(result.state.actions)) throw new Error('Invalid fleet response');
       reached = true;
       // An owner merge's own answer: verified, whatever state comes next.
@@ -1103,21 +1126,163 @@ export class RemoteFleetSupervisor {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       throw new Error('Pass a JSON object body.');
     }
-    const { actor: batchActor, actorVia: batchActorVia, ...batchBody } = input;
+    const {
+      actor: batchActor,
+      actorVia: batchActorVia,
+      deadlineAt: rawDeadlineAt,
+      perCardTimeoutMs: rawPerCardTimeoutMs,
+      signal: batchSignal,
+      actionSignal: batchActionSignal,
+      ...batchBody
+    } = input;
     const actorOpt = { actor: batchActor ?? null, actorVia: batchActorVia ?? null };
-    const { cardOp, explicitIds } = normalizeBatchCardsInput(batchBody);
+    const { normOp, cardOp, normFilter, explicitIds } = normalizeBatchCardsInput(batchBody);
+    const deadlineAt = Number.isFinite(rawDeadlineAt) ? rawDeadlineAt : null;
+    const perCardTimeoutMs = Number.isFinite(rawPerCardTimeoutMs) && rawPerCardTimeoutMs > 0 ? rawPerCardTimeoutMs : null;
+    const stopSignal = batchSignal ?? batchActionSignal ?? null;
+    const inFlightSignal = batchActionSignal ?? batchSignal ?? null;
+    const isMetadataBatch = METADATA_CARD_OPS.has(cardOp);
+    const defaultBatchTimeoutMs = isMetadataBatch ? METADATA_CARD_TIMEOUT_MS : BATCH_DELIVERY_TIMEOUT_MS;
+    const computeRemainingTimeoutMs = () => {
+      if (deadlineAt == null) return defaultBatchTimeoutMs;
+      const rem = Math.floor(deadlineAt - Date.now());
+      return rem <= 0 ? 0 : Math.min(defaultBatchTimeoutMs, Math.max(50, rem));
+    };
+    const buildRemoteBatchFailure = (body, { status = 'blocked', detail, timedOut = false, transportFailed = false, cancelled = false, mayHaveRun = false } = {}) => {
+      const requestedIds = Array.isArray(body?.cardIds) ? body.cardIds : [];
+      const cachedCards = Array.isArray(this.getState().cards) ? this.getState().cards : [];
+      const byId = new Map(cachedCards.map((c) => [c.id, c]));
+      const cleanDetail = clampText(String(detail ?? 'Fleet computer unavailable; batch card action did not complete.'), 180);
+      const fallbackResults = requestedIds.map((id) => {
+        const card = byId.get(id) ?? null;
+        return {
+          cardId: id,
+          headline: clampText(card?.headline ?? id, 100),
+          prRef: card?.prRef ?? null,
+          ok: false,
+          status,
+          ...(timedOut ? { timedOut: true } : {}),
+          ...(transportFailed ? { transportFailed: true } : {}),
+          ...(cancelled ? { cancelled: true } : {}),
+          outcome: mayHaveRun ? 'ambiguous' : 'refused',
+          detail: cleanDetail
+        };
+      });
+      return {
+        ok: false,
+        op: cardOp,
+        total: fallbackResults.length,
+        succeeded: 0,
+        halted: fallbackResults.length,
+        stoppedEarly: true,
+        ...(timedOut ? { timedOut: true } : {}),
+        ...(transportFailed ? { transportFailed: true } : {}),
+        ...(cancelled ? { cancelled: true } : {}),
+        detail: cleanDetail,
+        results: fallbackResults
+      };
+    };
+
     // Snoozed (Later) ones are off the deck, so no batch reaches them.
     const openLocalQuestions = this.selfFixHub ? this.selfFixHub.store.openQuestions().filter((q) => !isQuestionSnoozed(q, Date.now())) : [];
     // A batch that may carry Later (defer, or a card's own buttons) goes to a
     // computer that cannot snooze one card at a time through actCard, which
     // refuses each Later and sends everything else.
-    const canSnooze = ['defer', 'primary', 'secondary'].includes(cardOp) ? await this.computerCanSnooze() : true;
+    const snoozeCheckTimeoutMs = computeRemainingTimeoutMs();
+    const canSnooze = ['defer', 'primary', 'secondary'].includes(cardOp)
+      ? (snoozeCheckTimeoutMs === 0 ? null : await this.computerCanSnooze({ timeoutMs: Math.min(METADATA_CARD_TIMEOUT_MS, snoozeCheckTimeoutMs) }))
+      : true;
     const localIdSet = new Set(openLocalQuestions.map((q) => q.id));
     const remoteBatch = async (body) => {
-      if (canSnooze === true) return (await this.request('POST', '/fleet/api/cards/batch', body, actorOpt)).result ?? null;
+      if (stopSignal?.aborted) {
+        return buildRemoteBatchFailure(body, {
+          status: 'cancelled',
+          cancelled: true,
+          detail: 'Batch cancelled before reaching the fleet computer.'
+        });
+      }
+      if (canSnooze === true) {
+        const timeoutMs = computeRemainingTimeoutMs();
+        if (timeoutMs <= 0) {
+          return buildRemoteBatchFailure(body, {
+            status: 'timed_out',
+            timedOut: true,
+            transportFailed: true,
+            detail: 'Batch deadline expired before sending request to the fleet computer.'
+          });
+        }
+        try {
+          const reqPromise = this.request('POST', '/fleet/api/cards/batch', body, { ...actorOpt, timeoutMs });
+          let settled = null;
+          if (inFlightSignal && typeof inFlightSignal.addEventListener === 'function') {
+            reqPromise.catch(() => {});
+            let onAbort = null;
+            try {
+              settled = await Promise.race([
+                reqPromise,
+                new Promise((resolve) => {
+                  onAbort = () => resolve({ __cancelled: true });
+                  inFlightSignal.addEventListener('abort', onAbort, { once: true });
+                })
+              ]);
+            } finally {
+              if (onAbort && typeof inFlightSignal.removeEventListener === 'function') {
+                inFlightSignal.removeEventListener('abort', onAbort);
+              }
+            }
+            if (settled?.__cancelled) {
+              return buildRemoteBatchFailure(body, {
+                status: 'cancelled',
+                cancelled: true,
+                mayHaveRun: !isMetadataBatch,
+                detail: 'Batch cancelled while waiting for the fleet computer.'
+              });
+            }
+          } else {
+            settled = await reqPromise;
+          }
+          return settled?.result ?? null;
+        } catch (error) {
+          // Preserve explicit 4xx validation errors returned by an online fleet computer.
+          if (error?.reached === true && Number.isInteger(error.status) && error.status >= 400 && error.status < 500) {
+            throw error;
+          }
+          const timedOut = error?.timedOut === true;
+          const transportFailed = timedOut || error?.kind === 'unreachable' || error?.reached === false;
+          const mayHaveRun = !isMetadataBatch && (error?.nodeAcknowledged === true || error?.uncertain === true || timedOut);
+          return buildRemoteBatchFailure(body, {
+            status: timedOut ? 'timed_out' : 'blocked',
+            timedOut,
+            transportFailed,
+            mayHaveRun,
+            detail: error?.message || 'Fleet computer unavailable; batch card action did not complete.'
+          });
+        }
+      }
+      if (canSnooze === null && cardOp === 'defer') {
+        const remoteCards = (this.getState().cards ?? []).filter((c) => !localIdSet.has(c?.questionId ?? c?.id));
+        const matched = selectBatchTargetCards(remoteCards, {
+          normOp,
+          normFilter,
+          explicitIds: Array.isArray(body.cardIds) ? body.cardIds : explicitIds
+        });
+        return buildRemoteBatchFailure(
+          { ...body, cardIds: matched.map((c) => c.id) },
+          { status: 'blocked', transportFailed: true, detail: UNREACHED_LATER }
+        );
+      }
       const remoteCards = (this.getState().cards ?? []).filter((c) => !localIdSet.has(c?.questionId ?? c?.id));
       return batchActCards({ getState: () => ({ cards: remoteCards }), actCard: (id, act) => this.actCard(id, act) },
-        { ...input, ...(Array.isArray(body.cardIds) ? { cardIds: body.cardIds } : {}) });
+        {
+          ...batchBody,
+          actor: batchActor ?? null,
+          actorVia: batchActorVia ?? null,
+          ...(deadlineAt != null ? { deadlineAt } : {}),
+          ...(perCardTimeoutMs != null ? { perCardTimeoutMs } : {}),
+          ...(batchSignal ? { signal: batchSignal } : {}),
+          ...(batchActionSignal ? { actionSignal: batchActionSignal } : {}),
+          ...(Array.isArray(body.cardIds) ? { cardIds: body.cardIds } : {})
+        });
     };
     const refusedLater = (res) => {
       if (canSnooze === true || cardOp !== 'defer' || !res?.halted) return res;
@@ -1155,6 +1320,7 @@ export class RemoteFleetSupervisor {
     const combineBatchResults = (remoteRes, localRes, orderedIds = null) => {
       const remoteItems = Array.isArray(remoteRes?.results) ? remoteRes.results : [];
       const localItems = Array.isArray(localRes?.results) ? localRes.results : [];
+      const remoteFailed = Boolean(remoteRes && remoteRes.ok === false && (remoteRes.transportFailed || remoteRes.timedOut || remoteRes.cancelled));
       let mergedResults = [...remoteItems, ...localItems];
       if (orderedIds?.length) {
         const orderIndex = new Map(orderedIds.map((id, idx) => [id.replace(/^question:/, ''), idx]));
@@ -1165,6 +1331,7 @@ export class RemoteFleetSupervisor {
       }
       const total = mergedResults.length;
       if (total === 0) {
+        if (remoteFailed) return remoteRes;
         return {
           ok: true,
           op: cardOp,
@@ -1177,15 +1344,34 @@ export class RemoteFleetSupervisor {
       }
       const succeeded = mergedResults.filter((r) => r.ok).length;
       const halted = total - succeeded;
+      const stoppedEarly = Boolean(remoteRes?.stoppedEarly || localRes?.stoppedEarly);
+      const timedOut = Boolean(remoteRes?.timedOut || localRes?.timedOut);
+      const transportFailed = Boolean(remoteRes?.transportFailed || localRes?.transportFailed);
+      const cancelled = Boolean(remoteRes?.cancelled || localRes?.cancelled);
+      const baseDetail = `Processed ${total} card${total === 1 ? '' : 's'}: ${succeeded} succeeded${halted ? `, ${halted} halted` : ''}.`;
       return {
-        ok: halted === 0,
+        ok: halted === 0 && !remoteFailed && !stoppedEarly,
         op: cardOp,
         total,
         succeeded,
         halted,
-        detail: `Processed ${total} card${total === 1 ? '' : 's'}: ${succeeded} succeeded${halted ? `, ${halted} halted` : ''}.`,
+        ...(stoppedEarly ? { stoppedEarly: true } : {}),
+        ...(timedOut ? { timedOut: true } : {}),
+        ...(transportFailed ? { transportFailed: true } : {}),
+        ...(cancelled ? { cancelled: true } : {}),
+        detail: remoteFailed && remoteRes?.detail ? `${baseDetail} ${remoteRes.detail}` : baseDetail,
         results: mergedResults
       };
+    };
+
+    const localBatchOpts = {
+      ...batchBody,
+      actor: batchActor ?? null,
+      actorVia: batchActorVia ?? null,
+      ...(deadlineAt != null ? { deadlineAt } : {}),
+      ...(perCardTimeoutMs != null ? { perCardTimeoutMs } : {}),
+      ...(batchSignal ? { signal: batchSignal } : {}),
+      ...(batchActionSignal ? { actionSignal: batchActionSignal } : {})
     };
 
     if (explicitIds?.length) {
@@ -1204,7 +1390,7 @@ export class RemoteFleetSupervisor {
       const localRes = localIds.length > 0
         ? await batchActCards(
             { getState: () => ({ cards: localCards }), actCard: (id, act) => this.actCard(id, act) },
-            { ...input, cardIds: localIds }
+            { ...localBatchOpts, cardIds: localIds }
           )
         : null;
       if (localRes?.total > 0) this.emitIfChanged();
@@ -1216,12 +1402,12 @@ export class RemoteFleetSupervisor {
     const remoteRes = await remoteBatch(batchBody);
     const remainingSlots = Math.max(0, 25 - (remoteRes?.total ?? 0));
     let localRes = null;
-    if (remainingSlots > 0) {
+    if (remainingSlots > 0 && !stopSignal?.aborted) {
       const visibleLocalCards = buildLocalCards(false);
       if (visibleLocalCards.length > 0) {
         localRes = await batchActCards(
           { getState: () => ({ cards: visibleLocalCards }), actCard: (id, act) => this.actCard(id, act) },
-          { ...input, maxCards: remainingSlots }
+          { ...localBatchOpts, maxCards: remainingSlots }
         );
       }
     }
@@ -1284,8 +1470,8 @@ export class RemoteFleetSupervisor {
   // Whether the fleet computer snoozes Later: its state says
   // capabilities.snooze. Read once when this main has no state from it yet;
   // null when it could not be reached, so it is not known.
-  async computerCanSnooze() {
-    if (!this.questionsAuthoritative) await this.request('GET', '/fleet/api/state').catch(() => {});
+  async computerCanSnooze({ timeoutMs = METADATA_CARD_TIMEOUT_MS } = {}) {
+    if (!this.questionsAuthoritative) await this.request('GET', '/fleet/api/state', undefined, { timeoutMs }).catch(() => {});
     if (!this.questionsAuthoritative) return null;
     return this.state?.capabilities?.snooze === true;
   }
@@ -1356,16 +1542,49 @@ export class RemoteFleetSupervisor {
     if (intent.op === 'defer' && intent.label === 'Dismiss') {
       input = { ...input, op: 'dismiss' };
     } else if (intent.op === 'defer') {
-      const canSnooze = await this.computerCanSnooze();
+      const remForSnooze = Number.isFinite(input?.deadlineAt) ? Math.floor(input.deadlineAt - Date.now()) : null;
+      if (remForSnooze !== null && remForSnooze <= 0) {
+        return { ok: false, kind: 'defer', status: 'timed_out', timedOut: true, outcome: 'refused', detail: 'Card action deadline expired before checking snooze support.' };
+      }
+      const canSnooze = await this.computerCanSnooze({
+        timeoutMs: remForSnooze !== null ? Math.min(METADATA_CARD_TIMEOUT_MS, Math.max(50, remForSnooze)) : METADATA_CARD_TIMEOUT_MS
+      });
       if (canSnooze !== true) {
-        return { ok: false, kind: 'defer', status: canSnooze === null ? 'blocked' : 'unsupported', detail: canSnooze === null ? UNREACHED_LATER : OLD_COMPUTER_LATER };
+        return {
+          ok: false,
+          kind: 'defer',
+          status: canSnooze === null ? 'blocked' : 'unsupported',
+          ...(canSnooze === null ? { transportFailed: true } : {}),
+          detail: canSnooze === null ? UNREACHED_LATER : OLD_COMPUTER_LATER
+        };
       }
     }
     try {
-      const { actor: cardActor, actorVia: cardActorVia, ...cardBody } = input ?? {};
+      const { actor: cardActor, actorVia: cardActorVia, deadlineAt: rawDeadlineAt, signal: cardSignal, ...cardBody } = input ?? {};
+      const resolvedOp = String(intent?.op || cardBody?.op || '').trim().toLowerCase();
+      if (cardSignal?.aborted) {
+        return { ok: false, kind: resolvedOp || 'act', status: 'cancelled', cancelled: true, outcome: 'refused', detail: 'Card action cancelled before sending.' };
+      }
+      const defaultCardTimeout = METADATA_CARD_OPS.has(resolvedOp) ? METADATA_CARD_TIMEOUT_MS : DELIVERY_TIMEOUT_MS;
+      let requestTimeoutMs = defaultCardTimeout;
+      if (Number.isFinite(rawDeadlineAt)) {
+        const remainingMs = Math.floor(rawDeadlineAt - Date.now());
+        if (remainingMs <= 0) {
+          return {
+            ok: false,
+            kind: resolvedOp || 'act',
+            status: 'timed_out',
+            timedOut: true,
+            outcome: 'refused',
+            detail: 'Card action deadline expired before sending.'
+          };
+        }
+        requestTimeoutMs = Math.min(defaultCardTimeout, Math.max(50, remainingMs));
+      }
       const res = (await this.request('POST', `/fleet/api/cards/${encodeURIComponent(cardId)}/act`, cardBody, {
         actor: cardActor ?? null,
-        actorVia: cardActorVia ?? null
+        actorVia: cardActorVia ?? null,
+        timeoutMs: requestTimeoutMs
       })).result ?? null;
       if (res?.ok !== false) this.noteOwnerAck();
       if (res && typeof cardId === 'string') this.answerNotes.delete(cardId.replace(/^question:/, ''));
@@ -1394,9 +1613,21 @@ export class RemoteFleetSupervisor {
         // A merge, archive or other action the computer may have run (it
         // acknowledged the request, or the request timed out after reaching
         // it) is ambiguous: never treated as not done.
-        const mayHaveRun = error?.nodeAcknowledged === true || error?.uncertain === true || error?.timedOut === true;
+        const timedOut = error?.timedOut === true;
+        const transportFailed = timedOut || error?.kind === 'unreachable' || error?.reached === false;
+        const mayHaveRun = error?.nodeAcknowledged === true || error?.uncertain === true || timedOut;
         const outcome = toAgent ? delivery.outcome : (mayHaveRun ? 'ambiguous' : 'refused');
-        return { ok: false, kind, status: 'blocked', detail: delivery.detail, question, outcome, ...(toAgent ? { delivery } : {}) };
+        return {
+          ok: false,
+          kind,
+          status: 'blocked',
+          ...(timedOut ? { timedOut: true } : {}),
+          ...(transportFailed ? { transportFailed: true } : {}),
+          detail: delivery.detail,
+          question,
+          outcome,
+          ...(toAgent ? { delivery } : {})
+        };
       }
       if (!this.questionsAuthoritative) await this.request('GET', '/fleet/api/state').catch(() => {});
       if (this.questionsAuthoritative) this.state.lastError = null;

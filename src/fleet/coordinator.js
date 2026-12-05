@@ -2327,12 +2327,111 @@ export function selectBatchTargetCards(openCards, {
   return targets.slice(0, maxBatch);
 }
 
+export const METADATA_CARD_OPS = new Set(["dismiss", "defer", "veto", "preference", "open_chat"]);
+export const BATCH_METADATA_DEADLINE_MS = 30_000;
+export const BATCH_DELIVERY_DEADLINE_MS = 75_000;
+export const BATCH_METADATA_PER_CARD_MS = 10_000;
+export const BATCH_DELIVERY_PER_CARD_MS = 25_000;
+const BATCH_STOP_MARGIN_MS = 2_000;
+const BATCH_TRANSPORT_ERROR_RE = /\b(?:fleet computer (?:is )?(?:unavailable|offline|unreachable)|could not reach(?: the)? fleet computer|node (?:is )?(?:offline|disconnected|unavailable)|request to fleet computer timed out|econnrefused|ehostunreach|enetunreach)\b/i;
+
+export function isMetadataCardOp(card, op) {
+  const normOp = String(op ?? "").trim().toLowerCase();
+  if (METADATA_CARD_OPS.has(normOp)) return true;
+  if (normOp === "primary") {
+    return METADATA_CARD_OPS.has(String(card?.primaryAction?.op ?? "").trim().toLowerCase());
+  }
+  if (normOp === "secondary") {
+    return METADATA_CARD_OPS.has(String(card?.secondaryAction?.op ?? "").trim().toLowerCase());
+  }
+  return false;
+}
+
+export function isBatchTransportFailure(outcome) {
+  if (!outcome || outcome.ok !== false) return false;
+  if (outcome.transportFailed === true) return true;
+  if (outcome.status === "blocked" && typeof outcome.detail === "string" && BATCH_TRANSPORT_ERROR_RE.test(outcome.detail)) {
+    return true;
+  }
+  return false;
+}
+
+export async function runCardActionBounded(fn, { timeoutMs = null, isMetadata = false, signal = null } = {}) {
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      status: "cancelled",
+      cancelled: true,
+      detail: "Batch cancelled before acting on this card."
+    };
+  }
+  const capMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.max(1, Math.floor(timeoutMs)) : null;
+  let timer = null;
+  let onAbort = null;
+  const actionPromise = Promise.resolve().then(fn);
+  // Prevent unhandled rejections if timeout or abort settles the race first.
+  actionPromise.catch(() => {});
+  const racers = [actionPromise];
+  if (capMs != null) {
+    racers.push(new Promise((resolve) => {
+      timer = setTimeout(() => {
+        const secs = capMs >= 1000 ? `${Math.round(capMs / 1000)}s` : `${capMs}ms`;
+        resolve({
+          ok: false,
+          status: "timed_out",
+          timedOut: true,
+          outcome: isMetadata ? "refused" : "ambiguous",
+          detail: isMetadata
+            ? `Timed out after ${secs} waiting for card update.`
+            : `Timed out after ${secs} waiting for card action; it may still have run — check the card before retrying.`
+        });
+      }, capMs);
+    }));
+  }
+  if (signal && typeof signal.addEventListener === "function") {
+    racers.push(new Promise((resolve) => {
+      onAbort = () => resolve({
+        ok: false,
+        status: "cancelled",
+        cancelled: true,
+        detail: "Batch cancelled while acting on this card."
+      });
+      signal.addEventListener("abort", onAbort, { once: true });
+    }));
+  }
+  try {
+    return await Promise.race(racers);
+  } catch (err) {
+    const msg = String(err?.message ?? "Card action failed.");
+    const timedOut = err?.timedOut === true || /\b(?:timed out|timeout)\b/i.test(msg);
+    const transportFailed = timedOut
+      || err?.kind === "unreachable"
+      || err?.reached === false
+      || BATCH_TRANSPORT_ERROR_RE.test(msg);
+    return {
+      ok: false,
+      status: timedOut ? "timed_out" : "blocked",
+      ...(timedOut ? { timedOut: true } : {}),
+      ...(transportFailed ? { transportFailed: true } : {}),
+      detail: clampText(msg, 180)
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onAbort && signal && typeof signal.removeEventListener === "function") {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
 export async function batchActCards(supervisor, {
   op = null,
   filter = null,
   cardIds = null,
   value = null,
   deadlineAt = null,
+  perCardTimeoutMs = null,
+  signal = null,
+  actionSignal = null,
   actor = null,
   actorVia = null,
   maxCards = 25
@@ -2352,18 +2451,82 @@ export async function batchActCards(supervisor, {
     };
   }
 
+  const allMetadata = targets.every((card) => isMetadataCardOp(card, cardOp));
+  const nowMs = Date.now();
+  const defaultBudgetMs = allMetadata ? BATCH_METADATA_DEADLINE_MS : BATCH_DELIVERY_DEADLINE_MS;
+  const effectiveDeadlineAt = Number.isFinite(deadlineAt) ? deadlineAt : (nowMs + defaultBudgetMs);
+  const totalBudgetMs = Math.max(0, effectiveDeadlineAt - nowMs);
+  const stopMarginMs = Math.min(BATCH_STOP_MARGIN_MS, Math.floor(totalBudgetMs / 5));
+  const stopSignal = signal ?? actionSignal ?? null;
+  const inFlightSignal = actionSignal ?? signal ?? null;
+
   const results = [];
   let succeeded = 0;
   let halted = 0;
-  for (const card of targets) {
-    const outcome = await supervisor.actCard(card.id, {
-      op: cardOp,
-      ...(value != null ? { value } : {}),
-      ...(actor ? { actor } : {}),
-      ...(actorVia ? { actorVia } : {}),
-      deadlineAt
-    });
+  let attempted = 0;
+  let stoppedEarly = false;
+  let timedOut = false;
+  let transportFailed = false;
+  let cancelled = false;
+  let stopReason = null;
+  let consecutiveTimeouts = 0;
+
+  const pushRemaining = (startIdx, status, detail, flags = {}) => {
+    for (let j = startIdx; j < targets.length; j += 1) {
+      const rem = targets[j];
+      halted += 1;
+      results.push({
+        cardId: rem.id,
+        headline: clampText(rem.headline ?? rem.id, 100),
+        prRef: rem.prRef ?? null,
+        ok: false,
+        status,
+        ...flags,
+        detail
+      });
+    }
+  };
+
+  for (let i = 0; i < targets.length; i += 1) {
+    const card = targets[i];
+    if (stopSignal?.aborted) {
+      stoppedEarly = true;
+      cancelled = true;
+      stopReason = "Batch cancelled before completing remaining cards.";
+      pushRemaining(i, "cancelled", "Batch cancelled before acting on this card.", { cancelled: true });
+      break;
+    }
+    const remainingMs = effectiveDeadlineAt - Date.now();
+    if (remainingMs <= 0 || (i > 0 && remainingMs <= stopMarginMs)) {
+      stoppedEarly = true;
+      timedOut = true;
+      stopReason = "Batch time budget reached before completing remaining cards; retry remaining cards separately.";
+      pushRemaining(i, "timed_out", "Batch time budget reached before acting on this card.", { timedOut: true });
+      break;
+    }
+
+    const cardIsMetadata = isMetadataCardOp(card, cardOp);
+    const defaultCardCap = cardIsMetadata ? BATCH_METADATA_PER_CARD_MS : BATCH_DELIVERY_PER_CARD_MS;
+    const configuredCap = Number.isFinite(perCardTimeoutMs) && perCardTimeoutMs > 0 ? perCardTimeoutMs : defaultCardCap;
+    const cardCapMs = Math.max(1, Math.min(configuredCap, remainingMs));
+    const cardDeadlineAt = Date.now() + cardCapMs;
+
+    attempted += 1;
+    const outcome = await runCardActionBounded(
+      () => supervisor.actCard(card.id, {
+        op: cardOp,
+        ...(value != null ? { value } : {}),
+        ...(actor ? { actor } : {}),
+        ...(actorVia ? { actorVia } : {}),
+        ...(inFlightSignal ? { signal: inFlightSignal } : {}),
+        deadlineAt: cardDeadlineAt
+      }),
+      { timeoutMs: cardCapMs, isMetadata: cardIsMetadata, signal: inFlightSignal }
+    );
     const itemOk = Boolean(outcome && outcome.ok !== false);
+    const itemTimedOut = outcome?.timedOut === true || outcome?.status === "timed_out";
+    const itemCancelled = outcome?.cancelled === true || outcome?.status === "cancelled";
+    const itemTransportFailed = isBatchTransportFailure(outcome);
     if (itemOk) succeeded += 1;
     else halted += 1;
     results.push({
@@ -2372,17 +2535,60 @@ export async function batchActCards(supervisor, {
       prRef: card.prRef ?? null,
       ok: itemOk,
       status: outcome?.status ?? (outcome ? "done" : "closed"),
+      ...(itemTimedOut ? { timedOut: true } : {}),
+      ...(itemTransportFailed ? { transportFailed: true } : {}),
+      ...(itemCancelled ? { cancelled: true } : {}),
+      ...(outcome?.outcome ? { outcome: outcome.outcome } : {}),
       detail: clampText(outcome?.detail ?? "", 180) || null
     });
+
+    const hasMore = i + 1 < targets.length;
+    if (itemCancelled || stopSignal?.aborted) {
+      cancelled = true;
+      if (hasMore) {
+        stoppedEarly = true;
+        stopReason = "Batch cancelled before completing remaining cards.";
+        pushRemaining(i + 1, "cancelled", "Batch cancelled before acting on this card.", { cancelled: true });
+      }
+      break;
+    }
+    if (itemTransportFailed) {
+      transportFailed = true;
+      if (itemTimedOut) timedOut = true;
+      if (hasMore) {
+        stoppedEarly = true;
+        stopReason = clampText(outcome?.detail || "Fleet computer timed out or could not be reached.", 160);
+        pushRemaining(i + 1, "skipped", "Stopped batch early because the fleet computer timed out or could not be reached.", { transportFailed: true });
+      }
+      break;
+    }
+    if (itemTimedOut) {
+      timedOut = true;
+      consecutiveTimeouts += 1;
+      if (hasMore && (cardIsMetadata || consecutiveTimeouts >= 2)) {
+        stoppedEarly = true;
+        stopReason = "Stopped batch early after card action timeout; retry remaining cards individually.";
+        pushRemaining(i + 1, "skipped", "Stopped batch early after an earlier card timed out.", { timedOut: true });
+        break;
+      }
+    } else {
+      consecutiveTimeouts = 0;
+    }
   }
 
   return {
-    ok: halted === 0,
+    ok: halted === 0 && !stoppedEarly,
     op: cardOp,
     total: targets.length,
     succeeded,
     halted,
-    detail: `Processed ${targets.length} card${targets.length === 1 ? "" : "s"}: ${succeeded} succeeded${halted ? `, ${halted} halted` : ""}.`,
+    ...(stoppedEarly ? { stoppedEarly: true } : {}),
+    ...(timedOut ? { timedOut: true } : {}),
+    ...(transportFailed ? { transportFailed: true } : {}),
+    ...(cancelled ? { cancelled: true } : {}),
+    detail: stoppedEarly && stopReason
+      ? `Stopped early after ${attempted}/${targets.length} card${targets.length === 1 ? "" : "s"} (${succeeded} succeeded, ${halted} halted): ${stopReason}`
+      : `Processed ${targets.length} card${targets.length === 1 ? "" : "s"}: ${succeeded} succeeded${halted ? `, ${halted} halted` : ""}.`,
     results
   };
 }
