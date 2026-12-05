@@ -1929,6 +1929,20 @@ function sendPreview(message) {
 }
 
 // Pins the exact thread and text the owner approves.
+// The name a send card shows. A Paseo agent's own title is the chat the owner
+// knows; its workspace is named after whatever task first opened it (on
+// 2026-12-03 cards said "Send to Give each Bob user a personal inbox upkeep
+// loop" for the "BoB Native Mobile App" agent). The workspace, when it
+// differs, rides along so a request that names it still matches.
+// titleFirst: Paseo agents always; other sources keep their previous order
+// (the scan row's workspace, a thread detail's title).
+export function sendTargetNames(key, thread = {}, { titleFirst = String(key ?? "").startsWith("paseo:") } = {}) {
+  const title = typeof thread?.title === "string" ? thread.title.trim() : "";
+  const workspace = typeof thread?.workspace === "string" ? thread.workspace.trim() : "";
+  const name = clip((titleFirst ? title || workspace : workspace || title) || key, 80);
+  return { name, ...(titleFirst && workspace && clip(workspace, 80) !== name ? { workspace: clip(workspace, 80) } : {}) };
+}
+
 function fleetTarget(supervisor, args = {}) {
   const key = typeof args?.key === "string" ? args.key.trim() : "";
   // Exact text: only surrounding whitespace is dropped (the fleet computer
@@ -1940,18 +1954,18 @@ function fleetTarget(supervisor, args = {}) {
   const forwardImages = typeof args?.forwardImages === "boolean" ? { forwardImages: args.forwardImages } : {};
   const queueOpt = typeof args?.queue === "boolean" ? { queue: args.queue } : {};
   if (row) {
-    return { key, message, name: clip(row.workspace || row.title || key, 80), ...queueOpt, ...forwardImages };
+    return { key, message, ...sendTargetNames(key, row), ...queueOpt, ...forwardImages };
   }
   if (typeof supervisor.threadDetail === "function") {
     const detail = supervisor.threadDetail(key);
     if (detail && typeof detail.then === "function") {
       return detail.then((resolved) => {
         if (!resolved) throw new Error(`No fleet thread with key "${clip(key, KEY_MAX)}". Call fleet_status or fleet_search for the current keys.`);
-        return { key, message, name: clip(resolved.title || resolved.workspace || key, 80), ...queueOpt, ...forwardImages };
+        return { key, message, ...sendTargetNames(key, resolved, { titleFirst: true }), ...queueOpt, ...forwardImages };
       });
     }
     if (detail) {
-      return { key, message, name: clip(detail.title || detail.workspace || key, 80), ...queueOpt, ...forwardImages };
+      return { key, message, ...sendTargetNames(key, detail, { titleFirst: true }), ...queueOpt, ...forwardImages };
     }
   }
   throw new Error(`No fleet thread with key "${clip(key, KEY_MAX)}". Call fleet_status for the current keys.`);
