@@ -69,7 +69,13 @@ function matchNonConditionalResolution(line, regex) {
     const clausePrefix = prefix.split(/[.;!?\n]/).at(-1) ?? prefix;
     const suffix = s.slice(m.index + m[0].length, m.index + m[0].length + 80);
     const clauseSuffix = suffix.split(/[.;!?\n]/)[0] ?? suffix;
-    const conditionalBefore = /\b(?:when|once|until|if|before|will\s+(?:tell|notify|ping|let|report))\b/i.test(clausePrefix)
+    const nextPunct = s.slice(m.index + m[0].length).match(/[.;!?\n]/);
+    const endsWithQuestion = nextPunct?.[0] === "?";
+    const interrogativeBefore = /^\s*(?:is|are|was|were|has|have|had|did|do|does|can|could|will|would|should|whether)\b/i.test(clausePrefix)
+      || /\b(?:whether|asking\s+if|wondering\s+if|check(?:ing)?\s+if|verify(?:ing)?\s+if)\b/i.test(clausePrefix);
+    const conditionalBefore = endsWithQuestion
+      || interrogativeBefore
+      || /\b(?:when|once|until|if|before|will\s+(?:tell|notify|ping|let|report))\b/i.test(clausePrefix)
       || /\bafter\b[^,]*$/i.test(clausePrefix);
     let conditionalAfter = /^\s*,?\s*(?:(?:only\s+)?(?:once|when|if)\b|unless\b|pending\b|waiting\s+(?:on|for)\b)/i.test(clauseSuffix);
     if (!conditionalAfter) {

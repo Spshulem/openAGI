@@ -2910,4 +2910,69 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
   await wallSup.tick({ reason: "test" });
   assert.equal(wallDelivered.filter((d) => d.thread.key === wallQa.key && d.playbook === "unblock-dependency").length, 1, "disk recovery must resume QA even when sibling hits an unrelated EKS operator wall");
   assert.equal(wallSup.store.openQuestions().filter((q) => q.threadKey === wallQa.key).length, 0, "unrelated EKS operator wall must not be escalated onto the disk-freed QA session");
+
+  // 17. PR #462 Round 15 regression: interrogative recovery question ("Is BuildBot3 back online? Should I resume cleanup?")
+  //     must NOT count as cleanup-resolution evidence!
+  const qDir = makeTempDir(t, "openagi-r15-recovery-question-");
+  let qClock = Date.parse("2026-12-05T14:00:00.000Z");
+  const qDelivered = [];
+  const qQa = {
+    ...qaDiskFull,
+    key: "paseo:srv_mac.q_qa",
+    id: "q_qa",
+    lastAgentAt: new Date(qClock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(qClock - 10 * MIN).toISOString()
+  };
+  let qCleanup = {
+    ...cleanupSibling,
+    key: "paseo:srv_bb3.q_cleanup",
+    id: "q_cleanup",
+    agentStatus: "running",
+    lastAgentAt: new Date(qClock - 15 * MIN).toISOString(),
+    lastActivityAt: new Date(qClock - 2 * MIN).toISOString()
+  };
+  let qThreads = [qQa, qCleanup];
+  const qSup = new FleetSupervisor({
+    dataDir: qDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => qClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => qThreads,
+      executor: {
+        async deliver(args) { qDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => qSup.stop());
+  await qSup.tick({ reason: "test" });
+  assert.equal(qSup.blockerCoordinations.has(qQa.key), true);
+  qClock += 5 * MIN;
+  qCleanup = {
+    ...qCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(qClock - MIN).toISOString(),
+    lastActivityAt: new Date(qClock - MIN).toISOString(),
+    lastAgentText: "Is BuildBot3 back online? Should I resume cleanup?",
+    lastAgentFull: "Is BuildBot3 back online? Should I resume cleanup?"
+  };
+  qThreads = [qQa, qCleanup];
+  await qSup.tick({ reason: "test" });
+  assert.equal(qDelivered.filter((d) => d.thread.key === qQa.key && d.playbook === "unblock-dependency").length, 0, "interrogative 'Is BuildBot3 back online?' must not resume QA");
+  assert.equal(qSup.blockerCoordinations.has(qQa.key), true, "passive watch must remain active when cleanup sibling only asks a recovery question");
 });
