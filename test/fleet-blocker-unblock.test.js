@@ -2764,4 +2764,69 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
   spThreads = [spDep1, spDep2, spCleanup];
   await spSup.tick({ reason: "test" });
   assert.equal(spDelivered.filter((d) => d.playbook === "unblock-dependency").length, 2, "both dependents should resume once cleanup actually completes");
+
+  // 14. PR #462 Round 12 regression: unrelated recovery ("Main is now green. Should I continue disk cleanup?")
+  //     from a multi-workstream cleanup sibling must NOT release a disk-blocked dependent!
+  const unrelDir = makeTempDir(t, "openagi-r12-unrelated-recovery-");
+  let urClock = Date.parse("2026-12-05T12:00:00.000Z");
+  const urDelivered = [];
+  const urQa = {
+    ...qaDiskFull,
+    key: "paseo:srv_mac.ur_qa",
+    id: "ur_qa",
+    lastAgentAt: new Date(urClock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(urClock - 10 * MIN).toISOString()
+  };
+  let urCleanup = {
+    ...cleanupSibling,
+    key: "paseo:srv_bb3.ur_cleanup",
+    id: "ur_cleanup",
+    agentStatus: "running",
+    lastAgentAt: new Date(urClock - 15 * MIN).toISOString(),
+    lastActivityAt: new Date(urClock - 2 * MIN).toISOString()
+  };
+  let urThreads = [urQa, urCleanup];
+  const urSup = new FleetSupervisor({
+    dataDir: unrelDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => urClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => urThreads,
+      executor: {
+        async deliver(args) { urDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => urSup.stop());
+  await urSup.tick({ reason: "test" });
+  assert.equal(urSup.blockerCoordinations.has(urQa.key), true);
+  urClock += 5 * MIN;
+  urCleanup = {
+    ...urCleanup,
+    agentStatus: "idle",
+    lastAgentAt: new Date(urClock - MIN).toISOString(),
+    lastActivityAt: new Date(urClock - MIN).toISOString(),
+    lastAgentText: "Main is now green. Should I continue disk cleanup?",
+    lastAgentFull: "Main is now green. Should I continue disk cleanup?"
+  };
+  urThreads = [urQa, urCleanup];
+  await urSup.tick({ reason: "test" });
+  assert.equal(urDelivered.filter((d) => d.thread.key === urQa.key && d.playbook === "unblock-dependency").length, 0, "unrelated 'Main is now green.' must not release disk-blocked dependent");
+  assert.equal(urSup.blockerCoordinations.has(urQa.key), true, "passive watch must stay held when sibling only cleared an unrelated workstream");
 });

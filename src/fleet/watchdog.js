@@ -53,7 +53,7 @@ const DEPENDENCY_RESOLVED_RE = new RegExp([
   String.raw`\b(?:is\s+now\s+unblocked|repaired\s+(?:origin\/)?main|(?:upstream\s+|dependency\s+)?blocker\s+(?:is\s+|has\s+been\s+)?(?:resolved|cleared|fixed))\b`
 ].join("|"), "i");
 const HOST_CLEANUP_RESOLVED_RE = /\b(?:disk\s+(?:is\s+|has\s+been\s+)?(?:freed|cleared|reclaimed)|(?:disk\s+)?cleanup\s+(?:is\s+|has\s+)?(?:finished|completed|done)|(?:buildbot ?3|bb3|host)\s+(?:(?:now\s+has|is\s+up\s+to)\s+(?:[5-9]\d|\d{3,})\s*(?:gb|gib)\s+free|(?:is\s+|is\s+now\s+)?(?:taking\s+work\s+again|back\s+online|healthy\s+again))|queue\s+is\s+moving\s+again)\b/i;
-const HOST_OR_DISK_BLOCKER_RE = /\b(?:buildbot ?3|bb3|remote-dev|disk|cleanup|space|queue|host|50\s*gib)\b/i;
+const HOST_OR_DISK_BLOCKER_RE = /\b(?:buildbot ?3|bb3|remote-dev|disk|enospc|cleanup|space|queue|host|50\s*gib)\b/i;
 
 const PENDING_AFTER_CONDITION_RE = /\b(?:approv(?:es?|al)|confirm(?:s|ation)?|signs?\s*off|sign-?off|allows?|grants?|finish(?:es)?|completes?|clears?|frees?|runs?|applies?|apply|merges?|unblocks?|reclaims?|recovers?|resolves?|fixes?|fix|passes?|pass|succeeds?|succeed|gives?|says?|say|go[- ]?ahead|permission|review)\b/i;
 const COMPLETED_PAST_AFTER_RE = /\b(?:approved|confirmed|signed\s*off|allowed|granted|finished|completed|cleared|freed|ran|applied|merged|unblocked|reclaimed|recovered|resolved|fixed|passed|succeeded|gave|said|reviewed|was|were|had|did)\b/i;
@@ -94,19 +94,31 @@ function matchNonConditionalResolution(line, regex) {
 export function dependencyResolvedByLine(depLine, line) {
   const s = String(line ?? "");
   if (!s) return false;
+  const dep = String(depLine ?? "");
   const matchedGeneral = matchNonConditionalResolution(s, DEPENDENCY_RESOLVED_RE);
-  const isHostDiskBlocker = HOST_OR_DISK_BLOCKER_RE.test(String(depLine ?? ""));
+  const isHostDiskBlocker = HOST_OR_DISK_BLOCKER_RE.test(dep);
   const matchedHostCleanup = isHostDiskBlocker && matchNonConditionalResolution(s, HOST_CLEANUP_RESOLVED_RE);
   if (!matchedGeneral && !matchedHostCleanup) return false;
-  if (matchedHostCleanup && !matchedGeneral) return true;
+  if (matchedHostCleanup) return true;
+  const mentionsBlockerResolved = /\b(?:is\s+now\s+unblocked|(?:upstream|dependency|blocker)\b[^.!?\n]{0,30}\b(?:resolved|cleared|fixed|merged|unblocked))\b/i.test(s);
   const depPrNums = [...new Set([
-    ...[...String(depLine ?? "").matchAll(/#(\d{1,7})\b/g)].map((m) => m[1]),
-    ...[...String(depLine ?? "").matchAll(/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/(\d{1,7})\b/gi)].map((m) => m[1])
+    ...[...dep.matchAll(/#(\d{1,7})\b/g)].map((m) => m[1]),
+    ...[...dep.matchAll(/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/(\d{1,7})\b/gi)].map((m) => m[1])
   ])];
   if (depPrNums.length > 0) {
     const mentionsSamePr = depPrNums.some((num) => new RegExp(`(?:#${num}\\b|\\bpr\\s*#?${num}\\b|/pull/${num}\\b)`, "i").test(s));
-    const mentionsBlockerResolved = /\b(?:is\s+now\s+unblocked|(?:upstream|dependency|blocker)\b[^.!?\n]{0,30}\b(?:resolved|cleared|fixed|merged|unblocked))\b/i.test(s);
     return mentionsSamePr || mentionsBlockerResolved;
+  }
+  const depIsMain = /\b(?:(?:origin\/)?main|master|default\s+branch|red\s+main)\b/i.test(dep);
+  const depIsInfraIac = /\b(?:pulumi|terraform)\b/i.test(dep);
+  if (isHostDiskBlocker && !depIsMain && !depIsInfraIac) {
+    return mentionsBlockerResolved || HOST_OR_DISK_BLOCKER_RE.test(s);
+  }
+  if (depIsMain && !isHostDiskBlocker && !depIsInfraIac) {
+    return mentionsBlockerResolved || /\b(?:(?:origin\/)?main|master|default\s+branch|ci|workflow|pipeline)\b/i.test(s);
+  }
+  if (depIsInfraIac && !isHostDiskBlocker && !depIsMain) {
+    return mentionsBlockerResolved || /\b(?:pulumi|terraform|infra(?:structure)?|deploy(?:ment)?|eks|cluster|iam)\b/i.test(s);
   }
   return true;
 }

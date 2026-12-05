@@ -2056,7 +2056,8 @@ export class FleetSupervisor {
     const siblingReplyClearedBlocker = (watch, sibThread) => {
       const text = String(sibThread?.lastAgentFull || sibThread?.lastAgentTail || sibThread?.lastAgentText || "").trim();
       if (!text) return false;
-      const blockerHint = `${watch?.blockerSummary ?? ""} ${watch?.siblingLabel ?? ""}`;
+      const rawSummary = String(watch?.blockerSummary ?? "").trim();
+      const blockerHint = rawSummary || String(watch?.siblingLabel ?? "");
       return replyClearedDependencyWithoutRelapse(blockerHint, text);
     };
 
