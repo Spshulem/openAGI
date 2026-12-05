@@ -8028,6 +8028,9 @@ export class FleetSupervisor {
           if (attempt) attempt.actionId = mergedAction.id;
           let deployDelivery = null;
           if (effectiveOp === "merge_and_deploy") {
+            // One deploy request per attempt: a Merge & Deploy click that
+            // joins this attempt does not send a second one.
+            if (attempt) attempt.deploySent = true;
             const targetKey = card?.threadKey ?? question.threadKey ?? null;
             if (targetKey) {
               const deployPrompt = `Owner merged ${prRef}. Proceed with any post-merge deployment and live smoke verification in scope, and report back once healthy.`;
@@ -8102,7 +8105,36 @@ export class FleetSupervisor {
       });
       if (joined) {
         if (attempt?.actionId) this.store.updateAction(attempt.actionId, { clicks: attempt.clicks });
-        return this.joinedMergeResult(mergeResult?.kind ?? "merge", attempt, mergeResult);
+        const joinedResult = this.joinedMergeResult(mergeResult?.kind ?? "merge", attempt, mergeResult);
+        // A Merge & Deploy that joined a plain Merge: the GitHub merge stays
+        // one, and this click's post-merge deploy request still goes out
+        // (once per attempt) when that merge succeeded. A merge that did not
+        // succeed sends no deploy.
+        const mergedOk = mergeResult?.status === "merged" || mergeResult?.status === "already_merged";
+        if (effectiveOp === "merge_and_deploy" && mergedOk && attempt && !attempt.deploySent) {
+          attempt.deploySent = true;
+          const targetKey = card?.threadKey ?? question.threadKey ?? null;
+          let deployDelivery = null;
+          if (targetKey) {
+            const deployPrompt = `Owner merged ${prRef}. Proceed with any post-merge deployment and live smoke verification in scope, and report back once healthy.`;
+            const sent = await this.sendOwnerMessage(targetKey, deployPrompt, { deadlineAt });
+            deployDelivery = sent?.delivery ?? null;
+          }
+          this.store.recordAction({
+            kind: "pr-merge-deploy-request", playbook: `${cardActorBy === "owner" ? "owner" : "client"}-merge-deploy`,
+            threadKey: targetKey, questionId: question.id, prRef, by: cardActorBy,
+            status: ["sent", "queued"].includes(deployDelivery?.status) ? "done" : "blocked",
+            reason: deployDelivery ? `post-merge deploy request ${deployDelivery.status}` : "no coding session linked to send the deploy request to"
+          });
+          const deployNote = deployDelivery?.status === "sent"
+            ? " Notified coding session to run post-merge deploy & verification."
+            : deployDelivery?.status === "queued"
+              ? " Queued post-merge deploy & verification behind the coding session's active turn."
+              : ` Post-merge deploy request not sent (${deployDelivery?.detail ?? "no coding session is linked to this PR"}).`;
+          return { ...joinedResult, kind: "merge_and_deploy", detail: `${joinedResult.detail}${deployNote}`, ...(deployDelivery ? { deployDelivery } : {}),
+            ...(["sent", "queued"].includes(deployDelivery?.status) ? {} : { ok: false, status: "deploy_not_sent" }) };
+        }
+        return joinedResult;
       }
       return attempt ? { ...mergeResult, mergeAttempt: this.mergeAttempts.view(prRef) } : mergeResult;
     }

@@ -101,6 +101,9 @@ final class FleetConsumer: ObservableObject {
   private var hasSupervisor = false
   /// When each `stillSending` wait ends.
   private var sendingDeadline: [String: Date] = [:]
+  /// The `stillSending` waits that are a Merge or Admin Merge (not an
+  /// answer): the hub's attempt on the card says when they are over.
+  private var mergeWaits: Set<String> = []
   /// One follow-up refresh while a tick runs: a tick that throws never emits
   /// its "fleet" event, and `running` must not stick.
   private var runningRecheck: Task<Void, Never>?
@@ -249,6 +252,7 @@ final class FleetConsumer: ObservableObject {
       }
     } catch let error as URLError where error.code == .timedOut {
       markStillSending(id)
+      mergeWaits.insert(id)
       report(question, "Admin Merge is still running on the fleet computer. Its result will show on this card; don't confirm again.", isError: false)
       await refresh()
     } catch {
@@ -282,11 +286,31 @@ final class FleetConsumer: ObservableObject {
       report(question, note.text, isError: note.isError)
     } catch let error as URLError where error.code == .timedOut {
       markStillSending(id)
+      mergeWaits.insert(id)
       report(question, "Merge is still running on the fleet computer. Its result will show on this card; don't merge again.", isError: false)
       await refresh()
     } catch {
       report(question, "Couldn't reach the supervisor. Nothing was merged.", isError: true)
     }
+  }
+
+  /// A Merge or Admin Merge that timed out here and has since finished on
+  /// the hub (halted keeps its question open): stop waiting, re-enable the
+  /// card, and show the hub's outcome instead of "still running".
+  private func reconcileMergeWaits(_ state: FleetState) {
+    for id in mergeWaits {
+      // Its own card, or (duplicate cards collapse into one) the card for
+      // the same PR, which carries that PR's attempt.
+      let pr = state.questions.first(where: { $0.id == id })?.prRef?.lowercased()
+      let attempt = cardBriefs[id]?.mergeAttempt
+        ?? pr.flatMap { ref in cardBriefs.values.first(where: { $0.prRef?.lowercased() == ref && $0.mergeAttempt != nil })?.mergeAttempt }
+      guard let attempt, !attempt.isPending else { continue }
+      stillSending.remove(id)
+      sendingDeadline[id] = nil
+      mergeWaits.remove(id)
+      if let note = Self.mergeAttemptNote(attempt) { notes[id] = note } else { notes[id] = nil }
+    }
+    mergeWaits.formIntersection(stillSending)
   }
 
   /// A Merge or Admin Merge of this card's PR already running (from any
@@ -1274,6 +1298,7 @@ final class FleetConsumer: ObservableObject {
     }
     openQuestionIDs = Set(state.questions.map(\.id))
     cardBriefs = Dictionary(state.cards.map { ($0.questionKey, $0) }, uniquingKeysWith: { first, _ in first })
+    reconcileMergeWaits(state)
     reconcileQuestionItems(closed: oldQuestions.map(\.id).filter { !open.contains($0) })
     threads = state.threads
     activityEvents = state.activityEvents

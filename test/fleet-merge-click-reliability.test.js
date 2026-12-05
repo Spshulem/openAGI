@@ -423,3 +423,48 @@ test("with admin_when_owner_approves, failing CI is still never waived", async (
     t.cleanup();
   }
 });
+
+// Codex (#466): a Merge & Deploy that joins a plain Merge already running for
+// the PR keeps its deploy request. One GitHub merge, one deploy request (even
+// with two such clicks), and none when the merge did not succeed.
+test("a Merge & Deploy that joins a running plain Merge still sends its deploy request, once", async () => {
+  const gh = fakeGh();
+  const t = twoCards(gh);
+  try {
+    const deploys = [];
+    t.supervisor.sendOwnerMessage = async (key, message) => { deploys.push({ key, message }); return { delivery: { status: "sent" } }; };
+    gh.hold();
+    const plain = t.supervisor.actCard(t.ready.id, { op: "merge", actor: "owner" });
+    await new Promise((resolve) => setImmediate(resolve));
+    const withDeploy = [t.reconciled.id, t.ready.id].map((id) => t.supervisor.actCard(id, { op: "merge_and_deploy", actor: "owner" }));
+    await new Promise((resolve) => setImmediate(resolve));
+    gh.release();
+    const [first, ...joined] = await Promise.all([plain, ...withDeploy]);
+    assert.equal(gh.merges().length, 1, "one GitHub merge");
+    assert.equal(first.ok, true);
+    assert.equal(deploys.length, 1, "exactly one deploy request for the joined Merge & Deploy");
+    assert.match(deploys[0].message, /post-merge deployment/);
+    assert.ok(joined.some((r) => r.kind === "merge_and_deploy" && /deploy/.test(r.detail)), "the joined click says its deploy went out");
+    assert.equal(t.actions("pr-merge-deploy-request").length, 1, "logged once");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("a joined Merge & Deploy sends no deploy when the merge did not go through", async () => {
+  const gh = fakeGh({ view: { mergeStateStatus: "BLOCKED", reviewDecision: "REVIEW_REQUIRED" } });
+  const t = twoCards(gh);
+  try {
+    const deploys = [];
+    t.supervisor.sendOwnerMessage = async (key, message) => { deploys.push({ key, message }); return { delivery: { status: "sent" } }; };
+    const results = await Promise.all([
+      t.supervisor.actCard(t.ready.id, { op: "merge", actor: "owner" }),
+      t.supervisor.actCard(t.reconciled.id, { op: "merge_and_deploy", actor: "owner" })
+    ]);
+    assert.equal(gh.merges().length, 0);
+    assert.equal(deploys.length, 0, "no deploy request without a merge");
+    assert.ok(results.every((r) => r.ok === false));
+  } finally {
+    t.cleanup();
+  }
+});

@@ -148,6 +148,31 @@ final class FleetMergeClickTests: XCTestCase {
     XCTAssertTrue(note.text.contains("still running"))
   }
 
+  /// Codex (#466): a Merge that timed out here and then halted on the hub
+  /// (its question stays open) must not stay "still running" with the card's
+  /// buttons disabled until the five-minute wait ends.
+  func testATimedOutMergeShowsTheHubsHaltAndReenablesTheCard() async throws {
+    let consumer = try consumer(send: { _ in throw URLError(.timedOut) })
+    consumer.apply(try state())
+    let q = try XCTUnwrap(consumer.question("fq_m"))
+    await consumer.mergeCard(q)
+    XCTAssertTrue(consumer.stillSending.contains(q.id))
+    consumer.apply(try state(attempt: #"{"status":"halted","kind":"merge","detail":"acme/webapp#42 still needs the approving review its branch rules require."}"#))
+    XCTAssertFalse(consumer.stillSending.contains(q.id), "the card's buttons work again")
+    let note = try XCTUnwrap(consumer.notes[q.id])
+    XCTAssertTrue(note.isError)
+    XCTAssertTrue(note.text.contains("approving review"), "the hub's outcome replaces \"still running\"")
+  }
+
+  func testATimedOutMergeStillWaitsWhileTheHubIsRunningIt() async throws {
+    let consumer = try consumer(send: { _ in throw URLError(.timedOut) })
+    consumer.apply(try state())
+    let q = try XCTUnwrap(consumer.question("fq_m"))
+    await consumer.mergeCard(q)
+    consumer.apply(try state(attempt: #"{"status":"pending","kind":"merge","detail":"Merge of acme/webapp#42 is running."}"#))
+    XCTAssertTrue(consumer.stillSending.contains(q.id), "still running on the hub: keep waiting")
+  }
+
   // MARK: Outreach
 
   func testAnOutreachRefusalCarriesTheMainsReason() {
