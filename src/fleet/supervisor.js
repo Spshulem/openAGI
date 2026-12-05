@@ -21,7 +21,7 @@ import { readOrCreateIdentity } from "../node-registry.js";
 import { appendSharedThreadMessages } from "../shared-conversations.js";
 import { isSelfThread, isWatchOnlyThread, CARD_EXCLUSIONS, DEFAULTS, MODES, SUPERVISOR_PREFIX, THREAD_KINDS, UI_APPS, clampTail, deliveryOutcome, withDeliveryOutcome, clampTailLines, clampText, clampTextLines, linkUiHosts, openChatFor, parsePaseoThreadKey, parsePrRef, redactSecrets, resolveFleetConfig, runCommand, shortHash, uiTargetFor, prRefKey, UNCERTAIN_DELIVERY_RE } from "./contracts.js";
 import { WATCH_GROUPS, classifyThread, deliberateStop, liveWatch, mergeThreads, prReadiness, threadHealth, watchOf } from "./classify.js";
-import { diagnoseAgentBlocker, estimateExpectedCheckIn } from "./watchdog.js";
+import { dependencyResolvedByLine, diagnoseAgentBlocker, estimateExpectedCheckIn, replyClearedDependencyWithoutRelapse } from "./watchdog.js";
 import { extractBlockerSignals, findUnblockingSiblings, planBlockerUnblock } from "./blocker-unblock.js";
 import { createExecutor, isPresenceBlock } from "./executor.js";
 import { JUDGED_PLAYBOOKS, agentReply, createNudgeJudge } from "./judge.js";
@@ -1949,7 +1949,19 @@ export class FleetSupervisor {
     };
     const normalizeIndexedHit = (row) => {
       if (!row || typeof row !== "object") return null;
-      if (row.key) return row;
+      if (row.key) {
+        const audit = row.audit && typeof row.audit === "object" ? row.audit : null;
+        if (!audit) return row;
+        return {
+          ...row,
+          status: row.status ?? audit.status ?? null,
+          goal: row.goal ?? row.jobToBeDone ?? audit.goal ?? audit.jobToBeDone ?? null,
+          outcome: row.outcome || audit.outcome || "",
+          deliverables: Array.isArray(row.deliverables) && row.deliverables.length
+            ? row.deliverables
+            : (Array.isArray(audit.deliverables) ? audit.deliverables : [])
+        };
+      }
       const sid = String(row.sessionId ?? "").trim();
       if (!sid) return null;
       const snippet = String(row.snippet ?? "").replace(/<\/?mark>/gi, "").trim();
@@ -1982,7 +1994,7 @@ export class FleetSupervisor {
         const hybridQuery = clampText(redactSecrets(String(blockerText ?? "")), 240);
         if (hybridQuery) {
           try {
-            const res = await this.sessionIndex.searchHybrid(hybridQuery, { limit: 6, includeArchived: false });
+            const res = await this.sessionIndex.searchHybrid(hybridQuery, { limit: 8, includeArchived: true });
             pushNormalized(res?.results ?? []);
           } catch { /* best-effort */ }
         }
@@ -2038,9 +2050,50 @@ export class FleetSupervisor {
         if (k === threadKey && (a?.question?.kind === "completed" || a?.question?.kind === "open")) asks.splice(idx, 1);
       }
     };
+    const dropInfraBlockerAsk = (threadKey) => {
+      for (let idx = asks.length - 1; idx >= 0; idx -= 1) {
+        const a = asks[idx];
+        const k = a?.threadKey ?? a?.question?.threadKey ?? null;
+        if (k === threadKey && a?.question?.kind === "infra") asks.splice(idx, 1);
+      }
+      if (!asks.some((a) => (a?.threadKey ?? a?.question?.threadKey) === threadKey)) {
+        askedThreadKeys.delete(threadKey);
+      }
+    };
+    const siblingReplyClearedBlocker = (watch, sibThread) => {
+      const text = String(sibThread?.lastAgentFull || sibThread?.lastAgentTail || sibThread?.lastAgentText || "").trim();
+      if (!text) return false;
+      const rawSummary = String(watch?.blockerSummary ?? "").trim();
+      const blockerHint = rawSummary || String(watch?.siblingLabel ?? "");
+      return replyClearedDependencyWithoutRelapse(blockerHint, text);
+    };
 
     // 1. Reconcile active sibling unblock watches (and deferred sends to busy siblings).
     const itemByKey = new Map(items.filter((it) => it?.thread?.key).map((it) => [it.thread.key, it]));
+    const waitingDependentsBySibling = new Map();
+    const noteWaitingDependent = (siblingKey, blockedLabel) => {
+      if (!siblingKey || !blockedLabel) return;
+      let set = waitingDependentsBySibling.get(siblingKey);
+      if (!set) { set = new Set(); waitingDependentsBySibling.set(siblingKey, set); }
+      set.add(blockedLabel);
+    };
+    const isSiblingBlockedOnOwner = (sibThread) => {
+      if (!sibThread) return false;
+      const sibItem = itemByKey.get(sibThread.key) ?? null;
+      const sibStatus = String(sibThread.agentStatus ?? "").toLowerCase();
+      return Boolean(
+        sibThread.meta?.blockedOnOwner === true
+        || sibItem?.classified?.state === "needs-human"
+        || sibStatus === "waiting"
+      );
+    };
+    const hasOpenOwnerAskFor = (threadKey) => {
+      if (!threadKey) return false;
+      if (asks.some((a) => (a?.threadKey ?? a?.question?.threadKey) === threadKey && a?.question?.kind !== "completed" && a?.question?.kind !== "open")) {
+        return true;
+      }
+      return (this.store?.openQuestions?.() ?? []).some((q) => q?.threadKey === threadKey && q?.kind !== "completed" && q?.kind !== "open");
+    };
     for (const [blockedKey, watch] of [...this.blockerCoordinations.entries()]) {
       const blockedThread = byKey.get(blockedKey) ?? this.knownThreads.get(blockedKey) ?? null;
       const blockedItem = itemByKey.get(blockedKey) ?? null;
@@ -2058,6 +2111,9 @@ export class FleetSupervisor {
         || blockedPrSettledAfter;
       if (blockedWorkDone || started >= watch.expiresAt) {
         this.blockerCoordinations.delete(blockedKey);
+        if (blockedWorkDone) {
+          suppressDependencyNudge(blockedKey, "wait", "blocked work or PR already settled");
+        }
         continue;
       }
       const blockedStatus = String(blockedThread.agentStatus ?? "").toLowerCase();
@@ -2143,12 +2199,33 @@ export class FleetSupervisor {
         continue;
       }
 
-      const siblingReplyMs = Date.parse(siblingThread.lastAgentAt ?? siblingThread.lastActivityAt ?? "") || 0;
-      if (siblingStatus === "running" || siblingReplyMs <= watch.startedAt) continue;
-
+      const siblingItem = itemByKey.get(siblingThread.key) ?? null;
       const siblingDiag = diagnoseAgentBlocker(siblingThread, { now: started, limits: config.limits });
       const blockedLabel = clampText(redactSecrets(blockedThread.title || blockedThread.workspace || blockedKey), 72);
-      if (siblingDiag?.kind === "owner-wall") {
+      const siblingReplyMs = Date.parse(siblingThread.lastAgentAt ?? siblingThread.lastActivityAt ?? "") || 0;
+      const siblingStillBusyOrBlocked = Boolean(
+        siblingStatus === "running"
+        || siblingStatus === "waiting"
+        || siblingThread.meta?.blockedOnOwner === true
+        || siblingItem?.classified?.state === "needs-human"
+        || siblingItem?.classified?.state === "infra-blocked"
+        || siblingItem?.classified?.state === "waiting-ci"
+        || siblingDiag?.kind === "dependency-blocker"
+        || (watch.passiveWatch && !siblingReplyClearedBlocker(watch, siblingThread))
+      );
+      if (siblingReplyMs <= watch.startedAt) {
+        if (isSiblingBlockedOnOwner(siblingThread)) {
+          noteWaitingDependent(siblingThread.key, blockedLabel);
+        }
+        dropPassiveCompletionAsk(blockedKey);
+        suppressDependencyNudge(blockedKey, "wait", `waiting for sibling ${watch.siblingLabel} to unblock dependency`);
+        continue;
+      }
+      const siblingClearedWatchedBlocker = siblingStatus !== "running"
+        && siblingStatus !== "waiting"
+        && siblingThread.meta?.blockedOnOwner !== true
+        && siblingReplyClearedBlocker(watch, siblingThread);
+      if (siblingDiag?.kind === "owner-wall" && !siblingClearedWatchedBlocker) {
         this.blockerCoordinations.delete(blockedKey);
         const wallEpisode = shortHash(String(siblingThread.lastAgentAt || blockedThread.lastAgentAt || siblingDiag.summary || ""));
         const wallQuestion = {
@@ -2183,12 +2260,21 @@ export class FleetSupervisor {
         suppressDependencyNudge(blockedKey, "ask-user", `sibling ${watch.siblingLabel} confirmed operator wall`, wallQuestion);
         continue;
       }
+      if (siblingStillBusyOrBlocked && !siblingClearedWatchedBlocker) {
+        if (isSiblingBlockedOnOwner(siblingThread)) {
+          noteWaitingDependent(siblingThread.key, blockedLabel);
+        }
+        dropPassiveCompletionAsk(blockedKey);
+        dropInfraBlockerAsk(blockedKey);
+        suppressDependencyNudge(blockedKey, "wait", `waiting for sibling ${watch.siblingLabel} (still working or awaiting owner approval)`);
+        continue;
+      }
       const canAutoResumeBlocked = !blockedThread.watchOnly
         && !blockedThread.meta?.watchOnly
         && !this.store.mutedUntil(blockedKey)
         && allowsAutonomousPaseoAction(blockedThread, config);
       const resumeRoute = canAutoResumeBlocked ? chooseRoute(blockedThread, "auto", this.lastDelivery) : null;
-      if (!resumeRoute) {
+      if (!resumeRoute || this.mode !== "auto") {
         this.blockerCoordinations.delete(blockedKey);
         const safeSibling = clampText(redactSecrets(watch.siblingLabel || watch.siblingThreadKey), 72);
         const blockedLabel = clampText(redactSecrets(blockedThread.title || blockedThread.workspace || blockedKey), 72);
@@ -2199,7 +2285,11 @@ export class FleetSupervisor {
           prRef: blockedThread.prRefs?.[0] ?? null,
           title: `${blockedLabel}: ${safeSibling} responded on blocker. Resume session?`,
           body: clampText(
-            redactSecrets(`Related session "${safeSibling}" posted an update on the blocking dependency, but "${blockedLabel}" cannot be messaged automatically. Open/resume it in its app to continue.`),
+            redactSecrets(
+              this.mode !== "auto" && resumeRoute
+                ? `Related session "${safeSibling}" posted an update on the blocking dependency. Supervisor is in ${this.mode} mode — resume "${blockedLabel}" to continue.`
+                : `Related session "${safeSibling}" posted an update on the blocking dependency, but "${blockedLabel}" cannot be messaged automatically. Open/resume it in its app to continue.`
+            ),
             config.limits.bodyMax
           ),
           options: ["opened", "later"],
@@ -2212,16 +2302,19 @@ export class FleetSupervisor {
           }
         };
         dropPassiveCompletionAsk(blockedKey);
+        dropInfraBlockerAsk(blockedKey);
+        this.blockerCoordinationHistory.set(`${blockedKey}|${watch.siblingThreadKey}|${watch.blockerFingerprint}|resolved:${siblingThread.lastAgentAt ?? ""}`, started);
         asks.push({ threadKey: blockedKey, action: "ask-user", playbook: null, question: resumedNotice });
         askedThreadKeys.add(blockedKey);
         suppressDependencyNudge(blockedKey, "ask-user", `sibling ${safeSibling} replied; blocked session needs manual resume`, resumedNotice);
         continue;
       }
       const uiKey = resumeRoute === "computer-use" ? uiTargetFor(blockedThread)?.targetKey ?? null : null;
-      if (this.mode !== "auto" || sends >= config.limits.maxSendsPerTick || (deferUi && resumeRoute === "computer-use") || (uiKey && typedInto.has(uiKey))) {
+      if (sends >= config.limits.maxSendsPerTick || (deferUi && resumeRoute === "computer-use") || (uiKey && typedInto.has(uiKey))) {
         // Retain the watch until a send slot is available so the blocked session
         // gets resumed on the next tick instead of falling through to a stale alert.
         dropPassiveCompletionAsk(blockedKey);
+        dropInfraBlockerAsk(blockedKey);
         suppressDependencyNudge(blockedKey, "wait", `deferring resume after sibling ${watch.siblingLabel} replied until send budget is available`);
         continue;
       }
@@ -2236,6 +2329,7 @@ export class FleetSupervisor {
         });
         if (delivery?.status === "sent") {
           this.blockerCoordinations.delete(blockedKey);
+          this.blockerCoordinationHistory.set(`${blockedKey}|${watch.siblingThreadKey}|${watch.blockerFingerprint}|resolved:${siblingThread.lastAgentAt ?? ""}`, started);
           sends += 1;
           attempted.add(blockedKey);
           if (uiKey) typedInto.add(uiKey);
@@ -2255,13 +2349,16 @@ export class FleetSupervisor {
             at: new Date(started).toISOString()
           });
           dropPassiveCompletionAsk(blockedKey);
+          dropInfraBlockerAsk(blockedKey);
           suppressDependencyNudge(blockedKey, "wait", `resumed after sibling ${safeSibling} responded`);
         } else {
           dropPassiveCompletionAsk(blockedKey);
+          dropInfraBlockerAsk(blockedKey);
           suppressDependencyNudge(blockedKey, "wait", `deferring resume after sibling ${safeSibling} replied`);
         }
       } catch {
         dropPassiveCompletionAsk(blockedKey);
+        dropInfraBlockerAsk(blockedKey);
         suppressDependencyNudge(blockedKey, "wait", `retrying resume after sibling ${safeSibling} replied`);
       }
     }
@@ -2285,11 +2382,23 @@ export class FleetSupervisor {
       seenCoordKeys.add(d.threadKey);
       coordTargets.push({ blockedKey: d.threadKey, decisionIdx: idx, decision: d });
     }
+    const isPrSettledForEpisode = (prObj, threadObj, itemObj) => {
+      if (itemObj?.classified?.state === "done") return true;
+      if (!prObj || (prObj.state !== "MERGED" && prObj.state !== "CLOSED")) return false;
+      const settledMs = Date.parse(prObj.mergedAt ?? prObj.closedAt ?? "") || 0;
+      const episodeMs = Date.parse(threadObj?.lastAgentAt ?? "") || 0;
+      if (settledMs === 0 || episodeMs === 0) return true;
+      return settledMs >= episodeMs;
+    };
     for (const item of items) {
       const blockedThread = item?.thread;
       const blockedKey = blockedThread?.key;
-      if (!blockedKey || seenCoordKeys.has(blockedKey)) continue;
-      if (item?.classified?.snag?.kind !== "dependency-blocker") continue;
+      if (!blockedKey || seenCoordKeys.has(blockedKey) || attempted.has(blockedKey)) continue;
+      if (isPrSettledForEpisode(item?.pr, blockedThread, item)) continue;
+      const isDependencySnag = item?.classified?.snag?.kind === "dependency-blocker";
+      const isManagedInfraBlocked = item?.classified?.state === "infra-blocked"
+        && (item?.classified?.infraKind === "bb3" || item?.classified?.infraKind === "disk-full");
+      if (!isDependencySnag && !isManagedInfraBlocked) continue;
       if (blockedThread.archived || blockedThread.excluded || blockedThread.watchOnly || blockedThread.meta?.watchOnly) continue;
       if (this.store.mutedUntil(blockedKey)) continue;
       if (siblingOwnerHoldReason(blockedThread)) continue;
@@ -2297,18 +2406,21 @@ export class FleetSupervisor {
       const existingDecision = decisionIdx >= 0 ? decisions[decisionIdx] : null;
       const eligibleWithoutNudge = !existingDecision
         || existingDecision.action === "none"
+        || (isManagedInfraBlocked && existingDecision.action === "wait" && !existingDecision.playbook)
+        || (isManagedInfraBlocked && existingDecision.action === "ask-user" && existingDecision.question?.kind === "infra")
         || (existingDecision.action === "ask-user" && existingDecision.question?.kind === "open");
       if (!eligibleWithoutNudge) continue;
       seenCoordKeys.add(blockedKey);
       coordTargets.push({
         blockedKey,
         decisionIdx,
+        isInfraBlocked: isManagedInfraBlocked && !isDependencySnag,
         decision: existingDecision ?? {
           threadKey: blockedKey,
           state: item.classified?.state ?? "snag",
           action: "none",
           playbook: null,
-          reason: item.classified.snag.summary ?? "blocked on external dependency"
+          reason: item.classified?.snag?.summary ?? item.classified?.reason ?? "blocked on external dependency"
         }
       });
     }
@@ -2317,10 +2429,13 @@ export class FleetSupervisor {
       else decisions.push(nextDecision);
     };
 
-    for (const { blockedKey, decisionIdx, decision } of coordTargets) {
+    for (const { blockedKey, decisionIdx, decision, isInfraBlocked = false } of coordTargets) {
       // Only skip if an actionable (non-completed, non-generic-open) owner ask or precedent nudge already handled this thread.
       const hasActionableAsk = asks.some(
-        (a) => (a?.threadKey ?? a?.question?.threadKey) === blockedKey && a?.question?.kind !== "completed" && a?.question?.kind !== "open"
+        (a) => (a?.threadKey ?? a?.question?.threadKey) === blockedKey
+          && a?.question?.kind !== "completed"
+          && a?.question?.kind !== "open"
+          && !(isInfraBlocked && a?.question?.kind === "infra")
       );
       const hasPrecedentNudge = decisions.some(
         (d) => d?.threadKey === blockedKey && d.action === "nudge" && String(d.playbook ?? "").startsWith("precedent:")
@@ -2331,6 +2446,9 @@ export class FleetSupervisor {
       const activeWatch = this.blockerCoordinations.get(blockedKey);
       if (activeWatch && started < activeWatch.expiresAt) {
         dropPassiveCompletionAsk(blockedKey);
+        if (isInfraBlocked || itemByKey.get(blockedKey)?.classified?.state === "infra-blocked") {
+          dropInfraBlockerAsk(blockedKey);
+        }
         writeDecision(decisionIdx, {
           ...decision,
           action: "wait",
@@ -2343,7 +2461,19 @@ export class FleetSupervisor {
 
       const item = itemByKey.get(blockedKey);
       const itemPr = item?.pr ?? (blockedThread.prRefs?.[0] ? prs.get(blockedThread.prRefs[0]) ?? null : null);
-      const diagnosis = item?.classified?.snag ?? diagnoseAgentBlocker(blockedThread, { pr: itemPr, now: started, limits: config.limits });
+      if (isPrSettledForEpisode(itemPr, blockedThread, item)) {
+        suppressDependencyNudge(blockedKey, "wait", "blocked work or PR already settled");
+        continue;
+      }
+      const diagnosis = item?.classified?.snag
+        ?? (isInfraBlocked
+          ? {
+              kind: "dependency-blocker",
+              subkind: "shared-infra",
+              snagLabel: item?.classified?.infraKind === "bb3" ? "BuildBot3 host/disk blocker" : "disk full",
+              summary: clampText(redactSecrets(blockedThread.lastAgentText || decision.reason || "Blocked on shared infrastructure."), 240)
+            }
+          : diagnoseAgentBlocker(blockedThread, { pr: itemPr, now: started, limits: config.limits }));
       const blockerText = blockedThread.lastAgentFull || blockedThread.lastAgentTail || blockedThread.lastAgentText || diagnosis?.summary || decision.reason || "";
       const preSignals = extractBlockerSignals(blockerText, { thread: blockedThread, pr: itemPr });
       const indexedSessions = await indexedCandidatesFor(blockerText, preSignals);
@@ -2367,6 +2497,7 @@ export class FleetSupervisor {
         const eligible = Boolean(
           sibThread
           && !siblingOwnerHoldReason(sibThread)
+          && !isSiblingBlockedOnOwner(sibThread)
           && !sibThread.watchOnly
           && !sibThread.meta?.watchOnly
           && !this.store.mutedUntil(sibThread.key)
@@ -2387,12 +2518,250 @@ export class FleetSupervisor {
         siblings,
         signals,
         precedents,
+        indexedSessions,
         alreadyCoordinated
       });
 
       let delegated = false;
+      const topSiblingThread = targetSibling ? (byKey.get(targetSibling.threadKey) ?? this.knownThreads.get(targetSibling.threadKey) ?? null) : null;
+      const topSiblingStatus = String(topSiblingThread?.agentStatus ?? "").toLowerCase();
+      const topSiblingBlockedOnOwner = isSiblingBlockedOnOwner(topSiblingThread);
+      const topSiblingActive = topSiblingStatus === "running" || topSiblingStatus === "waiting";
+      const blockedLabel = clampText(redactSecrets(blockedThread.title || blockedThread.workspace || blockedKey), 72);
+
+      const blockedLastAgentMs = Date.parse(blockedThread.lastAgentAt ?? "") || 0;
+      const topSiblingLastAgentMs = Date.parse(topSiblingThread?.lastAgentAt ?? "") || 0;
+      const probeWatch = {
+        blockedThreadKey: blockedKey,
+        siblingThreadKey: topSiblingThread?.key ?? null,
+        siblingLabel: targetSibling?.label ?? topSiblingThread?.title ?? topSiblingThread?.key ?? "sibling",
+        blockerFingerprint: signals.fingerprint,
+        blockerSummary: clampText(redactSecrets(diagnosis?.summary || decision.reason || ""), 220)
+      };
+      const alreadyResumedKey = `${blockedKey}|${topSiblingThread?.key ?? ""}|${signals.fingerprint}|resolved:${topSiblingThread?.lastAgentAt ?? ""}`;
+      const alreadyResumedForReply = Boolean(this.blockerCoordinationHistory.get(alreadyResumedKey));
+      const siblingAlreadyResolved = Boolean(
+        !plan.redLineBlocked
+        && !plan.ownerWall
+        && targetSibling
+        && topSiblingThread
+        && !topSiblingActive
+        && topSiblingThread.meta?.blockedOnOwner !== true
+        && (topSiblingLastAgentMs === 0 || blockedLastAgentMs === 0 || topSiblingLastAgentMs >= blockedLastAgentMs)
+        && siblingReplyClearedBlocker(probeWatch, topSiblingThread)
+      );
+
+      // If the owning sibling has ALREADY reported clearing the blocker before
+      // this first coordination tick (or after a supervisor restart), resume or
+      // surface manual continuation immediately instead of attaching a stale watch!
+      if (siblingAlreadyResolved) {
+        delegated = true;
+        if (alreadyResumedForReply) {
+          dropPassiveCompletionAsk(blockedKey);
+          dropInfraBlockerAsk(blockedKey);
+          writeDecision(decisionIdx, {
+            ...decision,
+            action: "wait",
+            playbook: null,
+            message: null,
+            reason: `already resumed after sibling ${probeWatch.siblingLabel} cleared blocker`
+          });
+        } else {
+        const canAutoResumeBlocked = !blockedThread.watchOnly
+          && !blockedThread.meta?.watchOnly
+          && !this.store.mutedUntil(blockedKey)
+          && allowsAutonomousPaseoAction(blockedThread, config);
+        const resumeRoute = canAutoResumeBlocked ? chooseRoute(blockedThread, "auto", this.lastDelivery) : null;
+        const safeSibling = clampText(redactSecrets(probeWatch.siblingLabel), 72);
+        if (!resumeRoute || this.mode !== "auto") {
+          const resumedNotice = {
+            kind: "agent-ask",
+            dedupeKey: `blocker-resumed:${blockedKey}:${probeWatch.blockerFingerprint}:${shortHash(String(topSiblingThread.lastAgentAt || started))}`,
+            threadKey: blockedKey,
+            prRef: blockedThread.prRefs?.[0] ?? null,
+            title: `${blockedLabel}: ${safeSibling} responded on blocker. Resume session?`,
+            body: clampText(
+              redactSecrets(
+                this.mode !== "auto" && resumeRoute
+                  ? `Related session "${safeSibling}" already reported clearing the blocking dependency. Supervisor is in ${this.mode} mode — resume "${blockedLabel}" to continue.`
+                  : `Related session "${safeSibling}" already reported clearing the blocking dependency, but "${blockedLabel}" cannot be messaged automatically. Open/resume it in its app to continue.`
+              ),
+              config.limits.bodyMax
+            ),
+            options: ["opened", "later"],
+            meta: {
+              wall: "true",
+              ownerBlocker: "true",
+              blockerKind: "dependency-unblocked-manual-resume",
+              siblingThreadKey: topSiblingThread.key,
+              siblingLabel: probeWatch.siblingLabel
+            }
+          };
+          dropPassiveCompletionAsk(blockedKey);
+          dropInfraBlockerAsk(blockedKey);
+          this.blockerCoordinationHistory.set(alreadyResumedKey, started);
+          asks.push({ threadKey: blockedKey, action: "ask-user", playbook: null, question: resumedNotice });
+          askedThreadKeys.add(blockedKey);
+          writeDecision(decisionIdx, {
+            ...decision,
+            action: "ask-user",
+            playbook: null,
+            message: null,
+            question: resumedNotice,
+            reason: `sibling ${safeSibling} already cleared blocker; blocked session needs manual resume`
+          });
+        } else {
+          const uiKey = resumeRoute === "computer-use" ? uiTargetFor(blockedThread)?.targetKey ?? null : null;
+          if (sends >= config.limits.maxSendsPerTick || (deferUi && resumeRoute === "computer-use") || (uiKey && typedInto.has(uiKey))) {
+            // Defer resume cleanly to the next tick by setting startedAt BEFORE the sibling's reply!
+            const preReplyTs = topSiblingLastAgentMs > 0 ? Math.max(0, topSiblingLastAgentMs - 1000) : Math.max(0, started - 1000);
+            this.blockerCoordinations.set(blockedKey, {
+              ...probeWatch,
+              pendingSiblingSend: false,
+              passiveWatch: true,
+              startedAt: preReplyTs,
+              blockedBaselineAt: started,
+              expiresAt: started + WATCH_TTL_MS
+            });
+            dropPassiveCompletionAsk(blockedKey);
+            dropInfraBlockerAsk(blockedKey);
+            writeDecision(decisionIdx, {
+              ...decision,
+              action: "wait",
+              playbook: null,
+              message: null,
+              reason: `deferring resume after sibling ${safeSibling} cleared blocker until send budget is available`
+            });
+          } else {
+            const resumeMsg = `${SUPERVISOR_PREFIX} Related session "${safeSibling}" posted an update on your blocking dependency. Re-check whether you are now unblocked and continue; if an operator or owner step is still required, reply with \`Blocked on: <exact minimal owner step>\` so OpenAGI alerts the owner immediately.`;
+            try {
+              const delivery = await this.executor.deliver({
+                thread: blockedThread,
+                message: resumeMsg,
+                route: resumeRoute,
+                playbook: "unblock-dependency"
+              });
+              if (delivery?.status === "sent") {
+                sends += 1;
+                attempted.add(blockedKey);
+                this.blockerCoordinationHistory.set(alreadyResumedKey, started);
+                if (uiKey) typedInto.add(uiKey);
+                this.store.recordNudge(blockedKey, {
+                  playbook: "unblock-dependency",
+                  route: delivery.route ?? resumeRoute,
+                  status: "sent",
+                  ...certaintyOf(delivery)
+                });
+                this.store.recordAction({
+                  kind: "nudge",
+                  playbook: "unblock-dependency",
+                  threadKey: blockedKey,
+                  route: delivery.route ?? resumeRoute,
+                  status: "sent",
+                  reason: clampText(`resumed after sibling ${safeSibling} already cleared blocker`, 240),
+                  at: new Date(started).toISOString()
+                });
+                dropPassiveCompletionAsk(blockedKey);
+                dropInfraBlockerAsk(blockedKey);
+                writeDecision(decisionIdx, {
+                  ...decision,
+                  action: "wait",
+                  playbook: null,
+                  message: null,
+                  reason: `resumed after sibling ${safeSibling} already cleared blocker`
+                });
+              } else {
+                const preReplyTs = topSiblingLastAgentMs > 0 ? Math.max(0, topSiblingLastAgentMs - 1000) : Math.max(0, started - 1000);
+                this.blockerCoordinations.set(blockedKey, {
+                  ...probeWatch,
+                  pendingSiblingSend: false,
+                  passiveWatch: true,
+                  startedAt: preReplyTs,
+                  blockedBaselineAt: started,
+                  expiresAt: started + WATCH_TTL_MS
+                });
+                dropPassiveCompletionAsk(blockedKey);
+                dropInfraBlockerAsk(blockedKey);
+                writeDecision(decisionIdx, {
+                  ...decision,
+                  action: "wait",
+                  playbook: null,
+                  message: null,
+                  reason: `deferring resume after sibling ${safeSibling} cleared blocker`
+                });
+              }
+            } catch {
+              const preReplyTs = topSiblingLastAgentMs > 0 ? Math.max(0, topSiblingLastAgentMs - 1000) : Math.max(0, started - 1000);
+              this.blockerCoordinations.set(blockedKey, {
+                ...probeWatch,
+                pendingSiblingSend: false,
+                passiveWatch: true,
+                startedAt: preReplyTs,
+                blockedBaselineAt: started,
+                expiresAt: started + WATCH_TTL_MS
+              });
+              dropPassiveCompletionAsk(blockedKey);
+              dropInfraBlockerAsk(blockedKey);
+              writeDecision(decisionIdx, {
+                ...decision,
+                action: "wait",
+                playbook: null,
+                message: null,
+                reason: `retrying resume after sibling ${safeSibling} cleared blocker`
+              });
+            }
+          }
+        }
+        }
+      }
+
+      // If the blocked session explicitly handed off to a sibling (or is infra-blocked)
+      // and that owning sibling is already actively working OR paused on an owner
+      // prompt, attach a passive watch so this session auto-resumes once the sibling
+      // clears the blocker — instead of sending blind keep-alives or duplicate alerts.
       if (
-        plan.strategy === "delegate_sibling"
+        !delegated
+        && !plan.redLineBlocked
+        && !plan.ownerWall
+        && targetSibling
+        && topSiblingThread
+        && (
+          (topSiblingActive && (signals.waitingOnSibling || isInfraBlocked))
+          || (topSiblingBlockedOnOwner && (signals.waitingOnSibling || isInfraBlocked || hasOpenOwnerAskFor(topSiblingThread.key)))
+        )
+      ) {
+        delegated = true;
+        this.blockerCoordinations.set(blockedKey, {
+          blockedThreadKey: blockedKey,
+          siblingThreadKey: topSiblingThread.key,
+          siblingLabel: targetSibling.label,
+          blockerFingerprint: signals.fingerprint,
+          blockerSummary: clampText(redactSecrets(diagnosis?.summary || decision.reason || ""), 220),
+          pendingSiblingSend: false,
+          passiveWatch: true,
+          startedAt: started,
+          blockedBaselineAt: started,
+          expiresAt: started + WATCH_TTL_MS
+        });
+        if (topSiblingBlockedOnOwner) {
+          noteWaitingDependent(topSiblingThread.key, blockedLabel);
+        }
+        dropPassiveCompletionAsk(blockedKey);
+        if (isInfraBlocked) dropInfraBlockerAsk(blockedKey);
+        writeDecision(decisionIdx, {
+          ...decision,
+          action: "wait",
+          playbook: null,
+          message: null,
+          reason: topSiblingBlockedOnOwner
+            ? `waiting for sibling ${targetSibling.label} (needs owner action; will auto-resume once cleared)`
+            : `watching active sibling ${targetSibling.label} to auto-resume once unblocked`
+        });
+      }
+
+      if (
+        !delegated
+        && plan.strategy === "delegate_sibling"
         && this.mode === "auto"
         && plan.sibling?.threadKey
       ) {
@@ -2420,12 +2789,14 @@ export class FleetSupervisor {
               blockerFingerprint: signals.fingerprint,
               blockerSummary: clampText(redactSecrets(diagnosis?.summary || decision.reason || ""), 220),
               pendingSiblingSend: false,
+              passiveWatch: Boolean(existingSameSiblingWatch.passiveWatch),
               startedAt: existingSameSiblingWatch.startedAt,
               blockedBaselineAt: started,
               expiresAt: existingSameSiblingWatch.expiresAt
             });
             this.blockerCoordinationHistory.set(`${blockedKey}|${siblingThread.key}|${signals.fingerprint}`, started);
             dropPassiveCompletionAsk(blockedKey);
+            if (isInfraBlocked) dropInfraBlockerAsk(blockedKey);
             writeDecision(decisionIdx, {
               ...decision,
               action: "wait",
@@ -2449,6 +2820,7 @@ export class FleetSupervisor {
               expiresAt: started + WATCH_TTL_MS
             });
             dropPassiveCompletionAsk(blockedKey);
+            if (isInfraBlocked) dropInfraBlockerAsk(blockedKey);
             writeDecision(decisionIdx, {
               ...decision,
               action: "wait",
@@ -2492,6 +2864,7 @@ export class FleetSupervisor {
                   at: new Date(started).toISOString()
                 });
                 dropPassiveCompletionAsk(blockedKey);
+                if (isInfraBlocked) dropInfraBlockerAsk(blockedKey);
                 writeDecision(decisionIdx, {
                   ...decision,
                   action: "wait",
@@ -2505,8 +2878,7 @@ export class FleetSupervisor {
         }
       }
 
-      if (!delegated) {
-        const blockedLabel = clampText(redactSecrets(blockedThread.title || blockedThread.workspace || blockedKey), 72);
+      if (!delegated && !isInfraBlocked) {
         const baseSummary = clampText(redactSecrets(diagnosis?.summary || decision.reason || "Blocked on external dependency."), 320);
         const enrichedBody = plan.enrichment ? `${baseSummary}\n${plan.enrichment}` : baseSummary;
         const episodeId = shortHash(String(blockedThread.lastAgentAt || blockerText.slice(-300)));
@@ -2525,7 +2897,8 @@ export class FleetSupervisor {
             ownerBlocker: "true",
             blockerKind: diagnosis?.subkind ?? "dependency-blocker",
             ...(plan.sibling ? { siblingThreadKey: plan.sibling.threadKey, siblingLabel: plan.sibling.label } : {}),
-            ...(plan.precedentHint?.id ? { precedentId: plan.precedentHint.id } : {})
+            ...(plan.precedentHint?.id ? { precedentId: plan.precedentHint.id } : {}),
+            ...(plan.pastResolutionHint?.threadKey ? { pastResolutionThreadKey: plan.pastResolutionHint.threadKey } : {})
           }
         };
         dropPassiveCompletionAsk(blockedKey);
@@ -2547,14 +2920,29 @@ export class FleetSupervisor {
       }
     }
 
-    // 3. Enrich owner-wall / ownerBlocker asks with matching sibling session & past precedent context.
+    // 3. Enrich owner-wall / ownerBlocker asks with matching sibling session & past precedent context,
+    //    and enrich owning-sibling asks with the list of dependent sessions waiting on them.
     for (const ask of asks) {
       const q = ask?.question;
       const askThreadKey = q?.threadKey ?? ask?.threadKey ?? null;
       if (!q || !askThreadKey) continue;
+      const waitingDeps = waitingDependentsBySibling.get(askThreadKey);
+      if (waitingDeps && waitingDeps.size > 0 && !/Unblocks:/i.test(String(q.body ?? ""))) {
+        const depList = [...waitingDeps].slice(0, 3);
+        const suffix = waitingDeps.size > 3 ? ` (+${waitingDeps.size - 3} more)` : "";
+        const depNote = `Unblocks: ${depList.join(", ")}${suffix}`;
+        const bodyCap = Number(config.limits?.bodyMax) || 220;
+        const baseBudget = Math.max(80, bodyCap - depNote.length - 1);
+        q.body = clampText(`${clampText(String(q.body ?? "").trim(), baseBudget)}\n${depNote}`, bodyCap);
+        q.meta = {
+          ...(q.meta ?? {}),
+          unblocksCount: String(waitingDeps.size),
+          unblocksLabels: depList.join("; ")
+        };
+      }
       const isWallOrBlocker = q.meta?.wall === "true" || q.meta?.ownerBlocker === true || q.meta?.ownerBlocker === "true";
       if (!isWallOrBlocker) continue;
-      if (q.meta?.siblingThreadKey || /Related owning session:|Consulted sibling session:|Past owner guidance:/i.test(String(q.body ?? ""))) {
+      if (q.meta?.siblingThreadKey || /Related owning session:|Consulted sibling session:|Owning sibling:|Past owner guidance:|Past rule:/i.test(String(q.body ?? ""))) {
         continue;
       }
       const blockedThread = byKey.get(askThreadKey) ?? this.knownThreads.get(askThreadKey) ?? null;
@@ -2582,7 +2970,8 @@ export class FleetSupervisor {
         pr: itemPr,
         siblings,
         signals,
-        precedents
+        precedents,
+        indexedSessions
       });
       if (plan.enrichment) {
         const bodyCap = Number(config.limits?.bodyMax) || 220;
@@ -2598,7 +2987,8 @@ export class FleetSupervisor {
             ...(plan.sibling.prRef ? { siblingPrRef: plan.sibling.prRef } : {})
           } : {}),
           ...(plan.precedentHint?.id ? { precedentId: plan.precedentHint.id } : {}),
-          ...(plan.precedentHint?.answer ? { precedentRule: plan.precedentHint.answer } : {})
+          ...(plan.precedentHint?.answer ? { precedentRule: plan.precedentHint.answer } : {}),
+          ...(plan.pastResolutionHint?.threadKey ? { pastResolutionThreadKey: plan.pastResolutionHint.threadKey } : {})
         };
       }
     }
