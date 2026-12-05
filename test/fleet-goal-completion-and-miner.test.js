@@ -6785,3 +6785,186 @@ test("PR #459 Round 76 regression: explicit task cancellation without replacemen
   assert.equal(cNeg.ownerStoppedContinuation, false, "'Do not cancel the training task.' must not stop continuation");
   assert.equal(cNeg.autoContinue, true);
 });
+
+test("PR #459 Round 77 regressions: stale goal-gate answers rejected before delivery/queueing, and mined_finish_full_goal requires unfinished scope on single-step checks", async (t) => {
+  // 1. P1: Answering a stale goal-gate deployment approval after the session's goal changed MUST reject without delivering to the agent!
+  const supDir1 = tmpDir("openagi-r77-stale-gate-");
+  t.after(() => fs.rmSync(supDir1, { recursive: true, force: true }));
+  const clock1 = Date.parse("2026-12-05T12:00:00.000Z");
+  const delivered1 = [];
+  const prMerged = { ref: "acme/app#770", state: "MERGED", headOid: "r77_sha_1", ci: { state: "SUCCESS", failing: [] }, unresolvedThreads: 0 };
+  const backendThread = {
+    key: "paseo:srv_local.r77_stale_gate",
+    source: "paseo",
+    kind: "paseo",
+    id: "r77_stale_gate",
+    agentId: "ag_r77_stale",
+    title: "Backend deploy",
+    cwd: "/repo/backend",
+    agentStatus: "idle",
+    prRefs: ["acme/app#770"],
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy the backend to production after I approve, and run QA.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "PR #770 merged cleanly. Ready for production deployment approval.",
+    meta: { serverId: "srv_local" }
+  };
+  const sup1 = new FleetSupervisor({
+    dataDir: supDir1,
+    config: {
+      mode: "auto",
+      push: "none",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock1,
+      skipHistoryMine: true,
+      listPaseoThreads: async () => [backendThread],
+      executor: {
+        async deliver(req) {
+          delivered1.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      }
+    }
+  });
+  t.after(() => sup1.stop());
+  sup1.lastThreads.set(backendThread.key, backendThread);
+
+  // Sync backend contract and open its production deployment approval question.
+  const cBackend = sup1.goalContracts.syncThread(backendThread, { pr: prMerged });
+  const upserted = sup1.store.upsertQuestion({
+    threadKey: backendThread.key,
+    kind: "agent-ask",
+    dedupeKey: `goal-gate:${backendThread.key}:deploy_approval:${cBackend.goalDigest}`,
+    title: "Backend production approval",
+    body: "PR merged for backend. Ready to deploy to production and run QA?",
+    options: ["Deploy to production & QA", "Hold"],
+    meta: {
+      goalContractId: backendThread.key,
+      ownerGate: "deploy_approval",
+      requiresProdDeploy: true,
+      goalDigest: cBackend.goalDigest,
+      goalUpdatedAt: cBackend.goalUpdatedAt
+    }
+  });
+  const staleQ = upserted?.question ?? upserted;
+
+  // Now the session's goal is replaced with a frontend task (new goalDigest).
+  const frontendThread = {
+    ...backendThread,
+    lastUserAt: "2026-12-05T10:30:00.000Z",
+    lastUserText: "Cancel the backend task. Instead, update the frontend CSS spacing and open a PR.",
+    lastAgentAt: "2026-12-05T10:35:00.000Z",
+    lastAgentFull: "Working on frontend CSS spacing."
+  };
+  sup1.lastThreads.set(frontendThread.key, frontendThread);
+  const cFrontend = sup1.goalContracts.syncThread(frontendThread);
+  assert.notEqual(cFrontend.goalDigest, cBackend.goalDigest);
+
+  // Answering the stale backend production-deploy question MUST reject BEFORE delivering or setting prodDeployAuthorized!
+  const ansRes = await sup1.answerQuestion(staleQ.id, "Deploy to production & QA");
+  assert.equal(delivered1.length, 0, "stale goal-gate answer must NEVER be delivered to the agent working on the replacement goal");
+  assert.equal(ansRes?.delivery?.status, "blocked");
+  assert.match(String(ansRes?.delivery?.detail ?? ""), /stale goal-gate/i);
+  assert.equal(sup1.goalContracts.get(frontendThread.key)?.prodDeployAuthorized, false);
+  assert.equal(sup1.store.queuedOwnerMessages(frontendThread.key).length, 0, "stale goal-gate answer must not be queued either");
+
+  // 2. P2: Active `mined_finish_full_goal` habit MUST NOT restart a completed single-step check ("Check the service status." -> "Finished the check. The service is healthy.")!
+  const supDir2 = tmpDir("openagi-r77-finish-habit-");
+  const homeDir2 = tmpDir("openagi-r77-finish-home-");
+  t.after(() => {
+    fs.rmSync(supDir2, { recursive: true, force: true });
+    fs.rmSync(homeDir2, { recursive: true, force: true });
+  });
+  const codexDir2 = path.join(homeDir2, ".codex", "sessions", "2026", "12", "05");
+  fs.mkdirSync(codexDir2, { recursive: true });
+  for (const sid of ["77111111-aaaa-bbbb-cccc-111111111111", "77222222-aaaa-bbbb-cccc-222222222222"]) {
+    fs.writeFileSync(path.join(codexDir2, `rollout-${sid}.jsonl`), [
+      JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Finished the refresh; E0 remains no-go and E3 has not started." } }),
+      JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Keep going and finish the goal." } })
+    ].join("\n") + "\n");
+  }
+  const clock2 = Date.parse("2026-12-05T12:00:00.000Z");
+  const singleStepThread = {
+    key: "paseo:srv_local.r77_single_check",
+    source: "paseo",
+    kind: "paseo",
+    id: "r77_single_check",
+    agentId: "ag_r77_check",
+    title: "Service status check",
+    cwd: "/repo/ops",
+    workspace: "/repo/ops",
+    prLookedUp: true,
+    prRefs: [],
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Check the service status.",
+    lastAgentAt: "2026-12-05T11:30:00.000Z",
+    lastActivityAt: "2026-12-05T11:30:00.000Z",
+    lastAgentText: "Finished the check. The service is healthy.",
+    lastAgentFull: "Finished the check. The service is healthy.",
+    meta: { serverId: "srv_local" }
+  };
+  const delivered2 = [];
+  const sup2 = new FleetSupervisor({
+    dataDir: supDir2,
+    config: {
+      mode: "auto",
+      push: "none",
+      home: homeDir2,
+      notify: { quietHours: { enabled: false } },
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      historyMiner: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => clock2,
+      skipHistoryMine: true,
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [singleStepThread],
+      executor: {
+        async deliver(req) {
+          delivered2.push(req);
+          return { status: "sent", route: "paseo-send" };
+        },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: {
+        async notifyQuestion() { return { outreachId: "o_r77", pushed: true, skipped: null }; }
+      }
+    }
+  });
+  t.after(() => sup2.stop());
+  const mined2 = sup2.minePrecedentHistory({ force: true, minSessions: 2 });
+  assert.ok(mined2.habits.some((h) => h.id === "mined_finish_full_goal"), "mined_finish_full_goal must be active before tick");
+  sup2.store.saveDiagnosis({ dailyDay: "2026-12-05", hourlyAt: new Date(clock2).toISOString() });
+
+  await sup2.tick({ reason: "test-r77-single-check-finish-habit" });
+  assert.equal(
+    delivered2.some((d) => d.thread?.key === singleStepThread.key && String(d.playbook ?? "") === "precedent:mined_finish_full_goal"),
+    false,
+    "mined_finish_full_goal must NOT restart a completed single-step check"
+  );
+  assert.equal(
+    delivered2.some((d) => d.thread?.key === singleStepThread.key && d.playbook === "goal-contract-continue"),
+    false,
+    "goal-contract-continue must NOT restart a completed single-step check"
+  );
+});

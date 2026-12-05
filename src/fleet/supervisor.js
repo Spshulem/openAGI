@@ -2880,7 +2880,8 @@ export class FleetSupervisor {
       // so its ask is not asked again: it stands until the agent speaks.
       const judgeAsk = question.askedBy === "judge";
       const reconciledAsk = question.playbook === "portfolio-reconcile" || String(question.dedupeKey ?? "").startsWith("reconcile:");
-      const stale = (question.kind === "agent-ask" || question.kind === "agent-card") && !judgeAsk && !reconciledAsk ? !asked.has(question.dedupeKey) : agentSince;
+      const stale = this.isStaleGoalGateQuestion(question, thread.key)
+        || ((question.kind === "agent-ask" || question.kind === "agent-card") && !judgeAsk && !reconciledAsk ? !asked.has(question.dedupeKey) : agentSince);
       if (ownerSince || stale) { this.store.settleQueuedAnswer(question.id, "superseded"); continue; }
       const route = chooseRoute(thread, this.mode === "auto" ? "auto" : "propose", deliveryState);
       if (!route) continue;
@@ -3259,6 +3260,29 @@ export class FleetSupervisor {
     return out;
   }
 
+  isStaleGoalGateQuestion(question, key = null) {
+    if (!question) return false;
+    const isGoalGate = Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:");
+    if (!isGoalGate) return false;
+    const targetKeys = key ? [key] : (question.threadKeys ?? (question.threadKey ? [question.threadKey] : []));
+    const questionGoalDigest = question.meta?.goalDigest ? String(question.meta.goalDigest) : null;
+    const questionGoalUpdatedAt = question.meta?.goalUpdatedAt ? String(question.meta.goalUpdatedAt) : null;
+    const qCreatedMs = Date.parse(question.createdAt ?? question.at ?? "") || 0;
+    for (const tk of targetKeys) {
+      const currentContract = this.goalContracts?.get?.(tk) ?? null;
+      if (!currentContract) continue;
+      const contractGoalUpdatedMs = Date.parse(currentContract.goalUpdatedAt ?? "") || 0;
+      if (
+        (questionGoalDigest && currentContract.goalDigest && questionGoalDigest !== currentContract.goalDigest)
+        || (questionGoalUpdatedAt && currentContract.goalUpdatedAt && questionGoalUpdatedAt !== currentContract.goalUpdatedAt)
+        || (qCreatedMs > 0 && contractGoalUpdatedMs > 0 && qCreatedMs < contractGoalUpdatedMs)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async answerQuestion(id, answer, { deadlineAt = null, clarification = null, confirmed = false } = {}) {
     const startedAt = Date.now();
     if (this.answering.has(id)) return null;
@@ -3274,6 +3298,20 @@ export class FleetSupervisor {
     // Every surface (page, outreach, future callers) gets the same check:
     // only the fixed options policy offered can reach an agent.
     if (!(question.options ?? []).includes(answer)) return null;
+    // Reject stale goal-gate questions whose bound goal has been replaced BEFORE
+    // dispatching or queuing any answer to the agent or mutating authorizations.
+    if (this.isStaleGoalGateQuestion(question)) {
+      this.resolveOutreach(question, "dismiss", "superseded");
+      const dismissed = this.dismissQuestion(id);
+      return {
+        question: dismissed ?? this.store.question(id),
+        delivery: {
+          status: "blocked",
+          route: null,
+          detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
+        }
+      };
+    }
     if (question.kind === "suggestion") {
       const result = await this.respondSuggestion(question.meta?.suggestionId, answer, { clarification });
       return result ? { question: this.store.question(id), delivery: null, fix: result.fix,
@@ -3559,6 +3597,15 @@ export class FleetSupervisor {
   // the executor has the message (a throw then may have sent it), delivery
   // once it reports.
   async deliverToAsker(question, answer, message, { deadlineAt = null, startedAt = Date.now(), settling = [], queueMax, ownerChoice = null, progress = {}, queueIfBusy = false } = {}) {
+    if (this.isStaleGoalGateQuestion(question)) {
+      return {
+        delivery: {
+          status: "blocked",
+          route: null,
+          detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
+        }
+      };
+    }
     const thread = this.lastThreads.get(question.threadKey)
       ?? this.knownThreads.get(question.threadKey)
       ?? this.syntheticPaseoThread(question.threadKey, question);
@@ -3819,6 +3866,18 @@ export class FleetSupervisor {
     if (!text || text.length > REPLY_MAX || this.answering.has(id)) return null;
     const question = this.store.question(id);
     if (!question || question.status !== "open" || !canReplyTo(question)) return null;
+    if (this.isStaleGoalGateQuestion(question)) {
+      this.resolveOutreach(question, "dismiss", "superseded");
+      const dismissed = this.dismissQuestion(id);
+      return {
+        question: dismissed ?? this.store.question(id),
+        delivery: {
+          status: "blocked",
+          route: null,
+          detail: "Stale goal-gate question: the session's goal changed since this approval was requested; nothing was sent."
+        }
+      };
+    }
     this.answering.add(id);
     this.ownerAnsweredAt.set(question.threadKey, this.now());
     const progress = {};
@@ -4568,6 +4627,16 @@ export class FleetSupervisor {
       seenThreads.add(entry.threadKey);
       seenThreads.add(effectiveKey);
       if (Array.isArray(unknownPrefixes) && unknownPrefixes.some((p) => String(effectiveKey).startsWith(p))) continue;
+      if (entry.questionId) {
+        const linkedQ = this.store.question(entry.questionId);
+        if (linkedQ && this.isStaleGoalGateQuestion(linkedQ, effectiveKey)) {
+          const detail = "Stale goal-gate question: the session's goal changed before the queued approval drained; nothing was sent.";
+          this.store.removeQueuedOwnerMessage(entry.id);
+          this.store.recordAction({ threadKey: entry.threadKey, playbook: "owner-answer", questionId: entry.questionId, status: "blocked", route: "paseo-queue", detail });
+          results.push({ id: entry.id, threadKey: entry.threadKey, status: "dropped-stale-goal" });
+          continue;
+        }
+      }
       const thread = byKey?.get(effectiveKey)
         ?? this.lastThreads.get(effectiveKey)
         ?? this.knownThreads.get(effectiveKey)
@@ -5971,7 +6040,8 @@ export class FleetSupervisor {
         const matchedHabit = this.historyMiner.matchHabitForThread(thread, {
           precedentStore: this.precedentMemory,
           contract,
-          activeGoal
+          activeGoal,
+          pr
         });
         const messageHash = shortHash(verdict.continuationMessage);
         decisions.push({
@@ -6012,7 +6082,8 @@ export class FleetSupervisor {
         const matchedHabit = this.historyMiner.matchHabitForThread(thread, {
           precedentStore: this.precedentMemory,
           contract,
-          activeGoal
+          activeGoal,
+          pr
         });
         if (matchedHabit?.matched && matchedHabit.directive) {
           const lastNudgeMs = Math.max(
@@ -7545,19 +7616,9 @@ export class FleetSupervisor {
         /\b(?:pause|stop|skip|later|no|dismiss|hold|keep\s+staged|cannot|can['’]?t|won['’]?t|unable\s+to|refus(?:e|ing)|declin(?:e|ing)|defer(?:ring)?|postpon(?:e|ing)|not\s+(?:yet|ready|approved|authorized)|unapproved|unauthorized|denied|rejected|vetoed)\b/i.test(answerStr)
         || sentenceWithholdsApproval
       ) && !stagingAffirmative;
-      const currentContract = this.goalContracts?.get?.(key) ?? null;
       const questionGoalDigest = question.meta?.goalDigest ? String(question.meta.goalDigest) : null;
       const questionGoalUpdatedAt = question.meta?.goalUpdatedAt ? String(question.meta.goalUpdatedAt) : null;
-      const qCreatedMs = Date.parse(question.createdAt ?? question.at ?? "") || 0;
-      const contractGoalUpdatedMs = Date.parse(currentContract?.goalUpdatedAt ?? "") || 0;
-      const staleGoalQuestion = Boolean(
-        currentContract
-        && (
-          (questionGoalDigest && currentContract.goalDigest && questionGoalDigest !== currentContract.goalDigest)
-          || (questionGoalUpdatedAt && currentContract.goalUpdatedAt && questionGoalUpdatedAt !== currentContract.goalUpdatedAt)
-          || (qCreatedMs > 0 && contractGoalUpdatedMs > 0 && qCreatedMs < contractGoalUpdatedMs)
-        )
-      );
+      const staleGoalQuestion = this.isStaleGoalGateQuestion(question, key);
       if (
         (Boolean(question.meta?.goalContractId) || String(question.dedupeKey ?? "").startsWith("goal-gate:"))
         && !staleGoalQuestion

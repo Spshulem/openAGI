@@ -15,6 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
 import { CONDUCTOR_CODEX_ORIGINATOR, SUPERVISOR_PREFIX, clampText, isSupervisorOwnPrompt, redactSecrets } from "./contracts.js";
+import { hasOutstandingGoalScope } from "./goal-contract.js";
 import { HARD_RED_LINE_RULES, checkHardRedLine } from "./precedent-memory.js";
 import { isOwnerText } from "./sources/claude.js";
 import { cleanCodexUserText, userInputKind } from "./sources/codex.js";
@@ -568,7 +569,7 @@ export class HistoryPrecedentMiner {
    * mined workflow habits (skipping any habit vetoed by the owner in
    * `precedentStore` and enforcing the unconditional Hard Red-Line Firewall).
    */
-  matchHabitForThread(thread, { precedentStore = null, contract = null, activeGoal = null } = {}) {
+  matchHabitForThread(thread, { precedentStore = null, contract = null, activeGoal = null, pr = null } = {}) {
     if (!thread) return null;
     const latestText = String(thread.lastAgentFull || thread.lastAgentTail || thread.lastAgentText || "").trim();
     if (!latestText) return null;
@@ -598,7 +599,17 @@ export class HistoryPrecedentMiner {
       if (storedPrec && Number(storedPrec.vetoCount ?? 0) > 0) continue;
       const rule = WORKFLOW_HABIT_RULES.find((r) => r.id === habit.id);
       if (!rule || rule.advisoryOnly) continue;
-      if (habit.id === "mined_finish_full_goal" && wholeGoalHasRedLine) continue;
+      if (habit.id === "mined_finish_full_goal") {
+        if (wholeGoalHasRedLine) continue;
+        // Require affirmative evidence of unfinished work or outstanding goal
+        // scope before applying `mined_finish_full_goal` so a completed single-
+        // step check ("Check the service status." -> "Finished the check. The
+        // service is healthy.") is never restarted.
+        const hasExplicitUnfinishedSignal = /\b(?:remains?\s+(?:open|stopped|no[- ]?go|pending|unfinished|incomplete)|still\s+(?:open|remaining|pending|waiting|failing|unfinished)|has\s+not\s+started|have\s+not\s+started|isn['’]?t\s+finished|not\s+finished|partial|api\s+error|while\s+the\s+.*\brun)\b/i.test(latestText);
+        if (!hasExplicitUnfinishedSignal && !hasOutstandingGoalScope(contract, thread, { pr, activeGoal })) {
+          continue;
+        }
+      }
       if (habitViolatesOwnerRestriction(habit.id, ownerInstructions, { contract, thread })) continue;
       if (!matchesRuleAgentContext(rule, latestText)) continue;
       return {

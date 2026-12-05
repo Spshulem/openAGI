@@ -83,7 +83,7 @@ const STORE_SUBMIT_MILESTONE_RE = /\b(?:submit|resubmit)\s+(?:(?:the|our|this)\s
 const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|lookup|probe|unblock|rebase|sync)|check\s+succeeded|i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|unblocked\s+(?:it|the\s+check))\b/i;
 const CODE_FIX_SUBSTEP_RE = /\b(?:i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|finished\s+the\s+(?:rebase|sync|unblock))\b/i;
 const MULTI_STEP_GOAL_RE = /\b(?:then\b|and\s+then\b|after\s+(?:that|checking|the\s+check|refresh(?:ing)?)|followed\s+by\b|before\s+(?:finishing|stopping)|next\s*,)/i;
-const TASK_CANCEL_NOUN_RE = /\b(?:cancel|abort|abandon|drop|scrap|kill|halt|call\s+off|forget(?:\s+about)?|disregard|never\s*mind(?:\s+about)?|ignore)\s+(?:the\s+|that\s+|this\s+|our\s+|my\s+)?(?:(?:previous|prior|old|earlier|original|current|above|training|benchmark|migration|research|refactor|feature|store|release|eval(?:uation)?|cleanup|audit)\s+){0,2}(?:task|goal|job|work|plan|request|ticket|project|objective|effort|experiment|run|training)\b/i;
+const TASK_CANCEL_NOUN_RE = /\b(?:cancel|abort|abandon|drop|scrap|kill|halt|call\s+off|forget(?:\s+about)?|disregard|never\s*mind(?:\s+about)?|ignore)\s+(?:the\s+|that\s+|this\s+|our\s+|my\s+)?(?:(?:[a-z0-9_-]+\s+){0,3}(?:task|goal|job|work|plan|request|ticket|project|objective|effort|experiment|training)|(?:previous|prior|old|earlier|original|current|training|benchmark|eval(?:uation)?|experiment)\s+run)\b/i;
 const CANCEL_NEGATED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|not(?:\s+to)?|cannot|can['’]?t|won['’]?t|will\s+not|should\s+not|shouldn['’]?t|must\s+not|mustn['’]?t)\b/i;
 const STANDALONE_TASK_CANCEL_RE = /^\s*(?:actually\s*,?\s*)?(?:cancel(?:\s+(?:it|this|that|everything))?|abort(?:\s+(?:it|this|that|everything))?|abandon(?:\s+(?:it|this|that))?|drop\s+(?:it|this|that)|scrap\s+(?:it|this|that)|call\s+(?:it|this)\s+off|forget\s+(?:it|this|that|the\s+above)|scratch\s+that|never\s*mind(?:\s+(?:it|this|that))?)\s*[.!?]*\s*$/i;
 const SCRATCH_OR_FORGET_THAT_RE = /\b(?:scratch\s+that|forget\s+(?:that|the\s+above|everything\s+(?:above|before))|never\s*mind\s*(?:that|the\s+(?:above|previous|old)\s+(?:task|goal|request|plan))?)\b/i;
@@ -2369,6 +2369,55 @@ function buildGoalContinuationMessage(contract, { nextStage, openMilestones = []
  * needs to keep driving to the next stage/milestone, reached a Hard Red Line
  * owner gate (merge / global feature flag), or is genuinely blocked on the owner.
  */
+export function hasOutstandingGoalScope(contract, thread, { pr = null, activeGoal = null } = {}) {
+  const effectiveText = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "").trim();
+  const openMilestones = (contract?.milestones ?? []).filter((m) => m?.status === "open");
+  if (openMilestones.length > 0) return true;
+  if (contract?.workflowKind === "training_benchmark") return true;
+  const localOnlyScope = Boolean(contract?.localOnly);
+  const linkedPrNotReady = Boolean(
+    !localOnlyScope
+    && (
+      (pr && pr.state === "OPEN" && !prReadiness(pr).ready)
+      || (contract?.workflowKind === "code_pr" && !pr && Boolean(contract?.prRef || thread?.prRefs?.length))
+    )
+  );
+  const hasPendingMandatoryStage = (contract?.workflowKind === "ship_and_qa" && !localOnlyScope && !(contract?.deployedConfirmed && contract?.qaConfirmed))
+    || (contract?.workflowKind === "store_submission" && !contract?.storeSubmissionConfirmed)
+    || linkedPrNotReady
+    || (Boolean(effectiveText) && hasUnresolvedTestFailuresIn(effectiveText))
+    || (Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText))
+    || (Boolean(effectiveText) && QA_NOT_STARTED_RE.test(effectiveText));
+  if (hasPendingMandatoryStage) return true;
+  const proseHasUnfinishedWork = Boolean(effectiveText) && (
+    analyzePassFractions(effectiveText).hasPartial
+    || OPEN_MILESTONE_SIGNAL_RE.test(effectiveText)
+    || hasUnfinishedProseStatus(effectiveText)
+    || hasAffirmativeSentenceMatch(effectiveText, GENERIC_BLOCKED_RE, OWNER_BLOCKER_NEGATED_PREFIX_RE)
+  );
+  if (proseHasUnfinishedWork) return true;
+  const goalScopeText = [
+    contract?.rawGoal || contract?.goal || "",
+    activeGoal?.goal || "",
+    activeGoal?.doneCriteria || ""
+  ].filter(Boolean).join("\n");
+  if (
+    MULTI_STEP_GOAL_RE.test(goalScopeText)
+    || findAllUnapprovedRedLineActions(goalScopeText, { allowProdDeploy: Boolean(contract?.prodDeployAuthorized) }).length > 0
+  ) {
+    return true;
+  }
+  if (
+    effectiveText
+    && contract?.workflowKind === "code_pr"
+    && CODE_FIX_SUBSTEP_RE.test(effectiveText)
+    && (localOnlyScope || !pr || pr.state !== "MERGED")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function evaluateGoalCompletion(
   contract,
   thread,
