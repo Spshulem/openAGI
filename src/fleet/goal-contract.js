@@ -25,8 +25,9 @@ const RESEARCH_RE = /\b(?:research|comparison\s+guide|audit\s+report|roadmap\s+r
 const CODE_PR_RE = /\b(?:pr\s*#?\d+|pull\s+request|fix\b|implement\b|refactor\b|add\s+(?:support|feature|test)|bug\b|branch\b|merge\b)\b/i;
 
 const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deploy\s+(?:it|to\s+staging|to\s+prod(?:uction)?|(?:and|&)\s+qa|(?:and|&)\s+verify)|ship\s+(?:and|&)\s+verify|deploy\s+all|deploy\s+v\d+)\b/i;
-const AUTHORIZED_PROD_DEPLOY_RE = /\b(?:deploy\s+(?:it\s+)?to\s+prod(?:uction)?|ship\s+(?:it\s+)?to\s+prod(?:uction)?|prod(?:uction)?\s+deploy(?:ment)?|deploy\s+all|deploy\s+v\d+)\b/i;
-const PROD_DEPLOY_TARGET_RE = /\b(?:deploy(?:\s+it)?\s+to\s+prod(?:uction)?|ship(?:\s+it)?\s+to\s+prod(?:uction)?|promote(?:\s+it)?\s+to\s+prod(?:uction)?|prod(?:uction)?\s+(?:deploy(?:ment)?|release|launch)|deploy\s+all|deploy\s+v\d+)\b/i;
+const AUTHORIZED_PROD_DEPLOY_RE = /\b(?:deploy\s+(?:it\s+)?to\s+prod(?:uction)?|ship\s+(?:it\s+)?to\s+prod(?:uction)?|promote\s+(?:it\s+)?to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b/i;
+const PROD_DEPLOY_TARGET_RE = /\b(?:deploy(?:\s+it)?\s+to\s+prod(?:uction)?|ship(?:\s+it)?\s+to\s+prod(?:uction)?|promote(?:\s+it)?\s+to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b/i;
+const APPROVAL_DEPENDENT_PREFIX_RE = /\b(?:not(?:\s+yet)?|no\s+(?:specific\s+)?|never|do\s+not|don['’]?t|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:for|to|before)|before\s+(?:request(?:ing)?|ask(?:ing)?|seek(?:ing)?|getting|any)?|request(?:ing)?\s+(?:my\s+|your\s+|owner\s+)?(?:approval|sign-?off|permission)|ask(?:ing)?\s+(?:me|owner)\s+(?:before|to|for)|only\s+after|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off))\b/i;
 const DEPLOY_MILESTONE_RE = /\b(?:deploy(?:ment|ing)?|redeploy(?:ment|ing)?|ship(?:ping)?\s+to\s+(?:staging|prod(?:uction)?|live)|promote\s+to\s+(?:staging|prod(?:uction)?)|rollout)\b/i;
 const PROD_DEPLOY_MILESTONE_RE = /\b(?:prod(?:uction)?\s+(?:deploy(?:ment)?|release|launch)|deploy(?:ment|ing)?\s+(?:to\s+)?prod(?:uction)?|ship(?:ping)?\s+to\s+prod(?:uction)?|promote\s+to\s+prod(?:uction)?)\b/i;
 const NON_DEPLOY_PROD_REDLINE_RE = /\b(?:live\s+(?:db|database)\s+migration|submit\s+(?:build\s+|app\s+)?for\s+(?:app\s+store\s+)?review)\b/i;
@@ -164,6 +165,21 @@ function hasAffirmativeSentenceMatch(text, targetRe, negatedPrefixRe = GLOBAL_RO
     else lastAffirmativeIdx = i;
   }
   return lastAffirmativeIdx >= 0 && lastAffirmativeIdx > lastNegatedIdx;
+}
+
+function hasUnfinishedProseStatus(text) {
+  const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  for (const sentence of sentences) {
+    if (!OPEN_MILESTONE_STATUS_RE.test(sentence)) continue;
+    if (NEGATED_OPEN_STATUS_RE.test(sentence)) continue;
+    if (
+      /\b(?:is|are|was|were|remains?|still|currently|:|-)\s+(?:[a-z]+\s+){0,2}(?:pending|in\s+progress|wip|work\s+in\s+progress|todo|to\s+do|queued|ongoing|unstarted|incomplete|unfinished)\b/i.test(sentence)
+      || /^\s*(?:pending|in\s+progress|wip|todo|incomplete|unfinished)\b/i.test(sentence)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function hasTargetEnvQaPass(text, { requiresProdDeploy = false } = {}) {
@@ -440,10 +456,10 @@ export function deriveGoalContract(
     || goalRevokesDeploy;
   const explicitDeployReauthNow = !explicitDeployRevokeNow
     && ownerTextIsFreshForGoal
-    && AUTHORIZED_DEPLOY_RE.test(latestOwnerText);
+    && hasAffirmativeSentenceMatch(latestOwnerText, AUTHORIZED_DEPLOY_RE, APPROVAL_DEPENDENT_PREFIX_RE);
   const explicitProdDeployReauthNow = !explicitDeployRevokeNow
     && ownerTextIsFreshForGoal
-    && AUTHORIZED_PROD_DEPLOY_RE.test(latestOwnerText);
+    && hasAffirmativeSentenceMatch(latestOwnerText, AUTHORIZED_PROD_DEPLOY_RE, APPROVAL_DEPENDENT_PREFIX_RE);
   const deployRevoked = explicitDeployRevokeNow
     ? true
     : (goalChanged || explicitDeployReauthNow || prevDeployApprovedMs > 0)
@@ -454,7 +470,7 @@ export function deriveGoalContract(
     : Boolean(
       explicitProdDeployReauthNow
       || (!goalChanged && existingContract?.prodDeployAuthorized)
-      || ((!existingContract || goalChanged) && AUTHORIZED_PROD_DEPLOY_RE.test(deployScopeText) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
+      || ((!existingContract || goalChanged) && hasAffirmativeSentenceMatch(deployScopeText, AUTHORIZED_PROD_DEPLOY_RE, APPROVAL_DEPENDENT_PREFIX_RE) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
     );
   const deployAuthorized = deployRevoked
     ? false
@@ -463,13 +479,13 @@ export function deriveGoalContract(
       || prodDeployAuthorized
       || explicitDeployReauthNow
       || (!goalChanged && existingContract?.deployAuthorized)
-      || ((!existingContract || goalChanged) && AUTHORIZED_DEPLOY_RE.test(deployScopeText) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
+      || ((!existingContract || goalChanged) && hasAffirmativeSentenceMatch(deployScopeText, AUTHORIZED_DEPLOY_RE, APPROVAL_DEPENDENT_PREFIX_RE) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
     );
   const deployApprovedAt = (goalChanged || deployRevoked) ? null : (existingContract?.deployApprovedAt ?? null);
   const prodTargetScopeText = [deployScopeText, ownerTextIsFreshForGoal ? latestOwnerText : ""].filter(Boolean).join("\n");
   const requiresProdDeploy = goalChanged
-    ? PROD_DEPLOY_TARGET_RE.test(deployScopeText)
-    : Boolean(existingContract?.requiresProdDeploy || PROD_DEPLOY_TARGET_RE.test(prodTargetScopeText));
+    ? hasAffirmativeSentenceMatch(deployScopeText, PROD_DEPLOY_TARGET_RE, APPROVAL_DEPENDENT_PREFIX_RE)
+    : Boolean(existingContract?.requiresProdDeploy || hasAffirmativeSentenceMatch(prodTargetScopeText, PROD_DEPLOY_TARGET_RE, APPROVAL_DEPENDENT_PREFIX_RE));
 
   const stages = stagesForWorkflow(workflowKind, { featureFlagRollout });
   const latestReport = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "");
@@ -578,12 +594,13 @@ export function deriveGoalContract(
   // When a subsequent report explicitly declares affirmative full goal completion
   // without naming any open/blocked milestone, reconcile previously open or
   // resolved owner-blocked milestones to done.
-  const reportFractions = reportPreDatesGoalEdit ? { hasPartial: false, hasFull: false } : analyzePassFractions(latestReport);
+  const reportFractions = reportStaleForCurrentContext ? { hasPartial: false, hasFull: false } : analyzePassFractions(latestReport);
   const hasNewOpenOrBlocked = extractedMilestones.some((m) => m.status === "open" || m.status === "blocked_on_owner")
     || reportFractions.hasPartial
-    || (!reportPreDatesGoalEdit && OPEN_MILESTONE_SIGNAL_RE.test(latestReport))
-    || (!reportPreDatesGoalEdit && OWNER_UNLOCK_BLOCK_RE.test(latestReport))
-    || (!reportPreDatesGoalEdit && GENERIC_BLOCKED_RE.test(latestReport));
+    || (!reportStaleForCurrentContext && OPEN_MILESTONE_SIGNAL_RE.test(latestReport))
+    || (!reportStaleForCurrentContext && hasUnfinishedProseStatus(latestReport))
+    || (!reportStaleForCurrentContext && OWNER_UNLOCK_BLOCK_RE.test(latestReport))
+    || (!reportStaleForCurrentContext && GENERIC_BLOCKED_RE.test(latestReport));
   if (!reportStaleForCurrentContext && hasAffirmativeSentenceMatch(latestReport, FULL_GOAL_DONE_RE) && !hasNewOpenOrBlocked) {
     for (const [k, ms] of milestoneMap.entries()) {
       if (ms.status === "open" || ms.status === "blocked_on_owner") {
@@ -977,7 +994,7 @@ export function evaluateGoalCompletion(
 
     // 3c. QA passed cleanly AGAINST A DEPLOYED BUILD (current or build-bound persisted verification) with no unresolved failures!
     //     Only mark full goal verified_done (or ask for global rollout) when no non-rollout open milestones are left.
-    if (qaVerified && deployed && !hasUnresolvedQaBugs && nonGlobalOpenMilestones.length === 0) {
+    if (qaVerified && deployed && !hasUnresolvedQaBugs && nonGlobalOpenMilestones.length === 0 && !hasUnfinishedProseStatus(effectiveText)) {
       if (contract.featureFlagRollout || globalRolloutMilestones.length > 0) {
         if (reportOnlyScope || localOnlyScope) {
           return {
@@ -1186,6 +1203,7 @@ export function evaluateGoalCompletion(
   const proseHasUnfinishedWork = Boolean(effectiveText) && (
     analyzePassFractions(effectiveText).hasPartial
     || OPEN_MILESTONE_SIGNAL_RE.test(effectiveText)
+    || hasUnfinishedProseStatus(effectiveText)
     || GENERIC_BLOCKED_RE.test(effectiveText)
   );
   const hasPendingMandatoryStage = (contract.workflowKind === "ship_and_qa" && !localOnlyScope)

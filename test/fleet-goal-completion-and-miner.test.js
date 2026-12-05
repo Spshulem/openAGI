@@ -2641,3 +2641,54 @@ test("PR #459 Round 21 regressions: answering 'Deploy & QA' persists deployAutho
   assert.equal(gcStore.list({ status: "verified_done" }).length, 0);
   assert.equal(gcStore.list({ status: "active" }).length, 1);
 });
+
+test("PR #459 Round 22 regressions: approval-dependent mention of production deployment does not authorize prod deploy, and unbulleted pending prose prevents verified_done and milestone reconciliation", () => {
+  // 1. "Deploy to staging and QA before requesting approval for production deployment" MUST NOT set prodDeployAuthorized!
+  const prodPr = { ref: "acme/app#801", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const approvalMentionThread = {
+    key: "paseo:srv_local.prod_approval_mention",
+    title: "Staging deploy before prod approval",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging and QA before requesting approval for production deployment.",
+    lastAgentFull: "PR #801 merged cleanly.\n- **Deploy to production:** not yet started."
+  };
+  const cMention = deriveGoalContract(approvalMentionThread, { pr: prodPr });
+  assert.equal(cMention.deployAuthorized, true, "staging deploy is affirmatively authorized");
+  assert.equal(cMention.prodDeployAuthorized, false, "approval-dependent mention of production deployment must NOT set prodDeployAuthorized");
+  const vMention = evaluateGoalCompletion(cMention, approvalMentionThread, { pr: prodPr });
+  assert.equal(vMention.verdict, "blocked_on_owner", "Deploy to production milestone must be blocked when prod was only mentioned as approval-dependent");
+
+  // 2. Unbulleted "All benchmarks are complete. E3 is pending." must NOT return verified_done OR reconcile an open E3 milestone to done!
+  const prosePendingBase = {
+    key: "paseo:srv_local.prose_pending",
+    title: "Training benchmark suite",
+    agentStatus: "idle",
+    lastUserText: "Complete all training benchmarks E0-E3.",
+    lastAgentAt: "2026-12-05T10:00:00.000Z",
+    lastAgentFull: "- **E3:** not yet started."
+  };
+  const cPend1 = deriveGoalContract(prosePendingBase);
+  assert.equal(cPend1.milestones.find((m) => m.label === "E3")?.status, "open");
+  const prosePendingReply = {
+    ...prosePendingBase,
+    lastAgentAt: "2026-12-05T10:10:00.000Z",
+    lastAgentFull: "All benchmarks are complete. E3 is pending."
+  };
+  const cPend2 = deriveGoalContract(prosePendingReply, { existingContract: cPend1 });
+  assert.equal(cPend2.milestones.find((m) => m.label === "E3")?.status, "open", "unbulleted 'E3 is pending' must prevent reconciling E3 to done");
+  assert.notEqual(evaluateGoalCompletion(cPend2, prosePendingReply).verdict, "verified_done");
+
+  // Fresh contract with zero prior milestones and unbulleted "All benchmarks are complete. E3 is pending." also rejects verified_done!
+  const freshProsePending = {
+    key: "paseo:srv_local.fresh_prose_pending",
+    title: "Training benchmarks",
+    agentStatus: "idle",
+    lastUserText: "Complete all training benchmarks.",
+    lastAgentFull: "All benchmarks are complete. E3 is pending."
+  };
+  assert.notEqual(
+    evaluateGoalCompletion(deriveGoalContract(freshProsePending), freshProsePending).verdict,
+    "verified_done",
+    "unbulleted 'E3 is pending' must block generic verified_done"
+  );
+});
