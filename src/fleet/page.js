@@ -555,6 +555,7 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
       // Answered only in the agent's app: the way there comes first.
       if (inApp) openChatLink(q.openChat, 'btn primary', opts);
       answerButtons(q, opts, !inApp);
+      mergeAttemptLine(q, card);
       adminMergeOffer(q, t && t.pr, card);
       if (inApp) {
         el('p', 'note', appNote(q), card);
@@ -635,6 +636,14 @@ textarea.reply{display:block;width:100%;min-height:76px;margin-top:10px;padding:
     adminPreviews.delete(q.id);
     el('p', 'note', 'GitHub holds this PR for a required review. Merge will not bypass that.', box);
     var b = button('Admin Merge…', 'btn ghost', box, function () { return adminPreview(q, box, b); });
+  }
+
+  // This PR's Merge / Admin Merge, from whichever card ran it: running,
+  // merged, or the exact reason it stopped (throttled until when, ...).
+  function mergeAttemptLine(q, card) {
+    var a = q.mergeAttempt;
+    if (!a || !a.detail) return;
+    el('p', a.status === 'halted' ? 'warn' : 'note', a.detail, card);
   }
 
   function adminPath(q) { return '/fleet/api/cards/' + encodeURIComponent(q.id) + '/admin-merge'; }
