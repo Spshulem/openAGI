@@ -52,7 +52,7 @@ const DEPENDENCY_RESOLVED_RE = new RegExp([
   String.raw`\b(?:(?:origin\/)?main|master|pipeline|deploy(?:ment)?|pulumi|terraform|infra(?:structure)?|upstream|dependency|pr\s*#?\d+|branch)\b[^.!?\n]{0,40}\b(?:is\s+now\s+|are\s+now\s+|now\s+|back\s+to\s+)?(?:green|fixed|resolved|passing|healthy|unblocked|merged|applied|cleared)\b`,
   String.raw`\b(?:is\s+now\s+unblocked|repaired\s+(?:origin\/)?main|(?:upstream\s+|dependency\s+)?blocker\s+(?:is\s+|has\s+been\s+)?(?:resolved|cleared|fixed))\b`
 ].join("|"), "i");
-const HOST_CLEANUP_RESOLVED_RE = /\b(?:disk\s+(?:is\s+|has\s+been\s+)?(?:freed|cleared|reclaimed)|(?:disk\s+)?cleanup\s+(?:is\s+|has\s+)?(?:finished|completed|done)|(?:buildbot ?3|bb3|host)\s+(?:is\s+|now\s+has\s+\d+\s*(?:gb|gib)\s+free|is\s+now\s+)?(?:taking\s+work\s+again|back\s+online|healthy\s+again)|queue\s+is\s+moving\s+again)\b/i;
+const HOST_CLEANUP_RESOLVED_RE = /\b(?:disk\s+(?:is\s+|has\s+been\s+)?(?:freed|cleared|reclaimed)|(?:disk\s+)?cleanup\s+(?:is\s+|has\s+)?(?:finished|completed|done)|(?:buildbot ?3|bb3|host)\s+(?:(?:now\s+has|is\s+up\s+to)\s+(?:[5-9]\d|\d{3,})\s*(?:gb|gib)\s+free|(?:is\s+|is\s+now\s+)?(?:taking\s+work\s+again|back\s+online|healthy\s+again))|queue\s+is\s+moving\s+again)\b/i;
 const HOST_OR_DISK_BLOCKER_RE = /\b(?:buildbot ?3|bb3|remote-dev|disk|cleanup|space|queue|host|50\s*gib)\b/i;
 
 function matchNonConditionalResolution(line, regex) {

@@ -2104,6 +2104,9 @@ export class FleetSupervisor {
         || blockedPrSettledAfter;
       if (blockedWorkDone || started >= watch.expiresAt) {
         this.blockerCoordinations.delete(blockedKey);
+        if (blockedWorkDone) {
+          suppressDependencyNudge(blockedKey, "wait", "blocked work or PR already settled");
+        }
         continue;
       }
       const blockedStatus = String(blockedThread.agentStatus ?? "").toLowerCase();
@@ -2372,6 +2375,7 @@ export class FleetSupervisor {
       const blockedThread = item?.thread;
       const blockedKey = blockedThread?.key;
       if (!blockedKey || seenCoordKeys.has(blockedKey) || attempted.has(blockedKey)) continue;
+      if (item?.pr?.state === "MERGED" || item?.pr?.state === "CLOSED" || item?.classified?.state === "done") continue;
       const isDependencySnag = item?.classified?.snag?.kind === "dependency-blocker";
       const isManagedInfraBlocked = item?.classified?.state === "infra-blocked"
         && (item?.classified?.infraKind === "bb3" || item?.classified?.infraKind === "disk-full");
@@ -2438,6 +2442,10 @@ export class FleetSupervisor {
 
       const item = itemByKey.get(blockedKey);
       const itemPr = item?.pr ?? (blockedThread.prRefs?.[0] ? prs.get(blockedThread.prRefs[0]) ?? null : null);
+      if (itemPr?.state === "MERGED" || itemPr?.state === "CLOSED" || item?.classified?.state === "done") {
+        suppressDependencyNudge(blockedKey, "wait", "blocked work or PR already settled");
+        continue;
+      }
       const diagnosis = item?.classified?.snag
         ?? (isInfraBlocked
           ? {
@@ -2502,12 +2510,197 @@ export class FleetSupervisor {
       const topSiblingActive = topSiblingStatus === "running" || topSiblingStatus === "waiting";
       const blockedLabel = clampText(redactSecrets(blockedThread.title || blockedThread.workspace || blockedKey), 72);
 
+      const blockedLastAgentMs = Date.parse(blockedThread.lastAgentAt ?? "") || 0;
+      const topSiblingLastAgentMs = Date.parse(topSiblingThread?.lastAgentAt ?? "") || 0;
+      const probeWatch = {
+        blockedThreadKey: blockedKey,
+        siblingThreadKey: topSiblingThread?.key ?? null,
+        siblingLabel: targetSibling?.label ?? topSiblingThread?.title ?? topSiblingThread?.key ?? "sibling",
+        blockerFingerprint: signals.fingerprint,
+        blockerSummary: clampText(redactSecrets(diagnosis?.summary || decision.reason || ""), 220)
+      };
+      const alreadyResumedKey = `${blockedKey}|${topSiblingThread?.key ?? ""}|${signals.fingerprint}|resolved:${topSiblingThread?.lastAgentAt ?? ""}`;
+      const alreadyResumedForReply = Boolean(this.blockerCoordinationHistory.get(alreadyResumedKey));
+      const siblingAlreadyResolved = Boolean(
+        targetSibling
+        && topSiblingThread
+        && !topSiblingActive
+        && topSiblingThread.meta?.blockedOnOwner !== true
+        && (topSiblingLastAgentMs === 0 || blockedLastAgentMs === 0 || topSiblingLastAgentMs >= blockedLastAgentMs)
+        && siblingReplyClearedBlocker(probeWatch, topSiblingThread)
+      );
+
+      // If the owning sibling has ALREADY reported clearing the blocker before
+      // this first coordination tick (or after a supervisor restart), resume or
+      // surface manual continuation immediately instead of attaching a stale watch!
+      if (siblingAlreadyResolved) {
+        delegated = true;
+        if (alreadyResumedForReply) {
+          dropPassiveCompletionAsk(blockedKey);
+          dropInfraBlockerAsk(blockedKey);
+          writeDecision(decisionIdx, {
+            ...decision,
+            action: "wait",
+            playbook: null,
+            message: null,
+            reason: `already resumed after sibling ${probeWatch.siblingLabel} cleared blocker`
+          });
+        } else {
+        const canAutoResumeBlocked = !blockedThread.watchOnly
+          && !blockedThread.meta?.watchOnly
+          && !this.store.mutedUntil(blockedKey)
+          && allowsAutonomousPaseoAction(blockedThread, config);
+        const resumeRoute = canAutoResumeBlocked ? chooseRoute(blockedThread, "auto", this.lastDelivery) : null;
+        const safeSibling = clampText(redactSecrets(probeWatch.siblingLabel), 72);
+        if (!resumeRoute || this.mode !== "auto") {
+          const resumedNotice = {
+            kind: "agent-ask",
+            dedupeKey: `blocker-resumed:${blockedKey}:${probeWatch.blockerFingerprint}:${shortHash(String(topSiblingThread.lastAgentAt || started))}`,
+            threadKey: blockedKey,
+            prRef: blockedThread.prRefs?.[0] ?? null,
+            title: `${blockedLabel}: ${safeSibling} responded on blocker. Resume session?`,
+            body: clampText(
+              redactSecrets(
+                this.mode !== "auto" && resumeRoute
+                  ? `Related session "${safeSibling}" already reported clearing the blocking dependency. Supervisor is in ${this.mode} mode — resume "${blockedLabel}" to continue.`
+                  : `Related session "${safeSibling}" already reported clearing the blocking dependency, but "${blockedLabel}" cannot be messaged automatically. Open/resume it in its app to continue.`
+              ),
+              config.limits.bodyMax
+            ),
+            options: ["opened", "later"],
+            meta: {
+              wall: "true",
+              ownerBlocker: "true",
+              blockerKind: "dependency-unblocked-manual-resume",
+              siblingThreadKey: topSiblingThread.key,
+              siblingLabel: probeWatch.siblingLabel
+            }
+          };
+          dropPassiveCompletionAsk(blockedKey);
+          dropInfraBlockerAsk(blockedKey);
+          this.blockerCoordinationHistory.set(alreadyResumedKey, started);
+          asks.push({ threadKey: blockedKey, action: "ask-user", playbook: null, question: resumedNotice });
+          askedThreadKeys.add(blockedKey);
+          writeDecision(decisionIdx, {
+            ...decision,
+            action: "ask-user",
+            playbook: null,
+            message: null,
+            question: resumedNotice,
+            reason: `sibling ${safeSibling} already cleared blocker; blocked session needs manual resume`
+          });
+        } else {
+          const uiKey = resumeRoute === "computer-use" ? uiTargetFor(blockedThread)?.targetKey ?? null : null;
+          if (sends >= config.limits.maxSendsPerTick || (deferUi && resumeRoute === "computer-use") || (uiKey && typedInto.has(uiKey))) {
+            // Defer resume cleanly to the next tick by setting startedAt BEFORE the sibling's reply!
+            const preReplyTs = topSiblingLastAgentMs > 0 ? Math.max(0, topSiblingLastAgentMs - 1000) : Math.max(0, started - 1000);
+            this.blockerCoordinations.set(blockedKey, {
+              ...probeWatch,
+              pendingSiblingSend: false,
+              passiveWatch: true,
+              startedAt: preReplyTs,
+              blockedBaselineAt: started,
+              expiresAt: started + WATCH_TTL_MS
+            });
+            dropPassiveCompletionAsk(blockedKey);
+            dropInfraBlockerAsk(blockedKey);
+            writeDecision(decisionIdx, {
+              ...decision,
+              action: "wait",
+              playbook: null,
+              message: null,
+              reason: `deferring resume after sibling ${safeSibling} cleared blocker until send budget is available`
+            });
+          } else {
+            const resumeMsg = `${SUPERVISOR_PREFIX} Related session "${safeSibling}" posted an update on your blocking dependency. Re-check whether you are now unblocked and continue; if an operator or owner step is still required, reply with \`Blocked on: <exact minimal owner step>\` so OpenAGI alerts the owner immediately.`;
+            try {
+              const delivery = await this.executor.deliver({
+                thread: blockedThread,
+                message: resumeMsg,
+                route: resumeRoute,
+                playbook: "unblock-dependency"
+              });
+              if (delivery?.status === "sent") {
+                sends += 1;
+                attempted.add(blockedKey);
+                this.blockerCoordinationHistory.set(alreadyResumedKey, started);
+                if (uiKey) typedInto.add(uiKey);
+                this.store.recordNudge(blockedKey, {
+                  playbook: "unblock-dependency",
+                  route: delivery.route ?? resumeRoute,
+                  status: "sent",
+                  ...certaintyOf(delivery)
+                });
+                this.store.recordAction({
+                  kind: "nudge",
+                  playbook: "unblock-dependency",
+                  threadKey: blockedKey,
+                  route: delivery.route ?? resumeRoute,
+                  status: "sent",
+                  reason: clampText(`resumed after sibling ${safeSibling} already cleared blocker`, 240),
+                  at: new Date(started).toISOString()
+                });
+                dropPassiveCompletionAsk(blockedKey);
+                dropInfraBlockerAsk(blockedKey);
+                writeDecision(decisionIdx, {
+                  ...decision,
+                  action: "wait",
+                  playbook: null,
+                  message: null,
+                  reason: `resumed after sibling ${safeSibling} already cleared blocker`
+                });
+              } else {
+                const preReplyTs = topSiblingLastAgentMs > 0 ? Math.max(0, topSiblingLastAgentMs - 1000) : Math.max(0, started - 1000);
+                this.blockerCoordinations.set(blockedKey, {
+                  ...probeWatch,
+                  pendingSiblingSend: false,
+                  passiveWatch: true,
+                  startedAt: preReplyTs,
+                  blockedBaselineAt: started,
+                  expiresAt: started + WATCH_TTL_MS
+                });
+                dropPassiveCompletionAsk(blockedKey);
+                dropInfraBlockerAsk(blockedKey);
+                writeDecision(decisionIdx, {
+                  ...decision,
+                  action: "wait",
+                  playbook: null,
+                  message: null,
+                  reason: `deferring resume after sibling ${safeSibling} cleared blocker`
+                });
+              }
+            } catch {
+              const preReplyTs = topSiblingLastAgentMs > 0 ? Math.max(0, topSiblingLastAgentMs - 1000) : Math.max(0, started - 1000);
+              this.blockerCoordinations.set(blockedKey, {
+                ...probeWatch,
+                pendingSiblingSend: false,
+                passiveWatch: true,
+                startedAt: preReplyTs,
+                blockedBaselineAt: started,
+                expiresAt: started + WATCH_TTL_MS
+              });
+              dropPassiveCompletionAsk(blockedKey);
+              dropInfraBlockerAsk(blockedKey);
+              writeDecision(decisionIdx, {
+                ...decision,
+                action: "wait",
+                playbook: null,
+                message: null,
+                reason: `retrying resume after sibling ${safeSibling} cleared blocker`
+              });
+            }
+          }
+        }
+        }
+      }
+
       // If the blocked session explicitly handed off to a sibling (or is infra-blocked)
       // and that owning sibling is already actively working OR paused on an owner
       // prompt, attach a passive watch so this session auto-resumes once the sibling
       // clears the blocker — instead of sending blind keep-alives or duplicate alerts.
       if (
-        targetSibling
+        !delegated
+        && targetSibling
         && topSiblingThread
         && (
           (topSiblingActive && (signals.waitingOnSibling || isInfraBlocked))

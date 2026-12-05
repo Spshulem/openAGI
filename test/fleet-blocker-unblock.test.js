@@ -2250,4 +2250,59 @@ test("PR #462 Round 2 regressions: scoped conditional resolution, host-only clea
   const propQs = propSup.store.openQuestions().filter((q) => q.threadKey === qaDiskFull.key);
   assert.equal(propQs.length, 1, "propose mode must surface a manual-resume question when cleanup finishes");
   assert.equal(propQs[0].meta?.blockerKind, "dependency-unblocked-manual-resume");
+
+  // 7. Restored free space alone ("BuildBot3 now has 140 GiB free. Should I tackle EKS hardening next?")
+  //    AND pre-completed sibling resolution already present before Tick 1 BOTH resume QA cleanly without attaching a stale watch!
+  const preDir = makeTempDir(t, "openagi-r6-preresolved-");
+  const preClock = Date.parse("2026-12-05T06:00:00.000Z");
+  const preDelivered = [];
+  const preQa = {
+    ...qaDiskFull,
+    lastAgentAt: new Date(preClock - 10 * MIN).toISOString(),
+    lastActivityAt: new Date(preClock - 10 * MIN).toISOString()
+  };
+  const preCleanupDone = {
+    ...cleanupSibling,
+    agentStatus: "idle",
+    lastAgentAt: new Date(preClock - 2 * MIN).toISOString(),
+    lastActivityAt: new Date(preClock - 2 * MIN).toISOString(),
+    lastAgentText: "BuildBot3 now has 140 GiB free. Should I tackle EKS hardening next?",
+    lastAgentFull: "BuildBot3 now has 140 GiB free. Should I tackle EKS hardening next?"
+  };
+  const preSup = new FleetSupervisor({
+    dataDir: preDir,
+    config: {
+      mode: "auto",
+      push: "off",
+      review: { enabled: false },
+      judge: { enabled: false },
+      diagnose: { enabled: false },
+      delivery: { mode: "cli" },
+      decisions: { enabled: false },
+      storage: { enabled: false },
+      paseo: { enabled: true, only: true }
+    },
+    skip: { github: true, bb3: true, storage: true },
+    deps: {
+      now: () => preClock,
+      env: {},
+      run: async () => ({ ok: false, stdout: "", stderr: "" }),
+      listPaseoThreads: async () => [preQa, preCleanupDone],
+      executor: {
+        async deliver(args) { preDelivered.push(args); return { status: "sent", route: "paseo-send" }; },
+        inFlight: () => [],
+        whenIdle: async () => {}
+      },
+      notifier: { async notifyQuestion() { return { outreachId: null, pushed: false, skipped: "push-off" }; } }
+    }
+  });
+  t.after(() => preSup.stop());
+  await preSup.tick({ reason: "test" });
+  assert.equal(preDelivered.filter((d) => d.thread.key === preQa.key && d.playbook === "unblock-dependency").length, 1, "pre-completed sibling reporting 'BuildBot3 now has 140 GiB free.' must resume QA immediately on Tick 1");
+  assert.equal(preSup.blockerCoordinations.has(preQa.key), false, "must not attach a stale watch when sibling already cleared blocker");
+  assert.equal(preSup.store.openQuestions().filter((q) => q.threadKey === preQa.key).length, 0, "disk-full ask must be dropped on immediate pre-resolved resume");
+  const preEksAsk = preSup.store.openQuestions().find((q) => q.threadKey === preCleanupDone.key);
+  if (preEksAsk) {
+    assert.doesNotMatch(preEksAsk.body, /Unblocks:/i, "unrelated EKS ask must not be tagged as blocking QA");
+  }
 });
