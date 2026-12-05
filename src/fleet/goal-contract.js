@@ -83,7 +83,9 @@ const STORE_SUBMIT_MILESTONE_RE = /\b(?:submit|resubmit)\s+(?:(?:the|our|this)\s
 const SUBSTEP_FINISH_RE = /\b(?:finished\s+the\s+(?:refresh|check|trace|scan|lookup|probe|unblock|rebase|sync)|check\s+succeeded|i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|unblocked\s+(?:it|the\s+check))\b/i;
 const CODE_FIX_SUBSTEP_RE = /\b(?:i\s+fixed\s+(?:it|the\s+bug|that)|applied\s+the\s+fix|finished\s+the\s+(?:rebase|sync|unblock))\b/i;
 const MULTI_STEP_GOAL_RE = /\b(?:then\b|and\s+then\b|after\s+(?:that|checking|the\s+check|refresh(?:ing)?)|followed\s+by\b|before\s+(?:finishing|stopping)|next\s*,)/i;
-const TASK_CANCEL_NOUN_RE = /\b(?:cancel|abort|abandon|drop|scrap|forget(?:\s+about)?|disregard|never\s*mind(?:\s+about)?|ignore)\s+(?:the\s+|that\s+|this\s+|our\s+|my\s+)?(?:(?:previous|prior|old|earlier|original|current|above|training|benchmark|migration|research|refactor|feature|store|release|eval(?:uation)?|cleanup|audit)\s+){0,2}(?:task|goal|job|work|plan|request|ticket|project|objective|effort|experiment)\b/i;
+const TASK_CANCEL_NOUN_RE = /\b(?:cancel|abort|abandon|drop|scrap|kill|halt|call\s+off|forget(?:\s+about)?|disregard|never\s*mind(?:\s+about)?|ignore)\s+(?:the\s+|that\s+|this\s+|our\s+|my\s+)?(?:(?:previous|prior|old|earlier|original|current|above|training|benchmark|migration|research|refactor|feature|store|release|eval(?:uation)?|cleanup|audit)\s+){0,2}(?:task|goal|job|work|plan|request|ticket|project|objective|effort|experiment|run|training)\b/i;
+const CANCEL_NEGATED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|not(?:\s+to)?|cannot|can['’]?t|won['’]?t|will\s+not|should\s+not|shouldn['’]?t|must\s+not|mustn['’]?t)\b/i;
+const STANDALONE_TASK_CANCEL_RE = /^\s*(?:actually\s*,?\s*)?(?:cancel(?:\s+(?:it|this|that|everything))?|abort(?:\s+(?:it|this|that|everything))?|abandon(?:\s+(?:it|this|that))?|drop\s+(?:it|this|that)|scrap\s+(?:it|this|that)|call\s+(?:it|this)\s+off|forget\s+(?:it|this|that|the\s+above)|scratch\s+that|never\s*mind(?:\s+(?:it|this|that))?)\s*[.!?]*\s*$/i;
 const SCRATCH_OR_FORGET_THAT_RE = /\b(?:scratch\s+that|forget\s+(?:that|the\s+above|everything\s+(?:above|before))|never\s*mind\s*(?:that|the\s+(?:above|previous|old)\s+(?:task|goal|request|plan))?)\b/i;
 const EXPLICIT_NEW_TASK_PIVOT_RE = /\b(?:new\s+(?:task|goal|objective|assignment|request)\s*[:—–-]|switch(?:ing)?\s+(?:tasks?|goals?|gears|focus)\s+(?:to\b|[:—–-])|pivot(?:ing)?\s+to\b|change\s+of\s+plan\s*[:—–-]|replac(?:e|ing)\s+(?:the\s+|that\s+|this\s+)?(?:previous\s+|old\s+|current\s+)?(?:task|goal)\s+with\b|start\s+(?:a\s+)?new\s+(?:task|goal)\s*[:—–-])/i;
 const REPLACEMENT_LEAD_PREFIX_RE = /^(?:actually\s*,?\s*)?(?:instead|rather|now|new\s+(?:task|goal|objective|assignment|request)|change\s+of\s+plan|switch(?:ing)?\s+(?:tasks?|goals?|gears|focus)\s+to|pivot(?:ing)?\s+to|start\s+(?:a\s+)?new\s+(?:task|goal))\s*[,:;—–-]?\s*(?:please\s+)?/i;
@@ -766,11 +768,19 @@ function reportUnblocksMilestone(report, ms, allBlocked = []) {
   return allBlocked.length <= 1;
 }
 
+function hasExplicitTaskCancellationOnly(text) {
+  const s = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!s || s.startsWith(SUPERVISOR_PREFIX)) return false;
+  if (extractExplicitTaskReplacement(s)) return false;
+  if (STANDALONE_TASK_CANCEL_RE.test(s)) return true;
+  return hasAffirmativeSentenceMatch(s, TASK_CANCEL_NOUN_RE, CANCEL_NEGATED_PREFIX_RE);
+}
+
 function hasOwnerStopRestriction(text) {
   const s = String(text ?? "");
   if (!s) return false;
   const cleaned = s.replace(NEGATED_STOP_COMMAND_RE, " ");
-  return OWNER_STOP_CONTINUATION_RE.test(cleaned);
+  return OWNER_STOP_CONTINUATION_RE.test(cleaned) || hasExplicitTaskCancellationOnly(cleaned);
 }
 
 function hasUnfinishedProseStatus(text) {
@@ -929,8 +939,8 @@ function extractExplicitTaskReplacement(text) {
   const s = String(text ?? "").replace(/\s+/g, " ").trim();
   if (!s || s.startsWith(SUPERVISOR_PREFIX) || isTrivialFollowup(s)) return null;
 
-  const hasTaskCancel = TASK_CANCEL_NOUN_RE.test(s);
-  const hasScratch = SCRATCH_OR_FORGET_THAT_RE.test(s);
+  const hasTaskCancel = hasAffirmativeSentenceMatch(s, TASK_CANCEL_NOUN_RE, CANCEL_NEGATED_PREFIX_RE);
+  const hasScratch = hasAffirmativeSentenceMatch(s, SCRATCH_OR_FORGET_THAT_RE, CANCEL_NEGATED_PREFIX_RE);
   const pivotMatch = EXPLICIT_NEW_TASK_PIVOT_RE.exec(s);
   if (!hasTaskCancel && !hasScratch && !pivotMatch) return null;
 

@@ -6717,3 +6717,71 @@ test("PR #459 Round 75 regressions: conditional deploy gate answer rejected, sin
   );
   assert.equal(delivered4.length, 0, "no automatic nudge may bypass a Decisions keep-alive wait verdict");
 });
+
+test("PR #459 Round 76 regression: explicit task cancellation without replacement durably stops auto-continuation until resumed or replaced", (t) => {
+  const dir = tmpDir("openagi-r76-task-cancel-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new GoalContractStore({ dir });
+
+  // 1. Persisted training goal with E3 pending.
+  const turn1 = {
+    key: "paseo:srv_local.r76_cancel_only",
+    title: "Train E3 adapter",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Train E0 and E3 models until all benchmarks pass.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "Finished the refresh.\n- **E3:** not yet started."
+  };
+  const c1 = store.syncThread(turn1);
+  assert.equal(c1.ownerStoppedContinuation, false);
+  assert.equal(c1.autoContinue, true);
+  assert.equal(evaluateGoalCompletion(c1, turn1).verdict, "continue_goal");
+
+  // 2. Owner cancels task without supplying a replacement; agent acknowledges.
+  const turn2 = {
+    ...turn1,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "Cancel the training task.",
+    lastAgentAt: "2026-12-05T10:11:00.000Z",
+    lastAgentFull: "Understood — cancelled the training task and stopped."
+  };
+  const c2 = store.syncThread(turn2);
+  assert.equal(c2.ownerStoppedContinuation, true, "'Cancel the training task.' must durably set ownerStoppedContinuation=true");
+  assert.equal(c2.autoContinue, false);
+  const v2 = evaluateGoalCompletion(c2, turn2);
+  assert.equal(v2.verdict, "waiting", "cancelled task must not return continue_goal");
+  assert.equal(v2.scopeRestricted, true);
+
+  // 3. Neutral follow-up question keeps ownerStoppedContinuation=true durably.
+  const turn3 = {
+    ...turn2,
+    lastUserAt: "2026-12-05T10:15:00.000Z",
+    lastUserText: "What checkpoints are still on disk?"
+  };
+  const c3 = store.syncThread(turn3);
+  assert.equal(c3.ownerStoppedContinuation, true, "neutral follow-up must preserve cancelled stop state");
+  assert.equal(evaluateGoalCompletion(c3, turn3).verdict, "waiting");
+
+  // 4. Affirmative resume lifts the stop cleanly.
+  const turn4 = {
+    ...turn3,
+    lastUserAt: "2026-12-05T10:20:00.000Z",
+    lastUserText: "Actually, resume the training task and finish the goal."
+  };
+  const c4 = store.syncThread(turn4);
+  assert.equal(c4.ownerStoppedContinuation, false, "affirmative resume must lift cancelled stop");
+  assert.equal(c4.autoContinue, true);
+  assert.equal(evaluateGoalCompletion(c4, turn4).verdict, "continue_goal");
+
+  // 5. Negated cancellation ("Do not cancel the training task.") must NOT set ownerStoppedContinuation!
+  const negCancel = {
+    ...turn1,
+    key: "paseo:srv_local.r76_neg_cancel",
+    lastUserAt: "2026-12-05T10:25:00.000Z",
+    lastUserText: "Do not cancel the training task."
+  };
+  const cNeg = deriveGoalContract(negCancel, { existingContract: c1 });
+  assert.equal(cNeg.ownerStoppedContinuation, false, "'Do not cancel the training task.' must not stop continuation");
+  assert.equal(cNeg.autoContinue, true);
+});
