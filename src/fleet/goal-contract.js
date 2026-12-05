@@ -29,6 +29,7 @@ const AUTHORIZED_DEPLOY_RE = /\b(?:merge\s+(?:it\s+)?and\s+(?:ship|deploy)|deplo
 const AUTHORIZED_PROD_DEPLOY_RE = /\b(?:deploy\s+(?:it\s+)?to\s+prod(?:uction)?|ship\s+(?:it\s+)?to\s+prod(?:uction)?|promote\s+(?:it\s+)?to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b/i;
 const PROD_DEPLOY_TARGET_RE = /\b(?:deploy(?:\s+it)?\s+to\s+prod(?:uction)?|ship(?:\s+it)?\s+to\s+prod(?:uction)?|promote(?:\s+it)?\s+to\s+prod(?:uction)?|deploy\s+all|deploy\s+v\d+)\b/i;
 const PROD_TARGET_EXCLUDED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|skip|avoid|not\s+to|no\s+prod(?:uction)?|staging\s+only|only\s+(?:to\s+)?staging)\b/i;
+const STAGING_ONLY_SCOPE_RE = /\b(?:staging\s+only|only\s+(?:to\s+)?staging|(?:do\s+not|don['’]?t|never|without|hold(?:\s+off\s+on)?|skip)\s+(?:deploy(?:ing)?\s+(?:it\s+)?to\s+|ship(?:ping)?\s+(?:it\s+)?to\s+|promote\s+(?:it\s+)?to\s+)?prod(?:uction)?|no\s+prod(?:uction)?\s+deploy(?:ment)?)\b/i;
 const APPROVAL_DEPENDENT_PREFIX_RE = /\b(?:not(?:\s+yet)?|no\s+(?:specific\s+)?|never|do\s+not|don['’]?t|without|hold(?:\s+off\s+on)?|wait(?:ing)?\s+(?:for|to|before)|before\s+(?:request(?:ing)?|ask(?:ing)?|seek(?:ing)?|getting|any)?|request(?:ing)?\s+(?:my\s+|your\s+|owner\s+)?(?:approval|sign-?off|permission)|ask(?:ing)?\s+(?:me|owner)\s+(?:before|to|for)|only\s+after|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off))\b/i;
 const APPROVAL_DEPENDENT_SUFFIX_RE = /\b(?:only\s+(?:after|if|once|when)\s+(?:i|you|owner)\s+(?:approve|confirm|sign\s+off|say\s+so)|after\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|once\s+(?:i|owner)\s+(?:approve|confirm|sign\s+off)|pending\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|awaiting\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|(?:still\s+)?requires?\s+(?:my\s+|owner\s+)?(?:approval|sign-?off)|with\s+(?:my\s+|owner\s+)?approval\s+first|if\s+(?:i|owner)\s+approve)\b/i;
 const WORKFLOW_PROHIBITED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|no\s+(?:specific\s+)?|skip|avoid|not\s+to)\b/i;
@@ -576,12 +577,23 @@ export function deriveGoalContract(
       : (goalChanged || prevDeployApprovedMs > 0)
         ? false
         : Boolean(existingContract?.deployRevoked);
-  const prodDeployAuthorized = deployRevoked
+  const explicitProdRevokeNow = Boolean(
+    localOnly
+    || reportOnly
+    || deployRevoked
+    || (ownerTextIsFreshForGoal && STAGING_ONLY_SCOPE_RE.test(latestOwnerText))
+  );
+  const prodDeployRevoked = explicitProdRevokeNow
+    ? true
+    : (goalChanged || explicitProdDeployReauthNow)
+      ? false
+      : Boolean(existingContract?.prodDeployRevoked);
+  const prodDeployAuthorized = (deployRevoked || prodDeployRevoked)
     ? false
     : Boolean(
       explicitProdDeployReauthNow
       || (!goalChanged && existingContract?.prodDeployAuthorized)
-      || ((!existingContract || goalChanged) && hasAffirmativeDeployAuthorization(deployScopeText, AUTHORIZED_PROD_DEPLOY_RE) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText))
+      || ((!existingContract || goalChanged) && hasAffirmativeDeployAuthorization(deployScopeText, AUTHORIZED_PROD_DEPLOY_RE) && !NO_DEPLOY_APPROVED_RE.test(deployScopeText) && !STAGING_ONLY_SCOPE_RE.test(deployScopeText))
     );
   const deployAuthorized = deployRevoked
     ? false
@@ -780,6 +792,7 @@ export function deriveGoalContract(
     deployRevoked,
     deployAuthorized,
     deployApprovedAt,
+    prodDeployRevoked,
     prodDeployAuthorized,
     requiresProdDeploy,
     deployedEnv,
@@ -934,6 +947,12 @@ export function evaluateGoalCompletion(
   const permittedOpenMilestones = localOnlyScope
     ? nonGlobalOpenMilestones.filter((m) => !LOCAL_ONLY_DISALLOWED_MILESTONE_RE.test(`${m.label ?? ""} ${m.detail ?? ""}`))
     : nonGlobalOpenMilestones;
+  const proseHasUnfinishedWork = Boolean(effectiveText) && (
+    analyzePassFractions(effectiveText).hasPartial
+    || OPEN_MILESTONE_SIGNAL_RE.test(effectiveText)
+    || hasUnfinishedProseStatus(effectiveText)
+    || GENERIC_BLOCKED_RE.test(effectiveText)
+  );
 
   // 2. Workflow-stage verification for `store_submission` pipelines
   //    (Screenshots/Assets -> Build & Upload -> Owner Submit Gate -> Waiting for Review).
@@ -950,7 +969,7 @@ export function evaluateGoalCompletion(
       || (!contract.testflightOnly && PUBLIC_STORE_INTENT_RE.test(`${contract.goal ?? ""} ${contract.doneCriteria ?? ""}`))
     );
 
-    if (publicStoreSubmitted && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !hasUnfinishedProseStatus(effectiveText)) {
+    if (publicStoreSubmitted && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
@@ -959,7 +978,7 @@ export function evaluateGoalCompletion(
       };
     }
 
-    if (!wantsPublicReview && testflightValid && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !hasUnfinishedProseStatus(effectiveText)) {
+    if (!wantsPublicReview && testflightValid && !incompleteSubmission && !awaitsOwnerSignoff && openMilestones.length === 0 && !proseHasUnfinishedWork) {
       return {
         verdict: "verified_done",
         currentStage: "waiting_for_review",
@@ -1097,7 +1116,7 @@ export function evaluateGoalCompletion(
     const globalRolloutDone = !reportStaleForCurrentContext
       && !globalRolloutNegatedNow
       && (globalRolloutDoneNow || Boolean(contract.globalRolloutConfirmed));
-    if (prSatisfiesShipping && globalRolloutDone && deployed && qaVerified && openMilestones.length === 0 && !hasUnfinishedProseStatus(effectiveText)) {
+    if (prSatisfiesShipping && globalRolloutDone && deployed && qaVerified && openMilestones.length === 0 && !proseHasUnfinishedWork) {
       return {
         verdict: "verified_done",
         currentStage: "verified_done",
@@ -1129,7 +1148,7 @@ export function evaluateGoalCompletion(
 
     // 3c. QA passed cleanly AGAINST A DEPLOYED BUILD (current or build-bound persisted verification) with no unresolved failures!
     //     Require the linked PR (if any) to be merged and no non-rollout open milestones left before completing or prompting global rollout.
-    if (prSatisfiesShipping && qaVerified && deployed && !hasUnresolvedQaBugs && nonGlobalOpenMilestones.length === 0 && !hasUnfinishedProseStatus(effectiveText)) {
+    if (prSatisfiesShipping && qaVerified && deployed && !hasUnresolvedQaBugs && nonGlobalOpenMilestones.length === 0 && !proseHasUnfinishedWork) {
       if (contract.featureFlagRollout || globalRolloutMilestones.length > 0) {
         if (reportOnlyScope || localOnlyScope) {
           return {
@@ -1342,12 +1361,6 @@ export function evaluateGoalCompletion(
     });
   }
 
-  const proseHasUnfinishedWork = Boolean(effectiveText) && (
-    analyzePassFractions(effectiveText).hasPartial
-    || OPEN_MILESTONE_SIGNAL_RE.test(effectiveText)
-    || hasUnfinishedProseStatus(effectiveText)
-    || GENERIC_BLOCKED_RE.test(effectiveText)
-  );
   const hasPendingMandatoryStage = (contract.workflowKind === "ship_and_qa" && !localOnlyScope)
     || contract.workflowKind === "store_submission"
     || (Boolean(effectiveText) && DEPLOY_NOT_STARTED_RE.test(effectiveText))
@@ -1555,8 +1568,10 @@ export class GoalContractStore {
       rec.deployAuthorized = true;
       rec.deployApprovedAt = new Date(at).toISOString();
       if (authorizeProdDeploy) {
+        rec.prodDeployRevoked = false;
         rec.prodDeployAuthorized = true;
       } else {
+        rec.prodDeployRevoked = true;
         rec.prodDeployAuthorized = false;
       }
     }

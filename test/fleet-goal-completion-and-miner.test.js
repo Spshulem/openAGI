@@ -3330,3 +3330,51 @@ test("PR #459 Round 30 regressions: prohibited deploy does not classify as ship_
   const vTfOnly = evaluateGoalCompletion(cTfOnly, tfOnlyThread);
   assert.notEqual(vTfOnly.ownerGate, "store_submit", "TestFlight-only goal must never offer public store_submit gate");
 });
+
+test("PR #459 Round 31 regressions: 'Deploy to staging only.' revokes persisted prodDeployAuthorized, and 'Documentation has not started.' blocks shipping verified_done", () => {
+  // 1. Initial "Deploy to production and QA" followed by direct owner message "Deploy to staging only."
+  //    MUST revoke prodDeployAuthorized and block production deploy continuation!
+  const prMerged = { ref: "acme/app#1001", state: "MERGED", ci: { state: "SUCCESS" }, unresolvedThreads: 0 };
+  const prodStart = {
+    key: "paseo:srv_local.narrow_prod_to_staging",
+    title: "Deploy to production and QA",
+    agentStatus: "idle",
+    lastUserAt: "2026-12-05T10:00:00.000Z",
+    lastUserText: "Deploy to production and QA.",
+    lastAgentAt: "2026-12-05T10:05:00.000Z",
+    lastAgentFull: "PR #1001 merged cleanly. Deployment has not started."
+  };
+  const c1 = deriveGoalContract(prodStart, { pr: prMerged });
+  assert.equal(c1.prodDeployAuthorized, true);
+
+  const narrowed = {
+    ...prodStart,
+    lastUserAt: "2026-12-05T10:10:00.000Z",
+    lastUserText: "Deploy to staging only."
+  };
+  const c2 = deriveGoalContract(narrowed, { existingContract: c1, pr: prMerged });
+  assert.equal(c2.prodDeployAuthorized, false, "'Deploy to staging only.' must revoke persisted prodDeployAuthorized");
+  assert.equal(c2.prodDeployRevoked, true);
+  const v2 = evaluateGoalCompletion(c2, narrowed, { pr: prMerged });
+  assert.notEqual(v2.verdict, "continue_goal", "narrowed staging-only scope must not emit production deploy continuation");
+
+  // Neutral follow-up preserves prodDeployAuthorized=false!
+  const neutralAfter = { ...narrowed, lastUserAt: "2026-12-05T10:15:00.000Z", lastUserText: "What is the current status?" };
+  const c3 = deriveGoalContract(neutralAfter, { existingContract: c2, pr: prMerged });
+  assert.equal(c3.prodDeployAuthorized, false);
+
+  // 2. "Deployed to staging. QA passed cleanly. Documentation has not started." MUST NOT return verified_done!
+  const docUnstartedThread = {
+    key: "paseo:srv_local.ship_doc_not_started",
+    title: "Deploy, QA, and update documentation",
+    agentStatus: "idle",
+    lastUserText: "Deploy to staging, QA, and update documentation.",
+    lastAgentFull: "Deployed to staging. QA passed cleanly. Documentation has not started."
+  };
+  const cDoc = deriveGoalContract(docUnstartedThread, { pr: prMerged });
+  assert.notEqual(
+    evaluateGoalCompletion(cDoc, docUnstartedThread, { pr: prMerged }).verdict,
+    "verified_done",
+    "'Documentation has not started.' must prevent shipping verified_done"
+  );
+});
