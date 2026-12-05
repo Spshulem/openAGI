@@ -12,6 +12,9 @@ export { SUPERVISOR_PREFIX };
 
 const PEER_AGENT_NOUN_SRC = String.raw`(?:agent|subagent|coordinator|(?:peer|remote[- ]?dev|other|another|helper|companion)\s+(?:agent|session|worker))`;
 const PEER_AGENT_ENTITY_RE = new RegExp(String.raw`\b((?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC})\b`, "i");
+const PEER_AGENT_ENTITY_GLOBAL_RE = new RegExp(String.raw`\b((?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC})\b`, "gi");
+const PEER_AGENT_COORD_TAIL_RE = new RegExp(String.raw`^(?:\s*,\s*and\s+|\s*,\s*|\s+and\s+)(?:the\s+|a\s+|an\s+|other\s+|another\s+)?((?:[a-z0-9_-]+\s+){0,3}${PEER_AGENT_NOUN_SRC})\b`, "i");
+const PEER_AGENT_CLAUSE_VERB_RE = /(?:\b(?:wait(?:ing|s|ed)?|will|won['’]?t|report(?:s|ed|ing)?|repl(?:y|ies|ied)|respond(?:s|ed|ing)?|finish(?:es|ed|ing)?|complete(?:s|d|ing)?|unblock(?:s|ed|ing)?|clear(?:s|ed|ing)?|free(?:s|d|ing)?|came|is|are|was|were|has|have|had|run(?:s|ning)?|ran|check(?:s|ed|ing)?|start(?:s|ed|ing)?|continu(?:e|es|ed|ing)|tell(?:s|ing)?|told|notif(?:y|ies|ied)|ping(?:s|ed|ing)?|no\s+longer)\b|['’]ll\b)/i;
 const PEER_AGENT_WAIT_NEGATION_RE = /\b(?:no(?:\s+longer)?|neither|none|not|never|without|stopped|won['’]?t|will\s+not|doesn['’]?t|does\s+not|don['’]?t|do\s+not|isn['’]?t|is\s+not|aren['’]?t|are\s+not)\b/i;
 
 export const PEER_AGENT_WAIT_PATTERNS = Object.freeze([
@@ -29,13 +32,51 @@ const PEER_AGENT_FUTURE_CONDITIONAL_RE = /\b(?:when|once)\b[^,.?!\n]{0,60}\b(?:r
 const PEER_AGENT_NEGATED_RESOLVE_RE = /\b(?:not(?:\s+yet)?|n['’]t|never|no\s+(?:reply|response|word|update))\b/i;
 const PEER_AGENT_GENERIC_ONLY_RE = /^(?:agent|subagent|coordinator|peer\s+agent|other\s+agent|another\s+agent|other\s+session|another\s+session)$/i;
 
-function extractPeerIdentity(text) {
-  const m = PEER_AGENT_ENTITY_RE.exec(String(text ?? ""));
-  if (!m) return null;
-  let norm = m[1].toLowerCase().replace(/\s+/g, " ").trim();
+function normalizePeerIdentity(raw) {
+  let norm = String(raw ?? "").toLowerCase().replace(/\s+/g, " ").trim();
   // Strip leading non-identifying filler words before the actor phrase.
-  norm = norm.replace(/^(?:(?:waiting|wait|on|for|once|when|the|a|an|that|this|my|our|your|from|by|to|of|is|was|are|were)\s+)+/i, "").trim();
+  norm = norm.replace(/^(?:(?:waiting|wait|on|for|once|when|and|the|a|an|that|this|my|our|your|from|by|to|of|is|was|are|were)\s+)+/i, "").trim();
   return norm || null;
+}
+
+function extractAllPeerIdentities(text) {
+  const out = [];
+  const seen = new Set();
+  for (const m of String(text ?? "").matchAll(PEER_AGENT_ENTITY_GLOBAL_RE)) {
+    const id = normalizePeerIdentity(m[1]);
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function splitPeerClauses(text) {
+  const rawSegments = String(text ?? "")
+    .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:but|however|though)\b\s*/i)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  const clauses = [];
+  for (const seg of rawSegments) {
+    const parts = seg.split(/\s*,?\s+\band\b\s+/i);
+    if (parts.length <= 1) {
+      clauses.push(seg);
+      continue;
+    }
+    let current = parts[0];
+    for (let i = 1; i < parts.length; i += 1) {
+      const nextPart = parts[i];
+      if (PEER_AGENT_CLAUSE_VERB_RE.test(current) && PEER_AGENT_CLAUSE_VERB_RE.test(nextPart)) {
+        clauses.push(current.trim());
+        current = nextPart;
+      } else {
+        current = `${current} and ${nextPart}`;
+      }
+    }
+    if (current.trim()) clauses.push(current.trim());
+  }
+  return clauses;
 }
 
 function peerIdentityMatches(pendingId, resolvedId) {
@@ -55,10 +96,7 @@ function isPeerWaitResolutionFragment(fragment) {
 export function isWaitingOnPeerAgent(text) {
   const s = stripMarkdown(String(text ?? "")).trim();
   if (!s) return false;
-  const clauses = s
-    .split(/\r?\n|(?<=[.!?])\s+|;\s*|\s*,?\s+\b(?:and|but|however|though)\b\s*/i)
-    .map((x) => x.trim())
-    .filter(Boolean);
+  const clauses = splitPeerClauses(s);
   const pendingPeers = new Set();
   let lastPeerId = null;
   const mentionsPeerAgent = PEER_AGENT_MENTION_RE.test(s);
@@ -82,20 +120,32 @@ export function isWaitingOnPeerAgent(text) {
       if (PEER_AGENT_WAIT_NEGATION_RE.test(waitSpan)) {
         continue;
       }
-      const peerId = extractPeerIdentity(matched[0]) ?? lastPeerId ?? "__generic__";
-      pendingPeers.add(peerId);
-      lastPeerId = peerId;
-      const tail = clause.slice(matched.index + matched[0].length);
-      if (isPeerWaitResolutionFragment(tail)) {
-        pendingPeers.delete(peerId);
+      const peerIds = extractAllPeerIdentities(waitSpan);
+      let restTail = clause.slice(matched.index + matched[0].length);
+      while (restTail) {
+        const cm = PEER_AGENT_COORD_TAIL_RE.exec(restTail);
+        if (!cm) break;
+        const extraId = normalizePeerIdentity(cm[1]);
+        if (extraId && !peerIds.includes(extraId)) peerIds.push(extraId);
+        restTail = restTail.slice(cm[0].length);
+      }
+      const addedPeers = peerIds.length > 0 ? peerIds : [lastPeerId ?? "__generic__"];
+      for (const peerId of addedPeers) {
+        pendingPeers.add(peerId);
+        lastPeerId = peerId;
+      }
+      if (isPeerWaitResolutionFragment(restTail)) {
+        for (const peerId of addedPeers) pendingPeers.delete(peerId);
       }
       continue;
     }
     if (pendingPeers.size > 0 && isPeerWaitResolutionFragment(clause)) {
-      const resolvedId = extractPeerIdentity(clause);
-      if (resolvedId && !PEER_AGENT_GENERIC_ONLY_RE.test(resolvedId)) {
-        for (const p of [...pendingPeers]) {
-          if (peerIdentityMatches(p, resolvedId)) pendingPeers.delete(p);
+      const resolvedIds = extractAllPeerIdentities(clause).filter((id) => !PEER_AGENT_GENERIC_ONLY_RE.test(id));
+      if (resolvedIds.length > 0) {
+        for (const resolvedId of resolvedIds) {
+          for (const p of [...pendingPeers]) {
+            if (peerIdentityMatches(p, resolvedId)) pendingPeers.delete(p);
+          }
         }
       } else if (/\bno\s+longer\s+(?:waiting|blocked)\b/i.test(clause) || PEER_AGENT_PLURAL_RESOLVE_RE.test(clause)) {
         pendingPeers.clear();

@@ -2162,4 +2162,25 @@ test("peer-agent wait never triggers idle-report keep-alive checks or premature 
     lastAgentText: "No other agent will report back to me. I'll run the check myself."
   });
   assert.notEqual(classifyThread(negatedCallback, { now: NOW }).wait?.source, "peer", "negated callback must not classify as peer wait");
+
+  // Coordinated peer list sharing a single waiting predicate keeps remaining peers pending.
+  const coordPeerList = makeThread({
+    key: "paseo:srv.coord-peer-list",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Still blocked on BuildBot3. Waiting on the test agent and the review agent. The test agent finished its checks."
+  });
+  const coordClassified = classifyThread(coordPeerList, { now: NOW });
+  assert.equal(coordClassified.state, "waiting-ci", "coordinated peer list with remaining pending peer must stay waiting-ci");
+  assert.equal(coordClassified.wait?.source, "peer");
+
+  const coordPeerListAllDone = makeThread({
+    key: "paseo:srv.coord-peer-list-done",
+    lastAgentAt: ago(15 * MIN),
+    lastActivityAt: ago(15 * MIN),
+    lastUserAt: ago(90 * MIN),
+    lastAgentText: "Waiting on the test agent and the review agent. The test agent and the review agent finished."
+  });
+  assert.notEqual(classifyThread(coordPeerListAllDone, { now: NOW }).wait?.source, "peer", "coordinated resolution of both peers clears wait");
 });
