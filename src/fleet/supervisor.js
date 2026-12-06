@@ -7669,6 +7669,35 @@ export class FleetSupervisor {
         return lastNudgeStartMs > 0 && lastUserMs > lastNudgeStartMs && (started - lastUserMs) < ownerDrivenMs;
       };
 
+      // If the owner recently tapped Merge & Deploy for this PR (and the deploy
+      // instruction was actually delivered or queued), propagate non-prod deploy
+      // authorization onto the contract BEFORE evaluating completion so the
+      // workflow resumes/continues cleanly instead of re-asking or stalling.
+      // Production deploys remain strictly owner-gated, and failed deploy-message
+      // deliveries keep the actionable deploy gate visible.
+      const contractPrKey = mergeAttemptKey(effectivePr?.ref ?? contract.prRef ?? null);
+      if (!contract.requiresProdDeploy && !contract.deployAuthorized && !contract.deployRevoked) {
+        const recentActions = Array.isArray(store.state?.actions) ? store.state.actions : [];
+        const recentlyAuthorizedDeploy = recentActions.some((a) => {
+          if (!a || a.status !== "done") return false;
+          if (!/(?:^|-)(?:admin-)?merge-deploy$/i.test(String(a.playbook ?? ""))) return false;
+          if (!["sent", "queued"].includes(String(a.deployDeliveryStatus ?? ""))) return false;
+          const actionMs = Date.parse(String(a.at ?? ""));
+          if (!Number.isFinite(actionMs)) return false;
+          const ageMs = started - actionMs;
+          if (ageMs < -60_000 || ageMs > 24 * 60 * 60_000) return false;
+          if (contractPrKey && mergeAttemptKey(a.prRef) === contractPrKey) return true;
+          return !contractPrKey && a.threadKey === thread.key && ageMs <= 30 * 60_000;
+        });
+        if (recentlyAuthorizedDeploy) {
+          this.goalContracts.resetContinuations(thread.key, {
+            authorizeDeploy: true,
+            authorizeProdDeploy: false,
+            at: started
+          });
+        }
+      }
+
       const prUnreadable = Boolean(itemPrUnreadable || ((thread.prRefs?.length || contract.prRef) && !effectivePr));
       const verdict = evaluateGoalCompletion(contract, thread, { pr: effectivePr, prUnreadable, classified, now: started });
       if (verdict.verdict === "verified_done") {
@@ -7893,24 +7922,8 @@ export class FleetSupervisor {
         const gatePrRef = pr?.ref ?? contract.prRef ?? null;
         const gatePrKey = mergeAttemptKey(gatePrRef);
         if (verdict.ownerGate === "deploy_approval") {
-          // If the owner recently tapped Merge & Deploy for this PR (within 24h),
-          // they already authorized non-prod staging deploy/QA — don't re-ask.
-          if (!contract.requiresProdDeploy) {
-            const recentActions = Array.isArray(store.state?.actions) ? store.state.actions : [];
-            const recentlyAuthorizedDeploy = recentActions.some((a) => {
-              if (!a || a.status !== "done") return false;
-              if (!/(?:^|-)(?:admin-)?merge-deploy$/i.test(String(a.playbook ?? ""))) return false;
-              const actionMs = Date.parse(String(a.at ?? ""));
-              if (!Number.isFinite(actionMs)) return false;
-              const ageMs = started - actionMs;
-              if (ageMs < -60_000 || ageMs > 24 * 60 * 60_000) return false;
-              if (gatePrKey && mergeAttemptKey(a.prRef) === gatePrKey) return true;
-              return !gatePrKey && a.threadKey === thread.key && ageMs <= 30 * 60_000;
-            });
-            if (recentlyAuthorizedDeploy) continue;
-          }
           // Dedupe deploy_approval asks per threadKey or normalized prRef against
-          // both queued asks and already-open questions so duplicates cannot pile up.
+          // both queued asks and non-stale open questions so duplicates cannot pile up.
           const isDeployAsk = (q) => Boolean(
             q && (
               q.meta?.ownerGate === "deploy_approval"
@@ -9343,6 +9356,19 @@ export class FleetSupervisor {
               const deployPrompt = `Owner merged ${prRef} and already authorized post-merge deployment to staging and live QA/smoke verification in scope. Proceed directly without asking again for staging deploy or release-cut approval; stop only before any production release or other red-line action, and report back once verified healthy.`;
               const sent = await this.sendOwnerMessage(targetKey, deployPrompt, { deadlineAt });
               deployDelivery = sent?.delivery ?? null;
+            }
+            this.store.updateAction(mergedAction.id, {
+              deployDeliveryStatus: deployDelivery?.status ?? "failed"
+            });
+            if (targetKey && ["sent", "queued"].includes(String(deployDelivery?.status ?? ""))) {
+              const existingContract = this.goalContracts.get(targetKey);
+              if (existingContract && !existingContract.requiresProdDeploy) {
+                this.goalContracts.resetContinuations(targetKey, {
+                  authorizeDeploy: true,
+                  authorizeProdDeploy: false,
+                  at: this.now()
+                });
+              }
             }
           }
           this.emitFleet(effectiveOp === "merge_and_deploy" ? "pr-merged-deploy" : "pr-merged");

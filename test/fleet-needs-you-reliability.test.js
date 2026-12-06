@@ -108,30 +108,28 @@ test("isSafeReadOnlyCommand allows safe command -v paths, kubectl config context
   assert.equal(isSafeReadOnlyCommand("cat /proc/1/environ"), false);
 });
 
-test("isSafeLocalFormatCheckCommand allows nx typecheck/lint/check, pnpm check:*, and vitest run only in isolated worktrees", () => {
+test("isSafeLocalFormatCheckCommand allows bounded static checks (tsc --noEmit, biome check/lint) only in isolated worktrees and rejects arbitrary package scripts", () => {
   const worktreeThread = { branch: "feat/reliability", cwd: "/home/dev/worktrees/app-feat" };
   const mainThread = { branch: "main", cwd: "/home/dev/app" };
 
-  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm exec nx run web-app:typecheck", worktreeThread), true);
-  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm exec nx run web-app:lint --skip-nx-cache", worktreeThread), true);
-  assert.equal(isSafeLocalFormatCheckCommand("pnpm check:translations", worktreeThread), true);
-  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm typecheck", worktreeThread), true);
-  assert.equal(isSafeLocalFormatCheckCommand("git diff --stat && devbox run -- pnpm exec vitest run --config vitest.config.ts src/foo.test.ts", worktreeThread), true);
-  assert.equal(isSafeLocalFormatCheckCommand("vitest run --config vitest.config.ts --no-file-parallelism --bail=1", worktreeThread), true);
+  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm exec tsc --noEmit", worktreeThread), true);
+  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm exec tsc --noEmit -p tsconfig.json --skipLibCheck", worktreeThread), true);
+  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm exec biome check src/app.ts", worktreeThread), true);
+  assert.equal(isSafeLocalFormatCheckCommand("git diff --stat && biome lint --no-errors-on-unmatched src/app.ts", worktreeThread), true);
 
   // Blocked on trunk branch:
-  assert.equal(isSafeLocalFormatCheckCommand("pnpm check:translations", mainThread), false);
-  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm exec nx run web-app:typecheck", mainThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm exec tsc --noEmit", mainThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("biome check src/app.ts", mainThread), false);
 
-  // Unsafe targets/flags MUST stay rejected even inside worktrees:
-  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm exec nx run web-app:deploy", worktreeThread), false);
-  assert.equal(isSafeLocalFormatCheckCommand("pnpm install", worktreeThread), false);
-  assert.equal(isSafeLocalFormatCheckCommand("pnpm check:translations --fix", worktreeThread), false);
-  assert.equal(isSafeLocalFormatCheckCommand("vitest run -u src/foo.test.ts", worktreeThread), false);
-  assert.equal(isSafeLocalFormatCheckCommand("vitest run --update src/foo.test.ts", worktreeThread), false);
-  assert.equal(isSafeLocalFormatCheckCommand("vitest run --watch src/foo.test.ts", worktreeThread), false);
-  assert.equal(isSafeLocalFormatCheckCommand("vitest run", worktreeThread), false);
-  assert.equal(isSafeLocalFormatCheckCommand("vitest run --config ../outside.ts", worktreeThread), false);
+  // Arbitrary package/project/test script runners and mutating flags MUST stay owner-gated:
+  assert.equal(isSafeLocalFormatCheckCommand("pnpm typecheck", worktreeThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("pnpm check:translations", worktreeThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm exec nx run web-app:typecheck", worktreeThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("vitest run --config vitest.config.ts src/foo.test.ts", worktreeThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("tsc -p tsconfig.json", worktreeThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("tsc --noEmit -p ../outside.json", worktreeThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("biome check --write src/app.ts", worktreeThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("biome check --unsafe src/app.ts", worktreeThread), false);
 });
 
 // ─── 2. Prompt card headline snippet ────────────────────────────────────────
@@ -353,7 +351,7 @@ test("deploy_approval goal gates dedupe per PR/thread and suppress non-prod re-a
   const now = Date.parse("2026-12-06T18:15:00.000Z");
   const supervisor = new FleetSupervisor({
     dataDir,
-    config: { enabled: true, limits: { bodyMax: 220, excerptMax: 800 } },
+    config: { enabled: true, mode: "auto", limits: { bodyMax: 220, excerptMax: 800 } },
     now: () => now
   });
 
@@ -416,27 +414,33 @@ test("deploy_approval goal gates dedupe per PR/thread and suppress non-prod re-a
   });
   assert.equal(asksDup.length, 0, "duplicate deploy_approval for same PR #10493 must be suppressed");
 
-  // Case B: recent owner-admin-merge-deploy suppresses non-prod staging deploy_approval for #11242.
+  // Case B: recent delivered owner-admin-merge-deploy authorizes non-prod staging deploy
+  // on the contract and schedules continuation instead of re-asking or silently stalling.
+  supervisor.store.setMode("auto");
   supervisor.store.recordAction({
     kind: "pr-admin-merge",
     playbook: "owner-admin-merge-deploy",
     threadKey: "paseo:srv.11242",
     prRef: "buildbetter-app/buildbetter#11242",
     status: "done",
+    deployDeliveryStatus: "sent",
     by: "owner",
     at: "2026-12-06T18:11:54.000Z",
     reason: "Admin merged #11242"
   });
   const asks11242 = [];
+  const decisions11242 = [];
   supervisor.processGoalCompletionContracts({
     items: [{
       thread: {
         key: "paseo:srv.11242",
+        kind: "paseo",
         title: "Fix onboarding flow",
         prRefs: ["buildbetter-app/buildbetter#11242"],
         lastUserText: "Merge #11242; check with me before cutting staging release and running staging QA.",
         lastUserAt: "2026-12-06T17:00:00.000Z",
-        lastAgentAt: "2026-12-06T18:12:50.000Z",
+        lastAgentAt: "2026-12-06T17:45:00.000Z",
+        lastActivityAt: "2026-12-06T17:45:00.000Z",
         lastAgentText: "PR #11242 is merged. Should I cut staging release and deploy to staging now?"
       },
       classified: { state: "needs-human", reason: "asking for staging deploy approval" },
@@ -444,11 +448,50 @@ test("deploy_approval goal gates dedupe per PR/thread and suppress non-prod re-a
       prUnreadable: false
     }],
     asks: asks11242,
-    decisions: [],
+    decisions: decisions11242,
     prs: new Map([["buildbetter-app/buildbetter#11242", { ref: "buildbetter-app/buildbetter#11242", state: "MERGED", mergedAt: "2026-12-06T18:11:54.000Z" }]]),
     started: now
   });
-  assert.equal(asks11242.length, 0, "non-prod deploy_approval right after Merge & Deploy must be suppressed");
+  assert.equal(asks11242.length, 0, "non-prod deploy_approval right after delivered Merge & Deploy must not re-ask");
+  assert.equal(supervisor.goalContracts.get("paseo:srv.11242")?.deployAuthorized, true, "contract must record non-prod deployAuthorized=true");
+  assert.equal(decisions11242.some((d) => d.threadKey === "paseo:srv.11242" && d.playbook === "goal-contract-continue"), true, "authorized staging deploy must schedule continuation instead of stalling");
+
+  // Case B2: if the post-merge deploy message FAILED delivery, keep the actionable deploy_approval gate visible!
+  supervisor.store.recordAction({
+    kind: "pr-merge",
+    playbook: "owner-merge-deploy",
+    threadKey: "paseo:srv.11243",
+    prRef: "buildbetter-app/buildbetter#11243",
+    status: "done",
+    deployDeliveryStatus: "blocked",
+    by: "owner",
+    at: "2026-12-06T18:11:54.000Z",
+    reason: "Merged #11243"
+  });
+  const asksFailedDelivery = [];
+  supervisor.processGoalCompletionContracts({
+    items: [{
+      thread: {
+        key: "paseo:srv.11243",
+        kind: "paseo",
+        title: "Failed deploy ping",
+        prRefs: ["buildbetter-app/buildbetter#11243"],
+        lastUserText: "Merge #11243; check with me before deploying and running QA.",
+        lastUserAt: "2026-12-06T17:00:00.000Z",
+        lastAgentAt: "2026-12-06T17:45:00.000Z",
+        lastActivityAt: "2026-12-06T17:45:00.000Z",
+        lastAgentText: "PR #11243 is merged. Ready to deploy and run QA — awaiting approval."
+      },
+      classified: { state: "needs-human", reason: "waiting on deploy approval" },
+      pr: { ref: "buildbetter-app/buildbetter#11243", state: "MERGED", mergedAt: "2026-12-06T18:11:54.000Z" },
+      prUnreadable: false
+    }],
+    asks: asksFailedDelivery,
+    decisions: [],
+    prs: new Map([["buildbetter-app/buildbetter#11243", { ref: "buildbetter-app/buildbetter#11243", state: "MERGED", mergedAt: "2026-12-06T18:11:54.000Z" }]]),
+    started: now
+  });
+  assert.equal(asksFailedDelivery.length, 1, "failed post-merge deploy delivery must keep the actionable deploy_approval gate visible");
 
   // Case C: production deploy_approval MUST NOT be suppressed even right after Merge & Deploy.
   const asksProd = [];

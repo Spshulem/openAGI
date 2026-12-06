@@ -298,10 +298,13 @@ function isLocalFormatOrCheckSegment(tokens) {
   if (cmd === "bash" || cmd === "sh") return args[0] === "-n" && args.length === 2 && localPathArgs(args.slice(1));
   if (cmd === "swiftc") return args[0] === "-parse" && localPathArgs(args.slice(1));
   if (cmd === "biome") {
-    if (args[0] !== "format") return false;
+    if (!["format", "check", "lint"].includes(args[0])) return false;
     const rest = args.slice(1);
     const flags = rest.filter((a) => a.startsWith("-"));
-    if (!flags.every((a) => ["--write", "--no-errors-on-unmatched"].includes(a))) return false;
+    const allowedFlags = args[0] === "format"
+      ? ["--write", "--no-errors-on-unmatched"]
+      : ["--no-errors-on-unmatched"];
+    if (!flags.every((a) => allowedFlags.includes(a))) return false;
     return localPathArgs(rest.filter((a) => !a.startsWith("-")));
   }
   if (cmd === "prettier") {
@@ -309,48 +312,25 @@ function isLocalFormatOrCheckSegment(tokens) {
     if (!flags.length || !flags.every((a) => ["--write", "--check", "--list-different", "-l", "-w", "-c"].includes(a))) return false;
     return localPathArgs(args.filter((a) => !a.startsWith("-")));
   }
-  if (cmd === "nx") {
-    if (args[0] !== "run") return false;
-    const rest = args.slice(1);
-    const flags = rest.filter((a) => a.startsWith("-"));
-    const pos = rest.filter((a) => !a.startsWith("-"));
-    if (!flags.every((a) => a === "--skip-nx-cache")) return false;
-    return pos.length === 1 && /^[A-Za-z0-9_.-]+:(?:typecheck|lint|check)$/.test(pos[0]);
-  }
-  if (cmd === "pnpm") {
-    return args.length === 1 && /^(?:check:[A-Za-z0-9:_-]+|typecheck|lint)$/.test(args[0]);
-  }
-  if (cmd === "vitest") {
-    if (args[0] !== "run") return false;
-    const rest = args.slice(1);
-    const pos = [];
-    let hasConfig = false;
-    for (let i = 0; i < rest.length; i += 1) {
-      const a = rest[i];
-      if (a === "--config" || a === "-c") {
-        if (i + 1 >= rest.length || !localPathArgs([rest[i + 1]])) return false;
-        hasConfig = true;
+  if (cmd === "tsc") {
+    // Parse/type-check only: MUST specify `--noEmit` and only safe local project flags.
+    let hasNoEmit = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === "--noEmit") { hasNoEmit = true; continue; }
+      if (a === "-p" || a === "--project") {
+        if (i + 1 >= args.length || !localPathArgs([args[i + 1]])) return false;
         i += 1;
         continue;
       }
-      if (a.startsWith("--config=")) {
-        const cfg = a.slice("--config=".length);
-        if (!localPathArgs([cfg])) return false;
-        hasConfig = true;
+      if (a.startsWith("--project=")) {
+        if (!localPathArgs([a.slice("--project=".length)])) return false;
         continue;
       }
-      if (a === "--reporter") {
-        if (i + 1 >= rest.length || !/^[A-Za-z0-9_-]+$/.test(rest[i + 1])) return false;
-        i += 1;
-        continue;
-      }
-      if (/^--reporter=[A-Za-z0-9_-]+$/.test(a)) continue;
-      if (/^--bail(?:=\d+)?$/.test(a)) continue;
-      if (["--no-file-parallelism", "--silent", "--run", "--passWithNoTests", "--no-color"].includes(a)) continue;
-      if (a.startsWith("-")) return false;
-      pos.push(a);
+      if (["--skipLibCheck", "--pretty", "--noErrorTruncation"].includes(a)) continue;
+      return false;
     }
-    return pos.length > 0 ? localPathArgs(pos) : hasConfig;
+    return hasNoEmit;
   }
   return false;
 }
