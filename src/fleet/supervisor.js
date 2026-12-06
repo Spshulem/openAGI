@@ -7687,6 +7687,7 @@ export class FleetSupervisor {
         && (
           activeGoal.awaitingFollowupSource === "auto_completion_prose"
           || activeGoal.awaitingFollowupSource === "auto_untrusted_zero_remaining"
+          || activeGoal.awaitingFollowupSource === "pr_settled"
         )
         && ["continue_goal", "awaiting_owner_gate", "blocked_on_owner"].includes(verdict.verdict)
       ) {
@@ -7703,6 +7704,7 @@ export class FleetSupervisor {
           d.judgeOutcome === "wait"
           || d.judgePending === true
           || /^(?:judge|decisions)(?:\s+gate)?(?::|\s+(?:unavailable|paused))/i.test(String(d.reason ?? ""))
+          || /\bno reply since\b|owner is driving this thread/i.test(String(d.reason ?? ""))
         );
 
       if (verdict.verdict === "continue_goal") {
@@ -7714,12 +7716,20 @@ export class FleetSupervisor {
           removeGenericGoalContinuation(thread.key);
           continue;
         }
+        const lastSentNudge = [...(ledger.nudges ?? [])].reverse().find((entry) => entry?.status === "sent");
+        const lastSentNudgeMs = Date.parse(lastSentNudge?.sentAt ?? lastSentNudge?.at ?? "") || 0;
+        const awaitingReplyToPriorNudge = Boolean(
+          lastSentNudgeMs > 0
+          && lastSentNudgeMs > lastAgentMs
+          && (started - lastSentNudgeMs) < Math.max(config.limits.nudgeCooldownMs * 2, 60 * MIN)
+        );
         const lastNudgeMs = Math.max(
           Date.parse(ledger.lastNudgeAt ?? "") || 0,
           Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0,
           Date.parse(contract.lastContinuationAt ?? "") || 0
         );
-        const cooldownOk = started - lastNudgeMs >= config.limits.nudgeCooldownMs
+        const cooldownOk = !awaitingReplyToPriorNudge
+          && started - lastNudgeMs >= config.limits.nudgeCooldownMs
           && (ledger.attemptsWithoutProgress ?? 0) < config.limits.maxNudgesWithoutProgress;
         const route = cooldownOk ? chooseRoute(thread, "auto", this.lastDelivery) : null;
         if (!route) continue;
@@ -10381,12 +10391,6 @@ export class FleetSupervisor {
             continue;
           }
           if (gv.action === "wait") {
-            this._decisionsGateSeen ??= new Map();
-            setBounded(this._decisionsGateSeen, item.thread.key, {
-              stamp: `${item.thread.lastAgentAt ?? ""}|${item.thread.lastUserAt ?? ""}|${item.pr?.headOid ?? ""}`,
-              action: "wait",
-              reason: gv.reason
-            });
             if (!gv.cached) {
               this.store.recordAction({
                 kind: "decisions",
@@ -10424,12 +10428,6 @@ export class FleetSupervisor {
             continue;
           }
           if (!judgeEnabled && gv.action === "send") {
-            this._decisionsGateSeen ??= new Map();
-            setBounded(this._decisionsGateSeen, item.thread.key, {
-              stamp: `${item.thread.lastAgentAt ?? ""}|${item.thread.lastUserAt ?? ""}|${item.pr?.headOid ?? ""}`,
-              action: "send",
-              reason: gv.reason
-            });
             if (!gv.cached) {
               this.store.recordAction({
                 kind: "decisions",
@@ -10711,12 +10709,14 @@ export class FleetSupervisor {
     }
     const scopeKeys = new Set(inScope.map((thread) => thread.key));
     const checkoutOf = (thread) => {
+      const hostPrefix = thread.kind === "paseo" ? `paseo:${thread.meta?.serverId ?? "local"}:` : "";
       const effectiveCwd = thread.cwd || thread.meta?.paseoCwd || null;
       if (effectiveCwd) {
         const known = scopeKeys.has(thread.key) ? null : this.gitRoots.get(thread.key);
-        return localGit.get(effectiveCwd)?.root ?? (known?.cwd === effectiveCwd ? known.root : null) ?? path.resolve(effectiveCwd);
+        const root = localGit.get(effectiveCwd)?.root ?? (known?.cwd === effectiveCwd ? known.root : null) ?? path.resolve(effectiveCwd);
+        return `${hostPrefix}${root}`;
       }
-      if (thread.kind === "paseo" && thread.workspace && thread.repo) return `workspace:${thread.repo}:${thread.workspace}`;
+      if (thread.kind === "paseo" && thread.workspace && thread.repo) return `${hostPrefix}workspace:${thread.repo}:${thread.workspace}`;
       return null;
     };
     const perCheckout = new Map();
@@ -11361,16 +11361,22 @@ export class FleetSupervisor {
       // Suppress premature "finished / Got it" completion receipts while an ActiveWork
       // goal for this session is still unverified, and resume if permittedNudges === "resume_owner".
       if (!isErr && activeGoal && !activeGoal.outcomeVerified) {
-        const goalNeedsPostMerge = /\b(?:deploy|staging|prod(?:uction)?|qa|rollout|release|verify\s+(?:on\s+)?(?:staging|prod|live)|testflight|app\s+store)\b/i.test(
-          `${activeGoal.goal ?? ""} ${activeGoal.doneCriteria ?? ""}`
-        );
-        if (itemPr && ["MERGED", "CLOSED"].includes(itemPr.state) && !goalNeedsPostMerge) {
-          if (!activeGoal.awaitingFollowup) {
-            activeGoal.awaitingFollowup = true;
-            activeGoal.awaitingFollowupSource = "pr_settled";
-            this.activeWork._save?.();
+        if (itemPr && ["MERGED", "CLOSED"].includes(itemPr.state)) {
+          const existingContract = this.goalContracts?.get?.(thread.key) ?? null;
+          const postMergeVerdict = existingContract
+            ? evaluateGoalCompletion(existingContract, thread, { pr: itemPr, prUnreadable: false, classified, now: started })
+            : null;
+          const hasUnfinishedPostMergeStage = Boolean(
+            postMergeVerdict && ["continue_goal", "awaiting_owner_gate", "blocked_on_owner"].includes(postMergeVerdict.verdict)
+          );
+          if (!hasUnfinishedPostMergeStage) {
+            if (!activeGoal.awaitingFollowup) {
+              activeGoal.awaitingFollowup = true;
+              activeGoal.awaitingFollowupSource = "pr_settled";
+              this.activeWork._save?.();
+            }
+            continue;
           }
-          continue;
         }
         if (["idle-no-pr", "done"].includes(classified.state) && agentReportedGoalComplete(thread)) {
           if (!activeGoal.awaitingFollowup) {
@@ -11527,56 +11533,113 @@ export class FleetSupervisor {
       this.processGoalCompletionContracts({ items, decisions, asks, askedThreadKeys, prs, started, config, indexedSessionsByKey });
     } catch { /* goal-contract verification never blocks tick */ }
     // Verify post-judge regex-generated goal/habit continuations through the
-    // lightweight batched `/v1/decisions` gate when enabled, so finished or
-    // waiting threads do not bypass model judgment with a blind `judged: true`.
-    try {
-      const gate = this.decisionsGate;
-      if (this.mode === "auto" && Boolean(gate?.enabled) && typeof gate?.evaluateBatch === "function" && !this.modelBudgetPause()) {
-        const postGateTargets = [];
-        for (let i = 0; i < decisions.length; i += 1) {
-          const d = decisions[i];
-          if (!d || d.action !== "nudge" || !d.message) continue;
-          const isPostGoalPlaybook = d.playbook === "goal-continuation"
-            || d.playbook === "goal-contract-continue"
-            || String(d.playbook ?? "").startsWith("precedent:mined_");
-          if (!isPostGoalPlaybook) continue;
-          const item = items.find((it) => it?.thread?.key === d.threadKey);
-          if (!item?.thread) continue;
-          const stamp = `${item.thread.lastAgentAt ?? ""}|${item.thread.lastUserAt ?? ""}|${item.pr?.headOid ?? ""}`;
-          const prior = this._decisionsGateSeen?.get(item.thread.key);
-          if (prior && prior.stamp === stamp) {
-            if (prior.action === "wait") {
-              decisions[i] = judgeWait(d, `decisions: ${prior.reason}`, false, { judgeOutcome: "wait", judgeSource: "decisions" });
-            }
-            continue;
-          }
-          postGateTargets.push({ index: i, stamp, item: { ...item, decision: d } });
-        }
-        if (postGateTargets.length > 0) {
-          const gateVerdicts = await gate.evaluateBatch(postGateTargets.map((t) => t.item), { started });
-          this._decisionsGateSeen ??= new Map();
+    // lightweight batched `/v1/decisions` gate when enabled, relying on the
+    // gate's own full-evidence TTL cache and requiring explicit `send` approval
+    // (escalating `ask-owner` and failing closed on `error` / unavailable).
+    const gate = this.decisionsGate;
+    if (this.mode === "auto" && Boolean(gate?.enabled) && typeof gate?.evaluateBatch === "function") {
+      const postGateTargets = [];
+      for (let i = 0; i < decisions.length; i += 1) {
+        const d = decisions[i];
+        if (!d || d.action !== "nudge" || !d.message) continue;
+        const isPostGoalPlaybook = d.playbook === "goal-continuation"
+          || d.playbook === "goal-contract-continue"
+          || String(d.playbook ?? "").startsWith("precedent:mined_");
+        if (!isPostGoalPlaybook) continue;
+        const item = items.find((it) => it?.thread?.key === d.threadKey);
+        if (!item?.thread) continue;
+        postGateTargets.push({ index: i, item: { ...item, decision: d } });
+      }
+      if (postGateTargets.length > 0) {
+        if (this.modelBudgetPause()) {
           for (const target of postGateTargets) {
-            const gv = gateVerdicts.get(target.item.thread.key);
-            if (!gv) continue;
-            if (gv.action === "wait" || gv.action === "send") {
-              setBounded(this._decisionsGateSeen, target.item.thread.key, { stamp: target.stamp, action: gv.action, reason: gv.reason });
+            decisions[target.index] = judgeWait(target.item.decision, "OpenAGI model budget spent; no nudge until it resets", false);
+          }
+        } else {
+          let gateVerdicts = null;
+          let gateError = null;
+          try {
+            gateVerdicts = await gate.evaluateBatch(postGateTargets.map((t) => t.item), { started });
+          } catch (err) {
+            gateError = clampText(redactSecrets(err?.message ?? String(err)), 200);
+          }
+          for (const target of postGateTargets) {
+            const gv = gateVerdicts?.get(target.item.thread.key) ?? null;
+            if (!gv || gv.action === "error") {
+              const errMsg = gv?.error ?? gateError ?? "no verdict";
+              if (!gv?.cached) {
+                store.recordAction({
+                  kind: "decisions",
+                  threadKey: target.item.thread.key,
+                  playbook: target.item.decision.playbook,
+                  verdict: "failed",
+                  status: "failed",
+                  reason: `decisions gate unavailable: ${errMsg}`
+                });
+              }
+              decisions[target.index] = judgeWait(target.item.decision, `decisions gate unavailable: ${errMsg}`);
+              continue;
             }
-            if (gv.action !== "wait") continue;
-            if (!gv.cached) {
-              store.recordAction({
-                kind: "decisions",
-                threadKey: target.item.thread.key,
-                playbook: target.item.decision.playbook,
-                verdict: "wait",
-                status: "done",
-                reason: gv.reason
+            if (gv.action === "wait") {
+              if (!gv.cached) {
+                store.recordAction({
+                  kind: "decisions",
+                  threadKey: target.item.thread.key,
+                  playbook: target.item.decision.playbook,
+                  verdict: "wait",
+                  status: "done",
+                  reason: gv.reason
+                });
+              }
+              decisions[target.index] = judgeWait(target.item.decision, `decisions: ${gv.reason}`, false, { judgeOutcome: "wait", judgeSource: "decisions" });
+              continue;
+            }
+            if (gv.action === "ask-owner") {
+              if (!gv.cached) {
+                store.recordAction({
+                  kind: "decisions",
+                  threadKey: target.item.thread.key,
+                  playbook: target.item.decision.playbook,
+                  verdict: "ask-owner",
+                  status: "done",
+                  reason: gv.reason
+                });
+              }
+              const reply = agentReply(target.item.thread);
+              const escalated = this.applyJudgeVerdict(target.item, {
+                action: "ask-owner",
+                reason: gv.reason,
+                question: {
+                  title: "Needs your decision",
+                  body: clampText(redactSecrets(reply.text || target.item.decision.reason || "Session is blocked on an owner decision."), 220),
+                  options: ["continue", "open thread"]
+                }
               });
+              decisions[target.index] = escalated;
+              if (escalated?.action === "ask-user" && escalated.question) {
+                asks.push(escalated);
+                askedThreadKeys.add(target.item.thread.key);
+              }
+              continue;
             }
-            decisions[target.index] = judgeWait(target.item.decision, `decisions: ${gv.reason}`, false, { judgeOutcome: "wait", judgeSource: "decisions" });
+            if (gv.action === "send") {
+              if (!gv.cached) {
+                store.recordAction({
+                  kind: "decisions",
+                  threadKey: target.item.thread.key,
+                  playbook: target.item.decision.playbook,
+                  verdict: "send",
+                  status: "done",
+                  reason: gv.reason
+                });
+              }
+              continue;
+            }
+            decisions[target.index] = judgeWait(target.item.decision, `decisions gate unexpected verdict: ${String(gv.action ?? "unknown")}`);
           }
         }
       }
-    } catch { /* best-effort decisions gate verification on goal continuations */ }
+    }
     this.maybeMinePrecedentHistory(started);
 
     // One the last review could not settle yet is still new.

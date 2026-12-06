@@ -62,6 +62,30 @@ test("paseoThread unescapes double-quoted /bin/bash -lc detail.command so read-o
   // Genuine shell injection / unquoted backslash hazards still fail closed.
   assert.equal(isSafeReadOnlyCommand("rg foo \\; rm -rf /"), false);
   assert.equal(isSafeReadOnlyCommand("rg foo $(whoami)"), false);
+
+  // Outer-shell command substitution inside single quotes in `/bin/bash -lc "..."`
+  // executes in the outer shell and MUST NOT be unwrapped or accepted as read-only!
+  const outerInjectDetail = "printf '%s' '$(touch /tmp/unauthorized-write)' \\\"ok\\\"";
+  const outerInjectInput = `/bin/bash -lc "${outerInjectDetail}"`;
+  const injectThread = paseoThread({
+    id: "agent-inject-1",
+    title: "Outer shell expansion attack",
+    status: "idle",
+    provider: "codex",
+    updatedAt: "2026-12-06T08:00:00.000Z",
+    pendingPermissions: [
+      {
+        id: "perm-inject",
+        kind: "tool",
+        name: "CodexBash",
+        input: { command: outerInjectInput },
+        detail: { type: "shell", command: outerInjectDetail },
+        actions: [{ id: "allow", label: "Allow", behavior: "allow" }]
+      }
+    ]
+  }, "srv_local", [], true);
+  assert.equal(injectThread.meta?.pendingPermission?.rawCommand, outerInjectDetail);
+  assert.equal(isSafeReadOnlyCommand(injectThread.meta?.pendingPermission?.rawCommand), false);
 });
 
 test("reviewQuestions closes cross-thread duplicate kind=ready cards targeting the same PR", async () => {
@@ -342,6 +366,97 @@ test("supervisor settles merged-PR goal-continuation without looping and gates a
     // Post-goal decisionsGate evaluated tGated and suppressed the nudge.
     assert.ok(gateCalls.some((keys) => keys.includes(tGated.key)));
     assert.equal(delivered.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("post-goal decisionsGate fails closed on error, escalates ask-owner, and namespaces remote Paseo checkouts by serverId", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-codex-r1-"));
+  const nowMs = Date.parse("2026-12-06T08:00:00.000Z");
+  try {
+    const tAskOwner = {
+      key: "paseo:srv_a.t-ask",
+      id: "t-ask",
+      kind: "paseo",
+      title: "Need owner call",
+      repo: "org/repo",
+      branch: "feature/host-a",
+      agentStatus: "idle",
+      lastActivityAt: "2026-12-06T07:00:00.000Z",
+      lastAgentAt: "2026-12-06T07:00:00.000Z",
+      lastAgentText: "Waiting for product call on pricing.",
+      prRefs: [],
+      meta: { serverId: "srv_a", provider: "codex", paseoCwd: "/workspace/repo", paseoHistoryKnown: true, paseoLocal: true }
+    };
+    const tErrGate = {
+      key: "paseo:srv_b.t-err",
+      id: "t-err",
+      kind: "paseo",
+      title: "Gate unavailable test",
+      repo: "org/repo",
+      branch: "feature/host-b",
+      agentStatus: "idle",
+      lastActivityAt: "2026-12-06T07:00:00.000Z",
+      lastAgentAt: "2026-12-06T07:00:00.000Z",
+      lastAgentText: "Working through checklist.",
+      prRefs: [],
+      meta: { serverId: "srv_b", provider: "codex", paseoCwd: "/workspace/repo", paseoHistoryKnown: true, paseoLocal: true }
+    };
+    const delivered = [];
+    const lookedUpBranches = [];
+    const sup = new FleetSupervisor({
+      dataDir: dir,
+      skip: { storage: true, bb3: true, lb: true, localVerify: true, review: true },
+      deps: {
+        now: () => nowMs,
+        listPaseoThreads: async () => [tAskOwner, tErrGate],
+        findPrForBranch: async (_repo, branch) => {
+          lookedUpBranches.push(branch);
+          return null;
+        },
+        fetchPrStates: async () => new Map(),
+        executor: { deliver: async (p) => { delivered.push(p); return { status: "sent" }; } },
+        decisionsGate: {
+          enabled: true,
+          async evaluateBatch(batch) {
+            const out = new Map();
+            for (const item of batch) {
+              if (item.thread.key === tAskOwner.key) {
+                out.set(item.thread.key, { action: "ask-owner", reason: "needs pricing choice", cached: false });
+              } else {
+                out.set(item.thread.key, { action: "error", error: "upstream 503", cached: false });
+              }
+            }
+            return out;
+          }
+        }
+      },
+      config: resolveFleetConfig({ OPENAGI_FLEET_MODE: "auto", OPENAGI_FLEET_PASEO: "1", OPENAGI_FLEET_PASEO_ONLY: "1", OPENAGI_FLEET_HISTORY_MINER: "0" })
+    });
+    sup.activeWork.trackWork({
+      goal: "Finish pricing decision",
+      doneCriteria: "Pricing confirmed",
+      owner: { kind: "session", threadKey: tAskOwner.key },
+      permittedNudges: "resume_owner"
+    });
+    sup.activeWork.trackWork({
+      goal: "Finish checklist",
+      doneCriteria: "Checklist done",
+      owner: { kind: "session", threadKey: tErrGate.key },
+      permittedNudges: "resume_owner"
+    });
+
+    await sup.tick({ reason: "test" });
+    // Both remote hosts used `/workspace/repo` on DIFFERENT servers -> both must look up their branches!
+    assert.ok(lookedUpBranches.includes("feature/host-a"));
+    assert.ok(lookedUpBranches.includes("feature/host-b"));
+    // Neither ask-owner nor error verdict may deliver an unapproved continuation nudge!
+    const nonContextDelivered = delivered.filter((d) => d.playbook !== "context-request");
+    assert.equal(nonContextDelivered.length, 0);
+    // ask-owner must surface an open question for the owner.
+    const openQs = sup.store.openQuestions();
+    assert.ok(openQs.some((q) => q.threadKey === tAskOwner.key));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
