@@ -364,6 +364,33 @@ function providerAuthIntent(ctx) {
   const model = detail.model ? fact(detail.model, 40) : "";
   const who = providers.length ? providers.join("/") : "provider";
   const scope = [providers.length ? `providers=${providers.join(",")}` : "", model ? `model=${model}` : ""].filter(Boolean).join(", ");
+  const serviceTier = String(thread.meta?.settings?.serviceTier ?? "").trim().toLowerCase();
+  const isCodexAuth = providers.length
+    ? providers.some((name) => name.toLowerCase() === "codex")
+    : String(thread.meta?.provider ?? "").trim().toLowerCase() === "codex";
+  if (serviceTier === "ultrafast" && isCodexAuth) {
+    const fingerprint = shortHash(`${providers.join(",")}|${model}|ultrafast`).slice(0, 8);
+    const canSwitchTier = thread.kind === "paseo" && String(thread.key ?? "").startsWith("paseo:");
+    const options = canSwitchTier ? ["Switch to Fast", "retry", "later"] : ["retry", "later"];
+    const guidance = canSwitchTier
+      ? "Normal/Fast tiers work. Choose Switch to Fast to change speed and retry."
+      : "Normal/Fast tiers work. Switch speed from Ultrafast to Fast/Normal, then answer retry.";
+    return {
+      type: "ask",
+      reason: `codex Ultrafast tier unavailable${scope ? ` (${scope}, service_tier=ultrafast)` : " (service_tier=ultrafast)"}; auto-resume held until switched to Fast/Normal or promax auth returns`,
+      question: {
+        ...question(
+          ctx,
+          `${ctx.facts.label}: Ultrafast unavailable on proxy. Switch to Fast?`,
+          `${ctx.facts.label} stopped: Ultrafast${model ? ` (${model})` : ""} has no available promax ${who} auth on the proxy. ${guidance}`,
+          options,
+          `provider-auth:${thread.key}:${fingerprint}`,
+          "infra"
+        ),
+        ...(canSwitchTier ? { meta: { providerAuthKind: "codex-ultrafast", targetServiceTier: "priority" } } : {})
+      }
+    };
+  }
   const fingerprint = shortHash(`${providers.join(",")}|${model}`).slice(0, 8);
   return {
     type: "ask", reason: `provider auth missing${scope ? ` (${scope})` : ""}; auto-resume held until it is fixed`,

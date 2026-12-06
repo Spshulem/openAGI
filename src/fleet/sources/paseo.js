@@ -535,6 +535,12 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
   const hasBlockingPermission = Boolean(pendingPermission) || (Boolean(agent.pendingPermissions?.length) && !pendingCard);
   const permissionFeature = (Array.isArray(agent.features) ? agent.features : [])
     .find((feature) => feature?.type === "select" && /permission|approval|sandbox|tool.?policy/i.test(`${feature.id} ${feature.label}`));
+  const serviceTierFeature = (Array.isArray(agent.features) ? agent.features : [])
+    .find((feature) => feature?.type === "select" && feature?.id === "service_tier");
+  const rawServiceTier = (typeof agent.options?.service_tier === "string" && agent.options.service_tier.trim())
+    || (typeof serviceTierFeature?.value === "string" && serviceTierFeature.value.trim())
+    || (typeof agent.config?.providerOptions?.service_tier === "string" && agent.config.providerOptions.service_tier.trim())
+    || null;
   const rawWorkspace = String(agent.workspaceId ?? "").trim();
   const conductorWorkspace = String(agent.labels?.["migration.conductorWorkspaceName"] ?? "").trim()
     || (/\/\.conductor\/([^/]+)/.exec(String(agent.cwd ?? ""))?.[1] ?? "");
@@ -563,7 +569,7 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
   // (currentError): that turn failed, whatever the kind, so a transient one
   // (capacity, network) reaches the backoff instead of reading as running.
   const hardTerminalError = Boolean(
-    detectedError && (["usage-limit", "session-limit", "model-limit", "logged-out", "disk-full"].includes(detectedError.kind)
+    detectedError && (["usage-limit", "session-limit", "model-limit", "logged-out", "provider-auth", "disk-full"].includes(detectedError.kind)
       || agent.status === "running")
   );
   return {
@@ -595,6 +601,7 @@ export function paseoThread(agent, serverId, entries = [], historyKnown = true, 
         model: clampText(redactSecrets(agent.model ?? ""), 100) || null,
         reasoningEffort: clampText(redactSecrets(agent.effectiveThinkingOptionId ?? agent.thinkingOptionId ?? ""), 80) || null,
         permissions: permissionFeature?.value ? clampText(redactSecrets(permissionFeature.value), 80) : null,
+        ...(rawServiceTier ? { serviceTier: clampText(redactSecrets(rawServiceTier), 40) } : {}),
         pendingPermissionCount: Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions.length : 0,
         busy: Boolean(agent.activeTurn) || ["running", "initializing"].includes(agent.status),
         authoritative: false

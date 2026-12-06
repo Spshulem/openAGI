@@ -153,6 +153,64 @@ test("row: provider-auth asks the owner and never resumes, however long or often
   assert.notEqual(run(other).decision.question.dedupeKey, decision.question.dedupeKey);
 });
 
+test("row: Codex Ultrafast provider-auth identifies promax tier issue and offers Switch to Fast on Paseo", () => {
+  const astraAuthErr = "[System Error] unexpected status 503 Service Unavailable: auth_not_found: no auth available (providers=codex, model=gpt-6.2-astra)";
+  const paseoUltrafast = makeThread({
+    key: "paseo:host.ads",
+    kind: "paseo",
+    agentStatus: "error",
+    lastAgentAt: ago(2 * MIN),
+    lastActivityAt: ago(2 * MIN),
+    error: { kind: "provider-auth", text: astraAuthErr, resetAt: null },
+    meta: { provider: "codex", model: "gpt-6.2-astra", settings: { model: "gpt-6.2-astra", serviceTier: "ultrafast" } }
+  });
+  const { classified, decision } = run(paseoUltrafast);
+  assert.equal(classified.infraKind, "provider-auth");
+  assert.equal(decision.action, "ask-user");
+  assert.equal(decision.message, null);
+  assert.equal(decision.question.kind, "infra");
+  assert.deepEqual(decision.question.options, ["Switch to Fast", "retry", "later"]);
+  assert.match(decision.question.title, /Ultrafast unavailable on proxy\. Switch to Fast\?/);
+  assert.ok(decision.question.title.length <= 100);
+  assert.match(decision.question.body, /Ultrafast \(gpt-6\.2-astra\).*promax codex/i);
+  assert.match(decision.question.body, /Normal\/Fast tiers work/);
+  assert.doesNotMatch(`${decision.question.title} ${decision.question.body}`, /no signed-in codex account|System Error|503/);
+  assert.deepEqual(decision.question.meta, { providerAuthKind: "codex-ultrafast", targetServiceTier: "priority" });
+
+  // Normal/Fast tier Codex auth_not_found keeps the standard missing-auth card and distinct dedupeKey.
+  const paseoFast = makeThread({
+    ...paseoUltrafast,
+    meta: { provider: "codex", model: "gpt-6.2-astra", settings: { model: "gpt-6.2-astra", serviceTier: "priority" } }
+  });
+  const fastDecision = run(paseoFast).decision;
+  assert.deepEqual(fastDecision.question.options, ["retry", "later"]);
+  assert.match(fastDecision.question.title, /no codex auth on the proxy/);
+  assert.notEqual(fastDecision.question.dedupeKey, decision.question.dedupeKey);
+
+  // Non-Paseo Codex Ultrafast chat gets Ultrafast guidance without the Paseo-only switch button.
+  const nonPaseoUltrafast = makeThread({
+    key: "codex:local-1",
+    kind: "codex",
+    agentStatus: "error",
+    lastAgentAt: ago(2 * MIN),
+    lastActivityAt: ago(2 * MIN),
+    error: { kind: "provider-auth", text: astraAuthErr, resetAt: null },
+    meta: { provider: "codex", model: "gpt-6.2-astra", settings: { model: "gpt-6.2-astra", serviceTier: "ultrafast" } }
+  });
+  const nonPaseoDecision = run(nonPaseoUltrafast).decision;
+  assert.deepEqual(nonPaseoDecision.question.options, ["retry", "later"]);
+  assert.match(nonPaseoDecision.question.body, /Switch speed from Ultrafast to Fast\/Normal/);
+  assert.equal(nonPaseoDecision.question.meta, undefined);
+
+  // Non-Codex auth_not_found does not trigger Codex Ultrafast handling.
+  const claudeErr = makeThread({
+    ...paseoUltrafast,
+    error: { kind: "provider-auth", text: "[System Error] unexpected status 503 Service Unavailable: auth_not_found: no auth available (providers=claude, model=claude-opus-5-5)", resetAt: null }
+  });
+  assert.deepEqual(run(claudeErr).decision.question.options, ["retry", "later"]);
+  assert.match(run(claudeErr).decision.question.title, /no claude auth on the proxy/);
+});
+
 test("row: a genuine 503 overload still backs off and resumes", () => {
   const thread = makeThread({ agentStatus: "error", lastAgentAt: ago(2 * MIN), lastActivityAt: ago(2 * MIN), error: { kind: "overloaded", text: "unexpected status 503 Service Unavailable", resetAt: null } });
   assert.equal(run(thread).decision.action, "wait");

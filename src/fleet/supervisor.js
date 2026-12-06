@@ -993,6 +993,8 @@ function ownerReply(text) {
 // "retry" on a logged-out / provider-auth / disk-full question means the
 // owner fixed it.
 const RETRY_DELIVERY = "Owner fixed the blocker (login, provider auth or disk). Retry: continue where you stopped.";
+const SWITCHED_FAST_DELIVERY = "Owner switched Speed from Ultrafast to Fast (priority) because Codex promax auth/quota was unavailable. Retry: continue where you stopped.";
+const SWITCHED_NORMAL_DELIVERY = "Owner switched Speed from Ultrafast to Normal (default) because Codex promax auth/quota was unavailable. Retry: continue where you stopped.";
 // "added" on an account-cap question means new capacity: resume now.
 const ADDED_DELIVERY = "Owner added account capacity. Continue where you stopped.";
 const RESTART_REPEAT_MS = 10 * 60_000;
@@ -4682,9 +4684,57 @@ export class FleetSupervisor {
         const playbook = this.playbooks().get("account-switched");
         delivery = await this.resumeAll(question, playbook?.body || ADDED_DELIVERY, settling, { restartApps: playbook?.restartApps ?? [], startedAt, deadlineAt });
       }
+      // "Switch to Fast" on a Codex Ultrafast provider-auth card switches the
+      // Paseo session's speed tier from Ultrafast -> priority (or default if
+      // priority is unsupported), verifies readback, and then retries.
+      let switchedTier = null;
+      if (question.kind === "infra" && answer === "Switch to Fast") {
+        if (question.meta?.providerAuthKind !== "codex-ultrafast" || !String(question.threadKey ?? "").startsWith("paseo:")) {
+          const blocked = { status: "blocked", route: "paseo-settings", detail: "Only Codex Ultrafast Paseo sessions can switch Speed tier automatically." };
+          return { question: this.noteUndeliveredAnswer(id, answer, blocked), delivery: blocked };
+        }
+        let read;
+        try {
+          read = await this.paseoSessionSettings(question.threadKey);
+        } catch (err) {
+          const blocked = { status: "blocked", route: "paseo-settings", detail: clampText(redactSecrets(String(err?.message ?? "Could not read Paseo session settings.")), 240) };
+          return { question: this.noteUndeliveredAnswer(id, answer, blocked), delivery: blocked };
+        }
+        if (!read?.ok || !read.settings) {
+          const blocked = { status: "blocked", route: "paseo-settings", detail: read?.detail || "Could not read Paseo session settings." };
+          return { question: this.noteUndeliveredAnswer(id, answer, blocked), delivery: blocked };
+        }
+        const choices = Array.isArray(read.settings.supported?.serviceTier) ? read.settings.supported.serviceTier : [];
+        const preferred = String(question.meta?.targetServiceTier ?? "priority").trim() || "priority";
+        const selectable = (tierId) => choices.find((item) => item?.id === tierId && item?.selectable !== false)?.id ?? null;
+        const targetTier = selectable(preferred) ?? selectable("priority") ?? selectable("default");
+        if (!targetTier) {
+          const blocked = { status: "blocked", route: "paseo-settings", detail: "This session does not expose a Fast or Normal speed tier to switch to." };
+          return { question: this.noteUndeliveredAnswer(id, answer, blocked), delivery: blocked };
+        }
+        const currentTier = String(read.settings.current?.serviceTier ?? "").trim().toLowerCase();
+        if (currentTier !== targetTier.toLowerCase()) {
+          let applied;
+          try {
+            applied = await this.updatePaseoSessionSettings(question.threadKey, {
+              confirmed: true,
+              targetFingerprint: read.settings.targetFingerprint,
+              serviceTier: targetTier
+            });
+          } catch (err) {
+            const blocked = { status: "blocked", route: "paseo-settings", detail: clampText(redactSecrets(String(err?.message ?? "Could not switch Speed tier in Paseo.")), 240) };
+            return { question: this.noteUndeliveredAnswer(id, answer, blocked), delivery: blocked };
+          }
+          if (!applied?.ok) {
+            const blocked = { status: "blocked", route: "paseo-settings", detail: applied?.detail || "Could not switch Speed tier in Paseo." };
+            return { question: this.noteUndeliveredAnswer(id, answer, blocked), delivery: blocked };
+          }
+        }
+        switchedTier = targetTier;
+      }
       // An owner answer to the agent's own question, or "retry" after the owner
       // fixed a login/disk/access blocker, is an explicit instruction: every mode.
-      const retry = (question.kind === "infra" || question.meta?.wall === "true") && answer === "retry";
+      const retry = ((question.kind === "infra" || question.meta?.wall === "true") && answer === "retry") || Boolean(switchedTier);
       if ((question.kind === "agent-ask" || paseoCardAnswer || retry) && question.threadKey && answer !== "open thread") {
         let deliveredChoice = answer;
         if (paseoCardAnswer && Array.isArray(question.meta?.labels) && question.meta.labels.length > 0) {
@@ -4702,7 +4752,9 @@ export class FleetSupervisor {
             }
           }
         }
-        const message = retry ? RETRY_DELIVERY : ownerDelivery(deliveredChoice);
+        const message = switchedTier
+          ? (switchedTier === "priority" ? SWITCHED_FAST_DELIVERY : SWITCHED_NORMAL_DELIVERY)
+          : (retry ? RETRY_DELIVERY : ownerDelivery(deliveredChoice));
         const sent = await this.deliverToAsker(question, answer, message, { deadlineAt, startedAt, settling, ownerChoice: retry ? null : deliveredChoice, progress, queueIfBusy: true });
         if (sent.queuedBehindTurn) {
           // Answered now; the queued message stays linked to this card and

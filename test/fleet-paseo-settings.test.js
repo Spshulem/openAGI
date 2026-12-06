@@ -290,4 +290,42 @@ test("summarizePaseoSettings marks provider controls unavailable instead of inve
   assert.equal(settings.status, "ready");
   assert.match(settings.unavailable.model, /did not expose/i);
   assert.match(settings.unavailable.permissions, /did not expose/i);
+  assert.match(settings.unavailable.serviceTier, /did not expose/i);
+});
+
+test("Paseo speed tier (service_tier) reads and updates via setOptions with readback", async () => {
+  const state = {
+    id: "agent-1", provider: "codex", cwd: "/workspace/project", model: "gpt-6.2-astra",
+    thinkingOptionId: "xhigh", effectiveThinkingOptionId: "xhigh", status: "error",
+    pendingPermissions: [], updatedAt: "2026-12-06T19:33:06Z",
+    options: { service_tier: "ultrafast" },
+    controls: [{ type: "select", key: "service_tier", label: "Speed", defaultValue: "default", choices: [
+      { value: "default", label: "Normal" },
+      { value: "priority", label: "Fast" },
+      { value: "ultrafast", label: "Ultrafast" }
+    ] }]
+  };
+  const calls = [];
+  const ref = {
+    current: () => state,
+    refresh: async () => ({ agent: state }),
+    setOptions: async (patch) => { calls.push(patch); Object.assign(state.options, patch); state.updatedAt = "2026-12-06T19:35:00Z"; }
+  };
+  const factory = () => ({
+    hosts: { list: async () => ({ self: { serverId: "host-1" }, hosts: [] }) },
+    providers: { snapshot: async () => ({ entries: [] }) },
+    agents: { ref: () => ref }, connect: async () => {}, close: async () => {}
+  });
+  const read = await readPaseoSessionSettings(CONFIG, { serverId: "host-1", agentId: "agent-1", factory });
+  assert.equal(read.ok, true);
+  assert.equal(read.settings.current.serviceTier, "ultrafast");
+  assert.deepEqual(read.settings.supported.serviceTier.map((item) => item.id), ["default", "priority", "ultrafast"]);
+  const result = await applyPaseoSessionSettings(CONFIG, {
+    serverId: "host-1", agentId: "agent-1",
+    body: { confirmed: true, targetFingerprint: read.settings.targetFingerprint, serviceTier: "priority" },
+    factory
+  });
+  assert.equal(result.ok, true, result.detail);
+  assert.deepEqual(calls, [{ service_tier: "priority" }]);
+  assert.equal(result.settings.current.serviceTier, "priority");
 });
