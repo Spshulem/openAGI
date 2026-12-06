@@ -494,6 +494,26 @@ final class NativeNavigationTests: XCTestCase {
         capture("user-bubbles-right-edge", app: app)
     }
 
+    func testOneOutageIsSaidOnceOnTheSupervisorScreen() {
+        let app = launch(["--ui-offline"])
+        tab(app, "Chat")
+        let conversations = app.buttons["chat-conversations"].firstMatch
+        XCTAssertTrue(conversations.waitForExistence(timeout: 10))
+        conversations.tap()
+        let row = element(app, "conversation-supervisor")
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        for _ in 0..<6 where !row.isHittable { app.swipeUp() }
+        row.tap()
+        let banner = element(app, "supervisor-unreachable-banner")
+        XCTAssertTrue(banner.waitForExistence(timeout: 15), "the Supervisor says it can't reach OpenAGI")
+        Thread.sleep(forTimeInterval: 3)
+        XCTAssertFalse(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Couldn't load chat history")).firstMatch.exists,
+                       "not a second time in the chat")
+        XCTAssertFalse(app.staticTexts["Reconnecting…"].exists, "and not a third time above the composer")
+        XCTAssertTrue(app.textFields["chat-composer"].firstMatch.exists, "the composer stays")
+        capture("supervisor-offline-once", app: app)
+    }
+
     func testALongQueueFoldsAndNeverHidesTheComposer() {
         let app = launch(["--ui-queue-chat"])
         tab(app, "Chat")

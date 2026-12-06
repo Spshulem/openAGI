@@ -125,6 +125,7 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
                         chatDirectory: directory)
     }
 
+    private static let firstRequestUptime = ProcessInfo.processInfo.systemUptime
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -138,6 +139,13 @@ final class UITestProtocol: URLProtocol, @unchecked Sendable {
         // --ui-offline: OpenAGI can't be reached at all (QA of every
         // "can't reach" state).
         if ProcessInfo.processInfo.arguments.contains("--ui-offline") {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
+        // --ui-offline-briefly: unreachable for the first 10 seconds after the
+        // first request, then back (QA of error recovery with Retry).
+        if ProcessInfo.processInfo.arguments.contains("--ui-offline-briefly"),
+           ProcessInfo.processInfo.systemUptime - Self.firstRequestUptime < 10 {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
             return
         }

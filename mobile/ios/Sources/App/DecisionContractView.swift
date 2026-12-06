@@ -83,15 +83,27 @@ enum DecisionContract {
 
     /// The hub's own actions as choice buttons, unchanged (operation, value,
     /// handler), for specialized cards on the decision screen.
-    static func passthrough(_ actions: [SupervisorCardAction]) -> [DecisionChoice] {
+    /// `recommendation`: the decision's recommended option, matched exactly
+    /// (by value or label, never by similar wording), so the hub's
+    /// recommendation is marked here too.
+    static func passthrough(_ actions: [SupervisorCardAction],
+                            recommendation: SupervisorDecisionView.Recommendation? = nil) -> [DecisionChoice] {
         var seen = Set<String>()
-        return actions.compactMap { action in
+        let recommendedKeys: Set<String> = {
+            guard let recommendation, !recommendation.unknown else { return [] }
+            return Set([recommendation.option, recommendation.label].compactMap { $0 }.map(identity).filter { !$0.isEmpty })
+        }()
+        let choices: [DecisionChoice] = actions.compactMap { action in
             let key = "\(action.op.lowercased()):\(identity(action.value ?? action.label))"
             guard !action.label.isEmpty, !walkthroughOps.contains(action.op.lowercased()),
                   seen.insert(key).inserted else { return nil }
+            let named = !recommendedKeys.isEmpty
+                && (recommendedKeys.contains(identity(action.label)) || recommendedKeys.contains(identity(action.value)))
             return DecisionChoice(action: action, label: cleanLabel(action.label), consequence: nil,
-                                  recommended: action.recommended, adminBypass: action.adminBypass)
+                                  recommended: action.recommended || named, adminBypass: action.adminBypass)
         }
+        // The recommended option leads, as on every other decision.
+        return choices.filter(\.recommended) + choices.filter { !$0.recommended }
     }
 
     /// The decision's options in the order they are offered: the hub's
