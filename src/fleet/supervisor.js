@@ -11632,7 +11632,8 @@ export class FleetSupervisor {
         return optionsAreMergeReview && /\b(?:merge|reviewer|non[- ]?author|approv(?:e|ing)\s+(?:human\s+)?review)\b/i.test(askCombinedText);
       })();
       const autoMergeAttemptKey = autoExpectedHeadSha ? `${question.id}:${autoExpectedHeadSha}` : null;
-      this._autoAdminMergeTried ??= new Set();
+      this._autoAdminMergeCooldown ??= new Map();
+      const autoCooldownUntil = autoMergeAttemptKey ? (this._autoAdminMergeCooldown.get(autoMergeAttemptKey) ?? 0) : 0;
       if (
         this.mode === "auto"
         && store.preferences().mergePolicy === "auto_admin_when_green"
@@ -11642,7 +11643,7 @@ export class FleetSupervisor {
         && askPr
         && autoExpectedHeadSha
         && autoMergeAttemptKey
-        && !this._autoAdminMergeTried.has(autoMergeAttemptKey)
+        && started >= autoCooldownUntil
         && askPr.state === "OPEN"
         && askPr.isDraft !== true
         && askPr.mergeable === "MERGEABLE"
@@ -11653,7 +11654,6 @@ export class FleetSupervisor {
         && !(fields.threadKey && (byKey.get(fields.threadKey)?.watchOnly || askThread?.watchOnly))
         && !(fields.threadKey && store.mutedUntil(fields.threadKey))
       ) {
-        this._autoAdminMergeTried.add(autoMergeAttemptKey);
         const autoMergeOut = await executeSafePrMerge({
           throttle: this.githubThrottle,
           background: true,
@@ -11666,6 +11666,7 @@ export class FleetSupervisor {
           run: this.deps.run ?? runCommand
         }).catch(() => null);
         if (autoMergeOut && (autoMergeOut.status === "merged" || autoMergeOut.status === "already_merged")) {
+          this._autoAdminMergeCooldown.delete(autoMergeAttemptKey);
           this.recordPrOutcome(autoMergeOut.prRef ?? askPrRef, this.mergeOutcomeRecord(autoMergeOut, autoMergeOut.headRefOid ?? autoExpectedHeadSha), { via: "live-action" });
           store.resolveQuestion(question.id, `auto admin merged ${askPrRef}`);
           this.resolveOutreach(question, "merged", "acted");
@@ -11688,6 +11689,17 @@ export class FleetSupervisor {
             reason: autoMergeOut.detail
           });
           continue;
+        }
+        // Bounded retry cooldown on unsuccessful preflight/merge so transient
+        // GitHub errors, rate-limit recovery, or resolved review threads retry
+        // cleanly without hammering every scan.
+        const parsedRetry = Date.parse(autoMergeOut?.retryAt ?? "");
+        const cooldownUntil = Number.isFinite(parsedRetry) && parsedRetry > started
+          ? Math.min(parsedRetry, started + 15 * MIN)
+          : started + 5 * MIN;
+        this._autoAdminMergeCooldown.set(autoMergeAttemptKey, cooldownUntil);
+        if (this._autoAdminMergeCooldown.size > 200) {
+          this._autoAdminMergeCooldown.delete(this._autoAdminMergeCooldown.keys().next().value);
         }
       }
       // Historical Owner-Decision Precedent Engine: auto-resolve read-only permissions
