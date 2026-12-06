@@ -5544,17 +5544,17 @@ test("recordSend preserves an existing Paseo unconfirmed-delivery hold across me
   supervisor.store.ackUndelivered(key);
   supervisor.lastThreads.set(key, thread);
 
-  // Another blocked send with a DIFFERENT detail must NOT let metadata updatedAt wipe ackedAt or the hold.
+  // Another blocked send with a DIFFERENT detail must NOT let metadata updatedAt wipe ackedAt or clear the unconfirmed hold.
   supervisor.recordSend(
     { threadKey: key, kind: "nudge", playbook: "resume", route: "paseo-send" },
     { status: "blocked", route: "paseo-send", detail: "Paseo chat changed; scan again before sending" }
   );
   const afterLedger = supervisor.store.ledgerFor(key);
   assert.ok(afterLedger.undelivered?.ackedAt, "ackedAt must survive metadata-only updatedAt churn even when a later block has a different detail");
+  assert.equal(afterLedger.undelivered?.unconfirmedHold, true, "unconfirmedHold flag must persist even when a later block overwrites reason");
   assert.equal(afterLedger.undelivered?.count, 2);
 
-  // Restore exact hold reason and verify ActiveWork goal-continuation does not nudge past the hold.
-  supervisor.store.state.ledger[key].undelivered.reason = holdReason;
+  // Without manually restoring reason, ActiveWork goal-continuation must still skip the held thread on the next tick.
   supervisor.trackWork({
     project: "bb",
     goal: "Finish staging QA",

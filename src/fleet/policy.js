@@ -840,7 +840,7 @@ function resolveNudge(ctx, intent, base) {
     return { ...decision, action: "wait", reason: why };
   }
   const undelivered = undeliveredStreak(ledger, thread, ctx.classified);
-  const isUnconfirmedHold = Boolean(undelivered && UNCONFIRMED_DELIVERY_HOLD_RE.test(String(undelivered.reason ?? "")));
+  const isUnconfirmedHold = Boolean(undelivered && isUnconfirmedDeliveryHold(undelivered));
   if (isUnconfirmedHold) {
     if (undeliveredAskDue(ctx, undelivered)) return undeliveredDecision(ctx, decision, undelivered);
     return { ...decision, action: "wait", reason: `can't deliver (${undelivered.reason}); waiting for new thread activity` };
@@ -1112,9 +1112,12 @@ const IDENTITY_ASK_COUNT = 2;
 // return `blocked` until the owner intervenes or a real new turn lands.
 // Escalate immediately instead of burning 3+ retries and judge calls.
 const UNCONFIRMED_DELIVERY_HOLD_RE = /both unconfirmed; held, no automatic resend/i;
+function isUnconfirmedDeliveryHold(streak) {
+  return Boolean(streak?.unconfirmedHold === true || UNCONFIRMED_DELIVERY_HOLD_RE.test(String(streak?.reason ?? "")));
+}
 function undeliveredAskDue(ctx, streak) {
   if (streak.ackedAt) return false;
-  if (UNCONFIRMED_DELIVERY_HOLD_RE.test(String(streak.reason ?? ""))) return streak.count >= 1;
+  if (isUnconfirmedDeliveryHold(streak)) return streak.count >= 1;
   if (ctx.thread.kind === "codex" && CODEX_IDENTITY_BLOCK.test(String(streak.reason ?? ""))) return streak.count >= IDENTITY_ASK_COUNT;
   return streak.count >= UNDELIVERED_ASK_COUNT && ctx.now - Date.parse(streak.since) >= UNDELIVERED_ASK_MS;
 }
@@ -1122,7 +1125,7 @@ function undeliveredAskDue(ctx, streak) {
 function undeliveredStreak(ledger, thread, classified = null) {
   const streak = ledger?.undelivered;
   if (!streak?.count || !Number.isFinite(Date.parse(streak.lastAt ?? "")) || !Number.isFinite(Date.parse(streak.since ?? ""))) return null;
-  const isUnconfirmedHold = UNCONFIRMED_DELIVERY_HOLD_RE.test(String(streak.reason ?? ""));
+  const isUnconfirmedHold = isUnconfirmedDeliveryHold(streak);
   const realTurnActivity = latest(thread.lastAgentAt, thread.lastAgentFullAt, thread.lastUserAt);
   // Paseo metadata-only updatedAt bumps must not clear a hard unconfirmed
   // delivery hold and restart the retry loop; always require an actual

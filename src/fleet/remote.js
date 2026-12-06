@@ -2074,19 +2074,36 @@ function remoteSettingsFailure(error, action) {
       detail: "This paired fleet computer does not support Paseo session settings yet. Update OpenAGI on that host."
     };
   }
+  const fallback = action === "read"
+    ? "Paseo session settings could not be read."
+    : "Paseo session settings were not applied.";
+  if (action === "update" && error?.uncertain === true) {
+    return {
+      ok: false,
+      status: "unconfirmed",
+      settings: error?.responseSettings ?? null,
+      detail: clampText(String(error?.responseError || error?.message || fallback), 240)
+    };
+  }
   const byHttp = {
     403: "unauthorized",
-    409: "busy",
+    409: action === "read" ? "wrong-target" : "busy",
     422: "unsupported",
     502: "failed",
     503: "unavailable"
   };
-  const status = (error?.reached && typeof error?.responseCode === "string" && error.responseCode)
-    || (error?.reached ? byHttp[error?.status] : "unavailable")
-    || "invalid";
-  const fallback = action === "read"
-    ? "Paseo session settings could not be read."
-    : "Paseo session settings were not applied.";
+  let status = "unavailable";
+  if (error?.reached) {
+    if (typeof error?.responseCode === "string" && error.responseCode) {
+      status = error.responseCode;
+    } else if (byHttp[error?.status]) {
+      status = byHttp[error.status];
+    } else if (Number.isInteger(error?.status) && error.status >= 500) {
+      status = "failed";
+    } else {
+      status = "invalid";
+    }
+  }
   return {
     ok: false,
     status,

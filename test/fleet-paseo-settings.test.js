@@ -378,7 +378,8 @@ test("Supervisor tools fleet_session_settings and fleet_update_session_settings 
           provider: "codex",
           models: [
             { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", thinkingOptions: [{ id: "high", label: "High" }, { id: "xhigh", label: "Extra high" }] },
-            { id: "gpt-6.2-astra", label: "GPT-6.2 Astra", thinkingOptions: [{ id: "high", label: "High" }, { id: "xhigh", label: "Extra high" }] }
+            { id: "gpt-6.2-astra", label: "GPT-6.2 Astra", thinkingOptions: [{ id: "high", label: "High" }, { id: "xhigh", label: "Extra high" }] },
+            { id: "gpt-no-think", label: "GPT No Think", thinkingOptions: [] }
           ]
         }]
       })
@@ -436,6 +437,10 @@ test("Supervisor tools fleet_session_settings and fleet_update_session_settings 
   await assert.rejects(
     () => updateTool.prepareApprovalArgs({ key, model: "gpt-6.2-astra", reasoningEffort: "ludicrous" }),
     /reasoningEffort.*not supported/i
+  );
+  await assert.rejects(
+    () => updateTool.prepareApprovalArgs({ key, model: "gpt-no-think", reasoningEffort: "high" }),
+    /does not expose reasoning-effort choices/i
   );
 
   // Direct __confirmed: true invocation trims/validates args cleanly even when prepareApprovalArgs is bypassed.
@@ -500,8 +505,9 @@ test("remote settings adapter maps 409/422/502/503/404 cleanly without throwing 
     { http: 409, code: "busy", error: "The session has an active turn.", settings: { status: "busy" }, expectedStatus: "busy" },
     { http: 422, code: "unsupported", error: "serviceTier is not supported.", settings: { status: "ready" }, expectedStatus: "unsupported" },
     { http: 502, code: "unconfirmed", error: "Paseo did not confirm.", settings: { status: "ready" }, expectedStatus: "unconfirmed" },
-    { http: 503, code: "unavailable", error: "Paseo is not configured.", settings: null, expectedStatus: "unavailable" },
-    { http: 404, code: null, error: "Unknown fleet route.", settings: null, expectedStatus: "unavailable" }
+    { http: 503, code: "unavailable", error: "Paseo is not configured.", settings: null, expectedStatus: "unavailable", expectedHubHttp: 503 },
+    { http: 500, code: null, error: "Remote internal error.", settings: null, expectedStatus: "failed", expectedHubHttp: 502 },
+    { http: 404, code: null, error: "Unknown fleet route.", settings: null, expectedStatus: "unavailable", expectedHubHttp: 503 }
   ];
   for (const tc of cases) {
     const runtime = {
@@ -523,7 +529,49 @@ test("remote settings adapter maps 409/422/502/503/404 cleanly without throwing 
     const route = createFleetRoute({ supervisor: remote });
     const routed = await route("POST", "/fleet/api/threads/paseo%3Ahost-1.agent-1/settings", new URL("http://localhost"), async () => ({ confirmed: true, serviceTier: "priority" }));
     assert.notEqual(routed.status, 500, `remote ${tc.http} must never turn into hub HTTP 500`);
-    assert.equal(routed.status, tc.http === 404 ? 503 : tc.http);
+    assert.equal(routed.status, tc.expectedHubHttp ?? tc.http);
     assert.equal(routed.body.code, tc.expectedStatus);
   }
+
+  // Older remote node GET 409 without `code` maps to wrong-target (HTTP 409 on hub).
+  const read409Remote = new RemoteFleetSupervisor({
+    runtime: {
+      nodeCapabilities: {
+        dispatch: async () => ({
+          state: { questions: [], actions: [], snapshot: null },
+          response: { status: 409, body: { error: "Different session." } }
+        })
+      },
+      events: { emit: () => {} }
+    },
+    nodeId: "fleet-1"
+  });
+  const read409 = await read409Remote.paseoSessionSettings("paseo:host-1.agent-1");
+  assert.equal(read409.ok, false);
+  assert.equal(read409.status, "wrong-target");
+  const read409Route = await createFleetRoute({ supervisor: read409Remote })(
+    "GET", "/fleet/api/threads/paseo%3Ahost-1.agent-1/settings", new URL("http://localhost"), async () => ({})
+  );
+  assert.equal(read409Route.status, 409);
+
+  // Post-ack mutation timeout (uncertain: true) maps to unconfirmed (HTTP 502 on hub), not unavailable.
+  const uncertainRemote = new RemoteFleetSupervisor({
+    runtime: {
+      nodeCapabilities: {
+        dispatch: async () => {
+          throw Object.assign(new Error("Capability timed out after node ack"), { nodeAcknowledged: true });
+        }
+      },
+      events: { emit: () => {} }
+    },
+    nodeId: "fleet-1"
+  });
+  const uncertainRes = await uncertainRemote.updatePaseoSessionSettings("paseo:host-1.agent-1", { confirmed: true, serviceTier: "priority" });
+  assert.equal(uncertainRes.ok, false);
+  assert.equal(uncertainRes.status, "unconfirmed");
+  const uncertainRoute = await createFleetRoute({ supervisor: uncertainRemote })(
+    "POST", "/fleet/api/threads/paseo%3Ahost-1.agent-1/settings", new URL("http://localhost"), async () => ({ confirmed: true, serviceTier: "priority" })
+  );
+  assert.equal(uncertainRoute.status, 502);
+  assert.equal(uncertainRoute.body.code, "unconfirmed");
 });

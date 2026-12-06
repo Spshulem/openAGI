@@ -675,7 +675,8 @@ const UNCONFIRMED_DELIVERY_HOLD_RE = /both unconfirmed; held, no automatic resen
 
 function hasActiveUnconfirmedDeliveryHold(ledger, thread) {
   const undelivered = ledger?.undelivered;
-  if (!undelivered?.count || !UNCONFIRMED_DELIVERY_HOLD_RE.test(String(undelivered.reason ?? ""))) return false;
+  const held = Boolean(undelivered?.unconfirmedHold === true || UNCONFIRMED_DELIVERY_HOLD_RE.test(String(undelivered?.reason ?? "")));
+  if (!undelivered?.count || !held) return false;
   const undeliveredLastMs = Date.parse(undelivered.lastAt ?? "");
   if (!Number.isFinite(undeliveredLastMs)) return false;
   const realTurnMs = Math.max(
@@ -10066,7 +10067,8 @@ export class FleetSupervisor {
     const status = action.kind === "escalate-manager" && delivery.status === "sent" ? "escalated" : delivery.status;
     const thread = this.lastThreads.get(action.threadKey);
     const existingUndelivered = this.store.ledgerFor(action.threadKey)?.undelivered;
-    const isUnconfirmedHold = UNCONFIRMED_DELIVERY_HOLD_RE.test(String(delivery.detail ?? ""))
+    const isUnconfirmedHold = existingUndelivered?.unconfirmedHold === true
+      || UNCONFIRMED_DELIVERY_HOLD_RE.test(String(delivery.detail ?? ""))
       || UNCONFIRMED_DELIVERY_HOLD_RE.test(String(existingUndelivered?.reason ?? ""));
     const latestTurnMs = thread ? Math.max(
       Date.parse(thread.lastAgentAt ?? "") || 0,

@@ -96,7 +96,7 @@ function providerChoices(snapshot, agent) {
       : [];
     return choice(item?.id, item?.label, {
       ...(item?.isSelectable === false ? { selectable: false } : {}),
-      ...(thinkingOptions.length ? { thinkingOptions } : {})
+      thinkingOptions
     });
   }).filter(Boolean);
   if (current && !modelChoices.some((item) => item.id === current)) modelChoices.unshift(choice(current, current, { selectable: false }));
