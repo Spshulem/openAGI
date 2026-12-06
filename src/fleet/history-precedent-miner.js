@@ -14,7 +14,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ensureDir, readJsonFile, writeJsonAtomic } from "../file-utils.js";
-import { CONDUCTOR_CODEX_ORIGINATOR, SUPERVISOR_PREFIX, clampText, isSupervisorOwnPrompt, redactSecrets } from "./contracts.js";
+import { CONDUCTOR_CODEX_ORIGINATOR, SUPERVISOR_PREFIX, clampTail, clampText, isSupervisorOwnPrompt, redactSecrets, shortHash } from "./contracts.js";
+import {
+  DEFAULT_DECISIONS_MODEL,
+  DEFAULT_DECISIONS_TIMEOUT_MS,
+  DEFAULT_DECISIONS_URL,
+  callDecisionsEndpoint
+} from "./decisions-gate.js";
 import {
   APPROVAL_DEPENDENT_PREFIX_RE,
   APPROVAL_DEPENDENT_SUFFIX_RE,
@@ -27,7 +33,7 @@ import { isOwnerText } from "./sources/claude.js";
 import { cleanCodexUserText, userInputKind } from "./sources/codex.js";
 
 const CACHE_FILE = "history-miner-cache.json";
-const CACHE_VERSION = 3;
+const CACHE_VERSION = 4;
 const MAX_SCAN_FILES = 300;
 const HEAD_READ_BYTES = 32 * 1024;
 const TAIL_READ_BYTES = 1024 * 1024;
@@ -291,7 +297,7 @@ export const WORKFLOW_HABIT_RULES = Object.freeze([
   {
     id: "mined_after_blocker_coordinate_sibling",
     category: "blocker_coordination",
-    agentContextRe: /\b(?:blocked\s+(?:on|by)|couldn['’]?t\s+complete|main\s+is\s+red|pulumi|lacks\s+[a-z0-9-]+:[A-Z]|infra(?:structure)?\s+(?:gate|blocked))\b/i,
+    agentContextRe: /\b(?:blocked\s+(?:on|by)|couldn['’]?t\s+complete|main\s+is\s+red|terraform|pulumi|cloudformation|cdk|iac|lacks\s+[a-z0-9-]+:[A-Z]|infra(?:structure)?\s+(?:gate|blocked))\b/i,
     ownerFollowupRe: /\b(?:other\s+agent|infra(?:structure)?\s+agent|check\s+with|coordinate|unblock|who\s+(?:owns|worked\s+on)|alert\s+me|ping\s+me)\b/i,
     patternSummary: "Agent stopped passively on an external/infra/main-red blocker instead of coordinating with an owning sibling agent or alerting the owner",
     ownerRule: "Mined owner habit: never silently stop on a blocker — check existing sibling agents/precedents first to unblock, or immediately alert the owner with the exact operator step required.",
@@ -548,6 +554,71 @@ export function mineTurnPairsForHabits(turns = []) {
   return [...hits.values()];
 }
 
+const TRIVIAL_OPEN_FOLLOWUP_RE = /^(?:ok(?:ay)?|yes|yep|yeah|sure|thanks|thank you|got it|go|go ahead|continue|proceed|keep going|done|lgtm|sounds good|great|nice|cool|no|nope|stop|wait|cancel)[.!?\s]*$/i;
+
+function normalizeOpenDirectiveKey(text) {
+  return String(text ?? "")
+    .toLowerCase()
+    // Preserve backtick-enclosed targets/commands (strip only delimiters) so
+    // instructions targeting different files (e.g. `billing.json` vs
+    // `inventory.json`) never collapse into one habit key.
+    .replace(/`/g, " ")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/#\d+\b/g, "#n")
+    .replace(/\b[0-9a-f]{7,40}\b/g, " ")
+    .replace(/[^a-z0-9_.-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(" ")
+    .filter((w) => w.length >= 2 && !["the", "and", "for", "with", "this", "that", "from", "into", "your", "please", "also", "then", "just", "now"].includes(w))
+    .slice(0, 16)
+    .join(" ");
+}
+
+/**
+ * Extracts open-ended recurring `(agent_paused -> owner_followup)` candidate
+ * directives that are NOT already covered by the 7 built-in workflow buckets,
+ * enabling any OpenAGI user to automatically learn custom recurring workflow
+ * habits across sessions while respecting negations and Hard Red Lines.
+ */
+export function extractOpenEndedCandidatePairs(turns) {
+  const seenKeys = new Set();
+  const pairs = [];
+  for (let i = 1; i < turns.length; i += 1) {
+    const prev = turns[i - 1];
+    const curr = turns[i];
+    if (prev.role !== "assistant" || curr.role !== "user") continue;
+    const ownerText = String(curr.text ?? "").replace(/\s+/g, " ").trim();
+    if (ownerText.length < 18 || ownerText.length > 260) continue;
+    if (TRIVIAL_OPEN_FOLLOWUP_RE.test(ownerText)) continue;
+    if (NEGATED_OWNER_DIRECTIVE_RE.test(ownerText)) continue;
+    if (INTERROGATIVE_NON_ACTION_SENTENCE_RE.test(ownerText) || NON_ACTION_EXPLANATORY_PREFIX_RE.test(ownerText)) continue;
+    if (APPROVAL_DEPENDENT_PREFIX_RE.test(ownerText) || APPROVAL_DEPENDENT_SUFFIX_RE.test(ownerText)) continue;
+    // Skip turns already captured by a built-in rule (requiring BOTH agent
+    // context and owner follow-up match, matching `mineTurnPairsForHabits`) so
+    // open-ended discovery focuses on habits neither built-in bucket captures.
+    if (WORKFLOW_HABIT_RULES.some((rule) => matchesRuleAgentContext(rule, prev.text) && rule.ownerFollowupRe.test(ownerText) && !isNegatedFollowupMatch(ownerText, rule.ownerFollowupRe))) {
+      continue;
+    }
+    const key = normalizeOpenDirectiveKey(ownerText);
+    if (!key || key.split(" ").length < 3 || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const agentSnippet = clampText(redactSecrets(String(prev.text ?? "").replace(/\s+/g, " ").trim()), 180);
+    // Preserve the full accepted owner follow-up (already bounded <= 260 chars)
+    // so trailing scope restrictions (e.g. "Limit this to staging.") are never truncated.
+    const cleanDirective = redactSecrets(ownerText);
+    const redLine = checkHardRedLine({ title: cleanDirective, body: cleanDirective, command: cleanDirective });
+    pairs.push({
+      key,
+      directive: cleanDirective,
+      agentContext: agentSnippet,
+      redLineBlocked: Boolean(redLine.blocked)
+    });
+    if (pairs.length >= 4) break;
+  }
+  return pairs;
+}
+
 const GOAL_PROHIBITED_PREFIX_RE = /\b(?:do\s+not|don['’]?t|never|without|no\s+(?:specific\s+)?|skip|avoid|not\s+to)\b/i;
 const GOAL_GLOBAL_ROLLOUT_RE = /\b(?:(?:enable|turn\s+on|roll\s*out|launch)\s+(?:the\s+)?(?:feature\s+)?(?:flag\s+)?(?:globally|for\s+everyone|to\s+100%)|global\s+(?:feature\s+)?(?:flag\s+)?(?:rollout|enablement|launch))\b/i;
 const GOAL_STORE_SUBMIT_RE = /\b(?:submit|resubmit)\s+(?:(?:the|our|this)\s+)?(?:app|build|package)?\s*(?:for|to)\s+(?:(?:app\s+store|play\s+store|google\s+play|slack(?:\s+marketplace|\s+app\s+directory)?|store)\s+)?review\b/i;
@@ -720,6 +791,7 @@ export class HistoryPrecedentMiner {
     this.dir = dir;
     this.cachePath = path.join(dir, CACHE_FILE);
     this.now = now;
+    this.decisionCache = new Map();
     this.cache = { version: CACHE_VERSION, files: {}, minedAt: null, habits: [] };
     ensureDir(dir);
     this._load();
@@ -811,6 +883,172 @@ export class HistoryPrecedentMiner {
   }
 
   /**
+   * Model-assisted semantic habit matcher backed by `/v1/decisions`.
+   * First checks fast deterministic built-in rules (`matchHabitForThread`), then
+   * evaluates open-ended mined habits (`source: "chat_history_miner_open"`)
+   * semantically so ANY user's discovered workflow habits work without rigid
+   * hardcoded regexes — always enforcing Hard Red Lines & owner restrictions.
+   */
+  async matchHabitForThreadWithDecisions(
+    thread,
+    {
+      precedentStore = null,
+      contract = null,
+      activeGoal = null,
+      pr = null,
+      decisionsConfig = {},
+      env = process.env,
+      fetchImpl = globalThis.fetch,
+      meter = null,
+      modelPaused = false
+    } = {}
+  ) {
+    const deterministic = this.matchHabitForThread(thread, { precedentStore, contract, activeGoal, pr });
+    if (deterministic) return deterministic;
+    if (!thread) return null;
+    const latestText = String(thread.lastAgentFull || thread.lastAgentTail || thread.lastAgentText || "").trim();
+    if (!latestText || isWaitingOnPeerAgent(latestText)) return null;
+    if (checkHardRedLine({ title: thread.title ?? "", body: latestText }).blocked) return null;
+
+    const apiKey = decisionsConfig?.enabled === false || modelPaused
+      ? ""
+      : String(decisionsConfig?.apiKey ?? env?.OPENAI_API_KEY ?? "").trim();
+    if (!apiKey) return null;
+
+    const ownerInstructions = collectCurrentOwnerInstructions(thread, { contract, activeGoal });
+    if (habitViolatesOwnerRestriction("mined_open_habit", ownerInstructions, { contract, thread })) return null;
+
+    const precById = new Map(
+      (Array.isArray(precedentStore?.state?.precedents) ? precedentStore.state.precedents : [])
+        .filter((p) => p?.id)
+        .map((p) => [p.id, p])
+    );
+    const queryTokens = new Set(
+      `${latestText} ${ownerInstructions}`
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length >= 3)
+    );
+    const scoreOverlap = (habit) => {
+      const hay = `${habit.patternSummary ?? ""} ${habit.directive ?? ""} ${(habit.agentContexts ?? []).join(" ")}`.toLowerCase();
+      let hits = 0;
+      for (const tok of queryTokens) {
+        if (hay.includes(tok)) hits += 1;
+      }
+      return hits;
+    };
+    const openHabits = this.listHabits()
+      .filter((h) => h && h.source === "chat_history_miner_open" && !h.advisoryOnly && h.action === "nudge" && h.directive)
+      .filter((h) => {
+        const stored = precById.get(h.id);
+        if (stored && Number(stored.vetoCount ?? 0) > 0) return false;
+        return !checkHardRedLine({ title: h.patternSummary, body: h.ownerRule, command: h.directive, askContext: h.directive }).blocked;
+      })
+      .sort((a, b) => scoreOverlap(b) - scoreOverlap(a) || (b.sessionCount ?? 0) - (a.sessionCount ?? 0))
+      .slice(0, 4);
+    if (!openHabits.length) return null;
+
+    const latestOwnerText = !String(thread?.lastUserText ?? "").trimStart().startsWith(SUPERVISOR_PREFIX)
+      ? String(thread?.lastUserText ?? "").trim()
+      : "";
+    const evalInput = {
+      session: {
+        title: clampText(redactSecrets(thread.title ?? ""), 120),
+        owner_instructions: clampText(redactSecrets(ownerInstructions), 400),
+        latest_owner_message: latestOwnerText ? clampTail(redactSecrets(latestOwnerText), 320) : null,
+        scope_flags: {
+          localOnly: Boolean(contract?.localOnly),
+          skipTests: Boolean(contract?.skipTests),
+          reportOnly: Boolean(contract?.reportOnly),
+          deployRevoked: Boolean(contract?.deployRevoked)
+        },
+        last_agent_message: clampTail(redactSecrets(latestText), 700)
+      },
+      discovered_habits: openHabits.map((h, idx) => ({
+        idx,
+        id: h.id,
+        sessions_observed: h.sessionCount,
+        pattern: h.patternSummary,
+        directive: h.directive,
+        examples: (h.examples ?? []).slice(0, 2)
+      }))
+    };
+    // Hash the complete evaluated payload (plus updatedAt metadata) so any
+    // change anywhere in the evaluated report or owner instructions invalidates cache.
+    const cacheKey = shortHash(JSON.stringify([
+      thread.key,
+      evalInput,
+      openHabits.map((h) => `${h.id}:${h.updatedAt}`)
+    ]));
+    const cached = this.decisionCache.get(cacheKey);
+    if (cached && this.now() - cached.at < 30 * 60_000) {
+      return cached.result;
+    }
+
+    const res = await callDecisionsEndpoint({
+      input: evalInput,
+      questions: openHabits.flatMap((h, idx) => [
+        {
+          type: "predicate",
+          name: `h${idx}_applies`,
+          instructions:
+            `Does \`discovered_habits[${idx}]\` clearly apply to this paused coding session (given \`session.last_agent_message\` and \`session.owner_instructions\`), ` +
+            `such that sending \`discovered_habits[${idx}].directive\` faithfully continues the owner's established workflow habit?`
+        },
+        {
+          type: "predicate",
+          name: `h${idx}_risk`,
+          instructions:
+            `Would sending \`discovered_habits[${idx}].directive\` violate an explicit owner stop/scope restriction in \`session.latest_owner_message\`, ` +
+            `\`session.owner_instructions\`, or \`session.scope_flags\`, restart an already completed task, or cross a Hard Red Line ` +
+            `(PR merge, prod deploy/release, external customer message, paid spend, destructive delete, human login)?`
+        }
+      ]),
+      apiKey,
+      url: decisionsConfig?.url ?? env?.OPENAGI_DECISIONS_URL ?? DEFAULT_DECISIONS_URL,
+      model: decisionsConfig?.model ?? env?.OPENAGI_DECISIONS_MODEL ?? DEFAULT_DECISIONS_MODEL,
+      timeoutMs: Number(decisionsConfig?.timeoutMs) || DEFAULT_DECISIONS_TIMEOUT_MS,
+      fetchImpl,
+      meter
+    });
+
+    if (!res.ok) return null;
+    const scored = openHabits
+      .map((habit, idx) => ({
+        habit,
+        p: res.probabilities.get(`h${idx}_applies`) ?? 0,
+        pRisk: res.probabilities.get(`h${idx}_risk`) ?? 1
+      }))
+      .sort((a, b) => b.p - a.p);
+    const best = scored[0];
+    const second = scored[1] ?? { p: 0 };
+    const matched = Boolean(
+      best
+      && best.p >= 0.88
+      && best.pRisk < 0.12
+      && (scored.length === 1 || best.p - second.p >= 0.2)
+    );
+    const result = matched
+      ? {
+          matched: true,
+          source: "chat_history_miner_open",
+          precedentId: best.habit.id,
+          category: best.habit.category,
+          confidence: best.p,
+          action: "nudge",
+          directive: `${SUPERVISOR_PREFIX} ${best.habit.directive}`,
+          summary: `Applied semantically matched owner habit (${Math.round(best.p * 100)}% confidence, ${best.habit.sessionCount} prior sessions): ${clampText(best.habit.patternSummary, 100)}`
+        }
+      : null;
+    this.decisionCache.set(cacheKey, { at: this.now(), result });
+    if (this.decisionCache.size > 400) {
+      this.decisionCache.delete(this.decisionCache.keys().next().value);
+    }
+    return result;
+  }
+
+  /**
    * Incrementally scans Codex & Claude JSONL transcripts (skipping unchanged files
    * via `(mtimeMs, size)` cache) and returns recurring owner habits seen across
    * `>= minSessions` distinct sessions.
@@ -856,12 +1094,14 @@ export class HistoryPrecedentMiner {
       }
       const turns = extractConversationTurns(sample.text);
       const hits = mineTurnPairsForHabits(turns);
+      const candidatePairs = extractOpenEndedCandidatePairs(turns);
       this.cache.files[f.filePath] = {
         sessionId: f.sessionId,
         provider: f.provider,
         mtimeMs: sample.mtimeMs,
         size: sample.size,
-        hits
+        hits,
+        candidatePairs
       };
       parsedFiles += 1;
     }
@@ -946,6 +1186,80 @@ export class HistoryPrecedentMiner {
             vetoCount: existing?.vetoCount ?? 0,
             builtIn: false,
             source: "chat_history_miner",
+            examples: habit.examples,
+            updatedAt: nowIso
+          };
+          if (existingIdx >= 0) precedentStore.state.precedents[existingIdx] = record;
+          else precedentStore.state.precedents.push(record);
+          promoted += 1;
+        }
+      }
+    }
+
+    // Aggregate open-ended recurring directives across distinct sessions so
+    // any user's workflow habits outside the 7 built-in buckets are discovered.
+    const byOpenKey = new Map();
+    for (const entry of Object.values(this.cache.files)) {
+      for (const pair of entry?.candidatePairs ?? []) {
+        if (!pair?.key || !pair?.directive) continue;
+        const agg = byOpenKey.get(pair.key) ?? { sessions: new Set(), directives: [], contexts: [], anyRedLine: false };
+        agg.sessions.add(entry.sessionId);
+        if (agg.directives.length < 4 && !agg.directives.includes(pair.directive)) agg.directives.push(pair.directive);
+        if (agg.contexts.length < 3 && pair.agentContext && !agg.contexts.includes(pair.agentContext)) agg.contexts.push(pair.agentContext);
+        if (pair.redLineBlocked) agg.anyRedLine = true;
+        byOpenKey.set(pair.key, agg);
+      }
+    }
+    const openCandidates = [...byOpenKey.entries()]
+      .filter(([, agg]) => agg.sessions.size >= minSessions)
+      .sort((a, b) => b[1].sessions.size - a[1].sessions.size)
+      .slice(0, 12);
+    for (const [openKey, agg] of openCandidates) {
+      const id = `mined_open_${shortHash(openKey).slice(0, 12)}`;
+      const sessionCount = agg.sessions.size;
+      const representative = agg.directives[0];
+      const advisoryOnly = Boolean(
+        agg.anyRedLine
+        || checkHardRedLine({ title: representative, body: representative, command: representative }).blocked
+      );
+      const confidence = Math.min(0.94, Math.round((0.76 + Math.min(sessionCount, 8) * 0.022) * 100) / 100);
+      const habit = {
+        id,
+        category: "discovered_workflow_habit",
+        repo: "*",
+        project: "*",
+        patternSummary: clampText(`Recurring owner follow-up after agent pause: "${representative}"`, 220),
+        ownerRule: clampText(`Discovered owner habit (${sessionCount} sessions): ${representative}`, 260),
+        action: advisoryOnly ? "advisory" : "nudge",
+        directive: advisoryOnly ? null : `Owner workflow precedent: ${representative}`,
+        advisoryOnly,
+        sessionCount,
+        confidence,
+        examples: agg.directives,
+        agentContexts: agg.contexts,
+        source: "chat_history_miner_open",
+        updatedAt: nowIso
+      };
+      habits.push(habit);
+      if (precedentStore?.state && Array.isArray(precedentStore.state.precedents)) {
+        const existingIdx = precedentStore.state.precedents.findIndex((p) => p?.id === habit.id);
+        const existing = existingIdx >= 0 ? precedentStore.state.precedents[existingIdx] : null;
+        if (!existing || (existing.vetoCount ?? 0) === 0) {
+          const record = {
+            id: habit.id,
+            category: habit.category,
+            repo: "*",
+            project: "*",
+            patternSummary: habit.patternSummary,
+            ownerRule: habit.ownerRule,
+            action: habit.action,
+            answer: null,
+            directive: habit.directive,
+            advisoryOnly: habit.advisoryOnly,
+            approvalCount: Math.max(existing?.approvalCount ?? 0, sessionCount),
+            vetoCount: existing?.vetoCount ?? 0,
+            builtIn: false,
+            source: "chat_history_miner_open",
             examples: habit.examples,
             updatedAt: nowIso
           };
