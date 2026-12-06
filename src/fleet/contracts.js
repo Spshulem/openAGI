@@ -154,7 +154,7 @@ export const DEFAULTS = Object.freeze({
   fullTextMax: 8000,
   // The self-review reads this much of each thread's last agent message.
   reviewTailMax: 1500,
-  maxThreads: 150,
+  maxThreads: 300,
   maxActionsKept: 300,
   // Computer-use delivery: the owner counts as away after this much input
   // idle time; each Open Computer Use call and each whole delivery is capped.
@@ -572,8 +572,13 @@ export function resolveFleetConfig(env = process.env, overrides = {}) {
         ? Number(overrides.historyMiner.intervalMs)
         : Math.max(MIN, envNumber(env.OPENAGI_FLEET_HISTORY_MINER_INTERVAL_MS, 6 * 60 * MIN))
     },
+    ownerName: String(overrides.ownerName ?? env.OPENAGI_OWNER_NAME ?? "").trim() || "the owner",
+    assistantName: String(overrides.assistantName ?? env.OPENAGI_ASSISTANT_NAME ?? "").trim() || "OpenAGI Supervisor",
     limits: {
       ...DEFAULTS,
+      ...(Number.isFinite(Number(env.OPENAGI_MAX_THREADS)) && Number(env.OPENAGI_MAX_THREADS) > 0
+        ? { maxThreads: Math.max(50, Math.min(1000, Math.floor(Number(env.OPENAGI_MAX_THREADS)))) }
+        : {}),
       ...(Number.isFinite(Number(env.OPENAGI_FLEET_LIVE_STALL_MIN)) && Number(env.OPENAGI_FLEET_LIVE_STALL_MIN) > 0
         ? { liveServerStallMs: Number(env.OPENAGI_FLEET_LIVE_STALL_MIN) * MIN }
         : {}),

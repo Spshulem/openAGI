@@ -254,11 +254,25 @@ function extractPaseoPendingCard(agent) {
   };
 }
 
+function unwrapPaseoDoubleQuotedShellCommand(detailCmd, inputCmd) {
+  const detail = typeof detailCmd === "string" ? detailCmd : null;
+  if (!detail) return detailCmd ?? inputCmd ?? null;
+  if (typeof inputCmd !== "string" || !detail.includes("\\")) return detail;
+  // Paseo strips `/bin/bash -lc "..."` (or `bash -lc "..."` / `sh -lc "..."`)
+  // into `detail.command` without unescaping the outer double-quoted bash
+  // escapes (`\"`, `\\`, `\$`, `` \` ``). Recover the exact command bash executes
+  // only when `detail.command` matches that literal inner substring verbatim.
+  const m = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z)?sh\s+-[a-z]*c\s+"([\s\S]*)"$/i.exec(inputCmd.trim());
+  if (!m || m[1] !== detail) return detail;
+  return detail.replace(/\\(["\\$`])/g, "$1");
+}
+
 function extractPaseoPendingPermission(agent) {
   const perms = Array.isArray(agent?.pendingPermissions) ? agent.pendingPermissions : [];
   const blocking = perms.find((p) => p && typeof p === "object" && p.kind !== "question");
   if (!blocking) return null;
-  const command = blocking.detail?.command ?? blocking.input?.command ?? blocking.input?.cmd ?? null;
+  const rawInputCmd = blocking.input?.command ?? blocking.input?.cmd ?? null;
+  const command = unwrapPaseoDoubleQuotedShellCommand(blocking.detail?.command ?? null, rawInputCmd);
   const filePath = blocking.detail?.filePath ?? blocking.input?.file_path ?? blocking.input?.path ?? null;
   return {
     id: blocking.id ? String(blocking.id) : null,

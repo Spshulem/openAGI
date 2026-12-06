@@ -810,7 +810,7 @@ export function buildDecisionContext({
 // without explaining in plain English what that resource is, who needs access,
 // and how it connects to the goal.
 const OPAQUE_RESOURCE_ASK_RE = /\b(?:(?:give|grant|provide|share|enable|open|sign\s+in\s+to|log\s+in\s+to|authenticate(?:\s+to|\s+with)?|connect)\s+(?:access\s+to\s+)?)?(?:(?:default|internal|admin|prod(?:uction)?|staging)\s+(?:form|workspace|account|org|portal|dashboard|tenant|env(?:ironment)?)(?:\s+#?\d{3,})?|(?:form|ticket|account|workspace|org|project|workflow|board|table|funnel)\s+#?\d{3,}|workspace\s+access)\b/i;
-const EXPLAINED_RESOURCE_RE = /\b(?:is\s+(?:a|an|the|our|buildbetter'?s)\s+[a-z][a-z0-9 -]{4,}|inbound\s+(?:booking|demo|lead|signup|routing)|lead[- ]routing|demo[- ]booking|booking[- ]to[- ]crm\s+form|crm\s+form|marketing\s+form|billing\s+portal|which\s+(?:handles|tracks|owns|routes|stores|captures|connects))\b|\([^)]{12,120}\)/i;
+const EXPLAINED_RESOURCE_RE = /\b(?:is\s+(?:a|an|the|our|[a-z0-9_-]+'s)\s+[a-z][a-z0-9 -]{4,}|inbound\s+(?:booking|demo|lead|signup|routing)|lead[- ]routing|demo[- ]booking|booking[- ]to[- ]crm\s+form|crm\s+form|marketing\s+form|billing\s+portal|which\s+(?:handles|tracks|owns|routes|stores|captures|connects))\b|\([^)]{12,120}\)/i;
 
 export function hasOpaqueReferenceWithoutExplanation({ decision = "", blocked = "", goal = "", assignment = "", options = [] } = {}) {
   const askText = [
@@ -893,24 +893,26 @@ export function decisionSummary(ctx, fallbackText, { maxChars = 1400 } = {}) {
 // The message sent to the owning agent when an ask is missing context. It asks
 // for facts the agent already has, in a block the Supervisor can parse, and
 // says plainly that nothing is approved by this message.
-export function buildContextRequestMessage(ctx) {
+export function buildContextRequestMessage(ctx, { ownerName = null } = {}) {
+  const owner = String(ownerName ?? "").trim() || "the owner";
+  const ownerPossessive = owner === "the owner" ? "the owner's" : `${owner}'s`;
   const needed = ctx.missing.map((part) => `- ${PART_LABELS[part]}`).join("\n");
   return [
-    "[OpenAGI Supervisor] Before your question goes to Spencer, it needs context he can decide from without opening this chat.",
+    `[OpenAGI Supervisor] Before your question goes to ${owner}, it needs context so ${owner} can decide without opening this chat.`,
     `Missing:\n${needed}`,
     "Reply with only facts from this chat and your own verification, in this exact block (no new work, no new question):",
     `${AGENT_CONTEXT_MARKER}`,
-    "Goal: <Spencer's original goal, and what this project/item is>",
-    "Assigned: <what Spencer asked you to do>",
+    `Goal: <${ownerPossessive} original goal, and what this project/item is>`,
+    `Assigned: <what ${owner} asked you to do>`,
     "Verified: <what you verified or tried>",
     "Changed: <what changed>",
     "Blocked: <what is blocked and why you cannot proceed alone — explain any tool, form number, workspace, or account ID in plain English: '<X> is <what it is>; we need <access/action> for <who/what> because <goal> on <this agent/project>'>",
-    "Decision: <the exact decision Spencer needs to make, self-contained in plain English with zero unexplained IDs or jargon>",
+    `Decision: <the exact decision ${owner} needs to make, self-contained in plain English with zero unexplained IDs or jargon>`,
     "Options:",
     "- <option> — <consequence>",
     "Recommendation: <your recommendation and why>",
-    "Then end your reply by restating your original question and its options unchanged, so it stays open for Spencer.",
-    "This is not an approval of anything pending. Keep waiting for Spencer's answer."
+    `Then end your reply by restating your original question and its options unchanged, so it stays open for ${owner}.`,
+    `This is not an approval of anything pending. Keep waiting for ${ownerPossessive} answer.`
   ].join("\n");
 }
 

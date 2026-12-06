@@ -61,6 +61,7 @@ export const HARD_RED_LINE_RULES = Object.freeze([
 const SAFE_READONLY_BINS = new Set([
   "rg", "grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "ls", "pwd", "echo", "printf",
   "which", "stat", "file", "jq", "cut", "sort", "uniq", "tr", "basename", "dirname", "realpath",
+  "readlink", "sha256sum", "shasum", "md5sum", "cksum",
   "df", "du", "ps", "pgrep", "uname", "sw_vers", "diff"
 ]);
 
@@ -681,7 +682,7 @@ export const BUILTIN_OWNER_PRECEDENTS = Object.freeze([
     repo: "*",
     project: "*",
     patternSummary: "Open PR or coding session stopped only because `main` / `main-health` is red",
-    ownerRule: "Spencer's rule: 'main is red' is never a passive stop condition. Get `main` green, then merge `origin/main` into blocked branches and re-verify until ready for merge review.",
+    ownerRule: "Owner precedent: 'main is red' is never a passive stop condition. Get `main` green, then merge `origin/main` into blocked branches and re-verify until ready for merge review.",
     action: "nudge",
     answer: null,
     directive: "Owner precedent: a red `main` / `main-health` check is not a reason to stop indefinitely. Check whether `main` has already been repaired on `origin/main`; if `origin/main` is newer or green, merge `origin/main` into your branch and re-run required verification. If `main` itself still has a failing check and no active `fix-main` PR is open, diagnose the exact `main` failure in scope.",
@@ -695,7 +696,7 @@ export const BUILTIN_OWNER_PRECEDENTS = Object.freeze([
     repo: "buildbetter-app/buildbetter",
     project: "buildbetter",
     patternSummary: "AppFolio Lifecycles / Rubric report blocked on production BuildBetter MCP workspace missing AppFolio",
-    ownerRule: "Spencer's rule: AppFolio reports must NOT depend on production MCP — the staging MCP (`buildbetter-staging`) manages AppFolio's MCP and reports.",
+    ownerRule: "Owner precedent: AppFolio reports must NOT depend on production MCP — the staging MCP (`buildbetter-staging`) manages AppFolio's MCP and reports.",
     action: "nudge",
     answer: null,
     directive: "Owner directive & precedent: AppFolio Lifecycles reports do NOT need production MCP. Use the staging MCP (`buildbetter-staging`) to manage and update AppFolio's MCP and generate/update the AppFolio Lifecycles report. Verify every section of the generated report URL has real data with zero 'not scored' / 'not tested' gaps, then share the verified link for review (do not send externally to the customer without explicit owner sign-off).",
