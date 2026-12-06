@@ -1169,6 +1169,13 @@ export function buildSupervisorCard(
   if ((kind === "merge_ready" || kind === "ci_failed") && parsedPr && prTitle && /#\d+\s+ready(?:\.\s*(?:needs\s+approve\.?|merge\??)|\s+to\s+merge\??)?$/i.test(cleanTitle.trim())) {
     cleanTitle = `#${parsedPr.number} · ${prTitle}`;
   }
+  if (question.kind === "prompt" && /\ballow\s+[A-Za-z0-9_.-]+\?$/i.test(cleanTitle.trim())) {
+    const perm = extractPermissionDetail(question, thread);
+    const cmdSnippet = perm?.command ? clampText(perm.command, 56) : null;
+    if (cmdSnippet && !cleanTitle.includes(cmdSnippet)) {
+      cleanTitle = cleanTitle.trim().replace(/\?$/, ` (${cmdSnippet})?`);
+    }
+  }
   const headline = clampText(redactSecrets(cleanTitle), 140);
 
   const rawAgentSummary = stripAttachmentMarkdown(thread?.lastAgentFull || row?.lastAgentText || question.askContext || snap?.agentSummary || "");

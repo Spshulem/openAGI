@@ -1,0 +1,509 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { buildSupervisorCard } from "../src/fleet/cards.js";
+import { cardRevision, staleReason } from "../src/fleet/act-idempotency.js";
+import { createFleetRoute } from "../src/fleet/routes.js";
+import {
+  OwnerPrecedentStore,
+  isSafeLocalFormatCheckCommand,
+  isSafeReadOnlyCommand
+} from "../src/fleet/precedent-memory.js";
+import { reviewContext, reviewQuestions } from "../src/fleet/review.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
+
+function tmpDir(t, prefix = "openagi-needs-you-rel-") {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+// ─── 1. Precedent memory: read-only grep vs Hard Red-Line & expanded checks ─
+
+test("read-only rg searching for 'admin merge' is auto-allowed instead of falsely tripped as pr_merge", async (t) => {
+  const dir = tmpDir(t);
+  const store = new OwnerPrecedentStore({ dir });
+  const cmd = 'rg -n "allowAdminMergeOnOwnerApproval|admin merge only|deploy to production" src/fleet/supervisor.js';
+  assert.equal(isSafeReadOnlyCommand(cmd), true);
+
+  const match = await store.evaluateCandidate({
+    question: {
+      id: "fq_rg_admin",
+      kind: "prompt",
+      title: "supervisor: allow CodexBash?",
+      body: `Run \`${cmd}\``,
+      options: ["Allow", "Deny"]
+    },
+    thread: {
+      key: "paseo:srv.rg1",
+      branch: "fix/needs-you",
+      meta: {
+        pendingPermission: {
+          id: "perm-rg-1",
+          name: "CodexBash",
+          rawCommand: cmd,
+          rawCommandTruncated: false
+        }
+      }
+    }
+  }, { decisionsConfig: { enabled: false } });
+
+  assert.equal(match.matched, true);
+  assert.equal(match.source, "deterministic-readonly-bash");
+  assert.equal(match.answer, "Allow");
+
+  // Mutating `gh pr merge --admin` MUST still be blocked by Hard Red-Line.
+  const blocked = await store.evaluateCandidate({
+    question: {
+      id: "fq_real_merge",
+      kind: "prompt",
+      title: "supervisor: allow CodexBash?",
+      body: "Run `gh pr merge 11195 --squash --admin`",
+      options: ["Allow", "Deny"]
+    },
+    thread: {
+      key: "paseo:srv.merge1",
+      branch: "fix/needs-you",
+      meta: {
+        pendingPermission: {
+          id: "perm-merge-1",
+          name: "CodexBash",
+          rawCommand: "gh pr merge 11195 --squash --admin",
+          rawCommandTruncated: false
+        }
+      }
+    }
+  }, { decisionsConfig: { enabled: false } });
+
+  assert.equal(blocked.matched, false);
+  assert.equal(blocked.hardRedLine?.id, "pr_merge");
+});
+
+test("isSafeReadOnlyCommand allows safe command -v paths, kubectl config context reads, and bounded git fetch origin", () => {
+  assert.equal(
+    isSafeReadOnlyCommand("command -v kubectl || true; command -v packages/devops/scripts/impersonate.sh || true; ls -l packages/devops/scripts; kubectl config current-context"),
+    true
+  );
+  assert.equal(isSafeReadOnlyCommand("kubectl config get-contexts"), true);
+  assert.equal(isSafeReadOnlyCommand("git fetch origin main --quiet && git log -1 --oneline origin/main"), true);
+  assert.equal(isSafeReadOnlyCommand("git fetch origin -q"), true);
+  assert.equal(isSafeReadOnlyCommand("git fetch origin feature/foo-1 --dry-run"), true);
+
+  // Strict security boundaries MUST stay rejected:
+  assert.equal(isSafeReadOnlyCommand("kubectl config view"), false);
+  assert.equal(isSafeReadOnlyCommand("kubectl --context staging exec deploy/api -- ls"), false);
+  assert.equal(isSafeReadOnlyCommand("kubectl --context production exec deploy/api -- env"), false);
+  assert.equal(isSafeReadOnlyCommand("command -v /etc/passwd"), false);
+  assert.equal(isSafeReadOnlyCommand("command -v ../secret.sh"), false);
+  assert.equal(isSafeReadOnlyCommand("command -v .env"), false);
+  assert.equal(isSafeReadOnlyCommand("git fetch --all"), false);
+  assert.equal(isSafeReadOnlyCommand("git fetch --force origin main"), false);
+  assert.equal(isSafeReadOnlyCommand("git fetch --upload-pack=evil origin main"), false);
+  assert.equal(isSafeReadOnlyCommand("git fetch origin main:refs/heads/main"), false);
+  assert.equal(isSafeReadOnlyCommand("git fetch https://evil.example/repo.git main"), false);
+  assert.equal(isSafeReadOnlyCommand("git -c core.sshCommand=evil fetch origin main"), false);
+  assert.equal(isSafeReadOnlyCommand("rm -rf /tmp/ai-seo-run"), false);
+  assert.equal(isSafeReadOnlyCommand("cat /proc/1/environ"), false);
+});
+
+test("isSafeLocalFormatCheckCommand allows nx typecheck/lint/check, pnpm check:*, and vitest run only in isolated worktrees", () => {
+  const worktreeThread = { branch: "feat/reliability", cwd: "/home/dev/worktrees/app-feat" };
+  const mainThread = { branch: "main", cwd: "/home/dev/app" };
+
+  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm exec nx run web-app:typecheck", worktreeThread), true);
+  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm exec nx run web-app:lint --skip-nx-cache", worktreeThread), true);
+  assert.equal(isSafeLocalFormatCheckCommand("pnpm check:translations", worktreeThread), true);
+  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm typecheck", worktreeThread), true);
+  assert.equal(isSafeLocalFormatCheckCommand("git diff --stat && devbox run -- pnpm exec vitest run --config vitest.config.ts src/foo.test.ts", worktreeThread), true);
+  assert.equal(isSafeLocalFormatCheckCommand("vitest run --config vitest.config.ts --no-file-parallelism --bail=1", worktreeThread), true);
+
+  // Blocked on trunk branch:
+  assert.equal(isSafeLocalFormatCheckCommand("pnpm check:translations", mainThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm exec nx run web-app:typecheck", mainThread), false);
+
+  // Unsafe targets/flags MUST stay rejected even inside worktrees:
+  assert.equal(isSafeLocalFormatCheckCommand("devbox run -- pnpm exec nx run web-app:deploy", worktreeThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("pnpm install", worktreeThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("pnpm check:translations --fix", worktreeThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("vitest run -u src/foo.test.ts", worktreeThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("vitest run --update src/foo.test.ts", worktreeThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("vitest run --watch src/foo.test.ts", worktreeThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("vitest run", worktreeThread), false);
+  assert.equal(isSafeLocalFormatCheckCommand("vitest run --config ../outside.ts", worktreeThread), false);
+});
+
+// ─── 2. Prompt card headline snippet ────────────────────────────────────────
+
+test("prompt cards append a short redacted command snippet to headline without changing question.title", () => {
+  const question = {
+    id: "fq_prompt_1",
+    kind: "prompt",
+    status: "open",
+    threadKey: "paseo:srv.a1",
+    title: "AI-SEO #18: allow CodexBash?",
+    body: "Run `rm -rf /tmp/ai-seo-run-123`",
+    options: ["Allow", "Deny"],
+    meta: { paseoPermissionId: "perm-1" }
+  };
+  const thread = {
+    key: "paseo:srv.a1",
+    title: "AI-SEO #18",
+    meta: {
+      pendingPermission: {
+        id: "perm-1",
+        name: "CodexBash",
+        command: "rm -rf /tmp/ai-seo-run-123"
+      }
+    }
+  };
+  const card = buildSupervisorCard(question, { threadsByKey: new Map([[thread.key, thread]]) });
+  assert.equal(question.title, "AI-SEO #18: allow CodexBash?");
+  assert.equal(card.headline, "AI-SEO #18: allow CodexBash (rm -rf /tmp/ai-seo-run-123)?");
+});
+
+// ─── 3. Review guard against closing live Paseo permissions ─────────────────
+
+test("reviewQuestions refuses to close a prompt question while its Paseo permission is still live", async () => {
+  const question = {
+    id: "fq_live_perm",
+    kind: "prompt",
+    status: "open",
+    threadKey: "paseo:srv.live1",
+    prRef: "acme/app#42",
+    title: "worker: allow CodexBash?",
+    body: "Run `rm -rf /tmp/build-cache`",
+    options: ["Allow", "Deny"],
+    createdAt: "2026-12-06T17:00:00.000Z",
+    meta: { paseoPermissionId: "permission-exec-72f55dbd-b8f" }
+  };
+  const thread = {
+    key: "paseo:srv.live1",
+    kind: "paseo",
+    title: "worker",
+    repo: "acme/app",
+    prRefs: ["acme/app#42"],
+    lastActivityAt: "2026-12-06T17:20:00.000Z",
+    lastAgentAt: "2026-12-06T17:20:00.000Z",
+    lastAgentText: "Waiting for bash approval.",
+    meta: {
+      pendingPermission: {
+        id: "permission-exec-72f55dbd-b8f",
+        name: "CodexBash",
+        command: "rm -rf /tmp/build-cache"
+      }
+    }
+  };
+  const sibling = {
+    key: "paseo:srv.other",
+    kind: "paseo",
+    title: "sibling",
+    repo: "acme/app",
+    prRefs: ["acme/app#42"],
+    lastActivityAt: "2026-12-06T17:25:00.000Z",
+    lastAgentAt: "2026-12-06T17:25:00.000Z",
+    lastAgentText: "PR acme/app#42 finished in sibling session."
+  };
+
+  const threads = new Map([[thread.key, thread], [sibling.key, sibling]]);
+  const verdicts = await reviewQuestions({
+    questions: [question],
+    contextFor: (q) => reviewContext(q, { threads, prs: new Map(), states: new Map() }),
+    runModel: async () => ({
+      reviews: [{
+        id: "fq_live_perm",
+        decision: "close",
+        category: "done-elsewhere",
+        reason: "Sibling thread finished acme/app#42"
+      }]
+    })
+  });
+
+  const verdict = verdicts.find((v) => v.id === "fq_live_perm");
+  assert.equal(verdict.decision, "keep");
+  assert.equal(verdict.category, "live");
+  assert.match(verdict.reason, /live Paseo permission still pending/i);
+});
+
+// ─── 4. cardRevision / staleReason & rejection logging ──────────────────────
+
+test("prompt cardRevision ignores peripheral PR/headSha churn but still changes if paseoPermissionId changes", () => {
+  const question = {
+    id: "fq_p1",
+    kind: "prompt",
+    status: "open",
+    createdAt: "2026-12-06T18:00:00.000Z",
+    meta: { paseoPermissionId: "perm-A" }
+  };
+  const cardA = {
+    id: "fq_p1",
+    questionId: "fq_p1",
+    kind: "blocker",
+    prRef: "acme/app#100",
+    headSha: "1111111aaa",
+    options: ["Allow", "Deny"],
+    primaryAction: { op: "answer", value: "Allow" },
+    secondaryAction: { op: "answer", value: "Deny" }
+  };
+  const rev1 = cardRevision(cardA, question);
+  const cardPrChanged = { ...cardA, prRef: "acme/app#101", headSha: "2222222bbb" };
+  assert.equal(cardRevision(cardPrChanged, question), rev1, "peripheral PR/headSha churn must not invalidate prompt revision");
+
+  const replacedQuestion = { ...question, meta: { paseoPermissionId: "perm-B" } };
+  assert.notEqual(cardRevision(cardA, replacedQuestion), rev1, "a different Paseo permission must invalidate revision");
+
+  // staleReason allows Allow on same permission even if expected.headSha moved,
+  // and still rejects when the permission id changed (or revision mismatched).
+  const stateSame = { cards: [cardPrChanged], questions: [question] };
+  assert.equal(
+    staleReason(stateSame, "fq_p1", { revision: rev1, headSha: "1111111" }, { op: "answer", value: "Allow" }),
+    null
+  );
+  const stateReplaced = { cards: [cardA], questions: [replacedQuestion] };
+  assert.equal(
+    staleReason(stateReplaced, "fq_p1", { revision: rev1 }, { op: "answer", value: "Allow" })?.reason,
+    "superseded"
+  );
+
+  // Non-destructive defer/dismiss/open_chat succeed on an open card even if PR head moved.
+  const mergeState = {
+    cards: [{
+      id: "fq_m1",
+      questionId: "fq_m1",
+      kind: "merge_ready",
+      prRef: "acme/app#100",
+      headSha: "9999999ccc",
+      options: ["Merge", "Hold"],
+      primaryAction: { op: "merge", value: "merge" },
+      secondaryAction: { op: "defer", value: "hold" }
+    }],
+    questions: [{ id: "fq_m1", kind: "ready", status: "open", createdAt: "2026-12-06T18:00:00.000Z" }]
+  };
+  assert.equal(staleReason(mergeState, "fq_m1", { revision: "oldrev", headSha: "1111111" }, { op: "defer" }), null);
+  assert.equal(staleReason(mergeState, "fq_m1", { revision: "oldrev", headSha: "1111111" }, { op: "secondary" }), null);
+  assert.equal(staleReason(mergeState, "fq_m1", { revision: "oldrev", headSha: "1111111" }, { op: "primary" })?.reason, "superseded");
+});
+
+test("card act and admin-merge rejections emit structured redacted fleet.card_act_rejected logs", async (t) => {
+  const dataDir = tmpDir(t);
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => { warnings.push(args.join(" ")); };
+  t.after(() => { console.warn = origWarn; });
+
+  const state = {
+    questions: [{ id: "fq_m2", kind: "ready", status: "open", createdAt: "2026-12-06T18:00:00.000Z" }],
+    cards: [{
+      id: "fq_m2",
+      questionId: "fq_m2",
+      kind: "merge_ready",
+      prRef: "acme/app#200",
+      headSha: "bbbbbbb222",
+      options: ["Merge", "Hold"],
+      primaryAction: { op: "merge", value: "merge" }
+    }]
+  };
+  const supervisor = {
+    dataDir,
+    getState: () => state,
+    async actCard() {
+      return { ok: false, kind: "merge", status: "halted", reason: "checks_pending", detail: "Checks still running (token ghp_secret123456789012345678901234567890)" };
+    },
+    async previewAdminMerge() {
+      return { ok: false, kind: "admin_merge", status: "halted", reason: "head_changed", detail: "PR head changed." };
+    },
+    async adminMergeCard() {
+      return null;
+    }
+  };
+  const route = createFleetRoute({ supervisor, dataDir });
+  const call = (p, body) => route("POST", p, new URL(`http://localhost${p}`), async () => body);
+
+  // 1. Stale 409 rejection
+  const r1 = await call("/fleet/api/cards/fq_m2/act", { op: "primary", expected: { revision: "deadbeef12345678" } });
+  assert.equal(r1.status, 409);
+
+  // 2. Non-ok outcome with secret redaction
+  const r2 = await call("/fleet/api/cards/fq_m2/act", { op: "primary" });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.body.result.ok, false);
+
+  // 3. Admin-merge halted outcome
+  const r3 = await call("/fleet/api/cards/fq_m2/admin-merge", { preview: true });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.body.result.ok, false);
+
+  const events = warnings
+    .map((line) => { try { return JSON.parse(line); } catch { return null; } })
+    .filter((obj) => obj?.event === "fleet.card_act_rejected");
+  assert.equal(events.length, 3);
+  assert.equal(events[0].code, "stale");
+  assert.equal(events[0].status, 409);
+  assert.equal(events[1].code, "halted");
+  assert.doesNotMatch(events[1].detail, /ghp_secret/);
+  assert.equal(events[2].route, "cards.admin-merge");
+  assert.equal(events[2].reason, "head_changed");
+});
+
+// ─── 5. Deploy-approval dedupe, post-merge_and_deploy suppression & merge card cleanup ─
+
+test("deploy_approval goal gates dedupe per PR/thread and suppress non-prod re-asks after recent merge_and_deploy", (t) => {
+  const dataDir = tmpDir(t);
+  const now = Date.parse("2026-12-06T18:15:00.000Z");
+  const supervisor = new FleetSupervisor({
+    dataDir,
+    config: { enabled: true, limits: { bodyMax: 220, excerptMax: 800 } },
+    now: () => now
+  });
+
+  // Baseline check: a fresh deploy_approval ask with no prior open card or merge-deploy DOES surface.
+  const asksBaseline = [];
+  supervisor.processGoalCompletionContracts({
+    items: [{
+      thread: {
+        key: "paseo:srv.fresh",
+        title: "Fresh Staging Rollout",
+        prRefs: ["buildbetter-app/buildbetter#10999"],
+        lastUserText: "Merge PR #10999; check with me before deploying and running QA.",
+        lastUserAt: "2026-12-06T10:00:00.000Z",
+        lastAgentAt: "2026-12-06T12:00:00.000Z",
+        lastAgentText: "PR #10999 is merged. Ready to deploy to staging and run QA — waiting for your approval to deploy."
+      },
+      classified: { state: "needs-human", reason: "waiting on deploy approval" },
+      pr: { ref: "buildbetter-app/buildbetter#10999", state: "MERGED", mergedAt: "2026-12-06T11:00:00.000Z" },
+      prUnreadable: false
+    }],
+    asks: asksBaseline,
+    decisions: [],
+    prs: new Map([["buildbetter-app/buildbetter#10999", { ref: "buildbetter-app/buildbetter#10999", state: "MERGED", mergedAt: "2026-12-06T11:00:00.000Z" }]]),
+    started: now
+  });
+  assert.equal(asksBaseline.length, 1, "baseline deploy_approval ask should fire when no duplicate/recent merge-deploy exists");
+  assert.equal(asksBaseline[0].question.meta.ownerGate, "deploy_approval");
+
+  // Case A: duplicate deploy_approval for same PR #10493 is skipped when an open one already exists.
+  supervisor.store.upsertQuestion({
+    kind: "agent-ask",
+    dedupeKey: "goal-gate:paseo:srv.old:deploy_approval:abc",
+    threadKey: "paseo:srv.old",
+    prRef: "buildbetter-app/buildbetter#10493",
+    title: "Ready to deploy & QA? AI QA Video Benchmarks",
+    body: "Blocked on: deploy approval",
+    options: ["Deploy & QA", "Hold deploy"],
+    meta: { ownerGate: "deploy_approval" }
+  });
+  const asksDup = [];
+  supervisor.processGoalCompletionContracts({
+    items: [{
+      thread: {
+        key: "paseo:srv.new10493",
+        title: "AI QA Video Benchmarks",
+        prRefs: ["buildbetter-app/buildbetter#10493"],
+        lastUserText: "Ship PR #10493; check with me before deploying and running QA.",
+        lastUserAt: "2026-12-06T10:00:00.000Z",
+        lastAgentAt: "2026-12-06T12:00:00.000Z",
+        lastAgentText: "PR #10493 is merged. Ready to deploy to staging and run QA — awaiting your approval to deploy."
+      },
+      classified: { state: "needs-human", reason: "waiting on deploy approval" },
+      pr: { ref: "buildbetter-app/buildbetter#10493", state: "MERGED", mergedAt: "2026-12-06T11:00:00.000Z" },
+      prUnreadable: false
+    }],
+    asks: asksDup,
+    decisions: [],
+    prs: new Map([["buildbetter-app/buildbetter#10493", { ref: "buildbetter-app/buildbetter#10493", state: "MERGED", mergedAt: "2026-12-06T11:00:00.000Z" }]]),
+    started: now
+  });
+  assert.equal(asksDup.length, 0, "duplicate deploy_approval for same PR #10493 must be suppressed");
+
+  // Case B: recent owner-admin-merge-deploy suppresses non-prod staging deploy_approval for #11242.
+  supervisor.store.recordAction({
+    kind: "pr-admin-merge",
+    playbook: "owner-admin-merge-deploy",
+    threadKey: "paseo:srv.11242",
+    prRef: "buildbetter-app/buildbetter#11242",
+    status: "done",
+    by: "owner",
+    at: "2026-12-06T18:11:54.000Z",
+    reason: "Admin merged #11242"
+  });
+  const asks11242 = [];
+  supervisor.processGoalCompletionContracts({
+    items: [{
+      thread: {
+        key: "paseo:srv.11242",
+        title: "Fix onboarding flow",
+        prRefs: ["buildbetter-app/buildbetter#11242"],
+        lastUserText: "Merge #11242; check with me before cutting staging release and running staging QA.",
+        lastUserAt: "2026-12-06T17:00:00.000Z",
+        lastAgentAt: "2026-12-06T18:12:50.000Z",
+        lastAgentText: "PR #11242 is merged. Should I cut staging release and deploy to staging now?"
+      },
+      classified: { state: "needs-human", reason: "asking for staging deploy approval" },
+      pr: { ref: "buildbetter-app/buildbetter#11242", state: "MERGED", mergedAt: "2026-12-06T18:11:54.000Z" },
+      prUnreadable: false
+    }],
+    asks: asks11242,
+    decisions: [],
+    prs: new Map([["buildbetter-app/buildbetter#11242", { ref: "buildbetter-app/buildbetter#11242", state: "MERGED", mergedAt: "2026-12-06T18:11:54.000Z" }]]),
+    started: now
+  });
+  assert.equal(asks11242.length, 0, "non-prod deploy_approval right after Merge & Deploy must be suppressed");
+
+  // Case C: production deploy_approval MUST NOT be suppressed even right after Merge & Deploy.
+  const asksProd = [];
+  supervisor.processGoalCompletionContracts({
+    items: [{
+      thread: {
+        key: "paseo:srv.11242prod",
+        title: "Production rollout for #11242",
+        prRefs: ["buildbetter-app/buildbetter#11242"],
+        lastUserText: "Merge PR #11242, then deploy to production and run QA — only after my approval.",
+        lastUserAt: "2026-12-06T17:00:00.000Z",
+        lastAgentAt: "2026-12-06T18:12:50.000Z",
+        lastAgentText: "PR #11242 is merged. Ready to deploy to production — awaiting your approval."
+      },
+      classified: { state: "needs-human", reason: "waiting on prod deploy approval" },
+      pr: { ref: "buildbetter-app/buildbetter#11242", state: "MERGED", mergedAt: "2026-12-06T18:11:54.000Z" },
+      prUnreadable: false
+    }],
+    asks: asksProd,
+    decisions: [],
+    prs: new Map([["buildbetter-app/buildbetter#11242", { ref: "buildbetter-app/buildbetter#11242", state: "MERGED", mergedAt: "2026-12-06T18:11:54.000Z" }]]),
+    started: now
+  });
+  assert.equal(asksProd.length, 1, "production deploy_approval must stay owner-gated even after Merge & Deploy");
+  assert.equal(asksProd[0].question.meta.requiresProdDeploy, "true");
+});
+
+test("openMergeQuestionsFor catches merge-only agent asks even when card.prRef was hidden, without closing deploy/QA asks", (t) => {
+  const dataDir = tmpDir(t);
+  const supervisor = new FleetSupervisor({ dataDir, config: { enabled: true } });
+
+  const qMergeAsk = supervisor.store.upsertQuestion({
+    kind: "agent-ask",
+    dedupeKey: "merge-ask-1",
+    threadKey: "paseo:srv.m1",
+    prRef: "acme/app#55",
+    title: "PR #55 ready to merge — approve and merge?",
+    body: "CI green.",
+    options: ["Approve and merge", "Hold"]
+  });
+  const qDeployAsk = supervisor.store.upsertQuestion({
+    kind: "agent-ask",
+    dedupeKey: "deploy-ask-1",
+    threadKey: "paseo:srv.m2",
+    prRef: "acme/app#55",
+    title: "Ready to deploy to production & QA? PR #55",
+    body: "Awaiting prod deploy sign-off.",
+    options: ["Deploy to production & QA", "Hold deploy"]
+  });
+
+  // Simulate hideSettledPr having stripped card.prRef to null on both cards.
+  const cards = [
+    { id: qMergeAsk.id, questionId: qMergeAsk.id, kind: "question", prRef: null, primaryAction: { op: "answer", value: "Approve and merge" } },
+    { id: qDeployAsk.id, questionId: qDeployAsk.id, kind: "question", prRef: null, primaryAction: { op: "answer", value: "Deploy to production & QA" } }
+  ];
+  const found = supervisor.openMergeQuestionsFor("acme/app#55", cards).map((q) => q.id);
+  assert.deepEqual(found, [qMergeAsk.id]);
+});

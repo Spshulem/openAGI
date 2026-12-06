@@ -333,6 +333,7 @@ function questionEntry(question, context) {
     // questions): an owner reply before this answers something else.
     askedAt: question.agentAskedAt ?? question.createdAt ?? null,
     askContext: question.askContext ? text(question.askContext, ASK_CONTEXT_CHARS) : null,
+    paseoPermissionId: question.meta?.paseoPermissionId ?? null,
     pinned: question.pinned === true,
     lastReview: question.reviewedAt ? { at: question.reviewedAt, category: question.reviewCategory ?? null, reason: question.reviewReason ?? null } : null,
     ...(isObject(context) ? context : {})
@@ -388,6 +389,11 @@ function cleanVerdict(raw, entry, ids) {
   if (close && entry.pinned) return { id: entry.id, decision: "keep", category: "live", reason: text(`pinned by the owner; review said: ${reason}`, REASON_MAX) };
   // A close with no evidence is a guess.
   if (close && !reason) return { id: entry.id, decision: "keep", category: "live", reason: "close without a reason" };
+  // Never close a live Paseo permission prompt while the exact permission
+  // request is still pending in Paseo: sibling chat activity cannot satisfy it.
+  if (close && entry.kind === "prompt" && hasLiveMatchingPermission(entry)) {
+    return { id: entry.id, decision: "keep", category: "live", reason: text(`guarded: live Paseo permission still pending; review said: ${reason}`, REASON_MAX) };
+  }
   // Done elsewhere only on a related thread that names this PR: an owner's
   // "admin merge" about another PR in a sibling session answers nothing here.
   if (close && raw.category === "done-elsewhere" && !relatedNamesPr(entry)) {
@@ -428,6 +434,12 @@ function cleanVerdict(raw, entry, ids) {
   const options = cleanOptions(raw.options);
   if (options) verdict.options = options;
   return verdict;
+}
+
+function hasLiveMatchingPermission(entry) {
+  const permId = String(entry?.paseoPermissionId ?? "").trim();
+  if (!permId) return false;
+  return (entry?.threads ?? []).some((thread) => String(thread?.pendingPermission?.id ?? "").trim() === permId);
 }
 
 // True when an active agent-ask/card/prompt was posted strictly AFTER an

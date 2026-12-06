@@ -7890,6 +7890,48 @@ export class FleetSupervisor {
         if (isMergeGate && asks.some((a) => a?.question?.kind === "ready" && String(a?.question?.prRef ?? "").toLowerCase() === String(pr.ref).toLowerCase())) {
           continue;
         }
+        const gatePrRef = pr?.ref ?? contract.prRef ?? null;
+        const gatePrKey = mergeAttemptKey(gatePrRef);
+        if (verdict.ownerGate === "deploy_approval") {
+          // If the owner recently tapped Merge & Deploy for this PR (within 24h),
+          // they already authorized non-prod staging deploy/QA — don't re-ask.
+          if (!contract.requiresProdDeploy) {
+            const recentActions = Array.isArray(store.state?.actions) ? store.state.actions : [];
+            const recentlyAuthorizedDeploy = recentActions.some((a) => {
+              if (!a || a.status !== "done") return false;
+              if (!/(?:^|-)(?:admin-)?merge-deploy$/i.test(String(a.playbook ?? ""))) return false;
+              const actionMs = Date.parse(String(a.at ?? ""));
+              if (!Number.isFinite(actionMs)) return false;
+              const ageMs = started - actionMs;
+              if (ageMs < -60_000 || ageMs > 24 * 60 * 60_000) return false;
+              if (gatePrKey && mergeAttemptKey(a.prRef) === gatePrKey) return true;
+              return !gatePrKey && a.threadKey === thread.key && ageMs <= 30 * 60_000;
+            });
+            if (recentlyAuthorizedDeploy) continue;
+          }
+          // Dedupe deploy_approval asks per threadKey or normalized prRef against
+          // both queued asks and already-open questions so duplicates cannot pile up.
+          const isDeployAsk = (q) => Boolean(
+            q && (
+              q.meta?.ownerGate === "deploy_approval"
+              || String(q.dedupeKey ?? "").includes(":deploy_approval:")
+              || /^Ready to deploy\b/i.test(String(q.title ?? ""))
+            )
+          );
+          const sameDeployScope = (q) => {
+            if (!isDeployAsk(q)) return false;
+            if (typeof this.isStaleGoalGateQuestion === "function" && this.isStaleGoalGateQuestion(q, q.threadKey ?? thread.key)) {
+              return false;
+            }
+            const existingRequiresProd = q.meta?.requiresProdDeploy === "true" || /production/i.test(String(q.title ?? ""));
+            if (contract.requiresProdDeploy && !existingRequiresProd) return false;
+            if (q.threadKey && q.threadKey === thread.key) return true;
+            return Boolean(gatePrKey && mergeAttemptKey(q.prRef) === gatePrKey);
+          };
+          if (asks.some((a) => sameDeployScope(a?.question)) || store.openQuestions().some(sameDeployScope)) {
+            continue;
+          }
+        }
         const options = isMergeGate
           ? ["Check PR", "skip"]
           : verdict.ownerGate === "global_flag_rollout"
@@ -8728,8 +8770,18 @@ export class FleetSupervisor {
       const card = byQuestion.get(question.id) ?? null;
       if (mergeAttemptKey(card?.prRef ?? question.prRef) !== key) return false;
       const op = String(card?.primaryAction?.op ?? "");
-      return question.kind === "ready" || card?.kind === "merge_ready" || card?.adminMergeEligible === true
-        || ["merge", "ship", "merge_and_deploy"].includes(op);
+      if (question.kind === "ready" || question.mergeAsk === true || card?.kind === "merge_ready"
+        || card?.adminMergeEligible === true || ["merge", "ship", "merge_and_deploy"].includes(op)) {
+        return true;
+      }
+      if (question.meta?.ownerGate === "pr_merge") return true;
+      if (["agent-ask", "agent-card"].includes(String(question.kind ?? ""))) {
+        const title = String(question.title ?? "");
+        const looksLikeMergeOnlyAsk = /\b(?:ready\s+to\s+merge|merge\s+review|approve\s+(?:and\s+)?merge|admin[- ]merge)\b/i.test(title)
+          && !/\b(?:deploy|qa|release|staging|prod(?:uction)?|follow[- ]?up)\b/i.test(title);
+        if (looksLikeMergeOnlyAsk) return true;
+      }
+      return false;
     });
   }
 
@@ -9288,7 +9340,7 @@ export class FleetSupervisor {
             if (attempt) attempt.deploySent = true;
             const targetKey = card?.threadKey ?? question.threadKey ?? null;
             if (targetKey) {
-              const deployPrompt = `Owner merged ${prRef}. Proceed with any post-merge deployment and live smoke verification in scope, and report back once healthy.`;
+              const deployPrompt = `Owner merged ${prRef} and already authorized post-merge deployment to staging and live QA/smoke verification in scope. Proceed directly without asking again for staging deploy or release-cut approval; stop only before any production release or other red-line action, and report back once verified healthy.`;
               const sent = await this.sendOwnerMessage(targetKey, deployPrompt, { deadlineAt });
               deployDelivery = sent?.delivery ?? null;
             }
