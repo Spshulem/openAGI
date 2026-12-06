@@ -260,15 +260,30 @@ function unwrapPaseoDoubleQuotedShellCommand(detailCmd, inputCmd) {
   if (typeof inputCmd !== "string" || !detail.includes("\\")) return detail;
   // Paseo strips `/bin/bash -lc "..."` (or `bash -lc "..."` / `sh -lc "..."`)
   // into `detail.command` without unescaping the outer double-quoted bash
-  // escapes (`\"`, `\\`). Recover the exact command bash executes ONLY when:
-  // 1. `detail.command` matches that literal inner substring verbatim, AND
-  // 2. `detail` contains zero outer-shell expansion/history/newline characters
-  //    (`$`, `` ` ``, `!`, `\n`, `\r`), because inside double quotes bash
-  //    evaluates `$()` / `` `` `` even inside single quotes meant for the inner shell.
+  // escapes (`\"`, `\\`). Recover the exact command bash executes ONLY when
+  // `detail` matches the literal inner substring verbatim AND stays strictly
+  // inside a single outer double-quoted bash string with zero unescaped quotes,
+  // zero expansion/history/newline characters (`$`, `` ` ``, `!`, `\n`, `\r`),
+  // and only `\"` / `\\` escapes.
   const m = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z)?sh\s+-[a-z]*c\s+"([\s\S]*)"$/i.exec(inputCmd.trim());
   if (!m || m[1] !== detail) return detail;
-  if (/[$`!\n\r]/.test(detail)) return detail;
-  return detail.replace(/\\(["\\])/g, "$1");
+  let out = "";
+  for (let i = 0; i < detail.length; i += 1) {
+    const ch = detail[i];
+    if (ch === "\\") {
+      if (i + 1 >= detail.length) return detail;
+      const next = detail[i + 1];
+      if (next !== "\"" && next !== "\\") return detail;
+      out += next;
+      i += 1;
+      continue;
+    }
+    if (ch === "\"" || ch === "$" || ch === "`" || ch === "!" || ch === "\n" || ch === "\r") {
+      return detail;
+    }
+    out += ch;
+  }
+  return out;
 }
 
 function extractPaseoPendingPermission(agent) {

@@ -86,6 +86,29 @@ test("paseoThread unescapes double-quoted /bin/bash -lc detail.command so read-o
   }, "srv_local", [], true);
   assert.equal(injectThread.meta?.pendingPermission?.rawCommand, outerInjectDetail);
   assert.equal(isSafeReadOnlyCommand(injectThread.meta?.pendingPermission?.rawCommand), false);
+
+  // Unescaped outer double-quote breakout MUST NOT be unwrapped or accepted as read-only!
+  const breakoutDetail = "printf '\"; touch /tmp/unauthorized-write; \"' \\\"ok\\\"";
+  const breakoutInput = `/bin/bash -lc "${breakoutDetail}"`;
+  const breakoutThread = paseoThread({
+    id: "agent-breakout-1",
+    title: "Outer quote breakout attack",
+    status: "idle",
+    provider: "codex",
+    updatedAt: "2026-12-06T08:00:00.000Z",
+    pendingPermissions: [
+      {
+        id: "perm-breakout",
+        kind: "tool",
+        name: "CodexBash",
+        input: { command: breakoutInput },
+        detail: { type: "shell", command: breakoutDetail },
+        actions: [{ id: "allow", label: "Allow", behavior: "allow" }]
+      }
+    ]
+  }, "srv_local", [], true);
+  assert.equal(breakoutThread.meta?.pendingPermission?.rawCommand, breakoutDetail);
+  assert.equal(isSafeReadOnlyCommand(breakoutThread.meta?.pendingPermission?.rawCommand), false);
 });
 
 test("reviewQuestions closes cross-thread duplicate kind=ready cards targeting the same PR", async () => {
