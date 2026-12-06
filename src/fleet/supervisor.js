@@ -121,7 +121,7 @@ const PR_PLAYBOOKS = new Set(["merge-ready", "ci-finished"]);
 // A stopped or blocked turn's resume goes out whatever its PR says (classify:
 // post-merge work may remain), so a settled PR never cancels one, even when
 // the judge's words name it ("PR: repo#7489 MERGED" is in its prompt).
-const POST_MERGE_PLAYBOOKS = new Set(["resume", "infra-recovered"]);
+const POST_MERGE_PLAYBOOKS = new Set(["resume", "infra-recovered", "workflow-finished"]);
 // Nudges that are about the machine, not the PR: a PR number in their words
 // (the judge's "Stop local verification for #123") never makes them stale.
 const NOT_ABOUT_PR_PLAYBOOKS = new Set(["no-local-verify"]);
@@ -10344,6 +10344,7 @@ export class FleetSupervisor {
     for (const item of items) {
       const { thread, classified, decision, ledger } = item;
       if (!thread || mutedKeys?.has(thread.key)) continue;
+      if (deliberateStop(thread) || decision?.reason === "owner stopped this turn") continue;
       if (!allowsAutonomousPaseoAction(thread, config)) continue;
       if (thread.watchOnly || isWatchOnlyThread(thread, config)) continue;
       const replaceableNudge = decision?.action === "nudge" && ["status-check", "idle-report"].includes(decision.playbook);
@@ -10398,7 +10399,7 @@ export class FleetSupervisor {
         threadKey: item.thread.key,
         state: item.classified.state,
         action: "nudge",
-        playbook: "ci-finished",
+        playbook: "workflow-finished",
         route,
         reason: `workflow run #${completedRun.runId} on ${completedRun.repo} finished (${conclusion})`,
         message,

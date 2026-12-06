@@ -728,7 +728,8 @@ export async function fetchWorkflowRunStatus(repo, runId, config, { run = runCom
     run,
     config?.bins?.gh ?? "gh",
     ["api", `repos/${cleanRepo}/actions/runs/${cleanId}`, "--jq", "{status,conclusion,name,updated_at,head_sha,html_url}"],
-    { timeoutMs: 15_000, throttle, priority: "background" }
+    { timeoutMs: 15_000 },
+    { throttle, background: true, caller: "scan:workflow-run" }
   );
   if (!result || result.code !== 0) return null;
   try {

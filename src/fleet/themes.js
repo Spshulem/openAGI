@@ -151,7 +151,26 @@ function sameProjectGroup(groupPrefix, projectName, projectAliases = null) {
   return g === p;
 }
 
-export function inferSessionTheme(session = {}, projectName = "") {
+function mergedProjectAliases(supervisor) {
+  const fromConfig = supervisor?.config?.projectAliases && typeof supervisor.config.projectAliases === "object"
+    ? supervisor.config.projectAliases
+    : null;
+  const fromOrg = supervisor?.store?.organization?.()?.projectAliases;
+  const out = {};
+  if (fromConfig) {
+    for (const [k, v] of Object.entries(fromConfig)) {
+      if (k && v) out[String(k).toLowerCase()] = String(v);
+    }
+  }
+  if (fromOrg && typeof fromOrg === "object") {
+    for (const [k, v] of Object.entries(fromOrg)) {
+      if (k && v) out[String(k).toLowerCase()] = String(v);
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+export function inferSessionTheme(session = {}, projectName = "", { projectAliases = null } = {}) {
   const rawLabels = Array.isArray(session?.paseoLabels) ? session.paseoLabels : [];
   for (const raw of rawLabels) {
     const trimmed = String(raw ?? "").trim();
@@ -164,7 +183,7 @@ export function inferSessionTheme(session = {}, projectName = "") {
         // Ignore cross-project Paseo labels (e.g. "BuildBetter/Smart Tags" on a
         // session grouped under "#openAGI") so foreign themes never bleed into
         // the wrong project sidebar.
-        if (projectName && !sameProjectGroup(prefix, projectName)) {
+        if (projectName && !sameProjectGroup(prefix, projectName, projectAliases)) {
           continue;
         }
         return {
@@ -230,6 +249,7 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
 
   const state = supervisor?.getState?.() ?? {};
   const org = supervisor?.store?.organization?.() ?? { projects: [], threadAssignments: {} };
+  const projectAliases = mergedProjectAliases(supervisor);
   const threadAssignments = org.threadAssignments ?? {};
   const openCards = (Array.isArray(state.cards) ? state.cards : []).filter((c) => c?.needsYou !== false);
   const cardsByThread = new Map();
@@ -355,7 +375,7 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
           id: themeId,
           name: customTheme.name,
           color: deterministicColor(customTheme.name),
-          labelPath: `${displayProjectLabel(ws.name)}/${customTheme.name}`,
+          labelPath: `${displayProjectLabel(ws.name, projectAliases)}/${customTheme.name}`,
           source: "openagi",
           counts: { running: 0, idle: 0, sleeping: 0, archived: 0, total: 0 },
           needsYouCount: 0,
@@ -372,9 +392,9 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
             name: session.__openagiTheme,
             color: deterministicColor(session.__openagiTheme),
             source: "openagi",
-            rawLabel: `${displayProjectLabel(ws.name)}/${session.__openagiTheme}`
+            rawLabel: `${displayProjectLabel(ws.name, projectAliases)}/${session.__openagiTheme}`
           }
-        : inferSessionTheme(session, ws.name);
+        : inferSessionTheme(session, ws.name, { projectAliases });
       const themeId = slugify(inferred.name);
       let bucket = themeBuckets.get(themeId);
       if (!bucket) {
@@ -382,7 +402,7 @@ export async function buildFleetHierarchy(supervisor, { project = null, includeA
           id: themeId,
           name: inferred.name,
           color: inferred.color,
-          labelPath: `${displayProjectLabel(ws.name)}/${inferred.name}`,
+          labelPath: `${displayProjectLabel(ws.name, projectAliases)}/${inferred.name}`,
           source: inferred.source,
           counts: { running: 0, idle: 0, sleeping: 0, archived: 0, total: 0 },
           needsYouCount: 0,
@@ -1156,7 +1176,8 @@ export async function dispatchManagerGoal(
     );
   }
 
-  const inferredTheme = inferSessionTheme({ title: cleanGoal }, targetProject.name);
+  const dispatchAliases = mergedProjectAliases(supervisor);
+  const inferredTheme = inferSessionTheme({ title: cleanGoal }, targetProject.name, { projectAliases: dispatchAliases });
   const themeFilter = theme ? String(theme).trim().toLowerCase() : null;
 
   // Separate routable sessions from permission-blocked (`waiting`) sessions:
@@ -1190,7 +1211,7 @@ export async function dispatchManagerGoal(
     if (themeFilter) {
       const candidateTheme = aw.theme
         ? { id: String(aw.theme).trim().toLowerCase(), name: String(aw.theme).trim() }
-        : (knownForTheme ? inferSessionTheme(knownForTheme, targetProject.name) : null);
+        : (knownForTheme ? inferSessionTheme(knownForTheme, targetProject.name, { projectAliases: dispatchAliases }) : null);
       const candId = String(candidateTheme?.id ?? "").toLowerCase();
       const candName = String(candidateTheme?.name ?? "").toLowerCase();
       if (!candidateTheme || (candId !== themeFilter && !candName.includes(themeFilter))) {
@@ -1334,7 +1355,7 @@ export async function dispatchManagerGoal(
         const routability = evaluateSessionRoutability(known, supervisor);
         if (routability.archived || !routability.wakeable || routability.state === "error") continue;
         if (themeFilter) {
-          const candidateTheme = inferSessionTheme(known, targetProject.name);
+          const candidateTheme = inferSessionTheme(known, targetProject.name, { projectAliases: dispatchAliases });
           const candId = String(candidateTheme?.id ?? "").toLowerCase();
           const candName = String(candidateTheme?.name ?? "").toLowerCase();
           if (!candidateTheme || (candId !== themeFilter && !candName.includes(themeFilter))) continue;
@@ -1347,7 +1368,7 @@ export async function dispatchManagerGoal(
             key: hit.key,
             title: known.title || hit.title || hit.key,
             workspace: known.workspace || targetProject.name,
-            theme: inferSessionTheme(known, targetProject.name).name || inferredTheme.name,
+            theme: inferSessionTheme(known, targetProject.name, { projectAliases: dispatchAliases }).name || inferredTheme.name,
             state: isKnownBlocked ? "waiting" : routability.state,
             blockedOnPermission: isKnownBlocked,
             host: known.meta?.host || known.meta?.serverId || hit.host || "local",

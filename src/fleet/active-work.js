@@ -773,10 +773,14 @@ export class ActiveWorkManager {
         }).name
       : null;
 
-    const project = resolveCanonicalProjectName(input.project || inferredProj || input.customer || "General", aliases);
+    const mergedAliases = {
+      ...(this.supervisor?.config?.projectAliases ?? {}),
+      ...(aliases && typeof aliases === "object" ? aliases : {})
+    };
+    const project = resolveCanonicalProjectName(input.project || inferredProj || input.customer || "General", mergedAliases);
     const theme = input.theme !== undefined && input.theme !== null && String(input.theme).trim()
       ? cleanText(input.theme, 80)
-      : (linkedSession ? cleanText(inferSessionTheme(linkedSession, project)?.name ?? "", 80) || null : null);
+      : (linkedSession ? cleanText(inferSessionTheme(linkedSession, project, { projectAliases: mergedAliases })?.name ?? "", 80) || null : null);
     const customer = input.customer !== undefined && input.customer !== null && String(input.customer).trim()
       ? cleanText(input.customer, 80)
       : null;
@@ -2183,8 +2187,12 @@ export class ActiveWorkManager {
         || (wsLabel && compactAlnum(wsLabel) === compactAlnum(projInfo.name) ? wsLabel : null)
         || projectHint
         || projInfo.name;
-      const project = resolveCanonicalProjectName(preferredName, aliases);
-      const theme = themeHint || existing?.inferredTheme || inferSessionTheme(session, project)?.name || null;
+      const mergedAliases = {
+        ...(this.supervisor?.config?.projectAliases ?? {}),
+        ...(aliases && typeof aliases === "object" ? aliases : {})
+      };
+      const project = resolveCanonicalProjectName(preferredName, mergedAliases);
+      const theme = themeHint || existing?.inferredTheme || inferSessionTheme(session, project, { projectAliases: mergedAliases })?.name || null;
       byKey.set(session.key, {
         ...existing,
         ...session,

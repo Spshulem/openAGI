@@ -534,16 +534,20 @@ function isAllowedReadOnlySegment(cmd, args) {
     if (sub === "branch") {
       // Strictly read-only listing options only (no branch creation, delete,
       // rename, copy, force, upstream changes, or description edits).
+      // Optional-value flags (`--color`, `--contains`, `--merged`, `--column`,
+      // `--abbrev`) MUST NOT consume a following space-separated token because
+      // git interprets a positional argument after `--color` as a new branch name.
       const branchArgs = args.slice(subIdx + 1);
       for (let i = 0; i < branchArgs.length; i += 1) {
         const a = branchArgs[i];
-        if (["--show-current", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list", "--merged", "--no-merged", "--no-color", "--no-abbrev", "--column", "--no-column", "--ignore-case", "-i"].includes(a)) {
+        if (["--show-current", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list", "--merged", "--no-merged", "--color", "--no-color", "--no-abbrev", "--column", "--no-column", "--ignore-case", "-i"].includes(a)) {
           continue;
         }
         if (/^--(?:format|sort|color|abbrev|column|contains|no-contains|points-at|merged|no-merged)=/.test(a)) {
           continue;
         }
-        if (["--format", "--sort", "--color", "--contains", "--no-contains", "--points-at"].includes(a)) {
+        // Only `--format` and `--sort` always require a value token in git branch.
+        if (["--format", "--sort"].includes(a)) {
           if (i + 1 >= branchArgs.length || branchArgs[i + 1].startsWith("-")) return false;
           i += 1;
           continue;

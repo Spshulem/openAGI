@@ -9,6 +9,8 @@ import { createDecisionsKeepAliveGate } from "../src/fleet/decisions-gate.js";
 import { isSafeReadOnlyCommand } from "../src/fleet/precedent-memory.js";
 import { GoalContractStore, evaluateGoalCompletion } from "../src/fleet/goal-contract.js";
 import { extractPendingWorkflowRuns, fetchWorkflowRunStatus } from "../src/fleet/sources/github.js";
+import { GithubThrottle } from "../src/fleet/github-throttle.js";
+import { inferSessionTheme } from "../src/fleet/themes.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
 
 test("decisionsGate caches status-check messages across incrementing elapsed minutes", async () => {
@@ -64,6 +66,10 @@ test("isSafeReadOnlyCommand allows git branch listing flags (--format/--all/--so
     true
   );
   assert.equal(isSafeReadOnlyCommand("git branch --all --sort=-committerdate --merged"), true);
+  assert.equal(isSafeReadOnlyCommand("git branch --color=always -a"), true);
+  // Bare `--color always` creates branch `always` in git — MUST be rejected!
+  assert.equal(isSafeReadOnlyCommand("git branch --color always"), false);
+  assert.equal(isSafeReadOnlyCommand("git branch --contains main"), false);
   assert.equal(isSafeReadOnlyCommand("git branch -D feature/old"), false);
   assert.equal(isSafeReadOnlyCommand("git branch -m old new"), false);
   assert.equal(isSafeReadOnlyCommand("git branch new-branch-name"), false);
@@ -100,6 +106,21 @@ test("goal-contract ignores negated deployment prose and already-merged nothing-
     const doneContract = store.syncThread(tDone, { pr: { ref: "org/repo#10868", state: "MERGED", ci: { state: "SUCCESS", failing: [], pending: [] } } });
     const openMs = (doneContract.milestones ?? []).filter((m) => m.status === "open");
     assert.equal(openMs.length, 0);
+
+    // An affirmative pending deploy sentence followed by a factual denial
+    // ("No merge or deployment occurred.") MUST preserve the pending deploy gate
+    // when deployment has NOT been authorized by the owner!
+    const tPendingDeploy = {
+      key: "paseo:srv_local.t-pending-deploy",
+      title: "Release staging build",
+      lastUserText: "Finish PR #11250 and run tests.",
+      lastAgentText: "- **Followup:** pending. Deploy to staging. No merge or deployment occurred.",
+      lastAgentAt: "2026-12-06T08:00:00.000Z"
+    };
+    const pendingContract = store.syncThread(tPendingDeploy, { pr: { ref: "org/repo#11250", state: "MERGED", ci: { state: "SUCCESS", failing: [], pending: [] } } });
+    assert.equal(pendingContract.milestones.some((m) => m.approvalFlags?.deploy === true), true);
+    const pendingVerdict = evaluateGoalCompletion(pendingContract, tPendingDeploy, { pr: { ref: "org/repo#11250", state: "MERGED", ci: { state: "SUCCESS", failing: [], pending: [] } } });
+    assert.equal(pendingVerdict.verdict, "blocked_on_owner");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -119,6 +140,17 @@ test("extractPendingWorkflowRuns and supervisor wake idle session via decisionsG
   assert.equal(parsedRun?.status, "completed");
   assert.equal(parsedRun?.conclusion, "cancelled");
 
+  // Throttle passed as 5th argument to throttledGh must honor active cooldown.
+  let runCallsWhileThrottled = 0;
+  const heldThrottle = new GithubThrottle({ now: () => Date.parse("2026-12-06T11:00:00.000Z") });
+  heldThrottle.enter("secondary", { retryAfterSec: 120 });
+  const throttledRes = await fetchWorkflowRunStatus("org/bb-recorder", "47617820639", {}, {
+    throttle: heldThrottle,
+    run: async () => { runCallsWhileThrottled += 1; return { code: 0, stdout: "{}" }; }
+  });
+  assert.equal(throttledRes, null);
+  assert.equal(runCallsWhileThrottled, 0);
+
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openagi-wf-r2-"));
   const nowMs = Date.parse("2026-12-06T11:00:00.000Z");
   try {
@@ -132,8 +164,24 @@ test("extractPendingWorkflowRuns and supervisor wake idle session via decisionsG
       lastActivityAt: "2026-12-06T07:00:00.000Z",
       lastAgentAt: "2026-12-06T07:00:00.000Z",
       lastAgentText: waitingText,
-      prRefs: [],
+      // Post-merge release workflow: linked PR is ALREADY MERGED!
+      prRefs: ["org/bb-recorder#423"],
       meta: { serverId: "srv_local", provider: "codex", paseoHistoryKnown: true, paseoLocal: true }
+    };
+    const tStopped = {
+      key: "paseo:srv_local.t-stopped",
+      id: "t-stopped",
+      kind: "paseo",
+      title: "Owner stopped workflow wait",
+      repo: "org/bb-recorder",
+      agentStatus: "aborted",
+      lastActivityAt: "2026-12-06T07:00:00.000Z",
+      lastAgentAt: "2026-12-06T07:00:00.000Z",
+      lastUserAt: "2026-12-06T07:05:00.000Z",
+      lastUserText: "[OpenAGI supervisor] keep going",
+      lastAgentText: waitingText,
+      prRefs: [],
+      meta: { serverId: "srv_local", provider: "codex", paseoHistoryKnown: true, paseoLocal: true, interrupted: true }
     };
     const tCanary = {
       key: "paseo:srv_local.t-canary",
@@ -170,8 +218,9 @@ test("extractPendingWorkflowRuns and supervisor wake idle session via decisionsG
       skip: { storage: true, bb3: true, lb: true, localVerify: true, review: true },
       deps: {
         now: () => nowMs,
-        listPaseoThreads: async () => [tRunWait, tCanary, tEnospc],
-        fetchPrStates: async () => new Map(),
+        listPaseoThreads: async () => [tRunWait, tStopped, tCanary, tEnospc],
+        fetchPrStates: async () => new Map([["org/bb-recorder#423", { ref: "org/bb-recorder#423", number: 423, state: "MERGED", isDraft: false, ci: { state: "SUCCESS", failing: [], pending: [] }, headOid: "abc1234" }]]),
+        fetchPrStateLite: async () => new Map([["org/bb-recorder#423", { state: "MERGED" }]]),
         fetchWorkflowRunStatus: async () => parsedRun,
         executor: { deliver: async (p) => { delivered.push(p); return { status: "sent" }; } },
         decisionsGate: {
@@ -190,9 +239,12 @@ test("extractPendingWorkflowRuns and supervisor wake idle session via decisionsG
       config: resolveFleetConfig({ OPENAGI_FLEET_MODE: "auto", OPENAGI_FLEET_PASEO: "1", OPENAGI_FLEET_PASEO_ONLY: "1", OPENAGI_FLEET_HISTORY_MINER: "0" })
     });
     await sup.tick({ reason: "test" });
-    // Workflow completion nudge flowed through decisionsGate (`ci-finished`) and delivered!
-    assert.ok(gateSeen.some((g) => g.key === tRunWait.key && g.playbook === "ci-finished"));
+    // Workflow completion nudge flowed through decisionsGate (`workflow-finished`)
+    // and delivered EVEN THOUGH linked PR #423 is already MERGED!
+    assert.ok(gateSeen.some((g) => g.key === tRunWait.key && g.playbook === "workflow-finished"));
     assert.ok(delivered.some((d) => d.thread?.key === tRunWait.key && /47617820639.*cancelled/i.test(d.message)));
+    // Deliberately stopped thread must NEVER be restarted by a workflow completion!
+    assert.ok(!delivered.some((d) => d.thread?.key === tStopped.key));
     // Neither CANARY_OK nor ENOSPC failure generated a bogus `: finished` completed card!
     const openQs = sup.store.openQuestions();
     assert.ok(!openQs.some((q) => q.kind === "completed" && [tCanary.key, tEnospc.key].includes(q.threadKey)));
@@ -213,4 +265,14 @@ test("resolveFleetConfig parses OPENAGI_REPO_PROFILES_JSON and OPENAGI_PROJECT_A
   assert.deepEqual(cfg.uiPathPrefixes?.["acme/web"], ["apps/web/"]);
   assert.equal(cfg.projectAliases?.["web-mono"], "Acme Web");
   assert.equal(cfg.projectAliases?.["api-svc"], "Acme API");
+
+  // Configured projectAliases flow through inferSessionTheme so `Acme Web/Release`
+  // is accepted on workspace `web-mono` instead of discarded as cross-project.
+  const theme = inferSessionTheme(
+    { title: "Cut release", paseoLabels: ["Acme Web/Release"] },
+    "web-mono",
+    { projectAliases: cfg.projectAliases }
+  );
+  assert.equal(theme.name, "Release");
+  assert.equal(theme.source, "paseo-label");
 });

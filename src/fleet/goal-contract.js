@@ -1519,13 +1519,32 @@ function isTrivialFollowup(text) {
   return false;
 }
 
+// Returns true if ANY sentence/clause in `text` affirmatively matches `pattern`
+// (not immediately preceded by a negation/prohibition prefix). Unlike
+// `hasAffirmativeSentenceMatch` (which lets a trailing negated sentence flip
+// the result), a later factual denial like "No merge or deployment occurred."
+// must NOT erase an earlier pending deployment requirement in the same milestone.
+function hasAnyAffirmativeMilestoneMatch(text, targetRe, negatedPrefixRe = WORKFLOW_PROHIBITED_PREFIX_RE) {
+  const sentences = String(text ?? "").split(/\r?\n|(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+  if (!sentences.length) return false;
+  const globalRe = new RegExp(targetRe.source, targetRe.flags.includes("g") ? targetRe.flags : `${targetRe.flags}g`);
+  for (const sentence of sentences) {
+    for (const m of sentence.matchAll(globalRe)) {
+      const idx = m.index ?? 0;
+      const prefix = sentence.slice(Math.max(0, idx - 80), idx);
+      if (!negatedPrefixRe.test(prefix)) return true;
+    }
+  }
+  return false;
+}
+
 function computeMilestoneApprovalFlags(label, fullDetail) {
   const fullText = `${label ?? ""}\n${fullDetail ?? ""}`;
   const flags = {};
-  if (hasAffirmativeSentenceMatch(fullText, GLOBAL_ROLLOUT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.globalRollout = true;
-  if (hasAffirmativeSentenceMatch(fullText, PROD_DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.prodDeploy = true;
-  if (hasAffirmativeSentenceMatch(fullText, DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.deploy = true;
-  if (hasAffirmativeSentenceMatch(fullText, STORE_SUBMIT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.storeSubmit = true;
+  if (hasAnyAffirmativeMilestoneMatch(fullText, GLOBAL_ROLLOUT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.globalRollout = true;
+  if (hasAnyAffirmativeMilestoneMatch(fullText, PROD_DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.prodDeploy = true;
+  if (hasAnyAffirmativeMilestoneMatch(fullText, DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.deploy = true;
+  if (hasAnyAffirmativeMilestoneMatch(fullText, STORE_SUBMIT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.storeSubmit = true;
   const strictActions = findAllUnapprovedRedLineActions(fullText, { allowProdDeploy: true });
   const allActions = findAllUnapprovedRedLineActions(fullText, { allowProdDeploy: false });
   if (strictActions.length > 0) {
@@ -4436,19 +4455,19 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
     ];
     for (const { text: msText, flags } of checkEntries) {
       if (!msText.trim() && !flags) continue;
-      if (flags?.globalRollout || hasAffirmativeSentenceMatch(msText, GLOBAL_ROLLOUT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) {
+      if (flags?.globalRollout || hasAnyAffirmativeMilestoneMatch(msText, GLOBAL_ROLLOUT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) {
         blockingRedLine = { blocked: true, id: "global_flag_rollout", label: "Global feature-flag rollout requires owner approval" };
         break;
       }
-      if (flags?.storeSubmit || hasAffirmativeSentenceMatch(msText, STORE_SUBMIT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) {
+      if (flags?.storeSubmit || hasAnyAffirmativeMilestoneMatch(msText, STORE_SUBMIT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) {
         blockingRedLine = { blocked: true, id: "prod_deploy_or_release", label: "Public store submission requires owner sign-off" };
         break;
       }
-      if ((flags?.prodDeploy || hasAffirmativeSentenceMatch(msText, PROD_DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) && !contract.prodDeployAuthorized) {
+      if ((flags?.prodDeploy || hasAnyAffirmativeMilestoneMatch(msText, PROD_DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) && !contract.prodDeployAuthorized) {
         blockingRedLine = { blocked: true, id: "prod_deploy_or_release", label: "Production deployment requires explicit production approval" };
         break;
       }
-      if ((flags?.deploy || hasAffirmativeSentenceMatch(msText, DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) && !contract.deployAuthorized) {
+      if ((flags?.deploy || hasAnyAffirmativeMilestoneMatch(msText, DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) && !contract.deployAuthorized) {
         blockingRedLine = { blocked: true, id: "deploy_approval", label: "Deployment requires owner approval" };
         break;
       }
