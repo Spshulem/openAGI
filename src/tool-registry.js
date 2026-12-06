@@ -465,7 +465,7 @@ export class ToolRegistry {
     const spokenExactly = owner.via === "voice"
       && ["fleet_send_message", "reply_to_coding_agent"].includes(tool.name)
       && intentCovers(turn.intent ?? "", tool.name)
-      && spokenRequestNamesTarget(turn.intent ?? "", { names: [args?.name, args?.project], message: args?.message });
+      && spokenRequestNamesTarget(turn.intent ?? "", { names: [args?.name, args?.workspace, args?.project], message: args?.message });
     const categoryInsist = categoryAlwaysAsk && !refinedConfirmed ? `${categoryId} is set to always confirm` : false;
     const insist = safeOwnerConfirm(tool.ownerConfirm, args, context) || categoryInsist || (owner.via === "voice" && !spokenExactly);
     if (refinedConfirmed && !insist) {
