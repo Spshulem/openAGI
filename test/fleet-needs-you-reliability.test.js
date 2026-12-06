@@ -380,22 +380,24 @@ test("deploy_approval goal gates dedupe per PR/thread and suppress non-prod re-a
   assert.equal(asksBaseline.length, 1, "baseline deploy_approval ask should fire when no duplicate/recent merge-deploy exists");
   assert.equal(asksBaseline[0].question.meta.ownerGate, "deploy_approval");
 
-  // Case A: duplicate deploy_approval for same PR #10493 is skipped when an open one already exists.
+  // Case A: duplicate deploy_approval on the same thread for #10493 is skipped
+  // when a non-stale open deploy_approval ask already exists, while a separate
+  // session referencing the same PR keeps its own actionable gate.
   supervisor.store.upsertQuestion({
     kind: "agent-ask",
-    dedupeKey: "goal-gate:paseo:srv.old:deploy_approval:abc",
-    threadKey: "paseo:srv.old",
+    dedupeKey: "goal-gate:paseo:srv.10493:deploy_approval:abc",
+    threadKey: "paseo:srv.10493",
     prRef: "buildbetter-app/buildbetter#10493",
     title: "Ready to deploy & QA? AI QA Video Benchmarks",
     body: "Blocked on: deploy approval",
     options: ["Deploy & QA", "Hold deploy"],
     meta: { ownerGate: "deploy_approval" }
   });
-  const asksDup = [];
+  const asksDupSameThread = [];
   supervisor.processGoalCompletionContracts({
     items: [{
       thread: {
-        key: "paseo:srv.new10493",
+        key: "paseo:srv.10493",
         title: "AI QA Video Benchmarks",
         prRefs: ["buildbetter-app/buildbetter#10493"],
         lastUserText: "Ship PR #10493; check with me before deploying and running QA.",
@@ -407,12 +409,35 @@ test("deploy_approval goal gates dedupe per PR/thread and suppress non-prod re-a
       pr: { ref: "buildbetter-app/buildbetter#10493", state: "MERGED", mergedAt: "2026-12-06T11:00:00.000Z" },
       prUnreadable: false
     }],
-    asks: asksDup,
+    asks: asksDupSameThread,
     decisions: [],
     prs: new Map([["buildbetter-app/buildbetter#10493", { ref: "buildbetter-app/buildbetter#10493", state: "MERGED", mergedAt: "2026-12-06T11:00:00.000Z" }]]),
     started: now
   });
-  assert.equal(asksDup.length, 0, "duplicate deploy_approval for same PR #10493 must be suppressed");
+  assert.equal(asksDupSameThread.length, 0, "duplicate deploy_approval on the same thread must be suppressed");
+
+  const asksOtherThread = [];
+  supervisor.processGoalCompletionContracts({
+    items: [{
+      thread: {
+        key: "paseo:srv.10493b",
+        title: "AI QA Video Benchmarks (second session)",
+        prRefs: ["buildbetter-app/buildbetter#10493"],
+        lastUserText: "Ship PR #10493; check with me before deploying and running QA.",
+        lastUserAt: "2026-12-06T10:00:00.000Z",
+        lastAgentAt: "2026-12-06T12:00:00.000Z",
+        lastAgentText: "PR #10493 is merged. Ready to deploy to staging and run QA — awaiting your approval to deploy."
+      },
+      classified: { state: "needs-human", reason: "waiting on deploy approval" },
+      pr: { ref: "buildbetter-app/buildbetter#10493", state: "MERGED", mergedAt: "2026-12-06T11:00:00.000Z" },
+      prUnreadable: false
+    }],
+    asks: asksOtherThread,
+    decisions: [],
+    prs: new Map([["buildbetter-app/buildbetter#10493", { ref: "buildbetter-app/buildbetter#10493", state: "MERGED", mergedAt: "2026-12-06T11:00:00.000Z" }]]),
+    started: now
+  });
+  assert.equal(asksOtherThread.length, 1, "a distinct session awaiting deploy approval for the same PR must keep its own actionable gate");
 
   // Case B: recent delivered owner-admin-merge-deploy authorizes non-prod staging deploy
   // on the contract and schedules continuation instead of re-asking or silently stalling.

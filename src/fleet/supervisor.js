@@ -7919,11 +7919,11 @@ export class FleetSupervisor {
         if (isMergeGate && asks.some((a) => a?.question?.kind === "ready" && String(a?.question?.prRef ?? "").toLowerCase() === String(pr.ref).toLowerCase())) {
           continue;
         }
-        const gatePrRef = pr?.ref ?? contract.prRef ?? null;
-        const gatePrKey = mergeAttemptKey(gatePrRef);
         if (verdict.ownerGate === "deploy_approval") {
-          // Dedupe deploy_approval asks per threadKey or normalized prRef against
-          // both queued asks and non-stale open questions so duplicates cannot pile up.
+          // Dedupe deploy_approval asks per threadKey against both queued asks
+          // and non-stale open questions so duplicate cards on the same session
+          // cannot pile up, while keeping separate sessions independently
+          // actionable so approval delivery is never dropped.
           const isDeployAsk = (q) => Boolean(
             q && (
               q.meta?.ownerGate === "deploy_approval"
@@ -7933,13 +7933,13 @@ export class FleetSupervisor {
           );
           const sameDeployScope = (q) => {
             if (!isDeployAsk(q)) return false;
-            if (typeof this.isStaleGoalGateQuestion === "function" && this.isStaleGoalGateQuestion(q, q.threadKey ?? thread.key)) {
+            if (!q.threadKey || q.threadKey !== thread.key) return false;
+            if (typeof this.isStaleGoalGateQuestion === "function" && this.isStaleGoalGateQuestion(q, q.threadKey)) {
               return false;
             }
             const existingRequiresProd = q.meta?.requiresProdDeploy === "true" || /production/i.test(String(q.title ?? ""));
             if (contract.requiresProdDeploy && !existingRequiresProd) return false;
-            if (q.threadKey && q.threadKey === thread.key) return true;
-            return Boolean(gatePrKey && mergeAttemptKey(q.prRef) === gatePrKey);
+            return true;
           };
           if (asks.some((a) => sameDeployScope(a?.question)) || store.openQuestions().some(sameDeployScope)) {
             continue;
