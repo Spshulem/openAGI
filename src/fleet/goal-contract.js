@@ -2156,7 +2156,7 @@ export function deriveGoalContract(
   );
   const requiresDeploy = goalChanged
     ? !isQaOnlyExistingBuild
-    : (isQaOnlyExistingBuild && existingContract?.requiresDeploy !== true ? false : true);
+    : (isQaOnlyExistingBuild && !requiresProdDeploy && !requiresStagingDeploy && !existingContract?.deployedConfirmed ? false : true);
   const stages = stagesForWorkflow(workflowKind, { featureFlagRollout });
   const latestReport = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "");
   const currentReportDigest = reportDigestFor(thread, latestReport);

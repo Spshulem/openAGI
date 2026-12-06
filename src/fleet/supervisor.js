@@ -258,6 +258,15 @@ function bypassesBackgroundReview(question) {
     || question?.meta?.ownerBlocker === true
     || question?.meta?.ownerBlocker === "true";
 }
+// Cards that bypass automatic close/title/option rewriting (supervisor walls,
+// verified owner blockers, agent cards, stuck/error cards) still benefit from
+// plain-English `reviewBrief` + recommendation enrichment so the owner never
+// faces raw truncated telemetry without context.
+function enrichOnlyBackgroundReview(question) {
+  if (!bypassesBackgroundReview(question)) return false;
+  if (question?.kind === "suggestion" || question?.kind === "completed" || question?.kind === "self-fix") return false;
+  return true;
+}
 // The owner's Scan now reviews at most this many batches (15 questions each).
 const FORCED_REVIEW_ROUNDS = 4;
 const GROUP_MAX = 50;
@@ -10358,7 +10367,10 @@ export class FleetSupervisor {
         Date.parse(ledger?.nudges?.at(-1)?.at ?? "") || 0
       );
       if (started - lastNudgeMs < config.limits.nudgeCooldownMs) continue;
-      if ((ledger?.attemptsWithoutProgress ?? 0) >= config.limits.maxNudgesWithoutProgress) continue;
+      // Note: do NOT block `workflow-finished` on `attemptsWithoutProgress`: a
+      // GitHub Actions workflow transitioning to `completed` (success/failure/
+      // cancelled) is a real external state change, and `repeatsLastSend`
+      // below ensures we wake at most once per completed run + conclusion.
       const route = chooseRoute(thread, "auto", this.lastDelivery);
       if (!route) continue;
       const text = stripAgentInternalMarkup(thread.lastAgentFull || thread.lastAgentText || "");
@@ -12602,7 +12614,7 @@ export class FleetSupervisor {
     // The supervisor's own findings (it can't reach a thread, nudges made no
     // progress) are facts, not guesses about an agent: the review never
     // clears those.
-    const open = store.openQuestions().filter((question) => (asked.has(question.dedupeKey) || standing(question)) && !bypassesBackgroundReview(question));
+    const open = store.openQuestions().filter((question) => (asked.has(question.dedupeKey) || standing(question)) && (!bypassesBackgroundReview(question) || enrichOnlyBackgroundReview(question)));
     if (!open.length) return unsettled;
     if (this.lastReview.failedAt && now - this.lastReview.failedAt < REVIEW_RETRY_MS) return unsettled;
     // OpenAGI's model budget is spent: no review call until it resets. New
@@ -12670,7 +12682,8 @@ export class FleetSupervisor {
       let verdicts;
       try {
         const rest = [...others, ...ordered.filter((question) => !remaining.includes(question))];
-        verdicts = await reviewQuestions({ questions: remaining, others: rest, contextFor: (question) => reviewContext(question, scope), runModel: this.reviewRunner, now, ownerNotes: this.reviewOwnerNotes() });
+        const enrichOnlyIds = new Set(remaining.filter((question) => enrichOnlyBackgroundReview(question)).map((question) => question.id));
+        verdicts = await reviewQuestions({ questions: remaining, others: rest, contextFor: (question) => reviewContext(question, scope), runModel: this.reviewRunner, now, ownerNotes: this.reviewOwnerNotes(), enrichOnlyIds });
         // The batch actually sent (capped), not the backlog; no call when none was sent.
         const sent = Number.isFinite(verdicts?.sent) ? verdicts.sent : Math.min(remaining.length, verdicts?.length ?? remaining.length);
         if (sent > 0) this.meterReviewAttempts(sent, true);
@@ -12704,10 +12717,12 @@ export class FleetSupervisor {
       // be answering it now: the answer wins.
       const question = store.question(verdict.id);
       if (question?.status !== "open" || this.answering.has(verdict.id)) continue;
-      // Over the close cap: left as it was for the next review.
-      if (verdict.deferred) { deferred += 1; store.markReviewDeferred(question.id); continue; }
+      const protectCard = bypassesBackgroundReview(question);
+      // Over the close cap: left as it was for the next review (protected cards
+      // are never closed so deferral does not apply to them).
+      if (verdict.deferred && !protectCard) { deferred += 1; store.markReviewDeferred(question.id); continue; }
       const fingerprint = fingerprints.get(question.id) ?? null;
-      if (verdict.decision === "close") {
+      if (verdict.decision === "close" && !protectCard) {
         const closed = store.closeByReview(question.id, { category: verdict.category, reason: verdict.reason, fingerprint, duplicateOf: verdict.duplicateOf ?? null });
         if (closed) {
           this.resolveOutreach(question, "resolved", "dismissed");
@@ -12721,9 +12736,11 @@ export class FleetSupervisor {
       }
       // Only an agent's own question takes new choices: the others carry
       // meaning the supervisor acts on ("merged", "keep going", "added").
-      const options = question.kind === "agent-ask" ? verdict.options ?? null : null;
+      // Protected wall/self-finding cards only receive `reviewBrief` enrichment
+      // and never have their title, options, or open status overwritten.
+      const options = !protectCard && question.kind === "agent-ask" ? verdict.options ?? null : null;
       const kept = store.recordReview(question.id, {
-        title: verdict.title ?? null,
+        title: protectCard ? null : (verdict.title ?? null),
         options,
         fingerprint,
         reason: verdict.reason,
