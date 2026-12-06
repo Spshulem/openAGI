@@ -450,6 +450,17 @@ function hasLiveMatchingPermission(entry) {
 function askedAfterAttachedPrClosed(entry, reason) {
   if (!["agent-ask", "agent-card", "prompt"].includes(entry?.kind)) return false;
   if (entry?.playbook === "idle-report") return false;
+  // A portfolio-reconcile fallback with no real decision choices whose body
+  // reports the attached PR is already merged and live should not block a stale close.
+  if (entry?.playbook === "portfolio-reconcile") {
+    const realOpts = (Array.isArray(entry.options) ? entry.options : [])
+      .map((opt) => String(opt ?? "").trim().toLowerCase())
+      .filter((opt) => opt && !["open thread", "dismiss", "later"].includes(opt));
+    const askText = `${entry.body ?? ""}\n${entry.askContext ?? ""}`;
+    if (realOpts.length === 0 && /\balready\s+merged\b.*\blive\b|\bmerged\b.*\blive\s+in\s+(?:staging\s+and\s+)?prod(?:uction)?\b/i.test(askText)) {
+      return false;
+    }
+  }
   if (!/\b(?:merged|closed)\b/i.test(String(reason ?? ""))) return false;
   if (/\b(?:owner|user)\s+(?:replied|answered|already\s+answered|chose|approved|decided|confirmed)\b/i.test(String(reason ?? ""))) return false;
   const closedPrTimes = (entry.prs ?? [])

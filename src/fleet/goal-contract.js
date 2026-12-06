@@ -1552,13 +1552,20 @@ function hasAnyAffirmativeMilestoneMatch(text, targetRe, negatedPrefixRe = WORKF
 
 function computeMilestoneApprovalFlags(label, fullDetail) {
   const fullText = `${label ?? ""}\n${fullDetail ?? ""}`;
+  // Strip explicit non-action disclaimers ("No production deployment was attempted...",
+  // "I'm not starting a duplicate release or promoting to production...") so
+  // status explanations never fabricate a phantom deploy/prod owner blocker.
+  const actionText = fullText.replace(
+    /\b(?:no\s+(?:production\s+|staging\s+)?deploy(?:ment)?\s+was\s+attempted[^.\n]*|i['’]?m\s+not\s+starting\s+a\s+duplicate\s+release[^.\n]*|not\s+promoting\s+to\s+prod(?:uction)?[^.\n]*|without\s+issuing\s+a\s+manual\s+deploy(?:ment)?[^.\n]*)/gi,
+    " "
+  );
   const flags = {};
-  if (hasAnyAffirmativeMilestoneMatch(fullText, GLOBAL_ROLLOUT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.globalRollout = true;
-  if (hasAnyAffirmativeMilestoneMatch(fullText, PROD_DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.prodDeploy = true;
-  if (hasAnyAffirmativeMilestoneMatch(fullText, DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.deploy = true;
-  if (hasAnyAffirmativeMilestoneMatch(fullText, STORE_SUBMIT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.storeSubmit = true;
-  const strictActions = findAllUnapprovedRedLineActions(fullText, { allowProdDeploy: true });
-  const allActions = findAllUnapprovedRedLineActions(fullText, { allowProdDeploy: false });
+  if (hasAnyAffirmativeMilestoneMatch(actionText, GLOBAL_ROLLOUT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.globalRollout = true;
+  if (hasAnyAffirmativeMilestoneMatch(actionText, PROD_DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.prodDeploy = true;
+  if (hasAnyAffirmativeMilestoneMatch(actionText, DEPLOY_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.deploy = true;
+  if (hasAnyAffirmativeMilestoneMatch(actionText, STORE_SUBMIT_MILESTONE_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) flags.storeSubmit = true;
+  const strictActions = findAllUnapprovedRedLineActions(actionText, { allowProdDeploy: true });
+  const allActions = findAllUnapprovedRedLineActions(actionText, { allowProdDeploy: false });
   if (strictActions.length > 0) {
     flags.redLineActions = strictActions.map((r) => ({ id: r.id, label: r.label, action: r.action }));
     flags.redLines = Object.fromEntries(strictActions.map((r) => [r.id, r.label]));
@@ -1728,7 +1735,9 @@ export function extractMilestonesFromText(text) {
     const rawDetail = redactSecrets(stripMarkdown(m[2]).replace(/\s+/g, " ").trim());
     const detail = clampText(rawDetail, 180);
     if (!label || !rawDetail) continue;
-    if (/^(?:release|target\s+sha|pr|branch|head|mcp\s+health|url|link|evidence|note)$/i.test(label)) continue;
+    if (/^(?:release|target\s+sha|pr|branch|head|mcp\s+health|url|link|evidence|note|blocked\s+on)$/i.test(label)) continue;
+    if (/^#{1,6}\s/.test(label)) continue;
+    if (/^(?:no\s+(?:production\s+|staging\s+)?deploy(?:ment)?\s+was\s+attempted|i['’]?m\s+not\s+starting\s+a\s+duplicate\s+release|we['’]?re\s+not\s+starting\s+a\s+duplicate\s+release)\b/i.test(label)) continue;
     const key = label.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -4110,6 +4119,7 @@ export function evaluateGoalCompletion(
       maxContinuations,
       localOnlyScope,
       reportOnlyScope,
+      prMerged: pr?.state === "MERGED",
       reason: `${permittedOpenMilestones.length} in-scope milestone(s) still open (${permittedOpenMilestones.slice(0, 2).map((m) => m.label).join(", ")})`
     });
   }
@@ -4315,6 +4325,7 @@ export function evaluateGoalCompletion(
       openMilestones: permittedOpenMilestones,
       maxContinuations,
       localOnlyScope,
+      prMerged: pr?.state === "MERGED",
       reason: "completed an intermediate sub-step without verifying overall goal completion"
     });
   }
@@ -4406,6 +4417,7 @@ export function evaluateGoalCompletion(
         maxContinuations,
         localOnlyScope,
         reportOnlyScope,
+        prMerged: pr?.state === "MERGED",
         reason: `unfinished work reported in latest status: ${cleanLine(nonGlobalSentences[0], 140)}`
       });
     }
@@ -4420,7 +4432,7 @@ export function evaluateGoalCompletion(
   };
 }
 
-function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMilestones, extraCheckTexts = [], maxContinuations, reason, localOnlyScope = false, reportOnlyScope = false }) {
+function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMilestones, extraCheckTexts = [], maxContinuations, reason, localOnlyScope = false, reportOnlyScope = false, prMerged = false }) {
   if (reportOnlyScope) {
     return {
       verdict: "waiting",
@@ -4449,6 +4461,7 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
     const goalText = String(contract.rawGoal || contract.goal || "");
     if (goalText) {
       for (const rule of HARD_RED_LINE_RULES) {
+        if (prMerged && rule.id === "pr_merge") continue;
         if (!hasAffirmativeSentenceMatch(goalText, rule.pattern, WORKFLOW_PROHIBITED_PREFIX_RE)) continue;
         if (contract.prodDeployAuthorized && rule.id === "prod_deploy_or_release" && !NON_DEPLOY_PROD_REDLINE_RE.test(goalText)) {
           continue;
@@ -4488,15 +4501,20 @@ function makeContinuationOrEscalate(contract, { currentStage, nextStage, openMil
         break;
       }
       if (flags?.redLineStrict) {
-        blockingRedLine = { blocked: true, ...flags.redLineStrict };
-        break;
+        const remainingStrict = Array.isArray(flags.redLineActions)
+          ? flags.redLineActions.find((r) => !(prMerged && r?.id === "pr_merge"))
+          : (!(prMerged && flags.redLineStrict.id === "pr_merge") ? flags.redLineStrict : null);
+        if (remainingStrict) {
+          blockingRedLine = { blocked: true, id: remainingStrict.id, label: remainingStrict.label };
+          break;
+        }
       }
       if (!allowProdDeploy && flags?.redLineProd) {
         blockingRedLine = { blocked: true, ...flags.redLineProd };
         break;
       }
       const msCheck = findUnapprovedRedLine(msText, { allowProdDeploy });
-      if (msCheck) {
+      if (msCheck && !(prMerged && msCheck.id === "pr_merge")) {
         blockingRedLine = msCheck;
         break;
       }

@@ -59,7 +59,7 @@ export const HARD_RED_LINE_RULES = Object.freeze([
 ]);
 
 const SAFE_READONLY_BINS = new Set([
-  "rg", "grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "ls", "pwd", "echo", "printf",
+  "rg", "grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "ls", "pwd", "pwdx", "echo", "printf",
   "which", "stat", "file", "jq", "cut", "sort", "uniq", "tr", "basename", "dirname", "realpath",
   "readlink", "sha256sum", "shasum", "md5sum", "cksum",
   "df", "du", "ps", "pgrep", "uname", "sw_vers", "diff"
@@ -242,15 +242,53 @@ function hasUnquotedShellHazard(input) {
 // Strictly verifies that a shell / CodexBash command string is pure read-only
 // repository or GitHub/CI inspection with zero mutation, network exfiltration,
 // subshells, file output redirects, or secret-file reads.
+function stripSafeReadOnlyInputRedirects(input) {
+  let out = "";
+  let quote = null;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === "\\" && quote === "\"" && i + 1 < input.length) {
+        out += ch + input[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      out += ch;
+      continue;
+    }
+    if (ch === "'" || ch === "\"") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    const prevOk = i === 0 || /[\s;|&]/.test(input[i - 1]);
+    if (prevOk && ch === "<") {
+      const m = /^<\s*\/proc\/\d+\/(?:cmdline|status|stat|comm)(?=$|[\s;|&])/.exec(input.slice(i));
+      if (m) {
+        out += " ";
+        i += m[0].length - 1;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
 export function isSafeReadOnlyCommand(rawCommand) {
   const raw = String(rawCommand ?? "").trim();
   if (!raw || raw.length > 3000) return false;
   // Strip `Run \`...\`` wrapper if formatted from policy.js permWhat before checking backticks.
   const unwrapped = stripSafeStderrRedirects(/^Run\s+`([^`]+)`$/i.exec(raw)?.[1]?.trim() ?? raw);
+  // Check SENSITIVE_COMMAND_PATHS before stripping safe /proc/<pid>/cmdline reads so
+  // /proc/*/environ and credential paths remain unconditionally blocked.
+  if (SENSITIVE_COMMAND_PATHS.test(unwrapped)) return false;
+  const sanitized = stripSafeReadOnlyInputRedirects(unwrapped);
   // Reject command substitutions, backticks, unquoted redirects/backgrounding, parameter side-effects, or secret paths.
-  if (hasUnquotedShellHazard(unwrapped) || /\$\{[^\s}]*:[-=?+]/.test(unwrapped) || SENSITIVE_COMMAND_PATHS.test(unwrapped)) return false;
+  if (hasUnquotedShellHazard(sanitized) || /\$\{[^\s}]*:[-=?+]/.test(sanitized) || SENSITIVE_COMMAND_PATHS.test(sanitized)) return false;
 
-  const segments = splitShellSegments(unwrapped);
+  const segments = splitShellSegments(sanitized);
   if (!segments.length || segments.length > 24) return false;
 
   let sawInspectionCmd = false;
@@ -416,12 +454,19 @@ export function isSafeLocalWorktreeCommitCommand(rawCommand, thread = null) {
       continue;
     }
     if (sub === "push") {
-      // Allow ONLY non-force push to an explicit non-trunk feature branch (`git push [-u] origin <feature-branch>`).
-      if (subArgs.some((a) => /^(?:-f|--force|--force-with-lease|--delete|--mirror|--all|--tags|--no-verify)$/i.test(a) || a.startsWith("+") || a.includes(":"))) return false;
+      // Allow ONLY non-force push to an explicit non-trunk feature branch
+      // (`git push [-u] origin <feature-branch>` or `git push [-u] origin HEAD:<feature-branch>`).
+      if (subArgs.some((a) => /^(?:-f|--force|--force-with-lease|--delete|--mirror|--all|--tags|--no-verify)$/i.test(a) || a.startsWith("+") || a.startsWith(":"))) return false;
       const positional = subArgs.filter((a) => !["-u", "--set-upstream"].includes(a));
       if (positional.length !== 2 || positional[0] !== "origin") return false;
-      const targetBranch = positional[1];
-      if (!targetBranch || /^(?:main|master|prod(?:uction)?|staging|develop|release.*|HEAD)$/i.test(targetBranch)) return false;
+      let targetBranch = positional[1];
+      if (targetBranch.includes(":")) {
+        const parts = targetBranch.split(":");
+        if (parts.length !== 2 || parts[0] !== "HEAD" || !parts[1]) return false;
+        targetBranch = parts[1];
+      }
+      if (!targetBranch || /^refs\//i.test(targetBranch) || targetBranch.includes("..") || targetBranch.includes("@{") || targetBranch.startsWith("/") || targetBranch.startsWith("-")) return false;
+      if (/^(?:main|master|prod(?:uction)?|staging|develop|release.*|HEAD)$/i.test(targetBranch)) return false;
       sawSafeFeaturePush = true;
       continue;
     }
@@ -1500,6 +1545,43 @@ export class OwnerPrecedentStore {
             summary: `Auto-allowed read-only inspection (${Math.round(verdict.pReadOnly * 100)}% confidence): ${clampText(cmdCandidate, 90)}`
           };
         }
+      }
+    }
+
+    // 1c. Deterministic non-red-line continuation for REVIEWED idle-report asks whose
+    // ONLY actionable choice after review is a pure continuation/verification step
+    // ("continue", "continue verification", "continue recovery") — never intercepting
+    // unreviewed `decisionsGate` ask-owner escalations or product/approval choices.
+    if (
+      question?.kind === "agent-ask"
+      && question?.playbook === "idle-report"
+      && Boolean(question?.reviewedAt)
+      && !question?.mergeAsk
+      && !question?.meta?.ownerGate
+      && question?.meta?.ownerBlocker !== "true"
+      && question?.meta?.wall !== "true"
+    ) {
+      const realOptions = (Array.isArray(question.options) ? question.options : [])
+        .map((opt) => String(opt ?? "").trim())
+        .filter((opt) => opt && !/^(?:open\s+thread|dismiss|later|skip|wait)$/i.test(opt));
+      const continueOpt = realOptions.length === 1
+        && /^(?:continue(?:\s+(?:verification|recovery|investigation|work|working|watching|checking|monitoring))?|keep\s+going|resume|proceed)$/i.test(realOptions[0])
+        ? realOptions[0]
+        : null;
+      const askTitle = String(question.title ?? "");
+      const isContinueTitle = /\b(?:continue|resume|keep\s+going|hosted\s+verification|re-?run\s+(?:ci|checks|verification))\b/i.test(askTitle)
+        && !/\b(?:pricing|choose|approve|sign[- ]?off|passkey|touch\s*id|paste\s+.*code|refund|restore|credentials?|secret)\b/i.test(askTitle);
+      const idleContPrec = this.state.precedents.find((p) => p.id === "prec_idle_continue");
+      if (continueOpt && isContinueTitle && (!idleContPrec || (idleContPrec.vetoCount ?? 0) === 0)) {
+        return {
+          matched: true,
+          source: "deterministic-idle-continue",
+          precedentId: "prec_idle_continue",
+          confidence: 0.96,
+          action: "answer",
+          answer: continueOpt,
+          summary: `Auto-continued non-red-line idle task (${clampText(question.title || continueOpt, 90)})`
+        };
       }
     }
 
