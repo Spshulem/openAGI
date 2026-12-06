@@ -603,7 +603,9 @@ export function extractOpenEndedCandidatePairs(turns) {
     if (!key || key.split(" ").length < 3 || seenKeys.has(key)) continue;
     seenKeys.add(key);
     const agentSnippet = clampText(redactSecrets(String(prev.text ?? "").replace(/\s+/g, " ").trim()), 180);
-    const cleanDirective = clampText(redactSecrets(ownerText), 200);
+    // Preserve the full accepted owner follow-up (already bounded <= 260 chars)
+    // so trailing scope restrictions (e.g. "Limit this to staging.") are never truncated.
+    const cleanDirective = redactSecrets(ownerText);
     const redLine = checkHardRedLine({ title: cleanDirective, body: cleanDirective, command: cleanDirective });
     pairs.push({
       key,

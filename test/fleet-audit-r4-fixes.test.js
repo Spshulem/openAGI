@@ -10,6 +10,7 @@ import { HistoryPrecedentMiner, extractOpenEndedCandidatePairs } from "../src/fl
 import { decideThread } from "../src/fleet/policy.js";
 import { loadPlaybooks } from "../src/fleet/playbooks.js";
 import { resolveFleetConfig } from "../src/fleet/contracts.js";
+import { FleetSupervisor } from "../src/fleet/supervisor.js";
 
 function tmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -103,6 +104,17 @@ test("R4: HistoryPrecedentMiner discovers open-ended recurring habits outside th
     { role: "user", text: "Regenerate the GraphQL snapshot and update `inventory.json`." }
   ]);
   assert.notEqual(targetPairsA[0].key, targetPairsB[0].key);
+
+  // Codex P2 regression: accepted follow-ups between 201 and 260 chars MUST NOT
+  // be truncated so trailing scope restrictions stay intact in the directive!
+  const scopedText = "Always regenerate the GraphQL schema snapshot, rebuild the typed client bundle, run the schema drift diff check, and update CHANGELOG.md after every Prisma schema edit. Limit this to the staging schema.";
+  assert.ok(scopedText.length > 200 && scopedText.length <= 260);
+  const scopedPairs = extractOpenEndedCandidatePairs([
+    { role: "assistant", text: "Updated schema.prisma." },
+    { role: "user", text: scopedText }
+  ]);
+  assert.equal(scopedPairs.length, 1);
+  assert.match(scopedPairs[0].directive, /Limit this to the staging schema\.$/);
 
   // Write 2 distinct Claude transcripts repeating a custom non-built-in habit + 1 red-line habit
   const projDir = path.join(claudeHome, "projects", "acme-web");
@@ -224,4 +236,107 @@ test("R4: policy holds acked unconfirmed-delivery threads in wait until new acti
   );
   assert.equal(decision.action, "wait");
   assert.match(decision.reason, /waiting for new thread activity/);
+});
+
+test("R4: attachOpenEndedMinedHabits honors ActiveWork permissions, attaches goalBinding/precedentMeta, handles judge-waits without throwing, and rotates >4 sessions fairly", async (t) => {
+  const dir = tmpDir("openagi-r4-sup-habits-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const nowMs = Date.parse("2026-12-06T16:50:00.000Z");
+  const evaluatedTitles = [];
+  const sup = new FleetSupervisor({
+    dataDir: dir,
+    config: resolveFleetConfig({}, {
+      mode: "auto",
+      fleet: { enabled: true },
+      decisions: { enabled: true, apiKey: "sk-test" }
+    }),
+    deps: {
+      now: () => nowMs,
+      decisionsFetch: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        const inp = JSON.parse(body.input);
+        evaluatedTitles.push(inp.session.title);
+        const isMatch = inp.session.title === "Thread 5";
+        return {
+          ok: true,
+          json: async () => ({
+            answers: [
+              { name: "h0_applies", probability: isMatch ? 0.95 : 0.1 },
+              { name: "violates_restriction_or_red_line", probability: 0.02 }
+            ],
+            usage: { input_tokens: 150 }
+          })
+        };
+      }
+    }
+  });
+  sup.historyMiner.cache.habits = [{
+    id: "mined_open_graphql01",
+    category: "discovered_workflow_habit",
+    repo: "*",
+    project: "*",
+    patternSummary: "Regenerate GraphQL snapshot",
+    ownerRule: "Regenerate GraphQL snapshot",
+    action: "nudge",
+    directive: "Owner workflow precedent: Always regenerate the GraphQL schema snapshot.",
+    advisoryOnly: false,
+    sessionCount: 3,
+    confidence: 0.9,
+    examples: ["Always regenerate the GraphQL schema snapshot."],
+    source: "chat_history_miner_open",
+    updatedAt: "2026-12-06T16:00:00.000Z"
+  }];
+
+  const makeItem = (i) => ({
+    thread: {
+      key: `paseo:srv_local.t${i}`,
+      kind: "paseo",
+      title: `Thread ${i}`,
+      agentStatus: "idle",
+      route: "paseo-send",
+      lastActivityAt: "2026-12-06T15:00:00.000Z",
+      lastAgentAt: "2026-12-06T15:00:00.000Z",
+      lastUserAt: "2026-12-06T14:00:00.000Z",
+      lastUserText: "Update schema.prisma",
+      lastAgentText: "Updated schema.prisma.",
+      meta: { serverId: "srv_local", agentId: `t${i}`, isLocal: true }
+    },
+    classified: { state: "idle-no-pr", reason: "idle" },
+    pr: null
+  });
+
+  // Track Thread 0 with permittedNudges="none" (must NEVER be nudged) and Thread 5 with "resume_owner"
+  sup.trackWork({
+    project: "blocked-proj",
+    goal: "Update schema.prisma",
+    doneCriteria: "Done",
+    threadKey: "paseo:srv_local.t0",
+    permittedNudges: "none"
+  });
+  sup.trackWork({
+    project: "allowed-proj",
+    goal: "Update schema.prisma",
+    doneCriteria: "GraphQL snapshot regenerated",
+    threadKey: "paseo:srv_local.t5",
+    permittedNudges: "resume_owner"
+  });
+
+  // 5 eligible threads (t1..t5) + t0 (permittedNudges=none) + tWait (same-thread judge wait)
+  const tWait = makeItem(99);
+  const items = [makeItem(0), tWait, makeItem(1), makeItem(2), makeItem(3), makeItem(4), makeItem(5)];
+  const decisions = [{ threadKey: tWait.thread.key, action: "wait", judgeOutcome: "wait", reason: "judge: wait" }];
+
+  // First pass evaluates 4 of 5 eligible (t1..t4); skips t0 (none) and tWait (judge wait) cleanly without throwing!
+  await sup.attachOpenEndedMinedHabits({ items, decisions, started: nowMs, config: sup.config });
+  assert.ok(!evaluatedTitles.includes("Thread 0"), "permittedNudges=none must be skipped");
+  assert.ok(!evaluatedTitles.includes("Thread 99"), "judge-wait thread must be skipped without throwing");
+  assert.equal(evaluatedTitles.length, 4);
+
+  // Second pass rotates to least-recently-evaluated Thread 5 and emits nudge with goalBinding + precedentMeta!
+  await sup.attachOpenEndedMinedHabits({ items, decisions, started: nowMs + 60_000, config: sup.config });
+  assert.ok(evaluatedTitles.includes("Thread 5"), "5th thread must be rotated in on next tick");
+  const t5Decision = decisions.find((d) => d.threadKey === "paseo:srv_local.t5" && d.action === "nudge");
+  assert.ok(t5Decision, "Thread 5 must receive open-ended habit nudge");
+  assert.ok(t5Decision.goalBinding?.activeGoalId, "goalBinding must include activeGoalId for send-time revalidation");
+  assert.equal(t5Decision.precedentMeta?.precedentId, "mined_open_graphql01");
 });

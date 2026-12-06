@@ -10446,23 +10446,32 @@ export class FleetSupervisor {
     if (!hasOpenHabits) return;
     const store = this.store;
     const ownerAnswered = this.ownerAnswerThreads(started);
-    const MAX_PER_TICK = 4;
-    let evaluated = 0;
+    const isJudgeOrGateWaitFor = (threadKey, d) => d?.threadKey === threadKey
+      && d?.action === "wait"
+      && (
+        d.judgeOutcome === "wait"
+        || d.judgePending === true
+        || /^(?:judge|decisions)(?:\s+gate)?(?::|\s+(?:unavailable|paused))/i.test(String(d.reason ?? ""))
+        || /\bno reply since\b|owner is driving this thread/i.test(String(d.reason ?? ""))
+      );
+    this._openHabitEvalAt ??= new Map();
+
+    // Collect all eligible candidates first and sort least-recently-evaluated
+    // first so >4 idle sessions rotate fairly without starving later threads.
+    const eligible = [];
     for (const item of items) {
-      if (evaluated >= MAX_PER_TICK) break;
       const thread = item?.thread;
-      if (!thread?.key || thread.archived || thread.watchOnly || isWatchOnlyThread(thread, config)) continue;
+      if (!thread?.key || thread.archived || thread.excluded || thread.watchOnly || isWatchOnlyThread(thread, config)) continue;
       if (!allowsAutonomousPaseoAction(thread, config)) continue;
       if (!["idle-no-pr", "done"].includes(item?.classified?.state)) continue;
       if (thread.agentStatus !== "idle" || thread.meta?.pendingPermission || thread.meta?.pendingCard || thread.meta?.blockedOnOwner === true) continue;
       if (deliberateStop(thread)) continue;
       if (ownerAnswered.has(thread.key)) continue;
-      if (decisions.some((d) => d.threadKey === thread.key && (SENDING.has(d.action) || isJudgeOrGateWait(d)))) continue;
+      if (decisions.some((d) => d?.threadKey === thread.key && (SENDING.has(d.action) || isJudgeOrGateWaitFor(thread.key, d)))) continue;
       if (store.mutedUntil(thread.key)) continue;
       if (ownerActiveUntil(thread, config.limits, started)) continue;
       const ledger = store.ledgerFor(thread.key);
       if (ownerDrivenUntil({ thread, limits: config.limits, now: started, ledger })) continue;
-      if (isOwnerHoldActive(ledger)) continue;
       const lastNudgeMs = Math.max(
         Date.parse(ledger?.lastNudgeAt ?? "") || 0,
         Date.parse(ledger?.nudges?.at(-1)?.at ?? "") || 0
@@ -10472,7 +10481,7 @@ export class FleetSupervisor {
         0,
         ...(ledger?.nudges ?? [])
           .filter((e) => e?.status === "sent")
-          .map((e) => Date.parse(e.at ?? "") || 0)
+          .map((e) => Date.parse(e.sentAt ?? e.at ?? "") || 0)
       );
       if (lastSentNudgeMs > 0 && lastSentNudgeMs > lastAgentMs && started - lastSentNudgeMs < 60 * MIN) continue;
       if (started - lastNudgeMs < config.limits.nudgeCooldownMs) continue;
@@ -10481,11 +10490,22 @@ export class FleetSupervisor {
       if (contract && (contract.autoContinue === false || contract.ownerStoppedContinuation === true || contract.reportOnly === true || contract.status === "verified_done" || contract.status === "blocked_on_owner")) continue;
       const route = chooseRoute(thread, "auto", this.lastDelivery);
       if (!route) continue;
-      const prRef = thread.prRefs?.[0] ?? null;
+      const prRef = thread.prRefs?.[0] ?? contract?.prRef ?? null;
       const pr = item?.pr ?? (prRef ? prs.get(prRef) ?? null : null);
-      const activeGoal = this.activeWork.findActiveGoalForThread(thread.key, pr?.ref ?? prRef);
-      if (activeGoal?.awaitingFollowup === true) continue;
-      evaluated += 1;
+      const activeGoal = (() => {
+        try { return this.activeWork.findActiveGoalForThread(thread.key, pr?.ref ?? prRef); }
+        catch { return null; }
+      })();
+      const activeGoalAllowsAutoContinue = !activeGoal
+        || (activeGoal.permittedNudges === "resume_owner" && goalAcceptsAutoContinuation(activeGoal, started));
+      if (!activeGoalAllowsAutoContinue) continue;
+      eligible.push({ item, thread, ledger, contract, route, pr, activeGoal });
+    }
+    eligible.sort((a, b) => (this._openHabitEvalAt.get(a.thread.key) ?? 0) - (this._openHabitEvalAt.get(b.thread.key) ?? 0));
+
+    const MAX_PER_TICK = 4;
+    for (const { item, thread, ledger, contract, route, pr, activeGoal } of eligible.slice(0, MAX_PER_TICK)) {
+      setBounded(this._openHabitEvalAt, thread.key, started, 400);
       const matched = await this.historyMiner.matchHabitForThreadWithDecisions(thread, {
         precedentStore: this.precedentMemory,
         contract,
@@ -10498,18 +10518,53 @@ export class FleetSupervisor {
         modelPaused: Boolean(this.modelBudgetPause())
       });
       if (!matched?.matched || !matched.directive || matched.source !== "chat_history_miner_open") continue;
+      const habitPlaybook = `precedent:${matched.precedentId}`;
+      const genuineOwnerTurnIso = ownerTurnAt(thread);
+      const lastOwnerMs = Date.parse(genuineOwnerTurnIso ?? "") || 0;
+      const alreadySentHabit = (ledger?.nudges ?? []).some((entry) =>
+        entry?.playbook === habitPlaybook
+        && entry?.status === "sent"
+        && (Date.parse(entry.sentAt ?? entry.at ?? "") || 0) >= lastOwnerMs
+      );
       const messageHash = shortHash(matched.directive);
-      if (repeatsLastSend(thread, ledger, messageHash)) continue;
+      if (alreadySentHabit || repeatsLastSend(thread, ledger, messageHash)) continue;
+      const habitBudgetKey = `${thread.key}|${habitPlaybook}|${messageHash}`;
+      const habitBudget = store.continuationBudget(habitBudgetKey);
+      const habitEvidence = continuationEvidence(activeGoal, pr, {
+        prUnreadable: Boolean(thread.prRefs?.length && !pr),
+        previous: habitBudget,
+        ownerTurn: genuineOwnerTurnIso
+      });
+      if (habitEvidence && budgetSends(habitBudget, habitEvidence.key) >= PRECEDENT_MAX_SENDS) continue;
+      const habitAcceptanceText = Array.isArray(activeGoal?.acceptanceCriteria)
+        ? activeGoal.acceptanceCriteria.filter(Boolean).join("\n")
+        : String(activeGoal?.acceptanceCriteria ?? "");
       decisions.push({
         threadKey: thread.key,
         state: item.classified.state,
         action: "nudge",
-        playbook: `precedent:${matched.precedentId}`,
+        playbook: habitPlaybook,
         route,
         reason: matched.summary,
         message: matched.directive,
         messageHash,
-        progressMark: nudgeProgressMark(pr, null)
+        progressMark: nudgeProgressMark(pr, activeGoal),
+        goalBinding: {
+          goalDigest: contract?.goalDigest ?? null,
+          goalUpdatedAt: contract?.goalUpdatedAt ?? null,
+          activeGoalId: activeGoal?.id ?? null,
+          activeGoalUpdatedAt: activeGoal?.goalUpdatedAt ?? null,
+          activeGoalDigest: activeGoal?.goal ? goalDigestForText(activeGoal.goal) : null,
+          activeGoalCriteriaDigest: activeGoal ? shortHash(`${activeGoal.doneCriteria ?? ""}\n${habitAcceptanceText}`) : null,
+          prRef: pr?.ref ?? contract?.prRef ?? null
+        },
+        ...(habitEvidence ? { budget: { key: habitBudgetKey, evidenceKey: habitEvidence.key, evidence: habitEvidence.evidence, threadKey: thread.key } } : {}),
+        precedentMeta: {
+          precedentId: matched.precedentId,
+          summary: matched.summary,
+          confidence: matched.confidence,
+          source: matched.source
+        }
       });
     }
   }
