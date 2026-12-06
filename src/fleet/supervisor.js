@@ -1517,12 +1517,18 @@ export class FleetSupervisor {
   async gateDecisionContext(question, { byKey, budgetLeft = 0, started = this.now() } = {}) {
     const ctx = this.decisionContextFor(question);
     if (!ctx || ctx.askType !== "decision" || ctx.complete) return { hold: false, sent: false, ctx };
-    // Confirmed operator/access/blocker walls already carry the concrete wall
-    // summary; never stall their owner alert waiting on a formatting roundtrip.
+    // Confirmed operator/access/blocker walls should not be hidden from the
+    // owner while waiting on context, but if they reference unexplained forms,
+    // tools, or IDs (`plain_context`) or lack a goal, still request context
+    // non-blockingly so the card enriches in place.
     const isDirectWall = question?.meta?.wall === "true"
       || question?.meta?.ownerBlocker === true
       || question?.meta?.ownerBlocker === "true";
-    if (isDirectWall && String(question?.body ?? "").trim()) {
+    const wallNeedsPlainContext = Boolean(
+      isDirectWall
+      && (ctx.missing.includes("plain_context") || ctx.missing.includes("goal"))
+    );
+    if (isDirectWall && String(question?.body ?? "").trim() && !wallNeedsPlainContext) {
       return { hold: false, sent: false, ctx };
     }
     const missingKey = ctx.missing.join(",");
@@ -1571,7 +1577,7 @@ export class FleetSupervisor {
     }
     const latest = this.store.question(question.id) ?? question;
     const latestCtx = this.decisionContextFor(latest);
-    return { hold: shouldHoldForContext(latest, latestCtx, this.now()), sent, ctx: latestCtx };
+    return { hold: isDirectWall ? false : shouldHoldForContext(latest, latestCtx, this.now()), sent, ctx: latestCtx };
   }
 
   // Routes a safe, reversible operational blocker (such as low disk space,

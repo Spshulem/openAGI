@@ -797,6 +797,13 @@ function buildSuggestedReplies(question, { kind, canReply = false, recommendatio
       "Skip that command and use a read-only / non-destructive path"
     ];
   }
+  // When the ask already carries explicit decision options (e.g. "Deploy & QA"
+  // / "Hold deploy"), do not tack generic approval/hold boilerplate pills on
+  // top of the real option buttons.
+  const explicitOptions = (Array.isArray(question.options) ? question.options : [])
+    .map((o) => String(o ?? "").trim().toLowerCase())
+    .filter((o) => o && !["later", "dismiss", "open thread", "got it", "wait", "skip", "opened", "view chat"].includes(o));
+  if (explicitOptions.length > 0) return [];
   return [
     ...(hasConcreteRec ? ["Proceed with the recommended option above"] : []),
     "Approved — finish all remaining in-scope items",

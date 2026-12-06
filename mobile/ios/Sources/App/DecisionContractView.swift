@@ -162,6 +162,54 @@ enum DecisionContract {
         return out.filter(\.recommended) + out.filter { !$0.recommended }
     }
 
+    /// Choices for display inside `DecisionContractView` (Goal / Status /
+    /// Decision / Recommendation). Uses `choices(for:)` when the contract owns
+    /// the card's buttons, and falls back to the card's own real options on
+    /// specialized cards (e.g. a `ci_failed` card that still asks an owner
+    /// question with concrete options) so the UI never prints "No options were
+    /// offered" right above the option buttons.
+    static func displayChoices(for card: SupervisorCard) -> [DecisionChoice] {
+        let owned = choices(for: card)
+        if !owned.isEmpty { return owned }
+        guard let view = card.decisionView else { return [] }
+        let ignored: Set<String> = ["dismiss", "later", "open thread", "got it", "view chat"]
+        var out: [DecisionChoice] = []
+        var seen = Set<String>()
+        let recommendedKey = view.recommendation.unknown ? "" : identity(view.recommendation.option ?? view.recommendation.label)
+        for option in view.decision.options {
+            let norm = normalized(option.value)
+            let normLabel = normalized(option.label)
+            guard !ignored.contains(norm), !ignored.contains(normLabel) else { continue }
+            let key = identity(option.value.isEmpty ? option.label : option.value)
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            let recommended = option.recommended || (!recommendedKey.isEmpty && (recommendedKey == key || recommendedKey == identity(option.label)))
+            out.append(DecisionChoice(
+                action: SupervisorCardAction(op: "answer", label: option.label, value: option.value,
+                                             recommended: recommended, adminBypass: option.adminBypass),
+                label: option.label,
+                consequence: clean(option.consequence),
+                recommended: recommended,
+                adminBypass: option.adminBypass
+            ))
+        }
+        for raw in card.options {
+            let trimmed = cleanLabel(raw)
+            let norm = normalized(trimmed)
+            guard !trimmed.isEmpty, !ignored.contains(norm) else { continue }
+            let key = identity(trimmed)
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            let recommended = !recommendedKey.isEmpty && recommendedKey == key
+            out.append(DecisionChoice(
+                action: SupervisorCardAction(op: "answer", label: trimmed, value: trimmed, recommended: recommended),
+                label: trimmed,
+                consequence: nil,
+                recommended: recommended,
+                adminBypass: false
+            ))
+        }
+        return out.filter(\.recommended) + out.filter { !$0.recommended }
+    }
+
     /// Quick replies that are not a copy of an option and carry no bypass
     /// text. An option is offered once, as its button.
     static func quickReplies(for card: SupervisorCard) -> [String] {
@@ -349,6 +397,7 @@ struct DecisionContractView: View {
     let view: SupervisorDecisionView
     let choices: [DecisionChoice]
     var style: Style = .full
+    var suppressNoOptionsHint: Bool = false
 
     private var isCompact: Bool { style == .compact }
 
@@ -356,7 +405,7 @@ struct DecisionContractView: View {
         VStack(alignment: .leading, spacing: isCompact ? 8 : 14) {
             section(.goal) { DecisionGoalBody(view: view, compact: isCompact) }
             section(.status) { DecisionStatusBody(view: view, compact: isCompact) }
-            section(.decision) { DecisionOptionsBody(view: view, choices: choices, compact: isCompact) }
+            section(.decision) { DecisionOptionsBody(view: view, choices: choices, compact: isCompact, suppressNoOptionsHint: suppressNoOptionsHint) }
             section(.recommendation) { DecisionRecommendationBody(view: view, choices: choices, compact: isCompact) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -529,6 +578,7 @@ private struct DecisionOptionsBody: View {
     let view: SupervisorDecisionView
     let choices: [DecisionChoice]
     let compact: Bool
+    var suppressNoOptionsHint: Bool = false
 
     var body: some View {
         let question = DecisionContract.clean(view.decision.question)
@@ -562,7 +612,7 @@ private struct DecisionOptionsBody: View {
                     .accessibilityRemoveTraits(.isButton)
                     .accessibilityAddTraits(.isStaticText)
                 }
-                if !compact && choices.isEmpty {
+                if !compact && !suppressNoOptionsHint && choices.isEmpty {
                     Text("No options were offered. Reply below with your call.")
                         .font(.footnote)
                         .foregroundStyle(Theme.muted)

@@ -49,10 +49,47 @@ final class CardActRefusalTests: XCTestCase {
     func testAStaleDecisionSaysItChangedBeforeItWasSent() async throws {
         let stale = try await refusal(status: 409, body: #"{"error":"The pull request moved to a new head (def5678). Nothing was sent; review it again.","code":"stale","reason":"superseded","sent":false}"#)
         XCTAssertTrue(stale.stale)
+        XCTAssertFalse(stale.isAlreadyHandled)
         XCTAssertTrue(stale.nothingSent)
         XCTAssertEqual(SupervisorFormat.refusalNote(stale, op: "merge").text,
                        "This decision changed before it was sent. Nothing was sent. Review it again.")
         XCTAssertEqual(SupervisorFormat.refusalNote(stale, op: "answer").text, FleetCardActRefusal.staleText)
+        XCTAssertTrue(SupervisorFormat.refusalNote(stale, op: "answer").isAlert)
+    }
+
+    func testAlreadyResolvedStaleRefusalSyncsStateWithoutFalseChangeError() async throws {
+        let resolved = try await refusal(status: 409, body: #"{"error":"This decision was already answered or resolved. Nothing was sent.","code":"stale","reason":"resolved","sent":false,"state":{"mode":"auto","enabled":true,"running":true,"cards":[],"questions":[]}}"#)
+        XCTAssertTrue(resolved.stale)
+        XCTAssertTrue(resolved.isAlreadyHandled)
+        XCTAssertNotNil(resolved.state, "409 stale must decode attached fresh state for immediate sync")
+        let note = SupervisorFormat.refusalNote(resolved, op: "answer")
+        XCTAssertEqual(note.text, FleetCardActRefusal.alreadyHandledText)
+        XCTAssertFalse(note.isAlert)
+    }
+
+    func testDisplayChoicesExposesRealOptionsOnSpecializedCiFailedCards() {
+        let view = SupervisorDecisionView(
+            version: 1,
+            goal: .init(title: "buildbetter #10325", text: "Preserve paid signup attribution", unknown: false),
+            status: .init(done: [], blocked: ["Needs Default access"], unverified: [], prs: [], unknown: false),
+            decision: .init(question: "Choose how to unblock the evidence", options: [
+                .init(value: "provide workspace access", label: "Provide workspace access", consequence: "Lets agent verify booking proof", adminBypass: false, recommended: true),
+                .init(value: "send redacted receipt", label: "Send redacted receipt", consequence: "Verifies without workspace access", adminBypass: false, recommended: false)
+            ], unknown: false),
+            recommendation: .init(option: "provide workspace access", label: "Provide workspace access", why: "Unblocks proof", unknown: false)
+        )
+        let card = SupervisorCard(
+            id: "fq_10325",
+            kind: "ci_failed",
+            headline: "buildbetter #10325: provide booking proof?",
+            options: ["provide workspace access", "send redacted receipt", "open thread"],
+            primaryAction: SupervisorCardAction(op: "fix_ci", label: "Fix CI", value: "fix_ci"),
+            decisionView: view
+        )
+        XCTAssertFalse(DecisionContract.ownsActions(card))
+        XCTAssertTrue(DecisionContract.choices(for: card).isEmpty)
+        let displayed = DecisionContract.displayChoices(for: card)
+        XCTAssertEqual(displayed.map(\.label), ["Provide workspace access", "Send redacted receipt"])
     }
 
     func testAnUnreadableReplyMayHaveGoneThrough() async throws {
