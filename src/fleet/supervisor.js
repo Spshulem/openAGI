@@ -252,9 +252,15 @@ const GROUPED_KINDS = Object.freeze({
 // the review never closes or rewrites one either.
 export const SELF_FINDING_KINDS = new Set(["self-fix", "suggestion", "open", "deliver", "stuck", "paused", "storage", "agent-card", "completed", "session-error"]);
 function bypassesBackgroundReview(question) {
-  return SELF_FINDING_KINDS.has(question?.kind)
-    || question?.meta?.hasPlanArtifact === "true"
-    || question?.meta?.wall === "true"
+  if (SELF_FINDING_KINDS.has(question?.kind) || question?.meta?.hasPlanArtifact === "true") {
+    return true;
+  }
+  // Goal-contract gate cards (`goal-gate:*`) must still be reviewed by review.js
+  // so stale, superseded, or already-completed gates don't linger forever.
+  if (String(question?.dedupeKey ?? "").startsWith("goal-gate:")) {
+    return false;
+  }
+  return question?.meta?.wall === "true"
     || question?.meta?.ownerBlocker === true
     || question?.meta?.ownerBlocker === "true";
 }
@@ -995,6 +1001,26 @@ function ownerReply(text) {
 const RETRY_DELIVERY = "Owner fixed the blocker (login, provider auth or disk). Retry: continue where you stopped.";
 const SWITCHED_FAST_DELIVERY = "Owner switched Speed from Ultrafast to Fast (priority) because Codex promax auth/quota was unavailable. Retry: continue where you stopped.";
 const SWITCHED_NORMAL_DELIVERY = "Owner switched Speed from Ultrafast to Normal (default) because Codex promax auth/quota was unavailable. Retry: continue where you stopped.";
+const STALE_AGENT_ASK_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+const AUTO_MODEL_FAILOVER_COOLDOWN_MS = 30 * 60_000;
+
+function pickFallbackPaseoModel(supportedModels, failedModel) {
+  const failedLow = String(failedModel ?? "").trim().toLowerCase();
+  const candidates = (Array.isArray(supportedModels) ? supportedModels : [])
+    .filter((item) => item && typeof item.id === "string" && item.id.trim() && item.selectable !== false)
+    .filter((item) => item.id.trim().toLowerCase() !== failedLow);
+  if (!candidates.length) return null;
+  if (/opus/i.test(failedLow)) {
+    const opus = candidates.find((c) => /opus/i.test(`${c.id} ${c.label ?? ""}`));
+    if (opus) return opus.id.trim();
+    const sonnet = candidates.find((c) => /sonnet/i.test(`${c.id} ${c.label ?? ""}`));
+    if (sonnet) return sonnet.id.trim();
+  } else if (/sonnet/i.test(failedLow)) {
+    const sonnet = candidates.find((c) => /sonnet/i.test(`${c.id} ${c.label ?? ""}`));
+    if (sonnet) return sonnet.id.trim();
+  }
+  return candidates[0].id.trim();
+}
 // "added" on an account-cap question means new capacity: resume now.
 const ADDED_DELIVERY = "Owner added account capacity. Continue where you stopped.";
 const RESTART_REPEAT_MS = 10 * 60_000;
@@ -3935,6 +3961,45 @@ export class FleetSupervisor {
     try { this.runtime?.outreach?.resolve?.(question.outreachId, decision, { status }); } catch { /* best-effort */ }
   }
 
+  // Switches a Paseo session off an unavailable model ID to a selectable
+  // working model in the same provider catalog (never touching non-Paseo threads).
+  async switchUnavailablePaseoModel(threadKey, failedModel = null) {
+    if (!String(threadKey ?? "").startsWith("paseo:")) {
+      return { ok: false, detail: "Only Paseo sessions support automatic model switching." };
+    }
+    let read;
+    try {
+      read = await this.paseoSessionSettings(threadKey);
+    } catch (err) {
+      return { ok: false, detail: clampText(redactSecrets(String(err?.message ?? "Could not read Paseo session settings.")), 240) };
+    }
+    if (!read?.ok || !read.settings) {
+      return { ok: false, detail: read?.detail || "Could not read Paseo session settings." };
+    }
+    const effectiveFailed = String(failedModel || read.settings.current?.model || "").trim();
+    const targetModel = pickFallbackPaseoModel(read.settings.supported?.model, effectiveFailed);
+    if (!targetModel) {
+      return { ok: false, detail: "No selectable fallback model is available on this Paseo provider." };
+    }
+    const currentModel = String(read.settings.current?.model ?? "").trim();
+    if (currentModel.toLowerCase() !== targetModel.toLowerCase()) {
+      let applied;
+      try {
+        applied = await this.updatePaseoSessionSettings(threadKey, {
+          confirmed: true,
+          targetFingerprint: read.settings.targetFingerprint,
+          model: targetModel
+        });
+      } catch (err) {
+        return { ok: false, detail: clampText(redactSecrets(String(err?.message ?? "Could not switch model in Paseo.")), 240) };
+      }
+      if (!applied?.ok) {
+        return { ok: false, detail: applied?.detail || "Could not switch model in Paseo." };
+      }
+    }
+    return { ok: true, model: targetModel, failedModel: effectiveFailed || null };
+  }
+
   // An expired question's copy must not keep asking on the Mac or G2.
   closeExpired() {
     for (const question of this.store.takeExpired()) this.resolveOutreach(question, "expired", "dismissed");
@@ -4732,9 +4797,22 @@ export class FleetSupervisor {
         }
         switchedTier = targetTier;
       }
+      let switchedModel = null;
+      if (question.kind === "limit" && answer === "Switch model") {
+        if (question.meta?.modelUnavailable !== "true" || !String(question.threadKey ?? "").startsWith("paseo:")) {
+          const blocked = { status: "blocked", route: "paseo-settings", detail: "Only Paseo sessions with an unavailable model can switch model automatically." };
+          return { question: this.noteUndeliveredAnswer(id, answer, blocked), delivery: blocked };
+        }
+        const switched = await this.switchUnavailablePaseoModel(question.threadKey, question.meta?.failedModel ?? null);
+        if (!switched.ok) {
+          const blocked = { status: "blocked", route: "paseo-settings", detail: switched.detail || "Could not switch model in Paseo." };
+          return { question: this.noteUndeliveredAnswer(id, answer, blocked), delivery: blocked };
+        }
+        switchedModel = switched;
+      }
       // An owner answer to the agent's own question, or "retry" after the owner
       // fixed a login/disk/access blocker, is an explicit instruction: every mode.
-      const retry = ((question.kind === "infra" || question.meta?.wall === "true") && answer === "retry") || Boolean(switchedTier);
+      const retry = ((question.kind === "infra" || question.meta?.wall === "true") && answer === "retry") || Boolean(switchedTier) || Boolean(switchedModel);
       if ((question.kind === "agent-ask" || paseoCardAnswer || retry) && question.threadKey && answer !== "open thread") {
         let deliveredChoice = answer;
         if (paseoCardAnswer && Array.isArray(question.meta?.labels) && question.meta.labels.length > 0) {
@@ -4752,9 +4830,11 @@ export class FleetSupervisor {
             }
           }
         }
-        const message = switchedTier
-          ? (switchedTier === "priority" ? SWITCHED_FAST_DELIVERY : SWITCHED_NORMAL_DELIVERY)
-          : (retry ? RETRY_DELIVERY : ownerDelivery(deliveredChoice));
+        const message = switchedModel
+          ? `Switched model from ${switchedModel.failedModel || "unavailable model"} to ${switchedModel.model} because the previous model was unavailable. Retry: continue where you stopped.`
+          : switchedTier
+            ? (switchedTier === "priority" ? SWITCHED_FAST_DELIVERY : SWITCHED_NORMAL_DELIVERY)
+            : (retry ? RETRY_DELIVERY : ownerDelivery(deliveredChoice));
         const sent = await this.deliverToAsker(question, answer, message, { deadlineAt, startedAt, settling, ownerChoice: retry ? null : deliveredChoice, progress, queueIfBusy: true });
         if (sent.queuedBehindTurn) {
           // Answered now; the queued message stays linked to this card and
@@ -12327,6 +12407,65 @@ export class FleetSupervisor {
           this._autoAdminMergeCooldown.delete(this._autoAdminMergeCooldown.keys().next().value);
         }
       }
+      // Autonomous recovery for unavailable Paseo models (e.g. removed/invalid
+      // model ID like claude-opus-5-5): switch to a selectable working model on
+      // the same provider and resume once instead of stalling in #needs-you.
+      if (
+        this.mode === "auto"
+        && fields.kind === "limit"
+        && fields.meta?.modelUnavailable === "true"
+        && fields.threadKey
+        && String(fields.threadKey).startsWith("paseo:")
+        && !store.mutedUntil(fields.threadKey)
+        && !(byKey.get(fields.threadKey)?.watchOnly || askThread?.watchOnly)
+        && allowsAutonomousPaseoAction(byKey.get(fields.threadKey) ?? askThread, config)
+        && sends < config.limits.maxSendsPerTick
+      ) {
+        this._autoModelFailoverCooldown ??= new Map();
+        const failedModel = String(fields.meta?.failedModel ?? "").trim();
+        const failoverKey = `${fields.threadKey}|${failedModel.toLowerCase()}`;
+        const nextAllowedAt = this._autoModelFailoverCooldown.get(failoverKey) ?? 0;
+        if (started >= nextAllowedAt) {
+          this._autoModelFailoverCooldown.set(failoverKey, started + AUTO_MODEL_FAILOVER_COOLDOWN_MS);
+          const switched = await this.switchUnavailablePaseoModel(fields.threadKey, failedModel);
+          if (switched.ok && this.mode === "auto") {
+            const liveQ = store.question(question.id);
+            const targetThread = byKey.get(fields.threadKey) ?? askThread;
+            const ownerPreempted = Boolean(
+              !liveQ
+              || liveQ.status !== "open"
+              || isQuestionSnoozed(liveQ, this.now())
+              || (targetThread && store.mutedUntil(targetThread.key))
+              || (targetThread && this.ownerAnswerThreads(started).has(targetThread.key))
+            );
+            if (!ownerPreempted && targetThread) {
+              const resumeMsg = `Switched model from ${switched.failedModel || "unavailable model"} to ${switched.model} because the previous model was unavailable. Retry: continue where you stopped.`;
+              const sent = await this.deliverToAsker(liveQ, "Switch model", resumeMsg, {
+                startedAt: started,
+                ownerChoice: null,
+                queueIfBusy: true
+              });
+              if (["sent", "queued"].includes(String(sent?.delivery?.status ?? ""))) {
+                sends += 1;
+                attempted.add(targetThread.key);
+                autoAnsweredThreads.add(targetThread.key);
+                store.resolveQuestion(liveQ.id, `auto-switched unavailable model ${switched.failedModel || ""} -> ${switched.model}`.trim());
+                this.resolveOutreach(liveQ, "Switch model", "acted");
+                store.recordAction({
+                  kind: "nudge",
+                  playbook: "auto-model-failover",
+                  threadKey: targetThread.key,
+                  route: sent.delivery.route ?? "paseo-send",
+                  status: sent.delivery.status,
+                  reason: `Auto-switched unavailable model ${switched.failedModel || "unknown"} -> ${switched.model} and resumed`,
+                  at
+                });
+                continue;
+              }
+            }
+          }
+        }
+      }
       // Historical Owner-Decision Precedent Engine: auto-resolve read-only permissions
       // (`prec_readonly_bash`), owner reviewer policy, consistent historical owner
       // precedents (`>= 0.85`), and reversible goal-progression steps without ever
@@ -12897,6 +13036,16 @@ export class FleetSupervisor {
         if (reason) {
           store.resolveQuestion(question.id, reason);
           this.resolveOutreach(question, "resolved", "dismissed");
+        } else if (question.kind === "agent-ask" && question.pinned !== true && question.agentAskedAt && !isQuestionSnoozed(question, started)) {
+          // Age out truly ancient un-pinned agent-asks (>7 days since the agent asked
+          // with no agent activity in the last 7 days) so month-old ghosts don't linger.
+          const askedMs = Date.parse(String(question.agentAskedAt));
+          const threadAgentMs = Date.parse(String(known?.lastAgentAt ?? ""));
+          const latestAgentAskMs = Number.isFinite(threadAgentMs) ? Math.max(askedMs, threadAgentMs) : askedMs;
+          if (Number.isFinite(askedMs) && (started - latestAgentAskMs) > STALE_AGENT_ASK_MAX_AGE_MS) {
+            store.resolveQuestion(question.id, "stale: agent asked >7d ago with no new activity");
+            this.resolveOutreach(question, "expired", "dismissed");
+          }
         }
         continue;
       }

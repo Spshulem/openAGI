@@ -310,18 +310,22 @@ function infraIntent(ctx) {
   if (kind === "model-limit") {
     const model = modelName(thread);
     const unavailable = /\bunknown provider for model\b|\bmodel_not_found\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b|\bnot\s+(?:found|available|supported)\b|\bdoes not exist\b/i.test(String(thread.error?.text ?? ""));
+    const canSwitchModel = unavailable && thread.kind === "paseo" && String(thread.key ?? "").startsWith("paseo:");
     return {
       type: "ask", reason: unavailable ? "model unavailable on provider; continue on the same model fails" : "model limit; continue on the same model fails",
-      question: question(
-        ctx,
-        unavailable ? `${ctx.facts.label}: ${model} unavailable. Switch model?` : `${ctx.facts.label}: ${model} capped. Switch model?`,
-        unavailable
-          ? `${model} is unavailable on this provider for ${ctx.facts.label}. Resending continue on the same model will fail.`
-          : `${model} limit hit on ${ctx.facts.label}. Resending continue on the same model will fail.`,
-        ["switched", "wait"],
-        `limit:${thread.key}:model`,
-        "limit"
-      )
+      question: {
+        ...question(
+          ctx,
+          unavailable ? `${ctx.facts.label}: ${model} unavailable. Switch model?` : `${ctx.facts.label}: ${model} capped. Switch model?`,
+          unavailable
+            ? `${model} is unavailable on this provider for ${ctx.facts.label}. Resending continue on the same model will fail.`
+            : `${model} limit hit on ${ctx.facts.label}. Resending continue on the same model will fail.`,
+          canSwitchModel ? ["Switch model", "wait"] : ["switched", "wait"],
+          `limit:${thread.key}:model`,
+          "limit"
+        ),
+        ...(canSwitchModel ? { meta: { modelUnavailable: "true", failedModel: model } } : {})
+      }
     };
   }
   if (BACKOFF_KINDS.has(kind)) return backoffIntent(ctx, errorAt, kind);
