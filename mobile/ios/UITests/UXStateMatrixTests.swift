@@ -151,6 +151,32 @@ final class UXStateMatrixTests: XCTestCase {
         if toggle.exists, toggle.isHittable { toggle.tap(); Thread.sleep(forTimeInterval: 1); record("supervisor-queue-open", app) }
     }
 
+    func testQA12OneDecision() {
+        let app = launch(["--ui-needs-you-fixture"])
+        openSupervisor(app)
+        let needsYou = any(app, "supervisor-channel-needs-you")
+        if needsYou.waitForExistence(timeout: 5), needsYou.isHittable { needsYou.tap(); Thread.sleep(forTimeInterval: 2) }
+        let row = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "needs-you-row-")).firstMatch
+        if row.waitForExistence(timeout: 5), row.isHittable { row.tap(); Thread.sleep(forTimeInterval: 2) }
+        record("decision", app)
+        let detail = any(app, "needs-you-detail")
+        for _ in 0..<6 where !app.buttons["needs-you-more"].isHittable { (detail.exists ? detail : app.windows.firstMatch).swipeUp() }
+        record("decision-actions", app)
+        let more = app.buttons["needs-you-more"]
+        if more.exists, more.isHittable { more.tap(); Thread.sleep(forTimeInterval: 1); record("decision-more-menu", app) }
+    }
+
+    func testQA13ErrorRecovery() {
+        let app = launch(["--ui-offline-briefly"])
+        openSupervisor(app)
+        record("recovery-1-offline", app)
+        Thread.sleep(forTimeInterval: 8)
+        let retry = any(app, "supervisor-unreachable-banner").buttons.firstMatch
+        if retry.exists, retry.isHittable { retry.tap() }
+        Thread.sleep(forTimeInterval: 5)
+        record("recovery-2-after-retry", app)
+    }
+
     func testQA08Settings() {
         let app = launch()
         let gear = app.buttons["open-settings"]

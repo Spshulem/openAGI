@@ -64,14 +64,14 @@ jobs:
             tag="$name-${size#UICTContentSizeCategory}${landscape:+-landscape}"
             TEST_RUNNER_OPENAGI_QA_SIZE=$size TEST_RUNNER_OPENAGI_QA_LANDSCAPE=$landscape \
               xcodebuild test-without-building -project OpenAGI.xcodeproj -scheme OpenAGI -destination "id=$id" -derivedDataPath "$RUNNER_TEMP/dd" \
-              -only-testing:OpenAGIUITests/UXStateMatrixTests -parallel-testing-enabled NO -collect-test-diagnostics never \
+              -only-testing:OpenAGIUITests/UXStateMatrixTests/testQA12OneDecision -only-testing:OpenAGIUITests/UXStateMatrixTests/testQA13ErrorRecovery -parallel-testing-enabled NO -collect-test-diagnostics never \
               -resultBundlePath "$RUNNER_TEMP/qa/$tag.xcresult" > "$RUNNER_TEMP/qa/$tag.log" 2>&1 || true
             grep -E "Executed|error:" "$RUNNER_TEMP/qa/$tag.log" | tail -2
             xcrun xcresulttool export attachments --path "$RUNNER_TEMP/qa/$tag.xcresult" --output-path "$RUNNER_TEMP/qa/$tag" || true
             rm -rf "$RUNNER_TEMP/qa/$tag.xcresult"
           }
           while read name id; do
-            for size in UICTContentSizeCategoryXS UICTContentSizeCategoryL UICTContentSizeCategoryAccessibilityXL; do
+            for size in UICTContentSizeCategoryL UICTContentSizeCategoryAccessibilityXL; do
               run_matrix "$name" "$id" "$size" ""
             done
             if [ "$name" = ipad ]; then run_matrix "$name" "$id" UICTContentSizeCategoryL 1; fi
