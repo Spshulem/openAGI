@@ -7948,7 +7948,8 @@ export class FleetSupervisor {
               whatChanged: progressSummary || blockerSummary || null,
               decision: blockerSummary || null,
               recommendation: options[0] ? `Review blocker and choose "${options[0]}" or reply directly.` : null,
-              suggestedReplies: options.slice(0, 3)
+              suggestedReplies: options.slice(0, 3),
+              deterministic: true
             },
             meta: {
               wall: "true",
@@ -11591,7 +11592,8 @@ export class FleetSupervisor {
               whatChanged: clampText(redactSecrets(bodySource), 360) || null,
               decision: "Session stopped on an error and needs review or retry.",
               recommendation: "Inspect the error details or retry in Paseo.",
-              suggestedReplies: ["Got it"]
+              suggestedReplies: ["Got it"],
+              deterministic: true
             }
           } : {}),
           ...(thread.meta?.hasPlanArtifact ? { meta: { hasPlanArtifact: "true" } } : {})

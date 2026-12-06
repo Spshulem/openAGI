@@ -2156,9 +2156,11 @@ export function deriveGoalContract(
   );
   const requiresDeploy = goalChanged
     ? !isQaOnlyExistingBuild
-    : (existingContract?.requiresDeploy === false
-        ? false
-        : (isQaOnlyExistingBuild && !requiresProdDeploy && !requiresStagingDeploy && !existingContract?.deployedConfirmed ? false : true));
+    : (requiresProdDeploy || requiresStagingDeploy
+        ? true
+        : (existingContract?.requiresDeploy === false
+            ? false
+            : (isQaOnlyExistingBuild && !existingContract?.deployedConfirmed ? false : true)));
   const stages = stagesForWorkflow(workflowKind, { featureFlagRollout });
   const latestReport = String(thread?.lastAgentFull || thread?.lastAgentTail || thread?.lastAgentText || "");
   const currentReportDigest = reportDigestFor(thread, latestReport);

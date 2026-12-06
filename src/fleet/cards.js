@@ -498,9 +498,9 @@ function buildActionsForQuestion(question, row, prRef, prMeta = null) {
 }
 
 function activeReviewBrief(question) {
-  return question?.reviewedAt && question?.reviewBrief && typeof question.reviewBrief === "object"
-    ? question.reviewBrief
-    : null;
+  const rb = question?.reviewBrief;
+  if (!rb || typeof rb !== "object") return null;
+  return (question?.reviewedAt || rb.deterministic === true) ? rb : null;
 }
 
 const TRIVIAL_CONTINUATION_USER_MSG_RE = /^(?:\[openagi supervisor\]|continue\b|resume(?:\s+working)?\.?$|yes\.?$|no\.?$|ok(?:ay)?\.?$|go ahead\.?$|proceed\.?$|status\??$|what(?:'s| is) the status\??$|done\.?$|got it\.?$|allow\.?$)/i;

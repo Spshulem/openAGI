@@ -7,6 +7,7 @@ import path from "node:path";
 import { extractPendingWorkflowRuns, requiredChecksFor, normalizePr } from "../src/fleet/sources/github.js";
 import { OwnerPrecedentStore, isCandidateForModelReadOnlyCheck } from "../src/fleet/precedent-memory.js";
 import { FleetStore } from "../src/fleet/store.js";
+import { buildSupervisorCard } from "../src/fleet/cards.js";
 import { OUT_OF_SCOPE_PATTERNS, classifyThread } from "../src/fleet/classify.js";
 import { deriveGoalContract, evaluateGoalCompletion } from "../src/fleet/goal-contract.js";
 import { FleetSupervisor } from "../src/fleet/supervisor.js";
@@ -101,9 +102,14 @@ test("R3: OwnerPrecedentStore model-assisted read-only check approves high-confi
   assert.equal(first.answer, "Allow");
   assert.equal(calls, 1);
 
-  // Second evaluation hits cache without calling `/v1/decisions` again
-  const second = await store.evaluateCandidate({ question, thread }, opts);
+  // Second evaluation hits cache without calling `/v1/decisions` again AND
+  // rebinds the cached verdict to the current prompt's live allow option!
+  const second = await store.evaluateCandidate({
+    question: { ...question, id: "fq_help_once", options: ["Allow once", "Allow always", "Deny"] },
+    thread
+  }, opts);
   assert.equal(second.matched, true);
+  assert.equal(second.answer, "Allow once");
   assert.equal(calls, 1);
 
   // Uncertain verdict fails closed
@@ -265,12 +271,20 @@ test("R3: FleetStore upsertQuestion preserves and backfills structured reviewBri
       whatChanged: "Paused after 2 continuations",
       decision: "Approve next step",
       recommendation: "Review blocker and reply",
-      suggestedReplies: ["Unblocked — resume"]
+      suggestedReplies: ["Unblocked — resume"],
+      deterministic: true
     }
   });
   assert.equal(q2.id, q1.id);
   assert.equal(q2.reviewBrief?.context, "Finish task X");
   assert.equal(q2.reviewBrief?.decision, "Approve next step");
+  assert.equal(q2.reviewBrief?.deterministic, true);
+
+  // Codex P2 regression: buildSupervisorCard must expose deterministic briefs
+  // on wall cards even though `reviewedAt` is unset (walls bypass background review).
+  const card = buildSupervisorCard(q2, {});
+  assert.equal(card.decisionContext?.decision, "Approve next step");
+  assert.match(String(card.decisionContext?.recommendation ?? ""), /Review blocker and reply/);
 });
 
 test("R3: github repoProfiles drive requiredChecksFor and uiPathPrefixes", () => {
@@ -348,6 +362,36 @@ test("R3: goal-contract re-derives requiresDeploy=false for persisted QA-only co
   const c2 = deriveGoalContract(prodQaThread, { existingContract: c1, pr: openPr, now: Date.now() });
   assert.equal(c2.requiresDeploy, false);
   assert.equal(evaluateGoalCompletion(c2, prodQaThread, { pr: openPr }).verdict, "verified_done");
+
+  // Codex P2 regression: when owner explicitly expands scope on an active QA-only
+  // contract ("Deploy to staging and run QA."), requiresDeploy MUST re-enable!
+  const qaThread = {
+    key: "paseo:s.expand",
+    title: "Staging QA",
+    lastUserAt: "2026-12-06T10:00:00.000Z",
+    lastUserText: "Run QA on the existing staging build.",
+    lastAgentAt: "2026-12-06T10:05:00.000Z",
+    lastAgentText: "Checked existing staging build."
+  };
+  const qa1 = deriveGoalContract(qaThread, { now: Date.parse("2026-12-06T10:06:00.000Z") });
+  assert.equal(qa1.requiresDeploy, false);
+  const expandedThread = {
+    ...qaThread,
+    lastUserAt: "2026-12-06T10:10:00.000Z",
+    lastUserText: "Deploy to staging and run QA.",
+    lastAgentAt: "2026-12-06T10:15:00.000Z",
+    lastAgentText: "QA passed cleanly on staging.",
+    meta: {
+      conversation: [
+        { role: "user", text: "Run QA on the existing staging build.", at: "2026-12-06T10:00:00.000Z" },
+        { role: "user", text: "Deploy to staging and run QA.", at: "2026-12-06T10:10:00.000Z" }
+      ]
+    }
+  };
+  const qa2 = deriveGoalContract(expandedThread, { existingContract: qa1, now: Date.parse("2026-12-06T10:16:00.000Z") });
+  assert.equal(qa2.requiresStagingDeploy, true);
+  assert.equal(qa2.requiresDeploy, true);
+  assert.notEqual(evaluateGoalCompletion(qa2, expandedThread).verdict, "verified_done");
 });
 
 test("R3: attachCompletedWorkflowRunNudges wakes previously idle-capped threads once and deduplicates even after agent replies", async (t) => {

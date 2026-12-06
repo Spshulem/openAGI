@@ -735,7 +735,8 @@ export class FleetStore {
           recommendation: reviewBrief.recommendation ? clampText(redactSecrets(reviewBrief.recommendation), 200) : null,
           suggestedReplies: Array.isArray(reviewBrief.suggestedReplies)
             ? reviewBrief.suggestedReplies.map((r) => clampText(redactSecrets(r), 80)).filter(Boolean).slice(0, 4)
-            : []
+            : [],
+          ...(reviewBrief.deterministic === true ? { deterministic: true } : {})
         }
       : null;
     const cleanContext = isObject(contextSnapshot) ? structuredClone(contextSnapshot) : null;

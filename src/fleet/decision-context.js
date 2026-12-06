@@ -684,7 +684,7 @@ export function buildDecisionContext({
   const decision = supplied?.decision
     || (activeItem?.question ? prose(activeItem.question, 280) : null)
     || (followUp?.verificationQuestion ? prose(followUp.verificationQuestion, 280) : null)
-    || (question?.reviewedAt && reviewBrief?.decision ? prose(reviewBrief.decision, 280) : null)
+    || ((question?.reviewedAt || reviewBrief?.deterministic === true) && reviewBrief?.decision ? prose(reviewBrief.decision, 280) : null)
     || (askedLine && !GENERIC_ASK_RE.test(askedLine) ? askedLine : null)
     || agentQuestionSentence(agentSummary, recentMessages)
     // A clear, non-generic question title outranks a recovered phrase.
@@ -756,7 +756,7 @@ export function buildDecisionContext({
   }
   const rec = supplied?.recommendation
     || prose(recommendation, 240)
-    || (question?.reviewedAt && reviewBrief?.recommendation ? prose(reviewBrief.recommendation, 240) : null)
+    || ((question?.reviewedAt || reviewBrief?.deterministic === true) && reviewBrief?.recommendation ? prose(reviewBrief.recommendation, 240) : null)
     || null;
 
   const sources = [];
@@ -970,7 +970,7 @@ export function decisionContextFromQuestion(question, { activeGoal = null, threa
     activeGoal,
     openChat,
     recommendation,
-    reviewBrief: question?.reviewedAt ? question.reviewBrief : null,
+    reviewBrief: (question?.reviewedAt || question?.reviewBrief?.deterministic === true) ? question.reviewBrief : null,
     permission: permCmd ? { command: String(permCmd) } : null,
     contextRequest: question?.contextRequest ?? null,
     now

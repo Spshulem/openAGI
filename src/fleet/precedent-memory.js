@@ -1345,8 +1345,9 @@ export class OwnerPrecedentStore {
       ) {
         const roCacheKey = shortHash(JSON.stringify(["model-readonly-bash", cmdCandidate]));
         const cachedRo = this.decisionCache.get(roCacheKey);
+        let verdict = null;
         if (cachedRo && this.now() - cachedRo.at < 6 * 60 * 60_000) {
-          if (cachedRo.result?.matched) return cachedRo.result;
+          verdict = cachedRo.verdict ?? null;
         } else {
           const roRes = await callDecisionsEndpoint({
             input: {
@@ -1381,21 +1382,22 @@ export class OwnerPrecedentStore {
           if (roRes.ok) {
             const pReadOnly = roRes.probabilities.get("is_strictly_readonly") ?? 0;
             const pSideEffect = roRes.probabilities.get("has_any_side_effect_or_risk") ?? 1;
-            const safe = pReadOnly >= 0.92 && pSideEffect <= 0.08;
-            const roOutcome = safe
-              ? {
-                  matched: true,
-                  source: "decisions-readonly-bash",
-                  precedentId: "prec_readonly_bash",
-                  confidence: pReadOnly,
-                  action: "answer",
-                  answer: allowOptForModel,
-                  summary: `Auto-allowed read-only inspection (${Math.round(pReadOnly * 100)}% confidence): ${clampText(cmdCandidate, 90)}`
-                }
-              : { matched: false, hardRedLine: null, confidence: pReadOnly, pSideEffect };
-            this.decisionCache.set(roCacheKey, { at: this.now(), result: roOutcome });
-            if (roOutcome.matched) return roOutcome;
+            verdict = { safe: pReadOnly >= 0.92 && pSideEffect <= 0.08, pReadOnly, pSideEffect };
+            // Cache only the command safety verdict so each prompt binds its
+            // own live permission option (e.g. `Allow once` vs `Allow always`).
+            this.decisionCache.set(roCacheKey, { at: this.now(), verdict });
           }
+        }
+        if (verdict?.safe) {
+          return {
+            matched: true,
+            source: "decisions-readonly-bash",
+            precedentId: "prec_readonly_bash",
+            confidence: verdict.pReadOnly,
+            action: "answer",
+            answer: allowOptForModel,
+            summary: `Auto-allowed read-only inspection (${Math.round(verdict.pReadOnly * 100)}% confidence): ${clampText(cmdCandidate, 90)}`
+          };
         }
       }
     }
