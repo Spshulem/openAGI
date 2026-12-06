@@ -452,7 +452,10 @@ export async function failoverPaseoSessionProvider({
   allowCreate = true,
   ownerApproved = false,
   beforeCreate = null,
-  excludeAgentIds = []
+  excludeAgentIds = [],
+  excludeModelIds = [],
+  unavailableModelsByProvider = null,
+  allowSameProvider = true
 } = {}) {
   if (!config?.paseo?.enabled || thread?.kind !== "paseo") {
     return { ok: false, detail: "Paseo is not enabled for this thread." };
@@ -498,15 +501,30 @@ export async function failoverPaseoSessionProvider({
       (e) => e?.status === "ready" && e?.provider && String(e.provider).toLowerCase() !== exhaustedProvider
     );
     const usageCounts = await readHostModelUsageCounts(api);
+    const unavailableMap = unavailableModelsByProvider && typeof unavailableModelsByProvider === "object"
+      ? unavailableModelsByProvider
+      : {};
+    const extraExcludedSame = (Array.isArray(excludeModelIds) ? excludeModelIds : [])
+      .map((m) => String(m ?? "").trim().toLowerCase())
+      .filter(Boolean);
+    const excludedModelsFor = (providerId) => {
+      const p = String(providerId ?? "").trim().toLowerCase();
+      const hostBlocked = Array.isArray(unavailableMap[p])
+        ? unavailableMap[p].map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean)
+        : [];
+      const base = p === exhaustedProvider ? [exhaustedModel, ...extraExcludedSame, ...hostBlocked] : hostBlocked;
+      return [...new Set(base.filter(Boolean))];
+    };
     const routeScopedFailure = /model|capacity|overload|route|unknown provider|unavailable/i.test(String(reason))
       && !/usage|weekly|daily|session\s+limit|quota|rate\s+limit|logged\s*out|auth/i.test(String(reason));
-    // Prefer a different ready model on the same provider first. This keeps
-    // a per-model outage from needlessly crossing providers, while avoiding
-    // a loop when the catalog only offers the model that just failed.
+    // Prefer a different ready model on the same provider first (at most once
+    // per chain via `allowSameProvider`). Excluding both the current model,
+    // all ancestor-tried models, and host-known broken models prevents
+    // ping-pong loops between two unavailable models on the same provider.
     let chosen = null;
     let chosenModel = null;
-    for (const entry of routeScopedFailure ? readySameProvider : []) {
-      const model = selectPreferredModel(entry, usageCounts, null, { excludeModelIds: [exhaustedModel] });
+    for (const entry of (routeScopedFailure && allowSameProvider) ? readySameProvider : []) {
+      const model = selectPreferredModel(entry, usageCounts, null, { excludeModelIds: excludedModelsFor(entry.provider) });
       if (model?.id) {
         chosen = entry;
         chosenModel = model;
@@ -522,24 +540,33 @@ export async function failoverPaseoSessionProvider({
     }
 
     if (!chosen) {
+      const orderedAlternates = [];
       for (const pref of preferredProviders) {
         const match = readyAlternates.find((e) => String(e.provider).toLowerCase() === String(pref).toLowerCase());
-        if (match) {
-          chosen = match;
+        if (match && !orderedAlternates.includes(match)) orderedAlternates.push(match);
+      }
+      for (const entry of readyAlternates) {
+        if (!orderedAlternates.includes(entry)) orderedAlternates.push(entry);
+      }
+      for (const candidate of orderedAlternates) {
+        const candProviderLower = String(candidate?.provider ?? "").toLowerCase();
+        const defaultPreferredModel = candProviderLower === "claude"
+          ? "claude-opus-5-5"
+          : candProviderLower === "codex"
+            ? "gpt-6.2-sol"
+            : null;
+        const model = selectPreferredModel(candidate, usageCounts, defaultPreferredModel, {
+          excludeModelIds: excludedModelsFor(candProviderLower)
+        });
+        if (model?.id) {
+          chosen = candidate;
+          chosenModel = model;
           break;
         }
       }
-      chosen ??= readyAlternates[0];
-      const chosenProviderLower = String(chosen?.provider ?? "").toLowerCase();
-      const defaultPreferredModel = chosenProviderLower === "claude"
-        ? "claude-opus-5-5"
-        : chosenProviderLower === "codex"
-          ? "gpt-6.2-sol"
-          : null;
-      chosenModel = selectPreferredModel(chosen, usageCounts, defaultPreferredModel);
     }
     if (!chosen?.provider || !chosenModel?.id) {
-      return { ok: false, exhaustedProvider, detail: `Alternate provider ${chosen?.provider ?? "?"} has no selectable model.` };
+      return { ok: false, exhaustedProvider, detail: `No ready alternate provider on ${serverId} has a selectable model.` };
     }
 
     const priorTail = (timelineEntries.length
@@ -578,8 +605,11 @@ export async function failoverPaseoSessionProvider({
       const candParts = candRoute.split("/");
       const candProv = candParts[0];
       const candModel = String(cand.model ?? "").trim().toLowerCase() || candParts.slice(1).join("/").trim();
+      const candExcludedModels = excludedModelsFor(candProv);
+      if (candModel && candExcludedModels.includes(candModel)) return false;
       const sameProviderAlternate = candProv === exhaustedProvider
         && routeScopedFailure
+        && allowSameProvider
         && candModel
         && candModel !== exhaustedModel;
       if (!candProv || (candProv === exhaustedProvider && !sameProviderAlternate)) return false;
@@ -600,6 +630,12 @@ export async function failoverPaseoSessionProvider({
         serverId,
         agentId: existing.id,
         exhaustedProvider,
+        fromProvider: exhaustedProvider,
+        fromModel: exhaustedModel || null,
+        toProvider: String(existing.provider ?? "").trim().toLowerCase().split("/")[0] || String(chosen.provider).toLowerCase(),
+        toModel: String(existing.model ?? "").trim().toLowerCase()
+          || String(existing.provider ?? "").trim().toLowerCase().split("/").slice(1).join("/").trim()
+          || String(chosenModel.id).toLowerCase(),
         provider: existingProvider,
         continuationStatus: paseoAgentState(existing),
         cwd,
@@ -649,6 +685,10 @@ export async function failoverPaseoSessionProvider({
       serverId,
       agentId: created.id,
       exhaustedProvider,
+      fromProvider: exhaustedProvider,
+      fromModel: exhaustedModel || null,
+      toProvider: String(chosen.provider).toLowerCase(),
+      toModel: String(chosenModel.id).toLowerCase(),
       provider: `${chosen.provider}/${chosenModel.id}`,
       cwd,
       title: baseTitle

@@ -8024,7 +8024,7 @@ export class FleetSupervisor {
   // continuation. The note goes through the owner-message queue, which waits
   // behind a running turn and wakes a sleeping chat; it is never typed into
   // a turn in progress.
-  adoptFailoverContinuation(sourceThread, { newKey, provider = null, title = null, state = "idle", sig = null, reason = null, exhaustedProvider = null, queueNote = false, via = "link" } = {}) {
+  adoptFailoverContinuation(sourceThread, { newKey, provider = null, title = null, state = "idle", sig = null, reason = null, exhaustedProvider = null, fromModel = null, toProvider = null, toModel = null, queueNote = false, via = "link" } = {}) {
     const cleanKey = sourceThread.key;
     const nowMs = this.now();
     const prevAssign = this.store.threadAssignment?.(cleanKey) ?? null;
@@ -8041,9 +8041,23 @@ export class FleetSupervisor {
     // When the work last moved to this continuation: what the original chat
     // said after that is news the continuation has not seen.
     const previousLink = this.store.providerFailoverFor(cleanKey);
+    const srcProvRaw = String(sourceThread.meta?.provider ?? "").trim().toLowerCase();
+    const parsedFromProvider = exhaustedProvider || srcProvRaw.split("/")[0] || null;
+    const parsedFromModel = fromModel || String(sourceThread.meta?.model ?? "").trim().toLowerCase() || srcProvRaw.split("/").slice(1).join("/").trim() || null;
+    const dstProvRaw = String(provider ?? "").trim().toLowerCase();
+    const parsedToProvider = toProvider || dstProvRaw.split("/")[0] || null;
+    const parsedToModel = toModel || dstProvRaw.split("/").slice(1).join("/").trim() || null;
     this.store.markCompletionReviewed(cleanKey, nowMs);
     this.store.mute(cleanKey, nowMs + muteHours * 60 * MIN);
-    this.store.recordProviderFailover(cleanKey, { newKey, failureSig });
+    this.store.recordProviderFailover(cleanKey, {
+      newKey,
+      failureSig,
+      fromProvider: parsedFromProvider,
+      fromModel: parsedFromModel,
+      toProvider: parsedToProvider,
+      toModel: parsedToModel,
+      errorKind: sourceThread.error?.kind ?? null
+    });
     this.store.clearFailoverIntent(cleanKey);
     for (const q of this.store.openQuestions()) {
       const coversSingle = q.threadKey === cleanKey
@@ -8213,6 +8227,39 @@ export class FleetSupervisor {
       };
     }
     const goalContext = this.activeWork.findActiveGoalForThread(cleanKey, thread.prRefs?.[0] ?? null);
+    const srcRouteRaw = String(thread.meta?.provider ?? "").trim().toLowerCase();
+    const srcProvider = srcRouteRaw.split("/")[0] || null;
+    const srcModel = String(thread.meta?.model ?? "").trim().toLowerCase()
+      || srcRouteRaw.split("/").slice(1).join("/").trim()
+      || null;
+    const isPermanentModelError = /\bunknown provider for model\b|\bmodel_not_found\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b|\bmodel\s+[`"']?[A-Za-z0-9._:/-]{2,64}[`"']?\s+(?:is\s+)?(?:not\s+(?:found|available|supported)|does not exist|unavailable)/i.test(
+      `${failoverReason} ${String(thread.error?.text ?? "")}`
+    );
+    const errorObservedMs = Date.parse(thread.error?.at ?? thread.lastAgentAt ?? thread.lastActivityAt ?? "");
+    if (isPermanentModelError && parsed?.serverId && srcProvider && srcModel) {
+      this.store.recordUnavailableModelRoute?.(parsed.serverId, srcProvider, srcModel, {
+        observedAt: Number.isFinite(errorObservedMs) ? errorObservedMs : null,
+        reason: failoverReason
+      });
+    }
+    const chain = this.store.failoverChainInfo?.(cleanKey) ?? {
+      ancestors: this.store.failoverAncestors(cleanKey),
+      recentHops: 0,
+      sameProviderHops: 0,
+      triedProviders: new Set(),
+      triedModelsByProvider: {}
+    };
+    const unavailableModelsByProvider = parsed?.serverId
+      ? (this.store.unavailableModelsByProvider?.(parsed.serverId) ?? {})
+      : {};
+    const ancestorExcludeModels = [
+      ...(srcProvider && Array.isArray(chain.triedModelsByProvider?.[srcProvider]) ? chain.triedModelsByProvider[srcProvider] : []),
+      ...(srcModel ? [srcModel] : [])
+    ];
+    // Allow at most 1 same-provider model retry per chain; if that retry also
+    // failed (or this provider was already tried in an earlier hop), cross over
+    // to an alternate provider instead of ping-ponging between two broken models.
+    const allowSameProvider = chain.sameProviderHops < 1 && !(srcProvider && chain.triedProviders?.has?.(srcProvider));
     let createAttempted = false;
     let switched;
     try {
@@ -8229,7 +8276,10 @@ export class FleetSupervisor {
         // An earlier create whose answer never came back may have made a
         // session: only adopt one, unless the owner said create.
         allowCreate: !owned.unconfirmed || owned.approved === true,
-        excludeAgentIds: [...this.store.failoverAncestors(cleanKey)].map((key) => parsePaseoThreadKey(key)?.agentId).filter(Boolean),
+        excludeAgentIds: [...chain.ancestors].map((key) => parsePaseoThreadKey(key)?.agentId).filter(Boolean),
+        excludeModelIds: ancestorExcludeModels,
+        unavailableModelsByProvider,
+        allowSameProvider,
         ownerApproved: owned.approved === true,
         beforeCreate: () => {
           const claim = this.store.claimFailoverIntent(cleanKey, {
@@ -8262,7 +8312,11 @@ export class FleetSupervisor {
     if (switched.reused) {
       const adopted = this.adoptFailoverContinuation(thread, {
         newKey: switched.newKey, provider: switched.provider, title: switched.title, state: switched.continuationStatus ?? "idle", sig,
-        reason: failoverReason, exhaustedProvider: switched.exhaustedProvider, queueNote: false, via: "Paseo list"
+        reason: failoverReason, exhaustedProvider: switched.exhaustedProvider,
+        fromModel: switched.fromModel ?? srcModel,
+        toProvider: switched.toProvider ?? null,
+        toModel: switched.toModel ?? null,
+        queueNote: false, via: "Paseo list"
       });
       return { ok: true, status: "switched", ...switched, reassignedGoalIds: adopted.reassignedGoalIds, actionId: adopted.actionId, detail: `Reused existing continuation ${switched.newKey}.` };
     }
@@ -8286,7 +8340,16 @@ export class FleetSupervisor {
     // The link is the durable owner of this work. It is written before the
     // create's intent is cleared, so a crash between the two leaves a link
     // the next attempt reuses, never a second create.
-    this.store.recordProviderFailover(cleanKey, { newKey: switched.newKey, failureSig: sig });
+    const dstRouteRaw = String(switched.provider ?? "").trim().toLowerCase();
+    this.store.recordProviderFailover(cleanKey, {
+      newKey: switched.newKey,
+      failureSig: sig,
+      fromProvider: switched.fromProvider ?? switched.exhaustedProvider ?? srcProvider,
+      fromModel: switched.fromModel ?? srcModel,
+      toProvider: switched.toProvider ?? dstRouteRaw.split("/")[0] ?? null,
+      toModel: switched.toModel ?? (dstRouteRaw.split("/").slice(1).join("/").trim() || null),
+      errorKind: thread.error?.kind ?? null
+    });
     this.store.markSessionCreated?.(switched.newKey, {
       source: "supervisor-failover",
       workspace: thread.workspace ?? null,
@@ -10940,6 +11003,14 @@ export class FleetSupervisor {
         if (!["usage-limit", "session-limit", "model-limit", "logged-out"].includes(infraKind) && !exhaustedOverload) continue;
         const resetAtMs = Date.parse(thread.error?.resetAt ?? "");
         if (Number.isFinite(resetAtMs) && resetAtMs > started && resetAtMs - started <= 20 * MIN) continue;
+        // Transient rate-limit notices without a long reset window should retry
+        // the existing chat via policy backoff instead of spawning a new chat.
+        const errTextForLimit = String(thread.error?.text ?? classified?.reason ?? "");
+        const isTransientRateLimit = ["usage-limit", "session-limit"].includes(infraKind)
+          && !Number.isFinite(resetAtMs)
+          && /\brate[_ -]?limit\b|\btoo many requests\b|\b429\b/i.test(errTextForLimit)
+          && !/\b(?:weekly|daily|monthly|5[- ]?hour|session|usage)\s+limit\b|\bquota\b|\bcap\b/i.test(errTextForLimit);
+        if (isTransientRateLimit) continue;
         const sig = failoverSignature(thread);
         // Already handed off for this same failure: the replacement owns the
         // work now, even after the old session's mute expires.
@@ -10950,6 +11021,21 @@ export class FleetSupervisor {
         if (activeGoal && (activeGoal.state === "done" || activeGoal.outcomeVerified === true)) continue;
         const errorAtMs = Date.parse(thread.error?.at ?? thread.lastAgentAt ?? thread.lastActivityAt ?? "") || 0;
         if (errorAtMs > 0 && started - errorAtMs > AUTO_FAILOVER_MAX_AGE_MS && !goalAcceptsAutoContinuation(activeGoal, started)) continue;
+        // Record host-level broken catalog routes only from fresh failures
+        // (anchored to `errorAtMs` so historical sessions never re-blacklist a
+        // recovered model after TTL expiry).
+        if (infraKind === "model-limit" && /\bunknown provider for model\b|\bmodel_not_found\b|\bunsupported model\b|\binvalid model\b|\bdoes not have access to model\b/i.test(errTextForLimit)) {
+          const parsedKey = parsePaseoThreadKey(thread.key);
+          const rawProv = String(thread.meta?.provider ?? "").trim().toLowerCase();
+          const curProv = rawProv.split("/")[0] || null;
+          const curMod = String(thread.meta?.model ?? "").trim().toLowerCase() || rawProv.split("/").slice(1).join("/").trim() || null;
+          if (parsedKey?.serverId && curProv && curMod) {
+            store.recordUnavailableModelRoute?.(parsedKey.serverId, curProv, curMod, {
+              observedAt: errorAtMs > 0 ? errorAtMs : null,
+              reason: errTextForLimit
+            });
+          }
+        }
         // The continuation this session already has (the persisted link,
         // read by id) owns its work: reused when busy, sleeping or itself
         // limited; when its state is unknown nothing is created and the
@@ -10959,6 +11045,17 @@ export class FleetSupervisor {
         if (linked.status !== "none") {
           const kept = await this.switchPaseoProvider(thread.key, { reason: failoverReason, linked });
           if (!kept?.ok) failoverAsks.push(this.failoverBlockedAsk(thread, kept?.detail));
+          failedOverKeys.add(thread.key);
+          autoAnsweredThreads.add(thread.key);
+          continue;
+        }
+        // Hard chain-hop cap: never allow an infinite failover ping-pong storm
+        // (e.g., two broken models oscillating every minute). After 2 automatic
+        // hops within 6h, stop spawning unless the owner explicitly approved
+        // continuing via "keep going" (`linked.approved === true`).
+        const chainInfo = store.failoverChainInfo?.(thread.key) ?? { recentHops: 0 };
+        if (chainInfo.recentHops >= 2 && linked.approved !== true) {
+          failoverAsks.push(this.failoverBlockedAsk(thread, `automatic failover stopped after ${chainInfo.recentHops} hops in 6h to prevent chat spam`));
           failedOverKeys.add(thread.key);
           autoAnsweredThreads.add(thread.key);
           continue;

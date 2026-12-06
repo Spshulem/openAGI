@@ -1955,18 +1955,31 @@ export function deriveGoalContract(
   const testflightOnly = goalChanged
     ? (!requiresPublicStoreReview && /\btestflight\b/i.test(intentForWorkflow))
     : Boolean(!requiresPublicStoreReview && (existingContract?.testflightOnly || /\btestflight\b/i.test(intentForWorkflow)));
+  const READ_ONLY_DIAGNOSTIC_TITLE_RE = /\(read[- ]only\)|^\[(?:committee|advisor)\]\s*.*\b(?:diagnos(?:is|e)|review|audit|investigat(?:e|ion))\b|\binventory\b[^.\n]{0,40}\bread[- ]only\b/i;
+  const titleImpliesReadOnly = READ_ONLY_DIAGNOSTIC_TITLE_RE.test(String(thread?.title ?? ""));
+  const ownerRequestedShippingInHistory = ownerTurns.some(
+    (t) => !NO_DEPLOY_APPROVED_RE.test(t.text) && !LOCAL_ONLY_OWNER_SCOPE_RE.test(t.text) && hasAffirmativeActionMatch(t.text, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+  );
+  const ownerExplicitlyRequestedShipping = goalChanged
+    ? ownerRequestedShippingInHistory
+    : Boolean(existingContract?.ownerExplicitlyRequestedShipping || ownerRequestedShippingInHistory);
+  const titleLocksReadOnly = titleImpliesReadOnly && !ownerExplicitlyRequestedShipping;
   let workflowKind = goalChanged ? null : (existingContract?.workflowKind ?? null);
+  if (titleLocksReadOnly && workflowKind === "ship_and_qa") {
+    workflowKind = "research_report";
+  }
   if (!workflowKind || workflowKind === "general") {
-    if (hasAffirmativeActionMatch(intentForWorkflow, STORE_SUBMISSION_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "store_submission";
+    if (titleLocksReadOnly) workflowKind = "research_report";
+    else if (hasAffirmativeActionMatch(intentForWorkflow, STORE_SUBMISSION_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "store_submission";
     else if (hasAffirmativeActionMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "ship_and_qa";
     else if (TRAINING_RE.test(intentForWorkflow)) workflowKind = "training_benchmark";
     else if (hasAffirmativeActionMatch(intentForWorkflow, SHIP_AND_QA_RE, WORKFLOW_PROHIBITED_PREFIX_RE)) workflowKind = "ship_and_qa";
     else if (pr || thread?.prRefs?.length || CODE_PR_RE.test(intentForWorkflow)) workflowKind = "code_pr";
     else if (RESEARCH_RE.test(intentForWorkflow)) workflowKind = "research_report";
     else workflowKind = "general";
-  } else if (workflowKind !== "store_submission" && followupAddsStoreSubmission) {
+  } else if (!titleLocksReadOnly && workflowKind !== "store_submission" && followupAddsStoreSubmission) {
     workflowKind = "store_submission";
-  } else if (workflowKind !== "ship_and_qa" && workflowKind !== "store_submission" && followupAddsShipping) {
+  } else if (!titleLocksReadOnly && workflowKind !== "ship_and_qa" && workflowKind !== "store_submission" && followupAddsShipping) {
     workflowKind = "ship_and_qa";
   }
 
@@ -1992,7 +2005,9 @@ export function deriveGoalContract(
     }
     : {
       localOnly: Boolean(existingContract.localOnly),
-      reportOnly: Boolean(existingContract.reportOnly),
+      reportOnly: existingContract.titleLockedReadOnly
+        ? Boolean(existingContract.ownerReportOnly)
+        : Boolean(existingContract.reportOnly),
       skipTests: Boolean(existingContract.skipTests),
       ownerStoppedContinuation: Boolean(existingContract.ownerStoppedContinuation),
       deployRevoked: Boolean(existingContract.deployRevoked),
@@ -2020,6 +2035,11 @@ export function deriveGoalContract(
       atMs: turn.atMs,
       prevDeployApprovedMs
     });
+  }
+  const ownerReportOnly = Boolean(scopeState.reportOnly);
+  const titleLockedReadOnly = Boolean(titleLocksReadOnly);
+  if (titleLockedReadOnly) {
+    scopeState = { ...scopeState, reportOnly: true };
   }
   const {
     localOnly,
@@ -2057,14 +2077,16 @@ export function deriveGoalContract(
       ? Boolean(requiresStagingDeploy || hasAffirmativeActionMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE))
       : Boolean(existingContract?.requiresStagingQa || requiresStagingDeploy || hasAffirmativeActionMatch(prodTargetScopeText, stagingQaTargetRe, WORKFLOW_PROHIBITED_PREFIX_RE)));
 
-  const requiresShipping = goalChanged
-    ? hasAffirmativeActionMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
-    : Boolean(
-      existingContract?.requiresShipping
-      || workflowKind === "ship_and_qa"
-      || hasAffirmativeActionMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
-      || followupAddsShipping
-    );
+  const requiresShipping = titleLocksReadOnly
+    ? false
+    : (goalChanged
+      ? hasAffirmativeActionMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+      : Boolean(
+        existingContract?.requiresShipping
+        || workflowKind === "ship_and_qa"
+        || hasAffirmativeActionMatch(intentForWorkflow, EXPLICIT_SHIPPING_RE, WORKFLOW_PROHIBITED_PREFIX_RE)
+        || followupAddsShipping
+      ));
   const prStageScopeText = [intentForWorkflow, freshOwnerScopeText].filter(Boolean).join("\n");
   const mergeExplicitlyProhibited = Boolean(
     freshOwnerScopeText
@@ -2712,6 +2734,7 @@ export function deriveGoalContract(
     storeSubmittedTargets,
     testflightOnly,
     requiresShipping,
+    ownerExplicitlyRequestedShipping,
     requiresPrOpen,
     requiresPrMerge,
     requiresDeploy,
@@ -2720,6 +2743,8 @@ export function deriveGoalContract(
     storeSubmissionPrHead,
     localOnly,
     reportOnly,
+    ownerReportOnly,
+    titleLockedReadOnly,
     skipTests,
     ownerStoppedContinuation,
     deployRevoked,
