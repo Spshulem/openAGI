@@ -485,11 +485,15 @@ export function findRelevantPrecedentHint(blockerText, precedents = [], { repo =
   let best = null;
   for (const item of precedents) {
     if (!item) continue;
+    // Never surface low-level tool-permission approvals (`allow CodexBash?` /
+    // `allow CodexMcpElicitation?`) as a "Past rule" on deployment or owner-blocker cards.
+    if (String(item.category ?? "").toLowerCase() === "prompt") continue;
     const answer = String(item.ownerRule ?? item.directive ?? item.answer ?? item.decision ?? item.reply ?? "").trim();
     const ask = String(item.patternSummary ?? item.ask ?? item.question ?? item.prompt ?? item.title ?? item.context ?? "").trim();
     if (!answer || answer.length < 6) continue;
-    // Skip bare one-word approvals like "Allow" / "yes" that carry no standing guidance.
+    // Skip bare one-word approvals like "Allow" / "yes" and noisy auto-recorded prompt rules.
     if (/^(?:allow|yes|ok|okay|got it|approve|merged|done|retry)$/i.test(answer)) continue;
+    if (/^Owner answered ["']?(?:allow|deny)["']? on:.*allow\s+Codex(?:Bash|Mcp|FileChange)/i.test(answer)) continue;
     const itemRepo = item.repo && item.repo !== "*" ? normalizeRepo(item.repo) : null;
     if (normRepo && itemRepo && itemRepo !== normRepo) continue;
     const hay = `${ask} ${answer}`.toLowerCase();

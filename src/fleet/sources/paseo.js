@@ -254,11 +254,44 @@ function extractPaseoPendingCard(agent) {
   };
 }
 
+function unwrapPaseoDoubleQuotedShellCommand(detailCmd, inputCmd) {
+  const detail = typeof detailCmd === "string" ? detailCmd : null;
+  if (!detail) return detailCmd ?? inputCmd ?? null;
+  if (typeof inputCmd !== "string" || !detail.includes("\\")) return detail;
+  // Paseo strips `/bin/bash -lc "..."` (or `bash -lc "..."` / `sh -lc "..."`)
+  // into `detail.command` without unescaping the outer double-quoted bash
+  // escapes (`\"`, `\\`). Recover the exact command bash executes ONLY when
+  // `detail` matches the literal inner substring verbatim AND stays strictly
+  // inside a single outer double-quoted bash string with zero unescaped quotes,
+  // zero expansion/history/newline characters (`$`, `` ` ``, `!`, `\n`, `\r`),
+  // and only `\"` / `\\` escapes.
+  const m = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z)?sh\s+-[a-z]*c\s+"([\s\S]*)"$/i.exec(inputCmd.trim());
+  if (!m || m[1] !== detail) return detail;
+  let out = "";
+  for (let i = 0; i < detail.length; i += 1) {
+    const ch = detail[i];
+    if (ch === "\\") {
+      if (i + 1 >= detail.length) return detail;
+      const next = detail[i + 1];
+      if (next !== "\"" && next !== "\\") return detail;
+      out += next;
+      i += 1;
+      continue;
+    }
+    if (ch === "\"" || ch === "$" || ch === "`" || ch === "!" || ch === "\n" || ch === "\r") {
+      return detail;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 function extractPaseoPendingPermission(agent) {
   const perms = Array.isArray(agent?.pendingPermissions) ? agent.pendingPermissions : [];
   const blocking = perms.find((p) => p && typeof p === "object" && p.kind !== "question");
   if (!blocking) return null;
-  const command = blocking.detail?.command ?? blocking.input?.command ?? blocking.input?.cmd ?? null;
+  const rawInputCmd = blocking.input?.command ?? blocking.input?.cmd ?? null;
+  const command = unwrapPaseoDoubleQuotedShellCommand(blocking.detail?.command ?? null, rawInputCmd);
   const filePath = blocking.detail?.filePath ?? blocking.input?.file_path ?? blocking.input?.path ?? null;
   return {
     id: blocking.id ? String(blocking.id) : null,
