@@ -10385,7 +10385,7 @@ export class FleetSupervisor {
     candidates.sort((a, b) => oldestCheckAt(a.runs) - oldestCheckAt(b.runs));
     let lookups = 0;
     for (const { item, route, runs } of candidates) {
-      let completedRun = null;
+      let chosen = null;
       for (const { repo, runId } of runs) {
         const cacheKey = `${repo.toLowerCase()}#${runId}`;
         const cached = this._workflowRunCache.get(cacheKey);
@@ -10402,35 +10402,33 @@ export class FleetSupervisor {
           // window so dead/inaccessible runs never starve later candidates.
           setBounded(this._workflowRunCache, cacheKey, { info: info ?? null, at: started }, 200);
         }
-        if (info?.status === "completed") {
-          completedRun = info;
-          break;
-        }
+        if (info?.status !== "completed") continue;
+        const conclusion = info.conclusion || "completed";
+        const workflowFactsKey = `wf:${info.repo.toLowerCase()}#${info.runId}:${conclusion}`;
+        const message = `GitHub Actions workflow run #${info.runId} on ${info.repo}${info.name ? ` (${info.name})` : ""} has finished with conclusion: ${conclusion} (${info.htmlUrl}). Check the run result and continue the next safe in-scope step, or if genuinely blocked on the owner, state the exact decision needed.`;
+        const messageHash = shortHash(message);
+        // Deduplicate completed-run wakeups per run/conclusion inside the loop
+        // so an already-announced run never hides a second completed run in the same reply.
+        const alreadyWokeForRun = (item.ledger?.nudges ?? []).some(
+          (entry) => entry?.playbook === "workflow-finished"
+            && entry?.status === "sent"
+            && (entry?.factsKey === workflowFactsKey || entry?.messageHash === messageHash)
+        );
+        if (alreadyWokeForRun || repeatsLastSend(item.thread, item.ledger, messageHash)) continue;
+        chosen = { info, conclusion, workflowFactsKey, message, messageHash };
+        break;
       }
-      if (!completedRun) continue;
-      const conclusion = completedRun.conclusion || "completed";
-      const workflowFactsKey = `wf:${completedRun.repo.toLowerCase()}#${completedRun.runId}:${conclusion}`;
-      const message = `GitHub Actions workflow run #${completedRun.runId} on ${completedRun.repo}${completedRun.name ? ` (${completedRun.name})` : ""} has finished with conclusion: ${conclusion} (${completedRun.htmlUrl}). Check the run result and continue the next safe in-scope step, or if genuinely blocked on the owner, state the exact decision needed.`;
-      const messageHash = shortHash(message);
-      // Deduplicate completed-run wakeups independently of subsequent agent
-      // replies (`repeatsLastSend` resets once the agent speaks again): each
-      // `(thread, repo#runId, conclusion)` transition may wake at most once.
-      const alreadyWokeForRun = (item.ledger?.nudges ?? []).some(
-        (entry) => entry?.playbook === "workflow-finished"
-          && entry?.status === "sent"
-          && (entry?.factsKey === workflowFactsKey || entry?.messageHash === messageHash)
-      );
-      if (alreadyWokeForRun || repeatsLastSend(item.thread, item.ledger, messageHash)) continue;
+      if (!chosen) continue;
       item.decision = {
         threadKey: item.thread.key,
         state: item.classified.state,
         action: "nudge",
         playbook: "workflow-finished",
         route,
-        reason: `workflow run #${completedRun.runId} on ${completedRun.repo} finished (${conclusion})`,
-        message,
-        messageHash,
-        factsKey: workflowFactsKey,
+        reason: `workflow run #${chosen.info.runId} on ${chosen.info.repo} finished (${chosen.conclusion})`,
+        message: chosen.message,
+        messageHash: chosen.messageHash,
+        factsKey: chosen.workflowFactsKey,
         progressMark: nudgeProgressMark(item.pr, null)
       };
     }

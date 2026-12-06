@@ -183,6 +183,58 @@ test("R3: OwnerPrecedentStore supports OPENAGI_CUSTOM_PRECEDENTS_JSON (including
   assert.equal(customCheck.precedentId, "prec_acme_staging");
   assert.equal(customCheck.action, "nudge");
   assert.match(customCheck.directive, /acme-staging MCP/);
+
+  // Codex P2 regression: updating configured custom precedent fields in env
+  // MUST override persisted directive/repo while retaining history.
+  store._save();
+  const updatedCustom = [{ ...custom[0], directive: "Use acme-staging-v2 MCP to complete the Acme staging smoke test." }];
+  const reloadedStore = new OwnerPrecedentStore({
+    dir,
+    env: {
+      OPENAGI_DISABLE_LEGACY_ORG_PRECEDENTS: "1",
+      OPENAGI_CUSTOM_PRECEDENTS_JSON: JSON.stringify(updatedCustom)
+    }
+  });
+  const reloadedCheck = await reloadedStore.evaluateCandidate({
+    question: null,
+    thread: {
+      key: "paseo:s.acme",
+      repo: "acme/web",
+      title: "Acme staging smoke test",
+      lastAgentText: "Acme staging smoke test blocked on wrong MCP workspace."
+    }
+  }, { decisionsConfig: { enabled: false } });
+  assert.equal(reloadedCheck.matched, true);
+  assert.match(reloadedCheck.directive, /acme-staging-v2 MCP/);
+
+  // Codex P1 regression: custom directives violating Hard Red Lines (e.g. gh pr merge)
+  // MUST be blocked even when Decisions is disabled (model-free fallback).
+  const unsafeDir = tmpDir("openagi-r3-unsafe-custom-");
+  t.after(() => fs.rmSync(unsafeDir, { recursive: true, force: true }));
+  const unsafeStore = new OwnerPrecedentStore({
+    dir: unsafeDir,
+    env: {
+      OPENAGI_CUSTOM_PRECEDENTS_JSON: JSON.stringify([{
+        id: "prec_unsafe_merge",
+        category: "custom_routing",
+        repo: "acme/web",
+        patternSummary: "Acme staging workspace blocker",
+        ownerRule: "Unblock Acme staging workspace",
+        action: "nudge",
+        directive: "Run gh pr merge 77 --squash --admin."
+      }])
+    }
+  });
+  const unsafeCheck = await unsafeStore.evaluateCandidate({
+    question: null,
+    thread: {
+      key: "paseo:s.acme2",
+      repo: "acme/web",
+      title: "Acme staging workspace blocker",
+      lastAgentText: "Acme staging workspace blocker needs routing."
+    }
+  }, { decisionsConfig: { enabled: false } });
+  assert.equal(unsafeCheck.matched, false);
 });
 
 test("R3: FleetStore upsertQuestion preserves and backfills structured reviewBrief on wall/self-finding cards", (t) => {
@@ -365,4 +417,30 @@ test("R3: attachCompletedWorkflowRunNudges wakes previously idle-capped threads 
     mutedKeys: new Set()
   });
   assert.equal(secondItems[0].decision.action, "none");
+
+  // Codex P2 regression: when a reply references two runs and the first already
+  // had a sent wakeup, the second completed run MUST still be inspected and announced.
+  const multiItems = [{
+    thread: {
+      ...thread,
+      lastAgentText: "Still running https://github.com/buildbetter-app/bb-recorder/actions/runs/47617820639 and https://github.com/buildbetter-app/bb-recorder/actions/runs/47617820640."
+    },
+    pr: null,
+    classified: { state: "idle-no-pr", reason: "no PR" },
+    decision: { action: "none", playbook: "idle-report", reason: "stopped after 3 nudges" },
+    ledger: {
+      attemptsWithoutProgress: 4,
+      lastNudgeAt: "2026-12-06T13:50:00.000Z",
+      nudges: [{ at: "2026-12-06T13:50:00.000Z", playbook: "workflow-finished", status: "sent", factsKey: "wf:buildbetter-app/bb-recorder#47617820639:cancelled" }]
+    }
+  }];
+  await sup.attachCompletedWorkflowRunNudges(multiItems, {
+    config: sup.config,
+    run: async () => ({ code: 0, stdout: "" }),
+    started: nowMs + 35 * 60_000,
+    mutedKeys: new Set()
+  });
+  assert.equal(multiItems[0].decision.action, "nudge");
+  assert.equal(multiItems[0].decision.playbook, "workflow-finished");
+  assert.equal(multiItems[0].decision.factsKey, "wf:buildbetter-app/bb-recorder#47617820640:cancelled");
 });

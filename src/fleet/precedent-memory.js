@@ -1019,6 +1019,7 @@ export class OwnerPrecedentStore {
     const raw = readJsonFile(this.file, null);
     const saved = Array.isArray(raw?.precedents) ? raw.precedents : [];
     const byId = new Map();
+    const customById = new Map(this.customPrecedents.filter((p) => p?.id).map((p) => [p.id, p]));
     const builtins = [
       ...BUILTIN_OWNER_PRECEDENTS.filter((p) => this.includeLegacyOrgPrecedents || p.id !== "prec_appfolio_staging_mcp"),
       ...this.customPrecedents
@@ -1031,17 +1032,18 @@ export class OwnerPrecedentStore {
       if (!item || typeof item !== "object" || typeof item.id !== "string") continue;
       if (!this.includeLegacyOrgPrecedents && item.id === "prec_appfolio_staging_mcp") continue;
       const existing = byId.get(item.id);
+      const customSeed = customById.get(item.id) ?? null;
       byId.set(item.id, {
         ...(existing ?? {}),
         id: clampText(item.id, 80),
-        category: clampText(item.category || existing?.category || "owner_decision", 60),
-        repo: clampText(item.repo || existing?.repo || "*", 120),
-        project: clampText(item.project || existing?.project || "*", 80),
-        patternSummary: clampText(redactSecrets(item.patternSummary || existing?.patternSummary || ""), 360),
-        ownerRule: clampText(redactSecrets(item.ownerRule || existing?.ownerRule || ""), 360),
-        action: item.action === "nudge" ? "nudge" : "answer",
-        answer: item.answer ? clampText(redactSecrets(item.answer), 120) : null,
-        directive: item.directive ? clampText(redactSecrets(item.directive), 600) : null,
+        category: clampText(customSeed?.category || item.category || existing?.category || "owner_decision", 60),
+        repo: clampText(customSeed?.repo || item.repo || existing?.repo || "*", 120),
+        project: clampText(customSeed?.project || item.project || existing?.project || "*", 80),
+        patternSummary: clampText(redactSecrets(customSeed?.patternSummary || item.patternSummary || existing?.patternSummary || ""), 360),
+        ownerRule: clampText(redactSecrets(customSeed?.ownerRule || item.ownerRule || existing?.ownerRule || ""), 360),
+        action: (customSeed ? customSeed.action : item.action) === "nudge" ? "nudge" : "answer",
+        answer: (customSeed ? customSeed.answer : item.answer) ? clampText(redactSecrets(customSeed ? customSeed.answer : item.answer), 120) : null,
+        directive: (customSeed ? customSeed.directive : item.directive) ? clampText(redactSecrets(customSeed ? customSeed.directive : item.directive), 600) : null,
         approvalCount: Number.isInteger(item.approvalCount) ? Math.max(0, item.approvalCount) : (existing?.approvalCount ?? 1),
         approvalTimestamps: Array.isArray(item.approvalTimestamps)
           ? item.approvalTimestamps.filter((ts) => typeof ts === "string" && Number.isFinite(Date.parse(ts))).slice(-20)
@@ -1447,6 +1449,15 @@ export class OwnerPrecedentStore {
       const customNudges = this.state.precedents
         .filter((p) => customIds.has(p.id) && p.action === "nudge" && p.directive && (p.vetoCount ?? 0) === 0)
         .filter((p) => p.repo === "*" || (repoForCustom && p.repo.toLowerCase() === repoForCustom))
+        // Screen the configured directive itself against Hard Red Lines before
+        // either the model-backed or model-free fallback branch can approve it.
+        .filter((p) => !checkHardRedLine({
+          kind: "nudge",
+          title: p.patternSummary,
+          body: p.ownerRule,
+          command: p.directive,
+          askContext: p.directive
+        }).blocked)
         .map((p) => ({
           precedent: p,
           lexScore: lexicalSimilarity(hay, `${p.patternSummary} ${p.ownerRule}`)
