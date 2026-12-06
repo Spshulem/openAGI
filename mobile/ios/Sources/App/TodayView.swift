@@ -65,7 +65,8 @@ struct TodayView: View {
                         Label("Main connection needs attention", systemImage: "exclamationmark.icloud")
                         Text(issue.message).foregroundStyle(.secondary)
                         Button("Connection Settings") { settingsShown = true }
-                        Button("Retry") { Task { await model.refreshData() } }
+                        Button("Retry", systemImage: "arrow.clockwise") { Task { await model.refreshData() } }
+                            .foregroundStyle(Theme.live)
                     }
                 } else if OfflineBanner.isShown(for: model) {
                     Section { OfflineBanner() }

@@ -205,6 +205,12 @@ struct ChatConversationView: View {
     @State private var voiceNote: String?
     @FocusState private var composerFocused: Bool
     @FocusState private var queuedEditFocused: Bool
+    // The queue tray: folded to one line, or open (and then capped, so it
+    // never pushes the conversation and the composer off screen). Nil: the
+    // default for its length (open for one or two, folded for more).
+    @State private var queueOpen: Bool?
+    @State private var queueContentHeight: CGFloat = 0
+    @ScaledMetric(relativeTo: .footnote) private var queueMaxHeight: CGFloat = 200
     // Observed so the composer's busy line follows Settings at once.
     @AppStorage(BusySendBehavior.defaultsKey) private var busySendPreference = BusySendBehavior.default.rawValue
     @Environment(\.layoutDirection) private var layoutDirection
@@ -301,7 +307,10 @@ struct ChatConversationView: View {
                 messageScroll(width: geometry.size.width)
             }
         }
-        .frame(maxWidth: 600)
+        // Lines meet the edges of the pane (a reply on the left, your
+        // message on the right) on phones and the Duo; only a very wide
+        // window keeps a centered reading column.
+        .frame(maxWidth: ChatColumn.maxWidth)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Short histories may not scroll far enough to dismiss the keyboard.
         // A normal tap keeps the draft and restores the system navigation.
@@ -321,7 +330,8 @@ struct ChatConversationView: View {
                       ? "Connect to your main again in Settings to load chat history."
                       : "Couldn't load chat history. Saved messages are still available.",
                       systemImage: "exclamationmark.bubble")
-                Button("Retry") { Task { await conversation.refresh() } }
+                Button("Retry", systemImage: "arrow.clockwise") { Task { await conversation.refresh() } }
+                    .foregroundStyle(Theme.live)
                     .disabled(conversation.isRefreshingHistory)
             }
             .font(.footnote)
@@ -700,8 +710,10 @@ struct ChatConversationView: View {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let status = conversation.turnStatus(now: context.date)
                 if status.isActive && !conversation.isStreamingHere {
+                    // Left-aligned with the conversation, not centered.
                     ChatTurnStatusLine(status: status)
                         .padding(.horizontal, 14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             if !conversation.queuedSubmissions.isEmpty { queuedSubmissionsTray }
@@ -865,25 +877,62 @@ struct ChatConversationView: View {
     // and Remove. The status line says only what main confirmed.
     private var queuedSubmissionsTray: some View {
         let items = conversation.queuedSubmissions
+        let editing = conversation.editingQueuedID != nil
+        let open = ChatQueueTray.isOpen(choice: queueOpen, count: items.count, editing: editing)
         return VStack(alignment: .leading, spacing: 6) {
-            Text(conversation.editingQueuedID != nil && items.first?.id == conversation.editingQueuedID
-                 ? "Queued (\(items.count)) · waiting for your edit" : "Queued (\(items.count))")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.muted)
-                .accessibilityAddTraits(.isHeader)
-            if let running = conversation.hubRunning, running.mine != true {
-                Text("Running now from \(running.source?.name ?? "another device"): \(running.text)")
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
-                    .lineLimit(2)
-                    .accessibilityIdentifier("chat-queue-running")
-            }
-            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                if conversation.editingQueuedID == item.id {
-                    queuedEditor(item)
-                } else {
-                    queuedRow(item, position: index + 1, of: items.count)
+            Button {
+                withAnimation(.snappy(duration: 0.2)) { queueOpen = !open }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "clock").font(.footnote).foregroundStyle(Theme.live)
+                    Text(ChatQueueTray.title(count: items.count, editing: editing && items.first?.id == conversation.editingQueuedID))
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Theme.ink)
+                    if !open, let next = items.first {
+                        Text(next.text)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.up")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                        .rotationEffect(.degrees(open ? 0 : 180))
                 }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(editing)
+            .accessibilityLabel(ChatQueueTray.title(count: items.count, editing: false))
+            .accessibilityValue(open ? "Shown" : "Hidden")
+            .accessibilityHint(open ? "Folds the queue" : "Shows each queued message")
+            .accessibilityIdentifier("chat-queue-toggle")
+            if open {
+                if let running = conversation.hubRunning, running.mine != true {
+                    Text("Running now from \(running.source?.name ?? "another device"): \(running.text)")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(2)
+                        .accessibilityIdentifier("chat-queue-running")
+                }
+                // Capped and scrolling: the conversation and the composer
+                // always keep their room.
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            if conversation.editingQueuedID == item.id {
+                                queuedEditor(item)
+                            } else {
+                                queuedRow(item, position: index + 1, of: items.count)
+                            }
+                        }
+                    }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { queueContentHeight = $0 }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: min(max(queueContentHeight, 1), queueMaxHeight))
             }
         }
         .padding(.horizontal, 14)
@@ -904,7 +953,7 @@ struct ChatConversationView: View {
                 .foregroundStyle(Theme.live)
                 .accessibilityHidden(true)
                 Text(item.text)
-                    .font(Theme.Typography.caption)
+                    .font(.footnote)
                     .foregroundStyle(Theme.ink)
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -915,10 +964,12 @@ struct ChatConversationView: View {
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
                 }
-                Button("Edit") {
+                Button {
                     if conversation.beginEditingQueued(id: item.id) { queuedEditFocused = true }
+                } label: {
+                    Text("Edit").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                 }
-                .font(.caption.weight(.semibold))
+                .font(.footnote.weight(.semibold))
                 .foregroundStyle(Theme.live)
                 .buttonStyle(.plain)
                 .disabled(conversation.editingQueuedID != nil || item.origin?.heldBy != nil)
@@ -928,6 +979,7 @@ struct ChatConversationView: View {
                     Task { await conversation.sendQueuedNow(id: item.id) }
                 } label: {
                     Image(systemName: "arrow.up.circle.fill").font(.body)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(canSendNow ? Theme.live : Theme.muted)
@@ -939,8 +991,9 @@ struct ChatConversationView: View {
                     conversation.removeQueuedSubmission(id: item.id)
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.caption)
+                        .font(.body)
                         .foregroundStyle(Theme.muted)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(item.origin?.heldBy != nil)
@@ -1488,6 +1541,7 @@ struct ChatWorkingLine: View {
 // do and why. Review opens the same detail the Inbox uses, where Approve and
 // Deny live with their full result handling.
 struct ChatApprovalCard: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let action: PendingAction
     let onReview: () -> Void
     var onHide: () -> Void = {}
@@ -1504,20 +1558,23 @@ struct ChatApprovalCard: View {
                 Text(reason)
                     .font(Theme.Typography.secondary)
                     .foregroundStyle(Theme.muted)
-                    .lineLimit(5)
+                    // At accessibility sizes five lines cut the context
+                    // before Review; there it reads in full.
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 5)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             // Two equal pills, the decision on the trailing side. Hide only
             // puts the card away here; the approval waits in the Inbox.
             HStack(spacing: Theme.Spacing.x3) {
                 Button(action: onHide) {
-                    Text("Hide").font(.body.weight(.semibold)).frame(maxWidth: .infinity, minHeight: 48)
+                    Text("Hide").font(.body.weight(.semibold)).padding(.vertical, 6).frame(maxWidth: .infinity, minHeight: 48)
                         .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: 1))
                         .contentShape(Capsule())
                 }
                 .foregroundStyle(Theme.ink)
                 .accessibilityIdentifier("chat-approval-hide-\(action.id)")
                 Button(action: onReview) {
-                    Text("Review").font(.body.weight(.semibold)).frame(maxWidth: .infinity, minHeight: 48)
+                    Text("Review").font(.body.weight(.semibold)).padding(.vertical, 6).frame(maxWidth: .infinity, minHeight: 48)
                         .foregroundStyle(Color(uiColor: .systemBackground))
                         .background(Theme.ink, in: Capsule())
                         .contentShape(Capsule())
@@ -1582,7 +1639,10 @@ private struct IntrinsicBubbleLayout: Layout {
         guard let content = subviews.first else { return .zero }
         let width = min(maxWidth, proposal.width ?? maxWidth, content.sizeThatFits(.unspecified).width)
         let size = content.sizeThatFits(.init(width: width, height: nil))
-        return CGSize(width: width, height: size.height)
+        // The bubble's own size: a message that wraps is narrower than the
+        // cap, and reporting the cap left the bubble at the box's leading
+        // edge, short of the right edge (it looked centered).
+        return CGSize(width: min(width, size.width), height: size.height)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {

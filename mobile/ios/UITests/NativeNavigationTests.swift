@@ -475,6 +475,46 @@ final class NativeNavigationTests: XCTestCase {
         capture("redesign-chat-working", app: app)
     }
 
+    func testEveryUserMessageMeetsTheRightEdgeEvenWhenItWraps() {
+        let app = launch()
+        tab(app, "Chat")
+        XCTAssertTrue(app.staticTexts["Earlier synthetic answer"].waitForExistence(timeout: 10))
+        let composer = app.textFields["chat-composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        composer.tap()
+        composer.typeText("A synthetic question long enough to wrap onto a second line in its bubble")
+        app.buttons["chat-send"].tap()
+        XCTAssertTrue(app.staticTexts["Synthetic reply"].waitForExistence(timeout: 10))
+        let bubbles = app.descendants(matching: .any).matching(identifier: "chat-bubble-user").allElementsBoundByIndex.filter(\.exists)
+        XCTAssertGreaterThanOrEqual(bubbles.count, 2)
+        let edges = bubbles.map(\.frame.maxX)
+        XCTAssertLessThan((edges.max() ?? 0) - (edges.min() ?? 0), 2,
+                          "a wrapped message ends at the same right edge as a one-line one: \(edges)")
+        XCTAssertGreaterThan(bubbles.last?.frame.height ?? 0, bubbles.first?.frame.height ?? 0, "the new one wrapped")
+        capture("user-bubbles-right-edge", app: app)
+    }
+
+    func testALongQueueFoldsAndNeverHidesTheComposer() {
+        let app = launch(["--ui-queue-chat"])
+        tab(app, "Chat")
+        let toggle = app.buttons["chat-queue-toggle"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 15), "the queue has one header row")
+        XCTAssertTrue(toggle.label.hasPrefix("Queued ("), toggle.label)
+        XCTAssertEqual(toggle.value as? String, "Hidden", "a long queue starts folded")
+        XCTAssertGreaterThanOrEqual(toggle.frame.height, 44)
+        let composer = app.textFields["chat-composer"].firstMatch
+        XCTAssertTrue(composer.exists && composer.isHittable, "the composer stays reachable")
+        capture("queue-folded", app: app)
+        toggle.tap()
+        XCTAssertEqual(toggle.value as? String, "Shown")
+        XCTAssertTrue(app.staticTexts.matching(identifier: "chat-queued-text").firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(composer.isHittable, "open, the queue scrolls inside its cap; the composer stays reachable")
+        XCTAssertLessThan(element(app, "chat-queue").frame.height, app.windows.firstMatch.frame.height * 0.6)
+        capture("queue-open", app: app)
+        toggle.tap()
+        XCTAssertEqual(toggle.value as? String, "Hidden", "and folds again")
+    }
+
     func testQueuedMessagesEditInPlaceAndSendNowSaysWhatMainConfirmed() {
         let app = launch(["--ui-chat-working"])
         tab(app, "Chat")
