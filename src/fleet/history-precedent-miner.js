@@ -609,6 +609,9 @@ export function mineOwnerDecisionHistory({ dataDir = null, store = null } = {}) 
     const kind = String(rec.kind ?? "").toLowerCase();
     const playbook = String(rec.playbook ?? "").toLowerCase();
     const status = String(rec.status ?? "").toLowerCase();
+    const by = String(rec.by ?? "").toLowerCase();
+    // Never count unattended supervisor auto-merges as owner approvals.
+    if (by === "supervisor" || playbook.startsWith("auto-")) return;
     if ((kind === "pr-admin-merge" || playbook.includes("admin-merge")) && status === "done") {
       const key = rec.prRef || rec.questionId || rec.threadKey || rec.id;
       recordApproval(key, `Admin merged ${rec.prRef ?? key}`);

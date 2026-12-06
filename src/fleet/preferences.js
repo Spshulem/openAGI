@@ -735,7 +735,11 @@ export function applyPreferencePatch(rawPrefs, patch = {}, { now = Date.now() } 
       return prefs;
     }
     if (choice === "veto:auto_admin_when_green") {
-      prefs.mergePolicy = "admin_when_owner_approves";
+      // Only downgrade if auto_admin_when_green is currently active; never
+      // promote manual_confirm into admin_when_owner_approves via a veto.
+      if (prefs.mergePolicy === "auto_admin_when_green") {
+        prefs.mergePolicy = "admin_when_owner_approves";
+      }
       const waiver = prefs.streaks.adminMergeReviewWaiver ?? { approvals: 0, vetoes: 0, seenKeys: [] };
       waiver.approvals = 0;
       waiver.vetoes += 1;
