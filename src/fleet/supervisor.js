@@ -10482,6 +10482,22 @@ export class FleetSupervisor {
       const lastAgentMs = Date.parse(thread.lastAgentAt ?? thread.lastActivityAt ?? "") || 0;
       const latestActivityMs = Math.max(lastAgentMs, Date.parse(thread.lastActivityAt ?? "") || 0);
       if (latestActivityMs > 0 && started - latestActivityMs < config.limits.idleBeforeNudgeMs) continue;
+      // Preserve acknowledged unconfirmed-delivery holds until new thread activity arrives.
+      const undelivered = ledger?.undelivered;
+      const undeliveredLastMs = Date.parse(undelivered?.lastAt ?? "") || 0;
+      if (
+        undelivered?.ackedAt
+        && /both unconfirmed; held, no automatic resend/i.test(String(undelivered.reason ?? ""))
+        && !(latestActivityMs > undeliveredLastMs)
+      ) {
+        continue;
+      }
+      // Never continue an older agent report after a newer non-supervisor owner turn.
+      const rawLastUser = String(thread.lastUserText ?? "").trimStart();
+      const lastOwnerMsgMs = rawLastUser && !rawLastUser.startsWith(SUPERVISOR_PREFIX)
+        ? (Date.parse(thread.lastUserAt ?? "") || 0)
+        : 0;
+      if (lastOwnerMsgMs > 0 && lastAgentMs > 0 && lastOwnerMsgMs > lastAgentMs + 1000) continue;
       const lastSentNudgeMs = Math.max(
         0,
         ...(ledger?.nudges ?? [])

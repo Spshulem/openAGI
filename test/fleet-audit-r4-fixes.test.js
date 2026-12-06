@@ -394,24 +394,42 @@ test("R4: attachOpenEndedMinedHabits honors ActiveWork permissions, attaches goa
     permittedNudges: "resume_owner"
   });
 
-  // 5 eligible threads (t1..t5) + t0 (permittedNudges=none) + tWait (same-thread judge wait) + tAsk (same-thread ask-user) + tFresh (recent agent activity < idleBeforeNudgeMs)
+  // 5 eligible threads (t1..t5) + t0 (permittedNudges=none) + tWait (same-thread judge wait) + tAsk (same-thread ask-user) + tFresh (recent agent activity < idleBeforeNudgeMs) + tHeld (acked unconfirmed hold) + tUnanswered (newer owner turn unanswered)
   const tWait = makeItem(99);
   const tFresh = makeItem(98);
   const tAsk = makeItem(97);
+  const tHeld = makeItem(96);
+  const tUnanswered = makeItem(95);
   tFresh.thread.lastAgentAt = new Date(nowMs - 1000).toISOString();
   tFresh.thread.lastActivityAt = new Date(nowMs - 1000).toISOString();
-  const items = [makeItem(0), tWait, tFresh, tAsk, makeItem(1), makeItem(2), makeItem(3), makeItem(4), makeItem(5)];
+  tUnanswered.thread.lastUserAt = "2026-12-06T16:00:00.000Z";
+  tUnanswered.thread.lastUserText = "Actually switch to implementing dark mode instead.";
+  sup.store.state.ledger[tHeld.thread.key] = {
+    attemptsWithoutProgress: 0,
+    lastNudgeAt: "2026-12-06T15:30:00.000Z",
+    nudges: [],
+    undelivered: {
+      count: 3,
+      since: "2026-12-06T14:30:00.000Z",
+      lastAt: "2026-12-06T15:30:00.000Z",
+      ackedAt: "2026-12-06T15:35:00.000Z",
+      reason: "Previous delivery and its one status check are both unconfirmed; held, no automatic resend"
+    }
+  };
+  const items = [makeItem(0), tWait, tFresh, tAsk, tHeld, tUnanswered, makeItem(1), makeItem(2), makeItem(3), makeItem(4), makeItem(5)];
   const decisions = [
     { threadKey: tWait.thread.key, action: "wait", judgeOutcome: "wait", reason: "judge: wait" },
     { threadKey: tAsk.thread.key, action: "ask-user", question: { kind: "agent-ask", title: "Need owner call" } }
   ];
 
-  // First pass evaluates 4 of 5 eligible (t1..t4); skips t0 (none), tWait (judge wait), tAsk (ask-user), and tFresh (idleBeforeNudgeMs)!
+  // First pass evaluates 4 of 5 eligible (t1..t4); skips all guarded threads!
   await sup.attachOpenEndedMinedHabits({ items, decisions, started: nowMs, config: sup.config });
   assert.ok(!evaluatedTitles.includes("Thread 0"), "permittedNudges=none must be skipped");
   assert.ok(!evaluatedTitles.includes("Thread 99"), "judge-wait thread must be skipped without throwing");
   assert.ok(!evaluatedTitles.includes("Thread 98"), "freshly idle thread within idleBeforeNudgeMs must be skipped");
   assert.ok(!evaluatedTitles.includes("Thread 97"), "same-thread ask-user must be skipped");
+  assert.ok(!evaluatedTitles.includes("Thread 96"), "acked unconfirmed-delivery hold must be skipped");
+  assert.ok(!evaluatedTitles.includes("Thread 95"), "unanswered newer owner turn must be skipped");
   assert.equal(evaluatedTitles.length, 4);
 
   // Second pass rotates to least-recently-evaluated Thread 5 and emits nudge with goalBinding + precedentMeta!
