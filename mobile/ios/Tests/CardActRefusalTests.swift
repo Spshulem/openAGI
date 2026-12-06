@@ -192,8 +192,8 @@ final class CardActRefusalTests: XCTestCase {
             decision: .init(
                 question: "Authorize merge after Nikhil approves PR #11137?",
                 options: [
-                    .init(label: "Authorize after approval", value: "authorize after approval", consequence: nil, recommended: true, adminBypass: false),
-                    .init(label: "Hold merge", value: "hold merge", consequence: nil, recommended: false, adminBypass: false)
+                    .init(value: "authorize after approval", label: "Authorize after approval", consequence: nil, recommended: true, adminBypass: false),
+                    .init(value: "hold merge", label: "Hold merge", consequence: nil, recommended: false, adminBypass: false)
                 ],
                 unknown: false
             ),
