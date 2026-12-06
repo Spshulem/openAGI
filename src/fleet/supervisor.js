@@ -10435,6 +10435,85 @@ export class FleetSupervisor {
     }
   }
 
+  // Semantically matches idle, un-nudged sessions against open-ended habits
+  // discovered from chat history (`source: "chat_history_miner_open"`) via
+  // `/v1/decisions`, feeding any match into the post-goal `decisionsGate` pass.
+  async attachOpenEndedMinedHabits({ items = [], decisions = [], prs = new Map(), started = this.now(), config = this.config } = {}) {
+    if (this.mode !== "auto" || this.modelBudgetPause()) return;
+    const hasOpenHabits = this.historyMiner.listHabits().some(
+      (h) => h && h.source === "chat_history_miner_open" && !h.advisoryOnly && h.action === "nudge" && h.directive
+    );
+    if (!hasOpenHabits) return;
+    const store = this.store;
+    const ownerAnswered = this.ownerAnswerThreads(started);
+    const MAX_PER_TICK = 4;
+    let evaluated = 0;
+    for (const item of items) {
+      if (evaluated >= MAX_PER_TICK) break;
+      const thread = item?.thread;
+      if (!thread?.key || thread.archived || thread.watchOnly || isWatchOnlyThread(thread, config)) continue;
+      if (!allowsAutonomousPaseoAction(thread, config)) continue;
+      if (!["idle-no-pr", "done"].includes(item?.classified?.state)) continue;
+      if (thread.agentStatus !== "idle" || thread.meta?.pendingPermission || thread.meta?.pendingCard || thread.meta?.blockedOnOwner === true) continue;
+      if (deliberateStop(thread)) continue;
+      if (ownerAnswered.has(thread.key)) continue;
+      if (decisions.some((d) => d.threadKey === thread.key && (SENDING.has(d.action) || isJudgeOrGateWait(d)))) continue;
+      if (store.mutedUntil(thread.key)) continue;
+      if (ownerActiveUntil(thread, config.limits, started)) continue;
+      const ledger = store.ledgerFor(thread.key);
+      if (ownerDrivenUntil({ thread, limits: config.limits, now: started, ledger })) continue;
+      if (isOwnerHoldActive(ledger)) continue;
+      const lastNudgeMs = Math.max(
+        Date.parse(ledger?.lastNudgeAt ?? "") || 0,
+        Date.parse(ledger?.nudges?.at(-1)?.at ?? "") || 0
+      );
+      const lastAgentMs = Date.parse(thread.lastAgentAt ?? thread.lastActivityAt ?? "") || 0;
+      const lastSentNudgeMs = Math.max(
+        0,
+        ...(ledger?.nudges ?? [])
+          .filter((e) => e?.status === "sent")
+          .map((e) => Date.parse(e.at ?? "") || 0)
+      );
+      if (lastSentNudgeMs > 0 && lastSentNudgeMs > lastAgentMs && started - lastSentNudgeMs < 60 * MIN) continue;
+      if (started - lastNudgeMs < config.limits.nudgeCooldownMs) continue;
+      if ((ledger?.attemptsWithoutProgress ?? 0) >= config.limits.maxNudgesWithoutProgress) continue;
+      const contract = this.goalContracts.get(thread.key) ?? null;
+      if (contract && (contract.autoContinue === false || contract.ownerStoppedContinuation === true || contract.reportOnly === true || contract.status === "verified_done" || contract.status === "blocked_on_owner")) continue;
+      const route = chooseRoute(thread, "auto", this.lastDelivery);
+      if (!route) continue;
+      const prRef = thread.prRefs?.[0] ?? null;
+      const pr = item?.pr ?? (prRef ? prs.get(prRef) ?? null : null);
+      const activeGoal = this.activeWork.findActiveGoalForThread(thread.key, pr?.ref ?? prRef);
+      if (activeGoal?.awaitingFollowup === true) continue;
+      evaluated += 1;
+      const matched = await this.historyMiner.matchHabitForThreadWithDecisions(thread, {
+        precedentStore: this.precedentMemory,
+        contract,
+        activeGoal,
+        pr,
+        decisionsConfig: config.decisions,
+        env: this.deps.env ?? process.env,
+        fetchImpl: this.deps.decisionsFetch ?? this.deps.fetchImpl,
+        meter: (record) => this.usage.model("decisions:miner", record),
+        modelPaused: Boolean(this.modelBudgetPause())
+      });
+      if (!matched?.matched || !matched.directive || matched.source !== "chat_history_miner_open") continue;
+      const messageHash = shortHash(matched.directive);
+      if (repeatsLastSend(thread, ledger, messageHash)) continue;
+      decisions.push({
+        threadKey: thread.key,
+        state: item.classified.state,
+        action: "nudge",
+        playbook: `precedent:${matched.precedentId}`,
+        route,
+        reason: matched.summary,
+        message: matched.directive,
+        messageHash,
+        progressMark: nudgeProgressMark(pr, null)
+      });
+    }
+  }
+
   // The judge reads the chat before an automatic nudge goes out: send its
   // message, wait, or ask the owner. Only in Auto, only for the playbooks
   // in JUDGED_PLAYBOOKS, and never for a limit or error resume (those stay
@@ -11665,6 +11744,7 @@ export class FleetSupervisor {
         }
       }
       this.processGoalCompletionContracts({ items, decisions, asks, askedThreadKeys, prs, started, config, indexedSessionsByKey });
+      await this.attachOpenEndedMinedHabits({ items, decisions, prs, started, config });
     } catch { /* goal-contract verification never blocks tick */ }
     // Verify post-judge regex-generated goal/habit continuations through the
     // lightweight batched `/v1/decisions` gate when enabled, relying on the

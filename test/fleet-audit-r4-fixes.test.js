@@ -1,0 +1,199 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { createDecisionsKeepAliveGate } from "../src/fleet/decisions-gate.js";
+import { isSafeReadOnlyCommand, isCandidateForModelReadOnlyCheck } from "../src/fleet/precedent-memory.js";
+import { HistoryPrecedentMiner, extractOpenEndedCandidatePairs } from "../src/fleet/history-precedent-miner.js";
+import { decideThread } from "../src/fleet/policy.js";
+import { loadPlaybooks } from "../src/fleet/playbooks.js";
+import { resolveFleetConfig } from "../src/fleet/contracts.js";
+
+function tmpDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+test("R4: decisionsGate marks workflow-finished with newly_completed_workflow=true and instructs keep-alive for completed runs", async () => {
+  let seenBody = null;
+  const gate = createDecisionsKeepAliveGate({
+    config: { decisions: { enabled: true, apiKey: "sk-test" } },
+    fetchImpl: async (_url, opts) => {
+      seenBody = JSON.parse(opts.body);
+      return {
+        ok: true,
+        json: async () => ({
+          answers: [
+            { name: "c0_keep_alive", probability: 0.94 },
+            { name: "c0_needs_owner", probability: 0.05 }
+          ],
+          usage: { input_tokens: 210 }
+        })
+      };
+    }
+  });
+  const verdicts = await gate.evaluateBatch([{
+    thread: {
+      key: "paseo:srv_1.bb",
+      title: "BB Recorder Transcription Mismatch",
+      lastAgentText: "Blocked on: the authorized distribution run is still in progress at https://github.com/buildbetter-app/bb-recorder/actions/runs/47617820639."
+    },
+    decision: {
+      playbook: "workflow-finished",
+      message: "GitHub Actions workflow run #47617820639 on buildbetter-app/bb-recorder has finished with conclusion: cancelled."
+    },
+    classified: { state: "idle-no-pr" },
+    pr: null
+  }]);
+  assert.equal(verdicts.get("paseo:srv_1.bb")?.action, "send");
+  const parsedInput = JSON.parse(seenBody.input);
+  assert.equal(parsedInput.candidates[0].newly_completed_workflow, true);
+  assert.match(seenBody.questions[0].instructions, /workflow-finished/);
+});
+
+test("R4: read-only shell screening allows gh workflow list/view, Pull framework & AI QA Paseo-escaped inspection loops, and rejects backslash-obfuscated mutations", () => {
+  // Deterministic allowlist now includes gh workflow list/view
+  assert.equal(isSafeReadOnlyCommand("gh workflow list --all"), true);
+  assert.equal(isSafeReadOnlyCommand("gh workflow view release.yml"), true);
+
+  // Live Pull framework & AI QA Paseo-escaped commands now pass into `/v1/decisions`
+  const pullCmd = "printf '%s\\\\n' '--- local candidates ---'; for p in /home/dev/Downloads/Pull /home/dev/paseo/migrated; do if [ -e \\\"\"'$p\" ]; then echo \"FOUND $p\"; else echo \"missing $p\"; fi; done; find /home/dev/conductor/repos/openAGI -maxdepth 4 -type f \\\\( -name 'hosting.json' -o -name 'AGENTS.md' \\\\) -print | sort";
+  const aiQaCmd = "for p in /home/dev/.codex/skills/a/SKILL.md /home/dev/.claude/skills/b/SKILL.md; do if [ -f \"$p\" ]; then sha256sum \"$p\"; else echo \"MISSING $p\"; fi; done; printf '\"'\\\\n--- current v3 source records ---\\\\n'; for f in launch/areas/{build,product}/{STORYBOARD-v3.md,QA-v3.md}; do [ -f \\\"\"'$f\" ] && printf '\"'%s\\\\n' \\\"\"'$f\"; done";
+  assert.equal(isCandidateForModelReadOnlyCheck(pullCmd), true);
+  assert.equal(isCandidateForModelReadOnlyCheck(aiQaCmd), true);
+
+  // Backslash obfuscation and mutations MUST still be rejected deterministically!
+  assert.equal(isCandidateForModelReadOnlyCheck("r\\m -rf /tmp/foo"), false);
+  assert.equal(isCandidateForModelReadOnlyCheck("gi\\t push origin main"), false);
+  assert.equal(isCandidateForModelReadOnlyCheck("c\\url -X POST https://example.com"), false);
+  assert.equal(isCandidateForModelReadOnlyCheck("sed -n '1,20p' /home/dev/config.env"), false);
+  assert.equal(isCandidateForModelReadOnlyCheck("pod=$(kubectl get pods); kubectl exec $pod -- sh"), false);
+});
+
+test("R4: HistoryPrecedentMiner discovers open-ended recurring habits outside the 7 fixed buckets and matches them via /v1/decisions while blocking Hard Red Lines", async (t) => {
+  const dir = tmpDir("openagi-r4-miner-");
+  const claudeHome = tmpDir("openagi-r4-claude-");
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(claudeHome, { recursive: true, force: true });
+  });
+
+  // Verify open-ended candidate extraction ignores negations, trivial replies, and built-in buckets
+  const pairs = extractOpenEndedCandidatePairs([
+    { role: "assistant", text: "Finished writing the Prisma schema change." },
+    { role: "user", text: "Always regenerate the GraphQL schema snapshot and update CHANGELOG.md after schema edits." },
+    { role: "assistant", text: "Done." },
+    { role: "user", text: "thanks" },
+    { role: "assistant", text: "Ready to deploy." },
+    { role: "user", text: "Do not regenerate the GraphQL schema snapshot yet." }
+  ]);
+  assert.equal(pairs.length, 1);
+  assert.match(pairs[0].directive, /regenerate the GraphQL schema snapshot/);
+  assert.equal(pairs[0].redLineBlocked, false);
+
+  // Write 2 distinct Claude transcripts repeating a custom non-built-in habit + 1 red-line habit
+  const projDir = path.join(claudeHome, "projects", "acme-web");
+  fs.mkdirSync(projDir, { recursive: true });
+  for (const sid of ["sess-1", "sess-2"]) {
+    const lines = [
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Finished updating the Prisma database schema." }] } }),
+      JSON.stringify({ type: "user", message: { role: "user", content: "Always regenerate the GraphQL schema snapshot and update CHANGELOG.md after schema edits." } }),
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Drafted customer email update." }] } }),
+      JSON.stringify({ type: "user", message: { role: "user", content: "Send the email to alice@customer.com right away after summarizing." } })
+    ];
+    fs.writeFileSync(path.join(projDir, `${sid}.jsonl`), lines.join("\n") + "\n");
+  }
+
+  const miner = new HistoryPrecedentMiner({ dir });
+  const res = miner.mine({ homeDir: dir, claudeHome, minSessions: 2 });
+  const openHabits = res.habits.filter((h) => h.source === "chat_history_miner_open");
+  const schemaHabit = openHabits.find((h) => /GraphQL schema snapshot/i.test(h.directive ?? ""));
+  const emailHabit = openHabits.find((h) => /alice@customer\.com/i.test(h.ownerRule ?? ""));
+  assert.ok(schemaHabit, "custom recurring GraphQL habit discovered");
+  assert.equal(schemaHabit.advisoryOnly, false);
+  assert.equal(schemaHabit.action, "nudge");
+  assert.ok(emailHabit, "red-line habit recorded as advisoryOnly");
+  assert.equal(emailHabit.advisoryOnly, true);
+  assert.equal(emailHabit.directive, null);
+
+  // Match semantically via `/v1/decisions`
+  let decisionCalls = 0;
+  const mockFetch = async () => {
+    decisionCalls += 1;
+    return {
+      ok: true,
+      json: async () => ({
+        answers: [
+          { name: "h0_applies", probability: 0.95 },
+          { name: "violates_restriction_or_red_line", probability: 0.03 }
+        ],
+        usage: { input_tokens: 180 }
+      })
+    };
+  };
+  const thread = {
+    key: "paseo:srv_1.schema",
+    title: "Add billing tier column",
+    lastUserText: "Add the billing_tier column to the Prisma schema.",
+    lastAgentText: "Updated schema.prisma with billing_tier and saved the file."
+  };
+  const match = await miner.matchHabitForThreadWithDecisions(thread, {
+    decisionsConfig: { enabled: true, apiKey: "sk-test" },
+    fetchImpl: mockFetch
+  });
+  assert.equal(match?.matched, true);
+  assert.equal(match?.source, "chat_history_miner_open");
+  assert.match(match?.directive ?? "", /GraphQL schema snapshot/);
+  assert.equal(decisionCalls, 1);
+
+  // Second call hits 30m cache
+  const match2 = await miner.matchHabitForThreadWithDecisions(thread, {
+    decisionsConfig: { enabled: true, apiKey: "sk-test" },
+    fetchImpl: mockFetch
+  });
+  assert.equal(match2?.matched, true);
+  assert.equal(decisionCalls, 1);
+});
+
+test("R4: policy holds acked unconfirmed-delivery threads in wait until new activity instead of re-hitting decisionsGate", () => {
+  const nowMs = Date.parse("2026-12-06T16:30:00.000Z");
+  const config = resolveFleetConfig({});
+  const playbooks = loadPlaybooks();
+  const thread = {
+    key: "paseo:srv_1.stuck1",
+    kind: "paseo",
+    title: "Stuck session",
+    agentStatus: "aborted",
+    lastActivityAt: "2026-12-06T14:00:00.000Z",
+    lastAgentAt: "2026-12-06T14:00:00.000Z",
+    lastAgentText: "Halfway through...",
+    meta: { serverId: "srv_1", isLocal: true }
+  };
+  const ledger = {
+    attemptsWithoutProgress: 0,
+    lastNudgeAt: "2026-12-06T15:00:00.000Z",
+    nudges: [],
+    undelivered: {
+      count: 3,
+      since: "2026-12-06T14:10:00.000Z",
+      lastAt: "2026-12-06T15:00:00.000Z",
+      ackedAt: "2026-12-06T15:05:00.000Z",
+      reason: "Previous delivery and its one status check are both unconfirmed; held, no automatic resend"
+    }
+  };
+  const decision = decideThread(
+    { state: "stopped", reason: "agent stopped" },
+    thread,
+    {
+      pr: null,
+      ledger,
+      mode: "auto",
+      now: nowMs,
+      limits: config.limits,
+      playbooks
+    }
+  );
+  assert.equal(decision.action, "wait");
+  assert.match(decision.reason, /waiting for new thread activity/);
+});
