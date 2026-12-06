@@ -90,9 +90,15 @@ function settingsFingerprint(agent) {
 function providerChoices(snapshot, agent) {
   const models = providerModelCatalog(snapshot, agent?.provider);
   const current = clean(agent?.model);
-  const modelChoices = models.map((item) => choice(item?.id, item?.label, {
-    ...(item?.isSelectable === false ? { selectable: false } : {})
-  })).filter(Boolean);
+  const modelChoices = models.map((item) => {
+    const thinkingOptions = Array.isArray(item?.thinkingOptions)
+      ? item.thinkingOptions.map((opt) => choice(opt?.id, opt?.label, opt?.description ? { description: clean(opt.description, 240) } : {})).filter(Boolean)
+      : [];
+    return choice(item?.id, item?.label, {
+      ...(item?.isSelectable === false ? { selectable: false } : {}),
+      ...(thinkingOptions.length ? { thinkingOptions } : {})
+    });
+  }).filter(Boolean);
   if (current && !modelChoices.some((item) => item.id === current)) modelChoices.unshift(choice(current, current, { selectable: false }));
   const selected = models.find((item) => String(item?.id) === current) ?? null;
   const effortOptions = (selected?.thinkingOptions ?? []).map((item) => choice(item?.id, item?.label, item?.description ? { description: clean(item.description, 240) } : {})).filter(Boolean);

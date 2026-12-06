@@ -2423,6 +2423,13 @@ test("unconfirmed-delivery hold asks owner on first block and ignores Paseo meta
   assert.equal(heldDecision.action, "wait");
   assert.match(heldDecision.reason, /waiting for new thread activity/i);
 
+  // A Paseo thread with NO recorded turn timestamps (null lastAgentAt/lastUserAt)
+  // still stays held under Paseo metadata updatedAt churn.
+  const noTurnsThread = { ...thread, lastAgentAt: null, lastAgentFullAt: null, lastUserAt: null, lastActivityAt: ago(1 * MIN) };
+  const heldNoTurns = run(noTurnsThread, { pr: null, ledger: ackedLedger }).decision;
+  assert.equal(heldNoTurns.action, "wait");
+  assert.match(heldNoTurns.reason, /waiting for new thread activity/i);
+
   // A genuine new owner or agent turn after streak.lastAt clears the hold.
   const resumedThread = { ...thread, lastUserAt: ago(1 * MIN) };
   const clearedDecision = run(resumedThread, { pr: null, ledger: ackedLedger }).decision;
@@ -2430,7 +2437,7 @@ test("unconfirmed-delivery hold asks owner on first block and ignores Paseo meta
   assert.doesNotMatch(clearedDecision.reason, /waiting for new thread activity/i);
 });
 
-test("backoffIntent escalates immediately once retry budget is exhausted instead of waiting another dead delay", () => {
+test("backoffIntent escalates immediately once retry budget is exhausted even inside cooldown", () => {
   const thread = makeThread({
     key: "paseo:srv_1.overloaded",
     kind: "paseo",
@@ -2440,13 +2447,14 @@ test("backoffIntent escalates immediately once retry budget is exhausted instead
     lastActivityAt: ago(1 * MIN),
     error: { kind: "overloaded", text: "503 Service Unavailable", resetAt: null }
   });
+  // Fresh lastNudgeAt inside resume.cooldown_min (12m) must still escalate immediately once exhausted.
   const exhaustedLedger = {
     nudges: [],
     attemptsWithoutProgress: 3,
-    lastNudgeAt: ago(20 * MIN),
+    lastNudgeAt: ago(2 * MIN),
     lastProgressMark: { head: HEAD, unresolved: null }
   };
   const decision = run(thread, { pr: null, ledger: exhaustedLedger }).decision;
-  assert.equal(decision.action, "ask-user", "exhausted overload retries should escalate immediately without another dead backoff wait");
+  assert.equal(decision.action, "ask-user", "exhausted overload retries should escalate immediately without waiting for cooldown or another backoff");
   assert.equal(decision.question.kind, "stuck");
 });

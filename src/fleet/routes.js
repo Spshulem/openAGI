@@ -1414,7 +1414,10 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             const result = await supervisor.paseoSessionSettings(threadKey);
             if (result?.ok) return ok({ settings: result.settings });
             const status = result?.status === "wrong-target" ? 409 : result?.status === "unavailable" ? 503 : 400;
-            return fail(status, result?.detail ?? "Paseo session settings could not be read.", { settings: result?.settings ?? null });
+            return fail(status, result?.detail ?? "Paseo session settings could not be read.", {
+              ...(result?.status ? { code: result.status } : {}),
+              settings: result?.settings ?? null
+            });
           }
           if (method !== "POST") return fail(405, "Use GET or POST.");
           const body = (await readObject(readBody)) ?? {};
@@ -1434,7 +1437,10 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             failed: 502,
             unconfirmed: 502
           }[result?.status] ?? 400;
-          return fail(status, result?.detail ?? "Paseo session settings were not applied.", { settings: result?.settings ?? null });
+          return fail(status, result?.detail ?? "Paseo session settings were not applied.", {
+            ...(result?.status ? { code: result.status } : {}),
+            settings: result?.settings ?? null
+          });
         }
         if (parts[2] === "transcript") {
           if (method !== "GET") return fail(405, "Use GET.");

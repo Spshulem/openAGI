@@ -1283,24 +1283,27 @@ export function registerFleetTools(registry, supervisor) {
         ].filter(Boolean).join(", ");
         return `Update Paseo session settings on ${args.name || args.key} (${args.key}): ${changes}`;
       },
-      handler: async (args, context) => {
+      handler: async (args = {}, context) => {
         if (context?.__confirmed !== true) throw new Error("Explicit approval is required.");
+        const normalized = args?.targetFingerprint
+          ? normalizeSessionSettingsArgs(args)
+          : await fleetSessionSettingsTarget(supervisor, args);
         const body = {
           confirmed: true,
-          ...(args.targetFingerprint ? { targetFingerprint: args.targetFingerprint } : {}),
-          ...(args.serviceTier ? { serviceTier: args.serviceTier } : {}),
-          ...(args.model ? { model: args.model } : {}),
-          ...(args.reasoningEffort ? { reasoningEffort: args.reasoningEffort } : {}),
-          ...(args.permissions ? { permissions: args.permissions } : {})
+          ...(normalized.targetFingerprint ? { targetFingerprint: normalized.targetFingerprint } : {}),
+          ...(normalized.serviceTier ? { serviceTier: normalized.serviceTier } : {}),
+          ...(normalized.model ? { model: normalized.model } : {}),
+          ...(normalized.reasoningEffort ? { reasoningEffort: normalized.reasoningEffort } : {}),
+          ...(normalized.permissions ? { permissions: normalized.permissions } : {})
         };
-        const res = await supervisor.updatePaseoSessionSettings(args.key, body);
+        const res = await supervisor.updatePaseoSessionSettings(normalized.key, body);
         if (!res?.ok) {
           throw new Error(`Could not update Paseo session settings (${res?.status ?? "blocked"}): ${clip(res?.detail ?? "unavailable", 240)}`);
         }
         return {
           ok: true,
           status: res.status ?? "applied",
-          key: args.key,
+          key: normalized.key,
           settings: res.settings ?? null,
           detail: res.detail ? clip(res.detail, 240) : null
         };
@@ -1805,24 +1808,34 @@ function resolveSessionSettingChoice(settingName, rawValue, choices) {
   throw new Error(`${settingName} "${clip(value, 80)}" is not supported by this Paseo session.${available ? ` Supported choices: ${available}.` : ""}`);
 }
 
-async function fleetSessionSettingsTarget(supervisor, args = {}) {
+function normalizeSessionSettingsArgs(args = {}) {
   const key = typeof args?.key === "string" ? args.key.trim() : "";
   if (!key.startsWith("paseo:")) throw new Error("Pass a Paseo session key (`paseo:<serverId>.<agentId>`).");
-  const rawPatch = {
+  const patch = {
     ...(typeof args.serviceTier === "string" && args.serviceTier.trim() ? { serviceTier: args.serviceTier.trim() } : {}),
     ...(typeof args.model === "string" && args.model.trim() ? { model: args.model.trim() } : {}),
     ...(typeof args.reasoningEffort === "string" && args.reasoningEffort.trim() ? { reasoningEffort: args.reasoningEffort.trim() } : {}),
     ...(typeof args.permissions === "string" && args.permissions.trim() ? { permissions: args.permissions.trim() } : {})
   };
-  if (Object.keys(rawPatch).length === 0) {
+  if (Object.keys(patch).length === 0) {
     throw new Error("Pass at least one setting to update: serviceTier, model, reasoningEffort, or permissions.");
   }
+  const targetFingerprint = typeof args.targetFingerprint === "string" && args.targetFingerprint.trim() ? args.targetFingerprint.trim() : null;
+  return {
+    key,
+    ...patch,
+    ...(targetFingerprint ? { targetFingerprint } : {})
+  };
+}
+
+async function fleetSessionSettingsTarget(supervisor, args = {}) {
+  const { key, targetFingerprint: callerFingerprint, ...rawPatch } = normalizeSessionSettingsArgs(args);
   const state = (() => {
     try { return readState(supervisor); } catch { return null; }
   })();
   const row = (state?.snapshot?.threads ?? []).find((item) => item?.key === key) ?? null;
   const name = clip(row?.title || row?.workspace || key, 80);
-  let targetFingerprint = typeof args.targetFingerprint === "string" && args.targetFingerprint.trim() ? args.targetFingerprint.trim() : null;
+  let targetFingerprint = callerFingerprint ?? null;
   const resolved = { ...rawPatch };
   if (typeof supervisor.paseoSessionSettings === "function") {
     const read = await supervisor.paseoSessionSettings(key);
@@ -1836,13 +1849,30 @@ async function fleetSessionSettingsTarget(supervisor, args = {}) {
     if (settings.status === "busy") {
       throw new Error("This Paseo session has an active turn running; wait for the turn to finish before changing settings.");
     }
-    for (const settingName of ["serviceTier", "model", "reasoningEffort", "permissions"]) {
+    for (const settingName of ["serviceTier", "model", "permissions"]) {
       if (!rawPatch[settingName]) continue;
-      if (settingName === "reasoningEffort" && rawPatch.model) continue;
       if (settings.unavailable?.[settingName]) {
         throw new Error(`${settingName} cannot be changed on this Paseo session: ${clip(settings.unavailable[settingName], 200)}`);
       }
       resolved[settingName] = resolveSessionSettingChoice(settingName, rawPatch[settingName], settings.supported?.[settingName]);
+    }
+    if (rawPatch.reasoningEffort) {
+      const targetModelChoice = resolved.model
+        ? (settings.supported?.model ?? []).find((item) => item?.id === resolved.model) ?? null
+        : null;
+      const effortChoices = resolved.model && Array.isArray(targetModelChoice?.thinkingOptions)
+        ? targetModelChoice.thinkingOptions
+        : settings.supported?.reasoningEffort;
+      const hostLacksEffortMutator = /mutation api/i.test(String(settings.unavailable?.reasoningEffort ?? ""));
+      if (hostLacksEffortMutator || (!resolved.model && settings.unavailable?.reasoningEffort)) {
+        throw new Error(`reasoningEffort cannot be changed on this Paseo session: ${clip(settings.unavailable.reasoningEffort, 200)}`);
+      }
+      if (!resolved.model || Array.isArray(targetModelChoice?.thinkingOptions)) {
+        if (!Array.isArray(effortChoices) || effortChoices.length === 0) {
+          throw new Error("reasoningEffort cannot be changed on this Paseo session: target model does not expose reasoning-effort choices.");
+        }
+        resolved.reasoningEffort = resolveSessionSettingChoice("reasoningEffort", rawPatch.reasoningEffort, effortChoices);
+      }
     }
     if (!targetFingerprint && settings.targetFingerprint) {
       targetFingerprint = settings.targetFingerprint;

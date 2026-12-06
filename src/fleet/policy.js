@@ -413,7 +413,7 @@ function backoffIntent(ctx, errorAt, kind) {
   // immediately to resolveNudge -> stuckDecision (owner escalation / failover)
   // rather than sitting through another dead delay window.
   if (attempts >= maxAttempts) {
-    return nudge("resume", `${kind}; retry budget exhausted (${attempts})`, { immediate: true });
+    return nudge("resume", `${kind}; retry budget exhausted (${attempts})`, { immediate: true, exhausted: true });
   }
   const delay = steps[Math.min(attempts, steps.length - 1)];
   const backoffAt = addMs(errorAt, delay);
@@ -845,6 +845,7 @@ function resolveNudge(ctx, intent, base) {
     if (undeliveredAskDue(ctx, undelivered)) return undeliveredDecision(ctx, decision, undelivered);
     return { ...decision, action: "wait", reason: `can't deliver (${undelivered.reason}); waiting for new thread activity` };
   }
+  if (intent.exhausted && attempts >= maxAttempts) return stuckDecision(ctx, playbook, vars, attempts, decision);
   if (!intent.immediate) {
     const idleUntil = addMs(latest(thread.lastAgentAt, thread.lastActivityAt), limits.idleBeforeNudgeMs);
     if (idleUntil && Date.parse(idleUntil) > now) return { ...decision, action: "wait", reason: "recently active", notBefore: idleUntil };
@@ -1124,8 +1125,9 @@ function undeliveredStreak(ledger, thread, classified = null) {
   const isUnconfirmedHold = UNCONFIRMED_DELIVERY_HOLD_RE.test(String(streak.reason ?? ""));
   const realTurnActivity = latest(thread.lastAgentAt, thread.lastAgentFullAt, thread.lastUserAt);
   // Paseo metadata-only updatedAt bumps must not clear a hard unconfirmed
-  // delivery hold and restart the retry loop; require an actual agent/owner turn.
-  const activitySource = isUnconfirmedHold && thread.kind === "paseo" && realTurnActivity
+  // delivery hold and restart the retry loop; always require an actual
+  // agent/owner turn timestamp on Paseo threads (never fall back to updatedAt).
+  const activitySource = isUnconfirmedHold && thread.kind === "paseo"
     ? realTurnActivity
     : latest(thread.lastAgentAt, thread.lastActivityAt);
   const activity = Date.parse(activitySource ?? "");

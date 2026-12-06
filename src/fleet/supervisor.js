@@ -671,6 +671,22 @@ const CONTEXT_REQUEST_THREAD_COOLDOWN_MS = 6 * 60 * 60_000;
 // network, lb, bb3, provider-auth, model-limit): never layer a duplicate
 // generic "session hit an error" card or precedent nudge on top.
 const SUPERVISOR_RECOVERED_INFRA = new Set(["usage-limit", "session-limit", "overloaded", "network", "lb", "bb3", "provider-auth", "model-limit"]);
+const UNCONFIRMED_DELIVERY_HOLD_RE = /both unconfirmed; held, no automatic resend/i;
+
+function hasActiveUnconfirmedDeliveryHold(ledger, thread) {
+  const undelivered = ledger?.undelivered;
+  if (!undelivered?.count || !UNCONFIRMED_DELIVERY_HOLD_RE.test(String(undelivered.reason ?? ""))) return false;
+  const undeliveredLastMs = Date.parse(undelivered.lastAt ?? "");
+  if (!Number.isFinite(undeliveredLastMs)) return false;
+  const realTurnMs = Math.max(
+    Date.parse(thread?.lastAgentAt ?? "") || 0,
+    Date.parse(thread?.lastAgentFullAt ?? "") || 0,
+    Date.parse(thread?.lastUserAt ?? "") || 0
+  );
+  if (thread?.kind === "paseo") return !(realTurnMs > undeliveredLastMs);
+  const latestActivityMs = Math.max(realTurnMs, Date.parse(thread?.lastActivityAt ?? "") || 0);
+  return !(latestActivityMs > undeliveredLastMs);
+}
 
 // Identifies one failure of a session (its error, not the scan time), so a
 // failover is attempted once per failure.
@@ -10050,15 +10066,16 @@ export class FleetSupervisor {
     const status = action.kind === "escalate-manager" && delivery.status === "sent" ? "escalated" : delivery.status;
     const thread = this.lastThreads.get(action.threadKey);
     const existingUndelivered = this.store.ledgerFor(action.threadKey)?.undelivered;
-    const isUnconfirmedHold = /both unconfirmed; held, no automatic resend/i.test(String(delivery.detail ?? existingUndelivered?.reason ?? ""));
+    const isUnconfirmedHold = UNCONFIRMED_DELIVERY_HOLD_RE.test(String(delivery.detail ?? ""))
+      || UNCONFIRMED_DELIVERY_HOLD_RE.test(String(existingUndelivered?.reason ?? ""));
     const latestTurnMs = thread ? Math.max(
       Date.parse(thread.lastAgentAt ?? "") || 0,
       Date.parse(thread.lastAgentFullAt ?? "") || 0,
       Date.parse(thread.lastUserAt ?? "") || 0
     ) : 0;
     const threadActivityAt = thread
-      ? (isUnconfirmedHold && thread.kind === "paseo" && latestTurnMs > 0
-        ? new Date(latestTurnMs).toISOString()
+      ? (isUnconfirmedHold && thread.kind === "paseo"
+        ? (latestTurnMs > 0 ? new Date(latestTurnMs).toISOString() : null)
         : (thread.lastAgentAt && Date.parse(thread.lastAgentAt) > Date.parse(thread.lastActivityAt ?? "") ? thread.lastAgentAt : thread.lastActivityAt))
       : null;
     // The route that actually ran: a presence-blocked app send may have gone
@@ -10718,18 +10735,7 @@ export class FleetSupervisor {
       if (latestActivityMs > 0 && started - latestActivityMs < config.limits.idleBeforeNudgeMs) continue;
       // Preserve unconfirmed-delivery holds (acked or unacked) until a real
       // agent/owner turn arrives; Paseo metadata updatedAt churn must not clear it.
-      const undelivered = ledger?.undelivered;
-      const undeliveredLastMs = Date.parse(undelivered?.lastAt ?? "") || 0;
-      const isUnconfirmedHold = /both unconfirmed; held, no automatic resend/i.test(String(undelivered?.reason ?? ""));
-      const realTurnMs = Math.max(
-        Date.parse(thread.lastAgentAt ?? "") || 0,
-        Date.parse(thread.lastAgentFullAt ?? "") || 0,
-        Date.parse(thread.lastUserAt ?? "") || 0
-      );
-      const holdActivityMs = isUnconfirmedHold && thread.kind === "paseo" && realTurnMs > 0
-        ? realTurnMs
-        : latestActivityMs;
-      if (isUnconfirmedHold && !(holdActivityMs > undeliveredLastMs)) {
+      if (hasActiveUnconfirmedDeliveryHold(ledger, thread)) {
         continue;
       }
       // Never continue an older agent report after a newer non-supervisor owner turn.
@@ -11816,7 +11822,8 @@ export class FleetSupervisor {
           Date.parse(ledger.lastNudgeAt ?? "") || 0,
           Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0
         );
-        const cooldownOk = started - lastNudgeMs >= config.limits.nudgeCooldownMs
+        const cooldownOk = !hasActiveUnconfirmedDeliveryHold(ledger, thread)
+          && started - lastNudgeMs >= config.limits.nudgeCooldownMs
           && (ledger.attemptsWithoutProgress ?? 0) < config.limits.maxNudgesWithoutProgress;
         const route = cooldownOk ? chooseRoute(thread, "auto", this.lastDelivery) : null;
         if (route) {
@@ -11903,6 +11910,7 @@ export class FleetSupervisor {
           && !decisions.some((d) => d.threadKey === thread.key && SENDING.has(d.action))
         ) {
           const ledger = store.ledgerFor(thread.key);
+          if (hasActiveUnconfirmedDeliveryHold(ledger, thread)) continue;
           const lastNudgeMs = Math.max(
             Date.parse(ledger.lastNudgeAt ?? "") || 0,
             Date.parse(ledger.nudges.at(-1)?.at ?? "") || 0
