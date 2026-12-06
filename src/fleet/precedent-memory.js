@@ -67,7 +67,7 @@ const SAFE_READONLY_BINS = new Set([
 
 const DANGEROUS_ENV_VARS = /^(?:PATH|LD_[A-Z0-9_]*|DYLD_[A-Z0-9_]*|NODE_OPTIONS|BASH_ENV|ENV|PROMPT_COMMAND|GIT_SSH_COMMAND|GIT_EXEC_PATH|GIT_EXTERNAL_DIFF|PYTHONPATH|RUBYOPT|PERL5OPT)=/i;
 
-const SENSITIVE_COMMAND_PATHS = /(?:(?:^|[\s"'=/])(?:\.ssh\/|\.kube\/|\.aws\/|\/etc\/(?:shadow|sudoers)\b)|(?:^|[\s"'=/])(?:[A-Za-z0-9_.-]*\.env(?:\.[A-Za-z0-9_.-]+)?|id_rsa|id_ed25519|id_ecdsa|id_dsa|credentials\.json|auth\.json|keychain|secrets?\b|\.npmrc|\.netrc|\.pypirc|[A-Za-z0-9_.-]+\.(?:pem|key|p12|p8|mobileprovision))(?:$|[\s"'/]))/i;
+const SENSITIVE_COMMAND_PATHS = /(?:(?:^|[\s"'=/])(?:\.ssh\/|\.kube\/|\.aws\/|\/etc\/(?:shadow|sudoers)\b|\/proc\/[^\s"'/]+\/environ\b)|(?:^|[\s"'=/])(?:[A-Za-z0-9_.-]*\.env(?:\.[A-Za-z0-9_.-]+)?|id_rsa|id_ed25519|id_ecdsa|id_dsa|credentials\.json|auth\.json|keychain|secrets?\b|\.npmrc|\.netrc|\.pypirc|[A-Za-z0-9_.-]+\.(?:pem|key|p12|p8|mobileprovision))(?:$|[\s"'/]))/i;
 
 // Deterministic fail-closed screen that MUST pass before a non-allowlisted
 // `CodexBash` command is ever evaluated by `/v1/decisions` for read-only safety.
@@ -298,16 +298,39 @@ function isLocalFormatOrCheckSegment(tokens) {
   if (cmd === "bash" || cmd === "sh") return args[0] === "-n" && args.length === 2 && localPathArgs(args.slice(1));
   if (cmd === "swiftc") return args[0] === "-parse" && localPathArgs(args.slice(1));
   if (cmd === "biome") {
-    if (args[0] !== "format") return false;
+    if (!["format", "check", "lint"].includes(args[0])) return false;
     const rest = args.slice(1);
     const flags = rest.filter((a) => a.startsWith("-"));
-    if (!flags.every((a) => ["--write", "--no-errors-on-unmatched"].includes(a))) return false;
+    const allowedFlags = args[0] === "format"
+      ? ["--write", "--no-errors-on-unmatched"]
+      : ["--no-errors-on-unmatched"];
+    if (!flags.every((a) => allowedFlags.includes(a))) return false;
     return localPathArgs(rest.filter((a) => !a.startsWith("-")));
   }
   if (cmd === "prettier") {
     const flags = args.filter((a) => a.startsWith("-"));
     if (!flags.length || !flags.every((a) => ["--write", "--check", "--list-different", "-l", "-w", "-c"].includes(a))) return false;
     return localPathArgs(args.filter((a) => !a.startsWith("-")));
+  }
+  if (cmd === "tsc") {
+    // Parse/type-check only: MUST specify `--noEmit` and only safe local project flags.
+    let hasNoEmit = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === "--noEmit") { hasNoEmit = true; continue; }
+      if (a === "-p" || a === "--project") {
+        if (i + 1 >= args.length || !localPathArgs([args[i + 1]])) return false;
+        i += 1;
+        continue;
+      }
+      if (a.startsWith("--project=")) {
+        if (!localPathArgs([a.slice("--project=".length)])) return false;
+        continue;
+      }
+      if (["--skipLibCheck", "--pretty", "--noErrorTruncation"].includes(a)) continue;
+      return false;
+    }
+    return hasNoEmit;
   }
   return false;
 }
@@ -624,8 +647,30 @@ function isAllowedReadOnlySegment(cmd, args) {
     let subIdx = 0;
     while (subIdx < args.length && args[subIdx].startsWith("-")) subIdx += 1;
     const sub = args[subIdx] ?? "";
-    if (!["status", "log", "diff", "show", "rev-parse", "merge-base", "describe", "branch", "ls-files", "ls-tree", "grep", "blame", "tag"].includes(sub)) {
+    if (!["status", "log", "diff", "show", "rev-parse", "merge-base", "describe", "branch", "ls-files", "ls-tree", "grep", "blame", "tag", "fetch"].includes(sub)) {
       return false;
+    }
+    if (sub === "fetch") {
+      // Strictly read-only remote-tracking fetch from `origin` with optional
+      // explicit branch name and quiet/dry-run flags only (no `--force`,
+      // `--upload-pack`, `--exec`, `--all`, `--tags`, `--prune`, refspecs with
+      // `:`, or arbitrary URLs).
+      const rest = args.slice(subIdx + 1);
+      const pos = [];
+      for (const a of rest) {
+        if (["--quiet", "-q", "--dry-run"].includes(a)) continue;
+        if (a.startsWith("-")) return false;
+        pos.push(a);
+      }
+      if (pos.length < 1 || pos.length > 2 || pos[0] !== "origin") return false;
+      if (pos.length === 2) {
+        const branchName = pos[1];
+        if (!/^[A-Za-z0-9._/-]{1,120}$/.test(branchName) || branchName.startsWith("-") || branchName.startsWith("/")
+          || branchName.includes("..") || branchName.includes(":")) {
+          return false;
+        }
+      }
+      return true;
     }
     if (sub === "branch") {
       // Strictly read-only listing options only (no branch creation, delete,
@@ -676,7 +721,7 @@ function isAllowedReadOnlySegment(cmd, args) {
     return true;
   }
   if (cmd === "command") {
-    return args.length >= 2 && args[0] === "-v" && args.slice(1).every(isBareExecutable);
+    return args.length >= 2 && args[0] === "-v" && args.slice(1).every((a) => isBareExecutable(a) || localPathArgs([a]));
   }
   if (cmd === "kubectl") {
     const KUBECTL_VALUE_FLAGS = new Set([
@@ -707,7 +752,10 @@ function isAllowedReadOnlySegment(cmd, args) {
       rest.push(a);
     }
     const sub = rest[0] ?? "";
-    if (!["get", "describe", "logs", "cluster-info", "version", "top"].includes(sub)) return false;
+    if (!["get", "describe", "logs", "cluster-info", "version", "top", "config"].includes(sub)) return false;
+    if (sub === "config") {
+      return rest.length === 2 && ["current-context", "get-contexts"].includes(rest[1]);
+    }
     // `kubectl cluster-info dump` writes cluster dumps to disk (`--output-directory`);
     // only bare `kubectl cluster-info` is read-only.
     if (sub === "cluster-info") return rest.length === 1;
@@ -1291,10 +1339,17 @@ export class OwnerPrecedentStore {
       modelPaused = false
     } = {}
   ) {
-    const permCommand = thread?.meta?.pendingPermission?.rawCommand
-      ?? thread?.meta?.pendingPermission?.command
+    const pending = thread?.meta?.pendingPermission ?? null;
+    const permCommand = pending?.rawCommand
+      ?? pending?.command
       ?? null;
     const isToolPrompt = question?.kind === "prompt";
+    // Only the complete command may be approved by rule: never a display
+    // excerpt, the question text, or a command cut short.
+    const cmdCandidate = isToolPrompt && pending?.rawCommand && pending.rawCommandTruncated !== true
+      ? pending.rawCommand
+      : "";
+    const verifiedReadOnlyCmd = isToolPrompt && Boolean(cmdCandidate) && isSafeReadOnlyCommand(cmdCandidate);
     const redLine = checkHardRedLine({
       kind: question?.kind,
       mergeAsk: question?.mergeAsk,
@@ -1308,24 +1363,25 @@ export class OwnerPrecedentStore {
       // happened to mention "merge" or "production release".
       askContext: isToolPrompt ? null : (question?.askContext ?? thread?.lastAgentText)
     });
-    if (redLine.blocked) {
+    // A strictly verified read-only inspection command (e.g. `rg -n "admin merge"`
+    // or `grep "deploy to prod"`) cannot mutate git, merge a PR, deploy to prod,
+    // or delete data; never let a regex hit on its search pattern falsely trip
+    // mutating red-line rules while keeping sensitive paths & non-mutating guards.
+    const READONLY_EXEMPT_RED_LINES = new Set(["pr_merge", "prod_deploy_or_release", "destructive_delete"]);
+    if (redLine.blocked && !(verifiedReadOnlyCmd && READONLY_EXEMPT_RED_LINES.has(redLine.id))) {
       return { matched: false, hardRedLine: redLine };
     }
 
     // 1. Deterministic High-Confidence Rule: Read-only shell / CodexBash inspection,
     // isolated feature-worktree commit, safe in-workspace file change, or staging MCP read/report tools.
     if (question?.kind === "prompt") {
-      const pending = thread?.meta?.pendingPermission ?? null;
       const permName = String(pending?.name ?? "");
-      // Only the complete command may be approved by rule: never a display
-      // excerpt, the question text, or a command cut short.
-      const cmdCandidate = pending?.rawCommand && pending.rawCommandTruncated !== true ? pending.rawCommand : "";
       const isStagingMcpTool = this.includeLegacyOrgPrecedents && (
         /^mcp__buildbetter-staging__(?:success-(?:search|list|get|create-report|update-report|create-lifecycle|update-lifecycle)|read|search|list|get)/i.test(permName)
         || /\bmcp__buildbetter-staging__/i.test(String(question.title ?? ""))
       );
       const isReadOnlyMcp = /^mcp__[A-Za-z0-9_-]+__(?:search|list|get|read|fetch|query|inspect)[A-Za-z0-9_-]*$/i.test(permName);
-      const isReadOnlyCmd = isSafeReadOnlyCommand(cmdCandidate);
+      const isReadOnlyCmd = verifiedReadOnlyCmd;
       const isLocalCommitCmd = !isReadOnlyCmd && isSafeLocalWorktreeCommitCommand(cmdCandidate, thread);
       const isLocalFormatCmd = !isReadOnlyCmd && !isLocalCommitCmd && isSafeLocalFormatCheckCommand(cmdCandidate, thread);
       const isWorkspaceFileEdit = !isReadOnlyCmd && !isLocalCommitCmd && !isLocalFormatCmd && isSafeWorkspaceFileChange(pending, thread);

@@ -44,6 +44,9 @@ export function actFingerprint(cardId, body = {}) {
 export function cardRevision(card, question = null) {
   if (!card || typeof card !== "object") return null;
   const action = (a) => (a && typeof a === "object" ? [String(a.op ?? ""), a.value ?? null] : null);
+  const permId = (question?.kind === "prompt" || card.kind === "prompt")
+    ? (question?.meta?.paseoPermissionId ?? card.paseoPermissionId ?? null)
+    : null;
   return digest([
     String(card.id ?? ""),
     card.questionId ?? null,
@@ -53,9 +56,12 @@ export function cardRevision(card, question = null) {
     // A new ask that replaced the open one (same id), or a reopened ask:
     // the store's liveSince moves only then, never on a routine scan.
     question?.liveSince ?? null,
-    question?.askedHead ?? null,
-    card.prRef ?? null,
-    card.headSha ?? null,
+    // A live tool permission prompt is bound to its permission request id, not
+    // peripheral PR metadata on the same workspace (which churns on unrelated
+    // commits/PR updates and would otherwise cause spurious 409 stale errors).
+    ...(permId
+      ? ["prompt", String(permId)]
+      : [question?.askedHead ?? null, card.prRef ?? null, card.headSha ?? null]),
     Array.isArray(card.options) ? card.options.map(String) : [],
     action(card.primaryAction),
     action(card.secondaryAction),
@@ -85,7 +91,7 @@ export function withCardRevisions(state) {
 ///   - answered: the per-question items sent are already delivered;
 ///   - superseded: the card asks something else now (a new ask, other
 ///     options, a new PR head).
-export function staleReason(state, cardId, expected = null) {
+export function staleReason(state, cardId, expected = null, { op = null, value = null } = {}) {
   if (!expected || typeof expected !== "object") return null;
   const cards = Array.isArray(state?.cards) ? state.cards : [];
   const card = cards.find((c) => c && (c.id === cardId || c.questionId === cardId)) ?? null;
@@ -96,6 +102,35 @@ export function staleReason(state, cardId, expected = null) {
   const question = questions.find((q) => q?.id === (card.questionId ?? card.id)) ?? null;
   if (question && question.status && question.status !== "open") {
     return { reason: "resolved", detail: "This decision was already answered or resolved. Nothing was sent." };
+  }
+  const normalizedOp = String(op ?? "").trim().toLowerCase();
+  const resolvedAction = normalizedOp === "secondary"
+    ? card.secondaryAction
+    : normalizedOp === "primary"
+      ? card.primaryAction
+      : null;
+  const effectiveOp = (normalizedOp === "primary" || normalizedOp === "secondary")
+    ? String(resolvedAction?.op ?? normalizedOp).trim().toLowerCase()
+    : normalizedOp;
+  const effectiveValue = value ?? resolvedAction?.value ?? null;
+  // Non-destructive UI controls (Later/snooze, Dismiss, Open chat) remain valid
+  // as long as the card/question itself is still open.
+  if (["defer", "dismiss", "open_chat"].includes(effectiveOp)) {
+    return null;
+  }
+  const permId = (question?.kind === "prompt" || card.kind === "prompt")
+    ? (question?.meta?.paseoPermissionId ?? card.paseoPermissionId ?? null)
+    : null;
+  if (permId) {
+    if (typeof expected.paseoPermissionId === "string" && expected.paseoPermissionId && expected.paseoPermissionId !== String(permId)) {
+      return { reason: "superseded", detail: "This permission prompt was replaced by a newer request. Nothing was sent; review the current one." };
+    }
+    if (typeof expected.revision === "string" && expected.revision && expected.revision !== cardRevision(card, question)) {
+      return { reason: "superseded", detail: "This decision changed since it was shown. Nothing was sent; review the current one." };
+    }
+    // Live tool permission prompts are bound to their Paseo permission id
+    // (hashed into cardRevision), never peripheral PR head changes on the same workspace.
+    return null;
   }
   if (typeof expected.revision === "string" && expected.revision && expected.revision !== cardRevision(card, question)) {
     return { reason: "superseded", detail: "This decision changed since it was shown. Nothing was sent; review the current one." };

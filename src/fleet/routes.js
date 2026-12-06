@@ -209,6 +209,23 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
   // showed and the hub can tell at send time whether it is still that one.
   const state = () => withCardRevisions(supervisor.getState());
 
+  function logCardActRejection({ route, cardId, op = null, status, code = null, reason = null, detail = null, actor = null, actorVia = null }) {
+    try {
+      console.warn(JSON.stringify({
+        event: "fleet.card_act_rejected",
+        route,
+        cardId: String(cardId ?? "").slice(0, 120),
+        ...(op ? { op: String(op).slice(0, 40) } : {}),
+        status,
+        ...(code ? { code: String(code).slice(0, 60) } : {}),
+        ...(reason ? { reason: String(reason).slice(0, 80) } : {}),
+        ...(actor ? { actor: String(actor).slice(0, 64) } : {}),
+        ...(actorVia ? { actorVia: String(actorVia).slice(0, 64) } : {}),
+        detail: clampText(redactSecrets(String(detail ?? "")), 200) || null
+      }));
+    } catch { /* logging never blocks */ }
+  }
+
   // A card act or Admin Merge on a card that is no longer open: still a
   // 404, saying what closed it and which open card for that PR replaced it.
   function closedCard(cardId) {
@@ -1044,8 +1061,11 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         }
         const runAct = async () => {
           if (expected) {
-            const stale = staleReason(state(), cardId, expected);
-            if (stale) return fail(409, stale.detail, { code: "stale", reason: stale.reason, sent: false, state: state() });
+            const stale = staleReason(state(), cardId, expected, { op, value });
+            if (stale) {
+              logCardActRejection({ route: "cards.act", cardId, op, status: 409, code: "stale", reason: stale.reason, detail: stale.detail, actor: resolvedActor, actorVia: resolvedActorVia });
+              return fail(409, stale.detail, { code: "stale", reason: stale.reason, sent: false, state: state() });
+            }
           }
           const outcome = await supervisor.actCard(cardId, {
             op,
@@ -1072,10 +1092,18 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             ...(resolvedActorVia ? { actorVia: resolvedActorVia } : {})
           });
           if (outcome?.kind === "stale") {
+            logCardActRejection({ route: "cards.act", cardId, op, status: 409, code: "stale", reason: outcome.reason ?? "resolved", detail: outcome.detail, actor: resolvedActor, actorVia: resolvedActorVia });
             return fail(409, outcome.detail ?? "This decision changed or was already answered. Nothing was sent.",
               { code: "stale", reason: outcome.reason ?? "resolved", sent: false, state: state() });
           }
-          if (!outcome) return closedCard(cardId);
+          if (!outcome) {
+            const resp = closedCard(cardId);
+            logCardActRejection({ route: "cards.act", cardId, op, status: resp.status, code: resp.body?.code ?? "closed", reason: resp.body?.reason ?? null, detail: resp.body?.error, actor: resolvedActor, actorVia: resolvedActorVia });
+            return resp;
+          }
+          if (outcome.ok === false) {
+            logCardActRejection({ route: "cards.act", cardId, op, status: 200, code: outcome.status ?? outcome.kind ?? "failed", reason: outcome.reason ?? outcome.outcome ?? null, detail: outcome.detail ?? outcome.message, actor: resolvedActor, actorVia: resolvedActorVia });
+          }
           return ok({ result: outcome, state: state() });
         };
         const work = (async () => {
@@ -1084,7 +1112,10 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
             const response = await acts.run(body.idempotencyKey, actFingerprint(cardId, body), runAct);
             return response.body?.state ? response : { ...response, body: { ...response.body, state: state() } };
           } catch (error) {
-            if (error instanceof ActIdempotencyError) return fail(error.status, error.message, { code: error.code, sent: false });
+            if (error instanceof ActIdempotencyError) {
+              logCardActRejection({ route: "cards.act", cardId, op, status: error.status, code: error.code, detail: error.message, actor: resolvedActor, actorVia: resolvedActorVia });
+              return fail(error.status, error.message, { code: error.code, sent: false });
+            }
             throw error;
           }
         })();
@@ -1129,7 +1160,14 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
           if (!consent) return fail(400, "Send { preview: true } first, then { consent } exactly as the preview returned it.");
           outcome = await supervisor.adminMergeCard(cardId, { initiator: "owner", consent });
         }
-        if (!outcome) return closedCard(cardId);
+        if (!outcome) {
+          const resp = closedCard(cardId);
+          logCardActRejection({ route: "cards.admin-merge", cardId, op: body.preview === true ? "preview" : "confirm", status: resp.status, code: resp.body?.code ?? "closed", reason: resp.body?.reason ?? null, detail: resp.body?.error, actor: resolvedActor, actorVia: resolvedActorVia });
+          return resp;
+        }
+        if (outcome.ok === false) {
+          logCardActRejection({ route: "cards.admin-merge", cardId, op: body.preview === true ? "preview" : "confirm", status: 200, code: outcome.status ?? "halted", reason: outcome.reason ?? null, detail: outcome.detail, actor: resolvedActor, actorVia: resolvedActorVia });
+        }
         return ok({ result: outcome, state: state() });
       }
       if (parts.length === 1 && parts[0] === "state") {
