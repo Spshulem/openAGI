@@ -1369,7 +1369,9 @@ export function buildSupervisorCard(
   // as the recommendation.
   if (decisionView.recommendation.unknown && decisionView.decision.options.some((o) => o.adminBypass)) recommendation = null;
 
-  const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true || prefs.mergePolicy === "admin_when_owner_approves";
+  const allowAdminMerge = prefs.allowAdminMergeOnOwnerApproval === true
+    || prefs.mergePolicy === "admin_when_owner_approves"
+    || prefs.mergePolicy === "auto_admin_when_green";
   const mergeOrReviewerText = [question.title, question.body, ...(question.options ?? [])].filter(Boolean).join(" ");
   const asksMergeOrReviewer = isMergeReadyQuestion(question, row, prRef, prMeta)
     || Boolean(
@@ -1534,7 +1536,7 @@ export function buildAutonomySummary(actions = [], rawPrefs = null, openQuestion
       id: item.id,
       at: item.at,
       slice: item.slice,
-      sliceLabel: item.slice ? (SAFE_SLICES[item.slice]?.label ?? item.slice) : "Routine",
+      sliceLabel: item.slice === "auto_admin_when_green" ? "Auto Admin-merge" : (item.slice ? (SAFE_SLICES[item.slice]?.label ?? item.slice) : "Routine"),
       threadKey: item.threadKey,
       summary: item.summary,
       reverted: item.reverted === true,

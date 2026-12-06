@@ -184,4 +184,38 @@ final class CardActRefusalTests: XCTestCase {
         XCTAssertTrue(note.text.hasPrefix("OpenAGI is still working on this."), note.text)
         XCTAssertFalse(note.text.contains("Nothing was merged"))
     }
+
+    func testAdminMergeEligibleExposesOneTapAdminMergeChoiceOnReviewWaitCard() {
+        let view = SupervisorDecisionView(
+            goal: .init(title: "Fix Loopit call privacy access", text: nil, unknown: false),
+            status: .init(done: [], blocked: ["Waiting on Nikhil's approval"], unverified: [], prs: [], unknown: false),
+            decision: .init(
+                question: "Authorize merge after Nikhil approves PR #11137?",
+                options: [
+                    .init(value: "authorize after approval", label: "Authorize after approval", consequence: nil, adminBypass: false, recommended: true),
+                    .init(value: "hold merge", label: "Hold merge", consequence: nil, adminBypass: false, recommended: false)
+                ],
+                unknown: false
+            ),
+            recommendation: .init(option: "authorize after approval", label: "Authorize after approval", why: "Wait for review.", unknown: false),
+            unknowns: [],
+            evidence: []
+        )
+        let card = SupervisorCard(
+            id: "fq_11137",
+            questionId: "fq_11137",
+            adminMergeEligible: true,
+            kind: "agent-ask",
+            headline: "buildbetter #11137: authorize merge after review?",
+            prRef: "buildbetter-app/buildbetter#11137",
+            options: ["authorize after approval", "hold merge"],
+            decisionView: view
+        )
+        let choices = DecisionContract.choices(for: card)
+        let adminChoice = choices.first { $0.label == "Admin merge" }
+        XCTAssertNotNil(adminChoice)
+        XCTAssertEqual(adminChoice?.action.op, "merge")
+        XCTAssertEqual(adminChoice?.adminBypass, true)
+        XCTAssertEqual(adminChoice?.recommended, false)
+    }
 }

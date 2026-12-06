@@ -1527,6 +1527,7 @@ public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
     // stale decision is never acted on. Nil from an older hub.
     public var revision: String? = nil
     public var questionId: String?
+    public var adminMergeEligible: Bool = false
     public var kind: String?
     public var kindLabel: String?
     public var slice: String?
@@ -1596,7 +1597,7 @@ public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
         questionItemsSummary ?? SupervisorQuestionItemsSummary(items: questionItems)
     }
 
-    public init(id: String, questionId: String? = nil, kind: String? = nil, kindLabel: String? = nil,
+    public init(id: String, questionId: String? = nil, adminMergeEligible: Bool = false, kind: String? = nil, kindLabel: String? = nil,
                 slice: String? = nil, headline: String, needsYou: Bool = true, decisionHeadline: String? = nil,
                 decisionFact: String? = nil, decisionSource: SupervisorDecisionSource? = nil,
                 decisionAction: SupervisorCardAction? = nil, remainingItemIds: [String] = [], decisionItems: [FleetDecisionItem] = [], sessionTitle: String? = nil,
@@ -1617,6 +1618,7 @@ public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
                 questionItemsSummary: SupervisorQuestionItemsSummary? = nil) {
         self.id = id
         self.questionId = questionId
+        self.adminMergeEligible = adminMergeEligible
         self.kind = kind
         self.kindLabel = kindLabel
         self.slice = slice
@@ -1671,7 +1673,7 @@ public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, questionId, kind, kindLabel, slice, headline, needsYou, decisionHeadline, decisionFact, decisionSource, decisionAction, remainingItemIds, decisionItems, sessionTitle, summary, brief, suggestedReplies, canReply, agentSummary, recommendation
+        case id, questionId, adminMergeEligible, kind, kindLabel, slice, headline, needsYou, decisionHeadline, decisionFact, decisionSource, decisionAction, remainingItemIds, decisionItems, sessionTitle, summary, brief, suggestedReplies, canReply, agentSummary, recommendation
         case threadKey, threadKeys, repo, branch, workspace, prRef, prUrl, prNumber, headSha
         case ciState, mergeState, noticedAt, risky, options, primaryAction, secondaryAction, extraActions
         case prContext, recentMessages, timeline, resources, openChat, project, plan
@@ -1685,6 +1687,7 @@ public struct SupervisorCard: Decodable, Sendable, Equatable, Identifiable {
         id = c.lenient(String.self, .id) ?? ""
         revision = c.lenient(String.self, .revision)
         questionId = c.lenient(String.self, .questionId)
+        adminMergeEligible = c.lenient(Bool.self, .adminMergeEligible) ?? false
         kind = c.lenient(String.self, .kind)
         kindLabel = c.lenient(String.self, .kindLabel)
         slice = c.lenient(String.self, .slice)

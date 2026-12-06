@@ -976,6 +976,17 @@ export function createFleetRoute({ supervisor, pendingActions, dataDir, actAnswe
         if (mutatesCategories && resolvedActor !== "owner") {
           return fail(403, "Only the owner may change auto-approve categories.");
         }
+        const choiceStr = typeof body.choice === "string" ? body.choice.trim() : "";
+        const enablesAdminMergePolicy = (
+          body.mergePolicy === "auto_admin_when_green"
+          || body.mergePolicy === "admin_when_owner_approves"
+          || body.allowAdminMergeOnOwnerApproval === true
+          || choiceStr === "mergePolicy:auto_admin_when_green"
+          || choiceStr === "mergePolicy:admin_when_owner_approves"
+        );
+        if (enablesAdminMergePolicy && resolvedActor !== "owner") {
+          return fail(403, "Only the owner may enable Admin Merge policies.");
+        }
         const preferences = await supervisor.updatePreferences(body, {
           by: resolvedActor,
           ...(resolvedActorVia ? { via: resolvedActorVia } : {})

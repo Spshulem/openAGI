@@ -577,6 +577,144 @@ function hasAffirmativeGoalRedLine(text, { prodDeployAuthorized = false } = {}) 
   return matchesAffirmative(GOAL_GLOBAL_ROLLOUT_RE) || matchesAffirmative(GOAL_STORE_SUBMIT_RE);
 }
 
+const OWNER_ADMIN_MERGE_ACTION_RE = /\b(?:admin[- ]?merge|waive\s+(?:the\s+)?(?:required\s+)?review|approve\s+admin\s+merge|merge\s+with\s+admin)\b/i;
+const OWNER_ADMIN_MERGE_VETO_RE = /\b(?:hold\s+merge|wait\s+for\s+(?:human\s+)?review|keep\s+(?:human\s+)?review|(?:do\s+not|don['’]?t|never|no|stop|avoid|skip|refuse\s+to|cannot|can['’]?t)\s+(?:auto[- ]?)?(?:admin[- ]?merge|waive\s+(?:the\s+)?(?:required\s+)?review|approve\s+admin\s+merge|merge\s+with\s+admin|bypass\s+(?:the\s+)?(?:required\s+)?review))\b/i;
+
+/**
+ * Mines OpenAGI's own persisted owner decision records (actions.jsonl,
+ * card-act-idempotency.json, FleetStore questions/actions) so recurring owner
+ * habits made via Supervisor taps or chat commands (such as waiving
+ * REVIEW_REQUIRED via Admin Merge on green PRs) are learned dynamically
+ * alongside raw Codex/Claude session transcripts.
+ */
+export function mineOwnerDecisionHistory({ dataDir = null, store = null } = {}) {
+  const fleetDir = store?.dir ?? (dataDir ? path.join(dataDir, "fleet") : null);
+  const adminMergeSessions = new Set();
+  const adminMergeExamples = [];
+  let adminMergeVetoes = 0;
+
+  const normalizeDecisionKey = (rawKey) => String(rawKey ?? "").trim().toLowerCase();
+  const recordApproval = (key, example) => {
+    const cleanKey = normalizeDecisionKey(key);
+    if (!cleanKey) return;
+    adminMergeSessions.add(cleanKey);
+    const cleanEx = clampText(redactSecrets(String(example ?? "")), 140);
+    if (cleanEx && adminMergeExamples.length < 4 && !adminMergeExamples.includes(cleanEx)) {
+      adminMergeExamples.push(cleanEx);
+    }
+  };
+
+  const inspectActionRecord = (rec) => {
+    if (!rec || typeof rec !== "object") return;
+    const kind = String(rec.kind ?? "").toLowerCase();
+    const playbook = String(rec.playbook ?? "").toLowerCase();
+    const status = String(rec.status ?? "").toLowerCase();
+    const by = String(rec.by ?? "").toLowerCase();
+    // Never count unattended supervisor auto-merges as owner approvals.
+    if (by === "supervisor" || playbook.startsWith("auto-")) return;
+    if ((kind === "pr-admin-merge" || playbook.includes("admin-merge")) && status === "done") {
+      const key = rec.prRef || rec.questionId || rec.threadKey || rec.id;
+      recordApproval(key, `Admin merged ${rec.prRef ?? key}`);
+    }
+  };
+
+  // 1. Live store state (folded action history when available + answered questions)
+  const foldedActions = typeof store?.actionHistory === "function"
+    ? store.actionHistory()
+    : (Array.isArray(store?.state?.actions) ? store.state.actions : []);
+  for (const act of foldedActions) {
+    inspectActionRecord(act);
+  }
+  const questions = store?.state?.questions;
+  const qList = Array.isArray(questions)
+    ? questions
+    : (questions && typeof questions === "object" ? Object.values(questions) : []);
+  for (const q of qList) {
+    if (!q || typeof q !== "object") continue;
+    const answer = String(q.answer ?? "").trim();
+    if (!answer) continue;
+    const context = `${q.title ?? ""} ${q.body ?? ""}`;
+    // Check explicit vetoes BEFORE affirmative matches because "Do not admin merge"
+    // contains the substring "admin merge".
+    if (
+      OWNER_ADMIN_MERGE_VETO_RE.test(answer)
+      && (q.prRef || /\b(?:merge|review|approve|admin[- ]?merge)\b/i.test(`${context} ${answer}`))
+    ) {
+      adminMergeVetoes += 1;
+    } else if (OWNER_ADMIN_MERGE_ACTION_RE.test(answer)) {
+      const key = q.prRef || q.id || q.threadKey;
+      recordApproval(key, answer);
+    }
+  }
+
+  // 2. Persisted fleet/actions.jsonl (folded by action ID so `record` + `update`
+  //    journal pairs recover completed `adminMergeCard` actions) &
+  //    fleet/card-act-idempotency.json
+  if (fleetDir) {
+    const actionsPath = path.join(fleetDir, "actions.jsonl");
+    try {
+      if (fs.existsSync(actionsPath)) {
+        const raw = fs.readFileSync(actionsPath, "utf8");
+        const lines = raw.split(/\r?\n/).slice(-4000);
+        const byId = new Map();
+        const anonymous = [];
+        for (const line of lines) {
+          if (!line) continue;
+          let parsed;
+          try {
+            parsed = JSON.parse(line);
+          } catch { continue; }
+          if (!parsed || typeof parsed !== "object") continue;
+          const id = parsed.id;
+          if (parsed.op === "update" && id) {
+            const prev = byId.get(id);
+            if (prev) byId.set(id, { ...prev, ...parsed, op: prev.op ?? "record" });
+          } else if (id) {
+            const prev = byId.get(id);
+            byId.set(id, prev ? { ...prev, ...parsed } : parsed);
+          } else {
+            anonymous.push(parsed);
+          }
+        }
+        for (const rec of [...byId.values(), ...anonymous]) {
+          inspectActionRecord(rec);
+        }
+      }
+    } catch { /* ignore read error */ }
+
+    const idemPath = path.join(fleetDir, "card-act-idempotency.json");
+    try {
+      if (fs.existsSync(idemPath)) {
+        const parsed = readJsonFile(idemPath, null);
+        const entries = Array.isArray(parsed?.entries)
+          ? parsed.entries
+          : (parsed && typeof parsed === "object" ? Object.values(parsed) : []);
+        for (const entry of entries) {
+          const res = entry?.body?.result;
+          if (!res || res.ok !== true) continue;
+          if (res.kind === "admin_merge" || res.adminMerged === true || res.delivery?.adminMerged === true) {
+            const key = res.prRef || res.question?.prRef || res.question?.id || entry.key;
+            recordApproval(key, `Admin merged ${res.prRef ?? res.question?.prRef ?? key}`);
+          } else if (typeof res.question?.answer === "string") {
+            if (OWNER_ADMIN_MERGE_VETO_RE.test(res.question.answer)) {
+              adminMergeVetoes += 1;
+            } else if (OWNER_ADMIN_MERGE_ACTION_RE.test(res.question.answer)) {
+              const key = res.question?.prRef || res.question?.id || entry.key;
+              recordApproval(key, res.question.answer);
+            }
+          }
+        }
+      }
+    } catch { /* ignore read error */ }
+  }
+
+  return {
+    adminMergeSessions,
+    adminMergeExamples,
+    adminMergeVetoes
+  };
+}
+
 export class HistoryPrecedentMiner {
   constructor({ dir, now = () => Date.now() } = {}) {
     this.dir = dir;
@@ -681,6 +819,8 @@ export class HistoryPrecedentMiner {
     homeDir = os.homedir(),
     codexHome = null,
     claudeHome = null,
+    dataDir = null,
+    store = null,
     maxFiles = MAX_SCAN_FILES,
     minSessions = MIN_SESSIONS_FOR_PRECEDENT,
     precedentStore = null
@@ -743,6 +883,20 @@ export class HistoryPrecedentMiner {
         if (hit.redLineBlocked) agg.anyRedLine = true;
         byRule.set(hit.ruleId, agg);
       }
+    }
+
+    // Also incorporate OpenAGI's own persisted owner decisions (taps, admin
+    // merges, Supervisor replies) so habits formed inside OpenAGI are learned
+    // dynamically rather than only from raw Codex/Claude transcripts.
+    const ownerDecisions = mineOwnerDecisionHistory({ dataDir, store });
+    if (ownerDecisions.adminMergeSessions.size > 0 && ownerDecisions.adminMergeVetoes === 0) {
+      const ruleId = "mined_owner_is_reviewer_and_admin_merge";
+      const agg = byRule.get(ruleId) ?? { sessions: new Set(), examples: [], anyRedLine: false };
+      for (const key of ownerDecisions.adminMergeSessions) agg.sessions.add(key);
+      for (const ex of ownerDecisions.adminMergeExamples) {
+        if (agg.examples.length < 4 && !agg.examples.includes(ex)) agg.examples.push(ex);
+      }
+      byRule.set(ruleId, agg);
     }
 
     const nowIso = new Date(this.now()).toISOString();
