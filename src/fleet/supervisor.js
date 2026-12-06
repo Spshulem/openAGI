@@ -11631,13 +11631,18 @@ export class FleetSupervisor {
         const optionsAreMergeReview = options.length === 0 || options.every((o) => /\b(?:merge|approv|review|hold|wait|open\s+thread|later|cancel|skip|admin)\b/.test(o));
         return optionsAreMergeReview && /\b(?:merge|reviewer|non[- ]?author|approv(?:e|ing)\s+(?:human\s+)?review)\b/i.test(askCombinedText);
       })();
+      const autoMergeAttemptKey = autoExpectedHeadSha ? `${question.id}:${autoExpectedHeadSha}` : null;
+      this._autoAdminMergeTried ??= new Set();
       if (
         this.mode === "auto"
         && store.preferences().mergePolicy === "auto_admin_when_green"
         && !isQuestionSnoozed(question, started)
+        && !this.githubThrottle.blocking({ background: true, now: started })
         && askPrRef
         && askPr
         && autoExpectedHeadSha
+        && autoMergeAttemptKey
+        && !this._autoAdminMergeTried.has(autoMergeAttemptKey)
         && askPr.state === "OPEN"
         && askPr.isDraft !== true
         && askPr.mergeable === "MERGEABLE"
@@ -11648,8 +11653,10 @@ export class FleetSupervisor {
         && !(fields.threadKey && (byKey.get(fields.threadKey)?.watchOnly || askThread?.watchOnly))
         && !(fields.threadKey && store.mutedUntil(fields.threadKey))
       ) {
+        this._autoAdminMergeTried.add(autoMergeAttemptKey);
         const autoMergeOut = await executeSafePrMerge({
           throttle: this.githubThrottle,
+          background: true,
           prRef: askPrRef,
           expectedHeadSha: autoExpectedHeadSha,
           mergePolicy: "auto_admin_when_green",

@@ -266,7 +266,7 @@ const AUTO_ADMIN_MERGE_SLICE = "auto_admin_when_green";
 const isAutonomousSliceKey = (value) => Object.hasOwn(SAFE_SLICES, value) || value === AUTO_ADMIN_MERGE_SLICE;
 
 const ADMIN_MERGE_ANSWER_RE = /\b(?:admin[- ]?merge|waive\s+(?:the\s+)?(?:required\s+)?review|approve\s+admin\s+merge|merge\s+with\s+admin)\b/i;
-const ADMIN_MERGE_VETO_RE = /\b(?:hold\s+merge|wait\s+for\s+(?:human\s+)?review|do\s+not\s+admin[- ]?merge|don['’]?t\s+admin[- ]?merge|keep\s+(?:human\s+)?review)\b/i;
+const ADMIN_MERGE_VETO_RE = /\b(?:hold\s+merge|wait\s+for\s+(?:human\s+)?review|keep\s+(?:human\s+)?review|(?:do\s+not|don['’]?t|never|no|stop|avoid|skip|refuse\s+to|cannot|can['’]?t)\s+(?:auto[- ]?)?(?:admin[- ]?merge|waive\s+(?:the\s+)?(?:required\s+)?review|approve\s+admin\s+merge|merge\s+with\s+admin|bypass\s+(?:the\s+)?(?:required\s+)?review))\b/i;
 
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);

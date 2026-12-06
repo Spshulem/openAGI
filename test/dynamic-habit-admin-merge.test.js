@@ -234,7 +234,19 @@ test("explicit negative admin-merge phrases veto instead of approving, and auto_
   const now = Date.parse("2026-12-06T06:30:00.000Z");
   let prefs = normalizePreferences({ mergePolicy: "auto_admin_when_green" });
 
-  // "Do not admin merge" contains "admin merge" but must hit the veto branch, never approval.
+  // "Do not admin merge", "Never admin merge", and "Do not waive required review" must all hit the veto branch.
+  for (const negPhrase of ["Do not admin merge", "Never admin merge", "Do not waive required review"]) {
+    let p = normalizePreferences({ mergePolicy: "auto_admin_when_green" });
+    p = recordPreferenceSignal(p, {
+      type: "answer",
+      question: { id: "q_neg", prRef: "acme/app#55", title: "acme #55: authorize merge after review?" },
+      answer: negPhrase,
+      now
+    });
+    assert.equal(p.mergePolicy, "admin_when_owner_approves", `expected veto downgrade for "${negPhrase}"`);
+    assert.equal(p.streaks.adminMergeReviewWaiver.approvals, 0, `expected 0 approvals for "${negPhrase}"`);
+    assert.equal(p.streaks.adminMergeReviewWaiver.vetoes, 1, `expected 1 veto for "${negPhrase}"`);
+  }
   prefs = recordPreferenceSignal(prefs, {
     type: "answer",
     question: { id: "q_neg", prRef: "acme/app#55", title: "acme #55: authorize merge after review?" },

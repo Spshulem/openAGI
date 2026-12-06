@@ -578,7 +578,7 @@ function hasAffirmativeGoalRedLine(text, { prodDeployAuthorized = false } = {}) 
 }
 
 const OWNER_ADMIN_MERGE_ACTION_RE = /\b(?:admin[- ]?merge|waive\s+(?:the\s+)?(?:required\s+)?review|approve\s+admin\s+merge|merge\s+with\s+admin)\b/i;
-const OWNER_ADMIN_MERGE_VETO_RE = /\b(?:hold\s+merge|wait\s+for\s+(?:human\s+)?review|do\s+not\s+admin[- ]?merge|don['’]?t\s+admin[- ]?merge|keep\s+(?:human\s+)?review)\b/i;
+const OWNER_ADMIN_MERGE_VETO_RE = /\b(?:hold\s+merge|wait\s+for\s+(?:human\s+)?review|keep\s+(?:human\s+)?review|(?:do\s+not|don['’]?t|never|no|stop|avoid|skip|refuse\s+to|cannot|can['’]?t)\s+(?:auto[- ]?)?(?:admin[- ]?merge|waive\s+(?:the\s+)?(?:required\s+)?review|approve\s+admin\s+merge|merge\s+with\s+admin|bypass\s+(?:the\s+)?(?:required\s+)?review))\b/i;
 
 /**
  * Mines OpenAGI's own persisted owner decision records (actions.jsonl,
