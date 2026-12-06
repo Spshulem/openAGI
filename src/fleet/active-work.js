@@ -1193,10 +1193,22 @@ export class ActiveWorkManager {
     const cleanKey = typeof threadKey === "string" ? threadKey.trim() : "";
     const cleanPr = typeof prRef === "string" ? prRef.trim().toLowerCase() : "";
     if (!cleanKey && !cleanPr) return null;
-    for (const item of this.state.items) {
-      if (!item || item.state === "done" || item.outcomeVerified) continue;
-      if (cleanKey && item.owner?.threadKey === cleanKey) return item;
-      if (cleanPr && item.prRef && String(item.prRef).toLowerCase() === cleanPr) return item;
+    // Pass 1: exact session ownership always wins over any PR fallback.
+    if (cleanKey) {
+      for (const item of this.state.items) {
+        if (!item || item.state === "done" || item.outcomeVerified) continue;
+        if (item.owner?.threadKey === cleanKey) return item;
+      }
+    }
+    // Pass 2: PR fallback only matches goals that are unowned (or already owned
+    // by this same thread). Never hijack an unrelated thread with a goal that
+    // explicitly belongs to a different session just because both mention a PR.
+    if (cleanPr) {
+      for (const item of this.state.items) {
+        if (!item || item.state === "done" || item.outcomeVerified) continue;
+        if (cleanKey && item.owner?.threadKey && item.owner.threadKey !== cleanKey) continue;
+        if (item.prRef && String(item.prRef).toLowerCase() === cleanPr) return item;
+      }
     }
     return null;
   }
@@ -1213,7 +1225,14 @@ export class ActiveWorkManager {
     const liveSessions = [...candidates.values()].filter((s) => s?.key && !s.archived && !s.excluded);
     if (!liveSessions.length) return [];
 
-    const stopWords = new Set(["the", "and", "for", "with", "that", "this", "from", "into", "all", "are", "was", "has", "have", "get", "make", "ensure", "verify", "fix", "work", "project", "active"]);
+    const stopWords = new Set([
+      "the", "and", "for", "with", "that", "this", "from", "into", "all", "are", "was", "has", "have",
+      "get", "make", "ensure", "verify", "fix", "work", "project", "active", "new", "current", "latest",
+      "existing", "using", "matching", "native", "chat", "session", "sessions", "workspace", "queue",
+      "report", "check", "status", "update", "workflow", "review", "agent", "agents", "spencer",
+      "requests", "request", "buildbetter", "paseo", "openagi", "read", "only"
+    ]);
+    const nonOwningSessionTitleRe = /\(read[- ]only\)|^\[(?:committee|advisor)\]|^\s*(?:inventory|diagnos(?:is|e)|audit)\b|\bsupervisor\s+probe\b/i;
     const tokensOf = (str) => new Set(
       String(str ?? "")
         .toLowerCase()
@@ -1253,6 +1272,7 @@ export class ActiveWorkManager {
           let bestScore = 0;
           for (const s of liveSessions) {
             if (claimedKeys.has(s.key)) continue;
+            if (nonOwningSessionTitleRe.test(String(s.title ?? ""))) continue;
             const sRepo = s.repo ? String(s.repo).toLowerCase() : null;
             const sProj = compactAlnum(s.meta?.paseoProjectName || s.workspace || sRepo?.split("/")[1] || "");
             const sameRepoOrProject = Boolean(
@@ -1267,7 +1287,7 @@ export class ActiveWorkManager {
               if (sessionTokens.has(tok)) shared += 1;
             }
             const score = shared / Math.sqrt(goalTokens.size * sessionTokens.size);
-            if (shared >= 2 && score >= 0.25 && score > bestScore) {
+            if (((shared >= 3 && score >= 0.30) || (shared >= 2 && score >= 0.40)) && score > bestScore) {
               bestScore = score;
               matchedSession = s;
             }
